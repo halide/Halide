@@ -16,6 +16,8 @@ tests(
     ambiguous_inline_reductions.cpp
     amx_matmul.cpp
     apple_deployment_target.cpp
+    approximate_by.cpp
+    approximation_components.cpp
     argmax.cpp
     arm64e_codegen.cpp
     arm_cpu_detect.cpp
