@@ -7,6 +7,8 @@ tests(
     align_bounds.cpp
     ambiguous_inline_reductions.cpp
     amx_matmul.cpp
+    approximate_by.cpp
+    approximation_components.cpp
     arm_bit_field_shift.cpp
     arm_dot_product_by_element.cpp
     async_require_fail.cpp
