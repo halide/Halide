@@ -9,6 +9,7 @@ tests(
     amx_matmul.cpp
     approximate_by.cpp
     approximation_components.cpp
+    approximation_trace.cpp
     approximation_unit_forms.cpp
     arm_bit_field_shift.cpp
     arm_dot_product_by_element.cpp
