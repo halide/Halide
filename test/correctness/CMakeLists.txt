@@ -10,6 +10,7 @@ tests(
     approximate_by.cpp
     approximation_components.cpp
     approximation_signatures.cpp
+    approximation_testing.cpp
     approximation_trace.cpp
     approximation_unit_forms.cpp
     arm_bit_field_shift.cpp
