@@ -280,6 +280,10 @@ Target calculate_host_target() {
     detection = CpuDetect::detect_arm_features(ops, host_arm_arch);
 #endif
 
+    // The runtime doesn't check architecture versions, so this half of the
+    // detection is ours alone.
+    CpuDetect::detect_arm_architecture_version(ops, host_arm_arch);
+
     constexpr bool can_probe_sme_svl = (HAS_ATTR_TARGET_SME != 0);
 
     // SME2 requires a known streaming vector length. When the OS did not
