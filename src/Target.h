@@ -277,6 +277,7 @@ struct Target {
         ARM64eX1 = halide_target_feature_arm64e_x1,
         DebugSymbols = halide_target_feature_debug_symbols,
         DebugSymbolsConceptual = halide_target_feature_debug_symbols_conceptual,
+        ARMI8MM = halide_target_feature_arm_i8mm,
         FeatureEnd = halide_target_feature_end
     };
     Target() = default;

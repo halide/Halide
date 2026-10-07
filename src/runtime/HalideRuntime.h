@@ -1670,7 +1670,8 @@ typedef enum halide_target_feature_t {
     halide_target_feature_debug_symbols,          ///< Emit debug info that maps the generated code to the lines of the .stmt output, so debuggers and profilers can step through and annotate the lowered IR.
     /// Like debug_symbols, but map the generated code to the lines of the .conceptual.stmt output instead.
     halide_target_feature_debug_symbols_conceptual,
-    halide_target_feature_end  ///< A sentinel. Every target is considered to have this feature, and setting this feature does nothing.
+    halide_target_feature_arm_i8mm,               ///< Enable the ARM int8 matrix multiply extension (FEAT_I8MM; i.e. usdot, sudot, smmla, ummla, and usmmla instructions). Mandatory from ARMv8.6-a.
+    halide_target_feature_end                     ///< A sentinel. Every target is considered to have this feature, and setting this feature does nothing.
 } halide_target_feature_t;
 
 /** The specific processor a compilation Target can be tuned for.
