@@ -48,7 +48,7 @@ protected:
         }
 
         if (op->for_type == ForType::Unrolled ||
-            op->for_type == ForType::Vectorized) {
+            is_vectorized(op->for_type)) {
             // Give it one last chance to simplify to an int
             extent = tracker.simplify_with_context(extent);
             Stmt body = op->body;
