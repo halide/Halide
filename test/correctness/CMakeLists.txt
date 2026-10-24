@@ -125,6 +125,7 @@ tests(
     computed_index.cpp
     concat.cpp
     conditional_box_merge.cpp
+    constant_blob_placement.cpp
     constant_expr.cpp
     constant_interval.cpp
     constant_type.cpp
