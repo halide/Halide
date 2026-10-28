@@ -207,6 +207,10 @@ tests(
     partition_max_filter.cpp
     pipeline_set_jit_externs_func.cpp
     popc_clz_ctz_bounds.cpp
+    precompute_compute_at.cpp
+    precompute_output.cpp
+    precompute_param.cpp
+    precompute_unbounded.cpp
     predicated_gather.cpp
     predicated_store_load_single_lane.cpp
     prefetch.cpp
@@ -473,6 +477,7 @@ tests(
     multiple_outputs.cpp
     newtons_method.cpp
     param.cpp
+    precompute.cpp
     reduction_non_rectangular.cpp
     register_shuffle.cpp
     round.cpp
