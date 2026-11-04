@@ -1555,6 +1555,17 @@ public:
     Func clone_in(const std::vector<Func> &fs);
     //@}
 
+    /** Like in(fs) and clone_in(fs), but only for the Funcs in 'fs' that call
+     * this Func, directly or through other Funcs (which are resolved as for
+     * in()). The other Funcs in 'fs', and undefined ones, are ignored, so a
+     * schedule can wrap a Func in whichever of a set of consumers use it.
+     * If none of them does, nothing changes and an undefined Func is
+     * returned. */
+    //@{
+    Func in_callers(const std::vector<Func> &fs);
+    Func clone_in_callers(const std::vector<Func> &fs);
+    //@}
+
     /** Declare that this function should be implemented by a call to
      * halide_buffer_copy with the given target device API. Asserts
      * that the Func has a pure definition which is a simple call to a
