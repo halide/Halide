@@ -34,6 +34,7 @@ void define_stage(py::module_ &m) {
                  py::arg("preserved"))
             .def("rfactor", static_cast<Func (Stage::*)(const RVar &, const Var &)>(&Stage::rfactor),
                  py::arg("r"), py::arg("v"))
+            .def("is_order_independent", &Stage::is_order_independent)
             .def("hoist_invariants", [](Stage &stage) {
                 return std::vector<Func>(stage.hoist_invariants());
             })
