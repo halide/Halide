@@ -270,6 +270,7 @@ tests(
     split_storage_errors.cpp
     split_store_compute.cpp
     stack_allocations.cpp
+    stage_order_independent.cpp
     stage_strided_loads.cpp
     stage_value.cpp
     stencil_chain_in_update_definitions.cpp
