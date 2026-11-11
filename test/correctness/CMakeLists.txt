@@ -659,6 +659,7 @@ tests(
     SOURCES
     # keep-sorted start case=no
     gpu_async_copy_errors.cpp
+    gpu_async_copy_wait.cpp
     gpu_thread_extent_under_outer_split.cpp
     gpu_tile_with_amx_host.cpp
     metal_vector_too_large.cpp
