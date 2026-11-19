@@ -1411,6 +1411,15 @@ void CodeGen_LLVM::optimize_module() {
             });
     }
 #endif
+    if (get_target().arch == Target::ARM) {
+        // VectorCombine narrows casts across the shuffles Halide uses to
+        // split and concatenate native vectors, producing illegal types
+        // that lower poorly on ARM (e.g. widening multiplies of uint8 by
+        // uint16). On ARM it otherwise buys little.
+        pic.registerShouldRunOptionalPassCallback([](StringRef name, const auto &) {
+            return name != "VectorCombinePass";
+        });
+    }
     llvm::PassBuilder pb(tm.get(), pto, /*PGOOpt=*/std::nullopt, &pic);
 
     // These analysis managers have to be declared in this order.
