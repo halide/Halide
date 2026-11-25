@@ -46,7 +46,7 @@
  *       F16=0x05, BF16=0x06, F32=0x07, F64=0x09
  *       Pointer=0x0C: pointee_type_idx(varint)
  *       Tile=0x0D:    element_type_idx(varint), rank(varint),
- *                      dims[rank](varint each)
+ *                      dims[rank](i64-LE each)
  *       Function=0x10: num_params(varint), param_type_idxs(varint each),
  *                       num_results(varint), result_type_idxs(varint each)
  *       Token=0x11
@@ -61,8 +61,8 @@
  * CONSTANT SECTION (ID=4):
  *   numConstants(varint)
  *   [padding to alignment]
- *   offsets[numConstants](u32-LE each)  Byte offset into constant data
- *   constant data: concatenated raw constant blobs
+ *   offsets[numConstants](u64-LE each)  Byte offset into constant data
+ *   constant data: each constant is size(varint) then its raw bytes
  *
  * FUNCTION SECTION (ID=2):
  *   numFunctions(varint)
@@ -72,8 +72,8 @@
  *     flags(u8):  bit0=visibility(0=public,1=private)
  *                 bit1=kind(0=device,1=kernel)
  *                 bit2=hasOptHints
- *     [optHints if hasOptHints]
  *     functionLocIndex(varint)
+ *     [optHints if hasOptHints]
  *     bodySize(varint)
  *     body(bytes): sequence of ops
  *   [padding to alignment]
@@ -483,8 +483,6 @@ public:
 
     /** Encode the constant section into enc. Empty pool = no section emitted. */
     void encode(Encoder &enc) const;
-
-    bool empty() const { return entries.empty(); }
 
 private:
     std::vector<std::vector<uint8_t>> entries;
