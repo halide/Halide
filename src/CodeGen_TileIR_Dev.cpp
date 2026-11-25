@@ -5,25 +5,25 @@
 #include "CodeGen_Internal.h"
 #include "Debug.h"
 #include "DeviceArgument.h"
-#include "FindIntrinsics.h"
-#include "IROperator.h"
-#include "MultiRamp.h"
 #include "ExprUsesVar.h"
+#include "FindIntrinsics.h"
 #include "FlattenNestedRamps.h"
 #include "IREquality.h"
 #include "IRMutator.h"
+#include "IROperator.h"
 #include "IRVisitor.h"
 #include "ModulusRemainder.h"
-#include "Simplify.h"
-#include "Substitute.h"
+#include "MultiRamp.h"
 #include "Scope.h"
+#include "Simplify.h"
 #include "StrictifyFloat.h"
+#include "Substitute.h"
 #include "TileIR.h"
 
 #include <array>
 #include <fstream>
-#include <optional>
 #include <limits>
+#include <optional>
 #include <sstream>
 
 namespace Halide {
@@ -58,7 +58,6 @@ class LowerEuclideanDivMod : public IRMutator {
         return mutate(lower_euclidean_mod(op->a, op->b));
     }
 };
-
 
 // Pattern-match a Halide VectorReduce(Add, Mul(A, B), M*N) + Load(acc)
 // inside a Store and rewrite it to a Call to "tile_ir_mmaf" carrying
@@ -377,7 +376,6 @@ public:
         }
     };
 
-
     // Walks the body of an Allocate and decides whether the named
     // buffer's accesses are all (a) full-tile (lanes == total_extent),
     // (b) Ramp(_, 1, total_extent) shape, and (c) the same canonical
@@ -496,6 +494,12 @@ private:
         op_count++;
     }
 
+    // Emit an op with a single result and return the result's id.
+    uint32_t emit_result_op(Opcode opcode, std::initializer_list<uint64_t> fields = {}) {
+        emit_op(opcode, fields);
+        return alloc_id();
+    }
+
     void write_varints(std::initializer_list<uint64_t> fields) {
         for (uint64_t f : fields) {
             body().write_varint(f);
@@ -579,8 +583,7 @@ private:
     // Binary ops: resultType | attrs | lhs | rhs, where the attrs depend on
     // the op.
     uint32_t emit_binop(Opcode op, const Halide::Type &t, uint32_t lhs, uint32_t rhs) {
-        uint32_t id = alloc_id();
-        emit_op(op, {type_idx(t)});
+        uint32_t id = emit_result_op(op, {type_idx(t)});
         switch (op) {
         case OpAddFOp:
         case OpSubFOp:
@@ -628,8 +631,7 @@ private:
     // Unary ops: resultType | attrs | source, where the attrs depend on the
     // op.
     uint32_t emit_unary(Opcode op, const Halide::Type &t, uint32_t src) {
-        uint32_t id = alloc_id();
-        emit_op(op, {type_idx(t)});
+        uint32_t id = emit_result_op(op, {type_idx(t)});
         switch (op) {
         case OpSqrtOp:
             write_varints({0,  // flags
@@ -663,13 +665,11 @@ private:
     // result-sized chunks.
     uint32_t emit_extract_1d(const Halide::Type &elem_t, int lanes, uint32_t src_id, int index) {
         uint32_t idx = emit_constant_int(Int(32), index);
-        uint32_t id = alloc_id();
-        emit_op(OpExtractOp, {1,  // numResults
-                              type_idx_1d(elem_t, lanes),
-                              2,  // numOperands
-                              src_id,
-                              idx});
-        return id;
+        return emit_result_op(OpExtractOp, {1,  // numResults
+                                            type_idx_1d(elem_t, lanes),
+                                            2,  // numOperands
+                                            src_id,
+                                            idx});
     }
 
     // ExtractOp requires the result to have the source's rank, so a scalar
@@ -743,9 +743,7 @@ private:
                 raw[i] = (uint8_t)(bits >> (i * 8));
             }
         }
-        uint32_t id = alloc_id();
-        emit_op(OpConstantOp, {type_idx(t), module.constants.add(raw)});
-        return id;
+        return emit_result_op(OpConstantOp, {type_idx(t), module.constants.add(raw)});
     }
 
     uint32_t emit_constant_int(const Halide::Type &t, int64_t value) {
@@ -899,8 +897,7 @@ private:
         uint32_t tv = codegen(op->true_value);
         uint32_t fv = codegen(op->false_value);
         // SelectOp: resultType | cond | true | false (no attrs)
-        uint32_t id = alloc_id();
-        emit_op(OpSelectOp, {type_idx(op->type), cond, tv, fv});
+        uint32_t id = emit_result_op(OpSelectOp, {type_idx(op->type), cond, tv, fv});
         current_id = id;
     }
 
@@ -982,9 +979,7 @@ private:
 
     // Emit a MakeTokenOp producing a fresh token SSA value.
     uint32_t emit_make_token() {
-        uint32_t id = alloc_id();
-        emit_op(OpMakeTokenOp, {module.types.add_token()});
-        return id;
+        return emit_result_op(OpMakeTokenOp, {module.types.add_token()});
     }
 
     // Ensure we have a current_token; create one via MakeTokenOp if not.
@@ -1062,16 +1057,12 @@ private:
             result_tidx = module.types.add_tile({lanes}, ptr_type_idx(elem_type));
             ptr_id = emit_broadcast_op(ptr_id, result_tidx);
         }
-        uint32_t id = alloc_id();
-        emit_op(OpOffsetOp, {result_tidx, ptr_id, idx_id});
-        return id;
+        return emit_result_op(OpOffsetOp, {result_tidx, ptr_id, idx_id});
     }
 
     // Reinterpret a scalar pointer as a pointer to elements of type t.
     uint32_t emit_ptr_cast(uint32_t ptr_id, const Halide::Type &t) {
-        uint32_t id = alloc_id();
-        emit_op(OpPtrToPtrOp, {ptr_tile_type_idx(t), ptr_id});
-        return id;
+        return emit_result_op(OpPtrToPtrOp, {ptr_tile_type_idx(t), ptr_id});
     }
 
     // Lower a Halide predicate Expr to a Tile IR mask SSA id, or
@@ -1239,7 +1230,7 @@ private:
             write_list(types);
             body().write_varint(0);  // flags
             write_list(operands);
-            body().write_varint(1);  // numRegions
+            body().write_varint(1);                          // numRegions
             types.insert(types.begin(), type_idx(Int(32)));  // induction var
             write_region(block, types);
             bind_carried_results(tiles);
@@ -1371,8 +1362,7 @@ private:
             const int rows = op->type.lanes() / *cols;
             uint32_t elem_idx = module.types.add_scalar(op->type.element_of());
             uint32_t mat = emit_reshape(codegen(op->vectors[0]), module.types.add_tile({rows, *cols}, elem_idx));
-            uint32_t id = alloc_id();
-            emit_op(OpPermuteOp, {module.types.add_tile({*cols, rows}, elem_idx), 2});
+            uint32_t id = emit_result_op(OpPermuteOp, {module.types.add_tile({*cols, rows}, elem_idx), 2});
             body().write_le<int32_t>(1);
             body().write_le<int32_t>(0);
             body().write_varint(mat);
@@ -1554,11 +1544,10 @@ private:
         if (!ana.ok || !ana.canonical.defined()) {
             debug(3) << "Allocating " << op->name << " with alloca: "
                      << total_extent << " elements\n";
-            uint32_t id = alloc_id();
-            emit_op(OpAllocaOp, {ptr_tile_type_idx(op->type),
-                                 0,  // flags (not global)
-                                 (uint64_t)total_extent,
-                                 (uint64_t)std::max(16, op->type.bytes())});
+            uint32_t id = emit_result_op(OpAllocaOp, {ptr_tile_type_idx(op->type),
+                                                      0,  // flags (not global)
+                                                      (uint64_t)total_extent,
+                                                      (uint64_t)std::max(16, op->type.bytes())});
             ScopedBinding<uint32_t> binding(symbol_table, op->name, id);
             ScopedBinding<Halide::Type> elem_binding(buffer_elem_types, op->name, op->type);
             op->body.accept(this);
@@ -1582,23 +1571,17 @@ private:
 
     // The rank-1 tile 0, 1, ..., lanes - 1.
     uint32_t emit_iota_1d(int lanes, const Halide::Type &elem_type) {
-        uint32_t id = alloc_id();
-        emit_op(OpIotaOp, {type_idx_1d(elem_type, lanes)});
-        return id;
+        return emit_result_op(OpIotaOp, {type_idx_1d(elem_type, lanes)});
     }
 
     // Emit OpReshapeOp from src to result.
     uint32_t emit_reshape(uint32_t src_id, uint32_t result_tidx) {
-        uint32_t id = alloc_id();
-        emit_op(OpReshapeOp, {result_tidx, src_id});
-        return id;
+        return emit_result_op(OpReshapeOp, {result_tidx, src_id});
     }
 
     // Emit OpBroadcastOp from src to result.
     uint32_t emit_broadcast_op(uint32_t src_id, uint32_t result_tidx) {
-        uint32_t id = alloc_id();
-        emit_op(OpBroadcastOp, {result_tidx, src_id});
-        return id;
+        return emit_result_op(OpBroadcastOp, {result_tidx, src_id});
     }
 
     // ---------------------------------------------------------------
@@ -1611,9 +1594,8 @@ private:
     // operands).
     uint32_t emit_make_tensor_view_static(uint32_t buf_id,
                                           uint32_t tensor_view_tidx) {
-        uint32_t out = alloc_id();
-        emit_op(OpMakeTensorViewOp, {1,                   // numResults
-                                     tensor_view_tidx});  // result type
+        uint32_t out = emit_result_op(OpMakeTensorViewOp, {1,                   // numResults
+                                                           tensor_view_tidx});  // result type
         // AttrSizedOperandSegments: base (required, 1), dynShape (variadic,
         // count + ids), dynStrides (variadic, count + ids).
         write_varints({buf_id,  // base
@@ -1622,16 +1604,10 @@ private:
         return out;
     }
 
-    // Emit OpMakePartitionViewOp.
+    // Not variadic, so there is no numResults field.
     uint32_t emit_make_partition_view(uint32_t tensor_view_id,
                                       uint32_t partition_view_tidx) {
-        uint32_t out = alloc_id();
-        emit_op(OpMakePartitionViewOp);
-        // MakePartitionView: 1 fixed result, 1 fixed operand, no variadics.
-        // Operator::isVariadic() == false → no numResults varint.
-        write_varints({partition_view_tidx,  // result type
-                       tensor_view_id});     // operand
-        return out;
+        return emit_result_op(OpMakePartitionViewOp, {partition_view_tidx, tensor_view_id});
     }
 
     // Flag bits for LoadViewTko:
@@ -1702,9 +1678,7 @@ private:
             if (offsets == UINT32_MAX) {
                 offsets = dim;
             } else {
-                uint32_t sum = alloc_id();
-                emit_op(OpAddIOp, {offsets_tidx, 0, offsets, dim});
-                offsets = sum;
+                offsets = emit_result_op(OpAddIOp, {offsets_tidx, 0, offsets, dim});
             }
         }
 
@@ -1716,8 +1690,7 @@ private:
         ptr = emit_reshape(ptr, module.types.add_tile(std::vector<int64_t>(d, 1), ptr_idx));
         uint32_t ptrs_tidx = module.types.add_tile(extents, ptr_idx);
         ptr = emit_broadcast_op(ptr, ptrs_tidx);
-        uint32_t ptrs = alloc_id();
-        emit_op(OpOffsetOp, {ptrs_tidx, ptr, offsets});
+        uint32_t ptrs = emit_result_op(OpOffsetOp, {ptrs_tidx, ptr, offsets});
         if (strides[d - 1] == 1) {
             Expr row_start = mr.base;
             for (int i = 0; i + 1 < d; i++) {
@@ -1764,9 +1737,7 @@ private:
     // scalar tile<ptr<elem>> shifted by `extra_id` elements.
     uint32_t emit_offset_buf(uint32_t buf_id, uint32_t extra_id,
                              const Halide::Type &elem_type) {
-        uint32_t out = alloc_id();
-        emit_op(OpOffsetOp, {ptr_tile_type_idx(elem_type), buf_id, extra_id});
-        return out;
+        return emit_result_op(OpOffsetOp, {ptr_tile_type_idx(elem_type), buf_id, extra_id});
     }
 
 public:
@@ -1790,8 +1761,7 @@ public:
     // dimension `along`.
     uint32_t emit_assume_div_by(uint32_t ptr_id, uint32_t ptr_tile_tidx, int64_t align,
                                 int64_t every = 0, int64_t along = 0) {
-        uint32_t out = alloc_id();
-        emit_op(OpAssumeOp, {ptr_tile_tidx, AttrDivBy, (uint64_t)align});
+        uint32_t out = emit_result_op(OpAssumeOp, {ptr_tile_tidx, AttrDivBy, (uint64_t)align});
         if (every > 0) {
             body().write_varint(3);
             body().write_signed_varint(every);
@@ -1816,7 +1786,6 @@ public:
     }
 
 private:
-
     // Lower a tile_ir_mmaf intrinsic to a TMA load of each operand tile, an
     // MmaFOp onto the accumulator tile, and a reshape back to the 1-D vector
     // the enclosing Store expects.
@@ -1854,12 +1823,11 @@ private:
         uint32_t A_tile = load_operand(0, M, K);
         uint32_t B_tile = load_operand(6, K, N);
 
-        uint32_t result_2d = alloc_id();
-        emit_op(OpMmaFOp, {C_mn_tidx,
-                           0,  // flags
-                           A_tile,
-                           B_tile,
-                           acc_2d});
+        uint32_t result_2d = emit_result_op(OpMmaFOp, {C_mn_tidx,
+                                                       0,  // flags
+                                                       A_tile,
+                                                       B_tile,
+                                                       acc_2d});
         current_id = emit_reshape(result_2d, type_idx(op->type));
     }
 
@@ -1962,8 +1930,7 @@ private:
             uint32_t id = emit_cmp(CmpNotEqual, x.type(), val, val, CmpUnordered);
             current_id = id;
             if (t != Bool(t.lanes())) {
-                current_id = alloc_id();
-                emit_op(OpExtIOp, {type_idx(t), SignednessUnsigned, id});
+                current_id = emit_result_op(OpExtIOp, {type_idx(t), SignednessUnsigned, id});
             }
         } else if (op->is_intrinsic(Call::round)) {
             // Round half to even.
@@ -1975,13 +1942,12 @@ private:
             uint32_t a = codegen(op->args[0]);
             uint32_t b = codegen(op->args[1]);
             uint32_t c = codegen(op->args[2]);
-            current_id = alloc_id();
-            emit_op(OpFmaOp, {type_idx(t),
-                              0,  // flags
-                              RoundNearestEven,
-                              a,
-                              b,
-                              c});
+            current_id = emit_result_op(OpFmaOp, {type_idx(t),
+                                                  0,  // flags
+                                                  RoundNearestEven,
+                                                  a,
+                                                  b,
+                                                  c});
         } else if (op->is_strict_float_intrinsic()) {
             unstrictify_float(op).accept(this);
         } else if (op->is_intrinsic(Call::mux)) {
@@ -2245,19 +2211,15 @@ public:
         // Attach the alignment of each buffer pointer, so tileiras can
         // vectorize the accesses through it.
         std::map<std::string, Parameter> buffer_params;
-        visit_with(stmt.get(),
-                   [&](auto *self, const Load *op) {
+        visit_with(stmt.get(), [&](auto *self, const Load *op) {
                        if (op->param.defined()) {
                            buffer_params[op->name] = op->param;
                        }
-                       self->visit_base(op);
-                   },
-                   [&](auto *self, const Store *op) {
+                       self->visit_base(op); }, [&](auto *self, const Store *op) {
                        if (op->param.defined()) {
                            buffer_params[op->name] = op->param;
                        }
-                       self->visit_base(op);
-                   });
+                       self->visit_base(op); });
         for (const auto &arg : args) {
             auto it = buffer_params.find(arg.name);
             if (arg.is_buffer && it != buffer_params.end()) {
