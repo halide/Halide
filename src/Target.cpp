@@ -1609,8 +1609,6 @@ bool Target::supports_type(const Type &t, DeviceAPI device) const {
         }
     } else if (device == DeviceAPI::WebGPU) {
         return t.bits() < 64;
-    } else if (device == DeviceAPI::CUDATileIR) {
-        // Same type support as CUDA for now
     }
 
     return true;
