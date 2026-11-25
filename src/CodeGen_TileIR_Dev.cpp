@@ -888,11 +888,7 @@ private:
     void visit(const Not *op) override {
         // Not(x) = XOr(x, true)
         uint32_t a = codegen(op->a);
-        uint32_t true_id = emit_constant_int(op->type.element_of(), 1);
-        if (op->type.lanes() > 1) {
-            true_id = emit_broadcast(op->type, true_id);
-        }
-        current_id = emit_binop(OpXOrIOp, op->type, a, true_id);
+        current_id = emit_binop(OpXOrIOp, op->type, a, emit_constant_int(op->type, 1));
     }
 
     void visit(const Select *op) override {
@@ -1089,7 +1085,7 @@ private:
         }
         Halide::Type i32_t = Int(32, lanes);
         uint32_t idx = emit_iota_1d(lanes, Int(32));
-        uint32_t limit = emit_broadcast(i32_t, emit_constant_int(Int(32), lanes));
+        uint32_t limit = emit_constant_int(i32_t, lanes);
         uint32_t in_range = emit_cmp(CmpLessThan, i32_t, idx, limit);
         if (mask_id == UINT32_MAX) {
             return in_range;
@@ -1696,7 +1692,7 @@ private:
         uint32_t offsets = UINT32_MAX;
         for (int i = 0; i < d; i++) {
             Halide::Type t = Int(32, (int)extents[i]);
-            uint32_t stride = emit_broadcast(t, emit_constant_int(Int(32), strides[i]));
+            uint32_t stride = emit_constant_int(t, strides[i]);
             uint32_t dim = emit_binop(OpMulIOp, t, emit_iota_1d(extents[i], Int(32)), stride);
             if (d > 1) {
                 std::vector<int64_t> shape(d, 1);
