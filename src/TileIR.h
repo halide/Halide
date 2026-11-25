@@ -341,15 +341,6 @@ enum MemoryOrderingSemantics : uint32_t {
     MemOrderAcqRel = 4,
 };
 
-// ReduceKind: used by ReduceOp body (not an inline enum, encoded via body region)
-// Kept for reference but ReduceOp uses a region body, not an enum attribute
-enum ReduceKind : uint64_t {
-    ReduceAdd = 0,
-    ReduceMax = 1,
-    ReduceMin = 2,
-    ReduceMul = 3,
-};
-
 // Function entry flags
 enum FuncFlag : uint8_t {
     FuncVisibilityPrivate = 0x01,  // Bit 0: 0=public, 1=private
