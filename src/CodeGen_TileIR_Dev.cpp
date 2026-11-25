@@ -1,3 +1,90 @@
+// The CUDA Tile IR backend. Tile IR is a block-level SSA IR: a kernel is a
+// single logical thread per GPU block whose values are whole tiles
+// (power-of-two-shaped multi-dimensional arrays), and tileiras decides how
+// to spread them over the block's threads. There is no shared memory and no
+// thread index.
+//
+// The backend therefore maps a Halide GPU block to a Tile IR block, and a
+// Halide vector to a rank-1 tile. Enable it with the cuda_tile_ir target
+// feature, which requires cuda too, e.g. host-cuda-cuda_capability_120-
+// cuda_tile_ir. Lowering gets the IR into that shape before this file sees
+// it:
+//
+//   select_gpu_api                Routes CUDA loops to DeviceAPI::CUDATileIR
+//                                 when the target has cuda_tile_ir.
+//   remap_cuda_tile_ir_loops      Turns GPU thread loops into vectorized
+//                                 loops padded to a power of two, and GPU
+//                                 shared allocations into ordinary ones
+//                                 (RemapCUDATileIRLoops.cpp).
+//   vectorize_loops               Produces the vectors that become tiles.
+//   fuse_gpu_thread_loops         Places allocations as if inside a thread
+//                                 loop: on the stack if constant-sized,
+//                                 otherwise on the heap, which is allocated
+//                                 by the host and passed in as a kernel
+//                                 argument.
+//   lower_cuda_tile_mma           LowerMma below. Must run before
+//                                 flatten_nested_ramps, which FlattenRamps
+//                                 skips inside Tile IR loops anyway.
+//   inject_gpu_offload            Hands each kernel to CodeGen_TileIR_Dev
+//                                 and launches it with one thread per block
+//                                 dimension, since tileiras picks the real
+//                                 thread count (OffloadGPULoops.cpp).
+//
+// This file contains, in order:
+//
+// - LowerEuclideanDivMod: rewrites signed Div and Mod, which are Euclidean
+//   in Halide, into the round-to-zero ops Tile IR has. Runs on each kernel
+//   body in add_kernel.
+//
+// - LowerMma: a lowering pass that recognizes a vectorized matrix multiply
+//   (a Store of VectorReduce(Add, A * B) + acc inside a serial loop over k
+//   tiles, with A and B loads of multiramps) and replaces it with a
+//   "tile_ir_mmaf" call that names the operand buffers, tile coordinates,
+//   and strides. The product being reduced has M * N * K lanes, which is
+//   why Type has 32-bit lane counts.
+//
+// - is_tile_store: decides whether a vector Store's index is a multiramp
+//   that can be written as one multi-dimensional tile store. Other vector
+//   stores (and loads) are a single scatter (gather) through a rank-1 tile
+//   of pointers, masked by the predicate and any padding lanes.
+//
+// - TileIR_Emitter: an IRVisitor that walks a kernel body and writes Tile IR
+//   ops into a TileIR::Function, using the encoder in TileIR.h. Each Expr
+//   visitor leaves the SSA id of its result in current_id; codegen(e) wraps
+//   that. Ids are implicit in the bytecode, so they're allocated in the
+//   order the decoder numbers values. emit_result_op allocates the id of a
+//   single-result op; ops with a token result, and region block arguments,
+//   call alloc_id directly. Notable pieces:
+//   - Every load, store, and atomic consumes the current memory token and
+//     produces the next one (current_token), so memory ops stay in program
+//     order. The token is also carried through For and If regions.
+//   - Stack allocations whose accesses all touch the whole allocation at
+//     one index become register tiles (RegisterTileAnalyzer): plain SSA
+//     values carried through For and If regions as loop-carried and yielded
+//     values. Other stack allocations use AllocaOp. Heap allocations are
+//     kernel arguments, so they emit nothing.
+//   - Serial loops become ForOp, IfThenElse becomes IfOp, and GPU block
+//     loops read GetTileBlockIdOp. Regions are emitted into a temporary
+//     encoder (begin_block_scope/end_block_scope) and written after the
+//     owning op's operands.
+//   - Nested vectors become 2-D tiles, VectorReduce becomes ReduceOp, and
+//     tile_ir_mmaf becomes tensor-view (TMA) loads of the operands plus an
+//     MmaFOp.
+//   - Atomic stores become AtomicRMWTkoOp where there's a matching RMW mode,
+//     and otherwise a LoopOp that retries AtomicCASTkoOp until it succeeds,
+//     leaving via an IfOp containing a BreakOp.
+//   - Pointers get `assume div_by` ops from the buffers' host_alignment, so
+//     tileiras can vectorize memory accesses.
+//
+// - CodeGen_TileIR_Dev: the CodeGen_GPU_Dev that inject_gpu_offload calls.
+//   add_kernel sets up the kernel's arguments and optimization hints and
+//   runs TileIR_Emitter on the body. The occupancy hint comes from
+//   gpu_min_resident_blocks, defaulting to 4. (The PTX backend uses that
+//   directive for nvvm.minctasm, and sets nothing by default.) compile_to_src encodes all the kernels
+//   into one bytecode module (see TileIR.h for the version), which the
+//   CUDA runtime passes to cuModuleLoadData in place of PTX, and the
+//   driver compiles it.
+
 #include "CodeGen_TileIR_Dev.h"
 
 #include "CanonicalizeGPUVars.h"
@@ -1452,6 +1539,12 @@ private:
         }
 
         uint32_t src_id = codegen(op->value);
+        uint32_t in_range = emit_predicate_mask(const_true(in_lanes));
+        if (in_range != UINT32_MAX) {
+            // Padding lanes must not contribute to the reduction.
+            uint32_t ident_id = emit_constant(op->value.type(), identity);
+            src_id = emit_result_op(OpSelectOp, {type_idx(op->value.type()), in_range, src_id, ident_id});
+        }
         const int dim = out_lanes == 1 ? 0 : 1;
         if (dim == 1) {
             uint32_t elem_idx = module.types.add_scalar(elem_t);

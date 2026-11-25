@@ -947,9 +947,11 @@ class RenormalizeGPULoops : public IRMutator {
             in_gpu_loop = true;
         }
 
-        // CUDATileIR kernels have thread loops remapped to vectorized,
-        // so treat the entire block body as "in thread loop" to prevent
-        // restructuring that assumes thread loop structure.
+        // Lets and ifs between GPU loop levels get pushed inwards into the
+        // thread loops. A CUDATileIR block has no thread loops (they became
+        // vectorized loops), so treat its body as already inside one and
+        // leave its lets and ifs alone. The loop partitioning itself is
+        // unaffected.
         if (op->device_api == DeviceAPI::CUDATileIR && op->for_type == ForType::GPUBlock) {
             in_thread_loop = true;
         }

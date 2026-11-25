@@ -294,6 +294,7 @@ tests(
     gpu_vectorize.cpp
     gpu_vectorize_3_lanes.cpp
     gpu_vectorized_shared_memory.cpp
+    gpu_vectorized_total_reduction.cpp
     growing_stack.cpp
     half_native_interleave.cpp
     halide_buffer.cpp

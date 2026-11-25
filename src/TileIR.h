@@ -150,6 +150,10 @@ namespace TileIR {
 // --- Binary format constants (from NVIDIA cuda-tile) ---
 
 static const uint8_t kMagic[] = {0x7F, 'T', 'i', 'l', 'e', 'I', 'R', 0x00};
+// Emit bytecode version 13.4, not the newest. The driver's JIT compiler only
+// accepts versions up to its own (13.4 when this was written), and Halide
+// JIT-compiles through the driver, even though newer tileiras releases accept
+// newer versions.
 static const uint8_t kVersionMajor = 13;
 static const uint8_t kVersionMinor = 4;
 static const uint16_t kVersionTag = 0;

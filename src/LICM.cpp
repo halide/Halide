@@ -25,10 +25,10 @@ protected:
     using IRGraphVisitor::include;
     using IRGraphVisitor::visit;
 
-    // bool vectors are buggy enough in LLVM that lifting them is a bad idea.
-    // (We just skip all vectors on the principle that we don't want them
-    // on the stack anyway.) This includes vector subexpressions of scalar
-    // exprs, such as the argument of a total vector reduction.
+    // Never lift anything containing a vector, even a scalar Expr such as a
+    // total vector reduction. Lifted values may end up on the stack or as
+    // GPU kernel arguments, where we don't want vectors, and bool vectors
+    // are buggy enough in LLVM that lifting them is a bad idea anyway.
     void include(const Expr &e) override {
         if (e.type().is_vector()) {
             result = false;
