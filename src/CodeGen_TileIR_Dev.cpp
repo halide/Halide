@@ -2209,6 +2209,7 @@ private:
     // guarantees that no let outside the Store depends on it.
     void emit_atomic_update(const Store *store) {
         const Halide::Type &t = store->value.type();
+        user_assert(t.bits() >= 32) << "CUDA: 8-bit or 16-bit atomics are not supported.\n";
         const uint32_t buf_id = symbol_table.get(store->name);
         AtomicRMWMode mode;
         Expr rhs;
