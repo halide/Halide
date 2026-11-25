@@ -172,6 +172,8 @@ uint32_t TypeTable::add_scalar(const Halide::Type &t) {
         case 64: tag = TypeI64; break;
         default: tag = TypeI32; break;
         }
+    } else if (t.is_bfloat()) {
+        tag = TypeBF16;
     } else if (t.is_float()) {
         switch (t.bits()) {
         case 16: tag = TypeF16; break;
@@ -179,8 +181,6 @@ uint32_t TypeTable::add_scalar(const Halide::Type &t) {
         case 64: tag = TypeF64; break;
         default: tag = TypeF32; break;
         }
-    } else if (t.is_bfloat()) {
-        tag = TypeBF16;
     } else {
         tag = TypeI32;
     }

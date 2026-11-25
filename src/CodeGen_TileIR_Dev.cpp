@@ -689,64 +689,58 @@ private:
         return pieces[0];
     }
 
-    // Emit a ConstantOp for DenseIntOrFPElements
-    // Format: opcode | resultType | value_attr(self-contained DenseElements)
-    uint32_t emit_constant_int(const Halide::Type &t, int64_t value) {
-        uint32_t id = alloc_id();
-        emit_op(OpConstantOp, {type_idx(t)});
-        // DenseIntOrFPElementsAttr: just the constant pool index (not self-contained;
-        // the type is inferred from the result type via AllTypesMatch constraint).
+    // The bits of a scalar constant, masked to its width.
+    static uint64_t constant_bits(const Expr &value) {
+        const Halide::Type &t = value.type();
+        if (const FloatImm *f = value.as<FloatImm>()) {
+            if (t.is_bfloat()) {
+                return bfloat16_t(f->value).to_bits();
+            } else if (t.bits() == 16) {
+                return float16_t(f->value).to_bits();
+            } else if (t.bits() == 32) {
+                return reinterpret_bits<uint32_t>((float)f->value);
+            }
+            return reinterpret_bits<uint64_t>(f->value);
+        }
+        uint64_t bits = as_const_int(value) ? (uint64_t)*as_const_int(value) : *as_const_uint(value);
+        return t.bits() < 64 ? bits & (((uint64_t)1 << t.bits()) - 1) : bits;
+    }
 
-        // Build raw data for the constant pool
-        std::vector<uint8_t> raw;
-        int bytes = t.bits() / 8;
-        if (t.is_bool()) bytes = 1;
-        if (bytes == 0) bytes = 4;
-        uint64_t uval;
-        memcpy(&uval, &value, sizeof(uval));
+    // A ConstantOp splatting a scalar constant across type t. Its value is
+    // an index into the constant pool of the little-endian element bytes.
+    uint32_t emit_constant(const Halide::Type &t, const Expr &value) {
+        uint64_t bits = constant_bits(value);
+        std::vector<uint8_t> raw(t.bytes());
         if (t.is_bool()) {
             // i1 payloads are bit-packed; one all-ones byte is a valid
             // splat for any lane count.
-            uval = value ? 0xFF : 0;
+            raw[0] = bits ? 0xFF : 0;
+        } else {
+            for (size_t i = 0; i < raw.size(); i++) {
+                raw[i] = (uint8_t)(bits >> (i * 8));
+            }
         }
-        for (int i = 0; i < bytes; i++) {
-            raw.push_back(static_cast<uint8_t>((uval >> (i * 8)) & 0xFF));
-        }
-        uint32_t pool_idx = module.constants.add(raw);
-        body().write_varint(pool_idx);
+        uint32_t id = alloc_id();
+        emit_op(OpConstantOp, {type_idx(t), module.constants.add(raw)});
         return id;
     }
 
-    uint32_t emit_constant_float(const Halide::Type &t, double value) {
-        uint32_t id = alloc_id();
-        emit_op(OpConstantOp, {type_idx(t)});
-
-        std::vector<uint8_t> raw;
-        if (t.bits() == 64) {
-            raw.resize(8);
-            memcpy(raw.data(), &value, 8);
-        } else {
-            float fval = static_cast<float>(value);
-            raw.resize(4);
-            memcpy(raw.data(), &fval, 4);
-        }
-        uint32_t pool_idx = module.constants.add(raw);
-        body().write_varint(pool_idx);
-        return id;
+    uint32_t emit_constant_int(const Halide::Type &t, int64_t value) {
+        return emit_constant(t, make_const(t.element_of(), value));
     }
 
     using IRVisitor::visit;
 
     void visit(const IntImm *op) override {
-        current_id = emit_constant_int(op->type, op->value);
+        current_id = emit_constant(op->type, op);
     }
 
     void visit(const UIntImm *op) override {
-        current_id = emit_constant_int(op->type, static_cast<int64_t>(op->value));
+        current_id = emit_constant(op->type, op);
     }
 
     void visit(const FloatImm *op) override {
-        current_id = emit_constant_float(op->type, op->value);
+        current_id = emit_constant(op->type, op);
     }
 
     void visit(const StringImm *op) override {
@@ -1434,27 +1428,8 @@ private:
     // single byte.
     void write_typed_attr(const Expr &value) {
         Halide::Type t = value.type();
-        uint64_t bits = 0;
-        if (const FloatImm *f = value.as<FloatImm>()) {
-            body().write_varint((uint64_t)AttrFloat);
-            if (t.bits() == 16) {
-                bits = float16_t(f->value).to_bits();
-            } else if (t.bits() == 32) {
-                bits = reinterpret_bits<uint32_t>((float)f->value);
-            } else {
-                bits = reinterpret_bits<uint64_t>(f->value);
-            }
-        } else {
-            body().write_varint((uint64_t)AttrInteger);
-            if (auto i = as_const_int(value)) {
-                bits = (uint64_t)*i;
-            } else {
-                bits = *as_const_uint(value);
-            }
-            if (t.bits() < 64) {
-                bits &= ((uint64_t)1 << t.bits()) - 1;
-            }
-        }
+        uint64_t bits = constant_bits(value);
+        body().write_varint((uint64_t)(t.is_float() ? AttrFloat : AttrInteger));
         body().write_varint(module.types.add_scalar(t));
         if (t.is_bool()) {
             body().write_byte((uint8_t)bits);
