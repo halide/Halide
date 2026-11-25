@@ -1437,10 +1437,8 @@ private:
         };
 
         // A reduction to out_lanes > 1 reduces dim 1 of an [out_lanes, factor]
-        // tile, so both must be powers of two. Other shapes, and reductions
-        // with no Tile IR identity, are scalarized.
-        if ((out_lanes != 1 && !is_tile_shape(out_lanes, factor)) ||
-            op->op == VectorReduce::SaturatingAdd) {
+        // tile, so both must be powers of two. Other shapes are scalarized.
+        if (out_lanes != 1 && !is_tile_shape(out_lanes, factor)) {
             Expr value = Variable::make(op->value.type(), unique_name('t'));
             std::vector<Expr> lanes;
             for (int outer = 0; outer < out_lanes; outer++) {
