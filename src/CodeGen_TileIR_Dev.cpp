@@ -508,8 +508,8 @@ private:
         }
     }
 
-    // Begin a block scope: swap the encoder to a temporary one, reset op_count.
-    // Returns saved state (encoder bytes, op_count, ssa_id) for restoration.
+    // The outer encoder, op count, SSA ids, and token, saved while emitting a
+    // region's block.
     struct BlockScope {
         Encoder saved_body;
         uint32_t saved_op_count;
@@ -695,11 +695,10 @@ private:
             lanes *= 2;
             std::vector<uint32_t> next;
             for (size_t i = 0; i < pieces.size(); i += 2) {
-                next.push_back(alloc_id());
-                emit_op(OpCatOp, {type_idx(elem_t.with_lanes(lanes)),
-                                  0,  // dim
-                                  pieces[i],
-                                  pieces[i + 1]});
+                next.push_back(emit_result_op(OpCatOp, {type_idx(elem_t.with_lanes(lanes)),
+                                                        0,  // dim
+                                                        pieces[i],
+                                                        pieces[i + 1]}));
             }
             pieces.swap(next);
         }
@@ -1902,10 +1901,9 @@ private:
             cast(t, fn == "is_inf" ? (a == inf) : (a < inf)).accept(this);
         } else if (fn == "is_nan") {
             uint32_t val = codegen(x);
-            uint32_t id = emit_cmp(CmpNotEqual, x.type(), val, val, CmpUnordered);
-            current_id = id;
-            if (t != Bool(t.lanes())) {
-                current_id = emit_result_op(OpExtIOp, {type_idx(t), SignednessUnsigned, id});
+            current_id = emit_cmp(CmpNotEqual, x.type(), val, val, CmpUnordered);
+            if (!t.is_bool()) {
+                current_id = emit_result_op(OpExtIOp, {type_idx(t), SignednessUnsigned, current_id});
             }
         } else if (op->is_intrinsic(Call::round)) {
             // Round half to even.
