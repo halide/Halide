@@ -138,6 +138,7 @@
 #include <cstdint>
 #include <map>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "Type.h"
@@ -375,18 +376,24 @@ class Encoder {
 public:
     void write_byte(uint8_t b);
     void write_bytes(const uint8_t *data, size_t len);
+    void write_bytes(const Encoder &other) {
+        write_bytes(other.buf.data(), other.buf.size());
+    }
     void write_varint(uint64_t val);
     void write_signed_varint(int64_t val);
-    void write_le_u8(uint8_t val);
-    void write_le_u16(uint16_t val);
-    void write_le_u32(uint32_t val);
-    void write_le_i32(int32_t val);
-    void write_le_i64(int64_t val);
-    void write_le_u64(uint64_t val);
-    void write_le_f32(float val);
-    void write_le_f64(double val);
-    void write_string(const std::string &s);
     void align_to(uint64_t alignment);
+
+    /** Write a fixed-width little-endian integer. */
+    template<typename T>
+    void write_le(T val) {
+        for (size_t i = 0; i < sizeof(T); i++) {
+            write_byte((uint8_t)((uint64_t)val >> (8 * i)));
+        }
+    }
+
+    /** Write a section: its id, size, and alignment, then the aligned
+     * contents. */
+    void write_section(uint8_t id, uint64_t alignment, const Encoder &contents);
 
     const std::vector<uint8_t> &data() const {
         return buf;
@@ -418,8 +425,8 @@ public:
     uint32_t add_tile(const std::vector<int64_t> &shape, uint32_t scalar_type_idx);
     uint32_t add_pointer(uint32_t pointee_type_idx);
     uint32_t add_token();
-    uint32_t add_function(uint32_t num_params, const std::vector<uint32_t> &param_type_idxs,
-                          uint32_t num_results, const std::vector<uint32_t> &result_type_idxs);
+    uint32_t add_function(const std::vector<uint32_t> &param_type_idxs,
+                          const std::vector<uint32_t> &result_type_idxs);
 
     /** Add a tensor_view type:
      *   tensor_view<shape x element_type, strides=[strides]> */
@@ -446,23 +453,26 @@ public:
 private:
     struct TypeEntry {
         TypeTag tag;
-        std::vector<int64_t> shape;
+        // The element type of a tile, pointer, or tensor_view, or the
+        // tensor_view of a partition_view.
         uint32_t aux1 = 0;
-        std::vector<uint32_t> params;
-        uint32_t num_results = 0;
-        std::vector<uint32_t> result_idxs;
-        // tensor_view: shape stored in `shape`, strides stored here.
-        std::vector<int64_t> strides;
-        // partition_view: tile_shape stored here, dim_map stored below.
-        std::vector<int32_t> tile_shape;
-        std::vector<int32_t> dim_map;
+        // Tile and tensor_view shapes, and tensor_view strides.
+        std::vector<int64_t> shape, strides;
+        // Function parameter and result types.
+        std::vector<uint32_t> params, results;
+        // partition_view tile shape and dimension map.
+        std::vector<int32_t> tile_shape, dim_map;
+
+        bool operator<(const TypeEntry &o) const {
+            return std::tie(tag, aux1, shape, strides, params, results, tile_shape, dim_map) <
+                   std::tie(o.tag, o.aux1, o.shape, o.strides, o.params, o.results, o.tile_shape, o.dim_map);
+        }
     };
     std::vector<TypeEntry> types;
-    std::map<std::string, uint32_t> type_map;
+    std::map<TypeEntry, uint32_t> type_map;
 
-    std::string make_key(TypeTag tag, uint32_t aux1 = 0,
-                         const std::vector<int64_t> &shape = {},
-                         const std::vector<uint32_t> &params = {}) const;
+    /** The index of a type, adding it if it is new. */
+    uint32_t intern(const TypeEntry &entry);
 };
 
 /** Constant pool for DenseElements attributes (SectionConstant). */
@@ -510,7 +520,7 @@ public:
     std::vector<Function> functions;
 
     /** Serialize the complete module into output. */
-    void encode(std::vector<char> &output) const;
+    void encode(std::vector<char> &output);
 };
 
 }  // namespace TileIR

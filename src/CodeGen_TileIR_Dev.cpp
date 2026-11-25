@@ -555,7 +555,7 @@ private:
         body().write_varint(1);
         write_list(arg_types);
         body().write_varint(block.op_count);
-        body().write_bytes(block.bytes.data().data(), block.bytes.size());
+        body().write_bytes(block.bytes);
     }
 
     // Get the tile type index for a Halide type. In Tile IR, everything is a tile.
@@ -1370,8 +1370,8 @@ private:
             uint32_t mat = emit_reshape(codegen(op->vectors[0]), module.types.add_tile({rows, *cols}, elem_idx));
             uint32_t id = alloc_id();
             emit_op(OpPermuteOp, {module.types.add_tile({*cols, rows}, elem_idx), 2});
-            body().write_le_i32(1);
-            body().write_le_i32(0);
+            body().write_le<int32_t>(1);
+            body().write_le<int32_t>(0);
             body().write_varint(mat);
             current_id = emit_reshape(id, type_idx(op->type));
         } else if (auto slice = op->is_slice();
@@ -2237,9 +2237,7 @@ public:
             }
         }
 
-        func.func_type_idx = module.types.add_function(
-            static_cast<uint32_t>(param_type_idxs.size()), param_type_idxs,
-            0, {});
+        func.func_type_idx = module.types.add_function(param_type_idxs, {});
 
         // Attach the alignment of each buffer pointer, so tileiras can
         // vectorize the accesses through it.
