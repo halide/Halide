@@ -1576,19 +1576,15 @@ private:
     // This is the path that triggers tileiras to emit actual MMA ops.
     // ---------------------------------------------------------------
 
-    // Emit OpMakeTensorViewOp on a kernel-arg buffer pointer.
-    // shape and strides are static (passed via the type, no dynamic
-    // operands).
+    // A tensor view of a buffer whose shape and strides are all static, so
+    // the dynamic shape and stride operand lists are empty.
     uint32_t emit_make_tensor_view_static(uint32_t buf_id,
                                           uint32_t tensor_view_tidx) {
-        uint32_t out = emit_result_op(OpMakeTensorViewOp, {1,                   // numResults
-                                                           tensor_view_tidx});  // result type
-        // AttrSizedOperandSegments: base (required, 1), dynShape (variadic,
-        // count + ids), dynStrides (variadic, count + ids).
-        write_varints({buf_id,  // base
-                       0,       // dynShape count = 0
-                       0});     // dynStrides count = 0
-        return out;
+        return emit_result_op(OpMakeTensorViewOp, {1,  // numResults
+                                                   tensor_view_tidx,
+                                                   buf_id,
+                                                   0,    // numDynShape
+                                                   0});  // numDynStrides
     }
 
     // Not variadic, so there is no numResults field.
@@ -1770,6 +1766,12 @@ public:
             return ptr_id;
         }
         return emit_assume_div_by(ptr_id, ptr_tile_type_idx(elem_type), align);
+    }
+
+    void emit_kernel_body(const Stmt &s) {
+        s.accept(this);
+        emit_op(OpReturnOp, {0,    // numResults
+                             0});  // numOperands
     }
 
 private:
@@ -2198,38 +2200,30 @@ public:
         // Attach the alignment of each buffer pointer, so tileiras can
         // vectorize the accesses through it.
         std::map<std::string, Parameter> buffer_params;
-        visit_with(stmt.get(), [&](auto *self, const Load *op) {
-                       if (op->param.defined()) {
-                           buffer_params[op->name] = op->param;
-                       }
-                       self->visit_base(op); }, [&](auto *self, const Store *op) {
-                       if (op->param.defined()) {
-                           buffer_params[op->name] = op->param;
-                       }
-                       self->visit_base(op); });
+        auto record_param = [&](const std::string &name, const Parameter &p) {
+            if (p.defined()) {
+                buffer_params[name] = p;
+            }
+        };
+        visit_with(
+            stmt.get(),
+            [&](auto *self, const Load *op) {
+                record_param(op->name, op->param);
+                self->visit_base(op);
+            },
+            [&](auto *self, const Store *op) {
+                record_param(op->name, op->param);
+                self->visit_base(op);
+            });
         for (const auto &arg : args) {
             auto it = buffer_params.find(arg.name);
             if (arg.is_buffer && it != buffer_params.end()) {
                 uint32_t id = emitter.symbol_table.get(arg.name);
-                uint32_t aligned = emitter.emit_assume_aligned_ptr(id, it->second, 0, arg.type);
-                emitter.symbol_table.pop(arg.name);
-                emitter.symbol_table.push(arg.name, aligned);
+                emitter.symbol_table.push(arg.name, emitter.emit_assume_aligned_ptr(id, it->second, 0, arg.type));
             }
         }
 
-        // Rewrite Euclidean Div/Mod into div_round_to_zero / mod_round_to_zero
-        // plus sign correction, so the emitter can use Tile IR's truncating
-        // DivIOp/RemIOp directly.
-        stmt = LowerEuclideanDivMod()(stmt);
-
-        // Emit the body
-        stmt.accept(&emitter);
-
-        // ReturnOp (isVariadic due to Variadic operands): numResults + numOperands
-        func.body.write_varint(static_cast<uint64_t>(OpReturnOp));
-        func.body.write_varint(0);  // numResults = 0
-        func.body.write_varint(0);  // numOperands = 0
-
+        emitter.emit_kernel_body(LowerEuclideanDivMod()(stmt));
         module.functions.push_back(std::move(func));
     }
 
