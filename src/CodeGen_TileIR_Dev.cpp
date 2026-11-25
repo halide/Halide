@@ -64,9 +64,7 @@ class LowerEuclideanDivMod : public IRMutator {
 class LowerMma : public IRMutator {
     using IRMutator::visit;
 
-    // Stack of enclosing For loop names (Serial/Unrolled), needed so the
-    // Store visitor can decompose addresses in terms of the innermost
-    // loop variable.
+    // Enclosing Serial/Unrolled loop names, innermost last.
     std::vector<std::string> for_stack;
 
     Stmt visit(const For *op) override {
@@ -80,334 +78,186 @@ class LowerMma : public IRMutator {
         return IRMutator::visit(op);
     }
 
-    // Peel off casts / bitcasts that only change element type.
     static Expr strip_cast(const Expr &e) {
-        if (auto c = e.as<Cast>()) return c->value;
-        return e;
+        const Cast *c = e.as<Cast>();
+        return c ? c->value : e;
     }
 
     // Split a simplify()'d expression into a (non-const part) + (const).
-    // The simplifier canonicalizes Add/Sub trees so any constant lands
-    // on the right of the root Add, which makes this a simple peek.
-    static void split_off_const(const Expr &e_in,
-                                Expr &non_const_part,
-                                int64_t &const_part) {
+    static void split_off_const(const Expr &e_in, Expr &non_const_part, int64_t &const_part) {
         Expr e = simplify(e_in);
-        if (const IntImm *c = e.as<IntImm>()) {
-            const_part = c->value;
+        const Add *a = e.as<Add>();
+        if (auto c = as_const_int(e)) {
+            const_part = *c;
             non_const_part = make_zero(e.type());
-            return;
+        } else if (auto c = a ? as_const_int(a->b) : std::nullopt) {
+            const_part = *c;
+            non_const_part = a->a;
+        } else {
+            const_part = 0;
+            non_const_part = e;
         }
-        if (const Add *a = e.as<Add>()) {
-            if (const IntImm *c = a->b.as<IntImm>()) {
-                const_part = c->value;
-                non_const_part = a->a;
-                return;
-            }
-        }
-        const_part = 0;
-        non_const_part = e;
     }
 
-    // Decompose `e` as a*var + b where a doesn't depend on var. Returns
-    // false if e isn't linear in var.
-    static bool linear_decomp(const Expr &e, const std::string &var,
-                              Expr &a, Expr &b) {
-        if (!expr_uses_var(e, var)) {
-            a = make_zero(e.type());
-            b = e;
+    // Decompose e as a * var + b, where a and b don't depend on var.
+    static bool linear_decomp(const Expr &e, const std::string &var, Expr &a, Expr &b) {
+        b = simplify(substitute(var, make_zero(e.type()), e));
+        a = simplify(substitute(var, make_one(e.type()), e) - b);
+        return is_const_zero(simplify(e - (a * Variable::make(e.type(), var) + b)));
+    }
+
+    // Decompose base as tile * (extent * stride) + offset. The tile
+    // coordinate is either an exact quotient, or a free variable of base
+    // with coefficient extent * stride.
+    static bool tile_coord(const Expr &base, int extent, const Expr &stride,
+                           Expr &tile, Expr &offset) {
+        Expr divisor = simplify(IntImm::make(Int(32), extent) * stride);
+        tile = simplify(base / divisor);
+        offset = make_zero(Int(32));
+        if (is_const_zero(simplify(base - tile * divisor))) {
             return true;
         }
-        if (auto v = e.as<Variable>()) {
-            if (v->name == var) {
-                a = make_one(e.type());
-                b = make_zero(e.type());
+        std::vector<std::string> vars;
+        visit_with(base, [&](auto *, const Variable *v) {
+            if (std::find(vars.begin(), vars.end(), v->name) == vars.end()) {
+                vars.push_back(v->name);
+            }
+        });
+        for (const std::string &v : vars) {
+            Expr coeff;
+            if (linear_decomp(base, v, coeff, offset) &&
+                is_const_zero(simplify(coeff - divisor))) {
+                tile = Variable::make(Int(32), v);
                 return true;
             }
-            return false;
-        }
-        if (auto add = e.as<Add>()) {
-            Expr a1, b1, a2, b2;
-            if (!linear_decomp(add->a, var, a1, b1)) return false;
-            if (!linear_decomp(add->b, var, a2, b2)) return false;
-            a = simplify(a1 + a2);
-            b = simplify(b1 + b2);
-            return true;
-        }
-        if (auto sub = e.as<Sub>()) {
-            Expr a1, b1, a2, b2;
-            if (!linear_decomp(sub->a, var, a1, b1)) return false;
-            if (!linear_decomp(sub->b, var, a2, b2)) return false;
-            a = simplify(a1 - a2);
-            b = simplify(b1 - b2);
-            return true;
-        }
-        if (auto mul = e.as<Mul>()) {
-            Expr a1, b1, a2, b2;
-            if (!linear_decomp(mul->a, var, a1, b1)) return false;
-            if (!linear_decomp(mul->b, var, a2, b2)) return false;
-            // (a1*v + b1)(a2*v + b2) — quadratic unless a1*a2 == 0.
-            if (!is_const_zero(simplify(a1 * a2))) return false;
-            a = simplify(a1 * b2 + a2 * b1);
-            b = simplify(b1 * b2);
-            return true;
         }
         return false;
     }
 
-    Stmt visit(const Store *store_op) override {
+    Expr match_mma(const Store *store) {
         auto fail = [&](const char *why) {
-            debug(3) << "LowerMma: not matching " << store_op->name << ": " << why << "\n";
+            debug(3) << "LowerMma: not matching " << store->name << ": " << why << "\n";
+            return Expr();
         };
-        const Add *add = store_op->value.as<Add>();
-        if (!add) { fail("not Add"); return IRMutator::visit(store_op); }
-
-        Expr a_stripped = strip_cast(add->a);
-        Expr b_stripped = strip_cast(add->b);
-
-        const VectorReduce *vr = nullptr;
-        Expr acc_side;
-        if (auto *v = a_stripped.as<VectorReduce>()) { vr = v; acc_side = b_stripped; }
-        else if (auto *v = b_stripped.as<VectorReduce>()) { vr = v; acc_side = a_stripped; }
-        if (!vr || vr->op != VectorReduce::Add) { fail("no VectorReduce::Add"); return IRMutator::visit(store_op); }
-
-        // acc must be a Load of the same buffer at the same index.
-        const Load *acc_ld = acc_side.as<Load>();
-        if (!acc_ld || acc_ld->name != store_op->name) { fail("acc not self-load"); return IRMutator::visit(store_op); }
-        if (!equal(acc_ld->index, store_op->index)) { fail("acc idx mismatch"); return IRMutator::visit(store_op); }
-
-        // The body of the reduce should be Mul(lhs, rhs).
-        const Mul *mul = vr->value.as<Mul>();
-        if (!mul) { fail("reduce body not Mul"); return IRMutator::visit(store_op); }
-
-        int MN = vr->type.lanes();
-        int MNK = mul->type.lanes();
-        if (MN == 0 || MNK % MN != 0) { fail("MN/MNK mismatch"); return IRMutator::visit(store_op); }
-        int K = MNK / MN;
-        Halide::Type acc_type = vr->type;
-        debug(3) << "LowerMma: MN=" << MN << " MNK=" << MNK << " K=" << K << "\n";
-
-        // Each operand is a (possibly cast, broadcast, or transposed) load.
-        // In lane order (k, n, m) from innermost out, A doesn't depend on n
-        // and B doesn't depend on m.
-        MultiRamp lhs_mr, rhs_mr;
-        const Load *lhs_ld = is_load_of_multiramp(mul->a, Scope<Expr>::empty_scope(), &lhs_mr);
-        const Load *rhs_ld = is_load_of_multiramp(mul->b, Scope<Expr>::empty_scope(), &rhs_mr);
-        if (!lhs_ld || !rhs_ld) { fail("A or B not Load of multiramp"); return IRMutator::visit(store_op); }
-
-        const Load *A_ld = nullptr, *B_ld = nullptr;
-        Expr A_base, A_os, A_is, B_ib, B_is, B_os;
-        int M = 0, N = 0;
-        for (int m = 1; m <= MN && !A_ld; m++) {
-            if (MN % m != 0) continue;
-            int n = MN / m;
-            std::vector<int> shape{K, n, m};
-            std::vector<Expr> ls, rs;
-            if (!lhs_mr.strides_for_shape(shape, &ls) ||
-                !rhs_mr.strides_for_shape(shape, &rs)) {
-                continue;
-            }
-            auto is_a = [](const std::vector<Expr> &s) {
-                return is_const_zero(s[1]) && !is_const_zero(s[0]) && !is_const_zero(s[2]);
-            };
-            auto is_b = [](const std::vector<Expr> &s) {
-                return is_const_zero(s[2]) && !is_const_zero(s[0]) && !is_const_zero(s[1]);
-            };
-            const MultiRamp *a_mr = nullptr, *b_mr = nullptr;
-            const std::vector<Expr> *as = nullptr, *bs = nullptr;
-            if (is_a(ls) && is_b(rs)) {
-                A_ld = lhs_ld, a_mr = &lhs_mr, as = &ls;
-                B_ld = rhs_ld, b_mr = &rhs_mr, bs = &rs;
-            } else if (is_a(rs) && is_b(ls)) {
-                A_ld = rhs_ld, a_mr = &rhs_mr, as = &rs;
-                B_ld = lhs_ld, b_mr = &lhs_mr, bs = &ls;
-            } else {
-                continue;
-            }
-            M = m;
-            N = n;
-            A_base = a_mr->base;
-            A_is = (*as)[0];
-            A_os = (*as)[2];
-            B_ib = b_mr->base;
-            B_is = (*bs)[0];
-            B_os = (*bs)[1];
+        if (for_stack.empty()) {
+            return fail("not in a serial loop");
         }
-        if (!A_ld) { fail("operands are not an MxK by KxN matrix multiply"); return IRMutator::visit(store_op); }
-        if (!is_const_one(A_ld->predicate) || !is_const_one(B_ld->predicate)) {
-            fail("predicated operand load");
-            return IRMutator::visit(store_op);
-        }
-        debug(3) << "LowerMma: M=" << M << " N=" << N << " K=" << K << "\n";
-
-        // Pass the matrix-load *structure* through to the codegen as a
-        // Call intrinsic. The Tile IR backend will build a TMA-style
-        // tensor_view + partition_view per matrix and emit a single
-        // OpLoadViewTkoOp per matrix, which is what tileiras needs to
-        // actually fold into MMA.
-        //
-        // For the partition_view path we need to express the per-tile
-        // base as `tile_coord_axis * tile_extent_axis * stride_axis`
-        // (so we can divide each axis-base by `(tile_extent * stride)`
-        // to recover the tile coord). Verify this decomposition holds.
-        Halide::Type A_elem = A_ld->type.element_of();
-        Halide::Type B_elem = B_ld->type.element_of();
-
-        // Try to decompose `base` as `tile_coord * (tile_extent*stride)
-        // + extra_offset`. First try the easy "exact divide" case (works
-        // when there are no symbolic input mins). If that fails, look
-        // for a free Variable in `base` whose coefficient under
-        // linear_decomp equals `tile_extent*stride` — that's the tile
-        // coord, and the rest is a flat-element offset that the codegen
-        // will fold into the buffer ptr via OffsetOp.
-        auto try_tile_coord = [&](const Expr &base, int tile_extent,
-                                  const Expr &stride,
-                                  Expr &tile_coord,
-                                  Expr &extra_offset) -> bool {
-            Expr divisor = simplify(IntImm::make(Int(32), tile_extent) * stride);
-            Expr coord = simplify(base / divisor);
-            Expr residual = simplify(base - coord * divisor);
-            if (is_const_zero(residual)) {
-                tile_coord = coord;
-                extra_offset = make_zero(Int(32));
-                return true;
-            }
-            // Walk `base`, collect free Variable names, try each as the
-            // candidate tile-coord variable.
-            class FindVars : public IRVisitor {
-            public:
-                std::vector<std::string> names;
-                using IRVisitor::visit;
-                void visit(const Variable *v) override {
-                    if (std::find(names.begin(), names.end(), v->name) ==
-                        names.end()) {
-                        names.push_back(v->name);
-                    }
-                }
-            } finder;
-            base.accept(&finder);
-            for (const std::string &vname : finder.names) {
-                Expr a, b;
-                if (!linear_decomp(base, vname, a, b)) continue;
-                Expr diff = simplify(a - divisor);
-                if (!is_const_zero(diff)) continue;
-                tile_coord = Variable::make(Int(32), vname);
-                extra_offset = b;
-                return true;
-            }
-            return false;
-        };
-
-        // Identify the innermost enclosing Serial loop variable so we
-        // can split B_ib into a K-tile contribution (varies with the
-        // loop var) and an N-tile contribution (doesn't).
-        if (for_stack.empty()) return IRMutator::visit(store_op);
         const std::string &loop_var = for_stack.back();
+        Expr lv = Variable::make(Int(32), loop_var);
 
-        // The K-tile part of A's base is the part that varies with loop_var.
-        Expr A_k_coeff, A_ob;
-        if (!linear_decomp(A_base, loop_var, A_k_coeff, A_ob)) {
-            debug(3) << "LowerMma fail: linear_decomp A_base=" << A_base << " loop_var=" << loop_var << "\n";
-            return IRMutator::visit(store_op);
+        const Add *add = store->value.as<Add>();
+        if (!add) {
+            return fail("not an Add");
         }
-        Expr A_ib = simplify(A_k_coeff * Variable::make(Int(32), loop_var));
+        Expr reduce = strip_cast(add->a), acc = strip_cast(add->b);
+        if (!reduce.as<VectorReduce>()) {
+            std::swap(reduce, acc);
+        }
+        const VectorReduce *vr = reduce.as<VectorReduce>();
+        const Mul *mul = (vr && vr->op == VectorReduce::Add) ? vr->value.as<Mul>() : nullptr;
+        if (!mul) {
+            return fail("not a sum of products");
+        }
+        const Load *acc_ld = acc.as<Load>();
+        if (!acc_ld || acc_ld->name != store->name || !equal(acc_ld->index, store->index)) {
+            return fail("not accumulating into the stored location");
+        }
+        const int MN = vr->type.lanes();
+        if (mul->type.lanes() % MN) {
+            return fail("reduction factor mismatch");
+        }
+        const int K = mul->type.lanes() / MN;
 
-        Expr A_i_tile, A_k_tile, A_i_extra, A_k_extra;
-        if (!try_tile_coord(A_ob, M, A_os, A_i_tile, A_i_extra)) {
-            debug(3) << "LowerMma fail: A_ob tile_coord A_ob=" << A_ob << " M=" << M << " A_os=" << A_os << "\n";
-            return IRMutator::visit(store_op);
+        // Each operand is a load of a multiramp. In lane order (k, n, m) from
+        // innermost out, A doesn't depend on n and B doesn't depend on m.
+        MultiRamp mr[2];
+        const Load *ld[2] = {is_load_of_multiramp(mul->a, Scope<Expr>::empty_scope(), &mr[0]),
+                             is_load_of_multiramp(mul->b, Scope<Expr>::empty_scope(), &mr[1])};
+        if (!ld[0] || !ld[1]) {
+            return fail("operands are not loads of multiramps");
         }
-        if (!try_tile_coord(A_ib, K, A_is, A_k_tile, A_k_extra)) {
-            debug(3) << "LowerMma fail: A_ib tile_coord A_ib=" << A_ib << " K=" << K << " A_is=" << A_is << "\n";
-            return IRMutator::visit(store_op);
+        int a_idx = -1, M = 0, N = 0;
+        std::vector<Expr> s[2];
+        for (int m = 1; m <= MN && a_idx < 0; m++) {
+            const int n = MN / m;
+            if (MN % m ||
+                !mr[0].strides_for_shape({K, n, m}, &s[0]) ||
+                !mr[1].strides_for_shape({K, n, m}, &s[1])) {
+                continue;
+            }
+            for (int i = 0; i < 2; i++) {
+                const std::vector<Expr> &sa = s[i], &sb = s[1 - i];
+                if (is_const_zero(sa[1]) && !is_const_zero(sa[0]) && !is_const_zero(sa[2]) &&
+                    is_const_zero(sb[2]) && !is_const_zero(sb[0]) && !is_const_zero(sb[1])) {
+                    a_idx = i;
+                    M = m;
+                    N = n;
+                }
+            }
         }
-        // Combined extra-offset for A is the sum of the two axes' residuals.
-        Expr A_extra = simplify(A_i_extra + A_k_extra);
+        if (a_idx < 0) {
+            return fail("operands are not an MxK by KxN matrix multiply");
+        }
+        const int b_idx = 1 - a_idx;
+        const Load *A_ld = ld[a_idx], *B_ld = ld[b_idx];
+        if (!is_const_one(A_ld->predicate) || !is_const_one(B_ld->predicate)) {
+            return fail("predicated operand load");
+        }
+        const Expr &A_is = s[a_idx][0], &A_os = s[a_idx][2];
+        const Expr &B_is = s[b_idx][0], &B_os = s[b_idx][1];
 
-        // B_ib = K_tile * (K * B_is) + N_tile * (N * B_os).
-        // K-tile is the part that varies with `loop_var`; N-tile is the
-        // residual. Use a linear decomposition rather than `%` so we
-        // don't depend on the simplifier knowing the bound on N_tile.
-        Expr B_a_loop, B_b_loop;
-        if (!linear_decomp(B_ib, loop_var, B_a_loop, B_b_loop)) {
-            debug(3) << "LowerMma fail: linear_decomp B_ib=" << B_ib << " loop_var=" << loop_var << "\n";
-            return IRMutator::visit(store_op);
-        }
-        // B_a_loop is the coefficient of `loop_var` in B_ib (as a
-        // const-or-no-loop-var expr), and B_b_loop is the rest.
-        Expr K_axis_total_stride = simplify(IntImm::make(Int(32), K) * B_is);
-        Expr N_axis_total_stride = simplify(IntImm::make(Int(32), N) * B_os);
-        // K_tile = B_a_loop / (K * B_is) * loop_var  (= loop_var when
-        //   coefficient matches exactly).
-        // The general form we accept:
-        //   B_ib = (c1 * loop_var + c2) * (K * B_is)  // K-tile address
-        //         + N_tile_expr * (N * B_os)           // N-tile address
-        //         + extra                               // pointer offset
-        // where c1, c2 are non-negative integer constants. c1 > 1 falls
-        // out of `unroll(ko, c1)` schedules: each loop iteration covers
-        // c1 K-tiles back-to-back.
-        const IntImm *Kis_imm = K_axis_total_stride.as<IntImm>();
-        if (!Kis_imm) {
-            debug(3) << "LowerMma fail: K_axis_total_stride non-const " << K_axis_total_stride << "\n";
-            return IRMutator::visit(store_op);
-        }
-        int64_t Kis = Kis_imm->value;
-
-        Expr B_a_loop_s = simplify(B_a_loop);
-        const IntImm *a_imm = B_a_loop_s.as<IntImm>();
-        if (!a_imm || a_imm->value <= 0 || Kis <= 0 || a_imm->value % Kis != 0) {
-            debug(3) << "LowerMma fail: B_a_loop=" << B_a_loop_s
-                                 << " not a positive integer multiple of K*B_is=" << Kis << "\n";
-            return IRMutator::visit(store_op);
-        }
-        int64_t c1 = a_imm->value / Kis;
-
-        // Pull the constant integer part out of B_b_loop, then fold any
-        // K-aligned portion of it into c2.
-        int64_t b_const = 0;
-        Expr b_no_const;
-        split_off_const(B_b_loop, b_no_const, b_const);
-        int64_t c2 = b_const / Kis;
-        int64_t b_const_residual = b_const - c2 * Kis;
-        Expr B_n_input = b_no_const;
-        if (b_const_residual != 0) {
-            B_n_input = simplify(B_n_input + IntImm::make(Int(32), b_const_residual));
-        }
-
-        Expr B_k_tile;
-        if (c1 == 1 && c2 == 0) {
-            B_k_tile = Variable::make(Int(32), loop_var);
-        } else {
-            Expr lv = Variable::make(Int(32), loop_var);
-            B_k_tile = simplify(IntImm::make(Int(32), c1) * lv +
-                                IntImm::make(Int(32), c2));
+        // A's base is i_tile * M * A_os + k_tile * K * A_is + A_extra, where
+        // only the k term depends on the loop variable.
+        Expr A_k_coeff, A_ob, A_i_tile, A_k_tile, A_i_extra, A_k_extra;
+        if (!linear_decomp(mr[a_idx].base, loop_var, A_k_coeff, A_ob) ||
+            !tile_coord(A_ob, M, A_os, A_i_tile, A_i_extra) ||
+            !tile_coord(simplify(A_k_coeff * lv), K, A_is, A_k_tile, A_k_extra)) {
+            return fail("can't find A's tile coordinates");
         }
 
-        Expr B_n_tile, B_n_extra;
-        if (!try_tile_coord(B_n_input, N, B_os, B_n_tile, B_n_extra)) {
-            debug(3) << "LowerMma fail: B_n tile_coord B_n_input=" << B_n_input << " N=" << N << " B_os=" << B_os << "\n";
-            return IRMutator::visit(store_op);
+        // B's base is (c1 * loop_var + c2) * K * B_is + n_tile * N * B_os +
+        // B_extra, for integer constants c1 > 0 and c2. c1 > 1 comes from
+        // unrolling the loop over k tiles.
+        Expr B_k_coeff, B_rest;
+        auto k_stride = as_const_int(simplify(K * B_is));
+        if (!k_stride || *k_stride <= 0 ||
+            !linear_decomp(mr[b_idx].base, loop_var, B_k_coeff, B_rest)) {
+            return fail("can't find B's k tile coordinate");
         }
-        Expr B_extra = B_n_extra;
+        auto c1 = as_const_int(B_k_coeff);
+        if (!c1 || *c1 <= 0 || *c1 % *k_stride) {
+            return fail("B's k tile coordinate is not a positive multiple of the loop variable");
+        }
+        int64_t b_const;
+        split_off_const(B_rest, B_rest, b_const);
+        const int64_t c2 = b_const / *k_stride;
+        if (int64_t residual = b_const - c2 * *k_stride) {
+            B_rest = simplify(B_rest + IntImm::make(Int(32), residual));
+        }
+        Expr B_k_tile = simplify(IntImm::make(Int(32), *c1 / *k_stride) * lv + IntImm::make(Int(32), c2));
+        Expr B_n_tile, B_extra;
+        if (!tile_coord(B_rest, N, B_os, B_n_tile, B_extra)) {
+            return fail("can't find B's n tile coordinate");
+        }
 
         // See TileIR_Emitter::mmaf_num_args for the argument layout.
-        Expr A_id_load = Load::make(A_elem, A_ld->name, IntImm::make(Int(32), 0),
-                                    A_ld->image, A_ld->param,
-                                    const_true(), ModulusRemainder(), false);
-        Expr B_id_load = Load::make(B_elem, B_ld->name, IntImm::make(Int(32), 0),
-                                    B_ld->image, B_ld->param,
-                                    const_true(), ModulusRemainder(), false);
-        Expr mma_call = Call::make(acc_type, "tile_ir_mmaf",
-            {A_id_load, A_i_tile, A_k_tile, A_os, A_is, A_extra,
-             B_id_load, B_k_tile, B_n_tile, B_is, B_os, B_extra,
-             acc_side,
-             IntImm::make(Int(32), M),
-             IntImm::make(Int(32), K),
-             IntImm::make(Int(32), N)},
-            Call::Intrinsic);
+        auto buffer_ref = [](const Load *l) {
+            return Load::make(l->type.element_of(), l->name, 0, l->image, l->param,
+                              const_true(), ModulusRemainder(), false);
+        };
+        return Call::make(vr->type, "tile_ir_mmaf",
+                          {buffer_ref(A_ld), A_i_tile, A_k_tile, A_os, A_is, simplify(A_i_extra + A_k_extra),
+                           buffer_ref(B_ld), B_k_tile, B_n_tile, B_is, B_os, B_extra,
+                           acc, M, K, N},
+                          Call::Intrinsic);
+    }
 
-        return store_op->with(mma_call, store_op->index, store_op->predicate,
-                              store_op->alignment);
+    Stmt visit(const Store *op) override {
+        Expr mma = match_mma(op);
+        if (mma.defined()) {
+            return op->with(mma, op->index, op->predicate, op->alignment);
+        }
+        return IRMutator::visit(op);
     }
 };
 
@@ -609,10 +459,25 @@ private:
         return function.alloc_id();
     }
 
-    // Write an opcode varint and increment the op counter.
-    void emit_op(Opcode opcode) {
+    // Write an opcode and the op's leading varint fields.
+    void emit_op(Opcode opcode, std::initializer_list<uint64_t> fields = {}) {
         body().write_varint(static_cast<uint64_t>(opcode));
+        write_varints(fields);
         op_count++;
+    }
+
+    void write_varints(std::initializer_list<uint64_t> fields) {
+        for (uint64_t f : fields) {
+            body().write_varint(f);
+        }
+    }
+
+    // A count followed by that many varints.
+    void write_list(const std::vector<uint32_t> &vals) {
+        body().write_varint(vals.size());
+        for (uint32_t v : vals) {
+            body().write_varint(v);
+        }
     }
 
     // Begin a block scope: swap the encoder to a temporary one, reset op_count.
@@ -661,10 +526,7 @@ private:
     // numBlocks | numArgs | argTypes | numOps | ops
     void write_region(const CapturedBlock &block, const std::vector<uint32_t> &arg_types = {}) {
         body().write_varint(1);
-        body().write_varint(arg_types.size());
-        for (uint32_t t : arg_types) {
-            body().write_varint(t);
-        }
+        write_list(arg_types);
         body().write_varint(block.op_count);
         body().write_bytes(block.bytes.data().data(), block.bytes.size());
     }
@@ -694,15 +556,14 @@ private:
     // the op.
     uint32_t emit_binop(Opcode op, const Halide::Type &t, uint32_t lhs, uint32_t rhs) {
         uint32_t id = alloc_id();
-        emit_op(op);
-        body().write_varint(type_idx(t));
+        emit_op(op, {type_idx(t)});
         switch (op) {
         case OpAddFOp:
         case OpSubFOp:
         case OpMulFOp:
         case OpDivFOp:
-            body().write_varint(0);  // flags
-            body().write_varint(RoundNearestEven);
+            write_varints({0,  // flags
+                           RoundNearestEven});
             break;
         case OpAddIOp:
         case OpSubIOp:
@@ -713,8 +574,7 @@ private:
             body().write_varint(0);  // flags
             break;
         case OpDivIOp:
-            body().write_varint(signedness(t));
-            body().write_varint(RoundZero);
+            write_varints({signedness(t), RoundZero});
             break;
         case OpRemIOp:
         case OpMinIOp:
@@ -725,8 +585,7 @@ private:
         default:
             break;
         }
-        body().write_varint(lhs);
-        body().write_varint(rhs);
+        write_varints({lhs, rhs});
         return id;
     }
 
@@ -746,12 +605,11 @@ private:
     // op.
     uint32_t emit_unary(Opcode op, const Halide::Type &t, uint32_t src) {
         uint32_t id = alloc_id();
-        emit_op(op);
-        body().write_varint(type_idx(t));
+        emit_op(op, {type_idx(t)});
         switch (op) {
         case OpSqrtOp:
-            body().write_varint(0);  // flags
-            body().write_varint(RoundNearestEven);
+            write_varints({0,  // flags
+                           RoundNearestEven});
             break;
         case OpRsqrtOp:
             body().write_varint(0);  // flags
@@ -782,12 +640,11 @@ private:
     uint32_t emit_extract_1d(const Halide::Type &elem_t, int lanes, uint32_t src_id, int index) {
         uint32_t idx = emit_constant_int(Int(32), index);
         uint32_t id = alloc_id();
-        emit_op(OpExtractOp);
-        body().write_varint(1);  // numResults
-        body().write_varint(type_idx_1d(elem_t, lanes));
-        body().write_varint(2);  // numOperands
-        body().write_varint(src_id);
-        body().write_varint(idx);
+        emit_op(OpExtractOp, {1,  // numResults
+                              type_idx_1d(elem_t, lanes),
+                              2,  // numOperands
+                              src_id,
+                              idx});
         return id;
     }
 
@@ -821,11 +678,10 @@ private:
             std::vector<uint32_t> next;
             for (size_t i = 0; i < pieces.size(); i += 2) {
                 next.push_back(alloc_id());
-                emit_op(OpCatOp);
-                body().write_varint(type_idx(elem_t.with_lanes(lanes)));
-                body().write_varint(0);  // dim
-                body().write_varint(pieces[i]);
-                body().write_varint(pieces[i + 1]);
+                emit_op(OpCatOp, {type_idx(elem_t.with_lanes(lanes)),
+                                  0,  // dim
+                                  pieces[i],
+                                  pieces[i + 1]});
             }
             pieces.swap(next);
         }
@@ -836,8 +692,7 @@ private:
     // Format: opcode | resultType | value_attr(self-contained DenseElements)
     uint32_t emit_constant_int(const Halide::Type &t, int64_t value) {
         uint32_t id = alloc_id();
-        emit_op(OpConstantOp);
-        body().write_varint(type_idx(t));
+        emit_op(OpConstantOp, {type_idx(t)});
         // DenseIntOrFPElementsAttr: just the constant pool index (not self-contained;
         // the type is inferred from the result type via AllTypesMatch constraint).
 
@@ -863,8 +718,7 @@ private:
 
     uint32_t emit_constant_float(const Halide::Type &t, double value) {
         uint32_t id = alloc_id();
-        emit_op(OpConstantOp);
-        body().write_varint(type_idx(t));
+        emit_op(OpConstantOp, {type_idx(t)});
 
         std::vector<uint8_t> raw;
         if (t.bits() == 64) {
@@ -923,28 +777,18 @@ private:
         }
         current_id = alloc_id();
         if (src.is_float() && dst.is_float()) {
-            emit_op(OpFToFOp);
-            body().write_varint(type_idx(dst));
-            body().write_varint(RoundNearestEven);
+            emit_op(OpFToFOp, {type_idx(dst), RoundNearestEven});
         } else if (dst.is_float()) {
-            emit_op(OpIToFOp);
-            body().write_varint(type_idx(dst));
-            body().write_varint(signedness(src));
-            body().write_varint(RoundNearestEven);
+            emit_op(OpIToFOp, {type_idx(dst), signedness(src), RoundNearestEven});
         } else if (src.is_float()) {
-            emit_op(OpFToIOp);
-            body().write_varint(type_idx(dst));
-            body().write_varint(0);  // flags
-            body().write_varint(signedness(dst));
-            body().write_varint(RoundNearestIntToZero);
+            emit_op(OpFToIOp, {type_idx(dst),
+                               0,  // flags
+                               signedness(dst),
+                               RoundNearestIntToZero});
         } else if (dst.bits() > src.bits()) {
-            emit_op(OpExtIOp);
-            body().write_varint(type_idx(dst));
-            body().write_varint(signedness(src));
+            emit_op(OpExtIOp, {type_idx(dst), signedness(src)});
         } else {
-            emit_op(OpTruncIOp);
-            body().write_varint(type_idx(dst));
-            body().write_varint(OverflowNone);
+            emit_op(OpTruncIOp, {type_idx(dst), OverflowNone});
         }
         body().write_varint(val_id);
     }
@@ -987,12 +831,9 @@ private:
     uint32_t emit_cmp(ComparisonPredicate pred, const Halide::Type &operand_t, uint32_t a, uint32_t b,
                       ComparisonOrdering ordering = CmpOrdered) {
         uint32_t id = alloc_id();
-        emit_op(operand_t.is_float() ? OpCmpFOp : OpCmpIOp);
-        body().write_varint(type_idx(Bool(operand_t.lanes())));
-        body().write_varint(pred);
-        body().write_varint(operand_t.is_float() ? (uint32_t)ordering : signedness(operand_t));
-        body().write_varint(a);
-        body().write_varint(b);
+        const bool f = operand_t.is_float();
+        emit_op(f ? OpCmpFOp : OpCmpIOp, {type_idx(Bool(operand_t.lanes())), pred,
+                                          f ? (uint32_t)ordering : signedness(operand_t), a, b});
         return id;
     }
 
@@ -1049,11 +890,7 @@ private:
         uint32_t fv = current_id;
         // SelectOp: resultType | cond | true | false (no attrs)
         uint32_t id = alloc_id();
-        emit_op(OpSelectOp);
-        body().write_varint(type_idx(op->type));
-        body().write_varint(cond);
-        body().write_varint(tv);
-        body().write_varint(fv);
+        emit_op(OpSelectOp, {type_idx(op->type), cond, tv, fv});
         current_id = id;
     }
 
@@ -1085,8 +922,7 @@ private:
 
         uint32_t elem_idx = module.types.add_scalar(t.element_of());
         uint32_t iota = alloc_id();
-        emit_op(OpIotaOp);
-        body().write_varint(module.types.add_tile({n}, elem_idx));
+        emit_op(OpIotaOp, {module.types.add_tile({n}, elem_idx)});
         uint32_t col = emit_reshape(iota, module.types.add_tile({n, 1}, elem_idx));
         uint32_t rows = emit_broadcast_op(col, module.types.add_tile({n, m}, elem_idx));
         rows = emit_reshape(rows, type_idx(t));
@@ -1108,8 +944,7 @@ private:
         uint32_t base = emit_broadcast(t, codegen(op->base));
         uint32_t stride = emit_broadcast(t, codegen(op->stride));
         uint32_t iota = alloc_id();
-        emit_op(OpIotaOp);
-        body().write_varint(type_idx(t));
+        emit_op(OpIotaOp, {type_idx(t)});
         uint32_t scaled = emit_binop(t.is_float() ? OpMulFOp : OpMulIOp, t, iota, stride);
         current_id = emit_binop(t.is_float() ? OpAddFOp : OpAddIOp, t, scaled, base);
     }
@@ -1140,8 +975,7 @@ private:
     // Emit a MakeTokenOp producing a fresh token SSA value.
     uint32_t emit_make_token() {
         uint32_t id = alloc_id();
-        emit_op(OpMakeTokenOp);
-        body().write_varint(module.types.add_token());
+        emit_op(OpMakeTokenOp, {module.types.add_token()});
         return id;
     }
 
@@ -1157,13 +991,24 @@ private:
     //   bit 0 = memory_scope, bit 1 = optimization_hints,
     //   bit 2 = mask, bit 3 = paddingValue, bit 4 = token.
     static constexpr uint32_t LoadFlagMask = 0x4;
-    static constexpr uint32_t LoadFlagPadding = 0x8;
     static constexpr uint32_t LoadFlagToken = 0x10;
     // StorePtrTkoOp flags:
     //   bit 0 = memory_scope, bit 1 = optimization_hints,
     //   bit 2 = mask, bit 3 = token.
     static constexpr uint32_t StoreFlagMask = 0x4;
     static constexpr uint32_t StoreFlagToken = 0x8;
+
+    // Optional operands are UINT32_MAX when absent. Their presence is
+    // recorded in the op's flags.
+    static uint32_t flag_if_present(uint32_t id, uint32_t flag) {
+        return id == UINT32_MAX ? 0 : flag;
+    }
+
+    void write_if_present(uint32_t id) {
+        if (id != UINT32_MAX) {
+            body().write_varint(id);
+        }
+    }
 
     // mask_id: UINT32_MAX = no mask; otherwise a tile<Nxi1> SSA id
     //   matching the result/value lane count.
@@ -1172,21 +1017,12 @@ private:
         uint32_t result_id = alloc_id();
         uint32_t token_out = alloc_id();  // token result
 
-        emit_op(OpLoadPtrTkoOp);
-        body().write_varint(type_idx(result_type));
-        body().write_varint(module.types.add_token());
-        uint32_t flags = 0;
-        if (mask_id != UINT32_MAX) flags |= LoadFlagMask;
-        if (current_token != UINT32_MAX) flags |= LoadFlagToken;
-        body().write_varint(flags);
-        body().write_varint(static_cast<uint32_t>(MemOrderWeak));
-        body().write_varint(ptr_id);  // source
-        if (flags & LoadFlagMask) {
-            body().write_varint(mask_id);
-        }
-        if (flags & LoadFlagToken) {
-            body().write_varint(current_token);
-        }
+        uint32_t flags = flag_if_present(mask_id, LoadFlagMask) |
+                         flag_if_present(current_token, LoadFlagToken);
+        emit_op(OpLoadPtrTkoOp, {type_idx(result_type), module.types.add_token(), flags,
+                                 static_cast<uint32_t>(MemOrderWeak), ptr_id});
+        write_if_present(mask_id);
+        write_if_present(current_token);
         current_token = token_out;
         current_id = result_id;
     }
@@ -1195,21 +1031,12 @@ private:
                     uint32_t mask_id = UINT32_MAX) {
         uint32_t token_out = alloc_id();  // token result
 
-        emit_op(OpStorePtrTkoOp);
-        body().write_varint(module.types.add_token());  // 1 result: token
-        uint32_t flags = 0;
-        if (mask_id != UINT32_MAX) flags |= StoreFlagMask;
-        if (current_token != UINT32_MAX) flags |= StoreFlagToken;
-        body().write_varint(flags);
-        body().write_varint(static_cast<uint32_t>(MemOrderWeak));
-        body().write_varint(ptr_id);
-        body().write_varint(val_id);
-        if (flags & StoreFlagMask) {
-            body().write_varint(mask_id);
-        }
-        if (flags & StoreFlagToken) {
-            body().write_varint(current_token);
-        }
+        uint32_t flags = flag_if_present(mask_id, StoreFlagMask) |
+                         flag_if_present(current_token, StoreFlagToken);
+        emit_op(OpStorePtrTkoOp, {module.types.add_token(), flags,
+                                  static_cast<uint32_t>(MemOrderWeak), ptr_id, val_id});
+        write_if_present(mask_id);
+        write_if_present(current_token);
         current_token = token_out;
     }
 
@@ -1229,19 +1056,14 @@ private:
             ptr_id = emit_broadcast_op(ptr_id, result_tidx);
         }
         uint32_t id = alloc_id();
-        emit_op(OpOffsetOp);
-        body().write_varint(result_tidx);
-        body().write_varint(ptr_id);
-        body().write_varint(idx_id);
+        emit_op(OpOffsetOp, {result_tidx, ptr_id, idx_id});
         return id;
     }
 
     // Reinterpret a scalar pointer as a pointer of another element type.
     uint32_t emit_ptr_cast(uint32_t ptr_id, uint32_t ptr_type_idx) {
         uint32_t id = alloc_id();
-        emit_op(OpPtrToPtrOp);
-        body().write_varint(module.types.add_tile({}, ptr_type_idx));
-        body().write_varint(ptr_id);
+        emit_op(OpPtrToPtrOp, {module.types.add_tile({}, ptr_type_idx), ptr_id});
         return id;
     }
 
@@ -1362,9 +1184,7 @@ private:
     void visit(const AssertStmt *op) override {
         op->condition.accept(this);
         uint32_t cond = current_id;
-        emit_op(OpAssertOp);
-        body().write_varint(module.strings.add("Halide assertion failed in GPU kernel"));
-        body().write_varint(cond);
+        emit_op(OpAssertOp, {module.strings.add("Halide assertion failed in GPU kernel"), cond});
     }
 
     void visit(const ProducerConsumer *op) override {
@@ -1377,10 +1197,8 @@ private:
     uint32_t block_id(const std::string &loop_name) {
         if (!block_ids) {
             block_ids = {alloc_id(), alloc_id(), alloc_id()};
-            emit_op(OpGetTileBlockIdOp);
-            for (int i = 0; i < 3; i++) {
-                body().write_varint(type_idx(Int(32)));
-            }
+            uint32_t i32 = type_idx(Int(32));
+            emit_op(OpGetTileBlockIdOp, {i32, i32, i32});
         }
         for (int i = 2; i > 0; i--) {
             if (ends_with(loop_name, gpu_block_name(i))) {
@@ -1429,19 +1247,12 @@ private:
             emit_carried_terminator(OpContinueOp, tiles);
             CapturedBlock block = end_block_scope(scope);
 
+            std::vector<uint32_t> operands = {min_id, ub_id, step_id};
+            operands.insert(operands.end(), init_ids.begin(), init_ids.end());
             emit_op(OpForOp);
-            body().write_varint(types.size());
-            for (uint32_t t : types) {
-                body().write_varint(t);
-            }
+            write_list(types);
             body().write_varint(0);  // flags
-            body().write_varint(3 + init_ids.size());
-            body().write_varint(min_id);
-            body().write_varint(ub_id);
-            body().write_varint(step_id);
-            for (uint32_t id : init_ids) {
-                body().write_varint(id);
-            }
+            write_list(operands);
             body().write_varint(1);  // numRegions
             types.insert(types.begin(), type_idx(Int(32)));  // induction var
             write_region(block, types);
@@ -1494,13 +1305,8 @@ private:
 
     // A ContinueOp or YieldOp passing on the carried values.
     void emit_carried_terminator(Opcode opcode, const std::vector<std::string> &tiles) {
-        std::vector<uint32_t> ids = carried_values(tiles);
-        emit_op(opcode);
-        body().write_varint(0);  // numResults
-        body().write_varint(ids.size());
-        for (uint32_t id : ids) {
-            body().write_varint(id);
-        }
+        emit_op(opcode, {0});  // numResults
+        write_list(carried_values(tiles));
     }
 
     // Bind the carried values to the results of the region op just emitted.
@@ -1535,13 +1341,8 @@ private:
         CapturedBlock else_block = capture_branch(op->else_case, tiles, entry_ids);
 
         emit_op(OpIfOp);
-        std::vector<uint32_t> types = carried_types(tiles);
-        body().write_varint(types.size());
-        for (uint32_t t : types) {
-            body().write_varint(t);
-        }
-        body().write_varint(cond_id);
-        body().write_varint(2);  // numRegions
+        write_list(carried_types(tiles));
+        write_varints({cond_id, 2});  // numRegions
         write_region(then_block);
         write_region(else_block);
         bind_carried_results(tiles);
@@ -1589,9 +1390,7 @@ private:
             uint32_t elem_idx = module.types.add_scalar(op->type.element_of());
             uint32_t mat = emit_reshape(codegen(op->vectors[0]), module.types.add_tile({rows, *cols}, elem_idx));
             uint32_t id = alloc_id();
-            emit_op(OpPermuteOp);
-            body().write_varint(module.types.add_tile({*cols, rows}, elem_idx));
-            body().write_varint(2);
+            emit_op(OpPermuteOp, {module.types.add_tile({*cols, rows}, elem_idx), 2});
             body().write_le_i32(1);
             body().write_le_i32(0);
             body().write_varint(mat);
@@ -1750,21 +1549,19 @@ private:
             ScopedBinding<uint32_t> acc(symbol_table, acc_name, alloc_id());
             binop(Variable::make(elem_t, acc_name), Variable::make(elem_t, cur_name)).accept(this);
         }
-        emit_op(OpYieldOp);
-        body().write_varint(0);  // numResults
-        body().write_varint(1);  // numOperands
-        body().write_varint(current_id);
+        emit_op(OpYieldOp, {0,  // numResults
+                            1,  // numOperands
+                            current_id});
         CapturedBlock block = end_block_scope(scope);
 
-        emit_op(OpReduceOp);
-        body().write_varint(1);  // numResults
-        body().write_varint(type_idx(op->type));
-        body().write_varint(dim);
-        body().write_varint(1);  // numIdentities
+        emit_op(OpReduceOp, {1,  // numResults
+                             type_idx(op->type),
+                             (uint64_t)dim,
+                             1});  // numIdentities
         write_typed_attr(identity);
-        body().write_varint(1);  // numOperands
-        body().write_varint(src_id);
-        body().write_varint(1);  // numRegions
+        write_varints({1,  // numOperands
+                       src_id,
+                       1});  // numRegions
         uint32_t elem_tidx = type_idx(elem_t);
         write_region(block, {elem_tidx, elem_tidx});
         current_id = alloc_id();
@@ -1798,11 +1595,10 @@ private:
             uint32_t ptr_tidx =
                 module.types.add_tile({}, module.types.add_pointer(module.types.add_scalar(op->type)));
             uint32_t id = alloc_id();
-            emit_op(OpAllocaOp);
-            body().write_varint(ptr_tidx);
-            body().write_varint(0);  // flags (not global)
-            body().write_varint((uint64_t)total_extent);
-            body().write_varint((uint64_t)std::max(16, op->type.bytes()));
+            emit_op(OpAllocaOp, {ptr_tidx,
+                                 0,  // flags (not global)
+                                 (uint64_t)total_extent,
+                                 (uint64_t)std::max(16, op->type.bytes())});
             ScopedBinding<uint32_t> binding(symbol_table, op->name, id);
             ScopedBinding<Halide::Type> elem_binding(buffer_elem_types, op->name, op->type);
             op->body.accept(this);
@@ -1829,26 +1625,21 @@ private:
     uint32_t emit_iota_1d(int lanes, const Halide::Type &int_t) {
         uint32_t tidx = module.types.get_exact_1d_tile_type_idx(int_t, lanes);
         uint32_t id = alloc_id();
-        emit_op(OpIotaOp);
-        body().write_varint(tidx);
+        emit_op(OpIotaOp, {tidx});
         return id;
     }
 
     // Emit OpReshapeOp from src to result.
     uint32_t emit_reshape(uint32_t src_id, uint32_t result_tidx) {
         uint32_t id = alloc_id();
-        emit_op(OpReshapeOp);
-        body().write_varint(result_tidx);
-        body().write_varint(src_id);
+        emit_op(OpReshapeOp, {result_tidx, src_id});
         return id;
     }
 
     // Emit OpBroadcastOp from src to result.
     uint32_t emit_broadcast_op(uint32_t src_id, uint32_t result_tidx) {
         uint32_t id = alloc_id();
-        emit_op(OpBroadcastOp);
-        body().write_varint(result_tidx);
-        body().write_varint(src_id);
+        emit_op(OpBroadcastOp, {result_tidx, src_id});
         return id;
     }
 
@@ -1863,14 +1654,13 @@ private:
     uint32_t emit_make_tensor_view_static(uint32_t buf_id,
                                           uint32_t tensor_view_tidx) {
         uint32_t out = alloc_id();
-        emit_op(OpMakeTensorViewOp);
-        body().write_varint(1);                      // numResults
-        body().write_varint(tensor_view_tidx);       // result type
+        emit_op(OpMakeTensorViewOp, {1,                   // numResults
+                                     tensor_view_tidx});  // result type
         // AttrSizedOperandSegments: base (required, 1), dynShape (variadic,
         // count + ids), dynStrides (variadic, count + ids).
-        body().write_varint(buf_id);                 // base
-        body().write_varint(0);                      // dynShape count = 0
-        body().write_varint(0);                      // dynStrides count = 0
+        write_varints({buf_id,  // base
+                       0,       // dynShape count = 0
+                       0});     // dynStrides count = 0
         return out;
     }
 
@@ -1881,8 +1671,8 @@ private:
         emit_op(OpMakePartitionViewOp);
         // MakePartitionView: 1 fixed result, 1 fixed operand, no variadics.
         // Operator::isVariadic() == false → no numResults varint.
-        body().write_varint(partition_view_tidx);     // result type
-        body().write_varint(tensor_view_id);          // operand
+        write_varints({partition_view_tidx,  // result type
+                       tensor_view_id});     // operand
         return out;
     }
 
@@ -1892,12 +1682,12 @@ private:
     static constexpr uint32_t LoadViewFlagToken = 0x4;
 
     void write_load_view_opt_hints() {
-        body().write_varint(1);
-        body().write_varint(module.strings.add(arch));
-        body().write_varint(AttrDictionary);
-        body().write_varint(1);
-        body().write_varint(module.strings.add("allow_tma"));
-        body().write_varint(AttrBool);
+        write_varints({1,
+                       module.strings.add(arch),
+                       AttrDictionary,
+                       1,
+                       module.strings.add("allow_tma"),
+                       AttrBool});
         body().write_byte(1);
     }
 
@@ -1908,17 +1698,9 @@ private:
                                 const std::vector<uint32_t> &index_ids) {
         uint32_t result_id = alloc_id();
         uint32_t token_out = alloc_id();
-        (void)token_out;
-        emit_op(OpLoadViewTkoOp);
-        body().write_varint(2);
-        body().write_varint(result_tile_tidx);
-        body().write_varint(module.types.add_token());
-        uint32_t flags = LoadViewFlagOptHints;
-        if (current_token != UINT32_MAX) {
-            flags |= LoadViewFlagToken;
-        }
-        body().write_varint(flags);
-        body().write_varint(static_cast<uint32_t>(MemOrderWeak));
+        uint32_t flags = LoadViewFlagOptHints | flag_if_present(current_token, LoadViewFlagToken);
+        emit_op(OpLoadViewTkoOp, {2, result_tile_tidx, module.types.add_token(), flags,
+                                  static_cast<uint32_t>(MemOrderWeak)});
         write_load_view_opt_hints();
         // inbounds: one bool per index dim
         body().write_varint(index_ids.size());
@@ -1926,13 +1708,8 @@ private:
             body().write_byte(0);
         }
         body().write_varint(partition_view_id);
-        body().write_varint(index_ids.size());
-        for (uint32_t id : index_ids) {
-            body().write_varint(id);
-        }
-        if (flags & LoadViewFlagToken) {
-            body().write_varint(current_token);
-        }
+        write_list(index_ids);
+        write_if_present(current_token);
         current_token = token_out;
         return result_id;
     }
@@ -1969,11 +1746,7 @@ private:
                 offsets = dim;
             } else {
                 uint32_t sum = alloc_id();
-                emit_op(OpAddIOp);
-                body().write_varint(offsets_tidx);
-                body().write_varint(0);
-                body().write_varint(offsets);
-                body().write_varint(dim);
+                emit_op(OpAddIOp, {offsets_tidx, 0, offsets, dim});
                 offsets = sum;
             }
         }
@@ -1987,10 +1760,7 @@ private:
         uint32_t ptrs_tidx = module.types.add_tile(extents, ptr_idx);
         ptr = emit_broadcast_op(ptr, ptrs_tidx);
         uint32_t ptrs = alloc_id();
-        emit_op(OpOffsetOp);
-        body().write_varint(ptrs_tidx);
-        body().write_varint(ptr);
-        body().write_varint(offsets);
+        emit_op(OpOffsetOp, {ptrs_tidx, ptr, offsets});
         if (strides[d - 1] == 1) {
             Expr row_start = mr.base;
             for (int i = 0; i + 1 < d; i++) {
@@ -2064,10 +1834,7 @@ private:
         uint32_t ptr_type_idx = module.types.add_pointer(scalar_elem_idx);
         uint32_t scalar_ptr_tile = module.types.add_tile({}, ptr_type_idx);
         uint32_t out = alloc_id();
-        emit_op(OpOffsetOp);
-        body().write_varint(scalar_ptr_tile);
-        body().write_varint(buf_id);
-        body().write_varint(extra_id);
+        emit_op(OpOffsetOp, {scalar_ptr_tile, buf_id, extra_id});
         return out;
     }
 
@@ -2093,10 +1860,7 @@ public:
     uint32_t emit_assume_div_by(uint32_t ptr_id, uint32_t ptr_tile_tidx, int64_t align,
                                 int64_t every = 0, int64_t along = 0) {
         uint32_t out = alloc_id();
-        emit_op(OpAssumeOp);
-        body().write_varint(ptr_tile_tidx);
-        body().write_varint(AttrDivBy);
-        body().write_varint((uint64_t)align);
+        emit_op(OpAssumeOp, {ptr_tile_tidx, AttrDivBy, (uint64_t)align});
         if (every > 0) {
             body().write_varint(3);
             body().write_signed_varint(every);
@@ -2167,12 +1931,11 @@ private:
         uint32_t B_tile = load_operand(6, K, N);
 
         uint32_t result_2d = alloc_id();
-        emit_op(OpMmaFOp);
-        body().write_varint(C_mn_tidx);
-        body().write_varint(0);  // flags
-        body().write_varint(A_tile);
-        body().write_varint(B_tile);
-        body().write_varint(acc_2d);
+        emit_op(OpMmaFOp, {C_mn_tidx,
+                           0,  // flags
+                           A_tile,
+                           B_tile,
+                           acc_2d});
         current_id = emit_reshape(result_2d, type_idx(op->type));
     }
 
@@ -2276,10 +2039,7 @@ private:
             current_id = id;
             if (t != Bool(t.lanes())) {
                 current_id = alloc_id();
-                emit_op(OpExtIOp);
-                body().write_varint(type_idx(t));
-                body().write_varint(SignednessUnsigned);
-                body().write_varint(id);
+                emit_op(OpExtIOp, {type_idx(t), SignednessUnsigned, id});
             }
         } else if (op->is_intrinsic(Call::round)) {
             // Round half to even.
@@ -2292,13 +2052,12 @@ private:
             uint32_t b = codegen(op->args[1]);
             uint32_t c = codegen(op->args[2]);
             current_id = alloc_id();
-            emit_op(OpFmaOp);
-            body().write_varint(type_idx(t));
-            body().write_varint(0);  // flags
-            body().write_varint(RoundNearestEven);
-            body().write_varint(a);
-            body().write_varint(b);
-            body().write_varint(c);
+            emit_op(OpFmaOp, {type_idx(t),
+                              0,  // flags
+                              RoundNearestEven,
+                              a,
+                              b,
+                              c});
         } else if (op->is_strict_float_intrinsic()) {
             unstrictify_float(op).accept(this);
         } else if (op->is_intrinsic(Call::mux)) {
@@ -2377,15 +2136,14 @@ private:
         constexpr uint32_t RMWFlagToken = 0x2;
         current_id = alloc_id();
         uint32_t token_out = alloc_id();
-        emit_op(OpAtomicRMWTkoOp);
-        body().write_varint(type_idx(t));
-        body().write_varint(module.types.add_token());
-        body().write_varint(current_token != UINT32_MAX ? RMWFlagToken : 0);
-        body().write_varint(MemOrderRelaxed);
-        body().write_varint(1);  // MemoryScope::DEVICE
-        body().write_varint(mode);
-        body().write_varint(ptr_id);
-        body().write_varint(arg_id);
+        emit_op(OpAtomicRMWTkoOp, {type_idx(t),
+                                   module.types.add_token(),
+                                   current_token != UINT32_MAX ? RMWFlagToken : 0,
+                                   MemOrderRelaxed,
+                                   1,  // MemoryScope::DEVICE
+                                   mode,
+                                   ptr_id,
+                                   arg_id});
         if (current_token != UINT32_MAX) {
             body().write_varint(current_token);
         }
@@ -2415,15 +2173,14 @@ private:
         // ptr | cmp | val
         uint32_t actual_id = alloc_id();
         alloc_id();  // token
-        emit_op(OpAtomicCASTkoOp);
-        body().write_varint(type_idx(t));
-        body().write_varint(module.types.add_token());
-        body().write_varint(0);  // flags: no mask, no token
-        body().write_varint(MemOrderRelaxed);
-        body().write_varint(1);  // MemoryScope::DEVICE
-        body().write_varint(ptr_id);
-        body().write_varint(prev_id);
-        body().write_varint(new_id);
+        emit_op(OpAtomicCASTkoOp, {type_idx(t),
+                                   module.types.add_token(),
+                                   0,  // flags: no mask, no token
+                                   MemOrderRelaxed,
+                                   1,  // MemoryScope::DEVICE
+                                   ptr_id,
+                                   prev_id,
+                                   new_id});
 
         // The swap compares bits, so compare floats as ints.
         uint32_t lhs = actual_id, rhs = prev_id;
@@ -2436,31 +2193,27 @@ private:
         uint32_t same_id = emit_cmp(CmpEqual, cmp_t, lhs, rhs);
 
         BlockScope then_scope = begin_block_scope();
-        emit_op(OpBreakOp);
-        body().write_varint(0);  // numResults
-        body().write_varint(1);  // numOperands
-        body().write_varint(actual_id);
+        emit_op(OpBreakOp, {0,  // numResults
+                            1,  // numOperands
+                            actual_id});
         CapturedBlock then_block = end_block_scope(then_scope);
 
-        emit_op(OpIfOp);
-        body().write_varint(0);  // numResults
-        body().write_varint(same_id);
-        body().write_varint(2);  // numRegions
+        emit_op(OpIfOp, {0,  // numResults
+                         same_id,
+                         2});  // numRegions
         write_region(then_block);
         body().write_varint(0);  // empty else region
 
-        emit_op(OpContinueOp);
-        body().write_varint(0);  // numResults
-        body().write_varint(1);  // numOperands
-        body().write_varint(actual_id);
+        emit_op(OpContinueOp, {0,  // numResults
+                               1,  // numOperands
+                               actual_id});
         CapturedBlock loop_block = end_block_scope(scope);
 
-        emit_op(OpLoopOp);
-        body().write_varint(1);  // numResults
-        body().write_varint(type_idx(t));
-        body().write_varint(1);  // numOperands
-        body().write_varint(initial);
-        body().write_varint(1);  // numRegions
+        emit_op(OpLoopOp, {1,  // numResults
+                           type_idx(t),
+                           1,  // numOperands
+                           initial,
+                           1});  // numRegions
         write_region(loop_block, {type_idx(t)});
         current_id = alloc_id();
     }
