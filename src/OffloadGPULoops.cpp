@@ -57,30 +57,17 @@ protected:
             internal_assert(is_const_zero(op->min));
         }
 
-        // Only count loops whose for_type is GPU-parallel (GPUThread/
-        // GPULane/GPUBlock) or Vectorized. For the CUDATileIR backend,
-        // thread loops are remapped to Vectorized. Halide's vectorizer
-        // may fall back to Serial for loops that can't be vectorized
-        // (e.g. around atomics); those should NOT contribute to the
-        // launch thread count even though the loop name still has a
-        // thread_id_* suffix.
-        bool is_thread_like = op->for_type == ForType::GPUThread ||
-                              op->for_type == ForType::GPULane ||
-                              op->for_type == ForType::Vectorized;
-        bool is_block_like = op->for_type == ForType::GPUBlock;
-
         for (int i = 0; i < 3; i++) {
-            if (is_thread_like && ends_with(op->name, gpu_thread_name(i))) {
+            if (ends_with(op->name, gpu_thread_name(i))) {
                 num_threads[i] = simplify(op->extent());
             }
-            if (is_block_like && ends_with(op->name, gpu_block_name(i))) {
+            if (ends_with(op->name, gpu_block_name(i))) {
                 num_blocks[i] = simplify(op->extent());
             }
         }
 
         op->body.accept(this);
     }
-
 
     void visit(const LetStmt *op) override {
         if (expr_uses_var(shared_mem_size, op->name)) {
@@ -150,15 +137,8 @@ protected:
         ExtractBounds bounds;
         bounds(loop);
         if (loop->device_api == DeviceAPI::CUDATileIR) {
-            // CUDATileIR maps each tile-op lane to SIMD-within-a-thread;
-            // we launch one thread per block regardless of what
-            // ExtractBounds found from thread_id_* loop names (which may
-            // be stale for serial loops left behind after vectorization).
-            // TODO: kernels that use tensor-core ops need more threads;
-            // tileiras embeds REQNTID in the kernel ELF — reading that
-            // at launch time is the right fix. cuFuncGetAttribute with
-            // MAX_THREADS_PER_BLOCK does NOT report REQNTID — it reports
-            // the device soft-max instead.
+            // A Tile IR block's thread loops have become tile operations.
+            // tileiras chooses the kernel's actual thread count.
             for (int i = 0; i < 3; i++) {
                 bounds.num_threads[i] = 1;
             }

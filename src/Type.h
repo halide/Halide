@@ -649,6 +649,7 @@ public:
         return type_lanes < 2 && (uint8_t)type_code == (uint8_t)other.code && type_bits == other.bits;
     }
 
+    /** Compare two types for inequality */
     bool operator!=(const halide_type_t &other) const {
         return !(*this == other);
     }

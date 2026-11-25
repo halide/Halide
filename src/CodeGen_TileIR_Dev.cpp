@@ -469,15 +469,12 @@ public:
     // whatever `current_id` says, threaded through enclosing serial For
     // loops as iter_args.
     struct RegTile {
-        uint32_t current_id;          // SSA id of the tile's current value
-        uint32_t tile_type_idx;       // Tile IR type index for the tile
-        Halide::Type halide_type;     // Halide vector type
+        uint32_t current_id = UINT32_MAX;  // SSA id of the tile's current value
+        uint32_t tile_type_idx;            // Tile IR type index for the tile
+        Halide::Type halide_type;          // Halide vector type
+        Expr index;                        // Canonical index of every access
     };
     Scope<RegTile> reg_tiles;
-    // For each promoted Allocate, a canonical (let-substituted, simplified)
-    // index Expr so we can match future Loads/Stores against it. Keyed
-    // by buffer name.
-    std::map<std::string, Expr> reg_tile_index;
 
     // Active LetStmt bindings (mirroring the IR scope). Used to
     // canonicalize index expressions when matching a Load/Store against
@@ -621,29 +618,36 @@ private:
         return scope;
     }
 
-    // End a block scope: write block header (numArgs, argTypes, numOps) + body
-    // to the restored encoder, and roll back SSA IDs.
-    void end_block_scope(BlockScope &scope, const std::vector<uint32_t> &arg_type_idxs) {
-        uint32_t block_op_count = op_count;
-        Encoder block_body;
-        std::swap(block_body, function.body);
-        // Restore the original encoder
+    // The ops of a region's single block, captured so the block can be
+    // written after the owning op's operands.
+    struct CapturedBlock {
+        uint32_t op_count;
+        Encoder bytes;
+    };
+
+    // End a block scope, restoring the outer encoder, op count, SSA ids, and
+    // token.
+    CapturedBlock end_block_scope(BlockScope &scope) {
+        CapturedBlock block;
+        block.op_count = op_count;
+        std::swap(block.bytes, function.body);
         std::swap(scope.saved_body, function.body);
-
-        // Write block header
-        body().write_varint(arg_type_idxs.size());  // numArgs
-        for (auto tid : arg_type_idxs) {
-            body().write_varint(tid);  // arg type
-        }
-        body().write_varint(block_op_count);  // numOps
-
-        // Write block body bytes
-        body().write_bytes(block_body.data().data(), block_body.size());
-
-        // Restore op count, SSA IDs, and token (block scope is local)
         op_count = scope.saved_op_count;
         function.next_ssa_id = scope.saved_next_ssa_id;
         current_token = scope.saved_current_token;
+        return block;
+    }
+
+    // Write a region holding one block:
+    // numBlocks | numArgs | argTypes | numOps | ops
+    void write_region(const CapturedBlock &block, const std::vector<uint32_t> &arg_types = {}) {
+        body().write_varint(1);
+        body().write_varint(arg_types.size());
+        for (uint32_t t : arg_types) {
+            body().write_varint(t);
+        }
+        body().write_varint(block.op_count);
+        body().write_bytes(block.bytes.data().data(), block.bytes.size());
     }
 
     // Get the tile type index for a Halide type. In Tile IR, everything is a tile.
@@ -1317,8 +1321,6 @@ private:
         // element type (common when a clustered heap alloc holds multiple
         // types), first cast the pointer via PtrToPtrOp.
         if (buffer_elem_type != elem_type.element_of()) {
-            uint32_t buf_scalar_idx = module.types.add_scalar(buffer_elem_type);
-            (void)buf_scalar_idx;
             uint32_t scalar_ptr_tile_idx = module.types.add_tile({}, ptr_type_idx);
             uint32_t cast_id = alloc_id();
             emit_op(OpPtrToPtrOp);
@@ -1398,10 +1400,8 @@ private:
     // Returns true if `name` is a register tile and `idx` matches its
     // canonical index after let substitution.
     bool reg_tile_index_matches(const std::string &name, const Expr &idx) {
-        if (!reg_tiles.contains(name)) return false;
-        auto it = reg_tile_index.find(name);
-        if (it == reg_tile_index.end()) return false;
-        return equal(canonicalize_index(idx), it->second);
+        const RegTile *rt = reg_tiles.find(name);
+        return rt && equal(canonicalize_index(idx), rt->index);
     }
 
     void visit(const Load *op) override {
@@ -1429,11 +1429,6 @@ private:
     void visit(const Store *op) override {
         if (reg_tile_index_matches(op->name, op->index)) {
             op->value.accept(this);
-            // Update the register tile's current SSA id in place. Since
-            // `reg_tiles` is a Halide::Internal::Scope, we get a const ref
-            // back from .get(); we have to bypass that. Push a fresh
-            // binding shadowing the previous (or just reach in via a
-            // helper).
             update_reg_tile(op->name, current_id);
             return;
         }
@@ -1455,16 +1450,11 @@ private:
         emit_store(offset_ptr, val_id, mask_id);
     }
 
-    // The Scope<T> API doesn't give a mutable ref to the topmost binding,
-    // so we keep a parallel mutable map of register-tile current ids and
-    // sync the Scope binding's value through reseating.
-    std::map<std::string, uint32_t> reg_tile_current;
     void update_reg_tile(const std::string &name, uint32_t new_id) {
-        reg_tile_current[name] = new_id;
+        reg_tiles.ref(name).current_id = new_id;
     }
     uint32_t get_reg_tile_current(const std::string &name) {
-        auto it = reg_tile_current.find(name);
-        return (it == reg_tile_current.end()) ? UINT32_MAX : it->second;
+        return reg_tiles.get(name).current_id;
     }
     // The current value of a register tile that is about to flow into a
     // region. Every access is full-tile, so the contents before the first
@@ -1578,206 +1568,140 @@ private:
 
             uint32_t step_id = emit_constant_int(Int(32), 1);
 
-            // Pre-walk body: which register tiles in scope get written
-            // inside this loop? Each must be threaded as an iter_arg so
-            // its in-register value flows from one iteration to the next.
-            FindRegTileWrites finder;
-            finder.reg_tiles = &reg_tiles;
-            op->body.accept(&finder);
-            std::vector<std::string> threaded = finder.written;
+            std::vector<std::string> tiles = carried_reg_tiles({op->body});
+            std::vector<uint32_t> init_ids = carried_values(tiles);
+            std::vector<uint32_t> types = carried_types(tiles);
 
-            // Capture pre-loop SSA ids for each threaded register tile.
-            std::vector<uint32_t> init_tile_ids;
-            std::vector<uint32_t> tile_type_idxs;
-            init_tile_ids.reserve(threaded.size());
-            tile_type_idxs.reserve(threaded.size());
-            for (const std::string &n : threaded) {
-                init_tile_ids.push_back(get_or_init_reg_tile(n));
-                tile_type_idxs.push_back(reg_tiles.get(n).tile_type_idx);
-            }
-
-            // Thread a memory token through too, for load/store ordering
-            // across iterations.
-            uint32_t init_token = ensure_current_token();
-            uint32_t token_type = module.types.add_token();
-
-            // Build the block body in a sub-encoder.
             BlockScope scope = begin_block_scope();
-
-            // Block args: induction var, token, then one per threaded tile.
             uint32_t iv_id = alloc_id();
-            uint32_t iter_token_id = alloc_id();
-            std::vector<uint32_t> iter_tile_ids;
-            iter_tile_ids.reserve(threaded.size());
-            for (size_t i = 0; i < threaded.size(); i++) {
-                iter_tile_ids.push_back(alloc_id());
+            std::vector<uint32_t> iter_ids;
+            for (size_t i = 0; i < types.size(); i++) {
+                iter_ids.push_back(alloc_id());
             }
-
-            current_token = iter_token_id;
-            // Save outer current ids; rebind to iter_arg ids.
-            std::vector<uint32_t> saved_outer_ids;
-            saved_outer_ids.reserve(threaded.size());
-            for (size_t i = 0; i < threaded.size(); i++) {
-                saved_outer_ids.push_back(get_reg_tile_current(threaded[i]));
-                update_reg_tile(threaded[i], iter_tile_ids[i]);
-            }
-
+            set_carried_values(tiles, iter_ids);
             {
                 ScopedBinding<uint32_t> binding(symbol_table, op->name, iv_id);
                 op->body.accept(this);
             }
-
-            // Capture post-body current ids for the threaded tiles.
-            std::vector<uint32_t> yield_tile_ids;
-            yield_tile_ids.reserve(threaded.size());
-            for (const std::string &n : threaded) {
-                yield_tile_ids.push_back(get_reg_tile_current(n));
-            }
-            uint32_t final_token = current_token;
-
-            emit_op(OpContinueOp);
-            body().write_varint(0);  // numResults = 0 (isVariadic)
-            body().write_varint(1 + threaded.size());  // numOperands
-            body().write_varint(final_token);
-            for (uint32_t id : yield_tile_ids) {
-                body().write_varint(id);
-            }
-
-            uint32_t block_op_count = op_count;
-            Encoder block_body;
-            std::swap(block_body, function.body);
-            std::swap(scope.saved_body, function.body);
-            op_count = scope.saved_op_count;
-            function.next_ssa_id = scope.saved_next_ssa_id;
-            current_token = scope.saved_current_token;
-
-            // Restore outer reg-tile current ids; we'll overwrite them
-            // with the ForOp result ids below.
-            for (size_t i = 0; i < threaded.size(); i++) {
-                update_reg_tile(threaded[i], saved_outer_ids[i]);
-            }
+            emit_carried_terminator(OpContinueOp, tiles);
+            CapturedBlock block = end_block_scope(scope);
 
             emit_op(OpForOp);
-            // Results: token, then one per threaded tile.
-            body().write_varint(1 + threaded.size());
-            body().write_varint(token_type);
-            for (uint32_t t : tile_type_idxs) body().write_varint(t);
+            body().write_varint(types.size());
+            for (uint32_t t : types) {
+                body().write_varint(t);
+            }
             body().write_varint(0);  // flags
-            // Operands: lb, ub, step, init_token, init_tile_*
-            body().write_varint(4 + threaded.size());
+            body().write_varint(3 + init_ids.size());
             body().write_varint(min_id);
             body().write_varint(ub_id);
             body().write_varint(step_id);
-            body().write_varint(init_token);
-            for (uint32_t id : init_tile_ids) body().write_varint(id);
-
-            body().write_varint(1);          // numRegions
-            body().write_varint(1);          // numBlocks
-            body().write_varint(2 + threaded.size());  // numBlockArgs (iv + token + tiles)
-            body().write_varint(type_idx(Int(32)));    // iv type
-            body().write_varint(token_type);           // token iter_arg type
-            for (uint32_t t : tile_type_idxs) body().write_varint(t);
-            body().write_varint(block_op_count);
-            body().write_bytes(block_body.data().data(), block_body.size());
-
-            // Allocate result SSA ids in source order: token first, then
-            // tile results.
-            current_token = alloc_id();
-            for (size_t i = 0; i < threaded.size(); i++) {
-                update_reg_tile(threaded[i], alloc_id());
+            for (uint32_t id : init_ids) {
+                body().write_varint(id);
             }
+            body().write_varint(1);  // numRegions
+            types.insert(types.begin(), type_idx(Int(32)));  // induction var
+            write_region(block, types);
+            bind_carried_results(tiles);
         } else {
             internal_error << "Unsupported for_type in Tile IR codegen: "
                            << op->for_type << "\n";
         }
     }
 
-    // Helper: emit a block body into a sub-encoder, capturing op count and bytes.
-    // The block has 0 args (used by IfOp).
-    struct CapturedBlock {
-        uint32_t op_count;
-        Encoder bytes;
-    };
-
-    // Capture an IfOp branch. Memory ops inside are chained after
-    // entry_token, and the branch yields its final token followed by the
-    // final values of the threaded register tiles.
-    CapturedBlock capture_block(const Stmt &stmt, uint32_t entry_token,
-                                const std::vector<std::string> &threaded) {
-        BlockScope scope = begin_block_scope();
-        current_token = entry_token;
-        std::vector<uint32_t> entry_tile_ids;
-        for (const std::string &n : threaded) {
-            entry_tile_ids.push_back(get_reg_tile_current(n));
+    // Values carried through a For or If region are the memory token,
+    // followed by the register tiles written inside the region.
+    std::vector<std::string> carried_reg_tiles(std::initializer_list<Stmt> stmts) {
+        ensure_current_token();
+        FindRegTileWrites finder;
+        finder.reg_tiles = &reg_tiles;
+        for (const Stmt &s : stmts) {
+            if (s.defined()) {
+                s.accept(&finder);
+            }
         }
+        for (const std::string &n : finder.written) {
+            get_or_init_reg_tile(n);
+        }
+        return finder.written;
+    }
 
+    std::vector<uint32_t> carried_types(const std::vector<std::string> &tiles) {
+        std::vector<uint32_t> types = {module.types.add_token()};
+        for (const std::string &n : tiles) {
+            types.push_back(reg_tiles.get(n).tile_type_idx);
+        }
+        return types;
+    }
+
+    std::vector<uint32_t> carried_values(const std::vector<std::string> &tiles) {
+        std::vector<uint32_t> ids = {current_token};
+        for (const std::string &n : tiles) {
+            ids.push_back(get_reg_tile_current(n));
+        }
+        return ids;
+    }
+
+    void set_carried_values(const std::vector<std::string> &tiles, const std::vector<uint32_t> &ids) {
+        current_token = ids[0];
+        for (size_t i = 0; i < tiles.size(); i++) {
+            update_reg_tile(tiles[i], ids[i + 1]);
+        }
+    }
+
+    // A ContinueOp or YieldOp passing on the carried values.
+    void emit_carried_terminator(Opcode opcode, const std::vector<std::string> &tiles) {
+        std::vector<uint32_t> ids = carried_values(tiles);
+        emit_op(opcode);
+        body().write_varint(0);  // numResults
+        body().write_varint(ids.size());
+        for (uint32_t id : ids) {
+            body().write_varint(id);
+        }
+    }
+
+    // Bind the carried values to the results of the region op just emitted.
+    void bind_carried_results(const std::vector<std::string> &tiles) {
+        std::vector<uint32_t> ids;
+        for (size_t i = 0; i < tiles.size() + 1; i++) {
+            ids.push_back(alloc_id());
+        }
+        set_carried_values(tiles, ids);
+    }
+
+    CapturedBlock capture_branch(const Stmt &stmt, const std::vector<std::string> &tiles,
+                                 const std::vector<uint32_t> &entry_ids) {
+        BlockScope scope = begin_block_scope();
+        set_carried_values(tiles, entry_ids);
         if (stmt.defined()) {
             stmt.accept(this);
         }
-
-        // YieldOp at end of block (isVariadic due to Variadic operands)
-        emit_op(OpYieldOp);
-        body().write_varint(0);  // numResults = 0
-        body().write_varint(1 + threaded.size());
-        body().write_varint(current_token);
-        for (size_t i = 0; i < threaded.size(); i++) {
-            body().write_varint(get_reg_tile_current(threaded[i]));
-            update_reg_tile(threaded[i], entry_tile_ids[i]);
-        }
-
-        CapturedBlock result;
-        result.op_count = op_count;
-        std::swap(result.bytes, function.body);
-        std::swap(scope.saved_body, function.body);
-        op_count = scope.saved_op_count;
-        function.next_ssa_id = scope.saved_next_ssa_id;
-        current_token = scope.saved_current_token;
-        return result;
+        emit_carried_terminator(OpYieldOp, tiles);
+        return end_block_scope(scope);
     }
 
     void visit(const IfThenElse *op) override {
         op->condition.accept(this);
         uint32_t cond_id = current_id;
 
-        // The IfOp yields a token from each branch, so memory ops after it
-        // are ordered after those inside it. Branches with a result need an
-        // else block, so one is always emitted.
-        uint32_t entry_token = ensure_current_token();
+        // Branches yield the carried values, so an else block is always
+        // emitted.
+        std::vector<std::string> tiles = carried_reg_tiles({op->then_case, op->else_case});
+        std::vector<uint32_t> entry_ids = carried_values(tiles);
+        CapturedBlock then_block = capture_branch(op->then_case, tiles, entry_ids);
+        CapturedBlock else_block = capture_branch(op->else_case, tiles, entry_ids);
 
-        FindRegTileWrites finder;
-        finder.reg_tiles = &reg_tiles;
-        op->then_case.accept(&finder);
-        if (op->else_case.defined()) {
-            op->else_case.accept(&finder);
-        }
-        const std::vector<std::string> &threaded = finder.written;
-        for (const std::string &n : threaded) {
-            get_or_init_reg_tile(n);
-        }
-
-        CapturedBlock then_block = capture_block(op->then_case, entry_token, threaded);
-        CapturedBlock else_block = capture_block(op->else_case, entry_token, threaded);
-
-        // IfOp: numResults(varint) | resultTypes | condition | numRegions | regions
         emit_op(OpIfOp);
-        body().write_varint(1 + threaded.size());
-        body().write_varint(module.types.add_token());
-        for (const std::string &n : threaded) {
-            body().write_varint(reg_tiles.get(n).tile_type_idx);
+        std::vector<uint32_t> types = carried_types(tiles);
+        body().write_varint(types.size());
+        for (uint32_t t : types) {
+            body().write_varint(t);
         }
         body().write_varint(cond_id);
-
         body().write_varint(2);  // numRegions
-        for (const CapturedBlock *b : {&then_block, &else_block}) {
-            body().write_varint(1);  // numBlocks
-            body().write_varint(0);  // numBlockArgs
-            body().write_varint(b->op_count);
-            body().write_bytes(b->bytes.data().data(), b->bytes.size());
-        }
-        current_token = alloc_id();
-        for (const std::string &n : threaded) {
-            update_reg_tile(n, alloc_id());
-        }
+        write_region(then_block);
+        write_region(else_block);
+        bind_carried_results(tiles);
     }
 
     void visit(const Evaluate *op) override {
@@ -1982,88 +1906,84 @@ private:
         }
     }
 
-    // Emit Tile IR's native OpReduceOp (opcode 0x58).
-    //
-    // ODS (cuda_tile::ReduceOp):
-    //   operands (Variadic<TileType>)
-    //   dim (I32Attr)
-    //   identities (ArrayAttr of TypedAttr, one per operand)
-    //   region (body with 2*N block args: [operand_i_current,
-    //           operand_i_prev]; ends in YieldOp)
-    //
-    // Bytecode (per the generated reader in cuda-tile-tblgen):
-    //   opcode
-    //   numResults(vi) resultType(vi)                  -- variadic results
-    //   numOperands(vi) [srcId(vi)]...                 -- variadic operands
-    //   dim_value(vi)                                  -- attr (non-self-contained)
-    //   identities: count(vi) + [self-contained elements...]
-    //     each element: tag(vi) + type_idx(vi) + value
-    //       IntegerAttr: tag=1, value is unsigned varint (width<=64)
-    //       FloatAttr:   tag=2, value is signedVarInt of bitcast APInt
-    //   numRegions(vi) numBlocks(vi) numBlockArgs(vi)
-    //   blockArgType x N
-    //   numOps(vi) [body ops]
+    // Write a constant as a self-contained IntegerAttr or FloatAttr:
+    // tag | type | value. Float values are the bits as a signed varint and
+    // integer values an unsigned varint, except that bools (BoolAttr) are a
+    // single byte.
+    void write_typed_attr(const Expr &value) {
+        Halide::Type t = value.type();
+        uint64_t bits = 0;
+        if (const FloatImm *f = value.as<FloatImm>()) {
+            body().write_varint((uint64_t)AttrFloat);
+            if (t.bits() == 16) {
+                bits = float16_t(f->value).to_bits();
+            } else if (t.bits() == 32) {
+                bits = reinterpret_bits<uint32_t>((float)f->value);
+            } else {
+                bits = reinterpret_bits<uint64_t>(f->value);
+            }
+        } else {
+            body().write_varint((uint64_t)AttrInteger);
+            if (auto i = as_const_int(value)) {
+                bits = (uint64_t)*i;
+            } else {
+                bits = *as_const_uint(value);
+            }
+            if (t.bits() < 64) {
+                bits &= ((uint64_t)1 << t.bits()) - 1;
+            }
+        }
+        body().write_varint(module.types.add_scalar(t));
+        if (t.is_bool()) {
+            body().write_byte((uint8_t)bits);
+        } else if (t.is_float()) {
+            body().write_signed_varint((int64_t)bits);
+        } else {
+            body().write_varint(bits);
+        }
+    }
+
+    // ReduceOp: numResults | resultTypes | dim | identities | numOperands |
+    // operands | region. The region's block args are the current element
+    // and the accumulator, and it yields their combination.
     void visit(const VectorReduce *op) override {
-        // A reduction to out_lanes > 1 reduces dim 1 of an [out_lanes, factor]
-        // tile, so both must be powers of two; other shapes are scalarized.
         int in_lanes = op->value.type().lanes();
         int out_lanes = op->type.lanes();
         internal_assert(in_lanes % out_lanes == 0);
+        const int factor = in_lanes / out_lanes;
         Halide::Type elem_t = op->type.element_of();
 
-        // Pick the scalar binop for this reduction kind. SaturatingAdd
-        // isn't a Tile IR scalar op, so fall back to scalarize for it.
-        auto do_binop = [&](uint32_t a, uint32_t b) -> uint32_t {
+        auto binop = [&](const Expr &a, const Expr &b) -> Expr {
             switch (op->op) {
             case VectorReduce::Add:
-                return elem_t.is_float()
-                           ? emit_float_binop(OpAddFOp, elem_t, a, b)
-                           : emit_int_binop_overflow(OpAddIOp, elem_t, a, b);
-            case VectorReduce::Mul:
-                return elem_t.is_float()
-                           ? emit_float_binop(OpMulFOp, elem_t, a, b)
-                           : emit_int_binop_overflow(OpMulIOp, elem_t, a, b);
-            case VectorReduce::Min:
-                return elem_t.is_float()
-                           ? emit_float_minmax(OpMinFOp, elem_t, a, b)
-                           : emit_int_minmax(OpMinIOp, elem_t, a, b);
-            case VectorReduce::Max:
-                return elem_t.is_float()
-                           ? emit_float_minmax(OpMaxFOp, elem_t, a, b)
-                           : emit_int_minmax(OpMaxIOp, elem_t, a, b);
-            case VectorReduce::And:
-                return emit_simple_binop(OpAndIOp, elem_t, a, b);
-            case VectorReduce::Or:
-                return emit_simple_binop(OpOrIOp, elem_t, a, b);
+                return a + b;
             case VectorReduce::SaturatingAdd:
-                return UINT32_MAX;
+                return saturating_add(a, b);
+            case VectorReduce::Mul:
+                return a * b;
+            case VectorReduce::Min:
+                return min(a, b);
+            case VectorReduce::Max:
+                return max(a, b);
+            case VectorReduce::And:
+                return elem_t.is_bool() ? (a && b) : (a & b);
+            case VectorReduce::Or:
+                return elem_t.is_bool() ? (a || b) : (a | b);
             }
-            return UINT32_MAX;
+            return Expr();
         };
 
-        const int factor = in_lanes / out_lanes;
+        // A reduction to out_lanes > 1 reduces dim 1 of an [out_lanes, factor]
+        // tile, so both must be powers of two. Other shapes, and reductions
+        // with no Tile IR identity, are scalarized.
         if ((out_lanes != 1 && !is_tile_shape(out_lanes, factor)) ||
             op->op == VectorReduce::SaturatingAdd) {
-            // Scalarize fallback: extract each lane and chain the binop.
-            auto expr_binop = [&](const Expr &a, const Expr &b) -> Expr {
-                switch (op->op) {
-                case VectorReduce::Add: return a + b;
-                case VectorReduce::Mul: return a * b;
-                case VectorReduce::Min: return min(a, b);
-                case VectorReduce::Max: return max(a, b);
-                case VectorReduce::And: return a && b;
-                case VectorReduce::Or:  return a || b;
-                case VectorReduce::SaturatingAdd: return saturating_add(a, b);
-                }
-                return Expr();
-            };
             Expr value = Variable::make(op->value.type(), unique_name('t'));
             std::vector<Expr> lanes;
             for (int outer = 0; outer < out_lanes; outer++) {
                 Expr acc = Shuffle::make_extract_element(value, outer * factor);
                 for (int inner = 1; inner < factor; inner++) {
-                    Expr lane = Shuffle::make_extract_element(value, outer * factor + inner);
-                    acc = expr_binop(acc, lane);
+                    acc = binop(acc, Shuffle::make_extract_element(value, outer * factor + inner));
                 }
                 lanes.push_back(acc);
             }
@@ -2072,7 +1992,27 @@ private:
             return;
         }
 
-        // Emit the input tile.
+        Expr identity;
+        switch (op->op) {
+        case VectorReduce::Add:
+        case VectorReduce::SaturatingAdd:
+        case VectorReduce::Or:
+            identity = make_zero(elem_t);
+            break;
+        case VectorReduce::Mul:
+            identity = make_one(elem_t);
+            break;
+        case VectorReduce::Min:
+            identity = elem_t.max();
+            break;
+        case VectorReduce::Max:
+            identity = elem_t.min();
+            break;
+        case VectorReduce::And:
+            identity = elem_t.is_int() ? make_const(elem_t, -1) : elem_t.max();
+            break;
+        }
+
         op->value.accept(this);
         uint32_t src_id = current_id;
         const int dim = out_lanes == 1 ? 0 : 1;
@@ -2081,126 +2021,30 @@ private:
             src_id = emit_reshape(src_id, module.types.add_tile({out_lanes, factor}, elem_idx));
         }
 
-        // Build the reduction body region into a sub-encoder so we can
-        // count ops and splice the bytes back. Block args: [cur, acc]
-        // (per the ODS doc: first half = operand_i_current_iter, second
-        // half = operand_i_prev_iter/identity).
         BlockScope scope = begin_block_scope();
-        uint32_t cur_id = alloc_id();
-        uint32_t acc_id = alloc_id();
-
-        uint32_t combined = do_binop(acc_id, cur_id);
-        internal_assert(combined != UINT32_MAX);
-
-        // YieldOp(combined) closes the block.
+        const std::string cur_name = unique_name('t'), acc_name = unique_name('t');
+        {
+            ScopedBinding<uint32_t> cur(symbol_table, cur_name, alloc_id());
+            ScopedBinding<uint32_t> acc(symbol_table, acc_name, alloc_id());
+            binop(Variable::make(elem_t, acc_name), Variable::make(elem_t, cur_name)).accept(this);
+        }
         emit_op(OpYieldOp);
-        body().write_varint(0);         // numResults = 0 (isVariadic)
-        body().write_varint(1);         // numOperands = 1
-        body().write_varint(combined);
-
-        uint32_t block_op_count = op_count;
-        Encoder block_body;
-        std::swap(block_body, function.body);
-        std::swap(scope.saved_body, function.body);
-        op_count = scope.saved_op_count;
-        function.next_ssa_id = scope.saved_next_ssa_id;
-        current_token = scope.saved_current_token;
-
-        // Now emit the ReduceOp itself.
-        uint32_t result_tidx = type_idx(op->type);
-        // Plain scalar type (for IntegerAttr/FloatAttr type field).
-        uint32_t scalar_tidx = module.types.add_scalar(elem_t);
-        // Rank-0 tile type (for region block args — region ops must be
-        // cuda_tile ops on 0-rank tile values).
-        uint32_t zero_rank_tile_tidx = module.types.add_tile({}, scalar_tidx);
+        body().write_varint(0);  // numResults
+        body().write_varint(1);  // numOperands
+        body().write_varint(current_id);
+        CapturedBlock block = end_block_scope(scope);
 
         emit_op(OpReduceOp);
-        body().write_varint(1);             // numResults
-        body().write_varint(result_tidx);   // result type
-
-        // NOTE: attributes precede operands in the bytecode, matching the
-        // generator order in the cuda_tile BytecodeReaderGen (results →
-        // flags → attrs → operands → regions).
-
-        // dim attribute (I32Attr, not self-contained): just the value.
+        body().write_varint(1);  // numResults
+        body().write_varint(type_idx(op->type));
         body().write_varint(dim);
-
-        // identities (ArrayAttr, not self-contained): count + per-element
-        // self-contained TypedAttrs (IntegerAttr / FloatAttr).
-        body().write_varint(1);  // one identity (one operand)
-        if (elem_t.is_float()) {
-            body().write_varint((uint64_t)AttrFloat);  // tag
-            body().write_varint(scalar_tidx);           // type index
-            // APFloat::bitcastToAPInt → writeAPInt. For bitWidth <= 64:
-            // writeSignedVarInt(limitedValue). For <= 8: single byte.
-            uint64_t bits = 0;
-            if (elem_t.bits() == 32) {
-                float fv = 0.0f;
-                if (op->op == VectorReduce::Mul) fv = 1.0f;
-                else if (op->op == VectorReduce::Min) fv = std::numeric_limits<float>::infinity();
-                else if (op->op == VectorReduce::Max) fv = -std::numeric_limits<float>::infinity();
-                uint32_t u = 0; memcpy(&u, &fv, 4);
-                bits = u;
-            } else if (elem_t.bits() == 64) {
-                double fv = 0.0;
-                if (op->op == VectorReduce::Mul) fv = 1.0;
-                else if (op->op == VectorReduce::Min) fv = std::numeric_limits<double>::infinity();
-                else if (op->op == VectorReduce::Max) fv = -std::numeric_limits<double>::infinity();
-                memcpy(&bits, &fv, 8);
-            }
-            if (elem_t.bits() <= 8) {
-                body().write_byte((uint8_t)(bits & 0xFF));
-            } else {
-                body().write_signed_varint((int64_t)bits);
-            }
-        } else {
-            body().write_varint((uint64_t)AttrInteger);  // tag
-            body().write_varint(scalar_tidx);             // type index
-            // IntegerAttr value: unsigned varint (must fit in width).
-            int width = elem_t.bits();
-            uint64_t mask = (width >= 64) ? ~(uint64_t)0 : (((uint64_t)1 << width) - 1);
-            uint64_t ident = 0;
-            switch (op->op) {
-            case VectorReduce::Add:
-            case VectorReduce::SaturatingAdd:
-            case VectorReduce::Or:
-                ident = 0; break;
-            case VectorReduce::Mul:
-                ident = 1; break;
-            case VectorReduce::And:
-                ident = mask; break;
-            case VectorReduce::Min:
-                ident = elem_t.is_uint() ? mask
-                                         : (((uint64_t)1 << (width - 1)) - 1);
-                break;
-            case VectorReduce::Max:
-                ident = elem_t.is_uint() ? 0
-                                         : ((uint64_t)1 << (width - 1)) & mask;
-                break;
-            }
-            // BoolAttr (width==1) is written as a single byte in the
-            // inline path; everything else is unsigned varint.
-            if (width == 1) {
-                body().write_byte((uint8_t)(ident & 1));
-            } else {
-                body().write_varint(ident & mask);
-            }
-        }
-
-        // Now the operands (variadic): count + ssa ids.
-        body().write_varint(1);
+        body().write_varint(1);  // numIdentities
+        write_typed_attr(identity);
+        body().write_varint(1);  // numOperands
         body().write_varint(src_id);
-
-        // Region: 1 region, 1 block, 2 block args (cur, acc).
-        body().write_varint(1);            // numRegions
-        body().write_varint(1);            // numBlocks
-        body().write_varint(2);            // numBlockArgs
-        body().write_varint(zero_rank_tile_tidx);
-        body().write_varint(zero_rank_tile_tidx);
-        body().write_varint(block_op_count);
-        body().write_bytes(block_body.data().data(), block_body.size());
-
-        // Allocate the ReduceOp's result SSA id (after the block).
+        body().write_varint(1);  // numRegions
+        uint32_t elem_tidx = type_idx(elem_t);
+        write_region(block, {elem_tidx, elem_tidx});
         current_id = alloc_id();
     }
 
@@ -2260,20 +2104,9 @@ private:
         RegTile rt;
         rt.halide_type = ana.halide_type;
         rt.tile_type_idx = type_idx(ana.halide_type);
-        // Initial value is undefined until first Store. We give it a
-        // sentinel id; if a Load occurs before any Store we'll error.
-        rt.current_id = UINT32_MAX;
+        rt.index = ana.canonical;
         ScopedBinding<RegTile> binding(reg_tiles, op->name, rt);
-        // Track the canonical Expr alongside.
-        Expr saved_canon;
-        bool had_prev = (reg_tile_index.count(op->name) > 0);
-        if (had_prev) saved_canon = reg_tile_index[op->name];
-        reg_tile_index[op->name] = ana.canonical;
-
         op->body.accept(this);
-
-        if (had_prev) reg_tile_index[op->name] = saved_canon;
-        else reg_tile_index.erase(op->name);
     }
 
     void visit(const Free *op) override {
@@ -3033,8 +2866,6 @@ private:
         // Capture the loop body into a sub-encoder.
         BlockScope scope = begin_block_scope();
         uint32_t prev_arg_id = alloc_id();  // block arg: prev
-        // Region ops are in a fresh memory-token scope.
-        current_token = UINT32_MAX;
 
         {
             ScopedBinding<uint32_t> prev_binding(symbol_table, placeholder,
@@ -3096,26 +2927,15 @@ private:
         body().write_varint(0);            // numResults=0 (isVariadic)
         body().write_varint(1);            // numOperands=1
         body().write_varint(actual_id);
-        uint32_t then_op_count = op_count;
-        Encoder then_bytes;
-        std::swap(then_bytes, function.body);
-        std::swap(then_scope.saved_body, function.body);
-        op_count = then_scope.saved_op_count;
-        function.next_ssa_id = then_scope.saved_next_ssa_id;
-        current_token = then_scope.saved_current_token;
+        CapturedBlock then_block = end_block_scope(then_scope);
 
         // Emit IfOp(same) { break actual } (no else region).
         emit_op(OpIfOp);
         body().write_varint(0);            // numResults=0
         body().write_varint(same_id);
         body().write_varint(2);            // numRegions
-        // then region: 1 block, 0 block args, <then_op_count> ops
-        body().write_varint(1);
-        body().write_varint(0);
-        body().write_varint(then_op_count);
-        body().write_bytes(then_bytes.data().data(), then_bytes.size());
-        // else region: 0 blocks
-        body().write_varint(0);
+        write_region(then_block);
+        body().write_varint(0);            // else region: 0 blocks
 
         // Continue with actual as next prev.
         emit_op(OpContinueOp);
@@ -3124,12 +2944,7 @@ private:
         body().write_varint(actual_id);
 
         // Capture the loop-body bytes and restore the outer encoder.
-        uint32_t loop_op_count = op_count;
-        Encoder loop_bytes;
-        std::swap(loop_bytes, function.body);
-        std::swap(scope.saved_body, function.body);
-        op_count = scope.saved_op_count;
-        function.next_ssa_id = scope.saved_next_ssa_id;
+        CapturedBlock loop_block = end_block_scope(scope);
         current_token = saved_outer_token;
 
         // Now emit OpLoopOp proper.
@@ -3143,11 +2958,7 @@ private:
         body().write_varint(1);                        // numOperands=1
         body().write_varint(initial_prev_id);
         body().write_varint(1);                        // numRegions
-        body().write_varint(1);                        // numBlocks
-        body().write_varint(1);                        // numBlockArgs
-        body().write_varint(type_idx(value_t));        // block arg type
-        body().write_varint(loop_op_count);
-        body().write_bytes(loop_bytes.data().data(), loop_bytes.size());
+        write_region(loop_block, {type_idx(value_t)});
 
         // Allocate the loop's result SSA id (discarded).
         current_id = alloc_id();
