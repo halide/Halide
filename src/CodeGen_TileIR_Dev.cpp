@@ -2272,7 +2272,6 @@ public:
         // plus sign correction, so the emitter can use Tile IR's truncating
         // DivIOp/RemIOp directly.
         stmt = LowerEuclideanDivMod()(stmt);
-        stmt = lower_concat_bits(stmt);
 
         // Emit the body
         stmt.accept(&emitter);

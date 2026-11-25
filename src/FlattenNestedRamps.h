@@ -16,9 +16,6 @@ namespace Internal {
 Stmt flatten_nested_ramps(const Stmt &s);
 Expr flatten_nested_ramps(const Expr &e);
 
-/** Replace concat_bits calls with a vector interleave and a reinterpret. */
-Stmt lower_concat_bits(const Stmt &s);
-
 }  // namespace Internal
 }  // namespace Halide
 

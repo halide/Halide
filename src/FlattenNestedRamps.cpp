@@ -17,6 +17,13 @@ namespace {
 class FlattenRamps : public IRMutator {
     using IRMutator::visit;
 
+    Stmt visit(const For *op) override {
+        if (op->device_api == DeviceAPI::CUDATileIR) {
+            return op;
+        }
+        return IRMutator::visit(op);
+    }
+
     Expr visit(const Ramp *op) override {
         if (op->base.type().is_vector()) {
             if (MultiRamp mr;
@@ -275,36 +282,11 @@ class LowerConcatBits : public IRMutator {
 }  // namespace
 
 Stmt flatten_nested_ramps(const Stmt &s) {
-    class FlattenOutsideTileIRKernels : public IRMutator {
-        using IRMutator::visit;
-
-        Stmt visit(const Store *op) override {
-            return LowerConcatBits()(FlattenRamps()(Stmt(op)));
-        }
-
-        Stmt visit(const For *op) override {
-            if (op->device_api == DeviceAPI::CUDATileIR) {
-                return op;
-            }
-            return IRMutator::visit(op);
-        }
-
-    public:
-        using IRMutator::mutate;
-
-        Expr mutate(const Expr &e) override {
-            return flatten_nested_ramps(e);
-        }
-    };
-    return FlattenOutsideTileIRKernels()(s);
+    return LowerConcatBits()(FlattenRamps()(s));
 }
 
 Expr flatten_nested_ramps(const Expr &e) {
     return LowerConcatBits()(FlattenRamps()(e));
-}
-
-Stmt lower_concat_bits(const Stmt &s) {
-    return LowerConcatBits()(s);
 }
 
 }  // namespace Internal
