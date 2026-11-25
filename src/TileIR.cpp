@@ -332,11 +332,6 @@ uint32_t TypeTable::get_1d_tile_type_idx(const Halide::Type &elem_type, int lane
     return add_tile({next_power_of_two(lanes)}, scalar_idx);
 }
 
-uint32_t TypeTable::get_exact_1d_tile_type_idx(const Halide::Type &elem_type, int lanes) {
-    uint32_t scalar_idx = add_scalar(elem_type.element_of());
-    return add_tile({lanes}, scalar_idx);
-}
-
 void TypeTable::encode(Encoder &enc) const {
     Encoder type_data_enc;
     std::vector<uint32_t> offsets;

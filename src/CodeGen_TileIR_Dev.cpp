@@ -356,18 +356,21 @@ public:
     struct LetTracker {
         std::map<std::string, Expr> &lets;
         std::string name;
-        bool was_present;
-        Expr prev_value;
+        std::optional<Expr> prev_value;
         LetTracker(std::map<std::string, Expr> &lets, const std::string &n, const Expr &v)
             : lets(lets), name(n) {
             auto it = lets.find(n);
-            was_present = (it != lets.end());
-            if (was_present) prev_value = it->second;
+            if (it != lets.end()) {
+                prev_value = it->second;
+            }
             lets[n] = v;
         }
         ~LetTracker() {
-            if (was_present) lets[name] = prev_value;
-            else lets.erase(name);
+            if (prev_value) {
+                lets[name] = *prev_value;
+            } else {
+                lets.erase(name);
+            }
         }
     };
 
@@ -392,48 +395,61 @@ public:
         std::vector<std::string> inner_loop_vars;
 
         using IRVisitor::visit;
-        void visit(const LetStmt *op) override {
+        template<typename LetOrLetStmt>
+        void visit_let(const LetOrLetStmt *op) {
             LetTracker lt(active_lets, op->name, op->value);
             op->body.accept(this);
         }
+        void visit(const LetStmt *op) override {
+            visit_let(op);
+        }
         void visit(const Let *op) override {
-            LetTracker lt(active_lets, op->name, op->value);
-            op->body.accept(this);
+            visit_let(op);
         }
         void visit(const For *op) override {
             inner_loop_vars.push_back(op->name);
             IRVisitor::visit(op);
             inner_loop_vars.pop_back();
         }
-        void check(const Expr &idx, const Halide::Type &val_type) {
-            if (!ok) return;
-            if (val_type.lanes() != total_extent) { ok = false; return; }
+        bool is_promotable(const Expr &idx, const Halide::Type &val_type) {
+            if (val_type.lanes() != total_extent) {
+                return false;
+            }
             Expr canon = canonicalize_index(active_lets, idx);
             const Ramp *r = canon.as<Ramp>();
-            if (!r || r->lanes != total_extent || !is_const_one(r->stride)) {
-                ok = false; return;
+            if (!r || r->lanes != total_extent || !is_const_one(r->stride) ||
+                (canonical.defined() && !equal(canonical, canon))) {
+                return false;
             }
-            // The base must not depend on any loop variable introduced
-            // inside this Allocate's scope (otherwise the access is not
-            // loop-invariant and the slice isn't promotable).
+            // The access must be invariant across loops inside the Allocate.
             for (const std::string &v : inner_loop_vars) {
-                if (expr_uses_var(r->base, v)) { ok = false; return; }
+                if (expr_uses_var(r->base, v)) {
+                    return false;
+                }
             }
-            if (canonical.defined() && !equal(canonical, canon)) { ok = false; return; }
             canonical = canon;
             halide_type = val_type;
+            return true;
+        }
+        void check(const std::string &name, const Expr &idx, const Halide::Type &val_type) {
+            if (ok && name == buf_name) {
+                ok = is_promotable(idx, val_type);
+            }
         }
         void visit(const Load *op) override {
-            if (op->name == buf_name) check(op->index, op->type);
+            check(op->name, op->index, op->type);
             IRVisitor::visit(op);
         }
         void visit(const Store *op) override {
-            if (op->name == buf_name) check(op->index, op->value.type());
+            check(op->name, op->index, op->value.type());
             IRVisitor::visit(op);
         }
         // We don't try to handle nested Allocates of the same name.
         void visit(const Allocate *op) override {
-            if (op->name == buf_name) { ok = false; return; }
+            if (op->name == buf_name) {
+                ok = false;
+                return;
+            }
             IRVisitor::visit(op);
         }
     };
@@ -551,12 +567,6 @@ private:
     // which must match the rank of their source (rank 1). Pads to power of 2.
     uint32_t type_idx_1d(const Halide::Type &elem_type, int lanes) {
         return module.types.get_1d_tile_type_idx(elem_type, lanes);
-    }
-
-    // Get a rank-1 tile type with exact lane count (no padding).
-    // Use for CatOp results where size must = sum of input sizes.
-    uint32_t type_idx_exact_1d(const Halide::Type &elem_type, int lanes) {
-        return module.types.get_exact_1d_tile_type_idx(elem_type, lanes);
     }
 
     static uint32_t signedness(const Halide::Type &t) {
@@ -922,8 +932,7 @@ private:
         uint32_t stride = emit_nested_broadcast(current_id, op->stride.type(), n);
 
         uint32_t elem_idx = module.types.add_scalar(t.element_of());
-        uint32_t iota = alloc_id();
-        emit_op(OpIotaOp, {module.types.add_tile({n}, elem_idx)});
+        uint32_t iota = emit_iota_1d(n, t);
         uint32_t col = emit_reshape(iota, module.types.add_tile({n, 1}, elem_idx));
         uint32_t rows = emit_broadcast_op(col, module.types.add_tile({n, m}, elem_idx));
         rows = emit_reshape(rows, type_idx(t));
@@ -944,8 +953,7 @@ private:
         const Halide::Type t = op->type;
         uint32_t base = emit_broadcast(t, codegen(op->base));
         uint32_t stride = emit_broadcast(t, codegen(op->stride));
-        uint32_t iota = alloc_id();
-        emit_op(OpIotaOp, {type_idx(t)});
+        uint32_t iota = emit_iota_1d(t.lanes(), t);
         uint32_t scaled = emit_binop(t.is_float() ? OpMulFOp : OpMulIOp, t, iota, stride);
         current_id = emit_binop(t.is_float() ? OpAddFOp : OpAddIOp, t, scaled, base);
     }
@@ -1080,7 +1088,7 @@ private:
             return mask_id;
         }
         Halide::Type i32_t = Int(32, lanes);
-        uint32_t idx = emit_iota_1d(next_power_of_two(lanes), Int(32));
+        uint32_t idx = emit_iota_1d(lanes, Int(32));
         uint32_t limit = emit_broadcast(i32_t, emit_constant_int(Int(32), lanes));
         uint32_t in_range = emit_cmp(CmpLessThan, i32_t, idx, limit);
         if (mask_id == UINT32_MAX) {
@@ -1577,12 +1585,10 @@ private:
     void visit(const Free *op) override {
     }
 
-    // Emit OpIotaOp returning a tile<lanes x int_t>. Caller chooses
-    // bitwidth via int_t (typically Int(32)).
-    uint32_t emit_iota_1d(int lanes, const Halide::Type &int_t) {
-        uint32_t tidx = module.types.get_exact_1d_tile_type_idx(int_t, lanes);
+    // The rank-1 tile 0, 1, ..., lanes - 1.
+    uint32_t emit_iota_1d(int lanes, const Halide::Type &elem_type) {
         uint32_t id = alloc_id();
-        emit_op(OpIotaOp, {tidx});
+        emit_op(OpIotaOp, {type_idx_1d(elem_type, lanes)});
         return id;
     }
 

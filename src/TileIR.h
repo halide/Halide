@@ -443,10 +443,6 @@ public:
      * Pads to next power of 2. */
     uint32_t get_1d_tile_type_idx(const Halide::Type &elem_type, int lanes);
 
-    /** Get a rank-1 tile type with exact lane count (no power-of-2 padding).
-     * Use for CatOp results where the size must equal sum of input sizes. */
-    uint32_t get_exact_1d_tile_type_idx(const Halide::Type &elem_type, int lanes);
-
 private:
     struct TypeEntry {
         TypeTag tag;
