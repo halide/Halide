@@ -134,6 +134,33 @@ class LowerMma : public IRMutator {
         return false;
     }
 
+    // Decompose an operand's base address as k_tile * K * k_stride + tile *
+    // extent * stride + offset, where k_tile = c1 * loop_var + c2 for integer
+    // constants c1 > 0 and c2. c1 > 1 comes from unrolling the loop over k
+    // tiles.
+    static bool operand_tile_coords(const Expr &base, const std::string &loop_var,
+                                    int K, const Expr &k_stride, int extent, const Expr &stride,
+                                    Expr &k_tile, Expr &tile, Expr &offset) {
+        const int64_t k_step = K * *as_const_int(k_stride);
+        Expr coeff, rest;
+        if (k_step <= 0 || !linear_decomp(base, loop_var, coeff, rest)) {
+            return false;
+        }
+        auto c1 = as_const_int(coeff);
+        if (!c1 || *c1 <= 0 || *c1 % k_step) {
+            return false;
+        }
+        int64_t c;
+        split_off_const(rest, rest, c);
+        const int64_t c2 = c / k_step;
+        if (c != c2 * k_step) {
+            rest = simplify(rest + IntImm::make(Int(32), c - c2 * k_step));
+        }
+        k_tile = simplify(IntImm::make(Int(32), *c1 / k_step) * Variable::make(Int(32), loop_var) +
+                          IntImm::make(Int(32), c2));
+        return tile_coord(rest, extent, stride, tile, offset);
+    }
+
     Expr match_mma(const Store *store) {
         auto fail = [&](const char *why) {
             debug(3) << "LowerMma: not matching " << store->name << ": " << why << "\n";
@@ -143,7 +170,6 @@ class LowerMma : public IRMutator {
             return fail("not in a serial loop");
         }
         const std::string &loop_var = for_stack.back();
-        Expr lv = Variable::make(Int(32), loop_var);
 
         const Add *add = store->value.as<Add>();
         if (!add) {
@@ -205,39 +231,14 @@ class LowerMma : public IRMutator {
         }
         const Expr &A_is = s[a_idx][0], &A_os = s[a_idx][2];
         const Expr &B_is = s[b_idx][0], &B_os = s[b_idx][1];
-
-        // A's base is i_tile * M * A_os + k_tile * K * A_is + A_extra, where
-        // only the k term depends on the loop variable.
-        Expr A_k_coeff, A_ob, A_i_tile, A_k_tile, A_i_extra, A_k_extra;
-        if (!linear_decomp(mr[a_idx].base, loop_var, A_k_coeff, A_ob) ||
-            !tile_coord(A_ob, M, A_os, A_i_tile, A_i_extra) ||
-            !tile_coord(simplify(A_k_coeff * lv), K, A_is, A_k_tile, A_k_extra)) {
-            return fail("can't find A's tile coordinates");
+        if (!is_const(A_is) || !is_const(A_os) || !is_const(B_is) || !is_const(B_os)) {
+            return fail("non-constant operand strides");
         }
 
-        // B's base is (c1 * loop_var + c2) * K * B_is + n_tile * N * B_os +
-        // B_extra, for integer constants c1 > 0 and c2. c1 > 1 comes from
-        // unrolling the loop over k tiles.
-        Expr B_k_coeff, B_rest;
-        auto k_stride = as_const_int(simplify(K * B_is));
-        if (!k_stride || *k_stride <= 0 ||
-            !linear_decomp(mr[b_idx].base, loop_var, B_k_coeff, B_rest)) {
-            return fail("can't find B's k tile coordinate");
-        }
-        auto c1 = as_const_int(B_k_coeff);
-        if (!c1 || *c1 <= 0 || *c1 % *k_stride) {
-            return fail("B's k tile coordinate is not a positive multiple of the loop variable");
-        }
-        int64_t b_const;
-        split_off_const(B_rest, B_rest, b_const);
-        const int64_t c2 = b_const / *k_stride;
-        if (int64_t residual = b_const - c2 * *k_stride) {
-            B_rest = simplify(B_rest + IntImm::make(Int(32), residual));
-        }
-        Expr B_k_tile = simplify(IntImm::make(Int(32), *c1 / *k_stride) * lv + IntImm::make(Int(32), c2));
-        Expr B_n_tile, B_extra;
-        if (!tile_coord(B_rest, N, B_os, B_n_tile, B_extra)) {
-            return fail("can't find B's n tile coordinate");
+        Expr A_i_tile, A_k_tile, A_extra, B_k_tile, B_n_tile, B_extra;
+        if (!operand_tile_coords(mr[a_idx].base, loop_var, K, A_is, M, A_os, A_k_tile, A_i_tile, A_extra) ||
+            !operand_tile_coords(mr[b_idx].base, loop_var, K, B_is, N, B_os, B_k_tile, B_n_tile, B_extra)) {
+            return fail("can't find the operands' tile coordinates");
         }
 
         // See TileIR_Emitter::mmaf_num_args for the argument layout.
@@ -246,7 +247,7 @@ class LowerMma : public IRMutator {
                               const_true(), ModulusRemainder(), false);
         };
         return Call::make(vr->type, "tile_ir_mmaf",
-                          {buffer_ref(A_ld), A_i_tile, A_k_tile, A_os, A_is, simplify(A_i_extra + A_k_extra),
+                          {buffer_ref(A_ld), A_i_tile, A_k_tile, A_os, A_is, A_extra,
                            buffer_ref(B_ld), B_k_tile, B_n_tile, B_is, B_os, B_extra,
                            acc, M, K, N},
                           Call::Intrinsic);
