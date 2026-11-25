@@ -36,12 +36,12 @@
 //   in Halide, into the round-to-zero ops Tile IR has. Runs on each kernel
 //   body in add_kernel.
 //
-// - LowerMma: a lowering pass that recognizes a vectorized matrix multiply
-//   (a Store of VectorReduce(Add, A * B) + acc inside a serial loop over k
-//   tiles, with A and B loads of multiramps) and replaces it with a
-//   "tile_ir_mmaf" call that names the operand buffers, tile coordinates,
-//   and strides. The product being reduced has M * N * K lanes, which is
-//   why Type has 32-bit lane counts.
+// - LowerMma: a lowering pass that recognizes a vectorized floating-point
+//   matrix multiply (a Store of VectorReduce(Add, A * B) + acc inside a
+//   serial loop over k tiles, with A and B loads of multiramps) and
+//   replaces it with a "tile_ir_mmaf" call that names the operand
+//   buffers, tile coordinates, and strides. The product being reduced has
+//   M * N * K lanes, which is why Type has 32-bit lane counts.
 //
 // - is_tile_store: decides whether a vector Store's index is a multiramp
 //   that can be written as one multi-dimensional tile store. Other vector
@@ -71,8 +71,8 @@
 //     tile_ir_mmaf becomes tensor-view (TMA) loads of the operands plus an
 //     MmaFOp.
 //   - Atomic stores become AtomicRMWTkoOp where there's a matching RMW mode,
-//     and otherwise a LoopOp that retries AtomicCASTkoOp until it succeeds,
-//     leaving via an IfOp containing a BreakOp.
+//     and otherwise, for each lane, a LoopOp that retries AtomicCASTkoOp
+//     until it succeeds, leaving via an IfOp containing a BreakOp.
 //   - Pointers get `assume div_by` ops from the buffers' host_alignment, so
 //     tileiras can vectorize memory accesses.
 //
@@ -80,10 +80,10 @@
 //   add_kernel sets up the kernel's arguments and optimization hints and
 //   runs TileIR_Emitter on the body. The occupancy hint comes from
 //   gpu_min_resident_blocks, defaulting to 4. (The PTX backend uses that
-//   directive for nvvm.minctasm, and sets nothing by default.) compile_to_src encodes all the kernels
-//   into one bytecode module (see TileIR.h for the version), which the
-//   CUDA runtime passes to cuModuleLoadData in place of PTX, and the
-//   driver compiles it.
+//   directive for nvvm.minctasm, and sets nothing by default.)
+//   compile_to_src encodes all the kernels into one bytecode module (see
+//   TileIR.h for the version), which the CUDA runtime passes to
+//   cuModuleLoadData in place of PTX, and the driver compiles it.
 
 #include "CodeGen_TileIR_Dev.h"
 
@@ -91,6 +91,7 @@
 #include "CodeGen_GPU_Dev.h"
 #include "CodeGen_Internal.h"
 #include "Debug.h"
+#include "Deinterleave.h"
 #include "DeviceArgument.h"
 #include "ExprUsesVar.h"
 #include "FindIntrinsics.h"
@@ -266,6 +267,9 @@ class LowerMma : public IRMutator {
         const Mul *mul = (vr && vr->op == VectorReduce::Add) ? vr->value.as<Mul>() : nullptr;
         if (!mul) {
             return fail("not a sum of products");
+        }
+        if (!mul->type.is_float()) {
+            return fail("not a floating-point product");
         }
         const Load *acc_ld = acc.as<Load>();
         if (!acc_ld || acc_ld->name != store->name || !equal(acc_ld->index, store->index)) {
@@ -918,11 +922,12 @@ private:
 
     // CmpFOp: resultType | predicate | ordering | lhs | rhs
     // CmpIOp: resultType | predicate | signedness | lhs | rhs
-    uint32_t emit_cmp(ComparisonPredicate pred, const Halide::Type &operand_t, uint32_t a, uint32_t b,
-                      ComparisonOrdering ordering = CmpOrdered) {
+    // Float comparisons with a NaN are false, except for not-equal.
+    uint32_t emit_cmp(ComparisonPredicate pred, const Halide::Type &operand_t, uint32_t a, uint32_t b) {
         const bool f = operand_t.is_float();
+        const uint32_t ordering = pred == CmpNotEqual ? CmpUnordered : CmpOrdered;
         return emit_result_op(f ? OpCmpFOp : OpCmpIOp, {type_idx(Bool(operand_t.lanes())), pred,
-                                                        f ? (uint32_t)ordering : signedness(operand_t), a, b});
+                                                        f ? ordering : signedness(operand_t), a, b});
     }
 
     void visit_cmp(const Expr &a, const Expr &b, ComparisonPredicate pred) {
@@ -1931,7 +1936,7 @@ private:
         } else if (math_binops.count(fn)) {
             visit_binop(op->args[0], op->args[1], t, math_binops.at(fn), math_binops.at(fn));
         } else if (fn == "trunc") {
-            cast(t, cast(Int(t.bits() <= 32 ? 32 : 64, t.lanes()), x)).accept(this);
+            select(x < make_zero(t), ceil(x), floor(x)).accept(this);
         } else if (fn == "fast_inverse") {
             (one / x).accept(this);
         } else if (fn == "atan") {
@@ -1954,7 +1959,7 @@ private:
             cast(t, fn == "is_inf" ? (a == inf) : (a < inf)).accept(this);
         } else if (fn == "is_nan") {
             uint32_t val = codegen(x);
-            current_id = emit_cmp(CmpNotEqual, x.type(), val, val, CmpUnordered);
+            current_id = emit_cmp(CmpNotEqual, x.type(), val, val);
             if (!t.is_bool()) {
                 current_id = emit_result_op(OpExtIOp, {type_idx(t), SignednessUnsigned, current_id});
             }
@@ -2048,68 +2053,75 @@ private:
 
     // AtomicRMWTkoOp: resultType | tokenType | flags | ordering | scope |
     // mode | ptr | arg | [mask] | [token]
-    void emit_atomic_rmw(AtomicRMWMode mode, const Halide::Type &t, uint32_t ptr_id, uint32_t arg_id) {
-        constexpr uint32_t RMWFlagToken = 0x2;
+    // AtomicCASTkoOp: resultType | tokenType | flags | ordering | scope |
+    // ptr | cmp | val | [mask] | [token]
+    static constexpr uint32_t AtomicFlagMask = 0x1;
+    static constexpr uint32_t AtomicFlagToken = 0x2;
+
+    void emit_atomic_rmw(AtomicRMWMode mode, const Halide::Type &t, uint32_t ptr_id, uint32_t arg_id,
+                         uint32_t mask_id) {
         current_id = alloc_id();
         uint32_t token_out = alloc_id();
         emit_op(OpAtomicRMWTkoOp, {type_idx(t),
                                    module.types.add_token(),
-                                   flag_if_present(current_token, RMWFlagToken),
+                                   flag_if_present(mask_id, AtomicFlagMask) |
+                                       flag_if_present(current_token, AtomicFlagToken),
                                    MemOrderRelaxed,
                                    1,  // MemoryScope::DEVICE
                                    mode,
                                    ptr_id,
                                    arg_id});
+        write_if_present(mask_id);
         write_if_present(current_token);
         current_token = token_out;
     }
 
-    // `*ptr = F(*ptr)` atomically, where `new_value` computes F of the
-    // variable `prev`. This is a loop that computes F of the previously seen
+    // `*ptr = F(*ptr)` atomically for a scalar *ptr, where `new_value`
+    // computes F of the variable `prev`. This is a loop, carrying the
+    // previously seen value and the memory token, that computes F of the
     // value and compare-and-swaps it in, until the swap succeeds.
     void emit_atomic_cas_loop(uint32_t ptr_id, const std::string &prev, const Expr &new_value) {
         const Halide::Type &t = new_value.type();
-        uint32_t outer_token = current_token;
-        current_token = UINT32_MAX;
+        internal_assert(t.is_scalar());
         emit_load(t, ptr_id);
-        uint32_t initial = current_id;
-        current_token = outer_token;
+        const std::vector<uint32_t> carried_types = {type_idx(t), module.types.add_token()};
+        const std::vector<uint32_t> initial = {current_id, current_token};
 
         BlockScope scope = begin_block_scope();
         uint32_t prev_id = alloc_id();
+        current_token = alloc_id();
         uint32_t new_id;
         {
             ScopedBinding<uint32_t> binding(symbol_table, prev, prev_id);
             new_id = codegen(new_value);
         }
 
-        // AtomicCASTkoOp: resultType | tokenType | flags | ordering | scope |
-        // ptr | cmp | val
         uint32_t actual_id = alloc_id();
-        alloc_id();  // token
+        uint32_t token_out = alloc_id();
         emit_op(OpAtomicCASTkoOp, {type_idx(t),
                                    module.types.add_token(),
-                                   0,  // flags: no mask, no token
+                                   AtomicFlagToken,
                                    MemOrderRelaxed,
                                    1,  // MemoryScope::DEVICE
                                    ptr_id,
                                    prev_id,
-                                   new_id});
+                                   new_id,
+                                   current_token});
+        const std::vector<uint32_t> next = {actual_id, token_out};
 
         // The swap compares bits, so compare floats as ints.
         uint32_t lhs = actual_id, rhs = prev_id;
         Halide::Type cmp_t = t;
         if (t.is_float()) {
-            cmp_t = Int(t.bits(), t.lanes());
+            cmp_t = Int(t.bits());
             lhs = emit_unary(OpBitcastOp, cmp_t, lhs);
             rhs = emit_unary(OpBitcastOp, cmp_t, rhs);
         }
         uint32_t same_id = emit_cmp(CmpEqual, cmp_t, lhs, rhs);
 
         BlockScope then_scope = begin_block_scope();
-        emit_op(OpBreakOp, {0,  // numResults
-                            1,  // numOperands
-                            actual_id});
+        emit_op(OpBreakOp, {0});  // numResults
+        write_list(next);
         CapturedBlock then_block = end_block_scope(then_scope);
 
         emit_op(OpIfOp, {0,  // numResults
@@ -2118,18 +2130,17 @@ private:
         write_region(then_block);
         body().write_varint(0);  // empty else region
 
-        emit_op(OpContinueOp, {0,  // numResults
-                               1,  // numOperands
-                               actual_id});
+        emit_op(OpContinueOp, {0});  // numResults
+        write_list(next);
         CapturedBlock loop_block = end_block_scope(scope);
 
-        emit_op(OpLoopOp, {1,  // numResults
-                           type_idx(t),
-                           1,  // numOperands
-                           initial,
-                           1});  // numRegions
-        write_region(loop_block, {type_idx(t)});
+        emit_op(OpLoopOp);
+        write_list(carried_types);
+        write_list(initial);
+        body().write_varint(1);  // numRegions
+        write_region(loop_block, carried_types);
         current_id = alloc_id();
+        current_token = alloc_id();
     }
 
     // An atomic body is a single unpredicated Store, possibly under lets.
@@ -2167,17 +2178,28 @@ private:
         }
 
         const Halide::Type &t = store->value.type();
-        uint32_t ptr_id = emit_offset_ptr(symbol_table.get(store->name), codegen(store->index),
-                                          t, lookup_buffer_elem_type(store->name, t));
+        const uint32_t buf_id = symbol_table.get(store->name);
         AtomicRMWMode mode;
         Expr rhs;
         if (match_atomic_rmw(store, mode, rhs)) {
-            emit_atomic_rmw(mode, t, ptr_id, codegen(rhs));
-        } else {
+            uint32_t ptr_id = emit_offset_ptr(buf_id, codegen(store->index), t,
+                                              lookup_buffer_elem_type(store->name, t));
+            uint32_t mask_id = emit_predicate_mask(const_true(t.lanes()));
+            emit_atomic_rmw(mode, t, ptr_id, codegen(rhs), mask_id);
+            return;
+        }
+
+        // Compare-and-swap one lane at a time.
+        const Halide::Type elem_t = t.element_of();
+        for (int i = 0; i < t.lanes(); i++) {
+            Expr index = t.is_scalar() ? store->index : extract_lane(store->index, i);
+            Expr value = t.is_scalar() ? store->value : extract_lane(store->value, i);
+            uint32_t ptr_id = emit_offset_ptr(buf_id, codegen(index), elem_t,
+                                              lookup_buffer_elem_type(store->name, elem_t));
             const std::string prev = unique_name('t');
-            Expr self_load = Load::make(t, store->name, store->index, Buffer<>(), Parameter(),
-                                        const_true(t.lanes()), ModulusRemainder(), false);
-            emit_atomic_cas_loop(ptr_id, prev, substitute(self_load, Variable::make(t, prev), store->value));
+            Expr self_load = Load::make(elem_t, store->name, index, Buffer<>(), Parameter(),
+                                        const_true(), ModulusRemainder(), false);
+            emit_atomic_cas_loop(ptr_id, prev, substitute(self_load, Variable::make(elem_t, prev), value));
         }
     }
 

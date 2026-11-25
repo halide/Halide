@@ -54,7 +54,7 @@ bool test(Expr e, const char *funcname, int N, Buffer<T> &input, T *result) {
 int main(int argc, char **argv) {
     bool ok = true;
     {
-        const int N = 22;
+        const int N = 24;
         float inputdata[N] = {
             -2.6f,
             -2.5f,
@@ -78,15 +78,19 @@ int main(int argc, char **argv) {
             -8388609,
             16777216,
             -16777218,
+            4294967296.0f,
+            -1e20f,
         };
         float round_result[N] = {
             -3.0f, -2.0f, -2.0f, -2.0f, -1.0f, -0.0f, -0.0f, -0.0f, -0.0f,
             +3.0f, +2.0f, +2.0f, +2.0f, +1.0f, +0.0f, 0.0f, +0.0f, +0.0f,
-            8388609, -8388609, 16777216, -16777218};
+            8388609, -8388609, 16777216, -16777218,
+            4294967296.0f, -1e20f};
         float floor_result[N] = {
             -3.0f, -3.0f, -3.0f, -2.0f, -1.0f, -1.0f, -1.0f, -1.0f, -0.0f,
             +2.0f, +2.0f, +2.0f, +1.0f, +1.0f, +0.0f, 0.0f, +0.0f, +0.0f,
-            8388609, -8388609, 16777216, -16777218};
+            8388609, -8388609, 16777216, -16777218,
+            4294967296.0f, -1e20f};
         float ceil_result[N] = {
             -2.0f,
             -2.0f,
@@ -110,6 +114,8 @@ int main(int argc, char **argv) {
             -8388609,
             16777216,
             -16777218,
+            4294967296.0f,
+            -1e20f,
         };
         float trunc_result[N] = {
             -2.0f,
@@ -134,6 +140,8 @@ int main(int argc, char **argv) {
             -8388609,
             16777216,
             -16777218,
+            4294967296.0f,
+            -1e20f,
         };
 
         Buffer<float> input(N);
