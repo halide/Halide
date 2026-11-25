@@ -1331,10 +1331,6 @@ private:
         bind_carried_results(tiles);
     }
 
-    void visit(const Evaluate *op) override {
-        op->value.accept(this);
-    }
-
     // Vectors are stored padded to a power of two, so the concat and slice
     // fast paths need power-of-two pieces for the padding to fall only at the
     // end of the result.
@@ -2063,15 +2059,13 @@ private:
         uint32_t token_out = alloc_id();
         emit_op(OpAtomicRMWTkoOp, {type_idx(t),
                                    module.types.add_token(),
-                                   current_token != UINT32_MAX ? RMWFlagToken : 0,
+                                   flag_if_present(current_token, RMWFlagToken),
                                    MemOrderRelaxed,
                                    1,  // MemoryScope::DEVICE
                                    mode,
                                    ptr_id,
                                    arg_id});
-        if (current_token != UINT32_MAX) {
-            body().write_varint(current_token);
-        }
+        write_if_present(current_token);
         current_token = token_out;
     }
 
@@ -2197,12 +2191,6 @@ private:
     }
     void visit(const Realize *) override {
         internal_error << "Realize not supported in Tile IR\n";
-    }
-    void visit(const Block *op) override {
-        op->first.accept(this);
-        if (op->rest.defined()) {
-            op->rest.accept(this);
-        }
     }
     void visit(const Prefetch *) override { /* ignore */
     }
