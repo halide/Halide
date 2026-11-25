@@ -33,26 +33,29 @@ namespace {
 
 using namespace TileIR;
 
-// Rewrite signed Div/Mod as calls to div_round_to_zero / mod_round_to_zero
-// (Tile IR's native DivIOp/RemIOp semantics) plus sign-correction. Halide's
-// IR Div/Mod are Euclidean; Tile IR's are truncating toward zero. We do
-// this as a Stmt-level pre-pass to amortize simplify+CSE once over the
-// whole kernel rather than blowing up the Expr tree at every Div/Mod site.
+// Halide's signed Div and Mod are Euclidean, but Tile IR's DivIOp and RemIOp
+// round toward zero. Rewrite them as shifts and masks for power-of-two
+// divisors, and otherwise as div_round_to_zero and mod_round_to_zero plus a
+// sign correction.
 class LowerEuclideanDivMod : public IRMutator {
     using IRMutator::visit;
 
     Expr visit(const Div *op) override {
-        if (op->type.is_int()) {
-            return mutate(lower_euclidean_div(op->a, op->b));
+        if (!op->type.is_int()) {
+            return IRMutator::visit(op);
+        } else if (auto bits = is_const_power_of_two_integer(op->b)) {
+            return mutate(op->a) >> make_const(op->type, *bits);
         }
-        return IRMutator::visit(op);
+        return mutate(lower_euclidean_div(op->a, op->b));
     }
 
     Expr visit(const Mod *op) override {
-        if (op->type.is_int()) {
-            return mutate(lower_euclidean_mod(op->a, op->b));
+        if (!op->type.is_int()) {
+            return IRMutator::visit(op);
+        } else if (auto bits = is_const_power_of_two_integer(op->b)) {
+            return mutate(op->a) & make_const(op->type, ((int64_t)1 << *bits) - 1);
         }
-        return IRMutator::visit(op);
+        return mutate(lower_euclidean_mod(op->a, op->b));
     }
 };
 
