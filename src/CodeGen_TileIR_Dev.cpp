@@ -1,5 +1,6 @@
 #include "CodeGen_TileIR_Dev.h"
 
+#include "CanonicalizeGPUVars.h"
 #include "CodeGen_GPU_Dev.h"
 #include "CodeGen_Internal.h"
 #include "Debug.h"
@@ -19,6 +20,7 @@
 #include "StrictifyFloat.h"
 #include "TileIR.h"
 
+#include <array>
 #include <fstream>
 #include <optional>
 #include <limits>
@@ -460,7 +462,7 @@ public:
     // The sm_XX that optimization hints are keyed on. tileiras ignores hints
     // keyed on any other architecture than the one it compiles for.
     const std::string arch;
-    std::map<std::string, Halide::Type> buffer_elem_types;
+    Scope<Halide::Type> buffer_elem_types;
 
     // ---- Register tiles ------------------------------------------------
     // Allocations whose every Load/Store is a full-tile access at one
@@ -484,10 +486,30 @@ public:
 
     // Substitute all active lets and simplify, so two indices that are
     // equivalent after let-folding compare equal.
-    Expr canonicalize_index(const Expr &e) {
-        if (active_lets.empty()) return simplify(e);
-        return simplify(substitute(active_lets, e));
+    static Expr canonicalize_index(const std::map<std::string, Expr> &lets, const Expr &e) {
+        return simplify(substitute(lets, e));
     }
+
+    // RAII helper that mirrors a let binding into a map of active lets, so
+    // canonicalize_index() can substitute it.
+    struct LetTracker {
+        std::map<std::string, Expr> &lets;
+        std::string name;
+        bool was_present;
+        Expr prev_value;
+        LetTracker(std::map<std::string, Expr> &lets, const std::string &n, const Expr &v)
+            : lets(lets), name(n) {
+            auto it = lets.find(n);
+            was_present = (it != lets.end());
+            if (was_present) prev_value = it->second;
+            lets[n] = v;
+        }
+        ~LetTracker() {
+            if (was_present) lets[name] = prev_value;
+            else lets.erase(name);
+        }
+    };
+
 
     // Walks the body of an Allocate and decides whether the named
     // buffer's accesses are all (a) full-tile (lanes == total_extent),
@@ -510,14 +532,12 @@ public:
 
         using IRVisitor::visit;
         void visit(const LetStmt *op) override {
-            active_lets[op->name] = op->value;
+            LetTracker lt(active_lets, op->name, op->value);
             op->body.accept(this);
-            active_lets.erase(op->name);
         }
         void visit(const Let *op) override {
-            active_lets[op->name] = op->value;
+            LetTracker lt(active_lets, op->name, op->value);
             op->body.accept(this);
-            active_lets.erase(op->name);
         }
         void visit(const For *op) override {
             inner_loop_vars.push_back(op->name);
@@ -527,8 +547,7 @@ public:
         void check(const Expr &idx, const Halide::Type &val_type) {
             if (!ok) return;
             if (val_type.lanes() != total_extent) { ok = false; return; }
-            Expr canon = active_lets.empty() ? simplify(idx)
-                                             : simplify(substitute(active_lets, idx));
+            Expr canon = canonicalize_index(active_lets, idx);
             const Ramp *r = canon.as<Ramp>();
             if (!r || r->lanes != total_extent || !is_const_one(r->stride)) {
                 ok = false; return;
@@ -667,107 +686,150 @@ private:
         return module.types.get_exact_1d_tile_type_idx(elem_type, lanes);
     }
 
-    // --- Float binary ops: AddFOp, SubFOp, MulFOp, DivFOp ---
-    // Format: opcode | resultType | flags(varint, 1 bit for flush_to_zero UnitAttr) |
-    //         rounding_mode(varint enum) | lhs(varint) | rhs(varint)
-    uint32_t emit_float_binop(Opcode op, const Halide::Type &t, uint32_t lhs, uint32_t rhs) {
+    static uint32_t signedness(const Halide::Type &t) {
+        return t.is_uint() ? SignednessUnsigned : SignednessSigned;
+    }
+
+    // Binary ops: resultType | attrs | lhs | rhs, where the attrs depend on
+    // the op.
+    uint32_t emit_binop(Opcode op, const Halide::Type &t, uint32_t lhs, uint32_t rhs) {
         uint32_t id = alloc_id();
         emit_op(op);
         body().write_varint(type_idx(t));
-        body().write_varint(0);                                        // flags: flush_to_zero = not present (bit 0 = 0)
-        body().write_varint(static_cast<uint32_t>(RoundNearestEven));  // rounding_mode
+        switch (op) {
+        case OpAddFOp:
+        case OpSubFOp:
+        case OpMulFOp:
+        case OpDivFOp:
+            body().write_varint(0);  // flags
+            body().write_varint(RoundNearestEven);
+            break;
+        case OpAddIOp:
+        case OpSubIOp:
+        case OpMulIOp:
+        case OpShLIOp:
+        case OpMinFOp:
+        case OpMaxFOp:
+            body().write_varint(0);  // flags
+            break;
+        case OpDivIOp:
+            body().write_varint(signedness(t));
+            body().write_varint(RoundZero);
+            break;
+        case OpRemIOp:
+        case OpMinIOp:
+        case OpMaxIOp:
+        case OpShRIOp:
+            body().write_varint(signedness(t));
+            break;
+        default:
+            break;
+        }
         body().write_varint(lhs);
         body().write_varint(rhs);
         return id;
     }
 
-    // --- Integer binary ops with optional overflow: AddIOp, SubIOp, MulIOp, ShLIOp ---
-    // Format: opcode | resultType | flags(varint, 1 bit for overflow DefaultValuedAttr) |
-    //         [overflow(varint enum) if flag set] | lhs(varint) | rhs(varint)
-    uint32_t emit_int_binop_overflow(Opcode op, const Halide::Type &t, uint32_t lhs, uint32_t rhs) {
-        uint32_t id = alloc_id();
-        emit_op(op);
-        body().write_varint(type_idx(t));
-        body().write_varint(0);  // flags: overflow not present (uses default NONE)
-        body().write_varint(lhs);
-        body().write_varint(rhs);
-        return id;
+    // Emit an Expr and return its SSA id.
+    uint32_t codegen(const Expr &e) {
+        e.accept(this);
+        return current_id;
     }
 
-    // --- Simple binary ops with no attrs: AndIOp, OrIOp, XOrIOp, RemFOp ---
-    // Format: opcode | resultType | lhs(varint) | rhs(varint)
-    uint32_t emit_simple_binop(Opcode op, const Halide::Type &t, uint32_t lhs, uint32_t rhs) {
-        uint32_t id = alloc_id();
-        emit_op(op);
-        body().write_varint(type_idx(t));
-        body().write_varint(lhs);
-        body().write_varint(rhs);
-        return id;
+    void visit_binop(const Expr &a, const Expr &b, const Halide::Type &t, Opcode float_op, Opcode int_op) {
+        uint32_t lhs = codegen(a);
+        uint32_t rhs = codegen(b);
+        current_id = emit_binop(t.is_float() ? float_op : int_op, t, lhs, rhs);
     }
 
-    // --- Unary ops with no attrs: AbsFOp, AbsIOp, NegFOp, NegIOp, BitcastOp, ReshapeOp ---
-    // Format: opcode | resultType | source(varint)
-    uint32_t emit_unary_op(Opcode op, const Halide::Type &t, uint32_t src) {
+    // Unary ops: resultType | attrs | source, where the attrs depend on the
+    // op.
+    uint32_t emit_unary(Opcode op, const Halide::Type &t, uint32_t src) {
         uint32_t id = alloc_id();
         emit_op(op);
         body().write_varint(type_idx(t));
+        switch (op) {
+        case OpSqrtOp:
+            body().write_varint(0);  // flags
+            body().write_varint(RoundNearestEven);
+            break;
+        case OpRsqrtOp:
+            body().write_varint(0);  // flags
+            break;
+        case OpTanHOp:
+        case OpExpOp:
+            body().write_varint(RoundFull);
+            break;
+        default:
+            break;
+        }
         body().write_varint(src);
         return id;
     }
 
-    // Broadcast a scalar tile to a vector tile.
-    // BroadcastOp requires same rank, so we reshape scalar (rank 0) to
-    // tile<1xT> first, then broadcast to tile<NxT>.
+    // Broadcast a scalar tile to a vector tile. BroadcastOp requires the
+    // source and result ranks to match, so the scalar is first reshaped to
+    // tile<1xT>.
     uint32_t emit_broadcast(const Halide::Type &result_type, uint32_t src) {
         internal_assert(result_type.lanes() > 1);
-        // Reshape: tile<T> → tile<1xT>
-        uint32_t scalar_idx = module.types.add_scalar(result_type.element_of());
-        uint32_t tile_1_idx = module.types.add_tile({1}, scalar_idx);
-        uint32_t reshaped = alloc_id();
-        emit_op(OpReshapeOp);
-        body().write_varint(tile_1_idx);
-        body().write_varint(src);
+        uint32_t row = emit_reshape(src, type_idx_1d(result_type.element_of(), 1));
+        return emit_broadcast_op(row, type_idx(result_type));
+    }
 
-        // Broadcast: tile<1xT> → tile<NxT>
+    // ExtractOp: numResults | resultType | numOperands | source | index. The
+    // result is a rank-1 tile of `lanes` elements, and the index counts
+    // result-sized chunks.
+    uint32_t emit_extract_1d(const Halide::Type &elem_t, int lanes, uint32_t src_id, int index) {
+        uint32_t idx = emit_constant_int(Int(32), index);
         uint32_t id = alloc_id();
-        emit_op(OpBroadcastOp);
-        body().write_varint(type_idx(result_type));
-        body().write_varint(reshaped);
+        emit_op(OpExtractOp);
+        body().write_varint(1);  // numResults
+        body().write_varint(type_idx_1d(elem_t, lanes));
+        body().write_varint(2);  // numOperands
+        body().write_varint(src_id);
+        body().write_varint(idx);
         return id;
     }
 
-    // Emit an ExtractOp. ExtractOp requires AllRanksMatch, so when extracting
-    // from a 1D source to get a scalar result, we extract tile<1xT> then reshape.
+    // ExtractOp requires the result to have the source's rank, so a scalar
+    // extracted from a vector is reshaped from tile<1xT>.
     uint32_t emit_extract(const Halide::Type &result_type, uint32_t src_id,
-                          int src_lanes, uint32_t index_id) {
-        // ExtractOp result must have same rank as source.
-        // Source is 1D (tile<NxT>), so result must be 1D too.
-        Halide::Type elem_type = result_type.element_of();
-        int result_lanes = result_type.lanes();
-        bool need_reshape = (src_lanes > 1 && result_lanes <= 1);
-
-        // Result type for ExtractOp must be rank 1 to match the rank-1 source.
-        // Use type_idx_1d to force rank 1 even for single-lane results.
-        int extract_lanes = need_reshape ? 1 : result_lanes;
-        uint32_t extract_type_idx = type_idx_1d(elem_type, extract_lanes);
-
-        uint32_t id = alloc_id();
-        emit_op(OpExtractOp);
-        body().write_varint(1);  // numResults (isVariadic)
-        body().write_varint(extract_type_idx);
-        body().write_varint(2);  // numOperands: source + 1 index
-        body().write_varint(src_id);
-        body().write_varint(index_id);
-
-        if (need_reshape) {
-            // Reshape tile<1xT> → tile<T>
-            uint32_t scalar_id = alloc_id();
-            emit_op(OpReshapeOp);
-            body().write_varint(type_idx(elem_type));
-            body().write_varint(id);
-            return scalar_id;
+                          int src_lanes, int index) {
+        uint32_t id = emit_extract_1d(result_type.element_of(), result_type.lanes(), src_id, index);
+        if (src_lanes > 1 && result_type.is_scalar()) {
+            return emit_reshape(id, type_idx(result_type));
         }
         return id;
+    }
+
+    // Concatenate equal-sized rank-1 pieces with a balanced tree of CatOps.
+    // Each piece has a power-of-two number of lanes, and the piece count is
+    // padded with zeros to a power of two, so every intermediate result is a
+    // power-of-two size.
+    uint32_t emit_concat(std::vector<uint32_t> pieces, const Halide::Type &piece_t) {
+        Halide::Type elem_t = piece_t.element_of();
+        if (!is_power_of_two(pieces.size())) {
+            uint32_t zero = codegen(make_zero(piece_t));
+            if (piece_t.is_scalar()) {
+                zero = emit_reshape(zero, type_idx_1d(elem_t, 1));
+            }
+            pieces.resize(next_power_of_two(pieces.size()), zero);
+        }
+        int lanes = piece_t.lanes();
+        while (pieces.size() > 1) {
+            lanes *= 2;
+            std::vector<uint32_t> next;
+            for (size_t i = 0; i < pieces.size(); i += 2) {
+                next.push_back(alloc_id());
+                emit_op(OpCatOp);
+                body().write_varint(type_idx(elem_t.with_lanes(lanes)));
+                body().write_varint(0);  // dim
+                body().write_varint(pieces[i]);
+                body().write_varint(pieces[i + 1]);
+            }
+            pieces.swap(next);
+        }
+        return pieces[0];
     }
 
     // Emit a ConstantOp for DenseIntOrFPElements
@@ -844,262 +906,127 @@ private:
         }
     }
 
+    // FToFOp: resultType | rounding | source
+    // IToFOp: resultType | signedness | rounding | source
+    // FToIOp: resultType | flags | signedness | rounding | source
+    // ExtIOp: resultType | signedness | source
+    // TruncIOp: resultType | overflow | source
     void visit(const Cast *op) override {
-        op->value.accept(this);
-        uint32_t val_id = current_id;
-        Halide::Type src = op->value.type();
-        Halide::Type dst = op->type;
-
+        uint32_t val_id = codegen(op->value);
+        const Halide::Type &src = op->value.type();
+        const Halide::Type &dst = op->type;
+        const bool numeric = (src.is_int_or_uint() || src.is_float()) &&
+                             (dst.is_int_or_uint() || dst.is_float());
+        if (!numeric || (src.is_int_or_uint() && dst.is_int_or_uint() && src.bits() == dst.bits())) {
+            current_id = emit_unary(OpBitcastOp, dst, val_id);
+            return;
+        }
+        current_id = alloc_id();
         if (src.is_float() && dst.is_float()) {
-            // FToFOp: resultType | flags(1 bit: rounding_mode DefaultValuedAttr) |
-            //         [rounding_mode if flag set] | source
-            uint32_t id = alloc_id();
             emit_op(OpFToFOp);
             body().write_varint(type_idx(dst));
             body().write_varint(RoundNearestEven);
-            body().write_varint(val_id);
-            current_id = id;
-        } else if ((src.is_int() || src.is_uint()) && dst.is_float()) {
-            // IToFOp: resultType | signedness(enum) | rounding_mode(enum) | source
-            uint32_t id = alloc_id();
+        } else if (dst.is_float()) {
             emit_op(OpIToFOp);
             body().write_varint(type_idx(dst));
-            body().write_varint(static_cast<uint32_t>(src.is_uint() ? SignednessUnsigned : SignednessSigned));
-            body().write_varint(static_cast<uint32_t>(RoundNearestEven));
-            body().write_varint(val_id);
-            current_id = id;
-        } else if (src.is_float() && (dst.is_int() || dst.is_uint())) {
-            // FToIOp: resultType | signedness(enum) | rounding_mode(enum) | source
-            uint32_t id = alloc_id();
+            body().write_varint(signedness(src));
+            body().write_varint(RoundNearestEven);
+        } else if (src.is_float()) {
             emit_op(OpFToIOp);
             body().write_varint(type_idx(dst));
             body().write_varint(0);  // flags
-            body().write_varint(static_cast<uint32_t>(dst.is_uint() ? SignednessUnsigned : SignednessSigned));
-            body().write_varint(static_cast<uint32_t>(RoundNearestIntToZero));
-            body().write_varint(val_id);
-            current_id = id;
-        } else if ((src.is_int() || src.is_uint()) && (dst.is_int() || dst.is_uint())) {
-            if (dst.bits() > src.bits()) {
-                // ExtIOp: resultType | signedness(enum) | source
-                uint32_t id = alloc_id();
-                emit_op(OpExtIOp);
-                body().write_varint(type_idx(dst));
-                body().write_varint(static_cast<uint32_t>(src.is_uint() ? SignednessUnsigned : SignednessSigned));
-                body().write_varint(val_id);
-                current_id = id;
-            } else if (dst.bits() < src.bits()) {
-                // TruncIOp: resultType | flags(1 bit: overflow) | source
-                uint32_t id = alloc_id();
-                emit_op(OpTruncIOp);
-                body().write_varint(type_idx(dst));
-                body().write_varint(OverflowNone);
-                body().write_varint(val_id);
-                current_id = id;
-            } else {
-                // Same-size int cast: bitcast
-                current_id = emit_unary_op(OpBitcastOp, dst, val_id);
-            }
+            body().write_varint(signedness(dst));
+            body().write_varint(RoundNearestIntToZero);
+        } else if (dst.bits() > src.bits()) {
+            emit_op(OpExtIOp);
+            body().write_varint(type_idx(dst));
+            body().write_varint(signedness(src));
         } else {
-            current_id = emit_unary_op(OpBitcastOp, dst, val_id);
+            emit_op(OpTruncIOp);
+            body().write_varint(type_idx(dst));
+            body().write_varint(OverflowNone);
         }
+        body().write_varint(val_id);
     }
 
     void visit(const Reinterpret *op) override {
         op->value.accept(this);
-        current_id = emit_unary_op(OpBitcastOp, op->type, current_id);
+        current_id = emit_unary(OpBitcastOp, op->type, current_id);
     }
 
     void visit(const Add *op) override {
-        op->a.accept(this);
-        uint32_t a = current_id;
-        op->b.accept(this);
-        uint32_t b = current_id;
-        if (op->type.is_float()) {
-            current_id = emit_float_binop(OpAddFOp, op->type, a, b);
-        } else {
-            current_id = emit_int_binop_overflow(OpAddIOp, op->type, a, b);
-        }
+        visit_binop(op->a, op->b, op->type, OpAddFOp, OpAddIOp);
     }
 
     void visit(const Sub *op) override {
-        op->a.accept(this);
-        uint32_t a = current_id;
-        op->b.accept(this);
-        uint32_t b = current_id;
-        if (op->type.is_float()) {
-            current_id = emit_float_binop(OpSubFOp, op->type, a, b);
-        } else {
-            current_id = emit_int_binop_overflow(OpSubIOp, op->type, a, b);
-        }
+        visit_binop(op->a, op->b, op->type, OpSubFOp, OpSubIOp);
     }
 
     void visit(const Mul *op) override {
-        op->a.accept(this);
-        uint32_t a = current_id;
-        op->b.accept(this);
-        uint32_t b = current_id;
-        if (op->type.is_float()) {
-            current_id = emit_float_binop(OpMulFOp, op->type, a, b);
-        } else {
-            current_id = emit_int_binop_overflow(OpMulIOp, op->type, a, b);
-        }
+        visit_binop(op->a, op->b, op->type, OpMulFOp, OpMulIOp);
     }
 
     void visit(const Div *op) override {
-        op->a.accept(this);
-        uint32_t a = current_id;
-        op->b.accept(this);
-        uint32_t b = current_id;
-        if (op->type.is_float()) {
-            current_id = emit_float_binop(OpDivFOp, op->type, a, b);
-        } else {
-            current_id = emit_divi(op->type, a, b);
-        }
+        visit_binop(op->a, op->b, op->type, OpDivFOp, OpDivIOp);
     }
 
-    // DivIOp: resultType | signedness | rounding | lhs | rhs
-    uint32_t emit_divi(const Halide::Type &t, uint32_t a, uint32_t b) {
+    void visit(const Mod *op) override {
+        visit_binop(op->a, op->b, op->type, OpRemFOp, OpRemIOp);
+    }
+
+    void visit(const Min *op) override {
+        visit_binop(op->a, op->b, op->type, OpMinFOp, OpMinIOp);
+    }
+
+    void visit(const Max *op) override {
+        visit_binop(op->a, op->b, op->type, OpMaxFOp, OpMaxIOp);
+    }
+
+    // CmpFOp: resultType | predicate | ordering | lhs | rhs
+    // CmpIOp: resultType | predicate | signedness | lhs | rhs
+    uint32_t emit_cmp(ComparisonPredicate pred, const Halide::Type &operand_t, uint32_t a, uint32_t b,
+                      ComparisonOrdering ordering = CmpOrdered) {
         uint32_t id = alloc_id();
-        emit_op(OpDivIOp);
-        body().write_varint(type_idx(t));
-        body().write_varint(static_cast<uint32_t>(
-            t.is_uint() ? SignednessUnsigned : SignednessSigned));
-        body().write_varint(RoundZero);
+        emit_op(operand_t.is_float() ? OpCmpFOp : OpCmpIOp);
+        body().write_varint(type_idx(Bool(operand_t.lanes())));
+        body().write_varint(pred);
+        body().write_varint(operand_t.is_float() ? (uint32_t)ordering : signedness(operand_t));
         body().write_varint(a);
         body().write_varint(b);
         return id;
     }
 
-    void visit(const Mod *op) override {
-        op->a.accept(this);
-        uint32_t a = current_id;
-        op->b.accept(this);
-        uint32_t b = current_id;
-        if (op->type.is_float()) {
-            current_id = emit_simple_binop(OpRemFOp, op->type, a, b);
-        } else {
-            uint32_t id = alloc_id();
-            emit_op(OpRemIOp);
-            body().write_varint(type_idx(op->type));
-            body().write_varint(static_cast<uint32_t>(
-                op->type.is_uint() ? SignednessUnsigned : SignednessSigned));
-            body().write_varint(a);
-            body().write_varint(b);
-            current_id = id;
-        }
-    }
-
-    // MinFOp/MaxFOp: resultType | flags(bit0=propagate_nan, bit1=flush_to_zero) | lhs | rhs
-    uint32_t emit_float_minmax(Opcode op, const Halide::Type &t, uint32_t lhs, uint32_t rhs) {
-        uint32_t id = alloc_id();
-        emit_op(op);
-        body().write_varint(type_idx(t));
-        body().write_varint(0);  // flags: no propagate_nan, no flush_to_zero
-        body().write_varint(lhs);
-        body().write_varint(rhs);
-        return id;
-    }
-
-    // MinIOp/MaxIOp: resultType | signedness(enum) | lhs | rhs
-    uint32_t emit_int_minmax(Opcode op, const Halide::Type &t, uint32_t lhs, uint32_t rhs) {
-        uint32_t id = alloc_id();
-        emit_op(op);
-        body().write_varint(type_idx(t));
-        body().write_varint(static_cast<uint32_t>(
-            t.is_uint() ? SignednessUnsigned : SignednessSigned));
-        body().write_varint(lhs);
-        body().write_varint(rhs);
-        return id;
-    }
-
-    void visit(const Min *op) override {
-        op->a.accept(this);
-        uint32_t a = current_id;
-        op->b.accept(this);
-        uint32_t b = current_id;
-        if (op->type.is_float()) {
-            current_id = emit_float_minmax(OpMinFOp, op->type, a, b);
-        } else {
-            current_id = emit_int_minmax(OpMinIOp, op->type, a, b);
-        }
-    }
-
-    void visit(const Max *op) override {
-        op->a.accept(this);
-        uint32_t a = current_id;
-        op->b.accept(this);
-        uint32_t b = current_id;
-        if (op->type.is_float()) {
-            current_id = emit_float_minmax(OpMaxFOp, op->type, a, b);
-        } else {
-            current_id = emit_int_minmax(OpMaxIOp, op->type, a, b);
-        }
+    void visit_cmp(const Expr &a, const Expr &b, ComparisonPredicate pred) {
+        uint32_t lhs = codegen(a);
+        uint32_t rhs = codegen(b);
+        current_id = emit_cmp(pred, a.type(), lhs, rhs);
     }
 
     void visit(const EQ *op) override {
-        emit_cmpi_or_cmpf(op->a, op->b, op->type, CmpEqual);
+        visit_cmp(op->a, op->b, CmpEqual);
     }
     void visit(const NE *op) override {
-        emit_cmpi_or_cmpf(op->a, op->b, op->type, CmpNotEqual);
+        visit_cmp(op->a, op->b, CmpNotEqual);
     }
     void visit(const LT *op) override {
-        emit_cmpi_or_cmpf(op->a, op->b, op->type, CmpLessThan);
+        visit_cmp(op->a, op->b, CmpLessThan);
     }
     void visit(const LE *op) override {
-        emit_cmpi_or_cmpf(op->a, op->b, op->type, CmpLessThanOrEqual);
+        visit_cmp(op->a, op->b, CmpLessThanOrEqual);
     }
     void visit(const GT *op) override {
-        emit_cmpi_or_cmpf(op->a, op->b, op->type, CmpGreaterThan);
+        visit_cmp(op->a, op->b, CmpGreaterThan);
     }
     void visit(const GE *op) override {
-        emit_cmpi_or_cmpf(op->a, op->b, op->type, CmpGreaterThanOrEqual);
-    }
-
-    void emit_cmpi_or_cmpf(const Expr &a_expr, const Expr &b_expr,
-                           const Halide::Type &result_type, ComparisonPredicate pred) {
-        a_expr.accept(this);
-        uint32_t a = current_id;
-        b_expr.accept(this);
-        uint32_t b = current_id;
-
-        uint32_t id = alloc_id();
-        if (a_expr.type().is_float()) {
-            // CmpFOp: resultType | comparison_predicate(enum) | comparison_ordering(enum) | lhs | rhs
-            emit_op(OpCmpFOp);
-            body().write_varint(type_idx(result_type));
-            body().write_varint(static_cast<uint32_t>(pred));
-            body().write_varint(static_cast<uint32_t>(CmpOrdered));
-            body().write_varint(a);
-            body().write_varint(b);
-        } else {
-            // CmpIOp: resultType | comparison_predicate(enum) | signedness(enum) | lhs | rhs
-            // ODS order: comparison_predicate(attr), lhs(operand), rhs(operand), signedness(attr)
-            // tblgen: ALL attributes first, then ALL operands
-            emit_op(OpCmpIOp);
-            body().write_varint(type_idx(result_type));
-            body().write_varint(static_cast<uint32_t>(pred));
-            body().write_varint(static_cast<uint32_t>(
-                a_expr.type().is_uint() ? SignednessUnsigned : SignednessSigned));
-            body().write_varint(a);
-            body().write_varint(b);
-        }
-        current_id = id;
+        visit_cmp(op->a, op->b, CmpGreaterThanOrEqual);
     }
 
     void visit(const And *op) override {
-        op->a.accept(this);
-        uint32_t a = current_id;
-        op->b.accept(this);
-        uint32_t b = current_id;
-        current_id = emit_simple_binop(OpAndIOp, op->type, a, b);
+        visit_binop(op->a, op->b, op->type, OpAndIOp, OpAndIOp);
     }
 
     void visit(const Or *op) override {
-        op->a.accept(this);
-        uint32_t a = current_id;
-        op->b.accept(this);
-        uint32_t b = current_id;
-        current_id = emit_simple_binop(OpOrIOp, op->type, a, b);
+        visit_binop(op->a, op->b, op->type, OpOrIOp, OpOrIOp);
     }
 
     void visit(const Not *op) override {
@@ -1110,7 +1037,7 @@ private:
         if (op->type.lanes() > 1) {
             true_id = emit_broadcast(op->type, true_id);
         }
-        current_id = emit_simple_binop(OpXOrIOp, op->type, a, true_id);
+        current_id = emit_binop(OpXOrIOp, op->type, a, true_id);
     }
 
     void visit(const Select *op) override {
@@ -1164,8 +1091,8 @@ private:
         uint32_t rows = emit_broadcast_op(col, module.types.add_tile({n, m}, elem_idx));
         rows = emit_reshape(rows, type_idx(t));
 
-        uint32_t scaled = emit_int_binop_overflow(OpMulIOp, t, rows, stride);
-        return emit_int_binop_overflow(OpAddIOp, t, scaled, base);
+        uint32_t scaled = emit_binop(OpMulIOp, t, rows, stride);
+        return emit_binop(OpAddIOp, t, scaled, base);
     }
 
     void visit(const Ramp *op) override {
@@ -1177,37 +1104,14 @@ private:
             }
             return;
         }
-        op->base.accept(this);
-        uint32_t base_id = current_id;
-        op->stride.accept(this);
-        uint32_t stride_id = current_id;
-        Halide::Type vec_type = op->type;
-
-        // IotaOp: resultType (no attrs, no operands)
-        uint32_t iota_id = alloc_id();
+        const Halide::Type t = op->type;
+        uint32_t base = emit_broadcast(t, codegen(op->base));
+        uint32_t stride = emit_broadcast(t, codegen(op->stride));
+        uint32_t iota = alloc_id();
         emit_op(OpIotaOp);
-        body().write_varint(type_idx(vec_type));
-
-        // Broadcast stride to vector
-        uint32_t bcast_stride = emit_broadcast(vec_type, stride_id);
-
-        // iota * stride
-        uint32_t scaled_id;
-        if (vec_type.is_float()) {
-            scaled_id = emit_float_binop(OpMulFOp, vec_type, iota_id, bcast_stride);
-        } else {
-            scaled_id = emit_int_binop_overflow(OpMulIOp, vec_type, iota_id, bcast_stride);
-        }
-
-        // broadcast base
-        uint32_t bcast_base = emit_broadcast(vec_type, base_id);
-
-        // scaled + base
-        if (vec_type.is_float()) {
-            current_id = emit_float_binop(OpAddFOp, vec_type, scaled_id, bcast_base);
-        } else {
-            current_id = emit_int_binop_overflow(OpAddIOp, vec_type, scaled_id, bcast_base);
-        }
+        body().write_varint(type_idx(t));
+        uint32_t scaled = emit_binop(t.is_float() ? OpMulFOp : OpMulIOp, t, iota, stride);
+        current_id = emit_binop(t.is_float() ? OpAddFOp : OpAddIOp, t, scaled, base);
     }
 
     void visit(const Broadcast *op) override {
@@ -1309,54 +1213,35 @@ private:
         current_token = token_out;
     }
 
+    // A pointer, or a vector of pointers, to elements at idx_id of a buffer.
+    // OffsetOp requires the pointer and the offsets to have the same shape.
     uint32_t emit_offset_ptr(uint32_t ptr_id, uint32_t idx_id, const Halide::Type &elem_type,
                              const Halide::Type &buffer_elem_type) {
-        // OffsetOp: resultType | ptr | offset
-        // Constraints: AllTypesMatch<["result","ptr"]>, SameOperandsAndResultShape
-        // So ptr must be broadcast to match index shape, and result = ptr type.
-        uint32_t scalar_idx = module.types.add_scalar(elem_type.element_of());
-        uint32_t ptr_type_idx = module.types.add_pointer(scalar_idx);
-
-        // If the buffer's declared element type differs from the access
-        // element type (common when a clustered heap alloc holds multiple
-        // types), first cast the pointer via PtrToPtrOp.
+        uint32_t ptr_type_idx = module.types.add_pointer(module.types.add_scalar(elem_type.element_of()));
         if (buffer_elem_type != elem_type.element_of()) {
-            uint32_t scalar_ptr_tile_idx = module.types.add_tile({}, ptr_type_idx);
-            uint32_t cast_id = alloc_id();
-            emit_op(OpPtrToPtrOp);
-            body().write_varint(scalar_ptr_tile_idx);
-            body().write_varint(ptr_id);
-            ptr_id = cast_id;
+            ptr_id = emit_ptr_cast(ptr_id, ptr_type_idx);
         }
-
-        uint32_t ptr_tile_type_idx;
-        uint32_t actual_ptr_id = ptr_id;
-        if (elem_type.lanes() > 1) {
-            // Vector access: broadcast scalar ptr to vector of ptrs
-            // Pad to power of 2 (Tile IR requires power-of-2 tile dims)
-            int lanes = elem_type.lanes();
-            int padded = 1; while (padded < lanes) padded *= 2;
-            ptr_tile_type_idx = module.types.add_tile({padded}, ptr_type_idx);
-            // Reshape: tile<ptr<T>> → tile<1xptr<T>>
-            uint32_t tile_1_ptr_idx = module.types.add_tile({1}, ptr_type_idx);
-            uint32_t reshaped = alloc_id();
-            emit_op(OpReshapeOp);
-            body().write_varint(tile_1_ptr_idx);
-            body().write_varint(ptr_id);
-            // Broadcast: tile<1xptr<T>> → tile<Nxptr<T>>
-            actual_ptr_id = alloc_id();
-            emit_op(OpBroadcastOp);
-            body().write_varint(ptr_tile_type_idx);
-            body().write_varint(reshaped);
-        } else {
-            ptr_tile_type_idx = module.types.add_tile({}, ptr_type_idx);
+        uint32_t result_tidx = module.types.add_tile({}, ptr_type_idx);
+        if (elem_type.is_vector()) {
+            int lanes = next_power_of_two(elem_type.lanes());
+            ptr_id = emit_reshape(ptr_id, module.types.add_tile({1}, ptr_type_idx));
+            result_tidx = module.types.add_tile({lanes}, ptr_type_idx);
+            ptr_id = emit_broadcast_op(ptr_id, result_tidx);
         }
-
         uint32_t id = alloc_id();
         emit_op(OpOffsetOp);
-        body().write_varint(ptr_tile_type_idx);
-        body().write_varint(actual_ptr_id);
+        body().write_varint(result_tidx);
+        body().write_varint(ptr_id);
         body().write_varint(idx_id);
+        return id;
+    }
+
+    // Reinterpret a scalar pointer as a pointer of another element type.
+    uint32_t emit_ptr_cast(uint32_t ptr_id, uint32_t ptr_type_idx) {
+        uint32_t id = alloc_id();
+        emit_op(OpPtrToPtrOp);
+        body().write_varint(module.types.add_tile({}, ptr_type_idx));
+        body().write_varint(ptr_id);
         return id;
     }
 
@@ -1376,32 +1261,23 @@ private:
         Halide::Type i32_t = Int(32, lanes);
         uint32_t idx = emit_iota_1d(next_power_of_two(lanes), Int(32));
         uint32_t limit = emit_broadcast(i32_t, emit_constant_int(Int(32), lanes));
-        uint32_t in_range = alloc_id();
-        emit_op(OpCmpIOp);
-        body().write_varint(type_idx(Bool(lanes)));
-        body().write_varint(static_cast<uint32_t>(CmpLessThan));
-        body().write_varint(static_cast<uint32_t>(SignednessSigned));
-        body().write_varint(idx);
-        body().write_varint(limit);
+        uint32_t in_range = emit_cmp(CmpLessThan, i32_t, idx, limit);
         if (mask_id == UINT32_MAX) {
             return in_range;
         }
-        return emit_simple_binop(OpAndIOp, Bool(lanes), mask_id, in_range);
+        return emit_binop(OpAndIOp, Bool(lanes), mask_id, in_range);
     }
 
     Halide::Type lookup_buffer_elem_type(const std::string &name, const Halide::Type &fallback) {
-        auto it = buffer_elem_types.find(name);
-        if (it != buffer_elem_types.end()) {
-            return it->second;
-        }
-        return fallback.element_of();
+        const Halide::Type *t = buffer_elem_types.find(name);
+        return t ? *t : fallback.element_of();
     }
 
     // Returns true if `name` is a register tile and `idx` matches its
     // canonical index after let substitution.
     bool reg_tile_index_matches(const std::string &name, const Expr &idx) {
         const RegTile *rt = reg_tiles.find(name);
-        return rt && equal(canonicalize_index(idx), rt->index);
+        return rt && equal(canonicalize_index(active_lets, idx), rt->index);
     }
 
     void visit(const Load *op) override {
@@ -1469,26 +1345,6 @@ private:
         return cur;
     }
 
-    // RAII helper that mirrors a let binding into active_lets so
-    // canonicalize_index() can substitute it.
-    struct LetTracker {
-        std::map<std::string, Expr> &lets;
-        std::string name;
-        bool was_present;
-        Expr prev_value;
-        LetTracker(std::map<std::string, Expr> &lets, const std::string &n, const Expr &v)
-            : lets(lets), name(n) {
-            auto it = lets.find(n);
-            was_present = (it != lets.end());
-            if (was_present) prev_value = it->second;
-            lets[n] = v;
-        }
-        ~LetTracker() {
-            if (was_present) lets[name] = prev_value;
-            else lets.erase(name);
-        }
-    };
-
     void visit(const Let *op) override {
         op->value.accept(this);
         ScopedBinding<uint32_t> binding(symbol_table, op->name, current_id);
@@ -1515,44 +1371,31 @@ private:
         op->body.accept(this);
     }
 
-    // GetTileBlockIdOp: 3 results (x, y, z), no attrs, no operands
-    // We emit one GetTileBlockIdOp and store all 3 result IDs.
-    // block_ids[0] = x, block_ids[1] = y, block_ids[2] = z
-    uint32_t block_id_x = UINT32_MAX, block_id_y = UINT32_MAX, block_id_z = UINT32_MAX;
+    // The x, y, z results of a single GetTileBlockIdOp.
+    std::optional<std::array<uint32_t, 3>> block_ids;
 
-    void ensure_block_ids() {
-        if (block_id_x != UINT32_MAX) return;
-        uint32_t scalar_i32_tile = type_idx(Int(32));
-        block_id_x = alloc_id();
-        block_id_y = alloc_id();
-        block_id_z = alloc_id();
-        emit_op(OpGetTileBlockIdOp);
-        body().write_varint(scalar_i32_tile);  // result type x
-        body().write_varint(scalar_i32_tile);  // result type y
-        body().write_varint(scalar_i32_tile);  // result type z
+    uint32_t block_id(const std::string &loop_name) {
+        if (!block_ids) {
+            block_ids = {alloc_id(), alloc_id(), alloc_id()};
+            emit_op(OpGetTileBlockIdOp);
+            for (int i = 0; i < 3; i++) {
+                body().write_varint(type_idx(Int(32)));
+            }
+        }
+        for (int i = 2; i > 0; i--) {
+            if (ends_with(loop_name, gpu_block_name(i))) {
+                return (*block_ids)[i];
+            }
+        }
+        return (*block_ids)[0];
     }
 
     void visit(const For *op) override {
         if (op->for_type == ForType::GPUBlock) {
-            ensure_block_ids();
-
-            uint32_t block_id;
-            if (op->name.find("block_id_z") != std::string::npos) {
-                block_id = block_id_z;
-            } else if (op->name.find("block_id_y") != std::string::npos) {
-                block_id = block_id_y;
-            } else {
-                block_id = block_id_x;
-            }
-
-            // Add min offset if non-zero
-            uint32_t var_id = block_id;
+            uint32_t var_id = block_id(op->name);
             if (!is_const_zero(op->min)) {
-                op->min.accept(this);
-                uint32_t min_id = current_id;
-                var_id = emit_int_binop_overflow(OpAddIOp, Int(32), block_id, min_id);
+                var_id = emit_binop(OpAddIOp, Int(32), var_id, codegen(op->min));
             }
-
             ScopedBinding<uint32_t> binding(symbol_table, op->name, var_id);
             op->body.accept(this);
         } else if (op->for_type == ForType::Serial ||
@@ -1564,7 +1407,7 @@ private:
             // upper bound = min + extent (ForOp takes exclusive upper bound)
             op->extent().accept(this);
             uint32_t extent_id = current_id;
-            uint32_t ub_id = emit_int_binop_overflow(OpAddIOp, Int(32), min_id, extent_id);
+            uint32_t ub_id = emit_binop(OpAddIOp, Int(32), min_id, extent_id);
 
             uint32_t step_id = emit_constant_int(Int(32), 1);
 
@@ -1729,67 +1572,22 @@ private:
 
     void visit(const Shuffle *op) override {
         if (is_tile_concat(op)) {
-            // CatOp: resultType | dim_attr(I64Attr as inline varint) | lhs | rhs
-            // Build a balanced binary tree of CatOps so all intermediate
-            // sizes are powers of two (required by Tile IR).
-            struct CatEntry {
-                uint32_t id;
-                int lanes;
-            };
-            std::vector<CatEntry> entries;
-            Halide::Type elem_type = op->vectors[0].type().element_of();
-            for (const auto &v : op->vectors) {
-                v.accept(this);
+            std::vector<uint32_t> pieces;
+            for (const Expr &v : op->vectors) {
+                pieces.push_back(codegen(v));
                 if (v.type().is_scalar()) {
                     // CatOp needs rank 1.
-                    current_id = emit_reshape(current_id, type_idx_1d(elem_type, 1));
-                }
-                entries.push_back({current_id, v.type().lanes()});
-            }
-            // Pad entry count to next power of 2 so all intermediate CatOp
-            // results have power-of-2 sizes (required by Tile IR).
-            {
-                size_t n = entries.size();
-                size_t padded_n = 1;
-                while (padded_n < n) padded_n *= 2;
-                int pad_lanes = entries[0].lanes;
-                for (size_t i = n; i < padded_n; i++) {
-                    make_zero(elem_type.with_lanes(pad_lanes)).accept(this);
-                    if (pad_lanes == 1) {
-                        current_id = emit_reshape(current_id, type_idx_1d(elem_type, 1));
-                    }
-                    entries.push_back({current_id, pad_lanes});
+                    pieces.back() = emit_reshape(pieces.back(), type_idx_1d(v.type(), 1));
                 }
             }
-            // Pairwise reduction until one entry remains.
-            // All entries are same-sized, so all intermediate results are power-of-2.
-            while (entries.size() > 1) {
-                std::vector<CatEntry> next;
-                for (size_t i = 0; i < entries.size(); i += 2) {
-                    if (i + 1 < entries.size()) {
-                        int new_lanes = entries[i].lanes + entries[i + 1].lanes;
-                        uint32_t id = alloc_id();
-                        emit_op(OpCatOp);
-                        body().write_varint(type_idx(elem_type.with_lanes(new_lanes)));
-                        body().write_varint(0);  // dim = 0
-                        body().write_varint(entries[i].id);
-                        body().write_varint(entries[i + 1].id);
-                        next.push_back({id, new_lanes});
-                    } else {
-                        next.push_back(entries[i]);
-                    }
-                }
-                entries = next;
-            }
-            current_id = entries[0].id;
+            current_id = emit_concat(pieces, op->vectors[0].type());
         } else if (auto cols = op->is_transpose();
                    cols && is_tile_shape(op->type.lanes() / *cols, *cols)) {
             // Transpose of a row-major [rows, cols] matrix: reshape, permute,
             // reshape back.
             const int rows = op->type.lanes() / *cols;
-            op->vectors[0].accept(this);
             uint32_t elem_idx = module.types.add_scalar(op->type.element_of());
-            uint32_t mat = emit_reshape(current_id, module.types.add_tile({rows, *cols}, elem_idx));
+            uint32_t mat = emit_reshape(codegen(op->vectors[0]), module.types.add_tile({rows, *cols}, elem_idx));
             uint32_t id = alloc_id();
             emit_op(OpPermuteOp);
             body().write_varint(module.types.add_tile({*cols, rows}, elem_idx));
@@ -1803,106 +1601,30 @@ private:
                    is_power_of_two(op->type.lanes()) &&
                    slice->begin % op->type.lanes() == 0 &&
                    op->vectors[0].type().lanes() % op->type.lanes() == 0) {
-            // Contiguous aligned slice → single ExtractOp, whose index
-            // counts result-sized chunks.
-            internal_assert(op->vectors.size() == 1);
-            op->vectors[0].accept(this);
-            uint32_t vec_id = current_id;
-            uint32_t start_id = emit_constant_int(Int(32), slice->begin / op->type.lanes());
-            current_id = emit_extract(op->type, vec_id,
-                                      op->vectors[0].type().lanes(), start_id);
+            // A contiguous aligned slice is a single ExtractOp.
+            current_id = emit_extract(op->type, codegen(op->vectors[0]),
+                                      op->vectors[0].type().lanes(),
+                                      slice->begin / op->type.lanes());
         } else if (op->is_extract_element()) {
-            internal_assert(op->vectors.size() == 1);
-            op->vectors[0].accept(this);
-            uint32_t vec_id = current_id;
-            uint32_t idx_val = emit_constant_int(Int(32), op->indices[0]);
-            current_id = emit_extract(op->type, vec_id,
-                                      op->vectors[0].type().lanes(), idx_val);
+            current_id = emit_extract(op->type, codegen(op->vectors[0]),
+                                      op->vectors[0].type().lanes(), op->indices[0]);
         } else {
-            // General shuffle: extract each element and build result via concat.
-            // This is inefficient but handles all cases.
-            internal_assert(!op->indices.empty());
-            // Emit all source vectors
+            // General shuffle: extract each element and concatenate them.
             std::vector<uint32_t> vec_ids;
-            std::vector<int> vec_lanes;
-            for (const auto &v : op->vectors) {
-                v.accept(this);
-                vec_ids.push_back(current_id);
-                vec_lanes.push_back(v.type().lanes());
+            for (const Expr &v : op->vectors) {
+                vec_ids.push_back(codegen(v));
             }
-            Halide::Type elem_type = op->type.element_of();
-
-            // Extract each element as tile<1xT> (keep rank 1 for CatOp compatibility)
-            std::vector<uint32_t> elem_ids;
+            Halide::Type elem_t = op->type.element_of();
+            std::vector<uint32_t> elems;
             for (int idx : op->indices) {
-                // Find which vector and local index
-                int vec = 0, local_idx = idx;
-                for (size_t v = 0; v < vec_lanes.size(); v++) {
-                    if (local_idx < vec_lanes[v]) {
-                        vec = v;
-                        break;
-                    }
-                    local_idx -= vec_lanes[v];
+                size_t vec = 0;
+                while (idx >= op->vectors[vec].type().lanes()) {
+                    idx -= op->vectors[vec].type().lanes();
+                    vec++;
                 }
-                uint32_t idx_val = emit_constant_int(Int(32), local_idx);
-                // Extract as tile<1xT> (rank 1 to match rank-1 source)
-                uint32_t id = alloc_id();
-                emit_op(OpExtractOp);
-                body().write_varint(1);  // numResults
-                body().write_varint(type_idx_1d(elem_type, 1));
-                body().write_varint(2);  // numOperands
-                body().write_varint(vec_ids[vec]);
-                body().write_varint(idx_val);
-                elem_ids.push_back(id);
+                elems.push_back(emit_extract_1d(elem_t, 1, vec_ids[vec], idx));
             }
-
-            if (elem_ids.size() == 1) {
-                current_id = elem_ids[0];
-            } else {
-                // Concat all elements pairwise
-                struct CatEntry {
-                    uint32_t id;
-                    int lanes;
-                };
-                std::vector<CatEntry> entries;
-                for (auto eid : elem_ids) {
-                    entries.push_back({eid, 1});
-                }
-                // Pad to power-of-2 count for balanced tree
-                {
-                    size_t n = entries.size();
-                    size_t padded_n = 1;
-                    while (padded_n < n) padded_n *= 2;
-                    for (size_t i = n; i < padded_n; i++) {
-                        uint32_t zero = emit_constant_int(elem_type, 0);
-                        // Reshape scalar to tile<1xT> to match other entries
-                        uint32_t dummy = alloc_id();
-                        emit_op(OpReshapeOp);
-                        body().write_varint(type_idx_1d(elem_type, 1));
-                        body().write_varint(zero);
-                        entries.push_back({dummy, 1});
-                    }
-                }
-                while (entries.size() > 1) {
-                    std::vector<CatEntry> next;
-                    for (size_t i = 0; i < entries.size(); i += 2) {
-                        if (i + 1 < entries.size()) {
-                            int new_lanes = entries[i].lanes + entries[i + 1].lanes;
-                            uint32_t id = alloc_id();
-                            emit_op(OpCatOp);
-                            body().write_varint(type_idx(elem_type.with_lanes(new_lanes)));
-                            body().write_varint(0);  // dim = 0
-                            body().write_varint(entries[i].id);
-                            body().write_varint(entries[i + 1].id);
-                            next.push_back({id, new_lanes});
-                        } else {
-                            next.push_back(entries[i]);
-                        }
-                    }
-                    entries = next;
-                }
-                current_id = entries[0].id;
-            }
+            current_id = emit_concat(elems, elem_t);
         }
     }
 
@@ -2082,18 +1804,8 @@ private:
             body().write_varint((uint64_t)total_extent);
             body().write_varint((uint64_t)std::max(16, op->type.bytes()));
             ScopedBinding<uint32_t> binding(symbol_table, op->name, id);
-            auto prev_elem = buffer_elem_types.find(op->name);
-            std::optional<Halide::Type> saved_elem;
-            if (prev_elem != buffer_elem_types.end()) {
-                saved_elem = prev_elem->second;
-            }
-            buffer_elem_types[op->name] = op->type;
+            ScopedBinding<Halide::Type> elem_binding(buffer_elem_types, op->name, op->type);
             op->body.accept(this);
-            if (saved_elem) {
-                buffer_elem_types[op->name] = *saved_elem;
-            } else {
-                buffer_elem_types.erase(op->name);
-            }
             return;
         }
 
@@ -2246,7 +1958,7 @@ private:
         for (int i = 0; i < d; i++) {
             Halide::Type t = Int(32, (int)extents[i]);
             uint32_t stride = emit_broadcast(t, emit_constant_int(Int(32), strides[i]));
-            uint32_t dim = emit_int_binop_overflow(OpMulIOp, t, emit_iota_1d(extents[i], Int(32)), stride);
+            uint32_t dim = emit_binop(OpMulIOp, t, emit_iota_1d(extents[i], Int(32)), stride);
             if (d > 1) {
                 std::vector<int64_t> shape(d, 1);
                 shape[i] = extents[i];
@@ -2268,14 +1980,8 @@ private:
 
         uint32_t elem_idx = module.types.add_scalar(elem);
         uint32_t ptr_idx = module.types.add_pointer(elem_idx);
-        uint32_t ptr = buf_id;
-        if (buf_elem != elem) {
-            ptr = alloc_id();
-            emit_op(OpPtrToPtrOp);
-            body().write_varint(module.types.add_tile({}, ptr_idx));
-            body().write_varint(buf_id);
-        }
-        ptr = emit_offset_buf(ptr, emit_scalar_i32(mr.base), elem);
+        uint32_t ptr = buf_elem == elem ? buf_id : emit_ptr_cast(buf_id, ptr_idx);
+        ptr = emit_offset_buf(ptr, codegen(mr.base), elem);
         ptr = emit_assume_aligned_ptr(ptr, op->param, mr.base, elem);
         ptr = emit_reshape(ptr, module.types.add_tile(std::vector<int64_t>(d, 1), ptr_idx));
         uint32_t ptrs_tidx = module.types.add_tile(extents, ptr_idx);
@@ -2298,14 +2004,6 @@ private:
 
         emit_store(ptrs, emit_reshape(val_id, module.types.add_tile(extents, elem_idx)));
         return true;
-    }
-
-    // Build a tile-coordinate scalar SSA id (rank-0 i32 tile) from a Halide
-    // Expr by first accepting the Expr to produce a scalar, then ensuring
-    // the result type is rank-0 tile<i32>.
-    uint32_t emit_scalar_i32(const Expr &e) {
-        e.accept(this);
-        return current_id;
     }
 
     // Emit a TMA-style 2D matrix load:
@@ -2457,10 +2155,10 @@ private:
                 << "tile_ir_mmaf requires constant strides\n";
             const Expr &offset = op->args[load_arg + 5];
             uint32_t buf = emit_offset_buf(symbol_table.get(ld->name),
-                                           emit_scalar_i32(offset), elem_op);
+                                           codegen(offset), elem_op);
             buf = emit_assume_aligned_ptr(buf, ld->param, offset, elem_op);
-            uint32_t row_tile = emit_scalar_i32(op->args[load_arg + 1]);
-            uint32_t col_tile = emit_scalar_i32(op->args[load_arg + 2]);
+            uint32_t row_tile = codegen(op->args[load_arg + 1]);
+            uint32_t col_tile = codegen(op->args[load_arg + 2]);
             return emit_tma_matrix_load(buf, unbounded, unbounded,
                                         row_stride->value, col_stride->value,
                                         rows, cols, row_tile, col_tile, elem_op);
@@ -2479,320 +2177,142 @@ private:
     }
 
     void visit(const Call *op) override {
-        if (op->is_intrinsic(Call::bitwise_and)) {
-            op->args[0].accept(this);
-            uint32_t a = current_id;
-            op->args[1].accept(this);
-            uint32_t b = current_id;
-            current_id = emit_simple_binop(OpAndIOp, op->type, a, b);
-        } else if (op->is_intrinsic(Call::bitwise_or)) {
-            op->args[0].accept(this);
-            uint32_t a = current_id;
-            op->args[1].accept(this);
-            uint32_t b = current_id;
-            current_id = emit_simple_binop(OpOrIOp, op->type, a, b);
-        } else if (op->is_intrinsic(Call::bitwise_xor)) {
-            op->args[0].accept(this);
-            uint32_t a = current_id;
-            op->args[1].accept(this);
-            uint32_t b = current_id;
-            current_id = emit_simple_binop(OpXOrIOp, op->type, a, b);
-        } else if (op->is_intrinsic(Call::div_round_to_zero)) {
-            op->args[0].accept(this);
-            uint32_t a = current_id;
-            op->args[1].accept(this);
-            uint32_t b = current_id;
-            current_id = emit_divi(op->type, a, b);
-        } else if (op->is_intrinsic(Call::mod_round_to_zero)) {
-            op->args[0].accept(this);
-            uint32_t a = current_id;
-            op->args[1].accept(this);
-            uint32_t b = current_id;
-            uint32_t id = alloc_id();
-            emit_op(OpRemIOp);
-            body().write_varint(type_idx(op->type));
-            body().write_varint(static_cast<uint32_t>(
-                op->type.is_uint() ? SignednessUnsigned : SignednessSigned));
-            body().write_varint(a);
-            body().write_varint(b);
-            current_id = id;
+        static const std::pair<Call::IntrinsicOp, Opcode> int_binops[] = {
+            {Call::bitwise_and, OpAndIOp},
+            {Call::bitwise_or, OpOrIOp},
+            {Call::bitwise_xor, OpXOrIOp},
+            {Call::div_round_to_zero, OpDivIOp},
+            {Call::mod_round_to_zero, OpRemIOp},
+            {Call::shift_left, OpShLIOp},
+            {Call::shift_right, OpShRIOp},
+        };
+        static const std::map<std::string, Opcode> math_unops = {
+            {"floor", OpFloorOp},
+            {"ceil", OpCeilOp},
+            {"sqrt", OpSqrtOp},
+            {"sin", OpSinOp},
+            {"cos", OpCosOp},
+            {"tan", OpTanOp},
+            {"sinh", OpSinHOp},
+            {"cosh", OpCosHOp},
+            {"tanh", OpTanHOp},
+            {"exp", OpExpOp},
+            {"log", OpLogOp},
+            {"rsqrt", OpRsqrtOp},
+            {"fast_inverse_sqrt", OpRsqrtOp},
+        };
+        static const std::map<std::string, Opcode> math_binops = {
+            {"atan2", OpAtan2Op},
+            {"pow", OpPowOp},
+        };
+
+        // Float math functions are named fn_f16, fn_f32 or fn_f64.
+        std::string fn;
+        if (!op->is_intrinsic()) {
+            for (const char *suffix : {"_f16", "_f32", "_f64"}) {
+                if (ends_with(op->name, suffix)) {
+                    fn = op->name.substr(0, op->name.size() - 4);
+                }
+            }
+        }
+        const Halide::Type &t = op->type;
+        const Expr &x = op->args.empty() ? Expr() : op->args[0];
+        auto math = [&](const std::string &name, const std::vector<Expr> &args) {
+            return Call::make(t, name + "_f" + std::to_string(t.bits()), args, Call::PureExtern);
+        };
+        Expr one = t.is_float() ? make_one(t) : Expr();
+        std::optional<Opcode> int_binop;
+        for (const auto &[intrin, opcode] : int_binops) {
+            if (op->is_intrinsic(intrin)) {
+                int_binop = opcode;
+            }
+        }
+
+        if (int_binop) {
+            visit_binop(op->args[0], op->args[1], t, *int_binop, *int_binop);
         } else if (op->is_intrinsic(Call::bitwise_not)) {
-            op->args[0].accept(this);
-            uint32_t a = current_id;
-            uint32_t ones = emit_constant_int(op->type, -1);
-            current_id = emit_simple_binop(OpXOrIOp, op->type, a, ones);
-        } else if (op->is_intrinsic(Call::shift_left)) {
-            op->args[0].accept(this);
-            uint32_t a = current_id;
-            op->args[1].accept(this);
-            uint32_t b = current_id;
-            current_id = emit_int_binop_overflow(OpShLIOp, op->type, a, b);
-        } else if (op->is_intrinsic(Call::shift_right)) {
-            op->args[0].accept(this);
-            uint32_t a = current_id;
-            op->args[1].accept(this);
-            uint32_t b = current_id;
-            // ShRIOp: resultType | signedness(enum) | lhs | rhs
-            uint32_t id = alloc_id();
-            emit_op(OpShRIOp);
-            body().write_varint(type_idx(op->type));
-            body().write_varint(static_cast<uint32_t>(
-                op->type.is_uint() ? SignednessUnsigned : SignednessSigned));
-            body().write_varint(a);
-            body().write_varint(b);
-            current_id = id;
+            current_id = emit_binop(OpXOrIOp, t, codegen(x), emit_constant_int(t, -1));
         } else if (op->is_intrinsic(Call::abs)) {
-            op->args[0].accept(this);
-            uint32_t a = current_id;
-            Opcode abs_op = op->args[0].type().is_float() ? OpAbsFOp : OpAbsIOp;
-            current_id = emit_unary_op(abs_op, op->type, a);
+            current_id = emit_unary(x.type().is_float() ? OpAbsFOp : OpAbsIOp, t, codegen(x));
         } else if (op->is_intrinsic(Call::if_then_else)) {
-            op->args[0].accept(this);
-            uint32_t cond = current_id;
-            op->args[1].accept(this);
-            uint32_t tv = current_id;
-            op->args[2].accept(this);
-            uint32_t fv = current_id;
-            uint32_t id = alloc_id();
-            emit_op(OpSelectOp);
-            body().write_varint(type_idx(op->type));
-            body().write_varint(cond);
-            body().write_varint(tv);
-            body().write_varint(fv);
-            current_id = id;
+            internal_assert(op->args.size() == 3);
+            Select::make(op->args[0], op->args[1], op->args[2]).accept(this);
         } else if (op->is_intrinsic(Call::undef)) {
-            current_id = emit_constant_int(op->type, 0);
+            current_id = emit_constant_int(t, 0);
         } else if (op->is_intrinsic(Call::likely) ||
                    op->is_intrinsic(Call::likely_if_innermost)) {
-            op->args[0].accept(this);
+            x.accept(this);
         } else if (op->name == "tile_ir_mmaf") {
             emit_tile_ir_mmaf(op);
-        } else if (op->name == "floor_f16" || op->name == "floor_f32" || op->name == "floor_f64") {
-            op->args[0].accept(this);
-            current_id = emit_unary_op(OpFloorOp, op->type, current_id);
-        } else if (op->name == "ceil_f16" || op->name == "ceil_f32" || op->name == "ceil_f64") {
-            op->args[0].accept(this);
-            current_id = emit_unary_op(OpCeilOp, op->type, current_id);
-        } else if (op->name == "sqrt_f16" || op->name == "sqrt_f32" || op->name == "sqrt_f64") {
-            // SqrtOp: resultType | flags(1 bit: flush_to_zero) | rounding_mode | source
-            op->args[0].accept(this); uint32_t val = current_id;
-            uint32_t id = alloc_id();
-            emit_op(OpSqrtOp);
-            body().write_varint(type_idx(op->type));
-            body().write_varint(0);  // flags: no flush_to_zero
-            body().write_varint(static_cast<uint32_t>(RoundNearestEven));
-            body().write_varint(val);
+        } else if (math_unops.count(fn)) {
+            current_id = emit_unary(math_unops.at(fn), t, codegen(x));
+        } else if (math_binops.count(fn)) {
+            visit_binop(op->args[0], op->args[1], t, math_binops.at(fn), math_binops.at(fn));
+        } else if (fn == "trunc") {
+            cast(t, cast(Int(t.bits() <= 32 ? 32 : 64, t.lanes()), x)).accept(this);
+        } else if (fn == "fast_inverse") {
+            (one / x).accept(this);
+        } else if (fn == "atan") {
+            math("atan2", {x, one}).accept(this);
+        } else if (fn == "asin") {
+            math("atan2", {x, math("sqrt", {one - x * x})}).accept(this);
+        } else if (fn == "acos") {
+            math("atan2", {math("sqrt", {one - x * x}), x}).accept(this);
+        } else if (fn == "asinh") {
+            Expr ax = abs(x);
+            Expr r = math("log", {ax + math("sqrt", {ax * ax + one})});
+            select(x < make_zero(t), -r, r).accept(this);
+        } else if (fn == "acosh") {
+            math("log", {x + math("sqrt", {x * x - one})}).accept(this);
+        } else if (fn == "atanh") {
+            (make_const(t, 0.5) * math("log", {(one + x) / (one - x)})).accept(this);
+        } else if (fn == "is_inf" || fn == "is_finite") {
+            Expr inf = x.type().max();
+            Expr a = abs(x);
+            cast(t, fn == "is_inf" ? (a == inf) : (a < inf)).accept(this);
+        } else if (fn == "is_nan") {
+            uint32_t val = codegen(x);
+            uint32_t id = emit_cmp(CmpNotEqual, x.type(), val, val, CmpUnordered);
             current_id = id;
-        } else if (op->name == "trunc_f16" || op->name == "trunc_f32" || op->name == "trunc_f64") {
-            // trunc via FToI(RoundNearestIntToZero) + IToF
-            op->args[0].accept(this); uint32_t val = current_id;
-            Halide::Type ft = op->type;
-            Halide::Type it = ft.bits() <= 32 ? Int(32) : Int(64);
-            if (ft.lanes() > 1) it = it.with_lanes(ft.lanes());
-            uint32_t as_int = alloc_id();
-            emit_op(OpFToIOp);
-            body().write_varint(type_idx(it));
-            body().write_varint(0);  // flags
-            body().write_varint(static_cast<uint32_t>(SignednessSigned));
-            body().write_varint(static_cast<uint32_t>(RoundNearestIntToZero));
-            body().write_varint(val);
-            uint32_t id = alloc_id();
-            emit_op(OpIToFOp);
-            body().write_varint(type_idx(ft));
-            body().write_varint(static_cast<uint32_t>(SignednessSigned));
-            body().write_varint(static_cast<uint32_t>(RoundNearestEven));
-            body().write_varint(as_int);
-            current_id = id;
+            if (t != Bool(t.lanes())) {
+                current_id = alloc_id();
+                emit_op(OpExtIOp);
+                body().write_varint(type_idx(t));
+                body().write_varint(SignednessUnsigned);
+                body().write_varint(id);
+            }
         } else if (op->is_intrinsic(Call::round)) {
-            // Halide's round is round-half-to-even (banker's rounding).
-            // Lower via a Halide expression:
-            //   if x is already integer: return x
-            //   else r = floor(x + 0.5); if r-x == 0.5 and r is odd, subtract 1
-            Expr x = op->args[0];
-            Halide::Type ft = op->type;
-            Expr half = make_const(ft, 0.5);
-            Expr fl = floor(x);
-            Expr already_int = (fl == x);
-            Expr r = floor(x + half);
-            Expr on_half = (r - x == half);
-            Halide::Type it = ft.bits() <= 32 ? Int(32) : Int(64);
-            if (ft.lanes() > 1) it = it.with_lanes(ft.lanes());
-            Expr r_int = cast(it, r);
-            Expr is_odd = (r_int & 1) == 1;
-            Expr adjusted = select(on_half && is_odd, r - make_const(ft, 1.0), r);
-            Expr result = select(already_int, x, adjusted);
-            result.accept(this);
-        } else if (op->name == "sin_f16" || op->name == "sin_f32" || op->name == "sin_f64") {
-            op->args[0].accept(this); uint32_t val = current_id;
-            current_id = emit_unary_op(OpSinOp, op->type, val);
-        } else if (op->name == "cos_f16" || op->name == "cos_f32" || op->name == "cos_f64") {
-            op->args[0].accept(this); uint32_t val = current_id;
-            current_id = emit_unary_op(OpCosOp, op->type, val);
-        } else if (op->name == "tan_f16" || op->name == "tan_f32" || op->name == "tan_f64") {
-            op->args[0].accept(this); uint32_t val = current_id;
-            current_id = emit_unary_op(OpTanOp, op->type, val);
-        } else if (op->name == "atan2_f16" || op->name == "atan2_f32" || op->name == "atan2_f64") {
-            op->args[0].accept(this); uint32_t y = current_id;
-            op->args[1].accept(this); uint32_t x = current_id;
-            current_id = emit_simple_binop(OpAtan2Op, op->type, y, x);
-        } else if (starts_with(op->name, "atan_") || starts_with(op->name, "asin_") ||
-                   starts_with(op->name, "acos_") || starts_with(op->name, "asinh_") ||
-                   starts_with(op->name, "acosh_") || starts_with(op->name, "atanh_")) {
-            const std::string suffix = "_f" + std::to_string(op->type.bits());
-            auto math = [&](const std::string &fn, const std::vector<Expr> &args) {
-                return Call::make(op->type, fn + suffix, args, Call::PureExtern);
-            };
-            const Expr &x = op->args[0];
-            Expr one = make_one(op->type);
-            Expr result;
-            if (starts_with(op->name, "atan_")) {
-                result = math("atan2", {x, one});
-            } else if (starts_with(op->name, "asin_")) {
-                result = math("atan2", {x, math("sqrt", {one - x * x})});
-            } else if (starts_with(op->name, "acos_")) {
-                result = math("atan2", {math("sqrt", {one - x * x}), x});
-            } else if (starts_with(op->name, "asinh_")) {
-                Expr ax = abs(x);
-                Expr r = math("log", {ax + math("sqrt", {ax * ax + one})});
-                result = select(x < make_zero(op->type), -r, r);
-            } else if (starts_with(op->name, "acosh_")) {
-                result = math("log", {x + math("sqrt", {x * x - one})});
-            } else {
-                result = make_const(op->type, 0.5) * math("log", {(one + x) / (one - x)});
-            }
-            result.accept(this);
-        } else if (op->name == "sinh_f16" || op->name == "sinh_f32" || op->name == "sinh_f64") {
-            op->args[0].accept(this); uint32_t val = current_id;
-            current_id = emit_unary_op(OpSinHOp, op->type, val);
-        } else if (op->name == "cosh_f16" || op->name == "cosh_f32" || op->name == "cosh_f64") {
-            op->args[0].accept(this); uint32_t val = current_id;
-            current_id = emit_unary_op(OpCosHOp, op->type, val);
-        } else if (op->name == "tanh_f16" || op->name == "tanh_f32" || op->name == "tanh_f64") {
-            op->args[0].accept(this); uint32_t val = current_id;
-            uint32_t id = alloc_id();
-            emit_op(OpTanHOp);
-            body().write_varint(type_idx(op->type));
-            body().write_varint(static_cast<uint32_t>(RoundFull));
-            body().write_varint(val);
-            current_id = id;
-        } else if (op->name == "exp_f16" || op->name == "exp_f32" || op->name == "exp_f64") {
-            op->args[0].accept(this); uint32_t val = current_id;
-            uint32_t id = alloc_id();
-            emit_op(OpExpOp);
-            body().write_varint(type_idx(op->type));
-            body().write_varint(static_cast<uint32_t>(RoundFull));
-            body().write_varint(val);
-            current_id = id;
-        } else if (op->name == "log_f16" || op->name == "log_f32" || op->name == "log_f64") {
-            op->args[0].accept(this); uint32_t val = current_id;
-            current_id = emit_unary_op(OpLogOp, op->type, val);
-        } else if (op->name == "pow_f16" || op->name == "pow_f32" || op->name == "pow_f64") {
-            op->args[0].accept(this); uint32_t a = current_id;
-            op->args[1].accept(this); uint32_t b = current_id;
-            uint32_t id = alloc_id();
-            emit_op(OpPowOp);
-            body().write_varint(type_idx(op->type));
-            body().write_varint(a);
-            body().write_varint(b);
-            current_id = id;
-        } else if (op->name == "fast_inverse_f16" || op->name == "fast_inverse_f32") {
-            // 1 / x
-            op->args[0].accept(this); uint32_t val = current_id;
-            uint32_t one = emit_constant_float(op->type.element_of(), 1.0);
-            if (op->type.lanes() > 1) {
-                one = emit_broadcast(op->type, one);
-            }
-            current_id = emit_float_binop(OpDivFOp, op->type, one, val);
-        } else if (op->name == "fast_inverse_sqrt_f16" || op->name == "fast_inverse_sqrt_f32" ||
-                   op->name == "rsqrt_f16" || op->name == "rsqrt_f32" || op->name == "rsqrt_f64") {
-            // RsqrtOp format: type | flags(1 bit flush_to_zero) | source
-            op->args[0].accept(this); uint32_t val = current_id;
-            uint32_t id = alloc_id();
-            emit_op(OpRsqrtOp);
-            body().write_varint(type_idx(op->type));
-            body().write_varint(0);  // flags
-            body().write_varint(val);
-            current_id = id;
+            // Round half to even.
+            Expr r = floor(x + make_const(t, 0.5));
+            Expr r_is_odd = (cast(Int(t.bits() <= 32 ? 32 : 64, t.lanes()), r) & 1) == 1;
+            Expr adjusted = select(r - x == make_const(t, 0.5) && r_is_odd, r - one, r);
+            select(floor(x) == x, x, adjusted).accept(this);
         } else if (op->is_intrinsic(Call::strict_fma)) {
-            // Must preserve FMA semantics (single rounding); don't unstrictify.
-            op->args[0].accept(this); uint32_t a = current_id;
-            op->args[1].accept(this); uint32_t b = current_id;
-            op->args[2].accept(this); uint32_t c = current_id;
-            uint32_t id = alloc_id();
+            uint32_t a = codegen(op->args[0]);
+            uint32_t b = codegen(op->args[1]);
+            uint32_t c = codegen(op->args[2]);
+            current_id = alloc_id();
             emit_op(OpFmaOp);
-            body().write_varint(type_idx(op->type));
+            body().write_varint(type_idx(t));
             body().write_varint(0);  // flags
-            body().write_varint(static_cast<uint32_t>(RoundNearestEven));
+            body().write_varint(RoundNearestEven);
             body().write_varint(a);
             body().write_varint(b);
             body().write_varint(c);
-            current_id = id;
         } else if (op->is_strict_float_intrinsic()) {
-            Expr lowered = unstrictify_float(op);
-            lowered.accept(this);
-        } else if (op->name == "is_inf_f16" || op->name == "is_inf_f32" ||
-                   op->name == "is_inf_f64") {
-            // is_inf(x) = (abs(x) == inf)
-            Halide::Type ft = op->args[0].type();
-            Expr inf = make_const(ft, std::numeric_limits<double>::infinity());
-            Expr expr = (abs(op->args[0]) == inf);
-            if (op->type != Bool(ft.lanes())) {
-                expr = cast(op->type, expr);
-            }
-            expr.accept(this);
-        } else if (op->name == "is_finite_f16" || op->name == "is_finite_f32" ||
-                   op->name == "is_finite_f64") {
-            Halide::Type ft = op->args[0].type();
-            Expr inf = make_const(ft, std::numeric_limits<double>::infinity());
-            Expr expr = (abs(op->args[0]) < inf);
-            if (op->type != Bool(ft.lanes())) {
-                expr = cast(op->type, expr);
-            }
-            expr.accept(this);
-        } else if (op->name == "is_nan_f16" || op->name == "is_nan_f32" ||
-                   op->name == "is_nan_f64") {
-            // is_nan(x) = (x != x) using unordered compare
-            op->args[0].accept(this); uint32_t val = current_id;
-            Halide::Type bool_type = Bool(op->args[0].type().lanes());
-            uint32_t id = alloc_id();
-            emit_op(OpCmpFOp);
-            body().write_varint(type_idx(bool_type));
-            body().write_varint(static_cast<uint32_t>(CmpNotEqual));
-            body().write_varint(static_cast<uint32_t>(CmpUnordered));
-            body().write_varint(val);
-            body().write_varint(val);
-            current_id = id;
-            // Cast bool result to op->type (usually uint8)
-            if (op->type != bool_type) {
-                // Extend from i1 to the result type
-                uint32_t ext_id = alloc_id();
-                emit_op(OpExtIOp);
-                body().write_varint(type_idx(op->type));
-                body().write_varint(static_cast<uint32_t>(SignednessUnsigned));
-                body().write_varint(id);
-                current_id = ext_id;
-            }
+            unstrictify_float(op).accept(this);
         } else if (op->is_intrinsic(Call::mux)) {
             lower_mux(op).accept(this);
         } else if (op->is_intrinsic(Call::absd)) {
-            const Expr &a = op->args[0];
             const Expr &b = op->args[1];
-            cast(op->type, select(a < b, b - a, a - b)).accept(this);
+            cast(t, select(x < b, b - x, x - b)).accept(this);
         } else if (op->is_intrinsic()) {
-            // For any other intrinsic, lower it to primitive Halide IR and
-            // re-visit. This handles the fixed-point math intrinsics:
-            // saturating_cast, saturating_add/sub, widen_right_add/sub/mul,
-            // widening_add/sub/mul, halving_add/sub, rounding_shift_left/right, etc.
             Expr lowered = lower_intrinsic(op);
-            if (lowered.defined()) {
-                lowered.accept(this);
-            } else {
-                internal_error << "Unsupported intrinsic in Tile IR codegen: "
-                               << op->name << "\n";
-            }
+            internal_assert(lowered.defined())
+                << "Unsupported intrinsic in Tile IR codegen: " << op->name << "\n";
+            lowered.accept(this);
         } else {
-            internal_error << "Unsupported call in Tile IR codegen: "
-                           << op->name << "\n";
+            internal_error << "Unsupported call in Tile IR codegen: " << op->name << "\n";
         }
     }
 
@@ -2817,309 +2337,183 @@ private:
         RMWXchg = 9,
     };
 
-    // Try to match `buf[idx] = buf[idx] OP rhs` (where rhs doesn't
-    // reference buf). Returns true on match and fills out mode/rhs.
-    // Matches Add, Min, Max, And, Or, Xor.
-    // Emit a CAS-retry loop implementing `buf[idx] = F(buf[idx])`
-    // atomically. Uses OpLoadPtrTkoOp for the initial read, then an
-    // OpLoopOp whose body does: compute `new = F(prev)`, `atomic_cas`,
-    // compare-equal, and break-on-success.
-    void emit_atomic_cas_loop(const Store *store,
-                              const std::vector<std::pair<std::string, Expr>> &lets) {
-        internal_assert(symbol_table.contains(store->name))
-            << "atomic cas: buffer not found " << store->name << "\n";
-        uint32_t buf_id = symbol_table.get(store->name);
-
-        // Re-emit the enclosing lets so references in index/value resolve.
-        std::vector<ScopedBinding<uint32_t>> let_bindings;
-        let_bindings.reserve(lets.size());
-        for (auto &[name, value] : lets) {
-            value.accept(this);
-            let_bindings.emplace_back(symbol_table, name, current_id);
-        }
-
-        // Compute the pointer.
-        store->index.accept(this);
-        uint32_t idx_id = current_id;
-        Halide::Type value_t = store->value.type();
-        Halide::Type buf_elem =
-            lookup_buffer_elem_type(store->name, value_t);
-        uint32_t ptr_id = emit_offset_ptr(buf_id, idx_id, value_t, buf_elem);
-
-        // Initial load: OpLoadPtrTkoOp with no mask, no token.
-        uint32_t saved_outer_token = current_token;
-        current_token = UINT32_MAX;
-        emit_load(value_t, ptr_id);
-        uint32_t initial_prev_id = current_id;
-
-        // Substitute the matching load in store->value with a placeholder
-        // variable so we can re-emit the expression against the loop's
-        // prev iter-arg.
-        const std::string placeholder = "__tileir_atomic_prev";
-        Expr find = Load::make(value_t, store->name, store->index,
-                               Buffer<>(), Parameter(),
-                               const_true(value_t.lanes()),
-                               ModulusRemainder(), false);
-        Expr replace = Variable::make(value_t, placeholder);
-        Expr new_value_expr = substitute(find, replace, store->value);
-
-        // Capture the loop body into a sub-encoder.
-        BlockScope scope = begin_block_scope();
-        uint32_t prev_arg_id = alloc_id();  // block arg: prev
-
-        {
-            ScopedBinding<uint32_t> prev_binding(symbol_table, placeholder,
-                                                 prev_arg_id);
-            // Emit new_val = F(prev).
-            new_value_expr.accept(this);
-        }
-        uint32_t new_val_id = current_id;
-
-        // Emit atomic_cas_tko with no mask, no token.
-        uint32_t token_type_idx = module.types.add_token();
-        uint32_t actual_id = alloc_id();
-        uint32_t cas_tok_id = alloc_id();
-        (void)cas_tok_id;
-
-        emit_op(OpAtomicCASTkoOp);
-        body().write_varint(type_idx(value_t));       // result type
-        body().write_varint(token_type_idx);          // result_token type
-        body().write_varint(0);                        // flags: no mask, no token
-        body().write_varint(static_cast<uint32_t>(MemOrderRelaxed));
-        body().write_varint(1);                        // MemoryScope::DEVICE
-        body().write_varint(ptr_id);                   // pointers
-        body().write_varint(prev_arg_id);              // cmp
-        body().write_varint(new_val_id);               // val
-
-        // Compare actual == prev -> tile<i1>. Tile IR's atomic_cas uses
-        // bitwise equality on floats, so for float types we bitcast the
-        // two scalar tiles to same-width int before comparing.
-        uint32_t lhs_id = actual_id;
-        uint32_t rhs_id = prev_arg_id;
-        Halide::Type cmp_t = value_t;
-        if (value_t.is_float()) {
-            Halide::Type int_t = Int(value_t.bits(), value_t.lanes());
-            uint32_t lhs_cast = alloc_id();
-            emit_op(OpBitcastOp);
-            body().write_varint(type_idx(int_t));
-            body().write_varint(lhs_id);
-            uint32_t rhs_cast = alloc_id();
-            emit_op(OpBitcastOp);
-            body().write_varint(type_idx(int_t));
-            body().write_varint(rhs_id);
-            lhs_id = lhs_cast;
-            rhs_id = rhs_cast;
-            cmp_t = int_t;
-        }
-        Halide::Type bool_t = UInt(1, value_t.lanes());
-        uint32_t same_id = alloc_id();
-        emit_op(OpCmpIOp);
-        body().write_varint(type_idx(bool_t));
-        body().write_varint(static_cast<uint32_t>(CmpEqual));
-        body().write_varint(static_cast<uint32_t>(
-            cmp_t.is_uint() ? SignednessUnsigned : SignednessSigned));
-        body().write_varint(lhs_id);
-        body().write_varint(rhs_id);
-
-        // Build `if (same) { break actual }` (else is empty).
-        BlockScope then_scope = begin_block_scope();
-        emit_op(OpBreakOp);
-        body().write_varint(0);            // numResults=0 (isVariadic)
-        body().write_varint(1);            // numOperands=1
-        body().write_varint(actual_id);
-        CapturedBlock then_block = end_block_scope(then_scope);
-
-        // Emit IfOp(same) { break actual } (no else region).
-        emit_op(OpIfOp);
-        body().write_varint(0);            // numResults=0
-        body().write_varint(same_id);
-        body().write_varint(2);            // numRegions
-        write_region(then_block);
-        body().write_varint(0);            // else region: 0 blocks
-
-        // Continue with actual as next prev.
-        emit_op(OpContinueOp);
-        body().write_varint(0);            // numResults=0 (isVariadic)
-        body().write_varint(1);            // numOperands=1
-        body().write_varint(actual_id);
-
-        // Capture the loop-body bytes and restore the outer encoder.
-        CapturedBlock loop_block = end_block_scope(scope);
-        current_token = saved_outer_token;
-
-        // Now emit OpLoopOp proper.
-        //   numResults(vi) + resultType x N   (isVariadic)
-        //   numOperands(vi) + initIds x N
-        //   numRegions=1, numBlocks=1, numBlockArgs=1, blockArgType
-        //   numOps(vi) + body bytes
-        emit_op(OpLoopOp);
-        body().write_varint(1);                        // numResults=1
-        body().write_varint(type_idx(value_t));        // result type = tile<T>
-        body().write_varint(1);                        // numOperands=1
-        body().write_varint(initial_prev_id);
-        body().write_varint(1);                        // numRegions
-        write_region(loop_block, {type_idx(value_t)});
-
-        // Allocate the loop's result SSA id (discarded).
-        current_id = alloc_id();
-    }
-
-    static bool match_atomic_rmw(const Store *store, AtomicRMWMode &mode,
-                                 Expr &rhs) {
-        const Load *load_a = nullptr;
-        const Expr *other = nullptr;
-
-        auto try_binop = [&](const Expr &a, const Expr &b, AtomicRMWMode m,
-                             bool commutative) -> bool {
-            if (auto *la = a.as<Load>();
-                la && la->name == store->name &&
-                equal(la->index, store->index) &&
-                !expr_uses_var(b, store->name)) {
-                load_a = la; other = &b; mode = m; return true;
-            }
-            if (commutative) {
-                if (auto *lb = b.as<Load>();
-                    lb && lb->name == store->name &&
-                    equal(lb->index, store->index) &&
-                    !expr_uses_var(a, store->name)) {
-                    load_a = lb; other = &a; mode = m; return true;
-                }
-            }
-            return false;
-        };
-
+    // Match `buf[idx] = buf[idx] OP rhs` for an OP with an atomic RMW mode,
+    // where rhs doesn't reference buf.
+    static bool match_atomic_rmw(const Store *store, AtomicRMWMode &mode, Expr &rhs) {
         const Expr &v = store->value;
-        bool matched = false;
-        bool is_float = v.type().is_float();
-        bool is_uint = v.type().is_uint();
-        if (const Add *add = v.as<Add>())
-            matched = try_binop(add->a, add->b, is_float ? RMWAddF : RMWAdd, true);
-        else if (const Min *mn = v.as<Min>())
-            matched = try_binop(mn->a, mn->b, is_uint ? RMWUMin : RMWMin, true);
-        else if (const Max *mx = v.as<Max>())
-            matched = try_binop(mx->a, mx->b, is_uint ? RMWUMax : RMWMax, true);
-        else if (const Call *c = v.as<Call>()) {
-            if (c->is_intrinsic(Call::bitwise_and))
-                matched = try_binop(c->args[0], c->args[1], RMWAnd, true);
-            else if (c->is_intrinsic(Call::bitwise_or))
-                matched = try_binop(c->args[0], c->args[1], RMWOr, true);
-            else if (c->is_intrinsic(Call::bitwise_xor))
-                matched = try_binop(c->args[0], c->args[1], RMWXor, true);
+        const Halide::Type &t = v.type();
+        Expr a, b;
+        if (const Add *op = v.as<Add>()) {
+            a = op->a, b = op->b, mode = t.is_float() ? RMWAddF : RMWAdd;
+        } else if (const Min *op = v.as<Min>()) {
+            a = op->a, b = op->b, mode = t.is_uint() ? RMWUMin : RMWMin;
+        } else if (const Max *op = v.as<Max>()) {
+            a = op->a, b = op->b, mode = t.is_uint() ? RMWUMax : RMWMax;
+        } else if (const Call *op = Call::as_intrinsic(v, {Call::bitwise_and, Call::bitwise_or, Call::bitwise_xor})) {
+            a = op->args[0], b = op->args[1];
+            mode = op->is_intrinsic(Call::bitwise_and) ? RMWAnd :
+                   op->is_intrinsic(Call::bitwise_or)  ? RMWOr :
+                                                         RMWXor;
+        } else {
+            return false;
         }
-        if (!matched) return false;
-        rhs = *other;
-        (void)load_a;
+        auto is_self_load = [&](const Expr &e) {
+            const Load *l = e.as<Load>();
+            return l && l->name == store->name && equal(l->index, store->index);
+        };
+        if (!is_self_load(a)) {
+            std::swap(a, b);
+        }
+        if (!is_self_load(a) || expr_uses_var(b, store->name)) {
+            return false;
+        }
+        rhs = b;
         return true;
     }
 
-    // Find the Store at the bottom of an Atomic body, peeling off any
-    // enclosing LetStmts and Blocks and tracking the lets so that
-    // the arg expression (and the index) get them in scope.
+    // AtomicRMWTkoOp: resultType | tokenType | flags | ordering | scope |
+    // mode | ptr | arg | [mask] | [token]
+    void emit_atomic_rmw(AtomicRMWMode mode, const Halide::Type &t, uint32_t ptr_id, uint32_t arg_id) {
+        constexpr uint32_t RMWFlagToken = 0x2;
+        current_id = alloc_id();
+        uint32_t token_out = alloc_id();
+        emit_op(OpAtomicRMWTkoOp);
+        body().write_varint(type_idx(t));
+        body().write_varint(module.types.add_token());
+        body().write_varint(current_token != UINT32_MAX ? RMWFlagToken : 0);
+        body().write_varint(MemOrderRelaxed);
+        body().write_varint(1);  // MemoryScope::DEVICE
+        body().write_varint(mode);
+        body().write_varint(ptr_id);
+        body().write_varint(arg_id);
+        if (current_token != UINT32_MAX) {
+            body().write_varint(current_token);
+        }
+        current_token = token_out;
+    }
+
+    // `*ptr = F(*ptr)` atomically, where `new_value` computes F of the
+    // variable `prev`. This is a loop that computes F of the previously seen
+    // value and compare-and-swaps it in, until the swap succeeds.
+    void emit_atomic_cas_loop(uint32_t ptr_id, const std::string &prev, const Expr &new_value) {
+        const Halide::Type &t = new_value.type();
+        uint32_t outer_token = current_token;
+        current_token = UINT32_MAX;
+        emit_load(t, ptr_id);
+        uint32_t initial = current_id;
+        current_token = outer_token;
+
+        BlockScope scope = begin_block_scope();
+        uint32_t prev_id = alloc_id();
+        uint32_t new_id;
+        {
+            ScopedBinding<uint32_t> binding(symbol_table, prev, prev_id);
+            new_id = codegen(new_value);
+        }
+
+        // AtomicCASTkoOp: resultType | tokenType | flags | ordering | scope |
+        // ptr | cmp | val
+        uint32_t actual_id = alloc_id();
+        alloc_id();  // token
+        emit_op(OpAtomicCASTkoOp);
+        body().write_varint(type_idx(t));
+        body().write_varint(module.types.add_token());
+        body().write_varint(0);  // flags: no mask, no token
+        body().write_varint(MemOrderRelaxed);
+        body().write_varint(1);  // MemoryScope::DEVICE
+        body().write_varint(ptr_id);
+        body().write_varint(prev_id);
+        body().write_varint(new_id);
+
+        // The swap compares bits, so compare floats as ints.
+        uint32_t lhs = actual_id, rhs = prev_id;
+        Halide::Type cmp_t = t;
+        if (t.is_float()) {
+            cmp_t = Int(t.bits(), t.lanes());
+            lhs = emit_unary(OpBitcastOp, cmp_t, lhs);
+            rhs = emit_unary(OpBitcastOp, cmp_t, rhs);
+        }
+        uint32_t same_id = emit_cmp(CmpEqual, cmp_t, lhs, rhs);
+
+        BlockScope then_scope = begin_block_scope();
+        emit_op(OpBreakOp);
+        body().write_varint(0);  // numResults
+        body().write_varint(1);  // numOperands
+        body().write_varint(actual_id);
+        CapturedBlock then_block = end_block_scope(then_scope);
+
+        emit_op(OpIfOp);
+        body().write_varint(0);  // numResults
+        body().write_varint(same_id);
+        body().write_varint(2);  // numRegions
+        write_region(then_block);
+        body().write_varint(0);  // empty else region
+
+        emit_op(OpContinueOp);
+        body().write_varint(0);  // numResults
+        body().write_varint(1);  // numOperands
+        body().write_varint(actual_id);
+        CapturedBlock loop_block = end_block_scope(scope);
+
+        emit_op(OpLoopOp);
+        body().write_varint(1);  // numResults
+        body().write_varint(type_idx(t));
+        body().write_varint(1);  // numOperands
+        body().write_varint(initial);
+        body().write_varint(1);  // numRegions
+        write_region(loop_block, {type_idx(t)});
+        current_id = alloc_id();
+    }
+
+    // An atomic body is a single unpredicated Store, possibly under lets.
+    // Other shapes are emitted non-atomically.
     void visit(const Atomic *op) override {
-        // Walk into nested lets and blocks looking for a single Store.
         std::vector<std::pair<std::string, Expr>> lets;
-        std::vector<Stmt> stack;
-        stack.push_back(op->body);
+        std::vector<Stmt> stack = {op->body};
         const Store *store = nullptr;
-        while (!stack.empty()) {
-            Stmt s = stack.back(); stack.pop_back();
+        bool ok = true;
+        while (ok && !stack.empty()) {
+            Stmt s = stack.back();
+            stack.pop_back();
             if (const LetStmt *ls = s.as<LetStmt>()) {
                 lets.emplace_back(ls->name, ls->value);
                 stack.push_back(ls->body);
             } else if (const Block *b = s.as<Block>()) {
-                // Process first before rest; stack is LIFO, push rest first.
-                if (b->rest.defined()) stack.push_back(b->rest);
+                stack.push_back(b->rest);
                 stack.push_back(b->first);
             } else if (const Store *st = s.as<Store>()) {
-                if (store) { store = nullptr; break; }  // multiple stores
+                ok = !store;
                 store = st;
-            } else if (const Evaluate *ev = s.as<Evaluate>()) {
-                (void)ev;  // ignore
             } else {
-                store = nullptr;  // unsupported shape
-                break;
+                ok = s.as<Evaluate>() != nullptr;
             }
         }
-
-        AtomicRMWMode mode = RMWAdd;
-        Expr rhs;
-        if (!store || !is_const_one(store->predicate)) {
-            // Unrecognized atomic body shape: fall back to non-atomic.
+        if (!ok || !store || !is_const_one(store->predicate)) {
             op->body.accept(this);
             return;
         }
 
-        const bool is_rmw = match_atomic_rmw(store, mode, rhs);
-        if (!is_rmw) {
-            // Arbitrary update: emit a CAS loop around the body.
-            emit_atomic_cas_loop(store, lets);
-            return;
-        }
-
-        internal_assert(symbol_table.contains(store->name))
-            << "atomic: buffer not found " << store->name << "\n";
-        uint32_t buf_id = symbol_table.get(store->name);
-
-        // Re-emit the enclosing lets so that any references in the
-        // index / rhs resolve correctly.
         std::vector<ScopedBinding<uint32_t>> let_bindings;
         let_bindings.reserve(lets.size());
-        for (auto &[name, value] : lets) {
-            value.accept(this);
-            let_bindings.emplace_back(symbol_table, name, current_id);
+        for (const auto &[name, value] : lets) {
+            let_bindings.emplace_back(symbol_table, name, codegen(value));
         }
 
-        store->index.accept(this);
-        uint32_t idx_id = current_id;
-        rhs.accept(this);
-        uint32_t arg_id = current_id;
-
-        Halide::Type value_t = store->value.type();
-        Halide::Type buf_elem =
-            lookup_buffer_elem_type(store->name, value_t);
-        uint32_t ptr_id = emit_offset_ptr(buf_id, idx_id, value_t, buf_elem);
-
-        // Emit OpAtomicRMWTkoOp.
-        // Layout (from cuda-tile ODS + Bytecode writer):
-        //   opcode
-        //   resultType (tile), result_token_type
-        //   flags (bit 0 = mask present, bit 1 = token present)
-        //   attrs (ODS order): memory_ordering_semantics, memory_scope, mode
-        //   operands (AttrSizedOperandSegments, fixed order):
-        //     pointers (1), arg (1), mask (0 or 1), token (0 or 1)
-        uint32_t token_type_idx = module.types.add_token();
-        uint32_t result_id = alloc_id();
-        uint32_t token_out = alloc_id();
-
-        // Flag bits for optional operands (order: mask bit 0, token bit 1).
-        uint32_t flags = 0;
-        constexpr uint32_t RMWFlagToken = 0x2;
-        if (current_token != UINT32_MAX) flags |= RMWFlagToken;
-
-        emit_op(OpAtomicRMWTkoOp);
-        body().write_varint(type_idx(value_t));     // result type
-        body().write_varint(token_type_idx);        // result_token type
-        body().write_varint(flags);
-
-        // Attributes: memory_ordering_semantics, memory_scope, mode
-        // (I32EnumAttr values written as inline varints).
-        body().write_varint(static_cast<uint32_t>(MemOrderRelaxed));
-        body().write_varint(1);  // MemoryScope::DEVICE
-        body().write_varint(static_cast<uint32_t>(mode));
-
-        // Operands: pointers, arg, [mask], [token]
-        body().write_varint(ptr_id);
-        body().write_varint(arg_id);
-        // mask not present (flag bit 0 = 0): nothing to write
-        if (flags & RMWFlagToken) {
-            body().write_varint(current_token);
+        const Halide::Type &t = store->value.type();
+        uint32_t ptr_id = emit_offset_ptr(symbol_table.get(store->name), codegen(store->index),
+                                          t, lookup_buffer_elem_type(store->name, t));
+        AtomicRMWMode mode;
+        Expr rhs;
+        if (match_atomic_rmw(store, mode, rhs)) {
+            emit_atomic_rmw(mode, t, ptr_id, codegen(rhs));
+        } else {
+            const std::string prev = unique_name('t');
+            Expr self_load = Load::make(t, store->name, store->index, Buffer<>(), Parameter(),
+                                        const_true(t.lanes()), ModulusRemainder(), false);
+            emit_atomic_cas_loop(ptr_id, prev, substitute(self_load, Variable::make(t, prev), store->value));
         }
-
-        // The atomic_rmw returns a new token; thread it through.
-        current_token = token_out;
-        current_id = result_id;
-        (void)result_id;  // result value is dead here (we don't use it)
     }
+
     void visit(const Provide *) override {
         internal_error << "Provide not supported in Tile IR\n";
     }
@@ -3182,7 +2576,7 @@ public:
             uint32_t arg_id = func.alloc_id();
             emitter.symbol_table.push(arg.name, arg_id);
             if (arg.is_buffer) {
-                emitter.buffer_elem_types[arg.name] = arg.type;
+                emitter.buffer_elem_types.push(arg.name, arg.type);
             }
         }
 
