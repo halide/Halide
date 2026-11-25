@@ -2,6 +2,7 @@
 
 #include "IRMutator.h"
 #include "IROperator.h"
+#include "PromoteGPURegisters.h"
 #include "Simplify.h"
 #include "Util.h"
 
@@ -14,12 +15,14 @@ class RemapCUDATileIRLoops : public IRMutator {
     using IRMutator::visit;
 
     bool in_cuda_tile_ir = false;
+    bool in_threads = false;
 
     Stmt visit(const For *op) override {
         ScopedValue<bool> save(in_cuda_tile_ir,
                                in_cuda_tile_ir || op->device_api == DeviceAPI::CUDATileIR);
         if (in_cuda_tile_ir &&
             (op->for_type == ForType::GPUThread || op->for_type == ForType::GPULane)) {
+            ScopedValue<bool> save_threads(in_threads, true);
             return remap_thread_loop(op);
         }
         return IRMutator::visit(op);
@@ -29,8 +32,14 @@ class RemapCUDATileIRLoops : public IRMutator {
         // Tile IR has no shared memory. Let FuseGPUThreadLoops place these
         // as it does allocations inside thread loops: in registers if
         // constant-sized, otherwise in a per-block slice of a heap
-        // allocation.
-        if (in_cuda_tile_ir && is_gpu_shared(op->memory_type)) {
+        // allocation. Nor does it have per-thread or per-warp registers, so
+        // only the allocations that promote_gpu_registers gives per-thread
+        // registers to stay in Register memory. That has to be decided here,
+        // while the loops over threads can still be seen.
+        if (in_cuda_tile_ir &&
+            (is_gpu_shared(op->memory_type) ||
+             (op->memory_type == MemoryType::Register &&
+              !holds_thread_registers(op, in_threads)))) {
             Stmt body = mutate(op->body);
             return Allocate::make(op->name, op->type, MemoryType::Auto,
                                   op->extents, op->condition, body,

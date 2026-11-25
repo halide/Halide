@@ -82,19 +82,18 @@ protected:
     using IRMutator::visit;
 
     bool in_threads = false;
+    bool in_tile_ir = false;
     vector<const Allocate *> pending;
 
     Stmt visit(const Allocate *op) override {
-        LoopKinds kinds = loop_kinds(op->body);
-        // An allocation with a loop over lanes inside it is warp-level
-        // storage, which LowerWarpShuffles stripes across the lanes. Leave it
-        // alone. Without a loop over threads there is nowhere to put this one,
-        // and whoever runs it already has it to themselves.
-        if (!in_threads && op->memory_type == MemoryType::Register &&
-            kinds.threads && !kinds.lanes) {
+        if (holds_thread_registers(op, in_threads)) {
             // Pick it up, and put it back inside the loops over threads.
             pending.push_back(op);
             return mutate(op->body);
+        } else if (in_tile_ir && op->memory_type == MemoryType::Register) {
+            // The threads of a Tile IR block are lanes of its vectors, so the
+            // registers of all of them stay together where they are.
+            return promote(op, mutate(op->body));
         }
         return IRMutator::visit(op);
     }
@@ -104,6 +103,8 @@ protected:
             ScopedValue<bool> bind(in_threads,
                                    in_threads || op->for_type == ForType::GPUThread ||
                                        op->for_type == ForType::GPULane);
+            ScopedValue<bool> bind_tile_ir(in_tile_ir,
+                                           in_tile_ir || op->device_api == DeviceAPI::CUDATileIR);
             return IRMutator::visit(op);
         }
 
@@ -155,6 +156,18 @@ protected:
 };
 
 }  // namespace
+
+bool holds_thread_registers(const Allocate *op, bool in_threads) {
+    if (in_threads || op->memory_type != MemoryType::Register) {
+        return false;
+    }
+    // An allocation with a loop over lanes inside it is warp-level storage,
+    // which LowerWarpShuffles stripes across the lanes. Without a loop over
+    // threads there is nowhere to put one, and whoever runs it already has it
+    // to themselves.
+    LoopKinds kinds = loop_kinds(op->body);
+    return kinds.threads && !kinds.lanes;
+}
 
 Stmt promote_gpu_registers(const Stmt &s) {
     return PromoteGPURegisters()(s);

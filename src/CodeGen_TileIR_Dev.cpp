@@ -14,14 +14,18 @@
 //                                 when the target has cuda_tile_ir.
 //   remap_cuda_tile_ir_loops      Turns GPU thread loops into vectorized
 //                                 loops padded to a power of two, and GPU
-//                                 shared allocations into ordinary ones
-//                                 (RemapCUDATileIRLoops.cpp).
+//                                 shared allocations, and register ones
+//                                 that aren't per-thread registers, into
+//                                 ordinary ones (RemapCUDATileIRLoops.cpp).
 //   vectorize_loops               Produces the vectors that become tiles.
 //   fuse_gpu_thread_loops         Places allocations as if inside a thread
 //                                 loop: on the stack if constant-sized,
 //                                 otherwise on the heap, which is allocated
 //                                 by the host and passed in as a kernel
 //                                 argument.
+//   promote_gpu_registers         Checks that the accesses to each register
+//                                 allocation are to fixed, disjoint
+//                                 subtiles, and gives each a dense index.
 //   lower_cuda_tile_mma           LowerMma below. Must run before
 //                                 flatten_nested_ramps, which FlattenRamps
 //                                 skips inside Tile IR loops anyway.
@@ -58,10 +62,13 @@
 //   - Every load, store, and atomic consumes the current memory token and
 //     produces the next one (current_token), so memory ops stay in program
 //     order. The token is also carried through For and If regions.
-//   - Stack allocations whose accesses all touch the whole allocation at
-//     one index become register tiles (RegisterTileAnalyzer): plain SSA
-//     values carried through For and If regions as loop-carried and yielded
-//     values. Other stack allocations use AllocaOp. Heap allocations are
+//   - Stack allocations whose accesses are dense, identical or disjoint,
+//     and don't move inside the allocation become register tiles
+//     (RegisterTileAnalyzer): one plain SSA value per distinct access,
+//     carried through For and If regions as loop-carried and yielded
+//     values. Other stack allocations use AllocaOp. Register allocations
+//     always qualify, because promote_gpu_registers has already given
+//     their accesses dense constant indices. Heap allocations are
 //     kernel arguments, so they emit nothing.
 //   - Serial loops become ForOp, IfThenElse becomes IfOp, and GPU block
 //     loops read GetTileBlockIdOp. Regions are emitted into a temporary
@@ -408,15 +415,15 @@ public:
     Scope<Halide::Type> buffer_elem_types;
 
     // ---- Register tiles ------------------------------------------------
-    // Allocations whose every Load/Store is a full-tile access at one
-    // canonical index get promoted to live entirely as SSA tile values.
-    // No global allocation, no Load/Store traffic — the value is just
-    // whatever `current_id` says, threaded through enclosing serial For
-    // loops as iter_args.
+    // Allocations whose every Load/Store is a dense access to one of a set of
+    // disjoint subtiles get promoted to live entirely as SSA tile values, one
+    // per subtile. No global allocation, no Load/Store traffic — the value of
+    // a subtile is just whatever its current id says, threaded through
+    // enclosing serial For loops as iter_args.
     struct RegTile {
-        uint32_t current_id = UINT32_MAX;  // SSA id of the tile's current value
-        Halide::Type halide_type;          // Halide vector type
-        Expr index;                        // Canonical index of every access
+        Halide::Type halide_type;           // Halide vector type of a subtile
+        std::vector<Expr> indices;          // Canonical index of each subtile
+        std::vector<uint32_t> current_ids;  // SSA id of each subtile's current value
     };
     Scope<RegTile> reg_tiles;
 
@@ -466,18 +473,16 @@ public:
         }
     };
 
-    // Walks the body of an Allocate and decides whether the named
-    // buffer's accesses are all (a) full-tile (lanes == total_extent),
-    // (b) Ramp(_, 1, total_extent) shape, and (c) the same canonical
-    // index. If so, returns the canonical index Expr (the value to
-    // match Loads/Stores against later); otherwise returns an undefined
-    // Expr.
+    // Walks the body of an Allocate and decides whether the named buffer's
+    // accesses all (a) have the same type, (b) are dense, (c) have a base
+    // that doesn't vary inside the Allocate, and (d) are either identical or
+    // disjoint. If so, `indices` holds the canonical index of each distinct
+    // access, which later Loads/Stores are matched against.
     class RegisterTileAnalyzer : public IRVisitor {
     public:
         std::string buf_name;
-        int total_extent = 0;
         bool ok = true;
-        Expr canonical;
+        std::vector<Expr> indices;
         Halide::Type halide_type;
         std::map<std::string, Expr> active_lets;
         // Names of loop variables introduced inside the body. If a Store
@@ -488,6 +493,7 @@ public:
         using IRVisitor::visit;
         template<typename LetOrLetStmt>
         void visit_let(const LetOrLetStmt *op) {
+            op->value.accept(this);
             LetTracker lt(active_lets, op->name, op->value);
             op->body.accept(this);
         }
@@ -502,23 +508,36 @@ public:
             IRVisitor::visit(op);
             inner_loop_vars.pop_back();
         }
+        static Expr base_of(const Expr &index) {
+            const Ramp *r = index.as<Ramp>();
+            return r ? r->base : index;
+        }
         bool is_promotable(const Expr &idx, const Halide::Type &val_type) {
-            if (val_type.lanes() != total_extent) {
+            if (!indices.empty() && val_type != halide_type) {
                 return false;
             }
             Expr canon = canonicalize_index(active_lets, idx);
             const Ramp *r = canon.as<Ramp>();
-            if (!r || r->lanes != total_extent || !is_const_one(r->stride) ||
-                (canonical.defined() && !equal(canonical, canon))) {
+            if (val_type.is_vector() && !(r && is_const_one(r->stride))) {
                 return false;
             }
-            // The access must be invariant across loops inside the Allocate.
+            Expr base = base_of(canon);
             for (const std::string &v : inner_loop_vars) {
-                if (expr_uses_var(r->base, v)) {
+                if (expr_uses_var(base, v)) {
                     return false;
                 }
             }
-            canonical = canon;
+            const int lanes = val_type.lanes();
+            for (const Expr &other : indices) {
+                if (equal(other, canon)) {
+                    return true;
+                }
+                Expr other_base = base_of(other);
+                if (!can_prove(base + lanes <= other_base || other_base + lanes <= base)) {
+                    return false;
+                }
+            }
+            indices.push_back(canon);
             halide_type = val_type;
             return true;
         }
@@ -1188,16 +1207,25 @@ private:
         return t ? *t : fallback.element_of();
     }
 
-    // Returns true if `name` is a register tile and `idx` matches its
-    // canonical index after let substitution.
-    bool reg_tile_index_matches(const std::string &name, const Expr &idx) {
-        const RegTile *rt = reg_tiles.find(name);
-        return rt && equal(canonicalize_index(active_lets, idx), rt->index);
+    // If `name` is a register tile, the current id of the subtile at `idx`.
+    uint32_t *reg_subtile(const std::string &name, const Expr &idx) {
+        RegTile *rt = reg_tiles.shallow_find(name);
+        if (!rt) {
+            return nullptr;
+        }
+        Expr canon = canonicalize_index(active_lets, idx);
+        for (size_t i = 0; i < rt->indices.size(); i++) {
+            if (equal(canon, rt->indices[i])) {
+                return &rt->current_ids[i];
+            }
+        }
+        internal_error << "Access to register tile " << name << " at unknown index " << idx << "\n";
+        return nullptr;
     }
 
     void visit(const Load *op) override {
-        if (reg_tile_index_matches(op->name, op->index)) {
-            current_id = reg_tiles.get(op->name).current_id;
+        if (const uint32_t *id = reg_subtile(op->name, op->index)) {
+            current_id = *id;
             user_assert(current_id != UINT32_MAX)
                 << "Tile IR codegen: register tile '" << op->name
                 << "' loaded before any store\n";
@@ -1236,9 +1264,15 @@ private:
     }
 
     void visit(const Store *op) override {
-        if (reg_tile_index_matches(op->name, op->index)) {
+        if (reg_tiles.contains(op->name)) {
             uint32_t value = codegen(op->value);
-            reg_tiles.ref(op->name).current_id = value;
+            if (!is_const_one(op->predicate)) {
+                init_reg_tile(op->name);
+                uint32_t pred = codegen(op->predicate);
+                value = emit_result_op(OpSelectOp, {type_idx(op->value.type()), pred, value,
+                                                    *reg_subtile(op->name, op->index)});
+            }
+            *reg_subtile(op->name, op->index) = value;
             return;
         }
         if (emit_atomic_stores && expr_uses_var(op->value, op->name)) {
@@ -1258,13 +1292,14 @@ private:
         emit_store(offset_ptr, val_id, mask_id, emit_atomic_stores);
     }
 
-    // Give a register tile that is about to flow into a region a value if it
-    // has none. Every access is full-tile, so the contents before the first
-    // store are undefined and any value will do.
+    // Give the subtiles of a register tile values if they have none. The
+    // contents before the first store are undefined, so any value will do.
     void init_reg_tile(const std::string &name) {
         RegTile &rt = reg_tiles.ref(name);
-        if (rt.current_id == UINT32_MAX) {
-            rt.current_id = codegen(make_zero(rt.halide_type));
+        for (uint32_t &id : rt.current_ids) {
+            if (id == UINT32_MAX) {
+                id = codegen(make_zero(rt.halide_type));
+            }
         }
     }
 
@@ -1375,7 +1410,8 @@ private:
     std::vector<uint32_t> carried_types(const std::vector<std::string> &tiles) {
         std::vector<uint32_t> types = {module.types.add_token()};
         for (const std::string &n : tiles) {
-            types.push_back(type_idx(reg_tiles.get(n).halide_type));
+            const RegTile &rt = reg_tiles.get(n);
+            types.insert(types.end(), rt.current_ids.size(), type_idx(rt.halide_type));
         }
         return types;
     }
@@ -1383,15 +1419,19 @@ private:
     std::vector<uint32_t> carried_values(const std::vector<std::string> &tiles) {
         std::vector<uint32_t> ids = {current_token};
         for (const std::string &n : tiles) {
-            ids.push_back(reg_tiles.get(n).current_id);
+            const RegTile &rt = reg_tiles.get(n);
+            ids.insert(ids.end(), rt.current_ids.begin(), rt.current_ids.end());
         }
         return ids;
     }
 
     void set_carried_values(const std::vector<std::string> &tiles, const std::vector<uint32_t> &ids) {
         current_token = ids[0];
-        for (size_t i = 0; i < tiles.size(); i++) {
-            reg_tiles.ref(tiles[i]).current_id = ids[i + 1];
+        size_t i = 1;
+        for (const std::string &n : tiles) {
+            for (uint32_t &id : reg_tiles.ref(n).current_ids) {
+                id = ids[i++];
+            }
         }
     }
 
@@ -1404,9 +1444,9 @@ private:
     // Bind the carried values to fresh ids: a region's block arguments, or
     // the results of the region op just emitted.
     void bind_carried_results(const std::vector<std::string> &tiles) {
-        std::vector<uint32_t> ids;
-        for (size_t i = 0; i < tiles.size() + 1; i++) {
-            ids.push_back(alloc_id());
+        std::vector<uint32_t> ids = carried_values(tiles);
+        for (uint32_t &id : ids) {
+            id = alloc_id();
         }
         set_carried_values(tiles, ids);
     }
@@ -1494,6 +1534,17 @@ private:
         } else if (op->is_extract_element()) {
             current_id = emit_extract(op->type, codegen(op->vectors[0]),
                                       op->vectors[0].type().lanes(), op->indices[0]);
+        } else if (auto n = op->is_broadcast();
+                   n && is_tile_shape(*n, op->vectors[0].type().lanes())) {
+            current_id = emit_nested_broadcast(codegen(op->vectors[0]), op->vectors[0].type(), *n);
+        } else if (auto n = op->is_repeat_each_lane();
+                   n && is_tile_shape(op->vectors[0].type().lanes(), *n)) {
+            // Broadcast an [m, 1] tile to [m, n].
+            const int m = op->vectors[0].type().lanes();
+            uint32_t elem_idx = module.types.add_scalar(op->type.element_of());
+            uint32_t col = emit_reshape(codegen(op->vectors[0]), module.types.add_tile({m, 1}, elem_idx));
+            uint32_t tile = emit_broadcast_op(col, module.types.add_tile({m, *n}, elem_idx));
+            current_id = emit_reshape(tile, type_idx(op->type));
         } else {
             // General shuffle: extract each element and concatenate them.
             std::vector<uint32_t> vec_ids;
@@ -1657,10 +1708,11 @@ private:
 
         RegisterTileAnalyzer ana;
         ana.buf_name = op->name;
-        ana.total_extent = (int)total_extent;
         ana.active_lets = active_lets;
         op->body.accept(&ana);
-        if (!ana.ok || !ana.canonical.defined()) {
+        if (!ana.ok) {
+            internal_assert(op->memory_type != MemoryType::Register)
+                << "Register allocation " << op->name << " was not split into subtiles\n";
             debug(3) << "Allocating " << op->name << " with alloca: "
                      << total_extent << " elements\n";
             uint32_t id = emit_result_op(OpAllocaOp, {ptr_tile_type_idx(op->type),
@@ -1673,13 +1725,13 @@ private:
             return;
         }
 
-        debug(3) << "Promoting " << op->name << " to a register tile of "
-                 << total_extent << " elements, canonical index "
-                 << ana.canonical << "\n";
+        debug(3) << "Promoting " << op->name << " to " << ana.indices.size()
+                 << " register tiles of type " << ana.halide_type << "\n";
 
         RegTile rt;
         rt.halide_type = ana.halide_type;
-        rt.index = ana.canonical;
+        rt.indices = ana.indices;
+        rt.current_ids.resize(ana.indices.size(), UINT32_MAX);
         ScopedBinding<RegTile> binding(reg_tiles, op->name, rt);
         op->body.accept(this);
     }
