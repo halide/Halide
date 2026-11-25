@@ -1,5 +1,6 @@
 #include <map>
 #include <string>
+#include <unordered_map>
 #include <utility>
 
 #include "Bounds.h"
@@ -19,6 +20,7 @@ namespace Internal {
 using std::map;
 using std::set;
 using std::string;
+using std::unordered_map;
 using std::vector;
 
 /**
@@ -42,12 +44,15 @@ namespace {
 // Collect the bounds of all the externally referenced buffers in a stmt.
 class CollectExternalBufferBounds : public IRVisitor {
 public:
-    map<string, Box> buffers;
+    unordered_map<string, Box> buffers;
 
     using IRVisitor::visit;
 
     void add_buffer_bounds(const string &name, const Buffer<> &image, const Parameter &param, int dims) {
-        Box b;
+        if (buffers.find(name) != buffers.end()) {
+            return;
+        }
+        Box b(dims);
         for (int i = 0; i < dims; ++i) {
             string dim_name = std::to_string(i);
             Expr buf_min_i = Variable::make(Int(32), concat_strings(name, ".min.", i),
@@ -55,7 +60,7 @@ public:
             Expr buf_extent_i = Variable::make(Int(32), concat_strings(name, ".extent.", i),
                                                image, param, ReductionDomain());
             Expr buf_max_i = buf_min_i + buf_extent_i - 1;
-            b.push_back(Interval(buf_min_i, buf_max_i));
+            b[i] = Interval(buf_min_i, buf_max_i);
         }
         buffers.emplace(name, b);
     }
@@ -74,16 +79,25 @@ public:
 
 class InjectPrefetch : public IRMutator {
 public:
-    InjectPrefetch(const map<string, Function> &e, const map<string, Box> &buffers)
+    InjectPrefetch(const map<string, Function> &e, const unordered_map<string, Box> &buffers)
         : env(e), external_buffers(buffers) {
     }
 
-private:
+protected:
     const map<string, Function> &env;
-    const map<string, Box> &external_buffers;
+    const unordered_map<string, Box> &external_buffers;
     Scope<Box> buffer_bounds;
+    // The LetStmts enclosing the current node, innermost last.
+    vector<const LetStmt *> lets;
 
     using IRMutator::visit;
+
+    Stmt visit(const LetStmt *op) override {
+        lets.push_back(op);
+        Stmt s = IRMutator::visit(op);
+        lets.pop_back();
+        return s;
+    }
 
     Box get_buffer_bounds(const string &name, int dims) {
         if (const Box *b = buffer_bounds.find(name)) {
@@ -119,7 +133,14 @@ private:
 
         // Add loop variable + prefetch offset to interval scope for box computation
         Expr fetch_at = from + p.offset;
-        map<string, Box> boxes_rw = boxes_touched(LetStmt::make(p.from, fetch_at, body));
+        // Bounds inference may have put lets that depend on p.from
+        // between its loop and the prefetch, so re-evaluate those at
+        // the prefetched iteration too.
+        Stmt fetched = body;
+        for (auto it = lets.rbegin(); it != lets.rend(); ++it) {
+            fetched = LetStmt::make((*it)->name, (*it)->value, fetched);
+        }
+        map<string, Box> boxes_rw = boxes_touched(LetStmt::make(p.from, fetch_at, fetched));
 
         // TODO(psuriana): Only prefetch the newly accessed data. We
         // should subtract the box accessed during previous iteration
@@ -161,11 +182,11 @@ private:
                 condition = simplify(prefetch_box.used && condition);
             }
             internal_assert(!new_bounds.empty());
-            return Prefetch::make(op->name, op->types, new_bounds, op->prefetch, std::move(condition), std::move(body));
+            return op->with(new_bounds, condition, body);
         }
 
         if (!body.same_as(op->body)) {
-            return Prefetch::make(op->name, op->types, op->bounds, op->prefetch, op->condition, std::move(body));
+            return op->with(op->bounds, op->condition, body);
         } else if (op->bounds.empty()) {
             // Remove the Prefetch IR since it is prefetching an empty region
             user_warning << "Removing prefetch of " << p.name
@@ -187,7 +208,7 @@ public:
         : env(e), prefix(prefix), prefetch_list(prefetches) {
     }
 
-private:
+protected:
     const map<string, Function> &env;
     const string &prefix;
     const vector<PrefetchDirective> &prefetch_list;
@@ -244,12 +265,7 @@ private:
             }
         }
 
-        Stmt stmt;
-        if (!body.same_as(op->body)) {
-            stmt = For::make(op->name, op->min, op->max, op->for_type, op->partition_policy, op->device_api, std::move(body));
-        } else {
-            stmt = op;
-        }
+        Stmt stmt = op->with(op->min, op->max, body);
 
         internal_assert(loop_nest.back() == op->name);
         loop_nest.pop_back();
@@ -260,6 +276,7 @@ private:
 // Reduce the prefetch dimension if bigger than 'max_dim'. It keeps the 'max_dim'
 // innermost dimensions and replaces the rests with for-loops.
 class ReducePrefetchDimension : public IRMutator {
+protected:
     using IRMutator::visit;
 
     const size_t max_dim;
@@ -321,6 +338,7 @@ public:
 // prefetch. This will split the prefetch call into multiple calls by adding
 // an outer for-loop around the prefetch.
 class SplitPrefetch : public IRMutator {
+protected:
     using IRMutator::visit;
 
     Expr max_byte_size;
@@ -388,42 +406,23 @@ public:
     }
 };
 
-template<typename Fn>
-void traverse_block(const Stmt &s, Fn &&f) {
-    const Block *b = s.as<Block>();
-    if (!b) {
-        f(s);
-    } else {
-        traverse_block(b->first, f);
-        traverse_block(b->rest, f);
-    }
-}
-
 class HoistPrefetches : public IRMutator {
+protected:
     using IRMutator::visit;
 
     Stmt visit(const Block *op) override {
-        Stmt s = op;
-
-        Stmt prefetches, body;
-        traverse_block(s, [this, &prefetches, &body](const Stmt &s_in) {
+        vector<Stmt> prefetches, body;
+        for (const Stmt &s_in : Block::to_vector(op)) {
             Stmt s = IRMutator::mutate(s_in);
             const Evaluate *eval = s.as<Evaluate>();
             if (eval && Call::as_intrinsic(eval->value, {Call::prefetch})) {
-                prefetches = prefetches.defined() ? Block::make(prefetches, s) : s;
+                prefetches.push_back(std::move(s));
             } else {
-                body = body.defined() ? Block::make(body, s) : s;
+                body.push_back(std::move(s));
             }
-        });
-        if (prefetches.defined()) {
-            if (body.defined()) {
-                return Block::make(prefetches, body);
-            } else {
-                return prefetches;
-            }
-        } else {
-            return body;
         }
+        prefetches.insert(prefetches.end(), body.begin(), body.end());
+        return Block::make(prefetches);
     }
 };
 
@@ -432,14 +431,14 @@ class HoistPrefetches : public IRMutator {
 Stmt inject_placeholder_prefetch(const Stmt &s, const map<string, Function> &env,
                                  const string &prefix,
                                  const vector<PrefetchDirective> &prefetches) {
-    Stmt stmt = InjectPlaceholderPrefetch(env, prefix, prefetches).mutate(s);
+    Stmt stmt = InjectPlaceholderPrefetch(env, prefix, prefetches)(s);
     return stmt;
 }
 
 Stmt inject_prefetch(const Stmt &s, const map<string, Function> &env) {
     CollectExternalBufferBounds finder;
     s.accept(&finder);
-    return InjectPrefetch(env, finder.buffers).mutate(s);
+    return InjectPrefetch(env, finder.buffers)(s);
 }
 
 Stmt reduce_prefetch_dimension(Stmt stmt, const Target &t) {
@@ -450,9 +449,18 @@ Stmt reduce_prefetch_dimension(Stmt stmt, const Target &t) {
     // two dimension. Other architectures generate one prefetch per cache line.
     if (t.has_feature(Target::HVX)) {
         max_dim = 2;
+    } else if (t.arch == Target::ARM && t.bits == 64 &&
+               (t.os == Target::MacOS || t.os == Target::IOS)) {
+        // Apple's 64-bit ARM cores have 128-byte cache lines.
+        max_dim = 1;
+        max_byte_size = 128;
+    } else if (t.arch == Target::ARM && t.bits == 64) {
+        // 64-bit ARM cores have cache lines of at least 64 bytes.
+        max_dim = 1;
+        max_byte_size = 64;
     } else if (t.arch == Target::ARM) {
-        // ARM's cache line size can be 32 or 64 bytes and it can switch the
-        // size at runtime. To be safe, we just use 32 bytes.
+        // 32-bit ARM's cache line size can be 32 or 64 bytes and it can
+        // switch the size at runtime. To be safe, we just use 32 bytes.
         max_dim = 1;
         max_byte_size = 32;
     } else {
@@ -461,17 +469,17 @@ Stmt reduce_prefetch_dimension(Stmt stmt, const Target &t) {
     }
     internal_assert(max_dim > 0);
 
-    stmt = ReducePrefetchDimension(max_dim).mutate(stmt);
+    stmt = ReducePrefetchDimension(max_dim)(stmt);
     if (max_byte_size.defined()) {
         // If the max byte size is specified, we may need to tile
         // the prefetch
-        stmt = SplitPrefetch(max_byte_size).mutate(stmt);
+        stmt = SplitPrefetch(max_byte_size)(stmt);
     }
     return stmt;
 }
 
 Stmt hoist_prefetches(const Stmt &s) {
-    return HoistPrefetches().mutate(s);
+    return HoistPrefetches()(s);
 }
 
 }  // namespace Internal

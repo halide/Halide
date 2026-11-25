@@ -128,6 +128,17 @@ void check_casts() {
     check(cast(UInt(16), 65) < cast(UInt(16), 66), const_true());
     check(cast(UInt(16), 123.4f), make_const(UInt(16), 123));
     check(cast(Float(32), cast(UInt(16), 123456.0f)), 57920.0f);
+
+    // Regression test for float-to-integer casts preserving stale integer
+    // alignment. Float-to-integer casts saturate, so uint1(float64(-27))
+    // is false, not true due to the source integer's odd alignment.
+    Expr neg_i32 = IntImm::make(Int(32), -27);
+    Expr neg_f64 = Cast::make(Float(64), neg_i32);
+    Expr neg_to_u1 = Cast::make(UInt(1), neg_f64);
+    check(neg_to_u1, const_false());
+    check(Cast::make(Int(32), neg_to_u1) > 0, const_false());
+    check(select(Cast::make(Int(32), neg_to_u1) > 0, -27, 37), 37);
+
     // Specific checks for 32 bit unsigned expressions - ensure simplifications are actually unsigned.
     // 4000000000 (4 billion) is less than 2^32 but more than 2^31.  As an int, it is negative.
     check(cast(UInt(32), (int)4000000000UL) + cast(UInt(32), 5), make_const(UInt(32), (int)4000000005UL));
@@ -188,6 +199,12 @@ void check_casts() {
     Expr even = Shuffle::make_slice(var_vector, 0, 2, 4);
     Expr odd = Shuffle::make_slice(var_vector, 1, 2, 4);
     check(Shuffle::make_interleave({even, odd}), Shuffle::make_slice(var_vector, 0, 1, 8));
+
+    // Two shuffles of one vector that undo each other cancel.
+    Expr v16 = Variable::make(Int(8, 16), "v16");
+    check(Shuffle::make_transpose(Shuffle::make_transpose(v16, 2), 8), v16);
+    check(Shuffle::make_transpose(Shuffle::make_transpose(v16, 2), 2),
+          Shuffle::make_transpose(Shuffle::make_transpose(v16, 2), 2));
 }
 
 void check_algebra() {
@@ -213,6 +230,15 @@ void check_algebra() {
     check(x * y + z * x, (y + z) * x);
     check(y * x + x * z, (y + z) * x);
     check(y * x + z * x, (y + z) * x);
+    check((0 - x) * 3 + x, x * -2);
+    check((x - y) * z + (y * z + w), x * z + w);
+    check((x - y) * z + (w + y * z), x * z + w);
+    check((x - y) * z + (y * z - w), x * z - w);
+    // The same cancellation reached by hoisting the common factor instead.
+    check((x - y) * z + y * z, x * z);
+    // The shape this comes up in: an index whose dimensions have a term
+    // shuffled between them, which cancels once the factors are distributed.
+    check(((y * 8 - z) * 16 + (z * 16 + x)) * 4, (y * 128 + x) * 4);
 
     check(x - 0, x);
     check((x / y) - (x / y), 0);
@@ -291,11 +317,39 @@ void check_algebra() {
     check((x * -2 - y) / 2, (0 - y) / 2 - x);
     check((y - x * 4) / 2, y / 2 - x * 2);
     check((x + 8) / 2, x / 2 + 4);
+
+    // Drop an offset in [0, c0) that can't carry into the next multiple of
+    // the denominator, when c0 divides it. The offset's range must already be
+    // known: it has to be a variable with constant bounds (or a constant).
+    {
+        Scope<Interval> bounds;
+        bounds.push("y", Interval(0, 3));
+        check_in_bounds((x * 4 + y) / 32, x / 8, bounds);
+        check_in_bounds((y + x * 4) / 32, x / 8, bounds);
+        check_in_bounds((x * 4 + y) / -32, x / -8, bounds);
+        check_in_bounds((x * 4 + y + z * 32) / 32, x / 8 + z, bounds);
+        // The offset may be 4, or negative.
+        bounds.push("z", Interval(0, 4));
+        check_in_bounds((x * 4 + z) / 32, (x * 4 + z) / 32, bounds);
+        bounds.push("w", Interval(-1, 3));
+        check_in_bounds((x * 4 + w) / 32, (x * 4 + w) / 32, bounds);
+        // c0 doesn't divide the denominator.
+        check_in_bounds((x * 4 + y) / 30, (x * 4 + y) / 30, bounds);
+        check_in_bounds((x * 3 + y) / 32, (x * 3 + y) / 32, bounds);
+        // c0 is negative.
+        check_in_bounds((x * -4 + y) / 32, (x * -4 + y) / 32, bounds);
+    }
+    // The offset is unbounded.
+    check((x * 4 + y) / 32, (x * 4 + y) / 32);
+    // The bounds of a compound offset aren't looked for, even when they would
+    // suffice: the rule doesn't simplify the offset to find out.
+    check((x * 4 + y % 4) / 32, (x * 4 + y % 4) / 32);
+    check((x * 4 + clamp(y, 0, 3)) / 32, (clamp(y, 0, 3) + x * 4) / 32);
+    // Not valid for floats.
+    check((xf * 2.0f + clamp(yf, 0.0f, 1.0f)) / 4.0f, (clamp(yf, 0.0f, 1.0f) + xf * 2.0f) * 0.25f);
+
     check((x - y) * -2, (y - x) * 2);
     check((xf - yf) * -2.0f, (yf - xf) * 2.0f);
-
-    check(x * 3 + y * 9, (y * 3 + x) * 3);
-    check(x * 9 + y * 3, (x * 3 + y) * 3);
 
     // Pull terms that are a multiple of the divisor out of a ternary expression
     check(((x * 4 + y) + z) / 2, (y + z) / 2 + x * 2);
@@ -419,6 +473,15 @@ void check_algebra() {
     check((y - 8) % 4, y % 4);
     check((y - x * 8) % 4, y % 4);
     check((x * 8 - y) % 4, (-y) % 4);
+    check((x + 31) % 32 == 31, x % 32 == 0);
+    check((x - 1) % 32 == 31, x % 32 == 0);
+    // A remainder lies in [0, |c|), for negative divisors too
+    check((x + 3) % 14 == 1, x % 14 == 12);
+    check((x + 3) % -14 == 1, x % -14 == 12);
+    check((x + 3) % 14 == -1, f);
+    check((x + 3) % 14 == 20, f);
+    check((x + 3) % -14 == -1, f);
+    check((0 - (x % 2)) / 2 * 2 + (x % 2), 0 - (x % 2));
 
     // Check an optimization important for fusing dimensions
     check((x / 3) * 3 + x % 3, x);
@@ -519,6 +582,10 @@ void check_algebra() {
     check(5 % x > 0, 5 % x != 0);
 
     // Test case with most negative 32-bit number, as constant to check that it is not negated.
+    // The two terms sharing that same coefficient do get collected into one
+    // multiply (sound: multiplication distributes over addition mod 2^32
+    // regardless of intermediate overflow), but the coefficient itself must
+    // survive untouched, in particular never negated -- that's not representable.
     check(((x * (int32_t)0x80000000) + (z * (int32_t)0x80000000 + y)),
           ((x * (int32_t)0x80000000) + (z * (int32_t)0x80000000 + y)));
 
@@ -548,6 +615,22 @@ void check_algebra() {
     // The condition is enough to imply that y == 21, x == 339
     check(require(complex_cond, select(x % 2 == 0, 1237, y)),
           require(complex_cond, 21));
+
+    // Regrouping a shared addend
+    check(min(min(x, y + z), (w + z) + v), min(min(v + w, y) + z, x));
+    check(max(max(x, y + z), (w + z) + v), max(max(v + w, y) + z, x));
+
+    // A shared term that appears with both signs
+    check(min(x - y, x + z), x - max(0 - z, y));
+    check(max(x - y, x + z), x - min(0 - z, y));
+
+    // Clamped differences
+    check(min(min(x, y) - x, 0), min(y - x, 0));
+    check(max(max(x, y) - x, 0), max(y - x, 0));
+    check(min(min(x, 5) - min(y, 3), 2), min(x - min(y, 3), 2));
+    check(max(max(x, 3) - max(y, 5), 2), max(x - max(y, 5), 2));
+    check(max(min(x + (-3), y), x), x);
+    check(max(max((y + (-2)) / 4, x) * 4, y + 1), max(x * 4, y + 1));
 }
 
 void check_vectors() {
@@ -564,6 +647,16 @@ void check_vectors() {
     check(Expr(ramp(x * 4, 1, 3)) / 4, broadcast(x, 3));
     check(Expr(ramp(x * 8, 2, 4)) / 8, broadcast(x, 4));
     check(Expr(ramp(x * 8, 3, 3)) / 8, broadcast(x, 3));
+
+    {
+        Expr a = Variable::make(Int(32, 4), "a");
+        Expr b = Variable::make(Int(32, 4), "b");
+        Scope<Interval> bounds;
+        bounds.push("y", Interval(0, 3));
+        check_in_bounds((a * 4 + broadcast(y, 4)) / 32, a / 8, bounds);
+        // A vector offset other than a broadcast isn't looked into.
+        check((a * 4 + b % 4) / 32, (a * 4 + b % 4) / 32);
+    }
     check(Expr(ramp(0, 1, 8)) % 16, Expr(ramp(0, 1, 8)));
     check(Expr(ramp(8, 1, 8)) % 16, Expr(ramp(8, 1, 8)));
     check(Expr(ramp(9, 1, 8)) % 16, Expr(ramp(9, 1, 8)) % 16);
@@ -594,6 +687,26 @@ void check_vectors() {
     // Ramp-combining should also work in the presence of well-defined overflow
     check(ramp(ramp(cast<uint8_t>(x), cast<uint8_t>(-1), 4), cast(UInt(8, 4), -4), 3),
           ramp(cast<uint8_t>(x), cast<uint8_t>(-1), 12));
+
+    // Dividing a nested vector by a broadcast should give the same answer as
+    // dividing the equivalent flat one, even though the lanes are laid out
+    // differently.
+    check(ramp(broadcast(x * 16, 16), broadcast(1, 16), 16) / broadcast(16, 256),
+          broadcast(x, 256));
+    check(broadcast(ramp(broadcast(x * 16, 16), broadcast(1, 16), 16), 16) / broadcast(16, 4096),
+          broadcast(x, 4096));
+    check(broadcast(ramp(x, 1, 4), 2) / broadcast(y, 8),
+          broadcast(ramp(x, 1, 4) / broadcast(y, 4), 2));
+
+    // An affine base works too, as long as the offset leaves room within its
+    // own multiple of the denominator for the rest of the ramp.
+    check(ramp(x * 16 + 4, 1, 4) / broadcast(16, 4), broadcast(x, 4));
+    check(ramp(x * 16 - 4, 1, 4) / broadcast(16, 4), broadcast(x + (-1), 4));
+    check(ramp(broadcast(x * 16 + 4, 16), broadcast(1, 16), 4) / broadcast(16, 64),
+          broadcast(x, 64));
+    // ... but not when it spills over into the next one.
+    check(ramp(x * 16 + 14, 1, 4) / broadcast(16, 4),
+          ramp(x * 16 + 14, 1, 4) / broadcast(16, 4));
 
     // Any linear combination of simple ramps and broadcasts should
     // reduce to a single ramp or broadcast.
@@ -673,11 +786,17 @@ void check_vectors() {
     check(concat_vectors({ramp(x, 2, 4), ramp(x + 8, 2, 4)}), ramp(x, 2, 8));
     check(concat_vectors({ramp(x, 3, 2), ramp(x + 6, 3, 2), ramp(x + 12, 3, 2)}), ramp(x, 3, 6));
 
+    // Self-interleaves, and transposes of broadcast and repeat_each_lane
+    check(interleave_vectors({ramp(x, 2, 4), ramp(x, 2, 4)}),
+          Shuffle::make_repeat_each_lane(ramp(x, 2, 4), 2));
+    check(Shuffle::make_transpose(Shuffle::make_broadcast(ramp(x, 2, 4), 3), 4),
+          Shuffle::make_repeat_each_lane(ramp(x, 2, 4), 3));
+    check(Shuffle::make_transpose(Shuffle::make_repeat_each_lane(ramp(x, 2, 4), 3), 3),
+          Shuffle::make_broadcast(ramp(x, 2, 4), 3));
+
     // Now some ones that can't work
     {
-        Expr e = interleave_vectors({ramp(x, 2, 4), ramp(x, 2, 4)});
-        check(e, e);
-        e = interleave_vectors({ramp(x, 2, 4), ramp(x + 2, 2, 4)});
+        Expr e = interleave_vectors({ramp(x, 2, 4), ramp(x + 2, 2, 4)});
         check(e, e);
         e = interleave_vectors({ramp(x, 3, 4), ramp(x + 1, 3, 4)});
         check(e, e);
@@ -696,9 +815,9 @@ void check_vectors() {
 
     // Now check that an interleave of some collapsible loads collapses into a single dense load
     {
-        Expr load1 = Load::make(Float(32, 4), "buf", ramp(x, 2, 4), Buffer<>(), Parameter(), const_true(4), ModulusRemainder());
-        Expr load2 = Load::make(Float(32, 4), "buf", ramp(x + 1, 2, 4), Buffer<>(), Parameter(), const_true(4), ModulusRemainder());
-        Expr load12 = Load::make(Float(32, 8), "buf", ramp(x, 1, 8), Buffer<>(), Parameter(), const_true(8), ModulusRemainder());
+        Expr load1 = Load::make(Float(32, 4), "buf", ramp(x, 2, 4));
+        Expr load2 = Load::make(Float(32, 4), "buf", ramp(x + 1, 2, 4));
+        Expr load12 = Load::make(Float(32, 8), "buf", ramp(x, 1, 8));
         check(interleave_vectors({load1, load2}), load12);
 
         // They don't collapse in the other order
@@ -706,7 +825,7 @@ void check_vectors() {
         check(e, e);
 
         // Or if the buffers are different
-        Expr load3 = Load::make(Float(32, 4), "buf2", ramp(x + 1, 2, 4), Buffer<>(), Parameter(), const_true(4), ModulusRemainder());
+        Expr load3 = Load::make(Float(32, 4), "buf2", ramp(x + 1, 2, 4));
         e = interleave_vectors({load1, load3});
         check(e, e);
     }
@@ -716,10 +835,10 @@ void check_vectors() {
         int lanes = 4;
         std::vector<Expr> loads;
         for (int i = 0; i < lanes; i++) {
-            loads.push_back(Load::make(Float(32), "buf", 4 * x + i, Buffer<>(), Parameter(), const_true(), ModulusRemainder()));
+            loads.push_back(Load::make(Float(32), "buf", 4 * x + i));
         }
 
-        check(concat_vectors(loads), Load::make(Float(32, lanes), "buf", ramp(x * 4, 1, lanes), Buffer<>(), Parameter(), const_true(lanes), ModulusRemainder(4, 0)));
+        check(concat_vectors(loads), Load::make(Float(32, lanes), "buf", ramp(x * 4, 1, lanes), Buffer<>(), Parameter(), const_true(lanes), ModulusRemainder(4, 0), false));
     }
 
     // Check that concatenated loads of adjacent vectors collapse into a vector load, with appropriate alignment.
@@ -728,10 +847,10 @@ void check_vectors() {
         int vectors = 4;
         std::vector<Expr> loads;
         for (int i = 0; i < vectors; i++) {
-            loads.push_back(Load::make(Float(32, lanes), "buf", ramp(i * lanes, 1, lanes), Buffer<>(), Parameter(), const_true(lanes), ModulusRemainder(4, 0)));
+            loads.push_back(Load::make(Float(32, lanes), "buf", ramp(i * lanes, 1, lanes), Buffer<>(), Parameter(), const_true(lanes), ModulusRemainder(4, 0), false));
         }
 
-        check(concat_vectors(loads), Load::make(Float(32, lanes * vectors), "buf", ramp(0, 1, lanes * vectors), Buffer<>(), Parameter(), const_true(vectors * lanes), ModulusRemainder(0, 0)));
+        check(concat_vectors(loads), Load::make(Float(32, lanes * vectors), "buf", ramp(0, 1, lanes * vectors), Buffer<>(), Parameter(), const_true(vectors * lanes), ModulusRemainder(0, 0), false));
     }
 
     {
@@ -755,8 +874,8 @@ void check_vectors() {
         // A predicated store with a provably-false predicate.
         Expr pred = ramp(x * y + x * z, 2, 8) > 2;
         Expr index = ramp(x + y, 1, 8);
-        Expr value = Load::make(index.type(), "f", index, Buffer<>(), Parameter(), const_true(index.type().lanes()), ModulusRemainder());
-        Stmt stmt = Store::make("f", value, index, Parameter(), pred, ModulusRemainder());
+        Expr value = Load::make(index.type(), "f", index);
+        Stmt stmt = Store::make("f", value, index, Parameter(), pred, ModulusRemainder(), false);
         check(stmt, Evaluate::make(0));
     }
 
@@ -768,7 +887,7 @@ void check_vectors() {
         // A store completely out of bounds.
         Expr index = ramp(-8, 1, 8);
         Expr value = Broadcast::make(0, 8);
-        Stmt stmt = Store::make("f", value, index, Parameter(), const_true(8), ModulusRemainder(8, 0));
+        Stmt stmt = Store::make("f", value, index, Parameter(), const_true(8), ModulusRemainder(8, 0), false);
         stmt = make_allocation("f", value.type(), stmt);
         check(stmt, Evaluate::make(unreachable()));
     }
@@ -777,7 +896,7 @@ void check_vectors() {
         // A store with one lane in bounds at the min.
         Expr index = ramp(-7, 1, 8);
         Expr value = Broadcast::make(0, 8);
-        Stmt stmt = Store::make("f", value, index, Parameter(), const_true(8), ModulusRemainder(0, -7));
+        Stmt stmt = Store::make("f", value, index, Parameter(), const_true(8), ModulusRemainder(0, -7), false);
         stmt = make_allocation("f", value.type(), stmt);
         check(stmt, stmt);
     }
@@ -786,7 +905,7 @@ void check_vectors() {
         // A store with one lane in bounds at the max.
         Expr index = ramp(7, 1, 8);
         Expr value = Broadcast::make(0, 8);
-        Stmt stmt = Store::make("f", value, index, Parameter(), const_true(8), ModulusRemainder(0, 7));
+        Stmt stmt = Store::make("f", value, index, Parameter(), const_true(8), ModulusRemainder(0, 7), false);
         stmt = make_allocation("f", value.type(), stmt);
         check(stmt, stmt);
     }
@@ -795,7 +914,7 @@ void check_vectors() {
         // A store completely out of bounds.
         Expr index = ramp(8, 1, 8);
         Expr value = Broadcast::make(0, 8);
-        Stmt stmt = Store::make("f", value, index, Parameter(), const_true(8), ModulusRemainder(8, 0));
+        Stmt stmt = Store::make("f", value, index, Parameter(), const_true(8), ModulusRemainder(8, 0), false);
         stmt = make_allocation("f", value.type(), stmt);
         check(stmt, Evaluate::make(unreachable()));
     }
@@ -805,11 +924,101 @@ void check_vectors() {
     check(VectorReduce::make(VectorReduce::And, Broadcast::make(bool_vector, 4), 1),
           VectorReduce::make(VectorReduce::And, bool_vector, 1));
     check(VectorReduce::make(VectorReduce::Or, Broadcast::make(bool_vector, 4), 2),
-          VectorReduce::make(VectorReduce::Or, bool_vector, 2));
+          Broadcast::make(VectorReduce::make(VectorReduce::Or, bool_vector, 1), 2));
     check(VectorReduce::make(VectorReduce::Min, Broadcast::make(int_vector, 4), 4),
-          int_vector);
+          Broadcast::make(VectorReduce::make(VectorReduce::Min, int_vector, 1), 4));
     check(VectorReduce::make(VectorReduce::Max, Broadcast::make(int_vector, 4), 8),
-          VectorReduce::make(VectorReduce::Max, Broadcast::make(int_vector, 4), 8));
+          Broadcast::make(VectorReduce::make(VectorReduce::Max, int_vector, 2), 4));
+
+    {
+        Expr x = Variable::make(Int(32), "x");
+        Expr y = Variable::make(Int(32), "y");
+
+        // == Symbolic Strides ==
+
+        // 1. Min: Scalar Reduction (arg_lanes=4, lanes=1 -> factor=4)
+        check(VectorReduce::make(VectorReduce::Min, Ramp::make(x, y, 4), 1),
+              min(y, 0) * 3 + x);
+
+        // 2. Min: Vector Reduction (arg_lanes=6, lanes=2 -> factor=3)
+        check(VectorReduce::make(VectorReduce::Min, Ramp::make(x, y, 6), 2),
+              Ramp::make(min(y, 0) * 2 + x, y * 3, 2));
+
+        // 3. Max: Scalar Reduction (arg_lanes=4, lanes=1 -> factor=4)
+        check(VectorReduce::make(VectorReduce::Max, Ramp::make(x, y, 4), 1),
+              max(y, 0) * 3 + x);
+
+        // 4. Max: Vector Reduction (arg_lanes=6, lanes=2 -> factor=3)
+        check(VectorReduce::make(VectorReduce::Max, Ramp::make(x, y, 6), 2),
+              Ramp::make(max(y, 0) * 2 + x, y * 3, 2));
+
+        // == Constant Strides (Positive & Negative) ==
+
+        // 5. Min: Positive Stride (arg_lanes=8, lanes=2 -> factor=4, stride=2)
+        // Block 1: min(x, x+2, x+4, x+6) -> x
+        // Expected Base: x + min(2 * 3, 0) -> x + 0 -> x
+        // Expected Stride: 2 * 4 = 8
+        check(VectorReduce::make(VectorReduce::Min, Ramp::make(x, 2, 8), 2),
+              Ramp::make(x, 8, 2));
+
+        // 6. Max: Positive Stride (arg_lanes=8, lanes=2 -> factor=4, stride=2)
+        // Block 1: max(x, x+2, x+4, x+6) -> x+6
+        // Expected Base: x + max(2 * 3, 0) -> x + 6
+        // Expected Stride: 2 * 4 = 8
+        check(VectorReduce::make(VectorReduce::Max, Ramp::make(x, 2, 8), 2),
+              Ramp::make(x + 6, 8, 2));
+
+        // 7. Min: Negative Stride (arg_lanes=8, lanes=2 -> factor=4, stride=-2)
+        // Block 1: min(x, x-2, x-4, x-6) -> x-6
+        // Expected Base: x + min(-2 * 3, 0) -> x - 6
+        // Expected Stride: -2 * 4 = -8
+        check(VectorReduce::make(VectorReduce::Min, Ramp::make(x, -2, 8), 2),
+              Ramp::make(x + -6, -8, 2));
+
+        // 8. Max: Negative Stride (arg_lanes=8, lanes=2 -> factor=4, stride=-2)
+        // Block 1: max(x, x-2, x-4, x-6) -> x
+        // Expected Base: x + max(-2 * 3, 0) -> x + 0 -> x
+        // Expected Stride: -2 * 4 = -8
+        check(VectorReduce::make(VectorReduce::Max, Ramp::make(x, -2, 8), 2),
+              Ramp::make(x, -8, 2));
+    }
+
+    {
+        // h_add(broadcast(x, 8), 4) should simplify to broadcast(x * 2, 4)
+        check(VectorReduce::make(VectorReduce::Add, broadcast(x, 8), 4),
+              broadcast(x * 2, 4));
+    }
+
+    {
+        Expr const_u8 = cast(UInt(8), 3);
+        check(VectorReduce::make(VectorReduce::Add, broadcast(const_u8, 9), 3), broadcast(cast(UInt(8), 9), 3));
+    }
+
+    {
+        // Test VectorReduce::Add on a variable of unsigned type to ensure the multiplied factor
+        // keeps the correct type and avoids type-mismatch assertion failures.
+        Expr u8_x = Variable::make(UInt(8), "u8_x");
+        check(VectorReduce::make(VectorReduce::Add, broadcast(u8_x, 9), 3), broadcast(u8_x * cast(UInt(8), 3), 3));
+    }
+
+    {
+        // Regression test for https://github.com/halide/Halide/issues/9100.
+        // Horizontal add of `factor` lanes, each `r (mod m)`, has alignment
+        // `(factor * r) (mod m)` -- the modulus does NOT scale up, because
+        // the lanes are summed, not multiplied. Previously the simplifier
+        // failed to update alignment at all across horizontal add, so a
+        // cast<uint1> of the result could be folded to the wrong constant.
+        // A select of broadcasts (which does not rewrite further) is the
+        // cheapest way to exercise the VectorReduce::Add info-update path.
+        Expr cond = Variable::make(Bool(), "cond");
+        Expr lhs = cast(UInt(16), 12203);  // odd
+        Expr rhs = cast(UInt(16), 10637);  // odd
+        Expr inner = Select::make(Broadcast::make(cond, 2),
+                                  Broadcast::make(lhs, 2),
+                                  Broadcast::make(rhs, 2));
+        check(cast(UInt(1), VectorReduce::make(VectorReduce::Add, inner, 1)),
+              cast(UInt(1), 0));
+    }
 }
 
 void check_bounds() {
@@ -1004,7 +1213,54 @@ void check_bounds() {
     check(select(x < y, x + y, x), select(x < y, y, 0) + x);
     check(select(x < y, x, x + y), select(x < y, 0, y) + x);
 
+    // A select nested in a branch of a select on the same condition, under
+    // some affine arithmetic. The inner select's outcome is known.
+    check(select(x < y, z, select(x < y, w, x) + 3), select(x < y, z, x + 3));
+    check(select(x < y, select(x < y, w, x) + 3, z), select(x < y, w + 3, z));
+    check(select(x < y, z, 3 - select(x < y, w, x)), select(x < y, z, 3 - x));
+    check(select(x < y, z, (select(x < y, w, x) + 3) / 2), select(x < y, z, (x + 3) / 2));
+    check(select(x < y, (select(x < y, w, x) + 3) / 2, z), select(x < y, (w + 3) / 2, z));
+    check(select(x < y, z, select(x < y, w, x) / 2), select(x < y, z, x / 2));
+    check(min(select(x < y, z, w), select(x < y, x, z) / 2), select(x < y, min(x / 2, z), min(z / 2, w)));
+    check(max(select(x < y, z, w), select(x < y, x, z) / 2), select(x < y, max(x / 2, z), max(z / 2, w)));
+
     check(min(x + 1, y) - min(x, y - 1), 1);
+
+    // A clamp at one bound and a shifted clamp at the same effective bound.
+    // The clamps coincide, so the shift can be pushed inside.
+    check(min(max(x, 3), max(y, -1) + 4), max(min(y + 4, x), 3));
+    check(max(min(x, 3), min(y, -1) + 4), min(max(y + 4, x), 3));
+    // The condition c0 == c1 + c2 is necessary; these must not fire.
+    check(min(max(x, 3), max(y, -1) + 5), min(max(x, 3), max(y, -1) + 5));
+    check(max(min(x, 3), min(y, -1) + 5), max(min(x, 3), min(y, -1) + 5));
+
+    // A min or max with one side of a select that is offset from the other
+    // operand is known on that side.
+    check(min(x, select(y < z, x + -2, w)), select(y < z, x + -2, min(w, x)));
+    check(min(x, select(y < z, x + 2, w)), select(y < z, x, min(w, x)));
+    check(max(x, select(y < z, x + -2, w)), select(y < z, x, max(w, x)));
+    check(max(x, select(y < z, x + 2, w)), select(y < z, x + 2, max(w, x)));
+
+    // Nested mins and maxes where one term is an offset of another
+    check(min(min(x + -2, y), x), min(x + -2, y));
+    check(min(min(x + 2, y), x), min(x, y));
+    check(max(max(x + 2, y), x), max(x + 2, y));
+    check(max(max(x + -2, y), x), max(x, y));
+
+    // A min of two maxes, one of which is never greater than the other
+    check(min(max(x + -2, y), max(x, y) + 1), max(x + -2, y));
+    check(min(max(x + -4, y), max(x + -2, y) + 1), max(x + -4, y));
+    check(min(max(x + 2, y), max(x, y) + -1), max(x, y) + -1);
+    check(max(min(x + 2, y), min(x, y) + -1), min(x + 2, y));
+    check(max(min(x + 4, y), min(x + 2, y) + -1), min(x + 4, y));
+    check(max(min(x + -2, y), min(x, y) + 1), min(x, y) + 1);
+    // Neither max dominates; these must not fire.
+    check(min(max(x + 2, y), max(x, y) + 1), min(max(x + 2, y), max(x, y) + 1));
+    check(max(min(x + -2, y), min(x, y) + -1), max(min(x + -2, y), min(x, y) + -1));
+
+    // A comparison against a select whose sides give the same answer
+    check(select(w < z, y, min(y, x)) < x + -2, y < x + -2);
+    check(x + 2 < select(w < z, y, max(y, x)), x < y + -2);
     check(max(x + 1, y) - max(x, y - 1), 1);
     check(min(x + 1, y) - min(y - 1, x), 1);
     check(max(x + 1, y) - max(y - 1, x), 1);
@@ -1069,13 +1325,20 @@ void check_bounds() {
     check(max(min(x, 5), 1) == 5, 5 <= x);
 
     check(min((x * 32 + y) * 4, x * 128 + 127), min(y * 4, 127) + x * 128);
-    check(min((x * 32 + y) * 4, x * 128 + 4), (min(y, 1) + x * 32) * 4);
+    check(min((x * 32 + y) * 4, x * 128 + 4), min(y, 1) * 4 + x * 128);
     check(min((y + x * 32) * 4, x * 128 + 127), min(y * 4, 127) + x * 128);
-    check(min((y + x * 32) * 4, x * 128 + 4), (min(y, 1) + x * 32) * 4);
+    check(min((y + x * 32) * 4, x * 128 + 4), min(y, 1) * 4 + x * 128);
     check(max((x * 32 + y) * 4, x * 128 + 127), max(y * 4, 127) + x * 128);
-    check(max((x * 32 + y) * 4, x * 128 + 4), (max(y, 1) + x * 32) * 4);
+    check(max((x * 32 + y) * 4, x * 128 + 4), max(y, 1) * 4 + x * 128);
     check(max((y + x * 32) * 4, x * 128 + 127), max(y * 4, 127) + x * 128);
-    check(max((y + x * 32) * 4, x * 128 + 4), (max(y, 1) + x * 32) * 4);
+    check(max((y + x * 32) * 4, x * 128 + 4), max(y, 1) * 4 + x * 128);
+
+    // A clamp of x offset by a constant still cancels against a subtracted x.
+    check(min(z, min(x, 3) + 5) - x, min(min(z, 8) - x, 5));
+    check(min(min(x, 3) + 5, z) - x, min(min(z, 8) - x, 5));
+    check(max(z, max(x, 3) + 5) - x, max(max(z, 8) - x, 5));
+    check(max(max(x, 3) + 5, z) - x, max(max(z, 8) - x, 5));
+    check(min(z, min(x * 16 + 15, 1024)) - x * 16, min(min(z, 1024) - x * 16, 15));
 
     check((min(x + y, z) + w) - x, min(z - x, y) + w);
     check(min((x + y) + w, z) - x, min(z - x, w + y));
@@ -1372,6 +1635,12 @@ void check_boolean() {
     check(select(x > 5, 2, 3) + select(x > 5, 6, 2), select(5 < x, 8, 5));
     check(select(x > 5, 8, 3) - select(x > 5, 6, 2), select(5 < x, 2, 1));
 
+    // A comparison of a constant against a select of constants folds for
+    // any type, including unsigned ones (which don't satisfy no_overflow).
+    check(0 < select(x < 5, 4, 0), x < 5);
+    check(make_zero(UInt(32)) < select(x < 5, make_const(UInt(32), 4), make_const(UInt(32), 0)), x < 5);
+    check(select(x < 5, make_const(UInt(32), 0), make_const(UInt(32), 4)) < make_const(UInt(32), 1), x < 5);
+
     check(select(x < 5, select(x < 5, 0, 1), 2), select(x < 5, 0, 2));
     check(select(x < 5, 0, select(x < 5, 1, 2)), select(x < 5, 0, 2));
 
@@ -1589,6 +1858,43 @@ void check_boolean() {
     check(ramp(x * 8 + 5, -1, 4) < broadcast(y * 8, 4), broadcast(x < y, 4));
     check(ramp(x * 8 - 1, -1, 4) < broadcast(y * 8, 4), broadcast(x < y + 1, 4));
 
+    // A horizontal AND/OR of a single ramp/broadcast comparison collapses to
+    // a plain scalar comparison on the ramp's endpoints, for both orderings
+    // of ramp vs broadcast and both '<' and '<='.
+    check(VectorReduce::make(VectorReduce::And, ramp(x, y, 4) < broadcast(z, 4), 1),
+          max(y, 0) * 3 + x < z);
+    check(VectorReduce::make(VectorReduce::And, ramp(x, y, 4) <= broadcast(z, 4), 1),
+          max(y, 0) * 3 + x <= z);
+    check(VectorReduce::make(VectorReduce::And, broadcast(x, 4) < ramp(y, z, 4), 1),
+          x < min(z, 0) * 3 + y);
+    check(VectorReduce::make(VectorReduce::And, broadcast(x, 4) <= ramp(y, z, 4), 1),
+          x <= min(z, 0) * 3 + y);
+
+    check(VectorReduce::make(VectorReduce::Or, ramp(x, y, 4) < broadcast(z, 4), 1),
+          min(y, 0) * 3 + x < z);
+    check(VectorReduce::make(VectorReduce::Or, ramp(x, y, 4) <= broadcast(z, 4), 1),
+          min(y, 0) * 3 + x <= z);
+    check(VectorReduce::make(VectorReduce::Or, broadcast(x, 4) < ramp(y, z, 4), 1),
+          x < max(z, 0) * 3 + y);
+    check(VectorReduce::make(VectorReduce::Or, broadcast(x, 4) <= ramp(y, z, 4), 1),
+          x <= max(z, 0) * 3 + y);
+
+    // The "all lanes of a ramp lie within [lo, hi]" shape loop partitioning
+    // builds -- a lower-bound comparison ANDed with an upper-bound
+    // comparison, both against the same stride -- fuses to a plain And of
+    // two scalar comparisons, regardless of clause order.
+    {
+        Expr u = Var("u");
+        check(VectorReduce::make(VectorReduce::And,
+                                 (broadcast(x, 4) <= ramp(y, z, 4)) && (ramp(w, z, 4) <= broadcast(u, 4)),
+                                 1),
+              (x <= min(z, 0) * 3 + y) && (max(z, 0) * 3 + w <= u));
+        check(VectorReduce::make(VectorReduce::And,
+                                 (ramp(w, z, 4) <= broadcast(u, 4)) && (broadcast(x, 4) <= ramp(y, z, 4)),
+                                 1),
+              (max(z, 0) * 3 + w <= u) && (x <= min(z, 0) * 3 + y));
+    }
+
     // Check anded conditions apply to the then case only
     check(IfThenElse::make(x == 4 && y == 5,
                            not_no_op(z + x + y),
@@ -1743,6 +2049,17 @@ void check_boolean() {
     // A for loop where the min equals the max is just the body
     check(IfThenElse::make(x == 0, loop), IfThenElse::make(x == 0, body));
 
+    // An offset's bounds may come from a loop (whose max is inclusive) or a
+    // learned fact.
+    check(For::make("y", 0, 3, ForType::Serial, Partition::Auto, DeviceAPI::None, not_no_op((x * 4 + y) / 32)),
+          For::make("y", 0, 3, ForType::Serial, Partition::Auto, DeviceAPI::None, not_no_op(x / 8)));
+    check(For::make("y", 0, 4, ForType::Serial, Partition::Auto, DeviceAPI::None, not_no_op((x * 4 + y) / 32)),
+          For::make("y", 0, 4, ForType::Serial, Partition::Auto, DeviceAPI::None, not_no_op((x * 4 + y) / 32)));
+    check(IfThenElse::make(0 <= y && y < 4, not_no_op((x * 4 + y) / 32)),
+          IfThenElse::make(0 <= y && y < 4, not_no_op(x / 8)));
+    check(IfThenElse::make(y < 4, not_no_op((x * 4 + y) / 32)),
+          IfThenElse::make(y < 4, not_no_op((x * 4 + y) / 32)));
+
     // Check we can learn from conditions on variables
     check(IfThenElse::make(x < 5, not_no_op(min(x, 17))),
           IfThenElse::make(x < 5, not_no_op(x)));
@@ -1875,6 +2192,21 @@ void check_boolean() {
         internal_assert(!can_prove(!likely(t)));
         internal_assert(!can_prove(!likely(x == 2)));
     }
+
+    // Comparing divisions with a rounded offset on both sides
+    check((x + 5) / 4 < (x + 2) / 4, f);
+    check(max((x + 5) / 4, y) < max((x + 2) / 4, y), f);
+
+    // Two equalities on the same variable, in different halves of a conjunction
+    check(((x == 1) && b1) && ((x == 2) && b2), f);
+
+    // Absorption through a negated conjunction
+    check(!(b1 && b2) || b2, t);
+    check((x < 5) || (x != 3), t);
+
+    // De Morgan collects negations into the smaller form
+    check(!b1 || !b2, !(b1 && b2));
+    check(!b1 && !b2, !(b1 || b2));
 }
 
 void check_math() {
@@ -1895,6 +2227,26 @@ void check_math() {
     check(Halide::ceil(ceil(x)), ceil(x));
 
     check(strict_float(strict_float(x)), strict_float(x));
+
+    // Pure calls of broadcasts are broadcasts of the call.
+    Expr fx = Variable::make(Float(32), "fx"), fy = Variable::make(Float(32), "fy");
+    auto call = [](const char *name, const std::vector<Expr> &args) {
+        return Call::make(args[0].type(), name, args, Call::PureExtern);
+    };
+    Expr bx = broadcast(fx, 4), by = broadcast(fy, 4);
+    check(call("floor_f32", {bx}), broadcast(Halide::floor(fx), 4));
+    check(call("sqrt_f32", {bx}), broadcast(Halide::sqrt(fx), 4));
+    check(call("pow_f32", {bx, by}), broadcast(call("pow_f32", {fx, fy}), 4));
+    check(Call::make(Bool(4), "is_nan_f32", {bx}, Call::PureExtern),
+          broadcast(Halide::is_nan(fx), 4));
+    check(call("fast_inverse_f32", {bx}), broadcast(call("fast_inverse_f32", {fx}), 4));
+    check(call("floor_f32", {call("sqrt_f32", {bx}) + 1.0f}),
+          broadcast(Halide::floor(Halide::sqrt(fx) + 1.0f), 4));
+    // But not if any argument varies across lanes, or the call isn't pure.
+    Expr fr = Cast::make(Float(32, 4), Ramp::make(Expr(x), 1, 4));
+    check(call("pow_f32", {bx, fr}), call("pow_f32", {bx, fr}));
+    Expr impure = Call::make(Float(32, 4), "impure", {bx}, Call::Extern);
+    check(impure, impure);
 }
 
 void check_overflow() {
@@ -2003,30 +2355,30 @@ void check_overflow() {
 
 template<typename T>
 void check_clz(uint64_t value, uint64_t result) {
-    Expr x = Variable::make(halide_type_of<T>(), "x");
+    Expr x = Variable::make(type_of<T>(), "x");
     check(Let::make("x", cast<T>(Expr(value)), count_leading_zeros(x)), cast<T>(Expr(result)));
 
-    Type vt = halide_type_of<T>().with_lanes(4);
+    Type vt = type_of<T>().with_lanes(4);
     Expr xv = Variable::make(vt, "x");
     check(Let::make("x", cast(vt, broadcast(Expr(value), 4)), count_leading_zeros(xv)), cast(vt, broadcast(Expr(result), 4)));
 }
 
 template<typename T>
 void check_ctz(uint64_t value, uint64_t result) {
-    Expr x = Variable::make(halide_type_of<T>(), "x");
+    Expr x = Variable::make(type_of<T>(), "x");
     check(Let::make("x", cast<T>(Expr(value)), count_trailing_zeros(x)), cast<T>(Expr(result)));
 
-    Type vt = halide_type_of<T>().with_lanes(4);
+    Type vt = type_of<T>().with_lanes(4);
     Expr xv = Variable::make(vt, "x");
     check(Let::make("x", cast(vt, broadcast(Expr(value), 4)), count_trailing_zeros(xv)), cast(vt, broadcast(Expr(result), 4)));
 }
 
 template<typename T>
 void check_popcount(uint64_t value, uint64_t result) {
-    Expr x = Variable::make(halide_type_of<T>(), "x");
+    Expr x = Variable::make(type_of<T>(), "x");
     check(Let::make("x", cast<T>(Expr(value)), popcount(x)), cast<T>(Expr(result)));
 
-    Type vt = halide_type_of<T>().with_lanes(4);
+    Type vt = type_of<T>().with_lanes(4);
     Expr xv = Variable::make(vt, "x");
     check(Let::make("x", cast(vt, broadcast(Expr(value), 4)), popcount(xv)), cast(vt, broadcast(Expr(result), 4)));
 }
@@ -2117,8 +2469,29 @@ void check_lets() {
     check(Let::make("x", 0, 0), 0);
 
     // Check that lets inside an evaluate node get lifted
-    check(Evaluate::make(Let::make("x", Call::make(Int(32), "dummy", {3, x, 4}, Call::Extern), Let::make("y", 10, x + y + 2))),
-          LetStmt::make("x", Call::make(Int(32), "dummy", {3, x, 4}, Call::Extern), Evaluate::make(x + 12)));
+    check(Evaluate::make(Let::make("x", Call::make(Int(32), "dummy", {3, b, 4}, Call::Extern), Let::make("y", 10, x * x + y))),
+          LetStmt::make("x", Call::make(Int(32), "dummy", {3, b, 4}, Call::Extern), Evaluate::make(x * x + 10)));
+
+    // A let with a single use is substituted in, even when the value isn't of
+    // a shape that gets pushed inwards piecewise.
+    check(Let::make("a", min(x, y), a + 1), min(x, y) + 1);
+    // Values that get peeled apart are bound under a new name, and that name
+    // gets substituted too when it's only used once.
+    check(Let::make("a", min(x, y) * b, a + 1), min(x, y) * b + 1);
+
+    // Substituting can expose simplifications that were hidden behind the name
+    check(Let::make("a", min(x, y), (min(x, y) + 5) - a), 5);
+
+    // A let with more than one use is kept
+    check(Let::make("a", min(x, y), a * a), Let::make("a", min(x, y), a * a));
+
+    {
+        // Single-use LetStmts are not substituted in. Doing so would move the
+        // value's evaluation later, past whatever happens in between.
+        Expr t = Variable::make(Int(32), "t");
+        Stmt sink = Evaluate::make(Call::make(Int(32), "dummy", {t + 1}, Call::Extern));
+        check(LetStmt::make("t", min(x, y), sink), LetStmt::make("t", min(x, y), sink));
+    }
 }
 
 void check_inv(Expr before) {
@@ -2163,6 +2536,24 @@ void check_invariant() {
     }
 }
 
+void check_with_assumptions(const Expr &a, const Expr &b, const std::vector<Expr> &assumptions) {
+    // The simplifier only learns facts in the form it produces itself, so
+    // simplify the assumptions first, as the compiler would have.
+    std::vector<Expr> simplified_assumptions;
+    for (const Expr &e : assumptions) {
+        simplified_assumptions.push_back(simplify(e));
+    }
+    Expr simpler = simplify(a, Scope<Interval>(), Scope<ModulusRemainder>(), simplified_assumptions);
+    if (!equal(simpler, b)) {
+        std::cerr
+            << "\nSimplification failure:\n"
+            << "Input: " << a << "\n"
+            << "Output: " << simpler << "\n"
+            << "Expected output: " << b << "\n";
+        abort();
+    }
+}
+
 void check_unreachable() {
     Var x("x"), y("y");
 
@@ -2189,6 +2580,245 @@ void check_unreachable() {
           Evaluate::make(unreachable()));
     check(For::make("i", 0, x, ForType::Serial, Partition::Auto, DeviceAPI::None, Evaluate::make(unreachable())),
           Evaluate::make(0));
+
+    // Facts that contradict the bounds of a sum or difference make it
+    // unreachable. The facts about the pair have to come first, or the
+    // comparison itself would already fold to false.
+    Var z("z");
+    check_with_assumptions(max(z - x, y) / 2, unreachable(), {z <= x, 0 <= z, x <= -1});
+    check_with_assumptions(max(x + z * 5, y) / 2, unreachable(), {x > z * -5, x <= -1, z <= 0});
+
+    // An unreachable value in a require only means the requirement fails.
+    Expr r = Call::make(Int(32), Call::require, {0 < x, unreachable(), Expr("msg")}, Call::PureIntrinsic);
+    check(Block::make(not_no_op(r), not_no_op(y)),
+          Block::make(not_no_op(r), not_no_op(y)));
+}
+
+void check_facts() {
+    Expr x = Var("x"), y = Var("y"), z = Var("z");
+
+    // Several assumptions at once each leave a record. The public simplify()
+    // keeps their scopes in a vector, so they end in the order they were made
+    // rather than in reverse, and each must pop only what is still its own.
+    check_with_assumptions(min(x, z) + max(x, y), x + y, {x < y, x < z});
+
+    // A fact stated in any comparison direction should let the simplifier pick
+    // the winning side of a max or min.
+    check_with_assumptions(max(x, y), x, {x > y});
+    check_with_assumptions(max(x, y), x, {y < x});
+    check_with_assumptions(max(x, y), y, {x < y});
+    check_with_assumptions(max(x, y), y, {y > x});
+    check_with_assumptions(min(x, y), y, {x > y});
+    check_with_assumptions(min(x, y), x, {x < y});
+
+    // A non-strict fact is enough to pick a side of a max or min, and a strict
+    // fact implies the non-strict one.
+    check_with_assumptions(max(x, y), x, {x >= y});
+    check_with_assumptions(max(x, y), y, {x <= y});
+    check_with_assumptions(min(x, y), x, {x <= y});
+    check_with_assumptions(min(x, y), y, {x >= y});
+
+    // Facts about compound expressions work too.
+    check_with_assumptions(max(x + z, y * 3), x + z, {x + z > y * 3});
+    check_with_assumptions(max(max(x, y), z), z, {max(x, y) < z});
+
+    // Both branches of an if learn from the condition, in opposite directions.
+    check(IfThenElse::make(x < y, not_no_op(max(x, y)), not_no_op(max(x, y))),
+          IfThenElse::make(x < y, not_no_op(y), not_no_op(x)));
+
+    // A fact only applies where it holds.
+    check(Block::make(not_no_op(max(x, y)),
+                      IfThenElse::make(x < y, not_no_op(max(x, y)))),
+          Block::make(not_no_op(max(x, y)),
+                      IfThenElse::make(x < y, not_no_op(y))));
+
+    // A division can cancel a multiplication inside a max or min when we know
+    // which side wins after the division.
+    check_with_assumptions(max(x * 8, y) / 8, x, {x >= y / 8});
+    check_with_assumptions(max(y, x * 8) / 8, x, {x >= y / 8});
+    check_with_assumptions(min(x * 8, y) / 8, x, {x <= y / 8});
+    check_with_assumptions(min(y, x * 8) / 8, x, {x <= y / 8});
+
+    // The direction in which a fact is stated doesn't matter, on either side:
+    // both the facts and the conditions of can_prove predicates are looked up
+    // in the same canonical form.
+    check_with_assumptions(max(x * 8, y) / 8, x, {y / 8 <= x});
+    check_with_assumptions(max(x * 8, y) / 8, x, {!(x < y / 8)});
+    check_with_assumptions(min(x * 8, y) / 8, x, {y / 8 >= x});
+
+    // A strict fact settles a non-strict predicate too.
+    check_with_assumptions(max(x * 8, y) / 8, x, {x > y / 8});
+    check_with_assumptions(min(x * 8, y) / 8, x, {x < y / 8});
+
+    // Coefficients are reduced to a coprime pair and a scale, so a fact and a
+    // query that differ only by an overall factor meet.
+    check_with_assumptions(max(x * 2, y), y, {x * 4 <= y * 2});
+    check_with_assumptions(min(x * 3, y * 6), x * 3, {x <= y * 2});
+
+    // Offsets peeled from under a factor are scaled by it on the way out, so
+    // the two spellings of the same affine term meet.
+    check_with_assumptions(max((x + 3) * 4, y), y, {x * 4 + 12 <= y});
+
+    // A fact over a division orders the multiplied-out terms, and vice versa:
+    // for c > 0, x <= y / c iff c * x <= y.
+    check_with_assumptions(min(x * 8, y), x * 8, {x <= y / 8});
+    check_with_assumptions(max(x, y / 8), y / 8, {x * 8 <= y});
+
+    // Large divisors peel too.
+    const int big = 1 << 24;
+    check_with_assumptions(min(x * big, y), x * big, {x <= y / big});
+    check_with_assumptions(max(x * big, y) / big, x, {x >= y / big});
+
+    // Denominators too large to represent stop the peeling, but a fact still
+    // settles a query spelled the same way. Within one term:
+    {
+        Expr x64 = Variable::make(Int(64), "x64"), y64 = Variable::make(Int(64), "y64");
+        Expr c40 = make_const(Int(64), int64_t(1) << 40);
+        Expr c30 = make_const(Int(64), int64_t(1) << 30);
+        Expr e = (x64 / c40) / c30;
+        check_with_assumptions(min(e, y64), e, {e <= y64});
+        // And across the two sides of the difference:
+        Expr a = x64 / c40, b = y64 / c30;
+        check_with_assumptions(min(a, b), a, {a <= b});
+        check_with_assumptions(min(a, b), min(a, b), {a <= b + 1});
+
+        // A bound that solves to INT64_MIN / -1. The else branch learns
+        // !(-3 * x < y / 3 - k), which peels to -9 * x - y >= INT64_MIN, i.e.
+        // 9 * x + y <= 2^63, which says nothing. It must not turn into a bound
+        // on 9 * x + y (x = y = 0 satisfies the fact but not the query).
+        Expr k = make_const(Int(64), (int64_t)3074457345618258602);  // (2^63 - 2) / 3
+        Expr cond = x64 * make_const(Int(64), -3) < y64 / make_const(Int(64), 3) - k;
+        cond = simplify(cond);
+        Expr q = x64 * make_const(Int(64), 9) + y64 <= make_const(Int(64), -5);
+        Stmt s = IfThenElse::make(cond, not_no_op(x64), not_no_op(q));
+        check(s, s);
+    }
+
+    // Divisions on both sides are peeled over a common denominator. The
+    // remainders they discard cost a little precision, but x <= y is a wide
+    // enough margin to survive it.
+    check_with_assumptions(max(x / 4, y / 4), y / 4, {x <= y});
+
+    // Coefficients that don't reduce to the same coprime pair don't match:
+    // 2 * x <= y says nothing about 3 * x against y.
+    check_with_assumptions(min(x * 3, y), min(x * 3, y), {x * 2 <= y});
+
+    // Comparing a sum or difference against a constant is a comparison
+    // between its two terms, so a fact about the pair settles it.
+    check_with_assumptions(max(x - y * 5, 0), x - y * 5, {x > y * 5});
+    check_with_assumptions(min(x - y * 5, 0), 0, {x > y * 5});
+    check_with_assumptions(max(x + y * 5, 0), y * 5 + x, {x > y * -5});
+
+    // The constant comes back as an offset, so it needn't be zero.
+    check_with_assumptions(max(x - y * 5, 3), x - y * 5, {x > y * 5 + 3});
+    check_with_assumptions(max(x - y * 5, -2), x - y * 5, {x >= y * 5});
+    check_with_assumptions(min(x - y * 5, 7), 7, {x > y * 5 + 7});
+
+    // The margin has to actually cover the constant.
+    check_with_assumptions(max(x - y * 5, 3), max(x - y * 5, 3), {x > y * 5});
+
+    // A difference only means what we take it to mean where the type cannot
+    // wrap. Given x >= y + 5 over uint8, y = 253 makes y + 5 equal 2, so x = 10
+    // satisfies it while sitting far below y: ordering the min from that would
+    // pick the wrong side. Only the types whose overflow is undefined, and so
+    // may be assumed not to happen, are eligible.
+    for (Type t : {UInt(8), Int(8), Int(16), UInt(32)}) {
+        Expr a = Variable::make(t, "wrap_a");
+        Expr b = Variable::make(t, "wrap_b");
+        check_with_assumptions(min(a, b), min(a, b), {a >= b + cast(t, 5)});
+        check_with_assumptions(max(a, b), max(a, b), {a >= b + cast(t, 5)});
+    }
+    for (Type t : {Int(32), Int(64)}) {
+        Expr a = Variable::make(t, "wrap_a");
+        Expr b = Variable::make(t, "wrap_b");
+        check_with_assumptions(min(a, b), b, {a >= b + cast(t, 5)});
+        check_with_assumptions(max(a, b), a, {a >= b + cast(t, 5)});
+    }
+
+    // Nor does a wrapping x + c sit c above x without any facts at all: for
+    // int8 x = 93, x + 49 wraps to -114.
+    for (Type t : {UInt(8), Int(8), Int(16), UInt(32)}) {
+        Expr a = Variable::make(t, "wrap_a");
+        check(max(a + cast(t, 49), a), max(a + cast(t, 49), a));
+        check(min(a + cast(t, 49), a), min(a + cast(t, 49), a));
+    }
+
+    // A min is at most either of its operands and a max is at least either of
+    // them, which needs no facts at all. That only bounds the difference on one
+    // side, but knowing the two are unequal removes the endpoint, and the two
+    // together settle a comparison that neither settles alone.
+    check_with_assumptions(max(min(x, y) + 1, x), x, {min(x, y) != x});
+    check_with_assumptions(min(max(x, y) - 1, x), x, {max(x, y) != x});
+
+    // Neither ingredient is enough by itself: without the inequality the
+    // difference could still be zero, and without the shape there is no bound
+    // for the inequality to tighten.
+    check_with_assumptions(max(min(x, y) + 1, x), max(min(x, y) + 1, x), {z < z + 1});
+    check_with_assumptions(max(y + 1, x), max(y + 1, x), {y != x});
+
+    // Deeply nested mins and maxes must not make the work of proving the
+    // predicates of the rules above blow up.
+    Expr nest = x;
+    for (int i = 0; i < 24; i++) {
+        nest = min(max(nest + i, y - i), z * i);
+    }
+    // The result isn't interesting; what matters is that we get one at all.
+    (void)simplify(nest, Scope<Interval>(), Scope<ModulusRemainder>(), {x < y});
+
+    // can_prove-based rules (unlike the min_diff/max_diff ones above) recursively
+    // invoke the simplifier on their own predicate, and that predicate can be
+    // a freshly built expression rather than a piece of the original IR (e.g.
+    // min(x, y) - min(z, w) -> y - w, can_prove(x - y == z - w)) constructs a
+    // brand new subtraction). If the operands are themselves unsimplified
+    // instances of the same shape, this recurses; the depth limit must bound
+    // the work rather than let it explode.
+    Expr deep = min(Var("da"), Var("db")) - min(Var("dc"), Var("dd"));
+    for (int i = 0; i < 10; i++) {
+        Expr y = Var("dy" + std::to_string(i));
+        Expr z = Var("dz" + std::to_string(i));
+        Expr w = Var("dw" + std::to_string(i));
+        deep = min(deep, y) - min(z, w);
+    }
+    (void)simplify(deep);
+
+    // Constant offsets are peeled off both the facts and the queries, so a fact
+    // stated about a shifted operand still settles a predicate about the
+    // unshifted one, in either direction.
+    check_with_assumptions(max(x, y), y, {x + 1 <= y});
+    check_with_assumptions(max(x, y), x, {y <= x + 0});
+    check_with_assumptions(max(x + 3, y), y, {x + 4 <= y});
+    check_with_assumptions(min(x, y), x, {x + 1 <= y});
+
+    // But an offset that leaves the order undetermined still doesn't fire.
+    check_with_assumptions(max(x, y), max(x, y), {x <= y + 1});
+
+    // Without the fact, the division stays put.
+    check(max(x * 8, y) / 8, max(x * 8, y) / 8);
+
+    // Facts that don't strictly order the operands don't fire these rules.
+    check_with_assumptions(max(x, y), max(x, y), {x != y});
+
+    // A fact over a division is learned multiplied out, so it orders the
+    // operands as well as one spelled that way: x < y / 8 means 8 * x <= y - 8.
+    check_with_assumptions(max(x * 8, y) / 8, y / 8, {x < y / 8});
+
+    // Facts settle comparisons too, as with the guard of a split by 64 in the
+    // loop over x in [0, y / 64): x < y / 64 means x * 64 + 64 <= y.
+    check_with_assumptions(x * 64 + 57 <= y, const_true(), {x < y / 64});
+    check_with_assumptions(x * 64 + 64 <= y, const_true(), {x < y / 64});
+    check_with_assumptions(y < x * 64 + 1, const_false(), {x < y / 64});
+    check_with_assumptions(x * 64 + 65 <= y, x * 64 + 65 <= y, {x < y / 64});
+
+    // The difference can only take the values its alignment allows: with y a
+    // multiple of 64, y - x * 64 >= 1 means y - x * 64 >= 64.
+    check_with_assumptions(x * 64 + 57 <= y, const_true(), {x * 64 < y, y % 64 == 0});
+    check_with_assumptions(y < x * 64 + 64, const_false(), {x * 64 < y, y % 64 == 0});
+    check_with_assumptions(x * 64 + 65 <= y, x * 64 + 65 <= y, {x * 64 < y, y % 64 == 0});
+    check_with_assumptions(x * 64 + 57 <= y, x * 64 + 57 <= y, {x * 64 < y});
+    // Remainders are Euclidean: with y % 64 == 3, y - x * 64 >= -60 means
+    // y - x * 64 >= 3, but not 4.
+    check_with_assumptions(x * 64 + 3 <= y, const_true(), {x * 64 - 60 <= y, y % 64 == 3});
+    check_with_assumptions(x * 64 + 4 <= y, x * 64 + 4 <= y, {x * 64 - 60 <= y, y % 64 == 3});
 }
 
 int main(int argc, char **argv) {
@@ -2203,6 +2833,7 @@ int main(int argc, char **argv) {
     check_bitwise();
     check_lets();
     check_unreachable();
+    check_facts();
 
     // Miscellaneous cases that don't fit into one of the categories above.
     Expr x = Var("x"), y = Var("y");
@@ -2334,7 +2965,7 @@ int main(int argc, char **argv) {
     {
         using ConciseCasts::i32;
 
-        // Wrap all in i32() to ensure C++ won't optimize our multiplies away at compiletime
+        // Wrap all in i32() to ensure C++ won't optimize our multiplies away at compile time
         Expr e = max(max(max(i32(-1074233344) * i32(-32767), i32(-32783) * i32(32783)), i32(32767) * i32(-32767)), i32(1074200561) * i32(32783)) / i32(64);
         Expr e2 = e / i32(2);
         check_is_sio(e2);

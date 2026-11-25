@@ -150,7 +150,7 @@ namespace TileIR {
 
 static const uint8_t kMagic[] = {0x7F, 'T', 'i', 'l', 'e', 'I', 'R', 0x00};
 static const uint8_t kVersionMajor = 13;
-static const uint8_t kVersionMinor = 1;
+static const uint8_t kVersionMinor = 4;
 static const uint16_t kVersionTag = 0;
 
 // Alignment padding byte
@@ -280,9 +280,11 @@ enum Opcode : uint8_t {
     OpSubIOp = 0x68,
     OpTanOp = 0x69,
     OpTanHOp = 0x6A,
+    OpAtan2Op = 0x6E,
     OpTruncIOp = 0x6B,
     OpXOrIOp = 0x6C,
     OpYieldOp = 0x6D,
+    OpAllocaOp = 0x71,
 };
 
 // --- Attribute enums (from cuda-tile AttrDefs.td) ---
@@ -363,6 +365,7 @@ enum AttributeTag : uint8_t {
     AttrString = 5,
     AttrArray = 6,
     AttrDenseElements = 7,
+    AttrDivBy = 8,
     AttrDictionary = 10,
     AttrOptimizationHints = 11,
 };

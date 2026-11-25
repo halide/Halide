@@ -393,6 +393,98 @@ int main(int argc, char **argv) {
         }
     }
 
+    {
+        // Sliding a producer along the outer loop of a pair of outputs fused
+        // together with compute_with. Previously triggered an internal compiler
+        // error referencing a missing .loop_min symbol on the fused loop.
+        count = 0;
+        Func f, g1, g2;
+        f(x, y) = call_counter(x, y);
+        g1(x, y) = f(x, y - 1) + f(x, y + 1);
+        g2(x, y) = f(x, y - 1) - f(x, y + 1);
+
+        f.store_root().compute_at(g1, y);
+        g2.compute_with(g1, x);
+
+        Pipeline({g1, g2}).realize({10, 10});
+
+        // f spans y in [-1, 10], so 12 rows of 10 = 120 calls when slid.
+        if (count != 120) {
+            printf("f was called %d times instead of %d times\n", count, 120);
+            return 1;
+        }
+    }
+
+    {
+        // Sliding a cascade of filters. Halide needs bounds propagation
+        // to prove that the innermost filters have monotonic bounds.
+        count = 0;
+        Func f1, f2, f3, f4, g;
+        f1(x) = call_counter(x, 0);
+        f2(x) = f1(0) + f1(x);
+        f3(x) = f2(0) + f2(x);
+        f4(x) = f3(0) + f3(x);
+        g(x) = f4(0) + f4(x);
+        f1.store_root().compute_at(g, x);
+        f2.store_root().compute_at(g, x);
+        f3.store_root().compute_at(g, x);
+        f4.store_root().compute_at(g, x);
+        g.bound(x, 0, 10);
+
+        g.realize({10});
+        // f1 spans x in [0, 9], so 10 calls when slid.
+        if (count != 10) {
+            printf("f1 was called %d times instead of %d times\n", count, 10);
+            return 1;
+        }
+    }
+
+    {
+        // h slides over both loops of out. The guard on f's unrolled y loop
+        // then compares two expressions that both increase with h's y loop
+        // variable, so simplify_correlated_differences rewrites it.
+        const int size = 15;
+        Func f, g, h, out;
+        f(x, y) = x + y * 32;
+        g(x, y) = f(x, x);
+        h(x, y) = g(2 * y - 1, 2 * x) + f(2 * x + 2, 2 * x);
+        out(x, y) = h(x / 2 + 2, y / 2);
+
+        f.store_at(out, y).compute_at(h, y).unroll(y, 2, TailStrategy::GuardWithIf);
+        h.store_root().compute_at(out, x);
+
+        Buffer<int> im = out.realize({size, size});
+        for (int y = 0; y < size; y++) {
+            for (int x = 0; x < size; x++) {
+                int hx = x / 2 + 2, hy = y / 2;
+                int correct = (2 * hy - 1) * 33 + (2 * hx + 2) + 2 * hx * 32;
+                if (im(x, y) != correct) {
+                    printf("out(%d, %d) = %d instead of %d\n", x, y, im(x, y), correct);
+                    return 1;
+                }
+            }
+        }
+    }
+
+    {
+        // Sliding over a division by a param of known sign.
+        count = 0;
+        Param<int> k;
+        Func f, g;
+        f(x) = call_counter(x, 0);
+        Expr i = x / max(k, 1);
+        g(x) = f(i) + f(i + 1);
+        f.store_root().compute_at(g, x);
+
+        k.set(3);
+        g.realize({100});
+        // f spans x in [0, 34], so 35 calls when slid.
+        if (count != 35) {
+            printf("f was called %d times instead of %d times\n", count, 35);
+            return 1;
+        }
+    }
+
     printf("Success!\n");
     return 0;
 }

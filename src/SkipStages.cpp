@@ -125,7 +125,7 @@ class SkipStagesAnalysis : public IRVisitor {
             }
             // Is this expression interesting? I.e. might it show up in a .used
             // or .loaded? Either the body Expr was interesting in its own right
-            // (refered to something used in a conditional somewhere), or the
+            // (referred to something used in a conditional somewhere), or the
             // value was interesting, and presumably the value is used in the
             // body.
             found_var_used_in_condition = found_var_used_in_condition || old;
@@ -397,6 +397,21 @@ protected:
         }
     }
 
+    // select on bools that collapses select(c, X, X) -> X and the
+    // constant-cond cases.
+    Expr make_select(const Expr &c, const Expr &t, const Expr &f) {
+        if (is_const_one(c)) {
+            return t;
+        }
+        if (is_const_zero(c)) {
+            return f;
+        }
+        if (t.same_as(f)) {
+            return t;
+        }
+        return select(c, t, f);
+    }
+
     void merge_func_info(std::map<size_t, FuncInfo> *old,
                          const std::map<size_t, FuncInfo> &new_info,
                          const Expr &used = Expr{},
@@ -436,7 +451,9 @@ protected:
     Expr relax_over_var(const Expr &e, const std::string &var) {
         Scope<Interval> domain;
         domain.push(var, Interval::everything());
-        Interval in = bounds_of_expr_in_scope(e, domain);
+        // Merging used/loaded predicates can form shared DAGs. Bounds analysis
+        // visits trees, so introduce let bindings before eliminating the variable.
+        Interval in = bounds_of_expr_in_scope(common_subexpression_elimination(e), domain);
         if (!in.has_upper_bound()) {
             return const_true();
         } else {
@@ -468,10 +485,46 @@ protected:
         std::map<size_t, FuncInfo> old;
         old.swap(func_info);
         mutate(op->true_value);
-        merge_func_info(&old, func_info, op->condition);
-        func_info.clear();
+        std::map<size_t, FuncInfo> true_info;
+        true_info.swap(func_info);
         mutate(op->false_value);
-        merge_func_info(&old, func_info, !op->condition);
+        // func_info now holds the false-branch info.
+
+        auto merge_into_old = [&](size_t id, const Expr &u, const Expr &l) {
+            auto [q, inserted] = old.try_emplace(id, FuncInfo{u, l});
+            if (!inserted) {
+                q->second.used = make_or(q->second.used, u);
+                q->second.loaded = make_or(q->second.loaded, l);
+            }
+        };
+
+        for (auto &p : func_info) {
+            size_t id = p.first;
+            auto it_t = true_info.find(id);
+            Expr u, l;
+            // Select evaluates both sides but only uses one, so `loaded` is
+            // the unconditional OR of the two branches while `used` is gated
+            // by the condition.
+            if (it_t != true_info.end()) {
+                u = make_select(op->condition, it_t->second.used, p.second.used);
+                l = make_or(it_t->second.loaded, p.second.loaded);
+                true_info.erase(it_t);
+            } else {
+                u = make_and(p.second.used, !op->condition);
+                l = p.second.loaded;
+            }
+            merge_into_old(id, u, l);
+        }
+        // The ids left in true_info are the ones that were only touched
+        // on the true branch (the ones present in both branches were
+        // combined and erased in the loop above).
+        for (auto &p : true_info) {
+            size_t id = p.first;
+            Expr u = make_and(p.second.used, op->condition);
+            Expr l = p.second.loaded;
+            merge_into_old(id, u, l);
+        }
+        func_info.clear();
         old.swap(func_info);
         mutate(op->condition);  // Check for any calls in the condition
 
@@ -658,11 +711,7 @@ protected:
             body = IfThenElse::make(used, body);
             inner_unbound_use_of_used_or_loaded_vars = true;
 
-            if (body.same_as(op->body)) {
-                return op;
-            } else {
-                return ProducerConsumer::make(op->name, op->is_producer, std::move(body));
-            }
+            return op->with(body);
         } else {
             ScopedBinding<> bind_if(!unconditionally_used &&
                                         in_realize.contains(op->name),
@@ -703,13 +752,7 @@ protected:
 
         // We don't need to visit the bounds, because there can't be call nodes
         // in them.
-        if (body.same_as(op->body) &&
-            condition.same_as(op->condition)) {
-            return op;
-        } else {
-            return Realize::make(op->name, op->types, op->memory_type,
-                                 op->bounds, std::move(condition), std::move(body));
-        }
+        return op->with(op->bounds, condition, body);
     }
 
     bool in_vector_loop = false;
@@ -766,12 +809,7 @@ protected:
         merge_func_info(&old, func_info);
         old.swap(func_info);
 
-        if (body.same_as(op->body)) {
-            return op;
-        } else {
-            return For::make(op->name, op->min, op->max,
-                             op->for_type, op->partition_policy, op->device_api, std::move(body));
-        }
+        return op->with(op->min, op->max, body);
     }
 };
 
@@ -835,7 +873,7 @@ Stmt skip_stages(const Stmt &stmt,
         }
 
         SkipStages skipper(analysis, name_for_id);
-        stmt = skipper.mutate(stmt);
+        stmt = skipper(stmt);
         stmt = skipper.emit_outermost_defs(stmt);
         return stmt;
     };

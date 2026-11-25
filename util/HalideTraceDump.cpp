@@ -48,7 +48,7 @@ struct FuncInfo {
 
     FuncInfo() = default;
     FuncInfo(Packet *p) {
-        int real_dims = p->dimensions / p->type.lanes;
+        int real_dims = p->dimensions / p->lanes;
         if (real_dims > 16) {
             fprintf(stderr, "Error: found trace packet with dimensionality > 16. Aborting.\n");
             exit(1);
@@ -58,16 +58,14 @@ struct FuncInfo {
             max_coords[i] = INT32_MIN;
         }
         dimensions = real_dims;
-        type = p->type;
-        type.lanes = 1;
+        type = p->type();
     }
 
     void add_preprocess(Packet *p) {
-        int real_dims = p->dimensions / p->type.lanes;
-        int lanes = p->type.lanes;
+        int real_dims = p->dimensions / p->lanes;
+        int lanes = p->lanes;
 
-        halide_type_t scalar_type = p->type;
-        scalar_type.lanes = 1;
+        halide_type_t scalar_type = p->type();
 
         if (scalar_type != type) {
             fprintf(stderr, "Error: packet type doesn't match previous packets of same Func. Aborting.\n");
@@ -91,7 +89,16 @@ struct FuncInfo {
         std::vector<int> extents;
         extents.reserve(dimensions);
         for (int i = 0; i < dimensions; i++) {
-            extents.push_back(max_coords[i] - min_coords[i] + 1);
+            // min_coords/max_coords come from the trace stream, so the span can
+            // exceed what fits in an int. Compute it in 64 bits and reject
+            // anything that overflows rather than storing into an undersized
+            // buffer.
+            const int64_t extent = (int64_t)max_coords[i] - (int64_t)min_coords[i] + 1;
+            if (extent < 1 || extent > INT32_MAX) {
+                fprintf(stderr, "Func bounding box is too large to store. Aborting.\n");
+                exit(1);
+            }
+            extents.push_back((int)extent);
         }
         values = Buffer<>(type, extents);
         if (values.data() == nullptr) {
@@ -101,8 +108,7 @@ struct FuncInfo {
     }
 
     void add(Packet *p) {
-        halide_type_t scalar_type = p->type;
-        scalar_type.lanes = 1;
+        halide_type_t scalar_type = p->type();
         if (scalar_type == halide_type_of<float>()) {
             add_typed<float>(p);
         } else if (scalar_type == halide_type_of<double>()) {
@@ -134,7 +140,7 @@ struct FuncInfo {
     template<typename T>
     void add_typed(Packet *p) {
         Buffer<T> &buf = values.as<T>();
-        int lanes = p->type.lanes;
+        int lanes = p->lanes;
 
         if (!allocated()) {
             fprintf(stderr, "Packet storage not allocated. Aborting.\n");

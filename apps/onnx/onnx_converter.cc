@@ -1,8 +1,10 @@
 #include "onnx_converter.h"
 #include <climits>
-#include <exception>
-#include <math.h>
+#include <numeric>
 #include <unordered_set>
+
+#define _USE_MATH_DEFINES
+#include <math.h>
 
 static Halide::Expr div_up(Halide::Expr num, int denom) {
     return Halide::Internal::simplify((num + denom - 1) / denom);
@@ -53,11 +55,11 @@ Halide::Expr inline_func_call(Halide::Expr e) {
     FuncCallInliner inliner;
 
     Halide::Expr r_old = Halide::Internal::simplify(e);
-    Halide::Expr r = inliner.mutate(r_old);
+    Halide::Expr r = inliner(r_old);
 
     while (!r.same_as(r_old)) {
         r_old = Halide::Internal::simplify(r);
-        r = inliner.mutate(r_old);
+        r = inliner(r_old);
     }
 
     return r;
@@ -196,6 +198,13 @@ Halide::Func encode_buffer_as_func(
 }
 
 #define BUILD_CONSTANT_EXPR(DataType, FieldName, NodeName)                 \
+    if (value.FieldName##_data_size() > 0 ?                                \
+            value.FieldName##_data_size() < num_elements :                 \
+            (int64_t)(value.raw_data().size() / sizeof(DataType)) <        \
+                num_elements) {                                            \
+        throw std::invalid_argument(                                       \
+            "Not enough data for constant tensor " + NodeName);            \
+    }                                                                      \
     Halide::Buffer<DataType> val(reversed_dims);                           \
     int constant_loc = 0;                                                  \
     val.for_each_value([&, constant_loc](DataType &v) mutable {            \
@@ -219,7 +228,14 @@ Tensor build_from_constant(
 
     // The onnx layout is the reverse of the halide layout.
     std::vector<int> dims;
+    int64_t num_elements = 1;
     for (int64_t dim : value.dims()) {
+        if (dim < 0 || dim > INT_MAX ||
+            (dim > 0 && num_elements > INT64_MAX / dim)) {
+            throw std::invalid_argument(
+                "Invalid dimension for constant tensor " + name);
+        }
+        num_elements *= dim;
         result.shape.push_back(static_cast<int>(dim));
         dims.push_back(dim);
     }
@@ -1848,7 +1864,7 @@ Node convert_concat_node(
     }
 
     Halide::Var concat_axis = tgt_indices[axis];
-    std::vector<Halide::Func> concat_funcs;
+    Halide::FuncVec concat_funcs;
     concat_funcs.resize(inputs.size());
     concat_funcs[0](tgt_indices) = inputs[0].rep(tgt_indices);
     Halide::Expr concat_offset = 0;
@@ -1891,7 +1907,10 @@ Node convert_split_node(
             for (int split_size : attr.ints()) {
                 user_splits.push_back(split_size);
             }
-            assert(num_outputs == user_splits.size());
+            if (num_outputs != (int)user_splits.size()) {
+                throw std::invalid_argument(
+                    "Unexpected number of splits for node " + node.name());
+            }
         }
         if (attr.name() == "axis") {
             axis = attr.i();
@@ -1917,7 +1936,7 @@ Node convert_split_node(
     if (user_splits.size() == 0) {
         if (axis_dim_size && (*axis_dim_size % num_outputs != 0)) {
             throw std::invalid_argument(
-                "Can't equaly split outputs for node " + node.name());
+                "Can't equally split outputs for node " + node.name());
         }
         Halide::Expr size = Halide::Internal::simplify(axis_dim / num_outputs);
         for (int i = 0; i < num_outputs; ++i) {
@@ -2281,7 +2300,7 @@ Node convert_transpose_node(
         if (attr.name() == "perm") {
             permutation.clear();
             for (int index : attr.ints()) {
-                if (index >= rank) {
+                if (index < 0 || index >= rank) {
                     throw std::invalid_argument(
                         "invalid perm attribute for node " + node.name());
                 }
@@ -2836,7 +2855,7 @@ Node convert_random_node(
 
     if (!shape.size()) {
         throw std::invalid_argument(
-            "Attribute shape is rquired for node " + node.name());
+            "Attribute shape is required for node " + node.name());
     }
 
     std::vector<Halide::Var> out_vars(shape.size());
@@ -2851,7 +2870,7 @@ Node convert_random_node(
         result.outputs[0].type != onnx::TensorProto_DataType_DOUBLE &&
         result.outputs[0].type != onnx::TensorProto_DataType_FLOAT16) {
         throw std::invalid_argument(
-            "Unsuported dtype attribute for node " + node.name());
+            "Unsupported dtype attribute for node " + node.name());
     }
 
     // Box-Muller Transformation sampler.
@@ -3207,6 +3226,10 @@ Node convert_one_hot_node(
                 axis = rank;
             }
         }
+    }
+    if (axis > rank) {
+        throw std::invalid_argument(
+            "Invalid axis for OneHot node " + node.name());
     }
 
     const Tensor &indices = inputs[0];
@@ -3593,7 +3616,7 @@ Node convert_gru_node(
         Hs.push_back(Hu);
     }
 
-    // Y: A tensor concating all the intermediate output values of the hidden.
+    // Y: A tensor concatenating all the intermediate output values of the hidden.
     // It has shape `[seq_length, num_directions, batch_size, hidden_size]`.
     if (node.output_size() >= 1 && !node.output(0).empty()) {
         // Hconcat: concat + unsqueeze

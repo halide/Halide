@@ -154,11 +154,7 @@ private:
         value = mutate(value);
         Expr index = mutate(op->index);
 
-        if (predicate.same_as(op->predicate) && value.same_as(op->value) && index.same_as(op->index)) {
-            return op;
-        } else {
-            return Store::make(op->name, value, index, op->param, predicate, op->alignment);
-        }
+        return op->with(value, index, predicate, op->alignment);
     }
 
     Expr visit(const Load *op) override {
@@ -167,13 +163,13 @@ private:
             predicate = mutate(predicate);
         }
         Expr index = mutate(op->index);
-        if (predicate.same_as(op->predicate) && index.same_as(op->index)) {
-            return op;
-        } else {
-            return Load::make(op->type, op->name, std::move(index),
-                              op->image, op->param, std::move(predicate),
-                              op->alignment);
+        if (op->type.is_bool() && op->type.is_vector()) {
+            Type storage_type = UInt(8, op->type.lanes());
+            Expr value = Load::make(storage_type, op->name, index, op->image, op->param,
+                                    predicate, op->alignment, op->is_streaming);
+            return mutate(value != make_zero(storage_type));
         }
+        return op->with(index, predicate, op->alignment);
     }
 
     // Assuming that a and b should have the same scalar type and they might have
@@ -322,11 +318,11 @@ private:
 }  // namespace
 
 Stmt eliminate_bool_vectors(const Stmt &s) {
-    return EliminateBoolVectors().mutate(s);
+    return EliminateBoolVectors()(s);
 }
 
 Expr eliminate_bool_vectors(const Expr &e) {
-    return EliminateBoolVectors().mutate(e);
+    return EliminateBoolVectors()(e);
 }
 
 }  // namespace Internal

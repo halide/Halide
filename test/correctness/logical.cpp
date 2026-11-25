@@ -12,7 +12,6 @@ Expr u16(Expr a) {
 }
 
 int main(int argc, char **argv) {
-
     Buffer<uint8_t> input(128, 64);
 
     for (int y = 0; y < input.height(); y++) {

@@ -47,7 +47,7 @@ public:
     std::map<std::string, Parameter> deserialize_parameters(const std::vector<uint8_t> &data);
 
 private:
-    // Helper function to deserialize a homogenous vector from a flatbuffer vector,
+    // Helper function to deserialize a homogeneous vector from a flatbuffer vector,
     // does not apply to union types like Stmt and Expr or enum types like MemoryType
     template<typename src, typename dst>
     std::vector<dst> deserialize_vector(const flatbuffers::Vector<::flatbuffers::Offset<src>> *flatbuffer_vec,
@@ -180,14 +180,16 @@ MemoryType Deserializer::deserialize_memory_type(Serialize::MemoryType memory_ty
         return MemoryType::Register;
     case Serialize::MemoryType::GPUShared:
         return MemoryType::GPUShared;
+    case Serialize::MemoryType::GPUSharedAsync:
+        return MemoryType::GPUSharedAsync;
     case Serialize::MemoryType::GPUTexture:
         return MemoryType::GPUTexture;
     case Serialize::MemoryType::LockedCache:
         return MemoryType::LockedCache;
     case Serialize::MemoryType::VTCM:
         return MemoryType::VTCM;
-    case Serialize::MemoryType::AMXTile:
-        return MemoryType::AMXTile;
+    case Serialize::MemoryType::Tile:
+        return MemoryType::Tile;
     default:
         user_error << "unknown memory type " << (int)memory_type << "\n";
         return MemoryType::Auto;
@@ -256,6 +258,8 @@ DeviceAPI Deserializer::deserialize_device_api(Serialize::DeviceAPI device_api) 
         return DeviceAPI::Vulkan;
     case Serialize::DeviceAPI::WebGPU:
         return DeviceAPI::WebGPU;
+    case Serialize::DeviceAPI::SMEStreaming:
+        return DeviceAPI::SMEStreaming;
     case Serialize::DeviceAPI::CUDATileIR:
         return DeviceAPI::CUDATileIR;
     default:
@@ -343,7 +347,9 @@ TailStrategy Deserializer::deserialize_tail_strategy(Serialize::TailStrategy tai
     case Serialize::TailStrategy::GuardWithIf:
         return TailStrategy::GuardWithIf;
     case Serialize::TailStrategy::Predicate:
-        return TailStrategy::Predicate;
+        // Predicate is deprecated and identical to GuardWithIf; old
+        // serialized pipelines that used it deserialize to GuardWithIf.
+        return TailStrategy::GuardWithIf;
     case Serialize::TailStrategy::PredicateLoads:
         return TailStrategy::PredicateLoads;
     case Serialize::TailStrategy::PredicateStores:
@@ -430,6 +436,27 @@ Type Deserializer::deserialize_type(const Serialize::Type *type) {
     const int bits = type->bits();
     const int lanes = type->lanes();
     const TypeCode code_deserialized = type->code();
+
+    if (code_deserialized == TypeCode::Struct) {
+        user_assert(lanes == 1) << "A struct type cannot be a vector.\n";
+        const auto *fields_serialized = type->struct_fields();
+        user_assert(fields_serialized != nullptr && fields_serialized->size() > 0)
+            << "deserializing a struct type with no fields\n";
+        std::vector<StructField> fields;
+        fields.reserve(fields_serialized->size());
+        for (const auto *field_serialized : *fields_serialized) {
+            StructField field;
+            field.name = deserialize_string(field_serialized->name());
+            field.type = deserialize_type(field_serialized->type());
+            const int array_extent = field_serialized->array_extent();
+            if (array_extent >= 0) {
+                field.array_extent = array_extent;
+            }
+            fields.push_back(field);
+        }
+        return Type::Struct(fields);
+    }
+
     halide_type_code_t code = halide_type_uint;
     switch (code_deserialized) {
     case TypeCode::Int:
@@ -501,17 +528,32 @@ void Deserializer::deserialize_function(const Serialize::Func *function, Functio
     const bool trace_loads = function->trace_loads();
     const bool trace_stores = function->trace_stores();
     const bool trace_realizations = function->trace_realizations();
+    const bool trace_bounds_required = function->trace_bounds_required();
     const std::vector<std::string> trace_tags =
         deserialize_vector<flatbuffers::String, std::string>(function->trace_tags(),
                                                              &Deserializer::deserialize_string);
     const bool no_profiling = function->no_profiling();
+    const std::string profiler_display_name = deserialize_string(function->profiler_display_name());
     const bool frozen = function->frozen();
+
+    FunctionPtr global_wrapper;
+    if (const auto *global_wrapper_ref = function->global_wrapper()) {
+        const int32_t func_index = global_wrapper_ref->func_index();
+        if (auto it = this->reverse_function_mappings.find(func_index); it != this->reverse_function_mappings.end() && func_index != -1) {
+            global_wrapper = it->second;
+            // Global-wrapper links are weak (same-group) and are followed
+            // during call resolution (see FunctionPtr::get).
+            global_wrapper.follow_global_wrappers = true;
+        }
+    }
+
     hl_function.update_with_deserialization(name, origin_name, output_types, required_types,
                                             required_dim, args, func_schedule, init_def, updates,
                                             debug_file, output_buffers, extern_arguments, extern_function_name,
                                             name_mangling, extern_function_device_api, extern_proxy_expr,
-                                            trace_loads, trace_stores, trace_realizations, trace_tags,
-                                            no_profiling, frozen);
+                                            trace_loads, trace_stores, trace_realizations,
+                                            trace_bounds_required, trace_tags,
+                                            no_profiling, profiler_display_name, frozen, global_wrapper);
 }
 
 Stmt Deserializer::deserialize_stmt(Serialize::Stmt type_code, const void *stmt) {
@@ -566,7 +608,7 @@ Stmt Deserializer::deserialize_stmt(Serialize::Stmt type_code, const void *stmt)
             user_error << "unknown parameter used in pipeline '" << param_name << "'\n";
         }
         const auto alignment = deserialize_modulus_remainder(store_stmt->alignment());
-        return Store::make(name, value, index, param, predicate, alignment);
+        return Store::make(name, value, index, param, predicate, alignment, store_stmt->is_streaming());
     }
     case Serialize::Stmt::Provide: {
         const auto *provide_stmt = (const Serialize::Provide *)stmt;
@@ -834,7 +876,7 @@ Expr Deserializer::deserialize_expr(Serialize::Expr type_code, const void *expr)
         }
         const auto alignment = deserialize_modulus_remainder(load_expr->alignment());
         const auto type = deserialize_type(load_expr->type());
-        return Load::make(type, name, index, image, param, predicate, alignment);
+        return Load::make(type, name, index, image, param, predicate, alignment, load_expr->is_streaming());
     }
     case Serialize::Expr::Ramp: {
         const auto *ramp_expr = (const Serialize::Ramp *)expr;
@@ -943,6 +985,7 @@ std::vector<Expr> Deserializer::deserialize_expr_vector(const flatbuffers::Vecto
                                                         const flatbuffers::Vector<flatbuffers::Offset<void>> *exprs_serialized) {
     user_assert(exprs_types != nullptr);
     user_assert(exprs_serialized != nullptr);
+    user_assert(exprs_types->size() == exprs_serialized->size()) << "malformed pipeline: expression type and value counts do not match\n";
     std::vector<Expr> result;
     result.reserve(exprs_serialized->size());
     for (size_t i = 0; i < exprs_serialized->size(); ++i) {
@@ -1009,8 +1052,12 @@ FuncSchedule Deserializer::deserialize_func_schedule(const Serialize::FuncSchedu
     const std::vector<StorageDim> storage_dims =
         deserialize_vector<Serialize::StorageDim, StorageDim>(func_schedule->storage_dims(),
                                                               &Deserializer::deserialize_storage_dim);
-    const std::vector<Bound> bounds = deserialize_vector<Serialize::Bound, Bound>(func_schedule->bounds(),
-                                                                                  &Deserializer::deserialize_bound);
+    const std::vector<Bound> bounds_vec = deserialize_vector<Serialize::Bound, Bound>(func_schedule->bounds(),
+                                                                                      &Deserializer::deserialize_bound);
+    std::map<std::string, Bound> bounds;
+    for (const auto &b : bounds_vec) {
+        merge_bound(bounds, b);
+    }
     const std::vector<Bound> estimates = deserialize_vector<Serialize::Bound, Bound>(func_schedule->estimates(),
                                                                                      &Deserializer::deserialize_bound);
     const std::map<std::string, FunctionPtr> wrappers = deserialize_wrapper_refs(func_schedule->wrappers());
@@ -1019,11 +1066,31 @@ FuncSchedule Deserializer::deserialize_func_schedule(const Serialize::FuncSchedu
     const auto async = func_schedule->async();
     const auto ring_buffer = deserialize_expr(func_schedule->ring_buffer_type(), func_schedule->ring_buffer());
     const auto memoize_eviction_key = deserialize_expr(func_schedule->memoize_eviction_key_type(), func_schedule->memoize_eviction_key());
+    std::vector<std::pair<Expr, std::string>> type_change_checks;
+    if (func_schedule->type_change_checks() != nullptr) {
+        type_change_checks.reserve(func_schedule->type_change_checks()->size());
+        for (const auto *check : *func_schedule->type_change_checks()) {
+            type_change_checks.emplace_back(
+                deserialize_expr(check->condition_type(), check->condition()),
+                deserialize_string(check->message()));
+        }
+    }
+    std::vector<StorageSplit> storage_splits;
+    if (func_schedule->storage_splits() != nullptr) {
+        storage_splits.reserve(func_schedule->storage_splits()->size());
+        for (const auto *split : *func_schedule->storage_splits()) {
+            storage_splits.push_back({deserialize_string(split->old_var()),
+                                      deserialize_string(split->outer()),
+                                      deserialize_string(split->inner()),
+                                      deserialize_expr(split->factor_type(), split->factor())});
+        }
+    }
     auto hl_func_schedule = FuncSchedule();
     hl_func_schedule.store_level() = store_level;
     hl_func_schedule.compute_level() = compute_level;
     hl_func_schedule.hoist_storage_level() = hoist_storage_level;
     hl_func_schedule.storage_dims() = storage_dims;
+    hl_func_schedule.storage_splits() = std::move(storage_splits);
     hl_func_schedule.bounds() = bounds;
     hl_func_schedule.estimates() = estimates;
     hl_func_schedule.wrappers() = wrappers;
@@ -1032,17 +1099,18 @@ FuncSchedule Deserializer::deserialize_func_schedule(const Serialize::FuncSchedu
     hl_func_schedule.async() = async;
     hl_func_schedule.ring_buffer() = ring_buffer;
     hl_func_schedule.memoize_eviction_key() = memoize_eviction_key;
+    hl_func_schedule.type_change_checks() = std::move(type_change_checks);
     return hl_func_schedule;
 }
 
 Specialization Deserializer::deserialize_specialization(const Serialize::Specialization *specialization) {
     user_assert(specialization != nullptr);
     const auto condition = deserialize_expr(specialization->condition_type(), specialization->condition());
-    const auto defintion = deserialize_definition(specialization->definition());
+    const auto definition = deserialize_definition(specialization->definition());
     const auto failure_message = deserialize_string(specialization->failure_message());
     Specialization hl_specialization;
     hl_specialization.condition = condition;
-    hl_specialization.definition = defintion;
+    hl_specialization.definition = definition;
     hl_specialization.failure_message = failure_message;
     return hl_specialization;
 }
@@ -1102,7 +1170,11 @@ PrefetchDirective Deserializer::deserialize_prefetch_directive(const Serialize::
     const auto strategy = deserialize_prefetch_bound_strategy(prefetch_directive->strategy());
     const auto param_name = deserialize_string(prefetch_directive->param_name());
     Parameter param;
-    if (auto it = parameters_in_pipeline.find(param_name); it != parameters_in_pipeline.end()) {
+    if (auto it = user_params.find(param_name); it != user_params.end()) {
+        param = it->second;
+    } else if (auto it = external_params.find(param_name); it != external_params.end()) {
+        param = it->second;
+    } else if (auto it = parameters_in_pipeline.find(param_name); it != parameters_in_pipeline.end()) {
         param = it->second;
     } else if (!param_name.empty()) {
         user_error << "unknown parameter used in pipeline '" << param_name << "'\n";
@@ -1126,6 +1198,7 @@ Split Deserializer::deserialize_split(const Serialize::Split *split) {
     const auto exact = split->exact();
     const auto tail = deserialize_tail_strategy(split->tail());
     const auto split_type = deserialize_split_type(split->split_type());
+    const auto align = deserialize_expr(split->align_type(), split->align());
     auto hl_split = Split();
     hl_split.old_var = old_var;
     hl_split.outer = outer;
@@ -1134,6 +1207,7 @@ Split Deserializer::deserialize_split(const Serialize::Split *split) {
     hl_split.exact = exact;
     hl_split.tail = tail;
     hl_split.split_type = split_type;
+    hl_split.align = align;
     return hl_split;
 }
 
@@ -1164,6 +1238,7 @@ FuseLoopLevel Deserializer::deserialize_fuse_loop_level(const Serialize::FuseLoo
     for (const auto &align_strategy : *fuse_loop_level->align_strategies()) {
         align_strategies.push_back(deserialize_loop_align_strategy((Serialize::LoopAlignStrategy)align_strategy));
     }
+    user_assert(align_dimension_names.size() == align_strategies.size()) << "malformed pipeline: fused loop level dimension and strategy counts do not match\n";
     std::map<std::string, LoopAlignStrategy> align;
     for (size_t i = 0; i < align_dimension_names.size(); ++i) {
         align[align_dimension_names[i]] = align_strategies[i];
@@ -1201,8 +1276,16 @@ StageSchedule Deserializer::deserialize_stage_schedule(const Serialize::StageSch
     const bool allow_race_conditions = stage_schedule->allow_race_conditions();
     const bool atomic = stage_schedule->atomic();
     const bool override_atomic_associativity_test = stage_schedule->override_atomic_associativity_test();
+    const bool stream_stores = stage_schedule->stream_stores();
+    std::optional<std::vector<std::string>> stream_loads_names;
+    if (!stage_schedule->stream_loads_all()) {
+        stream_loads_names =
+            deserialize_vector<flatbuffers::String, std::string>(stage_schedule->stream_loads_names(),
+                                                                 &Deserializer::deserialize_string);
+    }
     return StageSchedule(rvars, splits, dims, prefetches, fuse_level, fused_pairs, touched,
-                         allow_race_conditions, atomic, override_atomic_associativity_test);
+                         allow_race_conditions, atomic, override_atomic_associativity_test,
+                         stream_stores, stream_loads_names);
 }
 
 BufferConstraint Deserializer::deserialize_buffer_constraint(const Serialize::BufferConstraint *buffer_constraint) {
@@ -1312,6 +1395,7 @@ Buffer<> Deserializer::deserialize_buffer(const Serialize::Buffer *buffer) {
     const std::string name = deserialize_string(buffer->name());
     const auto type = deserialize_type(buffer->type());
     const int32_t dimensions = buffer->dimensions();
+    user_assert(dimensions >= 0 && (size_t)dimensions <= buffer->dims()->size()) << "malformed pipeline: buffer dimension count does not match the serialized dimensions\n";
     std::vector<halide_dimension_t> hl_buffer_dimensions;
     std::vector<halide_dimension_t> dense_buffer_dimensions;
     hl_buffer_dimensions.reserve(dimensions);
@@ -1336,10 +1420,15 @@ Buffer<> Deserializer::deserialize_buffer(const Serialize::Buffer *buffer) {
         dense_buffer_dimensions.push_back(dense_dim);
     }
     // To handle cropped buffer, we create a dense buffer and serialize into it,
-    // then create a (potential sparse) buffer with orignal dimension infos and copy from the dense buffer
+    // then create a (potential sparse) buffer with original dimension infos and copy from the dense buffer
     auto fake_dense_buffer = Buffer<>(type, nullptr, dimensions, dense_buffer_dimensions.data(), name + "_dense_fake");
     auto dense_buffer = Buffer<>::make_with_shape_of(fake_dense_buffer, nullptr, nullptr, name + "_dense_tmp");
-    memcpy(dense_buffer.data(), buffer->data()->data(), buffer->data()->size());
+    const auto *buffer_data = buffer->data();
+    user_assert(buffer_data != nullptr) << "deserialized buffer " << name << " has no data\n";
+    user_assert(buffer_data->size() == dense_buffer.size_in_bytes())
+        << "deserialized buffer " << name << " carries " << buffer_data->size()
+        << " bytes of data, but its dimensions require " << dense_buffer.size_in_bytes() << "\n";
+    memcpy(dense_buffer.data(), buffer_data->data(), buffer_data->size());
     auto fake_buffer = Buffer<>(type, nullptr, dimensions, hl_buffer_dimensions.data(), name + "_fake");
     auto hl_buffer = Buffer<>::make_with_shape_of(fake_buffer, nullptr, nullptr, name);
     hl_buffer.copy_from(dense_buffer);
@@ -1405,6 +1494,18 @@ Pipeline Deserializer::deserialize(std::istream &in) {
 }
 
 Pipeline Deserializer::deserialize(const std::vector<uint8_t> &data) {
+    // The accessors below chase offsets straight out of the buffer with no
+    // structural check unless we ask for one, so a malformed .hlpipe can read
+    // out of bounds (Finish() writes no file identifier, so verify without
+    // one). Each IR node is one flatbuffer table, and deserialize_stmt/
+    // deserialize_expr recurse to a depth matching the buffer's nesting, so
+    // max_depth is raised well past the default of 64 -- enough for deeply
+    // nested Exprs, but still a real bound on that recursion.
+    flatbuffers::Verifier::Options verifier_options;
+    verifier_options.max_depth = 1000;
+    flatbuffers::Verifier verifier(data.data(), data.size(), verifier_options);
+    user_assert(verifier.VerifyBuffer<Serialize::Pipeline>())
+        << "malformed serialized pipeline: failed flatbuffer verification\n";
     const auto *pipeline_obj = Serialize::GetPipeline(data.data());
     if (pipeline_obj == nullptr) {
         user_warning << "deserialized pipeline is empty\n";
@@ -1469,6 +1570,7 @@ Pipeline Deserializer::deserialize(const std::vector<uint8_t> &data) {
     }
 
     std::vector<Func> funcs;
+    user_assert(pipeline_obj->funcs()->size() == functions.size()) << "malformed pipeline: serialized function count does not match the number of function names\n";
     for (size_t i = 0; i < pipeline_obj->funcs()->size(); ++i) {
         deserialize_function(pipeline_obj->funcs()->Get(i), functions[i]);
         funcs.emplace_back(functions[i]);
@@ -1488,6 +1590,7 @@ Pipeline Deserializer::deserialize(const std::vector<uint8_t> &data) {
 
     const auto *requirements_objs = pipeline_obj->requirements();
     const auto *requirement_type_objs = pipeline_obj->requirements_type();
+    user_assert(requirements_objs->size() == requirement_type_objs->size()) << "malformed pipeline: requirement type and value counts do not match\n";
 
     std::vector<Stmt> requirements;
     requirements.reserve(requirements_objs->size());
@@ -1530,6 +1633,12 @@ std::map<std::string, Parameter> Deserializer::deserialize_parameters(std::istre
 
 std::map<std::string, Parameter> Deserializer::deserialize_parameters(const std::vector<uint8_t> &data) {
     std::map<std::string, Parameter> external_parameters_by_name;
+    // See the matching verifier in deserialize() above for why max_depth is raised.
+    flatbuffers::Verifier::Options verifier_options;
+    verifier_options.max_depth = 1000;
+    flatbuffers::Verifier verifier(data.data(), data.size(), verifier_options);
+    user_assert(verifier.VerifyBuffer<Serialize::Pipeline>())
+        << "malformed serialized pipeline: failed flatbuffer verification\n";
     const auto *pipeline_obj = Serialize::GetPipeline(data.data());
     if (pipeline_obj == nullptr) {
         user_warning << "deserialized pipeline is empty\n";

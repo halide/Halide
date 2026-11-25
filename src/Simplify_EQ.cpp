@@ -30,7 +30,7 @@ Expr Simplify::visit(const EQ *op, ExprInfo *info) {
     }
 
     if (a.type().is_bool()) {
-        auto rewrite = IRMatcher::rewriter(IRMatcher::eq(a, b), op->type);
+        auto rewrite = IRMatcher::rewriter(IRMatcher::eq(a, b), op->type, this);
         if (rewrite(x == x, true) ||
             rewrite(x == neg(x), false) ||
             rewrite(x == 1, x) ||
@@ -57,7 +57,7 @@ Expr Simplify::visit(const EQ *op, ExprInfo *info) {
         return const_false(op->type.lanes(), info);
     }
 
-    auto rewrite = IRMatcher::rewriter(IRMatcher::eq(a, b), op->type, a.type());
+    auto rewrite = IRMatcher::rewriter(IRMatcher::eq(a, b), op->type, a.type(), this);
 
     if (EVAL_IN_LAMBDA  //
         (rewrite(x == x, true) ||
@@ -195,6 +195,7 @@ Expr Simplify::visit(const EQ *op, ExprInfo *info) {
                  slice(x - y, c0, c1, c2) == z, c2 > 1 && lanes_of(x) == lanes_of(y)) ||
          rewrite(slice(x, c0, c1, c2) == slice(y, c0, c1, c2) + z,
                  slice(x - y, c0, c1, c2) == z, c2 > 1 && lanes_of(x) == lanes_of(y)) ||
+         rewrite(transpose(x, c0) == transpose(y, c0), transpose(x == y, c0)) ||
          false) ||
         (no_overflow(a.type()) && EVAL_IN_LAMBDA  //
          (rewrite(x * y == 0, (x == 0) || (y == 0)) ||
@@ -307,7 +308,9 @@ Expr Simplify::visit(const EQ *op, ExprInfo *info) {
           false)) ||
 
         (no_overflow_int(a.type()) &&
-         (rewrite(x == x % c0, x / c0 == 0, c0 != 0) ||
+         (rewrite((x + c0) % c1 == c2, x % c1 == fold((c2 - c0) % c1),
+                  0 <= c2 && c2 < max(c1, -c1)) ||
+          rewrite(x == x % c0, x / c0 == 0, c0 != 0) ||
           rewrite(x % c0 == x, x / c0 == 0, c0 != 0) ||
           rewrite(x == (x / c0) * c0, x % c0 == 0, c0 != 0) ||
           rewrite((x / c0) * c0 == x, x % c0 == 0, c0 != 0) ||

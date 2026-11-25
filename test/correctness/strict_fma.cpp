@@ -94,7 +94,6 @@ int test() {
 }
 
 int main(int argc, char **argv) {
-
     if (test<double, uint64_t>() ||
         test<float, uint32_t>() ||
         test<float16_t, uint16_t>()) {

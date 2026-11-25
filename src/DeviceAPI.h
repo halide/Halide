@@ -24,6 +24,7 @@ enum class DeviceAPI {
     D3D12Compute,
     Vulkan,
     WebGPU,
+    SMEStreaming,
     CUDATileIR,
 };
 
@@ -40,6 +41,7 @@ const DeviceAPI all_device_apis[] = {DeviceAPI::None,
                                      DeviceAPI::D3D12Compute,
                                      DeviceAPI::Vulkan,
                                      DeviceAPI::WebGPU,
+                                     DeviceAPI::SMEStreaming,
                                      DeviceAPI::CUDATileIR};
 
 }  // namespace Halide

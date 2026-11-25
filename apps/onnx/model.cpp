@@ -1,26 +1,36 @@
-#include <pybind11/numpy.h>
-#include <pybind11/pybind11.h>
-#include <pybind11/stl.h>
+#include <nanobind/nanobind.h>
+#include <nanobind/ndarray.h>
+#include <nanobind/stl/string.h>
+#include <nanobind/stl/unordered_map.h>
+#include <nanobind/stl/vector.h>
 
 #include "benchmarking_utils.h"
 #include "common_types.h"
 #include "denormal_disabler.h"
 #include "onnx_converter.h"
+#include <chrono>
 #include <fstream>
+#include <limits>
 #include <random>
-#include <sys/time.h>
+#include <type_traits>
 #include <unordered_set>
 
-namespace py = pybind11;
+namespace py = nanobind;
+using Array = py::ndarray<py::numpy, py::ro, py::device::cpu>;
 
 namespace {
 
 HalideModel convert_onnx_model(
-    const std::string &onnx_model_str,
+    const py::bytes &onnx_model_str,
     const std::unordered_map<std::string, int> &expected_dim_sizes,
     const IOLayout layout) {
     onnx::ModelProto onnx_model;
-    onnx_model.ParseFromString(onnx_model_str);
+    if (onnx_model_str.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
+        throw std::invalid_argument("The ONNX model is too large");
+    }
+    if (!onnx_model.ParseFromArray(onnx_model_str.c_str(), static_cast<int>(onnx_model_str.size()))) {
+        throw std::invalid_argument("Failed to parse the ONNX model");
+    }
 
     if (onnx_model.graph().output_size() == 0) {
         throw std::invalid_argument("No output specified in the model");
@@ -46,7 +56,7 @@ HalideModel convert_onnx_model(
     result.model = std::make_shared<Model>(
         convert_model(onnx_model, expected_dim_sizes, layout));
 
-    std::vector<Halide::Func> funcs;
+    Halide::FuncVec funcs;
     for (const auto &output : onnx_model.graph().output()) {
         const auto &tensor = result.model->outputs.at(output.name());
         funcs.push_back(tensor.rep);
@@ -72,14 +82,53 @@ std::string auto_schedule(const HalideModel &pipeline) {
 
 template<typename T>
 struct Distribution {
-    typedef typename std::conditional<
+    using Type = typename std::conditional<
         std::is_floating_point<T>::value,
         std::uniform_real_distribution<T>,
-        std::uniform_int_distribution<T>>::type Type;
+        std::uniform_int_distribution<T>>::type;
+
+    T operator()(std::mt19937 &generator) {
+        return distrib(generator);
+    }
+
+private:
+    Type distrib;
 };
+
 template<>
 struct Distribution<bool> {
-    typedef typename std::uniform_int_distribution<uint8_t> Type;
+    using Type = std::bernoulli_distribution;
+
+    bool operator()(std::mt19937 &generator) {
+        return distrib(generator);
+    }
+
+private:
+    Type distrib = Type(0.5);
+};
+
+template<>
+struct Distribution<std::int8_t> {
+    using Type = std::uniform_int_distribution<int>;
+
+    std::int8_t operator()(std::mt19937 &generator) {
+        return static_cast<std::int8_t>(distrib(generator));
+    }
+
+private:
+    Type distrib = Type(0, std::numeric_limits<std::int8_t>::max());
+};
+
+template<>
+struct Distribution<std::uint8_t> {
+    using Type = std::uniform_int_distribution<unsigned int>;
+
+    std::uint8_t operator()(std::mt19937 &generator) {
+        return static_cast<std::uint8_t>(distrib(generator));
+    }
+
+private:
+    Type distrib = Type(0, std::numeric_limits<std::uint8_t>::max());
 };
 
 template<typename T>
@@ -92,7 +141,7 @@ void prepare_random_image_param(
     std::vector<int> dims(shape.size());
     std::iota(dims.rbegin(), dims.rend(), 0);
     values.transpose(dims);
-    typename Distribution<T>::Type distrib;
+    Distribution<T> distrib;
     std::mt19937 generator;
     values.for_each_value([&](T &val) { val = distrib(generator); });
     image_param.set(values);
@@ -102,7 +151,7 @@ template<typename T>
 void prepare_actual_image_param(
     Halide::ImageParam &image_param,
     const std::vector<int> &shape,
-    const py::array &np_data) {
+    const Array &np_data) {
     // The numpy layout is the opposite of the halide layout. Create a halide
     // buffer op top of the raw numpy buffer and transpose it to end up with the
     // expected dim order. This will avoid the need to copy the data explicitly.
@@ -118,7 +167,7 @@ void prepare_actual_image_param(
 
 void prepare_py_array_input(
     const HalideModel &pipeline,
-    const py::array &ndarray,
+    const Array &ndarray,
     const std::string &input_name) {
     const int rank = ndarray.ndim();
     std::vector<int> input_shape;
@@ -126,9 +175,9 @@ void prepare_py_array_input(
         input_shape.push_back(ndarray.shape(i));
     }
     // Make sure the input is contiguous.
-    int stride = ndarray.request().itemsize;
+    int64_t stride = ndarray.itemsize();
     for (int i = rank - 1; i >= 0; --i) {
-        if (stride != ndarray.strides(i)) {
+        if (stride != ndarray.stride(i) * static_cast<int64_t>(ndarray.itemsize())) {
             throw std::invalid_argument(
                 std::string("Non contiguous array in dim ") + std::to_string(i) +
                 " for input " + input_name + ". Make a copy before calling.");
@@ -138,32 +187,31 @@ void prepare_py_array_input(
 
     Halide::ImageParam &input = pipeline.model->inputs.at(input_name);
 
-    if (py::isinstance<py::array_t<bool>>(ndarray)) {
+    if (ndarray.dtype() == py::dtype<bool>()) {
         prepare_actual_image_param<bool>(input, input_shape, ndarray);
-    } else if (py::isinstance<py::array_t<std::int8_t>>(ndarray)) {
+    } else if (ndarray.dtype() == py::dtype<std::int8_t>()) {
         prepare_actual_image_param<std::int8_t>(input, input_shape, ndarray);
-    } else if (py::isinstance<py::array_t<std::int16_t>>(ndarray)) {
+    } else if (ndarray.dtype() == py::dtype<std::int16_t>()) {
         prepare_actual_image_param<std::int16_t>(input, input_shape, ndarray);
-    } else if (py::isinstance<py::array_t<std::int32_t>>(ndarray)) {
+    } else if (ndarray.dtype() == py::dtype<std::int32_t>()) {
         prepare_actual_image_param<std::int32_t>(input, input_shape, ndarray);
-    } else if (py::isinstance<py::array_t<std::int64_t>>(ndarray)) {
+    } else if (ndarray.dtype() == py::dtype<std::int64_t>()) {
         prepare_actual_image_param<std::int64_t>(input, input_shape, ndarray);
-    } else if (py::isinstance<py::array_t<std::uint8_t>>(ndarray)) {
+    } else if (ndarray.dtype() == py::dtype<std::uint8_t>()) {
         prepare_actual_image_param<std::uint8_t>(input, input_shape, ndarray);
-    } else if (py::isinstance<py::array_t<std::uint16_t>>(ndarray)) {
+    } else if (ndarray.dtype() == py::dtype<std::uint16_t>()) {
         prepare_actual_image_param<std::uint16_t>(input, input_shape, ndarray);
-    } else if (py::isinstance<py::array_t<std::uint32_t>>(ndarray)) {
+    } else if (ndarray.dtype() == py::dtype<std::uint32_t>()) {
         prepare_actual_image_param<std::uint32_t>(input, input_shape, ndarray);
-    } else if (py::isinstance<py::array_t<std::uint64_t>>(ndarray)) {
+    } else if (ndarray.dtype() == py::dtype<std::uint64_t>()) {
         prepare_actual_image_param<std::uint64_t>(input, input_shape, ndarray);
-    } else if (py::isinstance<py::array_t<float>>(ndarray)) {
+    } else if (ndarray.dtype() == py::dtype<float>()) {
         prepare_actual_image_param<float>(input, input_shape, ndarray);
-    } else if (py::isinstance<py::array_t<double>>(ndarray)) {
+    } else if (ndarray.dtype() == py::dtype<double>()) {
         prepare_actual_image_param<double>(input, input_shape, ndarray);
     } else {
         throw std::invalid_argument(
-            std::string("Unsupported type ") + ndarray.dtype().kind() +
-            " for input " + input_name);
+            "Unsupported type for input " + input_name);
     }
 }
 
@@ -243,16 +291,30 @@ void prepare_random_input(
 }
 
 template<typename T>
-py::array_t<T> export_output(
+py::object export_output(
     const Halide::Buffer<T> &output_values,
     const HalideModel &pipeline,
     const std::vector<int> &output_shape) {
+    // Keep NumPy responsible for allocating and owning the output storage.
+    auto shape = output_shape.empty() ? std::vector<int>{1} : output_shape;
+    std::string dtype;
+    if constexpr (std::is_same_v<T, bool>) {
+        dtype = "bool";
+    } else {
+        dtype = std::string(std::is_floating_point_v<T> ? "float" : std::is_signed_v<T> ? "int" :
+                                                                                          "uint") +
+                std::to_string(sizeof(T) * 8);
+    }
+    auto result = py::module_::import_("numpy").attr("empty")(
+        py::cast(shape), py::arg("dtype") = dtype);
+    if (std::find(shape.begin(), shape.end(), 0) != shape.end()) {
+        return result;
+    }
+    auto array = py::cast<py::ndarray<py::numpy, T, py::c_contig>>(result);
+    T *mutable_data = array.data();
+
     // TODO:Better handling of scalar outputs.
     if (output_shape.size() > 0) {
-        py::array_t<T, py::array::c_style> result(output_shape);
-
-        T *mutable_data = result.mutable_data();
-
         int np_index = 0;
         output_values.for_each_value([&, np_index](const T &v) mutable {
             mutable_data[np_index] = v;
@@ -260,10 +322,6 @@ py::array_t<T> export_output(
         });
         return result;
     } else {
-        py::array_t<T, py::array::c_style> result({1});
-
-        T *mutable_data = result.mutable_data();
-
         output_values.for_each_element([&](const int *halide_coords) {
             mutable_data[0] = output_values(halide_coords);
         });
@@ -301,9 +359,9 @@ Halide::Type onnx_type_to_halide_type(int t) {
     }
 }
 
-std::vector<py::array> run(
+std::vector<py::object> run(
     const HalideModel &pipeline,
-    const std::vector<py::array> &inputs,
+    const std::vector<Array> &inputs,
     const std::string &device) {
     // Force denormal numbers to be flushed to zero until the class destructor is
     // called.
@@ -354,7 +412,7 @@ std::vector<py::array> run(
 
     pipeline.rep->realize(real, tgt);
 
-    std::vector<py::array> results;
+    std::vector<py::object> results;
 
     for (int i = 0; i < num_outputs; ++i) {
         const std::string &output_name = pipeline.output_names[i];
@@ -436,7 +494,7 @@ double benchmark(
     CacheEvictor cache_evictor;
 
     // Generate random value for every input
-    for (ssize_t i = 0; i < pipeline.model->inputs.size(); ++i) {
+    for (size_t i = 0; i < pipeline.model->inputs.size(); ++i) {
         const std::string &input_name = pipeline.input_names[i];
         prepare_random_input(pipeline, input_name);
     }
@@ -469,29 +527,28 @@ double benchmark(
     pipeline.rep->realize(real, tgt);
 
     // Now benchmark by computing the value of the outputs num_iter times
-    struct timespec start;
-    struct timespec end;
-    clock_gettime(CLOCK_REALTIME, &start);
+    using clock = std::chrono::high_resolution_clock;
+    auto start = clock::now();
     for (int i = 0; i < num_iters; ++i) {
         // Increment the coefficients store in the cache evictor: this ensures that
         // all the data left in caches from the previous iteration is flushed out.
         cache_evictor.flush_caches();
         pipeline.rep->realize(real, tgt);
     }
-    clock_gettime(CLOCK_REALTIME, &end);
+    auto end = clock::now();
 
     double total_runtime =
-        (end.tv_sec - start.tv_sec) * 1e9 + end.tv_nsec - start.tv_nsec;
+        std::chrono::duration<double, std::nano>(end - start).count();
 
     // Figure out how long it took to generate new inputs at every iteration
     // and adjust the runtime accordingly.
-    clock_gettime(CLOCK_REALTIME, &start);
+    start = clock::now();
     for (int i = 0; i < num_iters; ++i) {
         cache_evictor.flush_caches();
     }
-    clock_gettime(CLOCK_REALTIME, &end);
+    end = clock::now();
     double input_gen_time =
-        (end.tv_sec - start.tv_sec) * 1e9 + end.tv_nsec - start.tv_nsec;
+        std::chrono::duration<double, std::nano>(end - start).count();
 
     total_runtime -= input_gen_time;
 
@@ -542,7 +599,8 @@ void print_lowered_statement(const HalideModel &pipeline) {
 
 }  // namespace
 
-PYBIND11_MODULE(model_cpp, m) {
+// NOLINTNEXTLINE(misc-use-anonymous-namespace)
+NB_MODULE(model_cpp, m) {
     if (const auto autoscheduler = Halide::Internal::get_env_variable("MODEL_AUTOSCHEDULER");
         !autoscheduler.empty()) {
         Halide::load_plugin(autoscheduler);

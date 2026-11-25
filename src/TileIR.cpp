@@ -353,6 +353,7 @@ void TypeTable::encode(Encoder &enc) const {
             }
             break;
         case TypePointer:
+            type_data_enc.write_varint(0);  // optional-param flags (no ptr_attr)
             type_data_enc.write_varint(t.aux1);
             break;
         case TypeFunction:
@@ -366,7 +367,9 @@ void TypeTable::encode(Encoder &enc) const {
             }
             break;
         case TypeTensorView:
-            // elementTypeIndex(varint), shape size+i64s, strides size+i64s
+            // optional-param flags (no ptr_attr), elementTypeIndex(varint),
+            // shape size+i64s, strides size+i64s
+            type_data_enc.write_varint(0);
             type_data_enc.write_varint(t.aux1);
             type_data_enc.write_varint(t.shape.size());
             for (auto d : t.shape) type_data_enc.write_le_i64(d);
@@ -374,14 +377,14 @@ void TypeTable::encode(Encoder &enc) const {
             for (auto s : t.strides) type_data_enc.write_le_i64(s);
             break;
         case TypePartitionView:
-            // tile_shape size+i32s, tensor_view_idx(varint), dim_map size+i32s,
-            // hasPadding byte (0 = no padding).
+            // optional-param flags (no padding value), tile_shape size+i32s,
+            // tensor_view_idx(varint), dim_map size+i32s.
+            type_data_enc.write_varint(0);
             type_data_enc.write_varint(t.tile_shape.size());
             for (auto s : t.tile_shape) type_data_enc.write_le_i32(s);
             type_data_enc.write_varint(t.aux1);
             type_data_enc.write_varint(t.dim_map.size());
             for (auto d : t.dim_map) type_data_enc.write_le_i32(d);
-            type_data_enc.write_byte(0);  // no padding value
             break;
         default:
             break;

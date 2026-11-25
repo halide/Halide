@@ -50,6 +50,10 @@ int main(int argc, char **argv) {
         printf("[SKIP] No GPU target enabled.\n");
         return 0;
     }
+    if (get_jit_target_from_environment().has_feature(Target::CUDATileIR)) {
+        printf("[SKIP] CUDA Tile IR has no thread barriers.\n");
+        return 0;
+    }
 
     {
         Func f;
@@ -129,7 +133,7 @@ int main(int argc, char **argv) {
         f.update(1).gpu_threads(x, y);
         f.update(2).gpu_threads(x, y);
 
-        // There should be three thread barriers: one after the intial
+        // There should be three thread barriers: one after the initial
         // pure definition, one in between the
         // non-undef definitions, and one between f and g.
         g.add_custom_lowering_pass(new CheckBarrierCount(3));

@@ -21,77 +21,98 @@ namespace Internal {
 class IRMutator;
 class IRVisitor;
 
+// Exprs, in order of strength. Code in IRMatch.h and the
+// simplifier relies on this order for canonicalization of
+// expressions, so you may need to update those modules if you
+// change this list.
+#define HALIDE_FOR_EACH_IR_EXPR(X) \
+    X(IntImm)                      \
+    X(UIntImm)                     \
+    X(FloatImm)                    \
+    X(StringImm)                   \
+    X(Broadcast)                   \
+    X(Cast)                        \
+    X(Reinterpret)                 \
+    X(Variable)                    \
+    X(Add)                         \
+    X(Sub)                         \
+    X(Mod)                         \
+    X(Mul)                         \
+    X(Div)                         \
+    X(Min)                         \
+    X(Max)                         \
+    X(EQ)                          \
+    X(NE)                          \
+    X(LT)                          \
+    X(LE)                          \
+    X(GT)                          \
+    X(GE)                          \
+    X(And)                         \
+    X(Or)                          \
+    X(Not)                         \
+    X(Select)                      \
+    X(Load)                        \
+    X(Ramp)                        \
+    X(Call)                        \
+    X(Let)                         \
+    X(Shuffle)                     \
+    X(VectorReduce)
+
+/* Stmts */
+#define HALIDE_FOR_EACH_IR_STMT(X) \
+    X(LetStmt)                     \
+    X(AssertStmt)                  \
+    X(ProducerConsumer)            \
+    X(For)                         \
+    X(Acquire)                     \
+    X(Store)                       \
+    X(Provide)                     \
+    X(Allocate)                    \
+    X(Free)                        \
+    X(Realize)                     \
+    X(Block)                       \
+    X(Fork)                        \
+    X(IfThenElse)                  \
+    X(Evaluate)                    \
+    X(Prefetch)                    \
+    X(Atomic)                      \
+    X(StreamingStore)              \
+    X(StreamingLoads)              \
+    X(HoistedStorage)
+
+#define HALIDE_FOR_EACH_IR_NODE(X) \
+    HALIDE_FOR_EACH_IR_EXPR(X)     \
+    HALIDE_FOR_EACH_IR_STMT(X)
+
 /** All our IR node types get unique IDs for the purposes of RTTI */
-enum class IRNodeType {
-    // Exprs, in order of strength. Code in IRMatch.h and the
-    // simplifier relies on this order for canonicalization of
-    // expressions, so you may need to update those modules if you
-    // change this list.
-    IntImm,
-    UIntImm,
-    FloatImm,
-    StringImm,
-    Broadcast,
-    Cast,
-    Reinterpret,
-    Variable,
-    Add,
-    Sub,
-    Mod,
-    Mul,
-    Div,
-    Min,
-    Max,
-    EQ,
-    NE,
-    LT,
-    LE,
-    GT,
-    GE,
-    And,
-    Or,
-    Not,
-    Select,
-    Load,
-    Ramp,
-    Call,
-    Let,
-    Shuffle,
-    VectorReduce,
-    // Stmts
-    LetStmt,
-    AssertStmt,
-    ProducerConsumer,
-    For,
-    Acquire,
-    Store,
-    Provide,
-    Allocate,
-    Free,
-    Realize,
-    Block,
-    Fork,
-    IfThenElse,
-    Evaluate,
-    Prefetch,
-    Atomic,
-    HoistedStorage
+enum class IRNodeType : uint8_t {
+#define DECL_ENUM(X) X,
+    HALIDE_FOR_EACH_IR_NODE(DECL_ENUM)
+#undef DECL_ENUM
 };
+
+const char *IRNodeType_string(IRNodeType type);
+
+/** Report an internal error for an out-of-range IRNodeType. Kept out of line
+ * so that switch-based dispatch on IRNodeType needs no stack frame. */
+[[noreturn]] HALIDE_NEVER_INLINE void unknown_node_type_error(IRNodeType type);
 
 constexpr IRNodeType StrongestExprNodeType = IRNodeType::VectorReduce;
 
 /** The abstract base classes for a node in the Halide IR. */
 struct IRNode {
 
-    /** We use the visitor pattern to traverse IR nodes throughout the
-     * compiler, so we have a virtual accept method which accepts
-     * visitors.
-     */
-    virtual void accept(IRVisitor *v) const = 0;
-    IRNode(IRNodeType t)
-        : node_type(t) {
+    /** Dispatch to the visit method of the visitor corresponding to this
+     * node's type. IR nodes have no vtable. Visitors dispatch on node_type
+     * instead (see IRVisitor.h). */
+    template<typename Visitor>
+    void accept(Visitor *v) const {
+        v->IRVisitor::dispatch(this);
     }
-    virtual ~IRNode() = default;
+
+    IRNode(IRNodeType t)
+        : hash((uint32_t)t) {
+    }
 
     /** These classes are all managed with intrusive reference
      * counting, so we also track a reference count. It's mutable
@@ -100,17 +121,33 @@ struct IRNode {
      */
     mutable RefCount ref_count;
 
-    /** Each IR node subclass has a unique identifier. We can compare
-     * these values to do runtime type identification. We don't
-     * compile with rtti because that injects run-time type
-     * identification stuff everywhere (and often breaks when linking
-     * external libraries compiled without it), and we only want it
-     * for IR nodes. One might want to put this value in the vtable,
-     * but that adds another level of indirection, and for Exprs we
-     * have 32 free bits in between the ref count and the Type
-     * anyway, so this doesn't increase the memory footprint of an IR node.
-     */
-    IRNodeType node_type;
+    /** Each IR node subclass has a unique identifier. We can compare these
+     * values to do runtime type identification. We don't compile with rtti
+     * because that injects run-time type identification stuff everywhere (and
+     * often breaks when linking external libraries compiled without it), and we
+     * only want it for IR nodes. IR nodes have no vtable, so this field is
+     * also what visitors and the deleter dispatch on. We use
+     * the first 8 to store the node type, and the next 24 as a hash of the
+     * children of the node, to make syntactic comparisons faster. */
+    union {
+        IRNodeType node_type;
+        uint32_t hash;
+    };
+
+    /** Set hash from a combined hash of this node's arguments (see
+     * combine_hash below), keeping the node type intact. The low bits of a
+     * multiply-add hash are of poor quality, so we discard them (rather
+     * than shifting them up) in favor of the node type. Which end of the
+     * word the node type landed in when we wrote it via the node_type
+     * member of the union depends on the endianness of the machine. */
+    HALIDE_ALWAYS_INLINE
+    void set_hash(uint32_t args_hash) {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+        hash = (args_hash >> 8) | ((uint32_t)node_type << 24);
+#else
+        hash = (args_hash & 0xffffff00u) | (uint32_t)node_type;
+#endif
+    }
 };
 
 template<>
@@ -118,10 +155,9 @@ inline RefCount &ref_count<IRNode>(const IRNode *t) noexcept {
     return t->ref_count;
 }
 
+/** Deletes the node as its concrete type, found by switching on node_type. */
 template<>
-inline void destroy<IRNode>(const IRNode *t) {
-    delete t;
-}
+void destroy<IRNode>(const IRNode *t);
 
 /** IR nodes are split into expressions and statements. These are
    similar to expressions and statements in C - expressions
@@ -135,7 +171,6 @@ struct BaseStmtNode : public IRNode {
     BaseStmtNode(IRNodeType t)
         : IRNode(t) {
     }
-    virtual Stmt mutate_stmt(IRMutator *v) const = 0;
 };
 
 /** A base class for expression nodes. They all contain their types
@@ -144,34 +179,42 @@ struct BaseExprNode : public IRNode {
     BaseExprNode(IRNodeType t)
         : IRNode(t) {
     }
-    virtual Expr mutate_expr(IRMutator *v) const = 0;
     Type type;
 };
 
+/** Combine one or more child hashes (or plain uint32_t fields) into a
+ * running hash, for use in the make() methods of Expr nodes below. Pass
+ * the result to IRNode::set_hash to fold in the node type and get the
+ * final hash - see the make() methods below for examples. */
+// @{
+HALIDE_ALWAYS_INLINE
+uint32_t combine_hash(uint32_t hash, uint32_t child_hash) {
+    return hash * 2654435761u + child_hash;
+}
+
+template<typename... Rest>
+HALIDE_ALWAYS_INLINE uint32_t combine_hash(uint32_t hash, uint32_t child_hash, Rest... rest) {
+    return combine_hash(combine_hash(hash, child_hash), rest...);
+}
+// @}
+
 /** We use the "curiously recurring template pattern" to avoid
    duplicated code in the IR Nodes. These classes live between the
-   abstract base classes and the actual IR Nodes in the
-   inheritance hierarchy. It provides an implementation of the
-   accept function necessary for the visitor pattern to work, and
-   a concrete instantiation of a unique IRNodeType per class. */
+   base classes and the actual IR Nodes in the inheritance
+   hierarchy. They provide a concrete instantiation of a unique
+   IRNodeType per class. */
 template<typename T>
 struct ExprNode : public BaseExprNode {
-    void accept(IRVisitor *v) const override;
-    Expr mutate_expr(IRMutator *v) const override;
     ExprNode()
         : BaseExprNode(T::_node_type) {
     }
-    ~ExprNode() override = default;
 };
 
 template<typename T>
 struct StmtNode : public BaseStmtNode {
-    void accept(IRVisitor *v) const override;
-    Stmt mutate_stmt(IRMutator *v) const override;
     StmtNode()
         : BaseStmtNode(T::_node_type) {
     }
-    ~StmtNode() override = default;
 };
 
 /** IR nodes are passed around opaque handles to them. This is a
@@ -189,7 +232,8 @@ struct IRHandle : public IntrusivePtr<const IRNode> {
     /** Dispatch to the correct visitor method for this node. E.g. if
      * this node is actually an Add node, then this will call
      * IRVisitor::visit(const Add *) */
-    void accept(IRVisitor *v) const {
+    template<typename Visitor>
+    void accept(Visitor *v) const {
         ptr->accept(v);
     }
 
@@ -298,7 +342,7 @@ struct Expr : public Internal::IRHandle {
     Expr(bfloat16_t x)
         : IRHandle(Internal::FloatImm::make(BFloat(16), (double)x)) {
     }
-#ifdef HALIDE_CPP_COMPILER_HAS_FLOAT16
+#if HALIDE_CPP_COMPILER_HAS_FLOAT16
     explicit Expr(_Float16 x)
         : IRHandle(Internal::FloatImm::make(Float(16), (double)x)) {
     }
@@ -326,6 +370,12 @@ struct Expr : public Internal::IRHandle {
     HALIDE_ALWAYS_INLINE
     Type type() const {
         return get()->type;
+    }
+
+    /** Get the cheap hash of this expression node. See IRNode::hash. */
+    HALIDE_ALWAYS_INLINE
+    uint32_t hash() const {
+        return get()->hash;
     }
 };
 
@@ -387,10 +437,43 @@ enum class MemoryType {
      * on Hexagon */
     VTCM,
 
-    /** AMX Tile register for X86. Any data that would be used in an AMX matrix
-     * multiplication must first be loaded into an AMX tile register. */
-    AMXTile,
+    /** Storage for a matrix tile, in whatever form the target's matrix unit
+     * keeps one: an AMX tile register on x86, or an NVIDIA tensor core
+     * fragment striped across the registers of the 32 lanes of a warp. Either
+     * way the layout is not architecturally specified, so the only legal
+     * accesses are the whole-tile ones a matrix unit provides - filling a
+     * tile, loading one from memory, storing one back, and multiplying a pair
+     * of them into a third. Which of those a given tile takes part in, and so
+     * which role it plays in the multiply, follows from how it is used. */
+    Tile,
+
+    /** GPU shared memory, written by an asynchronous copy instruction that
+     * moves data straight from global memory without routing it through
+     * registers. The only stores allowed to such an allocation are unpredicated
+     * copies of a whole number of 4, 8 or 16 byte chunks from a densely indexed
+     * global buffer, because that is all the hardware can do. On GPU APIs with
+     * no such instruction this is ordinary shared memory. */
+    GPUSharedAsync,
+
+    /** Deprecated alias for Tile, which covers the tile storage of every
+     * target's matrix unit rather than just x86's. */
+    AMXTile = Tile,
 };
+
+/** Whether a MemoryType places an allocation in GPU shared memory. */
+inline bool is_gpu_shared(MemoryType t) {
+    return t == MemoryType::GPUShared || t == MemoryType::GPUSharedAsync;
+}
+
+/** Whether a MemoryType is backed by tile-shaped storage with native 2D
+ * loads and stores. Generic optimizations that rewrite the structure of
+ * loads or stores (deinterleaving, strided-load staging, etc.) should
+ * skip allocations of these types — the IR for them is consumed by a
+ * dedicated lowering pass that requires the original 2D-shaped loads
+ * and stores to remain intact. */
+inline bool is_tile_memory_type(MemoryType t) {
+    return t == MemoryType::Tile;
+}
 
 namespace Internal {
 

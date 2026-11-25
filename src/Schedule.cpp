@@ -3,6 +3,7 @@
 #include "Function.h"
 #include "IR.h"
 #include "IRMutator.h"
+#include "IRVisitor.h"
 #include "Var.h"
 
 namespace {
@@ -235,48 +236,70 @@ struct FuncScheduleContents {
 
     LoopLevel store_level, compute_level, hoist_storage_level;
     std::vector<StorageDim> storage_dims;
-    std::vector<Bound> bounds;
+    std::vector<StorageSplit> storage_splits;
+    std::map<std::string, Bound> bounds;
     std::vector<Bound> estimates;
     std::map<std::string, Internal::FunctionPtr> wrappers;
     MemoryType memory_type = MemoryType::Auto;
+    // If this is supported by more than just cuda, this will need to be a
+    // map<DeviceAPI, int>, not just an int, so that the correct limit (or lack
+    // thereof) is picked up by each backend.
+    int gpu_max_registers = 0;
+    int gpu_min_resident_blocks = 0;
     bool memoized = false;
     bool async = false;
     // This is an extent of the ring buffer and expected to be a positive integer.
     Expr ring_buffer;
     Expr memoize_eviction_key;
+    // Static preconditions injected by change_type() that must hold for the
+    // retyped accumulation not to overflow. Each is a (condition, message) pair;
+    // a lowering pass turns them into assertions in the pipeline's initial
+    // assertion block (removed by the no_asserts target feature).
+    std::vector<std::pair<Expr, std::string>> type_change_checks;
 
     FuncScheduleContents()
         : store_level(LoopLevel::inlined()), compute_level(LoopLevel::inlined()), hoist_storage_level(LoopLevel::inlined()) {
     }
 
     // Pass an IRMutator through to all Exprs referenced in the FuncScheduleContents
-    void mutate(IRMutator *mutator) {
-        for (Bound &b : bounds) {
+    void mutate(IRMutator &mutator) {
+        for (StorageSplit &split : storage_splits) {
+            if (split.factor.defined()) {
+                split.factor = mutator(split.factor);
+            }
+        }
+        for (auto &entry : bounds) {
+            Bound &b = entry.second;
             if (b.min.defined()) {
-                b.min = mutator->mutate(b.min);
+                b.min = mutator(b.min);
             }
             if (b.extent.defined()) {
-                b.extent = mutator->mutate(b.extent);
+                b.extent = mutator(b.extent);
             }
             if (b.modulus.defined()) {
-                b.modulus = mutator->mutate(b.modulus);
+                b.modulus = mutator(b.modulus);
             }
             if (b.remainder.defined()) {
-                b.remainder = mutator->mutate(b.remainder);
+                b.remainder = mutator(b.remainder);
             }
         }
         for (Bound &b : estimates) {
             if (b.min.defined()) {
-                b.min = mutator->mutate(b.min);
+                b.min = mutator(b.min);
             }
             if (b.extent.defined()) {
-                b.extent = mutator->mutate(b.extent);
+                b.extent = mutator(b.extent);
             }
             if (b.modulus.defined()) {
-                b.modulus = mutator->mutate(b.modulus);
+                b.modulus = mutator(b.modulus);
             }
             if (b.remainder.defined()) {
-                b.remainder = mutator->mutate(b.remainder);
+                b.remainder = mutator(b.remainder);
+            }
+        }
+        for (auto &check : type_change_checks) {
+            if (check.first.defined()) {
+                check.first = mutator(check.first);
             }
         }
     }
@@ -307,29 +330,36 @@ struct StageScheduleContents {
     bool allow_race_conditions = false;
     bool atomic = false;
     bool override_atomic_associativity_test = false;
+    bool stream_stores = false;
+    // nullopt = stream all direct loads (except self); present = stream
+    // only the named Funcs (empty = the default, i.e. none).
+    std::optional<std::vector<std::string>> stream_loads_names = std::vector<std::string>{};
 
     StageScheduleContents()
         : fuse_level(FuseLoopLevel()) {
     }
 
     // Pass an IRMutator through to all Exprs referenced in the StageScheduleContents
-    void mutate(IRMutator *mutator) {
+    void mutate(IRMutator &mutator) {
         for (ReductionVariable &r : rvars) {
             if (r.min.defined()) {
-                r.min = mutator->mutate(r.min);
+                r.min = mutator(r.min);
             }
             if (r.extent.defined()) {
-                r.extent = mutator->mutate(r.extent);
+                r.extent = mutator(r.extent);
             }
         }
         for (Split &s : splits) {
             if (s.factor.defined()) {
-                s.factor = mutator->mutate(s.factor);
+                s.factor = mutator(s.factor);
+            }
+            if (s.align.defined()) {
+                s.align = mutator(s.align);
             }
         }
         for (PrefetchDirective &p : prefetches) {
             if (p.offset.defined()) {
-                p.offset = mutator->mutate(p.offset);
+                p.offset = mutator(p.offset);
             }
         }
     }
@@ -358,21 +388,28 @@ FuncSchedule FuncSchedule::deep_copy(
     copy.contents->compute_level.set(contents->compute_level);
     copy.contents->hoist_storage_level.set(contents->hoist_storage_level);
     copy.contents->storage_dims = contents->storage_dims;
+    copy.contents->storage_splits = contents->storage_splits;
     copy.contents->bounds = contents->bounds;
     copy.contents->estimates = contents->estimates;
     copy.contents->memory_type = contents->memory_type;
+    copy.contents->gpu_max_registers = contents->gpu_max_registers;
+    copy.contents->gpu_min_resident_blocks = contents->gpu_min_resident_blocks;
     copy.contents->memoized = contents->memoized;
     copy.contents->memoize_eviction_key = contents->memoize_eviction_key;
     copy.contents->async = contents->async;
     copy.contents->ring_buffer = contents->ring_buffer;
+    copy.contents->type_change_checks = contents->type_change_checks;
 
-    // Deep-copy wrapper functions.
+    // Deep-copy wrapper functions. In a partial deep-copy (e.g. cloning a
+    // single Func via clone_in), the wrapper Funcs may not be among the Funcs
+    // being copied. Those wrappers describe redirections for callers of the
+    // original Func and don't apply to the copy, so drop them.
     for (const auto &iter : contents->wrappers) {
-        FunctionPtr &copied_func = copied_map[iter.second];
-        internal_assert(copied_func.defined()) << Function(iter.second).name() << "\n";
-        copy.contents->wrappers[iter.first] = copied_func;
+        const auto &copied_func = copied_map.find(iter.second);
+        if (copied_func != copied_map.end()) {
+            copy.contents->wrappers[iter.first] = copied_func->second;
+        }
     }
-    internal_assert(copy.contents->wrappers.size() == contents->wrappers.size());
     return copy;
 }
 
@@ -382,6 +419,22 @@ MemoryType FuncSchedule::memory_type() const {
 
 MemoryType &FuncSchedule::memory_type() {
     return contents->memory_type;
+}
+
+int FuncSchedule::gpu_max_registers() const {
+    return contents->gpu_max_registers;
+}
+
+int &FuncSchedule::gpu_max_registers() {
+    return contents->gpu_max_registers;
+}
+
+int FuncSchedule::gpu_min_resident_blocks() const {
+    return contents->gpu_min_resident_blocks;
+}
+
+int &FuncSchedule::gpu_min_resident_blocks() {
+    return contents->gpu_min_resident_blocks;
 }
 
 bool &FuncSchedule::memoized() {
@@ -416,6 +469,14 @@ Expr &FuncSchedule::ring_buffer() const {
     return contents->ring_buffer;
 }
 
+const std::vector<std::pair<Expr, std::string>> &FuncSchedule::type_change_checks() const {
+    return contents->type_change_checks;
+}
+
+std::vector<std::pair<Expr, std::string>> &FuncSchedule::type_change_checks() {
+    return contents->type_change_checks;
+}
+
 std::vector<StorageDim> &FuncSchedule::storage_dims() {
     return contents->storage_dims;
 }
@@ -424,12 +485,40 @@ const std::vector<StorageDim> &FuncSchedule::storage_dims() const {
     return contents->storage_dims;
 }
 
-std::vector<Bound> &FuncSchedule::bounds() {
+std::vector<StorageSplit> &FuncSchedule::storage_splits() {
+    return contents->storage_splits;
+}
+
+const std::vector<StorageSplit> &FuncSchedule::storage_splits() const {
+    return contents->storage_splits;
+}
+
+std::map<std::string, Bound> &FuncSchedule::bounds() {
     return contents->bounds;
 }
 
-const std::vector<Bound> &FuncSchedule::bounds() const {
+const std::map<std::string, Bound> &FuncSchedule::bounds() const {
     return contents->bounds;
+}
+
+void merge_bound(std::map<std::string, Bound> &bounds, const Bound &b) {
+    auto [it, inserted] = bounds.try_emplace(b.var, b);
+    if (inserted) {
+        return;
+    }
+    Bound &existing = it->second;
+    if (b.min.defined()) {
+        existing.min = b.min;
+    }
+    if (b.extent.defined()) {
+        existing.extent = b.extent;
+    }
+    if (b.modulus.defined()) {
+        existing.modulus = b.modulus;
+    }
+    if (b.remainder.defined()) {
+        existing.remainder = b.remainder;
+    }
 }
 
 std::vector<Bound> &FuncSchedule::estimates() {
@@ -486,7 +575,13 @@ const LoopLevel &FuncSchedule::hoist_storage_level() const {
 }
 
 void FuncSchedule::accept(IRVisitor *visitor) const {
-    for (const Bound &b : bounds()) {
+    for (const StorageSplit &split : storage_splits()) {
+        if (split.factor.defined()) {
+            split.factor.accept(visitor);
+        }
+    }
+    for (const auto &entry : bounds()) {
+        const Bound &b = entry.second;
         if (b.min.defined()) {
             b.min.accept(visitor);
         }
@@ -521,7 +616,7 @@ void FuncSchedule::accept(IRVisitor *visitor) const {
 
 void FuncSchedule::mutate(IRMutator *mutator) {
     if (contents.defined()) {
-        contents->mutate(mutator);
+        contents->mutate(*mutator);
     }
 }
 
@@ -532,7 +627,8 @@ StageSchedule::StageSchedule()
 StageSchedule::StageSchedule(const std::vector<ReductionVariable> &rvars, const std::vector<Split> &splits,
                              const std::vector<Dim> &dims, const std::vector<PrefetchDirective> &prefetches,
                              const FuseLoopLevel &fuse_level, const std::vector<FusedPair> &fused_pairs,
-                             bool touched, bool allow_race_conditions, bool atomic, bool override_atomic_associativity_test)
+                             bool touched, bool allow_race_conditions, bool atomic, bool override_atomic_associativity_test,
+                             bool stream_stores, const std::optional<std::vector<std::string>> &stream_loads_names)
     : contents(new StageScheduleContents) {
     contents->rvars = rvars;
     contents->splits = splits;
@@ -544,6 +640,8 @@ StageSchedule::StageSchedule(const std::vector<ReductionVariable> &rvars, const 
     contents->allow_race_conditions = allow_race_conditions;
     contents->atomic = atomic;
     contents->override_atomic_associativity_test = override_atomic_associativity_test;
+    contents->stream_stores = stream_stores;
+    contents->stream_loads_names = stream_loads_names;
 }
 
 StageSchedule StageSchedule::get_copy() const {
@@ -559,6 +657,8 @@ StageSchedule StageSchedule::get_copy() const {
     copy.contents->allow_race_conditions = contents->allow_race_conditions;
     copy.contents->atomic = contents->atomic;
     copy.contents->override_atomic_associativity_test = contents->override_atomic_associativity_test;
+    copy.contents->stream_stores = contents->stream_stores;
+    copy.contents->stream_loads_names = contents->stream_loads_names;
     return copy;
 }
 
@@ -642,6 +742,22 @@ bool StageSchedule::override_atomic_associativity_test() const {
     return contents->override_atomic_associativity_test;
 }
 
+bool &StageSchedule::stream_stores() {
+    return contents->stream_stores;
+}
+
+bool StageSchedule::stream_stores() const {
+    return contents->stream_stores;
+}
+
+std::optional<std::vector<std::string>> &StageSchedule::stream_loads_names() {
+    return contents->stream_loads_names;
+}
+
+const std::optional<std::vector<std::string>> &StageSchedule::stream_loads_names() const {
+    return contents->stream_loads_names;
+}
+
 void StageSchedule::accept(IRVisitor *visitor) const {
     for (const ReductionVariable &r : rvars()) {
         if (r.min.defined()) {
@@ -655,6 +771,9 @@ void StageSchedule::accept(IRVisitor *visitor) const {
         if (s.factor.defined()) {
             s.factor.accept(visitor);
         }
+        if (s.align.defined()) {
+            s.align.accept(visitor);
+        }
     }
     for (const PrefetchDirective &p : prefetches()) {
         if (p.offset.defined()) {
@@ -665,7 +784,7 @@ void StageSchedule::accept(IRVisitor *visitor) const {
 
 void StageSchedule::mutate(IRMutator *mutator) {
     if (contents.defined()) {
-        contents->mutate(mutator);
+        contents->mutate(*mutator);
     }
 }
 

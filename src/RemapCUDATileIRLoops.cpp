@@ -39,21 +39,13 @@ class RemapCUDATileIRLoops : public IRMutator {
     }
 
     Stmt visit(const Allocate *op) override {
-        // Tile IR has no shared memory yet. Re-route shared allocations
-        // through MemoryType::Stack so FuseGPUThreadLoops leaves them
-        // inside the kernel body; the Tile IR codegen then promotes
-        // those whose every Load/Store is a loop-invariant full-tile
-        // access into pure SSA register tiles (no global storage,
-        // threaded through enclosing serial-For iter_args). Allocates
-        // that don't fit that pattern stay Heap and get hoisted to a
-        // host-side device_malloc as before.
-        if (in_cuda_tile_ir &&
-            op->memory_type != MemoryType::Heap &&
-            op->memory_type != MemoryType::Stack) {
-            debug(2) << "RemapCUDATileIRLoops: forcing " << op->name
-                     << " to MemoryType::Stack (register-tile candidate)\n";
+        // Tile IR has no shared memory. Let FuseGPUThreadLoops place these
+        // as it does allocations inside thread loops: in registers if
+        // constant-sized, otherwise in a per-block slice of a heap
+        // allocation.
+        if (in_cuda_tile_ir && is_gpu_shared(op->memory_type)) {
             Stmt body = mutate(op->body);
-            return Allocate::make(op->name, op->type, MemoryType::Stack,
+            return Allocate::make(op->name, op->type, MemoryType::Auto,
                                   op->extents, op->condition, body,
                                   op->new_expr, op->free_function,
                                   op->padding);
@@ -118,7 +110,7 @@ class RemapCUDATileIRLoops : public IRMutator {
 }  // namespace
 
 Stmt remap_cuda_tile_ir_loops(const Stmt &s) {
-    return RemapCUDATileIRLoops().mutate(s);
+    return RemapCUDATileIRLoops()(s);
 }
 
 }  // namespace Internal

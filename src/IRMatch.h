@@ -17,6 +17,8 @@
 namespace Halide {
 namespace Internal {
 
+class Simplify;
+
 /** Does the first expression have the same structure as the second?
  * Variables in the first expression with the name * are interpreted
  * as wildcards, and their matching equivalent in the second
@@ -54,8 +56,6 @@ bool expr_match(const Expr &pattern, const Expr &expr, std::map<std::string, Exp
  * for substituting the results of expr_match into a pattern expression. */
 Expr with_lanes(const Expr &x, int lanes);
 
-void expr_match_test();
-
 /** An alternative template-metaprogramming approach to expression
  * matching. Potentially more efficient. We lift the expression
  * pattern into a type, and then use force-inlined functions to
@@ -73,7 +73,7 @@ namespace IRMatcher {
 
 constexpr int max_wild = 6;
 
-static const halide_type_t i64_type = {halide_type_int, 64, 1};
+static const Type i64_type = {halide_type_int, 64, 1};
 
 /** To save stack space, the matcher objects are largely stateless and
  * immutable. This state object is built up during matching and then
@@ -83,11 +83,11 @@ struct MatcherState {
     const BaseExprNode *bindings[max_wild];
     halide_scalar_value_t bound_const[max_wild];
 
-    // values of the lanes field with special meaning.
-    static constexpr uint16_t signed_integer_overflow = 0x8000;
-    static constexpr uint16_t special_values_mask = 0x8000;  // currently only one
+    Type bound_const_type[max_wild];
 
-    halide_type_t bound_const_type[max_wild];
+    // The simplifier running the match, if any. Predicates that consult
+    // learned facts (can_prove, min_diff, in_range, ...) require it.
+    Simplify *simplifier = nullptr;
 
     HALIDE_ALWAYS_INLINE
     void set_binding(int i, const BaseExprNode &n) noexcept {
@@ -100,74 +100,58 @@ struct MatcherState {
     }
 
     HALIDE_ALWAYS_INLINE
-    void set_bound_const(int i, int64_t s, halide_type_t t) noexcept {
+    void set_bound_const(int i, int64_t s, Type t) noexcept {
         bound_const[i].u.i64 = s;
         bound_const_type[i] = t;
     }
 
     HALIDE_ALWAYS_INLINE
-    void set_bound_const(int i, uint64_t u, halide_type_t t) noexcept {
+    void set_bound_const(int i, uint64_t u, Type t) noexcept {
         bound_const[i].u.u64 = u;
         bound_const_type[i] = t;
     }
 
     HALIDE_ALWAYS_INLINE
-    void set_bound_const(int i, double f, halide_type_t t) noexcept {
+    void set_bound_const(int i, double f, Type t) noexcept {
         bound_const[i].u.f64 = f;
         bound_const_type[i] = t;
     }
 
     HALIDE_ALWAYS_INLINE
-    void set_bound_const(int i, halide_scalar_value_t val, halide_type_t t) noexcept {
+    void set_bound_const(int i, halide_scalar_value_t val, Type t) noexcept {
         bound_const[i] = val;
         bound_const_type[i] = t;
     }
 
     HALIDE_ALWAYS_INLINE
-    void get_bound_const(int i, halide_scalar_value_t &val, halide_type_t &type) const noexcept {
+    void get_bound_const(int i, halide_scalar_value_t &val, Type &type) const noexcept {
         val = bound_const[i];
         type = bound_const_type[i];
     }
 
     HALIDE_ALWAYS_INLINE
-    // NOLINTNEXTLINE(modernize-use-equals-default): Can't use `= default`; clang-tidy complains about noexcept mismatch
-    MatcherState() noexcept {
-    }
+    MatcherState() noexcept = default;
 };
 
 template<typename T,
-         typename = typename std::remove_reference<T>::type::pattern_tag>
+         typename = typename std::remove_reference_t<T>::pattern_tag>
 struct enable_if_pattern {
     struct type {};
 };
 
 template<typename T>
 struct bindings {
-    constexpr static uint32_t mask = std::remove_reference<T>::type::binds;
+    constexpr static uint32_t mask = std::remove_reference_t<T>::binds;
 };
 
-inline HALIDE_NEVER_INLINE Expr make_const_special_expr(halide_type_t ty) {
-    const uint16_t flags = ty.lanes & MatcherState::special_values_mask;
-    ty.lanes &= ~MatcherState::special_values_mask;
-    if (flags & MatcherState::signed_integer_overflow) {
-        return make_signed_integer_overflow(ty);
-    }
-    // unreachable
-    return Expr();
-}
-
 HALIDE_ALWAYS_INLINE
-Expr make_const_expr(halide_scalar_value_t val, halide_type_t ty) {
-    halide_type_t scalar_type = ty;
-    if (scalar_type.lanes & MatcherState::special_values_mask) {
-        return make_const_special_expr(scalar_type);
-    }
-
-    const int lanes = scalar_type.lanes;
-    scalar_type.lanes = 1;
+Expr make_const_expr(halide_scalar_value_t val, Type ty) {
+    Type scalar_type = ty;
+    const int lanes = scalar_type.lanes();
+    scalar_type = scalar_type.with_lanes(1);
 
     Expr e;
-    switch (scalar_type.code) {
+    switch (scalar_type.code()) {
     case halide_type_int:
         e = IntImm::make(scalar_type, val.u.i64);
         break;
@@ -207,7 +191,7 @@ struct SpecificExpr {
     }
 
     HALIDE_ALWAYS_INLINE
-    Expr make(MatcherState &state, halide_type_t type_hint) const {
+    Expr make(MatcherState &state, Type type_hint) const {
         return Expr(&expr);
     }
 
@@ -242,9 +226,9 @@ struct WildConstInt {
         int64_t value = ((const IntImm *)op)->value;
         if (bound & binds) {
             halide_scalar_value_t val;
-            halide_type_t type;
+            Type type;
             state.get_bound_const(i, val, type);
-            return (halide_type_t)e.type == type && value == val.u.i64;
+            return type == e.type && value == val.u.i64;
         }
         state.set_bound_const(i, value, e.type);
         return true;
@@ -255,7 +239,7 @@ struct WildConstInt {
         static_assert(i >= 0 && i < max_wild, "Wild with out-of-range index");
         if (bound & binds) {
             halide_scalar_value_t val;
-            halide_type_t type;
+            Type type;
             state.get_bound_const(i, val, type);
             return type == i64_type && value == val.u.i64;
         }
@@ -264,18 +248,18 @@ struct WildConstInt {
     }
 
     HALIDE_ALWAYS_INLINE
-    Expr make(MatcherState &state, halide_type_t type_hint) const {
+    Expr make(MatcherState &state, Type type_hint) const {
         halide_scalar_value_t val;
-        halide_type_t type;
+        Type type;
         state.get_bound_const(i, val, type);
         return make_const_expr(val, type);
     }
 
     constexpr static bool foldable = true;
 
-    HALIDE_ALWAYS_INLINE
-    void make_folded_const(halide_scalar_value_t &val, halide_type_t &ty, MatcherState &state) const {
+    [[nodiscard]] HALIDE_ALWAYS_INLINE bool make_folded_const(halide_scalar_value_t &val, Type &ty, MatcherState &state) const {
         state.get_bound_const(i, val, ty);
+        return false;
     }
 };
 
@@ -308,27 +292,27 @@ struct WildConstUInt {
         uint64_t value = ((const UIntImm *)op)->value;
         if (bound & binds) {
             halide_scalar_value_t val;
-            halide_type_t type;
+            Type type;
             state.get_bound_const(i, val, type);
-            return (halide_type_t)e.type == type && value == val.u.u64;
+            return type == e.type && value == val.u.u64;
         }
         state.set_bound_const(i, value, e.type);
         return true;
     }
 
     HALIDE_ALWAYS_INLINE
-    Expr make(MatcherState &state, halide_type_t type_hint) const {
+    Expr make(MatcherState &state, Type type_hint) const {
         halide_scalar_value_t val;
-        halide_type_t type;
+        Type type;
         state.get_bound_const(i, val, type);
         return make_const_expr(val, type);
     }
 
     constexpr static bool foldable = true;
 
-    HALIDE_ALWAYS_INLINE
-    void make_folded_const(halide_scalar_value_t &val, halide_type_t &ty, MatcherState &state) const noexcept {
+    [[nodiscard]] HALIDE_ALWAYS_INLINE bool make_folded_const(halide_scalar_value_t &val, Type &ty, MatcherState &state) const noexcept {
         state.get_bound_const(i, val, ty);
+        return false;
     }
 };
 
@@ -361,27 +345,27 @@ struct WildConstFloat {
         double value = ((const FloatImm *)op)->value;
         if (bound & binds) {
             halide_scalar_value_t val;
-            halide_type_t type;
+            Type type;
             state.get_bound_const(i, val, type);
-            return (halide_type_t)e.type == type && value == val.u.f64;
+            return type == e.type && value == val.u.f64;
         }
         state.set_bound_const(i, value, e.type);
         return true;
     }
 
     HALIDE_ALWAYS_INLINE
-    Expr make(MatcherState &state, halide_type_t type_hint) const {
+    Expr make(MatcherState &state, Type type_hint) const {
         halide_scalar_value_t val;
-        halide_type_t type;
+        Type type;
         state.get_bound_const(i, val, type);
         return make_const_expr(val, type);
     }
 
     constexpr static bool foldable = true;
 
-    HALIDE_ALWAYS_INLINE
-    void make_folded_const(halide_scalar_value_t &val, halide_type_t &ty, MatcherState &state) const noexcept {
+    [[nodiscard]] HALIDE_ALWAYS_INLINE bool make_folded_const(halide_scalar_value_t &val, Type &ty, MatcherState &state) const noexcept {
         state.get_bound_const(i, val, ty);
+        return false;
     }
 };
 
@@ -428,18 +412,27 @@ struct WildConst {
     }
 
     HALIDE_ALWAYS_INLINE
-    Expr make(MatcherState &state, halide_type_t type_hint) const {
+    Expr make(MatcherState &state, Type type_hint) const {
         halide_scalar_value_t val;
-        halide_type_t type;
+        Type type;
         state.get_bound_const(i, val, type);
         return make_const_expr(val, type);
     }
 
+    // The matched value itself, no IR built. Integer constants only.
+    HALIDE_ALWAYS_INLINE
+    int64_t bound_const_int(MatcherState &state) const noexcept {
+        halide_scalar_value_t val;
+        Type type;
+        state.get_bound_const(i, val, type);
+        return val.u.i64;
+    }
+
     constexpr static bool foldable = true;
 
-    HALIDE_ALWAYS_INLINE
-    void make_folded_const(halide_scalar_value_t &val, halide_type_t &ty, MatcherState &state) const noexcept {
+    [[nodiscard]] HALIDE_ALWAYS_INLINE bool make_folded_const(halide_scalar_value_t &val, Type &ty, MatcherState &state) const noexcept {
         state.get_bound_const(i, val, ty);
+        return false;
     }
 };
 
@@ -470,7 +463,14 @@ struct Wild {
     }
 
     HALIDE_ALWAYS_INLINE
-    Expr make(MatcherState &state, halide_type_t type_hint) const {
+    Expr make(MatcherState &state, Type type_hint) const {
+        return state.get_binding(i);
+    }
+
+    // The bound node itself. Unlike make() this doesn't even touch a reference
+    // count, which lets predicates inspect what matched for free.
+    HALIDE_ALWAYS_INLINE
+    const BaseExprNode *bound_node(MatcherState &state) const noexcept {
         return state.get_binding(i);
     }
 
@@ -479,7 +479,12 @@ struct Wild {
 
 template<int i>
 std::ostream &operator<<(std::ostream &s, const Wild<i> &op) {
-    s << "_" << i;
+    constexpr const char *names[] = {"x", "y", "z", "w", "u", "v"};
+    if constexpr (i < std::size(names)) {
+        s << names[i];
+    } else {
+        s << "_" << i;
+    }
     return s;
 }
 
@@ -528,17 +533,22 @@ struct IntLiteral {
         return v == b.v;
     }
 
+    // The literal value itself, no IR built.
     HALIDE_ALWAYS_INLINE
-    Expr make(MatcherState &state, halide_type_t type_hint) const {
+    int64_t bound_const_int(MatcherState &state) const noexcept {
+        return v;
+    }
+
+    HALIDE_ALWAYS_INLINE
+    Expr make(MatcherState &state, Type type_hint) const {
         return make_const(type_hint, v);
     }
 
     constexpr static bool foldable = true;
 
-    HALIDE_ALWAYS_INLINE
-    void make_folded_const(halide_scalar_value_t &val, halide_type_t &ty, MatcherState &state) const noexcept {
+    [[nodiscard]] HALIDE_ALWAYS_INLINE bool make_folded_const(halide_scalar_value_t &val, Type &ty, MatcherState &state) const noexcept {
         // Assume type is already correct
-        switch (ty.code) {
+        switch (ty.code()) {
         case halide_type_int:
             val.u.i64 = v;
             break;
@@ -553,6 +563,7 @@ struct IntLiteral {
             // Unreachable
             ;
         }
+        return false;
     }
 };
 
@@ -563,7 +574,7 @@ HALIDE_ALWAYS_INLINE int64_t unwrap(IntLiteral t) {
 // Convert a provided pattern, expr, or constant int into the internal
 // representation we use in the matcher trees.
 template<typename T,
-         typename = typename std::decay<T>::type::pattern_tag>
+         typename = typename std::decay_t<T>::pattern_tag>
 HALIDE_ALWAYS_INLINE T pattern_arg(T t) {
     return t;
 }
@@ -604,13 +615,13 @@ inline std::ostream &operator<<(std::ostream &s, const IntLiteral &op) {
 }
 
 template<typename Op>
-int64_t constant_fold_bin_op(halide_type_t &, int64_t, int64_t) noexcept;
+int64_t constant_fold_bin_op(Type &, int64_t, int64_t, bool &) noexcept;
 
 template<typename Op>
-uint64_t constant_fold_bin_op(halide_type_t &, uint64_t, uint64_t) noexcept;
+uint64_t constant_fold_bin_op(Type &, uint64_t, uint64_t, bool &) noexcept;
 
 template<typename Op>
-double constant_fold_bin_op(halide_type_t &, double, double) noexcept;
+double constant_fold_bin_op(Type &, double, double, bool &) noexcept;
 
 constexpr bool commutative(IRNodeType t) {
     return (t == IRNodeType::Add ||
@@ -660,51 +671,48 @@ struct BinOp {
 
     constexpr static bool foldable = A::foldable && B::foldable;
 
-    HALIDE_ALWAYS_INLINE
-    void make_folded_const(halide_scalar_value_t &val, halide_type_t &ty, MatcherState &state) const noexcept {
+    [[nodiscard]] HALIDE_ALWAYS_INLINE bool make_folded_const(halide_scalar_value_t &val, Type &ty, MatcherState &state) const noexcept {
+        bool overflow = false;
         halide_scalar_value_t val_a, val_b;
         if (std::is_same_v<A, IntLiteral>) {
-            b.make_folded_const(val_b, ty, state);
+            overflow |= b.make_folded_const(val_b, ty, state);
             if ((std::is_same_v<Op, And> && val_b.u.u64 == 0) ||
                 (std::is_same_v<Op, Or> && val_b.u.u64 == 1)) {
                 // Short circuit
                 val = val_b;
-                return;
+                return overflow;
             }
-            const uint16_t l = ty.lanes;
-            a.make_folded_const(val_a, ty, state);
-            ty.lanes |= l;  // Make sure the overflow bits are sticky
+            overflow |= a.make_folded_const(val_a, ty, state);
         } else {
-            a.make_folded_const(val_a, ty, state);
+            overflow |= a.make_folded_const(val_a, ty, state);
             if ((std::is_same_v<Op, And> && val_a.u.u64 == 0) ||
                 (std::is_same_v<Op, Or> && val_a.u.u64 == 1)) {
                 // Short circuit
                 val = val_a;
-                return;
+                return overflow;
             }
-            const uint16_t l = ty.lanes;
-            b.make_folded_const(val_b, ty, state);
-            ty.lanes |= l;
+            overflow |= b.make_folded_const(val_b, ty, state);
         }
-        switch (ty.code) {
+        switch (ty.code()) {
         case halide_type_int:
-            val.u.i64 = constant_fold_bin_op<Op>(ty, val_a.u.i64, val_b.u.i64);
+            val.u.i64 = constant_fold_bin_op<Op>(ty, val_a.u.i64, val_b.u.i64, overflow);
             break;
         case halide_type_uint:
-            val.u.u64 = constant_fold_bin_op<Op>(ty, val_a.u.u64, val_b.u.u64);
+            val.u.u64 = constant_fold_bin_op<Op>(ty, val_a.u.u64, val_b.u.u64, overflow);
             break;
         case halide_type_float:
         case halide_type_bfloat:
-            val.u.f64 = constant_fold_bin_op<Op>(ty, val_a.u.f64, val_b.u.f64);
+            val.u.f64 = constant_fold_bin_op<Op>(ty, val_a.u.f64, val_b.u.f64, overflow);
             break;
         default:
             // unreachable
             ;
         }
+        return overflow;
     }
 
     HALIDE_ALWAYS_INLINE
-    Expr make(MatcherState &state, halide_type_t type_hint) const noexcept {
+    Expr make(MatcherState &state, Type type_hint) const {
         Expr ea, eb;
         if (std::is_same_v<A, IntLiteral>) {
             eb = b.make(state, type_hint);
@@ -762,23 +770,19 @@ struct CmpOp {
 
     constexpr static bool foldable = A::foldable && B::foldable;
 
-    HALIDE_ALWAYS_INLINE
-    void make_folded_const(halide_scalar_value_t &val, halide_type_t &ty, MatcherState &state) const noexcept {
+    [[nodiscard]] HALIDE_ALWAYS_INLINE bool make_folded_const(halide_scalar_value_t &val, Type &ty, MatcherState &state) const noexcept {
+        bool overflow = false;
         halide_scalar_value_t val_a, val_b;
         // If one side is an untyped const, evaluate the other side first to get a type hint.
         if (std::is_same_v<A, IntLiteral>) {
-            b.make_folded_const(val_b, ty, state);
-            const uint16_t l = ty.lanes;
-            a.make_folded_const(val_a, ty, state);
-            ty.lanes |= l;
+            overflow |= b.make_folded_const(val_b, ty, state);
+            overflow |= a.make_folded_const(val_a, ty, state);
         } else {
-            a.make_folded_const(val_a, ty, state);
-            const uint16_t l = ty.lanes;
-            b.make_folded_const(val_b, ty, state);
-            ty.lanes |= l;
+            overflow |= a.make_folded_const(val_a, ty, state);
+            overflow |= b.make_folded_const(val_b, ty, state);
         }
 
-        switch (ty.code) {
+        switch (ty.code()) {
         case halide_type_int:
             val.u.u64 = constant_fold_cmp_op<Op>(val_a.u.i64, val_b.u.i64);
             break;
@@ -793,12 +797,12 @@ struct CmpOp {
             // unreachable
             ;
         }
-        ty.code = halide_type_uint;
-        ty.bits = 1;
+        ty = Bool(ty.lanes());
+        return overflow;
     }
 
     HALIDE_ALWAYS_INLINE
-    Expr make(MatcherState &state, halide_type_t type_hint) const {
+    Expr make(MatcherState &state, Type type_hint) const {
         // If one side is an untyped const, evaluate the other side first to get a type hint.
         Expr ea, eb;
         if (std::is_same_v<A, IntLiteral>) {
@@ -917,21 +921,21 @@ HALIDE_ALWAYS_INLINE auto add(A &&a, B &&b) -> decltype(IRMatcher::operator+(a, 
 }
 
 template<>
-HALIDE_ALWAYS_INLINE int64_t constant_fold_bin_op<Add>(halide_type_t &t, int64_t a, int64_t b) noexcept {
-    t.lanes |= ((t.bits >= 32) && add_would_overflow(t.bits, a, b)) ? MatcherState::signed_integer_overflow : 0;
-    int dead_bits = 64 - t.bits;
+HALIDE_ALWAYS_INLINE int64_t constant_fold_bin_op<Add>(Type &t, int64_t a, int64_t b, bool &overflow) noexcept {
+    overflow |= (t.bits() >= 32) && add_would_overflow(t.bits(), a, b);
+    int dead_bits = 64 - t.bits();
     // Drop the high bits then sign-extend them back
     return int64_t((uint64_t(a) + uint64_t(b)) << dead_bits) >> dead_bits;
 }
 
 template<>
-HALIDE_ALWAYS_INLINE uint64_t constant_fold_bin_op<Add>(halide_type_t &t, uint64_t a, uint64_t b) noexcept {
+HALIDE_ALWAYS_INLINE uint64_t constant_fold_bin_op<Add>(Type &t, uint64_t a, uint64_t b, bool &overflow) noexcept {
     uint64_t ones = (uint64_t)(-1);
-    return (a + b) & (ones >> (64 - t.bits));
+    return (a + b) & (ones >> (64 - t.bits()));
 }
 
 template<>
-HALIDE_ALWAYS_INLINE double constant_fold_bin_op<Add>(halide_type_t &t, double a, double b) noexcept {
+HALIDE_ALWAYS_INLINE double constant_fold_bin_op<Add>(Type &t, double a, double b, bool &overflow) noexcept {
     return a + b;
 }
 
@@ -950,21 +954,21 @@ HALIDE_ALWAYS_INLINE auto sub(A &&a, B &&b) -> decltype(IRMatcher::operator-(a, 
 }
 
 template<>
-HALIDE_ALWAYS_INLINE int64_t constant_fold_bin_op<Sub>(halide_type_t &t, int64_t a, int64_t b) noexcept {
-    t.lanes |= ((t.bits >= 32) && sub_would_overflow(t.bits, a, b)) ? MatcherState::signed_integer_overflow : 0;
+HALIDE_ALWAYS_INLINE int64_t constant_fold_bin_op<Sub>(Type &t, int64_t a, int64_t b, bool &overflow) noexcept {
+    overflow |= (t.bits() >= 32) && sub_would_overflow(t.bits(), a, b);
     // Drop the high bits then sign-extend them back
-    int dead_bits = 64 - t.bits;
+    int dead_bits = 64 - t.bits();
     return int64_t((uint64_t(a) - uint64_t(b)) << dead_bits) >> dead_bits;
 }
 
 template<>
-HALIDE_ALWAYS_INLINE uint64_t constant_fold_bin_op<Sub>(halide_type_t &t, uint64_t a, uint64_t b) noexcept {
+HALIDE_ALWAYS_INLINE uint64_t constant_fold_bin_op<Sub>(Type &t, uint64_t a, uint64_t b, bool &overflow) noexcept {
     uint64_t ones = (uint64_t)(-1);
-    return (a - b) & (ones >> (64 - t.bits));
+    return (a - b) & (ones >> (64 - t.bits()));
 }
 
 template<>
-HALIDE_ALWAYS_INLINE double constant_fold_bin_op<Sub>(halide_type_t &t, double a, double b) noexcept {
+HALIDE_ALWAYS_INLINE double constant_fold_bin_op<Sub>(Type &t, double a, double b, bool &overflow) noexcept {
     return a - b;
 }
 
@@ -983,21 +987,21 @@ HALIDE_ALWAYS_INLINE auto mul(A &&a, B &&b) -> decltype(IRMatcher::operator*(a, 
 }
 
 template<>
-HALIDE_ALWAYS_INLINE int64_t constant_fold_bin_op<Mul>(halide_type_t &t, int64_t a, int64_t b) noexcept {
-    t.lanes |= ((t.bits >= 32) && mul_would_overflow(t.bits, a, b)) ? MatcherState::signed_integer_overflow : 0;
-    int dead_bits = 64 - t.bits;
+HALIDE_ALWAYS_INLINE int64_t constant_fold_bin_op<Mul>(Type &t, int64_t a, int64_t b, bool &overflow) noexcept {
+    overflow |= (t.bits() >= 32) && mul_would_overflow(t.bits(), a, b);
+    int dead_bits = 64 - t.bits();
     // Drop the high bits then sign-extend them back
     return int64_t((uint64_t(a) * uint64_t(b)) << dead_bits) >> dead_bits;
 }
 
 template<>
-HALIDE_ALWAYS_INLINE uint64_t constant_fold_bin_op<Mul>(halide_type_t &t, uint64_t a, uint64_t b) noexcept {
+HALIDE_ALWAYS_INLINE uint64_t constant_fold_bin_op<Mul>(Type &t, uint64_t a, uint64_t b, bool &overflow) noexcept {
     uint64_t ones = (uint64_t)(-1);
-    return (a * b) & (ones >> (64 - t.bits));
+    return (a * b) & (ones >> (64 - t.bits()));
 }
 
 template<>
-HALIDE_ALWAYS_INLINE double constant_fold_bin_op<Mul>(halide_type_t &t, double a, double b) noexcept {
+HALIDE_ALWAYS_INLINE double constant_fold_bin_op<Mul>(Type &t, double a, double b, bool &overflow) noexcept {
     return a * b;
 }
 
@@ -1014,17 +1018,17 @@ HALIDE_ALWAYS_INLINE auto div(A &&a, B &&b) -> decltype(IRMatcher::operator/(a, 
 }
 
 template<>
-HALIDE_ALWAYS_INLINE int64_t constant_fold_bin_op<Div>(halide_type_t &t, int64_t a, int64_t b) noexcept {
+HALIDE_ALWAYS_INLINE int64_t constant_fold_bin_op<Div>(Type &t, int64_t a, int64_t b, bool &overflow) noexcept {
     return div_imp(a, b);
 }
 
 template<>
-HALIDE_ALWAYS_INLINE uint64_t constant_fold_bin_op<Div>(halide_type_t &t, uint64_t a, uint64_t b) noexcept {
+HALIDE_ALWAYS_INLINE uint64_t constant_fold_bin_op<Div>(Type &t, uint64_t a, uint64_t b, bool &overflow) noexcept {
     return div_imp(a, b);
 }
 
 template<>
-HALIDE_ALWAYS_INLINE double constant_fold_bin_op<Div>(halide_type_t &t, double a, double b) noexcept {
+HALIDE_ALWAYS_INLINE double constant_fold_bin_op<Div>(Type &t, double a, double b, bool &overflow) noexcept {
     return div_imp(a, b);
 }
 
@@ -1043,17 +1047,17 @@ HALIDE_ALWAYS_INLINE auto mod(A &&a, B &&b) -> decltype(IRMatcher::operator%(a, 
 }
 
 template<>
-HALIDE_ALWAYS_INLINE int64_t constant_fold_bin_op<Mod>(halide_type_t &t, int64_t a, int64_t b) noexcept {
+HALIDE_ALWAYS_INLINE int64_t constant_fold_bin_op<Mod>(Type &t, int64_t a, int64_t b, bool &overflow) noexcept {
     return mod_imp(a, b);
 }
 
 template<>
-HALIDE_ALWAYS_INLINE uint64_t constant_fold_bin_op<Mod>(halide_type_t &t, uint64_t a, uint64_t b) noexcept {
+HALIDE_ALWAYS_INLINE uint64_t constant_fold_bin_op<Mod>(Type &t, uint64_t a, uint64_t b, bool &overflow) noexcept {
     return mod_imp(a, b);
 }
 
 template<>
-HALIDE_ALWAYS_INLINE double constant_fold_bin_op<Mod>(halide_type_t &t, double a, double b) noexcept {
+HALIDE_ALWAYS_INLINE double constant_fold_bin_op<Mod>(Type &t, double a, double b, bool &overflow) noexcept {
     return mod_imp(a, b);
 }
 
@@ -1065,17 +1069,17 @@ HALIDE_ALWAYS_INLINE auto min(A &&a, B &&b) noexcept -> BinOp<Min, decltype(patt
 }
 
 template<>
-HALIDE_ALWAYS_INLINE int64_t constant_fold_bin_op<Min>(halide_type_t &t, int64_t a, int64_t b) noexcept {
+HALIDE_ALWAYS_INLINE int64_t constant_fold_bin_op<Min>(Type &t, int64_t a, int64_t b, bool &overflow) noexcept {
     return std::min(a, b);
 }
 
 template<>
-HALIDE_ALWAYS_INLINE uint64_t constant_fold_bin_op<Min>(halide_type_t &t, uint64_t a, uint64_t b) noexcept {
+HALIDE_ALWAYS_INLINE uint64_t constant_fold_bin_op<Min>(Type &t, uint64_t a, uint64_t b, bool &overflow) noexcept {
     return std::min(a, b);
 }
 
 template<>
-HALIDE_ALWAYS_INLINE double constant_fold_bin_op<Min>(halide_type_t &t, double a, double b) noexcept {
+HALIDE_ALWAYS_INLINE double constant_fold_bin_op<Min>(Type &t, double a, double b, bool &overflow) noexcept {
     return std::min(a, b);
 }
 
@@ -1087,17 +1091,17 @@ HALIDE_ALWAYS_INLINE auto max(A &&a, B &&b) noexcept -> BinOp<Max, decltype(patt
 }
 
 template<>
-HALIDE_ALWAYS_INLINE int64_t constant_fold_bin_op<Max>(halide_type_t &t, int64_t a, int64_t b) noexcept {
+HALIDE_ALWAYS_INLINE int64_t constant_fold_bin_op<Max>(Type &t, int64_t a, int64_t b, bool &overflow) noexcept {
     return std::max(a, b);
 }
 
 template<>
-HALIDE_ALWAYS_INLINE uint64_t constant_fold_bin_op<Max>(halide_type_t &t, uint64_t a, uint64_t b) noexcept {
+HALIDE_ALWAYS_INLINE uint64_t constant_fold_bin_op<Max>(Type &t, uint64_t a, uint64_t b, bool &overflow) noexcept {
     return std::max(a, b);
 }
 
 template<>
-HALIDE_ALWAYS_INLINE double constant_fold_bin_op<Max>(halide_type_t &t, double a, double b) noexcept {
+HALIDE_ALWAYS_INLINE double constant_fold_bin_op<Max>(Type &t, double a, double b, bool &overflow) noexcept {
     return std::max(a, b);
 }
 
@@ -1262,17 +1266,17 @@ HALIDE_ALWAYS_INLINE auto or_op(A &&a, B &&b) -> decltype(IRMatcher::operator||(
 }
 
 template<>
-HALIDE_ALWAYS_INLINE int64_t constant_fold_bin_op<Or>(halide_type_t &t, int64_t a, int64_t b) noexcept {
+HALIDE_ALWAYS_INLINE int64_t constant_fold_bin_op<Or>(Type &t, int64_t a, int64_t b, bool &overflow) noexcept {
     return (a | b) & 1;
 }
 
 template<>
-HALIDE_ALWAYS_INLINE uint64_t constant_fold_bin_op<Or>(halide_type_t &t, uint64_t a, uint64_t b) noexcept {
+HALIDE_ALWAYS_INLINE uint64_t constant_fold_bin_op<Or>(Type &t, uint64_t a, uint64_t b, bool &overflow) noexcept {
     return (a | b) & 1;
 }
 
 template<>
-HALIDE_ALWAYS_INLINE double constant_fold_bin_op<Or>(halide_type_t &t, double a, double b) noexcept {
+HALIDE_ALWAYS_INLINE double constant_fold_bin_op<Or>(Type &t, double a, double b, bool &overflow) noexcept {
     // Unreachable, as it would be a type mismatch.
     return 0;
 }
@@ -1288,17 +1292,17 @@ HALIDE_ALWAYS_INLINE auto and_op(A &&a, B &&b) -> decltype(IRMatcher::operator&&
 }
 
 template<>
-HALIDE_ALWAYS_INLINE int64_t constant_fold_bin_op<And>(halide_type_t &t, int64_t a, int64_t b) noexcept {
+HALIDE_ALWAYS_INLINE int64_t constant_fold_bin_op<And>(Type &t, int64_t a, int64_t b, bool &overflow) noexcept {
     return a & b & 1;
 }
 
 template<>
-HALIDE_ALWAYS_INLINE uint64_t constant_fold_bin_op<And>(halide_type_t &t, uint64_t a, uint64_t b) noexcept {
+HALIDE_ALWAYS_INLINE uint64_t constant_fold_bin_op<And>(Type &t, uint64_t a, uint64_t b, bool &overflow) noexcept {
     return a & b & 1;
 }
 
 template<>
-HALIDE_ALWAYS_INLINE double constant_fold_bin_op<And>(halide_type_t &t, double a, double b) noexcept {
+HALIDE_ALWAYS_INLINE double constant_fold_bin_op<And>(Type &t, double a, double b, bool &overflow) noexcept {
     // Unreachable
     return 0;
 }
@@ -1330,7 +1334,7 @@ struct OptionalIntrinType {
 
 template<>
 struct OptionalIntrinType<Call::saturating_cast> {
-    halide_type_t type;
+    Type type;
     bool check(const Type &t) const {
         return t == Type(type);
     }
@@ -1397,7 +1401,7 @@ struct Intrin {
     }
 
     HALIDE_ALWAYS_INLINE
-    Expr make(MatcherState &state, halide_type_t type_hint) const {
+    Expr make(MatcherState &state, Type type_hint) const {
         Expr arg0 = std::get<0>(args).make(state, type_hint);
         if (intrin == Call::likely) {
             return likely(std::move(arg0));
@@ -1457,22 +1461,22 @@ struct Intrin {
 
     constexpr static bool foldable = true;
 
-    HALIDE_ALWAYS_INLINE void make_folded_const(halide_scalar_value_t &val, halide_type_t &ty, MatcherState &state) const noexcept {
+    [[nodiscard]] HALIDE_ALWAYS_INLINE bool make_folded_const(halide_scalar_value_t &val, Type &ty, MatcherState &state) const noexcept {
+        bool overflow = false;
         halide_scalar_value_t arg1;
         // Assuming the args have the same type as the intrinsic is incorrect in
         // general. But for the intrinsics we can fold (just shifts), the LHS
         // has the same type as the intrinsic, and we can always treat the RHS
         // as a signed int, because we're using 64 bits for it.
-        std::get<0>(args).make_folded_const(val, ty, state);
-        halide_type_t signed_ty = ty;
-        signed_ty.code = halide_type_int;
+        overflow |= std::get<0>(args).make_folded_const(val, ty, state);
+        Type signed_ty = ty.with_code(halide_type_int);
         // We can just directly get the second arg here, because we only want to
         // instantiate this method for shifts, which have two args.
-        std::get<1>(args).make_folded_const(arg1, signed_ty, state);
+        overflow |= std::get<1>(args).make_folded_const(arg1, signed_ty, state);
 
         if (intrin == Call::shift_left) {
             if (arg1.u.i64 < 0) {
-                if (ty.code == halide_type_int) {
+                if (ty.code() == halide_type_int) {
                     // Arithmetic shift
                     val.u.i64 >>= -arg1.u.i64;
                 } else {
@@ -1484,7 +1488,7 @@ struct Intrin {
             }
         } else if (intrin == Call::shift_right) {
             if (arg1.u.i64 > 0) {
-                if (ty.code == halide_type_int) {
+                if (ty.code() == halide_type_int) {
                     // Arithmetic shift
                     val.u.i64 >>= arg1.u.i64;
                 } else {
@@ -1497,6 +1501,7 @@ struct Intrin {
         } else {
             internal_error << "Folding not implemented for intrinsic: " << intrin;
         }
+        return overflow;
     }
 
     HALIDE_ALWAYS_INLINE
@@ -1635,17 +1640,18 @@ struct NotOp {
     }
 
     HALIDE_ALWAYS_INLINE
-    Expr make(MatcherState &state, halide_type_t type_hint) const {
+    Expr make(MatcherState &state, Type type_hint) const {
         return Not::make(a.make(state, type_hint));
     }
 
     constexpr static bool foldable = A::foldable;
 
     template<typename A1 = A>
-    HALIDE_ALWAYS_INLINE void make_folded_const(halide_scalar_value_t &val, halide_type_t &ty, MatcherState &state) const noexcept {
-        a.make_folded_const(val, ty, state);
+    [[nodiscard]] HALIDE_ALWAYS_INLINE bool make_folded_const(halide_scalar_value_t &val, Type &ty, MatcherState &state) const noexcept {
+        bool overflow = a.make_folded_const(val, ty, state);
         val.u.u64 = ~val.u.u64;
         val.u.u64 &= 1;
+        return overflow;
     }
 };
 
@@ -1759,23 +1765,24 @@ struct SelectOp {
     }
 
     HALIDE_ALWAYS_INLINE
-    Expr make(MatcherState &state, halide_type_t type_hint) const {
+    Expr make(MatcherState &state, Type type_hint) const {
         return Select::make(c.make(state, {}), t.make(state, type_hint), f.make(state, type_hint));
     }
 
     constexpr static bool foldable = C::foldable && T::foldable && F::foldable;
 
     template<typename C1 = C>
-    HALIDE_ALWAYS_INLINE void make_folded_const(halide_scalar_value_t &val, halide_type_t &ty, MatcherState &state) const noexcept {
-        halide_scalar_value_t c_val, t_val, f_val;
-        halide_type_t c_ty;
-        c.make_folded_const(c_val, c_ty, state);
+    [[nodiscard]] HALIDE_ALWAYS_INLINE bool make_folded_const(halide_scalar_value_t &val, Type &ty, MatcherState &state) const noexcept {
+        bool overflow = false;
+        halide_scalar_value_t c_val;
+        Type c_ty(halide_type_int, 0, 0);
+        overflow |= c.make_folded_const(c_val, c_ty, state);
         if ((c_val.u.u64 & 1) == 1) {
-            t.make_folded_const(val, ty, state);
+            overflow |= t.make_folded_const(val, ty, state);
         } else {
-            f.make_folded_const(val, ty, state);
+            overflow |= f.make_folded_const(val, ty, state);
         }
-        ty.lanes |= c_ty.lanes & MatcherState::special_values_mask;
+        return overflow;
     }
 };
 
@@ -1825,12 +1832,14 @@ struct BroadcastOp {
     }
 
     HALIDE_ALWAYS_INLINE
-    Expr make(MatcherState &state, halide_type_t type_hint) const {
+    Expr make(MatcherState &state, Type type_hint) const {
         halide_scalar_value_t lanes_val;
-        halide_type_t ty;
-        lanes.make_folded_const(lanes_val, ty, state);
+        Type ty(halide_type_int, 0, 0);
+        bool overflow = false;
+        overflow |= lanes.make_folded_const(lanes_val, ty, state);
+        internal_assert(!overflow) << "Overflow occurred computing the lanes field of a Broadcast node";
         int32_t l = (int32_t)lanes_val.u.i64;
-        type_hint.lanes /= l;
+        type_hint = type_hint.with_lanes(type_hint.lanes() / l);
         Expr val = a.make(state, type_hint);
         if (l == 1) {
             return val;
@@ -1842,13 +1851,15 @@ struct BroadcastOp {
     constexpr static bool foldable = false;
 
     template<typename A1 = A>
-    HALIDE_ALWAYS_INLINE void make_folded_const(halide_scalar_value_t &val, halide_type_t &ty, MatcherState &state) const noexcept {
+    [[nodiscard]] HALIDE_ALWAYS_INLINE bool make_folded_const(halide_scalar_value_t &val, Type &ty, MatcherState &state) const noexcept {
+        bool overflow = false;
         halide_scalar_value_t lanes_val;
-        halide_type_t lanes_ty;
-        lanes.make_folded_const(lanes_val, lanes_ty, state);
-        uint16_t l = (uint16_t)lanes_val.u.i64;
-        a.make_folded_const(val, ty, state);
-        ty.lanes = l | (ty.lanes & MatcherState::special_values_mask);
+        Type lanes_ty(halide_type_int, 0, 0);
+        overflow |= lanes.make_folded_const(lanes_val, lanes_ty, state);
+        int l = (int)lanes_val.u.i64;
+        overflow |= a.make_folded_const(val, ty, state);
+        ty = ty.with_lanes(l);
+        return overflow;
     }
 };
 
@@ -1901,12 +1912,15 @@ struct RampOp {
     }
 
     HALIDE_ALWAYS_INLINE
-    Expr make(MatcherState &state, halide_type_t type_hint) const {
+    Expr make(MatcherState &state, Type type_hint) const {
         halide_scalar_value_t lanes_val;
-        halide_type_t ty;
-        lanes.make_folded_const(lanes_val, ty, state);
+        Type ty(halide_type_int, 0, 0);
+        bool overflow = false;
+        overflow |= lanes.make_folded_const(lanes_val, ty, state);
+        internal_assert(!overflow)
+            << "Overflow occurred computing the lanes field of a Ramp node in a rewriter rule.";
         int32_t l = (int32_t)lanes_val.u.i64;
-        type_hint.lanes /= l;
+        type_hint = type_hint.with_lanes(type_hint.lanes() / l);
         Expr ea, eb;
         eb = b.make(state, type_hint);
         ea = a.make(state, eb.type());
@@ -1963,10 +1977,13 @@ struct VectorReduceOp {
     }
 
     HALIDE_ALWAYS_INLINE
-    Expr make(MatcherState &state, halide_type_t type_hint) const {
+    Expr make(MatcherState &state, Type type_hint) const {
         halide_scalar_value_t lanes_val;
-        halide_type_t ty;
-        lanes.make_folded_const(lanes_val, ty, state);
+        Type ty(halide_type_int, 0, 0);
+        bool overflow = false;
+        overflow |= lanes.make_folded_const(lanes_val, ty, state);
+        internal_assert(!overflow)
+            << "Overflow occurred computing the lanes of a VectorReduce node in a rewriter rule.";
         int l = (int)lanes_val.u.i64;
         return VectorReduce::make(reduce_op, a.make(state, type_hint), l);
     }
@@ -1976,7 +1993,20 @@ struct VectorReduceOp {
 
 template<typename A, typename B, VectorReduce::Operator reduce_op>
 inline std::ostream &operator<<(std::ostream &s, const VectorReduceOp<A, B, reduce_op> &op) {
-    s << "vector_reduce(" << reduce_op << ", " << op.a << ", " << op.lanes << ")";
+    if constexpr (reduce_op == VectorReduce::Add) {
+        s << "h_add(";
+    } else if constexpr (reduce_op == VectorReduce::Min) {
+        s << "h_min(";
+    } else if constexpr (reduce_op == VectorReduce::Max) {
+        s << "h_max(";
+    } else if constexpr (reduce_op == VectorReduce::And) {
+        s << "h_and(";
+    } else if constexpr (reduce_op == VectorReduce::Or) {
+        s << "h_or(";
+    } else {
+        s << "vector_reduce(" << reduce_op << ", ";
+    }
+    s << op.a << ", " << op.lanes << ")";
     return s;
 }
 
@@ -2038,7 +2068,7 @@ struct NegateOp {
     }
 
     HALIDE_ALWAYS_INLINE
-    Expr make(MatcherState &state, halide_type_t type_hint) const {
+    Expr make(MatcherState &state, Type type_hint) const {
         Expr ea = a.make(state, type_hint);
         Expr z = make_zero(ea.type());
         return Sub::make(std::move(z), std::move(ea));
@@ -2047,14 +2077,14 @@ struct NegateOp {
     constexpr static bool foldable = A::foldable;
 
     template<typename A1 = A>
-    HALIDE_ALWAYS_INLINE void make_folded_const(halide_scalar_value_t &val, halide_type_t &ty, MatcherState &state) const noexcept {
-        a.make_folded_const(val, ty, state);
-        int dead_bits = 64 - ty.bits;
-        switch (ty.code) {
+    [[nodiscard]] HALIDE_ALWAYS_INLINE bool make_folded_const(halide_scalar_value_t &val, Type &ty, MatcherState &state) const noexcept {
+        bool overflow = a.make_folded_const(val, ty, state);
+        int dead_bits = 64 - ty.bits();
+        switch (ty.code()) {
         case halide_type_int:
-            if (ty.bits >= 32 && val.u.u64 && (val.u.u64 << (65 - ty.bits)) == 0) {
+            if (ty.bits() >= 32 && val.u.u64 && (val.u.u64 << (65 - ty.bits())) == 0) {
                 // Trying to negate the most negative signed int for a no-overflow type.
-                ty.lanes |= MatcherState::signed_integer_overflow;
+                overflow = true;
             } else {
                 // Negate, drop the high bits, and then sign-extend them back
                 val.u.i64 = int64_t(uint64_t(-val.u.i64) << dead_bits) >> dead_bits;
@@ -2071,6 +2101,7 @@ struct NegateOp {
             // unreachable
             ;
         }
+        return overflow;
     }
 };
 
@@ -2119,7 +2150,7 @@ struct CastOp {
     }
 
     HALIDE_ALWAYS_INLINE
-    Expr make(MatcherState &state, halide_type_t type_hint) const {
+    Expr make(MatcherState &state, Type type_hint) const {
         return cast(t, a.make(state, {}));
     }
 
@@ -2133,7 +2164,7 @@ std::ostream &operator<<(std::ostream &s, const CastOp<A> &op) {
 }
 
 template<typename A>
-HALIDE_ALWAYS_INLINE auto cast(halide_type_t t, A &&a) noexcept -> CastOp<decltype(pattern_arg(a))> {
+HALIDE_ALWAYS_INLINE auto cast(Type t, A &&a) noexcept -> CastOp<decltype(pattern_arg(a))> {
     assert_is_lvalue_if_expr<A>();
     return {t, pattern_arg(a)};
 }
@@ -2164,7 +2195,7 @@ struct WidenOp {
     }
 
     HALIDE_ALWAYS_INLINE
-    Expr make(MatcherState &state, halide_type_t type_hint) const {
+    Expr make(MatcherState &state, Type type_hint) const {
         Expr e = a.make(state, {});
         Type w = e.type().widen();
         return cast(w, std::move(e));
@@ -2205,24 +2236,31 @@ struct SliceOp {
             return false;
         }
         const Shuffle &v = (const Shuffle &)e;
-        return v.vectors.size() == 1 &&
-               v.is_slice() &&
+        if (v.vectors.size() != 1) {
+            return false;
+        }
+        auto slice = v.is_slice();
+        return slice &&
                vec.template match<bound>(*v.vectors[0].get(), state) &&
-               base.template match<(bound | bindings<Vec>::mask)>(v.slice_begin(), state) &&
-               stride.template match<(bound | bindings<Vec>::mask | bindings<Base>::mask)>(v.slice_stride(), state) &&
+               base.template match<(bound | bindings<Vec>::mask)>(slice->begin, state) &&
+               stride.template match<(bound | bindings<Vec>::mask | bindings<Base>::mask)>(slice->stride, state) &&
                lanes.template match<(bound | bindings<Vec>::mask | bindings<Base>::mask | bindings<Stride>::mask)>(v.type.lanes(), state);
     }
 
     HALIDE_ALWAYS_INLINE
-    Expr make(MatcherState &state, halide_type_t type_hint) const {
+    Expr make(MatcherState &state, Type type_hint) const {
         halide_scalar_value_t base_val, stride_val, lanes_val;
-        halide_type_t ty;
-        base.make_folded_const(base_val, ty, state);
+        Type ty(halide_type_int, 0, 0);
+        bool overflow = false;
+        overflow |= base.make_folded_const(base_val, ty, state);
         int b = (int)base_val.u.i64;
-        stride.make_folded_const(stride_val, ty, state);
+        overflow |= stride.make_folded_const(stride_val, ty, state);
         int s = (int)stride_val.u.i64;
-        lanes.make_folded_const(lanes_val, ty, state);
+        overflow |= lanes.make_folded_const(lanes_val, ty, state);
         int l = (int)lanes_val.u.i64;
+        internal_assert(!overflow)
+            << "Overflow occurred computing the parameters of a slice operation in a rewriter rule.";
+
         return Shuffle::make_slice(vec.make(state, type_hint), b, s, l);
     }
 
@@ -2249,6 +2287,63 @@ HALIDE_ALWAYS_INLINE auto slice(Vec vec, Base base, Stride stride, Lanes lanes) 
     return {pattern_arg(vec), pattern_arg(base), pattern_arg(stride), pattern_arg(lanes)};
 }
 
+template<typename Vec, typename Factor>
+struct TransposeOp {
+    struct pattern_tag {};
+    Vec vec;
+    Factor factor;
+
+    static constexpr uint32_t binds = Vec::binds | Factor::binds;
+
+    constexpr static IRNodeType min_node_type = IRNodeType::Shuffle;
+    constexpr static IRNodeType max_node_type = IRNodeType::Shuffle;
+    constexpr static bool canonical = Vec::canonical && Factor::canonical;
+
+    template<uint32_t bound>
+    HALIDE_ALWAYS_INLINE bool match(const BaseExprNode &e, MatcherState &state) const noexcept {
+        if (e.node_type != IRNodeType::Shuffle) {
+            return false;
+        }
+        const Shuffle &v = (const Shuffle &)e;
+        auto transpose_factor = v.is_transpose();
+        return transpose_factor &&
+               vec.template match<bound>(*v.vectors[0].get(), state) &&
+               factor.template match<(bound | bindings<Vec>::mask)>(*transpose_factor, state);
+    }
+
+    HALIDE_ALWAYS_INLINE
+    Expr make(MatcherState &state, Type type_hint) const {
+        halide_scalar_value_t factor_val;
+        Type ty(halide_type_int, 0, 0);
+        bool overflow = false;
+        overflow |= factor.make_folded_const(factor_val, ty, state);
+        internal_assert(!overflow)
+            << "Overflow occurred computing the parameters of a transpose operation in a rewriter rule.";
+        int f = (int)factor_val.u.i64;
+        return Shuffle::make_transpose(vec.make(state, type_hint), f);
+    }
+
+    constexpr static bool foldable = false;
+
+    HALIDE_ALWAYS_INLINE
+    TransposeOp(Vec v, Factor f)
+        : vec(v), factor(f) {
+        static_assert(Factor::foldable, "Factor of transpose should consist only of operations that constant-fold");
+    }
+};
+
+template<typename Vec, typename Factor>
+std::ostream &operator<<(std::ostream &s, const TransposeOp<Vec, Factor> &op) {
+    s << "transpose(" << op.vec << ", " << op.factor << ")";
+    return s;
+}
+
+template<typename Vec, typename Factor>
+HALIDE_ALWAYS_INLINE auto transpose(Vec vec, Factor factor) noexcept
+    -> TransposeOp<decltype(pattern_arg(vec)), decltype(pattern_arg(factor))> {
+    return {pattern_arg(vec), pattern_arg(factor)};
+}
+
 template<typename A>
 struct Fold {
     struct pattern_tag {};
@@ -2261,23 +2356,26 @@ struct Fold {
     constexpr static bool canonical = true;
 
     HALIDE_ALWAYS_INLINE
-    Expr make(MatcherState &state, halide_type_t type_hint) const noexcept {
+    Expr make(MatcherState &state, Type type_hint) const noexcept {
         halide_scalar_value_t c;
-        halide_type_t ty = type_hint;
-        a.make_folded_const(c, ty, state);
+        Type ty = type_hint;
+        bool overflow = false;
+        overflow |= a.make_folded_const(c, ty, state);
+        if (overflow) {
+            return make_signed_integer_overflow(ty);
+        }
 
         // The result of the fold may have an underspecified type
         // (e.g. because it's from an int literal). Make the type code
         // and bits match the required type, if there is one (we can
         // tell from the bits field).
-        if (type_hint.bits) {
-            if (((int)ty.code == (int)halide_type_int) &&
-                ((int)type_hint.code == (int)halide_type_float)) {
+        if (type_hint.bits()) {
+            if (((int)ty.code() == (int)halide_type_int) &&
+                ((int)type_hint.code() == (int)halide_type_float)) {
                 int64_t x = c.u.i64;
                 c.u.f64 = (double)x;
             }
-            ty.code = type_hint.code;
-            ty.bits = type_hint.bits;
+            ty = type_hint.with_lanes(ty.lanes());
         }
 
         return make_const_expr(c, ty);
@@ -2286,8 +2384,8 @@ struct Fold {
     constexpr static bool foldable = A::foldable;
 
     template<typename A1 = A>
-    HALIDE_ALWAYS_INLINE void make_folded_const(halide_scalar_value_t &val, halide_type_t &ty, MatcherState &state) const noexcept {
-        a.make_folded_const(val, ty, state);
+    [[nodiscard]] HALIDE_ALWAYS_INLINE bool make_folded_const(halide_scalar_value_t &val, Type &ty, MatcherState &state) const noexcept {
+        return a.make_folded_const(val, ty, state);
     }
 };
 
@@ -2319,12 +2417,14 @@ struct Overflows {
     constexpr static bool foldable = A::foldable;
 
     template<typename A1 = A>
-    HALIDE_ALWAYS_INLINE void make_folded_const(halide_scalar_value_t &val, halide_type_t &ty, MatcherState &state) const noexcept {
-        a.make_folded_const(val, ty, state);
-        ty.code = halide_type_uint;
-        ty.bits = 64;
-        val.u.u64 = (ty.lanes & MatcherState::special_values_mask) != 0;
-        ty.lanes = 1;
+    [[nodiscard]] HALIDE_ALWAYS_INLINE bool make_folded_const(halide_scalar_value_t &val, Type &ty, MatcherState &state) const noexcept {
+        // Run the inner fold and consume its overflow flag (the whole
+        // point of this predicate is to ask about it without letting it
+        // taint the surrounding evaluation).
+        const bool inner_overflow = a.make_folded_const(val, ty, state);
+        val.u.u64 = inner_overflow ? 1 : 0;
+        ty = UInt(64, 1);
+        return false;
     }
 };
 
@@ -2360,17 +2460,15 @@ struct Overflow {
     }
 
     HALIDE_ALWAYS_INLINE
-    Expr make(MatcherState &state, halide_type_t type_hint) const {
-        type_hint.lanes |= MatcherState::signed_integer_overflow;
-        return make_const_special_expr(type_hint);
+    Expr make(MatcherState &state, Type type_hint) const {
+        return make_signed_integer_overflow(type_hint);
     }
 
     constexpr static bool foldable = true;
 
-    HALIDE_ALWAYS_INLINE
-    void make_folded_const(halide_scalar_value_t &val, halide_type_t &ty, MatcherState &state) const noexcept {
+    [[nodiscard]] HALIDE_ALWAYS_INLINE bool make_folded_const(halide_scalar_value_t &val, Type &ty, MatcherState &state) const noexcept {
         val.u.u64 = 0;
-        ty.lanes |= MatcherState::signed_integer_overflow;
+        return true;
     }
 };
 
@@ -2397,16 +2495,15 @@ struct IsConst {
     constexpr static bool foldable = true;
 
     template<typename A1 = A>
-    HALIDE_ALWAYS_INLINE void make_folded_const(halide_scalar_value_t &val, halide_type_t &ty, MatcherState &state) const noexcept {
+    [[nodiscard]] HALIDE_ALWAYS_INLINE bool make_folded_const(halide_scalar_value_t &val, Type &ty, MatcherState &state) const noexcept {
         Expr e = a.make(state, {});
-        ty.code = halide_type_uint;
-        ty.bits = 64;
-        ty.lanes = 1;
+        ty = UInt(64, 1);
         if (check_v) {
             val.u.u64 = ::Halide::Internal::is_const(e, v) ? 1 : 0;
         } else {
             val.u.u64 = ::Halide::Internal::is_const(e) ? 1 : 0;
         }
+        return false;
     }
 };
 
@@ -2432,11 +2529,13 @@ std::ostream &operator<<(std::ostream &s, const IsConst<A> &op) {
     return s;
 }
 
-template<typename A, typename Prover>
+// The predicates below call into the simplifier, which is incomplete in this
+// header. Their make_folded_const methods are templated on the state type so
+// that those calls are resolved at instantiation.
+template<typename A>
 struct CanProve {
     struct pattern_tag {};
     A a;
-    Prover *prover;  // An existing simplifying mutator
 
     constexpr static uint32_t binds = bindings<A>::mask;
 
@@ -2448,25 +2547,134 @@ struct CanProve {
     constexpr static bool foldable = true;
 
     // Includes a raw call to an inlined make method, so don't inline.
-    HALIDE_NEVER_INLINE void make_folded_const(halide_scalar_value_t &val, halide_type_t &ty, MatcherState &state) const {
+    template<typename State>
+    [[nodiscard]] HALIDE_NEVER_INLINE bool make_folded_const(halide_scalar_value_t &val, Type &ty, State &state) const {
         Expr condition = a.make(state, {});
-        condition = prover->mutate(condition, nullptr);
+        condition = state.simplifier->simplify_can_prove_condition(condition);
         val.u.u64 = is_const_one(condition);
-        ty.code = halide_type_uint;
-        ty.bits = 1;
-        ty.lanes = condition.type().lanes();
+        ty = Bool(condition.type().lanes());
+        return false;
     }
 };
 
-template<typename A, typename Prover>
-HALIDE_ALWAYS_INLINE auto can_prove(A &&a, Prover *p) noexcept -> CanProve<decltype(pattern_arg(a)), Prover> {
+template<typename A>
+HALIDE_ALWAYS_INLINE auto can_prove(A &&a) noexcept -> CanProve<decltype(pattern_arg(a))> {
     assert_is_lvalue_if_expr<A>();
-    return {pattern_arg(a), p};
+    return {pattern_arg(a)};
 }
 
-template<typename A, typename Prover>
-std::ostream &operator<<(std::ostream &s, const CanProve<A, Prover> &op) {
+template<typename A>
+std::ostream &operator<<(std::ostream &s, const CanProve<A> &op) {
     s << "can_prove(" << op.a << ")";
+    return s;
+}
+
+// Detects patterns that can hand back the node they matched without building
+// anything. The predicates below are restricted to these, which is what makes
+// them allocation-free: it is a compile error to ask about a derived expression
+// like min_diff(x, y + 1). Put the offset on the other side of the comparison
+// instead: min_diff(x, y) >= 1.
+template<typename A, typename = void>
+struct has_bound_node : std::false_type {};
+
+template<typename A>
+struct has_bound_node<A, std::void_t<decltype(std::declval<const A &>().bound_node(std::declval<MatcherState &>()))>>
+    : std::true_type {};
+
+// As has_bound_node, for terms whose constant reads out as a plain int64_t.
+template<typename A, typename = void>
+struct has_bound_const_int : std::false_type {};
+
+template<typename A>
+struct has_bound_const_int<A, std::void_t<decltype(std::declval<const A &>().bound_const_int(std::declval<MatcherState &>()))>>
+    : std::true_type {};
+
+// Bounds on the linear combination (ca * a - cb * b) of two matched
+// expressions, derived from the facts the prover has learned. Used as
+// (min_diff(x, y) >= 0) and friends. ca and cb are constants already in
+// hand (matched WildConsts, typically) that sit outside a and b's own IR, so
+// peeling can't find them. Allocation-free: ca/cb read as raw ints, a/b as raw
+// bound nodes. When nothing is known the fold reports overflow, which the
+// rewriter already treats as a failed predicate, so the rule simply doesn't
+// fire.
+template<typename A, typename CA, typename B, typename CB, bool is_min>
+struct LinearDiffBound {
+    struct pattern_tag {};
+    A a;
+    CA ca;
+    B b;
+    CB cb;
+
+    static_assert(has_bound_node<A>::value && has_bound_node<B>::value,
+                  "The a/b operands of min_diff/max_diff must be wildcards, so "
+                  "that testing the predicate doesn't have to construct any IR.");
+    static_assert(has_bound_const_int<CA>::value && has_bound_const_int<CB>::value,
+                  "The coefficient operands of linear_min_diff/linear_max_diff "
+                  "must be WildConsts or integer literals.");
+
+    constexpr static uint32_t binds = bindings<A>::mask | bindings<CA>::mask | bindings<B>::mask | bindings<CB>::mask;
+
+    // An integer-valued term of a comparison.
+    constexpr static IRNodeType min_node_type = IRNodeType::IntImm;
+    constexpr static IRNodeType max_node_type = IRNodeType::IntImm;
+    constexpr static bool canonical = true;
+
+    constexpr static bool foldable = true;
+
+    template<typename State>
+    [[nodiscard]] HALIDE_ALWAYS_INLINE bool make_folded_const(halide_scalar_value_t &val, Type &ty, State &state) const noexcept {
+        int64_t result = 0;
+        bool known;
+        if (is_min) {
+            known = state.simplifier->known_min_diff(a.bound_node(state), ca.bound_const_int(state),
+                                                     b.bound_node(state), cb.bound_const_int(state), &result);
+        } else {
+            known = state.simplifier->known_max_diff(a.bound_node(state), ca.bound_const_int(state),
+                                                     b.bound_node(state), cb.bound_const_int(state), &result);
+        }
+        val.u.i64 = result;
+        ty = Int(64);
+        // An unknown bound reports as overflow, failing the predicate.
+        return !known;
+    }
+};
+
+template<typename A, typename CA, typename B, typename CB>
+HALIDE_ALWAYS_INLINE auto linear_min_diff(A &&a, CA &&ca, B &&b, CB &&cb) noexcept
+    -> LinearDiffBound<decltype(pattern_arg(a)), decltype(pattern_arg(ca)), decltype(pattern_arg(b)), decltype(pattern_arg(cb)), true> {
+    assert_is_lvalue_if_expr<A>();
+    assert_is_lvalue_if_expr<B>();
+    return {pattern_arg(a), pattern_arg(ca), pattern_arg(b), pattern_arg(cb)};
+}
+
+template<typename A, typename CA, typename B, typename CB>
+HALIDE_ALWAYS_INLINE auto linear_max_diff(A &&a, CA &&ca, B &&b, CB &&cb) noexcept
+    -> LinearDiffBound<decltype(pattern_arg(a)), decltype(pattern_arg(ca)), decltype(pattern_arg(b)), decltype(pattern_arg(cb)), false> {
+    assert_is_lvalue_if_expr<A>();
+    assert_is_lvalue_if_expr<B>();
+    return {pattern_arg(a), pattern_arg(ca), pattern_arg(b), pattern_arg(cb)};
+}
+
+// Bounds on the plain difference (a - b).
+template<typename A, typename B>
+HALIDE_ALWAYS_INLINE auto min_diff(A &&a, B &&b) noexcept
+    -> LinearDiffBound<decltype(pattern_arg(a)), IntLiteral, decltype(pattern_arg(b)), IntLiteral, true> {
+    assert_is_lvalue_if_expr<A>();
+    assert_is_lvalue_if_expr<B>();
+    return {pattern_arg(a), IntLiteral{1}, pattern_arg(b), IntLiteral{1}};
+}
+
+template<typename A, typename B>
+HALIDE_ALWAYS_INLINE auto max_diff(A &&a, B &&b) noexcept
+    -> LinearDiffBound<decltype(pattern_arg(a)), IntLiteral, decltype(pattern_arg(b)), IntLiteral, false> {
+    assert_is_lvalue_if_expr<A>();
+    assert_is_lvalue_if_expr<B>();
+    return {pattern_arg(a), IntLiteral{1}, pattern_arg(b), IntLiteral{1}};
+}
+
+template<typename A, typename CA, typename B, typename CB, bool is_min>
+std::ostream &operator<<(std::ostream &s, const LinearDiffBound<A, CA, B, CB, is_min> &op) {
+    s << (is_min ? "linear_min_diff(" : "linear_max_diff(") << op.a << ", " << op.ca << ", " << op.b << ", " << op.cb << ")";
     return s;
 }
 
@@ -2484,14 +2692,12 @@ struct IsFloat {
 
     constexpr static bool foldable = true;
 
-    HALIDE_ALWAYS_INLINE
-    void make_folded_const(halide_scalar_value_t &val, halide_type_t &ty, MatcherState &state) const {
+    [[nodiscard]] HALIDE_ALWAYS_INLINE bool make_folded_const(halide_scalar_value_t &val, Type &ty, MatcherState &state) const {
         // a is almost certainly a very simple pattern (e.g. a wild), so just inline the make method.
         Type t = a.make(state, {}).type();
         val.u.u64 = t.is_float();
-        ty.code = halide_type_uint;
-        ty.bits = 1;
-        ty.lanes = t.lanes();
+        ty = Bool(t.lanes());
+        return false;
     }
 };
 
@@ -2504,6 +2710,60 @@ HALIDE_ALWAYS_INLINE auto is_float(A &&a) noexcept -> IsFloat<decltype(pattern_a
 template<typename A>
 std::ostream &operator<<(std::ostream &s, const IsFloat<A> &op) {
     s << "is_float(" << op.a << ")";
+    return s;
+}
+
+// Whether a matched expression is known to lie in the half-open range
+// [lo, hi), using only bounds the prover already has; nothing is simplified.
+// Used as in_range(y, 0, c0). The range is half-open so that a rule can
+// pass a matched constant as the end directly: lo and hi must be WildConsts or
+// integer literals (has_bound_const_int), so a folded bound such as
+// fold(c0 - 1) isn't accepted. Allocation-free: a is read as a raw bound node,
+// lo and hi as raw ints. Only an integer constant or a
+// variable with known constant bounds (or a broadcast of either) qualifies.
+// Anything else fails the predicate, so the rule simply doesn't fire.
+template<typename A, typename Lo, typename Hi>
+struct InRange {
+    struct pattern_tag {};
+    A a;
+    Lo lo;
+    Hi hi;
+
+    static_assert(has_bound_node<A>::value,
+                  "The first operand of in_range must be a wildcard, so that "
+                  "testing the predicate doesn't have to construct any IR.");
+    static_assert(has_bound_const_int<Lo>::value && has_bound_const_int<Hi>::value,
+                  "The range operands of in_range must be WildConsts or "
+                  "integer literals.");
+
+    constexpr static uint32_t binds = bindings<A>::mask | bindings<Lo>::mask | bindings<Hi>::mask;
+
+    // This rule is a boolean-valued predicate. Bools have type UIntImm.
+    constexpr static IRNodeType min_node_type = IRNodeType::UIntImm;
+    constexpr static IRNodeType max_node_type = IRNodeType::UIntImm;
+    constexpr static bool canonical = true;
+
+    constexpr static bool foldable = true;
+
+    template<typename State>
+    [[nodiscard]] HALIDE_ALWAYS_INLINE bool make_folded_const(halide_scalar_value_t &val, Type &ty, State &state) const noexcept {
+        const BaseExprNode *node = a.bound_node(state);
+        val.u.u64 = state.simplifier->known_in_range(node, lo.bound_const_int(state), hi.bound_const_int(state));
+        ty = Bool(node->type.lanes());
+        return false;
+    }
+};
+
+template<typename A, typename Lo, typename Hi>
+HALIDE_ALWAYS_INLINE auto in_range(A &&a, Lo &&lo, Hi &&hi) noexcept
+    -> InRange<decltype(pattern_arg(a)), decltype(pattern_arg(lo)), decltype(pattern_arg(hi))> {
+    assert_is_lvalue_if_expr<A>();
+    return {pattern_arg(a), pattern_arg(lo), pattern_arg(hi)};
+}
+
+template<typename A, typename Lo, typename Hi>
+std::ostream &operator<<(std::ostream &s, const InRange<A, Lo, Hi> &op) {
+    s << "in_range(" << op.a << ", " << op.lo << ", " << op.hi << ")";
     return s;
 }
 
@@ -2523,14 +2783,12 @@ struct IsInt {
 
     constexpr static bool foldable = true;
 
-    HALIDE_ALWAYS_INLINE
-    void make_folded_const(halide_scalar_value_t &val, halide_type_t &ty, MatcherState &state) const {
+    [[nodiscard]] HALIDE_ALWAYS_INLINE bool make_folded_const(halide_scalar_value_t &val, Type &ty, MatcherState &state) const {
         // a is almost certainly a very simple pattern (e.g. a wild), so just inline the make method.
         Type t = a.make(state, {}).type();
         val.u.u64 = t.is_int() && (bits == 0 || t.bits() == bits) && (lanes == 0 || t.lanes() == lanes);
-        ty.code = halide_type_uint;
-        ty.bits = 1;
-        ty.lanes = t.lanes();
+        ty = Bool(t.lanes());
+        return false;
     }
 };
 
@@ -2569,14 +2827,12 @@ struct IsUInt {
 
     constexpr static bool foldable = true;
 
-    HALIDE_ALWAYS_INLINE
-    void make_folded_const(halide_scalar_value_t &val, halide_type_t &ty, MatcherState &state) const {
+    [[nodiscard]] HALIDE_ALWAYS_INLINE bool make_folded_const(halide_scalar_value_t &val, Type &ty, MatcherState &state) const {
         // a is almost certainly a very simple pattern (e.g. a wild), so just inline the make method.
         Type t = a.make(state, {}).type();
         val.u.u64 = t.is_uint() && (bits == 0 || t.bits() == bits) && (lanes == 0 || t.lanes() == lanes);
-        ty.code = halide_type_uint;
-        ty.bits = 1;
-        ty.lanes = t.lanes();
+        ty = Bool(t.lanes());
+        return false;
     }
 };
 
@@ -2613,14 +2869,12 @@ struct IsScalar {
 
     constexpr static bool foldable = true;
 
-    HALIDE_ALWAYS_INLINE
-    void make_folded_const(halide_scalar_value_t &val, halide_type_t &ty, MatcherState &state) const {
+    [[nodiscard]] HALIDE_ALWAYS_INLINE bool make_folded_const(halide_scalar_value_t &val, Type &ty, MatcherState &state) const {
         // a is almost certainly a very simple pattern (e.g. a wild), so just inline the make method.
         Type t = a.make(state, {}).type();
         val.u.u64 = t.is_scalar();
-        ty.code = halide_type_uint;
-        ty.bits = 1;
-        ty.lanes = t.lanes();
+        ty = Bool(t.lanes());
+        return false;
     }
 };
 
@@ -2650,18 +2904,17 @@ struct IsMaxValue {
 
     constexpr static bool foldable = true;
 
-    HALIDE_ALWAYS_INLINE
-    void make_folded_const(halide_scalar_value_t &val, halide_type_t &ty, MatcherState &state) const {
+    [[nodiscard]] HALIDE_ALWAYS_INLINE bool make_folded_const(halide_scalar_value_t &val, Type &ty, MatcherState &state) const {
         // a is almost certainly a very simple pattern (e.g. a wild), so just inline the make method.
-        a.make_folded_const(val, ty, state);
-        const uint64_t max_bits = (uint64_t)(-1) >> (64 - ty.bits + (ty.code == halide_type_int));
-        if (ty.code == halide_type_uint || ty.code == halide_type_int) {
+        const bool overflow = a.make_folded_const(val, ty, state);
+        const uint64_t max_bits = (uint64_t)(-1) >> (64 - ty.bits() + (ty.code() == halide_type_int));
+        if (ty.code() == halide_type_uint || ty.code() == halide_type_int) {
             val.u.u64 = (val.u.u64 == max_bits);
         } else {
             val.u.u64 = 0;
         }
-        ty.code = halide_type_uint;
-        ty.bits = 1;
+        ty = Bool(ty.lanes());
+        return overflow;
     }
 };
 
@@ -2691,20 +2944,19 @@ struct IsMinValue {
 
     constexpr static bool foldable = true;
 
-    HALIDE_ALWAYS_INLINE
-    void make_folded_const(halide_scalar_value_t &val, halide_type_t &ty, MatcherState &state) const {
+    [[nodiscard]] HALIDE_ALWAYS_INLINE bool make_folded_const(halide_scalar_value_t &val, Type &ty, MatcherState &state) const {
         // a is almost certainly a very simple pattern (e.g. a wild), so just inline the make method.
-        a.make_folded_const(val, ty, state);
-        if (ty.code == halide_type_int) {
-            const uint64_t min_bits = (uint64_t)(-1) << (ty.bits - 1);
+        const bool overflow = a.make_folded_const(val, ty, state);
+        if (ty.code() == halide_type_int) {
+            const uint64_t min_bits = (uint64_t)(-1) << (ty.bits() - 1);
             val.u.u64 = (val.u.u64 == min_bits);
-        } else if (ty.code == halide_type_uint) {
+        } else if (ty.code() == halide_type_uint) {
             val.u.u64 = (val.u.u64 == 0);
         } else {
             val.u.u64 = 0;
         }
-        ty.code = halide_type_uint;
-        ty.bits = 1;
+        ty = Bool(ty.lanes());
+        return overflow;
     }
 };
 
@@ -2734,14 +2986,12 @@ struct LanesOf {
 
     constexpr static bool foldable = true;
 
-    HALIDE_ALWAYS_INLINE
-    void make_folded_const(halide_scalar_value_t &val, halide_type_t &ty, MatcherState &state) const {
+    [[nodiscard]] HALIDE_ALWAYS_INLINE bool make_folded_const(halide_scalar_value_t &val, Type &ty, MatcherState &state) const {
         // a is almost certainly a very simple pattern (e.g. a wild), so just inline the make method.
         Type t = a.make(state, {}).type();
         val.u.u64 = t.lanes();
-        ty.code = halide_type_uint;
-        ty.bits = 32;
-        ty.lanes = 1;
+        ty = UInt(32);
+        return false;
     }
 };
 
@@ -2764,50 +3014,53 @@ template<typename Before,
          typename = std::enable_if_t<std::decay_t<Before>::foldable &&
                                      std::decay_t<After>::foldable>>
 HALIDE_NEVER_INLINE void fuzz_test_rule(Before &&before, After &&after, Predicate &&pred,
-                                        halide_type_t wildcard_type, halide_type_t output_type) noexcept {
+                                        Type wildcard_type, Type output_type, Simplify *simplifier) noexcept {
 
     // We only validate the rules in the scalar case
-    wildcard_type.lanes = output_type.lanes = 1;
+    wildcard_type = wildcard_type.with_lanes(1);
+    output_type = output_type.with_lanes(1);
 
     // Track which types this rule has been tested for before
-    static std::set<uint32_t> tested;
+    static std::set<Type> tested;
 
-    if (!tested.insert(reinterpret_bits<uint32_t>(wildcard_type)).second) {
+    if (!tested.insert(wildcard_type).second) {
         return;
     }
 
     // Print it in a form where it can be piped into a python/z3 validator
-    debug(0) << "validate('" << before << "', '" << after << "', '" << pred << "', " << Type(wildcard_type) << ", " << Type(output_type) << ")\n";
+    debug(0) << "validate('" << before << "', '" << after << "', '" << pred << "', " << wildcard_type << ", " << output_type << ")\n";
 
     // Substitute some random constants into the before and after
     // expressions and see if the rule holds true. This should catch
     // silly errors, but not necessarily corner cases.
     static std::mt19937_64 rng(0);
     MatcherState state;
+    state.simplifier = simplifier;
 
     Expr exprs[max_wild];
+    bool overflow = false;  // for the constant_fold_bin_op normalizations below
 
     for (int trials = 0; trials < 100; trials++) {
         // We want to test small constants more frequently than
         // large ones, otherwise we'll just get coverage of
         // overflow rules.
-        int shift = (int)(rng() & (wildcard_type.bits - 1));
+        int shift = (int)(rng() & (wildcard_type.bits() - 1));
 
         for (int i = 0; i < max_wild; i++) {
             // Bind all the exprs and constants
-            switch (wildcard_type.code) {
+            switch (wildcard_type.code()) {
             case halide_type_uint: {
                 // Normalize to the type's range by adding zero
-                uint64_t val = constant_fold_bin_op<Add>(wildcard_type, (uint64_t)rng() >> shift, 0);
+                uint64_t val = constant_fold_bin_op<Add>(wildcard_type, (uint64_t)rng() >> shift, (uint64_t)0, overflow);
                 state.set_bound_const(i, val, wildcard_type);
-                val = constant_fold_bin_op<Add>(wildcard_type, (uint64_t)rng() >> shift, 0);
+                val = constant_fold_bin_op<Add>(wildcard_type, (uint64_t)rng() >> shift, (uint64_t)0, overflow);
                 exprs[i] = make_const(wildcard_type, val);
                 state.set_binding(i, *exprs[i].get());
             } break;
             case halide_type_int: {
-                int64_t val = constant_fold_bin_op<Add>(wildcard_type, (int64_t)rng() >> shift, 0);
+                int64_t val = constant_fold_bin_op<Add>(wildcard_type, (int64_t)rng() >> shift, (int64_t)0, overflow);
                 state.set_bound_const(i, val, wildcard_type);
-                val = constant_fold_bin_op<Add>(wildcard_type, (int64_t)rng() >> shift, 0);
+                val = constant_fold_bin_op<Add>(wildcard_type, (int64_t)rng() >> shift, (int64_t)0, overflow);
                 exprs[i] = make_const(wildcard_type, val);
             } break;
             case halide_type_float:
@@ -2826,30 +3079,27 @@ HALIDE_NEVER_INLINE void fuzz_test_rule(Before &&before, After &&after, Predicat
             state.set_binding(i, *exprs[i].get());
         }
 
-        halide_scalar_value_t val_pred, val_before, val_after;
-        halide_type_t type = output_type;
+        halide_scalar_value_t val_before, val_after;
+        Type type = output_type;
         if (!evaluate_predicate(pred, state)) {
             continue;
         }
-        before.make_folded_const(val_before, type, state);
-        uint16_t lanes = type.lanes;
-        after.make_folded_const(val_after, type, state);
-        lanes |= type.lanes;
-
-        if (lanes & MatcherState::special_values_mask) {
+        bool fold_overflow = before.make_folded_const(val_before, type, state);
+        fold_overflow |= after.make_folded_const(val_after, type, state);
+        if (fold_overflow) {
             continue;
         }
 
         bool ok = true;
-        switch (output_type.code) {
+        switch (output_type.code()) {
         case halide_type_uint:
             // Compare normalized representations
-            ok &= (constant_fold_bin_op<Add>(output_type, val_before.u.u64, 0) ==
-                   constant_fold_bin_op<Add>(output_type, val_after.u.u64, 0));
+            ok &= (constant_fold_bin_op<Add>(output_type, val_before.u.u64, (uint64_t)0, overflow) ==
+                   constant_fold_bin_op<Add>(output_type, val_after.u.u64, (uint64_t)0, overflow));
             break;
         case halide_type_int:
-            ok &= (constant_fold_bin_op<Add>(output_type, val_before.u.i64, 0) ==
-                   constant_fold_bin_op<Add>(output_type, val_after.u.i64, 0));
+            ok &= (constant_fold_bin_op<Add>(output_type, val_before.u.i64, (int64_t)0, overflow) ==
+                   constant_fold_bin_op<Add>(output_type, val_after.u.i64, (int64_t)0, overflow));
             break;
         case halide_type_float:
         case halide_type_bfloat: {
@@ -2889,7 +3139,7 @@ template<typename Before,
          typename = std::enable_if_t<!(std::decay_t<Before>::foldable &&
                                        std::decay_t<After>::foldable)>>
 HALIDE_ALWAYS_INLINE void fuzz_test_rule(Before &&before, After &&after, Predicate &&pred,
-                                         halide_type_t, halide_type_t, int dummy = 0) noexcept {
+                                         Type, Type, Simplify *, int dummy = 0) noexcept {
     // We can't verify rewrite rules that can't be constant-folded.
 }
 
@@ -2902,10 +3152,10 @@ template<typename Pattern,
          typename = typename enable_if_pattern<Pattern>::type>
 HALIDE_ALWAYS_INLINE bool evaluate_predicate(Pattern p, MatcherState &state) {
     halide_scalar_value_t c;
-    halide_type_t ty = halide_type_of<bool>();
-    p.make_folded_const(c, ty, state);
-    // Overflow counts as a failed predicate
-    return (c.u.u64 != 0) && ((ty.lanes & MatcherState::special_values_mask) == 0);
+    Type ty = Bool();
+    const bool overflow = p.make_folded_const(c, ty, state);
+    // Overflow counts as a failed predicate.
+    return (c.u.u64 != 0) && !overflow;
 }
 
 // #defines for testing
@@ -2925,12 +3175,13 @@ struct Rewriter {
     Instance instance;
     Expr result;
     MatcherState state;
-    halide_type_t output_type, wildcard_type;
+    Type output_type, wildcard_type;
     bool validate;
 
     HALIDE_ALWAYS_INLINE
-    Rewriter(Instance instance, halide_type_t ot, halide_type_t wt)
-        : instance(std::move(instance)), output_type(ot), wildcard_type(wt) {
+    Rewriter(Instance instance, Type output, Type wildcard, Simplify *simplifier)
+        : instance(std::move(instance)), output_type(output), wildcard_type(wildcard) {
+        state.simplifier = simplifier;
     }
 
     template<typename After>
@@ -2950,7 +3201,7 @@ struct Rewriter {
         static_assert(Before::canonical, "LHS of rewrite rule should be in canonical form");
         static_assert(After::canonical, "RHS of rewrite rule should be in canonical form");
 #if HALIDE_FUZZ_TEST_RULES
-        fuzz_test_rule(before, after, true, wildcard_type, output_type);
+        fuzz_test_rule(before, after, true, wildcard_type, output_type, state.simplifier);
 #endif
         if (before.template match<0>(unwrap(instance), state)) {
             build_replacement(after);
@@ -2989,7 +3240,7 @@ struct Rewriter {
     HALIDE_ALWAYS_INLINE bool operator()(Before before, int64_t after) noexcept {
         static_assert(Before::canonical, "LHS of rewrite rule should be in canonical form");
 #if HALIDE_FUZZ_TEST_RULES
-        fuzz_test_rule(before, IntLiteral(after), true, wildcard_type, output_type);
+        fuzz_test_rule(before, IntLiteral(after), true, wildcard_type, output_type, state.simplifier);
 #endif
         if (before.template match<0>(unwrap(instance), state)) {
             result = make_const(output_type, after);
@@ -3019,7 +3270,7 @@ struct Rewriter {
         static_assert(After::canonical, "RHS of rewrite rule should be in canonical form");
 
 #if HALIDE_FUZZ_TEST_RULES
-        fuzz_test_rule(before, after, pred, wildcard_type, output_type);
+        fuzz_test_rule(before, after, pred, wildcard_type, output_type, state.simplifier);
 #endif
         if (before.template match<0>(unwrap(instance), state) &&
             evaluate_predicate(pred, state)) {
@@ -3067,7 +3318,7 @@ struct Rewriter {
         static_assert(Predicate::foldable, "Predicates must consist only of operations that can constant-fold");
         static_assert(Before::canonical, "LHS of rewrite rule should be in canonical form");
 #if HALIDE_FUZZ_TEST_RULES
-        fuzz_test_rule(before, IntLiteral(after), pred, wildcard_type, output_type);
+        fuzz_test_rule(before, IntLiteral(after), pred, wildcard_type, output_type, state.simplifier);
 #endif
         if (before.template match<0>(unwrap(instance), state) &&
             evaluate_predicate(pred, state)) {
@@ -3091,7 +3342,9 @@ struct Rewriter {
  * type of the wildcards is likely to be. If omitted it uses the same
  * type as the expression itself.  They are not required to be this
  * type, but the rule will only be tested for wildcards of that type
- * when testing is enabled.
+ * when testing is enabled. The final optional argument is the
+ * simplifier, which is required by predicates that consult the facts
+ * it has learned (can_prove, min_diff, in_range, ...).
  *
  * The rewriter can be used to check to see if the instance is one of
  * some number of patterns and if so rewrite it into another form,
@@ -3104,24 +3357,24 @@ struct Rewriter {
 // @{
 template<typename Instance,
          typename = typename enable_if_pattern<Instance>::type>
-HALIDE_ALWAYS_INLINE auto rewriter(Instance instance, halide_type_t output_type, halide_type_t wildcard_type) noexcept -> Rewriter<decltype(pattern_arg(instance))> {
-    return {pattern_arg(instance), output_type, wildcard_type};
+HALIDE_ALWAYS_INLINE auto rewriter(Instance instance, Type output_type, Type wildcard_type, Simplify *simplifier = nullptr) noexcept -> Rewriter<decltype(pattern_arg(instance))> {
+    return {pattern_arg(instance), output_type, wildcard_type, simplifier};
 }
 
 template<typename Instance,
          typename = typename enable_if_pattern<Instance>::type>
-HALIDE_ALWAYS_INLINE auto rewriter(Instance instance, halide_type_t output_type) noexcept -> Rewriter<decltype(pattern_arg(instance))> {
-    return {pattern_arg(instance), output_type, output_type};
+HALIDE_ALWAYS_INLINE auto rewriter(Instance instance, Type output_type, Simplify *simplifier = nullptr) noexcept -> Rewriter<decltype(pattern_arg(instance))> {
+    return {pattern_arg(instance), output_type, output_type, simplifier};
 }
 
 HALIDE_ALWAYS_INLINE
-auto rewriter(const Expr &e, halide_type_t wildcard_type) noexcept -> Rewriter<decltype(pattern_arg(e))> {
-    return {pattern_arg(e), e.type(), wildcard_type};
+auto rewriter(const Expr &e, Type wildcard_type, Simplify *simplifier = nullptr) noexcept -> Rewriter<decltype(pattern_arg(e))> {
+    return {pattern_arg(e), e.type(), wildcard_type, simplifier};
 }
 
 HALIDE_ALWAYS_INLINE
-auto rewriter(const Expr &e) noexcept -> Rewriter<decltype(pattern_arg(e))> {
-    return {pattern_arg(e), e.type(), e.type()};
+auto rewriter(const Expr &e, Simplify *simplifier = nullptr) noexcept -> Rewriter<decltype(pattern_arg(e))> {
+    return {pattern_arg(e), e.type(), e.type(), simplifier};
 }
 // @}
 

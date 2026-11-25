@@ -6,6 +6,10 @@
 #include "Util.h"
 #include "runtime/HalideRuntime.h"
 #include <cstdint>
+#include <cstring>
+#include <optional>
+#include <string>
+#include <vector>
 
 /** \file
  * Defines halide types
@@ -18,7 +22,7 @@
  * time type checking for both Halide generated functions and calls
  * from Halide to external functions.
  *
- * These are intended to be constexpr producable.
+ * These are intended to be constexpr producible.
  *
  * halide_handle_traits has to go outside the Halide namespace due to template
  * resolution rules. TODO(zalman): Do all types need to be in global namespace?
@@ -98,7 +102,7 @@ struct halide_handle_cplusplus_type {
     /// No modifiers are needed for references as they are not allowed to apply
     /// to the reference itself. (This isn't true for restrict, but that is a C++
     /// extension anyway.) If modifiers are needed, the last entry in the above
-    /// array would be the modifers for the reference.
+    /// array would be the modifiers for the reference.
     enum ReferenceType : uint8_t {
         NotReference = 0,
         LValueReference = 1,  // "&"
@@ -166,7 +170,7 @@ HALIDE_DECLARE_EXTERN_SIMPLE_TYPE(Halide::float16_t);
 HALIDE_DECLARE_EXTERN_SIMPLE_TYPE(Halide::bfloat16_t);
 HALIDE_DECLARE_EXTERN_SIMPLE_TYPE(halide_task_t);
 HALIDE_DECLARE_EXTERN_SIMPLE_TYPE(halide_loop_task_t);
-#ifdef HALIDE_CPP_COMPILER_HAS_FLOAT16
+#if HALIDE_CPP_COMPILER_HAS_FLOAT16
 HALIDE_DECLARE_EXTERN_SIMPLE_TYPE(_Float16);
 #endif
 HALIDE_DECLARE_EXTERN_SIMPLE_TYPE(float);
@@ -267,9 +271,35 @@ struct halide_handle_traits {
 
 namespace Halide {
 
+struct StructField;
+struct StructTypeInfo;
+
 namespace Internal {
 struct ConstantInterval;
-}
+
+/** Handle (C++ pointer) types carry a pointer to externally-owned metadata
+ * describing the pointee type. To keep `Type` small (8 bytes) that metadata is
+ * referenced by a 4-byte index into a process-wide intern table rather than by
+ * an 8-byte pointer. Index 0 means "no handle metadata" (i.e. void *). The
+ * table stores the (non-owning) pointers callers supply — the pointees must
+ * outlive all `Type`s, exactly as before. `intern_handle_type(nullptr)` returns
+ * 0 without locking, so non-handle type construction pays nothing. */
+uint32_t intern_handle_type(const halide_handle_cplusplus_type *handle_type);
+const halide_handle_cplusplus_type *get_interned_handle_type(uint32_t index);
+
+/** Struct types carry their field layout the same way handles carry their C++
+ * pointee metadata: by a 4-byte index into a process-wide intern table of
+ * (leaked, program-lifetime) StructTypeInfo pointers, rather than an inline
+ * pointer, so a struct-typed `Type` stays 8 bytes. Index 0 means "no struct
+ * metadata"; a well-formed struct Type always has a nonzero index. */
+uint32_t intern_struct_type(const StructTypeInfo *struct_type);
+const StructTypeInfo *get_interned_struct_type(uint32_t index);
+
+/** Intern (memoized by size) a field-opaque struct of the given total byte
+ * size, used to reconstruct a struct Type from its ABI form, which records
+ * only the size. Returns a nonzero struct-table index. */
+uint32_t intern_opaque_struct_type(int total_bytes);
+}  // namespace Internal
 
 struct Expr;
 
@@ -280,20 +310,15 @@ struct Expr;
  * types. Instead vectorize a function. */
 struct Type {
 private:
-    // The runtime type tag. The lanes sub-field of this is being
-    // deprecated: callers should use Type::lanes() (which reads the
-    // uint32_t lanes_ below) so that vector widths beyond uint16_t can
-    // be represented. We still write the (possibly truncated) lanes
-    // count into halide_type_t::lanes for now so that internal pieces
-    // that read it directly (e.g. IRMatcher's flag-packing scheme,
-    // serializers) keep working for vectors that fit in 16 bits.
-    halide_type_t type;
-
-    // The compile-time vector width. The source of truth for Type::lanes().
-    // Lives in the 4 bytes of padding between the 4-byte halide_type_t
-    // and the 8-byte handle_type pointer on 64-bit, so it costs no
-    // extra space.
-    uint32_t lanes_ = 1;
+    halide_type_code_t type_code;
+    uint8_t type_bits;
+    // Index into a process-wide intern table. Its meaning is selected by
+    // type_code: for a Handle it indexes the handle-type table (0 == void *),
+    // for a Struct it indexes the struct-type table (0 == malformed struct).
+    // Unused (0) for numeric types. A Type is never both a handle and a struct,
+    // so one slot serves both and keeps sizeof(Type) == 8.
+    uint16_t metadata_index_ = 0;
+    uint32_t type_lanes;
 
 public:
     /** Aliases for halide_type_code_t values for legacy compatibility
@@ -304,30 +329,63 @@ public:
     static constexpr halide_type_code_t Float = halide_type_float;
     static constexpr halide_type_code_t BFloat = halide_type_bfloat;
     static constexpr halide_type_code_t Handle = halide_type_handle;
+    static constexpr halide_type_code_t StructKind = halide_type_struct;
     // @}
 
-    /** The number of bytes required to store a single scalar value of this type. Ignores vector lanes. */
-    int bytes() const {
-        return (bits() + 7) / 8;
+    /** Exposed so code that needs to reason about the maximum representable
+     * lanes count (e.g. overflow checks when combining vectors) can derive
+     * it from Type itself instead of hardcoding a width. */
+    static constexpr int kLanesBits = 31;
+
+    /** The number of bytes required to store a single scalar value of this
+     * type. Ignores vector lanes. For a struct type, this is the packed
+     * size of the whole struct. */
+    int bytes() const;
+
+    /** Construct a packed, named-field aggregate type, matching a C struct
+     * with no alignment padding. The resulting Type has its own honest type
+     * code (Type::Struct); its packed byte size is recorded so it survives
+     * erasure to the ABI (see to_abi()). */
+    static Type Struct(const std::vector<StructField> &fields);
+
+    /** Is this type a struct type, as constructed by `Type::Struct`? */
+    HALIDE_ALWAYS_INLINE
+    bool is_struct() const {
+        return code() == StructKind;
     }
 
+    /** If this is a struct type, its field list/offsets. Null otherwise.
+     * Backed by an intern index rather than an inline pointer (like
+     * handle_type()), so this is an accessor rather than a public field. */
+    const StructTypeInfo *struct_type() const {
+        return is_struct() ? Internal::get_interned_struct_type(metadata_index_) : nullptr;
+    }
+
+    /** Check that the struct layout of two struct types matches structurally
+     * (same field names, types, order, and array extents), not just by
+     * pointer identity of the interned `StructTypeInfo`. */
+    bool same_struct_type(const Type &other) const;
+
     // Default ctor initializes everything to predictable-but-unlikely values
-    Type()
-        : type(Handle, 0, 0), lanes_(0) {
+    constexpr Type()
+        : type_code(Handle), type_bits(0), type_lanes(0) {
     }
 
     /** Construct a runtime representation of a Halide type from:
      * code: The fundamental type from an enum.
      * bits: The bit size of one element.
      * lanes: The number of vector elements in the type. */
+    HALIDE_ALWAYS_INLINE
     Type(halide_type_code_t code, int bits, int lanes, const halide_handle_cplusplus_type *handle_type = nullptr)
-        : type(code, (uint8_t)bits, (uint16_t)lanes),
-          lanes_((uint32_t)lanes),
-          handle_type(handle_type) {
-        user_assert(lanes >= 0)
+        : type_code(code), type_bits((uint8_t)bits),
+          metadata_index_(handle_type ? Internal::intern_handle_type(handle_type) : 0),
+          type_lanes((uint32_t)lanes) {
+        internal_assert(lanes >= 0)
             << "Number of vector lanes must be non-negative; got " << lanes << "\n";
-        user_assert(bits == type.bits)
+        internal_assert(bits == (int)type_bits)
             << "Halide only supports types with up to 255 bits. " << bits << " bits requested.";
+        internal_assert(code == Handle || !handle_type)
+            << "Cannot construct a non-handle Type with handle metadata.\n";
     }
 
     /** Trivial copy constructor. */
@@ -336,60 +394,119 @@ public:
     /** Trivial copy assignment operator. */
     Type &operator=(const Type &that) = default;
 
-    /** Type is a wrapper around halide_type_t with more methods for use
-     * inside the compiler. This simply constructs the wrapper around
-     * the runtime value. */
+    /** Construct a (scalar) language Type from an ABI element type. A struct
+     * ABI type carries only its packed byte size, not its field layout (just
+     * as a buffer of handles forgets its C++ pointee type), so it rebuilds a
+     * faithful-sized but field-opaque struct -- enough for bytes()/to_abi() to
+     * round-trip and for buffer-bind compatibility, but not for field access. */
     HALIDE_ALWAYS_INLINE
-    Type(const halide_type_t &that, const halide_handle_cplusplus_type *handle_type = nullptr)
-        : type(that), lanes_(that.lanes), handle_type(handle_type) {
+    Type(halide_type_t that, const halide_handle_cplusplus_type *handle_type = nullptr)
+        : Type(that.code, that.bits, 1, handle_type) {
+        if (that.code == halide_type_struct) {
+            metadata_index_ = Internal::intern_opaque_struct_type(that.info);
+        }
     }
 
-    /** Unwrap the runtime halide_type_t for use in runtime calls, etc.
-     * If this Type holds more than 65535 lanes the halide_type_t::lanes
-     * field will be truncated; use `lanes()` for the full uint32 value. */
+    /** Erase this language Type to the ABI/runtime halide_type_t for use in
+     * runtime calls, buffer/argument metadata, etc. This is a *checked*
+     * erasure: the ABI element type has no lanes, so a vector type
+     * (lanes >= 2) has no image here and asserts rather than silently
+     * dropping its lanes. A struct type erases to code halide_type_struct
+     * carrying its packed byte size in the info field, so the aggregate's
+     * true size survives the boundary (an ordinary numeric type erases with
+     * info == 0). */
     HALIDE_ALWAYS_INLINE
-    operator halide_type_t() const {
-        return type;
+    halide_type_t to_abi() const {
+        internal_assert(type_lanes < 2)
+            << "Cannot erase a vector type with " << type_lanes
+            << " lanes to a scalar ABI halide_type_t.\n";
+        halide_type_t t(code(), type_bits);
+        if (is_struct()) {
+            int n = bytes();
+            internal_assert(n <= 0xffff)
+                << "Struct type of " << n << " bytes is too large to erase to "
+                << "the ABI; the halide_type_t size field is 16 bits.\n";
+            t.info = (uint16_t)n;
+        }
+        return t;
     }
 
     /** Return the underlying data type of an element as an enum value. */
     HALIDE_ALWAYS_INLINE
     halide_type_code_t code() const {
-        return (halide_type_code_t)type.code;
+        return type_code;
     }
 
-    /** Return the bit size of a single element of this type. */
+    /** Return the bit size of a single element of this type. Not meaningful
+     * for a struct type (whose real size is a byte count that need not be a
+     * whole number of machine words, and can exceed what this field holds) --
+     * use bytes() for a struct's size. */
     HALIDE_ALWAYS_INLINE
     int bits() const {
-        return type.bits;
+        return type_bits;
     }
 
     /** Return the number of vector elements in this type. */
     HALIDE_ALWAYS_INLINE
     int lanes() const {
-        return (int)lanes_;
+        return (int)type_lanes;
+    }
+
+    /** A cheap hash of the type, for use in the hashes of Expr nodes that
+     * embed a Type (see Expr.h). Just the bits of type_code, type_bits, and
+     * type_lanes, ignoring metadata_index_. */
+    HALIDE_ALWAYS_INLINE
+    uint32_t hash() const {
+        uint32_t code_and_bits = (uint32_t)type_code | ((uint32_t)type_bits << 8);
+        return code_and_bits ^ (type_lanes << 16) ^ (type_lanes >> 16);
     }
 
     /** Return Type with same number of bits and lanes, but new_code for a type code. */
+    HALIDE_ALWAYS_INLINE
     Type with_code(halide_type_code_t new_code) const {
-        return Type(new_code, bits(), lanes(),
-                    (new_code == code()) ? handle_type : nullptr);
+        Type t = *this;
+        t.type_code = new_code;
+        if (new_code != code()) {
+            // The kind of type is changing, so any handle or struct metadata
+            // (which described the old kind) no longer applies. This keeps the
+            // code-based is_struct()/is_handle() consistent with metadata: a
+            // struct only stays a struct while its code stays halide_type_struct.
+            t.metadata_index_ = 0;
+        }
+        return t;
     }
 
     /** Return Type with same type code and lanes, but new_bits for the number of bits. */
+    HALIDE_ALWAYS_INLINE
     Type with_bits(int new_bits) const {
-        return Type(code(), new_bits, lanes(),
-                    (new_bits == bits()) ? handle_type : nullptr);
+        Type t = *this;
+        t.type_bits = (uint8_t)new_bits;
+        // The type code (and thus its kind) is unchanged, so handle/struct
+        // metadata survives -- bits() is not meaningful for either anyway, and
+        // a struct must not silently degrade into a plain integer partway
+        // through lowering (e.g. StorageFlattening rounding bits up to a byte).
+        return t;
     }
 
     /** Return Type with same type code and number of bits,
      * but new_lanes for the number of vector lanes. */
+    HALIDE_ALWAYS_INLINE
     Type with_lanes(int new_lanes) const {
-        return Type(code(), bits(), new_lanes, handle_type);
+        Type t = *this;
+        t.type_lanes = (uint32_t)new_lanes;
+        // Handle and struct metadata describe the *element* type, so they
+        // survive a change in lane count (a vector of handles/structs keeps
+        // the same element metadata); no need to touch metadata_index_.
+        return t;
     }
 
     /** Return Type with the same type code and number of lanes, but with at least twice as many bits. */
+    HALIDE_ALWAYS_INLINE
     Type widen() const {
+        if (is_bfloat()) {
+            // Widening a bfloat16 should produce a float32.
+            return with_code(Float).with_bits(32);
+        }
         if (bits() == 1) {
             // Widening a 1-bit type should produce an 8-bit type.
             return with_bits(8);
@@ -399,6 +516,7 @@ public:
     }
 
     /** Return Type with the same type code and number of lanes, but with at most half as many bits. */
+    HALIDE_ALWAYS_INLINE
     Type narrow() const {
         internal_assert(bits() != 1) << "Attempting to narrow a 1-bit type\n";
         if (bits() == 8) {
@@ -409,8 +527,17 @@ public:
         }
     }
 
-    /** Type to be printed when declaring handles of this type. */
-    const halide_handle_cplusplus_type *handle_type = nullptr;
+    /** The externally-owned C++ type metadata for a handle type (null for a
+     * plain void * handle or a non-handle type). Backed by a 4-byte intern
+     * index rather than stored inline, so this is now an accessor rather than a
+     * public field. */
+    const halide_handle_cplusplus_type *handle_type() const {
+        // Inline the common case so it needs no call or table lookup. The
+        // shared metadata_index_ only names the handle table when this is a
+        // handle; for a struct it indexes the struct table instead, so guard
+        // on the code to avoid a cross-table lookup.
+        return (code() != Handle || metadata_index_ == 0) ? nullptr : Internal::get_interned_handle_type(metadata_index_);
+    }
 
     /** Is this type boolean (represented as UInt(1))? */
     HALIDE_ALWAYS_INLINE
@@ -450,7 +577,10 @@ public:
         return code() == Int;
     }
 
-    /** Is this type an unsigned integer type? */
+    /** Is this type an unsigned integer type? A struct type has its own honest
+     * code (halide_type_struct), so this reports false for it -- struct types
+     * no longer masquerade as UInt(8), and numeric reasoning is naturally
+     * excluded without a separate is_struct() guard. */
     HALIDE_ALWAYS_INLINE
     bool is_uint() const {
         return code() == UInt;
@@ -484,38 +614,54 @@ public:
     bool same_handle_type(const Type &other) const;
 
     /** Compare two types for equality */
+    HALIDE_ALWAYS_INLINE
     bool operator==(const Type &other) const {
-        return type == other.type && lanes_ == other.lanes_ &&
-               (code() != Handle || same_handle_type(other));
+        // Equal type_code already implies both are (or aren't) handles/structs,
+        // so the deep metadata comparison only needs to run for that code.
+        return type_code == other.type_code && type_bits == other.type_bits &&
+               type_lanes == other.type_lanes &&
+               (code() != Handle || same_handle_type(other)) &&
+               (code() != StructKind || same_struct_type(other));
     }
 
     /** Compare two types for inequality */
     bool operator!=(const Type &other) const {
-        return type != other.type || lanes_ != other.lanes_ ||
-               (code() == Handle && !same_handle_type(other));
+        return !(*this == other);
     }
 
-    /** Compare a Type to a halide_type_t. */
+    /** Is `buffer_type` an acceptable type for a `halide_buffer_t` bound to a
+     * Parameter/ImageParam declared with this Type? This mirrors the runtime
+     * type check emitted by AddImageChecks: the buffer's ABI element type must
+     * equal this type's. For a struct that means the same struct code and
+     * packed byte size -- the buffer only carries the ABI halide_type_t, which
+     * forgets a struct's field layout (like a buffer of handles forgets its
+     * pointee type), so two structs of equal size are ABI-compatible. */
+    bool matches_buffer_abi_type(const Type &buffer_type) const {
+        if (*this == buffer_type) {
+            return true;
+        }
+        return is_struct() && buffer_type.to_abi() == to_abi();
+    }
+
+    /** Compare a language type to an ABI element type. Equal iff this type is a
+     * single element (not a vector) with the same code and bits. */
     bool operator==(const halide_type_t &other) const {
-        return type == other;
+        return type_lanes < 2 && (uint8_t)type_code == (uint8_t)other.code && type_bits == other.bits;
     }
 
     bool operator!=(const halide_type_t &other) const {
-        return type != other;
+        return !(*this == other);
     }
 
-    /** Compare ordering of two types so they can be used in certain containers and algorithms */
-    bool operator<(const Type &other) const {
-        if (type < other.type) {
-            return true;
-        }
-        if (code() == Handle) {
-            return handle_type < other.handle_type;
-        }
-        return false;
-    }
+    /** Compare ordering of two types so they can be used in certain
+     * containers and algorithms. Consistent with operator==: two struct
+     * types that compare equal (same field names/types/order/extents, per
+     * same_struct_type) always compare as neither-less-than-the-other,
+     * regardless of whether they share a StructTypeInfo pointer. */
+    bool operator<(const Type &other) const;
 
     /** Produce the scalar type (that of a single element) of this vector type */
+    HALIDE_ALWAYS_INLINE
     Type element_of() const {
         return with_lanes(1);
     }
@@ -552,34 +698,67 @@ public:
     Expr min() const;
 };
 
+// Type stays 8 bytes: struct field layout is referenced by the same 4-byte
+// intern index that carries handle metadata (a Type is never both), not by an
+// inline side-table pointer. It must also stay trivially copyable, since Types
+// are copied all over the compiler.
+static_assert(sizeof(Type) == 8, "Type should stay 8 bytes");
+static_assert(std::is_trivially_copyable_v<Type>, "Type must stay trivially copyable");
+
+/** One field of a struct: a name, a type, and (for array fields)
+ * a number of elements. */
+struct StructField {
+    std::string name;
+    Type type;
+    std::optional<int> array_extent = std::nullopt;
+
+    bool operator==(const StructField &other) const;
+    bool operator<(const StructField &other) const;
+};
+
+/** The compile-time information a struct carries: its field list
+ * and the byte offset of each field */
+struct StructTypeInfo {
+    std::vector<StructField> fields;
+    std::vector<int> offsets;  // one per field, in bytes
+    int total_bytes = 0;
+
+    /** Find a field by name. Returns -1 if not found. */
+    int find_field(const std::string &name) const;
+
+    /** True if every instance of this field in an array of this struct is
+     * naturally addressable in units of the field's scalar type. */
+    bool field_is_aligned(int field_index) const;
+};
+
 /** Constructing a signed integer type */
-inline Type Int(int bits, int lanes = 1) {
+HALIDE_ALWAYS_INLINE Type Int(int bits, int lanes = 1) {
     return Type(Type::Int, bits, lanes);
 }
 
 /** Constructing an unsigned integer type */
-inline Type UInt(int bits, int lanes = 1) {
+HALIDE_ALWAYS_INLINE Type UInt(int bits, int lanes = 1) {
     return Type(Type::UInt, bits, lanes);
 }
 
 /** Construct a floating-point type */
-inline Type Float(int bits, int lanes = 1) {
+HALIDE_ALWAYS_INLINE Type Float(int bits, int lanes = 1) {
     return Type(Type::Float, bits, lanes);
 }
 
 /** Construct a floating-point type in the bfloat format. Only 16-bit currently supported. */
-inline Type BFloat(int bits, int lanes = 1) {
+HALIDE_ALWAYS_INLINE Type BFloat(int bits, int lanes = 1) {
     return Type(Type::BFloat, bits, lanes);
 }
 
 /** Construct a boolean type */
-inline Type Bool(int lanes = 1) {
+HALIDE_ALWAYS_INLINE Type Bool(int lanes = 1) {
     return UInt(1, lanes);
 }
 
 /** Construct a handle type */
-inline Type Handle(int lanes = 1, const halide_handle_cplusplus_type *handle_type = nullptr) {
-    return Type(Type::Handle, 64, lanes, handle_type);
+HALIDE_ALWAYS_INLINE Type Handle(const halide_handle_cplusplus_type *handle_type = nullptr) {
+    return Type(Type::Handle, 64, 1, handle_type);
 }
 
 /** Construct the halide equivalent of a C type */

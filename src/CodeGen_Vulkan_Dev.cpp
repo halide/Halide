@@ -29,6 +29,15 @@ namespace {  // anonymous
 
 // --
 
+Type vulkan_scalar_parameter_type(Type type) {
+    // OpTypeBool has no physical storage representation. Use UInt(32), which is
+    // available in core Vulkan; UInt(8) Uniform storage would require the optional
+    // SPV_KHR_8bit_storage extension and VulkanInt8 target feature.
+    return type.is_bool() ? UInt(32) : type;
+}
+
+// --
+
 class CodeGen_Vulkan_Dev : public CodeGen_GPU_Dev {
 public:
     CodeGen_Vulkan_Dev(Target target);
@@ -55,6 +64,10 @@ public:
 
     std::string api_unique_name() override {
         return "vulkan";
+    }
+
+    Type kernel_run_scalar_arg_type(Type type) const override {
+        return vulkan_scalar_parameter_type(type);
     }
 
 protected:
@@ -126,7 +139,6 @@ protected:
 
         // Scalarize expressions
         void scalarize(const Expr &e);
-        SpvId map_type_to_pair(const Type &t);
 
         // Workgroup size
         void reset_workgroup_size();
@@ -148,6 +160,9 @@ protected:
         void store_at_vector_index(const Store *op, SpvId variable_id, Type value_type, Type storage_type, SpvStorageClass storage_class, SpvId value_id);
 
         SpvId apply_storage_buffer_offset(SpvId variable_id, SpvId index_id);
+        SpvId access_chain_for_scalar_index(SpvId variable_id, SpvId ptr_type_id, Type storage_type, SpvId index_id, SpvStorageClass storage_class);
+        bool load_from_narrow_storage(const Load *op, SpvId index_id, SpvId variable_id, Type value_type, Type storage_type, SpvStorageClass storage_class);
+        bool store_at_narrow_storage(const Store *op, SpvId index_id, SpvId variable_id, Type value_type, Type storage_type, SpvStorageClass storage_class, SpvId value_id);
 
         SpvFactory::Components split_vector(Type type, SpvId value_id);
         SpvId join_vector(Type type, const SpvFactory::Components &value_components);
@@ -244,7 +259,7 @@ protected:
         StorageBufferOffsetMap storage_buffer_offset_map;
 
         // Defines the binding information for a specialization constant
-        // that is exported by the module and can be overriden at runtime
+        // that is exported by the module and can be overridden at runtime
         struct SpecializationBinding {
             SpvId constant_id = 0;
             uint32_t type_size = 0;
@@ -261,7 +276,7 @@ protected:
         };
         using SharedMemoryUsage = std::vector<SharedMemoryAllocation>;
 
-        // Defines the specialization constants used for dynamically overiding the dispatch size
+        // Defines the specialization constants used for dynamically overriding the dispatch size
         struct WorkgroupSizeBinding {
             SpvId local_size_constant_id[3] = {0, 0, 0};  // zero if unused
         };
@@ -470,19 +485,10 @@ void CodeGen_Vulkan_Dev::SPIRV_Emitter::scalarize(const Expr &e) {
         SpvId extracted_id = builder.current_id();
         SpvId composite_id = builder.reserve_id(SpvResultId);
         SpvFactory::Indices indices = {(uint32_t)i};
-        builder.append(SpvFactory::composite_insert(type_id, composite_id, extracted_id, value_id, indices));
+        builder.append(SpvFactory::composite_insert(type_id, composite_id, extracted_id, result_id, indices));
         result_id = composite_id;
     }
     builder.update_id(result_id);
-}
-
-SpvId CodeGen_Vulkan_Dev::SPIRV_Emitter::map_type_to_pair(const Type &t) {
-    debug(2) << "CodeGen_Vulkan_Dev::SPIRV_Emitter::map_type_to_pair(): " << t << "\n";
-    SpvId base_type_id = builder.declare_type(t);
-    SpvBuilder::StructMemberTypes member_type_ids = {base_type_id, base_type_id};
-    const std::string struct_name = std::string("_struct_") + type_to_c_type(t, false, false) + std::string("_pair");
-    SpvId struct_type_id = builder.declare_struct(struct_name, member_type_ids);
-    return struct_type_id;
 }
 
 void CodeGen_Vulkan_Dev::SPIRV_Emitter::visit(const Variable *var) {
@@ -578,7 +584,15 @@ SpvId CodeGen_Vulkan_Dev::SPIRV_Emitter::convert_to_bool(Type target_type, Type 
              << value_type << "' to target type '" << target_type << "' for value id '" << value_id << "' !\n";
 
     if (!value_type.is_bool()) {
-        value_id = cast_type(Bool(), value_type, value_id);
+        internal_assert(target_type.is_bool());
+        make_zero(value_type).accept(this);
+        SpvId zero_id = builder.current_id();
+        SpvId result_id = builder.reserve_id(SpvResultId);
+        // Convert numerically to bool by testing for nonzero; unordered float
+        // comparison also makes NaN truthy.
+        SpvOp op_code = value_type.is_float() ? SpvOpFUnordNotEqual : SpvOpINotEqual;
+        builder.append(SpvFactory::binary_op(op_code, builder.declare_type(target_type), result_id, value_id, zero_id));
+        return result_id;
     }
 
     const int true_value = 1;
@@ -817,6 +831,10 @@ void CodeGen_Vulkan_Dev::SPIRV_Emitter::visit(const Mod *op) {
 
 void CodeGen_Vulkan_Dev::SPIRV_Emitter::visit(const Max *op) {
     debug(2) << "CodeGen_Vulkan_Dev::SPIRV_Emitter::visit(Max): " << op->type << " Max((" << op->a << "), (" << op->b << "))\n";
+    if (op->type.is_bool()) {
+        visit_binary_op(SpvOpLogicalOr, op->type, op->a, op->b);
+        return;
+    }
     SpvId op_code = SpvOpNop;
     if (op->type.is_float()) {
         op_code = GLSLstd450FMax;
@@ -852,6 +870,10 @@ void CodeGen_Vulkan_Dev::SPIRV_Emitter::visit(const Max *op) {
 
 void CodeGen_Vulkan_Dev::SPIRV_Emitter::visit(const Min *op) {
     debug(2) << "CodeGen_Vulkan_Dev::SPIRV_Emitter::visit(Min): " << op->type << " Min((" << op->a << "), (" << op->b << "))\n";
+    if (op->type.is_bool()) {
+        visit_binary_op(SpvOpLogicalAnd, op->type, op->a, op->b);
+        return;
+    }
     SpvId op_code = SpvOpNop;
     if (op->type.is_float()) {
         op_code = GLSLstd450FMin;
@@ -1135,11 +1157,8 @@ void CodeGen_Vulkan_Dev::SPIRV_Emitter::visit(const Call *op) {
         } else {
             // Generate Phi node if used as an expression.
             internal_assert(op->args.size() == 2 || op->args.size() == 3);
-            Expr else_expr;
-            if (op->args.size() == 3) {
-                else_expr = op->args[2];
-            }
-            SpvFactory::BlockVariables block_vars = emit_if_then_else(op->args[0], op->args[1], else_expr);
+            Expr else_expr = (op->args.size() == 3) ? op->args[2] : make_zero(op->type);
+            SpvFactory::BlockVariables block_vars = emit_if_then_else(cond, op->args[1], else_expr);
             SpvId type_id = builder.declare_type(op->type);
             SpvId result_id = builder.reserve_id(SpvResultId);
             builder.append(SpvFactory::phi(type_id, result_id, block_vars));
@@ -1405,6 +1424,124 @@ SpvId CodeGen_Vulkan_Dev::SPIRV_Emitter::apply_storage_buffer_offset(SpvId varia
     return adjusted_index_id;
 }
 
+SpvId CodeGen_Vulkan_Dev::SPIRV_Emitter::access_chain_for_scalar_index(SpvId variable_id, SpvId ptr_type_id, Type storage_type, SpvId index_id, SpvStorageClass storage_class) {
+    // determine the base type id for the source value
+    SpvId base_type_id = builder.type_of(variable_id);
+    if (builder.is_pointer_type(base_type_id)) {
+        base_type_id = builder.lookup_base_type(base_type_id);
+    }
+
+    uint32_t zero = 0;
+    SpvId access_id = SpvInvalidId;
+    SpvId adjusted_index_id = apply_storage_buffer_offset(variable_id, index_id);
+    if (storage_class == SpvStorageClassUniform) {
+        if (builder.is_struct_type(base_type_id)) {
+            SpvId zero_id = builder.declare_constant(UInt(32), &zero);
+            SpvFactory::Indices access_indices = {zero_id, adjusted_index_id};
+            access_id = builder.declare_access_chain(ptr_type_id, variable_id, access_indices);
+        } else {
+            SpvFactory::Indices access_indices = {adjusted_index_id};
+            access_id = builder.declare_access_chain(ptr_type_id, variable_id, access_indices);
+        }
+    } else if ((storage_class == SpvStorageClassWorkgroup) || (storage_class == SpvStorageClassFunction)) {
+        if (builder.is_array_type(base_type_id)) {
+            SpvFactory::Indices access_indices = {adjusted_index_id};
+            access_id = builder.declare_access_chain(ptr_type_id, variable_id, access_indices);
+        } else {
+            access_id = variable_id;
+        }
+    } else {
+        internal_error << "CodeGen_Vulkan_Dev::SPIRV_Emitter::access_chain_for_scalar_index(): unhandled storage class encountered: " << storage_class << "\n";
+    }
+    internal_assert(access_id != SpvInvalidId);
+    return access_id;
+}
+
+bool CodeGen_Vulkan_Dev::SPIRV_Emitter::load_from_narrow_storage(const Load *op, SpvId index_id, SpvId variable_id, Type value_type, Type storage_type, SpvStorageClass storage_class) {
+    // Struct-backed allocations (e.g. arrays underlying Halide struct types) are
+    // stored as a byte-addressable array (storage_type is a single byte), so a
+    // multi-byte field must be reassembled from multiple consecutive storage
+    // elements rather than loaded/cast directly from a single element.
+    if (storage_type.bytes() >= value_type.bytes() || (value_type.bytes() % storage_type.bytes()) != 0) {
+        return false;
+    }
+
+    int lanes = value_type.bytes() / storage_type.bytes();
+    Type byte_type = storage_type.with_code(halide_type_uint);
+    Type wide_type = UInt(value_type.bits());
+    SpvId byte_type_id = builder.declare_type(byte_type);
+    SpvId wide_type_id = builder.declare_type(wide_type);
+    SpvId ptr_type_id = builder.declare_pointer_type(storage_type, storage_class);
+    SpvId storage_type_id = builder.declare_type(storage_type);
+
+    // Each Halide index addresses a full value, so scale it to the first
+    // storage element before adding offsets for that value's constituent bytes.
+    Type index_type = op->index.type().element_of();
+    SpvId index_type_id = builder.declare_type(index_type);
+    make_const(index_type, lanes).accept(this);
+    SpvId lanes_id = builder.current_id();
+    SpvId base_index_id = builder.reserve_id(SpvResultId);
+    builder.append(SpvFactory::binary_op(SpvOpIMul, index_type_id, base_index_id, index_id, lanes_id));
+
+    SpvId accum_id = SpvInvalidId;
+    for (int i = 0; i < lanes; i++) {
+        SpvId byte_index_id = base_index_id;
+        if (i != 0) {
+            make_const(index_type, i).accept(this);
+            SpvId offset_id = builder.current_id();
+            byte_index_id = builder.reserve_id(SpvResultId);
+            builder.append(SpvFactory::integer_add(index_type_id, byte_index_id, base_index_id, offset_id));
+        }
+
+        SpvId src_id = access_chain_for_scalar_index(variable_id, ptr_type_id, storage_type, byte_index_id, storage_class);
+
+        SpvId elem_id = builder.reserve_id(SpvResultId);
+        builder.append(SpvFactory::load(storage_type_id, elem_id, src_id));
+
+        // Reinterpret the loaded byte (which may be a signed int8) as an unsigned
+        // byte prior to zero-extending it, so sign-extension never corrupts the bits.
+        SpvId unsigned_elem_id = elem_id;
+        if (storage_type != byte_type) {
+            unsigned_elem_id = builder.reserve_id(SpvResultId);
+            builder.append(SpvFactory::bitcast(byte_type_id, unsigned_elem_id, elem_id));
+        }
+
+        SpvId extended_id = unsigned_elem_id;
+        if (byte_type.bits() != wide_type.bits()) {
+            extended_id = builder.reserve_id(SpvResultId);
+            builder.append(SpvFactory::convert(SpvOpUConvert, wide_type_id, extended_id, unsigned_elem_id));
+        }
+
+        SpvId shifted_id = extended_id;
+        if (i != 0) {
+            uint32_t shift_amount = (uint32_t)(i * storage_type.bits());
+            SpvId shift_id = builder.declare_constant(UInt(32), &shift_amount);
+            shifted_id = builder.reserve_id(SpvResultId);
+            builder.append(SpvFactory::binary_op(SpvOpShiftLeftLogical, wide_type_id, shifted_id, extended_id, shift_id));
+        }
+
+        if (accum_id == SpvInvalidId) {
+            accum_id = shifted_id;
+        } else {
+            SpvId combined_id = builder.reserve_id(SpvResultId);
+            builder.append(SpvFactory::binary_op(SpvOpBitwiseOr, wide_type_id, combined_id, accum_id, shifted_id));
+            accum_id = combined_id;
+        }
+    }
+
+    // wide_type and value_type are guaranteed to be the same size by
+    // construction, so reinterpret (never numerically convert) the combined
+    // bytes to the requested value type.
+    SpvId result_id = accum_id;
+    if (wide_type != value_type) {
+        SpvId target_type_id = builder.declare_type(value_type);
+        result_id = builder.reserve_id(SpvResultId);
+        builder.append(SpvFactory::bitcast(target_type_id, result_id, accum_id));
+    }
+    builder.update_id(result_id);
+    return true;
+}
+
 void CodeGen_Vulkan_Dev::SPIRV_Emitter::load_from_scalar_index(const Load *op, SpvId index_id, SpvId variable_id, Type value_type, Type storage_type, SpvStorageClass storage_class) {
     debug(2) << "CodeGen_Vulkan_Dev::SPIRV_Emitter::load_from_scalar_index(): "
              << "index_id=" << index_id << " "
@@ -1413,38 +1550,13 @@ void CodeGen_Vulkan_Dev::SPIRV_Emitter::load_from_scalar_index(const Load *op, S
              << "storage_type=" << storage_type << " "
              << "storage_class=" << storage_class << "\n";
 
-    // determine the base type id for the source value
-    SpvId base_type_id = builder.type_of(variable_id);
-    if (builder.is_pointer_type(base_type_id)) {
-        base_type_id = builder.lookup_base_type(base_type_id);
+    if (load_from_narrow_storage(op, index_id, variable_id, value_type, storage_type, storage_class)) {
+        return;
     }
 
     SpvId storage_type_id = builder.declare_type(storage_type);
     SpvId ptr_type_id = builder.declare_pointer_type(storage_type, storage_class);
-
-    uint32_t zero = 0;
-    SpvId src_id = SpvInvalidId;
-    SpvId src_index_id = apply_storage_buffer_offset(variable_id, index_id);
-    if (storage_class == SpvStorageClassUniform) {
-        if (builder.is_struct_type(base_type_id)) {
-            SpvId zero_id = builder.declare_constant(UInt(32), &zero);
-            SpvFactory::Indices access_indices = {zero_id, src_index_id};
-            src_id = builder.declare_access_chain(ptr_type_id, variable_id, access_indices);
-        } else {
-            SpvFactory::Indices access_indices = {src_index_id};
-            src_id = builder.declare_access_chain(ptr_type_id, variable_id, access_indices);
-        }
-    } else if ((storage_class == SpvStorageClassWorkgroup) || (storage_class == SpvStorageClassFunction)) {
-        if (builder.is_array_type(base_type_id)) {
-            SpvFactory::Indices access_indices = {src_index_id};
-            src_id = builder.declare_access_chain(ptr_type_id, variable_id, access_indices);
-        } else {
-            src_id = variable_id;
-        }
-    } else {
-        internal_error << "CodeGen_Vulkan_Dev::SPIRV_Emitter::visit(Load): unhandled storage class encountered on op: " << storage_class << "\n";
-    }
-    internal_assert(src_id != SpvInvalidId);
+    SpvId src_id = access_chain_for_scalar_index(variable_id, ptr_type_id, storage_type, index_id, storage_class);
 
     SpvId value_id = builder.reserve_id(SpvResultId);
     builder.append(SpvFactory::load(storage_type_id, value_id, src_id));
@@ -1505,6 +1617,75 @@ void CodeGen_Vulkan_Dev::SPIRV_Emitter::load_from_vector_index(const Load *op, S
     }
 }
 
+bool CodeGen_Vulkan_Dev::SPIRV_Emitter::store_at_narrow_storage(const Store *op, SpvId index_id, SpvId variable_id, Type value_type, Type storage_type, SpvStorageClass storage_class, SpvId value_id) {
+    // Mirror image of load_from_narrow_storage(): split a multi-byte value into
+    // individual byte-sized storage elements when the storage is byte-addressable
+    // (e.g. arrays underlying Halide struct types) but the value being stored
+    // spans multiple storage elements.
+    if (storage_type.bytes() >= value_type.bytes() || (value_type.bytes() % storage_type.bytes()) != 0) {
+        return false;
+    }
+
+    int lanes = value_type.bytes() / storage_type.bytes();
+    Type byte_type = storage_type.with_code(halide_type_uint);
+    Type wide_type = UInt(value_type.bits());
+    SpvId byte_type_id = builder.declare_type(byte_type);
+    SpvId wide_type_id = builder.declare_type(wide_type);
+    SpvId ptr_type_id = builder.declare_pointer_type(storage_type, storage_class);
+
+    // Bitcast (not numerically convert) the value into an equivalently-sized
+    // unsigned integer so it can be decomposed into raw bytes.
+    SpvId wide_value_id = value_id;
+    if (wide_type != value_type) {
+        wide_value_id = builder.reserve_id(SpvResultId);
+        builder.append(SpvFactory::bitcast(wide_type_id, wide_value_id, value_id));
+    }
+
+    // Match load_from_narrow_storage(): each Halide index addresses a full
+    // value, while the backing array is indexed by its constituent bytes.
+    Type index_type = op->index.type().element_of();
+    SpvId index_type_id = builder.declare_type(index_type);
+    make_const(index_type, lanes).accept(this);
+    SpvId lanes_id = builder.current_id();
+    SpvId base_index_id = builder.reserve_id(SpvResultId);
+    builder.append(SpvFactory::binary_op(SpvOpIMul, index_type_id, base_index_id, index_id, lanes_id));
+
+    for (int i = 0; i < lanes; i++) {
+        SpvId shifted_id = wide_value_id;
+        if (i != 0) {
+            uint32_t shift_amount = (uint32_t)(i * storage_type.bits());
+            SpvId shift_id = builder.declare_constant(UInt(32), &shift_amount);
+            shifted_id = builder.reserve_id(SpvResultId);
+            builder.append(SpvFactory::binary_op(SpvOpShiftRightLogical, wide_type_id, shifted_id, wide_value_id, shift_id));
+        }
+
+        SpvId truncated_id = shifted_id;
+        if (byte_type.bits() != wide_type.bits()) {
+            truncated_id = builder.reserve_id(SpvResultId);
+            builder.append(SpvFactory::convert(SpvOpUConvert, byte_type_id, truncated_id, shifted_id));
+        }
+
+        SpvId storage_value_id = truncated_id;
+        if (storage_type != byte_type) {
+            storage_value_id = builder.reserve_id(SpvResultId);
+            builder.append(SpvFactory::bitcast(builder.declare_type(storage_type), storage_value_id, truncated_id));
+        }
+
+        SpvId byte_index_id = base_index_id;
+        if (i != 0) {
+            make_const(index_type, i).accept(this);
+            SpvId offset_id = builder.current_id();
+            byte_index_id = builder.reserve_id(SpvResultId);
+            builder.append(SpvFactory::integer_add(index_type_id, byte_index_id, base_index_id, offset_id));
+        }
+
+        SpvId dst_id = access_chain_for_scalar_index(variable_id, ptr_type_id, storage_type, byte_index_id, storage_class);
+        builder.append(SpvFactory::store(dst_id, storage_value_id));
+    }
+
+    return true;
+}
+
 void CodeGen_Vulkan_Dev::SPIRV_Emitter::store_at_scalar_index(const Store *op, SpvId index_id, SpvId variable_id, Type value_type, Type storage_type, SpvStorageClass storage_class, SpvId value_id) {
     debug(2) << "CodeGen_Vulkan_Dev::SPIRV_Emitter::store_at_scalar_index(): "
              << "index_id=" << index_id << " "
@@ -1514,37 +1695,12 @@ void CodeGen_Vulkan_Dev::SPIRV_Emitter::store_at_scalar_index(const Store *op, S
              << "storage_class=" << storage_class << " "
              << "value_id=" << value_id << "\n";
 
-    // determine the base type id for the source value
-    SpvId base_type_id = builder.type_of(variable_id);
-    if (builder.is_pointer_type(base_type_id)) {
-        base_type_id = builder.lookup_base_type(base_type_id);
+    if (store_at_narrow_storage(op, index_id, variable_id, value_type, storage_type, storage_class, value_id)) {
+        return;
     }
-
-    uint32_t zero = 0;
-    SpvId dst_id = SpvInvalidId;
-    SpvId dst_index_id = apply_storage_buffer_offset(variable_id, index_id);
 
     SpvId ptr_type_id = builder.declare_pointer_type(storage_type, storage_class);
-    if (storage_class == SpvStorageClassUniform) {
-        if (builder.is_struct_type(base_type_id)) {
-            SpvId zero_id = builder.declare_constant(UInt(32), &zero);
-            SpvFactory::Indices access_indices = {zero_id, dst_index_id};
-            dst_id = builder.declare_access_chain(ptr_type_id, variable_id, access_indices);
-        } else {
-            SpvFactory::Indices access_indices = {dst_index_id};
-            dst_id = builder.declare_access_chain(ptr_type_id, variable_id, access_indices);
-        }
-    } else if ((storage_class == SpvStorageClassWorkgroup) || (storage_class == SpvStorageClassFunction)) {
-        if (builder.is_array_type(base_type_id)) {
-            SpvFactory::Indices access_indices = {dst_index_id};
-            dst_id = builder.declare_access_chain(ptr_type_id, variable_id, access_indices);
-        } else {
-            dst_id = variable_id;
-        }
-    } else {
-        internal_error << "CodeGen_Vulkan_Dev::SPIRV_Emitter::visit(Store): unhandled storage class encountered on op: " << storage_class << "\n";
-    }
-    internal_assert(dst_id != SpvInvalidId);
+    SpvId dst_id = access_chain_for_scalar_index(variable_id, ptr_type_id, storage_type, index_id, storage_class);
 
     // if the value type doesn't match the base for the pointer type, cast it accordingly
     if (storage_type != value_type) {
@@ -1692,6 +1848,7 @@ void CodeGen_Vulkan_Dev::SPIRV_Emitter::visit(const AssertStmt *stmt) {
     debug(2) << "CodeGen_Vulkan_Dev::SPIRV_Emitter::visit(AssertStmt): "
              << "condition=" << stmt->condition << " "
              << "message=" << stmt->message << "\n";
+    user_warning << "Ignoring assertion inside Vulkan kernel: " << stmt->condition << "\n";
 }
 
 namespace {
@@ -1881,29 +2038,42 @@ void CodeGen_Vulkan_Dev::SPIRV_Emitter::visit(const Provide *) {
 
 void CodeGen_Vulkan_Dev::SPIRV_Emitter::visit(const Allocate *op) {
 
-    SpvId storage_type_id = builder.declare_type(op->type);
+    // SPIR-V has no notion of a struct type here: a struct-backed allocation
+    // is stored as a raw array of bytes (individual fields are read/written
+    // one byte at a time by LowerStructTypes), so its element type is UInt(8)
+    // rather than the struct type itself.
+    Type element_type = op->type.is_struct() ? UInt(8) : op->type;
+
+    SpvId storage_type_id = builder.declare_type(element_type);
     SpvId array_type_id = SpvInvalidId;
     SpvId variable_id = SpvInvalidId;
     uint32_t array_size = 0;
 
     SpvStorageClass storage_class = SpvStorageClassGeneric;
-    if (op->memory_type == MemoryType::GPUShared) {
+    if (is_gpu_shared(op->memory_type)) {
 
         // Allocation of shared memory must be declared at global scope
         storage_class = SpvStorageClassWorkgroup;  // shared across workgroup
         std::string variable_name = std::string("k") + std::to_string(kernel_index) + std::string("_") + op->name;
-        uint32_t type_size = op->type.bytes();
+        uint32_t type_size = element_type.bytes();
         uint32_t constant_id = 0;
 
         // static fixed size allocation
         if (op->extents.size() == 1 && is_const(op->extents[0])) {
             array_size = op->constant_allocation_size();
-            array_type_id = builder.declare_type(op->type, array_size);
+            // A struct is stored as a raw byte array (print_storage_type emits a byte
+            // element type), so size is an element count and must be scaled to bytes.
+            if (op->type.is_struct()) {
+                array_size *= op->type.bytes();
+            }
+            array_type_id = builder.declare_type(element_type, array_size);
             builder.add_symbol(variable_name + "_array_type", array_type_id, builder.current_module().id());
             debug(2) << "Vulkan: Allocate (fixed-size) " << op->name << " type=" << op->type << " array_size=" << array_size << " in shared memory on device in global scope\n";
 
         } else {
             // dynamic allocation with unknown size at compile time ...
+
+            // TODO: what to do for struct types here? It doesn't seem to depend on op->type.
 
             // declare the array size as a specialization constant (which will get overridden at runtime)
             Type array_size_type = UInt(32);
@@ -1944,9 +2114,15 @@ void CodeGen_Vulkan_Dev::SPIRV_Emitter::visit(const Allocate *op) {
             << "Allocation " << op->name << " has a dynamic size. "
             << "Only fixed-size local allocations are supported with Vulkan.";
 
+        // A struct is stored as a raw byte array (print_storage_type emits a byte
+        // element type), so size is an element count and must be scaled to bytes.
+        if (op->type.is_struct()) {
+            array_size *= op->type.bytes();
+        }
+
         debug(2) << "Vulkan: Allocate " << op->name << " type=" << op->type << " size=" << array_size << " on device in function scope\n";
 
-        array_type_id = builder.declare_type(op->type, array_size);
+        array_type_id = builder.declare_type(element_type, array_size);
         storage_class = SpvStorageClassFunction;  // function scope
         std::string variable_name = std::string("k") + std::to_string(kernel_index) + std::string("_") + op->name;
         SpvId ptr_type_id = builder.declare_pointer_type(array_type_id, storage_class);
@@ -1957,7 +2133,7 @@ void CodeGen_Vulkan_Dev::SPIRV_Emitter::visit(const Allocate *op) {
     access.storage_class = storage_class;
     access.storage_array_size = array_size;
     access.storage_type_id = storage_type_id;
-    access.storage_type = op->type;
+    access.storage_type = element_type;
     storage_access_map[variable_id] = access;
 
     debug(3) << "Vulkan: Pushing allocation called " << op->name << " onto the symbol table\n";
@@ -2011,7 +2187,7 @@ CodeGen_Vulkan_Dev::SPIRV_Emitter::emit_if_then_else(const Expr &condition,
         then_case.accept(this);
         SpvId then_id = builder.current_id();
         builder.append(SpvFactory::branch(merge_block_id));
-        block_vars.emplace_back(then_id, then_block_id);
+        block_vars.emplace_back(then_id, builder.current_block().id());
     }
     builder.leave_block();
 
@@ -2025,7 +2201,7 @@ CodeGen_Vulkan_Dev::SPIRV_Emitter::emit_if_then_else(const Expr &condition,
             else_case.accept(this);
             SpvId else_id = builder.current_id();
             builder.append(SpvFactory::branch(merge_block_id));
-            block_vars.emplace_back(else_id, else_block_id);
+            block_vars.emplace_back(else_id, builder.current_block().id());
         }
         builder.leave_block();
     }
@@ -2086,31 +2262,21 @@ void CodeGen_Vulkan_Dev::SPIRV_Emitter::visit(const Shuffle *op) {
         debug(3) << "\n";
 
         if (arg_ids.size() == 1) {
-
             // 1 argument, just do a simple assignment via a cast
             SpvId result_id = cast_type(op->type, op->vectors[0].type(), arg_ids[0]);
             builder.update_id(result_id);
 
         } else if (arg_ids.size() == 2) {
-
-            // 2 arguments, use a composite insert to update even and odd indices
-            uint32_t even_idx = 0;
-            uint32_t odd_idx = 1;
-            SpvFactory::Indices even_indices;
-            SpvFactory::Indices odd_indices;
-            for (int i = 0; i < op_lanes; ++i) {
-                even_indices.push_back(even_idx);
-                odd_indices.push_back(odd_idx);
-                even_idx += 2;
-                odd_idx += 2;
+            // 2 arguments, use vector-shuffle with logical indices indexing into (vec1[0], vec1[1], ..., vec2[0], vec2[1], ...)
+            SpvFactory::Indices logical_indices;
+            for (int i = 0; i < arg_lanes; ++i) {
+                logical_indices.push_back(uint32_t(i));
+                logical_indices.push_back(uint32_t(i + arg_lanes));
             }
 
             SpvId type_id = builder.declare_type(op->type);
-            SpvId value_id = builder.declare_null_constant(op->type);
-            SpvId partial_id = builder.reserve_id(SpvResultId);
             SpvId result_id = builder.reserve_id(SpvResultId);
-            builder.append(SpvFactory::composite_insert(type_id, partial_id, arg_ids[0], value_id, even_indices));
-            builder.append(SpvFactory::composite_insert(type_id, result_id, arg_ids[1], partial_id, odd_indices));
+            builder.append(SpvFactory::vector_shuffle(type_id, result_id, arg_ids[0], arg_ids[1], logical_indices));
             builder.update_id(result_id);
 
         } else {
@@ -2140,7 +2306,7 @@ void CodeGen_Vulkan_Dev::SPIRV_Emitter::visit(const Shuffle *op) {
     } else if (op->is_extract_element()) {
         int idx = op->indices[0];
         internal_assert(idx >= 0);
-        internal_assert(idx <= op->vectors[0].type().lanes());
+        internal_assert(idx < op->vectors[0].type().lanes());
         if (op->vectors[0].type().is_vector()) {
             SpvFactory::Indices indices = {(uint32_t)idx};
             SpvId type_id = builder.declare_type(op->type);
@@ -2377,7 +2543,7 @@ void CodeGen_Vulkan_Dev::SPIRV_Emitter::encode_header(SpvBinary &spirv_header) {
     // ... [4] Dynamic workgroup dimensions bound to specialization constants
     // ....... [0] Constant id to use for local_size_x (zero if it was statically declared and not bound to a specialization constant)
     // ....... [1] Constant id to use for local_size_y
-    // ....... [2] Constant id ot use for local_size_z
+    // ....... [2] Constant id to use for local_size_z
     //
     // NOTE: Halide's Vulkan runtime consumes this header prior to compiling.
     //
@@ -2675,7 +2841,8 @@ void CodeGen_Vulkan_Dev::SPIRV_Emitter::declare_device_args(const Stmt &s, uint3
                 builder.require_capability(SpvCapabilityUniformAndStorageBuffer16BitAccess);
             }
 
-            SpvId arg_type_id = builder.declare_type(arg.type);
+            Type storage_type = vulkan_scalar_parameter_type(arg.type);
+            SpvId arg_type_id = builder.declare_type(storage_type);
             param_struct_members.push_back(arg_type_id);
             scalar_arg_count++;
         } else {
@@ -2704,9 +2871,11 @@ void CodeGen_Vulkan_Dev::SPIRV_Emitter::declare_device_args(const Stmt &s, uint3
         // First, add decorations for each scalar arg
         for (const auto &arg : args) {
             if (!arg.is_buffer) {
+                Type storage_type = vulkan_scalar_parameter_type(arg.type);
+                param_member_offset = align_offset(param_member_offset, storage_type.bytes());
                 SpvBuilder::Literals param_offset_literals = {param_member_offset};
                 builder.add_struct_annotation(param_struct_type_id, param_member_index, SpvDecorationOffset, param_offset_literals);
-                param_member_offset += arg.type.bytes();
+                param_member_offset += storage_type.bytes();
                 param_member_index++;
             }
         }
@@ -2742,16 +2911,24 @@ void CodeGen_Vulkan_Dev::SPIRV_Emitter::declare_device_args(const Stmt &s, uint3
         uint32_t scalar_index = 0;
         for (const auto &arg : args) {
             if (!arg.is_buffer) {
-
-                SpvId arg_type_id = builder.declare_type(arg.type);
+                Type storage_type = vulkan_scalar_parameter_type(arg.type);
+                SpvId storage_type_id = builder.declare_type(storage_type);
                 SpvId access_index_id = builder.declare_constant(UInt(32), &scalar_index);
-                SpvId pointer_type_id = builder.declare_pointer_type(arg_type_id, SpvStorageClassUniform);
+                SpvId pointer_type_id = builder.declare_pointer_type(storage_type_id, SpvStorageClassUniform);
                 SpvFactory::Indices access_indices = {access_index_id};
                 SpvId access_chain_id = builder.declare_access_chain(pointer_type_id, param_pack_var_id, access_indices);
                 scalar_index++;
 
                 SpvId param_id = builder.reserve_id(SpvResultId);
-                builder.append(SpvFactory::load(arg_type_id, param_id, access_chain_id));
+                builder.append(SpvFactory::load(storage_type_id, param_id, access_chain_id));
+                if (arg.type.is_bool()) {
+                    uint32_t zero = 0;
+                    SpvId zero_id = builder.declare_constant(storage_type, &zero);
+                    SpvId bool_type_id = builder.declare_type(Bool());
+                    SpvId bool_param_id = builder.reserve_id(SpvResultId);
+                    builder.append(SpvFactory::integer_not_equal(bool_type_id, bool_param_id, param_id, zero_id));
+                    param_id = bool_param_id;
+                }
                 symbol_table.push(arg.name, {param_id, SpvStorageClassUniform});
             }
         }

@@ -1,20 +1,20 @@
 #include "FindIntrinsics.h"
 #include "CSE.h"
 #include "CodeGen_Internal.h"
-#include "ConciseCasts.h"
 #include "ConstantBounds.h"
 #include "IRMatch.h"
 #include "IRMutator.h"
+#include "IRVisitor.h"
 #include "Simplify.h"
+
+#include <cmath>
 
 namespace Halide {
 namespace Internal {
 
-using namespace Halide::ConciseCasts;
-
 namespace {
 
-// This routine provides a guard on the return type of intrisics such that only
+// This routine provides a guard on the return type of intrinsics such that only
 // these types will ever be considered in the visiting that happens here.
 bool find_intrinsics_for_type(const Type &t) {
     // Currently, we only try to find and replace intrinsics for vector types that aren't bools.
@@ -23,6 +23,12 @@ bool find_intrinsics_for_type(const Type &t) {
 
 Expr widen(Expr a) {
     Type result_type = a.type().widen();
+    if (const Broadcast *b = a.as<Broadcast>()) {
+        // Widen the broadcast value, as the simplifier would: the intrinsics
+        // are lowered in codegen, after it runs, and LLVM does not sink a
+        // vector extension of a splat into the splat.
+        return Broadcast::make(Cast::make(result_type.with_lanes(b->value.type().lanes()), b->value), b->lanes);
+    }
     return Cast::make(result_type, std::move(a));
 }
 
@@ -31,19 +37,10 @@ Expr narrow(Expr a) {
     return Cast::make(result_type, std::move(a));
 }
 
-// Check a type to make sure it can be narrowed. find_intrinsics_for_type
-// attempts to prevent this code from narrowing in cases that do not work, but
-// it is incomplete for two reasons:
-//
-//     - Arguments can be narrowed and that guard is only on return type, which
-//     are different for widening operations.
-//
-//     - find_intrinsics_for_type does not cull out float16, and it probably
-//     should not as while it's ok to skip matching bool things, float16 things
-//     are useful.
+// Check a type to make sure we can narrow it losslessly. This
+// excludes bools and float16.
 bool can_narrow(const Type &t) {
-    return (t.is_float() && t.bits() >= 32) ||
-           t.bits() >= 8;
+    return t.bits() >= (t.is_float() ? 32 : 8);
 }
 
 Expr saturating_narrow(const Expr &a) {
@@ -59,6 +56,46 @@ bool no_overflow_int(Type t) {
 // Returns true iff t does not have a well defined overflow behavior.
 bool no_overflow(Type t) {
     return t.is_float() || no_overflow_int(t);
+}
+
+// Match float(x) * 2^-k and (float(x) * y) * 2^-k, and rewrite them to
+// fixed_to_float(x, k) and fixed_to_float(x, k) * y. Moving a power-of-two
+// factor is exact except on overflow or underflow, which non-strict float
+// semantics lets us ignore.
+Expr find_fixed_to_float(const Expr &a, const Expr &b) {
+    auto f = as_const_float(b);
+    if (!f) {
+        return Expr();
+    }
+    int e = 0;
+    if (std::frexp(*f, &e) != 0.5) {
+        return Expr();
+    }
+    const int k = 1 - e;
+    if (k < 1 || k > a.type().bits()) {
+        return Expr();
+    }
+    auto fixed = [&](const Expr &c) -> Expr {
+        const Cast *cast = c.as<Cast>();
+        if (cast &&
+            cast->value.type().is_int_or_uint()) {
+            Expr bits = make_const(cast->value.type().with_code(halide_type_uint), k);
+            return Call::make(c.type(), Call::fixed_to_float, {cast->value, bits}, Call::PureIntrinsic);
+        }
+        return Expr();
+    };
+    if (Expr r = fixed(a); r.defined()) {
+        return r;
+    }
+    if (const Mul *m = a.as<Mul>()) {
+        if (Expr r = find_fixed_to_float(m->a, b); r.defined()) {
+            return Mul::make(r, m->b);
+        }
+        if (Expr r = find_fixed_to_float(m->b, b); r.defined()) {
+            return Mul::make(m->a, r);
+        }
+    }
+    return Expr();
 }
 
 // We want to find and remove an add of 'round' from e. This is not
@@ -79,7 +116,7 @@ Expr find_and_subtract(const Expr &e, const Expr &round) {
         if (a.defined()) {
             return Sub::make(a, sub->b);
         }
-        // We can't recurse into the negatve part of a subtract.
+        // We can't recurse into the negative part of a subtract.
     } else if (can_prove(e == round)) {
         return make_zero(e.type());
     }
@@ -114,15 +151,32 @@ protected:
 
     // Remove a widening cast even if it changes the sign of the result.
     Expr strip_widening_cast(const Expr &x) {
-        if (can_narrow(x.type())) {
-            Expr narrow = lossless_narrow(x);
-            if (narrow.defined()) {
-                return narrow;
-            }
-            return lossless_cast(x.type().narrow().with_code(halide_type_uint), x);
-        } else {
+        if (!can_narrow(x.type())) {
             return Expr();
         }
+
+        Type inner_t = [](Expr e) {
+            while (const Cast *c = e.as<Cast>()) {
+                e = c->value;
+            }
+            return e.type();
+        }(x);
+
+        Expr best = x;
+
+        auto consider = [&](Type t) {
+            if (t.bits() < best.type().bits()) {
+                Expr e = lossless_cast(t, x);
+                best = e.defined() ? e : best;
+            }
+        };
+
+        consider(inner_t);
+        consider(x.type().narrow());
+        consider(x.type().narrow().with_code(halide_type_uint));
+
+        // Only report success if we actually stripped a cast.
+        return best.same_as(x) ? Expr() : best;
     }
 
     Expr to_rounding_shift(const Call *c) {
@@ -130,6 +184,13 @@ protected:
             internal_assert(c->args.size() == 2);
             Expr a = c->args[0];
             Expr b = c->args[1];
+
+            if (Call::as_intrinsic(b, {Call::signed_integer_overflow})) {
+                // Letting signed integer overflow through here would result in
+                // infinite recursion when we try to construct the rounding
+                // terms.
+                return Expr{};
+            }
 
             // Helper to make the appropriate shift.
             auto rounding_shift = [&](const Expr &a, const Expr &b) {
@@ -206,7 +267,7 @@ protected:
             }
         }
 
-        return Expr();
+        return Expr{};
     }
 
     template<typename LetOrLetStmt>
@@ -426,6 +487,12 @@ protected:
 
         Expr a = mutate(op->a);
         Expr b = mutate(op->b);
+
+        if (op->type.is_float()) {
+            if (Expr r = find_fixed_to_float(a, b); r.defined()) {
+                return r;
+            }
+        }
 
         // Rewrite multiplies to shifts if possible.
         if (op->type.is_int() || op->type.is_uint()) {
@@ -1093,13 +1160,7 @@ protected:
         Expr predicate = mutate(op->predicate);
         Expr index = mutate(op->index);
         predicate = narrow_predicate(predicate, op->type);
-        if (predicate.same_as(op->predicate) && index.same_as(op->index)) {
-            return op;
-        } else {
-            return Load::make(op->type, op->name, std::move(index),
-                              op->image, op->param, std::move(predicate),
-                              op->alignment);
-        }
+        return op->with(index, predicate, op->alignment);
     }
 
     Stmt visit(const Store *op) override {
@@ -1107,11 +1168,7 @@ protected:
         Expr value = mutate(op->value);
         Expr index = mutate(op->index);
         predicate = narrow_predicate(predicate, value.type());
-        if (predicate.same_as(op->predicate) && value.same_as(op->value) && index.same_as(op->index)) {
-            return op;
-        } else {
-            return Store::make(op->name, std::move(value), std::move(index), op->param, std::move(predicate), op->alignment);
-        }
+        return op->with(value, index, predicate, op->alignment);
     }
 };
 
@@ -1121,6 +1178,7 @@ protected:
 // because each let in a chain has a wider value than the
 // ones it refers to.
 class SubstituteInWideningLets : public IRMutator {
+protected:
     using IRMutator::visit;
 
     bool widens(const Expr &e) {
@@ -1220,7 +1278,7 @@ class SubstituteInWideningLets : public IRMutator {
 
             if (should_replace) {
                 size_t start_of_new_lets = frames.size();
-                value = extractor.mutate(value);
+                value = extractor(value);
                 // Mutate any subexpressions the extractor decided to
                 // leave behind, in case they in turn depend on lets
                 // we've decided to substitute in.
@@ -1266,16 +1324,16 @@ class SubstituteInWideningLets : public IRMutator {
 }  // namespace
 
 Stmt find_intrinsics(const Stmt &s) {
-    Stmt stmt = SubstituteInWideningLets().mutate(s);
-    stmt = FindIntrinsics().mutate(stmt);
+    Stmt stmt = SubstituteInWideningLets()(s);
+    stmt = FindIntrinsics()(stmt);
     // In case we want to hoist widening ops back out
     stmt = common_subexpression_elimination(stmt);
     return stmt;
 }
 
 Expr find_intrinsics(const Expr &e) {
-    Expr expr = SubstituteInWideningLets().mutate(e);
-    expr = FindIntrinsics().mutate(expr);
+    Expr expr = SubstituteInWideningLets()(e);
+    expr = FindIntrinsics()(expr);
     expr = common_subexpression_elimination(expr);
     return expr;
 }
@@ -1539,7 +1597,9 @@ Expr lower_rounding_mul_shift_right(const Expr &a, const Expr &b, const Expr &q)
         ConstantInterval ca = constant_integer_bounds(a);
         while (true) {
             ConstantInterval bigger = ca * 2;
-            if (a.type().can_represent(bigger) && a_shift + b_shift < missing_q) {
+            if (a.type().can_represent(bigger) &&
+                a_shift + b_shift < missing_q &&
+                a_shift + 1 < a.type().bits()) {
                 ca = bigger;
                 a_shift++;
             } else {
@@ -1549,7 +1609,9 @@ Expr lower_rounding_mul_shift_right(const Expr &a, const Expr &b, const Expr &q)
         ConstantInterval cb = constant_integer_bounds(b);
         while (true) {
             ConstantInterval bigger = cb * 2;
-            if (b.type().can_represent(bigger) && a_shift + b_shift < missing_q) {
+            if (b.type().can_represent(bigger) &&
+                a_shift + b_shift < missing_q &&
+                b_shift + 1 < b.type().bits()) {
                 cb = bigger;
                 b_shift++;
             } else {
@@ -1569,6 +1631,12 @@ Expr lower_rounding_mul_shift_right(const Expr &a, const Expr &b, const Expr &q)
     } else {
         return saturating_narrow(wide_result);
     }
+}
+
+Expr lower_fixed_to_float(const Type &t, const Expr &x, const Expr &k) {
+    auto k_val = as_const_uint(k);
+    internal_assert(k_val) << "fixed_to_float requires a constant number of fractional bits: " << k << "\n";
+    return Cast::make(t, x) * make_const(t, std::ldexp(1.0, -(int)*k_val));
 }
 
 Expr lower_intrinsic(const Call *op) {
@@ -1626,9 +1694,21 @@ Expr lower_intrinsic(const Call *op) {
     } else if (op->is_intrinsic(Call::mul_shift_right)) {
         internal_assert(op->args.size() == 3);
         return lower_mul_shift_right(op->args[0], op->args[1], op->args[2]);
+    } else if (op->is_intrinsic(Call::fixed_to_float)) {
+        internal_assert(op->args.size() == 2);
+        return lower_fixed_to_float(op->type, op->args[0], op->args[1]);
+    } else if (op->is_intrinsic(Call::round_half_away)) {
+        internal_assert(op->args.size() == 1);
+        return lower_round_half_away_from_zero(op->args[0]);
     } else if (op->is_intrinsic(Call::sorted_avg)) {
         internal_assert(op->args.size() == 2);
         return lower_sorted_avg(op->args[0], op->args[1]);
+    } else if (op->is_intrinsic(Call::extract_bits)) {
+        internal_assert(op->args.size() == 2);
+        return lower_extract_bits(op);
+    } else if (op->is_intrinsic(Call::concat_bits)) {
+        internal_assert(!op->args.empty());
+        return lower_concat_bits(op);
     } else {
         return Expr();
     }
@@ -1651,11 +1731,11 @@ class LowerIntrinsics : public IRMutator {
 }  // namespace
 
 Expr lower_intrinsics(const Expr &e) {
-    return LowerIntrinsics().mutate(e);
+    return LowerIntrinsics()(e);
 }
 
 Stmt lower_intrinsics(const Stmt &s) {
-    return LowerIntrinsics().mutate(s);
+    return LowerIntrinsics()(s);
 }
 
 }  // namespace Internal
