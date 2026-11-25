@@ -66,17 +66,12 @@ class LowerEuclideanDivMod : public IRMutator {
 class LowerMma : public IRMutator {
     using IRMutator::visit;
 
-    // Enclosing Serial/Unrolled loop names, innermost last.
-    std::vector<std::string> for_stack;
+    // The innermost enclosing Serial or Unrolled loop.
+    std::string loop_var;
 
     Stmt visit(const For *op) override {
-        if (op->for_type == ForType::Serial ||
-            op->for_type == ForType::Unrolled) {
-            for_stack.push_back(op->name);
-            Stmt result = IRMutator::visit(op);
-            for_stack.pop_back();
-            return result;
-        }
+        const bool serial = op->for_type == ForType::Serial || op->for_type == ForType::Unrolled;
+        ScopedValue<std::string> s(loop_var, serial ? op->name : loop_var);
         return IRMutator::visit(op);
     }
 
@@ -168,10 +163,9 @@ class LowerMma : public IRMutator {
             debug(3) << "LowerMma: not matching " << store->name << ": " << why << "\n";
             return Expr();
         };
-        if (for_stack.empty()) {
+        if (loop_var.empty()) {
             return fail("not in a serial loop");
         }
-        const std::string &loop_var = for_stack.back();
 
         const Add *add = store->value.as<Add>();
         if (!add) {
@@ -292,7 +286,7 @@ bool is_tile_store(const Store *op, MultiRamp *mr,
     for (int i = 0; i < d; i++) {
         const IntImm *s = mr->strides[d - 1 - i].as<IntImm>();
         int64_t e = mr->lanes[d - 1 - i];
-        if (!s || s->value <= 0 || (e & (e - 1))) {
+        if (!s || s->value <= 0 || !is_power_of_two(e)) {
             return false;
         }
         (*strides)[i] = s->value;
@@ -1090,11 +1084,10 @@ private:
 
     void visit(const Load *op) override {
         if (reg_tile_index_matches(op->name, op->index)) {
-            uint32_t cur = get_reg_tile_current(op->name);
-            user_assert(cur != UINT32_MAX)
+            current_id = reg_tiles.get(op->name).current_id;
+            user_assert(current_id != UINT32_MAX)
                 << "Tile IR codegen: register tile '" << op->name
                 << "' loaded before any store\n";
-            current_id = cur;
             return;
         }
         uint32_t buf_id = symbol_table.get(op->name);
@@ -1108,7 +1101,8 @@ private:
 
     void visit(const Store *op) override {
         if (reg_tile_index_matches(op->name, op->index)) {
-            update_reg_tile(op->name, codegen(op->value));
+            uint32_t value = codegen(op->value);
+            reg_tiles.ref(op->name).current_id = value;
             return;
         }
         uint32_t buf_id = symbol_table.get(op->name);
@@ -1124,22 +1118,14 @@ private:
         emit_store(offset_ptr, val_id, mask_id);
     }
 
-    void update_reg_tile(const std::string &name, uint32_t new_id) {
-        reg_tiles.ref(name).current_id = new_id;
-    }
-    uint32_t get_reg_tile_current(const std::string &name) {
-        return reg_tiles.get(name).current_id;
-    }
-    // The current value of a register tile that is about to flow into a
-    // region. Every access is full-tile, so the contents before the first
+    // Give a register tile that is about to flow into a region a value if it
+    // has none. Every access is full-tile, so the contents before the first
     // store are undefined and any value will do.
-    uint32_t get_or_init_reg_tile(const std::string &name) {
-        uint32_t cur = get_reg_tile_current(name);
-        if (cur == UINT32_MAX) {
-            cur = codegen(make_zero(reg_tiles.get(name).halide_type));
-            update_reg_tile(name, cur);
+    void init_reg_tile(const std::string &name) {
+        RegTile &rt = reg_tiles.ref(name);
+        if (rt.current_id == UINT32_MAX) {
+            rt.current_id = codegen(make_zero(rt.halide_type));
         }
-        return cur;
     }
 
     template<typename LetOrLetStmt>
@@ -1241,7 +1227,7 @@ private:
             }
         }
         for (const std::string &n : finder.written) {
-            get_or_init_reg_tile(n);
+            init_reg_tile(n);
         }
         return finder.written;
     }
@@ -1257,7 +1243,7 @@ private:
     std::vector<uint32_t> carried_values(const std::vector<std::string> &tiles) {
         std::vector<uint32_t> ids = {current_token};
         for (const std::string &n : tiles) {
-            ids.push_back(get_reg_tile_current(n));
+            ids.push_back(reg_tiles.get(n).current_id);
         }
         return ids;
     }
@@ -1265,7 +1251,7 @@ private:
     void set_carried_values(const std::vector<std::string> &tiles, const std::vector<uint32_t> &ids) {
         current_token = ids[0];
         for (size_t i = 0; i < tiles.size(); i++) {
-            update_reg_tile(tiles[i], ids[i + 1]);
+            reg_tiles.ref(tiles[i]).current_id = ids[i + 1];
         }
     }
 
