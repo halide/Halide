@@ -1549,66 +1549,6 @@ private:
         return emit_result_op(OpBroadcastOp, {result_tidx, src_id});
     }
 
-    // ---------------------------------------------------------------
-    // TMA-style matrix loads via tensor_view + partition_view + load_view_tko.
-    // This is the path that triggers tileiras to emit actual MMA ops.
-    // ---------------------------------------------------------------
-
-    // A tensor view of a buffer whose shape and strides are all static, so
-    // the dynamic shape and stride operand lists are empty.
-    uint32_t emit_make_tensor_view_static(uint32_t buf_id,
-                                          uint32_t tensor_view_tidx) {
-        return emit_result_op(OpMakeTensorViewOp, {1,  // numResults
-                                                   tensor_view_tidx,
-                                                   buf_id,
-                                                   0,    // numDynShape
-                                                   0});  // numDynStrides
-    }
-
-    // Not variadic, so there is no numResults field.
-    uint32_t emit_make_partition_view(uint32_t tensor_view_id,
-                                      uint32_t partition_view_tidx) {
-        return emit_result_op(OpMakePartitionViewOp, {partition_view_tidx, tensor_view_id});
-    }
-
-    // Flag bits for LoadViewTko:
-    //   bit 0 = memory_scope, bit 1 = optimization_hints, bit 2 = token.
-    static constexpr uint32_t LoadViewFlagOptHints = 0x2;
-    static constexpr uint32_t LoadViewFlagToken = 0x4;
-
-    void write_load_view_opt_hints() {
-        write_varints({1,
-                       module.strings.add(arch),
-                       AttrDictionary,
-                       1,
-                       module.strings.add("allow_tma"),
-                       AttrBool});
-        body().write_byte(1);
-    }
-
-    // Emit OpLoadViewTkoOp on a partition_view at the given 2D tile index.
-    // Returns the loaded tile SSA id.
-    uint32_t emit_load_view_tko(uint32_t partition_view_id,
-                                uint32_t result_tile_tidx,
-                                const std::vector<uint32_t> &index_ids) {
-        uint32_t result_id = alloc_id();
-        uint32_t token_out = alloc_id();
-        uint32_t flags = LoadViewFlagOptHints | flag_if_present(current_token, LoadViewFlagToken);
-        emit_op(OpLoadViewTkoOp, {2, result_tile_tidx, module.types.add_token(), flags,
-                                  static_cast<uint32_t>(MemOrderWeak)});
-        write_load_view_opt_hints();
-        // inbounds: one bool per index dim
-        body().write_varint(index_ids.size());
-        for (size_t i = 0; i < index_ids.size(); i++) {
-            body().write_byte(0);
-        }
-        body().write_varint(partition_view_id);
-        write_list(index_ids);
-        write_if_present(current_token);
-        current_token = token_out;
-        return result_id;
-    }
-
     // Store a vector as one multi-dimensional tile, with the contiguous
     // dimension last so that tileiras can vectorize it. Returns false if it
     // isn't a tile store.
@@ -1689,9 +1629,38 @@ private:
                                                            transpose ? std::vector<int32_t>{1, 0} : std::vector<int32_t>{0, 1});
         uint32_t result_tidx = module.types.add_tile({rows, cols}, scalar_idx);
 
-        uint32_t tv_id = emit_make_tensor_view_static(buf_id, tv_tidx);
-        uint32_t pv_id = emit_make_partition_view(tv_id, pv_tidx);
-        return emit_load_view_tko(pv_id, result_tidx, {tile_i, tile_j});
+        // The shape and strides are static, so the dynamic operand lists are
+        // empty.
+        uint32_t tv_id = emit_result_op(OpMakeTensorViewOp, {1,  // numResults
+                                                             tv_tidx,
+                                                             buf_id,
+                                                             0,    // numDynShape
+                                                             0});  // numDynStrides
+        uint32_t pv_id = emit_result_op(OpMakePartitionViewOp, {pv_tidx, tv_id});
+
+        // LoadViewTkoOp flags: bit 0 = memory_scope, bit 1 =
+        // optimization_hints, bit 2 = token.
+        uint32_t result_id = alloc_id();
+        uint32_t token_out = alloc_id();
+        uint32_t flags = 0x2 | flag_if_present(current_token, 0x4);
+        emit_op(OpLoadViewTkoOp, {2,  // numResults
+                                  result_tidx,
+                                  module.types.add_token(),
+                                  flags,
+                                  MemOrderWeak,
+                                  1,  // optimization hints for one arch
+                                  module.strings.add(arch),
+                                  AttrDictionary,
+                                  1,
+                                  module.strings.add("allow_tma"),
+                                  AttrBool});
+        body().write_byte(1);
+        // inbounds: false for each index
+        write_varints({2, 0, 0});
+        write_varints({pv_id, 2, tile_i, tile_j});
+        write_if_present(current_token);
+        current_token = token_out;
+        return result_id;
     }
 
     // Emit OffsetOp on a scalar (rank-0) buffer pointer: returns a fresh
@@ -1701,7 +1670,6 @@ private:
         return emit_result_op(OpOffsetOp, {ptr_tile_type_idx(elem_type), buf_id, extra_id});
     }
 
-public:
     // The alignment in bytes of a pointer to `elem_offset` elements past the
     // start of a buffer, implied by the buffer's host_alignment.
     int64_t pointer_alignment(const Parameter &p, const Expr &elem_offset,
@@ -1734,6 +1702,7 @@ public:
         return out;
     }
 
+public:
     // Wrap a scalar pointer in `assume div_by<N>` for the alignment implied
     // by the buffer's host_alignment and the element offset applied to it.
     uint32_t emit_assume_aligned_ptr(uint32_t ptr_id, const Parameter &p,
