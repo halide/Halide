@@ -769,11 +769,7 @@ private:
     }
 
     void visit(const Variable *op) override {
-        if (symbol_table.contains(op->name)) {
-            current_id = symbol_table.get(op->name);
-        } else {
-            internal_error << "Undefined variable in Tile IR codegen: " << op->name << "\n";
-        }
+        current_id = symbol_table.get(op->name);
     }
 
     // FToFOp: resultType | rounding | source
@@ -810,8 +806,7 @@ private:
     }
 
     void visit(const Reinterpret *op) override {
-        op->value.accept(this);
-        current_id = emit_unary(OpBitcastOp, op->type, current_id);
+        current_id = emit_unary(OpBitcastOp, op->type, codegen(op->value));
     }
 
     void visit(const Add *op) override {
@@ -846,11 +841,9 @@ private:
     // CmpIOp: resultType | predicate | signedness | lhs | rhs
     uint32_t emit_cmp(ComparisonPredicate pred, const Halide::Type &operand_t, uint32_t a, uint32_t b,
                       ComparisonOrdering ordering = CmpOrdered) {
-        uint32_t id = alloc_id();
         const bool f = operand_t.is_float();
-        emit_op(f ? OpCmpFOp : OpCmpIOp, {type_idx(Bool(operand_t.lanes())), pred,
-                                          f ? (uint32_t)ordering : signedness(operand_t), a, b});
-        return id;
+        return emit_result_op(f ? OpCmpFOp : OpCmpIOp, {type_idx(Bool(operand_t.lanes())), pred,
+                                                        f ? (uint32_t)ordering : signedness(operand_t), a, b});
     }
 
     void visit_cmp(const Expr &a, const Expr &b, ComparisonPredicate pred) {
@@ -897,8 +890,7 @@ private:
         uint32_t tv = codegen(op->true_value);
         uint32_t fv = codegen(op->false_value);
         // SelectOp: resultType | cond | true | false (no attrs)
-        uint32_t id = emit_result_op(OpSelectOp, {type_idx(op->type), cond, tv, fv});
-        current_id = id;
+        current_id = emit_result_op(OpSelectOp, {type_idx(op->type), cond, tv, fv});
     }
 
     // Nested vectors are built as [n, m] tiles, so both dimensions must be
@@ -922,10 +914,8 @@ private:
         const Halide::Type t = op->type;
         const int m = op->base.type().lanes();
         const int n = op->lanes;
-        op->base.accept(this);
-        uint32_t base = emit_nested_broadcast(current_id, op->base.type(), n);
-        op->stride.accept(this);
-        uint32_t stride = emit_nested_broadcast(current_id, op->stride.type(), n);
+        uint32_t base = emit_nested_broadcast(codegen(op->base), op->base.type(), n);
+        uint32_t stride = emit_nested_broadcast(codegen(op->stride), op->stride.type(), n);
 
         uint32_t elem_idx = module.types.add_scalar(t.element_of());
         uint32_t iota = emit_iota_1d(n, t);
@@ -957,14 +947,13 @@ private:
     void visit(const Broadcast *op) override {
         if (op->value.type().is_vector()) {
             if (is_tile_shape(op->lanes, op->value.type().lanes())) {
-                op->value.accept(this);
-                current_id = emit_nested_broadcast(current_id, op->value.type(), op->lanes);
+                current_id = emit_nested_broadcast(codegen(op->value), op->value.type(), op->lanes);
             } else {
                 flatten_nested_ramps(Expr(op)).accept(this);
             }
             return;
         }
-        op->value.accept(this);
+        current_id = codegen(op->value);
         if (op->type.lanes() > 1) {
             current_id = emit_broadcast(op->type, current_id);
         }
@@ -1799,10 +1788,10 @@ private:
         Halide::Type elem_op = op->args[0].type().element_of();
         Halide::Type elem_acc = op->type.element_of();
 
-        op->args[12].accept(this);
+        uint32_t acc = codegen(op->args[12]);
         uint32_t scalar_acc_idx = module.types.add_scalar(elem_acc);
         uint32_t C_mn_tidx = module.types.add_tile({M, N}, scalar_acc_idx);
-        uint32_t acc_2d = emit_reshape(current_id, C_mn_tidx);
+        uint32_t acc_2d = emit_reshape(acc, C_mn_tidx);
 
         auto load_operand = [&](int load_arg, int64_t rows, int64_t cols) {
             const Load *ld = op->args[load_arg].as<Load>();
