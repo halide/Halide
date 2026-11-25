@@ -70,9 +70,13 @@
 //   - Nested vectors become 2-D tiles, VectorReduce becomes ReduceOp, and
 //     tile_ir_mmaf becomes tensor-view (TMA) loads of the operands plus an
 //     MmaFOp.
-//   - Atomic stores become AtomicRMWTkoOp where there's a matching RMW mode,
-//     and otherwise, for each lane, a LoopOp that retries AtomicCASTkoOp
-//     until it succeeds, leaving via an IfOp containing a BreakOp.
+//   - In an Atomic node, a Store whose value loads from the stored buffer
+//     becomes AtomicRMWTkoOp where there's a matching RMW mode, and
+//     otherwise, for each lane, a LoopOp that retries AtomicCASTkoOp until
+//     it succeeds, leaving via an IfOp containing a BreakOp. In the loop,
+//     loads of the element being updated read the compared value, and other
+//     loads of the buffer are relaxed. Other Stores in an Atomic node are
+//     relaxed.
 //   - Pointers get `assume div_by` ops from the buffers' host_alignment, so
 //     tileiras can vectorize memory accesses.
 //
@@ -415,6 +419,17 @@ public:
         Expr index;                        // Canonical index of every access
     };
     Scope<RegTile> reg_tiles;
+
+    // Inside an Atomic node.
+    bool emit_atomic_stores = false;
+
+    // The compare-and-swap loop being emitted, which atomically stores to
+    // buffer[index], where prev is the value last seen there.
+    struct ActiveCAS {
+        std::string buffer;
+        Expr index, prev;
+    };
+    std::optional<ActiveCAS> active_cas;
 
     // Active LetStmt bindings (mirroring the IR scope). Used to
     // canonicalize index expressions when matching a Load/Store against
@@ -1059,6 +1074,7 @@ private:
     // LoadPtrTkoOp flags (verified via bit experimentation):
     //   bit 0 = memory_scope, bit 1 = optimization_hints,
     //   bit 2 = mask, bit 3 = paddingValue, bit 4 = token.
+    static constexpr uint32_t MemFlagScope = 0x1;
     static constexpr uint32_t LoadFlagMask = 0x4;
     static constexpr uint32_t LoadFlagToken = 0x10;
     // StorePtrTkoOp flags:
@@ -1079,17 +1095,29 @@ private:
         }
     }
 
+    // Memory ordering operands for a load or store: relaxed at device scope
+    // if atomic, otherwise weak with no scope.
+    void write_ordering(bool atomic) {
+        if (atomic) {
+            write_varints({MemOrderRelaxed, MemScopeDevice});
+        } else {
+            body().write_varint(MemOrderWeak);
+        }
+    }
+
     // mask_id: UINT32_MAX = no mask; otherwise a tile<Nxi1> SSA id
     //   matching the result/value lane count.
     void emit_load(const Halide::Type &result_type, uint32_t ptr_id,
-                   uint32_t mask_id = UINT32_MAX) {
+                   uint32_t mask_id = UINT32_MAX, bool atomic = false) {
         uint32_t result_id = alloc_id();
         uint32_t token_out = alloc_id();  // token result
 
-        uint32_t flags = flag_if_present(mask_id, LoadFlagMask) |
+        uint32_t flags = (atomic ? MemFlagScope : 0) |
+                         flag_if_present(mask_id, LoadFlagMask) |
                          flag_if_present(current_token, LoadFlagToken);
-        emit_op(OpLoadPtrTkoOp, {type_idx(result_type), module.types.add_token(), flags,
-                                 static_cast<uint32_t>(MemOrderWeak), ptr_id});
+        emit_op(OpLoadPtrTkoOp, {type_idx(result_type), module.types.add_token(), flags});
+        write_ordering(atomic);
+        body().write_varint(ptr_id);
         write_if_present(mask_id);
         write_if_present(current_token);
         current_token = token_out;
@@ -1097,13 +1125,15 @@ private:
     }
 
     void emit_store(uint32_t ptr_id, uint32_t val_id,
-                    uint32_t mask_id = UINT32_MAX) {
+                    uint32_t mask_id = UINT32_MAX, bool atomic = false) {
         uint32_t token_out = alloc_id();  // token result
 
-        uint32_t flags = flag_if_present(mask_id, StoreFlagMask) |
+        uint32_t flags = (atomic ? MemFlagScope : 0) |
+                         flag_if_present(mask_id, StoreFlagMask) |
                          flag_if_present(current_token, StoreFlagToken);
-        emit_op(OpStorePtrTkoOp, {module.types.add_token(), flags,
-                                  static_cast<uint32_t>(MemOrderWeak), ptr_id, val_id});
+        emit_op(OpStorePtrTkoOp, {module.types.add_token(), flags});
+        write_ordering(atomic);
+        write_varints({ptr_id, val_id});
         write_if_present(mask_id);
         write_if_present(current_token);
         current_token = token_out;
@@ -1173,13 +1203,36 @@ private:
                 << "' loaded before any store\n";
             return;
         }
+        // Inside a compare-and-swap loop, loads of the element being updated
+        // read the compared value, and other loads of that buffer are atomic.
+        Expr same, prev;
+        if (active_cas && op->name == active_cas->buffer) {
+            const int lanes = op->type.lanes();
+            Expr index = active_cas->index;
+            prev = active_cas->prev;
+            if (lanes > 1) {
+                index = Broadcast::make(index, lanes);
+                prev = Broadcast::make(prev, lanes);
+            }
+            same = simplify(op->index == index);
+            if (is_const_one(same)) {
+                current_id = codegen(prev);
+                return;
+            }
+        }
+
         uint32_t buf_id = symbol_table.get(op->name);
         uint32_t idx_id = codegen(op->index);
         uint32_t mask_id = emit_predicate_mask(op->predicate);
 
         Halide::Type buf_elem = lookup_buffer_elem_type(op->name, op->type);
         uint32_t offset_ptr = emit_offset_ptr(buf_id, idx_id, op->type, buf_elem);
-        emit_load(op->type, offset_ptr, mask_id);
+        emit_load(op->type, offset_ptr, mask_id, same.defined());
+        if (same.defined() && !is_const_zero(same)) {
+            uint32_t loaded = current_id;
+            uint32_t same_id = codegen(same);
+            current_id = emit_result_op(OpSelectOp, {type_idx(op->type), same_id, codegen(prev), loaded});
+        }
     }
 
     void visit(const Store *op) override {
@@ -1188,9 +1241,13 @@ private:
             reg_tiles.ref(op->name).current_id = value;
             return;
         }
+        if (emit_atomic_stores && expr_uses_var(op->value, op->name)) {
+            emit_atomic_update(op);
+            return;
+        }
         uint32_t buf_id = symbol_table.get(op->name);
         Halide::Type buf_elem = lookup_buffer_elem_type(op->name, op->value.type());
-        if (emit_tile_store(op, buf_id, buf_elem)) {
+        if (!emit_atomic_stores && emit_tile_store(op, buf_id, buf_elem)) {
             return;
         }
         uint32_t idx_id = codegen(op->index);
@@ -1198,7 +1255,7 @@ private:
         uint32_t mask_id = emit_predicate_mask(op->predicate);
 
         uint32_t offset_ptr = emit_offset_ptr(buf_id, idx_id, op->value.type(), buf_elem);
-        emit_store(offset_ptr, val_id, mask_id);
+        emit_store(offset_ptr, val_id, mask_id, emit_atomic_stores);
     }
 
     // Give a register tile that is about to flow into a region a value if it
@@ -2067,7 +2124,7 @@ private:
                                    flag_if_present(mask_id, AtomicFlagMask) |
                                        flag_if_present(current_token, AtomicFlagToken),
                                    MemOrderRelaxed,
-                                   1,  // MemoryScope::DEVICE
+                                   MemScopeDevice,
                                    mode,
                                    ptr_id,
                                    arg_id});
@@ -2076,14 +2133,17 @@ private:
         current_token = token_out;
     }
 
-    // `*ptr = F(*ptr)` atomically for a scalar *ptr, where `new_value`
-    // computes F of the variable `prev`. This is a loop, carrying the
-    // previously seen value and the memory token, that computes F of the
-    // value and compare-and-swaps it in, until the swap succeeds.
-    void emit_atomic_cas_loop(uint32_t ptr_id, const std::string &prev, const Expr &new_value) {
-        const Halide::Type &t = new_value.type();
+    // Atomically store a scalar value to buffer[index], which ptr_id points
+    // to, where the value may load from buffer. This is a loop, carrying the
+    // previously seen value and the memory token, that computes the value
+    // and compare-and-swaps it in, until the swap succeeds. Loads in the
+    // value of buffer[index] read the previously seen value (see
+    // visit(Load)).
+    void emit_atomic_cas_loop(uint32_t ptr_id, const std::string &buffer, const Expr &index,
+                              const Expr &value) {
+        const Halide::Type &t = value.type();
         internal_assert(t.is_scalar());
-        emit_load(t, ptr_id);
+        emit_load(t, ptr_id, UINT32_MAX, true);
         const std::vector<uint32_t> carried_types = {type_idx(t), module.types.add_token()};
         const std::vector<uint32_t> initial = {current_id, current_token};
 
@@ -2092,8 +2152,10 @@ private:
         current_token = alloc_id();
         uint32_t new_id;
         {
+            const std::string prev = unique_name('t');
             ScopedBinding<uint32_t> binding(symbol_table, prev, prev_id);
-            new_id = codegen(new_value);
+            ScopedValue<std::optional<ActiveCAS>> cas(active_cas, ActiveCAS{buffer, index, Variable::make(t, prev)});
+            new_id = codegen(value);
         }
 
         uint32_t actual_id = alloc_id();
@@ -2102,7 +2164,7 @@ private:
                                    module.types.add_token(),
                                    AtomicFlagToken,
                                    MemOrderRelaxed,
-                                   1,  // MemoryScope::DEVICE
+                                   MemScopeDevice,
                                    ptr_id,
                                    prev_id,
                                    new_id,
@@ -2143,40 +2205,9 @@ private:
         current_token = alloc_id();
     }
 
-    // An atomic body is a single unpredicated Store, possibly under lets.
-    // Other shapes are emitted non-atomically.
-    void visit(const Atomic *op) override {
-        std::vector<std::pair<std::string, Expr>> lets;
-        std::vector<Stmt> stack = {op->body};
-        const Store *store = nullptr;
-        bool ok = true;
-        while (ok && !stack.empty()) {
-            Stmt s = stack.back();
-            stack.pop_back();
-            if (const LetStmt *ls = s.as<LetStmt>()) {
-                lets.emplace_back(ls->name, ls->value);
-                stack.push_back(ls->body);
-            } else if (const Block *b = s.as<Block>()) {
-                stack.push_back(b->rest);
-                stack.push_back(b->first);
-            } else if (const Store *st = s.as<Store>()) {
-                ok = !store;
-                store = st;
-            } else {
-                ok = s.as<Evaluate>() != nullptr;
-            }
-        }
-        if (!ok || !store || !is_const_one(store->predicate)) {
-            op->body.accept(this);
-            return;
-        }
-
-        std::vector<ScopedBinding<uint32_t>> let_bindings;
-        let_bindings.reserve(lets.size());
-        for (const auto &[name, value] : lets) {
-            let_bindings.emplace_back(symbol_table, name, codegen(value));
-        }
-
+    // An atomic store of a value that depends on the stored buffer. Lowering
+    // guarantees that no let outside the Store depends on it.
+    void emit_atomic_update(const Store *store) {
         const Halide::Type &t = store->value.type();
         const uint32_t buf_id = symbol_table.get(store->name);
         AtomicRMWMode mode;
@@ -2184,11 +2215,12 @@ private:
         if (match_atomic_rmw(store, mode, rhs)) {
             uint32_t ptr_id = emit_offset_ptr(buf_id, codegen(store->index), t,
                                               lookup_buffer_elem_type(store->name, t));
-            uint32_t mask_id = emit_predicate_mask(const_true(t.lanes()));
+            uint32_t mask_id = emit_predicate_mask(store->predicate);
             emit_atomic_rmw(mode, t, ptr_id, codegen(rhs), mask_id);
             return;
         }
 
+        user_assert(is_const_one(store->predicate)) << "Atomic predicated store is not supported.\n";
         // Compare-and-swap one lane at a time.
         const Halide::Type elem_t = t.element_of();
         for (int i = 0; i < t.lanes(); i++) {
@@ -2196,11 +2228,15 @@ private:
             Expr value = t.is_scalar() ? store->value : extract_lane(store->value, i);
             uint32_t ptr_id = emit_offset_ptr(buf_id, codegen(index), elem_t,
                                               lookup_buffer_elem_type(store->name, elem_t));
-            const std::string prev = unique_name('t');
-            Expr self_load = Load::make(elem_t, store->name, index, Buffer<>(), Parameter(),
-                                        const_true(), ModulusRemainder(), false);
-            emit_atomic_cas_loop(ptr_id, prev, substitute(self_load, Variable::make(elem_t, prev), value));
+            emit_atomic_cas_loop(ptr_id, store->name, index, value);
         }
+    }
+
+    void visit(const Atomic *op) override {
+        user_assert(op->mutex_name.empty())
+            << "The atomic update requires a mutex lock, which is not supported in CUDA Tile IR.\n";
+        ScopedValue<bool> atomic(emit_atomic_stores, true);
+        op->body.accept(this);
     }
 
     void visit(const Provide *) override {

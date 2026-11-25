@@ -345,6 +345,10 @@ enum MemoryOrderingSemantics : uint32_t {
     MemOrderAcqRel = 4,
 };
 
+enum MemoryScope : uint32_t {
+    MemScopeDevice = 1,
+};
+
 // Function entry flags
 enum FuncFlag : uint8_t {
     FuncVisibilityPrivate = 0x01,  // Bit 0: 0=public, 1=private

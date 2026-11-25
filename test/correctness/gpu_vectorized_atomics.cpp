@@ -81,6 +81,34 @@ bool test(Op op, int lanes) {
     return true;
 }
 
+// A compare-and-swap update that may read the element being updated
+// through a different index: hist(0) aliases hist(r % 7) when r % 7 == 0.
+bool test_conditional_alias(int lanes) {
+    const int hist_size = 7, n = 128;
+    Var x("x");
+    RDom r(0, n, "r");
+    RVar ro("ro"), ri("ri");
+    Expr idx = r % hist_size;
+    Func hist("hist");
+    hist(x) = 1;
+    hist(idx) = select(idx == 0, hist(0) * 2, hist(idx) + 1);
+    hist.compute_root();
+    hist.update().atomic(true).split(r, ro, ri, lanes).gpu_blocks(ro).vectorize(ri);
+    Buffer<int> out = hist.realize({hist_size});
+
+    for (int i = 0; i < hist_size; i++) {
+        int correct = 1;
+        for (int j = i; j < n; j += hist_size) {
+            correct = i == 0 ? correct * 2 : correct + 1;
+        }
+        if (out(i) != correct) {
+            printf("conditional alias, lanes %d: out(%d) = %d instead of %d\n", lanes, i, out(i), correct);
+            return false;
+        }
+    }
+    return true;
+}
+
 int main(int argc, char **argv) {
     Target t = get_jit_target_from_environment();
     if (!t.has_feature(Target::CUDATileIR)) {
@@ -93,6 +121,11 @@ int main(int argc, char **argv) {
             if (!test(op, lanes)) {
                 return 1;
             }
+        }
+    }
+    for (int lanes : {1, 4}) {
+        if (!test_conditional_alias(lanes)) {
+            return 1;
         }
     }
 
