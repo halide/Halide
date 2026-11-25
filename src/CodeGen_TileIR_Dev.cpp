@@ -241,7 +241,9 @@ class LowerMma : public IRMutator {
             return fail("can't find the operands' tile coordinates");
         }
 
-        // See TileIR_Emitter::mmaf_num_args for the argument layout.
+        // For each of A and B: a Load naming the buffer, the row and column
+        // tile coordinates, the row and column strides, and the element
+        // offset of the tile grid. Then the accumulator, M, K, and N.
         auto buffer_ref = [](const Load *l) {
             return Load::make(l->type.element_of(), l->name, 0, l->image, l->param,
                               const_true(), ModulusRemainder(), false);
@@ -306,6 +308,14 @@ class TileIR_Emitter : public IRVisitor {
 public:
     TileIR_Emitter(TileIR::Module &mod, TileIR::Function &func, std::string arch)
         : arch(std::move(arch)), module(mod), function(func) {
+    }
+
+    // A pointer to elements of type t, and a rank-0 tile of one.
+    uint32_t ptr_type_idx(const Halide::Type &t) {
+        return module.types.add_pointer(module.types.add_scalar(t.element_of()));
+    }
+    uint32_t ptr_tile_type_idx(const Halide::Type &t) {
+        return module.types.add_tile({}, ptr_type_idx(t));
     }
 
     uint32_t current_id = 0;
@@ -1035,15 +1045,14 @@ private:
     // OffsetOp requires the pointer and the offsets to have the same shape.
     uint32_t emit_offset_ptr(uint32_t ptr_id, uint32_t idx_id, const Halide::Type &elem_type,
                              const Halide::Type &buffer_elem_type) {
-        uint32_t ptr_type_idx = module.types.add_pointer(module.types.add_scalar(elem_type.element_of()));
         if (buffer_elem_type != elem_type.element_of()) {
-            ptr_id = emit_ptr_cast(ptr_id, ptr_type_idx);
+            ptr_id = emit_ptr_cast(ptr_id, elem_type);
         }
-        uint32_t result_tidx = module.types.add_tile({}, ptr_type_idx);
+        uint32_t result_tidx = ptr_tile_type_idx(elem_type);
         if (elem_type.is_vector()) {
             int lanes = next_power_of_two(elem_type.lanes());
-            ptr_id = emit_reshape(ptr_id, module.types.add_tile({1}, ptr_type_idx));
-            result_tidx = module.types.add_tile({lanes}, ptr_type_idx);
+            ptr_id = emit_reshape(ptr_id, module.types.add_tile({1}, ptr_type_idx(elem_type)));
+            result_tidx = module.types.add_tile({lanes}, ptr_type_idx(elem_type));
             ptr_id = emit_broadcast_op(ptr_id, result_tidx);
         }
         uint32_t id = alloc_id();
@@ -1051,10 +1060,10 @@ private:
         return id;
     }
 
-    // Reinterpret a scalar pointer as a pointer of another element type.
-    uint32_t emit_ptr_cast(uint32_t ptr_id, uint32_t ptr_type_idx) {
+    // Reinterpret a scalar pointer as a pointer to elements of type t.
+    uint32_t emit_ptr_cast(uint32_t ptr_id, const Halide::Type &t) {
         uint32_t id = alloc_id();
-        emit_op(OpPtrToPtrOp, {module.types.add_tile({}, ptr_type_idx), ptr_id});
+        emit_op(OpPtrToPtrOp, {ptr_tile_type_idx(t), ptr_id});
         return id;
     }
 
@@ -1542,10 +1551,8 @@ private:
         if (!ana.ok || !ana.canonical.defined()) {
             debug(3) << "Allocating " << op->name << " with alloca: "
                      << total_extent << " elements\n";
-            uint32_t ptr_tidx =
-                module.types.add_tile({}, module.types.add_pointer(module.types.add_scalar(op->type)));
             uint32_t id = alloc_id();
-            emit_op(OpAllocaOp, {ptr_tidx,
+            emit_op(OpAllocaOp, {ptr_tile_type_idx(op->type),
                                  0,  // flags (not global)
                                  (uint64_t)total_extent,
                                  (uint64_t)std::max(16, op->type.bytes())});
@@ -1701,8 +1708,8 @@ private:
         }
 
         uint32_t elem_idx = module.types.add_scalar(elem);
-        uint32_t ptr_idx = module.types.add_pointer(elem_idx);
-        uint32_t ptr = buf_elem == elem ? buf_id : emit_ptr_cast(buf_id, ptr_idx);
+        uint32_t ptr_idx = ptr_type_idx(elem);
+        uint32_t ptr = buf_elem == elem ? buf_id : emit_ptr_cast(buf_id, elem);
         ptr = emit_offset_buf(ptr, codegen(mr.base), elem);
         ptr = emit_assume_aligned_ptr(ptr, op->param, mr.base, elem);
         ptr = emit_reshape(ptr, module.types.add_tile(std::vector<int64_t>(d, 1), ptr_idx));
@@ -1725,65 +1732,39 @@ private:
         return true;
     }
 
-    // Emit a TMA-style 2D matrix load:
-    //   tv = make_tensor_view(buf, shape=[shape0, shape1], strides=[s0, s1])
-    //   pv = make_partition_view(tv) with tile=(M, K)
-    //   tile = load_view_tko(pv, [i_tile, k_tile])
-    uint32_t emit_tma_matrix_load(uint32_t buf_id,
-                                  int64_t shape0, int64_t shape1,
-                                  int64_t stride0, int64_t stride1,
-                                  int64_t M, int64_t K,
-                                  uint32_t tile_i_id, uint32_t tile_j_id,
+    // Load a rows x cols tile at tile coordinates (tile_i, tile_j) from a 2D
+    // tensor view of a buffer. Each operand tile is exactly the set of
+    // elements the vectorized load it replaces would have read, so the
+    // view's shape is just large enough never to clip.
+    uint32_t emit_tma_matrix_load(uint32_t buf_id, int64_t stride0, int64_t stride1,
+                                  int64_t rows, int64_t cols, uint32_t tile_i, uint32_t tile_j,
                                   const Halide::Type &elem_type) {
+        const int64_t unbounded = std::numeric_limits<int32_t>::max();
         uint32_t scalar_idx = module.types.add_scalar(elem_type);
         // tileiras only vectorizes loads along the last tensor_view
         // dimension, so list the dimensions in decreasing stride order and
         // map the tile dimensions onto them with dim_map.
-        uint32_t tv_tidx, pv_tidx;
-        if (stride0 < stride1) {
-            tv_tidx = module.types.add_tensor_view(scalar_idx,
-                                                   {shape1, shape0},
-                                                   {stride1, stride0});
-            pv_tidx = module.types.add_partition_view({(int32_t)M, (int32_t)K},
-                                                      tv_tidx, {1, 0});
-        } else {
-            tv_tidx = module.types.add_tensor_view(scalar_idx,
-                                                   {shape0, shape1},
-                                                   {stride0, stride1});
-            pv_tidx = module.types.add_partition_view({(int32_t)M, (int32_t)K},
-                                                      tv_tidx, {0, 1});
+        const bool transpose = stride0 < stride1;
+        if (transpose) {
+            std::swap(stride0, stride1);
         }
-        uint32_t result_tidx = module.types.add_tile({M, K}, scalar_idx);
+        uint32_t tv_tidx = module.types.add_tensor_view(scalar_idx, {unbounded, unbounded},
+                                                        {stride0, stride1});
+        uint32_t pv_tidx = module.types.add_partition_view({(int32_t)rows, (int32_t)cols}, tv_tidx,
+                                                           transpose ? std::vector<int32_t>{1, 0} : std::vector<int32_t>{0, 1});
+        uint32_t result_tidx = module.types.add_tile({rows, cols}, scalar_idx);
 
         uint32_t tv_id = emit_make_tensor_view_static(buf_id, tv_tidx);
         uint32_t pv_id = emit_make_partition_view(tv_id, pv_tidx);
-        return emit_load_view_tko(pv_id, result_tidx, {tile_i_id, tile_j_id});
+        return emit_load_view_tko(pv_id, result_tidx, {tile_i, tile_j});
     }
-
-    // tile_ir_mmaf intrinsic arg layout:
-    //   0:  A_id_load           6:  B_id_load
-    //   1:  A_i_tile (Expr)     7:  B_k_tile (Expr)
-    //   2:  A_k_tile (Expr)     8:  B_n_tile (Expr)
-    //   3:  A_row_stride (Expr) 9:  B_row_stride (Expr)
-    //   4:  A_col_stride (Expr) 10: B_col_stride (Expr)
-    //   5:  A_extra (Expr,      11: B_extra (Expr,
-    //       flat element                   flat element
-    //       offset into A)                 offset into B)
-    //  12:  acc_load
-    //  13:  M (IntImm)
-    //  14:  K (IntImm)
-    //  15:  N (IntImm)
-    static int mmaf_num_args() { return 16; }
 
     // Emit OffsetOp on a scalar (rank-0) buffer pointer: returns a fresh
     // scalar tile<ptr<elem>> shifted by `extra_id` elements.
     uint32_t emit_offset_buf(uint32_t buf_id, uint32_t extra_id,
                              const Halide::Type &elem_type) {
-        uint32_t scalar_elem_idx = module.types.add_scalar(elem_type);
-        uint32_t ptr_type_idx = module.types.add_pointer(scalar_elem_idx);
-        uint32_t scalar_ptr_tile = module.types.add_tile({}, ptr_type_idx);
         uint32_t out = alloc_id();
-        emit_op(OpOffsetOp, {scalar_ptr_tile, buf_id, extra_id});
+        emit_op(OpOffsetOp, {ptr_tile_type_idx(elem_type), buf_id, extra_id});
         return out;
     }
 
@@ -1830,9 +1811,7 @@ public:
         if (align <= elem_type.bytes()) {
             return ptr_id;
         }
-        uint32_t scalar_elem_idx = module.types.add_scalar(elem_type);
-        uint32_t ptr_type_idx = module.types.add_pointer(scalar_elem_idx);
-        return emit_assume_div_by(ptr_id, module.types.add_tile({}, ptr_type_idx), align);
+        return emit_assume_div_by(ptr_id, ptr_tile_type_idx(elem_type), align);
     }
 
 private:
@@ -1841,7 +1820,7 @@ private:
     // MmaFOp onto the accumulator tile, and a reshape back to the 1-D vector
     // the enclosing Store expects.
     void emit_tile_ir_mmaf(const Call *op) {
-        internal_assert((int)op->args.size() == mmaf_num_args());
+        internal_assert(op->args.size() == 16);
         const IntImm *M_imm = op->args[13].as<IntImm>();
         const IntImm *K_imm = op->args[14].as<IntImm>();
         const IntImm *N_imm = op->args[15].as<IntImm>();
@@ -1855,10 +1834,6 @@ private:
         uint32_t C_mn_tidx = module.types.add_tile({M, N}, scalar_acc_idx);
         uint32_t acc_2d = emit_reshape(current_id, C_mn_tidx);
 
-        // Each operand tile is exactly the set of elements the vectorized
-        // load it replaces would have read, so it is in bounds and the view
-        // never needs to clip. Its shape is just large enough not to.
-        const int64_t unbounded = std::numeric_limits<int32_t>::max();
         auto load_operand = [&](int load_arg, int64_t rows, int64_t cols) {
             const Load *ld = op->args[load_arg].as<Load>();
             internal_assert(ld && symbol_table.contains(ld->name));
@@ -1872,8 +1847,7 @@ private:
             buf = emit_assume_aligned_ptr(buf, ld->param, offset, elem_op);
             uint32_t row_tile = codegen(op->args[load_arg + 1]);
             uint32_t col_tile = codegen(op->args[load_arg + 2]);
-            return emit_tma_matrix_load(buf, unbounded, unbounded,
-                                        row_stride->value, col_stride->value,
+            return emit_tma_matrix_load(buf, row_stride->value, col_stride->value,
                                         rows, cols, row_tile, col_tile, elem_op);
         };
         uint32_t A_tile = load_operand(0, M, K);
@@ -2262,18 +2236,9 @@ public:
 
         for (const auto &arg : args) {
             debug(2) << "  arg: " << arg.name << " is_buffer=" << arg.is_buffer << "\n";
-            uint32_t type_idx;
-            if (arg.is_buffer) {
-                // Buffer args: tile<ptr<element_type>>
-                uint32_t elem_idx = module.types.add_scalar(arg.type);
-                uint32_t ptr_idx = module.types.add_pointer(elem_idx);
-                // Scalar tile wrapping the pointer
-                type_idx = module.types.add_tile({}, ptr_idx);
-            } else {
-                // Scalar args: tile<scalar_type> (scalar tile)
-                type_idx = module.types.get_type_idx(arg.type);
-            }
-            param_type_idxs.push_back(type_idx);
+            param_type_idxs.push_back(arg.is_buffer ?
+                                          emitter.ptr_tile_type_idx(arg.type) :
+                                          module.types.get_type_idx(arg.type));
 
             uint32_t arg_id = func.alloc_id();
             emitter.symbol_table.push(arg.name, arg_id);
