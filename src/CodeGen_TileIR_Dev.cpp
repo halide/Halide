@@ -320,7 +320,6 @@ public:
     // loops as iter_args.
     struct RegTile {
         uint32_t current_id = UINT32_MAX;  // SSA id of the tile's current value
-        uint32_t tile_type_idx;            // Tile IR type index for the tile
         Halide::Type halide_type;          // Halide vector type
         Expr index;                        // Canonical index of every access
     };
@@ -1227,7 +1226,7 @@ private:
     std::vector<uint32_t> carried_types(const std::vector<std::string> &tiles) {
         std::vector<uint32_t> types = {module.types.add_token()};
         for (const std::string &n : tiles) {
-            types.push_back(reg_tiles.get(n).tile_type_idx);
+            types.push_back(type_idx(reg_tiles.get(n).halide_type));
         }
         return types;
     }
@@ -1525,7 +1524,6 @@ private:
 
         RegTile rt;
         rt.halide_type = ana.halide_type;
-        rt.tile_type_idx = type_idx(ana.halide_type);
         rt.index = ana.canonical;
         ScopedBinding<RegTile> binding(reg_tiles, op->name, rt);
         op->body.accept(this);
