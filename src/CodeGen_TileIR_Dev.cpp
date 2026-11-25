@@ -867,8 +867,7 @@ private:
 
     void visit(const Not *op) override {
         // Not(x) = XOr(x, true)
-        op->a.accept(this);
-        uint32_t a = current_id;
+        uint32_t a = codegen(op->a);
         uint32_t true_id = emit_constant_int(op->type.element_of(), 1);
         if (op->type.lanes() > 1) {
             true_id = emit_broadcast(op->type, true_id);
@@ -877,12 +876,9 @@ private:
     }
 
     void visit(const Select *op) override {
-        op->condition.accept(this);
-        uint32_t cond = current_id;
-        op->true_value.accept(this);
-        uint32_t tv = current_id;
-        op->false_value.accept(this);
-        uint32_t fv = current_id;
+        uint32_t cond = codegen(op->condition);
+        uint32_t tv = codegen(op->true_value);
+        uint32_t fv = codegen(op->false_value);
         // SelectOp: resultType | cond | true | false (no attrs)
         uint32_t id = alloc_id();
         emit_op(OpSelectOp, {type_idx(op->type), cond, tv, fv});
@@ -1068,8 +1064,7 @@ private:
     uint32_t emit_predicate_mask(const Expr &predicate) {
         uint32_t mask_id = UINT32_MAX;
         if (!is_const_one(predicate)) {
-            predicate.accept(this);
-            mask_id = current_id;
+            mask_id = codegen(predicate);
         }
         int lanes = predicate.type().lanes();
         if (lanes == 1 || is_const_power_of_two_integer((int64_t)lanes)) {
@@ -1106,12 +1101,8 @@ private:
             current_id = cur;
             return;
         }
-        internal_assert(symbol_table.contains(op->name))
-            << "Buffer not found in Tile IR codegen: " << op->name << "\n";
         uint32_t buf_id = symbol_table.get(op->name);
-        op->index.accept(this);
-        uint32_t idx_id = current_id;
-
+        uint32_t idx_id = codegen(op->index);
         uint32_t mask_id = emit_predicate_mask(op->predicate);
 
         Halide::Type buf_elem = lookup_buffer_elem_type(op->name, op->type);
@@ -1121,22 +1112,16 @@ private:
 
     void visit(const Store *op) override {
         if (reg_tile_index_matches(op->name, op->index)) {
-            op->value.accept(this);
-            update_reg_tile(op->name, current_id);
+            update_reg_tile(op->name, codegen(op->value));
             return;
         }
-        internal_assert(symbol_table.contains(op->name))
-            << "Buffer not found in Tile IR codegen: " << op->name << "\n";
         uint32_t buf_id = symbol_table.get(op->name);
         Halide::Type buf_elem = lookup_buffer_elem_type(op->name, op->value.type());
         if (emit_tile_store(op, buf_id, buf_elem)) {
             return;
         }
-        op->index.accept(this);
-        uint32_t idx_id = current_id;
-        op->value.accept(this);
-        uint32_t val_id = current_id;
-
+        uint32_t idx_id = codegen(op->index);
+        uint32_t val_id = codegen(op->value);
         uint32_t mask_id = emit_predicate_mask(op->predicate);
 
         uint32_t offset_ptr = emit_offset_ptr(buf_id, idx_id, op->value.type(), buf_elem);
@@ -1155,30 +1140,29 @@ private:
     uint32_t get_or_init_reg_tile(const std::string &name) {
         uint32_t cur = get_reg_tile_current(name);
         if (cur == UINT32_MAX) {
-            make_zero(reg_tiles.get(name).halide_type).accept(this);
-            cur = current_id;
+            cur = codegen(make_zero(reg_tiles.get(name).halide_type));
             update_reg_tile(name, cur);
         }
         return cur;
     }
 
-    void visit(const Let *op) override {
-        op->value.accept(this);
-        ScopedBinding<uint32_t> binding(symbol_table, op->name, current_id);
+    template<typename LetOrLetStmt>
+    void visit_let(const LetOrLetStmt *op) {
+        ScopedBinding<uint32_t> binding(symbol_table, op->name, codegen(op->value));
         LetTracker lt(active_lets, op->name, op->value);
         op->body.accept(this);
+    }
+
+    void visit(const Let *op) override {
+        visit_let(op);
     }
 
     void visit(const LetStmt *op) override {
-        op->value.accept(this);
-        ScopedBinding<uint32_t> binding(symbol_table, op->name, current_id);
-        LetTracker lt(active_lets, op->name, op->value);
-        op->body.accept(this);
+        visit_let(op);
     }
 
     void visit(const AssertStmt *op) override {
-        op->condition.accept(this);
-        uint32_t cond = current_id;
+        uint32_t cond = codegen(op->condition);
         emit_op(OpAssertOp, {module.strings.add("Halide assertion failed in GPU kernel"), cond});
     }
 
@@ -1213,15 +1197,10 @@ private:
             op->body.accept(this);
         } else if (op->for_type == ForType::Serial ||
                    op->for_type == ForType::Unrolled) {
-            // Emit operands (lb, ub, step) before the ForOp itself
-            op->min.accept(this);
-            uint32_t min_id = current_id;
-
-            // upper bound = min + extent (ForOp takes exclusive upper bound)
-            op->extent().accept(this);
-            uint32_t extent_id = current_id;
+            // ForOp takes an exclusive upper bound.
+            uint32_t min_id = codegen(op->min);
+            uint32_t extent_id = codegen(op->extent());
             uint32_t ub_id = emit_binop(OpAddIOp, Int(32), min_id, extent_id);
-
             uint32_t step_id = emit_constant_int(Int(32), 1);
 
             std::vector<std::string> tiles = carried_reg_tiles({op->body});
@@ -1230,11 +1209,7 @@ private:
 
             BlockScope scope = begin_block_scope();
             uint32_t iv_id = alloc_id();
-            std::vector<uint32_t> iter_ids;
-            for (size_t i = 0; i < types.size(); i++) {
-                iter_ids.push_back(alloc_id());
-            }
-            set_carried_values(tiles, iter_ids);
+            bind_carried_results(tiles);
             {
                 ScopedBinding<uint32_t> binding(symbol_table, op->name, iv_id);
                 op->body.accept(this);
@@ -1304,7 +1279,8 @@ private:
         write_list(carried_values(tiles));
     }
 
-    // Bind the carried values to the results of the region op just emitted.
+    // Bind the carried values to fresh ids: a region's block arguments, or
+    // the results of the region op just emitted.
     void bind_carried_results(const std::vector<std::string> &tiles) {
         std::vector<uint32_t> ids;
         for (size_t i = 0; i < tiles.size() + 1; i++) {
@@ -1325,8 +1301,7 @@ private:
     }
 
     void visit(const IfThenElse *op) override {
-        op->condition.accept(this);
-        uint32_t cond_id = current_id;
+        uint32_t cond_id = codegen(op->condition);
 
         // Branches yield the carried values, so an else block is always
         // emitted.
@@ -1510,8 +1485,7 @@ private:
             break;
         }
 
-        op->value.accept(this);
-        uint32_t src_id = current_id;
+        uint32_t src_id = codegen(op->value);
         const int dim = out_lanes == 1 ? 0 : 1;
         if (dim == 1) {
             uint32_t elem_idx = module.types.add_scalar(elem_t);
@@ -1702,8 +1676,7 @@ private:
         const int d = (int)extents.size();
         Halide::Type elem = op->value.type().element_of();
 
-        op->value.accept(this);
-        uint32_t val_id = current_id;
+        uint32_t val_id = codegen(op->value);
 
         uint32_t i32_idx = module.types.add_scalar(Int(32));
         uint32_t offsets_tidx = module.types.add_tile(extents, i32_idx);
