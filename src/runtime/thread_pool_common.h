@@ -293,9 +293,10 @@ struct work_queue_t {
     halide_cond_with_spinning wake_owners;
 
     // Workers that found a job they could run but for an unavailable
-    // semaphore sleep on this instead, so that semaphore releases and
-    // finishing jobs each wake only the threads that care.
-    halide_cond_with_spinning wake_from_semaphore;
+    // semaphore or too few unreserved threads sleep on this instead, so that
+    // semaphore releases and returned reservations wake only the threads that
+    // care.
+    halide_cond_with_spinning wake_blocked;
 
     // The number of sleeping owners. An over-estimate - a waking-up thread may
     // not have decremented this yet. Changed atomically, so that a thread
@@ -303,8 +304,8 @@ struct work_queue_t {
     // lock.
     int owners_sleeping;
 
-    // The number of workers sleeping on wake_from_semaphore.
-    int workers_parked_on_semaphore;
+    // The number of workers sleeping on wake_blocked.
+    int workers_blocked;
 
     // Global flags indicating the threadpool should shut down, and
     // whether the thread pool has been initialized. shutdown is read
@@ -479,11 +480,12 @@ WEAK void worker_thread_stall(work *owned_job) {
     Synchronization::atomic_fetch_sub_sequentially_consistent(&work_queue.owners_sleeping, 1);
 }
 
-// A worker that found runnable work blocked only on an unavailable semaphore.
-WEAK void worker_thread_blocked_on_semaphore() {
-    work_queue.workers_parked_on_semaphore++;
-    work_queue.wake_from_semaphore.wait(&work_queue.mutex);
-    work_queue.workers_parked_on_semaphore--;
+// A worker that found work blocked only on an unavailable semaphore or too few
+// unreserved threads.
+WEAK void worker_thread_blocked() {
+    work_queue.workers_blocked++;
+    work_queue.wake_blocked.wait(&work_queue.mutex);
+    work_queue.workers_blocked--;
 }
 
 // Wait to be handed something to do, and do it. Spin for a while first, so that
@@ -563,16 +565,18 @@ WEAK void worker_thread_already_locked(work *owned_job, int me) {
         work **prev_ptr = &work_queue.jobs;
 
         // Did we pass over a job that we could otherwise run, but for an
-        // unavailable semaphore? If so, a future semaphore release (not
-        // just newly-enqueued work) can make us runnable.
-        bool blocked_on_semaphore = false;
+        // unavailable semaphore or too few unreserved threads? If so, a
+        // future semaphore release or returned reservation (not just
+        // newly-enqueued work) can make it runnable.
+        bool blocked = false;
 
         if (owned_job &&
             owned_job->exit_status == halide_error_code_success &&
             owned_job->parent_job &&
             owned_job->parent_job->exit_status != halide_error_code_success) {
-            owned_job->fail(owned_job->parent_job->exit_status);
-            work_queue.wake_owners.broadcast();
+            // Fail the siblings too, as they may be waiting on semaphores
+            // that this job's abandoned tasks would have released.
+            record_failure(owned_job, owned_job->parent_job->exit_status);
             continue;
         }
 
@@ -628,11 +632,12 @@ WEAK void worker_thread_already_locked(work *owned_job, int me) {
                                                 << " threads available: " << threads_available
                                                 << " can use this thread's stack: " << can_use_this_thread_stack
                                                 << " can add worker: " << can_add_worker);
+                blocked |= !enough_threads;
             } else if (job->make_runnable()) {
                 break;
             } else {
                 log_message("Cannot acquire semaphores for " << job->task.name);
-                blocked_on_semaphore = true;
+                blocked = true;
             }
             prev_ptr = &(job->next_job);
             job = job->next_job;
@@ -643,8 +648,8 @@ WEAK void worker_thread_already_locked(work *owned_job, int me) {
             // they show up in profiles.
             if (owned_job) {
                 worker_thread_stall(owned_job);
-            } else if (blocked_on_semaphore) {
-                worker_thread_blocked_on_semaphore();
+            } else if (blocked) {
+                worker_thread_blocked();
             } else {
                 worker_thread_idle(me);
             }
@@ -729,6 +734,9 @@ WEAK void worker_thread_already_locked(work *owned_job, int me) {
         }
 
         threads_reserved_in(job->parent_job) -= job->task.min_threads;
+        if (job->task.min_threads && work_queue.workers_blocked) {
+            work_queue.wake_blocked.broadcast();
+        }
 
         // We are no longer active on this job
         Synchronization::atomic_fetch_sub_sequentially_consistent(&job->active_workers, 1);
@@ -810,12 +818,6 @@ WEAK void enqueue_work_already_locked(int num_jobs, work *jobs, work *task_paren
             work_queue.workers[n - 1].thread = halide_spawn_thread(worker_thread, (void *)(uintptr_t)n);
             Synchronization::atomic_store_relaxed(&work_queue.threads_created, &n);
         }
-    } else {
-        int parent_workers;
-        Synchronization::atomic_load_relaxed(&task_parent->active_workers, &parent_workers);
-        halide_abort_if_false(nullptr, (min_threads <= ((task_parent->task.min_threads * parent_workers) -
-                                                        task_parent->threads_reserved)) &&
-                                           "Logic error: thread over commit.\n");
     }
     // Push the jobs onto the stack.
     for (int i = num_jobs - 1; i >= 0; i--) {
@@ -909,12 +911,12 @@ WEAK void enqueue_work_already_locked(int num_jobs, work *jobs, work *task_paren
     }
 
     // If there weren't enough idle workers, stalled owners may be able to
-    // help. Workers parked on a semaphore may be able to as well.
+    // help. Blocked workers may be able to as well.
     if (workers_to_wake > 0 && stealable) {
         work_queue.wake_owners.broadcast();
     }
-    if (work_queue.workers_parked_on_semaphore) {
-        work_queue.wake_from_semaphore.broadcast();
+    if (work_queue.workers_blocked) {
+        work_queue.wake_blocked.broadcast();
     }
 }
 
@@ -1063,7 +1065,7 @@ WEAK void halide_shutdown_thread_pool() {
         bool shutdown = true;
         Synchronization::atomic_store_release(&work_queue.shutdown, &shutdown);
         work_queue.wake_owners.broadcast();
-        work_queue.wake_from_semaphore.broadcast();
+        work_queue.wake_blocked.broadcast();
         for (int i = 0; i < work_queue.threads_created; i++) {
             work **handoff = &work_queue.workers[i].handoff;
             work *cur;
@@ -1112,8 +1114,8 @@ WEAK int halide_default_semaphore_release(halide_semaphore_t *s, int n) {
     int old_val = Halide::Runtime::Internal::Synchronization::atomic_fetch_add_acquire_release(&sem->value, n);
     if (n != 0) {
         halide_mutex_lock(&work_queue.mutex);
-        if (work_queue.workers_parked_on_semaphore) {
-            work_queue.wake_from_semaphore.broadcast();
+        if (work_queue.workers_blocked) {
+            work_queue.wake_blocked.broadcast();
         }
         if (work_queue.owners_sleeping) {
             work_queue.wake_owners.broadcast();

@@ -219,6 +219,32 @@ int main(int argc, char **argv) {
         });
     }
 
+    // An async producer inside two nested parallel loops. Tasks of the inner
+    // loop of one outer iteration may hold thread reservations that another
+    // outer iteration gave up when it finished.
+    {
+        Func producer, consumer;
+        Var x, y, z;
+
+        producer(x, y, z) = x + y + z;
+        consumer(x, y, z) = producer(x, y, z) * 2;
+
+        producer.compute_at(consumer, y).async();
+        consumer.parallel(z).parallel(y);
+
+        for (int i = 0; i < 100; i++) {
+            Buffer<int> out = consumer.realize({4, 4, 4});
+            out.for_each_element([&](int x, int y, int z) {
+                int correct = 2 * (x + y + z);
+                if (out(x, y, z) != correct) {
+                    printf("out(%d, %d, %d) = %d instead of %d\n",
+                           x, y, z, out(x, y, z), correct);
+                    exit(1);
+                }
+            });
+        }
+    }
+
     // Multiple async producers inside an outer parallel for loop
     // with sliding within the inner serial loop
     {
