@@ -372,7 +372,8 @@ WEAK int default_desired_num_threads() {
     // While we're at it, also check stickiness
     char *sticky_str = getenv("HL_STICKY_THREADS");
     if (sticky_str) {
-        work_queue.greedy = atoi(sticky_str) == 0;
+        bool greedy = atoi(sticky_str) == 0;
+        Synchronization::atomic_store_relaxed(&work_queue.greedy, &greedy);
     }
 
     return threads_str ?
@@ -419,7 +420,9 @@ WEAK void dump_job_state() {
 // of its own contiguous block of tasks.
 ALWAYS_INLINE int preferred_task(const work *job, int me) {
     int tasks = job->task.extent;
-    if (work_queue.greedy || tasks > max_bitmask_tasks) {
+    bool greedy;
+    Synchronization::atomic_load_relaxed(&work_queue.greedy, &greedy);
+    if (greedy || tasks > max_bitmask_tasks) {
         return 0;
     }
     int threads;
@@ -528,7 +531,8 @@ WEAK void worker_thread_idle(int me) {
         // No one else touches the handoff until we're idle again.
         Synchronization::atomic_load_relaxed(&w->handoff, &job);
         Synchronization::atomic_thread_fence_acquire();
-        w->handoff = nullptr;
+        work *none = nullptr;
+        Synchronization::atomic_store_relaxed(&w->handoff, &none);
         for (int c : w->wake_children) {
             if (c >= 0) {
                 wake_worker(c);
@@ -605,9 +609,13 @@ WEAK void worker_thread_already_locked(work *owned_job, int me) {
             // by tasks which can themselves use them to complete
             // work, so forward progress is made.
             work *parent = job->parent_job;
+            int parent_workers = 0;
+            if (parent) {
+                Synchronization::atomic_load_relaxed(&parent->active_workers, &parent_workers);
+            }
             int threads_available =
                 (parent ?
-                     max(parent->active_workers, 1) * parent->task.min_threads :
+                     max(parent_workers, 1) * parent->task.min_threads :
                      work_queue.threads_created + 1) -
                 threads_reserved_in(parent);
             bool enough_threads = threads_available >= job->task.min_threads;
@@ -625,7 +633,9 @@ WEAK void worker_thread_already_locked(work *owned_job, int me) {
                 can_use_this_thread_stack =
                     work_queue.stalled_jobs[slot] < max_stalled_jobs;
             }
-            bool can_add_worker = !job->task.serial || job->active_workers == 0;
+            int job_workers;
+            Synchronization::atomic_load_relaxed(&job->active_workers, &job_workers);
+            bool can_add_worker = !job->task.serial || job_workers == 0;
 
             if (!(enough_threads && can_use_this_thread_stack && can_add_worker)) {
                 log_message("Cannot start job " << job->task.name
@@ -815,7 +825,9 @@ WEAK void enqueue_work_already_locked(int num_jobs, work *jobs, work *task_paren
             Synchronization::atomic_store_relaxed(&work_queue.threads_created, &n);
         }
     } else {
-        halide_abort_if_false(nullptr, (min_threads <= ((task_parent->task.min_threads * task_parent->active_workers) -
+        int parent_workers;
+        Synchronization::atomic_load_relaxed(&task_parent->active_workers, &parent_workers);
+        halide_abort_if_false(nullptr, (min_threads <= ((task_parent->task.min_threads * parent_workers) -
                                                         task_parent->threads_reserved)) &&
                                            "Logic error: thread over commit.\n");
     }
@@ -852,8 +864,10 @@ WEAK void enqueue_work_already_locked(int num_jobs, work *jobs, work *task_paren
     int i = 0;
     for (; i < work_queue.threads_created && workers_to_wake > 0; i++) {
         worker_t *w = &work_queue.workers[i];
+        // Acquire pairs with the worker going idle, which publishes that it's
+        // done with its handoff slot.
         bool idle;
-        Synchronization::atomic_load_relaxed(&w->idle, &idle);
+        Synchronization::atomic_load_acquire(&w->idle, &idle);
         handoffs[i] = nullptr;
         if (!idle) {
             continue;
@@ -1025,7 +1039,8 @@ WEAK int halide_set_num_threads(int n) {
 
 WEAK int halide_set_sticky_threads(bool n) {
     halide_mutex_lock(&work_queue.mutex);
-    work_queue.greedy = !n;
+    bool greedy = !n;
+    Synchronization::atomic_store_relaxed(&work_queue.greedy, &greedy);
     halide_mutex_unlock(&work_queue.mutex);
     return 0;
 }
@@ -1072,7 +1087,23 @@ WEAK void halide_shutdown_thread_pool() {
         work_queue.wake_owners.broadcast();
         work_queue.wake_from_semaphore.broadcast();
         for (int i = 0; i < work_queue.threads_created; i++) {
-            if (Synchronization::atomic_exchange_acq_rel(&work_queue.workers[i].handoff, look_for_work()) == asleep()) {
+            work **handoff = &work_queue.workers[i].handoff;
+            work *cur;
+            Synchronization::atomic_load_relaxed(handoff, &cur);
+            while (true) {
+                // A worker handed a job takes it without the lock, so wait
+                // for that rather than dropping the task and the reference.
+                if (cur && cur != asleep() && cur != look_for_work()) {
+                    halide_spin_pause();
+                    Synchronization::atomic_load_relaxed(handoff, &cur);
+                    continue;
+                }
+                work *stop = look_for_work();
+                if (Synchronization::atomic_cas_strong_sequentially_consistent(handoff, &cur, &stop)) {
+                    break;
+                }
+            }
+            if (cur == asleep()) {
                 wake_worker(i);
             }
         }
