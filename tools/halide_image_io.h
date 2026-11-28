@@ -4,6 +4,11 @@
 #ifndef HALIDE_IMAGE_IO_H
 #define HALIDE_IMAGE_IO_H
 
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4996)  // disable unsafe CRT function warnings
+#endif
+
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -12,6 +17,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <limits>
 #include <map>
 #include <set>
 #include <string>
@@ -41,26 +47,20 @@ struct FormatInfo {
     int dimensions;
 
     bool operator<(const FormatInfo &other) const {
-        if (type.code < other.type.code) {
-            return true;
-        } else if (type.code > other.type.code) {
-            return false;
-        }
-        if (type.bits < other.type.bits) {
-            return true;
-        } else if (type.bits > other.type.bits) {
-            return false;
-        }
-        if (type.lanes < other.type.lanes) {
-            return true;
-        } else if (type.lanes > other.type.lanes) {
-            return false;
-        }
-        return (dimensions < other.dimensions);
+        return std::tie(type, dimensions) < std::tie(other.type, other.dimensions);
     }
 };
 
 namespace Internal {
+
+template<typename T>
+halide_type_t ensure_abi_type(T ty) {
+    if constexpr (std::is_same_v<T, halide_type_t>) {
+        return ty;
+    } else {
+        return ty.to_abi();
+    }
+}
 
 typedef bool (*CheckFunc)(bool condition, const char *msg);
 
@@ -74,6 +74,20 @@ inline bool CheckFail(bool condition, const char *msg) {
 
 inline bool CheckReturn(bool condition, const char *msg) {
     return condition;
+}
+
+// Buffer strides are ints, so a dense buffer with these (positive) extents can
+// only be represented if every stride, i.e. the product of the extents of the
+// inner dimensions, fits in an int.
+inline bool dense_strides_fit_in_int(const std::vector<int> &extents) {
+    int64_t stride = 1;
+    for (size_t i = 0; i + 1 < extents.size(); i++) {
+        stride *= extents[i];
+        if (stride > std::numeric_limits<int>::max()) {
+            return false;
+        }
+    }
+    return true;
 }
 
 template<typename To, typename From>
@@ -116,7 +130,7 @@ template<>
 inline bool convert(const int64_t &in) {
     return in != 0;
 }
-#ifdef HALIDE_CPP_COMPILER_HAS_FLOAT16
+#if HALIDE_CPP_COMPILER_HAS_FLOAT16
 template<>
 inline bool convert(const _Float16 &in) {
     return (float)in != 0;
@@ -171,7 +185,7 @@ template<>
 inline uint8_t convert(const int64_t &in) {
     return convert<uint8_t, uint64_t>(in);
 }
-#ifdef HALIDE_CPP_COMPILER_HAS_FLOAT16
+#if HALIDE_CPP_COMPILER_HAS_FLOAT16
 template<>
 inline uint8_t convert(const _Float16 &in) {
     return (uint8_t)std::lround((float)in * 255.0f);
@@ -223,7 +237,7 @@ template<>
 inline uint16_t convert(const int64_t &in) {
     return convert<uint16_t, uint64_t>(in);
 }
-#ifdef HALIDE_CPP_COMPILER_HAS_FLOAT16
+#if HALIDE_CPP_COMPILER_HAS_FLOAT16
 template<>
 inline uint16_t convert(const _Float16 &in) {
     return (uint16_t)std::lround((float)in * 65535.0f);
@@ -275,7 +289,7 @@ template<>
 inline uint32_t convert(const int64_t &in) {
     return convert<uint32_t, uint64_t>(in);
 }
-#ifdef HALIDE_CPP_COMPILER_HAS_FLOAT16
+#if HALIDE_CPP_COMPILER_HAS_FLOAT16
 template<>
 inline uint32_t convert(const _Float16 &in) {
     return (uint32_t)std::llround((float)in * 4294967295.0);
@@ -327,7 +341,7 @@ template<>
 inline uint64_t convert(const int64_t &in) {
     return convert<uint64_t, uint64_t>(in);
 }
-#ifdef HALIDE_CPP_COMPILER_HAS_FLOAT16
+#if HALIDE_CPP_COMPILER_HAS_FLOAT16
 template<>
 inline uint64_t convert(const _Float16 &in) {
     return convert<uint64_t, uint32_t>((uint32_t)std::llround((float)in * 4294967295.0));
@@ -379,7 +393,7 @@ template<>
 inline int8_t convert(const int64_t &in) {
     return convert<uint8_t, int64_t>(in);
 }
-#ifdef HALIDE_CPP_COMPILER_HAS_FLOAT16
+#if HALIDE_CPP_COMPILER_HAS_FLOAT16
 template<>
 inline int8_t convert(const _Float16 &in) {
     return convert<uint8_t, float>((float)in);
@@ -431,7 +445,7 @@ template<>
 inline int16_t convert(const int64_t &in) {
     return convert<uint16_t, int64_t>(in);
 }
-#ifdef HALIDE_CPP_COMPILER_HAS_FLOAT16
+#if HALIDE_CPP_COMPILER_HAS_FLOAT16
 template<>
 inline int16_t convert(const _Float16 &in) {
     return convert<uint16_t, float>((float)in);
@@ -483,7 +497,7 @@ template<>
 inline int32_t convert(const int64_t &in) {
     return convert<uint32_t, int64_t>(in);
 }
-#ifdef HALIDE_CPP_COMPILER_HAS_FLOAT16
+#if HALIDE_CPP_COMPILER_HAS_FLOAT16
 template<>
 inline int32_t convert(const _Float16 &in) {
     return convert<uint32_t, float>((float)in);
@@ -535,7 +549,7 @@ template<>
 inline int64_t convert(const int64_t &in) {
     return convert<uint64_t, int64_t>(in);
 }
-#ifdef HALIDE_CPP_COMPILER_HAS_FLOAT16
+#if HALIDE_CPP_COMPILER_HAS_FLOAT16
 template<>
 inline int64_t convert(const _Float16 &in) {
     return convert<uint64_t, float>((float)in);
@@ -550,7 +564,7 @@ inline int64_t convert(const double &in) {
     return convert<uint64_t, double>(in);
 }
 
-#ifdef HALIDE_CPP_COMPILER_HAS_FLOAT16
+#if HALIDE_CPP_COMPILER_HAS_FLOAT16
 // Convert to f16
 template<>
 inline _Float16 convert(const bool &in) {
@@ -639,7 +653,7 @@ template<>
 inline float convert(const int64_t &in) {
     return convert<float, uint64_t>(in);
 }
-#ifdef HALIDE_CPP_COMPILER_HAS_FLOAT16
+#if HALIDE_CPP_COMPILER_HAS_FLOAT16
 template<>
 inline float convert(const _Float16 &in) {
     return (float)in;
@@ -691,7 +705,7 @@ template<>
 inline double convert(const int64_t &in) {
     return convert<double, uint64_t>(in);
 }
-#ifdef HALIDE_CPP_COMPILER_HAS_FLOAT16
+#if HALIDE_CPP_COMPILER_HAS_FLOAT16
 template<>
 inline double convert(const _Float16 &in) {
     return (double)in;
@@ -826,7 +840,7 @@ void read_big_endian_row(const uint8_t *src, int y, ImageType *im) {
         const int cmax = im_typed.dim(2).max();
         for (int x = xmin; x <= xmax; x++) {
             for (int c = cmin; c <= cmax; c++) {
-                im_typed(x, y, c + cmin) = read_big_endian<ElemType>(src);
+                im_typed(x, y, c) = read_big_endian<ElemType>(src);
                 src += sizeof(ElemType);
             }
         }
@@ -906,10 +920,21 @@ bool load_png(const std::string &filename, ImageType *im) {
     const int channels = png_get_channels(png_ptr, info_ptr);
     const int bit_depth = png_get_bit_depth(png_ptr, info_ptr);
 
+    // Only 8- and 16-bit samples map to a supported buffer type. Sub-byte
+    // depths (1/2/4) keep a packed row layout, but the row reader below is
+    // selected as 16-bit for anything that isn't 8-bit, so it would read past
+    // the packed row and write past the buffer. Reject them here.
+    if (!check(bit_depth == 8 || bit_depth == 16, "Unsupported PNG bit depth")) {
+        return false;
+    }
+
     const halide_type_t im_type(halide_type_uint, bit_depth);
     std::vector<int> im_dimensions = {width, height};
     if (channels != 1) {
         im_dimensions.push_back(channels);
+    }
+    if (!check(Internal::dense_strides_fit_in_int(im_dimensions), "Image is too large")) {
+        return false;
     }
 
     *im = ImageType(im_type, im_dimensions);
@@ -990,7 +1015,7 @@ bool save_png(ImageType &im, const std::string &filename) {
 
     png_init_io(png_ptr, f.f);
 
-    const halide_type_t im_type = im.type();
+    const halide_type_t im_type = ensure_abi_type(im.type());
     const int bit_depth = im_type.bits;
 
     png_set_IHDR(png_ptr, info_ptr, width, height,
@@ -1037,6 +1062,10 @@ bool read_pnm_header(Internal::FileOpener &f, const std::string &hdr_fmt, int *w
         return false;
     }
 
+    if (!check(*width > 0 && *height > 0, "Invalid width or height")) {
+        return false;
+    }
+
     int maxval;
     if (!check(f.scan_line("%d", &maxval) == 1, "Could not read max value")) {
         return false;
@@ -1070,13 +1099,19 @@ bool load_pnm(const std::string &filename, int channels, ImageType *im) {
     if (channels > 1) {
         im_dimensions.push_back(channels);
     }
+    if (!check(Internal::dense_strides_fit_in_int(im_dimensions), "Image is too large")) {
+        return false;
+    }
     *im = ImageType(im_type, im_dimensions);
 
     auto copy_to_image = bit_depth == 8 ?
                              Internal::read_big_endian_row<uint8_t, ImageType> :
                              Internal::read_big_endian_row<uint16_t, ImageType>;
 
-    std::vector<uint8_t> row(width * channels * (bit_depth / 8));
+    // read_big_endian_row walks this many bytes per row, so the product has to
+    // be formed in size_t: in int it wraps for a wide enough header, leaving a
+    // row buffer far shorter than the row the reader goes on to consume.
+    std::vector<uint8_t> row((size_t)width * channels * (bit_depth / 8));
     const int ymin = im->dim(1).min();
     const int ymax = im->dim(1).max();
     for (int y = ymin; y <= ymax; ++y) {
@@ -1101,7 +1136,7 @@ bool save_pnm(ImageType &im, const int channels, const std::string &filename) {
         return false;
     }
 
-    const halide_type_t im_type = im.type();
+    const halide_type_t im_type = ensure_abi_type(im.type());
     const int width = im.width();
     const int height = im.height();
     const int bit_depth = im_type.bits;
@@ -1229,8 +1264,12 @@ struct NpyHeader {
         }
         while (true) {
             char endian;
-            int consumed;
-            if (std::sscanf(ptr, "'descr': '%c%c%d'%n", &endian, &type_code, &type_bytes, &consumed) == 3) {
+            int consumed = 0;
+            // %n is not counted in sscanf's return value and is only reached
+            // if the trailing quote matches, so a descr missing its closing
+            // quote returns 3 with consumed still 0. Requiring consumed > 0
+            // avoids advancing ptr by an indeterminate amount.
+            if (std::sscanf(ptr, "'descr': '%c%c%d'%n", &endian, &type_code, &type_bytes, &consumed) == 3 && consumed > 0) {
                 if (endian != '<' && endian != '|') {
                     return false;
                 }
@@ -1273,8 +1312,7 @@ struct NpyHeader {
 // any elements, and is in strictly planar order.
 template<typename ImageType>
 bool buffer_is_compact_planar(ImageType &im) {
-    const halide_type_t im_type = im.type();
-    const size_t elem_size = (im_type.bits / 8);
+    const size_t elem_size = im.type().bytes();
     if (((const uint8_t *)im.begin() + (im.number_of_elements() * elem_size)) != (const uint8_t *)im.end()) {
         return false;
     }
@@ -1341,7 +1379,13 @@ bool load_npy(const std::string &filename, ImageType *im) {
         return false;
     }
 
-    halide_type_t im_type((halide_type_code_t)0, 0, 0);
+    for (const int extent : h.extents) {
+        if (!check(extent > 0, "Bad extent in .npy file")) {
+            return false;
+        }
+    }
+
+    halide_type_t im_type((halide_type_code_t)0, 0);
     for (const auto &d : npy_dtypes) {
         if (h.type_code == d.second.type_code && h.type_bytes == d.second.type_bytes) {
             im_type = d.first;
@@ -1349,6 +1393,9 @@ bool load_npy(const std::string &filename, ImageType *im) {
         }
     }
     if (!check(im_type.bits != 0, "Unsupported type in load_npy")) {
+        return false;
+    }
+    if (!check(dense_strides_fit_in_int(h.extents), "Image is too large")) {
         return false;
     }
 
@@ -1395,7 +1442,7 @@ bool save_npy(ImageType &im, const std::string &filename) {
         return false;
     }
 
-    const halide_type_t im_type = im.type();
+    const halide_type_t im_type = ensure_abi_type(im.type());
     npy_dtype_info_t di = {0, 0, 0};
     for (const auto &d : npy_dtypes) {
         if (d.first == im_type) {
@@ -1504,6 +1551,10 @@ bool load_jpg(const std::string &filename, ImageType *im) {
     std::vector<int> im_dimensions = {width, height};
     if (channels > 1) {
         im_dimensions.push_back(channels);
+    }
+    if (!check(Internal::dense_strides_fit_in_int(im_dimensions), "Image is too large")) {
+        jpeg_destroy_decompress(&cinfo);
+        return false;
     }
     *im = ImageType(im_type, im_dimensions);
 
@@ -1627,6 +1678,9 @@ bool load_tmp(const std::string &filename, ImageType *im) {
 
     const halide_type_t im_type = tmp_code_to_halide_type()[header[4]];
     std::vector<int> im_dimensions = {header[0], header[1], header[2], header[3]};
+    if (!check(dense_strides_fit_in_int(im_dimensions), "Image is too large")) {
+        return false;
+    }
     *im = ImageType(im_type, im_dimensions);
 
     // This should never fail unless the default Buffer<> constructor behavior changes.
@@ -1783,6 +1837,15 @@ bool load_mat(const std::string &filename, ImageType *im) {
         if (!check(f.read_bytes(&padding, 4), "Could not read .mat header\n")) {
             return false;
         }
+    }
+
+    for (const int extent : extents) {
+        if (!check(extent > 0, "Bad extent in .mat file\n")) {
+            return false;
+        }
+    }
+    if (!check(dense_strides_fit_in_int(extents), "Image is too large\n")) {
+        return false;
     }
 
     // Skip over the name
@@ -2224,7 +2287,7 @@ bool save_tiff(ImageType &im, const std::string &filename) {
         shape[i].extent = 1;
         shape[i].stride = 0;
     }
-    const halide_type_t im_type = im.type();
+    const halide_type_t im_type = ensure_abi_type(im.type());
     if (!check(im_type.code >= 0 && im_type.code < 3, "Unsupported image type")) {
         return false;
     }
@@ -2321,7 +2384,7 @@ bool save_tiff(ImageType &im, const std::string &filename) {
 
     // Otherwise, write it out via manual traversal.
 #define HANDLE_CASE(CODE, BITS, TYPE)                             \
-    case halide_type_t(CODE, BITS).as_u32(): {                    \
+    case halide_type_t(CODE, BITS): {                             \
         ElemWriter<TYPE> ew(&f);                                  \
         im.template as<const TYPE, AnyDims>().for_each_value(ew); \
         if (!check(ew.ok, "TIFF write failed")) {                 \
@@ -2330,7 +2393,7 @@ bool save_tiff(ImageType &im, const std::string &filename) {
         break;                                                    \
     }
 
-    switch (im_type.element_of().as_u32()) {
+    switch (im_type) {
         HANDLE_CASE(halide_type_float, 32, float)
         HANDLE_CASE(halide_type_float, 64, double)
         HANDLE_CASE(halide_type_int, 8, int8_t)
@@ -2447,7 +2510,7 @@ FormatInfo best_save_format(const ImageType &im, const std::set<FormatInfo> &inf
 struct ImageTypeConversion {
     // Convert an Image from one ElemType to another, where the src and
     // dst types are statically known (e.g. Buffer<uint8_t> -> Buffer<float>).
-    // Note that this does conversion with scaling -- intepreting integers
+    // Note that this does conversion with scaling -- interpreting integers
     // as fixed-point numbers between 0 and 1 -- not merely C-style casting.
     //
     // You'd normally call this with an explicit type for DstElemType and
@@ -2494,33 +2557,32 @@ struct ImageTypeConversion {
                       "This variant of convert_image() requires a dynamically-typed image");
         constexpr int AnyDims = Internal::AnyDims;
 
-        const halide_type_t src_type = src.type();
-        switch (src_type.element_of().as_u32()) {
-#ifdef HALIDE_CPP_COMPILER_HAS_FLOAT16
-        case halide_type_t(halide_type_float, 16).as_u32():
+        switch (Internal::ensure_abi_type(src.type())) {
+#if HALIDE_CPP_COMPILER_HAS_FLOAT16
+        case halide_type_t(halide_type_float, 16):
             return convert_image<DstElemType>(src.template as<_Float16, AnyDims>());
 #endif
-        case halide_type_t(halide_type_float, 32).as_u32():
+        case halide_type_t(halide_type_float, 32):
             return convert_image<DstElemType>(src.template as<float, AnyDims>());
-        case halide_type_t(halide_type_float, 64).as_u32():
+        case halide_type_t(halide_type_float, 64):
             return convert_image<DstElemType>(src.template as<double, AnyDims>());
-        case halide_type_t(halide_type_int, 8).as_u32():
+        case halide_type_t(halide_type_int, 8):
             return convert_image<DstElemType>(src.template as<int8_t, AnyDims>());
-        case halide_type_t(halide_type_int, 16).as_u32():
+        case halide_type_t(halide_type_int, 16):
             return convert_image<DstElemType>(src.template as<int16_t, AnyDims>());
-        case halide_type_t(halide_type_int, 32).as_u32():
+        case halide_type_t(halide_type_int, 32):
             return convert_image<DstElemType>(src.template as<int32_t, AnyDims>());
-        case halide_type_t(halide_type_int, 64).as_u32():
+        case halide_type_t(halide_type_int, 64):
             return convert_image<DstElemType>(src.template as<int64_t, AnyDims>());
-        case halide_type_t(halide_type_uint, 1).as_u32():
+        case halide_type_t(halide_type_uint, 1):
             return convert_image<DstElemType>(src.template as<bool, AnyDims>());
-        case halide_type_t(halide_type_uint, 8).as_u32():
+        case halide_type_t(halide_type_uint, 8):
             return convert_image<DstElemType>(src.template as<uint8_t, AnyDims>());
-        case halide_type_t(halide_type_uint, 16).as_u32():
+        case halide_type_t(halide_type_uint, 16):
             return convert_image<DstElemType>(src.template as<uint16_t, AnyDims>());
-        case halide_type_t(halide_type_uint, 32).as_u32():
+        case halide_type_t(halide_type_uint, 32):
             return convert_image<DstElemType>(src.template as<uint32_t, AnyDims>());
-        case halide_type_t(halide_type_uint, 64).as_u32():
+        case halide_type_t(halide_type_uint, 64):
             return convert_image<DstElemType>(src.template as<uint64_t, AnyDims>());
         default:
             assert(false && "Unsupported type");
@@ -2544,32 +2606,32 @@ struct ImageTypeConversion {
 
         // Call the appropriate static-to-static conversion routine
         // based on the desired dst type.
-        switch (dst_type.element_of().as_u32()) {
-#ifdef HALIDE_CPP_COMPILER_HAS_FLOAT16
-        case halide_type_t(halide_type_float, 16).as_u32():
+        switch (dst_type) {
+#if HALIDE_CPP_COMPILER_HAS_FLOAT16
+        case halide_type_t(halide_type_float, 16):
             return convert_image<_Float16>(src);
 #endif
-        case halide_type_t(halide_type_float, 32).as_u32():
+        case halide_type_t(halide_type_float, 32):
             return convert_image<float>(src);
-        case halide_type_t(halide_type_float, 64).as_u32():
+        case halide_type_t(halide_type_float, 64):
             return convert_image<double>(src);
-        case halide_type_t(halide_type_int, 8).as_u32():
+        case halide_type_t(halide_type_int, 8):
             return convert_image<int8_t>(src);
-        case halide_type_t(halide_type_int, 16).as_u32():
+        case halide_type_t(halide_type_int, 16):
             return convert_image<int16_t>(src);
-        case halide_type_t(halide_type_int, 32).as_u32():
+        case halide_type_t(halide_type_int, 32):
             return convert_image<int32_t>(src);
-        case halide_type_t(halide_type_int, 64).as_u32():
+        case halide_type_t(halide_type_int, 64):
             return convert_image<int64_t>(src);
-        case halide_type_t(halide_type_uint, 1).as_u32():
+        case halide_type_t(halide_type_uint, 1):
             return convert_image<bool>(src);
-        case halide_type_t(halide_type_uint, 8).as_u32():
+        case halide_type_t(halide_type_uint, 8):
             return convert_image<uint8_t>(src);
-        case halide_type_t(halide_type_uint, 16).as_u32():
+        case halide_type_t(halide_type_uint, 16):
             return convert_image<uint16_t>(src);
-        case halide_type_t(halide_type_uint, 32).as_u32():
+        case halide_type_t(halide_type_uint, 32):
             return convert_image<uint32_t>(src);
-        case halide_type_t(halide_type_uint, 64).as_u32():
+        case halide_type_t(halide_type_uint, 64):
             return convert_image<uint64_t>(src);
         default:
             assert(false && "Unsupported type");
@@ -2596,29 +2658,28 @@ struct ImageTypeConversion {
         // and call the static-to-dynamic variant of this method. (Note that
         // this forces instantiation of the complete any-to-any conversion
         // matrix of code.)
-        const halide_type_t src_type = src.type();
-        switch (src_type.element_of().as_u32()) {
-        case halide_type_t(halide_type_float, 32).as_u32():
+        switch (Internal::ensure_abi_type(src.type())) {
+        case halide_type_t(halide_type_float, 32):
             return convert_image(src.template as<float, AnyDims>(), dst_type);
-        case halide_type_t(halide_type_float, 64).as_u32():
+        case halide_type_t(halide_type_float, 64):
             return convert_image(src.template as<double, AnyDims>(), dst_type);
-        case halide_type_t(halide_type_int, 8).as_u32():
+        case halide_type_t(halide_type_int, 8):
             return convert_image(src.template as<int8_t, AnyDims>(), dst_type);
-        case halide_type_t(halide_type_int, 16).as_u32():
+        case halide_type_t(halide_type_int, 16):
             return convert_image(src.template as<int16_t, AnyDims>(), dst_type);
-        case halide_type_t(halide_type_int, 32).as_u32():
+        case halide_type_t(halide_type_int, 32):
             return convert_image(src.template as<int32_t, AnyDims>(), dst_type);
-        case halide_type_t(halide_type_int, 64).as_u32():
+        case halide_type_t(halide_type_int, 64):
             return convert_image(src.template as<int64_t, AnyDims>(), dst_type);
-        case halide_type_t(halide_type_uint, 1).as_u32():
+        case halide_type_t(halide_type_uint, 1):
             return convert_image(src.template as<bool, AnyDims>(), dst_type);
-        case halide_type_t(halide_type_uint, 8).as_u32():
+        case halide_type_t(halide_type_uint, 8):
             return convert_image(src.template as<uint8_t, AnyDims>(), dst_type);
-        case halide_type_t(halide_type_uint, 16).as_u32():
+        case halide_type_t(halide_type_uint, 16):
             return convert_image(src.template as<uint16_t, AnyDims>(), dst_type);
-        case halide_type_t(halide_type_uint, 32).as_u32():
+        case halide_type_t(halide_type_uint, 32):
             return convert_image(src.template as<uint32_t, AnyDims>(), dst_type);
-        case halide_type_t(halide_type_uint, 64).as_u32():
+        case halide_type_t(halide_type_uint, 64):
             return convert_image(src.template as<uint64_t, AnyDims>(), dst_type);
         default:
             assert(false && "Unsupported type");
@@ -2667,7 +2728,8 @@ bool save(ImageType &im, const std::string &filename) {
     if (!Internal::find_imageio<DynamicImageType, check>(filename, &imageio)) {
         return false;
     }
-    if (!check(imageio.query().count({im.type(), im.dimensions()}) > 0, "Image cannot be saved in this format")) {
+    auto type = Internal::ensure_abi_type(im.type());
+    if (!check(imageio.query().count({type, im.dimensions()}) > 0, "Image cannot be saved in this format")) {
         return false;
     }
 
@@ -2790,5 +2852,9 @@ void convert_and_save_image(ImageType &im, const std::string &filename) {
 
 }  // namespace Tools
 }  // namespace Halide
+
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
 
 #endif  // HALIDE_IMAGE_IO_H

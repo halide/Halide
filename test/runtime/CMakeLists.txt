@@ -1,9 +1,14 @@
 function(_set_target_options NAME)
-    target_include_directories(${NAME} PRIVATE "${Halide_SOURCE_DIR}/src" "${Halide_SOURCE_DIR}/src/runtime")
+    target_include_directories(
+        ${NAME}
+        PRIVATE
+        "${Halide_SOURCE_DIR}/src"
+        "${Halide_SOURCE_DIR}/src/runtime"
+    )
     if (CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
         # Halide runtime lib has declarations for memcmp etc that conflict with GNU stdlib
-        target_compile_options(${NAME} PRIVATE -Wno-builtin-declaration-mismatch )
-    endif()
+        target_compile_options(${NAME} PRIVATE -Wno-builtin-declaration-mismatch)
+    endif ()
     math(EXPR bits "8 * ${CMAKE_SIZEOF_VOID_P}")
     target_compile_definitions(
         ${NAME}
@@ -26,12 +31,14 @@ function(halide_define_runtime_internal_test NAME)
 endfunction()
 
 # NOTE: These tests directly include runtime_internal.h which isn't compatible with MSVC
-if(NOT MSVC)
+if (NOT MSVC)
     # Weak linkages are easier to get right with OBJECT libraries
-    add_library(runtime_internal_common OBJECT
-                common.cpp
-                "${Halide_SOURCE_DIR}/src/runtime/msan_stubs.cpp"
-                "${Halide_SOURCE_DIR}/src/runtime/to_string.cpp")
+    add_library(
+        runtime_internal_common OBJECT
+        common.cpp
+        "${Halide_SOURCE_DIR}/src/runtime/msan_stubs.cpp"
+        "${Halide_SOURCE_DIR}/src/runtime/to_string.cpp"
+    )
     _set_target_options(runtime_internal_common)
 
     # block_allocator.cpp
@@ -40,15 +47,27 @@ if(NOT MSVC)
     # block_storage.cpp
     halide_define_runtime_internal_test(block_storage)
 
+    # device_buffer_utils.cpp
+    halide_define_runtime_internal_test(device_buffer_utils)
+
+    # gpu_compilation_cache.cpp
+    halide_define_runtime_internal_test(gpu_compilation_cache)
+
     # linked_list.cpp
     halide_define_runtime_internal_test(linked_list)
 
     # memory_arena.cpp
     halide_define_runtime_internal_test(memory_arena)
 
+    # pointer_table.cpp
+    halide_define_runtime_internal_test(pointer_table)
+
     # string_storage.cpp
     halide_define_runtime_internal_test(string_storage)
 
     # string_table.cpp
     halide_define_runtime_internal_test(string_table)
-endif()
+
+    # to_string.cpp
+    halide_define_runtime_internal_test(to_string)
+endif ()

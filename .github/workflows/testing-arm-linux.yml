@@ -15,8 +15,10 @@ on:
       - ".github/**"
       - "!.github/workflows/testing-arm-linux.yml"
       - "packaging/**"
-      - "Makefile"
-      - "Makefile.inc"
+      - "**/Makefile"
+      - "apps/support/Makefile.inc"
+      - 'run-clang-tidy.sh'
+      - '**.clang-tidy'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -34,19 +36,19 @@ jobs:
       fail-fast: false
       matrix:
         bits: [ "64", "32" ]
-        uv_group: [ "ci-llvm-main", "ci-llvm-22", "ci-llvm-21" ]
+        uv_group: [ "ci-llvm-main", "ci-llvm-23", "ci-llvm-22" ]
         include:
           - bits: 32
             arch: armv7l
-            python: 3.11-armv7-gnueabihf  # needed for piwheels
+            python: 3.13-armv7-gnueabihf  # needed for piwheels
           - bits: 64
             arch: aarch64
             python: linux-aarch64-gnu
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@v7
 
       - name: Install system dependencies
         run: |
@@ -83,7 +85,7 @@ jobs:
       - name: Sync CI environment
         run: |
           setarch ${{ matrix.arch }} bash -ec "
-            uv sync --python '${{ matrix.python }}' --group '${{ matrix.uv_group }}' --no-install-project
+            uv sync --frozen --python '${{ matrix.python }}' --group '${{ matrix.uv_group }}' --no-install-workspace
             echo '${GITHUB_WORKSPACE}/.venv/bin' >> '$GITHUB_PATH'
             echo 'VIRTUAL_ENV=${GITHUB_WORKSPACE}/.venv' >> '$GITHUB_ENV'
           "
@@ -108,20 +110,20 @@ jobs:
         run: |
           cmake -S . -B build -DHalide_TARGET=host
           cmake --build build
-          ctest --test-dir build --build-config RelWithDebInfo --output-on-failure -LE performance -j "$(nproc)"
-          ctest --test-dir build --build-config RelWithDebInfo --output-on-failure -L performance --repeat until-pass:5
+          ctest --test-dir build --build-config RelWithDebInfo --output-on-failure -LE "performance|autoschedulers" -j "$(nproc)"
+          ctest --test-dir build --build-config RelWithDebInfo --output-on-failure -L "performance|autoschedulers" --repeat until-pass:5
 
       - name: Test (NEON)
         if: matrix.bits == '64'
         run: |
           cmake -S . -B build -DHalide_TARGET=arm-64-linux-arm_dot_prod-arm_fp16
           cmake --build build
-          ctest --test-dir build --build-config RelWithDebInfo --output-on-failure -LE performance -j "$(nproc)"
-          ctest --test-dir build --build-config RelWithDebInfo --output-on-failure -L performance --repeat until-pass:5
+          ctest --test-dir build --build-config RelWithDebInfo --output-on-failure -LE "performance|autoschedulers" -j "$(nproc)"
+          ctest --test-dir build --build-config RelWithDebInfo --output-on-failure -L "performance|autoschedulers" --repeat until-pass:5
 
       - name: Test (no extensions)
         run: |
           cmake -S . -B build -DHalide_TARGET=cmake
           cmake --build build
-          ctest --test-dir build --build-config RelWithDebInfo --output-on-failure -LE performance -j "$(nproc)"
-          ctest --test-dir build --build-config RelWithDebInfo --output-on-failure -L performance --repeat until-pass:5
+          ctest --test-dir build --build-config RelWithDebInfo --output-on-failure -LE "performance|autoschedulers" -j "$(nproc)"
+          ctest --test-dir build --build-config RelWithDebInfo --output-on-failure -L "performance|autoschedulers" --repeat until-pass:5

@@ -4,11 +4,40 @@
 #include "IROperator.h"
 #include "IRPrinter.h"
 #include "IRVisitor.h"
+#include <functional>
 #include <numeric>
 #include <utility>
 
 namespace Halide {
 namespace Internal {
+
+namespace {
+
+bool all_same_as(const std::vector<Expr> &a, const std::vector<Expr> &b) {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < a.size(); i++) {
+        if (!a[i].same_as(b[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool all_same_as(const Region &a, const Region &b) {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < a.size(); i++) {
+        if (!a[i].min.same_as(b[i].min) || !a[i].extent.same_as(b[i].extent)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+}  // namespace
 
 Expr Cast::make(Type t, Expr v) {
     internal_assert(v.defined()) << "Cast of undefined\n";
@@ -16,6 +45,7 @@ Expr Cast::make(Type t, Expr v) {
 
     Cast *node = new Cast;
     node->type = t;
+    node->set_hash(combine_hash(v.hash(), t.hash()));
     node->value = std::move(v);
     return node;
 }
@@ -32,6 +62,7 @@ Expr Reinterpret::make(Type t, Expr v) {
 
     Reinterpret *node = new Reinterpret;
     node->type = t;
+    node->set_hash(combine_hash(v.hash(), t.hash()));
     node->value = std::move(v);
     return node;
 }
@@ -43,6 +74,7 @@ Expr Add::make(Expr a, Expr b) {
 
     Add *node = new Add;
     node->type = a.type();
+    node->set_hash(combine_hash(a.hash(), b.hash()));
     node->a = std::move(a);
     node->b = std::move(b);
     return node;
@@ -55,6 +87,7 @@ Expr Sub::make(Expr a, Expr b) {
 
     Sub *node = new Sub;
     node->type = a.type();
+    node->set_hash(combine_hash(a.hash(), b.hash()));
     node->a = std::move(a);
     node->b = std::move(b);
     return node;
@@ -67,6 +100,7 @@ Expr Mul::make(Expr a, Expr b) {
 
     Mul *node = new Mul;
     node->type = a.type();
+    node->set_hash(combine_hash(a.hash(), b.hash()));
     node->a = std::move(a);
     node->b = std::move(b);
     return node;
@@ -79,6 +113,7 @@ Expr Div::make(Expr a, Expr b) {
 
     Div *node = new Div;
     node->type = a.type();
+    node->set_hash(combine_hash(a.hash(), b.hash()));
     node->a = std::move(a);
     node->b = std::move(b);
     return node;
@@ -91,6 +126,7 @@ Expr Mod::make(Expr a, Expr b) {
 
     Mod *node = new Mod;
     node->type = a.type();
+    node->set_hash(combine_hash(a.hash(), b.hash()));
     node->a = std::move(a);
     node->b = std::move(b);
     return node;
@@ -103,6 +139,7 @@ Expr Min::make(Expr a, Expr b) {
 
     Min *node = new Min;
     node->type = a.type();
+    node->set_hash(combine_hash(a.hash(), b.hash()));
     node->a = std::move(a);
     node->b = std::move(b);
     return node;
@@ -115,6 +152,7 @@ Expr Max::make(Expr a, Expr b) {
 
     Max *node = new Max;
     node->type = a.type();
+    node->set_hash(combine_hash(a.hash(), b.hash()));
     node->a = std::move(a);
     node->b = std::move(b);
     return node;
@@ -127,6 +165,7 @@ Expr EQ::make(Expr a, Expr b) {
 
     EQ *node = new EQ;
     node->type = Bool(a.type().lanes());
+    node->set_hash(combine_hash(a.hash(), b.hash()));
     node->a = std::move(a);
     node->b = std::move(b);
     return node;
@@ -139,6 +178,7 @@ Expr NE::make(Expr a, Expr b) {
 
     NE *node = new NE;
     node->type = Bool(a.type().lanes());
+    node->set_hash(combine_hash(a.hash(), b.hash()));
     node->a = std::move(a);
     node->b = std::move(b);
     return node;
@@ -151,6 +191,7 @@ Expr LT::make(Expr a, Expr b) {
 
     LT *node = new LT;
     node->type = Bool(a.type().lanes());
+    node->set_hash(combine_hash(a.hash(), b.hash()));
     node->a = std::move(a);
     node->b = std::move(b);
     return node;
@@ -163,6 +204,7 @@ Expr LE::make(Expr a, Expr b) {
 
     LE *node = new LE;
     node->type = Bool(a.type().lanes());
+    node->set_hash(combine_hash(a.hash(), b.hash()));
     node->a = std::move(a);
     node->b = std::move(b);
     return node;
@@ -175,6 +217,7 @@ Expr GT::make(Expr a, Expr b) {
 
     GT *node = new GT;
     node->type = Bool(a.type().lanes());
+    node->set_hash(combine_hash(a.hash(), b.hash()));
     node->a = std::move(a);
     node->b = std::move(b);
     return node;
@@ -187,6 +230,7 @@ Expr GE::make(Expr a, Expr b) {
 
     GE *node = new GE;
     node->type = Bool(a.type().lanes());
+    node->set_hash(combine_hash(a.hash(), b.hash()));
     node->a = std::move(a);
     node->b = std::move(b);
     return node;
@@ -201,6 +245,7 @@ Expr And::make(Expr a, Expr b) {
 
     And *node = new And;
     node->type = Bool(a.type().lanes());
+    node->set_hash(combine_hash(a.hash(), b.hash()));
     node->a = std::move(a);
     node->b = std::move(b);
     return node;
@@ -215,6 +260,7 @@ Expr Or::make(Expr a, Expr b) {
 
     Or *node = new Or;
     node->type = Bool(a.type().lanes());
+    node->set_hash(combine_hash(a.hash(), b.hash()));
     node->a = std::move(a);
     node->b = std::move(b);
     return node;
@@ -226,6 +272,7 @@ Expr Not::make(Expr a) {
 
     Not *node = new Not;
     node->type = Bool(a.type().lanes());
+    node->set_hash(combine_hash(a.hash(), 0));
     node->a = std::move(a);
     return node;
 }
@@ -241,13 +288,15 @@ Expr Select::make(Expr condition, Expr true_value, Expr false_value) {
 
     Select *node = new Select;
     node->type = true_value.type();
+    node->set_hash(combine_hash(condition.hash(),
+                                true_value.hash(), false_value.hash()));
     node->condition = std::move(condition);
     node->true_value = std::move(true_value);
     node->false_value = std::move(false_value);
     return node;
 }
 
-Expr Load::make(Type type, const std::string &name, Expr index, Buffer<> image, Parameter param, Expr predicate, ModulusRemainder alignment) {
+Expr Load::make(Type type, const std::string &name, Expr index, Buffer<> image, Parameter param, Expr predicate, ModulusRemainder alignment, bool is_streaming) {
     internal_assert(predicate.defined()) << "Load with undefined predicate\n";
     internal_assert(index.defined()) << "Load of undefined\n";
     internal_assert(type.lanes() == index.type().lanes()) << "Vector lanes of Load must match vector lanes of index\n";
@@ -257,12 +306,33 @@ Expr Load::make(Type type, const std::string &name, Expr index, Buffer<> image, 
     Load *node = new Load;
     node->type = type;
     node->name = name;
+    node->set_hash(combine_hash((uint32_t)std::hash<std::string>{}(name),
+                                index.hash(), predicate.hash()));
     node->predicate = std::move(predicate);
     node->index = std::move(index);
     node->image = std::move(image);
     node->param = std::move(param);
     node->alignment = alignment;
+    node->is_streaming = is_streaming;
     return node;
+}
+
+Expr Load::make(Type type, const std::string &name, Expr index) {
+    // Compute the lane count before moving out of index.
+    int lanes = type.lanes();
+    return make(type, name, std::move(index), Buffer<>(), Parameter(),
+                const_true(lanes), ModulusRemainder(), false);
+}
+
+Expr Load::with(const Expr &index, const Expr &predicate, ModulusRemainder alignment) const {
+    if (index.same_as(this->index) &&
+        predicate.same_as(this->predicate) &&
+        alignment == this->alignment) {
+        return this;
+    }
+    // The element type is inherited, but the lane count comes from the index.
+    Type t = type.with_lanes(index.type().lanes());
+    return make(t, name, index, image, param, predicate, alignment, is_streaming);
 }
 
 Expr Ramp::make(Expr base, Expr stride, int lanes) {
@@ -273,6 +343,8 @@ Expr Ramp::make(Expr base, Expr stride, int lanes) {
 
     Ramp *node = new Ramp;
     node->type = base.type().with_lanes(lanes * base.type().lanes());
+    node->set_hash(combine_hash((uint32_t)lanes,
+                                base.hash(), stride.hash()));
     node->base = std::move(base);
     node->stride = std::move(stride);
     node->lanes = lanes;
@@ -285,6 +357,7 @@ Expr Broadcast::make(Expr value, int lanes) {
 
     Broadcast *node = new Broadcast;
     node->type = value.type().with_lanes(lanes * value.type().lanes());
+    node->set_hash(combine_hash((uint32_t)lanes, value.hash()));
     node->value = std::move(value);
     node->lanes = lanes;
     return node;
@@ -297,9 +370,18 @@ Expr Let::make(const std::string &name, Expr value, Expr body) {
     Let *node = new Let;
     node->type = body.type();
     node->name = name;
+    node->set_hash(combine_hash((uint32_t)std::hash<std::string>{}(name),
+                                value.hash(), body.hash()));
     node->value = std::move(value);
     node->body = std::move(body);
     return node;
+}
+
+Expr Let::with(const Expr &value, const Expr &body) const {
+    if (value.same_as(this->value) && body.same_as(this->body)) {
+        return this;
+    }
+    return make(name, value, body);
 }
 
 Stmt LetStmt::make(const std::string &name, Expr value, Stmt body) {
@@ -313,6 +395,13 @@ Stmt LetStmt::make(const std::string &name, Expr value, Stmt body) {
     return node;
 }
 
+Stmt LetStmt::with(const Expr &value, const Stmt &body) const {
+    if (value.same_as(this->value) && body.same_as(this->body)) {
+        return this;
+    }
+    return make(name, value, body);
+}
+
 Stmt AssertStmt::make(Expr condition, Expr message) {
     internal_assert(condition.defined()) << "AssertStmt of undefined\n";
     internal_assert(message.type() == Int(32)) << "AssertStmt message must be an int:" << message << "\n";
@@ -323,6 +412,13 @@ Stmt AssertStmt::make(Expr condition, Expr message) {
     return node;
 }
 
+Stmt AssertStmt::with(const Expr &condition, const Expr &message) const {
+    if (condition.same_as(this->condition) && message.same_as(this->message)) {
+        return this;
+    }
+    return make(condition, message);
+}
+
 Stmt ProducerConsumer::make(const std::string &name, bool is_producer, Stmt body) {
     internal_assert(body.defined()) << "ProducerConsumer of undefined\n";
 
@@ -331,6 +427,13 @@ Stmt ProducerConsumer::make(const std::string &name, bool is_producer, Stmt body
     node->is_producer = is_producer;
     node->body = std::move(body);
     return node;
+}
+
+Stmt ProducerConsumer::with(const Stmt &body) const {
+    if (body.same_as(this->body)) {
+        return this;
+    }
+    return make(name, is_producer, body);
 }
 
 Stmt ProducerConsumer::make_produce(const std::string &name, Stmt body) {
@@ -363,6 +466,16 @@ Stmt For::make(const std::string &name,
     return node;
 }
 
+Stmt For::with(const Expr &min, const Expr &max, const Stmt &body) const {
+    if (min.same_as(this->min) &&
+        max.same_as(this->max) &&
+        body.same_as(this->body)) {
+        return this;
+    }
+    return make(name, min, max, for_type, partition_policy,
+                device_api, body);
+}
+
 Stmt Acquire::make(Expr semaphore, Expr count, Stmt body) {
     internal_assert(semaphore.defined()) << "Acquire with undefined semaphore\n";
     internal_assert(body.defined()) << "Acquire with undefined body\n";
@@ -374,7 +487,16 @@ Stmt Acquire::make(Expr semaphore, Expr count, Stmt body) {
     return node;
 }
 
-Stmt Store::make(const std::string &name, Expr value, Expr index, Parameter param, Expr predicate, ModulusRemainder alignment) {
+Stmt Acquire::with(const Expr &semaphore, const Expr &count, const Stmt &body) const {
+    if (semaphore.same_as(this->semaphore) &&
+        count.same_as(this->count) &&
+        body.same_as(this->body)) {
+        return this;
+    }
+    return make(semaphore, count, body);
+}
+
+Stmt Store::make(const std::string &name, Expr value, Expr index, Parameter param, Expr predicate, ModulusRemainder alignment, bool is_streaming) {
     internal_assert(predicate.defined()) << "Store with undefined predicate\n";
     internal_assert(value.defined()) << "Store of undefined\n";
     internal_assert(index.defined()) << "Store of undefined\n";
@@ -389,7 +511,26 @@ Stmt Store::make(const std::string &name, Expr value, Expr index, Parameter para
     node->index = std::move(index);
     node->param = std::move(param);
     node->alignment = alignment;
+    node->is_streaming = is_streaming;
     return node;
+}
+
+Stmt Store::make(const std::string &name, Expr value, Expr index) {
+    // Compute the lane count before moving out of value.
+    int lanes = value.type().lanes();
+    return make(name, std::move(value), std::move(index), Parameter(),
+                const_true(lanes), ModulusRemainder(), false);
+}
+
+Stmt Store::with(const Expr &value, const Expr &index, const Expr &predicate, ModulusRemainder alignment) const {
+    if (value.same_as(this->value) &&
+        index.same_as(this->index) &&
+        predicate.same_as(this->predicate) &&
+        alignment == this->alignment) {
+        return this;
+    }
+    return make(name, value, index, param,
+                predicate, alignment, is_streaming);
 }
 
 Stmt Provide::make(const std::string &name, const std::vector<Expr> &values, const std::vector<Expr> &args, const Expr &predicate) {
@@ -408,6 +549,16 @@ Stmt Provide::make(const std::string &name, const std::vector<Expr> &values, con
     node->args = args;
     node->predicate = predicate;
     return node;
+}
+
+Stmt Provide::with(const std::vector<Expr> &values, const std::vector<Expr> &args,
+                   const Expr &predicate) const {
+    if (all_same_as(values, this->values) &&
+        all_same_as(args, this->args) &&
+        predicate.same_as(this->predicate)) {
+        return this;
+    }
+    return make(name, values, args, predicate);
 }
 
 Stmt Allocate::make(const std::string &name, Type type, MemoryType memory_type,
@@ -435,6 +586,28 @@ Stmt Allocate::make(const std::string &name, Type type, MemoryType memory_type,
     node->padding = padding;
     node->body = std::move(body);
     return node;
+}
+
+Stmt Allocate::with(const std::vector<Expr> &extents, const Expr &condition, const Stmt &body,
+                    const Expr &new_expr) const {
+    if (all_same_as(extents, this->extents) &&
+        condition.same_as(this->condition) &&
+        body.same_as(this->body) &&
+        new_expr.same_as(this->new_expr)) {
+        return this;
+    }
+    return make(name, type, memory_type, extents, condition,
+                body, new_expr, free_function, padding);
+}
+
+Stmt Allocate::with(const std::vector<Expr> &extents, const Expr &condition, const Stmt &body) const {
+    if (all_same_as(extents, this->extents) &&
+        condition.same_as(this->condition) &&
+        body.same_as(this->body)) {
+        return this;
+    }
+    return make(name, type, memory_type, extents, condition,
+                body, new_expr, free_function, padding);
 }
 
 int32_t Allocate::constant_allocation_size(const std::vector<Expr> &extents, const std::string &name) {
@@ -500,6 +673,15 @@ Stmt Realize::make(const std::string &name, const std::vector<Type> &types, Memo
     return node;
 }
 
+Stmt Realize::with(const Region &bounds, const Expr &condition, const Stmt &body) const {
+    if (all_same_as(bounds, this->bounds) &&
+        condition.same_as(this->condition) &&
+        body.same_as(this->body)) {
+        return this;
+    }
+    return make(name, types, memory_type, bounds, condition, body);
+}
+
 Stmt Prefetch::make(const std::string &name, const std::vector<Type> &types,
                     const Region &bounds,
                     const PrefetchDirective &prefetch,
@@ -525,6 +707,15 @@ Stmt Prefetch::make(const std::string &name, const std::vector<Type> &types,
     node->condition = std::move(condition);
     node->body = std::move(body);
     return node;
+}
+
+Stmt Prefetch::with(const Region &bounds, const Expr &condition, const Stmt &body) const {
+    if (all_same_as(bounds, this->bounds) &&
+        condition.same_as(this->condition) &&
+        body.same_as(this->body)) {
+        return this;
+    }
+    return make(name, types, bounds, prefetch, condition, body);
 }
 
 Stmt Block::make(Stmt first, Stmt rest) {
@@ -556,6 +747,27 @@ Stmt Block::make(const std::vector<Stmt> &stmts) {
     return result;
 }
 
+std::vector<Stmt> Block::to_vector(const Stmt &s) {
+    std::vector<Stmt> result;
+    // Blocks are right-leaning: 'first' is never itself a Block.
+    Stmt rest = s;
+    while (const Block *b = rest.as<Block>()) {
+        result.push_back(b->first);
+        rest = b->rest;
+    }
+    if (rest.defined()) {
+        result.push_back(std::move(rest));
+    }
+    return result;
+}
+
+Stmt Block::with(const Stmt &first, const Stmt &rest) const {
+    if (first.same_as(this->first) && rest.same_as(this->rest)) {
+        return this;
+    }
+    return make(first, rest);
+}
+
 Stmt Fork::make(Stmt first, Stmt rest) {
     internal_assert(first.defined()) << "Fork of undefined\n";
     internal_assert(rest.defined()) << "Fork of undefined\n";
@@ -574,6 +786,13 @@ Stmt Fork::make(Stmt first, Stmt rest) {
     return node;
 }
 
+Stmt Fork::with(const Stmt &first, const Stmt &rest) const {
+    if (first.same_as(this->first) && rest.same_as(this->rest)) {
+        return this;
+    }
+    return make(first, rest);
+}
+
 Stmt IfThenElse::make(Expr condition, Stmt then_case, Stmt else_case) {
     internal_assert(condition.defined() && then_case.defined()) << "IfThenElse of undefined\n";
     // else_case may be null.
@@ -587,6 +806,15 @@ Stmt IfThenElse::make(Expr condition, Stmt then_case, Stmt else_case) {
     return node;
 }
 
+Stmt IfThenElse::with(const Expr &condition, const Stmt &then_case, const Stmt &else_case) const {
+    if (condition.same_as(this->condition) &&
+        then_case.same_as(this->then_case) &&
+        else_case.same_as(this->else_case)) {
+        return this;
+    }
+    return make(condition, then_case, else_case);
+}
+
 Stmt Evaluate::make(Expr v) {
     internal_assert(v.defined()) << "Evaluate of undefined\n";
 
@@ -595,19 +823,30 @@ Stmt Evaluate::make(Expr v) {
     return node;
 }
 
-Expr Call::make(const Function &func, const std::vector<Expr> &args, int idx) {
+Stmt Evaluate::with(const Expr &value) const {
+    if (value.same_as(this->value)) {
+        return this;
+    }
+    return make(value);
+}
+
+Expr Call::make(const Function &func, const std::vector<Expr> &args, int idx,
+                bool follow_global_wrappers) {
     internal_assert(idx >= 0 &&
                     idx < func.outputs())
         << "Value index out of range in call to halide function\n";
     internal_assert(func.has_pure_definition() || func.has_extern_definition())
         << "Call to undefined halide function\n";
+    FunctionPtr fp = func.get_contents();
+    fp.follow_global_wrappers = follow_global_wrappers;
     return make(func.output_types()[(size_t)idx], func.name(), args, Halide,
-                func.get_contents(), idx, Buffer<>(), Parameter());
+                fp, idx, Buffer<>(), Parameter());
 }
 
 namespace {
 
-const char *const intrinsic_op_names[] = {
+constexpr const char *intrinsic_op_names[] = {
+    // keep-sorted start
     "abs",
     "absd",
     "add_image_checks_marker",
@@ -623,13 +862,28 @@ const char *const intrinsic_op_names[] = {
     "concat_bits",
     "count_leading_zeros",
     "count_trailing_zeros",
+    "cuda_await_copies",
+    "cuda_bypass_registers",
     "debug_to_file",
+    "declare_allocation",
+    "declare_box_required_at_production",
+    "declare_box_required_at_realization",
+    "declare_box_required_at_root",
+    "declare_box_required_inwards",
     "declare_box_touched",
+    "declare_stage",
     "div_round_to_zero",
     "dynamic_shuffle",
     "extract_bits",
     "extract_mask_element",
+    "fixed_to_float",
+    "get_runtime_streaming_vscale",
+    "get_runtime_vscale",
     "get_user_context",
+    "gpu_shuffle_down",
+    "gpu_shuffle_idx",
+    "gpu_shuffle_up",
+    "gpu_shuffle_xor",
     "gpu_thread_barrier",
     "halving_add",
     "halving_sub",
@@ -650,6 +904,7 @@ const char *const intrinsic_op_names[] = {
     "mod_round_to_zero",
     "mul_shift_right",
     "mux",
+    "offset_pointer",
     "popcount",
     "prefetch",
     "profiling_enable_instance_marker",
@@ -660,13 +915,14 @@ const char *const intrinsic_op_names[] = {
     "require_mask",
     "return_second",
     "round",
+    "round_half_away",
     "rounding_halving_add",
     "rounding_mul_shift_right",
     "rounding_shift_left",
     "rounding_shift_right",
     "saturating_add",
-    "saturating_sub",
     "saturating_cast",
+    "saturating_sub",
     "scatter_gather",
     "select_mask",
     "shift_left",
@@ -676,6 +932,8 @@ const char *const intrinsic_op_names[] = {
     "skip_stages_marker",
     "sliding_window_marker",
     "sorted_avg",
+    "specialization_branch_marker",
+    "stream_store_fence",
     "strict_add",
     "strict_cast",
     "strict_div",
@@ -688,11 +946,14 @@ const char *const intrinsic_op_names[] = {
     "strict_mul",
     "strict_sub",
     "stringify",
+    "struct_field_read",
+    "struct_pack",
     "target_arch_is",
     "target_bits",
     "target_has_feature",
     "target_natural_vector_size",
     "target_os_is",
+    "trace_bounds_required_marker",
     "undef",
     "unreachable",
     "unsafe_promise_clamped",
@@ -704,10 +965,16 @@ const char *const intrinsic_op_names[] = {
     "widening_shift_left",
     "widening_shift_right",
     "widening_sub",
-    "get_runtime_vscale",
+    "wmma_fragment_to_matrix_d",
+    "wmma_lane_owns",
+    "wmma_matrix_to_fragment_a",
+    "wmma_matrix_to_fragment_b",
+    "wmma_matrix_to_fragment_c",
+    "wmma_mma",
+    // keep-sorted end
 };
 
-static_assert(sizeof(intrinsic_op_names) / sizeof(intrinsic_op_names[0]) == Call::IntrinsicOpCount,
+static_assert(std::size(intrinsic_op_names) == Call::IntrinsicOpCount,
               "intrinsic_op_names needs attention");
 
 }  // namespace
@@ -750,6 +1017,12 @@ Expr Call::make(Type type, const std::string &name, const std::vector<Expr> &arg
     Call *node = new Call;
     node->type = type;
     node->name = name;
+    uint32_t h = combine_hash((uint32_t)std::hash<std::string>{}(name),
+                              (uint32_t)call_type, (uint32_t)value_index);
+    for (const auto &arg : args) {
+        h = combine_hash(h, arg.hash());
+    }
+    node->set_hash(h);
     node->args = args;
     node->call_type = call_type;
     node->func = std::move(func);
@@ -759,11 +1032,19 @@ Expr Call::make(Type type, const std::string &name, const std::vector<Expr> &arg
     return node;
 }
 
+Expr Call::with(const std::vector<Expr> &args) const {
+    if (all_same_as(args, this->args)) {
+        return this;
+    }
+    return make(type, name, args, call_type, func, value_index, image, param);
+}
+
 Expr Variable::make(Type type, const std::string &name, Buffer<> image, Parameter param, ReductionDomain reduction_domain) {
     internal_assert(!name.empty());
     Variable *node = new Variable;
     node->type = type;
     node->name = name;
+    node->set_hash((uint32_t)std::hash<std::string>{}(name));
     node->image = std::move(image);
     node->param = std::move(param);
     node->reduction_domain = std::move(reduction_domain);
@@ -773,7 +1054,7 @@ Expr Variable::make(Type type, const std::string &name, Buffer<> image, Paramete
 Expr Shuffle::make(const std::vector<Expr> &vectors,
                    const std::vector<int> &indices) {
     internal_assert(!vectors.empty()) << "Shuffle of zero vectors.\n";
-    internal_assert(!indices.empty()) << "Shufle with zero indices.\n";
+    internal_assert(!indices.empty()) << "Shuffle with zero indices.\n";
     Type element_ty = vectors.front().type().element_of();
     int input_lanes = 0;
     for (const Expr &i : vectors) {
@@ -786,6 +1067,14 @@ Expr Shuffle::make(const std::vector<Expr> &vectors,
 
     Shuffle *node = new Shuffle;
     node->type = element_ty.with_lanes((int)indices.size());
+    uint32_t h = 0;
+    for (int i : indices) {
+        h = combine_hash(h, (uint32_t)i);
+    }
+    for (const auto &v : vectors) {
+        h = combine_hash(h, v.hash());
+    }
+    node->set_hash(h);
     node->vectors = vectors;
     node->indices = indices;
     return node;
@@ -815,6 +1104,21 @@ Expr Shuffle::make_interleave(const std::vector<Expr> &vectors) {
     return make(vectors, indices);
 }
 
+Expr Shuffle::make_transpose(Expr e, int cols) {
+    internal_assert(e.type().lanes() % cols == 0)
+        << "Transpose cols must divide the number of lanes.\n";
+    int rows = e.type().lanes() / cols;
+
+    std::vector<int> indices(e.type().lanes());
+    for (int j = 0; j < cols; j++) {
+        for (int i = 0; i < rows; i++) {
+            indices[j * rows + i] = i * cols + j;
+        }
+    }
+
+    return make({std::move(e)}, indices);
+}
+
 Expr Shuffle::make_concat(const std::vector<Expr> &vectors) {
     internal_assert(!vectors.empty()) << "Concat of zero vectors.\n";
 
@@ -834,12 +1138,27 @@ Expr Shuffle::make_concat(const std::vector<Expr> &vectors) {
 }
 
 Expr Shuffle::make_broadcast(Expr vector, int factor) {
-    std::vector<int> indices(factor * vector.type().lanes());
-    for (int ix = 0; ix < factor; ix++) {
-        std::iota(indices.begin() + ix * vector.type().lanes(),
-                  indices.begin() + (ix + 1) * vector.type().lanes(), 0);
+    internal_assert(factor > 0) << "Repeat factor must be positive.\n";
+    if (factor == 1) {
+        return vector;
     }
+    const int lanes = vector.type().lanes();
+    std::vector<int> indices(factor * lanes);
+    for (size_t i = 0; i < indices.size(); i++) {
+        indices[i] = (int)i % lanes;
+    }
+    return make({std::move(vector)}, indices);
+}
 
+Expr Shuffle::make_repeat_each_lane(Expr vector, int factor) {
+    internal_assert(factor > 0) << "Repeat factor must be positive.\n";
+    if (factor == 1) {
+        return vector;
+    }
+    std::vector<int> indices(factor * vector.type().lanes());
+    for (size_t i = 0; i < indices.size(); i++) {
+        indices[i] = (int)i / factor;
+    }
     return make({std::move(vector)}, indices);
 }
 
@@ -861,38 +1180,39 @@ Expr Shuffle::make_extract_element(Expr vector, int i) {
     return make_slice(std::move(vector), i, 1, 1);
 }
 
-bool Shuffle::is_broadcast() const {
-    int lanes = indices.size();
-    int factor = broadcast_factor();
-    if (factor == 0 || factor >= lanes) {
-        return false;
+std::optional<int> Shuffle::is_broadcast() const {
+    if (vectors.size() != 1) {
+        return std::nullopt;
     }
-    int broadcasted_lanes = lanes / factor;
-
-    if (broadcasted_lanes < 2 || broadcasted_lanes >= lanes || lanes % broadcasted_lanes != 0) {
-        return false;
+    const int src_lanes = vectors[0].type().lanes();
+    const int lanes = (int)indices.size();
+    if (src_lanes < 2 || lanes % src_lanes != 0 || lanes / src_lanes < 2) {
+        return std::nullopt;
     }
     for (int i = 0; i < lanes; i++) {
-        if (indices[i % broadcasted_lanes] != indices[i]) {
-            return false;
+        if (indices[i] != i % src_lanes) {
+            return std::nullopt;
         }
     }
-    return true;
+    return lanes / src_lanes;
 }
 
-int Shuffle::broadcast_factor() const {
-    int lanes = indices.size();
-    int broadcasted_lanes = 0;
-    for (; broadcasted_lanes < lanes; broadcasted_lanes++) {
-        if (indices[broadcasted_lanes] != broadcasted_lanes) {
-            break;
+std::optional<int> Shuffle::is_repeat_each_lane() const {
+    if (vectors.size() != 1) {
+        return std::nullopt;
+    }
+    const int src_lanes = vectors[0].type().lanes();
+    const int lanes = (int)indices.size();
+    if (src_lanes < 2 || lanes % src_lanes != 0 || lanes / src_lanes < 2) {
+        return std::nullopt;
+    }
+    const int factor = lanes / src_lanes;
+    for (int i = 0; i < lanes; i++) {
+        if (indices[i] != i / factor) {
+            return std::nullopt;
         }
     }
-    if (broadcasted_lanes > 0) {
-        return lanes / broadcasted_lanes;
-    } else {
-        return 0;
-    }
+    return factor;
 }
 
 bool Shuffle::is_interleave() const {
@@ -955,6 +1275,24 @@ Stmt Atomic::make(const std::string &producer_name,
     return node;
 }
 
+Stmt StreamingStore::make(const std::string &producer_name,
+                          Stmt body) {
+    internal_assert(body.defined()) << "StreamingStore must have a body statement.\n";
+    StreamingStore *node = new StreamingStore;
+    node->producer_name = producer_name;
+    node->body = std::move(body);
+    return node;
+}
+
+Stmt StreamingLoads::make(std::optional<std::vector<std::string>> names,
+                          Stmt body) {
+    internal_assert(body.defined()) << "StreamingLoads must have a body statement.\n";
+    StreamingLoads *node = new StreamingLoads;
+    node->names = std::move(names);
+    node->body = std::move(body);
+    return node;
+}
+
 Stmt HoistedStorage::make(const std::string &name,
                           Stmt body) {
     internal_assert(body.defined()) << "HoistedStorage must have a body statement.\n";
@@ -962,6 +1300,20 @@ Stmt HoistedStorage::make(const std::string &name,
     node->name = name;
     node->body = std::move(body);
     return node;
+}
+
+Stmt Atomic::with(const Stmt &body) const {
+    if (body.same_as(this->body)) {
+        return this;
+    }
+    return make(producer_name, mutex_name, body);
+}
+
+Stmt HoistedStorage::with(const Stmt &body) const {
+    if (body.same_as(this->body)) {
+        return this;
+    }
+    return make(name, body);
 }
 
 Expr VectorReduce::make(VectorReduce::Operator op,
@@ -981,6 +1333,7 @@ Expr VectorReduce::make(VectorReduce::Operator op,
         << lanes << " " << vec.type().lanes() << "\n";
     VectorReduce *node = new VectorReduce;
     node->type = vec.type().with_lanes(lanes);
+    node->set_hash(combine_hash((uint32_t)op, vec.hash()));
     node->op = op;
     node->value = std::move(vec);
     return node;
@@ -1012,7 +1365,30 @@ bool Shuffle::is_concat() const {
     return indices.size() == input_lanes && is_ramp(indices);
 }
 
-bool Shuffle::is_slice() const {
+std::optional<int> Shuffle::is_transpose() const {
+    if (vectors.size() > 1 ||
+        (int)indices.size() != vectors[0].type().lanes() ||
+        indices.size() < 2 ||
+        indices[0] != 0 ||
+        indices[1] <= 0) {
+        return std::nullopt;
+    }
+    int cols = indices[1];
+    int rows = vectors[0].type().lanes() / cols;
+    if ((int)indices.size() != rows * cols) {
+        return std::nullopt;
+    }
+    for (int row = 0; row < rows; row++) {
+        for (int col = 0; col < cols; col++) {
+            if (indices[col * rows + row] != row * cols + col) {
+                return std::nullopt;
+            }
+        }
+    }
+    return cols;
+}
+
+std::optional<Shuffle::Slice> Shuffle::is_slice() const {
     size_t input_lanes = 0;
     for (const Expr &i : vectors) {
         input_lanes += i.type().lanes();
@@ -1020,7 +1396,11 @@ bool Shuffle::is_slice() const {
 
     // A slice is a ramp where the output does not contain all of the
     // lanes of the input.
-    return indices.size() < input_lanes && is_ramp(indices, slice_stride());
+    const int stride = indices.size() >= 2 ? indices[1] - indices[0] : 1;
+    if (indices.size() < input_lanes && is_ramp(indices, stride)) {
+        return Slice{indices[0], stride};
+    }
+    return std::nullopt;
 }
 
 bool Shuffle::is_extract_element() const {
@@ -1028,390 +1408,17 @@ bool Shuffle::is_extract_element() const {
 }
 
 template<>
-void ExprNode<IntImm>::accept(IRVisitor *v) const {
-    v->visit((const IntImm *)this);
-}
-template<>
-void ExprNode<UIntImm>::accept(IRVisitor *v) const {
-    v->visit((const UIntImm *)this);
-}
-template<>
-void ExprNode<FloatImm>::accept(IRVisitor *v) const {
-    v->visit((const FloatImm *)this);
-}
-template<>
-void ExprNode<StringImm>::accept(IRVisitor *v) const {
-    v->visit((const StringImm *)this);
-}
-template<>
-void ExprNode<Cast>::accept(IRVisitor *v) const {
-    v->visit((const Cast *)this);
-}
-template<>
-void ExprNode<Reinterpret>::accept(IRVisitor *v) const {
-    v->visit((const Reinterpret *)this);
-}
-template<>
-void ExprNode<Variable>::accept(IRVisitor *v) const {
-    v->visit((const Variable *)this);
-}
-template<>
-void ExprNode<Add>::accept(IRVisitor *v) const {
-    v->visit((const Add *)this);
-}
-template<>
-void ExprNode<Sub>::accept(IRVisitor *v) const {
-    v->visit((const Sub *)this);
-}
-template<>
-void ExprNode<Mul>::accept(IRVisitor *v) const {
-    v->visit((const Mul *)this);
-}
-template<>
-void ExprNode<Div>::accept(IRVisitor *v) const {
-    v->visit((const Div *)this);
-}
-template<>
-void ExprNode<Mod>::accept(IRVisitor *v) const {
-    v->visit((const Mod *)this);
-}
-template<>
-void ExprNode<Min>::accept(IRVisitor *v) const {
-    v->visit((const Min *)this);
-}
-template<>
-void ExprNode<Max>::accept(IRVisitor *v) const {
-    v->visit((const Max *)this);
-}
-template<>
-void ExprNode<EQ>::accept(IRVisitor *v) const {
-    v->visit((const EQ *)this);
-}
-template<>
-void ExprNode<NE>::accept(IRVisitor *v) const {
-    v->visit((const NE *)this);
-}
-template<>
-void ExprNode<LT>::accept(IRVisitor *v) const {
-    v->visit((const LT *)this);
-}
-template<>
-void ExprNode<LE>::accept(IRVisitor *v) const {
-    v->visit((const LE *)this);
-}
-template<>
-void ExprNode<GT>::accept(IRVisitor *v) const {
-    v->visit((const GT *)this);
-}
-template<>
-void ExprNode<GE>::accept(IRVisitor *v) const {
-    v->visit((const GE *)this);
-}
-template<>
-void ExprNode<And>::accept(IRVisitor *v) const {
-    v->visit((const And *)this);
-}
-template<>
-void ExprNode<Or>::accept(IRVisitor *v) const {
-    v->visit((const Or *)this);
-}
-template<>
-void ExprNode<Not>::accept(IRVisitor *v) const {
-    v->visit((const Not *)this);
-}
-template<>
-void ExprNode<Select>::accept(IRVisitor *v) const {
-    v->visit((const Select *)this);
-}
-template<>
-void ExprNode<Load>::accept(IRVisitor *v) const {
-    v->visit((const Load *)this);
-}
-template<>
-void ExprNode<Ramp>::accept(IRVisitor *v) const {
-    v->visit((const Ramp *)this);
-}
-template<>
-void ExprNode<Broadcast>::accept(IRVisitor *v) const {
-    v->visit((const Broadcast *)this);
-}
-template<>
-void ExprNode<Call>::accept(IRVisitor *v) const {
-    v->visit((const Call *)this);
-}
-template<>
-void ExprNode<Shuffle>::accept(IRVisitor *v) const {
-    v->visit((const Shuffle *)this);
-}
-template<>
-void ExprNode<VectorReduce>::accept(IRVisitor *v) const {
-    v->visit((const VectorReduce *)this);
-}
-template<>
-void ExprNode<Let>::accept(IRVisitor *v) const {
-    v->visit((const Let *)this);
-}
-template<>
-void StmtNode<LetStmt>::accept(IRVisitor *v) const {
-    v->visit((const LetStmt *)this);
-}
-template<>
-void StmtNode<AssertStmt>::accept(IRVisitor *v) const {
-    v->visit((const AssertStmt *)this);
-}
-template<>
-void StmtNode<ProducerConsumer>::accept(IRVisitor *v) const {
-    v->visit((const ProducerConsumer *)this);
-}
-template<>
-void StmtNode<For>::accept(IRVisitor *v) const {
-    v->visit((const For *)this);
-}
-template<>
-void StmtNode<Store>::accept(IRVisitor *v) const {
-    v->visit((const Store *)this);
-}
-template<>
-void StmtNode<Provide>::accept(IRVisitor *v) const {
-    v->visit((const Provide *)this);
-}
-template<>
-void StmtNode<Allocate>::accept(IRVisitor *v) const {
-    v->visit((const Allocate *)this);
-}
-template<>
-void StmtNode<Free>::accept(IRVisitor *v) const {
-    v->visit((const Free *)this);
-}
-template<>
-void StmtNode<Realize>::accept(IRVisitor *v) const {
-    v->visit((const Realize *)this);
-}
-template<>
-void StmtNode<Block>::accept(IRVisitor *v) const {
-    v->visit((const Block *)this);
-}
-template<>
-void StmtNode<IfThenElse>::accept(IRVisitor *v) const {
-    v->visit((const IfThenElse *)this);
-}
-template<>
-void StmtNode<Evaluate>::accept(IRVisitor *v) const {
-    v->visit((const Evaluate *)this);
-}
-template<>
-void StmtNode<Prefetch>::accept(IRVisitor *v) const {
-    v->visit((const Prefetch *)this);
-}
-template<>
-void StmtNode<Acquire>::accept(IRVisitor *v) const {
-    v->visit((const Acquire *)this);
-}
-template<>
-void StmtNode<Fork>::accept(IRVisitor *v) const {
-    v->visit((const Fork *)this);
-}
-template<>
-void StmtNode<Atomic>::accept(IRVisitor *v) const {
-    v->visit((const Atomic *)this);
-}
-template<>
-void StmtNode<HoistedStorage>::accept(IRVisitor *v) const {
-    v->visit((const HoistedStorage *)this);
-}
-
-template<>
-Expr ExprNode<IntImm>::mutate_expr(IRMutator *v) const {
-    return v->visit((const IntImm *)this);
-}
-template<>
-Expr ExprNode<UIntImm>::mutate_expr(IRMutator *v) const {
-    return v->visit((const UIntImm *)this);
-}
-template<>
-Expr ExprNode<FloatImm>::mutate_expr(IRMutator *v) const {
-    return v->visit((const FloatImm *)this);
-}
-template<>
-Expr ExprNode<StringImm>::mutate_expr(IRMutator *v) const {
-    return v->visit((const StringImm *)this);
-}
-template<>
-Expr ExprNode<Cast>::mutate_expr(IRMutator *v) const {
-    return v->visit((const Cast *)this);
-}
-template<>
-Expr ExprNode<Reinterpret>::mutate_expr(IRMutator *v) const {
-    return v->visit((const Reinterpret *)this);
-}
-template<>
-Expr ExprNode<Variable>::mutate_expr(IRMutator *v) const {
-    return v->visit((const Variable *)this);
-}
-template<>
-Expr ExprNode<Add>::mutate_expr(IRMutator *v) const {
-    return v->visit((const Add *)this);
-}
-template<>
-Expr ExprNode<Sub>::mutate_expr(IRMutator *v) const {
-    return v->visit((const Sub *)this);
-}
-template<>
-Expr ExprNode<Mul>::mutate_expr(IRMutator *v) const {
-    return v->visit((const Mul *)this);
-}
-template<>
-Expr ExprNode<Div>::mutate_expr(IRMutator *v) const {
-    return v->visit((const Div *)this);
-}
-template<>
-Expr ExprNode<Mod>::mutate_expr(IRMutator *v) const {
-    return v->visit((const Mod *)this);
-}
-template<>
-Expr ExprNode<Min>::mutate_expr(IRMutator *v) const {
-    return v->visit((const Min *)this);
-}
-template<>
-Expr ExprNode<Max>::mutate_expr(IRMutator *v) const {
-    return v->visit((const Max *)this);
-}
-template<>
-Expr ExprNode<EQ>::mutate_expr(IRMutator *v) const {
-    return v->visit((const EQ *)this);
-}
-template<>
-Expr ExprNode<NE>::mutate_expr(IRMutator *v) const {
-    return v->visit((const NE *)this);
-}
-template<>
-Expr ExprNode<LT>::mutate_expr(IRMutator *v) const {
-    return v->visit((const LT *)this);
-}
-template<>
-Expr ExprNode<LE>::mutate_expr(IRMutator *v) const {
-    return v->visit((const LE *)this);
-}
-template<>
-Expr ExprNode<GT>::mutate_expr(IRMutator *v) const {
-    return v->visit((const GT *)this);
-}
-template<>
-Expr ExprNode<GE>::mutate_expr(IRMutator *v) const {
-    return v->visit((const GE *)this);
-}
-template<>
-Expr ExprNode<And>::mutate_expr(IRMutator *v) const {
-    return v->visit((const And *)this);
-}
-template<>
-Expr ExprNode<Or>::mutate_expr(IRMutator *v) const {
-    return v->visit((const Or *)this);
-}
-template<>
-Expr ExprNode<Not>::mutate_expr(IRMutator *v) const {
-    return v->visit((const Not *)this);
-}
-template<>
-Expr ExprNode<Select>::mutate_expr(IRMutator *v) const {
-    return v->visit((const Select *)this);
-}
-template<>
-Expr ExprNode<Load>::mutate_expr(IRMutator *v) const {
-    return v->visit((const Load *)this);
-}
-template<>
-Expr ExprNode<Ramp>::mutate_expr(IRMutator *v) const {
-    return v->visit((const Ramp *)this);
-}
-template<>
-Expr ExprNode<Broadcast>::mutate_expr(IRMutator *v) const {
-    return v->visit((const Broadcast *)this);
-}
-template<>
-Expr ExprNode<Call>::mutate_expr(IRMutator *v) const {
-    return v->visit((const Call *)this);
-}
-template<>
-Expr ExprNode<Shuffle>::mutate_expr(IRMutator *v) const {
-    return v->visit((const Shuffle *)this);
-}
-template<>
-Expr ExprNode<VectorReduce>::mutate_expr(IRMutator *v) const {
-    return v->visit((const VectorReduce *)this);
-}
-template<>
-Expr ExprNode<Let>::mutate_expr(IRMutator *v) const {
-    return v->visit((const Let *)this);
-}
-
-template<>
-Stmt StmtNode<LetStmt>::mutate_stmt(IRMutator *v) const {
-    return v->visit((const LetStmt *)this);
-}
-template<>
-Stmt StmtNode<AssertStmt>::mutate_stmt(IRMutator *v) const {
-    return v->visit((const AssertStmt *)this);
-}
-template<>
-Stmt StmtNode<ProducerConsumer>::mutate_stmt(IRMutator *v) const {
-    return v->visit((const ProducerConsumer *)this);
-}
-template<>
-Stmt StmtNode<For>::mutate_stmt(IRMutator *v) const {
-    return v->visit((const For *)this);
-}
-template<>
-Stmt StmtNode<Store>::mutate_stmt(IRMutator *v) const {
-    return v->visit((const Store *)this);
-}
-template<>
-Stmt StmtNode<Provide>::mutate_stmt(IRMutator *v) const {
-    return v->visit((const Provide *)this);
-}
-template<>
-Stmt StmtNode<Allocate>::mutate_stmt(IRMutator *v) const {
-    return v->visit((const Allocate *)this);
-}
-template<>
-Stmt StmtNode<Free>::mutate_stmt(IRMutator *v) const {
-    return v->visit((const Free *)this);
-}
-template<>
-Stmt StmtNode<Realize>::mutate_stmt(IRMutator *v) const {
-    return v->visit((const Realize *)this);
-}
-template<>
-Stmt StmtNode<Block>::mutate_stmt(IRMutator *v) const {
-    return v->visit((const Block *)this);
-}
-template<>
-Stmt StmtNode<IfThenElse>::mutate_stmt(IRMutator *v) const {
-    return v->visit((const IfThenElse *)this);
-}
-template<>
-Stmt StmtNode<Evaluate>::mutate_stmt(IRMutator *v) const {
-    return v->visit((const Evaluate *)this);
-}
-template<>
-Stmt StmtNode<Prefetch>::mutate_stmt(IRMutator *v) const {
-    return v->visit((const Prefetch *)this);
-}
-template<>
-Stmt StmtNode<Acquire>::mutate_stmt(IRMutator *v) const {
-    return v->visit((const Acquire *)this);
-}
-template<>
-Stmt StmtNode<Fork>::mutate_stmt(IRMutator *v) const {
-    return v->visit((const Fork *)this);
-}
-template<>
-Stmt StmtNode<Atomic>::mutate_stmt(IRMutator *v) const {
-    return v->visit((const Atomic *)this);
-}
-template<>
-Stmt StmtNode<HoistedStorage>::mutate_stmt(IRMutator *v) const {
-    return v->visit((const HoistedStorage *)this);
+void destroy<IRNode>(const IRNode *t) {
+    switch (t->node_type) {
+#define HALIDE_DELETE_NODE(T) \
+    case IRNodeType::T:       \
+        delete (const T *)t;  \
+        break;
+        HALIDE_FOR_EACH_IR_NODE(HALIDE_DELETE_NODE)
+#undef HALIDE_DELETE_NODE
+    default:
+        unknown_node_type_error(t->node_type);
+    }
 }
 
 Call::ConstString Call::buffer_get_dimensions = "_halide_buffer_get_dimensions";

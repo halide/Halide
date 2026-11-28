@@ -33,7 +33,7 @@ Expr Simplify::visit(const Mul *op, ExprInfo *info) {
         std::swap(a_info, b_info);
     }
 
-    auto rewrite = IRMatcher::rewriter(IRMatcher::mul(a, b), op->type);
+    auto rewrite = IRMatcher::rewriter(IRMatcher::mul(a, b), op->type, this);
 
     if (rewrite(IRMatcher::Overflow() * x, a) ||
         rewrite(x * IRMatcher::Overflow(), b)) {
@@ -41,10 +41,18 @@ Expr Simplify::visit(const Mul *op, ExprInfo *info) {
         return rewrite.result;
     }
 
-    if (rewrite(0 * x, 0) ||
-        rewrite(1 * x, x) ||
-        rewrite(x * 0, 0) ||
-        rewrite(x * 1, x)) {
+    if (rewrite(0 * x, a) ||
+        rewrite(1 * x, b) ||
+        rewrite(x * 0, b) ||
+        rewrite(x * 1, a)) {
+        if (info) {
+            if (rewrite.result.same_as(a)) {
+                info->intersect(a_info);
+            } else {
+                internal_assert(rewrite.result.same_as(b));
+                info->intersect(b_info);
+            }
+        }
         return rewrite.result;
     }
 
@@ -56,6 +64,7 @@ Expr Simplify::visit(const Mul *op, ExprInfo *info) {
           rewrite((x * c0 + c1) * (x * c2 + c3), x * (x * fold(c0 * c2) + fold(c0 * c3 + c1 * c2)) + fold(c1 * c3)))) ||
         rewrite((x + c0) * c1, x * c1 + fold(c0 * c1), !overflows(c0 * c1)) ||
         rewrite((c0 - x) * c1, x * fold(-c1) + fold(c0 * c1), !overflows(c0 * c1)) ||
+        rewrite(x * c0, 0 - x, c0 + 1 == 0) ||
         rewrite((0 - x) * y, 0 - x * y) ||
         rewrite(x * (0 - y), 0 - x * y) ||
         rewrite((x - y) * c0, (y - x) * fold(-c0), c0 < 0 && -c0 > 0) ||
@@ -81,6 +90,7 @@ Expr Simplify::visit(const Mul *op, ExprInfo *info) {
         rewrite(slice(x, c0, c1, c2) * slice(y, c0, c1, c2), slice(x * y, c0, c1, c2), c2 > 1 && lanes_of(x) == lanes_of(y)) ||
         rewrite(slice(x, c0, c1, c2) * (slice(y, c0, c1, c2) * z), slice(x * y, c0, c1, c2) * z, c2 > 1 && lanes_of(x) == lanes_of(y)) ||
         rewrite(slice(x, c0, c1, c2) * (z * slice(y, c0, c1, c2)), slice(x * y, c0, c1, c2) * z, c2 > 1 && lanes_of(x) == lanes_of(y)) ||
+        rewrite(transpose(x, c0) * transpose(y, c0), transpose(x * y, c0)) ||
 
         false) {
         return mutate(rewrite.result, info);

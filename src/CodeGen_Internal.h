@@ -91,6 +91,10 @@ Expr lower_concat_bits(const Call *c);
  * standard library being present. */
 Expr lower_round_to_nearest_ties_to_even(const Expr &);
 
+/** A vectorizable implementation of Halide::round_half_away that doesn't
+ * depend on any standard library being present. */
+Expr lower_round_half_away_from_zero(const Expr &);
+
 /** Given an llvm::Module, set llvm:TargetOptions information */
 void get_target_options(const llvm::Module &module, llvm::TargetOptions &options);
 
@@ -102,6 +106,10 @@ std::unique_ptr<llvm::TargetMachine> make_target_machine(const llvm::Module &mod
 
 /** Set the appropriate llvm Function attributes given the Halide Target. */
 void set_function_attributes_from_halide_target_options(llvm::Function &);
+
+/** Sign non-callee function references with ConstantPtrAuth and attach
+ * "ptrauth" operand bundles to indirect calls when targeting Apple arm64e. */
+void apply_arm64e_pointer_authentication(llvm::Module &module, const Target &target);
 
 /** Save a copy of the llvm IR currently represented by the module as
  * data in the __LLVM,__bitcode section. Emulates clang's

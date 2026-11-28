@@ -176,7 +176,7 @@ void CodeGen_WebGPU_Dev::init_module() {
         // (since the WGSL spec says that "Implementations may assume that NaNs
         // and infinities are not present at runtime"), we'll provide these to
         // prevent outright compilation failure, and also as a convenience
-        // if generating code for an implementaton that is known to preserve them.
+        // if generating code for an implementation that is known to preserve them.
         << "fn is_nan_f32(x : f32) -> bool {return x != x;}\n"
         << "fn is_inf_f32(x : f32) -> bool {return !is_nan_f32(x) && is_nan_f32(x - x);}\n"
         << "fn is_finite_f32(x : f32) -> bool {return !is_nan_f32(x) && !is_inf_f32(x);}\n";
@@ -410,7 +410,7 @@ void CodeGen_WebGPU_Dev::CodeGen_WGSL::add_kernel(
 }
 
 void CodeGen_WebGPU_Dev::CodeGen_WGSL::visit(const Allocate *op) {
-    if (op->memory_type == MemoryType::GPUShared) {
+    if (is_gpu_shared(op->memory_type)) {
         internal_assert(!workgroup_allocations.count(op->name));
         workgroup_allocations.insert({op->name, op});
         op->body.accept(this);
@@ -427,6 +427,12 @@ void CodeGen_WebGPU_Dev::CodeGen_WGSL::visit(const Allocate *op) {
             << "Allocation " << op->name << " has a dynamic size. "
             << "Only fixed-size allocations are supported on the gpu. "
             << "Try storing into shared memory instead.";
+
+        // A struct is stored as a raw byte array (print_storage_type emits a byte
+        // element type), so size is an element count and must be scaled to bytes.
+        if (op->type.is_struct()) {
+            size *= op->type.bytes();
+        }
 
         stream << get_indent() << "var " << print_name(op->name)
                << " : array<" << print_type(op->type) << ", " << size << ">;\n";

@@ -35,12 +35,13 @@ Func ImageParam::create_func() const {
     }
     Func f(param.type(), param.dimensions(), name() + "_im");
     f(args) = Internal::Call::make(param, args_expr);
+    f.function().set_profiler_display_name(name() + " (input)");
     return f;
 }
 
 void ImageParam::set(const Buffer<> &b) {
     if (b.defined()) {
-        user_assert(b.type() == type())
+        user_assert(type().matches_buffer_abi_type(b.type()))
             << "Can't bind ImageParam " << name()
             << " of type " << type()
             << " to Buffer " << b.name()

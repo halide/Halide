@@ -45,7 +45,7 @@ public:
     VulkanMemoryAllocator(const VulkanMemoryAllocator &) = delete;
     VulkanMemoryAllocator &operator=(const VulkanMemoryAllocator &) = delete;
 
-    // disable non-factory constrction
+    // disable non-factory construction
     VulkanMemoryAllocator() = delete;
     ~VulkanMemoryAllocator() = delete;
 
@@ -64,7 +64,6 @@ public:
     int reclaim(void *user_context, MemoryRegion *region);    //< free the region and consolidate
     int retain(void *user_context, MemoryRegion *region);     //< retain the region and increase its use count
     bool collect(void *user_context);                         //< returns true if any blocks were removed
-    int release(void *user_context);
     int destroy(void *user_context);
 
     void *map(void *user_context, MemoryRegion *region);
@@ -173,7 +172,7 @@ VulkanMemoryAllocator *VulkanMemoryAllocator::create(void *user_context,
 
 int VulkanMemoryAllocator::destroy(void *user_context, VulkanMemoryAllocator *instance) {
     if (instance == nullptr) {
-        error(user_context) << "VulkanBlockAllocator: Unable to destroy instance! Invalide instance pointer!\n";
+        error(user_context) << "VulkanBlockAllocator: Unable to destroy instance! Invalid instance pointer!\n";
         return halide_error_code_internal_error;
     }
     BlockAllocator::MemoryAllocators allocators = instance->block_allocator->current_allocators();
@@ -504,23 +503,6 @@ bool VulkanMemoryAllocator::collect(void *user_context) {
     return block_allocator->collect(this);
 }
 
-int VulkanMemoryAllocator::release(void *user_context) {
-#if defined(HL_VK_DEBUG_MEM)
-    debug(nullptr) << "VulkanMemoryAllocator: Releasing block allocator ("
-                   << "user_context=" << user_context << ") ... \n";
-#endif
-    if ((device == nullptr) || (physical_device == nullptr)) {
-        error(user_context) << "VulkanMemoryAllocator: Unable to release allocator! Invalid device handle!\n";
-        return halide_error_code_generic_error;
-    }
-    if (block_allocator == nullptr) {
-        error(user_context) << "VulkanMemoryAllocator: Unable to release allocator! Invalid block allocator!\n";
-        return halide_error_code_generic_error;
-    }
-
-    return block_allocator->release(this);
-}
-
 int VulkanMemoryAllocator::destroy(void *user_context) {
 #if defined(HL_VK_DEBUG_MEM)
     debug(nullptr) << "VulkanMemoryAllocator: Destroying allocator ("
@@ -612,10 +594,24 @@ int VulkanMemoryAllocator::conform_block_request(void *instance_ptr, MemoryReque
                    << "uniform_buffer_offset_alignment=" << (uint32_t)instance->physical_device_limits.minUniformBufferOffsetAlignment << ", "
                    << "storage_buffer_offset_alignment=" << (uint32_t)instance->physical_device_limits.minStorageBufferOffsetAlignment << ", "
                    << "dedicated=" << (request->dedicated ? "true" : "false") << ")\n";
+
+    const MemoryRequest original_request = *request;
 #endif
 
-    request->size = memory_requirements.size;
     request->properties.alignment = memory_requirements.alignment;
+    conform_memory_request(request, memory_requirements.size, memory_requirements.alignment, instance->config.nearest_multiple);
+
+#if defined(HL_VK_DEBUG_MEM)
+    if ((request->size != original_request.size) || (request->alignment != original_request.alignment) || (request->offset != original_request.offset)) {
+        debug(nullptr) << "VulkanMemoryAllocator: Adjusting request to match requirements (\n"
+                       << "  size = " << (uint64_t)original_request.size << " => " << (uint64_t)request->size << ",\n"
+                       << "  alignment = " << (uint64_t)original_request.alignment << " => " << (uint64_t)request->alignment << ",\n"
+                       << "  offset = " << (uint64_t)original_request.offset << " => " << (uint64_t)request->offset << ",\n"
+                       << "  required.size = " << (uint64_t)memory_requirements.size << ",\n"
+                       << "  required.alignment = " << (uint64_t)memory_requirements.alignment << "\n)\n";
+    }
+#endif
+
     return halide_error_code_success;
 }
 
@@ -627,12 +623,12 @@ int VulkanMemoryAllocator::allocate_block(void *instance_ptr, MemoryBlock *block
 
     void *user_context = instance->owner_context;
     if ((instance->device == nullptr) || (instance->physical_device == nullptr)) {
-        error(user_context) << "VulkanBlockAllocator: Unable to deallocate block! Invalid device handle!\n";
+        error(user_context) << "VulkanBlockAllocator: Unable to allocate block! Invalid device handle!\n";
         return halide_error_code_internal_error;
     }
 
     if (block == nullptr) {
-        error(user_context) << "VulkanBlockAllocator: Unable to deallocate block! Invalid pointer!\n";
+        error(user_context) << "VulkanBlockAllocator: Unable to allocate block! Invalid pointer!\n";
         return halide_error_code_internal_error;
     }
 
@@ -816,14 +812,14 @@ int VulkanMemoryAllocator::deallocate_block(void *instance_ptr, MemoryBlock *blo
     if (instance->block_count > 0) {
         instance->block_count--;
     } else {
-        error(nullptr) << "VulkanRegionAllocator: Block counter invalid ... reseting to zero!\n";
+        error(nullptr) << "VulkanRegionAllocator: Block counter invalid ... resetting to zero!\n";
         instance->block_count = 0;
     }
 
     if (int64_t(instance->block_byte_count) - int64_t(block->size) >= 0) {
         instance->block_byte_count -= block->size;
     } else {
-        error(nullptr) << "VulkanRegionAllocator: Block byte counter invalid ... reseting to zero!\n";
+        error(nullptr) << "VulkanRegionAllocator: Block byte counter invalid ... resetting to zero!\n";
         instance->block_byte_count = 0;
     }
 
@@ -863,6 +859,27 @@ uint32_t VulkanMemoryAllocator::required_flags_for_memory_properties(
                             << "caching=" << halide_memory_caching_name(properties.caching) << "\n";
         return invalid_memory_type;
     };
+
+    // The runtime never flushes or invalidates mapped ranges, so a coherent request
+    // must get coherent memory, also from the fallback that only uses the required
+    // flags. Every device has a HOST_VISIBLE | HOST_COHERENT memory type (Vulkan spec).
+    switch (properties.caching) {
+    case MemoryCaching::CachedCoherent:
+    case MemoryCaching::UncachedCoherent:
+        if (required_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) {
+            required_flags |= VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        }
+        break;
+    case MemoryCaching::Cached:
+    case MemoryCaching::Uncached:
+    case MemoryCaching::DefaultCaching:
+        break;
+    case MemoryCaching::InvalidCaching:
+    default:
+        error(user_context) << "VulkanMemoryAllocator: Unable to convert type! Invalid memory caching request!\n\t"
+                            << "caching=" << halide_memory_caching_name(properties.caching) << "\n";
+        return invalid_memory_type;
+    };
     return required_flags;
 }
 
@@ -875,7 +892,13 @@ uint32_t VulkanMemoryAllocator::preferred_flags_for_memory_properties(
         preferred_flags |= VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
         break;
     case MemoryVisibility::DeviceToHost:
-        preferred_flags |= VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        // The host reads this memory, so by default prefer it cached: device-local
+        // host-visible memory (e.g. a resizable BAR window into VRAM) is uncached for
+        // the CPU, and reads from it crawl across the bus (~20 MB/s instead of ~10 GB/s).
+        // An explicit caching request decides by itself (below).
+        if (properties.caching == MemoryCaching::DefaultCaching) {
+            preferred_flags |= VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+        }
         break;
     case MemoryVisibility::HostToDevice:
     case MemoryVisibility::DefaultVisibility:
@@ -1006,28 +1029,22 @@ int VulkanMemoryAllocator::conform(void *user_context, MemoryRequest *request) {
         }
     }
 
-    // Ensure the request ends on an aligned address
-    if (request->alignment > config.nearest_multiple) {
-        request->properties.nearest_multiple = request->alignment;
-    }
+#if defined(HL_VK_DEBUG_MEM)
+    const MemoryRequest original_request = *request;
+#endif
 
-    size_t actual_alignment = conform_alignment(request->alignment, memory_requirements.alignment);
-    size_t actual_offset = aligned_offset(request->offset, actual_alignment);
-    size_t actual_size = conform_size(actual_offset, memory_requirements.size, actual_alignment, request->properties.nearest_multiple);
+    conform_memory_request(request, memory_requirements.size, memory_requirements.alignment, config.nearest_multiple);
 
 #if defined(HL_VK_DEBUG_MEM)
-    if ((request->size != actual_size) || (request->alignment != actual_alignment) || (request->offset != actual_offset)) {
+    if ((request->size != original_request.size) || (request->alignment != original_request.alignment) || (request->offset != original_request.offset)) {
         debug(nullptr) << "VulkanMemoryAllocator: Adjusting request to match requirements (\n"
-                       << "  size = " << (uint64_t)request->size << " => " << (uint64_t)actual_size << ",\n"
-                       << "  alignment = " << (uint64_t)request->alignment << " => " << (uint64_t)actual_alignment << ",\n"
-                       << "  offset = " << (uint64_t)request->offset << " => " << (uint64_t)actual_offset << ",\n"
+                       << "  size = " << (uint64_t)original_request.size << " => " << (uint64_t)request->size << ",\n"
+                       << "  alignment = " << (uint64_t)original_request.alignment << " => " << (uint64_t)request->alignment << ",\n"
+                       << "  offset = " << (uint64_t)original_request.offset << " => " << (uint64_t)request->offset << ",\n"
                        << "  required.size = " << (uint64_t)memory_requirements.size << ",\n"
                        << "  required.alignment = " << (uint64_t)memory_requirements.alignment << "\n)\n";
     }
 #endif
-    request->size = actual_size;
-    request->alignment = actual_alignment;
-    request->offset = actual_offset;
 
     return halide_error_code_success;
 }
@@ -1249,7 +1266,7 @@ int VulkanMemoryAllocator::deallocate_region(void *instance_ptr, MemoryRegion *r
     if (instance->region_count > 0) {
         instance->region_count--;
     } else {
-        error(user_context) << "VulkanRegionAllocator: Region counter invalid ... reseting to zero!\n";
+        error(user_context) << "VulkanRegionAllocator: Region counter invalid ... resetting to zero!\n";
         instance->region_count = 0;
         error_code = halide_error_code_internal_error;
     }
@@ -1257,7 +1274,7 @@ int VulkanMemoryAllocator::deallocate_region(void *instance_ptr, MemoryRegion *r
     if (int64_t(instance->region_byte_count) - int64_t(region->allocation.size) >= 0) {
         instance->region_byte_count -= region->allocation.size;
     } else {
-        error(user_context) << "VulkanRegionAllocator: Region byte counter invalid ... reseting to zero!\n";
+        error(user_context) << "VulkanRegionAllocator: Region byte counter invalid ... resetting to zero!\n";
         instance->region_byte_count = 0;
         error_code = halide_error_code_internal_error;
     }

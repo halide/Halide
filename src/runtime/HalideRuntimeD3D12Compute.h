@@ -12,11 +12,14 @@
 extern "C" {
 #endif
 
+#define HALIDE_RUNTIME_D3D12COMPUTE
+
 /** \file
  *  Routines specific to the Halide Direct3D 12 Compute runtime.
  */
 
 extern const struct halide_device_interface_t *halide_d3d12compute_device_interface();
+extern const struct halide_device_interface_t *halide_d3d12compute_image_device_interface();
 
 /** These are forward declared here to allow clients to override the
  *  Halide Direct3D 12 Compute runtime. Do not call them. */
@@ -83,6 +86,18 @@ extern int halide_d3d12compute_acquire_context(void *user_context, struct halide
  * as well.
  */
 extern int halide_d3d12compute_release_context(void *user_context);
+
+typedef int (*halide_d3d12compute_acquire_context_t)(void *,                                       // user_context
+                                                     struct halide_d3d12compute_device **,         // device out parameter
+                                                     struct halide_d3d12compute_command_queue **,  // command queue out parameter
+                                                     bool);                                        // should create a context if none exist
+typedef int (*halide_d3d12compute_release_context_t)(void * /* user_context */);
+
+/** Set custom methods to acquire and release D3D12 Compute contexts and command queues */
+// @{
+extern halide_d3d12compute_acquire_context_t halide_set_d3d12compute_acquire_context(halide_d3d12compute_acquire_context_t handler);
+extern halide_d3d12compute_release_context_t halide_set_d3d12compute_release_context(halide_d3d12compute_release_context_t handler);
+// @}
 
 #ifdef __cplusplus
 }  // End extern "C"

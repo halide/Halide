@@ -6,6 +6,19 @@
 namespace Halide {
 namespace Internal {
 
+void IRVisitor::dispatch(const IRNode *op) {
+    switch (op->node_type) {
+#define HALIDE_VISIT_CASE(T)  \
+    case IRNodeType::T:       \
+        visit((const T *)op); \
+        return;
+        HALIDE_FOR_EACH_IR_NODE(HALIDE_VISIT_CASE)
+#undef HALIDE_VISIT_CASE
+    default:
+        unknown_node_type_error(op->node_type);
+    }
+}
+
 void IRVisitor::visit(const IntImm *) {
 }
 
@@ -262,6 +275,14 @@ void IRVisitor::visit(const VectorReduce *op) {
 }
 
 void IRVisitor::visit(const Atomic *op) {
+    op->body.accept(this);
+}
+
+void IRVisitor::visit(const StreamingStore *op) {
+    op->body.accept(this);
+}
+
+void IRVisitor::visit(const StreamingLoads *op) {
     op->body.accept(this);
 }
 
@@ -533,6 +554,14 @@ void IRGraphVisitor::visit(const VectorReduce *op) {
 }
 
 void IRGraphVisitor::visit(const Atomic *op) {
+    include(op->body);
+}
+
+void IRGraphVisitor::visit(const StreamingStore *op) {
+    include(op->body);
+}
+
+void IRGraphVisitor::visit(const StreamingLoads *op) {
     include(op->body);
 }
 

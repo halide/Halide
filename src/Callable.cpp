@@ -32,6 +32,9 @@ struct CallableContents {
     // Encoded values for complete runtime type checking, used
     // only for make_std_function. Lazily created.
     std::vector<Callable::FullCallCheckInfo> full_call_check_info;
+
+    // The number of live ProfilerScopes for this Callable.
+    int profiler_scopes = 0;
 };
 
 namespace Internal {
@@ -54,6 +57,22 @@ bool Callable::defined() const {
     return contents.defined();
 }
 
+int &Callable::profiler_scopes() const {
+    return contents->profiler_scopes;
+}
+
+JITCache &Callable::jit_cache() const {
+    return contents->jit_cache;
+}
+
+const JITHandlers &Callable::saved_jit_handlers() const {
+    return contents->saved_jit_handlers;
+}
+
+const std::string &Callable::name() const {
+    return contents->name;
+}
+
 Callable::Callable(const std::string &name,
                    const JITHandlers &jit_handlers,
                    const std::map<std::string, JITExtern> &jit_externs,
@@ -68,7 +87,7 @@ Callable::Callable(const std::string &name,
     for (const Argument &a : contents->jit_cache.arguments) {
         const auto qcci = (a.name == "__user_context") ?
                               Callable::make_ucon_qcci() :
-                              (a.is_scalar() ? Callable::make_scalar_qcci(a.type) : Callable::make_buffer_qcci());
+                              (a.is_scalar() ? Callable::make_scalar_qcci(a.type.to_abi()) : Callable::make_buffer_qcci());
         contents->quick_call_check_info.push_back(qcci);
     }
 
@@ -146,7 +165,7 @@ Callable::FailureFn Callable::check_fcci(size_t argc, const FullCallCheckInfo *a
     if (contents->full_call_check_info.empty()) {
         contents->full_call_check_info.reserve(contents->jit_cache.arguments.size());
         for (const Argument &a : contents->jit_cache.arguments) {
-            const auto fcci = a.is_scalar() ? Callable::make_scalar_fcci(a.type) : Callable::make_buffer_fcci(a.type, a.dimensions);
+            const auto fcci = a.is_scalar() ? Callable::make_scalar_fcci(a.type.to_abi()) : Callable::make_buffer_fcci(a.type.to_abi(), a.dimensions);
             contents->full_call_check_info.push_back(fcci);
         }
     }
@@ -195,7 +214,9 @@ Callable::FailureFn Callable::check_fcci(size_t argc, const FullCallCheckInfo *a
     int exit_status = contents->jit_cache.call_jit_code(argv);
 
     // If we're profiling, report runtimes and reset profiler stats.
-    contents->jit_cache.finish_profiling(context);
+    if (contents->profiler_scopes == 0) {
+        contents->jit_cache.finish_profiling(context);
+    }
 
     jit_call_context.finalize(exit_status);
 

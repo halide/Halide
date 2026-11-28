@@ -108,7 +108,8 @@ std::unique_ptr<llvm::Module> parse_bitcode_file(llvm::StringRef buf, llvm::LLVM
 #define DECLARE_LL_INITMOD(mod) \
     DECLARE_INITMOD(mod##_ll)
 
-// Universal CPP Initmods. Please keep sorted alphabetically.
+// Universal CPP Initmods.
+// keep-sorted start ignore_prefixes=//
 DECLARE_CPP_INITMOD(alignment_128)
 DECLARE_CPP_INITMOD(alignment_32)
 DECLARE_CPP_INITMOD(alignment_64)
@@ -128,8 +129,11 @@ DECLARE_CPP_INITMOD(float16_t)
 DECLARE_CPP_INITMOD(fopen)
 DECLARE_CPP_INITMOD(fopen_lfs)
 DECLARE_CPP_INITMOD(force_include_types)
+DECLARE_CPP_INITMOD(freebsd_host_cpu_count)
+DECLARE_CPP_INITMOD(freebsd_thread_id)
 DECLARE_CPP_INITMOD(fuchsia_clock)
 DECLARE_CPP_INITMOD(fuchsia_host_cpu_count)
+DECLARE_CPP_INITMOD(fuchsia_thread_id)
 DECLARE_CPP_INITMOD(fuchsia_yield)
 DECLARE_CPP_INITMOD(gpu_device_selection)
 DECLARE_CPP_INITMOD(halide_buffer_t)
@@ -138,8 +142,12 @@ DECLARE_CPP_INITMOD(hexagon_dma)
 DECLARE_CPP_INITMOD(hexagon_dma_pool)
 DECLARE_CPP_INITMOD(hexagon_host)
 DECLARE_CPP_INITMOD(ios_io)
+DECLARE_CPP_INITMOD(linux_arm_thread_id)
 DECLARE_CPP_INITMOD(linux_clock)
 DECLARE_CPP_INITMOD(linux_host_cpu_count)
+DECLARE_CPP_INITMOD(linux_powerpc_thread_id)
+DECLARE_CPP_INITMOD(linux_riscv_thread_id)
+DECLARE_CPP_INITMOD(linux_x86_thread_id)
 DECLARE_CPP_INITMOD(linux_yield)
 DECLARE_CPP_INITMOD(module_aot_ref_count)
 DECLARE_CPP_INITMOD(module_jit_ref_count)
@@ -149,6 +157,7 @@ DECLARE_CPP_INITMOD(opencl)
 DECLARE_CPP_INITMOD(osx_clock)
 DECLARE_CPP_INITMOD(osx_get_symbol)
 DECLARE_CPP_INITMOD(osx_host_cpu_count)
+DECLARE_CPP_INITMOD(osx_thread_id)
 DECLARE_CPP_INITMOD(osx_yield)
 DECLARE_CPP_INITMOD(posix_aligned_alloc)
 DECLARE_CPP_INITMOD(posix_allocator)
@@ -171,12 +180,12 @@ DECLARE_CPP_INITMOD(qurt_threads)
 DECLARE_CPP_INITMOD(qurt_threads_tsan)
 DECLARE_CPP_INITMOD(qurt_yield)
 DECLARE_CPP_INITMOD(runtime_api)
+DECLARE_CPP_INITMOD(spin_pause)
 DECLARE_CPP_INITMOD(timer_profiler)
 DECLARE_CPP_INITMOD(to_string)
 DECLARE_CPP_INITMOD(trace_helper)
 DECLARE_CPP_INITMOD(tracing)
-// TODO(https://github.com/halide/Halide/issues/7248)
-// DECLARE_CPP_INITMOD(webgpu)
+// DECLARE_CPP_INITMOD(webgpu)  // TODO(https://github.com/halide/Halide/issues/7248)
 DECLARE_CPP_INITMOD(webgpu_dawn)
 DECLARE_CPP_INITMOD(webgpu_emscripten)
 DECLARE_CPP_INITMOD(windows_clock)
@@ -189,11 +198,14 @@ DECLARE_CPP_INITMOD(windows_threads)
 DECLARE_CPP_INITMOD(windows_threads_tsan)
 DECLARE_CPP_INITMOD(windows_yield)
 DECLARE_CPP_INITMOD(write_debug_image)
+// keep-sorted end
 
-// Universal LL Initmods. Please keep sorted alphabetically.
+// Universal LL Initmods
+// keep-sorted start
 DECLARE_LL_INITMOD(posix_math)
-DECLARE_LL_INITMOD(win32_math)
 DECLARE_LL_INITMOD(ptx_dev)
+DECLARE_LL_INITMOD(win32_math)
+// keep-sorted end
 
 // Various conditional initmods follow (both LL and CPP).
 #ifdef WITH_METAL
@@ -217,35 +229,33 @@ DECLARE_NO_INITMOD(metal_objc_x86)
 #ifdef WITH_ARM
 DECLARE_LL_INITMOD(arm)
 DECLARE_LL_INITMOD(arm_no_neon)
-DECLARE_CPP_INITMOD(arm_cpu_features)
-DECLARE_CPP_INITMOD(linux_arm_cpu_features)
-DECLARE_CPP_INITMOD(osx_arm_cpu_features)
 #else
 DECLARE_NO_INITMOD(arm)
 DECLARE_NO_INITMOD(arm_no_neon)
+#endif  // WITH_ARM
+
+#if defined(WITH_ARM) || defined(WITH_AARCH64)
+DECLARE_CPP_INITMOD(arm_cpu_features)
+DECLARE_CPP_INITMOD(arm_spin_pause)
+DECLARE_CPP_INITMOD(linux_arm_cpu_features)
+DECLARE_CPP_INITMOD(osx_arm_cpu_features)
+#else
 DECLARE_NO_INITMOD(arm_cpu_features)
+DECLARE_NO_INITMOD(arm_spin_pause)
 DECLARE_NO_INITMOD(linux_arm_cpu_features)
 DECLARE_NO_INITMOD(osx_arm_cpu_features)
-#endif  // WITH_ARM
+#endif  // WITH_ARM || WITH_AARCH64
 
 #ifdef WITH_AARCH64
 DECLARE_LL_INITMOD(aarch64)
-DECLARE_CPP_INITMOD(aarch64_cpu_features)
-DECLARE_CPP_INITMOD(linux_aarch64_cpu_features)
-DECLARE_CPP_INITMOD(osx_aarch64_cpu_features)
 DECLARE_CPP_INITMOD_64(windows_aarch64_cpu_features_arm)
 #else
 DECLARE_NO_INITMOD(aarch64)
-DECLARE_NO_INITMOD(aarch64_cpu_features)
-DECLARE_NO_INITMOD(linux_aarch64_cpu_features)
-DECLARE_NO_INITMOD(osx_aarch64_cpu_features)
 DECLARE_NO_INITMOD(windows_aarch64_cpu_features_arm)
 #endif  // WITH_AARCH64
 
 #ifdef WITH_NVPTX
-DECLARE_LL_INITMOD(ptx_compute_20)
-DECLARE_LL_INITMOD(ptx_compute_30)
-DECLARE_LL_INITMOD(ptx_compute_35)
+DECLARE_LL_INITMOD(ptx_libdevice)
 #endif  // WITH_NVPTX
 
 #if defined(WITH_D3D12) && defined(WITH_X86)
@@ -285,21 +295,29 @@ DECLARE_NO_INITMOD(windows_vulkan)
 #endif  // WITH_VULKAN
 
 #ifdef WITH_X86
-DECLARE_LL_INITMOD(x86_amx)
-DECLARE_LL_INITMOD(x86_avx512)
-DECLARE_LL_INITMOD(x86_avx2)
-DECLARE_LL_INITMOD(x86_avx)
+// keep-sorted start by_regex=["INITMOD\\(.+"]
+DECLARE_CPP_INITMOD(linux_x86_cpu_features)
 DECLARE_LL_INITMOD(x86)
-DECLARE_LL_INITMOD(x86_sse41)
+DECLARE_LL_INITMOD(x86_amx)
+DECLARE_LL_INITMOD(x86_avx)
+DECLARE_LL_INITMOD(x86_avx2)
+DECLARE_LL_INITMOD(x86_avx512)
 DECLARE_CPP_INITMOD(x86_cpu_features)
+DECLARE_CPP_INITMOD(x86_spin_pause)
+DECLARE_LL_INITMOD(x86_sse41)
+// keep-sorted end
 #else
-DECLARE_NO_INITMOD(x86_amx)
-DECLARE_NO_INITMOD(x86_avx512)
-DECLARE_NO_INITMOD(x86_avx2)
-DECLARE_NO_INITMOD(x86_avx)
+// keep-sorted start by_regex=["INITMOD\\(.+"]
+DECLARE_NO_INITMOD(linux_x86_cpu_features)
 DECLARE_NO_INITMOD(x86)
-DECLARE_NO_INITMOD(x86_sse41)
+DECLARE_NO_INITMOD(x86_amx)
+DECLARE_NO_INITMOD(x86_avx)
+DECLARE_NO_INITMOD(x86_avx2)
+DECLARE_NO_INITMOD(x86_avx512)
 DECLARE_NO_INITMOD(x86_cpu_features)
+DECLARE_NO_INITMOD(x86_spin_pause)
+DECLARE_NO_INITMOD(x86_sse41)
+// keep-sorted end
 #endif  // WITH_X86
 
 #ifdef WITH_POWERPC
@@ -321,9 +339,11 @@ DECLARE_NO_INITMOD(hexagon_cpu_features)
 #ifdef WITH_WEBASSEMBLY
 DECLARE_CPP_INITMOD(wasm_cpu_features)
 DECLARE_LL_INITMOD(wasm_math)
+DECLARE_CPP_INITMOD(wasm_thread_id)
 #else
 DECLARE_NO_INITMOD(wasm_cpu_features)
 DECLARE_NO_INITMOD(wasm_math)
+DECLARE_NO_INITMOD(wasm_thread_id)
 #endif  // WITH_WEBASSEMBLY
 
 #ifdef WITH_RISCV
@@ -340,7 +360,7 @@ namespace {
 llvm::DataLayout get_data_layout_for_target(Target target) {
     if (target.arch == Target::X86) {
         if (target.bits == 32) {
-            if (target.os == Target::OSX) {
+            if (target.os == Target::MacOS) {
                 return llvm::DataLayout("e-m:o-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:128-n8:16:32-S128");
             } else if (target.os == Target::IOS) {
                 return llvm::DataLayout("e-m:o-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:128-n8:16:32-S128");
@@ -356,7 +376,7 @@ llvm::DataLayout get_data_layout_for_target(Target target) {
                 return llvm::DataLayout("e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i128:128-f64:32:64-f80:32-n8:16:32-S128");
             }
         } else {  // 64-bit
-            if (target.os == Target::OSX) {
+            if (target.os == Target::MacOS) {
                 return llvm::DataLayout("e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128");
             } else if (target.os == Target::IOS) {
                 return llvm::DataLayout("e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128");
@@ -378,7 +398,7 @@ llvm::DataLayout get_data_layout_for_target(Target target) {
         } else {  // 64-bit
             if (target.os == Target::IOS) {
                 return llvm::DataLayout("e-m:o-i64:64-i128:128-n32:64-S128-Fn32");
-            } else if (target.os == Target::OSX) {
+            } else if (target.os == Target::MacOS) {
                 return llvm::DataLayout("e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-n32:64-S128-Fn32");
             } else if (target.os == Target::Windows) {
                 return llvm::DataLayout("e-m:w-p:64:64-i32:32-i64:64-i128:128-n32:64-S128-Fn32");
@@ -456,7 +476,7 @@ llvm::Triple get_triple_for_target(const Target &target) {
         if (target.os == Target::Linux) {
             triple.setOS(llvm::Triple::Linux);
             triple.setEnvironment(llvm::Triple::GNU);
-        } else if (target.os == Target::OSX) {
+        } else if (target.os == Target::MacOS) {
             triple.setVendor(llvm::Triple::Apple);
             triple.setOS(llvm::Triple::MacOSX);
         } else if (target.os == Target::Windows) {
@@ -476,6 +496,8 @@ llvm::Triple get_triple_for_target(const Target &target) {
             triple.setOS(llvm::Triple::IOS);
         } else if (target.os == Target::Fuchsia) {
             triple.setOS(llvm::Triple::Fuchsia);
+        } else if (target.os == Target::FreeBSD) {
+            triple.setOS(llvm::Triple::FreeBSD);
         }
     } else if (target.arch == Target::ARM) {
         if (target.bits == 32) {
@@ -487,7 +509,19 @@ llvm::Triple get_triple_for_target(const Target &target) {
         } else {
             user_assert(target.bits == 64) << "Target bits must be 32 or 64\n";
 #ifdef WITH_AARCH64
-            triple.setArch(llvm::Triple::aarch64);
+            if (target.has_feature(Target::ARM64e) || target.has_feature(Target::ARM64eX1)) {
+                // TODO: Use AArch64SubArch_arm64e_x1 for ARM64eX1 once minimum
+                // supported LLVM has full AArch64SubArch_arm64e_x1 codegen/MC
+                // support. AArch64SubArch_arm64e_x1 does not exist in LLVM 22,
+                // and in LLVM 23-24 Triple::isArm64e() returns false for it
+                // (disabling Darwin arm64e PAC ABI lowering) while
+                // MachObjectWriter::writeHeader() omits the versioned ptrauth
+                // ABI bit. Until then, compile_llvm_module_to_object() stamps
+                // the versioned arm64e.x1 Mach-O cpusubtype (0x8000000c).
+                triple.setArch(llvm::Triple::aarch64, llvm::Triple::AArch64SubArch_arm64e);
+            } else {
+                triple.setArch(llvm::Triple::aarch64);
+            }
 #else
             user_error << "AArch64 llvm target not enabled in this build of Halide\n";
 #endif
@@ -502,6 +536,11 @@ llvm::Triple get_triple_for_target(const Target &target) {
         } else if (target.os == Target::Linux) {
             triple.setOS(llvm::Triple::Linux);
             triple.setEnvironment(llvm::Triple::GNUEABIHF);
+        } else if (target.os == Target::FreeBSD) {
+            triple.setOS(llvm::Triple::FreeBSD);
+            if (target.bits == 32) {
+                triple.setEnvironment(llvm::Triple::GNUEABIHF);
+            }
         } else if (target.os == Target::Windows) {
             user_assert(target.bits == 64) << "Windows ARM targets must be 64-bit.\n";
             triple.setVendor(llvm::Triple::PC);
@@ -514,10 +553,12 @@ llvm::Triple get_triple_for_target(const Target &target) {
             }
         } else if (target.os == Target::Fuchsia) {
             triple.setOS(llvm::Triple::Fuchsia);
-        } else if (target.os == Target::OSX) {
+        } else if (target.os == Target::MacOS) {
             triple.setVendor(llvm::Triple::Apple);
             triple.setOS(llvm::Triple::MacOSX);
-            triple.setArchName("arm64");
+            if (!target.has_feature(Target::ARM64e) && !target.has_feature(Target::ARM64eX1)) {
+                triple.setArchName("arm64");
+            }
         } else if (target.os == Target::NoOS) {
             // For bare-metal environments
 
@@ -563,6 +604,8 @@ llvm::Triple get_triple_for_target(const Target &target) {
 
         if (target.os == Target::Linux) {
             triple.setOS(llvm::Triple::Linux);
+        } else if (target.os == Target::FreeBSD) {
+            triple.setOS(llvm::Triple::FreeBSD);
         } else if (target.os == Target::Android) {
             triple.setOS(llvm::Triple::Linux);
             triple.setEnvironment(llvm::Triple::Android);
@@ -663,7 +706,7 @@ void link_modules(std::vector<std::unique_ptr<llvm::Module>> &modules, Target t,
     // Comdats are left in for other platforms as they are required
     // for certain things on Windows and they are useful in general in
     // ELF based formats.
-    if (t.os == Target::IOS || t.os == Target::OSX) {
+    if (t.os == Target::IOS || t.os == Target::MacOS) {
         for (auto &global_obj : modules[0]->global_objects()) {
             global_obj.setComdat(nullptr);
         }
@@ -756,7 +799,11 @@ void link_modules(std::vector<std::unique_ptr<llvm::Module>> &modules, Target t,
  *  to name-mangled win32 api calls to non-name-mangled versions.
  */
 void undo_win32_name_mangling(llvm::Module *m) {
+#if LLVM_VERSION >= 240
+    llvm::IRBuilder<> builder(*m);
+#else
     llvm::IRBuilder<> builder(m->getContext());
+#endif
     // For every function prototype...
     for (llvm::Module::iterator iter = m->begin(); iter != m->end(); ++iter) {
         llvm::Function &f = *iter;
@@ -813,7 +860,7 @@ void add_underscore_to_posix_call(llvm::CallInst *call, llvm::Function *fn, llvm
  * of mcjit, so we just rewrite uses of these functions to include an
  * underscore. */
 void add_underscores_to_posix_calls_on_windows(llvm::Module *m) {
-    string posix_fns[] = {"vsnprintf", "open", "close", "write", "fileno"};
+    string posix_fns[] = {"vsnprintf", "open", "close", "write", "fileno", "isatty"};
 
     string *posix_fns_begin = posix_fns;
     string *posix_fns_end = posix_fns + sizeof(posix_fns) / sizeof(posix_fns[0]);
@@ -930,6 +977,51 @@ std::unique_ptr<llvm::Module> get_initial_module_for_target(Target t, llvm::LLVM
         modules.push_back(get_initmod_posix_allocator(c, bits_64, debug));
     };
 
+    const auto add_posix_threads = [&] {
+        if (tsan) {
+            modules.push_back(get_initmod_posix_threads_tsan(c, bits_64, debug));
+        } else {
+            modules.push_back(get_initmod_posix_threads(c, bits_64, debug));
+        }
+    };
+
+    const auto add_linux_thread_id = [&] {
+        if (t.arch == Target::X86) {
+            modules.push_back(get_initmod_linux_x86_thread_id(c, bits_64, debug));
+        } else if (t.arch == Target::ARM) {
+            modules.push_back(get_initmod_linux_arm_thread_id(c, bits_64, debug));
+        } else if (t.arch == Target::RISCV) {
+            modules.push_back(get_initmod_linux_riscv_thread_id(c, bits_64, debug));
+        } else if (t.arch == Target::POWERPC) {
+            modules.push_back(get_initmod_linux_powerpc_thread_id(c, bits_64, debug));
+        }
+    };
+
+    const auto add_linux_posix_threads = [&] {
+        add_linux_thread_id();
+        add_posix_threads();
+    };
+
+    const auto add_freebsd_posix_threads = [&] {
+        modules.push_back(get_initmod_freebsd_thread_id(c, bits_64, debug));
+        add_posix_threads();
+    };
+
+    const auto add_darwin_posix_threads = [&] {
+        modules.push_back(get_initmod_osx_thread_id(c, bits_64, debug));
+        add_posix_threads();
+    };
+
+    const auto add_fuchsia_posix_threads = [&] {
+        modules.push_back(get_initmod_fuchsia_thread_id(c, bits_64, debug));
+        add_posix_threads();
+    };
+
+    const auto add_wasm_posix_threads = [&] {
+        modules.push_back(get_initmod_wasm_thread_id(c, bits_64, debug));
+        add_posix_threads();
+    };
+
     if (module_type != ModuleGPU) {
         if (module_type != ModuleJITInlined && module_type != ModuleAOTNoRuntime) {
             // OS-dependent modules
@@ -946,11 +1038,18 @@ std::unique_ptr<llvm::Module> get_initial_module_for_target(Target t, llvm::LLVM
                 modules.push_back(get_initmod_posix_io(c, bits_64, debug));
                 modules.push_back(get_initmod_linux_host_cpu_count(c, bits_64, debug));
                 modules.push_back(get_initmod_linux_yield(c, bits_64, debug));
-                if (tsan) {
-                    modules.push_back(get_initmod_posix_threads_tsan(c, bits_64, debug));
-                } else {
-                    modules.push_back(get_initmod_posix_threads(c, bits_64, debug));
-                }
+                add_linux_posix_threads();
+                modules.push_back(get_initmod_posix_get_symbol(c, bits_64, debug));
+            } else if (t.os == Target::FreeBSD) {
+                add_allocator();
+                modules.push_back(get_initmod_posix_allocator(c, bits_64, debug));
+                modules.push_back(get_initmod_posix_error_handler(c, bits_64, debug));
+                modules.push_back(get_initmod_posix_print(c, bits_64, debug));
+                modules.push_back(get_initmod_posix_clock(c, bits_64, debug));
+                modules.push_back(get_initmod_posix_io(c, bits_64, debug));
+                modules.push_back(get_initmod_freebsd_host_cpu_count(c, bits_64, debug));
+                modules.push_back(get_initmod_linux_yield(c, bits_64, debug));
+                add_freebsd_posix_threads();
                 modules.push_back(get_initmod_posix_get_symbol(c, bits_64, debug));
             } else if (t.os == Target::WebAssemblyRuntime) {
                 add_allocator();
@@ -962,12 +1061,12 @@ std::unique_ptr<llvm::Module> get_initial_module_for_target(Target t, llvm::LLVM
                 modules.push_back(get_initmod_linux_yield(c, bits_64, debug));
                 if (t.has_feature(Target::WasmThreads)) {
                     // Assume that the wasm libc will be providing pthreads
-                    modules.push_back(get_initmod_posix_threads(c, bits_64, debug));
+                    add_wasm_posix_threads();
                 } else {
                     modules.push_back(get_initmod_fake_thread_pool(c, bits_64, debug));
                 }
                 modules.push_back(get_initmod_fake_get_symbol(c, bits_64, debug));
-            } else if (t.os == Target::OSX) {
+            } else if (t.os == Target::MacOS) {
                 add_allocator();
                 modules.push_back(get_initmod_posix_error_handler(c, bits_64, debug));
                 modules.push_back(get_initmod_posix_print(c, bits_64, debug));
@@ -975,11 +1074,7 @@ std::unique_ptr<llvm::Module> get_initial_module_for_target(Target t, llvm::LLVM
                 modules.push_back(get_initmod_posix_io(c, bits_64, debug));
                 modules.push_back(get_initmod_osx_host_cpu_count(c, bits_64, debug));
                 modules.push_back(get_initmod_osx_yield(c, bits_64, debug));
-                if (tsan) {
-                    modules.push_back(get_initmod_posix_threads_tsan(c, bits_64, debug));
-                } else {
-                    modules.push_back(get_initmod_posix_threads(c, bits_64, debug));
-                }
+                add_darwin_posix_threads();
                 modules.push_back(get_initmod_osx_get_symbol(c, bits_64, debug));
                 modules.push_back(get_initmod_osx_host_cpu_count(c, bits_64, debug));
             } else if (t.os == Target::Android) {
@@ -994,11 +1089,7 @@ std::unique_ptr<llvm::Module> get_initial_module_for_target(Target t, llvm::LLVM
                 modules.push_back(get_initmod_android_io(c, bits_64, debug));
                 modules.push_back(get_initmod_android_host_cpu_count(c, bits_64, debug));
                 modules.push_back(get_initmod_linux_yield(c, bits_64, debug));  // TODO: verify
-                if (tsan) {
-                    modules.push_back(get_initmod_posix_threads_tsan(c, bits_64, debug));
-                } else {
-                    modules.push_back(get_initmod_posix_threads(c, bits_64, debug));
-                }
+                add_linux_posix_threads();
                 modules.push_back(get_initmod_posix_get_symbol(c, bits_64, debug));
             } else if (t.os == Target::Windows) {
                 modules.push_back(get_initmod_posix_aligned_alloc(c, bits_64, debug));
@@ -1022,11 +1113,7 @@ std::unique_ptr<llvm::Module> get_initial_module_for_target(Target t, llvm::LLVM
                 modules.push_back(get_initmod_ios_io(c, bits_64, debug));
                 modules.push_back(get_initmod_osx_host_cpu_count(c, bits_64, debug));
                 modules.push_back(get_initmod_osx_yield(c, bits_64, debug));
-                if (tsan) {
-                    modules.push_back(get_initmod_posix_threads_tsan(c, bits_64, debug));
-                } else {
-                    modules.push_back(get_initmod_posix_threads(c, bits_64, debug));
-                }
+                add_darwin_posix_threads();
             } else if (t.os == Target::QuRT) {
                 modules.push_back(get_initmod_posix_aligned_alloc(c, bits_64, debug));
                 modules.push_back(get_initmod_qurt_allocator(c, bits_64, debug));
@@ -1061,11 +1148,7 @@ std::unique_ptr<llvm::Module> get_initial_module_for_target(Target t, llvm::LLVM
                 modules.push_back(get_initmod_posix_io(c, bits_64, debug));
                 modules.push_back(get_initmod_fuchsia_host_cpu_count(c, bits_64, debug));
                 modules.push_back(get_initmod_fuchsia_yield(c, bits_64, debug));
-                if (tsan) {
-                    modules.push_back(get_initmod_posix_threads_tsan(c, bits_64, debug));
-                } else {
-                    modules.push_back(get_initmod_posix_threads(c, bits_64, debug));
-                }
+                add_fuchsia_posix_threads();
                 modules.push_back(get_initmod_posix_get_symbol(c, bits_64, debug));
             }
         }
@@ -1091,6 +1174,13 @@ std::unique_ptr<llvm::Module> get_initial_module_for_target(Target t, llvm::LLVM
         if (module_type != ModuleJITInlined && module_type != ModuleAOTNoRuntime) {
             // These modules are always used and shared
             modules.push_back(get_initmod_gpu_device_selection(c, bits_64, debug));
+            if (t.arch == Target::X86) {
+                modules.push_back(get_initmod_x86_spin_pause(c, bits_64, debug));
+            } else if (t.arch == Target::ARM) {
+                modules.push_back(get_initmod_arm_spin_pause(c, bits_64, debug));
+            } else {
+                modules.push_back(get_initmod_spin_pause(c, bits_64, debug));
+            }
             if (t.arch != Target::Hexagon) {
                 // These modules don't behave correctly on a real
                 // Hexagon device (they do work in the simulator
@@ -1114,7 +1204,7 @@ std::unique_ptr<llvm::Module> get_initial_module_for_target(Target t, llvm::LLVM
                 // multiple versions of a filter for different levels of x86 -- weak
                 // linking will pick one of the alignment modules unpredictably.
                 // Another way to go is to query the CPU features and align by
-                // 64 oonly if the procesor has AVX-512.
+                // 64 oonly if the processor has AVX-512.
                 // The choice to go 64 all the time is for simplicity and on the idea
                 // that it won't be a noticeable cost in the majority of x86 usage.
                 modules.push_back(get_initmod_alignment_64(c, bits_64, debug));
@@ -1238,27 +1328,21 @@ std::unique_ptr<llvm::Module> get_initial_module_for_target(Target t, llvm::LLVM
             // These modules are only used for AOT compilation
             modules.push_back(get_initmod_can_use_target(c, bits_64, debug));
             if (t.arch == Target::X86) {
-                modules.push_back(get_initmod_x86_cpu_features(c, bits_64, debug));
+                if (t.os == Target::Android || t.os == Target::Linux) {
+                    modules.push_back(get_initmod_linux_x86_cpu_features(c, bits_64, debug));
+                } else {
+                    modules.push_back(get_initmod_x86_cpu_features(c, bits_64, debug));
+                }
             }
             if (t.arch == Target::ARM) {
-                if (t.bits == 64) {
-                    if (t.os == Target::Android || t.os == Target::Linux) {
-                        modules.push_back(get_initmod_linux_aarch64_cpu_features(c, bits_64, debug));
-                    } else if (t.os == Target::OSX || t.os == Target::IOS) {
-                        modules.push_back(get_initmod_osx_aarch64_cpu_features(c, bits_64, debug));
-                    } else if (t.os == Target::Windows) {
-                        modules.push_back(get_initmod_windows_aarch64_cpu_features_arm(c, bits_64, debug));
-                    } else {
-                        modules.push_back(get_initmod_aarch64_cpu_features(c, bits_64, debug));
-                    }
+                if (t.os == Target::Android || t.os == Target::Linux) {
+                    modules.push_back(get_initmod_linux_arm_cpu_features(c, bits_64, debug));
+                } else if (t.os == Target::MacOS || t.os == Target::IOS) {
+                    modules.push_back(get_initmod_osx_arm_cpu_features(c, bits_64, debug));
+                } else if (t.bits == 64 && t.os == Target::Windows) {
+                    modules.push_back(get_initmod_windows_aarch64_cpu_features_arm(c, bits_64, debug));
                 } else {
-                    if (t.os == Target::Android || t.os == Target::Linux) {
-                        modules.push_back(get_initmod_linux_arm_cpu_features(c, bits_64, debug));
-                    } else if (t.os == Target::OSX || t.os == Target::IOS) {
-                        modules.push_back(get_initmod_osx_arm_cpu_features(c, bits_64, debug));
-                    } else {
-                        modules.push_back(get_initmod_arm_cpu_features(c, bits_64, debug));
-                    }
+                    modules.push_back(get_initmod_arm_cpu_features(c, bits_64, debug));
                 }
             }
             if (t.arch == Target::POWERPC) {
@@ -1327,7 +1411,7 @@ std::unique_ptr<llvm::Module> get_initial_module_for_target(Target t, llvm::LLVM
         }
         if (t.has_feature(Target::WebGPU)) {
             if (t.os == Target::Windows) {
-                // TOOD: Test on Windows and enable this.
+                // TODO: Test on Windows and enable this.
                 // See https://github.com/halide/Halide/issues/7249
                 user_error << "WebGPU runtime not yet supported on Windows.\n";
             } else {
@@ -1377,22 +1461,7 @@ std::unique_ptr<llvm::Module> get_initial_module_for_ptx_device(Target target, l
     std::vector<std::unique_ptr<llvm::Module>> modules;
     modules.push_back(get_initmod_ptx_dev_ll(c));
 
-    std::unique_ptr<llvm::Module> module;
-
-    // This table is based on the guidance at:
-    // http://docs.nvidia.com/cuda/libdevice-users-guide/basic-usage.html#linking-with-libdevice
-    if (target.has_feature(Target::CUDACapability35)) {
-        module = get_initmod_ptx_compute_35_ll(c);
-    } else if (target.features_any_of({Target::CUDACapability32,
-                                       Target::CUDACapability50})) {
-        // For some reason sm_32 and sm_50 use libdevice 20
-        module = get_initmod_ptx_compute_20_ll(c);
-    } else if (target.has_feature(Target::CUDACapability30)) {
-        module = get_initmod_ptx_compute_30_ll(c);
-    } else {
-        module = get_initmod_ptx_compute_20_ll(c);
-    }
-    modules.push_back(std::move(module));
+    modules.push_back(get_initmod_ptx_libdevice_ll(c));
 
     link_modules(modules, target);
 
@@ -1405,7 +1474,7 @@ std::unique_ptr<llvm::Module> get_initial_module_for_ptx_device(Target target, l
         // be inlined to be used.
         //
         // However libdevice has a few routines that are marked
-        // "noinline" which must either be changed to alow inlining or
+        // "noinline" which must either be changed to allow inlining or
         // preserved in generated code. This preserves the intent of
         // keeping these routines out-of-line and hence called by
         // not marking them AvailableExternally.

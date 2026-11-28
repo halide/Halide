@@ -1,62 +1,59 @@
 # Halide Bindings for Python
 
-<!-- TOC -->
-
-* [Halide Bindings for Python](#halide-bindings-for-python)
-  * [Acquiring the Python bindings](#acquiring-the-python-bindings)
-  * [Building the Python bindings](#building-the-python-bindings)
-    * [Using CMake directly](#using-cmake-directly)
-    * [Using wheel infrastructure](#using-wheel-infrastructure)
-  * [Documentation and Examples](#documentation-and-examples)
-  * [Differences from C++ API](#differences-from-c-api)
-  * [Example of Simple Usage](#example-of-simple-usage)
-  * [Halide Generators In Python](#halide-generators-in-python)
-    * [Writing a Generator in Python](#writing-a-generator-in-python)
-      * [`hl.generator("name")`](#hlgeneratorname)
-      * [hl.GeneratorParam](#hlgeneratorparam)
-      * [hl.InputBuffer, hl.InputScalar](#hlinputbuffer-hlinputscalar)
-      * [hl.OutputBuffer, hl.OutputScalar](#hloutputbuffer-hloutputscalar)
-      * [Names](#names)
-      * [generate() method](#generate-method)
-      * [Types for Inputs and Outputs](#types-for-inputs-and-outputs)
-    * [Using a Generator for JIT compilation](#using-a-generator-for-jit-compilation)
-    * [Using a Generator for AOT compilation](#using-a-generator-for-aot-compilation)
-    * [Calling Generator-Produced code from Python](#calling-generator-produced-code-from-python)
-    * [Advanced Generator-Related Topics](#advanced-generator-related-topics)
-      * [Generator Aliases](#generator-aliases)
-      * [Dynamic Inputs and Outputs](#dynamic-inputs-and-outputs)
-      * [Calling a Generator Directly](#calling-a-generator-directly)
-      * [The Lifecycle Of A Generator](#the-lifecycle-of-a-generator)
-      * [Notable Differences Between C++ and Python Generators](#notable-differences-between-c-and-python-generators)
-  * [Keeping Up To Date](#keeping-up-to-date)
-  * [License](#license)
-
-<!-- TOC -->
-
-Halide provides Python bindings for most of its public API. Python 3.10 (or
+Halide provides Python bindings for most of its public API. Python 3.12 (or
 higher) is required. The Python bindings are supported on 64-bit Linux, OSX, and
 Windows systems.
+
+The compiler and standalone runtime extensions use nanobind and CPython's stable
+ABI. Their `cp312-abi3` wheels work unchanged on regular, GIL-enabled CPython
+3.12 and newer on the same platform. Free-threaded CPython and PyPy are not
+supported. This does not stabilize Halide's C++ ABI or change the versioned
+runtime capsule API: keep the three Halide distributions at matching versions.
+Existing generator stubs must be rebuilt. New stubs use only the limited Python
+C API and dispatch through the compiler bindings; building them does not require
+nanobind.
 
 In addition to the ability to write just-in-time Halide code using Python, you
 can write [Generators](#halide-generators-in-python) using the Python bindings,
 which can simplify build-system integration (since no C++ metacompilation step
 is required).
 
-You can also use existing Halide Generators (written in either C++ or Python)
-to produce Python extensions that can be used within Python code.
+You can also use existing Halide Generators (written in either C++ or Python) to
+produce Python extensions that can be used within Python code.
 
 ## Acquiring the Python bindings
 
-As of Halide 19.0.0, we provide binary wheels on PyPI which include the Python
-bindings and the C++/CMake package for native development. Full releases may be
-installed with `pip` like so:
+As of Halide 19.0.0, we provide binary wheels on PyPI. Full releases may be
+installed with `pip` or added to a uv project like so:
 
 ```shell
 $ pip install halide
+$ uv add halide
 ```
 
-Every commit to `main` is published to a private PyPI index as a development
-version and these may be installed with a few extra flags:
+The published artifacts are split into three distributions that share the
+`halide` import package:
+
+- `halide` provides the compiler Python API. It depends on matching versions of
+  the other two distributions.
+- `halide-bin` provides `libHalide`, headers, command-line tools,
+  autoschedulers, and the CMake package. Its wheel has no Python ABI dependency.
+- `halide-runtime` provides the standalone `halide.runtime` bindings for calling
+  precompiled AOT code without `libHalide`, the compiler, or LLVM.
+
+Most users should install only `halide`; pip or uv installs its dependencies
+automatically. Install `halide-runtime` directly only for a runtime-only
+deployment. Install `halide-bin` directly when only the C++ compiler tools and
+development files are needed.
+
+Every commit to `main` is published to the Halide package index as a development
+version. With uv, add one to a project with:
+
+```shell
+$ uv add halide --prerelease=allow --index https://pypi.halide-lang.org/simple
+```
+
+Or install it directly with pip:
 
 ```shell
 $ pip install halide --pre --extra-index-url https://pypi.halide-lang.org/simple
@@ -79,27 +76,53 @@ installed in your local Python environment. The best way to get set up is to use
 a virtual environment with `uv`:
 
 ```shell
-$ uv sync --no-install-project
+$ uv sync --frozen --no-install-workspace
 ```
+
+The repository root is a uv workspace containing `halide-bin`, `halide-runtime`,
+and `halide`. For CMake-based development, `--no-install-workspace` installs
+only external development dependencies and leaves the existing monolithic CMake
+build in control of the bindings. `--frozen` uses `uv.lock` without evaluating
+the workspace packages' dynamic build metadata.
+
+To build and install the complete Python workspace into `.venv`, including the
+compiler, use:
+
+```shell
+$ uv sync --all-packages
+$ uv run python -c "import halide"
+```
+
+The compiler build can take considerable time. `--all-packages` is required
+because the repository root is a virtual project; workspace membership alone
+does not cause member packages to be installed.
 
 If you don't have LLVM installed already, you can try using the same ones the
 buildbots use by adding `--group ci-llvm-<VERSION>` to the `uv sync` command,
 where `<VERSION>` is the LLVM major version number (e.g. `23`) or `main`.
 
-If you install `ci-llvm-*`, you can set `Halide_LLVM_ROOT=$(halide-llvm
---prefix)` in your environment.
+If you install `ci-llvm-*`, you can set
+`Halide_LLVM_ROOT=$(halide-llvm --prefix)` in your environment.
 
 Ensure you have `flatbuffers` and `wabt` installed, too. (The wheel build does
 not use vcpkg for manylinux compatibility reasons, so these must be available as
 system packages or installed from source.)
 
-### Using wheel infrastructure
+### Building the wheel packages
 
-When using `uv`, this entire workflow can be run via:
+The repository root is not itself an installable Python package. Build the three
+workspace members in dependency order instead:
 
 ```shell
-$ uv pip install . --no-build-isolation
+$ uv build --package halide-bin
+$ uv build --package halide-runtime --find-links dist
+$ uv build --package halide --find-links dist
 ```
+
+The first command performs the full compiler build. The later builds use the
+matching `halide-bin` wheel in `dist/` as a build dependency. The resulting
+wheels are also placed in `dist/`. These are local, unrepaired wheels; release
+wheels are produced by the pip packaging workflow.
 
 ### Using CMake directly
 
@@ -155,8 +178,8 @@ with some differences where the C++ idiom is either inappropriate or impossible:
 
 - `Func` and `Buffer` access is done using `[]` rather than `()`
 
-  - For zero-dimensional `Func` and `Buffer`, you must explicitly specify
-    `[()]` -- that is, use an empty tuple as the index -- because `[]` is not
+  - For zero-dimensional `Func` and `Buffer`, you must explicitly specify `[()]`
+    -- that is, use an empty tuple as the index -- because `[]` is not
     syntactically acceptable in Python.
 
 - Some classes in the Halide API aren't provided because standard Python idioms
@@ -171,8 +194,8 @@ with some differences where the C++ idiom is either inappropriate or impossible:
   aren't allowed, so some convenience methods are missing from `Halide::Var`
 
 - Templated types (notably `Halide::Buffer<>` and `Halide::Param<>`) aren't
-  provided, for obvious reasons; only the equivalents of
-  `Halide::Buffer<void>` and `Halide::Param<void>` are supported.
+  provided, for obvious reasons; only the equivalents of `Halide::Buffer<void>`
+  and `Halide::Param<void>` are supported.
 
 - The functions in `Halide::ConciseCasts` are present in the toplevel Halide
   module in Python, rather than a submodule: e.g., use `halide.i8_sat()`, not
@@ -208,8 +231,8 @@ with some differences where the C++ idiom is either inappropriate or impossible:
 
 - Some exceptions are the "incorrect" type (compared to C++ expectations).
 
-- Many hooks to override runtime functions (e.g. Func::set_error_handler)
-  aren't yet implemented.
+- Many hooks to override runtime functions (e.g. Func::set_error_handler) aren't
+  yet implemented.
 
 - The following parts of the Halide public API are currently missing entirely
   from the Python bindings (but are all likely to be supported at some point in
@@ -231,8 +254,8 @@ edge = 512
 k = 20.0 / float(edge)
 
 # Simple formula
-x, y, c = hl.Var('x'), hl.Var('y'), hl.Var('c')
-f = hl.Func('f')
+x, y, c = hl.Var("x"), hl.Var("y"), hl.Var("c")
+f = hl.Func("f")
 e = hl.sin(x * ((c + 1) / 3.0) * k) * hl.cos(y * ((c + 1) / 3.0) * k)
 f[x, y, c] = hl.cast(hl.UInt(8), e * 255.0)
 f.vectorize(x, 8).parallel(y)
@@ -290,8 +313,8 @@ A Python Generator is a class that:
 - declares a `generate()` method that fill in the Halide IR needed to define all
   the Outputs
 - optionally declares a `configure()` method to dynamically add Inputs or
-  Outputs to the pipeline, based on (e.g.) the values of `GeneratorParam`
-  values or other external inputs
+  Outputs to the pipeline, based on (e.g.) the values of `GeneratorParam` values
+  or other external inputs
 
 Let's look at a fairly simple example:
 
@@ -301,13 +324,13 @@ Let's look at a fairly simple example:
 ```python
 import halide as hl
 
-x = hl.Var('x')
-y = hl.Var('y')
+x = hl.Var("x")
+y = hl.Var("y")
 
 _operators = {
-    'xor': lambda a, b: a ^ b,
-    'and': lambda a, b: a & b,
-    'or': lambda a, b: a | b
+    "xor": lambda a, b: a ^ b,
+    "and": lambda a, b: a & b,
+    "or": lambda a, b: a | b,
 }
 
 
@@ -437,8 +460,8 @@ way required, but is recommended to improve readability.)
 
 For all the Input and Output fields of Generators, you can specify native Python
 types (instead of `hl.Type`) for certain cases that are unambiguous. At present,
-we allow `bool` as an alias for `hl.Bool()`, `int` as an alias for
-`hl.Int(32)`, and `float` as an alias for `hl.Float(32)`.
+we allow `bool` as an alias for `hl.Bool()`, `int` as an alias for `hl.Int(32)`,
+and `float` as an alias for `hl.Float(32)`.
 
 ### Using a Generator for JIT compilation
 
@@ -466,10 +489,10 @@ assert input_buf.dtype == np.uint8
 output_buf = np.empty(input_buf.shape, dtype=input_buf.dtype)
 
 # Note, Python code throws exception for error conditions rather than returning an int
-or_filter(input_buf, 0x7f, output_buf)
+or_filter(input_buf, 0x7F, output_buf)
 
 # Note also that we can use named arguments for any/all, in the Python manner:
-or_filter(mask=0x7f, input=input_buf, output=output_buf)
+or_filter(mask=0x7F, input=input_buf, output=output_buf)
 
 imageio.imwrite("/tmp/or.png", output_buf)
 ```
@@ -491,8 +514,8 @@ with hl.GeneratorContext(t):
 
 ### Using a Generator for AOT compilation
 
-If you are using CMake, the simplest thing is to use
-`add_halide_library` and `add_halide_python_extension_library()`:
+If you are using CMake, the simplest thing is to use `add_halide_library` and
+`add_halide_python_extension_library()`:
 
 ```cmake
 # Build a Halide library as you usually would, but be sure to include `PYTHON_EXTENSION`
@@ -516,9 +539,12 @@ add_halide_python_extension_library(my_extension
 This compiles the Generator code in `logical_op_generator.py` with the
 registered name `logical_op_generator` to produce the target `xor_filter`, and
 then wraps the compiled output with a Python extension. The result will be a
-shared library of the form `<target>.<soabi>.so`, where `<soabi>` describes the
-specific Python version and platform (e.g., `cpython-310-darwin` for Python 3.10
-on OSX.)
+stable-ABI shared library, such as `<target>.abi3.so` on Linux/macOS or
+`<target>.pyd` on Windows. The same binary supports regular CPython 3.12 and
+newer. Each exported function is a callable `halide.runtime.Kernel`, so the
+environment where the extension is imported must have the matching
+`halide-runtime` package installed. The full `halide` package includes this
+dependency automatically.
 
 Note that you can combine multiple Halide libraries into a single Python module;
 this is convenient for packaging, but also because all the libraries in a single
@@ -537,8 +563,8 @@ add_halide_python_extension_library(my_extension
 
 Note that you must take care to ensure that all of the `add_halide_library`
 targets specified use the same Halide runtime; it may be necessary to use
-`add_halide_runtime`
-to define an explicit runtime that is shared by all the targets:
+`add_halide_runtime` to define an explicit runtime that is shared by all the
+targets:
 
 ```cmake
 add_halide_runtime(my_runtime)
@@ -569,11 +595,10 @@ produce a static library containing the object code, and a C++ header file with
 a forward declaration. `target` specifies a Halide `Target` string describing
 the OS, architecture, features, etc. that should be used for compilation. Any
 other arguments to the command line that don't begin with `-` are presumed to
-name
-`GeneratorParam` values to set.
+name `GeneratorParam` values to set.
 
-There are other flags and options too, of course; use `python3
-/path/to/my/generator.py -help` to see a list with explanations.
+There are other flags and options too, of course; use
+`python3 /path/to/my/generator.py -help` to see a list with explanations.
 
 (Unfortunately, there isn't (yet) a way to produce a Python Extension just by
 running a Generator; the logic for `add_halide_python_extension_library` is
@@ -598,7 +623,7 @@ assert input_buf.dtype == np.uint8
 output_buf = np.empty(input_buf.shape, dtype=input_buf.dtype)
 
 # Note, Python code throws exception for error conditions rather than returning an int
-xor_filter(input_buf, 0xff, output_buf)
+xor_filter(input_buf, 0xFF, output_buf)
 
 # Note also that we can use named arguments for any/all, in the Python manner:
 # xor_filter(input=input_buf, mask=0xff, output=output_buf)
@@ -614,13 +639,134 @@ By default, numpy uses "C-style"
 [row-major](https://docs.scipy.org/doc/numpy-1.13.0/reference/internals.html)
 order, which sounds like the right option for Halide; however, this nomenclature
 assumes the matrix-math convention of ordering axes as `[rows, cols]`, whereas
-Halide (and imaging code in general) generally assumes `[x, y]` (i.e., `[cols,
-rows]`). Thus, what you usually want in Halide is column-major ordering. This
-means numpy arrays, by default, come with the wrong memory layout for Halide.
-But if you construct the numpy arrays yourself (like above), you can pass
-`order='F'` to make numpy use the Halide-compatible memory layout. If you're
-passing in an array constructed somewhere else, the easiest thing to do is to
-`.transpose()` it before passing it to your Halide code.
+Halide (and imaging code in general) generally assumes `[x, y]` (i.e.,
+`[cols, rows]`). Thus, what you usually want in Halide is column-major ordering.
+This means numpy arrays, by default, come with the wrong memory layout for
+Halide. But if you construct the numpy arrays yourself (like above), you can
+pass `order='F'` to make numpy use the Halide-compatible memory layout. If
+you're passing in an array constructed somewhere else, the easiest thing to do
+is to `.transpose()` it before passing it to your Halide code.
+
+### Calling AOT Code Without the Compiler (`halide.runtime`)
+
+The approach above imports a Python extension that was produced at build time by
+`add_halide_python_extension_library`. Sometimes you instead want to load a
+precompiled Halide kernel _dynamically_, at runtime, from an ordinary shared
+library -- and to do so in an environment that does not have the Halide compiler
+(or `libHalide`) installed at all. This is what the `halide.runtime` module is
+for: it is a small, standalone package that can load and call AOT-compiled
+Halide kernels without depending on `libHalide`.
+
+This is primarily useful for deployment. You can compile your pipelines on a
+build machine that has the full Halide toolchain, then ship only the resulting
+kernels plus this tiny runtime, and run them on machines that have neither the
+compiler nor LLVM installed.
+
+The full `halide` distribution depends on `halide-runtime`, so `halide.runtime`
+is available after installing `halide`. It is also published as a separate,
+`libHalide`-free wheel for exactly this deployment case:
+
+```shell
+$ pip install halide-runtime
+$ uv add halide-runtime
+```
+
+The standalone `halide-runtime` distribution contributes only the
+`halide.runtime` subpackage to the implicit `halide` namespace, so importing it
+does not load `libHalide`. When the full `halide` distribution is installed, its
+top-level package initializer loads the compiler normally.
+
+#### Producing a loadable kernel
+
+`halide.runtime` loads a shared library that exports a Halide filter's
+`<name>_argv` and `<name>_metadata` symbols -- the ordinary product of AOT
+compilation. Note that this is _not_ the same artifact as the Python extension
+produced by `add_halide_python_extension_library`, which deliberately hides
+every symbol except its `PyInit_` entry point. Instead, link the AOT library
+into a plain shared module that keeps those symbols visible:
+
+```cmake
+add_halide_library(my_kernel FROM my_generator GENERATOR my_kernel)
+
+# Wrap the static AOT library in a shared module, keeping the filter's
+# _argv/_metadata symbols exported so they can be resolved at load time.
+# (A MODULE library needs at least one source of its own; an empty stub is fine.)
+add_library(my_kernel_module MODULE stub.c)
+target_link_libraries(my_kernel_module PRIVATE
+                      "$<LINK_LIBRARY:WHOLE_ARCHIVE,my_kernel>")
+set_target_properties(my_kernel_module PROPERTIES
+                      PREFIX "" OUTPUT_NAME my_kernel
+                      C_VISIBILITY_PRESET default
+                      CXX_VISIBILITY_PRESET default)
+```
+
+Because `add_halide_library` bundles a Halide runtime into the library by
+default, the resulting shared module is self-contained and, like
+`halide.runtime` itself, has no dependency on `libHalide`.
+
+#### Loading and calling a kernel
+
+Once you have such a library, loading and calling it looks much like using the
+compiled extension above:
+
+```python
+import numpy as np
+import halide.runtime as hlr
+
+# dlopen the shared library and locate the Halide filter inside it. The filter
+# name defaults to the library's file name; pass name=... if it differs.
+kernel = hlr.load("/path/to/my_kernel.so", name="my_kernel")
+
+print(kernel.name)  # "my_kernel"
+print(kernel.target)  # the Target string it was compiled for
+print(kernel.argument_names)  # e.g. ['input', 'offset', 'output']
+
+# `kernel.arguments` gives the full calling convention: one dict per argument,
+# in argv order, with its name, kind ('input_scalar', 'input_buffer', or
+# 'output_buffer'), element type (e.g. 'uint8'), and dimensions (0 for scalars).
+for arg in kernel.arguments:
+    print(
+        arg
+    )  # {'name': 'input', 'kind': 'input_buffer', 'type': 'uint8', 'dimensions': 2}
+
+input_buf = imageio.imread("/path/to/some/file.png")
+output_buf = np.empty(input_buf.shape, dtype=input_buf.dtype)
+
+# Arguments -- inputs, scalars, and the output buffer(s) -- are passed
+# positionally in the order given by kernel.argument_names, or by keyword,
+# in the Python manner:
+kernel(input_buf, np.int32(5), output_buf)
+# kernel(input=input_buf, offset=5, output=output_buf)
+```
+
+As with the compiled extension, Halide does not allocate outputs for you: you
+must pass in a correctly-sized output buffer, and error conditions raise a
+Python exception rather than returning an int.
+
+#### The `halide.runtime.Buffer` type
+
+Any object that supports the Python buffer protocol (such as a numpy array) may
+be passed directly to a kernel. For finer control, `halide.runtime.Buffer` wraps
+such an object as a Halide runtime buffer, without copying:
+
+```python
+buf = hlr.Buffer(np.empty((480, 640), dtype=np.uint8))
+buf.dimensions  # 2
+buf.type  # "uint8"
+buf.shape  # [480, 640]
+
+view = np.asarray(buf)  # a zero-copy view of the same memory
+```
+
+Generated extensions expose these same `Kernel` objects directly. Consequently,
+the same NumPy arrays, `halide.runtime.Buffer` objects, and `halide.Buffer`
+objects can be handed either to a kernel loaded via `halide.runtime.load` or to
+a kernel imported from a generated extension module.
+
+The same memory-order caveats described in the previous section apply here:
+numpy's default row-major layout corresponds to Halide's axes in reverse order,
+so construct your arrays with `order='F'` (or `.transpose()` them) when the axis
+order matters.
 
 ### Advanced Generator-Related Topics
 
@@ -636,11 +782,10 @@ via the build system. To define alias(es) for a Generator, just add the
 @hl.alias(
     xor_generator={"op": "xor"},
     and_generator={"op": "and"},
-    or_generator={"op": "or"}
+    or_generator={"op": "or"},
 )
 @hl.generator("logical_op_generator")
-class LogicalOpGenerator:
-    ...
+class LogicalOpGenerator: ...
 ```
 
 #### Dynamic Inputs and Outputs
@@ -653,13 +798,13 @@ option to pass an offset to be added after the logical operator is done:
 ```python
 import halide as hl
 
-x = hl.Var('x')
-y = hl.Var('y')
+x = hl.Var("x")
+y = hl.Var("y")
 
 _operators = {
-    'xor': lambda a, b: a ^ b,
-    'and': lambda a, b: a & b,
-    'or': lambda a, b: a | b
+    "xor": lambda a, b: a ^ b,
+    "and": lambda a, b: a & b,
+    "or": lambda a, b: a | b,
 }
 
 
@@ -715,8 +860,7 @@ This method is named `call()` and looks like this:
 
 ```python
 @classmethod
-def call(cls, *args, **kwargs):
-    ...
+def call(cls, *args, **kwargs): ...
 ```
 
 It takes the inputs (specified either by-name or by-position in the usual Python
@@ -731,7 +875,7 @@ import LogicalOpFilter
 x, y = hl.Var(), hl.Var()
 
 input_buf = hl.Buffer(hl.UInt(8), [2, 2])
-mask_value = 0x7f
+mask_value = 0x7F
 
 # Inputs by-position
 func_out = LogicalOpFilter.call(input_buf, mask_value)
@@ -740,10 +884,10 @@ func_out = LogicalOpFilter.call(input_buf, mask_value)
 func_out = LogicalOpFilter.call(mask=mask_value, input=input_buf)
 
 # Above again, but with generator_params
-func_out = LogicalOpFilter.call(input_buf, mask_value,
-                                generator_params={"op": "and"})
-func_out = LogicalOpFilter.call(generator_params={"op": "and"},
-                                input=input_buf, mask=mask_value)
+func_out = LogicalOpFilter.call(input_buf, mask_value, generator_params={"op": "and"})
+func_out = LogicalOpFilter.call(
+    generator_params={"op": "and"}, input=input_buf, mask=mask_value
+)
 ```
 
 #### The Lifecycle Of A Generator
@@ -762,9 +906,9 @@ something like this:
   `add_input()` or `add_output()` to dynamically add inputs and/or outputs.
 - If any `Input` or `Output` members were defined with unspecified type or
   dimensions (e.g. `some_input = hl.InputBuffer(None, 3)`), those types and
-  dimensions are filled in from `GeneratorParam` values (e.g.
-  `some_input.type` in this case). If any types or dimensions are left
-  unspecified after this step, an exception will be thrown.
+  dimensions are filled in from `GeneratorParam` values (e.g. `some_input.type`
+  in this case). If any types or dimensions are left unspecified after this
+  step, an exception will be thrown.
 - If the Generator is being invoked via its `call()` method (see below), the
   default values for `Inputs` will be replaced by the values from the argument
   list.
@@ -790,11 +934,11 @@ If you have written C++ Generators in Halide in the past, you might notice some
 features are missing and/or different for Python Generators. Among the
 differences are:
 
-- In C++, you can create a Generator, then call `set_generatorparam_value()`
-  to alter the values of GeneratorParams. In Python, there is no public method
-  to alter a GeneratorParam after the Generator is created; instead, you must
-  pass a dict of GeneratorParam values to the constructor, after which the
-  values are immutable for that Generator instance.
+- In C++, you can create a Generator, then call `set_generatorparam_value()` to
+  alter the values of GeneratorParams. In Python, there is no public method to
+  alter a GeneratorParam after the Generator is created; instead, you must pass
+  a dict of GeneratorParam values to the constructor, after which the values are
+  immutable for that Generator instance.
 - Array Inputs/Outputs: in our experience, they are pretty rarely used, it
   complicates the implementation in nontrivial ways, and the majority of use
   cases for them can all be reasonably supported by dynamically adding inputs or

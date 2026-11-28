@@ -22,7 +22,33 @@ public:
     void add_tests() override {
         if (target.arch == Target::ARM) {
             check_neon_all();
+            check_streaming_accesses();
         }
+    }
+
+    void check_streaming_accesses() {
+        if (target.bits != 64) {
+            return;
+        }
+
+        auto streaming_copy = [&]() {
+            Func f{"f"}, reader{"reader"};
+
+            f(x, y) = in_u8(x);
+            f.compute_root()
+                .vectorize(x, 32)
+                .stream_stores();
+
+            reader(x, y) = f(x, y) + 1;
+            reader.compute_root()
+                .vectorize(x, 32)
+                .stream_loads();
+
+            return reader(x, y);
+        };
+
+        check("ldnp q", 32, streaming_copy());
+        check("stnp q", 32, streaming_copy());
     }
 
     void check_neon_all() {
@@ -228,9 +254,19 @@ public:
             check(arm32 ? "vcvt.f32.s32" : "scvtf", 2 * w, f32(i32_1));
             check(arm32 ? "vcvt.u32.f32" : "fcvtzu", 2 * w, u32(f32_1));
             check(arm32 ? "vcvt.s32.f32" : "fcvtzs", 2 * w, i32(f32_1));
-            // skip the fixed point conversions for now
+            check(arm32 ? "vcvt.f32.u32*#4" : "ucvtf*#4", 2 * w, f32(u32_1) * 0.0625f);
+            check(arm32 ? "vcvt.f32.s32*#4" : "scvtf*#4", 2 * w, f32(i32_1) * 0.0625f);
+            check(arm32 ? "vcvt.f32.s32*#3" : "scvtf*#3", 2 * w, (f32(i32_1) * f32_2) * 0.125f);
+            if (!arm32) {
+                check("scvtf*#32", 2 * w, f64(i64_1) * Internal::make_const(Float(64), 1.0 / 4294967296.0));
+            }
 
             if (!arm32) {
+                check("frinta", 2 * w, round_half_away(f32_1));
+                check("frinta", w, round_half_away(f64_1));
+                check("fcvtas *v", 2 * w, i32(round_half_away(f32_1)));
+                check("fcvtau *v", 2 * w, u32(round_half_away(f32_1)));
+                check("fcvtas *v", 8 * w, i8(round_half_away(f32_1)));
                 check("fcvtmu *v", 2 * w, u32(floor(f32_1)));
                 check("fcvtpu *v", 2 * w, u32(ceil(f32_1)));
                 check("fcvtms *v", 2 * w, i32(floor(f32_1)));
@@ -298,7 +334,7 @@ public:
                 check(arm32 ? "vld1.32" : "ldr", 2 * w, in_f32(x + y));
             }
 
-            if (target.os != Target::IOS && target.os != Target::OSX) {
+            if (target.os != Target::IOS && target.os != Target::MacOS) {
                 // VLD* are not profitable on Apple silicon
 
                 // Even on non-Apple silicon, LLVM occasionally decides it's
@@ -357,6 +393,25 @@ public:
                 check("tbl.16b", 32 * w, in_u8(x * 4));
                 check("tbl.16b", 16 * w, in_i16(x * 4));
                 check("tbl.16b", 16 * w, in_u16(x * 4));
+            }
+
+            if (!arm32) {
+                // Repeating each element of a short vector k times (e.g. from
+                // vectorizing f(x / k)) should be a single tbl per output
+                // vector, not a sequence of dups and unzips.
+                check("tbl", 16 * w, in_u8(x / 8));
+                check("tbl", 16 * w, in_i8(x / 4));
+                check("tbl", 8 * w, in_u16(x / 4));
+
+                // A dense store of such a vector for small k, or k == 4 with
+                // wide types, is better done as an interleaving store.
+                check("st2", 32 * w, in_u8(x / 2));
+                check("st3", 48 * w, in_u8(x / 3));
+                check("st4", 16 * w, in_f32(x / 4));
+            } else {
+                check("vst2.8", 32 * w, in_u8(x / 2));
+                check("vst3.8", 24 * w, in_u8(x / 3));
+                check("vst4.16", 16 * w, in_u16(x / 4));
             }
 
             // VLDM     X       F, D    Load Multiple Registers
@@ -490,6 +545,13 @@ public:
             check(arm32 ? "vmull.s32" : "smull", 2 * w, i64(i32_1) * i32_2);
             check(arm32 ? "vmull.u32" : "umull", 2 * w, u64(u32_1) * u32_2);
 
+            if (!arm32) {
+                // Multi-register widening multiplies of an 8-bit value by a
+                // 16-bit constant should widen whole registers to 16 bits.
+                check("sshll2", 16 * w, i32(i8_1) * 1000);
+                check("ushll2", 16 * w, u32(u8_1) * 1000);
+            }
+
             // integer division by a constant should use fixed point unsigned
             // multiplication, which is done by using a widening multiply
             // followed by a narrowing
@@ -508,7 +570,11 @@ public:
             check(arm32 ? "vneg.s16" : "neg", 4 * w, -i16_1);
             check(arm32 ? "vneg.s32" : "neg", 2 * w, -i32_1);
             check(arm32 ? "vneg.f32" : "fneg", 4 * w, -f32_1);
-            check(arm32 ? "vneg.f64" : "fneg", 2 * w, -f64_1);
+            if (Internal::get_llvm_version() < 230) {
+                check(arm32 ? "vneg.f64" : "fneg", 2 * w, -f64_1);
+            } else {
+                check(arm32 ? "veor" : "fneg", 2 * w, -f64_1);
+            }
 
             // VNMLA    -       F, D    Negative Multiply Accumulate
             // VNMLS    -       F, D    Negative Multiply Subtract

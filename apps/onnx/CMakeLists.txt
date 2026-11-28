@@ -1,5 +1,6 @@
 cmake_minimum_required(VERSION 3.28)
 project(onnx_app)
+add_custom_target(onnx)
 
 enable_testing()
 
@@ -20,6 +21,7 @@ if (NOT ONNX_FOUND)
     message(WARNING "Could NOT find ONNX package config")
     return()
 endif ()
+message(STATUS "Found ONNX: ${ONNX_DIR} (found version \"${ONNX_VERSION}\")")
 
 find_package(Halide REQUIRED)
 
@@ -43,10 +45,10 @@ target_compile_definitions(oclib PUBLIC GOOGLE_PROTOBUF_NO_RTTI)
 add_executable(onnx_converter_test onnx_converter_test.cc)
 target_link_libraries(onnx_converter_test PRIVATE onnx_app::oclib)
 
-add_test(NAME onnx_converter_test
-         COMMAND onnx_converter_test)
+add_test(NAME onnx_converter_test COMMAND onnx_converter_test)
 set_tests_properties(
-    onnx_converter_test PROPERTIES
+    onnx_converter_test
+    PROPERTIES
     LABELS onnx
     PASS_REGULAR_EXPRESSION "Success!"
     SKIP_REGULAR_EXPRESSION "\\[SKIP\\]"
@@ -63,12 +65,12 @@ add_halide_generator(
 add_custom_command(
     OUTPUT test_model.onnx
     COMMAND
-    protobuf::protoc
-    --encode=onnx.ModelProto
-    "--proto_path=${ONNX_INCLUDE_DIR}"
-    "$<SHELL_PATH:${ONNX_PROTO_FILE}>"
-    < "$<SHELL_PATH:${CMAKE_CURRENT_SOURCE_DIR}/test_model_proto.txt>"
-    > test_model.onnx
+        protobuf::protoc
+        --encode=onnx.ModelProto
+        "--proto_path=${ONNX_INCLUDE_DIR}"
+        "$<SHELL_PATH:${ONNX_PROTO_FILE}>"
+        < "$<SHELL_PATH:${CMAKE_CURRENT_SOURCE_DIR}/test_model_proto.txt>"
+        > test_model.onnx
     DEPENDS protobuf::protoc ${ONNX_PROTO_FILE}
     COMMENT "Generating test ONNX model from proto content"
     MAIN_DEPENDENCY ${CMAKE_CURRENT_SOURCE_DIR}/test_model_proto.txt
@@ -77,7 +79,8 @@ add_custom_command(
 
 # Generate static library using halide generator for test onnx model
 add_halide_library(
-    test_model FROM onnx_converter.generator
+    test_model
+    FROM onnx_converter.generator
     GENERATOR onnx_model_generator
     PARAMS model_file_path=${CMAKE_CURRENT_BINARY_DIR}/test_model.onnx
     DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/test_model.onnx
@@ -87,9 +90,9 @@ add_halide_library(
 # Test the generated static library
 add_executable(onnx_converter_generator_test onnx_converter_generator_test.cc)
 target_link_libraries(onnx_converter_generator_test PRIVATE Halide::Runtime test_model)
+add_dependencies(onnx onnx_converter_test onnx_converter_generator_test)
 
-add_test(NAME onnx_converter_generator_test
-         COMMAND onnx_converter_generator_test)
+add_test(NAME onnx_converter_generator_test COMMAND onnx_converter_generator_test)
 set_tests_properties(
     onnx_converter_generator_test
     PROPERTIES
@@ -99,9 +102,13 @@ set_tests_properties(
 )
 
 # Python bindings to convert onnx models to Halide model
-find_package(Python 3 COMPONENTS Interpreter Development.Module)
+find_package(Python 3.12 COMPONENTS Interpreter Development.Module Development.SABIModule)
 if (NOT Python_FOUND)
     message(WARNING "Could NOT find Python")
+    return()
+endif ()
+if (NOT Python_INTERPRETER_ID STREQUAL "Python" OR Python_SOABI MATCHES "(cpython-|cp)[0-9]+t")
+    message(WARNING "ONNX bindings require regular (GIL-enabled) CPython 3.12 or newer.")
     return()
 endif ()
 
@@ -112,16 +119,19 @@ endif ()
 # converts native separators to forward slashes, sidestepping the issue on all
 # CMake versions.
 file(TO_CMAKE_PATH "${Python_SITEARCH}" Python_SITEARCH)
-find_package(pybind11 HINTS "${Python_SITEARCH}")
-if (NOT pybind11_FOUND)
-    message(WARNING "Could NOT find pybind11")
+find_package(nanobind CONFIG HINTS "${Python_SITEARCH}/nanobind/cmake")
+if (NOT nanobind_FOUND OR nanobind_VERSION VERSION_LESS 2.11)
+    message(WARNING "Could NOT find nanobind 2.11 or newer")
     return()
 endif ()
 
-pybind11_add_module(
-    model_cpp model.cpp benchmarking_utils.h common_types.h denormal_disabler.h
+nanobind_add_module(
+    model_cpp
+    STABLE_ABI
+    NB_SUPPRESS_WARNINGS model.cpp benchmarking_utils.h common_types.h denormal_disabler.h
 )
 target_link_libraries(model_cpp PRIVATE Halide::Halide onnx_app::oclib)
+add_dependencies(onnx model_cpp)
 
 add_test(
     NAME model_test
@@ -130,16 +140,17 @@ add_test(
 )
 add_test(
     NAME halide_as_onnx_backend_test
-    COMMAND ${Python_EXECUTABLE} -m unittest ${CMAKE_CURRENT_SOURCE_DIR}/halide_as_onnx_backend_test.py
+    COMMAND
+        ${Python_EXECUTABLE} -m unittest ${CMAKE_CURRENT_SOURCE_DIR}/halide_as_onnx_backend_test.py
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
 )
 set_tests_properties(
-    halide_as_onnx_backend_test
-    model_test
+    halide_as_onnx_backend_test model_test
     PROPERTIES
     LABELS onnx
     PASS_REGULAR_EXPRESSION "OK"
     SKIP_REGULAR_EXPRESSION "\\[SKIP\\]"
-    ENVIRONMENT "PYTHONPATH=$<TARGET_FILE_DIR:model_cpp>;MODEL_AUTOSCHEDULER=$<TARGET_FILE:Halide::Adams2019>"
-    TIMEOUT 120
+    ENVIRONMENT
+        "PYTHONPATH=$<TARGET_FILE_DIR:model_cpp>;MODEL_AUTOSCHEDULER=$<TARGET_FILE:Halide::Adams2019>"
+    TIMEOUT 300  # 5 minutes
 )

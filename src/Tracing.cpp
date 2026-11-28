@@ -26,7 +26,7 @@ struct TraceEventBuilder {
     vector<Expr> coordinates;
     Type type;
     halide_trace_event_code_t event;
-    Expr parent_id, value_index;
+    Expr parent_id, thread_id, value_index;
 
     Expr build() const {
         Expr values = Call::make(type_of<void *>(), Call::make_struct,
@@ -37,6 +37,10 @@ struct TraceEventBuilder {
         if (!idx.defined()) {
             idx = 0;
         }
+        Expr tid = thread_id;
+        if (!tid.defined()) {
+            tid = 0;
+        }
 
         // Note: if these arguments are changed in any meaningful way,
         // VectorizeLoops will likely need attention; it does nontrivial
@@ -45,11 +49,25 @@ struct TraceEventBuilder {
                              values, coords,
                              (int)type.code(), type.bits(), type.lanes(),
                              (int)event,
-                             parent_id, idx, (int)coordinates.size(),
+                             parent_id, tid, idx, (int)coordinates.size(),
                              trace_tag_expr};
-        return Call::make(Int(32), Call::trace, args, Call::Extern);
+        Expr id = Call::make(Int(32), Call::trace, args, Call::Extern);
+        // The runtime already called halide_error_trace_failed, we just need to
+        // plumb through the return code, which is passed as a negative trace id.
+        return Call::make(Int(32), Call::require, {id >= 0, id, id}, Call::Intrinsic);
     }
 };
+
+vector<Expr> pure_box_coordinates(const Function &f) {
+    vector<Expr> coords;
+    for (const auto &arg : f.args()) {
+        Expr min = Variable::make(Int(32), f.name() + ".s0." + arg + ".min");
+        Expr max = Variable::make(Int(32), f.name() + ".s0." + arg + ".max");
+        coords.push_back(min);
+        coords.push_back((max + 1) - min);
+    }
+    return coords;
+}
 
 class InjectTracing : public IRMutator {
 public:
@@ -69,9 +87,10 @@ public:
         : env(e),
           trace_all_loads(t.has_feature(Target::TraceLoads)),
           trace_all_stores(t.has_feature(Target::TraceStores)),
-          // Set trace_all_realizations to true if either trace_loads or trace_stores is on too:
-          // They don't work without trace_all_realizations being on (and the errors are missing symbol mysterious nonsense).
-          trace_all_realizations(t.features_any_of({Target::TraceLoads, Target::TraceStores, Target::TraceRealizations})) {
+          // TraceLoads and TraceStores imply TraceRealizations (see
+          // set_implied_features), because tracing loads or stores doesn't work
+          // without the enclosing realization begin/end events.
+          trace_all_realizations(t.has_feature(Target::TraceRealizations)) {
     }
 
 private:
@@ -211,12 +230,61 @@ protected:
                 }
             }
 
-            stmt = Provide::make(op->name, traces, args, op->predicate);
+            stmt = op->with(traces, args, op->predicate);
             for (const auto &p : lets) {
                 stmt = LetStmt::make(p.first, p.second, stmt);
             }
         }
         return stmt;
+    }
+
+    Stmt trace_parallel_task(const string &task_name, Stmt body,
+                             const vector<Expr> &coordinates) {
+        const Stmt original = body;
+        const string task_stack = unique_name("parallel_task");
+        {
+            ScopedValue new_func{call_stack, task_stack};
+            body = mutate(body);
+        }
+        if (body.same_as(original)) {
+            return body;
+        }
+
+        TraceEventBuilder builder;
+        builder.func = task_name;
+        builder.coordinates = coordinates;
+        builder.parent_id = Variable::make(Int(32), call_stack + ".trace_id");
+        builder.thread_id = Call::make(Int(32), "halide_current_thread_id", {}, Call::Extern);
+        builder.event = halide_trace_begin_parallel_task;
+        Expr begin_task = builder.build();
+
+        builder.parent_id = Variable::make(Int(32), task_stack + ".trace_id");
+        builder.thread_id = Expr();
+        builder.event = halide_trace_end_parallel_task;
+        Expr end_task = builder.build();
+
+        return LetStmt::make(task_stack + ".trace_id", begin_task,
+                             Block::make(std::move(body), Evaluate::make(end_task)));
+    }
+
+    Stmt visit(const For *op) override {
+        Expr min = mutate(op->min);
+        Expr max = mutate(op->max);
+
+        Stmt body;
+        if (op->for_type == ForType::Parallel) {
+            const Expr extent = max - min + 1;
+            body = trace_parallel_task(op->name, op->body, {min, extent});
+        } else {
+            body = mutate(op->body);
+        }
+
+        if (min.same_as(op->min) &&
+            max.same_as(op->max) &&
+            body.same_as(op->body)) {
+            return op;
+        }
+        return op->with(min, max, body);
     }
 
     Stmt visit(const Realize *op) override {
@@ -234,9 +302,7 @@ protected:
                 Stmt _keep_alive = IRMutator::visit(op);
                 op = _keep_alive.as<Realize>();
                 internal_assert(op);
-                return Realize::make(op->name, op->types, op->memory_type, op->bounds, op->condition,
-                                     LetStmt::make(op->name + ".trace_id", 0,
-                                                   op->body));
+                return op->with(op->bounds, op->condition, LetStmt::make(op->name + ".trace_id", 0, op->body));
             } else {
                 return IRMutator::visit(op);
             }
@@ -273,9 +339,7 @@ protected:
         builder.parent_id = Variable::make(Int(32), op->name + ".trace_id");
         Expr call_after = builder.build();
 
-        return Realize::make(op->name, op->types, op->memory_type, op->bounds, op->condition,
-                             LetStmt::make(op->name + ".trace_id", call_before,
-                                           Block::make(op->body, Evaluate::make(call_after))));
+        return op->with(op->bounds, op->condition, LetStmt::make(op->name + ".trace_id", call_before, Block::make(op->body, Evaluate::make(call_after))));
     }
 
     Stmt visit(const ProducerConsumer *op) override {
@@ -304,13 +368,7 @@ protected:
         builder.func = op->name;
 
         // Use the size of the pure step
-        for (const auto &arg : f.args()) {
-            Expr min = Variable::make(Int(32), op->name + ".s0." + arg + ".min");
-            Expr max = Variable::make(Int(32), op->name + ".s0." + arg + ".max");
-            Expr extent = (max + 1) - min;
-            builder.coordinates.push_back(min);
-            builder.coordinates.push_back(extent);
-        }
+        builder.coordinates = pure_box_coordinates(f);
 
         builder.parent_id = Variable::make(Int(32), call_stack + ".trace_id");
         builder.event = (op->is_producer ? halide_trace_produce : halide_trace_consume);
@@ -320,14 +378,26 @@ protected:
         builder.event = (op->is_producer ? halide_trace_end_produce : halide_trace_end_consume);
         Expr end_op_call = builder.build();
 
-        return LetStmt::make(op->name + ".trace_id", begin_op_call,
-                             ProducerConsumer::make(op->name, op->is_producer,
-                                                    Block::make(
-                                                        op->body,
-                                                        Evaluate::make(end_op_call))));
+        // Both events go inside the node, so that they are skipped together
+        // if a later pass makes the body conditional.
+        return op->with(LetStmt::make(op->name + ".trace_id", begin_op_call,
+                                      Block::make(op->body, Evaluate::make(end_op_call))));
     }
 };
 }  // namespace
+
+Stmt make_trace_bounds_required(const Function &f, const Expr &parent_id,
+                                const Target &t) {
+    if (!(f.is_tracing_bounds_required() || t.has_feature(Target::TraceBoundsRequired))) {
+        return Stmt();
+    }
+    TraceEventBuilder builder;
+    builder.func = f.name();
+    builder.coordinates = pure_box_coordinates(f);
+    builder.parent_id = parent_id;
+    builder.event = halide_trace_bounds_required;
+    return Evaluate::make(builder.build());
+}
 
 Stmt inject_tracing(Stmt s, const string &pipeline_name, bool trace_pipeline,
                     const map<string, Function> &env, const vector<Function> &outputs,
@@ -350,7 +420,7 @@ Stmt inject_tracing(Stmt s, const string &pipeline_name, bool trace_pipeline,
     }
 
     // Inject tracing calls
-    s = tracing.mutate(s);
+    s = tracing(s);
 
     // Strip off the dummy realize blocks
     s = mutate_with(s, [&](auto *self, const Realize *op) {
@@ -362,7 +432,13 @@ Stmt inject_tracing(Stmt s, const string &pipeline_name, bool trace_pipeline,
         return self->visit_base(op);
     });
 
-    if (!s.same_as(original) || trace_pipeline || t.has_feature(Target::TracePipeline)) {
+    bool trace_bounds_required = t.has_feature(Target::TraceBoundsRequired);
+    for (const auto &[name, f] : env) {
+        trace_bounds_required |= f.is_tracing_bounds_required();
+    }
+
+    if (!s.same_as(original) || trace_pipeline || trace_bounds_required ||
+        t.has_feature(Target::TracePipeline)) {
         // Add pipeline start and end events
         TraceEventBuilder builder;
         builder.func = pipeline_name;
@@ -376,6 +452,12 @@ Stmt inject_tracing(Stmt s, const string &pipeline_name, bool trace_pipeline,
         Expr pipeline_end = builder.build();
 
         s = Block::make(s, Evaluate::make(pipeline_end));
+
+        if (trace_bounds_required) {
+            Expr marker = Call::make(Int(32), Call::trace_bounds_required_marker,
+                                     {builder.parent_id}, Call::Intrinsic);
+            s = Block::make(Evaluate::make(marker), s);
+        }
 
         // All trace_tag events go at the start, immediately after begin_pipeline.
         // For a given realization/input/output, we output them in the order

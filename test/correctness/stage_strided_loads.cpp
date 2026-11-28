@@ -56,16 +56,6 @@ public:
 } checker;
 
 int main(int argc, char **argv) {
-    // LLVM 20 is missing llvm.vector.deinterleave4 for SVE and LLVM 21
-    // asserts (getFixedValue on scalable TypeSize). Fixed in LLVM 22 by:
-    // https://github.com/llvm/llvm-project/commit/d1500d12be60 (PR #169764)
-    if (Internal::get_llvm_version() < 220 &&
-        get_jit_target_from_environment().has_feature(Target::SVE2)) {
-        printf("[SKIP] LLVM %d has known SVE backend bugs for this test.\n",
-               Internal::get_llvm_version());
-        return 0;
-    }
-
     ImageParam buf(Float(32), 1, "buf");
 
     {
@@ -200,7 +190,7 @@ int main(int argc, char **argv) {
     {
         Func f;
         Var x;
-        f(x) = buf(17 * x) + buf(17 * x + 15);
+        f(x) = buf(50 * x) + buf(50 * x + 15);
         f.vectorize(x, 16, TailStrategy::RoundUp);
 
         checker.check_not(f, 0);

@@ -21,8 +21,10 @@ Expr Simplify::visit(const Max *op, ExprInfo *info) {
     if (max_info.bounds.is_single_point()) {
         // This is possible when, for example, the largest number in the type
         // that satisfies the alignment of the left-hand-side is smaller than
-        // the min value of the right-hand-side.
-        return make_const(op->type, max_info.bounds.min, nullptr);
+        // the min value of the right-hand-side. Reinferring the info can
+        // potentially give us something tighter than what was computed above if
+        // it's a large uint64.
+        return make_const(op->type, max_info.bounds.min, info);
     }
 
     auto strip_likely = [](const Expr &e) {
@@ -56,8 +58,26 @@ Expr Simplify::visit(const Max *op, ExprInfo *info) {
         std::swap(a_info, b_info);
     }
 
+    // Or when the facts learned higher up in the IR, or the shapes of the two
+    // sides, order them. One lookup answers for both sides.
+    {
+        ConstantInterval d = known_difference(a.get(), b.get());
+        if (d.min_defined && d.min >= 0) {
+            if (info) {
+                *info = a_info;
+            }
+            return a;
+        }
+        if (d.max_defined && d.max <= 0) {
+            if (info) {
+                *info = b_info;
+            }
+            return b;
+        }
+    }
+
     int lanes = op->type.lanes();
-    auto rewrite = IRMatcher::rewriter(IRMatcher::max(a, b), op->type);
+    auto rewrite = IRMatcher::rewriter(IRMatcher::max(a, b), op->type, this);
 
     if (rewrite(max(IRMatcher::Overflow(), x), a) ||
         rewrite(max(x, IRMatcher::Overflow()), b)) {
@@ -65,10 +85,10 @@ Expr Simplify::visit(const Max *op, ExprInfo *info) {
         return rewrite.result;
     }
 
+    // Cases where one side dominates. All of these must reduce to a or b in the
+    // RHS for ExprInfo to update correctly.
     if (EVAL_IN_LAMBDA  //
         (rewrite(max(x, x), a) ||
-         rewrite(max(c0, c1), fold(max(c0, c1))) ||
-         // Cases where one side dominates:
          rewrite(max(x, c0), b, is_max_value(c0)) ||
          rewrite(max(x, c0), a, is_min_value(c0)) ||
          rewrite(max((x / c0) * c0, x), b, c0 > 0) ||
@@ -112,9 +132,9 @@ Expr Simplify::visit(const Max *op, ExprInfo *info) {
 
          (no_overflow(op->type) &&
           (rewrite(max(ramp(x, y, lanes), broadcast(z, lanes)), a,
-                   can_prove(x + y * (lanes - 1) >= z && x >= z, this)) ||
+                   can_prove(x + y * (lanes - 1) >= z && x >= z)) ||
            rewrite(max(ramp(x, y, lanes), broadcast(z, lanes)), b,
-                   can_prove(x + y * (lanes - 1) <= z && x <= z, this)) ||
+                   can_prove(x + y * (lanes - 1) <= z && x <= z)) ||
            // Compare x to a stair-step function in x
            rewrite(max(((x + c0) / c1) * c1 + c2, x), a, c1 > 0 && c0 + c2 >= c1 - 1) ||
            rewrite(max(x, ((x + c0) / c1) * c1 + c2), b, c1 > 0 && c0 + c2 >= c1 - 1) ||
@@ -148,16 +168,17 @@ Expr Simplify::visit(const Max *op, ExprInfo *info) {
             // than just applying max to two constant intervals.
             if (rewrite.result.same_as(a)) {
                 info->intersect(a_info);
-            } else if (rewrite.result.same_as(b)) {
+            } else {
+                internal_assert(rewrite.result.same_as(b));
                 info->intersect(b_info);
             }
         }
-
         return rewrite.result;
     }
 
     if (EVAL_IN_LAMBDA  //
-        (rewrite(max(max(x, c0), c1), max(x, fold(max(c0, c1)))) ||
+        (rewrite(max(c0, c1), fold(max(c0, c1))) ||
+         rewrite(max(max(x, c0), c1), max(x, fold(max(c0, c1)))) ||
          rewrite(max(max(x, c0), y), max(max(x, y), c0)) ||
          rewrite(max(max(x, y), max(x, z)), max(max(y, z), x)) ||
          rewrite(max(max(y, x), max(x, z)), max(max(y, z), x)) ||
@@ -201,6 +222,7 @@ Expr Simplify::visit(const Max *op, ExprInfo *info) {
          rewrite(max(z, select(x, y, min(z, w))), select(x, max(z, y), z)) ||
 
          rewrite(max(select(x, y, z), select(x, w, u)), select(x, max(y, w), max(z, u))) ||
+         rewrite(max(select(x, y, z), select(x, w, u) / c0), select(x, max(y, w / c0), max(z, u / c0))) ||
          rewrite(max(select(x, max(z, y), w), z), max(select(x, y, w), z)) ||
          rewrite(max(select(x, max(z, y), w), y), max(select(x, z, w), y)) ||
          rewrite(max(select(x, w, max(z, y)), z), max(select(x, w, y), z)) ||
@@ -212,9 +234,27 @@ Expr Simplify::visit(const Max *op, ExprInfo *info) {
          rewrite(max(slice(x, c0, c1, c2), slice(y, c0, c1, c2)), slice(max(x, y), c0, c1, c2), c2 > 1 && lanes_of(x) == lanes_of(y)) ||
          rewrite(max(slice(x, c0, c1, c2), max(slice(y, c0, c1, c2), z)), max(slice(max(x, y), c0, c1, c2), z), c2 > 1 && lanes_of(x) == lanes_of(y)) ||
          rewrite(max(slice(x, c0, c1, c2), max(z, slice(y, c0, c1, c2))), max(slice(max(x, y), c0, c1, c2), z), c2 > 1 && lanes_of(x) == lanes_of(y)) ||
+         rewrite(max(transpose(x, c0), transpose(y, c0)), transpose(max(x, y), c0)) ||
 
          (no_overflow(op->type) &&
-          (rewrite(max(max(x, y) + c0, x), max(x, y + c0), c0 < 0) ||
+          (rewrite(max(min(x, c0), min(y, c1) + c2), min(max(x, y + c2), c0), c0 == c1 + c2) ||
+           rewrite(max(min(x + c0, y), min(x, y) + c1), min(x + c0, y), c1 <= c0 && c1 <= 0) ||
+           rewrite(max(min(y, x + c0), min(y, x) + c1), min(y, x + c0), c1 <= c0 && c1 <= 0) ||
+           rewrite(max(min(x + c0, y), min(x, y) + c1), min(x, y) + c1, c0 <= c1 && 0 <= c1) ||
+           rewrite(max(min(y, x + c0), min(y, x) + c1), min(y, x) + c1, c0 <= c1 && 0 <= c1) ||
+           rewrite(max(min(x + c0, y), min(x + c2, y) + c1), min(x + c0, y), c1 + c2 <= c0 && c1 <= 0) ||
+           rewrite(max(min(y, x + c0), min(y, x + c2) + c1), min(y, x + c0), c1 + c2 <= c0 && c1 <= 0) ||
+           rewrite(max(min(x + c0, y), min(x + c2, y) + c1), min(x + c2, y) + c1, c0 <= c1 + c2 && 0 <= c1) ||
+           rewrite(max(min(y, x + c0), min(y, x + c2) + c1), min(y, x + c2) + c1, c0 <= c1 + c2 && 0 <= c1) ||
+           rewrite(max(x, select(y, x + c0, z)), select(y, x, max(x, z)), c0 < 0) ||
+           rewrite(max(x, select(y, x + c0, z)), select(y, x + c0, max(x, z)), c0 > 0) ||
+           rewrite(max(select(x, y + c0, z), y), select(x, y, max(y, z)), c0 < 0) ||
+           rewrite(max(select(x, y + c0, z), y), select(x, y + c0, max(y, z)), c0 > 0) ||
+
+           rewrite(max(max(x, y) + c0, x), max(x, y + c0), c0 < 0) ||
+           rewrite(max(max(x, y + z), (w + z) + u), max(x, max(y, w + u) + z)) ||
+           rewrite(max(max(y + z, x), (w + z) + u), max(x, max(y, w + u) + z)) ||
+
            rewrite(max(max(x, y) + c0, x), max(x, y) + c0, c0 > 0) ||
            rewrite(max(max(y, x) + c0, x), max(y + c0, x), c0 < 0) ||
            rewrite(max(max(y, x) + c0, x), max(y, x) + c0, c0 > 0) ||
@@ -233,6 +273,14 @@ Expr Simplify::visit(const Max *op, ExprInfo *info) {
            rewrite(max(max(x, y), x + c0), max(x, y), c0 < 0) ||
            rewrite(max(max(y, x), x + c0), max(y, x + c0), c0 > 0) ||
            rewrite(max(max(y, x), x + c0), max(y, x), c0 < 0) ||
+           rewrite(max(max(x + c0, y), x), max(x + c0, y), c0 > 0) ||
+           rewrite(max(max(x + c0, y), x), max(x, y), c0 < 0) ||
+           rewrite(max(max(y, x + c0), x), max(y, x + c0), c0 > 0) ||
+           rewrite(max(max(y, x + c0), x), max(y, x), c0 < 0) ||
+           rewrite(max(x, max(x + c0, y)), max(x + c0, y), c0 > 0) ||
+           rewrite(max(x, max(x + c0, y)), max(x, y), c0 < 0) ||
+           rewrite(max(x, max(y, x + c0)), max(y, x + c0), c0 > 0) ||
+           rewrite(max(x, max(y, x + c0)), max(x, y), c0 < 0) ||
 
            rewrite(max(x + y, x + z), x + max(y, z)) ||
            rewrite(max(x + y, z + x), x + max(y, z)) ||
@@ -273,6 +321,18 @@ Expr Simplify::visit(const Max *op, ExprInfo *info) {
 
            rewrite(max(y - x, z - x), max(y, z) - x) ||
            rewrite(max(x - y, x - z), x - min(y, z)) ||
+           rewrite(max(x - y, x + z), x - min(y, 0 - z)) ||
+           rewrite(max(max(x, y) - x, 0), max(y - x, 0)) ||
+           rewrite(max(max(x, y) - y, 0), max(x - y, 0)) ||
+           rewrite(max(max(x, y) - max(z, x), 0), max(y - max(z, x), 0)) ||
+           rewrite(max(max(x, y) - max(z, y), 0), max(x - max(z, y), 0)) ||
+           rewrite(max(max(x, y) - max(x, z), 0), max(y - max(x, z), 0)) ||
+           rewrite(max(max(x, y) - max(y, z), 0), max(x - max(y, z), 0)) ||
+           rewrite(max(max(x, c0) - max(y, c1), c2), max(x - max(y, c1), c2), c0 <= c1 + c2) ||
+           rewrite(max(min(x + c0, y), x), x, c0 < 0) ||
+           rewrite(max(max((y + c0) / c1, x) * c1, y + c2), max(x * c1, y + c2), c1 > 0 && c0 <= c2) ||
+           rewrite(max(max((y + c0) / c1, x) * c1 + c2, y), max(x * c1 + c2, y), c1 > 0 && c0 + c2 <= 0) ||
+           rewrite(max(max((y + c0) / c1, x) * c1, y), max(x * c1, y), c1 > 0 && c0 <= 0) ||
            rewrite(max(x - y, (z - y) + w), max(x, z + w) - y) ||
            rewrite(max(x - y, w + (z - y)), max(x, w + z) - y) ||
 

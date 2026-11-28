@@ -1,10 +1,10 @@
 #ifndef HALIDE_LLVM_HEADERS_H
 #define HALIDE_LLVM_HEADERS_H
 
-#if LLVM_VERSION >= 210
+#if LLVM_VERSION >= 220
 // We're good to go
 #else
-#error "Compiling Halide requires LLVM 21.0 or newer"
+#error "Compiling Halide requires LLVM 22.0 or newer"
 #endif
 
 // No msvc warnings from llvm headers please
@@ -31,6 +31,7 @@
 #include <llvm/ADT/StringRef.h>
 #include <llvm/ADT/Twine.h>
 #include <llvm/Analysis/AliasAnalysis.h>
+#include <llvm/Analysis/RuntimeLibcallInfo.h>
 #include <llvm/Analysis/TargetLibraryInfo.h>
 #include <llvm/Analysis/TargetTransformInfo.h>
 #include <llvm/Bitcode/BitcodeReader.h>
@@ -53,6 +54,9 @@
 #ifdef WITH_HEXAGON
 #include <llvm/IR/IntrinsicsHexagon.h>
 #endif
+#ifdef WITH_X86
+#include <llvm/IR/IntrinsicsX86.h>
+#endif
 #include <llvm/IR/LegacyPassManager.h>
 #include <llvm/IR/MDBuilder.h>
 #include <llvm/IR/Metadata.h>
@@ -72,9 +76,13 @@
 #include <llvm/Support/CommandLine.h>
 #include <llvm/Support/DataExtractor.h>
 #include <llvm/Support/DynamicLibrary.h>
+#include <llvm/Support/Endian.h>
 #include <llvm/Support/ErrorHandling.h>
 #include <llvm/Support/FileSystem.h>
 #include <llvm/Support/FormattedStream.h>
+#if LLVM_VERSION >= 240
+#include <llvm/Support/LibraryOptionsContext.h>
+#endif
 #include <llvm/Support/TargetSelect.h>
 #include <llvm/Support/TypeSize.h>
 #include <llvm/Support/raw_os_ostream.h>
@@ -92,9 +100,6 @@
 #include <llvm/Transforms/Utils/ModuleUtils.h>
 #include <llvm/Transforms/Utils/RelLookupTableConverter.h>
 #include <llvm/Transforms/Utils/SymbolRewriter.h>
-#if LLVM_VERSION >= 220
-#include "llvm/Analysis/RuntimeLibcallInfo.h"
-#endif
 
 // IWYU pragma: end_exports
 

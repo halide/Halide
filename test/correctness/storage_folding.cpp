@@ -166,7 +166,7 @@ int main(int argc, char **argv) {
         f.store_root().compute_at(g, y).fold_storage(y, 3);
         g.specialize(g.output_buffer().width() > 4).vectorize(x, 4);
 
-        // Make sure that explict storage folding happens, even if
+        // Make sure that explicit storage folding happens, even if
         // there are multiple producers of the folded buffer. Note the
         // automatic storage folding refused to fold this (the case
         // above).
@@ -176,6 +176,30 @@ int main(int argc, char **argv) {
         size_t expected_size = 101 * 3 * sizeof(int);
         if (!check_expected_mallocs({expected_size})) {
             return 1;
+        }
+    }
+
+    {
+        Func f, g;
+
+        f(x, y) = x + y;
+        g(x, y) = f(x - 1, y + 1) + f(x, y - 1);
+        f.store_root().compute_at(g, y).fold_storage(y, 3);
+        g.specialize(g.output_buffer().width() > 4).vectorize(x, 4);
+
+        // As above, but taking the unspecialized branch, which must also
+        // be folded. The output is tall enough that indexing the folded
+        // allocation without folding would run far out of bounds.
+
+        Buffer<int> im = g.realize({4, 100000});
+        for (int y = 0; y < im.height(); y++) {
+            for (int x = 0; x < im.width(); x++) {
+                int correct = 2 * (x + y) - 1;
+                if (im(x, y) != correct) {
+                    printf("im(%d, %d) = %d instead of %d\n", x, y, im(x, y), correct);
+                    return 1;
+                }
+            }
         }
     }
 

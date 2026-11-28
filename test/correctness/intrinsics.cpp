@@ -92,6 +92,7 @@ void check_intrinsics_over_range() {
                 {mul_shift_right(a_expr, b_expr, t_bits), mul_shift_right<T>(a, b, t_bits)},
                 {rounding_mul_shift_right(a_expr, b_expr, t_bits - 1), rounding_mul_shift_right<T>(a, b, t_bits - 1)},
                 {rounding_mul_shift_right(a_expr, b_expr, t_bits), rounding_mul_shift_right<T>(a, b, t_bits)},
+                {rounding_mul_shift_right(a_expr, b_expr, 0), mul_shift_right<T>(a, b, 0)},
             };
             for (const auto &p : multiply_intrinsics_with_reference_answer) {
                 if (a < std::numeric_limits<int>::min() || a > std::numeric_limits<int>::max() ||
@@ -117,7 +118,7 @@ Var x;
 Expr make_leaf(Type t, const char *name) {
     return Load::make(t, name, Ramp::make(x, 1, t.lanes()),
                       Buffer<>{}, Parameter{},
-                      const_true(t.lanes()), ModulusRemainder{});
+                      const_true(t.lanes()), ModulusRemainder{}, false);
 }
 
 int main(int argc, char **argv) {
@@ -141,8 +142,27 @@ int main(int argc, char **argv) {
     Expr i32y = make_leaf(Int(32, 4), "i32y");
     Expr f16x = make_leaf(Float(16, 4), "f16x");
     Expr f16y = make_leaf(Float(16, 4), "f16y");
+    Expr bf16x = make_leaf(BFloat(16, 4), "bf16x");
+    Expr bf16y = make_leaf(BFloat(16, 4), "bf16y");
     Expr f32x = make_leaf(Float(32, 4), "f32x");
     Expr f32y = make_leaf(Float(32, 4), "f32y");
+
+    // Check fixed-point to float conversions.
+    auto fixed_to_float = [](const Expr &x, int k, int float_bits = -1) {
+        Type t = Float(float_bits < 0 ? x.type().bits() : float_bits, x.type().lanes());
+        return Call::make(t, Call::fixed_to_float, {x, make_const(x.type().with_code(halide_type_uint), k)}, Call::PureIntrinsic);
+    };
+    check(f32(i32x) * 0.0625f, fixed_to_float(i32x, 4));
+    check(f32(u32x) * 0.5f, fixed_to_float(u32x, 1));
+    check(f32(i32x) * (1.0f / 4294967296.0f), fixed_to_float(i32x, 32));
+    check(f32(i16x) * 0.0625f, fixed_to_float(i16x, 4, 32));
+    check((f32(i32x) * f32y) * 0.125f, f32y * fixed_to_float(i32x, 3));
+    check((f32y * f32(i32x)) * 0.125f, f32y * fixed_to_float(i32x, 3));
+    check(((f32(i32x) * f32y) * f32y) * 0.125f,
+          f32y * (f32y * fixed_to_float(i32x, 3)));
+    check(f32(i32x) * 0.75f, f32(i32x) * 0.75f);
+    check(f32(i32x) * 2.0f, f32(i32x) * 2.0f);
+    check(f32(i32x) * (1.0f / 8589934592.0f), f32(i32x) * (1.0f / 8589934592.0f));
 
     // Check powers of two multiply/divide rewritten to shifts.
     check(i8x * 2, i8x << 1);
@@ -172,6 +192,14 @@ int main(int argc, char **argv) {
     check(i32(i8x) * i8y, i32(widening_mul(i8x, i8y)));
     check(u32(u8x) * u8y, u32(widening_mul(u8x, u8y)));
     check(f32(f16x) * f32(f16y), widening_mul(f16x, f16y));
+    // bfloat16 widens to float32 (Type::widen special-cases it), so
+    // f32(bf16) * f32(bf16) is a genuine widening multiply, just like the
+    // float16 case above. This exercises match_bits with a bfloat operand:
+    // it must widen bfloat16 to a regular float, never to a (non-codegen-able)
+    // bfloat32. See test/fuzz/lossless_cast.cpp for the width-mismatched case.
+    check(f32(bf16x) * f32(bf16y), widening_mul(bf16x, bf16y));
+    check(f32(i8x) * f32(i8y), f32(widening_mul(i8x, i8y)));
+    check(f32(u8x) * f32(u8y), f32(widening_mul(u8x, u8y)));
 
     // Check mixed float/int promotion
     check(widening_mul(i8x, f16y), widening_mul(f16(i8x), f16y));
@@ -346,6 +374,11 @@ int main(int argc, char **argv) {
     check_intrinsics_over_range<int32_t>();
     check_intrinsics_over_range<uint32_t>();
 
+    // Signed integer overflow on the RHS of a shift used to cause infinite
+    // recursion (issue #9108)
+    Expr e = simplify(i32x << (i32x << 67));
+    check(e, e);
+
     // The intrinsics-matching pass substitutes in widening lets. At
     // one point this caused a missing symbol bug for the code below
     // due to a subexpression not getting mutated.
@@ -403,6 +436,43 @@ int main(int argc, char **argv) {
         f(x) = widening_mul(q(x), s(x));
 
         f.compile_jit();
+    }
+
+    // A widening op with a bfloat16 operand narrower than the other operand
+    // used to crash codegen: match_bits widened the bfloat16 with with_bits,
+    // producing a bfloat32 (there is no such type). It must widen to a regular
+    // float32 instead.
+    {
+        Func f, q, s;
+        q(x) = cast(BFloat(16), 1.0f);
+        s(x) = cast(Float(32), 1.0f);
+        f(x) = widening_mul(q(x), s(x));
+
+        f.compile_jit();
+    }
+
+    // Lowering a widening op widens a broadcast operand's value, not the
+    // vector (as the simplifier would), so codegen emits no vector extension
+    // of a splat.
+    {
+        Expr s = Variable::make(UInt(16), "s");
+        Expr v = Variable::make(UInt(8, 2), "v");
+        auto check_lowered = [](const Expr &e, const Expr &expected) {
+            Expr result = lower_intrinsics(e);
+            if (!equal(result, expected)) {
+                std::cerr << "failure!\n"
+                          << "test: " << e << "\n"
+                          << "result: " << result << "\n"
+                          << "expected: " << expected << "\n";
+                abort();
+            }
+        };
+        check_lowered(widen_right_mul(u32x, Broadcast::make(s, 4)),
+                      u32x * Broadcast::make(u32(s), 4));
+        check_lowered(widening_mul(u16x, Broadcast::make(s, 4)),
+                      u32(u16x) * Broadcast::make(u32(s), 4));
+        check_lowered(widen_right_add(u16x, Broadcast::make(v, 2)),
+                      u16x + Broadcast::make(u16(v), 2));
     }
 
     printf("Success!\n");

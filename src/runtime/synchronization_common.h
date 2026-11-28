@@ -92,22 +92,58 @@ ALWAYS_INLINE void if_tsan_post_signal(void *) {
 
 }  // namespace
 
-class spin_control {
-    // Everyone says this should be 40. Have not measured it.
-    int spin_count = 40;
+// The process-wide keep-awake reference count; see
+// halide_thread_pool_keep_awake. It lives outside work_queue so that
+// halide_shutdown_thread_pool, which resets work_queue, doesn't drop
+// references that are still held.
+WEAK int keep_awake_count = 0;
 
-public:
-    ALWAYS_INLINE bool should_spin() {
-        if (spin_count > 0) {
-            spin_count--;
+// Spin-wait budgets, in polls. Each poll executes halide_spin_pause, which is
+// about 15ns on recent x86. Waiting threads (idle thread pool workers and
+// contended mutexes) spin for about 30us before sleeping. While the keep-awake
+// count is held they spin for a few milliseconds instead.
+// That is a backstop against leaked references and against taking cores from
+// other thread pools for long periods: waking a thread costs tens of
+// microseconds, so once a thread has been idle for a few milliseconds,
+// spinning any longer saves at most about 1% of the idle time.
+#ifndef HALIDE_THREAD_POOL_SPIN_POLLS
+#define HALIDE_THREAD_POOL_SPIN_POLLS (1 << 11)
+#endif
+#ifndef HALIDE_THREAD_POOL_KEEP_AWAKE_MAX_POLLS
+#define HALIDE_THREAD_POOL_KEEP_AWAKE_MAX_POLLS (1 << 18)
+#endif
+constexpr int spin_polls = HALIDE_THREAD_POOL_SPIN_POLLS;
+constexpr int keep_awake_max_polls = HALIDE_THREAD_POOL_KEEP_AWAKE_MAX_POLLS;
+
+// Spinning threads yield about once per millisecond. Yielding more often keeps
+// two threads that share a core both looking cache-hot to the OS scheduler,
+// which then never migrates either of them to an idle core.
+constexpr int polls_per_yield = 1 << 16;
+
+ALWAYS_INLINE bool keep_awake_held() {
+    int count;
+    atomic_load_relaxed(&keep_awake_count, &count);
+    return count > 0;
+}
+
+// Poll done() until it returns true. Gives up after spin_polls polls, or,
+// while the keep-awake count is held and keep_awake is true, after
+// keep_awake_max_polls polls. Returns the final value of done().
+template<typename Fn>
+ALWAYS_INLINE bool spin_until(Fn done, bool keep_awake = true) {
+    for (int i = 0;
+         i < spin_polls || (keep_awake && i < keep_awake_max_polls && keep_awake_held());
+         i++) {
+        if (done()) {
+            return true;
         }
-        return spin_count > 0;
+        halide_spin_pause();
+        if ((i + 1) % polls_per_yield == 0) {
+            halide_thread_yield();
+        }
     }
-
-    ALWAYS_INLINE void reset() {
-        spin_count = 40;
-    }
-};
+    return done();
+}
 
 // Low order two bits are used for locking state,
 static constexpr uint8_t lock_bit = 0x01;
@@ -176,7 +212,7 @@ public:
 };
 
 WEAK void word_lock::lock_full() {
-    spin_control spinner;
+    bool spin = true;
     uintptr_t expected;
     atomic_load_relaxed(&state, &expected);
 
@@ -190,9 +226,22 @@ WEAK void word_lock::lock_full() {
             continue;
         }
 
-        if (((expected & ~(uintptr_t)(queue_lock_bit | lock_bit)) != 0) && spinner.should_spin()) {
-            halide_thread_yield();
-            atomic_load_relaxed(&state, &expected);
+        // If there is no queue, spin trying to grab the lock until a queue
+        // forms.
+        if (spin && (expected & ~(uintptr_t)(queue_lock_bit | lock_bit)) == 0) {
+            spin = false;
+            bool acquired = false;
+            spin_until([&]() {
+                atomic_load_relaxed(&state, &expected);
+                if (!(expected & lock_bit)) {
+                    uintptr_t desired = expected | lock_bit;
+                    acquired = atomic_cas_weak_acquire_relaxed(&state, &expected, &desired);
+                }
+                return acquired || (expected & ~(uintptr_t)(queue_lock_bit | lock_bit)) != 0;
+            });
+            if (acquired) {
+                return;
+            }
             continue;
         }
 
@@ -216,7 +265,7 @@ WEAK void word_lock::lock_full() {
         uintptr_t desired = ((uintptr_t)&node) | (expected & (queue_lock_bit | lock_bit));
         if (atomic_cas_weak_release_relaxed(&state, &expected, &desired)) {
             node.parker.park();
-            spinner.reset();
+            spin = true;
             atomic_load_relaxed(&state, &expected);
         }
     }
@@ -626,8 +675,7 @@ class fast_mutex {
     uintptr_t state = 0;
 
     ALWAYS_INLINE void lock_full() {
-        // Everyone says this should be 40. Have not measured it.
-        spin_control spinner;
+        bool spin = true;
         uintptr_t expected;
         atomic_load_relaxed(&state, &expected);
 
@@ -640,12 +688,22 @@ class fast_mutex {
                 continue;
             }
 
-            // Spin with spin count. Note that this occurs even if
+            // Spin trying to grab the lock. Note that this occurs even if
             // threads are parked. We're prioritizing throughput over
             // fairness by letting sleeping threads lie.
-            if (spinner.should_spin()) {
-                halide_thread_yield();
-                atomic_load_relaxed(&state, &expected);
+            if (spin) {
+                spin = false;
+                bool acquired = spin_until([&]() {
+                    atomic_load_relaxed(&state, &expected);
+                    if (expected & lock_bit) {
+                        return false;
+                    }
+                    uintptr_t desired = expected | lock_bit;
+                    return atomic_cas_weak_acquire_relaxed(&state, &expected, &desired);
+                });
+                if (acquired) {
+                    return;
+                }
                 continue;
             }
 
@@ -664,7 +722,7 @@ class fast_mutex {
                 return;
             }
 
-            spinner.reset();
+            spin = true;
             atomic_load_relaxed(&state, &expected);
         }
     }
@@ -813,6 +871,36 @@ protected:
         return 0;
     }
 };
+
+struct address_parking_control final : public parking_control {
+    uintptr_t *const addr;
+    const uintptr_t expected;
+
+    ALWAYS_INLINE address_parking_control(uintptr_t *addr, uintptr_t expected)
+        : addr(addr), expected(expected) {
+    }
+
+protected:
+    bool validate(validate_action &action) final {
+        uintptr_t val;
+        atomic_load_relaxed(addr, &val);
+        return val == expected;
+    }
+};
+
+// Sleep until woken by wake_address, unless *addr no longer holds expected.
+// May return spuriously. A store to *addr followed by wake_address(addr)
+// can't be missed.
+ALWAYS_INLINE void wait_on_address(uintptr_t *addr, uintptr_t expected) {
+    address_parking_control control(addr, expected);
+    control.park((uintptr_t)addr);
+}
+
+// Wake one thread waiting on addr, if there is one.
+ALWAYS_INLINE void wake_address(uintptr_t *addr) {
+    parking_control control;
+    control.unpark_one((uintptr_t)addr);
+}
 
 class fast_cond {
     uintptr_t state = 0;

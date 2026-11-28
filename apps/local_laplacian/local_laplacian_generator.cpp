@@ -1,5 +1,4 @@
 #include "Halide.h"
-#include "halide_trace_config.h"
 
 namespace {
 
@@ -36,8 +35,8 @@ public:
         gray(x, y) = 0.299f * floating(x, y, 0) + 0.587f * floating(x, y, 1) + 0.114f * floating(x, y, 2);
 
         // Make the processed Gaussian pyramid.
-        Func gPyramid[maxJ];
-        // Do a lookup into a lut with 256 entires per intensity level
+        FuncVec gPyramid("gPyramid", J);
+        // Do a lookup into a lut with 256 entries per intensity level
         Expr level = k * (1.0f / (levels - 1));
         Expr idx = gray(x, y) * cast<float>(levels - 1) * 256.0f;
         idx = clamp(cast<int>(idx), 0, (levels - 1) * 256);
@@ -47,21 +46,21 @@ public:
         }
 
         // Get its laplacian pyramid
-        Func lPyramid[maxJ];
+        FuncVec lPyramid("lPyramid", J);
         lPyramid[J - 1](x, y, k) = gPyramid[J - 1](x, y, k);
         for (int j = J - 2; j >= 0; j--) {
             lPyramid[j](x, y, k) = gPyramid[j](x, y, k) - upsample(gPyramid[j + 1])(x, y, k);
         }
 
         // Make the Gaussian pyramid of the input
-        Func inGPyramid[maxJ];
+        FuncVec inGPyramid("inGPyramid", J);
         inGPyramid[0](x, y) = gray(x, y);
         for (int j = 1; j < J; j++) {
             inGPyramid[j](x, y) = downsample(inGPyramid[j - 1])(x, y);
         }
 
         // Make the laplacian pyramid of the output
-        Func outLPyramid[maxJ];
+        FuncVec outLPyramid("outLPyramid", J);
         for (int j = 0; j < J; j++) {
             // Split input pyramid value into integer and floating parts
             Expr level = inGPyramid[j](x, y) * cast<float>(levels - 1);
@@ -72,7 +71,7 @@ public:
         }
 
         // Make the Gaussian pyramid of the output
-        Func outGPyramid[maxJ];
+        FuncVec outGPyramid("outGPyramid", J);
         outGPyramid[J - 1](x, y) = outLPyramid[J - 1](x, y);
         for (int j = J - 2; j >= 0; j--) {
             outGPyramid[j](x, y) = upsample(outGPyramid[j + 1])(x, y) + outLPyramid[j](x, y);
@@ -165,7 +164,8 @@ public:
                     .compute_root()
                     .reorder_storage(x, k, y)
                     .reorder(k, y)
-                    .parallel(y, 8)
+                    .split(y, yo, y, 8)
+                    .parallel(yo)
                     .vectorize(x, 8);
                 outGPyramid[j]
                     .store_at(output, yo)
@@ -180,6 +180,12 @@ public:
                     gPyramid[j].never_partition_all();
                 }
             }
+            gPyramid[0]
+                .clone_in(gPyramid[1])
+                .store_at(gPyramid[1], yo)
+                .compute_at(gPyramid[1], y)
+                .vectorize(x, 8);
+
             outGPyramid[0]
                 .compute_at(output, y)
                 .hoist_storage(output, yo)
@@ -188,67 +194,6 @@ public:
                 inGPyramid[j].compute_root();
                 gPyramid[j].compute_root().parallel(k);
                 outGPyramid[j].compute_root();
-            }
-        }
-
-        /* Optional tags to specify layout for HalideTraceViz */
-        {
-            Halide::Trace::FuncConfig cfg;
-            cfg.color_dim = 2;
-            cfg.max = 65535;
-            cfg.pos.x = 30;
-            cfg.pos.y = 100;
-            input.add_trace_tag(cfg.to_trace_tag());
-
-            cfg.pos.x = 1700;
-            output.add_trace_tag(cfg.to_trace_tag());
-        }
-
-        {
-            Halide::Trace::FuncConfig cfg;
-            cfg.store_cost = 5;
-            cfg.pos.x = 370;
-            cfg.pos.y = 100;
-            cfg.labels = {{"input pyramid", {-90, -68}}};
-            gray.add_trace_tag(cfg.to_trace_tag());
-        }
-
-        for (int i = 0; i < pyramid_levels; ++i) {
-            int y = 100;
-            for (int j = 0; j < i; ++j) {
-                y += 500 >> j;
-            }
-            {
-                int x = 370;
-                int store_cost = 1 << (i + 1);
-                Halide::Trace::FuncConfig cfg;
-                cfg.pos = {x, y};
-                cfg.store_cost = store_cost;
-                inGPyramid[i].add_trace_tag(cfg.to_trace_tag());
-            }
-            {
-                int x = 720;
-                int store_cost = 1 << i;
-                Halide::Trace::FuncConfig cfg;
-                cfg.strides = {{1, 0}, {0, 1}, {200, 0}};
-                cfg.pos = {x, y};
-                cfg.store_cost = store_cost;
-                if (i == 1) {
-                    cfg.labels = {{"differently curved intermediate pyramids"}};
-                }
-                gPyramid[i].add_trace_tag(cfg.to_trace_tag());
-            }
-            {
-                int x = 1500;
-                int store_cost = (1 << i) * 10;
-                Halide::Trace::FuncConfig cfg;
-                cfg.pos = {x, y};
-                cfg.store_cost = store_cost;
-                if (i == 0) {
-                    cfg.labels = {{"output pyramids"}};
-                    cfg.pos = {x, 100};
-                }
-                outGPyramid[i].add_trace_tag(cfg.to_trace_tag());
             }
         }
     }

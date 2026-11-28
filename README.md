@@ -5,7 +5,7 @@ high-performance image and array processing code on modern machines. Halide
 currently targets:
 
 - CPU architectures: X86, ARM, Hexagon, PowerPC, RISC-V, WebAssembly
-- Operating systems: Linux, Windows, macOS, Android, iOS, Qualcomm QuRT
+- Operating systems: Linux, Windows, macOS, Android, iOS, FreeBSD, Qualcomm QuRT
 - GPU Compute APIs: CUDA, OpenCL, Apple Metal, Microsoft Direct X 12, Vulkan
 
 Rather than being a standalone programming language, Halide is embedded in C++.
@@ -21,9 +21,9 @@ For more detail about what Halide is, see https://halide-lang.org.
 
 For API documentation see https://halide-lang.org/docs.
 
-For some example code, read through the tutorials online
-at https://halide-lang.org/tutorials. The corresponding code is in the
-`tutorials/` directory. Larger examples are in the `apps/` directory.
+For some example code, read through the tutorials online at
+https://halide-lang.org/tutorials. The corresponding code is in the `tutorials/`
+directory. Larger examples are in the `apps/` directory.
 
 If you've acquired a full source distribution and want to build Halide, see the
 [notes below](#building-halide).
@@ -36,11 +36,21 @@ We provide binary wheels on PyPI. Halide provides bindings for C++ and Python.
 Even if you only intend to use Halide from C++, pip may be the easiest way to
 get a binary build of Halide.
 
-Full releases may be installed with `pip` like so:
+Full releases may be installed with `pip` or added to a uv project like so:
 
 ```shell
 $ pip install halide
+$ uv add halide
 ```
+
+The published Python artifacts are split into three distributions that share the
+`halide` import package. The `halide` distribution provides the compiler Python
+API and depends on matching versions of `halide-bin` (the compiler, headers,
+tools, and CMake package) and `halide-runtime` (the standalone `halide.runtime`
+API). Most users should install only `halide`; the package manager installs its
+two dependencies automatically. Deployments that only call precompiled AOT
+pipelines can instead install `halide-runtime`, avoiding the compiler and LLVM
+entirely.
 
 Every commit to `main` is published to our [package index][halide-pypi] as a
 development version. If you use [uv](https://docs.astral.sh/uv/), you can pin
@@ -66,10 +76,16 @@ installed it in. On Windows, you will need to add the virtual environment root
 directory to `CMAKE_PREFIX_PATH`. This can be done by running
 `set CMAKE_PREFIX_PATH=%VIRTUAL_ENV%` in `cmd`.
 
-Other build systems can find the Halide root path by running `python -c
-"import halide; print(halide.install_dir())"`.
+Other build systems can find the Halide root path by running
+`python -c "import halide; print(halide.install_dir())"`.
 
-[halide-pypi]: https://pypi.halide-lang.org/simple
+## Alternative for no-Python Environments
+
+If you cannot use Python tooling (e.g. `pip` or `uv`) to download the Halide
+wheels, you can download them directly from either our
+[nightly index](https://pypi.halide-lang.org/simple/halide-bin/) or the public
+[PyPI index](https://pypi.org/simple/halide-bin/). Python wheel files are just
+standard zip files with a `.whl` extension.
 
 ## Homebrew
 
@@ -79,19 +95,6 @@ Alternatively, if you use macOS, you can install Halide via
 ```
 $ brew install halide
 ```
-
-## Binary tarballs
-
-The latest version of Halide can always be found on GitHub
-at https://github.com/halide/Halide/releases
-
-We provide binary releases for many popular platforms and architectures,
-including 32/64-bit x86 Windows, 64-bit x86/ARM macOS, and 32/64-bit x86/ARM
-Ubuntu Linux.
-
-The Linux tarballs are built on a recent Ubuntu LTS; if your distribution is too
-old, it might not have the requisite glibc. The [pip wheels](#pip) are built for
-manylinux_2_28 and are more broadly compatible.
 
 ## Vcpkg
 
@@ -125,7 +128,7 @@ These are the **tested** host toolchain and platform combinations for building
 and running the Halide compiler library.
 
 | Compiler   | Version      | OS                     | Architectures |
-|------------|--------------|------------------------|---------------|
+| ---------- | ------------ | ---------------------- | ------------- |
 | GCC        | 9.5          | Ubuntu Linux 20.04 LTS | x86, x64      |
 | GCC        | 11.4         | Ubuntu Linux 22.04 LTS | ARM32, ARM64  |
 | MSVC       | 2022 (19.37) | Windows 11 (22631)     | x86, x64      |
@@ -152,7 +155,7 @@ issue.
 
 At any point in time, building Halide requires either the latest stable version
 of LLVM, the previous stable version of LLVM, or trunk. At the time of writing,
-this means versions 23, 22, and 21 are supported, but 20 is not.
+this means versions 22, 23, and 24 (trunk) are supported, but 21 is not.
 
 We publish the LLVM builds we use in CI as Python packages on our
 [package index][halide-pypi]. This is the easiest way to get a suitable LLVM on
@@ -160,34 +163,39 @@ any platform. From the Halide source tree, install with
 [uv](https://docs.astral.sh/uv/):
 
 ```shell
-$ uv sync --group ci-llvm-22 --no-install-project
+$ uv sync --frozen --group ci-llvm-22 --no-install-workspace
 $ export Halide_LLVM_ROOT=$(halide-llvm --prefix)
 ```
 
-Replace `22` with the desired LLVM major version (`21`, `22`, `23`, or `main`).
-Binary wheels are available for Linux (x86-64, x86-32, AArch64, ARMv7), macOS
-(x86-64, ARM64), and Windows (x86-64, x86-32).
+Replace `22` with the desired LLVM major version (`22`, `23`, or `main`). The
+repository root is a uv workspace containing the three Python distributions.
+`--no-install-workspace` installs only the development tools and LLVM package
+needed for a normal CMake build; `--frozen` uses the committed lockfile without
+evaluating or building the workspace packages. To build and install all three
+workspace packages into the uv environment instead, run
+`uv sync --all-packages`; this includes a full compiler build. Binary wheels are
+available for Linux (x86-64, x86-32, AArch64, ARMv7), macOS (x86-64, ARM64), and
+Windows (x86-64, x86-32).
 
-On macOS, [Homebrew](https://brew.sh) is also a good option: `brew install
-llvm`. On Debian flavors of Linux, the
+On macOS, [Homebrew](https://brew.sh) is also a good option:
+`brew install llvm`. On Debian flavors of Linux, the
 [LLVM APT repo](https://apt.llvm.org) works well; use the provided installation
 script.
 
 <details>
 <summary>Building LLVM from source (advanced)</summary>
 
-> [!WARNING]
-> Building LLVM from source requires significant time, disk space, and RAM.
-> Prefer the pre-built binaries above unless you need a custom configuration.
+> [!WARNING] Building LLVM from source requires significant time, disk space,
+> and RAM. Prefer the pre-built binaries above unless you need a custom
+> configuration.
 
 First check it out from GitHub:
 
 ```shell
-$ git clone --depth 1 --branch llvmorg-21.1.8 https://github.com/llvm/llvm-project.git
+$ git clone --depth 1 --branch llvmorg-22.1.8 https://github.com/llvm/llvm-project.git
 ```
 
-(LLVM 21.1.8 is the most recent released LLVM at the time of writing. For
-current trunk, use `main` instead)
+(These instructions use LLVM 22.1.8. For current trunk, use `main` instead.)
 
 Then build it like so:
 
@@ -235,16 +243,14 @@ recommend enabling the full set to simplify builds during development.
 This is discussed in greater detail in [BuildingHalideWithCMake.md]. CMake
 version 3.28+ is required to build Halide.
 
-[BuildingHalideWithCMake.md]: doc/BuildingHalideWithCMake.md
-
 ### MacOS and Linux
 
 After [acquiring LLVM](#acquiring-llvm), change directory to the Halide
 repository and run:
 
 ```shell
-$ cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=Release -DHalide_LLVM_ROOT=$LLVM_ROOT
-$ cmake --build build
+$ cmake --preset release -DHalide_LLVM_ROOT=$LLVM_ROOT
+$ cmake --build build/release
 ```
 
 Setting `-DHalide_LLVM_ROOT` is not required if you have a suitable system-wide
@@ -256,8 +262,8 @@ If you use [Homebrew](https://brew.sh/) on macOS, you can use the provided CMake
 preset:
 
 ```shell
-$ cmake --preset=macOS -S . -B build
-$ cmake --build build
+$ cmake --preset=macOS
+$ cmake --build build/macOS
 ```
 
 This automatically finds LLVM from Homebrew's install path.
@@ -301,8 +307,15 @@ Halide includes a `vcpkg-configuration.json` that automatically configures
 [overlay ports](https://learn.microsoft.com/en-us/vcpkg/concepts/overlay-ports)
 and overlay triplets. These overlays redirect LLVM and Python to system
 installations, so vcpkg only builds the smaller dependencies (flatbuffers, wabt,
-pybind11, etc.). You must have LLVM and Python installed separately
-(see [Acquiring LLVM](#acquiring-llvm) above).
+nanobind, etc.). You must have LLVM and Python installed separately (see
+[Acquiring LLVM](#acquiring-llvm) above).
+
+If CMake does not find your LLVM installation automatically, pass its absolute
+path as `-DHalide_LLVM_ROOT`, for example:
+
+```
+D:\Halide> cmake --preset=release-vcpkg -DHalide_LLVM_ROOT=D:/llvm-install
+```
 
 #### Building Halide
 
@@ -313,44 +326,89 @@ that was run earlier.
 ```
 D:\Halide> cmake -G Ninja -S . -B build ^
                  --toolchain D:/vcpkg/scripts/buildsystems/vcpkg.cmake ^
-                 -DCMAKE_BUILD_TYPE=Release
+                 -DCMAKE_BUILD_TYPE=Release ^
+                 -DVCPKG_MANIFEST_FEATURES=developer
 ```
 
 Or use a CMake preset (e.g. for a Visual Studio build):
 
 ```
 D:\Halide> cmake --preset=win64  &:: or win32 for 32-bit
-D:\Halide> cmake --build build\win64
+D:\Halide> cmake --build build\win64 --config Release
 ```
 
-For a Ninja-based build with vcpkg:
+For a Ninja-based build with vcpkg (needs `VCPKG_ROOT` set in the environment):
 
 ```
-D:\Halide> cmake --preset=release-vcpkg -S . -B build
-D:\Halide> cmake --build build
+D:\Halide> cmake --preset=release-vcpkg
+D:\Halide> cmake --build build\release-vcpkg
 ```
 
 To run all the tests:
 
 ```
-D:\Halide> ctest --test-dir build --output-on-failure
+D:\Halide> ctest --test-dir build\release-vcpkg --output-on-failure
 ```
 
 Subsets of the tests can be selected with `-L` and include `correctness`,
-`generator`, `error`, and the other directory names under `tests/`.
+`generator`, and the other directory names under `tests/`.
+
+To build the apps, you must first install Halide to a local prefix and record
+that prefix in `CMAKE_PREFIX_PATH` (or set as `-DCMAKE_PREFIX_PATH` on the CMake
+command line):
+
+```
+D:\Halide> cmake --build build\release-vcpkg --target install
+```
+
+By default, this will install to `D:\Halide\install\release-vcpkg`. You can
+choose a different install prefix by manually calling `cmake --install` with
+`--prefix <path>`.
+
+Then move to the `apps` folder:
+
+```
+D:\Halide> cd apps
+D:\Halide\apps> cmake --preset=release-vcpkg
+D:\Halide\apps> cmake --build --preset=release-vcpkg
+```
+
+These commands configure all apps and resolve the dependencies in
+`apps/vcpkg.json`; vcpkg may build both Debug and Release versions of those
+dependencies. To build a single app without configuring the full apps project,
+configure from that app's directory instead. To build just one app in an
+already-configured apps project, pass its directory name as the build target,
+for example `cmake --build --preset=release-vcpkg --target blur`. This builds
+all targets needed by that app; the app-named target may be an executable or a
+custom target aggregating several targets.
+
+For example, to build `blur` standalone with dependencies already installed in
+the selected vcpkg triplet:
+
+```
+D:\Halide\apps\blur> cmake -G Ninja -S . -B build ^
+                          --toolchain D:/vcpkg/scripts/buildsystems/vcpkg.cmake ^
+                          -DVCPKG_MANIFEST_MODE=OFF ^
+                          -DCMAKE_BUILD_TYPE=Release ^
+                          -DHalide_ROOT=D:/Halide/install/release-vcpkg
+D:\Halide\apps\blur> cmake --build build
+```
+
+`VCPKG_MANIFEST_MODE=OFF` makes vcpkg use dependencies already installed for the
+selected triplet instead of installing all dependencies from `apps/vcpkg.json`.
+Install any dependencies required by the chosen app first.
 
 <details>
 <summary>Building LLVM from source on Windows (advanced)</summary>
 
-> [!WARNING]
-> Building LLVM from source requires significant time, disk space, and RAM.
-> Prefer the pre-built `halide-llvm` binaries (see
+> [!WARNING] Building LLVM from source requires significant time, disk space,
+> and RAM. Prefer the pre-built `halide-llvm` binaries (see
 > [Acquiring LLVM](#acquiring-llvm)) unless you need a custom configuration.
 
-First, download LLVM's sources (these instructions use the 21.1.8 release).
+First, download LLVM's sources (these instructions use the 22.1.8 release).
 
 ```
-D:\> git clone --depth 1 --branch llvmorg-21.1.8 https://github.com/llvm/llvm-project.git
+D:\> git clone --depth 1 --branch llvmorg-22.1.8 https://github.com/llvm/llvm-project.git
 ```
 
 As above, run `vcvarsall.bat` to pick between x86 and x64. Then configure LLVM
@@ -395,24 +453,13 @@ build its own LLVM.
 
 </details>
 
-#### If all else fails...
-
-Do what the buildbots do: https://buildbot.halide-lang.org/master/#/builders
-
-If the row that best matches your system is red, then maybe things aren't just
-broken for you. If it's green, then you can click through to the latest build
-and see the commands that the build bots run. Open a step ("Configure Halide" is
-useful) and look at the "stdio" logs in the viewer. These logs contain the full
-commands that were run, as well as the environment variables they were run with.
-
 ## Building Halide with make
 
-> [!WARNING]
-> We do not provide support for the Makefile. Feel free to use it, but if
-> anything goes wrong, switch to the CMake build. Note also that the Makefile
-> cannot build the Python bindings or produce install packages.
+> [!WARNING] We do not provide support for the Makefile. Feel free to use it,
+> but if anything goes wrong, switch to the CMake build. Note also that the
+> Makefile cannot build the Python bindings or produce install packages.
 
-*TL;DR*: Have LLVM 17 (or greater) installed and run `make` in the root
+*TL;DR*: Have LLVM 22 (or greater) installed and run `make` in the root
 directory of the repository (where this README is).
 
 By default, `make` will use the `llvm-config` tool found in the `PATH`. If you
@@ -446,7 +493,22 @@ $ make -f ../Halide/Makefile
 `HL_JIT_TARGET=...` will set Halide's JIT compilation target.
 
 `HL_DEBUG_CODEGEN=1` will print out pseudocode for what Halide is compiling.
-Higher numbers will print more detail.
+Higher numbers will print more detail. The output can be filtered by source
+location using the grammar `verbosity[,filename[:line_low[-line_high]]][@func]`,
+with rules separated by `;` and OR-ed together (filenames and function names are
+matched as suffixes). For example, `HL_DEBUG_CODEGEN=3,Simplify.cpp:100-180`
+prints verbosity-3 output only from lines 100–180 of `Simplify.cpp`. A handful
+of call sites are also given a stable tag (their second `debug()` argument, e.g.
+`debug(1, "counterexample")`), independent of file/line, selectable via a
+`tag:name` rule (e.g. `HL_DEBUG_CODEGEN=tag:counterexample`, or
+`HL_DEBUG_CODEGEN=tag:counterexample,non-monotonic` to select either); a tag
+rule fires whenever one of its names matches, regardless of verbosity. See
+[doc/Testing.md](doc/Testing.md) for more, including the LLDB/GDB debugger
+helpers. `HL_DEBUG_CODEGEN` output goes to stderr by default; set
+`HL_DEBUG_CODEGEN_LOG_FILE=<path>` to append it to a file instead (the file is
+never truncated). The values `/dev/stdout` and `/dev/stderr` are recognized
+explicitly and remapped to `std::cout`/`std::cerr` on all platforms, including
+Windows, which has no `/dev` filesystem to fall back on.
 
 `HL_NUM_THREADS=...` specifies the number of threads to create for the thread
 pool. When the async scheduling directive is used, more threads than this number
@@ -455,17 +517,22 @@ default, the number of cores on the host is used.)
 
 `HL_TRACE_FILE=...` specifies a binary target file to dump tracing data into
 (ignored unless at least one `trace_` feature is enabled in the target). The
-output can be parsed programmatically by starting from the code in
-`utils/HalideTraceViz.cpp`.
+output can be visualized with `tools/halidoscope`, or parsed programmatically by
+starting from the code in `util/HalideTraceDump.cpp`.
+
+`HL_CACHE_DIR=...` enables the opt-in generator compile cache, restoring a
+generator's previously emitted artifacts instead of recompiling when its inputs
+are unchanged. See [Generator cache](doc/GeneratorCache.md).
 
 # Further references
 
 We have more documentation in `doc/`, the following links might be helpful:
 
 | Document                                      | Description                                                               |
-|-----------------------------------------------|---------------------------------------------------------------------------|
+| --------------------------------------------- | ------------------------------------------------------------------------- |
 | [CMake build](doc/BuildingHalideWithCMake.md) | How to configure and build Halide using CMake.                            |
 | [CMake package](doc/HalideCMakePackage.md)    | How to use the Halide CMake package to build your code.                   |
+| [Generator cache](doc/GeneratorCache.md)      | How to speed up rebuilds with the opt-in generator compile cache.         |
 | [Hexagon](doc/Hexagon.md)                     | How to use the Hexagon backend.                                           |
 | [Python](doc/Python.md)                       | Documentation for the Python bindings.                                    |
 | [RunGen](doc/RunGen.md)                       | How to use the RunGen interface to run and benchmark arbitrary pipelines. |
@@ -477,7 +544,10 @@ The following links are of greater interest to developers wishing to contribute
 code to Halide:
 
 | Document                                 | Description                                                                                                   |
-|------------------------------------------|---------------------------------------------------------------------------------------------------------------|
+| ---------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
 | [CMake developer](doc/CodeStyleCMake.md) | Guidelines for authoring new CMake code.                                                                      |
 | [FuzzTesting](doc/FuzzTesting.md)        | Information about fuzz testing the Halide compiler (rather than pipelines). Intended for internal developers. |
 | [Testing](doc/Testing.md)                | Information about our test organization and debugging tips. Intended for internal developers.                 |
+
+[buildinghalidewithcmake.md]: doc/BuildingHalideWithCMake.md
+[halide-pypi]: https://pypi.halide-lang.org/simple
