@@ -730,15 +730,6 @@ int JITModule::set_num_threads(int n) const {
     return 1;
 }
 
-int JITModule::set_sticky_threads(bool n) const {
-    std::map<std::string, Symbol>::const_iterator f =
-        exports().find("halide_set_sticky_threads");
-    if (f != exports().end()) {
-        return (reinterpret_bits<int (*)(bool)>(f->second.address))(n);
-    }
-    return 1;
-}
-
 int JITModule::thread_pool_keep_awake(bool keep_awake) const {
     std::map<std::string, Symbol>::const_iterator f =
         exports().find("halide_thread_pool_keep_awake");
@@ -1548,11 +1539,6 @@ int JITSharedRuntime::get_num_threads() {
 int JITSharedRuntime::set_num_threads(int n) {
     std::scoped_lock lock(shared_runtimes_mutex);
     return shared_runtimes(MainShared).set_num_threads(n);
-}
-
-int JITSharedRuntime::set_sticky_threads(bool n) {
-    std::scoped_lock lock(shared_runtimes_mutex);
-    return shared_runtimes(MainShared).set_sticky_threads(n);
 }
 
 int JITSharedRuntime::thread_pool_keep_awake(bool keep_awake) {

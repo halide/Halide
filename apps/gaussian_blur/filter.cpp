@@ -179,8 +179,6 @@ double compute_PSNR(const Buffer<float> &a, const Buffer<float> &b) {
     return -10.0 * log10((double)err / count);
 }
 
-extern "C" int halide_set_sticky_threads(bool);
-
 int main(int argc, char **argv) {
     if (argc != 3) {
         printf("Usage: %s input.png <sigma>\n", argv[0]);
@@ -240,8 +238,6 @@ int main(int argc, char **argv) {
                           (uint8_t *)(&task));
     });
     printf("Memcpy: %d us\n", to_us(memcpy_time));
-
-    halide_set_sticky_threads(true);
 
     struct Result {
         std::string name;

@@ -332,8 +332,6 @@ struct JITModule {
     /** See JITSharedRuntime::set_num_threads */
     int set_num_threads(int) const;
 
-    int set_sticky_threads(bool) const;
-
     /** Call this module's halide_thread_pool_keep_awake, if it has one, and
      * return its result. Returns 0 otherwise. Prefer
      * JITSharedRuntime::thread_pool_keep_awake. */
@@ -389,8 +387,6 @@ public:
      * avoid deadlock when using the async scheduling directive. Returns the old
      * number. */
     static int set_num_threads(int);
-
-    static int set_sticky_threads(bool);
 
     /** Acquire (true) or release (false) a reference on the keep-awake count of
      * the shared JIT runtime's thread pool, and return the new number of

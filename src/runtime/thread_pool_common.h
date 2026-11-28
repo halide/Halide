@@ -277,11 +277,6 @@ struct work_queue_t {
     // The desired number threads doing work (HL_NUM_THREADS).
     int desired_threads_working;
 
-    // Whether threads claim the lowest unclaimed task, instead of one that
-    // depends on which thread they are, so that each thread tends to get the
-    // same tasks from one job to the next (HL_STICKY_THREADS=0).
-    bool greedy;
-
     // All fields after this must be zero in the initial state. See assert_zeroed
     // Field serves both to mark the offset in struct and as layout padding.
     int zero_marker;
@@ -369,13 +364,6 @@ WEAK int default_desired_num_threads() {
         // Legacy name for HL_NUM_THREADS
         threads_str = getenv("HL_NUMTHREADS");
     }
-    // While we're at it, also check stickiness
-    char *sticky_str = getenv("HL_STICKY_THREADS");
-    if (sticky_str) {
-        bool greedy = atoi(sticky_str) == 0;
-        Synchronization::atomic_store_relaxed(&work_queue.greedy, &greedy);
-    }
-
     return threads_str ?
                atoi(threads_str) :
                halide_host_cpu_count();
@@ -420,9 +408,7 @@ WEAK void dump_job_state() {
 // of its own contiguous block of tasks.
 ALWAYS_INLINE int preferred_task(const work *job, int me) {
     int tasks = job->task.extent;
-    bool greedy;
-    Synchronization::atomic_load_relaxed(&work_queue.greedy, &greedy);
-    if (greedy || tasks > max_bitmask_tasks) {
+    if (tasks > max_bitmask_tasks) {
         return 0;
     }
     int threads;
@@ -1035,14 +1021,6 @@ WEAK int halide_set_num_threads(int n) {
     work_queue.desired_threads_working = clamp_num_threads(n);
     halide_mutex_unlock(&work_queue.mutex);
     return old;
-}
-
-WEAK int halide_set_sticky_threads(bool n) {
-    halide_mutex_lock(&work_queue.mutex);
-    bool greedy = !n;
-    Synchronization::atomic_store_relaxed(&work_queue.greedy, &greedy);
-    halide_mutex_unlock(&work_queue.mutex);
-    return 0;
 }
 
 WEAK int halide_get_num_threads() {
