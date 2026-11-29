@@ -15,6 +15,7 @@ on:
       - ".github/**"
       - "!.github/workflows/testing-arm-linux.yml"
       - "packaging/**"
+      - "tools/halidoscope/**"
       - "**/Makefile"
       - "apps/support/Makefile.inc"
       - 'run-clang-tidy.sh'
