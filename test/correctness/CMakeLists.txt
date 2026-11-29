@@ -16,6 +16,7 @@ tests(
     ambiguous_inline_reductions.cpp
     amx_matmul.cpp
     argmax.cpp
+    arm64e_codegen.cpp
     arm_cpu_detect.cpp
     arm_dot_product_by_element.cpp
     associativity.cpp
@@ -245,6 +246,7 @@ tests(
     gpu_assertion_in_kernel.cpp
     gpu_async_copy.cpp
     gpu_async_copy_errors.cpp
+    gpu_atomics.cpp
     gpu_bounds_inference_failure.cpp
     gpu_condition_lifting.cpp
     gpu_cpu_simultaneous_read.cpp
@@ -425,6 +427,7 @@ tests(
     popc_clz_ctz_bounds.cpp
     powerpc_cpu_detect.cpp
     predicate_loads_used_in_inner_splits.cpp
+    predicated_gather.cpp
     predicated_store_load.cpp
     predicated_store_load_single_lane.cpp
     prefetch.cpp
@@ -621,6 +624,7 @@ tests(
     vectorized_load_from_vectorized_allocation.cpp
     vectorized_reduction_bug.cpp
     vulkan_bool_scalar_abi.cpp
+    vulkan_div_mod_no_int64.cpp
     warp_shuffle_hoisting.cpp
     widening_reduction.cpp
     wmma_matmul.cpp
@@ -724,6 +728,7 @@ tests(
     vector_math.cpp
     vector_reductions.cpp
     vulkan_bool_minmax.cpp
+    vulkan_if_then_else.cpp
     # keep-sorted end
 )
 
@@ -752,6 +757,10 @@ target_compile_definitions(correctness_spirv_ir PRIVATE WITH_SPIRV)
 target_include_directories(correctness_vulkan_bool_minmax PRIVATE "${Halide_SOURCE_DIR}/src")
 target_link_libraries(correctness_vulkan_bool_minmax PRIVATE SPIRV-Headers::SPIRV-Headers)
 target_compile_definitions(correctness_vulkan_bool_minmax PRIVATE WITH_SPIRV)
+
+target_include_directories(correctness_vulkan_if_then_else PRIVATE "${Halide_SOURCE_DIR}/src")
+target_link_libraries(correctness_vulkan_if_then_else PRIVATE SPIRV-Headers::SPIRV-Headers)
+target_compile_definitions(correctness_vulkan_if_then_else PRIVATE WITH_SPIRV)
 
 # Tests which use external funcs need to enable exports.
 set_target_properties(
