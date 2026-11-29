@@ -247,7 +247,7 @@ Expr Simplify::visit(const Div *op, ExprInfo *info) {
            // products), which the syntactic rules above can't see.
            rewrite(ramp(x, c0, lanes) / broadcast(c1, lanes),
                    broadcast(x / c1, lanes),
-                   can_prove((x % c1 + c0 * (lanes - 1)) / c1 == 0, this)) ||
+                   can_prove((x % c1 + c0 * (lanes - 1)) / c1 == 0)) ||
            // The rules above require the numerator and the denominator to be
            // vectorized the same way, which they aren't when the numerator is
            // a nested vector. Push the division inwards to line them up.
