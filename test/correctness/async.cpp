@@ -1,5 +1,8 @@
 #include "Halide.h"
 
+#include <thread>
+#include <vector>
+
 using namespace Halide;
 
 extern "C" HALIDE_EXPORT_SYMBOL int expensive(int x) {
@@ -464,6 +467,50 @@ int main(int argc, char **argv) {
                 exit(1);
             }
         });
+    }
+
+    // Two callers racing on a fresh, small thread pool. Each pipeline
+    // reserves more threads than the pool can give both at once, so one
+    // must start once the other returns its reservation.
+    {
+        Func f0, f1, f2, f3;
+        Var x, y;
+        f0(x, y) = x + y;
+        f1(x, y) = f0(x, y) + 1;
+        f2(x, y) = f1(x, y);
+        f2(x, y) += f0(x, y);
+        f3(x, y) = f2(x, y) + f1(x, y);
+
+        f0.compute_root().async();
+        f1.compute_root();
+        f2.compute_root().async();
+        f3.compile_jit();
+
+        using shutdown_fn = void (*)();
+        auto shutdown = (shutdown_fn)Internal::JITSharedRuntime::find_symbol(
+            get_jit_target_from_environment(), "halide_shutdown_thread_pool");
+        int old_threads = Internal::JITSharedRuntime::set_num_threads(2);
+        for (int i = 0; i < 500; i++) {
+            shutdown();
+            std::vector<std::thread> callers;
+            for (int c = 0; c < 2; c++) {
+                callers.emplace_back([&]() {
+                    Buffer<int> out = f3.realize({16, 16});
+                    out.for_each_element([&](int x, int y) {
+                        int correct = 3 * (x + y) + 2;
+                        if (out(x, y) != correct) {
+                            printf("out(%d, %d) = %d instead of %d\n",
+                                   x, y, out(x, y), correct);
+                            exit(1);
+                        }
+                    });
+                });
+            }
+            for (auto &t : callers) {
+                t.join();
+            }
+        }
+        Internal::JITSharedRuntime::set_num_threads(old_threads);
     }
 
     printf("Success!\n");

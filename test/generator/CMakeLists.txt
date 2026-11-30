@@ -1026,6 +1026,20 @@ _add_halide_aot_tests(
     GROUPS multithreaded
 )
 
+# thread_pool_empty_tasks_aottest.cpp
+# thread_pool_empty_tasks_generator.cpp
+_add_halide_libraries(
+    thread_pool_empty_tasks
+    # Requires threading support, not yet available for wasm tests
+    ENABLE_IF NOT ${_USING_WASM}
+)
+_add_halide_aot_tests(
+    thread_pool_empty_tasks
+    # Requires threading support, not yet available for wasm tests
+    ENABLE_IF NOT ${_USING_WASM}
+    GROUPS multithreaded
+)
+
 # thread_pool_lost_wakeup_aottest.cpp
 # thread_pool_lost_wakeup_generator.cpp
 _add_halide_libraries(
