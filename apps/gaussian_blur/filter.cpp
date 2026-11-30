@@ -2,15 +2,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
-#include <deque>
 #include <iostream>
-#include <thread>
-
-#if defined(_MSC_VER)
-#include <intrin.h>
-#elif defined(__i386__) || defined(__x86_64__)
-#include <immintrin.h>
-#endif
 
 #include "HalideBuffer.h"
 #include "HalideRuntime.h"
@@ -28,141 +20,6 @@
 
 using namespace Halide::Tools;
 using namespace Halide::Runtime;
-
-// The built-in Halide thread pool is terrible for this app because there are
-// few tasks and they are very small. The workers serialize fighting over access
-// to the task queue. Here we define a custom thread pool for this app. Work is
-// statically partitioned. Threads are assigned work by the main thread by
-// setting some per-thread fields protected by atomics. Workers access minimal
-// shared state, and workers never sleep. You absolutely wouldn't want to use
-// this thread pool in production, because it soaks up all available CPU cycles
-// whether or not Halide code is running, and static partitioning of work is not
-// very robust to things like big.little systems. However, it's good for
-// comparing blur configurations without just measuring thread-pool overhead.
-struct LockFreeThreadPool {
-    // The number of work items done on the current job (we do not support
-    // nested parallelism).
-    std::atomic<int> completed{0};
-
-    // A flag to tell the workers to terminate
-    std::atomic<bool> shutdown{false};
-
-    static void pause() {
-#if defined(_M_IX86) || defined(_M_X64) || defined(__i386__) || defined(__x86_64__)
-        _mm_pause();
-#elif defined(_M_ARM) || defined(_M_ARM64)
-        __yield();
-#elif defined(__aarch64__) || defined(__arm__)
-        // GCC lacks __yield(). See https://gcc.gnu.org/bugzilla/show_bug.cgi?id=105416
-        asm volatile("yield" ::: "memory");
-#endif
-    }
-
-    // A worker thread
-    struct Worker {
-        LockFreeThreadPool *pool = nullptr;
-
-        // When go is false, the main thread is messing with the fields below. When
-        // go is true, they are frozen.
-        std::atomic<bool> go{false};
-
-        // The task to perform, and which loop iterations this thread is
-        // responsible for.
-        halide_task_t task = nullptr;
-        int first = 0, last = 0;
-        uint8_t *closure = nullptr;
-
-        // Declared last so that run() only starts once the fields above are
-        // initialized.
-        std::thread thread;
-
-        void run() {
-            auto *s = &(pool->shutdown);
-            auto *c = &(pool->completed);
-            while (!s->load(std::memory_order_relaxed)) {
-                if (!go.load(std::memory_order_acquire)) {
-                    pause();
-                    continue;
-                }
-                for (int i = first; i < last; i++) {
-                    task(nullptr, i, closure);
-                }
-                c->fetch_add(last - first, std::memory_order_release);
-                go.store(false, std::memory_order_release);
-            }
-        }
-
-        Worker(LockFreeThreadPool *p, int i) : pool(p), thread([=]() { run(); }) {
-        }
-    };
-
-    // Use a deque rather than a std::vector, because a worker contains an atomic
-    // field and you can't just move those around in memory. A deque keeps things at
-    // the same address.
-    std::deque<Worker> workers;
-
-    LockFreeThreadPool() {
-        // We want to use however many worker threads Halide would, so run a trivial
-        // for loop and check how many it decided to use.
-        halide_default_do_par_for(nullptr, [](void *, int, uint8_t *) { return 0; }, 0, 256, nullptr);
-        int num_workers = halide_get_num_threads() - 1;  // -1 because the main thread will also work
-        for (int i = 0; i < num_workers; i++) {
-            workers.emplace_back(this, i);
-        }
-    }
-
-    void terminate() {
-        shutdown.store(true);
-        for (auto &w : workers) {
-            w.thread.join();
-        }
-        workers.clear();
-    }
-
-    ~LockFreeThreadPool() {
-        terminate();
-    }
-
-    int do_par_for(void *user_context, halide_task_t f, int min, int extent, uint8_t *closure) {
-        int num_workers = (int)workers.size();
-
-        // Decide how many tasks each worker will perform, accounting for the
-        // fact that this thread will also work.
-        int tasks_per_worker = (extent + num_workers) / (num_workers + 1);
-
-        completed.store(0);
-        int i = 0;
-        int worker_tasks = 0;
-        for (int w = 0; w < num_workers; w++, i += tasks_per_worker) {
-            auto &worker = workers[w];
-            // Wait for the worker to be idle.
-            while (worker.go.load(std::memory_order_acquire) == true) {
-                pause();
-            }
-            // Set the task for it to perform.
-            worker.task = f;
-            worker.first = min + i;
-            worker.last = std::min(worker.first + tasks_per_worker, min + extent);
-            worker.closure = closure;
-            // Release it to work.
-            if (worker.last > worker.first) {
-                worker_tasks += worker.last - worker.first;
-                worker.go.store(true, std::memory_order_release);
-            } else {
-                break;
-            }
-        }
-        // Do the rest of the work myself.
-        for (; i < extent; i++) {
-            f(user_context, min + i, closure);
-        }
-        // Wait for the workers to finish.
-        while (completed.load() < worker_tasks) {
-            pause();
-        }
-        return 0;
-    }
-} *global_thread_pool = nullptr;
 
 double compute_PSNR(const Buffer<float> &a, const Buffer<float> &b) {
     double err = 0;
@@ -203,14 +60,6 @@ int main(int argc, char **argv) {
 #define REG2(U) FOR_ALL_DOWNSAMPLE_ORDERS(U, REG1)
         FOR_ALL_UPSAMPLE_ORDERS(REG2)};
 
-    /*
-    LockFreeThreadPool pool;
-    global_thread_pool = &pool;
-    halide_set_custom_do_par_for([](void *user_context, halide_task_t f, int min, int extent, uint8_t *closure) {
-    return global_thread_pool->do_par_for(user_context, f, min, extent, closure);
-});
-    */
-
     // Convert from seconds to rounded microseconds
     auto to_us = [](double seconds) {
         return (int)std::round(seconds * 1e6);
@@ -250,9 +99,8 @@ int main(int argc, char **argv) {
 
     if (reference_output.device_dirty()) {
         reference_output.copy_to_host();
-        // We're comparing GPU kernels. Turn off the CPU thread-pool.
-        halide_set_custom_do_par_for(halide_default_do_par_for);
-        // pool.terminate();
+        // We're comparing GPU kernels. Let the CPU thread pool sleep.
+        halide_thread_pool_keep_awake(false);
     }
 
     // Direct blur, truncated at various sigma
