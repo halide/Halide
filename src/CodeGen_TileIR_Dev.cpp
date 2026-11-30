@@ -197,9 +197,34 @@ class LowerMma : public IRMutator {
 
     // Decompose e as a * var + b, where a and b don't depend on var.
     static bool linear_decomp(const Expr &e, const std::string &var, Expr &a, Expr &b) {
-        b = simplify(substitute(var, make_zero(e.type()), e));
-        a = simplify(substitute(var, make_one(e.type()), e) - b);
-        return is_const_zero(simplify(e - (a * Variable::make(e.type(), var) + b)));
+        Expr a1, b1, a2, b2;
+        auto decomp_both = [&](const auto *op) {
+            return linear_decomp(op->a, var, a1, b1) && linear_decomp(op->b, var, a2, b2);
+        };
+        if (!expr_uses_var(e, var)) {
+            a = make_zero(e.type());
+            b = e;
+            return true;
+        } else if (e.as<Variable>()) {
+            a = make_one(e.type());
+            b = make_zero(e.type());
+            return true;
+        } else if (const Add *op = e.as<Add>(); op && decomp_both(op)) {
+            a = a1 + a2;
+            b = b1 + b2;
+        } else if (const Sub *op = e.as<Sub>(); op && decomp_both(op)) {
+            a = a1 - a2;
+            b = b1 - b2;
+        } else if (const Mul *op = e.as<Mul>(); op && decomp_both(op) &&
+                                                (is_const_zero(a1) || is_const_zero(a2))) {
+            a = a1 * b2 + b1 * a2;
+            b = b1 * b2;
+        } else {
+            return false;
+        }
+        a = simplify(a);
+        b = simplify(b);
+        return true;
     }
 
     // Decompose base as tile * (extent * stride) + offset. The tile
