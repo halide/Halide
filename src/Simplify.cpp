@@ -908,15 +908,13 @@ ConstantInterval Simplify::known_mod_bounds(const BaseExprNode *a, int64_t modul
     }
     const int64_t d = modulus < 0 ? -modulus : modulus;
 
-    // Alignment modulo d gives both exact bounds and alignment on (a % d):
-    // if a == m * k + r, then a % d == rem_g + g * j for j in [0, d/g - 1],
-    // where g = gcd(m, d) and rem_g = r mod g.
-    const ModulusRemainder mr = modulus_remainder(Expr(a), let_var_alignment());
-    const int64_t g = gcd(mr.modulus, d);
-    const int64_t rem_g = mod_imp(mr.remainder, g);
     ExprInfo mod_info;
-    mod_info.bounds = ConstantInterval(rem_g, rem_g + (d - g));
-    mod_info.alignment = ModulusRemainder(g, rem_g);
+    mod_info.bounds = ConstantInterval(0, d - 1);
+    mod_info.alignment = modulus_remainder(Expr(a), let_var_alignment()) % d;
+    mod_info.trim_bounds_using_alignment();
+    if (mod_info.bounds.is_single_point()) {
+        return mod_info.bounds;
+    }
 
     // Narrow with known constant bounds on a when available without building IR,
     // peeling an outer constant offset if present.
