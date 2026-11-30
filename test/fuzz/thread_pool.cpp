@@ -552,8 +552,8 @@ void start_watchdog() {
         set_custom_compile_time_error_reporter(&reporter);
         progress();
         std::thread([]() {
-            const char *env = getenv("HL_THREAD_POOL_FUZZ_TIMEOUT");
-            const int64_t timeout_ms = (env ? atoi(env) : 60) * 1000;
+            const std::string env = Internal::get_env_variable("HL_THREAD_POOL_FUZZ_TIMEOUT");
+            const int64_t timeout_ms = (env.empty() ? 60 : atoi(env.c_str())) * 1000;
             while (true) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
                 if (now_ms() - last_progress > timeout_ms) {
