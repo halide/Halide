@@ -148,8 +148,8 @@ struct ProgramGenerator {
     }
 
     // An Acquire chain over the given semaphores, wrapped around body.
-    NodePtr acquire(const std::vector<std::pair<int, int>> &sems, NodePtr body) {
-        for (auto it = sems.rbegin(); it != sems.rend(); it++) {
+    NodePtr acquire(const std::vector<std::pair<int, int>> &semaphores, NodePtr body) {
+        for (auto it = semaphores.rbegin(); it != semaphores.rend(); it++) {
             NodePtr n = make(Kind::Acquire, std::move(body));
             n->sem = it->first;
             n->count = it->second;
@@ -212,7 +212,7 @@ struct ProgramGenerator {
     // A consumer that acquires each (sem, count) n times, and releases
     // out_count units of out_sem per acquisition if out_sem >= 0.
     NodePtr consumer(int depth, bool in_producer,
-                     const std::vector<std::pair<int, int>> &sems,
+                     const std::vector<std::pair<int, int>> &semaphores,
                      int out_sem, int out_count, int n) {
         bool releases = out_sem >= 0;
         auto inner = [&](int times) {
@@ -225,10 +225,10 @@ struct ProgramGenerator {
         switch (rand_int(0, 2)) {
         case 0:
             // A serial task with semaphores.
-            return loop(Kind::SerialFor, n, acquire(sems, inner(1)));
+            return loop(Kind::SerialFor, n, acquire(semaphores, inner(1)));
         case 1: {
             // A single task acquiring everything at once.
-            std::vector<std::pair<int, int>> all = sems;
+            std::vector<std::pair<int, int>> all = semaphores;
             for (auto &s : all) {
                 s.second *= n;
             }
@@ -236,7 +236,7 @@ struct ProgramGenerator {
         }
         default: {
             // Standalone acquires inside a serial loop.
-            NodePtr body = acquire(sems, inner(1));
+            NodePtr body = acquire(semaphores, inner(1));
             if (chance(2)) {
                 body = block(stmt(depth - 1, in_producer || releases), std::move(body));
             }
@@ -413,7 +413,7 @@ int min_threads(const Node *s) {
 
 struct Task {
     const Node *node, *body;
-    std::vector<std::pair<int, int>> sems;
+    std::vector<std::pair<int, int>> semaphores;
     int min = 0, extent = 1;
     bool serial = false;
     int min_threads = 0;
@@ -435,7 +435,7 @@ void get_tasks(const Node *s, std::vector<Task> &tasks) {
         return;
     } else if (!is_loop && acq) {
         while (acq->kind == Kind::Acquire) {
-            t.sems.emplace_back(acq->sem, acq->count);
+            t.semaphores.emplace_back(acq->sem, acq->count);
             acq = acq->body();
         }
         t.body = acq;
@@ -445,7 +445,7 @@ void get_tasks(const Node *s, std::vector<Task> &tasks) {
         t.extent = s->extent;
     } else if (s->kind == Kind::SerialFor && acq) {
         while (acq->kind == Kind::Acquire) {
-            t.sems.emplace_back(acq->sem, acq->count);
+            t.semaphores.emplace_back(acq->sem, acq->count);
             acq = acq->body();
         }
         t.body = acq;
@@ -514,7 +514,7 @@ void dump_live_closures() {
         const Task &t = *c->task;
         printf("  node #%d%s [%d, %d) min_threads %d:", t.node->id, t.serial ? " serial" : "",
                t.min, t.min + t.extent, t.min_threads);
-        for (const auto &sem : t.sems) {
+        for (const auto &sem : t.semaphores) {
             SemState *st = lookup(c->ctx, sem.first);
             printf(" (acquires s%d %d: initial %d released %d acquired %d)", sem.first, sem.second,
                    st->initial, st->released.load(), st->acquired.load());
@@ -551,7 +551,7 @@ int run_iteration(TaskClosure *c, int i, void *task_parent) {
             fatal("serial task iterations ran out of order", seed);
         }
     }
-    for (const auto &s : t.sems) {
+    for (const auto &s : t.semaphores) {
         SemState *st = lookup(c->ctx, s.first);
         int acquired = (st->acquired += s.second);
         if (acquired > st->released.load() + st->initial) {
@@ -622,7 +622,7 @@ int parallel_call(const Node *s, const Ctx &ctx) {
     int r;
     if (n == 1 &&
         tasks[0].min_threads == 0 &&
-        tasks[0].sems.empty() &&
+        tasks[0].semaphores.empty() &&
         ctx.task_parent == nullptr) {
         r = halide_do_par_for(ctx.caller, par_for_fn, tasks[0].min, tasks[0].extent,
                               (uint8_t *)closures[0].get());
@@ -631,7 +631,7 @@ int parallel_call(const Node *s, const Ctx &ctx) {
         std::vector<std::vector<halide_semaphore_acquire_t>> acquires(n);
         for (int i = 0; i < n; i++) {
             const Task &t = tasks[i];
-            for (const auto &sem : t.sems) {
+            for (const auto &sem : t.semaphores) {
                 acquires[i].push_back({&lookup(ctx, sem.first)->sem, sem.second});
             }
             ht[i].fn = loop_task_fn;
@@ -782,9 +782,23 @@ void print_program(const Node *s, int indent) {
 
 std::atomic<uint64_t> progress{0};
 
+std::string get_env(const char *name) {
+#ifdef _MSC_VER
+    char buf[64];
+    size_t read = 0;
+    if (getenv_s(&read, buf, name) != 0 || read == 0) {
+        return "";
+    }
+    return buf;
+#else
+    const char *v = getenv(name);
+    return v ? v : "";
+#endif
+}
+
 void run_caller(uint64_t seed, int reps) {
     Program p = generate_program(seed);
-    if (getenv("HL_THREAD_POOL_FUZZ_PRINT")) {
+    if (!get_env("HL_THREAD_POOL_FUZZ_PRINT").empty()) {
         printf("Program for seed %llu:\n", (unsigned long long)seed);
         print_program(p.root.get(), 1);
         fflush(stdout);
@@ -819,8 +833,8 @@ void run_caller(uint64_t seed, int reps) {
 }
 
 int main(int argc, char **argv) {
-    const char *timeout_env = getenv("HL_THREAD_POOL_FUZZ_TIMEOUT");
-    const int timeout_seconds = timeout_env ? atoi(timeout_env) : 60;
+    const std::string timeout_env = get_env("HL_THREAD_POOL_FUZZ_TIMEOUT");
+    const int timeout_seconds = timeout_env.empty() ? 60 : atoi(timeout_env.c_str());
 
     std::atomic<bool> done{false};
     std::atomic<int> round_in_progress{-1};
