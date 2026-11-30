@@ -424,6 +424,13 @@ public:
      * false when nothing is known. */
     bool known_in_range(const BaseExprNode *e, int64_t lo, int64_t hi);
 
+    /** Whether every lane of a scalar-base, constant-stride, non-overflowing
+     * Ramp stays within a single multiple of denom under Euclidean division
+     * (equivalently, 0 <= (r->base % denom) + stride * (lanes - 1) < |denom|).
+     * Uses only ramp_bounds and modulus_remainder analysis on r->base, without
+     * constructing or simplifying any IR. */
+    bool ramp_within_multiple(const Ramp *r, int64_t denom, const ConstantInterval &ramp_bounds);
+
     // Symbols used by rewrite rules
     IRMatcher::Wild<0> x;
     IRMatcher::Wild<1> y;

@@ -733,6 +733,24 @@ void check_vectors() {
     check(ramp(x * 32 + y * 16 + 13, 1, 4) / broadcast(64, 4),
           ramp(x * 32 + y * 16 + 13, 1, 4) / broadcast(64, 4));
 
+    // And the analogous Mod cases (without crossing a multiple vs crossing).
+    check(ramp(x * 32 + y * 16, 1, 4) % broadcast(64, 4),
+          ramp((x * 32 + y * 16) % 64, 1, 4));
+    check(ramp(x * 32 + y * 16 + 3, -1, 4) % broadcast(64, 4),
+          ramp((x * 32 + y * 16 + 3) % 64, -1, 4));
+    check(ramp(x * 32 + y * 16, 1, 4) % broadcast(-64, 4),
+          ramp((x * 32 + y * 16) % -64, 1, 4));
+    {
+        Scope<ModulusRemainder> alignment;
+        alignment.push("x", ModulusRemainder(16, 12));
+        check(ramp(x, 1, 4) % broadcast(16, 4), ramp(12, 1, 4), alignment);
+        check(ramp(x, 1, 5) % broadcast(16, 5), ramp(x, 1, 5) % broadcast(16, 5), alignment);
+    }
+    check(ramp(x * 32 + y * 16 + 1, -1, 4) % broadcast(64, 4),
+          ramp(x * 32 + y * 16 + 1, -1, 4) % broadcast(64, 4));
+    check(ramp(x * 32 + y * 16 + 13, 1, 4) % broadcast(64, 4),
+          ramp(x * 32 + y * 16 + 13, 1, 4) % broadcast(64, 4));
+
     // Any linear combination of simple ramps and broadcasts should
     // reduce to a single ramp or broadcast.
     std::mt19937 rng(0);

@@ -65,22 +65,37 @@ Expr Simplify::visit(const Mod *op, ExprInfo *info) {
            rewrite((((x * c0) - y) + z) % c1, (z - y) % c1, c0 % c1 == 0) ||
 
            rewrite(ramp(x, c0, c2) % broadcast(c1, c2), broadcast(x, c2) % broadcast(c1, c2), (c0 % c1 == 0)) ||
-           rewrite(ramp(x, c0, lanes) % broadcast(c1, lanes), ramp(x % c1, c0, lanes),
-                   // First and last lanes are the same when...
-                   can_prove((x % c1 + c0 * (lanes - 1)) / c1 == 0)) ||
-           rewrite(ramp(x * c0, c2, c3) % broadcast(c1, c3),
-                   ramp(x * fold(c0 % c1), fold(c2 % c1), c3) % broadcast(c1, c3),
-                   c1 > 0 && (c0 >= c1 || c0 < 0)) ||
-           rewrite(ramp(x + c0, c2, c3) % broadcast(c1, c3),
-                   ramp(x + fold(c0 % c1), fold(c2 % c1), c3) % broadcast(c1, c3),
-                   c1 > 0 && (c0 >= c1 || c0 < 0)) ||
-           rewrite(ramp(x * c0 + y, c2, c3) % broadcast(c1, c3),
-                   ramp(y, fold(c2 % c1), c3) % broadcast(c1, c3),
-                   c0 % c1 == 0) ||
-           rewrite(ramp(y + x * c0, c2, c3) % broadcast(c1, c3),
-                   ramp(y, fold(c2 % c1), c3) % broadcast(c1, c3),
-                   c0 % c1 == 0))))) {
+           false)))) {
         return mutate(rewrite.result, info);
+    }
+
+    if (no_overflow_int(op->type) &&
+        a.node_type() == IRNodeType::Ramp &&
+        b.node_type() == IRNodeType::Broadcast) {
+        const Ramp *r = a.as<Ramp>();
+        const Broadcast *br = b.as<Broadcast>();
+        if (r->lanes == lanes && br->lanes == lanes) {
+            if (auto denom = as_const_int(br->value);
+                denom && ramp_within_multiple(r, *denom, a_info.bounds)) {
+                return mutate(Ramp::make(Mod::make(r->base, br->value), r->stride, lanes), info);
+            }
+        }
+
+        if (EVAL_IN_LAMBDA  //
+            (rewrite(ramp(x * c0, c2, c3) % broadcast(c1, c3),
+                     ramp(x * fold(c0 % c1), fold(c2 % c1), c3) % broadcast(c1, c3),
+                     c1 > 0 && (c0 >= c1 || c0 < 0)) ||
+             rewrite(ramp(x + c0, c2, c3) % broadcast(c1, c3),
+                     ramp(x + fold(c0 % c1), fold(c2 % c1), c3) % broadcast(c1, c3),
+                     c1 > 0 && (c0 >= c1 || c0 < 0)) ||
+             rewrite(ramp(x * c0 + y, c2, c3) % broadcast(c1, c3),
+                     ramp(y, fold(c2 % c1), c3) % broadcast(c1, c3),
+                     c0 % c1 == 0) ||
+             rewrite(ramp(y + x * c0, c2, c3) % broadcast(c1, c3),
+                     ramp(y, fold(c2 % c1), c3) % broadcast(c1, c3),
+                     c0 % c1 == 0))) {
+            return mutate(rewrite.result, info);
+        }
     }
 
     if (a.same_as(op->a) && b.same_as(op->b)) {

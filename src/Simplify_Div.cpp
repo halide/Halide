@@ -240,14 +240,6 @@ Expr Simplify::visit(const Div *op, ExprInfo *info) {
                    broadcast(x * fold(c1 / c2) + fold(c5 / c2), lanes),
                    c2 > 0 && c1 % c2 == 0 && c0 >= 0 &&
                        c5 % c2 + c0 * (lanes - 1) < c2) ||
-           // More generally, every lane gives the same quotient when the ramp
-           // stays within one multiple of the denominator. This is the Div
-           // twin of Mod's ramp rule, and catches bases whose alignment is
-           // only known via the simplifier's ExprInfo (e.g. sums of
-           // products), which the syntactic rules above can't see.
-           rewrite(ramp(x, c0, lanes) / broadcast(c1, lanes),
-                   broadcast(x / c1, lanes),
-                   can_prove((x % c1 + c0 * (lanes - 1)) / c1 == 0)) ||
            // The rules above require the numerator and the denominator to be
            // vectorized the same way, which they aren't when the numerator is
            // a nested vector. Push the division inwards to line them up.
@@ -279,6 +271,24 @@ Expr Simplify::visit(const Div *op, ExprInfo *info) {
            rewrite((0 - x % 2) / 2, (0 - x % 2)) ||
            false)))) {
         return mutate(rewrite.result, info);
+    }
+
+    // More generally, every lane gives the same quotient when the ramp stays
+    // within one multiple of the denominator. This catches bases whose
+    // alignment is only known from modulus_remainder / ExprInfo (e.g. sums of
+    // products or aligned variables), which the syntactic rules above can't
+    // see, without recursively invoking the simplifier via can_prove.
+    if (no_overflow_int(op->type)) {
+        if (const Ramp *r = a.as<Ramp>()) {
+            if (const Broadcast *br = b.as<Broadcast>()) {
+                if (r->lanes == lanes && br->lanes == lanes) {
+                    if (auto denom = as_const_int(br->value);
+                        denom && ramp_within_multiple(r, *denom, a_info.bounds)) {
+                        return mutate(Broadcast::make(Div::make(r->base, br->value), lanes), info);
+                    }
+                }
+            }
+        }
     }
 
     if (a.same_as(op->a) && b.same_as(op->b)) {
