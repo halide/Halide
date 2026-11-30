@@ -442,6 +442,14 @@ public:
     bool result = false;
 };
 
+// Finds the widest vectorized loop that the coordinate of an access to a Func
+// along a candidate fold dimension depends on, directly or through lets. Such
+// an access spans that many consecutive coordinates, which can wrap around the
+// fold and turn a dense vector access into a gather or scatter. Ordinary
+// allocations therefore aren't folded along that dimension unless the
+// schedule asks for it. Allocations in registers are still folded, with the
+// factor rounded up to a multiple of the width, so that register rotation can
+// move whole vectors.
 class VectorAccessOfFoldedDim : public IRVisitor {
     using IRVisitor::visit;
 
