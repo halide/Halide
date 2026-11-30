@@ -246,6 +246,7 @@ tests(
     gpu_assertion_in_kernel.cpp
     gpu_async_copy.cpp
     gpu_async_copy_errors.cpp
+    gpu_atomics.cpp
     gpu_bounds_inference_failure.cpp
     gpu_condition_lifting.cpp
     gpu_cpu_simultaneous_read.cpp
@@ -623,6 +624,7 @@ tests(
     vectorized_load_from_vectorized_allocation.cpp
     vectorized_reduction_bug.cpp
     vulkan_bool_scalar_abi.cpp
+    vulkan_div_mod_no_int64.cpp
     warp_shuffle_hoisting.cpp
     widening_reduction.cpp
     wmma_matmul.cpp
