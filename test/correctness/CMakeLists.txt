@@ -477,6 +477,7 @@ tests(
     rfactor_guarded_merge.cpp
     rfactor_inner_dim_non_commutative.cpp
     rfactor_specialize_rvar_bounds.cpp
+    rotate_registers.cpp
     round.cpp
     round_up_and_blend_race.cpp
     run_process.cpp
