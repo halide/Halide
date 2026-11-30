@@ -753,6 +753,10 @@ void check_vectors() {
         check_in_bounds(ramp(x, 1, 5) % broadcast(16, 5), ramp(x, 1, 5) % broadcast(16, 5), bounds);
         check_in_bounds(ramp(x + 1, 1, 3) % broadcast(16, 3), ramp((x + 1) % 16, 1, 3), bounds);
         check_in_bounds(ramp(x + 1, 1, 4) % broadcast(16, 4), ramp(x + 1, 1, 4) % broadcast(16, 4), bounds);
+        bounds.push("y", Interval(16, 19));
+        check_in_bounds(ramp(y * 4 + 2, 1, 4) % broadcast(32, 4), ramp((y * 4 + 2) % 32, 1, 4), bounds);
+        check_in_bounds(ramp(y * 4 + 2, 1, 18) % broadcast(32, 18), ramp((y * 4 + 2) % 32, 1, 18), bounds);
+        check_in_bounds(ramp(y * 4 + 2, 1, 19) % broadcast(32, 19), ramp(y * 4 + 2, 1, 19) % broadcast(32, 19), bounds);
     }
     check(ramp(x * 32 + y * 16 + 1, -1, 4) % broadcast(64, 4),
           ramp(x * 32 + y * 16 + 1, -1, 4) % broadcast(64, 4));

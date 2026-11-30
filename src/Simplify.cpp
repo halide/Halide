@@ -917,25 +917,11 @@ ConstantInterval Simplify::known_mod_bounds(const BaseExprNode *a, int64_t modul
     }
 
     // Narrow with known constant bounds on a when available without building IR,
-    // peeling an outer constant offset if present.
+    // peeling affine constant ops (Add/Sub/Mul/Div) via peel_affine_term.
     const BaseExprNode *base = a;
-    int64_t offset = 0;
-    if (base->node_type == IRNodeType::Add) {
-        const Add *add = (const Add *)base;
-        if (const IntImm *i = add->b.as<IntImm>()) {
-            offset = i->value;
-            base = add->a.get();
-        } else if (const IntImm *i = add->a.as<IntImm>()) {
-            offset = i->value;
-            base = add->b.get();
-        }
-    } else if (base->node_type == IRNodeType::Sub) {
-        const Sub *sub = (const Sub *)base;
-        if (const IntImm *i = sub->b.as<IntImm>(); i && i->value != INT64_MIN) {
-            offset = -i->value;
-            base = sub->a.get();
-        }
-    }
+    int64_t coeff = 1, offset = 0, denom = 1;
+    ConstantInterval err = ConstantInterval::single_point(0);
+    peel_affine_term(base, coeff, offset, denom, err);
 
     ConstantInterval base_bounds;
     if (base->node_type == IRNodeType::Variable) {
@@ -951,11 +937,11 @@ ConstantInterval Simplify::known_mod_bounds(const BaseExprNode *a, int64_t modul
     }
 
     if (base_bounds.is_bounded()) {
-        ConstantInterval shifted = base_bounds + offset;
-        if (shifted.is_bounded() &&
-            div_imp(shifted.min, d) == div_imp(shifted.max, d)) {
+        ConstantInterval a_bounds = solve_scaled_bound(base_bounds * coeff + offset + err, denom);
+        if (a_bounds.is_bounded() &&
+            div_imp(a_bounds.min, d) == div_imp(a_bounds.max, d)) {
             mod_info.bounds.intersect_if_nonempty(
-                ConstantInterval(mod_imp(shifted.min, d), mod_imp(shifted.max, d)));
+                ConstantInterval(mod_imp(a_bounds.min, d), mod_imp(a_bounds.max, d)));
             mod_info.trim_bounds_using_alignment();
         }
     }
