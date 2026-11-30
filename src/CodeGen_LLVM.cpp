@@ -207,6 +207,9 @@ CodeGen_LLVM::CodeGen_LLVM(const Target &t)
 
 void CodeGen_LLVM::set_context(llvm::LLVMContext &context) {
     this->context = &context;
+#if LLVM_VERSION >= 240
+    context.getLibraryOptions().assign(get_llvm_library_options());
+#endif
     set_effective_vscale(target_vscale());
 }
 
@@ -238,19 +241,6 @@ std::unique_ptr<CodeGen_LLVM> CodeGen_LLVM::new_for_target(const Target &target,
 void CodeGen_LLVM::initialize_llvm() {
     static std::once_flag init_llvm_once;
     std::call_once(init_llvm_once, []() {
-        // You can hack in command-line args to llvm with the
-        // environment variable HL_LLVM_ARGS, e.g. HL_LLVM_ARGS="-print-after-all"
-        std::string args = get_env_variable("HL_LLVM_ARGS");
-        if (!args.empty()) {
-            vector<std::string> arg_vec = split_string(args, " ");
-            vector<const char *> c_arg_vec;
-            c_arg_vec.push_back("llc");
-            for (const std::string &s : arg_vec) {
-                c_arg_vec.push_back(s.c_str());
-            }
-            cl::ParseCommandLineOptions((int)(c_arg_vec.size()), &c_arg_vec[0], "Halide compiler\n");
-        }
-
         InitializeNativeTarget();
         InitializeNativeTargetAsmPrinter();
         InitializeNativeTargetAsmParser();
@@ -269,6 +259,40 @@ void CodeGen_LLVM::initialize_llvm() {
     Initialize##target##AsmPrinter();
 #include <llvm/Config/AsmPrinters.def>
 #undef LLVM_ASM_PRINTER
+
+#if defined(WITH_AARCH64) && LLVM_VERSION < 240
+        // In LLVM 22-23, FEAT_CPA instruction selection (addpt/subpt/maddpt) is
+        // gated on the hidden AArch64 cl::opt `aarch64-use-featcpa-codegen` in
+        // addition to `+cpa` on the subtarget (`Subtarget->hasCPA()`). Set it
+        // before HL_LLVM_ARGS so explicit user overrides still win; targets
+        // without `+cpa` are unaffected. (LLVM 24+ uses per-context
+        // LibraryOptions configured in get_target_options() instead.)
+        auto &llvm_opts = cl::getRegisteredOptions();
+        if (auto it = llvm_opts.find("aarch64-use-featcpa-codegen"); it != llvm_opts.end()) {
+            if (it->second->getNumOccurrences() == 0) {
+                it->second->addOccurrence(1, "aarch64-use-featcpa-codegen", "true");
+            }
+        }
+#endif
+
+        // You can hack in command-line args to llvm with the
+        // environment variable HL_LLVM_ARGS, e.g. HL_LLVM_ARGS="-print-after-all"
+        std::string args = get_env_variable("HL_LLVM_ARGS");
+        if (!args.empty()) {
+            vector<std::string> arg_vec = split_string(args, " ");
+            vector<const char *> c_arg_vec;
+            c_arg_vec.push_back("llc");
+            for (const std::string &s : arg_vec) {
+                if (!s.empty()) {
+                    c_arg_vec.push_back(s.c_str());
+                }
+            }
+#if LLVM_VERSION >= 240
+            cl::parseCommandLineOptions(get_llvm_library_options(), c_arg_vec, "Halide compiler\n");
+#else
+            cl::ParseCommandLineOptions((int)(c_arg_vec.size()), &c_arg_vec[0], "Halide compiler\n");
+#endif
+        }
     });
 }
 
@@ -433,6 +457,30 @@ std::unique_ptr<llvm::Module> CodeGen_LLVM::compile_trampolines(
     return codegen->finish_codegen();
 }
 
+void CodeGen_LLVM::apply_target_options(llvm::Module &m) const {
+    llvm::LLVMContext &ctx = m.getContext();
+    bool enable_bt = target.has_feature(Target::Feature::EnableBacktraces) ||
+                     target.has_feature(Target::Feature::Debug);
+    m.addModuleFlag(llvm::Module::Warning, "halide_enable_backtraces", enable_bt ? 1 : 0);
+    m.addModuleFlag(llvm::Module::Warning, "halide_use_soft_float_abi", use_soft_float_abi() ? 1 : 0);
+#if LLVM_VERSION >= 240
+    m.addModuleFlag(llvm::Module::Error, "float-abi", MDString::get(ctx, use_soft_float_abi() ? "soft" : "hard"));
+#endif
+    m.addModuleFlag(llvm::Module::Warning, "halide_mcpu_target", MDString::get(ctx, mcpu_target()));
+    m.addModuleFlag(llvm::Module::Warning, "halide_mcpu_tune", MDString::get(ctx, mcpu_tune()));
+    m.addModuleFlag(llvm::Module::Warning, "halide_mattrs", MDString::get(ctx, mattrs()));
+    m.addModuleFlag(llvm::Module::Warning, "halide_mabi", MDString::get(ctx, mabi()));
+    m.addModuleFlag(llvm::Module::Warning, "halide_use_pic", use_pic() ? 1 : 0);
+    m.addModuleFlag(llvm::Module::Warning, "halide_use_large_code_model", llvm_large_code_model ? 1 : 0);
+    m.addModuleFlag(llvm::Module::Warning, "halide_per_instruction_fast_math_flags", any_strict_float);
+    if (effective_vscale != 0) {
+        m.addModuleFlag(llvm::Module::Warning, "halide_effective_vscale", effective_vscale);
+    }
+    if (target.has_feature(Target::ARM64eX1)) {
+        m.addModuleFlag(llvm::Module::Warning, "halide_arm64e_x1", 1);
+    }
+}
+
 void CodeGen_LLVM::init_codegen(const std::string &name) {
     init_module();
 
@@ -443,23 +491,7 @@ void CodeGen_LLVM::init_codegen(const std::string &name) {
     module->setModuleIdentifier(name);
 
     // Add some target specific info to the module as metadata.
-    bool enable_bt = target.has_feature(Target::Feature::EnableBacktraces) ||
-                     target.has_feature(Target::Feature::Debug);
-    module->addModuleFlag(llvm::Module::Warning, "halide_enable_backtraces", enable_bt ? 1 : 0);
-    module->addModuleFlag(llvm::Module::Warning, "halide_use_soft_float_abi", use_soft_float_abi() ? 1 : 0);
-#if LLVM_VERSION >= 240
-    module->addModuleFlag(llvm::Module::Error, "float-abi", MDString::get(*context, use_soft_float_abi() ? "soft" : "hard"));
-#endif
-    module->addModuleFlag(llvm::Module::Warning, "halide_mcpu_target", MDString::get(*context, mcpu_target()));
-    module->addModuleFlag(llvm::Module::Warning, "halide_mcpu_tune", MDString::get(*context, mcpu_tune()));
-    module->addModuleFlag(llvm::Module::Warning, "halide_mattrs", MDString::get(*context, mattrs()));
-    module->addModuleFlag(llvm::Module::Warning, "halide_mabi", MDString::get(*context, mabi()));
-    module->addModuleFlag(llvm::Module::Warning, "halide_use_pic", use_pic() ? 1 : 0);
-    module->addModuleFlag(llvm::Module::Warning, "halide_use_large_code_model", llvm_large_code_model ? 1 : 0);
-    module->addModuleFlag(llvm::Module::Warning, "halide_per_instruction_fast_math_flags", any_strict_float);
-    if (effective_vscale != 0) {
-        module->addModuleFlag(llvm::Module::Warning, "halide_effective_vscale", effective_vscale);
-    }
+    apply_target_options(*module);
 
     // Ensure some types we need are defined
     halide_buffer_t_type = get_llvm_struct_type_by_name(module.get(), "struct.halide_buffer_t");
@@ -871,6 +903,8 @@ std::unique_ptr<llvm::Module> CodeGen_LLVM::finish_codegen() {
 
     // Optimize
     CodeGen_LLVM::optimize_module();
+
+    apply_arm64e_pointer_authentication(*module, target);
 
     if (target.has_feature(Target::EmbedBitcode)) {
         std::string halide_command = "halide target=" + target.to_string();
@@ -1392,10 +1426,21 @@ void CodeGen_LLVM::optimize_module() {
     // 21.04 -> 14.78 using current ToT release build. (See also https://reviews.llvm.org/rL358304)
     pto.ForgetAllSCEVInLoopUnroll = true;
 
+    PassInstrumentationCallbacks pic;
+    if (get_target().arch == Target::ARM) {
+        // VectorCombine narrows casts across the shuffles Halide uses to
+        // split and concatenate native vectors, producing illegal types
+        // that lower poorly on ARM (e.g. widening multiplies of uint8 by
+        // uint16). On ARM it otherwise buys little.
+        pic.registerShouldRunOptionalPassCallback([](StringRef name, const auto &) {
+            return name != "VectorCombinePass";
+        });
+    }
+
 #if LLVM_VERSION >= 240
-    llvm::PassBuilder pb(module->getContext(), tm.get(), pto);
+    llvm::PassBuilder pb(module->getContext(), tm.get(), pto, std::nullopt, &pic);
 #else
-    llvm::PassBuilder pb(tm.get(), pto);
+    llvm::PassBuilder pb(tm.get(), pto, std::nullopt, &pic);
 #endif
 
     // These analysis managers have to be declared in this order.
@@ -2207,7 +2252,7 @@ Value *CodeGen_LLVM::codegen_buffer_pointer(Value *base_address, Halide::Type ty
     llvm::Type *load_type = llvm_type_of(type);
 
     llvm::Constant *constant_index = dyn_cast<llvm::Constant>(index);
-    if (constant_index && constant_index->isNullValue()) {
+    if (constant_index && constant_index->isNullValue() && !index->getType()->isVectorTy()) {
         return base_address;
     }
 
@@ -2808,13 +2853,35 @@ void CodeGen_LLVM::codegen_predicated_store(const Store *op) {
                                                  {VPArg(slice_val, 0), VPArg(vec_ptr, 1, alignment)})) {
                 store = dyn_cast<Instruction>(value);
             } else {
-                if (!slice_val->getType()->isVectorTy()) {
-                    slice_val = create_broadcast(slice_val, 1);
+#if LLVM_VERSION >= 230 && LLVM_VERSION < 240
+                // LLVM 23 cannot scalarize a one-lane masked-store mask with SVE enabled.
+                // Fixed upstream in https://github.com/llvm/llvm-project/pull/230202.
+                if (target.arch == Target::ARM && target.bits == 64 &&
+                    target.has_feature(Target::SVE2) && slice_lanes == 1) {
+                    if (slice_val->getType()->isVectorTy()) {
+                        slice_val = builder->CreateExtractElement(slice_val, (uint64_t)0);
+                    }
+                    if (slice_mask->getType()->isVectorTy()) {
+                        slice_mask = builder->CreateExtractElement(slice_mask, (uint64_t)0);
+                    }
+                    BasicBlock *store_bb = BasicBlock::Create(*context, "predicated_store", function);
+                    BasicBlock *after_bb = BasicBlock::Create(*context, "after_predicated_store", function);
+                    builder->CreateCondBr(slice_mask, store_bb, after_bb);
+                    builder->SetInsertPoint(store_bb);
+                    store = builder->CreateAlignedStore(slice_val, vec_ptr, llvm::Align(alignment));
+                    builder->CreateBr(after_bb);
+                    builder->SetInsertPoint(after_bb);
+                } else
+#endif
+                {
+                    if (!slice_val->getType()->isVectorTy()) {
+                        slice_val = create_broadcast(slice_val, 1);
+                    }
+                    if (!slice_mask->getType()->isVectorTy()) {
+                        slice_mask = create_broadcast(slice_mask, 1);
+                    }
+                    store = builder->CreateMaskedStore(slice_val, vec_ptr, llvm::Align(alignment), slice_mask);
                 }
-                if (!slice_mask->getType()->isVectorTy()) {
-                    slice_mask = create_broadcast(slice_mask, 1);
-                }
-                store = builder->CreateMaskedStore(slice_val, vec_ptr, llvm::Align(alignment), slice_mask);
             }
             add_tbaa_metadata(store, op->name, slice_index);
             if (op->is_streaming) {
@@ -2998,6 +3065,25 @@ void CodeGen_LLVM::codegen_predicated_load(const Load *op) {
 
         Value *flipped = codegen_dense_vector_load(flipped_load.as<Load>(), vpred);
         value = reverse_vector(flipped);
+    } else if (isa<FixedVectorType>(llvm_type_of(op->type))) {
+        // Emit a masked gather rather than scalarizing here. Scalarizing
+        // produces a branch per lane, and functions with many wide predicated
+        // gathers (e.g. in the tails of vectorized loops) can then spend a
+        // very long time in LLVM's mid-level optimizer. The backend either
+        // selects a native gather or scalarizes the intrinsic after those
+        // passes have run.
+        debug(4) << "Predicated vector gather\n\t" << Expr(op) << "\n";
+        Value *vpred = codegen(op->predicate);
+        Value *vindex = codegen(op->index);
+        Value *ptrs = codegen_buffer_pointer(op->name, op->type.element_of(), vindex);
+        llvm::Type *vec_type = llvm_type_of(op->type);
+        Instruction *gather = builder->CreateMaskedGather(vec_type, ptrs, llvm::Align(op->type.bytes()),
+                                                          vpred, Constant::getNullValue(vec_type));
+        add_tbaa_metadata(gather, op->name, op->index);
+        if (op->is_streaming) {
+            add_streaming_load_metadata(gather);
+        }
+        value = gather;
     } else {  // It's not dense vector load, we need to scalarize it
         Expr load_expr = op->with(op->index, const_true(op->type.lanes()), op->alignment);
         debug(4) << "Scalarize predicated vector load\n\t" << load_expr << "\n";
