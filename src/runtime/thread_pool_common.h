@@ -791,30 +791,31 @@ WEAK int halide_default_do_parallel_tasks(void *user_context, int num_tasks,
                                           void *task_parent) {
     work *jobs = (work *)__builtin_alloca(sizeof(work) * num_tasks);
 
+    int num_jobs = 0;
     for (int i = 0; i < num_tasks; i++) {
-        if (tasks->extent <= 0) {
+        if (tasks[i].extent <= 0) {
             // Skip extent zero jobs
-            num_tasks--;
             continue;
         }
-        jobs[i].task = *tasks++;
-        jobs[i].task_fn = nullptr;
-        jobs[i].user_context = user_context;
-        jobs[i].exit_status = halide_error_code_success;
-        jobs[i].active_workers = 0;
-        jobs[i].next_semaphore = 0;
-        jobs[i].owner_is_sleeping = false;
-        jobs[i].parent_job = (work *)task_parent;
+        jobs[num_jobs].task = tasks[i];
+        jobs[num_jobs].task_fn = nullptr;
+        jobs[num_jobs].user_context = user_context;
+        jobs[num_jobs].exit_status = halide_error_code_success;
+        jobs[num_jobs].active_workers = 0;
+        jobs[num_jobs].next_semaphore = 0;
+        jobs[num_jobs].owner_is_sleeping = false;
+        jobs[num_jobs].parent_job = (work *)task_parent;
+        num_jobs++;
     }
 
-    if (num_tasks == 0) {
+    if (num_jobs == 0) {
         return halide_error_code_success;
     }
 
     halide_mutex_lock(&work_queue.mutex);
-    enqueue_work_already_locked(num_tasks, jobs, (work *)task_parent);
+    enqueue_work_already_locked(num_jobs, jobs, (work *)task_parent);
     int exit_status = halide_error_code_success;
-    for (int i = 0; i < num_tasks; i++) {
+    for (int i = 0; i < num_jobs; i++) {
         // It doesn't matter what order we join the tasks in, because
         // we'll happily assist with siblings too.
         worker_thread_already_locked(jobs + i);
