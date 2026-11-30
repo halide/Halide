@@ -85,23 +85,8 @@ PipelineDesc generate_pipeline(FuzzingContext &fuzz) {
     return p;
 }
 
-std::string call_str(const std::string &prefix, const Input &in, const std::string &y) {
-    std::ostringstream s;
-    s << prefix << in.func << "(x";
-    if (in.dx) {
-        s << (in.dx > 0 ? " + " : " - ") << std::abs(in.dx);
-    }
-    s << ", " << y << ")";
-    return s.str();
-}
-
-std::string y_str(int dy) {
-    return dy == 0 ? "y" : dy > 0 ? "y + " + std::to_string(dy) : "y - " + std::to_string(-dy);
-}
-
-// Define the Funcs, and describe them as C++ in 'src'.
 std::vector<Func> build_funcs(const PipelineDesc &p, const std::string &prefix,
-                              const Param<int> &fail_row, std::ostream *src) {
+                              const Param<int> &fail_row) {
     Var x("x"), y("y");
     std::vector<Func> f;
     for (int i = 0; i < (int)p.funcs.size(); i++) {
@@ -110,42 +95,38 @@ std::vector<Func> build_funcs(const PipelineDesc &p, const std::string &prefix,
     for (int i = 0; i < (int)p.funcs.size(); i++) {
         const FuncDesc &d = p.funcs[i];
         Expr e;
-        std::ostringstream s;
         if (i == 0) {
             e = cast<uint32_t>(x) * d.c0 + cast<uint32_t>(y) * d.c1 + cast<uint32_t>(d.c2);
-            s << "cast<uint32_t>(x) * " << d.c0 << " + cast<uint32_t>(y) * " << d.c1 << " + cast<uint32_t>(" << d.c2 << ")";
         } else {
             e = cast<uint32_t>(i);
-            s << "cast<uint32_t>(" << i << ")";
             for (const Input &in : d.inputs) {
                 e = e * 3 + f[in.func](x + in.dx, y + in.dy);
-                s.str("(" + s.str() + ") * 3 + " + call_str(prefix, in, y_str(in.dy)));
             }
         }
         if (d.require) {
             e = require(y != fail_row, e, "injected failure");
-            s.str("require(y != fail_row, " + s.str() + ", \"injected failure\")");
         }
         f[i](x, y) = e;
-        if (src) {
-            *src << "    " << prefix << i << "(x, y) = " << s.str() << ";\n";
-        }
         if (d.update_extent) {
             RDom r(0, d.update_extent);
             f[i](x, y) += f[d.update.func](x + d.update.dx, y + r);
-            if (src) {
-                *src << "    " << prefix << i << "(x, y) += "
-                     << call_str(prefix, d.update, "y + r") << ";  // RDom r(0, " << d.update_extent << ")\n";
-            }
         }
     }
     return f;
 }
 
 // A loop of the pipeline. Loop nests are written outermost first.
+enum class Part {
+    Whole,
+    Outer,
+    Inner
+};
+
 struct Loop {
     int func;
-    std::string var;
+    char dim;
+    Part part;
+    int factor;
     bool parallel;
 };
 using Path = std::vector<Loop>;
@@ -160,10 +141,20 @@ struct FuncSched {
     int ring = 0;
     // The Func's own pure loops.
     Path loops;
+    bool update_parallel = false;
 };
 
 bool same_loop(const Loop &a, const Loop &b) {
-    return a.func == b.func && a.var == b.var;
+    return a.func == b.func && a.dim == b.dim && a.part == b.part;
+}
+
+Var loop_var(char dim, Part part) {
+    const char *suffix[] = {"", "o", "i"};
+    return Var(std::string(1, dim) + suffix[(int)part]);
+}
+
+Var loop_var(const Loop &l) {
+    return loop_var(l.dim, l.part);
 }
 
 // The loop nests the uses of a Func appear in.
@@ -207,19 +198,16 @@ void all_consumers(const PipelineDesc &p, int i, std::set<int> &result) {
 }
 
 Path choose_loops(FuzzingContext &fuzz, int func, int min_extent) {
-    Path y_part, x_part;
+    auto loops_of = [&](char dim, int k, bool split) -> Path {
+        if (split) {
+            return {{func, dim, Part::Outer, k, false}, {func, dim, Part::Inner, k, false}};
+        }
+        return {{func, dim, Part::Whole, 1, false}};
+    };
     int ky = fuzz.ConsumeIntegralInRange<int>(1, 4);
     int kx = fuzz.ConsumeIntegralInRange<int>(1, 4);
-    if (ky > 1 && ky <= min_extent && fuzz.ConsumeBool()) {
-        y_part = {{func, "yo", false}, {func, "yi", false}};
-    } else {
-        y_part = {{func, "y", false}};
-    }
-    if (kx > 1 && kx <= min_extent && fuzz.ConsumeIntegralInRange<int>(0, 2) == 0) {
-        x_part = {{func, "xo", false}, {func, "xi", false}};
-    } else {
-        x_part = {{func, "x", false}};
-    }
+    Path y_part = loops_of('y', ky, ky > 1 && ky <= min_extent && fuzz.ConsumeBool());
+    Path x_part = loops_of('x', kx, kx > 1 && kx <= min_extent && fuzz.ConsumeIntegralInRange<int>(0, 2) == 0);
     Path loops = y_part;
     loops.insert(loops.end(), x_part.begin(), x_part.end());
     if (fuzz.ConsumeIntegralInRange<int>(0, 3) == 0) {
@@ -229,28 +217,7 @@ Path choose_loops(FuzzingContext &fuzz, int func, int min_extent) {
     for (Loop &l : loops) {
         l.parallel = fuzz.ConsumeIntegralInRange<int>(0, 2) == 0;
     }
-    // Encode the split factors in the loop list for apply_loops.
-    for (Loop &l : loops) {
-        if (l.var == "yo") {
-            l.var = "yo" + std::to_string(ky);
-        } else if (l.var == "xo") {
-            l.var = "xo" + std::to_string(kx);
-        }
-    }
     return loops;
-}
-
-std::string var_name(const Loop &l) {
-    // Strip the split factor.
-    return l.var.substr(0, 2);
-}
-
-std::string level_str(const std::string &prefix, const Path &path, int len) {
-    if (len == 0) {
-        return "root";
-    }
-    const Loop &l = path[len - 1];
-    return prefix + std::to_string(l.func) + ", " + var_name(l);
 }
 
 LoopLevel level(const std::vector<Func> &f, const Path &path, int len) {
@@ -258,53 +225,34 @@ LoopLevel level(const std::vector<Func> &f, const Path &path, int len) {
         return LoopLevel::root();
     }
     const Loop &l = path[len - 1];
-    return LoopLevel(f[l.func], Var(var_name(l)));
+    return LoopLevel(f[l.func], loop_var(l));
 }
 
-std::string at(const std::string &directive, const std::string &prefix, const Path &path, int len) {
-    if (len == 0) {
-        return "." + directive + "_root()";
-    }
-    return "." + directive + "_at(" + level_str(prefix, path, len) + ")";
-}
-
-void apply_loops(Func f, const Path &loops, bool guard, std::ostream &src) {
+void apply_loops(Func f, const Path &loops, bool guard) {
     // TODO: ShiftInwards splits of a sliding window can read uninitialized
     // values of the window's producers.
     TailStrategy tail = guard ? TailStrategy::GuardWithIf : TailStrategy::Auto;
-    std::string tail_src = guard ? ", TailStrategy::GuardWithIf" : "";
-    Var x("x"), y("y"), xo("xo"), xi("xi"), yo("yo"), yi("yi");
     for (const Loop &l : loops) {
-        if (l.var[0] == 'y' && l.var.size() > 2) {
-            int k = l.var[2] - '0';
-            f.split(y, yo, yi, k, tail);
-            src << ".split(y, yo, yi, " << k << tail_src << ")";
-        } else if (l.var[0] == 'x' && l.var.size() > 2) {
-            int k = l.var[2] - '0';
-            f.split(x, xo, xi, k, tail);
-            src << ".split(x, xo, xi, " << k << tail_src << ")";
+        if (l.part == Part::Outer) {
+            f.split(loop_var(l.dim, Part::Whole), loop_var(l.dim, Part::Outer),
+                    loop_var(l.dim, Part::Inner), l.factor, tail);
         }
     }
     std::vector<VarOrRVar> order;
-    std::string order_src;
     for (int i = (int)loops.size() - 1; i >= 0; i--) {
-        order.emplace_back(Var(var_name(loops[i])));
-        order_src += (order_src.empty() ? "" : ", ") + var_name(loops[i]);
+        order.emplace_back(loop_var(loops[i]));
     }
     f.reorder(order);
-    src << ".reorder(" << order_src << ")";
     for (const Loop &l : loops) {
         if (l.parallel) {
-            f.parallel(Var(var_name(l)));
-            src << ".parallel(" << var_name(l) << ")";
+            f.parallel(loop_var(l));
         }
     }
 }
 
-// Choose and apply a random legal schedule, and describe it as C++ in 'src'.
-void schedule(FuzzingContext &fuzz, const PipelineDesc &p, std::vector<Func> &f, std::ostream &src) {
+// Choose a random legal schedule.
+std::vector<FuncSched> schedule(FuzzingContext &fuzz, const PipelineDesc &p) {
     const int n = (int)p.funcs.size();
-    const std::string prefix = "f";
     std::vector<FuncSched> s(n);
     const int min_extent = std::min(p.width, p.height);
 
@@ -436,43 +384,138 @@ void schedule(FuzzingContext &fuzz, const PipelineDesc &p, std::vector<Func> &f,
     }
 
     for (int i = n - 1; i >= 0; i--) {
+        if (!s[i].inlined && p.funcs[i].update_extent) {
+            s[i].update_parallel = fuzz.ConsumeBool();
+        }
+    }
+    return s;
+}
+
+void apply_schedule(const PipelineDesc &p, const std::vector<FuncSched> &s, std::vector<Func> &f) {
+    const int n = (int)p.funcs.size();
+    for (int i = n - 1; i >= 0; i--) {
         const FuncSched &fs = s[i];
         if (fs.inlined) {
             continue;
         }
         Func &fi = f[i];
-        src << "    " << prefix << i;
         if (i < n - 1) {
             int len = (int)fs.compute.size();
             fi.compute_at(level(f, fs.compute, len));
-            src << at("compute", prefix, fs.compute, len);
             if (fs.store < len) {
                 fi.store_at(level(f, fs.compute, fs.store));
-                src << at("store", prefix, fs.compute, fs.store);
             }
             if (fs.hoist >= 0) {
                 fi.hoist_storage(level(f, fs.compute, fs.hoist));
-                src << (fs.hoist == 0 ? ".hoist_storage_root()" :
-                                        ".hoist_storage(" + level_str(prefix, fs.compute, fs.hoist) + ")");
                 fi.ring_buffer(fs.ring);
-                src << ".ring_buffer(" << fs.ring << ")";
             }
             if (fs.async) {
                 fi.async();
-                src << ".async()";
             }
         }
-        apply_loops(fi, fs.loops, fs.store < (int)fs.compute.size(), src);
-        src << ";\n";
+        apply_loops(fi, fs.loops, fs.store < (int)fs.compute.size());
         if (p.funcs[i].update_extent) {
-            if (fuzz.ConsumeBool()) {
+            if (fs.update_parallel) {
                 fi.update().parallel(Var("y"));
-                src << "    " << prefix << i << ".update().parallel(y);\n";
             } else {
                 fi.update().unscheduled();
             }
         }
     }
+}
+
+std::string call_source(const Input &in, const std::string &y) {
+    std::ostringstream s;
+    s << "f" << in.func << "(x";
+    if (in.dx) {
+        s << (in.dx > 0 ? " + " : " - ") << std::abs(in.dx);
+    }
+    s << ", " << y << ")";
+    return s.str();
+}
+
+std::string level_source(const Path &path, int len) {
+    if (len == 0) {
+        return "root";
+    }
+    const Loop &l = path[len - 1];
+    return "f" + std::to_string(l.func) + ", " + loop_var(l).name();
+}
+
+// The pipeline and schedule as C++, mirroring build_funcs and apply_schedule.
+std::string pipeline_source(const PipelineDesc &p, const std::vector<FuncSched> &s) {
+    const int n = (int)p.funcs.size();
+    std::ostringstream o;
+    o << "// " << p.width << " x " << p.height << "\n"
+      << "Param<int> fail_row(\"fail_row\");\n"
+      << "Var x(\"x\"), y(\"y\"), xo(\"xo\"), xi(\"xi\"), yo(\"yo\"), yi(\"yi\");\n";
+    for (int i = 0; i < n; i++) {
+        o << "Func f" << i << "(\"f" << i << "\");\n";
+    }
+    for (int i = 0; i < n; i++) {
+        const FuncDesc &d = p.funcs[i];
+        std::string e;
+        if (i == 0) {
+            e = "cast<uint32_t>(x) * " + std::to_string(d.c0) + " + cast<uint32_t>(y) * " +
+                std::to_string(d.c1) + " + cast<uint32_t>(" + std::to_string(d.c2) + ")";
+        } else {
+            e = "cast<uint32_t>(" + std::to_string(i) + ")";
+            for (const Input &in : d.inputs) {
+                std::string y = in.dy == 0 ? "y" : in.dy > 0 ? "y + 1" :
+                                                               "y - 1";
+                e = "(" + e + ") * 3 + " + call_source(in, y);
+            }
+        }
+        if (d.require) {
+            e = "require(y != fail_row, " + e + ", \"injected failure\")";
+        }
+        o << "f" << i << "(x, y) = " << e << ";\n";
+        if (d.update_extent) {
+            o << "{\n    RDom r(0, " << d.update_extent << ");\n    f" << i << "(x, y) += "
+              << call_source(d.update, "y + r") << ";\n}\n";
+        }
+    }
+    for (int i = n - 1; i >= 0; i--) {
+        const FuncSched &fs = s[i];
+        if (fs.inlined) {
+            continue;
+        }
+        o << "f" << i;
+        if (i < n - 1) {
+            int len = (int)fs.compute.size();
+            o << (len == 0 ? ".compute_root()" : ".compute_at(" + level_source(fs.compute, len) + ")");
+            if (fs.store < len) {
+                o << (fs.store == 0 ? ".store_root()" : ".store_at(" + level_source(fs.compute, fs.store) + ")");
+            }
+            if (fs.hoist >= 0) {
+                o << (fs.hoist == 0 ? ".hoist_storage_root()" : ".hoist_storage(" + level_source(fs.compute, fs.hoist) + ")")
+                  << ".ring_buffer(" << fs.ring << ")";
+            }
+            if (fs.async) {
+                o << ".async()";
+            }
+        }
+        std::string tail = fs.store < (int)fs.compute.size() ? ", TailStrategy::GuardWithIf" : "";
+        for (const Loop &l : fs.loops) {
+            if (l.part == Part::Outer) {
+                o << ".split(" << l.dim << ", " << l.dim << "o, " << l.dim << "i, " << l.factor << tail << ")";
+            }
+        }
+        o << ".reorder(";
+        for (int k = (int)fs.loops.size() - 1; k >= 0; k--) {
+            o << loop_var(fs.loops[k]).name() << (k ? ", " : ")");
+        }
+        for (const Loop &l : fs.loops) {
+            if (l.parallel) {
+                o << ".parallel(" << loop_var(l).name() << ")";
+            }
+        }
+        o << ";\n";
+        if (p.funcs[i].update_extent) {
+            o << "f" << i << (fs.update_parallel ? ".update().parallel(y);\n" : ".update().unscheduled();\n");
+        }
+    }
+    return o.str();
 }
 
 // The watchdog's view of the current run.
@@ -551,21 +594,17 @@ FUZZ_TEST(thread_pool, FuzzingContext &fuzz) {
     PipelineDesc p = generate_pipeline(fuzz);
     Param<int> fail_row("fail_row");
 
-    std::ostringstream src;
-    src << "    // " << p.width << " x " << p.height << "\n";
-    std::vector<Func> f = build_funcs(p, "f", fail_row, &src);
+    std::vector<FuncSched> sched = schedule(fuzz, p);
+    std::string src = pipeline_source(p, sched);
     {
         std::lock_guard<std::mutex> lock(current_mutex);
-        current_src = src.str();
+        current_src = src;
     }
-    schedule(fuzz, p, f, src);
-    {
-        std::lock_guard<std::mutex> lock(current_mutex);
-        current_src = src.str();
-    }
+    std::vector<Func> f = build_funcs(p, "f", fail_row);
+    apply_schedule(p, sched, f);
     Callable test = f.back().compile_to_callable({fail_row}, target);
 
-    std::vector<Func> r = build_funcs(p, "r", fail_row, nullptr);
+    std::vector<Func> r = build_funcs(p, "r", fail_row);
     for (size_t i = 0; i + 1 < r.size(); i++) {
         r[i].compute_root();
     }
@@ -589,7 +628,7 @@ FUZZ_TEST(thread_pool, FuzzingContext &fuzz) {
         }
     }
     if (expected.count(no_failure) && expected.at(no_failure).error) {
-        fprintf(stderr, "Reference failed without an injected failure\n%s", src.str().c_str());
+        fprintf(stderr, "Reference failed without an injected failure\n%s", src.c_str());
         return 1;
     }
 
@@ -674,7 +713,7 @@ FUZZ_TEST(thread_pool, FuzzingContext &fuzz) {
     }
 
     if (failed) {
-        fprintf(stderr, "Pipeline:\n%s", src.str().c_str());
+        fprintf(stderr, "Pipeline:\n%s", src.c_str());
         return 1;
     }
     return 0;
