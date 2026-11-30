@@ -552,6 +552,84 @@ WEAK void worker_thread_idle(int me) {
     halide_mutex_lock(&work_queue.mutex);
 }
 
+// Wake up to workers_to_wake idle workers, lowest numbered first, so that the
+// same workers tend to get the same tasks. Hand the spinning ones a reference
+// to a simple job among the given ones and a task to start on, so that they
+// can work without the lock or contending with each other. The first job
+// wants helpers_wanted helpers. Nothing else can reach the jobs until we
+// publish the handoffs or release the lock. The handoffs are all decided
+// before any are published, so that the stores to the workers can overlap.
+// Returns how many workers it couldn't wake.
+WEAK int wake_idle_workers_already_locked(work *jobs, int num_jobs, int workers_to_wake, int helpers_wanted) {
+    work *handoffs[MAX_THREADS];
+    int handoff_tasks[MAX_THREADS];
+    int rank[MAX_THREADS];
+    int sleepers[MAX_THREADS];
+    int num_sleepers = 0;
+    int j = 0;
+    int i = 0;
+    for (; i < work_queue.threads_created && workers_to_wake > 0; i++) {
+        worker_t *w = &work_queue.workers[i];
+        // Acquire pairs with the worker going idle, which publishes that it's
+        // done with its handoff slot.
+        bool idle;
+        Synchronization::atomic_load_acquire(&w->idle, &idle);
+        handoffs[i] = nullptr;
+        if (!idle) {
+            continue;
+        }
+        workers_to_wake--;
+        handoffs[i] = look_for_work();
+        handoff_tasks[i] = -1;
+        work *cur;
+        Synchronization::atomic_load_relaxed(&w->handoff, &cur);
+        bool sleeping = cur == asleep();
+        rank[i] = -1;
+        if (sleeping) {
+            rank[i] = num_sleepers;
+            sleepers[num_sleepers++] = i;
+            continue;
+        }
+        while (j < num_jobs && !(jobs[j].simple() && helpers_wanted > 0)) {
+            j++;
+            helpers_wanted = j < num_jobs ? jobs[j].task.extent : 0;
+        }
+        if (j < num_jobs) {
+            handoffs[i] = jobs + j;
+            handoff_tasks[i] = jobs[j].claim_task(preferred_task(jobs + j, i + 1));
+            jobs[j].active_workers++;
+            helpers_wanted--;
+        }
+    }
+    // Sleepers are woken in a binary tree, so that waking many doesn't
+    // serialize on this thread: we wake the first two, and sleeper r wakes
+    // sleepers 2r + 2 and 2r + 3 once it has its handoff. oneTBB and LLVM's
+    // OpenMP runtime also wake their workers in a tree. Publish in reverse, so
+    // that sleepers get their handoffs before the sleepers that wake them.
+    for (int k = i - 1; k >= 0; k--) {
+        if (handoffs[k]) {
+            worker_t *w = &work_queue.workers[k];
+            bool idle = false;
+            Synchronization::atomic_store_relaxed(&w->idle, &idle);
+            w->handoff_task = handoff_tasks[k];
+            for (int c = 0; c < 2; c++) {
+                int r = rank[k] < 0 ? num_sleepers : 2 * rank[k] + 2 + c;
+                w->wake_children[c] = r < num_sleepers ? sleepers[r] : -1;
+            }
+            // A worker that fell asleep after we decided it was awake isn't
+            // in the tree, so wake it here.
+            if (Synchronization::atomic_exchange_acq_rel(&w->handoff, handoffs[k]) == asleep() &&
+                rank[k] < 0) {
+                wake_worker(k);
+            }
+        }
+    }
+    for (int k = 0; k < num_sleepers && k < 2; k++) {
+        wake_worker(sleepers[k]);
+    }
+    return workers_to_wake;
+}
+
 // Called with the lock held. Owners pass the job they own and me = 0. Workers
 // pass a null job and their thread number.
 WEAK void worker_thread_already_locked(work *owned_job, int me) {
@@ -570,14 +648,18 @@ WEAK void worker_thread_already_locked(work *owned_job, int me) {
         // newly-enqueued work) can make it runnable.
         bool blocked = false;
 
-        if (owned_job &&
-            owned_job->exit_status == halide_error_code_success &&
-            owned_job->parent_job &&
-            owned_job->parent_job->exit_status != halide_error_code_success) {
-            // Fail the siblings too, as they may be waiting on semaphores
-            // that this job's abandoned tasks would have released.
-            record_failure(owned_job, owned_job->parent_job->exit_status);
-            continue;
+        if (owned_job && owned_job->exit_status == halide_error_code_success) {
+            // If any enclosing job failed, fail this one and its siblings too,
+            // as they may be waiting on semaphores that the failed job's
+            // abandoned tasks would have released.
+            work *failed = owned_job->parent_job;
+            while (failed && failed->exit_status == halide_error_code_success) {
+                failed = failed->parent_job;
+            }
+            if (failed) {
+                record_failure(owned_job, failed->exit_status);
+                continue;
+            }
         }
 
         dump_job_state();
@@ -677,6 +759,13 @@ WEAK void worker_thread_already_locked(work *owned_job, int me) {
             continue;
         }
 
+        // This job may nest arbitrarily deep before we look at the stack
+        // again. If no blocked worker will be woken to look at the jobs we
+        // passed over or left behind, wake an idle one.
+        if (!owned_job && !work_queue.workers_blocked && (blocked || job->next_job)) {
+            wake_idle_workers_already_locked(nullptr, 0, 1, 0);
+        }
+
         threads_reserved_in(job->parent_job) += job->task.min_threads;
 
         int result = halide_error_code_success;
@@ -711,10 +800,15 @@ WEAK void worker_thread_already_locked(work *owned_job, int me) {
             job->claim_serial_tasks(end - first);
 
             // Put it back on the job stack, if it hasn't failed or finished.
+            // Idle workers haven't seen it, so if no blocked worker will be
+            // woken when its semaphores are released, wake one to see it.
             if (result == halide_error_code_success && job->has_unclaimed_tasks()) {
                 job->next_job = work_queue.jobs;
                 work_queue.jobs = job;
                 job->on_stack = true;
+                if (!work_queue.workers_blocked) {
+                    wake_idle_workers_already_locked(nullptr, 0, 1, 0);
+                }
             }
         } else {
             // Claim a task. This job's tasks are only claimed with the lock
@@ -835,80 +929,8 @@ WEAK void enqueue_work_already_locked(int num_jobs, work *jobs, work *task_paren
     Synchronization::atomic_fetch_add_sequentially_consistent(&jobs_with_unclaimed_tasks, num_jobs);
     Synchronization::atomic_thread_fence_sequentially_consistent();
 
-    // Wake idle workers, lowest numbered first, so that the same workers tend
-    // to get the same tasks. Hand the spinning ones a reference to a simple
-    // job and a task to start on, so that they can work without the lock or
-    // contending with each other. This thread will work on the first job.
-    // Nothing else can reach the jobs until we publish the handoffs or release
-    // the lock. The handoffs are all decided before any are published, so
-    // that the stores to the workers can overlap.
-    work *handoffs[MAX_THREADS];
-    int handoff_tasks[MAX_THREADS];
-    int rank[MAX_THREADS];
-    int sleepers[MAX_THREADS];
-    int num_sleepers = 0;
-    int j = 0;
-    int helpers_wanted = jobs[0].task.extent - 1;
-    int i = 0;
-    for (; i < work_queue.threads_created && workers_to_wake > 0; i++) {
-        worker_t *w = &work_queue.workers[i];
-        // Acquire pairs with the worker going idle, which publishes that it's
-        // done with its handoff slot.
-        bool idle;
-        Synchronization::atomic_load_acquire(&w->idle, &idle);
-        handoffs[i] = nullptr;
-        if (!idle) {
-            continue;
-        }
-        workers_to_wake--;
-        handoffs[i] = look_for_work();
-        handoff_tasks[i] = -1;
-        work *cur;
-        Synchronization::atomic_load_relaxed(&w->handoff, &cur);
-        bool sleeping = cur == asleep();
-        rank[i] = -1;
-        if (sleeping) {
-            rank[i] = num_sleepers;
-            sleepers[num_sleepers++] = i;
-            continue;
-        }
-        while (j < num_jobs && !(jobs[j].simple() && helpers_wanted > 0)) {
-            j++;
-            helpers_wanted = j < num_jobs ? jobs[j].task.extent : 0;
-        }
-        if (j < num_jobs) {
-            handoffs[i] = jobs + j;
-            handoff_tasks[i] = jobs[j].claim_task(preferred_task(jobs + j, i + 1));
-            jobs[j].active_workers++;
-            helpers_wanted--;
-        }
-    }
-    // Sleepers are woken in a binary tree, so that waking many doesn't
-    // serialize on this thread: we wake the first two, and sleeper r wakes
-    // sleepers 2r + 2 and 2r + 3 once it has its handoff. oneTBB and LLVM's
-    // OpenMP runtime also wake their workers in a tree. Publish in reverse, so
-    // that sleepers get their handoffs before the sleepers that wake them.
-    for (int k = i - 1; k >= 0; k--) {
-        if (handoffs[k]) {
-            worker_t *w = &work_queue.workers[k];
-            bool idle = false;
-            Synchronization::atomic_store_relaxed(&w->idle, &idle);
-            w->handoff_task = handoff_tasks[k];
-            for (int c = 0; c < 2; c++) {
-                int r = rank[k] < 0 ? num_sleepers : 2 * rank[k] + 2 + c;
-                w->wake_children[c] = r < num_sleepers ? sleepers[r] : -1;
-            }
-            // A worker that fell asleep after we decided it was awake isn't
-            // in the tree, so wake it here.
-            if (Synchronization::atomic_exchange_acq_rel(&w->handoff, handoffs[k]) == asleep() &&
-                rank[k] < 0) {
-                wake_worker(k);
-            }
-        }
-    }
-    for (int k = 0; k < num_sleepers && k < 2; k++) {
-        wake_worker(sleepers[k]);
-    }
+    // This thread will work on the first job.
+    workers_to_wake = wake_idle_workers_already_locked(jobs, num_jobs, workers_to_wake, jobs[0].task.extent - 1);
 
     // If there weren't enough idle workers, stalled owners may be able to
     // help. Blocked workers may be able to as well.

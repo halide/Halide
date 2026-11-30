@@ -1040,6 +1040,18 @@ _add_halide_aot_tests(
     GROUPS multithreaded
 )
 
+# thread_pool_fuzz_aottest.cpp
+# Drives the compiled runtime's thread pool directly, so it needs only a runtime.
+if (NOT ${_USING_WASM})
+    add_halide_runtime(thread_pool_fuzz.runtime)
+    _add_one_aot_test(
+        generator_aot_thread_pool_fuzz
+        SRCS thread_pool_fuzz_aottest.cpp
+        DEPS thread_pool_fuzz.runtime
+        GROUPS multithreaded
+    )
+endif ()
+
 # tiled_blur_aottest.cpp
 # tiled_blur_generator.cpp
 _add_halide_libraries(tiled_blur)
