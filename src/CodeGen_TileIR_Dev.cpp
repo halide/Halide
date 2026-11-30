@@ -84,7 +84,7 @@
 //     loads of the element being updated read the compared value, and other
 //     loads of the buffer are relaxed. Other Stores in an Atomic node are
 //     relaxed.
-//   - Pointers get `assume div_by` ops from the buffers' host_alignment, so
+//   - Pointers get `assume div_by` ops from the buffers' device_alignment, so
 //     tileiras can vectorize memory accesses.
 //
 // - CodeGen_TileIR_Dev: the CodeGen_GPU_Dev that inject_gpu_offload calls.
@@ -1876,14 +1876,14 @@ private:
     }
 
     // The alignment in bytes of a pointer to `elem_offset` elements past the
-    // start of a buffer, implied by the buffer's host_alignment.
+    // start of a buffer, implied by the buffer's device_alignment.
     int64_t pointer_alignment(const Parameter &p, const Expr &elem_offset,
                               const Halide::Type &elem_type) {
         const int64_t max_align = 128;
         auto pow2_factor = [&](int64_t v) -> int64_t {
             return v == 0 ? max_align : std::min(v & -v, max_align);
         };
-        int64_t base_align = p.defined() ? p.host_alignment() : elem_type.bytes();
+        int64_t base_align = p.defined() ? p.device_alignment() : elem_type.bytes();
         ModulusRemainder mr = modulus_remainder(simplify(elem_offset));
         int64_t offset_align = std::min(pow2_factor(mr.modulus), pow2_factor(mr.remainder)) *
                                elem_type.bytes();
@@ -1909,7 +1909,7 @@ private:
 
 public:
     // Wrap a scalar pointer in `assume div_by<N>` for the alignment implied
-    // by the buffer's host_alignment and the element offset applied to it.
+    // by the buffer's device_alignment and the element offset applied to it.
     uint32_t emit_assume_aligned_ptr(uint32_t ptr_id, const Parameter &p,
                                      const Expr &elem_offset,
                                      const Halide::Type &elem_type) {
