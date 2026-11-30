@@ -746,6 +746,14 @@ void check_vectors() {
         check(ramp(x, 1, 4) % broadcast(16, 4), ramp(12, 1, 4), alignment);
         check(ramp(x, 1, 5) % broadcast(16, 5), ramp(x, 1, 5) % broadcast(16, 5), alignment);
     }
+    {
+        Scope<Interval> bounds;
+        bounds.push("x", Interval(16, 28));
+        check_in_bounds(ramp(x, 1, 4) % broadcast(16, 4), ramp(x % 16, 1, 4), bounds);
+        check_in_bounds(ramp(x, 1, 5) % broadcast(16, 5), ramp(x, 1, 5) % broadcast(16, 5), bounds);
+        check_in_bounds(ramp(x + 1, 1, 3) % broadcast(16, 3), ramp((x + 1) % 16, 1, 3), bounds);
+        check_in_bounds(ramp(x + 1, 1, 4) % broadcast(16, 4), ramp(x + 1, 1, 4) % broadcast(16, 4), bounds);
+    }
     check(ramp(x * 32 + y * 16 + 1, -1, 4) % broadcast(64, 4),
           ramp(x * 32 + y * 16 + 1, -1, 4) % broadcast(64, 4));
     check(ramp(x * 32 + y * 16 + 13, 1, 4) % broadcast(64, 4),

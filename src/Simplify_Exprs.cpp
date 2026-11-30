@@ -282,43 +282,6 @@ bool Simplify::known_in_range(const BaseExprNode *e, int64_t lo, int64_t hi) {
     return false;
 }
 
-bool Simplify::ramp_within_multiple(const Ramp *r, int64_t denom, const ConstantInterval &ramp_bounds) {
-    if (denom == 0 || denom == INT64_MIN || r->lanes <= 1) {
-        return false;
-    }
-    const auto stride = as_const_int(r->stride);
-    if (!stride) {
-        return false;
-    }
-    const int64_t d = denom < 0 ? -denom : denom;
-    int64_t delta = 0;
-    if (!mul_with_overflow(64, *stride, r->lanes - 1, &delta)) {
-        return false;
-    }
-    if (delta == 0) {
-        return true;
-    }
-    if (delta >= d || delta <= -d) {
-        return false;
-    }
-    // If all lanes of the ramp already lie within a single multiple of denom,
-    // every lane has the same quotient and no lane crosses a multiple.
-    if (ramp_bounds.is_bounded() &&
-        (ramp_bounds / ConstantInterval::single_point(denom)).is_single_point()) {
-        return true;
-    }
-    // Otherwise check the alignment of the ramp's base without building or
-    // simplifying any IR. If base = m * k + rem, then with g = gcd(m, d) and
-    // rem_g = rem % g (note gcd(0, d) == d handles constant bases too),
-    // base % d lies in [rem_g, rem_g + d - g]. All lanes stay in [0, d) iff:
-    //   delta > 0: (rem_g + d - g) + delta < d  <=>  delta < g - rem_g
-    //   delta < 0: rem_g + delta >= 0           <=>  rem_g >= -delta
-    const ModulusRemainder mr = modulus_remainder(r->base, let_var_alignment());
-    const int64_t g = gcd(mr.modulus, d);
-    const int64_t rem_g = mod_imp(mr.remainder, g);
-    return delta > 0 ? (delta < g - rem_g) : (rem_g >= -delta);
-}
-
 Expr Simplify::visit(const Variable *op, ExprInfo *info) {
     if (const ExprInfo *b = find_bounds_and_alignment_info(op->name)) {
         if (info) {

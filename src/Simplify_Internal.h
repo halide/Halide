@@ -424,13 +424,6 @@ public:
      * false when nothing is known. */
     bool known_in_range(const BaseExprNode *e, int64_t lo, int64_t hi);
 
-    /** Whether every lane of a scalar-base, constant-stride, non-overflowing
-     * Ramp stays within a single multiple of denom under Euclidean division
-     * (equivalently, 0 <= (r->base % denom) + stride * (lanes - 1) < |denom|).
-     * Uses only ramp_bounds and modulus_remainder analysis on r->base, without
-     * constructing or simplifying any IR. */
-    bool ramp_within_multiple(const Ramp *r, int64_t denom, const ConstantInterval &ramp_bounds);
-
     // Symbols used by rewrite rules
     IRMatcher::Wild<0> x;
     IRMatcher::Wild<1> y;
@@ -529,6 +522,15 @@ public:
     // false when nothing is known, so such a rule simply doesn't fire.
     bool known_min_diff(const BaseExprNode *a, int64_t ca, const BaseExprNode *b, int64_t cb, int64_t *result);
     bool known_max_diff(const BaseExprNode *a, int64_t ca, const BaseExprNode *b, int64_t cb, int64_t *result);
+
+    /** Bounds on the Euclidean remainder (a % modulus), without building or
+     * simplifying any IR. Uses modulus_remainder (with let_var_alignment) and
+     * known constant bounds. */
+    ConstantInterval known_mod_bounds(const BaseExprNode *a, int64_t modulus);
+
+    // Helpers over the above, for use as rewrite rule predicates (min_mod/max_mod).
+    bool known_min_mod(const BaseExprNode *a, int64_t modulus, int64_t *result);
+    bool known_max_mod(const BaseExprNode *a, int64_t modulus, int64_t *result);
 
     // How deeply are we nested inside the conditions of can_prove predicates?
     // Proving such a condition recursively invokes the simplifier on it, so a

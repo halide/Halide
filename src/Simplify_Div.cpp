@@ -227,36 +227,6 @@ Expr Simplify::visit(const Div *op, ExprInfo *info) {
              false)) ||
 
            (op->type.is_float() && rewrite(x / c0, x * fold(1 / c0))))) ||
-         (no_overflow_int(op->type) &&
-          (rewrite(ramp(x, c0, lanes) / broadcast(c1, lanes), ramp(x / c1, fold(c0 / c1), lanes), (c0 % c1 == 0)) ||
-           // Every lane gives the same quotient when the base is a multiple of
-           // the denominator and the ramp doesn't span far enough to reach the
-           // next one. In the affine case the offset just has to leave room
-           // within its own multiple for the rest of the ramp.
-           rewrite(ramp(x * c1, c0, lanes) / broadcast(c2, lanes),
-                   broadcast(x * fold(c1 / c2), lanes),
-                   c2 > 0 && c1 % c2 == 0 && c0 >= 0 && c0 * (lanes - 1) < c2) ||
-           rewrite(ramp(x * c1 + c5, c0, lanes) / broadcast(c2, lanes),
-                   broadcast(x * fold(c1 / c2) + fold(c5 / c2), lanes),
-                   c2 > 0 && c1 % c2 == 0 && c0 >= 0 &&
-                       c5 % c2 + c0 * (lanes - 1) < c2) ||
-           // The rules above require the numerator and the denominator to be
-           // vectorized the same way, which they aren't when the numerator is
-           // a nested vector. Push the division inwards to line them up.
-           rewrite(broadcast(x, c0) / broadcast(y, c1),
-                   broadcast(x / broadcast(y, fold(c1 / c0)), c0),
-                   c0 < c1 && c1 % c0 == 0) ||
-           // The same argument, for a ramp whose lanes are each repeated by an
-           // inner broadcast. Repeating a lane doesn't change the set of
-           // values, so the span condition is unchanged.
-           rewrite(ramp(broadcast(x * c1, c3), broadcast(c0, c3), c4) / broadcast(c2, lanes),
-                   broadcast(x * fold(c1 / c2), lanes),
-                   c2 > 0 && c1 % c2 == 0 && c0 >= 0 && c0 * (c4 - 1) < c2 &&
-                       c3 * c4 == lanes) ||
-           rewrite(ramp(broadcast(x * c1 + c5, c3), broadcast(c0, c3), c4) / broadcast(c2, lanes),
-                   broadcast(x * fold(c1 / c2) + fold(c5 / c2), lanes),
-                   c2 > 0 && c1 % c2 == 0 && c0 >= 0 &&
-                       c5 % c2 + c0 * (c4 - 1) < c2 && c3 * c4 == lanes))) ||
          (no_overflow_scalar_int(op->type) &&
           (rewrite(x / -1, -x) ||
            (denominator_non_zero && rewrite(c0 / y, select(y < 0, fold(-c0), c0), c0 == -1)) ||
@@ -273,22 +243,47 @@ Expr Simplify::visit(const Div *op, ExprInfo *info) {
         return mutate(rewrite.result, info);
     }
 
-    // More generally, every lane gives the same quotient when the ramp stays
-    // within one multiple of the denominator. This catches bases whose
-    // alignment is only known from modulus_remainder / ExprInfo (e.g. sums of
-    // products or aligned variables), which the syntactic rules above can't
-    // see, without recursively invoking the simplifier via can_prove.
-    if (no_overflow_int(op->type)) {
-        if (const Ramp *r = a.as<Ramp>()) {
-            if (const Broadcast *br = b.as<Broadcast>()) {
-                if (r->lanes == lanes && br->lanes == lanes) {
-                    if (auto denom = as_const_int(br->value);
-                        denom && ramp_within_multiple(r, *denom, a_info.bounds)) {
-                        return mutate(Broadcast::make(Div::make(r->base, br->value), lanes), info);
-                    }
-                }
-            }
-        }
+    if (no_overflow_int(op->type) && lanes > 1 &&
+        EVAL_IN_LAMBDA  //
+        (rewrite(ramp(x, c0, lanes) / broadcast(c1, lanes), ramp(x / c1, fold(c0 / c1), lanes), (c0 % c1 == 0)) ||
+         // Every lane gives the same quotient when the base is a multiple of
+         // the denominator and the ramp doesn't span far enough to reach the
+         // next one. In the affine case the offset just has to leave room
+         // within its own multiple for the rest of the ramp.
+         rewrite(ramp(x * c1, c0, lanes) / broadcast(c2, lanes),
+                 broadcast(x * fold(c1 / c2), lanes),
+                 c2 > 0 && c1 % c2 == 0 && c0 >= 0 && c0 * (lanes - 1) < c2) ||
+         rewrite(ramp(x * c1 + c5, c0, lanes) / broadcast(c2, lanes),
+                 broadcast(x * fold(c1 / c2) + fold(c5 / c2), lanes),
+                 c2 > 0 && c1 % c2 == 0 && c0 >= 0 &&
+                     c5 % c2 + c0 * (lanes - 1) < c2) ||
+         // More generally, every lane gives the same quotient when the ramp
+         // stays within one multiple of the denominator. This is the Div twin
+         // of Mod's ramp rule, and catches bases whose alignment or bounds are
+         // known via modulus_remainder / ExprInfo (e.g. sums of products or
+         // aligned variables), which the syntactic rules above can't see.
+         rewrite(ramp(x, c0, lanes) / broadcast(c1, lanes),
+                 broadcast(x / c1, lanes),
+                 (c0 >= 0 && (c0 * (lanes - 1)) / c1 == 0 && (max_mod(x, c1) + c0 * (lanes - 1)) / c1 == 0) ||
+                     (c0 < 0 && (c0 * (1 - lanes)) / c1 == 0 && min_mod(x, c1) + c0 * (lanes - 1) >= 0)) ||
+         // The rules above require the numerator and the denominator to be
+         // vectorized the same way, which they aren't when the numerator is
+         // a nested vector. Push the division inwards to line them up.
+         rewrite(broadcast(x, c0) / broadcast(y, c1),
+                 broadcast(x / broadcast(y, fold(c1 / c0)), c0),
+                 c0 < c1 && c1 % c0 == 0) ||
+         // The same argument, for a ramp whose lanes are each repeated by an
+         // inner broadcast. Repeating a lane doesn't change the set of
+         // values, so the span condition is unchanged.
+         rewrite(ramp(broadcast(x * c1, c3), broadcast(c0, c3), c4) / broadcast(c2, lanes),
+                 broadcast(x * fold(c1 / c2), lanes),
+                 c2 > 0 && c1 % c2 == 0 && c0 >= 0 && c0 * (c4 - 1) < c2 &&
+                     c3 * c4 == lanes) ||
+         rewrite(ramp(broadcast(x * c1 + c5, c3), broadcast(c0, c3), c4) / broadcast(c2, lanes),
+                 broadcast(x * fold(c1 / c2) + fold(c5 / c2), lanes),
+                 c2 > 0 && c1 % c2 == 0 && c0 >= 0 &&
+                     c5 % c2 + c0 * (c4 - 1) < c2 && c3 * c4 == lanes))) {
+        return mutate(rewrite.result, info);
     }
 
     if (a.same_as(op->a) && b.same_as(op->b)) {

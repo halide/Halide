@@ -901,6 +901,88 @@ bool Simplify::known_max_diff(const BaseExprNode *a, int64_t ca, const BaseExprN
     return false;
 }
 
+ConstantInterval Simplify::known_mod_bounds(const BaseExprNode *a, int64_t modulus) {
+    if (modulus == 0 || modulus == INT64_MIN ||
+        !a->type.is_scalar() || !no_overflow_int(a->type)) {
+        return ConstantInterval::everything();
+    }
+    const int64_t d = modulus < 0 ? -modulus : modulus;
+
+    // Alignment modulo d gives both exact bounds and alignment on (a % d):
+    // if a == m * k + r, then a % d == rem_g + g * j for j in [0, d/g - 1],
+    // where g = gcd(m, d) and rem_g = r mod g.
+    const ModulusRemainder mr = modulus_remainder(Expr(a), let_var_alignment());
+    const int64_t g = gcd(mr.modulus, d);
+    const int64_t rem_g = mod_imp(mr.remainder, g);
+    ExprInfo mod_info;
+    mod_info.bounds = ConstantInterval(rem_g, rem_g + (d - g));
+    mod_info.alignment = ModulusRemainder(g, rem_g);
+
+    // Narrow with known constant bounds on a when available without building IR,
+    // peeling an outer constant offset if present.
+    const BaseExprNode *base = a;
+    int64_t offset = 0;
+    if (base->node_type == IRNodeType::Add) {
+        const Add *add = (const Add *)base;
+        if (const IntImm *i = add->b.as<IntImm>()) {
+            offset = i->value;
+            base = add->a.get();
+        } else if (const IntImm *i = add->a.as<IntImm>()) {
+            offset = i->value;
+            base = add->b.get();
+        }
+    } else if (base->node_type == IRNodeType::Sub) {
+        const Sub *sub = (const Sub *)base;
+        if (const IntImm *i = sub->b.as<IntImm>(); i && i->value != INT64_MIN) {
+            offset = -i->value;
+            base = sub->a.get();
+        }
+    }
+
+    ConstantInterval base_bounds;
+    if (base->node_type == IRNodeType::Variable) {
+        if (const ExprInfo *b = find_bounds_and_alignment_info(((const Variable *)base)->name)) {
+            base_bounds = b->bounds;
+        }
+    } else if (base->node_type == IRNodeType::Mod) {
+        if (auto inner_m = as_const_int(((const Mod *)base)->b);
+            inner_m && *inner_m != 0 && *inner_m != INT64_MIN) {
+            const int64_t inner_d = *inner_m < 0 ? -*inner_m : *inner_m;
+            base_bounds = ConstantInterval(0, inner_d - 1);
+        }
+    }
+
+    if (base_bounds.is_bounded()) {
+        ConstantInterval shifted = base_bounds + offset;
+        if (shifted.is_bounded() &&
+            div_imp(shifted.min, d) == div_imp(shifted.max, d)) {
+            mod_info.bounds.intersect_if_nonempty(
+                ConstantInterval(mod_imp(shifted.min, d), mod_imp(shifted.max, d)));
+            mod_info.trim_bounds_using_alignment();
+        }
+    }
+
+    return mod_info.bounds;
+}
+
+bool Simplify::known_min_mod(const BaseExprNode *a, int64_t modulus, int64_t *result) {
+    ConstantInterval bounds = known_mod_bounds(a, modulus);
+    if (bounds.min_defined) {
+        *result = bounds.min;
+        return true;
+    }
+    return false;
+}
+
+bool Simplify::known_max_mod(const BaseExprNode *a, int64_t modulus, int64_t *result) {
+    ConstantInterval bounds = known_mod_bounds(a, modulus);
+    if (bounds.max_defined) {
+        *result = bounds.max;
+        return true;
+    }
+    return false;
+}
+
 bool Simplify::is_known_true(const Expr &e) {
     if (truths.empty() && falsehoods.empty()) {
         return false;
