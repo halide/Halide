@@ -499,6 +499,13 @@ extern halide_free_t halide_set_custom_free(halide_free_t user_free);
  * halide_load_library and halide_get_library_symbol are equivalent to
  * dlopen and dlsym. halide_get_symbol(sym) is equivalent to
  * dlsym(RTLD_DEFAULT, sym).
+ *
+ * On macOS and iOS, the default implementations search RTLD_DEFAULT for
+ * global symbols, load libraries with dlopen(name, RTLD_LAZY | RTLD_LOCAL),
+ * and treat a null library handle as RTLD_DEFAULT. Unavailable libraries
+ * and symbols return null. On iOS, these operations remain subject to the
+ * platform's code-signing and dynamic-loading restrictions; their availability
+ * does not imply support for JIT compilation.
  */
 //@{
 extern void *halide_get_symbol(const char *name);
