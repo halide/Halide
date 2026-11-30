@@ -4,16 +4,6 @@
 #include <set>
 #include <string>
 
-#ifdef _WIN32
-#ifdef _MSC_VER
-#define NOMINMAX
-#endif
-#include <windows.h>
-#else
-#include <dlfcn.h>
-#include <sys/mman.h>
-#endif
-
 #include "CodeGen_Internal.h"
 #include "CodeGen_LLVM.h"
 #include "Debug.h"
@@ -24,6 +14,18 @@
 #include "Pipeline.h"
 #include "Util.h"
 #include "WasmExecutor.h"
+
+// Must be included after LLVM_Headers.h because <windows.h> defines macros
+// (e.g. IMAGE_FILE_MACHINE_UNKNOWN) that conflict with llvm/BinaryFormat/COFF.h.
+#ifdef _WIN32
+#ifdef _MSC_VER
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#include <sys/mman.h>
+#endif
 
 namespace Halide {
 namespace Internal {
@@ -291,7 +293,7 @@ JITModule::Symbol compile_and_get_function(llvm::orc::LLJIT &JIT, const string &
     auto addr = JIT.lookup(name);
     internal_assert(addr) << llvm::toString(addr.takeError()) << "\n";
 
-    void *f = (void *)addr->getValue();
+    void *f = (void *)addr->toPtr<void()>();
     if (!f) {
         internal_error << "Compiling " << name << " returned nullptr\n";
     }
@@ -319,7 +321,7 @@ public:
                 iter = module.exports().find(name.substr(1));
             }
             if (iter != module.exports().end()) {
-                return (uint64_t)iter->second.address;
+                return llvm::orc::ExecutorAddr::fromPtr(iter->second.address).getValue();
             }
         }
         uint64_t result = SectionMemoryManager::getSymbolAddress(name);
@@ -362,6 +364,18 @@ void compile_module_impl(
 
     // Ensure that LLVM is initialized
     CodeGen_LLVM::initialize_llvm();
+#if LLVM_VERSION >= 240
+    m->getContext().getLibraryOptions().assign(get_llvm_library_options());
+#endif
+
+    if (!WasmModule::can_jit_target(target)) {
+        auto pac_abi = [](const Target &x) {
+            return x.has_feature(Target::ARM64eX1) ? 2 : (x.has_feature(Target::ARM64e) ? 1 : 0);
+        };
+        const Target host = get_host_target();
+        user_assert(pac_abi(target) == pac_abi(host))
+            << "Cannot JIT target (" << target << ") with a different arm64e pointer authentication ABI than the host (" << host << ").\n";
+    }
 
     // Make the execution engine
     debug(2) << "Creating new execution engine\n";
@@ -369,6 +383,7 @@ void compile_module_impl(
     string error_string;
 
     llvm::for_each(*m, set_function_attributes_from_halide_target_options);
+    apply_arm64e_pointer_authentication(*m, target);
 
     llvm::TargetOptions options;
     get_target_options(*m, options);
@@ -1172,6 +1187,10 @@ JITModule &make_module(llvm::Module *for_module, Target target,
                                           runtime_kind != MainShared);
         if (for_module) {
             clone_target_options(*for_module, *module);
+        } else {
+            CodeGen_LLVM::new_for_target(one_gpu.with_implied_features(),
+                                         *runtime.jit_module->context)
+                ->apply_target_options(*module);
         }
         module->setModuleIdentifier(module_name);
 
