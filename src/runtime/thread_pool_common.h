@@ -878,6 +878,16 @@ WEAK void enqueue_work_already_locked(int num_jobs, work *jobs, work *task_paren
         }
         work_queue.desired_threads_working = clamp_num_threads(work_queue.desired_threads_working);
         work_queue.initialized = true;
+
+#ifndef HALIDE_SPIN_WITHOUT_CLOCK
+        bool started;
+        Synchronization::atomic_load_relaxed(&Synchronization::spin_clock_started, &started);
+        if (!started) {
+            halide_start_clock(nullptr);
+            started = true;
+            Synchronization::atomic_store_release(&Synchronization::spin_clock_started, &started);
+        }
+#endif
     }
 
     // Some tasks require a minimum number of threads to make forward

@@ -98,27 +98,41 @@ ALWAYS_INLINE void if_tsan_post_signal(void *) {
 // references that are still held.
 WEAK int keep_awake_count = 0;
 
-// Spin-wait budgets, in polls. Each poll executes halide_spin_pause, which is
-// about 15ns on recent x86. Waiting threads (idle thread pool workers and
-// contended mutexes) spin for about 30us before sleeping. While the keep-awake
-// count is held they spin for a few milliseconds instead.
+// Spin-wait budgets, in nanoseconds. Waiting threads (idle thread pool workers
+// and contended mutexes) spin for about 30us before sleeping. While the
+// keep-awake count is held they spin for a few milliseconds instead.
 // That is a backstop against leaked references and against taking cores from
 // other thread pools for long periods: waking a thread costs tens of
 // microseconds, so once a thread has been idle for a few milliseconds,
 // spinning any longer saves at most about 1% of the idle time.
-#ifndef HALIDE_THREAD_POOL_SPIN_POLLS
-#define HALIDE_THREAD_POOL_SPIN_POLLS (1 << 11)
+#ifndef HALIDE_THREAD_POOL_SPIN_NS
+#define HALIDE_THREAD_POOL_SPIN_NS 30000
 #endif
-#ifndef HALIDE_THREAD_POOL_KEEP_AWAKE_MAX_POLLS
-#define HALIDE_THREAD_POOL_KEEP_AWAKE_MAX_POLLS (1 << 18)
+#ifndef HALIDE_THREAD_POOL_KEEP_AWAKE_MAX_NS
+#define HALIDE_THREAD_POOL_KEEP_AWAKE_MAX_NS 4000000
 #endif
-constexpr int spin_polls = HALIDE_THREAD_POOL_SPIN_POLLS;
-constexpr int keep_awake_max_polls = HALIDE_THREAD_POOL_KEEP_AWAKE_MAX_POLLS;
+constexpr int64_t spin_ns = HALIDE_THREAD_POOL_SPIN_NS;
+constexpr int64_t keep_awake_max_ns = HALIDE_THREAD_POOL_KEEP_AWAKE_MAX_NS;
 
 // Spinning threads yield about once per millisecond. Yielding more often keeps
 // two threads that share a core both looking cache-hot to the OS scheduler,
 // which then never migrates either of them to an idle core.
-constexpr int polls_per_yield = 1 << 16;
+constexpr int64_t ns_per_yield = 1000000;
+
+// The cost of halide_spin_pause varies by two orders of magnitude across CPUs
+// (about 15ns for pause on recent x86, well under 1ns for yield on Apple
+// silicon), so spinning is bounded by the clock. Until the clock is known to
+// be started, and on platforms without one, spin_until assumes this much time
+// per poll instead.
+constexpr int64_t assumed_ns_per_poll = 15;
+
+// Set once halide_start_clock has been called, after which spin_until may
+// call halide_current_time_ns.
+WEAK bool spin_clock_started = false;
+
+// The most polls between clock reads, once spinning has gone on long enough
+// that reads are no longer spaced by doubling.
+constexpr int max_polls_per_clock_read = 1 << 12;
 
 ALWAYS_INLINE bool keep_awake_held() {
     int count;
@@ -126,20 +140,44 @@ ALWAYS_INLINE bool keep_awake_held() {
     return count > 0;
 }
 
-// Poll done() until it returns true. Gives up after spin_polls polls, or,
-// while the keep-awake count is held and keep_awake is true, after
-// keep_awake_max_polls polls. Returns the final value of done().
+ALWAYS_INLINE int64_t spin_clock_ns(bool use_clock, int polls) {
+#ifdef HALIDE_SPIN_WITHOUT_CLOCK
+    return (int64_t)polls * assumed_ns_per_poll;
+#else
+    return use_clock ? halide_current_time_ns(nullptr) : (int64_t)polls * assumed_ns_per_poll;
+#endif
+}
+
+// Poll done() until it returns true. Gives up after spinning for about
+// spin_ns, or, while the keep-awake count is held and keep_awake is true,
+// about keep_awake_max_ns. The clock is read when the number of polls reaches
+// a power of two, and at least every max_polls_per_clock_read polls after
+// that, so the time spent reading it is negligible and the budget overshoots
+// by at most a factor of two. Returns the final value of done().
 template<typename Fn>
 ALWAYS_INLINE bool spin_until(Fn done, bool keep_awake = true) {
-    for (int i = 0;
-         i < spin_polls || (keep_awake && i < keep_awake_max_polls && keep_awake_held());
-         i++) {
+    if (done()) {
+        return true;
+    }
+    bool use_clock;
+    atomic_load_acquire(&spin_clock_started, &use_clock);
+    const int64_t start = spin_clock_ns(use_clock, 0);
+    int64_t next_yield = ns_per_yield;
+    for (int i = 1;; i++) {
+        halide_spin_pause();
         if (done()) {
             return true;
         }
-        halide_spin_pause();
-        if ((i + 1) % polls_per_yield == 0) {
-            halide_thread_yield();
+        if ((i & (i - 1)) == 0 || (i % max_polls_per_clock_read) == 0) {
+            const int64_t elapsed = spin_clock_ns(use_clock, i) - start;
+            if (elapsed >= spin_ns &&
+                !(keep_awake && elapsed < keep_awake_max_ns && keep_awake_held())) {
+                break;
+            }
+            if (elapsed >= next_yield) {
+                halide_thread_yield();
+                next_yield = elapsed + ns_per_yield;
+            }
         }
     }
     return done();
