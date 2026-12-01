@@ -2347,48 +2347,28 @@ void CodeGen_LLVM::visit(const Load *op) {
     // must use the compared value when reading the updated element, and must
     // not emit a non-atomic load of the buffer.
     if (active_cas.cmp && op->name == active_cas.buffer) {
-        if (!op->type.is_scalar()) {
-            scalarize(op);
-            return;
-        }
+        internal_assert(op->type.is_scalar());
         llvm::Type *load_type = llvm_type_of(op->type);
-        auto get_cmp_value = [&]() -> Value * {
-            if (active_cas.cmp->getType() == load_type) {
-                return active_cas.cmp;
-            }
-            internal_assert(active_cas.cmp->getType()->getPrimitiveSizeInBits() ==
-                            load_type->getPrimitiveSizeInBits());
-            return builder->CreateBitCast(active_cas.cmp, load_type);
-        };
-        Expr same_index = (op->index.type() == active_cas.index.type()) ?
-                              simplify(op->index == active_cas.index) :
-                              Expr();
-        if (same_index.defined() && is_const_one(same_index)) {
-            value = get_cmp_value();
+        internal_assert(active_cas.cmp->getType() == load_type);
+        internal_assert(op->index.type() == active_cas.index.type());
+        Expr same_index = simplify(op->index == active_cas.index);
+        if (is_const_one(same_index)) {
+            value = active_cas.cmp;
             return;
         }
-        Value *ptr = codegen_buffer_pointer(op->name, op->type, op->index);
-        if (ptr == active_cas.ptr) {
-            value = get_cmp_value();
-            return;
-        }
-        if (same_index.defined() && is_const_zero(same_index)) {
-            LoadInst *load = builder->CreateAlignedLoad(load_type, ptr, llvm::Align(op->type.bytes()));
-            load->setOrdering(AtomicOrdering::Monotonic);
-            add_tbaa_metadata(load, op->name, op->index);
-            value = load;
-            return;
-        }
+        // Halide's scheduling model does not allow an atomic update to load
+        // from a provably distinct site of the same buffer.
+        internal_assert(!is_const_zero(same_index));
         // Unknown at compile time whether ptr == active_cas.ptr. Branch so we
         // only load from memory when reading a different element, and make that
         // load atomic monotonic so it does not race with concurrent updates.
+        Value *ptr = codegen_buffer_pointer(op->name, op->type, op->index);
         BasicBlock *entry_bb = builder->GetInsertBlock();
         LLVMContext &ctx = builder->getContext();
         llvm::Function *f = entry_bb->getParent();
         BasicBlock *load_bb = BasicBlock::Create(ctx, "cas.other_load", f);
         BasicBlock *merge_bb = BasicBlock::Create(ctx, "cas.load_merge", f);
         Value *is_same = builder->CreateICmpEQ(ptr, active_cas.ptr);
-        Value *cmp_v = get_cmp_value();
         builder->CreateCondBr(is_same, merge_bb, load_bb);
 
         builder->SetInsertPoint(load_bb);
@@ -2399,7 +2379,7 @@ void CodeGen_LLVM::visit(const Load *op) {
 
         builder->SetInsertPoint(merge_bb);
         PHINode *phi = builder->CreatePHI(load_type, 2);
-        phi->addIncoming(cmp_v, entry_bb);
+        phi->addIncoming(active_cas.cmp, entry_bb);
         phi->addIncoming(load, load_bb);
         value = phi;
         return;
@@ -3133,8 +3113,8 @@ void CodeGen_LLVM::codegen_atomic_rmw(const Store *op) {
         // %val must be computed from %cmp, not from a fresh load of the
         // location: the cmpxchg only checks that the memory still holds %cmp.
         // Setting active_cas makes visit(const Load *) substitute %cmp for
-        // loads of op->name at this address (and emit atomic monotonic loads
-        // for any other index into op->name).
+        // loads of op->name at this address (and branch to emit atomic
+        // monotonic loads when the index may differ at runtime).
         Value *vec_index = nullptr;
         if (!value_type.is_scalar()) {
             // Precompute index for vector store.

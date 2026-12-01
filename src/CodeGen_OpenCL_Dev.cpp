@@ -120,6 +120,8 @@ protected:
             Expr index;
             std::string id_index;
             std::string old_val;
+            const char *cmpxchg_fn = nullptr;
+            std::string int_type;
         };
         ActiveCAS active_cas;
 
@@ -527,42 +529,29 @@ void CodeGen_OpenCL_Dev::CodeGen_OpenCL_C::visit(const Load *op) {
     // must use the compared value when reading the updated element, and must
     // not emit a non-atomic load of the buffer.
     if (!active_cas.old_val.empty() && op->name == active_cas.buffer) {
-        user_assert(op->type.is_scalar())
-            << "OpenCL atomic CAS loop does not support vector loads from the updated buffer.\n";
-        Expr same_index = (op->index.type() == active_cas.index.type()) ?
-                              simplify(op->index == active_cas.index) :
-                              Expr();
-        if (same_index.defined() && is_const_one(same_index)) {
+        internal_assert(op->type.is_scalar());
+        internal_assert(op->index.type() == active_cas.index.type());
+        Expr same_index = simplify(op->index == active_cas.index);
+        if (is_const_one(same_index)) {
             id = active_cas.old_val;
             return;
         }
-        string id_index = print_expr(op->index);
-        if (id_index == active_cas.id_index) {
-            id = active_cas.old_val;
-            return;
-        }
+        // Halide's scheduling model does not allow an atomic update to load
+        // from a provably distinct site of the same buffer.
+        internal_assert(!is_const_zero(same_index));
         Type t = op->type;
-        user_assert(t.bits() >= 32) << "OpenCL only supports 32 and 64 bit atomics.\n";
-        if (t.bits() == 64) {
-            user_assert(target.has_feature(Target::CLAtomics64))
-                << "Enable feature CLAtomics64 for 64-bit atomics in OpenCL.\n";
-        }
-        const char *cmpxchg_fn = (t.bits() == 32) ? "atomic_cmpxchg" : "atom_cmpxchg";
-        string int_type = print_type((t.is_float() || t.is_uint()) ? UInt(t.bits()) : Int(t.bits()));
+        internal_assert(t.bits() == 32 || t.bits() == 64);
+        string id_index = print_expr(op->index);
         string array_access = print_array_access(op->name, t, id_index);
         ostringstream atomic_load;
-        atomic_load << cmpxchg_fn << "((volatile " << get_memory_space(op->name) << " "
-                    << int_type << " *)&(" << array_access << "), (" << int_type << ")0, ("
-                    << int_type << ")0)";
+        atomic_load << active_cas.cmpxchg_fn << "((volatile " << get_memory_space(op->name) << " "
+                    << active_cas.int_type << " *)&(" << array_access << "), (" << active_cas.int_type << ")0, ("
+                    << active_cas.int_type << ")0)";
         string loaded = t.is_float() ? ("as_" + print_type(t) + "(" + atomic_load.str() + ")") : atomic_load.str();
         id = unique_name('_');
-        stream << get_indent() << print_type(t) << " " << id << " = ";
-        if (same_index.defined() && is_const_zero(same_index)) {
-            stream << loaded << ";\n";
-        } else {
-            stream << "(" << id_index << " == " << active_cas.id_index << ") ? "
-                   << active_cas.old_val << " : " << loaded << ";\n";
-        }
+        stream << get_indent() << print_type(t) << " " << id << " = "
+               << "(" << id_index << " == " << active_cas.id_index << ") ? "
+               << active_cas.old_val << " : " << loaded << ";\n";
         return;
     }
 
@@ -682,11 +671,12 @@ void CodeGen_OpenCL_Dev::CodeGen_OpenCL_C::visit(const Store *op) {
                        << "(cas_ptr, (" << int_type << ")0, (" << int_type << ")0);\n";
                 stream << get_indent() << "for (;;) {\n";
                 indent += 2;
-                stream << get_indent() << print_type(t) << " old_val = as_" << print_type(t) << "(old_bits);\n";
+                stream << get_indent() << print_type(t) << " _old_val = as_" << print_type(t) << "(old_bits);\n";
                 cache.clear();
                 string id_value;
                 {
-                    ScopedValue<ActiveCAS> old_cas(active_cas, {op->name, op->index, id_index, "old_val"});
+                    // Prefix with '_' so CodeGen_C::print_name (via Let) keeps the identifier unchanged.
+                    ScopedValue<ActiveCAS> old_cas(active_cas, {op->name, op->index, id_index, "_old_val", cmpxchg_fn, int_type});
                     id_value = print_expr(op->value);
                 }
                 stream << get_indent() << int_type << " new_bits = as_" << int_type << "(" << id_value << ");\n";
@@ -697,20 +687,21 @@ void CodeGen_OpenCL_Dev::CodeGen_OpenCL_C::visit(const Store *op) {
                 indent -= 2;
                 stream << get_indent() << "}\n";
             } else {
-                stream << get_indent() << int_type << " old_val = " << cmpxchg_fn
+                stream << get_indent() << int_type << " _old_val = " << cmpxchg_fn
                        << "(cas_ptr, (" << int_type << ")0, (" << int_type << ")0);\n";
                 stream << get_indent() << "for (;;) {\n";
                 indent += 2;
                 cache.clear();
                 string id_value;
                 {
-                    ScopedValue<ActiveCAS> old_cas(active_cas, {op->name, op->index, id_index, "old_val"});
+                    // Prefix with '_' so CodeGen_C::print_name (via Let) keeps the identifier unchanged.
+                    ScopedValue<ActiveCAS> old_cas(active_cas, {op->name, op->index, id_index, "_old_val", cmpxchg_fn, int_type});
                     id_value = print_expr(op->value);
                 }
                 stream << get_indent() << int_type << " prev_val = " << cmpxchg_fn
-                       << "(cas_ptr, old_val, " << id_value << ");\n";
-                stream << get_indent() << "if (prev_val == old_val) break;\n";
-                stream << get_indent() << "old_val = prev_val;\n";
+                       << "(cas_ptr, _old_val, " << id_value << ");\n";
+                stream << get_indent() << "if (prev_val == _old_val) break;\n";
+                stream << get_indent() << "_old_val = prev_val;\n";
                 indent -= 2;
                 stream << get_indent() << "}\n";
             }

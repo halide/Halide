@@ -143,13 +143,6 @@ protected:
         }
     }
 
-    void visit(const Load *op) override {
-        if (!inside_store.empty() && op->name != inside_store && store_names.contains(op->name)) {
-            found = true;
-        }
-        IRVisitor::visit(op);
-    }
-
     void visit(const Variable *op) override {
         if (!inside_store.empty()) {
             // If this Variable inside the store value is an expression

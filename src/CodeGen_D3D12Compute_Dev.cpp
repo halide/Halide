@@ -896,39 +896,31 @@ void CodeGen_D3D12Compute_Dev::CodeGen_D3D12Compute_C::visit(const Load *op) {
     // must use the compared value when reading the updated element, and must
     // not emit a non-atomic load of the buffer.
     if (!active_cas.old_var.empty() && op->name == active_cas.buffer) {
-        user_assert(op->type.is_scalar())
-            << "D3D12Compute: vector load from atomically updated buffer inside CAS loop is not supported.\n";
-        Expr same_index = (op->index.type() == active_cas.index.type()) ?
-                              simplify(op->index == active_cas.index) :
-                              Expr();
-        if (same_index.defined() && is_const_one(same_index)) {
+        internal_assert(op->type.is_scalar());
+        internal_assert(op->index.type() == active_cas.index.type());
+        Expr same_index = simplify(op->index == active_cas.index);
+        if (is_const_one(same_index)) {
             id = active_cas.old_var;
             return;
         }
+        // Halide's scheduling model does not allow an atomic update to load
+        // from a provably distinct site of the same buffer.
+        internal_assert(!is_const_zero(same_index));
         string id_index = print_expr(op->index);
-        if (id_index == active_cas.id_index) {
-            id = active_cas.old_var;
-            return;
-        }
         string load_var = print_name(unique_name("halide_atom_load"));
         string type_str = print_type(op->type);
         string src = print_name(op->name) + "[" + id_index + "]";
         stream << get_indent() << type_str << " " << load_var << ";\n";
-        if (same_index.defined() && is_const_zero(same_index)) {
-            stream << get_indent() << "InterlockedCompareExchange("
-                   << src << ", (" << type_str << ")0, (" << type_str << ")0, " << load_var << ");\n";
-        } else {
-            stream << get_indent() << "if (" << id_index << " == " << active_cas.id_index << ") {\n";
-            indent += 2;
-            stream << get_indent() << load_var << " = " << active_cas.old_var << ";\n";
-            indent -= 2;
-            stream << get_indent() << "} else {\n";
-            indent += 2;
-            stream << get_indent() << "InterlockedCompareExchange("
-                   << src << ", (" << type_str << ")0, (" << type_str << ")0, " << load_var << ");\n";
-            indent -= 2;
-            stream << get_indent() << "}\n";
-        }
+        stream << get_indent() << "if (" << id_index << " == " << active_cas.id_index << ") {\n";
+        indent += 2;
+        stream << get_indent() << load_var << " = " << active_cas.old_var << ";\n";
+        indent -= 2;
+        stream << get_indent() << "} else {\n";
+        indent += 2;
+        stream << get_indent() << "InterlockedCompareExchange("
+               << src << ", (" << type_str << ")0, (" << type_str << ")0, " << load_var << ");\n";
+        indent -= 2;
+        stream << get_indent() << "}\n";
         id = load_var;
         return;
     }
