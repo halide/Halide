@@ -59,9 +59,12 @@
 //   order the decoder numbers values. emit_result_op allocates the id of a
 //   single-result op; ops with a token result, and region block arguments,
 //   call alloc_id directly. Notable pieces:
-//   - Every load, store, and atomic consumes the current memory token and
-//     produces the next one (current_token), so memory ops stay in program
-//     order. The token is also carried through For and If regions.
+//   - Every store and atomic consumes the current memory token and
+//     produces the next one (current_token), so writes stay in program
+//     order. Loads of buffers the kernel writes order after current_token,
+//     and the next write orders after all of them (write_token). Loads of
+//     other buffers need no ordering. The token is also carried through For
+//     and If regions.
 //   - Stack allocations whose accesses are dense, identical or disjoint,
 //     and don't move inside the allocation become register tiles
 //     (RegisterTileAnalyzer): one plain SSA value per distinct access,
@@ -98,6 +101,7 @@
 
 #include "CodeGen_TileIR_Dev.h"
 
+#include "CSE.h"
 #include "CanonicalizeGPUVars.h"
 #include "CodeGen_GPU_Dev.h"
 #include "CodeGen_Internal.h"
@@ -589,22 +593,6 @@ public:
         }
     };
 
-    // Pre-walk a For body looking for which currently-promoted register
-    // tiles get written. Returns those names in source order.
-    class FindRegTileWrites : public IRVisitor {
-    public:
-        const Scope<RegTile> *reg_tiles;
-        std::vector<std::string> written;
-        using IRVisitor::visit;
-        void visit(const Store *op) override {
-            if (reg_tiles->contains(op->name) &&
-                std::find(written.begin(), written.end(), op->name) == written.end()) {
-                written.push_back(op->name);
-            }
-            IRVisitor::visit(op);
-        }
-    };
-
 private:
     TileIR::Module &module;
     TileIR::Function &function;
@@ -664,6 +652,7 @@ private:
         uint32_t saved_op_count;
         uint32_t saved_next_ssa_id;
         uint32_t saved_current_token;
+        std::vector<uint32_t> saved_pending_load_tokens;
     };
 
     BlockScope begin_block_scope() {
@@ -671,10 +660,8 @@ private:
         scope.saved_op_count = op_count;
         scope.saved_next_ssa_id = function.next_ssa_id;
         scope.saved_current_token = current_token;
+        std::swap(scope.saved_pending_load_tokens, pending_load_tokens);
         op_count = 0;
-        // Callers that order the region against outer memory ops set
-        // current_token after this.
-        current_token = UINT32_MAX;
         std::swap(scope.saved_body, function.body);
         return scope;
     }
@@ -696,6 +683,7 @@ private:
         op_count = scope.saved_op_count;
         function.next_ssa_id = scope.saved_next_ssa_id;
         current_token = scope.saved_current_token;
+        pending_load_tokens = std::move(scope.saved_pending_load_tokens);
         return block;
     }
 
@@ -1103,15 +1091,70 @@ private:
         // lanes==1 broadcast is a no-op (already a scalar tile)
     }
 
-    // Current in-flight memory token, threaded through loads/stores to
-    // establish memory ordering and prevent the Tile IR compiler from
-    // reordering loads across stores (which breaks serial scans).
-    // UINT32_MAX means no token yet (first memory op in scope).
+    // The token of the last write, which orders later memory ops after it
+    // so the Tile IR compiler can't reorder loads across stores (which
+    // breaks serial scans). UINT32_MAX means no token yet (first memory op
+    // in scope).
     uint32_t current_token = UINT32_MAX;
+
+    // The tokens of loads since the last write. Loads needn't be ordered
+    // among themselves, but the next write must follow all of them.
+    std::vector<uint32_t> pending_load_tokens;
 
     void ensure_current_token() {
         if (current_token == UINT32_MAX) {
             current_token = emit_result_op(OpMakeTokenOp, {module.types.add_token()});
+        }
+    }
+
+    // A token that follows all reads since the last write.
+    uint32_t read_token() {
+        if (pending_load_tokens.empty()) {
+            ensure_current_token();
+            return current_token;
+        }
+        if (pending_load_tokens.size() > 1) {
+            uint32_t joined = emit_result_op(OpJoinTokensOp, {1,  // numResults
+                                                              module.types.add_token(),
+                                                              pending_load_tokens.size()});
+            for (uint32_t t : pending_load_tokens) {
+                body().write_varint(t);
+            }
+            pending_load_tokens = {joined};
+        }
+        return pending_load_tokens[0];
+    }
+
+    // The token a write consumes, which follows all prior memory ops.
+    uint32_t write_token() {
+        if (!pending_load_tokens.empty()) {
+            current_token = read_token();
+            pending_load_tokens.clear();
+        }
+        return current_token;
+    }
+
+    // The buffers the kernel stores to.
+    std::set<std::string> written_buffers;
+
+    // The token a load of a buffer consumes, or UINT32_MAX if the load
+    // needs no ordering.
+    uint32_t load_token(const std::string &buffer, bool atomic) {
+        if (atomic) {
+            return write_token();
+        } else if (written_buffers.count(buffer)) {
+            return current_token;
+        } else {
+            return UINT32_MAX;
+        }
+    }
+
+    // Record the token result of a load.
+    void record_load_token(const std::string &buffer, uint32_t token_out, bool atomic) {
+        if (atomic) {
+            current_token = token_out;
+        } else if (written_buffers.count(buffer)) {
+            pending_load_tokens.push_back(token_out);
         }
     }
 
@@ -1151,25 +1194,27 @@ private:
 
     // mask_id: UINT32_MAX = no mask; otherwise a tile<Nxi1> SSA id
     //   matching the result/value lane count.
-    void emit_load(const Halide::Type &result_type, uint32_t ptr_id,
+    void emit_load(const std::string &buffer, const Halide::Type &result_type, uint32_t ptr_id,
                    uint32_t mask_id = UINT32_MAX, bool atomic = false) {
+        const uint32_t token_in = load_token(buffer, atomic);
         uint32_t result_id = alloc_id();
         uint32_t token_out = alloc_id();  // token result
 
         uint32_t flags = (atomic ? MemFlagScope : 0) |
                          flag_if_present(mask_id, LoadFlagMask) |
-                         flag_if_present(current_token, LoadFlagToken);
+                         flag_if_present(token_in, LoadFlagToken);
         emit_op(OpLoadPtrTkoOp, {type_idx(result_type), module.types.add_token(), flags});
         write_ordering(atomic);
         body().write_varint(ptr_id);
         write_if_present(mask_id);
-        write_if_present(current_token);
-        current_token = token_out;
+        write_if_present(token_in);
+        record_load_token(buffer, token_out, atomic);
         current_id = result_id;
     }
 
     void emit_store(uint32_t ptr_id, uint32_t val_id,
                     uint32_t mask_id = UINT32_MAX, bool atomic = false) {
+        write_token();
         uint32_t token_out = alloc_id();  // token result
 
         uint32_t flags = (atomic ? MemFlagScope : 0) |
@@ -1280,7 +1325,7 @@ private:
 
         Halide::Type buf_elem = lookup_buffer_elem_type(op->name, op->type);
         uint32_t offset_ptr = emit_offset_ptr(buf_id, idx_id, op->type, buf_elem);
-        emit_load(op->type, offset_ptr, mask_id, same.defined());
+        emit_load(op->name, op->type, offset_ptr, mask_id, same.defined());
         if (same.defined() && !is_const_zero(same)) {
             uint32_t loaded = current_id;
             uint32_t same_id = codegen(same);
@@ -1385,18 +1430,18 @@ private:
             uint32_t ub_id = emit_binop(OpAddIOp, Int(32), min_id, extent_id);
             uint32_t step_id = emit_constant_int(Int(32), 1);
 
-            std::vector<std::string> tiles = carried_reg_tiles({op->body});
-            std::vector<uint32_t> init_ids = carried_values(tiles);
-            std::vector<uint32_t> types = carried_types(tiles);
+            CarriedValues carried = carried_values_of({op->body});
+            std::vector<uint32_t> init_ids = carried_values(carried);
+            std::vector<uint32_t> types = carried_types(carried);
 
             BlockScope scope = begin_block_scope();
             uint32_t iv_id = alloc_id();
-            bind_carried_results(tiles);
+            bind_carried_results(carried);
             {
                 ScopedBinding<uint32_t> binding(symbol_table, op->name, iv_id);
                 op->body.accept(this);
             }
-            emit_carried_terminator(OpContinueOp, tiles);
+            emit_carried_terminator(OpContinueOp, carried);
             CapturedBlock block = end_block_scope(scope);
 
             std::vector<uint32_t> operands = {min_id, ub_id, step_id};
@@ -1408,52 +1453,89 @@ private:
             body().write_varint(1);                          // numRegions
             types.insert(types.begin(), type_idx(Int(32)));  // induction var
             write_region(block, types);
-            bind_carried_results(tiles);
+            bind_carried_results(carried);
         } else {
             internal_error << "Unsupported for_type in Tile IR codegen: "
                            << op->for_type << "\n";
         }
     }
 
-    // Values carried through a For or If region are the memory token,
-    // followed by the register tiles written inside the region.
-    std::vector<std::string> carried_reg_tiles(std::initializer_list<Stmt> stmts) {
+    // Values carried through a For or If region are a memory token,
+    // followed by the register tiles written inside the region. If the
+    // region writes memory, the token is the write token. Otherwise, the
+    // region's loads order after the outer write token, and the carried token
+    // follows all reads (read_token).
+    struct CarriedValues {
+        std::vector<std::string> tiles;
+        bool writes_memory = false;
+    };
+
+    CarriedValues carried_values_of(std::initializer_list<Stmt> stmts) {
         ensure_current_token();
-        FindRegTileWrites finder;
-        finder.reg_tiles = &reg_tiles;
+        CarriedValues c;
+        std::set<std::string> inner_reg_tiles;
         for (const Stmt &s : stmts) {
-            if (s.defined()) {
-                s.accept(&finder);
+            if (!s.defined()) {
+                continue;
             }
+            visit_with(
+                s,
+                [&](auto *self, const Allocate *op) {
+                    auto it = stack_allocations.find(op);
+                    if (it != stack_allocations.end() && it->second.reg_tile) {
+                        inner_reg_tiles.insert(op->name);
+                    }
+                    self->visit_base(op);
+                },
+                [&](auto *self, const Store *op) {
+                    if (!inner_reg_tiles.count(op->name)) {
+                        if (!reg_tiles.contains(op->name)) {
+                            c.writes_memory = true;
+                        } else if (std::find(c.tiles.begin(), c.tiles.end(), op->name) == c.tiles.end()) {
+                            c.tiles.push_back(op->name);
+                        }
+                    }
+                    self->visit_base(op);
+                },
+                [&](auto *self, const Atomic *op) {
+                    c.writes_memory = true;
+                    self->visit_base(op);
+                });
         }
-        for (const std::string &n : finder.written) {
+        for (const std::string &n : c.tiles) {
             init_reg_tile(n);
         }
-        return finder.written;
+        return c;
     }
 
-    std::vector<uint32_t> carried_types(const std::vector<std::string> &tiles) {
+    std::vector<uint32_t> carried_types(const CarriedValues &c) {
         std::vector<uint32_t> types = {module.types.add_token()};
-        for (const std::string &n : tiles) {
+        for (const std::string &n : c.tiles) {
             const RegTile &rt = reg_tiles.get(n);
             types.insert(types.end(), rt.current_ids.size(), type_idx(rt.halide_type));
         }
         return types;
     }
 
-    std::vector<uint32_t> carried_values(const std::vector<std::string> &tiles) {
-        std::vector<uint32_t> ids = {current_token};
-        for (const std::string &n : tiles) {
+    // Emits any token join first, so it must not be called mid-op.
+    std::vector<uint32_t> carried_values(const CarriedValues &c) {
+        std::vector<uint32_t> ids = {c.writes_memory ? write_token() : read_token()};
+        for (const std::string &n : c.tiles) {
             const RegTile &rt = reg_tiles.get(n);
             ids.insert(ids.end(), rt.current_ids.begin(), rt.current_ids.end());
         }
         return ids;
     }
 
-    void set_carried_values(const std::vector<std::string> &tiles, const std::vector<uint32_t> &ids) {
-        current_token = ids[0];
+    void set_carried_values(const CarriedValues &c, const std::vector<uint32_t> &ids) {
+        if (c.writes_memory) {
+            current_token = ids[0];
+            pending_load_tokens.clear();
+        } else {
+            pending_load_tokens = {ids[0]};
+        }
         size_t i = 1;
-        for (const std::string &n : tiles) {
+        for (const std::string &n : c.tiles) {
             for (uint32_t &id : reg_tiles.ref(n).current_ids) {
                 id = ids[i++];
             }
@@ -1461,29 +1543,30 @@ private:
     }
 
     // A ContinueOp or YieldOp passing on the carried values.
-    void emit_carried_terminator(Opcode opcode, const std::vector<std::string> &tiles) {
+    void emit_carried_terminator(Opcode opcode, const CarriedValues &c) {
+        const std::vector<uint32_t> values = carried_values(c);
         emit_op(opcode, {0});  // numResults
-        write_list(carried_values(tiles));
+        write_list(values);
     }
 
     // Bind the carried values to fresh ids: a region's block arguments, or
     // the results of the region op just emitted.
-    void bind_carried_results(const std::vector<std::string> &tiles) {
-        std::vector<uint32_t> ids = carried_values(tiles);
+    void bind_carried_results(const CarriedValues &c) {
+        std::vector<uint32_t> ids(carried_types(c).size());
         for (uint32_t &id : ids) {
             id = alloc_id();
         }
-        set_carried_values(tiles, ids);
+        set_carried_values(c, ids);
     }
 
-    CapturedBlock capture_branch(const Stmt &stmt, const std::vector<std::string> &tiles,
+    CapturedBlock capture_branch(const Stmt &stmt, const CarriedValues &c,
                                  const std::vector<uint32_t> &entry_ids) {
         BlockScope scope = begin_block_scope();
-        set_carried_values(tiles, entry_ids);
+        set_carried_values(c, entry_ids);
         if (stmt.defined()) {
             stmt.accept(this);
         }
-        emit_carried_terminator(OpYieldOp, tiles);
+        emit_carried_terminator(OpYieldOp, c);
         return end_block_scope(scope);
     }
 
@@ -1492,17 +1575,17 @@ private:
 
         // Branches yield the carried values, so an else block is always
         // emitted.
-        std::vector<std::string> tiles = carried_reg_tiles({op->then_case, op->else_case});
-        std::vector<uint32_t> entry_ids = carried_values(tiles);
-        CapturedBlock then_block = capture_branch(op->then_case, tiles, entry_ids);
-        CapturedBlock else_block = capture_branch(op->else_case, tiles, entry_ids);
+        CarriedValues carried = carried_values_of({op->then_case, op->else_case});
+        std::vector<uint32_t> entry_ids = carried_values(carried);
+        CapturedBlock then_block = capture_branch(op->then_case, carried, entry_ids);
+        CapturedBlock else_block = capture_branch(op->else_case, carried, entry_ids);
 
         emit_op(OpIfOp);
-        write_list(carried_types(tiles));
+        write_list(carried_types(carried));
         write_varints({cond_id, 2});  // numRegions
         write_region(then_block);
         write_region(else_block);
-        bind_carried_results(tiles);
+        bind_carried_results(carried);
     }
 
     // Vectors are stored padded to a power of two, so the concat and slice
@@ -1524,6 +1607,182 @@ private:
         return true;
     }
 
+    // A shuffle in which each bit of the output lane index either copies one
+    // bit of the source lane index or is ignored (a broadcast), with the
+    // remaining source bits fixed, is a reshape, extract, permute, and
+    // broadcast of the concatenated source tile. This covers interleaves,
+    // strided and aligned slices, transposes, and broadcasts.
+    bool emit_bit_permute_shuffle(const Shuffle *op) {
+        const int piece_lanes = op->vectors[0].type().lanes();
+        for (const Expr &v : op->vectors) {
+            if (v.type().lanes() != piece_lanes) {
+                return false;
+            }
+        }
+        // A lone vector is stored padded to a power of two.
+        const int64_t src_lanes = op->vectors.size() == 1 ?
+                                      next_power_of_two(piece_lanes) :
+                                      (int64_t)piece_lanes * (int64_t)op->vectors.size();
+        const int out_lanes = op->type.lanes();
+        if (op->type.is_scalar() || !is_power_of_two(out_lanes) || !is_power_of_two(src_lanes) ||
+            (op->vectors.size() > 1 && !is_power_of_two(piece_lanes))) {
+            return false;
+        }
+        const int src_bits = ctz64(src_lanes), out_bits = ctz64(out_lanes);
+        const int base = op->indices[0];
+
+        // The source bit copied by each output bit, or -1.
+        std::vector<int> src_bit(out_bits, -1);
+        std::vector<int> out_bit(src_bits, -1);
+        for (int k = 0; k < out_bits; k++) {
+            const int d = op->indices[1 << k] - base;
+            if (d == 0) {
+                continue;
+            }
+            if (d < 0 || !is_power_of_two(d)) {
+                return false;
+            }
+            const int j = ctz64(d);
+            if (j >= src_bits || out_bit[j] != -1 || ((base >> j) & 1)) {
+                return false;
+            }
+            src_bit[k] = j;
+            out_bit[j] = k;
+        }
+        for (int o = 0; o < out_lanes; o++) {
+            int idx = base;
+            for (int k = 0; k < out_bits; k++) {
+                if (((o >> k) & 1) && src_bit[k] >= 0) {
+                    idx += 1 << src_bit[k];
+                }
+            }
+            if (idx != op->indices[o]) {
+                return false;
+            }
+        }
+
+        // Group bits into runs that move together. A copied run is a maximal
+        // sequence of source bits copied to consecutive output bits.
+        struct Run {
+            int first, bits;
+            bool copied;
+        };
+        auto runs_of = [](const std::vector<int> &other) {
+            std::vector<Run> runs;
+            for (int j = 0; j < (int)other.size(); j++) {
+                const bool copied = other[j] >= 0;
+                if (!runs.empty() && runs.back().copied == copied &&
+                    (!copied || other[j] == other[j - 1] + 1)) {
+                    runs.back().bits++;
+                } else {
+                    runs.push_back({j, 1, copied});
+                }
+            }
+            return runs;
+        };
+        const std::vector<Run> src_runs = runs_of(out_bit);
+        const std::vector<Run> out_runs = runs_of(src_bit);
+
+        uint32_t elem_idx = module.types.add_scalar(op->type.element_of());
+        auto tile_type = [&](const std::vector<int64_t> &shape) {
+            return module.types.add_tile(shape.empty() ? std::vector<int64_t>{1} : shape, elem_idx);
+        };
+
+        uint32_t id;
+        if (op->vectors.size() == 1) {
+            id = codegen(op->vectors[0]);
+            if (op->vectors[0].type().is_scalar()) {
+                id = emit_reshape(id, tile_type({}));
+            }
+        } else {
+            std::vector<uint32_t> pieces;
+            for (const Expr &v : op->vectors) {
+                pieces.push_back(codegen(v));
+                if (v.type().is_scalar()) {
+                    pieces.back() = emit_reshape(pieces.back(), tile_type({}));
+                }
+            }
+            id = emit_concat(pieces, op->vectors[0].type());
+        }
+        std::vector<int64_t> cur_shape = {src_lanes};
+        auto reshape_to = [&](const std::vector<int64_t> &shape) {
+            const std::vector<int64_t> s = shape.empty() ? std::vector<int64_t>{1} : shape;
+            if (s != cur_shape) {
+                id = emit_reshape(id, tile_type(s));
+                cur_shape = s;
+            }
+        };
+
+        // Tile shapes list the most significant dimension first. Split the
+        // source into its runs, and extract the fixed ones, leaving the
+        // copied runs labeled by the first output bit each one supplies.
+        std::vector<int64_t> shape, extracted, copied_shape;
+        std::vector<int> copied_out_bit;
+        std::vector<uint32_t> digits;
+        bool any_fixed = false;
+        for (auto r = src_runs.rbegin(); r != src_runs.rend(); r++) {
+            const int64_t size = (int64_t)1 << r->bits;
+            shape.push_back(size);
+            extracted.push_back(r->copied ? size : 1);
+            digits.push_back(emit_constant_int(Int(32), r->copied ? 0 : (base >> r->first) & (size - 1)));
+            if (r->copied) {
+                copied_shape.push_back(size);
+                copied_out_bit.push_back(out_bit[r->first]);
+            }
+            any_fixed |= !r->copied;
+        }
+        reshape_to(shape);
+        if (any_fixed) {
+            const uint32_t src = id;
+            id = emit_result_op(OpExtractOp, {1,  // numResults
+                                              tile_type(extracted),
+                                              1 + digits.size(),
+                                              src});
+            for (uint32_t d : digits) {
+                body().write_varint(d);
+            }
+            cur_shape = extracted;
+            reshape_to(copied_shape);
+        }
+
+        // Permute the copied runs into output order.
+        std::vector<int> perm;
+        std::vector<int64_t> permuted_shape, unbroadcast, out_shape;
+        for (auto r = out_runs.rbegin(); r != out_runs.rend(); r++) {
+            const int64_t size = (int64_t)1 << r->bits;
+            if (r->copied) {
+                const int i = std::find(copied_out_bit.begin(), copied_out_bit.end(), r->first) -
+                              copied_out_bit.begin();
+                perm.push_back(i);
+                permuted_shape.push_back(size);
+            }
+            unbroadcast.push_back(r->copied ? size : 1);
+            out_shape.push_back(size);
+        }
+        for (int i = 0; i < (int)perm.size(); i++) {
+            if (perm[i] != i) {
+                const uint32_t src = id;
+                id = emit_result_op(OpPermuteOp, {tile_type(permuted_shape), (uint32_t)perm.size()});
+                for (int p : perm) {
+                    body().write_le<int32_t>(p);
+                }
+                body().write_varint(src);
+                cur_shape = permuted_shape;
+                break;
+            }
+        }
+
+        // Broadcast along the ignored output bits.
+        if (unbroadcast != out_shape) {
+            reshape_to(unbroadcast);
+            id = emit_broadcast_op(id, tile_type(out_shape));
+            cur_shape = out_shape;
+        }
+        reshape_to({out_lanes});
+        current_id = id;
+        return true;
+    }
+
     void visit(const Shuffle *op) override {
         if (is_tile_concat(op)) {
             std::vector<uint32_t> pieces;
@@ -1535,42 +1794,10 @@ private:
                 }
             }
             current_id = emit_concat(pieces, op->vectors[0].type());
-        } else if (auto cols = op->is_transpose();
-                   cols && is_tile_shape(op->type.lanes() / *cols, *cols)) {
-            // Transpose of a row-major [rows, cols] matrix: reshape, permute,
-            // reshape back.
-            const int rows = op->type.lanes() / *cols;
-            uint32_t elem_idx = module.types.add_scalar(op->type.element_of());
-            uint32_t mat = emit_reshape(codegen(op->vectors[0]), module.types.add_tile({rows, *cols}, elem_idx));
-            uint32_t id = emit_result_op(OpPermuteOp, {module.types.add_tile({*cols, rows}, elem_idx), 2});
-            body().write_le<int32_t>(1);
-            body().write_le<int32_t>(0);
-            body().write_varint(mat);
-            current_id = emit_reshape(id, type_idx(op->type));
-        } else if (auto slice = op->is_slice();
-                   slice && slice->stride == 1 &&
-                   is_power_of_two(op->type.lanes()) &&
-                   slice->begin % op->type.lanes() == 0 &&
-                   op->vectors[0].type().lanes() % op->type.lanes() == 0) {
-            // A contiguous aligned slice is a single ExtractOp.
-            current_id = emit_extract(op->type, codegen(op->vectors[0]),
-                                      op->vectors[0].type().lanes(),
-                                      slice->begin / op->type.lanes());
         } else if (op->is_extract_element()) {
             current_id = emit_extract(op->type, codegen(op->vectors[0]),
                                       op->vectors[0].type().lanes(), op->indices[0]);
-        } else if (auto n = op->is_broadcast();
-                   n && is_tile_shape(*n, op->vectors[0].type().lanes())) {
-            current_id = emit_nested_broadcast(codegen(op->vectors[0]), op->vectors[0].type(), *n);
-        } else if (auto n = op->is_repeat_each_lane();
-                   n && is_tile_shape(op->vectors[0].type().lanes(), *n)) {
-            // Broadcast an [m, 1] tile to [m, n].
-            const int m = op->vectors[0].type().lanes();
-            uint32_t elem_idx = module.types.add_scalar(op->type.element_of());
-            uint32_t col = emit_reshape(codegen(op->vectors[0]), module.types.add_tile({m, 1}, elem_idx));
-            uint32_t tile = emit_broadcast_op(col, module.types.add_tile({m, *n}, elem_idx));
-            current_id = emit_reshape(tile, type_idx(op->type));
-        } else {
+        } else if (!emit_bit_permute_shuffle(op)) {
             // General shuffle: extract each element and concatenate them.
             std::vector<uint32_t> vec_ids;
             for (const Expr &v : op->vectors) {
@@ -1714,15 +1941,35 @@ private:
         current_id = alloc_id();
     }
 
-    void visit(const Allocate *op) override {
-        // Heap allocations were hoisted to host-side device_malloc and
-        // entered as kernel args; nothing for us to do at the Allocate.
-        if (op->memory_type == MemoryType::Heap) {
-            op->body.accept(this);
-            return;
-        }
-        // Otherwise promote it to a register tile if possible, and fall back
-        // to an alloca.
+    // Each stack allocation in the kernel becomes either register tiles or an
+    // alloca. Allocas are all emitted at kernel entry, because an alloca
+    // inside a loop allocates afresh on every iteration.
+    struct StackAllocation {
+        std::optional<RegTile> reg_tile;
+        uint32_t alloca_id = UINT32_MAX;
+    };
+    std::map<const Allocate *, StackAllocation> stack_allocations;
+
+    void plan_stack_allocations(const Stmt &s) {
+        std::map<std::string, Expr> lets;
+        auto visit_let = [&](auto *self, const auto *op) {
+            op->value.accept(self);
+            LetTracker lt(lets, op->name, op->value);
+            op->body.accept(self);
+        };
+        visit_with(
+            s,
+            [&](auto *self, const LetStmt *op) { visit_let(self, op); },
+            [&](auto *self, const Let *op) { visit_let(self, op); },
+            [&](auto *self, const Allocate *op) {
+                if (op->memory_type != MemoryType::Heap) {
+                    plan_stack_allocation(op, lets);
+                }
+                self->visit_base(op);
+            });
+    }
+
+    void plan_stack_allocation(const Allocate *op, const std::map<std::string, Expr> &lets) {
         int64_t total_extent = 1;
         for (const Expr &e : op->extents) {
             const IntImm *imm = e.as<IntImm>();
@@ -1733,32 +1980,42 @@ private:
 
         RegisterTileAnalyzer ana;
         ana.buf_name = op->name;
-        ana.active_lets = active_lets;
+        ana.active_lets = lets;
         op->body.accept(&ana);
-        if (!ana.ok) {
+        StackAllocation &sa = stack_allocations[op];
+        if (ana.ok) {
+            debug(3) << "Promoting " << op->name << " to " << ana.indices.size()
+                     << " register tiles of type " << ana.halide_type << "\n";
+            sa.reg_tile = RegTile{ana.halide_type, ana.indices,
+                                  std::vector<uint32_t>(ana.indices.size(), UINT32_MAX)};
+        } else {
             internal_assert(op->memory_type != MemoryType::Register)
                 << "Register allocation " << op->name << " was not split into subtiles\n";
             debug(3) << "Allocating " << op->name << " with alloca: "
                      << total_extent << " elements\n";
-            uint32_t id = emit_result_op(OpAllocaOp, {ptr_tile_type_idx(op->type),
-                                                      0,  // flags (not global)
-                                                      (uint64_t)total_extent,
-                                                      (uint64_t)std::max(16, op->type.bytes())});
-            ScopedBinding<uint32_t> binding(symbol_table, op->name, id);
-            ScopedBinding<Halide::Type> elem_binding(buffer_elem_types, op->name, op->type);
+            sa.alloca_id = emit_result_op(OpAllocaOp, {ptr_tile_type_idx(op->type),
+                                                       0,  // flags (not global)
+                                                       (uint64_t)total_extent,
+                                                       (uint64_t)std::max(16, op->type.bytes())});
+        }
+    }
+
+    void visit(const Allocate *op) override {
+        // Heap allocations were hoisted to host-side device_malloc and
+        // entered as kernel args; nothing for us to do at the Allocate.
+        if (op->memory_type == MemoryType::Heap) {
             op->body.accept(this);
             return;
         }
-
-        debug(3) << "Promoting " << op->name << " to " << ana.indices.size()
-                 << " register tiles of type " << ana.halide_type << "\n";
-
-        RegTile rt;
-        rt.halide_type = ana.halide_type;
-        rt.indices = ana.indices;
-        rt.current_ids.resize(ana.indices.size(), UINT32_MAX);
-        ScopedBinding<RegTile> binding(reg_tiles, op->name, rt);
-        op->body.accept(this);
+        const StackAllocation &sa = stack_allocations.at(op);
+        if (sa.reg_tile) {
+            ScopedBinding<RegTile> binding(reg_tiles, op->name, *sa.reg_tile);
+            op->body.accept(this);
+        } else {
+            ScopedBinding<uint32_t> binding(symbol_table, op->name, sa.alloca_id);
+            ScopedBinding<Halide::Type> elem_binding(buffer_elem_types, op->name, op->type);
+            op->body.accept(this);
+        }
     }
 
     void visit(const Free *op) override {
@@ -1841,7 +2098,7 @@ private:
     // tensor view of a buffer. Each operand tile is exactly the set of
     // elements the vectorized load it replaces would have read, so the
     // view's shape is just large enough never to clip.
-    uint32_t emit_tma_matrix_load(uint32_t buf_id, int64_t stride0, int64_t stride1,
+    uint32_t emit_tma_matrix_load(const std::string &buffer, uint32_t buf_id, int64_t stride0, int64_t stride1,
                                   int64_t rows, int64_t cols, uint32_t tile_i, uint32_t tile_j,
                                   const Halide::Type &elem_type) {
         const int64_t unbounded = std::numeric_limits<int32_t>::max();
@@ -1870,9 +2127,10 @@ private:
 
         // LoadViewTkoOp flags: bit 0 = memory_scope, bit 1 =
         // optimization_hints, bit 2 = token.
+        const uint32_t token_in = load_token(buffer, false);
         uint32_t result_id = alloc_id();
         uint32_t token_out = alloc_id();
-        uint32_t flags = 0x2 | flag_if_present(current_token, 0x4);
+        uint32_t flags = 0x2 | flag_if_present(token_in, 0x4);
         emit_op(OpLoadViewTkoOp, {2,  // numResults
                                   result_tidx,
                                   module.types.add_token(),
@@ -1888,8 +2146,8 @@ private:
         // inbounds: false for each index
         write_varints({2, 0, 0});
         write_varints({pv_id, 2, tile_i, tile_j});
-        write_if_present(current_token);
-        current_token = token_out;
+        write_if_present(token_in);
+        record_load_token(buffer, token_out, false);
         return result_id;
     }
 
@@ -1946,6 +2204,11 @@ public:
     }
 
     void emit_kernel_body(const Stmt &s) {
+        plan_stack_allocations(s);
+        visit_with(s, [&](auto *self, const Store *op) {
+            written_buffers.insert(op->name);
+            self->visit_base(op);
+        });
         s.accept(this);
         emit_op(OpReturnOp, {0,    // numResults
                              0});  // numOperands
@@ -1983,7 +2246,7 @@ private:
             buf = emit_assume_aligned_ptr(buf, ld->param, offset, elem_op);
             uint32_t row_tile = codegen(op->args[load_arg + 1]);
             uint32_t col_tile = codegen(op->args[load_arg + 2]);
-            return emit_tma_matrix_load(buf, row_stride->value, col_stride->value,
+            return emit_tma_matrix_load(ld->name, buf, row_stride->value, col_stride->value,
                                         rows, cols, row_tile, col_tile, elem_op);
         };
         uint32_t A_tile = load_operand(0, M, K);
@@ -2116,18 +2379,24 @@ private:
         } else if (op->is_strict_float_intrinsic()) {
             unstrictify_float(op).accept(this);
         } else if (op->is_intrinsic(Call::mux)) {
-            lower_mux(op).accept(this);
+            codegen_lowered(lower_mux(op));
         } else if (op->is_intrinsic(Call::absd)) {
             const Expr &b = op->args[1];
-            cast(t, select(x < b, b - x, x - b)).accept(this);
+            codegen_lowered(cast(t, select(x < b, b - x, x - b)));
         } else if (op->is_intrinsic()) {
             Expr lowered = lower_intrinsic(op);
             internal_assert(lowered.defined())
                 << "Unsupported intrinsic in Tile IR codegen: " << op->name << "\n";
-            lowered.accept(this);
+            codegen_lowered(lowered);
         } else {
             internal_error << "Unsupported call in Tile IR codegen: " << op->name << "\n";
         }
+    }
+
+    // Lowered intrinsics can mention their arguments more than once, which
+    // nested intrinsics turn into exponential code size.
+    void codegen_lowered(const Expr &e) {
+        common_subexpression_elimination(e).accept(this);
     }
 
     // Unsupported IR nodes
@@ -2194,6 +2463,7 @@ private:
 
     void emit_atomic_rmw(AtomicRMWMode mode, const Halide::Type &t, uint32_t ptr_id, uint32_t arg_id,
                          uint32_t mask_id) {
+        write_token();
         current_id = alloc_id();
         uint32_t token_out = alloc_id();
         emit_op(OpAtomicRMWTkoOp, {type_idx(t),
@@ -2220,7 +2490,7 @@ private:
                               const Expr &value) {
         const Halide::Type &t = value.type();
         internal_assert(t.is_scalar());
-        emit_load(t, ptr_id, UINT32_MAX, true);
+        emit_load(buffer, t, ptr_id, UINT32_MAX, true);
         const std::vector<uint32_t> carried_types = {type_idx(t), module.types.add_token()};
         const std::vector<uint32_t> initial = {current_id, current_token};
 
@@ -2235,6 +2505,7 @@ private:
             new_id = codegen(value);
         }
 
+        write_token();
         uint32_t actual_id = alloc_id();
         uint32_t token_out = alloc_id();
         emit_op(OpAtomicCASTkoOp, {type_idx(t),
@@ -2405,7 +2676,7 @@ public:
         module.encode(output);
         debug(2) << "Tile IR bytecode: " << output.size() << " bytes\n";
         if (const char *path = getenv("HL_TILEIR_DUMP_FILE")) {
-            std::ofstream f(path, std::ios::binary);
+            std::ofstream f(path, std::ios::binary | std::ios::app);
             f.write(output.data(), output.size());
         }
         return output;
