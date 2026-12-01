@@ -67,7 +67,19 @@ public:
             // avoid unexpected crashes in CI.
             const int tile_size = get_target().has_feature(Target::Metal) ? 16 : 32;
 
-            if (get_target().has_gpu_feature()) {
+            if (get_target().has_feature(Target::CUDATileIR)) {
+                // Each stage read by a stencil or by all three channels is
+                // a root-level kernel over power-of-two tiles.
+                Var xi, yi;
+                for (Func f : {gray, blur_y, ratio}) {
+                    f.compute_root().gpu_tile(x, y, xi, yi, 64, 8);
+                }
+                output.compute_root()
+                    .reorder(c, x, y)
+                    .bound(c, 0, 3)
+                    .unroll(c)
+                    .gpu_tile(x, y, xi, yi, 64, 8);
+            } else if (get_target().has_gpu_feature()) {
                 // The timing of this schedule is oddly noisy. Runs
                 // from 0.4ms to 0.5ms on a 2060 RTX.  Oddly, the
                 // better runtimes occur when running under nvprof.

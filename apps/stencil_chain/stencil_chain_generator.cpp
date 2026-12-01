@@ -43,6 +43,14 @@ public:
 
         if (using_autoscheduler()) {
             // nothing
+        } else if (get_target().has_feature(Target::CUDATileIR)) {
+            // Each stencil is a root-level kernel over power-of-two tiles.
+            Var xi, yi;
+            stages.pop_back();
+            stages.push_back(output);
+            for (size_t i = 1; i < stages.size(); i++) {
+                stages[i].compute_root().gpu_tile(stages[i].args()[0], stages[i].args()[1], xi, yi, 64, 16);
+            }
         } else if (get_target().has_gpu_feature()) {
             // GPU schedule
 

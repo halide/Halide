@@ -67,6 +67,26 @@ public:
             relu.dim(2).set_estimate(0, CO);
             relu.dim(3).set_estimate(0, N);
 
+        } else if (get_target().has_feature(Target::CUDATileIR)) {
+            // Each of the nine filter taps is a matrix multiply over input
+            // channels, which the tile IR backend lowers to tile-level MMAs
+            // accumulating in registers.
+            Var yi, yo;
+            RVar rxo, rxi;
+            relu.compute_root()
+                .split(y, yo, yi, 16)
+                .reorder(c, yi, x, yo, n)
+                .gpu_blocks(x, yo, n)
+                .gpu_threads(c, yi)
+                .gpu_min_resident_blocks(DeviceAPI::CUDATileIR, 2);
+            conv.compute_at(relu, x)
+                .gpu_threads(c, y)
+                .update()
+                .atomic()
+                .split(r.x, rxo, rxi, 32)
+                .reorder(rxi, c, y, x, rxo, r.y, r.z)
+                .gpu_threads(c, y)
+                .vectorize(rxi);
         } else if (get_target().has_feature(Target::CUDA)) {
             // GPU schedule, tuned for a GTX 980. Seems to be good on
             // an RTX 2060 too (About 90% peak flops on both cards).

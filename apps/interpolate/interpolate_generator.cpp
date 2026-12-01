@@ -69,7 +69,30 @@ public:
         } else {
             // 0.86ms on a 2060 RTX
             Var yo, yi, xo, xi, ci, xii, yii;
-            if (get_target().has_gpu_feature()) {
+            if (get_target().has_feature(Target::CUDATileIR)) {
+                // Every pyramid level is a root-level kernel over
+                // power-of-two tiles, with the separable passes inlined.
+                for (int l = 1; l < levels; l++) {
+                    downsampled[l]
+                        .compute_root()
+                        .reorder(c, x, y)
+                        .unroll(c)
+                        .gpu_tile(x, y, xi, yi, 32, 8);
+                }
+                for (int l = 1; l < levels - 1; l++) {
+                    interpolated[l]
+                        .compute_root()
+                        .reorder(c, x, y)
+                        .unroll(c)
+                        .gpu_tile(x, y, xi, yi, 32, 8);
+                }
+                normalize
+                    .bound(c, 0, 3)
+                    .reorder(c, x, y)
+                    .unroll(c)
+                    .gpu_tile(x, y, xi, yi, 64, 8);
+                output = normalize;
+            } else if (get_target().has_gpu_feature()) {
                 normalize
                     .never_partition_all()
                     .bound(x, 0, input.width())
