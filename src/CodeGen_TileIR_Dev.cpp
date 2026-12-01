@@ -87,8 +87,10 @@
 //     loads of the element being updated read the compared value, and other
 //     loads of the buffer are relaxed. Other Stores in an Atomic node are
 //     relaxed.
-//   - Pointers get `assume div_by` ops from the buffers' device_alignment, so
-//     tileiras can vectorize memory accesses.
+//   - Pointers get `assume div_by` ops from the buffers' base alignment: the
+//     device_alignment of pipeline parameters, and the alignment
+//     halide_device_malloc guarantees for everything else. This lets
+//     tileiras vectorize memory accesses and use TMA.
 //
 // - CodeGen_TileIR_Dev: the CodeGen_GPU_Dev that inject_gpu_offload calls.
 //   add_kernel sets up the kernel's arguments and optimization hints and
@@ -442,6 +444,9 @@ public:
     // keyed on any other architecture than the one it compiles for.
     const std::string arch;
     Scope<Halide::Type> buffer_elem_types;
+    // The alignment in bytes of the start of each buffer. Buffers not listed
+    // are only assumed aligned to their element size.
+    std::map<std::string, int64_t> base_alignment;
 
     // ---- Register tiles ------------------------------------------------
     // Allocations whose every Load/Store is a dense access to one of a set of
@@ -939,7 +944,33 @@ private:
         current_id = emit_unary(OpBitcastOp, op->type, codegen(op->value));
     }
 
+    uint32_t emit_fma(const Halide::Type &t, uint32_t a, uint32_t b, uint32_t c) {
+        return emit_result_op(OpFmaOp, {type_idx(t),
+                                        0,  // flags
+                                        RoundNearestEven,
+                                        a,
+                                        b,
+                                        c});
+    }
+
     void visit(const Add *op) override {
+        // Like the LLVM backends, contract a float multiply-add into an fma.
+        // Strict float multiplies are still strict_mul calls here, so they
+        // aren't contracted.
+        if (op->type.is_float()) {
+            const Mul *mul = op->a.as<Mul>();
+            Expr c = op->b;
+            if (!mul) {
+                mul = op->b.as<Mul>();
+                c = op->a;
+            }
+            if (mul) {
+                uint32_t a = codegen(mul->a);
+                uint32_t b = codegen(mul->b);
+                current_id = emit_fma(op->type, a, b, codegen(c));
+                return;
+            }
+        }
         visit_binop(op->a, op->b, op->type, OpAddFOp, OpAddIOp);
     }
 
@@ -1293,6 +1324,42 @@ private:
         return nullptr;
     }
 
+    // A load whose index is a multiramp with zero-stride dimensions reads
+    // each distinct element once and broadcasts it along those dimensions.
+    bool emit_broadcast_load(const Load *op) {
+        MultiRamp mr;
+        if (op->type.is_scalar() || !is_const_one(op->predicate) ||
+            !is_multiramp(op->index, Scope<Expr>::empty_scope(), &mr)) {
+            return false;
+        }
+        const int d = mr.dimensions();
+        std::vector<Expr> strides;
+        std::vector<int> lanes;
+        std::vector<int64_t> full(d), compact(d);
+        for (int i = 0; i < d; i++) {
+            if (!is_power_of_two(mr.lanes[i])) {
+                return false;
+            }
+            full[d - 1 - i] = mr.lanes[i];
+            compact[d - 1 - i] = is_const_zero(mr.strides[i]) ? 1 : mr.lanes[i];
+            if (!is_const_zero(mr.strides[i])) {
+                strides.push_back(mr.strides[i]);
+                lanes.push_back(mr.lanes[i]);
+            }
+        }
+        if (strides.size() == (size_t)d) {
+            return false;
+        }
+        MultiRamp distinct(mr.base, strides, lanes);
+        uint32_t loaded = codegen(op->with(distinct.to_expr(), const_true(distinct.total_lanes()),
+                                           op->alignment));
+        uint32_t elem_idx = module.types.add_scalar(op->type.element_of());
+        loaded = emit_reshape(loaded, module.types.add_tile(compact, elem_idx));
+        loaded = emit_broadcast_op(loaded, module.types.add_tile(full, elem_idx));
+        current_id = emit_reshape(loaded, type_idx(op->type));
+        return true;
+    }
+
     void visit(const Load *op) override {
         if (const uint32_t *id = reg_subtile(op->name, op->index)) {
             current_id = *id;
@@ -1317,6 +1384,10 @@ private:
                 current_id = codegen(prev);
                 return;
             }
+        }
+
+        if (!same.defined() && emit_broadcast_load(op)) {
+            return;
         }
 
         uint32_t buf_id = symbol_table.get(op->name);
@@ -1993,10 +2064,12 @@ private:
                 << "Register allocation " << op->name << " was not split into subtiles\n";
             debug(3) << "Allocating " << op->name << " with alloca: "
                      << total_extent << " elements\n";
+            const int align = std::max(16, op->type.bytes());
+            base_alignment[op->name] = align;
             sa.alloca_id = emit_result_op(OpAllocaOp, {ptr_tile_type_idx(op->type),
                                                        0,  // flags (not global)
                                                        (uint64_t)total_extent,
-                                                       (uint64_t)std::max(16, op->type.bytes())});
+                                                       (uint64_t)align});
         }
     }
 
@@ -2074,7 +2147,7 @@ private:
         uint32_t ptr_idx = ptr_type_idx(elem);
         uint32_t ptr = buf_elem == elem ? buf_id : emit_ptr_cast(buf_id, elem);
         ptr = emit_offset_buf(ptr, codegen(mr.base), elem);
-        ptr = emit_assume_aligned_ptr(ptr, op->param, mr.base, elem);
+        ptr = emit_assume_aligned_ptr(ptr, op->name, mr.base, elem);
         ptr = emit_reshape(ptr, module.types.add_tile(std::vector<int64_t>(d, 1), ptr_idx));
         uint32_t ptrs_tidx = module.types.add_tile(extents, ptr_idx);
         ptr = emit_broadcast_op(ptr, ptrs_tidx);
@@ -2084,7 +2157,7 @@ private:
             for (int i = 0; i + 1 < d; i++) {
                 row_start += Variable::make(Int(32), unique_name('r')) * (int)strides[i];
             }
-            int64_t align = pointer_alignment(op->param, row_start, elem);
+            int64_t align = pointer_alignment(op->name, row_start, elem);
             if (align > elem.bytes()) {
                 ptrs = emit_assume_div_by(ptrs, ptrs_tidx, align, extents[d - 1], d - 1);
             }
@@ -2159,14 +2232,15 @@ private:
     }
 
     // The alignment in bytes of a pointer to `elem_offset` elements past the
-    // start of a buffer, implied by the buffer's device_alignment.
-    int64_t pointer_alignment(const Parameter &p, const Expr &elem_offset,
+    // start of a buffer.
+    int64_t pointer_alignment(const std::string &buf, const Expr &elem_offset,
                               const Halide::Type &elem_type) {
         const int64_t max_align = 128;
         auto pow2_factor = [&](int64_t v) -> int64_t {
             return v == 0 ? max_align : std::min(v & -v, max_align);
         };
-        int64_t base_align = p.defined() ? p.device_alignment() : elem_type.bytes();
+        auto it = base_alignment.find(buf);
+        int64_t base_align = it != base_alignment.end() ? it->second : elem_type.bytes();
         ModulusRemainder mr = modulus_remainder(simplify(elem_offset));
         int64_t offset_align = std::min(pow2_factor(mr.modulus), pow2_factor(mr.remainder)) *
                                elem_type.bytes();
@@ -2192,11 +2266,11 @@ private:
 
 public:
     // Wrap a scalar pointer in `assume div_by<N>` for the alignment implied
-    // by the buffer's device_alignment and the element offset applied to it.
-    uint32_t emit_assume_aligned_ptr(uint32_t ptr_id, const Parameter &p,
+    // by the buffer's base alignment and the element offset applied to it.
+    uint32_t emit_assume_aligned_ptr(uint32_t ptr_id, const std::string &buf,
                                      const Expr &elem_offset,
                                      const Halide::Type &elem_type) {
-        int64_t align = pointer_alignment(p, elem_offset, elem_type);
+        int64_t align = pointer_alignment(buf, elem_offset, elem_type);
         if (align <= elem_type.bytes()) {
             return ptr_id;
         }
@@ -2243,7 +2317,7 @@ private:
             const Expr &offset = op->args[load_arg + 5];
             uint32_t buf = emit_offset_buf(symbol_table.get(ld->name),
                                            codegen(offset), elem_op);
-            buf = emit_assume_aligned_ptr(buf, ld->param, offset, elem_op);
+            buf = emit_assume_aligned_ptr(buf, ld->name, offset, elem_op);
             uint32_t row_tile = codegen(op->args[load_arg + 1]);
             uint32_t col_tile = codegen(op->args[load_arg + 2]);
             return emit_tma_matrix_load(ld->name, buf, row_stride->value, col_stride->value,
@@ -2370,12 +2444,7 @@ private:
             uint32_t a = codegen(op->args[0]);
             uint32_t b = codegen(op->args[1]);
             uint32_t c = codegen(op->args[2]);
-            current_id = emit_result_op(OpFmaOp, {type_idx(t),
-                                                  0,  // flags
-                                                  RoundNearestEven,
-                                                  a,
-                                                  b,
-                                                  c});
+            current_id = emit_fma(t, a, b, c);
         } else if (op->is_strict_float_intrinsic()) {
             unstrictify_float(op).accept(this);
         } else if (op->is_intrinsic(Call::mux)) {
@@ -2642,28 +2711,35 @@ public:
         func.func_type_idx = module.types.add_function(param_type_idxs, {});
 
         // Attach the alignment of each buffer pointer, so tileiras can
-        // vectorize the accesses through it.
-        std::map<std::string, Parameter> buffer_params;
-        auto record_param = [&](const std::string &name, const Parameter &p) {
+        // vectorize the accesses through it. Pipeline parameters may be
+        // device crops, so they're only as aligned as their device_alignment
+        // says, and embedded images only to their element size. Anything
+        // else came from halide_device_malloc, which returns allocations
+        // aligned at least as much as pointer_alignment ever assumes.
+        std::map<std::string, int64_t> param_alignment;
+        auto record = [&](const std::string &name, const Parameter &p, const Buffer<> &image) {
             if (p.defined()) {
-                buffer_params[name] = p;
+                param_alignment[name] = p.device_alignment();
+            } else if (image.defined()) {
+                param_alignment[name] = image.type().bytes();
             }
         };
         visit_with(
             stmt.get(),
             [&](auto *self, const Load *op) {
-                record_param(op->name, op->param);
+                record(op->name, op->param, op->image);
                 self->visit_base(op);
             },
             [&](auto *self, const Store *op) {
-                record_param(op->name, op->param);
+                record(op->name, op->param, Buffer<>());
                 self->visit_base(op);
             });
         for (const auto &arg : args) {
-            auto it = buffer_params.find(arg.name);
-            if (arg.is_buffer && it != buffer_params.end()) {
+            if (arg.is_buffer) {
+                auto it = param_alignment.find(arg.name);
+                emitter.base_alignment[arg.name] = it != param_alignment.end() ? it->second : 128;
                 uint32_t id = emitter.symbol_table.get(arg.name);
-                emitter.symbol_table.push(arg.name, emitter.emit_assume_aligned_ptr(id, it->second, 0, arg.type));
+                emitter.symbol_table.push(arg.name, emitter.emit_assume_aligned_ptr(id, arg.name, 0, arg.type));
             }
         }
 
