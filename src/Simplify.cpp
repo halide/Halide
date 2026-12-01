@@ -901,6 +901,72 @@ bool Simplify::known_max_diff(const BaseExprNode *a, int64_t ca, const BaseExprN
     return false;
 }
 
+ConstantInterval Simplify::known_mod_bounds(const BaseExprNode *a, int64_t modulus) {
+    if (modulus == 0 || modulus == INT64_MIN ||
+        !a->type.is_scalar() || !no_overflow_int(a->type)) {
+        return ConstantInterval::everything();
+    }
+    const int64_t d = modulus < 0 ? -modulus : modulus;
+
+    ExprInfo mod_info;
+    mod_info.bounds = ConstantInterval(0, d - 1);
+    mod_info.alignment = modulus_remainder(Expr(a), let_var_alignment()) % d;
+    mod_info.trim_bounds_using_alignment();
+    if (mod_info.bounds.is_single_point()) {
+        return mod_info.bounds;
+    }
+
+    // Narrow with known constant bounds on a when available without building IR,
+    // peeling affine constant ops (Add/Sub/Mul/Div) via peel_affine_term.
+    const BaseExprNode *base = a;
+    int64_t coeff = 1, offset = 0, denom = 1;
+    ConstantInterval err = ConstantInterval::single_point(0);
+    peel_affine_term(base, coeff, offset, denom, err);
+
+    ConstantInterval base_bounds;
+    if (base->node_type == IRNodeType::Variable) {
+        if (const ExprInfo *b = find_bounds_and_alignment_info(((const Variable *)base)->name)) {
+            base_bounds = b->bounds;
+        }
+    } else if (base->node_type == IRNodeType::Mod) {
+        if (auto inner_m = as_const_int(((const Mod *)base)->b);
+            inner_m && *inner_m != 0 && *inner_m != INT64_MIN) {
+            const int64_t inner_d = *inner_m < 0 ? -*inner_m : *inner_m;
+            base_bounds = ConstantInterval(0, inner_d - 1);
+        }
+    }
+
+    if (base_bounds.is_bounded()) {
+        ConstantInterval a_bounds = solve_scaled_bound(base_bounds * coeff + offset + err, denom);
+        if (a_bounds.is_bounded() &&
+            div_imp(a_bounds.min, d) == div_imp(a_bounds.max, d)) {
+            mod_info.bounds.intersect_if_nonempty(
+                ConstantInterval(mod_imp(a_bounds.min, d), mod_imp(a_bounds.max, d)));
+            mod_info.trim_bounds_using_alignment();
+        }
+    }
+
+    return mod_info.bounds;
+}
+
+bool Simplify::known_min_mod(const BaseExprNode *a, int64_t modulus, int64_t *result) {
+    ConstantInterval bounds = known_mod_bounds(a, modulus);
+    if (bounds.min_defined) {
+        *result = bounds.min;
+        return true;
+    }
+    return false;
+}
+
+bool Simplify::known_max_mod(const BaseExprNode *a, int64_t modulus, int64_t *result) {
+    ConstantInterval bounds = known_mod_bounds(a, modulus);
+    if (bounds.max_defined) {
+        *result = bounds.max;
+        return true;
+    }
+    return false;
+}
+
 bool Simplify::is_known_true(const Expr &e) {
     if (truths.empty() && falsehoods.empty()) {
         return false;
