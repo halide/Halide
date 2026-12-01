@@ -1386,7 +1386,13 @@ struct HoistedStorage : public StmtNode<HoistedStorage> {
  *  mutex_args, by lowering this node into calls to acquire and release
  *  the lock. For enclosing vector loops this lowers to horizontal
  *  reduction operators if possible (i.e. Shuffles and VectorReduce
- *  nodes). */
+ *  nodes).
+ *
+ *  A vector Store in the body is applied one lane at a time, in an
+ *  unspecified order, with the store's value re-evaluated from scratch
+ *  before storing each lane. So a vector store whose lanes alias and whose
+ *  value loads from the stored buffer applies the update of every lane,
+ *  e.g. a vectorized histogram update. */
 struct Atomic : public StmtNode<Atomic> {
     std::string producer_name;
     std::string mutex_name;  // empty string if not using mutex

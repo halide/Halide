@@ -1112,36 +1112,57 @@ protected:
                 }
             }
 
-            if (a.as<Variable>() && !b.as<Variable>()) {
+            auto is_lifted = [](const Expr &e) {
+                return e.as<Variable>() || is_const(e);
+            };
+            if (is_lifted(a) && !is_lifted(b)) {
                 std::swap(a, b);
             }
 
-            // We require b to be a var, because it should have been lifted.
-            const Variable *var_b = b.as<Variable>();
+            // We require b to be a var or a constant, because it should
+            // have been lifted.
             const Load *load_a = a.as<Load>();
 
-            if (!var_b ||
-                !scope.contains(var_b->name) ||
-                !load_a ||
+            if (!load_a ||
+                !is_lifted(b) ||
                 load_a->name != store->name ||
                 !is_const_one(load_a->predicate) ||
                 !is_const_one(store->predicate)) {
                 break;
             }
 
-            b = vector_scope.get(get_widened_var_name(var_b->name));
+            const Variable *var_b = b.as<Variable>();
+            if (var_b && scope.contains(var_b->name)) {
+                b = vector_scope.get(get_widened_var_name(var_b->name));
+            } else {
+                b = mutate(b);
+            }
+            if (b.type().is_scalar()) {
+                int lanes = 1;
+                for (const auto &vv : vectorized_vars) {
+                    lanes *= vv.lanes;
+                }
+                b = Broadcast::make(b, lanes);
+            }
             Expr store_index = mutate(store->index);
             Expr load_index = mutate(load_a->index);
 
             // The load and store indices must be the same multiramp
-            // (or the same scalar, in the total reduction case).
+            // (or the same scalar, in the total reduction case). Failing
+            // that, identical vector indices give a scatter, which the
+            // Atomic node applies one lane at a time.
             MultiRamp store_mr, load_mr;
             Expr test;
+            bool scatter = false;
             if (store_index.type().is_scalar()) {
                 test = simplify(load_index == store_index);
             } else if (is_multiramp(store_index, vector_scope, &store_mr) &&
                        is_multiramp(load_index, vector_scope, &load_mr)) {
                 test = store_mr == load_mr;
+            } else if (graph_equal(store_index, load_index) &&
+                       store_index.type().lanes() == b.type().lanes()) {
+                test = const_true();
+                scatter = true;
             }
 
             if (!test.defined()) {
@@ -1181,6 +1202,8 @@ protected:
                 // The index doesn't depend on the value being
                 // vectorized, so it's a total reduction.
                 b = VectorReduce::make(reduce_op, b, 1);
+            } else if (scatter) {
+                output_lanes = store_index.type().lanes();
             } else {
 
                 // The output lanes is >1, so there must be at least one
@@ -1680,8 +1703,38 @@ bool all_stores_in_scope(const Stmt &stmt, const Scope<> &scope) {
     return checker.result;
 }
 
+/** Check if dropping an enclosing Atomic node preserves the meaning of every
+ * vector store in a Stmt. Inside an Atomic node, a vector store re-evaluates
+ * its value before storing each lane, which only matters if its value reads
+ * the stored buffer and its lanes may alias. */
+bool vector_stores_unaffected_by_atomic(const Stmt &stmt, Scope<Expr> &vector_lets) {
+    bool result = true;
+    Scope<Expr> lets;
+    auto visit_let = [&](auto *self, const auto *op) {
+        op->value.accept(self);
+        ScopedBinding<Expr> bind(lets, op->name, op->value);
+        ScopedBinding<Expr> bind_if(op->value.type().is_vector(), vector_lets, op->name, op->value);
+        op->body.accept(self);
+    };
+    visit_with(
+        stmt,
+        [&](auto *self, const Let *op) { visit_let(self, op); },
+        [&](auto *self, const LetStmt *op) { visit_let(self, op); },
+        [&](auto *self, const Store *op) {
+            MultiRamp mr;
+            if (op->index.type().is_vector() &&
+                (expr_uses_var(op->value, op->name, lets) ||
+                 expr_uses_var(op->predicate, op->name, lets)) &&
+                !(is_multiramp(op->index, vector_lets, &mr) &&
+                  can_prove(mr.alias_free()))) {
+                result = false;
+            }
+        });
+    return result;
+}
+
 /** Drop any atomic nodes protecting buffers that are only accessed
- * from a single thread. */
+ * from a single thread, unless they change the meaning of a vector store. */
 class RemoveUnnecessaryAtomics : public IRMutator {
 protected:
     using IRMutator::visit;
@@ -1689,14 +1742,21 @@ protected:
     // Allocations made from within this same thread
     bool in_thread = false;
     Scope<> local_allocs;
+    Scope<Expr> vector_lets;
 
     Stmt visit(const Allocate *op) override {
         ScopedBinding<> bind(local_allocs, op->name);
         return IRMutator::visit(op);
     }
 
+    Stmt visit(const LetStmt *op) override {
+        ScopedBinding<Expr> bind_if(op->value.type().is_vector(), vector_lets, op->name, op->value);
+        return IRMutator::visit(op);
+    }
+
     Stmt visit(const Atomic *op) override {
-        if (!in_thread || all_stores_in_scope(op->body, local_allocs)) {
+        if ((!in_thread || all_stores_in_scope(op->body, local_allocs)) &&
+            vector_stores_unaffected_by_atomic(op->body, vector_lets)) {
             return mutate(op->body);
         } else {
             return op;

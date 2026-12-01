@@ -2492,7 +2492,12 @@ private:
     // Match `buf[idx] = buf[idx] OP rhs` for an OP with an atomic RMW mode,
     // where rhs doesn't reference buf.
     static bool match_atomic_rmw(const Store *store, AtomicRMWMode &mode, Expr &rhs) {
-        const Expr &v = store->value;
+        Expr v = store->value;
+        if (const Call *op = v.as<Call>(); op && op->is_intrinsic()) {
+            if (Expr lowered = lower_intrinsic(op); lowered.defined()) {
+                v = lowered;
+            }
+        }
         const Halide::Type &t = v.type();
         Expr a, b;
         if (const Add *op = v.as<Add>()) {
