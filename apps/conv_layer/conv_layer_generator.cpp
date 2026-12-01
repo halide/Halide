@@ -68,25 +68,42 @@ public:
             relu.dim(3).set_estimate(0, N);
 
         } else if (get_target().has_feature(Target::CUDATileIR)) {
-            // Each of the nine filter taps is a matrix multiply over input
-            // channels, which the tile IR backend lowers to tile-level MMAs
-            // accumulating in registers.
-            Var yi, yo;
+            // Each block computes a 4x4 tile of pixels for all output
+            // channels. The reduction over input channels is split by
+            // rfactor into four partial sums, so the inner loop loads four
+            // consecutive input channels at a time as one aligned vector
+            // and reuses them across the unrolled filter taps.
+            Var xi, xo, yi, yo, t, u, xy;
             RVar rxo, rxi;
+            input.set_device_alignment(128);
+            filter.set_device_alignment(128);
             relu.compute_root()
-                .split(y, yo, yi, 16)
-                .reorder(c, yi, x, yo, n)
-                .gpu_blocks(x, yo, n)
-                .gpu_threads(c, yi)
-                .gpu_min_resident_blocks(DeviceAPI::CUDATileIR, 2);
-            conv.compute_at(relu, x)
-                .gpu_threads(c, y)
+                .tile(x, y, xo, yo, xi, yi, 4, 4)
+                .reorder(c, xi, yi, xo, yo, n)
+                .fuse(yo, n, t)
+                .gpu_blocks(xo, t)
+                .gpu_threads(c, xi, yi)
+                .gpu_min_resident_blocks(DeviceAPI::CUDATileIR, 3);
+            conv.update().split(r.x, rxo, rxi, 4);
+            Func intm = conv.update().rfactor(rxi, u);
+            conv.compute_at(relu, xo)
+                .gpu_threads(c, x, y)
                 .update()
-                .atomic()
-                .split(r.x, rxo, rxi, 32)
-                .reorder(rxi, c, y, x, rxo, r.y, r.z)
-                .gpu_threads(c, y)
-                .vectorize(rxi);
+                .reorder(c, x, y, rxi)
+                .gpu_threads(c, x, y)
+                .unroll(rxi);
+            intm.compute_at(relu, xo)
+                .reorder_storage(u, c, x, y, n)
+                .reorder(u, c, x, y)
+                .fuse(x, y, xy)
+                .gpu_threads(u, c, xy)
+                .update()
+                .reorder(u, c, x, y, r.y, r.z, rxo)
+                .fuse(x, y, xy)
+                .gpu_threads(u, c, xy)
+                .unroll(r.y)
+                .unroll(r.z)
+                .unroll(rxo, 4);
         } else if (get_target().has_feature(Target::CUDA)) {
             // GPU schedule, tuned for a GTX 980. Seems to be good on
             // an RTX 2060 too (About 90% peak flops on both cards).
