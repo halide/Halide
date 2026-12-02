@@ -934,6 +934,42 @@ int main(int argc, char **argv) {
         }
     }
 
+    {
+        // f1 slides over f4's x loop with bounds that depend on f2's
+        // bounds, then f2 slides over the enclosing yi loop, which rewrites
+        // f2's bounds.
+        Buffer<int> outs[2];
+        for (int sched = 0; sched < 2; sched++) {
+            Var yo, yi;
+            Func f0, f1, f2, f3, f4;
+            f0(x, y) = clamp(x, 0, 14) * 17 + clamp(y, 0, 14) * 5;
+            f1(x, y) = f0(x, x + y + 2) + f0(x - 2, x + y);
+            f2(x, y) = f1(select(x < 3, x, x * 2 - 3) + y + 2, y - 1);
+            f3(x, y) = f2(x + 1, 7);
+            f4(x, y) = f1(29 - y - x, 12 - y) + f3(12 - y, 16 - x) + f3(13 - y, 14 - x);
+            f0.compute_root();
+            f1.compute_root();
+            f2.compute_root();
+            f3.compute_root();
+            if (sched) {
+                f4.split(y, yo, yi, 4, TailStrategy::GuardWithIf);
+                f1.store_at(f4, yi).compute_at(f4, x);
+                f2.store_at(f4, yo).compute_at(f3, y);
+                f3.compute_at(f4, x);
+            }
+            outs[sched] = f4.realize({15, 15});
+        }
+        for (int j = 0; j < 15; j++) {
+            for (int i = 0; i < 15; i++) {
+                if (outs[0](i, j) != outs[1](i, j)) {
+                    printf("Nested slides: out(%d, %d) = %d instead of %d\n",
+                           i, j, outs[1](i, j), outs[0](i, j));
+                    return 1;
+                }
+            }
+        }
+    }
+
     printf("Success!\n");
     return 0;
 }

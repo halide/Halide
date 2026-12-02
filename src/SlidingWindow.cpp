@@ -281,22 +281,20 @@ class SlidingWindowOnFunctionAndLoop : public IRMutator {
         for (int i = 0; i < func.dimensions(); i++) {
             // Look up the region required of this function's last stage
             string var = prefix + func_args[i];
-            const auto *min_val = scope.find(var + ".min");
-            const auto *max_val = scope.find(var + ".max");
-            internal_assert(min_val && max_val);
-            Expr min_req = *min_val;
-            Expr max_req = *max_val;
             // Nothing consumes the func before the loop min.
             vector<Expr> consumed = {simplify(loop_min <= Variable::make(Int(32), loop_var))};
-            auto required = [&](const string &n) {
-                const Expr *first = first_iteration_scope.find(n);
-                Expr e = first ? *first : *scope.find(n);
-                return simplify(expand_expr(e, scope), bounds_scope, Scope<ModulusRemainder>(), consumed);
+            auto required = [&](const string &n, const Scope<Expr> &s) {
+                const Expr *e = s.find(n);
+                if (!e) {
+                    e = scope.find(n);
+                }
+                Expr v = e ? *e : Variable::make(Int(32), n);
+                return simplify(expand_expr(v, scope), bounds_scope, Scope<ModulusRemainder>(), consumed);
             };
-            min_req = simplify(expand_expr(min_req, scope), bounds_scope, Scope<ModulusRemainder>(), consumed);
-            max_req = simplify(expand_expr(max_req, scope), bounds_scope, Scope<ModulusRemainder>(), consumed);
-            Expr first_min_req = required(var + ".min");
-            Expr first_max_req = required(var + ".max");
+            Expr min_req = required(var + ".min", scope);
+            Expr max_req = required(var + ".max", scope);
+            Expr first_min_req = required(var + ".min", first_iteration_scope);
+            Expr first_max_req = required(var + ".max", first_iteration_scope);
 
             debug(3) << func_args[i] << ":" << min_req << ", " << max_req << "\n";
             if (expr_uses_var(min_req, loop_var) ||
@@ -456,8 +454,14 @@ class SlidingWindowOnFunctionAndLoop : public IRMutator {
             return can_prove(can_slide_up ? at_start >= at_loop_min : at_start <= at_loop_min,
                              bounds_scope);
         };
+        // The loop gets rewound to the warm-up start, outside everything bound
+        // inside it.
+        Scope<> bound_inside;
+        for (const string &n : binding_stack) {
+            bound_inside.push(n);
+        }
         if (solved &&
-            !expr_uses_vars(solve_result.max, enclosing_loops) &&
+            !expr_uses_vars(solve_result.max, bound_inside) &&
             (!unrolled || is_const(simplify(loop_min - solve_result.max))) &&
             starts_in_bounds()) {
             result.warmup_start = warmup_start;
@@ -669,7 +673,11 @@ class SlidingWindowOnFunctionAndLoop : public IRMutator {
 
         ScopedBinding<Interval> bind_bounds(bounds_scope, op->name,
                                             bounds_of_expr_in_scope(op->value, bounds_scope));
-        ScopedBinding<Expr> bind(scope, op->name, simplify(expand_expr(op->value, scope), bounds_scope));
+        // Lets that don't vary with the loops stay symbolic, because sliding a
+        // consumer over an enclosing loop later may rewrite them.
+        Expr expanded = simplify(expand_expr(op->value, scope), bounds_scope);
+        bool varies = expr_uses_var(expanded, loop_var) || expr_uses_vars(expanded, enclosing_loops);
+        ScopedBinding<Expr> bind(varies, scope, op->name, expanded);
         auto first_value = first_iteration_values.find(op->name);
         bool differs_on_first = (first_value != first_iteration_values.end() ||
                                  expr_uses_vars(op->value, first_iteration_scope));
