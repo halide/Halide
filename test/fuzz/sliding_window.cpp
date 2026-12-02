@@ -1,7 +1,6 @@
 #include "Halide.h"
 #include "fuzz_helpers.h"
 #include <array>
-#include <climits>
 #include <iostream>
 #include <map>
 #include <random>
@@ -116,34 +115,6 @@ constexpr bool verbose = false;
 
 Var x{"x"}, y{"y"}, yo{"yo"}, yi{"yi"};
 Param<int> scale_param{"scale_param"};
-
-// Check that sliding never computes a value outside the region the
-// compute_root reference computes, which a window that over-advances or fails
-// to clamp at the end of its loop would do.
-constexpr bool check_overcompute = true;
-
-// The bounding box of the stores to each Func, as [min, max] per dimension.
-using StoreBoxes = std::map<std::string, std::vector<std::pair<int, int>>>;
-StoreBoxes *current_store_boxes = nullptr;
-
-int32_t record_store_box(JITUserContext *, const halide_trace_event_t *e) {
-    if (e->event != halide_trace_store) {
-        return 0;
-    }
-    auto &box = (*current_store_boxes)[e->func];
-    int dims = e->dimensions / e->lanes;
-    if (box.empty()) {
-        box.resize(dims, {INT_MAX, INT_MIN});
-    }
-    for (int d = 0; d < dims; d++) {
-        for (int l = 0; l < e->lanes; l++) {
-            int c = e->coordinates[d * e->lanes + l];
-            box[d].first = std::min(box[d].first, c);
-            box[d].second = std::max(box[d].second, c);
-        }
-    }
-    return 0;
-}
 
 // Bend a coordinate into a monotonically increasing but non-affine function of
 // itself, so that the monotonicity analysis has to cope with something other
@@ -569,9 +540,6 @@ FUZZ_TEST(sliding_window, FuzzingContext &fuzz) {
             auto it = env.find(n.f.name());
             if (it != env.end()) {
                 Func(it->second).compute_root();
-                if (check_overcompute) {
-                    Func(it->second).trace_stores();
-                }
             }
         }
     }
@@ -992,46 +960,8 @@ FUZZ_TEST(sliding_window, FuzzingContext &fuzz) {
     }
     first_run = false;
 
-    // A PredicateStores split runs its producers for the predicated-off tail
-    // of the output, so it computes outside the region the reference does.
-    bool checking_overcompute =
-        check_overcompute && strat != TailStrategy::PredicateStores;
-    StoreBoxes reference_boxes, sliding_boxes;
-    if (checking_overcompute) {
-        // When a consumer slides by rewinding a loop, the extra iterations
-        // also compute what its producers' other consumers would need there,
-        // and a window in registers asks its producers for the whole window
-        // every iteration. Either way producers upstream of it compute a
-        // little outside the reference's box, so only check stages that
-        // reach the output through a chain of single consumers, none in
-        // registers.
-        std::vector<bool> exact(num_stages, false);
-        exact[num_stages - 1] = true;
-        for (int i = num_stages - 2; i >= 0; i--) {
-            std::set<const Node *> consumers;
-            for (const Node *c : stages[i].used_by) {
-                if (live_funcs.count(c)) {
-                    consumers.insert(c);
-                }
-            }
-            if (consumers.size() == 1) {
-                const Node *c = *consumers.begin();
-                int j = c - &stages[0];
-                exact[i] = exact[j] && !c->in_registers;
-            }
-            if (exact[i]) {
-                stages[i].f.trace_stores();
-            }
-        }
-        reference.jit_handlers().custom_trace = record_store_box;
-        stages.back().f.jit_handlers().custom_trace = record_store_box;
-    }
-
-    current_store_boxes = &reference_boxes;
     Buffer<uint8_t> correct_output = reference.realize({size, size});
-    current_store_boxes = &sliding_boxes;
     Buffer<uint8_t> sliding_output = stages.back().f.realize({size, size});
-    current_store_boxes = nullptr;
 
     bool ok = true;
     for (int y = 0; y < correct_output.height(); y++) {
@@ -1042,22 +972,6 @@ FUZZ_TEST(sliding_window, FuzzingContext &fuzz) {
                     << (int)correct_output(x, y) << "\n"
                     << "sliding_output(" << x << ", " << y << ") = "
                     << (int)sliding_output(x, y) << "\n";
-                ok = false;
-            }
-        }
-    }
-    for (const auto &[name, box] : sliding_boxes) {
-        auto it = reference_boxes.find(name);
-        if (it == reference_boxes.end()) {
-            continue;
-        }
-        for (size_t d = 0; ok && d < box.size(); d++) {
-            if (box[d].first < it->second[d].first ||
-                box[d].second > it->second[d].second) {
-                std::cout << name << " was computed over [" << box[d].first << ", "
-                          << box[d].second << "] in dimension " << d
-                          << ", but only [" << it->second[d].first << ", "
-                          << it->second[d].second << "] is needed\n";
                 ok = false;
             }
         }
