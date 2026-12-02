@@ -276,6 +276,63 @@ int vectorize_inner_of_scalarization() {
     return 0;
 }
 
+int vectorize_2d_guard_with_if_on_outer_loop() {
+    // Guarding the outer vectorized loop puts a vector condition around the
+    // inner vectorized loop. That should become a predicate on the 2D vector
+    // store, not serialize the outer loop.
+    const int width = 32;
+    const int height = 24;
+
+    Func f("f"), g("guarded_producer");
+    Var x("x"), y("y"), xi("xi"), yi("yi");
+
+    g(x, y) = 3 * x + y;
+    f(x, y) = g(x, y) + g(x + 1, y);
+
+    f.compute_root()
+        .tile(x, y, xi, yi, 8, 4, TailStrategy::RoundUp);
+    g.compute_at(f, x)
+        .vectorize(x, 16, TailStrategy::GuardWithIf)
+        .vectorize(y, 8, TailStrategy::GuardWithIf);
+
+    class CheckForScalarizedLoop : public Internal::IRMutator {
+        using IRMutator::visit;
+
+        Internal::Stmt visit(const Internal::For *op) override {
+            if (Internal::starts_with(op->name, "guarded_producer")) {
+                *found = true;
+            }
+            return IRMutator::visit(op);
+        }
+
+    public:
+        explicit CheckForScalarizedLoop(bool *f)
+            : found(f) {
+        }
+
+        bool *found;
+    };
+
+    bool scalarized_loop_found = false;
+    f.add_custom_lowering_pass(new CheckForScalarizedLoop(&scalarized_loop_found));
+
+    Buffer<int> result = f.realize({width, height});
+
+    if (scalarized_loop_found) {
+        printf("Found scalarized loop for guarded_producer\n");
+        return 1;
+    }
+
+    auto cmp_func = [](int x, int y) {
+        return 6 * x + 2 * y + 3;
+    };
+    if (check_image(result, cmp_func)) {
+        return 1;
+    }
+
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (vectorize_2d_round_up()) {
         printf("vectorize_2d_round_up failed\n");
@@ -319,6 +376,11 @@ int main(int argc, char **argv) {
 
     if (vectorize_inner_of_scalarization()) {
         printf("vectorize_inner_of_scalarization failed\n");
+        return 1;
+    }
+
+    if (vectorize_2d_guard_with_if_on_outer_loop()) {
+        printf("vectorize_2d_guard_with_if_on_outer_loop failed\n");
         return 1;
     }
 

@@ -168,8 +168,8 @@ Interval bounds_of_lanes(const Expr &e) {
             return {ia.max < ib.min, ia.min < ib.max};
         }
 
-    } else if (const Broadcast *b = as_scalar_broadcast(e)) {
-        return {b->value, b->value};
+    } else if (const Broadcast *b = e.as<Broadcast>()) {
+        return bounds_of_lanes(b->value);
     } else if (const Let *let = e.as<Let>()) {
         Interval ia = bounds_of_lanes(let->value);
         Interval ib = bounds_of_lanes(let->body);
@@ -764,6 +764,16 @@ protected:
     Stmt visit(const IfThenElse *op) override {
         Expr cond = mutate(op->condition);
         int lanes = cond.type().lanes();
+
+        // A vector condition around a nested vectorized loop must be
+        // widened to the lanes of that loop's body, so sink it inside.
+        if (const For *loop = op->then_case.as<For>();
+            lanes > 1 && loop && !op->else_case.defined() &&
+            loop->for_type == ForType::Vectorized) {
+            return mutate(For::make(loop->name, loop->min, loop->max, loop->for_type,
+                                    loop->partition_policy, loop->device_api,
+                                    IfThenElse::make(op->condition, loop->body)));
+        }
 
         debug(3) << "Vectorizing \n"
                  << "Old: " << op->condition << "\n"
