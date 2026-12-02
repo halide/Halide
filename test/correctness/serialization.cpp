@@ -5,6 +5,8 @@ using namespace Halide;
 
 #ifdef TEST_WITH_SERIALIZATION
 
+#include "expect_user_error.h"
+
 #include <map>
 #include <vector>
 
@@ -116,6 +118,34 @@ int main() {
                     return 1;
                 }
             }
+        }
+    }
+
+    // Explicit constraints that match the defaults must survive serialization.
+    // Which constraint is invalid depends on whether f is an output.
+    if (exceptions_enabled()) {
+        Func f("f"), g("g");
+        f(x, y) = x + y;
+        g(x, y) = f(x, y);
+        f.reorder_storage(x, y);
+        f.output_buffer().dim(0).set_stride(1);
+
+        auto round_trip = [](const Func &output) {
+            std::vector<uint8_t> data;
+            serialize_pipeline(Pipeline(output), data);
+            return deserialize_pipeline(data, {});
+        };
+        Pipeline output_f = round_trip(f);
+        if (!expect_user_error("serialized_storage_order", "reorder_storage", [&] {
+                output_f.compile_to_module({}, "output_f");
+            })) {
+            return 1;
+        }
+        Pipeline output_g = round_trip(g);
+        if (!expect_user_error("serialized_unit_stride", "stride of dimension 0", [&] {
+                output_g.compile_to_module({}, "output_g");
+            })) {
+            return 1;
         }
     }
 
