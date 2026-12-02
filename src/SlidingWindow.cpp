@@ -578,11 +578,14 @@ class SlidingWindowOnFunctionAndLoop : public IRMutator {
     Stmt visit(const LetStmt *op) override {
         ScopedBinding<Interval> bind_bounds(bounds_scope, op->name,
                                             bounds_of_expr_in_scope(op->value, bounds_scope));
-        // Lets that don't vary with the loops stay symbolic, because sliding a
-        // consumer over an enclosing loop later may rewrite them.
+        // Other Funcs' lets that don't vary with the loops stay symbolic,
+        // because sliding a consumer over an enclosing loop later may rewrite
+        // them.
         Expr expanded = simplify(expand_expr(op->value, scope), bounds_scope);
-        bool varies = expr_uses_var(expanded, loop_var) || expr_uses_vars(expanded, enclosing_loops);
-        ScopedBinding<Expr> bind(varies, scope, op->name, expanded);
+        bool expand = (starts_with(op->name, func.name() + ".") ||
+                       expr_uses_var(expanded, loop_var) ||
+                       expr_uses_vars(expanded, enclosing_loops));
+        ScopedBinding<Expr> bind(expand, scope, op->name, expanded);
         auto first_value = first_iteration_values.find(op->name);
         bool differs_on_first = (first_value != first_iteration_values.end() ||
                                  expr_uses_vars(op->value, first_iteration_scope));
