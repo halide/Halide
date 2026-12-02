@@ -229,7 +229,8 @@ int vectorize_inner_of_scalarization() {
         .vectorize(x)
         .vectorize(y);
 
-    // We are looking for a specific loop, which shouldn't have been scalarized.
+    // The guard on y is around the serial loop over xo, which is around the
+    // vectorized loop over x. Neither x nor y should be scalarized.
     class CheckForScalarizedLoop : public Internal::IRMutator {
         using IRMutator::visit;
 
@@ -267,9 +268,22 @@ int vectorize_inner_of_scalarization() {
         return 1;
     }
 
-    if (!is_y_loop_found) {
-        std::cerr << "Expected to find scalarized loop for " << y << "\n";
+    if (is_y_loop_found) {
+        std::cerr << "Found scalarized loop for " << y << "\n";
 
+        return 1;
+    }
+
+    Buffer<uint8_t> input(32, 29);
+    input.for_each_element([&](int x, int y) {
+        input(x, y) = (uint8_t)(x * 3 + y * 5);
+    });
+    in.set(input);
+    Buffer<uint8_t> result = out.realize({32, 29});
+    auto cmp_func = [](int x, int y) {
+        return (uint8_t)(x * 3 + y * 5);
+    };
+    if (check_image(result, cmp_func)) {
         return 1;
     }
 
