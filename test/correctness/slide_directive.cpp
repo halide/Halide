@@ -413,10 +413,11 @@ int main(int argc, char **argv) {
         }
     }
 
-    {
+    if (get_jit_target_from_environment().arch != Target::WebAssembly) {
         // An async producer runs ahead of its consumer, coupled by a
         // semaphore on the folded storage, so the fold has to know how far
-        // it may run ahead as the dimension advances.
+        // it may run ahead as the dimension advances. WebAssembly doesn't
+        // support async().
         Func f("f"), g("g");
         Var x("x"), xo("xo"), xi("xi");
         f(x) = x * x;
