@@ -318,6 +318,12 @@ struct work_queue_t {
     // to prevent deadlock due to oversubscription of threads.
     int threads_reserved;
 
+    // The total min_threads of all top-level job groups that have been
+    // enqueued and not yet completed. The pool keeps at least this many
+    // threads, so that each group can get its min_threads even when some of
+    // its jobs start after jobs of other groups have reserved threads.
+    int threads_promised;
+
     // For each thread, how many of the jobs it owns have stalled, indexed by
     // stalled_jobs_slot(). Only maintained for jobs that stall, because
     // finding the index can cost a syscall, and a stalled job has nothing
@@ -866,7 +872,9 @@ WEAK void worker_thread(void *arg) {
     halide_mutex_unlock(&work_queue.mutex);
 }
 
-WEAK void enqueue_work_already_locked(int num_jobs, work *jobs, work *task_parent) {
+// Returns the number of threads promised to the jobs, which the caller must
+// subtract from work_queue.threads_promised once they complete.
+WEAK int enqueue_work_already_locked(int num_jobs, work *jobs, work *task_parent) {
     if (!work_queue.initialized) {
         work_queue.assert_zeroed();
 
@@ -914,10 +922,12 @@ WEAK void enqueue_work_already_locked(int num_jobs, work *jobs, work *task_paren
         if (may_block) {
             min_threads += 1;
         }
+        work_queue.threads_promised += min_threads;
 
         while (work_queue.threads_created < MAX_THREADS &&
                ((work_queue.threads_created < work_queue.desired_threads_working - 1) ||
-                (work_queue.threads_created + 1) - work_queue.threads_reserved < min_threads)) {
+                (work_queue.threads_created + 1) - work_queue.threads_reserved < min_threads ||
+                work_queue.threads_created + 1 < work_queue.threads_promised)) {
             int n = work_queue.threads_created + 1;
             work_queue.workers[n - 1].thread = halide_spawn_thread(worker_thread, (void *)(uintptr_t)n);
             Synchronization::atomic_store_relaxed(&work_queue.threads_created, &n);
@@ -950,6 +960,8 @@ WEAK void enqueue_work_already_locked(int num_jobs, work *jobs, work *task_paren
     if (work_queue.workers_blocked) {
         work_queue.wake_blocked.broadcast();
     }
+
+    return task_parent ? 0 : min_threads;
 }
 
 WEAK halide_do_task_t custom_do_task = halide_default_do_task;
@@ -999,8 +1011,9 @@ WEAK int halide_default_do_par_for(void *user_context, halide_task_t f,
     job.task_fn = f;
     job.init(user_context, nullptr);
     halide_mutex_lock(&work_queue.mutex);
-    enqueue_work_already_locked(1, &job, nullptr);
+    int promised = enqueue_work_already_locked(1, &job, nullptr);
     worker_thread_already_locked(&job, 0);
+    work_queue.threads_promised -= promised;
     halide_mutex_unlock(&work_queue.mutex);
     return job.exit_status;
 }
@@ -1026,7 +1039,7 @@ WEAK int halide_default_do_parallel_tasks(void *user_context, int num_tasks,
     }
 
     halide_mutex_lock(&work_queue.mutex);
-    enqueue_work_already_locked(num_jobs, jobs, (work *)task_parent);
+    int promised = enqueue_work_already_locked(num_jobs, jobs, (work *)task_parent);
     int exit_status = halide_error_code_success;
     for (int i = 0; i < num_jobs; i++) {
         // It doesn't matter what order we join the tasks in, because
@@ -1036,6 +1049,7 @@ WEAK int halide_default_do_parallel_tasks(void *user_context, int num_tasks,
             exit_status = jobs[i].exit_status;
         }
     }
+    work_queue.threads_promised -= promised;
     halide_mutex_unlock(&work_queue.mutex);
     return exit_status;
 }

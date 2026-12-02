@@ -935,7 +935,7 @@ protected:
 // Sleep until woken by wake_address, unless *addr no longer holds expected.
 // May return spuriously. A store to *addr followed by wake_address(addr)
 // can't be missed.
-ALWAYS_INLINE void wait_on_address(uintptr_t *addr, uintptr_t expected) {
+WEAK void wait_on_address(uintptr_t *addr, uintptr_t expected) {
     address_parking_control control(addr, expected);
     control.park((uintptr_t)addr);
 }
