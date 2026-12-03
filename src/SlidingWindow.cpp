@@ -1126,13 +1126,16 @@ class SlidingWindow : public IRMutator {
     }
 
     Stmt visit(const IfThenElse *op) override {
-        // Don't let specializations corrupt the tracking of which
-        // dimensions have been slid.
+        // Each branch starts from the dimensions slid before the if, and a
+        // dimension slid in either branch has been slid after it.
         map<string, set<int>> old_slid_dimensions = slid_dimensions;
         Stmt then_case = mutate(op->then_case);
-        slid_dimensions = old_slid_dimensions;
+        map<string, set<int>> slid_in_then = std::move(slid_dimensions);
+        slid_dimensions = std::move(old_slid_dimensions);
         Stmt else_case = mutate(op->else_case);
-        slid_dimensions = old_slid_dimensions;
+        for (const auto &[f, dims] : slid_in_then) {
+            slid_dimensions[f].insert(dims.begin(), dims.end());
+        }
         if (then_case.same_as(op->then_case) && else_case.same_as(op->else_case)) {
             return op;
         } else {

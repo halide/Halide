@@ -1004,6 +1004,40 @@ int main(int argc, char **argv) {
         }
     }
 
+    {
+        // g slides its y dimension over out's x loop, inside the if guarding
+        // the tail of the split, so it can't slide that dimension again over
+        // yo. f's window only covers what each x iteration of g computes.
+        Var yo, yi;
+        Func f, g, h, out;
+        f(x, y) = x + 2 * y;
+        g(x, y) = f(7 - y / 2, x);
+        h(x, y) = g(7, 16 - y) + g(7, 12 - y);
+        out(x, y) = g(7, (14 - y) / 2) + h(x, y / 2 + 2) + h(x, y / 2 - 1);
+        out.split(y, yo, yi, 4, TailStrategy::GuardWithIf);
+        f.store_at(out, yi).compute_at(g, Var::outermost());
+        g.store_root().compute_at(out, x);
+        h.store_root().compute_at(out, x);
+        Buffer<int> buf = out.realize({8, 15});
+        auto g_ref = [](int i, int j) {
+            int half = (j - (((j % 2) + 2) % 2)) / 2;
+            return 7 - half + 2 * i;
+        };
+        auto h_ref = [&](int i, int j) {
+            return g_ref(7, 16 - j) + g_ref(7, 12 - j);
+        };
+        for (int j = 0; j < 15; j++) {
+            for (int i = 0; i < 8; i++) {
+                int correct = g_ref(7, (14 - j) / 2) + h_ref(i, j / 2 + 2) + h_ref(i, j / 2 - 1);
+                if (buf(i, j) != correct) {
+                    printf("Slid inside an if: out(%d, %d) = %d instead of %d\n",
+                           i, j, buf(i, j), correct);
+                    return 1;
+                }
+            }
+        }
+    }
+
     printf("Success!\n");
     return 0;
 }
