@@ -1388,11 +1388,12 @@ struct HoistedStorage : public StmtNode<HoistedStorage> {
  *  reduction operators if possible (i.e. Shuffles and VectorReduce
  *  nodes).
  *
- *  A vector Store in the body is applied one lane at a time, in an
- *  unspecified order, with the store's value re-evaluated from scratch
- *  before storing each lane. So a vector store whose lanes alias and whose
- *  value loads from the stored buffer applies the update of every lane,
- *  e.g. a vectorized histogram update. */
+ *  If the stores in the body are vectors, they must all have the same
+ *  number of lanes, and the body behaves as if it were run once per lane,
+ *  in an unspecified order, with every store predicated to that lane
+ *  only. So a vector store whose lanes alias and whose value loads from
+ *  the stored buffer applies the update of every lane, e.g. a vectorized
+ *  histogram update. */
 struct Atomic : public StmtNode<Atomic> {
     std::string producer_name;
     std::string mutex_name;  // empty string if not using mutex

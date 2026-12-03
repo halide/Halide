@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <numeric>
+#include <set>
 #include <utility>
 
 #include "CSE.h"
@@ -1354,11 +1355,12 @@ protected:
 
             Expr lhs = cast(b.type().with_lanes(output_lanes), new_load);
 
-            Stmt s;
             if (unrolled_loops.empty()) {
                 b = binop(lhs, b);
                 b = cast(new_load.type(), b);
-                s = store->with(b, store_index, const_true(b.type().lanes()), store->alignment);
+                // We may still need the atomic node, if there was more
+                // parallelism than just the vectorization.
+                return op->with(store->with(b, store_index, const_true(b.type().lanes()), store->alignment));
             } else {
                 // Wrap any containing loops we still need (unrolled). We
                 // enumerate the cartesian product of loop iteration values
@@ -1399,17 +1401,12 @@ protected:
                         this_store = substitute(unrolled_loops[j].name, v[j], this_store);
                     }
                     this_store = substitute(b_var_name, b_slice, this_store);
-                    block.push_back(this_store);
+                    // Slices may alias each other, but each is its own
+                    // set of atomic updates.
+                    block.push_back(op->with(this_store));
                 });
-                s = Block::make(block);
-                s = LetStmt::make(full_b_var_name, b, s);
+                return LetStmt::make(full_b_var_name, b, Block::make(block));
             }
-
-            // We may still need the atomic node, if there was more
-            // parallelism than just the vectorization.
-            s = op->with(s);
-
-            return s;
         } while (false);
 
         // In the general case, if a whole stmt has to be done
@@ -1703,32 +1700,64 @@ bool all_stores_in_scope(const Stmt &stmt, const Scope<> &scope) {
     return checker.result;
 }
 
-/** Check if dropping an enclosing Atomic node preserves the meaning of every
- * vector store in a Stmt. Inside an Atomic node, a vector store re-evaluates
- * its value before storing each lane, which only matters if its value reads
- * the stored buffer and its lanes may alias. */
-bool vector_stores_unaffected_by_atomic(const Stmt &stmt, Scope<Expr> &vector_lets) {
+/** Check if dropping an enclosing Atomic node preserves the meaning of its
+ * body. With vector stores, the body acts as if it were run once per lane,
+ * which only matters if it reads a buffer that it stores to. The exception is
+ * a single store with non-aliasing lanes that reads the stored buffer only at
+ * the same index, lane by lane. */
+bool vector_stores_unaffected_by_atomic(const Stmt &body, Scope<Expr> &vector_lets) {
+    std::set<std::string> stored;
+    int num_stores = 0;
+    bool is_vector = false;
+    visit_with(body, [&](auto *self, const Store *op) {
+        stored.insert(op->name);
+        num_stores++;
+        is_vector = op->value.type().is_vector();
+    });
+    if (!is_vector) {
+        return true;
+    }
+
     bool result = true;
-    Scope<Expr> lets;
+    const Store *lanewise_store = nullptr;
+    bool in_cross_lane_op = false;
     auto visit_let = [&](auto *self, const auto *op) {
         op->value.accept(self);
-        ScopedBinding<Expr> bind(lets, op->name, op->value);
         ScopedBinding<Expr> bind_if(op->value.type().is_vector(), vector_lets, op->name, op->value);
         op->body.accept(self);
     };
+    auto visit_cross_lane = [&](auto *self, const auto *op) {
+        ScopedValue<bool> old(in_cross_lane_op, true);
+        self->visit_base(op);
+    };
     visit_with(
-        stmt,
+        body,
         [&](auto *self, const Let *op) { visit_let(self, op); },
         [&](auto *self, const LetStmt *op) { visit_let(self, op); },
+        [&](auto *self, const Shuffle *op) { visit_cross_lane(self, op); },
+        [&](auto *self, const VectorReduce *op) { visit_cross_lane(self, op); },
         [&](auto *self, const Store *op) {
+            op->index.accept(self);
             MultiRamp mr;
-            if (op->index.type().is_vector() &&
-                (expr_uses_var(op->value, op->name, lets) ||
-                 expr_uses_var(op->predicate, op->name, lets)) &&
-                !(is_multiramp(op->index, vector_lets, &mr) &&
-                  can_prove(mr.alias_free()))) {
+            const Store *lanewise = nullptr;
+            if (num_stores == 1 &&
+                is_multiramp(op->index, vector_lets, &mr) &&
+                can_prove(mr.alias_free())) {
+                lanewise = op;
+            }
+            ScopedValue<const Store *> old(lanewise_store, lanewise);
+            op->value.accept(self);
+            op->predicate.accept(self);
+        },
+        [&](auto *self, const Load *op) {
+            if (stored.count(op->name) &&
+                !(lanewise_store &&
+                  !in_cross_lane_op &&
+                  op->name == lanewise_store->name &&
+                  graph_equal(op->index, lanewise_store->index))) {
                 result = false;
             }
+            self->visit_base(op);
         });
     return result;
 }

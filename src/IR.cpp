@@ -1271,6 +1271,13 @@ Stmt Atomic::make(const std::string &producer_name,
     node->producer_name = producer_name;
     node->mutex_name = mutex_name;
     internal_assert(body.defined()) << "Atomic must have a body statement.\n";
+    int lanes = 0;
+    visit_with(body, [&](auto *self, const Store *op) {
+        internal_assert(lanes == 0 || lanes == op->value.type().lanes())
+            << "All stores in an Atomic node must have the same number of lanes:\n"
+            << body << "\n";
+        lanes = op->value.type().lanes();
+    });
     node->body = std::move(body);
     return node;
 }
