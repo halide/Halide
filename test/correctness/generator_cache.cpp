@@ -263,58 +263,44 @@ int main(int argc, char **argv) {
     if (Target("arm-64-ios-no_runtime").supported()) {
         // Deployment target env var is part of the cache key when no OS version
         // is set on the Target, and ignored when one is explicitly set.
-        const fs::path ios_cache = tmp / "ios-cache";
-        const fs::path ios_entries = ios_cache / "entries";
-        fs::create_directories(ios_cache);
-        set_cache_dir(ios_cache.string());
-
         const auto run_ios = [&](const std::string &sub, const std::string &target_str, fs::path &out_obj) -> int {
             const fs::path outdir = tmp / sub;
             fs::create_directories(outdir);
             out_obj = outdir / "cache_add.o";
             return Internal::run_process({self, "--gen", outdir.string(), "1", "--target", target_str});
         };
+        const auto populate_and_tamper = [&](const std::string &cache_name, const std::string &sub,
+                                             const std::string &target_str) -> bool {
+            const fs::path dir = tmp / cache_name;
+            fs::create_directories(dir);
+            set_cache_dir(dir.string());
+            fs::path obj;
+            if (run_ios(sub, target_str, obj) != 0 || !fs::exists(obj)) {
+                return false;
+            }
+            const fs::path b = find_blob(dir / "entries", OutputFileType::object);
+            if (b.empty()) {
+                return false;
+            }
+            std::ofstream f(b, std::ios::binary | std::ios::trunc);
+            f.write((const char *)sentinel.data(), sentinel.size());
+            return true;
+        };
 
         set_env("IPHONEOS_DEPLOYMENT_TARGET", "14.0");
-        fs::path ios_a;
-        check(run_ios("ios-a", "arm-64-ios-no_runtime", ios_a) == 0);
-        check(fs::exists(ios_a));
-        const fs::path ios_blob = find_blob(ios_entries, OutputFileType::object);
-        check(!ios_blob.empty());
-        {
-            std::ofstream f(ios_blob, std::ios::binary | std::ios::trunc);
-            f.write((const char *)sentinel.data(), sentinel.size());
-        }
-        // Same env var -> cache hit.
-        fs::path ios_b;
-        check(run_ios("ios-b", "arm-64-ios-no_runtime", ios_b) == 0);
-        check(read_all(ios_b) == sentinel);
-        // Different env var -> cache miss.
+        check(populate_and_tamper("ios-cache", "ios-a", "arm-64-ios-no_runtime"));
+        fs::path ios_out;
+        check(run_ios("ios-b", "arm-64-ios-no_runtime", ios_out) == 0);
+        check(read_all(ios_out) == sentinel);  // Same env var -> hit.
         set_env("IPHONEOS_DEPLOYMENT_TARGET", "16.0");
-        fs::path ios_c;
-        check(run_ios("ios-c", "arm-64-ios-no_runtime", ios_c) == 0);
-        check(read_all(ios_c) != sentinel);
+        check(run_ios("ios-c", "arm-64-ios-no_runtime", ios_out) == 0);
+        check(read_all(ios_out) != sentinel);  // Different env var -> miss.
 
-        // Explicit OS version on the Target overrides the env var, so changing
-        // IPHONEOS_DEPLOYMENT_TARGET must still produce a cache hit.
-        const fs::path ios_explicit_cache = tmp / "ios-explicit-cache";
-        const fs::path ios_explicit_entries = ios_explicit_cache / "entries";
-        fs::create_directories(ios_explicit_cache);
-        set_cache_dir(ios_explicit_cache.string());
         set_env("IPHONEOS_DEPLOYMENT_TARGET", "15.0");
-        fs::path ios_exp_a;
-        check(run_ios("ios-exp-a", "arm-64-ios14.0-no_runtime", ios_exp_a) == 0);
-        check(fs::exists(ios_exp_a));
-        const fs::path exp_blob = find_blob(ios_explicit_entries, OutputFileType::object);
-        check(!exp_blob.empty());
-        {
-            std::ofstream f(exp_blob, std::ios::binary | std::ios::trunc);
-            f.write((const char *)sentinel.data(), sentinel.size());
-        }
+        check(populate_and_tamper("ios-explicit-cache", "ios-exp-a", "arm-64-ios14.0-no_runtime"));
         set_env("IPHONEOS_DEPLOYMENT_TARGET", "17.0");
-        fs::path ios_exp_b;
-        check(run_ios("ios-exp-b", "arm-64-ios14.0-no_runtime", ios_exp_b) == 0);
-        check(read_all(ios_exp_b) == sentinel);
+        check(run_ios("ios-exp-b", "arm-64-ios14.0-no_runtime", ios_out) == 0);
+        check(read_all(ios_out) == sentinel);  // Explicit OS version ignores env var -> hit.
         set_env("IPHONEOS_DEPLOYMENT_TARGET", "");
     }
 

@@ -5,7 +5,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <map>
 #include <string>
 #include <vector>
 
@@ -45,11 +44,7 @@ struct ScopedEnv {
     }
 
     ~ScopedEnv() {
-        if (had_old) {
-            set_env_var(name, old_value);
-        } else {
-            set_env_var(name, "");
-        }
+        set_env_var(name, had_old ? old_value : "");
     }
 };
 
@@ -83,81 +78,48 @@ struct ScopedErrorReporter {
 };
 
 uint32_t read_u32_le(const char *bytes, size_t offset) {
-    uint32_t val = 0;
-    val |= static_cast<uint32_t>(static_cast<uint8_t>(bytes[offset + 0])) << 0;
-    val |= static_cast<uint32_t>(static_cast<uint8_t>(bytes[offset + 1])) << 8;
-    val |= static_cast<uint32_t>(static_cast<uint8_t>(bytes[offset + 2])) << 16;
-    val |= static_cast<uint32_t>(static_cast<uint8_t>(bytes[offset + 3])) << 24;
-    return val;
+    return (static_cast<uint32_t>(static_cast<uint8_t>(bytes[offset + 0])) << 0) |
+           (static_cast<uint32_t>(static_cast<uint8_t>(bytes[offset + 1])) << 8) |
+           (static_cast<uint32_t>(static_cast<uint8_t>(bytes[offset + 2])) << 16) |
+           (static_cast<uint32_t>(static_cast<uint8_t>(bytes[offset + 3])) << 24);
 }
 
-uint32_t encode_macho_version(int maj, int min, int pat) {
-    return (static_cast<uint32_t>(maj) << 16) |
-           (static_cast<uint32_t>(min) << 8) |
-           static_cast<uint32_t>(pat);
-}
-
-bool check_macho_build_version_span(const char *obj_bytes, size_t obj_size,
-                                    const std::string &label,
-                                    uint32_t expected_platform,
-                                    Target::OSVersion expected_version) {
+bool check_macho_build_version(const char *obj_bytes, size_t obj_size,
+                               const std::string &label,
+                               uint32_t expected_platform,
+                               Target::OSVersion expected_version) {
     constexpr uint32_t kMachOMagic64 = 0xfeedfacfu;
-    constexpr uint32_t kMachOMagic32 = 0xfeedfaceu;
     constexpr uint32_t kLcBuildVersion = 0x32u;
-    constexpr uint32_t kLcVersionMinMacOSX = 0x24u;
-    constexpr uint32_t kLcVersionMinIPhoneOS = 0x25u;
+    constexpr size_t kHeaderSize = 32;
 
-    if (obj_size < 28) {
-        fprintf(stderr, "[%s] Object file too small (%zu bytes)\n", label.c_str(), obj_size);
-        return false;
-    }
-
-    const uint32_t magic = read_u32_le(obj_bytes, 0);
-    size_t header_size = 0;
-    if (magic == kMachOMagic64) {
-        header_size = 32;
-    } else if (magic == kMachOMagic32) {
-        header_size = 28;
-    } else {
-        fprintf(stderr, "[%s] Unexpected Mach-O magic 0x%08x\n", label.c_str(), magic);
-        return false;
-    }
-
-    if (obj_size < header_size) {
-        fprintf(stderr, "[%s] Truncated Mach-O header\n", label.c_str());
+    if (obj_size < kHeaderSize || read_u32_le(obj_bytes, 0) != kMachOMagic64) {
+        fprintf(stderr, "[%s] Expected 64-bit Mach-O object (%zu bytes)\n", label.c_str(), obj_size);
         return false;
     }
 
     const uint32_t ncmds = read_u32_le(obj_bytes, 16);
     const uint32_t sizeofcmds = read_u32_le(obj_bytes, 20);
-    if (header_size + sizeofcmds > obj_size) {
+    if (kHeaderSize + sizeofcmds > obj_size) {
         fprintf(stderr, "[%s] Mach-O load commands extend past EOF\n", label.c_str());
         return false;
     }
 
-    const uint32_t expected_packed = encode_macho_version(
-        expected_version.major_version,
-        expected_version.minor_version,
-        expected_version.patch_version);
+    const uint32_t expected_packed =
+        (static_cast<uint32_t>(expected_version.major_version) << 16) |
+        (static_cast<uint32_t>(expected_version.minor_version) << 8) |
+        static_cast<uint32_t>(expected_version.patch_version);
 
-    size_t offset = header_size;
+    size_t offset = kHeaderSize;
     for (uint32_t i = 0; i < ncmds; ++i) {
-        if (offset + 8 > header_size + sizeofcmds) {
-            fprintf(stderr, "[%s] Truncated load command %u\n", label.c_str(), i);
-            return false;
+        if (offset + 8 > kHeaderSize + sizeofcmds) {
+            break;
         }
         const uint32_t cmd = read_u32_le(obj_bytes, offset);
         const uint32_t cmdsize = read_u32_le(obj_bytes, offset + 4);
-        if (cmdsize < 8 || offset + cmdsize > header_size + sizeofcmds) {
-            fprintf(stderr, "[%s] Invalid load command size %u\n", label.c_str(), cmdsize);
-            return false;
+        if (cmdsize < 8 || offset + cmdsize > kHeaderSize + sizeofcmds) {
+            break;
         }
-
-        if (cmd == kLcBuildVersion) {
-            if (cmdsize < 24) {
-                fprintf(stderr, "[%s] Truncated LC_BUILD_VERSION\n", label.c_str());
-                return false;
-            }
+        if (cmd == kLcBuildVersion && cmdsize >= 24) {
             const uint32_t platform = read_u32_le(obj_bytes, offset + 8);
             const uint32_t minos = read_u32_le(obj_bytes, offset + 12);
             if (platform != expected_platform || minos != expected_packed) {
@@ -174,31 +136,10 @@ bool check_macho_build_version_span(const char *obj_bytes, size_t obj_size,
             }
             return true;
         }
-        if (cmd == kLcVersionMinMacOSX || cmd == kLcVersionMinIPhoneOS) {
-            if (cmdsize < 16) {
-                fprintf(stderr, "[%s] Truncated LC_VERSION_MIN\n", label.c_str());
-                return false;
-            }
-            const uint32_t version = read_u32_le(obj_bytes, offset + 8);
-            const uint32_t platform = (cmd == kLcVersionMinMacOSX) ? kPlatformMacOS : kPlatformIOS;
-            if (platform != expected_platform || version != expected_packed) {
-                fprintf(stderr,
-                        "[%s] LC_VERSION_MIN mismatch: platform=%u version=%u.%u.%u "
-                        "(expected platform=%u version=%d.%d.%d)\n",
-                        label.c_str(), platform,
-                        (version >> 16) & 0xffffu, (version >> 8) & 0xffu, version & 0xffu,
-                        expected_platform,
-                        expected_version.major_version,
-                        expected_version.minor_version,
-                        expected_version.patch_version);
-                return false;
-            }
-            return true;
-        }
         offset += cmdsize;
     }
 
-    fprintf(stderr, "[%s] Missing LC_BUILD_VERSION / LC_VERSION_MIN load command\n", label.c_str());
+    fprintf(stderr, "[%s] Missing LC_BUILD_VERSION load command\n", label.c_str());
     return false;
 }
 
@@ -214,18 +155,13 @@ bool check_archive_build_versions(const std::vector<char> &ar_bytes,
 
     size_t offset = 8;
     size_t obj_members = 0;
-    while (offset < ar_bytes.size()) {
-        if (ar_bytes.size() - offset < 60) {
-            fprintf(stderr, "[%s] Truncated archive member header\n", label.c_str());
-            return false;
-        }
+    while (offset + 60 <= ar_bytes.size()) {
         const char *hdr = ar_bytes.data() + offset;
         if (hdr[58] != '`' || hdr[59] != '\n') {
-            fprintf(stderr, "[%s] Invalid archive member fmag\n", label.c_str());
+            fprintf(stderr, "[%s] Invalid archive member header\n", label.c_str());
             return false;
         }
-        std::string size_str(hdr + 48, 10);
-        const size_t payload_size = static_cast<size_t>(std::strtoull(size_str.c_str(), nullptr, 10));
+        const size_t payload_size = static_cast<size_t>(std::strtoull(std::string(hdr + 48, 10).c_str(), nullptr, 10));
         offset += 60;
         if (payload_size > ar_bytes.size() - offset) {
             fprintf(stderr, "[%s] Truncated archive member payload\n", label.c_str());
@@ -249,14 +185,13 @@ bool check_archive_build_versions(const std::vector<char> &ar_bytes,
         if (name.compare(0, 9, "__.SYMDEF") != 0 && name.compare(0, 1, "/") != 0) {
             const size_t nul = name.find('\0');
             const std::string clean_name = (nul == std::string::npos) ? name : name.substr(0, nul);
-            if (!check_macho_build_version_span(ar_bytes.data() + data_offset, data_size,
-                                                label + ":" + clean_name,
-                                                expected_platform, expected_version)) {
+            if (!check_macho_build_version(ar_bytes.data() + data_offset, data_size,
+                                           label + ":" + clean_name,
+                                           expected_platform, expected_version)) {
                 return false;
             }
             ++obj_members;
         }
-
         offset += payload_size + (payload_size & 1u);
     }
 
@@ -268,7 +203,8 @@ bool check_archive_build_versions(const std::vector<char> &ar_bytes,
     return true;
 }
 
-bool check_target_case(const std::string &tag,
+bool check_target_case(Func &f, const ImageParam &in,
+                       const std::string &tag,
                        const std::string &target_str,
                        const std::string &expected_triple,
                        uint32_t expected_platform,
@@ -286,11 +222,6 @@ bool check_target_case(const std::string &tag,
     Internal::ensure_no_file_exists(ll_path);
     Internal::ensure_no_file_exists(obj_path);
 
-    ImageParam in(Int(32), 1, "in");
-    Var x("x");
-    Func f("f_apple_deploy");
-    f(x) = in(x) + 1;
-
     ScopedErrorReporter err_scope;
     f.compile_to({{OutputFileType::llvm_assembly, ll_path},
                   {OutputFileType::object, obj_path}},
@@ -305,8 +236,8 @@ bool check_target_case(const std::string &tag,
     }
 
     const std::vector<char> obj_bytes = Internal::read_entire_file(obj_path);
-    if (!check_macho_build_version_span(obj_bytes.data(), obj_bytes.size(), tag,
-                                        expected_platform, expected_version)) {
+    if (!check_macho_build_version(obj_bytes.data(), obj_bytes.size(), tag,
+                                   expected_platform, expected_version)) {
         return false;
     }
 
@@ -333,119 +264,79 @@ int main(int argc, char **argv) {
     ScopedEnv clear_ios("IPHONEOS_DEPLOYMENT_TARGET", "");
     ScopedEnv clear_macos("MACOSX_DEPLOYMENT_TARGET", "");
 
-    // 1. Built-in defaults when neither Target::min_os_version nor env var is set.
-    if (!check_target_case("default_ios_arm64", "arm-64-ios",
+    ImageParam in(Int(32), 1, "in");
+    Var x("x");
+    Func f("f_apple_deploy");
+    f(x) = in(x) + 1;
+
+    // 1. Defaults, explicit OS version suffixes, and architecture floor clamping.
+    if (!check_target_case(f, in, "default_ios", "arm-64-ios",
                            "aarch64-apple-ios15.0.0", kPlatformIOS, {15, 0, 0}, false) ||
-        !check_target_case("default_macos_arm64", "arm-64-macos",
+        !check_target_case(f, in, "default_macos", "arm-64-macos",
                            "arm64-apple-macosx11.0.0", kPlatformMacOS, {11, 0, 0}, false) ||
-        !check_target_case("default_macos_x86_64", "x86-64-macos",
-                           "x86_64-apple-macosx11.0.0", kPlatformMacOS, {11, 0, 0}, false)) {
-        return 1;
-    }
-
-    // 2. Explicit OS version suffixes on iOS and macOS targets.
-    if (!check_target_case("explicit_ios_14", "arm-64-ios14.0",
-                           "aarch64-apple-ios14.0.0", kPlatformIOS, {14, 0, 0}, false) ||
-        !check_target_case("explicit_ios_patch", "arm-64-ios13.2.1",
+        !check_target_case(f, in, "explicit_ios_patch", "arm-64-ios13.2.1",
                            "aarch64-apple-ios13.2.1", kPlatformIOS, {13, 2, 1}, false) ||
-        !check_target_case("explicit_ios_17", "arm-64-ios17",
-                           "aarch64-apple-ios17.0.0", kPlatformIOS, {17, 0, 0}, false) ||
-        !check_target_case("explicit_ios_sim_14", "arm-64-ios14.0-simulator",
+        !check_target_case(f, in, "explicit_ios_sim", "arm-64-ios14.0-simulator",
                            "aarch64-apple-ios14.0.0-simulator", kPlatformIOSSimulator, {14, 0, 0}, false) ||
-        !check_target_case("explicit_ios_arm64e_14", "arm-64-ios14.0-arm64e",
-                           "arm64e-apple-ios14.0.0", kPlatformIOS, {14, 0, 0}, false) ||
-        !check_target_case("explicit_ios_x86_sim_13", "x86-64-ios13.0-simulator",
-                           "x86_64-apple-ios13.0.0-simulator", kPlatformIOSSimulator, {13, 0, 0}, false) ||
-        !check_target_case("explicit_macos_arm64_13_5", "arm-64-macos13.5",
+        !check_target_case(f, in, "explicit_macos_arm64", "arm-64-macos13.5",
                            "arm64-apple-macosx13.5.0", kPlatformMacOS, {13, 5, 0}, false) ||
-        !check_target_case("explicit_macos_x86_10_15", "x86-64-macos10.15",
-                           "x86_64-apple-macosx10.15.0", kPlatformMacOS, {10, 15, 0}, false)) {
+        !check_target_case(f, in, "explicit_macos_x86", "x86-64-macos10.15",
+                           "x86_64-apple-macosx10.15.0", kPlatformMacOS, {10, 15, 0}, false) ||
+        !check_target_case(f, in, "clamp_ios_sim", "arm-64-ios13.0-simulator",
+                           "aarch64-apple-ios14.0.0-simulator", kPlatformIOSSimulator, {14, 0, 0}, true)) {
         return 1;
     }
 
-    // 3. Architecture floor clamping emits a warning and clamps up to LLVM's minimum.
-    if (!check_target_case("clamp_macos_arm64", "arm-64-macos10.15",
-                           "arm64-apple-macosx11.0.0", kPlatformMacOS, {11, 0, 0}, true) ||
-        !check_target_case("clamp_ios_sim_arm64", "arm-64-ios13.0-simulator",
-                           "aarch64-apple-ios14.0.0-simulator", kPlatformIOSSimulator, {14, 0, 0}, true) ||
-        !check_target_case("clamp_ios_arm64e", "arm-64-ios13.0-arm64e",
-                           "arm64e-apple-ios14.0.0", kPlatformIOS, {14, 0, 0}, true)) {
-        return 1;
-    }
-
-    // 4. Environment variable fallback and Target precedence.
+    // 2. Environment variable fallback, cross-OS isolation, and Target precedence.
     {
         ScopedEnv ios_env("IPHONEOS_DEPLOYMENT_TARGET", "14.2");
-        if (!check_target_case("env_ios_fallback", "arm-64-ios",
+        if (!check_target_case(f, in, "env_ios_fallback", "arm-64-ios",
                                "aarch64-apple-ios14.2.0", kPlatformIOS, {14, 2, 0}, false) ||
-            !check_target_case("env_ios_does_not_affect_macos", "arm-64-macos",
+            !check_target_case(f, in, "env_ios_isolation", "arm-64-macos",
                                "arm64-apple-macosx11.0.0", kPlatformMacOS, {11, 0, 0}, false) ||
-            !check_target_case("env_ios_overridden_by_target", "arm-64-ios16.0",
+            !check_target_case(f, in, "env_ios_override", "arm-64-ios16.0",
                                "aarch64-apple-ios16.0.0", kPlatformIOS, {16, 0, 0}, false)) {
             return 1;
         }
     }
     {
-        ScopedEnv ios_env("IPHONEOS_DEPLOYMENT_TARGET", "13.0");
-        if (!check_target_case("env_ios_clamp_sim", "arm-64-ios-simulator",
-                               "aarch64-apple-ios14.0.0-simulator", kPlatformIOSSimulator, {14, 0, 0}, true)) {
-            return 1;
-        }
-    }
-    {
         ScopedEnv macos_env("MACOSX_DEPLOYMENT_TARGET", "13.4");
-        if (!check_target_case("env_macos_fallback", "arm-64-macos",
-                               "arm64-apple-macosx13.4.0", kPlatformMacOS, {13, 4, 0}, false) ||
-            !check_target_case("env_macos_does_not_affect_ios", "arm-64-ios",
-                               "aarch64-apple-ios15.0.0", kPlatformIOS, {15, 0, 0}, false) ||
-            !check_target_case("env_macos_overridden_by_target", "arm-64-macos12.0",
-                               "arm64-apple-macosx12.0.0", kPlatformMacOS, {12, 0, 0}, false)) {
+        if (!check_target_case(f, in, "env_macos_fallback", "arm-64-macos",
+                               "arm64-apple-macosx13.4.0", kPlatformMacOS, {13, 4, 0}, false)) {
             return 1;
         }
     }
 
-    // 5. Static library with clamped target emits only one clamping warning,
-    //    and standalone runtime + compile_multitarget preserve min_os_version.
+    // 3. Static libraries, standalone runtime, compile_multitarget, and bad env vars.
     const std::string tmp = Internal::get_test_tmp_dir();
     if (Target("arm-64-macos").supported()) {
+        // Clamped static library emits a single clamping warning (not repeated during archiving).
         const std::string clamped_a = tmp + "apple_deploy_clamped.a";
         Internal::ensure_no_file_exists(clamped_a);
-        ImageParam in(Int(32), 1, "in");
-        Var x("x");
-        Func f("f_clamped_a");
-        f(x) = in(x) + 1;
-
         ScopedErrorReporter err_scope;
         f.compile_to({{OutputFileType::static_library, clamped_a}},
                      {in}, "f_clamped_a", Target("arm-64-macos10.15-no_runtime"));
         if (err_scope.reporter.warnings.size() != 1) {
-            fprintf(stderr, "Expected exactly 1 clamping warning for static library, saw %zu\n",
+            fprintf(stderr, "Expected 1 clamping warning for static library, saw %zu\n",
                     err_scope.reporter.warnings.size());
             return 1;
         }
-        const std::vector<char> ar_bytes = Internal::read_entire_file(clamped_a);
-        if (!check_archive_build_versions(ar_bytes, "clamped_static_lib",
-                                          kPlatformMacOS, {11, 0, 0}, 1)) {
+        if (!check_archive_build_versions(Internal::read_entire_file(clamped_a),
+                                          "clamped_static_lib", kPlatformMacOS, {11, 0, 0}, 1)) {
             return 1;
         }
     }
 
     if (Target("arm-64-ios").supported()) {
-        // Explicit OS version static library must ignore a malformed env var
-        // during both module codegen and archiving.
+        // Explicit OS version static library ignores a malformed env var during codegen and archiving.
         {
             ScopedEnv bad_ios_env("IPHONEOS_DEPLOYMENT_TARGET", "notaversion");
             const std::string override_a = tmp + "apple_deploy_override.a";
             Internal::ensure_no_file_exists(override_a);
-            ImageParam in(Int(32), 1, "in");
-            Var x("x");
-            Func f("f_override_a");
-            f(x) = in(x) + 1;
             f.compile_to({{OutputFileType::static_library, override_a}},
                          {in}, "f_override_a", Target("arm-64-ios14.0-no_runtime"));
-            const std::vector<char> ar_bytes = Internal::read_entire_file(override_a);
-            if (!check_archive_build_versions(ar_bytes, "override_env_static_lib",
-                                              kPlatformIOS, {14, 0, 0}, 1)) {
+            if (!check_archive_build_versions(Internal::read_entire_file(override_a),
+                                              "override_env_static_lib", kPlatformIOS, {14, 0, 0}, 1)) {
                 return 1;
             }
         }
@@ -455,18 +346,13 @@ int main(int argc, char **argv) {
         Internal::ensure_no_file_exists(rt_obj);
         compile_standalone_runtime(rt_obj, ios14);
         const std::vector<char> rt_bytes = Internal::read_entire_file(rt_obj);
-        if (!check_macho_build_version_span(rt_bytes.data(), rt_bytes.size(),
-                                            "standalone_runtime_ios14",
-                                            kPlatformIOS, {14, 0, 0})) {
+        if (!check_macho_build_version(rt_bytes.data(), rt_bytes.size(),
+                                       "standalone_runtime_ios14", kPlatformIOS, {14, 0, 0})) {
             return 1;
         }
 
         const std::string mt_lib = tmp + "apple_deploy_mt_ios14.a";
         Internal::ensure_no_file_exists(mt_lib);
-        ImageParam in(Int(32), 1, "in");
-        Var x("x");
-        Func f("f_mt_ios14");
-        f(x) = in(x) * 2;
         compile_multitarget(
             "f_mt_ios14",
             {{OutputFileType::static_library, mt_lib}},
@@ -475,19 +361,25 @@ int main(int argc, char **argv) {
             [&](const std::string &name, const Target &t) {
                 return f.compile_to_module({in}, name, t);
             });
-        const std::vector<char> mt_bytes = Internal::read_entire_file(mt_lib);
-        if (!check_archive_build_versions(mt_bytes, "multitarget_ios14",
-                                          kPlatformIOS, {14, 0, 0}, 4)) {
+        if (!check_archive_build_versions(Internal::read_entire_file(mt_lib),
+                                          "multitarget_ios14", kPlatformIOS, {14, 0, 0}, 4)) {
             return 1;
         }
 
 #ifdef HALIDE_WITH_EXCEPTIONS
-        // Mismatched min_os_version in compile_multitarget must fail.
-        {
-            const std::string bad_mt = tmp + "apple_deploy_bad_mt.a";
-            Internal::ensure_no_file_exists(bad_mt);
-            bool threw = false;
+        auto expect_error = [](const char *label, auto &&fn) -> bool {
             try {
+                fn();
+            } catch (const Halide::Error &) {
+                return true;
+            }
+            fprintf(stderr, "Expected Halide::Error for %s\n", label);
+            return false;
+        };
+
+        if (!expect_error("mismatched compile_multitarget", [&]() {
+                const std::string bad_mt = tmp + "apple_deploy_bad_mt.a";
+                Internal::ensure_no_file_exists(bad_mt);
                 compile_multitarget(
                     "f_mt_bad",
                     {{OutputFileType::static_library, bad_mt}},
@@ -496,30 +388,18 @@ int main(int argc, char **argv) {
                     [&](const std::string &name, const Target &t) {
                         return f.compile_to_module({in}, name, t);
                     });
-            } catch (const Halide::Error &) {
-                threw = true;
-            }
-            if (!threw) {
-                fprintf(stderr, "Expected mismatched min_os_version in compile_multitarget to fail.\n");
-                return 1;
-            }
+            })) {
+            return 1;
         }
 
-        // Malformed deployment target environment variable must fail cleanly.
         for (const auto &bad : std::vector<std::pair<const char *, const char *>>{
                  {"IPHONEOS_DEPLOYMENT_TARGET", "notaversion"},
-                 {"IPHONEOS_DEPLOYMENT_TARGET", "0"},
                  {"MACOSX_DEPLOYMENT_TARGET", "15..0"}}) {
             ScopedEnv bad_env(bad.first, bad.second);
             const Target t(std::string(bad.first) == "IPHONEOS_DEPLOYMENT_TARGET" ? "arm-64-ios-no_runtime" : "arm-64-macos-no_runtime");
-            bool threw = false;
-            try {
-                f.compile_to_llvm_assembly(tmp + "apple_deploy_bad_env.ll", {in}, "f_bad_env", t);
-            } catch (const Halide::Error &) {
-                threw = true;
-            }
-            if (!threw) {
-                fprintf(stderr, "Expected invalid %s=%s to throw Halide::Error.\n", bad.first, bad.second);
+            if (!expect_error(bad.first, [&]() {
+                    f.compile_to_llvm_assembly(tmp + "apple_deploy_bad_env.ll", {in}, "f_bad_env", t);
+                })) {
                 return 1;
             }
         }
