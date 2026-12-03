@@ -297,12 +297,14 @@ protected:
     // Set if something inside the pending predicate can't be predicated.
     bool pending_predicate_failed = false;
 
-    Expr add_pending_predicate(const Expr &predicate) {
+    Expr vectorized_pending_predicate() {
         Expr p = pending_predicate;
-        {
-            ScopedValue<Expr> no_pending(pending_predicate, Expr());
-            p = mutate(p);
-        }
+        ScopedValue<Expr> no_pending(pending_predicate, Expr());
+        return mutate(p);
+    }
+
+    Expr add_pending_predicate(const Expr &predicate) {
+        Expr p = vectorized_pending_predicate();
         const int lanes = std::max(predicate.type().lanes(), p.type().lanes());
         if (lanes % predicate.type().lanes() != 0 || lanes % p.type().lanes() != 0) {
             pending_predicate_failed = true;
@@ -688,12 +690,15 @@ protected:
             predicate = widen(predicate, lanes);
             if (pending_predicate.defined()) {
                 if (lanes == 1) {
-                    // A scalar store must happen once per active lane.
-                    pending_predicate_failed = true;
-                } else {
-                    predicate = add_pending_predicate(predicate);
-                    lanes = predicate.type().lanes();
+                    // A scalar store happens once if any lane is active.
+                    Expr any_active = vectorized_pending_predicate();
+                    if (any_active.type().is_vector()) {
+                        any_active = VectorReduce::make(VectorReduce::Or, any_active, 1);
+                    }
+                    return IfThenElse::make(any_active, op->with(value, index, predicate, op->alignment));
                 }
+                predicate = add_pending_predicate(predicate);
+                lanes = predicate.type().lanes();
             }
             return op->with(widen(value, lanes),
                             widen(index, lanes),
