@@ -590,15 +590,24 @@ class AttemptStorageFoldingOfFunction : public IRMutator {
 
         // A footprint that depends on a condition on the loop variable, such
         // as a sliding window's warm-up guard, isn't monotonic, so take the
-        // union of both sides of any such condition.
-        Stmt unconditional = mutate_with(body, [&](auto *self, const IfThenElse *op_if) {
-            Stmt then_case = self->mutate(op_if->then_case);
-            Stmt else_case = self->mutate(op_if->else_case);
-            if (!expr_uses_var(op_if->condition, op->name)) {
-                return IfThenElse::make(op_if->condition, then_case, else_case);
-            }
-            return else_case.defined() ? Block::make(then_case, else_case) : then_case;
-        });
+        // union of both sides of any such condition. A condition that also
+        // involves an inner loop's variable instead bounds that loop.
+        Scope<> inner_loops;
+        Stmt unconditional = mutate_with(
+            body,
+            [&](auto *self, const For *op_for) {
+                ScopedBinding<> bind(inner_loops, op_for->name);
+                return self->visit_base(op_for);
+            },
+            [&](auto *self, const IfThenElse *op_if) {
+                Stmt then_case = self->mutate(op_if->then_case);
+                Stmt else_case = self->mutate(op_if->else_case);
+                if (!expr_uses_var(op_if->condition, op->name) ||
+                    expr_uses_vars(op_if->condition, inner_loops)) {
+                    return IfThenElse::make(op_if->condition, then_case, else_case);
+                }
+                return else_case.defined() ? Block::make(then_case, else_case) : then_case;
+            });
 
         Box provided = box_provided(unconditional, func.name());
         Box required = box_required(unconditional, func.name());

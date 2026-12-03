@@ -368,6 +368,28 @@ int main(int argc, char **argv) {
         }
     }
 
+    {
+        // f slides over g's loop, rewinding it, but g only stores on the
+        // iterations it would have run anyway, so its window stays small.
+        Func f("f"), g("g"), h("h");
+        f(x) = x;
+        g(x) = f(min(x, 4)) + f(min(x, 4) - 1);
+        h(x) = g(x) + g(x - 2);
+        f.store_at(g, Var::outermost()).compute_at(g, x);
+        g.store_root().compute_at(h, x).store_in(MemoryType::Register);
+        Buffer<int> out = h.realize({20});
+        auto g_ref = [](int i) {
+            return 2 * std::min(i, 4) - 1;
+        };
+        for (int j = 0; j < 20; j++) {
+            int correct = g_ref(j) + g_ref(j - 2);
+            if (out(j) != correct) {
+                printf("Rewound inner loop: out(%d) = %d instead of %d\n", j, out(j), correct);
+                return 1;
+            }
+        }
+    }
+
     printf("Success!\n");
     return 0;
 }
