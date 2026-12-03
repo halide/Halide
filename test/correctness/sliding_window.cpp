@@ -1060,6 +1060,62 @@ int main(int argc, char **argv) {
         }
     }
 
+    {
+        // f3's region over x is constant, so it is empty on all but the first
+        // iteration. The bounds of its non-monotonic call to f1 over that
+        // empty region must not make f1 compute rows f0 doesn't provide.
+        Func f0, f1, f3, out;
+        f0(x, y) = cast<uint8_t>(x * 3 + y * 7);
+        f1(x, y) = f0(14 - x, 14 - y);
+        f3(x, y) = f1(14 - x, 16 - y) + f1(14 - x, 14 - (select(y < 5, 0, 2) + y) - 1);
+        out(x, y) = f3(7, y) * 2 + f1(14 - x, 13 - y);
+        f0.store_root().compute_at(out, y);
+        f1.store_root().compute_at(out, x);
+        f3.store_root().compute_at(out, x);
+        Buffer<uint8_t> buf = out.realize({15, 15});
+        auto f1_ref = [](int i, int j) {
+            return (uint8_t)((14 - i) * 3 + (14 - j) * 7);
+        };
+        auto f3_ref = [&](int i, int j) {
+            return (uint8_t)(f1_ref(14 - i, 16 - j) +
+                             f1_ref(14 - i, 14 - ((j < 5 ? 0 : 2) + j) - 1));
+        };
+        for (int j = 0; j < 15; j++) {
+            for (int i = 0; i < 15; i++) {
+                uint8_t correct = (uint8_t)(f3_ref(7, j) * 2 + f1_ref(14 - i, 13 - j));
+                if (buf(i, j) != correct) {
+                    printf("Empty region: out(%d, %d) = %d instead of %d\n",
+                           i, j, buf(i, j), correct);
+                    return 1;
+                }
+            }
+        }
+    }
+
+    {
+        // g's region is constant over h's y, so after sliding it's empty for
+        // the second unrolled iteration. The region of f inferred from that
+        // empty region has a negative extent.
+        Func f, g, h;
+        f(x, y) = x + 2 * y;
+        g(x, y) = f(x, 3 * y) + f(x, 3 * y + 1);
+        h(x, y) = g(x, 0) + g(x, 1) + y;
+        h.unroll(y, 2);
+        g.store_root().compute_at(h, x);
+        f.compute_at(g, Var::outermost());
+        Buffer<int> buf = h.realize({8, 8});
+        for (int j = 0; j < 8; j++) {
+            for (int i = 0; i < 8; i++) {
+                int correct = 4 * i + 16 + j;
+                if (buf(i, j) != correct) {
+                    printf("Negative extent: h(%d, %d) = %d instead of %d\n",
+                           i, j, buf(i, j), correct);
+                    return 1;
+                }
+            }
+        }
+    }
+
     printf("Success!\n");
     return 0;
 }
