@@ -970,6 +970,96 @@ int main(int argc, char **argv) {
         }
     }
 
+    {
+        // h slides over g's x loop and then over yi. Its bounds inside the x
+        // loop and its bounds around it share a name, and f, computed at yi,
+        // reads the outer ones.
+        Var yo, yi;
+        Func e, f, h, g;
+        e(x, y) = x + y;
+        f(x, y) = e(x, y) + e(x, y + 1);
+        h(x, y) = f(x, y);
+        g(x, y) = h(7, y) + h(7, y + 1);
+        g.split(y, yo, yi, 4, TailStrategy::GuardWithIf);
+        e.store_at(g, yo).compute_at(g, yi);
+        f.store_root().compute_at(h, y);
+        h.store_at(g, yo).compute_at(g, x);
+        Buffer<int> out = g.realize({8, 10});
+        for (int j = 0; j < 10; j++) {
+            for (int i = 0; i < 8; i++) {
+                int correct = 4 * j + 32;
+                if (out(i, j) != correct) {
+                    printf("Shadowed bounds: out(%d, %d) = %d instead of %d\n",
+                           i, j, out(i, j), correct);
+                    return 1;
+                }
+            }
+        }
+    }
+
+    {
+        // p slides over g's y loop, and the rows it requires come partly from
+        // c's bounds there, which c sliding over out's x loop later shrinks.
+        // p's window must still pick up each iteration where the last one
+        // left off.
+        Func p, c, g, out;
+        p(x, y) = x + 2 * y;
+        c(x, y) = p(x, 13 - y);
+        g(x, y) = c(0, 10 - y) + p(x, x + y);
+        out(x, y) = g(x, 2 * y) + g(x, 2 * y + 3);
+        c.store_at(out, y).compute_at(g, y);
+        p.store_at(out, x).compute_at(g, y);
+        g.compute_at(out, x);
+        Buffer<int> buf = out.realize({8, 8});
+        auto g_ref = [](int i, int j) {
+            return 2 * (j + 3) + i + 2 * (i + j);
+        };
+        for (int j = 0; j < 8; j++) {
+            for (int i = 0; i < 8; i++) {
+                int correct = g_ref(i, 2 * j) + g_ref(i, 2 * j + 3);
+                if (buf(i, j) != correct) {
+                    printf("Window continuity: out(%d, %d) = %d instead of %d\n",
+                           i, j, buf(i, j), correct);
+                    return 1;
+                }
+            }
+        }
+    }
+
+    {
+        // g slides its y dimension over out's x loop, inside the if guarding
+        // the tail of the split, so it can't slide that dimension again over
+        // yo. f's window only covers what each x iteration of g computes.
+        Var yo, yi;
+        Func f, g, h, out;
+        f(x, y) = x + 2 * y;
+        g(x, y) = f(7 - y / 2, x);
+        h(x, y) = g(7, 16 - y) + g(7, 12 - y);
+        out(x, y) = g(7, (14 - y) / 2) + h(x, y / 2 + 2) + h(x, y / 2 - 1);
+        out.split(y, yo, yi, 4, TailStrategy::GuardWithIf);
+        f.store_at(out, yi).compute_at(g, Var::outermost());
+        g.store_root().compute_at(out, x);
+        h.store_root().compute_at(out, x);
+        Buffer<int> buf = out.realize({8, 15});
+        auto g_ref = [](int i, int j) {
+            int half = (j - (((j % 2) + 2) % 2)) / 2;
+            return 7 - half + 2 * i;
+        };
+        auto h_ref = [&](int i, int j) {
+            return g_ref(7, 16 - j) + g_ref(7, 12 - j);
+        };
+        for (int j = 0; j < 15; j++) {
+            for (int i = 0; i < 8; i++) {
+                int correct = g_ref(7, (14 - j) / 2) + h_ref(i, j / 2 + 2) + h_ref(i, j / 2 - 1);
+                if (buf(i, j) != correct) {
+                    printf("Slid inside an if: out(%d, %d) = %d instead of %d\n",
+                           i, j, buf(i, j), correct);
+                    return 1;
+                }
+            }
+        }
+    }
+
     printf("Success!\n");
     return 0;
 }

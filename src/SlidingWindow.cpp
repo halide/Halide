@@ -169,10 +169,10 @@ class SlidingWindowOnFunctionAndLoop : public IRMutator {
     Scope<Interval> &bounds_scope;
 
     // Funcs that warm up on the first iteration of the loop compute everything
-    // they require on it. These are the values the lets they rewrote had
-    // before, and the lets whose values differ on that iteration because of
-    // them, expanded.
-    map<string, Expr> &first_iteration_values;
+    // they require on it. These are the lets they rewrote, as their new value
+    // and the value they had before, and the lets whose values differ on that
+    // iteration because of them, expanded.
+    map<string, pair<Expr, Expr>> &first_iteration_values;
     Scope<Expr> first_iteration_scope;
 
     // Whether loop_var is the variable of the loop whose body we're
@@ -193,6 +193,13 @@ class SlidingWindowOnFunctionAndLoop : public IRMutator {
     int enclosing_unbounded_loops = 0;
 
     map<string, Expr> replacements;
+
+    // The lets that sliding a consumer over an enclosing loop later may
+    // rewrite or change the value of: other Funcs' lets outside their produce
+    // nodes that get expanded, and lets computed from them.
+    Scope<> may_be_rewritten;
+    // The Funcs whose produce nodes we're inside, including around the loop.
+    vector<string> producing;
 
     // The dimensions slid before the first copy of the producer was reached,
     // and whether a later copy wanted a different slide.
@@ -495,10 +502,15 @@ class SlidingWindowOnFunctionAndLoop : public IRMutator {
 
         replacements.clear();
         producer_let_ancestors.clear();
-        if (decision.slide_up) {
-            replacements[prefix + dim + ".min"] = decision.new_bounds.min;
-        } else {
-            replacements[prefix + dim + ".max"] = decision.new_bounds.max;
+        // If the end that isn't slid depends on lets that may later be
+        // rewritten, replace it too, because the window each iteration has to
+        // pick up where the previous one left off.
+        string min_name = prefix + dim + ".min", max_name = prefix + dim + ".max";
+        if (decision.slide_up || may_be_rewritten.contains(min_name)) {
+            replacements[min_name] = decision.new_bounds.min;
+        }
+        if (!decision.slide_up || may_be_rewritten.contains(max_name)) {
+            replacements[max_name] = decision.new_bounds.max;
         }
 
         for (size_t i = 0; i < func.updates().size(); i++) {
@@ -533,7 +545,13 @@ class SlidingWindowOnFunctionAndLoop : public IRMutator {
 
     Stmt visit(const ProducerConsumer *op) override {
         if (!(op->is_producer && op->name == func.name())) {
-            return IRMutator::visit(op);
+            if (!op->is_producer) {
+                return IRMutator::visit(op);
+            }
+            producing.push_back(op->name);
+            Stmt s = IRMutator::visit(op);
+            producing.pop_back();
+            return s;
         }
         // Schedules computing a Func outside the loops a slide's dimension is
         // built from are rejected before lowering.
@@ -594,6 +612,14 @@ class SlidingWindowOnFunctionAndLoop : public IRMutator {
             debug(3) << "Not entering loop over " << op->name
                      << " because the bounds depend on the var we're sliding over: "
                      << min << ", " << max << "\n";
+            return op;
+        } else if (var_in_scope &&
+                   (expr_uses_vars(op->min, may_be_rewritten) ||
+                    expr_uses_vars(op->max, may_be_rewritten))) {
+            // A window baked from this loop's bounds would go stale.
+            debug(3) << "Not entering loop over " << op->name
+                     << " because sliding a consumer over an enclosing loop later "
+                     << "may rewrite its bounds: " << min << ", " << max << "\n";
             return op;
         } else {
             bool unbounded = !is_const(simplify(max - min));
@@ -681,13 +707,22 @@ class SlidingWindowOnFunctionAndLoop : public IRMutator {
                        expr_uses_var(expanded, loop_var) ||
                        expr_uses_vars(expanded, enclosing_loops));
         ScopedBinding<Expr> bind(expand, scope, op->name, expanded);
+        bool own = starts_with(op->name, func.name() + ".");
+        for (const string &p : producing) {
+            own = own || starts_with(op->name, p + ".");
+        }
+        ScopedBinding<> bind_rewritable(
+            (expand && !own) || expr_uses_vars(op->value, may_be_rewritten),
+            may_be_rewritten, op->name);
+        // An enclosing let of the same name isn't the one that was rewritten.
         auto first_value = first_iteration_values.find(op->name);
-        bool differs_on_first = (first_value != first_iteration_values.end() ||
-                                 expr_uses_vars(op->value, first_iteration_scope));
+        bool rewritten = (first_value != first_iteration_values.end() &&
+                          first_value->second.first.same_as(op->value));
+        bool differs_on_first = rewritten || expr_uses_vars(op->value, first_iteration_scope);
         ScopedBinding<Expr> bind_first(
             differs_on_first, first_iteration_scope, op->name,
             differs_on_first ?
-                expand_expr(first_value != first_iteration_values.end() ? first_value->second : op->value,
+                expand_expr(rewritten ? first_value->second.second : op->value,
                             first_iteration_scope) :
                 Expr());
 
@@ -708,7 +743,7 @@ class SlidingWindowOnFunctionAndLoop : public IRMutator {
                                                       let_binding_depth[op]);
             if (replacement.defined()) {
                 if (!decision.warmup_start.defined()) {
-                    first_iteration_values[op->name] = op->value;
+                    first_iteration_values[op->name] = {replacement, op->value};
                 }
                 value = replacement;
             }
@@ -725,13 +760,13 @@ public:
                                    Expr stride, bool unrolled,
                                    map<int, string> &slid_dimensions,
                                    Scope<Interval> &bounds_scope,
-                                   map<string, Expr> &first_iteration_values,
-                                   const string &outer_loop)
+                                   map<string, pair<Expr, Expr>> &first_iteration_values,
+                                   const string &outer_loop, vector<string> producing)
         : func(std::move(f)), loop_var(std::move(v)), loop_min(std::move(v_min)),
           loop_max(std::move(v_max)), stride(std::move(stride)), unrolled(unrolled),
           slid_dimensions(slid_dimensions), bounds_scope(bounds_scope),
           first_iteration_values(first_iteration_values), over_loop(outer_loop.empty()),
-          var_in_scope(outer_loop.empty()) {
+          var_in_scope(outer_loop.empty()), producing(std::move(producing)) {
         if (!over_loop) {
             loops_building_var.push(outer_loop);
         }
@@ -1115,6 +1150,7 @@ class SlidingWindow : public IRMutator {
     Scope<set<string>> let_loops;
     Scope<Interval> bounds_scope;
     Scope<Expr> let_values;
+    vector<string> producing;
 
     using IRMutator::visit;
 
@@ -1172,6 +1208,16 @@ class SlidingWindow : public IRMutator {
             targets.push_back(t);
         }
         return targets;
+    }
+
+    Stmt visit(const ProducerConsumer *op) override {
+        if (!op->is_producer) {
+            return IRMutator::visit(op);
+        }
+        producing.push_back(op->name);
+        Stmt s = IRMutator::visit(op);
+        producing.pop_back();
+        return s;
     }
 
     Stmt visit(const LetStmt *op) override {
@@ -1264,7 +1310,7 @@ class SlidingWindow : public IRMutator {
         map<string, Expr> warming_up;
         // The values the lets rewritten by funcs that warm up on the first
         // iteration had before.
-        map<string, Expr> first_iteration_values;
+        map<string, pair<Expr, Expr>> first_iteration_values;
         // Whether everything that rewound the loop slid over the loop itself,
         // rather than over a let inside it.
         bool rewound_for_loop_only = true;
@@ -1322,7 +1368,7 @@ class SlidingWindow : public IRMutator {
                                                       op->for_type == ForType::Unrolled,
                                                       slid_dims, bounds_scope,
                                                       first_iteration_values,
-                                                      target.is_loop() ? "" : name);
+                                                      target.is_loop() ? "" : name, producing);
 
                 body = slider(body);
                 const SlideDecision &decision = slider.decision;
@@ -1402,13 +1448,16 @@ class SlidingWindow : public IRMutator {
     }
 
     Stmt visit(const IfThenElse *op) override {
-        // Don't let specializations corrupt the tracking of which
-        // dimensions have been slid.
+        // Each branch starts from the dimensions slid before the if, and a
+        // dimension slid in either branch has been slid after it.
         map<string, map<int, string>> old_slid_dimensions = slid_dimensions;
         Stmt then_case = mutate(op->then_case);
-        slid_dimensions = old_slid_dimensions;
+        map<string, map<int, string>> slid_in_then = std::move(slid_dimensions);
+        slid_dimensions = std::move(old_slid_dimensions);
         Stmt else_case = mutate(op->else_case);
-        slid_dimensions = old_slid_dimensions;
+        for (const auto &[f, dims] : slid_in_then) {
+            slid_dimensions[f].insert(dims.begin(), dims.end());
+        }
         if (then_case.same_as(op->then_case) && else_case.same_as(op->else_case)) {
             return op;
         } else {
