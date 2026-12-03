@@ -217,6 +217,10 @@ private:
                 << "  Condition " << i << ": " << values_predicates[i] << "\n";
         }
 
+        predicate = values_predicates[0];
+        if (!args_predicates.empty()) {
+            predicate = p_and(predicate, args_predicates[0]);
+        }
         Expr new_pred = mutate(op->predicate);
         Stmt stmt = op->with(new_values, new_args, new_pred);
         if (predicate.defined()) {
