@@ -11,6 +11,11 @@
 
 using namespace Halide;
 
+// MSVC doesn't define this by default
+#ifndef M_PI
+#define M_PI 3.14159265358979310000
+#endif
+
 class IIRCascade : public Generator<IIRCascade> {
 public:
     GeneratorParam<int> sections{"sections", 8};
