@@ -62,14 +62,14 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    {
+    for (auto store_in : {MemoryType::Heap, MemoryType::Register}) {
         count = 0;
         Func f, g;
 
         f(x) = call_counter(x, 0);
         g(x) = f(x) + f(x - 1);
 
-        f.store_root().compute_at(g, x);
+        f.store_root().compute_at(g, x).store_in(store_in);
 
         // Test that sliding window works when specializing.
         g.specialize(g.output_buffer().dim(0).min() == 0);

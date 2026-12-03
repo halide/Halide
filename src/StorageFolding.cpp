@@ -23,7 +23,8 @@ using std::map;
 using std::string;
 using std::vector;
 
-// Count the number of producers of a particular func.
+// Count the most producers of a particular func on any one path through the
+// Stmt. The two branches of an if, e.g. two specializations, are separate paths.
 class CountProducers : public IRVisitor {
     const std::string &name;
 
@@ -33,6 +34,17 @@ class CountProducers : public IRVisitor {
         } else {
             IRVisitor::visit(op);
         }
+    }
+
+    void visit(const IfThenElse *op) override {
+        int before = count;
+        op->then_case.accept(this);
+        int then_count = count;
+        count = before;
+        if (op->else_case.defined()) {
+            op->else_case.accept(this);
+        }
+        count = std::max(count, then_count);
     }
 
     using IRVisitor::visit;
@@ -563,6 +575,56 @@ class AttemptStorageFoldingOfFunction : public IRMutator {
             }
         }
         return op;
+    }
+
+    // Both branches of an if that each produce the func, e.g. two
+    // specializations, share one allocation, so they must fold it identically.
+    Stmt visit(const IfThenElse *op) override {
+        if (!op->else_case.defined() ||
+            count_producers(op->then_case, func.name()) == 0 ||
+            count_producers(op->else_case, func.name()) == 0) {
+            return IRMutator::visit(op);
+        }
+        vector<Fold> before = std::move(dims_folded);
+        bool marker_before = found_sliding_marker;
+
+        dims_folded.clear();
+        Stmt then_case = mutate(op->then_case);
+        vector<Fold> then_folds = std::move(dims_folded);
+        bool then_marker = found_sliding_marker;
+
+        dims_folded.clear();
+        found_sliding_marker = marker_before;
+        Stmt else_case = mutate(op->else_case);
+        vector<Fold> else_folds = std::move(dims_folded);
+
+        auto same_folds = [](const vector<Fold> &a, const vector<Fold> &b) {
+            auto key = [](const vector<Fold> &folds) {
+                map<int, Expr> m;
+                for (const Fold &f : folds) {
+                    m.emplace(f.dim, f.factor);
+                }
+                return m;
+            };
+            map<int, Expr> ka = key(a), kb = key(b);
+            return ka.size() == kb.size() &&
+                   std::equal(ka.begin(), ka.end(), kb.begin(),
+                              [](const auto &x, const auto &y) {
+                                  return x.first == y.first && can_prove(x.second == y.second);
+                              });
+        };
+
+        dims_folded = std::move(before);
+        if (!same_folds(then_folds, else_folds)) {
+            debug(3) << "Not folding " << func.name()
+                     << " because the branches of an if would fold it differently\n";
+            found_sliding_marker = marker_before;
+            return op;
+        }
+        found_sliding_marker |= then_marker;
+        dims_folded.insert(dims_folded.end(), then_folds.begin(), then_folds.end());
+        dims_folded.insert(dims_folded.end(), else_folds.begin(), else_folds.end());
+        return IfThenElse::make(op->condition, then_case, else_case);
     }
 
     Stmt visit(const Block *op) override {
