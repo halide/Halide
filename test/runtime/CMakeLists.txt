@@ -24,7 +24,7 @@ function(_set_target_options NAME)
 endfunction()
 
 function(halide_define_runtime_internal_test NAME)
-    add_executable(runtime_internal_${NAME} ${NAME}.cpp $<TARGET_OBJECTS:runtime_internal_common>)
+    add_executable(runtime_internal_${NAME} ${NAME}.cpp ${ARGN} $<TARGET_OBJECTS:runtime_internal_common>)
     _set_target_options(runtime_internal_${NAME})
     target_link_libraries(runtime_internal_${NAME} PRIVATE Halide::Test)
     add_halide_test(runtime_internal_${NAME} GROUPS runtime_internal)
@@ -61,6 +61,9 @@ if (NOT MSVC)
 
     # pointer_table.cpp
     halide_define_runtime_internal_test(pointer_table)
+
+    # profiler_report.cpp
+    halide_define_runtime_internal_test(profiler_report "${Halide_SOURCE_DIR}/src/runtime/profiler_common.cpp")
 
     # string_storage.cpp
     halide_define_runtime_internal_test(string_storage)
