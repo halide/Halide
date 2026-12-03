@@ -529,6 +529,48 @@ int main(int argc, char **argv) {
         }
     }
 
+    {
+        // f slides over the unrolled loop over the rows of g, which is later
+        // slid itself over the split rows of h. That moves the bounds of g's
+        // loop, so a window for f baked from the old bounds would be stale.
+        const int w = 15, h = 15;
+        Var x("x"), y("y"), yo("yo"), yi("yi");
+        Func in("in"), f("f"), g("g"), out_f("out_f");
+        in(x, y) = x * 3 + y * 5;
+        f(x, y) = in(x, y);
+        g(x, y) = f(7, y / 2 - 1) * 2 + f(7, y / 2 + 1) + f(7, y / 2 + 2);
+        Expr xx = (select(x < 5, 0, 2) + x) / 2;
+        out_f(x, y) = g(xx + 1, y / 2 + 1) * 2 + g(x / 2 + 2, y / 2 + 1) + g(x / 2 + 1, y / 2 - 2);
+        in.compute_root();
+        out_f.split(y, yo, yi, 4, TailStrategy::GuardWithIf);
+        f.hoist_storage_root().store_at(out_f, Var::outermost()).compute_at(g, y);
+        g.hoist_storage_root()
+            .store_at(out_f, Var::outermost())
+            .compute_at(out_f, x)
+            .slide(out_f, y)
+            .unroll(y, 2, TailStrategy::GuardWithIf);
+
+        Buffer<int> out = out_f.realize({w, h});
+        auto fdiv = [](int a, int b) { return (a - (((a % b) + b) % b)) / b; };
+        auto g_ref = [&](int i, int j) {
+            auto f_ref = [](int i, int j) { return i * 3 + j * 5; };
+            return f_ref(7, fdiv(j, 2) - 1) * 2 + f_ref(7, fdiv(j, 2) + 1) + f_ref(7, fdiv(j, 2) + 2);
+        };
+        for (int j = 0; j < h; j++) {
+            for (int i = 0; i < w; i++) {
+                int ii = fdiv((i < 5 ? 0 : 2) + i, 2);
+                int jj = fdiv(j, 2);
+                int correct = g_ref(ii + 1, jj + 1) * 2 + g_ref(fdiv(i, 2) + 2, jj + 1) +
+                              g_ref(fdiv(i, 2) + 1, jj - 2);
+                if (out(i, j) != correct) {
+                    printf("Sliding inside a rewritten loop: out_f(%d, %d) = %d instead of %d\n",
+                           i, j, out(i, j), correct);
+                    return 1;
+                }
+            }
+        }
+    }
+
     // The rest of this file is the scheduling mistakes the directive rejects.
     // Each of them would otherwise slide a window over values that aren't
     // there any more, or quietly not slide at all.
