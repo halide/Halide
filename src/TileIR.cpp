@@ -169,14 +169,18 @@ uint32_t TypeTable::add_partition_view(const std::vector<int32_t> &tile_shape,
     return intern(entry);
 }
 
+namespace {
+
 // Round up to the next power of two. Returns x if already a power of two.
-static int64_t next_power_of_two(int64_t x) {
+int64_t next_power_of_two(int64_t x) {
     int64_t p = 1;
     while (p < x) {
         p *= 2;
     }
     return p;
 }
+
+}  // namespace
 
 uint32_t TypeTable::get_type_idx(const Halide::Type &t) {
     // In Tile IR, all values are tiles. Scalar Halide types map to

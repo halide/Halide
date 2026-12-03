@@ -1871,11 +1871,13 @@ private:
         } else if (!emit_bit_permute_shuffle(op)) {
             // General shuffle: extract each element and concatenate them.
             std::vector<uint32_t> vec_ids;
+            vec_ids.reserve(op->vectors.size());
             for (const Expr &v : op->vectors) {
                 vec_ids.push_back(codegen(v));
             }
             Halide::Type elem_t = op->type.element_of();
             std::vector<uint32_t> elems;
+            elems.reserve(op->indices.size());
             for (int idx : op->indices) {
                 size_t vec = 0;
                 while (idx >= op->vectors[vec].type().lanes()) {

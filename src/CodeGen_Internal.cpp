@@ -535,9 +535,18 @@ Expr lower_mux(const Call *mux) {
 // An implementation of rounding to nearest integer with ties to even to use for
 // Halide::round. Written to avoid all use of c standard library functions so
 // that it's cleanly vectorizable and a safe fallback on all platforms.
-Expr lower_round_to_nearest_ties_to_even(const Expr &x) {
-    Type bits_type = x.type().with_code(halide_type_uint);
-    Type int_type = x.type().with_code(halide_type_int);
+Expr lower_round_to_nearest_ties_to_even(const Expr &input) {
+    Type bits_type = input.type().with_code(halide_type_uint);
+    Type int_type = input.type().with_code(halide_type_int);
+
+    // Floats this large are already integers (and may not fit in int_type),
+    // and NaNs and infinities round to themselves.
+    int mantissa_bits = input.type().is_bfloat()  ? 7 :
+                        input.type().bits() == 16 ? 10 :
+                        input.type().bits() == 32 ? 23 :
+                                                    52;
+    Expr already_integer = !(abs(input) < make_const(input.type(), (double)(1LL << mantissa_bits)));
+    Expr x = select(already_integer, make_zero(input.type()), input);
 
     // Make one half with the same sign as x
     Expr sign_bit = reinterpret(bits_type, x) & (cast(bits_type, 1) << (x.type().bits() - 1));
@@ -558,7 +567,7 @@ Expr lower_round_to_nearest_ties_to_even(const Expr &x) {
     // If it was a tie, and the result is odd, we should have rounded in the
     // other direction.
     Expr correction = reinterpret(x.type(), odd & tie & one);
-    return common_subexpression_elimination(a - correction);
+    return common_subexpression_elimination(select(already_integer, input, a - correction));
 }
 
 Expr lower_round_half_away_from_zero(const Expr &x) {

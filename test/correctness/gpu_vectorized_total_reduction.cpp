@@ -9,6 +9,10 @@ int main(int argc, char **argv) {
         printf("[SKIP] No GPU target enabled.\n");
         return 0;
     }
+    if (target.has_feature(Target::Metal) || target.has_feature(Target::WebGPU)) {
+        printf("[SKIP] Atomics are not supported on Metal or WebGPU.\n");
+        return 0;
+    }
 
     for (int n : {3, 6, 12, 16}) {
         for (int op = 0; op < 3; op++) {

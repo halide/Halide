@@ -4,6 +4,12 @@
 using namespace Halide;
 
 int main(int argc, char **argv) {
+    Target t = get_jit_target_from_environment();
+    const bool cuda = t.has_feature(Target::CUDA) || t.has_feature(Target::CUDATileIR);
+    if (t.has_gpu_feature() && !cuda) {
+        printf("[SKIP] Only CUDA and the CPU are supported.\n");
+        return 0;
+    }
 
     std::mt19937 rng;
 
@@ -43,8 +49,7 @@ int main(int argc, char **argv) {
 
     wrap.bound(i, 0, N).bound(j, 0, N);
 
-    Target t = get_jit_target_from_environment();
-    if (t.has_gpu_feature()) {
+    if (cuda) {
         Var ji{"ji"}, ii{"ii"};
         RVar ki{"ki"}, ko{"ko"};
         wrap.gpu_tile(j, i, ji, ii, 32, 16);

@@ -78,12 +78,21 @@ add_halide_library(
     PARAMS size=1024 A.type=uint8 B.type=uint8 out.type=int32
 )
 
+# Tile IR optimization hints only apply on the exact architecture they name.
+add_halide_library(
+    mat_mul_tileir
+    FROM mat_mul.generator
+    GENERATOR mat_mul
+    FEATURES cuda cuda_capability_120 cuda_tile_ir
+    PARAMS size=1024 A.type=float16 B.type=float16 out.type=float32
+)
+
 # Main executable
 add_executable(cuda_mat_mul runner.cpp)
 target_link_libraries(
     cuda_mat_mul
     PRIVATE
-    mat_mul mat_mul_f16 mat_mul_f16_acc16 mat_mul_bf16 mat_mul_u8 Halide::Halide Halide::Tools
+    mat_mul mat_mul_f16 mat_mul_f16_acc16 mat_mul_bf16 mat_mul_u8 mat_mul_tileir Halide::Halide Halide::Tools
     CUDA::cudart CUDA::cublas
 )
 

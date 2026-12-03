@@ -139,8 +139,8 @@ protected:
         if (loop->device_api == DeviceAPI::CUDATileIR) {
             // A Tile IR block's thread loops have become tile operations.
             // tileiras chooses the kernel's actual thread count.
-            for (int i = 0; i < 3; i++) {
-                bounds.num_threads[i] = 1;
+            for (Expr &n : bounds.num_threads) {
+                n = 1;
             }
         }
         debug(2) << "Kernel bounds: ("

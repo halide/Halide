@@ -557,6 +557,7 @@ tests(
     target.cpp
     target_query.cpp
     thread_id_outside_block_id.cpp
+    tile_ir_matmul.cpp
     tiled_matmul_errors.cpp
     too_many_args.cpp
     tracing.cpp

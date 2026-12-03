@@ -195,12 +195,15 @@ int main(int argc, char **argv) {
             },
             gemm_ex(CUDA_R_16F, CUDA_R_32F, CUBLAS_COMPUTE_32F, &alpha, &beta));
 
-        failures += !row<float16_t, float>(
-            "f16 -> f32 (tile IR)", size, 4,
-            [](halide_buffer_t *A, halide_buffer_t *B, halide_buffer_t *C) {
-                return mat_mul_tileir(A, B, C);
-            },
-            gemm_ex(CUDA_R_16F, CUDA_R_32F, CUBLAS_COMPUTE_32F, &alpha, &beta));
+        // The Tile IR schedule is compiled for compute capability 12.0.
+        if (ver >= 120) {
+            failures += !row<float16_t, float>(
+                "f16 -> f32 (tile IR)", size, 4,
+                [](halide_buffer_t *A, halide_buffer_t *B, halide_buffer_t *C) {
+                    return mat_mul_tileir(A, B, C);
+                },
+                gemm_ex(CUDA_R_16F, CUDA_R_32F, CUBLAS_COMPUTE_32F, &alpha, &beta));
+        }
 
         failures += !row<bfloat16_t, float>(
             "bf16 -> f32", size, 4,
