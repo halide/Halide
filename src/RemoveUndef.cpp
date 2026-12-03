@@ -14,7 +14,27 @@ namespace {
 
 class RemoveUndef : public IRMutator {
 public:
+    // The condition under which the Expr being mutated is defined, or an
+    // undefined Expr if it is unconditionally defined.
     Expr predicate;
+
+    // Set when the node being mutated depends on an undef value and
+    // must be removed. The mutated node is then meaningless.
+    bool depends_on_undef = false;
+
+    // Mutate a node, returning an undefined node if it depends on an
+    // undef value.
+    template<typename T>
+    T mutate_if_defined(const T &node) {
+        bool outer = depends_on_undef;
+        depends_on_undef = false;
+        T result = mutate(node);
+        if (depends_on_undef) {
+            result = T();
+        }
+        depends_on_undef = outer;
+        return result;
+    }
 
 private:
     using IRMutator::visit;
@@ -23,110 +43,16 @@ private:
 
     Expr visit(const Variable *op) override {
         if (dead_vars.contains(op->name)) {
-            return Expr();
-        } else {
-            return op;
+            depends_on_undef = true;
         }
+        return op;
     }
 
-    template<typename T>
-    Expr mutate_binary_operator(const T *op) {
-        Expr a = mutate(op->a);
-        if (!a.defined()) {
-            return Expr();
+    Expr visit(const Call *op) override {
+        if (op->is_intrinsic(Call::undef)) {
+            depends_on_undef = true;
         }
-        Expr b = mutate(op->b);
-        if (!b.defined()) {
-            return Expr();
-        }
-        if (a.same_as(op->a) &&
-            b.same_as(op->b)) {
-            return op;
-        } else {
-            return T::make(std::move(a), std::move(b));
-        }
-    }
-
-    Expr visit(const Cast *op) override {
-        Expr value = mutate(op->value);
-        if (!value.defined()) {
-            return Expr();
-        }
-        if (value.same_as(op->value)) {
-            return op;
-        } else {
-            return Cast::make(op->type, std::move(value));
-        }
-    }
-
-    Expr visit(const Reinterpret *op) override {
-        Expr value = mutate(op->value);
-        if (!value.defined()) {
-            return Expr();
-        }
-        if (value.same_as(op->value)) {
-            return op;
-        } else {
-            return Reinterpret::make(op->type, std::move(value));
-        }
-    }
-
-    Expr visit(const Add *op) override {
-        return mutate_binary_operator(op);
-    }
-    Expr visit(const Sub *op) override {
-        return mutate_binary_operator(op);
-    }
-    Expr visit(const Mul *op) override {
-        return mutate_binary_operator(op);
-    }
-    Expr visit(const Div *op) override {
-        return mutate_binary_operator(op);
-    }
-    Expr visit(const Mod *op) override {
-        return mutate_binary_operator(op);
-    }
-    Expr visit(const Min *op) override {
-        return mutate_binary_operator(op);
-    }
-    Expr visit(const Max *op) override {
-        return mutate_binary_operator(op);
-    }
-    Expr visit(const EQ *op) override {
-        return mutate_binary_operator(op);
-    }
-    Expr visit(const NE *op) override {
-        return mutate_binary_operator(op);
-    }
-    Expr visit(const LT *op) override {
-        return mutate_binary_operator(op);
-    }
-    Expr visit(const LE *op) override {
-        return mutate_binary_operator(op);
-    }
-    Expr visit(const GT *op) override {
-        return mutate_binary_operator(op);
-    }
-    Expr visit(const GE *op) override {
-        return mutate_binary_operator(op);
-    }
-    Expr visit(const And *op) override {
-        return mutate_binary_operator(op);
-    }
-    Expr visit(const Or *op) override {
-        return mutate_binary_operator(op);
-    }
-
-    Expr visit(const Not *op) override {
-        Expr a = mutate(op->a);
-        if (!a.defined()) {
-            return Expr();
-        }
-        if (a.same_as(op->a)) {
-            return op;
-        } else {
-            return Not::make(a);
-        }
+        return IRMutator::visit(op);
     }
 
     // Logical and where undefined Exprs are considered true
@@ -155,19 +81,16 @@ private:
         Expr cond = mutate(op->condition);
         Expr old_predicate = predicate;
         predicate = Expr();
-        Expr t = mutate(op->true_value);
+        Expr t = mutate_if_defined(op->true_value);
         Expr t_predicate = predicate;
         predicate = Expr();
-        Expr f = mutate(op->false_value);
+        Expr f = mutate_if_defined(op->false_value);
         Expr f_predicate = predicate;
         predicate = old_predicate;
 
-        if (!cond.defined()) {
-            return Expr();
-        }
-
         if (!t.defined() && !f.defined()) {
-            return Expr();
+            depends_on_undef = true;
+            return op;
         }
 
         if (!t.defined()) {
@@ -199,75 +122,6 @@ private:
         }
     }
 
-    Expr visit(const Load *op) override {
-        Expr pred = mutate(op->predicate);
-        if (!pred.defined()) {
-            return Expr();
-        }
-        Expr index = mutate(op->index);
-        if (!index.defined()) {
-            return Expr();
-        }
-        return op->with(index, pred, op->alignment);
-    }
-
-    Expr visit(const Ramp *op) override {
-        Expr base = mutate(op->base);
-        if (!base.defined()) {
-            return Expr();
-        }
-        Expr stride = mutate(op->stride);
-        if (!stride.defined()) {
-            return Expr();
-        }
-        if (base.same_as(op->base) &&
-            stride.same_as(op->stride)) {
-            return op;
-        } else {
-            return Ramp::make(base, stride, op->lanes);
-        }
-    }
-
-    Expr visit(const Broadcast *op) override {
-        Expr value = mutate(op->value);
-        if (!value.defined()) {
-            return Expr();
-        }
-        if (value.same_as(op->value)) {
-            return op;
-        } else {
-            return Broadcast::make(value, op->lanes);
-        }
-    }
-
-    Expr visit(const Call *op) override {
-        if (op->is_intrinsic(Call::undef)) {
-            return Expr();
-        }
-
-        vector<Expr> new_args(op->args.size());
-        bool changed = false;
-
-        // Mutate the args
-        for (size_t i = 0; i < op->args.size(); i++) {
-            Expr old_arg = op->args[i];
-            Expr new_arg = mutate(old_arg);
-            if (!new_arg.defined()) {
-                return Expr();
-            }
-            if (!new_arg.same_as(old_arg)) {
-                changed = true;
-            }
-            new_args[i] = new_arg;
-        }
-
-        if (!changed) {
-            return op;
-        } else {
-            return op->with(new_args);
-        }
-    }
-
     template<typename LetOrLetStmt>
     auto visit_let(const LetOrLetStmt *op) -> decltype(op->body) {
         // Visit an entire chain of lets in a single method to conserve stack space.
@@ -284,23 +138,16 @@ private:
 
         decltype(op->body) result;
         do {
-            frames.emplace_back(op, mutate(op->value), dead_vars);
+            frames.emplace_back(op, mutate_if_defined(op->value), dead_vars);
             result = op->body;
         } while ((op = result.template as<LetOrLetStmt>()));
 
         result = mutate(result);
 
-        if (result.defined()) {
-            for (const auto &frame : reverse_view(frames)) {
-                if (!frame.new_value.defined()) {
-                    continue;
-                }
+        for (const auto &frame : reverse_view(frames)) {
+            if (frame.new_value.defined()) {
                 predicate = substitute(frame.op->name, frame.new_value, predicate);
-                if (frame.new_value.same_as(frame.op->value) && result.same_as(frame.op->body)) {
-                    result = frame.op;
-                } else {
-                    result = LetOrLetStmt::make(frame.op->name, std::move(frame.new_value), result);
-                }
+                result = frame.op->with(frame.new_value, result);
             }
         }
 
@@ -315,98 +162,27 @@ private:
         return visit_let(op);
     }
 
-    Stmt visit(const AssertStmt *op) override {
-        Expr condition = mutate(op->condition);
-        if (!condition.defined()) {
-            return Stmt();
-        }
-
-        Expr message = mutate(op->message);
-        if (!message.defined()) {
-            return Stmt();
-        }
-
-        if (condition.same_as(op->condition) && message.same_as(op->message)) {
-            return op;
-        } else {
-            return AssertStmt::make(condition, message);
-        }
-    }
-
-    Stmt visit(const ProducerConsumer *op) override {
-        Stmt body = mutate(op->body);
-        if (!body.defined()) {
-            return Stmt();
-        }
-        return op->with(body);
-    }
-
-    Stmt visit(const For *op) override {
-        Expr min = mutate(op->min);
-        if (!min.defined()) {
-            return Stmt();
-        }
-        Expr max = mutate(op->max);
-        if (!max.defined()) {
-            return Stmt();
-        }
-        Stmt body = mutate(op->body);
-        if (!body.defined()) {
-            return Stmt();
-        }
-        return op->with(min, max, body);
-    }
-
     Stmt visit(const Store *op) override {
         predicate = Expr();
-
-        Expr pred = mutate(op->predicate);
-        Expr value = mutate(op->value);
-        if (!value.defined()) {
-            return Stmt();
-        }
-
-        Expr index = mutate(op->index);
-        if (!index.defined()) {
-            return Stmt();
-        }
-
+        Stmt stmt = IRMutator::visit(op);
         if (predicate.defined()) {
-            // This becomes a conditional store
-            Stmt stmt = IfThenElse::make(predicate, op->with(value, index, pred, op->alignment));
+            stmt = IfThenElse::make(predicate, stmt);
             predicate = Expr();
-            return stmt;
-        } else if (pred.same_as(op->predicate) &&
-                   value.same_as(op->value) &&
-                   index.same_as(op->index)) {
-            return op;
-        } else {
-            return op->with(value, index, pred, op->alignment);
         }
+        return stmt;
     }
 
     Stmt visit(const Provide *op) override {
-        predicate = Expr();
-
-        vector<Expr> new_args(op->args.size());
-        vector<Expr> new_values(op->values.size());
+        vector<Expr> new_args;
         vector<Expr> args_predicates;
-        vector<Expr> values_predicates;
-        bool changed = false;
-
-        // Mutate the args
-        for (size_t i = 0; i < op->args.size(); i++) {
-            Expr old_arg = op->args[i];
+        for (const Expr &arg : op->args) {
             predicate = Expr();
-            Expr new_arg = mutate(old_arg);
-            if (!new_arg.defined()) {
-                return Stmt();
-            }
+            new_args.push_back(mutate(arg));
             args_predicates.push_back(predicate);
-            if (!new_arg.same_as(old_arg)) {
-                changed = true;
-            }
-            new_args[i] = new_arg;
+        }
+
+        if (depends_on_undef) {
+            return op;
         }
 
         for (size_t i = 1; i < args_predicates.size(); i++) {
@@ -416,25 +192,22 @@ private:
                 << "  Condition " << i << ": " << args_predicates[i] << "\n";
         }
 
-        bool all_values_undefined = true;
-        for (size_t i = 0; i < op->values.size(); i++) {
-            Expr old_value = op->values[i];
+        vector<Expr> new_values;
+        vector<Expr> values_predicates;
+        for (const Expr &value : op->values) {
             predicate = Expr();
-            Expr new_value = mutate(old_value);
-            if (!new_value.defined()) {
-                new_value = undef(old_value.type());
-            } else {
-                all_values_undefined = false;
+            Expr new_value = mutate_if_defined(value);
+            if (new_value.defined()) {
                 values_predicates.push_back(predicate);
+                new_values.push_back(new_value);
+            } else {
+                new_values.push_back(undef(value.type()));
             }
-            if (!new_value.same_as(old_value)) {
-                changed = true;
-            }
-            new_values[i] = new_value;
         }
 
-        if (all_values_undefined) {
-            return Stmt();
+        if (values_predicates.empty()) {
+            depends_on_undef = true;
+            return op;
         }
 
         for (size_t i = 1; i < values_predicates.size(); i++) {
@@ -444,89 +217,17 @@ private:
                 << "  Condition " << i << ": " << values_predicates[i] << "\n";
         }
 
+        predicate = values_predicates[0];
+        if (!args_predicates.empty()) {
+            predicate = p_and(predicate, args_predicates[0]);
+        }
         Expr new_pred = mutate(op->predicate);
-
+        Stmt stmt = op->with(new_values, new_args, new_pred);
         if (predicate.defined()) {
-            Stmt stmt = IfThenElse::make(predicate, op->with(new_values, new_args, new_pred));
+            stmt = IfThenElse::make(predicate, stmt);
             predicate = Expr();
-            return stmt;
-        } else if (!changed && new_pred.same_as(op->predicate)) {
-            return op;
-        } else {
-            return op->with(new_values, new_args, new_pred);
         }
-    }
-
-    Stmt visit(const Allocate *op) override {
-        std::vector<Expr> new_extents;
-        bool all_extents_unmodified = true;
-        for (size_t i = 0; i < op->extents.size(); i++) {
-            new_extents.push_back(mutate(op->extents[i]));
-            if (!new_extents.back().defined()) {
-                return Stmt();
-            }
-            all_extents_unmodified &= new_extents[i].same_as(op->extents[i]);
-        }
-        Stmt body = mutate(op->body);
-        if (!body.defined()) {
-            return Stmt();
-        }
-
-        Expr condition = mutate(op->condition);
-        if (!condition.defined()) {
-            return Stmt();
-        }
-
-        Expr new_expr;
-        if (op->new_expr.defined()) {
-            new_expr = mutate(op->new_expr);
-        }
-
-        if (all_extents_unmodified &&
-            body.same_as(op->body) &&
-            condition.same_as(op->condition) &&
-            new_expr.same_as(op->new_expr)) {
-            return op;
-        } else {
-            return Allocate::make(op->name, op->type, op->memory_type,
-                                  new_extents, condition, body, new_expr,
-                                  op->free_function, op->padding);
-        }
-    }
-
-    Stmt visit(const Free *op) override {
-        return op;
-    }
-
-    Stmt visit(const Realize *op) override {
-        Region new_bounds(op->bounds.size());
-
-        // Mutate the bounds
-        for (size_t i = 0; i < op->bounds.size(); i++) {
-            Expr old_min = op->bounds[i].min;
-            Expr old_extent = op->bounds[i].extent;
-            Expr new_min = mutate(old_min);
-            if (!new_min.defined()) {
-                return Stmt();
-            }
-            Expr new_extent = mutate(old_extent);
-            if (!new_extent.defined()) {
-                return Stmt();
-            }
-            new_bounds[i] = Range(new_min, new_extent);
-        }
-
-        Stmt body = mutate(op->body);
-        if (!body.defined()) {
-            return Stmt();
-        }
-
-        Expr condition = mutate(op->condition);
-        if (!condition.defined()) {
-            return Stmt();
-        }
-
-        return op->with(new_bounds, condition, body);
+        return stmt;
     }
 
     Stmt visit(const Block *op) override {
@@ -536,57 +237,39 @@ private:
         new_stmts.reserve(stmts.size());
         bool unchanged = true;
         for (const Stmt &s : stmts) {
-            Stmt new_s = mutate(s);
+            Stmt new_s = mutate_if_defined(s);
             unchanged &= new_s.same_as(s);
             if (new_s.defined()) {
                 new_stmts.push_back(std::move(new_s));
             }
         }
 
-        if (unchanged) {
+        if (new_stmts.empty()) {
+            depends_on_undef = true;
+            return op;
+        } else if (unchanged) {
             return op;
         } else {
-            // Returns an undefined Stmt if everything was removed.
             return Block::make(new_stmts);
         }
     }
 
     Stmt visit(const IfThenElse *op) override {
         Expr condition = mutate(op->condition);
-        if (!condition.defined()) {
-            return Stmt();
-        }
-        Stmt then_case = mutate(op->then_case);
-        Stmt else_case = mutate(op->else_case);
+        Stmt then_case = mutate_if_defined(op->then_case);
+        Stmt else_case = mutate_if_defined(op->else_case);
 
         if (!then_case.defined() && !else_case.defined()) {
-            return Stmt();
+            depends_on_undef = true;
+            return op;
         }
 
         if (!then_case.defined()) {
             condition = Not::make(condition);
-            then_case = else_case;
-            else_case = Stmt();
+            std::swap(then_case, else_case);
         }
 
-        if (condition.same_as(op->condition) &&
-            then_case.same_as(op->then_case) &&
-            else_case.same_as(op->else_case)) {
-            return op;
-        } else {
-            return IfThenElse::make(condition, then_case, else_case);
-        }
-    }
-
-    Stmt visit(const Evaluate *op) override {
-        Expr v = mutate(op->value);
-        if (!v.defined()) {
-            return Stmt();
-        } else if (v.same_as(op->value)) {
-            return op;
-        } else {
-            return Evaluate::make(v);
-        }
+        return op->with(condition, then_case, else_case);
     }
 };
 
@@ -594,7 +277,7 @@ private:
 
 Stmt remove_undef(Stmt s) {
     RemoveUndef r;
-    s = r(s);
+    s = r.mutate_if_defined(s);
     internal_assert(!r.predicate.defined())
         << "Undefined expression leaked outside of a Store node: "
         << r.predicate << "\n";
