@@ -44,12 +44,17 @@ public:
 
 // Run one generation into `outdir` with the given offset. Used by the --gen
 // child process. HL_CACHE_DIR is inherited from the parent's environment.
-int generate_one(const std::string &outdir, const std::string &offset, bool coff = false) {
+int generate_one(const std::string &outdir, const std::string &offset, bool coff = false,
+                 const std::string &target_override = "") {
     Internal::ExecuteGeneratorArgs args;
     args.output_dir = outdir;
     args.output_types = {coff ? OutputFileType::static_library : OutputFileType::object,
                          OutputFileType::c_header};
-    args.targets = {coff ? Target("x86-64-windows-no_runtime") : get_host_target()};
+    if (!target_override.empty()) {
+        args.targets = {Target(target_override)};
+    } else {
+        args.targets = {coff ? Target("x86-64-windows-no_runtime") : get_host_target()};
+    }
     args.generator_name = "cache_add";
     args.generator_params = {{"offset", offset}};
 #ifdef HALIDE_WITH_EXCEPTIONS
@@ -126,6 +131,9 @@ int main(int argc, char **argv) {
     }
     if (argc == 5 && std::string(argv[1]) == "--gen" && std::string(argv[4]) == "--coff") {
         return generate_one(argv[2], argv[3], true);
+    }
+    if (argc == 6 && std::string(argv[1]) == "--gen" && std::string(argv[4]) == "--target") {
+        return generate_one(argv[2], argv[3], false, argv[5]);
     }
 
     const std::string self = fs::absolute(argv[0]).string();
@@ -250,6 +258,64 @@ int main(int argc, char **argv) {
         check(read_all(archive) == sentinel);
         check(Internal::run_process({self, "--gen", coff_dir.string(), "2", "--coff"}) == 0);
         check(!read_all(archive).empty() && read_all(archive) != sentinel);
+    }
+
+    if (Target("arm-64-ios-no_runtime").supported()) {
+        // Deployment target env var is part of the cache key when no OS version
+        // is set on the Target, and ignored when one is explicitly set.
+        const fs::path ios_cache = tmp / "ios-cache";
+        const fs::path ios_entries = ios_cache / "entries";
+        fs::create_directories(ios_cache);
+        set_cache_dir(ios_cache.string());
+
+        const auto run_ios = [&](const std::string &sub, const std::string &target_str, fs::path &out_obj) -> int {
+            const fs::path outdir = tmp / sub;
+            fs::create_directories(outdir);
+            out_obj = outdir / "cache_add.o";
+            return Internal::run_process({self, "--gen", outdir.string(), "1", "--target", target_str});
+        };
+
+        set_env("IPHONEOS_DEPLOYMENT_TARGET", "14.0");
+        fs::path ios_a;
+        check(run_ios("ios-a", "arm-64-ios-no_runtime", ios_a) == 0);
+        check(fs::exists(ios_a));
+        const fs::path ios_blob = find_blob(ios_entries, OutputFileType::object);
+        check(!ios_blob.empty());
+        {
+            std::ofstream f(ios_blob, std::ios::binary | std::ios::trunc);
+            f.write((const char *)sentinel.data(), sentinel.size());
+        }
+        // Same env var -> cache hit.
+        fs::path ios_b;
+        check(run_ios("ios-b", "arm-64-ios-no_runtime", ios_b) == 0);
+        check(read_all(ios_b) == sentinel);
+        // Different env var -> cache miss.
+        set_env("IPHONEOS_DEPLOYMENT_TARGET", "16.0");
+        fs::path ios_c;
+        check(run_ios("ios-c", "arm-64-ios-no_runtime", ios_c) == 0);
+        check(read_all(ios_c) != sentinel);
+
+        // Explicit OS version on the Target overrides the env var, so changing
+        // IPHONEOS_DEPLOYMENT_TARGET must still produce a cache hit.
+        const fs::path ios_explicit_cache = tmp / "ios-explicit-cache";
+        const fs::path ios_explicit_entries = ios_explicit_cache / "entries";
+        fs::create_directories(ios_explicit_cache);
+        set_cache_dir(ios_explicit_cache.string());
+        set_env("IPHONEOS_DEPLOYMENT_TARGET", "15.0");
+        fs::path ios_exp_a;
+        check(run_ios("ios-exp-a", "arm-64-ios14.0-no_runtime", ios_exp_a) == 0);
+        check(fs::exists(ios_exp_a));
+        const fs::path exp_blob = find_blob(ios_explicit_entries, OutputFileType::object);
+        check(!exp_blob.empty());
+        {
+            std::ofstream f(exp_blob, std::ios::binary | std::ios::trunc);
+            f.write((const char *)sentinel.data(), sentinel.size());
+        }
+        set_env("IPHONEOS_DEPLOYMENT_TARGET", "17.0");
+        fs::path ios_exp_b;
+        check(run_ios("ios-exp-b", "arm-64-ios14.0-no_runtime", ios_exp_b) == 0);
+        check(read_all(ios_exp_b) == sentinel);
+        set_env("IPHONEOS_DEPLOYMENT_TARGET", "");
     }
 
     fs::remove_all(tmp);
