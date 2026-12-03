@@ -27,7 +27,7 @@ void Encoder::write_varint(uint64_t val) {
 
 void Encoder::write_signed_varint(int64_t val) {
     uint64_t uval = (static_cast<uint64_t>(val) << 1) ^
-                     static_cast<uint64_t>(val >> 63);
+                    static_cast<uint64_t>(val >> 63);
     write_varint(uval);
 }
 
@@ -94,20 +94,38 @@ uint32_t TypeTable::add_scalar(const Halide::Type &t) {
         tag = TypeI1;
     } else if (t.is_int() || t.is_uint()) {
         switch (t.bits()) {
-        case 8: tag = TypeI8; break;
-        case 16: tag = TypeI16; break;
-        case 32: tag = TypeI32; break;
-        case 64: tag = TypeI64; break;
-        default: tag = TypeI32; break;
+        case 8:
+            tag = TypeI8;
+            break;
+        case 16:
+            tag = TypeI16;
+            break;
+        case 32:
+            tag = TypeI32;
+            break;
+        case 64:
+            tag = TypeI64;
+            break;
+        default:
+            tag = TypeI32;
+            break;
         }
     } else if (t.is_bfloat()) {
         tag = TypeBF16;
     } else if (t.is_float()) {
         switch (t.bits()) {
-        case 16: tag = TypeF16; break;
-        case 32: tag = TypeF32; break;
-        case 64: tag = TypeF64; break;
-        default: tag = TypeF32; break;
+        case 16:
+            tag = TypeF16;
+            break;
+        case 32:
+            tag = TypeF32;
+            break;
+        case 64:
+            tag = TypeF64;
+            break;
+        default:
+            tag = TypeF32;
+            break;
         }
     } else {
         tag = TypeI32;

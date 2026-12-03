@@ -415,8 +415,6 @@ target_sources(
     Solve.cpp
     SpirvIR.cpp
     SpirvIR.h
-    TileIR.cpp
-    TileIR.h
     SplitTuples.cpp
     StageStridedLoads.cpp
     StmtToHTML.cpp
@@ -427,6 +425,8 @@ target_sources(
     Substitute.cpp
     Target.cpp
     TargetQueryOps.cpp
+    TileIR.cpp
+    TileIR.h
     Tracing.cpp
     TrimNoOps.cpp
     Tuple.cpp
