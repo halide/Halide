@@ -1092,6 +1092,30 @@ int main(int argc, char **argv) {
         }
     }
 
+    {
+        // g's region is constant over h's y, so after sliding it's empty for
+        // the second unrolled iteration. The region of f inferred from that
+        // empty region has a negative extent.
+        Func f, g, h;
+        f(x, y) = x + 2 * y;
+        g(x, y) = f(x, 3 * y) + f(x, 3 * y + 1);
+        h(x, y) = g(x, 0) + g(x, 1) + y;
+        h.unroll(y, 2);
+        g.store_root().compute_at(h, x);
+        f.compute_at(g, Var::outermost());
+        Buffer<int> buf = h.realize({8, 8});
+        for (int j = 0; j < 8; j++) {
+            for (int i = 0; i < 8; i++) {
+                int correct = 4 * i + 16 + j;
+                if (buf(i, j) != correct) {
+                    printf("Negative extent: h(%d, %d) = %d instead of %d\n",
+                           i, j, buf(i, j), correct);
+                    return 1;
+                }
+            }
+        }
+    }
+
     printf("Success!\n");
     return 0;
 }
