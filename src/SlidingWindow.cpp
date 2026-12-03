@@ -104,6 +104,9 @@ struct SlideDecision {
     // The region required per iteration, before and after sliding.
     Interval old_bounds, new_bounds;
 
+    // Whether the region after sliding may be empty on some iterations.
+    bool may_be_empty = false;
+
     // If defined, the iteration the loop should rewind to so that the window
     // is warm by the time the real work starts. If undefined, new_bounds
     // instead contains a select that computes the whole region on the first
@@ -434,6 +437,8 @@ class SlidingWindowOnFunctionAndLoop : public IRMutator {
         }
 
         result.new_bounds = Interval(simplify(new_min), simplify(new_max));
+        result.may_be_empty = !can_prove(result.new_bounds.min <= result.new_bounds.max,
+                                         bounds_scope);
         return result;
     }
 
@@ -891,6 +896,45 @@ public:
           current_start(orig_loop_min) {
     }
 };
+// Bounds inferred from an empty region needn't lie within the region they
+// were inferred from, e.g. those of a non-monotonic index into a producer. So
+// inside a loop over which some Func's region may become empty, the regions
+// of other Funcs computed from it are clamped to their declarations enclosing
+// the loop, which are what their producers outside the loop provide.
+class ClampToEnclosingRegions : public IRMutator {
+    const set<string> &may_be_empty;
+    const Scope<Expr> &enclosing;
+    Scope<> depends_on_empty;
+
+    using IRMutator::visit;
+
+    Stmt visit(const LetStmt *op) override {
+        bool seed = may_be_empty.count(op->name) > 0;
+        bool depends = seed || expr_uses_vars(op->value, depends_on_empty);
+        ScopedBinding<> bind(depends, depends_on_empty, op->name);
+        Stmt body = mutate(op->body);
+        Expr value = op->value;
+        bool is_min = ends_with(op->name, ".min");
+        if (depends && !seed && (is_min || ends_with(op->name, ".max")) &&
+            enclosing.contains(op->name)) {
+            string alias = op->name + ".enclosing";
+            aliases.insert(op->name);
+            Expr outer = Variable::make(op->value.type(), alias);
+            value = is_min ? max(value, outer) : min(value, outer);
+        }
+        return op->with(value, body);
+    }
+
+public:
+    // The lets clamped, which must be aliased as <name>.enclosing at the top
+    // of the loop body.
+    set<string> aliases;
+
+    ClampToEnclosingRegions(const set<string> &may_be_empty, const Scope<Expr> &enclosing)
+        : may_be_empty(may_be_empty), enclosing(enclosing) {
+    }
+};
+
 // Update the loop variable referenced by prefetch directives.
 class SubstitutePrefetchVar : public IRMutator {
     const string &old_var;
@@ -1034,6 +1078,8 @@ class SlidingWindow : public IRMutator {
         // The values the lets rewritten by funcs that warm up on the first
         // iteration had before.
         map<string, pair<Expr, Expr>> first_iteration_values;
+        // The lets of slid regions that may be empty on some iterations.
+        set<string> may_be_empty;
         // The loop min before any warm-up iterations were prepended.
         // <loop>.loop_min follows the loop as we rewind it, so this gets a
         // name of its own.
@@ -1073,6 +1119,13 @@ class SlidingWindow : public IRMutator {
             body = slider(body);
             const SlideDecision &decision = slider.decision;
 
+            if (decision.slid() && decision.may_be_empty) {
+                string prefix = func.name() + ".s" + std::to_string(func.updates().size()) +
+                                "." + decision.dim;
+                may_be_empty.insert(prefix + ".min");
+                may_be_empty.insert(prefix + ".max");
+            }
+
             if (decision.warmup_start.defined()) {
                 // An earlier func may already have rewound the loop further
                 // than this, so keep the earlier of the two.
@@ -1105,6 +1158,14 @@ class SlidingWindow : public IRMutator {
                                          {func.name(), Variable::make(Int(32), name)},
                                          Call::Intrinsic);
                 body = Block::make(Evaluate::make(marker), body);
+            }
+        }
+
+        if (!may_be_empty.empty()) {
+            ClampToEnclosingRegions clamp(may_be_empty, let_values);
+            body = clamp(body);
+            for (const string &n : clamp.aliases) {
+                body = LetStmt::make(n + ".enclosing", Variable::make(Int(32), n), body);
             }
         }
 
