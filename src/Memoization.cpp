@@ -170,7 +170,7 @@ public:
     }
 
     // Fills in the uint8 allocation of size key_size named by key_name().
-    // Each value is stored at its offset rounded down to a multiple of its size.
+    // Values are stored largest first, so each is aligned to its size.
     Stmt generate_key() const {
         const std::string &function_name = function.origin_name();
         std::vector<Stmt> writes;
@@ -184,7 +184,7 @@ public:
         for (; index < header_size; index++) {
             writes.push_back(Store::make(key_name(), make_zero(UInt(8)), index));
         }
-        for (const auto &[key, value] : dependencies.dependencies) {
+        for (const auto &[key, value] : reverse_view(dependencies.dependencies)) {
             int size = key.first;
             writes.push_back(Store::make(key_name(), value, index / size));
             index += size;
