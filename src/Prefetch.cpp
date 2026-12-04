@@ -441,7 +441,7 @@ Stmt inject_prefetch(const Stmt &s, const map<string, Function> &env) {
     return InjectPrefetch(env, finder.buffers)(s);
 }
 
-Stmt reduce_prefetch_dimension(Stmt stmt, const Target &t) {
+Stmt reduce_prefetch_dimension(const Stmt &stmt, const Target &t) {
     // Hexagon can prefetch a 2D region in a single instruction.
     if (t.arch == Target::Hexagon) {
         return ReducePrefetchDimension(2)(stmt);

@@ -36,7 +36,7 @@ Stmt inject_prefetch(const Stmt &s, const std::map<std::string, Function> &env);
  * This keeps the 'max_dim' innermost dimensions and adds loops for the rest
  * of the dimensions. If maximum prefetched-byte-size is specified (depending
  * on the architecture), this also adds an outer loops that tile the prefetches. */
-Stmt reduce_prefetch_dimension(Stmt stmt, const Target &t);
+Stmt reduce_prefetch_dimension(const Stmt &stmt, const Target &t);
 
 /** Hoist all the prefetches in a Block to the beginning of the Block.
  * This generally only happens when a loop with prefetches is unrolled;

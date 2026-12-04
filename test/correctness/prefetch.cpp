@@ -606,13 +606,28 @@ int test_host_hvx() {
     const Target t("host-hvx");
     f.compile_to_module({input}, "", t).compile_to_buffer();
 
-    // Moving the same prefetch onto Hexagon should preserve the two-dimensional region.
-    f.hexagon();
-    Module m = f.compile_to_module({input}, "", t);
-    CollectPrefetches collect;
-    m.get_conceptual_stmt().accept(&collect);
-    if (!check({{Variable::make(Handle(), input.name()), wild<int>(), wild<int>(), 1, 1, wild<int>()}}, collect.prefetches)) {
+    // Offload the producer and prefetch its result in a host consumer.
+    Func g("g");
+    g(x, y) = f(x, y) + 1;
+    f.compute_root().hexagon();
+    g.prefetch(f, y, y, 2);
+    Module m = g.compile_to_module({input}, "", t);
+
+    CollectPrefetches host, hexagon;
+    m.functions().front().body.accept(&host);
+    for (const Module &submodule : m.submodules()) {
+        if (submodule.target().arch == Target::Hexagon) {
+            for (const auto &func : submodule.functions()) {
+                func.body.accept(&hexagon);
+            }
+        }
+    }
+    if (!check({{Variable::make(Handle(), f.name()), wild<int>(), 1, get_stride(t, 4)}}, host.prefetches) ||
+        !check({{Variable::make(Handle(), input.name()), wild<int>(), wild<int>(), 1, 1, wild<int>()}}, hexagon.prefetches)) {
         return 1;
+    }
+    if (Target("hexagon-32-noos-hvx").supported()) {
+        m.resolve_submodules().compile_to_buffer();
     }
     return 0;
 }
@@ -620,8 +635,8 @@ int test_host_hvx() {
 }  // anonymous namespace
 
 int main(int argc, char **argv) {
-    // These tests only lower, so we can also check the prefetch splitting of
-    // targets other than the host.
+    // These schedules have no .hexagon() loops. Only the native Hexagon target
+    // should produce range prefetches, even when the host target enables HVX.
     std::vector<Target> targets = {
         get_jit_target_from_environment(),
         Target("x86-64-linux"),
