@@ -57,7 +57,7 @@ bool check(const vector<vector<Expr>> &expected, vector<vector<Expr>> &result) {
 Expr get_max_byte_size(const Target &t) {
     // See \ref reduce_prefetch_dimension for max_byte_size
     Expr max_byte_size;
-    if (t.has_feature(Target::HVX)) {
+    if (t.arch == Target::Hexagon) {
         max_byte_size = Expr();
     } else if (t.arch == Target::ARM && t.bits == 64 &&
                (t.os == Target::MacOS || t.os == Target::IOS)) {
@@ -294,7 +294,7 @@ int test9(const Target &t) {
         Expr offset = wild<int>();
         Expr extent0 = 1;
         Expr stride0 = get_stride(t, 4);
-        if (t.has_feature(Target::HVX)) {
+        if (t.arch == Target::Hexagon) {
             Expr extent1 = 1;
             Expr stride1 = wild<int>();
             expected.push_back({base, offset, extent0, stride0, extent1, stride1});
@@ -340,7 +340,7 @@ int test10(const Target &t) {
         Expr base = Variable::make(Handle(), f.name());
         // The offset arg is a variable that is ticklish to get right, so just use a wildcard for matching
         Expr offset = wild<int>();
-        if (t.has_feature(Target::HVX)) {
+        if (t.arch == Target::Hexagon) {
             Expr extent0 = 4;
             Expr stride0 = get_stride(t, 4);
             Expr extent1 = 1;
@@ -390,7 +390,7 @@ int test11(const Target &t) {
         Expr base = Variable::make(Handle(), f.name());
         // The offset arg is a variable that is ticklish to get right, so just use a wildcard for matching
         Expr offset = wild<int>();
-        if (t.has_feature(Target::HVX)) {
+        if (t.arch == Target::Hexagon) {
             Expr extent0 = 4;
             Expr stride0 = get_stride(t, 4);
             Expr extent1 = 1;
@@ -456,7 +456,7 @@ int test12(const Target &t) {
         Expr base = Variable::make(Handle(), f.name());
         // The offset arg is a variable that is ticklish to get right, so just use a wildcard for matching
         Expr offset = wild<int>();
-        if (t.has_feature(Target::HVX)) {
+        if (t.arch == Target::Hexagon) {
             Expr extent0 = 16;
             Expr stride0 = get_stride(t, 4);
             Expr extent1 = 1;
@@ -491,7 +491,7 @@ int test13(const Target &t) {
     m.functions()[0].body.accept(&collect);
 
     vector<vector<Expr>> expected;
-    if (!t.has_feature(Target::HVX)) {
+    if (t.arch != Target::Hexagon) {
         expected.push_back({Variable::make(Handle(), in.name()), wild<int>(), 1, get_stride(t, 1)});
     } else {
         // The records' bytes, contiguous within the row.
@@ -563,7 +563,7 @@ int test14(const Target &t) {
     g.compute_at(f, yo);
     f.update().prefetch(in, yo, yo, 1, PrefetchBoundStrategy::NonFaulting);
 
-    if (t.has_feature(Target::HVX)) {
+    if (t.arch == Target::Hexagon) {
         // HVX prefetches 2D boxes: no row loops to check.
         return 0;
     }
@@ -595,11 +595,48 @@ int test14(const Target &t) {
     return 0;
 }
 
+int test_host_hvx() {
+    ImageParam input(Int(32), 2, "input");
+    Func f("f");
+    Var x("x"), y("y");
+    f(x, y) = input(x, y) * 2;
+    f.prefetch(input, y, y, 2);
+
+    // In #9496 the host LLVM backend rejected this prefetch during code generation.
+    const Target t("host-hvx");
+    f.compile_to_module({input}, "", t).compile_to_buffer();
+
+    // Offload the producer and prefetch its result in a host consumer.
+    Func g("g");
+    g(x, y) = f(x, y) + 1;
+    f.compute_root().hexagon();
+    g.prefetch(f, y, y, 2);
+    Module m = g.compile_to_module({input}, "", t);
+
+    CollectPrefetches host, hexagon;
+    m.functions().front().body.accept(&host);
+    for (const Module &submodule : m.submodules()) {
+        if (submodule.target().arch == Target::Hexagon) {
+            for (const auto &func : submodule.functions()) {
+                func.body.accept(&hexagon);
+            }
+        }
+    }
+    if (!check({{Variable::make(Handle(), f.name()), wild<int>(), 1, get_stride(t, 4)}}, host.prefetches) ||
+        !check({{Variable::make(Handle(), input.name()), wild<int>(), wild<int>(), 1, 1, wild<int>()}}, hexagon.prefetches)) {
+        return 1;
+    }
+    if (Target("hexagon-32-noos-hvx").supported()) {
+        m.resolve_submodules().compile_to_buffer();
+    }
+    return 0;
+}
+
 }  // anonymous namespace
 
 int main(int argc, char **argv) {
-    // These tests only lower, so we can also check the prefetch splitting of
-    // targets other than the host.
+    // These schedules have no .hexagon() loops. Only the native Hexagon target
+    // should produce range prefetches, even when the host target enables HVX.
     std::vector<Target> targets = {
         get_jit_target_from_environment(),
         Target("x86-64-linux"),
@@ -607,6 +644,7 @@ int main(int argc, char **argv) {
         Target("arm-64-linux"),
         Target("arm-64-macos"),
         Target("arm-64-ios"),
+        Target("hexagon-32-noos-hvx"),
     };
 
     using Fn = int (*)(const Target &t);
@@ -622,6 +660,10 @@ int main(int argc, char **argv) {
                 return result;
             }
         }
+    }
+
+    if (test_host_hvx() != 0) {
+        return 1;
     }
 
     printf("Success!\n");
