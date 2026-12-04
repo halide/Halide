@@ -147,6 +147,19 @@ int main() {
             })) {
             return 1;
         }
+
+        // Older files stored the final dimension order without an explicit-order
+        // flag. FlatBuffers omits the flag when it has its default value (false).
+        Func legacy("legacy");
+        legacy(x, y) = x + y;
+        legacy.reorder_storage(y, x);
+        legacy.function().schedule().storage_order_explicit() = false;
+        Pipeline legacy_output = round_trip(legacy);
+        if (!expect_user_error("legacy_storage_order", "reorder_storage", [&] {
+                legacy_output.compile_to_module({}, "legacy_output");
+            })) {
+            return 1;
+        }
     }
 
     // A corrupted buffer is still rejected: raising max_depth must not

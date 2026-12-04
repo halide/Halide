@@ -999,6 +999,7 @@ void Function::define_extern(const std::string &function_name,
         create_output_buffers(types, (int)args.size());
     }
     std::vector<Expr> values;
+    values.reserve(types.size());
     for (const Type &t : types) {
         values.push_back(undef(t));
     }
