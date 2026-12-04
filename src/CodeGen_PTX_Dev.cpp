@@ -854,6 +854,7 @@ void CodeGen_PTX_Dev::visit(const Load *op) {
     if (is_const_one(op->predicate) && r && is_const_one(r->stride) && r->lanes == 4 && op->type.bits() == 32) {
         ModulusRemainder align = op->alignment;
         if (align.modulus % 4 == 0 && align.remainder % 4 == 0) {
+            internal_assert(!(active_cas.cmp && op->name == active_cas.buffer));
             Expr index = simplify(r->base / 4);
             Expr equiv = Load::make(UInt(128), op->name, index,
                                     op->image, op->param, const_true(), align / 4, op->is_streaming);
@@ -1156,6 +1157,11 @@ void CodeGen_PTX_Dev::visit(const Store *op) {
             << "The store that could not be made asynchronous was:\n"
             << Stmt(op);
         break;
+    }
+
+    if (emit_atomic_stores) {
+        CodeGen_LLVM::visit(op);
+        return;
     }
 
     // Do aligned 4-wide 32-bit stores as a single i128 store.
