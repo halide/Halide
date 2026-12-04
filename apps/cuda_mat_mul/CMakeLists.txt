@@ -92,8 +92,8 @@ add_executable(cuda_mat_mul runner.cpp)
 target_link_libraries(
     cuda_mat_mul
     PRIVATE
-    mat_mul mat_mul_f16 mat_mul_f16_acc16 mat_mul_bf16 mat_mul_u8 mat_mul_tileir Halide::Halide Halide::Tools
-    CUDA::cudart CUDA::cublas
+    mat_mul mat_mul_f16 mat_mul_f16_acc16 mat_mul_bf16 mat_mul_u8 mat_mul_tileir Halide::Halide
+    Halide::Tools CUDA::cudart CUDA::cublas
 )
 
 # Test that the app actually works!
