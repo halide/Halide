@@ -452,12 +452,15 @@ class SlidingWindowOnFunctionAndLoop : public IRMutator {
         producer_let_ancestors.clear();
         // If the end that isn't slid depends on lets that may later be
         // rewritten, replace it too, because the window each iteration has to
-        // pick up where the previous one left off.
+        // pick up where the previous one left off. Likewise if the loop gets
+        // rewound, because the bounds were simplified assuming the loop var is
+        // at least the loop min, which isn't so on the warm-up iterations.
         string min_name = prefix + dim + ".min", max_name = prefix + dim + ".max";
-        if (decision.slide_up || may_be_rewritten.contains(min_name)) {
+        bool rewound = decision.warmup_start.defined();
+        if (decision.slide_up || rewound || may_be_rewritten.contains(min_name)) {
             replacements[min_name] = decision.new_bounds.min;
         }
-        if (!decision.slide_up || may_be_rewritten.contains(max_name)) {
+        if (!decision.slide_up || rewound || may_be_rewritten.contains(max_name)) {
             replacements[max_name] = decision.new_bounds.max;
         }
 
