@@ -647,6 +647,11 @@ public:
     std::vector<StorageDim> &storage_dims();
     // @}
 
+    /** Whether reorder_storage was requested, even if the requested
+     * order happens to match the pure arguments. */
+    bool storage_order_explicit() const;
+    bool &storage_order_explicit();
+
     /** The list of storage-axis splits (see \ref StorageSplit and \ref
      * Func::split_storage), in the order they were applied. Storage
      * flattening replays these to derive the storage layout from the
