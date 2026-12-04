@@ -1023,14 +1023,26 @@ public:
 class ClampToEnclosingRegions : public IRMutator {
     const set<string> &may_be_empty;
     const Scope<Expr> &enclosing;
-    Scope<> depends_on_empty;
+    // Whether each let in scope depends on a region that may be empty. Inner
+    // loops redefine the slid lets, which then depend on it no longer.
+    Scope<bool> depends_on_empty;
 
     using IRMutator::visit;
 
+    bool uses_empty(const Expr &e) {
+        bool result = false;
+        visit_with(e.get(), [&](auto *self, const Variable *v) {
+            if (const bool *d = depends_on_empty.find(v->name)) {
+                result |= *d;
+            }
+        });
+        return result;
+    }
+
     Stmt visit(const LetStmt *op) override {
-        bool seed = may_be_empty.count(op->name) > 0;
-        bool depends = seed || expr_uses_vars(op->value, depends_on_empty);
-        ScopedBinding<> bind(depends, depends_on_empty, op->name);
+        bool seed = may_be_empty.count(op->name) && !depends_on_empty.contains(op->name);
+        bool depends = seed || uses_empty(op->value);
+        ScopedBinding<bool> bind(depends_on_empty, op->name, depends);
         Stmt body = mutate(op->body);
         Expr value = op->value;
         bool is_min = ends_with(op->name, ".min");
