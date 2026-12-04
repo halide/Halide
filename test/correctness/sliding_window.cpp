@@ -1148,6 +1148,35 @@ int main(int argc, char **argv) {
         }
     }
 
+    {
+        // f slides over g's y loop, which is rewound to warm it up. f's
+        // footprint only moves monotonically from g's loop min on, so on the
+        // warm-up iterations both ends of f's region must follow the slid
+        // formula rather than the footprint.
+        Func f, g, h, out;
+        f(x, y) = cast<uint8_t>(x + 3 * y);
+        g(x, y) = f(x, 12 - (select(y < 4, 0, 2) + y)) + f(x, 14 - y);
+        h(x, y) = g(x, y + 1) + g(x, y);
+        out(x, y) = h(x, 7);
+        f.store_at(g, Var::outermost()).compute_at(g, x);
+        g.store_at(out, y).compute_at(out, x);
+        h.compute_at(out, x);
+        Buffer<uint8_t> buf = out.realize({15, 15});
+        auto g_ref = [](int i, int j) {
+            return (uint8_t)((i + 3 * (12 - ((j < 4 ? 0 : 2) + j))) + (i + 3 * (14 - j)));
+        };
+        for (int j = 0; j < 15; j++) {
+            for (int i = 0; i < 15; i++) {
+                uint8_t correct = (uint8_t)(g_ref(i, 8) + g_ref(i, 7));
+                if (buf(i, j) != correct) {
+                    printf("Footprint monotonic from loop min: out(%d, %d) = %d instead of %d\n",
+                           i, j, buf(i, j), correct);
+                    return 1;
+                }
+            }
+        }
+    }
+
     printf("Success!\n");
     return 0;
 }
