@@ -5,8 +5,8 @@
 using namespace Halide;
 
 int main(int argc, char **argv) {
-    return error_test("reduction_bounds", "All of a function's recursive references to itself must contain the same pure variables in the same places as on the left-hand-side.", []() {
-        Func f("f"), g("g");
+    return error_test("reduction_bounds", "in an unbounded way", []() {
+        Func f("f"), g("g"), h("h");
         Var x("x");
         RDom r(0, 100, "r");
 
@@ -15,10 +15,13 @@ int main(int argc, char **argv) {
         g(x) = 0;
         g(x) = f(g(x - 1)) + r;
 
+        h(x) = g(x);
+
         f.compute_at(g, r.x);
+        g.compute_root();
 
         // Use of f is unbounded in g.
 
-        g.realize({100});
+        h.realize({100});
     });
 }
