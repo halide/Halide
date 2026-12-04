@@ -624,6 +624,7 @@ tests(
     vectorized_initialization.cpp
     vectorized_load_from_vectorized_allocation.cpp
     vectorized_reduction_bug.cpp
+    vulkan_bool_equality.cpp
     vulkan_bool_scalar_abi.cpp
     vulkan_div_mod_no_int64.cpp
     warp_shuffle_hoisting.cpp
@@ -758,6 +759,7 @@ target_compile_definitions(correctness_spirv_ir PRIVATE WITH_SPIRV)
 target_include_directories(correctness_vulkan_bool_minmax PRIVATE "${Halide_SOURCE_DIR}/src")
 target_link_libraries(correctness_vulkan_bool_minmax PRIVATE SPIRV-Headers::SPIRV-Headers)
 target_compile_definitions(correctness_vulkan_bool_minmax PRIVATE WITH_SPIRV)
+target_link_libraries(correctness_vulkan_bool_equality PRIVATE SPIRV-Headers::SPIRV-Headers)
 
 target_include_directories(correctness_vulkan_if_then_else PRIVATE "${Halide_SOURCE_DIR}/src")
 target_link_libraries(correctness_vulkan_if_then_else PRIVATE SPIRV-Headers::SPIRV-Headers)
