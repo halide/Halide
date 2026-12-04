@@ -1116,6 +1116,38 @@ int main(int argc, char **argv) {
         }
     }
 
+    {
+        // h's region may be empty on some iterations of yo, but g's region
+        // inside h's y loop comes from h's own redefinition of it. f warms up
+        // over h's y loop, so g's region there must not be clamped to what it
+        // is over all of yo.
+        Var yo, yi;
+        Func f, g, h, out;
+        f(x, y) = cast<uint8_t>(x + 3 * y);
+        g(x, y) = f(x, y) + f(x, y - 1);
+        g(x, y) += cast<uint8_t>(1);
+        h(x, y) = g(x, y);
+        out(x, y) = h(x, 13 - y) + h(x, 16 - y);
+        out.split(y, yo, yi, 4, TailStrategy::GuardWithIf);
+        f.store_at(out, yo).compute_at(g, y);
+        g.compute_at(h, x);
+        h.store_root().compute_at(out, yo);
+        Buffer<uint8_t> buf = out.realize({15, 15});
+        auto h_ref = [](int i, int j) {
+            return (uint8_t)((i + 3 * j) + (i + 3 * (j - 1)) + 1);
+        };
+        for (int j = 0; j < 15; j++) {
+            for (int i = 0; i < 15; i++) {
+                uint8_t correct = (uint8_t)(h_ref(i, 13 - j) + h_ref(i, 16 - j));
+                if (buf(i, j) != correct) {
+                    printf("Warm-up inside a clamped loop: out(%d, %d) = %d instead of %d\n",
+                           i, j, buf(i, j), correct);
+                    return 1;
+                }
+            }
+        }
+    }
+
     printf("Success!\n");
     return 0;
 }
