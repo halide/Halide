@@ -185,56 +185,12 @@ class LowerMma : public IRMutator {
         return c ? c->value : e;
     }
 
-    // Split a simplify()'d expression into a (non-const part) + (const).
-    static void split_off_const(const Expr &e_in, Expr &non_const_part, int64_t &const_part) {
-        Expr e = simplify(e_in);
-        const Add *a = e.as<Add>();
-        if (auto c = as_const_int(e)) {
-            const_part = *c;
-            non_const_part = make_zero(e.type());
-        } else if (auto c = a ? as_const_int(a->b) : std::nullopt) {
-            const_part = *c;
-            non_const_part = a->a;
-        } else {
-            const_part = 0;
-            non_const_part = e;
-        }
-    }
-
     // Decompose e as a * var + b, where a and b don't depend on var.
     static bool linear_decomp(const Expr &e, const std::string &var, Expr &a, Expr &b) {
         Expr v = Variable::make(e.type(), var);
         a = simplify(substitute(var, v + 1, e) - e);
         b = simplify(substitute(var, make_zero(e.type()), e));
         return !expr_uses_var(a, var);
-    }
-
-    // Decompose base as tile * (extent * stride) + offset. The tile
-    // coordinate is either an exact quotient, or a free variable of base
-    // with coefficient extent * stride.
-    static bool tile_coord(const Expr &base, int extent, const Expr &stride,
-                           Expr &tile, Expr &offset) {
-        Expr divisor = simplify(IntImm::make(Int(32), extent) * stride);
-        tile = simplify(base / divisor);
-        offset = make_zero(Int(32));
-        if (is_const_zero(simplify(base - tile * divisor))) {
-            return true;
-        }
-        std::vector<std::string> vars;
-        visit_with(base, [&](auto *, const Variable *v) {
-            if (std::find(vars.begin(), vars.end(), v->name) == vars.end()) {
-                vars.push_back(v->name);
-            }
-        });
-        for (const std::string &v : vars) {
-            Expr coeff;
-            if (linear_decomp(base, v, coeff, offset) &&
-                is_const_zero(simplify(coeff - divisor))) {
-                tile = Variable::make(Int(32), v);
-                return true;
-            }
-        }
-        return false;
     }
 
     // Decompose an operand's base address as k_tile * K * k_stride + tile *
@@ -253,15 +209,44 @@ class LowerMma : public IRMutator {
         if (!c1 || *c1 <= 0 || *c1 % k_step) {
             return false;
         }
-        int64_t c;
-        split_off_const(rest, rest, c);
+        rest = simplify(rest);
+        int64_t c = 0;
+        if (auto k = as_const_int(rest)) {
+            c = *k;
+            rest = make_zero(rest.type());
+        } else if (const Add *a = rest.as<Add>(); a && as_const_int(a->b)) {
+            c = *as_const_int(a->b);
+            Expr non_const = a->a;
+            rest = non_const;
+        }
         const int64_t c2 = c / k_step;
         if (c != c2 * k_step) {
             rest = simplify(rest + IntImm::make(Int(32), c - c2 * k_step));
         }
         k_tile = simplify(IntImm::make(Int(32), *c1 / k_step) * Variable::make(Int(32), loop_var) +
                           IntImm::make(Int(32), c2));
-        return tile_coord(rest, extent, stride, tile, offset);
+        // The tile coordinate is either an exact quotient, or a free
+        // variable of rest with coefficient extent * stride.
+        Expr divisor = simplify(IntImm::make(Int(32), extent) * stride);
+        tile = simplify(rest / divisor);
+        offset = make_zero(Int(32));
+        if (is_const_zero(simplify(rest - tile * divisor))) {
+            return true;
+        }
+        std::vector<std::string> vars;
+        visit_with(rest, [&](auto *, const Variable *v) {
+            if (std::find(vars.begin(), vars.end(), v->name) == vars.end()) {
+                vars.push_back(v->name);
+            }
+        });
+        for (const std::string &v : vars) {
+            if (linear_decomp(rest, v, coeff, offset) &&
+                is_const_zero(simplify(coeff - divisor))) {
+                tile = Variable::make(Int(32), v);
+                return true;
+            }
+        }
+        return false;
     }
 
     Expr match_mma(const Store *store) {
@@ -522,39 +507,40 @@ public:
             const Ramp *r = index.as<Ramp>();
             return r ? r->base : index;
         }
-        bool is_promotable(const Expr &idx, const Halide::Type &val_type) {
+        void check(const std::string &name, const Expr &idx, const Halide::Type &val_type) {
+            if (!ok || name != buf_name) {
+                return;
+            }
             if (!indices.empty() && val_type != halide_type) {
-                return false;
+                ok = false;
+                return;
             }
             Expr canon = canonicalize_index(active_lets, idx);
             const Ramp *r = canon.as<Ramp>();
             if (val_type.is_vector() && !(r && is_const_one(r->stride))) {
-                return false;
+                ok = false;
+                return;
             }
             Expr base = base_of(canon);
             for (const std::string &v : inner_loop_vars) {
                 if (expr_uses_var(base, v)) {
-                    return false;
+                    ok = false;
+                    return;
                 }
             }
             const int lanes = val_type.lanes();
             for (const Expr &other : indices) {
                 if (equal(other, canon)) {
-                    return true;
+                    return;
                 }
                 Expr other_base = base_of(other);
                 if (!can_prove(base + lanes <= other_base || other_base + lanes <= base)) {
-                    return false;
+                    ok = false;
+                    return;
                 }
             }
             indices.push_back(canon);
             halide_type = val_type;
-            return true;
-        }
-        void check(const std::string &name, const Expr &idx, const Halide::Type &val_type) {
-            if (ok && name == buf_name) {
-                ok = is_promotable(idx, val_type);
-            }
         }
         void visit(const Load *op) override {
             check(op->name, op->index, op->type);
@@ -1023,29 +1009,25 @@ private:
         return emit_reshape(tile, type_idx(src_type.with_lanes(n * m)));
     }
 
-    // ramp(b, s, n) with m-lane b and s is b + i * s over a [n, m] tile,
-    // where i is the row index.
-    uint32_t emit_nested_ramp(const Ramp *op) {
-        const Halide::Type t = op->type;
-        const int m = op->base.type().lanes();
-        const int n = op->lanes;
-        uint32_t base = emit_nested_broadcast(codegen(op->base), op->base.type(), n);
-        uint32_t stride = emit_nested_broadcast(codegen(op->stride), op->stride.type(), n);
-
-        uint32_t elem_idx = module.types.add_scalar(t.element_of());
-        uint32_t iota = emit_iota_1d(n, t);
-        uint32_t col = emit_reshape(iota, module.types.add_tile({n, 1}, elem_idx));
-        uint32_t rows = emit_broadcast_op(col, module.types.add_tile({n, m}, elem_idx));
-        rows = emit_reshape(rows, type_idx(t));
-
-        uint32_t scaled = emit_binop(OpMulIOp, t, rows, stride);
-        return emit_binop(OpAddIOp, t, scaled, base);
-    }
-
     void visit(const Ramp *op) override {
         if (op->base.type().is_vector()) {
             if (!op->type.is_float() && is_tile_shape(op->lanes, op->base.type().lanes())) {
-                current_id = emit_nested_ramp(op);
+                // ramp(b, s, n) with m-lane b and s is b + i * s over a [n, m] tile,
+                // where i is the row index.
+                const Halide::Type &t = op->type;
+                const int m = op->base.type().lanes();
+                const int n = op->lanes;
+                uint32_t base = emit_nested_broadcast(codegen(op->base), op->base.type(), n);
+                uint32_t stride = emit_nested_broadcast(codegen(op->stride), op->stride.type(), n);
+
+                uint32_t elem_idx = module.types.add_scalar(t.element_of());
+                uint32_t iota = emit_iota_1d(n, t);
+                uint32_t col = emit_reshape(iota, module.types.add_tile({n, 1}, elem_idx));
+                uint32_t rows = emit_broadcast_op(col, module.types.add_tile({n, m}, elem_idx));
+                rows = emit_reshape(rows, type_idx(t));
+
+                uint32_t scaled = emit_binop(OpMulIOp, t, rows, stride);
+                current_id = emit_binop(OpAddIOp, t, scaled, base);
             } else {
                 flatten_nested_ramps(Expr(op)).accept(this);
             }
@@ -1277,42 +1259,6 @@ private:
         return nullptr;
     }
 
-    // A load whose index is a multiramp with zero-stride dimensions reads
-    // each distinct element once and broadcasts it along those dimensions.
-    bool emit_broadcast_load(const Load *op) {
-        MultiRamp mr;
-        if (op->type.is_scalar() || !is_const_one(op->predicate) ||
-            !is_multiramp(op->index, Scope<Expr>::empty_scope(), &mr)) {
-            return false;
-        }
-        const int d = mr.dimensions();
-        std::vector<Expr> strides;
-        std::vector<int> lanes;
-        std::vector<int64_t> full(d), compact(d);
-        for (int i = 0; i < d; i++) {
-            if (!is_power_of_two(mr.lanes[i])) {
-                return false;
-            }
-            full[d - 1 - i] = mr.lanes[i];
-            compact[d - 1 - i] = is_const_zero(mr.strides[i]) ? 1 : mr.lanes[i];
-            if (!is_const_zero(mr.strides[i])) {
-                strides.push_back(mr.strides[i]);
-                lanes.push_back(mr.lanes[i]);
-            }
-        }
-        if (strides.size() == (size_t)d) {
-            return false;
-        }
-        MultiRamp distinct(mr.base, strides, lanes);
-        uint32_t loaded = codegen(op->with(distinct.to_expr(), const_true(distinct.total_lanes()),
-                                           op->alignment));
-        uint32_t elem_idx = module.types.add_scalar(op->type.element_of());
-        loaded = emit_reshape(loaded, module.types.add_tile(compact, elem_idx));
-        loaded = emit_broadcast_op(loaded, module.types.add_tile(full, elem_idx));
-        current_id = emit_reshape(loaded, type_idx(op->type));
-        return true;
-    }
-
     void visit(const Load *op) override {
         if (const uint32_t *id = reg_subtile(op->name, op->index)) {
             current_id = *id;
@@ -1339,8 +1285,35 @@ private:
             }
         }
 
-        if (!same.defined() && emit_broadcast_load(op)) {
-            return;
+        // A load whose index is a multiramp with zero-stride dimensions reads
+        // each distinct element once and broadcasts it along those dimensions.
+        MultiRamp mr;
+        if (!same.defined() && op->type.is_vector() && is_const_one(op->predicate) &&
+            is_multiramp(op->index, Scope<Expr>::empty_scope(), &mr)) {
+            const int d = mr.dimensions();
+            std::vector<Expr> strides;
+            std::vector<int> lanes;
+            std::vector<int64_t> full(d), compact(d);
+            bool pow2 = true;
+            for (int i = 0; i < d; i++) {
+                pow2 &= is_power_of_two(mr.lanes[i]);
+                full[d - 1 - i] = mr.lanes[i];
+                compact[d - 1 - i] = is_const_zero(mr.strides[i]) ? 1 : mr.lanes[i];
+                if (!is_const_zero(mr.strides[i])) {
+                    strides.push_back(mr.strides[i]);
+                    lanes.push_back(mr.lanes[i]);
+                }
+            }
+            if (pow2 && strides.size() < (size_t)d) {
+                MultiRamp distinct(mr.base, strides, lanes);
+                uint32_t loaded = codegen(op->with(distinct.to_expr(), const_true(distinct.total_lanes()),
+                                                   op->alignment));
+                uint32_t elem_idx = module.types.add_scalar(op->type.element_of());
+                loaded = emit_reshape(loaded, module.types.add_tile(compact, elem_idx));
+                loaded = emit_broadcast_op(loaded, module.types.add_tile(full, elem_idx));
+                current_id = emit_reshape(loaded, type_idx(op->type));
+                return;
+            }
         }
 
         uint32_t buf_id = symbol_table.get(op->name);
@@ -1375,7 +1348,57 @@ private:
         }
         uint32_t buf_id = symbol_table.get(op->name);
         Halide::Type buf_elem = lookup_buffer_elem_type(op->name, op->value.type());
-        if (!emit_atomic_stores && emit_tile_store(op, buf_id, buf_elem)) {
+        // Store a vector as one multi-dimensional tile, with the contiguous
+        // dimension last so that tileiras can vectorize it.
+        MultiRamp mr;
+        std::vector<int64_t> strides, extents;
+        if (!emit_atomic_stores && is_tile_store(op, &mr, &strides, &extents)) {
+            const int d = (int)extents.size();
+            Halide::Type elem = op->value.type().element_of();
+
+            uint32_t val_id = codegen(op->value);
+
+            uint32_t i32_idx = module.types.add_scalar(Int(32));
+            uint32_t offsets_tidx = module.types.add_tile(extents, i32_idx);
+            uint32_t offsets = UINT32_MAX;
+            for (int i = 0; i < d; i++) {
+                Halide::Type t = Int(32, (int)extents[i]);
+                uint32_t stride = emit_constant_int(t, strides[i]);
+                uint32_t dim = emit_binop(OpMulIOp, t, emit_iota_1d(extents[i], Int(32)), stride);
+                if (d > 1) {
+                    std::vector<int64_t> shape(d, 1);
+                    shape[i] = extents[i];
+                    dim = emit_reshape(dim, module.types.add_tile(shape, i32_idx));
+                    dim = emit_broadcast_op(dim, offsets_tidx);
+                }
+                if (offsets == UINT32_MAX) {
+                    offsets = dim;
+                } else {
+                    offsets = emit_result_op(OpAddIOp, {offsets_tidx, 0, offsets, dim});
+                }
+            }
+
+            uint32_t elem_idx = module.types.add_scalar(elem);
+            uint32_t ptr_idx = ptr_type_idx(elem);
+            uint32_t ptr = buf_elem == elem ? buf_id : emit_ptr_cast(buf_id, elem);
+            ptr = emit_offset_buf(ptr, codegen(mr.base), elem);
+            ptr = emit_assume_aligned_ptr(ptr, op->name, mr.base, elem);
+            ptr = emit_reshape(ptr, module.types.add_tile(std::vector<int64_t>(d, 1), ptr_idx));
+            uint32_t ptrs_tidx = module.types.add_tile(extents, ptr_idx);
+            ptr = emit_broadcast_op(ptr, ptrs_tidx);
+            uint32_t ptrs = emit_result_op(OpOffsetOp, {ptrs_tidx, ptr, offsets});
+            if (strides[d - 1] == 1) {
+                Expr row_start = mr.base;
+                for (int i = 0; i + 1 < d; i++) {
+                    row_start += Variable::make(Int(32), unique_name('r')) * (int)strides[i];
+                }
+                int64_t align = pointer_alignment(op->name, row_start, elem);
+                if (align > elem.bytes()) {
+                    ptrs = emit_assume_div_by(ptrs, ptrs_tidx, align, extents[d - 1], d - 1);
+                }
+            }
+
+            emit_store(ptrs, emit_reshape(val_id, module.types.add_tile(extents, elem_idx)));
             return;
         }
         uint32_t idx_id = codegen(op->index);
@@ -1424,23 +1447,20 @@ private:
     // The x, y, z results of a single GetTileBlockIdOp.
     std::optional<std::array<uint32_t, 3>> block_ids;
 
-    uint32_t block_id(const std::string &loop_name) {
-        if (!block_ids) {
-            block_ids = {alloc_id(), alloc_id(), alloc_id()};
-            uint32_t i32 = type_idx(Int(32));
-            emit_op(OpGetTileBlockIdOp, {i32, i32, i32});
-        }
-        for (int i = 2; i > 0; i--) {
-            if (ends_with(loop_name, gpu_block_name(i))) {
-                return (*block_ids)[i];
-            }
-        }
-        return (*block_ids)[0];
-    }
-
     void visit(const For *op) override {
         if (op->for_type == ForType::GPUBlock) {
-            uint32_t var_id = block_id(op->name);
+            if (!block_ids) {
+                block_ids = {alloc_id(), alloc_id(), alloc_id()};
+                uint32_t i32 = type_idx(Int(32));
+                emit_op(OpGetTileBlockIdOp, {i32, i32, i32});
+            }
+            uint32_t var_id = (*block_ids)[0];
+            for (int i = 2; i > 0; i--) {
+                if (ends_with(op->name, gpu_block_name(i))) {
+                    var_id = (*block_ids)[i];
+                    break;
+                }
+            }
             if (!is_const_zero(op->min)) {
                 var_id = emit_binop(OpAddIOp, Int(32), var_id, codegen(op->min));
             }
@@ -1842,24 +1862,6 @@ private:
         }
     }
 
-    // Write a constant as a self-contained IntegerAttr or FloatAttr:
-    // tag | type | value. Float values are the bits as a signed varint and
-    // integer values an unsigned varint, except that bools (BoolAttr) are a
-    // single byte.
-    void write_typed_attr(const Expr &value) {
-        Halide::Type t = value.type();
-        uint64_t bits = constant_bits(value);
-        body().write_varint((uint64_t)(t.is_float() ? AttrFloat : AttrInteger));
-        body().write_varint(module.types.add_scalar(t));
-        if (t.is_bool()) {
-            body().write_byte((uint8_t)bits);
-        } else if (t.is_float()) {
-            body().write_signed_varint((int64_t)bits);
-        } else {
-            body().write_varint(bits);
-        }
-    }
-
     // ReduceOp: numResults | resultTypes | dim | identities | numOperands |
     // operands | region. The region's block args are the current element
     // and the accumulator, and it yields their combination.
@@ -1957,7 +1959,21 @@ private:
                              type_idx(op->type),
                              (uint64_t)dim,
                              1});  // numIdentities
-        write_typed_attr(identity);
+
+        // The identity, as a self-contained IntegerAttr or FloatAttr:
+        // tag | type | value. Float values are the bits as a signed varint
+        // and integer values an unsigned varint, except that bools
+        // (BoolAttr) are a single byte.
+        uint64_t bits = constant_bits(identity);
+        body().write_varint((uint64_t)(elem_t.is_float() ? AttrFloat : AttrInteger));
+        body().write_varint(module.types.add_scalar(elem_t));
+        if (elem_t.is_bool()) {
+            body().write_byte((uint8_t)bits);
+        } else if (elem_t.is_float()) {
+            body().write_signed_varint((int64_t)bits);
+        } else {
+            body().write_varint(bits);
+        }
         write_varints({1,  // numOperands
                        src_id,
                        1});  // numRegions
@@ -1974,58 +1990,6 @@ private:
         uint32_t alloca_id = UINT32_MAX;
     };
     std::map<const Allocate *, StackAllocation> stack_allocations;
-
-    void plan_stack_allocations(const Stmt &s) {
-        std::map<std::string, Expr> lets;
-        auto visit_let = [&](auto *self, const auto *op) {
-            op->value.accept(self);
-            LetTracker lt(lets, op->name, op->value);
-            op->body.accept(self);
-        };
-        visit_with(
-            s,
-            [&](auto *self, const LetStmt *op) { visit_let(self, op); },
-            [&](auto *self, const Let *op) { visit_let(self, op); },
-            [&](auto *self, const Allocate *op) {
-                if (op->memory_type != MemoryType::Heap) {
-                    plan_stack_allocation(op, lets);
-                }
-                self->visit_base(op);
-            });
-    }
-
-    void plan_stack_allocation(const Allocate *op, const std::map<std::string, Expr> &lets) {
-        int64_t total_extent = 1;
-        for (const Expr &e : op->extents) {
-            const IntImm *imm = e.as<IntImm>();
-            user_assert(imm) << "Tile IR codegen: allocation '" << op->name
-                             << "' has non-constant extent\n";
-            total_extent *= imm->value;
-        }
-
-        RegisterTileAnalyzer ana;
-        ana.buf_name = op->name;
-        ana.active_lets = lets;
-        op->body.accept(&ana);
-        StackAllocation &sa = stack_allocations[op];
-        if (ana.ok) {
-            debug(3) << "Promoting " << op->name << " to " << ana.indices.size()
-                     << " register tiles of type " << ana.halide_type << "\n";
-            sa.reg_tile = RegTile{ana.halide_type, ana.indices,
-                                  std::vector<uint32_t>(ana.indices.size(), UINT32_MAX)};
-        } else {
-            internal_assert(op->memory_type != MemoryType::Register)
-                << "Register allocation " << op->name << " was not split into subtiles\n";
-            debug(3) << "Allocating " << op->name << " with alloca: "
-                     << total_extent << " elements\n";
-            const int align = std::max(16, op->type.bytes());
-            base_alignment[op->name] = align;
-            sa.alloca_id = emit_result_op(OpAllocaOp, {ptr_tile_type_idx(op->type),
-                                                       0,  // flags (not global)
-                                                       (uint64_t)total_extent,
-                                                       (uint64_t)align});
-        }
-    }
 
     void visit(const Allocate *op) override {
         // Heap allocations were hoisted to host-side device_malloc and
@@ -2061,121 +2025,6 @@ private:
     // Emit OpBroadcastOp from src to result.
     uint32_t emit_broadcast_op(uint32_t src_id, uint32_t result_tidx) {
         return emit_result_op(OpBroadcastOp, {result_tidx, src_id});
-    }
-
-    // Store a vector as one multi-dimensional tile, with the contiguous
-    // dimension last so that tileiras can vectorize it. Returns false if it
-    // isn't a tile store.
-    bool emit_tile_store(const Store *op, uint32_t buf_id, const Halide::Type &buf_elem) {
-        MultiRamp mr;
-        std::vector<int64_t> strides, extents;
-        if (!is_tile_store(op, &mr, &strides, &extents)) {
-            return false;
-        }
-        const int d = (int)extents.size();
-        Halide::Type elem = op->value.type().element_of();
-
-        uint32_t val_id = codegen(op->value);
-
-        uint32_t i32_idx = module.types.add_scalar(Int(32));
-        uint32_t offsets_tidx = module.types.add_tile(extents, i32_idx);
-        uint32_t offsets = UINT32_MAX;
-        for (int i = 0; i < d; i++) {
-            Halide::Type t = Int(32, (int)extents[i]);
-            uint32_t stride = emit_constant_int(t, strides[i]);
-            uint32_t dim = emit_binop(OpMulIOp, t, emit_iota_1d(extents[i], Int(32)), stride);
-            if (d > 1) {
-                std::vector<int64_t> shape(d, 1);
-                shape[i] = extents[i];
-                dim = emit_reshape(dim, module.types.add_tile(shape, i32_idx));
-                dim = emit_broadcast_op(dim, offsets_tidx);
-            }
-            if (offsets == UINT32_MAX) {
-                offsets = dim;
-            } else {
-                offsets = emit_result_op(OpAddIOp, {offsets_tidx, 0, offsets, dim});
-            }
-        }
-
-        uint32_t elem_idx = module.types.add_scalar(elem);
-        uint32_t ptr_idx = ptr_type_idx(elem);
-        uint32_t ptr = buf_elem == elem ? buf_id : emit_ptr_cast(buf_id, elem);
-        ptr = emit_offset_buf(ptr, codegen(mr.base), elem);
-        ptr = emit_assume_aligned_ptr(ptr, op->name, mr.base, elem);
-        ptr = emit_reshape(ptr, module.types.add_tile(std::vector<int64_t>(d, 1), ptr_idx));
-        uint32_t ptrs_tidx = module.types.add_tile(extents, ptr_idx);
-        ptr = emit_broadcast_op(ptr, ptrs_tidx);
-        uint32_t ptrs = emit_result_op(OpOffsetOp, {ptrs_tidx, ptr, offsets});
-        if (strides[d - 1] == 1) {
-            Expr row_start = mr.base;
-            for (int i = 0; i + 1 < d; i++) {
-                row_start += Variable::make(Int(32), unique_name('r')) * (int)strides[i];
-            }
-            int64_t align = pointer_alignment(op->name, row_start, elem);
-            if (align > elem.bytes()) {
-                ptrs = emit_assume_div_by(ptrs, ptrs_tidx, align, extents[d - 1], d - 1);
-            }
-        }
-
-        emit_store(ptrs, emit_reshape(val_id, module.types.add_tile(extents, elem_idx)));
-        return true;
-    }
-
-    // Load a rows x cols tile at tile coordinates (tile_i, tile_j) from a 2D
-    // tensor view of a buffer. Each operand tile is exactly the set of
-    // elements the vectorized load it replaces would have read, so the
-    // view's shape is just large enough never to clip.
-    uint32_t emit_tma_matrix_load(const std::string &buffer, uint32_t buf_id, int64_t stride0, int64_t stride1,
-                                  int64_t rows, int64_t cols, uint32_t tile_i, uint32_t tile_j,
-                                  const Halide::Type &elem_type) {
-        const int64_t unbounded = std::numeric_limits<int32_t>::max();
-        uint32_t scalar_idx = module.types.add_scalar(elem_type);
-        // tileiras only vectorizes loads along the last tensor_view
-        // dimension, so list the dimensions in decreasing stride order and
-        // map the tile dimensions onto them with dim_map.
-        const bool transpose = stride0 < stride1;
-        if (transpose) {
-            std::swap(stride0, stride1);
-        }
-        uint32_t tv_tidx = module.types.add_tensor_view(scalar_idx, {unbounded, unbounded},
-                                                        {stride0, stride1});
-        uint32_t pv_tidx = module.types.add_partition_view({(int32_t)rows, (int32_t)cols}, tv_tidx,
-                                                           transpose ? std::vector<int32_t>{1, 0} : std::vector<int32_t>{0, 1});
-        uint32_t result_tidx = module.types.add_tile({rows, cols}, scalar_idx);
-
-        // The shape and strides are static, so the dynamic operand lists are
-        // empty.
-        uint32_t tv_id = emit_result_op(OpMakeTensorViewOp, {1,  // numResults
-                                                             tv_tidx,
-                                                             buf_id,
-                                                             0,    // numDynShape
-                                                             0});  // numDynStrides
-        uint32_t pv_id = emit_result_op(OpMakePartitionViewOp, {pv_tidx, tv_id});
-
-        // LoadViewTkoOp flags: bit 0 = memory_scope, bit 1 =
-        // optimization_hints, bit 2 = token.
-        const uint32_t token_in = load_token(buffer, false);
-        uint32_t result_id = alloc_id();
-        uint32_t token_out = alloc_id();
-        uint32_t flags = 0x2 | flag_if_present(token_in, 0x4);
-        emit_op(OpLoadViewTkoOp, {2,  // numResults
-                                  result_tidx,
-                                  module.types.add_token(),
-                                  flags,
-                                  MemOrderWeak,
-                                  1,  // optimization hints for one arch
-                                  module.strings.add(arch),
-                                  AttrDictionary,
-                                  1,
-                                  module.strings.add("allow_tma"),
-                                  AttrBool});
-        body().write_byte(1);
-        // inbounds: false for each index
-        write_varints({2, 0, 0});
-        write_varints({pv_id, 2, tile_i, tile_j});
-        write_if_present(token_in);
-        record_load_token(buffer, token_out, false);
-        return result_id;
     }
 
     // Emit OffsetOp on a scalar (rank-0) buffer pointer: returns a fresh
@@ -2232,11 +2081,55 @@ public:
     }
 
     void emit_kernel_body(const Stmt &s) {
-        plan_stack_allocations(s);
-        visit_with(s, [&](auto *self, const Store *op) {
-            written_buffers.insert(op->name);
-            self->visit_base(op);
-        });
+        std::map<std::string, Expr> lets;
+        auto visit_let = [&](auto *self, const auto *op) {
+            op->value.accept(self);
+            LetTracker lt(lets, op->name, op->value);
+            op->body.accept(self);
+        };
+        visit_with(
+            s,
+            [&](auto *self, const LetStmt *op) { visit_let(self, op); },
+            [&](auto *self, const Let *op) { visit_let(self, op); },
+            [&](auto *self, const Allocate *op) {
+                if (op->memory_type != MemoryType::Heap) {
+                    int64_t total_extent = 1;
+                    for (const Expr &e : op->extents) {
+                        const IntImm *imm = e.as<IntImm>();
+                        user_assert(imm) << "Tile IR codegen: allocation '" << op->name
+                                         << "' has non-constant extent\n";
+                        total_extent *= imm->value;
+                    }
+
+                    RegisterTileAnalyzer ana;
+                    ana.buf_name = op->name;
+                    ana.active_lets = lets;
+                    op->body.accept(&ana);
+                    StackAllocation &sa = stack_allocations[op];
+                    if (ana.ok) {
+                        debug(3) << "Promoting " << op->name << " to " << ana.indices.size()
+                                 << " register tiles of type " << ana.halide_type << "\n";
+                        sa.reg_tile = RegTile{ana.halide_type, ana.indices,
+                                              std::vector<uint32_t>(ana.indices.size(), UINT32_MAX)};
+                    } else {
+                        internal_assert(op->memory_type != MemoryType::Register)
+                            << "Register allocation " << op->name << " was not split into subtiles\n";
+                        debug(3) << "Allocating " << op->name << " with alloca: "
+                                 << total_extent << " elements\n";
+                        const int align = std::max(16, op->type.bytes());
+                        base_alignment[op->name] = align;
+                        sa.alloca_id = emit_result_op(OpAllocaOp, {ptr_tile_type_idx(op->type),
+                                                                   0,  // flags (not global)
+                                                                   (uint64_t)total_extent,
+                                                                   (uint64_t)align});
+                    }
+                }
+                self->visit_base(op);
+            },
+            [&](auto *self, const Store *op) {
+                written_buffers.insert(op->name);
+                self->visit_base(op);
+            });
         s.accept(this);
         emit_op(OpReturnOp, {0,    // numResults
                              0});  // numOperands
@@ -2272,10 +2165,62 @@ private:
             uint32_t buf = emit_offset_buf(symbol_table.get(ld->name),
                                            codegen(offset), elem_op);
             buf = emit_assume_aligned_ptr(buf, ld->name, offset, elem_op);
-            uint32_t row_tile = codegen(op->args[load_arg + 1]);
-            uint32_t col_tile = codegen(op->args[load_arg + 2]);
-            return emit_tma_matrix_load(ld->name, buf, row_stride->value, col_stride->value,
-                                        rows, cols, row_tile, col_tile, elem_op);
+            uint32_t tile_i = codegen(op->args[load_arg + 1]);
+            uint32_t tile_j = codegen(op->args[load_arg + 2]);
+            int64_t stride0 = row_stride->value, stride1 = col_stride->value;
+            // Load a rows x cols tile at tile coordinates (tile_i, tile_j)
+            // from a 2D tensor view of the buffer. Each operand tile is
+            // exactly the set of elements the vectorized load it replaces
+            // would have read, so the view's shape is just large enough never
+            // to clip.
+            const int64_t unbounded = std::numeric_limits<int32_t>::max();
+            uint32_t scalar_idx = module.types.add_scalar(elem_op);
+            // tileiras only vectorizes loads along the last tensor_view
+            // dimension, so list the dimensions in decreasing stride order and
+            // map the tile dimensions onto them with dim_map.
+            const bool transpose = stride0 < stride1;
+            if (transpose) {
+                std::swap(stride0, stride1);
+            }
+            uint32_t tv_tidx = module.types.add_tensor_view(scalar_idx, {unbounded, unbounded},
+                                                            {stride0, stride1});
+            uint32_t pv_tidx = module.types.add_partition_view({(int32_t)rows, (int32_t)cols}, tv_tidx,
+                                                               transpose ? std::vector<int32_t>{1, 0} : std::vector<int32_t>{0, 1});
+            uint32_t result_tidx = module.types.add_tile({rows, cols}, scalar_idx);
+
+            // The shape and strides are static, so the dynamic operand lists are
+            // empty.
+            uint32_t tv_id = emit_result_op(OpMakeTensorViewOp, {1,  // numResults
+                                                                 tv_tidx,
+                                                                 buf,
+                                                                 0,    // numDynShape
+                                                                 0});  // numDynStrides
+            uint32_t pv_id = emit_result_op(OpMakePartitionViewOp, {pv_tidx, tv_id});
+
+            // LoadViewTkoOp flags: bit 0 = memory_scope, bit 1 =
+            // optimization_hints, bit 2 = token.
+            const uint32_t token_in = load_token(ld->name, false);
+            uint32_t result_id = alloc_id();
+            uint32_t token_out = alloc_id();
+            uint32_t flags = 0x2 | flag_if_present(token_in, 0x4);
+            emit_op(OpLoadViewTkoOp, {2,  // numResults
+                                      result_tidx,
+                                      module.types.add_token(),
+                                      flags,
+                                      MemOrderWeak,
+                                      1,  // optimization hints for one arch
+                                      module.strings.add(arch),
+                                      AttrDictionary,
+                                      1,
+                                      module.strings.add("allow_tma"),
+                                      AttrBool});
+            body().write_byte(1);
+            // inbounds: false for each index
+            write_varints({2, 0, 0});
+            write_varints({pv_id, 2, tile_i, tile_j});
+            write_if_present(token_in);
+            record_load_token(ld->name, token_out, false);
+            return result_id;
         };
         uint32_t A_tile = load_operand(0, M, K);
         uint32_t B_tile = load_operand(6, K, N);
@@ -2508,79 +2453,6 @@ private:
         current_token = token_out;
     }
 
-    // Atomically store a scalar value to buffer[index], which ptr_id points
-    // to, where the value may load from buffer. This is a loop, carrying the
-    // previously seen value and the memory token, that computes the value
-    // and compare-and-swaps it in, until the swap succeeds. Loads in the
-    // value of buffer[index] read the previously seen value (see
-    // visit(Load)).
-    void emit_atomic_cas_loop(uint32_t ptr_id, const std::string &buffer, const Expr &index,
-                              const Expr &value) {
-        const Halide::Type &t = value.type();
-        internal_assert(t.is_scalar());
-        emit_load(buffer, t, ptr_id, UINT32_MAX, true);
-        const std::vector<uint32_t> carried_types = {type_idx(t), module.types.add_token()};
-        const std::vector<uint32_t> initial = {current_id, current_token};
-
-        BlockScope scope = begin_block_scope();
-        uint32_t prev_id = alloc_id();
-        current_token = alloc_id();
-        uint32_t new_id;
-        {
-            const std::string prev = unique_name('t');
-            ScopedBinding<uint32_t> binding(symbol_table, prev, prev_id);
-            ScopedValue<std::optional<ActiveCAS>> cas(active_cas, ActiveCAS{buffer, index, Variable::make(t, prev)});
-            new_id = codegen(value);
-        }
-
-        write_token();
-        uint32_t actual_id = alloc_id();
-        uint32_t token_out = alloc_id();
-        emit_op(OpAtomicCASTkoOp, {type_idx(t),
-                                   module.types.add_token(),
-                                   AtomicFlagToken,
-                                   MemOrderRelaxed,
-                                   MemScopeDevice,
-                                   ptr_id,
-                                   prev_id,
-                                   new_id,
-                                   current_token});
-        const std::vector<uint32_t> next = {actual_id, token_out};
-
-        // The swap compares bits, so compare floats as ints.
-        uint32_t lhs = actual_id, rhs = prev_id;
-        Halide::Type cmp_t = t;
-        if (t.is_float()) {
-            cmp_t = Int(t.bits());
-            lhs = emit_unary(OpBitcastOp, cmp_t, lhs);
-            rhs = emit_unary(OpBitcastOp, cmp_t, rhs);
-        }
-        uint32_t same_id = emit_cmp(CmpEqual, cmp_t, lhs, rhs);
-
-        BlockScope then_scope = begin_block_scope();
-        emit_op(OpBreakOp, {0});  // numResults
-        write_list(next);
-        CapturedBlock then_block = end_block_scope(then_scope);
-
-        emit_op(OpIfOp, {0,  // numResults
-                         same_id,
-                         2});  // numRegions
-        write_region(then_block);
-        body().write_varint(0);  // empty else region
-
-        emit_op(OpContinueOp, {0});  // numResults
-        write_list(next);
-        CapturedBlock loop_block = end_block_scope(scope);
-
-        emit_op(OpLoopOp);
-        write_list(carried_types);
-        write_list(initial);
-        body().write_varint(1);  // numRegions
-        write_region(loop_block, carried_types);
-        current_id = alloc_id();
-        current_token = alloc_id();
-    }
-
     // An atomic store of a value that depends on the stored buffer. Lowering
     // guarantees that no let outside the Store depends on it.
     void emit_atomic_update(const Store *store) {
@@ -2605,7 +2477,67 @@ private:
             Expr value = t.is_scalar() ? store->value : extract_lane(store->value, i);
             uint32_t ptr_id = emit_offset_ptr(buf_id, codegen(index), elem_t,
                                               lookup_buffer_elem_type(store->name, elem_t));
-            emit_atomic_cas_loop(ptr_id, store->name, index, value);
+            emit_load(store->name, elem_t, ptr_id, UINT32_MAX, true);
+            const std::vector<uint32_t> carried_types = {type_idx(elem_t), module.types.add_token()};
+            const std::vector<uint32_t> initial = {current_id, current_token};
+
+            BlockScope scope = begin_block_scope();
+            uint32_t prev_id = alloc_id();
+            current_token = alloc_id();
+            uint32_t new_id;
+            {
+                const std::string prev = unique_name('t');
+                ScopedBinding<uint32_t> binding(symbol_table, prev, prev_id);
+                ScopedValue<std::optional<ActiveCAS>> cas(active_cas, ActiveCAS{store->name, index, Variable::make(elem_t, prev)});
+                new_id = codegen(value);
+            }
+
+            write_token();
+            uint32_t actual_id = alloc_id();
+            uint32_t token_out = alloc_id();
+            emit_op(OpAtomicCASTkoOp, {type_idx(elem_t),
+                                       module.types.add_token(),
+                                       AtomicFlagToken,
+                                       MemOrderRelaxed,
+                                       MemScopeDevice,
+                                       ptr_id,
+                                       prev_id,
+                                       new_id,
+                                       current_token});
+            const std::vector<uint32_t> next = {actual_id, token_out};
+
+            // The swap compares bits, so compare floats as ints.
+            uint32_t lhs = actual_id, rhs = prev_id;
+            Halide::Type cmp_t = elem_t;
+            if (elem_t.is_float()) {
+                cmp_t = Int(elem_t.bits());
+                lhs = emit_unary(OpBitcastOp, cmp_t, lhs);
+                rhs = emit_unary(OpBitcastOp, cmp_t, rhs);
+            }
+            uint32_t same_id = emit_cmp(CmpEqual, cmp_t, lhs, rhs);
+
+            BlockScope then_scope = begin_block_scope();
+            emit_op(OpBreakOp, {0});  // numResults
+            write_list(next);
+            CapturedBlock then_block = end_block_scope(then_scope);
+
+            emit_op(OpIfOp, {0,  // numResults
+                             same_id,
+                             2});  // numRegions
+            write_region(then_block);
+            body().write_varint(0);  // empty else region
+
+            emit_op(OpContinueOp, {0});  // numResults
+            write_list(next);
+            CapturedBlock loop_block = end_block_scope(scope);
+
+            emit_op(OpLoopOp);
+            write_list(carried_types);
+            write_list(initial);
+            body().write_varint(1);  // numRegions
+            write_region(loop_block, carried_types);
+            current_id = alloc_id();
+            current_token = alloc_id();
         }
     }
 
