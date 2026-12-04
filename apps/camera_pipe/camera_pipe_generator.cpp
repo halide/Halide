@@ -155,6 +155,13 @@ public:
 
         if (using_autoscheduler()) {
             // blank
+        } else if (get_target().has_feature(Target::CUDATileIR)) {
+            // The intermediates are root-level kernels of power-of-two
+            // tiles, and the output is inlined into its consumer.
+            Var xi, yi;
+            for (Func f : intermediates) {
+                f.compute_root().gpu_tile(x, y, xi, yi, 32, 8);
+            }
         } else if (get_target().has_gpu_feature()) {
             Var xi, yi;
             for (Func f : intermediates) {
@@ -426,6 +433,29 @@ void CameraPipe::generate() {
         }
 
         Var xi, yi, xii, xio;
+
+        if (get_target().has_feature(Target::CUDATileIR)) {
+            // Tile IR blocks are single-threaded tile programs, and tileiras
+            // implements per-block allocations with device-side malloc, so
+            // the stencil stages are root-level kernels over power-of-two
+            // tiles with the cheap stages inlined into them.
+            deinterleaved.compute_root()
+                .bound(c, 0, 4)
+                .reorder(c, x, y)
+                .gpu_tile(x, y, xi, yi, 32, 8)
+                .unroll(c);
+
+            curved.compute_root()
+                .reorder(c, x, y)
+                .gpu_tile(x, y, xi, yi, 32, 8)
+                .unroll(c);
+
+            processed.compute_root()
+                .reorder(c, x, y)
+                .gpu_tile(x, y, xi, yi, 32, 8)
+                .unroll(c);
+            return;
+        }
 
         /* These tile factors obtain 1391us on a gtx 980. */
         int tile_x = 28;

@@ -50,6 +50,10 @@ int main(int argc, char **argv) {
         printf("[SKIP] No GPU target enabled.\n");
         return 0;
     }
+    if (get_jit_target_from_environment().has_feature(Target::CUDATileIR)) {
+        printf("[SKIP] CUDA Tile IR has no thread barriers.\n");
+        return 0;
+    }
 
     {
         Func f;

@@ -2858,6 +2858,19 @@ public:
      * use has the .maxnreg directive. */
     Func &gpu_max_registers(DeviceAPI device_api, int n);
 
+    /** Tell the GPU compiler how many blocks of the kernel this Func's loop
+     * over gpu blocks becomes should fit on one of the GPU's processors (an SM
+     * on NVIDIA, a compute unit on AMD) at once. The compiler trades per-block resources (registers, and for
+     * CUDATileIR the depth of the pipeline it stages inputs through in shared
+     * memory) against that target. Zero, which is what an unscheduled Func
+     * gets, leaves the choice to the backend.
+     *
+     * The device API must be given explicitly, and must be DeviceAPI::CUDA,
+     * where this becomes the .minnctapersm directive, or
+     * DeviceAPI::CUDATileIR, where it becomes the kernel's occupancy hint.
+     * Passing anything else warns and has no effect. */
+    Func &gpu_min_resident_blocks(DeviceAPI device_api, int n);
+
     /** Use non-temporal (streaming) loads for every direct read this Func's
      * pure (initial) definition makes of another Func. Equivalent to calling
      * stream_loads() on Stage 0; see \ref Stage::stream_loads. To stream the

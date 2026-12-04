@@ -10,7 +10,9 @@
 namespace Halide {
 namespace Internal {
 
-/** Take a statement/expression and replace nested ramps and broadcasts. */
+/** Take a statement/expression and replace nested ramps and broadcasts.
+ * Loops with DeviceAPI::CUDATileIR are left alone, as that backend handles
+ * nested vectors itself. */
 Stmt flatten_nested_ramps(const Stmt &s);
 Expr flatten_nested_ramps(const Expr &e);
 

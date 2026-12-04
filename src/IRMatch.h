@@ -77,23 +77,19 @@ static const Type i64_type = {halide_type_int, 64, 1};
 
 /** The matcher only ever binds the types of *constants* (IntImm / UIntImm /
  * FloatImm, possibly wrapped in a Broadcast), which are always numeric and thus
- * never carry handle metadata. Storing them as full 8-byte `Type`s would double
- * both the size of MatcherState and the per-node data movement during matching
- * to carry a handle index that provably cannot be set. This 4-byte
- * code+bits+lanes triple is full-fidelity for a constant's type — it preserves
- * the broadcast lane count — at half the width, and restores the compact
- * representation the matcher used before `Type` grew a handle-type index.
- * Full `Type`s (with handles) still flow through the reconstruction path
- * (`make(..., type_hint)`) and pattern-embedded types (e.g. CastOp), which is
- * where handle fidelity actually matters. */
+ * never carry handle or struct metadata. Binding them as a plain
+ * code+bits+lanes triple keeps comparisons on the hot matching path free of
+ * the metadata checks in Type::operator==. Full `Type`s still flow through the
+ * reconstruction path (`make(..., type_hint)`) and pattern-embedded types
+ * (e.g. CastOp), which is where that metadata matters. */
 struct BoundConstType {
     halide_type_code_t code = halide_type_int;
     uint8_t bits = 0;
-    uint16_t lanes = 0;
+    uint32_t lanes = 0;
 
     HALIDE_ALWAYS_INLINE BoundConstType() noexcept = default;
     HALIDE_ALWAYS_INLINE BoundConstType(Type t) noexcept
-        : code(t.code()), bits((uint8_t)t.bits()), lanes((uint16_t)t.lanes()) {
+        : code(t.code()), bits((uint8_t)t.bits()), lanes((uint32_t)t.lanes()) {
     }
     HALIDE_ALWAYS_INLINE operator Type() const noexcept {
         return Type(code, bits, lanes);
@@ -102,7 +98,7 @@ struct BoundConstType {
         return code == other.code && bits == other.bits && lanes == other.lanes;
     }
 };
-static_assert(sizeof(BoundConstType) == 4, "BoundConstType should be a compact 4-byte numeric type");
+static_assert(sizeof(BoundConstType) == 8, "BoundConstType should be no larger than a Type");
 
 /** To save stack space, the matcher objects are largely stateless and
  * immutable. This state object is built up during matching and then
@@ -158,9 +154,8 @@ struct MatcherState {
         type = bound_const_type[i];
     }
 
-    // Overload for the hot matching path: hand back the compact bound-const type
-    // directly so a re-match can compare types in 4-byte space without
-    // materializing (and re-comparing) two full 8-byte Types.
+    // Overload for the hot matching path: hand back the bound-const type
+    // directly so a re-match can compare it without materializing a Type.
     HALIDE_ALWAYS_INLINE
     void get_bound_const(int i, halide_scalar_value_t &val, BoundConstType &type) const noexcept {
         val = bound_const[i];
@@ -1894,7 +1889,7 @@ struct BroadcastOp {
         halide_scalar_value_t lanes_val;
         Type lanes_ty(halide_type_int, 0, 0);
         overflow |= lanes.make_folded_const(lanes_val, lanes_ty, state);
-        uint16_t l = (uint16_t)lanes_val.u.i64;
+        int l = (int)lanes_val.u.i64;
         overflow |= a.make_folded_const(val, ty, state);
         ty = ty.with_lanes(l);
         return overflow;

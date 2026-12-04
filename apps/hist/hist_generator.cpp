@@ -68,7 +68,39 @@ public:
             cdf.bound(x, 0, 256);
 
             Var xi("xi"), yi("yi");
-            if (get_target().has_gpu_feature()) {
+            if (get_target().has_feature(Target::CUDATileIR)) {
+                // Each row's histogram is built in global memory by atomic
+                // scatters from tiles of pixels, then summed into a
+                // register-tile accumulator.
+                RVar rxo, rxi;
+                hist_rows.compute_root()
+                    .gpu_tile(x, y, xi, yi, 256, 1)
+                    .update()
+                    .split(rx, rxo, rxi, 512)
+                    .reorder(rxi, rxo, y)
+                    .atomic()
+                    .gpu_blocks(y)
+                    .gpu_threads(rxi);
+
+                Func h = hist.in();
+                h.compute_root().gpu_tile(x, xi, 32);
+                hist.compute_at(h, x)
+                    .gpu_threads(x)
+                    .update()
+                    .reorder(x, ry)
+                    .gpu_threads(x);
+
+                cdf.compute_root()
+                    .gpu_tile(x, xi, 16)
+                    .update()
+                    .gpu_single_thread();
+
+                output.compute_root()
+                    .reorder(c, x, y)
+                    .bound(c, 0, 3)
+                    .unroll(c)
+                    .gpu_tile(x, y, xi, yi, 64, 8);
+            } else if (get_target().has_gpu_feature()) {
                 // 0.197ms on a 2060 RTX
                 Var yii;
                 RVar rxo, rxi;

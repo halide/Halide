@@ -7,7 +7,7 @@ using namespace Halide;
 namespace {
 
 void set_alignment_and_bounds(OutputImageParam p, int size) {
-    p.set_host_alignment(16)
+    p.set_device_alignment(16)
         .dim(0)
         .set_bounds(0, size)
         .dim(1)
@@ -31,6 +31,7 @@ void set_alignment_and_bounds(OutputImageParam p, int size) {
 //
 //     Halide f16 -> f32      40808     46932     48387     51541
 //     cublas f16 -> f32      42480     49639     51242
+//     Halide tile IR         41212     46829     48312
 //
 //     Halide bf16 -> f32     40854     47011     49459     51541
 //     cublas bf16 -> f32     42446     49678     50981
@@ -147,7 +148,9 @@ public:
 
         out.bound(x, 0, size).bound(y, 0, size);
 
-        if (use_tensor_cores()) {
+        if (get_target().has_feature(Target::CUDATileIR)) {
+            schedule_tile_ir();
+        } else if (use_tensor_cores()) {
             schedule_tensor_cores();
         } else {
             schedule_cuda();
@@ -155,6 +158,30 @@ public:
     }
 
 private:
+    // The tile IR backend maps each block to one tile program, and pattern
+    // matches the vectorized reduction into a tile-level matrix multiply.
+    // tileiras sizes its shared-memory pipeline to fit the requested number
+    // of resident blocks per SM, so the tile size and that target are chosen together.
+    void schedule_tile_ir() {
+        const int bx = size >= 4096 ? 128 : 64;
+        const int resident_blocks = size == 2048 ? 4 : 3;
+        Var xi{"xi"}, yi{"yi"};
+        RVar ko{"ko"}, ki{"ki"};
+        out.tile(x, y, xi, yi, bx, 64)
+            .gpu_blocks(x, y)
+            .gpu_threads(xi, yi)
+            .gpu_min_resident_blocks(DeviceAPI::CUDATileIR, resident_blocks);
+
+        prod.compute_at(out, x)
+            .gpu_threads(x, y)
+            .update()
+            .atomic()
+            .split(r, ko, ki, 64)
+            .gpu_threads(x, y)
+            .reorder(ki, x, y, ko)
+            .vectorize(ki);
+    }
+
     // See the table above.
     void schedule_cuda() {
         const int bx = block_x, by = block_y, rx = reg_x, ry = reg_y, k = chunk;

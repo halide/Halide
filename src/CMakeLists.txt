@@ -89,6 +89,7 @@ target_sources(
     CodeGen_PTX_Dev.h
     CodeGen_PyTorch.h
     CodeGen_Targets.h
+    CodeGen_TileIR_Dev.h
     CodeGen_Vulkan_Dev.h
     CodeGen_WebGPU_Dev.h
     ConciseCasts.h
@@ -192,6 +193,7 @@ target_sources(
     RebaseLoopsToZero.h
     Reduction.h
     RegionCosts.h
+    RemapCUDATileIRLoops.h
     RemoveDeadAllocations.h
     RemoveExternLoops.h
     RemoveUndef.h
@@ -280,6 +282,7 @@ target_sources(
     CodeGen_PTX_Dev.cpp
     CodeGen_PyTorch.cpp
     CodeGen_RISCV.cpp
+    CodeGen_TileIR_Dev.cpp
     CodeGen_Vulkan_Dev.cpp
     CodeGen_WebAssembly.cpp
     CodeGen_WebGPU_Dev.cpp
@@ -376,6 +379,7 @@ target_sources(
     RebaseLoopsToZero.cpp
     Reduction.cpp
     RegionCosts.cpp
+    RemapCUDATileIRLoops.cpp
     RemoveDeadAllocations.cpp
     RemoveExternLoops.cpp
     RemoveUndef.cpp
@@ -421,6 +425,8 @@ target_sources(
     Substitute.cpp
     Target.cpp
     TargetQueryOps.cpp
+    TileIR.cpp
+    TileIR.h
     Tracing.cpp
     TrimNoOps.cpp
     Tuple.cpp

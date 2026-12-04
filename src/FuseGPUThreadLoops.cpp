@@ -452,6 +452,13 @@ protected:
 
     const DeviceAPI device_api;
 
+    // A Tile IR block is a single thread of tile operations with no shared
+    // memory, so allocations anywhere in it are placed as if they were
+    // inside a thread loop.
+    bool placed_as_thread_local() const {
+        return in_threads || device_api == DeviceAPI::CUDATileIR;
+    }
+
     string thread_id_var_name, num_threads_var_name;
 
     const bool may_merge_allocs_of_different_type =
@@ -607,7 +614,7 @@ protected:
             << "Allocate node inside GPU kernel has custom new expression.\n"
             << "(Memoization is not supported inside GPU kernels at present.)\n";
 
-        if (allocation_goes_to_registers(op, in_threads)) {
+        if (allocation_goes_to_registers(op, placed_as_thread_local())) {
             // These allocations go in register or local memory
             return IRMutator::visit(op);
         }
@@ -633,7 +640,7 @@ protected:
         alloc.striped_over_threads = in_threads;
 
         if (alloc.memory_type == MemoryType::Auto) {
-            if (in_threads) {
+            if (placed_as_thread_local()) {
                 // Dynamic allocation within the threads loop go on
                 // the heap by default.
                 alloc.memory_type = MemoryType::Heap;
@@ -1655,6 +1662,13 @@ protected:
 
     Stmt visit(const For *op) override {
         if (ends_with(op->name, gpu_block_name(0))) {
+            if (op->device_api == DeviceAPI::CUDATileIR) {
+                // A Tile IR block is a single thread of tile operations, so
+                // there are no thread loops to fuse.
+                Stmt body = block_allocations.rewrap_block(op->body, block_size);
+                return op->with(op->min, op->max, body);
+            }
+
             Stmt body = op->body;
 
             // This is the innermost loop over blocks.
@@ -1782,7 +1796,8 @@ protected:
                           (op->device_api == DeviceAPI::CUDA) || (op->device_api == DeviceAPI::OpenCL) ||
                           (op->device_api == DeviceAPI::Metal) ||
                           (op->device_api == DeviceAPI::D3D12Compute) ||
-                          (op->device_api == DeviceAPI::Vulkan);
+                          (op->device_api == DeviceAPI::Vulkan) ||
+                          (op->device_api == DeviceAPI::CUDATileIR);
 
         Stmt stmt = IRMutator::visit(op);
         if (is_gpu(op->for_type) && !is_const_zero(op->min)) {

@@ -1000,6 +1000,70 @@ void test_hist_tuple_rfactor(const Backend &backend) {
     }
 }
 
+// An atomic vectorized update with many duplicate bins per vector, with no
+// enclosing parallelism on the CPU, and into block-local memory on the GPU.
+template<typename T>
+void test_vectorized_scatter_hist(const Backend &backend) {
+    int img_size = 1000;
+    int hist_size = 7;
+    int rows = 4;
+
+    Func im, hist, out;
+    Var x, y;
+    RDom r(0, img_size);
+
+    im(x, y) = (x * x + y) % hist_size;
+
+    hist(x, y) = cast<T>(0);
+    hist(clamp(im(r, y), 0, hist_size - 1), y) += cast<T>(1);
+    out(x, y) = hist(x, y);
+
+    // Associativity prover doesn't support float16.
+    Type t = cast<T>(0).type();
+    bool override_associativity_test = t.is_float() && t.bits() == 16;
+
+    RVar ro, ri;
+    switch (backend) {
+    case Backend::CPUVectorize: {
+        out.compute_root();
+        hist.compute_at(out, y)
+            .update()
+            .atomic(override_associativity_test)
+            .split(r, ro, ri, 16)
+            .vectorize(ri);
+    } break;
+    case Backend::CUDAVectorize: {
+        out.compute_root().gpu_blocks(y).gpu_threads(x);
+        hist.compute_at(out, y)
+            .gpu_threads(x)
+            .update()
+            .atomic(override_associativity_test)
+            .split(r, ro, ri, 32)
+            .reorder(ri, ro, y)
+            .gpu_threads(ri);
+    } break;
+    default: {
+        _halide_user_assert(false) << "Unsupported backend.\n";
+    } break;
+    }
+
+    Buffer<T> correct(hist_size, rows);
+    correct.fill(T(0));
+    for (int j = 0; j < rows; j++) {
+        for (int i = 0; i < img_size; i++) {
+            int idx = (i * i + j) % hist_size;
+            correct(idx, j) = correct(idx, j) + T(1);
+        }
+    }
+
+    Buffer<T> result = out.realize({hist_size, rows});
+    for (int j = 0; j < rows; j++) {
+        for (int i = 0; i < hist_size; i++) {
+            check(__LINE__, result(i, j), correct(i, j));
+        }
+    }
+}
+
 template<typename T>
 void test_all(const Backend &backend) {
     test_parallel_hist<T>(backend);
@@ -1013,6 +1077,9 @@ void test_all(const Backend &backend) {
         test_hist_store_at<T>(backend);
     }
     test_hist_rfactor<T>(backend);
+    if (backend == Backend::CPUVectorize || backend == Backend::CUDAVectorize) {
+        test_vectorized_scatter_hist<T>(backend);
+    }
     if (backend == Backend::CPU) {
         // These require mutex locking which does not support vectorization and GPU
         test_parallel_hist_tuple<T>(backend);

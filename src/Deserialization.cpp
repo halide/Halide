@@ -260,6 +260,8 @@ DeviceAPI Deserializer::deserialize_device_api(Serialize::DeviceAPI device_api) 
         return DeviceAPI::WebGPU;
     case Serialize::DeviceAPI::SMEStreaming:
         return DeviceAPI::SMEStreaming;
+    case Serialize::DeviceAPI::CUDATileIR:
+        return DeviceAPI::CUDATileIR;
     default:
         user_error << "unknown device api " << (int)device_api << "\n";
         return DeviceAPI::None;
@@ -1313,11 +1315,12 @@ Parameter Deserializer::deserialize_parameter(const Serialize::Parameter *parame
     const std::string name = deserialize_string(parameter->name());
     if (is_buffer) {
         const int host_alignment = parameter->host_alignment();
+        const int device_alignment = parameter->device_alignment();
         std::vector<BufferConstraint> buffer_constraints =
             deserialize_vector<Serialize::BufferConstraint, BufferConstraint>(parameter->buffer_constraints(),
                                                                               &Deserializer::deserialize_buffer_constraint);
         const auto memory_type = deserialize_memory_type(parameter->memory_type());
-        return Parameter(type, dimensions, name, Buffer<>(), host_alignment, buffer_constraints, memory_type);
+        return Parameter(type, dimensions, name, Buffer<>(), host_alignment, device_alignment, buffer_constraints, memory_type);
     } else {
         static_assert(FLATBUFFERS_USE_STD_OPTIONAL);
         const auto make_optional_halide_scalar_value_t = [](const std::optional<uint64_t> &v) -> std::optional<halide_scalar_value_t> {
