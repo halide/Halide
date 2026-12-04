@@ -1,0 +1,575 @@
+#!/usr/bin/env python3
+"""Sequential evaluation harness for Halide::ProfileGuided across apps/.
+
+Compiles real Halide Generators in apps/ under handwritten schedules, baseline
+autoschedulers (Mullapudi2016, Adams2019), and ProfileGuided (PGAS), then
+executes each RunGen binary strictly sequentially to measure steady-state
+latency, cold/warm tuning overhead, and corpus geometric mean speedups.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+import time
+from dataclasses import asdict, dataclass
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[4]
+
+
+@dataclass(frozen=True)
+class AppSpec:
+    name: str
+    generator_source: str
+    generator_name: str
+    extra_params: tuple[str, ...] = ()
+    rungen_args: tuple[str, ...] = ()
+    needs_tools_link: bool = True
+
+
+APPS_CORPUS: tuple[AppSpec, ...] = (
+    AppSpec("bgu", "apps/bgu/bgu_generator.cpp", "bgu"),
+    AppSpec(
+        "bilateral_grid",
+        "apps/bilateral_grid/bilateral_grid_generator.cpp",
+        "bilateral_grid",
+    ),
+    AppSpec("camera_pipe", "apps/camera_pipe/camera_pipe_generator.cpp", "camera_pipe"),
+    AppSpec("compositing", "apps/compositing/compositing_generator.cpp", "compositing"),
+    AppSpec("conv_layer", "apps/conv_layer/conv_layer_generator.cpp", "conv_layer"),
+    AppSpec(
+        "depthwise_separable_conv",
+        "apps/depthwise_separable_conv/depthwise_separable_conv_generator.cpp",
+        "depthwise_separable_conv",
+        rungen_args=(
+            "--output_extents=[16,112,112,4]",
+            "input=zero:[32,112,112,4]",
+            "depthwise_filter=zero:[1,32,3,3]",
+            "pointwise_filter=zero:[16,32]",
+            "bias=zero:[16]",
+        ),
+    ),
+    AppSpec("harris", "apps/harris/harris_generator.cpp", "harris"),
+    AppSpec("hist", "apps/hist/hist_generator.cpp", "hist"),
+    AppSpec("iir_blur", "apps/iir_blur/iir_blur_generator.cpp", "iir_blur"),
+    AppSpec("interpolate", "apps/interpolate/interpolate_generator.cpp", "interpolate"),
+    AppSpec("lens_blur", "apps/lens_blur/lens_blur_generator.cpp", "lens_blur"),
+    AppSpec(
+        "local_laplacian",
+        "apps/local_laplacian/local_laplacian_generator.cpp",
+        "local_laplacian",
+    ),
+    AppSpec("max_filter", "apps/max_filter/max_filter_generator.cpp", "max_filter"),
+    AppSpec("nl_means", "apps/nl_means/nl_means_generator.cpp", "nl_means"),
+    AppSpec(
+        "stencil_chain",
+        "apps/stencil_chain/stencil_chain_generator.cpp",
+        "stencil_chain",
+    ),
+    AppSpec("unsharp", "apps/unsharp/unsharp_generator.cpp", "unsharp"),
+)
+
+
+@dataclass
+class AppEvalRow:
+    app: str
+    manual_ms: float | None = None
+    mullapudi_ms: float | None = None
+    li2018_ms: float | None = None
+    adams2019_ms: float | None = None
+    pgas_ms: float | None = None
+    pgas_cold_tune_s: float | None = None
+    pgas_warm_tune_ms: float | None = None
+    speedup_vs_manual: float | None = None
+    speedup_vs_mullapudi: float | None = None
+    speedup_vs_li2018: float | None = None
+    speedup_vs_adams2019: float | None = None
+    status: str = "pending"
+
+
+RUNGEN_TIME_RE = re.compile(
+    r"Benchmark for [^\s]+ produces best case of ([0-9.eE+-]+) sec"
+)
+PARSABLE_TIME_RE = re.compile(
+    r"^([^\s]+)\s+([0-9.eE+-]+)\s+([0-9.eE+-]+)", re.MULTILINE
+)
+
+
+def parse_rungen_seconds(output: str) -> float | None:
+    match = RUNGEN_TIME_RE.search(output)
+    if match:
+        return float(match.group(1))
+    pmatch = PARSABLE_TIME_RE.search(output)
+    if pmatch:
+        return float(pmatch.group(2))
+    return None
+
+
+def generate_eval_cmakelists(
+    apps: list[AppSpec],
+    schedulers: list[str],
+    budget_sec: float,
+    num_candidates: int,
+    cache_dir: pathlib.Path,
+    rungen_src: pathlib.Path,
+    config_path: pathlib.Path | None = None,
+) -> str:
+    adams_weights = (
+        REPO_ROOT / "src/autoschedulers/adams2019/baseline.weights"
+    ).as_posix()
+    cache_posix = cache_dir.as_posix()
+    rungen_posix = rungen_src.as_posix()
+    cfg_clause = (
+        f'"autoscheduler.config={config_path.resolve().as_posix()}" '
+        if config_path is not None
+        else ""
+    )
+
+    lines = [
+        "cmake_minimum_required(VERSION 3.28)",
+        "project(pgas_apps_eval LANGUAGES CXX)",
+        "set(CMAKE_CXX_STANDARD 17)",
+        "set(CMAKE_CXX_STANDARD_REQUIRED YES)",
+        "set(CMAKE_CXX_EXTENSIONS NO)",
+        "find_package(Halide REQUIRED)",
+        "find_package(HalideAutoschedulers REQUIRED)",
+        f'add_library(eval_rungen_main OBJECT "{rungen_posix}")',
+        "target_compile_definitions(eval_rungen_main PRIVATE HALIDE_NO_JPEG HALIDE_NO_PNG)",
+        "target_link_libraries(eval_rungen_main PRIVATE Halide::Tools Halide::ImageIO Halide::Runtime)",
+        "",
+    ]
+
+    for app in apps:
+        src_posix = (REPO_ROOT / app.generator_source).as_posix()
+        link_clause = "LINK_LIBRARIES Halide::Tools" if app.needs_tools_link else ""
+        lines.append(
+            f'add_halide_generator({app.name}_gen.generator SOURCES "{src_posix}" {link_clause})'
+        )
+        extra_str = " ".join(app.extra_params)
+
+        for sched in schedulers:
+            lib_name = f"{app.name}_{sched}"
+            reg_var = f"{lib_name}_REG"
+            if sched == "manual":
+                lines.extend(
+                    [
+                        f"add_halide_library({lib_name} FROM {app.name}_gen.generator",
+                        f"    GENERATOR {app.generator_name}",
+                        f"    PARAMS {extra_str}" if extra_str else "",
+                        f"    REGISTRATION {reg_var}",
+                        ")",
+                    ]
+                )
+            elif sched == "mullapudi2016":
+                lines.extend(
+                    [
+                        f"add_halide_library({lib_name} FROM {app.name}_gen.generator",
+                        f"    GENERATOR {app.generator_name}",
+                        "    AUTOSCHEDULER Halide::Mullapudi2016",
+                        f"    PARAMS {extra_str}" if extra_str else "",
+                        f"    REGISTRATION {reg_var}",
+                        ")",
+                    ]
+                )
+            elif sched == "li2018":
+                lines.extend(
+                    [
+                        f"add_halide_library({lib_name} FROM {app.name}_gen.generator",
+                        f"    GENERATOR {app.generator_name}",
+                        "    AUTOSCHEDULER Halide::Li2018",
+                        f"    PARAMS {extra_str}" if extra_str else "",
+                        f"    REGISTRATION {reg_var}",
+                        ")",
+                    ]
+                )
+            elif sched == "adams2019":
+                lines.extend(
+                    [
+                        f"add_halide_library({lib_name} FROM {app.name}_gen.generator",
+                        f"    GENERATOR {app.generator_name}",
+                        "    AUTOSCHEDULER Halide::Adams2019",
+                        f'    PARAMS "autoscheduler.weights_path={adams_weights}" autoscheduler.beam_size=8 {extra_str}',
+                        f"    REGISTRATION {reg_var}",
+                        ")",
+                    ]
+                )
+            elif sched == "pgas":
+                lines.extend(
+                    [
+                        f"add_halide_library({lib_name} FROM {app.name}_gen.generator",
+                        f"    GENERATOR {app.generator_name}",
+                        "    AUTOSCHEDULER Halide::ProfileGuided",
+                        f"    SCHEDULE {lib_name}_SCHED",
+                        (
+                            f"    PARAMS autoscheduler.budget_sec={budget_sec} "
+                            f"autoscheduler.num_candidates={num_candidates} "
+                            f"{cfg_clause}"
+                            f'"autoscheduler.cache_dir={cache_posix}" {extra_str}'
+                        ),
+                        f"    REGISTRATION {reg_var}",
+                        ")",
+                    ]
+                )
+            lines.extend(
+                [
+                    f"add_executable({lib_name}_rungen ${{{reg_var}}} $<TARGET_OBJECTS:eval_rungen_main>)",
+                    f"target_link_libraries({lib_name}_rungen PRIVATE {lib_name} Halide::Tools Halide::ImageIO)",
+                    "",
+                ]
+            )
+
+    return "\n".join(line for line in lines if line is not None) + "\n"
+
+
+def geomean(values: list[float]) -> float | None:
+    valid = [v for v in values if v > 0.0]
+    if not valid:
+        return None
+    return math.exp(sum(math.log(v) for v in valid) / len(valid))
+
+
+def format_markdown_report(rows: list[AppEvalRow]) -> str:
+    out = [
+        "# PGAS `apps/` Evaluation Scorecard",
+        "",
+        "| App | Manual (ms) | Mullapudi2016 (ms) | Li2018 (ms) | Adams2019 (ms) | PGAS (ms) | PGAS vs Manual | PGAS vs Mullapudi | PGAS vs Li2018 | PGAS vs Adams2019 | Cold Tune (s) | Warm Hit (ms) | Status |",
+        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |",
+    ]
+
+    manual_speedups: list[float] = []
+    mullapudi_speedups: list[float] = []
+    li2018_speedups: list[float] = []
+    adams_speedups: list[float] = []
+
+    def fmt(val: float | None, spec: str = ".3f", suffix: str = "") -> str:
+        return f"{val:{spec}}{suffix}" if val is not None else "N/A"
+
+    for r in rows:
+        if r.speedup_vs_manual is not None:
+            manual_speedups.append(r.speedup_vs_manual)
+        if r.speedup_vs_mullapudi is not None:
+            mullapudi_speedups.append(r.speedup_vs_mullapudi)
+        if r.speedup_vs_li2018 is not None:
+            li2018_speedups.append(r.speedup_vs_li2018)
+        if r.speedup_vs_adams2019 is not None:
+            adams_speedups.append(r.speedup_vs_adams2019)
+        out.append(
+            f"| `{r.app}` | {fmt(r.manual_ms)} | {fmt(r.mullapudi_ms)} | "
+            f"{fmt(r.li2018_ms)} | {fmt(r.adams2019_ms)} | {fmt(r.pgas_ms)} | "
+            f"{fmt(r.speedup_vs_manual, '.2f', 'x')} | "
+            f"{fmt(r.speedup_vs_mullapudi, '.2f', 'x')} | "
+            f"{fmt(r.speedup_vs_li2018, '.2f', 'x')} | "
+            f"{fmt(r.speedup_vs_adams2019, '.2f', 'x')} | "
+            f"{fmt(r.pgas_cold_tune_s, '.2f')} | "
+            f"{fmt(r.pgas_warm_tune_ms, '.1f')} | {r.status} |"
+        )
+
+    gm_manual = geomean(manual_speedups)
+    gm_mullapudi = geomean(mullapudi_speedups)
+    gm_li2018 = geomean(li2018_speedups)
+    gm_adams = geomean(adams_speedups)
+    min_manual = min(manual_speedups) if manual_speedups else None
+    wins_manual = sum(1 for s in manual_speedups if s >= 1.0)
+    wins_mullapudi = sum(1 for s in mullapudi_speedups if s >= 1.0)
+    wins_li2018 = sum(1 for s in li2018_speedups if s >= 1.0)
+    wins_adams = sum(1 for s in adams_speedups if s >= 1.0)
+
+    n_total = len(rows)
+    ok_manual = sum(1 for r in rows if r.manual_ms is not None)
+    ok_mullapudi = sum(1 for r in rows if r.mullapudi_ms is not None)
+    ok_li2018 = sum(1 for r in rows if r.li2018_ms is not None)
+    ok_adams = sum(1 for r in rows if r.adams2019_ms is not None)
+    ok_pgas = sum(1 for r in rows if r.pgas_ms is not None)
+
+    out.extend(
+        [
+            "",
+            "## Summary Metrics",
+            "",
+            f"- **Evaluated Pipelines**: {n_total}",
+            f"- **Pipeline Completion Reliability**: PGAS {ok_pgas}/{n_total} | Manual {ok_manual}/{n_total} | Mullapudi2016 {ok_mullapudi}/{n_total} | Li2018 {ok_li2018}/{n_total} | Adams2019 {ok_adams}/{n_total}",
+            f"- **GeoMean Speedup vs. Handwritten (`apps/`)**: {fmt(gm_manual, '.3f', 'x')} (Win/Tie: {wins_manual}/{len(manual_speedups)}, Worst-Case Tail: {fmt(min_manual, '.3f', 'x')})",
+            f"- **GeoMean Speedup vs. `Mullapudi2016`**: {fmt(gm_mullapudi, '.3f', 'x')} (Win/Tie: {wins_mullapudi}/{len(mullapudi_speedups)})",
+            f"- **GeoMean Speedup vs. `Li2018`**: {fmt(gm_li2018, '.3f', 'x')} (Win/Tie: {wins_li2018}/{len(li2018_speedups)})",
+            f"- **GeoMean Speedup vs. `Adams2019`**: {fmt(gm_adams, '.3f', 'x')} (Win/Tie: {wins_adams}/{len(adams_speedups)})",
+            "",
+        ]
+    )
+    return "\n".join(out)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--halide-install",
+        type=pathlib.Path,
+        required=True,
+        help="Path to installed Halide CMake prefix (cmake --install <build> --prefix <dir>).",
+    )
+    parser.add_argument(
+        "--work-dir",
+        type=pathlib.Path,
+        default=REPO_ROOT / "build_pgas_eval",
+        help="Working build directory for apps evaluation.",
+    )
+    parser.add_argument(
+        "--apps",
+        type=str,
+        default="all",
+        help="Comma-separated list of app names, or 'all'.",
+    )
+    parser.add_argument(
+        "--schedulers",
+        type=str,
+        default="manual,mullapudi2016,li2018,adams2019,pgas",
+        help="Comma-separated schedulers to compare.",
+    )
+    parser.add_argument("--budget-sec", type=float, default=25.0)
+    parser.add_argument("--num-candidates", type=int, default=12)
+    parser.add_argument("--config", type=pathlib.Path, default=None)
+    parser.add_argument("--benchmark-min-time", type=float, default=0.5)
+    parser.add_argument("--output-json", type=pathlib.Path, default=None)
+    parser.add_argument("--output-md", type=pathlib.Path, default=None)
+    args = parser.parse_args()
+
+    selected_names = (
+        {a.name for a in APPS_CORPUS}
+        if args.apps == "all"
+        else {s.strip() for s in args.apps.split(",") if s.strip()}
+    )
+    apps = [a for a in APPS_CORPUS if a.name in selected_names]
+    if not apps:
+        print("No matching apps selected.", file=sys.stderr)
+        return 1
+
+    schedulers = [s.strip() for s in args.schedulers.split(",") if s.strip()]
+    work_dir = args.work_dir.resolve()
+    src_dir = work_dir / "src"
+    bld_dir = work_dir / "build"
+    cache_dir = work_dir / "pgas_cache"
+
+    if cache_dir.exists():
+        shutil.rmtree(cache_dir)
+    src_dir.mkdir(parents=True, exist_ok=True)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+
+    rungen_local = src_dir / "RunGenMain.cpp"
+    shutil.copy2(REPO_ROOT / "tools/RunGenMain.cpp", rungen_local)
+
+    (src_dir / "CMakeLists.txt").write_text(
+        generate_eval_cmakelists(
+            apps,
+            schedulers,
+            args.budget_sec,
+            args.num_candidates,
+            cache_dir,
+            rungen_local,
+            args.config,
+        ),
+        encoding="utf-8",
+    )
+
+    install_prefix = args.halide_install.resolve()
+    env = os.environ.copy()
+    bin_dir = install_prefix / "bin"
+    lib_dir = install_prefix / "lib"
+    env["PATH"] = f"{bin_dir}{os.pathsep}{lib_dir}{os.pathsep}{env.get('PATH', '')}"
+
+    subprocess.run(
+        [
+            "cmake",
+            "-G",
+            "Ninja",
+            "-S",
+            str(src_dir),
+            "-B",
+            str(bld_dir),
+            "-DCMAKE_C_COMPILER=cl.exe"
+            if sys.platform == "win32"
+            else "-DCMAKE_BUILD_TYPE=Release",
+            "-DCMAKE_CXX_COMPILER=cl.exe"
+            if sys.platform == "win32"
+            else "-DCMAKE_BUILD_TYPE=Release",
+            "-DCMAKE_BUILD_TYPE=Release",
+            f"-DCMAKE_PREFIX_PATH={install_prefix.as_posix()}",
+        ],
+        check=True,
+        env=env,
+    )
+
+    rows: list[AppEvalRow] = []
+    exe_suffix = ".exe" if sys.platform == "win32" else ""
+
+    for app in apps:
+        row = AppEvalRow(app=app.name)
+        failed_scheds: list[str] = []
+        print(f"=== Evaluating {app.name} ===", flush=True)
+
+        for sched in schedulers:
+            target_name = f"{app.name}_{sched}_rungen"
+            t0 = time.perf_counter()
+            try:
+                build_proc = subprocess.run(
+                    ["cmake", "--build", str(bld_dir), "--target", target_name],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=max(120.0, args.budget_sec * 3.0),
+                )
+            except subprocess.TimeoutExpired:
+                print(f"  [{sched}] BUILD TIMED OUT", file=sys.stderr, flush=True)
+                failed_scheds.append(f"timeout:{sched}")
+                continue
+            elapsed_build = time.perf_counter() - t0
+            if build_proc.returncode != 0:
+                print(
+                    f"  [{sched}] BUILD FAILED:\n{build_proc.stdout}\n{build_proc.stderr}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                failed_scheds.append(f"build_fail:{sched}")
+                continue
+
+            if sched == "pgas":
+                row.pgas_cold_tune_s = elapsed_build
+                gen_exe = bld_dir / f"{app.name}_gen.generator{exe_suffix}"
+                plugin_ext = (
+                    ".dll"
+                    if sys.platform == "win32"
+                    else (".dylib" if sys.platform == "darwin" else ".so")
+                )
+                plugin_prefix = "" if sys.platform == "win32" else "lib"
+                plugin_path = (
+                    lib_dir / f"{plugin_prefix}autoschedule_profileguided{plugin_ext}"
+                )
+                sched_h = bld_dir / f"{app.name}_pgas.schedule.h"
+                exact_target = "host-no_runtime"
+                if sched_h.exists():
+                    m_tgt = re.search(
+                        r"// for target=([^\s]+)", sched_h.read_text(encoding="utf-8")
+                    )
+                    if m_tgt:
+                        exact_target = f"{m_tgt.group(1)}-no_runtime"
+                if gen_exe.exists() and plugin_path.exists():
+                    warm_cmd = [
+                        str(gen_exe),
+                        "-g",
+                        app.generator_name,
+                        "-f",
+                        f"{app.name}_warm",
+                        "-e",
+                        "schedule",
+                        "-p",
+                        str(plugin_path),
+                        "-o",
+                        str(bld_dir),
+                        f"target={exact_target}",
+                        "autoscheduler=ProfileGuided",
+                        f"autoscheduler.budget_sec={args.budget_sec}",
+                        f"autoscheduler.num_candidates={args.num_candidates}",
+                        f"autoscheduler.cache_dir={cache_dir.as_posix()}",
+                    ]
+                    if args.config is not None:
+                        warm_cmd.append(
+                            f"autoscheduler.config={args.config.resolve().as_posix()}"
+                        )
+                    warm_cmd.extend(app.extra_params)
+                    try:
+                        tw0 = time.perf_counter()
+                        wproc = subprocess.run(
+                            warm_cmd,
+                            env=env,
+                            capture_output=True,
+                            text=True,
+                            timeout=5.0,
+                        )
+                        if wproc.returncode == 0:
+                            row.pgas_warm_tune_ms = (time.perf_counter() - tw0) * 1000.0
+                    except subprocess.TimeoutExpired:
+                        pass
+
+            exe_path = bld_dir / f"{target_name}{exe_suffix}"
+            run_cmd = [
+                str(exe_path),
+                "--benchmarks=all",
+                f"--benchmark_min_time={args.benchmark_min_time}",
+            ]
+            if app.rungen_args:
+                run_cmd.extend(app.rungen_args)
+            else:
+                run_cmd.append("--estimate_all")
+            try:
+                run_proc = subprocess.run(
+                    run_cmd,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=60.0,
+                )
+            except subprocess.TimeoutExpired:
+                print(f"  [{sched}] RUN TIMED OUT", file=sys.stderr, flush=True)
+                failed_scheds.append(f"run_timeout:{sched}")
+                continue
+            if run_proc.returncode != 0:
+                print(
+                    f"  [{sched}] RUN FAILED:\n{run_proc.stdout}\n{run_proc.stderr}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                failed_scheds.append(f"run_fail:{sched}")
+                continue
+
+            sec = parse_rungen_seconds(run_proc.stdout + "\n" + run_proc.stderr)
+            ms = sec * 1000.0 if sec is not None else None
+            print(
+                f"  [{sched:14s}] {ms:.4f} ms"
+                if ms is not None
+                else f"  [{sched:14s}] N/A",
+                flush=True,
+            )
+
+            if sched == "manual":
+                row.manual_ms = ms
+            elif sched == "mullapudi2016":
+                row.mullapudi_ms = ms
+            elif sched == "li2018":
+                row.li2018_ms = ms
+            elif sched == "adams2019":
+                row.adams2019_ms = ms
+            elif sched == "pgas":
+                row.pgas_ms = ms
+
+        row.status = "ok" if not failed_scheds else ",".join(failed_scheds)
+        if row.manual_ms and row.pgas_ms and row.pgas_ms > 0:
+            row.speedup_vs_manual = row.manual_ms / row.pgas_ms
+        if row.mullapudi_ms and row.pgas_ms and row.pgas_ms > 0:
+            row.speedup_vs_mullapudi = row.mullapudi_ms / row.pgas_ms
+        if row.li2018_ms and row.pgas_ms and row.pgas_ms > 0:
+            row.speedup_vs_li2018 = row.li2018_ms / row.pgas_ms
+        if row.adams2019_ms and row.pgas_ms and row.pgas_ms > 0:
+            row.speedup_vs_adams2019 = row.adams2019_ms / row.pgas_ms
+        rows.append(row)
+
+    md_report = format_markdown_report(rows)
+    print("\n" + md_report)
+
+    if args.output_md:
+        args.output_md.write_text(md_report, encoding="utf-8")
+    if args.output_json:
+        args.output_json.write_text(
+            json.dumps([asdict(r) for r in rows], indent=2),
+            encoding="utf-8",
+        )
+
+    return 0 if all(r.status == "ok" for r in rows) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

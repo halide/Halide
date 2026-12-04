@@ -1,0 +1,139 @@
+#ifndef HALIDE_PGAS_DAG_ANALYZER_H
+#define HALIDE_PGAS_DAG_ANALYZER_H
+
+#include "HalidePlugin.h"
+#include "HardwareProfile.h"
+#include "PGASTuningConfig.h"
+
+#include <cstdint>
+#include <map>
+#include <string>
+#include <vector>
+
+namespace Halide {
+namespace Internal {
+namespace Autoscheduler {
+namespace PGAS {
+
+struct OpCounts {
+    int64_t int_ops = 0;
+    int64_t float_ops = 0;
+    int64_t narrow_ops = 0;
+    int64_t transcendental_ops = 0;
+    int64_t loads = 0;
+    int64_t stores = 0;
+
+    int64_t total_alu_ops() const {
+        return int_ops + float_ops + narrow_ops + 8 * transcendental_ops;
+    }
+};
+
+struct DimBound {
+    std::string var;
+    int64_t min_est = 0;
+    int64_t extent_est = 64;
+    bool is_constant = false;
+    bool is_rvar = false;
+};
+
+struct EdgeFootprint {
+    std::string producer_name;
+    std::string consumer_name;
+    int consumer_stage = 0;
+    bool is_pointwise = true;
+    bool is_separable_x = false;
+    bool is_separable_y = false;
+    bool has_data_dependent_gather = false;
+    bool is_downsample = false;
+    bool is_upsample = false;
+    int decimation_factor = 1;
+    std::vector<int64_t> stencil_span_per_dim;
+};
+
+enum class StageMotif {
+    Pointwise,
+    Stencil,
+    SeparableStencil,
+    Downsample,
+    Upsample,
+    SmallReduction,
+    LargeReduction,
+    HistogramScatter,
+    SequentialRecurrence,
+    MatrixMultiply,
+    ExternStage,
+};
+
+struct StageAnalysis {
+    int stage_index = 0;  // 0 = pure stage, >= 1 = update(stage_index - 1)
+    bool is_pure = true;
+    std::vector<DimBound> pure_dims;
+    std::vector<DimBound> rvars;
+    OpCounts ops;
+    StageMotif motif = StageMotif::Pointwise;
+    bool has_scatter_store = false;
+    bool has_sequential_self_dep = false;
+    std::vector<bool> rvar_is_associative;
+};
+
+struct FuncNode {
+    int topo_index = 0;  // Exact index for Pipeline::get_func(topo_index)
+    std::string name;
+    Function func;
+    bool is_output = false;
+    bool is_extern = false;
+    bool is_wrapper = false;
+    int num_tuple_elements = 1;
+    std::vector<Type> output_types;
+    int bytes_per_point = 4;
+    std::vector<DimBound> root_bounds;
+    int64_t estimated_root_points = 1;
+    int64_t estimated_root_bytes = 4;
+    std::vector<StageAnalysis> stages;
+    std::vector<std::string> producers;
+    std::vector<std::string> consumers;
+    std::vector<EdgeFootprint> incoming_edges;
+
+    bool is_structural_cut = false;
+    std::string cut_reason;
+    int subgraph_id = 0;
+    int pyramid_octave = 0;
+    bool prefers_interleaved_channels = false;
+};
+
+struct Subgraph {
+    int id = 0;
+    std::vector<int> func_indices;           // Indices into DAGInfo::nodes in topological order
+    std::vector<int> root_cut_func_indices;  // Sink structural-cut / output Func indices
+    std::vector<int> external_producer_indices;
+};
+
+struct DAGInfo {
+    std::vector<FuncNode> nodes;  // Topological order matching Pipeline::get_func(i)
+    std::map<std::string, int> name_to_index;
+    std::vector<Subgraph> subgraphs;
+    int max_pyramid_depth = 0;
+    std::vector<Argument> inferred_args;
+
+    const FuncNode *find_node(const std::string &name) const {
+        auto it = name_to_index.find(name);
+        return it == name_to_index.end() ? nullptr : &nodes[it->second];
+    }
+
+    FuncNode *find_node(const std::string &name) {
+        auto it = name_to_index.find(name);
+        return it == name_to_index.end() ? nullptr : &nodes[it->second];
+    }
+};
+
+DAGInfo analyze_dag(const Pipeline &pipeline,
+                    const Target &target,
+                    const HardwareProfile &hw,
+                    const PGASTuningConfig &tuning = PGASTuningConfig{});
+
+}  // namespace PGAS
+}  // namespace Autoscheduler
+}  // namespace Internal
+}  // namespace Halide
+
+#endif  // HALIDE_PGAS_DAG_ANALYZER_H

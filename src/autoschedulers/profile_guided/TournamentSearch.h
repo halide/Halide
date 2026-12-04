@@ -1,0 +1,51 @@
+#ifndef HALIDE_PGAS_TOURNAMENT_SEARCH_H
+#define HALIDE_PGAS_TOURNAMENT_SEARCH_H
+
+#include "DAGAnalyzer.h"
+#include "HardwareProfile.h"
+#include "PGASOptions.h"
+#include "ScheduleTree.h"
+#include "TraceAnalyzer.h"
+
+#include <string>
+
+namespace Halide {
+namespace Internal {
+namespace Autoscheduler {
+namespace PGAS {
+
+struct EquivalenceResult {
+    bool equivalent = true;
+    double max_abs_err = 0.0;
+    double max_rel_err = 0.0;
+    std::string mismatch_detail;
+};
+
+// Verifies numerical equivalence of `candidate` against an unscheduled/conservative
+// reference execution on proxy or representative inputs: bit-exact for integer/boolean
+// outputs, and NaN/Inf parity + reduction-scaled IEEE-754 tolerances for floats.
+EquivalenceResult verify_numerical_equivalence(const Pipeline &reference_pipeline,
+                                               const ScheduleTree &candidate,
+                                               const DAGInfo &dag,
+                                               const Target &target,
+                                               const PGASOptions &options);
+
+// Executes Phase 2 (Grammar + Analytical Pruning), Phase 3 (Simultaneous Subgraph
+// Tournament + Skew-Aware Standalone Fallback + Grafting + Un-Profiled Timing),
+// Phase 4 (Roofline-Regularized NNLS + Counter-Guided Coordinate Descent), and
+// Phase 5 Equivalence Verification, returning a verified winning ScheduleTree.
+ScheduleTree run_tournament_and_refinement(const Pipeline &pipeline,
+                                           const DAGInfo &dag,
+                                           const TraceReport &trace,
+                                           const Target &target,
+                                           const HardwareProfile &hw,
+                                           const PGASOptions &options,
+                                           BudgetTimer &timer,
+                                           std::string *summary_comment_out = nullptr);
+
+}  // namespace PGAS
+}  // namespace Autoscheduler
+}  // namespace Internal
+}  // namespace Halide
+
+#endif  // HALIDE_PGAS_TOURNAMENT_SEARCH_H

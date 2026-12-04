@@ -1451,6 +1451,7 @@ time_compilation_tests: time_compilation_correctness time_compilation_performanc
 BIN_ADAMS2019=$(BIN_DIR)/libautoschedule_adams2019.$(PLUGIN_EXT)
 BIN_LI2018=$(BIN_DIR)/libautoschedule_li2018.$(PLUGIN_EXT)
 BIN_MULLAPUDI2016=$(BIN_DIR)/libautoschedule_mullapudi2016.$(PLUGIN_EXT)
+BIN_PROFILEGUIDED=$(BIN_DIR)/libautoschedule_profileguided.$(PLUGIN_EXT)
 
 $(BUILD_DIR)/GenGen.o: $(ROOT_DIR)/tools/GenGen.cpp $(INCLUDE_DIR)/Halide.h
 	@mkdir -p $(@D)
@@ -2572,10 +2573,20 @@ ifeq ($(UNAME), Darwin)
 	install_name_tool -id @rpath/$(@F) $(CURDIR)/$@
 endif
 
+$(DISTRIB_DIR)/lib/libautoschedule_profileguided.$(PLUGIN_EXT): $(BIN_DIR)/libautoschedule_profileguided.$(PLUGIN_EXT)
+	@mkdir -p $(@D) $(DISTRIB_DIR)/bin
+	$(MAKE) -f $(SRC_DIR)/autoschedulers/profile_guided/Makefile $(BIN_DIR)/halide_pgas_worker HALIDE_DISTRIB_PATH=$(CURDIR)/$(DISTRIB_DIR)
+	cp $< $(DISTRIB_DIR)/lib/
+	cp $(BIN_DIR)/halide_pgas_worker $(DISTRIB_DIR)/bin/
+ifeq ($(UNAME), Darwin)
+	install_name_tool -id @rpath/$(@F) $(CURDIR)/$@
+endif
+
 autoschedulers: \
 $(DISTRIB_DIR)/lib/libautoschedule_mullapudi2016.$(PLUGIN_EXT) \
 $(DISTRIB_DIR)/lib/libautoschedule_li2018.$(PLUGIN_EXT) \
 $(DISTRIB_DIR)/lib/libautoschedule_adams2019.$(PLUGIN_EXT) \
+$(DISTRIB_DIR)/lib/libautoschedule_profileguided.$(PLUGIN_EXT) \
 $(DISTRIB_DIR)/bin/featurization_to_sample \
 $(DISTRIB_DIR)/bin/get_host_target
 

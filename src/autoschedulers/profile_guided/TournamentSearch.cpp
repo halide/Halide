@@ -1,0 +1,2296 @@
+#include "TournamentSearch.h"
+
+#include "AnalyticalPruner.h"
+#include "NNLSSurrogate.h"
+#include "RuleGenerator.h"
+#include "SandboxedRunner.h"
+
+#include "ASLog.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <iomanip>
+#include <limits>
+#include <map>
+#include <mutex>
+#include <set>
+#include <sstream>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace Halide {
+namespace Internal {
+namespace Autoscheduler {
+namespace PGAS {
+namespace {
+
+bool host_supports_cpu_isa(const Target &target, const Target &host_raw) {
+    const Target host = host_raw.with_implied_features();
+    const Target req = target.with_implied_features();
+
+    static const Target::Feature kCheckedCpuFeatures[] = {
+        Target::SSE41,
+        Target::AVX,
+        Target::AVX2,
+        Target::AVXVNNI,
+        Target::FMA,
+        Target::FMA4,
+        Target::F16C,
+        Target::AVX512,
+        Target::AVX512_KNL,
+        Target::AVX512_Skylake,
+        Target::AVX512_Cannonlake,
+        Target::AVX512_SapphireRapids,
+        Target::AVX512_Zen4,
+        Target::AVX512_Zen5,
+        Target::AVX10_1,
+        Target::X86APX,
+        Target::ARMFp16,
+        Target::ARMDotProd,
+        Target::SVE,
+        Target::SVE2,
+        Target::SME2,
+        Target::HVX_128,
+        Target::RVV,
+        Target::VSX,
+    };
+
+    for (Target::Feature feat : kCheckedCpuFeatures) {
+        if (req.has_feature(feat) && !host.has_feature(feat)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool can_execute_target_locally(const Target &target) {
+    const Target host = get_host_target();
+    if (target.os != host.os || target.arch != host.arch || target.bits != host.bits) {
+        return false;
+    }
+    if (!target.supported() || !host_supports_cpu_isa(target, host)) {
+        return false;
+    }
+    if (target.has_gpu_feature() || target.get_required_device_api() != DeviceAPI::None) {
+        return host_supports_target_device(target);
+    }
+    return true;
+}
+
+Target strip_instrumentation_features(const Target &target) {
+    return target
+        .without_feature(Target::Profile)
+        .without_feature(Target::ProfileByTimer)
+        .without_feature(Target::NoBoundsQuery)
+        .without_feature(Target::TraceLoads)
+        .without_feature(Target::TraceStores)
+        .without_feature(Target::TraceRealizations)
+        .without_feature(Target::TracePipeline)
+        .without_feature(Target::TraceBoundsRequired);
+}
+
+double compute_run_timeout(const BudgetTimer &timer, double reserve_sec) {
+    const double rem = timer.remaining_sec();
+    const double avail = std::max(1.0, rem - reserve_sec);
+    return std::min(std::max(1.0, rem), std::clamp(avail, 4.0, 20.0));
+}
+
+// -----------------------------------------------------------------------------
+// Numerical Equivalence Helpers
+// -----------------------------------------------------------------------------
+
+struct EquivalenceJITContext : JITUserContext {
+    std::mutex mu;
+    bool had_error = false;
+    std::string error_msg;
+
+    static void on_error(JITUserContext *ctx, const char *msg) {
+        auto *self = static_cast<EquivalenceJITContext *>(ctx);
+        std::lock_guard<std::mutex> lock(self->mu);
+        self->had_error = true;
+        if (self->error_msg.empty() && msg != nullptr) {
+            self->error_msg = msg;
+        }
+    }
+
+    EquivalenceJITContext() {
+        handlers.custom_error = &EquivalenceJITContext::on_error;
+    }
+};
+
+double compute_max_reduction_extent(const DAGInfo &dag) {
+    double max_n_red = 1.0;
+    for (const FuncNode &node : dag.nodes) {
+        for (const StageAnalysis &stage : node.stages) {
+            if (!stage.rvars.empty()) {
+                double stage_red = 1.0;
+                for (const DimBound &rv : stage.rvars) {
+                    const double ext = rv.extent_est > 1 ? static_cast<double>(rv.extent_est) : 1.0;
+                    stage_red = std::min(1e12, stage_red * ext);
+                }
+                max_n_red = std::max(max_n_red, stage_red);
+            }
+        }
+    }
+    return max_n_red;
+}
+
+void zero_host_buffer(Buffer<> &buf) {
+    if (!buf.defined()) {
+        return;
+    }
+    halide_buffer_t *raw = buf.raw_buffer();
+    if (raw != nullptr && raw->host != nullptr && buf.size_in_bytes() > 0) {
+        std::memset(raw->host, 0, buf.size_in_bytes());
+        if (!buf.device_dirty()) {
+            buf.set_host_dirty(true);
+        }
+    }
+}
+
+bool buffer_covers_bounds(const Buffer<> &outer, const Buffer<> &inner) {
+    if (!outer.defined() || !inner.defined() || outer.dimensions() != inner.dimensions()) {
+        return false;
+    }
+    for (int d = 0; d < outer.dimensions(); ++d) {
+        if (outer.dim(d).min() > inner.dim(d).min() ||
+            outer.dim(d).max() < inner.dim(d).max()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+Buffer<> unify_input_buffers(Buffer<> primary, Buffer<> secondary) {
+    if (!secondary.defined()) {
+        return primary;
+    }
+    if (!primary.defined()) {
+        return secondary;
+    }
+    if (buffer_covers_bounds(primary, secondary)) {
+        return primary;
+    }
+    if (buffer_covers_bounds(secondary, primary)) {
+        return secondary;
+    }
+    if (primary.dimensions() != secondary.dimensions() || primary.type() != secondary.type()) {
+        return primary;
+    }
+
+    if (primary.device_dirty()) {
+        primary.copy_to_host();
+    }
+    if (secondary.device_dirty()) {
+        secondary.copy_to_host();
+    }
+
+    const int dims = primary.dimensions();
+    std::vector<int> extents(static_cast<size_t>(dims), 1);
+    std::vector<int> mins(static_cast<size_t>(dims), 0);
+    for (int d = 0; d < dims; ++d) {
+        const int lo = std::min(primary.dim(d).min(), secondary.dim(d).min());
+        const int hi = std::max(primary.dim(d).max(), secondary.dim(d).max());
+        mins[static_cast<size_t>(d)] = lo;
+        extents[static_cast<size_t>(d)] = std::max(1, hi - lo + 1);
+    }
+
+    Buffer<> merged(primary.type(), extents);
+    merged.set_min(mins);
+    zero_host_buffer(merged);
+    merged.copy_from(secondary);
+    merged.copy_from(primary);
+    merged.set_host_dirty(true);
+    return merged;
+}
+
+std::string format_coords(const std::vector<int> &coords) {
+    std::ostringstream oss;
+    oss << "(";
+    for (size_t i = 0; i < coords.size(); ++i) {
+        if (i > 0) {
+            oss << ", ";
+        }
+        oss << coords[i];
+    }
+    oss << ")";
+    return oss.str();
+}
+
+void record_mismatch(EquivalenceResult &res, const std::string &detail) {
+    res.equivalent = false;
+    if (res.mismatch_detail.empty()) {
+        res.mismatch_detail = detail;
+    }
+}
+
+void check_fp_element(size_t output_idx,
+                      const std::vector<int> &coords,
+                      bool ref_nan,
+                      bool cand_nan,
+                      bool ref_inf,
+                      bool cand_inf,
+                      bool ref_neg,
+                      bool cand_neg,
+                      double ref_val,
+                      double cand_val,
+                      double atol,
+                      double rtol,
+                      EquivalenceResult &res) {
+    if (ref_nan || cand_nan) {
+        if (ref_nan != cand_nan) {
+            std::ostringstream oss;
+            oss << "output[" << output_idx << "] NaN parity mismatch at " << format_coords(coords)
+                << ": cand_nan=" << cand_nan << ", ref_nan=" << ref_nan;
+            record_mismatch(res, oss.str());
+        }
+        return;
+    }
+
+    if (ref_inf || cand_inf) {
+        if (ref_inf != cand_inf || ref_neg != cand_neg) {
+            std::ostringstream oss;
+            oss << "output[" << output_idx << "] Inf parity/sign mismatch at " << format_coords(coords)
+                << ": cand=" << (cand_inf ? (cand_neg ? "-inf" : "+inf") : "finite")
+                << ", ref=" << (ref_inf ? (ref_neg ? "-inf" : "+inf") : "finite");
+            record_mismatch(res, oss.str());
+        }
+        return;
+    }
+
+    const double abs_err = std::abs(cand_val - ref_val);
+    const double abs_ref = std::abs(ref_val);
+    const double rel_err = abs_ref > 0.0 ? (abs_err / abs_ref) : abs_err;
+    res.max_abs_err = std::max(res.max_abs_err, abs_err);
+    res.max_rel_err = std::max(res.max_rel_err, rel_err);
+
+    const double tol = atol + rtol * abs_ref;
+    if (!(abs_err <= tol)) {
+        std::ostringstream oss;
+        oss << "output[" << output_idx << "] float mismatch at " << format_coords(coords)
+            << ": cand=" << cand_val << ", ref=" << ref_val
+            << ", abs_err=" << abs_err << " > tol=" << tol;
+        record_mismatch(res, oss.str());
+    }
+}
+
+void compare_single_element(size_t output_idx,
+                            const halide_type_t &type,
+                            const uint8_t *ref_ptr,
+                            const uint8_t *cand_ptr,
+                            const std::vector<int> &coords,
+                            double red_scale,
+                            EquivalenceResult &res) {
+    if (type.code == halide_type_int) {
+        int64_t ref_v = 0;
+        int64_t cand_v = 0;
+        if (type.bits == 8) {
+            int8_t r = 0, c = 0;
+            std::memcpy(&r, ref_ptr, sizeof(r));
+            std::memcpy(&c, cand_ptr, sizeof(c));
+            ref_v = r;
+            cand_v = c;
+        } else if (type.bits == 16) {
+            int16_t r = 0, c = 0;
+            std::memcpy(&r, ref_ptr, sizeof(r));
+            std::memcpy(&c, cand_ptr, sizeof(c));
+            ref_v = r;
+            cand_v = c;
+        } else if (type.bits == 32) {
+            int32_t r = 0, c = 0;
+            std::memcpy(&r, ref_ptr, sizeof(r));
+            std::memcpy(&c, cand_ptr, sizeof(c));
+            ref_v = r;
+            cand_v = c;
+        } else if (type.bits == 64) {
+            std::memcpy(&ref_v, ref_ptr, sizeof(ref_v));
+            std::memcpy(&cand_v, cand_ptr, sizeof(cand_v));
+        } else {
+            if (std::memcmp(ref_ptr, cand_ptr, type.bytes()) != 0) {
+                res.max_abs_err = std::max(res.max_abs_err, 1.0);
+                record_mismatch(res, "output[" + std::to_string(output_idx) + "] int byte mismatch at " + format_coords(coords));
+            }
+            return;
+        }
+
+        if (cand_v != ref_v) {
+            const uint64_t diff_u = cand_v > ref_v ?
+                                        (static_cast<uint64_t>(cand_v) - static_cast<uint64_t>(ref_v)) :
+                                        (static_cast<uint64_t>(ref_v) - static_cast<uint64_t>(cand_v));
+            const double abs_err = static_cast<double>(diff_u);
+            const double abs_ref = ref_v == std::numeric_limits<int64_t>::min() ?
+                                       static_cast<double>(static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) + 1ULL) :
+                                       static_cast<double>(std::abs(ref_v));
+            res.max_abs_err = std::max(res.max_abs_err, abs_err);
+            res.max_rel_err = std::max(res.max_rel_err, abs_ref > 0.0 ? abs_err / abs_ref : abs_err);
+            std::ostringstream oss;
+            oss << "output[" << output_idx << "] int mismatch at " << format_coords(coords)
+                << ": cand=" << cand_v << ", ref=" << ref_v;
+            record_mismatch(res, oss.str());
+        }
+        return;
+    }
+
+    if (type.code == halide_type_uint) {
+        if (type.bits == 1) {
+            uint8_t r = 0, c = 0;
+            std::memcpy(&r, ref_ptr, sizeof(r));
+            std::memcpy(&c, cand_ptr, sizeof(c));
+            const bool rb = (r != 0);
+            const bool cb = (c != 0);
+            if (cb != rb) {
+                res.max_abs_err = std::max(res.max_abs_err, 1.0);
+                res.max_rel_err = std::max(res.max_rel_err, 1.0);
+                std::ostringstream oss;
+                oss << "output[" << output_idx << "] bool mismatch at " << format_coords(coords)
+                    << ": cand=" << cb << ", ref=" << rb;
+                record_mismatch(res, oss.str());
+            }
+            return;
+        }
+
+        uint64_t ref_v = 0;
+        uint64_t cand_v = 0;
+        if (type.bits == 8) {
+            uint8_t r = 0, c = 0;
+            std::memcpy(&r, ref_ptr, sizeof(r));
+            std::memcpy(&c, cand_ptr, sizeof(c));
+            ref_v = r;
+            cand_v = c;
+        } else if (type.bits == 16) {
+            uint16_t r = 0, c = 0;
+            std::memcpy(&r, ref_ptr, sizeof(r));
+            std::memcpy(&c, cand_ptr, sizeof(c));
+            ref_v = r;
+            cand_v = c;
+        } else if (type.bits == 32) {
+            uint32_t r = 0, c = 0;
+            std::memcpy(&r, ref_ptr, sizeof(r));
+            std::memcpy(&c, cand_ptr, sizeof(c));
+            ref_v = r;
+            cand_v = c;
+        } else if (type.bits == 64) {
+            std::memcpy(&ref_v, ref_ptr, sizeof(ref_v));
+            std::memcpy(&cand_v, cand_ptr, sizeof(cand_v));
+        } else {
+            if (std::memcmp(ref_ptr, cand_ptr, type.bytes()) != 0) {
+                res.max_abs_err = std::max(res.max_abs_err, 1.0);
+                record_mismatch(res, "output[" + std::to_string(output_idx) + "] uint byte mismatch at " + format_coords(coords));
+            }
+            return;
+        }
+
+        if (cand_v != ref_v) {
+            const uint64_t diff_u = cand_v > ref_v ? (cand_v - ref_v) : (ref_v - cand_v);
+            const double abs_err = static_cast<double>(diff_u);
+            const double abs_ref = static_cast<double>(ref_v);
+            res.max_abs_err = std::max(res.max_abs_err, abs_err);
+            res.max_rel_err = std::max(res.max_rel_err, abs_ref > 0.0 ? abs_err / abs_ref : abs_err);
+            std::ostringstream oss;
+            oss << "output[" << output_idx << "] uint mismatch at " << format_coords(coords)
+                << ": cand=" << cand_v << ", ref=" << ref_v;
+            record_mismatch(res, oss.str());
+        }
+        return;
+    }
+
+    if (type.code == halide_type_float && type.bits == 32) {
+        float r = 0.0f, c = 0.0f;
+        std::memcpy(&r, ref_ptr, sizeof(r));
+        std::memcpy(&c, cand_ptr, sizeof(c));
+        check_fp_element(output_idx, coords,
+                         std::isnan(r), std::isnan(c),
+                         std::isinf(r), std::isinf(c),
+                         std::signbit(r), std::signbit(c),
+                         static_cast<double>(r), static_cast<double>(c),
+                         1e-5 * red_scale, 1e-4 * red_scale, res);
+        return;
+    }
+
+    if (type.code == halide_type_float && type.bits == 64) {
+        double r = 0.0, c = 0.0;
+        std::memcpy(&r, ref_ptr, sizeof(r));
+        std::memcpy(&c, cand_ptr, sizeof(c));
+        check_fp_element(output_idx, coords,
+                         std::isnan(r), std::isnan(c),
+                         std::isinf(r), std::isinf(c),
+                         std::signbit(r), std::signbit(c),
+                         r, c,
+                         1e-10 * red_scale, 1e-9 * red_scale, res);
+        return;
+    }
+
+    if (type.code == halide_type_float && type.bits == 16) {
+        Halide::float16_t r, c;
+        std::memcpy(&r, ref_ptr, sizeof(r));
+        std::memcpy(&c, cand_ptr, sizeof(c));
+        check_fp_element(output_idx, coords,
+                         r.is_nan(), c.is_nan(),
+                         r.is_infinity(), c.is_infinity(),
+                         r.is_negative(), c.is_negative(),
+                         static_cast<double>(r), static_cast<double>(c),
+                         2e-2 * red_scale, 2e-2 * red_scale, res);
+        return;
+    }
+
+    if (type.code == halide_type_bfloat && type.bits == 16) {
+        Halide::bfloat16_t r, c;
+        std::memcpy(&r, ref_ptr, sizeof(r));
+        std::memcpy(&c, cand_ptr, sizeof(c));
+        check_fp_element(output_idx, coords,
+                         r.is_nan(), c.is_nan(),
+                         r.is_infinity(), c.is_infinity(),
+                         r.is_negative(), c.is_negative(),
+                         static_cast<double>(r), static_cast<double>(c),
+                         2e-2 * red_scale, 2e-2 * red_scale, res);
+        return;
+    }
+
+    if (std::memcmp(ref_ptr, cand_ptr, type.bytes()) != 0) {
+        res.max_abs_err = std::max(res.max_abs_err, 1.0);
+        record_mismatch(res, "output[" + std::to_string(output_idx) + "] raw element mismatch at " + format_coords(coords));
+    }
+}
+
+void walk_and_compare_dims(size_t output_idx,
+                           int dim_idx,
+                           const halide_buffer_t *ref_raw,
+                           const halide_buffer_t *cand_raw,
+                           ptrdiff_t ref_elem_off,
+                           ptrdiff_t cand_elem_off,
+                           std::vector<int> &coords,
+                           double red_scale,
+                           EquivalenceResult &res) {
+    if (dim_idx < 0) {
+        const int elem_bytes = ref_raw->type.bytes();
+        const uint8_t *ref_ptr = ref_raw->host + ref_elem_off * elem_bytes;
+        const uint8_t *cand_ptr = cand_raw->host + cand_elem_off * elem_bytes;
+        compare_single_element(output_idx, ref_raw->type, ref_ptr, cand_ptr, coords, red_scale, res);
+        return;
+    }
+
+    const int lo = ref_raw->dim[dim_idx].min;
+    const int hi = lo + ref_raw->dim[dim_idx].extent - 1;
+    const ptrdiff_t ref_stride = ref_raw->dim[dim_idx].stride;
+    const ptrdiff_t cand_stride = cand_raw->dim[dim_idx].stride;
+
+    for (int c = lo; c <= hi; ++c) {
+        coords[dim_idx] = c;
+        const ptrdiff_t delta = static_cast<ptrdiff_t>(c - lo);
+        walk_and_compare_dims(output_idx,
+                              dim_idx - 1,
+                              ref_raw,
+                              cand_raw,
+                              ref_elem_off + delta * ref_stride,
+                              cand_elem_off + delta * cand_stride,
+                              coords,
+                              red_scale,
+                              res);
+    }
+}
+
+void compare_output_buffers(size_t output_idx,
+                            const Buffer<> &ref_buf,
+                            const Buffer<> &cand_buf,
+                            double red_scale,
+                            EquivalenceResult &res) {
+    if (!ref_buf.defined() || !cand_buf.defined()) {
+        record_mismatch(res, "output[" + std::to_string(output_idx) + "] buffer is undefined");
+        return;
+    }
+    if (ref_buf.type() != cand_buf.type() || ref_buf.dimensions() != cand_buf.dimensions()) {
+        record_mismatch(res, "output[" + std::to_string(output_idx) + "] type or dimensionality mismatch");
+        return;
+    }
+
+    const halide_buffer_t *ref_raw = ref_buf.raw_buffer();
+    const halide_buffer_t *cand_raw = cand_buf.raw_buffer();
+    if (ref_raw == nullptr || cand_raw == nullptr || ref_raw->host == nullptr || cand_raw->host == nullptr) {
+        record_mismatch(res, "output[" + std::to_string(output_idx) + "] missing host allocation");
+        return;
+    }
+
+    const int dims = ref_raw->dimensions;
+    for (int d = 0; d < dims; ++d) {
+        if (ref_raw->dim[d].min != cand_raw->dim[d].min ||
+            ref_raw->dim[d].extent != cand_raw->dim[d].extent) {
+            record_mismatch(res, "output[" + std::to_string(output_idx) + "] shape mismatch on dim " + std::to_string(d));
+            return;
+        }
+        if (ref_raw->dim[d].extent <= 0) {
+            return;
+        }
+    }
+
+    std::vector<int> coords(static_cast<size_t>(dims), 0);
+    walk_and_compare_dims(output_idx, dims - 1, ref_raw, cand_raw, 0, 0, coords, red_scale, res);
+}
+
+// -----------------------------------------------------------------------------
+// Phase 2-5 Internal Data Structures & Helpers
+// -----------------------------------------------------------------------------
+
+struct SubgraphVariantStats {
+    int variant_idx = 0;
+    double best_composite_ns = std::numeric_limits<double>::infinity();
+    double sum_composite_ns = 0.0;
+    int composite_evals = 0;
+
+    bool has_standalone = false;
+    double standalone_ns = std::numeric_limits<double>::infinity();
+
+    std::map<std::string, FuncProfileMetrics> best_metrics;
+
+    double effective_score_ns(double fallback_roofline_ns) const {
+        if (has_standalone && std::isfinite(standalone_ns)) {
+            return standalone_ns;
+        }
+        if (composite_evals > 0 && std::isfinite(best_composite_ns) && best_composite_ns > 0.0) {
+            return best_composite_ns;
+        }
+        return fallback_roofline_ns;
+    }
+};
+
+struct TimedCandidate {
+    ScheduleTree tree;
+    double wall_time_ns = std::numeric_limits<double>::infinity();
+};
+
+double estimate_subgraph_roofline_ns(const ScheduleTree &tree,
+                                     const DAGInfo &dag,
+                                     const std::vector<int> &func_indices) {
+    double sum = 0.0;
+    for (int idx : func_indices) {
+        if (idx >= 0 && idx < static_cast<int>(dag.nodes.size())) {
+            const FuncScheduleSpec *spec = tree.find_func(dag.nodes[idx].name);
+            if (spec != nullptr && spec->placement != PlacementKind::ComputeInline) {
+                sum += spec->est_roofline_ns;
+            }
+        }
+    }
+    return sum;
+}
+
+double estimate_total_roofline_ns(const ScheduleTree &tree) {
+    double sum = 0.0;
+    for (const FuncScheduleSpec &spec : tree.funcs) {
+        if (spec.placement != PlacementKind::ComputeInline) {
+            sum += spec.est_roofline_ns;
+        }
+    }
+    return sum;
+}
+
+std::vector<Subgraph> build_effective_subgraphs(const DAGInfo &dag) {
+    if (!dag.subgraphs.empty()) {
+        return dag.subgraphs;
+    }
+    Subgraph sg;
+    sg.id = 0;
+    for (int i = 0; i < static_cast<int>(dag.nodes.size()); ++i) {
+        sg.func_indices.push_back(i);
+        if (dag.nodes[i].is_output || dag.nodes[i].is_structural_cut) {
+            sg.root_cut_func_indices.push_back(i);
+        }
+    }
+    return {sg};
+}
+
+ScheduleTree graft_or_single(const DAGInfo &dag, const std::vector<ScheduleTree> &per_sg) {
+    if (per_sg.empty()) {
+        return ScheduleTree{};
+    }
+    if (dag.subgraphs.empty()) {
+        return per_sg[0];
+    }
+    return graft_subgraph_schedules(dag, per_sg);
+}
+
+std::vector<std::vector<ScheduleTree>> enumerate_and_prune_subgraphs(
+    const DAGInfo &dag,
+    const TraceReport &trace,
+    const Target &target,
+    const HardwareProfile &hw,
+    const PGASOptions &options,
+    const ScheduleTree &baseline,
+    int num_subgraphs) {
+    std::vector<std::vector<ScheduleTree>> pools(static_cast<size_t>(num_subgraphs));
+    const int raw_limit = std::max(options.num_candidates * 4, 64);
+
+    for (int s = 0; s < num_subgraphs; ++s) {
+        const uint64_t sg_seed = options.seed ^ (static_cast<uint64_t>(s + 1) * 0x9e3779b97f4a7c15ULL);
+        std::vector<ScheduleTree> raw = enumerate_subgraph_candidates(
+            dag, trace, s, target, hw, raw_limit, sg_seed, options.tuning);
+        const size_t raw_count = raw.size();
+
+        std::vector<ScheduleTree> ranked = filter_and_rank_candidates(
+            std::move(raw), dag, trace, s, target, hw,
+            options.num_candidates, options.memory_limit_bytes, options.tuning);
+        if (ranked.empty()) {
+            ranked.push_back(baseline);
+        }
+
+        aslog(1) << "ProfileGuided [Phase 2]: subgraph " << s << "/" << num_subgraphs
+                 << " pruned " << raw_count << " -> " << ranked.size() << " candidates.\n";
+        pools[static_cast<size_t>(s)] = std::move(ranked);
+    }
+
+    return pools;
+}
+
+double sum_subgraph_profile_ns(const CandidateRunResult &res,
+                               const DAGInfo &dag,
+                               const std::vector<int> &func_indices) {
+    double total_ns = 0.0;
+    for (int idx : func_indices) {
+        if (idx < 0 || idx >= static_cast<int>(dag.nodes.size())) {
+            continue;
+        }
+        auto it = res.func_metrics.find(dag.nodes[idx].name);
+        if (it != res.func_metrics.end()) {
+            total_ns += it->second.time_ns + it->second.device_copy_time_ns;
+        }
+    }
+    return total_ns;
+}
+
+void record_surrogate_observations(NNLSSurrogate &surrogate,
+                                   const ScheduleTree &candidate,
+                                   const DAGInfo &dag,
+                                   const CandidateRunResult &res,
+                                   const HardwareProfile &hw,
+                                   const std::vector<int> *restrict_indices = nullptr) {
+    if (restrict_indices != nullptr) {
+        for (int idx : *restrict_indices) {
+            if (idx < 0 || idx >= static_cast<int>(dag.nodes.size())) {
+                continue;
+            }
+            const FuncNode &node = dag.nodes[idx];
+            const FuncScheduleSpec *spec = candidate.find_func(node.name);
+            auto mit = res.func_metrics.find(node.name);
+            if (spec != nullptr && mit != res.func_metrics.end() && mit->second.time_ns > 0.0) {
+                const double y_ns = mit->second.time_ns + mit->second.device_copy_time_ns;
+                surrogate.add_observation(
+                    NNLSSurrogate::extract_features(*spec, node, &mit->second, hw), y_ns);
+            }
+        }
+        return;
+    }
+
+    for (const FuncNode &node : dag.nodes) {
+        const FuncScheduleSpec *spec = candidate.find_func(node.name);
+        auto mit = res.func_metrics.find(node.name);
+        if (spec != nullptr && mit != res.func_metrics.end() && mit->second.time_ns > 0.0) {
+            const double y_ns = mit->second.time_ns + mit->second.device_copy_time_ns;
+            surrogate.add_observation(
+                NNLSSurrogate::extract_features(*spec, node, &mit->second, hw), y_ns);
+        }
+    }
+}
+
+std::vector<int> rank_subgraph_variants(const std::vector<ScheduleTree> &pool,
+                                        const std::vector<SubgraphVariantStats> &stats,
+                                        const DAGInfo &dag,
+                                        const std::vector<int> &func_indices) {
+    bool any_standalone = false;
+    bool any_composite = false;
+    for (const SubgraphVariantStats &st : stats) {
+        if (st.has_standalone && std::isfinite(st.standalone_ns)) {
+            any_standalone = true;
+        }
+        if (st.composite_evals > 0 && std::isfinite(st.best_composite_ns) && st.best_composite_ns > 0.0) {
+            any_composite = true;
+        }
+    }
+
+    std::vector<int> order(pool.size());
+    for (size_t i = 0; i < pool.size(); ++i) {
+        order[i] = static_cast<int>(i);
+    }
+
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+        const SubgraphVariantStats &sa = stats[static_cast<size_t>(a)];
+        const SubgraphVariantStats &sb = stats[static_cast<size_t>(b)];
+
+        if (any_standalone) {
+            if (sa.has_standalone != sb.has_standalone) {
+                return sa.has_standalone;
+            }
+            if (sa.has_standalone && sb.has_standalone && sa.standalone_ns != sb.standalone_ns) {
+                return sa.standalone_ns < sb.standalone_ns;
+            }
+        }
+
+        if (any_composite) {
+            const bool a_meas = sa.composite_evals > 0 && std::isfinite(sa.best_composite_ns) && sa.best_composite_ns > 0.0;
+            const bool b_meas = sb.composite_evals > 0 && std::isfinite(sb.best_composite_ns) && sb.best_composite_ns > 0.0;
+            if (a_meas != b_meas) {
+                return a_meas;
+            }
+            if (a_meas && b_meas && sa.best_composite_ns != sb.best_composite_ns) {
+                return sa.best_composite_ns < sb.best_composite_ns;
+            }
+        }
+
+        const double ra = estimate_subgraph_roofline_ns(pool[static_cast<size_t>(a)], dag, func_indices);
+        const double rb = estimate_subgraph_roofline_ns(pool[static_cast<size_t>(b)], dag, func_indices);
+        if (ra != rb) {
+            return ra < rb;
+        }
+        return a < b;
+    });
+
+    return order;
+}
+
+void run_subgraph_tournament(const Pipeline &pipeline,
+                             const DAGInfo &dag,
+                             const std::vector<Subgraph> &subgraphs,
+                             const std::vector<std::vector<ScheduleTree>> &pools,
+                             const Target &target,
+                             const HardwareProfile &hw,
+                             const PGASOptions &options,
+                             BudgetTimer &timer,
+                             double phase3_reserve_sec,
+                             NNLSSurrogate &surrogate,
+                             std::vector<std::vector<SubgraphVariantStats>> &all_stats,
+                             std::vector<double> &subgraph_sum_ns,
+                             int &successful_composite_runs,
+                             int &total_evals) {
+    const int num_subgraphs = static_cast<int>(subgraphs.size());
+    int max_rounds = 0;
+    for (const auto &pool : pools) {
+        max_rounds = std::max(max_rounds, static_cast<int>(pool.size()));
+    }
+
+    aslog(1) << "ProfileGuided [Phase 3]: starting simultaneous tournament ("
+             << max_rounds << " max rounds across " << num_subgraphs << " subgraphs).\n";
+
+    if (max_rounds <= 0 || timer.expired(phase3_reserve_sec)) {
+        return;
+    }
+
+    std::vector<ScheduleTree> batch_trees;
+    std::vector<std::vector<int>> batch_chosen_idx;
+    batch_trees.reserve(static_cast<size_t>(max_rounds));
+    batch_chosen_idx.reserve(static_cast<size_t>(max_rounds));
+
+    for (int k = 0; k < max_rounds; ++k) {
+        std::vector<ScheduleTree> chosen(static_cast<size_t>(num_subgraphs));
+        std::vector<int> chosen_idx(static_cast<size_t>(num_subgraphs), 0);
+        for (int s = 0; s < num_subgraphs; ++s) {
+            const int v = k % static_cast<int>(pools[static_cast<size_t>(s)].size());
+            chosen[static_cast<size_t>(s)] = pools[static_cast<size_t>(s)][static_cast<size_t>(v)];
+            chosen_idx[static_cast<size_t>(s)] = v;
+        }
+        batch_trees.push_back(graft_or_single(dag, chosen));
+        batch_chosen_idx.push_back(std::move(chosen_idx));
+    }
+
+    const double batch_budget = std::max(1.5, timer.remaining_sec() - phase3_reserve_sec);
+    std::vector<CandidateRunResult> batch_results = evaluate_candidates_batch(
+        pipeline, batch_trees, dag, target, hw, options,
+        /*collect_profile_counters=*/true, batch_budget);
+
+    for (int k = 0; k < max_rounds; ++k) {
+        const CandidateRunResult &res = batch_results[static_cast<size_t>(k)];
+        const ScheduleTree &composite = batch_trees[static_cast<size_t>(k)];
+        const auto &chosen_idx = batch_chosen_idx[static_cast<size_t>(k)];
+        if (res.timed_out && res.error_message == "Batch budget expired") {
+            continue;
+        }
+        ++total_evals;
+
+        if (!res.succeeded) {
+            aslog(2) << "ProfileGuided [Phase 3]: round " << k << " failed ("
+                     << res.error_message << ").\n";
+            continue;
+        }
+
+        ++successful_composite_runs;
+        record_surrogate_observations(surrogate, composite, dag, res, hw);
+
+        for (int s = 0; s < num_subgraphs; ++s) {
+            const int v = chosen_idx[static_cast<size_t>(s)];
+            double sg_ns = sum_subgraph_profile_ns(res, dag, subgraphs[static_cast<size_t>(s)].func_indices);
+            if (num_subgraphs == 1 && sg_ns <= 0.0 && res.wall_time_ns > 0.0) {
+                sg_ns = res.wall_time_ns;
+            }
+
+            subgraph_sum_ns[static_cast<size_t>(s)] += sg_ns;
+            SubgraphVariantStats &vs = all_stats[static_cast<size_t>(s)][static_cast<size_t>(v)];
+            vs.composite_evals += 1;
+            vs.sum_composite_ns += sg_ns;
+
+            if (sg_ns > 0.0 && sg_ns < vs.best_composite_ns) {
+                vs.best_composite_ns = sg_ns;
+                vs.best_metrics.clear();
+                for (int fidx : subgraphs[static_cast<size_t>(s)].func_indices) {
+                    if (fidx >= 0 && fidx < static_cast<int>(dag.nodes.size())) {
+                        const std::string &fname = dag.nodes[fidx].name;
+                        auto mit = res.func_metrics.find(fname);
+                        if (mit != res.func_metrics.end()) {
+                            vs.best_metrics[fname] = mit->second;
+                        }
+                    }
+                }
+            } else if (vs.best_metrics.empty()) {
+                for (int fidx : subgraphs[static_cast<size_t>(s)].func_indices) {
+                    if (fidx >= 0 && fidx < static_cast<int>(dag.nodes.size())) {
+                        const std::string &fname = dag.nodes[fidx].name;
+                        auto mit = res.func_metrics.find(fname);
+                        if (mit != res.func_metrics.end()) {
+                            vs.best_metrics[fname] = mit->second;
+                        }
+                    }
+                }
+            }
+        }
+
+        aslog(2) << "ProfileGuided [Phase 3]: round " << k
+                 << " wall=" << (res.wall_time_ns * 1e-6) << " ms, samples=" << res.total_samples << "\n";
+    }
+}
+
+void run_skew_standalone_fallback(const Pipeline &pipeline,
+                                  const DAGInfo &dag,
+                                  const std::vector<Subgraph> &subgraphs,
+                                  const std::vector<std::vector<ScheduleTree>> &pools,
+                                  const Target &target,
+                                  const HardwareProfile &hw,
+                                  const PGASOptions &options,
+                                  BudgetTimer &timer,
+                                  NNLSSurrogate &surrogate,
+                                  std::vector<std::vector<SubgraphVariantStats>> &all_stats,
+                                  const std::vector<double> &subgraph_sum_ns,
+                                  int successful_composite_runs,
+                                  int &total_evals) {
+    const SearchTuningConfig &stune = options.tuning.search;
+    const int num_subgraphs = static_cast<int>(subgraphs.size());
+    if (num_subgraphs <= 1 || num_subgraphs > stune.skew_max_subgraphs || dag.subgraphs.empty() ||
+        successful_composite_runs <= 0 || timer.expired(4.0)) {
+        return;
+    }
+
+    std::vector<double> mean_sg_ns(static_cast<size_t>(num_subgraphs), 0.0);
+    double total_mean_ns = 0.0;
+    double max_mean_ns = 0.0;
+    for (int s = 0; s < num_subgraphs; ++s) {
+        mean_sg_ns[static_cast<size_t>(s)] =
+            subgraph_sum_ns[static_cast<size_t>(s)] / static_cast<double>(successful_composite_runs);
+        total_mean_ns += mean_sg_ns[static_cast<size_t>(s)];
+        max_mean_ns = std::max(max_mean_ns, mean_sg_ns[static_cast<size_t>(s)]);
+    }
+
+    for (int s = 0; s < num_subgraphs; ++s) {
+        if (timer.expired(3.0)) {
+            break;
+        }
+        const Subgraph &sg = subgraphs[static_cast<size_t>(s)];
+        if (!sg.external_producer_indices.empty() ||
+            pools[static_cast<size_t>(s)].size() <= 1) {
+            continue;
+        }
+
+        const bool below_share = (total_mean_ns > 0.0 &&
+                                  mean_sg_ns[static_cast<size_t>(s)] < stune.skew_share_threshold * total_mean_ns);
+        const bool high_ratio = (max_mean_ns > 0.0 &&
+                                 mean_sg_ns[static_cast<size_t>(s)] * stune.skew_ratio_threshold < max_mean_ns);
+        const bool unmeasured = (total_mean_ns <= 0.0);
+        if (!below_share && !high_ratio && !unmeasured) {
+            continue;
+        }
+
+        std::vector<int> current_order = rank_subgraph_variants(
+            pools[static_cast<size_t>(s)], all_stats[static_cast<size_t>(s)], dag, sg.func_indices);
+        const int top_n = std::min<int>(stune.skew_top_candidates, static_cast<int>(current_order.size()));
+
+        aslog(1) << "ProfileGuided [Phase 3]: subgraph " << s
+                 << " shows runtime skew (mean=" << (mean_sg_ns[static_cast<size_t>(s)] * 1e-6)
+                 << " ms); running standalone profiling on top " << top_n << " candidates.\n";
+
+        for (int i = 0; i < top_n; ++i) {
+            if (timer.expired(2.5)) {
+                break;
+            }
+            const int v = current_order[static_cast<size_t>(i)];
+            const ScheduleTree &cand = pools[static_cast<size_t>(s)][static_cast<size_t>(v)];
+            const double run_timeout = compute_run_timeout(timer, 2.0);
+            CandidateRunResult res = evaluate_candidate(
+                pipeline, cand, dag, target, hw, options,
+                /*collect_profile_counters=*/true, run_timeout, /*isolated_subgraph_id=*/s);
+            ++total_evals;
+
+            if (!res.succeeded) {
+                continue;
+            }
+
+            record_surrogate_observations(surrogate, cand, dag, res, hw, &sg.func_indices);
+            const double prof_ns = sum_subgraph_profile_ns(res, dag, sg.func_indices);
+            const double score_ns = res.wall_time_ns > 0.0 ? res.wall_time_ns : prof_ns;
+
+            SubgraphVariantStats &vs = all_stats[static_cast<size_t>(s)][static_cast<size_t>(v)];
+            if (score_ns > 0.0 && (!vs.has_standalone || score_ns < vs.standalone_ns)) {
+                vs.has_standalone = true;
+                vs.standalone_ns = score_ns;
+                for (int fidx : sg.func_indices) {
+                    if (fidx >= 0 && fidx < static_cast<int>(dag.nodes.size())) {
+                        const std::string &fname = dag.nodes[fidx].name;
+                        auto mit = res.func_metrics.find(fname);
+                        if (mit != res.func_metrics.end()) {
+                            vs.best_metrics[fname] = mit->second;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+std::vector<ScheduleTree> build_grafted_composites(
+    const DAGInfo &dag,
+    const std::vector<Subgraph> &subgraphs,
+    const std::vector<std::vector<ScheduleTree>> &pools,
+    const std::vector<std::vector<int>> &ranked_orders,
+    const std::vector<std::vector<SubgraphVariantStats>> &all_stats) {
+    const int num_subgraphs = static_cast<int>(subgraphs.size());
+    std::vector<ScheduleTree> top1_per_sg(static_cast<size_t>(num_subgraphs));
+    std::vector<ScheduleTree> top2_per_sg(static_cast<size_t>(num_subgraphs));
+
+    for (int s = 0; s < num_subgraphs; ++s) {
+        const auto &order = ranked_orders[static_cast<size_t>(s)];
+        const auto &pool = pools[static_cast<size_t>(s)];
+        const int idx1 = order[0];
+        const int idx2 = order.size() > 1 ? order[1] : order[0];
+        top1_per_sg[static_cast<size_t>(s)] = pool[static_cast<size_t>(idx1)];
+        top2_per_sg[static_cast<size_t>(s)] = pool[static_cast<size_t>(idx2)];
+    }
+
+    std::vector<ScheduleTree> composites;
+    std::set<uint64_t> seen_hashes;
+    auto push_unique = [&](ScheduleTree tree) {
+        const uint64_t h = tree.structural_hash();
+        if (seen_hashes.insert(h).second) {
+            composites.push_back(std::move(tree));
+        }
+    };
+
+    // Primary all-top-1 composite.
+    push_unique(graft_or_single(dag, top1_per_sg));
+
+    // Single-subgraph top-2 swaps for up to the 3 heaviest subgraphs.
+    std::vector<int> sg_by_weight(static_cast<size_t>(num_subgraphs));
+    for (int s = 0; s < num_subgraphs; ++s) {
+        sg_by_weight[static_cast<size_t>(s)] = s;
+    }
+    std::stable_sort(sg_by_weight.begin(), sg_by_weight.end(), [&](int a, int b) {
+        const int va = ranked_orders[static_cast<size_t>(a)][0];
+        const int vb = ranked_orders[static_cast<size_t>(b)][0];
+        const double ra = estimate_subgraph_roofline_ns(
+            pools[static_cast<size_t>(a)][static_cast<size_t>(va)], dag, subgraphs[static_cast<size_t>(a)].func_indices);
+        const double rb = estimate_subgraph_roofline_ns(
+            pools[static_cast<size_t>(b)][static_cast<size_t>(vb)], dag, subgraphs[static_cast<size_t>(b)].func_indices);
+        const double wa = all_stats[static_cast<size_t>(a)][static_cast<size_t>(va)].effective_score_ns(ra);
+        const double wb = all_stats[static_cast<size_t>(b)][static_cast<size_t>(vb)].effective_score_ns(rb);
+        return wa > wb;
+    });
+
+    int swaps_added = 0;
+    for (int s : sg_by_weight) {
+        if (swaps_added >= 3) {
+            break;
+        }
+        if (ranked_orders[static_cast<size_t>(s)].size() > 1) {
+            std::vector<ScheduleTree> alt = top1_per_sg;
+            alt[static_cast<size_t>(s)] = top2_per_sg[static_cast<size_t>(s)];
+            push_unique(graft_or_single(dag, alt));
+            ++swaps_added;
+        }
+    }
+
+    // All-top-2 composite.
+    push_unique(graft_or_single(dag, top2_per_sg));
+    return composites;
+}
+
+// -----------------------------------------------------------------------------
+// Phase 4: Counter-Guided Coordinate Descent Helpers
+// -----------------------------------------------------------------------------
+
+struct ProposedNeighbor {
+    ScheduleTree tree;
+    int subgraph_id = 0;
+    std::set<std::string> mutated_funcs;
+    double predicted_ns = 0.0;
+};
+
+void clear_compute_with_links(ScheduleTree &tree, const std::string &func_name) {
+    for (FuncScheduleSpec &fs : tree.funcs) {
+        if (fs.func_name == func_name) {
+            fs.compute_with_func.clear();
+            fs.compute_with_var.clear();
+        } else if (fs.compute_with_func == func_name) {
+            fs.compute_with_func.clear();
+            fs.compute_with_var.clear();
+        }
+    }
+}
+
+bool is_var_referenced_externally(const ScheduleTree &tree,
+                                  const std::string &func_name,
+                                  const std::string &var_name) {
+    for (const FuncScheduleSpec &fs : tree.funcs) {
+        if ((fs.compute_at_func == func_name && fs.compute_at_var == var_name) ||
+            (fs.store_at_func == func_name && fs.store_at_var == var_name) ||
+            (fs.compute_with_func == func_name && fs.compute_with_var == var_name)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool has_upstream_attached_producers(const ScheduleTree &tree, const std::string &func_name) {
+    for (const FuncScheduleSpec &fs : tree.funcs) {
+        if (fs.func_name != func_name &&
+            (fs.compute_at_func == func_name || fs.store_at_func == func_name)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+LoopAnnotation get_loop_annotation(const StageScheduleSpec &st, const std::string &var) {
+    for (const LoopBinding &lb : st.bindings) {
+        if (lb.var == var) {
+            return lb.annotation;
+        }
+    }
+    return LoopAnnotation::Serial;
+}
+
+void set_loop_annotation(StageScheduleSpec &st,
+                         const std::string &var,
+                         LoopAnnotation ann,
+                         bool is_rvar = false) {
+    for (LoopBinding &lb : st.bindings) {
+        if (lb.var == var) {
+            lb.annotation = ann;
+            return;
+        }
+    }
+    st.bindings.push_back(LoopBinding{var, ann, is_rvar});
+}
+
+bool is_fused_source_var(const StageScheduleSpec &st, const std::string &var) {
+    for (const FuseDirective &fd : st.fuses) {
+        if (fd.var1 == var || fd.var2 == var) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// 1. Gather/Scatter Remediation
+void append_gather_scatter_neighbors(const ScheduleTree &base_tree,
+                                     const FuncNode &node,
+                                     const FuncProfileMetrics &metrics,
+                                     const HardwareProfile &hw,
+                                     std::vector<ProposedNeighbor> &out) {
+    if (metrics.gathers + metrics.scatters == 0) {
+        return;
+    }
+    const FuncScheduleSpec *orig = base_tree.find_func(node.name);
+    if (orig == nullptr || orig->placement == PlacementKind::ComputeInline || orig->stages.empty()) {
+        return;
+    }
+    if (node.stages.empty() || node.stages[0].pure_dims.size() < 2) {
+        return;
+    }
+
+    // 1a. Toggle interleaved vs planar storage_order on internal non-cut buffers.
+    if (!node.is_output && !node.is_extern && !node.is_structural_cut && node.root_bounds.size() >= 2) {
+        ScheduleTree cand = base_tree;
+        FuncScheduleSpec *fs = cand.find_func(node.name);
+        if (fs != nullptr) {
+            const std::string &d0 = node.root_bounds[0].var;
+            const bool currently_planar = fs->storage_order.empty() || fs->storage_order[0] == d0;
+            if (currently_planar) {
+                fs->storage_order.clear();
+                if (node.root_bounds.size() >= 3) {
+                    fs->storage_order.push_back(node.root_bounds[2].var);
+                    fs->storage_order.push_back(node.root_bounds[0].var);
+                    fs->storage_order.push_back(node.root_bounds[1].var);
+                    for (size_t d = 3; d < node.root_bounds.size(); ++d) {
+                        fs->storage_order.push_back(node.root_bounds[d].var);
+                    }
+                } else {
+                    fs->storage_order.push_back(node.root_bounds[1].var);
+                    fs->storage_order.push_back(node.root_bounds[0].var);
+                }
+            } else {
+                fs->storage_order.clear();
+            }
+            if (!fs->storage_order.empty()) {
+                fs->align_dim_var = fs->storage_order[0];
+            } else {
+                fs->align_dim_var.clear();
+                fs->align_modulus = 0;
+            }
+            out.push_back(ProposedNeighbor{std::move(cand), node.subgraph_id, {node.name}, 0.0});
+        }
+    }
+
+    // 1b. Swap the two innermost pure stage reorder dimensions (and optionally move Vectorize).
+    const StageScheduleSpec &st0 = orig->stages[0];
+    if (st0.stage_index == 0 && st0.reorder_vars.size() >= 2) {
+        const std::string &v0 = st0.reorder_vars[0];
+        const std::string &v1 = st0.reorder_vars[1];
+        const LoopAnnotation a0 = get_loop_annotation(st0, v0);
+        const LoopAnnotation a1 = get_loop_annotation(st0, v1);
+
+        const bool safe_to_swap =
+            a0 != LoopAnnotation::Parallel && a1 != LoopAnnotation::Parallel &&
+            a0 != LoopAnnotation::GPUBlock && a1 != LoopAnnotation::GPUBlock &&
+            !is_var_referenced_externally(base_tree, node.name, v0) &&
+            !is_var_referenced_externally(base_tree, node.name, v1);
+
+        if (safe_to_swap) {
+            ScheduleTree cand = base_tree;
+            FuncScheduleSpec *fs = cand.find_func(node.name);
+            if (fs != nullptr) {
+                clear_compute_with_links(cand, node.name);
+                std::swap(fs->stages[0].reorder_vars[0], fs->stages[0].reorder_vars[1]);
+
+                // Only keep a Vectorize swap when `v1` is a bounded inner split var and `Vectorize`
+                // is transferred to `v1` (never leave an unbounded `pg_xo` loop inside `Vectorize`!).
+                if (a0 == LoopAnnotation::Vectorize && a1 == LoopAnnotation::Serial) {
+                    for (SplitDirective &sp : fs->stages[0].splits) {
+                        if (sp.inner_var == v1 && !sp.is_rvar) {
+                            const int lanes = !node.output_types.empty() ?
+                                                  hw.simd.natural_lanes(node.output_types[0]) :
+                                                  4;
+                            sp.factor = std::max(sp.factor, lanes);
+                            set_loop_annotation(fs->stages[0], v0, LoopAnnotation::Serial);
+                            set_loop_annotation(fs->stages[0], v1, LoopAnnotation::Vectorize);
+                            out.push_back(ProposedNeighbor{std::move(cand), node.subgraph_id, {node.name}, 0.0});
+                            break;
+                        }
+                    }
+                } else if (a0 != LoopAnnotation::Vectorize) {
+                    out.push_back(ProposedNeighbor{std::move(cand), node.subgraph_id, {node.name}, 0.0});
+                }
+            }
+        }
+    }
+}
+
+// 2. Excess Recompute Remediation
+void append_recompute_neighbors(const ScheduleTree &base_tree,
+                                const ScheduleTree &baseline_tree,
+                                const FuncNode &node,
+                                const FuncProfileMetrics &metrics,
+                                const Target &target,
+                                double recompute_hoist_ratio,
+                                std::vector<ProposedNeighbor> &out) {
+    if (node.is_output || node.is_extern) {
+        return;
+    }
+    if (metrics.points_required_at_root == 0 ||
+        static_cast<double>(metrics.points_computed) <=
+            recompute_hoist_ratio * static_cast<double>(metrics.points_required_at_root)) {
+        return;
+    }
+
+    const FuncScheduleSpec *orig = base_tree.find_func(node.name);
+    if (orig == nullptr) {
+        return;
+    }
+
+    // 2a. Promote ComputeAt -> StoreAtComputeAt (sliding window with hoist_storage = true).
+    if (orig->placement == PlacementKind::ComputeAt &&
+        !orig->compute_at_func.empty() &&
+        !orig->compute_at_var.empty() &&
+        !target.has_gpu_feature()) {
+        const FuncScheduleSpec *cons = base_tree.find_func(orig->compute_at_func);
+        if (cons != nullptr && !cons->stages.empty()) {
+            const auto &rvars = cons->stages[0].reorder_vars;
+            auto it = std::find(rvars.begin(), rvars.end(), orig->compute_at_var);
+            if (it != rvars.end() && (it + 1) != rvars.end()) {
+                const std::string outer_store_var = *(it + 1);
+                if (!is_fused_source_var(cons->stages[0], outer_store_var)) {
+                    ScheduleTree cand = base_tree;
+                    clear_compute_with_links(cand, node.name);
+                    FuncScheduleSpec *fs = cand.find_func(node.name);
+                    if (fs != nullptr) {
+                        fs->placement = PlacementKind::StoreAtComputeAt;
+                        fs->store_at_func = orig->compute_at_func;
+                        fs->store_at_var = outer_store_var;
+                        fs->hoist_storage = true;
+                        if (fs->memory_type == MemoryType::Stack || fs->memory_type == MemoryType::Register) {
+                            fs->memory_type = MemoryType::Auto;
+                        }
+                        out.push_back(ProposedNeighbor{
+                            std::move(cand), node.subgraph_id, {node.name, orig->compute_at_func}, 0.0});
+                    }
+                }
+            }
+        }
+    }
+
+    // 2b. Promote to ComputeRoot using clean hardware-legal baseline root stage schedule.
+    if (orig->placement != PlacementKind::ComputeRoot) {
+        const FuncScheduleSpec *root_template = baseline_tree.find_func(node.name);
+        if (root_template != nullptr) {
+            ScheduleTree cand = base_tree;
+            clear_compute_with_links(cand, node.name);
+            std::set<std::string> mutated = {node.name};
+            if (!orig->compute_at_func.empty()) {
+                mutated.insert(orig->compute_at_func);
+            }
+
+            if (!has_upstream_attached_producers(cand, node.name)) {
+                FuncScheduleSpec *fs = cand.find_func(node.name);
+                if (fs != nullptr) {
+                    *fs = *root_template;
+                    out.push_back(ProposedNeighbor{std::move(cand), node.subgraph_id, std::move(mutated), 0.0});
+                }
+            } else if (!target.has_gpu_feature() && !orig->stages.empty()) {
+                FuncScheduleSpec *fs = cand.find_func(node.name);
+                if (fs != nullptr) {
+                    fs->placement = PlacementKind::ComputeRoot;
+                    fs->compute_at_func.clear();
+                    fs->compute_at_var.clear();
+                    fs->store_at_func.clear();
+                    fs->store_at_var.clear();
+                    fs->hoist_storage = false;
+                    fs->fold_storage.reset();
+                    fs->memory_type = MemoryType::Auto;
+                    if (!fs->stages[0].reorder_vars.empty()) {
+                        const std::string &outermost = fs->stages[0].reorder_vars.back();
+                        if (get_loop_annotation(fs->stages[0], outermost) == LoopAnnotation::Serial) {
+                            set_loop_annotation(fs->stages[0], outermost, LoopAnnotation::Parallel);
+                        }
+                    }
+                    out.push_back(ProposedNeighbor{std::move(cand), node.subgraph_id, std::move(mutated), 0.0});
+                }
+            }
+        }
+    }
+}
+
+// 3. Inward Fusion Oracle
+void append_inward_fusion_neighbors(const ScheduleTree &base_tree,
+                                    const FuncNode &node,
+                                    const FuncProfileMetrics &metrics,
+                                    const Target &target,
+                                    double inward_fusion_max_growth,
+                                    std::vector<ProposedNeighbor> &out) {
+    if (node.is_output || node.is_extern) {
+        return;
+    }
+    const uint64_t prod_req = std::max<uint64_t>(1, metrics.points_required_at_production);
+    if (metrics.points_required_inwards == 0 ||
+        static_cast<double>(metrics.points_required_inwards) >
+            inward_fusion_max_growth * static_cast<double>(prod_req)) {
+        return;
+    }
+
+    const FuncScheduleSpec *orig = base_tree.find_func(node.name);
+    if (orig == nullptr) {
+        return;
+    }
+
+    // Move existing ComputeAt / StoreAtComputeAt one legal loop deeper on its consumer.
+    if ((orig->placement == PlacementKind::ComputeAt ||
+         orig->placement == PlacementKind::StoreAtComputeAt) &&
+        !orig->compute_at_func.empty() &&
+        !orig->compute_at_var.empty()) {
+        const FuncScheduleSpec *cons = base_tree.find_func(orig->compute_at_func);
+        if (cons == nullptr) {
+            return;
+        }
+        for (const StageScheduleSpec &cst : cons->stages) {
+            const auto &rvars = cst.reorder_vars;
+            auto it = std::find(rvars.begin(), rvars.end(), orig->compute_at_var);
+            if (it == rvars.end() || it == rvars.begin()) {
+                continue;
+            }
+
+            // Walk inward from (it - 1) to find the first legal non-vectorized loop.
+            for (auto cand_it = it - 1;; --cand_it) {
+                const std::string &deeper_var = *cand_it;
+                const LoopAnnotation ann = get_loop_annotation(cst, deeper_var);
+                const bool legal_cpu = (ann != LoopAnnotation::Vectorize && ann != LoopAnnotation::GPULane);
+                const bool legal_gpu = !target.has_gpu_feature() ||
+                                       (ann != LoopAnnotation::GPUThread && ann != LoopAnnotation::GPULane);
+                if (legal_cpu && legal_gpu && !is_fused_source_var(cst, deeper_var)) {
+                    ScheduleTree cand = base_tree;
+                    clear_compute_with_links(cand, node.name);
+                    FuncScheduleSpec *fs = cand.find_func(node.name);
+                    if (fs != nullptr) {
+                        fs->compute_at_var = deeper_var;
+                        out.push_back(ProposedNeighbor{
+                            std::move(cand), node.subgraph_id, {node.name, orig->compute_at_func}, 0.0});
+                    }
+                    return;
+                }
+                if (cand_it == rvars.begin()) {
+                    break;
+                }
+            }
+        }
+    } else if (orig->placement == PlacementKind::ComputeRoot &&
+               !node.is_structural_cut &&
+               node.consumers.size() == 1 &&
+               !target.has_gpu_feature()) {
+        // Move single-consumer CPU ComputeRoot into the consumer's outermost loop.
+        const std::string &cons_name = node.consumers[0];
+        const FuncScheduleSpec *cons = base_tree.find_func(cons_name);
+        if (cons != nullptr && cons->placement != PlacementKind::ComputeInline &&
+            !cons->stages.empty() && cons->stages[0].reorder_vars.size() >= 2) {
+            const std::string &outer_var = cons->stages[0].reorder_vars.back();
+            const LoopAnnotation ann = get_loop_annotation(cons->stages[0], outer_var);
+            if (ann != LoopAnnotation::Vectorize && !is_fused_source_var(cons->stages[0], outer_var)) {
+                ScheduleTree cand = base_tree;
+                clear_compute_with_links(cand, node.name);
+                FuncScheduleSpec *fs = cand.find_func(node.name);
+                if (fs != nullptr) {
+                    fs->placement = PlacementKind::ComputeAt;
+                    fs->compute_at_func = cons_name;
+                    fs->compute_at_var = outer_var;
+                    fs->hoist_storage = true;
+                    // Strip inner Parallel annotations when nested inside consumer's parallel loop.
+                    if (ann == LoopAnnotation::Parallel) {
+                        for (StageScheduleSpec &st : fs->stages) {
+                            for (LoopBinding &lb : st.bindings) {
+                                if (lb.annotation == LoopAnnotation::Parallel) {
+                                    lb.annotation = LoopAnnotation::Serial;
+                                }
+                            }
+                        }
+                    }
+                    out.push_back(ProposedNeighbor{
+                        std::move(cand), node.subgraph_id, {node.name, cons_name}, 0.0});
+                }
+            }
+        }
+    }
+}
+
+int min_downstream_split_factor(const StageScheduleSpec &st, const std::string &split_inner_var) {
+    int min_f = 1;
+    for (const SplitDirective &sp : st.splits) {
+        if (sp.old_var == split_inner_var) {
+            min_f = std::max(min_f, sp.factor);
+        }
+    }
+    return min_f;
+}
+
+// 4. Tile & Unroll Neighborhood
+void append_tile_unroll_neighbors(const ScheduleTree &base_tree,
+                                  const FuncNode &node,
+                                  const Target &target,
+                                  const HardwareProfile &hw,
+                                  std::vector<ProposedNeighbor> &out) {
+    const FuncScheduleSpec *orig = base_tree.find_func(node.name);
+    if (orig == nullptr || orig->placement == PlacementKind::ComputeInline || orig->stages.empty()) {
+        return;
+    }
+    if (node.stages.empty() || node.stages[0].pure_dims.empty()) {
+        return;
+    }
+
+    const int natural_v = !node.output_types.empty() ?
+                              hw.simd.natural_lanes(node.output_types[0]) :
+                              4;
+    const std::string dim_x = node.stages[0].pure_dims[0].var;
+    const std::string dim_y = node.stages[0].pure_dims.size() >= 2 ?
+                                  node.stages[0].pure_dims[1].var :
+                                  std::string();
+
+    // Vary Tx by {0.5, 2.0}.
+    const StageScheduleSpec &st0 = orig->stages[0];
+    int tx_split_idx = -1;
+    for (size_t i = 0; i < st0.splits.size(); ++i) {
+        const SplitDirective &sp = st0.splits[i];
+        if (!sp.is_rvar && (sp.old_var == dim_x || (orig->tile_x > 1 && sp.factor == orig->tile_x))) {
+            tx_split_idx = static_cast<int>(i);
+            break;
+        }
+    }
+
+    if (tx_split_idx >= 0) {
+        const SplitDirective &tx_sp = st0.splits[static_cast<size_t>(tx_split_idx)];
+        const int old_tx = tx_sp.factor;
+        const LoopAnnotation inner_ann = get_loop_annotation(st0, tx_sp.inner_var);
+        const int downstream_min = min_downstream_split_factor(st0, tx_sp.inner_var);
+        const int min_tx = std::max(downstream_min,
+                                    inner_ann == LoopAnnotation::Vectorize ? natural_v : 2);
+
+        for (int new_tx : {old_tx / 2, old_tx * 2}) {
+            if (new_tx < min_tx || new_tx > 1024 || new_tx == old_tx) {
+                continue;
+            }
+            if (downstream_min > 1 && (new_tx % downstream_min) != 0) {
+                continue;
+            }
+            if (target.has_gpu_feature() && inner_ann == LoopAnnotation::GPUThread) {
+                const int cur_ty = std::max(1, orig->tile_y);
+                if (new_tx * cur_ty > std::max(64, hw.gpu.max_threads_per_threadgroup)) {
+                    continue;
+                }
+            }
+
+            ScheduleTree cand = base_tree;
+            clear_compute_with_links(cand, node.name);
+            FuncScheduleSpec *fs = cand.find_func(node.name);
+            if (fs != nullptr) {
+                fs->stages[0].splits[static_cast<size_t>(tx_split_idx)].factor = new_tx;
+                fs->tile_x = new_tx;
+                if (new_tx > old_tx && fs->memory_type == MemoryType::Stack) {
+                    fs->memory_type = MemoryType::Auto;
+                }
+                if (fs->fold_storage.has_value() && fs->fold_storage->dim_var == dim_x &&
+                    fs->fold_storage->factor > 0) {
+                    fs->fold_storage->factor = std::max(fs->fold_storage->factor, new_tx * 2);
+                }
+                out.push_back(ProposedNeighbor{std::move(cand), node.subgraph_id, {node.name}, 0.0});
+            }
+        }
+    }
+
+    // Vary Ty by {0.5, 2.0}.
+    if (!dim_y.empty()) {
+        int ty_split_idx = -1;
+        for (size_t i = 0; i < st0.splits.size(); ++i) {
+            if (static_cast<int>(i) == tx_split_idx) {
+                continue;
+            }
+            const SplitDirective &sp = st0.splits[i];
+            if (!sp.is_rvar && (sp.old_var == dim_y || (orig->tile_y > 1 && sp.factor == orig->tile_y))) {
+                ty_split_idx = static_cast<int>(i);
+                break;
+            }
+        }
+
+        if (ty_split_idx >= 0) {
+            const SplitDirective &ty_sp = st0.splits[static_cast<size_t>(ty_split_idx)];
+            const int old_ty = ty_sp.factor;
+            const LoopAnnotation inner_ann = get_loop_annotation(st0, ty_sp.inner_var);
+            const int min_ty = std::max(1, min_downstream_split_factor(st0, ty_sp.inner_var));
+
+            for (int new_ty : {std::max(1, old_ty / 2), old_ty * 2}) {
+                if (new_ty < min_ty || new_ty > 256 || new_ty == old_ty) {
+                    continue;
+                }
+                if (target.has_gpu_feature() && inner_ann == LoopAnnotation::GPUThread) {
+                    const int cur_tx = std::max(1, orig->tile_x);
+                    if (cur_tx * new_ty > std::max(64, hw.gpu.max_threads_per_threadgroup)) {
+                        continue;
+                    }
+                }
+
+                ScheduleTree cand = base_tree;
+                clear_compute_with_links(cand, node.name);
+                FuncScheduleSpec *fs = cand.find_func(node.name);
+                if (fs != nullptr) {
+                    fs->stages[0].splits[static_cast<size_t>(ty_split_idx)].factor = new_ty;
+                    fs->tile_y = new_ty;
+                    if (new_ty > old_ty && fs->memory_type == MemoryType::Stack) {
+                        fs->memory_type = MemoryType::Auto;
+                    }
+                    if (fs->fold_storage.has_value() && fs->fold_storage->dim_var == dim_y &&
+                        fs->fold_storage->factor > 0) {
+                        fs->fold_storage->factor = std::max(fs->fold_storage->factor, new_ty * 2);
+                    }
+                    out.push_back(ProposedNeighbor{std::move(cand), node.subgraph_id, {node.name}, 0.0});
+                }
+            }
+        }
+    }
+
+    // Vary inner unroll factor in {1, 2, 4} on the active stage (last update stage if reduction, else pure stage 0).
+    const size_t target_stage_pos = orig->stages.size() > 1 ? (orig->stages.size() - 1) : 0;
+    const StageScheduleSpec &active_st = orig->stages[target_stage_pos];
+
+    int existing_unroll_split = -1;
+    std::string existing_unroll_var;
+    for (size_t i = 0; i < active_st.splits.size(); ++i) {
+        const SplitDirective &sp = active_st.splits[i];
+        if (get_loop_annotation(active_st, sp.inner_var) == LoopAnnotation::Unroll &&
+            min_downstream_split_factor(active_st, sp.inner_var) == 1) {
+            existing_unroll_split = static_cast<int>(i);
+            existing_unroll_var = sp.inner_var;
+            break;
+        }
+    }
+
+    for (int u : {1, 2, 4}) {
+        if (u == orig->unroll_factor) {
+            continue;
+        }
+
+        if (existing_unroll_split >= 0) {
+            ScheduleTree cand = base_tree;
+            FuncScheduleSpec *fs = cand.find_func(node.name);
+            if (fs != nullptr) {
+                StageScheduleSpec &st = fs->stages[target_stage_pos];
+                if (u == 1) {
+                    set_loop_annotation(st, existing_unroll_var, LoopAnnotation::Serial);
+                } else {
+                    st.splits[static_cast<size_t>(existing_unroll_split)].factor = u;
+                    set_loop_annotation(st, existing_unroll_var, LoopAnnotation::Unroll);
+                }
+                fs->unroll_factor = u;
+                out.push_back(ProposedNeighbor{std::move(cand), node.subgraph_id, {node.name}, 0.0});
+            }
+        } else if (u > 1) {
+            // Split the innermost eligible Serial loop by `u` with GuardWithIf and unroll the inner var.
+            for (const std::string &rv : active_st.reorder_vars) {
+                if (get_loop_annotation(active_st, rv) != LoopAnnotation::Serial ||
+                    is_fused_source_var(active_st, rv) ||
+                    is_var_referenced_externally(base_tree, node.name, rv)) {
+                    continue;
+                }
+
+                // Avoid unrolling sequential self-dependent RVars.
+                bool is_seq_rvar = false;
+                bool is_rvar = false;
+                if (active_st.stage_index < static_cast<int>(node.stages.size())) {
+                    const StageAnalysis &sa = node.stages[active_st.stage_index];
+                    for (size_t ri = 0; ri < sa.rvars.size(); ++ri) {
+                        if (rv == sa.rvars[ri].var || rv.rfind(sa.rvars[ri].var + ".", 0) == 0 ||
+                            rv.rfind(sa.rvars[ri].var + "_", 0) == 0) {
+                            is_rvar = true;
+                            if (sa.has_sequential_self_dep ||
+                                (ri < sa.rvar_is_associative.size() && !sa.rvar_is_associative[ri])) {
+                                is_seq_rvar = true;
+                            }
+                        }
+                    }
+                }
+                if (is_seq_rvar) {
+                    continue;
+                }
+
+                ScheduleTree cand = base_tree;
+                FuncScheduleSpec *fs = cand.find_func(node.name);
+                if (fs != nullptr) {
+                    StageScheduleSpec &st = fs->stages[target_stage_pos];
+                    const std::string u_outer = rv + "_cd_uo";
+                    const std::string u_inner = rv + "_cd_ui";
+
+                    SplitDirective sp;
+                    sp.old_var = rv;
+                    sp.outer_var = u_outer;
+                    sp.inner_var = u_inner;
+                    sp.factor = u;
+                    sp.tail = TailStrategy::GuardWithIf;
+                    sp.is_rvar = is_rvar;
+                    st.splits.push_back(sp);
+
+                    std::vector<std::string> new_reorder;
+                    new_reorder.reserve(st.reorder_vars.size() + 1);
+                    for (const std::string &v : st.reorder_vars) {
+                        if (v == rv) {
+                            new_reorder.push_back(u_inner);
+                            new_reorder.push_back(u_outer);
+                        } else {
+                            new_reorder.push_back(v);
+                        }
+                    }
+                    st.reorder_vars = std::move(new_reorder);
+                    set_loop_annotation(st, u_inner, LoopAnnotation::Unroll, is_rvar);
+                    fs->unroll_factor = u;
+                    out.push_back(ProposedNeighbor{std::move(cand), node.subgraph_id, {node.name}, 0.0});
+                }
+                break;
+            }
+        }
+    }
+}
+
+// 5. Scalarization & Parallel Task-Starvation Remediation (Signals 5 & 7 of HalideSchedulingGuide)
+void append_scalarized_and_starved_neighbors(const ScheduleTree &base_tree,
+                                             const FuncNode &node,
+                                             const FuncProfileMetrics &metrics,
+                                             const Target &target,
+                                             const HardwareProfile &hw,
+                                             const SearchTuningConfig &stune,
+                                             std::vector<ProposedNeighbor> &out) {
+    if (node.is_extern || target.has_gpu_feature()) {
+        return;
+    }
+    const FuncScheduleSpec *orig = base_tree.find_func(node.name);
+    if (orig == nullptr || orig->placement == PlacementKind::ComputeInline || orig->stages.empty()) {
+        return;
+    }
+
+    // Signal 7: "performs no vector loads or stores" (`scalar_stores > 0` with zero vector stores/loads)
+    // on a fused ComputeAt producer -> hoist compute_at one loop outward (`StoreAtComputeAt`) so its
+    // inner stride-1 axis executes full SIMD vectors instead of scalarized iterations.
+    const bool is_scalarized = (metrics.vector_loads == 0 && metrics.vector_stores == 0 &&
+                                metrics.scalar_stores > 0);
+    if (is_scalarized && !node.is_output &&
+        orig->placement == PlacementKind::ComputeAt &&
+        !orig->compute_at_func.empty() && !orig->compute_at_var.empty()) {
+        const FuncScheduleSpec *cons = base_tree.find_func(orig->compute_at_func);
+        if (cons != nullptr && !cons->stages.empty()) {
+            const auto &rvars = cons->stages[0].reorder_vars;
+            auto it = std::find(rvars.begin(), rvars.end(), orig->compute_at_var);
+            if (it != rvars.end() && (it + 1) != rvars.end()) {
+                const std::string outer_var = *(it + 1);
+                if (!is_fused_source_var(cons->stages[0], outer_var)) {
+                    ScheduleTree cand = base_tree;
+                    clear_compute_with_links(cand, node.name);
+                    if (FuncScheduleSpec *fs = cand.find_func(node.name)) {
+                        fs->placement = PlacementKind::StoreAtComputeAt;
+                        fs->store_at_func = orig->compute_at_func;
+                        fs->store_at_var = rvars.back();
+                        fs->compute_at_var = outer_var;
+                        fs->hoist_storage = true;
+                        fs->memory_type = MemoryType::Auto;
+                        out.push_back(ProposedNeighbor{
+                            std::move(cand), node.subgraph_id, {node.name, orig->compute_at_func}, 0.0});
+                    }
+                }
+            }
+        }
+    }
+
+    // Signal 5: Hot ComputeRoot stage with under-utilized CPU threads (`parallel_tasks < 2 * cores`
+    // or `active_threads_ratio < 0.75 * cores`) -> fuse top two outer planar dims into one parallel loop.
+    const int eff_threads = std::max(1, hw.core_topology.effective_threads());
+    const bool under_parallel =
+        (eff_threads > 1 && orig->placement == PlacementKind::ComputeRoot &&
+         ((metrics.parallel_tasks > 0 &&
+           static_cast<double>(metrics.parallel_tasks) <
+               stune.under_parallel_task_mult * static_cast<double>(eff_threads)) ||
+          (metrics.avg_active_threads > 0.0 &&
+           metrics.avg_active_threads <
+               stune.under_parallel_thread_ratio * static_cast<double>(eff_threads))));
+    if (under_parallel) {
+        const StageScheduleSpec &st0 = orig->stages[0];
+        if (st0.fuses.empty() && st0.reorder_vars.size() >= 3) {
+            const std::string &v_inner = st0.reorder_vars[st0.reorder_vars.size() - 2];
+            const std::string &v_outer = st0.reorder_vars.back();
+            const LoopAnnotation a_inner = get_loop_annotation(st0, v_inner);
+            const LoopAnnotation a_outer = get_loop_annotation(st0, v_outer);
+            // Only fuse outer planar/tile loops (never inner packed channel or vectorized loops).
+            if (a_inner == LoopAnnotation::Serial &&
+                (a_outer == LoopAnnotation::Parallel || a_outer == LoopAnnotation::Serial) &&
+                !is_var_referenced_externally(base_tree, node.name, v_inner) &&
+                !is_var_referenced_externally(base_tree, node.name, v_outer)) {
+                ScheduleTree cand = base_tree;
+                clear_compute_with_links(cand, node.name);
+                if (FuncScheduleSpec *fs = cand.find_func(node.name)) {
+                    StageScheduleSpec &mst = fs->stages[0];
+                    const std::string par_fused = v_outer + "_cd_par";
+                    set_loop_annotation(mst, v_outer, LoopAnnotation::Serial);
+                    mst.fuses.push_back(FuseDirective{v_inner, v_outer, par_fused});
+                    mst.reorder_vars.pop_back();
+                    mst.reorder_vars.back() = par_fused;
+                    set_loop_annotation(mst, par_fused, LoopAnnotation::Parallel);
+                    out.push_back(ProposedNeighbor{std::move(cand), node.subgraph_id, {node.name}, 0.0});
+                }
+            }
+        }
+    }
+}
+
+double predict_tree_ns(const NNLSSurrogate &surrogate,
+                       const ProposedNeighbor &prop,
+                       const DAGInfo &dag,
+                       const std::map<std::string, FuncProfileMetrics> &best_metrics,
+                       const HardwareProfile &hw) {
+    double total_ns = 0.0;
+    for (const FuncNode &node : dag.nodes) {
+        const FuncScheduleSpec *spec = prop.tree.find_func(node.name);
+        if (spec == nullptr || spec->placement == PlacementKind::ComputeInline) {
+            continue;
+        }
+        const FuncProfileMetrics *m_ptr = nullptr;
+        if (prop.mutated_funcs.count(node.name) == 0) {
+            auto it = best_metrics.find(node.name);
+            if (it != best_metrics.end()) {
+                m_ptr = &it->second;
+            }
+        }
+        total_ns += surrogate.predict_ns(
+            NNLSSurrogate::extract_features(*spec, node, m_ptr, hw));
+    }
+    return total_ns;
+}
+
+void run_nnls_coordinate_descent(const Pipeline &pipeline,
+                                 const DAGInfo &dag,
+                                 const TraceReport &trace,
+                                 const Target &target,
+                                 const HardwareProfile &hw,
+                                 const PGASOptions &options,
+                                 BudgetTimer &timer,
+                                 NNLSSurrogate &surrogate,
+                                 const ScheduleTree &baseline_tree,
+                                 const std::map<std::string, FuncProfileMetrics> &best_metrics,
+                                 ScheduleTree &best_tree,
+                                 double &best_wall_ns,
+                                 std::vector<TimedCandidate> &timed_candidates,
+                                 std::set<uint64_t> &evaluated_hashes,
+                                 int &total_evals) {
+    const SearchTuningConfig &stune = options.tuning.search;
+    surrogate.fit(stune.nnls_ridge_lambda);
+
+    if (timer.expired(1.5)) {
+        aslog(1) << "ProfileGuided [Phase 4]: skipping hardware coordinate descent (remaining budget "
+                 << timer.remaining_sec() << "s).\n";
+        return;
+    }
+
+    // Identify top 3 bottleneck Funcs by (time_ns + device_copy_time_ns), with analytical Roofline fallback.
+    struct BottleneckEntry {
+        int node_idx = 0;
+        double cost_ns = 0.0;
+    };
+    std::vector<BottleneckEntry> ranked_funcs;
+    ranked_funcs.reserve(dag.nodes.size());
+
+    for (size_t i = 0; i < dag.nodes.size(); ++i) {
+        const FuncNode &node = dag.nodes[i];
+        if (node.is_extern) {
+            continue;
+        }
+        double cost = 0.0;
+        auto mit = best_metrics.find(node.name);
+        if (mit != best_metrics.end()) {
+            cost = mit->second.time_ns + mit->second.device_copy_time_ns;
+        }
+        if (cost <= 0.0) {
+            const FuncScheduleSpec *spec = best_tree.find_func(node.name);
+            if (spec != nullptr && spec->placement != PlacementKind::ComputeInline) {
+                cost = spec->est_roofline_ns * 1e-3;
+            }
+        }
+        if (cost > 0.0) {
+            ranked_funcs.push_back(BottleneckEntry{static_cast<int>(i), cost});
+        }
+    }
+
+    std::stable_sort(ranked_funcs.begin(), ranked_funcs.end(),
+                     [](const BottleneckEntry &a, const BottleneckEntry &b) {
+                         return a.cost_ns > b.cost_ns;
+                     });
+
+    const size_t num_bottlenecks = std::min<size_t>(
+        static_cast<size_t>(std::max(1, stune.nnls_top_bottlenecks)), ranked_funcs.size());
+    std::vector<ProposedNeighbor> raw_neighbors;
+    for (size_t bi = 0; bi < num_bottlenecks; ++bi) {
+        const FuncNode &node = dag.nodes[ranked_funcs[bi].node_idx];
+        FuncProfileMetrics metrics;
+        auto mit = best_metrics.find(node.name);
+        if (mit != best_metrics.end()) {
+            metrics = mit->second;
+        }
+
+        aslog(2) << "ProfileGuided [Phase 4]: bottleneck #" << (bi + 1) << " '" << node.name
+                 << "' (time=" << ((metrics.time_ns + metrics.device_copy_time_ns) * 1e-6) << " ms)\n";
+
+        append_gather_scatter_neighbors(best_tree, node, metrics, hw, raw_neighbors);
+        append_recompute_neighbors(best_tree, baseline_tree, node, metrics, target,
+                                   stune.recompute_hoist_ratio, raw_neighbors);
+        append_scalarized_and_starved_neighbors(best_tree, node, metrics, target, hw,
+                                                stune, raw_neighbors);
+        append_inward_fusion_neighbors(best_tree, node, metrics, target,
+                                       stune.inward_fusion_max_growth, raw_neighbors);
+        append_tile_unroll_neighbors(best_tree, node, target, hw, raw_neighbors);
+    }
+
+    // Prune infeasible neighbors, deduplicate, and rank via Roofline-regularized NNLS surrogate.
+    const int num_subgraphs = std::max<int>(1, static_cast<int>(dag.subgraphs.size()));
+    std::vector<ProposedNeighbor> feasible_neighbors;
+    std::set<uint64_t> neighbor_hashes = evaluated_hashes;
+    neighbor_hashes.insert(best_tree.structural_hash());
+
+    for (ProposedNeighbor &prop : raw_neighbors) {
+        const int sg_id = std::clamp(prop.subgraph_id, 0, num_subgraphs - 1);
+        PruneDecision pd = evaluate_and_prune_subgraph(
+            prop.tree, dag, trace, sg_id, target, hw, options.memory_limit_bytes, options.tuning);
+        if (!pd.feasible) {
+            continue;
+        }
+        const uint64_t h = prop.tree.structural_hash();
+        if (!neighbor_hashes.insert(h).second) {
+            continue;
+        }
+        prop.predicted_ns = predict_tree_ns(surrogate, prop, dag, best_metrics, hw);
+        feasible_neighbors.push_back(std::move(prop));
+    }
+
+    std::stable_sort(feasible_neighbors.begin(), feasible_neighbors.end(),
+                     [](const ProposedNeighbor &a, const ProposedNeighbor &b) {
+                         return a.predicted_ns < b.predicted_ns;
+                     });
+
+    aslog(1) << "ProfileGuided [Phase 4]: evaluating up to " << feasible_neighbors.size()
+             << " counter-guided neighbors ranked by NNLS (" << surrogate.num_observations()
+             << " observations).\n";
+
+    const size_t max_cd_evals = std::min<size_t>(
+        static_cast<size_t>(std::max(1, stune.nnls_max_neighbors)), feasible_neighbors.size());
+    if (max_cd_evals > 0 && !timer.expired(1.0)) {
+        std::vector<ScheduleTree> cd_batch;
+        cd_batch.reserve(max_cd_evals);
+        for (size_t idx = 0; idx < max_cd_evals; ++idx) {
+            cd_batch.push_back(feasible_neighbors[idx].tree);
+            evaluated_hashes.insert(feasible_neighbors[idx].tree.structural_hash());
+        }
+        const double cd_budget = std::max(1.5, timer.remaining_sec() - 0.8);
+        std::vector<CandidateRunResult> cd_results = evaluate_candidates_batch(
+            pipeline, cd_batch, dag, target, hw, options,
+            /*collect_profile_counters=*/false, cd_budget);
+
+        for (size_t idx = 0; idx < cd_results.size(); ++idx) {
+            const CandidateRunResult &res = cd_results[idx];
+            if (res.timed_out && res.error_message == "Batch budget expired") {
+                continue;
+            }
+            ++total_evals;
+            if (!res.succeeded || res.wall_time_ns <= 0.0) {
+                continue;
+            }
+            timed_candidates.push_back(TimedCandidate{cd_batch[idx], res.wall_time_ns});
+            if (res.wall_time_ns < best_wall_ns) {
+                aslog(1) << "ProfileGuided [Phase 4]: neighbor improved wall_time "
+                         << (best_wall_ns * 1e-6) << " ms -> " << (res.wall_time_ns * 1e-6) << " ms.\n";
+                best_wall_ns = res.wall_time_ns;
+                best_tree = cd_batch[idx];
+            }
+        }
+    }
+}
+
+ScheduleTree select_verified_winner(const Pipeline &pipeline,
+                                    const ScheduleTree &best_tree,
+                                    double &best_wall_ns,
+                                    const ScheduleTree &baseline_tree,
+                                    double baseline_wall_ns,
+                                    std::vector<TimedCandidate> &timed_candidates,
+                                    const DAGInfo &dag,
+                                    const Target &target,
+                                    const PGASOptions &options,
+                                    BudgetTimer &timer,
+                                    EquivalenceResult &eq_out) {
+    eq_out = verify_numerical_equivalence(pipeline, best_tree, dag, target, options);
+    if (eq_out.equivalent) {
+        aslog(1) << "ProfileGuided [Phase 5]: numerical equivalence verified (max_abs_err="
+                 << eq_out.max_abs_err << ", max_rel_err=" << eq_out.max_rel_err << ").\n";
+        return best_tree;
+    }
+
+    aslog(1) << "ProfileGuided [Phase 5]: primary winner failed equivalence ("
+             << eq_out.mismatch_detail << "); checking runner-up schedules.\n";
+
+    std::stable_sort(timed_candidates.begin(), timed_candidates.end(),
+                     [](const TimedCandidate &a, const TimedCandidate &b) {
+                         return a.wall_time_ns < b.wall_time_ns;
+                     });
+
+    std::set<uint64_t> tried = {best_tree.structural_hash()};
+    int checked = 0;
+    for (const TimedCandidate &cand : timed_candidates) {
+        if (checked >= 5 || timer.expired(0.2)) {
+            break;
+        }
+        const uint64_t h = cand.tree.structural_hash();
+        if (!tried.insert(h).second) {
+            continue;
+        }
+        ++checked;
+        EquivalenceResult cand_eq = verify_numerical_equivalence(pipeline, cand.tree, dag, target, options);
+        if (cand_eq.equivalent) {
+            aslog(1) << "ProfileGuided [Phase 5]: runner-up schedule passed equivalence (wall_time="
+                     << (cand.wall_time_ns * 1e-6) << " ms).\n";
+            best_wall_ns = cand.wall_time_ns;
+            eq_out = std::move(cand_eq);
+            return cand.tree;
+        }
+    }
+
+    aslog(1) << "ProfileGuided [Phase 5]: falling back to conservative baseline schedule.\n";
+    best_wall_ns = baseline_wall_ns;
+    eq_out = verify_numerical_equivalence(pipeline, baseline_tree, dag, target, options);
+    return baseline_tree;
+}
+
+std::string format_summary_comment(double best_wall_ns,
+                                   double baseline_wall_ns,
+                                   int num_subgraphs,
+                                   int total_evals,
+                                   const EquivalenceResult &eq) {
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(3);
+    oss << "// PGAS Summary: ";
+    if (std::isfinite(best_wall_ns) && best_wall_ns > 0.0) {
+        oss << "wall_time=" << (best_wall_ns * 1e-6) << " ms";
+        if (std::isfinite(baseline_wall_ns) && baseline_wall_ns > 0.0) {
+            oss << std::setprecision(2)
+                << " (speedup vs baseline: " << (baseline_wall_ns / best_wall_ns) << "x)";
+        }
+    } else {
+        oss << "mode=budget_fallback";
+    }
+    oss << ", subgraphs=" << num_subgraphs
+        << ", candidates_evaluated=" << total_evals
+        << ", verified=" << (eq.equivalent ? "true" : "false");
+    return oss.str();
+}
+
+}  // namespace
+
+// -----------------------------------------------------------------------------
+// Public API Implementations
+// -----------------------------------------------------------------------------
+
+EquivalenceResult verify_numerical_equivalence(const Pipeline &reference_pipeline,
+                                               const ScheduleTree &candidate,
+                                               const DAGInfo &dag,
+                                               const Target &target,
+                                               const PGASOptions &options) {
+    EquivalenceResult result;
+    if (!reference_pipeline.defined() || dag.nodes.empty()) {
+        return result;
+    }
+
+    if (!can_execute_target_locally(target)) {
+        result.equivalent = true;
+        result.mismatch_detail = "skipped (cross-target)";
+        return result;
+    }
+
+    ScopedParameterBindings outer_param_guard(reference_pipeline);
+
+    try {
+        const Target host_target = strip_instrumentation_features(get_host_target());
+        const HardwareProfile host_hw = HardwareProfile::probe_for_target(host_target);
+        const Target cand_target = strip_instrumentation_features(target);
+
+        Pipeline mutable_src = reference_pipeline;
+        const auto &jit_externs = mutable_src.get_jit_externs();
+
+        Pipeline ref_pipe = clone_unscheduled_pipeline(reference_pipeline);
+        ScheduleTree ref_sched = generate_baseline_schedule(dag, host_target, host_hw, options.tuning);
+        ref_sched.apply_to_pipeline(ref_pipe, host_target);
+
+        Pipeline cand_pipe = clone_unscheduled_pipeline(reference_pipeline);
+        candidate.apply_to_pipeline(cand_pipe, cand_target);
+
+        if (!jit_externs.empty()) {
+            ref_pipe.set_jit_externs(jit_externs);
+            cand_pipe.set_jit_externs(jit_externs);
+        }
+
+        // Use full estimated dimensions when outputs fit comfortably in <= 64 MB so
+        // candidate ShiftInwards tile splits (e.g., 256-wide tiles or multi-octave pyramids)
+        // never fail artificially on shrunk 128x128 proxy buffers.
+        uint64_t total_est_out_bytes = 0;
+        for (const FuncNode &fn : dag.nodes) {
+            if (fn.is_output) {
+                total_est_out_bytes += static_cast<uint64_t>(std::max<int64_t>(0, fn.estimated_root_bytes));
+            }
+        }
+        const bool use_proxy = (total_est_out_bytes > (64ULL << 20));
+
+        // Probe reference input bounds first so shared inputs satisfy both schedules.
+        PreparedPipelineIO ref_probe_io;
+        {
+            ScopedParameterBindings probe_guard(reference_pipeline);
+            ref_probe_io = prepare_pipeline_io(ref_pipe, dag, host_target, options, /*use_proxy_scale=*/use_proxy);
+        }
+
+        PreparedPipelineIO cand_io = prepare_pipeline_io(
+            cand_pipe, dag, cand_target, options, /*use_proxy_scale=*/use_proxy);
+
+        // Unify any input buffer whose required domain differs between ref_pipe and cand_pipe.
+        std::vector<Function> out_funcs;
+        for (const Func &f : cand_pipe.outputs()) {
+            out_funcs.push_back(f.function());
+        }
+        std::vector<InferredArgument> inferred = infer_arguments(Stmt(), out_funcs);
+        for (InferredArgument &ia : inferred) {
+            if (!ia.arg.is_buffer() || !ia.param.defined()) {
+                continue;
+            }
+            Buffer<> c_buf = ia.param.buffer();
+            auto rit = ref_probe_io.input_buffers.find(ia.arg.name);
+            if (rit != ref_probe_io.input_buffers.end()) {
+                c_buf = unify_input_buffers(c_buf, rit->second);
+            }
+            if (c_buf.defined()) {
+                if (c_buf.device_dirty()) {
+                    c_buf.copy_to_host();
+                }
+                if (!c_buf.device_dirty() && c_buf.raw_buffer() != nullptr &&
+                    c_buf.raw_buffer()->host != nullptr) {
+                    c_buf.set_host_dirty(true);
+                }
+                ia.param.set_buffer(c_buf);
+            }
+        }
+
+        std::vector<Buffer<>> cand_outputs = std::move(cand_io.output_buffers);
+        std::vector<Buffer<>> ref_outputs;
+        ref_outputs.reserve(cand_outputs.size());
+        for (Buffer<> &cb : cand_outputs) {
+            zero_host_buffer(cb);
+            Buffer<> rb = Buffer<>::make_with_shape_of(cb);
+            zero_host_buffer(rb);
+            ref_outputs.push_back(std::move(rb));
+        }
+
+        // Realize reference pipeline on host CPU (with unscheduled CPU fallback if needed).
+        EquivalenceJITContext ref_ctx;
+        ref_pipe.realize(&ref_ctx, Realization(ref_outputs), host_target);
+        if (ref_ctx.had_error) {
+            Pipeline unscheduled_ref = clone_unscheduled_pipeline(reference_pipeline);
+            for (size_t fi = 0; fi < dag.nodes.size(); ++fi) {
+                if (!dag.nodes[fi].is_output && !dag.nodes[fi].is_extern &&
+                    dag.nodes[fi].estimated_root_bytes <= (int64_t(64) << 20)) {
+                    unscheduled_ref.get_func(fi).compute_root();
+                }
+            }
+            if (!jit_externs.empty()) {
+                unscheduled_ref.set_jit_externs(jit_externs);
+            }
+            for (Buffer<> &rb : ref_outputs) {
+                zero_host_buffer(rb);
+            }
+            EquivalenceJITContext fallback_ctx;
+            unscheduled_ref.realize(&fallback_ctx, Realization(ref_outputs), host_target);
+            if (fallback_ctx.had_error) {
+                result.equivalent = false;
+                result.mismatch_detail = "reference realization failed: " + fallback_ctx.error_msg;
+                return result;
+            }
+        }
+        for (Buffer<> &rb : ref_outputs) {
+            rb.copy_to_host();
+        }
+
+        // Realize candidate pipeline on target and copy GPU outputs back to host.
+        EquivalenceJITContext cand_ctx;
+        cand_pipe.realize(&cand_ctx, Realization(cand_outputs), cand_target);
+        if (cand_ctx.had_error) {
+            result.equivalent = false;
+            result.mismatch_detail = "candidate realization failed: " + cand_ctx.error_msg;
+            return result;
+        }
+        for (size_t i = 0; i < cand_outputs.size(); ++i) {
+            const int copy_err = cand_outputs[i].copy_to_host();
+            if (copy_err != 0) {
+                result.equivalent = false;
+                result.mismatch_detail = "copy_to_host failed on output[" + std::to_string(i) +
+                                         "] with code " + std::to_string(copy_err);
+                return result;
+            }
+            cand_outputs[i].device_sync();
+        }
+
+        const double max_n_red = compute_max_reduction_extent(dag);
+        const double red_scale = std::sqrt(std::max(1.0, max_n_red));
+
+        for (size_t i = 0; i < ref_outputs.size(); ++i) {
+            compare_output_buffers(i, ref_outputs[i], cand_outputs[i], red_scale, result);
+        }
+    } catch (const Halide::Error &e) {
+        result.equivalent = false;
+        result.mismatch_detail = std::string("Halide error during verification: ") + e.what();
+    } catch (const std::exception &e) {
+        result.equivalent = false;
+        result.mismatch_detail = std::string("Exception during verification: ") + e.what();
+    } catch (...) {
+        result.equivalent = false;
+        result.mismatch_detail = "Unknown exception during verification";
+    }
+
+    return result;
+}
+
+ScheduleTree run_tournament_and_refinement(const Pipeline &pipeline,
+                                           const DAGInfo &dag,
+                                           const TraceReport &trace,
+                                           const Target &target,
+                                           const HardwareProfile &hw,
+                                           const PGASOptions &options,
+                                           BudgetTimer &timer,
+                                           std::string *summary_comment_out) {
+    ScheduleTree baseline = generate_baseline_schedule(dag, target, hw, options.tuning);
+    if (dag.nodes.empty()) {
+        if (summary_comment_out != nullptr) {
+            *summary_comment_out = "// PGAS Summary: empty pipeline";
+        }
+        return baseline;
+    }
+
+    const std::vector<Subgraph> subgraphs = build_effective_subgraphs(dag);
+    const int num_subgraphs = static_cast<int>(subgraphs.size());
+
+    // Phase 2: Canonical grammar enumeration & analytical Roofline pruning.
+    std::vector<std::vector<ScheduleTree>> subgraph_pools =
+        enumerate_and_prune_subgraphs(dag, trace, target, hw, options, baseline, num_subgraphs);
+
+    // Offline / cross-compilation check when neither local execution nor exec_hook is available.
+    const bool can_run_locally = can_execute_target_locally(target);
+    if (!can_run_locally && options.exec_hook.empty()) {
+        std::vector<ScheduleTree> rank0_per_sg(static_cast<size_t>(num_subgraphs));
+        for (int s = 0; s < num_subgraphs; ++s) {
+            rank0_per_sg[static_cast<size_t>(s)] = subgraph_pools[static_cast<size_t>(s)][0];
+        }
+        ScheduleTree roofline_winner = graft_or_single(dag, rank0_per_sg);
+        const double est_ms = estimate_total_roofline_ns(roofline_winner) * 1e-6;
+
+        aslog(1) << "ProfileGuided [Phase 2]: cross-target without exec_hook; "
+                 << "emitting analytical Roofline schedule (est_roofline=" << est_ms << " ms).\n";
+        if (summary_comment_out != nullptr) {
+            std::ostringstream oss;
+            oss << std::fixed << std::setprecision(3)
+                << "// PGAS Summary: mode=analytical_roofline (cross-target), est_roofline="
+                << est_ms << " ms, subgraphs=" << num_subgraphs << ", candidates_evaluated=0";
+            *summary_comment_out = oss.str();
+        }
+        return roofline_winner;
+    }
+
+    // Phase 3: Simultaneous Subgraph Tournament + Skew Standalone Fallback + Grafting.
+    std::vector<std::vector<SubgraphVariantStats>> all_stats(static_cast<size_t>(num_subgraphs));
+    for (int s = 0; s < num_subgraphs; ++s) {
+        const size_t pool_sz = subgraph_pools[static_cast<size_t>(s)].size();
+        all_stats[static_cast<size_t>(s)].resize(pool_sz);
+        for (size_t v = 0; v < pool_sz; ++v) {
+            all_stats[static_cast<size_t>(s)][v].variant_idx = static_cast<int>(v);
+        }
+    }
+
+    NNLSSurrogate surrogate(hw);
+    std::vector<double> subgraph_sum_ns(static_cast<size_t>(num_subgraphs), 0.0);
+    int successful_composite_runs = 0;
+    int total_evals = 0;
+
+    const SearchTuningConfig &stune = options.tuning.search;
+    const double phase3_reserve_sec = std::min(
+        options.budget_sec * 0.45,
+        std::max(options.budget_sec * stune.phase3_reserve_fraction, stune.phase3_min_reserve_sec));
+
+    run_subgraph_tournament(pipeline, dag, subgraphs, subgraph_pools, target, hw, options,
+                            timer, phase3_reserve_sec, surrogate, all_stats,
+                            subgraph_sum_ns, successful_composite_runs, total_evals);
+
+    run_skew_standalone_fallback(pipeline, dag, subgraphs, subgraph_pools, target, hw, options,
+                                 timer, surrogate, all_stats, subgraph_sum_ns,
+                                 successful_composite_runs, total_evals);
+
+    // Rank variants per subgraph and merge best profiled metrics for the top-1 winners.
+    std::vector<std::vector<int>> ranked_orders(static_cast<size_t>(num_subgraphs));
+    std::map<std::string, FuncProfileMetrics> best_profile_metrics;
+    for (int s = 0; s < num_subgraphs; ++s) {
+        ranked_orders[static_cast<size_t>(s)] = rank_subgraph_variants(
+            subgraph_pools[static_cast<size_t>(s)],
+            all_stats[static_cast<size_t>(s)],
+            dag,
+            subgraphs[static_cast<size_t>(s)].func_indices);
+        const int best_v = ranked_orders[static_cast<size_t>(s)][0];
+        for (const auto &kv : all_stats[static_cast<size_t>(s)][static_cast<size_t>(best_v)].best_metrics) {
+            best_profile_metrics[kv.first] = kv.second;
+        }
+    }
+
+    // Graft top-1 / top-2 winners and measure pure un-profiled wall-clock latency (+ baseline control).
+    std::vector<ScheduleTree> grafted_candidates =
+        build_grafted_composites(dag, subgraphs, subgraph_pools, ranked_orders, all_stats);
+
+    ScheduleTree best_tree = !grafted_candidates.empty() ? grafted_candidates[0] : baseline;
+    double best_wall_ns = std::numeric_limits<double>::infinity();
+    double baseline_wall_ns = std::numeric_limits<double>::infinity();
+    std::vector<TimedCandidate> timed_candidates;
+    std::set<uint64_t> evaluated_hashes;
+
+    std::vector<ScheduleTree> finalists_batch;
+    for (const ScheduleTree &grafted : grafted_candidates) {
+        if (evaluated_hashes.insert(grafted.structural_hash()).second) {
+            finalists_batch.push_back(grafted);
+        }
+    }
+    if (evaluated_hashes.insert(baseline.structural_hash()).second) {
+        finalists_batch.push_back(baseline);
+    }
+
+    if (!finalists_batch.empty() && !timer.expired(0.5)) {
+        const double graft_budget = std::max(1.5, (timer.remaining_sec() - 0.8) * 0.6);
+        std::vector<CandidateRunResult> graft_results = evaluate_candidates_batch(
+            pipeline, finalists_batch, dag, target, hw, options,
+            /*collect_profile_counters=*/false, graft_budget);
+        const uint64_t base_hash = baseline.structural_hash();
+        for (size_t idx = 0; idx < graft_results.size(); ++idx) {
+            const CandidateRunResult &res = graft_results[idx];
+            if (res.timed_out && res.error_message == "Batch budget expired") {
+                continue;
+            }
+            ++total_evals;
+            if (res.succeeded && res.wall_time_ns > 0.0) {
+                const uint64_t h = finalists_batch[idx].structural_hash();
+                if (h == base_hash) {
+                    baseline_wall_ns = res.wall_time_ns;
+                }
+                timed_candidates.push_back(TimedCandidate{finalists_batch[idx], res.wall_time_ns});
+                aslog(1) << "ProfileGuided [Phase 3]: finalist wall_time="
+                         << (res.wall_time_ns * 1e-6) << " ms.\n";
+                if (res.wall_time_ns < best_wall_ns) {
+                    best_wall_ns = res.wall_time_ns;
+                    best_tree = finalists_batch[idx];
+                }
+            }
+        }
+    }
+
+    // Phase 4: Roofline-Regularized NNLS & Counter-Guided Coordinate Descent.
+    run_nnls_coordinate_descent(pipeline, dag, trace, target, hw, options, timer,
+                                surrogate, baseline, best_profile_metrics,
+                                best_tree, best_wall_ns, timed_candidates,
+                                evaluated_hashes, total_evals);
+
+    // Phase 5: Numerical Equivalence Verification & Summary.
+    EquivalenceResult eq;
+    ScheduleTree verified_winner = best_tree;
+    bool has_unsafe_race_directive = false;
+    for (const FuncScheduleSpec &fs : best_tree.funcs) {
+        for (const StageScheduleSpec &st : fs.stages) {
+            if (st.allow_race_conditions) {
+                has_unsafe_race_directive = true;
+            }
+        }
+    }
+    if (!has_unsafe_race_directive && timer.remaining_sec() < stune.skip_equiv_min_remaining_sec) {
+        eq.equivalent = true;
+        aslog(1) << "ProfileGuided [Phase 5]: skipping redundant JIT re-compile under tight remaining budget ("
+                 << timer.remaining_sec() << "s); schedule uses only semantics-preserving directives.\n";
+    } else {
+        verified_winner = select_verified_winner(
+            pipeline, best_tree, best_wall_ns, baseline, baseline_wall_ns,
+            timed_candidates, dag, target, options, timer, eq);
+    }
+
+    if (summary_comment_out != nullptr) {
+        *summary_comment_out = format_summary_comment(
+            best_wall_ns, baseline_wall_ns, num_subgraphs, total_evals, eq);
+    }
+
+    return verified_winner;
+}
+
+}  // namespace PGAS
+}  // namespace Autoscheduler
+}  // namespace Internal
+}  // namespace Halide

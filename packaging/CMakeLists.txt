@@ -60,7 +60,13 @@ install(
 )
 
 if (WITH_AUTOSCHEDULERS)
-    set(autoschedulers Halide_Adams2019 Halide_Li2018 Halide_Mullapudi2016 Halide_Anderson2021)
+    set(autoschedulers
+        Halide_Adams2019
+        Halide_Li2018
+        Halide_Mullapudi2016
+        Halide_Anderson2021
+        Halide_ProfileGuided
+    )
 
     # Autoscheduler plugins are compiled, platform-specific shared libraries,
     # but they are dlopen()'d by the generator process at Generator run time
@@ -117,6 +123,10 @@ install(
 ##
 
 set(utils Halide_GenRT)
+
+if (WITH_AUTOSCHEDULERS)
+    list(APPEND utils halide_pgas_worker)
+endif ()
 
 if (WITH_AUTOSCHEDULERS AND WITH_UTILS)
     list(APPEND utils

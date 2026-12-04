@@ -1,0 +1,115 @@
+#ifndef HALIDE_PGAS_SANDBOXED_RUNNER_H
+#define HALIDE_PGAS_SANDBOXED_RUNNER_H
+
+#include "DAGAnalyzer.h"
+#include "HardwareProfile.h"
+#include "PGASOptions.h"
+#include "ScheduleTree.h"
+
+#include <cstdint>
+#include <map>
+#include <string>
+
+namespace Halide {
+namespace Internal {
+namespace Autoscheduler {
+namespace PGAS {
+
+struct FuncProfileMetrics {
+    std::string func_name;
+    double time_ns = 0.0;
+    uint64_t memory_peak = 0;
+    uint64_t stack_peak = 0;
+    uint64_t memory_total = 0;
+    uint64_t num_allocs = 0;
+    double avg_active_threads = 1.0;
+    uint64_t parallel_loops = 0;
+    uint64_t parallel_tasks = 0;
+    uint64_t points_required_at_root = 0;
+    uint64_t points_computed = 0;
+    uint64_t scalar_loads = 0;
+    uint64_t vector_loads = 0;
+    uint64_t gathers = 0;
+    uint64_t bytes_loaded = 0;
+    uint64_t scalar_stores = 0;
+    uint64_t vector_stores = 0;
+    uint64_t scatters = 0;
+    uint64_t bytes_stored = 0;
+    uint64_t realizations = 0;
+    uint64_t productions = 0;
+    uint64_t points_required_at_realization = 0;
+    uint64_t points_required_at_production = 0;
+    uint64_t points_required_inwards = 0;
+    uint64_t productions_if_inwards = 0;
+    double device_copy_time_ns = 0.0;
+    uint64_t device_copy_bytes = 0;
+};
+
+struct CandidateRunResult {
+    bool succeeded = false;
+    bool timed_out = false;
+    bool out_of_memory = false;
+    std::string error_message;
+
+    double wall_time_ns = 0.0;
+    double profiled_total_ns = 0.0;
+    uint64_t total_samples = 0;
+    uint64_t memory_peak_bytes = 0;
+
+    std::map<std::string, FuncProfileMetrics> func_metrics;
+
+    std::string serialize_text() const;
+    static CandidateRunResult deserialize_text(const std::string &text);
+};
+
+// Evaluates a single candidate ScheduleTree either in-process (ProfilerScope +
+// custom_malloc byte cap + custom_error) or inside an isolated `halide_pgas_worker`
+// subprocess (Windows CreateProcess + JobObject / POSIX posix_spawn + setrlimit),
+// or via `RemoteHook` when `options.exec_hook` is configured.
+//
+// When `collect_profile_counters` is true, compiles with `Target::Profile` (200 us
+// sampling interval) and populates `func_metrics` with exact `halide_profiler_func_stats`
+// counters. When false, compiles without `Target::Profile` to measure pure wall-clock
+// execution time (preserving GPU async kernel overlap).
+CandidateRunResult evaluate_candidate(const Pipeline &pipeline,
+                                      const ScheduleTree &candidate,
+                                      const DAGInfo &dag,
+                                      const Target &target,
+                                      const HardwareProfile &hw,
+                                      const PGASOptions &options,
+                                      bool collect_profile_counters,
+                                      double timeout_sec,
+                                      int isolated_subgraph_id = -1);
+
+// Direct in-process evaluation entry point (also invoked inside `halide_pgas_worker`).
+CandidateRunResult evaluate_candidate_in_process(const Pipeline &pipeline,
+                                                 const ScheduleTree &candidate,
+                                                 const DAGInfo &dag,
+                                                 const Target &target,
+                                                 const HardwareProfile &hw,
+                                                 const PGASOptions &options,
+                                                 bool collect_profile_counters,
+                                                 int isolated_subgraph_id = -1,
+                                                 bool reuse_bound_inputs = false);
+
+// Evaluates a batch of candidates while amortizing pipeline serialization, worker
+// process startup, and input bounds inference across the entire batch. Preserves
+// full OS worker isolation and flushes per-candidate results incrementally so
+// mid-batch crashes/OOMs/timeouts are isolated to the offending candidate.
+std::vector<CandidateRunResult> evaluate_candidates_batch(
+    const Pipeline &pipeline,
+    const std::vector<ScheduleTree> &candidates,
+    const DAGInfo &dag,
+    const Target &target,
+    const HardwareProfile &hw,
+    const PGASOptions &options,
+    bool collect_profile_counters,
+    double total_timeout_sec,
+    int isolated_subgraph_id = -1);
+
+}  // namespace PGAS
+}  // namespace Autoscheduler
+}  // namespace Internal
+}  // namespace Halide
+
+#endif  // HALIDE_PGAS_SANDBOXED_RUNNER_H

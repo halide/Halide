@@ -1,0 +1,102 @@
+##
+# Tests for the ProfileGuided (PGAS) autoscheduler
+##
+
+# 1. AOT Generator + RunGen integration test
+add_halide_generator(pgas_demo.generator SOURCES demo_generator.cpp)
+
+add_halide_library(
+    pgas_demo
+    FROM pgas_demo.generator
+    GENERATOR pgas_demo
+    TARGETS cmake
+    AUTOSCHEDULER Halide::ProfileGuided
+    PARAMS autoscheduler.budget_sec=15 autoscheduler.num_candidates=6 autoscheduler.profile_runs=2
+    SCHEDULE PGAS_DEMO_SCHEDULE_FILE
+    REGISTRATION PGAS_DEMO_REGISTRATION_FILE
+)
+
+add_executable(profile_guided_demo_rungen ${PGAS_DEMO_REGISTRATION_FILE})
+target_link_libraries(profile_guided_demo_rungen PRIVATE pgas_demo Halide::RunGenMain)
+
+add_halide_test(
+    profile_guided_demo_rungen
+    COMMAND
+        profile_guided_demo_rungen --benchmarks=all --benchmark_min_time=0.2 --estimate_all --success
+    GROUPS profile_guided autoschedulers_cpu multithreaded
+)
+
+# 2. Live .schedule.h C++ round-trip test (compiles the emitted schedule header)
+add_halide_generator(
+    pgas_demo_roundtrip.generator
+    SOURCES schedule_roundtrip_generator.cpp "${PGAS_DEMO_SCHEDULE_FILE}"
+)
+target_include_directories(pgas_demo_roundtrip.generator PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+add_dependencies(pgas_demo_roundtrip.generator pgas_demo.update)
+
+add_halide_library(
+    pgas_demo_roundtrip
+    FROM pgas_demo_roundtrip.generator
+    GENERATOR pgas_demo_roundtrip
+    TARGETS cmake
+    REGISTRATION PGAS_DEMO_ROUNDTRIP_REGISTRATION_FILE
+)
+
+add_executable(profile_guided_roundtrip_rungen ${PGAS_DEMO_ROUNDTRIP_REGISTRATION_FILE})
+target_link_libraries(
+    profile_guided_roundtrip_rungen
+    PRIVATE pgas_demo_roundtrip Halide::RunGenMain
+)
+
+add_halide_test(
+    profile_guided_roundtrip_rungen
+    COMMAND
+        profile_guided_roundtrip_rungen --benchmarks=all --benchmark_min_time=0.2 --estimate_all
+        --success
+    GROUPS profile_guided autoschedulers_cpu multithreaded
+)
+
+# 3. Direct unit tests of PGAS subsystems
+add_executable(
+    profile_guided_test_units
+    test_units.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/AnalyticalPruner.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/DAGAnalyzer.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/HardwareProfile.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/JsonParser.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/NNLSSurrogate.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/PGASOptions.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/PGASTuningConfig.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/RuleGenerator.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/RuleHelpers.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/RuleLegality.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/RulePlacement.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/RuleReduction.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/RuleTiling.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/ScheduleCache.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/ScheduleEmitter.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/ScheduleTree.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Sha256Hasher.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/TraceAnalyzer.cpp
+)
+target_include_directories(
+    profile_guided_test_units
+    PRIVATE ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided
+)
+target_link_libraries(profile_guided_test_units PRIVATE Halide::Plugin)
+
+add_halide_test(profile_guided_test_units GROUPS profile_guided autoschedulers_cpu)
+
+# 3. End-to-end plugin loading, worker/in-process sandboxing, cache replay & motif equivalence test
+add_executable(profile_guided_test_end_to_end test_end_to_end.cpp)
+target_link_libraries(
+    profile_guided_test_end_to_end
+    PRIVATE Halide::Halide Halide::Tools ${CMAKE_DL_LIBS}
+)
+add_dependencies(profile_guided_test_end_to_end Halide_ProfileGuided halide_pgas_worker)
+
+add_halide_test(
+    profile_guided_test_end_to_end
+    COMMAND profile_guided_test_end_to_end $<TARGET_FILE:Halide_ProfileGuided>
+    GROUPS profile_guided autoschedulers_cpu multithreaded
+)

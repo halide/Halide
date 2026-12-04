@@ -1,0 +1,59 @@
+##
+# Build rules for the ProfileGuided (PGAS) autoscheduler plugin and worker
+##
+
+add_autoscheduler(
+    NAME ProfileGuided
+    SOURCES
+    AnalyticalPruner.cpp
+    DAGAnalyzer.cpp
+    HardwareProfile.cpp
+    JsonParser.cpp
+    NNLSSurrogate.cpp
+    PGASOptions.cpp
+    PGASPlugin.cpp
+    PGASTuningConfig.cpp
+    RemoteHook.cpp
+    RuleGenerator.cpp
+    RuleHelpers.cpp
+    RuleLegality.cpp
+    RulePlacement.cpp
+    RuleReduction.cpp
+    RuleTiling.cpp
+    SandboxedRunner.cpp
+    ScheduleCache.cpp
+    ScheduleEmitter.cpp
+    ScheduleTree.cpp
+    Sha256Hasher.cpp
+    TournamentSearch.cpp
+    TraceAnalyzer.cpp
+)
+
+target_include_directories(
+    Halide_ProfileGuided
+    PRIVATE "${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided"
+)
+
+add_executable(
+    halide_pgas_worker
+    DAGAnalyzer.cpp
+    HardwareProfile.cpp
+    JsonParser.cpp
+    PGASOptions.cpp
+    PGASTuningConfig.cpp
+    RemoteHook.cpp
+    SandboxedRunner.cpp
+    ScheduleTree.cpp
+    Sha256Hasher.cpp
+    TraceAnalyzer.cpp
+    pgas_worker_main.cpp
+)
+
+target_include_directories(
+    halide_pgas_worker
+    PRIVATE "${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided"
+)
+
+target_link_libraries(halide_pgas_worker PRIVATE Halide::Plugin)
+
+add_dependencies(Halide_ProfileGuided halide_pgas_worker)

@@ -1,0 +1,71 @@
+# Profile-Guided, Model-Free Autoscheduler (`ProfileGuided`)
+
+`Halide::ProfileGuided` (`autoschedule_profileguided`) is a zero-training,
+hardware-parametric, profile-guided autoscheduler for CPU and GPU Halide
+pipelines. Instead of relying on static IR featurization and offline neural
+network weights, it combines:
+
+1. Explicit physical hardware bounds (`HardwareProfile` JSON or automatic host
+   probing),
+2. Single-pass proxy tracing and static bounds analysis to identify footprints,
+   dynamic `RDom` extents, and structural DAG cut points,
+3. Bottom-up 4-rule canonical `ScheduleTree` enumeration filtered by L1D/L2,
+   span-aware TLB, register pressure, and Roofline lower bounds,
+4. Empirical subgraph tournaments using Halide's exact per-`Func` runtime
+   profiler counters (`halide_profiler_func_stats`) inside isolated worker
+   processes (`halide_pgas_worker`) or in-process `ProfilerScope` harnesses, and
+5. Roofline-regularized online NNLS coordinate descent, un-profiled wall-clock
+   verification, content-addressed caching, and numerical equivalence checks.
+
+See [`DESIGN.md`](DESIGN.md) for the complete architecture, pruning equations,
+schedule grammar, and evaluation criteria, and
+[`HalideSchedulingGuide.md`](HalideSchedulingGuide.md) for the production CPU,
+GPU, and profiler-triage scheduling guide integrated into PGAS's grammar,
+pruner, and coordinate-descent rules.
+
+## CMake Usage
+
+```cmake
+add_halide_library(
+    my_pipeline
+    FROM my_pipeline.generator
+    GENERATOR my_pipeline
+    AUTOSCHEDULER Halide::ProfileGuided
+    PARAMS
+        autoscheduler.budget_sec=45
+        autoscheduler.cache_dir=${CMAKE_BINARY_DIR}/pgas_cache
+)
+```
+
+## Generator CLI Usage
+
+```shell
+./my_pipeline.generator \
+    -g my_pipeline \
+    -o ./build \
+    -f my_pipeline \
+    -p ./libautoschedule_profileguided.so \
+    -e static_library,c_header,schedule \
+    target=host \
+    autoscheduler=ProfileGuided \
+    autoscheduler.budget_sec=45 \
+    autoscheduler.cache_dir=./pgas_cache
+```
+
+## Parameters (`autoscheduler.<key>=<value>`)
+
+| Key                  | Default                                      | Description                                                                                                                 |
+| :------------------- | :------------------------------------------- | :-------------------------------------------------------------------------------------------------------------------------- |
+| `hw_profile`         | Auto-probed                                  | Path to explicit `HardwareProfile` JSON file.                                                                               |
+| `config`             | [`default_config.json`](default_config.json) | Optional `PGASTuningConfig` JSON file overriding DAG, grammar, pruner, and search thresholds (partial overrides supported). |
+| `budget_sec`         | `60`                                         | Wall-clock time budget in seconds.                                                                                          |
+| `profile_runs`       | `5`                                          | Timed repetitions per candidate in tournament rounds.                                                                       |
+| `warmup_runs`        | `2`                                          | Unmeasured warmup runs before timing/profiling.                                                                             |
+| `num_candidates`     | `24`                                         | Seed tournament candidates evaluated per subgraph.                                                                          |
+| `input_spec`         | Synthetic                                    | Optional representative input specification JSON.                                                                           |
+| `sandbox_mode`       | `worker`                                     | `worker` (`halide_pgas_worker`) or `in_process`.                                                                            |
+| `exec_hook`          | *(empty)*                                    | Cross-compilation remote execution wrapper script.                                                                          |
+| `cache_dir`          | *(disabled)*                                 | Content-addressed disk cache directory.                                                                                     |
+| `strict_determinism` | `0`                                          | Enforce deterministic seed, tie-breaking, and profile.                                                                      |
+| `seed`               | `1337`                                       | Deterministic PRNG seed.                                                                                                    |
+| `memory_limit`       | `0`                                          | Optional per-candidate allocation cap in bytes.                                                                             |

@@ -1,0 +1,192 @@
+#include "Halide.h"
+
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <filesystem>
+#include <iostream>
+#include <string>
+
+using namespace Halide;
+
+namespace {
+
+bool run_stencil_and_cache_test(const Target &target) {
+    Var x("x"), y("y"), c("c");
+    Buffer<float, 3> in(256, 256, 3);
+    for (int cc = 0; cc < 3; ++cc) {
+        for (int yy = 0; yy < 256; ++yy) {
+            for (int xx = 0; xx < 256; ++xx) {
+                in(xx, yy, cc) = static_cast<float>((xx * 7 + yy * 13 + cc * 29) % 251) / 251.0f;
+            }
+        }
+    }
+
+    auto make_pipeline = [&]() {
+        Func clamped = BoundaryConditions::repeat_edge(in);
+        Func s1("s1"), s2("s2"), s3("s3");
+        s1(x, y, c) = 0.25f * (clamped(x - 1, y, c) + 2.0f * clamped(x, y, c) + clamped(x + 1, y, c));
+        s2(x, y, c) = 0.25f * (s1(x, y - 1, c) + 2.0f * s1(x, y, c) + s1(x, y + 1, c));
+        s3(x, y, c) = clamp(1.5f * s1(x, y, c) - 0.5f * s2(x, y, c), 0.0f, 1.0f);
+        s3.set_estimates({{0, 256}, {0, 256}, {0, 3}});
+        return Pipeline(s3);
+    };
+
+    // Reference output (unscheduled).
+    Pipeline ref_pipe = make_pipeline();
+    Buffer<float, 3> ref_out(256, 256, 3);
+    ref_pipe.realize(ref_out, get_jit_target_from_environment());
+
+    std::filesystem::path cache_dir = std::filesystem::temp_directory_path() / "halide_pgas_e2e_cache";
+    std::filesystem::remove_all(cache_dir);
+
+    // Cold run using out-of-process worker sandbox.
+    Pipeline p_worker = make_pipeline();
+    AutoschedulerParams params("ProfileGuided", {
+                                                    {"budget_sec", "20"},
+                                                    {"num_candidates", "6"},
+                                                    {"profile_runs", "2"},
+                                                    {"warmup_runs", "1"},
+                                                    {"sandbox_mode", "worker"},
+                                                    {"cache_dir", cache_dir.string()},
+                                                });
+    AutoSchedulerResults res1 = p_worker.apply_autoscheduler(target, params);
+    if (res1.schedule_source.empty()) {
+        std::cerr << "Expected non-empty schedule_source on cold run\n";
+        return false;
+    }
+
+    Buffer<float, 3> out1(256, 256, 3);
+    p_worker.realize(out1, target);
+    out1.copy_to_host();
+
+    for (int cc = 0; cc < 3; ++cc) {
+        for (int yy = 0; yy < 256; ++yy) {
+            for (int xx = 0; xx < 256; ++xx) {
+                if (std::abs(out1(xx, yy, cc) - ref_out(xx, yy, cc)) > 1e-4f) {
+                    std::cerr << "Mismatch at (" << xx << "," << yy << "," << cc << ")\n";
+                    return false;
+                }
+            }
+        }
+    }
+
+    // Warm-cache run on a fresh Pipeline: verify schedule is replayed onto in-memory Pipeline!
+    Pipeline p_cached = make_pipeline();
+    auto t0 = std::chrono::steady_clock::now();
+    AutoSchedulerResults res2 = p_cached.apply_autoscheduler(target, params);
+    double cache_ms = std::chrono::duration<double, std::milli>(
+                          std::chrono::steady_clock::now() - t0)
+                          .count();
+    std::cout << "Warm cache hit completed in " << cache_ms << " ms\n";
+    if (res2.schedule_source != res1.schedule_source) {
+        std::cerr << "Cached schedule_source mismatch\n";
+        return false;
+    }
+    Buffer<float, 3> out2(256, 256, 3);
+    p_cached.realize(out2, target);
+    out2.copy_to_host();
+    for (int cc = 0; cc < 3; ++cc) {
+        for (int yy = 0; yy < 256; ++yy) {
+            for (int xx = 0; xx < 256; ++xx) {
+                if (std::abs(out2(xx, yy, cc) - ref_out(xx, yy, cc)) > 1e-4f) {
+                    std::cerr << "Warm-cache output mismatch\n";
+                    return false;
+                }
+            }
+        }
+    }
+
+    std::filesystem::remove_all(cache_dir);
+    return true;
+}
+
+bool run_reduction_and_recurrence_motifs(const Target &target) {
+    Var x("x"), y("y"), c("c");
+
+    // 1. Reduction + histogram/LUT motif + sequential IIR recurrence motif (in_process mode).
+    Buffer<int32_t, 2> in(128, 128);
+    for (int yy = 0; yy < 128; ++yy) {
+        for (int xx = 0; xx < 128; ++xx) {
+            in(xx, yy) = (xx * 3 + yy * 5) % 64;
+        }
+    }
+
+    auto build_iir = [&]() {
+        Func scan("scan");
+        scan(x, y) = in(x, y);
+        RDom ry(1, 127);
+        scan(x, ry) = scan(x, ry) + scan(x, ry - 1) / 2;
+
+        Func out("out");
+        out(x, y) = scan(x, y) + 1;
+        out.set_estimates({{0, 128}, {0, 128}});
+        return Pipeline(out);
+    };
+
+    Pipeline ref_p = build_iir();
+    Buffer<int32_t, 2> ref_buf(128, 128);
+    ref_p.realize(ref_buf, get_jit_target_from_environment());
+
+    Pipeline pgas_p = build_iir();
+    AutoschedulerParams params("ProfileGuided", {
+                                                    {"budget_sec", "15"},
+                                                    {"num_candidates", "6"},
+                                                    {"profile_runs", "2"},
+                                                    {"warmup_runs", "1"},
+                                                    {"sandbox_mode", "in_process"},
+                                                });
+    pgas_p.apply_autoscheduler(target, params);
+
+    Buffer<int32_t, 2> pgas_buf(128, 128);
+    pgas_p.realize(pgas_buf, target);
+    pgas_buf.copy_to_host();
+
+    for (int yy = 0; yy < 128; ++yy) {
+        for (int xx = 0; xx < 128; ++xx) {
+            if (pgas_buf(xx, yy) != ref_buf(xx, yy)) {
+                std::cerr << "IIR exact integer mismatch at (" << xx << "," << yy << "): got "
+                          << pgas_buf(xx, yy) << ", expected " << ref_buf(xx, yy) << "\n";
+                return false;
+            }
+        }
+    }
+
+    // 2. Tuple-valued Func + cross-target offline Roofline fallback check.
+    Func tup("tup"), consumer("consumer");
+    tup(x, y) = Tuple(x + y, x - y);
+    consumer(x, y) = tup(x, y)[0] * 2 + tup(x, y)[1];
+    consumer.set_estimates({{0, 256}, {0, 256}});
+    Pipeline cross_p(consumer);
+    Target cross_target("arm-64-macos");
+    AutoSchedulerResults cross_res = cross_p.apply_autoscheduler(
+        cross_target, AutoschedulerParams("ProfileGuided", {{"budget_sec", "10"}, {"strict_determinism", "1"}}));
+    if (cross_res.schedule_source.empty()) {
+        std::cerr << "Expected valid cross-target schedule_source\n";
+        return false;
+    }
+
+    return true;
+}
+
+}  // namespace
+
+int main(int argc, char **argv) {
+    if (argc < 2) {
+        std::cerr << "Usage: " << argv[0] << " <autoschedule_profileguided_plugin>\n";
+        return 1;
+    }
+
+    load_plugin(argv[1]);
+    Target target = get_jit_target_from_environment();
+
+    if (!run_stencil_and_cache_test(target)) {
+        return 1;
+    }
+    if (!run_reduction_and_recurrence_motifs(target)) {
+        return 1;
+    }
+
+    std::cout << "Success!\n";
+    return 0;
+}
