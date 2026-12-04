@@ -142,14 +142,6 @@ ALWAYS_INLINE bool keep_awake_held() {
     return count > 0;
 }
 
-ALWAYS_INLINE int64_t spin_clock_ns(bool use_clock, int polls) {
-#ifdef HALIDE_SPIN_WITHOUT_CLOCK
-    return (int64_t)polls * assumed_ns_per_poll;
-#else
-    return use_clock ? halide_current_time_ns(nullptr) : (int64_t)polls * assumed_ns_per_poll;
-#endif
-}
-
 // Poll done() until it returns true. Gives up after spinning for about
 // spin_ns, or, while the keep-awake count is held and keep_awake is true,
 // about keep_awake_max_ns. The clock isn't read when the spin starts, so that
@@ -171,7 +163,12 @@ ALWAYS_INLINE bool spin_until(Fn done, bool keep_awake = true) {
             ((i & (i - 1)) != 0 && (i % max_polls_per_clock_read) != 0)) {
             continue;
         }
-        const int64_t now = spin_clock_ns(use_clock, i);
+        int64_t now = (int64_t)i * assumed_ns_per_poll;
+#ifndef HALIDE_SPIN_WITHOUT_CLOCK
+        if (use_clock) {
+            now = halide_current_time_ns(nullptr);
+        }
+#endif
         if (i == min_polls_per_clock_read) {
             first_read = now;
             continue;
