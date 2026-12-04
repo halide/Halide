@@ -772,29 +772,6 @@ private:
         return emit_broadcast_op(row, type_idx(result_type));
     }
 
-    // ExtractOp: numResults | resultType | numOperands | source | index. The
-    // result is a rank-1 tile of `lanes` elements, and the index counts
-    // result-sized chunks.
-    uint32_t emit_extract_1d(const Halide::Type &elem_t, int lanes, uint32_t src_id, int index) {
-        uint32_t idx = emit_constant_int(Int(32), index);
-        return emit_result_op(OpExtractOp, {1,  // numResults
-                                            type_idx_1d(elem_t, lanes),
-                                            2,  // numOperands
-                                            src_id,
-                                            idx});
-    }
-
-    // ExtractOp requires the result to have the source's rank, so a scalar
-    // extracted from a vector is reshaped from tile<1xT>.
-    uint32_t emit_extract(const Halide::Type &result_type, uint32_t src_id,
-                          int src_lanes, int index) {
-        uint32_t id = emit_extract_1d(result_type.element_of(), result_type.lanes(), src_id, index);
-        if (src_lanes > 1 && result_type.is_scalar()) {
-            return emit_reshape(id, type_idx(result_type));
-        }
-        return id;
-    }
-
     // Concatenate equal-sized rank-1 pieces with a balanced tree of CatOps.
     // Each piece has a power-of-two number of lanes, and the piece count is
     // padded with zeros to a power of two, so every intermediate result is a
@@ -1833,11 +1810,10 @@ private:
                 }
             }
             current_id = emit_concat(pieces, op->vectors[0].type());
-        } else if (op->is_extract_element()) {
-            current_id = emit_extract(op->type, codegen(op->vectors[0]),
-                                      op->vectors[0].type().lanes(), op->indices[0]);
         } else if (!emit_bit_permute_shuffle(op)) {
             // General shuffle: extract each element and concatenate them.
+            // ExtractOp: numResults | resultType | numOperands | source |
+            // index, where the result has the source's rank.
             std::vector<uint32_t> vec_ids;
             vec_ids.reserve(op->vectors.size());
             for (const Expr &v : op->vectors) {
@@ -1852,9 +1828,17 @@ private:
                     idx -= op->vectors[vec].type().lanes();
                     vec++;
                 }
-                elems.push_back(emit_extract_1d(elem_t, 1, vec_ids[vec], idx));
+                uint32_t idx_id = emit_constant_int(Int(32), idx);
+                elems.push_back(emit_result_op(OpExtractOp, {1,  // numResults
+                                                             type_idx_1d(elem_t, 1),
+                                                             2,  // numOperands
+                                                             vec_ids[vec],
+                                                             idx_id}));
             }
             current_id = emit_concat(elems, elem_t);
+            if (op->type.is_scalar()) {
+                current_id = emit_reshape(current_id, type_idx(op->type));
+            }
         }
     }
 
