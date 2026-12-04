@@ -52,6 +52,21 @@ void Encoder::write_section(uint8_t id, uint64_t alignment, const Encoder &conte
     write_bytes(contents);
 }
 
+// A section holding a count, a table of the offset of each item in data,
+// and data.
+template<typename Offset>
+void write_indexed_section(Encoder &enc, uint8_t id, uint64_t alignment,
+                           const std::vector<Offset> &offsets, const Encoder &data) {
+    Encoder section;
+    section.write_varint(offsets.size());
+    section.align_to(alignment);
+    for (Offset off : offsets) {
+        section.write_le(off);
+    }
+    section.write_bytes(data);
+    enc.write_section(id, alignment, section);
+}
+
 // --- StringTable ---
 
 uint32_t StringTable::add(const std::string &s) {
@@ -63,18 +78,13 @@ uint32_t StringTable::add(const std::string &s) {
 }
 
 void StringTable::encode(Encoder &enc) const {
-    Encoder section;
-    section.write_varint(strings.size());
-    section.align_to(4);
-    uint32_t offset = 0;
+    Encoder data;
+    std::vector<uint32_t> offsets;
     for (const auto &s : strings) {
-        section.write_le(offset);
-        offset += (uint32_t)s.size();
+        offsets.push_back((uint32_t)data.size());
+        data.write_bytes((const uint8_t *)s.data(), s.size());
     }
-    for (const auto &s : strings) {
-        section.write_bytes((const uint8_t *)s.data(), s.size());
-    }
-    enc.write_section(SectionString, 4, section);
+    write_indexed_section(enc, SectionString, 4, offsets, data);
 }
 
 // --- TypeTable ---
@@ -226,14 +236,7 @@ void TypeTable::encode(Encoder &enc) const {
         }
     }
 
-    Encoder section;
-    section.write_varint(types.size());
-    section.align_to(4);
-    for (uint32_t off : offsets) {
-        section.write_le(off);
-    }
-    section.write_bytes(data);
-    enc.write_section(SectionType, 4, section);
+    write_indexed_section(enc, SectionType, 4, offsets, data);
 }
 
 // --- ConstantPool ---
@@ -249,22 +252,15 @@ void ConstantPool::encode(Encoder &enc) const {
         return;
     }
 
-    Encoder section;
-    section.write_varint(entries.size());
-    section.align_to(8);
+    Encoder data;
+    std::vector<uint64_t> offsets;
+    for (const auto &entry : entries) {
+        offsets.push_back(data.size());
+        data.write_varint(entry.size());
+        data.write_bytes(entry.data(), entry.size());
+    }
 
-    uint64_t offset = 0;
-    for (const auto &entry : entries) {
-        section.write_le(offset);
-        Encoder size;
-        size.write_varint(entry.size());
-        offset += size.size() + entry.size();
-    }
-    for (const auto &entry : entries) {
-        section.write_varint(entry.size());
-        section.write_bytes(entry.data(), entry.size());
-    }
-    enc.write_section(SectionConstant, 8, section);
+    write_indexed_section(enc, SectionConstant, 8, offsets, data);
 }
 
 // --- Module ---
