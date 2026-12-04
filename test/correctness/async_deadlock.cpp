@@ -91,6 +91,35 @@ int main(int argc, char **argv) {
         }
     }
 
+    {
+        // A serial job blocked on a semaphore must not be left with only idle
+        // workers able to run it, while every other thread waits as the owner
+        // of a nested job.
+        Func f0, f1, f2, f3;
+        Var yo, yi;
+        f0(x, y) = x + 2 * y;
+        f1(x, y) = f0(x, y + 1);
+        f2(x, y) = f1(x, y + 1) + f0(x + 1, y + 1) + f1(x - 1, y);
+        f3(x, y) = f2(x + 1, y) + f1(x, y) + f2(x + 1, y + 1);
+        f2.compute_at(f3, x).hoist_storage(f3, y).ring_buffer(1).async().reorder(y, x).parallel(x);
+        f0.compute_at(f3, x).store_root().async().split(y, yo, yi, 3, TailStrategy::GuardWithIf).reorder(x, yi, yo).parallel(yo);
+
+        Buffer<int> out(33, 6);
+        for (int i = 0; i < 1000; i++) {
+            f3.realize(out, target);
+        }
+        out.for_each_element([&](int x, int y) {
+            auto e0 = [](int x, int y) { return x + 2 * y; };
+            auto e1 = [&](int x, int y) { return e0(x, y + 1); };
+            auto e2 = [&](int x, int y) { return e1(x, y + 1) + e0(x + 1, y + 1) + e1(x - 1, y); };
+            int correct = e2(x + 1, y) + e1(x, y) + e2(x + 1, y + 1);
+            if (out(x, y) != correct) {
+                printf("out(%d, %d) = %d instead of %d\n", x, y, out(x, y), correct);
+                exit(1);
+            }
+        });
+    }
+
     printf("Success!\n");
     return 0;
 }
