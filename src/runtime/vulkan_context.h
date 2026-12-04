@@ -552,8 +552,9 @@ int vk_destroy_context(void *user_context, VulkanMemoryAllocator *allocator,
 
     if (allocator != nullptr) {
         vk_destroy_shader_modules(user_context, allocator);
-        vk_destroy_memory_allocator(user_context, allocator);
+        // Messenger destruction still needs the allocator's callbacks.
         vk_destroy_debug_utils_messenger(user_context, instance, allocator, messenger);
+        vk_destroy_memory_allocator(user_context, allocator);
     }
 
     const VkAllocationCallbacks *alloc_callbacks = halide_vulkan_get_allocation_callbacks(user_context);
