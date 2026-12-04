@@ -1,4 +1,5 @@
 #include "TileIR.h"
+#include "Util.h"
 
 namespace Halide {
 namespace Internal {
@@ -169,37 +170,15 @@ uint32_t TypeTable::add_partition_view(const std::vector<int32_t> &tile_shape,
     return intern(entry);
 }
 
-namespace {
-
-// Round up to the next power of two. Returns x if already a power of two.
-int64_t next_power_of_two(int64_t x) {
-    int64_t p = 1;
-    while (p < x) {
-        p *= 2;
-    }
-    return p;
-}
-
-}  // namespace
-
 uint32_t TypeTable::get_type_idx(const Halide::Type &t) {
-    // In Tile IR, all values are tiles. Scalar Halide types map to
-    // scalar tiles (rank-0 tile = tile<scalar_type>), and vector types
-    // map to 1-D tiles (tile<Nxscalar_type>).
-    // Tile IR requires all tile dimensions to be powers of two.
-    // Non-power-of-2 vector widths (from intermediate vectorization)
-    // are padded up; the extra lanes contain unused values.
-    uint32_t scalar_idx = add_scalar(t.element_of());
-    if (t.lanes() > 1) {
-        return add_tile({next_power_of_two(t.lanes())}, scalar_idx);
+    if (t.is_vector()) {
+        return get_1d_tile_type_idx(t, t.lanes());
     }
-    // Scalar tile = tile with empty shape
-    return add_tile({}, scalar_idx);
+    return add_tile({}, add_scalar(t));
 }
 
 uint32_t TypeTable::get_1d_tile_type_idx(const Halide::Type &elem_type, int lanes) {
-    uint32_t scalar_idx = add_scalar(elem_type.element_of());
-    return add_tile({next_power_of_two(lanes)}, scalar_idx);
+    return add_tile({next_power_of_two(lanes)}, add_scalar(elem_type.element_of()));
 }
 
 void TypeTable::encode(Encoder &enc) const {
