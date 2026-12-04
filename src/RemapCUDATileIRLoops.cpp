@@ -23,7 +23,27 @@ class RemapCUDATileIRLoops : public IRMutator {
         if (in_cuda_tile_ir &&
             (op->for_type == ForType::GPUThread || op->for_type == ForType::GPULane)) {
             ScopedValue<bool> save_threads(in_threads, true);
-            return remap_thread_loop(op);
+            Stmt body = mutate(op->body);
+            auto extent = as_const_int(simplify(op->extent()));
+            if (!extent || *extent == 1) {
+                // Loops of one iteration or non-constant extent stay serial; the
+                // Tile IR codegen emits a ForOp.
+                return For::make(op->name, op->min, op->max,
+                                 ForType::Serial, op->partition_policy,
+                                 op->device_api, body);
+            }
+
+            // Tile IR requires all tile dimensions to be powers of two, so pad
+            // the loop and guard the body.
+            Expr max = op->max;
+            if (!is_power_of_two(*extent)) {
+                max = op->min + (int)(next_power_of_two(*extent) - 1);
+                body = IfThenElse::make(Variable::make(Int(32), op->name) <= op->max, body);
+            }
+
+            return For::make(op->name, op->min, max,
+                             ForType::Vectorized, op->partition_policy,
+                             op->device_api, body);
         }
         return IRMutator::visit(op);
     }
@@ -47,30 +67,6 @@ class RemapCUDATileIRLoops : public IRMutator {
                                   op->padding);
         }
         return IRMutator::visit(op);
-    }
-
-    Stmt remap_thread_loop(const For *op) {
-        Stmt body = mutate(op->body);
-        auto extent = as_const_int(simplify(op->extent()));
-        if (!extent || *extent == 1) {
-            // Loops of one iteration or non-constant extent stay serial; the
-            // Tile IR codegen emits a ForOp.
-            return For::make(op->name, op->min, op->max,
-                             ForType::Serial, op->partition_policy,
-                             op->device_api, body);
-        }
-
-        // Tile IR requires all tile dimensions to be powers of two, so pad
-        // the loop and guard the body.
-        Expr max = op->max;
-        if (!is_power_of_two(*extent)) {
-            max = op->min + (int)(next_power_of_two(*extent) - 1);
-            body = IfThenElse::make(Variable::make(Int(32), op->name) <= op->max, body);
-        }
-
-        return For::make(op->name, op->min, max,
-                         ForType::Vectorized, op->partition_policy,
-                         op->device_api, body);
     }
 };
 
