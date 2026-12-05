@@ -187,13 +187,10 @@ FuncScheduleSpec build_safe_root_func_spec(const FuncNode &node,
     }
 
     CPUCandidateConfig cpu_base;
-    cpu_base.tx_mult = 1;
-    cpu_base.unroll_x = 1;
-    cpu_base.ty = 32;
-    cpu_base.unroll_y = false;
+    cpu_base.lattice_level = DominanceLatticeLevel::AllRoot;
+    cpu_base.allow_inline = false;
+    cpu_base.tile_y = 32;
     cpu_base.fuse_outer_parallel = false;
-    cpu_base.interleave_channels = false;
-    cpu_base.placement_mode = SubgraphPlacementMode::BaselineRoot;
     cpu_base.rdom_strategy = RDomStrategy::RegisterAccum;
 
     GPUCandidateConfig gpu_base;
@@ -201,7 +198,8 @@ FuncScheduleSpec build_safe_root_func_spec(const FuncNode &node,
     gpu_base.by = 16;
     gpu_base.coarsen_x = 1;
     gpu_base.coarsen_y = 1;
-    gpu_base.placement_mode = SubgraphPlacementMode::BaselineRoot;
+    gpu_base.lattice_level = DominanceLatticeLevel::AllRoot;
+    gpu_base.allow_inline = false;
     gpu_base.rdom_strategy = RDomStrategy::RegisterAccum;
 
     apply_rule2_canonical_tiling(spec, node, trace, target, hw, cpu_base, gpu_base, gtune);
@@ -236,7 +234,8 @@ void apply_rule4_hardware_binding_and_legality(ScheduleTree &tree,
         }
 
         if ((node.is_output || node.is_structural_cut) &&
-            spec.placement != PlacementKind::ComputeRoot) {
+            spec.placement != PlacementKind::ComputeRoot &&
+            !spec.has_lock(ScheduleLock::Placement)) {
             spec = build_safe_root_func_spec(node, trace, target, hw, gtune);
             continue;
         }

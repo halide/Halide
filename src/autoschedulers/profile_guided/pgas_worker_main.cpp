@@ -302,6 +302,11 @@ WorkerRequest parse_worker_request(const std::string &req_text) {
             req.collect_profile_counters = parse_bool_val(val);
         } else if (key == "isolated_subgraph_id") {
             req.isolated_subgraph_id = parse_int_val(val, -1);
+        } else if (key == "opt.schedule_mode") {
+            int sm = parse_int_val(val, 0);
+            if (sm >= 0 && sm <= 4) {
+                req.options.schedule_mode = static_cast<ScheduleMode>(sm);
+            }
         } else if (key == "opt.hw_profile_path") {
             req.options.hw_profile_path = unescape_line(val);
         } else if (key == "opt.config_path") {
@@ -482,7 +487,10 @@ int main(int argc, char **argv) {
                     Pipeline init_clone = clone_unscheduled_pipeline(p);
                     for (size_t fi = 0; fi < dag.nodes.size(); ++fi) {
                         const FuncNode &fn = dag.nodes[fi];
-                        if (!fn.is_output && !fn.is_extern) {
+                        if (!fn.is_output && !fn.is_extern &&
+                            !(fn.is_wrapper && fn.producers.empty()) &&
+                            fn.estimated_root_bytes <= (int64_t{64} << 20) &&
+                            (fn.is_structural_cut || fn.consumers.size() >= 2 || (fi % 6 == 0))) {
                             init_clone.get_func(fi).compute_root();
                         }
                     }

@@ -1072,6 +1072,7 @@ std::string serialize_worker_request(const Target &target,
     oss << "collect_profile_counters=" << (collect_profile_counters ? 1 : 0) << "\n";
     oss << "isolated_subgraph_id=" << isolated_subgraph_id << "\n";
 
+    oss << "opt.schedule_mode=" << static_cast<int>(options.schedule_mode) << "\n";
     oss << "opt.hw_profile_path=" << escape_line(options.hw_profile_path) << "\n";
     oss << "opt.config_path=" << escape_line(options.config_path) << "\n";
     oss << "opt.tuning_json=" << escape_line(options.tuning.to_json()) << "\n";

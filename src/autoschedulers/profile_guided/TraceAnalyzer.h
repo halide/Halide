@@ -64,6 +64,11 @@ struct PreparedPipelineIO {
 // Deep-copies all Functions in src and resets all FuncSchedule/StageSchedule state to clean defaults.
 Pipeline clone_unscheduled_pipeline(const Pipeline &src);
 
+// Resets mutable FuncSchedule/StageSchedule state in-place on `pipeline` while preserving
+// `bounds()`, `estimates()`, `requirements()`, and `jit_externs()`. Used before re-applying
+// a refined/partial winning `ScheduleTree` to an already-scheduled `Pipeline`.
+void reset_pipeline_schedules_in_place(Pipeline &pipeline);
+
 // Allocates output buffers for the pipeline (either downscaled pyramid-safe proxy extents or
 // full estimated/input_spec extents), binds scalar parameters, runs infer_input_bounds to size
 // unbound input buffers legally, and populates inputs with deterministic multi-regime values.

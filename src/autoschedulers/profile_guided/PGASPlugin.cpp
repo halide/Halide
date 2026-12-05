@@ -51,6 +51,7 @@ struct ProfileGuided {
             if (try_load_cached_schedule(options.cache_dir, cache_key, &cached_tree, &cached_source)) {
                 aslog(1) << "ProfileGuided: cache hit (" << cache_key.substr(0, 12) << ")\n";
                 Pipeline mutable_pipe = pipeline;
+                reset_pipeline_schedules_in_place(mutable_pipe);
                 cached_tree.apply_to_pipeline(mutable_pipe, target);
                 if (results) {
                     results->target = target;
@@ -61,25 +62,18 @@ struct ProfileGuided {
             }
         }
 
-        // Phase 1: Static DAG/bounds analysis + single-pass proxy tracing.
+        // Phase 1: Static DAG/bounds analysis, optional schedule lifting (`partial`/`refine`/`retarget`),
+        // and single-pass proxy tracing.
         const double t_dag_start = timer.elapsed_sec();
         DAGInfo dag = analyze_dag(pipeline, target, hw, options.tuning);
-        for (const FuncNode &fn : dag.nodes) {
-            if (!fn.func.get_contents().defined() || fn.is_extern) {
-                continue;
-            }
-            bool has_existing_splits =
-                fn.func.has_pure_definition() && !fn.func.definition().schedule().splits().empty();
-            for (const Definition &upd : fn.func.updates()) {
-                has_existing_splits = has_existing_splits || !upd.schedule().splits().empty();
-            }
-            user_assert(!has_existing_splits)
-                << "ProfileGuided: Func \"" << fn.name
-                << "\" already has scheduling directives applied; guard manual schedules with `if (!using_autoscheduler())`.\n";
-        }
+        int num_lifted_touched = 0;
+        int num_nontrivial_funcs = 0;
+        ScheduleTree lifted_schedule = ScheduleTree::lift_from_pipeline(
+            pipeline, dag, &num_lifted_touched, &num_nontrivial_funcs);
         const double t_dag_done = timer.elapsed_sec();
         aslog(1) << "ProfileGuided [Timing]: analyze_dag=" << (t_dag_done - t_dag_start)
-                 << "s (total_elapsed=" << t_dag_done << "s)\n";
+                 << "s, lifted_touched=" << num_lifted_touched << "/" << num_nontrivial_funcs
+                 << " (total_elapsed=" << t_dag_done << "s)\n";
 
         TraceReport trace;
         bool need_dynamic_trace = false;
@@ -102,14 +96,18 @@ struct ProfileGuided {
                      << "s (total_elapsed=" << timer.elapsed_sec() << "s)\n";
         }
 
-        // Phases 2-5: Grammar enumeration, analytical pruning, empirical subgraph
-        // tournament, NNLS local refinement, and numerical equivalence verification.
+        // Phases 2-5: Algebraic Spanning Grammar, CSP pruning, empirical subgraph
+        // tournament, Hybrid Online Surrogate + CEGAR refinement, and equivalence verification.
         std::string summary_comment;
         ScheduleTree winner = run_tournament_and_refinement(
-            pipeline, dag, trace, target, hw, options, timer, &summary_comment);
+            pipeline, dag, trace, target, hw, options, timer, &summary_comment,
+            &lifted_schedule, num_lifted_touched, num_nontrivial_funcs);
 
-        // Apply winning schedule in-memory to the caller's Pipeline.
+        // Reset any pre-existing partial/seed schedule state in-place (preserving bounds,
+        // estimates, and requirements) before replaying the winning ScheduleTree so repeated
+        // recursive `apply_autoscheduler` invocations are idempotent.
         Pipeline mutable_pipe = pipeline;
+        reset_pipeline_schedules_in_place(mutable_pipe);
         winner.apply_to_pipeline(mutable_pipe, target);
 
         std::string schedule_source = emit_schedule_source(winner, dag, target, summary_comment);

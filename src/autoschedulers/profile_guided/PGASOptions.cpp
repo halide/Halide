@@ -39,6 +39,24 @@ PGASOptions PGASOptions::parse(const AutoschedulerParams &params) {
         }
     }
 
+    std::string sched_mode_str;
+    if (parser.parse("mode", &sched_mode_str)) {
+        if (sched_mode_str == "auto") {
+            opts.schedule_mode = ScheduleMode::Auto;
+        } else if (sched_mode_str == "full") {
+            opts.schedule_mode = ScheduleMode::Full;
+        } else if (sched_mode_str == "partial") {
+            opts.schedule_mode = ScheduleMode::Partial;
+        } else if (sched_mode_str == "refine") {
+            opts.schedule_mode = ScheduleMode::Refine;
+        } else if (sched_mode_str == "retarget") {
+            opts.schedule_mode = ScheduleMode::Retarget;
+        } else {
+            user_error << "ProfileGuided: unknown mode '" << sched_mode_str
+                       << "' (expected 'auto', 'full', 'partial', 'refine', or 'retarget')\n";
+        }
+    }
+
     // Ignore standard MachineParams keys if forwarded by generic test harnesses.
     int dummy_parallelism = 0;
     uint64_t dummy_llc = 0;
@@ -63,7 +81,8 @@ PGASOptions PGASOptions::parse(const AutoschedulerParams &params) {
 
 std::string PGASOptions::canonical_cache_string() const {
     std::ostringstream oss;
-    oss << "num_candidates=" << num_candidates
+    oss << "mode=" << static_cast<int>(schedule_mode)
+        << ";num_candidates=" << num_candidates
         << ";strict_determinism=" << (strict_determinism ? 1 : 0)
         << ";seed=" << seed
         << ";memory_limit=" << memory_limit_bytes

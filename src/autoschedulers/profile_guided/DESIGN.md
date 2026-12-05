@@ -103,7 +103,9 @@ add_halide_library(
 
 | Parameter            | Default                          | Purpose                                                                                      |
 | :------------------- | :------------------------------- | :------------------------------------------------------------------------------------------- |
+| `mode`               | `auto`                           | `auto`, `full`, `partial` (lock user anchors), `refine` (recursive tuning), or `retarget`.   |
 | `hw_profile`         | Auto-probed host / target        | Path to JSON hardware specification (`HardwareProfile`).                                     |
+| `config`             | `default_config.json`            | Optional `PGASTuningConfig` JSON file overriding resource, solver, and CEGAR thresholds.     |
 | `budget_sec`         | `60`                             | Hard wall-clock ceiling (seconds) for the entire autoscheduling pass.                        |
 | `profile_runs`       | `5`                              | Timed outer repetitions per candidate in tournament and verification rounds.                 |
 | `warmup_runs`        | `2`                              | Unmeasured warm-up iterations prior to profiler/timer measurement.                           |
@@ -126,11 +128,11 @@ flowchart TD
     P0 -- Cache Miss --> P1
     P1["Phase 1: Static Bounds Analysis, Proxy Trace & Structural Partitioning<br/>Propagate ArgumentEstimates -> infer minimum-legal proxy dims (pyramid/weight safe)<br/>Single trace run -> footprints, dynamic RDoms, branch ratios & Structural Cut Points"]
     P1 --> P2
-    P2["Phase 2: Canonical ScheduleTree Grammar & Analytical Pruning<br/>Bottom-up 4-rule enumeration (Placement, Tiling/Stack/Hoist, RDom, CPU/GPU Binding)<br/>Deduplicate via structural AST hash -> filter by L1D, L2, span-aware TLB, Regs & Roofline"]
+    P2["Phase 2: Algebraic Spanning Grammar & Exact Box-Inference CSP<br/>Lift optional partial/existing schedule locks -> synthesize IR/HW/Jacobian splits<br/>Enumerate producer-consumer dominance lattice -> filter by L1D, L2, TLB & Live-SSA Regs"]
     P2 --> P3
     P3["Phase 3: Isolated Subgraph Tournament & Grafting<br/>halide_pgas_worker / ProfilerScope runs K=24 candidates (&gt;=150 samples + LLC scrub)<br/>Extract time + exact halide_profiler_func_stats counters; standalone fallback on &gt;10x skew<br/>Graft top subgraph schedules & verify end-to-end wall-clock without -profile"]
     P3 --> P4
-    P4["Phase 4: Roofline-Regularized NNLS & Coordinate Descent<br/>Fit 6-param ridge NNLS anchored to Roofline prior using exact runtime counters<br/>Guided mutations via points_required_inwards, sliding-window & gather stats -> HW verify"]
+    P4["Phase 4: Hybrid Online Surrogate (Roofline-Max + Pairwise Rank + 4D GP) & CEGAR<br/>Fit scale-invariant prior-anchored surrogate on exact runtime counters<br/>Diagnose Symptom A/B/C profiler anomalies -> screen & verify top repairs"]
     P4 --> P5
     P5["Phase 5: Numerical Equivalence Verification, Cache Store & Emission<br/>Verify bit-exact ints & reduction-scaled FP tolerances against baseline<br/>Apply winning ScheduleTree to Pipeline, persist cache & emit schedule_source body"]
 ```
@@ -250,6 +252,68 @@ ______________________________________________________________________
   Replaying the `ScheduleTree` in-memory guarantees scheduled `.o`/`.a` outputs
   on $\<5;\\text{ms}$ cache hits.
 
+### Decision 7: Algebraic Spanning Grammar + CEGAR Repair Instead of Ad-Hoc Heuristics
+
+- **Choice**: Strictly separate **legality and completeness** (the schedule
+  grammar) from **optimality** (empirical `Target::Profile` measurement +
+  counterexample-guided repair):
+  1. Construct split factors dynamically from IR extent divisors, vector-lane
+     multiples, rational producer/consumer Jacobian denominators, and hardware
+     cache-line/page boundaries rather than fixed magic constants.
+  2. Enumerate the finite producer–consumer **dominance lattice**
+     (`compute_inline` $\\prec$ `compute_at(l)` $\\prec$
+     `store_at(l_s)+compute_at(l_c)` $\\prec$ `compute_root`) constrained by
+     exact `Internal::boxes_required` capacity inequalities and IR live-SSA
+     register bounds.
+  3. Replace brittle pattern-matching rules with generic IR properties (symbolic
+     stride-1 axis discovery $\\min_d |\\partial\\text{addr}/\\partial d|$,
+     rational scaling Jacobian $p/q$, parallelism-deficit `.rfactor()` when
+     $P\_{\\text{pure}} < 2 N\_{\\text{cores}}$, and live-SSA register bounds).
+  4. Close the loop via **Counterexample-Guided Schedule Repair (CEGAR)** in
+     Phase 4, triggering targeted structural repairs directly from observed
+     profiler anomalies (low thread utilization $\\eta_i < 0.5$, high ALU/byte
+     register-spill or scalarization stalls, and low ALU/byte cache/TLB stalls).
+- **Justification**: A bag of `if/else` heuristics fails silently on novel DAG
+  topologies (5D contractions, transposed scans, custom `extern`s) and encodes
+  hidden LLVM assumptions. An algebraic spanning set constrained by physical
+  invariants guarantees semantic equivalence and candidate coverage, while CEGAR
+  self-corrects unexpected compiler/hardware pathologies.
+
+### Decision 8: Partial Schedules, Recursive Multi-Pass Refinement, & Hardware Retargeting (`autoscheduler.mode`)
+
+- **Choice**: Extend `ScheduleTree` into a bidirectional IR representation via
+  `ScheduleTree::lift_from_pipeline(pipeline)` and per-`Func`
+  `ScheduleLockFlags` (`LockPlacement`, `LockStorage`, `LockStages`,
+  `LockSplitFactors`), making PGAS a **monotonic schedule refinement operator**
+  $\\text{PGAS}: \\text{Pipeline}\_{\\text{in}} \\to
+  \\text{Pipeline}\_{\\text{out}}$ with $T(\\text{out}) \\le T(\\text{in})$
+  across four composable modes
+  (`autoscheduler.mode=auto|full|partial|refine|retarget`):
+  1. **`partial` (Anchor / "Sketch + Autoschedule" Mode)**: Preserves all
+     user-authored placements, storage layouts, and stage directives as locked
+     anchors while spanning placements, splits, and storage across untouched
+     stages (allowing unscheduled producers to legally `compute_at` / `store_at`
+     user-defined loop `Var`s).
+  2. **`refine` (Recursive Refinement Mode, $\\text{PGAS}^k$)**: Lifts an
+     existing complete schedule (handwritten or from a prior PGAS pass) as Seed
+     Candidate #0, profiles it first to collect exact per-`Func` counters and
+     baseline wall-clock latency, freezes cold stages ($\<5\\%$ runtime share),
+     and concentrates the entire budget on sub-lattice exploration and CEGAR
+     repairs over the top bottleneck stages.
+  3. **`retarget` (Cross-Silicon Retargeting Mode)**: Locks existing
+     `compute_at` / `store_at` / `compute_root` placement skeletons while
+     unlocking split, vector, and unroll factors to re-synthesize
+     hardware-optimal parameters for a new CPU/GPU `HardwareProfile`.
+  4. **`auto` *(default)***: Automatically selects `full` when no user schedule
+     directives are present, `partial` when a proper subset of stages is
+     scheduled, and `refine` when all non-trivial stages already carry schedule
+     directives.
+- **Justification**: Existing Halide autoschedulers (`Mullapudi2016`, `Li2018`,
+  `Adams2019`) reject partially or previously scheduled pipelines. Supporting
+  partial anchors, recursive multi-pass tuning, and cross-silicon retargeting
+  turns PGAS into an interactive human-in-the-loop and iterative fixed-point
+  optimizer without sacrificing safety or monotonicity.
+
 ______________________________________________________________________
 
 ## 4. Detailed Subsystem Design
@@ -317,145 +381,421 @@ compilation:
    1\\right)\\right)$$ $$\\text{ActivePages}(T_x, T_y, C) = \\sum_{b \\in
    \\text{buffers}} \\sum\_{c=1}^{C_b} \\text{Pages}\_{\\text{plane}, b, c}(T_x,
    T_y) \\le 0.80 \\times \\text{tlb_entries}$$
-4. **Vector / Thread Register Pressure Unroll Cap**: $$\\text{MaxUnroll} =
+4. **Live-Range SSA Vector Register Cap**: $$\\text{MaxUnroll}(s) =
    \\max!\\left(1,; \\left\\lfloor \\frac{0.75 \\times
-   \\text{num_vector_registers}}{\\text{LiveVectorsPerIter}}
-   \\right\\rfloor\\right)$$
-5. **Recompute- & Fanout-Aware Roofline Regime Filter**: Define Roofline
-   lower-bound time for realization strategy $s \\in {\\text{root},
-   \\text{fused}}$: $$T\_{\\text{LB}}(s) =
-   \\max!\\left(\\frac{\\text{FLOPs}(s)}{\\text{PeakFLOPs}},;
-   \\frac{\\text{Bytes}_{\\text{DRAM}}(s)}{\\text{BW}_{\\text{DRAM}}}\\right)$$
-   Prune local `compute_root` in favor of fusion when $I =
-   \\text{FLOPs}/\\text{Bytes} < 0.25 \\times I\_{\\text{ridge}}$ **and**
-   $T\_{\\text{LB}}(\\text{fused}) \\le 1.05 \\times
-   T\_{\\text{LB}}(\\text{root})$ (preventing catastrophic recomputation on
-   high-fanout or wide-stencil producers).
+   N\_{\\text{vec_regs}}}{N\_{\\text{live_SSA}}(s)} \\right\\rfloor\\right)$$
+   where $N\_{\\text{live_SSA}}(s)$ counts distinct live SSA `Let` and `Call`
+   vector values in stage $s$'s Halide IR.
+5. **Exact `boxes_required` Footprints & Strict Pareto Dominance**: Candidate
+   allocation sizes $B(f, l)$ at loop level $l$ are computed via Halide's
+   `Internal::boxes_required` interval analyzer. A feasible candidate $c_1$
+   prunes $c_2$ prior to compilation **only under strict physical Pareto
+   dominance** ($\\text{FLOPs}(c_1) \\le \\text{FLOPs}(c_2)$,
+   $\\text{Bytes}\_{\\text{DRAM}}(c_1) < \\text{Bytes}\_{\\text{DRAM}}(c_2)$,
+   and $T\_{\\text{sync}}(c_1) \\le T\_{\\text{sync}}(c_2)$); all non-dominated
+   points along the compute-vs.-bandwidth Pareto frontier advance to empirical
+   `Target::Profile` selection.
 
-### 4.2 Rule-Based Canonical `ScheduleTree` Grammar
+### 4.2 Algebraic Spanning `ScheduleTree` Grammar & IR-Driven Generators
 
-Schedules are represented as explicit `ScheduleTree` ASTs distinguishing
-`FuncPlacementSpec` (per-`Func` compute/store/memory/layout directives) and
-`StageScheduleSpec` (per-stage pure `stage 0` and `update(k)` loop nests).
-Isomorphic trees (e.g., splitting a loop by an extent $\\le$ split factor) are
-canonicalized and deduplicated via 64-bit structural hashing prior to lowering.
+Rather than heuristic `if/else` pattern guesses, PGAS generates a **spanning set
+of provably legal `ScheduleTree` ASTs** constrained by exact interval/box
+feasibility (`Internal::boxes_required`, `can_prove`, `prove_associativity`):
+
+1. **IR-Divisor & Hardware-Boundary Split Synthesis**: Candidate split factors
+   for an axis of extent $E$ and element size $|T|$ are derived dynamically from
+   the union of vector-lane multiples $k \\cdot V$ ($k \\in {1, 2, 4, 8\\}$),
+   cache-line and page boundaries ($\\text{cache_line_bytes}/|T|$,
+   $\\text{page_size_bytes}/\\text{row_stride_bytes}$), core-count partition
+   divisors $\\lceil E / (m N\_{\\text{threads}}) \\rceil$, exact integer
+   divisors of $E$ near hardware boundaries (avoiding tail predication), and
+   bracketing powers of two $\\lfloor\\log_2 E\\rfloor, \\lceil\\log_2 E\\rceil$
+   snapped to rational scaling denominators $q$.
+2. **Producer–Consumer Dominance Lattice**: For each producer $P$ and the lowest
+   common ancestor loop path $\\text{LCA}(C_1, \\dots, C_n)$ of its consumers,
+   valid placements form a finite lattice bounded below by `compute_inline` and
+   above by `compute_root`, with intermediate `compute_at(l)` and
+   `store_at(l_s) + compute_at(l_c)` levels at every loop variable $l$. Every
+   lattice level satisfying hard L1D/L2/register capacity inequalities is
+   eligible for empirical tournament selection: $$\\sum\_{f \\in
+   \\text{Active}(l)} B(f, l) \\le C\_{\\text{cache}}(l), \\qquad \\sum\_{f \\in
+   \\text{Active}(l)} \\text{LiveSSA}(f, l) \\le R\_{\\text{arch}}$$
+
+| Brittle Heuristic (Avoided)                  | Formal IR-Driven Generator (Implemented)                                                                                                                                                                                                                                                                                          |
+| :------------------------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| *"If `c` is 3 or 4, reorder `c` innermost."* | **Symbolic Stride-1 & Transpose Discovery**: Evaluates $                                                                                                                                                                                                                                                                          |
+| *"If pyramid, align tiles by 2x."*           | **Rational Scaling Jacobian ($p/q$)**: Extracts exact rational coordinate scaling $\\partial\\text{Extent}(P)/\\partial\\text{Extent}(C) = p/q$ and snaps consumer tile splits to multiples of $\\text{lcm}(q)$ to eliminate ragged guards.                                                                                       |
+| *"If `RDom` is large, call `rfactor`."*      | **Parallelism-Deficit Driven `.rfactor()`**: Computes pure spatial parallelism $P\_{\\text{pure}} = \\prod\_{d \\notin \\text{RDom}} \\text{Extent}(d)$; whenever $P\_{\\text{pure}} < 2 N\_{\\text{cores}}$ and `prove_associativity` holds, splits the longest associative `RVar` via `.rfactor()` to synthesize parallel work. |
+| *"Unroll inner loops by 4."*                 | **Live-Range SSA Register Bound**: Counts distinct live SSA vector values (`Let` / `Call` nodes) in the stage IR and caps unrolling at $\\lfloor 0.75 N\_{\\text{vec_regs}} / N\_{\\text{live_SSA}} \\rfloor$.                                                                                                                    |
 
 ```mermaid
 flowchart LR
-    DAG["Subgraph DAG<br/>(Reverse Topo Order)"] --> R1
-    R1["Rule 1: Placement & Storage Lattice<br/>compute_inline (pointwise ops&lt;=16, low fanout)<br/>compute_at(tile) + Stack (&lt;=16KB)<br/>store_at(outer) + compute_at(inner) + hoist_storage + fold_storage<br/>local compute_root"] --> R2
-    R2["Rule 2: Canonical Tiling Grammar<br/>Innermost contiguous Tx in {V, 2V, 4V, 8V}<br/>Spatial Ty in {1, 2, 4, 8, 16, 32, 64}<br/>Optional L2 super-tile; sibling compute_with"] --> R3
-    R3["Rule 3: Reduction (RDom) Decomposition<br/>Separate init (stage 0) &amp; update(k) nests<br/>Small RDom (&lt;=9): inner unroll<br/>Large associative RDom (&gt;32): .rfactor() / GPU warp lanes<br/>Scatter/Histogram: .rfactor() privates or .atomic()<br/>Sequential recurrence (IIR/CDF): serial RVar + orthogonal SIMD/tile"] --> R4
-    R4["Rule 4: Hardware Binding &amp; Legality<br/>CPU: vectorize(inner), parallel(outer_fused), legal TailStrategy<br/>GPU: gpu_blocks(tile_outer), gpu_threads(tile_inner), GPUShared<br/>Domain recognizers: Interleaved RGB reorder_storage, Pyramids"]
+    DAG["Subgraph DAG + Exact boxes_required<br/>(Reverse Topo Order)"] --> R1
+    R1["Rule 1: Dominance Lattice<br/>compute_inline &prec; compute_at(l_in)<br/>&prec; store_at(l_out)+compute_at(l_in)<br/>&prec; compute_at(l_out) &prec; compute_root"] --> R2
+    R2["Rule 2: Algebraic Split Synthesis<br/>IR Divisors &cup; k&middot;V &cup; CacheLine/Page<br/>Rational Jacobian q-alignment &amp; Transpose Tiles"] --> R3
+    R3["Rule 3: Parallelism-Deficit RDom<br/>P_pure &lt; 2&middot;N_cores &rArr; prove_associativity + .rfactor()<br/>Scatter .atomic() | Recurrence orthogonal SIMD"] --> R4
+    R4["Rule 4: Dependency &amp; Resource CSP<br/>Stride-1 d* binding, Live-SSA Register Cap,<br/>.never_partition_all(), Equivalence-by-Construction"]
 ```
 
-Key Halide legality and performance invariants (distilled in
-[`HalideSchedulingGuide.md`](HalideSchedulingGuide.md)) enforced by the grammar:
+Key Halide semantic legality and hard resource invariants enforced by
+construction (see [`HalideSchedulingGuide.md`](HalideSchedulingGuide.md)):
 
-- **Double-Cache Elimination & Bounded Transitive Inlining**: Single-consumer
-  pointwise stages inline into their consumer to avoid redundant
-  materialization, subject to an enclosing-stage cumulative AST op cap so
-  chained algebraic solvers never trigger exponential LLVM compile times.
-- **Multi-Hop Stencil Checkpointing**: Every placement archetype bounds
-  cumulative stencil-hop depth (`<= 1` hop at inner vector chunks, `<= 6` hops
-  on strip fusion, `8..11` hops on sliding-window ring buffers) with periodic
-  `compute_root()` checkpoints so halos never grow quadratically.
-- **Workload-Aware Channel & Cache-Line SIMD Binding**: Packed `(c, x, y)`
-  stages unroll `c` innermost without parallelizing across channels (preventing
-  cache-line false sharing); planar `(x, y, c)` stages evaluate both outer-`c`
-  single-plane streaming (with `(c, yo)` parallel task fusion when task-starved)
-  and inner-unrolled `c` (when cross-channel inputs CSE in registers), paired
-  with `1x` and `2x` `natural_vector_size` cache-line SIMD widths and
-  parallel-work gating on small pyramid octaves/LUTs.
-- **Stage-Specific `TailStrategy`**: Pure stages use `ShiftInwards` (or
-  `RoundUp` on internal allocations); update stages (`f.update(k)`), `RVar`
-  splits, and constrained output dimensions use `GuardWithIf`.
+- **Capacity-Driven Dominance-Lattice Cut Boundaries**: Rather than hardcoded
+  stage-hop limits, reverse-topological lattice traversal accumulates exact
+  box-inferred working-set bytes $\\sum |B(f, l)|$ and substituted AST
+  complexity at each enclosing loop $l$; a producer promotes to `compute_root()`
+  strictly when adding $B(P, l)$ would violate $C\_{L1}$ /
+  $C\_{L2,\\text{thread}}$ or exceed the compiler AST tractability cap.
+- **Dependency-Preserving Permutations & Stride-1 Binding**: Loop reorderings,
+  fusions, vectorizations, and `.rfactor()` reductions are emitted only after
+  verifying dependency legality (`can_prove` on loop-carried self-reads and
+  `prove_associativity` on `RDom` updates). Non-stride-1 pure axes enumerate
+  both inner-to-consumer and outer-to-consumer placements in the spanning set
+  without domain-specific channel-count guesses.
+- **Stage-Specific `TailStrategy`**: Pure stages use `ShiftInwards` when
+  provably in-bounds; update stages (`f.update(k)`), `RVar` splits, and
+  constrained dimensions use `GuardWithIf`.
 - **Zero Per-Tile Heap Allocations**: Any `compute_at` / `store_at` producer
   nested inside a `parallel` loop either fits constant bounds in
   `MemoryType::Stack` ($\\le 12;\\text{KB}$) or emits `.hoist_storage()` to
   hoist allocation outside the parallel task loop, paired with `.fold_storage()`
-  for sliding windows and `.align_storage()` to vector width.
+  for monotonic sliding windows and `.align_storage()` to vector/cache-line
+  multiples.
 - **GPU Unified Dispatch & Portable Workgroup Legality**: GPU `compute_root()`
-  kernels emit `.never_partition_all()` (avoiding 3-way
-  prologue/steady-state/epilogue kernel splits), unroll small channel axes
-  *inside* `(tx, ty)` `GPUThread` loops (preventing hidden threadgroup
-  barriers), clamp workgroup sizes to $\\le 256$ on OpenCL/Vulkan/WebGPU, and
-  bind nested producers to `gpu_threads` / `gpu_lanes` and
-  `MemoryType::GPUShared` without illegal nested `gpu_blocks`.
+  kernels emit `.never_partition_all()`, bind `d^\*` and constant-extent inner
+  loops inside `(tx, ty)` `GPUThread` loops (avoiding hidden threadgroup
+  barriers), clamp workgroup products to $\\le T\_{\\max}$ ($256$ on portable
+  OpenCL/Vulkan/WebGPU), and stage block-level producers in
+  `MemoryType::GPUShared` without nested `gpu_blocks`.
 - **Tuple, Wrapper & Sequential Recurrence Handling**: Multi-output Tuple
-  `Func`s share unified loop/storage schedules; sibling stages sharing identical
-  loop bounds optionally fuse via `compute_with`; non-associative sequential
-  `RDom` self-dependencies (causal/anti-causal IIR scans, prefix/CDF scans) keep
-  their `RVar` serial while vectorizing, strip-tiling, or transposing orthogonal
-  pure dimensions.
+  `Func`s share unified loop/storage schedules; sibling stages with matching
+  domains fuse via `compute_with`; non-associative sequential `RDom`
+  self-dependencies keep their `RVar` serial while vectorizing and tiling
+  orthogonal pure axes (emitting 2D L1 transpose tiles when stride-1 axes
+  cross).
 
-### 4.3 Runtime Counter Feature Vector & Roofline-Regularized NNLS
+### 4.3 Online Surrogate Cost Modeling, Available Options, & CEGAR
 
-For each profiled subgraph/stage configuration $i$, PGAS extracts a 6-component
-non-negative cost-driver vector $x_i \\in \\mathbb{R}\_{\\ge 0}^6$ directly from
-`halide_profiler_func_stats` (normalized per run via `runs` and `billed_runs`)
-and static op counts:
+#### 4.3.1 Roofline-Regularized Ephemeral NNLS Explained
+
+**Roofline-Regularized Ephemeral NNLS** is an online, single-build surrogate
+cost model that ranks candidate schedule mutations inside PGAS without offline
+training data while preventing physically impossible predictions when sample
+counts are small ($N \\approx 15\\text{--}50$). Its three functional mechanisms
+address distinct failure modes of learned autoschedulers:
+
+- **NNLS (Non-Negative Least Squares)**: Models stage execution time as a
+  non-negative linear combination of physical hardware work metrics ($\\beta_k
+  \\ge 0$), enforcing the physical invariant that adding instructions, memory
+  traffic, or barriers can never reduce predicted runtime.
+- **Ephemeral**: Initializes weights from `HardwareProfile`, fits exclusively on
+  the $15\\text{--}50$ profiler observations gathered during the active
+  compilation, and discards them when the build completes—eliminating staleness
+  across Halide or LLVM revisions.
+- **Roofline-Regularized**: With $6$ features and $15\\text{--}30$ observations,
+  unregularized least squares overfits collinear features (e.g.,
+  $x\_{\\text{ALU}}$ scaling alongside $x\_{L1}$). Prior-centered Ridge
+  regularization shrinks $\\beta$ toward the target's analytical Roofline
+  reciprocal-throughput vector $\\beta_0$ rather than toward zero.
+
+For each profiled stage observation $i \\in {1, \\dots, N\\}$, PGAS pairs the
+measured exclusive runtime $y_i$ (`halide_profiler_func_stats`) with a
+6-component non-negative physical work vector $x_i \\in \\mathbb{R}\_{\\ge
+0}^6$:
 
 1. $x\_{i,1}$: Effective vector/scalar ALU operations ($\\text{points_computed}
-   \\times \\text{ops_per_point}$),
-2. $x\_{i,2}$: L1-resident vector load/store bytes,
-3. $x\_{i,3}$: L2-resident tile/line-buffer bytes,
+   \\times \\text{ops_per_point} / \\text{simd_lanes}$),
+2. $x\_{i,2}$: L1-resident load/store bytes,
+3. $x\_{i,3}$: L2-resident tile/ring-buffer bytes,
 4. $x\_{i,4}$: DRAM + host$\\leftrightarrow$device transfer bytes
    (`bytes_loaded + bytes_stored` at root + `copy_to_host`/`copy_to_device`),
-5. $x\_{i,5}$: Parallel task / kernel launch & barrier count (`parallel_tasks` +
-   `num_allocs`),
+5. $x\_{i,5}$: Parallel task / kernel launch & heap allocation count
+   (`parallel_tasks` + `num_allocs`),
 6. $x\_{i,6}$: Scalarization & non-unit-stride penalty
    (`scalar_loads + scalar_stores + 4 * (gathers + scatters)`).
 
-Phase 4 solves the ridge-regularized active-set NNLS problem: $$\\min\_{\\beta
-\\ge 0} |X\\beta - y|_2^2 + \\lambda |\\beta - \\beta_0|_2^2$$ where $\\beta_0 =
-\\left\[\\frac{1}{\\text{PeakFLOPs}}, \\frac{1}{\\text{BW}_{L1}},
-\\frac{1}{\\text{BW}_{L2}}, \\frac{1}{\\text{BW}_{\\text{DRAM}}},
-\\tau_{\\text{task}}, \\tau\_{\\text{gather}}\\right\]^\\top$ is the analytical
-Roofline prior from `HardwareProfile`. Local coordinate descent then mutates the
-top 3 bottleneck stages, prioritizing moves flagged directly by profiler
-counters:
+PGAS solves the **prior-centered, scale-invariant, relative-error weighted
+NNLS** quadratic program in $< 0.1;\\text{ms}$ via matrix augmentation and
+active-set Lawson–Hanson NNLS (~40 lines of dependency-free C++):
 
-- High recompute ($\\text{points_computed} \\gg
-  \\text{points_required_at_root}$) $\\rightarrow$ hoist `store_at` +
-  `fold_storage` or promote to `compute_root`.
-- Failed sliding window ($\\text{points_required_at_production} \\approx
-  \\text{productions} \\times \\text{full_box}$) $\\rightarrow$ align
-  split/reorder vars for monotonic producer consumption.
-- Low inward recompute ($\\text{points_required_inwards} \\approx
-  \\text{points_required_at_production}$) $\\rightarrow$ push `compute_at` one
-  loop deeper to shrink working set into L1/registers.
-- Non-zero `gathers` / `scatters` on inner loop $\\rightarrow$ swap inner
-  vectorized dimension (`reorder` / `reorder_storage`).
+$$\\min\_{\\beta \\ge 0} \\sum\_{i=1}^{N} w_i \\left(x_i^\\top \\beta -
+y_i\\right)^2 + \\lambda(N) \\left| D(\\beta - \\beta_0) \\right|\_2^2 ;=;
+\\min\_{\\beta \\ge 0} \\left| \\begin{bmatrix} W^{1/2} X \\\\
+\\sqrt{\\lambda(N)}\\, D \\end{bmatrix} \\beta - \\begin{bmatrix} W^{1/2} y \\\\
+\\sqrt{\\lambda(N)}\\, D \\beta_0 \\end{bmatrix} \\right|\_2^2$$
 
-### 4.4 Numerical Equivalence Verification
+where:
 
-Before emitting the final schedule, Phase 5 compares outputs of the winning
-schedule against an unscheduled (or conservative `compute_root` serial)
-reference realization on proxy/representative inputs:
+- **Relative-Error Weighting ($w_i = 1 / \\max(y\_{\\text{floor}}, y_i)^2$)**:
+  Minimizes relative percentage error rather than raw nanosecond error so a
+  single $20;\\text{ms}$ stage cannot drown out twenty $0.5;\\text{ms}$ stages.
+- **Roofline Hardware Prior ($\\beta_0 \\in \\mathbb{R}\_{>0}^6$)**: $\\beta_0 =
+  \\left\[\\frac{1}{\\text{PeakFLOPs}}, \\frac{1}{\\text{BW}_{L1}},
+  \\frac{1}{\\text{BW}_{L2}}, \\frac{1}{\\text{BW}_{\\text{DRAM}}},
+  \\tau_{\\text{task}}, \\tau\_{\\text{gather}}\\right\]^\\top$ from
+  `HardwareProfile`.
+- **Scale-Invariant Normalization ($D = \\text{diag}(\\beta_0^{-1})$)**:
+  Penalizes fractional deviations $(\\beta_k - \\beta\_{0,k})/\\beta\_{0,k}$
+  uniformly across heterogeneous units ($\\text{ns/byte}$ vs. $\\text{ns/op}$).
+- **Sample-Adaptive Regularization ($\\lambda(N) = \\lambda_0 / \\max(1, N)$)**:
+  Stays anchored to $\\beta_0$ at small sample counts ($N \\le 15$) and adapts
+  smoothly to the active Halide + LLVM backend as observations accumulate.
 
-- **Integer & Boolean Outputs**: Exact bit-for-bit equality across all elements.
-- **Floating-Point Outputs (`float16`, `bfloat16`, `float32`, `float64`)**:
-  Exact `NaN`/`Inf` sign parity and $|y\_{\\text{cand}} - y\_{\\text{ref}}| \\le
-  \\text{atol} + \\text{rtol}\\cdot |y\_{\\text{ref}}|$, with $\\text{rtol}$
-  scaled by $\\sqrt{N\_{\\text{reduction}}}$ when `.rfactor()` or vectorized
-  reductions reorder IEEE-754 summation. Any candidate failing equivalence is
-  discarded in favor of the next verified candidate.
+| Failure Mode in Online Autoscheduling | Standard OLS / Zero-Centered Ridge                                                                                      | Roofline-Regularized Ephemeral NNLS                                                                                         |
+| :------------------------------------ | :---------------------------------------------------------------------------------------------------------------------- | :-------------------------------------------------------------------------------------------------------------------------- |
+| **Negative Cost Hallucinations**      | Collinear features ($x\_{\\text{ALU}}$ vs. $x\_{L1}$) yield $\\beta_k < 0$, tricking search into adding redundant work. | $\\beta \\ge 0$ enforces physical monotonicity: extra work never reduces predicted latency.                                 |
+| **Zero-Shrinkage Bias**               | $\\lambda \|\\beta\|\_2^2$ shrinks unobserved features (e.g., DRAM spills when seeds fit in L2) toward $0$.             | $\\lambda \|D(\\beta - \\beta_0)\|\_2^2$ keeps unobserved subsystem costs anchored at physical Roofline latency $\\beta_0$. |
+| **Compiler & LLVM Drift**             | Offline MLP weights encode stale LLVM vectorization/spill quirks across upgrades.                                       | Ephemeral single-build fitting adapts $\\beta$ live to the active compiler binary in $< 0.1;\\text{ms}$.                    |
+
+Inside Phase 4, the surrogate drives a three-step **Fit $\\rightarrow$ Screen
+$\\rightarrow$ Rank & Verify** loop:
+
+1. **Fit**: After Phase 3 profiles $K$ tournament candidates, extract $(x_i,
+   y_i)$ across all measured stages and solve for $\\hat{\\beta}$.
+2. **Screen**: Generate $60\\text{--}100$ candidate mutations on the top
+   bottleneck `Func`s (tile splits, unroll factors, `compute_at` / `store_at`
+   lattice moves, CEGAR repairs) and compute their analytical feature vectors
+   $x\_{\\text{cand}}$ without invoking LLVM.
+3. **Rank & Verify**: Score all mutations with $\\hat{T}(x\_{\\text{cand}})$,
+   compile and benchmark only the top predicted winners, and append newly
+   measured $(x\_{\\text{new}}, y\_{\\text{new}})$ pairs to refit
+   $\\hat{\\beta}$.
+
+#### 4.3.2 Candidate Online Surrogate Options: Pros, Cons, & Hybrid Strategy
+
+In a single-build compilation loop with $N \\approx 15\\text{--}60$ profiled
+evaluations, high-capacity models overfit or add excessive solver latency,
+whereas structured low-parameter models offer complementary strengths:
+
+1. **Linear Roofline-Regularized NNLS (`surrogate_mode = "nnls"`)**
+   - *Pros*: Ultra-fast ($< 0.1;\\text{ms}$), convex with a unique global
+     optimum, zero external dependencies, strictly monotonic ($\\beta \\ge 0$),
+     and well-conditioned down to $N = 0$ via $\\beta_0$.
+   - *Cons*: Assumes resource costs sum additively ($x^\\top \\beta$), which
+     over-predicts latency when out-of-order CPU/GPU execution overlaps ALU work
+     with memory prefetching, and cannot model non-monotonic cache cliffs.
+2. **Piecewise-Linear Roofline Max-Bottleneck
+   (`surrogate_mode = "roofline_max"`)** $$\\hat{T}\_{\\text{roofline}}(x) =
+   \\max!\\left(\\beta\_{\\text{ALU}} x\_{\\text{ALU}},; \\beta\_{L1} x\_{L1},;
+   \\beta\_{L2} x\_{L2},; \\beta\_{\\text{DRAM}} x\_{\\text{DRAM}}\\right) +
+   \\beta\_{\\text{sync}} x\_{\\text{sync}} + \\beta\_{\\text{gather}}
+   x\_{\\text{gather}}$$
+   - *Pros*: Directly models out-of-order compute/memory overlap and the sharp
+     Roofline knee (avoiding wasted unroll mutations on DRAM-starved stages);
+     convex piecewise-linear structure fits in $< 0.5;\\text{ms}$ via
+     alternating active-subsystem assignment + NNLS while $\\beta_0$ anchors
+     inactive subsystems.
+   - *Cons*: Slightly less smooth when a stage straddles two nearly tied
+     subsystems ($x\_{\\text{ALU}}\\beta\_{\\text{ALU}} \\approx
+     x\_{L2}\\beta\_{L2}$), and still monotonic in tile coordinates.
+3. **Within-`Func` Pairwise Ranking Hinge (`surrogate_mode = "pairwise_rank"`)**
+   $$\\min\_{\\beta \\ge 0} \\sum\_{(A, B) \\in
+   \\mathcal{P}\_{\\text{same_func}}} \\max!\\left(0,; 1 - \\text{sign}(y_B -
+   y_A)\\,\\frac{(x_B - x_A)^\\top \\beta}{|y_B - y_A|}\\right)^2 +
+   \\lambda(N)|D(\\beta - \\beta_0)|\_2^2$$
+   - *Pros*: Optimizes relative ordering $\\hat{T}(x_A) < \\hat{T}(x_B)$
+     directly within the same `Func`, cancelling per-stage constant baseline
+     offsets and cross-stage scale distortion ($10;\\mu\\text{s}$ vs.
+     $10;\\text{ms}$) in $< 0.2;\\text{ms}$.
+   - *Cons*: Requires $\\ge 2$ distinct measured variants of the same `Func` to
+     form pairs, and predicts relative cost differences rather than calibrated
+     absolute wall-clock time on unseen stages.
+4. **Per-Stage 4D Matérn-5/2 Gaussian Process (`MaternGP4D` in `"hybrid"`)**
+   - *Pros*: Captures non-monotonic L1/L2/hardware-prefetcher sweet spots over
+     the 4D log-parameter vector $z = \[\\log_2 T_x, \\log_2 T_y, \\log_2
+     U\_{\\text{inner}}, \\text{depth}\]$ and balances exploration vs.
+     exploitation via closed-form **Expected Improvement ($\\text{EI}$)**; exact
+     $O(N^3)$ Cholesky for $N \\le 32$ runs in $< 0.05;\\text{ms}$.
+   - *Cons*: Poorly suited to discrete cross-stage tree edits (`compute_inline`
+     vs. `compute_root` vs. `.rfactor()`) and suffers from the curse of
+     dimensionality above $\\sim 6$ dimensions.
+5. **Online Gradient-Boosted Decision Trees / Random Forests *(Omitted)***
+   - *Pros*: Naturally handles mixed discrete and continuous schedule features.
+   - *Cons*: Step-function leaves cannot extrapolate outside observed tile
+     sizes, overfit severely at $N < 50$, violate physical monotonicity, and
+     incur $5\\text{--}20;\\text{ms}$ fitting overhead.
+6. **Online Neural Network / MLP *(Omitted)***
+   - *Pros*: Expressive on large offline corpora (`Adams2019`).
+   - *Cons*: Requires $N > 500$ samples to generalize, adds
+     $50\\text{--}500;\\text{ms}$ training latency, and reintroduces the sample
+     starvation and instability PGAS is designed to eliminate.
+
+| Online Surrogate Model          | Best Use Case                                          | Sample Efficiency ($N < 30$) | Solver Overhead              | Verdict                                                            |
+| :------------------------------ | :----------------------------------------------------- | :--------------------------- | :--------------------------- | :----------------------------------------------------------------- |
+| **Roofline-Regularized NNLS**   | Fast global screening across all stages                | Very High                    | $< 0.1;\\text{ms}$           | **Implemented (`nnls`)** — simplest deterministic baseline.        |
+| **Roofline Max-Bottleneck**     | Stages mixing heavy compute & memory prefetch          | Very High                    | $< 0.5;\\text{ms}$           | **Implemented (`roofline_max`)** — fixes additive overlap bias.    |
+| **Pairwise Rank-NNLS**          | Ordering top-$k$ mutations within the same `Func`      | Very High                    | $< 0.2;\\text{ms}$           | **Implemented (`pairwise_rank`)** — aligns loss with ranking.      |
+| **Per-Stage 4D Matérn GP**      | Non-monotonic $(T_x, T_y, U)$ sweet spots on hot stage | High (in $\\le 4\\text{D}$)  | $< 0.05;\\text{ms}$          | **Implemented (in `hybrid`)** — scoped to hot-stage numeric sweep. |
+| **Online GBDT / Random Forest** | Discrete + continuous hybrid trees                     | Moderate–Low                 | $5\\text{--}20;\\text{ms}$   | **Skipped** — cannot extrapolate; overfits $N < 50$.               |
+| **Online Neural Network (MLP)** | High-dimensional DAG embeddings                        | Poor ($N > 500$)             | $50\\text{--}500;\\text{ms}$ | **Skipped** — sample-starved in single-build loops.                |
+
+**Recommended Default (`search.surrogate_mode = "hybrid"`)**: PGAS combines the
+first four mechanisms without external dependencies—fitting the **Roofline
+Max-Bottleneck** model (with $w_i = 1/y_i^2$ and $D =
+\\text{diag}(\\beta_0^{-1})$), refining $\\beta$ via **Pairwise Rank** loss over
+same-`Func` tournament pairs, and activating the **4D Matérn-5/2 GP
+($\\text{EI}$)** on the dominant bottleneck stage's numeric $(T_x, T_y,
+U\_{\\text{inner}}, \\text{depth})$ candidates when sufficient local
+observations exist.
+
+#### 4.3.3 Counterexample-Guided Schedule Repair (CEGAR)
+
+Phase 4 pairs the hybrid surrogate with a closed-loop **CEGAR** engine over the
+top bottleneck stages, diagnosing measured profiler anomalies and synthesizing
+targeted structural repairs:
+
+- **Symptom A — Low Thread Utilization ($\\eta_i =
+  \\text{avg_active_threads}/N\_{\\text{threads}} < 0.5$ despite
+  `.parallel()`)**: Load imbalance, task starvation, or cache-line false sharing
+  $\\rightarrow$ inject finer `split` granularity on the parallel axis, switch
+  pure-stage `TailStrategy` from `GuardWithIf` to `ShiftInwards`, fuse outer
+  independent axes, or pad `.rfactor()` / internal storage to cache-line
+  multiples (`64 B`).
+- **Symptom B — High Exclusive Time + High ALU/Byte Ratio (or zero vector
+  loads/stores)**: Scalarized vector loop or LLVM register spilling
+  $\\rightarrow$ halve inner unroll factor, snap inner SIMD split to exact
+  `natural_vector_size(T)`, or hoist `compute_at` outward out of scalarized
+  inner loops.
+- **Symptom C — High Exclusive Time + Low ALU/Byte Ratio**: Cache or TLB miss
+  stall on intermediate buffers $\\rightarrow$ tighten `compute_at` one level
+  deeper along the dominance lattice (guided by `points_required_inwards`) or
+  inject an outer 2D L2 tile split.
+- **Excess Recompute / Strided Gathers**: High
+  `points_computed / points_required_at_root` promotes `compute_at`
+  $\\rightarrow$ `store_at + compute_at` (`fold_storage`) or `compute_root`;
+  non-zero inner `gathers`/`scatters` swap to the symbolic stride-1 dimension.
+
+### 4.4 Legality Alignment with `libHalide`, Resource Invariants, & Equivalence
+
+Re-implementing Halide's lowering rules inside a standalone "shadow compiler"
+inevitably drifts as `ScheduleFunctions`, `BoundsInference`, `SlidingWindow`,
+`StorageFolding`, and GPU codegen evolve. PGAS guarantees exact alignment with
+the Halide compiler—and enforces hard resource invariants—through **four
+concentric verification layers**:
+
+```mermaid
+flowchart LR
+    L1["Layer 1: libHalide Internal Provers<br/>can_be_inlined(), can_parallelize_rvar(),<br/>prove_associativity(), box_required()"] --> L2
+    L2["Layer 2: Structural Grammar Invariants<br/>LCA dominance, constant Vectorize/Unroll,<br/>GuardWithIf on ComputeAt/update/RVar,<br/>&le;3 GPUBlock/GPUThread dims"] --> L3
+    L3["Layer 3: Static CSP &amp; Runtime Sandbox<br/>L1D/L2/GPUShared/TLB/Live-SSA caps +<br/>halide_pgas_worker / custom_malloc<br/>memory_limit &amp; timeout isolation"] --> L4
+    L4["Layer 4: Compiler &amp; Equivalence Oracles<br/>Real libHalide lower()/compile_jit() gate,<br/>Phase 5 reference comparison,<br/>CI 1D-5D prime-extent DAG fuzzing"]
+```
+
+1. **Layer 1 — Direct Delegation to `libHalide`'s Own Provers (Single Source of
+   Truth)**:
+   - *Inlining & hazard analysis*: Calls `Function::can_be_inlined()` and
+     `Internal::can_parallelize_rvar()` directly rather than approximating stage
+     purity.
+   - *Reductions*: Calls `Internal::prove_associativity()`
+     (`Associativity.cpp`)—the exact prover invoked by `Stage::rfactor()` and
+     `AddAtomicMutex`—ensuring non-commutative associative reductions preserve
+     outer `RVar` splits while `.atomic()` requires both associativity and
+     commutativity.
+   - *Allocation footprints*: Calls `Internal::box_required()` (`Bounds.cpp`)
+     and unions update `boxes_provided` along non-pure LHS axes, matching
+     `BoundsInference` allocation sizing directly.
+2. **Layer 2 — Structural Grammar Preconditions (`RuleLegality`)**:
+   - Simulates exact pre- and post-fuse loop nests (`simulate_stage_loops`) to
+     verify Lowest Common Ancestor (`LCA`) scope dominance (`store_at` strictly
+     dominates `compute_at` with no unordered parallel loop in between),
+     constant inner extents on `Vectorize`/`Unroll`, `GuardWithIf` on nested
+     `ComputeAt`, update, and `RVar` splits (preventing `ShiftInwards` underflow
+     on sub-vector tiles), outermost CPU `.parallel()` placement, and $\\le 3$
+     `GPUBlock`/`GPUThread` dimensions without nested `gpu_blocks`.
+3. **Layer 3 — Static Resource CSP + Runtime Sandbox Enforcement
+   (`AnalyticalPruner` & `SandboxedRunner`)**:
+   - *Compile-time CSP*: Rejects candidates violating $C\_{L1}$ /
+     $C\_{\\text{shared}}$, per-thread cluster $C\_{L2}$,
+     `max_threads_per_threadgroup`, span-aware TLB page limits, or live-SSA
+     vector register unroll bounds.
+   - *Runtime enforcement*: Because static bounds rely on `ArgumentEstimates`
+     (which data-dependent scatter/gather stages can exceed at runtime),
+     `halide_pgas_worker` (OS `JobObject` / `rlimit`) and `custom_malloc`
+     enforce hard runtime `memory_limit_bytes` caps and per-candidate timeouts,
+     turning OOMs or driver faults into clean candidate rejections.
+4. **Layer 4 — `libHalide` Lowering Gate, Phase 5 Equivalence, & Continuous DAG
+   Fuzzing**:
+   - *Ground-truth compiler oracle*: Every surviving candidate is lowered and
+     JIT-compiled by **`libHalide` itself** inside an isolated `JITUserContext`
+     / worker; any subtle multi-pass rejection (`StorageFolding`,
+     `SlidingWindow`, `CodeGen_GPU_Dev`) is caught cleanly and discarded without
+     aborting `GenGen`.
+   - *Phase 5 numerical equivalence*: Compares winning outputs against an
+     unscheduled `compute_root()` reference—bit-exact for integers/booleans, and
+     `NaN`/`Inf` sign parity plus $|y\_{\\text{cand}} - y\_{\\text{ref}}| \\le
+     \\text{atol} + \\text{rtol}\\cdot |y\_{\\text{ref}}|$ (scaled by
+     $\\sqrt{N\_{\\text{reduction}}}$ for IEEE-754 reduction reassociation) for
+     floating-point types.
+   - *CI drift detection (`profile_guided_test_fuzz`)*: Continuously fuzzes the
+     grammar, pruner, and legality engine against randomized 1D–5D DAGs
+     (non-power-of-two/prime extents, unclamped inputs, rational resampling,
+     transposes, associative & sequential `RDom`s, `BoundaryConditions`, and
+     `Tuple` outputs), asserting **zero lowering assertions** (`compile_jit`)
+     and **100% numerical equivalence** across every generated `ScheduleTree`.
+
+### 4.5 Partial Schedules, Recursive Refinement ($\\text{PGAS}^k$), & Hardware Retargeting
+
+PGAS lifts any pre-existing Halide `FuncSchedule` and `StageSchedule` state into
+`ScheduleTree` prior to candidate enumeration
+(`ScheduleTree::lift_from_pipeline`), recording fine-grained lock masks per
+`FuncScheduleSpec`:
+
+```mermaid
+flowchart LR
+    InPipe["Input Pipeline<br/>(Unscheduled, Partial, or Full)"] --> Lift
+    Lift["ScheduleTree::lift_from_pipeline<br/>Inspect compute_level, store_level,<br/>storage_dims, StageSchedule::touched()"] --> Mode
+    Mode{"autoscheduler.mode<br/>(auto | full | partial | refine | retarget)"}
+    Mode -->|"partial"| Anchor["Lock User Stages as Anchors<br/>Span Unlocked Sub-Lattice<br/>(compute_at User Loop Vars)"]
+    Mode -->|"refine"| Rec["Seed #0 = Lifted Schedule (T_out <= T_seed)<br/>Profile -> Freeze Cold (<5%) Stages<br/>Sub-Lattice + CEGAR on Hot Stages"]
+    Mode -->|"retarget"| Ret["Lock Placement Skeleton<br/>Unlock Split / SIMD / Unroll Factors<br/>Re-Synthesize for New HardwareProfile"]
+    Mode -->|"full"| Full["Unconstrained Algebraic Spanning<br/>+ Dominance Lattice"]
+    Anchor --> Apply["Reset In-Place & Replay Winner<br/>+ Emit Standalone .schedule.h"]
+    Rec --> Apply
+    Ret --> Apply
+    Full --> Apply
+```
+
+- **Schedule Lifting Invariants**:
+  - `FuncSchedule::compute_level()`, `store_level()`, `hoist_storage_level()`,
+    `memory_type()`, `storage_dims()` (reordering, constant `alignment`, and
+    `fold_factor`), and `fuse_level()` (`compute_with`) map directly to
+    `FuncScheduleSpec`.
+  - `StageSchedule::splits()` (`SplitVar`, `FuseVars`, `RenameVar`) and
+    `StageSchedule::dims()` (`ForType` annotations and post-split/post-fuse loop
+    order) map directly to `StageScheduleSpec`, with `simulate_stage_loops`,
+    `ScheduleTree::apply_to_pipeline`, and `ScheduleEmitter` handling both
+    pre-fuse and post-fuse `reorder_vars` identically.
+- **Anchor Scope & Capacity Accounting (`partial`)**: Locked consumer stages
+  publish their exact simulated loop scopes (`stage_scopes[idx]`) into
+  `RulePlacement`'s reverse-topological LCA walk so unscheduled producers can
+  legally attach via `compute_at` / `store_at` to user-created loop `Var`s,
+  while locked `ComputeAt` / `StoreAtComputeAt` allocations are charged against
+  `AnalyticalPruner`'s L1D/L2/GPUShared budgets.
+- **Monotonic Fixed-Point Convergence (`refine`)**: Recursive invocations
+  `p.apply_autoscheduler(target, {"ProfileGuided", {{"mode", "refine"}}})`
+  evaluate the lifted input schedule as Seed Candidate #0, freeze stages
+  accounting for $\<5\\%$ of profiled runtime, and accept a mutated candidate
+  only if it passes Phase 5 numerical equivalence **and** achieves strictly
+  lower (or equal) un-profiled wall-clock time ($T(\\text{out}) \\le
+  T(\\text{seed})$). Before applying the winning `ScheduleTree` to the caller's
+  `Pipeline`, PGAS resets mutable `FuncSchedule`/`StageSchedule` fields in-place
+  (preserving `bounds()`, `estimates()`, and `requirements()`) so repeated
+  in-memory passes are idempotent and never double-split variables.
 
 ______________________________________________________________________
 
 ## 5. Implementation Outline (`src/autoschedulers/profile_guided/`)
 
-| Module                          | Source Files                                                                                                                                                    | Responsibilities                                                                                                                                                                                                                                                                                     |
-| :------------------------------ | :-------------------------------------------------------------------------------------------------------------------------------------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **1. Plugin & Options**         | `PGASPlugin.cpp`, `PGASOptions.h/.cpp`, `PGASTuningConfig.h/.cpp`, `default_config.json`                                                                        | Registers `ProfileGuided` via `REGISTER_AUTOSCHEDULER(ProfileGuided)`; parses `AutoschedulerParams::extra` and externalized JSON tuning thresholds (`autoscheduler.config`); manages wall-clock budget deadlines.                                                                                    |
-| **2. Hardware Prober**          | `HardwareProfile.h/.cpp`, `JsonParser.h/.cpp`                                                                                                                   | Self-contained RFC 8259 `JsonParser` + host auto-prober (`GetLogicalProcessorInformationEx` on Windows, `sysctl` on macOS, `/sys/devices/system/cpu` on Linux, Target SIMD/GPU queries).                                                                                                             |
-| **3. DAG & Proxy Tracer**       | `DAGAnalyzer.h/.cpp`, `TraceAnalyzer.h/.cpp`                                                                                                                    | Extracts `Function` DAG, propagates `ArgumentEstimates`, computes pyramid/weight-safe proxy sizes via `infer_input_bounds`, runs single-pass in-memory `halide_trace`, and identifies structural cut points.                                                                                         |
-| **4. Schedule Grammar**         | `ScheduleTree.h/.cpp`, `RuleGenerator.h/.cpp`, `RulePlacement.h/.cpp`, `RuleTiling.h/.cpp`, `RuleReduction.h/.cpp`, `RuleLegality.h/.cpp`, `RuleHelpers.h/.cpp` | Defines `ScheduleTree` AST, structural hashing, serialization, modular 4-rule CPU/GPU enumeration (placement, tiling, reductions, legality/sibling fusion), and `Halide::Func` lowering.                                                                                                             |
-| **5. Analytical Pruner**        | `AnalyticalPruner.h/.cpp`                                                                                                                                       | Implements L1D/L2 working-set bounds, span-aware TLB guard (with strip-split injection), vector register pressure unroll cap, and recompute-aware Roofline lower-bound ranking.                                                                                                                      |
-| **6. Candidate Runner**         | `SandboxedRunner.h/.cpp`, `pgas_worker_main.cpp`, `RemoteHook.h/.cpp`                                                                                           | Cross-platform `halide_pgas_worker` isolation (Windows JobObject / POSIX `posix_spawn`+`rlimit` via `serialize_pipeline`), in-process `ProfilerScope` + `custom_malloc` fallback, `exec_hook` remote runner, $200;\\mu\\text{s}$ calibrated harness, and out-of-band LLC scrubbing.                  |
-| **7. Search, Cache & Codegen**  | `TournamentSearch.h/.cpp`, `NNLSSurrogate.h/.cpp`, `ScheduleCache.h/.cpp`, `Sha256Hasher.h/.cpp`, `ScheduleEmitter.h/.cpp`                                      | Simultaneous subgraph tournament, skew-triggered standalone subgraph fallback, grafting + un-profiled wall-clock timing, Roofline-regularized Lawson–Hanson NNLS coordinate descent, equivalence verifier, FIPS 180-4 SHA-256 disk cache with in-memory replay, and body-only `.schedule.h` emitter. |
-| **8. `apps/` Evaluation Suite** | `scripts/eval_apps.py`, `test/autoschedulers/profile_guided/`                                                                                                   | Sequential AOT benchmark harness comparing PGAS against handwritten `apps/` schedules and learned autoschedulers across latency, memory, reliability, and Roofline utilization.                                                                                                                      |
+| Module                          | Source Files                                                                                                                                                    | Responsibilities                                                                                                                                                                                                                                                                                                 |
+| :------------------------------ | :-------------------------------------------------------------------------------------------------------------------------------------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **1. Plugin & Options**         | `PGASPlugin.cpp`, `PGASOptions.h/.cpp`, `PGASTuningConfig.h/.cpp`, `default_config.json`                                                                        | Registers `ProfileGuided` via `REGISTER_AUTOSCHEDULER(ProfileGuided)`; parses `AutoschedulerParams::extra` and externalized JSON tuning thresholds (`autoscheduler.config`); manages wall-clock budget deadlines.                                                                                                |
+| **2. Hardware Prober**          | `HardwareProfile.h/.cpp`, `JsonParser.h/.cpp`                                                                                                                   | Self-contained RFC 8259 `JsonParser` + host auto-prober (`GetLogicalProcessorInformationEx` on Windows, `sysctl` on macOS, `/sys/devices/system/cpu` on Linux, Target SIMD/GPU queries).                                                                                                                         |
+| **3. DAG & Proxy Tracer**       | `DAGAnalyzer.h/.cpp`, `TraceAnalyzer.h/.cpp`                                                                                                                    | Extracts `Function` DAG, propagates `ArgumentEstimates`, computes pyramid/weight-safe proxy sizes via `infer_input_bounds`, runs single-pass in-memory `halide_trace`, and identifies structural cut points.                                                                                                     |
+| **4. Schedule Grammar**         | `ScheduleTree.h/.cpp`, `RuleGenerator.h/.cpp`, `RulePlacement.h/.cpp`, `RuleTiling.h/.cpp`, `RuleReduction.h/.cpp`, `RuleLegality.h/.cpp`, `RuleHelpers.h/.cpp` | Defines `ScheduleTree` AST, structural hashing, serialization, modular 4-rule CPU/GPU enumeration (placement, tiling, reductions, legality/sibling fusion), and `Halide::Func` lowering.                                                                                                                         |
+| **5. Analytical Pruner**        | `AnalyticalPruner.h/.cpp`                                                                                                                                       | Implements L1D/L2 working-set bounds, span-aware TLB guard (with strip-split injection), vector register pressure unroll cap, and recompute-aware Roofline lower-bound ranking.                                                                                                                                  |
+| **6. Candidate Runner**         | `SandboxedRunner.h/.cpp`, `pgas_worker_main.cpp`, `RemoteHook.h/.cpp`                                                                                           | Cross-platform `halide_pgas_worker` isolation (Windows JobObject / POSIX `posix_spawn`+`rlimit` via `serialize_pipeline`), in-process `ProfilerScope` + `custom_malloc` fallback, `exec_hook` remote runner, $200;\\mu\\text{s}$ calibrated harness, and out-of-band LLC scrubbing.                              |
+| **7. Search, Cache & Codegen**  | `TournamentSearch.h/.cpp`, `SurrogateModel.h/.cpp`, `ScheduleCache.h/.cpp`, `Sha256Hasher.h/.cpp`, `ScheduleEmitter.h/.cpp`                                     | Simultaneous subgraph tournament, skew-triggered standalone subgraph fallback, grafting + un-profiled wall-clock timing, hybrid online surrogate (`LinearNNLS`, `RooflineMax`, `PairwiseRank`, 4D Matérn GP) + CEGAR refinement, equivalence verifier, FIPS 180-4 SHA-256 disk cache, and `.schedule.h` emitter. |
+| **8. `apps/` Evaluation Suite** | `scripts/eval_apps.py`, `test/autoschedulers/profile_guided/`                                                                                                   | Sequential AOT benchmark harness comparing PGAS against handwritten `apps/` schedules and learned autoschedulers across latency, memory, reliability, and Roofline utilization.                                                                                                                                  |
 
 ### Code Simplicity, Clarity & Readability Principles
 

@@ -23,7 +23,6 @@ PGAS_PLUGIN_SRCS = \
 	$(SRC)/DAGAnalyzer.cpp \
 	$(SRC)/HardwareProfile.cpp \
 	$(SRC)/JsonParser.cpp \
-	$(SRC)/NNLSSurrogate.cpp \
 	$(SRC)/PGASOptions.cpp \
 	$(SRC)/PGASPlugin.cpp \
 	$(SRC)/PGASTuningConfig.cpp \
@@ -39,6 +38,7 @@ PGAS_PLUGIN_SRCS = \
 	$(SRC)/ScheduleEmitter.cpp \
 	$(SRC)/ScheduleTree.cpp \
 	$(SRC)/Sha256Hasher.cpp \
+	$(SRC)/SurrogateModel.cpp \
 	$(SRC)/TournamentSearch.cpp \
 	$(SRC)/TraceAnalyzer.cpp
 

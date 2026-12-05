@@ -41,7 +41,10 @@ ScheduleTree run_tournament_and_refinement(const Pipeline &pipeline,
                                            const HardwareProfile &hw,
                                            const PGASOptions &options,
                                            BudgetTimer &timer,
-                                           std::string *summary_comment_out = nullptr);
+                                           std::string *summary_comment_out = nullptr,
+                                           const ScheduleTree *lifted_schedule = nullptr,
+                                           int num_lifted_touched = 0,
+                                           int num_nontrivial_funcs = 0);
 
 }  // namespace PGAS
 }  // namespace Autoscheduler

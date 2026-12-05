@@ -169,6 +169,91 @@ bool run_reduction_and_recurrence_motifs(const Target &target) {
     return true;
 }
 
+bool run_partial_and_recursive_refine_test(const Target &target) {
+    Var x("x"), y("y"), u_yo("u_yo"), u_yi("u_yi"), u_xi("u_xi");
+    Buffer<float, 2> input(160, 160);
+    for (int j = 0; j < 160; ++j) {
+        for (int i = 0; i < 160; ++i) {
+            input(i, j) = std::sin(0.05f * static_cast<float>(i)) +
+                          std::cos(0.07f * static_cast<float>(j));
+        }
+    }
+
+    auto make_dag = [&](Func &s1_out, Func &s2_out, Func &out_out) {
+        Func clamped = BoundaryConditions::repeat_edge(input);
+        Func s1("s1_part"), s2("s2_part"), out("out_part");
+        s1(x, y) = 0.5f * clamped(x, y) + 0.25f * (clamped(x - 1, y) + clamped(x + 1, y));
+        s2(x, y) = 0.5f * s1(x, y) + 0.25f * (s1(x, y - 1) + s1(x, y + 1));
+        out(x, y) = s2(x, y) * 1.25f + 0.1f;
+        out.set_estimates({{0, 160}, {0, 160}});
+        s1_out = s1;
+        s2_out = s2;
+        out_out = out;
+        return Pipeline(out);
+    };
+
+    Func r1, r2, rout;
+    Pipeline ref_p = make_dag(r1, r2, rout);
+    r1.compute_root();
+    r2.compute_root();
+    rout.compute_root();
+    Buffer<float, 2> ref_buf(160, 160);
+    ref_p.realize(ref_buf, get_jit_target_from_environment());
+
+    // 1. Partial Anchor Mode (`mode=auto` detecting partial schedule on `out_part`).
+    Func p1, p2, pout;
+    Pipeline part_p = make_dag(p1, p2, pout);
+    pout.compute_root()
+        .split(y, u_yo, u_yi, 16, TailStrategy::GuardWithIf)
+        .split(x, x, u_xi, 8, TailStrategy::ShiftInwards)
+        .reorder(u_xi, x, u_yi, u_yo)
+        .vectorize(u_xi)
+        .parallel(u_yo);
+
+    AutoSchedulerResults part_res = part_p.apply_autoscheduler(
+        target,
+        AutoschedulerParams("ProfileGuided",
+                            {{"budget_sec", "10"},
+                             {"num_candidates", "5"},
+                             {"profile_runs", "2"},
+                             {"warmup_runs", "1"},
+                             {"sandbox_mode", "in_process"}}));
+    if (part_res.schedule_source.empty()) {
+        std::cerr << "Expected non-empty schedule_source in partial mode\n";
+        return false;
+    }
+
+    // 2. Recursive Refinement Mode (`mode=refine`) invoked directly on the ALREADY-scheduled `part_p`!
+    AutoSchedulerResults ref_res = part_p.apply_autoscheduler(
+        target,
+        AutoschedulerParams("ProfileGuided",
+                            {{"mode", "refine"},
+                             {"budget_sec", "10"},
+                             {"num_candidates", "4"},
+                             {"profile_runs", "2"},
+                             {"warmup_runs", "1"},
+                             {"sandbox_mode", "in_process"}}));
+    if (ref_res.schedule_source.empty()) {
+        std::cerr << "Expected non-empty schedule_source in recursive refine mode\n";
+        return false;
+    }
+
+    Buffer<float, 2> got_buf(160, 160);
+    part_p.realize(got_buf, target);
+    got_buf.copy_to_host();
+
+    for (int j = 0; j < 160; ++j) {
+        for (int i = 0; i < 160; ++i) {
+            if (std::abs(got_buf(i, j) - ref_buf(i, j)) > 1e-4f) {
+                std::cerr << "Partial+Refine mismatch at (" << i << "," << j << "): got "
+                          << got_buf(i, j) << ", expected " << ref_buf(i, j) << "\n";
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -177,13 +262,21 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    load_plugin(argv[1]);
-    Target target = get_jit_target_from_environment();
+    try {
+        load_plugin(argv[1]);
+        Target target = get_jit_target_from_environment();
 
-    if (!run_stencil_and_cache_test(target)) {
-        return 1;
-    }
-    if (!run_reduction_and_recurrence_motifs(target)) {
+        if (!run_stencil_and_cache_test(target)) {
+            return 1;
+        }
+        if (!run_reduction_and_recurrence_motifs(target)) {
+            return 1;
+        }
+        if (!run_partial_and_recursive_refine_test(target)) {
+            return 1;
+        }
+    } catch (const std::exception &e) {
+        std::cerr << "Unhandled exception: " << e.what() << "\n";
         return 1;
     }
 

@@ -9,7 +9,6 @@ add_autoscheduler(
     DAGAnalyzer.cpp
     HardwareProfile.cpp
     JsonParser.cpp
-    NNLSSurrogate.cpp
     PGASOptions.cpp
     PGASPlugin.cpp
     PGASTuningConfig.cpp
@@ -25,6 +24,7 @@ add_autoscheduler(
     ScheduleEmitter.cpp
     ScheduleTree.cpp
     Sha256Hasher.cpp
+    SurrogateModel.cpp
     TournamentSearch.cpp
     TraceAnalyzer.cpp
 )

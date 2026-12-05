@@ -18,7 +18,16 @@ enum class SandboxMode {
     InProcess,
 };
 
+enum class ScheduleMode {
+    Auto = 0,      // Detect unscheduled -> Full, partially scheduled -> Partial, fully scheduled -> Refine
+    Full = 1,      // Ignore/reset existing schedule state and synthesize from scratch
+    Partial = 2,   // Lock user-scheduled stages as anchors; span unlocked stages
+    Refine = 3,    // Monotonic recursive refinement: profile lifted seed, freeze cold stages, refine hot stages
+    Retarget = 4,  // Lock placement skeleton; re-synthesize hardware-specific split/vector/unroll factors
+};
+
 struct PGASOptions {
+    ScheduleMode schedule_mode = ScheduleMode::Auto;
     std::string hw_profile_path;
     std::string config_path;
     PGASTuningConfig tuning;

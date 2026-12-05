@@ -379,9 +379,30 @@ std::string compute_cache_key(const Pipeline &pipeline,
     oss << kCacheKeyFormatTag << "\n"
         << "halide_version=" << HALIDE_VERSION_MAJOR << "."
         << HALIDE_VERSION_MINOR << "." << HALIDE_VERSION_PATCH << "\n"
-        << "target=" << normalized_target.to_string() << "\n"
-        << "hw_profile=" << hw.to_json() << "\n"
-        << "options=" << options.canonical_cache_string() << "\n";
+        << "target=" << normalized_target.to_string() << "\n";
+    if (!options.hw_profile_path.empty()) {
+        oss << "hw_profile=" << hw.to_json() << "\n";
+    } else {
+        // When auto-probing host hardware without an explicit `hw_profile` JSON file,
+        // hash deterministic structural topology/cache/SIMD/GPU parameters rather than
+        // empirical microbenchmark bandwidth/barrier floats so warm cache hits stay stable.
+        oss << "hw_topology=" << hw.arch_family << "|"
+            << hw.core_topology.performance_cores << "|"
+            << hw.core_topology.efficiency_cores << "|"
+            << hw.core_topology.smt_threads_per_core << "|"
+            << hw.simd.vector_bits << "|"
+            << hw.simd.num_vector_registers << "|"
+            << hw.cache_hierarchy.cache_line_bytes << "|"
+            << hw.cache_hierarchy.l1d_bytes_per_core << "|"
+            << hw.cache_hierarchy.l2_bytes_per_core << "|"
+            << hw.cache_hierarchy.slc_or_l3_bytes << "|"
+            << (hw.gpu.present ? 1 : 0) << "|"
+            << hw.gpu.compute_units << "|"
+            << hw.gpu.warp_or_simdgroup_width << "|"
+            << hw.gpu.threadgroup_memory_bytes << "|"
+            << hw.gpu.max_threads_per_threadgroup << "\n";
+    }
+    oss << "options=" << options.canonical_cache_string() << "\n";
     append_optional_file_digest(oss, options.input_spec);
 
     if (!pipeline.defined()) {
@@ -519,6 +540,86 @@ std::string compute_cache_key(const Pipeline &pipeline,
                 oss << ";ext=";
                 append_expr(oss, b.extent);
                 oss << "\n";
+            }
+        }
+
+        // When partial/refine/retarget mode is active, include any pre-existing schedule
+        // state on `orig_env` in the cache fingerprint so edits to partial user schedules
+        // automatically invalidate stale cache entries.
+        if (options.schedule_mode != ScheduleMode::Full) {
+            const auto orig_it = orig_env.find(fname);
+            if (orig_it != orig_env.end()) {
+                const Function &ofn = orig_it->second;
+                const FuncSchedule &ofs = ofn.schedule();
+                const std::string undef_var = LoopLevel().var_name();
+                const std::string inline_var = LoopLevel::inlined().var_name();
+                const std::string root_var = LoopLevel::root().var_name();
+                const LoopLevel &ocl = ofs.compute_level();
+                const LoopLevel &osl = ofs.store_level();
+                const bool nondefault_cl = (ocl.var_name() != undef_var &&
+                                            ocl.var_name() != inline_var &&
+                                            !(ofn.output_buffers().size() > 0 && ocl.var_name() == root_var));
+                const bool nondefault_sl = (osl.var_name() != undef_var &&
+                                            osl.var_name() != inline_var &&
+                                            !(ofn.output_buffers().size() > 0 && osl.var_name() == root_var));
+                if (nondefault_cl) {
+                    oss << "  in_comp_lvl=" << ocl.func_name() << "." << ocl.var_name() << "\n";
+                }
+                if (nondefault_sl) {
+                    oss << "  in_store_lvl=" << osl.func_name() << "." << osl.var_name() << "\n";
+                }
+                if (ofs.memory_type() != MemoryType::Auto) {
+                    oss << "  in_mem=" << static_cast<int>(ofs.memory_type()) << "\n";
+                }
+                const auto &sdims = ofs.storage_dims();
+                const auto &pargs = ofn.args();
+                bool sdim_modified = false;
+                for (size_t di = 0; di < sdims.size(); ++di) {
+                    if (sdims[di].alignment.defined() || sdims[di].fold_factor.defined() ||
+                        (di < pargs.size() && sdims[di].var != pargs[di])) {
+                        sdim_modified = true;
+                        break;
+                    }
+                }
+                if (sdim_modified) {
+                    for (size_t di = 0; di < sdims.size(); ++di) {
+                        int arg_pos = -1;
+                        for (size_t pi = 0; pi < pargs.size(); ++pi) {
+                            if (pargs[pi] == sdims[di].var) {
+                                arg_pos = static_cast<int>(pi);
+                                break;
+                            }
+                        }
+                        oss << "  in_sdim[" << di << "]=arg" << arg_pos << ";align=";
+                        append_expr(oss, sdims[di].alignment);
+                        oss << ";fold=";
+                        append_expr(oss, sdims[di].fold_factor);
+                        oss << ":" << (sdims[di].fold_forward ? 1 : 0) << "\n";
+                    }
+                }
+                auto append_stage_sched = [&](int sidx, const StageSchedule &ss) {
+                    if (!ss.touched() && ss.splits().empty() && !ss.atomic() && !ss.allow_race_conditions()) {
+                        return;
+                    }
+                    oss << "  in_stage[" << sidx << "]:touched=" << (ss.touched() ? 1 : 0)
+                        << ";atomic=" << (ss.atomic() ? 1 : 0) << ";dims=";
+                    for (const Dim &d : ss.dims()) {
+                        oss << static_cast<int>(d.for_type) << ":" << static_cast<int>(d.dim_type) << ",";
+                    }
+                    oss << ";splits=";
+                    for (const Split &sp : ss.splits()) {
+                        oss << static_cast<int>(sp.split_type) << "(";
+                        append_expr(oss, sp.factor);
+                        oss << "),";
+                    }
+                    oss << "\n";
+                };
+                if (ofn.has_pure_definition()) {
+                    append_stage_sched(0, ofn.definition().schedule());
+                }
+                for (size_t u = 0; u < ofn.updates().size(); ++u) {
+                    append_stage_sched(static_cast<int>(u + 1), ofn.updates()[u].schedule());
+                }
             }
         }
     }

@@ -10,6 +10,7 @@ latency, cold/warm tuning overhead, and corpus geometric mean speedups.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import math
 import os
@@ -32,6 +33,8 @@ class AppSpec:
     extra_params: tuple[str, ...] = ()
     rungen_args: tuple[str, ...] = ()
     needs_tools_link: bool = True
+    gpu_only: bool = False
+    cpu_only_manual: bool = False
 
 
 APPS_CORPUS: tuple[AppSpec, ...] = (
@@ -44,6 +47,23 @@ APPS_CORPUS: tuple[AppSpec, ...] = (
     AppSpec("camera_pipe", "apps/camera_pipe/camera_pipe_generator.cpp", "camera_pipe"),
     AppSpec("compositing", "apps/compositing/compositing_generator.cpp", "compositing"),
     AppSpec("conv_layer", "apps/conv_layer/conv_layer_generator.cpp", "conv_layer"),
+    AppSpec(
+        "cuda_mat_mul",
+        "apps/cuda_mat_mul/mat_mul_generator.cpp",
+        "mat_mul",
+        extra_params=(
+            "size=1024",
+            "A.type=float32",
+            "B.type=float32",
+            "out.type=float32",
+        ),
+        rungen_args=(
+            "--output_extents=[1024,1024]",
+            "A=zero:[1024,1024]",
+            "B=zero:[1024,1024]",
+        ),
+        gpu_only=True,
+    ),
     AppSpec(
         "depthwise_separable_conv",
         "apps/depthwise_separable_conv/depthwise_separable_conv_generator.cpp",
@@ -69,6 +89,24 @@ APPS_CORPUS: tuple[AppSpec, ...] = (
     AppSpec("max_filter", "apps/max_filter/max_filter_generator.cpp", "max_filter"),
     AppSpec("nl_means", "apps/nl_means/nl_means_generator.cpp", "nl_means"),
     AppSpec(
+        "simple_blur",
+        "apps/linear_blur/simple_blur_generator.cpp",
+        "simple_blur",
+        extra_params=(
+            "input.type=float32",
+            "input.dim=3",
+            "output.type=float32",
+            "output.dim=3",
+        ),
+        rungen_args=(
+            "--output_extents=[1536,2560,4]",
+            "input=zero:[1536,2560,4]",
+            "width=1536",
+            "height=2560",
+        ),
+        cpu_only_manual=True,
+    ),
+    AppSpec(
         "stencil_chain",
         "apps/stencil_chain/stencil_chain_generator.cpp",
         "stencil_chain",
@@ -84,6 +122,7 @@ class AppEvalRow:
     mullapudi_ms: float | None = None
     li2018_ms: float | None = None
     adams2019_ms: float | None = None
+    anderson2021_ms: float | None = None
     pgas_ms: float | None = None
     pgas_cold_tune_s: float | None = None
     pgas_warm_tune_ms: float | None = None
@@ -91,6 +130,7 @@ class AppEvalRow:
     speedup_vs_mullapudi: float | None = None
     speedup_vs_li2018: float | None = None
     speedup_vs_adams2019: float | None = None
+    speedup_vs_anderson2021: float | None = None
     status: str = "pending"
 
 
@@ -123,6 +163,9 @@ def generate_eval_cmakelists(
 ) -> str:
     adams_weights = (
         REPO_ROOT / "src/autoschedulers/adams2019/baseline.weights"
+    ).as_posix()
+    anderson_weights = (
+        REPO_ROOT / "src/autoschedulers/anderson2021/baseline.weights"
     ).as_posix()
     cache_posix = cache_dir.as_posix()
     rungen_posix = rungen_src.as_posix()
@@ -200,6 +243,17 @@ def generate_eval_cmakelists(
                         ")",
                     ]
                 )
+            elif sched == "anderson2021":
+                lines.extend(
+                    [
+                        f"add_halide_library({lib_name} FROM {app.name}_gen.generator",
+                        f"    GENERATOR {app.generator_name}",
+                        "    AUTOSCHEDULER Halide::Anderson2021",
+                        f'    PARAMS "autoscheduler.weights_path={anderson_weights}" autoscheduler.beam_size=8 {extra_str}',
+                        f"    REGISTRATION {reg_var}",
+                        ")",
+                    ]
+                )
             elif sched == "pgas":
                 lines.extend(
                     [
@@ -235,18 +289,28 @@ def geomean(values: list[float]) -> float | None:
     return math.exp(sum(math.log(v) for v in valid) / len(valid))
 
 
-def format_markdown_report(rows: list[AppEvalRow]) -> str:
-    out = [
-        "# PGAS `apps/` Evaluation Scorecard",
-        "",
-        "| App | Manual (ms) | Mullapudi2016 (ms) | Li2018 (ms) | Adams2019 (ms) | PGAS (ms) | PGAS vs Manual | PGAS vs Mullapudi | PGAS vs Li2018 | PGAS vs Adams2019 | Cold Tune (s) | Warm Hit (ms) | Status |",
-        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |",
-    ]
+def format_markdown_report(rows: list[AppEvalRow], schedulers: list[str]) -> str:
+    has_anderson = "anderson2021" in schedulers
+    if has_anderson:
+        out = [
+            "# PGAS `apps/` GPU Evaluation Scorecard",
+            "",
+            "| App | Manual (ms) | Li2018 (ms) | Anderson2021 (ms) | PGAS (ms) | PGAS vs Manual | PGAS vs Li2018 | PGAS vs Anderson2021 | Cold Tune (s) | Warm Hit (ms) | Status |",
+            "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |",
+        ]
+    else:
+        out = [
+            "# PGAS `apps/` Evaluation Scorecard",
+            "",
+            "| App | Manual (ms) | Mullapudi2016 (ms) | Li2018 (ms) | Adams2019 (ms) | PGAS (ms) | PGAS vs Manual | PGAS vs Mullapudi | PGAS vs Li2018 | PGAS vs Adams2019 | Cold Tune (s) | Warm Hit (ms) | Status |",
+            "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |",
+        ]
 
     manual_speedups: list[float] = []
     mullapudi_speedups: list[float] = []
     li2018_speedups: list[float] = []
     adams_speedups: list[float] = []
+    anderson_speedups: list[float] = []
 
     def fmt(val: float | None, spec: str = ".3f", suffix: str = "") -> str:
         return f"{val:{spec}}{suffix}" if val is not None else "N/A"
@@ -260,32 +324,48 @@ def format_markdown_report(rows: list[AppEvalRow]) -> str:
             li2018_speedups.append(r.speedup_vs_li2018)
         if r.speedup_vs_adams2019 is not None:
             adams_speedups.append(r.speedup_vs_adams2019)
-        out.append(
-            f"| `{r.app}` | {fmt(r.manual_ms)} | {fmt(r.mullapudi_ms)} | "
-            f"{fmt(r.li2018_ms)} | {fmt(r.adams2019_ms)} | {fmt(r.pgas_ms)} | "
-            f"{fmt(r.speedup_vs_manual, '.2f', 'x')} | "
-            f"{fmt(r.speedup_vs_mullapudi, '.2f', 'x')} | "
-            f"{fmt(r.speedup_vs_li2018, '.2f', 'x')} | "
-            f"{fmt(r.speedup_vs_adams2019, '.2f', 'x')} | "
-            f"{fmt(r.pgas_cold_tune_s, '.2f')} | "
-            f"{fmt(r.pgas_warm_tune_ms, '.1f')} | {r.status} |"
-        )
+        if r.speedup_vs_anderson2021 is not None:
+            anderson_speedups.append(r.speedup_vs_anderson2021)
+        if has_anderson:
+            out.append(
+                f"| `{r.app}` | {fmt(r.manual_ms)} | {fmt(r.li2018_ms)} | "
+                f"{fmt(r.anderson2021_ms)} | {fmt(r.pgas_ms)} | "
+                f"{fmt(r.speedup_vs_manual, '.2f', 'x')} | "
+                f"{fmt(r.speedup_vs_li2018, '.2f', 'x')} | "
+                f"{fmt(r.speedup_vs_anderson2021, '.2f', 'x')} | "
+                f"{fmt(r.pgas_cold_tune_s, '.2f')} | "
+                f"{fmt(r.pgas_warm_tune_ms, '.1f')} | {r.status} |"
+            )
+        else:
+            out.append(
+                f"| `{r.app}` | {fmt(r.manual_ms)} | {fmt(r.mullapudi_ms)} | "
+                f"{fmt(r.li2018_ms)} | {fmt(r.adams2019_ms)} | {fmt(r.pgas_ms)} | "
+                f"{fmt(r.speedup_vs_manual, '.2f', 'x')} | "
+                f"{fmt(r.speedup_vs_mullapudi, '.2f', 'x')} | "
+                f"{fmt(r.speedup_vs_li2018, '.2f', 'x')} | "
+                f"{fmt(r.speedup_vs_adams2019, '.2f', 'x')} | "
+                f"{fmt(r.pgas_cold_tune_s, '.2f')} | "
+                f"{fmt(r.pgas_warm_tune_ms, '.1f')} | {r.status} |"
+            )
 
     gm_manual = geomean(manual_speedups)
     gm_mullapudi = geomean(mullapudi_speedups)
     gm_li2018 = geomean(li2018_speedups)
     gm_adams = geomean(adams_speedups)
+    gm_anderson = geomean(anderson_speedups)
     min_manual = min(manual_speedups) if manual_speedups else None
     wins_manual = sum(1 for s in manual_speedups if s >= 1.0)
     wins_mullapudi = sum(1 for s in mullapudi_speedups if s >= 1.0)
     wins_li2018 = sum(1 for s in li2018_speedups if s >= 1.0)
     wins_adams = sum(1 for s in adams_speedups if s >= 1.0)
+    wins_anderson = sum(1 for s in anderson_speedups if s >= 1.0)
 
     n_total = len(rows)
     ok_manual = sum(1 for r in rows if r.manual_ms is not None)
     ok_mullapudi = sum(1 for r in rows if r.mullapudi_ms is not None)
     ok_li2018 = sum(1 for r in rows if r.li2018_ms is not None)
     ok_adams = sum(1 for r in rows if r.adams2019_ms is not None)
+    ok_anderson = sum(1 for r in rows if r.anderson2021_ms is not None)
     ok_pgas = sum(1 for r in rows if r.pgas_ms is not None)
 
     out.extend(
@@ -294,14 +374,29 @@ def format_markdown_report(rows: list[AppEvalRow]) -> str:
             "## Summary Metrics",
             "",
             f"- **Evaluated Pipelines**: {n_total}",
-            f"- **Pipeline Completion Reliability**: PGAS {ok_pgas}/{n_total} | Manual {ok_manual}/{n_total} | Mullapudi2016 {ok_mullapudi}/{n_total} | Li2018 {ok_li2018}/{n_total} | Adams2019 {ok_adams}/{n_total}",
-            f"- **GeoMean Speedup vs. Handwritten (`apps/`)**: {fmt(gm_manual, '.3f', 'x')} (Win/Tie: {wins_manual}/{len(manual_speedups)}, Worst-Case Tail: {fmt(min_manual, '.3f', 'x')})",
-            f"- **GeoMean Speedup vs. `Mullapudi2016`**: {fmt(gm_mullapudi, '.3f', 'x')} (Win/Tie: {wins_mullapudi}/{len(mullapudi_speedups)})",
-            f"- **GeoMean Speedup vs. `Li2018`**: {fmt(gm_li2018, '.3f', 'x')} (Win/Tie: {wins_li2018}/{len(li2018_speedups)})",
-            f"- **GeoMean Speedup vs. `Adams2019`**: {fmt(gm_adams, '.3f', 'x')} (Win/Tie: {wins_adams}/{len(adams_speedups)})",
-            "",
         ]
     )
+    if has_anderson:
+        out.extend(
+            [
+                f"- **Pipeline Completion Reliability**: PGAS {ok_pgas}/{n_total} | Manual {ok_manual}/{n_total} | Li2018 {ok_li2018}/{n_total} | Anderson2021 {ok_anderson}/{n_total}",
+                f"- **GeoMean Speedup vs. Handwritten (`apps/`)**: {fmt(gm_manual, '.3f', 'x')} (Win/Tie: {wins_manual}/{len(manual_speedups)}, Worst-Case Tail: {fmt(min_manual, '.3f', 'x')})",
+                f"- **GeoMean Speedup vs. `Li2018`**: {fmt(gm_li2018, '.3f', 'x')} (Win/Tie: {wins_li2018}/{len(li2018_speedups)})",
+                f"- **GeoMean Speedup vs. `Anderson2021`**: {fmt(gm_anderson, '.3f', 'x')} (Win/Tie: {wins_anderson}/{len(anderson_speedups)})",
+                "",
+            ]
+        )
+    else:
+        out.extend(
+            [
+                f"- **Pipeline Completion Reliability**: PGAS {ok_pgas}/{n_total} | Manual {ok_manual}/{n_total} | Mullapudi2016 {ok_mullapudi}/{n_total} | Li2018 {ok_li2018}/{n_total} | Adams2019 {ok_adams}/{n_total}",
+                f"- **GeoMean Speedup vs. Handwritten (`apps/`)**: {fmt(gm_manual, '.3f', 'x')} (Win/Tie: {wins_manual}/{len(manual_speedups)}, Worst-Case Tail: {fmt(min_manual, '.3f', 'x')})",
+                f"- **GeoMean Speedup vs. `Mullapudi2016`**: {fmt(gm_mullapudi, '.3f', 'x')} (Win/Tie: {wins_mullapudi}/{len(mullapudi_speedups)})",
+                f"- **GeoMean Speedup vs. `Li2018`**: {fmt(gm_li2018, '.3f', 'x')} (Win/Tie: {wins_li2018}/{len(li2018_speedups)})",
+                f"- **GeoMean Speedup vs. `Adams2019`**: {fmt(gm_adams, '.3f', 'x')} (Win/Tie: {wins_adams}/{len(adams_speedups)})",
+                "",
+            ]
+        )
     return "\n".join(out)
 
 
@@ -331,6 +426,12 @@ def main() -> int:
         default="manual,mullapudi2016,li2018,adams2019,pgas",
         help="Comma-separated schedulers to compare.",
     )
+    parser.add_argument(
+        "--target",
+        type=str,
+        default="host",
+        help="Halide target string (e.g., 'host' or 'host-cuda-cuda_capability_80').",
+    )
     parser.add_argument("--budget-sec", type=float, default=25.0)
     parser.add_argument("--num-candidates", type=int, default=12)
     parser.add_argument("--config", type=pathlib.Path, default=None)
@@ -339,12 +440,20 @@ def main() -> int:
     parser.add_argument("--output-md", type=pathlib.Path, default=None)
     args = parser.parse_args()
 
-    selected_names = (
-        {a.name for a in APPS_CORPUS}
-        if args.apps == "all"
-        else {s.strip() for s in args.apps.split(",") if s.strip()}
+    is_gpu_target = any(
+        tok in args.target
+        for tok in ("cuda", "opencl", "metal", "vulkan", "d3d12compute", "webgpu")
     )
-    apps = [a for a in APPS_CORPUS if a.name in selected_names]
+    if args.apps == "all":
+        apps = [
+            a
+            for a in APPS_CORPUS
+            if (not a.gpu_only or is_gpu_target)
+            and not (is_gpu_target and a.cpu_only_manual)
+        ]
+    else:
+        selected_names = {s.strip() for s in args.apps.split(",") if s.strip()}
+        apps = [a for a in APPS_CORPUS if a.name in selected_names]
     if not apps:
         print("No matching apps selected.", file=sys.stderr)
         return 1
@@ -398,6 +507,7 @@ def main() -> int:
             if sys.platform == "win32"
             else "-DCMAKE_BUILD_TYPE=Release",
             "-DCMAKE_BUILD_TYPE=Release",
+            f"-DHalide_TARGET={args.target}",
             f"-DCMAKE_PREFIX_PATH={install_prefix.as_posix()}",
         ],
         check=True,
@@ -414,23 +524,37 @@ def main() -> int:
 
         for sched in schedulers:
             target_name = f"{app.name}_{sched}_rungen"
+            log_file = bld_dir / f"{target_name}_build.log"
             t0 = time.perf_counter()
-            try:
-                build_proc = subprocess.run(
+            timed_out_build = False
+            build_rc = 0
+            with log_file.open("w", encoding="utf-8", errors="replace") as lf:
+                proc = subprocess.Popen(
                     ["cmake", "--build", str(bld_dir), "--target", target_name],
                     env=env,
-                    capture_output=True,
-                    text=True,
-                    timeout=max(120.0, args.budget_sec * 3.0),
+                    stdout=lf,
+                    stderr=subprocess.STDOUT,
                 )
-            except subprocess.TimeoutExpired:
+                try:
+                    build_rc = proc.wait(timeout=max(120.0, args.budget_sec * 3.0))
+                except subprocess.TimeoutExpired:
+                    timed_out_build = True
+                    proc.kill()
+                    with contextlib.suppress(subprocess.TimeoutExpired):
+                        proc.wait(timeout=5.0)
+            if timed_out_build:
                 print(f"  [{sched}] BUILD TIMED OUT", file=sys.stderr, flush=True)
                 failed_scheds.append(f"timeout:{sched}")
                 continue
             elapsed_build = time.perf_counter() - t0
-            if build_proc.returncode != 0:
+            if build_rc != 0:
+                log_text = (
+                    log_file.read_text(encoding="utf-8", errors="replace")
+                    if log_file.exists()
+                    else ""
+                )
                 print(
-                    f"  [{sched}] BUILD FAILED:\n{build_proc.stdout}\n{build_proc.stderr}",
+                    f"  [{sched}] BUILD FAILED:\n{log_text}",
                     file=sys.stderr,
                     flush=True,
                 )
@@ -543,6 +667,8 @@ def main() -> int:
                 row.li2018_ms = ms
             elif sched == "adams2019":
                 row.adams2019_ms = ms
+            elif sched == "anderson2021":
+                row.anderson2021_ms = ms
             elif sched == "pgas":
                 row.pgas_ms = ms
 
@@ -555,9 +681,11 @@ def main() -> int:
             row.speedup_vs_li2018 = row.li2018_ms / row.pgas_ms
         if row.adams2019_ms and row.pgas_ms and row.pgas_ms > 0:
             row.speedup_vs_adams2019 = row.adams2019_ms / row.pgas_ms
+        if row.anderson2021_ms and row.pgas_ms and row.pgas_ms > 0:
+            row.speedup_vs_anderson2021 = row.anderson2021_ms / row.pgas_ms
         rows.append(row)
 
-    md_report = format_markdown_report(rows)
+    md_report = format_markdown_report(rows, schedulers)
     print("\n" + md_report)
 
     if args.output_md:

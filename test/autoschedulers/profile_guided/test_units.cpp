@@ -2,14 +2,15 @@
 #include "DAGAnalyzer.h"
 #include "HardwareProfile.h"
 #include "JsonParser.h"
-#include "NNLSSurrogate.h"
 #include "PGASOptions.h"
 #include "PGASTuningConfig.h"
 #include "RuleGenerator.h"
+#include "RuleHelpers.h"
 #include "ScheduleCache.h"
 #include "ScheduleEmitter.h"
 #include "ScheduleTree.h"
 #include "Sha256Hasher.h"
+#include "SurrogateModel.h"
 #include "TraceAnalyzer.h"
 
 #include <cmath>
@@ -101,21 +102,22 @@ bool test_sha256_and_json() {
     PGASTuningConfig def_cfg;
     PGASTuningConfig rt_cfg = PGASTuningConfig::parse_json(def_cfg.to_json());
     PGAS_CHECK(rt_cfg.to_json() == def_cfg.to_json());
-    PGAS_CHECK(rt_cfg.grammar.cpu_strip_heights.size() == 5);
+    PGAS_CHECK(rt_cfg.grammar.max_inlined_ast_ops == 64);
 
     const std::string override_json = R"({
         "dag": { "multiscale_min_pyramid_depth": 4 },
-        "grammar": { "sliding_stencil_hop_cap": 10, "cpu_strip_heights": [16, 32, 64] },
+        "grammar": { "max_inlined_ast_ops": 80, "max_splits_per_axis": 8 },
         "pruner": { "l1d_utilization_cap": 0.80 },
-        "search": { "nnls_ridge_lambda": 2.5 }
+        "search": { "nnls_ridge_lambda": 2.5, "cegar_low_utilization_ratio": 0.60 }
     })";
     PGASTuningConfig custom_cfg = PGASTuningConfig::parse_json(override_json);
     PGAS_CHECK(custom_cfg.dag.multiscale_min_pyramid_depth == 4);
     PGAS_CHECK(custom_cfg.dag.default_spatial_extent == 1024);
-    PGAS_CHECK(custom_cfg.grammar.sliding_stencil_hop_cap == 10);
-    PGAS_CHECK(custom_cfg.grammar.cpu_strip_heights.size() == 3);
+    PGAS_CHECK(custom_cfg.grammar.max_inlined_ast_ops == 80);
+    PGAS_CHECK(custom_cfg.grammar.max_splits_per_axis == 8);
     PGAS_CHECK(std::abs(custom_cfg.pruner.l1d_utilization_cap - 0.80) < 1e-9);
     PGAS_CHECK(std::abs(custom_cfg.search.nnls_ridge_lambda - 2.5) < 1e-9);
+    PGAS_CHECK(std::abs(custom_cfg.search.cegar_low_utilization_ratio - 0.60) < 1e-9);
 
     std::filesystem::path tmp_cfg_path = std::filesystem::temp_directory_path() / "halide_pgas_test_cfg.json";
     {
@@ -127,15 +129,24 @@ bool test_sha256_and_json() {
     }
     AutoschedulerParams params("ProfileGuided", {{"config", tmp_cfg_path.string()}});
     PGASOptions parsed_opts = PGASOptions::parse(params);
-    PGAS_CHECK(parsed_opts.tuning.grammar.sliding_stencil_hop_cap == 10);
+    PGAS_CHECK(parsed_opts.tuning.grammar.max_inlined_ast_ops == 80);
     std::filesystem::remove(tmp_cfg_path);
+
+    // Verify Algebraic Split Synthesis & Rational q-Alignment.
+    auto inner_vf = synthesize_inner_vector_factors(1024, 4, 8, 64, 4);
+    PGAS_CHECK(!inner_vf.empty() && inner_vf.front() == 8);
+    auto outer_tf = synthesize_outer_tile_factors(768, /*align_quantum=*/16, 4096, 3, hp, def_cfg.grammar);
+    PGAS_CHECK(!outer_tf.empty());
+    for (int f : outer_tf) {
+        PGAS_CHECK(f >= 16 && (f % 16) == 0);
+    }
 
     return true;
 }
 
-bool test_nnls_surrogate() {
+bool test_surrogate_model() {
     HardwareProfile hw = HardwareProfile::probe_for_target(Target("x86-64-linux-avx2"));
-    NNLSSurrogate surrogate(hw);
+    SurrogateModel surrogate(hw);
 
     // Cold-start prior weights must all be strictly positive.
     for (double w : surrogate.weights()) {
@@ -144,7 +155,7 @@ bool test_nnls_surrogate() {
 
     // Feed synthetic non-negative linear observations at realistic nanosecond scale.
     const auto prior = surrogate.prior_weights();
-    const NNLSSurrogate::FeatureVec true_beta = {
+    const SurrogateModel::FeatureVec true_beta = {
         prior[0] * 1.2,
         prior[1] * 0.8,
         prior[2] * 1.1,
@@ -153,7 +164,7 @@ bool test_nnls_surrogate() {
         prior[5] * 1.3,
     };
     for (int i = 0; i < 30; ++i) {
-        NNLSSurrogate::FeatureVec x = {
+        SurrogateModel::FeatureVec x = {
             0.05 * ((i % 5) + 1),
             0.02 * (((i + 1) % 7) + 1),
             0.01 * (((i + 2) % 11) + 1),
@@ -162,7 +173,7 @@ bool test_nnls_surrogate() {
             0.05 * (i % 3),
         };
         double y = 0.0;
-        for (int k = 0; k < NNLSSurrogate::kNumFeatures; ++k) {
+        for (int k = 0; k < SurrogateModel::kNumFeatures; ++k) {
             y += true_beta[k] * x[k];
         }
         surrogate.add_observation(x, y);
@@ -175,6 +186,98 @@ bool test_nnls_surrogate() {
     double pred_low_dram = surrogate.predict_ns({0.1, 0.05, 0.01, 0.001, 0.05, 0.0});
     double pred_high_dram = surrogate.predict_ns({0.1, 0.05, 0.01, 0.050, 0.05, 0.0});
     PGAS_CHECK(pred_high_dram > pred_low_dram);
+
+    // Test RooflineMax, PairwiseRank, and Hybrid (4D Matern-5/2 GP Expected Improvement).
+    SurrogateModel hybrid_surr(hw);
+    for (int i = 0; i < 10; ++i) {
+        FuncScheduleSpec sp;
+        sp.tile_x = 8 << (i % 3);
+        sp.tile_y = 8 << ((i / 2) % 4);
+        sp.unroll_factor = (i % 2) + 1;
+        sp.placement = PlacementKind::StoreAtComputeAt;
+        auto coords = SurrogateModel::extract_numeric_coords(sp);
+        SurrogateModel::FeatureVec x = {
+            0.04, 0.02, 0.01 * (1 + (i % 3)), 0.005 * (1 + (i % 4)), 0.05, 0.0};
+        // Sweet spot around tile_y == 32 (log2 == 5).
+        double sweet_bonus = (sp.tile_y == 32) ? 0.65 : 1.0;
+        double y_ns = sweet_bonus *
+                      (std::max(prior[0] * x[0], prior[3] * x[3] * 1.4) + prior[4] * x[4]);
+        hybrid_surr.add_observation(x, y_ns, "hot_stage", &coords);
+    }
+    PGAS_CHECK(hybrid_surr.num_func_observations("hot_stage") == 10);
+
+    hybrid_surr.fit(1.0, SurrogateMode::RooflineMax);
+    // In RooflineMax mode, increasing sub-dominant L1 traffic below the DRAM ceiling has zero additive inflation.
+    double rmax_a = hybrid_surr.predict_ns({0.001, 0.001, 0.001, 0.050, 0.02, 0.0});
+    double rmax_b = hybrid_surr.predict_ns({0.001, 0.010, 0.001, 0.050, 0.02, 0.0});
+    PGAS_CHECK(std::abs(rmax_a - rmax_b) < 1e-6);
+
+    hybrid_surr.fit(1.0, SurrogateMode::Hybrid);
+    FuncScheduleSpec cand_sweet;
+    cand_sweet.tile_x = 16;
+    cand_sweet.tile_y = 32;
+    cand_sweet.unroll_factor = 1;
+    cand_sweet.placement = PlacementKind::StoreAtComputeAt;
+    double gp_score = hybrid_surr.predict_func_candidate_score_ns(
+        "hot_stage", cand_sweet, {0.04, 0.02, 0.015, 0.008, 0.05, 0.0});
+    PGAS_CHECK(std::isfinite(gp_score) && gp_score >= 0.0);
+
+    return true;
+}
+
+bool test_partial_schedule_lifting() {
+    Target target = get_jit_target_from_environment();
+    HardwareProfile hw = HardwareProfile::probe_for_target(target);
+
+    Buffer<float> in(128, 128);
+    in.fill(1.0f);
+    Var x("x"), y("y"), user_yo("user_yo"), user_yi("user_yi"), user_xi("user_xi");
+
+    Func clamped = BoundaryConditions::repeat_edge(in);
+    Func blur_x("blur_x"), out("out");
+    blur_x(x, y) = 0.5f * clamped(x, y) + 0.25f * (clamped(x - 1, y) + clamped(x + 1, y));
+    out(x, y) = 0.5f * blur_x(x, y) + 0.25f * (blur_x(x, y - 1) + blur_x(x, y + 1));
+    out.set_estimates({{0, 128}, {0, 128}});
+
+    // User pins only `out`'s schedule with custom loop names, leaving `blur_x` unscheduled!
+    out.compute_root()
+        .split(y, user_yo, user_yi, 16, TailStrategy::GuardWithIf)
+        .split(x, x, user_xi, 8, TailStrategy::ShiftInwards)
+        .reorder(user_xi, x, user_yi, user_yo)
+        .vectorize(user_xi)
+        .parallel(user_yo);
+
+    Pipeline p(out);
+    DAGInfo dag = analyze_dag(p, target, hw);
+    int touched = 0;
+    int nontrivial = 0;
+    ScheduleTree lifted = ScheduleTree::lift_from_pipeline(p, dag, &touched, &nontrivial);
+    PGAS_CHECK(touched == 1 && nontrivial >= 2);
+
+    const FuncScheduleSpec *out_spec = lifted.find_func("out");
+    const FuncScheduleSpec *bx_spec = lifted.find_func("blur_x");
+    PGAS_CHECK(out_spec != nullptr && out_spec->has_lock(ScheduleLock::Placement | ScheduleLock::Stages));
+    PGAS_CHECK(bx_spec != nullptr && bx_spec->lock_mask == ScheduleLock::None);
+
+    // Enumerate partial-locked candidates and verify `blur_x` discovers `out`'s `user_yo`/`user_yi` loops!
+    auto cands = enumerate_subgraph_candidates(
+        dag, TraceReport{}, 0, target, hw, 12, 1337, PGASTuningConfig{}, &lifted);
+    PGAS_CHECK(cands.size() >= 2);
+    bool attached_to_user_var = false;
+    for (const ScheduleTree &c : cands) {
+        const FuncScheduleSpec *bs = c.find_func("blur_x");
+        if (bs && (bs->compute_at_var == "user_yo" || bs->compute_at_var == "user_yi" ||
+                   bs->store_at_var == "user_yo")) {
+            attached_to_user_var = true;
+        }
+        // Verify idempotent reset + apply_to_pipeline compiles and runs cleanly.
+        reset_pipeline_schedules_in_place(p);
+        c.apply_to_pipeline(p, target);
+    }
+    PGAS_CHECK(attached_to_user_var);
+    Buffer<float> res(128, 128);
+    p.realize(res, target);
+    PGAS_CHECK(std::abs(res(64, 64) - 1.0f) < 1e-5f);
     return true;
 }
 
@@ -229,6 +332,14 @@ bool test_dag_tracer_grammar_pruner_and_cache() {
     PGAS_CHECK(dag.nodes.size() >= 8);
     PGAS_CHECK(dag.max_pyramid_depth >= 4);
     PGAS_CHECK(!dag.subgraphs.empty());
+
+    // Verify rational Jacobian denominator q == 16 and exact box_required on `up` -> `pyr4`.
+    const FuncNode *up_node = dag.find_node("up");
+    const FuncNode *pyr4_node = dag.find_node("pyr4");
+    PGAS_CHECK(up_node != nullptr && pyr4_node != nullptr);
+    PGAS_CHECK(up_node->align_quantum_x == 16 && up_node->align_quantum_y == 16);
+    auto exact_pyr4_box = compute_exact_producer_box_extents(dag, *pyr4_node, *up_node, {64, 32, 1});
+    PGAS_CHECK(exact_pyr4_box.size() == 3 && exact_pyr4_box[0] == 4 && exact_pyr4_box[1] == 2);
 
     // Verify Parameter state is untouched across proxy trace.
     PGAS_CHECK(!img.get().defined());
@@ -293,13 +404,21 @@ bool test_dag_tracer_grammar_pruner_and_cache() {
 }  // namespace
 
 int main() {
-    if (!test_sha256_and_json()) {
-        return 1;
-    }
-    if (!test_nnls_surrogate()) {
-        return 1;
-    }
-    if (!test_dag_tracer_grammar_pruner_and_cache()) {
+    try {
+        if (!test_sha256_and_json()) {
+            return 1;
+        }
+        if (!test_surrogate_model()) {
+            return 1;
+        }
+        if (!test_partial_schedule_lifting()) {
+            return 1;
+        }
+        if (!test_dag_tracer_grammar_pruner_and_cache()) {
+            return 1;
+        }
+    } catch (const std::exception &e) {
+        std::cerr << "Unhandled exception: " << e.what() << "\n";
         return 1;
     }
     std::cout << "Success!\n";

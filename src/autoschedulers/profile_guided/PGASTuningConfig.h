@@ -22,82 +22,74 @@ struct DAGTuningConfig {
 };
 
 struct GrammarTuningConfig {
-    int input_wrapper_inline_max_ops = 16;
-    int cpu_host_ast_op_cap = 48;
-    int gpu_host_ast_op_cap = 72;
-    int high_dim_host_ast_op_cap = 24;
-    int baseline_inline_max_ops = 10;
-    int conservative_inline_max_ops = 8;
-    int balanced_inline_max_ops = 24;
-    int aggressive_inline_max_ops = 28;
+    // Compiler AST tractability bound (prevents exponential LLVM compile time on chained inlining)
+    int max_inlined_ast_ops = 64;
+    int max_vector_multiple = 8;
+    int max_splits_per_axis = 6;
+    double parallel_deficit_core_mult = 2.0;
 
-    int aggressive_stencil_hop_cap = 4;
-    int aggressive_total_hop_cap = 6;
-    int balanced_stencil_hop_cap = 7;
-    int balanced_light_total_hop_cap = 12;
-    int balanced_heavy_total_hop_cap = 6;
-    int sliding_stencil_hop_cap = 8;
-    int sliding_light_total_hop_cap = 15;
-    int sliding_heavy_total_hop_cap = 7;
-    int high_dim_stencil_hop_cap = 2;
-    int high_dim_total_hop_cap = 3;
-
+    // Physical dispatch/stack/workgroup boundaries
     int stack_alloc_max_bytes = 12288;
-    int min_parallel_points = 4096;
     int min_parallel_work_ops = 16384;
-    int wide_vec_max_alu_ops = 28;
-    int vertical_unroll_min_alu_ops = 16;
-
-    double gpu_shared_utilization_cap = 0.70;
+    double gpu_shared_utilization_cap = 0.75;
     int portable_gpu_max_workgroup = 256;
-
-    std::vector<int> cpu_strip_heights = {8, 16, 32, 64, 128};
-    std::vector<int> checkpoint_spans = {8, 11, 16};
 };
 
 struct PrunerTuningConfig {
+    // Hard physical hardware capacity & live-SSA register feasibility bounds
     double l1d_utilization_cap = 0.75;
     double l2_utilization_cap = 0.85;
     double l2_smt_contention_factor = 1.25;
     double tlb_utilization_cap = 0.80;
     double register_unroll_utilization_cap = 0.75;
     double register_total_utilization_cap = 0.85;
-    int max_rvar_unroll = 27;
+    int max_rvar_unroll = 32;
 
-    double roofline_memory_bound_ridge_ratio = 0.25;
-    double roofline_fusion_tolerance = 1.05;
-    double fused_archetype_preference_ratio = 1.85;
-
+    // Physical barrier / dispatch overhead constants for Roofline lower-bound accounting
     double cpu_parallel_barrier_ns = 25000.0;
     double cpu_per_task_dispatch_ns = 150.0;
     double gpu_kernel_launch_ns = 5000.0;
     uint64_t tiny_serial_table_max_points = 4096;
 };
 
+enum class SurrogateMode {
+    LinearNNLS = 0,    // Additive Roofline-regularized NNLS with w_i = 1/y_i^2 & D = diag(beta_0^{-1})
+    RooflineMax = 1,   // Piecewise-linear max(ALU, L1, L2, DRAM) + sync + gather bottleneck surrogate
+    PairwiseRank = 2,  // Within-Func pairwise squared-hinge ranking refinement
+    Hybrid = 3,        // RooflineMax + PairwiseRank + per-stage 4D Matern-5/2 GP (Expected Improvement)
+};
+
 struct SearchTuningConfig {
     int profiler_sleep_us = 200;
     double llc_scrub_multiplier = 1.5;
 
-    double phase3_reserve_fraction = 0.30;
-    double phase3_min_reserve_sec = 2.0;
+    double phase3_reserve_fraction = 0.35;
+    double phase3_min_reserve_sec = 6.0;
 
     int skew_max_subgraphs = 6;
     double skew_share_threshold = 0.05;
     double skew_ratio_threshold = 10.0;
     int skew_top_candidates = 4;
 
-    double recompute_hoist_ratio = 1.5;
-    double inward_fusion_max_growth = 1.25;
-    double under_parallel_task_mult = 2.0;
-    double under_parallel_thread_ratio = 0.75;
+    // Counterexample-Guided Schedule Repair (CEGAR) anomaly thresholds
+    double cegar_low_utilization_ratio = 0.50;
+    double cegar_recompute_ratio = 1.50;
+    double cegar_inward_max_growth = 1.25;
+    double cegar_high_alu_per_byte = 8.0;
+    double cegar_low_alu_per_byte = 1.0;
 
+    // Online Surrogate Cost Model configuration
+    SurrogateMode surrogate_mode = SurrogateMode::Hybrid;
     double nnls_ridge_lambda = 1.0;
     int nnls_top_bottlenecks = 3;
     int nnls_max_neighbors = 8;
 
-    double worker_per_cand_timeout_fraction = 0.70;
-    double worker_per_cand_min_sec = 12.0;
-    double worker_per_cand_max_sec = 20.0;
+    // Recursive refinement cold-stage freeze share (< 5% of total runtime)
+    double refine_freeze_share = 0.05;
+
+    double worker_per_cand_timeout_fraction = 0.55;
+    double worker_per_cand_min_sec = 7.5;
+    double worker_per_cand_max_sec = 12.0;
     double skip_equiv_min_remaining_sec = 2.5;
 };
 

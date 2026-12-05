@@ -1,6 +1,7 @@
 #include "RuleTiling.h"
 
 #include <algorithm>
+#include <numeric>
 #include <set>
 #include <string>
 #include <utility>
@@ -21,7 +22,8 @@ void apply_rule2_canonical_tiling(FuncScheduleSpec &spec,
                                   const HardwareProfile &hw,
                                   const CPUCandidateConfig &cpu_cfg,
                                   const GPUCandidateConfig &gpu_cfg,
-                                  const GrammarTuningConfig &gtune) {
+                                  const GrammarTuningConfig &gtune,
+                                  const std::vector<int64_t> *compute_box_extents) {
     spec.stages.clear();
     if (is_extern_func(node) || spec.placement == PlacementKind::ComputeInline) {
         return;
@@ -71,33 +73,41 @@ void apply_rule2_canonical_tiling(FuncScheduleSpec &spec,
             // Prevent PartitionLoops from splitting clamped stencil GPU kernels into 3 launches.
             spec.never_partition_all = true;
 
-            // Identify optional tiny channel dim (c in 2..4), either packed (dim 0) or planar (dim 2),
-            // and unroll it innermost inside GPUThread loops to avoid hidden threadgroup barriers.
+            const StageAnalysis *sa0 = find_stage_analysis(node, 0);
+            const int reg_unroll_cap = max_live_ssa_unroll(node, 0, hw, /*is_gpu=*/true);
+
+            // Discover stride-1 spatial axis d* and optional constant-extent inner loop fitting in registers.
             int spatial0 = 0;
-            int tiny_c_idx = -1;
+            int inner_unroll_idx = -1;
             std::string unrolled_tiny_inner;
             std::string unrolled_tiny_outer;
-            if (dims.pure_dims.size() >= 3 && dims.pure_dims[0].extent_est >= 2 &&
-                dims.pure_dims[0].extent_est <= 4 && dims.pure_dims[1].extent_est >= 16) {
-                tiny_c_idx = 0;
-                spatial0 = 1;
-            } else if (dims.pure_dims.size() == 3 && dims.pure_dims[2].extent_est >= 2 &&
-                       dims.pure_dims[2].extent_est <= 4 && dims.pure_dims[0].extent_est >= 16 &&
-                       dims.pure_dims[1].extent_est >= 16 &&
-                       (node.prefers_interleaved_channels || gpu_cfg.coarsen_x > 1)) {
-                tiny_c_idx = 2;
-                spatial0 = 0;
+
+            if (dims.pure_dims.size() >= 3) {
+                if (dims.pure_dims[0].extent_est >= 2 &&
+                    dims.pure_dims[0].extent_est <= reg_unroll_cap &&
+                    dims.pure_dims[1].extent_est > dims.pure_dims[0].extent_est * 2) {
+                    inner_unroll_idx = 0;
+                    spatial0 = 1;
+                } else if (dims.pure_dims.back().is_constant &&
+                           dims.pure_dims.back().extent_est >= 2 &&
+                           dims.pure_dims.back().extent_est <= reg_unroll_cap &&
+                           (node.has_interleaved_output_stride || gpu_cfg.coarsen_x > 1)) {
+                    inner_unroll_idx = static_cast<int>(dims.pure_dims.size()) - 1;
+                    spatial0 = 0;
+                }
             }
-            if (tiny_c_idx >= 0) {
-                int c_ext = static_cast<int>(dims.pure_dims[tiny_c_idx].extent_est);
+            (void)sa0;
+
+            if (inner_unroll_idx >= 0) {
+                int c_ext = static_cast<int>(dims.pure_dims[inner_unroll_idx].extent_est);
                 unrolled_tiny_outer = make_unique_var("pg_co", used_vars);
                 unrolled_tiny_inner = make_unique_var("pg_ci", used_vars);
-                st.splits.push_back({dims.pure_dims[tiny_c_idx].var, unrolled_tiny_outer, unrolled_tiny_inner,
+                st.splits.push_back({dims.pure_dims[inner_unroll_idx].var, unrolled_tiny_outer, unrolled_tiny_inner,
                                      c_ext, TailStrategy::GuardWithIf, false});
                 st.bindings.push_back({unrolled_tiny_inner, LoopAnnotation::Unroll, false});
             }
 
-            int remaining_pure = static_cast<int>(dims.pure_dims.size()) - (tiny_c_idx >= 0 ? 1 : 0);
+            int remaining_pure = static_cast<int>(dims.pure_dims.size()) - (inner_unroll_idx >= 0 ? 1 : 0);
             if (remaining_pure == 1) {
                 const DimBound &dx = dims.pure_dims[spatial0];
                 int threads_1d = clamp_int(gpu_cfg.bx * gpu_cfg.by, warp, (std::min)(max_threads, 256));
@@ -108,8 +118,9 @@ void apply_rule2_canonical_tiling(FuncScheduleSpec &spec,
                 if (threads_1d < 2) {
                     threads_1d = 2;
                 }
+                int cx_cap = (std::max)(1, reg_unroll_cap);
                 int cx = (gpu_cfg.coarsen_x > 1 && dx.extent_est >= threads_1d * gpu_cfg.coarsen_x * 2) ?
-                             gpu_cfg.coarsen_x :
+                             (std::min)(gpu_cfg.coarsen_x, cx_cap) :
                              1;
 
                 std::string bx_var = make_unique_var("pg_bx", used_vars);
@@ -160,10 +171,10 @@ void apply_rule2_canonical_tiling(FuncScheduleSpec &spec,
                 }
 
                 int cx = (gpu_cfg.coarsen_x > 1 && dx.extent_est >= bx * gpu_cfg.coarsen_x * 2) ?
-                             gpu_cfg.coarsen_x :
+                             (std::min)(gpu_cfg.coarsen_x, reg_unroll_cap) :
                              1;
                 int cy = (gpu_cfg.coarsen_y > 1 && dy.extent_est >= by * gpu_cfg.coarsen_y * 2) ?
-                             gpu_cfg.coarsen_y :
+                             (std::min)(gpu_cfg.coarsen_y, (std::max)(1, reg_unroll_cap / cx)) :
                              1;
 
                 std::string bx_var = make_unique_var("pg_bx", used_vars);
@@ -208,7 +219,7 @@ void apply_rule2_canonical_tiling(FuncScheduleSpec &spec,
                     extra_outer.push_back(unrolled_tiny_outer);
                 }
                 for (size_t i = static_cast<size_t>(spatial0 + 2); i < dims.pure_dims.size(); ++i) {
-                    if (static_cast<int>(i) == tiny_c_idx) {
+                    if (static_cast<int>(i) == inner_unroll_idx) {
                         continue;
                     }
                     extra_outer.push_back(dims.pure_dims[i].var);
@@ -309,38 +320,68 @@ void apply_rule2_canonical_tiling(FuncScheduleSpec &spec,
         return;
     }
 
-    // CPU Canonical Tiling.
+    // CPU Algebraic Tiling: Symbolic Stride-1 Discovery, Rational q-Alignment, & Live-SSA Register Bounds.
     const int natural_v = natural_vector_lanes(node, target, hw);
+    const StageAnalysis *sa0 = find_stage_analysis(node, 0);
+    const FuncTraceSummary *ts = find_trace_summary(trace, node.name);
+    const int reg_unroll_cap = max_live_ssa_unroll(node, 0, hw, /*is_gpu=*/false);
+    const int elem_bytes = (std::max)(1, widest_output_type(node).bytes());
+    const int cache_line_elems = (std::max)(natural_v, (hw.cache_hierarchy.cache_line_bytes > 0 ? hw.cache_hierarchy.cache_line_bytes : 64) / elem_bytes);
 
-    // Detect tiny channel dimension (extent 2..4) if present.
-    int chan_idx = -1;
+    // 1. Symbolic Stride-1 Axis Discovery (refined by empirical TraceLoads strides when present):
+    //    Promote d* minimizing memory stride that has sufficient extent for SIMD vectorization,
+    //    while identifying any sub-vector contiguous/bounded dimension (`sec_idx`) for inner permutation.
+    int vec_idx = (sa0 && sa0->preferred_stride1_dim >= 0 &&
+                   sa0->preferred_stride1_dim < static_cast<int>(dims.pure_dims.size())) ?
+                      sa0->preferred_stride1_dim :
+                      0;
+    if (dims.pure_dims[vec_idx].extent_est < natural_v) {
+        for (int i = 0; i < static_cast<int>(dims.pure_dims.size()); ++i) {
+            if (dims.pure_dims[i].extent_est >= natural_v) {
+                vec_idx = i;
+                break;
+            }
+        }
+    }
+    if (ts && ts->inner_load_stride_abs > 1 && vec_idx == 0 && dims.pure_dims.size() >= 2 &&
+        !(sa0 && sa0->has_transposed_access) &&
+        dims.pure_dims[1].extent_est >= natural_v &&
+        dims.pure_dims[0].extent_est < natural_v) {
+        vec_idx = 1;
+    }
+
+    int sec_idx = -1;
     if (dims.pure_dims.size() >= 3) {
         for (int i = 0; i < static_cast<int>(dims.pure_dims.size()); ++i) {
-            if (dims.pure_dims[i].extent_est >= 2 && dims.pure_dims[i].extent_est <= 4) {
-                chan_idx = i;
+            if (i != vec_idx && dims.pure_dims[i].extent_est >= 2 &&
+                dims.pure_dims[i].extent_est <= (std::max)(4, reg_unroll_cap * 2) &&
+                dims.pure_dims[i].extent_est * 4 <= dims.pure_dims[vec_idx].extent_est) {
+                sec_idx = i;
                 break;
             }
         }
     }
 
-    int vec_idx = 0;
-    if (chan_idx == 0 && dims.pure_dims.size() >= 2 && dims.pure_dims[1].extent_est > dims.pure_dims[0].extent_est) {
-        vec_idx = 1;
-    }
     const DimBound &vec_dim = dims.pure_dims[vec_idx];
     const int64_t vec_safe_ext = min_safe_extent_for_dim(node, trace, vec_dim);
-    const int desired_v = (cpu_cfg.vec_width_mult >= 2 &&
-                           total_node_alu_ops(node) <= gtune.wide_vec_max_alu_ops &&
-                           vec_dim.extent_est >= static_cast<int64_t>(natural_v) * 4) ?
-                              (natural_v * 2) :
-                              natural_v;
-    const int v_lanes = effective_vector_lanes(desired_v, vec_dim.extent_est);
+    const int64_t comp_vec_ext = (compute_box_extents != nullptr &&
+                                  static_cast<size_t>(vec_idx) < compute_box_extents->size()) ?
+                                     (*compute_box_extents)[vec_idx] :
+                                     (spec.placement == PlacementKind::ComputeRoot ? vec_dim.extent_est : int64_t{0});
+    const int mult = clamp_int(cpu_cfg.vec_width_mult, 1, gtune.max_vector_multiple);
+    const int requested_v = ((spec.placement == PlacementKind::ComputeRoot &&
+                              vec_dim.extent_est >= static_cast<int64_t>(natural_v) * mult * 2) ||
+                             (comp_vec_ext >= static_cast<int64_t>(natural_v) * mult * 2 &&
+                              vec_safe_ext >= static_cast<int64_t>(natural_v) * mult * 2)) ?
+                                (natural_v * mult) :
+                                natural_v;
+    const int v_lanes = effective_vector_lanes(requested_v, vec_dim.extent_est);
 
     if (spec.placement == PlacementKind::ComputeRoot) {
-        // Pick spatial y dimension (first non-vec, non-tiny-channel dim if available, else remaining dim).
+        // Select primary orthogonal spatial axis `y_idx`.
         int y_idx = -1;
         for (int i = 0; i < static_cast<int>(dims.pure_dims.size()); ++i) {
-            if (i != vec_idx && i != chan_idx) {
+            if (i != vec_idx && i != sec_idx) {
                 y_idx = i;
                 break;
             }
@@ -354,20 +395,46 @@ void apply_rule2_canonical_tiling(FuncScheduleSpec &spec,
             }
         }
 
-        int ux = (cpu_cfg.unroll_x > 1 && v_lanes >= 2 &&
-                  vec_dim.extent_est >= static_cast<int64_t>(v_lanes) * cpu_cfg.unroll_x * 2) ?
-                     cpu_cfg.unroll_x :
-                     1;
+        const bool want_transpose_l1 = (cpu_cfg.transpose_tile_l1 || (sa0 && sa0->has_transposed_access)) &&
+                                       y_idx >= 0 && v_lanes >= 2;
+        const int ux = (!want_transpose_l1 && cpu_cfg.unroll_x > 1 && v_lanes >= 2 &&
+                        vec_dim.extent_est >= static_cast<int64_t>(v_lanes) * cpu_cfg.unroll_x * 2) ?
+                           (std::min)(cpu_cfg.unroll_x, reg_unroll_cap) :
+                           1;
+
+        const int qx = (vec_idx == 0) ? (std::max)(1, node.align_quantum_x) : 1;
+        const int qy = (y_idx == 1) ? (std::max)(1, node.align_quantum_y) : 1;
 
         std::string xo_var;
         std::string xi_var;
         std::string xoi_var;
-        int tx_l2_used = 0;
+        int tx_outer_used = 0;
 
         if (v_lanes >= 2) {
             xo_var = make_unique_var("pg_xo", used_vars);
             xi_var = make_unique_var("pg_xi", used_vars);
-            if (ux > 1) {
+            if (want_transpose_l1 && vec_dim.extent_est >= cache_line_elems * 2) {
+                // 2D L1 cache-line block for crossed producer/consumer stride-1 axes (transpose).
+                int tx_blk = (std::max)(v_lanes, cache_line_elems);
+                if (qx > 1) {
+                    tx_blk = ((tx_blk + qx - 1) / qx) * qx;
+                }
+                if (tx_blk > v_lanes && vec_dim.extent_est >= tx_blk * 2) {
+                    std::string xtile = make_unique_var("pg_xtile", used_vars);
+                    std::string xti = make_unique_var("pg_xti", used_vars);
+                    TailStrategy t_out = select_tail_strategy(0, false, vec_safe_ext, tx_blk, target, false, !node.is_output);
+                    st.splits.push_back({vec_dim.var, xo_var, xtile, tx_blk, t_out, false});
+                    TailStrategy t_in = select_tail_strategy(0, false, (std::min)(vec_safe_ext, int64_t{tx_blk}),
+                                                             v_lanes, target, false, !node.is_output);
+                    st.splits.push_back({xtile, xti, xi_var, v_lanes, t_in, false});
+                    st.bindings.push_back({xi_var, LoopAnnotation::Vectorize, false});
+                    xoi_var = xti;
+                } else {
+                    TailStrategy tx = select_tail_strategy(0, false, vec_safe_ext, v_lanes, target, false, !node.is_output);
+                    st.splits.push_back({vec_dim.var, xo_var, xi_var, v_lanes, tx, false});
+                    st.bindings.push_back({xi_var, LoopAnnotation::Vectorize, false});
+                }
+            } else if (ux > 1) {
                 std::string xvec = make_unique_var("pg_xvec", used_vars);
                 xoi_var = make_unique_var("pg_xoi", used_vars);
                 TailStrategy t1 = select_tail_strategy(0, false, vec_safe_ext, v_lanes * ux, target, false, !node.is_output);
@@ -375,11 +442,12 @@ void apply_rule2_canonical_tiling(FuncScheduleSpec &spec,
                 st.splits.push_back({xvec, xoi_var, xi_var, v_lanes, TailStrategy::GuardWithIf, false});
                 st.bindings.push_back({xi_var, LoopAnnotation::Vectorize, false});
                 st.bindings.push_back({xoi_var, LoopAnnotation::Unroll, false});
-            } else if (cpu_cfg.tile_2d_l2 && cpu_cfg.tx_mult >= 2 &&
-                       vec_dim.extent_est >= static_cast<int64_t>(v_lanes) * cpu_cfg.tx_mult * 4) {
-                // 2D L2 cache tile (used by deep sliding-window and checkpointed stencil chains).
-                int tx_l2 = v_lanes * cpu_cfg.tx_mult * 8;
-                tx_l2_used = tx_l2;
+            } else if (cpu_cfg.tile_x > v_lanes &&
+                       vec_dim.extent_est >= static_cast<int64_t>(cpu_cfg.tile_x) * 2) {
+                // Explicit outer X-tile from F_outer(x), snapped to multiples of lcm(v_lanes, qx).
+                int align_x = std::lcm(v_lanes, qx);
+                int tx_l2 = ((cpu_cfg.tile_x + align_x - 1) / align_x) * align_x;
+                tx_outer_used = tx_l2;
                 std::string xtile = make_unique_var("pg_xtile", used_vars);
                 std::string xti = make_unique_var("pg_xti", used_vars);
                 TailStrategy t_outer = select_tail_strategy(0, false, vec_safe_ext, tx_l2, target, true, !node.is_output);
@@ -387,7 +455,7 @@ void apply_rule2_canonical_tiling(FuncScheduleSpec &spec,
                 TailStrategy t2 = select_tail_strategy(0, false, (std::min)(vec_safe_ext, int64_t{tx_l2}), v_lanes, target, false, !node.is_output);
                 st.splits.push_back({xtile, xti, xi_var, v_lanes, t2, false});
                 st.bindings.push_back({xi_var, LoopAnnotation::Vectorize, false});
-                xoi_var = xti;  // Serial intra-tile x loop.
+                xoi_var = xti;
             } else {
                 const bool xo_becomes_par = (y_idx < 0 && node.estimated_root_points >= 256);
                 TailStrategy tx = select_tail_strategy(0, false, vec_safe_ext, v_lanes, target, xo_becomes_par, !node.is_output);
@@ -398,44 +466,57 @@ void apply_rule2_canonical_tiling(FuncScheduleSpec &spec,
             xo_var = vec_dim.var;
         }
 
-        // Optional interleaved / unrolled small channel dimension:
-        // - Packed layout (`chan_idx == 0`): always unroll `c` innermost so SIMD stays unit-stride and
-        //   adjacent pixel channels are never split across concurrent threads (no false sharing).
-        // - Planar layout (`chan_idx > 0`): unroll `c` inside only when `cpu_cfg.interleave_channels` is
-        //   selected, so planar-outer-`c` (single-plane prefetch + `(c, yo)` parallel task fusion) is also explored.
+        // Secondary bounded pure-axis permutation (`sec_idx`):
+        // - Always bring `sec_idx` innermost when contiguous in memory (`sec_idx == 0` or `has_interleaved_output_stride`),
+        //   preventing stride-C gathers/scatters and cache-line false sharing across threads.
+        // - Otherwise include BOTH inner-to-tile (`cpu_cfg.inner_permute_non_stride1 == true`) and outer-to-tile
+        //   (`false`) in the spanning set for `Target::Profile` to select empirically.
         std::string co_var;
         std::string ci_var;
         std::string serial_inner_c;
-        const bool do_interleave_c = (chan_idx >= 0 && chan_idx != y_idx &&
-                                      (chan_idx == 0 || cpu_cfg.interleave_channels));
-        if (do_interleave_c) {
-            if (chan_idx == 0 || dims.pure_dims[chan_idx].is_constant) {
-                int c_ext = static_cast<int>(dims.pure_dims[chan_idx].extent_est);
+        const bool force_inner_sec = (sec_idx == 0 || node.has_interleaved_output_stride);
+        const bool do_inner_sec = (sec_idx >= 0 && sec_idx != y_idx &&
+                                   (force_inner_sec || cpu_cfg.inner_permute_non_stride1));
+        if (do_inner_sec) {
+            const int c_ext = static_cast<int>(dims.pure_dims[sec_idx].extent_est);
+            if ((force_inner_sec || dims.pure_dims[sec_idx].is_constant) && c_ext <= reg_unroll_cap) {
                 co_var = make_unique_var("pg_co", used_vars);
                 ci_var = make_unique_var("pg_ci", used_vars);
-                st.splits.push_back({dims.pure_dims[chan_idx].var, co_var, ci_var, c_ext, TailStrategy::GuardWithIf, false});
+                st.splits.push_back({dims.pure_dims[sec_idx].var, co_var, ci_var, c_ext, TailStrategy::GuardWithIf, false});
                 st.bindings.push_back({ci_var, LoopAnnotation::Unroll, false});
             } else {
-                // Non-constant planar channel axis: place `c` inside `yi` (so shared 2D producers
-                // compute once per scanline) without `GuardWithIf` split-unroll branch predicates!
-                serial_inner_c = dims.pure_dims[chan_idx].var;
+                // Non-constant or register-exceeding secondary axis: place as serial loop inside `yi`
+                // without `GuardWithIf` split-unroll branch predicates.
+                serial_inner_c = dims.pure_dims[sec_idx].var;
             }
         }
 
-        // Spatial y strip/tile split.
+        // Orthogonal `y` strip/tile split, snapped to rational Jacobian denominator `qy`.
         std::string yo_var;
         std::string yi_var;
+        std::string yii_var;
         int ty_used = 1;
         bool yi_unrolled = false;
         if (y_idx >= 0) {
             const DimBound &dy = dims.pure_dims[y_idx];
-            if (cpu_cfg.ty >= 2 && dy.extent_est > cpu_cfg.ty) {
-                ty_used = cpu_cfg.ty;
+            int req_ty = (std::max)(1, cpu_cfg.tile_y);
+            if (qy > 1 && req_ty > 1) {
+                req_ty = ((req_ty + qy - 1) / qy) * qy;
+            }
+            if (req_ty >= 2 && dy.extent_est > req_ty) {
+                ty_used = req_ty;
                 yo_var = make_unique_var("pg_yo", used_vars);
                 yi_var = make_unique_var("pg_yi", used_vars);
                 st.splits.push_back({dy.var, yo_var, yi_var, ty_used, TailStrategy::GuardWithIf, false});
-                // Avoid vertical multi-row unrolling on memory-bound stages (creates competing prefetch streams).
-                if (cpu_cfg.unroll_y && ty_used <= 4 && total_node_alu_ops(node) >= gtune.vertical_unroll_min_alu_ops) {
+
+                if (want_transpose_l1 && ty_used > cache_line_elems) {
+                    // Sub-tile `yi` by `cache_line_elems` so transposed reads stay L1-resident inside outer L2 strips.
+                    std::string yoi = make_unique_var("pg_yoi", used_vars);
+                    yii_var = make_unique_var("pg_yii", used_vars);
+                    st.splits.push_back({yi_var, yoi, yii_var, cache_line_elems, TailStrategy::GuardWithIf, false});
+                    yi_var = yoi;
+                } else if (!want_transpose_l1 && cpu_cfg.unroll_y > 1 &&
+                           ty_used <= (std::max)(1, reg_unroll_cap / ux)) {
                     st.bindings.push_back({yi_var, LoopAnnotation::Unroll, false});
                     yi_unrolled = true;
                 }
@@ -444,11 +525,11 @@ void apply_rule2_canonical_tiling(FuncScheduleSpec &spec,
             }
         }
 
-        // Build reorder_vars from innermost to outermost.
-        const bool fuse_xo_yo = cpu_cfg.tile_2d_l2 && !xo_var.empty() && !yo_var.empty();
-        const bool micro_tiled = (cpu_cfg.tx_mult > 1 || ux > 1 || yi_unrolled) && !cpu_cfg.tile_2d_l2;
+        // Assemble `reorder_vars` from innermost to outermost.
+        const bool fuse_xo_yo = (tx_outer_used > 0) && !xo_var.empty() && !yo_var.empty();
+        const bool micro_tiled = (want_transpose_l1 || ux > 1 || yi_unrolled) && (tx_outer_used == 0);
 
-        if (!ci_var.empty() && chan_idx == 0) {
+        if (!ci_var.empty() && (sec_idx == 0 || node.has_interleaved_output_stride)) {
             st.reorder_vars.push_back(ci_var);
             if (!xi_var.empty()) {
                 st.reorder_vars.push_back(xi_var);
@@ -461,6 +542,13 @@ void apply_rule2_canonical_tiling(FuncScheduleSpec &spec,
                 st.reorder_vars.push_back(ci_var);
             }
         }
+
+        if (want_transpose_l1 && !yii_var.empty()) {
+            st.reorder_vars.push_back(yii_var);
+        } else if (want_transpose_l1 && !yi_var.empty()) {
+            st.reorder_vars.push_back(yi_var);
+        }
+
         if (!xoi_var.empty()) {
             st.reorder_vars.push_back(xoi_var);
         }
@@ -470,7 +558,7 @@ void apply_rule2_canonical_tiling(FuncScheduleSpec &spec,
         if (!serial_inner_c.empty()) {
             st.reorder_vars.push_back(serial_inner_c);
         }
-        if (!yi_var.empty()) {
+        if (!yi_var.empty() && (!want_transpose_l1 || !yii_var.empty())) {
             st.reorder_vars.push_back(yi_var);
         }
         if (micro_tiled && !xo_var.empty()) {
@@ -480,7 +568,6 @@ void apply_rule2_canonical_tiling(FuncScheduleSpec &spec,
             st.reorder_vars.push_back(co_var);
         }
 
-        // Collect outer candidate dims (remaining unsplit dims + yo_var / xo_var).
         std::vector<std::string> outer_dims;
         if (fuse_xo_yo) {
             outer_dims.push_back(xo_var);
@@ -491,7 +578,7 @@ void apply_rule2_canonical_tiling(FuncScheduleSpec &spec,
             outer_dims.push_back(xo_var);
         }
         for (int i = 0; i < static_cast<int>(dims.pure_dims.size()); ++i) {
-            if (i == vec_idx || i == y_idx || (do_interleave_c && i == chan_idx)) {
+            if (i == vec_idx || i == y_idx || (do_inner_sec && i == sec_idx)) {
                 continue;
             }
             outer_dims.push_back(dims.pure_dims[i].var);
@@ -500,19 +587,18 @@ void apply_rule2_canonical_tiling(FuncScheduleSpec &spec,
             st.reorder_vars.push_back(od);
         }
 
-        // Gate outer parallelization on total work (including RDom iterations!) so small pyramid
-        // octaves / LUTs avoid 35-55 us OS thread-pool dispatch contention while RDom reductions
-        // over compact 3D grids (`bilateral_grid`, `bgu`) still parallelize across all cores.
+        // Parallelize outermost independent axis when total work amortizes OS barrier latency.
         const int eff_threads = (std::max)(1, hw.core_topology.effective_threads());
         const int64_t total_est_ops = total_node_work_ops(node);
         const bool worthwhile_parallel = (eff_threads > 1) &&
-                                         (node.estimated_root_points >= gtune.min_parallel_points ||
-                                          total_est_ops >= gtune.min_parallel_work_ops);
+                                         (total_est_ops >= gtune.min_parallel_work_ops);
 
         if (worthwhile_parallel && !outer_dims.empty()) {
             int64_t outermost_tasks = 1;
             if (y_idx >= 0 && outer_dims.back() == yo_var) {
                 outermost_tasks = (dims.pure_dims[y_idx].extent_est + ty_used - 1) / ty_used;
+            } else if (outer_dims.back() == xo_var && tx_outer_used > 0) {
+                outermost_tasks = (vec_dim.extent_est + tx_outer_used - 1) / tx_outer_used;
             } else {
                 for (const DimBound &db : dims.pure_dims) {
                     if (db.var == outer_dims.back()) {
@@ -522,7 +608,9 @@ void apply_rule2_canonical_tiling(FuncScheduleSpec &spec,
                 }
             }
 
-            if ((fuse_xo_yo || (cpu_cfg.fuse_outer_parallel && outermost_tasks < 2 * eff_threads)) &&
+            if ((fuse_xo_yo ||
+                 (cpu_cfg.fuse_outer_parallel &&
+                  static_cast<double>(outermost_tasks) < gtune.parallel_deficit_core_mult * eff_threads)) &&
                 outer_dims.size() >= 2) {
                 const std::string &v_inner_par = outer_dims[outer_dims.size() - 2];
                 const std::string &v_outer_par = outer_dims[outer_dims.size() - 1];
@@ -534,33 +622,42 @@ void apply_rule2_canonical_tiling(FuncScheduleSpec &spec,
             }
         }
 
-        spec.tile_x = tx_l2_used > 0 ? tx_l2_used : (v_lanes * (std::max)(ux, cpu_cfg.tx_mult));
+        spec.tile_x = tx_outer_used > 0 ? tx_outer_used : (v_lanes * ux);
         spec.tile_y = ty_used;
         spec.unroll_factor = ux * (yi_unrolled ? ty_used : 1);
     } else {
-        // ComputeAt or StoreAtComputeAt producer on CPU: vectorize inner dim, optionally unroll tiny channel, never Parallel.
+        // Nested ComputeAt / StoreAtComputeAt producer on CPU:
+        // When the exact `box_required` extent at `compute_at` satisfies `comp_vec_ext >= 2 * v_lanes`
+        // (and `vec_safe_ext >= 2 * v_lanes`), `[min + W - V, min + W - 1]` is a strict subset of
+        // `[min, min + W - 1]`, so `ShiftInwards` is 100% bounds-preserving and avoids masked-load
+        // predication and `LoopPartitioning` IR blowup. Sub-vector or transposed slices (`W < 2*V`)
+        // use `GuardWithIf`.
         std::string xo_var;
         std::string xi_var;
         if (v_lanes >= 2) {
             xo_var = make_unique_var("pg_xo", used_vars);
             xi_var = make_unique_var("pg_xi", used_vars);
-            TailStrategy tx = select_tail_strategy(0, false, vec_safe_ext, v_lanes, target, false, !node.is_output);
-            st.splits.push_back({vec_dim.var, xo_var, xi_var, v_lanes, tx, false});
+            const bool can_shift_nested = (!target.has_feature(Target::TSAN) &&
+                                           comp_vec_ext >= 2 * static_cast<int64_t>(v_lanes) &&
+                                           vec_safe_ext >= 2 * static_cast<int64_t>(v_lanes));
+            const TailStrategy nested_tail = can_shift_nested ? TailStrategy::ShiftInwards : TailStrategy::GuardWithIf;
+            st.splits.push_back({vec_dim.var, xo_var, xi_var, v_lanes, nested_tail, false});
             st.bindings.push_back({xi_var, LoopAnnotation::Vectorize, false});
         }
 
         std::string co_var;
         std::string ci_var;
-        if (chan_idx >= 0 && (chan_idx == 0 || (cpu_cfg.interleave_channels && dims.pure_dims[chan_idx].is_constant))) {
-            int c_ext = static_cast<int>(dims.pure_dims[chan_idx].extent_est);
+        if (sec_idx >= 0 && (sec_idx == 0 || (cpu_cfg.inner_permute_non_stride1 && dims.pure_dims[sec_idx].is_constant)) &&
+            dims.pure_dims[sec_idx].extent_est <= reg_unroll_cap) {
+            int c_ext = static_cast<int>(dims.pure_dims[sec_idx].extent_est);
             co_var = make_unique_var("pg_co", used_vars);
             ci_var = make_unique_var("pg_ci", used_vars);
-            st.splits.push_back({dims.pure_dims[chan_idx].var, co_var, ci_var, c_ext, TailStrategy::GuardWithIf, false});
+            st.splits.push_back({dims.pure_dims[sec_idx].var, co_var, ci_var, c_ext, TailStrategy::GuardWithIf, false});
             st.bindings.push_back({ci_var, LoopAnnotation::Unroll, false});
         }
 
         if (!xi_var.empty() || !ci_var.empty()) {
-            if (!ci_var.empty() && chan_idx == 0) {
+            if (!ci_var.empty() && sec_idx == 0) {
                 st.reorder_vars.push_back(ci_var);
                 if (!xi_var.empty()) {
                     st.reorder_vars.push_back(xi_var);
@@ -583,7 +680,7 @@ void apply_rule2_canonical_tiling(FuncScheduleSpec &spec,
                 if (i == vec_idx && !xi_var.empty()) {
                     continue;
                 }
-                if (i == chan_idx && !ci_var.empty()) {
+                if (i == sec_idx && !ci_var.empty()) {
                     continue;
                 }
                 st.reorder_vars.push_back(dims.pure_dims[i].var);
@@ -591,7 +688,7 @@ void apply_rule2_canonical_tiling(FuncScheduleSpec &spec,
         }
 
         spec.tile_x = v_lanes;
-        spec.tile_y = (spec.placement == PlacementKind::StoreAtComputeAt) ? 1 : (std::max)(1, cpu_cfg.ty);
+        spec.tile_y = (spec.placement == PlacementKind::StoreAtComputeAt) ? 1 : (std::max)(1, cpu_cfg.tile_y);
         spec.unroll_factor = 1;
     }
 

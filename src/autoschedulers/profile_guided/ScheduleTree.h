@@ -13,6 +13,18 @@ namespace Internal {
 namespace Autoscheduler {
 namespace PGAS {
 
+struct DAGInfo;
+
+// Per-Func lock bitmask for Partial Anchor, Recursive Refinement, & Hardware Retargeting modes.
+namespace ScheduleLock {
+constexpr uint32_t None = 0u;
+constexpr uint32_t Placement = 1u << 0;     // Preserve placement, compute_at, store_at
+constexpr uint32_t Storage = 1u << 1;       // Preserve memory_type, storage_order, align, fold
+constexpr uint32_t Stages = 1u << 2;        // Preserve stage splits, fuses, reorders, bindings
+constexpr uint32_t SplitFactors = 1u << 3;  // Preserve exact integer split factors
+constexpr uint32_t All = Placement | Storage | Stages | SplitFactors;
+}  // namespace ScheduleLock
+
 enum class PlacementKind {
     ComputeInline = 0,
     ComputeRoot = 1,
@@ -110,6 +122,12 @@ struct FuncScheduleSpec {
     uint64_t est_l2_bytes = 0;
     uint64_t est_tlb_pages = 0;
     double est_roofline_ns = 0.0;
+
+    // Partial / recursive schedule lock bitmask (`ScheduleLock::*`; not part of structural_hash).
+    uint32_t lock_mask = ScheduleLock::None;
+    bool has_lock(uint32_t mask) const {
+        return (lock_mask & mask) == mask;
+    }
 };
 
 struct ScheduleTree {
@@ -117,6 +135,13 @@ struct ScheduleTree {
 
     uint64_t structural_hash() const;
     void apply_to_pipeline(Pipeline &pipeline, const Target &target) const;
+
+    // Lifts any pre-existing Halide FuncSchedule and StageSchedule directives from `pipeline`
+    // into a `ScheduleTree`, tagging user-touched functions with `ScheduleLock` bits.
+    static ScheduleTree lift_from_pipeline(const Pipeline &pipeline,
+                                           const DAGInfo &dag,
+                                           int *num_touched_funcs_out = nullptr,
+                                           int *num_nontrivial_funcs_out = nullptr);
 
     std::string serialize_text() const;
     static ScheduleTree deserialize_text(const std::string &text);

@@ -857,6 +857,26 @@ std::string emit_schedule_source(const ScheduleTree &tree,
                                 body_out << inter_c << ".update(0)\n"
                                          << "    .vectorize(" << u_c << ", " << vec_w << ", TailStrategy::GuardWithIf);\n";
                             }
+                        } else if ((spec.placement == PlacementKind::ComputeRoot || sf.is_output) &&
+                                   !target.has_gpu_feature()) {
+                            const int cl_elems = std::max(2, 64 / std::max(1, sf.primary_type.bytes()));
+                            if (!sf.pure_args.empty()) {
+                                body_out << "\n    .align_storage(" << inter_c << ".args()[0], " << cl_elems << ")";
+                            }
+                            body_out << "\n    .parallel(" << u_c << ");\n";
+                            body_out << "{\n"
+                                     << "    std::vector<VarOrRVar> pg_rf_order;\n"
+                                     << "    for (const auto &pg_d : " << inter_c << ".update(0).get_schedule().dims()) {\n"
+                                     << "        if (pg_d.var != Var::outermost().name() && pg_d.var != " << u_c << ".name()) {\n"
+                                     << "            pg_rf_order.push_back(pg_d.is_rvar() ? VarOrRVar(RVar(pg_d.var)) : VarOrRVar(Var(pg_d.var)));\n"
+                                     << "        }\n"
+                                     << "    }\n"
+                                     << "    pg_rf_order.push_back(" << u_c << ");\n"
+                                     << "    if (pg_rf_order.size() >= 2) {\n"
+                                     << "        " << inter_c << ".update(0).reorder(pg_rf_order);\n"
+                                     << "    }\n"
+                                     << "    " << inter_c << ".update(0).parallel(" << u_c << ");\n"
+                                     << "}\n";
                         } else {
                             body_out << ";\n";
                         }

@@ -64,7 +64,6 @@ add_executable(
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/DAGAnalyzer.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/HardwareProfile.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/JsonParser.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/NNLSSurrogate.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/PGASOptions.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/PGASTuningConfig.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/RuleGenerator.cpp
@@ -77,6 +76,7 @@ add_executable(
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/ScheduleEmitter.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/ScheduleTree.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Sha256Hasher.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/SurrogateModel.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/TraceAnalyzer.cpp
 )
 target_include_directories(
@@ -87,7 +87,7 @@ target_link_libraries(profile_guided_test_units PRIVATE Halide::Plugin)
 
 add_halide_test(profile_guided_test_units GROUPS profile_guided autoschedulers_cpu)
 
-# 3. End-to-end plugin loading, worker/in-process sandboxing, cache replay & motif equivalence test
+# 4. End-to-end plugin loading, worker/in-process sandboxing, cache replay & motif equivalence test
 add_executable(profile_guided_test_end_to_end test_end_to_end.cpp)
 target_link_libraries(
     profile_guided_test_end_to_end
@@ -100,3 +100,31 @@ add_halide_test(
     COMMAND profile_guided_test_end_to_end $<TARGET_FILE:Halide_ProfileGuided>
     GROUPS profile_guided autoschedulers_cpu multithreaded
 )
+
+# 5. Property-based randomized 1D-5D DAG fuzzer & metamorphic equivalence test
+add_executable(
+    profile_guided_test_fuzz
+    test_fuzz.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/AnalyticalPruner.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/DAGAnalyzer.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/HardwareProfile.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/JsonParser.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/PGASOptions.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/PGASTuningConfig.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/RuleGenerator.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/RuleHelpers.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/RuleLegality.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/RulePlacement.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/RuleReduction.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/RuleTiling.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/ScheduleTree.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Sha256Hasher.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/TraceAnalyzer.cpp
+)
+target_include_directories(
+    profile_guided_test_fuzz
+    PRIVATE ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided
+)
+target_link_libraries(profile_guided_test_fuzz PRIVATE Halide::Plugin)
+
+add_halide_test(profile_guided_test_fuzz GROUPS profile_guided autoschedulers_cpu multithreaded)

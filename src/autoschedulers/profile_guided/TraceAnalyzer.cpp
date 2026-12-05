@@ -966,6 +966,50 @@ Pipeline clone_unscheduled_pipeline(const Pipeline &src) {
     return cloned;
 }
 
+void reset_pipeline_schedules_in_place(Pipeline &pipeline) {
+    if (!pipeline.defined()) {
+        return;
+    }
+
+    std::vector<Function> out_funcs;
+    std::set<std::string> out_names;
+    for (const Func &f : pipeline.outputs()) {
+        out_funcs.push_back(f.function());
+        out_names.insert(f.name());
+    }
+
+    std::map<std::string, Function> env = build_environment(out_funcs);
+    for (auto &kv : env) {
+        Function &fn = kv.second;
+        FuncSchedule &fs = fn.schedule();
+
+        const bool is_out = out_names.count(fn.name()) > 0;
+        fs.store_level() = is_out ? LoopLevel::root() : LoopLevel::inlined();
+        fs.compute_level() = is_out ? LoopLevel::root() : LoopLevel::inlined();
+        fs.hoist_storage_level() = LoopLevel::inlined();
+        fs.storage_splits().clear();
+        fs.storage_dims().clear();
+        for (const std::string &arg : fn.args()) {
+            fs.storage_dims().push_back(StorageDim{arg, Expr(), Expr(), Expr(), true});
+        }
+        fs.wrappers().clear();
+        fs.memory_type() = MemoryType::Auto;
+        fs.gpu_max_registers() = 0;
+        fs.memoized() = false;
+        fs.memoize_eviction_key() = Expr();
+        fs.async() = false;
+        fs.ring_buffer() = Expr();
+
+        if (fn.has_pure_definition() || fn.has_extern_definition()) {
+            reset_stage_schedule_to_default(fn, fn.definition(), /*is_update=*/false);
+        }
+        const int num_updates = static_cast<int>(fn.updates().size());
+        for (int u = 0; u < num_updates; ++u) {
+            reset_stage_schedule_to_default(fn, fn.update(u), /*is_update=*/true);
+        }
+    }
+}
+
 PreparedPipelineIO prepare_pipeline_io(Pipeline &pipeline,
                                        const DAGInfo &dag,
                                        const Target &target,

@@ -18,13 +18,11 @@ namespace Internal {
 namespace Autoscheduler {
 namespace PGAS {
 
-enum class SubgraphPlacementMode {
-    BaselineRoot = 0,
-    BalancedStrip = 1,
-    SlidingWindow = 2,
-    CheckpointedChain = 3,
-    AggressiveFusion = 4,
-    ConservativeRoot = 5,
+enum class DominanceLatticeLevel {
+    AllRoot = 0,                // Top of lattice: materialize non-inline producers at ComputeRoot
+    OuterTileComputeAt = 1,     // ComputeAt(l_outer): per-task tile/block buffer within L2 / GPUShared
+    SlidingRing = 2,            // StoreAt(l_outer) + ComputeAt(l_inner): folded ring buffer within L2
+    InnerSubtileComputeAt = 3,  // ComputeAt(l_inner): L1D / register sub-tile buffer
 };
 
 enum class RDomStrategy {
@@ -34,16 +32,16 @@ enum class RDomStrategy {
 };
 
 struct CPUCandidateConfig {
-    int vec_width_mult = 1;
-    int tx_mult = 1;
-    int unroll_x = 1;
-    int ty = 32;
-    bool unroll_y = false;
+    DominanceLatticeLevel lattice_level = DominanceLatticeLevel::OuterTileComputeAt;
+    bool allow_inline = true;
+    int vec_width_mult = 1;  // Multiplier k in k * natural_vector_size(T_stage)
+    int tile_x = 0;          // 0 = 1D scanline; >0 = outer X-tile synthesized from F_outer(x)
+    int tile_y = 32;         // Outer Y-strip/tile synthesized from F_outer(y)
+    int unroll_x = 1;        // Bounded by Live-SSA vector register cap
+    int unroll_y = 1;        // Bounded by Live-SSA vector register cap
+    bool inner_permute_non_stride1 = false;
+    bool transpose_tile_l1 = false;
     bool fuse_outer_parallel = true;
-    bool interleave_channels = false;
-    bool tile_2d_l2 = false;
-    SubgraphPlacementMode placement_mode = SubgraphPlacementMode::BalancedStrip;
-    int checkpoint_span = 10;
     bool enable_explicit_fold = false;
     bool enable_compute_with = false;
     RDomStrategy rdom_strategy = RDomStrategy::RegisterAccum;
@@ -55,7 +53,8 @@ struct GPUCandidateConfig {
     int by = 16;
     int coarsen_x = 1;
     int coarsen_y = 1;
-    SubgraphPlacementMode placement_mode = SubgraphPlacementMode::BalancedStrip;
+    DominanceLatticeLevel lattice_level = DominanceLatticeLevel::OuterTileComputeAt;
+    bool allow_inline = true;
     RDomStrategy rdom_strategy = RDomStrategy::RegisterAccum;
     int rfactor_split = 8;
 };
@@ -145,6 +144,44 @@ std::vector<std::pair<int, int>> collect_effective_read_sites(const DAGInfo &dag
                                                               int func_idx);
 std::vector<ScopeEntry> longest_common_scope_prefix(const std::vector<std::vector<ScopeEntry>> &paths);
 const Subgraph *resolve_subgraph(const DAGInfo &dag, int subgraph_id, Subgraph *fallback_storage);
+
+// Algebraic Spanning Grammar helpers:
+// 1. Live-SSA vector register unroll bound: max(1, floor(reg_cap * num_vec_regs / live_ssa)).
+int max_live_ssa_unroll(const FuncNode &node,
+                        int stage_index,
+                        const HardwareProfile &hw,
+                        bool is_gpu,
+                        double reg_utilization_cap = 0.75);
+
+// 2. Inner vector/cache-line split synthesis: {k * V} U {cache_line_bytes / sizeof(T)} U exact divisors.
+std::vector<int> synthesize_inner_vector_factors(int64_t extent,
+                                                 int elem_bytes,
+                                                 int natural_v,
+                                                 int cache_line_bytes,
+                                                 int max_vec_mult);
+
+// 3. Outer tile/strip split synthesis from hardware cache/page/thread boundaries, IR divisors,
+//    bracketing powers of two, and rational Jacobian denominator q-alignment.
+std::vector<int> synthesize_outer_tile_factors(int64_t extent,
+                                               int align_quantum,
+                                               int64_t row_stride_bytes,
+                                               int active_buffers,
+                                               const HardwareProfile &hw,
+                                               const GrammarTuningConfig &gtune);
+
+// 4. Parallelism-deficit .rfactor() split synthesis from RVar divisors & missing parallel work.
+std::vector<int> synthesize_rfactor_splits(int64_t rvar_extent,
+                                           int64_t pure_parallelism,
+                                           int64_t target_parallelism,
+                                           int natural_v);
+
+// 5. Exact producer box extents via Halide's Internal::box_required over consumer loop intervals,
+//    accounting for multi-stage update LHS domains (BoundsInference union invariant).
+std::vector<int64_t> compute_exact_producer_box_extents(const DAGInfo &dag,
+                                                        const FuncNode &producer,
+                                                        const FuncNode &consumer,
+                                                        const std::vector<int64_t> &consumer_box_extents);
+uint64_t compute_box_bytes(const FuncNode &producer, const std::vector<int64_t> &box_extents);
 
 }  // namespace PGAS
 }  // namespace Autoscheduler

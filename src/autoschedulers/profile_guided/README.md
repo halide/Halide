@@ -9,13 +9,17 @@ network weights, it combines:
    probing),
 2. Single-pass proxy tracing and static bounds analysis to identify footprints,
    dynamic `RDom` extents, and structural DAG cut points,
-3. Bottom-up 4-rule canonical `ScheduleTree` enumeration filtered by L1D/L2,
-   span-aware TLB, register pressure, and Roofline lower bounds,
+3. Algebraic Spanning `ScheduleTree` Grammar (synthesizing split factors from IR
+   divisors, SIMD/cache-line/page boundaries, and rational scaling Jacobians
+   $p/q$, and enumerating the producer–consumer dominance lattice) filtered by
+   hard physical invariants (`Internal::box_required` L1D/L2 capacity,
+   span-aware TLB, and live-SSA register bounds),
 4. Empirical subgraph tournaments using Halide's exact per-`Func` runtime
    profiler counters (`halide_profiler_func_stats`) inside isolated worker
    processes (`halide_pgas_worker`) or in-process `ProfilerScope` harnesses, and
-5. Roofline-regularized online NNLS coordinate descent, un-profiled wall-clock
-   verification, content-addressed caching, and numerical equivalence checks.
+5. Counterexample-Guided Schedule Repair (CEGAR) paired with
+   Roofline-regularized online NNLS, un-profiled wall-clock verification,
+   content-addressed caching, and numerical equivalence checks.
 
 See [`DESIGN.md`](DESIGN.md) for the complete architecture, pruning equations,
 schedule grammar, and evaluation criteria, and
@@ -56,6 +60,7 @@ add_halide_library(
 
 | Key                  | Default                                      | Description                                                                                                                 |
 | :------------------- | :------------------------------------------- | :-------------------------------------------------------------------------------------------------------------------------- |
+| `mode`               | `auto`                                       | `auto`, `full` (from scratch), `partial` (lock user-scheduled anchors), `refine` (recursive monotonic tuning), `retarget`.  |
 | `hw_profile`         | Auto-probed                                  | Path to explicit `HardwareProfile` JSON file.                                                                               |
 | `config`             | [`default_config.json`](default_config.json) | Optional `PGASTuningConfig` JSON file overriding DAG, grammar, pruner, and search thresholds (partial overrides supported). |
 | `budget_sec`         | `60`                                         | Wall-clock time budget in seconds.                                                                                          |

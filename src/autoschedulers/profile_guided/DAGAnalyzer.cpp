@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <limits>
 #include <map>
+#include <numeric>
 #include <optional>
 #include <set>
 #include <string>
@@ -991,13 +992,25 @@ DAGInfo analyze_dag(const Pipeline &pipeline,
             pure_bound_by_name[db.var] = db;
         }
 
-        // Detect prefers_interleaved_channels when dim 2 (or dim 0) has extent 3 or 4.
-        if (node.root_bounds.size() >= 3) {
+        // Detect explicit interleaved output buffer stride constraints (e.g., stride(0)>1, stride(c)==1).
+        if (!fn.output_buffers().empty() && fn.output_buffers()[0].dimensions() >= 2) {
+            const Parameter &ob = fn.output_buffers()[0];
+            std::optional<int64_t> s0 = try_eval_const_i64(ob.stride_constraint(0));
+            for (int od = 1; od < ob.dimensions(); ++od) {
+                std::optional<int64_t> sd = try_eval_const_i64(ob.stride_constraint(od));
+                if (sd && *sd == 1 && (!s0 || *s0 > 1)) {
+                    node.has_interleaved_output_stride = true;
+                    node.prefers_interleaved_channels = true;
+                    break;
+                }
+            }
+        }
+        if (node.root_bounds.size() >= 3 && !node.prefers_interleaved_channels) {
             int64_t ext0 = node.root_bounds[0].extent_est;
             int64_t ext1 = node.root_bounds[1].extent_est;
             int64_t ext2 = node.root_bounds[2].extent_est;
-            if (((ext2 == 3 || ext2 == 4) && ext0 > 4 && ext1 > 4) ||
-                ((ext0 == 3 || ext0 == 4) && ext1 > 4 && ext2 > 4)) {
+            if (((ext2 >= 2 && ext2 <= 4) && ext0 > 4 && ext1 > 4) ||
+                ((ext0 >= 2 && ext0 <= 4) && ext1 > 4 && ext2 > 4)) {
                 node.prefers_interleaved_channels = true;
             }
         }
@@ -1054,17 +1067,31 @@ DAGInfo analyze_dag(const Pipeline &pipeline,
                 sa.stage_index = s;
                 sa.is_pure = (s == 0);
 
-                // Extract pure_dims from stage.schedule().dims() (excluding __outermost and RVars).
-                const std::string &outermost_name = Var::outermost().name();
-                for (const Dim &d : def.schedule().dims()) {
-                    if (d.is_rvar() || d.var == outermost_name) {
-                        continue;
+                // Extract unsplit pure_dims directly from fn.args() / def.args() (matching
+                // Function.cpp) so pre-existing splits/reorders on partially-scheduled
+                // pipelines never pollute StageAnalysis.
+                if (s == 0) {
+                    for (const std::string &arg_name : f_args) {
+                        auto pb_it = pure_bound_by_name.find(arg_name);
+                        if (pb_it != pure_bound_by_name.end()) {
+                            sa.pure_dims.push_back(pb_it->second);
+                        } else {
+                            sa.pure_dims.push_back(DimBound{arg_name, 0, 64, false, false});
+                        }
                     }
-                    auto pb_it = pure_bound_by_name.find(d.var);
-                    if (pb_it != pure_bound_by_name.end()) {
-                        sa.pure_dims.push_back(pb_it->second);
-                    } else {
-                        sa.pure_dims.push_back(DimBound{d.var, 0, 64, false, false});
+                } else {
+                    const auto &upd_args = def.args();
+                    for (size_t ai = 0; ai < upd_args.size() && ai < f_args.size(); ++ai) {
+                        const Variable *v = upd_args[ai].as<Variable>();
+                        if (v && !v->param.defined() && !v->reduction_domain.defined() &&
+                            v->name == f_args[ai]) {
+                            auto pb_it = pure_bound_by_name.find(v->name);
+                            if (pb_it != pure_bound_by_name.end()) {
+                                sa.pure_dims.push_back(pb_it->second);
+                            } else {
+                                sa.pure_dims.push_back(DimBound{v->name, 0, 64, false, false});
+                            }
+                        }
                     }
                 }
 
@@ -1119,6 +1146,37 @@ DAGInfo analyze_dag(const Pipeline &pipeline,
                 if (def.predicate().defined()) {
                     collect_stage_calls(def.predicate(), call_sites);
                 }
+
+                // Compute pure spatial parallelism product P_pure = prod_{d not in RDom} Extent(d)
+                // and IR live-range SSA vector count (distinct Let bindings + distinct load sites + outputs).
+                int64_t pure_par = 1;
+                for (const DimBound &pdb : sa.pure_dims) {
+                    pure_par = saturating_mul_i64(pure_par, std::max<int64_t>(1, pdb.extent_est));
+                }
+                sa.pure_parallelism_est = std::max<int64_t>(1, pure_par);
+
+                std::set<std::string> distinct_loads;
+                for (const CollectedCallSite &cs : call_sites) {
+                    std::string sig = cs.target_name + "(";
+                    for (size_t ai = 0; ai < cs.unfolded_args.size(); ++ai) {
+                        if (ai > 0) {
+                            sig += ",";
+                        }
+                        if (const auto *vi = cs.unfolded_args[ai].as<Variable>()) {
+                            sig += vi->name;
+                        } else if (auto ci = as_const_int(cs.unfolded_args[ai])) {
+                            sig += std::to_string(*ci);
+                        } else {
+                            sig += "expr" + std::to_string(ai);
+                        }
+                    }
+                    sig += ")";
+                    distinct_loads.insert(std::move(sig));
+                }
+                const int live_est = static_cast<int>(def.values().size()) +
+                                     static_cast<int>(std::min<size_t>(distinct_loads.size(), 8)) +
+                                     static_cast<int>(std::min<size_t>(visited_lets.size() / 2, 4));
+                sa.live_ssa_values = std::clamp(live_est, 2, 14);
 
                 // Update-specific analyses: sequential self-dependencies, scatter stores, associativity.
                 if (!sa.is_pure) {
@@ -1274,6 +1332,31 @@ DAGInfo analyze_dag(const Pipeline &pipeline,
                 bool stage_any_sep_y = false;
                 bool stage_any_2d_stencil = false;
 
+                // Track stride-1 vote per pure dim for symbolic d* discovery.
+                std::vector<int> stride1_votes(sa.pure_dims.size(), 0);
+                if (!sa.pure_dims.empty() && !def.args().empty()) {
+                    int store_stride1_arg = 0;
+                    if (!fn.output_buffers().empty() && fn.output_buffers()[0].dimensions() >= 1) {
+                        const Parameter &ob = fn.output_buffers()[0];
+                        for (int od = 0; od < ob.dimensions(); ++od) {
+                            auto sd = try_eval_const_i64(ob.stride_constraint(od));
+                            if (sd && *sd == 1) {
+                                store_stride1_arg = od;
+                                break;
+                            }
+                        }
+                    }
+                    if (store_stride1_arg < static_cast<int>(def.args().size())) {
+                        if (const auto *lhs_s1 = def.args()[store_stride1_arg].as<Variable>()) {
+                            for (size_t di = 0; di < sa.pure_dims.size(); ++di) {
+                                if (sa.pure_dims[di].var == lhs_s1->name && sa.pure_dims[di].extent_est > 4) {
+                                    stride1_votes[di] += 2;
+                                }
+                            }
+                        }
+                    }
+                }
+
                 for (const TargetCallGroup &grp : groups) {
                     int pdims = grp.prod_idx >= 0 ?
                                     dag.nodes[grp.prod_idx].func.dimensions() :
@@ -1324,6 +1407,7 @@ DAGInfo analyze_dag(const Pipeline &pipeline,
                             if (pat.mul_factor >= 2) {
                                 ef.is_downsample = true;
                                 ef.decimation_factor = std::max(ef.decimation_factor, pat.mul_factor);
+                                ef.scale_num = std::max(ef.scale_num, pat.mul_factor);
                                 if (!f_args.empty() && pat.pure_var == f_args[0]) {
                                     dec_x = true;
                                 } else if (f_args.size() >= 2 && pat.pure_var == f_args[1]) {
@@ -1333,10 +1417,28 @@ DAGInfo analyze_dag(const Pipeline &pipeline,
                             if (pat.div_factor >= 2) {
                                 ef.is_upsample = true;
                                 ef.decimation_factor = std::max(ef.decimation_factor, pat.div_factor);
+                                ef.scale_den = std::max(ef.scale_den, pat.div_factor);
                                 if (!f_args.empty() && pat.pure_var == f_args[0]) {
                                     up_x = true;
+                                    if (pat.div_factor <= 64) {
+                                        node.align_quantum_x = std::min(64, std::lcm(node.align_quantum_x, pat.div_factor));
+                                    }
                                 } else if (f_args.size() >= 2 && pat.pure_var == f_args[1]) {
                                     up_y = true;
+                                    if (pat.div_factor <= 64) {
+                                        node.align_quantum_y = std::min(64, std::lcm(node.align_quantum_y, pat.div_factor));
+                                    }
+                                }
+                            }
+                            // Symbolic Stride-1 & Transpose Discovery on producer's contiguous axis (pd == 0).
+                            if (pd == 0 && pat.mul_factor == 1 && pat.div_factor == 1) {
+                                for (size_t di = 0; di < sa.pure_dims.size(); ++di) {
+                                    if (sa.pure_dims[di].var == pat.pure_var && sa.pure_dims[di].extent_est > 4) {
+                                        stride1_votes[di] += 1;
+                                    }
+                                }
+                                if (pdims >= 2 && f_args.size() >= 2 && pat.pure_var == f_args[1]) {
+                                    sa.has_transposed_access = true;
                                 }
                             }
                         }
@@ -1365,14 +1467,17 @@ DAGInfo analyze_dag(const Pipeline &pipeline,
                     auto b_it = base_pt_boxes.find(grp.name);
                     if (b_it != base_pt_boxes.end()) {
                         const Box &b0 = b_it->second;
+                        int bounded_shifting_spatial_dims = 0;
                         for (int pd = 0; pd < pdims && static_cast<size_t>(pd) < b0.size(); ++pd) {
                             auto mn0 = try_eval_estimated_i64(b0[pd].min, param_scope, false);
                             auto mx0 = try_eval_estimated_i64(b0[pd].max, param_scope, true);
                             if (mn0 && mx0 && *mx0 >= *mn0) {
                                 int64_t span = *mx0 - *mn0 + 1;
-                                if (span >= 1 && span <= 4096 && !ef.has_data_dependent_gather) {
-                                    ef.stencil_span_per_dim[pd] = std::max(ef.stencil_span_per_dim[pd], span);
-                                }
+                                int64_t prod_ext = (grp.prod_idx >= 0 &&
+                                                    pd < static_cast<int>(dag.nodes[grp.prod_idx].root_bounds.size())) ?
+                                                       dag.nodes[grp.prod_idx].root_bounds[pd].extent_est :
+                                                       4096;
+                                bool shifts_locally = false;
                                 auto check_shift = [&](const std::map<std::string, Box> &sboxes,
                                                        bool &dec_flag,
                                                        bool &up_flag) {
@@ -1385,6 +1490,9 @@ DAGInfo analyze_dag(const Pipeline &pipeline,
                                         return;
                                     }
                                     int64_t delta = std::abs(*mns - *mn0);
+                                    if (delta > 0) {
+                                        shifts_locally = true;
+                                    }
                                     if (delta >= 16 && delta <= 512 && (delta % 8) == 0) {
                                         ef.is_downsample = true;
                                         ef.decimation_factor = std::max(ef.decimation_factor, static_cast<int>(delta / 8));
@@ -1401,7 +1509,17 @@ DAGInfo analyze_dag(const Pipeline &pipeline,
                                 if (can_probe_y) {
                                     check_shift(shift_y_boxes, dec_y, up_y);
                                 }
+                                if (pd < 2 && shifts_locally && span >= 1 && span <= 256 && span * 2 <= prod_ext) {
+                                    ++bounded_shifting_spatial_dims;
+                                    ef.stencil_span_per_dim[pd] = std::max(ef.stencil_span_per_dim[pd], span);
+                                } else if (span >= 1 && span <= 4096 && !ef.has_data_dependent_gather) {
+                                    ef.stencil_span_per_dim[pd] = std::max(ef.stencil_span_per_dim[pd], span);
+                                }
                             }
+                        }
+                        if (ef.has_data_dependent_gather && pdims >= 3 && bounded_shifting_spatial_dims >= 2 &&
+                            !ef.is_upsample && !ef.is_downsample) {
+                            ef.has_data_dependent_gather = false;
                         }
                     }
 
@@ -1445,6 +1563,16 @@ DAGInfo analyze_dag(const Pipeline &pipeline,
                         edge_upsamples_xy[i].push_back({up_x, up_y});
                     }
                 }
+
+                int best_s1_dim = 0;
+                int best_s1_votes = -1;
+                for (size_t di = 0; di < stride1_votes.size(); ++di) {
+                    if (stride1_votes[di] > best_s1_votes) {
+                        best_s1_votes = stride1_votes[di];
+                        best_s1_dim = static_cast<int>(di);
+                    }
+                }
+                sa.preferred_stride1_dim = best_s1_dim;
 
                 // Classify StageMotif.
                 if (!sa.is_pure && sa.has_sequential_self_dep) {
@@ -1554,7 +1682,7 @@ DAGInfo analyze_dag(const Pipeline &pipeline,
         for (const StageAnalysis &sa : node.stages) {
             if (sa.motif == StageMotif::HistogramScatter) {
                 mark_cut("histogram_scatter");
-            } else if (sa.motif == StageMotif::SequentialRecurrence) {
+            } else if (sa.motif == StageMotif::SequentialRecurrence && sa.pure_dims.empty()) {
                 mark_cut("sequential_recurrence");
             }
         }

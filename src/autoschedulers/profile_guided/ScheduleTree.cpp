@@ -1,5 +1,7 @@
 #include "ScheduleTree.h"
 
+#include "DAGAnalyzer.h"
+
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -947,6 +949,25 @@ void ScheduleTree::apply_to_pipeline(Pipeline &pipeline, const Target &target) c
                             inter.vectorize(Var(rf.helper_var_name), vec_w, TailStrategy::GuardWithIf);
                             inter.update(0).vectorize(Var(rf.helper_var_name), vec_w, TailStrategy::GuardWithIf);
                         }
+                    } else if ((spec.placement == PlacementKind::ComputeRoot || is_output) && !target.has_gpu_feature()) {
+                        // Pad intermediate slices to 64B cache lines and parallelize across synthesized `u`.
+                        const Type elem_t = f.types().empty() ? Float(32) : f.types()[0];
+                        const int cl_elems = std::max(2, 64 / std::max(1, elem_t.bytes()));
+                        if (inter.args().size() >= 2) {
+                            inter.align_storage(inter.args()[0], cl_elems);
+                        }
+                        std::vector<VarOrRVar> upd_order;
+                        for (const Dim &d : inter.update(0).get_schedule().dims()) {
+                            if (d.var != Var::outermost().name() && d.var != rf.helper_var_name) {
+                                upd_order.push_back(d.is_rvar() ? VarOrRVar(RVar(d.var)) : VarOrRVar(Var(d.var)));
+                            }
+                        }
+                        upd_order.emplace_back(Var(rf.helper_var_name));
+                        if (upd_order.size() >= 2) {
+                            inter.update(0).reorder(upd_order);
+                        }
+                        inter.parallel(Var(rf.helper_var_name));
+                        inter.update(0).parallel(Var(rf.helper_var_name));
                     }
                 }
             }
@@ -1446,6 +1467,318 @@ ScheduleTree ScheduleTree::deserialize_text(const std::string &text) {
     }
 
     return tree;
+}
+
+ScheduleTree ScheduleTree::lift_from_pipeline(const Pipeline &pipeline,
+                                              const DAGInfo &dag,
+                                              int *num_touched_funcs_out,
+                                              int *num_nontrivial_funcs_out) {
+    (void)pipeline;
+    ScheduleTree lifted;
+    const size_t n_funcs = dag.nodes.size();
+    lifted.funcs.resize(n_funcs);
+
+    const std::string undef_var = LoopLevel().var_name();
+    const std::string inline_var = LoopLevel::inlined().var_name();
+    const std::string root_var = LoopLevel::root().var_name();
+
+    int num_touched = 0;
+    int num_nontrivial = 0;
+
+    auto map_for_type = [](ForType ft) -> LoopAnnotation {
+        switch (ft) {
+        case ForType::Vectorized:
+            return LoopAnnotation::Vectorize;
+        case ForType::Parallel:
+            return LoopAnnotation::Parallel;
+        case ForType::Unrolled:
+            return LoopAnnotation::Unroll;
+        case ForType::GPUBlock:
+            return LoopAnnotation::GPUBlock;
+        case ForType::GPUThread:
+            return LoopAnnotation::GPUThread;
+        case ForType::GPULane:
+            return LoopAnnotation::GPULane;
+        default:
+            return LoopAnnotation::Serial;
+        }
+    };
+
+    for (size_t i = 0; i < n_funcs; ++i) {
+        const FuncNode &node = dag.nodes[i];
+        FuncScheduleSpec &spec = lifted.funcs[i];
+        spec.func_index = static_cast<int>(i);
+        spec.func_name = node.name;
+
+        if (!node.func.get_contents().defined() || node.is_extern) {
+            spec.placement = PlacementKind::ComputeRoot;
+            if (node.is_extern) {
+                spec.lock_mask = ScheduleLock::All;
+            }
+            continue;
+        }
+
+        const bool is_raw_input_wrapper = (node.is_wrapper && node.producers.empty());
+        if (!is_raw_input_wrapper) {
+            ++num_nontrivial;
+        }
+
+        const Function &fn = node.func;
+        const FuncSchedule &fs = fn.schedule();
+
+        bool any_stage_touched = false;
+        if (fn.has_pure_definition()) {
+            const StageSchedule &ss0 = fn.definition().schedule();
+            any_stage_touched = ss0.touched() || !ss0.splits().empty() ||
+                                ss0.atomic() || ss0.allow_race_conditions();
+        }
+        for (size_t u = 0; u < fn.updates().size(); ++u) {
+            const StageSchedule &ssu = fn.updates()[u].schedule();
+            if (ssu.touched() || !ssu.splits().empty() ||
+                ssu.atomic() || ssu.allow_race_conditions()) {
+                any_stage_touched = true;
+            }
+        }
+
+        // Lift placement (compute_level / store_level / hoist_storage_level) without calling
+        // LoopLevel::defined(), is_inlined(), or is_root(), all of which invoke check_locked().
+        const LoopLevel &cl = fs.compute_level();
+        const LoopLevel &sl = fs.store_level();
+        const LoopLevel &hl = fs.hoist_storage_level();
+
+        const bool cl_is_undef = (cl.var_name() == undef_var);
+        const bool cl_is_inline = cl_is_undef || (cl.var_name() == inline_var);
+        const bool cl_is_root = !cl_is_undef && (cl.var_name() == root_var);
+        const bool sl_is_undef = (sl.var_name() == undef_var);
+        const bool sl_is_inline = sl_is_undef || (sl.var_name() == inline_var);
+        const bool sl_is_root = !sl_is_undef && (sl.var_name() == root_var);
+
+        bool explicit_placement = false;
+        if (node.is_output) {
+            spec.placement = PlacementKind::ComputeRoot;
+            if (cl_is_root || any_stage_touched) {
+                explicit_placement = true;
+            }
+        } else if (!cl_is_inline) {
+            explicit_placement = true;
+            if (cl_is_root) {
+                spec.placement = PlacementKind::ComputeRoot;
+            } else {
+                spec.compute_at_func = cl.func_name();
+                spec.compute_at_var = short_dim_name(cl.var_name());
+                if (!sl_is_inline &&
+                    (sl_is_root || sl.func_name() != cl.func_name() ||
+                     short_dim_name(sl.var_name()) != short_dim_name(cl.var_name()))) {
+                    spec.placement = PlacementKind::StoreAtComputeAt;
+                    spec.store_at_func = sl_is_root ? cl.func_name() : sl.func_name();
+                    spec.store_at_var = sl_is_root ? "__root" : short_dim_name(sl.var_name());
+                } else {
+                    spec.placement = PlacementKind::ComputeAt;
+                }
+            }
+        } else if (any_stage_touched) {
+            explicit_placement = true;
+            spec.placement = PlacementKind::ComputeRoot;
+        } else {
+            spec.placement = fn.can_be_inlined() ? PlacementKind::ComputeInline : PlacementKind::ComputeRoot;
+        }
+
+        if (hl.var_name() != undef_var && hl.var_name() != inline_var) {
+            spec.hoist_storage = true;
+            explicit_placement = true;
+        }
+
+        // Lift storage layout, alignment, folding, memory_type, and compute_with.
+        bool explicit_storage = false;
+        if (fs.memory_type() != MemoryType::Auto) {
+            spec.memory_type = fs.memory_type();
+            explicit_storage = true;
+        }
+
+        const auto &sdims = fs.storage_dims();
+        const auto &pargs = fn.args();
+        if (sdims.size() >= 2 && sdims.size() == pargs.size()) {
+            bool reordered = false;
+            for (size_t d = 0; d < sdims.size(); ++d) {
+                if (sdims[d].var != pargs[d]) {
+                    reordered = true;
+                    break;
+                }
+            }
+            if (reordered) {
+                for (const StorageDim &sd : sdims) {
+                    spec.storage_order.push_back(sd.var);
+                }
+                explicit_storage = true;
+            }
+        }
+        for (const StorageDim &sd : sdims) {
+            if (sd.alignment.defined()) {
+                if (auto al = as_const_int(simplify(sd.alignment)); al && *al > 1) {
+                    spec.align_dim_var = sd.var;
+                    spec.align_modulus = static_cast<int>(*al);
+                    explicit_storage = true;
+                }
+            }
+            if (sd.fold_factor.defined()) {
+                if (auto ff = as_const_int(simplify(sd.fold_factor)); ff && *ff > 1) {
+                    spec.fold_storage = StorageFoldSpec{sd.var, static_cast<int>(*ff), sd.fold_forward};
+                    explicit_storage = true;
+                }
+            }
+        }
+
+        if (fn.has_pure_definition()) {
+            const FuseLoopLevel &fll = fn.definition().schedule().fuse_level();
+            if (fll.level.var_name() != undef_var &&
+                fll.level.var_name() != inline_var &&
+                fll.level.var_name() != root_var &&
+                !fll.level.func_name().empty()) {
+                spec.compute_with_func = fll.level.func_name();
+                spec.compute_with_var = short_dim_name(fll.level.var_name());
+                explicit_storage = true;
+            }
+        }
+
+        // Lift stage splits, fuses, reorders, and bindings (stripping Halide's internal
+        // dot-qualified lineage prefixes via `short_dim_name(...)`).
+        auto lift_stage = [&](int s_idx, const Definition &def) {
+            if (!def.defined()) {
+                return;
+            }
+            const StageSchedule &ss = def.schedule();
+            if (!ss.touched() && ss.splits().empty() && !ss.atomic() && !ss.allow_race_conditions()) {
+                return;
+            }
+
+            StageScheduleSpec st;
+            st.stage_index = s_idx;
+            st.use_atomic = ss.atomic();
+            st.allow_race_conditions = ss.allow_race_conditions();
+
+            std::set<std::string> rvar_names;
+            for (const ReductionVariable &rv : ss.rvars()) {
+                rvar_names.insert(short_dim_name(rv.var));
+            }
+
+            std::map<std::string, int> inner_split_factors;
+            std::map<std::string, std::string> root_origin_of;
+            for (const std::string &a : pargs) {
+                root_origin_of[a] = a;
+            }
+
+            for (const Split &sp : ss.splits()) {
+                if (sp.split_type == Split::SplitVar) {
+                    const std::string old_v = short_dim_name(sp.old_var);
+                    const std::string outer_v = short_dim_name(sp.outer);
+                    const std::string inner_v = short_dim_name(sp.inner);
+                    auto fc = sp.factor.defined() ? as_const_int(simplify(sp.factor)) : std::nullopt;
+                    int factor = (fc && *fc >= 2) ? static_cast<int>(*fc) : 2;
+                    bool is_rv = rvar_names.count(old_v) > 0;
+                    if (is_rv) {
+                        rvar_names.insert(outer_v);
+                        rvar_names.insert(inner_v);
+                    }
+                    auto oit = root_origin_of.find(old_v);
+                    if (oit != root_origin_of.end()) {
+                        const std::string orig = oit->second;
+                        root_origin_of[outer_v] = orig;
+                        root_origin_of[inner_v] = orig;
+                    }
+                    inner_split_factors[inner_v] = factor;
+                    st.splits.push_back(SplitDirective{
+                        old_v, outer_v, inner_v, factor, sp.tail, is_rv});
+                } else if (sp.split_type == Split::FuseVars) {
+                    const std::string in_v = short_dim_name(sp.inner);
+                    const std::string out_v = short_dim_name(sp.outer);
+                    const std::string fused_v = short_dim_name(sp.old_var);
+                    if (rvar_names.count(in_v) || rvar_names.count(out_v)) {
+                        rvar_names.insert(fused_v);
+                    }
+                    st.fuses.push_back(FuseDirective{in_v, out_v, fused_v});
+                }
+            }
+
+            bool all_never_partition = false;
+            int pure_dim_cnt = 0;
+            int never_part_cnt = 0;
+            int unroll_prod = 1;
+
+            for (const Dim &d : ss.dims()) {
+                if (d.var == Var::outermost().name()) {
+                    continue;
+                }
+                const std::string short_v = short_dim_name(d.var);
+                st.reorder_vars.push_back(short_v);
+                if (!d.is_rvar()) {
+                    ++pure_dim_cnt;
+                    if (d.partition_policy == Partition::Never) {
+                        ++never_part_cnt;
+                    }
+                }
+                LoopAnnotation ann = map_for_type(d.for_type);
+                if (ann != LoopAnnotation::Serial) {
+                    st.bindings.push_back(LoopBinding{short_v, ann, d.is_rvar()});
+                    if (ann == LoopAnnotation::Unroll && !d.is_rvar()) {
+                        auto fit = inner_split_factors.find(short_v);
+                        if (fit != inner_split_factors.end()) {
+                            unroll_prod = std::min(64, unroll_prod * std::max(1, fit->second));
+                        }
+                    }
+                }
+            }
+            all_never_partition = (pure_dim_cnt > 0 && never_part_cnt == pure_dim_cnt);
+            if (s_idx == 0 && all_never_partition) {
+                spec.never_partition_all = true;
+            }
+            if (s_idx == 0) {
+                spec.unroll_factor = std::max(1, unroll_prod);
+                for (const SplitDirective &sd : st.splits) {
+                    if (!sd.is_rvar) {
+                        auto oit = root_origin_of.find(sd.inner_var);
+                        if (oit != root_origin_of.end()) {
+                            if (!pargs.empty() && oit->second == pargs[0]) {
+                                spec.tile_x = std::max(spec.tile_x, sd.factor);
+                            } else if (pargs.size() >= 2 && oit->second == pargs[1]) {
+                                spec.tile_y = std::max(spec.tile_y, sd.factor);
+                            }
+                        }
+                    }
+                }
+            }
+
+            spec.stages.push_back(std::move(st));
+        };
+
+        if (fn.has_pure_definition()) {
+            lift_stage(0, fn.definition());
+        }
+        for (size_t u = 0; u < fn.updates().size(); ++u) {
+            lift_stage(static_cast<int>(u + 1), fn.updates()[u]);
+        }
+
+        if (explicit_placement) {
+            spec.lock_mask |= ScheduleLock::Placement;
+        }
+        if (explicit_storage) {
+            spec.lock_mask |= ScheduleLock::Storage;
+        }
+        if (any_stage_touched) {
+            spec.lock_mask |= (ScheduleLock::Placement | ScheduleLock::Stages | ScheduleLock::SplitFactors);
+        }
+
+        if (spec.lock_mask != ScheduleLock::None && !is_raw_input_wrapper) {
+            ++num_touched;
+        }
+    }
+
+    if (num_touched_funcs_out != nullptr) {
+        *num_touched_funcs_out = num_touched;
+    }
+    if (num_nontrivial_funcs_out != nullptr) {
+        *num_nontrivial_funcs_out = num_nontrivial;
+    }
+    return lifted;
 }
 
 }  // namespace PGAS

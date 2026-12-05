@@ -47,6 +47,8 @@ struct EdgeFootprint {
     bool is_downsample = false;
     bool is_upsample = false;
     int decimation_factor = 1;
+    int scale_num = 1;
+    int scale_den = 1;
     std::vector<int64_t> stencil_span_per_dim;
 };
 
@@ -73,6 +75,10 @@ struct StageAnalysis {
     StageMotif motif = StageMotif::Pointwise;
     bool has_scatter_store = false;
     bool has_sequential_self_dep = false;
+    bool has_transposed_access = false;
+    int preferred_stride1_dim = 0;
+    int live_ssa_values = 2;
+    int64_t pure_parallelism_est = 1;
     std::vector<bool> rvar_is_associative;
 };
 
@@ -98,7 +104,10 @@ struct FuncNode {
     std::string cut_reason;
     int subgraph_id = 0;
     int pyramid_octave = 0;
+    int align_quantum_x = 1;
+    int align_quantum_y = 1;
     bool prefers_interleaved_channels = false;
+    bool has_interleaved_output_stride = false;
 };
 
 struct Subgraph {
