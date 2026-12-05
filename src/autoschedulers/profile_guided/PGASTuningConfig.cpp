@@ -15,34 +15,7 @@ namespace {
 
 constexpr const char *kLabel = "PGASTuningConfig JSON";
 
-bool json_read_int_array(const std::map<std::string, JsonValue> &obj,
-                         const char *section,
-                         const char *key,
-                         int min_elem,
-                         std::vector<int> *out) {
-    auto it = obj.find(key);
-    if (it == obj.end()) {
-        return false;
-    }
-    const JsonValue &v = it->second;
-    user_assert(v.type == JsonType::Array && !v.array_val.empty())
-        << "ProfileGuided: expected non-empty integer array for '" << section << "." << key
-        << "' in " << kLabel << "\n";
-    std::vector<int> vals;
-    vals.reserve(v.array_val.size());
-    for (const JsonValue &elem : v.array_val) {
-        user_assert(elem.type == JsonType::Number && elem.has_int)
-            << "ProfileGuided: expected integer elements in '" << section << "." << key
-            << "' in " << kLabel << "\n";
-        user_assert(elem.int_val >= min_elem && elem.int_val <= 1048576)
-            << "ProfileGuided: element " << elem.int_val << " out of bounds in '"
-            << section << "." << key << "' in " << kLabel << "\n";
-        vals.push_back(static_cast<int>(elem.int_val));
-    }
-    *out = std::move(vals);
-    return true;
-}
-
+// Reads an optional finite `>= 0.0` numeric field `key` from `obj` into `*out`; asserts on invalid type/range.
 bool json_read_nonneg_double(const std::map<std::string, JsonValue> &obj,
                              const char *section,
                              const char *key,
@@ -59,17 +32,110 @@ bool json_read_nonneg_double(const std::map<std::string, JsonValue> &obj,
     return true;
 }
 
-std::string format_int_array(const std::vector<int> &arr) {
-    std::ostringstream oss;
-    oss << "[";
-    for (size_t i = 0; i < arr.size(); ++i) {
-        if (i > 0) {
-            oss << ", ";
-        }
-        oss << arr[i];
+// Parses a `search.surrogate_mode` JSON value into `SurrogateMode`, raising `user_error` on unknown strings.
+SurrogateMode parse_surrogate_mode(const JsonValue &sm) {
+    user_assert(sm.type == JsonType::String) << kLabel << ": 'search.surrogate_mode' must be a string\n";
+    const std::string &sv = sm.str_val;
+    if (sv == "nnls" || sv == "linear_nnls") {
+        return SurrogateMode::LinearNNLS;
     }
-    oss << "]";
-    return oss.str();
+    if (sv == "roofline_max") {
+        return SurrogateMode::RooflineMax;
+    }
+    if (sv == "pairwise_rank") {
+        return SurrogateMode::PairwiseRank;
+    }
+    if (sv == "hybrid") {
+        return SurrogateMode::Hybrid;
+    }
+    user_error << kLabel << ": unknown search.surrogate_mode '" << sv
+               << "' (expected 'nnls', 'roofline_max', 'pairwise_rank', or 'hybrid')\n";
+    return SurrogateMode::Hybrid;
+}
+
+// Returns the canonical JSON string representation of `mode`.
+const char *surrogate_mode_to_string(SurrogateMode mode) {
+    switch (mode) {
+    case SurrogateMode::LinearNNLS:
+        return "nnls";
+    case SurrogateMode::RooflineMax:
+        return "roofline_max";
+    case SurrogateMode::PairwiseRank:
+        return "pairwise_rank";
+    case SurrogateMode::Hybrid:
+        return "hybrid";
+    }
+    return "hybrid";
+}
+
+// Applies optional `"dag"` JSON overrides into `*out`.
+void parse_dag_tuning(const std::map<std::string, JsonValue> &dag, DAGTuningConfig *out) {
+    json_read_int(dag, "dag", "default_spatial_extent", 1, &out->default_spatial_extent, kLabel);
+    json_read_int(dag, "dag", "multiscale_min_pyramid_depth", 1, &out->multiscale_min_pyramid_depth, kLabel);
+    json_read_int(dag, "dag", "multiscale_min_cut_bytes", 0, &out->multiscale_min_cut_bytes, kLabel);
+    json_read_int(dag, "dag", "tiny_invariant_table_max_points", 0, &out->tiny_invariant_table_max_points, kLabel);
+    json_read_int(dag, "dag", "large_dag_node_threshold", 1, &out->large_dag_node_threshold, kLabel);
+    json_read_int(dag, "dag", "shared_helper_inline_max_ops", 0, &out->shared_helper_inline_max_ops, kLabel);
+}
+
+// Applies optional `"grammar"` JSON overrides into `*out`.
+void parse_grammar_tuning(const std::map<std::string, JsonValue> &gr, GrammarTuningConfig *out) {
+    json_read_int(gr, "grammar", "max_inlined_ast_ops", 1, &out->max_inlined_ast_ops, kLabel);
+    json_read_int(gr, "grammar", "max_vector_multiple", 1, &out->max_vector_multiple, kLabel);
+    json_read_int(gr, "grammar", "max_splits_per_axis", 1, &out->max_splits_per_axis, kLabel);
+    json_read_positive_double(gr, "grammar", "parallel_deficit_core_mult", &out->parallel_deficit_core_mult, kLabel);
+    json_read_int(gr, "grammar", "stack_alloc_max_bytes", 0, &out->stack_alloc_max_bytes, kLabel);
+    json_read_int(gr, "grammar", "min_parallel_work_ops", 1, &out->min_parallel_work_ops, kLabel);
+    json_read_positive_double(gr, "grammar", "gpu_shared_utilization_cap", &out->gpu_shared_utilization_cap, kLabel);
+    json_read_int(gr, "grammar", "portable_gpu_max_workgroup", 32, &out->portable_gpu_max_workgroup, kLabel);
+}
+
+// Applies optional `"pruner"` JSON overrides into `*out`.
+void parse_pruner_tuning(const std::map<std::string, JsonValue> &pr, PrunerTuningConfig *out) {
+    json_read_positive_double(pr, "pruner", "l1d_utilization_cap", &out->l1d_utilization_cap, kLabel);
+    json_read_positive_double(pr, "pruner", "l2_utilization_cap", &out->l2_utilization_cap, kLabel);
+    json_read_positive_double(pr, "pruner", "l2_smt_contention_factor", &out->l2_smt_contention_factor, kLabel);
+    json_read_positive_double(pr, "pruner", "tlb_utilization_cap", &out->tlb_utilization_cap, kLabel);
+    json_read_positive_double(pr, "pruner", "register_unroll_utilization_cap", &out->register_unroll_utilization_cap, kLabel);
+    json_read_positive_double(pr, "pruner", "register_total_utilization_cap", &out->register_total_utilization_cap, kLabel);
+    json_read_int(pr, "pruner", "max_rvar_unroll", 1, &out->max_rvar_unroll, kLabel);
+
+    json_read_nonneg_double(pr, "pruner", "cpu_parallel_barrier_ns", &out->cpu_parallel_barrier_ns);
+    json_read_nonneg_double(pr, "pruner", "cpu_per_task_dispatch_ns", &out->cpu_per_task_dispatch_ns);
+    json_read_nonneg_double(pr, "pruner", "gpu_kernel_launch_ns", &out->gpu_kernel_launch_ns);
+    json_read_uint64(pr, "pruner", "tiny_serial_table_max_points", 0, &out->tiny_serial_table_max_points, kLabel);
+}
+
+// Applies optional `"search"` JSON overrides into `*out`.
+void parse_search_tuning(const std::map<std::string, JsonValue> &sr, SearchTuningConfig *out) {
+    json_read_int(sr, "search", "profiler_sleep_us", 10, &out->profiler_sleep_us, kLabel);
+    json_read_nonneg_double(sr, "search", "llc_scrub_multiplier", &out->llc_scrub_multiplier);
+    json_read_nonneg_double(sr, "search", "phase3_reserve_fraction", &out->phase3_reserve_fraction);
+    json_read_nonneg_double(sr, "search", "phase3_min_reserve_sec", &out->phase3_min_reserve_sec);
+
+    json_read_int(sr, "search", "skew_max_subgraphs", 1, &out->skew_max_subgraphs, kLabel);
+    json_read_nonneg_double(sr, "search", "skew_share_threshold", &out->skew_share_threshold);
+    json_read_positive_double(sr, "search", "skew_ratio_threshold", &out->skew_ratio_threshold, kLabel);
+    json_read_int(sr, "search", "skew_top_candidates", 1, &out->skew_top_candidates, kLabel);
+
+    json_read_positive_double(sr, "search", "cegar_low_utilization_ratio", &out->cegar_low_utilization_ratio, kLabel);
+    json_read_positive_double(sr, "search", "cegar_recompute_ratio", &out->cegar_recompute_ratio, kLabel);
+    json_read_positive_double(sr, "search", "cegar_inward_max_growth", &out->cegar_inward_max_growth, kLabel);
+    json_read_positive_double(sr, "search", "cegar_high_alu_per_byte", &out->cegar_high_alu_per_byte, kLabel);
+    json_read_positive_double(sr, "search", "cegar_low_alu_per_byte", &out->cegar_low_alu_per_byte, kLabel);
+
+    if (auto it = sr.find("surrogate_mode"); it != sr.end()) {
+        out->surrogate_mode = parse_surrogate_mode(it->second);
+    }
+    json_read_nonneg_double(sr, "search", "nnls_ridge_lambda", &out->nnls_ridge_lambda);
+    json_read_int(sr, "search", "nnls_top_bottlenecks", 1, &out->nnls_top_bottlenecks, kLabel);
+    json_read_int(sr, "search", "nnls_max_neighbors", 1, &out->nnls_max_neighbors, kLabel);
+    json_read_nonneg_double(sr, "search", "refine_freeze_share", &out->refine_freeze_share);
+
+    json_read_positive_double(sr, "search", "worker_per_cand_timeout_fraction", &out->worker_per_cand_timeout_fraction, kLabel);
+    json_read_positive_double(sr, "search", "worker_per_cand_min_sec", &out->worker_per_cand_min_sec, kLabel);
+    json_read_positive_double(sr, "search", "worker_per_cand_max_sec", &out->worker_per_cand_max_sec, kLabel);
+    json_read_nonneg_double(sr, "search", "skip_equiv_min_remaining_sec", &out->skip_equiv_min_remaining_sec);
 }
 
 }  // namespace
@@ -92,87 +158,18 @@ PGASTuningConfig PGASTuningConfig::parse_json(const std::string &json_str) {
     const auto &root = root_val.object_val;
 
     PGASTuningConfig cfg;
-
     if (const auto *dag = json_find_object(root, "dag", kLabel)) {
-        json_read_int(*dag, "dag", "default_spatial_extent", 1, &cfg.dag.default_spatial_extent, kLabel);
-        json_read_int(*dag, "dag", "multiscale_min_pyramid_depth", 1, &cfg.dag.multiscale_min_pyramid_depth, kLabel);
-        json_read_int(*dag, "dag", "multiscale_min_cut_bytes", 0, &cfg.dag.multiscale_min_cut_bytes, kLabel);
-        json_read_int(*dag, "dag", "tiny_invariant_table_max_points", 0, &cfg.dag.tiny_invariant_table_max_points, kLabel);
-        json_read_int(*dag, "dag", "large_dag_node_threshold", 1, &cfg.dag.large_dag_node_threshold, kLabel);
-        json_read_int(*dag, "dag", "shared_helper_inline_max_ops", 0, &cfg.dag.shared_helper_inline_max_ops, kLabel);
+        parse_dag_tuning(*dag, &cfg.dag);
     }
-
     if (const auto *gr = json_find_object(root, "grammar", kLabel)) {
-        json_read_int(*gr, "grammar", "max_inlined_ast_ops", 1, &cfg.grammar.max_inlined_ast_ops, kLabel);
-        json_read_int(*gr, "grammar", "max_vector_multiple", 1, &cfg.grammar.max_vector_multiple, kLabel);
-        json_read_int(*gr, "grammar", "max_splits_per_axis", 1, &cfg.grammar.max_splits_per_axis, kLabel);
-        json_read_positive_double(*gr, "grammar", "parallel_deficit_core_mult", &cfg.grammar.parallel_deficit_core_mult, kLabel);
-        json_read_int(*gr, "grammar", "stack_alloc_max_bytes", 0, &cfg.grammar.stack_alloc_max_bytes, kLabel);
-        json_read_int(*gr, "grammar", "min_parallel_work_ops", 1, &cfg.grammar.min_parallel_work_ops, kLabel);
-        json_read_positive_double(*gr, "grammar", "gpu_shared_utilization_cap", &cfg.grammar.gpu_shared_utilization_cap, kLabel);
-        json_read_int(*gr, "grammar", "portable_gpu_max_workgroup", 32, &cfg.grammar.portable_gpu_max_workgroup, kLabel);
+        parse_grammar_tuning(*gr, &cfg.grammar);
     }
-
     if (const auto *pr = json_find_object(root, "pruner", kLabel)) {
-        json_read_positive_double(*pr, "pruner", "l1d_utilization_cap", &cfg.pruner.l1d_utilization_cap, kLabel);
-        json_read_positive_double(*pr, "pruner", "l2_utilization_cap", &cfg.pruner.l2_utilization_cap, kLabel);
-        json_read_positive_double(*pr, "pruner", "l2_smt_contention_factor", &cfg.pruner.l2_smt_contention_factor, kLabel);
-        json_read_positive_double(*pr, "pruner", "tlb_utilization_cap", &cfg.pruner.tlb_utilization_cap, kLabel);
-        json_read_positive_double(*pr, "pruner", "register_unroll_utilization_cap", &cfg.pruner.register_unroll_utilization_cap, kLabel);
-        json_read_positive_double(*pr, "pruner", "register_total_utilization_cap", &cfg.pruner.register_total_utilization_cap, kLabel);
-        json_read_int(*pr, "pruner", "max_rvar_unroll", 1, &cfg.pruner.max_rvar_unroll, kLabel);
-
-        json_read_nonneg_double(*pr, "pruner", "cpu_parallel_barrier_ns", &cfg.pruner.cpu_parallel_barrier_ns);
-        json_read_nonneg_double(*pr, "pruner", "cpu_per_task_dispatch_ns", &cfg.pruner.cpu_per_task_dispatch_ns);
-        json_read_nonneg_double(*pr, "pruner", "gpu_kernel_launch_ns", &cfg.pruner.gpu_kernel_launch_ns);
-        json_read_uint64(*pr, "pruner", "tiny_serial_table_max_points", 0, &cfg.pruner.tiny_serial_table_max_points, kLabel);
+        parse_pruner_tuning(*pr, &cfg.pruner);
     }
-
     if (const auto *sr = json_find_object(root, "search", kLabel)) {
-        json_read_int(*sr, "search", "profiler_sleep_us", 10, &cfg.search.profiler_sleep_us, kLabel);
-        json_read_nonneg_double(*sr, "search", "llc_scrub_multiplier", &cfg.search.llc_scrub_multiplier);
-        json_read_nonneg_double(*sr, "search", "phase3_reserve_fraction", &cfg.search.phase3_reserve_fraction);
-        json_read_nonneg_double(*sr, "search", "phase3_min_reserve_sec", &cfg.search.phase3_min_reserve_sec);
-
-        json_read_int(*sr, "search", "skew_max_subgraphs", 1, &cfg.search.skew_max_subgraphs, kLabel);
-        json_read_nonneg_double(*sr, "search", "skew_share_threshold", &cfg.search.skew_share_threshold);
-        json_read_positive_double(*sr, "search", "skew_ratio_threshold", &cfg.search.skew_ratio_threshold, kLabel);
-        json_read_int(*sr, "search", "skew_top_candidates", 1, &cfg.search.skew_top_candidates, kLabel);
-
-        json_read_positive_double(*sr, "search", "cegar_low_utilization_ratio", &cfg.search.cegar_low_utilization_ratio, kLabel);
-        json_read_positive_double(*sr, "search", "cegar_recompute_ratio", &cfg.search.cegar_recompute_ratio, kLabel);
-        json_read_positive_double(*sr, "search", "cegar_inward_max_growth", &cfg.search.cegar_inward_max_growth, kLabel);
-        json_read_positive_double(*sr, "search", "cegar_high_alu_per_byte", &cfg.search.cegar_high_alu_per_byte, kLabel);
-        json_read_positive_double(*sr, "search", "cegar_low_alu_per_byte", &cfg.search.cegar_low_alu_per_byte, kLabel);
-
-        if (auto it = sr->find("surrogate_mode"); it != sr->end()) {
-            const JsonValue &sm = it->second;
-            user_assert(sm.type == JsonType::String) << kLabel << ": 'search.surrogate_mode' must be a string\n";
-            const std::string &sv = sm.str_val;
-            if (sv == "nnls" || sv == "linear_nnls") {
-                cfg.search.surrogate_mode = SurrogateMode::LinearNNLS;
-            } else if (sv == "roofline_max") {
-                cfg.search.surrogate_mode = SurrogateMode::RooflineMax;
-            } else if (sv == "pairwise_rank") {
-                cfg.search.surrogate_mode = SurrogateMode::PairwiseRank;
-            } else if (sv == "hybrid") {
-                cfg.search.surrogate_mode = SurrogateMode::Hybrid;
-            } else {
-                user_error << kLabel << ": unknown search.surrogate_mode '" << sv
-                           << "' (expected 'nnls', 'roofline_max', 'pairwise_rank', or 'hybrid')\n";
-            }
-        }
-        json_read_nonneg_double(*sr, "search", "nnls_ridge_lambda", &cfg.search.nnls_ridge_lambda);
-        json_read_int(*sr, "search", "nnls_top_bottlenecks", 1, &cfg.search.nnls_top_bottlenecks, kLabel);
-        json_read_int(*sr, "search", "nnls_max_neighbors", 1, &cfg.search.nnls_max_neighbors, kLabel);
-        json_read_nonneg_double(*sr, "search", "refine_freeze_share", &cfg.search.refine_freeze_share);
-
-        json_read_positive_double(*sr, "search", "worker_per_cand_timeout_fraction", &cfg.search.worker_per_cand_timeout_fraction, kLabel);
-        json_read_positive_double(*sr, "search", "worker_per_cand_min_sec", &cfg.search.worker_per_cand_min_sec, kLabel);
-        json_read_positive_double(*sr, "search", "worker_per_cand_max_sec", &cfg.search.worker_per_cand_max_sec, kLabel);
-        json_read_nonneg_double(*sr, "search", "skip_equiv_min_remaining_sec", &cfg.search.skip_equiv_min_remaining_sec);
+        parse_search_tuning(*sr, &cfg.search);
     }
-
     return cfg;
 }
 
@@ -224,7 +221,7 @@ std::string PGASTuningConfig::to_json() const {
         << "    \"cegar_inward_max_growth\": " << format_json_double(search.cegar_inward_max_growth) << ",\n"
         << "    \"cegar_high_alu_per_byte\": " << format_json_double(search.cegar_high_alu_per_byte) << ",\n"
         << "    \"cegar_low_alu_per_byte\": " << format_json_double(search.cegar_low_alu_per_byte) << ",\n"
-        << "    \"surrogate_mode\": \"" << (search.surrogate_mode == SurrogateMode::LinearNNLS ? "nnls" : (search.surrogate_mode == SurrogateMode::RooflineMax ? "roofline_max" : (search.surrogate_mode == SurrogateMode::PairwiseRank ? "pairwise_rank" : "hybrid"))) << "\",\n"
+        << "    \"surrogate_mode\": \"" << surrogate_mode_to_string(search.surrogate_mode) << "\",\n"
         << "    \"nnls_ridge_lambda\": " << format_json_double(search.nnls_ridge_lambda) << ",\n"
         << "    \"nnls_top_bottlenecks\": " << search.nnls_top_bottlenecks << ",\n"
         << "    \"nnls_max_neighbors\": " << search.nnls_max_neighbors << ",\n"

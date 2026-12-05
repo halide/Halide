@@ -599,6 +599,494 @@ SimFunc build_initial_sim_func(const FuncScheduleSpec &spec,
     return sf;
 }
 
+struct VarDeclInfo {
+    std::string cname;
+    std::string raw_name;
+    bool is_rvar = false;
+};
+
+struct VarSymbolTable {
+    std::set<std::string> *used_identifiers = nullptr;
+    std::map<std::pair<std::string, bool>, std::string> var_cnames;
+    std::vector<VarDeclInfo> ordered_decls;
+
+    std::string ref(const std::string &raw_name, bool is_rvar) {
+        if (raw_name == "__outermost") {
+            return "Var::outermost()";
+        }
+        const auto key = std::make_pair(raw_name, is_rvar);
+        if (auto it = var_cnames.find(key); it != var_cnames.end()) {
+            return it->second;
+        }
+        const std::string cname = allocate_unique_identifier(
+            raw_name, is_rvar ? "rv" : "v", *used_identifiers);
+        var_cnames.emplace(key, cname);
+        ordered_decls.push_back(VarDeclInfo{cname, raw_name, is_rvar});
+        return cname;
+    }
+};
+
+// Formats multi-line summary comments as `//`-prefixed C++ header lines.
+void emit_summary_header(std::ostringstream &out, const std::string &summary_comment) {
+    if (summary_comment.empty()) {
+        return;
+    }
+    std::istringstream css(summary_comment);
+    std::string line;
+    while (std::getline(css, line)) {
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+        if (line.rfind("//", 0) == 0) {
+            out << line << "\n";
+        } else if (line.empty()) {
+            out << "//\n";
+        } else {
+            out << "// " << line << "\n";
+        }
+    }
+}
+
+// Builds the Func-level `.reorder_storage` / `.store_in` / `.align_storage` / `.fold_storage`
+// method chain for `spec`. Inputs: `spec`, `sf`. Mutates `vars`. Returns method-call strings.
+std::vector<std::string> build_func_storage_chain_cpp(const FuncScheduleSpec &spec,
+                                                      const SimFunc &sf,
+                                                      VarSymbolTable &vars) {
+    std::vector<std::string> chain;
+    if (spec.storage_order.size() >= 2) {
+        std::vector<std::string> s_vars;
+        std::set<std::string> seen;
+        for (const auto &vname : spec.storage_order) {
+            if (!vname.empty() && !seen.count(vname) && sf.has_storage_dim(vname)) {
+                seen.insert(vname);
+                s_vars.push_back(vars.ref(vname, false));
+            }
+        }
+        if (s_vars.size() >= 2) {
+            std::ostringstream call;
+            call << ".reorder_storage(";
+            for (size_t i = 0; i < s_vars.size(); ++i) {
+                if (i > 0) {
+                    call << ", ";
+                }
+                call << s_vars[i];
+            }
+            call << ")";
+            chain.push_back(call.str());
+        }
+    }
+
+    if (sf.is_output) {
+        return chain;
+    }
+    if (spec.memory_type != MemoryType::Auto) {
+        chain.push_back(std::string(".store_in(") + memory_type_cpp(spec.memory_type) + ")");
+    }
+    if (!spec.align_dim_var.empty() && spec.align_modulus > 0 && sf.has_storage_dim(spec.align_dim_var)) {
+        chain.push_back(
+            ".align_storage(" + vars.ref(spec.align_dim_var, false) + ", " +
+            std::to_string(spec.align_modulus) + ")");
+    }
+    if (spec.fold_storage.has_value() &&
+        !spec.fold_storage->dim_var.empty() &&
+        spec.fold_storage->factor > 0 &&
+        sf.has_storage_dim(spec.fold_storage->dim_var)) {
+        std::ostringstream call;
+        call << ".fold_storage(" << vars.ref(spec.fold_storage->dim_var, false)
+             << ", " << spec.fold_storage->factor;
+        if (!spec.fold_storage->fold_forward) {
+            call << ", false";
+        }
+        call << ")";
+        chain.push_back(call.str());
+    }
+    return chain;
+}
+
+// Emits `.split` + `.rfactor(...)` and intermediate Func scheduling on an update stage.
+// Inputs: `spec`, `st`, `fc`, `stage_expr`, `target`. Mutates `sf`, `sim_st`, `vars`, `body_out`.
+void emit_stage_rfactor_cpp(const FuncScheduleSpec &spec,
+                            const StageScheduleSpec &st,
+                            SimFunc &sf,
+                            SimStage &sim_st,
+                            const std::string &fc,
+                            const std::string &stage_expr,
+                            const Target &target,
+                            VarSymbolTable &vars,
+                            std::ostringstream &body_out) {
+    if (!st.rfactor.enabled || st.stage_index < 1) {
+        return;
+    }
+    const auto &rf = st.rfactor;
+    const SimDim *rdim = rf.rvar_name.empty() ? nullptr : sim_st.find_dim(rf.rvar_name);
+    if (!rdim || !rdim->is_rvar ||
+        rf.outer_rvar_name.empty() ||
+        rf.inner_rvar_name.empty() ||
+        rf.outer_rvar_name == rf.inner_rvar_name ||
+        rf.helper_var_name.empty() ||
+        rf.factor <= 0) {
+        return;
+    }
+
+    std::optional<int64_t> orig_ext;
+    if (auto ext_it = sf.const_rvar_extents.find({st.stage_index, rf.rvar_name});
+        ext_it != sf.const_rvar_extents.end()) {
+        orig_ext = ext_it->second;
+    }
+
+    const std::string rv_c = vars.ref(rf.rvar_name, true);
+    const std::string ro_c = vars.ref(rf.outer_rvar_name, true);
+    const std::string ri_c = vars.ref(rf.inner_rvar_name, true);
+    const std::string u_c = vars.ref(rf.helper_var_name, false);
+    const std::string inter_c = allocate_unique_identifier(
+        fc + "_intm", "f_intm", *vars.used_identifiers);
+
+    sim_st.apply_split(rf.rvar_name, rf.outer_rvar_name, rf.inner_rvar_name);
+    sim_st.apply_rfactor(rf.outer_rvar_name, sf.pure_args);
+
+    body_out << stage_expr << "\n"
+             << "    .split(" << rv_c << ", " << ro_c << ", " << ri_c
+             << ", " << rf.factor << ", TailStrategy::GuardWithIf);\n"
+             << "Func " << inter_c << " = " << stage_expr
+             << ".rfactor(" << ro_c << ", " << u_c << ");\n"
+             << inter_c << "\n";
+    if (spec.placement == PlacementKind::ComputeRoot || sf.is_output) {
+        body_out << "    .compute_root()";
+    } else {
+        body_out << "    .compute_at(" << fc << ", Var::outermost())";
+    }
+
+    if (rf.vectorize_intermediate) {
+        const int vec_w = std::max(2, target.natural_vector_size(sf.primary_type));
+        if (orig_ext.has_value() && *orig_ext > 0) {
+            const int64_t outer_ext = (*orig_ext + rf.factor - 1) / rf.factor;
+            if (outer_ext >= 2 && outer_ext <= 16) {
+                body_out << "\n    .vectorize(" << u_c << ");\n"
+                         << inter_c << ".update(0)\n    .vectorize(" << u_c << ");\n";
+            } else if (outer_ext > 16) {
+                body_out << "\n    .vectorize(" << u_c << ", " << vec_w << ", TailStrategy::GuardWithIf);\n"
+                         << inter_c << ".update(0)\n    .vectorize(" << u_c << ", " << vec_w << ", TailStrategy::GuardWithIf);\n";
+            } else {
+                body_out << ";\n";
+            }
+        } else {
+            body_out << "\n    .vectorize(" << u_c << ", " << vec_w << ", TailStrategy::GuardWithIf);\n"
+                     << inter_c << ".update(0)\n    .vectorize(" << u_c << ", " << vec_w << ", TailStrategy::GuardWithIf);\n";
+        }
+        return;
+    }
+
+    if ((spec.placement == PlacementKind::ComputeRoot || sf.is_output) && !target.has_gpu_feature()) {
+        const int cl_elems = std::max(2, 64 / std::max(1, sf.primary_type.bytes()));
+        if (!sf.pure_args.empty()) {
+            body_out << "\n    .align_storage(" << inter_c << ".args()[0], " << cl_elems << ")";
+        }
+        body_out << "\n    .parallel(" << u_c << ");\n"
+                 << "{\n"
+                 << "    std::vector<VarOrRVar> pg_rf_order;\n"
+                 << "    for (const auto &pg_d : " << inter_c << ".update(0).get_schedule().dims()) {\n"
+                 << "        if (pg_d.var != Var::outermost().name() && pg_d.var != " << u_c << ".name()) {\n"
+                 << "            pg_rf_order.push_back(pg_d.is_rvar() ? VarOrRVar(RVar(pg_d.var)) : VarOrRVar(Var(pg_d.var)));\n"
+                 << "        }\n"
+                 << "    }\n"
+                 << "    pg_rf_order.push_back(" << u_c << ");\n"
+                 << "    if (pg_rf_order.size() >= 2) {\n"
+                 << "        " << inter_c << ".update(0).reorder(pg_rf_order);\n"
+                 << "    }\n"
+                 << "    " << inter_c << ".update(0).parallel(" << u_c << ");\n"
+                 << "}\n";
+    } else {
+        body_out << ";\n";
+    }
+}
+
+// Appends stage `.split`, `.fuse`, `.reorder`, atomicity, and loop-binding calls to `chain`.
+// Inputs: `spec`, `st`. Mutates `sim_st`, `vars`, `chain`.
+void append_stage_reshaping_and_bindings_cpp(const FuncScheduleSpec &spec,
+                                             const StageScheduleSpec &st,
+                                             SimStage &sim_st,
+                                             VarSymbolTable &vars,
+                                             std::vector<std::string> &chain) {
+    for (const auto &sp : st.splits) {
+        if (sp.factor <= 0 || sp.old_var.empty() || sp.outer_var.empty() ||
+            sp.inner_var.empty() || sp.outer_var == sp.inner_var) {
+            continue;
+        }
+        if (st.rfactor.enabled && st.stage_index >= 1 && sp.is_rvar && sp.old_var == st.rfactor.rvar_name) {
+            continue;
+        }
+        const SimDim *d = sim_st.find_dim(sp.old_var);
+        if (!d) {
+            continue;
+        }
+        const bool is_rv = d->is_rvar;
+        const TailStrategy tail = sanitize_tail_strategy(sp.tail, is_rv, st.stage_index);
+        const std::string old_c = vars.ref(sp.old_var, is_rv);
+        const std::string out_c = vars.ref(sp.outer_var, is_rv);
+        const std::string in_c = vars.ref(sp.inner_var, is_rv);
+        sim_st.apply_split(sp.old_var, sp.outer_var, sp.inner_var);
+
+        std::ostringstream call;
+        call << ".split(" << old_c << ", " << out_c << ", " << in_c
+             << ", " << sp.factor << ", " << tail_strategy_cpp(tail) << ")";
+        chain.push_back(call.str());
+    }
+
+    auto emit_fuses = [&]() {
+        for (const auto &fu : st.fuses) {
+            if (fu.var1.empty() || fu.var2.empty() || fu.fused_var.empty() || fu.var1 == fu.var2) {
+                continue;
+            }
+            const SimDim *d1 = sim_st.find_dim(fu.var1);
+            const SimDim *d2 = sim_st.find_dim(fu.var2);
+            if (!d1 || !d2 || d1->is_rvar != d2->is_rvar) {
+                continue;
+            }
+            const bool is_rv = d1->is_rvar;
+            const std::string v1_c = vars.ref(fu.var1, is_rv);
+            const std::string v2_c = vars.ref(fu.var2, is_rv);
+            const std::string vf_c = vars.ref(fu.fused_var, is_rv);
+            sim_st.apply_fuse(fu.var1, fu.var2, fu.fused_var);
+            chain.push_back(".fuse(" + v1_c + ", " + v2_c + ", " + vf_c + ")");
+        }
+    };
+
+    auto emit_reorder = [&]() {
+        if (st.reorder_vars.size() < 2) {
+            return;
+        }
+        std::vector<std::string> raw_order;
+        std::vector<std::string> cpp_order;
+        std::set<std::string> seen;
+        for (size_t ri = 0; ri < st.reorder_vars.size(); ++ri) {
+            std::string vname = st.reorder_vars[ri];
+            if (st.rfactor.enabled && st.stage_index >= 1 && vname == st.rfactor.rvar_name) {
+                vname = st.rfactor.outer_rvar_name;
+            }
+            if (vname == "__outermost") {
+                if (ri + 1 == st.reorder_vars.size() && !seen.count("__outermost")) {
+                    seen.insert("__outermost");
+                    raw_order.push_back("__outermost");
+                    cpp_order.emplace_back("Var::outermost()");
+                }
+                continue;
+            }
+            const SimDim *d = sim_st.find_dim(vname);
+            if (!d || seen.count(d->var)) {
+                continue;
+            }
+            seen.insert(d->var);
+            raw_order.push_back(vname);
+            cpp_order.push_back(vars.ref(vname, d->is_rvar));
+        }
+        if (cpp_order.size() < 2) {
+            return;
+        }
+        sim_st.apply_reorder(raw_order);
+        std::ostringstream call;
+        call << ".reorder(";
+        for (size_t i = 0; i < cpp_order.size(); ++i) {
+            if (i > 0) {
+                call << ", ";
+            }
+            call << cpp_order[i];
+        }
+        call << ")";
+        chain.push_back(call.str());
+    };
+
+    if (should_reorder_before_fuse_sim(sim_st, st)) {
+        emit_reorder();
+        emit_fuses();
+    } else {
+        emit_fuses();
+        emit_reorder();
+    }
+
+    if (st.allow_race_conditions) {
+        sim_st.touched = true;
+        chain.emplace_back(".allow_race_conditions()");
+    }
+    if (st.use_atomic) {
+        sim_st.touched = true;
+        chain.emplace_back(".atomic()");
+    }
+    if (spec.never_partition_all) {
+        sim_st.touched = true;
+        chain.emplace_back(".never_partition_all()");
+    }
+
+    int gpu_block_count = 0;
+    int gpu_thread_count = 0;
+    for (const auto &b : st.bindings) {
+        if (b.annotation == LoopAnnotation::Serial || b.var.empty()) {
+            continue;
+        }
+        bool is_rv = b.is_rvar;
+        if (b.var != "__outermost") {
+            const SimDim *d = sim_st.find_dim(b.var);
+            if (!d) {
+                continue;
+            }
+            is_rv = d->is_rvar;
+        }
+        switch (b.annotation) {
+        case LoopAnnotation::Serial:
+            break;
+        case LoopAnnotation::Vectorize:
+            sim_st.mark_parallel(b.var);
+            chain.push_back(".vectorize(" + vars.ref(b.var, is_rv) + ")");
+            break;
+        case LoopAnnotation::Parallel:
+            sim_st.mark_parallel(b.var);
+            chain.push_back(".parallel(" + vars.ref(b.var, is_rv) + ")");
+            break;
+        case LoopAnnotation::Unroll:
+            sim_st.touched = true;
+            chain.push_back(".unroll(" + vars.ref(b.var, is_rv) + ")");
+            break;
+        case LoopAnnotation::GPUBlock:
+            if (gpu_block_count < 3) {
+                sim_st.mark_parallel(b.var);
+                chain.push_back(".gpu_blocks(" + vars.ref(b.var, is_rv) + ")");
+                ++gpu_block_count;
+            }
+            break;
+        case LoopAnnotation::GPUThread:
+            if (gpu_thread_count < 3) {
+                sim_st.mark_parallel(b.var);
+                chain.push_back(".gpu_threads(" + vars.ref(b.var, is_rv) + ")");
+                ++gpu_thread_count;
+            }
+            break;
+        case LoopAnnotation::GPULane:
+            sim_st.mark_parallel(b.var);
+            chain.push_back(".gpu_lanes(" + vars.ref(b.var, is_rv) + ")");
+            break;
+        }
+    }
+}
+
+// Emits Pass 2 placement calls (`.compute_root`, `.compute_at`, `.store_at`, `.hoist_storage`)
+// for a single non-inlined `Func`. Mutates `vars` and `body_out`.
+void emit_func_placement_cpp(const FuncScheduleSpec &spec,
+                             const SimFunc &sf,
+                             const std::string &fc,
+                             const std::map<std::string, size_t> &name_to_pos,
+                             const std::vector<std::string> &func_cnames,
+                             const std::vector<SimFunc> &sim_funcs,
+                             VarSymbolTable &vars,
+                             std::ostringstream &body_out) {
+    std::vector<std::string> pchain;
+    if (sf.is_output) {
+        pchain.emplace_back(".compute_root()");
+    } else {
+        switch (spec.placement) {
+        case PlacementKind::ComputeInline:
+            break;
+
+        case PlacementKind::ComputeRoot:
+            pchain.emplace_back(".compute_root()");
+            break;
+
+        case PlacementKind::ComputeAt: {
+            auto cons_it = name_to_pos.find(spec.compute_at_func);
+            if (cons_it == name_to_pos.end() || spec.compute_at_var.empty() ||
+                func_cnames[cons_it->second].empty()) {
+                pchain.emplace_back(".compute_root()");
+                break;
+            }
+            const size_t cons_idx = cons_it->second;
+            const std::string &cons_c = func_cnames[cons_idx];
+            const SimFunc &cons_sf = sim_funcs[cons_idx];
+            pchain.push_back(".compute_at(" + cons_c + ", " +
+                             vars.ref(spec.compute_at_var, cons_sf.is_rvar_anywhere(spec.compute_at_var)) + ")");
+            if (spec.hoist_storage && !sf.is_extern) {
+                const std::string hoist_v = cons_sf.resolve_legal_hoist_var(spec.compute_at_var);
+                if (!hoist_v.empty() && hoist_v != spec.compute_at_var) {
+                    pchain.push_back(".hoist_storage(" + cons_c + ", " +
+                                     vars.ref(hoist_v, cons_sf.is_rvar_anywhere(hoist_v)) + ")");
+                }
+            }
+            break;
+        }
+
+        case PlacementKind::StoreAtComputeAt: {
+            auto comp_it = name_to_pos.find(spec.compute_at_func);
+            const std::string &store_fn = spec.store_at_func.empty() ? spec.compute_at_func : spec.store_at_func;
+            auto store_it = name_to_pos.find(store_fn);
+            if (comp_it == name_to_pos.end() || spec.compute_at_var.empty() ||
+                func_cnames[comp_it->second].empty()) {
+                pchain.emplace_back(".compute_root()");
+                break;
+            }
+            const size_t comp_idx = comp_it->second;
+            const std::string &comp_c = func_cnames[comp_idx];
+            const SimFunc &comp_sf = sim_funcs[comp_idx];
+            const bool has_distinct_store =
+                (store_it != name_to_pos.end() && !spec.store_at_var.empty() && !func_cnames[store_it->second].empty());
+            if (has_distinct_store) {
+                if (spec.store_at_var == "__root") {
+                    pchain.emplace_back(".store_root()");
+                } else {
+                    const size_t st_idx = store_it->second;
+                    pchain.push_back(".store_at(" + func_cnames[st_idx] + ", " +
+                                     vars.ref(spec.store_at_var, sim_funcs[st_idx].is_rvar_anywhere(spec.store_at_var)) + ")");
+                }
+            }
+            pchain.push_back(".compute_at(" + comp_c + ", " +
+                             vars.ref(spec.compute_at_var, comp_sf.is_rvar_anywhere(spec.compute_at_var)) + ")");
+
+            if (spec.hoist_storage && !sf.is_extern && spec.store_at_var != "__root") {
+                const size_t anchor_idx = has_distinct_store ? store_it->second : comp_idx;
+                const std::string &anchor_var = has_distinct_store ? spec.store_at_var : spec.compute_at_var;
+                const std::string hoist_v = sim_funcs[anchor_idx].resolve_legal_hoist_var(anchor_var);
+                if (!hoist_v.empty() && hoist_v != anchor_var) {
+                    pchain.push_back(".hoist_storage(" + func_cnames[anchor_idx] + ", " +
+                                     vars.ref(hoist_v, sim_funcs[anchor_idx].is_rvar_anywhere(hoist_v)) + ")");
+                }
+            }
+            break;
+        }
+        }
+    }
+
+    if (!pchain.empty()) {
+        body_out << fc;
+        for (const auto &c : pchain) {
+            body_out << "\n    " << c;
+        }
+        body_out << ";\n";
+    }
+}
+
+// Emits `Var` and `RVar` C++ declarations in deterministic order (Vars first, RVars second).
+void emit_var_and_rvar_declarations(std::ostringstream &out,
+                                    const std::vector<VarDeclInfo> &ordered_decls,
+                                    const std::map<std::string, std::string> &pure_var_accessors,
+                                    const std::map<std::string, std::string> &rvar_accessors) {
+    for (const auto &vd : ordered_decls) {
+        if (vd.is_rvar) {
+            continue;
+        }
+        if (auto acc_it = pure_var_accessors.find(vd.raw_name); acc_it != pure_var_accessors.end()) {
+            out << "Var " << vd.cname << "(" << acc_it->second << ");\n";
+        } else {
+            out << "Var " << vd.cname << "(\"" << escape_cpp_string(vd.raw_name) << "\");\n";
+        }
+    }
+    for (const auto &vd : ordered_decls) {
+        if (!vd.is_rvar) {
+            continue;
+        }
+        if (auto acc_it = rvar_accessors.find(vd.raw_name); acc_it != rvar_accessors.end()) {
+            out << "RVar " << vd.cname << "(" << acc_it->second << ");\n";
+        } else {
+            out << "RVar " << vd.cname << "(\"" << escape_cpp_string(vd.raw_name) << "\");\n";
+        }
+    }
+}
+
 }  // namespace
 
 std::string emit_schedule_source(const ScheduleTree &tree,
@@ -606,30 +1094,13 @@ std::string emit_schedule_source(const ScheduleTree &tree,
                                  const Target &target,
                                  const std::string &summary_comment) {
     std::ostringstream header_out;
-
-    if (!summary_comment.empty()) {
-        std::istringstream css(summary_comment);
-        std::string line;
-        while (std::getline(css, line)) {
-            if (!line.empty() && line.back() == '\r') {
-                line.pop_back();
-            }
-            if (line.rfind("//", 0) == 0) {
-                header_out << line << "\n";
-            } else if (line.empty()) {
-                header_out << "//\n";
-            } else {
-                header_out << "// " << line << "\n";
-            }
-        }
-    }
+    emit_summary_header(header_out, summary_comment);
 
     if (tree.funcs.empty()) {
         header_out << "(void)pipeline;\n(void)target;\n";
         return header_out.str();
     }
 
-    // Reverse topological order matching ScheduleTree::apply_to_pipeline.
     std::vector<size_t> rev_order(tree.funcs.size());
     for (size_t i = 0; i < tree.funcs.size(); ++i) {
         rev_order[i] = i;
@@ -638,7 +1109,6 @@ std::string emit_schedule_source(const ScheduleTree &tree,
         return tree.funcs[a].func_index > tree.funcs[b].func_index;
     });
 
-    // Determine which Funcs are non-inlined (or referenced by another non-inlined Func).
     std::vector<const FuncNode *> dag_nodes(tree.funcs.size(), nullptr);
     std::vector<bool> need_func(tree.funcs.size(), false);
     std::map<std::string, size_t> name_to_pos;
@@ -659,8 +1129,7 @@ std::string emit_schedule_source(const ScheduleTree &tree,
         const auto &spec = tree.funcs[i];
         for (const std::string *ref_name : {&spec.compute_at_func, &spec.store_at_func, &spec.compute_with_func}) {
             if (!ref_name->empty()) {
-                auto it = name_to_pos.find(*ref_name);
-                if (it != name_to_pos.end()) {
+                if (auto it = name_to_pos.find(*ref_name); it != name_to_pos.end()) {
                     need_func[it->second] = true;
                 }
             }
@@ -690,7 +1159,6 @@ std::string emit_schedule_source(const ScheduleTree &tree,
         return header_out.str();
     }
 
-    // Build initial stage-dimension models and existing Var/RVar accessors.
     std::map<std::string, std::string> pure_var_accessors;
     std::map<std::string, std::string> rvar_accessors;
     std::vector<SimFunc> sim_funcs(tree.funcs.size());
@@ -699,30 +1167,7 @@ std::string emit_schedule_source(const ScheduleTree &tree,
             tree.funcs[idx], dag_nodes[idx], func_cnames[idx], pure_var_accessors, rvar_accessors);
     }
 
-    // Symbol table for referenced Vars and RVars, keyed by (raw_name, is_rvar).
-    struct VarDeclInfo {
-        std::string cname;
-        std::string raw_name;
-        bool is_rvar = false;
-    };
-    std::map<std::pair<std::string, bool>, std::string> var_cnames;
-    std::vector<VarDeclInfo> ordered_var_decls;
-
-    auto ref_var = [&](const std::string &raw_name, bool is_rvar) -> std::string {
-        if (raw_name == "__outermost") {
-            return "Var::outermost()";
-        }
-        const auto key = std::make_pair(raw_name, is_rvar);
-        auto it = var_cnames.find(key);
-        if (it != var_cnames.end()) {
-            return it->second;
-        }
-        const std::string cname = allocate_unique_identifier(raw_name, is_rvar ? "rv" : "v", used_identifiers);
-        var_cnames.emplace(key, cname);
-        ordered_var_decls.push_back(VarDeclInfo{cname, raw_name, is_rvar});
-        return cname;
-    };
-
+    VarSymbolTable vars{&used_identifiers, {}, {}};
     std::ostringstream body_out;
 
     // Pass 1: Storage layout, rfactor, loop reshaping, and bindings (reverse topological order).
@@ -733,58 +1178,11 @@ std::string emit_schedule_source(const ScheduleTree &tree,
         const FuncScheduleSpec &spec = tree.funcs[idx];
         SimFunc &sf = sim_funcs[idx];
         const std::string &fc = func_cnames[idx];
-
         if (spec.placement == PlacementKind::ComputeInline && !sf.is_output) {
             continue;
         }
 
-        std::vector<std::string> func_storage_chain;
-        if (spec.storage_order.size() >= 2) {
-            std::vector<std::string> s_vars;
-            std::set<std::string> seen;
-            for (const auto &vname : spec.storage_order) {
-                if (!vname.empty() && !seen.count(vname) && sf.has_storage_dim(vname)) {
-                    seen.insert(vname);
-                    s_vars.push_back(ref_var(vname, false));
-                }
-            }
-            if (s_vars.size() >= 2) {
-                std::ostringstream call;
-                call << ".reorder_storage(";
-                for (size_t i = 0; i < s_vars.size(); ++i) {
-                    if (i > 0) {
-                        call << ", ";
-                    }
-                    call << s_vars[i];
-                }
-                call << ")";
-                func_storage_chain.push_back(call.str());
-            }
-        }
-
-        if (!sf.is_output) {
-            if (spec.memory_type != MemoryType::Auto) {
-                func_storage_chain.push_back(std::string(".store_in(") + memory_type_cpp(spec.memory_type) + ")");
-            }
-            if (!spec.align_dim_var.empty() && spec.align_modulus > 0 && sf.has_storage_dim(spec.align_dim_var)) {
-                func_storage_chain.push_back(
-                    ".align_storage(" + ref_var(spec.align_dim_var, false) + ", " + std::to_string(spec.align_modulus) + ")");
-            }
-            if (spec.fold_storage.has_value() &&
-                !spec.fold_storage->dim_var.empty() &&
-                spec.fold_storage->factor > 0 &&
-                sf.has_storage_dim(spec.fold_storage->dim_var)) {
-                std::ostringstream call;
-                call << ".fold_storage(" << ref_var(spec.fold_storage->dim_var, false)
-                     << ", " << spec.fold_storage->factor;
-                if (!spec.fold_storage->fold_forward) {
-                    call << ", false";
-                }
-                call << ")";
-                func_storage_chain.push_back(call.str());
-            }
-        }
-
+        const std::vector<std::string> func_storage_chain = build_func_storage_chain_cpp(spec, sf, vars);
         bool stage0_merged_storage = false;
 
         if (!sf.is_extern) {
@@ -793,263 +1191,17 @@ std::string emit_schedule_source(const ScheduleTree &tree,
                 if (!sim_st) {
                     continue;
                 }
-
                 const std::string stage_expr = (st.stage_index == 0) ?
                                                    fc :
                                                    (fc + ".update(" + std::to_string(st.stage_index - 1) + ")");
-
-                // Handle associative reduction rfactor on update stages before remaining stage ops.
-                if (st.rfactor.enabled && st.stage_index >= 1) {
-                    const auto &rf = st.rfactor;
-                    const SimDim *rdim = rf.rvar_name.empty() ? nullptr : sim_st->find_dim(rf.rvar_name);
-                    if (rdim && rdim->is_rvar &&
-                        !rf.outer_rvar_name.empty() &&
-                        !rf.inner_rvar_name.empty() &&
-                        rf.outer_rvar_name != rf.inner_rvar_name &&
-                        !rf.helper_var_name.empty() &&
-                        rf.factor > 0) {
-                        std::optional<int64_t> orig_ext;
-                        auto ext_it = sf.const_rvar_extents.find({st.stage_index, rf.rvar_name});
-                        if (ext_it != sf.const_rvar_extents.end()) {
-                            orig_ext = ext_it->second;
-                        }
-
-                        const std::string rv_c = ref_var(rf.rvar_name, true);
-                        const std::string ro_c = ref_var(rf.outer_rvar_name, true);
-                        const std::string ri_c = ref_var(rf.inner_rvar_name, true);
-                        const std::string u_c = ref_var(rf.helper_var_name, false);
-                        const std::string inter_c = allocate_unique_identifier(
-                            fc + "_intm", "f_intm", used_identifiers);
-
-                        sim_st->apply_split(rf.rvar_name, rf.outer_rvar_name, rf.inner_rvar_name);
-                        sim_st->apply_rfactor(rf.outer_rvar_name, sf.pure_args);
-
-                        body_out << stage_expr << "\n"
-                                 << "    .split(" << rv_c << ", " << ro_c << ", " << ri_c
-                                 << ", " << rf.factor << ", TailStrategy::GuardWithIf);\n";
-                        body_out << "Func " << inter_c << " = " << stage_expr
-                                 << ".rfactor(" << ro_c << ", " << u_c << ");\n";
-
-                        body_out << inter_c << "\n";
-                        if (spec.placement == PlacementKind::ComputeRoot || sf.is_output) {
-                            body_out << "    .compute_root()";
-                        } else {
-                            body_out << "    .compute_at(" << fc << ", Var::outermost())";
-                        }
-
-                        if (rf.vectorize_intermediate) {
-                            const int vec_w = std::max(2, target.natural_vector_size(sf.primary_type));
-                            if (orig_ext.has_value() && *orig_ext > 0) {
-                                const int64_t outer_ext = (*orig_ext + rf.factor - 1) / rf.factor;
-                                if (outer_ext >= 2 && outer_ext <= 16) {
-                                    body_out << "\n    .vectorize(" << u_c << ");\n";
-                                    body_out << inter_c << ".update(0)\n"
-                                             << "    .vectorize(" << u_c << ");\n";
-                                } else if (outer_ext > 16) {
-                                    body_out << "\n    .vectorize(" << u_c << ", " << vec_w << ", TailStrategy::GuardWithIf);\n";
-                                    body_out << inter_c << ".update(0)\n"
-                                             << "    .vectorize(" << u_c << ", " << vec_w << ", TailStrategy::GuardWithIf);\n";
-                                } else {
-                                    body_out << ";\n";
-                                }
-                            } else {
-                                body_out << "\n    .vectorize(" << u_c << ", " << vec_w << ", TailStrategy::GuardWithIf);\n";
-                                body_out << inter_c << ".update(0)\n"
-                                         << "    .vectorize(" << u_c << ", " << vec_w << ", TailStrategy::GuardWithIf);\n";
-                            }
-                        } else if ((spec.placement == PlacementKind::ComputeRoot || sf.is_output) &&
-                                   !target.has_gpu_feature()) {
-                            const int cl_elems = std::max(2, 64 / std::max(1, sf.primary_type.bytes()));
-                            if (!sf.pure_args.empty()) {
-                                body_out << "\n    .align_storage(" << inter_c << ".args()[0], " << cl_elems << ")";
-                            }
-                            body_out << "\n    .parallel(" << u_c << ");\n";
-                            body_out << "{\n"
-                                     << "    std::vector<VarOrRVar> pg_rf_order;\n"
-                                     << "    for (const auto &pg_d : " << inter_c << ".update(0).get_schedule().dims()) {\n"
-                                     << "        if (pg_d.var != Var::outermost().name() && pg_d.var != " << u_c << ".name()) {\n"
-                                     << "            pg_rf_order.push_back(pg_d.is_rvar() ? VarOrRVar(RVar(pg_d.var)) : VarOrRVar(Var(pg_d.var)));\n"
-                                     << "        }\n"
-                                     << "    }\n"
-                                     << "    pg_rf_order.push_back(" << u_c << ");\n"
-                                     << "    if (pg_rf_order.size() >= 2) {\n"
-                                     << "        " << inter_c << ".update(0).reorder(pg_rf_order);\n"
-                                     << "    }\n"
-                                     << "    " << inter_c << ".update(0).parallel(" << u_c << ");\n"
-                                     << "}\n";
-                        } else {
-                            body_out << ";\n";
-                        }
-                    }
-                }
+                emit_stage_rfactor_cpp(spec, st, sf, *sim_st, fc, stage_expr, target, vars, body_out);
 
                 std::vector<std::string> chain;
                 if (st.stage_index == 0 && !stage0_merged_storage) {
                     chain = func_storage_chain;
                     stage0_merged_storage = true;
                 }
-
-                for (const auto &sp : st.splits) {
-                    if (sp.factor <= 0 ||
-                        sp.old_var.empty() ||
-                        sp.outer_var.empty() ||
-                        sp.inner_var.empty() ||
-                        sp.outer_var == sp.inner_var) {
-                        continue;
-                    }
-                    if (st.rfactor.enabled && st.stage_index >= 1 && sp.is_rvar && sp.old_var == st.rfactor.rvar_name) {
-                        continue;
-                    }
-                    const SimDim *d = sim_st->find_dim(sp.old_var);
-                    if (!d) {
-                        continue;
-                    }
-                    const bool is_rv = d->is_rvar;
-                    const TailStrategy tail = sanitize_tail_strategy(sp.tail, is_rv, st.stage_index);
-                    const std::string old_c = ref_var(sp.old_var, is_rv);
-                    const std::string out_c = ref_var(sp.outer_var, is_rv);
-                    const std::string in_c = ref_var(sp.inner_var, is_rv);
-                    sim_st->apply_split(sp.old_var, sp.outer_var, sp.inner_var);
-
-                    std::ostringstream call;
-                    call << ".split(" << old_c << ", " << out_c << ", " << in_c
-                         << ", " << sp.factor << ", " << tail_strategy_cpp(tail) << ")";
-                    chain.push_back(call.str());
-                }
-
-                auto emit_fuses = [&]() {
-                    for (const auto &fu : st.fuses) {
-                        if (fu.var1.empty() || fu.var2.empty() || fu.fused_var.empty() || fu.var1 == fu.var2) {
-                            continue;
-                        }
-                        const SimDim *d1 = sim_st->find_dim(fu.var1);
-                        const SimDim *d2 = sim_st->find_dim(fu.var2);
-                        if (!d1 || !d2 || d1->is_rvar != d2->is_rvar) {
-                            continue;
-                        }
-                        const bool is_rv = d1->is_rvar;
-                        const std::string v1_c = ref_var(fu.var1, is_rv);
-                        const std::string v2_c = ref_var(fu.var2, is_rv);
-                        const std::string vf_c = ref_var(fu.fused_var, is_rv);
-                        sim_st->apply_fuse(fu.var1, fu.var2, fu.fused_var);
-                        chain.push_back(".fuse(" + v1_c + ", " + v2_c + ", " + vf_c + ")");
-                    }
-                };
-
-                auto emit_reorder = [&]() {
-                    if (st.reorder_vars.size() < 2) {
-                        return;
-                    }
-                    std::vector<std::string> raw_order;
-                    std::vector<std::string> cpp_order;
-                    std::set<std::string> seen;
-                    for (size_t ri = 0; ri < st.reorder_vars.size(); ++ri) {
-                        std::string vname = st.reorder_vars[ri];
-                        if (st.rfactor.enabled && st.stage_index >= 1 && vname == st.rfactor.rvar_name) {
-                            vname = st.rfactor.outer_rvar_name;
-                        }
-                        if (vname == "__outermost") {
-                            if (ri + 1 == st.reorder_vars.size() && !seen.count("__outermost")) {
-                                seen.insert("__outermost");
-                                raw_order.push_back("__outermost");
-                                cpp_order.emplace_back("Var::outermost()");
-                            }
-                            continue;
-                        }
-                        const SimDim *d = sim_st->find_dim(vname);
-                        if (!d || seen.count(d->var)) {
-                            continue;
-                        }
-                        seen.insert(d->var);
-                        raw_order.push_back(vname);
-                        cpp_order.push_back(ref_var(vname, d->is_rvar));
-                    }
-                    if (cpp_order.size() >= 2) {
-                        sim_st->apply_reorder(raw_order);
-                        std::ostringstream call;
-                        call << ".reorder(";
-                        for (size_t i = 0; i < cpp_order.size(); ++i) {
-                            if (i > 0) {
-                                call << ", ";
-                            }
-                            call << cpp_order[i];
-                        }
-                        call << ")";
-                        chain.push_back(call.str());
-                    }
-                };
-
-                if (should_reorder_before_fuse_sim(*sim_st, st)) {
-                    emit_reorder();
-                    emit_fuses();
-                } else {
-                    emit_fuses();
-                    emit_reorder();
-                }
-
-                if (st.allow_race_conditions) {
-                    sim_st->touched = true;
-                    chain.emplace_back(".allow_race_conditions()");
-                }
-                if (st.use_atomic) {
-                    sim_st->touched = true;
-                    chain.emplace_back(".atomic()");
-                }
-                if (spec.never_partition_all) {
-                    sim_st->touched = true;
-                    chain.emplace_back(".never_partition_all()");
-                }
-
-                int gpu_block_count = 0;
-                int gpu_thread_count = 0;
-                for (const auto &b : st.bindings) {
-                    if (b.annotation == LoopAnnotation::Serial || b.var.empty()) {
-                        continue;
-                    }
-                    bool is_rv = b.is_rvar;
-                    if (b.var != "__outermost") {
-                        const SimDim *d = sim_st->find_dim(b.var);
-                        if (!d) {
-                            continue;
-                        }
-                        is_rv = d->is_rvar;
-                    }
-                    switch (b.annotation) {
-                    case LoopAnnotation::Serial:
-                        break;
-                    case LoopAnnotation::Vectorize:
-                        sim_st->mark_parallel(b.var);
-                        chain.push_back(".vectorize(" + ref_var(b.var, is_rv) + ")");
-                        break;
-                    case LoopAnnotation::Parallel:
-                        sim_st->mark_parallel(b.var);
-                        chain.push_back(".parallel(" + ref_var(b.var, is_rv) + ")");
-                        break;
-                    case LoopAnnotation::Unroll:
-                        sim_st->touched = true;
-                        chain.push_back(".unroll(" + ref_var(b.var, is_rv) + ")");
-                        break;
-                    case LoopAnnotation::GPUBlock:
-                        if (gpu_block_count < 3) {
-                            sim_st->mark_parallel(b.var);
-                            chain.push_back(".gpu_blocks(" + ref_var(b.var, is_rv) + ")");
-                            ++gpu_block_count;
-                        }
-                        break;
-                    case LoopAnnotation::GPUThread:
-                        if (gpu_thread_count < 3) {
-                            sim_st->mark_parallel(b.var);
-                            chain.push_back(".gpu_threads(" + ref_var(b.var, is_rv) + ")");
-                            ++gpu_thread_count;
-                        }
-                        break;
-                    case LoopAnnotation::GPULane:
-                        sim_st->mark_parallel(b.var);
-                        chain.push_back(".gpu_lanes(" + ref_var(b.var, is_rv) + ")");
-                        break;
-                    }
-                }
-
+                append_stage_reshaping_and_bindings_cpp(spec, st, *sim_st, vars, chain);
                 if (!chain.empty()) {
                     body_out << stage_expr;
                     for (const auto &c : chain) {
@@ -1059,7 +1211,6 @@ std::string emit_schedule_source(const ScheduleTree &tree,
                 }
             }
 
-            // Suppress unscheduled-update warnings when some stages were scheduled.
             bool any_touched = false;
             for (const auto &sim_st : sf.stages) {
                 any_touched = any_touched || sim_st.touched;
@@ -1088,90 +1239,9 @@ std::string emit_schedule_source(const ScheduleTree &tree,
         if (!need_func[idx]) {
             continue;
         }
-        const FuncScheduleSpec &spec = tree.funcs[idx];
-        const SimFunc &sf = sim_funcs[idx];
-        const std::string &fc = func_cnames[idx];
-
-        std::vector<std::string> pchain;
-
-        if (sf.is_output) {
-            pchain.emplace_back(".compute_root()");
-        } else {
-            switch (spec.placement) {
-            case PlacementKind::ComputeInline:
-                break;
-
-            case PlacementKind::ComputeRoot:
-                pchain.emplace_back(".compute_root()");
-                break;
-
-            case PlacementKind::ComputeAt: {
-                auto cons_it = name_to_pos.find(spec.compute_at_func);
-                if (cons_it == name_to_pos.end() || spec.compute_at_var.empty() || func_cnames[cons_it->second].empty()) {
-                    pchain.emplace_back(".compute_root()");
-                } else {
-                    const size_t cons_idx = cons_it->second;
-                    const std::string &cons_c = func_cnames[cons_idx];
-                    const SimFunc &cons_sf = sim_funcs[cons_idx];
-                    const bool is_rv = cons_sf.is_rvar_anywhere(spec.compute_at_var);
-                    pchain.push_back(".compute_at(" + cons_c + ", " + ref_var(spec.compute_at_var, is_rv) + ")");
-                    if (spec.hoist_storage && !sf.is_extern) {
-                        const std::string hoist_v = cons_sf.resolve_legal_hoist_var(spec.compute_at_var);
-                        if (!hoist_v.empty() && hoist_v != spec.compute_at_var) {
-                            const bool h_rv = cons_sf.is_rvar_anywhere(hoist_v);
-                            pchain.push_back(".hoist_storage(" + cons_c + ", " + ref_var(hoist_v, h_rv) + ")");
-                        }
-                    }
-                }
-                break;
-            }
-
-            case PlacementKind::StoreAtComputeAt: {
-                auto comp_it = name_to_pos.find(spec.compute_at_func);
-                const std::string &store_fn = spec.store_at_func.empty() ? spec.compute_at_func : spec.store_at_func;
-                auto store_it = name_to_pos.find(store_fn);
-                if (comp_it == name_to_pos.end() || spec.compute_at_var.empty() || func_cnames[comp_it->second].empty()) {
-                    pchain.emplace_back(".compute_root()");
-                } else {
-                    const size_t comp_idx = comp_it->second;
-                    const std::string &comp_c = func_cnames[comp_idx];
-                    const SimFunc &comp_sf = sim_funcs[comp_idx];
-                    const bool has_distinct_store =
-                        (store_it != name_to_pos.end() && !spec.store_at_var.empty() && !func_cnames[store_it->second].empty());
-                    if (has_distinct_store) {
-                        if (spec.store_at_var == "__root") {
-                            pchain.emplace_back(".store_root()");
-                        } else {
-                            const size_t st_idx = store_it->second;
-                            const bool s_rv = sim_funcs[st_idx].is_rvar_anywhere(spec.store_at_var);
-                            pchain.push_back(".store_at(" + func_cnames[st_idx] + ", " + ref_var(spec.store_at_var, s_rv) + ")");
-                        }
-                    }
-                    const bool c_rv = comp_sf.is_rvar_anywhere(spec.compute_at_var);
-                    pchain.push_back(".compute_at(" + comp_c + ", " + ref_var(spec.compute_at_var, c_rv) + ")");
-
-                    if (spec.hoist_storage && !sf.is_extern && spec.store_at_var != "__root") {
-                        const size_t anchor_idx = has_distinct_store ? store_it->second : comp_idx;
-                        const std::string &anchor_var = has_distinct_store ? spec.store_at_var : spec.compute_at_var;
-                        const std::string hoist_v = sim_funcs[anchor_idx].resolve_legal_hoist_var(anchor_var);
-                        if (!hoist_v.empty() && hoist_v != anchor_var) {
-                            const bool h_rv = sim_funcs[anchor_idx].is_rvar_anywhere(hoist_v);
-                            pchain.push_back(".hoist_storage(" + func_cnames[anchor_idx] + ", " + ref_var(hoist_v, h_rv) + ")");
-                        }
-                    }
-                }
-                break;
-            }
-            }
-        }
-
-        if (!pchain.empty()) {
-            body_out << fc;
-            for (const auto &c : pchain) {
-                body_out << "\n    " << c;
-            }
-            body_out << ";\n";
-        }
+        emit_func_placement_cpp(
+            tree.funcs[idx], sim_funcs[idx], func_cnames[idx],
+            name_to_pos, func_cnames, sim_funcs, vars, body_out);
     }
 
     for (size_t idx : rev_order) {
@@ -1195,45 +1265,20 @@ std::string emit_schedule_source(const ScheduleTree &tree,
         }
         const SimStage *s0 = sf.find_stage(0);
         const bool is_rv = s0 && s0->find_dim(spec.compute_with_var) && s0->find_dim(spec.compute_with_var)->is_rvar;
-        const std::string cw_v = ref_var(spec.compute_with_var, is_rv);
-        body_out << func_cnames[idx] << "\n    .compute_with(" << func_cnames[peer_it->second] << ", " << cw_v;
+        body_out << func_cnames[idx] << "\n    .compute_with(" << func_cnames[peer_it->second]
+                 << ", " << vars.ref(spec.compute_with_var, is_rv);
         if (spec.compute_with_align != LoopAlignStrategy::Auto) {
             body_out << ", " << align_strategy_cpp(spec.compute_with_align);
         }
         body_out << ");\n";
     }
 
-    // Emit Var and RVar declarations in deterministic order (Vars first, RVars second).
     std::ostringstream var_decls_out;
-    for (const auto &vd : ordered_var_decls) {
-        if (vd.is_rvar) {
-            continue;
-        }
-        auto acc_it = pure_var_accessors.find(vd.raw_name);
-        if (acc_it != pure_var_accessors.end()) {
-            var_decls_out << "Var " << vd.cname << "(" << acc_it->second << ");\n";
-        } else {
-            var_decls_out << "Var " << vd.cname << "(\"" << escape_cpp_string(vd.raw_name) << "\");\n";
-        }
-    }
-    for (const auto &vd : ordered_var_decls) {
-        if (!vd.is_rvar) {
-            continue;
-        }
-        auto acc_it = rvar_accessors.find(vd.raw_name);
-        if (acc_it != rvar_accessors.end()) {
-            var_decls_out << "RVar " << vd.cname << "(" << acc_it->second << ");\n";
-        } else {
-            var_decls_out << "RVar " << vd.cname << "(\"" << escape_cpp_string(vd.raw_name) << "\");\n";
-        }
-    }
+    emit_var_and_rvar_declarations(var_decls_out, vars.ordered_decls, pure_var_accessors, rvar_accessors);
 
     std::ostringstream final_out;
-    final_out << header_out.str();
-    final_out << "(void)target;\n";
-    final_out << func_decls_out.str();
-    final_out << var_decls_out.str();
-    final_out << body_out.str();
+    final_out << header_out.str() << "(void)target;\n"
+              << func_decls_out.str() << var_decls_out.str() << body_out.str();
     return final_out.str();
 }
 

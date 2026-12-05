@@ -8,6 +8,54 @@ namespace Halide {
 namespace Internal {
 namespace Autoscheduler {
 namespace PGAS {
+namespace {
+
+// Parses `sandbox_mode` parameter text into `SandboxMode`, raising `user_error` on invalid values.
+SandboxMode parse_sandbox_mode(const std::string &mode_str) {
+    if (mode_str == "worker") {
+        return SandboxMode::Worker;
+    }
+    if (mode_str == "in_process") {
+        return SandboxMode::InProcess;
+    }
+    user_error << "ProfileGuided: unknown sandbox_mode '" << mode_str
+               << "' (expected 'worker' or 'in_process')\n";
+    return SandboxMode::Worker;
+}
+
+// Parses `mode` parameter text into `ScheduleMode`, raising `user_error` on invalid values.
+ScheduleMode parse_schedule_mode(const std::string &sched_mode_str) {
+    if (sched_mode_str == "auto") {
+        return ScheduleMode::Auto;
+    }
+    if (sched_mode_str == "full") {
+        return ScheduleMode::Full;
+    }
+    if (sched_mode_str == "partial") {
+        return ScheduleMode::Partial;
+    }
+    if (sched_mode_str == "refine") {
+        return ScheduleMode::Refine;
+    }
+    if (sched_mode_str == "retarget") {
+        return ScheduleMode::Retarget;
+    }
+    user_error << "ProfileGuided: unknown mode '" << sched_mode_str
+               << "' (expected 'auto', 'full', 'partial', 'refine', or 'retarget')\n";
+    return ScheduleMode::Auto;
+}
+
+// Consumes legacy `MachineParams` keys forwarded by generic autoscheduler harnesses so `parser.finish()` succeeds.
+void consume_legacy_machine_params(ParamParser &parser) {
+    int dummy_parallelism = 0;
+    uint64_t dummy_llc = 0;
+    float dummy_balance = 0.0f;
+    parser.parse("parallelism", &dummy_parallelism);
+    parser.parse("last_level_cache_size", &dummy_llc);
+    parser.parse("balance", &dummy_balance);
+}
+
+}  // namespace
 
 PGASOptions PGASOptions::parse(const AutoschedulerParams &params) {
     PGASOptions opts;
@@ -29,42 +77,15 @@ PGASOptions PGASOptions::parse(const AutoschedulerParams &params) {
 
     std::string mode_str;
     if (parser.parse("sandbox_mode", &mode_str)) {
-        if (mode_str == "worker") {
-            opts.sandbox_mode = SandboxMode::Worker;
-        } else if (mode_str == "in_process") {
-            opts.sandbox_mode = SandboxMode::InProcess;
-        } else {
-            user_error << "ProfileGuided: unknown sandbox_mode '" << mode_str
-                       << "' (expected 'worker' or 'in_process')\n";
-        }
+        opts.sandbox_mode = parse_sandbox_mode(mode_str);
     }
 
     std::string sched_mode_str;
     if (parser.parse("mode", &sched_mode_str)) {
-        if (sched_mode_str == "auto") {
-            opts.schedule_mode = ScheduleMode::Auto;
-        } else if (sched_mode_str == "full") {
-            opts.schedule_mode = ScheduleMode::Full;
-        } else if (sched_mode_str == "partial") {
-            opts.schedule_mode = ScheduleMode::Partial;
-        } else if (sched_mode_str == "refine") {
-            opts.schedule_mode = ScheduleMode::Refine;
-        } else if (sched_mode_str == "retarget") {
-            opts.schedule_mode = ScheduleMode::Retarget;
-        } else {
-            user_error << "ProfileGuided: unknown mode '" << sched_mode_str
-                       << "' (expected 'auto', 'full', 'partial', 'refine', or 'retarget')\n";
-        }
+        opts.schedule_mode = parse_schedule_mode(sched_mode_str);
     }
 
-    // Ignore standard MachineParams keys if forwarded by generic test harnesses.
-    int dummy_parallelism = 0;
-    uint64_t dummy_llc = 0;
-    float dummy_balance = 0.0f;
-    parser.parse("parallelism", &dummy_parallelism);
-    parser.parse("last_level_cache_size", &dummy_llc);
-    parser.parse("balance", &dummy_balance);
-
+    consume_legacy_machine_params(parser);
     parser.finish();
 
     if (!opts.config_path.empty()) {

@@ -24,6 +24,7 @@
 #include <string>
 #include <system_error>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #ifdef _WIN32
@@ -140,12 +141,12 @@ uint64_t parse_u64_val(const std::string &v, uint64_t fallback = 0) {
 }
 
 double parse_double_val(const std::string &v, double fallback = 0.0) {
-    std::string t = trim_ws(v);
+    const std::string t = trim_ws(v);
     if (t == "inf" || t == "+inf" || t == "Infinity") {
-        return std::numeric_limits<double>::infinity();
+        return (std::numeric_limits<double>::infinity)();
     }
     if (t == "-inf" || t == "-Infinity") {
-        return -std::numeric_limits<double>::infinity();
+        return -(std::numeric_limits<double>::infinity)();
     }
     if (t == "nan" || t == "NaN") {
         return std::numeric_limits<double>::quiet_NaN();
@@ -153,77 +154,75 @@ double parse_double_val(const std::string &v, double fallback = 0.0) {
     std::istringstream iss(t);
     iss.imbue(std::locale::classic());
     double out = fallback;
-    if (!(iss >> out)) {
-        return fallback;
-    }
-    return out;
+    return (iss >> out) ? out : fallback;
 }
 
-// Minimal fallback parser when a custom `exec_hook` script emits flat JSON
-// (e.g. {"succeeded": true, "wall_time_ns": 12345.0}) instead of key=value lines.
+// Extracts the raw string/scalar value of `"<key>": <val>` from a flat JSON object, or `std::nullopt` if absent.
+std::optional<std::string> extract_flat_json_field(const std::string &json, const char *key) {
+    const std::string quoted = std::string("\"") + key + "\"";
+    size_t pos = json.find(quoted);
+    if (pos == std::string::npos) {
+        return std::nullopt;
+    }
+    pos = json.find(':', pos + quoted.size());
+    if (pos == std::string::npos) {
+        return std::nullopt;
+    }
+    ++pos;
+    while (pos < json.size() && std::isspace(static_cast<unsigned char>(json[pos]))) {
+        ++pos;
+    }
+    if (pos >= json.size()) {
+        return std::nullopt;
+    }
+    if (json[pos] == '"') {
+        ++pos;
+        std::string val;
+        while (pos < json.size() && json[pos] != '"') {
+            if (json[pos] == '\\' && pos + 1 < json.size()) {
+                val.push_back(json[pos]);
+                val.push_back(json[pos + 1]);
+                pos += 2;
+            } else {
+                val.push_back(json[pos++]);
+            }
+        }
+        return unescape_line(val);
+    }
+
+    size_t end = pos;
+    while (end < json.size() && json[end] != ',' && json[end] != '}' &&
+           json[end] != '\n' && json[end] != '\r') {
+        ++end;
+    }
+    return trim_ws(json.substr(pos, end - pos));
+}
+
+// Parses flat JSON `CandidateRunResult` payloads emitted by custom `exec_hook` scripts.
 CandidateRunResult parse_minimal_json_result(const std::string &json) {
     CandidateRunResult res;
-    auto find_field = [&](const char *key) -> std::optional<std::string> {
-        std::string quoted = std::string("\"") + key + "\"";
-        size_t pos = json.find(quoted);
-        if (pos == std::string::npos) {
-            return std::nullopt;
-        }
-        pos = json.find(':', pos + quoted.size());
-        if (pos == std::string::npos) {
-            return std::nullopt;
-        }
-        ++pos;
-        while (pos < json.size() && std::isspace(static_cast<unsigned char>(json[pos]))) {
-            ++pos;
-        }
-        if (pos >= json.size()) {
-            return std::nullopt;
-        }
-        if (json[pos] == '"') {
-            ++pos;
-            std::string val;
-            while (pos < json.size() && json[pos] != '"') {
-                if (json[pos] == '\\' && pos + 1 < json.size()) {
-                    val.push_back(json[pos]);
-                    val.push_back(json[pos + 1]);
-                    pos += 2;
-                } else {
-                    val.push_back(json[pos++]);
-                }
-            }
-            return unescape_line(val);
-        }
-        size_t end = pos;
-        while (end < json.size() && json[end] != ',' && json[end] != '}' &&
-               json[end] != '\n' && json[end] != '\r') {
-            ++end;
-        }
-        return trim_ws(json.substr(pos, end - pos));
-    };
-
-    if (auto v = find_field("succeeded")) {
+    if (auto v = extract_flat_json_field(json, "succeeded")) {
         res.succeeded = parse_bool_val(*v);
     }
-    if (auto v = find_field("timed_out")) {
+    if (auto v = extract_flat_json_field(json, "timed_out")) {
         res.timed_out = parse_bool_val(*v);
     }
-    if (auto v = find_field("out_of_memory")) {
+    if (auto v = extract_flat_json_field(json, "out_of_memory")) {
         res.out_of_memory = parse_bool_val(*v);
     }
-    if (auto v = find_field("error_message")) {
+    if (auto v = extract_flat_json_field(json, "error_message")) {
         res.error_message = *v;
     }
-    if (auto v = find_field("wall_time_ns")) {
+    if (auto v = extract_flat_json_field(json, "wall_time_ns")) {
         res.wall_time_ns = parse_double_val(*v);
     }
-    if (auto v = find_field("profiled_total_ns")) {
+    if (auto v = extract_flat_json_field(json, "profiled_total_ns")) {
         res.profiled_total_ns = parse_double_val(*v);
     }
-    if (auto v = find_field("total_samples")) {
+    if (auto v = extract_flat_json_field(json, "total_samples")) {
         res.total_samples = parse_u64_val(*v);
     }
-    if (auto v = find_field("memory_peak_bytes")) {
+    if (auto v = extract_flat_json_field(json, "memory_peak_bytes")) {
         res.memory_peak_bytes = parse_u64_val(*v);
     }
     return res;
@@ -552,7 +551,7 @@ struct RunnerJITUserContext : public JITUserContext {
             }
         }
 
-        if (size > std::numeric_limits<size_t>::max() - 256) {
+        if (size > (std::numeric_limits<size_t>::max)() - 256) {
             if (self && self->limit_bytes > 0) {
                 self->live_bytes.fetch_sub(req, std::memory_order_relaxed);
             }
@@ -718,124 +717,160 @@ struct RawFuncAccum {
     uint64_t device_copy_bytes = 0;
 };
 
-void extract_profiler_stats(const halide_profiler_pipeline_stats *p,
-                            CandidateRunResult *result) {
+// Resolves the canonical Func IR name for profiler slot `idx` in `p`, or returns empty if out of range/unnamed.
+std::string resolve_profiler_ir_name(const halide_profiler_pipeline_stats *p, int idx) {
+    if (!p || idx < 0 || idx >= p->num_funcs) {
+        return "";
+    }
+    const halide_profiler_func_stats &s = p->funcs[idx];
+    if (s.ir_name && s.ir_name[0] != '\0') {
+        return s.ir_name;
+    }
+    if (s.name && s.name[0] != '\0') {
+        return s.name;
+    }
+    return "";
+}
+
+// Folds one `halide_profiler_func_stats` slot `f` (compute/allocation or host-device copy) into `accum_map`.
+void accumulate_profiler_func_slot(const halide_profiler_pipeline_stats *p,
+                                   int slot_idx,
+                                   std::map<std::string, RawFuncAccum> *accum_map) {
+    const halide_profiler_func_stats &f = p->funcs[slot_idx];
+    if (f.kind == halide_profiler_func_kind_func ||
+        f.kind == halide_profiler_func_kind_allocation) {
+        const std::string key = resolve_profiler_ir_name(p, slot_idx);
+        if (key.empty()) {
+            return;
+        }
+        RawFuncAccum &a = (*accum_map)[key];
+        a.func_name = key;
+        a.time += f.time;
+        a.memory_peak = (std::max)(a.memory_peak, f.memory_peak);
+        a.stack_peak = (std::max)(a.stack_peak, f.stack_peak);
+        a.memory_total += f.memory_total;
+        a.num_allocs += f.num_allocs;
+        a.active_threads_num += f.active_threads_numerator;
+        a.active_threads_den += f.active_threads_denominator;
+        a.parallel_loops += f.parallel_loops;
+        a.parallel_tasks += f.parallel_tasks;
+        a.points_required_at_root += f.points_required_at_root;
+        a.points_computed += f.points_computed;
+        a.scalar_loads += f.scalar_loads;
+        a.vector_loads += f.vector_loads;
+        a.gathers += f.gathers;
+        a.bytes_loaded += f.bytes_loaded;
+        a.scalar_stores += f.scalar_stores;
+        a.vector_stores += f.vector_stores;
+        a.scatters += f.scatters;
+        a.bytes_stored += f.bytes_stored;
+        a.realizations += f.realizations;
+        a.productions += f.productions;
+        a.points_required_at_realization += f.points_required_at_realization;
+        a.points_required_at_production += f.points_required_at_production;
+        a.points_required_inwards += f.points_required_inwards;
+        a.productions_if_inwards += f.productions_if_inwards;
+        return;
+    }
+
+    if (f.kind == halide_profiler_func_kind_copy_to_host ||
+        f.kind == halide_profiler_func_kind_copy_to_device) {
+        const std::string owner = resolve_profiler_ir_name(p, f.buffer_func_id);
+        if (owner.empty()) {
+            return;
+        }
+        RawFuncAccum &a = (*accum_map)[owner];
+        if (a.func_name.empty()) {
+            a.func_name = owner;
+        }
+        a.device_copy_time += f.time;
+        a.device_copy_bytes += (f.bytes_loaded + f.bytes_stored);
+    }
+}
+
+// Normalizes cumulative `RawFuncAccum` counters across `runs` and `billed_runs` into a per-run `FuncProfileMetrics`.
+FuncProfileMetrics build_func_profile_metrics(const RawFuncAccum &a,
+                                              uint64_t runs,
+                                              uint64_t billed_runs) {
+    FuncProfileMetrics m;
+    m.func_name = a.func_name;
+    m.time_ns = static_cast<double>(a.time) / static_cast<double>(billed_runs);
+    m.memory_peak = a.memory_peak;
+    m.stack_peak = a.stack_peak;
+    m.memory_total = a.memory_total / runs;
+    m.num_allocs = a.num_allocs / runs;
+    m.avg_active_threads = a.active_threads_den > 0 ?
+                               static_cast<double>(a.active_threads_num) /
+                                   static_cast<double>(a.active_threads_den) :
+                               1.0;
+    m.parallel_loops = a.parallel_loops / runs;
+    m.parallel_tasks = a.parallel_tasks / runs;
+    m.points_required_at_root = a.points_required_at_root / runs;
+    m.points_computed = a.points_computed / runs;
+    m.scalar_loads = a.scalar_loads / runs;
+    m.vector_loads = a.vector_loads / runs;
+    m.gathers = a.gathers / runs;
+    m.bytes_loaded = a.bytes_loaded / runs;
+    m.scalar_stores = a.scalar_stores / runs;
+    m.vector_stores = a.vector_stores / runs;
+    m.scatters = a.scatters / runs;
+    m.bytes_stored = a.bytes_stored / runs;
+    m.realizations = a.realizations / runs;
+    m.productions = a.productions / runs;
+    m.points_required_at_realization = a.points_required_at_realization / runs;
+    m.points_required_at_production = a.points_required_at_production / runs;
+    m.points_required_inwards = a.points_required_inwards / runs;
+    m.productions_if_inwards = a.productions_if_inwards / runs;
+    m.device_copy_time_ns = static_cast<double>(a.device_copy_time) / static_cast<double>(billed_runs);
+    m.device_copy_bytes = a.device_copy_bytes / runs;
+    return m;
+}
+
+// Rolls up `halide_profiler_pipeline_stats` counters per Func IR name and populates `*result`.
+void populate_profiler_stage_metrics(const halide_profiler_pipeline_stats *p,
+                                     CandidateRunResult *result) {
     if (!p || !result) {
         return;
     }
 
-    const uint64_t runs = static_cast<uint64_t>(std::max(1, p->runs));
-    const uint64_t billed_runs = static_cast<uint64_t>(std::max(1, p->billed_runs));
+    const uint64_t runs = static_cast<uint64_t>((std::max)(1, p->runs));
+    const uint64_t billed_runs = static_cast<uint64_t>((std::max)(1, p->billed_runs));
 
-    result->total_samples = static_cast<uint64_t>(std::max(0, p->samples));
-    result->memory_peak_bytes = std::max(result->memory_peak_bytes, p->memory_peak);
+    result->total_samples = static_cast<uint64_t>((std::max)(0, p->samples));
+    result->memory_peak_bytes = (std::max)(result->memory_peak_bytes, p->memory_peak);
     result->profiled_total_ns = static_cast<double>(p->time) / static_cast<double>(billed_runs);
 
-    auto resolve_ir_name = [&](int idx) -> std::string {
-        if (idx < 0 || idx >= p->num_funcs) {
-            return "";
-        }
-        const halide_profiler_func_stats &s = p->funcs[idx];
-        if (s.ir_name && s.ir_name[0] != '\0') {
-            return s.ir_name;
-        }
-        if (s.name && s.name[0] != '\0') {
-            return s.name;
-        }
-        return "";
-    };
-
     std::map<std::string, RawFuncAccum> accum_map;
-
     for (int i = 0; i < p->num_funcs; ++i) {
-        const halide_profiler_func_stats &f = p->funcs[i];
-        if (f.kind == halide_profiler_func_kind_func ||
-            f.kind == halide_profiler_func_kind_allocation) {
-            const std::string key = resolve_ir_name(i);
-            if (key.empty()) {
-                continue;
-            }
-            RawFuncAccum &a = accum_map[key];
-            a.func_name = key;
-            a.time += f.time;
-            a.memory_peak = std::max(a.memory_peak, f.memory_peak);
-            a.stack_peak = std::max(a.stack_peak, f.stack_peak);
-            a.memory_total += f.memory_total;
-            a.num_allocs += f.num_allocs;
-            a.active_threads_num += f.active_threads_numerator;
-            a.active_threads_den += f.active_threads_denominator;
-            a.parallel_loops += f.parallel_loops;
-            a.parallel_tasks += f.parallel_tasks;
-            a.points_required_at_root += f.points_required_at_root;
-            a.points_computed += f.points_computed;
-            a.scalar_loads += f.scalar_loads;
-            a.vector_loads += f.vector_loads;
-            a.gathers += f.gathers;
-            a.bytes_loaded += f.bytes_loaded;
-            a.scalar_stores += f.scalar_stores;
-            a.vector_stores += f.vector_stores;
-            a.scatters += f.scatters;
-            a.bytes_stored += f.bytes_stored;
-            a.realizations += f.realizations;
-            a.productions += f.productions;
-            a.points_required_at_realization += f.points_required_at_realization;
-            a.points_required_at_production += f.points_required_at_production;
-            a.points_required_inwards += f.points_required_inwards;
-            a.productions_if_inwards += f.productions_if_inwards;
-        } else if (f.kind == halide_profiler_func_kind_copy_to_host ||
-                   f.kind == halide_profiler_func_kind_copy_to_device) {
-            const std::string owner = resolve_ir_name(f.buffer_func_id);
-            if (owner.empty()) {
-                continue;
-            }
-            RawFuncAccum &a = accum_map[owner];
-            if (a.func_name.empty()) {
-                a.func_name = owner;
-            }
-            a.device_copy_time += f.time;
-            a.device_copy_bytes += (f.bytes_loaded + f.bytes_stored);
-        }
+        accumulate_profiler_func_slot(p, i, &accum_map);
     }
-
     for (const auto &[name, a] : accum_map) {
-        FuncProfileMetrics m;
-        m.func_name = a.func_name;
-        m.time_ns = static_cast<double>(a.time) / static_cast<double>(billed_runs);
-        m.memory_peak = a.memory_peak;
-        m.stack_peak = a.stack_peak;
-        m.memory_total = a.memory_total / runs;
-        m.num_allocs = a.num_allocs / runs;
-        m.avg_active_threads = a.active_threads_den > 0 ?
-                                   static_cast<double>(a.active_threads_num) /
-                                       static_cast<double>(a.active_threads_den) :
-                                   1.0;
-        m.parallel_loops = a.parallel_loops / runs;
-        m.parallel_tasks = a.parallel_tasks / runs;
-        m.points_required_at_root = a.points_required_at_root / runs;
-        m.points_computed = a.points_computed / runs;
-        m.scalar_loads = a.scalar_loads / runs;
-        m.vector_loads = a.vector_loads / runs;
-        m.gathers = a.gathers / runs;
-        m.bytes_loaded = a.bytes_loaded / runs;
-        m.scalar_stores = a.scalar_stores / runs;
-        m.vector_stores = a.vector_stores / runs;
-        m.scatters = a.scatters / runs;
-        m.bytes_stored = a.bytes_stored / runs;
-        m.realizations = a.realizations / runs;
-        m.productions = a.productions / runs;
-        m.points_required_at_realization = a.points_required_at_realization / runs;
-        m.points_required_at_production = a.points_required_at_production / runs;
-        m.points_required_inwards = a.points_required_inwards / runs;
-        m.productions_if_inwards = a.productions_if_inwards / runs;
-        m.device_copy_time_ns = static_cast<double>(a.device_copy_time) / static_cast<double>(billed_runs);
-        m.device_copy_bytes = a.device_copy_bytes / runs;
-        result->func_metrics[name] = std::move(m);
+        result->func_metrics[name] = build_func_profile_metrics(a, runs, billed_runs);
     }
 }
 
-// Attempt to build an isolated sub-Pipeline when `isolated_subgraph_id` has no
-// external Func dependencies; otherwise returns false so the caller runs the
-// full cloned pipeline with baseline upstream schedules.
+// Resolves Func `wanted_name` from `cloned_full`, checking topological slot `idx` first before scanning all Funcs.
+Func find_cloned_func_by_index_or_name(Pipeline &cloned_full,
+                                       size_t total_funcs,
+                                       int idx,
+                                       const std::string &wanted_name) {
+    if (idx < 0 || static_cast<size_t>(idx) >= total_funcs) {
+        return Func();
+    }
+    Func direct = cloned_full.get_func(static_cast<size_t>(idx));
+    if (direct.defined() && direct.name() == wanted_name) {
+        return direct;
+    }
+    for (size_t k = 0; k < total_funcs; ++k) {
+        Func f = cloned_full.get_func(k);
+        if (f.defined() && f.name() == wanted_name) {
+            return f;
+        }
+    }
+    return Func();
+}
+
+// Builds an isolated sub-Pipeline when `isolated_subgraph_id` has no external Func dependencies; returns false otherwise.
 bool try_build_isolated_subpipeline(Pipeline &cloned_full,
                                     const DAGInfo &dag,
                                     const ScheduleTree &candidate,
@@ -863,20 +898,8 @@ bool try_build_isolated_subpipeline(Pipeline &cloned_full,
         if (idx < 0 || static_cast<size_t>(idx) >= total_funcs) {
             return false;
         }
-        const std::string &wanted_name = dag.nodes[idx].name;
-        Func matched;
-        Func direct = cloned_full.get_func(static_cast<size_t>(idx));
-        if (direct.defined() && direct.name() == wanted_name) {
-            matched = direct;
-        } else {
-            for (size_t k = 0; k < total_funcs; ++k) {
-                Func f = cloned_full.get_func(k);
-                if (f.defined() && f.name() == wanted_name) {
-                    matched = f;
-                    break;
-                }
-            }
-        }
+        Func matched = find_cloned_func_by_index_or_name(
+            cloned_full, total_funcs, idx, dag.nodes[idx].name);
         if (!matched.defined()) {
             return false;
         }
@@ -1033,6 +1056,7 @@ std::string locate_worker_executable(const PGASOptions &options) {
     return check_candidate(fs::current_path() / kWorkerExe);
 }
 
+// Encodes a constant scalar `Expr` as `i:<int64>`, `u:<uint64>`, or `f:<double>` for the worker wire protocol.
 std::optional<std::string> encode_const_expr(const Expr &e) {
     if (!e.defined()) {
         return std::nullopt;
@@ -1055,6 +1079,61 @@ std::optional<std::string> encode_const_expr(const Expr &e) {
     return std::nullopt;
 }
 
+// Appends `param.*` constraints, estimates, and bound scalar values onto `oss` because `.hlpipe` omits external Parameter metadata.
+void serialize_parameter_records(const std::map<std::string, Parameter> &ext_params,
+                                 std::ostream &oss) {
+    for (const auto &[pname, param] : ext_params) {
+        if (!param.defined()) {
+            continue;
+        }
+        const std::string ep = escape_line(pname);
+        if (param.is_buffer()) {
+            if (param.host_alignment() > 0) {
+                oss << "param.buf_align." << ep << "=" << param.host_alignment() << "\n";
+            }
+            const Buffer<void> bound_buf = param.buffer();
+            for (int d = 0; d < param.dimensions(); ++d) {
+                auto mc = as_const_int(param.min_constraint(d));
+                auto ec = as_const_int(param.extent_constraint(d));
+                auto sc = as_const_int(param.stride_constraint(d));
+                auto me = as_const_int(param.min_constraint_estimate(d));
+                auto ee = as_const_int(param.extent_constraint_estimate(d));
+                if (!me && bound_buf.defined() && d < bound_buf.dimensions()) {
+                    me = bound_buf.dim(d).min();
+                }
+                if (!ee && bound_buf.defined() && d < bound_buf.dimensions()) {
+                    ee = bound_buf.dim(d).extent();
+                }
+                if (mc || ec || sc || me || ee) {
+                    oss << "param.buf_dim." << ep << "." << d << "="
+                        << (mc ? 1 : 0) << "," << (mc ? *mc : 0) << ","
+                        << (ec ? 1 : 0) << "," << (ec ? *ec : 0) << ","
+                        << (sc ? 1 : 0) << "," << (sc ? *sc : 0) << ","
+                        << (me ? 1 : 0) << "," << (me ? *me : 0) << ","
+                        << (ee ? 1 : 0) << "," << (ee ? *ee : 0) << "\n";
+                }
+            }
+            continue;
+        }
+
+        if (param.has_scalar_value()) {
+            if (auto enc = encode_const_expr(param.scalar_expr())) {
+                oss << "param.scalar_val." << ep << "=" << *enc << "\n";
+            }
+        }
+        if (auto enc = encode_const_expr(param.estimate())) {
+            oss << "param.scalar_est." << ep << "=" << *enc << "\n";
+        }
+        if (auto enc = encode_const_expr(param.min_value())) {
+            oss << "param.scalar_min." << ep << "=" << *enc << "\n";
+        }
+        if (auto enc = encode_const_expr(param.max_value())) {
+            oss << "param.scalar_max." << ep << "=" << *enc << "\n";
+        }
+    }
+}
+
+// Serializes a `pgas_worker_request_v1` payload for evaluating `candidate` inside `halide_pgas_worker`.
 std::string serialize_worker_request(const Target &target,
                                      const HardwareProfile &hw,
                                      const PGASOptions &options,
@@ -1088,59 +1167,83 @@ std::string serialize_worker_request(const Target &target,
 
     oss << "hw_json=" << escape_line(hw.to_json()) << "\n";
     oss << "candidate_tree=" << escape_line(candidate.serialize_text()) << "\n";
-
-    // Preserve external Parameter constraints, estimates, and bound scalar values
-    // across .hlpipe serialization (Serialize::ExternalParameter stores only type/dims/name).
-    for (const auto &[pname, param] : ext_params) {
-        if (!param.defined()) {
-            continue;
-        }
-        const std::string ep = escape_line(pname);
-        if (param.is_buffer()) {
-            if (param.host_alignment() > 0) {
-                oss << "param.buf_align." << ep << "=" << param.host_alignment() << "\n";
-            }
-            const Buffer<void> bound_buf = param.buffer();
-            for (int d = 0; d < param.dimensions(); ++d) {
-                auto mc = as_const_int(param.min_constraint(d));
-                auto ec = as_const_int(param.extent_constraint(d));
-                auto sc = as_const_int(param.stride_constraint(d));
-                auto me = as_const_int(param.min_constraint_estimate(d));
-                auto ee = as_const_int(param.extent_constraint_estimate(d));
-                if (!me && bound_buf.defined() && d < bound_buf.dimensions()) {
-                    me = bound_buf.dim(d).min();
-                }
-                if (!ee && bound_buf.defined() && d < bound_buf.dimensions()) {
-                    ee = bound_buf.dim(d).extent();
-                }
-                if (mc || ec || sc || me || ee) {
-                    oss << "param.buf_dim." << ep << "." << d << "="
-                        << (mc ? 1 : 0) << "," << (mc ? *mc : 0) << ","
-                        << (ec ? 1 : 0) << "," << (ec ? *ec : 0) << ","
-                        << (sc ? 1 : 0) << "," << (sc ? *sc : 0) << ","
-                        << (me ? 1 : 0) << "," << (me ? *me : 0) << ","
-                        << (ee ? 1 : 0) << "," << (ee ? *ee : 0) << "\n";
-                }
-            }
-        } else {
-            if (param.has_scalar_value()) {
-                if (auto enc = encode_const_expr(param.scalar_expr())) {
-                    oss << "param.scalar_val." << ep << "=" << *enc << "\n";
-                }
-            }
-            if (auto enc = encode_const_expr(param.estimate())) {
-                oss << "param.scalar_est." << ep << "=" << *enc << "\n";
-            }
-            if (auto enc = encode_const_expr(param.min_value())) {
-                oss << "param.scalar_min." << ep << "=" << *enc << "\n";
-            }
-            if (auto enc = encode_const_expr(param.max_value())) {
-                oss << "param.scalar_max." << ep << "=" << *enc << "\n";
-            }
-        }
-    }
-
+    serialize_parameter_records(ext_params, oss);
     return oss.str();
+}
+
+// Serializes a multi-candidate `pgas_worker_request_v1` batch request starting at `candidates[start_idx]`.
+std::string serialize_worker_batch_request(
+    const Target &target,
+    const HardwareProfile &hw,
+    const PGASOptions &options,
+    bool collect_profile_counters,
+    int isolated_subgraph_id,
+    double worker_deadline_sec,
+    const std::vector<ScheduleTree> &candidates,
+    size_t start_idx,
+    const std::map<std::string, Parameter> &ext_params) {
+    const std::string base = serialize_worker_request(
+        target, hw, options, collect_profile_counters, isolated_subgraph_id,
+        candidates[start_idx], ext_params);
+    std::ostringstream oss;
+    oss.imbue(std::locale::classic());
+    oss << std::setprecision(17);
+    oss << base;
+    oss << "batch_mode=1\n";
+    oss << "worker_deadline_sec=" << worker_deadline_sec << "\n";
+    for (size_t i = start_idx + 1; i < candidates.size(); ++i) {
+        oss << "candidate_tree=" << escape_line(candidates[i].serialize_text()) << "\n";
+    }
+    return oss.str();
+}
+
+// Parses incrementally flushed `===PGAS_BATCH_ITEM <rel_idx>===` blocks from `res_path` into `out_results` and `completed_mask`.
+void parse_batch_results_file(const std::string &res_path,
+                              size_t start_idx,
+                              size_t total_count,
+                              std::vector<CandidateRunResult> &out_results,
+                              std::vector<bool> &completed_mask) {
+    std::string text;
+    if (!try_read_text_file(res_path, &text) || text.empty()) {
+        return;
+    }
+    constexpr const char *kBeginPrefix = "===PGAS_BATCH_ITEM ";
+    constexpr const char *kEndMarker = "===PGAS_BATCH_END===";
+    size_t pos = 0;
+    while (pos < text.size()) {
+        const size_t b = text.find(kBeginPrefix, pos);
+        if (b == std::string::npos) {
+            break;
+        }
+        const size_t line_end = text.find('\n', b);
+        if (line_end == std::string::npos) {
+            break;
+        }
+        std::string header = text.substr(b + std::strlen(kBeginPrefix),
+                                         line_end - (b + std::strlen(kBeginPrefix)));
+        const size_t eq_end = header.find("===");
+        if (eq_end != std::string::npos) {
+            header = header.substr(0, eq_end);
+        }
+        int rel_idx = -1;
+        {
+            std::istringstream hss(header);
+            if (!(hss >> rel_idx)) {
+                rel_idx = -1;
+            }
+        }
+        const size_t e = text.find(kEndMarker, line_end + 1);
+        if (e == std::string::npos) {
+            break;
+        }
+        const std::string block = text.substr(line_end + 1, e - (line_end + 1));
+        if (rel_idx >= 0 && (start_idx + static_cast<size_t>(rel_idx)) < total_count) {
+            const size_t global_idx = start_idx + static_cast<size_t>(rel_idx);
+            out_results[global_idx] = CandidateRunResult::deserialize_text(block);
+            completed_mask[global_idx] = true;
+        }
+        pos = e + std::strlen(kEndMarker);
+    }
 }
 
 struct ScopedTempFile {
@@ -1179,8 +1282,25 @@ struct UniqueWinHandle {
 
     UniqueWinHandle(const UniqueWinHandle &) = delete;
     UniqueWinHandle &operator=(const UniqueWinHandle &) = delete;
+
+    UniqueWinHandle(UniqueWinHandle &&other) noexcept
+        : h(other.h) {
+        other.h = nullptr;
+    }
+
+    UniqueWinHandle &operator=(UniqueWinHandle &&other) noexcept {
+        if (this != &other) {
+            if (h != nullptr && h != INVALID_HANDLE_VALUE) {
+                CloseHandle(h);
+            }
+            h = other.h;
+            other.h = nullptr;
+        }
+        return *this;
+    }
 };
 
+// Quotes `arg` according to Win32 CommandLineToArgvW backslash/quote escaping rules.
 std::string quote_win32_arg(const std::string &arg) {
     if (!arg.empty() && arg.find_first_of(" \t\n\v\"") == std::string::npos) {
         return arg;
@@ -1195,7 +1315,8 @@ std::string quote_win32_arg(const std::string &arg) {
         if (i == arg.size()) {
             out.append(num_backslashes * 2, '\\');
             break;
-        } else if (arg[i] == '"') {
+        }
+        if (arg[i] == '"') {
             out.append(num_backslashes * 2 + 1, '\\');
             out.push_back('"');
             ++i;
@@ -1209,35 +1330,55 @@ std::string quote_win32_arg(const std::string &arg) {
     return out;
 }
 
+// Creates a Win32 JobObject enforcing kill-on-close, silent unhandled-exception exit, and optional commit memory cap.
+UniqueWinHandle create_worker_job_object(uint64_t memory_limit_bytes) {
+    UniqueWinHandle job(CreateJobObjectA(nullptr, nullptr));
+    if (job.h == nullptr) {
+        return job;
+    }
+
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli{};
+    jeli.BasicLimitInformation.LimitFlags =
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
+    if (memory_limit_bytes > 0) {
+        // Reserve commit headroom so Halide.dll + LLVM ORC can JIT-compile while custom_malloc caps buffer bytes.
+        constexpr uint64_t kJitHeadroomBytes = 512ULL * 1024ULL * 1024ULL;
+        const uint64_t proc_cap = memory_limit_bytes + kJitHeadroomBytes;
+        const uint64_t size_t_max = static_cast<uint64_t>((std::numeric_limits<SIZE_T>::max)());
+        jeli.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+        jeli.ProcessMemoryLimit = static_cast<SIZE_T>((std::min)(proc_cap, size_t_max));
+    }
+    SetInformationJobObject(job.h, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli));
+    return job;
+}
+
+// Builds a failed `CandidateRunResult` from an abnormal Win32 worker exit code when no result file was written.
+CandidateRunResult format_win32_worker_crash_result(DWORD exit_code) {
+    CandidateRunResult res;
+    // STATUS_NO_MEMORY (0xC0000017) or STATUS_COMMITMENT_LIMIT (0xC000012D)
+    if (exit_code == 0xC0000017u || exit_code == 0xC000012Du) {
+        res.out_of_memory = true;
+    }
+    std::ostringstream err;
+    err << "Worker crashed or OOM with exit code 0x" << std::hex << exit_code
+        << " (" << std::dec << exit_code << ")";
+    res.error_message = err.str();
+    return res;
+}
+
+// Spawns `worker_bin` inside a memory-bounded Win32 JobObject and deserializes `res_path` or reports timeout/crash/OOM.
 CandidateRunResult spawn_worker_process(const std::string &worker_bin,
                                         const std::string &hlpipe_path,
                                         const std::string &req_path,
                                         const std::string &res_path,
                                         uint64_t memory_limit_bytes,
                                         double timeout_sec) {
-    CandidateRunResult res;
+    UniqueWinHandle job = create_worker_job_object(memory_limit_bytes);
 
-    UniqueWinHandle job(CreateJobObjectA(nullptr, nullptr));
-    if (job.h != nullptr) {
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli{};
-        jeli.BasicLimitInformation.LimitFlags =
-            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
-        if (memory_limit_bytes > 0) {
-            // Add compiler/JIT commit headroom so Halide.dll + LLVM ORC can compile
-            // the pipeline while custom_malloc enforces the exact byte cap on buffers.
-            constexpr uint64_t kJitHeadroomBytes = 512ULL * 1024ULL * 1024ULL;
-            const uint64_t proc_cap = memory_limit_bytes + kJitHeadroomBytes;
-            jeli.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_PROCESS_MEMORY;
-            jeli.ProcessMemoryLimit = static_cast<SIZE_T>(
-                std::min<uint64_t>(proc_cap, std::numeric_limits<SIZE_T>::max()));
-        }
-        SetInformationJobObject(job.h, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli));
-    }
-
-    std::string cmdline = quote_win32_arg(worker_bin) + " " +
-                          quote_win32_arg(hlpipe_path) + " " +
-                          quote_win32_arg(req_path) + " " +
-                          quote_win32_arg(res_path);
+    const std::string cmdline = quote_win32_arg(worker_bin) + " " +
+                                quote_win32_arg(hlpipe_path) + " " +
+                                quote_win32_arg(req_path) + " " +
+                                quote_win32_arg(res_path);
     std::vector<char> cmd_buf(cmdline.begin(), cmdline.end());
     cmd_buf.push_back('\0');
 
@@ -1245,7 +1386,7 @@ CandidateRunResult spawn_worker_process(const std::string &worker_bin,
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi{};
 
-    BOOL created = CreateProcessA(
+    const BOOL created = CreateProcessA(
         worker_bin.c_str(),
         cmd_buf.data(),
         nullptr,
@@ -1256,9 +1397,8 @@ CandidateRunResult spawn_worker_process(const std::string &worker_bin,
         nullptr,
         &si,
         &pi);
-
     if (!created) {
-        res.succeeded = false;
+        CandidateRunResult res;
         res.error_message = "CreateProcessA failed for '" + worker_bin +
                             "' (Win32 error " + std::to_string(GetLastError()) + ")";
         return res;
@@ -1272,20 +1412,19 @@ CandidateRunResult spawn_worker_process(const std::string &worker_bin,
     }
     ResumeThread(thread_handle.h);
 
-    DWORD timeout_ms = INFINITE;
-    if (timeout_sec > 0.0) {
-        const double clamped_ms = std::clamp(timeout_sec * 1000.0, 10.0, 3600000.0);
-        timeout_ms = static_cast<DWORD>(clamped_ms);
-    }
+    const DWORD timeout_ms =
+        (timeout_sec > 0.0) ?
+            static_cast<DWORD>(std::clamp(timeout_sec * 1000.0, 10.0, 3600000.0)) :
+            INFINITE;
 
-    const DWORD wait_rc = WaitForSingleObject(proc_handle.h, timeout_ms);
-    if (wait_rc == WAIT_TIMEOUT) {
+    if (WaitForSingleObject(proc_handle.h, timeout_ms) == WAIT_TIMEOUT) {
         if (job.h != nullptr) {
             TerminateJobObject(job.h, 1);
         }
         TerminateProcess(proc_handle.h, 1);
         WaitForSingleObject(proc_handle.h, 2000);
-        res.succeeded = false;
+
+        CandidateRunResult res;
         res.timed_out = true;
         res.error_message = "Worker timed out after " + std::to_string(timeout_sec) + " s";
         return res;
@@ -1298,93 +1437,70 @@ CandidateRunResult spawn_worker_process(const std::string &worker_bin,
     if (try_read_text_file(res_path, &res_text) && !trim_ws(res_text).empty()) {
         return CandidateRunResult::deserialize_text(res_text);
     }
-
-    res.succeeded = false;
-    // STATUS_NO_MEMORY (0xC0000017) or STATUS_COMMITMENT_LIMIT (0xC000012D)
-    if (exit_code == 0xC0000017u || exit_code == 0xC000012Du) {
-        res.out_of_memory = true;
-    }
-    std::ostringstream err;
-    err << "Worker crashed or OOM with exit code 0x" << std::hex << exit_code
-        << " (" << std::dec << exit_code << ")";
-    res.error_message = err.str();
-    return res;
+    return format_win32_worker_crash_result(exit_code);
 }
 
 #else  // POSIX
 
-CandidateRunResult spawn_worker_process(const std::string &worker_bin,
-                                        const std::string &hlpipe_path,
-                                        const std::string &req_path,
-                                        const std::string &res_path,
-                                        uint64_t memory_limit_bytes,
-                                        double timeout_sec) {
-    CandidateRunResult res;
+// Child-side `fork()` entrypoint: isolates process group, disables core dumps, sets `RLIMIT_AS`, and execs `worker_bin`.
+[[noreturn]] void exec_sandboxed_worker_child(const std::string &worker_bin,
+                                              const std::string &hlpipe_path,
+                                              const std::string &req_path,
+                                              const std::string &res_path,
+                                              uint64_t memory_limit_bytes) {
+    setpgid(0, 0);
 
-    const pid_t pid = fork();
-    if (pid < 0) {
-        res.succeeded = false;
-        res.error_message = std::string("fork() failed: ") + std::strerror(errno);
-        return res;
-    }
-
-    if (pid == 0) {
-        setpgid(0, 0);
-
-        // Suppress core dumps for sandboxed candidate crashes.
-        struct rlimit core_rl{};
-        core_rl.rlim_cur = 0;
-        core_rl.rlim_max = 0;
-        setrlimit(RLIMIT_CORE, &core_rl);
+    struct rlimit core_rl{};
+    core_rl.rlim_cur = 0;
+    core_rl.rlim_max = 0;
+    setrlimit(RLIMIT_CORE, &core_rl);
 
 #if defined(__linux__) && !defined(HALIDE_INTERNAL_USING_ASAN)
-        if (memory_limit_bytes > 0) {
-            // Allow virtual address space for shared libraries, thread stacks, and LLVM JIT.
-            constexpr uint64_t kVasHeadroomBytes = 2048ULL * 1024ULL * 1024ULL;
-            const uint64_t target_vas = memory_limit_bytes + kVasHeadroomBytes;
-            struct rlimit as_rl{};
-            if (getrlimit(RLIMIT_AS, &as_rl) == 0) {
-                const rlim_t req_lim = static_cast<rlim_t>(target_vas);
-                if (as_rl.rlim_max == RLIM_INFINITY || req_lim < as_rl.rlim_max) {
-                    as_rl.rlim_cur = req_lim;
-                    setrlimit(RLIMIT_AS, &as_rl);
-                }
+    if (memory_limit_bytes > 0) {
+        // Reserve virtual address space for shared libraries, thread stacks, and LLVM JIT.
+        constexpr uint64_t kVasHeadroomBytes = 2048ULL * 1024ULL * 1024ULL;
+        const uint64_t target_vas = memory_limit_bytes + kVasHeadroomBytes;
+        struct rlimit as_rl{};
+        if (getrlimit(RLIMIT_AS, &as_rl) == 0) {
+            const rlim_t req_lim = static_cast<rlim_t>(target_vas);
+            if (as_rl.rlim_max == RLIM_INFINITY || req_lim < as_rl.rlim_max) {
+                as_rl.rlim_cur = req_lim;
+                setrlimit(RLIMIT_AS, &as_rl);
             }
         }
+    }
 #else
-        (void)memory_limit_bytes;
+    (void)memory_limit_bytes;
 #endif
 
-        int devnull = open("/dev/null", O_RDONLY);
-        if (devnull >= 0) {
-            dup2(devnull, STDIN_FILENO);
-            if (devnull > 2) {
-                close(devnull);
-            }
+    int devnull = open("/dev/null", O_RDONLY);
+    if (devnull >= 0) {
+        dup2(devnull, STDIN_FILENO);
+        if (devnull > 2) {
+            close(devnull);
         }
-
-        char *argv_exec[] = {
-            const_cast<char *>(worker_bin.c_str()),
-            const_cast<char *>(hlpipe_path.c_str()),
-            const_cast<char *>(req_path.c_str()),
-            const_cast<char *>(res_path.c_str()),
-            nullptr,
-        };
-        execv(worker_bin.c_str(), argv_exec);
-        _exit(127);
     }
 
+    char *argv_exec[] = {
+        const_cast<char *>(worker_bin.c_str()),
+        const_cast<char *>(hlpipe_path.c_str()),
+        const_cast<char *>(req_path.c_str()),
+        const_cast<char *>(res_path.c_str()),
+        nullptr,
+    };
+    execv(worker_bin.c_str(), argv_exec);
+    _exit(127);
+}
+
+// Polls `waitpid(pid, ...)` up to `timeout_sec`; kills `-pid` and returns false if the deadline expires.
+bool wait_for_worker_with_timeout(pid_t pid, double timeout_sec, int *status_out) {
     const auto start = std::chrono::steady_clock::now();
-    int status = 0;
     int sleep_ms = 1;
 
     while (true) {
-        pid_t w = waitpid(pid, &status, WNOHANG);
-        if (w == pid) {
-            break;
-        }
-        if (w < 0 && errno != EINTR) {
-            break;
+        const pid_t w = waitpid(pid, status_out, WNOHANG);
+        if (w == pid || (w < 0 && errno != EINTR)) {
+            return true;
         }
 
         if (timeout_sec > 0.0) {
@@ -1393,12 +1509,9 @@ CandidateRunResult spawn_worker_process(const std::string &worker_bin,
             if (elapsed >= timeout_sec) {
                 kill(-pid, SIGKILL);
                 kill(pid, SIGKILL);
-                while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+                while (waitpid(pid, status_out, 0) < 0 && errno == EINTR) {
                 }
-                res.succeeded = false;
-                res.timed_out = true;
-                res.error_message = "Worker timed out after " + std::to_string(timeout_sec) + " s";
-                return res;
+                return false;
             }
         }
 
@@ -1407,13 +1520,11 @@ CandidateRunResult spawn_worker_process(const std::string &worker_bin,
             ++sleep_ms;
         }
     }
+}
 
-    std::string res_text;
-    if (try_read_text_file(res_path, &res_text) && !trim_ws(res_text).empty()) {
-        return CandidateRunResult::deserialize_text(res_text);
-    }
-
-    res.succeeded = false;
+// Builds a failed `CandidateRunResult` from a POSIX `waitpid` status when no result file was written.
+CandidateRunResult format_posix_worker_crash_result(int status, uint64_t memory_limit_bytes) {
+    CandidateRunResult res;
     if (WIFSIGNALED(status)) {
         const int sig = WTERMSIG(status);
         res.error_message = "Worker terminated by signal " + std::to_string(sig);
@@ -1429,7 +1540,443 @@ CandidateRunResult spawn_worker_process(const std::string &worker_bin,
     return res;
 }
 
+// Forks and executes `worker_bin` with resource limits, deserializing `res_path` or reporting timeout/signal/OOM.
+CandidateRunResult spawn_worker_process(const std::string &worker_bin,
+                                        const std::string &hlpipe_path,
+                                        const std::string &req_path,
+                                        const std::string &res_path,
+                                        uint64_t memory_limit_bytes,
+                                        double timeout_sec) {
+    const pid_t pid = fork();
+    if (pid < 0) {
+        CandidateRunResult res;
+        res.error_message = std::string("fork() failed: ") + std::strerror(errno);
+        return res;
+    }
+    if (pid == 0) {
+        exec_sandboxed_worker_child(worker_bin, hlpipe_path, req_path, res_path, memory_limit_bytes);
+    }
+
+    int status = 0;
+    if (!wait_for_worker_with_timeout(pid, timeout_sec, &status)) {
+        CandidateRunResult res;
+        res.timed_out = true;
+        res.error_message = "Worker timed out after " + std::to_string(timeout_sec) + " s";
+        return res;
+    }
+
+    std::string res_text;
+    if (try_read_text_file(res_path, &res_text) && !trim_ws(res_text).empty()) {
+        return CandidateRunResult::deserialize_text(res_text);
+    }
+    return format_posix_worker_crash_result(status, memory_limit_bytes);
+}
+
 #endif
+
+// Parses one `func.<field>=<val>` line inside a `func.begin`..`func.end` block into `*func`.
+void parse_func_metric_field(const std::string &key,
+                             const std::string &val,
+                             FuncProfileMetrics *func) {
+    if (key == "func.func_name") {
+        func->func_name = unescape_line(val);
+    } else if (key == "func.time_ns") {
+        func->time_ns = parse_double_val(val);
+    } else if (key == "func.memory_peak") {
+        func->memory_peak = parse_u64_val(val);
+    } else if (key == "func.stack_peak") {
+        func->stack_peak = parse_u64_val(val);
+    } else if (key == "func.memory_total") {
+        func->memory_total = parse_u64_val(val);
+    } else if (key == "func.num_allocs") {
+        func->num_allocs = parse_u64_val(val);
+    } else if (key == "func.avg_active_threads") {
+        func->avg_active_threads = parse_double_val(val, 1.0);
+    } else if (key == "func.parallel_loops") {
+        func->parallel_loops = parse_u64_val(val);
+    } else if (key == "func.parallel_tasks") {
+        func->parallel_tasks = parse_u64_val(val);
+    } else if (key == "func.points_required_at_root") {
+        func->points_required_at_root = parse_u64_val(val);
+    } else if (key == "func.points_computed") {
+        func->points_computed = parse_u64_val(val);
+    } else if (key == "func.scalar_loads") {
+        func->scalar_loads = parse_u64_val(val);
+    } else if (key == "func.vector_loads") {
+        func->vector_loads = parse_u64_val(val);
+    } else if (key == "func.gathers") {
+        func->gathers = parse_u64_val(val);
+    } else if (key == "func.bytes_loaded") {
+        func->bytes_loaded = parse_u64_val(val);
+    } else if (key == "func.scalar_stores") {
+        func->scalar_stores = parse_u64_val(val);
+    } else if (key == "func.vector_stores") {
+        func->vector_stores = parse_u64_val(val);
+    } else if (key == "func.scatters") {
+        func->scatters = parse_u64_val(val);
+    } else if (key == "func.bytes_stored") {
+        func->bytes_stored = parse_u64_val(val);
+    } else if (key == "func.realizations") {
+        func->realizations = parse_u64_val(val);
+    } else if (key == "func.productions") {
+        func->productions = parse_u64_val(val);
+    } else if (key == "func.points_required_at_realization") {
+        func->points_required_at_realization = parse_u64_val(val);
+    } else if (key == "func.points_required_at_production") {
+        func->points_required_at_production = parse_u64_val(val);
+    } else if (key == "func.points_required_inwards") {
+        func->points_required_inwards = parse_u64_val(val);
+    } else if (key == "func.productions_if_inwards") {
+        func->productions_if_inwards = parse_u64_val(val);
+    } else if (key == "func.device_copy_time_ns") {
+        func->device_copy_time_ns = parse_double_val(val);
+    } else if (key == "func.device_copy_bytes") {
+        func->device_copy_bytes = parse_u64_val(val);
+    }
+}
+
+// Parses one top-level `<key>=<val>` line from `pgas_candidate_result_v1` into `*res`.
+void parse_top_level_result_field(const std::string &key,
+                                  const std::string &val,
+                                  CandidateRunResult *res) {
+    if (key == "succeeded") {
+        res->succeeded = parse_bool_val(val);
+    } else if (key == "timed_out") {
+        res->timed_out = parse_bool_val(val);
+    } else if (key == "out_of_memory") {
+        res->out_of_memory = parse_bool_val(val);
+    } else if (key == "error_message") {
+        res->error_message = unescape_line(val);
+    } else if (key == "wall_time_ns") {
+        res->wall_time_ns = parse_double_val(val);
+    } else if (key == "profiled_total_ns") {
+        res->profiled_total_ns = parse_double_val(val);
+    } else if (key == "total_samples") {
+        res->total_samples = parse_u64_val(val);
+    } else if (key == "memory_peak_bytes") {
+        res->memory_peak_bytes = parse_u64_val(val);
+    }
+}
+
+// Holds all RAII parameter guards, cloned/isolated pipeline state, JIT context, and allocated IO buffers for one candidate run.
+struct PreparedCandidateExecution {
+    ScopedParameterBindings pipeline_param_guard;
+    Pipeline active_pipe;
+    DAGInfo isolated_dag;
+    ScheduleTree isolated_tree;
+    ScopedParameterBindings isolated_param_guard;
+    Target run_target;
+    RunnerJITUserContext ctx;
+    PreparedPipelineIO io;
+};
+
+// Populates failure/OOM fields on `*result` from `ctx` and returns false.
+bool finalize_runner_failure(RunnerJITUserContext &ctx, CandidateRunResult *result) {
+    result->succeeded = false;
+    result->out_of_memory = ctx.out_of_memory.load(std::memory_order_relaxed);
+    result->memory_peak_bytes =
+        (std::max)(result->memory_peak_bytes, ctx.peak_bytes.load(std::memory_order_relaxed));
+    result->error_message = ctx.get_error_string();
+    if (result->error_message.empty()) {
+        result->error_message = result->out_of_memory ?
+                                    "Candidate exceeded memory_limit_bytes" :
+                                    "Candidate runtime error";
+    }
+    return false;
+}
+
+// Clones or isolates `pipeline`, applies `candidate`, binds IO buffers, and JIT-compiles into `*exec_out`; returns false on bounds/OOM error.
+bool prepare_candidate_execution_pipeline(const Pipeline &pipeline,
+                                          const ScheduleTree &candidate,
+                                          const DAGInfo &dag,
+                                          const Target &target,
+                                          const HardwareProfile &hw,
+                                          const PGASOptions &options,
+                                          bool collect_profile_counters,
+                                          int isolated_subgraph_id,
+                                          bool reuse_bound_inputs,
+                                          PreparedCandidateExecution *exec_out,
+                                          CandidateRunResult *result_out) {
+    if (!reuse_bound_inputs) {
+        exec_out->pipeline_param_guard = ScopedParameterBindings(pipeline);
+    }
+
+    Target base_target = target.has_unknowns() ? get_host_target() : target;
+    base_target = base_target
+                      .without_feature(Target::NoRuntime)
+                      .without_feature(Target::NoBoundsQuery)
+                      .without_feature(Target::Profile)
+                      .without_feature(Target::ProfileByTimer)
+                      .without_feature(Target::TraceLoads)
+                      .without_feature(Target::TraceStores)
+                      .without_feature(Target::TraceRealizations)
+                      .without_feature(Target::TracePipeline)
+                      .without_feature(Target::TraceBoundsRequired);
+
+    Pipeline cloned = clone_unscheduled_pipeline(pipeline);
+    Pipeline isolated_pipe;
+    const bool use_isolated = try_build_isolated_subpipeline(
+        cloned, dag, candidate, isolated_subgraph_id, base_target, hw, options.tuning,
+        &isolated_pipe, &exec_out->isolated_dag, &exec_out->isolated_tree);
+
+    exec_out->active_pipe = use_isolated ? std::move(isolated_pipe) : std::move(cloned);
+    const DAGInfo &active_dag = use_isolated ? exec_out->isolated_dag : dag;
+    const ScheduleTree &active_tree = use_isolated ? exec_out->isolated_tree : candidate;
+
+    if (use_isolated) {
+        exec_out->isolated_param_guard = ScopedParameterBindings(exec_out->active_pipe);
+    }
+
+    exec_out->run_target = collect_profile_counters ?
+                               base_target.with_feature(Target::Profile) :
+                               base_target;
+    active_tree.apply_to_pipeline(exec_out->active_pipe, exec_out->run_target);
+    configure_runner_handlers(exec_out->active_pipe, exec_out->ctx, options.memory_limit_bytes);
+
+    exec_out->io = prepare_pipeline_io(
+        exec_out->active_pipe, active_dag, exec_out->run_target, options, /*use_proxy_scale=*/false);
+
+    if (exec_out->ctx.had_error.load(std::memory_order_acquire) ||
+        exec_out->ctx.out_of_memory.load(std::memory_order_relaxed)) {
+        result_out->succeeded = false;
+        result_out->out_of_memory = exec_out->ctx.out_of_memory.load(std::memory_order_relaxed);
+        result_out->error_message = exec_out->ctx.get_error_string();
+        if (result_out->error_message.empty() && result_out->out_of_memory) {
+            result_out->error_message = "Candidate exceeded memory limit during input bounds inference";
+        }
+        return false;
+    }
+
+    exec_out->active_pipe.compile_jit(exec_out->run_target);
+    return true;
+}
+
+// Runs `max(1, num_warmups)` realizations outside `ProfilerScope` and records the last call's duration in `*single_call_sec_out`.
+bool run_warmup_calibration(PreparedCandidateExecution &exec,
+                            Realization &output_realization,
+                            int num_warmups,
+                            double *single_call_sec_out) {
+    const int pre_calls = (std::max)(1, num_warmups);
+    double t1_sec = 0.0;
+    for (int w = 0; w < pre_calls; ++w) {
+        const auto w0 = std::chrono::steady_clock::now();
+        exec.active_pipe.realize(&exec.ctx, output_realization, exec.run_target);
+        if (exec.ctx.had_error.load(std::memory_order_acquire) ||
+            exec.ctx.out_of_memory.load(std::memory_order_relaxed) ||
+            !sync_output_buffers(exec.io.output_buffers, exec.ctx)) {
+            return false;
+        }
+        const auto w1 = std::chrono::steady_clock::now();
+        t1_sec = std::chrono::duration<double>(w1 - w0).count();
+    }
+    *single_call_sec_out = t1_sec;
+    return true;
+}
+
+// Computes the per-epoch iteration count needed to span `target_epoch_sec`, clamped to `[1, max_iters]`.
+int compute_calibrated_inner_iters(double single_call_sec, double target_epoch_sec, int max_iters) {
+    if (single_call_sec >= target_epoch_sec) {
+        return 1;
+    }
+    const double raw = std::ceil(target_epoch_sec / (std::max)(single_call_sec, 1e-6));
+    return static_cast<int>(std::clamp(raw, 1.0, static_cast<double>(max_iters)));
+}
+
+// Executes `num_epochs` of `inner_iters` realizations with device sync, writing the minimum per-call time (ns) into `*min_wall_ns_out`.
+bool run_timed_epoch_loop(PreparedCandidateExecution &exec,
+                          CacheScrubber &scrubber,
+                          Realization &output_realization,
+                          int num_epochs,
+                          int inner_iters,
+                          bool scrub_every_epoch,
+                          double *min_wall_ns_out) {
+    double min_wall_ns = (std::numeric_limits<double>::infinity)();
+    for (int epoch = 0; epoch < num_epochs; ++epoch) {
+        if (scrub_every_epoch || (inner_iters == 1 && epoch > 0)) {
+            scrubber.scrub();
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int it = 0; it < inner_iters; ++it) {
+            exec.active_pipe.realize(&exec.ctx, output_realization, exec.run_target);
+            if (exec.ctx.had_error.load(std::memory_order_acquire) ||
+                exec.ctx.out_of_memory.load(std::memory_order_relaxed)) {
+                return false;
+            }
+        }
+        if (!sync_output_buffers(exec.io.output_buffers, exec.ctx)) {
+            return false;
+        }
+        const auto t1 = std::chrono::steady_clock::now();
+        const double epoch_ns =
+            std::chrono::duration<double, std::nano>(t1 - t0).count() /
+            static_cast<double>(inner_iters);
+        min_wall_ns = (std::min)(min_wall_ns, epoch_ns);
+    }
+    *min_wall_ns_out = min_wall_ns;
+    return true;
+}
+
+// Runs warmup calibration and timed epochs (inside `ProfilerScope` when `collect_profile_counters` is true), populating `*result_out`.
+bool execute_calibrated_timing_epochs(PreparedCandidateExecution &exec,
+                                      const HardwareProfile &hw,
+                                      const PGASOptions &options,
+                                      bool collect_profile_counters,
+                                      CandidateRunResult *result_out) {
+    Realization output_realization(exec.io.output_buffers);
+    CacheScrubber scrubber(hw, options.tuning.search.llc_scrub_multiplier);
+
+    const int num_epochs = (std::max)(1, options.profile_runs);
+    const int num_warmups = (std::max)(0, options.warmup_runs);
+
+    if (!collect_profile_counters) {
+        double t1_sec = 0.0;
+        if (!run_warmup_calibration(exec, output_realization, num_warmups, &t1_sec)) {
+            return finalize_runner_failure(exec.ctx, result_out);
+        }
+
+        const double per_epoch_wall_sec = (std::max)(0.004, 0.015 / static_cast<double>(num_epochs));
+        const int inner_iters = compute_calibrated_inner_iters(t1_sec, per_epoch_wall_sec, 100);
+
+        double min_wall_ns = (std::numeric_limits<double>::infinity)();
+        if (!run_timed_epoch_loop(exec, scrubber, output_realization, num_epochs, inner_iters,
+                                  /*scrub_every_epoch=*/true, &min_wall_ns)) {
+            return finalize_runner_failure(exec.ctx, result_out);
+        }
+
+        result_out->wall_time_ns = std::isfinite(min_wall_ns) ? min_wall_ns : 0.0;
+        result_out->memory_peak_bytes = exec.ctx.peak_bytes.load(std::memory_order_relaxed);
+        result_out->succeeded = true;
+        return true;
+    }
+
+    using GetStateFn = halide_profiler_state *(*)();
+    using LockFn = void (*)(halide_profiler_state *);
+    using ResetFn = void (*)();
+
+    auto get_state = reinterpret_cast<GetStateFn>(
+        JITSharedRuntime::find_symbol(exec.run_target, "halide_profiler_get_state"));
+    auto lock_state = reinterpret_cast<LockFn>(
+        JITSharedRuntime::find_symbol(exec.run_target, "halide_profiler_lock"));
+    auto unlock_state = reinterpret_cast<LockFn>(
+        JITSharedRuntime::find_symbol(exec.run_target, "halide_profiler_unlock"));
+    auto reset_profiler = reinterpret_cast<ResetFn>(
+        JITSharedRuntime::find_symbol(exec.run_target, "halide_profiler_reset"));
+
+    const int sleep_us = (std::max)(10, options.tuning.search.profiler_sleep_us);
+    halide_profiler_state *prof_state = get_state ? get_state() : nullptr;
+    ScopedProfilerSleepTime sleep_guard(prof_state, lock_state, unlock_state, sleep_us);
+
+    double t1_sec = 0.0;
+    if (!run_warmup_calibration(exec, output_realization, num_warmups, &t1_sec)) {
+        return finalize_runner_failure(exec.ctx, result_out);
+    }
+
+    const double per_epoch_prof_sec = (std::max)(0.006, 0.030 / static_cast<double>(num_epochs));
+    const int inner_iters = compute_calibrated_inner_iters(t1_sec, per_epoch_prof_sec, 150);
+
+    if (reset_profiler) {
+        reset_profiler();
+    }
+    sleep_guard.enforce(sleep_us);
+    scrubber.scrub();
+
+    double min_wall_ns = (std::numeric_limits<double>::infinity)();
+    bool epochs_ok = false;
+    {
+        ProfilerScope scope(exec.active_pipe);
+        epochs_ok = run_timed_epoch_loop(exec, scrubber, output_realization, num_epochs, inner_iters,
+                                         /*scrub_every_epoch=*/false, &min_wall_ns);
+        if (epochs_ok) {
+            populate_profiler_stage_metrics(scope.pipeline_stats(), result_out);
+        }
+    }
+    if (!epochs_ok) {
+        return finalize_runner_failure(exec.ctx, result_out);
+    }
+
+    result_out->memory_peak_bytes =
+        (std::max)(result_out->memory_peak_bytes, exec.ctx.peak_bytes.load(std::memory_order_relaxed));
+    result_out->wall_time_ns = std::isfinite(min_wall_ns) ? min_wall_ns : result_out->profiled_total_ns;
+    if (result_out->profiled_total_ns <= 0.0) {
+        result_out->profiled_total_ns = result_out->wall_time_ns;
+    }
+    result_out->succeeded = true;
+    return true;
+}
+
+// Evaluates `candidates[start_idx..]` sequentially in process, re-inferring shared input bounds if any candidate halo overflows.
+void evaluate_batch_in_process(const Pipeline &pipeline,
+                               const std::vector<ScheduleTree> &candidates,
+                               size_t start_idx,
+                               const DAGInfo &dag,
+                               const Target &target,
+                               const HardwareProfile &hw,
+                               const PGASOptions &options,
+                               bool collect_profile_counters,
+                               int isolated_subgraph_id,
+                               BudgetTimer &batch_timer,
+                               std::vector<CandidateRunResult> *results) {
+    ScopedParameterBindings shared_guard(pipeline);
+    const bool share_full_inputs = (isolated_subgraph_id < 0);
+
+    for (size_t i = start_idx; i < candidates.size(); ++i) {
+        if (batch_timer.expired(0.15)) {
+            (*results)[i].succeeded = false;
+            (*results)[i].timed_out = true;
+            (*results)[i].error_message = "Batch budget expired";
+            continue;
+        }
+        (*results)[i] = evaluate_candidate_in_process(
+            pipeline, candidates[i], dag, target, hw, options,
+            collect_profile_counters, isolated_subgraph_id,
+            /*reuse_bound_inputs=*/share_full_inputs);
+        if (!(*results)[i].succeeded && share_full_inputs &&
+            (contains_case_insensitive((*results)[i].error_message, "beyond the min") ||
+             contains_case_insensitive((*results)[i].error_message, "beyond the max"))) {
+            shared_guard.restore();
+            shared_guard = ScopedParameterBindings(pipeline);
+            (*results)[i] = evaluate_candidate_in_process(
+                pipeline, candidates[i], dag, target, hw, options,
+                collect_profile_counters, isolated_subgraph_id,
+                /*reuse_bound_inputs=*/true);
+        }
+    }
+}
+
+// Evaluates `candidates` sequentially through `options.exec_hook` under `batch_timer`.
+void evaluate_batch_via_remote_hook(const Pipeline &pipeline,
+                                    const std::vector<ScheduleTree> &candidates,
+                                    const DAGInfo &dag,
+                                    const Target &target,
+                                    const HardwareProfile &hw,
+                                    const PGASOptions &options,
+                                    bool collect_profile_counters,
+                                    BudgetTimer &batch_timer,
+                                    std::vector<CandidateRunResult> *results) {
+    for (size_t i = 0; i < candidates.size(); ++i) {
+        if (batch_timer.expired(0.2)) {
+            (*results)[i].timed_out = true;
+            (*results)[i].error_message = "Batch budget expired";
+            continue;
+        }
+        (*results)[i] = evaluate_candidate_via_remote_hook(
+            pipeline, candidates[i], dag, target, hw, options,
+            collect_profile_counters, batch_timer.remaining_sec());
+    }
+}
+
+// Marks any uncompleted entries in `(*results)[from_idx..]` with `"Batch budget expired"`.
+void mark_remaining_batch_timed_out(size_t from_idx,
+                                    const std::vector<bool> &completed,
+                                    std::vector<CandidateRunResult> *results) {
+    for (size_t j = from_idx; j < results->size(); ++j) {
+        if (!completed[j] && (*results)[j].error_message.empty()) {
+            (*results)[j].succeeded = false;
+            (*results)[j].timed_out = true;
+            (*results)[j].error_message = "Batch budget expired";
+        }
+    }
+}
 
 }  // namespace
 
@@ -1519,10 +2066,7 @@ CandidateRunResult CandidateRunResult::deserialize_text(const std::string &text)
         if (!line.empty() && line.back() == '\r') {
             line.pop_back();
         }
-        if (line.empty() || line[0] == '#') {
-            continue;
-        }
-        if (line == "pgas_candidate_result_v1") {
+        if (line.empty() || line[0] == '#' || line == "pgas_candidate_result_v1") {
             continue;
         }
         if (line == "func.end") {
@@ -1543,83 +2087,10 @@ CandidateRunResult CandidateRunResult::deserialize_text(const std::string &text)
             cur_key = unescape_line(val);
             cur_func = FuncProfileMetrics{};
             cur_func.func_name = cur_key;
-            continue;
-        }
-
-        if (in_func) {
-            if (key == "func.func_name") {
-                cur_func.func_name = unescape_line(val);
-            } else if (key == "func.time_ns") {
-                cur_func.time_ns = parse_double_val(val);
-            } else if (key == "func.memory_peak") {
-                cur_func.memory_peak = parse_u64_val(val);
-            } else if (key == "func.stack_peak") {
-                cur_func.stack_peak = parse_u64_val(val);
-            } else if (key == "func.memory_total") {
-                cur_func.memory_total = parse_u64_val(val);
-            } else if (key == "func.num_allocs") {
-                cur_func.num_allocs = parse_u64_val(val);
-            } else if (key == "func.avg_active_threads") {
-                cur_func.avg_active_threads = parse_double_val(val, 1.0);
-            } else if (key == "func.parallel_loops") {
-                cur_func.parallel_loops = parse_u64_val(val);
-            } else if (key == "func.parallel_tasks") {
-                cur_func.parallel_tasks = parse_u64_val(val);
-            } else if (key == "func.points_required_at_root") {
-                cur_func.points_required_at_root = parse_u64_val(val);
-            } else if (key == "func.points_computed") {
-                cur_func.points_computed = parse_u64_val(val);
-            } else if (key == "func.scalar_loads") {
-                cur_func.scalar_loads = parse_u64_val(val);
-            } else if (key == "func.vector_loads") {
-                cur_func.vector_loads = parse_u64_val(val);
-            } else if (key == "func.gathers") {
-                cur_func.gathers = parse_u64_val(val);
-            } else if (key == "func.bytes_loaded") {
-                cur_func.bytes_loaded = parse_u64_val(val);
-            } else if (key == "func.scalar_stores") {
-                cur_func.scalar_stores = parse_u64_val(val);
-            } else if (key == "func.vector_stores") {
-                cur_func.vector_stores = parse_u64_val(val);
-            } else if (key == "func.scatters") {
-                cur_func.scatters = parse_u64_val(val);
-            } else if (key == "func.bytes_stored") {
-                cur_func.bytes_stored = parse_u64_val(val);
-            } else if (key == "func.realizations") {
-                cur_func.realizations = parse_u64_val(val);
-            } else if (key == "func.productions") {
-                cur_func.productions = parse_u64_val(val);
-            } else if (key == "func.points_required_at_realization") {
-                cur_func.points_required_at_realization = parse_u64_val(val);
-            } else if (key == "func.points_required_at_production") {
-                cur_func.points_required_at_production = parse_u64_val(val);
-            } else if (key == "func.points_required_inwards") {
-                cur_func.points_required_inwards = parse_u64_val(val);
-            } else if (key == "func.productions_if_inwards") {
-                cur_func.productions_if_inwards = parse_u64_val(val);
-            } else if (key == "func.device_copy_time_ns") {
-                cur_func.device_copy_time_ns = parse_double_val(val);
-            } else if (key == "func.device_copy_bytes") {
-                cur_func.device_copy_bytes = parse_u64_val(val);
-            }
+        } else if (in_func) {
+            parse_func_metric_field(key, val, &cur_func);
         } else {
-            if (key == "succeeded") {
-                res.succeeded = parse_bool_val(val);
-            } else if (key == "timed_out") {
-                res.timed_out = parse_bool_val(val);
-            } else if (key == "out_of_memory") {
-                res.out_of_memory = parse_bool_val(val);
-            } else if (key == "error_message") {
-                res.error_message = unescape_line(val);
-            } else if (key == "wall_time_ns") {
-                res.wall_time_ns = parse_double_val(val);
-            } else if (key == "profiled_total_ns") {
-                res.profiled_total_ns = parse_double_val(val);
-            } else if (key == "total_samples") {
-                res.total_samples = parse_u64_val(val);
-            } else if (key == "memory_peak_bytes") {
-                res.memory_peak_bytes = parse_u64_val(val);
-            }
+            parse_top_level_result_field(key, val, &res);
         }
     }
 
@@ -1641,247 +2112,29 @@ CandidateRunResult evaluate_candidate_in_process(const Pipeline &pipeline,
                                                  int isolated_subgraph_id,
                                                  bool reuse_bound_inputs) {
     CandidateRunResult result;
-
     if (!pipeline.defined()) {
-        result.succeeded = false;
         result.error_message = "Pipeline is undefined";
         return result;
     }
 
     std::string jit_reason;
     if (!can_host_jit_execute(target, &jit_reason)) {
-        result.succeeded = false;
         result.error_message = std::move(jit_reason);
         return result;
     }
 
     try {
         ScopedHighResTimer timer_guard;
-        ScopedParameterBindings param_guard;
-        if (!reuse_bound_inputs) {
-            param_guard = ScopedParameterBindings(pipeline);
-        }
-
-        Target base_target = target.has_unknowns() ? get_host_target() : target;
-        base_target = base_target
-                          .without_feature(Target::NoRuntime)
-                          .without_feature(Target::NoBoundsQuery)
-                          .without_feature(Target::Profile)
-                          .without_feature(Target::ProfileByTimer)
-                          .without_feature(Target::TraceLoads)
-                          .without_feature(Target::TraceStores)
-                          .without_feature(Target::TraceRealizations)
-                          .without_feature(Target::TracePipeline)
-                          .without_feature(Target::TraceBoundsRequired);
-
-        Pipeline cloned = clone_unscheduled_pipeline(pipeline);
-
-        Pipeline isolated_pipe;
-        DAGInfo isolated_dag;
-        ScheduleTree isolated_tree;
-        const bool use_isolated = try_build_isolated_subpipeline(
-            cloned, dag, candidate, isolated_subgraph_id, base_target, hw, options.tuning,
-            &isolated_pipe, &isolated_dag, &isolated_tree);
-
-        Pipeline &active_pipe = use_isolated ? isolated_pipe : cloned;
-        const DAGInfo &active_dag = use_isolated ? isolated_dag : dag;
-        const ScheduleTree &active_tree = use_isolated ? isolated_tree : candidate;
-
-        ScopedParameterBindings sub_guard;
-        if (use_isolated) {
-            sub_guard = ScopedParameterBindings(active_pipe);
-        }
-
-        const Target run_target = collect_profile_counters ?
-                                      base_target.with_feature(Target::Profile) :
-                                      base_target;
-
-        active_tree.apply_to_pipeline(active_pipe, run_target);
-
-        RunnerJITUserContext ctx;
-        configure_runner_handlers(active_pipe, ctx, options.memory_limit_bytes);
-
-        PreparedPipelineIO io = prepare_pipeline_io(
-            active_pipe, active_dag, run_target, options, /*use_proxy_scale=*/false);
-
-        if (ctx.had_error.load(std::memory_order_acquire) ||
-            ctx.out_of_memory.load(std::memory_order_relaxed)) {
-            result.succeeded = false;
-            result.out_of_memory = ctx.out_of_memory.load(std::memory_order_relaxed);
-            result.error_message = ctx.get_error_string();
-            if (result.error_message.empty() && result.out_of_memory) {
-                result.error_message = "Candidate exceeded memory limit during input bounds inference";
-            }
+        PreparedCandidateExecution exec;
+        if (!prepare_candidate_execution_pipeline(
+                pipeline, candidate, dag, target, hw, options,
+                collect_profile_counters, isolated_subgraph_id, reuse_bound_inputs,
+                &exec, &result)) {
             return result;
         }
 
-        active_pipe.compile_jit(run_target);
-        Realization output_realization(io.output_buffers);
-        CacheScrubber scrubber(hw, options.tuning.search.llc_scrub_multiplier);
-
-        const int num_epochs = std::max(1, options.profile_runs);
-        const int num_warmups = std::max(0, options.warmup_runs);
-
-        auto finalize_failure = [&]() -> CandidateRunResult {
-            result.succeeded = false;
-            result.out_of_memory = ctx.out_of_memory.load(std::memory_order_relaxed);
-            result.memory_peak_bytes = std::max(
-                result.memory_peak_bytes, ctx.peak_bytes.load(std::memory_order_relaxed));
-            result.error_message = ctx.get_error_string();
-            if (result.error_message.empty()) {
-                result.error_message = result.out_of_memory ?
-                                           "Candidate exceeded memory_limit_bytes" :
-                                           "Candidate runtime error";
-            }
-            return result;
-        };
-
-        if (collect_profile_counters) {
-            using GetStateFn = halide_profiler_state *(*)();
-            using LockFn = void (*)(halide_profiler_state *);
-            using ResetFn = void (*)();
-
-            auto get_state = reinterpret_cast<GetStateFn>(
-                JITSharedRuntime::find_symbol(run_target, "halide_profiler_get_state"));
-            auto lock_state = reinterpret_cast<LockFn>(
-                JITSharedRuntime::find_symbol(run_target, "halide_profiler_lock"));
-            auto unlock_state = reinterpret_cast<LockFn>(
-                JITSharedRuntime::find_symbol(run_target, "halide_profiler_unlock"));
-            auto reset_profiler = reinterpret_cast<ResetFn>(
-                JITSharedRuntime::find_symbol(run_target, "halide_profiler_reset"));
-
-            const int sleep_us = std::max(10, options.tuning.search.profiler_sleep_us);
-            halide_profiler_state *prof_state = get_state ? get_state() : nullptr;
-            ScopedProfilerSleepTime sleep_guard(prof_state, lock_state, unlock_state, sleep_us);
-
-            // Warmup & single-call calibration outside ProfilerScope.
-            const int pre_calls = std::max(1, num_warmups);
-            double t1_sec = 0.0;
-            for (int w = 0; w < pre_calls; ++w) {
-                const auto w0 = std::chrono::steady_clock::now();
-                active_pipe.realize(&ctx, output_realization, run_target);
-                if (ctx.had_error.load(std::memory_order_acquire) ||
-                    ctx.out_of_memory.load(std::memory_order_relaxed) ||
-                    !sync_output_buffers(io.output_buffers, ctx)) {
-                    return finalize_failure();
-                }
-                const auto w1 = std::chrono::steady_clock::now();
-                t1_sec = std::chrono::duration<double>(w1 - w0).count();
-            }
-
-            // Size per-epoch iterations so total profiled execution across all epochs
-            // spans ~30 ms (~150 samples at 200 us) without burning excessive wall time.
-            const double per_epoch_prof_sec = std::max(0.006, 0.030 / static_cast<double>(num_epochs));
-            int inner_iters = 1;
-            if (t1_sec < per_epoch_prof_sec) {
-                const double raw = std::ceil(per_epoch_prof_sec / std::max(t1_sec, 1e-6));
-                inner_iters = static_cast<int>(std::clamp(raw, 1.0, 150.0));
-            }
-
-            if (reset_profiler) {
-                reset_profiler();
-            }
-            sleep_guard.enforce(sleep_us);
-            scrubber.scrub();
-
-            double min_wall_ns = std::numeric_limits<double>::infinity();
-            bool run_failed = false;
-
-            {
-                ProfilerScope scope(active_pipe);
-                for (int epoch = 0; epoch < num_epochs; ++epoch) {
-                    if (inner_iters == 1 && epoch > 0) {
-                        scrubber.scrub();
-                    }
-                    const auto t0 = std::chrono::steady_clock::now();
-                    for (int it = 0; it < inner_iters; ++it) {
-                        active_pipe.realize(&ctx, output_realization, run_target);
-                        if (ctx.had_error.load(std::memory_order_acquire) ||
-                            ctx.out_of_memory.load(std::memory_order_relaxed)) {
-                            run_failed = true;
-                            break;
-                        }
-                    }
-                    if (!run_failed && !sync_output_buffers(io.output_buffers, ctx)) {
-                        run_failed = true;
-                    }
-                    const auto t1 = std::chrono::steady_clock::now();
-                    if (run_failed) {
-                        break;
-                    }
-                    const double epoch_ns =
-                        std::chrono::duration<double, std::nano>(t1 - t0).count() /
-                        static_cast<double>(inner_iters);
-                    min_wall_ns = std::min(min_wall_ns, epoch_ns);
-                }
-
-                if (!run_failed) {
-                    const halide_profiler_pipeline_stats *pstats = scope.pipeline_stats();
-                    extract_profiler_stats(pstats, &result);
-                }
-            }
-
-            if (run_failed) {
-                return finalize_failure();
-            }
-
-            result.memory_peak_bytes = std::max(
-                result.memory_peak_bytes, ctx.peak_bytes.load(std::memory_order_relaxed));
-            result.wall_time_ns = std::isfinite(min_wall_ns) ? min_wall_ns : result.profiled_total_ns;
-            if (result.profiled_total_ns <= 0.0) {
-                result.profiled_total_ns = result.wall_time_ns;
-            }
-            result.succeeded = true;
-            return result;
-        } else {
-            // Mode 2: Pure un-profiled wall-clock timing (preserving GPU async kernel overlap).
-            const int pre_calls = std::max(1, num_warmups);
-            double t1_sec = 0.0;
-            for (int w = 0; w < pre_calls; ++w) {
-                const auto w0 = std::chrono::steady_clock::now();
-                active_pipe.realize(&ctx, output_realization, run_target);
-                if (ctx.had_error.load(std::memory_order_acquire) ||
-                    ctx.out_of_memory.load(std::memory_order_relaxed) ||
-                    !sync_output_buffers(io.output_buffers, ctx)) {
-                    return finalize_failure();
-                }
-                const auto w1 = std::chrono::steady_clock::now();
-                t1_sec = std::chrono::duration<double>(w1 - w0).count();
-            }
-
-            const double per_epoch_wall_sec = std::max(0.004, 0.015 / static_cast<double>(num_epochs));
-            int inner_iters = 1;
-            if (t1_sec < per_epoch_wall_sec) {
-                const double raw = std::ceil(per_epoch_wall_sec / std::max(t1_sec, 1e-6));
-                inner_iters = static_cast<int>(std::clamp(raw, 1.0, 100.0));
-            }
-
-            double min_wall_ns = std::numeric_limits<double>::infinity();
-            for (int epoch = 0; epoch < num_epochs; ++epoch) {
-                scrubber.scrub();
-                const auto t0 = std::chrono::steady_clock::now();
-                for (int it = 0; it < inner_iters; ++it) {
-                    active_pipe.realize(&ctx, output_realization, run_target);
-                    if (ctx.had_error.load(std::memory_order_acquire) ||
-                        ctx.out_of_memory.load(std::memory_order_relaxed)) {
-                        return finalize_failure();
-                    }
-                }
-                if (!sync_output_buffers(io.output_buffers, ctx)) {
-                    return finalize_failure();
-                }
-                const auto t1 = std::chrono::steady_clock::now();
-                const double epoch_ns =
-                    std::chrono::duration<double, std::nano>(t1 - t0).count() /
-                    static_cast<double>(inner_iters);
-                min_wall_ns = std::min(min_wall_ns, epoch_ns);
-            }
-
-            result.wall_time_ns = std::isfinite(min_wall_ns) ? min_wall_ns : 0.0;
-            result.memory_peak_bytes = ctx.peak_bytes.load(std::memory_order_relaxed);
-            result.succeeded = true;
-            return result;
-        }
+        execute_calibrated_timing_epochs(exec, hw, options, collect_profile_counters, &result);
+        return result;
     } catch (const Halide::Error &e) {
         result.succeeded = false;
         result.error_message = e.what();
@@ -1901,7 +2154,7 @@ CandidateRunResult evaluate_candidate_in_process(const Pipeline &pipeline,
 }
 
 // -----------------------------------------------------------------------------
-// Top-level candidate evaluation dispatcher (RemoteHook / Worker / InProcess)
+// Top-level candidate evaluation dispatchers (RemoteHook / Worker / InProcess)
 // -----------------------------------------------------------------------------
 
 CandidateRunResult evaluate_candidate(const Pipeline &pipeline,
@@ -1926,7 +2179,6 @@ CandidateRunResult evaluate_candidate(const Pipeline &pipeline,
     std::string jit_reason;
     if (!can_host_jit_execute(target, &jit_reason)) {
         CandidateRunResult unsupported;
-        unsupported.succeeded = false;
         unsupported.error_message = std::move(jit_reason);
         return unsupported;
     }
@@ -1934,137 +2186,61 @@ CandidateRunResult evaluate_candidate(const Pipeline &pipeline,
     static std::atomic<bool> serialization_supported{true};
     static std::once_flag fallback_log_once;
 
-    if (serialization_supported.load(std::memory_order_relaxed)) {
-        const std::string worker_bin = locate_worker_executable(options);
-        if (worker_bin.empty()) {
-            std::call_once(fallback_log_once, []() {
-                aslog(1) << "ProfileGuided: halide_pgas_worker binary not found; "
-                         << "falling back to in-process ProfilerScope runner.\n";
-            });
-            return evaluate_candidate_in_process(
-                pipeline, candidate, dag, target, hw, options, collect_profile_counters, isolated_subgraph_id);
+    if (!serialization_supported.load(std::memory_order_relaxed)) {
+        return evaluate_candidate_in_process(
+            pipeline, candidate, dag, target, hw, options, collect_profile_counters, isolated_subgraph_id);
+    }
+
+    const std::string worker_bin = locate_worker_executable(options);
+    if (worker_bin.empty()) {
+        std::call_once(fallback_log_once, []() {
+            aslog(1) << "ProfileGuided: halide_pgas_worker binary not found; "
+                     << "falling back to in-process ProfilerScope runner.\n";
+        });
+        return evaluate_candidate_in_process(
+            pipeline, candidate, dag, target, hw, options, collect_profile_counters, isolated_subgraph_id);
+    }
+
+    try {
+        ScopedTempFile hlpipe_file("pgas_pipe_", ".hlpipe");
+        ScopedTempFile req_file("pgas_req_", ".txt");
+        ScopedTempFile res_file("pgas_res_", ".txt");
+
+        std::map<std::string, Parameter> ext_params;
+        Halide::serialize_pipeline(pipeline, hlpipe_file.path, ext_params);
+
+        const std::string req_text = serialize_worker_request(
+            target, hw, options, collect_profile_counters,
+            isolated_subgraph_id, candidate, ext_params);
+        if (!try_write_text_file(req_file.path, req_text)) {
+            CandidateRunResult io_err;
+            io_err.error_message = "Failed to write worker request file: " + req_file.path;
+            return io_err;
         }
 
-        try {
-            ScopedTempFile hlpipe_file("pgas_pipe_", ".hlpipe");
-            ScopedTempFile req_file("pgas_req_", ".txt");
-            ScopedTempFile res_file("pgas_res_", ".txt");
-
-            std::map<std::string, Parameter> ext_params;
-            Halide::serialize_pipeline(pipeline, hlpipe_file.path, ext_params);
-
-            const std::string req_text = serialize_worker_request(
-                target, hw, options, collect_profile_counters,
-                isolated_subgraph_id, candidate, ext_params);
-
-            if (!try_write_text_file(req_file.path, req_text)) {
-                CandidateRunResult io_err;
-                io_err.succeeded = false;
-                io_err.error_message = "Failed to write worker request file: " + req_file.path;
-                return io_err;
-            }
-
-            return spawn_worker_process(
-                worker_bin, hlpipe_file.path, req_file.path, res_file.path,
-                options.memory_limit_bytes, timeout_sec);
-        } catch (const Halide::Error &e) {
-            const std::string msg(e.what());
-            if (contains_case_insensitive(msg, "Serialization is not supported")) {
-                serialization_supported.store(false, std::memory_order_relaxed);
-            }
-            std::call_once(fallback_log_once, [&msg]() {
-                aslog(1) << "ProfileGuided: pipeline serialization unavailable (" << msg
-                         << "); falling back to in-process ProfilerScope runner.\n";
-            });
-        } catch (const std::exception &e) {
-            const std::string msg(e.what());
-            std::call_once(fallback_log_once, [&msg]() {
-                aslog(1) << "ProfileGuided: worker setup failed (" << msg
-                         << "); falling back to in-process ProfilerScope runner.\n";
-            });
+        return spawn_worker_process(
+            worker_bin, hlpipe_file.path, req_file.path, res_file.path,
+            options.memory_limit_bytes, timeout_sec);
+    } catch (const Halide::Error &e) {
+        const std::string msg(e.what());
+        if (contains_case_insensitive(msg, "Serialization is not supported")) {
+            serialization_supported.store(false, std::memory_order_relaxed);
         }
+        std::call_once(fallback_log_once, [&msg]() {
+            aslog(1) << "ProfileGuided: pipeline serialization unavailable (" << msg
+                     << "); falling back to in-process ProfilerScope runner.\n";
+        });
+    } catch (const std::exception &e) {
+        const std::string msg(e.what());
+        std::call_once(fallback_log_once, [&msg]() {
+            aslog(1) << "ProfileGuided: worker setup failed (" << msg
+                     << "); falling back to in-process ProfilerScope runner.\n";
+        });
     }
 
     return evaluate_candidate_in_process(
         pipeline, candidate, dag, target, hw, options, collect_profile_counters, isolated_subgraph_id);
 }
-
-namespace {
-
-std::string serialize_worker_batch_request(
-    const Target &target,
-    const HardwareProfile &hw,
-    const PGASOptions &options,
-    bool collect_profile_counters,
-    int isolated_subgraph_id,
-    double worker_deadline_sec,
-    const std::vector<ScheduleTree> &candidates,
-    size_t start_idx,
-    const std::map<std::string, Parameter> &ext_params) {
-    std::string base = serialize_worker_request(
-        target, hw, options, collect_profile_counters, isolated_subgraph_id,
-        candidates[start_idx], ext_params);
-    std::ostringstream oss;
-    oss.imbue(std::locale::classic());
-    oss << std::setprecision(17);
-    oss << base;
-    oss << "batch_mode=1\n";
-    oss << "worker_deadline_sec=" << worker_deadline_sec << "\n";
-    for (size_t i = start_idx + 1; i < candidates.size(); ++i) {
-        oss << "candidate_tree=" << escape_line(candidates[i].serialize_text()) << "\n";
-    }
-    return oss.str();
-}
-
-void parse_batch_results_file(const std::string &res_path,
-                              size_t start_idx,
-                              size_t total_count,
-                              std::vector<CandidateRunResult> &out_results,
-                              std::vector<bool> &completed_mask) {
-    std::string text;
-    if (!try_read_text_file(res_path, &text) || text.empty()) {
-        return;
-    }
-    constexpr const char *kBeginPrefix = "===PGAS_BATCH_ITEM ";
-    constexpr const char *kEndMarker = "===PGAS_BATCH_END===";
-    size_t pos = 0;
-    while (pos < text.size()) {
-        size_t b = text.find(kBeginPrefix, pos);
-        if (b == std::string::npos) {
-            break;
-        }
-        size_t line_end = text.find('\n', b);
-        if (line_end == std::string::npos) {
-            break;
-        }
-        std::string header = text.substr(b + std::strlen(kBeginPrefix),
-                                         line_end - (b + std::strlen(kBeginPrefix)));
-        size_t eq_end = header.find("===");
-        if (eq_end != std::string::npos) {
-            header = header.substr(0, eq_end);
-        }
-        int rel_idx = -1;
-        {
-            std::istringstream hss(header);
-            if (!(hss >> rel_idx)) {
-                rel_idx = -1;
-            }
-        }
-        size_t e = text.find(kEndMarker, line_end + 1);
-        if (e == std::string::npos) {
-            break;
-        }
-        std::string block = text.substr(line_end + 1, e - (line_end + 1));
-        if (rel_idx >= 0 && (start_idx + static_cast<size_t>(rel_idx)) < total_count) {
-            const size_t global_idx = start_idx + static_cast<size_t>(rel_idx);
-            out_results[global_idx] = CandidateRunResult::deserialize_text(block);
-            completed_mask[global_idx] = true;
-        }
-        pos = e + std::strlen(kEndMarker);
-    }
-}
-
-}  // namespace
 
 std::vector<CandidateRunResult> evaluate_candidates_batch(
     const Pipeline &pipeline,
@@ -2081,59 +2257,25 @@ std::vector<CandidateRunResult> evaluate_candidates_batch(
         return results;
     }
 
-    BudgetTimer batch_timer(std::max(0.5, total_timeout_sec));
-
-    auto run_inproc_fallback = [&](size_t from_idx) {
-        ScopedParameterBindings shared_guard(pipeline);
-        for (size_t i = from_idx; i < candidates.size(); ++i) {
-            if (batch_timer.expired(0.15)) {
-                results[i].succeeded = false;
-                results[i].timed_out = true;
-                results[i].error_message = "Batch budget expired";
-                continue;
-            }
-            results[i] = evaluate_candidate_in_process(
-                pipeline, candidates[i], dag, target, hw, options,
-                collect_profile_counters, isolated_subgraph_id,
-                /*reuse_bound_inputs=*/(isolated_subgraph_id < 0));
-            if (!results[i].succeeded &&
-                (contains_case_insensitive(results[i].error_message, "beyond the min") ||
-                 contains_case_insensitive(results[i].error_message, "beyond the max")) &&
-                isolated_subgraph_id < 0) {
-                // Candidate ShiftInwards/halo needed wider input bounds; re-infer cleanly.
-                shared_guard.restore();
-                shared_guard = ScopedParameterBindings(pipeline);
-                results[i] = evaluate_candidate_in_process(
-                    pipeline, candidates[i], dag, target, hw, options,
-                    collect_profile_counters, isolated_subgraph_id,
-                    /*reuse_bound_inputs=*/true);
-            }
-        }
-    };
+    BudgetTimer batch_timer((std::max)(0.5, total_timeout_sec));
 
     if (!options.exec_hook.empty()) {
-        for (size_t i = 0; i < candidates.size(); ++i) {
-            if (batch_timer.expired(0.2)) {
-                results[i].timed_out = true;
-                results[i].error_message = "Batch budget expired";
-                continue;
-            }
-            results[i] = evaluate_candidate_via_remote_hook(
-                pipeline, candidates[i], dag, target, hw, options,
-                collect_profile_counters, batch_timer.remaining_sec());
-        }
+        evaluate_batch_via_remote_hook(
+            pipeline, candidates, dag, target, hw, options,
+            collect_profile_counters, batch_timer, &results);
         return results;
     }
 
     if (options.sandbox_mode == SandboxMode::InProcess) {
-        run_inproc_fallback(0);
+        evaluate_batch_in_process(
+            pipeline, candidates, 0, dag, target, hw, options,
+            collect_profile_counters, isolated_subgraph_id, batch_timer, &results);
         return results;
     }
 
     std::string jit_reason;
     if (!can_host_jit_execute(target, &jit_reason)) {
         for (auto &r : results) {
-            r.succeeded = false;
             r.error_message = jit_reason;
         }
         return results;
@@ -2141,7 +2283,9 @@ std::vector<CandidateRunResult> evaluate_candidates_batch(
 
     const std::string worker_bin = locate_worker_executable(options);
     if (worker_bin.empty()) {
-        run_inproc_fallback(0);
+        evaluate_batch_in_process(
+            pipeline, candidates, 0, dag, target, hw, options,
+            collect_profile_counters, isolated_subgraph_id, batch_timer, &results);
         return results;
     }
 
@@ -2158,20 +2302,20 @@ std::vector<CandidateRunResult> evaluate_candidates_batch(
             ScopedTempFile res_file("pgas_bres_", ".txt");
 
             const double rem_sec = batch_timer.remaining_sec();
-            const double soft_deadline = std::max(0.5, rem_sec - 0.4);
+            const double soft_deadline = (std::max)(0.5, rem_sec - 0.4);
             const std::string req_text = serialize_worker_batch_request(
                 target, hw, options, collect_profile_counters, isolated_subgraph_id,
                 soft_deadline, candidates, start_idx, ext_params);
-
             if (!try_write_text_file(req_file.path, req_text)) {
-                run_inproc_fallback(start_idx);
+                evaluate_batch_in_process(
+                    pipeline, candidates, start_idx, dag, target, hw, options,
+                    collect_profile_counters, isolated_subgraph_id, batch_timer, &results);
                 return results;
             }
 
-            CandidateRunResult proc_status = spawn_worker_process(
+            const CandidateRunResult proc_status = spawn_worker_process(
                 worker_bin, hlpipe_file.path, req_file.path, res_file.path,
                 options.memory_limit_bytes, rem_sec + 1.5);
-
             parse_batch_results_file(res_file.path, start_idx, candidates.size(), results, completed);
 
             size_t next_uncompleted = start_idx;
@@ -2182,7 +2326,7 @@ std::vector<CandidateRunResult> evaluate_candidates_batch(
                 break;
             }
 
-            // Mark the candidate that was in flight when the worker exited/timed out.
+            // Attribute the crash/OOM/watchdog exit to the single candidate that was in flight.
             results[next_uncompleted].succeeded = false;
             results[next_uncompleted].timed_out = proc_status.timed_out;
             results[next_uncompleted].out_of_memory = proc_status.out_of_memory;
@@ -2193,26 +2337,18 @@ std::vector<CandidateRunResult> evaluate_candidates_batch(
             completed[next_uncompleted] = true;
 
             if (proc_status.timed_out) {
-                for (size_t j = next_uncompleted + 1; j < candidates.size(); ++j) {
-                    results[j].succeeded = false;
-                    results[j].timed_out = true;
-                    results[j].error_message = "Batch budget expired";
-                }
+                mark_remaining_batch_timed_out(next_uncompleted + 1, completed, &results);
                 break;
             }
             start_idx = next_uncompleted + 1;
         }
 
-        for (size_t j = 0; j < candidates.size(); ++j) {
-            if (!completed[j] && results[j].error_message.empty()) {
-                results[j].succeeded = false;
-                results[j].timed_out = true;
-                results[j].error_message = "Batch budget expired";
-            }
-        }
+        mark_remaining_batch_timed_out(0, completed, &results);
         return results;
     } catch (...) {
-        run_inproc_fallback(0);
+        evaluate_batch_in_process(
+            pipeline, candidates, 0, dag, target, hw, options,
+            collect_profile_counters, isolated_subgraph_id, batch_timer, &results);
         return results;
     }
 }

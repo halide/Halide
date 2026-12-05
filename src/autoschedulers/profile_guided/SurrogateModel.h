@@ -18,7 +18,7 @@ namespace PGAS {
 
 // Online Ephemeral Surrogate Model Suite (`SurrogateMode`):
 //   - LinearNNLS:   Relative-error weighted (w_i = 1/y_i^2), scale-invariant (D = diag(beta_0^{-1})),
-//                   sample-adaptive (lambda(N) = lambda_0 / N) Lawson-Hanson NNLS.
+//                   sample-adaptive (lambda(N) = lambda_0 / max(1, N / 8)) Lawson-Hanson NNLS.
 //   - RooflineMax:  Piecewise-linear bottleneck max(ALU, L1, L2, DRAM) + sync + gather.
 //   - PairwiseRank: Within-Func pairwise squared-hinge ranking refinement.
 //   - Hybrid:       RooflineMax + PairwiseRank + per-stage 4D Matern-5/2 GP (Expected Improvement).

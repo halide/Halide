@@ -4,12 +4,9 @@
 
 #include <algorithm>
 #include <cctype>
-#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <fstream>
-#include <iomanip>
-#include <limits>
 #include <locale>
 #include <map>
 #include <sstream>
@@ -255,6 +252,215 @@ struct HostCPUProbeData {
     CacheHierarchy cache_hierarchy;
 };
 
+// Queries Win32 `GetLogicalProcessorInformationEx` for `relationship`, returning an 8-byte aligned buffer and its byte length in `*bytes_out`.
+std::vector<uint64_t> query_logical_processor_buffer(LOGICAL_PROCESSOR_RELATIONSHIP relationship,
+                                                     DWORD *bytes_out) {
+    *bytes_out = 0;
+    GetLogicalProcessorInformationEx(relationship, nullptr, bytes_out);
+    if (*bytes_out == 0) {
+        return {};
+    }
+
+    std::vector<uint64_t> aligned_buf((*bytes_out + sizeof(uint64_t) - 1) / sizeof(uint64_t), 0);
+    auto *raw_ptr = reinterpret_cast<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *>(aligned_buf.data());
+    if (!GetLogicalProcessorInformationEx(relationship, raw_ptr, bytes_out)) {
+        *bytes_out = 0;
+        return {};
+    }
+    return aligned_buf;
+}
+
+// Enumerates physical processor cores and their Win32 `EfficiencyClass` range into `*cores_out`, `*min_eff_out`, and `*max_eff_out`.
+void enumerate_windows_physical_cores(std::vector<WinCoreEntry> *cores_out,
+                                      BYTE *min_eff_out,
+                                      BYTE *max_eff_out) {
+    *min_eff_out = 255;
+    *max_eff_out = 0;
+
+    DWORD buf_bytes = 0;
+    const std::vector<uint64_t> aligned_buf =
+        query_logical_processor_buffer(RelationProcessorCore, &buf_bytes);
+    if (aligned_buf.empty()) {
+        return;
+    }
+
+    const auto *bytes = reinterpret_cast<const uint8_t *>(aligned_buf.data());
+    constexpr DWORD kHeaderBytes = sizeof(LOGICAL_PROCESSOR_RELATIONSHIP) + sizeof(DWORD);
+    for (DWORD offset = 0; offset + kHeaderBytes <= buf_bytes;) {
+        const auto *info =
+            reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *>(bytes + offset);
+        if (info->Size == 0 || offset + info->Size > buf_bytes) {
+            break;
+        }
+        offset += info->Size;
+        if (info->Relationship != RelationProcessorCore) {
+            continue;
+        }
+
+        const PROCESSOR_RELATIONSHIP &pr = info->Processor;
+        int threads = 0;
+        WORD primary_group = 0;
+        uint64_t primary_mask = 0;
+        for (WORD g = 0; g < pr.GroupCount; ++g) {
+            const uint64_t m = static_cast<uint64_t>(pr.GroupMask[g].Mask);
+            threads += popcount_u64(m);
+            if (g == 0) {
+                primary_group = pr.GroupMask[g].Group;
+                primary_mask = m;
+            }
+        }
+        *max_eff_out = (std::max)(*max_eff_out, pr.EfficiencyClass);
+        *min_eff_out = (std::min)(*min_eff_out, pr.EfficiencyClass);
+        cores_out->push_back({primary_group, primary_mask, pr.EfficiencyClass, (std::max)(1, threads)});
+    }
+}
+
+// Summarizes P-core / E-core counts and SMT width into `*topo_out`; returns true if host core counts were resolved.
+bool summarize_windows_core_topology(const std::vector<WinCoreEntry> &cores,
+                                     BYTE min_eff_class,
+                                     BYTE max_eff_class,
+                                     const SYSTEM_INFO &sys_info,
+                                     CoreTopology *topo_out) {
+    if (!cores.empty()) {
+        int p_cores = 0;
+        int e_cores = 0;
+        int max_p_smt = 1;
+        for (const auto &c : cores) {
+            if (max_eff_class == min_eff_class || c.efficiency_class == max_eff_class) {
+                ++p_cores;
+                max_p_smt = (std::max)(max_p_smt, c.logical_threads);
+            } else {
+                ++e_cores;
+            }
+        }
+        topo_out->performance_cores = (std::max)(1, p_cores);
+        topo_out->efficiency_cores = (std::max)(0, e_cores);
+        topo_out->smt_threads_per_core = max_p_smt;
+        return true;
+    }
+
+    if (sys_info.dwNumberOfProcessors > 0) {
+        topo_out->performance_cores = static_cast<int>(sys_info.dwNumberOfProcessors);
+        topo_out->efficiency_cores = 0;
+        topo_out->smt_threads_per_core = 1;
+        return true;
+    }
+    return false;
+}
+
+// Counts physical cores overlapping `cr.GroupMask` and sets `*overlaps_p_core_out` when any P-core shares the cache.
+int count_sharing_cores_for_cache(const CACHE_RELATIONSHIP &cr,
+                                  const std::vector<WinCoreEntry> &cores,
+                                  BYTE min_eff_class,
+                                  BYTE max_eff_class,
+                                  int smt_threads_per_core,
+                                  bool *overlaps_p_core_out) {
+    const WORD cg = cr.GroupMask.Group;
+    const uint64_t cm = static_cast<uint64_t>(cr.GroupMask.Mask);
+    int sharing_cores = 0;
+    bool overlaps_p_core = cores.empty();
+
+    for (const auto &core : cores) {
+        if (core.group == cg && (core.mask & cm) != 0) {
+            ++sharing_cores;
+            if (max_eff_class == min_eff_class || core.efficiency_class == max_eff_class) {
+                overlaps_p_core = true;
+            }
+        }
+    }
+    if (sharing_cores <= 0) {
+        const int logical_in_mask = popcount_u64(cm);
+        const int smt = (std::max)(1, smt_threads_per_core);
+        sharing_cores = (std::max)(1, logical_in_mask / smt);
+    }
+
+    *overlaps_p_core_out = overlaps_p_core;
+    return sharing_cores;
+}
+
+// Probes Win32 L1d, L2 (including cluster sharing), L3, and cache-line sizes, preferring P-core descriptors on hybrid CPUs.
+void probe_windows_cache_hierarchy(const std::vector<WinCoreEntry> &cores,
+                                   BYTE min_eff_class,
+                                   BYTE max_eff_class,
+                                   int smt_threads_per_core,
+                                   CacheHierarchy *cache_out) {
+    DWORD buf_bytes = 0;
+    const std::vector<uint64_t> aligned_buf =
+        query_logical_processor_buffer(RelationCache, &buf_bytes);
+    if (aligned_buf.empty()) {
+        return;
+    }
+
+    const auto *bytes = reinterpret_cast<const uint8_t *>(aligned_buf.data());
+    constexpr DWORD kHeaderBytes = sizeof(LOGICAL_PROCESSOR_RELATIONSHIP) + sizeof(DWORD);
+    uint64_t best_l1d = 0;
+    bool best_l1d_is_p = false;
+    uint64_t best_l2 = 0;
+    int best_l2_cluster_cores = 1;
+    bool best_l2_is_p = false;
+    uint64_t total_l3 = 0;
+
+    for (DWORD offset = 0; offset + kHeaderBytes <= buf_bytes;) {
+        const auto *info =
+            reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *>(bytes + offset);
+        if (info->Size == 0 || offset + info->Size > buf_bytes) {
+            break;
+        }
+        offset += info->Size;
+        if (info->Relationship != RelationCache) {
+            continue;
+        }
+
+        const CACHE_RELATIONSHIP &cr = info->Cache;
+        if (cr.Type != CacheData && cr.Type != CacheUnified) {
+            continue;
+        }
+
+        bool overlaps_p_core = false;
+        const int sharing_cores = count_sharing_cores_for_cache(
+            cr, cores, min_eff_class, max_eff_class, smt_threads_per_core, &overlaps_p_core);
+
+        if (cr.LineSize > 0 && (cr.Level == 1 || cr.Level == 2) &&
+            (overlaps_p_core || cache_out->cache_line_bytes <= 0)) {
+            cache_out->cache_line_bytes = static_cast<int>(cr.LineSize);
+        }
+
+        const uint64_t sz = static_cast<uint64_t>(cr.CacheSize);
+        if (sz == 0) {
+            continue;
+        }
+        if (cr.Level == 1) {
+            if ((overlaps_p_core && !best_l1d_is_p) ||
+                (overlaps_p_core == best_l1d_is_p && sz > best_l1d)) {
+                best_l1d = sz;
+                best_l1d_is_p = overlaps_p_core;
+            }
+        } else if (cr.Level == 2) {
+            if ((overlaps_p_core && !best_l2_is_p) ||
+                (overlaps_p_core == best_l2_is_p && sz > best_l2)) {
+                best_l2 = sz;
+                best_l2_cluster_cores = sharing_cores;
+                best_l2_is_p = overlaps_p_core;
+            }
+        } else if (cr.Level == 3) {
+            total_l3 += sz;
+        }
+    }
+
+    if (best_l1d > 0) {
+        cache_out->l1d_bytes_per_core = best_l1d;
+    }
+    if (best_l2 > 0) {
+        cache_out->l2_bytes_per_core = best_l2;
+        cache_out->l2_shared_across_cluster = (best_l2_cluster_cores > 1);
+        cache_out->cores_per_l2_cluster = (std::max)(1, best_l2_cluster_cores);
+    }
+    if (total_l3 > 0) {
+        cache_out->slc_or_l3_bytes = total_l3;
+    }
+}
+
+// Queries Windows host CPU core topology, page size, and cache hierarchy starting from `seed` defaults.
 HostCPUProbeData query_windows_host_cpu(const HardwareProfile &seed) {
     HostCPUProbeData out;
     out.core_topology = seed.core_topology;
@@ -267,153 +473,13 @@ HostCPUProbeData query_windows_host_cpu(const HardwareProfile &seed) {
     }
 
     std::vector<WinCoreEntry> cores;
-    BYTE max_eff_class = 0;
     BYTE min_eff_class = 255;
-
-    DWORD core_buf_bytes = 0;
-    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &core_buf_bytes);
-    if (core_buf_bytes > 0) {
-        std::vector<uint64_t> aligned_buf((core_buf_bytes + sizeof(uint64_t) - 1) / sizeof(uint64_t), 0);
-        auto *raw_ptr = reinterpret_cast<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *>(aligned_buf.data());
-        if (GetLogicalProcessorInformationEx(RelationProcessorCore, raw_ptr, &core_buf_bytes)) {
-            const auto *bytes = reinterpret_cast<const uint8_t *>(aligned_buf.data());
-            DWORD offset = 0;
-            while (offset + sizeof(LOGICAL_PROCESSOR_RELATIONSHIP) + sizeof(DWORD) <= core_buf_bytes) {
-                const auto *info = reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *>(bytes + offset);
-                if (info->Size == 0 || offset + info->Size > core_buf_bytes) {
-                    break;
-                }
-                if (info->Relationship == RelationProcessorCore) {
-                    const PROCESSOR_RELATIONSHIP &pr = info->Processor;
-                    int threads = 0;
-                    WORD primary_group = 0;
-                    uint64_t primary_mask = 0;
-                    for (WORD g = 0; g < pr.GroupCount; ++g) {
-                        uint64_t m = static_cast<uint64_t>(pr.GroupMask[g].Mask);
-                        threads += popcount_u64(m);
-                        if (g == 0) {
-                            primary_group = pr.GroupMask[g].Group;
-                            primary_mask = m;
-                        }
-                    }
-                    if (threads <= 0) {
-                        threads = 1;
-                    }
-                    max_eff_class = std::max(max_eff_class, pr.EfficiencyClass);
-                    min_eff_class = std::min(min_eff_class, pr.EfficiencyClass);
-                    cores.push_back({primary_group, primary_mask, pr.EfficiencyClass, threads});
-                }
-                offset += info->Size;
-            }
-        }
-    }
-
-    if (!cores.empty()) {
-        int p_cores = 0;
-        int e_cores = 0;
-        int max_p_smt = 1;
-        for (const auto &c : cores) {
-            if (max_eff_class == min_eff_class || c.efficiency_class == max_eff_class) {
-                ++p_cores;
-                max_p_smt = std::max(max_p_smt, c.logical_threads);
-            } else {
-                ++e_cores;
-            }
-        }
-        out.core_topology.performance_cores = std::max(1, p_cores);
-        out.core_topology.efficiency_cores = std::max(0, e_cores);
-        out.core_topology.smt_threads_per_core = max_p_smt;
-        out.valid = true;
-    } else if (sys_info.dwNumberOfProcessors > 0) {
-        out.core_topology.performance_cores = static_cast<int>(sys_info.dwNumberOfProcessors);
-        out.core_topology.efficiency_cores = 0;
-        out.core_topology.smt_threads_per_core = 1;
-        out.valid = true;
-    }
-
-    DWORD cache_buf_bytes = 0;
-    GetLogicalProcessorInformationEx(RelationCache, nullptr, &cache_buf_bytes);
-    if (cache_buf_bytes > 0) {
-        std::vector<uint64_t> aligned_buf((cache_buf_bytes + sizeof(uint64_t) - 1) / sizeof(uint64_t), 0);
-        auto *raw_ptr = reinterpret_cast<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *>(aligned_buf.data());
-        if (GetLogicalProcessorInformationEx(RelationCache, raw_ptr, &cache_buf_bytes)) {
-            const auto *bytes = reinterpret_cast<const uint8_t *>(aligned_buf.data());
-            DWORD offset = 0;
-            uint64_t best_l1d = 0;
-            bool best_l1d_is_p = false;
-            uint64_t best_l2 = 0;
-            int best_l2_cluster_cores = 1;
-            bool best_l2_is_p = false;
-            uint64_t total_l3 = 0;
-
-            while (offset + sizeof(LOGICAL_PROCESSOR_RELATIONSHIP) + sizeof(DWORD) <= cache_buf_bytes) {
-                const auto *info = reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *>(bytes + offset);
-                if (info->Size == 0 || offset + info->Size > cache_buf_bytes) {
-                    break;
-                }
-                if (info->Relationship == RelationCache) {
-                    const CACHE_RELATIONSHIP &cr = info->Cache;
-                    if (cr.Type == CacheData || cr.Type == CacheUnified) {
-                        WORD cg = cr.GroupMask.Group;
-                        uint64_t cm = static_cast<uint64_t>(cr.GroupMask.Mask);
-                        int sharing_cores = 0;
-                        bool overlaps_p_core = cores.empty();
-                        for (const auto &core : cores) {
-                            if (core.group == cg && (core.mask & cm) != 0) {
-                                ++sharing_cores;
-                                if (max_eff_class == min_eff_class || core.efficiency_class == max_eff_class) {
-                                    overlaps_p_core = true;
-                                }
-                            }
-                        }
-                        if (sharing_cores <= 0) {
-                            int logical_in_mask = popcount_u64(cm);
-                            int smt = std::max(1, out.core_topology.smt_threads_per_core);
-                            sharing_cores = std::max(1, logical_in_mask / smt);
-                        }
-
-                        if (cr.LineSize > 0 && (cr.Level == 1 || cr.Level == 2)) {
-                            if (overlaps_p_core || out.cache_hierarchy.cache_line_bytes <= 0) {
-                                out.cache_hierarchy.cache_line_bytes = static_cast<int>(cr.LineSize);
-                            }
-                        }
-
-                        const uint64_t sz = static_cast<uint64_t>(cr.CacheSize);
-                        if (cr.Level == 1 && sz > 0) {
-                            if ((overlaps_p_core && !best_l1d_is_p) ||
-                                (overlaps_p_core == best_l1d_is_p && sz > best_l1d)) {
-                                best_l1d = sz;
-                                best_l1d_is_p = overlaps_p_core;
-                            }
-                        } else if (cr.Level == 2 && sz > 0) {
-                            if ((overlaps_p_core && !best_l2_is_p) ||
-                                (overlaps_p_core == best_l2_is_p && sz > best_l2)) {
-                                best_l2 = sz;
-                                best_l2_cluster_cores = sharing_cores;
-                                best_l2_is_p = overlaps_p_core;
-                            }
-                        } else if (cr.Level == 3 && sz > 0) {
-                            total_l3 += sz;
-                        }
-                    }
-                }
-                offset += info->Size;
-            }
-
-            if (best_l1d > 0) {
-                out.cache_hierarchy.l1d_bytes_per_core = best_l1d;
-            }
-            if (best_l2 > 0) {
-                out.cache_hierarchy.l2_bytes_per_core = best_l2;
-                out.cache_hierarchy.l2_shared_across_cluster = (best_l2_cluster_cores > 1);
-                out.cache_hierarchy.cores_per_l2_cluster = std::max(1, best_l2_cluster_cores);
-            }
-            if (total_l3 > 0) {
-                out.cache_hierarchy.slc_or_l3_bytes = total_l3;
-            }
-        }
-    }
-
+    BYTE max_eff_class = 0;
+    enumerate_windows_physical_cores(&cores, &min_eff_class, &max_eff_class);
+    out.valid = summarize_windows_core_topology(
+        cores, min_eff_class, max_eff_class, sys_info, &out.core_topology);
+    probe_windows_cache_hierarchy(
+        cores, min_eff_class, max_eff_class, out.core_topology.smt_threads_per_core, &out.cache_hierarchy);
     return out;
 }
 
@@ -470,7 +536,7 @@ void probe_host_cpu_into(HardwareProfile &hw) {
 
     if (has_phys && has_logical && logical_cpu >= phys_cpu) {
         hw.core_topology.smt_threads_per_core =
-            std::max(1, static_cast<int>(logical_cpu / phys_cpu));
+            (std::max)(1, static_cast<int>(logical_cpu / phys_cpu));
     }
 
     int64_t val = 0;
@@ -490,14 +556,14 @@ void probe_host_cpu_into(HardwareProfile &hw) {
         hw.cache_hierarchy.cores_per_l2_cluster = static_cast<int>(cpus_per_l2);
     } else if (has_perf0 && hw.arch_family == "arm64") {
         hw.cache_hierarchy.l2_shared_across_cluster = (hw.core_topology.performance_cores > 1);
-        hw.cache_hierarchy.cores_per_l2_cluster = std::max(1, hw.core_topology.performance_cores);
+        hw.cache_hierarchy.cores_per_l2_cluster = (std::max)(1, hw.core_topology.performance_cores);
     }
 
     if (sysctl_read_i64("hw.l3cachesize", &val) && val > 0) {
         hw.cache_hierarchy.slc_or_l3_bytes = static_cast<uint64_t>(val);
     } else if (hw.arch_family == "arm64") {
         hw.cache_hierarchy.slc_or_l3_bytes =
-            std::max<uint64_t>(16777216ULL, hw.cache_hierarchy.l2_bytes_per_core * 2ULL);
+            (std::max)(uint64_t{16777216}, hw.cache_hierarchy.l2_bytes_per_core * 2ULL);
     }
 
     if (sysctl_read_i64("hw.cachelinesize", &val) && val > 0) {
@@ -611,11 +677,11 @@ void probe_host_cpu_into(HardwareProfile &hw) {
         int p_logical = count_cpus_in_list(p_cpus_str);
         int e_logical = count_cpus_in_list(e_cpus_str);
         if (p_logical > 0) {
-            hw.core_topology.performance_cores = std::max(1, p_logical / smt);
-            hw.core_topology.efficiency_cores = std::max(0, e_logical);
+            hw.core_topology.performance_cores = (std::max)(1, p_logical / smt);
+            hw.core_topology.efficiency_cores = (std::max)(0, e_logical);
         }
     } else if (online_cpus > 0) {
-        hw.core_topology.performance_cores = std::max(1, static_cast<int>(online_cpus) / smt);
+        hw.core_topology.performance_cores = (std::max)(1, static_cast<int>(online_cpus) / smt);
         hw.core_topology.efficiency_cores = 0;
     }
 
@@ -628,10 +694,8 @@ void probe_host_cpu_into(HardwareProfile &hw) {
         int level = std::atoi(level_str.c_str());
 
         std::string type_str;
-        if (read_trimmed_sysfs_line(base + "/type", &type_str)) {
-            if (type_str == "Instruction") {
-                continue;
-            }
+        if (read_trimmed_sysfs_line(base + "/type", &type_str) && type_str == "Instruction") {
+            continue;
         }
 
         std::string line_sz_str;
@@ -656,7 +720,7 @@ void probe_host_cpu_into(HardwareProfile &hw) {
         if (read_trimmed_sysfs_line(base + "/shared_cpu_list", &shared_str)) {
             int shared_logical = count_cpus_in_list(shared_str);
             if (shared_logical > 0) {
-                shared_cores = std::max(1, shared_logical / smt);
+                shared_cores = (std::max)(1, shared_logical / smt);
             }
         }
 
@@ -679,15 +743,16 @@ void probe_host_cpu_into(HardwareProfile &) {
 
 #endif
 
+// Estimates sustained DRAM bandwidth, peak FP32 GFLOPS, and roofline ridge point for CPU targets.
 void compute_cpu_memory_system_defaults(const Target &t, HardwareProfile &hw) {
-    const int p_cores = std::max(1, hw.core_topology.performance_cores);
-    const int e_cores = std::max(0, hw.core_topology.efficiency_cores);
+    const int p_cores = (std::max)(1, hw.core_topology.performance_cores);
+    const int e_cores = (std::max)(0, hw.core_topology.efficiency_cores);
     const double active_core_equiv =
         (hw.core_topology.scheduler_policy == "all_cores") ?
             (static_cast<double>(p_cores) + 0.5 * static_cast<double>(e_cores)) :
             static_cast<double>(p_cores);
     const int total_physical_cores = p_cores + e_cores;
-    const double fp32_lanes = std::max(1.0, static_cast<double>(hw.simd.vector_bits) / 32.0);
+    const double fp32_lanes = (std::max)(1.0, static_cast<double>(hw.simd.vector_bits) / 32.0);
 
     double ghz = 3.0;
     double flops_per_lane_per_cycle = 4.0;  // 2 FMA pipes * 2 FLOPs/FMA
@@ -734,6 +799,25 @@ int cuda_fp32_cores_per_sm(int major, int minor) {
     }
 }
 
+// Writes static GPU compute limits and memory roofline figures into `hw.gpu` and `hw.memory_system`.
+void apply_fixed_gpu_preset(HardwareProfile &hw,
+                            int compute_units,
+                            int warp_width,
+                            int max_threads_per_group,
+                            uint64_t shared_mem_bytes,
+                            int max_regs_per_thread,
+                            double dram_bw_gbps,
+                            double peak_fp32_gflops) {
+    hw.gpu.compute_units = compute_units;
+    hw.gpu.warp_or_simdgroup_width = warp_width;
+    hw.gpu.max_threads_per_threadgroup = max_threads_per_group;
+    hw.gpu.threadgroup_memory_bytes = shared_mem_bytes;
+    hw.gpu.max_registers_per_thread = max_regs_per_thread;
+    hw.memory_system.sustained_dram_bw_gbps = dram_bw_gbps;
+    hw.memory_system.peak_fp32_gflops = peak_fp32_gflops;
+}
+
+// Populates deterministic GPU and memory roofline defaults from `Target` GPU API features before optional live driver probing.
 void apply_gpu_api_defaults(const Target &t, HardwareProfile &hw) {
     hw.gpu.present = true;
 
@@ -741,57 +825,25 @@ void apply_gpu_api_defaults(const Target &t, HardwareProfile &hw) {
         const int cc = t.get_cuda_capability_lower_bound();
         const int major = (cc >= 30) ? (cc / 10) : 7;
         const int minor = (cc >= 30) ? (cc % 10) : 5;
-        hw.gpu.compute_units = (cc >= 80) ? 68 : 40;
-        hw.gpu.warp_or_simdgroup_width = 32;
-        hw.gpu.max_threads_per_threadgroup = 1024;
-        hw.gpu.threadgroup_memory_bytes = 49152ULL;
-        hw.gpu.max_registers_per_thread = (major == 3 && minor == 0) ? 63 : 255;
-
-        const double cores_per_sm = static_cast<double>(cuda_fp32_cores_per_sm(major, minor));
-        hw.memory_system.sustained_dram_bw_gbps = (cc >= 80) ? 600.0 : 360.0;
-        hw.memory_system.peak_fp32_gflops =
-            static_cast<double>(hw.gpu.compute_units) * cores_per_sm * 2.0 * 1.7;
+        const int cus = (cc >= 80) ? 68 : 40;
+        const int max_regs = (major == 3 && minor == 0) ? 63 : 255;
+        const double bw_gbps = (cc >= 80) ? 600.0 : 360.0;
+        const double gflops =
+            static_cast<double>(cus) * static_cast<double>(cuda_fp32_cores_per_sm(major, minor)) * 2.0 * 1.7;
+        apply_fixed_gpu_preset(hw, cus, 32, 1024, 49152ULL, max_regs, bw_gbps, gflops);
     } else if (t.has_feature(Target::Metal)) {
-        hw.gpu.compute_units = (t.os == Target::IOS) ? 6 : 16;
-        hw.gpu.warp_or_simdgroup_width = 32;
-        hw.gpu.max_threads_per_threadgroup = 1024;
-        hw.gpu.threadgroup_memory_bytes = 32768ULL;
-        hw.gpu.max_registers_per_thread = 128;
-        hw.memory_system.sustained_dram_bw_gbps = (t.os == Target::IOS) ? 68.0 : 150.0;
-        hw.memory_system.peak_fp32_gflops =
-            static_cast<double>(hw.gpu.compute_units) * 128.0 * 2.0 * 1.3;
+        const int cus = (t.os == Target::IOS) ? 6 : 16;
+        const double bw_gbps = (t.os == Target::IOS) ? 68.0 : 150.0;
+        const double gflops = static_cast<double>(cus) * 128.0 * 2.0 * 1.3;
+        apply_fixed_gpu_preset(hw, cus, 32, 1024, 32768ULL, 128, bw_gbps, gflops);
     } else if (t.has_feature(Target::Vulkan)) {
-        hw.gpu.compute_units = 32;
-        hw.gpu.warp_or_simdgroup_width = 32;
-        hw.gpu.max_threads_per_threadgroup = 1024;
-        hw.gpu.threadgroup_memory_bytes = 32768ULL;
-        hw.gpu.max_registers_per_thread = 128;
-        hw.memory_system.sustained_dram_bw_gbps = 320.0;
-        hw.memory_system.peak_fp32_gflops = 8192.0;
+        apply_fixed_gpu_preset(hw, 32, 32, 1024, 32768ULL, 128, 320.0, 8192.0);
     } else if (t.has_feature(Target::D3D12Compute)) {
-        hw.gpu.compute_units = 36;
-        hw.gpu.warp_or_simdgroup_width = 32;
-        hw.gpu.max_threads_per_threadgroup = 1024;
-        hw.gpu.threadgroup_memory_bytes = 32768ULL;
-        hw.gpu.max_registers_per_thread = 128;
-        hw.memory_system.sustained_dram_bw_gbps = 360.0;
-        hw.memory_system.peak_fp32_gflops = 9216.0;
+        apply_fixed_gpu_preset(hw, 36, 32, 1024, 32768ULL, 128, 360.0, 9216.0);
     } else if (t.has_feature(Target::OpenCL)) {
-        hw.gpu.compute_units = 24;
-        hw.gpu.warp_or_simdgroup_width = 32;
-        hw.gpu.max_threads_per_threadgroup = 512;
-        hw.gpu.threadgroup_memory_bytes = 32768ULL;
-        hw.gpu.max_registers_per_thread = 128;
-        hw.memory_system.sustained_dram_bw_gbps = 240.0;
-        hw.memory_system.peak_fp32_gflops = 4096.0;
+        apply_fixed_gpu_preset(hw, 24, 32, 512, 32768ULL, 128, 240.0, 4096.0);
     } else if (t.has_feature(Target::WebGPU)) {
-        hw.gpu.compute_units = 16;
-        hw.gpu.warp_or_simdgroup_width = 32;
-        hw.gpu.max_threads_per_threadgroup = 256;
-        hw.gpu.threadgroup_memory_bytes = 16384ULL;
-        hw.gpu.max_registers_per_thread = 128;
-        hw.memory_system.sustained_dram_bw_gbps = 160.0;
-        hw.memory_system.peak_fp32_gflops = 2048.0;
+        apply_fixed_gpu_preset(hw, 16, 32, 256, 16384ULL, 128, 160.0, 2048.0);
     }
 
     hw.memory_system.ridge_point_flops_per_byte =
@@ -868,134 +920,225 @@ private:
         api.cu_device_get = reinterpret_cast<CuDeviceGetFn>(sym("cuDeviceGet"));
         api.cu_device_get_attribute = reinterpret_cast<CuDeviceGetAttributeFn>(sym("cuDeviceGetAttribute"));
 
-        if (api.cu_init && api.cu_device_get && api.cu_device_get_attribute) {
-            if (api.cu_init(0) == 0) {
-                api.available = true;
-            }
+        if (api.cu_init && api.cu_device_get && api.cu_device_get_attribute && api.cu_init(0) == 0) {
+            api.available = true;
         }
         return api;
     }
 };
 
-void try_probe_cuda_device(HardwareProfile &hw) {
-    constexpr int kCuAttrMaxThreadsPerBlock = 1;
-    constexpr int kCuAttrMaxSharedMemPerBlock = 8;
-    constexpr int kCuAttrWarpSize = 10;
-    constexpr int kCuAttrMaxRegistersPerBlock = 12;
-    constexpr int kCuAttrClockRateKHz = 13;
-    constexpr int kCuAttrMultiprocessorCount = 16;
-    constexpr int kCuAttrMemoryClockRateKHz = 36;
-    constexpr int kCuAttrGlobalMemoryBusWidthBits = 37;
-    constexpr int kCuAttrComputeCapabilityMajor = 75;
-    constexpr int kCuAttrComputeCapabilityMinor = 76;
-    constexpr int kCuAttrMaxSharedMemPerBlockOptin = 97;
+constexpr int kCuAttrMaxThreadsPerBlock = 1;
+constexpr int kCuAttrMaxSharedMemPerBlock = 8;
+constexpr int kCuAttrWarpSize = 10;
+constexpr int kCuAttrMaxRegistersPerBlock = 12;
+constexpr int kCuAttrClockRateKHz = 13;
+constexpr int kCuAttrMultiprocessorCount = 16;
+constexpr int kCuAttrMemoryClockRateKHz = 36;
+constexpr int kCuAttrGlobalMemoryBusWidthBits = 37;
+constexpr int kCuAttrComputeCapabilityMajor = 75;
+constexpr int kCuAttrComputeCapabilityMinor = 76;
+constexpr int kCuAttrMaxSharedMemPerBlockOptin = 97;
 
-    const CudaDriverApi &cuda = CudaDriverApi::instance();
-    if (!cuda.available) {
-        return;
+// Selects the CUDA device ordinal from `HL_GPU_DEVICE` when set, otherwise choosing the highest-SM-count device.
+int select_cuda_device_ordinal(const CudaDriverApi &cuda) {
+    const std::string gpu_env = get_env_variable("HL_GPU_DEVICE");
+    if (!gpu_env.empty()) {
+        return (std::max)(0, std::atoi(gpu_env.c_str()));
+    }
+    if (!cuda.cu_device_get_count) {
+        return 0;
     }
 
-    int ordinal = 0;
-    std::string gpu_env = get_env_variable("HL_GPU_DEVICE");
-    if (!gpu_env.empty()) {
-        ordinal = std::max(0, std::atoi(gpu_env.c_str()));
-    } else if (cuda.cu_device_get_count) {
-        int count = 0;
-        if (cuda.cu_device_get_count(&count) == 0 && count > 1) {
-            int best_sms = -1;
-            for (int i = 0; i < count; ++i) {
-                CudaDriverApi::CuDevice candidate_dev = 0;
-                int sms = 0;
-                if (cuda.cu_device_get(&candidate_dev, i) == 0 &&
-                    cuda.cu_device_get_attribute(&sms, kCuAttrMultiprocessorCount, candidate_dev) == 0 &&
-                    sms >= best_sms) {
-                    best_sms = sms;
-                    ordinal = i;
-                }
-            }
+    int count = 0;
+    if (cuda.cu_device_get_count(&count) != 0 || count <= 1) {
+        return 0;
+    }
+
+    int best_ordinal = 0;
+    int best_sms = -1;
+    for (int i = 0; i < count; ++i) {
+        CudaDriverApi::CuDevice candidate_dev = 0;
+        int sms = 0;
+        if (cuda.cu_device_get(&candidate_dev, i) == 0 &&
+            cuda.cu_device_get_attribute(&sms, kCuAttrMultiprocessorCount, candidate_dev) == 0 &&
+            sms >= best_sms) {
+            best_sms = sms;
+            best_ordinal = i;
         }
     }
+    return best_ordinal;
+}
 
-    CudaDriverApi::CuDevice dev = 0;
-    if (cuda.cu_device_get(&dev, ordinal) != 0) {
-        return;
-    }
-
+// Queries SM count, warp size, block threads, shared memory, compute capability, and register cap into `*gpu_out`.
+void probe_cuda_compute_limits(const CudaDriverApi &cuda,
+                               CudaDriverApi::CuDevice dev,
+                               GPUInfo *gpu_out,
+                               int *cc_major_out,
+                               int *cc_minor_out) {
     auto query_attr = [&](int attr, int *val) -> bool {
         return cuda.cu_device_get_attribute(val, attr, dev) == 0;
     };
 
     int sm_count = 0;
     if (query_attr(kCuAttrMultiprocessorCount, &sm_count) && sm_count > 0) {
-        hw.gpu.compute_units = sm_count;
+        gpu_out->compute_units = sm_count;
     }
 
     int warp_size = 0;
     if (query_attr(kCuAttrWarpSize, &warp_size) && warp_size > 0) {
-        hw.gpu.warp_or_simdgroup_width = warp_size;
+        gpu_out->warp_or_simdgroup_width = warp_size;
     }
 
     int max_threads = 0;
     if (query_attr(kCuAttrMaxThreadsPerBlock, &max_threads) && max_threads > 0) {
-        hw.gpu.max_threads_per_threadgroup = max_threads;
+        gpu_out->max_threads_per_threadgroup = max_threads;
     }
 
-    // Halide's CUDA runtime launches kernels with standard per-block shared memory
-    // without calling cuFuncSetAttribute(MAX_DYNAMIC_SHARED_SIZE_BYTES), so prefer
-    // the default per-block limit and fall back to opt-in if needed.
+    // Halide's CUDA runtime launches kernels without `cuFuncSetAttribute(MAX_DYNAMIC_SHARED_SIZE_BYTES)`,
+    // so prefer the default per-block shared memory limit and fall back to opt-in only if unavailable.
     int shared_mem_default = 0;
     int shared_mem_optin = 0;
-    const bool has_default_smem = query_attr(kCuAttrMaxSharedMemPerBlock, &shared_mem_default) && shared_mem_default > 0;
-    const bool has_optin_smem = query_attr(kCuAttrMaxSharedMemPerBlockOptin, &shared_mem_optin) && shared_mem_optin > 0;
-    if (has_default_smem) {
-        hw.gpu.threadgroup_memory_bytes = static_cast<uint64_t>(shared_mem_default);
-    } else if (has_optin_smem) {
-        hw.gpu.threadgroup_memory_bytes = static_cast<uint64_t>(shared_mem_optin);
+    if (query_attr(kCuAttrMaxSharedMemPerBlock, &shared_mem_default) && shared_mem_default > 0) {
+        gpu_out->threadgroup_memory_bytes = static_cast<uint64_t>(shared_mem_default);
+    } else if (query_attr(kCuAttrMaxSharedMemPerBlockOptin, &shared_mem_optin) && shared_mem_optin > 0) {
+        gpu_out->threadgroup_memory_bytes = static_cast<uint64_t>(shared_mem_optin);
     }
 
     int cc_major = 7;
     int cc_minor = 5;
     query_attr(kCuAttrComputeCapabilityMajor, &cc_major);
     query_attr(kCuAttrComputeCapabilityMinor, &cc_minor);
+    *cc_major_out = cc_major;
+    *cc_minor_out = cc_minor;
 
     const int arch_reg_cap = (cc_major == 3 && cc_minor == 0) ? 63 : 255;
     int regs_per_block = 0;
     if (query_attr(kCuAttrMaxRegistersPerBlock, &regs_per_block) && regs_per_block > 0) {
-        int warp = std::max(1, hw.gpu.warp_or_simdgroup_width);
-        hw.gpu.max_registers_per_thread = std::min(arch_reg_cap, std::max(32, regs_per_block / warp));
+        const int warp = (std::max)(1, gpu_out->warp_or_simdgroup_width);
+        gpu_out->max_registers_per_thread =
+            (std::min)(arch_reg_cap, (std::max)(32, regs_per_block / warp));
     } else {
-        hw.gpu.max_registers_per_thread = arch_reg_cap;
+        gpu_out->max_registers_per_thread = arch_reg_cap;
     }
+}
+
+// Queries CUDA memory bus/clock attributes to refine sustained DRAM bandwidth, FP32 GFLOPS, and ridge point in `*mem_out`.
+void probe_cuda_memory_and_throughput(const CudaDriverApi &cuda,
+                                      CudaDriverApi::CuDevice dev,
+                                      const GPUInfo &gpu,
+                                      int cc_major,
+                                      int cc_minor,
+                                      MemorySystem *mem_out) {
+    auto query_attr = [&](int attr, int *val) -> bool {
+        return cuda.cu_device_get_attribute(val, attr, dev) == 0;
+    };
 
     int mem_clock_khz = 0;
     int mem_bus_bits = 0;
     if (query_attr(kCuAttrMemoryClockRateKHz, &mem_clock_khz) && mem_clock_khz > 0 &&
         query_attr(kCuAttrGlobalMemoryBusWidthBits, &mem_bus_bits) && mem_bus_bits > 0) {
         // DDR effective rate = 2 transfers per clock; sustain ~80% of theoretical peak.
-        double peak_bw_gbps = 2.0 * static_cast<double>(mem_clock_khz) *
-                              (static_cast<double>(mem_bus_bits) / 8.0) * 1.0e-6;
+        const double peak_bw_gbps = 2.0 * static_cast<double>(mem_clock_khz) *
+                                    (static_cast<double>(mem_bus_bits) / 8.0) * 1.0e-6;
         if (peak_bw_gbps > 20.0) {
-            hw.memory_system.sustained_dram_bw_gbps = 0.80 * peak_bw_gbps;
+            mem_out->sustained_dram_bw_gbps = 0.80 * peak_bw_gbps;
         }
     }
 
     int sm_clock_khz = 0;
-    if (query_attr(kCuAttrClockRateKHz, &sm_clock_khz) && sm_clock_khz > 0 && hw.gpu.compute_units > 0) {
-        double cores_per_sm = static_cast<double>(cuda_fp32_cores_per_sm(cc_major, cc_minor));
-        double gflops = static_cast<double>(hw.gpu.compute_units) * cores_per_sm * 2.0 *
-                        (static_cast<double>(sm_clock_khz) * 1.0e-6);
+    if (query_attr(kCuAttrClockRateKHz, &sm_clock_khz) && sm_clock_khz > 0 && gpu.compute_units > 0) {
+        const double cores_per_sm = static_cast<double>(cuda_fp32_cores_per_sm(cc_major, cc_minor));
+        const double gflops = static_cast<double>(gpu.compute_units) * cores_per_sm * 2.0 *
+                              (static_cast<double>(sm_clock_khz) * 1.0e-6);
         if (gflops > 10.0) {
-            hw.memory_system.peak_fp32_gflops = gflops;
+            mem_out->peak_fp32_gflops = gflops;
         }
     }
 
-    if (hw.memory_system.sustained_dram_bw_gbps > 0.0) {
-        hw.memory_system.ridge_point_flops_per_byte =
-            hw.memory_system.peak_fp32_gflops / hw.memory_system.sustained_dram_bw_gbps;
+    if (mem_out->sustained_dram_bw_gbps > 0.0) {
+        mem_out->ridge_point_flops_per_byte =
+            mem_out->peak_fp32_gflops / mem_out->sustained_dram_bw_gbps;
     }
 }
 
+// Refines `hw.gpu` and `hw.memory_system` via dynamic CUDA Driver API queries when `nvcuda`/`libcuda` is present.
+void try_probe_cuda_device(HardwareProfile &hw) {
+    const CudaDriverApi &cuda = CudaDriverApi::instance();
+    if (!cuda.available) {
+        return;
+    }
+
+    const int ordinal = select_cuda_device_ordinal(cuda);
+    CudaDriverApi::CuDevice dev = 0;
+    if (cuda.cu_device_get(&dev, ordinal) != 0) {
+        return;
+    }
+
+    int cc_major = 7;
+    int cc_minor = 5;
+    probe_cuda_compute_limits(cuda, dev, &hw.gpu, &cc_major, &cc_minor);
+    probe_cuda_memory_and_throughput(cuda, dev, hw.gpu, cc_major, cc_minor, &hw.memory_system);
+}
+
 #undef PGAS_CUDAAPI
+
+// Applies optional `"core_topology"` JSON fields into `*out`.
+void parse_core_topology_json(const std::map<std::string, JsonValue> &topo, CoreTopology *out) {
+    json_read_int(topo, "core_topology", "performance_cores", 1, &out->performance_cores);
+    json_read_int(topo, "core_topology", "efficiency_cores", 0, &out->efficiency_cores);
+    json_read_int(topo, "core_topology", "smt_threads_per_core", 1, &out->smt_threads_per_core);
+    json_read_string(topo, "core_topology", "scheduler_policy", &out->scheduler_policy);
+}
+
+// Applies optional `"simd"` JSON fields into `*out`.
+void parse_simd_info_json(const std::map<std::string, JsonValue> &simd, SimdInfo *out) {
+    json_read_int(simd, "simd", "vector_bits", 8, &out->vector_bits);
+    json_read_bool(simd, "simd", "fp16_native", &out->fp16_native);
+    json_read_bool(simd, "simd", "dot_product_i8", &out->dot_product_i8);
+    json_read_int(simd, "simd", "num_vector_registers", 1, &out->num_vector_registers);
+}
+
+// Applies optional `"cache_hierarchy"` JSON fields into `*out`, defaulting shared-cluster core count to `performance_cores`.
+void parse_cache_hierarchy_json(const std::map<std::string, JsonValue> &cache,
+                                int performance_cores,
+                                CacheHierarchy *out) {
+    json_read_uint64(cache, "cache_hierarchy", "l1d_bytes_per_core", 1, &out->l1d_bytes_per_core);
+    json_read_uint64(cache, "cache_hierarchy", "l2_bytes_per_core", 1, &out->l2_bytes_per_core);
+    json_read_bool(cache, "cache_hierarchy", "l2_shared_across_cluster", &out->l2_shared_across_cluster);
+    const bool has_cluster_cores =
+        json_read_int(cache, "cache_hierarchy", "cores_per_l2_cluster", 1, &out->cores_per_l2_cluster);
+    if (!has_cluster_cores && out->l2_shared_across_cluster) {
+        out->cores_per_l2_cluster = (std::max)(1, performance_cores);
+    }
+    json_read_uint64(cache, "cache_hierarchy", "slc_or_l3_bytes", 0, &out->slc_or_l3_bytes);
+    json_read_int(cache, "cache_hierarchy", "cache_line_bytes", 1, &out->cache_line_bytes);
+    json_read_int(cache, "cache_hierarchy", "tlb_entries", 1, &out->tlb_entries);
+    json_read_int(cache, "cache_hierarchy", "page_size_bytes", 1, &out->page_size_bytes);
+}
+
+// Applies optional `"memory_system"` JSON fields into `*out`, deriving `ridge_point_flops_per_byte` when omitted.
+void parse_memory_system_json(const std::map<std::string, JsonValue> *mem, MemorySystem *out) {
+    bool has_explicit_ridge = false;
+    if (mem != nullptr) {
+        json_read_positive_double(*mem, "memory_system", "sustained_dram_bw_gbps", &out->sustained_dram_bw_gbps);
+        json_read_positive_double(*mem, "memory_system", "peak_fp32_gflops", &out->peak_fp32_gflops);
+        has_explicit_ridge = json_read_positive_double(
+            *mem, "memory_system", "ridge_point_flops_per_byte", &out->ridge_point_flops_per_byte);
+    }
+    if (!has_explicit_ridge && out->sustained_dram_bw_gbps > 0.0) {
+        out->ridge_point_flops_per_byte = out->peak_fp32_gflops / out->sustained_dram_bw_gbps;
+    }
+}
+
+// Applies optional `"gpu"` JSON fields into `*out`.
+void parse_gpu_info_json(const std::map<std::string, JsonValue> &gpu, GPUInfo *out) {
+    json_read_bool(gpu, "gpu", "present", &out->present);
+    json_read_int(gpu, "gpu", "compute_units", 0, &out->compute_units);
+    json_read_int(gpu, "gpu", "warp_or_simdgroup_width", 1, &out->warp_or_simdgroup_width);
+    json_read_int(gpu, "gpu", "max_threads_per_threadgroup", 1, &out->max_threads_per_threadgroup);
+    json_read_uint64(gpu, "gpu", "threadgroup_memory_bytes", 0, &out->threadgroup_memory_bytes);
+    json_read_int(gpu, "gpu", "max_registers_per_thread", 1, &out->max_registers_per_thread);
+}
 
 }  // namespace
 
@@ -1021,53 +1164,17 @@ HardwareProfile HardwareProfile::parse_json(const std::string &json_text) {
     json_read_string(root, "", "arch_family", &hp.arch_family);
 
     if (const auto *topo = json_find_object(root, "core_topology")) {
-        json_read_int(*topo, "core_topology", "performance_cores", 1, &hp.core_topology.performance_cores);
-        json_read_int(*topo, "core_topology", "efficiency_cores", 0, &hp.core_topology.efficiency_cores);
-        json_read_int(*topo, "core_topology", "smt_threads_per_core", 1, &hp.core_topology.smt_threads_per_core);
-        json_read_string(*topo, "core_topology", "scheduler_policy", &hp.core_topology.scheduler_policy);
+        parse_core_topology_json(*topo, &hp.core_topology);
     }
-
     if (const auto *simd = json_find_object(root, "simd")) {
-        json_read_int(*simd, "simd", "vector_bits", 8, &hp.simd.vector_bits);
-        json_read_bool(*simd, "simd", "fp16_native", &hp.simd.fp16_native);
-        json_read_bool(*simd, "simd", "dot_product_i8", &hp.simd.dot_product_i8);
-        json_read_int(*simd, "simd", "num_vector_registers", 1, &hp.simd.num_vector_registers);
+        parse_simd_info_json(*simd, &hp.simd);
     }
-
     if (const auto *cache = json_find_object(root, "cache_hierarchy")) {
-        json_read_uint64(*cache, "cache_hierarchy", "l1d_bytes_per_core", 1, &hp.cache_hierarchy.l1d_bytes_per_core);
-        json_read_uint64(*cache, "cache_hierarchy", "l2_bytes_per_core", 1, &hp.cache_hierarchy.l2_bytes_per_core);
-        json_read_bool(*cache, "cache_hierarchy", "l2_shared_across_cluster", &hp.cache_hierarchy.l2_shared_across_cluster);
-        const bool has_cluster_cores = json_read_int(
-            *cache, "cache_hierarchy", "cores_per_l2_cluster", 1, &hp.cache_hierarchy.cores_per_l2_cluster);
-        if (!has_cluster_cores && hp.cache_hierarchy.l2_shared_across_cluster) {
-            hp.cache_hierarchy.cores_per_l2_cluster = std::max(1, hp.core_topology.performance_cores);
-        }
-        json_read_uint64(*cache, "cache_hierarchy", "slc_or_l3_bytes", 0, &hp.cache_hierarchy.slc_or_l3_bytes);
-        json_read_int(*cache, "cache_hierarchy", "cache_line_bytes", 1, &hp.cache_hierarchy.cache_line_bytes);
-        json_read_int(*cache, "cache_hierarchy", "tlb_entries", 1, &hp.cache_hierarchy.tlb_entries);
-        json_read_int(*cache, "cache_hierarchy", "page_size_bytes", 1, &hp.cache_hierarchy.page_size_bytes);
+        parse_cache_hierarchy_json(*cache, hp.core_topology.performance_cores, &hp.cache_hierarchy);
     }
-
-    bool has_explicit_ridge = false;
-    if (const auto *mem = json_find_object(root, "memory_system")) {
-        json_read_positive_double(*mem, "memory_system", "sustained_dram_bw_gbps", &hp.memory_system.sustained_dram_bw_gbps);
-        json_read_positive_double(*mem, "memory_system", "peak_fp32_gflops", &hp.memory_system.peak_fp32_gflops);
-        has_explicit_ridge = json_read_positive_double(
-            *mem, "memory_system", "ridge_point_flops_per_byte", &hp.memory_system.ridge_point_flops_per_byte);
-    }
-    if (!has_explicit_ridge && hp.memory_system.sustained_dram_bw_gbps > 0.0) {
-        hp.memory_system.ridge_point_flops_per_byte =
-            hp.memory_system.peak_fp32_gflops / hp.memory_system.sustained_dram_bw_gbps;
-    }
-
+    parse_memory_system_json(json_find_object(root, "memory_system"), &hp.memory_system);
     if (const auto *gpu = json_find_object(root, "gpu")) {
-        json_read_bool(*gpu, "gpu", "present", &hp.gpu.present);
-        json_read_int(*gpu, "gpu", "compute_units", 0, &hp.gpu.compute_units);
-        json_read_int(*gpu, "gpu", "warp_or_simdgroup_width", 1, &hp.gpu.warp_or_simdgroup_width);
-        json_read_int(*gpu, "gpu", "max_threads_per_threadgroup", 1, &hp.gpu.max_threads_per_threadgroup);
-        json_read_uint64(*gpu, "gpu", "threadgroup_memory_bytes", 0, &hp.gpu.threadgroup_memory_bytes);
-        json_read_int(*gpu, "gpu", "max_registers_per_thread", 1, &hp.gpu.max_registers_per_thread);
+        parse_gpu_info_json(*gpu, &hp.gpu);
     }
 
     return hp;

@@ -1010,29 +1010,15 @@ void reset_pipeline_schedules_in_place(Pipeline &pipeline) {
     }
 }
 
-PreparedPipelineIO prepare_pipeline_io(Pipeline &pipeline,
-                                       const DAGInfo &dag,
-                                       const Target &target,
-                                       const PGASOptions &options,
-                                       bool use_proxy_scale) {
-    user_assert(pipeline.defined()) << "prepare_pipeline_io: pipeline is undefined\n";
+namespace {
 
-    PreparedPipelineIO io;
-    ParsedInputSpec spec = try_load_input_spec(options.input_spec);
-    std::vector<InferredArgument> inferred = collect_pipeline_inferred_args(pipeline);
-
-    // 1. Bind scalar Parameters first so bounds inference and constraints evaluate cleanly.
-    for (InferredArgument &ia : inferred) {
-        if (ia.param.defined() && !ia.param.is_buffer() && ia.arg.name != "__user_context") {
-            bind_default_scalar_parameter(ia.param, spec);
-        }
-    }
-
-    // 2. Compute safe output buffer shapes and allocate output buffers.
-    const int64_t raw_min_spatial = std::max<int64_t>(
-        128, (int64_t(1) << std::min(dag.max_pyramid_depth + 2, 10)) + 32);
-    const int64_t min_spatial = ((raw_min_spatial + 31) / 32) * 32;
-
+// Allocates zero-initialized output realization buffers sized from `dag` estimates or `spec`.
+void allocate_pipeline_output_buffers(const Pipeline &pipeline,
+                                      const DAGInfo &dag,
+                                      const ParsedInputSpec &spec,
+                                      int64_t min_spatial,
+                                      bool use_proxy_scale,
+                                      std::vector<Buffer<>> &output_buffers) {
     for (const Func &out_func : pipeline.outputs()) {
         const Function &fn = out_func.function();
         const FuncNode *node = dag.find_node(fn.name());
@@ -1074,9 +1060,7 @@ PreparedPipelineIO prepare_pipeline_io(Pipeline &pipeline,
                 } else if (d < static_cast<int>(spec.output_extents.size())) {
                     ext_v = std::max<int64_t>(1, spec.output_extents[d]);
                 }
-
-                // Guard against accidental multi-gigabyte output allocations on unestimated dims.
-                if (!is_hard_const && running_bytes * ext_v > kMaxAllocBytesPerBuffer && ext_v > min_spatial) {
+                if (running_bytes * ext_v > kMaxAllocBytesPerBuffer && ext_v > min_spatial) {
                     ext_v = std::max<int64_t>(min_spatial, kMaxAllocBytesPerBuffer / std::max<int64_t>(1, running_bytes));
                 }
             }
@@ -1098,11 +1082,206 @@ PreparedPipelineIO prepare_pipeline_io(Pipeline &pipeline,
                 std::memset(out_buf.raw_buffer()->host, 0, out_buf.size_in_bytes());
                 out_buf.set_host_dirty(true);
             }
-            io.output_buffers.push_back(std::move(out_buf));
+            output_buffers.push_back(std::move(out_buf));
+        }
+    }
+}
+
+// Allocates fallback input buffers statically when JIT `infer_input_bounds` cannot run.
+void allocate_static_fallback_inputs(std::vector<InferredArgument> &inferred,
+                                     const std::vector<Buffer<>> &output_buffers,
+                                     int64_t min_spatial,
+                                     bool use_proxy_scale) {
+    const int ref_spatial = (!output_buffers.empty() && output_buffers[0].dimensions() >= 1) ?
+                                output_buffers[0].dim(0).extent() + 64 :
+                                static_cast<int>(min_spatial + 64);
+    for (InferredArgument &ia : inferred) {
+        if (!ia.param.defined() || !ia.param.is_buffer() || ia.param.buffer().defined()) {
+            continue;
+        }
+        Parameter &p = ia.param;
+        const int pdims = p.dimensions();
+        std::vector<int> mins(pdims, 0);
+        std::vector<int> extents(pdims, ref_spatial);
+        for (int d = 0; d < pdims; ++d) {
+            if (auto cm = try_eval_const_int64(p.min_constraint(d))) {
+                mins[d] = static_cast<int>(*cm);
+            } else if (auto em = try_eval_const_int64(p.min_constraint_estimate(d))) {
+                mins[d] = static_cast<int>(*em) - (use_proxy_scale ? 16 : 0);
+            } else {
+                mins[d] = -16;
+            }
+
+            if (auto ce = try_eval_const_int64(p.extent_constraint(d))) {
+                extents[d] = std::max(1, static_cast<int>(*ce));
+            } else if (auto ee = try_eval_const_int64(p.extent_constraint_estimate(d))) {
+                const int est_e = std::max(1, static_cast<int>(*ee));
+                extents[d] = (use_proxy_scale && est_e > 64 && est_e > ref_spatial) ?
+                                 ref_spatial :
+                                 (est_e + (est_e > 64 ? 32 : 0));
+            } else if (d == 2 && pdims == 3) {
+                extents[d] = 4;
+            }
+        }
+        p.set_buffer(allocate_shaped_buffer(p.type(), mins, extents, p, p.name()));
+    }
+}
+
+// Pads unconstrained spatial input buffers by +-32 elements to absorb candidate vector tails,
+// fills newly allocated buffers with deterministic synthetic data, and records `io.input_buffers`.
+void pad_and_populate_input_buffers(std::vector<InferredArgument> &inferred,
+                                    const std::set<std::string> &newly_allocated_inputs,
+                                    bool use_proxy_scale,
+                                    uint64_t seed,
+                                    PreparedPipelineIO &io) {
+    for (InferredArgument &ia : inferred) {
+        if (!ia.param.defined() || !ia.param.is_buffer()) {
+            if (ia.buffer.defined()) {
+                io.input_buffers[ia.arg.name] = ia.buffer;
+            }
+            continue;
+        }
+        Buffer<> b = ia.param.buffer();
+        if (!b.defined()) {
+            continue;
+        }
+        if (newly_allocated_inputs.count(ia.param.name()) > 0) {
+            if (!use_proxy_scale) {
+                const int num_dims = b.dimensions();
+                std::vector<int> mins(num_dims, 0);
+                std::vector<int> extents(num_dims, 1);
+                bool padded_any = false;
+                for (int d = 0; d < num_dims; ++d) {
+                    mins[d] = b.dim(d).min();
+                    extents[d] = b.dim(d).extent();
+                    if (extents[d] > 64 &&
+                        !ia.param.min_constraint(d).defined() &&
+                        !ia.param.extent_constraint(d).defined() &&
+                        !ia.param.stride_constraint(d).defined()) {
+                        mins[d] -= 32;
+                        extents[d] += 64;
+                        padded_any = true;
+                    }
+                }
+                if (padded_any) {
+                    b = allocate_shaped_buffer(b.type(), mins, extents, ia.param, ia.param.name());
+                    ia.param.set_buffer(b);
+                }
+            }
+            populate_synthetic_buffer(b, ia.param.name(), seed);
+        }
+        io.input_buffers[ia.param.name()] = b;
+    }
+}
+
+// Summarizes raw per-Func trace accumulators into `report` and refines dynamic LUT/histogram
+// root bounds in `dag`.
+void finalize_proxy_trace_summaries(const Pipeline &pipeline,
+                                    const ProxyTraceJITContext &ctx,
+                                    DAGInfo &dag,
+                                    TraceReport &report) {
+    report.trace_succeeded = true;
+    for (const auto &[fname, acc] : ctx.accumulators) {
+        FuncTraceSummary summary;
+        summary.func_name = fname;
+        summary.loads = acc.loads;
+        summary.stores = acc.stores;
+        summary.realizations = acc.realizations;
+
+        const size_t num_dims = acc.min_coord.size();
+        summary.observed_min.resize(num_dims, 0);
+        summary.observed_extent.resize(num_dims, 1);
+        for (size_t d = 0; d < num_dims; ++d) {
+            if (acc.max_coord[d] >= acc.min_coord[d]) {
+                summary.observed_min[d] = acc.min_coord[d];
+                summary.observed_extent[d] = acc.max_coord[d] - acc.min_coord[d] + 1;
+            }
+        }
+
+        summary.empirical_reuse_per_store =
+            (acc.stores > 0) ? (static_cast<double>(acc.loads) / static_cast<double>(acc.stores)) : 1.0;
+        summary.inner_load_stride_abs =
+            (acc.stride_samples > 0) ?
+                std::max(1, static_cast<int>((acc.stride_sum + acc.stride_samples / 2) / acc.stride_samples)) :
+                1;
+        summary.has_non_monotonic_access =
+            (acc.non_monotonic_steps > 0 &&
+             acc.non_monotonic_steps * 8 >= std::max<uint64_t>(1, acc.same_outer_steps));
+
+        report.func_summaries[fname] = summary;
+    }
+
+    bool proxy_matches_full_scale = false;
+    if (!pipeline.outputs().empty()) {
+        const FuncNode *out0 = dag.find_node(pipeline.outputs()[0].name());
+        if (out0 && out0->root_bounds.size() == report.proxy_output_extents.size()) {
+            proxy_matches_full_scale = true;
+            for (size_t d = 0; d < out0->root_bounds.size(); ++d) {
+                if (out0->root_bounds[d].extent_est != report.proxy_output_extents[d]) {
+                    proxy_matches_full_scale = false;
+                    break;
+                }
+            }
         }
     }
 
-    // 3. Unbind input buffer Parameters that need exact bounds inference.
+    for (FuncNode &node : dag.nodes) {
+        auto sit = report.func_summaries.find(node.name);
+        if (sit == report.func_summaries.end()) {
+            continue;
+        }
+        const FuncTraceSummary &sum = sit->second;
+        const bool is_gather_lut = (node.cut_reason == "data_dependent_gather" ||
+                                    node.cut_reason == "histogram_scatter");
+        if ((!proxy_matches_full_scale && !is_gather_lut) ||
+            sum.observed_extent.size() != node.root_bounds.size()) {
+            continue;
+        }
+
+        bool updated = false;
+        for (size_t d = 0; d < node.root_bounds.size(); ++d) {
+            if (!node.root_bounds[d].is_constant && sum.observed_extent[d] > 0) {
+                node.root_bounds[d].min_est = sum.observed_min[d];
+                node.root_bounds[d].extent_est = sum.observed_extent[d];
+                updated = true;
+            }
+        }
+        if (updated) {
+            int64_t pts = 1;
+            for (const DimBound &db : node.root_bounds) {
+                pts *= std::max<int64_t>(1, db.extent_est);
+            }
+            node.estimated_root_points = std::max<int64_t>(1, pts);
+            node.estimated_root_bytes = std::max<int64_t>(
+                node.bytes_per_point, node.estimated_root_points * node.bytes_per_point);
+        }
+    }
+}
+
+}  // namespace
+
+PreparedPipelineIO prepare_pipeline_io(Pipeline &pipeline,
+                                       const DAGInfo &dag,
+                                       const Target &target,
+                                       const PGASOptions &options,
+                                       bool use_proxy_scale) {
+    user_assert(pipeline.defined()) << "prepare_pipeline_io: pipeline is undefined\n";
+
+    PreparedPipelineIO io;
+    ParsedInputSpec spec = try_load_input_spec(options.input_spec);
+    std::vector<InferredArgument> inferred = collect_pipeline_inferred_args(pipeline);
+
+    for (InferredArgument &ia : inferred) {
+        if (ia.param.defined() && !ia.param.is_buffer() && ia.arg.name != "__user_context") {
+            bind_default_scalar_parameter(ia.param, spec);
+        }
+    }
+
+    const int64_t raw_min_spatial = std::max<int64_t>(
+        128, (int64_t(1) << std::min(dag.max_pyramid_depth + 2, 10)) + 32);
+    const int64_t min_spatial = ((raw_min_spatial + 31) / 32) * 32;
+    allocate_pipeline_output_buffers(pipeline, dag, spec, min_spatial, use_proxy_scale, io.output_buffers);
+
     std::set<std::string> newly_allocated_inputs;
     bool any_unbound_input = false;
     for (InferredArgument &ia : inferred) {
@@ -1116,7 +1295,6 @@ PreparedPipelineIO prepare_pipeline_io(Pipeline &pipeline,
         }
     }
 
-    // 4. Run Halide's infer_input_bounds (with safe custom JITUserContext and fallback).
     if (any_unbound_input) {
         Target jit_target = host_can_jit_target(target) ?
                                 target.without_feature(Target::NoBoundsQuery)
@@ -1127,21 +1305,16 @@ PreparedPipelineIO prepare_pipeline_io(Pipeline &pipeline,
 
         bool inferred_ok = false;
         if (!jit_target.has_unknowns() && jit_target.supported()) {
-            // Pass clean per-call handlers via JITUserContext (`&bctx`) rather than mutating
-            // `pipeline.jit_handlers()`, which would invalidate `pipeline`'s compiled JIT cache!
+            // Pass per-call handlers via JITUserContext (`&bctx`) so `pipeline`'s compiled JIT cache stays warm.
             JITHandlers clean_handlers;
             clean_handlers.custom_print = &BoundsQueryJITContext::quiet_print_cb;
             clean_handlers.custom_error = &BoundsQueryJITContext::error_cb;
 
             BoundsQueryJITContext bctx;
             bctx.handlers = clean_handlers;
-
             try {
                 pipeline.infer_input_bounds(&bctx, Realization(io.output_buffers), jit_target);
                 inferred_ok = !bctx.had_error;
-            } catch (const Halide::Error &e) {
-                aslog(1) << "ProfileGuided: infer_input_bounds fallback (" << e.what() << ")\n";
-                inferred_ok = false;
             } catch (const std::exception &e) {
                 aslog(1) << "ProfileGuided: infer_input_bounds fallback (" << e.what() << ")\n";
                 inferred_ok = false;
@@ -1150,88 +1323,12 @@ PreparedPipelineIO prepare_pipeline_io(Pipeline &pipeline,
             }
         }
 
-        // Static fallback allocation if JIT bounds query could not execute (e.g., AOT extern symbol).
         if (!inferred_ok) {
-            const int ref_spatial = (!io.output_buffers.empty() && io.output_buffers[0].dimensions() >= 1) ?
-                                        io.output_buffers[0].dim(0).extent() + 64 :
-                                        static_cast<int>(min_spatial + 64);
-            for (InferredArgument &ia : inferred) {
-                if (!ia.param.defined() || !ia.param.is_buffer() || ia.param.buffer().defined()) {
-                    continue;
-                }
-                Parameter &p = ia.param;
-                const int pdims = p.dimensions();
-                std::vector<int> mins(pdims, 0);
-                std::vector<int> extents(pdims, ref_spatial);
-                for (int d = 0; d < pdims; ++d) {
-                    if (auto cm = try_eval_const_int64(p.min_constraint(d))) {
-                        mins[d] = static_cast<int>(*cm);
-                    } else if (auto em = try_eval_const_int64(p.min_constraint_estimate(d))) {
-                        mins[d] = static_cast<int>(*em) - (use_proxy_scale ? 16 : 0);
-                    } else if (!use_proxy_scale) {
-                        mins[d] = -16;
-                    } else {
-                        mins[d] = -16;
-                    }
-
-                    if (auto ce = try_eval_const_int64(p.extent_constraint(d))) {
-                        extents[d] = std::max(1, static_cast<int>(*ce));
-                    } else if (auto ee = try_eval_const_int64(p.extent_constraint_estimate(d))) {
-                        int est_e = std::max(1, static_cast<int>(*ee));
-                        if (use_proxy_scale && est_e > 64 && est_e > ref_spatial) {
-                            extents[d] = ref_spatial;
-                        } else {
-                            extents[d] = est_e + (est_e > 64 ? 32 : 0);
-                        }
-                    } else if (d == 2 && pdims == 3) {
-                        extents[d] = 4;
-                    }
-                }
-                Buffer<> fallback_buf = allocate_shaped_buffer(p.type(), mins, extents, p, p.name());
-                p.set_buffer(fallback_buf);
-            }
+            allocate_static_fallback_inputs(inferred, io.output_buffers, min_spatial, use_proxy_scale);
         }
     }
 
-    // 5. Pad unconstrained spatial input buffers by +-32 elements so candidate-specific
-    // RoundUp/ShiftInwards vector aprons never fault or require re-inferring input bounds,
-    // then populate newly allocated inputs with deterministic multi-regime values.
-    for (InferredArgument &ia : inferred) {
-        if (ia.param.defined() && ia.param.is_buffer()) {
-            Buffer<> b = ia.param.buffer();
-            if (b.defined()) {
-                if (newly_allocated_inputs.count(ia.param.name()) > 0) {
-                    if (!use_proxy_scale) {
-                        const int num_dims = b.dimensions();
-                        std::vector<int> mins(num_dims, 0);
-                        std::vector<int> extents(num_dims, 1);
-                        bool padded_any = false;
-                        for (int d = 0; d < num_dims; ++d) {
-                            mins[d] = b.dim(d).min();
-                            extents[d] = b.dim(d).extent();
-                            if (extents[d] > 64 &&
-                                !ia.param.min_constraint(d).defined() &&
-                                !ia.param.extent_constraint(d).defined() &&
-                                !ia.param.stride_constraint(d).defined()) {
-                                mins[d] -= 32;
-                                extents[d] += 64;
-                                padded_any = true;
-                            }
-                        }
-                        if (padded_any) {
-                            b = allocate_shaped_buffer(b.type(), mins, extents, ia.param, ia.param.name());
-                            ia.param.set_buffer(b);
-                        }
-                    }
-                    populate_synthetic_buffer(b, ia.param.name(), options.seed);
-                }
-                io.input_buffers[ia.param.name()] = b;
-            }
-        } else if (ia.buffer.defined()) {
-            io.input_buffers[ia.arg.name] = ia.buffer;
-        }
-    }
-
+    pad_and_populate_input_buffers(inferred, newly_allocated_inputs, use_proxy_scale, options.seed, io);
     return io;
 }
 
@@ -1256,10 +1353,6 @@ TraceReport run_proxy_trace(const Pipeline &pipeline,
                .without_feature(Target::Profile)
                .without_feature(Target::ProfileByTimer);
 
-    // Use TraceRealizations + TraceBoundsRequired (O(#Funcs) callbacks instead of
-    // millions of per-lane load/store callbacks) so Phase 1 completes in <100 ms
-    // even on deep multi-stage ISPs and linear-system solvers while still capturing
-    // exact dynamic LUT/gather/pyramid realization boxes.
     Target trace_target = host.with_feature(Target::TraceRealizations)
                               .with_feature(Target::TraceBoundsRequired);
 
@@ -1267,19 +1360,17 @@ TraceReport run_proxy_trace(const Pipeline &pipeline,
         ScopedParameterBindings param_guard(pipeline);
         Pipeline cloned = clone_unscheduled_pipeline(pipeline);
 
-        // Materialize intermediate Funcs on the proxy clone to prevent exponential inlining
-        // on deep stencil/pyramid chains and capture per-Func load/store/realization traces.
         const int num_nodes = static_cast<int>(dag.nodes.size());
         for (int i = 0; i < num_nodes; ++i) {
             const FuncNode &node = dag.nodes[i];
             if (node.is_output || node.is_extern) {
                 continue;
             }
-            bool should_root = materialize_all_safe_funcs ?
-                                   (node.estimated_root_bytes <= (int64_t(64) << 20) &&
-                                    !has_unbounded_gather_consumer(dag, i) &&
-                                    (node.is_structural_cut || node.consumers.size() >= 2 || (i % 6 == 0))) :
-                                   (node.is_structural_cut && !has_unbounded_gather_consumer(dag, i));
+            const bool should_root = materialize_all_safe_funcs ?
+                                         (node.estimated_root_bytes <= (int64_t(64) << 20) &&
+                                          !has_unbounded_gather_consumer(dag, i) &&
+                                          (node.is_structural_cut || node.consumers.size() >= 2 || (i % 6 == 0))) :
+                                         (node.is_structural_cut && !has_unbounded_gather_consumer(dag, i));
             if (should_root) {
                 cloned.get_func(static_cast<size_t>(i)).compute_root();
             }
@@ -1313,15 +1404,9 @@ TraceReport run_proxy_trace(const Pipeline &pipeline,
     bool ok = false;
     try {
         ok = execute_trace_attempt(/*materialize_all_safe_funcs=*/true, ctx);
-    } catch (const Halide::Error &e) {
-        aslog(1) << "ProfileGuided: full-materialized proxy trace retrying with minimal cuts ("
-                 << e.what() << ")\n";
-        ok = false;
     } catch (const std::exception &e) {
         aslog(1) << "ProfileGuided: full-materialized proxy trace retrying (" << e.what() << ")\n";
-        ok = false;
     } catch (...) {
-        ok = false;
     }
 
     if (!ok) {
@@ -1334,15 +1419,10 @@ TraceReport run_proxy_trace(const Pipeline &pipeline,
             } else {
                 aslog(1) << "ProfileGuided: proxy trace failed (" << retry_ctx.error_message << ")\n";
             }
-        } catch (const Halide::Error &e) {
-            aslog(1) << "ProfileGuided: proxy trace skipped (" << e.what() << ")\n";
-            ok = false;
         } catch (const std::exception &e) {
             aslog(1) << "ProfileGuided: proxy trace skipped (" << e.what() << ")\n";
-            ok = false;
         } catch (...) {
             aslog(1) << "ProfileGuided: proxy trace skipped (unknown exception)\n";
-            ok = false;
         }
     }
 
@@ -1351,91 +1431,10 @@ TraceReport run_proxy_trace(const Pipeline &pipeline,
         return report;
     }
 
-    report.trace_succeeded = true;
-    for (const auto &kv : ctx.accumulators) {
-        const std::string &fname = kv.first;
-        const FuncTraceAccumulator &acc = kv.second;
-
-        FuncTraceSummary summary;
-        summary.func_name = fname;
-        summary.loads = acc.loads;
-        summary.stores = acc.stores;
-        summary.realizations = acc.realizations;
-
-        const size_t num_dims = acc.min_coord.size();
-        summary.observed_min.resize(num_dims, 0);
-        summary.observed_extent.resize(num_dims, 1);
-        for (size_t d = 0; d < num_dims; ++d) {
-            if (acc.max_coord[d] >= acc.min_coord[d]) {
-                summary.observed_min[d] = acc.min_coord[d];
-                summary.observed_extent[d] = acc.max_coord[d] - acc.min_coord[d] + 1;
-            }
-        }
-
-        summary.empirical_reuse_per_store =
-            (acc.stores > 0) ? (static_cast<double>(acc.loads) / static_cast<double>(acc.stores)) : 1.0;
-        summary.inner_load_stride_abs =
-            (acc.stride_samples > 0) ?
-                std::max(1, static_cast<int>((acc.stride_sum + acc.stride_samples / 2) / acc.stride_samples)) :
-                1;
-        summary.has_non_monotonic_access =
-            (acc.non_monotonic_steps > 0 &&
-             acc.non_monotonic_steps * 8 >= std::max<uint64_t>(1, acc.same_outer_steps));
-
-        report.func_summaries[fname] = summary;
-    }
-
-    // Check whether proxy output extents matched full estimated output extents.
-    bool proxy_matches_full_scale = false;
-    if (!pipeline.outputs().empty()) {
-        const FuncNode *out0 = dag.find_node(pipeline.outputs()[0].name());
-        if (out0 && out0->root_bounds.size() == report.proxy_output_extents.size()) {
-            proxy_matches_full_scale = true;
-            for (size_t d = 0; d < out0->root_bounds.size(); ++d) {
-                if (out0->root_bounds[d].extent_est != report.proxy_output_extents[d]) {
-                    proxy_matches_full_scale = false;
-                    break;
-                }
-            }
-        }
-    }
-
-    // Refine dynamic/data-dependent bounds (such as LUTs and histograms) in `dag`.
-    for (FuncNode &node : dag.nodes) {
-        auto sit = report.func_summaries.find(node.name);
-        if (sit == report.func_summaries.end()) {
-            continue;
-        }
-        const FuncTraceSummary &sum = sit->second;
-        bool is_gather_lut = (node.cut_reason == "data_dependent_gather" ||
-                              node.cut_reason == "histogram_scatter");
-
-        if ((proxy_matches_full_scale || is_gather_lut) &&
-            sum.observed_extent.size() == node.root_bounds.size()) {
-            bool updated = false;
-            for (size_t d = 0; d < node.root_bounds.size(); ++d) {
-                if (!node.root_bounds[d].is_constant && sum.observed_extent[d] > 0) {
-                    node.root_bounds[d].min_est = sum.observed_min[d];
-                    node.root_bounds[d].extent_est = sum.observed_extent[d];
-                    updated = true;
-                }
-            }
-            if (updated) {
-                int64_t pts = 1;
-                for (const DimBound &db : node.root_bounds) {
-                    pts *= std::max<int64_t>(1, db.extent_est);
-                }
-                node.estimated_root_points = std::max<int64_t>(1, pts);
-                node.estimated_root_bytes = std::max<int64_t>(
-                    node.bytes_per_point, node.estimated_root_points * node.bytes_per_point);
-            }
-        }
-    }
-
+    finalize_proxy_trace_summaries(pipeline, ctx, dag, report);
     aslog(1) << "ProfileGuided: proxy trace succeeded (" << report.func_summaries.size()
              << " funcs traced" << (ctx.hit_event_cap.load() ? ", capped at 5M events" : "")
              << ")\n";
-
     return report;
 }
 

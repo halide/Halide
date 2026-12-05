@@ -362,16 +362,11 @@ std::string make_temp_suffix() {
     return oss.str();
 }
 
-}  // namespace
-
-std::string compute_cache_key(const Pipeline &pipeline,
-                              const Target &target,
-                              const HardwareProfile &hw,
-                              const PGASOptions &options) {
-    std::ostringstream oss;
-    oss.imbue(std::locale::classic());
-    oss.precision(17);
-
+// Appends target, hardware topology/profile, options, and input_spec digest header.
+void append_cache_environment_header(std::ostringstream &oss,
+                                     const Target &target,
+                                     const HardwareProfile &hw,
+                                     const PGASOptions &options) {
     const Target normalized_target = target
                                          .without_feature(Target::NoRuntime)
                                          .without_feature(Target::UserContext);
@@ -383,9 +378,8 @@ std::string compute_cache_key(const Pipeline &pipeline,
     if (!options.hw_profile_path.empty()) {
         oss << "hw_profile=" << hw.to_json() << "\n";
     } else {
-        // When auto-probing host hardware without an explicit `hw_profile` JSON file,
-        // hash deterministic structural topology/cache/SIMD/GPU parameters rather than
-        // empirical microbenchmark bandwidth/barrier floats so warm cache hits stay stable.
+        // Hash structural hardware topology rather than empirical microbenchmark floats
+        // so auto-probed warm-cache lookups remain invariant to run-to-run bandwidth jitter.
         oss << "hw_topology=" << hw.arch_family << "|"
             << hw.core_topology.performance_cores << "|"
             << hw.core_topology.efficiency_cores << "|"
@@ -404,14 +398,271 @@ std::string compute_cache_key(const Pipeline &pipeline,
     }
     oss << "options=" << options.canonical_cache_string() << "\n";
     append_optional_file_digest(oss, options.input_spec);
+}
 
+// Appends pre-existing user schedule state on `ofn` when partial/refine/retarget mode is active.
+void append_partial_schedule_fingerprint(std::ostringstream &oss, const Function &ofn) {
+    const FuncSchedule &ofs = ofn.schedule();
+    const std::string undef_var = LoopLevel().var_name();
+    const std::string inline_var = LoopLevel::inlined().var_name();
+    const std::string root_var = LoopLevel::root().var_name();
+
+    const LoopLevel &ocl = ofs.compute_level();
+    const LoopLevel &osl = ofs.store_level();
+    const bool has_out_buf = !ofn.output_buffers().empty();
+    if (ocl.var_name() != undef_var && ocl.var_name() != inline_var &&
+        !(has_out_buf && ocl.var_name() == root_var)) {
+        oss << "  in_comp_lvl=" << ocl.func_name() << "." << ocl.var_name() << "\n";
+    }
+    if (osl.var_name() != undef_var && osl.var_name() != inline_var &&
+        !(has_out_buf && osl.var_name() == root_var)) {
+        oss << "  in_store_lvl=" << osl.func_name() << "." << osl.var_name() << "\n";
+    }
+    if (ofs.memory_type() != MemoryType::Auto) {
+        oss << "  in_mem=" << static_cast<int>(ofs.memory_type()) << "\n";
+    }
+
+    const auto &sdims = ofs.storage_dims();
+    const auto &pargs = ofn.args();
+    bool sdim_modified = false;
+    for (size_t di = 0; di < sdims.size(); ++di) {
+        if (sdims[di].alignment.defined() || sdims[di].fold_factor.defined() ||
+            (di < pargs.size() && sdims[di].var != pargs[di])) {
+            sdim_modified = true;
+            break;
+        }
+    }
+    if (sdim_modified) {
+        for (size_t di = 0; di < sdims.size(); ++di) {
+            int arg_pos = -1;
+            for (size_t pi = 0; pi < pargs.size(); ++pi) {
+                if (pargs[pi] == sdims[di].var) {
+                    arg_pos = static_cast<int>(pi);
+                    break;
+                }
+            }
+            oss << "  in_sdim[" << di << "]=arg" << arg_pos << ";align=";
+            append_expr(oss, sdims[di].alignment);
+            oss << ";fold=";
+            append_expr(oss, sdims[di].fold_factor);
+            oss << ":" << (sdims[di].fold_forward ? 1 : 0) << "\n";
+        }
+    }
+
+    auto append_stage_sched = [&](int sidx, const StageSchedule &ss) {
+        if (!ss.touched() && ss.splits().empty() && !ss.atomic() && !ss.allow_race_conditions()) {
+            return;
+        }
+        oss << "  in_stage[" << sidx << "]:touched=" << (ss.touched() ? 1 : 0)
+            << ";atomic=" << (ss.atomic() ? 1 : 0) << ";dims=";
+        for (const Dim &d : ss.dims()) {
+            oss << static_cast<int>(d.for_type) << ":" << static_cast<int>(d.dim_type) << ",";
+        }
+        oss << ";splits=";
+        for (const Split &sp : ss.splits()) {
+            oss << static_cast<int>(sp.split_type) << "(";
+            append_expr(oss, sp.factor);
+            oss << "),";
+        }
+        oss << "\n";
+    };
+    if (ofn.has_pure_definition()) {
+        append_stage_sched(0, ofn.definition().schedule());
+    }
+    for (size_t u = 0; u < ofn.updates().size(); ++u) {
+        append_stage_sched(static_cast<int>(u + 1), ofn.updates()[u].schedule());
+    }
+}
+
+// Appends IR definitions, extern signature, output buffers, estimates, and partial schedule state.
+void append_function_fingerprint(std::ostringstream &oss,
+                                 const Function &fn,
+                                 const std::map<std::string, Function> &orig_env,
+                                 const PGASOptions &options,
+                                 std::set<std::string> &output_buffer_names) {
+    oss << "func=" << fn.name()
+        << ";origin=" << fn.origin_name()
+        << ";dims=" << fn.dimensions()
+        << ";req_dims=" << fn.required_dimensions()
+        << ";outputs=" << fn.outputs() << "\n";
+
+    oss << "  out_types:";
+    for (const Type &t : fn.output_types()) {
+        oss << " " << t;
+    }
+    oss << "\n";
+
+    if (!fn.required_types().empty()) {
+        oss << "  req_types:";
+        for (const Type &t : fn.required_types()) {
+            oss << " " << t;
+        }
+        oss << "\n";
+    }
+
+    oss << "  pure_args:";
+    for (const std::string &a : fn.args()) {
+        oss << " " << a;
+    }
+    oss << "\n";
+
+    if (fn.has_pure_definition()) {
+        append_definition(oss, fn.definition());
+    }
+
+    const auto &updates = fn.updates();
+    if (!updates.empty()) {
+        oss << "  updates(" << updates.size() << "):\n";
+        for (const Definition &upd : updates) {
+            append_definition(oss, upd);
+        }
+    }
+
+    if (fn.has_extern_definition()) {
+        oss << "  extern=" << fn.extern_function_name()
+            << ";mangling=" << static_cast<int>(fn.extern_definition_name_mangling())
+            << ";dev=" << static_cast<int>(fn.extern_function_device_api())
+            << ";proxy=";
+        append_expr(oss, fn.extern_definition_proxy_expr());
+        oss << "\n";
+        const auto &ext_args = fn.extern_arguments();
+        oss << "  extern_args(" << ext_args.size() << "):\n";
+        for (const ExternFuncArgument &ea : ext_args) {
+            oss << "    type=" << static_cast<int>(ea.arg_type) << ";val=";
+            if (ea.is_func() && ea.func.defined()) {
+                oss << Function(ea.func).name();
+            } else if (ea.is_buffer() && ea.buffer.defined()) {
+                oss << ea.buffer.name();
+            } else if (ea.is_image_param() && ea.image_param.defined()) {
+                oss << ea.image_param.name();
+            } else if (ea.is_expr()) {
+                append_expr(oss, ea.expr);
+            }
+            oss << "\n";
+        }
+    }
+
+    const auto &out_bufs = fn.output_buffers();
+    for (size_t i = 0; i < out_bufs.size(); ++i) {
+        if (out_bufs[i].defined()) {
+            output_buffer_names.insert(out_bufs[i].name());
+            oss << "  out_buf[" << i << "]:";
+            append_parameter_metadata(oss, out_bufs[i]);
+        }
+    }
+
+    const auto *estimates_ptr = &fn.schedule().estimates();
+    const auto orig_it = orig_env.find(fn.name());
+    if (estimates_ptr->empty() && orig_it != orig_env.end()) {
+        estimates_ptr = &orig_it->second.schedule().estimates();
+    }
+    if (!estimates_ptr->empty()) {
+        oss << "  func_estimates(" << estimates_ptr->size() << "):\n";
+        for (const Bound &b : *estimates_ptr) {
+            oss << "    var=" << b.var << ";min=";
+            append_expr(oss, b.min);
+            oss << ";ext=";
+            append_expr(oss, b.extent);
+            oss << "\n";
+        }
+    }
+
+    if (options.schedule_mode != ScheduleMode::Full && orig_it != orig_env.end()) {
+        append_partial_schedule_fingerprint(oss, orig_it->second);
+    }
+}
+
+// Rewrites Function, Parameter, Buffer, and Halide `unique_name` counters (`f0`, `_0`, `foo$0`)
+// to deterministic structural ordinals (`F#i`, `P#i`, `B#i`, `U#i`).
+std::string canonicalize_fingerprint_symbols(const std::string &raw,
+                                             const std::vector<std::string> &topo,
+                                             const ParameterAndBufferCollector &collector) {
+    std::map<std::string, std::string> sym_remap;
+    for (size_t idx = 0; idx < topo.size(); ++idx) {
+        sym_remap.emplace(topo[idx], "F#" + std::to_string(idx));
+    }
+    for (size_t idx = 0; idx < collector.params.size(); ++idx) {
+        sym_remap.emplace(collector.params[idx].first, "P#" + std::to_string(idx));
+    }
+    for (size_t idx = 0; idx < collector.buffers.size(); ++idx) {
+        sym_remap.emplace(collector.buffers[idx].first, "B#" + std::to_string(idx));
+    }
+
+    auto is_halide_ident_start = [](char ch) {
+        const auto c = static_cast<unsigned char>(ch);
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || ch == '_';
+    };
+    auto is_halide_ident_cont = [](char ch) {
+        const auto c = static_cast<unsigned char>(ch);
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+               (c >= '0' && c <= '9') || ch == '_' || ch == '$';
+    };
+    auto is_all_digits = [](std::string_view sv) {
+        if (sv.empty()) {
+            return false;
+        }
+        for (char c : sv) {
+            if (c < '0' || c > '9') {
+                return false;
+            }
+        }
+        return true;
+    };
+    auto is_anon_unique_name = [&](const std::string &tok) {
+        const size_t dollar = tok.rfind('$');
+        if (dollar != std::string::npos && dollar > 0 &&
+            is_all_digits(std::string_view(tok).substr(dollar + 1))) {
+            return true;
+        }
+        return tok.size() >= 2 &&
+               (tok[0] == '_' || tok[0] == 'f' || tok[0] == 'v' || tok[0] == 'r' || tok[0] == 'b') &&
+               is_all_digits(std::string_view(tok).substr(1));
+    };
+
+    std::string canonical;
+    canonical.reserve(raw.size());
+    std::map<std::string, size_t> anon_ordinals;
+
+    size_t i = 0;
+    while (i < raw.size()) {
+        if (!is_halide_ident_start(raw[i])) {
+            canonical.push_back(raw[i]);
+            ++i;
+            continue;
+        }
+        const size_t start = i++;
+        while (i < raw.size() && is_halide_ident_cont(raw[i])) {
+            ++i;
+        }
+        const std::string tok = raw.substr(start, i - start);
+        if (const auto sit = sym_remap.find(tok); sit != sym_remap.end()) {
+            canonical += sit->second;
+        } else if (is_anon_unique_name(tok)) {
+            const auto [ait, _] = anon_ordinals.emplace(tok, anon_ordinals.size());
+            canonical += "U#" + std::to_string(ait->second);
+        } else {
+            canonical += tok;
+        }
+    }
+    return canonical;
+}
+
+}  // namespace
+
+std::string compute_cache_key(const Pipeline &pipeline,
+                              const Target &target,
+                              const HardwareProfile &hw,
+                              const PGASOptions &options) {
+    std::ostringstream oss;
+    oss.imbue(std::locale::classic());
+    oss.precision(17);
+
+    append_cache_environment_header(oss, target, hw, options);
     if (!pipeline.defined()) {
         oss << "pipeline=<undefined>\n";
         return sha256_hex(oss.str());
     }
 
-    // Preserve any user-supplied Func::set_estimate metadata from the input
-    // pipeline before stripping all schedule state on the cloned pipeline.
     std::vector<Function> orig_output_funcs;
     for (const Func &f : pipeline.outputs()) {
         orig_output_funcs.push_back(f.function());
@@ -450,178 +701,9 @@ std::string compute_cache_key(const Pipeline &pipeline,
     }
 
     std::set<std::string> output_buffer_names;
-
     oss << "functions(" << topo.size() << "):\n";
     for (const std::string &fname : topo) {
-        const Function &fn = env.at(fname);
-        oss << "func=" << fn.name()
-            << ";origin=" << fn.origin_name()
-            << ";dims=" << fn.dimensions()
-            << ";req_dims=" << fn.required_dimensions()
-            << ";outputs=" << fn.outputs() << "\n";
-
-        oss << "  out_types:";
-        for (const Type &t : fn.output_types()) {
-            oss << " " << t;
-        }
-        oss << "\n";
-
-        if (!fn.required_types().empty()) {
-            oss << "  req_types:";
-            for (const Type &t : fn.required_types()) {
-                oss << " " << t;
-            }
-            oss << "\n";
-        }
-
-        oss << "  pure_args:";
-        for (const std::string &a : fn.args()) {
-            oss << " " << a;
-        }
-        oss << "\n";
-
-        if (fn.has_pure_definition()) {
-            append_definition(oss, fn.definition());
-        }
-
-        const auto &updates = fn.updates();
-        if (!updates.empty()) {
-            oss << "  updates(" << updates.size() << "):\n";
-            for (const Definition &upd : updates) {
-                append_definition(oss, upd);
-            }
-        }
-
-        if (fn.has_extern_definition()) {
-            oss << "  extern=" << fn.extern_function_name()
-                << ";mangling=" << static_cast<int>(fn.extern_definition_name_mangling())
-                << ";dev=" << static_cast<int>(fn.extern_function_device_api())
-                << ";proxy=";
-            append_expr(oss, fn.extern_definition_proxy_expr());
-            oss << "\n";
-            const auto &ext_args = fn.extern_arguments();
-            oss << "  extern_args(" << ext_args.size() << "):\n";
-            for (const ExternFuncArgument &ea : ext_args) {
-                oss << "    type=" << static_cast<int>(ea.arg_type) << ";val=";
-                if (ea.is_func() && ea.func.defined()) {
-                    oss << Function(ea.func).name();
-                } else if (ea.is_buffer() && ea.buffer.defined()) {
-                    oss << ea.buffer.name();
-                } else if (ea.is_image_param() && ea.image_param.defined()) {
-                    oss << ea.image_param.name();
-                } else if (ea.is_expr()) {
-                    append_expr(oss, ea.expr);
-                }
-                oss << "\n";
-            }
-        }
-
-        const auto &out_bufs = fn.output_buffers();
-        for (size_t i = 0; i < out_bufs.size(); ++i) {
-            if (out_bufs[i].defined()) {
-                output_buffer_names.insert(out_bufs[i].name());
-                oss << "  out_buf[" << i << "]:";
-                append_parameter_metadata(oss, out_bufs[i]);
-            }
-        }
-
-        const auto *estimates_ptr = &fn.schedule().estimates();
-        if (estimates_ptr->empty()) {
-            const auto orig_it = orig_env.find(fname);
-            if (orig_it != orig_env.end()) {
-                estimates_ptr = &orig_it->second.schedule().estimates();
-            }
-        }
-        if (!estimates_ptr->empty()) {
-            oss << "  func_estimates(" << estimates_ptr->size() << "):\n";
-            for (const Bound &b : *estimates_ptr) {
-                oss << "    var=" << b.var << ";min=";
-                append_expr(oss, b.min);
-                oss << ";ext=";
-                append_expr(oss, b.extent);
-                oss << "\n";
-            }
-        }
-
-        // When partial/refine/retarget mode is active, include any pre-existing schedule
-        // state on `orig_env` in the cache fingerprint so edits to partial user schedules
-        // automatically invalidate stale cache entries.
-        if (options.schedule_mode != ScheduleMode::Full) {
-            const auto orig_it = orig_env.find(fname);
-            if (orig_it != orig_env.end()) {
-                const Function &ofn = orig_it->second;
-                const FuncSchedule &ofs = ofn.schedule();
-                const std::string undef_var = LoopLevel().var_name();
-                const std::string inline_var = LoopLevel::inlined().var_name();
-                const std::string root_var = LoopLevel::root().var_name();
-                const LoopLevel &ocl = ofs.compute_level();
-                const LoopLevel &osl = ofs.store_level();
-                const bool nondefault_cl = (ocl.var_name() != undef_var &&
-                                            ocl.var_name() != inline_var &&
-                                            !(ofn.output_buffers().size() > 0 && ocl.var_name() == root_var));
-                const bool nondefault_sl = (osl.var_name() != undef_var &&
-                                            osl.var_name() != inline_var &&
-                                            !(ofn.output_buffers().size() > 0 && osl.var_name() == root_var));
-                if (nondefault_cl) {
-                    oss << "  in_comp_lvl=" << ocl.func_name() << "." << ocl.var_name() << "\n";
-                }
-                if (nondefault_sl) {
-                    oss << "  in_store_lvl=" << osl.func_name() << "." << osl.var_name() << "\n";
-                }
-                if (ofs.memory_type() != MemoryType::Auto) {
-                    oss << "  in_mem=" << static_cast<int>(ofs.memory_type()) << "\n";
-                }
-                const auto &sdims = ofs.storage_dims();
-                const auto &pargs = ofn.args();
-                bool sdim_modified = false;
-                for (size_t di = 0; di < sdims.size(); ++di) {
-                    if (sdims[di].alignment.defined() || sdims[di].fold_factor.defined() ||
-                        (di < pargs.size() && sdims[di].var != pargs[di])) {
-                        sdim_modified = true;
-                        break;
-                    }
-                }
-                if (sdim_modified) {
-                    for (size_t di = 0; di < sdims.size(); ++di) {
-                        int arg_pos = -1;
-                        for (size_t pi = 0; pi < pargs.size(); ++pi) {
-                            if (pargs[pi] == sdims[di].var) {
-                                arg_pos = static_cast<int>(pi);
-                                break;
-                            }
-                        }
-                        oss << "  in_sdim[" << di << "]=arg" << arg_pos << ";align=";
-                        append_expr(oss, sdims[di].alignment);
-                        oss << ";fold=";
-                        append_expr(oss, sdims[di].fold_factor);
-                        oss << ":" << (sdims[di].fold_forward ? 1 : 0) << "\n";
-                    }
-                }
-                auto append_stage_sched = [&](int sidx, const StageSchedule &ss) {
-                    if (!ss.touched() && ss.splits().empty() && !ss.atomic() && !ss.allow_race_conditions()) {
-                        return;
-                    }
-                    oss << "  in_stage[" << sidx << "]:touched=" << (ss.touched() ? 1 : 0)
-                        << ";atomic=" << (ss.atomic() ? 1 : 0) << ";dims=";
-                    for (const Dim &d : ss.dims()) {
-                        oss << static_cast<int>(d.for_type) << ":" << static_cast<int>(d.dim_type) << ",";
-                    }
-                    oss << ";splits=";
-                    for (const Split &sp : ss.splits()) {
-                        oss << static_cast<int>(sp.split_type) << "(";
-                        append_expr(oss, sp.factor);
-                        oss << "),";
-                    }
-                    oss << "\n";
-                };
-                if (ofn.has_pure_definition()) {
-                    append_stage_sched(0, ofn.definition().schedule());
-                }
-                for (size_t u = 0; u < ofn.updates().size(); ++u) {
-                    append_stage_sched(static_cast<int>(u + 1), ofn.updates()[u].schedule());
-                }
-            }
-        }
+        append_function_fingerprint(oss, env.at(fname), orig_env, options, output_buffer_names);
     }
 
     const std::vector<Argument> inferred_args = unscheduled.infer_arguments();
@@ -690,87 +772,7 @@ std::string compute_cache_key(const Pipeline &pipeline,
         oss << "\n";
     }
 
-    // Canonicalize Function, Parameter, Buffer, and Halide unique_name symbols
-    // (`f0`, `_0`, `repeat_edge$0`, etc.) to deterministic structural ordinals so
-    // identical pipeline constructions produce the exact same SHA-256 key across
-    // repeated constructions or separate processes.
-    std::map<std::string, std::string> sym_remap;
-    for (size_t idx = 0; idx < topo.size(); ++idx) {
-        sym_remap.emplace(topo[idx], "F#" + std::to_string(idx));
-    }
-    for (size_t idx = 0; idx < collector.params.size(); ++idx) {
-        sym_remap.emplace(collector.params[idx].first, "P#" + std::to_string(idx));
-    }
-    for (size_t idx = 0; idx < collector.buffers.size(); ++idx) {
-        sym_remap.emplace(collector.buffers[idx].first, "B#" + std::to_string(idx));
-    }
-
-    const std::string raw = oss.str();
-    std::string canonical;
-    canonical.reserve(raw.size());
-    std::map<std::string, size_t> anon_ordinals;
-
-    auto is_halide_ident_start = [](char ch) {
-        const auto c = static_cast<unsigned char>(ch);
-        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || ch == '_';
-    };
-    auto is_halide_ident_cont = [](char ch) {
-        const auto c = static_cast<unsigned char>(ch);
-        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-               (c >= '0' && c <= '9') || ch == '_' || ch == '$';
-    };
-    auto is_all_digits = [](std::string_view sv) {
-        if (sv.empty()) {
-            return false;
-        }
-        for (char c : sv) {
-            if (c < '0' || c > '9') {
-                return false;
-            }
-        }
-        return true;
-    };
-    auto is_anon_unique_name = [&](const std::string &tok) {
-        const size_t dollar = tok.rfind('$');
-        if (dollar != std::string::npos && dollar > 0 &&
-            is_all_digits(std::string_view(tok).substr(dollar + 1))) {
-            return true;
-        }
-        if (tok.size() >= 2 &&
-            (tok[0] == '_' || tok[0] == 'f' || tok[0] == 'v' || tok[0] == 'r' || tok[0] == 'b') &&
-            is_all_digits(std::string_view(tok).substr(1))) {
-            return true;
-        }
-        return false;
-    };
-
-    size_t i = 0;
-    while (i < raw.size()) {
-        if (is_halide_ident_start(raw[i])) {
-            const size_t start = i;
-            ++i;
-            while (i < raw.size() && is_halide_ident_cont(raw[i])) {
-                ++i;
-            }
-            const std::string tok = raw.substr(start, i - start);
-            const auto sit = sym_remap.find(tok);
-            if (sit != sym_remap.end()) {
-                canonical += sit->second;
-            } else if (is_anon_unique_name(tok)) {
-                auto [ait, inserted] = anon_ordinals.emplace(tok, anon_ordinals.size());
-                (void)inserted;
-                canonical += "U#";
-                canonical += std::to_string(ait->second);
-            } else {
-                canonical += tok;
-            }
-        } else {
-            canonical.push_back(raw[i]);
-            ++i;
-        }
-    }
-
-    return sha256_hex(canonical);
+    return sha256_hex(canonicalize_fingerprint_symbols(oss.str(), topo, collector));
 }
 
 bool try_load_cached_schedule(const std::string &cache_dir,

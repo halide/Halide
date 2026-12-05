@@ -119,6 +119,7 @@ constexpr uint32_t small_sigma1(uint32_t x) {
     return rotr32(x, 17u) ^ rotr32(x, 19u) ^ (x >> 10u);
 }
 
+// Compresses one 64-byte big-endian message block into the 256-bit state `state[0..7]` in place.
 constexpr void sha256_compress_block(uint32_t state[8], const uint8_t block[64]) {
     uint32_t w[64] = {};
     for (int t = 0; t < 16; ++t) {
@@ -164,9 +165,21 @@ constexpr void sha256_compress_block(uint32_t state[8], const uint8_t block[64])
     state[7] += h;
 }
 
-// Compile-time sanity checks against NIST FIPS 180-4 test vectors:
-//   sha256("")    == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-//   sha256("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+// Formats an 8-word big-endian SHA-256 state as a 64-character lowercase hex string.
+std::string format_sha256_digest_hex(const uint32_t state[8]) {
+    constexpr char kHexDigits[] = "0123456789abcdef";
+    std::string hex(64, '0');
+    for (int i = 0; i < 8; ++i) {
+        const uint32_t word = state[i];
+        for (int nib = 0; nib < 8; ++nib) {
+            const uint32_t shift = static_cast<uint32_t>((7 - nib) * 4);
+            hex[i * 8 + nib] = kHexDigits[(word >> shift) & 0x0fu];
+        }
+    }
+    return hex;
+}
+
+// Evaluates single-block SHA-256 (`len < 56`) at compile time for NIST FIPS 180-4 self-tests.
 constexpr Sha256State sha256_short_constexpr(const char *msg, size_t len) {
     Sha256State state = kSha256InitialState;
     uint8_t block[64] = {};
@@ -257,17 +270,7 @@ std::string Sha256Hasher::finalize_hex() {
         block_[56 + i] = static_cast<uint8_t>((total_bits >> (56 - 8 * i)) & 0xffu);
     }
     sha256_compress_block(state_, block_);
-
-    constexpr char kHexDigits[] = "0123456789abcdef";
-    std::string hex(64, '0');
-    for (int i = 0; i < 8; ++i) {
-        const uint32_t word = state_[i];
-        for (int nib = 0; nib < 8; ++nib) {
-            const uint32_t shift = static_cast<uint32_t>((7 - nib) * 4);
-            hex[i * 8 + nib] = kHexDigits[(word >> shift) & 0x0fu];
-        }
-    }
-    return hex;
+    return format_sha256_digest_hex(state_);
 }
 
 std::string sha256_hex(const void *data, size_t size) {

@@ -16,11 +16,64 @@ namespace PGAS {
 
 namespace {
 
+// Formats `<section>.<key>` for diagnostic messages, or `<key>` when `section` is empty.
 std::string qualify_field(const char *section, const char *key) {
     if (section && section[0] != '\0') {
         return std::string(section) + "." + key;
     }
     return key;
+}
+
+constexpr bool is_utf16_high_surrogate(uint32_t cp) {
+    return cp >= 0xD800U && cp <= 0xDBFFU;
+}
+
+constexpr bool is_utf16_low_surrogate(uint32_t cp) {
+    return cp >= 0xDC00U && cp <= 0xDFFFU;
+}
+
+// Combines a validated UTF-16 high/low surrogate pair into its supplementary Unicode scalar value.
+constexpr uint32_t decode_utf16_surrogate_pair(uint32_t high, uint32_t low) {
+    return 0x10000U + (((high - 0xD800U) << 10) | (low - 0xDC00U));
+}
+
+// Parses `token` as a locale-independent finite IEEE-754 double into `*out`; returns false on overflow/malformed input.
+bool parse_finite_double_token(const std::string &token, double *out) {
+    std::istringstream iss(token);
+    iss.imbue(std::locale::classic());
+    double d = 0.0;
+    iss >> d;
+    if (iss.fail() || !iss.eof() || !std::isfinite(d)) {
+        return false;
+    }
+    *out = d;
+    return true;
+}
+
+// Populates exact `uint_val` / `int_val` fields on `*val` when `token` is an integer literal within 64-bit bounds.
+void populate_exact_integer_fields(const std::string &token, bool negative, JsonValue *val) {
+    std::istringstream iss(token);
+    iss.imbue(std::locale::classic());
+    if (negative) {
+        int64_t s = 0;
+        iss >> s;
+        if (!iss.fail() && iss.eof()) {
+            val->int_val = s;
+            val->has_int = true;
+        }
+        return;
+    }
+
+    uint64_t u = 0;
+    iss >> u;
+    if (!iss.fail() && iss.eof()) {
+        val->uint_val = u;
+        val->has_uint = true;
+        if (u <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+            val->int_val = static_cast<int64_t>(u);
+            val->has_int = true;
+        }
+    }
 }
 
 }  // namespace
@@ -108,6 +161,7 @@ uint32_t JsonParser::parse_hex4() {
     return value;
 }
 
+// Encodes Unicode scalar value `cp` as 1-4 UTF-8 bytes and appends them to `out`.
 void JsonParser::append_utf8(std::string &out, uint32_t cp) {
     if (cp <= 0x7FU) {
         out.push_back(static_cast<char>(cp));
@@ -126,6 +180,7 @@ void JsonParser::append_utf8(std::string &out, uint32_t cp) {
     }
 }
 
+// Consumes a double-quoted JSON string literal at `pos_` and returns its unescaped UTF-8 contents.
 std::string JsonParser::parse_raw_string() {
     if (peek() != '"') {
         fail("expected string literal");
@@ -173,20 +228,20 @@ std::string JsonParser::parse_raw_string() {
             break;
         case 'u': {
             uint32_t cp = parse_hex4();
-            if (cp >= 0xD800U && cp <= 0xDBFFU) {
-                if (pos_ + 1 < src_.size() && src_[pos_] == '\\' && src_[pos_ + 1] == 'u') {
-                    advance();
-                    advance();
-                    uint32_t low = parse_hex4();
-                    if (low < 0xDC00U || low > 0xDFFFU) {
-                        fail("invalid UTF-16 low surrogate in string literal");
-                    }
-                    cp = 0x10000U + (((cp - 0xD800U) << 10) | (low - 0xDC00U));
-                } else {
+            if (is_utf16_low_surrogate(cp)) {
+                fail("unpaired UTF-16 low surrogate in string literal");
+            }
+            if (is_utf16_high_surrogate(cp)) {
+                if (pos_ + 1 >= src_.size() || src_[pos_] != '\\' || src_[pos_ + 1] != 'u') {
                     fail("unpaired UTF-16 high surrogate in string literal");
                 }
-            } else if (cp >= 0xDC00U && cp <= 0xDFFFU) {
-                fail("unpaired UTF-16 low surrogate in string literal");
+                advance();
+                advance();
+                const uint32_t low = parse_hex4();
+                if (!is_utf16_low_surrogate(low)) {
+                    fail("invalid UTF-16 low surrogate in string literal");
+                }
+                cp = decode_utf16_surrogate_pair(cp, low);
             }
             append_utf8(out, cp);
             break;
@@ -198,11 +253,11 @@ std::string JsonParser::parse_raw_string() {
     fail("unterminated string literal");
 }
 
+// Consumes an RFC 8259 JSON number at `pos_`, populating `num_val` and exact 64-bit integer representations when applicable.
 JsonValue JsonParser::parse_number() {
-    size_t start = pos_;
-    bool negative = false;
-    if (peek() == '-') {
-        negative = true;
+    const size_t start = pos_;
+    const bool negative = (peek() == '-');
+    if (negative) {
         advance();
     }
 
@@ -246,47 +301,16 @@ JsonValue JsonParser::parse_number() {
         }
     }
 
-    std::string token = src_.substr(start, pos_ - start);
+    const std::string token = src_.substr(start, pos_ - start);
     JsonValue val;
     val.type = JsonType::Number;
 
-    {
-        std::istringstream iss(token);
-        iss.imbue(std::locale::classic());
-        double d = 0.0;
-        iss >> d;
-        if (iss.fail() || !iss.eof() || !std::isfinite(d)) {
-            fail("numeric literal out of range: " + token);
-        }
-        val.num_val = d;
+    if (!parse_finite_double_token(token, &val.num_val)) {
+        fail("numeric literal out of range: " + token);
     }
-
     if (!is_float_syntax) {
-        if (!negative) {
-            std::istringstream iss(token);
-            iss.imbue(std::locale::classic());
-            uint64_t u = 0;
-            iss >> u;
-            if (!iss.fail() && iss.eof()) {
-                val.uint_val = u;
-                val.has_uint = true;
-                if (u <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
-                    val.int_val = static_cast<int64_t>(u);
-                    val.has_int = true;
-                }
-            }
-        } else {
-            std::istringstream iss(token);
-            iss.imbue(std::locale::classic());
-            int64_t s = 0;
-            iss >> s;
-            if (!iss.fail() && iss.eof()) {
-                val.int_val = s;
-                val.has_int = true;
-            }
-        }
+        populate_exact_integer_fields(token, negative, &val);
     }
-
     return val;
 }
 

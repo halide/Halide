@@ -673,37 +673,14 @@ int int_log2_floor(int v) {
     return lg;
 }
 
-}  // namespace
-
-DAGInfo analyze_dag(const Pipeline &pipeline,
-                    const Target &target,
-                    const HardwareProfile &hw,
-                    const PGASTuningConfig &tuning) {
-    (void)target;
-    user_assert(pipeline.defined()) << "analyze_dag: pipeline is undefined\n";
-
-    DAGInfo dag;
-    Pipeline mutable_pipe = pipeline;
-    dag.inferred_args = mutable_pipe.infer_arguments();
-
-    std::vector<Function> outputs;
-    std::set<std::string> output_names;
-    for (const Func &out_func : pipeline.outputs()) {
-        outputs.push_back(out_func.function());
-        output_names.insert(out_func.name());
-    }
-
-    // Match Pipeline::get_func(index) environment and topological ordering 1-to-1.
-    std::map<std::string, Function> env;
-    for (const Function &f : outputs) {
-        std::map<std::string, Function> more_funcs = find_transitive_calls(f);
-        env.insert(more_funcs.begin(), more_funcs.end());
-    }
-    std::vector<std::string> order = topological_order(outputs, env);
-
+// Initializes topological `FuncNode` entries and name-to-index maps from `order` and `env`.
+void initialize_topological_nodes(const std::vector<std::string> &order,
+                                  const std::map<std::string, Function> &env,
+                                  const std::set<std::string> &output_names,
+                                  DAGInfo &dag,
+                                  std::unordered_map<std::string, int> &lookup_index) {
     const int num_nodes = static_cast<int>(order.size());
     dag.nodes.resize(num_nodes);
-    std::unordered_map<std::string, int> lookup_index;
 
     for (int i = 0; i < num_nodes; ++i) {
         FunctionPtr ptr = env.find(order[i])->second.get_contents();
@@ -730,29 +707,152 @@ DAGInfo analyze_dag(const Pipeline &pipeline,
         lookup_index[node.name] = i;
         lookup_index[order[i]] = i;
     }
+}
 
-    const int64_t default_spatial_ext = std::max<int64_t>(1, tuning.dag.default_spatial_extent);
-    Scope<Interval> param_scope = build_parameter_scope(outputs, pipeline.requirements(), default_spatial_ext);
-    FuncValueBounds func_val_bounds = build_safe_func_value_bounds(order, env);
+// Resolves `DimBound` for dimension `d` of `node` by cascading explicit `Func::bound()`,
+// output buffer constraints, `set_estimate()`, downstream `boxes_required`, and update `boxes_provided`.
+DimBound resolve_func_dim_bound(const Function &fn,
+                                int d,
+                                int dims,
+                                int64_t default_spatial_ext,
+                                const Scope<Interval> &param_scope,
+                                const Box *propagated_req_box,
+                                const Box &update_provided_box) {
+    const std::string &var = fn.args()[d];
+    const auto &sched_bounds = fn.schedule().bounds();
+    const auto &sched_estimates = fn.schedule().estimates();
+    const auto &out_bufs = fn.output_buffers();
 
-    // Propagate bounds from outputs backward to producers in reverse topological order.
+    std::optional<int64_t> resolved_min;
+    std::optional<int64_t> resolved_ext;
+    bool min_is_const = false;
+    bool ext_is_const = false;
+
+    if (auto sb_it = sched_bounds.find(var); sb_it != sched_bounds.end()) {
+        if (auto cm = try_eval_const_i64(sb_it->second.min)) {
+            resolved_min = *cm;
+            min_is_const = true;
+        } else if (auto em = try_eval_estimated_i64(sb_it->second.min, param_scope, false)) {
+            resolved_min = *em;
+        }
+        if (auto ce = try_eval_const_i64(sb_it->second.extent)) {
+            resolved_ext = std::max<int64_t>(1, *ce);
+            ext_is_const = true;
+        } else if (auto ee = try_eval_estimated_i64(sb_it->second.extent, param_scope, true)) {
+            resolved_ext = std::max<int64_t>(1, *ee);
+        }
+    }
+
+    if (!out_bufs.empty() && d < out_bufs[0].dimensions()) {
+        const Parameter &ob = out_bufs[0];
+        if (ob.buffer().defined()) {
+            resolved_min = ob.buffer().dim(d).min();
+            resolved_ext = std::max<int64_t>(1, ob.buffer().dim(d).extent());
+            min_is_const = true;
+            ext_is_const = true;
+        } else {
+            if (!resolved_min) {
+                if (auto cm = try_eval_const_i64(ob.min_constraint(d))) {
+                    resolved_min = *cm;
+                    min_is_const = true;
+                } else {
+                    resolved_min = try_eval_estimated_i64(ob.min_constraint(d), param_scope, false);
+                }
+            }
+            if (!resolved_ext) {
+                if (auto ce = try_eval_const_i64(ob.extent_constraint(d))) {
+                    resolved_ext = std::max<int64_t>(1, *ce);
+                    ext_is_const = true;
+                } else if (auto ee = try_eval_estimated_i64(ob.extent_constraint(d), param_scope, true)) {
+                    resolved_ext = std::max<int64_t>(1, *ee);
+                }
+            }
+        }
+    }
+
+    if (!resolved_min || !resolved_ext) {
+        for (int e_idx = static_cast<int>(sched_estimates.size()) - 1; e_idx >= 0; --e_idx) {
+            if (sched_estimates[e_idx].var != var) {
+                continue;
+            }
+            if (!resolved_min && sched_estimates[e_idx].min.defined()) {
+                resolved_min = try_eval_estimated_i64(sched_estimates[e_idx].min, param_scope, false);
+            }
+            if (!resolved_ext && sched_estimates[e_idx].extent.defined()) {
+                if (auto ee = try_eval_estimated_i64(sched_estimates[e_idx].extent, param_scope, true)) {
+                    resolved_ext = std::max<int64_t>(1, *ee);
+                }
+            }
+            if (resolved_min && resolved_ext) {
+                break;
+            }
+        }
+        if ((!resolved_min || !resolved_ext) && !out_bufs.empty() && d < out_bufs[0].dimensions()) {
+            const Parameter &ob = out_bufs[0];
+            if (!resolved_min) {
+                resolved_min = try_eval_estimated_i64(ob.min_constraint_estimate(d), param_scope, false);
+            }
+            if (!resolved_ext) {
+                if (auto ee = try_eval_estimated_i64(ob.extent_constraint_estimate(d), param_scope, true)) {
+                    resolved_ext = std::max<int64_t>(1, *ee);
+                }
+            }
+        }
+    }
+
+    auto apply_interval_fallback = [&](const Interval &iv) {
+        auto bmin = try_eval_estimated_i64(iv.min, param_scope, false);
+        auto bmax = try_eval_estimated_i64(iv.max, param_scope, true);
+        if (bmin && bmax && *bmax >= *bmin && (*bmax - *bmin + 1) <= kMaxSaneDimExtent) {
+            if (!resolved_min) {
+                resolved_min = *bmin;
+            }
+            if (!resolved_ext) {
+                resolved_ext = *bmax - *bmin + 1;
+            }
+        }
+    };
+
+    if ((!resolved_min || !resolved_ext) && propagated_req_box != nullptr &&
+        static_cast<size_t>(d) < propagated_req_box->size()) {
+        apply_interval_fallback((*propagated_req_box)[d]);
+    }
+    if ((!resolved_min || !resolved_ext) && static_cast<size_t>(d) < update_provided_box.size()) {
+        apply_interval_fallback(update_provided_box[d]);
+    }
+
+    DimBound db;
+    db.var = var;
+    db.min_est = resolved_min.value_or(0);
+    db.extent_est = std::clamp<int64_t>(
+        resolved_ext.value_or(default_extent_for_dim(var, d, dims, default_spatial_ext)),
+        1, kMaxSaneDimExtent);
+    db.is_constant = (min_is_const && ext_is_const);
+    db.is_rvar = false;
+    return db;
+}
+
+// Propagates `root_bounds` and `estimated_root_bytes` backward from outputs to producers.
+void propagate_root_bounds_backward(const std::vector<std::string> &order,
+                                    int64_t default_spatial_ext,
+                                    const Scope<Interval> &param_scope,
+                                    const FuncValueBounds &func_val_bounds,
+                                    DAGInfo &dag) {
+    const int num_nodes = static_cast<int>(dag.nodes.size());
     std::map<std::string, Box> required_boxes;
+
     for (int i = num_nodes - 1; i >= 0; --i) {
         FuncNode &node = dag.nodes[i];
         const Function &fn = node.func;
-        const auto &f_args = fn.args();
-        const int dims = static_cast<int>(f_args.size());
+        const int dims = static_cast<int>(fn.args().size());
         node.root_bounds.resize(dims);
 
-        const auto &sched_bounds = fn.schedule().bounds();
-        const auto &sched_estimates = fn.schedule().estimates();
-        const auto &out_bufs = fn.output_buffers();
         auto req_it = required_boxes.find(node.name);
         if (req_it == required_boxes.end() && order[i] != node.name) {
             req_it = required_boxes.find(order[i]);
         }
+        const Box *req_box_ptr = (req_it != required_boxes.end()) ? &req_it->second : nullptr;
 
-        // Also inspect update LHS boxes_provided to bound scatter/LUT producers when consumer uses gather.
         Box update_provided_box;
         if (!node.is_extern && !fn.updates().empty()) {
             for (const Definition &upd : fn.updates()) {
@@ -771,176 +871,22 @@ DAGInfo analyze_dag(const Pipeline &pipeline,
             }
         }
 
-        for (int d = 0; d < dims; ++d) {
-            const std::string &var = f_args[d];
-            DimBound db;
-            db.var = var;
-            db.is_rvar = false;
-
-            std::optional<int64_t> resolved_min;
-            std::optional<int64_t> resolved_ext;
-            bool min_is_const = false;
-            bool ext_is_const = false;
-
-            // 1. Explicit Func::bound().
-            auto sb_it = sched_bounds.find(var);
-            if (sb_it != sched_bounds.end()) {
-                if (auto cm = try_eval_const_i64(sb_it->second.min)) {
-                    resolved_min = *cm;
-                    min_is_const = true;
-                } else if (auto em = try_eval_estimated_i64(sb_it->second.min, param_scope, false)) {
-                    resolved_min = *em;
-                }
-                if (auto ce = try_eval_const_i64(sb_it->second.extent)) {
-                    resolved_ext = std::max<int64_t>(1, *ce);
-                    ext_is_const = true;
-                } else if (auto ee = try_eval_estimated_i64(sb_it->second.extent, param_scope, true)) {
-                    resolved_ext = std::max<int64_t>(1, *ee);
-                }
-            }
-
-            // 2. Output buffer constraints / bound buffers.
-            if (!out_bufs.empty() && d < out_bufs[0].dimensions()) {
-                const Parameter &ob = out_bufs[0];
-                if (ob.buffer().defined()) {
-                    resolved_min = ob.buffer().dim(d).min();
-                    resolved_ext = std::max<int64_t>(1, ob.buffer().dim(d).extent());
-                    min_is_const = true;
-                    ext_is_const = true;
-                } else {
-                    if (!resolved_min) {
-                        if (auto cm = try_eval_const_i64(ob.min_constraint(d))) {
-                            resolved_min = *cm;
-                            min_is_const = true;
-                        } else if (auto em = try_eval_estimated_i64(ob.min_constraint(d), param_scope, false)) {
-                            resolved_min = *em;
-                        }
-                    }
-                    if (!resolved_ext) {
-                        if (auto ce = try_eval_const_i64(ob.extent_constraint(d))) {
-                            resolved_ext = std::max<int64_t>(1, *ce);
-                            ext_is_const = true;
-                        } else if (auto ee = try_eval_estimated_i64(ob.extent_constraint(d), param_scope, true)) {
-                            resolved_ext = std::max<int64_t>(1, *ee);
-                        }
-                    }
-                }
-            }
-
-            // 3. Explicit Func::set_estimate() or OutputImageParam estimates (last wins).
-            if (!resolved_min || !resolved_ext) {
-                for (int e_idx = static_cast<int>(sched_estimates.size()) - 1; e_idx >= 0; --e_idx) {
-                    if (sched_estimates[e_idx].var != var) {
-                        continue;
-                    }
-                    if (!resolved_min && sched_estimates[e_idx].min.defined()) {
-                        resolved_min = try_eval_estimated_i64(sched_estimates[e_idx].min, param_scope, false);
-                    }
-                    if (!resolved_ext && sched_estimates[e_idx].extent.defined()) {
-                        if (auto ee = try_eval_estimated_i64(sched_estimates[e_idx].extent, param_scope, true)) {
-                            resolved_ext = std::max<int64_t>(1, *ee);
-                        }
-                    }
-                    if (resolved_min && resolved_ext) {
-                        break;
-                    }
-                }
-                if ((!resolved_min || !resolved_ext) && !out_bufs.empty() && d < out_bufs[0].dimensions()) {
-                    const Parameter &ob = out_bufs[0];
-                    if (!resolved_min) {
-                        resolved_min = try_eval_estimated_i64(ob.min_constraint_estimate(d), param_scope, false);
-                    }
-                    if (!resolved_ext) {
-                        if (auto ee = try_eval_estimated_i64(ob.extent_constraint_estimate(d), param_scope, true)) {
-                            resolved_ext = std::max<int64_t>(1, *ee);
-                        }
-                    }
-                }
-            }
-
-            // 4. Propagated boxes_required from downstream consumers.
-            if ((!resolved_min || !resolved_ext) && req_it != required_boxes.end() &&
-                static_cast<size_t>(d) < req_it->second.size()) {
-                const Interval &iv = req_it->second[d];
-                auto bmin = try_eval_estimated_i64(iv.min, param_scope, false);
-                auto bmax = try_eval_estimated_i64(iv.max, param_scope, true);
-                if (bmin && bmax && *bmax >= *bmin && (*bmax - *bmin + 1) <= kMaxSaneDimExtent) {
-                    if (!resolved_min) {
-                        resolved_min = *bmin;
-                    }
-                    if (!resolved_ext) {
-                        resolved_ext = *bmax - *bmin + 1;
-                    }
-                }
-            }
-
-            // 5. Update boxes_provided fallback (e.g., histogram bins [0, 255]).
-            if ((!resolved_min || !resolved_ext) && static_cast<size_t>(d) < update_provided_box.size()) {
-                const Interval &iv = update_provided_box[d];
-                auto pmin = try_eval_estimated_i64(iv.min, param_scope, false);
-                auto pmax = try_eval_estimated_i64(iv.max, param_scope, true);
-                if (pmin && pmax && *pmax >= *pmin && (*pmax - *pmin + 1) <= kMaxSaneDimExtent) {
-                    if (!resolved_min) {
-                        resolved_min = *pmin;
-                    }
-                    if (!resolved_ext) {
-                        resolved_ext = *pmax - *pmin + 1;
-                    }
-                }
-            }
-
-            db.min_est = resolved_min.value_or(0);
-            db.extent_est = std::clamp<int64_t>(
-                resolved_ext.value_or(default_extent_for_dim(var, d, dims, default_spatial_ext)),
-                1,
-                kMaxSaneDimExtent);
-            db.is_constant = (min_is_const && ext_is_const);
-            node.root_bounds[d] = db;
-        }
-
         int64_t pts = 1;
-        for (const DimBound &db : node.root_bounds) {
-            pts = saturating_mul_i64(pts, std::max<int64_t>(1, db.extent_est));
+        for (int d = 0; d < dims; ++d) {
+            node.root_bounds[d] = resolve_func_dim_bound(
+                fn, d, dims, default_spatial_ext, param_scope, req_box_ptr, update_provided_box);
+            pts = saturating_mul_i64(pts, std::max<int64_t>(1, node.root_bounds[d].extent_est));
         }
         node.estimated_root_points = std::max<int64_t>(1, pts);
         node.estimated_root_bytes = std::max<int64_t>(
             node.bytes_per_point, saturating_mul_i64(node.estimated_root_points, node.bytes_per_point));
 
-        // Propagate boxes_required through all stages of this node to its producers.
         Scope<Interval> pure_scope;
         pure_scope.set_containing_scope(&param_scope);
         for (const DimBound &db : node.root_bounds) {
             pure_scope.push(db.var, Interval(clamp_i32_expr(db.min_est),
                                              clamp_i32_expr(db.min_est + db.extent_est - 1)));
         }
-
-        auto propagate_def_boxes = [&](const Definition &def) {
-            if (!def.defined()) {
-                return;
-            }
-            Scope<Interval> stage_scope;
-            stage_scope.set_containing_scope(&pure_scope);
-            for (const ReductionVariable &rv : def.schedule().rvars()) {
-                int64_t rmin = try_eval_estimated_i64(rv.min, stage_scope, false).value_or(0);
-                int64_t rext = std::max<int64_t>(
-                    1, try_eval_estimated_i64(rv.extent, stage_scope, true).value_or(16));
-                stage_scope.push(rv.var, Interval(clamp_i32_expr(rmin),
-                                                  clamp_i32_expr(rmin + rext - 1)));
-            }
-            for (const Expr &v : def.values()) {
-                if (v.defined()) {
-                    merge_box_map(required_boxes, boxes_required(v, stage_scope, func_val_bounds));
-                }
-            }
-            for (const Expr &a : def.args()) {
-                if (a.defined()) {
-                    merge_box_map(required_boxes, boxes_required(a, stage_scope, func_val_bounds));
-                }
-            }
-            if (def.predicate().defined()) {
-                merge_box_map(required_boxes, boxes_required(def.predicate(), stage_scope, func_val_bounds));
-            }
-        };
 
         if (node.is_extern) {
             if (fn.extern_definition_proxy_expr().defined()) {
@@ -968,20 +914,378 @@ DAGInfo analyze_dag(const Pipeline &pipeline,
                     merge_box_map(required_boxes, single_map);
                 }
             }
-        } else {
-            propagate_def_boxes(fn.definition());
-            for (const Definition &upd : fn.updates()) {
-                propagate_def_boxes(upd);
+            continue;
+        }
+
+        auto propagate_def_boxes = [&](const Definition &def) {
+            if (!def.defined()) {
+                return;
+            }
+            Scope<Interval> stage_scope;
+            stage_scope.set_containing_scope(&pure_scope);
+            for (const ReductionVariable &rv : def.schedule().rvars()) {
+                int64_t rmin = try_eval_estimated_i64(rv.min, stage_scope, false).value_or(0);
+                int64_t rext = std::max<int64_t>(1, try_eval_estimated_i64(rv.extent, stage_scope, true).value_or(16));
+                stage_scope.push(rv.var, Interval(clamp_i32_expr(rmin), clamp_i32_expr(rmin + rext - 1)));
+            }
+            for (const Expr &v : def.values()) {
+                if (v.defined()) {
+                    merge_box_map(required_boxes, boxes_required(v, stage_scope, func_val_bounds));
+                }
+            }
+            for (const Expr &a : def.args()) {
+                if (a.defined()) {
+                    merge_box_map(required_boxes, boxes_required(a, stage_scope, func_val_bounds));
+                }
+            }
+            if (def.predicate().defined()) {
+                merge_box_map(required_boxes, boxes_required(def.predicate(), stage_scope, func_val_bounds));
+            }
+        };
+
+        propagate_def_boxes(fn.definition());
+        for (const Definition &upd : fn.updates()) {
+            propagate_def_boxes(upd);
+        }
+    }
+}
+
+// Populates `StageAnalysis` and incoming `EdgeFootprint`s for an extern `FuncNode`.
+void analyze_extern_func_node(int node_idx,
+                              const std::unordered_map<std::string, int> &lookup_index,
+                              DAGInfo &dag,
+                              std::vector<std::vector<std::pair<bool, bool>>> &edge_decimates_xy,
+                              std::vector<std::vector<std::pair<bool, bool>>> &edge_upsamples_xy) {
+    FuncNode &node = dag.nodes[node_idx];
+    const Function &fn = node.func;
+
+    StageAnalysis sa;
+    sa.stage_index = 0;
+    sa.is_pure = true;
+    sa.pure_dims = node.root_bounds;
+    sa.motif = StageMotif::ExternStage;
+    sa.ops.stores = node.num_tuple_elements;
+
+    std::unordered_set<const IRNode *> visited_lets;
+    if (fn.extern_definition_proxy_expr().defined()) {
+        count_expr_ops(fn.extern_definition_proxy_expr(), sa.ops, visited_lets);
+    }
+    for (const ExternFuncArgument &ext_arg : fn.extern_arguments()) {
+        if (ext_arg.is_expr() && ext_arg.expr.defined()) {
+            count_expr_ops(ext_arg.expr, sa.ops, visited_lets);
+            continue;
+        }
+        if (!ext_arg.is_func() || !ext_arg.func.defined()) {
+            continue;
+        }
+        sa.ops.loads += 1;
+        Function prod_fn(ext_arg.func);
+        auto pit = lookup_index.find(prod_fn.name());
+        if (pit == lookup_index.end() || pit->second == node_idx) {
+            continue;
+        }
+        FuncNode &prod_node = dag.nodes[pit->second];
+        if (std::find(node.producers.begin(), node.producers.end(), prod_node.name) == node.producers.end()) {
+            node.producers.push_back(prod_node.name);
+        }
+        if (std::find(prod_node.consumers.begin(), prod_node.consumers.end(), node.name) == prod_node.consumers.end()) {
+            prod_node.consumers.push_back(node.name);
+        }
+        EdgeFootprint ef;
+        ef.producer_name = prod_node.name;
+        ef.consumer_name = node.name;
+        ef.consumer_stage = 0;
+        ef.is_pointwise = false;
+        ef.stencil_span_per_dim.assign(prod_fn.dimensions(), 1);
+        node.incoming_edges.push_back(std::move(ef));
+        edge_decimates_xy[node_idx].push_back({false, false});
+        edge_upsamples_xy[node_idx].push_back({false, false});
+    }
+    node.stages.push_back(std::move(sa));
+}
+
+// Analyzes update-stage sequential recurrences, scatter LHS writes, and RVar associativity.
+void analyze_update_stage_hazards_and_associativity(
+    int node_idx,
+    const Definition &def,
+    const std::vector<std::string> &f_args,
+    const std::set<std::string> &rvar_set,
+    const std::vector<CollectedCallSite> &call_sites,
+    const std::unordered_map<std::string, int> &lookup_index,
+    const FuncNode &node,
+    StageAnalysis &sa) {
+    std::vector<Expr> unfolded_lhs;
+    unfolded_lhs.reserve(def.args().size());
+    for (const Expr &a : def.args()) {
+        unfolded_lhs.push_back(unfold_small_lets(a));
+    }
+
+    for (const CollectedCallSite &cs : call_sites) {
+        if (cs.call_type != Call::Halide) {
+            continue;
+        }
+        auto cit = lookup_index.find(cs.target_name);
+        if ((cit != lookup_index.end() && cit->second == node_idx) || cs.target_name == node.name) {
+            const size_t n_cmp = std::min(unfolded_lhs.size(), cs.unfolded_args.size());
+            for (size_t d = 0; d < n_cmp; ++d) {
+                Expr diff = simplify(cs.unfolded_args[d] - unfolded_lhs[d]);
+                if (!is_const_zero(diff) &&
+                    (expr_uses_any_var(unfolded_lhs[d], rvar_set) ||
+                     expr_uses_any_var(cs.unfolded_args[d], rvar_set))) {
+                    sa.has_sequential_self_dep = true;
+                    break;
+                }
             }
         }
     }
 
-    // Track per-axis pyramid octave (oct_x, oct_y) so separable downx + downy = 1 octave.
+    bool any_impure_rvar = false;
+    for (const Dim &d : def.schedule().dims()) {
+        if (d.dim_type == DimType::ImpureRVar) {
+            any_impure_rvar = true;
+            break;
+        }
+    }
+    Scope<int> empty_let_scope;
+    for (size_t d = 0; d < unfolded_lhs.size(); ++d) {
+        const Expr &lhs_a = unfolded_lhs[d];
+        const Variable *v = lhs_a.as<Variable>();
+        const bool is_matching_pure_var =
+            (v && !v->param.defined() && !v->reduction_domain.defined() &&
+             d < f_args.size() && v->name == f_args[d]);
+        if (is_matching_pure_var || is_const(lhs_a)) {
+            continue;
+        }
+        if (expr_has_data_load(lhs_a, empty_let_scope) ||
+            (!sa.has_sequential_self_dep && any_impure_rvar && expr_uses_any_var(lhs_a, rvar_set))) {
+            sa.has_scatter_store = true;
+            break;
+        }
+    }
+
+    if (!sa.rvars.empty()) {
+        AssociativeOp assoc = prove_associativity(node.func.name(), def.args(), def.values());
+        sa.rvar_is_associative.resize(sa.rvars.size(), false);
+        for (size_t rv_i = 0; rv_i < sa.rvars.size(); ++rv_i) {
+            sa.rvar_is_associative[rv_i] =
+                assoc.associative() && !sa.has_sequential_self_dep &&
+                (sa.rvars.size() == 1 || rv_i + 1 == sa.rvars.size() || assoc.commutative());
+        }
+    }
+}
+
+// Marks structural cut points (`pipeline_output`, `extern_stage`, `histogram_scatter`,
+// `sequential_recurrence`, `data_dependent_gather`, `multiscale_boundary`, `tiny_invariant_table`,
+// `large_dag_partition`) across `dag.nodes`.
+void mark_structural_cut_nodes(const HardwareProfile &hw,
+                               const PGASTuningConfig &tuning,
+                               DAGInfo &dag) {
+    const int num_nodes = static_cast<int>(dag.nodes.size());
+    const int64_t half_l2_bytes = static_cast<int64_t>(hw.cache_hierarchy.l2_bytes_per_core / 2);
+    const int64_t l3_cap_bytes = static_cast<int64_t>(
+        hw.cache_hierarchy.slc_or_l3_bytes > 0 ? hw.cache_hierarchy.slc_or_l3_bytes : (32ULL << 20));
+
+    for (int i = 0; i < num_nodes; ++i) {
+        FuncNode &node = dag.nodes[i];
+        auto mark_cut = [&](const std::string &reason) {
+            if (!node.is_structural_cut) {
+                node.is_structural_cut = true;
+                node.cut_reason = reason;
+            }
+        };
+
+        if (node.is_output) {
+            mark_cut("pipeline_output");
+        }
+        if (node.is_extern) {
+            mark_cut("extern_stage");
+        }
+        for (const StageAnalysis &sa : node.stages) {
+            if (sa.motif == StageMotif::HistogramScatter) {
+                mark_cut("histogram_scatter");
+            } else if (sa.motif == StageMotif::SequentialRecurrence && sa.pure_dims.empty()) {
+                mark_cut("sequential_recurrence");
+            }
+        }
+
+        bool has_gather_consumer = false;
+        bool has_downsample_octave_change = false;
+        for (const std::string &cname : node.consumers) {
+            const FuncNode *cnode = dag.find_node(cname);
+            if (!cnode) {
+                continue;
+            }
+            for (const EdgeFootprint &ef : cnode->incoming_edges) {
+                if (ef.producer_name != node.name) {
+                    continue;
+                }
+                if (ef.has_data_dependent_gather) {
+                    has_gather_consumer = true;
+                }
+                if (cnode->pyramid_octave != node.pyramid_octave && ef.is_downsample) {
+                    has_downsample_octave_change = true;
+                }
+            }
+        }
+
+        if (has_gather_consumer) {
+            mark_cut("data_dependent_gather");
+        }
+
+        if (dag.max_pyramid_depth >= tuning.dag.multiscale_min_pyramid_depth &&
+            has_downsample_octave_change &&
+            node.consumers.size() >= 2 &&
+            node.estimated_root_bytes >= tuning.dag.multiscale_min_cut_bytes &&
+            node.estimated_root_bytes <= l3_cap_bytes) {
+            mark_cut("multiscale_boundary");
+        }
+
+        if (!node.is_output && !node.is_extern && !node.consumers.empty() &&
+            node.estimated_root_points <= tuning.dag.tiny_invariant_table_max_points &&
+            node.func.dimensions() <= 2 &&
+            !node.stages.empty() && node.stages[0].ops.total_alu_ops() >= 3) {
+            for (const std::string &cname : node.consumers) {
+                if (const FuncNode *cnode = dag.find_node(cname)) {
+                    if (cnode->estimated_root_points >= 16 * std::max<int64_t>(1, node.estimated_root_points)) {
+                        mark_cut("tiny_invariant_table");
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (num_nodes > tuning.dag.large_dag_node_threshold) {
+            bool has_large_red = false;
+            for (const StageAnalysis &sa : node.stages) {
+                if (sa.motif == StageMotif::LargeReduction || sa.motif == StageMotif::MatrixMultiply) {
+                    has_large_red = true;
+                }
+            }
+            if (has_large_red || (node.consumers.size() >= 2 && node.estimated_root_bytes > half_l2_bytes)) {
+                mark_cut("large_dag_partition");
+            }
+        }
+    }
+}
+
+// Partitions `dag.nodes` into coarsened `Subgraph`s rooted at structural cut nodes.
+void partition_dag_into_subgraphs(const PGASTuningConfig &tuning, DAGInfo &dag) {
+    const int num_nodes = static_cast<int>(dag.nodes.size());
+    std::vector<int> owner_cut(num_nodes, -1);
+
+    for (int i = num_nodes - 1; i >= 0; --i) {
+        FuncNode &node = dag.nodes[i];
+        if (node.is_structural_cut) {
+            owner_cut[i] = i;
+            continue;
+        }
+
+        std::set<int> consumer_cuts;
+        for (const std::string &cname : node.consumers) {
+            auto cit = dag.name_to_index.find(cname);
+            if (cit != dag.name_to_index.end() && owner_cut[cit->second] >= 0) {
+                consumer_cuts.insert(owner_cut[cit->second]);
+            }
+        }
+
+        if (consumer_cuts.size() == 1) {
+            owner_cut[i] = *consumer_cuts.begin();
+        } else if (consumer_cuts.empty()) {
+            node.is_structural_cut = true;
+            node.cut_reason = "isolated_sink";
+            owner_cut[i] = i;
+        } else {
+            int64_t ops = 0;
+            for (const StageAnalysis &sa : node.stages) {
+                ops += sa.ops.total_alu_ops() + sa.ops.loads;
+            }
+            if (node.func.can_be_inlined() && ops <= tuning.dag.shared_helper_inline_max_ops) {
+                owner_cut[i] = *consumer_cuts.rbegin();
+            } else {
+                node.is_structural_cut = true;
+                node.cut_reason = "shared_across_subgraphs";
+                owner_cut[i] = i;
+            }
+        }
+    }
+
+    std::map<int, int> cut_to_subgraph;
+    for (int i = 0; i < num_nodes; ++i) {
+        const int cut_idx = owner_cut[i];
+        if (cut_to_subgraph.find(cut_idx) == cut_to_subgraph.end()) {
+            const int sg_id = static_cast<int>(dag.subgraphs.size());
+            cut_to_subgraph[cut_idx] = sg_id;
+            Subgraph sg;
+            sg.id = sg_id;
+            dag.subgraphs.push_back(std::move(sg));
+        }
+    }
+
+    for (int i = 0; i < num_nodes; ++i) {
+        const int sg_id = cut_to_subgraph[owner_cut[i]];
+        dag.nodes[i].subgraph_id = sg_id;
+        Subgraph &sg = dag.subgraphs[sg_id];
+        sg.func_indices.push_back(i);
+        if (dag.nodes[i].is_structural_cut) {
+            sg.root_cut_func_indices.push_back(i);
+        }
+    }
+
+    for (Subgraph &sg : dag.subgraphs) {
+        std::set<int> ext_prods;
+        for (int fi : sg.func_indices) {
+            for (const std::string &pname : dag.nodes[fi].producers) {
+                auto pit = dag.name_to_index.find(pname);
+                if (pit != dag.name_to_index.end() && dag.nodes[pit->second].subgraph_id != sg.id) {
+                    ext_prods.insert(pit->second);
+                }
+            }
+        }
+        sg.external_producer_indices.assign(ext_prods.begin(), ext_prods.end());
+    }
+}
+
+}  // namespace
+
+DAGInfo analyze_dag(const Pipeline &pipeline,
+                    const Target &target,
+                    const HardwareProfile &hw,
+                    const PGASTuningConfig &tuning) {
+    (void)target;
+    user_assert(pipeline.defined()) << "analyze_dag: pipeline is undefined\n";
+
+    DAGInfo dag;
+    Pipeline mutable_pipe = pipeline;
+    dag.inferred_args = mutable_pipe.infer_arguments();
+
+    std::vector<Function> outputs;
+    std::set<std::string> output_names;
+    for (const Func &out_func : pipeline.outputs()) {
+        outputs.push_back(out_func.function());
+        output_names.insert(out_func.name());
+    }
+
+    std::map<std::string, Function> env;
+    for (const Function &f : outputs) {
+        std::map<std::string, Function> more_funcs = find_transitive_calls(f);
+        env.insert(more_funcs.begin(), more_funcs.end());
+    }
+    const std::vector<std::string> order = topological_order(outputs, env);
+    const int num_nodes = static_cast<int>(order.size());
+
+    std::unordered_map<std::string, int> lookup_index;
+    initialize_topological_nodes(order, env, output_names, dag, lookup_index);
+
+    const int64_t default_spatial_ext = std::max<int64_t>(1, tuning.dag.default_spatial_extent);
+    Scope<Interval> param_scope = build_parameter_scope(outputs, pipeline.requirements(), default_spatial_ext);
+    FuncValueBounds func_val_bounds = build_safe_func_value_bounds(order, env);
+
+    propagate_root_bounds_backward(order, default_spatial_ext, param_scope, func_val_bounds, dag);
+
     std::vector<std::pair<int, int>> node_octaves_xy(num_nodes, {0, 0});
     std::vector<std::vector<std::pair<bool, bool>>> edge_decimates_xy(num_nodes);
     std::vector<std::vector<std::pair<bool, bool>>> edge_upsamples_xy(num_nodes);
 
-    // Analyze stages, OpCounts, EdgeFootprints, motifs, channels, and pyramid octaves.
     for (int i = 0; i < num_nodes; ++i) {
         FuncNode &node = dag.nodes[i];
         const Function &fn = node.func;
@@ -992,7 +1296,6 @@ DAGInfo analyze_dag(const Pipeline &pipeline,
             pure_bound_by_name[db.var] = db;
         }
 
-        // Detect explicit interleaved output buffer stride constraints (e.g., stride(0)>1, stride(c)==1).
         if (!fn.output_buffers().empty() && fn.output_buffers()[0].dimensions() >= 2) {
             const Parameter &ob = fn.output_buffers()[0];
             std::optional<int64_t> s0 = try_eval_const_i64(ob.stride_constraint(0));
@@ -1016,47 +1319,7 @@ DAGInfo analyze_dag(const Pipeline &pipeline,
         }
 
         if (node.is_extern) {
-            StageAnalysis sa;
-            sa.stage_index = 0;
-            sa.is_pure = true;
-            sa.pure_dims = node.root_bounds;
-            sa.motif = StageMotif::ExternStage;
-            sa.ops.stores = node.num_tuple_elements;
-
-            std::unordered_set<const IRNode *> visited_lets;
-            if (fn.extern_definition_proxy_expr().defined()) {
-                count_expr_ops(fn.extern_definition_proxy_expr(), sa.ops, visited_lets);
-            }
-            for (const ExternFuncArgument &ext_arg : fn.extern_arguments()) {
-                if (ext_arg.is_expr() && ext_arg.expr.defined()) {
-                    count_expr_ops(ext_arg.expr, sa.ops, visited_lets);
-                } else if (ext_arg.is_func() && ext_arg.func.defined()) {
-                    sa.ops.loads += 1;
-                    Function prod_fn(ext_arg.func);
-                    auto pit = lookup_index.find(prod_fn.name());
-                    if (pit != lookup_index.end() && pit->second != i) {
-                        FuncNode &prod_node = dag.nodes[pit->second];
-                        if (std::find(node.producers.begin(), node.producers.end(), prod_node.name) ==
-                            node.producers.end()) {
-                            node.producers.push_back(prod_node.name);
-                        }
-                        if (std::find(prod_node.consumers.begin(), prod_node.consumers.end(), node.name) ==
-                            prod_node.consumers.end()) {
-                            prod_node.consumers.push_back(node.name);
-                        }
-                        EdgeFootprint ef;
-                        ef.producer_name = prod_node.name;
-                        ef.consumer_name = node.name;
-                        ef.consumer_stage = 0;
-                        ef.is_pointwise = false;
-                        ef.stencil_span_per_dim.assign(prod_fn.dimensions(), 1);
-                        node.incoming_edges.push_back(std::move(ef));
-                        edge_decimates_xy[i].push_back({false, false});
-                        edge_upsamples_xy[i].push_back({false, false});
-                    }
-                }
-            }
-            node.stages.push_back(std::move(sa));
+            analyze_extern_func_node(i, lookup_index, dag, edge_decimates_xy, edge_upsamples_xy);
         } else {
             const int num_stages = 1 + static_cast<int>(fn.updates().size());
             node.stages.reserve(num_stages);
@@ -1178,74 +1441,9 @@ DAGInfo analyze_dag(const Pipeline &pipeline,
                                      static_cast<int>(std::min<size_t>(visited_lets.size() / 2, 4));
                 sa.live_ssa_values = std::clamp(live_est, 2, 14);
 
-                // Update-specific analyses: sequential self-dependencies, scatter stores, associativity.
                 if (!sa.is_pure) {
-                    std::vector<Expr> unfolded_lhs;
-                    unfolded_lhs.reserve(def.args().size());
-                    for (const Expr &a : def.args()) {
-                        unfolded_lhs.push_back(unfold_small_lets(a));
-                    }
-
-                    // Check self-calls on RHS for RVar-shifted sequential recurrences (e.g. iir_blur, CDF).
-                    for (const CollectedCallSite &cs : call_sites) {
-                        if (cs.call_type != Call::Halide) {
-                            continue;
-                        }
-                        auto cit = lookup_index.find(cs.target_name);
-                        if ((cit != lookup_index.end() && cit->second == i) || cs.target_name == node.name) {
-                            size_t n_cmp = std::min(unfolded_lhs.size(), cs.unfolded_args.size());
-                            for (size_t d = 0; d < n_cmp; ++d) {
-                                Expr diff = simplify(cs.unfolded_args[d] - unfolded_lhs[d]);
-                                if (!is_const_zero(diff) &&
-                                    (expr_uses_any_var(unfolded_lhs[d], rvar_set) ||
-                                     expr_uses_any_var(cs.unfolded_args[d], rvar_set))) {
-                                    sa.has_sequential_self_dep = true;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-
-                    // Check LHS args for scatter stores (e.g. hist(clamp(in(x), 0, 255)) += 1).
-                    bool any_impure_rvar = false;
-                    for (const Dim &d : def.schedule().dims()) {
-                        if (d.dim_type == DimType::ImpureRVar) {
-                            any_impure_rvar = true;
-                            break;
-                        }
-                    }
-                    Scope<int> empty_let_scope;
-                    for (size_t d = 0; d < unfolded_lhs.size(); ++d) {
-                        const Expr &lhs_a = unfolded_lhs[d];
-                        const Variable *v = lhs_a.as<Variable>();
-                        bool is_matching_pure_var =
-                            (v && !v->param.defined() && !v->reduction_domain.defined() &&
-                             d < f_args.size() && v->name == f_args[d]);
-                        if (is_matching_pure_var || is_const(lhs_a)) {
-                            continue;
-                        }
-                        if (expr_has_data_load(lhs_a, empty_let_scope)) {
-                            sa.has_scatter_store = true;
-                            break;
-                        }
-                        if (!sa.has_sequential_self_dep && any_impure_rvar &&
-                            expr_uses_any_var(lhs_a, rvar_set)) {
-                            sa.has_scatter_store = true;
-                            break;
-                        }
-                    }
-
-                    // Prove associativity across RVars.
-                    if (!sa.rvars.empty()) {
-                        AssociativeOp assoc = prove_associativity(fn.name(), def.args(), def.values());
-                        sa.rvar_is_associative.resize(sa.rvars.size(), false);
-                        for (size_t rv_i = 0; rv_i < sa.rvars.size(); ++rv_i) {
-                            bool can_assoc = assoc.associative() && !sa.has_sequential_self_dep &&
-                                             (sa.rvars.size() == 1 || rv_i + 1 == sa.rvars.size() ||
-                                              assoc.commutative());
-                            sa.rvar_is_associative[rv_i] = can_assoc;
-                        }
-                    }
+                    analyze_update_stage_hazards_and_associativity(
+                        i, def, f_args, rvar_set, call_sites, lookup_index, node, sa);
                 }
 
                 // Build interior point scope (for steady-state stencil span & decimation probing).
@@ -1654,194 +1852,8 @@ DAGInfo analyze_dag(const Pipeline &pipeline,
         dag.max_pyramid_depth = std::max(dag.max_pyramid_depth, node.pyramid_octave);
     }
 
-    // Mark Structural Cut Points.
-    const int64_t half_l2_bytes = static_cast<int64_t>(hw.cache_hierarchy.l2_bytes_per_core / 2);
-
-    auto primary_motif = [](const FuncNode &n) -> StageMotif {
-        if (n.stages.empty()) {
-            return StageMotif::Pointwise;
-        }
-        return n.stages.back().motif;
-    };
-
-    for (int i = 0; i < num_nodes; ++i) {
-        FuncNode &node = dag.nodes[i];
-        auto mark_cut = [&](const std::string &reason) {
-            if (!node.is_structural_cut) {
-                node.is_structural_cut = true;
-                node.cut_reason = reason;
-            }
-        };
-
-        if (node.is_output) {
-            mark_cut("pipeline_output");
-        }
-        if (node.is_extern) {
-            mark_cut("extern_stage");
-        }
-        for (const StageAnalysis &sa : node.stages) {
-            if (sa.motif == StageMotif::HistogramScatter) {
-                mark_cut("histogram_scatter");
-            } else if (sa.motif == StageMotif::SequentialRecurrence && sa.pure_dims.empty()) {
-                mark_cut("sequential_recurrence");
-            }
-        }
-
-        // Inspect outgoing edges to consumers.
-        bool has_gather_consumer = false;
-        bool has_downsample_octave_change = false;
-        bool has_upsample_octave_change = false;
-        for (const std::string &cname : node.consumers) {
-            const FuncNode *cnode = dag.find_node(cname);
-            if (!cnode) {
-                continue;
-            }
-            for (const EdgeFootprint &ef : cnode->incoming_edges) {
-                if (ef.producer_name != node.name) {
-                    continue;
-                }
-                if (ef.has_data_dependent_gather) {
-                    has_gather_consumer = true;
-                }
-                if (cnode->pyramid_octave != node.pyramid_octave) {
-                    if (ef.is_downsample) {
-                        has_downsample_octave_change = true;
-                    }
-                    if (ef.is_upsample) {
-                        has_upsample_octave_change = true;
-                    }
-                }
-            }
-        }
-
-        if (has_gather_consumer) {
-            mark_cut("data_dependent_gather");
-        }
-
-        // Multi-scale pyramids (`max_pyramid_depth >= 3`, e.g., 8-level Laplacian/Gaussian
-        // pyramids; NOT 1-level 2x2 Bayer CFA): materialize multi-consumer downsample pyramid
-        // levels that fit within L3 cache, while leaving >L3 base volumes inline and single-consumer
-        // upsample chains free to fuse via sliding windows into output strips (`HalideSchedulingGuide` §5.3).
-        const int64_t l3_cap_bytes = static_cast<int64_t>(
-            hw.cache_hierarchy.slc_or_l3_bytes > 0 ? hw.cache_hierarchy.slc_or_l3_bytes : (32ULL << 20));
-        if (dag.max_pyramid_depth >= tuning.dag.multiscale_min_pyramid_depth) {
-            if (has_downsample_octave_change &&
-                node.consumers.size() >= 2 &&
-                node.estimated_root_bytes >= tuning.dag.multiscale_min_cut_bytes &&
-                node.estimated_root_bytes <= l3_cap_bytes) {
-                mark_cut("multiscale_boundary");
-            }
-        }
-
-        // Precompute tiny invariant LUT/matrix/scalar tables once at root (e.g. 4x3 color matrix).
-        if (!node.is_output && !node.is_extern && !node.consumers.empty() &&
-            node.estimated_root_points <= tuning.dag.tiny_invariant_table_max_points &&
-            node.func.dimensions() <= 2 &&
-            !node.stages.empty() && node.stages[0].ops.total_alu_ops() >= 3) {
-            bool any_consumer_much_larger = false;
-            for (const std::string &cname : node.consumers) {
-                if (const FuncNode *cnode = dag.find_node(cname)) {
-                    if (cnode->estimated_root_points >= 16 * std::max<int64_t>(1, node.estimated_root_points)) {
-                        any_consumer_much_larger = true;
-                        break;
-                    }
-                }
-            }
-            if (any_consumer_much_larger) {
-                mark_cut("tiny_invariant_table");
-            }
-        }
-
-        // On very large graphs (e.g., ResNet-50), partition at large L2-exceeding
-        // multi-consumer or large-reduction boundaries to keep per-subgraph search linear.
-        if (num_nodes > tuning.dag.large_dag_node_threshold) {
-            bool has_large_red = false;
-            for (const StageAnalysis &sa : node.stages) {
-                if (sa.motif == StageMotif::LargeReduction || sa.motif == StageMotif::MatrixMultiply) {
-                    has_large_red = true;
-                }
-            }
-            if (has_large_red || (node.consumers.size() >= 2 && node.estimated_root_bytes > half_l2_bytes)) {
-                mark_cut("large_dag_partition");
-            }
-        }
-    }
-
-    // Reverse-topological pass: group connected non-cut producers into their unique consumer cut's
-    // Subgraph. Cheap pure inlinable helpers shared across subgraphs stay non-cut so RuleGenerator
-    // can inline them instead of materializing full-frame DRAM buffers.
-    std::vector<int> owner_cut(num_nodes, -1);
-    for (int i = num_nodes - 1; i >= 0; --i) {
-        FuncNode &node = dag.nodes[i];
-        if (node.is_structural_cut) {
-            owner_cut[i] = i;
-            continue;
-        }
-
-        std::set<int> consumer_cuts;
-        for (const std::string &cname : node.consumers) {
-            auto cit = dag.name_to_index.find(cname);
-            if (cit != dag.name_to_index.end() && owner_cut[cit->second] >= 0) {
-                consumer_cuts.insert(owner_cut[cit->second]);
-            }
-        }
-
-        if (consumer_cuts.size() == 1) {
-            owner_cut[i] = *consumer_cuts.begin();
-        } else if (consumer_cuts.empty()) {
-            node.is_structural_cut = true;
-            node.cut_reason = "isolated_sink";
-            owner_cut[i] = i;
-        } else {
-            int64_t ops = 0;
-            for (const StageAnalysis &sa : node.stages) {
-                ops += sa.ops.total_alu_ops() + sa.ops.loads;
-            }
-            if (node.func.can_be_inlined() && ops <= tuning.dag.shared_helper_inline_max_ops) {
-                owner_cut[i] = *consumer_cuts.rbegin();
-            } else {
-                node.is_structural_cut = true;
-                node.cut_reason = "shared_across_subgraphs";
-                owner_cut[i] = i;
-            }
-        }
-    }
-
-    // Build Subgraphs in topological order of their sink cut index.
-    std::map<int, int> cut_to_subgraph;
-    for (int i = 0; i < num_nodes; ++i) {
-        int cut_idx = owner_cut[i];
-        if (cut_to_subgraph.find(cut_idx) == cut_to_subgraph.end()) {
-            int sg_id = static_cast<int>(dag.subgraphs.size());
-            cut_to_subgraph[cut_idx] = sg_id;
-            Subgraph sg;
-            sg.id = sg_id;
-            dag.subgraphs.push_back(std::move(sg));
-        }
-    }
-
-    for (int i = 0; i < num_nodes; ++i) {
-        int sg_id = cut_to_subgraph[owner_cut[i]];
-        dag.nodes[i].subgraph_id = sg_id;
-        Subgraph &sg = dag.subgraphs[sg_id];
-        sg.func_indices.push_back(i);
-        if (dag.nodes[i].is_structural_cut) {
-            sg.root_cut_func_indices.push_back(i);
-        }
-    }
-
-    for (Subgraph &sg : dag.subgraphs) {
-        std::set<int> ext_prods;
-        for (int fi : sg.func_indices) {
-            for (const std::string &pname : dag.nodes[fi].producers) {
-                auto pit = dag.name_to_index.find(pname);
-                if (pit != dag.name_to_index.end() && dag.nodes[pit->second].subgraph_id != sg.id) {
-                    ext_prods.insert(pit->second);
-                }
-            }
-        }
-        sg.external_producer_indices.assign(ext_prods.begin(), ext_prods.end());
-    }
+    mark_structural_cut_nodes(hw, tuning, dag);
+    partition_dag_into_subgraphs(tuning, dag);
 
     aslog(1) << "ProfileGuided: DAG analyzed (" << dag.nodes.size() << " funcs, "
              << dag.subgraphs.size() << " subgraphs, max_pyramid_depth="
