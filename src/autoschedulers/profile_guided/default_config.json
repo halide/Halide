@@ -15,7 +15,9 @@
     "tiny_table_consumer_ratio": 16,
     "large_dag_node_threshold": 50,
     "large_dag_cut_l2_fraction": 0.5,
-    "shared_helper_inline_max_ops": 20
+    "shared_helper_inline_max_ops": 20,
+    "max_phase_lcm_period": 16,
+    "sublinear_probe_max_growth_ratio": 1.5
   },
   "grammar": {
     "max_inlined_ast_ops": 64,
@@ -57,7 +59,21 @@
     "gpu_thread_local_max_bytes": 256,
     "gpu_thread_local_max_recompute": 1.25,
     "gpu_min_blocks_per_sm": 2,
-    "gpu_shared_stage_min_reuse": 2
+    "gpu_shared_stage_min_reuse": 2,
+    "enable_reuse_matrix_axis": true,
+    "enable_two_level_in_staging": true,
+    "enable_narrow_simd_widening": true,
+    "enable_cpu_async": true,
+    "max_async_producers_per_subgraph": 1,
+    "enable_gpu_shared_async": true,
+    "cpu_prefetch_offset": 2,
+    "gpu_max_registers_candidates": [
+      32,
+      48,
+      64,
+      96,
+      128
+    ]
   },
   "pruner": {
     "l1d_utilization_cap": 0.75,
@@ -81,7 +97,7 @@
     "llc_scrub_multiplier": 1.5,
     "phase3_reserve_fraction": 0.35,
     "phase3_min_reserve_sec": 6,
-    "skew_max_subgraphs": 6,
+    "skew_max_subgraphs": 24,
     "skew_share_threshold": 0.05,
     "skew_ratio_threshold": 10,
     "skew_top_candidates": 4,
@@ -100,6 +116,9 @@
     "worker_per_cand_timeout_fraction": 0.55,
     "worker_per_cand_min_sec": 7.5,
     "worker_per_cand_max_sec": 16,
-    "skip_equiv_min_remaining_sec": 2.5
+    "skip_equiv_min_remaining_sec": 2.5,
+    "parallel_compile_workers": 4,
+    "enable_isolated_subgraph_eval": true,
+    "isolated_subgraph_min_dag_nodes": 24
   }
 }

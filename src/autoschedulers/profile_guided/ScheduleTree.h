@@ -73,12 +73,20 @@ struct LoopBinding {
     bool is_rvar = false;
 };
 
+struct PrefetchSpec {
+    std::string target_func;
+    std::string at_var;
+    std::string from_var;
+    int offset = 1;
+};
+
 struct StageScheduleSpec {
     int stage_index = 0;  // 0 = pure stage, >= 1 = update(stage_index - 1)
     std::vector<SplitDirective> splits;
     std::vector<std::string> reorder_vars;  // Innermost to outermost
     std::vector<FuseDirective> fuses;
     std::vector<LoopBinding> bindings;
+    std::vector<PrefetchSpec> prefetches;
     bool use_atomic = false;
     bool allow_race_conditions = false;
     RFactorSpec rfactor;
@@ -98,6 +106,7 @@ struct BoundExtentSpec {
 struct SharedStageInSpec {
     bool enabled = false;
     std::string consumer_func;
+    std::string compute_at_func;
     std::string compute_at_var;
     MemoryType memory_type = MemoryType::GPUShared;
     int bx = 16;
@@ -105,6 +114,11 @@ struct SharedStageInSpec {
     int vec_lanes = 1;
     int align_modulus = 0;
     uint64_t est_shared_bytes = 0;
+    bool stage_loads_in_registers = false;
+    std::string reg_compute_at_var;
+    int reg_vec_lanes = 1;
+    int reg_unroll_x = 1;
+    int reg_unroll_y = 1;
 };
 
 struct CloneInSpec {
@@ -135,7 +149,9 @@ struct FuncScheduleSpec {
     std::string store_at_var;
 
     bool hoist_storage = false;
+    bool async_producer = false;
     bool never_partition_all = false;
+    int gpu_max_registers = 0;
     MemoryType memory_type = MemoryType::Auto;
     std::vector<std::string> storage_order;
     std::string align_dim_var;

@@ -45,6 +45,9 @@ struct CPUCandidateConfig {
     bool transpose_tile_l1 = false;
     bool fuse_outer_parallel = true;
     bool enable_explicit_fold = false;
+    bool enable_async_ring = false;
+    bool enable_prefetch = false;
+    bool prefer_reuse_axis = false;
     bool enable_compute_with = false;
     RDomStrategy rdom_strategy = RDomStrategy::RegisterAccum;
     int rfactor_split = 4;
@@ -57,6 +60,8 @@ struct GPUCandidateConfig {
     int coarsen_y = 1;
     int rvar_chunk = 0;
     bool stage_rvar_in_shared = false;
+    bool use_async_shared_copy = false;
+    bool prefer_reuse_axis = false;
     bool use_gpu_lanes = false;
     DominanceLatticeLevel lattice_level = DominanceLatticeLevel::OuterTileComputeAt;
     bool allow_inline = true;

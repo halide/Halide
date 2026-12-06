@@ -154,6 +154,8 @@ void normalize_func_placement_and_storage(int func_index,
         spec.store_at_func.clear();
         spec.store_at_var.clear();
         spec.hoist_storage = false;
+        spec.async_producer = false;
+        spec.gpu_max_registers = 0;
         spec.memory_type = MemoryType::Auto;
         spec.storage_order.clear();
         spec.align_dim_var.clear();
@@ -171,11 +173,20 @@ void normalize_func_placement_and_storage(int func_index,
     // Output Funcs bind to caller-owned external buffers, so layout/storage mutations are forbidden.
     if (node.is_output) {
         spec.hoist_storage = false;
+        spec.async_producer = false;
         spec.memory_type = MemoryType::Auto;
         spec.storage_order.clear();
         spec.align_dim_var.clear();
         spec.align_modulus = 0;
         spec.fold_storage = std::nullopt;
+    }
+
+    if (!target.has_feature(Target::CUDA) || spec.gpu_max_registers < 0) {
+        spec.gpu_max_registers = 0;
+    }
+    if (target.has_gpu_feature() ||
+        (target.arch == Target::WebAssembly && !target.has_feature(Target::WasmThreads))) {
+        spec.async_producer = false;
     }
 
     if (spec.placement == PlacementKind::ComputeRoot) {
@@ -184,6 +195,7 @@ void normalize_func_placement_and_storage(int func_index,
         spec.store_at_func.clear();
         spec.store_at_var.clear();
         spec.hoist_storage = false;
+        spec.async_producer = false;
         spec.fold_storage = std::nullopt;
         if (spec.memory_type == MemoryType::GPUShared || spec.memory_type == MemoryType::Stack) {
             spec.memory_type = MemoryType::Auto;
@@ -196,6 +208,7 @@ void normalize_func_placement_and_storage(int func_index,
         spec.placement = PlacementKind::ComputeAt;
         spec.store_at_func.clear();
         spec.store_at_var.clear();
+        spec.async_producer = false;
     }
 
     const std::vector<std::string> p_args = get_pure_storage_args(node);
@@ -670,8 +683,14 @@ void apply_rule4_hardware_binding_and_legality(ScheduleTree &tree,
         if (sa.shared_stage_in.enabled) {
             bool valid_si = !is_extern_func(dag.nodes[i]);
             const FuncNode *cons_n = valid_si ? dag.find_node(sa.shared_stage_in.consumer_func) : nullptr;
-            if (!cons_n || cons_n->topo_index == i || is_extern_func(*cons_n) ||
-                tree.funcs[cons_n->topo_index].placement == PlacementKind::ComputeInline) {
+            const std::string &anchor_fn = sa.shared_stage_in.compute_at_func.empty() ?
+                                               sa.shared_stage_in.consumer_func :
+                                               sa.shared_stage_in.compute_at_func;
+            const FuncNode *anchor_n = valid_si ? dag.find_node(anchor_fn) : nullptr;
+            if (!cons_n || !anchor_n || cons_n->topo_index == i ||
+                is_extern_func(*cons_n) || is_extern_func(*anchor_n) ||
+                tree.funcs[cons_n->topo_index].placement == PlacementKind::ComputeInline ||
+                tree.funcs[anchor_n->topo_index].placement == PlacementKind::ComputeInline) {
                 valid_si = false;
             } else {
                 const bool is_gpu = target.has_gpu_feature();
@@ -688,7 +707,7 @@ void apply_rule4_hardware_binding_and_legality(ScheduleTree &tree,
                             (!is_gpu && se.annotation == LoopAnnotation::Vectorize)) {
                             seen_inner_vec_or_thread = true;
                         }
-                        if (se.func_name == cons_n->name &&
+                        if (se.func_name == anchor_n->name &&
                             se.var_name == sa.shared_stage_in.compute_at_var &&
                             seen_outer && !seen_inner_vec_or_thread) {
                             found_scope = true;
@@ -700,10 +719,114 @@ void apply_rule4_hardware_binding_and_legality(ScheduleTree &tree,
                     }
                 }
                 valid_si = found_scope;
+                if (valid_si && sa.shared_stage_in.stage_loads_in_registers) {
+                    bool found_reg_scope = false;
+                    for (const auto &spath : stage_scopes[cons_n->topo_index]) {
+                        for (const ScopeEntry &se : spath) {
+                            if (se.func_name == cons_n->name &&
+                                se.var_name == sa.shared_stage_in.reg_compute_at_var) {
+                                found_reg_scope = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!found_reg_scope) {
+                        sa.shared_stage_in.stage_loads_in_registers = false;
+                        sa.shared_stage_in.reg_compute_at_var.clear();
+                    }
+                }
             }
             if (!valid_si) {
                 sa.shared_stage_in = SharedStageInSpec{};
             }
+        }
+
+        // Strict `.async()` and `.prefetch()` post-pass legality verification (Extension 4).
+        if (sa.async_producer) {
+            bool async_ok =
+                !target.has_gpu_feature() &&
+                !(target.arch == Target::WebAssembly && !target.has_feature(Target::WasmThreads)) &&
+                !sa.hoist_storage &&
+                sa.placement == PlacementKind::StoreAtComputeAt &&
+                sa.fold_storage.has_value() &&
+                sa.fold_storage->factor >= 2 &&
+                sa.fold_storage->fold_forward &&
+                !is_extern_func(dag.nodes[i]) &&
+                dag.nodes[i].num_tuple_elements == 1 &&
+                num_func_stages(dag.nodes[i]) == 1;
+            if (async_ok) {
+                for (const StageScheduleSpec &st : sa.stages) {
+                    for (const LoopBinding &lb : st.bindings) {
+                        if (lb.annotation == LoopAnnotation::Parallel) {
+                            async_ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (async_ok) {
+                // Verify no non-inline upstream producer is nested between `store_at` and `compute_at`
+                // (`AsyncProducers` `bad_producer_nesting_error` invariant).
+                std::vector<int> p_stack = {i};
+                std::set<int> seen_up;
+                while (!p_stack.empty() && async_ok) {
+                    const int cur = p_stack.back();
+                    p_stack.pop_back();
+                    for (const std::string &up_name : dag.nodes[cur].producers) {
+                        const FuncNode *up_n = dag.find_node(up_name);
+                        if (!up_n || !seen_up.insert(up_n->topo_index).second) {
+                            continue;
+                        }
+                        const FuncScheduleSpec &up_sp = tree.funcs[up_n->topo_index];
+                        if (up_sp.placement == PlacementKind::ComputeInline) {
+                            p_stack.push_back(up_n->topo_index);
+                        } else if (up_sp.placement != PlacementKind::ComputeRoot &&
+                                   !(up_sp.async_producer &&
+                                     up_sp.placement == PlacementKind::StoreAtComputeAt &&
+                                     up_sp.store_at_func == sa.store_at_func &&
+                                     up_sp.store_at_var == sa.store_at_var)) {
+                            async_ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (!async_ok) {
+                sa.async_producer = false;
+            }
+        }
+
+        for (StageScheduleSpec &st : sa.stages) {
+            if (st.prefetches.empty()) {
+                continue;
+            }
+            if (target.has_gpu_feature()) {
+                st.prefetches.clear();
+                continue;
+            }
+            SimulatedStage sim = simulate_stage_loops(dag.nodes[i], trace, st);
+            std::vector<PrefetchSpec> kept_pf;
+            for (const PrefetchSpec &pf : st.prefetches) {
+                const FuncNode *tn = dag.find_node(pf.target_func);
+                if (!tn || is_extern_func(*tn) || pf.offset < 1 ||
+                    tree.funcs[tn->topo_index].placement != PlacementKind::ComputeRoot) {
+                    continue;
+                }
+                bool has_at = false;
+                bool has_from = false;
+                for (const SimulatedLoop &sl : sim.inner_to_outer) {
+                    if (sl.var == pf.at_var) {
+                        has_at = true;
+                    }
+                    if (sl.var == pf.from_var) {
+                        has_from = true;
+                    }
+                }
+                if (has_at && has_from) {
+                    kept_pf.push_back(pf);
+                }
+            }
+            st.prefetches = std::move(kept_pf);
         }
 
         if (!sa.specializations.empty()) {

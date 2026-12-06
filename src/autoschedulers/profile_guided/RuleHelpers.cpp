@@ -475,11 +475,21 @@ bool is_pure_input_boundary_wrapper(const DAGInfo &dag,
     if (node.producers.empty() && node.estimated_root_points > 256) {
         return true;
     }
-    if (node.producers.size() == 1) {
-        const FuncNode *p = dag.find_node(node.producers[0]);
-        if (p && p->is_wrapper && p->producers.empty()) {
+    const FuncNode *cur = &node;
+    int64_t chain_ops = alu_ops;
+    for (int hop = 0; hop < 4 && cur->producers.size() == 1; ++hop) {
+        const FuncNode *p = dag.find_node(cur->producers[0]);
+        if (!p || !can_inline_func(*p)) {
+            return false;
+        }
+        chain_ops += total_node_alu_ops(*p);
+        if (chain_ops > max_ops) {
+            return false;
+        }
+        if (p->producers.empty()) {
             return true;
         }
+        cur = p;
     }
     return false;
 }

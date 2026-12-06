@@ -329,6 +329,69 @@ bool run_schedule_json_io_and_rvar_patch_test(const Target &target) {
     return true;
 }
 
+bool run_isolated_subgraph_wave_worker_test(const Target &target) {
+    Var x("x"), y("y"), c("c");
+    Buffer<float, 3> in(128, 128, 3);
+    for (int cc = 0; cc < 3; ++cc) {
+        for (int yy = 0; yy < 128; ++yy) {
+            for (int xx = 0; xx < 128; ++xx) {
+                in(xx, yy, cc) = static_cast<float>((xx * 11 + yy * 5 + cc * 23) % 199) / 199.0f;
+            }
+        }
+    }
+
+    // Multi-subgraph pipeline with coarse multi-stage grid upsampling (`floor(x / 8.0f)`)
+    // exercising Extension 3 + Extension 5 (synthetic boundary isolation & parallel wave workers).
+    auto make_multi_sg = [&]() {
+        RDom rk(0, 3, "rk");
+        Func grid("coarse_grid"), refined("refined"), out("multi_sg_out");
+        grid(x, y, c) = 0.0f;
+        grid(x, y, c) += in(clamp(x * 8 + rk, 0, 127), clamp(y * 8, 0, 127), c) * (1.0f / 3.0f);
+
+        Expr gx = clamp(cast<int>(floor(cast<float>(x) / 8.0f)), 0, 14);
+        Expr gy = clamp(cast<int>(floor(cast<float>(y) / 8.0f)), 0, 14);
+        refined(x, y, c) = 0.5f * (grid(gx, gy, c) + grid(gx + 1, gy + 1, c)) + in(x, y, c) * 0.25f;
+        out(x, y, c) = clamp(refined(x, y, c), 0.0f, 1.0f);
+        out.set_estimates({{0, 128}, {0, 128}, {0, 3}});
+        return Pipeline(out);
+    };
+
+    Pipeline ref_p = make_multi_sg();
+    Buffer<float, 3> ref_out(128, 128, 3);
+    ref_p.realize(ref_out, get_jit_target_from_environment());
+
+    Pipeline p_sched = make_multi_sg();
+    AutoSchedulerResults res = p_sched.apply_autoscheduler(
+        target,
+        AutoschedulerParams("ProfileGuided",
+                            {{"budget_sec", "15"},
+                             {"num_candidates", "6"},
+                             {"profile_runs", "2"},
+                             {"warmup_runs", "1"},
+                             {"sandbox_mode", "worker"}}));
+    if (res.schedule_source.empty()) {
+        std::cerr << "Expected non-empty schedule_source on multi-subgraph wave worker test\n";
+        return false;
+    }
+
+    Buffer<float, 3> got_out(128, 128, 3);
+    p_sched.realize(got_out, target);
+    got_out.copy_to_host();
+
+    for (int cc = 0; cc < 3; ++cc) {
+        for (int yy = 0; yy < 128; ++yy) {
+            for (int xx = 0; xx < 128; ++xx) {
+                if (std::abs(got_out(xx, yy, cc) - ref_out(xx, yy, cc)) > 1e-4f) {
+                    std::cerr << "Multi-subgraph wave worker mismatch at ("
+                              << xx << "," << yy << "," << cc << ")\n";
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -351,6 +414,9 @@ int main(int argc, char **argv) {
             return 1;
         }
         if (!run_schedule_json_io_and_rvar_patch_test(target)) {
+            return 1;
+        }
+        if (!run_isolated_subgraph_wave_worker_test(target)) {
             return 1;
         }
     } catch (const std::exception &e) {

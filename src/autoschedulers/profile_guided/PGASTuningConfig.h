@@ -29,6 +29,8 @@ struct DAGTuningConfig {
     int large_dag_node_threshold = 50;
     double large_dag_cut_l2_fraction = 0.50;
     int shared_helper_inline_max_ops = 20;
+    int max_phase_lcm_period = 16;
+    double sublinear_probe_max_growth_ratio = 1.50;
 };
 
 struct GrammarTuningConfig {
@@ -81,6 +83,16 @@ struct GrammarTuningConfig {
     double gpu_thread_local_max_recompute = 1.25;
     double gpu_min_blocks_per_sm = 2.0;
     double gpu_shared_stage_min_reuse = 2.0;
+
+    // Extensions 1-4: Reuse-matrix axis, two-level staging, narrow SIMD, software pipelining & occupancy
+    bool enable_reuse_matrix_axis = true;
+    bool enable_two_level_in_staging = true;
+    bool enable_narrow_simd_widening = true;
+    bool enable_cpu_async = true;
+    int max_async_producers_per_subgraph = 1;
+    bool enable_gpu_shared_async = true;
+    int cpu_prefetch_offset = 2;
+    std::vector<int> gpu_max_registers_candidates = {32, 48, 64, 96, 128};
 };
 
 struct PrunerTuningConfig {
@@ -118,7 +130,7 @@ struct SearchTuningConfig {
     double phase3_reserve_fraction = 0.35;
     double phase3_min_reserve_sec = 6.0;
 
-    int skew_max_subgraphs = 6;
+    int skew_max_subgraphs = 24;
     double skew_share_threshold = 0.05;
     double skew_ratio_threshold = 10.0;
     int skew_top_candidates = 4;
@@ -145,6 +157,11 @@ struct SearchTuningConfig {
     double worker_per_cand_min_sec = 7.5;
     double worker_per_cand_max_sec = 16.0;
     double skip_equiv_min_remaining_sec = 2.5;
+
+    // Extension 5: Parallel candidate compilation & isolated subgraph micro-evaluation
+    int parallel_compile_workers = 4;
+    bool enable_isolated_subgraph_eval = true;
+    int isolated_subgraph_min_dag_nodes = 24;
 };
 
 struct PGASTuningConfig {

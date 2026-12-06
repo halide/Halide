@@ -213,12 +213,20 @@ ______________________________________________________________________
      (materializing upstream cut buffers once and benchmarking
      `Pipeline(subgraph_outputs)` directly) whenever runtime skew across
      subgraphs exceeds $10\\times$ or when isolating a failing composite batch.
+  4. For large multi-subgraph DAGs (`isolated_subgraph_min_dag_nodes`), compile
+     and time Phase 3 tournament batches on **Synthetic-Boundary Isolated
+     Sub-Pipelines** (`try_build_isolated_subpipeline`): upstream external
+     `ComputeRoot` producers are replaced by synthetic `ImageParam` + pure
+     `Func` stand-ins (supporting `Tuple` outputs and `.in(consumer)` staging)
+     while preserving exact full-DAG `root_bounds` on subgraph outputs so LLVM /
+     device codegen compiles only the local $2\\text{--}6$ `Func`s of $G_m$.
 - **Justification**: Structural cuts decouple independent sub-pipelines from
-  $O(V^M)$ to $O(V)$ runs, while standalone fallback prevents a heavy stage
-  (e.g., a 3D bilateral grid taking 98% of runtime) from starving lightweight
-  downstream stages of sampling profiler ticks.
+  $O(V^M)$ to $O(V)$ runs, standalone fallback prevents heavy stages from
+  starving lightweight downstream stages of profiler ticks, and synthetic
+  boundary isolation eliminates $O(|V|)$ whole-DAG recompilation overhead per
+  subgraph candidate.
 
-### Decision 5: Cross-Platform Worker Isolation + High-Resolution Calibrated Loop Harness
+### Decision 5: Cross-Platform Worker Isolation + Parallel Wave Compilation + Calibrated Harness
 
 - **Choice**:
   1. Execute untrusted candidates in a dedicated `halide_pgas_worker` child
@@ -228,7 +236,14 @@ ______________________________________________________________________
      `Halide::serialize_pipeline` (`.hlpipe`) and compact binary/JSON result
      records. Provide an in-process `ProfilerScope` + bounded `custom_malloc`
      backend when `WITH_SERIALIZATION=OFF` or `sandbox_mode=in_process`.
-  2. Configure `halide_profiler_state::sleep_time` to $200;\\mu\\text{s}$ (with
+  2. Overlap candidate compilation across $W$ parallel worker processes via a
+     **Two-Phase `READY`/`GO` Barrier (`evaluate_batch_parallel_waves`)**: up to
+     `parallel_compile_workers` workers compile their assigned schedules in
+     parallel (`compile_jit`), signal `READY`, pause their execution watchdogs,
+     and wait until the parent releases each worker **strictly one at a time**
+     (`GO`) for uncontended sequential timing with $1\\times$ peak device/LLC
+     footprint.
+  3. Configure `halide_profiler_state::sleep_time` to $200;\\mu\\text{s}$ (with
      high-resolution OS timer period on Windows and optional
      `Target::ProfileByTimer` on POSIX) and calibrate iteration count $N$ so
      profiled runs collect $\\ge 150\\text{--}200$ samples, performing LLC
@@ -237,9 +252,10 @@ ______________________________________________________________________
 - **Justification**: Raw `fork()` without `exec()` does not exist on Windows and
   crashes or deadlocks processes holding Metal, CUDA, GCD, or multithreaded LLVM
   ORC JIT state. Spawning `halide_pgas_worker` cleanly isolates segfaults, GPU
-  hangs, and OOMs across all host OSes, while $200;\\mu\\text{s}$ sampling +
-  out-of-band LLC scrubbing eliminates 1 kHz quantization noise without
-  polluting profiler buckets.
+  hangs, and OOMs across all host OSes; two-phase wave compilation parallelizes
+  LLVM/PTX compile latency without corrupting cache/GPU measurements; and
+  $200;\\mu\\text{s}$ sampling + out-of-band LLC scrubbing eliminates 1 kHz
+  quantization noise without polluting profiler buckets.
 
 ### Decision 6: Canonical JSON `ScheduleTree` Serialization, Cache Replay, & Schedule I/O
 
@@ -265,63 +281,95 @@ ______________________________________________________________________
   grammar) from **optimality** (empirical `Target::Profile` measurement +
   counterexample-guided repair) via **nine domain-independent compiler
   invariants**—zero motif-specific `if/else` heuristics or special code paths:
-  1. **Footprint-Invariance Hoisting ($\\Delta\\text{box}(u, L) = 0$)**: Along
-     any consumer LCA loop path, hoist producer $u$ outward across every loop
-     $L$ where `Internal::box_required` does not shrink ($|\\text{box}(u, L)| =
-     |\\text{box}(u, \\text{parent}(L))|$, including promoting to `compute_root`
-     when $|\\text{box}(u, L\_{\\text{par}})| \\ge |\\text{box}(u,
-     \\text{root})|$ across $>1$ parallel tasks/blocks). One law subsumes 0D
-     scalars, small matrices, 1D LUTs, and outer-tile-invariant patch slices.
-  2. **Uniform Edge Staging (`Call::Image` $\\equiv$ `Call::Halide`) &
-     `MemoryType::Register` Promotion**: Evaluate reuse $\\text{evals}(v, L) /
-     |\\text{box}(u, L)|$ identically on input buffer wrappers and intermediate
-     `Func` edges to synthesize `.in(v)` staging panels (`GPUShared` / L1
-     `Stack`), and promote block- or thread-scoped producers with
-     constant-extent per-thread subtiles (`bound_extent`) directly to
-     `MemoryType::Register` (`PromoteGPURegisters`).
-  3. **Pure Byte-Capacity Placement (Zero Stage/Update Count Gates)**: Govern
-     sliding-window segments, multi-stage subtile/scanline fusion, register
-     residency, and multi-scale pyramid cuts strictly by exact `box_required`
-     bytes $\\le C\_{\\text{reg/L1/L2/Shared}}$ and coordinate constancy—never
-     by stage counts or `num_update_definitions()`.
-  4. **Variance-Guided Loop Commutation (`Var` $\\leftrightarrow$ `RVar`) &
-     AST-Bounded Unrolling**: Separate cross-coordinate sequential recurrences
-     from pointwise order-sensitive reductions; commute stride-1 SIMD `Var`
-     loops *inside* `RVar` loops whenever `RDom::where` predicates or `Select`
-     (`mux`) selectors depend on `RVar`s and not on the SIMD `Var`, unrolling
-     constant `RVar`s up to an instruction-cache AST budget.
-  5. **Semantics-Preserving `.specialize()` & Per-Node LCA Coordinate Search**:
-     Emit chained single-equality `.specialize(dim.min() == M)` /
-     `.specialize(dim.extent() == E)` fast paths on symbolic small axes from
-     Phase 1 bounds, and step individual producers independently up and down
-     their consumer LCA loop chain in Phase 4 using per-`Func` profiler
-     counters.
-  6. **Multi-Consumer Cone Splitting (`Func::clone_in`)**: When a producer feeds
-     disjoint consumer loop trees ($\\text{LCA}(C) = \\text{root}$), partition
-     $C$ into connected LCA cones ${G_j}$ via `.clone_in()` whenever Roofline
-     recompute cost $\\sum_j T\_{\\text{ALU}}(u, G_j) < T\_{\\text{ALU}}(u,
-     \\text{root}) +
-     2|\\text{Bytes}_{\\text{DRAM}}(u)|/\\text{BW}_{\\text{DRAM}}$ and each cone
-     fits in L1/Shared.
-  7. **Coprime Stride Padding ($\\gcd(\\text{RowStride},
-     N\_{\\text{banks/sets}}) = 1$)**: Pad `GPUShared` panel strides and
-     multi-row CPU ring/tile strides by one alignment quantum via
-     `.align_storage()` whenever row stride aliases `gpu.shared_memory_banks` or
-     `cache_hierarchy.l1d_set_stride_bytes`, eliminating GPU bank conflicts and
-     CPU cache-set thrashing number-theoretically.
-  8. **Hardware-Parametric Vectorized Staging & Warp-Lane Mapping (`GPULane`)**:
-     Split contiguous GPU `.in()` staging axes by $v = \\max(1, \\lfloor
-     \\text{gpu.max_vector_load_bytes} / |T| \\rfloor)$ when panel width $\\ge v
-     \\cdot N\_{\\text{threads}}$ (adapting automatically across GPU
-     architectures' widest coalesced load/store widths), and bind warp-width
-     contiguous dimensions/reductions to `gpu_lanes`
-     (`gpu.warp_or_simdgroup_width`) so Halide lowers intra-warp reductions to
-     register shuffles.
-  9. **Boundary-Clamp Amortization in Edge Staging**: Include eliminated
-     boundary-clamp/select ALU ops ($\\text{taps} \\times \\text{ops}(u)$) in
-     the edge-staging Roofline inequality so multi-tap `BoundaryConditions`
-     wrappers stage once per tile in L1/`GPUShared` instead of evaluating clamp
-     branches at every stencil tap.
+  01. **Footprint-Invariance Hoisting ($\\Delta\\text{box}(u, L) = 0$)**: Along
+      any consumer LCA loop path, hoist producer $u$ outward across every loop
+      $L$ where `Internal::box_required` does not shrink ($|\\text{box}(u, L)| =
+      |\\text{box}(u, \\text{parent}(L))|$, including promoting to
+      `compute_root` when $|\\text{box}(u, L\_{\\text{par}})| \\ge
+      |\\text{box}(u, \\text{root})|$ across $>1$ parallel tasks/blocks). One
+      law subsumes 0D scalars, small matrices, 1D LUTs, and outer-tile-invariant
+      patch slices.
+  02. **Uniform Edge Staging (`Call::Image` $\\equiv$ `Call::Halide`) &
+      `MemoryType::Register` Promotion**: Evaluate reuse $\\text{evals}(v, L) /
+      |\\text{box}(u, L)|$ identically on input buffer wrappers and intermediate
+      `Func` edges to synthesize `.in(v)` staging panels (`GPUShared` / L1
+      `Stack`), and promote block- or thread-scoped producers with
+      constant-extent per-thread subtiles (`bound_extent`) directly to
+      `MemoryType::Register` (`PromoteGPURegisters`).
+  03. **Pure Byte-Capacity Placement (Zero Stage/Update Count Gates)**: Govern
+      sliding-window segments, multi-stage subtile/scanline fusion, register
+      residency, and multi-scale pyramid cuts strictly by exact `box_required`
+      bytes $\\le C\_{\\text{reg/L1/L2/Shared}}$ and coordinate constancy—never
+      by stage counts or `num_update_definitions()`.
+  04. **Variance-Guided Loop Commutation (`Var` $\\leftrightarrow$ `RVar`) &
+      AST-Bounded Unrolling**: Separate cross-coordinate sequential recurrences
+      from pointwise order-sensitive reductions; commute stride-1 SIMD `Var`
+      loops *inside* `RVar` loops whenever `RDom::where` predicates or `Select`
+      (`mux`) selectors depend on `RVar`s and not on the SIMD `Var`, unrolling
+      constant `RVar`s up to an instruction-cache AST budget.
+  05. **Semantics-Preserving `.specialize()` & Per-Node LCA Coordinate Search**:
+      Emit chained single-equality `.specialize(dim.min() == M)` /
+      `.specialize(dim.extent() == E)` fast paths on symbolic small axes from
+      Phase 1 bounds, and step individual producers independently up and down
+      their consumer LCA loop chain in Phase 4 using per-`Func` profiler
+      counters.
+  06. **Multi-Consumer Cone Splitting (`Func::clone_in`)**: When a producer
+      feeds disjoint consumer loop trees ($\\text{LCA}(C) = \\text{root}$),
+      partition $C$ into connected LCA cones ${G_j}$ via `.clone_in()` whenever
+      Roofline recompute cost $\\sum_j T\_{\\text{ALU}}(u, G_j) \<
+      T\_{\\text{ALU}}(u, \\text{root}) +
+      2|\\text{Bytes}_{\\text{DRAM}}(u)|/\\text{BW}_{\\text{DRAM}}$ and each
+      cone fits in L1/Shared.
+  07. **Coprime Stride Padding ($\\gcd(\\text{RowStride},
+      N\_{\\text{banks/sets}}) = 1$)**: Pad `GPUShared` panel strides and
+      multi-row CPU ring/tile strides by one alignment quantum via
+      `.align_storage()` whenever row stride aliases `gpu.shared_memory_banks`
+      or `cache_hierarchy.l1d_set_stride_bytes`, eliminating GPU bank conflicts
+      and CPU cache-set thrashing number-theoretically.
+  08. **Hardware-Parametric Vectorized Staging & Warp-Lane Mapping
+      (`GPULane`)**: Split contiguous GPU `.in()` staging axes by $v = \\max(1,
+      \\lfloor \\text{gpu.max_vector_load_bytes} / |T| \\rfloor)$ when panel
+      width $\\ge v \\cdot N\_{\\text{threads}}$ (adapting automatically across
+      GPU architectures' widest coalesced load/store widths), and bind
+      warp-width contiguous dimensions/reductions to `gpu_lanes`
+      (`gpu.warp_or_simdgroup_width`) so Halide lowers intra-warp reductions to
+      register shuffles.
+  09. **Boundary-Clamp Amortization in Edge Staging**: Include eliminated
+      boundary-clamp/select ALU ops ($\\text{taps} \\times \\text{ops}(u)$) in
+      the edge-staging Roofline inequality so multi-tap `BoundaryConditions`
+      wrappers stage once per tile in L1/`GPUShared` instead of evaluating clamp
+      branches at every stencil tap.
+  10. **Operand Reuse-Matrix Axis Selection & Two-Level `.in().in()` Register
+      Staging**: Construct the pure-axis $\\times$ `RVar`-operand incidence
+      matrix $M[d, e]$ to identify outer-product contractions where one operand
+      is stride-1 along $d$ and another is invariant along $d$
+      (`preferred_reuse_lane_dim`), permute internal producer `storage_order` to
+      match, and chain `.in(consumer).in()` register vector load wrappers on
+      unrolled contractions.
+  11. **AST Modular Phase Alignment ($P_d = \\operatorname{lcm}$) &
+      Narrow-Integer SIMD Widening**: Extract modular phase periods $P_d =
+      \\operatorname{lcm}\_k p_k \\le P\_{\\max}$ (`v % p`, `(v + c) % p`) and
+      minimum AST operand/cast byte width $b\_{\\min}$, widening natural SIMD
+      lanes by $|T| / b\_{\\min}$ on mixed-width integer stages and unrolling
+      inner phase-aligned loops by $P_d$ so `UnrollLoops` + `Simplify` fold away
+      per-pixel phase branches.
+  12. **Symbolic Finite-Difference Sublinear Brick Staging**: Probe producer
+      required box growth across interior consumer windows $W \\in \\{32,
+      128\\}$ via `Internal::box_required`; whenever $0 \<
+      \\Delta\\text{ext}\_p(128) / \\Delta\\text{ext}\_p(32) \\le 2.5$
+      (capturing `cast<int>(floor(x / s))`, rational pyramids, and 3D bilateral
+      grids without pattern matching), cut at the coarse source and
+      cooperatively stage its compact per-tile brick into `GPUShared` / L1
+      `Stack` across subgraphs.
+  13. **Hardware Software Pipelining (`GPUSharedAsync` `cp.async`, Guarded CPU
+      `.async()`, `.prefetch()`, & `.gpu_max_registers()`)**: Upgrade
+      cooperative `GPUShared` panels on `sm_80+` to `MemoryType::GPUSharedAsync`
+      (`cp.async`) when all 10 PTX unpredicated bare-load invariants hold; emit
+      CPU `.async()` strictly on non-hoisted, forward-folded (`factor >= 2`)
+      `StoreAtComputeAt` producers whose non-inline upstream dependencies reside
+      outside `store_at`; emit CPU `.prefetch()` on streaming `ComputeRoot`
+      inputs; and sweep `.gpu_max_registers(DeviceAPI::CUDA, R)` occupancy
+      targets during Phase 4 coordinate descent.
 - **Justification**: A bag of `if/else` heuristics fails silently on novel DAG
   topologies (5D contractions, transposed scans, custom `extern`s) and encodes
   hidden LLVM assumptions. An algebraic spanning set constrained by physical

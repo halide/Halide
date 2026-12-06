@@ -81,6 +81,8 @@ struct StageAnalysis {
     bool has_rvar_bound_producer = false;
     bool has_pure_invariant_rvar_control = false;
     int preferred_stride1_dim = 0;
+    int reuse_lane_dim = -1;
+    std::vector<int> broadcast_partner_dims;
     int live_ssa_values = 2;
     int64_t pure_parallelism_est = 1;
     std::vector<bool> rvar_is_associative;
@@ -96,6 +98,7 @@ struct FuncNode {
     int num_tuple_elements = 1;
     std::vector<Type> output_types;
     int bytes_per_point = 4;
+    int min_ast_elem_bytes = 4;
     std::vector<DimBound> root_bounds;
     int64_t estimated_root_points = 1;
     int64_t estimated_root_bytes = 4;
@@ -108,8 +111,10 @@ struct FuncNode {
     std::string cut_reason;
     int subgraph_id = 0;
     int pyramid_octave = 0;
+    int preferred_reuse_lane_dim = -1;
     int align_quantum_x = 1;
     int align_quantum_y = 1;
+    std::vector<int> phase_period_per_dim;
     bool prefers_interleaved_channels = false;
     bool has_interleaved_output_stride = false;
     bool has_boundary_clamp_select = false;

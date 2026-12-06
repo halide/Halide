@@ -1136,9 +1136,18 @@ void run_subgraph_tournament(const Pipeline &pipeline,
                              int &successful_composite_runs,
                              int &total_evals) {
     const int num_subgraphs = static_cast<int>(subgraphs.size());
+    const SearchTuningConfig &stune = options.tuning.search;
+    const bool prefer_isolated_subgraphs =
+        (stune.enable_isolated_subgraph_eval && num_subgraphs > 1 &&
+         static_cast<int>(dag.nodes.size()) >= stune.isolated_subgraph_min_dag_nodes);
     int max_rounds = 0;
     for (const auto &pool : pools) {
         max_rounds = (std::max)(max_rounds, static_cast<int>(pool.size()));
+    }
+    if (prefer_isolated_subgraphs) {
+        // Run a compact 2-round composite calibration to capture cross-subgraph time shares,
+        // reserving remaining Phase 3 budget for fast isolated subgraph micro-batches.
+        max_rounds = (std::min)(max_rounds, (std::max)(2, options.tuning.search.parallel_compile_workers));
     }
 
     aslog(1) << "ProfileGuided [Phase 3]: starting simultaneous tournament ("
@@ -1165,7 +1174,10 @@ void run_subgraph_tournament(const Pipeline &pipeline,
         batch_chosen_idx.push_back(std::move(chosen_idx));
     }
 
-    const double batch_budget = (std::max)(1.5, timer.remaining_sec() - phase3_reserve_sec);
+    const double full_avail = (std::max)(1.5, timer.remaining_sec() - phase3_reserve_sec);
+    const double batch_budget = prefer_isolated_subgraphs ?
+                                    (std::max)(3.0, full_avail * 0.45) :
+                                    full_avail;
     std::vector<CandidateRunResult> batch_results = evaluate_candidates_batch(
         pipeline, batch_trees, dag, target, hw, options,
         /*collect_profile_counters=*/true, batch_budget);
@@ -1235,19 +1247,24 @@ void run_skew_standalone_fallback(const Pipeline &pipeline,
                                   int &total_evals) {
     const SearchTuningConfig &stune = options.tuning.search;
     const int num_subgraphs = static_cast<int>(subgraphs.size());
+    const bool large_multi_sg =
+        (stune.enable_isolated_subgraph_eval &&
+         static_cast<int>(dag.nodes.size()) >= stune.isolated_subgraph_min_dag_nodes);
     if (num_subgraphs <= 1 || num_subgraphs > stune.skew_max_subgraphs || dag.subgraphs.empty() ||
-        successful_composite_runs <= 0 || timer.expired(4.0)) {
+        (successful_composite_runs <= 0 && !large_multi_sg) || timer.expired(4.0)) {
         return;
     }
 
     std::vector<double> mean_sg_ns(static_cast<size_t>(num_subgraphs), 0.0);
     double total_mean_ns = 0.0;
     double max_mean_ns = 0.0;
-    for (int s = 0; s < num_subgraphs; ++s) {
-        mean_sg_ns[static_cast<size_t>(s)] =
-            subgraph_sum_ns[static_cast<size_t>(s)] / static_cast<double>(successful_composite_runs);
-        total_mean_ns += mean_sg_ns[static_cast<size_t>(s)];
-        max_mean_ns = (std::max)(max_mean_ns, mean_sg_ns[static_cast<size_t>(s)]);
+    if (successful_composite_runs > 0) {
+        for (int s = 0; s < num_subgraphs; ++s) {
+            mean_sg_ns[static_cast<size_t>(s)] =
+                subgraph_sum_ns[static_cast<size_t>(s)] / static_cast<double>(successful_composite_runs);
+            total_mean_ns += mean_sg_ns[static_cast<size_t>(s)];
+            max_mean_ns = (std::max)(max_mean_ns, mean_sg_ns[static_cast<size_t>(s)]);
+        }
     }
 
     for (int s = 0; s < num_subgraphs; ++s) {
@@ -1255,7 +1272,7 @@ void run_skew_standalone_fallback(const Pipeline &pipeline,
             break;
         }
         const Subgraph &sg = subgraphs[static_cast<size_t>(s)];
-        if (!sg.external_producer_indices.empty() ||
+        if ((!stune.enable_isolated_subgraph_eval && !sg.external_producer_indices.empty()) ||
             pools[static_cast<size_t>(s)].size() <= 1) {
             continue;
         }
@@ -1276,7 +1293,11 @@ void run_skew_standalone_fallback(const Pipeline &pipeline,
         const bool high_ratio = (max_mean_ns > 0.0 &&
                                  mean_sg_ns[static_cast<size_t>(s)] * stune.skew_ratio_threshold < max_mean_ns);
         const bool unmeasured = (total_mean_ns <= 0.0);
-        if (!below_share && !high_ratio && !unmeasured) {
+        const bool heavy_unexhausted =
+            (large_multi_sg &&
+             static_cast<int>(pools[static_cast<size_t>(s)].size()) > successful_composite_runs &&
+             (unmeasured || mean_sg_ns[static_cast<size_t>(s)] >= 0.08 * total_mean_ns));
+        if (!below_share && !high_ratio && !unmeasured && !heavy_unexhausted) {
             continue;
         }
 
@@ -1285,25 +1306,34 @@ void run_skew_standalone_fallback(const Pipeline &pipeline,
         const int top_n = (std::min)(stune.skew_top_candidates, static_cast<int>(current_order.size()));
 
         aslog(1) << "ProfileGuided [Phase 3]: subgraph " << s
-                 << " shows runtime skew (mean=" << (mean_sg_ns[static_cast<size_t>(s)] * 1e-6)
-                 << " ms); running standalone profiling on top " << top_n << " candidates.\n";
+                 << " isolated micro-evaluation on top " << top_n << " candidates.\n";
 
+        std::vector<ScheduleTree> sg_batch;
+        std::vector<int> sg_batch_v;
+        sg_batch.reserve(static_cast<size_t>(top_n));
+        sg_batch_v.reserve(static_cast<size_t>(top_n));
         for (int i = 0; i < top_n; ++i) {
-            if (timer.expired(2.5)) {
-                break;
-            }
             const int v = current_order[static_cast<size_t>(i)];
-            const ScheduleTree &cand = pools[static_cast<size_t>(s)][static_cast<size_t>(v)];
-            const double run_timeout = compute_run_timeout(timer, 2.0);
-            CandidateRunResult res = evaluate_candidate(
-                pipeline, cand, dag, target, hw, options,
-                /*collect_profile_counters=*/true, run_timeout, /*isolated_subgraph_id=*/s);
-            ++total_evals;
+            sg_batch.push_back(pools[static_cast<size_t>(s)][static_cast<size_t>(v)]);
+            sg_batch_v.push_back(v);
+        }
 
+        const double sg_budget = (std::max)(1.5, (timer.remaining_sec() - 2.5) * 0.55);
+        std::vector<CandidateRunResult> sg_results = evaluate_candidates_batch(
+            pipeline, sg_batch, dag, target, hw, options,
+            /*collect_profile_counters=*/true, sg_budget, /*isolated_subgraph_id=*/s);
+
+        for (size_t i = 0; i < sg_results.size(); ++i) {
+            const CandidateRunResult &res = sg_results[i];
+            if (res.timed_out && res.error_message == "Batch budget expired") {
+                continue;
+            }
+            ++total_evals;
             if (!res.succeeded) {
                 continue;
             }
-
+            const int v = sg_batch_v[i];
+            const ScheduleTree &cand = sg_batch[i];
             record_surrogate_observations(surrogate, cand, dag, res, hw, &sg.func_indices);
             const double prof_ns = sum_subgraph_profile_ns(res, dag, sg.func_indices);
             const double score_ns = res.wall_time_ns > 0.0 ? res.wall_time_ns : prof_ns;
@@ -2723,6 +2753,34 @@ std::vector<ProposedNeighbor> build_ranked_coordinate_descent_neighbors(
         }
         if (!lock_splits) {
             propose_tile_and_unroll_neighbors(best_tree, node, target, hw, raw_neighbors);
+        }
+        // Extension 4: CUDA `.gpu_max_registers(DeviceAPI::CUDA, cap)` occupancy sweep on the
+        // enclosing `ComputeRoot` kernel host (`node` if `ComputeRoot`, else its `compute_at` root).
+        if (bi == 0 && target.has_feature(Target::CUDA) &&
+            !options.tuning.grammar.gpu_max_registers_candidates.empty()) {
+            int root_k_idx = node.topo_index;
+            if (cur_spec != nullptr && cur_spec->placement != PlacementKind::ComputeRoot &&
+                !cur_spec->compute_at_func.empty()) {
+                if (const FuncNode *rn = dag.find_node(cur_spec->compute_at_func)) {
+                    root_k_idx = rn->topo_index;
+                }
+            }
+            if (root_k_idx >= 0 && root_k_idx < static_cast<int>(best_tree.funcs.size()) &&
+                best_tree.funcs[root_k_idx].placement == PlacementKind::ComputeRoot &&
+                !best_tree.funcs[root_k_idx].has_lock(ScheduleLock::Storage)) {
+                for (int cap : options.tuning.grammar.gpu_max_registers_candidates) {
+                    if (cap <= 0 || best_tree.funcs[root_k_idx].gpu_max_registers == cap) {
+                        continue;
+                    }
+                    ScheduleTree reg_cand = best_tree;
+                    reg_cand.funcs[root_k_idx].gpu_max_registers = cap;
+                    raw_neighbors.push_back(ProposedNeighbor{
+                        std::move(reg_cand),
+                        dag.nodes[root_k_idx].subgraph_id,
+                        {dag.nodes[root_k_idx].name},
+                        0.0});
+                }
+            }
         }
     }
 

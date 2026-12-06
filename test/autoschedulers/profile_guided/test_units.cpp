@@ -6,6 +6,7 @@
 #include "PGASTuningConfig.h"
 #include "RuleGenerator.h"
 #include "RuleHelpers.h"
+#include "RuleLegality.h"
 #include "RulePlacement.h"
 #include "ScheduleCache.h"
 #include "ScheduleEmitter.h"
@@ -876,6 +877,342 @@ bool test_nine_algebraic_invariants() {
     return true;
 }
 
+bool test_extensions_1_to_5() {
+    Target host_t = get_host_target();
+    HardwareProfile cpu_hw = HardwareProfile::probe_for_target(host_t, /*allow_host_probe=*/true);
+    cpu_hw.core_topology.performance_cores = 16;
+    cpu_hw.core_topology.smt_threads_per_core = 2;
+    cpu_hw.core_topology.thread_stack_bytes = 1048576ULL;
+    cpu_hw.simd.vector_bits = 256;
+    cpu_hw.simd.num_vector_registers = 16;
+    cpu_hw.cache_hierarchy.l1d_bytes_per_core = 32768;
+    cpu_hw.cache_hierarchy.l2_bytes_per_core = 524288;
+    cpu_hw.cache_hierarchy.slc_or_l3_bytes = 33554432;
+
+    // 1. Config & ScheduleTree JSON / C++ Emitter round-trip for new Extension 1-5 fields.
+    {
+        PGASTuningConfig cfg;
+        cfg.dag.max_phase_lcm_period = 8;
+        cfg.dag.sublinear_probe_max_growth_ratio = 1.75;
+        cfg.grammar.enable_reuse_matrix_axis = false;
+        cfg.grammar.enable_two_level_in_staging = false;
+        cfg.grammar.enable_narrow_simd_widening = false;
+        cfg.grammar.enable_cpu_async = false;
+        cfg.grammar.max_async_producers_per_subgraph = 2;
+        cfg.grammar.enable_gpu_shared_async = false;
+        cfg.grammar.cpu_prefetch_offset = 3;
+        cfg.grammar.gpu_max_registers_candidates = {48, 64, 96};
+        cfg.search.parallel_compile_workers = 6;
+        cfg.search.enable_isolated_subgraph_eval = false;
+        cfg.search.isolated_subgraph_min_dag_nodes = 32;
+
+        PGASTuningConfig rt = PGASTuningConfig::parse_json(cfg.to_json());
+        PGAS_CHECK(rt.dag.max_phase_lcm_period == 8);
+        PGAS_CHECK(std::abs(rt.dag.sublinear_probe_max_growth_ratio - 1.75) < 1e-6);
+        PGAS_CHECK(!rt.grammar.enable_reuse_matrix_axis);
+        PGAS_CHECK(!rt.grammar.enable_two_level_in_staging);
+        PGAS_CHECK(!rt.grammar.enable_narrow_simd_widening);
+        PGAS_CHECK(!rt.grammar.enable_cpu_async);
+        PGAS_CHECK(rt.grammar.max_async_producers_per_subgraph == 2);
+        PGAS_CHECK(!rt.grammar.enable_gpu_shared_async);
+        PGAS_CHECK(rt.grammar.cpu_prefetch_offset == 3);
+        PGAS_CHECK(rt.grammar.gpu_max_registers_candidates.size() == 3 &&
+                   rt.grammar.gpu_max_registers_candidates[1] == 64);
+        PGAS_CHECK(rt.search.parallel_compile_workers == 6);
+        PGAS_CHECK(!rt.search.enable_isolated_subgraph_eval);
+        PGAS_CHECK(rt.search.isolated_subgraph_min_dag_nodes == 32);
+    }
+
+    // 2. Extension 1: Operand reuse-matrix axis discovery (`c` in 4D conv) + CPU/GPU candidate codegen.
+    {
+        ImageParam in_act(Float(32), 4, "in_act");
+        ImageParam filt(Float(32), 4, "filt");
+        in_act.dim(0).set_estimate(0, 64);
+        in_act.dim(1).set_estimate(0, 50);
+        in_act.dim(2).set_estimate(0, 40);
+        in_act.dim(3).set_estimate(0, 2);
+        filt.dim(0).set_estimate(0, 64);
+        filt.dim(1).set_estimate(0, 3);
+        filt.dim(2).set_estimate(0, 3);
+        filt.dim(3).set_estimate(0, 64);
+
+        Var x("x"), y("y"), c("c"), n("n");
+        RDom r(0, 3, 0, 3, 0, 64, "r");
+        Func conv("conv"), relu("relu");
+        conv(x, y, c, n) = 0.0f;
+        conv(x, y, c, n) += filt(c, r.x, r.y, r.z) * in_act(r.z, x + r.x, y + r.y, n);
+        relu(x, y, c, n) = max(conv(x, y, c, n), 0.0f);
+        relu.set_estimates({{0, 48}, {0, 38}, {0, 64}, {0, 2}});
+
+        Pipeline p_conv(relu);
+        DAGInfo dag_cpu = analyze_dag(p_conv, host_t, cpu_hw);
+        const FuncNode *conv_n = dag_cpu.find_node("conv");
+        const FuncNode *relu_n = dag_cpu.find_node("relu");
+        PGAS_CHECK(conv_n != nullptr && relu_n != nullptr);
+        PGAS_CHECK(conv_n->stages.size() == 2 && conv_n->stages[1].reuse_lane_dim == 2);
+        PGAS_CHECK(!conv_n->stages[1].broadcast_partner_dims.empty());
+        PGAS_CHECK(conv_n->preferred_reuse_lane_dim == 2 && relu_n->preferred_reuse_lane_dim == 2);
+
+        auto cpu_cands = enumerate_subgraph_candidates(dag_cpu, TraceReport{}, 0, host_t, cpu_hw, 24, 1);
+        bool saw_cpu_reuse_axis = false;
+        for (const ScheduleTree &cand : cpu_cands) {
+            const FuncScheduleSpec *cs = cand.find_func("conv");
+            if (cs && !cs->storage_order.empty() && cs->storage_order[0] == "c") {
+                saw_cpu_reuse_axis = true;
+                break;
+            }
+        }
+        PGAS_CHECK(saw_cpu_reuse_axis);
+
+        if (host_t.arch == Target::X86) {
+            Target gpu_t = host_t.with_feature(Target::CUDA).with_feature(Target::CUDACapability80);
+            HardwareProfile gpu_hw = HardwareProfile::probe_for_target(gpu_t, /*allow_host_probe=*/false);
+            gpu_hw.gpu.warp_or_simdgroup_width = 32;
+            gpu_hw.gpu.max_threads_per_threadgroup = 1024;
+            gpu_hw.gpu.threadgroup_memory_bytes = 49152;
+            gpu_hw.gpu.max_registers_per_thread = 64;
+            gpu_hw.gpu.compute_units = 48;
+
+            DAGInfo dag_gpu = analyze_dag(p_conv, gpu_t, gpu_hw);
+            auto gpu_cands = enumerate_subgraph_candidates(dag_gpu, TraceReport{}, 0, gpu_t, gpu_hw, 20, 3);
+            bool saw_gpu_reuse_and_async_shared = false;
+            for (const ScheduleTree &cand : gpu_cands) {
+                const FuncScheduleSpec *cs = cand.find_func("conv");
+                if (!cs || cs->placement != PlacementKind::ComputeAt ||
+                    cs->memory_type != MemoryType::Register) {
+                    continue;
+                }
+                bool has_async_in = false;
+                for (const FuncScheduleSpec &fs : cand.funcs) {
+                    if (fs.shared_stage_in.enabled &&
+                        fs.shared_stage_in.memory_type == MemoryType::GPUSharedAsync) {
+                        has_async_in = true;
+                        break;
+                    }
+                }
+                if (has_async_in) {
+                    // Compile lowered PTX module to verify `cp.async` + per-lane Register legality!
+                    Func conv_c("conv"), relu_c("relu");
+                    conv_c(x, y, c, n) = 0.0f;
+                    conv_c(x, y, c, n) += filt(c, r.x, r.y, r.z) * in_act(r.z, x + r.x, y + r.y, n);
+                    relu_c(x, y, c, n) = max(conv_c(x, y, c, n), 0.0f);
+                    relu_c.set_estimates({{0, 48}, {0, 38}, {0, 64}, {0, 2}});
+                    ScheduleTree roundtrip = ScheduleTree::parse_json(cand.to_json());
+                    PGAS_CHECK(roundtrip.structural_hash() == cand.structural_hash());
+                    Pipeline p_mod(relu_c);
+                    roundtrip.apply_to_pipeline(p_mod, gpu_t);
+                    Module m = p_mod.compile_to_module(
+                        p_mod.infer_arguments(), "pgas_conv_reuse_async", gpu_t.with_feature(Target::NoRuntime));
+                    PGAS_CHECK(!m.functions().empty());
+                    saw_gpu_reuse_and_async_shared = true;
+                    break;
+                }
+            }
+            PGAS_CHECK(saw_gpu_reuse_and_async_shared);
+        }
+    }
+
+    // 3. Extension 2: AST modular phase alignment (`y % 2`) & narrow-integer SIMD widening (`uint8 -> int16`).
+    {
+        ImageParam raw_u8(UInt(8), 2, "raw_u8");
+        raw_u8.dim(0).set_estimate(0, 512);
+        raw_u8.dim(1).set_estimate(0, 512);
+        Var x("x"), y("y");
+        Func demosaic("demosaic");
+        demosaic(x, y) = select((y % 2) == 0,
+                                cast<int16_t>(raw_u8(x, y)) + int16_t{3},
+                                cast<int16_t>(raw_u8(x, y)) * int16_t{2});
+        demosaic.set_estimates({{0, 512}, {0, 512}});
+
+        Pipeline p_dem(demosaic);
+        DAGInfo dag_dem = analyze_dag(p_dem, host_t, cpu_hw);
+        const FuncNode *dn = dag_dem.find_node("demosaic");
+        PGAS_CHECK(dn != nullptr);
+        PGAS_CHECK(dn->bytes_per_point == 2 && dn->min_ast_elem_bytes == 1);
+        PGAS_CHECK(dn->phase_period_per_dim.size() >= 2 && dn->phase_period_per_dim[1] == 2);
+        PGAS_CHECK((dn->align_quantum_y % 2) == 0);
+
+        auto dem_cands = enumerate_subgraph_candidates(dag_dem, TraceReport{}, 0, host_t, cpu_hw, 12, 5);
+        const int base_i16_lanes = cpu_hw.simd.natural_lanes(Int(16));
+        bool saw_widened_vec_and_phase_unroll = false;
+        for (const ScheduleTree &cand : dem_cands) {
+            const FuncScheduleSpec *ds = cand.find_func("demosaic");
+            if (!ds || ds->stages.empty()) {
+                continue;
+            }
+            bool vec_widened = false;
+            bool phase_unrolled = false;
+            for (const SplitDirective &sp : ds->stages[0].splits) {
+                for (const LoopBinding &lb : ds->stages[0].bindings) {
+                    if (lb.var == sp.inner_var && lb.annotation == LoopAnnotation::Vectorize &&
+                        sp.factor >= base_i16_lanes * 2) {
+                        vec_widened = true;
+                    }
+                    if (lb.var == sp.inner_var && lb.annotation == LoopAnnotation::Unroll &&
+                        sp.factor == 2) {
+                        phase_unrolled = true;
+                    }
+                }
+            }
+            if (vec_widened && phase_unrolled) {
+                saw_widened_vec_and_phase_unroll = true;
+                break;
+            }
+        }
+        PGAS_CHECK(saw_widened_vec_and_phase_unroll);
+    }
+
+    // 4. Extension 3: Symbolic finite-difference sublinear resampling detection (`cast<int>(floor(x / s))`).
+    {
+        ImageParam low_in(Float(32), 3, "low_in");
+        low_in.dim(0).set_estimate(0, 32);
+        low_in.dim(1).set_estimate(0, 32);
+        low_in.dim(2).set_estimate(0, 4);
+        Var x("x"), y("y"), c("c");
+        RDom rk(0, 3, "rk");
+        Func coarse_grid("coarse_grid"), upsampled("upsampled");
+        coarse_grid(x, y, c) = 0.0f;
+        coarse_grid(x, y, c) += low_in(clamp(x + rk - 1, 0, 31), y, c) * 0.33f;
+
+        Expr gx = clamp(cast<int>(floor(cast<float>(x) / 16.0f)), 0, 30);
+        Expr gy = clamp(cast<int>(floor(cast<float>(y) / 16.0f)), 0, 30);
+        upsampled(x, y, c) = 0.5f * (coarse_grid(gx, gy, c) + coarse_grid(gx + 1, gy + 1, c));
+        upsampled.set_estimates({{0, 512}, {0, 512}, {0, 4}});
+
+        Pipeline p_up(upsampled);
+        DAGInfo dag_up = analyze_dag(p_up, host_t, cpu_hw);
+        const FuncNode *gn = dag_up.find_node("coarse_grid");
+        const FuncNode *un = dag_up.find_node("upsampled");
+        PGAS_CHECK(gn != nullptr && un != nullptr);
+        PGAS_CHECK(gn->is_structural_cut && gn->cut_reason == "coarse_upsample_source");
+        bool saw_upsample_edge = false;
+        for (const EdgeFootprint &ef : un->incoming_edges) {
+            if (ef.producer_name == "coarse_grid" && ef.is_upsample && ef.decimation_factor >= 8) {
+                saw_upsample_edge = true;
+            }
+        }
+        PGAS_CHECK(saw_upsample_edge);
+    }
+
+    // 5. Extension 4: Strict `.async()`, `.prefetch()`, `.gpu_max_registers()`, and `.in().in()` legality guards.
+    {
+        Buffer<float, 2> src_buf(256, 256);
+        for (int yy = 0; yy < 256; ++yy) {
+            for (int xx = 0; xx < 256; ++xx) {
+                src_buf(xx, yy) = static_cast<float>((xx * 5 + yy * 11) % 97) * 0.01f;
+            }
+        }
+        auto build_chain = [&]() {
+            Var x("x"), y("y");
+            Func clamped = BoundaryConditions::repeat_edge(src_buf);
+            Func blur_x("async_blur_x"), blur_y("async_blur_y"), out("async_out");
+            blur_x(x, y) = (clamped(x - 1, y) + clamped(x, y) + clamped(x + 1, y)) * (1.0f / 3.0f);
+            blur_y(x, y) = (blur_x(x, y - 1) + blur_x(x, y) + blur_x(x, y + 1)) * (1.0f / 3.0f);
+            out(x, y) = blur_y(x, y) * 2.0f;
+            out.set_estimates({{0, 256}, {0, 256}});
+            return Pipeline(out);
+        };
+
+        Pipeline ref_p = build_chain();
+        Buffer<float, 2> ref_out(256, 256);
+        ref_p.realize(ref_out, host_t);
+
+        DAGInfo dag_a = analyze_dag(ref_p, host_t, cpu_hw);
+        auto a_cands = enumerate_subgraph_candidates(dag_a, TraceReport{}, 0, host_t, cpu_hw, 24, 9);
+        const ScheduleTree *valid_async_cand = nullptr;
+        for (const ScheduleTree &cand : a_cands) {
+            const FuncScheduleSpec *bx = cand.find_func("async_blur_x");
+            if (bx && bx->async_producer) {
+                PGAS_CHECK(!bx->hoist_storage);
+                PGAS_CHECK(bx->placement == PlacementKind::StoreAtComputeAt);
+                PGAS_CHECK(bx->fold_storage.has_value() && bx->fold_storage->factor >= 2);
+                valid_async_cand = &cand;
+                break;
+            }
+        }
+        PGAS_CHECK(valid_async_cand != nullptr);
+
+        // Execute valid CPU `.async()` candidate and verify exact numerical match + C++ emitter source!
+        {
+            ScheduleTree rt = ScheduleTree::parse_json(valid_async_cand->to_json());
+            PGAS_CHECK(rt.structural_hash() == valid_async_cand->structural_hash());
+            std::string cpp_src = emit_schedule_source(rt, dag_a, host_t, "async_test");
+            PGAS_CHECK(cpp_src.find(".async()") != std::string::npos);
+
+            Pipeline p_run = build_chain();
+            rt.apply_to_pipeline(p_run, host_t);
+            Buffer<float, 2> got_out(256, 256);
+            p_run.realize(got_out, host_t);
+            for (int yy = 0; yy < 256; ++yy) {
+                for (int xx = 0; xx < 256; ++xx) {
+                    PGAS_CHECK(std::abs(got_out(xx, yy) - ref_out(xx, yy)) < 1e-5f);
+                }
+            }
+        }
+
+        // Verify `RuleLegality` rejects illegal `.async()` combinations:
+        // (a) `hoist_storage == true` + `async_producer == true` -> cleared!
+        {
+            ScheduleTree bad_hoist = *valid_async_cand;
+            FuncScheduleSpec *bx = bad_hoist.find_func("async_blur_x");
+            PGAS_CHECK(bx != nullptr);
+            bx->hoist_storage = true;
+            bx->async_producer = true;
+            apply_rule4_hardware_binding_and_legality(
+                bad_hoist, dag_a, nullptr, host_t, cpu_hw, PGASTuningConfig{}.grammar);
+            PGAS_CHECK(!bad_hoist.find_func("async_blur_x")->async_producer);
+        }
+        // (b) Downstream `async_blur_y` marked `async_producer` while upstream `async_blur_x` is non-async
+        //     `ComputeAt` inside `store_at` (`bad_producer_nesting_error` hazard) -> cleared!
+        {
+            ScheduleTree bad_nest = *valid_async_cand;
+            FuncScheduleSpec *bx = bad_nest.find_func("async_blur_x");
+            FuncScheduleSpec *by = bad_nest.find_func("async_blur_y");
+            PGAS_CHECK(bx != nullptr && by != nullptr);
+            bx->async_producer = false;
+            bx->placement = PlacementKind::ComputeAt;
+            bx->store_at_func.clear();
+            bx->store_at_var.clear();
+            bx->fold_storage.reset();
+            by->placement = PlacementKind::StoreAtComputeAt;
+            by->store_at_func = "async_out";
+            by->store_at_var = bx->compute_at_var;
+            by->hoist_storage = false;
+            by->fold_storage = StorageFoldSpec{"y", 4, true};
+            by->async_producer = true;
+            apply_rule4_hardware_binding_and_legality(
+                bad_nest, dag_a, nullptr, host_t, cpu_hw, PGASTuningConfig{}.grammar);
+            PGAS_CHECK(!bad_nest.find_func("async_blur_y")->async_producer);
+        }
+        // (c) `.async()` and `.prefetch()` on GPU target -> cleared; `.gpu_max_registers` preserved on CUDA!
+        if (host_t.arch == Target::X86) {
+            Target cuda_t = host_t.with_feature(Target::CUDA).with_feature(Target::CUDACapability80);
+            HardwareProfile gpu_hw = HardwareProfile::probe_for_target(cuda_t, /*allow_host_probe=*/false);
+            ScheduleTree gpu_check = generate_baseline_schedule(dag_a, cuda_t, gpu_hw);
+            FuncScheduleSpec *bx = gpu_check.find_func("async_blur_x");
+            FuncScheduleSpec *out_s = gpu_check.find_func("async_out");
+            PGAS_CHECK(bx != nullptr && out_s != nullptr);
+            bx->async_producer = true;
+            if (!out_s->stages.empty()) {
+                out_s->stages[0].prefetches.push_back(PrefetchSpec{"async_blur_x", "y", "y", 2});
+            }
+            out_s->gpu_max_registers = 64;
+            apply_rule4_hardware_binding_and_legality(
+                gpu_check, dag_a, nullptr, cuda_t, gpu_hw, PGASTuningConfig{}.grammar);
+            PGAS_CHECK(!gpu_check.find_func("async_blur_x")->async_producer);
+            PGAS_CHECK(gpu_check.find_func("async_out")->stages[0].prefetches.empty());
+            PGAS_CHECK(gpu_check.find_func("async_out")->gpu_max_registers == 64);
+
+            ScheduleTree rt_gpu = ScheduleTree::parse_json(gpu_check.to_json());
+            PGAS_CHECK(rt_gpu.find_func("async_out")->gpu_max_registers == 64);
+            std::string gpu_cpp = emit_schedule_source(rt_gpu, dag_a, cuda_t, "maxreg_test");
+            PGAS_CHECK(gpu_cpp.find(".gpu_max_registers(::Halide::DeviceAPI::CUDA, 64)") != std::string::npos);
+        }
+    }
+
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -896,6 +1233,9 @@ int main() {
             return 1;
         }
         if (!test_nine_algebraic_invariants()) {
+            return 1;
+        }
+        if (!test_extensions_1_to_5()) {
             return 1;
         }
     } catch (const std::exception &e) {

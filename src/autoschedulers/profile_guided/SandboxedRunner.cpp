@@ -959,49 +959,28 @@ Func find_cloned_func_by_index_or_name(Pipeline &cloned_full,
     return Func();
 }
 
-// Builds an isolated sub-Pipeline when `isolated_subgraph_id` has no external Func dependencies; returns false otherwise.
-bool try_build_isolated_subpipeline(Pipeline &cloned_full,
-                                    const DAGInfo &dag,
-                                    const ScheduleTree &candidate,
-                                    int isolated_subgraph_id,
-                                    const Target &target,
-                                    const HardwareProfile &hw,
-                                    const PGASTuningConfig &tuning,
-                                    Pipeline *sub_pipe_out,
-                                    DAGInfo *sub_dag_out,
-                                    ScheduleTree *sub_tree_out) {
-    if (isolated_subgraph_id < 0 ||
-        isolated_subgraph_id >= static_cast<int>(dag.subgraphs.size())) {
-        return false;
-    }
-    const Subgraph &sg = dag.subgraphs[isolated_subgraph_id];
-    if (!sg.external_producer_indices.empty() || sg.root_cut_func_indices.empty()) {
-        return false;
-    }
-
-    std::vector<Func> sub_outputs;
-    sub_outputs.reserve(sg.root_cut_func_indices.size());
-    const size_t total_funcs = dag.nodes.size();
-
-    for (int idx : sg.root_cut_func_indices) {
-        if (idx < 0 || static_cast<size_t>(idx) >= total_funcs) {
-            return false;
-        }
-        Func matched = find_cloned_func_by_index_or_name(
-            cloned_full, total_funcs, idx, dag.nodes[idx].name);
-        if (!matched.defined()) {
-            return false;
-        }
-        sub_outputs.push_back(matched);
-    }
-
-    Pipeline sub_pipe(sub_outputs);
-    DAGInfo sub_dag = analyze_dag(sub_pipe, target, hw, tuning);
-
+// Remaps `candidate` onto `sub_dag` (treating synthetic `stand_in_names` as `ComputeInline`
+// while preserving any `.in(consumer)` shared-staging directives targeting consumers inside `sub_dag`).
+bool remap_candidate_to_isolated_subdag(const DAGInfo &sub_dag,
+                                        const std::set<std::string> &stand_in_names,
+                                        const ScheduleTree &candidate,
+                                        ScheduleTree *sub_tree_out) {
     ScheduleTree sub_tree;
     sub_tree.funcs.reserve(sub_dag.nodes.size());
     for (const FuncNode &sub_node : sub_dag.nodes) {
         const FuncScheduleSpec *orig = candidate.find_func(sub_node.name);
+        if (stand_in_names.count(sub_node.name) > 0) {
+            FuncScheduleSpec spec;
+            spec.func_index = sub_node.topo_index;
+            spec.func_name = sub_node.name;
+            spec.placement = PlacementKind::ComputeInline;
+            if (orig && orig->shared_stage_in.enabled &&
+                sub_dag.find_node(orig->shared_stage_in.consumer_func) != nullptr) {
+                spec.shared_stage_in = orig->shared_stage_in;
+            }
+            sub_tree.funcs.push_back(std::move(spec));
+            continue;
+        }
         if (!orig) {
             return false;
         }
@@ -1014,6 +993,7 @@ bool try_build_isolated_subpipeline(Pipeline &cloned_full,
             spec.store_at_func.clear();
             spec.store_at_var.clear();
             spec.hoist_storage = false;
+            spec.async_producer = false;
             spec.fold_storage.reset();
         } else {
             if (!spec.compute_at_func.empty() && !sub_dag.find_node(spec.compute_at_func)) {
@@ -1029,10 +1009,158 @@ bool try_build_isolated_subpipeline(Pipeline &cloned_full,
         }
         sub_tree.funcs.push_back(std::move(spec));
     }
+    *sub_tree_out = std::move(sub_tree);
+    return true;
+}
+
+// Extension 5 (Synthetic-Boundary Isolated Subgraph Micro-Pipeline).
+// Approach: Severs upstream `sg.external_producer_indices` by synthesizing typed `ImageParam`s
+//   (supporting single and Tuple outputs) wrapped in pure `Func` stand-ins with identical names
+//   and estimated `root_bounds`, rewrites calls inside `sg` via `Function::substitute_calls`, and
+//   stamps exact full-DAG `root_bounds` onto `sub_outputs` and `sub_dag`.
+bool try_build_isolated_subpipeline(Pipeline &cloned_full,
+                                    const DAGInfo &dag,
+                                    const ScheduleTree &candidate,
+                                    int isolated_subgraph_id,
+                                    const Target &target,
+                                    const HardwareProfile &hw,
+                                    const PGASTuningConfig &tuning,
+                                    Pipeline *sub_pipe_out,
+                                    DAGInfo *sub_dag_out,
+                                    ScheduleTree *sub_tree_out,
+                                    std::vector<ImageParam> *boundary_params_out,
+                                    std::set<std::string> *stand_in_names_out = nullptr) {
+    if (isolated_subgraph_id < 0 ||
+        isolated_subgraph_id >= static_cast<int>(dag.subgraphs.size())) {
+        return false;
+    }
+    const Subgraph &sg = dag.subgraphs[isolated_subgraph_id];
+    if (sg.root_cut_func_indices.empty()) {
+        return false;
+    }
+    if (!sg.external_producer_indices.empty() && !tuning.search.enable_isolated_subgraph_eval) {
+        return false;
+    }
+
+    const size_t total_funcs = dag.nodes.size();
+    for (int fi : sg.func_indices) {
+        if (fi < 0 || static_cast<size_t>(fi) >= total_funcs || dag.nodes[fi].is_extern) {
+            return false;
+        }
+    }
+
+    auto clamp_est_i32 = [](int64_t v) -> Expr {
+        return Expr(static_cast<int32_t>(std::clamp<int64_t>(v, -1048576, 1048576)));
+    };
+
+    std::vector<Function> cloned_outs;
+    for (const Func &of : cloned_full.outputs()) {
+        cloned_outs.push_back(of.function());
+    }
+    std::map<std::string, Function> cloned_env = build_environment(cloned_outs);
+
+    std::vector<ImageParam> local_boundary_params;
+    std::set<std::string> stand_in_names;
+    std::map<FunctionPtr, FunctionPtr> subst_map;
+
+    for (int ext_idx : sg.external_producer_indices) {
+        if (ext_idx < 0 || static_cast<size_t>(ext_idx) >= total_funcs) {
+            return false;
+        }
+        const FuncNode &ext_node = dag.nodes[ext_idx];
+        if (ext_node.is_extern || ext_node.output_types.empty()) {
+            return false;
+        }
+        auto env_it = cloned_env.find(ext_node.name);
+        if (env_it == cloned_env.end()) {
+            return false;
+        }
+        const Function &ext_fn = env_it->second;
+        const int ndims = ext_fn.dimensions();
+        std::vector<Var> p_vars;
+        p_vars.reserve(static_cast<size_t>(ndims));
+        for (const std::string &an : ext_fn.args()) {
+            p_vars.emplace_back(an);
+        }
+
+        std::vector<Expr> tuple_vals;
+        tuple_vals.reserve(ext_node.output_types.size());
+        for (size_t t = 0; t < ext_node.output_types.size(); ++t) {
+            ImageParam im(ext_node.output_types[t], ndims,
+                          "pg_ext_" + std::to_string(ext_idx) + "_" + std::to_string(t));
+            for (int d = 0; d < ndims && static_cast<size_t>(d) < ext_node.root_bounds.size(); ++d) {
+                im.dim(d).set_estimate(clamp_est_i32(ext_node.root_bounds[d].min_est),
+                                       clamp_est_i32((std::max)(int64_t{1}, ext_node.root_bounds[d].extent_est)));
+            }
+            tuple_vals.push_back(im(p_vars));
+            local_boundary_params.push_back(std::move(im));
+        }
+
+        Func stand_in(ext_node.name);
+        if (tuple_vals.size() == 1) {
+            stand_in(p_vars) = tuple_vals[0];
+        } else {
+            stand_in(p_vars) = Tuple(tuple_vals);
+        }
+        subst_map.emplace(ext_fn.get_contents(), stand_in.function().get_contents());
+        stand_in_names.insert(ext_node.name);
+    }
+
+    if (!subst_map.empty()) {
+        for (auto &[fname, fn_obj] : cloned_env) {
+            if (!stand_in_names.count(fname)) {
+                fn_obj.substitute_calls(subst_map);
+            }
+        }
+    }
+
+    std::vector<Func> sub_outputs;
+    sub_outputs.reserve(sg.root_cut_func_indices.size());
+    for (int idx : sg.root_cut_func_indices) {
+        if (idx < 0 || static_cast<size_t>(idx) >= total_funcs) {
+            return false;
+        }
+        Func matched = find_cloned_func_by_index_or_name(
+            cloned_full, total_funcs, idx, dag.nodes[idx].name);
+        if (!matched.defined()) {
+            return false;
+        }
+        const FuncNode &cut_node = dag.nodes[idx];
+        const auto &m_args = matched.args();
+        for (size_t d = 0; d < m_args.size() && d < cut_node.root_bounds.size(); ++d) {
+            matched.set_estimate(m_args[d],
+                                 clamp_est_i32(cut_node.root_bounds[d].min_est),
+                                 clamp_est_i32((std::max)(int64_t{1}, cut_node.root_bounds[d].extent_est)));
+        }
+        sub_outputs.push_back(matched);
+    }
+
+    Pipeline sub_pipe(sub_outputs);
+    DAGInfo sub_dag = analyze_dag(sub_pipe, target, hw, tuning);
+    for (FuncNode &sn : sub_dag.nodes) {
+        if (const FuncNode *orig_n = dag.find_node(sn.name)) {
+            if (orig_n->root_bounds.size() == sn.root_bounds.size()) {
+                sn.root_bounds = orig_n->root_bounds;
+                sn.estimated_root_points = orig_n->estimated_root_points;
+                sn.estimated_root_bytes = orig_n->estimated_root_bytes;
+            }
+        }
+    }
+
+    ScheduleTree sub_tree;
+    if (!remap_candidate_to_isolated_subdag(sub_dag, stand_in_names, candidate, &sub_tree)) {
+        return false;
+    }
 
     *sub_pipe_out = std::move(sub_pipe);
     *sub_dag_out = std::move(sub_dag);
     *sub_tree_out = std::move(sub_tree);
+    if (boundary_params_out != nullptr) {
+        *boundary_params_out = std::move(local_boundary_params);
+    }
+    if (stand_in_names_out != nullptr) {
+        *stand_in_names_out = std::move(stand_in_names);
+    }
     return true;
 }
 
@@ -1663,7 +1791,360 @@ CandidateRunResult spawn_worker_process(const std::string &worker_bin,
 
 #endif
 
-// Parses one `func.<field>=<val>` line inside a `func.begin`..`func.end` block into `*func`.
+// Non-blocking handle for a wave-synchronized `halide_pgas_worker` process (Extension 5).
+#ifdef _WIN32
+struct WaveWorkerProcess {
+    UniqueWinHandle job;
+    UniqueWinHandle proc;
+    bool spawn_failed = false;
+    std::string spawn_error;
+    DWORD exit_code = 0;
+    bool exited = false;
+
+    bool start(const std::string &worker_bin,
+               const std::string &hlpipe_path,
+               const std::string &req_path,
+               const std::string &res_path,
+               const std::string &compiled_path,
+               const std::string &go_path,
+               uint64_t memory_limit_bytes) {
+        job = create_worker_job_object(memory_limit_bytes);
+        const std::string cmdline = quote_win32_arg(worker_bin) + " " +
+                                    quote_win32_arg(hlpipe_path) + " " +
+                                    quote_win32_arg(req_path) + " " +
+                                    quote_win32_arg(res_path) + " " +
+                                    quote_win32_arg(compiled_path) + " " +
+                                    quote_win32_arg(go_path);
+        std::vector<char> cmd_buf(cmdline.begin(), cmdline.end());
+        cmd_buf.push_back('\0');
+        STARTUPINFOA si{};
+        si.cb = sizeof(si);
+        PROCESS_INFORMATION pi{};
+        if (!CreateProcessA(worker_bin.c_str(), cmd_buf.data(), nullptr, nullptr, FALSE,
+                            CREATE_SUSPENDED | CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+            spawn_failed = true;
+            exited = true;
+            spawn_error = "CreateProcessA failed (Win32 error " + std::to_string(GetLastError()) + ")";
+            return false;
+        }
+        proc = UniqueWinHandle(pi.hProcess);
+        UniqueWinHandle th(pi.hThread);
+        if (job.h != nullptr) {
+            AssignProcessToJobObject(job.h, proc.h);
+        }
+        ResumeThread(th.h);
+        return true;
+    }
+
+    bool poll_exited() {
+        if (exited) {
+            return true;
+        }
+        if (proc.h == nullptr) {
+            exited = true;
+            return true;
+        }
+        if (WaitForSingleObject(proc.h, 0) == WAIT_OBJECT_0) {
+            GetExitCodeProcess(proc.h, &exit_code);
+            exited = true;
+            return true;
+        }
+        return false;
+    }
+
+    bool wait_with_timeout(double timeout_sec) {
+        if (exited) {
+            return true;
+        }
+        const DWORD ms = static_cast<DWORD>(std::clamp(timeout_sec * 1000.0, 10.0, 3600000.0));
+        if (WaitForSingleObject(proc.h, ms) == WAIT_OBJECT_0) {
+            GetExitCodeProcess(proc.h, &exit_code);
+            exited = true;
+            return true;
+        }
+        terminate();
+        return false;
+    }
+
+    void terminate() {
+        if (exited || proc.h == nullptr) {
+            return;
+        }
+        if (job.h != nullptr) {
+            TerminateJobObject(job.h, 1);
+        }
+        TerminateProcess(proc.h, 1);
+        WaitForSingleObject(proc.h, 1000);
+        GetExitCodeProcess(proc.h, &exit_code);
+        exited = true;
+    }
+
+    CandidateRunResult crash_result(uint64_t) const {
+        if (spawn_failed) {
+            CandidateRunResult r;
+            r.error_message = spawn_error;
+            return r;
+        }
+        return format_win32_worker_crash_result(exit_code);
+    }
+
+    ~WaveWorkerProcess() {
+        terminate();
+    }
+};
+#else
+struct WaveWorkerProcess {
+    pid_t pid = -1;
+    bool spawn_failed = false;
+    std::string spawn_error;
+    int status = 0;
+    bool exited = false;
+
+    bool start(const std::string &worker_bin,
+               const std::string &hlpipe_path,
+               const std::string &req_path,
+               const std::string &res_path,
+               const std::string &compiled_path,
+               const std::string &go_path,
+               uint64_t memory_limit_bytes) {
+        pid = fork();
+        if (pid < 0) {
+            spawn_failed = true;
+            exited = true;
+            spawn_error = std::string("fork() failed: ") + std::strerror(errno);
+            return false;
+        }
+        if (pid == 0) {
+            setpgid(0, 0);
+            struct rlimit core_rl{};
+            setrlimit(RLIMIT_CORE, &core_rl);
+#if defined(__linux__) && !defined(HALIDE_INTERNAL_USING_ASAN)
+            if (memory_limit_bytes > 0) {
+                constexpr uint64_t kVasHeadroomBytes = 2048ULL * 1024ULL * 1024ULL;
+                const uint64_t target_vas = memory_limit_bytes + kVasHeadroomBytes;
+                struct rlimit as_rl{};
+                if (getrlimit(RLIMIT_AS, &as_rl) == 0) {
+                    const rlim_t req_lim = static_cast<rlim_t>(target_vas);
+                    if (as_rl.rlim_max == RLIM_INFINITY || req_lim < as_rl.rlim_max) {
+                        as_rl.rlim_cur = req_lim;
+                        setrlimit(RLIMIT_AS, &as_rl);
+                    }
+                }
+            }
+#else
+            (void)memory_limit_bytes;
+#endif
+            int devnull = open("/dev/null", O_RDONLY);
+            if (devnull >= 0) {
+                dup2(devnull, STDIN_FILENO);
+                if (devnull > 2) {
+                    close(devnull);
+                }
+            }
+            char *argv_exec[] = {
+                const_cast<char *>(worker_bin.c_str()),
+                const_cast<char *>(hlpipe_path.c_str()),
+                const_cast<char *>(req_path.c_str()),
+                const_cast<char *>(res_path.c_str()),
+                const_cast<char *>(compiled_path.c_str()),
+                const_cast<char *>(go_path.c_str()),
+                nullptr,
+            };
+            execv(worker_bin.c_str(), argv_exec);
+            _exit(127);
+        }
+        return true;
+    }
+
+    bool poll_exited() {
+        if (exited || pid <= 0) {
+            exited = true;
+            return true;
+        }
+        const pid_t w = waitpid(pid, &status, WNOHANG);
+        if (w == pid || (w < 0 && errno != EINTR)) {
+            exited = true;
+            return true;
+        }
+        return false;
+    }
+
+    bool wait_with_timeout(double timeout_sec) {
+        if (exited || pid <= 0) {
+            exited = true;
+            return true;
+        }
+        if (wait_for_worker_with_timeout(pid, timeout_sec, &status)) {
+            exited = true;
+            return true;
+        }
+        exited = true;
+        return false;
+    }
+
+    void terminate() {
+        if (exited || pid <= 0) {
+            return;
+        }
+        kill(-pid, SIGKILL);
+        kill(pid, SIGKILL);
+        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+        }
+        exited = true;
+    }
+
+    CandidateRunResult crash_result(uint64_t memory_limit_bytes) const {
+        if (spawn_failed) {
+            CandidateRunResult r;
+            r.error_message = spawn_error;
+            return r;
+        }
+        return format_posix_worker_crash_result(status, memory_limit_bytes);
+    }
+
+    ~WaveWorkerProcess() {
+        terminate();
+    }
+};
+#endif
+
+bool has_signal_token(const std::string &path, const char *token) {
+    std::string txt;
+    return try_read_text_file(path, &txt) && txt.find(token) != std::string::npos;
+}
+
+// Extension 5: Compiles waves of `max_workers` candidates concurrently in isolated OS processes,
+// synchronizes at a wave barrier so 100% of LLVM JIT activity finishes, and then releases one
+// worker at a time to execute calibrated timing epochs with zero CPU/LLC/GPU contention and 1x VRAM.
+void evaluate_batch_parallel_waves(const std::string &worker_bin,
+                                   const std::string &hlpipe_path,
+                                   const std::vector<ScheduleTree> &candidates,
+                                   const Target &target,
+                                   const HardwareProfile &hw,
+                                   const PGASOptions &options,
+                                   bool collect_profile_counters,
+                                   int isolated_subgraph_id,
+                                   int max_workers,
+                                   const std::map<std::string, Parameter> &ext_params,
+                                   BudgetTimer &batch_timer,
+                                   std::vector<CandidateRunResult> *results_out) {
+    const size_t total = candidates.size();
+    std::vector<bool> completed(total, false);
+    const SearchTuningConfig &stune = options.tuning.search;
+
+    struct WaveSlot {
+        ScopedTempFile req_file{"pgas_wreq_", ".txt"};
+        ScopedTempFile res_file{"pgas_wres_", ".txt"};
+        ScopedTempFile compiled_file{"pgas_wcmp_", ".txt"};
+        ScopedTempFile go_file{"pgas_wgo_", ".txt"};
+        WaveWorkerProcess proc;
+        bool timed_out_compile = false;
+    };
+
+    for (size_t base = 0; base < total && !batch_timer.expired(1.0);) {
+        const size_t wave_len = (std::min)(static_cast<size_t>(max_workers), total - base);
+        std::vector<std::unique_ptr<WaveSlot>> slots;
+        slots.reserve(wave_len);
+
+        const double wave_rem = batch_timer.remaining_sec();
+        const double soft_deadline = (std::max)(1.0, wave_rem - 0.3);
+
+        for (size_t w = 0; w < wave_len; ++w) {
+            auto slot = std::make_unique<WaveSlot>();
+            std::string req_text = serialize_worker_request(
+                target, hw, options, collect_profile_counters, isolated_subgraph_id,
+                candidates[base + w], ext_params);
+            std::ostringstream extra;
+            extra.imbue(std::locale::classic());
+            extra << std::setprecision(17) << "worker_deadline_sec=" << soft_deadline << "\n";
+            req_text += extra.str();
+            if (try_write_text_file(slot->req_file.path, req_text)) {
+                slot->proc.start(worker_bin, hlpipe_path,
+                                 slot->req_file.path, slot->res_file.path,
+                                 slot->compiled_file.path, slot->go_file.path,
+                                 options.memory_limit_bytes);
+            } else {
+                slot->proc.spawn_failed = true;
+                slot->proc.exited = true;
+                slot->proc.spawn_error = "Failed to write wave worker request file";
+            }
+            slots.push_back(std::move(slot));
+        }
+
+        // Phase A: Wait until all workers in the wave finish `compile_jit` (or exit/timeout).
+        const double compile_cap = std::clamp(
+            wave_rem * 0.78, stune.worker_per_cand_min_sec,
+            (std::max)(stune.worker_per_cand_min_sec, stune.worker_per_cand_max_sec + 2.0));
+        BudgetTimer compile_timer((std::min)(wave_rem - 0.3, compile_cap));
+        while (!compile_timer.expired(0.0)) {
+            bool all_ready_or_done = true;
+            for (auto &slot : slots) {
+                if (!slot->proc.poll_exited() &&
+                    !has_signal_token(slot->compiled_file.path, "READY")) {
+                    all_ready_or_done = false;
+                }
+            }
+            if (all_ready_or_done) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(4));
+        }
+
+        // Terminate any worker still stuck in LLVM compilation so timing runs on a 100% quiet machine.
+        for (auto &slot : slots) {
+            if (!slot->proc.poll_exited() &&
+                !has_signal_token(slot->compiled_file.path, "READY")) {
+                slot->proc.terminate();
+                slot->timed_out_compile = true;
+            }
+        }
+
+        // Phase B: Release compiled workers strictly one by one for sequential warmup + timing.
+        for (size_t w = 0; w < wave_len; ++w) {
+            const size_t g_idx = base + w;
+            WaveSlot &slot = *slots[w];
+            if (slot.timed_out_compile) {
+                (*results_out)[g_idx].timed_out = true;
+                (*results_out)[g_idx].error_message = "Worker timed out during parallel compilation";
+                completed[g_idx] = true;
+                continue;
+            }
+            if (!slot.proc.poll_exited()) {
+                if (batch_timer.expired(0.25)) {
+                    slot.proc.terminate();
+                    continue;
+                }
+                try_write_text_file(slot.go_file.path, "GO\n");
+                const double exec_timeout = (std::min)((std::max)(1.0, batch_timer.remaining_sec() + 0.5),
+                                                       (std::max)(stune.worker_per_cand_min_sec, stune.worker_per_cand_max_sec));
+                if (!slot.proc.wait_with_timeout(exec_timeout)) {
+                    (*results_out)[g_idx].timed_out = true;
+                    (*results_out)[g_idx].error_message = "Worker timed out during sequential execution";
+                    completed[g_idx] = true;
+                    continue;
+                }
+            }
+
+            std::string res_text;
+            if (try_read_text_file(slot.res_file.path, &res_text) && !trim_ws(res_text).empty()) {
+                (*results_out)[g_idx] = CandidateRunResult::deserialize_text(res_text);
+            } else {
+                (*results_out)[g_idx] = slot.proc.crash_result(options.memory_limit_bytes);
+            }
+            completed[g_idx] = true;
+        }
+
+        base += wave_len;
+    }
+
+    for (size_t j = 0; j < results_out->size(); ++j) {
+        if (!completed[j] && (*results_out)[j].error_message.empty()) {
+            (*results_out)[j].succeeded = false;
+            (*results_out)[j].timed_out = true;
+            (*results_out)[j].error_message = "Batch budget expired";
+        }
+    }
+}
 void parse_func_metric_field(const std::string &key,
                              const std::string &val,
                              FuncProfileMetrics *func) {
@@ -1750,6 +2231,7 @@ void parse_top_level_result_field(const std::string &key,
 // Holds all RAII parameter guards, cloned/isolated pipeline state, JIT context, and allocated IO buffers for one candidate run.
 struct PreparedCandidateExecution {
     ScopedParameterBindings pipeline_param_guard;
+    std::vector<ImageParam> boundary_params;
     Pipeline active_pipe;
     DAGInfo isolated_dag;
     ScheduleTree isolated_tree;
@@ -1806,7 +2288,7 @@ bool prepare_candidate_execution_pipeline(const Pipeline &pipeline,
     Pipeline isolated_pipe;
     const bool use_isolated = try_build_isolated_subpipeline(
         cloned, dag, candidate, isolated_subgraph_id, base_target, hw, options.tuning,
-        &isolated_pipe, &exec_out->isolated_dag, &exec_out->isolated_tree);
+        &isolated_pipe, &exec_out->isolated_dag, &exec_out->isolated_tree, &exec_out->boundary_params);
 
     exec_out->active_pipe = use_isolated ? std::move(isolated_pipe) : std::move(cloned);
     const DAGInfo &active_dag = use_isolated ? exec_out->isolated_dag : dag;
@@ -2202,15 +2684,17 @@ CandidateRunResult CandidateRunResult::deserialize_text(const std::string &text)
 // In-process candidate evaluation
 // -----------------------------------------------------------------------------
 
-CandidateRunResult evaluate_candidate_in_process(const Pipeline &pipeline,
-                                                 const ScheduleTree &candidate,
-                                                 const DAGInfo &dag,
-                                                 const Target &target,
-                                                 const HardwareProfile &hw,
-                                                 const PGASOptions &options,
-                                                 bool collect_profile_counters,
-                                                 int isolated_subgraph_id,
-                                                 bool reuse_bound_inputs) {
+CandidateRunResult evaluate_candidate_in_process(
+    const Pipeline &pipeline,
+    const ScheduleTree &candidate,
+    const DAGInfo &dag,
+    const Target &target,
+    const HardwareProfile &hw,
+    const PGASOptions &options,
+    bool collect_profile_counters,
+    int isolated_subgraph_id,
+    bool reuse_bound_inputs,
+    const std::function<bool()> &on_compiled_wait_for_go) {
     CandidateRunResult result;
     if (!pipeline.defined()) {
         result.error_message = "Pipeline is undefined";
@@ -2254,6 +2738,11 @@ CandidateRunResult evaluate_candidate_in_process(const Pipeline &pipeline,
                 pipeline, candidate, dag, target, hw, options,
                 collect_profile_counters, isolated_subgraph_id, reuse_bound_inputs,
                 &exec, &result)) {
+            return result;
+        }
+        if (on_compiled_wait_for_go && !on_compiled_wait_for_go()) {
+            result.timed_out = true;
+            result.error_message = "Batch budget expired";
             return result;
         }
         profiler_cleanup.run_target = exec.run_target;
@@ -2416,22 +2905,72 @@ std::vector<CandidateRunResult> evaluate_candidates_batch(
     }
 
     try {
+        Pipeline iso_pipe;
+        DAGInfo iso_dag;
+        std::vector<ImageParam> iso_boundary_params;
+        std::set<std::string> iso_stand_in_names;
+        std::vector<ScheduleTree> iso_candidates;
+        int eff_iso_id = isolated_subgraph_id;
+
+        if (isolated_subgraph_id >= 0 && options.tuning.search.enable_isolated_subgraph_eval) {
+            Target clean_tgt = (target.has_unknowns() ? get_host_target() : target)
+                                   .without_feature(Target::NoRuntime)
+                                   .without_feature(Target::Profile);
+            Pipeline cloned_src = clone_unscheduled_pipeline(pipeline);
+            ScheduleTree dummy_sub_tree;
+            if (try_build_isolated_subpipeline(
+                    cloned_src, dag, candidates[0], isolated_subgraph_id, clean_tgt, hw, options.tuning,
+                    &iso_pipe, &iso_dag, &dummy_sub_tree, &iso_boundary_params, &iso_stand_in_names)) {
+                iso_candidates.reserve(candidates.size());
+                bool all_remapped = true;
+                for (const ScheduleTree &c_tree : candidates) {
+                    ScheduleTree mapped;
+                    if (!remap_candidate_to_isolated_subdag(iso_dag, iso_stand_in_names, c_tree, &mapped)) {
+                        all_remapped = false;
+                        break;
+                    }
+                    iso_candidates.push_back(std::move(mapped));
+                }
+                if (all_remapped) {
+                    eff_iso_id = -1;
+                } else {
+                    iso_candidates.clear();
+                }
+            }
+        }
+
+        const Pipeline &serial_pipe = iso_candidates.empty() ? pipeline : iso_pipe;
+        const std::vector<ScheduleTree> &active_cands = iso_candidates.empty() ? candidates : iso_candidates;
+
         ScopedTempFile hlpipe_file("pgas_bpipe_", ".hlpipe");
         std::map<std::string, Parameter> ext_params;
-        Halide::serialize_pipeline(pipeline, hlpipe_file.path, ext_params);
+        Halide::serialize_pipeline(serial_pipe, hlpipe_file.path, ext_params);
 
-        std::vector<bool> completed(candidates.size(), false);
+        const int phys_cores = hw.core_topology.performance_cores > 0 ?
+                                   hw.core_topology.performance_cores :
+                                   4;
+        const int max_workers = std::clamp(
+            options.tuning.search.parallel_compile_workers, 1, (std::max)(1, phys_cores / 2));
+        if (max_workers >= 2 && active_cands.size() >= 2) {
+            evaluate_batch_parallel_waves(
+                worker_bin, hlpipe_file.path, active_cands, target, hw, options,
+                collect_profile_counters, eff_iso_id, max_workers, ext_params,
+                batch_timer, &results);
+            return results;
+        }
+
+        std::vector<bool> completed(active_cands.size(), false);
         size_t start_idx = 0;
 
-        while (start_idx < candidates.size() && !batch_timer.expired(1.2)) {
+        while (start_idx < active_cands.size() && !batch_timer.expired(1.2)) {
             ScopedTempFile req_file("pgas_breq_", ".txt");
             ScopedTempFile res_file("pgas_bres_", ".txt");
 
             const double rem_sec = batch_timer.remaining_sec();
             const double soft_deadline = (std::max)(0.5, rem_sec - 0.4);
             const std::string req_text = serialize_worker_batch_request(
-                target, hw, options, collect_profile_counters, isolated_subgraph_id,
-                soft_deadline, candidates, start_idx, ext_params);
+                target, hw, options, collect_profile_counters, eff_iso_id,
+                soft_deadline, active_cands, start_idx, ext_params);
             if (!try_write_text_file(req_file.path, req_text)) {
                 evaluate_batch_in_process(
                     pipeline, candidates, start_idx, dag, target, hw, options,
@@ -2442,7 +2981,7 @@ std::vector<CandidateRunResult> evaluate_candidates_batch(
             const CandidateRunResult proc_status = spawn_worker_process(
                 worker_bin, hlpipe_file.path, req_file.path, res_file.path,
                 options.memory_limit_bytes, rem_sec + 1.5);
-            parse_batch_results_file(res_file.path, start_idx, candidates.size(), results, completed);
+            parse_batch_results_file(res_file.path, start_idx, active_cands.size(), results, completed);
 
             size_t next_uncompleted = start_idx;
             while (next_uncompleted < candidates.size() && completed[next_uncompleted]) {

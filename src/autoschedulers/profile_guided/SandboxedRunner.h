@@ -7,6 +7,7 @@
 #include "ScheduleTree.h"
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <string>
 
@@ -82,15 +83,19 @@ CandidateRunResult evaluate_candidate(const Pipeline &pipeline,
                                       int isolated_subgraph_id = -1);
 
 // Direct in-process evaluation entry point (also invoked inside `halide_pgas_worker`).
-CandidateRunResult evaluate_candidate_in_process(const Pipeline &pipeline,
-                                                 const ScheduleTree &candidate,
-                                                 const DAGInfo &dag,
-                                                 const Target &target,
-                                                 const HardwareProfile &hw,
-                                                 const PGASOptions &options,
-                                                 bool collect_profile_counters,
-                                                 int isolated_subgraph_id = -1,
-                                                 bool reuse_bound_inputs = false);
+// When `on_compiled_wait_for_go` is non-null, invokes it immediately after `compile_jit`
+// completes and before warmup/timing epochs begin; returning false aborts execution cleanly.
+CandidateRunResult evaluate_candidate_in_process(
+    const Pipeline &pipeline,
+    const ScheduleTree &candidate,
+    const DAGInfo &dag,
+    const Target &target,
+    const HardwareProfile &hw,
+    const PGASOptions &options,
+    bool collect_profile_counters,
+    int isolated_subgraph_id = -1,
+    bool reuse_bound_inputs = false,
+    const std::function<bool()> &on_compiled_wait_for_go = nullptr);
 
 // Returns true when `target` can be JIT-compiled and executed on the local host
 // (verifying OS/arch/ABI, CPU ISA extensions, and GPU/accelerator runtime availability

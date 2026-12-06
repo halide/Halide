@@ -594,18 +594,54 @@ int run_worker_batch_evaluation(const Pipeline &p,
     return 0;
 }
 
-// Evaluates a single-candidate worker request in process and returns its `CandidateRunResult`.
+// Evaluates a single-candidate worker request in process (optionally synchronizing at a two-phase
+// wave barrier `<compiled_flag_path>` / `<go_flag_path>`) and returns its `CandidateRunResult`.
 CandidateRunResult run_worker_single_evaluation(const Pipeline &p,
                                                 const DAGInfo &dag,
-                                                const WorkerRequest &req) {
+                                                const WorkerRequest &req,
+                                                const std::string &compiled_flag_path,
+                                                const std::string &go_flag_path) {
     if (req.candidates.empty()) {
         CandidateRunResult err;
         err.error_message = "No candidate_tree in worker request";
         return err;
     }
-    return evaluate_candidate_in_process(
+
+    if (compiled_flag_path.empty() || go_flag_path.empty()) {
+        return evaluate_candidate_in_process(
+            p, req.candidates[0], dag, req.target, req.hw, req.options,
+            req.collect_profile_counters, req.isolated_subgraph_id);
+    }
+
+    BudgetTimer deadline(req.worker_deadline_sec);
+    const SearchTuningConfig &stune = req.options.tuning.search;
+    const double per_cand_limit_sec = std::clamp(
+        req.worker_deadline_sec * stune.worker_per_cand_timeout_fraction,
+        stune.worker_per_cand_min_sec,
+        (std::max)(stune.worker_per_cand_min_sec, stune.worker_per_cand_max_sec));
+    ScopedCandidateWatchdog watchdog(per_cand_limit_sec);
+    watchdog.begin_candidate();
+
+    auto on_compiled_wait = [&]() -> bool {
+        watchdog.end_candidate();
+        write_text_file(compiled_flag_path, "READY\n");
+        while (!deadline.expired(0.05)) {
+            std::string go_txt;
+            if (read_text_file(go_flag_path, &go_txt) && go_txt.find("GO") != std::string::npos) {
+                watchdog.begin_candidate();
+                return true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        return false;
+    };
+
+    CandidateRunResult res = evaluate_candidate_in_process(
         p, req.candidates[0], dag, req.target, req.hw, req.options,
-        req.collect_profile_counters, req.isolated_subgraph_id);
+        req.collect_profile_counters, req.isolated_subgraph_id,
+        /*reuse_bound_inputs=*/false, on_compiled_wait);
+    watchdog.end_candidate();
+    return res;
 }
 
 }  // namespace
@@ -613,14 +649,17 @@ CandidateRunResult run_worker_single_evaluation(const Pipeline &p,
 int main(int argc, char **argv) {
     configure_platform_crash_suppression();
 
-    if (argc != 4) {
-        std::cerr << "Usage: halide_pgas_worker <hlpipe_path> <request_path> <result_path>\n";
+    if (argc != 4 && argc != 6) {
+        std::cerr << "Usage: halide_pgas_worker <hlpipe_path> <request_path> <result_path> "
+                     "[compiled_flag_path go_flag_path]\n";
         return 2;
     }
 
     const std::string hlpipe_path = argv[1];
     const std::string request_path = argv[2];
     const std::string result_path = argv[3];
+    const std::string compiled_flag_path = (argc == 6) ? argv[4] : "";
+    const std::string go_flag_path = (argc == 6) ? argv[5] : "";
 
     CandidateRunResult result;
     try {
@@ -640,7 +679,8 @@ int main(int argc, char **argv) {
         if (req.batch_mode) {
             return run_worker_batch_evaluation(p, dag, req, result_path);
         }
-        result = run_worker_single_evaluation(p, dag, req);
+
+        result = run_worker_single_evaluation(p, dag, req, compiled_flag_path, go_flag_path);
     } catch (const Halide::Error &e) {
         result.succeeded = false;
         result.error_message = e.what();

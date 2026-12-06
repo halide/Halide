@@ -86,6 +86,8 @@ void parse_dag_tuning(const std::map<std::string, JsonValue> &dag, DAGTuningConf
     json_read_int(dag, "dag", "large_dag_node_threshold", 1, &out->large_dag_node_threshold, kLabel);
     json_read_positive_double(dag, "dag", "large_dag_cut_l2_fraction", &out->large_dag_cut_l2_fraction, kLabel);
     json_read_int(dag, "dag", "shared_helper_inline_max_ops", 0, &out->shared_helper_inline_max_ops, kLabel);
+    json_read_int(dag, "dag", "max_phase_lcm_period", 1, &out->max_phase_lcm_period, kLabel);
+    json_read_positive_double(dag, "dag", "sublinear_probe_max_growth_ratio", &out->sublinear_probe_max_growth_ratio, kLabel);
 }
 
 // Applies optional `"grammar"` JSON overrides into `*out`.
@@ -134,6 +136,28 @@ void parse_grammar_tuning(const std::map<std::string, JsonValue> &gr, GrammarTun
     json_read_positive_double(gr, "grammar", "gpu_thread_local_max_recompute", &out->gpu_thread_local_max_recompute, kLabel);
     json_read_positive_double(gr, "grammar", "gpu_min_blocks_per_sm", &out->gpu_min_blocks_per_sm, kLabel);
     json_read_positive_double(gr, "grammar", "gpu_shared_stage_min_reuse", &out->gpu_shared_stage_min_reuse, kLabel);
+
+    json_read_bool(gr, "grammar", "enable_reuse_matrix_axis", &out->enable_reuse_matrix_axis, kLabel);
+    json_read_bool(gr, "grammar", "enable_two_level_in_staging", &out->enable_two_level_in_staging, kLabel);
+    json_read_bool(gr, "grammar", "enable_narrow_simd_widening", &out->enable_narrow_simd_widening, kLabel);
+    json_read_bool(gr, "grammar", "enable_cpu_async", &out->enable_cpu_async, kLabel);
+    json_read_int(gr, "grammar", "max_async_producers_per_subgraph", 0, &out->max_async_producers_per_subgraph, kLabel);
+    json_read_bool(gr, "grammar", "enable_gpu_shared_async", &out->enable_gpu_shared_async, kLabel);
+    json_read_int(gr, "grammar", "cpu_prefetch_offset", 0, &out->cpu_prefetch_offset, kLabel);
+    if (auto reg_it = gr.find("gpu_max_registers_candidates"); reg_it != gr.end()) {
+        user_assert(reg_it->second.type == JsonType::Array)
+            << "ProfileGuided: expected array for 'grammar.gpu_max_registers_candidates' in " << kLabel << "\n";
+        std::vector<int> parsed_caps;
+        parsed_caps.reserve(reg_it->second.array_val.size());
+        for (const JsonValue &rv : reg_it->second.array_val) {
+            user_assert(rv.type == JsonType::Number && std::isfinite(rv.num_val) &&
+                        rv.num_val >= 16.0 && rv.num_val <= 255.0)
+                << "ProfileGuided: expected integer in [16, 255] in 'grammar.gpu_max_registers_candidates' in "
+                << kLabel << "\n";
+            parsed_caps.push_back(static_cast<int>(std::llround(rv.num_val)));
+        }
+        out->gpu_max_registers_candidates = std::move(parsed_caps);
+    }
 }
 
 // Applies optional `"pruner"` JSON overrides into `*out`.
@@ -188,6 +212,9 @@ void parse_search_tuning(const std::map<std::string, JsonValue> &sr, SearchTunin
     json_read_positive_double(sr, "search", "worker_per_cand_min_sec", &out->worker_per_cand_min_sec, kLabel);
     json_read_positive_double(sr, "search", "worker_per_cand_max_sec", &out->worker_per_cand_max_sec, kLabel);
     json_read_nonneg_double(sr, "search", "skip_equiv_min_remaining_sec", &out->skip_equiv_min_remaining_sec);
+    json_read_int(sr, "search", "parallel_compile_workers", 1, &out->parallel_compile_workers, kLabel);
+    json_read_bool(sr, "search", "enable_isolated_subgraph_eval", &out->enable_isolated_subgraph_eval, kLabel);
+    json_read_int(sr, "search", "isolated_subgraph_min_dag_nodes", 1, &out->isolated_subgraph_min_dag_nodes, kLabel);
 }
 
 }  // namespace
@@ -244,7 +271,9 @@ std::string PGASTuningConfig::to_json() const {
         << "    \"tiny_table_consumer_ratio\": " << dag.tiny_table_consumer_ratio << ",\n"
         << "    \"large_dag_node_threshold\": " << dag.large_dag_node_threshold << ",\n"
         << "    \"large_dag_cut_l2_fraction\": " << format_json_double(dag.large_dag_cut_l2_fraction) << ",\n"
-        << "    \"shared_helper_inline_max_ops\": " << dag.shared_helper_inline_max_ops << "\n"
+        << "    \"shared_helper_inline_max_ops\": " << dag.shared_helper_inline_max_ops << ",\n"
+        << "    \"max_phase_lcm_period\": " << dag.max_phase_lcm_period << ",\n"
+        << "    \"sublinear_probe_max_growth_ratio\": " << format_json_double(dag.sublinear_probe_max_growth_ratio) << "\n"
         << "  },\n"
         << "  \"grammar\": {\n"
         << "    \"max_inlined_ast_ops\": " << grammar.max_inlined_ast_ops << ",\n"
@@ -286,7 +315,22 @@ std::string PGASTuningConfig::to_json() const {
         << "    \"gpu_thread_local_max_bytes\": " << grammar.gpu_thread_local_max_bytes << ",\n"
         << "    \"gpu_thread_local_max_recompute\": " << format_json_double(grammar.gpu_thread_local_max_recompute) << ",\n"
         << "    \"gpu_min_blocks_per_sm\": " << format_json_double(grammar.gpu_min_blocks_per_sm) << ",\n"
-        << "    \"gpu_shared_stage_min_reuse\": " << format_json_double(grammar.gpu_shared_stage_min_reuse) << "\n"
+        << "    \"gpu_shared_stage_min_reuse\": " << format_json_double(grammar.gpu_shared_stage_min_reuse) << ",\n"
+        << "    \"enable_reuse_matrix_axis\": " << (grammar.enable_reuse_matrix_axis ? "true" : "false") << ",\n"
+        << "    \"enable_two_level_in_staging\": " << (grammar.enable_two_level_in_staging ? "true" : "false") << ",\n"
+        << "    \"enable_narrow_simd_widening\": " << (grammar.enable_narrow_simd_widening ? "true" : "false") << ",\n"
+        << "    \"enable_cpu_async\": " << (grammar.enable_cpu_async ? "true" : "false") << ",\n"
+        << "    \"max_async_producers_per_subgraph\": " << grammar.max_async_producers_per_subgraph << ",\n"
+        << "    \"enable_gpu_shared_async\": " << (grammar.enable_gpu_shared_async ? "true" : "false") << ",\n"
+        << "    \"cpu_prefetch_offset\": " << grammar.cpu_prefetch_offset << ",\n"
+        << "    \"gpu_max_registers_candidates\": [";
+    for (size_t i = 0; i < grammar.gpu_max_registers_candidates.size(); ++i) {
+        if (i > 0) {
+            oss << ", ";
+        }
+        oss << grammar.gpu_max_registers_candidates[i];
+    }
+    oss << "]\n"
         << "  },\n"
         << "  \"pruner\": {\n"
         << "    \"l1d_utilization_cap\": " << format_json_double(pruner.l1d_utilization_cap) << ",\n"
@@ -329,7 +373,10 @@ std::string PGASTuningConfig::to_json() const {
         << "    \"worker_per_cand_timeout_fraction\": " << format_json_double(search.worker_per_cand_timeout_fraction) << ",\n"
         << "    \"worker_per_cand_min_sec\": " << format_json_double(search.worker_per_cand_min_sec) << ",\n"
         << "    \"worker_per_cand_max_sec\": " << format_json_double(search.worker_per_cand_max_sec) << ",\n"
-        << "    \"skip_equiv_min_remaining_sec\": " << format_json_double(search.skip_equiv_min_remaining_sec) << "\n"
+        << "    \"skip_equiv_min_remaining_sec\": " << format_json_double(search.skip_equiv_min_remaining_sec) << ",\n"
+        << "    \"parallel_compile_workers\": " << search.parallel_compile_workers << ",\n"
+        << "    \"enable_isolated_subgraph_eval\": " << (search.enable_isolated_subgraph_eval ? "true" : "false") << ",\n"
+        << "    \"isolated_subgraph_min_dag_nodes\": " << search.isolated_subgraph_min_dag_nodes << "\n"
         << "  }\n"
         << "}\n";
     return oss.str();

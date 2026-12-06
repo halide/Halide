@@ -286,6 +286,103 @@ void apply_gpu_update_stage(StageScheduleSpec &st,
             }
         }
 
+        // Extension 1 (Operand Reuse-Matrix Axis Selection on GPU Update Stage):
+        // When `sa->reuse_lane_dim >= 2` has >= `warp` elements, bind that axis (`c`) to `GPULane`/`GPUThread`
+        // and unroll `(cx, cy)` across the spatial broadcast partner axes `(0, 1)`.
+        if (gpu_cfg.prefer_reuse_axis && gtune.enable_reuse_matrix_axis &&
+            !is_seq_recurrence && !is_scatter && assoc.associative &&
+            sa && sa->reuse_lane_dim >= 2 &&
+            static_cast<size_t>(sa->reuse_lane_dim) < dims.pure_dims.size() &&
+            dims.pure_dims[sa->reuse_lane_dim].extent_est >= warp &&
+            dims.pure_dims.size() >= 3) {
+            const int lane_idx = sa->reuse_lane_dim;
+            const int avail_regs = hw.gpu.max_registers_per_thread > 0 ?
+                                       (std::min)(64, hw.gpu.max_registers_per_thread) :
+                                       32;
+            const int acc_cap = clamp_int(
+                static_cast<int>(std::floor(gtune.register_accum_utilization_cap * avail_regs)), 2, 16);
+            const int req_cx = gpu_cfg.coarsen_x > 1 ? gpu_cfg.coarsen_x : 4;
+            const int req_cy = gpu_cfg.coarsen_y > 1 ? gpu_cfg.coarsen_y : 4;
+            const int cx = (dims.pure_dims[0].extent_est >= req_cx * 2) ?
+                               clamp_int(req_cx, 1, (std::min)(gtune.max_register_tile_dim, acc_cap)) :
+                               1;
+            const int cy = (dims.pure_dims[1].extent_est >= req_cy * 2) ?
+                               clamp_int(req_cy, 1, (std::min)(gtune.max_register_tile_dim, (std::max)(1, acc_cap / cx))) :
+                               1;
+
+            std::string bx_var = dims.pure_dims[0].var;
+            std::string txi_var;
+            if (cx > 1) {
+                bx_var = make_unique_var("pg_bx", used_vars);
+                txi_var = make_unique_var("pg_txi", used_vars);
+                st.splits.push_back({dims.pure_dims[0].var, bx_var, txi_var, cx, TailStrategy::GuardWithIf, false});
+                st.bindings.push_back({txi_var, LoopAnnotation::Unroll, false});
+            }
+            std::string by_var = dims.pure_dims[1].var;
+            std::string tyi_var;
+            if (cy > 1) {
+                by_var = make_unique_var("pg_by", used_vars);
+                tyi_var = make_unique_var("pg_tyi", used_vars);
+                st.splits.push_back({dims.pure_dims[1].var, by_var, tyi_var, cy, TailStrategy::GuardWithIf, false});
+                st.bindings.push_back({tyi_var, LoopAnnotation::Unroll, false});
+            }
+
+            std::string co_var = make_unique_var("pg_co", used_vars);
+            std::string tx_var = make_unique_var("pg_tx", used_vars);
+            st.splits.push_back({dims.pure_dims[lane_idx].var, co_var, tx_var, warp, TailStrategy::GuardWithIf, false});
+
+            std::vector<std::string> in_rv;
+            std::vector<std::string> out_rv;
+            partition_stage_rvars_for_staging(
+                st, dims, expose_outer_rvar, rvar_chunk, cx * cy > 1, gtune, used_vars, in_rv, out_rv);
+
+            if (!txi_var.empty()) {
+                st.reorder_vars.push_back(txi_var);
+            }
+            if (!tyi_var.empty()) {
+                st.reorder_vars.push_back(tyi_var);
+            }
+            for (const std::string &rv : in_rv) {
+                st.reorder_vars.push_back(rv);
+            }
+            st.reorder_vars.push_back(tx_var);
+            for (const std::string &rv : out_rv) {
+                st.reorder_vars.push_back(rv);
+            }
+            st.reorder_vars.push_back(bx_var);
+            st.reorder_vars.push_back(by_var);
+
+            std::vector<std::string> extra = {co_var};
+            st.reorder_vars.push_back(co_var);
+            for (size_t d = 2; d < dims.pure_dims.size(); ++d) {
+                if (static_cast<int>(d) == lane_idx) {
+                    continue;
+                }
+                extra.push_back(dims.pure_dims[d].var);
+                st.reorder_vars.push_back(dims.pure_dims[d].var);
+            }
+
+            const LoopAnnotation lane_ann =
+                (gpu_cfg.use_gpu_lanes && target_supports_gpu_lanes(target, hw)) ?
+                    LoopAnnotation::GPULane :
+                    LoopAnnotation::GPUThread;
+            st.bindings.push_back({tx_var, lane_ann, false});
+            st.bindings.push_back({bx_var, LoopAnnotation::GPUBlock, false});
+            st.bindings.push_back({by_var, LoopAnnotation::GPUBlock, false});
+            if (extra.size() == 1) {
+                st.bindings.push_back({extra[0], LoopAnnotation::GPUBlock, false});
+            } else {
+                std::string cur = extra[0];
+                for (size_t i = 1; i < extra.size(); ++i) {
+                    std::string fz = make_unique_var("pg_bz", used_vars);
+                    st.fuses.push_back({cur, extra[i], fz});
+                    cur = fz;
+                }
+                st.bindings.push_back({cur, LoopAnnotation::GPUBlock, false});
+            }
+            return;
+        }
+
         const int s0 = (dims.pure_dims.size() >= 3 && dims.pure_dims[0].extent_est <= 4) ? 1 : 0;
         std::string ci_var;
         std::string co_var;
@@ -424,8 +521,11 @@ void apply_gpu_update_stage(StageScheduleSpec &st,
     // `out_rv` (`pg_ro`) *outside* `GPUThread`, so cooperative `GPUShared` `.in()` panels load once per
     // `pg_ro` step while accumulators remain private in each thread's register file.
     const bool is_block_register =
-        (spec.memory_type == MemoryType::Register && dims.pure_dims.size() >= 2 &&
-         (dims.pure_dims[0].extent_est >= gpu_cfg.bx || dims.pure_dims[1].extent_est >= gpu_cfg.by));
+        (spec.memory_type == MemoryType::Register &&
+         gpu_cfg.bx >= 2 && gpu_cfg.by >= 2 &&
+         dims.pure_dims.size() >= 2 &&
+         dims.pure_dims[0].extent_est >= gpu_cfg.bx &&
+         dims.pure_dims[1].extent_est >= gpu_cfg.by);
     if (is_block_register) {
         const int bx = (std::max)(2, gpu_cfg.bx);
         const int by = (std::max)(2, gpu_cfg.by);
@@ -893,6 +993,7 @@ void apply_cpu_scatter_update_stage(StageScheduleSpec &st,
 // Mutates `st` and `used_vars`.
 void apply_cpu_associative_reduction_stage(StageScheduleSpec &st,
                                            const FuncScheduleSpec &spec,
+                                           const FuncNode &node,
                                            const StageDimsInfo &dims,
                                            const StageAnalysis *sa,
                                            const AssocCheckInfo &assoc,
@@ -978,8 +1079,52 @@ void apply_cpu_associative_reduction_stage(StageScheduleSpec &st,
         ((sa && sa->has_rvar_bound_producer && rdom_total >= 8) || cpu_cfg.rvar_chunk > 0);
     const int rvar_chunk = cpu_cfg.rvar_chunk > 0 ? cpu_cfg.rvar_chunk : gtune.rvar_stage_chunk_size;
 
-    const DimBound &dx = dims.pure_dims[0];
-    const int v_lanes = effective_vector_lanes(natural_v, dx.extent_est);
+    // Extension 1 (Operand Reuse-Matrix Axis Selection on CPU):
+    // Select `sa->reuse_lane_dim` as the SIMD vector axis when `prefer_reuse_axis` is active
+    // and storage order matches (`!node.is_output || reuse_lane_dim == 0`), pairing it with
+    // `sa->broadcast_partner_dims` for outer-product `(uy, uc)` register blocking.
+    size_t vec_dim_idx = 0;
+    if (cpu_cfg.prefer_reuse_axis && gtune.enable_reuse_matrix_axis && sa &&
+        sa->reuse_lane_dim >= 0 &&
+        static_cast<size_t>(sa->reuse_lane_dim) < dims.pure_dims.size() &&
+        dims.pure_dims[sa->reuse_lane_dim].extent_est >= natural_v &&
+        (!node.is_output || sa->reuse_lane_dim == 0)) {
+        vec_dim_idx = static_cast<size_t>(sa->reuse_lane_dim);
+    }
+
+    int y_dim_idx = -1;
+    int z_dim_idx = -1;
+    if (vec_dim_idx != 0 && sa && !sa->broadcast_partner_dims.empty()) {
+        for (int pd : sa->broadcast_partner_dims) {
+            if (pd >= 0 && static_cast<size_t>(pd) < dims.pure_dims.size() &&
+                static_cast<size_t>(pd) != vec_dim_idx) {
+                if (y_dim_idx < 0) {
+                    y_dim_idx = pd;
+                } else if (z_dim_idx < 0) {
+                    z_dim_idx = pd;
+                    break;
+                }
+            }
+        }
+    }
+    for (int i = 0; i < static_cast<int>(dims.pure_dims.size()); ++i) {
+        if (static_cast<size_t>(i) == vec_dim_idx || i == y_dim_idx || i == z_dim_idx) {
+            continue;
+        }
+        if (y_dim_idx < 0) {
+            y_dim_idx = i;
+        } else if (z_dim_idx < 0) {
+            z_dim_idx = i;
+            break;
+        }
+    }
+
+    const DimBound &dx = dims.pure_dims[vec_dim_idx];
+    const int req_v_mult = clamp_int(cpu_cfg.vec_width_mult, 1, gtune.max_vector_multiple);
+    const int base_v = (dx.extent_est >= static_cast<int64_t>(natural_v) * req_v_mult) ?
+                           (natural_v * req_v_mult) :
+                           natural_v;
+    const int v_lanes = effective_vector_lanes(base_v, dx.extent_est);
     const int ux = (cpu_cfg.unroll_x > 1 && v_lanes >= 2 &&
                     dx.extent_est >= static_cast<int64_t>(v_lanes) * cpu_cfg.unroll_x) ?
                        (std::min)(cpu_cfg.unroll_x, max_acc_regs) :
@@ -1021,8 +1166,8 @@ void apply_cpu_associative_reduction_stage(StageScheduleSpec &st,
     std::string yi_var;
     bool yi_is_unrolled = false;
     int uy_used = 1;
-    if (dims.pure_dims.size() >= 2) {
-        const DimBound &dy = dims.pure_dims[1];
+    if (y_dim_idx >= 0) {
+        const DimBound &dy = dims.pure_dims[y_dim_idx];
         if (is_root && cpu_cfg.tile_y >= 2 && dy.extent_est > cpu_cfg.tile_y) {
             yo_var = make_unique_var("pg_yo", used_vars);
             yi_var = make_unique_var("pg_yi", used_vars);
@@ -1055,8 +1200,8 @@ void apply_cpu_associative_reduction_stage(StageScheduleSpec &st,
     std::string co_var;
     std::string ci_var;
     bool has_split_dim2 = false;
-    if (dims.pure_dims.size() >= 3 && rem_acc_c >= 2) {
-        const DimBound &dc = dims.pure_dims[2];
+    if (z_dim_idx >= 0 && rem_acc_c >= 2) {
+        const DimBound &dc = dims.pure_dims[z_dim_idx];
         int uc = 1;
         if (expose_outer_rvar && dc.extent_est >= 2 && dc.extent_est <= 4 && dc.extent_est <= rem_acc_c) {
             uc = static_cast<int>(dc.extent_est);
@@ -1158,6 +1303,19 @@ void apply_cpu_associative_reduction_stage(StageScheduleSpec &st,
 
     // When `outer_rvar_loops` are exposed (`s_dom` or `ro`), keep tile-local pure loops inside
     // `outer_rvar_loops` so producers attached at `outer_rvar_loops` evaluate once per 2D tile.
+    auto append_remaining_pures = [&](std::vector<std::string> *also_collect) {
+        for (int i = 0; i < static_cast<int>(dims.pure_dims.size()); ++i) {
+            if (static_cast<size_t>(i) == vec_dim_idx || i == y_dim_idx ||
+                (has_split_dim2 && i == z_dim_idx)) {
+                continue;
+            }
+            if (also_collect != nullptr) {
+                also_collect->push_back(dims.pure_dims[i].var);
+            }
+            st.reorder_vars.push_back(dims.pure_dims[i].var);
+        }
+    };
+
     if (!outer_rvar_loops.empty() && !is_root) {
         if (!commute_x_inside_rvars && !xo_var.empty()) {
             st.reorder_vars.push_back(xo_var);
@@ -1168,9 +1326,7 @@ void apply_cpu_associative_reduction_stage(StageScheduleSpec &st,
         if (!co_var.empty()) {
             st.reorder_vars.push_back(co_var);
         }
-        for (size_t i = (has_split_dim2 ? 3 : 2); i < dims.pure_dims.size(); ++i) {
-            st.reorder_vars.push_back(dims.pure_dims[i].var);
-        }
+        append_remaining_pures(nullptr);
         for (const std::string &rv_name : outer_rvar_loops) {
             st.reorder_vars.push_back(rv_name);
         }
@@ -1205,10 +1361,7 @@ void apply_cpu_associative_reduction_stage(StageScheduleSpec &st,
         outer_pures.push_back(yo_var);
         st.reorder_vars.push_back(yo_var);
     }
-    for (size_t i = (has_split_dim2 ? 3 : 2); i < dims.pure_dims.size(); ++i) {
-        outer_pures.push_back(dims.pure_dims[i].var);
-        st.reorder_vars.push_back(dims.pure_dims[i].var);
-    }
+    append_remaining_pures(&outer_pures);
 
     if (is_root && eff_threads > 1) {
         if (outer_pures.size() >= 2 && cpu_cfg.fuse_outer_parallel) {
@@ -1301,7 +1454,7 @@ void apply_rule3_rdom_decomposition(FuncScheduleSpec &spec,
                     st, spec, node, dims, assoc, cpu_cfg, eff_threads, reg_unroll_cap, deficit, used_vars);
             } else {
                 apply_cpu_associative_reduction_stage(
-                    st, spec, dims, sa, assoc, cpu_cfg, hw, gtune, natural_v, eff_threads, deficit, used_vars);
+                    st, spec, node, dims, sa, assoc, cpu_cfg, hw, gtune, natural_v, eff_threads, deficit, used_vars);
             }
         }
 

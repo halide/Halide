@@ -33,6 +33,8 @@ struct SubgraphCharacteristics {
     bool has_scatter = false;
     bool has_multi_pure_dims = false;
     bool has_transposed_access = false;
+    bool has_reuse_axis = false;
+    bool has_external_producers = false;
     bool has_sibling_candidates = false;
     int rep_func_idx = 0;
     int64_t rep_ext_x = 256;
@@ -65,8 +67,12 @@ SubgraphCharacteristics inspect_subgraph(const DAGInfo &dag, const Subgraph &sg)
     }
     ch.active_buffers = clamp_int(static_cast<int>(sg.func_indices.size()), 1, 8);
 
+    ch.has_external_producers = !sg.external_producer_indices.empty();
     for (int idx : sg.func_indices) {
         const FuncNode &node = dag.nodes[idx];
+        if (node.preferred_reuse_lane_dim >= 1) {
+            ch.has_reuse_axis = true;
+        }
         if (node.is_output || node.is_structural_cut) {
             ch.rep_func_idx = idx;
         }
@@ -262,6 +268,34 @@ void enumerate_gpu_subgraph_candidates(const DAGInfo &dag,
                                 max_rdim :
                                 (std::min)(max_rdim, gpu_reg_cap);
 
+    // 0. Extension 1 & 4: High-reuse warp-lane axis (`prefer_reuse_axis`) + `GPUShared`/`GPUSharedAsync`
+    //    staging when an inner contraction exhibits orthogonal coalesced + broadcast operands.
+    if (ch.has_reuse_axis && gtune.enable_reuse_matrix_axis && !ch.has_scatter) {
+        for (int cxy : {4, 2}) {
+            if (cxy > max_rdim) {
+                continue;
+            }
+            GPUCandidateConfig gcfg;
+            gcfg.bx = warp;
+            gcfg.by = 1;
+            gcfg.coarsen_x = cxy;
+            gcfg.coarsen_y = cxy;
+            gcfg.lattice_level = DominanceLatticeLevel::InnerSubtileComputeAt;
+            gcfg.prefer_reuse_axis = true;
+            gcfg.stage_rvar_in_shared = true;
+            gcfg.rvar_chunk = gtune.rvar_stage_chunk_size;
+            gcfg.use_gpu_lanes = target_supports_gpu_lanes(target, hw);
+            run_gpu_cfg(gcfg, /*priority=*/true);
+
+            if (gtune.enable_gpu_shared_async && target.has_feature(Target::CUDA) &&
+                target.get_cuda_capability_lower_bound() >= 80) {
+                GPUCandidateConfig async_cfg = gcfg;
+                async_cfg.use_async_shared_copy = true;
+                run_gpu_cfg(async_cfg, /*priority=*/true);
+            }
+        }
+    }
+
     // 1. High-arithmetic-intensity coarsened `(cx, cy)` register-tiled + `GPUShared` panel candidates
     //    first for contractions / stencils so `max_candidates` never truncates register-tiled GEMM/Conv.
     if ((ch.has_associative_rdom || ch.has_rvar_bound_producer) && !ch.has_scatter && coarsen_cap >= 2) {
@@ -325,12 +359,21 @@ void enumerate_gpu_subgraph_candidates(const DAGInfo &dag,
                 (lvl != DominanceLatticeLevel::OuterTileComputeAt && t == 0);
             run_gpu_cfg(gcfg, base_prio);
 
-            if ((ch.has_stencil_edges || ch.has_associative_rdom || ch.has_rvar_bound_producer) &&
+            if ((ch.has_stencil_edges || ch.has_associative_rdom ||
+                 ch.has_rvar_bound_producer || ch.has_external_producers) &&
                 t < 2 && lvl != DominanceLatticeLevel::InnerSubtileComputeAt) {
                 GPUCandidateConfig sh_cfg = gcfg;
                 sh_cfg.stage_rvar_in_shared = true;
                 sh_cfg.rvar_chunk = gtune.rvar_stage_chunk_size;
                 run_gpu_cfg(sh_cfg, lvl == DominanceLatticeLevel::OuterTileComputeAt);
+
+                if (gtune.enable_gpu_shared_async && target.has_feature(Target::CUDA) &&
+                    target.get_cuda_capability_lower_bound() >= 80 &&
+                    lvl == DominanceLatticeLevel::OuterTileComputeAt && t == 0) {
+                    GPUCandidateConfig async_sh = sh_cfg;
+                    async_sh.use_async_shared_copy = true;
+                    run_gpu_cfg(async_sh, /*priority=*/true);
+                }
             }
 
             if (target_supports_gpu_lanes(target, hw) && gcfg.bx == warp && t < 2) {
@@ -457,6 +500,7 @@ void enumerate_cpu_subgraph_candidates(const DAGInfo &dag,
         ch.active_buffers, hw, gtune);
 
     // 1. Producer-consumer dominance lattice x Y-strip factors x inner SIMD width multipliers.
+    bool emitted_prio_async = false;
     for (DominanceLatticeLevel lvl : {DominanceLatticeLevel::SlidingRing,
                                       DominanceLatticeLevel::OuterTileComputeAt,
                                       DominanceLatticeLevel::AllRoot}) {
@@ -485,6 +529,19 @@ void enumerate_cpu_subgraph_candidates(const DAGInfo &dag,
                     fold_cfg.allow_inline = false;
                     fold_cfg.enable_explicit_fold = true;
                     run_cpu_cfg(fold_cfg, true);
+
+                    if (gtune.enable_cpu_async && ty >= 8) {
+                        CPUCandidateConfig async_cfg = fold_cfg;
+                        async_cfg.enable_async_ring = true;
+                        run_cpu_cfg(async_cfg, !emitted_prio_async);
+                        emitted_prio_async = true;
+                    }
+                }
+                if (ch.has_external_producers && gtune.cpu_prefetch_offset > 0 && vm == 1 &&
+                    lvl != DominanceLatticeLevel::AllRoot) {
+                    CPUCandidateConfig pf_cfg = ccfg;
+                    pf_cfg.enable_prefetch = true;
+                    run_cpu_cfg(pf_cfg, false);
                 }
             }
         }
@@ -602,6 +659,12 @@ void enumerate_cpu_subgraph_candidates(const DAGInfo &dag,
                     if (is_contraction_sg && ux >= 2 && uy >= 2) {
                         ccfg.rvar_chunk = (std::max)(natural_v * ux, gtune.rvar_stage_chunk_size);
                         run_cpu_cfg(ccfg, true);
+
+                        if (ch.has_reuse_axis && gtune.enable_reuse_matrix_axis) {
+                            CPUCandidateConfig reuse_cfg = ccfg;
+                            reuse_cfg.prefer_reuse_axis = true;
+                            run_cpu_cfg(reuse_cfg, true);
+                        }
                     }
                 }
             }
@@ -936,6 +999,28 @@ ScheduleTree graft_subgraph_schedules(const DAGInfo &dag,
         grafted.funcs[i].unroll_factor = 1;
     }
 
+    // Preserve cross-subgraph `.in(consumer)` staging specs attached by downstream consumer subgraphs.
+    for (size_t s = 0; s < num_sg; ++s) {
+        const Subgraph &sg = dag.subgraphs[s];
+        const ScheduleTree &src_tree = per_subgraph_trees[s];
+        std::unordered_set<std::string> sg_names;
+        for (int f_idx : sg.func_indices) {
+            if (f_idx >= 0 && f_idx < n_funcs) {
+                sg_names.insert(dag.nodes[f_idx].name);
+            }
+        }
+        for (int ext_idx : sg.external_producer_indices) {
+            if (ext_idx < 0 || ext_idx >= n_funcs || grafted.funcs[ext_idx].shared_stage_in.enabled) {
+                continue;
+            }
+            const FuncScheduleSpec *ext_src = src_tree.find_func(dag.nodes[ext_idx].name);
+            if (ext_src && ext_src->shared_stage_in.enabled &&
+                sg_names.count(ext_src->shared_stage_in.consumer_func) > 0) {
+                grafted.funcs[ext_idx].shared_stage_in = ext_src->shared_stage_in;
+            }
+        }
+    }
+
     // Demote cross-subgraph `compute_at` / `store_at` placements whose consumer loop disappeared.
     for (int i = 0; i < n_funcs; ++i) {
         FuncScheduleSpec &spec = grafted.funcs[i];
@@ -944,7 +1029,9 @@ ScheduleTree graft_subgraph_schedules(const DAGInfo &dag,
         if (spec.shared_stage_in.enabled) {
             FuncScheduleSpec probe = spec;
             probe.placement = PlacementKind::ComputeAt;
-            probe.compute_at_func = spec.shared_stage_in.consumer_func;
+            probe.compute_at_func = spec.shared_stage_in.compute_at_func.empty() ?
+                                        spec.shared_stage_in.consumer_func :
+                                        spec.shared_stage_in.compute_at_func;
             probe.compute_at_var = spec.shared_stage_in.compute_at_var;
             if (!has_valid_grafted_compute_at_target(dag, grafted, probe)) {
                 spec.shared_stage_in = SharedStageInSpec{};

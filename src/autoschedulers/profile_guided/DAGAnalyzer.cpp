@@ -551,6 +551,7 @@ LinearCoordPattern match_linear_coord(const Expr &raw_expr,
 struct CollectedCallSite {
     std::string target_name;
     Call::CallType call_type = Call::Halide;
+    Type value_type = Float(32);
     std::vector<Expr> unfolded_args;
     bool any_arg_has_load = false;
 };
@@ -593,6 +594,7 @@ void collect_stage_calls(const Expr &root_expr,
                     site.target_name = op->name;
                 }
                 site.call_type = op->call_type;
+                site.value_type = op->type.element_of();
                 site.unfolded_args = op->args;
                 for (const Expr &a : op->args) {
                     if (expr_has_data_load(a, let_load_scope)) {
@@ -699,15 +701,27 @@ void initialize_topological_nodes(const std::vector<std::string> &order,
         node.name = fn.name();
         node.is_output = (output_names.count(node.name) > 0 || output_names.count(order[i]) > 0);
         node.is_extern = fn.has_extern_definition();
-        node.is_wrapper = (fn.is_wrapper() != nullptr) || (fn.origin_name() != fn.name());
+        bool is_raw_image_wrapper = false;
+        if (fn.has_pure_definition() && fn.updates().empty() && fn.values().size() == 1 &&
+            fn.values()[0].defined()) {
+            if (const Call *ic = fn.values()[0].as<Call>()) {
+                is_raw_image_wrapper = (ic->call_type == Call::Image);
+            }
+        }
+        node.is_wrapper = (fn.is_wrapper() != nullptr) || is_raw_image_wrapper;
         node.output_types = fn.output_types();
         node.num_tuple_elements = std::max(1, static_cast<int>(node.output_types.size()));
 
         int bpp = 0;
+        int min_eb = 8;
         for (const Type &t : node.output_types) {
-            bpp += std::max(1, t.bytes());
+            const int tb = std::max(1, t.bytes());
+            bpp += tb;
+            min_eb = std::min(min_eb, tb);
         }
         node.bytes_per_point = bpp > 0 ? bpp : 4;
+        node.min_ast_elem_bytes = !node.output_types.empty() ? min_eb : 4;
+        node.phase_period_per_dim.assign(std::max(0, fn.dimensions()), 1);
 
         dag.name_to_index[node.name] = i;
         lookup_index[node.name] = i;
@@ -1254,6 +1268,220 @@ bool detect_boundary_clamp_select(const Definition &def,
     return found;
 }
 
+// Extension 2 (AST Modular Phase Period & Narrowest Element Width Discovery).
+// Approach: Scans unfolded stage values and predicates for `Mod(e, m)`, `Div(e, m)`, and
+//   `shift_right(e, k)` where `e` depends on a single pure dimension `f_args[d]` and
+//   `2 <= m <= max_phase_period`, accumulating `P_d = lcm(P_d, m)`, while tracking the
+//   minimum loaded/stored element byte width (`min_elem_bytes_inout`).
+// Key Points:
+//   - Aligning splits/unrolls to `P_d` folds interleaved/Bayer phase `Select`s via Halide's
+//     `Deinterleave` and `Simplify`, while `min_elem_bytes_inout` sizes full-register narrow SIMD loads.
+void extract_ast_phase_periods_and_min_bytes(const Definition &def,
+                                             const std::vector<std::string> &f_args,
+                                             const std::vector<CollectedCallSite> &call_sites,
+                                             int max_phase_period,
+                                             int max_let_nodes,
+                                             std::vector<int> &phase_periods_inout,
+                                             int &min_elem_bytes_inout) {
+    for (const CollectedCallSite &cs : call_sites) {
+        if (cs.value_type.bits() >= 8) {
+            min_elem_bytes_inout = std::min(min_elem_bytes_inout, std::max(1, cs.value_type.bytes()));
+        }
+    }
+    for (const Expr &v : def.values()) {
+        if (v.defined() && v.type().bits() >= 8) {
+            min_elem_bytes_inout = std::min(min_elem_bytes_inout, std::max(1, v.type().bytes()));
+        }
+    }
+    if (f_args.empty() || max_phase_period < 2) {
+        return;
+    }
+    if (phase_periods_inout.size() < f_args.size()) {
+        phase_periods_inout.resize(f_args.size(), 1);
+    }
+    const std::set<std::string> pure_set(f_args.begin(), f_args.end());
+    auto record_modulus = [&](const Expr &num_expr, int64_t m) {
+        if (m < 2 || m > max_phase_period) {
+            return;
+        }
+        std::set<std::string> used;
+        collect_free_vars(num_expr, pure_set, used);
+        if (used.size() != 1) {
+            return;
+        }
+        const std::string &vname = *used.begin();
+        for (size_t d = 0; d < f_args.size(); ++d) {
+            if (f_args[d] == vname) {
+                const int next_lcm = std::lcm(phase_periods_inout[d], static_cast<int>(m));
+                if (next_lcm <= max_phase_period) {
+                    phase_periods_inout[d] = next_lcm;
+                }
+                break;
+            }
+        }
+    };
+
+    std::unordered_set<const IRNode *> visited;
+    auto scan = [&](const Expr &raw) {
+        if (!raw.defined()) {
+            return;
+        }
+        Expr e = unfold_small_lets(raw, max_let_nodes);
+        visit_with(
+            e,
+            [&](auto *self, const Mod *op) {
+                if (!visited.insert(op).second) {
+                    return;
+                }
+                if (auto m = as_const_int(op->b)) {
+                    record_modulus(op->a, *m);
+                }
+                self->visit_base(op);
+            },
+            [&](auto *self, const Div *op) {
+                if (!visited.insert(op).second) {
+                    return;
+                }
+                if (auto m = as_const_int(op->b)) {
+                    record_modulus(op->a, *m);
+                }
+                self->visit_base(op);
+            },
+            [&](auto *self, const Call *op) {
+                if (!visited.insert(op).second) {
+                    return;
+                }
+                if (op->is_intrinsic(Call::shift_right) && op->args.size() == 2) {
+                    if (auto sh = as_const_int(op->args[1]); sh && *sh >= 1 && *sh <= 4) {
+                        record_modulus(op->args[0], int64_t{1} << static_cast<int>(*sh));
+                    }
+                }
+                self->visit_base(op);
+            });
+    };
+
+    for (const Expr &v : def.values()) {
+        scan(v);
+    }
+    if (def.predicate().defined()) {
+        scan(def.predicate());
+    }
+}
+
+// Extension 1 (Operand Reuse-Matrix Axis Selection).
+// Approach: Builds the pure-dimension x RVar-operand incidence relation for associative update
+//   stages, counting per pure axis `d` how many `RVar`-indexed operands are stride-1 coalesced
+//   along `d` (`arg 0` unit-stride) vs. invariant/broadcast along `d` (independent of `v_d`).
+// Key Points:
+//   - Selects `sa.reuse_lane_dim` when an axis simultaneously coalesces >= 1 `RVar` operand and
+//     broadcasts >= 1 `RVar` operand (e.g., channel `c` in `conv_layer` / `d` in `pointwise_convolved`),
+//     and ranks orthogonal `broadcast_partner_dims` for outer-product register blocking.
+void analyze_stage_operand_reuse_matrix(const std::vector<CollectedCallSite> &call_sites,
+                                        const std::set<std::string> &pure_var_set,
+                                        const std::set<std::string> &rvar_set,
+                                        int node_idx,
+                                        const std::unordered_map<std::string, int> &lookup_index,
+                                        StageAnalysis &sa) {
+    if (sa.is_pure || sa.rvars.empty() || sa.pure_dims.empty() ||
+        sa.has_scatter_store || sa.has_sequential_self_dep) {
+        return;
+    }
+
+    struct RVarOperandInfo {
+        std::vector<Expr> args;
+    };
+    std::map<std::string, RVarOperandInfo> rvar_operands;
+    for (const CollectedCallSite &cs : call_sites) {
+        if (cs.call_type == Call::Halide) {
+            auto cit = lookup_index.find(cs.target_name);
+            if (cit != lookup_index.end() && cit->second == node_idx) {
+                continue;
+            }
+        }
+        bool uses_rvar = false;
+        for (const Expr &a : cs.unfolded_args) {
+            if (expr_uses_any_var(a, rvar_set)) {
+                uses_rvar = true;
+                break;
+            }
+        }
+        if (!uses_rvar) {
+            continue;
+        }
+        const std::string key = (cs.call_type == Call::Halide ? "F:" : "I:") + cs.target_name;
+        if (rvar_operands.find(key) == rvar_operands.end()) {
+            rvar_operands.emplace(key, RVarOperandInfo{cs.unfolded_args});
+        }
+    }
+    if (rvar_operands.size() < 2) {
+        return;
+    }
+
+    const int n_pure = static_cast<int>(sa.pure_dims.size());
+    std::vector<int> coalesced(static_cast<size_t>(n_pure), 0);
+    std::vector<int> broadcast(static_cast<size_t>(n_pure), 0);
+
+    for (int d = 0; d < n_pure; ++d) {
+        const std::string &vd = sa.pure_dims[static_cast<size_t>(d)].var;
+        const std::set<std::string> vd_set{vd};
+        for (const auto &[_, op_info] : rvar_operands) {
+            bool uses_vd = false;
+            for (const Expr &a : op_info.args) {
+                if (expr_uses_any_var(a, vd_set)) {
+                    uses_vd = true;
+                    break;
+                }
+            }
+            if (!uses_vd) {
+                ++broadcast[static_cast<size_t>(d)];
+                continue;
+            }
+            if (!op_info.args.empty()) {
+                LinearCoordPattern pat0 = match_linear_coord(op_info.args[0], pure_var_set);
+                if (pat0.matched && pat0.pure_var == vd && pat0.mul_factor == 1 && pat0.div_factor == 1) {
+                    ++coalesced[static_cast<size_t>(d)];
+                }
+            }
+        }
+    }
+
+    int best_lane = -1;
+    int best_score = -1;
+    for (int d = 0; d < n_pure; ++d) {
+        if (sa.pure_dims[static_cast<size_t>(d)].extent_est < 8) {
+            continue;
+        }
+        if (coalesced[static_cast<size_t>(d)] >= 1 && broadcast[static_cast<size_t>(d)] >= 1) {
+            const int score = 2 * coalesced[static_cast<size_t>(d)] + broadcast[static_cast<size_t>(d)];
+            if (score > best_score) {
+                best_score = score;
+                best_lane = d;
+            }
+        }
+    }
+    sa.reuse_lane_dim = best_lane;
+    if (best_lane < 0) {
+        return;
+    }
+
+    std::vector<std::pair<int64_t, int>> partners;
+    for (int d = 0; d < n_pure; ++d) {
+        if (d == best_lane || sa.pure_dims[static_cast<size_t>(d)].extent_est < 2 ||
+            broadcast[static_cast<size_t>(d)] < 1) {
+            continue;
+        }
+        const int64_t rank_key = static_cast<int64_t>(broadcast[static_cast<size_t>(d)]) * 1024 +
+                                 std::min<int64_t>(sa.pure_dims[static_cast<size_t>(d)].extent_est, 512);
+        partners.emplace_back(rank_key, d);
+    }
+    std::stable_sort(partners.begin(), partners.end(), [](const auto &a, const auto &b) {
+        return a.first > b.first;
+    });
+    for (const auto &[_, d] : partners) {
+        sa.broadcast_partner_dims.push_back(d);
+    }
+}
+
 // Marks structural cut points (`pipeline_output`, `extern_stage`, `histogram_scatter`,
 // `sequential_recurrence`, `data_dependent_gather`, `multiscale_boundary`, `tiny_invariant_table`,
 // `large_dag_partition`) across `dag.nodes`.
@@ -1298,6 +1526,7 @@ void mark_structural_cut_nodes(const Target &target,
 
         bool has_gather_consumer = false;
         bool has_downsample_octave_change = false;
+        bool has_coarse_upsample_consumer = false;
         bool has_clamped_octave_consumer = false;
         for (const std::string &cname : node.consumers) {
             const FuncNode *cnode = dag.find_node(cname);
@@ -1317,11 +1546,29 @@ void mark_structural_cut_nodes(const Target &target,
                 if (cnode->pyramid_octave != node.pyramid_octave && ef.is_downsample) {
                     has_downsample_octave_change = true;
                 }
+                if (ef.is_upsample && ef.decimation_factor >= 4) {
+                    has_coarse_upsample_consumer = true;
+                }
             }
         }
 
         if (has_gather_consumer) {
             mark_cut("data_dependent_gather");
+        }
+        if (has_coarse_upsample_consumer) {
+            bool has_multistage_coarse_cone = (node.stages.size() >= 2);
+            if (!has_multistage_coarse_cone) {
+                for (const std::string &pname : node.producers) {
+                    const FuncNode *pnode = dag.find_node(pname);
+                    if (pnode && !pnode->is_structural_cut && pnode->stages.size() >= 2) {
+                        has_multistage_coarse_cone = true;
+                        break;
+                    }
+                }
+            }
+            if (has_multistage_coarse_cone || (is_gpu && node.estimated_root_bytes >= tuning.dag.multiscale_min_cut_bytes)) {
+                mark_cut("coarse_upsample_source");
+            }
         }
 
         // Invariant 3 (Pure Byte-Capacity Multi-Scale Cuts): on CPU, only cut pyramid octaves whose
@@ -1697,6 +1944,35 @@ DAGInfo analyze_dag(const Pipeline &pipeline,
                 std::map<std::string, Box> shift_y_boxes =
                     can_probe_y ? boxes_at_point(make_point_scope(1, 8)) : std::map<std::string, Box>{};
 
+                // Extension 3 (Symbolic Finite-Difference Sublinear Probe): evaluate required boxes over
+                // interior windows `W1 = 32` and `W2 = 128` to detect sublinear real-valued resampling
+                // (e.g., `cast<int>(floor(x / scale))`) missed by integer division syntax matching.
+                auto make_window_scope = [&](int win_dim, int64_t win_ext) {
+                    Scope<Interval> w_scope;
+                    w_scope.set_containing_scope(&param_scope);
+                    for (size_t d = 0; d < node.root_bounds.size(); ++d) {
+                        const DimBound &db = node.root_bounds[d];
+                        int64_t lo = db.min_est + std::max<int64_t>(0, (db.extent_est - win_ext) / 2);
+                        int64_t hi = (static_cast<int>(d) == win_dim) ? (lo + win_ext - 1) : lo;
+                        w_scope.push(db.var, Interval(clamp_i32_expr(lo), clamp_i32_expr(hi)));
+                    }
+                    for (const DimBound &rv : sa.rvars) {
+                        w_scope.push(rv.var, Interval(clamp_i32_expr(rv.min_est),
+                                                      clamp_i32_expr(rv.min_est + rv.extent_est - 1)));
+                    }
+                    return w_scope;
+                };
+                const bool can_probe_win_x = (node.root_bounds.size() >= 1 && node.root_bounds[0].extent_est >= 192);
+                const bool can_probe_win_y = (node.root_bounds.size() >= 2 && node.root_bounds[1].extent_est >= 192);
+                std::map<std::string, Box> win32_x_boxes =
+                    can_probe_win_x ? boxes_at_point(make_window_scope(0, 32)) : std::map<std::string, Box>{};
+                std::map<std::string, Box> win128_x_boxes =
+                    can_probe_win_x ? boxes_at_point(make_window_scope(0, 128)) : std::map<std::string, Box>{};
+                std::map<std::string, Box> win32_y_boxes =
+                    can_probe_win_y ? boxes_at_point(make_window_scope(1, 32)) : std::map<std::string, Box>{};
+                std::map<std::string, Box> win128_y_boxes =
+                    can_probe_win_y ? boxes_at_point(make_window_scope(1, 128)) : std::map<std::string, Box>{};
+
                 // Group call sites by target (both Halide Funcs and Image inputs for motif detection).
                 struct TargetCallGroup {
                     std::string name;
@@ -1938,6 +2214,76 @@ DAGInfo analyze_dag(const Pipeline &pipeline,
                         }
                     }
 
+                    // Extension 3: Finite-difference sublinear Jacobian test across `W1 = 32` and `W2 = 128`.
+                    if (!ef.has_data_dependent_gather && !ef.is_downsample && !ef.is_upsample) {
+                        auto probe_sublinear_dim = [&](int cons_dim,
+                                                       const std::map<std::string, Box> &w32_map,
+                                                       const std::map<std::string, Box> &w128_map,
+                                                       bool &up_flag) {
+                            if (cons_dim < 0 || static_cast<size_t>(cons_dim) >= f_args.size() ||
+                                static_cast<size_t>(cons_dim) >= node.root_bounds.size()) {
+                                return;
+                            }
+                            auto it32 = w32_map.find(grp.name);
+                            auto it128 = w128_map.find(grp.name);
+                            if (it32 == w32_map.end() || it128 == w128_map.end()) {
+                                return;
+                            }
+                            const std::set<std::string> cvar_set{f_args[static_cast<size_t>(cons_dim)]};
+                            const int64_t cons_ext = node.root_bounds[static_cast<size_t>(cons_dim)].extent_est;
+                            for (int pd = 0; pd < pdims &&
+                                             static_cast<size_t>(pd) < it32->second.size() &&
+                                             static_cast<size_t>(pd) < it128->second.size();
+                                 ++pd) {
+                                bool dep_on_cons = false;
+                                for (const CollectedCallSite *cs : grp.sites) {
+                                    if (!cs->any_arg_has_load &&
+                                        static_cast<size_t>(pd) < cs->unfolded_args.size() &&
+                                        expr_uses_any_var(cs->unfolded_args[static_cast<size_t>(pd)], cvar_set)) {
+                                        dep_on_cons = true;
+                                        break;
+                                    }
+                                }
+                                if (!dep_on_cons) {
+                                    continue;
+                                }
+                                auto lo32 = try_eval_estimated_i64(it32->second[pd].min, param_scope, false);
+                                auto hi32 = try_eval_estimated_i64(it32->second[pd].max, param_scope, true);
+                                auto lo128 = try_eval_estimated_i64(it128->second[pd].min, param_scope, false);
+                                auto hi128 = try_eval_estimated_i64(it128->second[pd].max, param_scope, true);
+                                if (!lo32 || !hi32 || !lo128 || !hi128 || *hi32 < *lo32 || *hi128 < *lo128) {
+                                    continue;
+                                }
+                                const int64_t s32 = *hi32 - *lo32 + 1;
+                                const int64_t s128 = *hi128 - *lo128 + 1;
+                                const int64_t delta_s = (std::max)(int64_t{0}, s128 - s32);
+                                const int64_t prod_ext =
+                                    (grp.prod_idx >= 0 &&
+                                     pd < static_cast<int>(dag.nodes[grp.prod_idx].root_bounds.size())) ?
+                                        dag.nodes[grp.prod_idx].root_bounds[pd].extent_est :
+                                        cons_ext;
+                                if (s32 >= 1 && s128 >= s32 && s128 < 96 &&
+                                    static_cast<double>(delta_s) * tuning.dag.sublinear_probe_max_growth_ratio <= 96.0 &&
+                                    (grp.prod_idx < 0 || prod_ext * 2 <= cons_ext)) {
+                                    const int ratio_q = (grp.prod_idx >= 0 && prod_ext >= 1) ?
+                                                            static_cast<int>(cons_ext / prod_ext) :
+                                                            static_cast<int>(96 / (std::max)(int64_t{1}, delta_s));
+                                    const int est_q = std::clamp(ratio_q, 2, 256);
+                                    ef.is_upsample = true;
+                                    ef.decimation_factor = std::max(ef.decimation_factor, est_q);
+                                    ef.scale_den = std::max(ef.scale_den, est_q);
+                                    up_flag = true;
+                                }
+                            }
+                        };
+                        if (can_probe_win_x) {
+                            probe_sublinear_dim(0, win32_x_boxes, win128_x_boxes, up_x);
+                        }
+                        if (can_probe_win_y) {
+                            probe_sublinear_dim(1, win32_y_boxes, win128_y_boxes, up_y);
+                        }
+                    }
+
                     int wide_dims = 0;
                     for (int64_t sp : ef.stencil_span_per_dim) {
                         if (sp > 1) {
@@ -1979,6 +2325,36 @@ DAGInfo analyze_dag(const Pipeline &pipeline,
                         node.incoming_edges.push_back(std::move(ef));
                         edge_decimates_xy[i].push_back({dec_x, dec_y});
                         edge_upsamples_xy[i].push_back({up_x, up_y});
+                    }
+                }
+
+                extract_ast_phase_periods_and_min_bytes(
+                    def, f_args, call_sites, tuning.dag.max_phase_lcm_period, max_let_nodes,
+                    node.phase_period_per_dim, node.min_ast_elem_bytes);
+                analyze_stage_operand_reuse_matrix(
+                    call_sites, pure_var_set, rvar_set, i, lookup_index, sa);
+                if (sa.reuse_lane_dim >= 0 &&
+                    static_cast<size_t>(sa.reuse_lane_dim) < stride1_votes.size()) {
+                    stride1_votes[static_cast<size_t>(sa.reuse_lane_dim)] += 3;
+                    node.preferred_reuse_lane_dim = sa.reuse_lane_dim;
+                } else if (s == 0 && num_stages == 1 && sa.rvars.empty() && groups.size() == 1 &&
+                           groups[0].call_type == Call::Halide && groups[0].prod_idx >= 0) {
+                    const FuncNode &pnode = dag.nodes[groups[0].prod_idx];
+                    if (pnode.preferred_reuse_lane_dim >= 0 &&
+                        static_cast<size_t>(pnode.preferred_reuse_lane_dim) <
+                            groups[0].sites.front()->unfolded_args.size()) {
+                        LinearCoordPattern lpat = match_linear_coord(
+                            groups[0].sites.front()->unfolded_args[pnode.preferred_reuse_lane_dim],
+                            pure_var_set);
+                        if (lpat.matched && lpat.mul_factor == 1 && lpat.div_factor == 1) {
+                            for (size_t di = 0; di < sa.pure_dims.size(); ++di) {
+                                if (sa.pure_dims[di].var == lpat.pure_var &&
+                                    sa.pure_dims[di].extent_est >= 8) {
+                                    node.preferred_reuse_lane_dim = static_cast<int>(di);
+                                    break;
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -2081,6 +2457,12 @@ DAGInfo analyze_dag(const Pipeline &pipeline,
         }
         if (has_spatial_edge) {
             node_octaves_xy[i] = {best_ox, best_oy};
+        }
+        if (!node.phase_period_per_dim.empty() && node.phase_period_per_dim[0] > 1) {
+            node.align_quantum_x = std::min(64, std::lcm(node.align_quantum_x, node.phase_period_per_dim[0]));
+        }
+        if (node.phase_period_per_dim.size() >= 2 && node.phase_period_per_dim[1] > 1) {
+            node.align_quantum_y = std::min(64, std::lcm(node.align_quantum_y, node.phase_period_per_dim[1]));
         }
         node.pyramid_octave = std::max(node_octaves_xy[i].first, node_octaves_xy[i].second);
         dag.max_pyramid_depth = std::max(dag.max_pyramid_depth, node.pyramid_octave);
