@@ -574,7 +574,8 @@ int run_worker_batch_evaluation(const Pipeline &p,
             req.collect_profile_counters, req.isolated_subgraph_id,
             /*reuse_bound_inputs=*/share_full_pipeline_inputs);
         if (!c_res.succeeded && share_full_pipeline_inputs &&
-            (c_res.error_message.find("beyond the min") != std::string::npos ||
+            (c_res.error_message.find("before the min") != std::string::npos ||
+             c_res.error_message.find("beyond the min") != std::string::npos ||
              c_res.error_message.find("beyond the max") != std::string::npos)) {
             shared_guard.restore();
             shared_guard = ScopedParameterBindings(p);

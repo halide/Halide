@@ -46,6 +46,8 @@ struct EdgeFootprint {
     bool has_data_dependent_gather = false;
     bool is_downsample = false;
     bool is_upsample = false;
+    bool binds_rvar_to_pure_dim = false;
+    int call_site_count = 1;
     int decimation_factor = 1;
     int scale_num = 1;
     int scale_den = 1;
@@ -76,6 +78,8 @@ struct StageAnalysis {
     bool has_scatter_store = false;
     bool has_sequential_self_dep = false;
     bool has_transposed_access = false;
+    bool has_rvar_bound_producer = false;
+    bool has_pure_invariant_rvar_control = false;
     int preferred_stride1_dim = 0;
     int live_ssa_values = 2;
     int64_t pure_parallelism_est = 1;
@@ -108,6 +112,7 @@ struct FuncNode {
     int align_quantum_y = 1;
     bool prefers_interleaved_channels = false;
     bool has_interleaved_output_stride = false;
+    bool has_boundary_clamp_select = false;
 };
 
 struct Subgraph {

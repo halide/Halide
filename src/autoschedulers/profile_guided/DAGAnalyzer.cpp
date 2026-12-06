@@ -83,23 +83,23 @@ bool is_channel_dim_name(const std::string &var) {
 int64_t default_extent_for_dim(const std::string &var,
                                int dim_idx,
                                int total_dims,
-                               int64_t default_spatial_ext = kDefaultSpatialExtent) {
+                               const DAGTuningConfig &dtune) {
     if (var == "rgba") {
         return 4;
     }
     if (is_channel_dim_name(var)) {
-        return 3;
+        return (std::max)(1, dtune.default_channel_extent);
     }
     if ((var == "n" || var == "b" || var == "batch") && dim_idx >= 2) {
-        return 4;
+        return (std::max)(1, dtune.default_batch_extent);
     }
     if (total_dims == 3 && dim_idx == 2) {
-        return 3;
+        return (std::max)(1, dtune.default_channel_extent);
     }
     if (total_dims >= 4 && dim_idx >= 2) {
-        return 16;
+        return (std::max)(1, dtune.default_high_dim_extent);
     }
-    return default_spatial_ext;
+    return (std::max)(1, dtune.default_spatial_extent);
 }
 
 Interval make_scalar_param_interval(const Parameter &p) {
@@ -124,7 +124,7 @@ Interval make_scalar_param_interval(const Parameter &p) {
 
 Scope<Interval> build_parameter_scope(const std::vector<Function> &outputs,
                                       const std::vector<Stmt> &requirements,
-                                      int64_t default_spatial_ext = kDefaultSpatialExtent) {
+                                      const DAGTuningConfig &dtune) {
     Scope<Interval> scope;
     Stmt req_stmt = requirements.empty() ? Stmt() : Block::make(requirements);
     std::vector<InferredArgument> inferred = Halide::Internal::infer_arguments(req_stmt, outputs);
@@ -142,7 +142,9 @@ Scope<Interval> build_parameter_scope(const std::vector<Function> &outputs,
                 Buffer<> bound = p.buffer();
                 for (int d = 0; d < dims; ++d) {
                     int64_t min_v = 0;
-                    int64_t ext_v = (d == 2 && dims == 3) ? 3 : default_spatial_ext;
+                    int64_t ext_v = (d == 2 && dims == 3) ?
+                                        (std::max)(1, dtune.default_channel_extent) :
+                                        (std::max)(1, dtune.default_spatial_extent);
                     if (bound.defined()) {
                         min_v = bound.dim(d).min();
                         ext_v = bound.dim(d).extent();
@@ -178,8 +180,9 @@ Scope<Interval> build_parameter_scope(const std::vector<Function> &outputs,
 }
 
 FuncValueBounds build_safe_func_value_bounds(const std::vector<std::string> &order,
-                                             const std::map<std::string, Function> &env) {
-    if (order.size() <= 48) {
+                                             const std::map<std::string, Function> &env,
+                                             int max_dag_nodes) {
+    if (static_cast<int>(order.size()) <= max_dag_nodes) {
         return compute_function_value_bounds(order, env);
     }
     FuncValueBounds fb;
@@ -224,7 +227,9 @@ int expr_node_count_bounded(const Expr &e, int limit) {
     return count;
 }
 
-Expr unfold_small_lets(const Expr &e, const std::map<std::string, Expr> &let_env) {
+Expr unfold_small_lets(const Expr &e,
+                       const std::map<std::string, Expr> &let_env,
+                       int max_let_nodes) {
     if (!e.defined()) {
         return e;
     }
@@ -232,10 +237,10 @@ Expr unfold_small_lets(const Expr &e, const std::map<std::string, Expr> &let_env
         e,
         [&](auto *self, const Let *op) -> Expr {
             Expr new_val = self->mutate(op->value);
-            if (expr_node_count_bounded(new_val, 32) <= 32) {
+            if (expr_node_count_bounded(new_val, max_let_nodes) <= max_let_nodes) {
                 std::map<std::string, Expr> next_env = let_env;
                 next_env[op->name] = new_val;
-                return unfold_small_lets(op->body, next_env);
+                return unfold_small_lets(op->body, next_env, max_let_nodes);
             }
             return Let::make(op->name, new_val, self->mutate(op->body));
         },
@@ -248,9 +253,9 @@ Expr unfold_small_lets(const Expr &e, const std::map<std::string, Expr> &let_env
         });
 }
 
-Expr unfold_small_lets(const Expr &e) {
+Expr unfold_small_lets(const Expr &e, int max_let_nodes = 32) {
     std::map<std::string, Expr> empty_env;
-    return unfold_small_lets(e, empty_env);
+    return unfold_small_lets(e, empty_env, max_let_nodes);
 }
 
 bool expr_has_data_load(const Expr &e, Scope<int> &let_load_scope) {
@@ -551,11 +556,12 @@ struct CollectedCallSite {
 };
 
 void collect_stage_calls(const Expr &root_expr,
-                         std::vector<CollectedCallSite> &sites) {
+                         std::vector<CollectedCallSite> &sites,
+                         int max_let_nodes) {
     if (!root_expr.defined()) {
         return;
     }
-    Expr unfolded = unfold_small_lets(root_expr);
+    Expr unfolded = unfold_small_lets(root_expr, max_let_nodes);
     Scope<int> let_load_scope;
 
     struct CallCollector : public IRGraphVisitor {
@@ -712,12 +718,15 @@ void initialize_topological_nodes(const std::vector<std::string> &order,
 // Resolves `DimBound` for dimension `d` of `node` by cascading explicit `Func::bound()`,
 // output buffer constraints, `set_estimate()`, downstream `boxes_required`, and update `boxes_provided`.
 DimBound resolve_func_dim_bound(const Function &fn,
+                                bool is_output,
                                 int d,
                                 int dims,
-                                int64_t default_spatial_ext,
+                                const DAGTuningConfig &dtune,
                                 const Scope<Interval> &param_scope,
                                 const Box *propagated_req_box,
-                                const Box &update_provided_box) {
+                                const Box &update_provided_box,
+                                const Box *const_req_box,
+                                const Box &const_update_box) {
     const std::string &var = fn.args()[d];
     const auto &sched_bounds = fn.schedule().bounds();
     const auto &sched_estimates = fn.schedule().estimates();
@@ -813,6 +822,37 @@ DimBound resolve_func_dim_bound(const Function &fn,
         }
     };
 
+    if (!is_output && (!resolved_min || !resolved_ext) &&
+        const_req_box != nullptr && static_cast<size_t>(d) < const_req_box->size()) {
+        auto cmin = try_eval_const_i64((*const_req_box)[d].min);
+        auto cmax = try_eval_const_i64((*const_req_box)[d].max);
+        bool upd_ok = true;
+        if (!fn.updates().empty()) {
+            if (static_cast<size_t>(d) >= const_update_box.size()) {
+                upd_ok = false;
+            } else {
+                auto umin = try_eval_const_i64(const_update_box[d].min);
+                auto umax = try_eval_const_i64(const_update_box[d].max);
+                if (!umin || !umax) {
+                    upd_ok = false;
+                } else if (cmin && cmax) {
+                    cmin = (std::min)(*cmin, *umin);
+                    cmax = (std::max)(*cmax, *umax);
+                }
+            }
+        }
+        if (upd_ok && cmin && cmax && *cmax >= *cmin && (*cmax - *cmin + 1) <= kMaxSaneDimExtent) {
+            if (!resolved_min) {
+                resolved_min = *cmin;
+                min_is_const = true;
+            }
+            if (!resolved_ext) {
+                resolved_ext = *cmax - *cmin + 1;
+                ext_is_const = true;
+            }
+        }
+    }
+
     if ((!resolved_min || !resolved_ext) && propagated_req_box != nullptr &&
         static_cast<size_t>(d) < propagated_req_box->size()) {
         apply_interval_fallback((*propagated_req_box)[d]);
@@ -825,7 +865,7 @@ DimBound resolve_func_dim_bound(const Function &fn,
     db.var = var;
     db.min_est = resolved_min.value_or(0);
     db.extent_est = std::clamp<int64_t>(
-        resolved_ext.value_or(default_extent_for_dim(var, d, dims, default_spatial_ext)),
+        resolved_ext.value_or(default_extent_for_dim(var, d, dims, dtune)),
         1, kMaxSaneDimExtent);
     db.is_constant = (min_is_const && ext_is_const);
     db.is_rvar = false;
@@ -834,12 +874,13 @@ DimBound resolve_func_dim_bound(const Function &fn,
 
 // Propagates `root_bounds` and `estimated_root_bytes` backward from outputs to producers.
 void propagate_root_bounds_backward(const std::vector<std::string> &order,
-                                    int64_t default_spatial_ext,
+                                    const DAGTuningConfig &dtune,
                                     const Scope<Interval> &param_scope,
                                     const FuncValueBounds &func_val_bounds,
                                     DAGInfo &dag) {
     const int num_nodes = static_cast<int>(dag.nodes.size());
     std::map<std::string, Box> required_boxes;
+    std::map<std::string, Box> const_required_boxes;
 
     for (int i = num_nodes - 1; i >= 0; --i) {
         FuncNode &node = dag.nodes[i];
@@ -853,28 +894,48 @@ void propagate_root_bounds_backward(const std::vector<std::string> &order,
         }
         const Box *req_box_ptr = (req_it != required_boxes.end()) ? &req_it->second : nullptr;
 
+        auto creq_it = const_required_boxes.find(node.name);
+        if (creq_it == const_required_boxes.end() && order[i] != node.name) {
+            creq_it = const_required_boxes.find(order[i]);
+        }
+        const Box *creq_box_ptr = (creq_it != const_required_boxes.end()) ? &creq_it->second : nullptr;
+
         Box update_provided_box;
+        Box const_update_box;
         if (!node.is_extern && !fn.updates().empty()) {
             for (const Definition &upd : fn.updates()) {
                 Scope<Interval> upd_scope;
+                Scope<Interval> const_upd_scope;
                 upd_scope.set_containing_scope(&param_scope);
                 for (const ReductionVariable &rv : upd.schedule().rvars()) {
                     int64_t rmin = try_eval_estimated_i64(rv.min, param_scope, false).value_or(0);
-                    int64_t rext = std::max<int64_t>(1, try_eval_estimated_i64(rv.extent, param_scope, true).value_or(16));
+                    int64_t rext = std::max<int64_t>(
+                        1, try_eval_estimated_i64(rv.extent, param_scope, true)
+                               .value_or(dtune.default_high_dim_extent));
                     upd_scope.push(rv.var, Interval(clamp_i32_expr(rmin), clamp_i32_expr(rmin + rext - 1)));
+                    auto crmin = try_eval_const_i64(rv.min);
+                    auto crext = try_eval_const_i64(rv.extent);
+                    if (crmin && crext && *crext >= 1) {
+                        const_upd_scope.push(rv.var, Interval(clamp_i32_expr(*crmin),
+                                                              clamp_i32_expr(*crmin + *crext - 1)));
+                    }
                 }
                 Box b(upd.args().size());
+                Box cb(upd.args().size());
                 for (size_t d = 0; d < upd.args().size(); ++d) {
                     b[d] = bounds_of_expr_in_scope(upd.args()[d], upd_scope, func_val_bounds);
+                    cb[d] = bounds_of_expr_in_scope(upd.args()[d], const_upd_scope, func_val_bounds);
                 }
                 merge_boxes(update_provided_box, b);
+                merge_boxes(const_update_box, cb);
             }
         }
 
         int64_t pts = 1;
         for (int d = 0; d < dims; ++d) {
             node.root_bounds[d] = resolve_func_dim_bound(
-                fn, d, dims, default_spatial_ext, param_scope, req_box_ptr, update_provided_box);
+                fn, node.is_output, d, dims, dtune, param_scope,
+                req_box_ptr, update_provided_box, creq_box_ptr, const_update_box);
             pts = saturating_mul_i64(pts, std::max<int64_t>(1, node.root_bounds[d].extent_est));
         }
         node.estimated_root_points = std::max<int64_t>(1, pts);
@@ -882,10 +943,15 @@ void propagate_root_bounds_backward(const std::vector<std::string> &order,
             node.bytes_per_point, saturating_mul_i64(node.estimated_root_points, node.bytes_per_point));
 
         Scope<Interval> pure_scope;
+        Scope<Interval> const_pure_scope;
         pure_scope.set_containing_scope(&param_scope);
         for (const DimBound &db : node.root_bounds) {
             pure_scope.push(db.var, Interval(clamp_i32_expr(db.min_est),
                                              clamp_i32_expr(db.min_est + db.extent_est - 1)));
+            if (db.is_constant) {
+                const_pure_scope.push(db.var, Interval(clamp_i32_expr(db.min_est),
+                                                       clamp_i32_expr(db.min_est + db.extent_est - 1)));
+            }
         }
 
         if (node.is_extern) {
@@ -906,7 +972,7 @@ void propagate_root_bounds_backward(const std::vector<std::string> &order,
                                 clamp_i32_expr(node.root_bounds[pd].min_est),
                                 clamp_i32_expr(node.root_bounds[pd].min_est + node.root_bounds[pd].extent_est - 1));
                         } else {
-                            int64_t def_ext = default_extent_for_dim(prod_fn.args()[pd], pd, prod_fn.dimensions());
+                            int64_t def_ext = default_extent_for_dim(prod_fn.args()[pd], pd, prod_fn.dimensions(), dtune);
                             fallback_box[pd] = Interval(clamp_i32_expr(0), clamp_i32_expr(def_ext - 1));
                         }
                     }
@@ -922,24 +988,35 @@ void propagate_root_bounds_backward(const std::vector<std::string> &order,
                 return;
             }
             Scope<Interval> stage_scope;
+            Scope<Interval> const_stage_scope;
             stage_scope.set_containing_scope(&pure_scope);
+            const_stage_scope.set_containing_scope(&const_pure_scope);
             for (const ReductionVariable &rv : def.schedule().rvars()) {
                 int64_t rmin = try_eval_estimated_i64(rv.min, stage_scope, false).value_or(0);
                 int64_t rext = std::max<int64_t>(1, try_eval_estimated_i64(rv.extent, stage_scope, true).value_or(16));
                 stage_scope.push(rv.var, Interval(clamp_i32_expr(rmin), clamp_i32_expr(rmin + rext - 1)));
+                auto crmin = try_eval_const_i64(rv.min);
+                auto crext = try_eval_const_i64(rv.extent);
+                if (crmin && crext && *crext >= 1) {
+                    const_stage_scope.push(rv.var, Interval(clamp_i32_expr(*crmin),
+                                                            clamp_i32_expr(*crmin + *crext - 1)));
+                }
             }
             for (const Expr &v : def.values()) {
                 if (v.defined()) {
                     merge_box_map(required_boxes, boxes_required(v, stage_scope, func_val_bounds));
+                    merge_box_map(const_required_boxes, boxes_required(v, const_stage_scope, func_val_bounds));
                 }
             }
             for (const Expr &a : def.args()) {
                 if (a.defined()) {
                     merge_box_map(required_boxes, boxes_required(a, stage_scope, func_val_bounds));
+                    merge_box_map(const_required_boxes, boxes_required(a, const_stage_scope, func_val_bounds));
                 }
             }
             if (def.predicate().defined()) {
                 merge_box_map(required_boxes, boxes_required(def.predicate(), stage_scope, func_val_bounds));
+                merge_box_map(const_required_boxes, boxes_required(def.predicate(), const_stage_scope, func_val_bounds));
             }
         };
 
@@ -1074,14 +1151,125 @@ void analyze_update_stage_hazards_and_associativity(
     }
 }
 
+// Invariant 4 (Variance-Guided Loop Commutation) — Static Variance Detector.
+// Approach: Inspects an update `Definition`'s `RDom::where` predicate and `Select` (`mux`) branch
+//   conditions to determine whether control flow or buffer selection depends on `RVar`s while
+//   remaining invariant with respect to the stage's stride-1 SIMD pure variable `stride1_var`.
+// Key Points:
+//   - When true (and `!has_sequential_self_dep && !has_scatter_store`), commuting the stride-1
+//     pure loop (`xi, xo`) *inside* the `RVar` loops hoists predicate/selector evaluation out of
+//     the inner SIMD loop while preserving exact per-pixel sequential `RVar` order.
+//   - Inputs: `def`, `rvar_set`, `stride1_var`, `max_let_nodes`. Outputs: true if pure-invariant
+//     `RVar` control/selection is present. Side effects: none.
+bool detect_pure_invariant_rvar_control(const Definition &def,
+                                        const std::set<std::string> &rvar_set,
+                                        const std::string &stride1_var,
+                                        int max_let_nodes) {
+    if (rvar_set.empty() || stride1_var.empty()) {
+        return false;
+    }
+    const std::set<std::string> s1_set = {stride1_var};
+
+    if (def.predicate().defined() && !is_const_one(def.predicate())) {
+        Expr pred = unfold_small_lets(def.predicate(), max_let_nodes);
+        if (expr_uses_any_var(pred, rvar_set) && !expr_uses_any_var(pred, s1_set)) {
+            return true;
+        }
+    }
+
+    bool found = false;
+    std::unordered_set<const IRNode *> visited;
+    auto scan = [&](const Expr &root) {
+        if (!root.defined() || found) {
+            return;
+        }
+        visit_with(root, [&](auto *self, const Select *op) {
+            if (found || !visited.insert(op).second) {
+                return;
+            }
+            Expr cond = unfold_small_lets(op->condition, max_let_nodes);
+            if (expr_uses_any_var(cond, rvar_set) && !expr_uses_any_var(cond, s1_set)) {
+                found = true;
+                return;
+            }
+            self->visit_base(op); }, [&](auto *self, const Let *op) {
+            if (found || !visited.insert(op).second) {
+                return;
+            }
+            self->visit_base(op); });
+    };
+
+    for (const Expr &v : def.values()) {
+        scan(v);
+    }
+    return found;
+}
+
+// Invariant 9 (Boundary-Clamp Amortization in Edge Staging) — Clamp/Select Detector.
+// Approach: Identifies pure single-stage definitions whose RHS evaluates coordinate-dependent
+//   `Select`, `Min`, or `Max` expressions (such as `BoundaryConditions::repeat_edge`,
+//   `constant_exterior`, or `mirror_image` wrappers).
+// Key Points:
+//   - Inlining such a producer into a $K$-tap stencil duplicates clamp/select evaluation $K$ times
+//     per output point; staging it via `.in()` or tile buffers amortizes boundary logic to $1\times$.
+//   - Inputs: `def`, `pure_var_set`, `max_let_nodes`. Outputs: true if coordinate clamp/select
+//     is present. Side effects: none.
+bool detect_boundary_clamp_select(const Definition &def,
+                                  const std::set<std::string> &pure_var_set,
+                                  int max_let_nodes) {
+    if (pure_var_set.empty()) {
+        return false;
+    }
+    bool found = false;
+    std::unordered_set<const IRNode *> visited;
+    for (const Expr &v : def.values()) {
+        if (!v.defined() || found) {
+            break;
+        }
+        Expr unfolded = unfold_small_lets(v, max_let_nodes);
+        visit_with(unfolded, [&](auto *self, const Select *op) {
+            if (found || !visited.insert(op).second) {
+                return;
+            }
+            if (expr_uses_any_var(op->condition, pure_var_set)) {
+                found = true;
+                return;
+            }
+            self->visit_base(op); }, [&](auto *self, const Call *op) {
+            if (found || !visited.insert(op).second) {
+                return;
+            }
+            if (op->call_type == Call::Image || op->call_type == Call::Halide) {
+                for (const Expr &arg : op->args) {
+                    if (arg.as<Min>() || arg.as<Max>() || arg.as<Select>()) {
+                        if (expr_uses_any_var(arg, pure_var_set)) {
+                            found = true;
+                            return;
+                        }
+                    }
+                }
+            }
+            self->visit_base(op); });
+    }
+    return found;
+}
+
 // Marks structural cut points (`pipeline_output`, `extern_stage`, `histogram_scatter`,
 // `sequential_recurrence`, `data_dependent_gather`, `multiscale_boundary`, `tiny_invariant_table`,
 // `large_dag_partition`) across `dag.nodes`.
-void mark_structural_cut_nodes(const HardwareProfile &hw,
+void mark_structural_cut_nodes(const Target &target,
+                               const HardwareProfile &hw,
                                const PGASTuningConfig &tuning,
                                DAGInfo &dag) {
     const int num_nodes = static_cast<int>(dag.nodes.size());
-    const int64_t half_l2_bytes = static_cast<int64_t>(hw.cache_hierarchy.l2_bytes_per_core / 2);
+    const bool is_gpu = target.has_gpu_feature();
+    const uint64_t l2_bytes = hw.cache_hierarchy.l2_bytes_per_core > 0 ?
+                                  hw.cache_hierarchy.l2_bytes_per_core :
+                                  1048576ULL;
+    const int64_t large_dag_l2_cut_bytes = static_cast<int64_t>(
+        tuning.dag.large_dag_cut_l2_fraction * static_cast<double>(l2_bytes));
+    const int64_t multiscale_l2_fit_bytes = static_cast<int64_t>(
+        tuning.dag.multiscale_l2_fit_fraction * static_cast<double>(l2_bytes));
     const int64_t l3_cap_bytes = static_cast<int64_t>(
         hw.cache_hierarchy.slc_or_l3_bytes > 0 ? hw.cache_hierarchy.slc_or_l3_bytes : (32ULL << 20));
 
@@ -1110,10 +1298,14 @@ void mark_structural_cut_nodes(const HardwareProfile &hw,
 
         bool has_gather_consumer = false;
         bool has_downsample_octave_change = false;
+        bool has_clamped_octave_consumer = false;
         for (const std::string &cname : node.consumers) {
             const FuncNode *cnode = dag.find_node(cname);
             if (!cnode) {
                 continue;
+            }
+            if (cnode->has_boundary_clamp_select) {
+                has_clamped_octave_consumer = true;
             }
             for (const EdgeFootprint &ef : cnode->incoming_edges) {
                 if (ef.producer_name != node.name) {
@@ -1132,11 +1324,26 @@ void mark_structural_cut_nodes(const HardwareProfile &hw,
             mark_cut("data_dependent_gather");
         }
 
+        // Invariant 3 (Pure Byte-Capacity Multi-Scale Cuts): on CPU, only cut pyramid octaves whose
+        // full footprint exceeds `multiscale_l2_fit_bytes`, unless the octave applies symbolic
+        // boundary clamping (`has_boundary_clamp_select`, preventing $O(2^L)$ quasi-affine
+        // Presburger blowup in Halide's `TrimNoOps` across nested `/2^k` clamped octaves).
+        // On GPU, independent threadblocks lack inter-block shared-cache coherence, so multi-consumer
+        // downsampled pyramid octaves must materialize at `ComputeRoot` rather than recomputing per block.
+        const bool clamped_pyramid_octave =
+            (node.pyramid_octave >= 1 &&
+             (node.has_boundary_clamp_select || has_clamped_octave_consumer) &&
+             node.consumers.size() >= 2);
+        const bool fits_in_l2_octave =
+            (!is_gpu && node.estimated_root_bytes <= multiscale_l2_fit_bytes && !clamped_pyramid_octave);
+
         if (dag.max_pyramid_depth >= tuning.dag.multiscale_min_pyramid_depth &&
-            has_downsample_octave_change &&
-            node.consumers.size() >= 2 &&
-            node.estimated_root_bytes >= tuning.dag.multiscale_min_cut_bytes &&
-            node.estimated_root_bytes <= l3_cap_bytes) {
+            (clamped_pyramid_octave ||
+             (has_downsample_octave_change &&
+              !fits_in_l2_octave &&
+              node.consumers.size() >= 2 &&
+              node.estimated_root_bytes >= tuning.dag.multiscale_min_cut_bytes &&
+              node.estimated_root_bytes <= l3_cap_bytes))) {
             mark_cut("multiscale_boundary");
         }
 
@@ -1144,9 +1351,10 @@ void mark_structural_cut_nodes(const HardwareProfile &hw,
             node.estimated_root_points <= tuning.dag.tiny_invariant_table_max_points &&
             node.func.dimensions() <= 2 &&
             !node.stages.empty() && node.stages[0].ops.total_alu_ops() >= 3) {
+            const int64_t ratio_min = (std::max)(1, tuning.dag.tiny_table_consumer_ratio);
             for (const std::string &cname : node.consumers) {
                 if (const FuncNode *cnode = dag.find_node(cname)) {
-                    if (cnode->estimated_root_points >= 16 * std::max<int64_t>(1, node.estimated_root_points)) {
+                    if (cnode->estimated_root_points >= ratio_min * std::max<int64_t>(1, node.estimated_root_points)) {
                         mark_cut("tiny_invariant_table");
                         break;
                     }
@@ -1161,7 +1369,7 @@ void mark_structural_cut_nodes(const HardwareProfile &hw,
                     has_large_red = true;
                 }
             }
-            if (has_large_red || (node.consumers.size() >= 2 && node.estimated_root_bytes > half_l2_bytes)) {
+            if (has_large_red || (node.consumers.size() >= 2 && node.estimated_root_bytes > large_dag_l2_cut_bytes)) {
                 mark_cut("large_dag_partition");
             }
         }
@@ -1251,7 +1459,6 @@ DAGInfo analyze_dag(const Pipeline &pipeline,
                     const Target &target,
                     const HardwareProfile &hw,
                     const PGASTuningConfig &tuning) {
-    (void)target;
     user_assert(pipeline.defined()) << "analyze_dag: pipeline is undefined\n";
 
     DAGInfo dag;
@@ -1276,11 +1483,11 @@ DAGInfo analyze_dag(const Pipeline &pipeline,
     std::unordered_map<std::string, int> lookup_index;
     initialize_topological_nodes(order, env, output_names, dag, lookup_index);
 
-    const int64_t default_spatial_ext = std::max<int64_t>(1, tuning.dag.default_spatial_extent);
-    Scope<Interval> param_scope = build_parameter_scope(outputs, pipeline.requirements(), default_spatial_ext);
-    FuncValueBounds func_val_bounds = build_safe_func_value_bounds(order, env);
+    Scope<Interval> param_scope = build_parameter_scope(outputs, pipeline.requirements(), tuning.dag);
+    FuncValueBounds func_val_bounds =
+        build_safe_func_value_bounds(order, env, tuning.dag.value_bounds_max_dag_nodes);
 
-    propagate_root_bounds_backward(order, default_spatial_ext, param_scope, func_val_bounds, dag);
+    propagate_root_bounds_backward(order, tuning.dag, param_scope, func_val_bounds, dag);
 
     std::vector<std::pair<int, int>> node_octaves_xy(num_nodes, {0, 0});
     std::vector<std::vector<std::pair<bool, bool>>> edge_decimates_xy(num_nodes);
@@ -1399,15 +1606,16 @@ DAGInfo analyze_dag(const Pipeline &pipeline,
                 }
 
                 // Collect all Halide Func and Image calls in this stage.
+                const int max_let_nodes = (std::max)(1, tuning.dag.small_let_unfold_max_nodes);
                 std::vector<CollectedCallSite> call_sites;
                 for (const Expr &v : def.values()) {
-                    collect_stage_calls(v, call_sites);
+                    collect_stage_calls(v, call_sites, max_let_nodes);
                 }
                 for (const Expr &a : def.args()) {
-                    collect_stage_calls(a, call_sites);
+                    collect_stage_calls(a, call_sites, max_let_nodes);
                 }
                 if (def.predicate().defined()) {
-                    collect_stage_calls(def.predicate(), call_sites);
+                    collect_stage_calls(def.predicate(), call_sites, max_let_nodes);
                 }
 
                 // Compute pure spatial parallelism product P_pure = prod_{d not in RDom} Extent(d)
@@ -1563,6 +1771,7 @@ DAGInfo analyze_dag(const Pipeline &pipeline,
                     ef.producer_name = grp.name;
                     ef.consumer_name = node.name;
                     ef.consumer_stage = s;
+                    ef.call_site_count = (std::max)(1, static_cast<int>(grp.sites.size()));
                     ef.stencil_span_per_dim.assign(std::max(0, pdims), 1);
 
                     bool dec_x = false;
@@ -1573,6 +1782,14 @@ DAGInfo analyze_dag(const Pipeline &pipeline,
                     for (const CollectedCallSite *cs : grp.sites) {
                         if (cs->any_arg_has_load) {
                             ef.has_data_dependent_gather = true;
+                        }
+                        if (!rvar_set.empty()) {
+                            for (size_t pd_i = 0; pd_i < cs->unfolded_args.size(); ++pd_i) {
+                                LinearCoordPattern rpat = match_linear_coord(cs->unfolded_args[pd_i], rvar_set);
+                                if (rpat.matched && !expr_uses_any_var(cs->unfolded_args[pd_i], pure_var_set)) {
+                                    ef.binds_rvar_to_pure_dim = true;
+                                }
+                            }
                         }
                     }
 
@@ -1747,6 +1964,9 @@ DAGInfo analyze_dag(const Pipeline &pipeline,
                     }
 
                     if (grp.call_type == Call::Halide && grp.prod_idx >= 0) {
+                        if (ef.binds_rvar_to_pure_dim) {
+                            sa.has_rvar_bound_producer = true;
+                        }
                         FuncNode &prod_node = dag.nodes[grp.prod_idx];
                         if (std::find(node.producers.begin(), node.producers.end(), prod_node.name) ==
                             node.producers.end()) {
@@ -1771,6 +1991,18 @@ DAGInfo analyze_dag(const Pipeline &pipeline,
                     }
                 }
                 sa.preferred_stride1_dim = best_s1_dim;
+                if (!sa.is_pure && !sa.rvars.empty() && !sa.pure_dims.empty()) {
+                    const size_t s1_idx = (best_s1_dim >= 0 &&
+                                           static_cast<size_t>(best_s1_dim) < sa.pure_dims.size()) ?
+                                              static_cast<size_t>(best_s1_dim) :
+                                              size_t{0};
+                    sa.has_pure_invariant_rvar_control = detect_pure_invariant_rvar_control(
+                        def, rvar_set, sa.pure_dims[s1_idx].var, max_let_nodes);
+                }
+                if (s == 0 && num_stages == 1) {
+                    node.has_boundary_clamp_select =
+                        detect_boundary_clamp_select(def, pure_var_set, max_let_nodes);
+                }
 
                 // Classify StageMotif.
                 if (!sa.is_pure && sa.has_sequential_self_dep) {
@@ -1785,7 +2017,9 @@ DAGInfo analyze_dag(const Pipeline &pipeline,
                         for (const DimBound &rv : sa.rvars) {
                             rdom_total = saturating_mul_i64(rdom_total, std::max<int64_t>(1, rv.extent_est));
                         }
-                        sa.motif = (rdom_total > 32) ? StageMotif::LargeReduction : StageMotif::SmallReduction;
+                        sa.motif = (rdom_total > tuning.dag.large_reduction_min_rdom_extent) ?
+                                       StageMotif::LargeReduction :
+                                       StageMotif::SmallReduction;
                     }
                 } else if (stage_any_downsample && !stage_any_upsample) {
                     sa.motif = StageMotif::Downsample;
@@ -1852,7 +2086,7 @@ DAGInfo analyze_dag(const Pipeline &pipeline,
         dag.max_pyramid_depth = std::max(dag.max_pyramid_depth, node.pyramid_octave);
     }
 
-    mark_structural_cut_nodes(hw, tuning, dag);
+    mark_structural_cut_nodes(target, hw, tuning, dag);
     partition_dag_into_subgraphs(tuning, dag);
 
     aslog(1) << "ProfileGuided: DAG analyzed (" << dag.nodes.size() << " funcs, "

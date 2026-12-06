@@ -29,6 +29,7 @@ struct SubgraphCharacteristics {
     bool has_stencil_edges = false;
     bool has_reductions = false;
     bool has_associative_rdom = false;
+    bool has_rvar_bound_producer = false;
     bool has_scatter = false;
     bool has_multi_pure_dims = false;
     bool has_transposed_access = false;
@@ -83,6 +84,9 @@ SubgraphCharacteristics inspect_subgraph(const DAGInfo &dag, const Subgraph &sg)
         for (const StageAnalysis &sa : node.stages) {
             if (sa.has_transposed_access) {
                 ch.has_transposed_access = true;
+            }
+            if (sa.has_rvar_bound_producer) {
+                ch.has_rvar_bound_producer = true;
             }
             if (sa.rvars.empty()) {
                 continue;
@@ -237,7 +241,9 @@ void enumerate_gpu_subgraph_candidates(const DAGInfo &dag,
                                         hw.gpu.warp_or_simdgroup_width :
                                         32);
     const std::vector<BlockTile> block_tiles = synthesize_gpu_block_tiles(hw, gtune);
-    const int gpu_reg_cap = max_live_ssa_unroll(dag.nodes[ch.rep_func_idx], 0, hw, /*is_gpu=*/true);
+    const int gpu_reg_cap = max_live_ssa_unroll(
+        dag.nodes[ch.rep_func_idx], 0, hw, /*is_gpu=*/true, gtune.register_accum_utilization_cap);
+    const int max_rdim = (std::max)(1, gtune.max_register_tile_dim);
 
     constexpr std::array<DominanceLatticeLevel, 3> kGpuLevels = {{
         DominanceLatticeLevel::OuterTileComputeAt,
@@ -252,39 +258,124 @@ void enumerate_gpu_subgraph_candidates(const DAGInfo &dag,
         emit_unique_candidate(cand, priority, dag, trace_ptr, target, hw, gtune, buckets);
     };
 
+    const int coarsen_cap = (ch.has_associative_rdom && !ch.has_scatter) ?
+                                max_rdim :
+                                (std::min)(max_rdim, gpu_reg_cap);
+
+    // 1. High-arithmetic-intensity coarsened `(cx, cy)` register-tiled + `GPUShared` panel candidates
+    //    first for contractions / stencils so `max_candidates` never truncates register-tiled GEMM/Conv.
+    if ((ch.has_associative_rdom || ch.has_rvar_bound_producer) && !ch.has_scatter && coarsen_cap >= 2) {
+        std::vector<BlockTile> prio_tiles;
+        for (const BlockTile &bt : block_tiles) {
+            const int prod = bt.bx * bt.by;
+            if (bt.bx <= warp && (prod == 64 || prod == 128 || prod == 256)) {
+                bool dup_prod = false;
+                for (const BlockTile &ebt : prio_tiles) {
+                    if (ebt.bx * ebt.by == prod) {
+                        dup_prod = true;
+                        break;
+                    }
+                }
+                if (!dup_prod) {
+                    prio_tiles.push_back(bt);
+                }
+            }
+        }
+        if (prio_tiles.empty() && !block_tiles.empty()) {
+            prio_tiles.push_back(block_tiles[0]);
+        }
+        for (int cx : {2, 4}) {
+            if (cx > coarsen_cap) {
+                continue;
+            }
+            for (int cy : {2, 4}) {
+                if (cy > coarsen_cap || (!ch.has_associative_rdom && cx * cy > gpu_reg_cap)) {
+                    continue;
+                }
+                for (const BlockTile &bt : prio_tiles) {
+                    GPUCandidateConfig gcfg;
+                    gcfg.bx = bt.bx;
+                    gcfg.by = bt.by;
+                    gcfg.coarsen_x = cx;
+                    gcfg.coarsen_y = cy;
+                    gcfg.lattice_level = DominanceLatticeLevel::OuterTileComputeAt;
+                    gcfg.stage_rvar_in_shared = true;
+                    gcfg.rvar_chunk = gtune.rvar_stage_chunk_size;
+                    run_gpu_cfg(gcfg, /*priority=*/true);
+
+                    if (target_supports_gpu_lanes(target, hw) && gcfg.bx == warp) {
+                        GPUCandidateConfig lane_cfg = gcfg;
+                        lane_cfg.use_gpu_lanes = true;
+                        run_gpu_cfg(lane_cfg, /*priority=*/true);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Uncoarsened lattice x threadblock sweep.
     for (DominanceLatticeLevel lvl : kGpuLevels) {
         for (size_t t = 0; t < block_tiles.size(); ++t) {
             GPUCandidateConfig gcfg;
             gcfg.bx = block_tiles[t].bx;
             gcfg.by = block_tiles[t].by;
             gcfg.lattice_level = lvl;
-            run_gpu_cfg(gcfg, t < 3);
+            const bool base_prio =
+                (lvl == DominanceLatticeLevel::OuterTileComputeAt && t < 2) ||
+                (lvl != DominanceLatticeLevel::OuterTileComputeAt && t == 0);
+            run_gpu_cfg(gcfg, base_prio);
+
+            if ((ch.has_stencil_edges || ch.has_associative_rdom || ch.has_rvar_bound_producer) &&
+                t < 2 && lvl != DominanceLatticeLevel::InnerSubtileComputeAt) {
+                GPUCandidateConfig sh_cfg = gcfg;
+                sh_cfg.stage_rvar_in_shared = true;
+                sh_cfg.rvar_chunk = gtune.rvar_stage_chunk_size;
+                run_gpu_cfg(sh_cfg, lvl == DominanceLatticeLevel::OuterTileComputeAt);
+            }
+
+            if (target_supports_gpu_lanes(target, hw) && gcfg.bx == warp && t < 2) {
+                GPUCandidateConfig lane_cfg = gcfg;
+                lane_cfg.use_gpu_lanes = true;
+                run_gpu_cfg(lane_cfg, lvl == DominanceLatticeLevel::OuterTileComputeAt && t == 0);
+            }
         }
     }
 
+    // 3. Associative / atomic reduction decomposition splits.
     if (ch.has_reductions) {
         const int64_t gpu_par_target = static_cast<int64_t>((std::max)(1, hw.gpu.compute_units)) * warp;
         const std::vector<int> rf_splits = synthesize_rfactor_splits(
             ch.max_assoc_rvar_ext, ch.min_assoc_pure_par, gpu_par_target, warp);
-        for (int rf : rf_splits) {
+        for (size_t ri = 0; ri < rf_splits.size(); ++ri) {
+            const int rf = rf_splits[ri];
             GPUCandidateConfig gcfg;
             gcfg.bx = warp;
             gcfg.by = 4;
             gcfg.lattice_level = DominanceLatticeLevel::OuterTileComputeAt;
             gcfg.rdom_strategy = RDomStrategy::AtomicParallel;
             gcfg.rfactor_split = rf;
-            run_gpu_cfg(gcfg, true);
+            run_gpu_cfg(gcfg, ri == 0);
+
+            if (target_supports_gpu_lanes(target, hw)) {
+                GPUCandidateConfig lane_rf = gcfg;
+                lane_rf.use_gpu_lanes = true;
+                run_gpu_cfg(lane_rf, ri == 0);
+            }
 
             if (ch.has_associative_rdom) {
                 gcfg.rdom_strategy = RDomStrategy::RFactorParallel;
-                run_gpu_cfg(gcfg, true);
+                run_gpu_cfg(gcfg, ri < 2);
             }
         }
     }
 
-    for (int cx = 1; cx <= (std::min)(4, gpu_reg_cap); cx *= 2) {
-        for (int cy = 1; cy <= (std::max)(1, gpu_reg_cap / cx); cy *= 2) {
+    // 4. Remaining coarsened `(cx, cy)` thread-subtile sweep across all lattice levels.
+    for (int cx = 1; cx <= coarsen_cap; cx *= 2) {
+        for (int cy = 1; cy <= coarsen_cap; cy *= 2) {
             if (cx == 1 && cy == 1) {
+                continue;
+            }
+            if (!ch.has_associative_rdom && cx * cy > gpu_reg_cap) {
                 continue;
             }
             for (DominanceLatticeLevel lvl : kGpuLevels) {
@@ -295,7 +386,19 @@ void enumerate_gpu_subgraph_candidates(const DAGInfo &dag,
                     gcfg.coarsen_x = cx;
                     gcfg.coarsen_y = cy;
                     gcfg.lattice_level = lvl;
-                    run_gpu_cfg(gcfg, cx * cy <= 2 && lvl != DominanceLatticeLevel::AllRoot);
+                    run_gpu_cfg(gcfg, cx * cy <= 4 && lvl == DominanceLatticeLevel::OuterTileComputeAt && t == 0);
+
+                    if ((ch.has_associative_rdom || ch.has_rvar_bound_producer) &&
+                        !ch.has_scatter && t < 2 && lvl != DominanceLatticeLevel::AllRoot) {
+                        gcfg.stage_rvar_in_shared = true;
+                        gcfg.rvar_chunk = gtune.rvar_stage_chunk_size;
+                        run_gpu_cfg(gcfg, false);
+
+                        if (target_supports_gpu_lanes(target, hw) && gcfg.bx == warp) {
+                            gcfg.use_gpu_lanes = true;
+                            run_gpu_cfg(gcfg, false);
+                        }
+                    }
                 }
             }
         }
@@ -409,6 +512,13 @@ void enumerate_cpu_subgraph_candidates(const DAGInfo &dag,
                 ccfg.inner_permute_non_stride1 = ch.has_multi_pure_dims;
                 ccfg.fuse_outer_parallel = true;
                 run_cpu_cfg(ccfg, true);
+
+                if (lvl == DominanceLatticeLevel::SlidingRing && ch.has_stencil_edges) {
+                    CPUCandidateConfig fold_2d_cfg = ccfg;
+                    fold_2d_cfg.allow_inline = false;
+                    fold_2d_cfg.enable_explicit_fold = true;
+                    run_cpu_cfg(fold_2d_cfg, true);
+                }
             }
         }
     }
@@ -446,18 +556,54 @@ void enumerate_cpu_subgraph_candidates(const DAGInfo &dag,
         }
     }
 
-    // 5. Inner-subtile & live-SSA register-blocked micro-tiles.
-    for (int ux = 1; ux <= (std::min)(4, reg_unroll_cap); ux *= 2) {
-        const int max_uy = (std::min)(4, (std::max)(1, reg_unroll_cap / ux));
-        for (int uy : {1, max_uy}) {
-            for (int ty : ty_factors) {
-                CPUCandidateConfig ccfg;
-                ccfg.lattice_level = DominanceLatticeLevel::InnerSubtileComputeAt;
-                ccfg.unroll_x = ux;
-                ccfg.unroll_y = uy;
-                ccfg.tile_y = (uy > 1) ? uy : ty;
-                ccfg.fuse_outer_parallel = true;
-                run_cpu_cfg(ccfg, ux >= 2 && uy >= 2);
+    // 5. Inner-subtile & 2D/3D register-blocked micro-tiles (`ux * uy * uc <= acc_reg_cap`).
+    const int acc_reg_cap = clamp_int(
+        static_cast<int>(std::floor(gtune.register_accum_utilization_cap *
+                                    (std::max)(8, hw.simd.num_vector_registers))),
+        2, 24);
+    const int max_rdim = (std::max)(1, gtune.max_register_tile_dim);
+    const bool is_contraction_sg = ch.has_associative_rdom && !ch.has_scatter;
+    const int ux_cap = is_contraction_sg ? max_rdim : (std::min)(max_rdim, reg_unroll_cap);
+
+    std::vector<int> ux_cands;
+    for (int ux = 1; ux <= ux_cap; ++ux) {
+        if (ux <= 2 || ux == 3 || (ux & (ux - 1)) == 0) {
+            ux_cands.push_back(ux);
+        }
+    }
+    for (int ux : ux_cands) {
+        const int eff_cap = is_contraction_sg ? acc_reg_cap : reg_unroll_cap;
+        const int max_uy = (std::min)(max_rdim, (std::max)(1, eff_cap / ux));
+        std::vector<int> uy_cands = {1};
+        if (max_uy >= 2) {
+            uy_cands.push_back(2);
+        }
+        if (max_uy >= 3 && max_uy != 2) {
+            uy_cands.push_back(max_uy);
+        }
+        for (int uy : uy_cands) {
+            const int max_uc = (is_contraction_sg && ch.has_multi_pure_dims) ?
+                                   (std::min)(2, (std::max)(1, eff_cap / (ux * uy))) :
+                                   1;
+            for (int uc = 1; uc <= max_uc; ++uc) {
+                for (int ty : ty_factors) {
+                    if (uy > 1 && ty != ty_factors.front()) {
+                        continue;
+                    }
+                    CPUCandidateConfig ccfg;
+                    ccfg.lattice_level = DominanceLatticeLevel::InnerSubtileComputeAt;
+                    ccfg.unroll_x = ux;
+                    ccfg.unroll_y = uy;
+                    ccfg.unroll_c = uc;
+                    ccfg.tile_y = (uy > 1) ? uy : ty;
+                    ccfg.fuse_outer_parallel = true;
+                    run_cpu_cfg(ccfg, ux >= 2 && uy >= 2);
+
+                    if (is_contraction_sg && ux >= 2 && uy >= 2) {
+                        ccfg.rvar_chunk = (std::max)(natural_v * ux, gtune.rvar_stage_chunk_size);
+                        run_cpu_cfg(ccfg, true);
+                    }
+                }
             }
         }
     }
@@ -667,7 +813,7 @@ ScheduleTree generate_baseline_schedule(const DAGInfo &dag,
                 gpu_base.lattice_level = DominanceLatticeLevel::AllRoot;
                 gpu_base.allow_inline = false;
                 apply_rule2_canonical_tiling(spec, node, nullptr, target, hw, cpu_base, gpu_base, tuning.grammar);
-                apply_rule3_rdom_decomposition(spec, node, nullptr, target, hw, cpu_base, gpu_base);
+                apply_rule3_rdom_decomposition(spec, node, nullptr, target, hw, cpu_base, gpu_base, tuning.grammar);
             }
             continue;
         }
@@ -795,6 +941,15 @@ ScheduleTree graft_subgraph_schedules(const DAGInfo &dag,
         FuncScheduleSpec &spec = grafted.funcs[i];
         spec.func_index = i;
         spec.func_name = dag.nodes[i].name;
+        if (spec.shared_stage_in.enabled) {
+            FuncScheduleSpec probe = spec;
+            probe.placement = PlacementKind::ComputeAt;
+            probe.compute_at_func = spec.shared_stage_in.consumer_func;
+            probe.compute_at_var = spec.shared_stage_in.compute_at_var;
+            if (!has_valid_grafted_compute_at_target(dag, grafted, probe)) {
+                spec.shared_stage_in = SharedStageInSpec{};
+            }
+        }
         if (spec.placement != PlacementKind::ComputeAt &&
             spec.placement != PlacementKind::StoreAtComputeAt) {
             continue;

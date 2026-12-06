@@ -9,14 +9,17 @@ namespace Autoscheduler {
 namespace PGAS {
 
 // Rule 3: Reduction (RDom) & Update Stage Decomposition (pure updates, sequential
-// recurrences, histogram/scatter rfactor & atomic schedules, and SIMD accumulators).
+// recurrences, histogram/scatter rfactor & atomic schedules, 2D/3D register-blocked
+// accumulators, and RVar outer staging scopes).
 void apply_rule3_rdom_decomposition(FuncScheduleSpec &spec,
                                     const FuncNode &node,
                                     const TraceReport *trace,
                                     const Target &target,
                                     const HardwareProfile &hw,
                                     const CPUCandidateConfig &cpu_cfg,
-                                    const GPUCandidateConfig &gpu_cfg);
+                                    const GPUCandidateConfig &gpu_cfg,
+                                    const GrammarTuningConfig &gtune = GrammarTuningConfig{},
+                                    const std::vector<int64_t> *compute_box_extents = nullptr);
 
 }  // namespace PGAS
 }  // namespace Autoscheduler

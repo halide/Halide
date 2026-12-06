@@ -63,6 +63,8 @@ add_halide_library(
 | `mode`               | `auto`                                       | `auto`, `full` (from scratch), `partial` (lock user-scheduled anchors), `refine` (recursive monotonic tuning), `retarget`.  |
 | `hw_profile`         | Auto-probed                                  | Path to explicit `HardwareProfile` JSON file.                                                                               |
 | `config`             | [`default_config.json`](default_config.json) | Optional `PGASTuningConfig` JSON file overriding DAG, grammar, pruner, and search thresholds (partial overrides supported). |
+| `schedule_in`        | *(empty)*                                    | Optional canonical `ScheduleTree` JSON file to replay directly (`<1 ms`) or seed `partial`/`refine`/`retarget` modes.       |
+| `schedule_out`       | *(empty)*                                    | Optional output path to save the winning canonical `ScheduleTree` JSON alongside `.schedule.h`.                             |
 | `budget_sec`         | `60`                                         | Wall-clock time budget in seconds.                                                                                          |
 | `profile_runs`       | `5`                                          | Timed repetitions per candidate in tournament rounds.                                                                       |
 | `warmup_runs`        | `2`                                          | Unmeasured warmup runs before timing/profiling.                                                                             |

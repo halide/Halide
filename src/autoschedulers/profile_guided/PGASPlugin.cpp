@@ -55,12 +55,55 @@ bool try_apply_cached_schedule(const Pipeline &pipeline,
     Pipeline mutable_pipe = pipeline;
     reset_pipeline_schedules_in_place(mutable_pipe);
     cached_tree.apply_to_pipeline(mutable_pipe, target);
+    if (!options.schedule_out_path.empty()) {
+        cached_tree.save_to_json_file(options.schedule_out_path);
+    }
     if (results) {
         results->target = target;
         results->autoscheduler_params = params_in;
         results->schedule_source = std::move(cached_source);
     }
     return true;
+}
+
+// Loads `options.schedule_in_path` into `*out_tree` (aligning `func_index` against `dag`
+// and marking `ScheduleLock` bits for `Partial`/`Refine`/`Retarget` modes).
+// Inputs: `path`, `dag`. Side effects: populates `*out_tree` and `*touched_out`.
+void load_and_bind_input_schedule_json(const std::string &path,
+                                       const DAGInfo &dag,
+                                       ScheduleTree *out_tree,
+                                       int *touched_out) {
+    ScheduleTree loaded = ScheduleTree::load_from_json_file(path);
+    ScheduleTree bound;
+    bound.funcs.resize(dag.nodes.size());
+    int touched = 0;
+
+    for (size_t i = 0; i < dag.nodes.size(); ++i) {
+        const FuncNode &node = dag.nodes[i];
+        FuncScheduleSpec &dst = bound.funcs[i];
+        dst.func_index = static_cast<int>(i);
+        dst.func_name = node.name;
+        if (const FuncScheduleSpec *src = loaded.find_func(node.name)) {
+            dst = *src;
+            dst.func_index = static_cast<int>(i);
+            dst.func_name = node.name;
+            dst.lock_mask = ScheduleLock::All;
+            if (!(node.is_wrapper && node.producers.empty()) && !node.is_extern) {
+                ++touched;
+            }
+        } else if (i < loaded.funcs.size() && loaded.funcs[i].func_name.empty()) {
+            dst = loaded.funcs[i];
+            dst.func_index = static_cast<int>(i);
+            dst.func_name = node.name;
+            dst.lock_mask = ScheduleLock::All;
+            ++touched;
+        }
+    }
+
+    *out_tree = std::move(bound);
+    if (touched_out != nullptr) {
+        *touched_out = touched;
+    }
 }
 
 // Returns true when `dag` contains a `histogram_scatter` stage without explicit bounds/estimates whose root extent fell back to `default_spatial_extent`.
@@ -95,7 +138,8 @@ struct ProfileGuided {
         const HardwareProfile hw = resolve_hardware_profile(target, options);
 
         std::string cache_key;
-        if (try_apply_cached_schedule(pipeline, target, params_in, hw, options, &cache_key, results)) {
+        if (options.schedule_in_path.empty() &&
+            try_apply_cached_schedule(pipeline, target, params_in, hw, options, &cache_key, results)) {
             return;
         }
 
@@ -105,6 +149,28 @@ struct ProfileGuided {
         int num_nontrivial_funcs = 0;
         ScheduleTree lifted_schedule = ScheduleTree::lift_from_pipeline(
             pipeline, dag, &num_lifted_touched, &num_nontrivial_funcs);
+
+        if (!options.schedule_in_path.empty()) {
+            load_and_bind_input_schedule_json(
+                options.schedule_in_path, dag, &lifted_schedule, &num_lifted_touched);
+            if (options.schedule_mode == ScheduleMode::Auto ||
+                options.schedule_mode == ScheduleMode::Full) {
+                Pipeline mutable_pipe = pipeline;
+                reset_pipeline_schedules_in_place(mutable_pipe);
+                lifted_schedule.apply_to_pipeline(mutable_pipe, target);
+                if (!options.schedule_out_path.empty()) {
+                    lifted_schedule.save_to_json_file(options.schedule_out_path);
+                }
+                std::string replay_src = emit_schedule_source(
+                    lifted_schedule, dag, target, "// PGAS Summary: mode=schedule_in_json_replay");
+                if (results) {
+                    results->target = target;
+                    results->autoscheduler_params = params_in;
+                    results->schedule_source = std::move(replay_src);
+                }
+                return;
+            }
+        }
         const double t_dag_done = timer.elapsed_sec();
         aslog(1) << "ProfileGuided [Timing]: analyze_dag=" << (t_dag_done - t_dag_start)
                  << "s, lifted_touched=" << num_lifted_touched << "/" << num_nontrivial_funcs
@@ -132,6 +198,9 @@ struct ProfileGuided {
         winner.apply_to_pipeline(mutable_pipe, target);
 
         std::string schedule_source = emit_schedule_source(winner, dag, target, summary_comment);
+        if (!options.schedule_out_path.empty()) {
+            winner.save_to_json_file(options.schedule_out_path);
+        }
         if (!options.cache_dir.empty() && !cache_key.empty()) {
             store_cached_schedule(options.cache_dir, cache_key, winner, schedule_source);
         }

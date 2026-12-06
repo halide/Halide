@@ -35,8 +35,8 @@ namespace {
 
 namespace fs = std::filesystem;
 
-constexpr const char *kCacheKeyFormatTag = "PGAS_CACHE_V1";
-constexpr const char *kCacheEntryMagic = "PGAS_CACHE_ENTRY_V1";
+constexpr const char *kCacheKeyFormatTag = "PGAS_CACHE_V2";
+constexpr const char *kCacheEntryMagic = "PGAS_CACHE_ENTRY_V2";
 constexpr size_t kMaxCacheEntryBytes = 64u * 1024u * 1024u;
 constexpr size_t kMaxHashedInputBytes = 1024u * 1024u;
 constexpr size_t kMaxHashedEmbeddedBufferBytes = 64u * 1024u;

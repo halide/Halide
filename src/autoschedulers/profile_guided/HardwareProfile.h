@@ -15,6 +15,7 @@ struct CoreTopology {
     int performance_cores = 4;
     int efficiency_cores = 0;
     int smt_threads_per_core = 1;
+    uint64_t thread_stack_bytes = 1048576;
     std::string scheduler_policy = "p_cores_only";
 
     int effective_threads() const {
@@ -45,6 +46,7 @@ struct SimdInfo {
 
 struct CacheHierarchy {
     uint64_t l1d_bytes_per_core = 32768;
+    uint64_t l1d_set_stride_bytes = 4096;
     uint64_t l2_bytes_per_core = 1048576;
     bool l2_shared_across_cluster = false;
     int cores_per_l2_cluster = 1;
@@ -67,6 +69,9 @@ struct GPUInfo {
     int max_threads_per_threadgroup = 1024;
     uint64_t threadgroup_memory_bytes = 49152;
     int max_registers_per_thread = 255;
+    int max_vector_load_bytes = 16;
+    int shared_memory_banks = 32;
+    int shared_bank_width_bytes = 4;
 };
 
 struct HardwareProfile {

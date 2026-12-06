@@ -1,6 +1,7 @@
 #include "RuleTiling.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <numeric>
 #include <set>
@@ -25,25 +26,29 @@ struct CPUVectorDims {
     int64_t comp_vec_ext = 0;
 };
 
-// Tiles a `ComputeRoot` GPU pure stage into `GPUBlock` and `GPUThread` loops with
-// register-bounded thread coarsening (`coarsen_x`/`coarsen_y`) and optional tiny-channel unrolling.
+// Tiles a `ComputeRoot` GPU pure stage into `GPUBlock`, `GPUThread`, and optional `GPULane` loops
+// with register-bounded contiguous thread coarsening (`coarsen_x`/`coarsen_y`) and tiny-channel unrolling.
 // Mutates `spec` (`never_partition_all`, `tile_x`, `tile_y`, `unroll_factor`), `st`, and `used_vars`.
 void apply_gpu_root_tiling(FuncScheduleSpec &spec,
                            StageScheduleSpec &st,
                            const FuncNode &node,
+                           const Target &target,
                            const StageDimsInfo &dims,
                            const HardwareProfile &hw,
                            const GPUCandidateConfig &gpu_cfg,
+                           const GrammarTuningConfig &gtune,
                            int max_threads,
                            int warp,
                            std::set<std::string> &used_vars) {
     // Prevent PartitionLoops from splitting clamped stencil GPU kernels into multiple launches.
     spec.never_partition_all = true;
 
-    const int reg_unroll_cap = max_live_ssa_unroll(node, 0, hw, /*is_gpu=*/true);
+    const int reg_unroll_cap = max_live_ssa_unroll(
+        node, 0, hw, /*is_gpu=*/true, gtune.register_accum_utilization_cap);
 
     int spatial0 = 0;
     int inner_unroll_idx = -1;
+    int inner_serial_idx = -1;
     std::string unrolled_tiny_inner;
     std::string unrolled_tiny_outer;
 
@@ -59,6 +64,13 @@ void apply_gpu_root_tiling(FuncScheduleSpec &spec,
                    (node.has_interleaved_output_stride || gpu_cfg.coarsen_x > 1)) {
             inner_unroll_idx = static_cast<int>(dims.pure_dims.size()) - 1;
             spatial0 = 0;
+        } else if (dims.pure_dims.size() >= 4 &&
+                   !node.producers.empty() &&
+                   dims.pure_dims.back().extent_est >= 2 &&
+                   dims.pure_dims.back().extent_est <= gtune.small_rvar_unroll_product_cap) {
+            // Keep bounded trailing channel axis inside GPUThread whenever the leading 3D spatial
+            // volume exists so per-cell 3D producers evaluate once per thread rather than per channel block.
+            inner_serial_idx = static_cast<int>(dims.pure_dims.size()) - 1;
         }
     }
 
@@ -71,10 +83,11 @@ void apply_gpu_root_tiling(FuncScheduleSpec &spec,
         st.bindings.push_back({unrolled_tiny_inner, LoopAnnotation::Unroll, false});
     }
 
-    const int remaining_pure = static_cast<int>(dims.pure_dims.size()) - (inner_unroll_idx >= 0 ? 1 : 0);
+    const int excluded_dims = (inner_unroll_idx >= 0 ? 1 : 0) + (inner_serial_idx >= 0 ? 1 : 0);
+    const int remaining_pure = static_cast<int>(dims.pure_dims.size()) - excluded_dims;
     if (remaining_pure == 1) {
         const DimBound &dx = dims.pure_dims[spatial0];
-        int threads_1d = clamp_int(gpu_cfg.bx * gpu_cfg.by, warp, (std::min)(max_threads, 256));
+        int threads_1d = clamp_int(gpu_cfg.bx * gpu_cfg.by, warp, (std::min)(max_threads, gtune.portable_gpu_max_workgroup));
         if (dx.extent_est > 0 && dx.extent_est < threads_1d) {
             threads_1d = (std::max)(1, next_power_of_two_int(dx.extent_est));
             threads_1d = (std::min)(threads_1d, max_threads);
@@ -143,6 +156,31 @@ void apply_gpu_root_tiling(FuncScheduleSpec &spec,
                        (std::min)(gpu_cfg.coarsen_y, (std::max)(1, reg_unroll_cap / cx)) :
                        1;
 
+    int64_t extra_block_est = 1;
+    for (size_t i = static_cast<size_t>(spatial0 + 2); i < dims.pure_dims.size(); ++i) {
+        if (static_cast<int>(i) == inner_unroll_idx || static_cast<int>(i) == inner_serial_idx) {
+            continue;
+        }
+        extra_block_est = (std::min)(int64_t{1} << 24,
+                                     extra_block_est * (std::max)(int64_t{1}, dims.pure_dims[i].extent_est));
+    }
+    const int64_t min_sm_blocks = static_cast<int64_t>(
+        std::ceil(gtune.gpu_min_blocks_per_sm * (std::max)(1, hw.gpu.compute_units)));
+    auto est_total_blocks = [&]() -> int64_t {
+        const int64_t bkx = (dx.extent_est + bx * cx - 1) / (std::max)(1, bx * cx);
+        const int64_t bky = (dy.extent_est + by * cy - 1) / (std::max)(1, by * cy);
+        return bkx * bky * extra_block_est;
+    };
+    while (est_total_blocks() < min_sm_blocks && bx * by > warp) {
+        if (by >= 4 && bx * (by / 2) >= warp) {
+            by /= 2;
+        } else if (bx >= 4 && (bx / 2) * by >= warp) {
+            bx /= 2;
+        } else {
+            break;
+        }
+    }
+
     std::string bx_var = make_unique_var("pg_bx", used_vars);
     std::string tx_var = make_unique_var("pg_tx", used_vars);
     std::string by_var = make_unique_var("pg_by", used_vars);
@@ -154,7 +192,7 @@ void apply_gpu_root_tiling(FuncScheduleSpec &spec,
         std::string tx_full = make_unique_var("pg_txf", used_vars);
         txi_var = make_unique_var("pg_txi", used_vars);
         st.splits.push_back({dx.var, bx_var, tx_full, bx * cx, TailStrategy::GuardWithIf, false});
-        st.splits.push_back({tx_full, txi_var, tx_var, bx, TailStrategy::GuardWithIf, false});
+        st.splits.push_back({tx_full, tx_var, txi_var, cx, TailStrategy::GuardWithIf, false});
         st.bindings.push_back({txi_var, LoopAnnotation::Unroll, false});
     } else {
         st.splits.push_back({dx.var, bx_var, tx_var, bx, TailStrategy::GuardWithIf, false});
@@ -164,7 +202,7 @@ void apply_gpu_root_tiling(FuncScheduleSpec &spec,
         std::string ty_full = make_unique_var("pg_tyf", used_vars);
         tyi_var = make_unique_var("pg_tyi", used_vars);
         st.splits.push_back({dy.var, by_var, ty_full, by * cy, TailStrategy::GuardWithIf, false});
-        st.splits.push_back({ty_full, tyi_var, ty_var, by, TailStrategy::GuardWithIf, false});
+        st.splits.push_back({ty_full, ty_var, tyi_var, cy, TailStrategy::GuardWithIf, false});
         st.bindings.push_back({tyi_var, LoopAnnotation::Unroll, false});
     } else {
         st.splits.push_back({dy.var, by_var, ty_var, by, TailStrategy::GuardWithIf, false});
@@ -172,6 +210,9 @@ void apply_gpu_root_tiling(FuncScheduleSpec &spec,
 
     if (!unrolled_tiny_inner.empty()) {
         st.reorder_vars.push_back(unrolled_tiny_inner);
+    }
+    if (inner_serial_idx >= 0) {
+        st.reorder_vars.push_back(dims.pure_dims[inner_serial_idx].var);
     }
     if (!txi_var.empty()) {
         st.reorder_vars.push_back(txi_var);
@@ -185,7 +226,7 @@ void apply_gpu_root_tiling(FuncScheduleSpec &spec,
         extra_outer.push_back(unrolled_tiny_outer);
     }
     for (size_t i = static_cast<size_t>(spatial0 + 2); i < dims.pure_dims.size(); ++i) {
-        if (static_cast<int>(i) == inner_unroll_idx) {
+        if (static_cast<int>(i) == inner_unroll_idx || static_cast<int>(i) == inner_serial_idx) {
             continue;
         }
         extra_outer.push_back(dims.pure_dims[i].var);
@@ -199,7 +240,11 @@ void apply_gpu_root_tiling(FuncScheduleSpec &spec,
         st.reorder_vars.push_back(ev);
     }
 
-    st.bindings.push_back({tx_var, LoopAnnotation::GPUThread, false});
+    const LoopAnnotation tx_ann =
+        (gpu_cfg.use_gpu_lanes && bx == warp && target_supports_gpu_lanes(target, hw)) ?
+            LoopAnnotation::GPULane :
+            LoopAnnotation::GPUThread;
+    st.bindings.push_back({tx_var, tx_ann, false});
     st.bindings.push_back({ty_var, LoopAnnotation::GPUThread, false});
     st.bindings.push_back({bx_var, LoopAnnotation::GPUBlock, false});
     st.bindings.push_back({by_var, LoopAnnotation::GPUBlock, false});
@@ -277,22 +322,152 @@ void apply_gpu_shared_tiling(FuncScheduleSpec &spec,
     spec.unroll_factor = 1;
 }
 
-// Schedules a thread-local (`GPUThread` `ComputeAt`) producer in registers/local memory,
-// unrolling small inner extents (`<= 4`). Mutates `spec`, `st`, and `used_vars`.
+// Invariant 2 (`MemoryType::Register` Block-Level Promotion) — Pure Stage 0 Subtile Mapper.
+// Approach: Schedules Stage 0 of a block-scoped (`GPUBlock` `ComputeAt`) `MemoryType::Register`
+//   producer so each thread `(px, py)` initializes its exact contiguous `(cx, cy)` register subtile
+//   `[__thread_id_x * cx .. __thread_id_x * cx + cx - 1]`.
+// Key Points:
+//   - Matches the consumer's `GPUThread` + `Unroll` coordinate intervals 1-to-1 so Halide's
+//     `CheckGPUCrossTalk` and `PromoteGPURegisters` prove thread-private ownership and rewrite
+//     the block-level allocation into per-thread hardware registers.
+//   - Inputs: `dims`, `compute_box_extents`, `gpu_cfg`, `target`, `hw`.
+//   - Side effects: mutates `spec`, `st`, and `used_vars`.
+void apply_gpu_block_register_tiling(FuncScheduleSpec &spec,
+                                     StageScheduleSpec &st,
+                                     const StageDimsInfo &dims,
+                                     const std::vector<int64_t> *compute_box_extents,
+                                     const GPUCandidateConfig &gpu_cfg,
+                                     const Target &target,
+                                     const HardwareProfile &hw,
+                                     int warp,
+                                     std::set<std::string> &used_vars) {
+    if (dims.pure_dims.size() < 2) {
+        return;
+    }
+    const int64_t box_x = (compute_box_extents && !compute_box_extents->empty()) ?
+                              (*compute_box_extents)[0] :
+                              (gpu_cfg.bx * (std::max)(1, gpu_cfg.coarsen_x));
+    const int64_t box_y = (compute_box_extents && compute_box_extents->size() >= 2) ?
+                              (*compute_box_extents)[1] :
+                              (gpu_cfg.by * (std::max)(1, gpu_cfg.coarsen_y));
+    const int bx = (std::max)(2, gpu_cfg.bx);
+    const int by = (std::max)(2, gpu_cfg.by);
+    const int cx = static_cast<int>((std::max)(int64_t{1}, box_x / bx));
+    const int cy = static_cast<int>((std::max)(int64_t{1}, box_y / by));
+
+    std::string px_var = dims.pure_dims[0].var;
+    std::string py_var = dims.pure_dims[1].var;
+    std::string pxi_var;
+    std::string pyi_var;
+    if (cx > 1) {
+        px_var = make_unique_var("pg_px", used_vars);
+        pxi_var = make_unique_var("pg_pxi", used_vars);
+        st.splits.push_back({dims.pure_dims[0].var, px_var, pxi_var, cx, TailStrategy::GuardWithIf, false});
+        st.bindings.push_back({pxi_var, LoopAnnotation::Unroll, false});
+    }
+    if (cy > 1) {
+        py_var = make_unique_var("pg_py", used_vars);
+        pyi_var = make_unique_var("pg_pyi", used_vars);
+        st.splits.push_back({dims.pure_dims[1].var, py_var, pyi_var, cy, TailStrategy::GuardWithIf, false});
+        st.bindings.push_back({pyi_var, LoopAnnotation::Unroll, false});
+    }
+
+    if (!pxi_var.empty()) {
+        st.reorder_vars.push_back(pxi_var);
+    }
+    if (!pyi_var.empty()) {
+        st.reorder_vars.push_back(pyi_var);
+    }
+    for (size_t d = 2; d < dims.pure_dims.size(); ++d) {
+        const int64_t d_ext = (compute_box_extents && d < compute_box_extents->size()) ?
+                                  (*compute_box_extents)[d] :
+                                  dims.pure_dims[d].extent_est;
+        if (d_ext >= 2 && d_ext <= 8) {
+            std::string uo = make_unique_var("pg_uo", used_vars);
+            std::string ui = make_unique_var("pg_ui", used_vars);
+            st.splits.push_back({dims.pure_dims[d].var, uo, ui, static_cast<int>(d_ext), TailStrategy::GuardWithIf, false});
+            st.bindings.push_back({ui, LoopAnnotation::Unroll, false});
+            st.reorder_vars.push_back(ui);
+            st.reorder_vars.push_back(uo);
+        } else {
+            st.reorder_vars.push_back(dims.pure_dims[d].var);
+        }
+    }
+    st.reorder_vars.push_back(px_var);
+    st.reorder_vars.push_back(py_var);
+
+    const LoopAnnotation px_ann =
+        (gpu_cfg.use_gpu_lanes && bx == warp && target_supports_gpu_lanes(target, hw)) ?
+            LoopAnnotation::GPULane :
+            LoopAnnotation::GPUThread;
+    st.bindings.push_back({px_var, px_ann, false});
+    st.bindings.push_back({py_var, LoopAnnotation::GPUThread, false});
+    spec.tile_x = static_cast<int>(box_x);
+    spec.tile_y = static_cast<int>(box_y);
+    spec.unroll_factor = cx * cy;
+}
+
+// Invariant 3 (Pure Byte-Capacity Register Residency) — Thread-Local Unroller.
+// Approach: Unrolls all bounded per-thread pure dimensions (`2 <= box_ext <= cap`) of a producer
+//   computed inside `GPUThread` so every coordinate offset is a compile-time constant, allowing
+//   `MemoryType::Register` promotion without off-chip local-memory spills.
+// Key Points:
+//   - Driven strictly by `compute_box_extents` and `gtune.small_rvar_unroll_product_cap` rather
+//     than restricting to dimension 0 or single-stage functions.
+//   - Mutates `spec`, `st`, and `used_vars`.
 void apply_gpu_thread_local_tiling(FuncScheduleSpec &spec,
                                    StageScheduleSpec &st,
                                    const StageDimsInfo &dims,
+                                   const std::vector<int64_t> *compute_box_extents,
+                                   const GrammarTuningConfig &gtune,
                                    std::set<std::string> &used_vars) {
     spec.tile_x = 1;
     spec.tile_y = 1;
-    spec.unroll_factor = 1;
-    if (!dims.pure_dims.empty() && dims.pure_dims[0].extent_est >= 2 && dims.pure_dims[0].extent_est <= 4) {
-        const int ext = static_cast<int>(dims.pure_dims[0].extent_est);
-        std::string uo = make_unique_var("pg_uo", used_vars);
-        std::string ui = make_unique_var("pg_ui", used_vars);
-        st.splits.push_back({dims.pure_dims[0].var, uo, ui, ext, TailStrategy::GuardWithIf, false});
-        st.bindings.push_back({ui, LoopAnnotation::Unroll, false});
-        spec.unroll_factor = ext;
+    int prod = 1;
+    const int cap = (std::max)(4, gtune.small_rvar_unroll_product_cap);
+    for (size_t d = 0; d < dims.pure_dims.size(); ++d) {
+        const int64_t ext = (compute_box_extents && d < compute_box_extents->size()) ?
+                                (*compute_box_extents)[d] :
+                                dims.pure_dims[d].extent_est;
+        if (ext >= 2 && ext <= cap && prod * ext <= cap) {
+            const int f = static_cast<int>(ext);
+            std::string uo = make_unique_var("pg_uo", used_vars);
+            std::string ui = make_unique_var("pg_ui", used_vars);
+            st.splits.push_back({dims.pure_dims[d].var, uo, ui, f, TailStrategy::GuardWithIf, false});
+            st.bindings.push_back({ui, LoopAnnotation::Unroll, false});
+            prod *= f;
+        }
+    }
+    spec.unroll_factor = prod;
+}
+
+// Invariant 5 (Semantics-Preserving `.specialize()` Fast Paths) — Symbolic Axis Specializer.
+// Approach: Inspects an output `Func`'s `root_bounds` for small runtime-symbolic dimensions
+//   (`!is_constant && extent_est <= specialize_max_const_extent`) observed in Phase 1 estimates/traces
+//   and records chained single-equality `.specialize(min == M).specialize(extent == E)` specs.
+// Key Points:
+//   - Triggers Halide's `SimplifySpecializations` exact constant substitution on the hot path
+//     (eliminating `GuardWithIf` scalar tail predicates and constant-folding channel `mux`es)
+//     while keeping the un-specialized `else` branch intact for arbitrary runtime inputs.
+//   - Skips functions using `compute_with` (which Halide forbids combining with `.specialize()`).
+void populate_output_specializations(FuncScheduleSpec &spec,
+                                     const FuncNode &node,
+                                     const GrammarTuningConfig &gtune) {
+    spec.specializations.clear();
+    if (!node.is_output || is_extern_func(node) || !spec.compute_with_func.empty() ||
+        gtune.specialize_max_const_extent <= 0) {
+        return;
+    }
+    for (size_t d = 0; d < node.root_bounds.size(); ++d) {
+        const DimBound &db = node.root_bounds[d];
+        if (!db.is_constant && db.extent_est >= 1 &&
+            db.extent_est <= gtune.specialize_max_const_extent) {
+            spec.specializations.push_back(DimSpecializationSpec{
+                static_cast<int>(d), db.min_est, db.extent_est});
+            if (spec.specializations.size() >= 2) {
+                break;
+            }
+        }
     }
 }
 
@@ -398,9 +573,17 @@ void apply_cpu_root_tiling(FuncScheduleSpec &spec,
     const DimBound &vec_dim = dims.pure_dims[sel.vec_idx];
     const bool want_transpose_l1 = (cpu_cfg.transpose_tile_l1 || (sa0 && sa0->has_transposed_access)) &&
                                    y_idx >= 0 && sel.v_lanes >= 2;
+    const int acc_reg_cap = clamp_int(
+        static_cast<int>(std::floor(gtune.register_accum_utilization_cap *
+                                    (std::max)(8, hw.simd.num_vector_registers))),
+        2, 24);
+    const int eff_unroll_cap = (cpu_cfg.lattice_level == DominanceLatticeLevel::InnerSubtileComputeAt &&
+                                !node.producers.empty()) ?
+                                   acc_reg_cap :
+                                   sel.reg_unroll_cap;
     const int ux = (!want_transpose_l1 && cpu_cfg.unroll_x > 1 && sel.v_lanes >= 2 &&
                     vec_dim.extent_est >= static_cast<int64_t>(sel.v_lanes) * cpu_cfg.unroll_x * 2) ?
-                       (std::min)(cpu_cfg.unroll_x, sel.reg_unroll_cap) :
+                       (std::min)(cpu_cfg.unroll_x, eff_unroll_cap) :
                        1;
 
     const int qx = (sel.vec_idx == 0) ? (std::max)(1, node.align_quantum_x) : 1;
@@ -501,7 +684,11 @@ void apply_cpu_root_tiling(FuncScheduleSpec &spec,
             ty_used = req_ty;
             yo_var = make_unique_var("pg_yo", used_vars);
             yi_var = make_unique_var("pg_yi", used_vars);
-            st.splits.push_back({dy.var, yo_var, yi_var, ty_used, TailStrategy::GuardWithIf, false});
+            const TailStrategy ty_tail =
+                (cpu_cfg.unroll_y > 1 && dy.extent_est >= static_cast<int64_t>(ty_used) * 2) ?
+                    select_tail_strategy(0, false, dy.extent_est, ty_used, target, false, !node.is_output) :
+                    TailStrategy::GuardWithIf;
+            st.splits.push_back({dy.var, yo_var, yi_var, ty_used, ty_tail, false});
 
             if (want_transpose_l1 && ty_used > sel.cache_line_elems) {
                 std::string yoi = make_unique_var("pg_yoi", used_vars);
@@ -509,7 +696,7 @@ void apply_cpu_root_tiling(FuncScheduleSpec &spec,
                 st.splits.push_back({yi_var, yoi, yii_var, sel.cache_line_elems, TailStrategy::GuardWithIf, false});
                 yi_var = yoi;
             } else if (!want_transpose_l1 && cpu_cfg.unroll_y > 1 &&
-                       ty_used <= (std::max)(1, sel.reg_unroll_cap / ux)) {
+                       ty_used <= (std::max)(1, eff_unroll_cap / ux)) {
                 st.bindings.push_back({yi_var, LoopAnnotation::Unroll, false});
                 yi_unrolled = true;
             }
@@ -518,8 +705,35 @@ void apply_cpu_root_tiling(FuncScheduleSpec &spec,
         }
     }
 
+    int z_unroll_idx = -1;
+    std::string zo_var;
+    std::string zi_var;
+    int uz_used = 1;
+    if (!want_transpose_l1 && cpu_cfg.unroll_c > 1 && dims.pure_dims.size() >= 3) {
+        const int rem_z = (std::max)(1, eff_unroll_cap / (ux * (yi_unrolled ? ty_used : 1)));
+        if (rem_z >= 2) {
+            for (int i = 0; i < static_cast<int>(dims.pure_dims.size()); ++i) {
+                if (i == sel.vec_idx || i == y_idx || (do_inner_sec && i == sel.sec_idx)) {
+                    continue;
+                }
+                if (dims.pure_dims[i].extent_est >= static_cast<int64_t>(cpu_cfg.unroll_c) * 2) {
+                    const int uz = (std::min)(cpu_cfg.unroll_c, rem_z);
+                    if (uz >= 2) {
+                        z_unroll_idx = i;
+                        uz_used = uz;
+                        zo_var = make_unique_var("pg_zo", used_vars);
+                        zi_var = make_unique_var("pg_zi", used_vars);
+                        st.splits.push_back({dims.pure_dims[i].var, zo_var, zi_var, uz, TailStrategy::GuardWithIf, false});
+                        st.bindings.push_back({zi_var, LoopAnnotation::Unroll, false});
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
     const bool fuse_xo_yo = (tx_outer_used > 0) && !xo_var.empty() && !yo_var.empty();
-    const bool micro_tiled = (want_transpose_l1 || ux > 1 || yi_unrolled) && (tx_outer_used == 0);
+    const bool micro_tiled = (want_transpose_l1 || ux > 1 || yi_unrolled || uz_used > 1) && (tx_outer_used == 0);
 
     if (!ci_var.empty() && (sel.sec_idx == 0 || node.has_interleaved_output_stride)) {
         st.reorder_vars.push_back(ci_var);
@@ -553,6 +767,9 @@ void apply_cpu_root_tiling(FuncScheduleSpec &spec,
     if (!yi_var.empty() && (!want_transpose_l1 || !yii_var.empty())) {
         st.reorder_vars.push_back(yi_var);
     }
+    if (!zi_var.empty()) {
+        st.reorder_vars.push_back(zi_var);
+    }
     if (micro_tiled && !xo_var.empty()) {
         st.reorder_vars.push_back(xo_var);
     }
@@ -569,8 +786,11 @@ void apply_cpu_root_tiling(FuncScheduleSpec &spec,
     } else if (!xo_var.empty() && y_idx < 0) {
         outer_dims.push_back(xo_var);
     }
+    if (!zo_var.empty()) {
+        outer_dims.push_back(zo_var);
+    }
     for (int i = 0; i < static_cast<int>(dims.pure_dims.size()); ++i) {
-        if (i == sel.vec_idx || i == y_idx || (do_inner_sec && i == sel.sec_idx)) {
+        if (i == sel.vec_idx || i == y_idx || i == z_unroll_idx || (do_inner_sec && i == sel.sec_idx)) {
             continue;
         }
         outer_dims.push_back(dims.pure_dims[i].var);
@@ -614,7 +834,7 @@ void apply_cpu_root_tiling(FuncScheduleSpec &spec,
 
     spec.tile_x = tx_outer_used > 0 ? tx_outer_used : (sel.v_lanes * ux);
     spec.tile_y = ty_used;
-    spec.unroll_factor = ux * (yi_unrolled ? ty_used : 1);
+    spec.unroll_factor = ux * (yi_unrolled ? ty_used : 1) * uz_used;
 }
 
 // Schedules a nested (`ComputeAt` / `StoreAtComputeAt`) CPU pure stage with SIMD vectorization
@@ -713,6 +933,13 @@ void apply_rule2_canonical_tiling(FuncScheduleSpec &spec,
         return;
     }
 
+    if (target.has_gpu_feature()) {
+        // Prevent PartitionLoops from splitting any GPU stage (ComputeRoot, GPUShared, or Register)
+        // around boundary-clamp conditions before FuseGPUThreadLoops injects `gpu_thread_barrier()`,
+        // which otherwise creates thread-divergent barriers and exponential NVPTX loop duplication.
+        spec.never_partition_all = true;
+    }
+
     const bool has_pure_def = !node.func.get_contents().defined() ?
                                   (!node.stages.empty() && node.stages[0].stage_index == 0) :
                                   node.func.has_pure_definition();
@@ -747,11 +974,16 @@ void apply_rule2_canonical_tiling(FuncScheduleSpec &spec,
                                             32);
 
         if (spec.placement == PlacementKind::ComputeRoot) {
-            apply_gpu_root_tiling(spec, st, node, dims, hw, gpu_cfg, max_threads, warp, used_vars);
+            apply_gpu_root_tiling(spec, st, node, target, dims, hw, gpu_cfg, gtune, max_threads, warp, used_vars);
         } else if (spec.memory_type == MemoryType::GPUShared) {
             apply_gpu_shared_tiling(spec, st, dims, gpu_cfg, max_threads, warp, used_vars);
+        } else if (spec.memory_type == MemoryType::Register &&
+                   compute_box_extents != nullptr && compute_box_extents->size() >= 2 &&
+                   ((*compute_box_extents)[0] >= gpu_cfg.bx || (*compute_box_extents)[1] >= gpu_cfg.by)) {
+            apply_gpu_block_register_tiling(
+                spec, st, dims, compute_box_extents, gpu_cfg, target, hw, warp, used_vars);
         } else {
-            apply_gpu_thread_local_tiling(spec, st, dims, used_vars);
+            apply_gpu_thread_local_tiling(spec, st, dims, compute_box_extents, gtune, used_vars);
         }
     } else {
         const CPUVectorDims sel = select_cpu_vector_and_secondary_dims(
@@ -765,6 +997,10 @@ void apply_rule2_canonical_tiling(FuncScheduleSpec &spec,
 
     if (!st.splits.empty() || !st.reorder_vars.empty() || !st.fuses.empty() || !st.bindings.empty()) {
         spec.stages.push_back(std::move(st));
+    }
+
+    if (spec.placement == PlacementKind::ComputeRoot && node.is_output) {
+        populate_output_specializations(spec, node, gtune);
     }
 }
 

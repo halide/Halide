@@ -197,6 +197,14 @@ std::map<std::string, uint64_t> compute_stage_var_extents(const FuncNode &node,
             extents[d.var] = static_cast<uint64_t>((std::max)(int64_t{1}, d.extent_est));
         }
     }
+    for (const BoundExtentSpec &be : spec.bound_extents) {
+        if (!be.dim_var.empty() && be.extent > 0) {
+            auto it = extents.find(be.dim_var);
+            if (it != extents.end()) {
+                it->second = static_cast<uint64_t>(be.extent);
+            }
+        }
+    }
     if (stage_idx >= spec.stages.size()) {
         return extents;
     }
@@ -395,24 +403,41 @@ EdgeSpanInfo summarize_edge(const FuncNode &producer, const FuncNode &consumer) 
     return info;
 }
 
-// Computes the required producer box `(nx, ny)` in `prod_node` to evaluate a `(cons_tx, cons_ty)`
-// consumer tile in `cons_node`, using exact `box_required` bounds when IR is available.
-std::pair<uint64_t, uint64_t> propagate_tile_across_edge(const DAGInfo &dag,
-                                                         uint64_t cons_tx,
-                                                         uint64_t cons_ty,
-                                                         const FuncNode &cons_node,
-                                                         const FuncNode &prod_node,
-                                                         const EdgeSpanInfo &edge) {
+struct PropagatedTileBox {
+    uint64_t nx = 1;
+    uint64_t ny = 1;
+    std::vector<int64_t> full_box;
+};
+
+// Computes the required producer box `(nx, ny, full_box)` in `prod_node` to evaluate `cons_box`
+// in `cons_node` (with optional `fixed_rvar_extents` when attached inside a consumer `RVar` loop).
+PropagatedTileBox propagate_tile_across_edge(const DAGInfo &dag,
+                                             uint64_t cons_tx,
+                                             uint64_t cons_ty,
+                                             const std::vector<int64_t> *cons_full_box,
+                                             const std::map<std::string, int64_t> *fixed_rvar_extents,
+                                             const FuncNode &cons_node,
+                                             const FuncNode &prod_node,
+                                             const EdgeSpanInfo &edge) {
+    PropagatedTileBox out;
     const uint64_t w_p = dim_extent_u64(prod_node, 0);
     const uint64_t h_p = dim_extent_u64(prod_node, 1);
+    out.full_box.resize(prod_node.root_bounds.size(), 1);
+    for (size_t d = 0; d < prod_node.root_bounds.size(); ++d) {
+        out.full_box[d] = (std::max)(int64_t{1}, prod_node.root_bounds[d].extent_est);
+    }
     if (edge.has_gather) {
-        return {w_p, h_p};
+        out.nx = w_p;
+        out.ny = h_p;
+        return out;
     }
 
     if (cons_node.func.get_contents().defined() && !prod_node.root_bounds.empty()) {
         std::vector<int64_t> cons_box(cons_node.root_bounds.size(), 1);
         for (size_t d = 0; d < cons_node.root_bounds.size(); ++d) {
-            cons_box[d] = (std::max)(int64_t{1}, cons_node.root_bounds[d].extent_est);
+            cons_box[d] = (cons_full_box != nullptr && d < cons_full_box->size() && (*cons_full_box)[d] > 0) ?
+                              (*cons_full_box)[d] :
+                              (std::max)(int64_t{1}, cons_node.root_bounds[d].extent_est);
         }
         if (!cons_box.empty()) {
             cons_box[0] = static_cast<int64_t>((std::min)(dim_extent_u64(cons_node, 0), (std::max)(uint64_t{1}, cons_tx)));
@@ -420,10 +445,12 @@ std::pair<uint64_t, uint64_t> propagate_tile_across_edge(const DAGInfo &dag,
         if (cons_box.size() >= 2) {
             cons_box[1] = static_cast<int64_t>((std::min)(dim_extent_u64(cons_node, 1), (std::max)(uint64_t{1}, cons_ty)));
         }
-        const std::vector<int64_t> p_box = compute_exact_producer_box_extents(dag, prod_node, cons_node, cons_box);
-        const uint64_t nx = !p_box.empty() ? static_cast<uint64_t>((std::max)(int64_t{1}, p_box[0])) : 1ULL;
-        const uint64_t ny = p_box.size() >= 2 ? static_cast<uint64_t>((std::max)(int64_t{1}, p_box[1])) : 1ULL;
-        return {(std::min)(w_p, nx), (std::min)(h_p, ny)};
+        const std::vector<int64_t> p_box =
+            compute_exact_producer_box_extents(dag, prod_node, cons_node, cons_box, fixed_rvar_extents);
+        out.nx = !p_box.empty() ? (std::min)(w_p, static_cast<uint64_t>((std::max)(int64_t{1}, p_box[0]))) : 1ULL;
+        out.ny = p_box.size() >= 2 ? (std::min)(h_p, static_cast<uint64_t>((std::max)(int64_t{1}, p_box[1]))) : 1ULL;
+        out.full_box = p_box;
+        return out;
     }
 
     uint64_t need_x = cons_tx;
@@ -438,7 +465,15 @@ std::pair<uint64_t, uint64_t> propagate_tile_across_edge(const DAGInfo &dag,
 
     need_x = (std::min)(w_p, saturating_add(need_x, edge.span_x - 1));
     need_y = (std::min)(h_p, saturating_add(need_y, edge.span_y - 1));
-    return {(std::max)(uint64_t{1}, need_x), (std::max)(uint64_t{1}, need_y)};
+    out.nx = (std::max)(uint64_t{1}, need_x);
+    out.ny = (std::max)(uint64_t{1}, need_y);
+    if (!out.full_box.empty()) {
+        out.full_box[0] = static_cast<int64_t>(out.nx);
+    }
+    if (out.full_box.size() >= 2) {
+        out.full_box[1] = static_cast<int64_t>(out.ny);
+    }
+    return out;
 }
 
 struct PerFuncFootprint {
@@ -448,6 +483,7 @@ struct PerFuncFootprint {
     uint64_t tile_y = 1;
     uint64_t req_tx = 1;           // Required producer tile width per host tile
     uint64_t req_ty = 1;           // Required producer tile height per host tile
+    std::vector<int64_t> req_box;  // Full-dimensional required box (reflecting RVar slicing)
     uint64_t max_cons_span_y = 1;  // Immediate stencil height demanded by consumers
     uint64_t alloc_bytes = 0;      // Per-thread allocated tile/ring-buffer bytes (ComputeAt/StoreAt)
     uint64_t active_l1_bytes = 0;  // Active inner-site bytes for this Func
@@ -554,13 +590,50 @@ double compute_outer_channel_recompute(const FuncNode &host_node,
 struct ConsumerTileDemand {
     uint64_t req_tx = 1;
     uint64_t req_ty = 1;
+    std::vector<int64_t> req_box;
     uint64_t max_span_y = 1;
     double inline_rho_sum = 1.0;
 };
 
-// Aggregates required producer box dimensions `(req_tx, req_ty)`, vertical stencil span,
+// Extracts active RVar step extents (`origin_rvar -> step_extent`) when `prod_spec` is
+// `ComputeAt` an `RVar` loop of `cons_node`. Pure function.
+std::map<std::string, int64_t> extract_fixed_rvars_for_consumer(const FuncNode &cons_node,
+                                                                const FuncScheduleSpec *cons_spec,
+                                                                const FuncScheduleSpec *prod_spec) {
+    std::map<std::string, int64_t> fixed_rv;
+    if (!cons_spec || !prod_spec || prod_spec->placement != PlacementKind::ComputeAt ||
+        prod_spec->compute_at_func != cons_node.name || prod_spec->compute_at_var.empty()) {
+        return fixed_rv;
+    }
+    for (const StageScheduleSpec &cst : cons_spec->stages) {
+        SimulatedStage sim = simulate_stage_loops(cons_node, nullptr, cst);
+        if (!sim.valid) {
+            continue;
+        }
+        int match_k = -1;
+        for (int k = static_cast<int>(sim.inner_to_outer.size()) - 1; k >= 0; --k) {
+            if (sim.inner_to_outer[k].var == prod_spec->compute_at_var) {
+                match_k = k;
+                break;
+            }
+        }
+        if (match_k >= 0) {
+            for (int k = static_cast<int>(sim.inner_to_outer.size()) - 1; k >= match_k; --k) {
+                const SimulatedLoop &sl = sim.inner_to_outer[k];
+                if (sl.is_rvar && !sl.origin_rvar.empty()) {
+                    fixed_rv[sl.origin_rvar] = sl.step_extent;
+                }
+            }
+            break;
+        }
+    }
+    return fixed_rv;
+}
+
+// Aggregates required producer box dimensions `(req_tx, req_ty, req_box)`, vertical stencil span,
 // and inlined recompute factor across all subgraph consumers of `node`. Pure function.
 ConsumerTileDemand accumulate_consumer_tile_demands(const FuncNode &node,
+                                                    const FuncScheduleSpec *prod_spec,
                                                     const PerFuncFootprint &fp,
                                                     const ScheduleTree &candidate,
                                                     const DAGInfo &dag,
@@ -571,6 +644,7 @@ ConsumerTileDemand accumulate_consumer_tile_demands(const FuncNode &node,
 
     uint64_t max_need_x = 0;
     uint64_t max_need_y = 0;
+    std::vector<int64_t> max_box(node.root_bounds.size(), 1);
     uint64_t max_span_y = 1;
     double inline_rho_sum = 0.0;
     int matched_consumers = 0;
@@ -582,15 +656,25 @@ ConsumerTileDemand accumulate_consumer_tile_demands(const FuncNode &node,
         }
         const int c_idx = cit->second;
         const FuncNode &cons_node = dag.nodes[c_idx];
+        const FuncScheduleSpec *cons_spec = find_spec(candidate, cons_node);
         const PerFuncFootprint &cons_fp = plan.by_func.at(c_idx);
         const EdgeSpanInfo edge = summarize_edge(node, cons_node);
+        const std::map<std::string, int64_t> fixed_rv =
+            extract_fixed_rvars_for_consumer(cons_node, cons_spec, prod_spec);
 
         max_span_y = (std::max)(max_span_y, edge.span_y);
         const uint64_t base_cx = cons_fp.req_tx > 0 ? cons_fp.req_tx : cons_fp.tile_x;
         const uint64_t base_cy = cons_fp.req_ty > 0 ? cons_fp.req_ty : cons_fp.tile_y;
-        const auto [nx, ny] = propagate_tile_across_edge(dag, base_cx, base_cy, cons_node, node, edge);
-        max_need_x = (std::max)(max_need_x, nx);
-        max_need_y = (std::max)(max_need_y, ny);
+        const PropagatedTileBox pbox = propagate_tile_across_edge(
+            dag, base_cx, base_cy,
+            cons_fp.req_box.empty() ? nullptr : &cons_fp.req_box,
+            fixed_rv.empty() ? nullptr : &fixed_rv,
+            cons_node, node, edge);
+        max_need_x = (std::max)(max_need_x, pbox.nx);
+        max_need_y = (std::max)(max_need_y, pbox.ny);
+        for (size_t d = 0; d < max_box.size() && d < pbox.full_box.size(); ++d) {
+            max_box[d] = (std::max)(max_box[d], pbox.full_box[d]);
+        }
 
         double taps = 1.0;
         if (!edge.is_pointwise) {
@@ -618,12 +702,22 @@ ConsumerTileDemand accumulate_consumer_tile_demands(const FuncNode &node,
         }
         max_need_x = (std::min)(w, host_tx);
         max_need_y = (std::min)(h, host_ty);
+        for (size_t d = 0; d < max_box.size(); ++d) {
+            max_box[d] = (std::max)(int64_t{1}, node.root_bounds[d].extent_est);
+        }
         inline_rho_sum = 1.0;
     }
 
     ConsumerTileDemand demand;
     demand.req_tx = (std::max)(uint64_t{1}, (std::min)(w, max_need_x));
     demand.req_ty = (std::max)(uint64_t{1}, (std::min)(h, max_need_y));
+    if (!max_box.empty()) {
+        max_box[0] = static_cast<int64_t>(demand.req_tx);
+    }
+    if (max_box.size() >= 2) {
+        max_box[1] = static_cast<int64_t>(demand.req_ty);
+    }
+    demand.req_box = std::move(max_box);
     demand.max_span_y = max_span_y;
     demand.inline_rho_sum = inline_rho_sum;
     return demand;
@@ -667,10 +761,19 @@ HostTileAnchor resolve_host_tile_anchor(const PerFuncFootprint &fp,
 // Computes the non-spatial extra-dimension extent (`d >= 2`) simultaneously live inside
 // `alloc_anchor_var`, dividing out channel extent when hoisted outside the spatial tile.
 uint64_t effective_unhoisted_extra_extent(const FuncNode &node,
+                                          const PerFuncFootprint &fp,
                                           const FuncNode *host_node,
                                           const FuncScheduleSpec *host_spec,
                                           const std::string &alloc_anchor_var) {
     uint64_t eff_extra_ext = extra_dims_extent_u64(node);
+    if (fp.req_box.size() >= 3) {
+        uint64_t sliced_prod = 1ULL;
+        for (size_t d = 2; d < fp.req_box.size(); ++d) {
+            sliced_prod = saturating_mul(
+                sliced_prod, static_cast<uint64_t>((std::max)(int64_t{1}, fp.req_box[d])));
+        }
+        eff_extra_ext = (std::min)(eff_extra_ext, sliced_prod);
+    }
     if (!host_node || !host_spec || node.root_bounds.size() < 3 ||
         host_node->root_bounds.size() < 3 || alloc_anchor_var.empty() ||
         is_root_sentinel(alloc_anchor_var)) {
@@ -733,10 +836,14 @@ void populate_sliding_window_footprint(const FuncNode &node,
     } else if (is_root_sentinel(spec.store_at_var)) {
         alloc_y = h;
     } else if (!non_monotonic) {
-        // Halide's StorageFolding pass folds monotonic line buffers to `next_pow2(span_y + 1)`.
+        // Halide's StorageFolding pass folds monotonic line buffers to `next_pow2(warmup_rows)`,
+        // where `warmup_rows = 1 + cumulative_halo_y`.
+        const uint64_t base_y = (std::max)(uint64_t{1}, (std::min)(h, host.ty));
+        const uint64_t cum_halo_y = fp.req_ty > base_y ? (fp.req_ty - base_y) : 0ULL;
+        const uint64_t warmup_rows =
+            (std::max)(uint64_t{2}, (std::max)(uint64_t{1} + cum_halo_y, fp.max_cons_span_y + uint64_t{1}));
         uint64_t auto_fold_rows = 1ULL;
-        while (auto_fold_rows < (std::max)(uint64_t{2}, fp.max_cons_span_y + uint64_t{1}) &&
-               auto_fold_rows < 64ULL) {
+        while (auto_fold_rows < warmup_rows && auto_fold_rows < 256ULL) {
             auto_fold_rows <<= 1;
         }
         alloc_y = (std::min)(alloc_y, auto_fold_rows);
@@ -838,9 +945,19 @@ SubgraphFootprintPlan compute_subgraph_footprints(const ScheduleTree &candidate,
             const auto [tx, ty] = infer_tile_xy(node, *spec);
             fp.tile_x = tx;
             fp.tile_y = ty;
+            fp.req_box.resize(node.root_bounds.size(), 1);
+            for (size_t d = 0; d < node.root_bounds.size(); ++d) {
+                fp.req_box[d] = (std::max)(int64_t{1}, node.root_bounds[d].extent_est);
+            }
             if (spec->placement == PlacementKind::ComputeRoot) {
                 fp.req_tx = tx;
                 fp.req_ty = ty;
+                if (!fp.req_box.empty()) {
+                    fp.req_box[0] = static_cast<int64_t>(tx);
+                }
+                if (fp.req_box.size() >= 2) {
+                    fp.req_box[1] = static_cast<int64_t>(ty);
+                }
                 plan.root_funcs.push_back(f_idx);
             }
         }
@@ -867,12 +984,21 @@ SubgraphFootprintPlan compute_subgraph_footprints(const ScheduleTree &candidate,
         }
 
         const ConsumerTileDemand demand =
-            accumulate_consumer_tile_demands(node, fp, candidate, dag, sg_set, plan);
+            accumulate_consumer_tile_demands(node, spec, fp, candidate, dag, sg_set, plan);
         fp.req_tx = demand.req_tx;
         fp.req_ty = demand.req_ty;
+        fp.req_box = demand.req_box;
         fp.max_cons_span_y = demand.max_span_y;
 
         if (spec->placement == PlacementKind::ComputeInline) {
+            if (spec->shared_stage_in.enabled) {
+                // `f.in(consumer)` stages the wrapper panel once per outer `RVar` / block tile
+                // rather than re-evaluating `f` per consumer FMA iteration.
+                fp.recompute_rho = 1.0;
+                fp.alloc_bytes = spec->shared_stage_in.est_shared_bytes;
+                fp.active_l1_bytes = spec->shared_stage_in.est_shared_bytes;
+                continue;
+            }
             double inline_rho = demand.inline_rho_sum;
             if (trace.trace_succeeded) {
                 const auto tit = trace.func_summaries.find(node.name);
@@ -903,7 +1029,7 @@ SubgraphFootprintPlan compute_subgraph_footprints(const ScheduleTree &candidate,
         const std::string &alloc_anchor_var =
             (spec->placement == PlacementKind::StoreAtComputeAt) ? spec->store_at_var : spec->compute_at_var;
         const uint64_t eff_extra_ext =
-            effective_unhoisted_extra_extent(node, host.node, host.spec, alloc_anchor_var);
+            effective_unhoisted_extra_extent(node, fp, host.node, host.spec, alloc_anchor_var);
 
         bool non_monotonic = false;
         if (trace.trace_succeeded) {
@@ -949,16 +1075,17 @@ void collect_active_read_leaves(int consumer_idx,
         const int p_idx = pit->second;
         const FuncNode &pnode = dag.nodes[p_idx];
         const EdgeSpanInfo edge = summarize_edge(pnode, cnode);
-        const auto [need_x, need_y] = propagate_tile_across_edge(dag, curr_tx, curr_ty, cnode, pnode, edge);
+        const PropagatedTileBox pbox =
+            propagate_tile_across_edge(dag, curr_tx, curr_ty, nullptr, nullptr, cnode, pnode, edge);
 
         const FuncScheduleSpec *pspec = find_spec(candidate, pnode);
         if (pspec && pspec->placement == PlacementKind::ComputeInline) {
-            collect_active_read_leaves(p_idx, need_x, need_y, candidate, dag,
+            collect_active_read_leaves(p_idx, pbox.nx, pbox.ny, candidate, dag,
                                        leaf_boxes, external_input_tile_bytes, visited);
         } else {
             auto &box = (*leaf_boxes)[p_idx];
-            box.first = (std::max)(box.first, need_x);
-            box.second = (std::max)(box.second, need_y);
+            box.first = (std::max)(box.first, pbox.nx);
+            box.second = (std::max)(box.second, pbox.ny);
         }
     }
 
@@ -1116,6 +1243,17 @@ bool evaluate_rule1_gpu(ScheduleTree &candidate,
             return false;
         }
 
+        if (spec->shared_stage_in.enabled && spec->shared_stage_in.est_shared_bytes > 0 &&
+            (spec->shared_stage_in.memory_type == MemoryType::GPUShared ||
+             spec->shared_stage_in.memory_type == MemoryType::GPUSharedAsync)) {
+            int cons_kernel = fp.root_host_idx;
+            if (const FuncNode *cn = dag.find_node(spec->shared_stage_in.consumer_func)) {
+                cons_kernel = resolve_root_host_index(cn->topo_index, candidate, dag);
+            }
+            shared_bytes_per_kernel[cons_kernel] =
+                saturating_add(shared_bytes_per_kernel[cons_kernel], spec->shared_stage_in.est_shared_bytes);
+        }
+
         if (spec->memory_type == MemoryType::GPUShared &&
             spec->placement != PlacementKind::ComputeInline) {
             const uint64_t shmem =
@@ -1166,7 +1304,11 @@ bool evaluate_rule1_cpu(ScheduleTree &candidate,
                                    32768ULL;
     const uint64_t l1d_budget =
         static_cast<uint64_t>(ptune.l1d_utilization_cap * static_cast<double>(l1d_bytes));
-    const uint64_t stack_limit = (std::min)(l1d_budget, uint64_t{32768});
+    const uint64_t thread_stack = hw.core_topology.thread_stack_bytes > 0 ?
+                                      hw.core_topology.thread_stack_bytes :
+                                      1048576ULL;
+    const uint64_t os_stack_limit = (std::max)(uint64_t{4096}, thread_stack / 16ULL);
+    const uint64_t stack_limit = (std::min)({l1d_budget, ptune.stack_hard_cap_bytes, os_stack_limit});
 
     for (int f_idx : sg.func_indices) {
         const FuncNode &node = dag.nodes[f_idx];
@@ -1185,11 +1327,8 @@ bool evaluate_rule1_cpu(ScheduleTree &candidate,
             spec->placement == PlacementKind::StoreAtComputeAt) {
             spec->est_l1_bytes = fp.active_l1_bytes;
             if (spec->memory_type == MemoryType::Stack && fp.alloc_bytes > stack_limit) {
-                std::ostringstream oss;
-                oss << "Rule 1 (Stack/L1D cap): Func '" << node.name
-                    << "' Stack allocation " << fp.alloc_bytes << " B exceeds " << stack_limit << " B";
-                *reject_reason = oss.str();
-                return false;
+                spec->memory_type = MemoryType::Auto;
+                spec->hoist_storage = true;
             }
             const bool is_inner_xo = (spec->compute_at_var.find("xo") != std::string::npos);
             if (spec->placement == PlacementKind::ComputeAt && is_inner_xo &&
@@ -2085,7 +2224,8 @@ StageUnrollFactors compute_stage_unroll_factors(const FuncNode &node,
 
 // Verifies stage `s` of `node` stays within vector/thread live-SSA register pressure and RDom
 // unroll bounds. Writes `reject_reason` and returns false on violation.
-bool check_stage_register_unroll_cap(const FuncNode &node,
+bool check_stage_register_unroll_cap(const DAGInfo &dag,
+                                     const FuncNode &node,
                                      const FuncScheduleSpec &spec,
                                      size_t s,
                                      int tuple_elems,
@@ -2093,6 +2233,26 @@ bool check_stage_register_unroll_cap(const FuncNode &node,
                                      int available_regs,
                                      const PrunerTuningConfig &ptune,
                                      std::string *reject_reason) {
+    const bool is_assoc_fma_reduction =
+        (s < node.stages.size() && !node.stages[s].rvars.empty() &&
+         !node.stages[s].has_scatter_store && !node.stages[s].has_sequential_self_dep);
+    const bool feeds_contraction_consumer = [&]() {
+        if (s != 0 || node.consumers.size() != 1) {
+            return false;
+        }
+        const FuncNode *cn = dag.find_node(node.consumers[0]);
+        if (cn != nullptr && cn->stages.empty()) {
+            return false;
+        }
+        for (const std::string &pname : node.producers) {
+            const FuncNode *pn = dag.find_node(pname);
+            if (pn && pn->stages.size() >= 2 && !pn->stages.back().rvars.empty()) {
+                return true;
+            }
+        }
+        return node.stages.size() >= 2 && !node.stages.back().rvars.empty();
+    }();
+
     int base_live_ssa = (s < node.stages.size() && node.stages[s].live_ssa_values > 0) ?
                             node.stages[s].live_ssa_values :
                             (tuple_elems + 2);
@@ -2101,15 +2261,25 @@ bool check_stage_register_unroll_cap(const FuncNode &node,
     }
     const int max_simultaneous = (std::max)(2, available_regs / 2);
     const int live_vectors_per_iter = std::clamp(base_live_ssa, 2, (std::min)(8, max_simultaneous));
-    const int max_unroll = (std::max)(1, static_cast<int>(std::floor(ptune.register_unroll_utilization_cap *
-                                                                     static_cast<double>(available_regs) /
-                                                                     static_cast<double>(live_vectors_per_iter))));
 
     const StageUnrollFactors uf = compute_stage_unroll_factors(node, spec, s);
-    const int total_live_regs =
-        uf.spatial_unroll * live_vectors_per_iter + (uf.channel_unroll - 1) * tuple_elems;
     const int reg_budget = (std::max)(2, static_cast<int>(std::floor(ptune.register_total_utilization_cap *
                                                                      static_cast<double>(available_regs))));
+    int max_unroll = (std::max)(1, static_cast<int>(std::floor(ptune.register_unroll_utilization_cap *
+                                                               static_cast<double>(available_regs) /
+                                                               static_cast<double>(live_vectors_per_iter))));
+    int total_live_regs =
+        uf.spatial_unroll * live_vectors_per_iter + (uf.channel_unroll - 1) * tuple_elems;
+
+    const bool is_gpu_register_tile =
+        (spec.memory_type == MemoryType::Register && spec.placement == PlacementKind::ComputeAt);
+    if (is_assoc_fma_reduction || feeds_contraction_consumer || is_gpu_register_tile) {
+        // Register-promoted subtiles and associative FMA micro-kernels hold 1 register per
+        // `(ux, uy, uc)` element plus streaming operand temporaries.
+        max_unroll = (std::max)(1, static_cast<int>(std::floor(ptune.register_unroll_utilization_cap *
+                                                               static_cast<double>(available_regs))));
+        total_live_regs = uf.spatial_unroll * uf.channel_unroll * tuple_elems + 2;
+    }
     if ((uf.spatial_unroll > 1 || uf.channel_unroll > 1) &&
         (uf.spatial_unroll > max_unroll || total_live_regs > reg_budget)) {
         std::ostringstream oss;
@@ -2143,7 +2313,7 @@ bool evaluate_rule4_register_unroll_cap(const ScheduleTree &candidate,
                                         const PrunerTuningConfig &ptune = PrunerTuningConfig{}) {
     const int cpu_vec_regs = (std::max)(1, hw.simd.num_vector_registers);
     const int gpu_thread_regs = hw.gpu.max_registers_per_thread > 0 ?
-                                    (std::min)(64, hw.gpu.max_registers_per_thread) :
+                                    (std::min)(96, hw.gpu.max_registers_per_thread) :
                                     32;
     const int available_regs = is_gpu ? (std::max)(cpu_vec_regs, gpu_thread_regs) : cpu_vec_regs;
 
@@ -2159,7 +2329,7 @@ bool evaluate_rule4_register_unroll_cap(const ScheduleTree &candidate,
         const size_t num_stages = (std::max)(size_t{1}, node.stages.size());
         for (size_t s = 0; s < num_stages; ++s) {
             if (!check_stage_register_unroll_cap(
-                    node, *spec, s, tuple_elems, inlined_loads, available_regs, ptune, reject_reason)) {
+                    dag, node, *spec, s, tuple_elems, inlined_loads, available_regs, ptune, reject_reason)) {
                 return false;
             }
         }
@@ -2218,7 +2388,8 @@ double compute_stage0_simd_penalty(const FuncNode &node,
                                    const TraceReport &trace,
                                    const HardwareProfile &hw,
                                    bool is_gpu,
-                                   bool include_scatter_and_stride) {
+                                   bool include_scatter_and_stride,
+                                   const PrunerTuningConfig &ptune) {
     const Type t = primary_type(node);
     const bool is_vec = stage_is_vectorized_or_threaded(exec_spec, 0, is_gpu);
     double vec_penalty = 1.0;
@@ -2231,14 +2402,16 @@ double compute_stage0_simd_penalty(const FuncNode &node,
     if (include_scatter_and_stride) {
         for (const auto &st : node.stages) {
             if (st.has_scatter_store) {
-                vec_penalty *= st.motif == StageMotif::HistogramScatter ? 2.0 : 1.5;
+                vec_penalty *= st.motif == StageMotif::HistogramScatter ?
+                                   ptune.histogram_simd_penalty :
+                                   ptune.scatter_simd_penalty;
                 break;
             }
         }
         if (trace.trace_succeeded) {
             const auto tit = trace.func_summaries.find(node.name);
             if (tit != trace.func_summaries.end() && tit->second.inner_load_stride_abs > 1) {
-                vec_penalty *= 1.25;
+                vec_penalty *= ptune.strided_load_simd_penalty;
             }
         }
     }
@@ -2263,6 +2436,7 @@ double accumulate_inlined_host_flops(ScheduleTree &candidate,
                                      const SubgraphFootprintPlan &plan,
                                      const HardwareProfile &hw,
                                      bool is_gpu,
+                                     const PrunerTuningConfig &ptune,
                                      std::map<int, double> *inlined_flops_into_host) {
     double total_inline_flops = 0.0;
     for (int f_idx : sg.func_indices) {
@@ -2281,7 +2455,7 @@ double accumulate_inlined_host_flops(ScheduleTree &candidate,
         }
         const double base_ops = static_cast<double>(total_func_base_alu_ops(node));
         const double vec_penalty = compute_stage0_simd_penalty(
-            node, *exec_spec, trace, hw, is_gpu, /*include_scatter_and_stride=*/false);
+            node, *exec_spec, trace, hw, is_gpu, /*include_scatter_and_stride=*/false, ptune);
         const double inline_flops = base_ops * fp.recompute_rho * vec_penalty;
         (*inlined_flops_into_host)[fp.root_host_idx] += inline_flops;
         total_inline_flops += inline_flops;
@@ -2410,7 +2584,7 @@ void evaluate_rule5_roofline_lower_bound(ScheduleTree &candidate,
 
     std::map<int, double> inlined_flops_into_host;
     double total_effective_flops = accumulate_inlined_host_flops(
-        candidate, dag, trace, sg, plan, hw, is_gpu, &inlined_flops_into_host);
+        candidate, dag, trace, sg, plan, hw, is_gpu, ptune, &inlined_flops_into_host);
     double total_dram_bytes = 0.0;
     double total_imbalance_and_launch_ns = 0.0;
 
@@ -2424,7 +2598,7 @@ void evaluate_rule5_roofline_lower_bound(ScheduleTree &candidate,
 
         const double base_ops = static_cast<double>(total_func_base_alu_ops(node));
         const double vec_penalty = compute_stage0_simd_penalty(
-            node, *spec, trace, hw, is_gpu, /*include_scatter_and_stride=*/true);
+            node, *spec, trace, hw, is_gpu, /*include_scatter_and_stride=*/true, ptune);
         const double own_flops = base_ops * fp.recompute_rho * vec_penalty;
         const double func_flops = own_flops + inlined_flops_into_host[f_idx];
 

@@ -254,6 +254,81 @@ bool run_partial_and_recursive_refine_test(const Target &target) {
     return true;
 }
 
+bool run_schedule_json_io_and_rvar_patch_test(const Target &target) {
+    Var x("x"), y("y"), c("c"), dx("dx"), dy("dy");
+    Buffer<float, 3> in(96, 96, 3);
+    for (int cc = 0; cc < 3; ++cc) {
+        for (int yy = 0; yy < 96; ++yy) {
+            for (int xx = 0; xx < 96; ++xx) {
+                in(xx, yy, cc) = static_cast<float>((xx * 13 + yy * 7 + cc * 19) % 181) / 181.0f;
+            }
+        }
+    }
+
+    auto make_patch_pipeline = [&]() {
+        Func clamped = BoundaryConditions::repeat_edge(in);
+        Func patch_d("patch_d"), patch_b("patch_b"), acc("patch_acc"), out("patch_out");
+        patch_d(x, y, dx, dy) = (clamped(x, y, 0) - clamped(x + dx, y + dy, 0)) *
+                                (clamped(x, y, 0) - clamped(x + dx, y + dy, 0));
+        RDom rp(-1, 3, "rp");
+        patch_b(x, y, dx, dy) = 0.0f;
+        patch_b(x, y, dx, dy) += patch_d(x + rp, y, dx, dy);
+
+        RDom rs(-1, 3, -1, 3, "rs");
+        acc(x, y, c) = 0.0f;
+        acc(x, y, c) += (1.0f / (1.0f + patch_b(x, y, rs.x, rs.y))) * clamped(x + rs.x, y + rs.y, c);
+        out(x, y, c) = acc(x, y, c) * (1.0f / 9.0f);
+        out.set_estimates({{0, 96}, {0, 96}, {0, 3}});
+        return Pipeline(out);
+    };
+
+    Pipeline ref_p = make_patch_pipeline();
+    Buffer<float, 3> ref_out(96, 96, 3);
+    ref_p.realize(ref_out, get_jit_target_from_environment());
+
+    std::filesystem::path sched_json =
+        std::filesystem::temp_directory_path() / "halide_pgas_e2e_sched.json";
+    std::filesystem::remove(sched_json);
+
+    Pipeline p_export = make_patch_pipeline();
+    p_export.apply_autoscheduler(
+        target,
+        AutoschedulerParams("ProfileGuided",
+                            {{"budget_sec", "10"},
+                             {"num_candidates", "6"},
+                             {"profile_runs", "2"},
+                             {"warmup_runs", "1"},
+                             {"sandbox_mode", "in_process"},
+                             {"schedule_out", sched_json.string()}}));
+    if (!std::filesystem::exists(sched_json)) {
+        std::cerr << "Expected schedule_out JSON file to be written\n";
+        return false;
+    }
+
+    // Replay exported JSON schedule directly onto a fresh Pipeline without search.
+    Pipeline p_import = make_patch_pipeline();
+    p_import.apply_autoscheduler(
+        target,
+        AutoschedulerParams("ProfileGuided", {{"schedule_in", sched_json.string()}}));
+    std::filesystem::remove(sched_json);
+
+    Buffer<float, 3> got_out(96, 96, 3);
+    p_import.realize(got_out, target);
+    got_out.copy_to_host();
+
+    for (int cc = 0; cc < 3; ++cc) {
+        for (int yy = 0; yy < 96; ++yy) {
+            for (int xx = 0; xx < 96; ++xx) {
+                if (std::abs(got_out(xx, yy, cc) - ref_out(xx, yy, cc)) > 1e-4f) {
+                    std::cerr << "Schedule JSON replay mismatch at (" << xx << "," << yy << "," << cc << ")\n";
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -273,6 +348,9 @@ int main(int argc, char **argv) {
             return 1;
         }
         if (!run_partial_and_recursive_refine_test(target)) {
+            return 1;
+        }
+        if (!run_schedule_json_io_and_rvar_patch_test(target)) {
             return 1;
         }
     } catch (const std::exception &e) {

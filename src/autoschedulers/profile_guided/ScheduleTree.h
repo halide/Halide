@@ -90,6 +90,40 @@ struct StorageFoldSpec {
     bool fold_forward = true;
 };
 
+struct BoundExtentSpec {
+    std::string dim_var;
+    int extent = 0;
+};
+
+struct SharedStageInSpec {
+    bool enabled = false;
+    std::string consumer_func;
+    std::string compute_at_var;
+    MemoryType memory_type = MemoryType::GPUShared;
+    int bx = 16;
+    int by = 16;
+    int vec_lanes = 1;
+    int align_modulus = 0;
+    uint64_t est_shared_bytes = 0;
+};
+
+struct CloneInSpec {
+    std::string consumer_func;
+    std::string compute_at_var;
+    std::string store_at_var;
+    bool hoist_storage = false;
+    MemoryType memory_type = MemoryType::Auto;
+    int vec_lanes = 1;
+    int bx = 16;
+    int by = 16;
+};
+
+struct DimSpecializationSpec {
+    int dim_index = 0;
+    int64_t min_val = 0;
+    int64_t extent_val = 1;
+};
+
 struct FuncScheduleSpec {
     int func_index = 0;  // Index for Pipeline::get_func(func_index)
     std::string func_name;
@@ -106,7 +140,11 @@ struct FuncScheduleSpec {
     std::vector<std::string> storage_order;
     std::string align_dim_var;
     int align_modulus = 0;
+    std::vector<BoundExtentSpec> bound_extents;
     std::optional<StorageFoldSpec> fold_storage;
+    SharedStageInSpec shared_stage_in;
+    std::vector<CloneInSpec> clone_in_specs;
+    std::vector<DimSpecializationSpec> specializations;
 
     std::string compute_with_func;
     std::string compute_with_var;
@@ -142,6 +180,11 @@ struct ScheduleTree {
                                            const DAGInfo &dag,
                                            int *num_touched_funcs_out = nullptr,
                                            int *num_nontrivial_funcs_out = nullptr);
+
+    std::string to_json() const;
+    static ScheduleTree parse_json(const std::string &json_text);
+    static ScheduleTree load_from_json_file(const std::string &path);
+    void save_to_json_file(const std::string &path) const;
 
     std::string serialize_text() const;
     static ScheduleTree deserialize_text(const std::string &text);

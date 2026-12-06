@@ -1,11 +1,13 @@
 #include "ScheduleTree.h"
 
 #include "DAGAnalyzer.h"
+#include "JsonParser.h"
 
 #include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <cstdint>
+#include <fstream>
 #include <iomanip>
 #include <limits>
 #include <locale>
@@ -493,209 +495,442 @@ LoopAlignStrategy align_strategy_from_str(const std::string &s) {
     return LoopAlignStrategy::Auto;
 }
 
-void write_quoted(std::ostream &os, const std::string &s) {
-    os << '"';
-    for (char ch : s) {
-        const unsigned char c = static_cast<unsigned char>(ch);
-        switch (ch) {
-        case '\\':
-            os << "\\\\";
-            break;
-        case '"':
-            os << "\\\"";
-            break;
-        case '\n':
-            os << "\\n";
-            break;
-        case '\r':
-            os << "\\r";
-            break;
-        case '\t':
-            os << "\\t";
-            break;
-        default:
-            if (c < 0x20U || c == 0x7fU) {
-                static constexpr char hex[] = "0123456789abcdef";
-                os << "\\x" << hex[(c >> 4) & 0xfU] << hex[c & 0xfU];
-            } else {
-                os << ch;
-            }
-            break;
-        }
-    }
-    os << '"';
-}
+constexpr const char *kScheduleJsonLabel = "ScheduleTree JSON";
 
-class TextTokenizer {
-    const std::string &src;
-    size_t pos = 0;
-
-    void skip_ws_and_comments() {
-        while (pos < src.size()) {
-            const unsigned char c = static_cast<unsigned char>(src[pos]);
-            if (std::isspace(c)) {
-                ++pos;
-            } else if (src[pos] == '#') {
-                while (pos < src.size() && src[pos] != '\n') {
-                    ++pos;
-                }
-            } else {
-                break;
-            }
-        }
-    }
-
-    static int hex_val(char ch) {
-        if (ch >= '0' && ch <= '9') {
-            return ch - '0';
-        }
-        if (ch >= 'a' && ch <= 'f') {
-            return 10 + (ch - 'a');
-        }
-        if (ch >= 'A' && ch <= 'F') {
-            return 10 + (ch - 'A');
-        }
-        return -1;
-    }
-
-public:
-    explicit TextTokenizer(const std::string &s)
-        : src(s) {
-    }
-
-    std::string read_word() {
-        skip_ws_and_comments();
-        user_assert(pos < src.size() && src[pos] != '"')
-            << "ProfileGuided: unexpected end or quoted string in serialized ScheduleTree at offset " << pos << "\n";
-        const size_t start = pos;
-        while (pos < src.size() &&
-               !std::isspace(static_cast<unsigned char>(src[pos])) &&
-               src[pos] != '"' && src[pos] != '#') {
-            ++pos;
-        }
-        return src.substr(start, pos - start);
-    }
-
-    void expect(const char *kw) {
-        const std::string got = read_word();
-        user_assert(got == kw)
-            << "ProfileGuided: expected '" << kw << "', got '" << got << "' in serialized ScheduleTree\n";
-    }
-
-    std::string read_quoted() {
-        skip_ws_and_comments();
-        user_assert(pos < src.size() && src[pos] == '"')
-            << "ProfileGuided: expected quoted string in serialized ScheduleTree at offset " << pos << "\n";
-        ++pos;  // consume opening quote
-        std::string out;
-        while (pos < src.size()) {
-            char ch = src[pos++];
-            if (ch == '"') {
-                return out;
-            }
-            if (ch == '\\') {
-                user_assert(pos < src.size()) << "ProfileGuided: unterminated escape in ScheduleTree string\n";
-                char esc = src[pos++];
-                switch (esc) {
-                case '\\':
-                    out.push_back('\\');
-                    break;
-                case '"':
-                    out.push_back('"');
-                    break;
-                case 'n':
-                    out.push_back('\n');
-                    break;
-                case 'r':
-                    out.push_back('\r');
-                    break;
-                case 't':
-                    out.push_back('\t');
-                    break;
-                case 'x': {
-                    user_assert(pos + 1 < src.size()) << "ProfileGuided: truncated hex escape in ScheduleTree string\n";
-                    int hi = hex_val(src[pos]);
-                    int lo = hex_val(src[pos + 1]);
-                    user_assert(hi >= 0 && lo >= 0) << "ProfileGuided: invalid hex escape in ScheduleTree string\n";
-                    pos += 2;
-                    out.push_back(static_cast<char>((hi << 4) | lo));
-                    break;
-                }
-                default:
-                    out.push_back(esc);
-                    break;
-                }
-            } else {
-                out.push_back(ch);
-            }
-        }
-        user_error << "ProfileGuided: unterminated quoted string in serialized ScheduleTree\n";
-        return out;
-    }
-
-    int read_int() {
-        const std::string w = read_word();
-        std::istringstream iss(w);
-        iss.imbue(std::locale::classic());
-        int v = 0;
-        iss >> v;
-        user_assert(!iss.fail() && iss.eof())
-            << "ProfileGuided: invalid integer '" << w << "' in serialized ScheduleTree\n";
-        return v;
-    }
-
-    size_t read_size() {
-        const uint64_t v = read_u64();
-        user_assert(v <= static_cast<uint64_t>(std::numeric_limits<size_t>::max()))
-            << "ProfileGuided: size overflow in serialized ScheduleTree\n";
-        return static_cast<size_t>(v);
-    }
-
-    uint64_t read_u64() {
-        const std::string w = read_word();
-        user_assert(!w.empty() && w[0] != '-')
-            << "ProfileGuided: invalid uint64 '" << w << "' in serialized ScheduleTree\n";
-        std::istringstream iss(w);
-        iss.imbue(std::locale::classic());
-        uint64_t v = 0;
-        iss >> v;
-        user_assert(!iss.fail() && iss.eof())
-            << "ProfileGuided: invalid uint64 '" << w << "' in serialized ScheduleTree\n";
-        return v;
-    }
-
-    bool read_bool() {
-        const std::string w = read_word();
-        if (w == "1" || w == "true") {
-            return true;
-        }
-        if (w == "0" || w == "false") {
-            return false;
-        }
-        user_error << "ProfileGuided: invalid boolean '" << w << "' in serialized ScheduleTree\n";
+// Reads an optional string field `key` (allowing empty `""` strings) from `obj` into `*out`.
+// Inputs: `obj`, `key`. Side effects: writes `*out` when present. Outputs: true if present.
+bool json_read_optional_string(const std::map<std::string, JsonValue> &obj,
+                               const char *key,
+                               std::string *out) {
+    auto it = obj.find(key);
+    if (it == obj.end()) {
         return false;
     }
+    user_assert(it->second.type == JsonType::String)
+        << "ProfileGuided: " << kScheduleJsonLabel << " field '" << key << "' must be a string\n";
+    *out = it->second.str_val;
+    return true;
+}
 
-    double read_double() {
-        const std::string w = read_word();
-        if (w == "nan") {
-            return std::numeric_limits<double>::quiet_NaN();
-        }
-        if (w == "inf") {
-            return std::numeric_limits<double>::infinity();
-        }
-        if (w == "-inf") {
-            return -std::numeric_limits<double>::infinity();
-        }
-        std::istringstream iss(w);
-        iss.imbue(std::locale::classic());
-        double v = 0.0;
-        iss >> v;
-        user_assert(!iss.fail() && iss.eof())
-            << "ProfileGuided: invalid double '" << w << "' in serialized ScheduleTree\n";
-        return v;
+// Finds an optional JSON array field `key` in `parent`, raising `user_error` if non-array.
+// Inputs: `parent`, `key`. Outputs: pointer to array vector or nullptr. Side effects: none.
+const std::vector<JsonValue> *json_find_array(const std::map<std::string, JsonValue> &parent,
+                                              const char *key) {
+    auto it = parent.find(key);
+    if (it == parent.end()) {
+        return nullptr;
     }
-};
+    user_assert(it->second.type == JsonType::Array)
+        << "ProfileGuided: " << kScheduleJsonLabel << " field '" << key << "' must be an array\n";
+    return &it->second.array_val;
+}
+
+// Writes one `StageScheduleSpec` as formatted JSON into `oss`.
+// Inputs: `st`. Side effects: appends JSON object text to `oss`.
+void write_stage_schedule_json(std::ostream &oss, const StageScheduleSpec &st) {
+    oss << "        {\n"
+        << "          \"stage_index\": " << st.stage_index << ",\n"
+        << "          \"use_atomic\": " << (st.use_atomic ? "true" : "false") << ",\n"
+        << "          \"allow_race_conditions\": " << (st.allow_race_conditions ? "true" : "false") << ",\n"
+        << "          \"rfactor\": {\n"
+        << "            \"enabled\": " << (st.rfactor.enabled ? "true" : "false") << ",\n"
+        << "            \"rvar_name\": \"" << json_escape(st.rfactor.rvar_name) << "\",\n"
+        << "            \"outer_rvar_name\": \"" << json_escape(st.rfactor.outer_rvar_name) << "\",\n"
+        << "            \"inner_rvar_name\": \"" << json_escape(st.rfactor.inner_rvar_name) << "\",\n"
+        << "            \"helper_var_name\": \"" << json_escape(st.rfactor.helper_var_name) << "\",\n"
+        << "            \"factor\": " << st.rfactor.factor << ",\n"
+        << "            \"vectorize_intermediate\": " << (st.rfactor.vectorize_intermediate ? "true" : "false") << "\n"
+        << "          },\n";
+
+    oss << "          \"splits\": [";
+    for (size_t k = 0; k < st.splits.size(); ++k) {
+        const SplitDirective &sp = st.splits[k];
+        oss << (k == 0 ? "\n" : ",\n")
+            << "            { \"old_var\": \"" << json_escape(sp.old_var)
+            << "\", \"outer_var\": \"" << json_escape(sp.outer_var)
+            << "\", \"inner_var\": \"" << json_escape(sp.inner_var)
+            << "\", \"factor\": " << sp.factor
+            << ", \"tail\": \"" << tail_to_str(sp.tail)
+            << "\", \"is_rvar\": " << (sp.is_rvar ? "true" : "false") << " }";
+    }
+    oss << (st.splits.empty() ? "],\n" : "\n          ],\n");
+
+    oss << "          \"fuses\": [";
+    for (size_t k = 0; k < st.fuses.size(); ++k) {
+        const FuseDirective &fu = st.fuses[k];
+        oss << (k == 0 ? "\n" : ",\n")
+            << "            { \"var1\": \"" << json_escape(fu.var1)
+            << "\", \"var2\": \"" << json_escape(fu.var2)
+            << "\", \"fused_var\": \"" << json_escape(fu.fused_var) << "\" }";
+    }
+    oss << (st.fuses.empty() ? "],\n" : "\n          ],\n");
+
+    oss << "          \"reorder_vars\": [";
+    for (size_t k = 0; k < st.reorder_vars.size(); ++k) {
+        if (k > 0) {
+            oss << ", ";
+        }
+        oss << "\"" << json_escape(st.reorder_vars[k]) << "\"";
+    }
+    oss << "],\n";
+
+    oss << "          \"bindings\": [";
+    for (size_t k = 0; k < st.bindings.size(); ++k) {
+        const LoopBinding &b = st.bindings[k];
+        oss << (k == 0 ? "\n" : ",\n")
+            << "            { \"var\": \"" << json_escape(b.var)
+            << "\", \"annotation\": \"" << annotation_to_str(b.annotation)
+            << "\", \"is_rvar\": " << (b.is_rvar ? "true" : "false") << " }";
+    }
+    oss << (st.bindings.empty() ? "]\n" : "\n          ]\n")
+        << "        }";
+}
+
+// Writes one `FuncScheduleSpec` as formatted JSON into `oss`.
+// Inputs: `f`. Side effects: appends JSON object text to `oss`.
+void write_func_schedule_json(std::ostream &oss, const FuncScheduleSpec &f) {
+    oss << "    {\n"
+        << "      \"func_index\": " << f.func_index << ",\n"
+        << "      \"func_name\": \"" << json_escape(f.func_name) << "\",\n"
+        << "      \"placement\": \"" << placement_to_str(f.placement) << "\",\n"
+        << "      \"compute_at_func\": \"" << json_escape(f.compute_at_func) << "\",\n"
+        << "      \"compute_at_var\": \"" << json_escape(f.compute_at_var) << "\",\n"
+        << "      \"store_at_func\": \"" << json_escape(f.store_at_func) << "\",\n"
+        << "      \"store_at_var\": \"" << json_escape(f.store_at_var) << "\",\n"
+        << "      \"hoist_storage\": " << (f.hoist_storage ? "true" : "false") << ",\n"
+        << "      \"never_partition_all\": " << (f.never_partition_all ? "true" : "false") << ",\n"
+        << "      \"memory_type\": \"" << memory_type_to_str(f.memory_type) << "\",\n";
+
+    oss << "      \"storage_order\": [";
+    for (size_t j = 0; j < f.storage_order.size(); ++j) {
+        if (j > 0) {
+            oss << ", ";
+        }
+        oss << "\"" << json_escape(f.storage_order[j]) << "\"";
+    }
+    oss << "],\n";
+
+    oss << "      \"align_dim_var\": \"" << json_escape(f.align_dim_var) << "\",\n"
+        << "      \"align_modulus\": " << f.align_modulus << ",\n";
+
+    oss << "      \"bound_extents\": [";
+    for (size_t j = 0; j < f.bound_extents.size(); ++j) {
+        if (j > 0) {
+            oss << ", ";
+        }
+        oss << "{ \"dim_var\": \"" << json_escape(f.bound_extents[j].dim_var)
+            << "\", \"extent\": " << f.bound_extents[j].extent << " }";
+    }
+    oss << "],\n";
+
+    if (f.fold_storage.has_value()) {
+        oss << "      \"fold_storage\": { \"dim_var\": \"" << json_escape(f.fold_storage->dim_var)
+            << "\", \"factor\": " << f.fold_storage->factor
+            << ", \"fold_forward\": " << (f.fold_storage->fold_forward ? "true" : "false") << " },\n";
+    } else {
+        oss << "      \"fold_storage\": null,\n";
+    }
+
+    oss << "      \"shared_stage_in\": { \"enabled\": " << (f.shared_stage_in.enabled ? "true" : "false");
+    if (f.shared_stage_in.enabled) {
+        oss << ", \"consumer_func\": \"" << json_escape(f.shared_stage_in.consumer_func)
+            << "\", \"compute_at_var\": \"" << json_escape(f.shared_stage_in.compute_at_var)
+            << "\", \"memory_type\": \"" << memory_type_to_str(f.shared_stage_in.memory_type)
+            << "\", \"bx\": " << f.shared_stage_in.bx
+            << ", \"by\": " << f.shared_stage_in.by
+            << ", \"vec_lanes\": " << f.shared_stage_in.vec_lanes
+            << ", \"align_modulus\": " << f.shared_stage_in.align_modulus
+            << ", \"est_shared_bytes\": " << f.shared_stage_in.est_shared_bytes;
+    }
+    oss << " },\n";
+
+    oss << "      \"clone_in\": [";
+    for (size_t j = 0; j < f.clone_in_specs.size(); ++j) {
+        const CloneInSpec &ci = f.clone_in_specs[j];
+        if (j > 0) {
+            oss << ", ";
+        }
+        oss << "{ \"consumer_func\": \"" << json_escape(ci.consumer_func)
+            << "\", \"compute_at_var\": \"" << json_escape(ci.compute_at_var)
+            << "\", \"store_at_var\": \"" << json_escape(ci.store_at_var)
+            << "\", \"hoist_storage\": " << (ci.hoist_storage ? "true" : "false")
+            << ", \"memory_type\": \"" << memory_type_to_str(ci.memory_type)
+            << "\", \"vec_lanes\": " << ci.vec_lanes
+            << ", \"bx\": " << ci.bx
+            << ", \"by\": " << ci.by << " }";
+    }
+    oss << "],\n";
+
+    oss << "      \"specializations\": [";
+    for (size_t j = 0; j < f.specializations.size(); ++j) {
+        const DimSpecializationSpec &ds = f.specializations[j];
+        if (j > 0) {
+            oss << ", ";
+        }
+        oss << "{ \"dim_index\": " << ds.dim_index
+            << ", \"min_val\": " << ds.min_val
+            << ", \"extent_val\": " << ds.extent_val << " }";
+    }
+    oss << "],\n";
+
+    oss << "      \"compute_with_func\": \"" << json_escape(f.compute_with_func) << "\",\n"
+        << "      \"compute_with_var\": \"" << json_escape(f.compute_with_var) << "\",\n"
+        << "      \"compute_with_align\": \"" << align_strategy_to_str(f.compute_with_align) << "\",\n"
+        << "      \"tile_x\": " << f.tile_x << ",\n"
+        << "      \"tile_y\": " << f.tile_y << ",\n"
+        << "      \"unroll_factor\": " << f.unroll_factor << ",\n"
+        << "      \"est_l1_bytes\": " << f.est_l1_bytes << ",\n"
+        << "      \"est_l2_bytes\": " << f.est_l2_bytes << ",\n"
+        << "      \"est_tlb_pages\": " << f.est_tlb_pages << ",\n"
+        << "      \"est_roofline_ns\": ";
+    if (std::isfinite(f.est_roofline_ns)) {
+        oss << format_json_double(f.est_roofline_ns);
+    } else {
+        oss << "null";
+    }
+    oss << ",\n";
+
+    oss << "      \"stages\": [";
+    for (size_t s = 0; s < f.stages.size(); ++s) {
+        oss << (s == 0 ? "\n" : ",\n");
+        write_stage_schedule_json(oss, f.stages[s]);
+    }
+    oss << (f.stages.empty() ? "]\n" : "\n      ]\n")
+        << "    }";
+}
+
+// Parses a JSON stage object into `StageScheduleSpec`.
+// Inputs: `sobj`. Outputs: `StageScheduleSpec`. Side effects: none.
+StageScheduleSpec parse_stage_schedule_json(const std::map<std::string, JsonValue> &sobj) {
+    StageScheduleSpec st;
+    json_read_int(sobj, "stage", "stage_index", 0, &st.stage_index, kScheduleJsonLabel);
+    json_read_bool(sobj, "stage", "use_atomic", &st.use_atomic, kScheduleJsonLabel);
+    json_read_bool(sobj, "stage", "allow_race_conditions", &st.allow_race_conditions, kScheduleJsonLabel);
+
+    if (const auto *rf = json_find_object(sobj, "rfactor", kScheduleJsonLabel)) {
+        json_read_bool(*rf, "rfactor", "enabled", &st.rfactor.enabled, kScheduleJsonLabel);
+        json_read_optional_string(*rf, "rvar_name", &st.rfactor.rvar_name);
+        json_read_optional_string(*rf, "outer_rvar_name", &st.rfactor.outer_rvar_name);
+        json_read_optional_string(*rf, "inner_rvar_name", &st.rfactor.inner_rvar_name);
+        json_read_optional_string(*rf, "helper_var_name", &st.rfactor.helper_var_name);
+        json_read_int(*rf, "rfactor", "factor", 1, &st.rfactor.factor, kScheduleJsonLabel);
+        json_read_bool(*rf, "rfactor", "vectorize_intermediate", &st.rfactor.vectorize_intermediate, kScheduleJsonLabel);
+    }
+
+    if (const auto *splits = json_find_array(sobj, "splits")) {
+        st.splits.reserve(splits->size());
+        for (const JsonValue &sv : *splits) {
+            user_assert(sv.type == JsonType::Object)
+                << "ProfileGuided: " << kScheduleJsonLabel << " split entry must be an object\n";
+            SplitDirective sp;
+            json_read_optional_string(sv.object_val, "old_var", &sp.old_var);
+            json_read_optional_string(sv.object_val, "outer_var", &sp.outer_var);
+            json_read_optional_string(sv.object_val, "inner_var", &sp.inner_var);
+            json_read_int(sv.object_val, "split", "factor", 1, &sp.factor, kScheduleJsonLabel);
+            std::string tail_s;
+            if (json_read_optional_string(sv.object_val, "tail", &tail_s) && !tail_s.empty()) {
+                sp.tail = tail_from_str(tail_s);
+            }
+            json_read_bool(sv.object_val, "split", "is_rvar", &sp.is_rvar, kScheduleJsonLabel);
+            st.splits.push_back(std::move(sp));
+        }
+    }
+
+    if (const auto *fuses = json_find_array(sobj, "fuses")) {
+        st.fuses.reserve(fuses->size());
+        for (const JsonValue &fv : *fuses) {
+            user_assert(fv.type == JsonType::Object)
+                << "ProfileGuided: " << kScheduleJsonLabel << " fuse entry must be an object\n";
+            FuseDirective fu;
+            json_read_optional_string(fv.object_val, "var1", &fu.var1);
+            json_read_optional_string(fv.object_val, "var2", &fu.var2);
+            json_read_optional_string(fv.object_val, "fused_var", &fu.fused_var);
+            st.fuses.push_back(std::move(fu));
+        }
+    }
+
+    if (const auto *reorder_arr = json_find_array(sobj, "reorder_vars")) {
+        st.reorder_vars.reserve(reorder_arr->size());
+        for (const JsonValue &rv : *reorder_arr) {
+            user_assert(rv.type == JsonType::String)
+                << "ProfileGuided: " << kScheduleJsonLabel << " reorder_vars item must be a string\n";
+            st.reorder_vars.push_back(rv.str_val);
+        }
+    }
+
+    if (const auto *binds = json_find_array(sobj, "bindings")) {
+        st.bindings.reserve(binds->size());
+        for (const JsonValue &bv : *binds) {
+            user_assert(bv.type == JsonType::Object)
+                << "ProfileGuided: " << kScheduleJsonLabel << " binding entry must be an object\n";
+            LoopBinding b;
+            json_read_optional_string(bv.object_val, "var", &b.var);
+            std::string ann_s;
+            if (json_read_optional_string(bv.object_val, "annotation", &ann_s) && !ann_s.empty()) {
+                b.annotation = annotation_from_str(ann_s);
+            }
+            json_read_bool(bv.object_val, "binding", "is_rvar", &b.is_rvar, kScheduleJsonLabel);
+            st.bindings.push_back(std::move(b));
+        }
+    }
+
+    return st;
+}
+
+// Parses a JSON function object into `FuncScheduleSpec`.
+// Inputs: `fobj`. Outputs: `FuncScheduleSpec`. Side effects: none.
+FuncScheduleSpec parse_func_schedule_json(const std::map<std::string, JsonValue> &fobj) {
+    FuncScheduleSpec f;
+    json_read_int(fobj, "func", "func_index", 0, &f.func_index, kScheduleJsonLabel);
+    json_read_optional_string(fobj, "func_name", &f.func_name);
+
+    std::string place_s;
+    if (json_read_optional_string(fobj, "placement", &place_s) && !place_s.empty()) {
+        f.placement = placement_from_str(place_s);
+    }
+    json_read_optional_string(fobj, "compute_at_func", &f.compute_at_func);
+    json_read_optional_string(fobj, "compute_at_var", &f.compute_at_var);
+    json_read_optional_string(fobj, "store_at_func", &f.store_at_func);
+    json_read_optional_string(fobj, "store_at_var", &f.store_at_var);
+    json_read_bool(fobj, "func", "hoist_storage", &f.hoist_storage, kScheduleJsonLabel);
+    json_read_bool(fobj, "func", "never_partition_all", &f.never_partition_all, kScheduleJsonLabel);
+
+    std::string mem_s;
+    if (json_read_optional_string(fobj, "memory_type", &mem_s) && !mem_s.empty()) {
+        f.memory_type = memory_type_from_str(mem_s);
+    }
+
+    if (const auto *storage_arr = json_find_array(fobj, "storage_order")) {
+        f.storage_order.reserve(storage_arr->size());
+        for (const JsonValue &sv : *storage_arr) {
+            user_assert(sv.type == JsonType::String)
+                << "ProfileGuided: " << kScheduleJsonLabel << " storage_order item must be a string\n";
+            f.storage_order.push_back(sv.str_val);
+        }
+    }
+
+    json_read_optional_string(fobj, "align_dim_var", &f.align_dim_var);
+    json_read_int(fobj, "func", "align_modulus", 0, &f.align_modulus, kScheduleJsonLabel);
+
+    if (const auto *be_arr = json_find_array(fobj, "bound_extents")) {
+        f.bound_extents.reserve(be_arr->size());
+        for (const JsonValue &bev : *be_arr) {
+            user_assert(bev.type == JsonType::Object)
+                << "ProfileGuided: " << kScheduleJsonLabel << " bound_extents item must be an object\n";
+            BoundExtentSpec be;
+            json_read_optional_string(bev.object_val, "dim_var", &be.dim_var);
+            json_read_int(bev.object_val, "bound_extent", "extent", 0, &be.extent, kScheduleJsonLabel);
+            if (!be.dim_var.empty() && be.extent > 0) {
+                f.bound_extents.push_back(std::move(be));
+            }
+        }
+    }
+
+    if (auto fold_it = fobj.find("fold_storage");
+        fold_it != fobj.end() && fold_it->second.type != JsonType::Null) {
+        user_assert(fold_it->second.type == JsonType::Object)
+            << "ProfileGuided: " << kScheduleJsonLabel << " field 'fold_storage' must be an object or null\n";
+        StorageFoldSpec fold;
+        json_read_optional_string(fold_it->second.object_val, "dim_var", &fold.dim_var);
+        json_read_int(fold_it->second.object_val, "fold_storage", "factor", 0, &fold.factor, kScheduleJsonLabel);
+        json_read_bool(fold_it->second.object_val, "fold_storage", "fold_forward", &fold.fold_forward, kScheduleJsonLabel);
+        f.fold_storage = std::move(fold);
+    }
+
+    if (auto si_it = fobj.find("shared_stage_in");
+        si_it != fobj.end() && si_it->second.type != JsonType::Null) {
+        user_assert(si_it->second.type == JsonType::Object)
+            << "ProfileGuided: " << kScheduleJsonLabel << " field 'shared_stage_in' must be an object\n";
+        const auto &sio = si_it->second.object_val;
+        json_read_bool(sio, "shared_stage_in", "enabled", &f.shared_stage_in.enabled, kScheduleJsonLabel);
+        json_read_optional_string(sio, "consumer_func", &f.shared_stage_in.consumer_func);
+        json_read_optional_string(sio, "compute_at_var", &f.shared_stage_in.compute_at_var);
+        std::string si_mem;
+        if (json_read_optional_string(sio, "memory_type", &si_mem) && !si_mem.empty()) {
+            f.shared_stage_in.memory_type = memory_type_from_str(si_mem);
+        }
+        json_read_int(sio, "shared_stage_in", "bx", 1, &f.shared_stage_in.bx, kScheduleJsonLabel);
+        json_read_int(sio, "shared_stage_in", "by", 1, &f.shared_stage_in.by, kScheduleJsonLabel);
+        json_read_int(sio, "shared_stage_in", "vec_lanes", 1, &f.shared_stage_in.vec_lanes, kScheduleJsonLabel);
+        json_read_int(sio, "shared_stage_in", "align_modulus", 0, &f.shared_stage_in.align_modulus, kScheduleJsonLabel);
+        json_read_uint64(sio, "shared_stage_in", "est_shared_bytes", 0, &f.shared_stage_in.est_shared_bytes, kScheduleJsonLabel);
+    }
+
+    if (const auto *ci_arr = json_find_array(fobj, "clone_in")) {
+        f.clone_in_specs.reserve(ci_arr->size());
+        for (const JsonValue &civ : *ci_arr) {
+            user_assert(civ.type == JsonType::Object)
+                << "ProfileGuided: " << kScheduleJsonLabel << " clone_in item must be an object\n";
+            CloneInSpec ci;
+            json_read_optional_string(civ.object_val, "consumer_func", &ci.consumer_func);
+            json_read_optional_string(civ.object_val, "compute_at_var", &ci.compute_at_var);
+            json_read_optional_string(civ.object_val, "store_at_var", &ci.store_at_var);
+            json_read_bool(civ.object_val, "clone_in", "hoist_storage", &ci.hoist_storage, kScheduleJsonLabel);
+            std::string ci_mem;
+            if (json_read_optional_string(civ.object_val, "memory_type", &ci_mem) && !ci_mem.empty()) {
+                ci.memory_type = memory_type_from_str(ci_mem);
+            }
+            json_read_int(civ.object_val, "clone_in", "vec_lanes", 1, &ci.vec_lanes, kScheduleJsonLabel);
+            json_read_int(civ.object_val, "clone_in", "bx", 1, &ci.bx, kScheduleJsonLabel);
+            json_read_int(civ.object_val, "clone_in", "by", 1, &ci.by, kScheduleJsonLabel);
+            if (!ci.consumer_func.empty() && !ci.compute_at_var.empty()) {
+                f.clone_in_specs.push_back(std::move(ci));
+            }
+        }
+    }
+
+    if (const auto *sp_arr = json_find_array(fobj, "specializations")) {
+        f.specializations.reserve(sp_arr->size());
+        for (const JsonValue &spv : *sp_arr) {
+            user_assert(spv.type == JsonType::Object)
+                << "ProfileGuided: " << kScheduleJsonLabel << " specializations item must be an object\n";
+            DimSpecializationSpec ds;
+            json_read_int(spv.object_val, "specialization", "dim_index", 0, &ds.dim_index, kScheduleJsonLabel);
+            int min_v = 0;
+            int ext_v = 1;
+            json_read_int(spv.object_val, "specialization", "min_val", -1048576, &min_v, kScheduleJsonLabel);
+            json_read_int(spv.object_val, "specialization", "extent_val", 1, &ext_v, kScheduleJsonLabel);
+            ds.min_val = min_v;
+            ds.extent_val = ext_v;
+            f.specializations.push_back(ds);
+        }
+    }
+
+    json_read_optional_string(fobj, "compute_with_func", &f.compute_with_func);
+    json_read_optional_string(fobj, "compute_with_var", &f.compute_with_var);
+    std::string align_s;
+    if (json_read_optional_string(fobj, "compute_with_align", &align_s) && !align_s.empty()) {
+        f.compute_with_align = align_strategy_from_str(align_s);
+    }
+
+    json_read_int(fobj, "func", "tile_x", 0, &f.tile_x, kScheduleJsonLabel);
+    json_read_int(fobj, "func", "tile_y", 0, &f.tile_y, kScheduleJsonLabel);
+    json_read_int(fobj, "func", "unroll_factor", 0, &f.unroll_factor, kScheduleJsonLabel);
+    json_read_uint64(fobj, "func", "est_l1_bytes", 0, &f.est_l1_bytes, kScheduleJsonLabel);
+    json_read_uint64(fobj, "func", "est_l2_bytes", 0, &f.est_l2_bytes, kScheduleJsonLabel);
+    json_read_uint64(fobj, "func", "est_tlb_pages", 0, &f.est_tlb_pages, kScheduleJsonLabel);
+
+    if (auto rf_it = fobj.find("est_roofline_ns"); rf_it != fobj.end()) {
+        if (rf_it->second.type == JsonType::Null) {
+            f.est_roofline_ns = std::numeric_limits<double>::infinity();
+        } else {
+            user_assert(rf_it->second.type == JsonType::Number)
+                << "ProfileGuided: " << kScheduleJsonLabel << " field 'est_roofline_ns' must be a number or null\n";
+            f.est_roofline_ns = rf_it->second.num_val;
+        }
+    }
+
+    if (const auto *stages = json_find_array(fobj, "stages")) {
+        f.stages.reserve(stages->size());
+        for (const JsonValue &sv : *stages) {
+            user_assert(sv.type == JsonType::Object)
+                << "ProfileGuided: " << kScheduleJsonLabel << " stage entry must be an object\n";
+            f.stages.push_back(parse_stage_schedule_json(sv.object_val));
+        }
+    }
+
+    return f;
+}
 
 // Applies Func-level storage layout directives (`reorder_storage`, `store_in`,
 // `align_storage`, `fold_storage`) to `f`. Mutates `f`.
@@ -722,6 +957,11 @@ void apply_func_storage_directives(Func &f, const FuncScheduleSpec &spec, bool i
     }
     if (!spec.align_dim_var.empty() && spec.align_modulus > 0 && has_storage_dim(f, spec.align_dim_var)) {
         f.align_storage(Var(spec.align_dim_var), spec.align_modulus);
+    }
+    for (const BoundExtentSpec &be : spec.bound_extents) {
+        if (!be.dim_var.empty() && be.extent > 0 && has_storage_dim(f, be.dim_var)) {
+            f.bound_extent(Var(be.dim_var), be.extent);
+        }
     }
     if (spec.fold_storage.has_value() &&
         !spec.fold_storage->dim_var.empty() &&
@@ -939,6 +1179,231 @@ void apply_stage_reshaping_and_bindings(Stage &stage,
         case LoopAnnotation::GPULane:
             stage.gpu_lanes(loop_var);
             break;
+        }
+    }
+}
+
+// Applies runtime-guarded chained single-equality `.specialize(dim.min() == M).specialize(dim.extent() == E)`
+// clauses on an output `Func` after its base Stage 0 directives are configured.
+void apply_func_specializations_directive(Func &f,
+                                          const FuncScheduleSpec &spec,
+                                          bool is_output) {
+    if (!is_output || spec.specializations.empty() ||
+        !spec.compute_with_func.empty() || f.is_extern()) {
+        return;
+    }
+    const std::vector<OutputImageParam> out_bufs = f.output_buffers();
+    if (out_bufs.empty()) {
+        return;
+    }
+    const int n_dims = out_bufs[0].dimensions();
+    std::optional<Stage> active_sp;
+    for (const DimSpecializationSpec &ds : spec.specializations) {
+        if (ds.dim_index < 0 || ds.dim_index >= n_dims || ds.extent_val <= 0) {
+            continue;
+        }
+        Expr min_eq = (out_bufs[0].dim(ds.dim_index).min() == static_cast<int>(ds.min_val));
+        Expr ext_eq = (out_bufs[0].dim(ds.dim_index).extent() == static_cast<int>(ds.extent_val));
+        if (!active_sp.has_value()) {
+            Stage s1 = f.specialize(min_eq);
+            active_sp = s1.specialize(ext_eq);
+        } else {
+            Stage s1 = active_sp->specialize(min_eq);
+            active_sp = s1.specialize(ext_eq);
+        }
+    }
+}
+
+// Pass 0 helper: creates clean unsplit `Func::clone_in(consumer)` clones before Pass 1 mutates `f`'s stage splits.
+std::vector<std::vector<std::pair<const CloneInSpec *, Func>>>
+create_func_clone_in_handles(const std::vector<FuncScheduleSpec> &funcs,
+                             std::vector<Func> &idx_to_func,
+                             const std::map<std::string, Func> &name_to_func) {
+    std::vector<std::vector<std::pair<const CloneInSpec *, Func>>> out(funcs.size());
+    for (size_t i = 0; i < funcs.size(); ++i) {
+        const FuncScheduleSpec &spec = funcs[i];
+        Func &f = idx_to_func[i];
+        if (spec.clone_in_specs.empty() || f.is_extern()) {
+            continue;
+        }
+        for (const CloneInSpec &ci : spec.clone_in_specs) {
+            if (ci.consumer_func.empty() || ci.compute_at_var.empty() ||
+                ci.consumer_func == spec.func_name) {
+                continue;
+            }
+            auto cons_it = name_to_func.find(ci.consumer_func);
+            if (cons_it == name_to_func.end() || cons_it->second.is_extern()) {
+                continue;
+            }
+            Func cl = f.clone_in(cons_it->second);
+            out[i].emplace_back(&ci, std::move(cl));
+        }
+    }
+    return out;
+}
+
+// Pass 2 helper: schedules `Func::clone_in` handles created in Pass 0 once consumer loop vars exist.
+void apply_func_clone_in_directives(std::vector<std::pair<const CloneInSpec *, Func>> &clones,
+                                    const std::map<std::string, Func> &name_to_func,
+                                    const Target &target) {
+    for (auto &[ci_ptr, cl] : clones) {
+        const CloneInSpec &ci = *ci_ptr;
+        auto cons_it = name_to_func.find(ci.consumer_func);
+        if (cons_it == name_to_func.end() || cons_it->second.is_extern()) {
+            continue;
+        }
+        const Func &cons = cons_it->second;
+        if (ci.memory_type != MemoryType::Auto &&
+            (target.has_gpu_feature() ||
+             (ci.memory_type != MemoryType::GPUShared && ci.memory_type != MemoryType::GPUSharedAsync))) {
+            cl.store_in(ci.memory_type);
+        }
+        if (!ci.store_at_var.empty()) {
+            apply_store_at_target(cl, cons, ci.store_at_var);
+        }
+        apply_compute_at_target(cl, cons, ci.compute_at_var);
+        if (ci.hoist_storage) {
+            const std::string anchor = !ci.store_at_var.empty() ? ci.store_at_var : ci.compute_at_var;
+            const std::string hoist_v = resolve_legal_hoist_var(cons, anchor);
+            if (!hoist_v.empty() && hoist_v != anchor) {
+                apply_hoist_storage_target(cl, cons, hoist_v);
+            }
+        }
+        const std::vector<Var> c_args = cl.args();
+        if (target.has_gpu_feature()) {
+            if (c_args.size() == 1) {
+                const int b1 = (std::max)(2, ci.bx * (std::max)(1, ci.by));
+                Var pxo("pg_cl_xo"), pxi("pg_cl_xi");
+                cl.split(c_args[0], pxo, pxi, b1, TailStrategy::GuardWithIf)
+                    .reorder(pxo, pxi)
+                    .gpu_threads(pxi);
+            } else if (c_args.size() >= 2) {
+                const int bx = (std::max)(2, ci.bx);
+                const int by = (std::max)(2, ci.by);
+                Var pxo("pg_cl_xo"), pxi("pg_cl_xi"), pyo("pg_cl_yo"), pyi("pg_cl_yi");
+                cl.split(c_args[0], pxo, pxi, bx, TailStrategy::GuardWithIf)
+                    .split(c_args[1], pyo, pyi, by, TailStrategy::GuardWithIf);
+                std::vector<VarOrRVar> order;
+                for (size_t d = 2; d < c_args.size(); ++d) {
+                    order.emplace_back(c_args[d]);
+                }
+                order.emplace_back(pxo);
+                order.emplace_back(pyo);
+                order.emplace_back(pxi);
+                order.emplace_back(pyi);
+                cl.reorder(order).gpu_threads(pxi).gpu_threads(pyi);
+            }
+        } else if (ci.vec_lanes >= 2 && !c_args.empty()) {
+            Var pxo("pg_cl_xo"), pxi("pg_cl_xi");
+            cl.split(c_args[0], pxo, pxi, ci.vec_lanes, TailStrategy::GuardWithIf)
+                .vectorize(pxi);
+        }
+    }
+}
+
+// Applies uniform `.in(consumer)` edge staging (`GPUShared` vectorized cooperative loads on GPU,
+// or L1 `Stack`/`Auto` buffer packing on CPU) with optional coprime row-stride padding.
+void apply_func_shared_stage_in_directive(Func &f,
+                                          const FuncScheduleSpec &spec,
+                                          const std::map<std::string, Func> &name_to_func,
+                                          const Target &target) {
+    const SharedStageInSpec &si = spec.shared_stage_in;
+    if (!si.enabled || si.consumer_func.empty() || si.compute_at_var.empty() ||
+        si.consumer_func == spec.func_name || f.is_extern()) {
+        return;
+    }
+    const bool is_gpu_mem = (si.memory_type == MemoryType::GPUShared ||
+                             si.memory_type == MemoryType::GPUSharedAsync);
+    if (is_gpu_mem && !target.has_gpu_feature()) {
+        return;
+    }
+    if (!is_gpu_mem && target.has_gpu_feature()) {
+        return;
+    }
+    auto cons_it = name_to_func.find(si.consumer_func);
+    if (cons_it == name_to_func.end() || cons_it->second.is_extern()) {
+        return;
+    }
+    const Func &cons = cons_it->second;
+    Func wrap = f.in(cons);
+    if (si.memory_type != MemoryType::Auto) {
+        wrap.store_in(si.memory_type);
+    }
+    apply_compute_at_target(wrap, cons, si.compute_at_var);
+
+    const std::vector<Var> w_args = wrap.args();
+    if (!w_args.empty() && si.align_modulus > 0) {
+        wrap.align_storage(w_args[0], si.align_modulus);
+    }
+
+    if (!target.has_gpu_feature()) {
+        if (si.memory_type != MemoryType::Stack && si.memory_type != MemoryType::Register) {
+            const std::string hoist_v = resolve_legal_hoist_var(cons, si.compute_at_var);
+            if (!hoist_v.empty() && hoist_v != si.compute_at_var) {
+                apply_hoist_storage_target(wrap, cons, hoist_v);
+            }
+        }
+        if (si.vec_lanes >= 2 && !w_args.empty()) {
+            Var pxo("pg_in_xo"), pxi("pg_in_xi");
+            wrap.split(w_args[0], pxo, pxi, si.vec_lanes, TailStrategy::GuardWithIf)
+                .vectorize(pxi);
+        }
+        return;
+    }
+
+    const int vec_w = (std::max)(1, si.vec_lanes);
+    if (w_args.size() == 1) {
+        const int b1 = (std::max)(2, si.bx * (std::max)(1, si.by));
+        if (vec_w >= 2) {
+            Var pxo("pg_in_xo"), pvec("pg_in_xvec"), pxi("pg_in_xi"), pv("pg_in_xv");
+            wrap.split(w_args[0], pxo, pvec, b1 * vec_w, TailStrategy::GuardWithIf)
+                .split(pvec, pxi, pv, vec_w, TailStrategy::GuardWithIf)
+                .reorder(pv, pxo, pxi)
+                .vectorize(pv)
+                .gpu_threads(pxi);
+        } else {
+            Var pxo("pg_in_xo"), pxi("pg_in_xi");
+            wrap.split(w_args[0], pxo, pxi, b1, TailStrategy::GuardWithIf)
+                .reorder(pxo, pxi)
+                .gpu_threads(pxi);
+        }
+        return;
+    }
+    if (w_args.size() >= 2) {
+        const int bx = (std::max)(2, si.bx);
+        const int by = (std::max)(2, si.by);
+        Var pxo("pg_in_xo"), pxi("pg_in_xi"), pyo("pg_in_yo"), pyi("pg_in_yi");
+        std::vector<VarOrRVar> order;
+        if (vec_w >= 2) {
+            Var pvec("pg_in_xvec"), pv("pg_in_xv");
+            wrap.split(w_args[0], pxo, pvec, bx * vec_w, TailStrategy::GuardWithIf)
+                .split(pvec, pxi, pv, vec_w, TailStrategy::GuardWithIf)
+                .split(w_args[1], pyo, pyi, by, TailStrategy::GuardWithIf);
+            order.emplace_back(pv);
+            for (size_t d = 2; d < w_args.size(); ++d) {
+                order.emplace_back(w_args[d]);
+            }
+            order.emplace_back(pxo);
+            order.emplace_back(pyo);
+            order.emplace_back(pxi);
+            order.emplace_back(pyi);
+            wrap.reorder(order)
+                .vectorize(pv)
+                .gpu_threads(pxi)
+                .gpu_threads(pyi);
+        } else {
+            wrap.split(w_args[0], pxo, pxi, bx, TailStrategy::GuardWithIf)
+                .split(w_args[1], pyo, pyi, by, TailStrategy::GuardWithIf);
+            for (size_t d = 2; d < w_args.size(); ++d) {
+                order.emplace_back(w_args[d]);
+            }
+            order.emplace_back(pxo);
+            order.emplace_back(pyo);
+            order.emplace_back(pxi);
+            order.emplace_back(pyi);
+            wrap.reorder(order)
+                .gpu_threads(pxi)
+                .gpu_threads(pyi);
         }
     }
 }
@@ -1310,11 +1775,47 @@ uint64_t ScheduleTree::structural_hash() const {
         h.mix_str(f.align_dim_var);
         h.mix_i32(f.align_modulus);
 
+        h.mix_u64(static_cast<uint64_t>(f.bound_extents.size()));
+        for (const BoundExtentSpec &be : f.bound_extents) {
+            h.mix_str(be.dim_var);
+            h.mix_i32(be.extent);
+        }
+
         h.mix_bool(f.fold_storage.has_value());
         if (f.fold_storage.has_value()) {
             h.mix_str(f.fold_storage->dim_var);
             h.mix_i32(f.fold_storage->factor);
             h.mix_bool(f.fold_storage->fold_forward);
+        }
+
+        h.mix_bool(f.shared_stage_in.enabled);
+        if (f.shared_stage_in.enabled) {
+            h.mix_str(f.shared_stage_in.consumer_func);
+            h.mix_str(f.shared_stage_in.compute_at_var);
+            h.mix_i32(static_cast<int32_t>(f.shared_stage_in.memory_type));
+            h.mix_i32(f.shared_stage_in.bx);
+            h.mix_i32(f.shared_stage_in.by);
+            h.mix_i32(f.shared_stage_in.vec_lanes);
+            h.mix_i32(f.shared_stage_in.align_modulus);
+        }
+
+        h.mix_u64(static_cast<uint64_t>(f.clone_in_specs.size()));
+        for (const CloneInSpec &ci : f.clone_in_specs) {
+            h.mix_str(ci.consumer_func);
+            h.mix_str(ci.compute_at_var);
+            h.mix_str(ci.store_at_var);
+            h.mix_bool(ci.hoist_storage);
+            h.mix_i32(static_cast<int32_t>(ci.memory_type));
+            h.mix_i32(ci.vec_lanes);
+            h.mix_i32(ci.bx);
+            h.mix_i32(ci.by);
+        }
+
+        h.mix_u64(static_cast<uint64_t>(f.specializations.size()));
+        for (const DimSpecializationSpec &ds : f.specializations) {
+            h.mix_i32(ds.dim_index);
+            h.mix_u64(static_cast<uint64_t>(ds.min_val));
+            h.mix_u64(static_cast<uint64_t>(ds.extent_val));
         }
 
         h.mix_str(f.compute_with_func);
@@ -1403,6 +1904,9 @@ void ScheduleTree::apply_to_pipeline(Pipeline &pipeline, const Target &target) c
         return funcs[a].func_index > funcs[b].func_index;
     });
 
+    // Pass 0: Create clean unsplit `clone_in` handles before Pass 1 mutates producer stage schedules.
+    auto clone_handles = create_func_clone_in_handles(funcs, idx_to_func, name_to_func);
+
     // Pass 1: Storage layout, rfactor, loop reshaping, and bindings on non-inlined Funcs.
     for (size_t idx : rev_order) {
         const FuncScheduleSpec &spec = funcs[idx];
@@ -1440,6 +1944,7 @@ void ScheduleTree::apply_to_pipeline(Pipeline &pipeline, const Target &target) c
                 }
             }
         }
+        apply_func_specializations_directive(f, spec, is_output);
     }
 
     // Pass 2: Placement and sibling `compute_with` in reverse topological order.
@@ -1469,266 +1974,89 @@ void ScheduleTree::apply_to_pipeline(Pipeline &pipeline, const Target &target) c
         const VarOrRVar cw_var = make_stage_var_or_rvar(Stage(f), spec.compute_with_var, false);
         Stage(f).compute_with(Stage(peer_it->second), cw_var, spec.compute_with_align);
     }
-}
 
-std::string ScheduleTree::serialize_text() const {
-    std::ostringstream oss;
-    oss.imbue(std::locale::classic());
-    oss << std::setprecision(17);
-
-    oss << "PGAS_SCHEDULE_TREE_V1\n";
-    oss << "funcs " << funcs.size() << "\n";
-
-    for (const auto &f : funcs) {
-        oss << "func " << f.func_index << " ";
-        write_quoted(oss, f.func_name);
-        oss << " " << placement_to_str(f.placement) << " ";
-        write_quoted(oss, f.compute_at_func);
-        oss << " ";
-        write_quoted(oss, f.compute_at_var);
-        oss << " ";
-        write_quoted(oss, f.store_at_func);
-        oss << " ";
-        write_quoted(oss, f.store_at_var);
-        oss << " " << (f.hoist_storage ? 1 : 0)
-            << " " << (f.never_partition_all ? 1 : 0)
-            << " " << memory_type_to_str(f.memory_type) << "\n";
-
-        oss << "  storage_order " << f.storage_order.size();
-        for (const auto &s : f.storage_order) {
-            oss << " ";
-            write_quoted(oss, s);
-        }
-        oss << "\n";
-
-        oss << "  align ";
-        write_quoted(oss, f.align_dim_var);
-        oss << " " << f.align_modulus << "\n";
-
-        if (f.fold_storage.has_value()) {
-            oss << "  fold 1 ";
-            write_quoted(oss, f.fold_storage->dim_var);
-            oss << " " << f.fold_storage->factor
-                << " " << (f.fold_storage->fold_forward ? 1 : 0) << "\n";
-        } else {
-            oss << "  fold 0\n";
-        }
-
-        oss << "  compute_with ";
-        write_quoted(oss, f.compute_with_func);
-        oss << " ";
-        write_quoted(oss, f.compute_with_var);
-        oss << " " << align_strategy_to_str(f.compute_with_align) << "\n";
-
-        oss << "  annotations "
-            << f.tile_x << " "
-            << f.tile_y << " "
-            << f.unroll_factor << " "
-            << f.est_l1_bytes << " "
-            << f.est_l2_bytes << " "
-            << f.est_tlb_pages << " ";
-        if (std::isnan(f.est_roofline_ns)) {
-            oss << "nan";
-        } else if (std::isinf(f.est_roofline_ns)) {
-            oss << (f.est_roofline_ns < 0.0 ? "-inf" : "inf");
-        } else {
-            oss << f.est_roofline_ns;
-        }
-        oss << "\n";
-
-        oss << "  stages " << f.stages.size() << "\n";
-        for (const auto &st : f.stages) {
-            oss << "    stage " << st.stage_index
-                << " " << (st.use_atomic ? 1 : 0)
-                << " " << (st.allow_race_conditions ? 1 : 0) << "\n";
-
-            oss << "      rfactor " << (st.rfactor.enabled ? 1 : 0) << " ";
-            write_quoted(oss, st.rfactor.rvar_name);
-            oss << " ";
-            write_quoted(oss, st.rfactor.outer_rvar_name);
-            oss << " ";
-            write_quoted(oss, st.rfactor.inner_rvar_name);
-            oss << " ";
-            write_quoted(oss, st.rfactor.helper_var_name);
-            oss << " " << st.rfactor.factor
-                << " " << (st.rfactor.vectorize_intermediate ? 1 : 0) << "\n";
-
-            oss << "      splits " << st.splits.size() << "\n";
-            for (const auto &sp : st.splits) {
-                oss << "        split ";
-                write_quoted(oss, sp.old_var);
-                oss << " ";
-                write_quoted(oss, sp.outer_var);
-                oss << " ";
-                write_quoted(oss, sp.inner_var);
-                oss << " " << sp.factor
-                    << " " << tail_to_str(sp.tail)
-                    << " " << (sp.is_rvar ? 1 : 0) << "\n";
-            }
-
-            oss << "      fuses " << st.fuses.size() << "\n";
-            for (const auto &fu : st.fuses) {
-                oss << "        fuse ";
-                write_quoted(oss, fu.var1);
-                oss << " ";
-                write_quoted(oss, fu.var2);
-                oss << " ";
-                write_quoted(oss, fu.fused_var);
-                oss << "\n";
-            }
-
-            oss << "      reorder " << st.reorder_vars.size();
-            for (const auto &rv : st.reorder_vars) {
-                oss << " ";
-                write_quoted(oss, rv);
-            }
-            oss << "\n";
-
-            oss << "      bindings " << st.bindings.size() << "\n";
-            for (const auto &b : st.bindings) {
-                oss << "        bind ";
-                write_quoted(oss, b.var);
-                oss << " " << annotation_to_str(b.annotation)
-                    << " " << (b.is_rvar ? 1 : 0) << "\n";
-            }
-        }
+    for (size_t idx : rev_order) {
+        apply_func_clone_in_directives(clone_handles[idx], name_to_func, target);
     }
 
+    for (size_t idx : rev_order) {
+        apply_func_shared_stage_in_directive(idx_to_func[idx], funcs[idx], name_to_func, target);
+    }
+}
+
+std::string ScheduleTree::to_json() const {
+    std::ostringstream oss;
+    oss.imbue(std::locale::classic());
+    oss << "{\n"
+        << "  \"format\": \"halide_pgas_schedule_tree\",\n"
+        << "  \"version\": 1,\n"
+        << "  \"funcs\": [";
+    for (size_t i = 0; i < funcs.size(); ++i) {
+        oss << (i == 0 ? "\n" : ",\n");
+        write_func_schedule_json(oss, funcs[i]);
+    }
+    oss << (funcs.empty() ? "]\n" : "\n  ]\n")
+        << "}\n";
     return oss.str();
 }
 
-ScheduleTree ScheduleTree::deserialize_text(const std::string &text) {
-    TextTokenizer tok(text);
-    tok.expect("PGAS_SCHEDULE_TREE_V1");
-    tok.expect("funcs");
-    const size_t n_funcs = tok.read_size();
+ScheduleTree ScheduleTree::parse_json(const std::string &json_text) {
+    JsonParser parser(json_text, kScheduleJsonLabel);
+    JsonValue root_val = parser.parse_root_object();
+    const auto &root = root_val.object_val;
 
-    ScheduleTree tree;
-    tree.funcs.reserve(n_funcs);
-
-    for (size_t i = 0; i < n_funcs; ++i) {
-        FuncScheduleSpec f;
-        tok.expect("func");
-        f.func_index = tok.read_int();
-        f.func_name = tok.read_quoted();
-        f.placement = placement_from_str(tok.read_word());
-        f.compute_at_func = tok.read_quoted();
-        f.compute_at_var = tok.read_quoted();
-        f.store_at_func = tok.read_quoted();
-        f.store_at_var = tok.read_quoted();
-        f.hoist_storage = tok.read_bool();
-        f.never_partition_all = tok.read_bool();
-        f.memory_type = memory_type_from_str(tok.read_word());
-
-        tok.expect("storage_order");
-        const size_t n_so = tok.read_size();
-        f.storage_order.reserve(n_so);
-        for (size_t j = 0; j < n_so; ++j) {
-            f.storage_order.push_back(tok.read_quoted());
-        }
-
-        tok.expect("align");
-        f.align_dim_var = tok.read_quoted();
-        f.align_modulus = tok.read_int();
-
-        tok.expect("fold");
-        if (tok.read_bool()) {
-            StorageFoldSpec fold;
-            fold.dim_var = tok.read_quoted();
-            fold.factor = tok.read_int();
-            fold.fold_forward = tok.read_bool();
-            f.fold_storage = std::move(fold);
-        } else {
-            f.fold_storage = std::nullopt;
-        }
-
-        tok.expect("compute_with");
-        f.compute_with_func = tok.read_quoted();
-        f.compute_with_var = tok.read_quoted();
-        f.compute_with_align = align_strategy_from_str(tok.read_word());
-
-        tok.expect("annotations");
-        f.tile_x = tok.read_int();
-        f.tile_y = tok.read_int();
-        f.unroll_factor = tok.read_int();
-        f.est_l1_bytes = tok.read_u64();
-        f.est_l2_bytes = tok.read_u64();
-        f.est_tlb_pages = tok.read_u64();
-        f.est_roofline_ns = tok.read_double();
-
-        tok.expect("stages");
-        const size_t n_stages = tok.read_size();
-        f.stages.reserve(n_stages);
-
-        for (size_t s = 0; s < n_stages; ++s) {
-            StageScheduleSpec st;
-            tok.expect("stage");
-            st.stage_index = tok.read_int();
-            st.use_atomic = tok.read_bool();
-            st.allow_race_conditions = tok.read_bool();
-
-            tok.expect("rfactor");
-            st.rfactor.enabled = tok.read_bool();
-            st.rfactor.rvar_name = tok.read_quoted();
-            st.rfactor.outer_rvar_name = tok.read_quoted();
-            st.rfactor.inner_rvar_name = tok.read_quoted();
-            st.rfactor.helper_var_name = tok.read_quoted();
-            st.rfactor.factor = tok.read_int();
-            st.rfactor.vectorize_intermediate = tok.read_bool();
-
-            tok.expect("splits");
-            const size_t n_splits = tok.read_size();
-            st.splits.reserve(n_splits);
-            for (size_t k = 0; k < n_splits; ++k) {
-                SplitDirective sp;
-                tok.expect("split");
-                sp.old_var = tok.read_quoted();
-                sp.outer_var = tok.read_quoted();
-                sp.inner_var = tok.read_quoted();
-                sp.factor = tok.read_int();
-                sp.tail = tail_from_str(tok.read_word());
-                sp.is_rvar = tok.read_bool();
-                st.splits.push_back(std::move(sp));
-            }
-
-            tok.expect("fuses");
-            const size_t n_fuses = tok.read_size();
-            st.fuses.reserve(n_fuses);
-            for (size_t k = 0; k < n_fuses; ++k) {
-                FuseDirective fu;
-                tok.expect("fuse");
-                fu.var1 = tok.read_quoted();
-                fu.var2 = tok.read_quoted();
-                fu.fused_var = tok.read_quoted();
-                st.fuses.push_back(std::move(fu));
-            }
-
-            tok.expect("reorder");
-            const size_t n_ro = tok.read_size();
-            st.reorder_vars.reserve(n_ro);
-            for (size_t k = 0; k < n_ro; ++k) {
-                st.reorder_vars.push_back(tok.read_quoted());
-            }
-
-            tok.expect("bindings");
-            const size_t n_bind = tok.read_size();
-            st.bindings.reserve(n_bind);
-            for (size_t k = 0; k < n_bind; ++k) {
-                LoopBinding b;
-                tok.expect("bind");
-                b.var = tok.read_quoted();
-                b.annotation = annotation_from_str(tok.read_word());
-                b.is_rvar = tok.read_bool();
-                st.bindings.push_back(std::move(b));
-            }
-
-            f.stages.push_back(std::move(st));
-        }
-
-        tree.funcs.push_back(std::move(f));
+    std::string fmt;
+    if (json_read_optional_string(root, "format", &fmt) && !fmt.empty()) {
+        user_assert(fmt == "halide_pgas_schedule_tree")
+            << "ProfileGuided: unsupported ScheduleTree JSON format '" << fmt << "'\n";
+    }
+    int ver = 1;
+    if (json_read_int(root, "", "version", 1, &ver, kScheduleJsonLabel)) {
+        user_assert(ver == 1)
+            << "ProfileGuided: unsupported ScheduleTree JSON version " << ver << "\n";
     }
 
+    ScheduleTree tree;
+    if (const auto *farr = json_find_array(root, "funcs")) {
+        tree.funcs.reserve(farr->size());
+        for (const JsonValue &fv : *farr) {
+            user_assert(fv.type == JsonType::Object)
+                << "ProfileGuided: " << kScheduleJsonLabel << " funcs item must be an object\n";
+            tree.funcs.push_back(parse_func_schedule_json(fv.object_val));
+        }
+    }
     return tree;
+}
+
+ScheduleTree ScheduleTree::load_from_json_file(const std::string &path) {
+    user_assert(!path.empty()) << "ProfileGuided: ScheduleTree JSON file path is empty\n";
+    std::ifstream ifs(path, std::ios::in | std::ios::binary);
+    user_assert(ifs.is_open() && ifs.good())
+        << "ProfileGuided: failed to open ScheduleTree JSON file '" << path << "'\n";
+    std::ostringstream buf;
+    buf << ifs.rdbuf();
+    user_assert(!ifs.bad())
+        << "ProfileGuided: I/O error reading ScheduleTree JSON file '" << path << "'\n";
+    return parse_json(buf.str());
+}
+
+void ScheduleTree::save_to_json_file(const std::string &path) const {
+    user_assert(!path.empty()) << "ProfileGuided: ScheduleTree output JSON path is empty\n";
+    std::ofstream ofs(path, std::ios::out | std::ios::binary | std::ios::trunc);
+    user_assert(ofs.is_open() && ofs.good())
+        << "ProfileGuided: failed to open ScheduleTree output JSON file '" << path << "'\n";
+    const std::string data = to_json();
+    ofs.write(data.data(), static_cast<std::streamsize>(data.size()));
+    user_assert(ofs.good())
+        << "ProfileGuided: I/O error writing ScheduleTree JSON file '" << path << "'\n";
+}
+
+std::string ScheduleTree::serialize_text() const {
+    return to_json();
+}
+
+ScheduleTree ScheduleTree::deserialize_text(const std::string &text) {
+    return parse_json(text);
 }
 
 ScheduleTree ScheduleTree::lift_from_pipeline(const Pipeline &pipeline,

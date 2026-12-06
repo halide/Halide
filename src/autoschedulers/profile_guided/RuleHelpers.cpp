@@ -557,6 +557,9 @@ bool build_initial_simulated_loops(const FuncNode &node,
         sl.is_rvar = true;
         sl.constant_extent = db.is_constant;
         sl.rvar_ordinal = rvar_ord++;
+        sl.origin_rvar = db.var;
+        sl.step_extent = 1;
+        sl.total_extent_est = (std::max)(int64_t{1}, db.extent_est);
         loops.push_back(std::move(sl));
     }
     for (const DimBound &db : dims_info.pure_dims) {
@@ -564,6 +567,8 @@ bool build_initial_simulated_loops(const FuncNode &node,
         sl.var = db.var;
         sl.is_rvar = false;
         sl.constant_extent = db.is_constant;
+        sl.step_extent = 1;
+        sl.total_extent_est = (std::max)(int64_t{1}, db.extent_est);
         loops.push_back(std::move(sl));
     }
 
@@ -620,11 +625,18 @@ bool apply_simulated_splits(const FuncNode &node,
             }
         }
 
+        const int64_t f_i64 = (std::max)(int64_t{2}, static_cast<int64_t>(sp.factor));
+        const int64_t prev_step = (std::max)(int64_t{1}, loops[pos].step_extent);
+        const int64_t prev_total = (std::max)(int64_t{1}, loops[pos].total_extent_est);
+
         SimulatedLoop outer_l = loops[pos];
         outer_l.var = sp.outer_var;
+        outer_l.step_extent = (std::min)(int64_t{1} << 28, prev_step * f_i64);
+        outer_l.total_extent_est = (prev_total + f_i64 - 1) / f_i64;
 
         loops[pos].var = sp.inner_var;
         loops[pos].constant_extent = true;
+        loops[pos].total_extent_est = f_i64;
         loops.insert(loops.begin() + pos + 1, std::move(outer_l));
     }
     return true;
@@ -728,6 +740,10 @@ bool apply_simulated_fuses(const StageScheduleSpec &spec,
         }
         loops[p1].var = fz.fused_var;
         loops[p1].constant_extent = loops[p1].constant_extent && loops[p2].constant_extent;
+        loops[p1].total_extent_est = (std::min)(int64_t{1} << 28,
+                                                (std::max)(int64_t{1}, loops[p1].total_extent_est) *
+                                                    (std::max)(int64_t{1}, loops[p2].total_extent_est));
+        loops[p1].origin_rvar.clear();
         loops.erase(loops.begin() + p2);
     }
     return true;
@@ -844,6 +860,14 @@ std::vector<std::pair<int, int>> collect_effective_read_sites(const DAGInfo &dag
     std::set<int> visited_inlined;
 
     const std::string &orig_name = dag.nodes[func_idx].name;
+    std::set<std::string> cloned_consumers;
+    if (func_idx >= 0 && func_idx < static_cast<int>(tree.funcs.size())) {
+        for (const CloneInSpec &ci : tree.funcs[func_idx].clone_in_specs) {
+            if (!ci.consumer_func.empty()) {
+                cloned_consumers.insert(ci.consumer_func);
+            }
+        }
+    }
     std::vector<int> worklist = {func_idx};
 
     while (!worklist.empty()) {
@@ -852,6 +876,9 @@ std::vector<std::pair<int, int>> collect_effective_read_sites(const DAGInfo &dag
         const FuncNode &cur_node = dag.nodes[cur_idx];
 
         for (const std::string &cons_name : cur_node.consumers) {
+            if (cur_idx == func_idx && cloned_consumers.count(cons_name) > 0) {
+                continue;
+            }
             const FuncNode *cons_node = dag.find_node(cons_name);
             if (!cons_node) {
                 continue;
@@ -1098,12 +1125,27 @@ std::vector<int> synthesize_outer_tile_factors(int64_t extent,
 
     // Collect principled hardware & partition boundary targets.
     std::vector<int> anchors;
-    const int b_l1 = clamp_int(static_cast<int>((l1_b * 3 / 4) / (n_buf * stride_b)), 1, max_ext);
-    const int b_l2 = clamp_int(static_cast<int>((l2_per_thread * 3 / 4) / (n_buf * stride_b)), 1, max_ext);
+    const double l1_frac = gtune.l1d_budget_fraction > 0.0 ? gtune.l1d_budget_fraction : 0.75;
+    const double l2_frac = gtune.l2_budget_fraction > 0.0 ? gtune.l2_budget_fraction : 0.85;
+    const int b_l1 = clamp_int(
+        static_cast<int>((static_cast<double>(l1_b) * l1_frac) / static_cast<double>(n_buf * stride_b)),
+        1, max_ext);
+    const int b_l2 = clamp_int(
+        static_cast<int>((static_cast<double>(l2_per_thread) * l2_frac) / static_cast<double>(n_buf * stride_b)),
+        1, max_ext);
     const int b_page = clamp_int(static_cast<int>(page_b / stride_b), 1, max_ext);
     anchors.push_back(b_page);
     anchors.push_back(b_l1);
     anchors.push_back(b_l2);
+
+    const int p_cores = (std::max)(1, hw.core_topology.performance_cores);
+    const int sqrt_cores = (std::max)(2, static_cast<int>(std::llround(std::sqrt(static_cast<double>(p_cores)))));
+    const int sqrt_threads = (std::max)(2, static_cast<int>(std::llround(std::sqrt(static_cast<double>(eff_threads)))));
+    for (int g_div : {sqrt_cores, sqrt_threads, sqrt_cores * 2}) {
+        if (g_div >= 2) {
+            anchors.push_back(clamp_int(static_cast<int>((extent + g_div - 1) / g_div), 1, max_ext));
+        }
+    }
 
     for (int wave : {1, 2, 4}) {
         int denom = eff_threads * wave;
@@ -1247,11 +1289,14 @@ Scope<Interval> build_consumer_box_scope(const DAGInfo &dag,
 }
 
 // Merges `Internal::box_required` footprints of `producer_name` across `def`'s values,
-// LHS args, and predicate under `parent_scope` extended with `def`'s RVar intervals.
-// Inputs: `def`, `producer_name`, `parent_scope`. Side effects: expands `merged` in place.
+// LHS args, and predicate under `parent_scope` extended with `def`'s RVar intervals
+// (narrowed to `fixed_rvar_extents` when computed inside an enclosing consumer RVar loop).
+// Inputs: `def`, `producer_name`, `parent_scope`, `fixed_rvar_extents`.
+// Side effects: expands `merged` in place.
 void accumulate_definition_box_required(const Definition &def,
                                         const std::string &producer_name,
                                         const Scope<Interval> &parent_scope,
+                                        const std::map<std::string, int64_t> *fixed_rvar_extents,
                                         Box &merged) {
     if (!def.defined()) {
         return;
@@ -1260,11 +1305,18 @@ void accumulate_definition_box_required(const Definition &def,
     st_scope.set_containing_scope(&parent_scope);
     for (const ReductionVariable &rv : def.schedule().rvars()) {
         int64_t rmin = eval_box_expr_i64(rv.min, st_scope, false).value_or(0);
-        const int64_t rext = (std::max)(int64_t{1}, eval_box_expr_i64(rv.extent, st_scope, true).value_or(16));
-        rmin = std::clamp<int64_t>(rmin, -100000000, 100000000);
-        const int64_t rmax = std::clamp<int64_t>(rmin + rext - 1, rmin, 100000000);
-        st_scope.push(rv.var, Interval(Expr(static_cast<int32_t>(rmin)),
-                                       Expr(static_cast<int32_t>(rmax))));
+        const int64_t full_rext = (std::max)(int64_t{1}, eval_box_expr_i64(rv.extent, st_scope, true).value_or(16));
+        int64_t active_rext = full_rext;
+        if (fixed_rvar_extents != nullptr) {
+            if (auto fit = fixed_rvar_extents->find(rv.var); fit != fixed_rvar_extents->end()) {
+                active_rext = std::clamp<int64_t>(fit->second, 1, full_rext);
+            }
+        }
+        const int64_t slack = (std::max)(int64_t{0}, full_rext - active_rext);
+        int64_t lo = std::clamp<int64_t>(rmin + slack / 2, -100000000, 100000000);
+        const int64_t hi = std::clamp<int64_t>(lo + active_rext - 1, lo, 100000000);
+        st_scope.push(rv.var, Interval(Expr(static_cast<int32_t>(lo)),
+                                       Expr(static_cast<int32_t>(hi))));
     }
     for (const Expr &v : def.values()) {
         if (v.defined()) {
@@ -1284,12 +1336,13 @@ void accumulate_definition_box_required(const Definition &def,
 // Evaluates exact producer box extents via `Internal::box_required` over `consumer`'s IR
 // definitions when `consumer` is a non-extern Halide Func and all non-pinned bounds
 // simplify to finite constants.
-// Inputs: `dag`, `producer`, `consumer`, `consumer_box_extents`, `pinned_by_update_lhs`.
+// Inputs: `dag`, `producer`, `consumer`, `consumer_box_extents`, `fixed_rvar_extents`, `pinned_by_update_lhs`.
 // Side effects: writes `exact_ext_out` on success. Outputs: true if exact box succeeded.
 bool try_compute_exact_box_required(const DAGInfo &dag,
                                     const FuncNode &producer,
                                     const FuncNode &consumer,
                                     const std::vector<int64_t> &consumer_box_extents,
+                                    const std::map<std::string, int64_t> *fixed_rvar_extents,
                                     const std::vector<bool> &pinned_by_update_lhs,
                                     std::vector<int64_t> &exact_ext_out) {
     if (!consumer.func.get_contents().defined() || is_extern_func(consumer)) {
@@ -1299,9 +1352,11 @@ bool try_compute_exact_box_required(const DAGInfo &dag,
     Scope<Interval> scope = build_consumer_box_scope(dag, consumer, consumer_box_extents);
 
     Box merged;
-    accumulate_definition_box_required(consumer.func.definition(), producer.name, scope, merged);
+    accumulate_definition_box_required(
+        consumer.func.definition(), producer.name, scope, fixed_rvar_extents, merged);
     for (const Definition &upd : consumer.func.updates()) {
-        accumulate_definition_box_required(upd, producer.name, scope, merged);
+        accumulate_definition_box_required(
+            upd, producer.name, scope, fixed_rvar_extents, merged);
     }
     if (merged.size() != p_dims) {
         return false;
@@ -1379,11 +1434,13 @@ std::vector<int64_t> compute_affine_edge_box_fallback(
 // preferring exact `Internal::box_required` evaluation and falling back to affine `EdgeFootprint`s.
 // Inputs: `dag`, `producer`, `consumer`, `consumer_box_extents`.
 // Side effects: sets `*matched_out` (when non-null) to true iff a direct dependency was resolved.
-std::vector<int64_t> compute_direct_producer_box_extents(const DAGInfo &dag,
-                                                         const FuncNode &producer,
-                                                         const FuncNode &consumer,
-                                                         const std::vector<int64_t> &consumer_box_extents,
-                                                         bool *matched_out) {
+std::vector<int64_t> compute_direct_producer_box_extents(
+    const DAGInfo &dag,
+    const FuncNode &producer,
+    const FuncNode &consumer,
+    const std::vector<int64_t> &consumer_box_extents,
+    const std::map<std::string, int64_t> *fixed_rvar_extents,
+    bool *matched_out) {
     if (matched_out != nullptr) {
         *matched_out = false;
     }
@@ -1400,7 +1457,7 @@ std::vector<int64_t> compute_direct_producer_box_extents(const DAGInfo &dag,
 
     std::vector<int64_t> exact_ext;
     if (try_compute_exact_box_required(
-            dag, producer, consumer, consumer_box_extents, pinned_by_update_lhs, exact_ext)) {
+            dag, producer, consumer, consumer_box_extents, fixed_rvar_extents, pinned_by_update_lhs, exact_ext)) {
         if (matched_out != nullptr) {
             *matched_out = true;
         }
@@ -1413,13 +1470,15 @@ std::vector<int64_t> compute_direct_producer_box_extents(const DAGInfo &dag,
 
 }  // namespace
 
-std::vector<int64_t> compute_exact_producer_box_extents(const DAGInfo &dag,
-                                                        const FuncNode &producer,
-                                                        const FuncNode &consumer,
-                                                        const std::vector<int64_t> &consumer_box_extents) {
+std::vector<int64_t> compute_exact_producer_box_extents(
+    const DAGInfo &dag,
+    const FuncNode &producer,
+    const FuncNode &consumer,
+    const std::vector<int64_t> &consumer_box_extents,
+    const std::map<std::string, int64_t> *fixed_rvar_extents) {
     bool direct_matched = false;
     std::vector<int64_t> direct_res = compute_direct_producer_box_extents(
-        dag, producer, consumer, consumer_box_extents, &direct_matched);
+        dag, producer, consumer, consumer_box_extents, fixed_rvar_extents, &direct_matched);
     if (direct_matched) {
         return direct_res;
     }
@@ -1445,6 +1504,7 @@ std::vector<int64_t> compute_exact_producer_box_extents(const DAGInfo &dag,
             continue;
         }
         const FuncNode &v_node = dag.nodes[v];
+        const auto *v_rvar_extents = (v == c_idx) ? fixed_rvar_extents : nullptr;
         for (const std::string &u_name : v_node.producers) {
             const FuncNode *u_node = dag.find_node(u_name);
             if (u_node == nullptr || u_node->topo_index < p_idx || u_node->topo_index >= v) {
@@ -1452,7 +1512,7 @@ std::vector<int64_t> compute_exact_producer_box_extents(const DAGInfo &dag,
             }
             bool edge_ok = false;
             std::vector<int64_t> u_box = compute_direct_producer_box_extents(
-                dag, *u_node, v_node, boxes[v_slot], &edge_ok);
+                dag, *u_node, v_node, boxes[v_slot], v_rvar_extents, &edge_ok);
             if (!edge_ok) {
                 continue;
             }
@@ -1490,6 +1550,124 @@ uint64_t compute_box_bytes(const FuncNode &producer, const std::vector<int64_t> 
         return std::numeric_limits<uint64_t>::max();
     }
     return pts * bpp;
+}
+
+// Invariant 8 (Hardware-Parametric Warp-Lane Mapping) — Backend Capability Guard.
+// Approach: Checks whether `target` and `hw.gpu` support Halide's `ForType::GPULane`
+//   (`LowerWarpShuffles`), which requires fixed-width lockstep warp/SIMD-group shuffles.
+// Key Points:
+//   - Halide's `LowerWarpShuffles` supports `DeviceAPI::CUDA` and `DeviceAPI::Metal` on ARM
+//     (Apple Silicon 32-wide SIMD-groups); shader backends (`D3D12Compute`, `Vulkan`, `OpenCL`,
+//     `WebGPU`) assert against `ForType::GPULane` and instead use `GPUThread` + `Vectorize`.
+//   - Inputs: `target`, `hw`. Outputs: true if `gpu_lanes` is supported. Side effects: none.
+bool target_supports_gpu_lanes(const Target &target, const HardwareProfile &hw) {
+    if (hw.gpu.warp_or_simdgroup_width < 4) {
+        return false;
+    }
+    return target.has_feature(Target::CUDA) ||
+           (target.has_feature(Target::Metal) && target.arch == Target::ARM);
+}
+
+// Invariant 8 (Hardware-Parametric Vectorized Cooperative Staging) — Transaction Width Selector.
+// Approach: Computes the widest portable power-of-two vector lane width
+//   `v = floor(hw.gpu.max_vector_load_bytes / sizeof(T))` for cooperative `.in()` GPU staging.
+// Key Points:
+//   - Reads `hw.gpu.max_vector_load_bytes` directly from `HardwareProfile` rather than assuming
+//     a fixed 128-bit bus width, adapting across narrow mobile GPUs and wide server GPUs.
+//   - Caps shader-backend (`Vulkan`, `D3D12Compute`, `WebGPU`) vector types at 4 lanes (`vec4`/`float4`)
+//     to obey HLSL/GLSL/WGSL vector type limits, and requires `dim0_extent >= threads_x * v` so
+//     every active thread issues a full coalesced vector transaction.
+//   - Inputs: `node`, `target`, `hw`, `dim0_extent`, `threads_x`. Outputs: vector width `>= 1`.
+int compute_gpu_vector_load_lanes(const FuncNode &node,
+                                  const Target &target,
+                                  const HardwareProfile &hw,
+                                  int64_t dim0_extent,
+                                  int threads_x) {
+    const int elem_bytes = (std::max)(1, widest_output_type(node).bytes());
+    const int max_load_bytes = hw.gpu.max_vector_load_bytes > 0 ? hw.gpu.max_vector_load_bytes : 16;
+    int raw_lanes = max_load_bytes / elem_bytes;
+    const bool shader_vec4_cap = target.has_feature(Target::Vulkan) ||
+                                 target.has_feature(Target::D3D12Compute) ||
+                                 target.has_feature(Target::WebGPU);
+    if (shader_vec4_cap) {
+        raw_lanes = (std::min)(raw_lanes, 4);
+    } else {
+        raw_lanes = (std::min)(raw_lanes, 16);
+    }
+    int pow2_lanes = 1;
+    while (pow2_lanes * 2 <= raw_lanes) {
+        pow2_lanes *= 2;
+    }
+    const int eff_tx = (std::max)(1, threads_x);
+    while (pow2_lanes > 1 && dim0_extent < static_cast<int64_t>(eff_tx) * pow2_lanes) {
+        pow2_lanes /= 2;
+    }
+    return pow2_lanes;
+}
+
+// Invariant 7 (Coprime Stride Padding: `gcd(RowStride, N_banks_or_sets) = 1`) — Stride Synthesizer.
+// Approach: Synthesizes an `.align_storage(dim_0, modulus)` element stride that preserves vector
+//   and cache-line alignment while breaking power-of-two stride aliasing across GPU shared-memory
+//   banks (`hw.gpu.shared_memory_banks`) or CPU L1D cache sets (`hw.cache_hierarchy.l1d_set_stride_bytes`).
+// Key Points:
+//   - On GPU `GPUShared` 2D+ panels: rounds `box_extents[0]` up to quantum `Q = max(base_align_elems,
+//     shared_bank_width_bytes / sizeof(T))`; if bank stride `S_b = (E0 * sizeof(T)) / bank_width`
+//     has `gcd(S_b, N_banks) >= 4 * max(1, (Q * sizeof(T)) / bank_width)`, pads by `+Q` when
+//     fractional overhead `Q / E0 <= gtune.coprime_pad_max_overhead_ratio`.
+//   - On CPU 2D+ tiles/rings: rounds `box_extents[0]` up to cache-line quantum `Q_cl = max(base_align_elems,
+//     cache_line_bytes / sizeof(T))`; if byte stride `E0 * sizeof(T)` aliases L1D set stride
+//     (`gcd(stride_bytes, l1d_set_stride_bytes) >= l1d_set_stride_bytes / 2`), pads by `+Q_cl`
+//     (making row stride an odd number of cache lines, coprime to $2^k$ cache sets).
+//   - Inputs: `node`, `box_extents`, `is_gpu_shared`, `base_align_elems`, `hw`, `gtune`.
+//   - Outputs: alignment modulus in elements (`base_align_elems` when no padding is needed).
+int compute_coprime_stride_modulus(const FuncNode &node,
+                                   const std::vector<int64_t> &box_extents,
+                                   bool is_gpu_shared,
+                                   int base_align_elems,
+                                   const HardwareProfile &hw,
+                                   const GrammarTuningConfig &gtune) {
+    const int base_q = (std::max)(1, base_align_elems);
+    if (box_extents.size() < 2 || box_extents[1] < 2 || gtune.coprime_pad_max_overhead_ratio <= 0.0) {
+        return is_gpu_shared ? 0 : base_q;
+    }
+    const int elem_bytes = (std::max)(1, widest_output_type(node).bytes());
+    const int64_t raw_e0 = box_extents[0];
+    if (raw_e0 <= 0 || raw_e0 > 16384) {
+        return is_gpu_shared ? 0 : base_q;
+    }
+
+    if (is_gpu_shared) {
+        const int banks = hw.gpu.shared_memory_banks > 0 ? hw.gpu.shared_memory_banks : 32;
+        const int bank_bytes = hw.gpu.shared_bank_width_bytes > 0 ? hw.gpu.shared_bank_width_bytes : 4;
+        const int q = (std::max)(base_q, (std::max)(1, bank_bytes / elem_bytes));
+        const int64_t aligned_e0 = ((raw_e0 + q - 1) / q) * q;
+        if (aligned_e0 < 8) {
+            return 0;
+        }
+        const int64_t bank_stride = (aligned_e0 * elem_bytes) / bank_bytes;
+        const int64_t min_gcd = 4 * (std::max)(int64_t{1}, static_cast<int64_t>(q * elem_bytes) / bank_bytes);
+        if (bank_stride > 0 && std::gcd(bank_stride, static_cast<int64_t>(banks)) >= min_gcd &&
+            static_cast<double>(q) <= gtune.coprime_pad_max_overhead_ratio * static_cast<double>(aligned_e0)) {
+            return static_cast<int>(aligned_e0 + q);
+        }
+        return 0;
+    }
+
+    const int cl_bytes = hw.cache_hierarchy.cache_line_bytes > 0 ? hw.cache_hierarchy.cache_line_bytes : 64;
+    const uint64_t set_stride = hw.cache_hierarchy.l1d_set_stride_bytes > 0 ?
+                                    hw.cache_hierarchy.l1d_set_stride_bytes :
+                                    4096ULL;
+    const int q_cl = (std::max)(base_q, cl_bytes / elem_bytes);
+    const int64_t aligned_e0 = ((raw_e0 + q_cl - 1) / q_cl) * q_cl;
+    if (aligned_e0 < 32) {
+        return base_q;
+    }
+    const uint64_t row_bytes = static_cast<uint64_t>(aligned_e0) * static_cast<uint64_t>(elem_bytes);
+    if (set_stride >= 512 && std::gcd(row_bytes, set_stride) >= (set_stride / 2ULL) &&
+        static_cast<double>(q_cl) <= gtune.coprime_pad_max_overhead_ratio * static_cast<double>(aligned_e0)) {
+        return static_cast<int>(aligned_e0 + q_cl);
+    }
+    return base_q;
 }
 
 }  // namespace PGAS

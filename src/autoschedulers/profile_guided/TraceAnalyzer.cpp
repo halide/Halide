@@ -1146,28 +1146,6 @@ void pad_and_populate_input_buffers(std::vector<InferredArgument> &inferred,
             continue;
         }
         if (newly_allocated_inputs.count(ia.param.name()) > 0) {
-            if (!use_proxy_scale) {
-                const int num_dims = b.dimensions();
-                std::vector<int> mins(num_dims, 0);
-                std::vector<int> extents(num_dims, 1);
-                bool padded_any = false;
-                for (int d = 0; d < num_dims; ++d) {
-                    mins[d] = b.dim(d).min();
-                    extents[d] = b.dim(d).extent();
-                    if (extents[d] > 64 &&
-                        !ia.param.min_constraint(d).defined() &&
-                        !ia.param.extent_constraint(d).defined() &&
-                        !ia.param.stride_constraint(d).defined()) {
-                        mins[d] -= 32;
-                        extents[d] += 64;
-                        padded_any = true;
-                    }
-                }
-                if (padded_any) {
-                    b = allocate_shaped_buffer(b.type(), mins, extents, ia.param, ia.param.name());
-                    ia.param.set_buffer(b);
-                }
-            }
             populate_synthetic_buffer(b, ia.param.name(), seed);
         }
         io.input_buffers[ia.param.name()] = b;

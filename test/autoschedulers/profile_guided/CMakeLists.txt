@@ -128,3 +128,41 @@ target_include_directories(
 target_link_libraries(profile_guided_test_fuzz PRIVATE Halide::Plugin)
 
 add_halide_test(profile_guided_test_fuzz GROUPS profile_guided autoschedulers_cpu multithreaded)
+
+# 6. Multi-backend GPU codegen (CUDA, Metal, Vulkan, D3D12Compute, OpenCL, WebGPU) & live GPU test
+add_executable(profile_guided_test_gpu test_gpu.cpp)
+target_link_libraries(profile_guided_test_gpu PRIVATE Halide::Halide Halide::Tools ${CMAKE_DL_LIBS})
+add_dependencies(profile_guided_test_gpu Halide_ProfileGuided halide_pgas_worker)
+
+add_halide_test(
+    profile_guided_test_gpu
+    COMMAND profile_guided_test_gpu $<TARGET_FILE:Halide_ProfileGuided>
+    GROUPS profile_guided autoschedulers_cpu autoschedulers_gpu multithreaded
+)
+
+# 7. Python bindings test (full, JSON schedule_in/schedule_out replay, partial, and refine modes)
+if (WITH_PYTHON_BINDINGS)
+    if (Halide_TARGET MATCHES "webgpu")
+        message(WARNING "profile_guided_test_py is not supported with WebGPU.")
+    else ()
+        find_package(Python 3.12 REQUIRED COMPONENTS Interpreter Development.Module)
+
+        add_test(
+            NAME profile_guided_test_py
+            COMMAND
+                ${Halide_PYTHON_LAUNCHER} "$<TARGET_FILE:Python::Interpreter>"
+                "${CMAKE_CURRENT_SOURCE_DIR}/test.py" $<TARGET_FILE:Halide_ProfileGuided>
+        )
+
+        set(PGAS_PYTHONPATH "$<PATH:NORMAL_PATH,$<TARGET_FILE_DIR:Halide::Python>/..>")
+        list(TRANSFORM PGAS_PYTHONPATH PREPEND "PYTHONPATH=path_list_prepend:")
+
+        set_tests_properties(
+            profile_guided_test_py
+            PROPERTIES
+            DEPENDS profile_guided_test_end_to_end
+            LABELS "profile_guided;autoschedulers_cpu;autoschedulers_gpu;python"
+            ENVIRONMENT_MODIFICATION "${PGAS_PYTHONPATH}"
+        )
+    endif ()
+endif ()

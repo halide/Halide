@@ -37,8 +37,10 @@ struct CPUCandidateConfig {
     int vec_width_mult = 1;  // Multiplier k in k * natural_vector_size(T_stage)
     int tile_x = 0;          // 0 = 1D scanline; >0 = outer X-tile synthesized from F_outer(x)
     int tile_y = 32;         // Outer Y-strip/tile synthesized from F_outer(y)
-    int unroll_x = 1;        // Bounded by Live-SSA vector register cap
-    int unroll_y = 1;        // Bounded by Live-SSA vector register cap
+    int unroll_x = 1;        // Bounded by Live-SSA / accumulator register cap
+    int unroll_y = 1;        // Bounded by Live-SSA / accumulator register cap
+    int unroll_c = 1;        // Third-axis register accumulator tile factor
+    int rvar_chunk = 0;      // >0 splits dominant RVar into (ro, ri, rvar_chunk) for tile staging
     bool inner_permute_non_stride1 = false;
     bool transpose_tile_l1 = false;
     bool fuse_outer_parallel = true;
@@ -53,6 +55,9 @@ struct GPUCandidateConfig {
     int by = 16;
     int coarsen_x = 1;
     int coarsen_y = 1;
+    int rvar_chunk = 0;
+    bool stage_rvar_in_shared = false;
+    bool use_gpu_lanes = false;
     DominanceLatticeLevel lattice_level = DominanceLatticeLevel::OuterTileComputeAt;
     bool allow_inline = true;
     RDomStrategy rdom_strategy = RDomStrategy::RegisterAccum;
@@ -76,6 +81,9 @@ struct SimulatedLoop {
     bool is_rvar = false;
     bool constant_extent = false;
     int rvar_ordinal = -1;
+    std::string origin_rvar;
+    int64_t step_extent = 1;
+    int64_t total_extent_est = 1;
     LoopAnnotation annotation = LoopAnnotation::Serial;
 };
 
@@ -88,11 +96,16 @@ struct ScopeEntry {
     std::string func_name;
     std::string var_name;
     LoopAnnotation annotation = LoopAnnotation::Serial;
+    bool is_rvar = false;
+    std::string origin_rvar;
+    int64_t step_extent = 1;
+    int64_t trip_count_est = 1;
 
     bool operator==(const ScopeEntry &other) const {
         return func_name == other.func_name &&
                var_name == other.var_name &&
-               annotation == other.annotation;
+               annotation == other.annotation &&
+               is_rvar == other.is_rvar;
     }
 };
 
@@ -176,12 +189,32 @@ std::vector<int> synthesize_rfactor_splits(int64_t rvar_extent,
                                            int natural_v);
 
 // 5. Exact producer box extents via Halide's Internal::box_required over consumer loop intervals,
-//    accounting for multi-stage update LHS domains (BoundsInference union invariant).
-std::vector<int64_t> compute_exact_producer_box_extents(const DAGInfo &dag,
-                                                        const FuncNode &producer,
-                                                        const FuncNode &consumer,
-                                                        const std::vector<int64_t> &consumer_box_extents);
+//    accounting for multi-stage update LHS domains (BoundsInference union invariant) and optional
+//    enclosing consumer `RVar` slice bounds (`fixed_rvar_extents`).
+std::vector<int64_t> compute_exact_producer_box_extents(
+    const DAGInfo &dag,
+    const FuncNode &producer,
+    const FuncNode &consumer,
+    const std::vector<int64_t> &consumer_box_extents,
+    const std::map<std::string, int64_t> *fixed_rvar_extents = nullptr);
 uint64_t compute_box_bytes(const FuncNode &producer, const std::vector<int64_t> &box_extents);
+
+// 6. Hardware-parametric GPU warp-lane & coalesced vector-load transaction helpers (Invariant 8).
+bool target_supports_gpu_lanes(const Target &target, const HardwareProfile &hw);
+int compute_gpu_vector_load_lanes(const FuncNode &node,
+                                  const Target &target,
+                                  const HardwareProfile &hw,
+                                  int64_t dim0_extent,
+                                  int threads_x);
+
+// 7. Number-theoretic coprime stride padding modulus (Invariant 7) avoiding GPU shared-memory
+//    bank conflicts and CPU L1D power-of-two cache-set aliasing.
+int compute_coprime_stride_modulus(const FuncNode &node,
+                                   const std::vector<int64_t> &box_extents,
+                                   bool is_gpu_shared,
+                                   int base_align_elems,
+                                   const HardwareProfile &hw,
+                                   const GrammarTuningConfig &gtune);
 
 }  // namespace PGAS
 }  // namespace Autoscheduler

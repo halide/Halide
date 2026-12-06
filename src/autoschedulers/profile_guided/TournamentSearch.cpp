@@ -32,59 +32,9 @@ namespace {
 // Target Capability & Budget Helpers
 // -----------------------------------------------------------------------------
 
-// Returns true when `host_raw` supports every SIMD/ISA feature requested by `target`.
-bool host_supports_cpu_isa(const Target &target, const Target &host_raw) {
-    const Target host = host_raw.with_implied_features();
-    const Target req = target.with_implied_features();
-
-    static const Target::Feature kCheckedCpuFeatures[] = {
-        Target::SSE41,
-        Target::AVX,
-        Target::AVX2,
-        Target::AVXVNNI,
-        Target::FMA,
-        Target::FMA4,
-        Target::F16C,
-        Target::AVX512,
-        Target::AVX512_KNL,
-        Target::AVX512_Skylake,
-        Target::AVX512_Cannonlake,
-        Target::AVX512_SapphireRapids,
-        Target::AVX512_Zen4,
-        Target::AVX512_Zen5,
-        Target::AVX10_1,
-        Target::X86APX,
-        Target::ARMFp16,
-        Target::ARMDotProd,
-        Target::SVE,
-        Target::SVE2,
-        Target::SME2,
-        Target::HVX_128,
-        Target::RVV,
-        Target::VSX,
-    };
-
-    for (Target::Feature feat : kCheckedCpuFeatures) {
-        if (req.has_feature(feat) && !host.has_feature(feat)) {
-            return false;
-        }
-    }
-    return true;
-}
-
 // Returns true when `target` binaries can be JIT-compiled and executed on this host.
 bool can_execute_target_locally(const Target &target) {
-    const Target host = get_host_target();
-    if (target.os != host.os || target.arch != host.arch || target.bits != host.bits) {
-        return false;
-    }
-    if (!target.supported() || !host_supports_cpu_isa(target, host)) {
-        return false;
-    }
-    if (target.has_gpu_feature() || target.get_required_device_api() != DeviceAPI::None) {
-        return host_supports_target_device(target);
-    }
-    return true;
+    return can_host_jit_execute(target);
 }
 
 // Returns `target` stripped of profiling, bounds-query suppression, and tracing flags.
@@ -163,16 +113,16 @@ double compute_max_reduction_extent(const DAGInfo &dag) {
     return max_n_red;
 }
 
-// Returns true only when total estimated output bytes exceed 64 MB; smaller outputs
+// Returns true only when total estimated output bytes exceed `threshold_bytes`; smaller outputs
 // verify at full dimensions so wide ShiftInwards tiles never fail on tiny proxy extents.
-bool should_use_proxy_verification_bounds(const DAGInfo &dag) {
+bool should_use_proxy_verification_bounds(const DAGInfo &dag, uint64_t threshold_bytes) {
     uint64_t total_est_out_bytes = 0;
     for (const FuncNode &fn : dag.nodes) {
         if (fn.is_output) {
             total_est_out_bytes += static_cast<uint64_t>((std::max)(int64_t{0}, fn.estimated_root_bytes));
         }
     }
-    return total_est_out_bytes > (64ULL << 20);
+    return total_est_out_bytes > threshold_bytes;
 }
 
 // Zero-fills `buf`'s host allocation and marks host dirty when not device-dirty.
@@ -2005,7 +1955,7 @@ void propose_cegar_locality_repairs(const ScheduleTree &base_tree,
             continue;
         }
 
-        const int sub_factor = 16;
+        const int sub_factor = (std::max)(2, stune.cegar_l2_subtile_factor);
         if (node.root_bounds[0].extent_est >= static_cast<int64_t>(sp.factor * sub_factor * 2)) {
             ScheduleTree cand = base_tree;
             clear_compute_with_links(cand, node.name);
@@ -2248,10 +2198,150 @@ void propose_inward_fusion_neighbors(const ScheduleTree &base_tree,
     }
 }
 
-// Proposes placement transitions (outward recompute hoisting and inward consumer/RDom loop fusion)
-// when `node`'s placement is unlocked.
+// Invariant 5 (Per-Node Consumer LCA Ancestor-Chain Search) — Independent Producer Walker.
+// Approach: Decouples bottleneck producers from subgraph-uniform placement levels by proposing
+//   independent outward and inward `compute_at` steps across all legal loop scopes of the
+//   consumer stage (`xi/tx <-> xo/xti <-> yi <-> rvar/ro <-> par/bx <-> root`).
+// Key Points:
+//   - Enables mixed multi-level schedules (e.g., outer-tile `tx` reuse on upstream patch differences
+//     paired with inner-vector `x` accumulation on downstream reductions) without exponential
+//     combinatorial enumeration in Phase 2.
+//   - Every proposed neighbor is subsequently legalized via `enforce_schedule_legality` and
+//     filtered by `AnalyticalPruner` before surrogate ranking.
+void propose_lca_chain_placement_neighbors(const ScheduleTree &base_tree,
+                                           const DAGInfo &dag,
+                                           const FuncNode &node,
+                                           const Target &target,
+                                           std::vector<ProposedNeighbor> &out) {
+    if (node.is_output || node.is_extern || node.is_structural_cut) {
+        return;
+    }
+    const FuncScheduleSpec *orig = base_tree.find_func(node.name);
+    if (orig == nullptr || orig->placement == PlacementKind::ComputeInline) {
+        return;
+    }
+
+    if ((orig->placement == PlacementKind::ComputeAt ||
+         orig->placement == PlacementKind::StoreAtComputeAt) &&
+        !orig->compute_at_func.empty() &&
+        !orig->compute_at_var.empty()) {
+        const FuncScheduleSpec *cons = base_tree.find_func(orig->compute_at_func);
+        if (cons == nullptr) {
+            return;
+        }
+        for (const StageScheduleSpec &cst : cons->stages) {
+            const auto &rvars = cst.reorder_vars;
+            auto it = std::find(rvars.begin(), rvars.end(), orig->compute_at_var);
+            if (it == rvars.end()) {
+                continue;
+            }
+            const int cur_pos = static_cast<int>(std::distance(rvars.begin(), it));
+
+            // Propose outward steps along the consumer loop chain (reducing recomputation).
+            int outward_added = 0;
+            for (int k = cur_pos + 1; k < static_cast<int>(rvars.size()) && outward_added < 3; ++k) {
+                const std::string &outer_v = rvars[static_cast<size_t>(k)];
+                if (is_fused_source_var(cst, outer_v)) {
+                    continue;
+                }
+                const LoopAnnotation ann = get_loop_annotation(cst, outer_v);
+                if (ann == LoopAnnotation::Vectorize || ann == LoopAnnotation::GPULane) {
+                    continue;
+                }
+                ScheduleTree cand = base_tree;
+                clear_compute_with_links(cand, node.name);
+                if (FuncScheduleSpec *fs = cand.find_func(node.name)) {
+                    fs->placement = PlacementKind::ComputeAt;
+                    fs->compute_at_var = outer_v;
+                    fs->store_at_func.clear();
+                    fs->store_at_var.clear();
+                    fs->fold_storage.reset();
+                    fs->bound_extents.clear();
+                    fs->hoist_storage = !target.has_gpu_feature();
+                    fs->memory_type = target.has_gpu_feature() ? MemoryType::GPUShared : MemoryType::Auto;
+                    out.push_back(ProposedNeighbor{
+                        std::move(cand), node.subgraph_id, {node.name, orig->compute_at_func}, 0.0});
+                    ++outward_added;
+                }
+            }
+
+            // Propose inward steps along the consumer loop chain (shrinking live cache footprint).
+            int inward_added = 0;
+            for (int k = cur_pos - 1; k >= 0 && inward_added < 2; --k) {
+                const std::string &inner_v = rvars[static_cast<size_t>(k)];
+                if (is_fused_source_var(cst, inner_v)) {
+                    continue;
+                }
+                const LoopAnnotation ann = get_loop_annotation(cst, inner_v);
+                if (ann == LoopAnnotation::Vectorize || ann == LoopAnnotation::GPULane ||
+                    ann == LoopAnnotation::Unroll) {
+                    continue;
+                }
+                ScheduleTree cand = base_tree;
+                clear_compute_with_links(cand, node.name);
+                if (FuncScheduleSpec *fs = cand.find_func(node.name)) {
+                    fs->compute_at_var = inner_v;
+                    fs->bound_extents.clear();
+                    if (target.has_gpu_feature() && ann == LoopAnnotation::GPUThread) {
+                        fs->memory_type = MemoryType::Auto;
+                    } else if (fs->memory_type == MemoryType::Stack ||
+                               fs->memory_type == MemoryType::Register) {
+                        fs->memory_type = MemoryType::Auto;
+                    }
+                    out.push_back(ProposedNeighbor{
+                        std::move(cand), node.subgraph_id, {node.name, orig->compute_at_func}, 0.0});
+                    ++inward_added;
+                }
+            }
+            break;
+        }
+        return;
+    }
+
+    if (orig->placement == PlacementKind::ComputeRoot) {
+        const auto sites = collect_effective_read_sites(dag, base_tree, node.topo_index);
+        if (sites.empty()) {
+            return;
+        }
+        const int first_cons_idx = sites[0].first;
+        for (const auto &[c_idx, _] : sites) {
+            if (c_idx != first_cons_idx) {
+                return;
+            }
+        }
+        const std::string &cons_name = dag.nodes[first_cons_idx].name;
+        const FuncScheduleSpec *cons = base_tree.find_func(cons_name);
+        if (cons == nullptr || cons->placement == PlacementKind::ComputeInline ||
+            cons->stages.empty()) {
+            return;
+        }
+        for (int k = static_cast<int>(cons->stages[0].reorder_vars.size()) - 1; k >= 0; --k) {
+            const std::string &cand_v = cons->stages[0].reorder_vars[static_cast<size_t>(k)];
+            const LoopAnnotation ann = get_loop_annotation(cons->stages[0], cand_v);
+            if ((!target.has_gpu_feature() && ann == LoopAnnotation::Parallel) ||
+                (target.has_gpu_feature() && ann == LoopAnnotation::GPUBlock)) {
+                ScheduleTree cand = base_tree;
+                clear_compute_with_links(cand, node.name);
+                if (FuncScheduleSpec *fs = cand.find_func(node.name)) {
+                    fs->placement = PlacementKind::ComputeAt;
+                    fs->compute_at_func = cons_name;
+                    fs->compute_at_var = cand_v;
+                    fs->hoist_storage = !target.has_gpu_feature();
+                    fs->memory_type = target.has_gpu_feature() ? MemoryType::GPUShared : MemoryType::Auto;
+                    out.push_back(ProposedNeighbor{
+                        std::move(cand), node.subgraph_id, {node.name, cons_name}, 0.0});
+                }
+                break;
+            }
+        }
+    }
+}
+
+// Proposes placement transitions (outward recompute hoisting, inward consumer/RDom loop fusion,
+// and per-node LCA ancestor-chain steps) when `node`'s placement is unlocked.
 void propose_placement_and_rdom_neighbors(const ScheduleTree &base_tree,
                                           const ScheduleTree &baseline_tree,
+                                          const DAGInfo &dag,
                                           const FuncNode &node,
                                           const FuncProfileMetrics &metrics,
                                           const Target &target,
@@ -2261,6 +2351,7 @@ void propose_placement_and_rdom_neighbors(const ScheduleTree &base_tree,
                                 stune.cegar_recompute_ratio, out);
     propose_inward_fusion_neighbors(base_tree, node, metrics, target,
                                     stune.cegar_inward_max_growth, out);
+    propose_lca_chain_placement_neighbors(base_tree, dag, node, target, out);
 }
 
 // Varies `node`'s X-tile split factor by `{0.5x, 2x}`, returning the matched split index (or -1).
@@ -2628,7 +2719,7 @@ std::vector<ProposedNeighbor> build_ranked_coordinate_descent_neighbors(
             propose_cegar_locality_repairs(best_tree, node, metrics, target, hw, stune, alu_per_byte, raw_neighbors);
         }
         if (!lock_placement) {
-            propose_placement_and_rdom_neighbors(best_tree, baseline_tree, node, metrics, target, stune, raw_neighbors);
+            propose_placement_and_rdom_neighbors(best_tree, baseline_tree, dag, node, metrics, target, stune, raw_neighbors);
         }
         if (!lock_splits) {
             propose_tile_and_unroll_neighbors(best_tree, node, target, hw, raw_neighbors);
@@ -2642,6 +2733,8 @@ std::vector<ProposedNeighbor> build_ranked_coordinate_descent_neighbors(
 
     for (ProposedNeighbor &prop : raw_neighbors) {
         const int sg_id = std::clamp(prop.subgraph_id, 0, num_subgraphs - 1);
+        apply_rule4_hardware_binding_and_legality(
+            prop.tree, dag, &trace, target, hw, options.tuning.grammar);
         PruneDecision pd = evaluate_and_prune_subgraph(
             prop.tree, dag, trace, sg_id, target, hw, options.memory_limit_bytes, options.tuning);
         if (!pd.feasible) {
@@ -2860,7 +2953,8 @@ EquivalenceResult verify_numerical_equivalence(const Pipeline &reference_pipelin
             cand_pipe.set_jit_externs(jit_externs);
         }
 
-        const bool use_proxy = should_use_proxy_verification_bounds(dag);
+        const bool use_proxy = should_use_proxy_verification_bounds(
+            dag, options.tuning.search.equiv_proxy_threshold_bytes);
 
         PreparedPipelineIO ref_probe_io;
         {

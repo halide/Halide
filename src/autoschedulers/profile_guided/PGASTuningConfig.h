@@ -14,25 +14,73 @@ namespace PGAS {
 
 struct DAGTuningConfig {
     int default_spatial_extent = 1024;
+    int default_channel_extent = 3;
+    int default_batch_extent = 4;
+    int default_high_dim_extent = 16;
+    int small_let_unfold_max_nodes = 32;
+    int value_bounds_max_dag_nodes = 48;
+    int large_reduction_min_rdom_extent = 32;
     int multiscale_min_pyramid_depth = 3;
     int multiscale_min_cut_bytes = 16384;
+    int multiscale_cut_octave_stride = 2;
+    double multiscale_l2_fit_fraction = 0.50;
     int tiny_invariant_table_max_points = 256;
+    int tiny_table_consumer_ratio = 16;
     int large_dag_node_threshold = 50;
+    double large_dag_cut_l2_fraction = 0.50;
     int shared_helper_inline_max_ops = 20;
 };
 
 struct GrammarTuningConfig {
-    // Compiler AST tractability bound (prevents exponential LLVM compile time on chained inlining)
+    // Compiler AST tractability & inlining bounds
     int max_inlined_ast_ops = 64;
+    int inline_small_alu_ops = 8;
+    int inline_max_fanout = 2;
+    double sparse_inline_max_work_ratio = 1.0;
+
+    // Algebraic split, cache-segment & recomputation bounds
     int max_vector_multiple = 8;
     int max_splits_per_axis = 6;
     double parallel_deficit_core_mult = 2.0;
+    double l1d_budget_fraction = 0.75;
+    double l2_budget_fraction = 0.85;
+    double l2_smt_sharer_factor = 1.25;
+    double sliding_l1_segment_mult = 1.00;
+    double apron_checkpoint_max_ratio = 2.0;
+    int apron_checkpoint_min_points = 4096;
+    int coarse_recompute_min_points = 1024;
+    double coarse_recompute_multistage_ratio = 1.50;
+    int coarse_recompute_heavy_alu_ops = 16;
+    double coarse_recompute_heavy_ratio = 2.0;
+    double coarse_recompute_max_ratio = 4.0;
+    int gather_reorder_max_small_extent = 32;
 
-    // Physical dispatch/stack/workgroup boundaries
+    // Reduction RVar fusion, variance commutation & 2D/3D register-blocked micro-kernel bounds
+    double rvar_fusion_max_recompute_ratio = 1.50;
+    int rvar_stage_chunk_size = 16;
+    double register_accum_utilization_cap = 0.75;
+    int max_register_tile_dim = 4;
+    int small_rvar_unroll_max_extent = 8;
+    int small_rvar_unroll_product_cap = 36;
+    int max_unrolled_rvar_ast_ops = 4096;
+
+    // Specialization, multi-consumer cone splitting, coprime padding & edge staging bounds
+    int specialize_max_const_extent = 4;
+    int clone_in_max_consumers = 4;
+    double clone_in_max_recompute_ratio = 2.0;
+    double coprime_pad_max_overhead_ratio = 0.25;
+    double clamp_stage_min_saved_ops_per_byte = 1.0;
+
+    // Physical dispatch/stack/workgroup & GPU occupancy/staging boundaries
     int stack_alloc_max_bytes = 12288;
+    double stack_thread_fraction = 0.0625;
     int min_parallel_work_ops = 16384;
     double gpu_shared_utilization_cap = 0.75;
     int portable_gpu_max_workgroup = 256;
+    int gpu_thread_local_max_bytes = 256;
+    double gpu_thread_local_max_recompute = 1.25;
+    double gpu_min_blocks_per_sm = 2.0;
+    double gpu_shared_stage_min_reuse = 2.0;
 };
 
 struct PrunerTuningConfig {
@@ -43,9 +91,13 @@ struct PrunerTuningConfig {
     double tlb_utilization_cap = 0.80;
     double register_unroll_utilization_cap = 0.75;
     double register_total_utilization_cap = 0.85;
-    int max_rvar_unroll = 32;
+    int max_rvar_unroll = 64;
+    uint64_t stack_hard_cap_bytes = 32768;
 
-    // Physical barrier / dispatch overhead constants for Roofline lower-bound accounting
+    // Physical Roofline throughput & dispatch overhead parameters
+    double scatter_simd_penalty = 1.50;
+    double histogram_simd_penalty = 2.00;
+    double strided_load_simd_penalty = 1.25;
     double cpu_parallel_barrier_ns = 25000.0;
     double cpu_per_task_dispatch_ns = 150.0;
     double gpu_kernel_launch_ns = 5000.0;
@@ -86,10 +138,12 @@ struct SearchTuningConfig {
 
     // Recursive refinement cold-stage freeze share (< 5% of total runtime)
     double refine_freeze_share = 0.05;
+    int cegar_l2_subtile_factor = 16;
+    uint64_t equiv_proxy_threshold_bytes = 67108864ULL;
 
     double worker_per_cand_timeout_fraction = 0.55;
     double worker_per_cand_min_sec = 7.5;
-    double worker_per_cand_max_sec = 12.0;
+    double worker_per_cand_max_sec = 16.0;
     double skip_equiv_min_remaining_sec = 2.5;
 };
 

@@ -23,9 +23,11 @@
 #include <windows.h>
 #elif defined(__APPLE__)
 #include <dlfcn.h>
+#include <pthread.h>
 #include <sys/sysctl.h>
 #elif defined(__linux__)
 #include <dlfcn.h>
+#include <pthread.h>
 #include <unistd.h>
 #endif
 
@@ -148,7 +150,21 @@ SimdInfo probe_simd_from_target(const Target &t) {
     return simd;
 }
 
+uint64_t default_thread_stack_bytes_for_target(const Target &t) {
+    if (t.arch == Target::WebAssembly || t.arch == Target::Hexagon || t.os == Target::NoOS) {
+        return 262144ULL;  // 256 KiB embedded / Wasm default
+    }
+    if (t.os == Target::MacOS || t.os == Target::IOS) {
+        return 524288ULL;  // 512 KiB Darwin worker pthread default
+    }
+    if (t.os == Target::Windows || t.os == Target::Android) {
+        return 1048576ULL;  // 1 MiB PE / Bionic worker default
+    }
+    return 8388608ULL;  // 8 MiB Linux / BSD pthread default
+}
+
 void apply_target_cpu_defaults(const Target &t, HardwareProfile &hw) {
+    hw.core_topology.thread_stack_bytes = default_thread_stack_bytes_for_target(t);
     switch (t.arch) {
     case Target::X86: {
         const bool is_avx512 = (hw.simd.vector_bits >= 512);
@@ -156,6 +172,7 @@ void apply_target_cpu_defaults(const Target &t, HardwareProfile &hw) {
         hw.core_topology.efficiency_cores = 0;
         hw.core_topology.smt_threads_per_core = 2;
         hw.cache_hierarchy.l1d_bytes_per_core = is_avx512 ? 49152ULL : 32768ULL;
+        hw.cache_hierarchy.l1d_set_stride_bytes = 4096ULL;
         hw.cache_hierarchy.l2_bytes_per_core = 1048576ULL;
         hw.cache_hierarchy.l2_shared_across_cluster = false;
         hw.cache_hierarchy.cores_per_l2_cluster = 1;
@@ -171,6 +188,7 @@ void apply_target_cpu_defaults(const Target &t, HardwareProfile &hw) {
             hw.core_topology.efficiency_cores = 4;
             hw.core_topology.smt_threads_per_core = 1;
             hw.cache_hierarchy.l1d_bytes_per_core = 65536ULL;
+            hw.cache_hierarchy.l1d_set_stride_bytes = 8192ULL;
             hw.cache_hierarchy.l2_bytes_per_core = 4194304ULL;
             hw.cache_hierarchy.l2_shared_across_cluster = true;
             hw.cache_hierarchy.cores_per_l2_cluster = hw.core_topology.performance_cores;
@@ -478,6 +496,14 @@ HostCPUProbeData query_windows_host_cpu(const HardwareProfile &seed) {
     enumerate_windows_physical_cores(&cores, &min_eff_class, &max_eff_class);
     out.valid = summarize_windows_core_topology(
         cores, min_eff_class, max_eff_class, sys_info, &out.core_topology);
+    ULONG_PTR stack_low = 0;
+    ULONG_PTR stack_high = 0;
+    GetCurrentThreadStackLimits(&stack_low, &stack_high);
+    if (stack_high > stack_low && (stack_high - stack_low) >= 65536ULL) {
+        out.core_topology.thread_stack_bytes = static_cast<uint64_t>(stack_high - stack_low);
+    } else {
+        out.core_topology.thread_stack_bytes = 1048576ULL;
+    }
     probe_windows_cache_hierarchy(
         cores, min_eff_class, max_eff_class, out.core_topology.smt_threads_per_core, &out.cache_hierarchy);
     return out;
@@ -571,6 +597,14 @@ void probe_host_cpu_into(HardwareProfile &hw) {
     }
     if (sysctl_read_i64("hw.pagesize", &val) && val > 0) {
         hw.cache_hierarchy.page_size_bytes = static_cast<int>(val);
+    }
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) == 0) {
+        size_t stack_sz = 0;
+        if (pthread_attr_getstacksize(&attr, &stack_sz) == 0 && stack_sz >= 65536U) {
+            hw.core_topology.thread_stack_bytes = static_cast<uint64_t>(stack_sz);
+        }
+        pthread_attr_destroy(&attr);
     }
 }
 
@@ -734,6 +768,14 @@ void probe_host_cpu_into(HardwareProfile &hw) {
             hw.cache_hierarchy.slc_or_l3_bytes = bytes;
         }
     }
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) == 0) {
+        size_t stack_sz = 0;
+        if (pthread_attr_getstacksize(&attr, &stack_sz) == 0 && stack_sz >= 65536U) {
+            hw.core_topology.thread_stack_bytes = static_cast<uint64_t>(stack_sz);
+        }
+        pthread_attr_destroy(&attr);
+    }
 }
 
 #else
@@ -831,19 +873,37 @@ void apply_gpu_api_defaults(const Target &t, HardwareProfile &hw) {
         const double gflops =
             static_cast<double>(cus) * static_cast<double>(cuda_fp32_cores_per_sm(major, minor)) * 2.0 * 1.7;
         apply_fixed_gpu_preset(hw, cus, 32, 1024, 49152ULL, max_regs, bw_gbps, gflops);
+        hw.gpu.max_vector_load_bytes = 16;
+        hw.gpu.shared_memory_banks = 32;
+        hw.gpu.shared_bank_width_bytes = 4;
     } else if (t.has_feature(Target::Metal)) {
         const int cus = (t.os == Target::IOS) ? 6 : 16;
         const double bw_gbps = (t.os == Target::IOS) ? 68.0 : 150.0;
         const double gflops = static_cast<double>(cus) * 128.0 * 2.0 * 1.3;
         apply_fixed_gpu_preset(hw, cus, 32, 1024, 32768ULL, 128, bw_gbps, gflops);
+        hw.gpu.max_vector_load_bytes = 16;
+        hw.gpu.shared_memory_banks = 32;
+        hw.gpu.shared_bank_width_bytes = 4;
     } else if (t.has_feature(Target::Vulkan)) {
         apply_fixed_gpu_preset(hw, 32, 32, 1024, 32768ULL, 128, 320.0, 8192.0);
+        hw.gpu.max_vector_load_bytes = 16;
+        hw.gpu.shared_memory_banks = 32;
+        hw.gpu.shared_bank_width_bytes = 4;
     } else if (t.has_feature(Target::D3D12Compute)) {
         apply_fixed_gpu_preset(hw, 36, 32, 1024, 32768ULL, 128, 360.0, 9216.0);
+        hw.gpu.max_vector_load_bytes = 16;
+        hw.gpu.shared_memory_banks = 32;
+        hw.gpu.shared_bank_width_bytes = 4;
     } else if (t.has_feature(Target::OpenCL)) {
         apply_fixed_gpu_preset(hw, 24, 32, 512, 32768ULL, 128, 240.0, 4096.0);
+        hw.gpu.max_vector_load_bytes = 16;
+        hw.gpu.shared_memory_banks = 32;
+        hw.gpu.shared_bank_width_bytes = 4;
     } else if (t.has_feature(Target::WebGPU)) {
         apply_fixed_gpu_preset(hw, 16, 32, 256, 16384ULL, 128, 160.0, 2048.0);
+        hw.gpu.max_vector_load_bytes = 16;
+        hw.gpu.shared_memory_banks = 16;
+        hw.gpu.shared_bank_width_bytes = 4;
     }
 
     hw.memory_system.ridge_point_flops_per_byte =
@@ -1082,11 +1142,152 @@ void try_probe_cuda_device(HardwareProfile &hw) {
 
 #undef PGAS_CUDAAPI
 
+#if defined(_WIN32) && !defined(_WIN64)
+#define PGAS_CLAPI __stdcall
+#else
+#define PGAS_CLAPI
+#endif
+
+// Dynamically queries OpenCL runtime (`OpenCL.dll` / `libOpenCL.so`) for compute units,
+// workgroup thread limit, local shared memory, and clock rate when targeting OpenCL.
+// Inputs/Side effects: updates `hw.gpu` and `hw.memory_system` in place if an OpenCL GPU is present.
+void try_probe_opencl_device(HardwareProfile &hw) {
+    using ClInt = int32_t;
+    using ClUint = uint32_t;
+    using ClUlong = uint64_t;
+    using ClPlatformId = void *;
+    using ClDeviceId = void *;
+    using ClGetPlatformIDsFn = ClInt(PGAS_CLAPI *)(ClUint, ClPlatformId *, ClUint *);
+    using ClGetDeviceIDsFn = ClInt(PGAS_CLAPI *)(ClPlatformId, ClUlong, ClUint, ClDeviceId *, ClUint *);
+    using ClGetDeviceInfoFn = ClInt(PGAS_CLAPI *)(ClDeviceId, ClUint, size_t, void *, size_t *);
+
+#ifdef _WIN32
+    HMODULE mod = LoadLibraryA("OpenCL.dll");
+    if (!mod) {
+        return;
+    }
+    auto sym = [mod](const char *name) -> void * {
+        return reinterpret_cast<void *>(GetProcAddress(mod, name));
+    };
+#elif defined(__linux__) || defined(__APPLE__)
+    void *mod = nullptr;
+    const char *candidates[] = {
+#ifdef __APPLE__
+        "/System/Library/Frameworks/OpenCL.framework/OpenCL",
+#else
+        "libOpenCL.so.1",
+        "libOpenCL.so",
+#endif
+    };
+    for (const char *lib_name : candidates) {
+        mod = dlopen(lib_name, RTLD_LAZY | RTLD_LOCAL);
+        if (mod) {
+            break;
+        }
+    }
+    if (!mod) {
+        return;
+    }
+    auto sym = [mod](const char *name) -> void * {
+        return dlsym(mod, name);
+    };
+#else
+    return;
+#endif
+
+    auto get_platforms = reinterpret_cast<ClGetPlatformIDsFn>(sym("clGetPlatformIDs"));
+    auto get_devices = reinterpret_cast<ClGetDeviceIDsFn>(sym("clGetDeviceIDs"));
+    auto get_info = reinterpret_cast<ClGetDeviceInfoFn>(sym("clGetDeviceInfo"));
+    if (!get_platforms || !get_devices || !get_info) {
+        return;
+    }
+
+    constexpr ClUlong kClDeviceTypeGpu = 4ULL;
+    constexpr ClUint kClMaxComputeUnits = 0x1002U;
+    constexpr ClUint kClMaxWorkGroupSize = 0x1004U;
+    constexpr ClUint kClMaxClockFreqMHz = 0x100CU;
+    constexpr ClUint kClLocalMemSize = 0x1023U;
+
+    ClUint num_plats = 0;
+    if (get_platforms(0, nullptr, &num_plats) != 0 || num_plats == 0) {
+        return;
+    }
+    std::vector<ClPlatformId> plats((std::min)(num_plats, ClUint{8}), nullptr);
+    if (get_platforms(static_cast<ClUint>(plats.size()), plats.data(), &num_plats) != 0) {
+        return;
+    }
+
+    ClDeviceId best_dev = nullptr;
+    ClUint best_cus = 0;
+    for (ClPlatformId plat : plats) {
+        ClUint num_devs = 0;
+        if (!plat || get_devices(plat, kClDeviceTypeGpu, 0, nullptr, &num_devs) != 0 || num_devs == 0) {
+            continue;
+        }
+        std::vector<ClDeviceId> devs((std::min)(num_devs, ClUint{8}), nullptr);
+        if (get_devices(plat, kClDeviceTypeGpu, static_cast<ClUint>(devs.size()), devs.data(), &num_devs) != 0) {
+            continue;
+        }
+        for (ClDeviceId d : devs) {
+            ClUint cus = 0;
+            if (d && get_info(d, kClMaxComputeUnits, sizeof(cus), &cus, nullptr) == 0 && cus > best_cus) {
+                best_cus = cus;
+                best_dev = d;
+            }
+        }
+    }
+
+    if (!best_dev || best_cus == 0) {
+        return;
+    }
+
+    hw.gpu.present = true;
+    hw.gpu.compute_units = static_cast<int>(best_cus);
+
+    size_t max_wg = 0;
+    if (get_info(best_dev, kClMaxWorkGroupSize, sizeof(max_wg), &max_wg, nullptr) == 0 && max_wg >= 32) {
+        hw.gpu.max_threads_per_threadgroup = static_cast<int>((std::min)(max_wg, size_t{1024}));
+    }
+    ClUlong local_mem = 0;
+    if (get_info(best_dev, kClLocalMemSize, sizeof(local_mem), &local_mem, nullptr) == 0 && local_mem >= 16384) {
+        hw.gpu.threadgroup_memory_bytes = local_mem;
+    }
+    ClUint clock_mhz = 0;
+    if (get_info(best_dev, kClMaxClockFreqMHz, sizeof(clock_mhz), &clock_mhz, nullptr) == 0 && clock_mhz > 100) {
+        const double gflops = static_cast<double>(best_cus) * 64.0 * 2.0 * (static_cast<double>(clock_mhz) * 1e-3);
+        if (gflops > 50.0) {
+            hw.memory_system.peak_fp32_gflops = gflops;
+            hw.memory_system.ridge_point_flops_per_byte =
+                hw.memory_system.peak_fp32_gflops / (std::max)(1.0, hw.memory_system.sustained_dram_bw_gbps);
+        }
+    }
+}
+
+#undef PGAS_CLAPI
+
+// Refines Apple Silicon Metal GPU compute-unit and unified-memory roofline estimates from host CPU topology.
+void refine_host_metal_profile(HardwareProfile &hw) {
+#ifdef __APPLE__
+    if (hw.arch_family == "arm64" && hw.core_topology.performance_cores > 0) {
+        const int est_gpu_cores = (std::max)(8, hw.core_topology.performance_cores * 2);
+        hw.gpu.compute_units = est_gpu_cores;
+        hw.memory_system.sustained_dram_bw_gbps =
+            std::clamp(50.0 * static_cast<double>(hw.core_topology.performance_cores) / 2.0, 100.0, 800.0);
+        hw.memory_system.peak_fp32_gflops = static_cast<double>(est_gpu_cores) * 128.0 * 2.0 * 1.35;
+        hw.memory_system.ridge_point_flops_per_byte =
+            hw.memory_system.peak_fp32_gflops / hw.memory_system.sustained_dram_bw_gbps;
+    }
+#else
+    (void)hw;
+#endif
+}
+
 // Applies optional `"core_topology"` JSON fields into `*out`.
 void parse_core_topology_json(const std::map<std::string, JsonValue> &topo, CoreTopology *out) {
     json_read_int(topo, "core_topology", "performance_cores", 1, &out->performance_cores);
     json_read_int(topo, "core_topology", "efficiency_cores", 0, &out->efficiency_cores);
     json_read_int(topo, "core_topology", "smt_threads_per_core", 1, &out->smt_threads_per_core);
+    json_read_uint64(topo, "core_topology", "thread_stack_bytes", 65536, &out->thread_stack_bytes);
     json_read_string(topo, "core_topology", "scheduler_policy", &out->scheduler_policy);
 }
 
@@ -1103,6 +1304,9 @@ void parse_cache_hierarchy_json(const std::map<std::string, JsonValue> &cache,
                                 int performance_cores,
                                 CacheHierarchy *out) {
     json_read_uint64(cache, "cache_hierarchy", "l1d_bytes_per_core", 1, &out->l1d_bytes_per_core);
+    if (!json_read_uint64(cache, "cache_hierarchy", "l1d_set_stride_bytes", 64, &out->l1d_set_stride_bytes)) {
+        out->l1d_set_stride_bytes = (std::max)(uint64_t{4096}, out->l1d_bytes_per_core / 8ULL);
+    }
     json_read_uint64(cache, "cache_hierarchy", "l2_bytes_per_core", 1, &out->l2_bytes_per_core);
     json_read_bool(cache, "cache_hierarchy", "l2_shared_across_cluster", &out->l2_shared_across_cluster);
     const bool has_cluster_cores =
@@ -1138,6 +1342,9 @@ void parse_gpu_info_json(const std::map<std::string, JsonValue> &gpu, GPUInfo *o
     json_read_int(gpu, "gpu", "max_threads_per_threadgroup", 1, &out->max_threads_per_threadgroup);
     json_read_uint64(gpu, "gpu", "threadgroup_memory_bytes", 0, &out->threadgroup_memory_bytes);
     json_read_int(gpu, "gpu", "max_registers_per_thread", 1, &out->max_registers_per_thread);
+    json_read_int(gpu, "gpu", "max_vector_load_bytes", 1, &out->max_vector_load_bytes);
+    json_read_int(gpu, "gpu", "shared_memory_banks", 1, &out->shared_memory_banks);
+    json_read_int(gpu, "gpu", "shared_bank_width_bytes", 1, &out->shared_bank_width_bytes);
 }
 
 }  // namespace
@@ -1204,8 +1411,25 @@ HardwareProfile HardwareProfile::probe_for_target(const Target &target, bool all
 
     if (resolved.has_gpu_feature()) {
         apply_gpu_api_defaults(resolved, hw);
-        if (allow_host_probe && resolved.has_feature(Target::CUDA)) {
-            try_probe_cuda_device(hw);
+        if (allow_host_probe) {
+            if (resolved.has_feature(Target::CUDA)) {
+                try_probe_cuda_device(hw);
+            } else if (resolved.has_feature(Target::OpenCL)) {
+                try_probe_opencl_device(hw);
+            } else if (resolved.has_feature(Target::Metal)) {
+                refine_host_metal_profile(hw);
+            } else if (resolved.has_feature(Target::Vulkan) ||
+                       resolved.has_feature(Target::D3D12Compute)) {
+                // Refine compute-unit & clock estimates via CUDA/OpenCL driver probe when present on host.
+                try_probe_cuda_device(hw);
+                if (hw.gpu.compute_units <= 36) {
+                    try_probe_opencl_device(hw);
+                }
+                if (resolved.has_feature(Target::Vulkan) || resolved.has_feature(Target::D3D12Compute)) {
+                    // Preserve portable HLSL/SPIR-V shared-memory ceiling (32 KB).
+                    hw.gpu.threadgroup_memory_bytes = (std::min)(hw.gpu.threadgroup_memory_bytes, uint64_t{32768});
+                }
+            }
         }
     }
 
@@ -1221,6 +1445,7 @@ std::string HardwareProfile::to_json() const {
         << "    \"performance_cores\": " << core_topology.performance_cores << ",\n"
         << "    \"efficiency_cores\": " << core_topology.efficiency_cores << ",\n"
         << "    \"smt_threads_per_core\": " << core_topology.smt_threads_per_core << ",\n"
+        << "    \"thread_stack_bytes\": " << core_topology.thread_stack_bytes << ",\n"
         << "    \"scheduler_policy\": \"" << json_escape(core_topology.scheduler_policy) << "\"\n"
         << "  },\n"
         << "  \"simd\": {\n"
@@ -1231,6 +1456,7 @@ std::string HardwareProfile::to_json() const {
         << "  },\n"
         << "  \"cache_hierarchy\": {\n"
         << "    \"l1d_bytes_per_core\": " << cache_hierarchy.l1d_bytes_per_core << ",\n"
+        << "    \"l1d_set_stride_bytes\": " << cache_hierarchy.l1d_set_stride_bytes << ",\n"
         << "    \"l2_bytes_per_core\": " << cache_hierarchy.l2_bytes_per_core << ",\n"
         << "    \"l2_shared_across_cluster\": " << (cache_hierarchy.l2_shared_across_cluster ? "true" : "false") << ",\n"
         << "    \"cores_per_l2_cluster\": " << cache_hierarchy.cores_per_l2_cluster << ",\n"
@@ -1250,7 +1476,10 @@ std::string HardwareProfile::to_json() const {
         << "    \"warp_or_simdgroup_width\": " << gpu.warp_or_simdgroup_width << ",\n"
         << "    \"max_threads_per_threadgroup\": " << gpu.max_threads_per_threadgroup << ",\n"
         << "    \"threadgroup_memory_bytes\": " << gpu.threadgroup_memory_bytes << ",\n"
-        << "    \"max_registers_per_thread\": " << gpu.max_registers_per_thread << "\n"
+        << "    \"max_registers_per_thread\": " << gpu.max_registers_per_thread << ",\n"
+        << "    \"max_vector_load_bytes\": " << gpu.max_vector_load_bytes << ",\n"
+        << "    \"shared_memory_banks\": " << gpu.shared_memory_banks << ",\n"
+        << "    \"shared_bank_width_bytes\": " << gpu.shared_bank_width_bytes << "\n"
         << "  }\n"
         << "}\n";
     return oss.str();

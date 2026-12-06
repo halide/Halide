@@ -144,6 +144,10 @@ void normalize_func_placement_and_storage(int func_index,
             spec = build_safe_root_func_spec(node, trace, target, hw, gtune);
             return;
         }
+        const SharedStageInSpec keep_shared_in =
+            (node.is_wrapper && node.producers.empty()) ?
+                spec.shared_stage_in :
+                SharedStageInSpec{};
         spec.stages.clear();
         spec.compute_at_func.clear();
         spec.compute_at_var.clear();
@@ -155,6 +159,7 @@ void normalize_func_placement_and_storage(int func_index,
         spec.align_dim_var.clear();
         spec.align_modulus = 0;
         spec.fold_storage = std::nullopt;
+        spec.shared_stage_in = keep_shared_in;
         spec.compute_with_func.clear();
         spec.compute_with_var.clear();
         spec.tile_x = 1;
@@ -301,9 +306,23 @@ bool verify_lca_scope_and_sanitize_gpu_nesting(
                 inside_gpu_thread = true;
             }
         }
-        if (inside_gpu_thread && spec.memory_type == MemoryType::GPUShared) {
-            spec.memory_type = MemoryType::Auto;
+        if (inside_gpu_thread && spec.memory_type != MemoryType::Register) {
+            // Non-register allocations inside `GPUThread` force per-thread global scratch allocations on GPU.
+            return false;
         }
+        if (spec.memory_type == MemoryType::GPUShared && lcp[comp_pos].is_rvar) {
+            const FuncNode *rv_owner = dag.find_node(lcp[comp_pos].func_name);
+            if (!rv_owner || rv_owner->topo_index < 0 ||
+                rv_owner->topo_index >= static_cast<int>(tree.funcs.size())) {
+                return false;
+            }
+            const FuncScheduleSpec &rv_spec = tree.funcs[rv_owner->topo_index];
+            if (rv_spec.placement != PlacementKind::ComputeRoot &&
+                rv_spec.memory_type != MemoryType::Register) {
+                return false;
+            }
+        }
+        spec.never_partition_all = true;
         for (StageScheduleSpec &st : spec.stages) {
             for (LoopBinding &lb : st.bindings) {
                 if (inside_gpu_block && lb.annotation == LoopAnnotation::GPUBlock) {
@@ -360,11 +379,31 @@ bool are_func_stages_valid(const FuncNode &node,
         int n_blocks = 0;
         int n_threads = 0;
         bool seen_cpu_par = false;
+        bool seen_gpu_block = false;
+        bool seen_gpu_thread = false;
+        bool seen_non_thread_after_thread = false;
         for (const SimulatedLoop &sl : sim.inner_to_outer) {
-            if (sl.annotation == LoopAnnotation::GPUBlock) {
+            const bool is_blk = (sl.annotation == LoopAnnotation::GPUBlock);
+            const bool is_thr = (sl.annotation == LoopAnnotation::GPUThread ||
+                                 sl.annotation == LoopAnnotation::GPULane);
+            if (is_blk) {
                 ++n_blocks;
-            } else if (sl.annotation == LoopAnnotation::GPUThread) {
+                seen_gpu_block = true;
+            } else if (is_thr) {
                 ++n_threads;
+                if (seen_gpu_block || seen_non_thread_after_thread) {
+                    // GPUThread cannot appear outside GPUBlock or have Serial loops sandwiched between GPUThread loops.
+                    return false;
+                }
+                seen_gpu_thread = true;
+            } else {
+                if (is_gpu && seen_gpu_block) {
+                    // Non-GPUBlock loops outside or sandwiched between GPUBlock loops violate Halide's GPU nesting rules.
+                    return false;
+                }
+                if (is_gpu && seen_gpu_thread) {
+                    seen_non_thread_after_thread = true;
+                }
             }
             if (!is_gpu) {
                 if (sl.annotation == LoopAnnotation::Parallel) {
@@ -420,7 +459,9 @@ void validate_or_rebuild_func_stages(const FuncNode &node,
         std::vector<ScopeEntry> path = enclosing_prefix;
         if (sim.valid) {
             for (int k = static_cast<int>(sim.inner_to_outer.size()) - 1; k >= 0; --k) {
-                path.push_back({node.name, sim.inner_to_outer[k].var, sim.inner_to_outer[k].annotation});
+                const SimulatedLoop &sl = sim.inner_to_outer[k];
+                path.push_back({node.name, sl.var, sl.annotation,
+                                sl.is_rvar, sl.origin_rvar, sl.step_extent, sl.total_extent_est});
             }
         }
         out_scopes[s] = std::move(path);
@@ -587,7 +628,7 @@ FuncScheduleSpec build_safe_root_func_spec(const FuncNode &node,
     gpu_base.rdom_strategy = RDomStrategy::RegisterAccum;
 
     apply_rule2_canonical_tiling(spec, node, trace, target, hw, cpu_base, gpu_base, gtune);
-    apply_rule3_rdom_decomposition(spec, node, trace, target, hw, cpu_base, gpu_base);
+    apply_rule3_rdom_decomposition(spec, node, trace, target, hw, cpu_base, gpu_base, gtune);
     return spec;
 }
 
@@ -626,6 +667,70 @@ void apply_rule4_hardware_binding_and_legality(ScheduleTree &tree,
 
     for (int i = 0; i < n_funcs; ++i) {
         FuncScheduleSpec &sa = tree.funcs[i];
+        if (sa.shared_stage_in.enabled) {
+            bool valid_si = !is_extern_func(dag.nodes[i]);
+            const FuncNode *cons_n = valid_si ? dag.find_node(sa.shared_stage_in.consumer_func) : nullptr;
+            if (!cons_n || cons_n->topo_index == i || is_extern_func(*cons_n) ||
+                tree.funcs[cons_n->topo_index].placement == PlacementKind::ComputeInline) {
+                valid_si = false;
+            } else {
+                const bool is_gpu = target.has_gpu_feature();
+                bool found_scope = false;
+                for (const auto &spath : stage_scopes[cons_n->topo_index]) {
+                    bool seen_outer = !is_gpu;
+                    bool seen_inner_vec_or_thread = false;
+                    for (const ScopeEntry &se : spath) {
+                        if (is_gpu && se.annotation == LoopAnnotation::GPUBlock) {
+                            seen_outer = true;
+                        }
+                        if ((is_gpu && (se.annotation == LoopAnnotation::GPUThread ||
+                                        se.annotation == LoopAnnotation::GPULane)) ||
+                            (!is_gpu && se.annotation == LoopAnnotation::Vectorize)) {
+                            seen_inner_vec_or_thread = true;
+                        }
+                        if (se.func_name == cons_n->name &&
+                            se.var_name == sa.shared_stage_in.compute_at_var &&
+                            seen_outer && !seen_inner_vec_or_thread) {
+                            found_scope = true;
+                            break;
+                        }
+                    }
+                    if (found_scope) {
+                        break;
+                    }
+                }
+                valid_si = found_scope;
+            }
+            if (!valid_si) {
+                sa.shared_stage_in = SharedStageInSpec{};
+            }
+        }
+
+        if (!sa.specializations.empty()) {
+            // Prune output `.specialize()` on multi-subgraph pipelines (`> 2` subgraphs) or when
+            // multi-stage reductions are computed inside `sa` so specialization never clones large
+            // nested kernels across $2^k$ LLVM codegen branches.
+            bool suppress_spec = !sa.compute_with_func.empty() || dag.subgraphs.size() > 2;
+            if (!suppress_spec) {
+                for (int j = 0; j < n_funcs; ++j) {
+                    if (j == i || num_func_stages(dag.nodes[j]) < 2) {
+                        continue;
+                    }
+                    const FuncScheduleSpec &child = tree.funcs[j];
+                    if ((child.placement == PlacementKind::ComputeAt ||
+                         child.placement == PlacementKind::StoreAtComputeAt) &&
+                        !stage_scopes[j].empty() && !stage_scopes[j][0].empty() &&
+                        stage_scopes[j][0][0].func_name == dag.nodes[i].name) {
+                        suppress_spec = true;
+                        break;
+                    }
+                }
+            }
+            if (suppress_spec) {
+                sa.specializations.clear();
+            }
+        }
+
         if (sa.compute_with_func.empty() ||
             is_valid_compute_with_pair(dag, tree, trace, i, sa)) {
             continue;

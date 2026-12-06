@@ -92,6 +92,11 @@ CandidateRunResult evaluate_candidate_in_process(const Pipeline &pipeline,
                                                  int isolated_subgraph_id = -1,
                                                  bool reuse_bound_inputs = false);
 
+// Returns true when `target` can be JIT-compiled and executed on the local host
+// (verifying OS/arch/ABI, CPU ISA extensions, and GPU/accelerator runtime availability
+// without aborting on unsupported cross-target device runtimes).
+bool can_host_jit_execute(const Target &target, std::string *reason_out = nullptr);
+
 // Evaluates a batch of candidates while amortizing pipeline serialization, worker
 // process startup, and input bounds inference across the entire batch. Preserves
 // full OS worker isolation and flushes per-candidate results incrementally so

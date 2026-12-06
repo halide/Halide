@@ -290,6 +290,47 @@ bool is_oom_error_text(const std::string &msg) {
            contains_case_insensitive(msg, "bad_alloc");
 }
 
+// Checks whether any shared library in `candidates` (or `env_override`) is loadable on this host
+// without triggering Halide's `JITModule` `user_assert` / `internal_error` paths.
+bool is_any_shared_lib_loadable(const char *env_override,
+                                std::initializer_list<const char *> candidates) {
+    auto can_load_one = [](const char *name) -> bool {
+        if (!name || name[0] == '\0') {
+            return false;
+        }
+#ifdef _WIN32
+        HMODULE m = LoadLibraryA(name);
+        if (m) {
+            FreeLibrary(m);
+            return true;
+        }
+        return false;
+#else
+        void *h = dlopen(name, RTLD_LAZY);
+        if (h) {
+            dlclose(h);
+            return true;
+        }
+        return false;
+#endif
+    };
+
+    if (env_override && env_override[0] != '\0') {
+        const char *env_val = std::getenv(env_override);
+        if (env_val && env_val[0] != '\0' && can_load_one(env_val)) {
+            return true;
+        }
+    }
+    for (const char *lib : candidates) {
+        if (can_load_one(lib)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+}  // namespace
+
 bool can_host_jit_execute(const Target &target, std::string *reason_out) {
     const Target host = get_host_target();
     const Target base = target.has_unknowns() ? host : target;
@@ -299,6 +340,52 @@ bool can_host_jit_execute(const Target &target, std::string *reason_out) {
             *reason_out = "Target '" + base.to_string() +
                           "' cannot be JIT-executed on host '" + host.to_string() +
                           "' (OS/arch/bits mismatch; configure autoscheduler.exec_hook for remote execution)";
+        }
+        return false;
+    }
+
+    if (!base.supported()) {
+        if (reason_out) {
+            *reason_out = "Target '" + base.to_string() + "' is not supported by linked LLVM";
+        }
+        return false;
+    }
+
+#if !defined(__APPLE__)
+    if (base.has_feature(Target::Metal)) {
+        if (reason_out) {
+            *reason_out = "Metal JIT execution is only supported on macOS/iOS hosts";
+        }
+        return false;
+    }
+#endif
+
+#if !defined(_WIN32)
+    if (base.has_feature(Target::D3D12Compute)) {
+        if (reason_out) {
+            *reason_out = "D3D12Compute JIT execution is only supported on Windows hosts";
+        }
+        return false;
+    }
+#endif
+
+    if (base.has_feature(Target::WebGPU) &&
+        !is_any_shared_lib_loadable("HL_WEBGPU_NATIVE_LIB",
+                                    {"webgpu_dawn.dll", "wgpu.dll",
+                                     "libwebgpu_dawn.so", "libwebgpu_dawn.dylib",
+                                     "libwgpu.so", "libwgpu.dylib"})) {
+        if (reason_out) {
+            *reason_out = "Native WebGPU runtime library not found on host";
+        }
+        return false;
+    }
+
+    if (base.has_feature(Target::Vulkan) &&
+        !is_any_shared_lib_loadable("HL_VK_LOADER_LIB",
+                                    {"vulkan-1.dll", "libvulkan.so.1", "libvulkan.so",
+                                     "libvulkan.1.dylib", "libvulkan.dylib", "libMoltenVK.dylib"})) {
+        if (reason_out) {
+            *reason_out = "Vulkan loader library not found on host";
         }
         return false;
     }
@@ -374,6 +461,8 @@ bool can_host_jit_execute(const Target &target, std::string *reason_out) {
 
     return true;
 }
+
+namespace {
 
 // -----------------------------------------------------------------------------
 // Windows high-resolution 1 ms timer guard & Out-of-band LLC cache scrubber
@@ -1734,7 +1823,7 @@ bool prepare_candidate_execution_pipeline(const Pipeline &pipeline,
     configure_runner_handlers(exec_out->active_pipe, exec_out->ctx, options.memory_limit_bytes);
 
     exec_out->io = prepare_pipeline_io(
-        exec_out->active_pipe, active_dag, exec_out->run_target, options, /*use_proxy_scale=*/false);
+        exec_out->active_pipe, active_dag, base_target, options, /*use_proxy_scale=*/false);
 
     if (exec_out->ctx.had_error.load(std::memory_order_acquire) ||
         exec_out->ctx.out_of_memory.load(std::memory_order_relaxed)) {
@@ -1867,7 +1956,17 @@ bool execute_calibrated_timing_epochs(PreparedCandidateExecution &exec,
     ScopedProfilerSleepTime sleep_guard(prof_state, lock_state, unlock_state, sleep_us);
 
     double t1_sec = 0.0;
-    if (!run_warmup_calibration(exec, output_realization, num_warmups, &t1_sec)) {
+    const bool warmup_ok = run_warmup_calibration(exec, output_realization, num_warmups, &t1_sec);
+    if (prof_state && prof_state->instances != nullptr) {
+        if (lock_state && unlock_state) {
+            lock_state(prof_state);
+            prof_state->instances = nullptr;
+            unlock_state(prof_state);
+        } else {
+            prof_state->instances = nullptr;
+        }
+    }
+    if (!warmup_ok) {
         return finalize_runner_failure(exec.ctx, result_out);
     }
 
@@ -1931,7 +2030,8 @@ void evaluate_batch_in_process(const Pipeline &pipeline,
             collect_profile_counters, isolated_subgraph_id,
             /*reuse_bound_inputs=*/share_full_inputs);
         if (!(*results)[i].succeeded && share_full_inputs &&
-            (contains_case_insensitive((*results)[i].error_message, "beyond the min") ||
+            (contains_case_insensitive((*results)[i].error_message, "before the min") ||
+             contains_case_insensitive((*results)[i].error_message, "beyond the min") ||
              contains_case_insensitive((*results)[i].error_message, "beyond the max"))) {
             shared_guard.restore();
             shared_guard = ScopedParameterBindings(pipeline);
@@ -2126,12 +2226,38 @@ CandidateRunResult evaluate_candidate_in_process(const Pipeline &pipeline,
     try {
         ScopedHighResTimer timer_guard;
         PreparedCandidateExecution exec;
+        // Declared after `exec` so `halide_profiler_reset()` always runs *before* `~exec` unmaps
+        // the candidate's `JITModule` string constants (including on warmup/bounds error paths).
+        struct ScopedProfilerCleanup {
+            Target run_target;
+            bool active = false;
+            ~ScopedProfilerCleanup() {
+                if (!active) {
+                    return;
+                }
+                using GetStateFn = halide_profiler_state *(*)();
+                if (auto gs = reinterpret_cast<GetStateFn>(
+                        JITSharedRuntime::find_symbol(run_target, "halide_profiler_get_state"))) {
+                    if (halide_profiler_state *st = gs()) {
+                        st->instances = nullptr;
+                    }
+                }
+                using ResetFn = void (*)();
+                if (auto fn = reinterpret_cast<ResetFn>(
+                        JITSharedRuntime::find_symbol(run_target, "halide_profiler_reset"))) {
+                    fn();
+                }
+            }
+        } profiler_cleanup;
+
         if (!prepare_candidate_execution_pipeline(
                 pipeline, candidate, dag, target, hw, options,
                 collect_profile_counters, isolated_subgraph_id, reuse_bound_inputs,
                 &exec, &result)) {
             return result;
         }
+        profiler_cleanup.run_target = exec.run_target;
+        profiler_cleanup.active = collect_profile_counters;
 
         execute_calibrated_timing_epochs(exec, hw, options, collect_profile_counters, &result);
         return result;

@@ -6,6 +6,7 @@
 #include "PGASTuningConfig.h"
 #include "RuleGenerator.h"
 #include "RuleHelpers.h"
+#include "RulePlacement.h"
 #include "ScheduleCache.h"
 #include "ScheduleEmitter.h"
 #include "ScheduleTree.h"
@@ -359,8 +360,9 @@ bool test_dag_tracer_grammar_pruner_and_cache() {
         winners.push_back(ranked.front());
     }
     ScheduleTree grafted = graft_subgraph_schedules(dag, winners);
-    std::string serialized = grafted.serialize_text();
-    ScheduleTree deserialized = ScheduleTree::deserialize_text(serialized);
+    std::string serialized = grafted.to_json();
+    PGAS_CHECK(serialized.find("\"format\": \"halide_pgas_schedule_tree\"") != std::string::npos);
+    ScheduleTree deserialized = ScheduleTree::parse_json(serialized);
     PGAS_CHECK(deserialized.structural_hash() == grafted.structural_hash());
 
     std::string cpp_body = emit_schedule_source(grafted, dag, target, "Unit test schedule");
@@ -386,16 +388,489 @@ bool test_dag_tracer_grammar_pruner_and_cache() {
     PGAS_CHECK(loaded_src == cpp_body);
     std::filesystem::remove_all(tmp_cache);
 
-    // Also verify GPU grammar & pruner produces valid ScheduleTrees for CUDA targets.
-    Target gpu_target("x86-64-linux-avx2-cuda-cuda_capability_80");
-    HardwareProfile gpu_hw = HardwareProfile::probe_for_target(gpu_target);
-    DAGInfo gpu_dag = analyze_dag(p, gpu_target, gpu_hw);
-    for (size_t s = 0; s < gpu_dag.subgraphs.size(); ++s) {
-        auto gpu_cands = enumerate_subgraph_candidates(
-            gpu_dag, TraceReport{}, static_cast<int>(s), gpu_target, gpu_hw, 8, opts.seed);
-        auto gpu_ranked = filter_and_rank_candidates(
-            std::move(gpu_cands), gpu_dag, TraceReport{}, static_cast<int>(s), gpu_target, gpu_hw, 4, 0);
-        PGAS_CHECK(!gpu_ranked.empty());
+    // Verify GPU grammar & pruner across all 6 GPU backends (CUDA, Metal, Vulkan, D3D12, OpenCL, WebGPU).
+    const char *const gpu_target_strs[] = {
+        "x86-64-linux-avx2-cuda-cuda_capability_80",
+        "arm-64-macos-metal",
+        "x86-64-linux-avx2-vulkan",
+        "x86-64-windows-avx2-d3d12compute",
+        "x86-64-linux-avx2-opencl",
+        "wasm-32-wasmrt-wasm_simd128-webgpu",
+    };
+    for (const char *ts : gpu_target_strs) {
+        Target gpu_target(ts);
+        HardwareProfile gpu_hw = HardwareProfile::probe_for_target(gpu_target, /*allow_host_probe=*/false);
+        PGAS_CHECK(gpu_hw.gpu.present && gpu_hw.gpu.compute_units >= 1);
+        DAGInfo gpu_dag = analyze_dag(p, gpu_target, gpu_hw);
+        for (size_t s = 0; s < gpu_dag.subgraphs.size(); ++s) {
+            auto gpu_cands = enumerate_subgraph_candidates(
+                gpu_dag, TraceReport{}, static_cast<int>(s), gpu_target, gpu_hw, 8, opts.seed);
+            auto gpu_ranked = filter_and_rank_candidates(
+                std::move(gpu_cands), gpu_dag, TraceReport{}, static_cast<int>(s), gpu_target, gpu_hw, 4, 0);
+            PGAS_CHECK(!gpu_ranked.empty());
+        }
+    }
+
+    return true;
+}
+
+bool test_rvar_fusion_l2_segments_and_sparse_inline() {
+    Target target = get_jit_target_from_environment();
+    HardwareProfile hw = HardwareProfile::probe_for_target(target);
+
+    // 1. 4D patch reduction motif (4.1): verify `d_blur` attaches inside `accum`'s `RVar` loop
+    //    and slices `(dx, dy)` box extents from 7x7 down to 1x1.
+    Buffer<float, 3> patch_in(128, 128, 3);
+    patch_in.fill(0.5f);
+    Var x("x"), y("y"), c("c"), dx("dx"), dy("dy");
+    Func clamped = BoundaryConditions::repeat_edge(patch_in);
+    Func d_raw("d_raw"), d_blur("d_blur"), accum("accum"), out("out_nlm");
+    d_raw(x, y, dx, dy) = (clamped(x, y, 0) - clamped(x + dx, y + dy, 0)) *
+                          (clamped(x, y, 0) - clamped(x + dx, y + dy, 0));
+    RDom rp(-1, 3, "rp");
+    d_blur(x, y, dx, dy) = 0.0f;
+    d_blur(x, y, dx, dy) += d_raw(x + rp, y, dx, dy);
+
+    RDom rs(-3, 7, -3, 7, "rs");
+    accum(x, y, c) = 0.0f;
+    accum(x, y, c) += d_blur(x, y, rs.x, rs.y) * clamped(x + rs.x, y + rs.y, c);
+    out(x, y, c) = accum(x, y, c);
+    out.set_estimates({{0, 128}, {0, 128}, {0, 3}});
+
+    Pipeline p_nlm(out);
+    DAGInfo dag_nlm = analyze_dag(p_nlm, target, hw);
+    const FuncNode *accum_node = dag_nlm.find_node("accum");
+    const FuncNode *dblur_node = dag_nlm.find_node("d_blur");
+    PGAS_CHECK(accum_node != nullptr && dblur_node != nullptr);
+    PGAS_CHECK(accum_node->stages.size() >= 2 && accum_node->stages[1].has_rvar_bound_producer);
+
+    std::map<std::string, int64_t> fixed_rv = {{accum_node->stages[1].rvars[0].var, 1},
+                                               {accum_node->stages[1].rvars[1].var, 1}};
+    auto sliced_box = compute_exact_producer_box_extents(
+        dag_nlm, *dblur_node, *accum_node, {32, 16, 3}, &fixed_rv);
+    PGAS_CHECK(sliced_box.size() == 4 && sliced_box[2] == 1 && sliced_box[3] == 1);
+
+    auto nlm_cands = enumerate_subgraph_candidates(dag_nlm, TraceReport{}, 0, target, hw, 16, 1337);
+    bool found_rvar_compute_at = false;
+    for (const ScheduleTree &cand : nlm_cands) {
+        const FuncScheduleSpec *dbs = cand.find_func("d_blur");
+        if (dbs && dbs->placement == PlacementKind::ComputeAt &&
+            dbs->compute_at_func == "accum" &&
+            dbs->compute_at_var.find("rs") != std::string::npos) {
+            found_rvar_compute_at = true;
+            break;
+        }
+    }
+    PGAS_CHECK(found_rvar_compute_at);
+
+    // 2. Sparse-domain work-reducing inline motif (4.4): 4D table `sparse_vol(x, y, z, c)`
+    //    sampled at 2 `z` indices by 3D `slice_out(x, y, c)` (`2/8 = 0.25x` work) must inline.
+    Func z_idx("z_idx"), sparse_vol("sparse_vol"), slice_out("slice_out");
+    z_idx(x, y) = clamp(cast<int>(clamped(x, y, 0) * 7.0f), 0, 6);
+    sparse_vol(x, y, dx, c) = clamped(x, y, c) * (cast<float>(dx) * 0.1f + 0.2f) +
+                              clamped(x + 1, y, c) * 0.3f - clamped(x, y + 1, c) * 0.15f + 0.05f;
+    slice_out(x, y, c) = 0.5f * (sparse_vol(x, y, z_idx(x, y), c) +
+                                 sparse_vol(x, y, z_idx(x, y) + 1, c));
+    slice_out.set_estimates({{0, 128}, {0, 128}, {0, 3}});
+
+    Pipeline p_sparse(slice_out);
+    DAGInfo dag_sparse = analyze_dag(p_sparse, target, hw);
+    auto sparse_cands = enumerate_subgraph_candidates(
+        dag_sparse, TraceReport{}, static_cast<int>(dag_sparse.subgraphs.size() - 1), target, hw, 8, 1337);
+    bool inlined_sparse = false;
+    for (const ScheduleTree &cand : sparse_cands) {
+        const FuncScheduleSpec *sv = cand.find_func("sparse_vol");
+        if (sv && sv->placement == PlacementKind::ComputeInline) {
+            inlined_sparse = true;
+            break;
+        }
+    }
+    PGAS_CHECK(inlined_sparse);
+
+    return true;
+}
+
+bool test_nine_algebraic_invariants() {
+    const Target cpu_target = get_jit_target_from_environment()
+                                  .without_feature(Target::CUDA)
+                                  .without_feature(Target::OpenCL)
+                                  .without_feature(Target::Vulkan)
+                                  .without_feature(Target::D3D12Compute)
+                                  .without_feature(Target::Metal)
+                                  .without_feature(Target::WebGPU);
+    const HardwareProfile cpu_hw = HardwareProfile::probe_for_target(cpu_target);
+
+    // Invariant 7: Coprime stride padding on GPUShared banks and CPU L1D cache sets.
+    {
+        Var x("x"), y("y");
+        Func f_dummy("f_dummy");
+        f_dummy(x, y) = cast<float>(x + y);
+        f_dummy.set_estimates({{0, 1024}, {0, 64}});
+        DAGInfo d_dummy = analyze_dag(Pipeline(f_dummy), cpu_target, cpu_hw);
+        const FuncNode *fn = d_dummy.find_node("f_dummy");
+        PGAS_CHECK(fn != nullptr);
+
+        HardwareProfile gpu_hw = HardwareProfile::probe_for_target(
+            Target("x86-64-linux-cuda-cuda_capability_80"), /*allow_host_probe=*/false);
+        GrammarTuningConfig gtune;
+        const int gpu_pad = compute_coprime_stride_modulus(*fn, {64, 16}, /*is_gpu_shared=*/true, 4, gpu_hw, gtune);
+        PGAS_CHECK(gpu_pad == 68);
+
+        HardwareProfile set_hw = cpu_hw;
+        set_hw.cache_hierarchy.cache_line_bytes = 64;
+        set_hw.cache_hierarchy.l1d_set_stride_bytes = 4096;
+        const int cpu_pad = compute_coprime_stride_modulus(*fn, {1024, 8}, /*is_gpu_shared=*/false, 8, set_hw, gtune);
+        PGAS_CHECK(cpu_pad == 1040);
+
+        // Invariant 8: Hardware-parametric `max_vector_load_bytes` & `target_supports_gpu_lanes`.
+        Target cuda_t("x86-64-linux-cuda-cuda_capability_80");
+        Target vk_t("x86-64-linux-vulkan");
+        Target metal_arm_t("arm-64-macos-metal");
+        Target metal_x86_t("x86-64-macos-metal");
+        PGAS_CHECK(target_supports_gpu_lanes(cuda_t, gpu_hw));
+        PGAS_CHECK(target_supports_gpu_lanes(metal_arm_t, gpu_hw));
+        PGAS_CHECK(!target_supports_gpu_lanes(metal_x86_t, gpu_hw));
+        PGAS_CHECK(!target_supports_gpu_lanes(vk_t, gpu_hw));
+
+        gpu_hw.gpu.max_vector_load_bytes = 8;
+        PGAS_CHECK(compute_gpu_vector_load_lanes(*fn, cuda_t, gpu_hw, 64, 16) == 2);
+        gpu_hw.gpu.max_vector_load_bytes = 16;
+        PGAS_CHECK(compute_gpu_vector_load_lanes(*fn, cuda_t, gpu_hw, 64, 16) == 4);
+        gpu_hw.gpu.max_vector_load_bytes = 32;
+        PGAS_CHECK(compute_gpu_vector_load_lanes(*fn, cuda_t, gpu_hw, 128, 16) == 8);
+        PGAS_CHECK(compute_gpu_vector_load_lanes(*fn, vk_t, gpu_hw, 128, 16) == 4);
+
+        // Verify OS/ABI per-thread stack size defaults and JSON round-trip in `HardwareProfile`.
+        HardwareProfile win_hw = HardwareProfile::probe_for_target(Target("x86-64-windows"), false);
+        HardwareProfile mac_hw = HardwareProfile::probe_for_target(Target("arm-64-macos"), false);
+        HardwareProfile lin_hw = HardwareProfile::probe_for_target(Target("x86-64-linux"), false);
+        HardwareProfile wasm_hw = HardwareProfile::probe_for_target(Target("wasm-32-wasmrt"), false);
+        PGAS_CHECK(win_hw.core_topology.thread_stack_bytes == 1048576ULL);
+        PGAS_CHECK(mac_hw.core_topology.thread_stack_bytes == 524288ULL);
+        PGAS_CHECK(lin_hw.core_topology.thread_stack_bytes == 8388608ULL);
+        PGAS_CHECK(wasm_hw.core_topology.thread_stack_bytes == 262144ULL);
+        mac_hw.core_topology.thread_stack_bytes = 786432ULL;
+        HardwareProfile mac_rt = HardwareProfile::parse_json(mac_hw.to_json());
+        PGAS_CHECK(mac_rt.core_topology.thread_stack_bytes == 786432ULL);
+    }
+
+    // Invariant 1 (Footprint-Invariance Hoisting) & Invariant 9 (Boundary-Clamp Amortization)
+    // & Invariant 5 (Guarded `.specialize()` on symbolic channel extent + fallback execution).
+    {
+        Buffer<float, 2> raw_in(128, 128);
+        for (int yy = 0; yy < 128; ++yy) {
+            for (int xx = 0; xx < 128; ++xx) {
+                raw_in(xx, yy) = static_cast<float>((xx + yy) % 64) / 64.0f;
+            }
+        }
+        Var x("x"), y("y"), c("c");
+        Func clamped = BoundaryConditions::repeat_edge(raw_in);
+        Func inv_lut("inv_lut"), stencil5("stencil5"), out_isp("out_isp");
+        inv_lut(x) = fast_exp(cast<float>(x) * -0.001f) + 0.25f;
+        Expr acc = 0.0f;
+        for (int dy = -2; dy <= 2; ++dy) {
+            for (int dx = -2; dx <= 2; ++dx) {
+                acc += clamped(x + dx, y + dy) * 0.04f;
+            }
+        }
+        stencil5(x, y) = acc;
+        out_isp(x, y, c) = stencil5(x, y) * inv_lut(0) + inv_lut(512) + cast<float>(c) * 0.1f;
+        out_isp.set_estimates({{0, 128}, {0, 128}, {0, 3}});
+
+        Pipeline p_isp(out_isp);
+        DAGInfo dag_isp = analyze_dag(p_isp, cpu_target, cpu_hw);
+        const FuncNode *clamp_node = dag_isp.find_node(clamped.name());
+        PGAS_CHECK(clamp_node != nullptr && clamp_node->has_boundary_clamp_select);
+
+        auto cands = enumerate_subgraph_candidates(
+            dag_isp, TraceReport{}, static_cast<int>(dag_isp.subgraphs.size() - 1), cpu_target, cpu_hw, 16, 42);
+        PGAS_CHECK(!cands.empty());
+
+        bool saw_hoisted_lut = false;
+        bool saw_staged_clamp = false;
+        bool saw_specialized_out = false;
+        size_t spec_cand_idx = 0;
+        for (size_t ci = 0; ci < cands.size(); ++ci) {
+            const ScheduleTree &cand = cands[ci];
+            const FuncScheduleSpec *lut_s = cand.find_func("inv_lut");
+            if (lut_s && lut_s->placement == PlacementKind::ComputeRoot) {
+                saw_hoisted_lut = true;
+            }
+            const FuncScheduleSpec *cl_s = cand.find_func(clamped.name());
+            if (cl_s && cl_s->placement != PlacementKind::ComputeInline) {
+                saw_staged_clamp = true;
+            }
+            const FuncScheduleSpec *out_s = cand.find_func("out_isp");
+            if (out_s && !out_s->specializations.empty() &&
+                out_s->specializations[0].dim_index == 2 &&
+                out_s->specializations[0].extent_val == 3) {
+                saw_specialized_out = true;
+                spec_cand_idx = ci;
+            }
+        }
+        PGAS_CHECK(saw_hoisted_lut);
+        PGAS_CHECK(saw_staged_clamp);
+        PGAS_CHECK(saw_specialized_out);
+
+        // Verify JSON round-trip, C++ emission, and runtime equivalence on BOTH specialized (c=3)
+        // and un-specialized fallback (c=2) shapes.
+        const ScheduleTree &chosen = cands[spec_cand_idx];
+        ScheduleTree rt = ScheduleTree::parse_json(chosen.to_json());
+        PGAS_CHECK(rt.structural_hash() == chosen.structural_hash());
+        std::string cpp_src = emit_schedule_source(chosen, dag_isp, cpu_target, "// test");
+        PGAS_CHECK(cpp_src.find(".specialize(") != std::string::npos);
+
+        Pipeline p_ref(out_isp);
+        Buffer<float, 3> ref3(128, 128, 3), got3(128, 128, 3);
+        Buffer<float, 3> ref2(128, 128, 2), got2(128, 128, 2);
+        p_ref.realize(ref3, cpu_target);
+        p_ref.realize(ref2, cpu_target);
+
+        Func clamped_b = BoundaryConditions::repeat_edge(raw_in);
+        Func inv_lut_b("inv_lut"), stencil5_b("stencil5"), out_isp_b("out_isp");
+        inv_lut_b(x) = fast_exp(cast<float>(x) * -0.001f) + 0.25f;
+        Expr acc_b = 0.0f;
+        for (int dy = -2; dy <= 2; ++dy) {
+            for (int dx = -2; dx <= 2; ++dx) {
+                acc_b += clamped_b(x + dx, y + dy) * 0.04f;
+            }
+        }
+        stencil5_b(x, y) = acc_b;
+        out_isp_b(x, y, c) = stencil5_b(x, y) * inv_lut_b(0) + inv_lut_b(512) + cast<float>(c) * 0.1f;
+        out_isp_b.set_estimates({{0, 128}, {0, 128}, {0, 3}});
+        Pipeline p_opt(out_isp_b);
+        rt.apply_to_pipeline(p_opt, cpu_target);
+        p_opt.realize(got3, cpu_target);
+        p_opt.realize(got2, cpu_target);
+        for (int cc = 0; cc < 3; ++cc) {
+            for (int yy = 0; yy < 128; ++yy) {
+                for (int xx = 0; xx < 128; ++xx) {
+                    PGAS_CHECK(std::abs(got3(xx, yy, cc) - ref3(xx, yy, cc)) < 1e-4f);
+                    if (cc < 2) {
+                        PGAS_CHECK(std::abs(got2(xx, yy, cc) - ref2(xx, yy, cc)) < 1e-4f);
+                    }
+                }
+            }
+        }
+    }
+
+    // Invariant 4 (Variance-Guided Loop Commutation `Var <-> RVar` & AST-Bounded Unrolling).
+    {
+        Buffer<float, 3> layers(128, 64, 8);
+        Buffer<int, 1> ops(7);
+        for (int i = 0; i < 7; ++i) {
+            ops(i) = i % 5;
+        }
+        layers.fill(0.25f);
+        Var x("x"), y("y");
+        Func blend("blend"), out_comp("out_comp");
+        blend(x, y) = layers(x, y, 0);
+        RDom r(0, 5, 0, 7, "r_op");
+        r.where(r.x == ops(r.y));
+        Expr src = layers(x, y, r.y + 1);
+        blend(x, y) = mux(r.x,
+                          {blend(x, y) + src,
+                           blend(x, y) * src,
+                           blend(x, y) + 0.5f * src,
+                           src,
+                           blend(x, y) * 0.5f + src * 0.5f});
+        out_comp(x, y) = blend(x, y);
+        out_comp.set_estimates({{0, 128}, {0, 64}});
+
+        Pipeline p_comp(out_comp);
+        DAGInfo dag_comp = analyze_dag(p_comp, cpu_target, cpu_hw);
+        const FuncNode *blend_node = dag_comp.find_node("blend");
+        PGAS_CHECK(blend_node != nullptr && blend_node->stages.size() == 2);
+        PGAS_CHECK(blend_node->stages[1].has_pure_invariant_rvar_control);
+
+        auto cands = enumerate_subgraph_candidates(dag_comp, TraceReport{}, 0, cpu_target, cpu_hw, 16, 99);
+        bool saw_commuted_unrolled_scanline = false;
+        for (const ScheduleTree &cand : cands) {
+            const FuncScheduleSpec *bs = cand.find_func("blend");
+            if (!bs || bs->placement != PlacementKind::ComputeAt || bs->stages.size() < 2) {
+                continue;
+            }
+            const StageScheduleSpec &upd = bs->stages[1];
+            int unrolled_rvars = 0;
+            for (const LoopBinding &lb : upd.bindings) {
+                if (lb.is_rvar && lb.annotation == LoopAnnotation::Unroll) {
+                    ++unrolled_rvars;
+                }
+            }
+            int xo_idx = -1;
+            int first_rvar_idx = -1;
+            for (int k = 0; k < static_cast<int>(upd.reorder_vars.size()); ++k) {
+                if (upd.reorder_vars[k].find("pg_xo") == 0 && xo_idx < 0) {
+                    xo_idx = k;
+                }
+                if (upd.reorder_vars[k].find("pg_ri") == 0 && first_rvar_idx < 0) {
+                    first_rvar_idx = k;
+                }
+            }
+            if (unrolled_rvars == 2 && xo_idx >= 0 && first_rvar_idx > xo_idx) {
+                saw_commuted_unrolled_scanline = true;
+                break;
+            }
+        }
+        PGAS_CHECK(saw_commuted_unrolled_scanline);
+    }
+
+    // Invariant 6 (Multi-Consumer Disjoint Cone Splitting via `Func::clone_in`).
+    {
+        Buffer<float, 2> in2d(128, 128);
+        in2d.fill(1.5f);
+        Var x("x"), y("y");
+        Func shared_pre("shared_pre"), out_a("out_a"), out_b("out_b");
+        shared_pre(x, y) = in2d(clamp(x, 0, 127), clamp(y, 0, 127)) * 2.0f + 1.0f;
+        out_a(x, y) = shared_pre(x, y) + shared_pre(Halide::min(x + 1, 127), y);
+        out_b(x, y) = shared_pre(x, y) * 0.5f - shared_pre(x, Halide::min(y + 1, 127));
+        out_a.set_estimates({{0, 128}, {0, 128}});
+        out_b.set_estimates({{0, 128}, {0, 128}});
+
+        Pipeline p_multi({out_a, out_b});
+        DAGInfo dag_m = analyze_dag(p_multi, cpu_target, cpu_hw);
+        ScheduleTree baseline_m = generate_baseline_schedule(dag_m, cpu_target, cpu_hw);
+        CPUCandidateConfig ccfg;
+        ccfg.lattice_level = DominanceLatticeLevel::OuterTileComputeAt;
+        ccfg.allow_inline = false;
+        ccfg.tile_y = 16;
+        GPUCandidateConfig gcfg;
+        Subgraph full_sg;
+        for (size_t i = 0; i < dag_m.nodes.size(); ++i) {
+            full_sg.func_indices.push_back(static_cast<int>(i));
+            if (dag_m.nodes[i].is_output) {
+                full_sg.root_cut_func_indices.push_back(static_cast<int>(i));
+            }
+        }
+        ScheduleTree cand_m = baseline_m;
+        apply_rule1_placement_and_storage(
+            cand_m, dag_m, nullptr, full_sg, cpu_target, cpu_hw, ccfg, gcfg, GrammarTuningConfig{});
+        const FuncScheduleSpec *sp_spec = cand_m.find_func("shared_pre");
+        PGAS_CHECK(sp_spec != nullptr && !sp_spec->clone_in_specs.empty());
+        PGAS_CHECK(sp_spec->placement != PlacementKind::ComputeRoot);
+
+        ScheduleTree parsed_m = ScheduleTree::parse_json(cand_m.to_json());
+        PGAS_CHECK(parsed_m.structural_hash() == cand_m.structural_hash());
+        std::string cpp_m = emit_schedule_source(cand_m, dag_m, cpu_target, "// clone_in");
+        PGAS_CHECK(cpp_m.find(".clone_in(") != std::string::npos);
+    }
+
+    // Invariant 2 & Invariant 3 on GPU: Block-level `MemoryType::Register` GEMM + `.in()` `GPUShared`
+    // staging of raw `ImageParam` wrappers, plus multi-update per-thread `MemoryType::Register` solver.
+    {
+        const Target gpu_t = get_host_target()
+                                 .without_feature(Target::Metal)
+                                 .without_feature(Target::Vulkan)
+                                 .without_feature(Target::D3D12Compute)
+                                 .without_feature(Target::OpenCL)
+                                 .without_feature(Target::WebGPU)
+                                 .with_feature(Target::CUDA)
+                                 .with_feature(Target::CUDACapability80);
+        if (gpu_t.supported()) {
+            HardwareProfile gpu_hw = HardwareProfile::probe_for_target(gpu_t, /*allow_host_probe=*/false);
+            ImageParam A(Float(32), 2, "A_mat"), B(Float(32), 2, "B_mat");
+            A.dim(0).set_estimate(0, 128);
+            A.dim(1).set_estimate(0, 64);
+            B.dim(0).set_estimate(0, 64);
+            B.dim(1).set_estimate(0, 128);
+            Var x("x"), y("y");
+            RDom rk(0, 64, "rk");
+            Func prod("prod"), gemm_out("gemm_out");
+            prod(x, y) = 0.0f;
+            prod(x, y) += A(x, rk) * B(rk, y);
+            gemm_out(x, y) = prod(x, y);
+            gemm_out.bound(x, 0, 128).bound(y, 0, 128);
+            gemm_out.set_estimates({{0, 128}, {0, 128}});
+
+            Pipeline p_gemm(gemm_out);
+            DAGInfo dag_gemm = analyze_dag(p_gemm, gpu_t, gpu_hw);
+            auto gemm_cands = enumerate_subgraph_candidates(dag_gemm, TraceReport{}, 0, gpu_t, gpu_hw, 20, 7);
+            auto gemm_ranked = filter_and_rank_candidates(
+                std::move(gemm_cands), dag_gemm, TraceReport{}, 0, gpu_t, gpu_hw, 12, 0);
+            PGAS_CHECK(!gemm_ranked.empty());
+
+            bool saw_block_reg_and_staged_in = false;
+            for (const ScheduleTree &cand : gemm_ranked) {
+                const FuncScheduleSpec *ps = cand.find_func("prod");
+                if (!ps || ps->memory_type != MemoryType::Register || ps->bound_extents.size() < 2) {
+                    continue;
+                }
+                bool any_in_staged = false;
+                for (const FuncScheduleSpec &fs : cand.funcs) {
+                    if (fs.shared_stage_in.enabled &&
+                        fs.shared_stage_in.memory_type == MemoryType::GPUShared &&
+                        fs.shared_stage_in.vec_lanes >= 2) {
+                        any_in_staged = true;
+                        break;
+                    }
+                }
+                if (any_in_staged) {
+                    // Compile lowered CUDA module to prove `CheckGPUCrossTalk` + `PromoteGPURegisters` legality.
+                    Func prod_c("prod"), gemm_c("gemm_out");
+                    prod_c(x, y) = 0.0f;
+                    prod_c(x, y) += A(x, rk) * B(rk, y);
+                    gemm_c(x, y) = prod_c(x, y);
+                    gemm_c.bound(x, 0, 128).bound(y, 0, 128);
+                    gemm_c.set_estimates({{0, 128}, {0, 128}});
+                    Pipeline p_compile(gemm_c);
+                    cand.apply_to_pipeline(p_compile, gpu_t);
+                    Module m = p_compile.compile_to_module(
+                        p_compile.infer_arguments(), "pgas_gemm_reg", gpu_t.with_feature(Target::NoRuntime));
+                    PGAS_CHECK(!m.functions().empty());
+                    saw_block_reg_and_staged_in = true;
+                    break;
+                }
+            }
+            PGAS_CHECK(saw_block_reg_and_staged_in);
+
+            // Multi-update per-thread `MemoryType::Register` solver (Invariant 3).
+            ImageParam grid_in(Float(32), 3, "grid_in");
+            grid_in.dim(0).set_estimate(0, 32);
+            grid_in.dim(1).set_estimate(0, 32);
+            grid_in.dim(2).set_estimate(0, 4);
+            Var vi("vi"), vj("vj");
+            Func mat("mat"), line_out("line_out");
+            mat(x, y, vi, vj) = undef<float>();
+            for (int i = 0; i < 4; ++i) {
+                for (int j = 0; j < 4; ++j) {
+                    mat(x, y, i, j) = (i == j ? 2.0f : 0.1f) + grid_in(x, y, i) * 0.01f;
+                }
+            }
+            mat(x, y, 0, 0) = 1.0f / mat(x, y, 0, 0);
+            mat(x, y, 1, 1) = mat(x, y, 1, 1) - mat(x, y, 1, 0) * mat(x, y, 0, 0);
+            line_out(x, y) = mat(x, y, 0, 0) + mat(x, y, 1, 1) + mat(x, y, 2, 2) + mat(x, y, 3, 3);
+            line_out.set_estimates({{0, 32}, {0, 32}});
+
+            Pipeline p_mat(line_out);
+            DAGInfo dag_mat = analyze_dag(p_mat, gpu_t, gpu_hw);
+            auto mat_cands = enumerate_subgraph_candidates(dag_mat, TraceReport{}, 0, gpu_t, gpu_hw, 12, 11);
+            bool saw_thread_reg_solver = false;
+            for (const ScheduleTree &cand : mat_cands) {
+                const FuncScheduleSpec *ms = cand.find_func("mat");
+                if (ms && ms->placement == PlacementKind::ComputeAt &&
+                    ms->memory_type == MemoryType::Register &&
+                    ms->bound_extents.size() == 4) {
+                    Func mat_c("mat"), line_c("line_out");
+                    mat_c(x, y, vi, vj) = undef<float>();
+                    for (int i = 0; i < 4; ++i) {
+                        for (int j = 0; j < 4; ++j) {
+                            mat_c(x, y, i, j) = (i == j ? 2.0f : 0.1f) + grid_in(x, y, i) * 0.01f;
+                        }
+                    }
+                    mat_c(x, y, 0, 0) = 1.0f / mat_c(x, y, 0, 0);
+                    mat_c(x, y, 1, 1) = mat_c(x, y, 1, 1) - mat_c(x, y, 1, 0) * mat_c(x, y, 0, 0);
+                    line_c(x, y) = mat_c(x, y, 0, 0) + mat_c(x, y, 1, 1) + mat_c(x, y, 2, 2) + mat_c(x, y, 3, 3);
+                    Pipeline p_mat_c(line_c);
+                    cand.apply_to_pipeline(p_mat_c, gpu_t);
+                    Module m_mat = p_mat_c.compile_to_module(
+                        p_mat_c.infer_arguments(), "pgas_mat_reg", gpu_t.with_feature(Target::NoRuntime));
+                    PGAS_CHECK(!m_mat.functions().empty());
+                    saw_thread_reg_solver = true;
+                    break;
+                }
+            }
+            PGAS_CHECK(saw_thread_reg_solver);
+        }
     }
 
     return true;
@@ -415,6 +890,12 @@ int main() {
             return 1;
         }
         if (!test_dag_tracer_grammar_pruner_and_cache()) {
+            return 1;
+        }
+        if (!test_rvar_fusion_l2_segments_and_sparse_inline()) {
+            return 1;
+        }
+        if (!test_nine_algebraic_invariants()) {
             return 1;
         }
     } catch (const std::exception &e) {

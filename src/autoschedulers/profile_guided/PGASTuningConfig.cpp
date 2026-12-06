@@ -71,23 +71,69 @@ const char *surrogate_mode_to_string(SurrogateMode mode) {
 // Applies optional `"dag"` JSON overrides into `*out`.
 void parse_dag_tuning(const std::map<std::string, JsonValue> &dag, DAGTuningConfig *out) {
     json_read_int(dag, "dag", "default_spatial_extent", 1, &out->default_spatial_extent, kLabel);
+    json_read_int(dag, "dag", "default_channel_extent", 1, &out->default_channel_extent, kLabel);
+    json_read_int(dag, "dag", "default_batch_extent", 1, &out->default_batch_extent, kLabel);
+    json_read_int(dag, "dag", "default_high_dim_extent", 1, &out->default_high_dim_extent, kLabel);
+    json_read_int(dag, "dag", "small_let_unfold_max_nodes", 1, &out->small_let_unfold_max_nodes, kLabel);
+    json_read_int(dag, "dag", "value_bounds_max_dag_nodes", 1, &out->value_bounds_max_dag_nodes, kLabel);
+    json_read_int(dag, "dag", "large_reduction_min_rdom_extent", 1, &out->large_reduction_min_rdom_extent, kLabel);
     json_read_int(dag, "dag", "multiscale_min_pyramid_depth", 1, &out->multiscale_min_pyramid_depth, kLabel);
     json_read_int(dag, "dag", "multiscale_min_cut_bytes", 0, &out->multiscale_min_cut_bytes, kLabel);
+    json_read_int(dag, "dag", "multiscale_cut_octave_stride", 1, &out->multiscale_cut_octave_stride, kLabel);
+    json_read_nonneg_double(dag, "dag", "multiscale_l2_fit_fraction", &out->multiscale_l2_fit_fraction);
     json_read_int(dag, "dag", "tiny_invariant_table_max_points", 0, &out->tiny_invariant_table_max_points, kLabel);
+    json_read_int(dag, "dag", "tiny_table_consumer_ratio", 1, &out->tiny_table_consumer_ratio, kLabel);
     json_read_int(dag, "dag", "large_dag_node_threshold", 1, &out->large_dag_node_threshold, kLabel);
+    json_read_positive_double(dag, "dag", "large_dag_cut_l2_fraction", &out->large_dag_cut_l2_fraction, kLabel);
     json_read_int(dag, "dag", "shared_helper_inline_max_ops", 0, &out->shared_helper_inline_max_ops, kLabel);
 }
 
 // Applies optional `"grammar"` JSON overrides into `*out`.
 void parse_grammar_tuning(const std::map<std::string, JsonValue> &gr, GrammarTuningConfig *out) {
     json_read_int(gr, "grammar", "max_inlined_ast_ops", 1, &out->max_inlined_ast_ops, kLabel);
+    json_read_int(gr, "grammar", "inline_small_alu_ops", 0, &out->inline_small_alu_ops, kLabel);
+    json_read_int(gr, "grammar", "inline_max_fanout", 1, &out->inline_max_fanout, kLabel);
+    json_read_nonneg_double(gr, "grammar", "sparse_inline_max_work_ratio", &out->sparse_inline_max_work_ratio);
+
     json_read_int(gr, "grammar", "max_vector_multiple", 1, &out->max_vector_multiple, kLabel);
     json_read_int(gr, "grammar", "max_splits_per_axis", 1, &out->max_splits_per_axis, kLabel);
     json_read_positive_double(gr, "grammar", "parallel_deficit_core_mult", &out->parallel_deficit_core_mult, kLabel);
+    json_read_positive_double(gr, "grammar", "l1d_budget_fraction", &out->l1d_budget_fraction, kLabel);
+    json_read_positive_double(gr, "grammar", "l2_budget_fraction", &out->l2_budget_fraction, kLabel);
+    json_read_positive_double(gr, "grammar", "l2_smt_sharer_factor", &out->l2_smt_sharer_factor, kLabel);
+    json_read_positive_double(gr, "grammar", "sliding_l1_segment_mult", &out->sliding_l1_segment_mult, kLabel);
+    json_read_positive_double(gr, "grammar", "apron_checkpoint_max_ratio", &out->apron_checkpoint_max_ratio, kLabel);
+    json_read_int(gr, "grammar", "apron_checkpoint_min_points", 1, &out->apron_checkpoint_min_points, kLabel);
+    json_read_int(gr, "grammar", "coarse_recompute_min_points", 1, &out->coarse_recompute_min_points, kLabel);
+    json_read_positive_double(gr, "grammar", "coarse_recompute_multistage_ratio", &out->coarse_recompute_multistage_ratio, kLabel);
+    json_read_int(gr, "grammar", "coarse_recompute_heavy_alu_ops", 1, &out->coarse_recompute_heavy_alu_ops, kLabel);
+    json_read_positive_double(gr, "grammar", "coarse_recompute_heavy_ratio", &out->coarse_recompute_heavy_ratio, kLabel);
+    json_read_positive_double(gr, "grammar", "coarse_recompute_max_ratio", &out->coarse_recompute_max_ratio, kLabel);
+    json_read_int(gr, "grammar", "gather_reorder_max_small_extent", 1, &out->gather_reorder_max_small_extent, kLabel);
+
+    json_read_positive_double(gr, "grammar", "rvar_fusion_max_recompute_ratio", &out->rvar_fusion_max_recompute_ratio, kLabel);
+    json_read_int(gr, "grammar", "rvar_stage_chunk_size", 2, &out->rvar_stage_chunk_size, kLabel);
+    json_read_positive_double(gr, "grammar", "register_accum_utilization_cap", &out->register_accum_utilization_cap, kLabel);
+    json_read_int(gr, "grammar", "max_register_tile_dim", 1, &out->max_register_tile_dim, kLabel);
+    json_read_int(gr, "grammar", "small_rvar_unroll_max_extent", 1, &out->small_rvar_unroll_max_extent, kLabel);
+    json_read_int(gr, "grammar", "small_rvar_unroll_product_cap", 1, &out->small_rvar_unroll_product_cap, kLabel);
+    json_read_int(gr, "grammar", "max_unrolled_rvar_ast_ops", 16, &out->max_unrolled_rvar_ast_ops, kLabel);
+
+    json_read_int(gr, "grammar", "specialize_max_const_extent", 0, &out->specialize_max_const_extent, kLabel);
+    json_read_int(gr, "grammar", "clone_in_max_consumers", 0, &out->clone_in_max_consumers, kLabel);
+    json_read_positive_double(gr, "grammar", "clone_in_max_recompute_ratio", &out->clone_in_max_recompute_ratio, kLabel);
+    json_read_nonneg_double(gr, "grammar", "coprime_pad_max_overhead_ratio", &out->coprime_pad_max_overhead_ratio);
+    json_read_nonneg_double(gr, "grammar", "clamp_stage_min_saved_ops_per_byte", &out->clamp_stage_min_saved_ops_per_byte);
+
     json_read_int(gr, "grammar", "stack_alloc_max_bytes", 0, &out->stack_alloc_max_bytes, kLabel);
+    json_read_positive_double(gr, "grammar", "stack_thread_fraction", &out->stack_thread_fraction, kLabel);
     json_read_int(gr, "grammar", "min_parallel_work_ops", 1, &out->min_parallel_work_ops, kLabel);
     json_read_positive_double(gr, "grammar", "gpu_shared_utilization_cap", &out->gpu_shared_utilization_cap, kLabel);
     json_read_int(gr, "grammar", "portable_gpu_max_workgroup", 32, &out->portable_gpu_max_workgroup, kLabel);
+    json_read_int(gr, "grammar", "gpu_thread_local_max_bytes", 16, &out->gpu_thread_local_max_bytes, kLabel);
+    json_read_positive_double(gr, "grammar", "gpu_thread_local_max_recompute", &out->gpu_thread_local_max_recompute, kLabel);
+    json_read_positive_double(gr, "grammar", "gpu_min_blocks_per_sm", &out->gpu_min_blocks_per_sm, kLabel);
+    json_read_positive_double(gr, "grammar", "gpu_shared_stage_min_reuse", &out->gpu_shared_stage_min_reuse, kLabel);
 }
 
 // Applies optional `"pruner"` JSON overrides into `*out`.
@@ -99,7 +145,11 @@ void parse_pruner_tuning(const std::map<std::string, JsonValue> &pr, PrunerTunin
     json_read_positive_double(pr, "pruner", "register_unroll_utilization_cap", &out->register_unroll_utilization_cap, kLabel);
     json_read_positive_double(pr, "pruner", "register_total_utilization_cap", &out->register_total_utilization_cap, kLabel);
     json_read_int(pr, "pruner", "max_rvar_unroll", 1, &out->max_rvar_unroll, kLabel);
+    json_read_uint64(pr, "pruner", "stack_hard_cap_bytes", 1024, &out->stack_hard_cap_bytes, kLabel);
 
+    json_read_positive_double(pr, "pruner", "scatter_simd_penalty", &out->scatter_simd_penalty, kLabel);
+    json_read_positive_double(pr, "pruner", "histogram_simd_penalty", &out->histogram_simd_penalty, kLabel);
+    json_read_positive_double(pr, "pruner", "strided_load_simd_penalty", &out->strided_load_simd_penalty, kLabel);
     json_read_nonneg_double(pr, "pruner", "cpu_parallel_barrier_ns", &out->cpu_parallel_barrier_ns);
     json_read_nonneg_double(pr, "pruner", "cpu_per_task_dispatch_ns", &out->cpu_per_task_dispatch_ns);
     json_read_nonneg_double(pr, "pruner", "gpu_kernel_launch_ns", &out->gpu_kernel_launch_ns);
@@ -131,6 +181,8 @@ void parse_search_tuning(const std::map<std::string, JsonValue> &sr, SearchTunin
     json_read_int(sr, "search", "nnls_top_bottlenecks", 1, &out->nnls_top_bottlenecks, kLabel);
     json_read_int(sr, "search", "nnls_max_neighbors", 1, &out->nnls_max_neighbors, kLabel);
     json_read_nonneg_double(sr, "search", "refine_freeze_share", &out->refine_freeze_share);
+    json_read_int(sr, "search", "cegar_l2_subtile_factor", 2, &out->cegar_l2_subtile_factor, kLabel);
+    json_read_uint64(sr, "search", "equiv_proxy_threshold_bytes", 1024, &out->equiv_proxy_threshold_bytes, kLabel);
 
     json_read_positive_double(sr, "search", "worker_per_cand_timeout_fraction", &out->worker_per_cand_timeout_fraction, kLabel);
     json_read_positive_double(sr, "search", "worker_per_cand_min_sec", &out->worker_per_cand_min_sec, kLabel);
@@ -178,21 +230,63 @@ std::string PGASTuningConfig::to_json() const {
     oss << "{\n"
         << "  \"dag\": {\n"
         << "    \"default_spatial_extent\": " << dag.default_spatial_extent << ",\n"
+        << "    \"default_channel_extent\": " << dag.default_channel_extent << ",\n"
+        << "    \"default_batch_extent\": " << dag.default_batch_extent << ",\n"
+        << "    \"default_high_dim_extent\": " << dag.default_high_dim_extent << ",\n"
+        << "    \"small_let_unfold_max_nodes\": " << dag.small_let_unfold_max_nodes << ",\n"
+        << "    \"value_bounds_max_dag_nodes\": " << dag.value_bounds_max_dag_nodes << ",\n"
+        << "    \"large_reduction_min_rdom_extent\": " << dag.large_reduction_min_rdom_extent << ",\n"
         << "    \"multiscale_min_pyramid_depth\": " << dag.multiscale_min_pyramid_depth << ",\n"
         << "    \"multiscale_min_cut_bytes\": " << dag.multiscale_min_cut_bytes << ",\n"
+        << "    \"multiscale_cut_octave_stride\": " << dag.multiscale_cut_octave_stride << ",\n"
+        << "    \"multiscale_l2_fit_fraction\": " << format_json_double(dag.multiscale_l2_fit_fraction) << ",\n"
         << "    \"tiny_invariant_table_max_points\": " << dag.tiny_invariant_table_max_points << ",\n"
+        << "    \"tiny_table_consumer_ratio\": " << dag.tiny_table_consumer_ratio << ",\n"
         << "    \"large_dag_node_threshold\": " << dag.large_dag_node_threshold << ",\n"
+        << "    \"large_dag_cut_l2_fraction\": " << format_json_double(dag.large_dag_cut_l2_fraction) << ",\n"
         << "    \"shared_helper_inline_max_ops\": " << dag.shared_helper_inline_max_ops << "\n"
         << "  },\n"
         << "  \"grammar\": {\n"
         << "    \"max_inlined_ast_ops\": " << grammar.max_inlined_ast_ops << ",\n"
+        << "    \"inline_small_alu_ops\": " << grammar.inline_small_alu_ops << ",\n"
+        << "    \"inline_max_fanout\": " << grammar.inline_max_fanout << ",\n"
+        << "    \"sparse_inline_max_work_ratio\": " << format_json_double(grammar.sparse_inline_max_work_ratio) << ",\n"
         << "    \"max_vector_multiple\": " << grammar.max_vector_multiple << ",\n"
         << "    \"max_splits_per_axis\": " << grammar.max_splits_per_axis << ",\n"
         << "    \"parallel_deficit_core_mult\": " << format_json_double(grammar.parallel_deficit_core_mult) << ",\n"
+        << "    \"l1d_budget_fraction\": " << format_json_double(grammar.l1d_budget_fraction) << ",\n"
+        << "    \"l2_budget_fraction\": " << format_json_double(grammar.l2_budget_fraction) << ",\n"
+        << "    \"l2_smt_sharer_factor\": " << format_json_double(grammar.l2_smt_sharer_factor) << ",\n"
+        << "    \"sliding_l1_segment_mult\": " << format_json_double(grammar.sliding_l1_segment_mult) << ",\n"
+        << "    \"apron_checkpoint_max_ratio\": " << format_json_double(grammar.apron_checkpoint_max_ratio) << ",\n"
+        << "    \"apron_checkpoint_min_points\": " << grammar.apron_checkpoint_min_points << ",\n"
+        << "    \"coarse_recompute_min_points\": " << grammar.coarse_recompute_min_points << ",\n"
+        << "    \"coarse_recompute_multistage_ratio\": " << format_json_double(grammar.coarse_recompute_multistage_ratio) << ",\n"
+        << "    \"coarse_recompute_heavy_alu_ops\": " << grammar.coarse_recompute_heavy_alu_ops << ",\n"
+        << "    \"coarse_recompute_heavy_ratio\": " << format_json_double(grammar.coarse_recompute_heavy_ratio) << ",\n"
+        << "    \"coarse_recompute_max_ratio\": " << format_json_double(grammar.coarse_recompute_max_ratio) << ",\n"
+        << "    \"gather_reorder_max_small_extent\": " << grammar.gather_reorder_max_small_extent << ",\n"
+        << "    \"rvar_fusion_max_recompute_ratio\": " << format_json_double(grammar.rvar_fusion_max_recompute_ratio) << ",\n"
+        << "    \"rvar_stage_chunk_size\": " << grammar.rvar_stage_chunk_size << ",\n"
+        << "    \"register_accum_utilization_cap\": " << format_json_double(grammar.register_accum_utilization_cap) << ",\n"
+        << "    \"max_register_tile_dim\": " << grammar.max_register_tile_dim << ",\n"
+        << "    \"small_rvar_unroll_max_extent\": " << grammar.small_rvar_unroll_max_extent << ",\n"
+        << "    \"small_rvar_unroll_product_cap\": " << grammar.small_rvar_unroll_product_cap << ",\n"
+        << "    \"max_unrolled_rvar_ast_ops\": " << grammar.max_unrolled_rvar_ast_ops << ",\n"
+        << "    \"specialize_max_const_extent\": " << grammar.specialize_max_const_extent << ",\n"
+        << "    \"clone_in_max_consumers\": " << grammar.clone_in_max_consumers << ",\n"
+        << "    \"clone_in_max_recompute_ratio\": " << format_json_double(grammar.clone_in_max_recompute_ratio) << ",\n"
+        << "    \"coprime_pad_max_overhead_ratio\": " << format_json_double(grammar.coprime_pad_max_overhead_ratio) << ",\n"
+        << "    \"clamp_stage_min_saved_ops_per_byte\": " << format_json_double(grammar.clamp_stage_min_saved_ops_per_byte) << ",\n"
         << "    \"stack_alloc_max_bytes\": " << grammar.stack_alloc_max_bytes << ",\n"
+        << "    \"stack_thread_fraction\": " << format_json_double(grammar.stack_thread_fraction) << ",\n"
         << "    \"min_parallel_work_ops\": " << grammar.min_parallel_work_ops << ",\n"
         << "    \"gpu_shared_utilization_cap\": " << format_json_double(grammar.gpu_shared_utilization_cap) << ",\n"
-        << "    \"portable_gpu_max_workgroup\": " << grammar.portable_gpu_max_workgroup << "\n"
+        << "    \"portable_gpu_max_workgroup\": " << grammar.portable_gpu_max_workgroup << ",\n"
+        << "    \"gpu_thread_local_max_bytes\": " << grammar.gpu_thread_local_max_bytes << ",\n"
+        << "    \"gpu_thread_local_max_recompute\": " << format_json_double(grammar.gpu_thread_local_max_recompute) << ",\n"
+        << "    \"gpu_min_blocks_per_sm\": " << format_json_double(grammar.gpu_min_blocks_per_sm) << ",\n"
+        << "    \"gpu_shared_stage_min_reuse\": " << format_json_double(grammar.gpu_shared_stage_min_reuse) << "\n"
         << "  },\n"
         << "  \"pruner\": {\n"
         << "    \"l1d_utilization_cap\": " << format_json_double(pruner.l1d_utilization_cap) << ",\n"
@@ -202,6 +296,10 @@ std::string PGASTuningConfig::to_json() const {
         << "    \"register_unroll_utilization_cap\": " << format_json_double(pruner.register_unroll_utilization_cap) << ",\n"
         << "    \"register_total_utilization_cap\": " << format_json_double(pruner.register_total_utilization_cap) << ",\n"
         << "    \"max_rvar_unroll\": " << pruner.max_rvar_unroll << ",\n"
+        << "    \"stack_hard_cap_bytes\": " << pruner.stack_hard_cap_bytes << ",\n"
+        << "    \"scatter_simd_penalty\": " << format_json_double(pruner.scatter_simd_penalty) << ",\n"
+        << "    \"histogram_simd_penalty\": " << format_json_double(pruner.histogram_simd_penalty) << ",\n"
+        << "    \"strided_load_simd_penalty\": " << format_json_double(pruner.strided_load_simd_penalty) << ",\n"
         << "    \"cpu_parallel_barrier_ns\": " << format_json_double(pruner.cpu_parallel_barrier_ns) << ",\n"
         << "    \"cpu_per_task_dispatch_ns\": " << format_json_double(pruner.cpu_per_task_dispatch_ns) << ",\n"
         << "    \"gpu_kernel_launch_ns\": " << format_json_double(pruner.gpu_kernel_launch_ns) << ",\n"
@@ -226,6 +324,8 @@ std::string PGASTuningConfig::to_json() const {
         << "    \"nnls_top_bottlenecks\": " << search.nnls_top_bottlenecks << ",\n"
         << "    \"nnls_max_neighbors\": " << search.nnls_max_neighbors << ",\n"
         << "    \"refine_freeze_share\": " << format_json_double(search.refine_freeze_share) << ",\n"
+        << "    \"cegar_l2_subtile_factor\": " << search.cegar_l2_subtile_factor << ",\n"
+        << "    \"equiv_proxy_threshold_bytes\": " << search.equiv_proxy_threshold_bytes << ",\n"
         << "    \"worker_per_cand_timeout_fraction\": " << format_json_double(search.worker_per_cand_timeout_fraction) << ",\n"
         << "    \"worker_per_cand_min_sec\": " << format_json_double(search.worker_per_cand_min_sec) << ",\n"
         << "    \"worker_per_cand_max_sec\": " << format_json_double(search.worker_per_cand_max_sec) << ",\n"
