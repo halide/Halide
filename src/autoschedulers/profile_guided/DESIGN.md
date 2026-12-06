@@ -195,20 +195,21 @@ ______________________________________________________________________
   factors, L1-thrashing tile heights, per-tile heap allocations, and
   TLB-thrashing planar channel loops.
 
-### Decision 4: Two-Tier Subgraph Decomposition, Skew-Aware Standalone Profiling, & Layout-Locked Grafting
+### Decision 4: Soft Subgraph Partitioning, Skew-Aware Isolation, & Layout-Coordinated Grafting
 
 - **Choice**:
-  1. Partition the DAG in Phase 1 only at **Structural Cut Points** (pipeline
-     outputs, `define_extern` stages, data-dependent/non-affine gathers or
-     full-domain scatters, multi-scale pyramid resolution boundaries, and
-     multi-consumer stages exceeding L2 capacity or having incompatible consumer
-     loop domains). Optional `compute_root` vs.
-     `compute_at`/`store_at`/`compute_inline` choices remain tunable *inside*
-     each subgraph in Phase 2.
-  2. Lock boundary buffer memory layouts (`reorder_storage`) across structural
-     cuts during simultaneous composite runs, summing profiler `time` and
+  1. Partition the DAG in Phase 1 into initial evaluation subgraphs using **Hard
+     Cuts** only where Halide semantics require a buffer boundary (pipeline
+     outputs, `define_extern` stages, and full-domain scatters), while treating
+     multi-consumer fan-out and multi-scale resolution boundaries as **Soft Cut
+     Seeds** that Phase 2/4 can dissolve whenever slice-scoped footprints fit in
+     L2/`GPUShared` (e.g., slice-independent `(z, c)` pyramids or bounded 1D LUT
+     gathers `LUT(g(x, y))` whose image input `g` is pointwise).
+  2. Co-align boundary buffer memory layouts (`reorder_storage`) across subgraph
+     cuts with downstream consumer lane axes, summing profiler `time` and
      device-copy entries across all `Func`s in each subgraph (accounting for
-     `compute_inline` folding producer work into consumers).
+     `compute_inline` folding producer work into consumers). `compute_inline`
+     folding producer work into consumers).
   3. Automatically switch starved subgraphs to **Standalone Subgraph Profiling**
      (materializing upstream cut buffers once and benchmarking
      `Pipeline(subgraph_outputs)` directly) whenever runtime skew across
@@ -275,106 +276,102 @@ ______________________________________________________________________
   zero-compile replay in both C++ and Python, clean git diffs, and direct input
   seeding for `partial`, `refine`, and cross-silicon `retarget` workflows.
 
-### Decision 7: Algebraic Spanning Grammar + Nine Domain-Independent Invariants + CEGAR
+### Decision 7: The Five Universal Scheduling Laws (Replacing Motif Heuristics)
 
 - **Choice**: Strictly separate **legality and completeness** (the schedule
   grammar) from **optimality** (empirical `Target::Profile` measurement +
-  counterexample-guided repair) via **nine domain-independent compiler
-  invariants**—zero motif-specific `if/else` heuristics or special code paths:
-  01. **Footprint-Invariance Hoisting ($\\Delta\\text{box}(u, L) = 0$)**: Along
-      any consumer LCA loop path, hoist producer $u$ outward across every loop
-      $L$ where `Internal::box_required` does not shrink ($|\\text{box}(u, L)| =
-      |\\text{box}(u, \\text{parent}(L))|$, including promoting to
-      `compute_root` when $|\\text{box}(u, L\_{\\text{par}})| \\ge
-      |\\text{box}(u, \\text{root})|$ across $>1$ parallel tasks/blocks). One
-      law subsumes 0D scalars, small matrices, 1D LUTs, and outer-tile-invariant
-      patch slices.
-  02. **Uniform Edge Staging (`Call::Image` $\\equiv$ `Call::Halide`) &
-      `MemoryType::Register` Promotion**: Evaluate reuse $\\text{evals}(v, L) /
-      |\\text{box}(u, L)|$ identically on input buffer wrappers and intermediate
-      `Func` edges to synthesize `.in(v)` staging panels (`GPUShared` / L1
-      `Stack`), and promote block- or thread-scoped producers with
-      constant-extent per-thread subtiles (`bound_extent`) directly to
-      `MemoryType::Register` (`PromoteGPURegisters`).
-  03. **Pure Byte-Capacity Placement (Zero Stage/Update Count Gates)**: Govern
-      sliding-window segments, multi-stage subtile/scanline fusion, register
-      residency, and multi-scale pyramid cuts strictly by exact `box_required`
-      bytes $\\le C\_{\\text{reg/L1/L2/Shared}}$ and coordinate constancy—never
-      by stage counts or `num_update_definitions()`.
-  04. **Variance-Guided Loop Commutation (`Var` $\\leftrightarrow$ `RVar`) &
-      AST-Bounded Unrolling**: Separate cross-coordinate sequential recurrences
-      from pointwise order-sensitive reductions; commute stride-1 SIMD `Var`
-      loops *inside* `RVar` loops whenever `RDom::where` predicates or `Select`
-      (`mux`) selectors depend on `RVar`s and not on the SIMD `Var`, unrolling
-      constant `RVar`s up to an instruction-cache AST budget.
-  05. **Semantics-Preserving `.specialize()` & Per-Node LCA Coordinate Search**:
-      Emit chained single-equality `.specialize(dim.min() == M)` /
-      `.specialize(dim.extent() == E)` fast paths on symbolic small axes from
-      Phase 1 bounds, and step individual producers independently up and down
-      their consumer LCA loop chain in Phase 4 using per-`Func` profiler
-      counters.
-  06. **Multi-Consumer Cone Splitting (`Func::clone_in`)**: When a producer
-      feeds disjoint consumer loop trees ($\\text{LCA}(C) = \\text{root}$),
-      partition $C$ into connected LCA cones ${G_j}$ via `.clone_in()` whenever
-      Roofline recompute cost $\\sum_j T\_{\\text{ALU}}(u, G_j) \<
-      T\_{\\text{ALU}}(u, \\text{root}) +
-      2|\\text{Bytes}_{\\text{DRAM}}(u)|/\\text{BW}_{\\text{DRAM}}$ and each
-      cone fits in L1/Shared.
-  07. **Coprime Stride Padding ($\\gcd(\\text{RowStride},
-      N\_{\\text{banks/sets}}) = 1$)**: Pad `GPUShared` panel strides and
-      multi-row CPU ring/tile strides by one alignment quantum via
-      `.align_storage()` whenever row stride aliases `gpu.shared_memory_banks`
-      or `cache_hierarchy.l1d_set_stride_bytes`, eliminating GPU bank conflicts
-      and CPU cache-set thrashing number-theoretically.
-  08. **Hardware-Parametric Vectorized Staging & Warp-Lane Mapping
-      (`GPULane`)**: Split contiguous GPU `.in()` staging axes by $v = \\max(1,
-      \\lfloor \\text{gpu.max_vector_load_bytes} / |T| \\rfloor)$ when panel
-      width $\\ge v \\cdot N\_{\\text{threads}}$ (adapting automatically across
-      GPU architectures' widest coalesced load/store widths), and bind
-      warp-width contiguous dimensions/reductions to `gpu_lanes`
-      (`gpu.warp_or_simdgroup_width`) so Halide lowers intra-warp reductions to
-      register shuffles.
-  09. **Boundary-Clamp Amortization in Edge Staging**: Include eliminated
-      boundary-clamp/select ALU ops ($\\text{taps} \\times \\text{ops}(u)$) in
-      the edge-staging Roofline inequality so multi-tap `BoundaryConditions`
-      wrappers stage once per tile in L1/`GPUShared` instead of evaluating clamp
-      branches at every stencil tap.
-  10. **Operand Reuse-Matrix Axis Selection & Two-Level `.in().in()` Register
-      Staging**: Construct the pure-axis $\\times$ `RVar`-operand incidence
-      matrix $M[d, e]$ to identify outer-product contractions where one operand
-      is stride-1 along $d$ and another is invariant along $d$
-      (`preferred_reuse_lane_dim`), permute internal producer `storage_order` to
-      match, and chain `.in(consumer).in()` register vector load wrappers on
-      unrolled contractions.
-  11. **AST Modular Phase Alignment ($P_d = \\operatorname{lcm}$) &
-      Narrow-Integer SIMD Widening**: Extract modular phase periods $P_d =
-      \\operatorname{lcm}\_k p_k \\le P\_{\\max}$ (`v % p`, `(v + c) % p`) and
-      minimum AST operand/cast byte width $b\_{\\min}$, widening natural SIMD
-      lanes by $|T| / b\_{\\min}$ on mixed-width integer stages and unrolling
-      inner phase-aligned loops by $P_d$ so `UnrollLoops` + `Simplify` fold away
-      per-pixel phase branches.
-  12. **Symbolic Finite-Difference Sublinear Brick Staging**: Probe producer
-      required box growth across interior consumer windows $W \\in \\{32,
-      128\\}$ via `Internal::box_required`; whenever $0 \<
-      \\Delta\\text{ext}\_p(128) / \\Delta\\text{ext}\_p(32) \\le 2.5$
-      (capturing `cast<int>(floor(x / s))`, rational pyramids, and 3D bilateral
-      grids without pattern matching), cut at the coarse source and
-      cooperatively stage its compact per-tile brick into `GPUShared` / L1
-      `Stack` across subgraphs.
-  13. **Hardware Software Pipelining (`GPUSharedAsync` `cp.async`, Guarded CPU
-      `.async()`, `.prefetch()`, & `.gpu_max_registers()`)**: Upgrade
-      cooperative `GPUShared` panels on `sm_80+` to `MemoryType::GPUSharedAsync`
-      (`cp.async`) when all 10 PTX unpredicated bare-load invariants hold; emit
-      CPU `.async()` strictly on non-hoisted, forward-folded (`factor >= 2`)
-      `StoreAtComputeAt` producers whose non-inline upstream dependencies reside
-      outside `store_at`; emit CPU `.prefetch()` on streaming `ComputeRoot`
-      inputs; and sweep `.gpu_max_registers(DeviceAPI::CUDA, R)` occupancy
-      targets during Phase 4 coordinate descent.
-- **Justification**: A bag of `if/else` heuristics fails silently on novel DAG
-  topologies (5D contractions, transposed scans, custom `extern`s) and encodes
-  hidden LLVM assumptions. An algebraic spanning set constrained by physical
-  invariants guarantees semantic equivalence and candidate coverage, while CEGAR
-  self-corrects unexpected compiler/hardware pathologies.
+  counterexample-guided repair) by collapsing all placement, staging, tiling,
+  vectorization, unrolling, layout, software-pipelining, and refinement rules
+  into **five universal, domain-independent compiler laws**—eliminating
+  `StageMotif` enums, node-level cut flags, and separate CPU/GPU staging code:
+
+  1. **Law 1 — Memory Placement & Staging Law *(Where Every Edge Lives)***:
+     Evaluate every directed read edge $e = (u \\to v)$—whether $u$ is a `Func`,
+     an `ImageParam`, or an `.in()` wrapper—per *edge* (never per node) along
+     the consumer loop hierarchy $\\text{Root/DRAM} \\supset \\text{L2} \\supset
+     \\text{L1/Shared} \\supset \\text{Register}$ using one Roofline objective:
+     $$\\text{Cost}(u @ L) = N\_{\\text{eval}}(L) \\cdot C\_{\\text{ALU}}(u,
+     \\mathcal{B}(e, L)) + \\frac{|\\mathcal{B}(e,
+     L)|}{\\text{BW}(\\text{Mem}(L))}, \\qquad |\\mathcal{B}(e, L)| \\le
+     \\text{Cap}(\\text{Mem}(L))$$
+
+     - *Zero-growth hoisting*: $\\Delta\\mathcal{B}(e, L) = 0$ automatically
+       hoists scalars, matrices, 1D LUTs, and broadcast slices above $L$ without
+       blocking pointwise sibling edges (`LUT(g(x, y))` keeps `g` fused).
+     - *Recursive staging*: High reuse or sublinear window growth (`floor(x/s)`,
+       bilateral grids, boundary-clamp wrappers) stages `u.in(v)` in `GPUShared`
+       / L1 `Stack`; applying the *exact same* operator once more (`Shared/L1`
+       $\\to$ `Register`) synthesizes two-level `.in().in()` register load
+       panels and `MemoryType::Register` accumulators.
+     - *Multi-consumer & slice cones*: Compares $\\sum_j \\text{Cost}(u @ G_j)$
+       against $\\text{Cost}(u @ \\text{root})$ to choose `Func::clone_in()` or
+       fuse entire multi-octave pyramids inside slice-independent outer batch
+       loops ($\\Delta\\mathcal{B}\_{\\text{batch}} = 1$).
+
+  2. **Law 2 — Loop Tiling & Vector Lane Law *(How `Vars` and `RVars` Map to
+     Hardware)***: Treat `PureVars` and `RVars` uniformly as a single iteration
+     space $\\mathcal{I} = \\text{Vars} \\times \\text{RVars}$ partitioned
+     across three hardware tiers: **`Grid/Parallel` $\\supset$
+     `Tile/L1/Shared (ro)` $\\supset$ `Register/SIMD (ri)`** (a pure stage is
+     simply $|\\text{RVars}| = 0$):
+
+     - *Reuse-optimal lane axis*: Select the parallelizable axis (`SIMD` on CPU
+       at narrowest AST operand width $|T|/b\_{\\min}$; `GPULane` / inner
+       `GPUThread` on GPU at `max_vector_load_bytes`) that maximizes
+       `coalesced_loads × broadcast_operands`, commuting inside any
+       control-invariant `RVar`.
+     - *2D/3D register & shared contraction blocking*: Tile pure axes into
+       `(BlockTile, ThreadRegTile)` while placing outer reduction step `ro` in
+       the middle `Tile/Shared` tier (*above* `gpu_threads` / SIMD) and `ri` in
+       the `Register` tier, so staged operand panels at `ro` serve all threads
+       and accumulators stay in registers.
+
+  3. **Law 3 — Constant-Folding Unroll Law *(When Unrolling Simplifies Code)***:
+     Specialize (`.specialize(min == M).specialize(extent == E)`) and unroll any
+     small-extent axis (`Var`, `RVar`, or specialized clone) by factor $k$ iff
+     constant-folding $k$ iterations collapses modular/branch structure (`Mod`
+     phase periods $P_d = \\operatorname{lcm}$, `Select`, `mux` interpreters,
+     `RDom::where` predicates) or increases FMA-to-load reuse within the
+     live-SSA register and instruction-cache AST budgets.
+
+  4. **Law 4 — Storage Layout & Ring Overlap Law *(How Buffers Align and
+     Pipeline)***: Configure every materialized or staged buffer with two
+     orthogonal properties—**spatial layout** and **temporal ring depth $K$**:
+
+     - *Conflict-free layout*: Permute `reorder_storage` so the stride-1 storage
+       axis matches the dominant consumer's lane axis, and pad multi-row inner
+       strides via `align_storage` so $\\gcd(\\text{RowStride},
+       N\_{\\text{banks/sets}}) = 1$.
+     - *Ring folding & async overlap*: Apply `fold_storage(L, K)` with $K =
+       \\text{span} + 1$ for spatial sliding windows and $K = 2$
+       (double-buffering) when overlapping producer–consumer stages via
+       `MemoryType::GPUSharedAsync` (`cp.async`), strictly guarded CPU
+       `.async()`, or streaming CPU `.prefetch()`, while merging co-staged
+       sibling loops and barriers via `Func::compute_with`.
+
+  5. **Law 5 — Composable Rewrite & Single-Oracle Search Law *(How Schedules
+     Evolve)***: Express Phase 3/4 candidate generation, soft-cut dissolution,
+     and multi-coordinate crossover as small, pure
+     `ScheduleTree -> ScheduleTree` rewrite operators—`StepLCA(u, ±1)`,
+     `StageEdge(e, tier)`, `FuseSiblings(u, w, L)` (`compute_with`),
+     `AlignStorage(u)` (`reorder_storage`), and `TuneOccupancy(u, R)`
+     (`.gpu_max_registers`)—all validated by **one** shared `RuleLegality` +
+     `AnalyticalPruner` oracle.
+
+| Universal Law                            | Subsumed Legacy Rules & New $>2\\times$ Capabilities                                                                                                           |
+| :--------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **1. Memory Placement & Staging Law**    | $\\Delta\\text{box}=0$ hoisting, per-edge LUT pass-through, `.in()` / `.in().in()`, sublinear bricks, clamp amortization, `clone_in`, slice pyramids.          |
+| **2. Loop Tiling & Vector Lane Law**     | Reuse-matrix `SIMD`/`GPULane` selection, narrow-SIMD widening, `Var`/`RVar` commutation, 2-level `(Block, RegTile)` + `ro`-above-threads GEMM/conv.            |
+| **3. Constant-Folding Unroll Law**       | `.specialize()` small-channel inner unrolling, Bayer/phase $P_d = \\operatorname{lcm}$ unrolling, constant-`RDom` `mux` collapse, live-SSA/AST caps.           |
+| **4. Storage Layout & Ring Overlap Law** | Consumer-aligned `reorder_storage`, coprime bank/set padding, sliding `fold_storage`, double-buffered `cp.async` / `.async()` / `.prefetch()`, `compute_with`. |
+| **5. Composable Rewrite & Search Law**   | Per-node LCA stepping, soft-cut dissolution (`ComputeRoot` $\\leftrightarrow$ `StoreAtComputeAt`), cross-cut layout tuning, surrogate crossover.               |
+
+- **Justification**: A bag of `if/else` motif rules fails on novel DAG
+  topologies and duplicates legality checks across passes. Reducing the entire
+  compiler grammar to five orthogonal laws shrinks rule complexity while
+  unlocking schedules—such as double-buffered `cp.async`, `compute_with` diamond
+  fusion, and slice-fused pyramids—that even expert handwritten schedules rarely
+  write by hand.
 
 ### Decision 8: Partial Schedules, Recursive Multi-Pass Refinement, & Hardware Retargeting (`autoscheduler.mode`)
 
@@ -518,93 +515,62 @@ compilation:
    points along the compute-vs.-bandwidth Pareto frontier advance to empirical
    `Target::Profile` selection.
 
-### 4.2 Algebraic Spanning `ScheduleTree` Grammar & IR-Driven Generators
+### 4.2 Algebraic Spanning `ScheduleTree` Grammar & The Five Universal Laws
 
 Rather than heuristic `if/else` pattern guesses, PGAS generates a **spanning set
-of provably legal `ScheduleTree` ASTs** constrained by exact interval/box
-feasibility (`Internal::boxes_required`, `can_prove`, `prove_associativity`):
+of provably legal `ScheduleTree` ASTs** from the **Five Universal Scheduling
+Laws** (Decision 7) constrained by exact interval/box feasibility
+(`Internal::boxes_required`, `can_prove`, `prove_associativity`):
 
-1. **IR-Divisor, Hardware-Boundary, & 2D Core-Grid Split Synthesis**: Candidate
-   split factors for an axis of extent $E$ and element size $|T|$ are derived
-   dynamically from the union of vector-lane multiples $k \\cdot V$ ($k \\le
-   k\_{\\max}$), cache-line and page boundaries ($\\text{cache_line_bytes}/|T|$,
-   $\\text{page_size_bytes}/\\text{row_stride_bytes}$), 1D core-wave partition
-   divisors $\\lceil E / (m N\_{\\text{threads}}) \\rceil$, 2D aspect-balanced
-   core-grid divisors $\\lceil E / \\sqrt{m N\_{\\text{cores}}} \\rceil$
-   (minimizing stencil apron surface-to-volume ratio), exact integer divisors of
-   $E$ near hardware boundaries, and bracketing powers of two snapped to
-   rational scaling denominators $q$.
-2. **Producer–Consumer Dominance Lattice & Nine Unified Algebraic Invariants**:
-   For each producer $P$ and the lowest common ancestor loop path
-   $\\text{LCA}(C_1, \\dots, C_n) = [L_0, L_1, \\dots, L_m]$ of its effective
-   consumer stages, valid placements form a finite lattice bounded below by
-   `compute_inline` (including sparse-domain work-reducing inlining whenever
-   $\\sum_c T_c P\_{\\text{root}}(c) \\le \\tau\_{\\text{work}}
-   P\_{\\text{root}}(P)$) and above by `compute_root`, governed by nine
-   domain-independent laws:
-   - **Footprint-Invariance Hoisting ($\\Delta B(P, L) = 0$)**: Any candidate
-     loop $L_k$ with $|B(P, L_k)| = |B(P, L\_{k-1})|$ hoists outward to
-     $L\_{k-1}$ (and to `compute_root` when $|B(P, L_0)| \\ge |B(P,
-     \\text{root})|$ across $N\_{\\text{tasks}} > 1$), eliminating redundant
-     recomputation of loop-invariant scalars, matrices, LUTs, and outer-tile
-     slices.
-   - **Uniform Edge Staging (`Call::Image` $\\equiv$ `Call::Halide`) & Boundary
-     Clamp Amortization**: Every read edge $e=(P \\to C)$—whether $P$ is an
-     input buffer wrapper, a `BoundaryConditions` clamp wrapper, or a computed
-     `Func`—evaluates Roofline benefit across both DRAM byte reuse and
-     eliminated multi-tap boundary-clamp ALU ops ($\\text{taps} \\times
-     \\text{ops}(P)$) to stage reused panels via `P.in(C)` (`GPUShared` on GPU;
-     aligned L1 `Stack` on CPU), while promoting coarsened block/thread
-     accumulators with `.bound_extent()` to `MemoryType::Register`.
-   - **Pure Byte-Capacity Fusion (Zero Stage/Update Count Proxies)**: Sliding
-     segments, multi-update `Func` fusion, and pyramid cuts check only exact
-     live bytes $\\sum\_{f \\in \\text{Active}(l)} |B(f, l)| \\le
-     C\_{\\text{cache}}(l)$ and coordinate constancy—fusing 35-update per-thread
-     matrices into registers, full narrow ISP chains into L1D, and L2-resident
-     coarse pyramid tails without stage-count or octave-modulo heuristics.
-   - **Variance-Guided Loop Commutation**: Updates without cross-coordinate
-     self-dependencies (`!has_sequential_self_dep && !has_scatter_store`)
-     commute stride-1 SIMD loops *inside* `RVar`s whenever `RDom::where`
-     predicates or `Select` (`mux`) conditions are invariant to the SIMD axis,
-     unrolling constant `RVar`s up to an I-cache AST op budget.
-   - **Guarded `.specialize()` Fast Paths**: Output stages emit chained
-     single-equality `.specialize(dim.min() == M).specialize(dim.extent() == E)`
-     clauses for small symbolic axes observed in Phase 1, enabling
-     `SimplifySpecializations` constant substitution while preserving exact
-     runtime fallback.
-   - **Multi-Consumer Cone Splitting (`Func::clone_in`)**: When consumers $C$
-     span disjoint `compute_root` loop trees ($\\text{LCA}(C) = \\text{root}$),
-     splits $C$ into connected LCA cones via `P.clone_in(C_j)` whenever total
-     Roofline recompute cost is strictly lower than global DRAM write + read
-     round-trip latency and each cone fits in L1/`GPUShared`.
-   - **Coprime Stride Padding ($\\gcd(\\text{RowStride},
-     N\_{\\text{banks/sets}}) = 1$)**: Pads internal multi-row `GPUShared`
-     panels and CPU ring/tile buffers by one alignment quantum via
-     `.align_storage()` whenever row stride aliases `gpu.shared_memory_banks` or
-     `cache_hierarchy.l1d_set_stride_bytes`, preventing shared-memory bank
-     serialization and L1D cache-set conflict misses.
-   - **Hardware-Parametric Vectorized Staging & `GPULane` Mapping**: Splits
-     contiguous GPU `.in()` staging axes by $v = \\max(1, \\lfloor
-     \\text{gpu.max_vector_load_bytes} / |T| \\rfloor)$ (adapting to each GPU
-     architecture's widest coalesced vector transaction width) and binds
-     warp-width (`gpu.warp_or_simdgroup_width`) contiguous reductions/loops to
-     `gpu_lanes` (`LowerWarpShuffles`).
+1. **Law 1 — Memory Placement & Staging
+   (`DRAM -> L2 -> L1/Shared -> Register`)**: Evaluates each read edge $e=(P
+   \\to C)$ per edge along $\\text{LCA}(C_1, \\dots, C_n) = [L_0, \\dots, L_m]$.
+   Edges with $\\Delta\\mathcal{B}(e, L)=0$ hoist automatically (keeping
+   pointwise sibling edges fused past bounded LUT gathers); sublinear or
+   multi-tap reused edges stage `.in(C)` in `GPUShared` / L1 `Stack`, and
+   recursive application from `Shared/L1 -> Register` yields `.in().in()` vector
+   load panels and `MemoryType::Register` accumulators; multi-consumer and
+   batch-sliced pyramids compare cone recomputation (`clone_in` / outer-slice
+   fusion) against `root` DRAM round-trips.
+2. **Law 2 — Unified 3-Tier Loop Tiling & Vector Lanes
+   (`Grid ⊃ Tile/ro ⊃ Register/ri`)**: Partitions `PureVars × RVars` across
+   hardware tiers using IR-divisor, cache/page-boundary, and 2D core-grid
+   splits; picks the `SIMD`/`GPULane` axis maximizing `coalesced × broadcast`
+   reuse at narrowest AST element width (commuting inside control-invariant
+   `RVar`s); and places outer reduction tiles `ro` in the `Tile/Shared` tier
+   above `gpu_threads` with 2D `(rx × ry)` per-thread register micro-tiles
+   inside.
+3. **Law 3 — Constant-Folding Unrolling & Specialization**: Emits
+   `.specialize(dim.min() == M).specialize(dim.extent() == E)` on small symbolic
+   axes and unrolls inner `Var`s, `RVar`s, or specialized channel/phase loops
+   whenever constant folding collapses `Mod`/`Select`/`mux`/`RDom::where`
+   branches or raises FMA-to-load reuse within live-SSA and I-cache budgets.
+4. **Law 4 — Storage Layout, Coprime Padding, & Ring Overlap**: Aligns producer
+   `reorder_storage` stride-1 axes with consumer lanes, pads multi-row strides
+   so $\\gcd(\\text{RowStride}, N\_{\\text{banks/sets}}) = 1$, folds sliding
+   rings by $K = \\text{span} + 1$ and software-pipelined rings by $K = 2$
+   (`GPUSharedAsync` `cp.async`, guarded CPU `.async()`, streaming
+   `.prefetch()`), and merges co-staged sibling loops via `Func::compute_with`.
+5. **Law 5 — Composable `ScheduleTree` Rewrites & Single Legality Oracle**:
+   Applies orthogonal rewrites (`StepLCA`, `StageEdge`, `FuseSiblings`,
+   `AlignStorage`, `TuneOccupancy`) filtered by one shared `RuleLegality` +
+   `AnalyticalPruner` pass.
 
-| Brittle Heuristic (Avoided)                    | Formal IR-Driven Generator (Implemented)                                                                                                                                                                                                                                |
-| :--------------------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| *"If `c` is 3 or 4, reorder/bound `c`."*       | **Symbolic Stride-1 Discovery & Guarded `.specialize()`**: Votes on $\\partial\\text{addr}/\\partial d = 1$ for $d^\*$, emits 2D L1 transpose tiles on crossed axes, and chains `.specialize(min == M).specialize(extent == E)` on small symbolic axes.                 |
-| *"If LUT or small matrix, `compute_root`."*    | **Footprint-Invariance Hoisting ($\\Delta B = 0$)**: Hoists any producer across consumer loops (up to `compute_root`) whenever `Internal::box_required` stops shrinking—handling 0D scalars, $4\\times 3$ matrices, $1024$-entry LUTs, and outer-tile slices uniformly. |
-| *"If pyramid, cut every 2nd octave."*          | **Rational Jacobian ($p/q$) & Pure L2 Capacity Cuts**: Snaps splits to $\\text{lcm}(q)$ and cuts multi-scale downsampling stages only when `estimated_root_bytes` exceeds L2 share, fusing entire geometric $\\sum 4^{-k}$ coarse pyramid tails in L2.                  |
-| *"Special-case GEMM / conv / Cholesky."*       | **Uniform `.in()` Edge Staging & `MemoryType::Register` Promotion**: Stages high-reuse input/producer edges via `.in(consumer)` (`GPUShared` / L1 `Stack`) and promotes constant-subtile (`bound_extent`) multi-stage reductions/solvers to `MemoryType::Register`.     |
-| *"Fuse fixed $N$ stages; cap `RVar` product."* | **Byte-Capacity Segments & Variance-Guided Commutation**: Bounds sliding segments strictly by L1D/L2 bytes, commutes SIMD loops inside `Var`-invariant `where`/`mux` `RVar`s, and bounds constant `RVar` unrolling by total unrolled AST ops.                           |
+| Brittle Heuristic (Avoided)                    | Unified Law Mechanism                                                                                                                                      |
+| :--------------------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| *"If `c` is 3 or 4, reorder/bound `c`."*       | **Laws 2 & 3**: Reuse-optimal lane selection + `.specialize(min == M, extent == E)` with inner constant-folding unroll.                                    |
+| *"If LUT or small matrix, `compute_root`."*    | **Law 1**: Per-edge $\\Delta\\mathcal{B}(e, L) = 0$ hoists `LUT`/matrix while keeping pointwise sibling image edges fused in the same kernel/strip.        |
+| *"If pyramid, cut every 2nd octave."*          | **Laws 1 & 5**: Batch/slice-independent pyramids ($\\Delta\\mathcal{B}\_B = 1$) fuse in L2/`Shared`; soft cuts dissolve empirically via `StepLCA`.         |
+| *"Special-case GEMM / conv / bilateral."*      | **Laws 1, 2, & 4**: Recursive `StageEdge` (`.in()` / `.in().in()`), 3-tier `(Block, ro, RegTile)` tiling, and double-buffered `cp.async` + `compute_with`. |
+| *"Fuse fixed $N$ stages; cap `RVar` product."* | **Laws 1 & 3**: Exact byte-capacity residency across tiers + AST constant-folding shrinkage & live-SSA unroll bounds.                                      |
 
 ```mermaid
 flowchart LR
-    DAG["Subgraph DAG + Exact boxes_required<br/>(Reverse Topo Order)"] --> R1
-    R1["Rule 1: Dominance Lattice<br/>compute_inline &prec; compute_at(l_in)<br/>&prec; store_at(l_out)+compute_at(l_in)<br/>&prec; compute_at(l_out) &prec; compute_root"] --> R2
-    R2["Rule 2: Algebraic Split Synthesis<br/>IR Divisors &cup; k&middot;V &cup; CacheLine/Page<br/>Rational Jacobian q-alignment &amp; Transpose Tiles"] --> R3
-    R3["Rule 3: Parallelism-Deficit RDom<br/>P_pure &lt; 2&middot;N_cores &rArr; prove_associativity + .rfactor()<br/>Scatter .atomic() | Recurrence orthogonal SIMD"] --> R4
-    R4["Rule 4: Dependency &amp; Resource CSP<br/>Stride-1 d* binding, Live-SSA Register Cap,<br/>.never_partition_all(), Equivalence-by-Construction"]
+    DAG["DAG Edges + Exact box_required<br/>(Only extern / scatter hard-cut)"] --> L1
+    L1["Law 1: Memory Placement &amp; Staging<br/>DRAM &rarr; L2 &rarr; L1/Shared &rarr; Register<br/>&Delta;B=0 hoist, .in()/.in().in(), clone_in"] --> L2
+    L2["Law 2: Loop Tiling &amp; Vector Lanes<br/>Grid &sup; Tile/ro &sup; Register/ri<br/>Reuse-matrix lanes &amp; RVar commutation"] --> L3
+    L3["Law 3: Constant-Folding Unroll<br/>.specialize() + Mod/Select/mux collapse<br/>within Live-SSA &amp; I-Cache budgets"] --> L4
+    L4["Law 4 &amp; 5: Layout, Ring Overlap &amp; Rewrites<br/>Coprime stride, fold_storage(K), cp.async/.async,<br/>compute_with + Single Legality Oracle"]
 ```
 
 Key Halide semantic legality and hard resource invariants enforced by
