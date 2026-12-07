@@ -4,21 +4,20 @@
 #include "SandboxedRunner.h"
 #include "ScheduleTree.h"
 #include "TraceAnalyzer.h"
+#include "WorkerProtocol.h"
 
 #include <algorithm>
-#include <atomic>
 #include <cctype>
-#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
-#include <fstream>
+#include <deque>
 #include <iostream>
 #include <locale>
 #include <map>
+#include <memory>
 #include <sstream>
 #include <string>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -29,10 +28,15 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include <fcntl.h>
+#include <io.h>
 #include <windows.h>
 #ifdef _MSC_VER
 #include <crtdbg.h>
 #endif
+#else
+#include <cerrno>
+#include <unistd.h>
 #endif
 
 namespace {
@@ -115,30 +119,6 @@ double parse_double_val(const std::string &v, double fallback = 0.0) {
     iss.imbue(std::locale::classic());
     double out = fallback;
     return (iss >> out) ? out : fallback;
-}
-
-bool read_text_file(const std::string &path, std::string *out) {
-    std::ifstream in(path, std::ios::in | std::ios::binary);
-    if (!in.is_open()) {
-        return false;
-    }
-    std::ostringstream ss;
-    ss << in.rdbuf();
-    if (in.bad()) {
-        return false;
-    }
-    *out = ss.str();
-    return true;
-}
-
-bool write_text_file(const std::string &path, const std::string &content) {
-    std::ofstream out(path, std::ios::out | std::ios::binary | std::ios::trunc);
-    if (!out.is_open()) {
-        return false;
-    }
-    out.write(content.data(), static_cast<std::streamsize>(content.size()));
-    out.flush();
-    return out.good();
 }
 
 // Decodes an `i:<int64>`, `u:<uint64>`, or `f:<double>` wire literal into a typed constant `Expr` matching `t`.
@@ -252,8 +232,6 @@ struct WorkerRequest {
     HardwareProfile hw;
     PGASOptions options;
     std::vector<ScheduleTree> candidates;
-    bool batch_mode = false;
-    double worker_deadline_sec = 3600.0;
     bool collect_profile_counters = false;
     int isolated_subgraph_id = -1;
     std::vector<std::pair<std::string, std::string>> param_records;
@@ -295,6 +273,8 @@ void parse_worker_option_field(const std::string &opt_key,
         options->seed = parse_u64_val(val, 1337);
     } else if (opt_key == "memory_limit_bytes") {
         options->memory_limit_bytes = parse_u64_val(val, 0);
+    } else if (opt_key == "compile_specializations") {
+        options->compile_specializations = parse_bool_val(val);
     }
 }
 
@@ -329,10 +309,6 @@ WorkerRequest parse_worker_request(const std::string &req_text) {
             req.param_records.emplace_back(key, val);
         } else if (key == "target") {
             target_str = unescape_line(val);
-        } else if (key == "batch_mode") {
-            req.batch_mode = parse_bool_val(val);
-        } else if (key == "worker_deadline_sec") {
-            req.worker_deadline_sec = parse_double_val(val, 3600.0);
         } else if (key == "collect_profile_counters") {
             req.collect_profile_counters = parse_bool_val(val);
         } else if (key == "isolated_subgraph_id") {
@@ -499,224 +475,209 @@ void prebind_batch_pipeline_inputs(const Pipeline &p,
     }
 }
 
-// Background watchdog thread that calls `std::_Exit(3)` if any single batch candidate exceeds `per_cand_limit_sec`.
-class ScopedCandidateWatchdog {
-    std::atomic<int64_t> active_start_ns_{0};
-    std::atomic<bool> stop_{false};
-    std::thread thread_;
-
-    static int64_t now_steady_ns() {
-        return std::chrono::duration_cast<std::chrono::nanoseconds>(
-                   std::chrono::steady_clock::now().time_since_epoch())
-            .count();
-    }
-
-public:
-    explicit ScopedCandidateWatchdog(double per_cand_limit_sec)
-        : thread_([this, per_cand_limit_sec]() {
-              while (!stop_.load(std::memory_order_relaxed)) {
-                  std::this_thread::sleep_for(std::chrono::milliseconds(100));
-                  const int64_t s_ns = active_start_ns_.load(std::memory_order_relaxed);
-                  if (s_ns > 0 &&
-                      static_cast<double>(now_steady_ns() - s_ns) * 1e-9 > per_cand_limit_sec) {
-                      // Use distinct exit code 77 (avoiding MSVC CRT `abort()` exit code 3).
-                      std::_Exit(77);
-                  }
-              }
-          }) {
-    }
-
-    ~ScopedCandidateWatchdog() {
-        stop_.store(true, std::memory_order_relaxed);
-        if (thread_.joinable()) {
-            thread_.join();
-        }
-    }
-
-    void begin_candidate() {
-        active_start_ns_.store(now_steady_ns(), std::memory_order_relaxed);
-    }
-
-    void end_candidate() {
-        active_start_ns_.store(0, std::memory_order_relaxed);
-    }
-
-    ScopedCandidateWatchdog(const ScopedCandidateWatchdog &) = delete;
-    ScopedCandidateWatchdog &operator=(const ScopedCandidateWatchdog &) = delete;
+// A pipeline loaded once per persistent worker, with its inputs bound for every candidate.
+struct LoadedPipeline {
+    Pipeline pipeline;
+    DAGInfo dag;
+    ScopedParameterBindings bindings;  // destroyed first, restoring the Parameters it bound
+    bool inputs_prebound = false;
 };
 
-// Evaluates all batch candidates sequentially, flushing `===PGAS_BATCH_ITEM <i>===` blocks incrementally to `result_path`.
-int run_worker_batch_evaluation(const Pipeline &p,
-                                const DAGInfo &dag,
-                                const WorkerRequest &req,
-                                const std::string &result_path) {
-    BudgetTimer deadline(req.worker_deadline_sec);
-    ScopedParameterBindings shared_guard(p);
-
-    std::ofstream out(result_path, std::ios::out | std::ios::binary | std::ios::trunc);
-    if (!out.is_open()) {
-        return 2;
+// Persistent-worker byte channel over the process's stdin/stdout. Stray prints from Halide or user
+// code are redirected to stderr so they can never corrupt the protocol stream.
+class ServeChannel {
+public:
+    ServeChannel() {
+#ifdef _WIN32
+        _setmode(_fileno(stdin), _O_BINARY);
+        out_fd_ = _dup(_fileno(stdout));
+        _setmode(out_fd_, _O_BINARY);
+        _dup2(_fileno(stderr), _fileno(stdout));
+#else
+        out_fd_ = dup(STDOUT_FILENO);
+        dup2(STDERR_FILENO, STDOUT_FILENO);
+#endif
     }
 
-    const bool share_full_pipeline_inputs = (req.isolated_subgraph_id < 0);
-    if (share_full_pipeline_inputs && !req.candidates.empty()) {
-        prebind_batch_pipeline_inputs(p, dag, req.target, req.options);
-    }
-
-    const SearchTuningConfig &stune = req.options.tuning.search;
-    const double per_cand_limit_sec = std::clamp(
-        req.worker_deadline_sec * 0.60,
-        (std::min)(stune.worker_per_cand_min_sec, 7.5),
-        10.5);
-    ScopedCandidateWatchdog watchdog(per_cand_limit_sec);
-
-    for (size_t c = 0; c < req.candidates.size(); ++c) {
-        if (deadline.expired(0.1)) {
-            CandidateRunResult t_res;
-            t_res.timed_out = true;
-            t_res.error_message = "Worker batch deadline reached";
-            out << "===PGAS_BATCH_ITEM " << c << "===\n"
-                << t_res.serialize_text()
-                << "\n===PGAS_BATCH_END===\n";
-            out.flush();
-            continue;
+    bool send(const std::string &command, uint64_t id, const std::string &payload = std::string()) {
+        const std::string bytes = encode_worker_frame(command, id, payload);
+        size_t off = 0;
+        while (off < bytes.size()) {
+#ifdef _WIN32
+            const int n = _write(out_fd_, bytes.data() + off, static_cast<unsigned>(bytes.size() - off));
+#else
+            const ssize_t n = write(out_fd_, bytes.data() + off, bytes.size() - off);
+            if (n < 0 && errno == EINTR) {
+                continue;
+            }
+#endif
+            if (n <= 0) {
+                return false;
+            }
+            off += static_cast<size_t>(n);
         }
-
-        watchdog.begin_candidate();
-        CandidateRunResult c_res = evaluate_candidate_in_process(
-            p, req.candidates[c], dag, req.target, req.hw, req.options,
-            req.collect_profile_counters, req.isolated_subgraph_id,
-            /*reuse_bound_inputs=*/share_full_pipeline_inputs);
-        if (!c_res.succeeded && share_full_pipeline_inputs &&
-            (c_res.error_message.find("before the min") != std::string::npos ||
-             c_res.error_message.find("beyond the min") != std::string::npos ||
-             c_res.error_message.find("beyond the max") != std::string::npos ||
-             c_res.error_message.find("Constraint violated") != std::string::npos)) {
-            shared_guard.restore();
-            shared_guard = ScopedParameterBindings(p);
-            prebind_batch_pipeline_inputs(p, dag, req.target, req.options);
-            c_res = evaluate_candidate_in_process(
-                p, req.candidates[c], dag, req.target, req.hw, req.options,
-                req.collect_profile_counters, req.isolated_subgraph_id,
-                /*reuse_bound_inputs=*/true);
-        }
-        watchdog.end_candidate();
-
-        out << "===PGAS_BATCH_ITEM " << c << "===\n"
-            << c_res.serialize_text()
-            << "\n===PGAS_BATCH_END===\n";
-        out.flush();
+        return true;
     }
-    return 0;
+
+    // Blocks for the next frame; returns false when the pool closed the stream.
+    bool recv(WorkerFrame *frame) {
+        char buf[1 << 16];
+        while (!decoder_.pop(frame)) {
+#ifdef _WIN32
+            const int n = _read(0, buf, sizeof(buf));
+#else
+            const ssize_t n = read(STDIN_FILENO, buf, sizeof(buf));
+            if (n < 0 && errno == EINTR) {
+                continue;
+            }
+#endif
+            if (n <= 0) {
+                return false;
+            }
+            decoder_.append(buf, static_cast<size_t>(n));
+        }
+        return true;
+    }
+
+private:
+    int out_fd_ = -1;
+    WorkerFrameDecoder decoder_;
+};
+
+bool is_input_bounds_error(const std::string &msg) {
+    for (const char *needle : {"before the min", "beyond the min", "beyond the max", "Constraint violated"}) {
+        if (msg.find(needle) != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
 }
 
-// Evaluates a single-candidate worker request in process (optionally synchronizing at a two-phase
-// wave barrier `<compiled_flag_path>` / `<go_flag_path>`) and returns its `CandidateRunResult`.
-CandidateRunResult run_worker_single_evaluation(const Pipeline &p,
-                                                const DAGInfo &dag,
-                                                const WorkerRequest &req,
-                                                const std::string &compiled_flag_path,
-                                                const std::string &go_flag_path) {
+// `LOAD <key>`: deserializes the pipeline named in `payload` and analyzes its DAG.
+std::unique_ptr<LoadedPipeline> load_pipeline(const std::string &payload) {
+    const size_t nl = payload.find('\n');
+    const std::string hlpipe_path = payload.substr(0, nl);
+    const WorkerRequest req = parse_worker_request(nl == std::string::npos ? std::string() : payload.substr(nl + 1));
+    std::map<std::string, Parameter> params = deserialize_parameters(hlpipe_path);
+    apply_parameter_records(req.param_records, params);
+    auto loaded = std::make_unique<LoadedPipeline>();
+    loaded->pipeline = deserialize_pipeline(hlpipe_path, params);
+    loaded->dag = analyze_dag(loaded->pipeline, req.target, req.hw, req.options.tuning);
+    loaded->bindings = ScopedParameterBindings(loaded->pipeline);
+    return loaded;
+}
+
+// `EVAL <id>`: compiles the candidate, reports READY, waits for GO (or SKIP), then times it.
+CandidateRunResult evaluate_request(LoadedPipeline &lp, const std::string &payload,
+                                    uint64_t id, ServeChannel &channel) {
+    const WorkerRequest req = parse_worker_request(payload);
     if (req.candidates.empty()) {
         CandidateRunResult err;
         err.error_message = "No candidate_tree in worker request";
         return err;
     }
-
-    ScopedParameterBindings shared_guard(p);
-    const bool share_full_inputs = (req.isolated_subgraph_id < 0);
-    if (share_full_inputs) {
-        prebind_batch_pipeline_inputs(p, dag, req.target, req.options);
+    const bool share_inputs = (req.isolated_subgraph_id < 0);
+    if (share_inputs && !lp.inputs_prebound) {
+        prebind_batch_pipeline_inputs(lp.pipeline, lp.dag, req.target, req.options);
+        lp.inputs_prebound = true;
     }
-
-    if (compiled_flag_path.empty() || go_flag_path.empty()) {
-        return evaluate_candidate_in_process(
-            p, req.candidates[0], dag, req.target, req.hw, req.options,
-            req.collect_profile_counters, req.isolated_subgraph_id, share_full_inputs);
-    }
-
-    BudgetTimer deadline(req.worker_deadline_sec);
-    const double per_cand_limit_sec = (std::max)(2.0, req.worker_deadline_sec - 0.15);
-    ScopedCandidateWatchdog watchdog(per_cand_limit_sec);
-    watchdog.begin_candidate();
-
-    auto on_compiled_wait = [&]() -> bool {
-        watchdog.end_candidate();
-        write_text_file(compiled_flag_path, "READY\n");
-        while (!deadline.expired(0.05)) {
-            std::string go_txt;
-            if (read_text_file(go_flag_path, &go_txt) && go_txt.find("GO") != std::string::npos) {
-                watchdog.begin_candidate();
-                return true;
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    auto wait_for_go = [&]() {
+        WorkerFrame frame;
+        if (!channel.send("READY", id) || !channel.recv(&frame)) {
+            std::_Exit(0);  // the pool went away
         }
-        return false;
+        return frame.command == "GO";
     };
-
     CandidateRunResult res = evaluate_candidate_in_process(
-        p, req.candidates[0], dag, req.target, req.hw, req.options,
-        req.collect_profile_counters, req.isolated_subgraph_id,
-        /*reuse_bound_inputs=*/share_full_inputs, on_compiled_wait);
-    watchdog.end_candidate();
+        lp.pipeline, req.candidates[0], lp.dag, req.target, req.hw, req.options,
+        req.collect_profile_counters, req.isolated_subgraph_id, share_inputs, wait_for_go);
+    if (!res.succeeded && !res.timed_out && share_inputs && is_input_bounds_error(res.error_message)) {
+        // This candidate needs larger inputs than the shared binding: re-infer them and retry. The
+        // pool already released this worker to run, so no second READY/GO handshake is needed.
+        lp.bindings.restore();
+        lp.bindings = ScopedParameterBindings(lp.pipeline);
+        prebind_batch_pipeline_inputs(lp.pipeline, lp.dag, req.target, req.options);
+        res = evaluate_candidate_in_process(
+            lp.pipeline, req.candidates[0], lp.dag, req.target, req.hw, req.options,
+            req.collect_profile_counters, req.isolated_subgraph_id, /*reuse_bound_inputs=*/true);
+    }
     return res;
+}
+
+// `halide_pgas_worker --serve`: evaluates candidates sent by the plugin's `WorkerPool` until QUIT
+// or end of input. Loaded pipelines are cached by key (a few, LRU) so alternating between the full
+// pipeline and isolated sub-pipelines does not repeat deserialization and input-bounds inference.
+int run_serve_loop() {
+    constexpr size_t kMaxLoadedPipelines = 3;
+    ServeChannel channel;
+    std::deque<std::pair<uint64_t, std::unique_ptr<LoadedPipeline>>> loaded;  // most recent first
+    std::string load_error;
+
+    WorkerFrame frame;
+    while (channel.recv(&frame)) {
+        if (frame.command == "QUIT") {
+            return 0;
+        }
+        if (frame.command == "LOAD") {
+            auto it = std::find_if(loaded.begin(), loaded.end(),
+                                   [&](const auto &e) { return e.first == frame.id; });
+            if (it != loaded.end()) {
+                auto entry = std::move(*it);
+                loaded.erase(it);
+                loaded.push_front(std::move(entry));
+                channel.send("LOADED", frame.id);
+                continue;
+            }
+            try {
+                loaded.emplace_front(frame.id, load_pipeline(frame.payload));
+                while (loaded.size() > kMaxLoadedPipelines) {
+                    loaded.pop_back();
+                }
+                load_error.clear();
+                channel.send("LOADED", frame.id);
+            } catch (const std::exception &e) {
+                load_error = e.what();
+                channel.send("LOADFAIL", frame.id, load_error);
+            } catch (...) {
+                load_error = "Unknown exception while loading pipeline";
+                channel.send("LOADFAIL", frame.id, load_error);
+            }
+            continue;
+        }
+        if (frame.command != "EVAL") {
+            continue;
+        }
+
+        CandidateRunResult res;
+        if (loaded.empty() || !load_error.empty()) {
+            res.error_message = "No pipeline loaded: " + load_error;
+        } else {
+            try {
+                res = evaluate_request(*loaded.front().second, frame.payload, frame.id, channel);
+            } catch (const std::bad_alloc &) {
+                res.out_of_memory = true;
+                res.error_message = "std::bad_alloc in halide_pgas_worker";
+            } catch (const std::exception &e) {
+                res.error_message = e.what();
+            } catch (...) {
+                res.error_message = "Unknown exception in halide_pgas_worker";
+            }
+        }
+        if (!channel.send("RESULT", frame.id, res.serialize_text())) {
+            return 0;
+        }
+    }
+    return 0;
 }
 
 }  // namespace
 
 int main(int argc, char **argv) {
     configure_platform_crash_suppression();
-
-    if (argc != 4 && argc != 6) {
-        std::cerr << "Usage: halide_pgas_worker <hlpipe_path> <request_path> <result_path> "
-                     "[compiled_flag_path go_flag_path]\n";
+    if (argc != 2 || std::string(argv[1]) != "--serve") {
+        std::cerr << "Usage: halide_pgas_worker --serve\n"
+                     "Evaluates PGAS schedule candidates sent by the ProfileGuided plugin over stdin/stdout.\n";
         return 2;
     }
-
-    const std::string hlpipe_path = argv[1];
-    const std::string request_path = argv[2];
-    const std::string result_path = argv[3];
-    const std::string compiled_flag_path = (argc == 6) ? argv[4] : "";
-    const std::string go_flag_path = (argc == 6) ? argv[5] : "";
-
-    CandidateRunResult result;
-    try {
-        std::string req_text;
-        if (!read_text_file(request_path, &req_text)) {
-            result.error_message = "Failed to read worker request file: " + request_path;
-            write_text_file(result_path, result.serialize_text());
-            return 0;
-        }
-
-        const WorkerRequest req = parse_worker_request(req_text);
-        std::map<std::string, Parameter> params = deserialize_parameters(hlpipe_path);
-        apply_parameter_records(req.param_records, params);
-        const Pipeline p = deserialize_pipeline(hlpipe_path, params);
-        const DAGInfo dag = analyze_dag(p, req.target, req.hw, req.options.tuning);
-
-        if (req.batch_mode) {
-            return run_worker_batch_evaluation(p, dag, req, result_path);
-        }
-
-        result = run_worker_single_evaluation(p, dag, req, compiled_flag_path, go_flag_path);
-    } catch (const Halide::Error &e) {
-        result.succeeded = false;
-        result.error_message = e.what();
-    } catch (const std::bad_alloc &) {
-        result.succeeded = false;
-        result.out_of_memory = true;
-        result.error_message = "std::bad_alloc in halide_pgas_worker";
-    } catch (const std::exception &e) {
-        result.succeeded = false;
-        result.error_message = e.what();
-    } catch (...) {
-        result.succeeded = false;
-        result.error_message = "Unknown unhandled exception in halide_pgas_worker";
-    }
-
-    if (!write_text_file(result_path, result.serialize_text())) {
-        std::cerr << "halide_pgas_worker: failed to write result file: " << result_path << "\n";
-        return 2;
-    }
-    return 0;
+    return run_serve_loop();
 }

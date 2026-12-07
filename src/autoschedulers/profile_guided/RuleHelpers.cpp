@@ -1698,6 +1698,67 @@ int compute_coprime_stride_modulus(const FuncNode &node,
     return base_q;
 }
 
+// Codegen-time tail canonicalization, applied to a tree only where it is compiled (candidate
+// evaluation and the emitted winner) -- never during enumeration or analytical ranking, whose cost
+// models assume the tails the grammar generated.
+//
+// Rewrites `ShiftInwards` / `Auto` tails on the pure stage of every `round_up_safe` intermediate to
+// `RoundUp`. Both strategies compute ceil(E/F)*F points (ShiftInwards recomputes an overlapping last
+// block), so the rewrite is compute-neutral: RoundUp only pads the allocation by < F per dimension and
+// drops the clamped min/max chains ShiftInwards threads through sliding-window, storage-folding and
+// allocation bounds inference -- the dominant lowering cost on deep fused CPU pipelines. Update
+// stages keep their `GuardWithIf` tails: their extents are unknown here, so RoundUp is not
+// compute-neutral there. Folded and explicitly bounded dimensions keep their tails (their footprint
+// must not grow), as do `compute_with` members (loop structures must stay aligned) and user-locked
+// stages. Idempotent.
+void promote_round_up_tails(ScheduleTree &tree, const DAGInfo &dag) {
+    std::set<std::string> compute_with_members;
+    for (const FuncScheduleSpec &fs : tree.funcs) {
+        if (!fs.compute_with_func.empty()) {
+            compute_with_members.insert(fs.func_name);
+            compute_with_members.insert(fs.compute_with_func);
+        }
+    }
+    for (size_t i = 0; i < tree.funcs.size() && i < dag.nodes.size(); ++i) {
+        const FuncNode &node = dag.nodes[i];
+        FuncScheduleSpec &spec = tree.funcs[i];
+        if (!node.round_up_safe || spec.placement == PlacementKind::ComputeInline ||
+            spec.has_lock(ScheduleLock::Stages) || compute_with_members.count(node.name)) {
+            continue;
+        }
+        std::set<std::string> pinned_dims;
+        if (spec.fold_storage.has_value()) {
+            pinned_dims.insert(spec.fold_storage->dim_var);
+        }
+        for (const BoundExtentSpec &b : spec.bound_extents) {
+            pinned_dims.insert(b.dim_var);
+        }
+        const std::vector<std::string> &pure_args = node.func.args();
+        for (StageScheduleSpec &st : spec.stages) {
+            if (st.stage_index != 0) {
+                continue;
+            }
+            std::map<std::string, std::string> root_dim;  // split-derived var -> pure dim it came from
+            for (const std::string &a : pure_args) {
+                root_dim[a] = a;
+            }
+            for (SplitDirective &sp : st.splits) {
+                auto it = root_dim.find(sp.old_var);
+                if (it == root_dim.end() || sp.is_rvar) {
+                    continue;  // fused or reduction var: leave as generated
+                }
+                const std::string root = it->second;
+                root_dim[sp.outer_var] = root;
+                root_dim[sp.inner_var] = root;
+                if (!pinned_dims.count(root) &&
+                    (sp.tail == TailStrategy::ShiftInwards || sp.tail == TailStrategy::Auto)) {
+                    sp.tail = TailStrategy::RoundUp;
+                }
+            }
+        }
+    }
+}
+
 }  // namespace PGAS
 }  // namespace Autoscheduler
 }  // namespace Internal

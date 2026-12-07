@@ -156,8 +156,11 @@ ______________________________________________________________________
      `points_required_at_production`, `points_required_inwards`,
      `parallel_tasks`, and `copy_to_host`/`copy_to_device`).
   3. Measure grafted pipelines and Phase 4 finalists **without**
-     `Target::Profile` using high-resolution wall-clock timers
-     (`halide_current_time_ns`).
+     `Target::Profile` using exactly the ground-truth protocol of `RunGen`:
+     Halide's adaptive `Halide::Tools::benchmark` loop over back-to-back calls
+     (each followed by a device sync) until the best and third-best samples
+     agree within 3% (`search.timing_min_sec`, default 0.1 s), on inputs sized
+     like `RunGen --estimate_all` (estimate box unioned with the bounds query).
 - **Justification**: Full-resolution load/store tracing adds
   $10\\text{--}100\\times$ overhead and distorts caches, whereas a single proxy
   pass captures data-dependent access patterns and dynamic `RDom` bounds.
@@ -226,36 +229,41 @@ ______________________________________________________________________
   boundary isolation eliminates $O(|V|)$ whole-DAG recompilation overhead per
   subgraph candidate.
 
-### Decision 5: Cross-Platform Worker Isolation + Parallel Wave Compilation + Calibrated Harness
+### Decision 5: Persistent Parallel Worker Pool with Suspended-Timing Isolation
 
 - **Choice**:
-  1. Execute untrusted candidates in a dedicated `halide_pgas_worker` child
-     process spawned via `CreateProcess` + Windows Job Objects
-     (`JOB_OBJECT_LIMIT_PROCESS_MEMORY`) on Windows and `posix_spawn` +
-     `setrlimit` + watchdog timer on macOS/Linux, communicating via
-     `Halide::serialize_pipeline` (`.hlpipe`) and compact binary/JSON result
-     records. Provide an in-process `ProfilerScope` + bounded `custom_malloc`
-     backend when `WITH_SERIALIZATION=OFF` or `sandbox_mode=in_process`.
-  2. Overlap candidate compilation across $W$ parallel worker processes via a
-     **Two-Phase `READY`/`GO` Barrier (`evaluate_batch_parallel_waves`)**: up to
-     `parallel_compile_workers` workers compile their assigned schedules in
-     parallel (`compile_jit`), signal `READY`, pause their execution watchdogs,
-     and wait until the parent releases each worker **strictly one at a time**
-     (`GO`) for uncontended sequential timing with $1\\times$ peak device/LLC
-     footprint.
-  3. Configure `halide_profiler_state::sleep_time` to $200;\\mu\\text{s}$ (with
-     high-resolution OS timer period on Windows and optional
-     `Target::ProfileByTimer` on POSIX) and calibrate iteration count $N$ so
-     profiled runs collect $\\ge 150\\text{--}200$ samples, performing LLC
-     cache-scrubbing sweeps ($1.5\\times \\text{LLC}$) **outside** the
-     timed/profiled window.
-- **Justification**: Raw `fork()` without `exec()` does not exist on Windows and
-  crashes or deadlocks processes holding Metal, CUDA, GCD, or multithreaded LLVM
-  ORC JIT state. Spawning `halide_pgas_worker` cleanly isolates segfaults, GPU
-  hangs, and OOMs across all host OSes; two-phase wave compilation parallelizes
-  LLVM/PTX compile latency without corrupting cache/GPU measurements; and
-  $200;\\mu\\text{s}$ sampling + out-of-band LLC scrubbing eliminates 1 kHz
-  quantization noise without polluting profiler buckets.
+  1. Execute untrusted candidates in `halide_pgas_worker --serve` processes
+     (`WorkerPool.h/.cpp`): a pool of `parallel_compile_workers` (capped at half
+     the physical cores) persistent children per autoscheduling run, spawned via
+     `CreateProcess` + kill-on-close Job Objects
+     (`JOB_OBJECT_LIMIT_PROCESS_MEMORY`) on Windows and `fork`/`execv` +
+     `setrlimit` on POSIX, each talking to the plugin over its stdin/stdout with
+     length-prefixed frames (`WorkerProtocol.h`: `LOAD`/`EVAL`/`GO`/`SKIP` ->
+     `LOADED`/`READY`/`RESULT`). Workers keep deserialized pipelines, DAG
+     analysis and bound inputs keyed by pipeline identity, so consecutive
+     batches skip process start-up, the 150 MB `Halide.dll` load, CUDA context
+     creation and input-bounds inference. An in-process `ProfilerScope` +
+     bounded `custom_malloc` backend remains for `WITH_SERIALIZATION=OFF` or
+     `sandbox_mode=in_process`.
+  2. Every idle worker compiles the next candidate concurrently. When one
+     reports `READY`, all still-compiling workers are suspended
+     (`NtSuspendProcess` / `SIGSTOP`) while it is timed, then resumed, so
+     measurements never compete with compilation for cores, caches or memory
+     bandwidth and no compile work is discarded.
+  3. Compile-cost-aware admission: a new compile starts only while the median
+     compile time observed for that pipeline fits in the batch budget; a compile
+     already running may finish past it, bounded by the run deadline
+     (`begin_worker_pool_run(budget_sec)`). Compiles killed at the run deadline
+     still report their elapsed time as a lower bound. Every result carries its
+     measured `compile_sec`, which later budget decisions consume.
+- **Justification**: Lowering and LLVM/PTX codegen dominate candidate cost on
+  deep pipelines (5–28 s per candidate; spike S1). Per-batch processes with a
+  fixed per-candidate watchdog serialized compilation on Windows and killed
+  every candidate whose compile exceeded the watchdog, leaving 14 of 34 baseline
+  configurations with zero measured candidates. Persistent parallel workers
+  raise compile throughput by the pool width, suspension keeps timing clean
+  without wave barriers, and cost-aware admission spends the budget only on
+  compiles that can finish.
 
 ### Decision 6: Canonical JSON `ScheduleTree` Serialization, Cache Replay, & Schedule I/O
 
@@ -514,6 +522,38 @@ capabilities:
 - **Justification**: Each module replaces ad-hoc special cases with one clean
   algebraic invariant, allowing PGAS to surpass handwritten `apps/` schedules by
   $>2\\times$ without domain-specific heuristics.
+
+### Decision 11: Measure What Ships, Within the Budget (Section 6 of `PROGRESS.md`)
+
+- **Choice**:
+  1. **Fidelity**: candidates are timed with the same protocol and problem
+     instance `RunGen --estimate_all` uses (Decision 1), and the emitted
+     schedule -- the winner after re-legalization and `GuardSynthesizer`
+     `.specialize()` guards -- is timed against the measured winner with its
+     specializations compiled in (`compile_specializations`); the faster one
+     ships. No unmeasured post-search transformation can make the result slower.
+  2. **Compile-neutral tail canonicalization**: on Funcs whose over-compute can
+     never widen a pipeline input or output region (`FuncNode::round_up_safe`:
+     every upstream input access is clamped or boundary-conditioned), pure-stage
+     `ShiftInwards` tails become `RoundUp`. Both compute the same $\\lceil
+     E/F\\rceil F$ points, but RoundUp avoids the clamped min/max chains that
+     make sliding-window, storage-folding and allocation bounds inference
+     dominate lowering (2–4x faster lowering on deep CPU pipelines).
+     Update-stage tails stay guarded: their extents are unknown at this point,
+     so RoundUp would not be compute-neutral there.
+  3. **Budget contract**: Phase 4 repeats bottleneck-directed rounds around the
+     current best (re-profiling it on CPU after each improvement) until no
+     unmeasured neighbor remains or only one compile is left for confirmation.
+     Phase 5 equivalence verification always runs for race-condition directives;
+     otherwise it runs only when four full-pipeline compiles at the observed
+     compile time fit in the remaining budget, since Halide schedules preserve
+     semantics by construction.
+- **Justification**: Spikes S1 and S3 showed that the binding constraints were
+  compile throughput and measurement fidelity, not search strategy: the harness
+  under-sized inputs whose region depends on their own extent (bilateral-grid
+  splat bound as 1x1x1, timing bgu 5x too fast), and fixed-count GPU epochs
+  never left idle clocks (Spearman rank correlation with ground truth -0.06;
+  0.93 with the benchmark loop). A search can only be as good as its objective.
 
 ______________________________________________________________________
 
@@ -1086,7 +1126,7 @@ ______________________________________________________________________
 | **3. DAG & Fusion DP**            | `DAGAnalyzer.h/.cpp`, `FusionDP.h/.cpp`, `TraceAnalyzer.h/.cpp`                                                                                                                                                                          | Extracts `Function` DAG with semantic-only hard cuts, computes canonical AST/footprint isomorphism hashes, runs `FusionDP` Roofline region/trapezoid/pyramid-cone partitioning over transitive `box_required`, and executes single-pass proxy tracing.                                                               |
 | **4. Schedule Graph & Tiler**     | `ScheduleTree.h/.cpp`, `ScheduleGraph.h/.cpp`, `TensorTiler.h/.cpp`, `GuardSynthesizer.h/.cpp`, `RuleGenerator.h/.cpp`, `RulePlacement.h/.cpp`, `RuleTiling.h/.cpp`, `RuleReduction.h/.cpp`, `RuleLegality.h/.cpp`, `RuleHelpers.h/.cpp` | Defines `ScheduleTree` + recursive `ScheduleGraph` virtual staging nodes (`WrapEdge`, `SplitCone`, `FactorReduction`), 4-tier $N$-D `TensorTiler` (multi-warp CTA, `MemoryType::Tile`, cache-line transpose strips), `GuardSynthesizer` conjunctive `.specialize()` + `RoundUp` guards, and `Halide::Func` lowering. |
 | **5. Analytical Pruner**          | `AnalyticalPruner.h/.cpp`                                                                                                                                                                                                                | Implements L1D/GPUShared working-set bounds (with transitive inline & `RVar`-sliced footprints), cluster-shared L2/L3 & memory caps, span-aware TLB guard, accumulator-aware register pressure caps, and recompute-aware Roofline lower-bound ranking.                                                               |
-| **6. Candidate Runner**           | `SandboxedRunner.h/.cpp`, `pgas_worker_main.cpp`, `RemoteHook.h/.cpp`                                                                                                                                                                    | Cross-platform `halide_pgas_worker` isolation with persistent single-bounds-inference batching, non-starving wave compile barriers, in-process `ProfilerScope` + `custom_malloc` fallback, `exec_hook` remote runner, $200;\\mu\\text{s}$ calibrated harness, and out-of-band LLC scrubbing.                         |
+| **6. Candidate Runner**           | `SandboxedRunner.h/.cpp`, `WorkerPool.h/.cpp`, `WorkerProtocol.h`, `pgas_worker_main.cpp`, `RemoteHook.h/.cpp`                                                                                                                           | Persistent parallel `halide_pgas_worker --serve` pool (pipe protocol, compile-cost-aware admission, suspend-others-while-timing), RunGen-equivalent `Halide::Tools::benchmark` timing on estimate-sized inputs, in-process `ProfilerScope` + `custom_malloc` fallback, and `exec_hook` remote runner.                |
 | **7. IsoSearch, Cache & Codegen** | `IsoSearch.h/.cpp`, `TournamentSearch.h/.cpp`, `SurrogateModel.h/.cpp`, `ScheduleCache.h/.cpp`, `Sha256Hasher.h/.cpp`, `ScheduleEmitter.h/.cpp`                                                                                          | Subgraph isomorphism deduplication, Asynchronous Successive Halving (ASHA) multi-fidelity micro-kernel screening, skew-triggered standalone fallback, un-profiled grafting, 4-mode `SurrogateModel` + CEGAR refinement, equivalence verifier, SHA-256 JSON cache, and `.schedule.h` C++ emitter.                     |
 | **8. Test & Evaluation Suite**    | `scripts/eval_apps.py`, `test/autoschedulers/profile_guided/`                                                                                                                                                                            | Unit, end-to-end, multi-backend GPU codegen (`CUDA`/`Metal`/`Vulkan`/`D3D12`/`OpenCL`/`WebGPU`), Python bindings (`full`/`partial`/`refine`/`retarget`), 1D–5D DAG fuzzing, and sequential `apps/` CPU/GPU benchmarking.                                                                                             |
 

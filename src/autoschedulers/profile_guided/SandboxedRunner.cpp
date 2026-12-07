@@ -2,7 +2,10 @@
 
 #include "ASLog.h"
 #include "RemoteHook.h"
+#include "RuleHelpers.h"
 #include "TraceAnalyzer.h"
+#include "WorkerPool.h"
+#include "halide_benchmark.h"
 
 #include <algorithm>
 #include <atomic>
@@ -240,16 +243,6 @@ bool try_read_text_file(const std::string &path, std::string *out) {
     }
     *out = ss.str();
     return true;
-}
-
-bool try_write_text_file(const std::string &path, const std::string &content) {
-    std::ofstream out(path, std::ios::out | std::ios::binary | std::ios::trunc);
-    if (!out.is_open()) {
-        return false;
-    }
-    out.write(content.data(), static_cast<std::streamsize>(content.size()));
-    out.flush();
-    return out.good();
 }
 
 // -----------------------------------------------------------------------------
@@ -1417,86 +1410,12 @@ std::string serialize_worker_request(const Target &target,
     oss << "opt.strict_determinism=" << (options.strict_determinism ? 1 : 0) << "\n";
     oss << "opt.seed=" << options.seed << "\n";
     oss << "opt.memory_limit_bytes=" << options.memory_limit_bytes << "\n";
+    oss << "opt.compile_specializations=" << (options.compile_specializations ? 1 : 0) << "\n";
 
     oss << "hw_json=" << escape_line(hw.to_json()) << "\n";
     oss << "candidate_tree=" << escape_line(candidate.serialize_text()) << "\n";
     serialize_parameter_records(ext_params, oss);
     return oss.str();
-}
-
-// Serializes a multi-candidate `pgas_worker_request_v1` batch request starting at `candidates[start_idx]`.
-std::string serialize_worker_batch_request(
-    const Target &target,
-    const HardwareProfile &hw,
-    const PGASOptions &options,
-    bool collect_profile_counters,
-    int isolated_subgraph_id,
-    double worker_deadline_sec,
-    const std::vector<ScheduleTree> &candidates,
-    size_t start_idx,
-    const std::map<std::string, Parameter> &ext_params) {
-    const std::string base = serialize_worker_request(
-        target, hw, options, collect_profile_counters, isolated_subgraph_id,
-        candidates[start_idx], ext_params);
-    std::ostringstream oss;
-    oss.imbue(std::locale::classic());
-    oss << std::setprecision(17);
-    oss << base;
-    oss << "batch_mode=1\n";
-    oss << "worker_deadline_sec=" << worker_deadline_sec << "\n";
-    for (size_t i = start_idx + 1; i < candidates.size(); ++i) {
-        oss << "candidate_tree=" << escape_line(candidates[i].serialize_text()) << "\n";
-    }
-    return oss.str();
-}
-
-// Parses incrementally flushed `===PGAS_BATCH_ITEM <rel_idx>===` blocks from `res_path` into `out_results` and `completed_mask`.
-void parse_batch_results_file(const std::string &res_path,
-                              size_t start_idx,
-                              size_t total_count,
-                              std::vector<CandidateRunResult> &out_results,
-                              std::vector<bool> &completed_mask) {
-    std::string text;
-    if (!try_read_text_file(res_path, &text) || text.empty()) {
-        return;
-    }
-    constexpr const char *kBeginPrefix = "===PGAS_BATCH_ITEM ";
-    constexpr const char *kEndMarker = "===PGAS_BATCH_END===";
-    size_t pos = 0;
-    while (pos < text.size()) {
-        const size_t b = text.find(kBeginPrefix, pos);
-        if (b == std::string::npos) {
-            break;
-        }
-        const size_t line_end = text.find('\n', b);
-        if (line_end == std::string::npos) {
-            break;
-        }
-        std::string header = text.substr(b + std::strlen(kBeginPrefix),
-                                         line_end - (b + std::strlen(kBeginPrefix)));
-        const size_t eq_end = header.find("===");
-        if (eq_end != std::string::npos) {
-            header = header.substr(0, eq_end);
-        }
-        int rel_idx = -1;
-        {
-            std::istringstream hss(header);
-            if (!(hss >> rel_idx)) {
-                rel_idx = -1;
-            }
-        }
-        const size_t e = text.find(kEndMarker, line_end + 1);
-        if (e == std::string::npos) {
-            break;
-        }
-        const std::string block = text.substr(line_end + 1, e - (line_end + 1));
-        if (rel_idx >= 0 && (start_idx + static_cast<size_t>(rel_idx)) < total_count) {
-            const size_t global_idx = start_idx + static_cast<size_t>(rel_idx);
-            out_results[global_idx] = CandidateRunResult::deserialize_text(block);
-            completed_mask[global_idx] = true;
-        }
-        pos = e + std::strlen(kEndMarker);
-    }
 }
 
 struct ScopedTempFile {
@@ -1517,694 +1436,6 @@ struct ScopedTempFile {
     ScopedTempFile &operator=(const ScopedTempFile &) = delete;
 };
 
-#ifdef _WIN32
-
-struct UniqueWinHandle {
-    HANDLE h = nullptr;
-
-    UniqueWinHandle() = default;
-    explicit UniqueWinHandle(HANDLE handle)
-        : h(handle) {
-    }
-
-    ~UniqueWinHandle() {
-        if (h != nullptr && h != INVALID_HANDLE_VALUE) {
-            CloseHandle(h);
-        }
-    }
-
-    UniqueWinHandle(const UniqueWinHandle &) = delete;
-    UniqueWinHandle &operator=(const UniqueWinHandle &) = delete;
-
-    UniqueWinHandle(UniqueWinHandle &&other) noexcept
-        : h(other.h) {
-        other.h = nullptr;
-    }
-
-    UniqueWinHandle &operator=(UniqueWinHandle &&other) noexcept {
-        if (this != &other) {
-            if (h != nullptr && h != INVALID_HANDLE_VALUE) {
-                CloseHandle(h);
-            }
-            h = other.h;
-            other.h = nullptr;
-        }
-        return *this;
-    }
-};
-
-// Quotes `arg` according to Win32 CommandLineToArgvW backslash/quote escaping rules.
-std::string quote_win32_arg(const std::string &arg) {
-    if (!arg.empty() && arg.find_first_of(" \t\n\v\"") == std::string::npos) {
-        return arg;
-    }
-    std::string out = "\"";
-    for (size_t i = 0; i < arg.size();) {
-        size_t num_backslashes = 0;
-        while (i < arg.size() && arg[i] == '\\') {
-            ++i;
-            ++num_backslashes;
-        }
-        if (i == arg.size()) {
-            out.append(num_backslashes * 2, '\\');
-            break;
-        }
-        if (arg[i] == '"') {
-            out.append(num_backslashes * 2 + 1, '\\');
-            out.push_back('"');
-            ++i;
-        } else {
-            out.append(num_backslashes, '\\');
-            out.push_back(arg[i]);
-            ++i;
-        }
-    }
-    out.push_back('"');
-    return out;
-}
-
-// Creates a Win32 JobObject enforcing kill-on-close, silent unhandled-exception exit, and optional commit memory cap.
-UniqueWinHandle create_worker_job_object(uint64_t memory_limit_bytes) {
-    UniqueWinHandle job(CreateJobObjectA(nullptr, nullptr));
-    if (job.h == nullptr) {
-        return job;
-    }
-
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli{};
-    jeli.BasicLimitInformation.LimitFlags =
-        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
-    if (memory_limit_bytes > 0) {
-        // Reserve commit headroom so Halide.dll + LLVM ORC can JIT-compile while custom_malloc caps buffer bytes.
-        constexpr uint64_t kJitHeadroomBytes = 512ULL * 1024ULL * 1024ULL;
-        const uint64_t proc_cap = memory_limit_bytes + kJitHeadroomBytes;
-        const uint64_t size_t_max = static_cast<uint64_t>((std::numeric_limits<SIZE_T>::max)());
-        jeli.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_PROCESS_MEMORY;
-        jeli.ProcessMemoryLimit = static_cast<SIZE_T>((std::min)(proc_cap, size_t_max));
-    }
-    SetInformationJobObject(job.h, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli));
-    return job;
-}
-
-// Builds a failed `CandidateRunResult` from an abnormal Win32 worker exit code when no result file was written.
-CandidateRunResult format_win32_worker_crash_result(DWORD exit_code) {
-    CandidateRunResult res;
-    if (exit_code == 77u) {
-        res.timed_out = true;
-        res.error_message = "Worker per-candidate watchdog timed out";
-        return res;
-    }
-    // STATUS_NO_MEMORY (0xC0000017) or STATUS_COMMITMENT_LIMIT (0xC000012D)
-    if (exit_code == 0xC0000017u || exit_code == 0xC000012Du) {
-        res.out_of_memory = true;
-    }
-    std::ostringstream err;
-    err << "Worker crashed or OOM with exit code 0x" << std::hex << exit_code
-        << " (" << std::dec << exit_code << ")";
-    res.error_message = err.str();
-    return res;
-}
-
-// Spawns `worker_bin` inside a memory-bounded Win32 JobObject and deserializes `res_path` or reports timeout/crash/OOM.
-CandidateRunResult spawn_worker_process(const std::string &worker_bin,
-                                        const std::string &hlpipe_path,
-                                        const std::string &req_path,
-                                        const std::string &res_path,
-                                        uint64_t memory_limit_bytes,
-                                        double timeout_sec) {
-    UniqueWinHandle job = create_worker_job_object(memory_limit_bytes);
-
-    const std::string cmdline = quote_win32_arg(worker_bin) + " " +
-                                quote_win32_arg(hlpipe_path) + " " +
-                                quote_win32_arg(req_path) + " " +
-                                quote_win32_arg(res_path);
-    std::vector<char> cmd_buf(cmdline.begin(), cmdline.end());
-    cmd_buf.push_back('\0');
-
-    STARTUPINFOA si{};
-    si.cb = sizeof(si);
-    PROCESS_INFORMATION pi{};
-
-    const BOOL created = CreateProcessA(
-        worker_bin.c_str(),
-        cmd_buf.data(),
-        nullptr,
-        nullptr,
-        FALSE,
-        CREATE_SUSPENDED | CREATE_NO_WINDOW,
-        nullptr,
-        nullptr,
-        &si,
-        &pi);
-    if (!created) {
-        CandidateRunResult res;
-        res.error_message = "CreateProcessA failed for '" + worker_bin +
-                            "' (Win32 error " + std::to_string(GetLastError()) + ")";
-        return res;
-    }
-
-    UniqueWinHandle proc_handle(pi.hProcess);
-    UniqueWinHandle thread_handle(pi.hThread);
-
-    if (job.h != nullptr) {
-        AssignProcessToJobObject(job.h, proc_handle.h);
-    }
-    ResumeThread(thread_handle.h);
-
-    const DWORD timeout_ms =
-        (timeout_sec > 0.0) ?
-            static_cast<DWORD>(std::clamp(timeout_sec * 1000.0, 10.0, 3600000.0)) :
-            INFINITE;
-
-    if (WaitForSingleObject(proc_handle.h, timeout_ms) == WAIT_TIMEOUT) {
-        if (job.h != nullptr) {
-            TerminateJobObject(job.h, 1);
-        }
-        TerminateProcess(proc_handle.h, 1);
-        WaitForSingleObject(proc_handle.h, 2000);
-
-        CandidateRunResult res;
-        res.timed_out = true;
-        res.error_message = "Worker timed out after " + std::to_string(timeout_sec) + " s";
-        return res;
-    }
-
-    DWORD exit_code = 0;
-    GetExitCodeProcess(proc_handle.h, &exit_code);
-
-    std::string res_text;
-    if (try_read_text_file(res_path, &res_text) && !trim_ws(res_text).empty()) {
-        return CandidateRunResult::deserialize_text(res_text);
-    }
-    return format_win32_worker_crash_result(exit_code);
-}
-
-#else  // POSIX
-
-// Child-side `fork()` entrypoint: isolates process group, disables core dumps, sets `RLIMIT_AS`, and execs `worker_bin`.
-[[noreturn]] void exec_sandboxed_worker_child(const std::string &worker_bin,
-                                              const std::string &hlpipe_path,
-                                              const std::string &req_path,
-                                              const std::string &res_path,
-                                              uint64_t memory_limit_bytes) {
-    setpgid(0, 0);
-
-    struct rlimit core_rl{};
-    core_rl.rlim_cur = 0;
-    core_rl.rlim_max = 0;
-    setrlimit(RLIMIT_CORE, &core_rl);
-
-#if defined(__linux__) && !defined(HALIDE_INTERNAL_USING_ASAN)
-    if (memory_limit_bytes > 0) {
-        // Reserve virtual address space for shared libraries, thread stacks, and LLVM JIT.
-        constexpr uint64_t kVasHeadroomBytes = 2048ULL * 1024ULL * 1024ULL;
-        const uint64_t target_vas = memory_limit_bytes + kVasHeadroomBytes;
-        struct rlimit as_rl{};
-        if (getrlimit(RLIMIT_AS, &as_rl) == 0) {
-            const rlim_t req_lim = static_cast<rlim_t>(target_vas);
-            if (as_rl.rlim_max == RLIM_INFINITY || req_lim < as_rl.rlim_max) {
-                as_rl.rlim_cur = req_lim;
-                setrlimit(RLIMIT_AS, &as_rl);
-            }
-        }
-    }
-#else
-    (void)memory_limit_bytes;
-#endif
-
-    int devnull = open("/dev/null", O_RDONLY);
-    if (devnull >= 0) {
-        dup2(devnull, STDIN_FILENO);
-        if (devnull > 2) {
-            close(devnull);
-        }
-    }
-
-    char *argv_exec[] = {
-        const_cast<char *>(worker_bin.c_str()),
-        const_cast<char *>(hlpipe_path.c_str()),
-        const_cast<char *>(req_path.c_str()),
-        const_cast<char *>(res_path.c_str()),
-        nullptr,
-    };
-    execv(worker_bin.c_str(), argv_exec);
-    _exit(127);
-}
-
-// Polls `waitpid(pid, ...)` up to `timeout_sec`; kills `-pid` and returns false if the deadline expires.
-bool wait_for_worker_with_timeout(pid_t pid, double timeout_sec, int *status_out) {
-    const auto start = std::chrono::steady_clock::now();
-    int sleep_ms = 1;
-
-    while (true) {
-        const pid_t w = waitpid(pid, status_out, WNOHANG);
-        if (w == pid || (w < 0 && errno != EINTR)) {
-            return true;
-        }
-
-        if (timeout_sec > 0.0) {
-            const double elapsed =
-                std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-            if (elapsed >= timeout_sec) {
-                kill(-pid, SIGKILL);
-                kill(pid, SIGKILL);
-                while (waitpid(pid, status_out, 0) < 0 && errno == EINTR) {
-                }
-                return false;
-            }
-        }
-
-        std::this_thread::sleep_for(std::chrono::milliseconds(sleep_ms));
-        if (sleep_ms < 5) {
-            ++sleep_ms;
-        }
-    }
-}
-
-// Builds a failed `CandidateRunResult` from a POSIX `waitpid` status when no result file was written.
-CandidateRunResult format_posix_worker_crash_result(int status, uint64_t memory_limit_bytes) {
-    CandidateRunResult res;
-    if (WIFSIGNALED(status)) {
-        const int sig = WTERMSIG(status);
-        res.error_message = "Worker terminated by signal " + std::to_string(sig);
-        if (memory_limit_bytes > 0 && (sig == SIGABRT || sig == SIGKILL || sig == SIGSEGV)) {
-            res.out_of_memory = true;
-        }
-    } else if (WIFEXITED(status)) {
-        if (WEXITSTATUS(status) == 77) {
-            res.timed_out = true;
-            res.error_message = "Worker per-candidate watchdog timed out";
-            return res;
-        }
-        res.error_message = "Worker exited with status " + std::to_string(WEXITSTATUS(status)) +
-                            " without writing result";
-    } else {
-        res.error_message = "Worker exited abnormally";
-    }
-    return res;
-}
-
-// Forks and executes `worker_bin` with resource limits, deserializing `res_path` or reporting timeout/signal/OOM.
-CandidateRunResult spawn_worker_process(const std::string &worker_bin,
-                                        const std::string &hlpipe_path,
-                                        const std::string &req_path,
-                                        const std::string &res_path,
-                                        uint64_t memory_limit_bytes,
-                                        double timeout_sec) {
-    const pid_t pid = fork();
-    if (pid < 0) {
-        CandidateRunResult res;
-        res.error_message = std::string("fork() failed: ") + std::strerror(errno);
-        return res;
-    }
-    if (pid == 0) {
-        exec_sandboxed_worker_child(worker_bin, hlpipe_path, req_path, res_path, memory_limit_bytes);
-    }
-
-    int status = 0;
-    if (!wait_for_worker_with_timeout(pid, timeout_sec, &status)) {
-        CandidateRunResult res;
-        res.timed_out = true;
-        res.error_message = "Worker timed out after " + std::to_string(timeout_sec) + " s";
-        return res;
-    }
-
-    std::string res_text;
-    if (try_read_text_file(res_path, &res_text) && !trim_ws(res_text).empty()) {
-        return CandidateRunResult::deserialize_text(res_text);
-    }
-    return format_posix_worker_crash_result(status, memory_limit_bytes);
-}
-
-#endif
-
-// Non-blocking handle for a wave-synchronized `halide_pgas_worker` process (Extension 5).
-#ifdef _WIN32
-struct WaveWorkerProcess {
-    UniqueWinHandle job;
-    UniqueWinHandle proc;
-    bool spawn_failed = false;
-    std::string spawn_error;
-    DWORD exit_code = 0;
-    bool exited = false;
-
-    bool start(const std::string &worker_bin,
-               const std::string &hlpipe_path,
-               const std::string &req_path,
-               const std::string &res_path,
-               const std::string &compiled_path,
-               const std::string &go_path,
-               uint64_t memory_limit_bytes) {
-        job = create_worker_job_object(memory_limit_bytes);
-        const std::string cmdline = quote_win32_arg(worker_bin) + " " +
-                                    quote_win32_arg(hlpipe_path) + " " +
-                                    quote_win32_arg(req_path) + " " +
-                                    quote_win32_arg(res_path) + " " +
-                                    quote_win32_arg(compiled_path) + " " +
-                                    quote_win32_arg(go_path);
-        std::vector<char> cmd_buf(cmdline.begin(), cmdline.end());
-        cmd_buf.push_back('\0');
-        STARTUPINFOA si{};
-        si.cb = sizeof(si);
-        PROCESS_INFORMATION pi{};
-        if (!CreateProcessA(worker_bin.c_str(), cmd_buf.data(), nullptr, nullptr, FALSE,
-                            CREATE_SUSPENDED | CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
-            spawn_failed = true;
-            exited = true;
-            spawn_error = "CreateProcessA failed (Win32 error " + std::to_string(GetLastError()) + ")";
-            return false;
-        }
-        proc = UniqueWinHandle(pi.hProcess);
-        UniqueWinHandle th(pi.hThread);
-        if (job.h != nullptr) {
-            AssignProcessToJobObject(job.h, proc.h);
-        }
-        ResumeThread(th.h);
-        return true;
-    }
-
-    bool poll_exited() {
-        if (exited) {
-            return true;
-        }
-        if (proc.h == nullptr) {
-            exited = true;
-            return true;
-        }
-        if (WaitForSingleObject(proc.h, 0) == WAIT_OBJECT_0) {
-            GetExitCodeProcess(proc.h, &exit_code);
-            exited = true;
-            return true;
-        }
-        return false;
-    }
-
-    bool wait_with_timeout(double timeout_sec) {
-        if (exited) {
-            return true;
-        }
-        const DWORD ms = static_cast<DWORD>(std::clamp(timeout_sec * 1000.0, 10.0, 3600000.0));
-        if (WaitForSingleObject(proc.h, ms) == WAIT_OBJECT_0) {
-            GetExitCodeProcess(proc.h, &exit_code);
-            exited = true;
-            return true;
-        }
-        terminate();
-        return false;
-    }
-
-    void terminate() {
-        if (exited || proc.h == nullptr) {
-            return;
-        }
-        if (job.h != nullptr) {
-            TerminateJobObject(job.h, 1);
-        }
-        TerminateProcess(proc.h, 1);
-        WaitForSingleObject(proc.h, 1000);
-        GetExitCodeProcess(proc.h, &exit_code);
-        exited = true;
-    }
-
-    CandidateRunResult crash_result(uint64_t) const {
-        if (spawn_failed) {
-            CandidateRunResult r;
-            r.error_message = spawn_error;
-            return r;
-        }
-        return format_win32_worker_crash_result(exit_code);
-    }
-
-    ~WaveWorkerProcess() {
-        terminate();
-    }
-};
-#else
-struct WaveWorkerProcess {
-    pid_t pid = -1;
-    bool spawn_failed = false;
-    std::string spawn_error;
-    int status = 0;
-    bool exited = false;
-
-    bool start(const std::string &worker_bin,
-               const std::string &hlpipe_path,
-               const std::string &req_path,
-               const std::string &res_path,
-               const std::string &compiled_path,
-               const std::string &go_path,
-               uint64_t memory_limit_bytes) {
-        pid = fork();
-        if (pid < 0) {
-            spawn_failed = true;
-            exited = true;
-            spawn_error = std::string("fork() failed: ") + std::strerror(errno);
-            return false;
-        }
-        if (pid == 0) {
-            setpgid(0, 0);
-            struct rlimit core_rl{};
-            setrlimit(RLIMIT_CORE, &core_rl);
-#if defined(__linux__) && !defined(HALIDE_INTERNAL_USING_ASAN)
-            if (memory_limit_bytes > 0) {
-                constexpr uint64_t kVasHeadroomBytes = 2048ULL * 1024ULL * 1024ULL;
-                const uint64_t target_vas = memory_limit_bytes + kVasHeadroomBytes;
-                struct rlimit as_rl{};
-                if (getrlimit(RLIMIT_AS, &as_rl) == 0) {
-                    const rlim_t req_lim = static_cast<rlim_t>(target_vas);
-                    if (as_rl.rlim_max == RLIM_INFINITY || req_lim < as_rl.rlim_max) {
-                        as_rl.rlim_cur = req_lim;
-                        setrlimit(RLIMIT_AS, &as_rl);
-                    }
-                }
-            }
-#else
-            (void)memory_limit_bytes;
-#endif
-            int devnull = open("/dev/null", O_RDONLY);
-            if (devnull >= 0) {
-                dup2(devnull, STDIN_FILENO);
-                if (devnull > 2) {
-                    close(devnull);
-                }
-            }
-            char *argv_exec[] = {
-                const_cast<char *>(worker_bin.c_str()),
-                const_cast<char *>(hlpipe_path.c_str()),
-                const_cast<char *>(req_path.c_str()),
-                const_cast<char *>(res_path.c_str()),
-                const_cast<char *>(compiled_path.c_str()),
-                const_cast<char *>(go_path.c_str()),
-                nullptr,
-            };
-            execv(worker_bin.c_str(), argv_exec);
-            _exit(127);
-        }
-        return true;
-    }
-
-    bool poll_exited() {
-        if (exited || pid <= 0) {
-            exited = true;
-            return true;
-        }
-        const pid_t w = waitpid(pid, &status, WNOHANG);
-        if (w == pid || (w < 0 && errno != EINTR)) {
-            exited = true;
-            return true;
-        }
-        return false;
-    }
-
-    bool wait_with_timeout(double timeout_sec) {
-        if (exited || pid <= 0) {
-            exited = true;
-            return true;
-        }
-        if (wait_for_worker_with_timeout(pid, timeout_sec, &status)) {
-            exited = true;
-            return true;
-        }
-        exited = true;
-        return false;
-    }
-
-    void terminate() {
-        if (exited || pid <= 0) {
-            return;
-        }
-        kill(-pid, SIGKILL);
-        kill(pid, SIGKILL);
-        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
-        }
-        exited = true;
-    }
-
-    CandidateRunResult crash_result(uint64_t memory_limit_bytes) const {
-        if (spawn_failed) {
-            CandidateRunResult r;
-            r.error_message = spawn_error;
-            return r;
-        }
-        return format_posix_worker_crash_result(status, memory_limit_bytes);
-    }
-
-    ~WaveWorkerProcess() {
-        terminate();
-    }
-};
-#endif
-
-bool has_signal_token(const std::string &path, const char *token) {
-    std::string txt;
-    return try_read_text_file(path, &txt) && txt.find(token) != std::string::npos;
-}
-
-// Extension 5: Compiles waves of `max_workers` candidates concurrently in isolated OS processes,
-// synchronizes at a wave barrier so 100% of LLVM JIT activity finishes, and then releases one
-// worker at a time to execute calibrated timing epochs with zero CPU/LLC/GPU contention and 1x VRAM.
-void evaluate_batch_parallel_waves(const std::string &worker_bin,
-                                   const std::string &hlpipe_path,
-                                   const std::vector<ScheduleTree> &candidates,
-                                   const Target &target,
-                                   const HardwareProfile &hw,
-                                   const PGASOptions &options,
-                                   bool collect_profile_counters,
-                                   int isolated_subgraph_id,
-                                   int max_workers,
-                                   const std::map<std::string, Parameter> &ext_params,
-                                   BudgetTimer &batch_timer,
-                                   std::vector<CandidateRunResult> *results_out) {
-    const size_t total = candidates.size();
-    std::vector<bool> completed(total, false);
-    const SearchTuningConfig &stune = options.tuning.search;
-
-    struct WaveSlot {
-        ScopedTempFile req_file{"pgas_wreq_", ".txt"};
-        ScopedTempFile res_file{"pgas_wres_", ".txt"};
-        ScopedTempFile compiled_file{"pgas_wcmp_", ".txt"};
-        ScopedTempFile go_file{"pgas_wgo_", ".txt"};
-        WaveWorkerProcess proc;
-        bool timed_out_compile = false;
-    };
-
-    for (size_t base = 0; base < total && !batch_timer.expired(1.0);) {
-        const size_t wave_len = (std::min)(static_cast<size_t>(max_workers), total - base);
-        std::vector<std::unique_ptr<WaveSlot>> slots;
-        slots.reserve(wave_len);
-
-        const double wave_rem = batch_timer.remaining_sec();
-        const double soft_deadline = (std::max)(1.0, wave_rem - 0.3);
-
-        for (size_t w = 0; w < wave_len; ++w) {
-            auto slot = std::make_unique<WaveSlot>();
-            std::string req_text = serialize_worker_request(
-                target, hw, options, collect_profile_counters, isolated_subgraph_id,
-                candidates[base + w], ext_params);
-            std::ostringstream extra;
-            extra.imbue(std::locale::classic());
-            extra << std::setprecision(17) << "worker_deadline_sec=" << soft_deadline << "\n";
-            req_text += extra.str();
-            if (try_write_text_file(slot->req_file.path, req_text)) {
-                slot->proc.start(worker_bin, hlpipe_path,
-                                 slot->req_file.path, slot->res_file.path,
-                                 slot->compiled_file.path, slot->go_file.path,
-                                 options.memory_limit_bytes);
-            } else {
-                slot->proc.spawn_failed = true;
-                slot->proc.exited = true;
-                slot->proc.spawn_error = "Failed to write wave worker request file";
-            }
-            slots.push_back(std::move(slot));
-        }
-
-        // Phase A: Wait until all workers in the wave finish `compile_jit` (or exit/timeout).
-        // Do NOT cut off the wave while `ready_count == 0` unless the full `compile_cap` expires;
-        // once >= 1 worker reaches `"READY"`, start a 2.0s straggler grace window so a single
-        // pathological candidate never starves already-compiled workers.
-        const double compile_cap = (std::max)(1.0, (std::min)(wave_rem - 0.6,
-                                                              (std::max)(stune.worker_per_cand_min_sec, stune.worker_per_cand_max_sec)));
-        BudgetTimer compile_timer(compile_cap);
-        std::optional<BudgetTimer> straggler_timer;
-        while (!compile_timer.expired(0.0)) {
-            bool all_ready_or_done = true;
-            int ready_count = 0;
-            for (auto &slot : slots) {
-                const bool is_ready = has_signal_token(slot->compiled_file.path, "READY");
-                if (is_ready) {
-                    ++ready_count;
-                }
-                if (!slot->proc.poll_exited() && !is_ready) {
-                    all_ready_or_done = false;
-                }
-            }
-            if (all_ready_or_done) {
-                break;
-            }
-            if (ready_count >= 1) {
-                if (!straggler_timer.has_value()) {
-                    straggler_timer.emplace((std::min)(2.0, compile_timer.remaining_sec()));
-                } else if (straggler_timer->expired(0.0)) {
-                    break;
-                }
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(4));
-        }
-
-        // Terminate any worker still stuck in LLVM compilation so timing runs on a 100% quiet machine.
-        for (auto &slot : slots) {
-            if (!slot->proc.poll_exited() &&
-                !has_signal_token(slot->compiled_file.path, "READY")) {
-                slot->proc.terminate();
-                slot->timed_out_compile = true;
-            }
-        }
-
-        // Phase B: Release compiled workers strictly one by one for sequential warmup + timing.
-        for (size_t w = 0; w < wave_len; ++w) {
-            const size_t g_idx = base + w;
-            WaveSlot &slot = *slots[w];
-            if (slot.timed_out_compile) {
-                (*results_out)[g_idx].timed_out = true;
-                (*results_out)[g_idx].error_message = "Worker timed out during parallel compilation";
-                completed[g_idx] = true;
-                continue;
-            }
-            if (!slot.proc.poll_exited()) {
-                if (batch_timer.expired(0.25)) {
-                    slot.proc.terminate();
-                    continue;
-                }
-                try_write_text_file(slot.go_file.path, "GO\n");
-                const double exec_timeout = (std::min)((std::max)(1.0, batch_timer.remaining_sec() + 0.5),
-                                                       (std::max)(stune.worker_per_cand_min_sec, stune.worker_per_cand_max_sec));
-                if (!slot.proc.wait_with_timeout(exec_timeout)) {
-                    (*results_out)[g_idx].timed_out = true;
-                    (*results_out)[g_idx].error_message = "Worker timed out during sequential execution";
-                    completed[g_idx] = true;
-                    continue;
-                }
-            }
-
-            std::string res_text;
-            if (try_read_text_file(slot.res_file.path, &res_text) && !trim_ws(res_text).empty()) {
-                (*results_out)[g_idx] = CandidateRunResult::deserialize_text(res_text);
-            } else {
-                (*results_out)[g_idx] = slot.proc.crash_result(options.memory_limit_bytes);
-            }
-            completed[g_idx] = true;
-        }
-
-        base += wave_len;
-    }
-
-    for (size_t j = 0; j < results_out->size(); ++j) {
-        if (!completed[j] && (*results_out)[j].error_message.empty()) {
-            (*results_out)[j].succeeded = false;
-            (*results_out)[j].timed_out = true;
-            (*results_out)[j].error_message = "Batch budget expired";
-        }
-    }
-}
 void parse_func_metric_field(const std::string &key,
                              const std::string &val,
                              FuncProfileMetrics *func) {
@@ -2281,6 +1512,8 @@ void parse_top_level_result_field(const std::string &key,
         res->wall_time_ns = parse_double_val(val);
     } else if (key == "profiled_total_ns") {
         res->profiled_total_ns = parse_double_val(val);
+    } else if (key == "compile_sec") {
+        res->compile_sec = parse_double_val(val);
     } else if (key == "total_samples") {
         res->total_samples = parse_u64_val(val);
     } else if (key == "memory_peak_bytes") {
@@ -2365,18 +1598,18 @@ bool prepare_candidate_execution_pipeline(const Pipeline &pipeline,
     exec_out->run_target = collect_profile_counters ?
                                base_target.with_feature(Target::Profile) :
                                base_target;
-    if (base_target.has_gpu_feature() || active_dag.nodes.size() >= 10) {
+    // Compile exactly what would be emitted: codegen-time tail canonicalization applies here.
+    ScheduleTree run_tree = active_tree;
+    promote_round_up_tails(run_tree, active_dag);
+    if (!options.compile_specializations && (base_target.has_gpu_feature() || active_dag.nodes.size() >= 10)) {
         // Strip `.specialize()` branches during intermediate JIT tournament screening on GPU
-        // (`2x` `ptxas` savings) and >=10-node CPU pipelines; full specialization emits in final AOT.
-        ScheduleTree lean_tree = active_tree;
-        for (FuncScheduleSpec &lfs : lean_tree.funcs) {
+        // (`2x` `ptxas` savings) and >=10-node CPU pipelines; the final confirmation compiles them.
+        for (FuncScheduleSpec &lfs : run_tree.funcs) {
             lfs.specializations.clear();
             lfs.param_guards.clear();
         }
-        lean_tree.apply_to_pipeline(exec_out->active_pipe, exec_out->run_target);
-    } else {
-        active_tree.apply_to_pipeline(exec_out->active_pipe, exec_out->run_target);
     }
+    run_tree.apply_to_pipeline(exec_out->active_pipe, exec_out->run_target);
     configure_runner_handlers(exec_out->active_pipe, exec_out->ctx, options.memory_limit_bytes);
 
     exec_out->io = prepare_pipeline_io(
@@ -2475,25 +1708,39 @@ bool execute_calibrated_timing_epochs(PreparedCandidateExecution &exec,
     const int num_warmups = (std::max)(0, options.warmup_runs);
 
     if (!collect_profile_counters) {
+        // Wall-clock ranking uses exactly the protocol of the ground truth (RunGen): Halide's
+        // adaptive benchmark loop over back-to-back calls, each followed by a device sync, sampled
+        // until the best and third-best samples agree within its accuracy bound. This also absorbs
+        // GPU clock ramp-up after idle compile gaps, which fixed-count epochs do not.
         double t1_sec = 0.0;
         if (!run_warmup_calibration(exec, output_realization, num_warmups, &t1_sec)) {
             return finalize_runner_failure(exec.ctx, result_out);
         }
-
-        const double per_epoch_wall_sec = (std::max)(0.004, 0.015 / static_cast<double>(num_epochs));
-        const int inner_iters = compute_calibrated_inner_iters(t1_sec, per_epoch_wall_sec, 100);
-
-        double min_wall_ns = (std::numeric_limits<double>::infinity)();
-        if (!run_timed_epoch_loop(exec, scrubber, output_realization, num_epochs, inner_iters,
-                                  /*scrub_every_epoch=*/true, &min_wall_ns)) {
+        Halide::Tools::BenchmarkConfig config;
+        config.min_time = options.tuning.search.timing_min_sec;
+        config.max_time = 4.0 * config.min_time;
+        bool run_ok = true;
+        const Halide::Tools::BenchmarkResult bench = Halide::Tools::benchmark(
+            [&]() {
+                if (!run_ok) {
+                    return;
+                }
+                exec.active_pipe.realize(&exec.ctx, output_realization, exec.run_target);
+                run_ok = !exec.ctx.had_error.load(std::memory_order_acquire) &&
+                         !exec.ctx.out_of_memory.load(std::memory_order_relaxed) &&
+                         sync_output_buffers(exec.io.output_buffers, exec.ctx);
+            },
+            config);
+        if (!run_ok) {
             return finalize_runner_failure(exec.ctx, result_out);
         }
+        const double min_wall_ns = bench.wall_time * 1e9;
         if (exec.run_target.has_gpu_feature() && min_wall_ns < 1000.0) {
             result_out->error_message = "Degenerate zero-launch GPU schedule";
             return false;
         }
 
-        result_out->wall_time_ns = std::isfinite(min_wall_ns) ? min_wall_ns : 0.0;
+        result_out->wall_time_ns = min_wall_ns;
         result_out->memory_peak_bytes = exec.ctx.peak_bytes.load(std::memory_order_relaxed);
         result_out->succeeded = true;
         return true;
@@ -2626,19 +1873,6 @@ void evaluate_batch_via_remote_hook(const Pipeline &pipeline,
     }
 }
 
-// Marks any uncompleted entries in `(*results)[from_idx..]` with `"Batch budget expired"`.
-void mark_remaining_batch_timed_out(size_t from_idx,
-                                    const std::vector<bool> &completed,
-                                    std::vector<CandidateRunResult> *results) {
-    for (size_t j = from_idx; j < results->size(); ++j) {
-        if (!completed[j] && (*results)[j].error_message.empty()) {
-            (*results)[j].succeeded = false;
-            (*results)[j].timed_out = true;
-            (*results)[j].error_message = "Batch budget expired";
-        }
-    }
-}
-
 }  // namespace
 
 // -----------------------------------------------------------------------------
@@ -2657,6 +1891,7 @@ std::string CandidateRunResult::serialize_text() const {
     oss << "error_message=" << escape_line(error_message) << "\n";
     oss << "wall_time_ns=" << wall_time_ns << "\n";
     oss << "profiled_total_ns=" << profiled_total_ns << "\n";
+    oss << "compile_sec=" << compile_sec << "\n";
     oss << "total_samples=" << total_samples << "\n";
     oss << "memory_peak_bytes=" << memory_peak_bytes << "\n";
     oss << "num_funcs=" << func_metrics.size() << "\n";
@@ -2813,12 +2048,14 @@ CandidateRunResult evaluate_candidate_in_process(
             }
         } profiler_cleanup;
 
+        const auto t_compile0 = std::chrono::steady_clock::now();
         if (!prepare_candidate_execution_pipeline(
                 pipeline, candidate, dag, target, hw, options,
                 collect_profile_counters, isolated_subgraph_id, reuse_bound_inputs,
                 &exec, &result)) {
             return result;
         }
+        result.compile_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_compile0).count();
         if (on_compiled_wait_for_go && !on_compiled_wait_for_go()) {
             result.timed_out = true;
             result.error_message = "Batch budget expired";
@@ -2860,80 +2097,8 @@ CandidateRunResult evaluate_candidate(const Pipeline &pipeline,
                                       bool collect_profile_counters,
                                       double timeout_sec,
                                       int isolated_subgraph_id) {
-    if (!options.exec_hook.empty()) {
-        return evaluate_candidate_via_remote_hook(
-            pipeline, candidate, dag, target, hw, options, collect_profile_counters, timeout_sec);
-    }
-
-    if (options.sandbox_mode == SandboxMode::InProcess) {
-        return evaluate_candidate_in_process(
-            pipeline, candidate, dag, target, hw, options, collect_profile_counters, isolated_subgraph_id);
-    }
-
-    std::string jit_reason;
-    if (!can_host_jit_execute(target, &jit_reason)) {
-        CandidateRunResult unsupported;
-        unsupported.error_message = std::move(jit_reason);
-        return unsupported;
-    }
-
-    static std::atomic<bool> serialization_supported{true};
-    static std::once_flag fallback_log_once;
-
-    if (!serialization_supported.load(std::memory_order_relaxed)) {
-        return evaluate_candidate_in_process(
-            pipeline, candidate, dag, target, hw, options, collect_profile_counters, isolated_subgraph_id);
-    }
-
-    const std::string worker_bin = locate_worker_executable(options);
-    if (worker_bin.empty()) {
-        std::call_once(fallback_log_once, []() {
-            aslog(1) << "ProfileGuided: halide_pgas_worker binary not found; "
-                     << "falling back to in-process ProfilerScope runner.\n";
-        });
-        return evaluate_candidate_in_process(
-            pipeline, candidate, dag, target, hw, options, collect_profile_counters, isolated_subgraph_id);
-    }
-
-    try {
-        ScopedTempFile hlpipe_file("pgas_pipe_", ".hlpipe");
-        ScopedTempFile req_file("pgas_req_", ".txt");
-        ScopedTempFile res_file("pgas_res_", ".txt");
-
-        std::map<std::string, Parameter> ext_params;
-        Halide::serialize_pipeline(pipeline, hlpipe_file.path, ext_params);
-
-        const std::string req_text = serialize_worker_request(
-            target, hw, options, collect_profile_counters,
-            isolated_subgraph_id, candidate, ext_params);
-        if (!try_write_text_file(req_file.path, req_text)) {
-            CandidateRunResult io_err;
-            io_err.error_message = "Failed to write worker request file: " + req_file.path;
-            return io_err;
-        }
-
-        return spawn_worker_process(
-            worker_bin, hlpipe_file.path, req_file.path, res_file.path,
-            options.memory_limit_bytes, timeout_sec);
-    } catch (const Halide::Error &e) {
-        const std::string msg(e.what());
-        if (contains_case_insensitive(msg, "Serialization is not supported")) {
-            serialization_supported.store(false, std::memory_order_relaxed);
-        }
-        std::call_once(fallback_log_once, [&msg]() {
-            aslog(1) << "ProfileGuided: pipeline serialization unavailable (" << msg
-                     << "); falling back to in-process ProfilerScope runner.\n";
-        });
-    } catch (const std::exception &e) {
-        const std::string msg(e.what());
-        std::call_once(fallback_log_once, [&msg]() {
-            aslog(1) << "ProfileGuided: worker setup failed (" << msg
-                     << "); falling back to in-process ProfilerScope runner.\n";
-        });
-    }
-
-    return evaluate_candidate_in_process(
-        pipeline, candidate, dag, target, hw, options, collect_profile_counters, isolated_subgraph_id);
+    return evaluate_candidates_batch(pipeline, {candidate}, dag, target, hw, options,
+                                     collect_profile_counters, timeout_sec, isolated_subgraph_id)[0];
 }
 
 std::vector<CandidateRunResult> evaluate_candidates_batch(
@@ -3025,84 +2190,41 @@ std::vector<CandidateRunResult> evaluate_candidates_batch(
         std::map<std::string, Parameter> ext_params;
         Halide::serialize_pipeline(serial_pipe, hlpipe_file.path, ext_params);
 
-        const int phys_cores = hw.core_topology.performance_cores > 0 ?
-                                   hw.core_topology.performance_cores :
-                                   4;
-        int max_workers = std::clamp(
-            options.tuning.search.parallel_compile_workers, 1, (std::max)(1, phys_cores / 2));
-        if (target.has_gpu_feature()) {
-            // Use persistent single-context batch worker on GPU to avoid WDDM/CUDA per-process
-            // `cuInit` + `cuCtxCreate` serialization overhead and duplicate `infer_input_bounds` compiles.
-            max_workers = 1;
+        WorkerPoolBatch batch;
+        batch.hlpipe_path = hlpipe_file.path;
+        batch.requests.reserve(active_cands.size());
+        for (const ScheduleTree &cand : active_cands) {
+            batch.requests.push_back(serialize_worker_request(
+                target, hw, options, collect_profile_counters, eff_iso_id, cand, ext_params));
         }
-#ifdef _WIN32
-        // On Windows, persistent batch evaluation (`run_worker_batch_evaluation`) avoids repeated
-        // `CreateProcessA` + 150 MB `Halide.dll` load + duplicate IO allocation while still isolating
-        // crashes/watchdog timeouts per candidate (`start_idx = next_uncompleted + 1`).
-        max_workers = 1;
-#else
-        if (eff_iso_id < 0 && dag.nodes.size() >= 32) {
-            max_workers = (std::min)(max_workers, 2);
-        }
-#endif
-        if (max_workers >= 2 && active_cands.size() >= 2) {
-            evaluate_batch_parallel_waves(
-                worker_bin, hlpipe_file.path, active_cands, target, hw, options,
-                collect_profile_counters, eff_iso_id, max_workers, ext_params,
-                batch_timer, &results);
-            return results;
+        {
+            std::string identity;
+            try_read_text_file(hlpipe_file.path, &identity);
+            std::ostringstream records;
+            serialize_parameter_records(ext_params, records);
+            identity += records.str() + target.to_string() + hw.to_json();
+            batch.pipeline_key = std::hash<std::string>{}(identity) | 1;  // 0 means "nothing loaded"
         }
 
-        std::vector<bool> completed(active_cands.size(), false);
-        size_t start_idx = 0;
+        // Compile up to half the physical cores' worth of candidates at once; each worker is
+        // single-threaded while compiling, and timing never overlaps compilation.
+        const int phys_cores = hw.core_topology.performance_cores > 0 ? hw.core_topology.performance_cores : 4;
+        WorkerPoolConfig pool_config;
+        pool_config.worker_bin = worker_bin;
+        pool_config.num_workers = std::clamp(options.tuning.search.parallel_compile_workers, 1,
+                                             (std::max)(1, phys_cores / 2));
+        pool_config.memory_limit_bytes = options.memory_limit_bytes;
+        pool_config.exec_timeout_sec = options.tuning.search.worker_per_cand_max_sec;
 
-        while (start_idx < active_cands.size() && !batch_timer.expired(1.2)) {
-            ScopedTempFile req_file("pgas_breq_", ".txt");
-            ScopedTempFile res_file("pgas_bres_", ".txt");
-
-            const double rem_sec = batch_timer.remaining_sec();
-            const double soft_deadline = (std::max)(0.5, rem_sec - 0.4);
-            const std::string req_text = serialize_worker_batch_request(
-                target, hw, options, collect_profile_counters, eff_iso_id,
-                soft_deadline, active_cands, start_idx, ext_params);
-            if (!try_write_text_file(req_file.path, req_text)) {
-                evaluate_batch_in_process(
-                    pipeline, candidates, start_idx, dag, target, hw, options,
-                    collect_profile_counters, isolated_subgraph_id, batch_timer, &results);
-                return results;
-            }
-
-            const CandidateRunResult proc_status = spawn_worker_process(
-                worker_bin, hlpipe_file.path, req_file.path, res_file.path,
-                options.memory_limit_bytes, rem_sec + 1.5);
-            parse_batch_results_file(res_file.path, start_idx, active_cands.size(), results, completed);
-
-            size_t next_uncompleted = start_idx;
-            while (next_uncompleted < candidates.size() && completed[next_uncompleted]) {
-                ++next_uncompleted;
-            }
-            if (next_uncompleted >= candidates.size()) {
-                break;
-            }
-
-            // Attribute the crash/OOM/watchdog exit to the single candidate that was in flight.
-            results[next_uncompleted].succeeded = false;
-            results[next_uncompleted].timed_out = proc_status.timed_out;
-            results[next_uncompleted].out_of_memory = proc_status.out_of_memory;
-            results[next_uncompleted].error_message =
-                proc_status.error_message.empty() ?
-                    "Worker exited before completing candidate" :
-                    proc_status.error_message;
-            completed[next_uncompleted] = true;
-
-            if (proc_status.timed_out && batch_timer.expired(1.2)) {
-                mark_remaining_batch_timed_out(next_uncompleted + 1, completed, &results);
-                break;
-            }
-            start_idx = next_uncompleted + 1;
+        std::optional<std::vector<CandidateRunResult>> pooled =
+            evaluate_on_worker_pool(pool_config, batch, batch_timer.remaining_sec());
+        if (pooled.has_value()) {
+            return std::move(*pooled);
         }
-
-        mark_remaining_batch_timed_out(0, completed, &results);
+        aslog(1) << "ProfileGuided: could not start halide_pgas_worker; evaluating in process.\n";
+        evaluate_batch_in_process(
+            pipeline, candidates, 0, dag, target, hw, options,
+            collect_profile_counters, isolated_subgraph_id, batch_timer, &results);
         return results;
     } catch (...) {
         evaluate_batch_in_process(

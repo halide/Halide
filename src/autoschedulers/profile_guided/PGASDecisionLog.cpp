@@ -208,6 +208,7 @@ void DecisionLog::emit_to_aslog() const {
                  << ", timeout=" << b.timed_out << ", fail=" << b.failed
                  << ", time=" << b.elapsed_sec << "s/" << b.budget_sec << "s"
                  << (b.best_wall_ms > 0.0 ? (", best=" + std::to_string(b.best_wall_ms) + " ms") : "")
+                 << (b.median_compile_sec > 0.0 ? (", compile=" + std::to_string(b.median_compile_sec) + "s") : "")
                  << (b.first_error.empty() ? "" : (", err='" + b.first_error + "'")) << "\n";
     }
 
@@ -386,6 +387,8 @@ std::string DecisionLog::to_json() const {
         write_json_num_or_null(oss, b.elapsed_sec);
         oss << ", \"best_wall_ms\": ";
         write_json_num_or_null(oss, b.best_wall_ms);
+        oss << ", \"median_compile_sec\": ";
+        write_json_num_or_null(oss, b.median_compile_sec);
         oss << ", \"first_error\": \"" << json_escape(b.first_error) << "\" }";
     }
     oss << (batches.empty() ? "],\n" : "\n  ],\n");

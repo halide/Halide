@@ -1127,6 +1127,44 @@ void allocate_static_fallback_inputs(std::vector<InferredArgument> &inferred,
     }
 }
 
+// Grows every newly allocated input that declares estimates for all dimensions to cover the
+// union of its estimate box and its inferred bounds, matching RunGen's `estimate_then_auto`.
+// A bounds query alone under-sizes inputs whose required region depends on their own extent
+// (e.g. a reduction over the whole input, as in a bilateral-grid splat), which would make the
+// harness time a much smaller problem than the one users run.
+void widen_inputs_to_estimates(std::vector<InferredArgument> &inferred,
+                               const std::set<std::string> &newly_allocated_inputs) {
+    for (InferredArgument &ia : inferred) {
+        if (!ia.param.defined() || !ia.param.is_buffer() || !newly_allocated_inputs.count(ia.param.name())) {
+            continue;
+        }
+        const Buffer<> cur = ia.param.buffer();
+        const int dims = ia.param.dimensions();
+        std::vector<int> mins(dims), extents(dims);
+        bool all_estimated = dims > 0;
+        bool grows = !cur.defined();
+        for (int d = 0; d < dims && all_estimated; ++d) {
+            const std::optional<int64_t> est_min = try_eval_const_int64(ia.param.min_constraint_estimate(d));
+            const std::optional<int64_t> est_ext = try_eval_const_int64(ia.param.extent_constraint_estimate(d));
+            all_estimated = est_min.has_value() && est_ext.has_value() && *est_ext > 0;
+            if (!all_estimated) {
+                break;
+            }
+            int64_t lo = *est_min, hi = *est_min + *est_ext;
+            if (cur.defined() && d < cur.dimensions()) {
+                lo = (std::min)(lo, static_cast<int64_t>(cur.dim(d).min()));
+                hi = (std::max)(hi, static_cast<int64_t>(cur.dim(d).max()) + 1);
+                grows = grows || lo < cur.dim(d).min() || hi > cur.dim(d).max() + 1;
+            }
+            mins[d] = static_cast<int>(lo);
+            extents[d] = static_cast<int>(hi - lo);
+        }
+        if (all_estimated && grows) {
+            ia.param.set_buffer(allocate_shaped_buffer(ia.param.type(), mins, extents, ia.param, ia.param.name()));
+        }
+    }
+}
+
 // Pads unconstrained spatial input buffers by +-32 elements to absorb candidate vector tails,
 // fills newly allocated buffers with deterministic synthetic data, and records `io.input_buffers`.
 void pad_and_populate_input_buffers(std::vector<InferredArgument> &inferred,
@@ -1304,9 +1342,27 @@ PreparedPipelineIO prepare_pipeline_io(Pipeline &pipeline,
         if (!inferred_ok) {
             allocate_static_fallback_inputs(inferred, io.output_buffers, min_spatial, use_proxy_scale);
         }
+        if (!use_proxy_scale) {
+            widen_inputs_to_estimates(inferred, newly_allocated_inputs);
+        }
     }
 
     pad_and_populate_input_buffers(inferred, newly_allocated_inputs, use_proxy_scale, options.seed, io);
+    if (aslog::aslog_level() >= 2) {
+        auto shape = [](const Buffer<> &b) {
+            std::string s;
+            for (int d = 0; d < b.dimensions(); ++d) {
+                s += (d ? "x" : "") + std::to_string(b.dim(d).extent());
+            }
+            return s;
+        };
+        for (const Buffer<> &b : io.output_buffers) {
+            aslog(2) << "ProfileGuided [IO]: output " << b.name() << " " << shape(b) << "\n";
+        }
+        for (const auto &[name, b] : io.input_buffers) {
+            aslog(2) << "ProfileGuided [IO]: input " << name << " " << shape(b) << "\n";
+        }
+    }
     return io;
 }
 

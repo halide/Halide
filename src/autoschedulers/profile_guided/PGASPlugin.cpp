@@ -2,11 +2,13 @@
 #include "HardwareProfile.h"
 #include "PGASDecisionLog.h"
 #include "PGASOptions.h"
+#include "RuleHelpers.h"
 #include "ScheduleCache.h"
 #include "ScheduleEmitter.h"
 #include "ScheduleTree.h"
 #include "TournamentSearch.h"
 #include "TraceAnalyzer.h"
+#include "WorkerPool.h"
 
 #include "ASLog.h"
 #include "HalidePlugin.h"
@@ -137,6 +139,13 @@ struct ProfileGuided {
         const PGASOptions options = PGASOptions::parse(params_in);
         BudgetTimer timer(options.budget_sec);
         const HardwareProfile hw = resolve_hardware_profile(target, options);
+        // Persistent candidate workers live only for this autoscheduling run (also on exceptions).
+        struct PoolShutdown {
+            ~PoolShutdown() {
+                shutdown_worker_pool();
+            }
+        } pool_shutdown;
+        begin_worker_pool_run(options.budget_sec);
 
         std::string cache_key;
         if (options.schedule_in_path.empty() &&
@@ -218,6 +227,8 @@ struct ProfileGuided {
         ScheduleTree winner = run_tournament_and_refinement(
             pipeline, dag, trace, target, hw, options, timer, &summary_comment,
             &lifted_schedule, num_lifted_touched, num_nontrivial_funcs, &dlog);
+        // Emit the tails every candidate measurement was compiled with.
+        promote_round_up_tails(winner, dag);
 
         // Reset pre-existing partial/seed schedule state in place (preserving bounds, estimates,
         // and requirements) so repeated `apply_autoscheduler` calls remain idempotent.

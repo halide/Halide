@@ -1113,7 +1113,11 @@ void record_batch_eval_summary(DecisionLog *dlog,
     be.requested = requested;
     be.budget_sec = budget_sec;
     be.elapsed_sec = elapsed_sec;
+    std::vector<double> compile_secs;
     for (const CandidateRunResult &r : results) {
+        if (r.compile_sec > 0.0) {
+            compile_secs.push_back(r.compile_sec);
+        }
         if (r.succeeded) {
             ++be.succeeded;
             if (r.wall_time_ns > 0.0 && std::isfinite(r.wall_time_ns)) {
@@ -1134,7 +1138,22 @@ void record_batch_eval_summary(DecisionLog *dlog,
             }
         }
     }
+    if (!compile_secs.empty()) {
+        std::nth_element(compile_secs.begin(), compile_secs.begin() + compile_secs.size() / 2, compile_secs.end());
+        be.median_compile_sec = compile_secs[compile_secs.size() / 2];
+    }
     dlog->batches.push_back(std::move(be));
+}
+
+// Largest median compile time observed for the full (non-isolated) pipeline, or 0 when unknown.
+double full_pipeline_compile_sec(const DecisionLog &dlog) {
+    double sec = 0.0;
+    for (const BatchEvalEntry &b : dlog.batches) {
+        if (b.stage.rfind("phase3b_isolated", 0) != 0) {
+            sec = (std::max)(sec, b.median_compile_sec);
+        }
+    }
+    return sec;
 }
 
 // Ranks variant indices in `pool` by standalone latency (if measured), then composite
@@ -3614,25 +3633,28 @@ std::vector<ProposedNeighbor> build_ranked_coordinate_descent_neighbors(
     return feasible_neighbors;
 }
 
-// Phase 4: Fits `surrogate`, proposes and surrogate-ranks CEGAR/neighborhood schedules around
-// top bottleneck stages, benchmarks up to `nnls_max_neighbors` on hardware, and updates `best_tree`
-// and `best_wall_ns` whenever a faster schedule is found.
-void run_nnls_coordinate_descent(const Pipeline &pipeline,
-                                 const DAGInfo &dag,
-                                 const TraceReport &trace,
-                                 const Target &target,
-                                 const HardwareProfile &hw,
-                                 const PGASOptions &options,
-                                 BudgetTimer &timer,
-                                 SurrogateModel &surrogate,
-                                 const ScheduleTree &baseline_tree,
-                                 const std::map<std::string, FuncProfileMetrics> &best_metrics,
-                                 ScheduleTree &best_tree,
-                                 double &best_wall_ns,
-                                 std::vector<TimedCandidate> &timed_candidates,
-                                 std::set<uint64_t> &evaluated_hashes,
-                                 int &total_evals,
-                                 DecisionLog *dlog = nullptr) {
+// One Phase 4 round: fits `surrogate`, proposes and surrogate-ranks CEGAR/neighborhood schedules around
+// the top bottleneck stages of `best_tree`, benchmarks the `nnls_max_neighbors` best-ranked ones not
+// yet in `evaluated_hashes`, and updates `best_tree` / `best_wall_ns` on improvement.
+// Returns how many neighbors were actually measured (0 when none remain or the budget is spent).
+int run_nnls_coordinate_descent(const Pipeline &pipeline,
+                                const DAGInfo &dag,
+                                const TraceReport &trace,
+                                const Target &target,
+                                const HardwareProfile &hw,
+                                const PGASOptions &options,
+                                BudgetTimer &timer,
+                                SurrogateModel &surrogate,
+                                const ScheduleTree &baseline_tree,
+                                const std::map<std::string, FuncProfileMetrics> &best_metrics,
+                                ScheduleTree &best_tree,
+                                double &best_wall_ns,
+                                std::vector<TimedCandidate> &timed_candidates,
+                                std::set<uint64_t> &evaluated_hashes,
+                                int &total_evals,
+                                int round,
+                                double reserve_sec,
+                                DecisionLog *dlog = nullptr) {
     const SearchTuningConfig &stune = options.tuning.search;
     surrogate.fit(stune.nnls_ridge_lambda, stune.surrogate_mode);
 
@@ -3677,10 +3699,10 @@ void run_nnls_coordinate_descent(const Pipeline &pipeline,
         }
     }
 
-    if (timer.expired(1.5)) {
+    if (timer.expired(1.5 + reserve_sec)) {
         aslog(1) << "ProfileGuided [Phase 4]: skipping hardware coordinate descent (remaining budget "
                  << timer.remaining_sec() << "s).\n";
-        return;
+        return 0;
     }
 
     std::vector<ProposedNeighbor> feasible_neighbors = build_ranked_coordinate_descent_neighbors(
@@ -3692,7 +3714,7 @@ void run_nnls_coordinate_descent(const Pipeline &pipeline,
              << " observations).\n";
 
     const size_t max_cd_evals = (std::min)(static_cast<size_t>((std::max)(1, stune.nnls_max_neighbors)), feasible_neighbors.size());
-    if (max_cd_evals == 0 || timer.expired(1.0)) {
+    if (max_cd_evals == 0 || timer.expired(1.0 + reserve_sec)) {
         if (dlog != nullptr) {
             for (const ProposedNeighbor &pn : feasible_neighbors) {
                 dlog->rewrites.push_back(RewriteProposalEntry{
@@ -3705,7 +3727,7 @@ void run_nnls_coordinate_descent(const Pipeline &pipeline,
                     "skipped_budget"});
             }
         }
-        return;
+        return 0;
     }
 
     std::vector<ScheduleTree> cd_batch;
@@ -3715,29 +3737,20 @@ void run_nnls_coordinate_descent(const Pipeline &pipeline,
         evaluated_hashes.insert(feasible_neighbors[idx].tree.structural_hash());
     }
 
-    const double cd_budget = (std::max)(1.5, timer.remaining_sec() - 0.8);
+    const double cd_budget = (std::max)(1.5, timer.remaining_sec() - 0.8 - reserve_sec);
     const double t_cd0 = timer.elapsed_sec();
     std::vector<CandidateRunResult> cd_results = evaluate_candidates_batch(
         pipeline, cd_batch, dag, target, hw, options,
         /*collect_profile_counters=*/false, cd_budget);
     record_batch_eval_summary(
-        dlog, "phase4_neighbors", static_cast<int>(cd_batch.size()),
+        dlog, "phase4_round" + std::to_string(round), static_cast<int>(cd_batch.size()),
         cd_budget, timer.elapsed_sec() - t_cd0, cd_results);
 
+    int measured = 0;
     for (size_t idx = 0; idx < feasible_neighbors.size(); ++idx) {
         const ProposedNeighbor &pn = feasible_neighbors[idx];
         if (idx >= cd_results.size()) {
-            if (dlog != nullptr) {
-                dlog->rewrites.push_back(RewriteProposalEntry{
-                    pn.operator_name,
-                    std::vector<std::string>(pn.mutated_funcs.begin(), pn.mutated_funcs.end()),
-                    pn.predicted_ns * 1e-6,
-                    false,
-                    -1.0,
-                    false,
-                    "ranked_out"});
-            }
-            continue;
+            break;  // ranked below this round's cut; later rounds may still measure it
         }
         const CandidateRunResult &res = cd_results[idx];
         if (res.timed_out && res.error_message == "Batch budget expired") {
@@ -3754,6 +3767,7 @@ void run_nnls_coordinate_descent(const Pipeline &pipeline,
             continue;
         }
         ++total_evals;
+        ++measured;
         if (!res.succeeded || res.wall_time_ns <= 0.0) {
             if (dlog != nullptr) {
                 dlog->rewrites.push_back(RewriteProposalEntry{
@@ -3786,6 +3800,7 @@ void run_nnls_coordinate_descent(const Pipeline &pipeline,
                 improved ? "accepted" : "slower"});
         }
     }
+    return measured;
 }
 
 // -----------------------------------------------------------------------------
@@ -3995,6 +4010,10 @@ ScheduleTree run_tournament_and_refinement(const Pipeline &pipeline,
                                            int num_lifted_touched,
                                            int num_nontrivial_funcs,
                                            DecisionLog *decision_log) {
+    DecisionLog fallback_log;  // batch statistics (e.g. compile times) are needed even without a report
+    if (decision_log == nullptr) {
+        decision_log = &fallback_log;
+    }
     const ScheduleMode eff_mode = resolve_effective_schedule_mode(
         options, dag, lifted_schedule, num_lifted_touched, num_nontrivial_funcs);
     if (decision_log != nullptr) {
@@ -4126,32 +4145,88 @@ ScheduleTree run_tournament_and_refinement(const Pipeline &pipeline,
         decision_log->record_phase("phase3c_grafted_finalists", timer.elapsed_sec() - t_p3c, timer);
     }
 
-    // Phase 4: Online Surrogate & Counter-Guided / CEGAR Coordinate Descent.
+    // Phase 4: bottleneck-directed coordinate descent. Rounds repeat around the current best while
+    // unmeasured neighbors remain and the budget allows, so time saved by cheaper compiles goes to
+    // search. After a CPU improvement the new best is re-profiled so the next round targets its
+    // slowest Funcs (GPU ranks without the host sampling profiler, which serializes launches).
     const double t_p4 = timer.elapsed_sec();
-    run_nnls_coordinate_descent(pipeline, dag, trace, target, hw, options, timer,
-                                surrogate, seed_state.baseline, best_profile_metrics,
-                                finalists.best_tree, finalists.best_wall_ns,
-                                finalists.timed_candidates, finalists.evaluated_hashes, total_evals, decision_log);
+    int p4_rounds = 0;
+    while (true) {
+        const double before_ns = finalists.best_wall_ns;
+        // Keep one full-pipeline compile in reserve for the confirmation measurement below.
+        const double confirm_reserve_sec = full_pipeline_compile_sec(*decision_log);
+        if (run_nnls_coordinate_descent(pipeline, dag, trace, target, hw, options, timer,
+                                        surrogate, seed_state.baseline, best_profile_metrics,
+                                        finalists.best_tree, finalists.best_wall_ns,
+                                        finalists.timed_candidates, finalists.evaluated_hashes,
+                                        total_evals, p4_rounds, confirm_reserve_sec, decision_log) == 0) {
+            break;
+        }
+        ++p4_rounds;
+        if (finalists.best_wall_ns < before_ns && !target.has_gpu_feature() && !timer.expired(1.5)) {
+            const CandidateRunResult prof = evaluate_candidate(
+                pipeline, finalists.best_tree, dag, target, hw, options,
+                /*collect_profile_counters=*/true, timer.remaining_sec());
+            ++total_evals;
+            if (prof.succeeded && !prof.func_metrics.empty()) {
+                best_profile_metrics = prof.func_metrics;
+                record_surrogate_observations(surrogate, finalists.best_tree, dag, prof, hw);
+            }
+        }
+    }
     if (decision_log != nullptr) {
-        decision_log->record_phase("phase4_coordinate_descent", timer.elapsed_sec() - t_p4, timer);
+        decision_log->record_phase("phase4_coordinate_descent", timer.elapsed_sec() - t_p4, timer,
+                                   "rounds=" + std::to_string(p4_rounds));
     }
 
-    // Re-verify cross-subgraph legality (`clone_in_specs`, `virtual_nodes`, GPU block nesting) on
-    // the grafted winner before attaching fast-path `.specialize()` guards and AOT emission.
-    apply_rule4_hardware_binding_and_legality(
-        finalists.best_tree, dag, &trace, target, hw, options.tuning.grammar);
-    synthesize_fast_path_guards(finalists.best_tree, dag, target, hw, options.tuning.grammar);
+    // Confirmation: the emitted schedule is the winner re-legalized (`clone_in_specs`, `virtual_nodes`,
+    // GPU block nesting) and given fast-path `.specialize()` guards. Time exactly that tree, with its
+    // specializations compiled in, next to the measured winner under identical conditions and keep
+    // the faster, so no unmeasured post-search transformation can make the result slower.
+    ScheduleTree emitted = finalists.best_tree;
+    apply_rule4_hardware_binding_and_legality(emitted, dag, &trace, target, hw, options.tuning.grammar);
+    synthesize_fast_path_guards(emitted, dag, target, hw, options.tuning.grammar);
+    const bool winner_measured = std::isfinite(finalists.best_wall_ns) && finalists.best_wall_ns > 0.0;
+    if (!winner_measured) {
+        finalists.best_tree = emitted;  // nothing measured: emit the legalized roofline pick
+    } else if (emitted.structural_hash() != finalists.best_tree.structural_hash() && !timer.expired(1.0)) {
+        PGASOptions confirm_opts = options;
+        confirm_opts.compile_specializations = true;
+        const double t_cf = timer.elapsed_sec();
+        const std::vector<CandidateRunResult> confirm = evaluate_candidates_batch(
+            pipeline, {emitted, finalists.best_tree}, dag, target, hw, confirm_opts,
+            /*collect_profile_counters=*/false, timer.remaining_sec());
+        record_batch_eval_summary(decision_log, "confirm_emitted", 2, timer.remaining_sec(),
+                                  timer.elapsed_sec() - t_cf, confirm);
+        const bool emitted_ok = confirm[0].succeeded && confirm[0].wall_time_ns > 0.0;
+        const bool measured_ok = confirm[1].succeeded && confirm[1].wall_time_ns > 0.0;
+        if (emitted_ok && (!measured_ok || confirm[0].wall_time_ns <= confirm[1].wall_time_ns)) {
+            finalists.best_tree = emitted;
+            finalists.best_wall_ns = confirm[0].wall_time_ns;
+        } else if (measured_ok) {
+            finalists.best_wall_ns = confirm[1].wall_time_ns;
+        }
+        aslog(1) << "ProfileGuided [Confirm]: emitted=" << (emitted_ok ? confirm[0].wall_time_ns * 1e-6 : -1.0)
+                 << " ms, measured winner=" << (measured_ok ? confirm[1].wall_time_ns * 1e-6 : -1.0) << " ms.\n";
+    }
 
     // Phase 5: Numerical Equivalence Verification & Summary.
+    // Halide schedules preserve semantics by construction except race-condition directives, which
+    // are always verified. Otherwise verification runs only when its cost -- four full-pipeline
+    // compiles (reference and candidate, each a bounds query plus a JIT) at the observed compile
+    // time -- fits in the remaining budget; with no compile observed the cost is unknown.
+    constexpr double kVerificationCompiles = 4.0;
     const double t_p5 = timer.elapsed_sec();
     EquivalenceResult eq;
     ScheduleTree verified_winner = finalists.best_tree;
-    if (!has_unsafe_race_directive(finalists.best_tree) &&
-        timer.remaining_sec() < stune.skip_equiv_min_remaining_sec) {
+    const double compile_sec = full_pipeline_compile_sec(*decision_log);
+    const bool affordable = compile_sec > 0.0 && timer.remaining_sec() >= kVerificationCompiles * compile_sec;
+    if (!has_unsafe_race_directive(finalists.best_tree) && !affordable) {
         eq.equivalent = true;
         eq.mismatch_detail = "skipped_semantics_preserving";
-        aslog(1) << "ProfileGuided [Phase 5]: skipping redundant JIT re-compile under tight remaining budget ("
-                 << timer.remaining_sec() << "s); schedule uses only semantics-preserving directives.\n";
+        aslog(1) << "ProfileGuided [Phase 5]: skipping verification (" << kVerificationCompiles << " x "
+                 << compile_sec << "s compiles do not fit in " << timer.remaining_sec()
+                 << "s); the winner uses only semantics-preserving directives.\n";
     } else {
         verified_winner = select_verified_winner(
             pipeline, finalists.best_tree, finalists.best_wall_ns,

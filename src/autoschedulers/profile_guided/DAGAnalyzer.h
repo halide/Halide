@@ -105,6 +105,9 @@ struct FuncNode {
     bool has_interleaved_output_stride = false;
     bool has_boundary_clamp_select = false;
     bool has_slice_independent_pyramid = false;
+    // True when `TailStrategy::RoundUp` may over-compute this Func without widening the region
+    // required from any pipeline input or output buffer (see `mark_round_up_safe_funcs`).
+    bool round_up_safe = false;
 };
 
 struct Subgraph {

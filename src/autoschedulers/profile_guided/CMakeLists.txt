@@ -33,11 +33,14 @@ add_autoscheduler(
     TensorTiler.cpp
     TournamentSearch.cpp
     TraceAnalyzer.cpp
+    WorkerPool.cpp
 )
 
 target_include_directories(
     Halide_ProfileGuided
-    PRIVATE "${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided"
+    PRIVATE
+    "${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided"
+    "${Halide_SOURCE_DIR}/tools"
 )
 
 add_executable(
@@ -56,12 +59,15 @@ add_executable(
     ScheduleTree.cpp
     Sha256Hasher.cpp
     TraceAnalyzer.cpp
+    WorkerPool.cpp
     pgas_worker_main.cpp
 )
 
 target_include_directories(
     halide_pgas_worker
-    PRIVATE "${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided"
+    PRIVATE
+    "${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided"
+    "${Halide_SOURCE_DIR}/tools"
 )
 
 target_link_libraries(halide_pgas_worker PRIVATE Halide::Plugin)

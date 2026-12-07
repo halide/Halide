@@ -18,14 +18,24 @@ tournament search, an ephemeral online surrogate, and closed-loop CEGAR repair).
 
 ### Current Headline Status
 
+- **Section 6 (2026-12) Update**: Spikes S1 (No-Go) and S3 (Go) ran; a
+  compile-throughput and measurement-fidelity pass replaced the worker layer
+  with a persistent parallel pool and made the harness time what `RunGen` times.
+  Re-measured sweeps (`manual` vs. `pgas`, 30 s budget): **CPU `0.699x`** and
+  **GPU `0.609x`** GeoMean vs. handwritten (`34/34` complete). The v2 figures
+  below were ranked on under-sized harness inputs for some apps; see
+  [Section 6.3](#63-results-2026-12).
+
 - **End-to-End Reliability (`34/34 = 100%`)**: Across all **17 CPU** and **17
   GPU** autoschedulable `apps/` pipelines, PGAS is the **only** autoscheduler to
   compile, verify, and execute **34/34 (100%)** without lowering crashes,
   out-of-memory failures, or beam-search timeouts (`Adams2019`: 15/17 CPU;
   `Anderson2021`: 13/17 GPU; `Li2018`: 15/17 CPU, 16/17 GPU).
+
 - **CPU Performance Baseline (5-Module PGAS v2 — Outperforming `Adams2019`,
   `Mullapudi2016`, and `Li2018` Outright, Beating Handwritten on `7/17` Apps)**:
   Across all 17 CPU pipelines, PGAS achieves:
+
   - **`8.011x` GeoMean** vs. `Li2018` (**15/15 wins** — 100% win rate, up from
     `7.356x`, peaking at **`97.04x`** on `compositing`).
   - **`1.991x` GeoMean** vs. `Mullapudi2016` (**13/17 wins**, up **`+13.0%`**
@@ -47,6 +57,7 @@ tournament search, an ephemeral online surrogate, and closed-loop CEGAR repair).
     **`1.08x`** (`87.507 ms` vs. `94.852 ms`), and `iir_blur` **`1.01x`**
     (`14.245 ms` vs. `14.355 ms`), plus `nl_means` **`0.88x`** and
     `depthwise_separable_conv` **`2.30x` faster** (`0.524 ms -> 0.228 ms`).
+
 - **GPU Performance Baseline (5-Module PGAS v2 — `2.19x` Handwritten Win,
   `3.788x` Over `Li2018`, & `1.779x` Over `Anderson2021`)**: On CUDA
   (`RTX 3070 Ti`), PGAS achieves **`3.788x` GeoMean** vs. `Li2018` (**16/16
@@ -65,6 +76,7 @@ tournament search, an ephemeral online surrogate, and closed-loop CEGAR repair).
   (**`3.91x` faster**: `4.148 ms -> 1.060 ms`), `unsharp` **`0.92x`** (**`2.16x`
   faster**: `0.499 ms -> 0.231 ms`), `bgu` **`0.85x`**, and `cuda_mat_mul`
   **`0.77x`–`0.90x`** (**`2.73x` faster**: `0.681 ms -> 0.249 ms`).
+
 - **Verification & Test Suite (`6/6` C++ CTests + Python Bindings + CI)**: Unit
   tests (`profile_guided_test_units`), randomized 1D–5D DAG fuzzer
   (`profile_guided_test_fuzz`), end-to-end JIT/partial/recursive plugin tests
@@ -752,63 +764,192 @@ An adversarial architecture review (divergent proposals → failure-mode
 pre-mortem → synthesis) evaluated three radical redesigns against the goals of
 generated-code performance, generality, elegance, and compile time:
 
-| Option                                                    | Verdict                                                                                                                                                                                           |
-| :-------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| **StmtMILP** (global fusion+tiling MILP + lowered-`Stmt`) | Rejected: linearized `boxes_required` cannot model stencils, $p/q$ resampling, gathers, update stages, or `rfactor`; `lower()` is not a 1–5 ms probe (`src/Lower.h:42-46`).                       |
+| Option                                                    | Verdict                                                                                                                                                                                              |
+| :-------------------------------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **StmtMILP** (global fusion+tiling MILP + lowered-`Stmt`) | Rejected: linearized `boxes_required` cannot model stencils, $p/q$ resampling, gathers, update stages, or `rfactor`; `lower()` is not a 1–5 ms probe (`src/Lower.h:42-46`).                          |
 | **ParametricUber** (`Param<int>` split sweeps)            | Rejected for GPU: vector/unroll extents must be constant, and non-constant thread allocations lose register promotion (`src/FuseGPUThreadLoops.cpp:350-354`); interval DP is wrong for fan-out DAGs. |
-| **KernelMCTS** (kernel-memoized whole-DAG search)         | Core ideas kept, mechanism rejected: after `lower()`, parallel/GPU loops are already closures/offloaded kernels (`src/Lower.cpp:531-564`), so compiled kernels cannot be sliced and timed alone.   |
+| **KernelMCTS** (kernel-memoized whole-DAG search)         | Core ideas kept, mechanism rejected: after `lower()`, parallel/GPU loops are already closures/offloaded kernels (`src/Lower.cpp:531-564`), so compiled kernels cannot be sliced and timed alone.     |
 
 The recommendation is to keep PGAS's sandboxed, empirical search — the source of
 `34/34` reliability — and evolve it with targeted changes.
 
 ### 6.1 Planned Changes
 
-1. **Real-lowering verifier in the sandboxed worker**: lower surviving
-   candidates and inspect the pre-offload conceptual `Stmt`
+1. **[Dropped — S1 No-Go] Real-lowering verifier in the sandboxed worker**:
+   lower surviving candidates and inspect the pre-offload conceptual `Stmt`
    (`Module::get_conceptual_stmt()`, captured at `src/Lower.cpp:518`) to reject
    structural degradations (failed sliding windows / `fold_storage`, scalarized
    tails, oversized `Allocate`s, thread allocations that will not reach
    registers). Retire overlapping `RuleLegality` / `AnalyticalPruner` simulation
    only after it agrees on all 34 configurations. Spills and occupancy remain
    empirical decisions.
-2. **Per-kernel measurement memoization**: hash each top-level `Parallel` /
-   `GPUBlock` loop in the conceptual `Stmt` (alpha-renamed, keyed with
-   required-region and Halide/lowering-pass version). Reuse cached timings only
-   when *every* kernel of a candidate hits; otherwise run the whole pipeline.
-   Re-time a random 5% of hits to detect stale entries.
-3. **Cut-boundary re-tournament**: after per-subgraph tournaments, run a joint
-   tournament over each adjacent subgraph pair (merge or shift the cut), scored
-   by whole-pipeline wall clock, to fix premature cut commitment on `lens_blur`
-   (`0.17x` GPU), `local_laplacian` (`0.42x`–`0.45x`), and `interpolate`
-   (`0.36x` CPU).
-4. **Bottleneck-directed budget**: use per-`Func` profiler attribution to spend
-   most of the budget on the slowest kernel and its neighbours instead of a
-   uniform per-subgraph candidate quota.
-5. **Batched sub-ms / GPU timing**: time N back-to-back runs with a single sync,
-   with N chosen so total time exceeds ~20x timer resolution; rank GPU
-   candidates on this instead of `Target::Profile`, which syncs after every
-   kernel launch (`src/Profiling.cpp:1447-1456`). Per-kernel CUDA event timing
-   is an optional, flagged runtime patch.
-6. **Unified placement representation**: merge `SharedStageInSpec`,
-   `CloneInSpec`, and `VirtualStageSpec` into one placement node keyed by
-   `Func` / `LoopLevel` identity, with versioned JSON so existing
-   `schedule_in` files and caches still load.
-7. **Persistent workers over pipes**: keep process isolation but replace the
-   4 ms temp-file polling in `SandboxedRunner.cpp` with persistent workers
+2. **[Dropped — S1 No-Go] Per-kernel measurement memoization**: hash each
+   top-level `Parallel` / `GPUBlock` loop in the conceptual `Stmt`
+   (alpha-renamed, keyed with required-region and Halide/lowering-pass version).
+   Reuse cached timings only when *every* kernel of a candidate hits; otherwise
+   run the whole pipeline. Re-time a random 5% of hits to detect stale entries.
+3. **[Open — S2 not run] Cut-boundary re-tournament**: after per-subgraph
+   tournaments, run a joint tournament over each adjacent subgraph pair (merge
+   or shift the cut), scored by whole-pipeline wall clock, to fix premature cut
+   commitment on `lens_blur` (`0.17x` GPU), `local_laplacian` (`0.42x`–`0.45x`),
+   and `interpolate` (`0.36x` CPU).
+4. **[Done] Bottleneck-directed budget**: use per-`Func` profiler attribution to
+   spend most of the budget on the slowest kernel and its neighbours instead of
+   a uniform per-subgraph candidate quota.
+5. **[Done — S3 Go] Batched sub-ms / GPU timing**: time N back-to-back runs with
+   a single sync, with N chosen so total time exceeds ~20x timer resolution;
+   rank GPU candidates on this instead of `Target::Profile`, which syncs after
+   every kernel launch (`src/Profiling.cpp:1447-1456`). Per-kernel CUDA event
+   timing is an optional, flagged runtime patch.
+6. **[Open] Unified placement representation**: merge `SharedStageInSpec`,
+   `CloneInSpec`, and `VirtualStageSpec` into one placement node keyed by `Func`
+   / `LoopLevel` identity, with versioned JSON so existing `schedule_in` files
+   and caches still load.
+7. **[Done] Persistent workers over pipes**: keep process isolation but replace
+   the 4 ms temp-file polling in `SandboxedRunner.cpp` with persistent workers
    communicating over pipes.
-8. **Shadow-mode migration**: run new and legacy paths side by side and delete a
-   legacy module only after parity or better on all 34 apps for two consecutive
-   sweeps. Each `PGASTuningConfig` threshold must be justified by a sweep or
-   removed.
+8. **[Partial] Shadow-mode migration**: run new and legacy paths side by side
+   and delete a legacy module only after parity or better on all 34 apps for two
+   consecutive sweeps. Each `PGASTuningConfig` threshold must be justified by a
+   sweep or removed.
 
 Explicitly rejected: global MILP, parametric tile search on GPU, "provably
 optimal" interval fusion DP, and unsandboxed in-process compile/execute.
 
 ### 6.2 Validation Spikes (Riskiest Assumption First)
 
-| #      | Question                                             | Experiment                                                                                                                                                                         | Go / No-Go                                                                                                                       | Effort   |
-| :----- | :--------------------------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------- | :------- |
-| **S1** | Is real lowering cheap and kernel hashing stable?    | `HL_TIME_LOWERING_PASSES` on `local_laplacian`, `lens_blur`, `camera_pipe` (host + CUDA), to conceptual `Stmt` vs. full; 20 random single-`Func` `compute_at`/tile edits → hit rate | Go if median ≤ 50 ms CPU / ≤ 150 ms GPU at ~60 stages **and** hit rate ≥ 60%; otherwise drop 6.1 items 1–2 and keep items 3–8 | 2–3 days |
-| S2     | Does cut re-tournament recover pyramid tails?        | Prototype 6.1 item 3 on `lens_blur` and `local_laplacian`, fixed 60 s budget, old vs. new                                                                                          | ≥ `1.5x` on at least one, no regressions on the other 32 configurations                                                         | 3–4 days |
-| S3     | Does batched timing fix sub-ms ranking?              | Re-rank `depthwise_separable_conv` (GPU) and one fast CPU app vs. 1,000-repetition ground truth                                                                                    | Spearman ρ ≥ 0.9 vs. ground truth (compare to current ρ)                                                                        | 1–2 days |
-| S4     | (Optional) Is parametric pre-screening viable on CPU? | Tiled blur, 30 outer-tile configs, `Param<int>` vs. constant builds                                                                                                               | Spearman ρ ≥ 0.85, otherwise abandon                                                                                             | 1 day    |
+| #      | Question                                              | Experiment                                                                                                                                                                          | Go / No-Go                                                                                                                    | Effort   |
+| :----- | :---------------------------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :---------------------------------------------------------------------------------------------------------------------------- | :------- |
+| **S1** | Is real lowering cheap and kernel hashing stable?     | `HL_TIME_LOWERING_PASSES` on `local_laplacian`, `lens_blur`, `camera_pipe` (host + CUDA), to conceptual `Stmt` vs. full; 20 random single-`Func` `compute_at`/tile edits → hit rate | Go if median ≤ 50 ms CPU / ≤ 150 ms GPU at ~60 stages **and** hit rate ≥ 60%; otherwise drop 6.1 items 1–2 and keep items 3–8 | 2–3 days |
+| S2     | Does cut re-tournament recover pyramid tails?         | Prototype 6.1 item 3 on `lens_blur` and `local_laplacian`, fixed 60 s budget, old vs. new                                                                                           | ≥ `1.5x` on at least one, no regressions on the other 32 configurations                                                       | 3–4 days |
+| S3     | Does batched timing fix sub-ms ranking?               | Re-rank `depthwise_separable_conv` (GPU) and one fast CPU app vs. 1,000-repetition ground truth                                                                                     | Spearman ρ ≥ 0.9 vs. ground truth (compare to current ρ)                                                                      | 1–2 days |
+| S4     | (Optional) Is parametric pre-screening viable on CPU? | Tiled blur, 30 outer-tile configs, `Param<int>` vs. constant builds                                                                                                                 | Spearman ρ ≥ 0.85, otherwise abandon                                                                                          | 1 day    |
+
+### 6.3 Results (2026-12)
+
+#### Spike Outcomes
+
+| #      | Result                                                                                                                                                                                                                                                                                                            | Decision                                                 |
+| :----- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------- |
+| **S1** | Lowering to the conceptual `Stmt` (custom lowering pass that captures and empties the body) costs **0.57–28 s** on CPU and **5.5–24 s** on CUDA for winning schedules, not 50/150 ms; `harris` edits hit **0/9** kernel fingerprints (one fused kernel per schedule).                                             | **No-Go**: items 1–2 dropped and the probe code removed. |
+| S2     | Not run.                                                                                                                                                                                                                                                                                                          | Item 3 remains open.                                     |
+| **S3** | Spearman ρ vs. a 1 s ground truth: CPU (`harris`) **0.93**; GPU (`depthwise_separable_conv`) **−0.06** with fixed-count epochs, because GPU clocks idle down during compile gaps and short epochs never ramp them up. With `Halide::Tools::benchmark` (the `RunGen` protocol) GPU ρ = **0.93**, test–retest 0.90. | **Go**: item 5 implemented as the `RunGen` protocol.     |
+| S4     | Not run (optional).                                                                                                                                                                                                                                                                                               | —                                                        |
+
+#### What S1 Revealed: Compile Throughput and Fidelity Were Binding
+
+- **14/34 v2 configurations measured zero candidates** and shipped the
+  analytical fallback: winners took 5–28 s to compile, a fixed per-candidate
+  watchdog killed them, and Windows compiled candidates serially.
+- **ShiftInwards tails dominated lowering**: on 25-intermediate CPU fusions,
+  ShiftInwards threads clamped min/max chains through sliding-window,
+  storage-folding and allocation bounds inference (`camera_pipe` winner: 24 s to
+  lower vs. 0.74 s for the manual schedule).
+- **The harness timed the wrong problem**: inputs whose required region depends
+  on their own extent (e.g. `bgu`'s splat grid, `depthwise_separable_conv`'s
+  reduction width) were sized by a bounds query alone (1x1x1), so `bgu` was
+  ranked 5x too fast. `apps/depthwise_separable_conv` also declared a channel
+  multiplier estimate of `CI / CO` = 2 instead of `CM` = 1 (fixed).
+
+#### Implemented
+
+- **Persistent parallel worker pool** (`WorkerPool.h/.cpp`, `WorkerProtocol.h`,
+  `halide_pgas_worker --serve`; items 7 + compile throughput): up to half the
+  physical cores compile concurrently; the worker being timed runs while all
+  others are suspended; pipelines and bound inputs stay loaded across batches;
+  compiles start only when the observed median compile time fits the batch and
+  are never killed before the run deadline. Replaces the per-batch processes,
+  temp-file `READY`/`GO` polling and wave barriers (~780 lines removed).
+- **RunGen-equivalent measurement** (item 5): wall-clock ranking uses
+  `Halide::Tools::benchmark`; inputs are the estimate box unioned with the
+  bounds query; the emitted tree (re-legalized, with `.specialize()` guards
+  compiled in) is timed against the measured winner and the faster ships.
+- **Codegen-time RoundUp tails**: compute-neutral `ShiftInwards` → `RoundUp` on
+  Funcs whose over-compute provably cannot widen a pipeline input
+  (`FuncNode::round_up_safe`), applied only to compiled trees so analytical
+  ranking is unchanged. Lowering is 2–4x faster on deep CPU pipelines.
+- **Bottleneck-directed Phase 4** (item 4): coordinate-descent rounds repeat
+  around the current best, re-profiling it on CPU after each improvement, while
+  unmeasured neighbors and budget remain.
+- **Budgeted verification**: Phase 5 runs when four compiles at the observed
+  compile time fit the remaining budget (always for race-condition directives).
+  Removed thresholds (item 8): `skip_equiv_min_remaining_sec`,
+  `worker_per_cand_timeout_fraction`, `worker_per_cand_min_sec`.
+- **Tests**: `test_compile_throughput` (round-up safety, tail canonicalization
+  run on an exactly sized input, frame codec, estimate-sized inputs; fails
+  without the input fix). All 6 `profile_guided` CTests pass; POSIX code paths
+  compile cleanly under g++ (WSL).
+
+#### Re-Measured Sweeps (`manual` vs. `pgas`, `budget_sec=30`, sequential RunGen)
+
+CPU (`Ryzen 9 5950X`; `depthwise_separable_conv` re-run after the estimate fix):
+
+| App                        | Manual (ms) | v2 PGAS (ms) | PGAS (ms) | v2 vs Manual | PGAS vs Manual | PGAS Step |
+| :------------------------- | ----------: | -----------: | --------: | -----------: | -------------: | --------: |
+| `bgu`                      |      10.014 |       22.519 |    23.194 |        0.44x |          0.43x |     0.97x |
+| `bilateral_grid`           |       3.338 |        5.160 |     5.402 |        0.63x |          0.62x |     0.96x |
+| `camera_pipe`              |       0.827 |        1.539 |     1.549 |        0.53x |          0.53x |     0.99x |
+| `compositing`              |       0.294 |        0.300 |     0.286 |        1.66x |          1.03x |     1.05x |
+| `conv_layer`               |      22.223 |       16.926 |    15.957 |        1.27x |          1.39x |     1.06x |
+| `depthwise_separable_conv` |       0.132 |        0.228 |     0.551 |        0.65x |          0.24x |     0.41x |
+| `harris`                   |       1.385 |        1.177 |     1.002 |        1.16x |          1.38x |     1.18x |
+| `hist`                     |       1.724 |        2.745 |     2.625 |        0.65x |          0.66x |     1.05x |
+| `iir_blur`                 |      14.569 |       14.245 |    14.803 |        1.01x |          0.98x |     0.96x |
+| `interpolate`              |      10.230 |       31.607 |    31.492 |        0.36x |          0.32x |     1.00x |
+| `lens_blur`                |       6.938 |       19.015 |    19.996 |        0.35x |          0.35x |     0.95x |
+| `local_laplacian`          |      24.638 |       57.223 |    60.215 |        0.42x |          0.41x |     0.95x |
+| `max_filter`               |     101.841 |       87.507 |    77.284 |        1.08x |          1.32x |     1.13x |
+| `nl_means`                 |      42.353 |       47.024 |    46.829 |        0.88x |          0.90x |     1.00x |
+| `simple_blur`              |       5.304 |        4.915 |     4.224 |        1.16x |          1.26x |     1.16x |
+| `stencil_chain`            |       5.264 |        8.805 |     7.900 |        0.79x |          0.67x |     1.11x |
+| `unsharp`                  |       4.060 |        3.901 |     3.576 |        1.10x |          1.14x |     1.09x |
+| **GeoMean**                |           — |            — |         — |   **0.752x** |     **0.699x** | **0.98x** |
+
+GPU (`RTX 3070 Ti`, `host-cuda-cuda_capability_80`):
+
+| App                        | Manual (ms) | v2 PGAS (ms) | PGAS (ms) | v2 vs Manual | PGAS vs Manual | PGAS Step |
+| :------------------------- | ----------: | -----------: | --------: | -----------: | -------------: | --------: |
+| `bgu`                      |       0.605 |        0.684 |     1.344 |        0.85x |          0.45x |     0.51x |
+| `bilateral_grid`           |       0.281 |        0.842 |     0.539 |        0.33x |          0.52x |     1.56x |
+| `camera_pipe`              |       0.454 |        1.220 |     1.240 |        0.37x |          0.37x |     0.98x |
+| `compositing`              |       0.472 |        0.211 |     0.180 |        2.19x |          2.63x |     1.18x |
+| `conv_layer`               |       0.983 |        1.060 |     1.062 |        0.93x |          0.92x |     1.00x |
+| `cuda_mat_mul`             |       0.219 |        0.249 |     0.288 |        0.77x |          0.76x |     0.86x |
+| `depthwise_separable_conv` |       0.042 |        0.290 |     0.187 |        0.16x |          0.22x |     1.55x |
+| `harris`                   |       0.156 |        0.292 |     0.270 |        0.44x |          0.58x |     1.08x |
+| `hist`                     |       0.318 |        0.578 |     0.504 |        0.62x |          0.63x |     1.15x |
+| `iir_blur`                 |       2.168 |        1.355 |     1.333 |        1.61x |          1.63x |     1.02x |
+| `interpolate`              |       0.558 |        1.406 |     1.385 |        0.39x |          0.40x |     1.01x |
+| `lens_blur`                |       0.459 |        2.744 |     2.877 |        0.17x |          0.16x |     0.95x |
+| `local_laplacian`          |       1.313 |        2.852 |     3.000 |        0.45x |          0.44x |     0.95x |
+| `max_filter`               |       7.104 |       11.255 |    11.591 |        0.62x |          0.61x |     0.97x |
+| `nl_means`                 |      10.474 |       20.563 |    16.148 |        0.49x |          0.65x |     1.27x |
+| `stencil_chain`            |       1.410 |        1.422 |     1.480 |        0.97x |          0.95x |     0.96x |
+| `unsharp`                  |       0.215 |        0.231 |     0.221 |        0.92x |          0.97x |     1.05x |
+| **GeoMean**                |           — |            — |         — |   **0.580x** |     **0.609x** | **1.03x** |
+
+"PGAS Step" is v2 PGAS time / new PGAS time (machine-independent of manual
+timing noise; manual `compositing` CPU measured 0.294 ms here vs. 0.498 ms in
+v2). Regressions are where v2's ranking on under-sized inputs happened to favor
+a schedule that is also good at full size (`bgu`) or where a good candidate now
+fails (`depthwise_separable_conv` CPU, below).
+
+#### Remaining Gaps and Next Steps
+
+1. **Stale `bound_extent` after legalization**: TensorTiler attaches
+   `.bound_extent()` from the register-tile box seen at placement; Rule 4 can
+   later rebuild the consumer's loops, and the bound is never re-checked. On
+   `depthwise_separable_conv` CPU this makes v2's winning archetype fail
+   (`Bounds given ... do not cover required region`); v2's tree runs in 0.257 ms
+   on the correct problem vs. 0.551 ms shipped. Fix: re-derive or drop bounds in
+   Rule 4 from the simulated compute-at footprint.
+2. **Compile-bound budgets on deep DAGs**: median compiles of 5–14 s still allow
+   only a few full-pipeline measurements per 30 s on `bgu`, `camera_pipe`,
+   `interpolate`, `lens_blur` and `local_laplacian`; these keep their v2
+   schedules. Item 3 (cut re-tournament, spike S2) and isolated sub-pipeline
+   measurement are the next levers.
+3. **Item 6** (unified placement representation) and **item 8** shadow-mode
+   deletion of `RuleLegality` / `AnalyticalPruner` simulation remain open; with
+   item 1 dropped, the simulators stay the legality authority.
+4. The `>2x` vs. handwritten goal is not met (CPU `0.699x`, GPU `0.609x`);
+   handwritten schedules still win on 11/17 CPU and 15/17 GPU apps.

@@ -54,6 +54,7 @@ struct CandidateRunResult {
 
     double wall_time_ns = 0.0;
     double profiled_total_ns = 0.0;
+    double compile_sec = 0.0;  // schedule application + lowering + JIT compilation
     uint64_t total_samples = 0;
     uint64_t memory_peak_bytes = 0;
 

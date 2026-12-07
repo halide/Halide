@@ -113,10 +113,8 @@
     "refine_freeze_share": 0.05,
     "cegar_l2_subtile_factor": 16,
     "equiv_proxy_threshold_bytes": 67108864,
-    "worker_per_cand_timeout_fraction": 0.55,
-    "worker_per_cand_min_sec": 7.5,
     "worker_per_cand_max_sec": 16,
-    "skip_equiv_min_remaining_sec": 2.5,
+    "timing_min_sec": 0.1,
     "parallel_compile_workers": 4,
     "enable_isolated_subgraph_eval": true,
     "isolated_subgraph_min_dag_nodes": 24

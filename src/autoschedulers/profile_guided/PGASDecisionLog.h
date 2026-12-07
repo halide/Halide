@@ -58,6 +58,7 @@ struct BatchEvalEntry {
     double budget_sec = 0.0;
     double elapsed_sec = 0.0;
     double best_wall_ms = -1.0;
+    double median_compile_sec = -1.0;  // over candidates that finished compiling
     std::string first_error;
 };
 

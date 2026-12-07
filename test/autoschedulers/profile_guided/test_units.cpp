@@ -20,11 +20,13 @@
 #include "SurrogateModel.h"
 #include "TensorTiler.h"
 #include "TraceAnalyzer.h"
+#include "WorkerProtocol.h"
 
 #include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <set>
 #include <string>
 
 using namespace Halide;
@@ -1826,6 +1828,124 @@ bool test_v2_five_modular_pillars() {
     return true;
 }
 
+// Compile-throughput changes (PROGRESS.md 6.3): input-safe RoundUp tails and the worker wire format.
+bool test_compile_throughput() {
+    const Target host_t = get_host_target();
+    const HardwareProfile cpu_hw = HardwareProfile::probe_for_target(host_t);
+    Var x("x"), y("y");
+    ImageParam in(Float(32), 2, "ct_in");
+
+    // Over-computing a Func that reads the input only through a boundary condition cannot widen the
+    // input region, so it may RoundUp; outputs and raw-input readers may not.
+    Func clamped = BoundaryConditions::repeat_edge(in);
+    Func bx("ct_bx"), by("ct_by");
+    bx(x, y) = clamped(x - 1, y) + clamped(x, y) + clamped(x + 1, y);
+    by(x, y) = bx(x, y - 1) + bx(x, y) + bx(x, y + 1);
+    by.set_estimates({{0, 1000}, {0, 600}});
+    in.set_estimates({{0, 1000}, {0, 600}});
+    Pipeline safe_p(by);
+    DAGInfo safe_dag = analyze_dag(safe_p, host_t, cpu_hw);
+    PGAS_CHECK(safe_dag.find_node(bx.name())->round_up_safe);
+    PGAS_CHECK(!safe_dag.find_node(by.name())->round_up_safe);
+
+    Func rx("ct_rx"), rout("ct_rout");
+    rx(x, y) = sqrt(in(x, y) * in(x + 1, y) + in(x + 2, y) * in(x + 3, y) + 1.0f);
+    rout(x, y) = rx(x, y - 1) + rx(x, y) + rx(x, y + 1) + rx(x - 1, y) + rx(x + 1, y);
+    rout.set_estimates({{1, 995}, {1, 598}});
+    DAGInfo raw_dag = analyze_dag(Pipeline(rout), host_t, cpu_hw);
+    PGAS_CHECK(!raw_dag.find_node(rx.name())->round_up_safe);
+
+    // Codegen-time canonicalization promotes ShiftInwards to RoundUp only on safe Funcs, and the
+    // result still runs on an input sized exactly to its estimates (an illegal over-read would fail
+    // bounds checks).
+    auto split_tails = [](const ScheduleTree &tree, const std::string &name) {
+        std::set<TailStrategy> tails;
+        if (const FuncScheduleSpec *fs = tree.find_func(name)) {
+            for (const StageScheduleSpec &st : fs->stages) {
+                for (const SplitDirective &sp : st.splits) {
+                    tails.insert(sp.tail);
+                }
+            }
+        }
+        return tails;
+    };
+    // Every enumerated (and legalized) candidate across all subgraphs, canonicalized for codegen.
+    auto all_candidates = [&](const DAGInfo &dag) {
+        std::vector<ScheduleTree> out;
+        const int num_sg = (std::max)(1, static_cast<int>(dag.subgraphs.size()));
+        for (int sg = 0; sg < num_sg; ++sg) {
+            for (ScheduleTree &t : enumerate_subgraph_candidates(dag, TraceReport{}, sg, host_t, cpu_hw, 48, 11)) {
+                promote_round_up_tails(t, dag);
+                out.push_back(std::move(t));
+            }
+        }
+        return out;
+    };
+    std::optional<ScheduleTree> rounded;
+    for (const ScheduleTree &cand : all_candidates(safe_dag)) {
+        const std::set<TailStrategy> tails = split_tails(cand, bx.name());
+        PGAS_CHECK(!tails.count(TailStrategy::ShiftInwards));
+        if (tails.count(TailStrategy::RoundUp) && !rounded.has_value()) {
+            rounded = cand;
+        }
+    }
+    PGAS_CHECK(rounded.has_value());
+    bool raw_split = false;
+    for (const ScheduleTree &cand : all_candidates(raw_dag)) {
+        const std::set<TailStrategy> tails = split_tails(cand, rx.name());
+        PGAS_CHECK(!tails.count(TailStrategy::RoundUp));
+        raw_split = raw_split || !tails.empty();
+    }
+    PGAS_CHECK(raw_split);
+
+    Buffer<float> input(1000, 600);
+    input.for_each_element([&](int i, int j) { input(i, j) = static_cast<float>((i * 7 + j * 13) % 31); });
+    in.set(input);
+    Buffer<float> expected = safe_p.realize({1000, 600}, host_t);
+    Func bx2("ct_bx"), by2("ct_by");
+    bx2(x, y) = clamped(x - 1, y) + clamped(x, y) + clamped(x + 1, y);
+    by2(x, y) = bx2(x, y - 1) + bx2(x, y) + bx2(x, y + 1);
+    by2.set_estimates({{0, 1000}, {0, 600}});
+    Pipeline scheduled(by2);
+    rounded->apply_to_pipeline(scheduled, host_t);
+    Buffer<float> got = scheduled.realize({1000, 600}, host_t);
+    bool same = true;
+    got.for_each_element([&](int i, int j) { same = same && got(i, j) == expected(i, j); });
+    PGAS_CHECK(same);
+
+    // Worker frames survive arbitrary chunking and carry payloads containing newlines.
+    const std::string stream = encode_worker_frame("EVAL", 7, "line1\nline2\n") + encode_worker_frame("GO", 7);
+    WorkerFrameDecoder decoder;
+    std::vector<WorkerFrame> frames;
+    for (size_t i = 0; i < stream.size(); i += 3) {
+        decoder.append(stream.data() + i, (std::min)(size_t{3}, stream.size() - i));
+        WorkerFrame f;
+        while (decoder.pop(&f)) {
+            frames.push_back(f);
+        }
+    }
+    PGAS_CHECK(frames.size() == 2);
+    PGAS_CHECK(frames[0].command == "EVAL" && frames[0].id == 7 && frames[0].payload == "line1\nline2\n");
+    PGAS_CHECK(frames[1].command == "GO" && frames[1].payload.empty());
+
+    // Inputs whose required region depends on their own extent (a reduction over the whole input)
+    // must be sized from their estimates, as RunGen does; a bounds query alone yields 1x1.
+    ImageParam hist_in(UInt(8), 2, "ct_hist_in");
+    hist_in.set_estimates({{0, 64}, {0, 48}});
+    RDom r(0, hist_in.width(), 0, hist_in.height());
+    Func hist("ct_hist");
+    hist(x) = 0;
+    hist(clamp(cast<int>(hist_in(r.x, r.y)), 0, 255)) += 1;
+    hist.set_estimates({{0, 256}});
+    Pipeline hist_p(hist);
+    DAGInfo hist_dag = analyze_dag(hist_p, host_t, cpu_hw);
+    ScopedParameterBindings hist_guard(hist_p);
+    PreparedPipelineIO hist_io = prepare_pipeline_io(hist_p, hist_dag, host_t, PGASOptions{}, /*use_proxy_scale=*/false);
+    const Buffer<> &hb = hist_io.input_buffers.at(hist_in.name());
+    PGAS_CHECK(hb.dim(0).extent() == 64 && hb.dim(1).extent() == 48);
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -1858,6 +1978,9 @@ int main() {
             return 1;
         }
         if (!test_v2_five_modular_pillars()) {
+            return 1;
+        }
+        if (!test_compile_throughput()) {
             return 1;
         }
     } catch (const Halide::Error &e) {

@@ -15,8 +15,10 @@ network weights, it combines:
    hard physical invariants (`Internal::box_required` L1D/L2 capacity,
    span-aware TLB, and live-SSA register bounds),
 4. Empirical subgraph tournaments using Halide's exact per-`Func` runtime
-   profiler counters (`halide_profiler_func_stats`) inside isolated worker
-   processes (`halide_pgas_worker`) or in-process `ProfilerScope` harnesses, and
+   profiler counters (`halide_profiler_func_stats`) and `RunGen`-equivalent
+   wall-clock benchmarks inside a pool of persistent, parallel-compiling worker
+   processes (`halide_pgas_worker --serve`) or in-process `ProfilerScope`
+   harnesses, and
 5. Counterexample-Guided Schedule Repair (CEGAR) paired with
    Roofline-regularized online NNLS, un-profiled wall-clock verification,
    content-addressed caching, and numerical equivalence checks.
@@ -66,8 +68,8 @@ add_halide_library(
 | `schedule_in`        | *(empty)*                                    | Optional canonical `ScheduleTree` JSON file to replay directly (`<1 ms`) or seed `partial`/`refine`/`retarget` modes.       |
 | `schedule_out`       | *(empty)*                                    | Optional output path to save the winning canonical `ScheduleTree` JSON alongside `.schedule.h`.                             |
 | `budget_sec`         | `60`                                         | Wall-clock time budget in seconds.                                                                                          |
-| `profile_runs`       | `5`                                          | Timed repetitions per candidate in tournament rounds.                                                                       |
-| `warmup_runs`        | `2`                                          | Unmeasured warmup runs before timing/profiling.                                                                             |
+| `profile_runs`       | `5`                                          | Profiled (`Target::Profile`) epochs per candidate; wall-clock ranking uses Halide's adaptive benchmark loop instead.        |
+| `warmup_runs`        | `2`                                          | Unmeasured warmup runs before timing/profiling (also surfaces runtime errors before measurement).                           |
 | `num_candidates`     | `24`                                         | Seed tournament candidates evaluated per subgraph.                                                                          |
 | `input_spec`         | Synthetic                                    | Optional representative input specification JSON.                                                                           |
 | `sandbox_mode`       | `worker`                                     | `worker` (`halide_pgas_worker`) or `in_process`.                                                                            |

@@ -142,6 +142,10 @@ TailStrategy select_tail_strategy(int stage_index,
                                   bool outer_is_parallel,
                                   bool is_internal_alloc = false);
 
+// Rewrites compute-neutral `ShiftInwards` tails to `RoundUp` on Funcs whose over-compute cannot
+// widen any pipeline input/output region. Apply only to trees about to be compiled (see definition).
+void promote_round_up_tails(ScheduleTree &tree, const DAGInfo &dag);
+
 AssocCheckInfo check_update_associativity(const FuncNode &node, int stage_index);
 std::set<std::string> collect_all_func_var_names(const FuncNode &node, const TraceReport *trace);
 std::string make_unique_var(const std::string &base, std::set<std::string> &used);

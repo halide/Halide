@@ -153,10 +153,10 @@ struct SearchTuningConfig {
     int cegar_l2_subtile_factor = 16;
     uint64_t equiv_proxy_threshold_bytes = 67108864ULL;
 
-    double worker_per_cand_timeout_fraction = 0.55;
-    double worker_per_cand_min_sec = 7.5;
+    // Longest a compiled candidate may spend in warmup + timing before it is treated as hung.
     double worker_per_cand_max_sec = 16.0;
-    double skip_equiv_min_remaining_sec = 2.5;
+    // Minimum measurement time of the wall-clock benchmark loop (Halide::Tools::benchmark default).
+    double timing_min_sec = 0.1;
 
     // Extension 5: Parallel candidate compilation & isolated subgraph micro-evaluation
     int parallel_compile_workers = 4;

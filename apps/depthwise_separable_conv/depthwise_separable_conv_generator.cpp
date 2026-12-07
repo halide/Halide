@@ -83,7 +83,7 @@ public:
             input.dim(2).set_estimate(0, H);
             input.dim(3).set_estimate(0, N);
 
-            depthwise_filter.dim(0).set_estimate(0, CI / CO);
+            depthwise_filter.dim(0).set_estimate(0, CM);
             depthwise_filter.dim(1).set_estimate(0, CI);
             depthwise_filter.dim(2).set_estimate(0, 3);
             depthwise_filter.dim(3).set_estimate(0, 3);

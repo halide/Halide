@@ -1531,6 +1531,75 @@ void mark_structural_cut_nodes(const Target &target,
     solve_fusion_dp_cuts(target, hw, tuning, dag);
 }
 
+// Sets `FuncNode::round_up_safe`. A `RoundUp` split over-computes up to `factor - 1` extra points,
+// which is harmless for a Halide-allocated intermediate unless the extra points widen the region
+// read from a pipeline input or output buffer (callers size those exactly). Each producer edge is
+// probed with the consumer's pure domain set to (-inf, +inf): if the required box stays bounded
+// (clamped / boundary-conditioned access) widening stops there; otherwise it propagates to the
+// producer, which must itself be widening-safe. Nodes are in topological order (producers first).
+void mark_round_up_safe_funcs(const Scope<Interval> &param_scope,
+                              const FuncValueBounds &func_val_bounds,
+                              DAGInfo &dag) {
+    const size_t n = dag.nodes.size();
+    std::vector<bool> widening_safe(n, false);
+    for (size_t i = 0; i < n; ++i) {
+        FuncNode &node = dag.nodes[i];
+        if (node.is_extern || node.is_output) {
+            continue;
+        }
+        bool safe = true;
+        try {
+            const Function &fn = node.func;
+            for (size_t s = 0; s < node.stages.size() && safe; ++s) {
+                const Definition &def = (s == 0) ? fn.definition() : fn.updates()[s - 1];
+                Scope<Interval> scope;
+                scope.set_containing_scope(&param_scope);
+                for (const std::string &arg : fn.args()) {
+                    scope.push(arg, Interval::everything());
+                }
+                for (const DimBound &rv : node.stages[s].rvars) {
+                    scope.push(rv.var, Interval(clamp_i32_expr(rv.min_est),
+                                                clamp_i32_expr(rv.min_est + rv.extent_est - 1)));
+                }
+                std::map<std::string, Box> boxes;
+                std::vector<Expr> exprs = def.values();
+                exprs.insert(exprs.end(), def.args().begin(), def.args().end());
+                exprs.push_back(def.predicate());
+                for (const Expr &e : exprs) {
+                    if (e.defined()) {
+                        merge_box_map(boxes, boxes_required(e, scope, func_val_bounds));
+                    }
+                }
+                for (const auto &[callee, box] : boxes) {
+                    bool bounded = true;
+                    for (size_t d = 0; d < box.size(); ++d) {
+                        bounded = bounded && box[d].is_bounded();
+                    }
+                    if (bounded || callee == node.name) {
+                        continue;
+                    }
+                    auto it = dag.name_to_index.find(callee);
+                    if (it == dag.name_to_index.end() || it->second >= static_cast<int>(i) ||
+                        !widening_safe[it->second]) {
+                        safe = false;
+                        break;
+                    }
+                }
+            }
+        } catch (...) {
+            safe = false;
+        }
+        widening_safe[i] = safe;
+
+        bool extern_consumer = false;
+        for (const std::string &c : node.consumers) {
+            const FuncNode *cn = dag.find_node(c);
+            extern_consumer = extern_consumer || cn == nullptr || cn->is_extern;
+        }
+        node.round_up_safe = safe && !extern_consumer;
+    }
+}
+
 // Partitions `dag.nodes` into coarsened `Subgraph`s rooted at structural cut nodes.
 void partition_dag_into_subgraphs(const PGASTuningConfig &tuning, DAGInfo &dag) {
     const int num_nodes = static_cast<int>(dag.nodes.size());
@@ -2367,6 +2436,7 @@ DAGInfo analyze_dag(const Pipeline &pipeline,
         dag.max_pyramid_depth = std::max(dag.max_pyramid_depth, node.pyramid_octave);
     }
 
+    mark_round_up_safe_funcs(param_scope, func_val_bounds, dag);
     mark_structural_cut_nodes(target, hw, tuning, dag);
     partition_dag_into_subgraphs(tuning, dag);
 

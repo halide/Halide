@@ -15,7 +15,7 @@ HALIDE_RPATH_FOR_BIN = '-Wl,-rpath,$$ORIGIN/../lib'
 HALIDE_RPATH_FOR_LIB += '-Wl,-rpath,$$ORIGIN'
 endif
 
-CXXFLAGS += -I$(COMMON_DIR) -I$(SRC)
+CXXFLAGS += -I$(COMMON_DIR) -I$(SRC) -I$(HALIDE_ROOT)/tools
 
 PGAS_PLUGIN_SRCS = \
 	$(COMMON_DIR)/ASLog.cpp \
@@ -46,7 +46,8 @@ PGAS_PLUGIN_SRCS = \
 	$(SRC)/SurrogateModel.cpp \
 	$(SRC)/TensorTiler.cpp \
 	$(SRC)/TournamentSearch.cpp \
-	$(SRC)/TraceAnalyzer.cpp
+	$(SRC)/TraceAnalyzer.cpp \
+	$(SRC)/WorkerPool.cpp
 
 PGAS_WORKER_SRCS = \
 	$(COMMON_DIR)/ASLog.cpp \
@@ -64,6 +65,7 @@ PGAS_WORKER_SRCS = \
 	$(SRC)/ScheduleTree.cpp \
 	$(SRC)/Sha256Hasher.cpp \
 	$(SRC)/TraceAnalyzer.cpp \
+	$(SRC)/WorkerPool.cpp \
 	$(SRC)/pgas_worker_main.cpp
 
 $(BIN)/libautoschedule_profileguided.$(PLUGIN_EXT): $(PGAS_PLUGIN_SRCS) | $(LIB_HALIDE)

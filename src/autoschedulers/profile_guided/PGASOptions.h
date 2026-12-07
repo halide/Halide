@@ -46,6 +46,9 @@ struct PGASOptions {
     uint64_t seed = 1337;
     uint64_t memory_limit_bytes = 0;
     std::string worker_path;
+    // Screening strips `.specialize()` fast paths on GPU and >= 10-stage CPU pipelines to halve
+    // compile time; the final confirmation measurement sets this so the emitted code is what runs.
+    bool compile_specializations = false;
 
     static PGASOptions parse(const AutoschedulerParams &params);
     std::string canonical_cache_string() const;
