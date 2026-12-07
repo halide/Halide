@@ -1414,6 +1414,16 @@ void emit_func_shared_stage_in_cpp(const FuncScheduleSpec &spec,
                  << "            .gpu_threads(pg_in_yi);\n"
                  << "    }\n";
     }
+    if (!si.compute_with_peer_func.empty() && si.compute_with_peer_func != spec.func_name) {
+        auto peer_it = name_to_pos.find(si.compute_with_peer_func);
+        if (peer_it != name_to_pos.end() && !func_cnames[peer_it->second].empty() &&
+            !sim_funcs[peer_it->second].is_extern) {
+            body_out << "    if (pg_in_args.size() >= 2) {\n"
+                     << "        pg_in.compute_with(" << func_cnames[peer_it->second]
+                     << ".in(" << cons_c << "), Var(\"pg_in_xi\"));\n"
+                     << "    }\n";
+        }
+    }
     emit_reg_stage_in();
     body_out << "}\n";
 }
@@ -1476,7 +1486,8 @@ std::string emit_schedule_source(const ScheduleTree &tree,
             name_to_pos.emplace(tree.funcs[i].func_name, i);
         }
         const bool is_output = dag_nodes[i] && dag_nodes[i]->is_output;
-        if (tree.funcs[i].placement != PlacementKind::ComputeInline || is_output) {
+        if (tree.funcs[i].placement != PlacementKind::ComputeInline || is_output ||
+            tree.funcs[i].shared_stage_in.enabled || !tree.funcs[i].clone_in_specs.empty()) {
             need_func[i] = true;
         }
     }
@@ -1487,7 +1498,8 @@ std::string emit_schedule_source(const ScheduleTree &tree,
         const auto &spec = tree.funcs[i];
         for (const std::string *ref_name :
              {&spec.compute_at_func, &spec.store_at_func, &spec.compute_with_func,
-              &spec.shared_stage_in.consumer_func, &spec.shared_stage_in.compute_at_func}) {
+              &spec.shared_stage_in.consumer_func, &spec.shared_stage_in.compute_at_func,
+              &spec.shared_stage_in.compute_with_peer_func}) {
             if (!ref_name->empty()) {
                 if (auto it = name_to_pos.find(*ref_name); it != name_to_pos.end()) {
                     need_func[it->second] = true;

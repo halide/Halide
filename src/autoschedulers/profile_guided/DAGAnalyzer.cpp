@@ -609,67 +609,89 @@ void collect_stage_calls(const Expr &root_expr,
     collector(unfolded);
 }
 
-bool detect_matrix_multiply(const StageAnalysis &sa,
-                            const Definition &def,
-                            const std::vector<std::string> &func_args) {
-    if (sa.is_pure || sa.has_scatter_store || sa.has_sequential_self_dep) {
-        return false;
+// Law 3 (Constant-Folding Unroll Law) — `RVar`-Controlled `Select` / `mux` Branch Factor Detector.
+// Approach: Counts the maximum branch fanout $M \ge 2$ of nested `Select` chains (`mux(r, {b_0, ..., b_{M-1}})`)
+//   or `RDom::where` predicates controlled solely by `rvar_set` (independent of `pure_var_set`).
+// Key Points:
+//   - Unrolling a constant `RVar` over an $M$-way `mux` or `RDom::where(r == k)` folds away $M - 1$
+//     inactive branches per iteration via Halide's `Simplify`, dividing effective unrolled AST size by $M$.
+int detect_rvar_mux_branch_factor(const Definition &def,
+                                  const std::set<std::string> &rvar_set,
+                                  const std::set<std::string> &pure_var_set,
+                                  int max_let_nodes) {
+    if (rvar_set.empty()) {
+        return 1;
     }
-    if (sa.pure_dims.size() < 2 || sa.rvars.size() != 1) {
-        return false;
-    }
-    if (sa.rvar_is_associative.empty() || !sa.rvar_is_associative[0]) {
-        return false;
-    }
-
-    const std::string &rvar_name = sa.rvars[0].var;
-    std::set<std::string> candidate_vars(func_args.begin(), func_args.end());
-    candidate_vars.insert(rvar_name);
-
-    auto strip_casts = [](Expr e) -> Expr {
-        while (const Cast *c = e.as<Cast>()) {
-            e = c->value;
+    int max_branches = 1;
+    std::set<std::string> rvar_derived = rvar_set;
+    auto count_chain = [&](auto &self_fn, Expr cur) -> int {
+        while (const Let *lt = cur.as<Let>()) {
+            if (expr_uses_any_var(lt->value, rvar_derived) &&
+                !expr_uses_any_var(lt->value, pure_var_set)) {
+                rvar_derived.insert(lt->name);
+            }
+            cur = lt->body;
         }
-        return e;
+        const Select *sel = cur.as<Select>();
+        if (!sel) {
+            return 1;
+        }
+        if (!expr_uses_any_var(sel->condition, rvar_derived) ||
+            expr_uses_any_var(sel->condition, pure_var_set)) {
+            return 1;
+        }
+        return self_fn(self_fn, sel->true_value) + self_fn(self_fn, sel->false_value);
     };
-
-    bool found_gemm_mul = false;
-    for (const Expr &raw_val : def.values()) {
-        Expr val = unfold_small_lets(raw_val);
-        visit_with(val, [&](auto *self, const Mul *mul) {
-            Expr lhs = strip_casts(mul->a);
-            Expr rhs = strip_casts(mul->b);
-            const Call *ca = lhs.as<Call>();
-            const Call *cb = rhs.as<Call>();
-            if (ca && cb &&
-                (ca->call_type == Call::Halide || ca->call_type == Call::Image) &&
-                (cb->call_type == Call::Halide || cb->call_type == Call::Image)) {
-                std::set<std::string> vars_a;
-                std::set<std::string> vars_b;
-                collect_free_vars(lhs, candidate_vars, vars_a);
-                collect_free_vars(rhs, candidate_vars, vars_b);
-                if (vars_a.count(rvar_name) > 0 && vars_b.count(rvar_name) > 0) {
-                    bool has_exclusive_a = false;
-                    bool has_exclusive_b = false;
-                    for (const std::string &v : vars_a) {
-                        if (v != rvar_name && vars_b.count(v) == 0) {
-                            has_exclusive_a = true;
-                        }
-                    }
-                    for (const std::string &v : vars_b) {
-                        if (v != rvar_name && vars_a.count(v) == 0) {
-                            has_exclusive_b = true;
-                        }
-                    }
-                    if (has_exclusive_a && has_exclusive_b) {
-                        found_gemm_mul = true;
+    for (const Expr &raw_v : def.values()) {
+        if (!raw_v.defined()) {
+            continue;
+        }
+        Expr unfolded = unfold_small_lets(raw_v, max_let_nodes);
+        std::unordered_set<const IRNode *> seen;
+        visit_with(
+            unfolded,
+            [&](auto *self, const Let *op) {
+                if (!seen.insert(op).second) {
+                    return;
+                }
+                if (expr_uses_any_var(op->value, rvar_derived) &&
+                    !expr_uses_any_var(op->value, pure_var_set)) {
+                    rvar_derived.insert(op->name);
+                }
+                self->visit_base(op);
+            },
+            [&](auto *self, const Select *op) {
+                if (!seen.insert(op).second) {
+                    return;
+                }
+                const int chain = count_chain(count_chain, Expr(op));
+                if (chain > max_branches) {
+                    max_branches = (std::min)(16, chain);
+                }
+                self->visit_base(op);
+            },
+            [&](auto *self, const Call *op) {
+                if (!seen.insert(op).second) {
+                    return;
+                }
+                if (op->is_intrinsic(Call::mux) && op->args.size() >= 3 &&
+                    expr_uses_any_var(op->args[0], rvar_derived) &&
+                    !expr_uses_any_var(op->args[0], pure_var_set)) {
+                    const int m = static_cast<int>(op->args.size()) - 1;
+                    if (m > max_branches) {
+                        max_branches = (std::min)(16, m);
                     }
                 }
-            }
-            self->visit_base(mul);
-        });
+                self->visit_base(op);
+            });
     }
-    return found_gemm_mul;
+    if (def.predicate().defined()) {
+        Expr pred = unfold_small_lets(def.predicate(), max_let_nodes);
+        if (expr_uses_any_var(pred, rvar_derived) && !expr_uses_any_var(pred, pure_var_set)) {
+            max_branches = (std::max)(max_branches, 2);
+        }
+    }
+    return max_branches;
 }
 
 int int_log2_floor(int v) {
@@ -1054,7 +1076,6 @@ void analyze_extern_func_node(int node_idx,
     sa.stage_index = 0;
     sa.is_pure = true;
     sa.pure_dims = node.root_bounds;
-    sa.motif = StageMotif::ExternStage;
     sa.ops.stores = node.num_tuple_elements;
 
     std::unordered_set<const IRNode *> visited_lets;
@@ -1197,20 +1218,38 @@ bool detect_pure_invariant_rvar_control(const Definition &def,
         if (!root.defined() || found) {
             return;
         }
-        visit_with(root, [&](auto *self, const Select *op) {
-            if (found || !visited.insert(op).second) {
-                return;
-            }
-            Expr cond = unfold_small_lets(op->condition, max_let_nodes);
-            if (expr_uses_any_var(cond, rvar_set) && !expr_uses_any_var(cond, s1_set)) {
-                found = true;
-                return;
-            }
-            self->visit_base(op); }, [&](auto *self, const Let *op) {
-            if (found || !visited.insert(op).second) {
-                return;
-            }
-            self->visit_base(op); });
+        visit_with(
+            root,
+            [&](auto *self, const Select *op) {
+                if (found || !visited.insert(op).second) {
+                    return;
+                }
+                Expr cond = unfold_small_lets(op->condition, max_let_nodes);
+                if (expr_uses_any_var(cond, rvar_set) && !expr_uses_any_var(cond, s1_set)) {
+                    found = true;
+                    return;
+                }
+                self->visit_base(op);
+            },
+            [&](auto *self, const Call *op) {
+                if (found || !visited.insert(op).second) {
+                    return;
+                }
+                if (op->is_intrinsic(Call::mux) && op->args.size() >= 3) {
+                    Expr sel_idx = unfold_small_lets(op->args[0], max_let_nodes);
+                    if (expr_uses_any_var(sel_idx, rvar_set) && !expr_uses_any_var(sel_idx, s1_set)) {
+                        found = true;
+                        return;
+                    }
+                }
+                self->visit_base(op);
+            },
+            [&](auto *self, const Let *op) {
+                if (found || !visited.insert(op).second) {
+                    return;
+                }
+                self->visit_base(op);
+            });
     };
 
     for (const Expr &v : def.values()) {
@@ -1482,20 +1521,75 @@ void analyze_stage_operand_reuse_matrix(const std::vector<CollectedCallSite> &ca
     }
 }
 
-// Marks structural cut points (`pipeline_output`, `extern_stage`, `histogram_scatter`,
-// `sequential_recurrence`, `data_dependent_gather`, `multiscale_boundary`, `tiny_invariant_table`,
-// `large_dag_partition`) across `dag.nodes`.
+// Law 1 (Memory Placement & Staging Law) — Slice-Independent Pyramid Detector.
+// Approach: Checks whether a multi-scale pyramid stage (`node.pyramid_octave >= 1`) has outer
+//   batch/slice dimensions $d \ge 2$ (`slice_volume >= max(4, eff_threads / 2)`) along which all
+//   incoming and outgoing edges are pointwise (`stencil_span_per_dim[d] == 1`), and whose per-slice
+//   footprint `estimated_root_bytes / slice_volume` fits comfortably within per-core L2.
+// Key Points:
+//   - Fusing all pyramid octaves inside an independent outer slice loop (e.g., `(z, c)` in `lens_blur`)
+//     keeps spatial `(x, y)` bounds unsplit and constant at every octave (avoiding $O(2^L)$ `TrimNoOps`
+//     Presburger blowup) while eliminating cross-octave DRAM traffic.
+bool is_slice_independent_l2_pyramid_node(const DAGInfo &dag,
+                                          const FuncNode &node,
+                                          int eff_threads,
+                                          int64_t multiscale_l2_fit_bytes) {
+    if (node.pyramid_octave < 1 || node.root_bounds.size() < 3) {
+        return false;
+    }
+    int64_t slice_vol = 1;
+    for (size_t d = 2; d < node.root_bounds.size(); ++d) {
+        slice_vol = saturating_mul_i64(slice_vol, (std::max)(int64_t{1}, node.root_bounds[d].extent_est));
+    }
+    if (slice_vol < (std::max)(4, eff_threads / 2)) {
+        return false;
+    }
+    for (const EdgeFootprint &ef : node.incoming_edges) {
+        if (ef.has_data_dependent_gather) {
+            return false;
+        }
+        for (size_t d = 2; d < ef.stencil_span_per_dim.size(); ++d) {
+            if (ef.stencil_span_per_dim[d] > 1) {
+                return false;
+            }
+        }
+    }
+    for (const std::string &cname : node.consumers) {
+        const FuncNode *cn = dag.find_node(cname);
+        if (!cn || cn->root_bounds.size() < node.root_bounds.size()) {
+            return false;
+        }
+        for (const EdgeFootprint &ef : cn->incoming_edges) {
+            if (ef.producer_name != node.name) {
+                continue;
+            }
+            if (ef.has_data_dependent_gather) {
+                return false;
+            }
+            for (size_t d = 2; d < ef.stencil_span_per_dim.size(); ++d) {
+                if (ef.stencil_span_per_dim[d] > 1) {
+                    return false;
+                }
+            }
+        }
+    }
+    const int64_t per_slice_bytes = (node.estimated_root_bytes + slice_vol - 1) / slice_vol;
+    return per_slice_bytes * 2 <= multiscale_l2_fit_bytes;
+}
+
+// Marks hard semantic cut points (`pipeline_output`, `extern_stage`, `histogram_scatter`,
+// `sequential_recurrence`, `data_dependent_gather`) and capacity-driven soft cut seeds
+// (`multiscale_boundary`, `coarse_upsample_source`, `tiny_invariant_table`, `large_dag_partition`).
 void mark_structural_cut_nodes(const Target &target,
                                const HardwareProfile &hw,
                                const PGASTuningConfig &tuning,
                                DAGInfo &dag) {
     const int num_nodes = static_cast<int>(dag.nodes.size());
     const bool is_gpu = target.has_gpu_feature();
+    const int eff_threads = (std::max)(1, hw.core_topology.effective_threads());
     const uint64_t l2_bytes = hw.cache_hierarchy.l2_bytes_per_core > 0 ?
                                   hw.cache_hierarchy.l2_bytes_per_core :
                                   1048576ULL;
-    const int64_t large_dag_l2_cut_bytes = static_cast<int64_t>(
-        tuning.dag.large_dag_cut_l2_fraction * static_cast<double>(l2_bytes));
     const int64_t multiscale_l2_fit_bytes = static_cast<int64_t>(
         tuning.dag.multiscale_l2_fit_fraction * static_cast<double>(l2_bytes));
     const int64_t l3_cap_bytes = static_cast<int64_t>(
@@ -1517,9 +1611,9 @@ void mark_structural_cut_nodes(const Target &target,
             mark_cut("extern_stage");
         }
         for (const StageAnalysis &sa : node.stages) {
-            if (sa.motif == StageMotif::HistogramScatter) {
+            if (sa.has_scatter_store) {
                 mark_cut("histogram_scatter");
-            } else if (sa.motif == StageMotif::SequentialRecurrence && sa.pure_dims.empty()) {
+            } else if (sa.has_sequential_self_dep && sa.pure_dims.empty()) {
                 mark_cut("sequential_recurrence");
             }
         }
@@ -1571,18 +1665,21 @@ void mark_structural_cut_nodes(const Target &target,
             }
         }
 
-        // Invariant 3 (Pure Byte-Capacity Multi-Scale Cuts): on CPU, only cut pyramid octaves whose
-        // full footprint exceeds `multiscale_l2_fit_bytes`, unless the octave applies symbolic
-        // boundary clamping (`has_boundary_clamp_select`, preventing $O(2^L)$ quasi-affine
-        // Presburger blowup in Halide's `TrimNoOps` across nested `/2^k` clamped octaves).
-        // On GPU, independent threadblocks lack inter-block shared-cache coherence, so multi-consumer
-        // downsampled pyramid octaves must materialize at `ComputeRoot` rather than recomputing per block.
+        // Law 1 (Memory Placement & Staging Law):
+        // Keep slice-independent multi-octave pyramids (`has_slice_independent_pyramid`) fused inside
+        // their consumer subgraph on CPU so all octaves execute inside the outer slice-parallel loop
+        // (`(z, c)`) in L2 cache without splitting clamped `/2^k` spatial axes.
+        node.has_slice_independent_pyramid =
+            (!is_gpu && is_slice_independent_l2_pyramid_node(dag, node, eff_threads, multiscale_l2_fit_bytes));
+
         const bool clamped_pyramid_octave =
             (node.pyramid_octave >= 1 &&
              (node.has_boundary_clamp_select || has_clamped_octave_consumer) &&
              node.consumers.size() >= 2);
         const bool fits_in_l2_octave =
-            (!is_gpu && node.estimated_root_bytes <= multiscale_l2_fit_bytes && !clamped_pyramid_octave);
+            (!is_gpu && !clamped_pyramid_octave &&
+             (node.has_slice_independent_pyramid ||
+              node.estimated_root_bytes <= multiscale_l2_fit_bytes));
 
         if (dag.max_pyramid_depth >= tuning.dag.multiscale_min_pyramid_depth &&
             (clamped_pyramid_octave ||
@@ -1609,14 +1706,30 @@ void mark_structural_cut_nodes(const Target &target,
             }
         }
 
+        // Restore `large_dag_partition` soft cut on large DAGs (`num_nodes > large_dag_node_threshold`)
+        // whenever a stage has a large reduction or multiple consumers with footprint exceeding
+        // `large_dag_l2_cut_bytes` so per-candidate LLVM JIT compile time stays well within `budget_sec`
+        // (preventing `budget_fallback` on 28-60 stage pipelines like `camera_pipe` and `local_laplacian`),
+        // while Law 5 (`StepLCA`) can still dissolve soft cuts in Phase 4 when budget permits.
+        const int64_t large_dag_l2_cut_bytes = static_cast<int64_t>(
+            tuning.dag.large_dag_cut_l2_fraction * static_cast<double>(l2_bytes));
         if (num_nodes > tuning.dag.large_dag_node_threshold) {
             bool has_large_red = false;
             for (const StageAnalysis &sa : node.stages) {
-                if (sa.motif == StageMotif::LargeReduction || sa.motif == StageMotif::MatrixMultiply) {
-                    has_large_red = true;
+                if (!sa.is_pure && !sa.rvars.empty()) {
+                    int64_t rdom_total = 1;
+                    for (const DimBound &rv : sa.rvars) {
+                        rdom_total = saturating_mul_i64(rdom_total, std::max<int64_t>(1, rv.extent_est));
+                    }
+                    if (rdom_total > tuning.dag.large_reduction_min_rdom_extent) {
+                        has_large_red = true;
+                        break;
+                    }
                 }
             }
-            if (has_large_red || (node.consumers.size() >= 2 && node.estimated_root_bytes > large_dag_l2_cut_bytes)) {
+            if (!node.has_slice_independent_pyramid &&
+                (has_large_red ||
+                 (node.consumers.size() >= 2 && node.estimated_root_bytes > large_dag_l2_cut_bytes))) {
                 mark_cut("large_dag_partition");
             }
         }
@@ -2374,39 +2487,12 @@ DAGInfo analyze_dag(const Pipeline &pipeline,
                                               size_t{0};
                     sa.has_pure_invariant_rvar_control = detect_pure_invariant_rvar_control(
                         def, rvar_set, sa.pure_dims[s1_idx].var, max_let_nodes);
+                    sa.rvar_mux_branch_factor = detect_rvar_mux_branch_factor(
+                        def, rvar_set, pure_var_set, max_let_nodes);
                 }
                 if (s == 0 && num_stages == 1) {
                     node.has_boundary_clamp_select =
                         detect_boundary_clamp_select(def, pure_var_set, max_let_nodes);
-                }
-
-                // Classify StageMotif.
-                if (!sa.is_pure && sa.has_sequential_self_dep) {
-                    sa.motif = StageMotif::SequentialRecurrence;
-                } else if (!sa.is_pure && sa.has_scatter_store) {
-                    sa.motif = StageMotif::HistogramScatter;
-                } else if (!sa.is_pure && !sa.rvars.empty()) {
-                    if (detect_matrix_multiply(sa, def, f_args)) {
-                        sa.motif = StageMotif::MatrixMultiply;
-                    } else {
-                        int64_t rdom_total = 1;
-                        for (const DimBound &rv : sa.rvars) {
-                            rdom_total = saturating_mul_i64(rdom_total, std::max<int64_t>(1, rv.extent_est));
-                        }
-                        sa.motif = (rdom_total > tuning.dag.large_reduction_min_rdom_extent) ?
-                                       StageMotif::LargeReduction :
-                                       StageMotif::SmallReduction;
-                    }
-                } else if (stage_any_downsample && !stage_any_upsample) {
-                    sa.motif = StageMotif::Downsample;
-                } else if (stage_any_upsample) {
-                    sa.motif = StageMotif::Upsample;
-                } else if (!stage_any_2d_stencil && (stage_any_sep_x != stage_any_sep_y)) {
-                    sa.motif = StageMotif::SeparableStencil;
-                } else if (stage_any_2d_stencil || (stage_any_sep_x && stage_any_sep_y)) {
-                    sa.motif = StageMotif::Stencil;
-                } else {
-                    sa.motif = StageMotif::Pointwise;
                 }
 
                 node.stages.push_back(std::move(sa));

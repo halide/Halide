@@ -108,6 +108,7 @@ struct SharedStageInSpec {
     std::string consumer_func;
     std::string compute_at_func;
     std::string compute_at_var;
+    std::string compute_with_peer_func;
     MemoryType memory_type = MemoryType::GPUShared;
     int bx = 16;
     int by = 16;

@@ -2237,12 +2237,14 @@ bool check_stage_register_unroll_cap(const DAGInfo &dag,
         (s < node.stages.size() && !node.stages[s].rvars.empty() &&
          !node.stages[s].has_scatter_store && !node.stages[s].has_sequential_self_dep);
     const bool feeds_contraction_consumer = [&]() {
-        if (s != 0 || node.consumers.size() != 1) {
+        if (s != 0 || (!node.is_output && node.consumers.size() != 1)) {
             return false;
         }
-        const FuncNode *cn = dag.find_node(node.consumers[0]);
-        if (cn != nullptr && cn->stages.empty()) {
-            return false;
+        if (!node.consumers.empty()) {
+            const FuncNode *cn = dag.find_node(node.consumers[0]);
+            if (cn != nullptr && cn->stages.empty()) {
+                return false;
+            }
         }
         for (const std::string &pname : node.producers) {
             const FuncNode *pn = dag.find_node(pname);
@@ -2402,9 +2404,7 @@ double compute_stage0_simd_penalty(const FuncNode &node,
     if (include_scatter_and_stride) {
         for (const auto &st : node.stages) {
             if (st.has_scatter_store) {
-                vec_penalty *= st.motif == StageMotif::HistogramScatter ?
-                                   ptune.histogram_simd_penalty :
-                                   ptune.scatter_simd_penalty;
+                vec_penalty *= ptune.histogram_simd_penalty;
                 break;
             }
         }
@@ -2497,7 +2497,8 @@ double estimate_root_func_dram_bytes(int f_idx,
                                      const PerFuncFootprint &fp,
                                      const ScheduleTree &candidate,
                                      const DAGInfo &dag,
-                                     const std::unordered_set<int> &sg_set) {
+                                     const std::unordered_set<int> &sg_set,
+                                     bool is_gpu) {
     double func_dram_bytes = static_cast<double>(estimated_root_bytes_u64(node));
 
     std::map<int, std::pair<uint64_t, uint64_t>> leaf_boxes;
@@ -2526,7 +2527,55 @@ double estimate_root_func_dram_bytes(int f_idx,
     }
 
     if (leaf_boxes.empty() && ext_tile_bytes > 0) {
-        func_dram_bytes += static_cast<double>(estimate_external_input_root_bytes(node, dag));
+        double ext_bytes = static_cast<double>(estimate_external_input_root_bytes(node, dag));
+        // Law 1 (Memory Placement & Staging Law — Contraction Panel Reload Accounting):
+        // On outer-product contractions (`has_rvar_bound_producer`), each threadblock / L2 tile
+        // re-streams external operand panels across orthogonal output tiles; cooperative `.in()`
+        // staging (`shared_stage_in`) and 2D `(cx * cy)` register tiles divide off-chip reloads.
+        bool has_rvar_operand = false;
+        if (node.root_bounds.size() >= 2) {
+            for (int s_idx : sg_set) {
+                for (const StageAnalysis &sa : dag.nodes[s_idx].stages) {
+                    if (sa.has_rvar_bound_producer && !sa.has_scatter_store && !sa.has_sequential_self_dep) {
+                        has_rvar_operand = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (has_rvar_operand) {
+            int staged_in_count = 0;
+            int async_in_count = 0;
+            int max_reg_tile = 1;
+            for (int s_idx : sg_set) {
+                if (const FuncScheduleSpec *ss = find_spec(candidate, dag.nodes[s_idx])) {
+                    max_reg_tile = (std::max)(max_reg_tile, ss->unroll_factor);
+                    if (ss->shared_stage_in.enabled) {
+                        ++staged_in_count;
+                        if (ss->shared_stage_in.memory_type == MemoryType::GPUSharedAsync) {
+                            ++async_in_count;
+                        }
+                    }
+                }
+            }
+            const FuncScheduleSpec *root_spec = find_spec(candidate, node);
+            const uint64_t trips = root_spec ?
+                                       estimate_parallel_trips(node, *root_spec, fp.tile_x, fp.tile_y, is_gpu) :
+                                       uint64_t{16};
+            const double ortho_blocks = std::clamp(std::sqrt(static_cast<double>((std::max)(uint64_t{1}, trips))), 1.0, 64.0);
+            double reload_mult = 1.0;
+            if (staged_in_count > 0) {
+                const double overlap_discount = (async_in_count > 0) ? 0.90 : 1.0;
+                const double dual_stage_div = (staged_in_count >= 2) ? 1.0 : 1.35;
+                reload_mult = ortho_blocks * overlap_discount * dual_stage_div /
+                              std::sqrt(static_cast<double>((std::max)(1, max_reg_tile)));
+            } else {
+                reload_mult = ortho_blocks * 4.0 /
+                              std::sqrt(static_cast<double>((std::max)(1, max_reg_tile)));
+            }
+            ext_bytes *= (std::max)(1.0, reload_mult);
+        }
+        func_dram_bytes += ext_bytes;
     }
     return func_dram_bytes;
 }
@@ -2604,7 +2653,7 @@ void evaluate_rule5_roofline_lower_bound(ScheduleTree &candidate,
 
         const double func_dram_bytes =
             (spec->placement == PlacementKind::ComputeRoot) ?
-                estimate_root_func_dram_bytes(f_idx, node, fp, candidate, dag, sg_set) :
+                estimate_root_func_dram_bytes(f_idx, node, fp, candidate, dag, sg_set, is_gpu) :
                 0.0;
         const double ideal_func_ns =
             (std::max)(func_flops / peak_flops_per_ns, func_dram_bytes / dram_bytes_per_ns);
@@ -2637,6 +2686,9 @@ struct SubgraphPlacementSummary {
     int num_strip_1d = 0;
     int num_internal_root = 0;
     int num_gpu_shared = 0;
+    int num_shared_in = 0;
+    int num_async_in = 0;
+    int max_reg_unroll = 1;
     bool has_rfactor = false;
     bool has_atomic = false;
     bool has_compute_with = false;
@@ -2710,8 +2762,20 @@ DiversitySignature compute_diversity_signature(const ScheduleTree &candidate,
 
         fine << static_cast<int>(spec->placement) << ':'
              << static_cast<int>(spec->memory_type) << ':'
-             << (spec->fold_storage.has_value() ? 1 : 0) << ';';
+             << (spec->fold_storage.has_value() ? 1 : 0) << ':'
+             << spec->unroll_factor << ':'
+             << (spec->shared_stage_in.enabled ? static_cast<int>(spec->shared_stage_in.memory_type) : -1) << ';';
 
+        summary.max_reg_unroll = (std::max)(summary.max_reg_unroll, spec->unroll_factor);
+        if (spec->shared_stage_in.enabled) {
+            ++summary.num_shared_in;
+            if (spec->shared_stage_in.memory_type == MemoryType::GPUSharedAsync) {
+                ++summary.num_async_in;
+            }
+            if (!spec->shared_stage_in.compute_with_peer_func.empty()) {
+                summary.has_compute_with = true;
+            }
+        }
         if (!spec->compute_with_func.empty()) {
             summary.has_compute_with = true;
         }
@@ -2774,6 +2838,14 @@ DiversitySignature compute_diversity_signature(const ScheduleTree &candidate,
         coarse += "+atomic";
     }
     if (!is_all_root) {
+        if (summary.num_async_in > 0) {
+            coarse += "+cp_async";
+        } else if (summary.num_shared_in > 0) {
+            coarse += "+sh_in";
+        }
+        if (summary.max_reg_unroll >= 4) {
+            coarse += "+reg2d";
+        }
         if (summary.has_compute_with) {
             coarse += "+cwith";
         }

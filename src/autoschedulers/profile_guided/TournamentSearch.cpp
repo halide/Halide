@@ -1240,6 +1240,7 @@ void run_skew_standalone_fallback(const Pipeline &pipeline,
                                   const HardwareProfile &hw,
                                   const PGASOptions &options,
                                   BudgetTimer &timer,
+                                  double phase3_reserve_sec,
                                   SurrogateModel &surrogate,
                                   std::vector<std::vector<SubgraphVariantStats>> &all_stats,
                                   const std::vector<double> &subgraph_sum_ns,
@@ -1250,8 +1251,9 @@ void run_skew_standalone_fallback(const Pipeline &pipeline,
     const bool large_multi_sg =
         (stune.enable_isolated_subgraph_eval &&
          static_cast<int>(dag.nodes.size()) >= stune.isolated_subgraph_min_dag_nodes);
+    const double graft_reserve = (std::min)(5.0, (std::max)(3.5, phase3_reserve_sec * 0.55));
     if (num_subgraphs <= 1 || num_subgraphs > stune.skew_max_subgraphs || dag.subgraphs.empty() ||
-        (successful_composite_runs <= 0 && !large_multi_sg) || timer.expired(4.0)) {
+        (successful_composite_runs <= 0 && !large_multi_sg) || timer.expired(graft_reserve + 1.0)) {
         return;
     }
 
@@ -1267,8 +1269,32 @@ void run_skew_standalone_fallback(const Pipeline &pipeline,
         }
     }
 
+    // Prioritize heaviest / full-resolution subgraphs first so isolated evaluation never starves
+    // downstream output stages on deep multi-octave pyramids (`interpolate`, `lens_blur`, `local_laplacian`).
+    std::vector<int> sg_eval_order(static_cast<size_t>(num_subgraphs));
     for (int s = 0; s < num_subgraphs; ++s) {
-        if (timer.expired(3.0)) {
+        sg_eval_order[static_cast<size_t>(s)] = s;
+    }
+    auto sg_points_of = [&](int s) -> int64_t {
+        int64_t pts = 0;
+        for (int fidx : subgraphs[static_cast<size_t>(s)].func_indices) {
+            if (fidx >= 0 && fidx < static_cast<int>(dag.nodes.size())) {
+                pts += (std::max)(int64_t{0}, dag.nodes[fidx].estimated_root_points);
+            }
+        }
+        return pts;
+    };
+    std::stable_sort(sg_eval_order.begin(), sg_eval_order.end(), [&](int a, int b) {
+        const double ta = mean_sg_ns[static_cast<size_t>(a)];
+        const double tb = mean_sg_ns[static_cast<size_t>(b)];
+        if (std::abs(ta - tb) > 1e-3) {
+            return ta > tb;
+        }
+        return sg_points_of(a) > sg_points_of(b);
+    });
+
+    for (int s : sg_eval_order) {
+        if (timer.expired(graft_reserve)) {
             break;
         }
         const Subgraph &sg = subgraphs[static_cast<size_t>(s)];
@@ -1318,7 +1344,7 @@ void run_skew_standalone_fallback(const Pipeline &pipeline,
             sg_batch_v.push_back(v);
         }
 
-        const double sg_budget = (std::max)(1.5, (timer.remaining_sec() - 2.5) * 0.55);
+        const double sg_budget = (std::max)(1.5, (timer.remaining_sec() - graft_reserve) * 0.55);
         std::vector<CandidateRunResult> sg_results = evaluate_candidates_batch(
             pipeline, sg_batch, dag, target, hw, options,
             /*collect_profile_counters=*/true, sg_budget, /*isolated_subgraph_id=*/s);
@@ -2186,9 +2212,15 @@ void propose_inward_fusion_neighbors(const ScheduleTree &base_tree,
         return;
     }
 
-    // Move single-consumer CPU ComputeRoot into the consumer's outermost loop.
+    // Move single-consumer CPU ComputeRoot into the consumer's outermost loop (including soft cuts).
+    const bool hard_cut = node.is_output || node.is_extern ||
+                          node.pyramid_octave >= 1 ||
+                          node.cut_reason == "multiscale_boundary" ||
+                          node.cut_reason == "histogram_scatter" ||
+                          node.cut_reason == "sequential_recurrence" ||
+                          node.cut_reason == "data_dependent_gather";
     if (orig->placement != PlacementKind::ComputeRoot ||
-        node.is_structural_cut ||
+        hard_cut ||
         node.consumers.size() != 1 ||
         target.has_gpu_feature()) {
         return;
@@ -2243,7 +2275,13 @@ void propose_lca_chain_placement_neighbors(const ScheduleTree &base_tree,
                                            const FuncNode &node,
                                            const Target &target,
                                            std::vector<ProposedNeighbor> &out) {
-    if (node.is_output || node.is_extern || node.is_structural_cut) {
+    const bool hard_cut = node.is_output || node.is_extern ||
+                          node.pyramid_octave >= 1 ||
+                          node.cut_reason == "multiscale_boundary" ||
+                          node.cut_reason == "histogram_scatter" ||
+                          node.cut_reason == "sequential_recurrence" ||
+                          node.cut_reason == "data_dependent_gather";
+    if (hard_cut) {
         return;
     }
     const FuncScheduleSpec *orig = base_tree.find_func(node.name);
@@ -2707,6 +2745,123 @@ std::vector<int> rank_bottleneck_func_indices(
     return indices;
 }
 
+// Law 5 (`FuseSiblings` Rewrite Operator): Proposes horizontal `compute_with` sibling loop fusion
+// across each subgraph on `base_tree`.
+void propose_sibling_compute_with_rewrites(const ScheduleTree &base_tree,
+                                           const DAGInfo &dag,
+                                           const TraceReport &trace,
+                                           std::vector<ProposedNeighbor> &out) {
+    for (const Subgraph &sg : dag.subgraphs) {
+        ScheduleTree cand = base_tree;
+        try_apply_sibling_compute_with(cand, dag, &trace, sg);
+        if (cand.structural_hash() == base_tree.structural_hash()) {
+            continue;
+        }
+        std::set<std::string> mutated;
+        for (size_t i = 0; i < cand.funcs.size(); ++i) {
+            if (cand.funcs[i].compute_with_func != base_tree.funcs[i].compute_with_func) {
+                mutated.insert(cand.funcs[i].func_name);
+            }
+        }
+        if (!mutated.empty()) {
+            out.push_back(ProposedNeighbor{std::move(cand), sg.id, std::move(mutated), 0.0});
+        }
+    }
+}
+
+// Law 5 (`AlignStorage` Rewrite Operator): Aligns a `ComputeRoot` bottleneck producer's stride-1
+// `storage_order[0]` with its dominant consumer's preferred reuse / stride-1 lane dimension.
+void propose_cross_cut_storage_order_rewrites(const ScheduleTree &base_tree,
+                                              const DAGInfo &dag,
+                                              const FuncNode &node,
+                                              std::vector<ProposedNeighbor> &out) {
+    if (node.is_output || node.is_extern || node.root_bounds.size() < 2 || node.consumers.empty()) {
+        return;
+    }
+    const FuncScheduleSpec *orig = base_tree.find_func(node.name);
+    if (!orig || orig->placement != PlacementKind::ComputeRoot || orig->has_lock(ScheduleLock::Storage)) {
+        return;
+    }
+    const std::vector<std::string> p_args = get_pure_storage_args(node);
+    if (p_args.size() < 2) {
+        return;
+    }
+    for (const std::string &cname : node.consumers) {
+        const FuncNode *cn = dag.find_node(cname);
+        if (!cn || cn->preferred_reuse_lane_dim < 1 ||
+            static_cast<size_t>(cn->preferred_reuse_lane_dim) >= p_args.size()) {
+            continue;
+        }
+        const int target_dim = cn->preferred_reuse_lane_dim;
+        std::vector<std::string> new_order;
+        new_order.reserve(p_args.size());
+        new_order.push_back(p_args[static_cast<size_t>(target_dim)]);
+        for (size_t d = 0; d < p_args.size(); ++d) {
+            if (static_cast<int>(d) != target_dim) {
+                new_order.push_back(p_args[d]);
+            }
+        }
+        if (orig->storage_order == new_order) {
+            continue;
+        }
+        ScheduleTree cand = base_tree;
+        if (FuncScheduleSpec *fs = cand.find_func(node.name)) {
+            fs->storage_order = std::move(new_order);
+            fs->align_dim_var = fs->storage_order[0];
+            out.push_back(ProposedNeighbor{std::move(cand), node.subgraph_id, {node.name}, 0.0});
+        }
+        break;
+    }
+}
+
+// Law 5 (`Crossover` Rewrite Operator): Recombines non-conflicting `ComputeRoot` stage/storage
+// schedules from the runner-up measured candidate in `timed_candidates` onto `best_tree`.
+void propose_pareto_schedule_crossover(const ScheduleTree &best_tree,
+                                       const DAGInfo &dag,
+                                       const std::vector<TimedCandidate> &timed_candidates,
+                                       std::vector<ProposedNeighbor> &out) {
+    if (timed_candidates.size() < 2) {
+        return;
+    }
+    const uint64_t best_h = best_tree.structural_hash();
+    const ScheduleTree *runner_up = nullptr;
+    double best_alt_ns = std::numeric_limits<double>::infinity();
+    for (const TimedCandidate &tc : timed_candidates) {
+        if (tc.wall_time_ns > 0.0 && tc.wall_time_ns < best_alt_ns &&
+            tc.tree.structural_hash() != best_h &&
+            tc.tree.funcs.size() == best_tree.funcs.size()) {
+            best_alt_ns = tc.wall_time_ns;
+            runner_up = &tc.tree;
+        }
+    }
+    if (!runner_up) {
+        return;
+    }
+
+    ScheduleTree crossed = best_tree;
+    std::set<std::string> mutated;
+    int target_sg = 0;
+    for (size_t i = 0; i < dag.nodes.size(); ++i) {
+        const FuncScheduleSpec &fa = best_tree.funcs[i];
+        const FuncScheduleSpec &fb = runner_up->funcs[i];
+        if (fa.has_lock(ScheduleLock::Stages) || fa.placement != PlacementKind::ComputeRoot ||
+            fb.placement != PlacementKind::ComputeRoot ||
+            has_upstream_attached_producers(best_tree, dag.nodes[i].name) ||
+            has_upstream_attached_producers(*runner_up, dag.nodes[i].name)) {
+            continue;
+        }
+        if (fa.tile_x != fb.tile_x || fa.tile_y != fb.tile_y ||
+            fa.unroll_factor != fb.unroll_factor || fa.gpu_max_registers != fb.gpu_max_registers) {
+            crossed.funcs[i] = fb;
+            mutated.insert(dag.nodes[i].name);
+            target_sg = dag.nodes[i].subgraph_id;
+        }
+    }
+    if (!mutated.empty()) {
+        out.push_back(ProposedNeighbor{std::move(crossed), target_sg, std::move(mutated), 0.0});
+    }
+}
+
 // Generates counter-guided & CEGAR neighbor mutations across `bottleneck_indices` (honoring
 // per-Func `ScheduleLock` bits), analytically prunes infeasible trees, deduplicates against
 // `evaluated_hashes` and `best_tree`, and sorts feasible neighbors by surrogate predicted runtime.
@@ -2721,9 +2876,13 @@ std::vector<ProposedNeighbor> build_ranked_coordinate_descent_neighbors(
     const ScheduleTree &baseline_tree,
     const std::map<std::string, FuncProfileMetrics> &best_metrics,
     const std::vector<int> &bottleneck_indices,
+    const std::vector<TimedCandidate> &timed_candidates,
     const std::set<uint64_t> &evaluated_hashes) {
     const SearchTuningConfig &stune = options.tuning.search;
     std::vector<ProposedNeighbor> raw_neighbors;
+
+    propose_sibling_compute_with_rewrites(best_tree, dag, trace, raw_neighbors);
+    propose_pareto_schedule_crossover(best_tree, dag, timed_candidates, raw_neighbors);
 
     for (size_t bi = 0; bi < bottleneck_indices.size(); ++bi) {
         const FuncNode &node = dag.nodes[bottleneck_indices[bi]];
@@ -2751,6 +2910,7 @@ std::vector<ProposedNeighbor> build_ranked_coordinate_descent_neighbors(
         if (!lock_placement) {
             propose_placement_and_rdom_neighbors(best_tree, baseline_tree, dag, node, metrics, target, stune, raw_neighbors);
         }
+        propose_cross_cut_storage_order_rewrites(best_tree, dag, node, raw_neighbors);
         if (!lock_splits) {
             propose_tile_and_unroll_neighbors(best_tree, node, target, hw, raw_neighbors);
         }
@@ -2843,7 +3003,7 @@ void run_nnls_coordinate_descent(const Pipeline &pipeline,
         dag, best_tree, best_metrics, stune.nnls_top_bottlenecks);
     std::vector<ProposedNeighbor> feasible_neighbors = build_ranked_coordinate_descent_neighbors(
         dag, trace, target, hw, options, surrogate, best_tree, baseline_tree,
-        best_metrics, bottleneck_indices, evaluated_hashes);
+        best_metrics, bottleneck_indices, timed_candidates, evaluated_hashes);
 
     aslog(1) << "ProfileGuided [Phase 4]: evaluating up to " << feasible_neighbors.size()
              << " counter-guided neighbors ranked by NNLS (" << surrogate.num_observations()
@@ -3129,15 +3289,17 @@ ScheduleTree run_tournament_and_refinement(const Pipeline &pipeline,
     int successful_composite_runs = 0;
 
     const SearchTuningConfig &stune = options.tuning.search;
+    const double eff_reserve_frac =
+        (num_subgraphs > 1) ? (std::max)(0.35, stune.phase3_reserve_fraction) : stune.phase3_reserve_fraction;
     const double phase3_reserve_sec = (std::min)(options.budget_sec * 0.45,
-                                                 (std::max)(options.budget_sec * stune.phase3_reserve_fraction, stune.phase3_min_reserve_sec));
+                                                 (std::max)(options.budget_sec * eff_reserve_frac, stune.phase3_min_reserve_sec));
 
     run_subgraph_tournament(pipeline, dag, subgraphs, subgraph_pools, target, hw, options,
                             timer, phase3_reserve_sec, surrogate, all_stats,
                             subgraph_sum_ns, phase3_timed, successful_composite_runs, total_evals);
 
     run_skew_standalone_fallback(pipeline, dag, subgraphs, subgraph_pools, target, hw, options,
-                                 timer, surrogate, all_stats, subgraph_sum_ns,
+                                 timer, phase3_reserve_sec, surrogate, all_stats, subgraph_sum_ns,
                                  successful_composite_runs, total_evals);
 
     std::map<std::string, FuncProfileMetrics> best_profile_metrics;

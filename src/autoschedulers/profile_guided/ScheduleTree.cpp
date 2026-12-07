@@ -649,6 +649,7 @@ void write_func_schedule_json(std::ostream &oss, const FuncScheduleSpec &f) {
         oss << ", \"consumer_func\": \"" << json_escape(f.shared_stage_in.consumer_func)
             << "\", \"compute_at_func\": \"" << json_escape(f.shared_stage_in.compute_at_func)
             << "\", \"compute_at_var\": \"" << json_escape(f.shared_stage_in.compute_at_var)
+            << "\", \"compute_with_peer_func\": \"" << json_escape(f.shared_stage_in.compute_with_peer_func)
             << "\", \"memory_type\": \"" << memory_type_to_str(f.shared_stage_in.memory_type)
             << "\", \"bx\": " << f.shared_stage_in.bx
             << ", \"by\": " << f.shared_stage_in.by
@@ -883,6 +884,7 @@ FuncScheduleSpec parse_func_schedule_json(const std::map<std::string, JsonValue>
         json_read_optional_string(sio, "consumer_func", &f.shared_stage_in.consumer_func);
         json_read_optional_string(sio, "compute_at_func", &f.shared_stage_in.compute_at_func);
         json_read_optional_string(sio, "compute_at_var", &f.shared_stage_in.compute_at_var);
+        json_read_optional_string(sio, "compute_with_peer_func", &f.shared_stage_in.compute_with_peer_func);
         std::string si_mem;
         if (json_read_optional_string(sio, "memory_type", &si_mem) && !si_mem.empty()) {
             f.shared_stage_in.memory_type = memory_type_from_str(si_mem);
@@ -1527,6 +1529,14 @@ void apply_func_shared_stage_in_directive(Func &f,
                 .gpu_threads(pxi)
                 .gpu_threads(pyi);
         }
+        if (!si.compute_with_peer_func.empty() && si.compute_with_peer_func != spec.func_name) {
+            auto peer_it = name_to_func.find(si.compute_with_peer_func);
+            if (peer_it != name_to_func.end() && !peer_it->second.is_extern()) {
+                Func peer_fn = peer_it->second;
+                Func peer_wrap = peer_fn.in(cons);
+                wrap.compute_with(peer_wrap, pxi);
+            }
+        }
     }
     apply_reg_stage_in(wrap);
 }
@@ -1938,6 +1948,7 @@ uint64_t ScheduleTree::structural_hash() const {
             h.mix_str(f.shared_stage_in.consumer_func);
             h.mix_str(f.shared_stage_in.compute_at_func);
             h.mix_str(f.shared_stage_in.compute_at_var);
+            h.mix_str(f.shared_stage_in.compute_with_peer_func);
             h.mix_i32(static_cast<int32_t>(f.shared_stage_in.memory_type));
             h.mix_i32(f.shared_stage_in.bx);
             h.mix_i32(f.shared_stage_in.by);

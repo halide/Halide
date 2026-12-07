@@ -1213,6 +1213,174 @@ bool test_extensions_1_to_5() {
     return true;
 }
 
+bool test_five_universal_laws() {
+    Target host_t = get_host_target();
+    HardwareProfile cpu_hw = HardwareProfile::probe_for_target(host_t, /*allow_host_probe=*/true);
+
+    // 1. Law 1 (Memory Placement & Staging Law):
+    //    (a) Per-edge LUT pass-through: `LUT(g(x, y))` cuts `LUT` (`data_dependent_gather`),
+    //        while keeping pointwise image chain `f0 -> g -> out` in the same subgraph!
+    //    (b) Slice-independent `(z, c)` pyramid: `has_slice_independent_pyramid == true` and
+    //        zero `multiscale_boundary` cut when per-slice octaves fit in L2!
+    {
+        Var x("x"), y("y");
+        Buffer<uint16_t, 2> raw_in(256, 256);
+        raw_in.fill(128);
+        Func lut("law1_lut"), f0("law1_f0"), g("law1_g"), out("law1_out");
+        lut(x) = cast<uint8_t>(clamp(x / 4, 0, 255));
+        f0(x, y) = raw_in(clamp(x, 0, 255), clamp(y, 0, 255)) + uint16_t(1);
+        g(x, y) = f0(x, y) * uint16_t(2);
+        out(x, y) = lut(clamp(cast<int>(g(x, y)), 0, 1023));
+        out.set_estimates({{0, 256}, {0, 256}});
+        Pipeline p_lut(out);
+        DAGInfo dag_lut = analyze_dag(p_lut, host_t, cpu_hw);
+        const FuncNode *lut_n = dag_lut.find_node("law1_lut");
+        const FuncNode *f0_n = dag_lut.find_node("law1_f0");
+        const FuncNode *g_n = dag_lut.find_node("law1_g");
+        const FuncNode *out_n = dag_lut.find_node("law1_out");
+        PGAS_CHECK(lut_n && f0_n && g_n && out_n);
+        PGAS_CHECK(lut_n->is_structural_cut && lut_n->cut_reason == "data_dependent_gather");
+        PGAS_CHECK(!f0_n->is_structural_cut && !g_n->is_structural_cut);
+        PGAS_CHECK(f0_n->subgraph_id == out_n->subgraph_id && g_n->subgraph_id == out_n->subgraph_id);
+
+        Var z("z"), c("c");
+        Buffer<float, 4> vol_in(128, 128, 16, 2);
+        vol_in.fill(1.0f);
+        Func p0("law1_pyr0"), p1("law1_pyr1"), p2("law1_pyr2"), p3("law1_pyr3"), pout("law1_pout");
+        p0(x, y, z, c) = vol_in(clamp(x, 0, 127), clamp(y, 0, 127), z, c);
+        p1(x, y, z, c) = 0.5f * (p0(2 * x, 2 * y, z, c) + p0(2 * x + 1, 2 * y + 1, z, c));
+        p2(x, y, z, c) = 0.5f * (p1(2 * x, 2 * y, z, c) + p1(2 * x + 1, 2 * y + 1, z, c));
+        p3(x, y, z, c) = 0.5f * (p2(2 * x, 2 * y, z, c) + p2(2 * x + 1, 2 * y + 1, z, c));
+        pout(x, y, z, c) = p1(x, y, z, c) + p2(x / 2, y / 2, z, c) + p3(x / 4, y / 4, z, c);
+        pout.set_estimates({{0, 64}, {0, 64}, {0, 16}, {0, 2}});
+        Pipeline p_pyr(pout);
+        DAGInfo dag_pyr = analyze_dag(p_pyr, host_t, cpu_hw);
+        const FuncNode *p1_n = dag_pyr.find_node("law1_pyr1");
+        const FuncNode *p2_n = dag_pyr.find_node("law1_pyr2");
+        PGAS_CHECK(p1_n && p2_n);
+        PGAS_CHECK(p1_n->has_slice_independent_pyramid && !p1_n->is_structural_cut);
+        PGAS_CHECK(p2_n->has_slice_independent_pyramid && !p2_n->is_structural_cut);
+    }
+
+    // 2. Law 2 & Law 4 (2D Block-Register GPU GEMM Contraction + Co-Staged `.in()` `compute_with` + `cp.async`):
+    if (host_t.arch == Target::X86) {
+        Var x("x"), y("y");
+        ImageParam A(Float(32), 2, "law2_A");
+        ImageParam B(Float(32), 2, "law2_B");
+        A.dim(0).set_estimate(0, 128).dim(1).set_estimate(0, 128);
+        B.dim(0).set_estimate(0, 128).dim(1).set_estimate(0, 128);
+        RDom r(0, 128, "r");
+        Func prod("law2_prod"), mm_out("law2_mm_out");
+        prod(x, y) = 0.0f;
+        prod(x, y) += A(x, r) * B(r, y);
+        mm_out(x, y) = prod(x, y);
+        mm_out.bound(x, 0, 128).bound(y, 0, 128);
+        Pipeline p_mm(mm_out);
+
+        Target cuda_t = host_t.with_feature(Target::CUDA).with_feature(Target::CUDACapability80);
+        HardwareProfile gpu_hw = HardwareProfile::probe_for_target(cuda_t, /*allow_host_probe=*/false);
+        DAGInfo dag_mm = analyze_dag(p_mm, cuda_t, gpu_hw);
+        auto mm_cands = enumerate_subgraph_candidates(dag_mm, TraceReport{}, 0, cuda_t, gpu_hw, 24, 17);
+
+        bool saw_2d_block_reg_with_fused_async_in = false;
+        for (const ScheduleTree &cand : mm_cands) {
+            const FuncScheduleSpec *ps = cand.find_func("law2_prod");
+            if (!ps || ps->placement != PlacementKind::ComputeAt ||
+                ps->memory_type != MemoryType::Register || ps->stages.size() < 2) {
+                continue;
+            }
+            int async_in_cnt = 0;
+            bool saw_peer_cw = false;
+            for (const FuncScheduleSpec &fs : cand.funcs) {
+                if (fs.shared_stage_in.enabled &&
+                    fs.shared_stage_in.memory_type == MemoryType::GPUSharedAsync) {
+                    ++async_in_cnt;
+                    if (!fs.shared_stage_in.compute_with_peer_func.empty()) {
+                        saw_peer_cw = true;
+                    }
+                }
+            }
+            if (async_in_cnt >= 2 && saw_peer_cw) {
+                ScheduleTree rt = ScheduleTree::parse_json(cand.to_json());
+                PGAS_CHECK(rt.structural_hash() == cand.structural_hash());
+                std::string src = emit_schedule_source(rt, dag_mm, cuda_t, "law2_mm");
+                PGAS_CHECK(src.find("MemoryType::GPUSharedAsync") != std::string::npos);
+                PGAS_CHECK(src.find(".compute_with(") != std::string::npos);
+
+                // Compile to PTX on a fresh Func clone to verify `CheckGPUCrossTalk`, `PromoteGPURegisters`, and `cp.async`!
+                Func prod_c("law2_prod"), out_c("law2_mm_out");
+                prod_c(x, y) = 0.0f;
+                prod_c(x, y) += A(x, r) * B(r, y);
+                out_c(x, y) = prod_c(x, y);
+                out_c.bound(x, 0, 128).bound(y, 0, 128);
+                Pipeline p_ptx(out_c);
+                rt.apply_to_pipeline(p_ptx, cuda_t);
+                Module m = p_ptx.compile_to_module(
+                    p_ptx.infer_arguments(), "law2_mm_kern", cuda_t.with_feature(Target::NoRuntime));
+                PGAS_CHECK(!m.functions().empty());
+                saw_2d_block_reg_with_fused_async_in = true;
+                break;
+            }
+        }
+        PGAS_CHECK(saw_2d_block_reg_with_fused_async_in);
+    }
+
+    // 3. Law 3 & Law 4 (`rvar_mux_branch_factor` Constant-Folding Unroll + Zero-Overlap `ComputeAt(yi)` + Sibling `compute_with`):
+    {
+        Var x("x"), y("y");
+        Buffer<float, 2> img(128, 128);
+        img.fill(3.0f);
+        Buffer<int, 1> ops(3);
+        ops.fill(1);
+        Func clamped = BoundaryConditions::repeat_edge(img);
+        Func base("law4_base"), ix("law4_ix"), iy("law4_iy"), mux_acc("law3_mux"), out("law3_out");
+        base(x, y) = sin(clamped(x, y)) * 2.0f + cos(clamped(x, y));
+        ix(x, y) = base(x + 1, y) - base(x - 1, y);
+        iy(x, y) = base(x, y + 1) - base(x, y - 1);
+        mux_acc(x, y) = (ix(x - 1, y) + ix(x + 1, y)) + (iy(x, y - 1) + iy(x, y + 1));
+        RDom r(0, 5, 0, 3, "rmux");
+        r.where(r[0] == ops(r[1]));
+        Expr v = mux_acc(x, y);
+        mux_acc(x, y) = mux(r[0], {v + 1.0f, v * 2.0f + 1.0f, v * 3.0f - 1.0f, v * 0.5f + 2.0f, v + 4.0f});
+        out(x, y) = mux_acc(x, y);
+        out.set_estimates({{0, 128}, {0, 128}});
+
+        Pipeline p(out);
+        DAGInfo dag = analyze_dag(p, host_t, cpu_hw);
+        const FuncNode *mn = dag.find_node("law3_mux");
+        PGAS_CHECK(mn != nullptr && mn->stages.size() == 2);
+        PGAS_CHECK(mn->stages[1].rvar_mux_branch_factor >= 4);
+
+        auto cands = enumerate_subgraph_candidates(dag, TraceReport{}, 0, host_t, cpu_hw, 48, 23);
+        bool saw_unrolled_mux = false;
+        bool saw_sibling_cw = false;
+        for (const ScheduleTree &cand : cands) {
+            const FuncScheduleSpec *ms = cand.find_func("law3_mux");
+            if (ms && ms->stages.size() >= 2) {
+                int unrolled_rvars = 0;
+                for (const LoopBinding &lb : ms->stages[1].bindings) {
+                    if (lb.is_rvar && lb.annotation == LoopAnnotation::Unroll) {
+                        ++unrolled_rvars;
+                    }
+                }
+                if (unrolled_rvars >= 2) {
+                    saw_unrolled_mux = true;
+                }
+            }
+            const FuncScheduleSpec *ixs = cand.find_func("law4_ix");
+            const FuncScheduleSpec *iys = cand.find_func("law4_iy");
+            if (ixs && iys &&
+                (!ixs->compute_with_func.empty() || !iys->compute_with_func.empty())) {
+                saw_sibling_cw = true;
+            }
+        }
+        PGAS_CHECK(saw_unrolled_mux);
+        PGAS_CHECK(saw_sibling_cw);
+    }
+
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -1238,8 +1406,14 @@ int main() {
         if (!test_extensions_1_to_5()) {
             return 1;
         }
+        if (!test_five_universal_laws()) {
+            return 1;
+        }
+    } catch (const Halide::Error &e) {
+        std::cerr << "Halide error: " << e.what() << std::endl;
+        return 1;
     } catch (const std::exception &e) {
-        std::cerr << "Unhandled exception: " << e.what() << "\n";
+        std::cerr << "Unhandled exception: " << e.what() << std::endl;
         return 1;
     }
     std::cout << "Success!\n";

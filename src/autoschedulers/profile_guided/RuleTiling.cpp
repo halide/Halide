@@ -46,46 +46,59 @@ void apply_gpu_root_tiling(FuncScheduleSpec &spec,
     const int reg_unroll_cap = max_live_ssa_unroll(
         node, 0, hw, /*is_gpu=*/true, gtune.register_accum_utilization_cap);
 
-    // Extension 1 (Operand Reuse-Matrix Axis Selection on GPU):
-    // When `node.preferred_reuse_lane_dim >= 2` has >= `warp` lanes (e.g., output channel `c` in
-    // `conv_layer(x, y, c, n)`), bind that high-reuse axis to `GPULane`/`GPUThread` so filter reads
-    // coalesce across the warp and input activations broadcast across all 32 lanes while unrolling
-    // orthogonal `(cx, cy)` spatial tiles in per-thread registers.
+    // Law 2 (Operand Reuse-Matrix Axis Selection on GPU):
+    // When `node.preferred_reuse_lane_dim >= 0` has >= `warp` lanes (e.g., `c` at dim 0 in
+    // `conv_layer(c, x, y, n)` or dim 2 in `conv(x, y, c, n)`), bind that high-reuse axis to
+    // `GPULane`/`GPUThread` so filter reads coalesce across the warp and input activations
+    // broadcast across all 32 lanes while unrolling orthogonal `(cx, cy)` spatial tiles in registers.
     if (gpu_cfg.prefer_reuse_axis && gtune.enable_reuse_matrix_axis &&
-        node.preferred_reuse_lane_dim >= 2 &&
+        node.preferred_reuse_lane_dim >= 0 &&
         static_cast<size_t>(node.preferred_reuse_lane_dim) < dims.pure_dims.size() &&
         dims.pure_dims[node.preferred_reuse_lane_dim].extent_est >= warp &&
         dims.pure_dims.size() >= 3) {
         const int lane_idx = node.preferred_reuse_lane_dim;
+        int sp0 = -1;
+        int sp1 = -1;
+        for (int d = 0; d < static_cast<int>(dims.pure_dims.size()); ++d) {
+            if (d == lane_idx) {
+                continue;
+            }
+            if (sp0 < 0) {
+                sp0 = d;
+            } else if (sp1 < 0) {
+                sp1 = d;
+                break;
+            }
+        }
         const int acc_cap = clamp_int(
             static_cast<int>(std::floor(gtune.register_accum_utilization_cap *
                                         (hw.gpu.max_registers_per_thread > 0 ?
                                              (std::min)(64, hw.gpu.max_registers_per_thread) :
                                              32))),
-            2, 16);
+            2, 32);
         const int req_cx = gpu_cfg.coarsen_x > 1 ? gpu_cfg.coarsen_x : 4;
         const int req_cy = gpu_cfg.coarsen_y > 1 ? gpu_cfg.coarsen_y : 4;
-        const int cx = (dims.pure_dims[0].extent_est >= req_cx * 2) ?
+        const int cx = (dims.pure_dims[sp0].extent_est >= req_cx * 2) ?
                            clamp_int(req_cx, 1, (std::min)(gtune.max_register_tile_dim, acc_cap)) :
                            1;
-        const int cy = (dims.pure_dims[1].extent_est >= req_cy * 2) ?
+        const int cy = (dims.pure_dims[sp1].extent_est >= req_cy * 2) ?
                            clamp_int(req_cy, 1, (std::min)(gtune.max_register_tile_dim, (std::max)(1, acc_cap / cx))) :
                            1;
 
-        std::string bx_var = dims.pure_dims[0].var;
+        std::string bx_var = dims.pure_dims[sp0].var;
         std::string txi_var;
         if (cx > 1) {
             bx_var = make_unique_var("pg_bx", used_vars);
             txi_var = make_unique_var("pg_txi", used_vars);
-            st.splits.push_back({dims.pure_dims[0].var, bx_var, txi_var, cx, TailStrategy::GuardWithIf, false});
+            st.splits.push_back({dims.pure_dims[sp0].var, bx_var, txi_var, cx, TailStrategy::GuardWithIf, false});
             st.bindings.push_back({txi_var, LoopAnnotation::Unroll, false});
         }
-        std::string by_var = dims.pure_dims[1].var;
+        std::string by_var = dims.pure_dims[sp1].var;
         std::string tyi_var;
         if (cy > 1) {
             by_var = make_unique_var("pg_by", used_vars);
             tyi_var = make_unique_var("pg_tyi", used_vars);
-            st.splits.push_back({dims.pure_dims[1].var, by_var, tyi_var, cy, TailStrategy::GuardWithIf, false});
+            st.splits.push_back({dims.pure_dims[sp1].var, by_var, tyi_var, cy, TailStrategy::GuardWithIf, false});
             st.bindings.push_back({tyi_var, LoopAnnotation::Unroll, false});
         }
 
@@ -105,8 +118,8 @@ void apply_gpu_root_tiling(FuncScheduleSpec &spec,
 
         std::vector<std::string> extra_outer = {co_var};
         st.reorder_vars.push_back(co_var);
-        for (size_t d = 2; d < dims.pure_dims.size(); ++d) {
-            if (static_cast<int>(d) == lane_idx) {
+        for (int d = 0; d < static_cast<int>(dims.pure_dims.size()); ++d) {
+            if (d == lane_idx || d == sp0 || d == sp1) {
                 continue;
             }
             extra_outer.push_back(dims.pure_dims[d].var);
@@ -149,7 +162,7 @@ void apply_gpu_root_tiling(FuncScheduleSpec &spec,
             dims.pure_dims[1].extent_est > dims.pure_dims[0].extent_est * 2) {
             inner_unroll_idx = 0;
             spatial0 = 1;
-        } else if (dims.pure_dims.back().is_constant &&
+        } else if ((dims.pure_dims.back().is_constant || node.has_interleaved_output_stride) &&
                    dims.pure_dims.back().extent_est >= 2 &&
                    dims.pure_dims.back().extent_est <= reg_unroll_cap &&
                    (node.has_interleaved_output_stride || gpu_cfg.coarsen_x > 1)) {
@@ -157,6 +170,7 @@ void apply_gpu_root_tiling(FuncScheduleSpec &spec,
             spatial0 = 0;
         } else if (dims.pure_dims.size() >= 4 &&
                    !node.producers.empty() &&
+                   !(gpu_cfg.rdom_strategy == RDomStrategy::RegisterAccum && node.is_output) &&
                    dims.pure_dims.back().extent_est >= 2 &&
                    dims.pure_dims.back().extent_est <= gtune.small_rvar_unroll_product_cap) {
             // Keep bounded trailing channel axis inside GPUThread whenever the leading 3D spatial
@@ -240,11 +254,20 @@ void apply_gpu_root_tiling(FuncScheduleSpec &spec,
         bx /= 2;
     }
 
+    const bool is_contraction_epilogue =
+        (gpu_cfg.rdom_strategy == RDomStrategy::RegisterAccum && !node.producers.empty());
+    const int gpu_acc_cap = clamp_int(
+        static_cast<int>(std::floor(gtune.register_accum_utilization_cap *
+                                    (hw.gpu.max_registers_per_thread > 0 ?
+                                         (std::min)(64, hw.gpu.max_registers_per_thread) :
+                                         32))),
+        2, 32);
+    const int eff_coarsen_cap = is_contraction_epilogue ? gpu_acc_cap : reg_unroll_cap;
     const int cx = (gpu_cfg.coarsen_x > 1 && dx.extent_est >= bx * gpu_cfg.coarsen_x * 2) ?
-                       (std::min)(gpu_cfg.coarsen_x, reg_unroll_cap) :
+                       (std::min)(gpu_cfg.coarsen_x, eff_coarsen_cap) :
                        1;
     const int cy = (gpu_cfg.coarsen_y > 1 && dy.extent_est >= by * gpu_cfg.coarsen_y * 2) ?
-                       (std::min)(gpu_cfg.coarsen_y, (std::max)(1, reg_unroll_cap / cx)) :
+                       (std::min)(gpu_cfg.coarsen_y, (std::max)(1, eff_coarsen_cap / cx)) :
                        1;
 
     int64_t extra_block_est = 1;
@@ -425,9 +448,11 @@ void apply_gpu_shared_tiling(FuncScheduleSpec &spec,
 //   - Side effects: mutates `spec`, `st`, and `used_vars`.
 void apply_gpu_block_register_tiling(FuncScheduleSpec &spec,
                                      StageScheduleSpec &st,
+                                     const FuncNode &node,
                                      const StageDimsInfo &dims,
                                      const std::vector<int64_t> *compute_box_extents,
                                      const GPUCandidateConfig &gpu_cfg,
+                                     const GrammarTuningConfig &gtune,
                                      const Target &target,
                                      const HardwareProfile &hw,
                                      int warp,
@@ -435,6 +460,84 @@ void apply_gpu_block_register_tiling(FuncScheduleSpec &spec,
     if (dims.pure_dims.size() < 2) {
         return;
     }
+
+    // Law 2 (Loop Tiling & Vector Lane Law — Reuse-Axis Block-Register Initialization):
+    // When `prefer_reuse_axis` maps `lane_idx >= 0` (e.g., `c` at dim 0 in `conv_layer(c, x, y, n)`
+    // or dim 2 in `conv(x, y, c, n)`) to `GPULane`/`GPUThread`, match the consumer's `(cx, cy)`
+    // spatial register tile and `warp` lane split.
+    if (gpu_cfg.prefer_reuse_axis && gtune.enable_reuse_matrix_axis &&
+        node.preferred_reuse_lane_dim >= 0 &&
+        dims.pure_dims.size() >= 3 &&
+        static_cast<size_t>(node.preferred_reuse_lane_dim) < dims.pure_dims.size() &&
+        compute_box_extents != nullptr &&
+        static_cast<size_t>(node.preferred_reuse_lane_dim) < compute_box_extents->size() &&
+        (*compute_box_extents)[node.preferred_reuse_lane_dim] >= warp) {
+        const int lane_idx = node.preferred_reuse_lane_dim;
+        int sp0 = -1;
+        int sp1 = -1;
+        for (int d = 0; d < static_cast<int>(dims.pure_dims.size()); ++d) {
+            if (d == lane_idx) {
+                continue;
+            }
+            if (sp0 < 0) {
+                sp0 = d;
+            } else if (sp1 < 0) {
+                sp1 = d;
+                break;
+            }
+        }
+        const int cx = static_cast<int>((std::max)(int64_t{1}, (*compute_box_extents)[sp0]));
+        const int cy = static_cast<int>((std::max)(int64_t{1}, (*compute_box_extents)[sp1]));
+
+        std::string px_var = dims.pure_dims[sp0].var;
+        std::string py_var = dims.pure_dims[sp1].var;
+        std::string pxi_var;
+        std::string pyi_var;
+        if (cx > 1) {
+            px_var = make_unique_var("pg_px", used_vars);
+            pxi_var = make_unique_var("pg_pxi", used_vars);
+            st.splits.push_back({dims.pure_dims[sp0].var, px_var, pxi_var, cx, TailStrategy::GuardWithIf, false});
+            st.bindings.push_back({pxi_var, LoopAnnotation::Unroll, false});
+        }
+        if (cy > 1) {
+            py_var = make_unique_var("pg_py", used_vars);
+            pyi_var = make_unique_var("pg_pyi", used_vars);
+            st.splits.push_back({dims.pure_dims[sp1].var, py_var, pyi_var, cy, TailStrategy::GuardWithIf, false});
+            st.bindings.push_back({pyi_var, LoopAnnotation::Unroll, false});
+        }
+
+        std::string co_var = make_unique_var("pg_pco", used_vars);
+        std::string tx_var = make_unique_var("pg_ptx", used_vars);
+        st.splits.push_back({dims.pure_dims[lane_idx].var, co_var, tx_var, warp, TailStrategy::GuardWithIf, false});
+
+        if (!pxi_var.empty()) {
+            st.reorder_vars.push_back(pxi_var);
+        }
+        if (!pyi_var.empty()) {
+            st.reorder_vars.push_back(pyi_var);
+        }
+        st.reorder_vars.push_back(tx_var);
+        st.reorder_vars.push_back(px_var);
+        st.reorder_vars.push_back(py_var);
+        st.reorder_vars.push_back(co_var);
+        for (int d = 0; d < static_cast<int>(dims.pure_dims.size()); ++d) {
+            if (d == lane_idx || d == sp0 || d == sp1) {
+                continue;
+            }
+            st.reorder_vars.push_back(dims.pure_dims[d].var);
+        }
+
+        const LoopAnnotation lane_ann =
+            (gpu_cfg.use_gpu_lanes && target_supports_gpu_lanes(target, hw)) ?
+                LoopAnnotation::GPULane :
+                LoopAnnotation::GPUThread;
+        st.bindings.push_back({tx_var, lane_ann, false});
+        spec.tile_x = cx;
+        spec.tile_y = cy;
+        spec.unroll_factor = cx * cy;
+        return;
+    }
+
     const int64_t box_x = (compute_box_extents && !compute_box_extents->empty()) ?
                               (*compute_box_extents)[0] :
                               (gpu_cfg.bx * (std::max)(1, gpu_cfg.coarsen_x));
@@ -683,8 +786,12 @@ void apply_cpu_root_tiling(FuncScheduleSpec &spec,
                                 !node.producers.empty()) ?
                                    acc_reg_cap :
                                    sel.reg_unroll_cap;
+    const int64_t req_vec_span = static_cast<int64_t>(sel.v_lanes) * cpu_cfg.unroll_x;
+    const bool exact_or_double_vec_span =
+        (vec_dim.extent_est >= req_vec_span * 2) ||
+        (vec_dim.extent_est >= req_vec_span && (vec_dim.extent_est % req_vec_span) == 0);
     const int ux = (!want_transpose_l1 && cpu_cfg.unroll_x > 1 && sel.v_lanes >= 2 &&
-                    vec_dim.extent_est >= static_cast<int64_t>(sel.v_lanes) * cpu_cfg.unroll_x * 2) ?
+                    exact_or_double_vec_span) ?
                        (std::min)(cpu_cfg.unroll_x, eff_unroll_cap) :
                        1;
 
@@ -1118,17 +1225,28 @@ void apply_rule2_canonical_tiling(FuncScheduleSpec &spec,
                                             hw.gpu.warp_or_simdgroup_width :
                                             32);
 
+        const bool is_reuse_block_reg =
+            (spec.memory_type == MemoryType::Register &&
+             gpu_cfg.prefer_reuse_axis && gtune.enable_reuse_matrix_axis &&
+             node.preferred_reuse_lane_dim >= 0 &&
+             dims.pure_dims.size() >= 3 &&
+             compute_box_extents != nullptr &&
+             static_cast<size_t>(node.preferred_reuse_lane_dim) < compute_box_extents->size() &&
+             (*compute_box_extents)[node.preferred_reuse_lane_dim] >= warp);
+        const bool is_spatial_block_reg =
+            (spec.memory_type == MemoryType::Register &&
+             gpu_cfg.bx >= 2 && gpu_cfg.by >= 2 &&
+             compute_box_extents != nullptr && compute_box_extents->size() >= 2 &&
+             (*compute_box_extents)[0] >= gpu_cfg.bx &&
+             (*compute_box_extents)[1] >= gpu_cfg.by);
+
         if (spec.placement == PlacementKind::ComputeRoot) {
             apply_gpu_root_tiling(spec, st, node, target, dims, hw, gpu_cfg, gtune, max_threads, warp, used_vars);
         } else if (spec.memory_type == MemoryType::GPUShared) {
             apply_gpu_shared_tiling(spec, st, dims, gpu_cfg, max_threads, warp, used_vars);
-        } else if (spec.memory_type == MemoryType::Register &&
-                   gpu_cfg.bx >= 2 && gpu_cfg.by >= 2 &&
-                   compute_box_extents != nullptr && compute_box_extents->size() >= 2 &&
-                   (*compute_box_extents)[0] >= gpu_cfg.bx &&
-                   (*compute_box_extents)[1] >= gpu_cfg.by) {
+        } else if (is_reuse_block_reg || is_spatial_block_reg) {
             apply_gpu_block_register_tiling(
-                spec, st, dims, compute_box_extents, gpu_cfg, target, hw, warp, used_vars);
+                spec, st, node, dims, compute_box_extents, gpu_cfg, gtune, target, hw, warp, used_vars);
         } else {
             apply_gpu_thread_local_tiling(spec, st, dims, compute_box_extents, gtune, used_vars);
         }

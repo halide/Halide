@@ -70,7 +70,7 @@ SubgraphCharacteristics inspect_subgraph(const DAGInfo &dag, const Subgraph &sg)
     ch.has_external_producers = !sg.external_producer_indices.empty();
     for (int idx : sg.func_indices) {
         const FuncNode &node = dag.nodes[idx];
-        if (node.preferred_reuse_lane_dim >= 1) {
+        if (node.preferred_reuse_lane_dim >= 0) {
             ch.has_reuse_axis = true;
         }
         if (node.is_output || node.is_structural_cut) {
@@ -98,7 +98,7 @@ SubgraphCharacteristics inspect_subgraph(const DAGInfo &dag, const Subgraph &sg)
                 continue;
             }
             ch.has_reductions = true;
-            if (sa.has_scatter_store || sa.motif == StageMotif::HistogramScatter) {
+            if (sa.has_scatter_store) {
                 ch.has_scatter = true;
             }
             AssocCheckInfo assoc = check_update_associativity(node, sa.stage_index);
@@ -261,6 +261,9 @@ void enumerate_gpu_subgraph_candidates(const DAGInfo &dag,
         ScheduleTree cand = baseline;
         CPUCandidateConfig dummy_cpu;
         apply_rule1_placement_and_storage(cand, dag, trace_ptr, sg, target, hw, dummy_cpu, gcfg, gtune);
+        if (gcfg.enable_compute_with) {
+            try_apply_sibling_compute_with(cand, dag, trace_ptr, sg);
+        }
         emit_unique_candidate(cand, priority, dag, trace_ptr, target, hw, gtune, buckets);
     };
 
@@ -318,15 +321,15 @@ void enumerate_gpu_subgraph_candidates(const DAGInfo &dag,
         if (prio_tiles.empty() && !block_tiles.empty()) {
             prio_tiles.push_back(block_tiles[0]);
         }
-        for (int cx : {2, 4}) {
-            if (cx > coarsen_cap) {
+        const std::array<std::pair<int, int>, 4> kRegTiles = {{{4, 4}, {4, 2}, {2, 4}, {2, 2}}};
+        for (const auto &[cx, cy] : kRegTiles) {
+            if (cx > coarsen_cap || cy > coarsen_cap ||
+                (!ch.has_associative_rdom && cx * cy > gpu_reg_cap)) {
                 continue;
             }
-            for (int cy : {2, 4}) {
-                if (cy > coarsen_cap || (!ch.has_associative_rdom && cx * cy > gpu_reg_cap)) {
-                    continue;
-                }
-                for (const BlockTile &bt : prio_tiles) {
+            for (const BlockTile &bt : prio_tiles) {
+                for (int rchunk : {(std::max)(8, gtune.rvar_stage_chunk_size / 2),
+                                   gtune.rvar_stage_chunk_size}) {
                     GPUCandidateConfig gcfg;
                     gcfg.bx = bt.bx;
                     gcfg.by = bt.by;
@@ -334,12 +337,23 @@ void enumerate_gpu_subgraph_candidates(const DAGInfo &dag,
                     gcfg.coarsen_y = cy;
                     gcfg.lattice_level = DominanceLatticeLevel::OuterTileComputeAt;
                     gcfg.stage_rvar_in_shared = true;
-                    gcfg.rvar_chunk = gtune.rvar_stage_chunk_size;
+                    gcfg.rvar_chunk = rchunk;
                     run_gpu_cfg(gcfg, /*priority=*/true);
 
-                    if (target_supports_gpu_lanes(target, hw) && gcfg.bx == warp) {
+                    if (gtune.enable_gpu_shared_async && target.has_feature(Target::CUDA) &&
+                        target.get_cuda_capability_lower_bound() >= 80) {
+                        GPUCandidateConfig async_cfg = gcfg;
+                        async_cfg.use_async_shared_copy = true;
+                        run_gpu_cfg(async_cfg, /*priority=*/true);
+                    }
+
+                    if (target_supports_gpu_lanes(target, hw) && gcfg.bx == warp &&
+                        rchunk == gtune.rvar_stage_chunk_size) {
                         GPUCandidateConfig lane_cfg = gcfg;
                         lane_cfg.use_gpu_lanes = true;
+                        lane_cfg.use_async_shared_copy =
+                            (gtune.enable_gpu_shared_async && target.has_feature(Target::CUDA) &&
+                             target.get_cuda_capability_lower_bound() >= 80);
                         run_gpu_cfg(lane_cfg, /*priority=*/true);
                     }
                 }
@@ -445,6 +459,17 @@ void enumerate_gpu_subgraph_candidates(const DAGInfo &dag,
                 }
             }
         }
+    }
+
+    // 5. Law 4: Sibling `compute_with` fusion on GPU (preserving `allow_inline = true`).
+    if (ch.has_sibling_candidates && !block_tiles.empty()) {
+        GPUCandidateConfig gcfg;
+        gcfg.bx = block_tiles[0].bx;
+        gcfg.by = (std::max)(4, block_tiles[0].by);
+        gcfg.lattice_level = DominanceLatticeLevel::OuterTileComputeAt;
+        gcfg.allow_inline = true;
+        gcfg.enable_compute_with = true;
+        run_gpu_cfg(gcfg, /*priority=*/false);
     }
 }
 
@@ -635,7 +660,10 @@ void enumerate_cpu_subgraph_candidates(const DAGInfo &dag,
         if (max_uy >= 2) {
             uy_cands.push_back(2);
         }
-        if (max_uy >= 3 && max_uy != 2) {
+        if (max_uy >= 4 && max_uy != 2) {
+            uy_cands.push_back(4);
+        }
+        if (max_uy > 4) {
             uy_cands.push_back(max_uy);
         }
         for (int uy : uy_cands) {
@@ -711,16 +739,18 @@ void enumerate_cpu_subgraph_candidates(const DAGInfo &dag,
         }
     }
 
-    // 7. Sibling `compute_with` fusion when independent stages share producers.
+    // 7. Law 4: Sibling `compute_with` fusion when independent stages share producers.
     if (ch.has_sibling_candidates) {
-        for (DominanceLatticeLevel lvl : {DominanceLatticeLevel::OuterTileComputeAt,
+        for (DominanceLatticeLevel lvl : {DominanceLatticeLevel::SlidingRing,
+                                          DominanceLatticeLevel::OuterTileComputeAt,
                                           DominanceLatticeLevel::AllRoot}) {
             for (int ty : ty_factors) {
                 CPUCandidateConfig ccfg;
                 ccfg.lattice_level = lvl;
+                ccfg.allow_inline = false;
                 ccfg.tile_y = ty;
                 ccfg.enable_compute_with = true;
-                run_cpu_cfg(ccfg, false);
+                run_cpu_cfg(ccfg, lvl == DominanceLatticeLevel::SlidingRing && ty == ty_factors.front());
             }
         }
     }

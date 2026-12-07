@@ -47,20 +47,34 @@ bool has_transitive_path(const DAGInfo &dag, int src_idx, int dst_idx) {
     return false;
 }
 
-// Returns true if `node` is a single-stage, non-output, non-extern Func with no child
+// Returns true when `node` requires a mandatory `ComputeRoot` buffer boundary under Halide semantics
+// (`pipeline_output`, `extern_stage`, `histogram_scatter`, 0D `sequential_recurrence`, or
+// `data_dependent_gather`); soft capacity/pyramid cuts may dissolve via Law 5 `StepLCA` rewrites.
+bool is_hard_semantic_cut_node(const FuncNode &node) {
+    return node.is_output ||
+           is_extern_func(node) ||
+           node.pyramid_octave >= 1 ||
+           node.cut_reason == "multiscale_boundary" ||
+           node.cut_reason == "histogram_scatter" ||
+           node.cut_reason == "sequential_recurrence" ||
+           node.cut_reason == "data_dependent_gather";
+}
+
+// Returns true if `node` is a single-stage, non-output, non-extern, non-async Func with no child
 // computed/stored inside it and a placement eligible for `compute_with` fusion.
 // Inputs: `node`, `spec`, `has_child_computed_at`. Outputs: bool. Side effects: none.
 bool is_eligible_for_compute_with(const FuncNode &node,
                                   const FuncScheduleSpec &spec,
                                   const std::set<std::string> &has_child_computed_at) {
-    if (node.is_output || is_extern_func(node) || num_func_stages(node) != 1) {
+    if (node.is_output || is_extern_func(node) || num_func_stages(node) != 1 || spec.async_producer) {
         return false;
     }
     if (spec.stages.size() != 1 || has_child_computed_at.count(node.name) > 0) {
         return false;
     }
     return spec.placement == PlacementKind::ComputeRoot ||
-           spec.placement == PlacementKind::ComputeAt;
+           spec.placement == PlacementKind::ComputeAt ||
+           spec.placement == PlacementKind::StoreAtComputeAt;
 }
 
 // Returns true if `na` and `nb` read from at least one common producer Func.
@@ -494,12 +508,17 @@ bool is_valid_compute_with_pair(const DAGInfo &dag,
         return false;
     }
     const FuncScheduleSpec &sb = tree.funcs[nb->topo_index];
+    if (sa.async_producer || sb.async_producer) {
+        return false;
+    }
+    const bool same_nested_compute_at =
+        (sa.placement == PlacementKind::ComputeAt || sa.placement == PlacementKind::StoreAtComputeAt) &&
+        (sb.placement == PlacementKind::ComputeAt || sb.placement == PlacementKind::StoreAtComputeAt) &&
+        sa.compute_at_func == sb.compute_at_func &&
+        sa.compute_at_var == sb.compute_at_var;
     const bool same_placement =
-        sa.placement == sb.placement &&
-        (sa.placement == PlacementKind::ComputeRoot ||
-         (sa.placement == PlacementKind::ComputeAt &&
-          sa.compute_at_func == sb.compute_at_func &&
-          sa.compute_at_var == sb.compute_at_var));
+        (sa.placement == PlacementKind::ComputeRoot && sb.placement == PlacementKind::ComputeRoot) ||
+        same_nested_compute_at;
     if (!same_placement || sa.stages.size() != 1 || sb.stages.size() != 1) {
         return false;
     }
@@ -567,9 +586,14 @@ void try_apply_sibling_compute_with(ScheduleTree &tree,
             if (!is_eligible_for_compute_with(nb, sb, has_child_computed_at)) {
                 continue;
             }
-            if (sa.placement != sb.placement ||
-                sa.compute_at_func != sb.compute_at_func ||
-                sa.compute_at_var != sb.compute_at_var) {
+            const bool both_root =
+                (sa.placement == PlacementKind::ComputeRoot && sb.placement == PlacementKind::ComputeRoot);
+            const bool both_same_compute_at =
+                (sa.placement == PlacementKind::ComputeAt || sa.placement == PlacementKind::StoreAtComputeAt) &&
+                (sb.placement == PlacementKind::ComputeAt || sb.placement == PlacementKind::StoreAtComputeAt) &&
+                sa.compute_at_func == sb.compute_at_func &&
+                sa.compute_at_var == sb.compute_at_var;
+            if (!both_root && !both_same_compute_at) {
                 continue;
             }
             if (has_transitive_path(dag, idx_a, idx_b) || has_transitive_path(dag, idx_b, idx_a)) {
@@ -579,7 +603,8 @@ void try_apply_sibling_compute_with(ScheduleTree &tree,
                 continue;
             }
             // Identical effective read sites ensure a fused group is never partially skipped.
-            if (sa.placement == PlacementKind::ComputeAt) {
+            if (sa.placement == PlacementKind::ComputeAt ||
+                sa.placement == PlacementKind::StoreAtComputeAt) {
                 auto sites_a = collect_effective_read_sites(dag, tree, idx_a);
                 auto sites_b = collect_effective_read_sites(dag, tree, idx_b);
                 if (sites_a != sites_b || sites_a.empty()) {
@@ -735,6 +760,29 @@ void apply_rule4_hardware_binding_and_legality(ScheduleTree &tree,
                         sa.shared_stage_in.reg_compute_at_var.clear();
                     }
                 }
+                if (valid_si && !sa.shared_stage_in.compute_with_peer_func.empty()) {
+                    const FuncNode *peer_n = dag.find_node(sa.shared_stage_in.compute_with_peer_func);
+                    bool peer_ok = false;
+                    if (peer_n && peer_n->topo_index >= 0 && peer_n->topo_index < i &&
+                        target.has_gpu_feature() &&
+                        dag.nodes[i].root_bounds.size() >= 2 &&
+                        peer_n->root_bounds.size() == dag.nodes[i].root_bounds.size() &&
+                        !sa.shared_stage_in.stage_loads_in_registers) {
+                        const SharedStageInSpec &psi = tree.funcs[peer_n->topo_index].shared_stage_in;
+                        const std::string &p_anc = psi.compute_at_func.empty() ? psi.consumer_func : psi.compute_at_func;
+                        peer_ok = psi.enabled && !psi.stage_loads_in_registers &&
+                                  psi.compute_with_peer_func.empty() &&
+                                  psi.consumer_func == sa.shared_stage_in.consumer_func &&
+                                  p_anc == anchor_fn &&
+                                  psi.compute_at_var == sa.shared_stage_in.compute_at_var &&
+                                  psi.bx == sa.shared_stage_in.bx &&
+                                  psi.by == sa.shared_stage_in.by &&
+                                  psi.vec_lanes == sa.shared_stage_in.vec_lanes;
+                    }
+                    if (!peer_ok) {
+                        sa.shared_stage_in.compute_with_peer_func.clear();
+                    }
+                }
             }
             if (!valid_si) {
                 sa.shared_stage_in = SharedStageInSpec{};
@@ -830,9 +878,9 @@ void apply_rule4_hardware_binding_and_legality(ScheduleTree &tree,
         }
 
         if (!sa.specializations.empty()) {
-            // Prune output `.specialize()` on multi-subgraph pipelines (`> 2` subgraphs) or when
-            // multi-stage reductions are computed inside `sa` so specialization never clones large
-            // nested kernels across $2^k$ LLVM codegen branches.
+            // Suppress `.specialize()` when `compute_with` is active, on multi-subgraph pipelines
+            // (`> 2` subgraphs), or when multi-stage reductions are nested inside `sa` so LLVM
+            // candidate compilation never doubles per-candidate codegen time (`budget_fallback`).
             bool suppress_spec = !sa.compute_with_func.empty() || dag.subgraphs.size() > 2;
             if (!suppress_spec) {
                 for (int j = 0; j < n_funcs; ++j) {

@@ -54,32 +54,18 @@ struct EdgeFootprint {
     std::vector<int64_t> stencil_span_per_dim;
 };
 
-enum class StageMotif {
-    Pointwise,
-    Stencil,
-    SeparableStencil,
-    Downsample,
-    Upsample,
-    SmallReduction,
-    LargeReduction,
-    HistogramScatter,
-    SequentialRecurrence,
-    MatrixMultiply,
-    ExternStage,
-};
-
 struct StageAnalysis {
     int stage_index = 0;  // 0 = pure stage, >= 1 = update(stage_index - 1)
     bool is_pure = true;
     std::vector<DimBound> pure_dims;
     std::vector<DimBound> rvars;
     OpCounts ops;
-    StageMotif motif = StageMotif::Pointwise;
     bool has_scatter_store = false;
     bool has_sequential_self_dep = false;
     bool has_transposed_access = false;
     bool has_rvar_bound_producer = false;
     bool has_pure_invariant_rvar_control = false;
+    int rvar_mux_branch_factor = 1;
     int preferred_stride1_dim = 0;
     int reuse_lane_dim = -1;
     std::vector<int> broadcast_partner_dims;
@@ -118,6 +104,7 @@ struct FuncNode {
     bool prefers_interleaved_channels = false;
     bool has_interleaved_output_stride = false;
     bool has_boundary_clamp_select = false;
+    bool has_slice_independent_pyramid = false;
 };
 
 struct Subgraph {

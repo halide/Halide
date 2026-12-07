@@ -63,6 +63,7 @@ struct GPUCandidateConfig {
     bool use_async_shared_copy = false;
     bool prefer_reuse_axis = false;
     bool use_gpu_lanes = false;
+    bool enable_compute_with = false;
     DominanceLatticeLevel lattice_level = DominanceLatticeLevel::OuterTileComputeAt;
     bool allow_inline = true;
     RDomStrategy rdom_strategy = RDomStrategy::RegisterAccum;

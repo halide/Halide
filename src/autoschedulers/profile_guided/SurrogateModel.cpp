@@ -52,7 +52,7 @@ double stage_rvar_scale(const StageAnalysis &stage, int64_t root_points) {
     for (const auto &rv : stage.rvars) {
         rvar_vol *= static_cast<double>((std::max)(int64_t{1}, rv.extent_est));
     }
-    if (stage.has_scatter_store || stage.motif == StageMotif::HistogramScatter) {
+    if (stage.has_scatter_store) {
         double pure_vol = 1.0;
         for (const auto &pd : stage.pure_dims) {
             pure_vol *= static_cast<double>((std::max)(int64_t{1}, pd.extent_est));

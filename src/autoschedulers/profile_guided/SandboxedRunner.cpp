@@ -1007,6 +1007,10 @@ bool remap_candidate_to_isolated_subdag(const DAGInfo &sub_dag,
             spec.compute_with_func.clear();
             spec.compute_with_var.clear();
         }
+        if (!spec.shared_stage_in.compute_with_peer_func.empty() &&
+            !sub_dag.find_node(spec.shared_stage_in.compute_with_peer_func)) {
+            spec.shared_stage_in.compute_with_peer_func.clear();
+        }
         sub_tree.funcs.push_back(std::move(spec));
     }
     *sub_tree_out = std::move(sub_tree);
