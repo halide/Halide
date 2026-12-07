@@ -362,6 +362,7 @@ class Interleaver : public IRMutator {
 
     Expr deinterleave_expr(const Expr &e) {
         std::vector<Expr> exprs;
+        exprs.reserve(num_lanes);
         for (int i = 0; i < num_lanes; i++) {
             exprs.emplace_back(deinterleave(e, i, num_lanes, e.type().lanes() / num_lanes, Scope<>()));
         }
