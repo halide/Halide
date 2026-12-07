@@ -29,22 +29,14 @@ permissions:
   contents: read
 
 jobs:
-  arm-linux:
+  arm-64:
     if: "!contains(github.event.pull_request.labels.*.name, 'skip_buildbots')"
-    name: arm-${{ matrix.bits }} / ${{ matrix.uv_group }}
+    name: arm-64 / ${{ matrix.uv_group }}
     runs-on: ubuntu-24.04-arm
     strategy:
       fail-fast: false
       matrix:
-        bits: [ "64", "32" ]
         uv_group: [ "ci-llvm-main", "ci-llvm-23", "ci-llvm-22" ]
-        include:
-          - bits: 32
-            arch: armv7l
-            python: 3.13-armv7-gnueabihf  # needed for piwheels
-          - bits: 64
-            arch: aarch64
-            python: linux-aarch64-gnu
 
     steps:
       - uses: actions/checkout@v7
@@ -53,10 +45,6 @@ jobs:
 
       - name: Install system dependencies
         run: |
-          if [[ "${{ matrix.bits }}" == "32" ]]; then
-            sudo dpkg --add-architecture armhf
-          fi
-
           apt_update() {
             for i in 1 2 3; do
               if sudo apt-get update; then return 0; fi
@@ -67,35 +55,21 @@ jobs:
           }
           apt_update
 
-          if [[ "${{ matrix.bits }}" == "32" ]]; then
-            sudo apt-get install -y \
-              binutils-arm-linux-gnueabihf \
-              g++-arm-linux-gnueabihf \
-              gcc-arm-linux-gnueabihf \
-              libc6:armhf \
-              libstdc++6:armhf \
-              libatomic1:armhf \
-              libpng-dev:armhf \
-              libjpeg-dev:armhf
-          else
-            sudo apt-get install -y \
-              libpng-dev \
-              libjpeg-dev
-          fi
+          sudo apt-get install -y \
+            libpng-dev \
+            libjpeg-dev
 
       - name: Sync CI environment
         run: |
-          setarch ${{ matrix.arch }} bash -ec "
-            uv sync --frozen --python '${{ matrix.python }}' --group '${{ matrix.uv_group }}' --no-install-workspace
-            echo '${GITHUB_WORKSPACE}/.venv/bin' >> '$GITHUB_PATH'
-            echo 'VIRTUAL_ENV=${GITHUB_WORKSPACE}/.venv' >> '$GITHUB_ENV'
-          "
+          uv sync --frozen --python linux-aarch64-gnu --group '${{ matrix.uv_group }}' --no-install-workspace
+          echo "${GITHUB_WORKSPACE}/.venv/bin" >> "$GITHUB_PATH"
+          echo "VIRTUAL_ENV=${GITHUB_WORKSPACE}/.venv" >> "$GITHUB_ENV"
 
       - name: Configure LLVM
         run: echo "Halide_LLVM_ROOT=$(halide-llvm --prefix)" >> "$GITHUB_ENV"
 
       - name: Configure CMake
-        run: cmake --preset ci-linux-arm-${{ matrix.bits }}
+        run: cmake --preset ci-linux-arm-64
 
       - name: Initial build
         run: cmake --build build
@@ -107,7 +81,7 @@ jobs:
           echo "Detected host target: ${HOST_TARGET}"
 
       - name: Test (host)
-        if: matrix.bits == '32' || env.HAS_SVE2 == 'true'
+        if: env.HAS_SVE2 == 'true'
         run: |
           cmake -S . -B build -DHalide_TARGET=host
           cmake --build build
@@ -115,7 +89,6 @@ jobs:
           ctest --test-dir build --build-config RelWithDebInfo --output-on-failure -L "performance|autoschedulers" --repeat until-pass:5
 
       - name: Test (NEON)
-        if: matrix.bits == '64'
         run: |
           cmake -S . -B build -DHalide_TARGET=arm-64-linux-arm_dot_prod-arm_fp16
           cmake --build build
@@ -128,3 +101,113 @@ jobs:
           cmake --build build
           ctest --test-dir build --build-config RelWithDebInfo --output-on-failure -LE "performance|autoschedulers" -j "$(nproc)"
           ctest --test-dir build --build-config RelWithDebInfo --output-on-failure -L "performance|autoschedulers" --repeat until-pass:5
+
+  # GitHub's ARM runners can't execute 32-bit ARM code, so this job builds Halide
+  # natively on arm-64, cross-compiles the AOT generator tests and apps for
+  # arm-32-linux as described in doc/HalideCMakePackage.md ("Cross compiling"),
+  # and runs them under qemu-arm.
+  arm-32:
+    if: "!contains(github.event.pull_request.labels.*.name, 'skip_buildbots')"
+    name: arm-32 / ${{ matrix.uv_group }}
+    runs-on: ubuntu-24.04-arm
+    strategy:
+      fail-fast: false
+      matrix:
+        uv_group: [ "ci-llvm-main", "ci-llvm-23", "ci-llvm-22" ]
+
+    env:
+      # These apps need JIT compilation, Python, or libraries unavailable for armhf.
+      APPS_CMAKE_ARGS: >-
+        -DENABLE_APPS_FFT=OFF
+        -DENABLE_APPS_HANNK=OFF
+        -DENABLE_APPS_HELLOPYTORCH=OFF
+        -DENABLE_APPS_LINEAR_ALGEBRA=OFF
+        -DENABLE_APPS_ONNX=OFF
+        -DENABLE_APPS_SIMPLIFIER_RULE_VERIFIER=OFF
+        -DENABLE_APPS_WAVELET=OFF
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v7
+
+      - name: Install system dependencies
+        run: |
+          sudo dpkg --add-architecture armhf
+
+          apt_update() {
+            for i in 1 2 3; do
+              if sudo apt-get update; then return 0; fi
+              echo "apt-get update failed (attempt $i/3), retrying in 10s..."
+              sleep 10
+            done
+            return 1
+          }
+          apt_update
+
+          sudo apt-get install -y \
+            g++-arm-linux-gnueabihf \
+            qemu-user \
+            libpng-dev \
+            libjpeg-dev \
+            libpng-dev:armhf \
+            libjpeg-dev:armhf
+
+      - name: Sync CI environment
+        run: |
+          uv sync --frozen --python linux-aarch64-gnu --group '${{ matrix.uv_group }}' --no-install-workspace
+          echo "${GITHUB_WORKSPACE}/.venv/bin" >> "$GITHUB_PATH"
+          echo "VIRTUAL_ENV=${GITHUB_WORKSPACE}/.venv" >> "$GITHUB_ENV"
+
+      - name: Configure LLVM
+        run: echo "Halide_LLVM_ROOT=$(halide-llvm --prefix)" >> "$GITHUB_ENV"
+
+      - name: Build and install Halide (host)
+        run: |
+          cmake --preset ci-linux-arm-64 -DWITH_TESTS=NO -DWITH_TUTORIALS=NO
+          cmake --build build
+          cmake --install build --prefix "${GITHUB_WORKSPACE}/local"
+
+      - name: Build generators (host)
+        run: |
+          cmake -G Ninja -S test/generator -B build-generator-host \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="${GITHUB_WORKSPACE}/local"
+          cmake --build build-generator-host --target Halide_generator_tests-halide_generators
+
+          cmake -G Ninja -S apps -B build-apps-host \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="${GITHUB_WORKSPACE}/local" \
+            ${APPS_CMAKE_ARGS}
+
+          # Each app is its own project, so it exports its own generator package.
+          packages=()
+          : > apps-generator-roots.txt
+          while IFS= read -r config; do
+            package=$(basename "$config" Config.cmake)
+            packages+=("$package")
+            echo "-D${package}_ROOT=$(dirname "$(dirname "$config")")" >> apps-generator-roots.txt
+          done < <(find build-apps-host -name '*-halide_generatorsConfig.cmake')
+          cmake --build build-apps-host --target "${packages[@]}"
+
+      - name: Build and test generator tests (arm-32, qemu)
+        run: |
+          cmake -G Ninja -S test/generator -B build-generator-arm-32 \
+            --toolchain "${GITHUB_WORKSPACE}/cmake/toolchain.linux-arm-32.cmake" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="${GITHUB_WORKSPACE}/local" \
+            -DHalide_generator_tests-halide_generators_ROOT="${GITHUB_WORKSPACE}/build-generator-host"
+          cmake --build build-generator-arm-32
+          ctest --test-dir build-generator-arm-32 --output-on-failure -j "$(nproc)"
+
+      - name: Build and test apps (arm-32, qemu)
+        run: |
+          mapfile -t roots < apps-generator-roots.txt
+          cmake -G Ninja -S apps -B build-apps-arm-32 \
+            --toolchain "${GITHUB_WORKSPACE}/cmake/toolchain.linux-arm-32.cmake" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="${GITHUB_WORKSPACE}/local" \
+            ${APPS_CMAKE_ARGS} \
+            "${roots[@]}"
+          cmake --build build-apps-arm-32
+          ctest --test-dir build-apps-arm-32 --output-on-failure -j "$(nproc)"
