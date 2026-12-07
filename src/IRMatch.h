@@ -98,7 +98,7 @@ struct BoundConstType {
         return code == other.code && bits == other.bits && lanes == other.lanes;
     }
 };
-static_assert(sizeof(BoundConstType) == 8, "BoundConstType should be no larger than a Type");
+static_assert(sizeof(BoundConstType) <= sizeof(Type), "BoundConstType should be no larger than a Type");
 
 /** To save stack space, the matcher objects are largely stateless and
  * immutable. This state object is built up during matching and then
