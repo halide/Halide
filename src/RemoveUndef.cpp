@@ -26,12 +26,9 @@ public:
     // undef value.
     template<typename T>
     T mutate_if_defined(const T &node) {
-        ScopedValue<bool> old(depends_on_undef, false);
+        ScopedValue old(depends_on_undef, false);
         T result = mutate(node);
-        if (depends_on_undef) {
-            result = T();
-        }
-        return result;
+        return depends_on_undef ? T() : result;
     }
 
 private:
