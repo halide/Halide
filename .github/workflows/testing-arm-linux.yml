@@ -136,35 +136,28 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_PREFIX_PATH="${GITHUB_WORKSPACE}/local" \
             ${APPS_CMAKE_ARGS}
-
           # Each app is its own project, so it exports its own generator package.
-          packages=()
-          : > apps-generator-roots.txt
-          while IFS= read -r config; do
-            package=$(basename "$config" Config.cmake)
-            packages+=("$package")
-            echo "-D${package}_ROOT=$(dirname "$(dirname "$config")")" >> apps-generator-roots.txt
-          done < <(find build-apps-host -name '*-halide_generatorsConfig.cmake')
-          cmake --build build-apps-host --target "${packages[@]}"
+          mapfile -t configs < <(find build-apps-host -name '*-halide_generatorsConfig.cmake')
+          cmake --build build-apps-host --target $(basename -a -s Config.cmake "${configs[@]}")
+
+          prefixes=$(dirname "${configs[@]/#/${GITHUB_WORKSPACE}/}" | xargs dirname | paste -sd ';')
+          echo "APPS_GENERATOR_PREFIXES=${prefixes}" >> "$GITHUB_ENV"
 
       - name: Build and test generator tests (arm-32, qemu)
         run: |
           cmake -G Ninja -S test/generator -B build-generator-arm-32 \
-            --toolchain "${GITHUB_WORKSPACE}/cmake/toolchain.linux-arm-32.cmake" \
+            --toolchain "${GITHUB_WORKSPACE}/cmake/toolchain.ci-linux-arm-32.cmake" \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_PREFIX_PATH="${GITHUB_WORKSPACE}/local" \
-            -DHalide_generator_tests-halide_generators_ROOT="${GITHUB_WORKSPACE}/build-generator-host"
+            -DCMAKE_PREFIX_PATH="${GITHUB_WORKSPACE}/local;${GITHUB_WORKSPACE}/build-generator-host"
           cmake --build build-generator-arm-32
           ctest --test-dir build-generator-arm-32 --output-on-failure -j "$(nproc)"
 
       - name: Build and test apps (arm-32, qemu)
         run: |
-          mapfile -t roots < apps-generator-roots.txt
           cmake -G Ninja -S apps -B build-apps-arm-32 \
-            --toolchain "${GITHUB_WORKSPACE}/cmake/toolchain.linux-arm-32.cmake" \
+            --toolchain "${GITHUB_WORKSPACE}/cmake/toolchain.ci-linux-arm-32.cmake" \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_PREFIX_PATH="${GITHUB_WORKSPACE}/local" \
-            ${APPS_CMAKE_ARGS} \
-            "${roots[@]}"
+            -DCMAKE_PREFIX_PATH="${GITHUB_WORKSPACE}/local;${APPS_GENERATOR_PREFIXES}" \
+            ${APPS_CMAKE_ARGS}
           cmake --build build-apps-arm-32
           ctest --test-dir build-apps-arm-32 --output-on-failure -j "$(nproc)"
