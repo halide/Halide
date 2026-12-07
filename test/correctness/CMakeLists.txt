@@ -15,6 +15,7 @@ tests(
     aligned_split_reduction.cpp
     ambiguous_inline_reductions.cpp
     amx_matmul.cpp
+    apple_deployment_target.cpp
     argmax.cpp
     arm64e_codegen.cpp
     arm_cpu_detect.cpp
