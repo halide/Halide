@@ -47,18 +47,18 @@ bool has_transitive_path(const DAGInfo &dag, int src_idx, int dst_idx) {
     return false;
 }
 
-// Returns true when `node` requires a mandatory `ComputeRoot` buffer boundary under Halide semantics
-// (`pipeline_output`, `extern_stage`, `histogram_scatter`, 0D `sequential_recurrence`, or
-// `data_dependent_gather`); soft capacity/pyramid cuts may dissolve via Law 5 `StepLCA` rewrites.
+}  // namespace
+
 bool is_hard_semantic_cut_node(const FuncNode &node) {
     return node.is_output ||
            is_extern_func(node) ||
            node.pyramid_octave >= 1 ||
-           node.cut_reason == "multiscale_boundary" ||
            node.cut_reason == "histogram_scatter" ||
            node.cut_reason == "sequential_recurrence" ||
            node.cut_reason == "data_dependent_gather";
 }
+
+namespace {
 
 // Returns true if `node` is a single-stage, non-output, non-extern, non-async Func with no child
 // computed/stored inside it and a placement eligible for `compute_with` fusion.
@@ -146,7 +146,12 @@ void normalize_func_placement_and_storage(int func_index,
         return;
     }
 
-    if ((node.is_output || node.is_structural_cut) &&
+    // Enforce `ComputeRoot` on all structural cuts throughout baseline generation and Phase 2/3
+    // isolated subgraph grafting, unlocking soft cuts (`!is_hard_semantic_cut_node`) only when
+    // explicitly dissolved via whole-DAG `clone_in` (`CloneSoftCut`).
+    const bool allow_soft_cut_clone_dissolution =
+        (!is_hard_semantic_cut_node(node) && !spec.clone_in_specs.empty());
+    if ((node.is_output || (node.is_structural_cut && !allow_soft_cut_clone_dissolution)) &&
         spec.placement != PlacementKind::ComputeRoot &&
         !spec.has_lock(ScheduleLock::Placement)) {
         spec = build_safe_root_func_spec(node, trace, target, hw, gtune);
@@ -880,11 +885,11 @@ void apply_rule4_hardware_binding_and_legality(ScheduleTree &tree,
         if (!sa.specializations.empty()) {
             // Suppress `.specialize()` when `compute_with` is active, on multi-subgraph pipelines
             // (`> 2` subgraphs), or when multi-stage reductions are nested inside `sa` so LLVM
-            // candidate compilation never doubles per-candidate codegen time (`budget_fallback`).
+            // candidate compilation never multiplies per-candidate codegen time (`budget_fallback`).
             bool suppress_spec = !sa.compute_with_func.empty() || dag.subgraphs.size() > 2;
             if (!suppress_spec) {
                 for (int j = 0; j < n_funcs; ++j) {
-                    if (j == i || num_func_stages(dag.nodes[j]) < 2) {
+                    if (j == i || (num_func_stages(dag.nodes[j]) < 2 && !tree.funcs[j].async_producer)) {
                         continue;
                     }
                     const FuncScheduleSpec &child = tree.funcs[j];

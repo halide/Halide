@@ -2,6 +2,7 @@
 #include "DAGAnalyzer.h"
 #include "HardwareProfile.h"
 #include "JsonParser.h"
+#include "PGASDecisionLog.h"
 #include "PGASOptions.h"
 #include "PGASTuningConfig.h"
 #include "RuleGenerator.h"
@@ -1381,6 +1382,255 @@ bool test_five_universal_laws() {
     return true;
 }
 
+bool test_super_handwritten_extensions_1_to_5() {
+    Target host_t = get_host_target();
+    HardwareProfile cpu_hw = HardwareProfile::probe_for_target(host_t, /*allow_host_probe=*/true);
+    Target cuda_sm80 = host_t.with_feature(Target::CUDA).with_feature(Target::CUDACapability80);
+    HardwareProfile gpu_hw = HardwareProfile::probe_for_target(cuda_sm80, /*allow_host_probe=*/false);
+
+    // 1. Bounded depthwise+pointwise contraction on GPU: block-register promotion + `RVar`-sliced
+    //    `GPUShared` `bound_extent` on `depthwise`, plus symbolic-bound thread-register + block-shared fusion.
+    if (host_t.arch == Target::X86) {
+        ImageParam in(Float(32), 4, "dw_in");
+        ImageParam dw_f(Float(32), 3, "dw_f");
+        ImageParam pw_f(Float(32), 2, "pw_f");
+        Var d("d"), x("x"), y("y"), b("b");
+        auto make_dw_pw = [&](bool bound_out) {
+            Func dw("dw_conv"), pw("pw_conv"), out("dw_pw_out");
+            RDom r_dw(0, 3, 0, 3, "r_dw");
+            dw(d, x, y, b) = 0.0f;
+            dw(d, x, y, b) += dw_f(d, r_dw.x, r_dw.y) * in(d, x + r_dw.x, y + r_dw.y, b);
+            RDom rc(0, 32, "rc");
+            pw(d, x, y, b) = 0.0f;
+            pw(d, x, y, b) += pw_f(d, rc) * dw(rc, x, y, b);
+            out(d, x, y, b) = max(pw(d, x, y, b), 0.0f);
+            out.set_estimates({{0, 32}, {0, 64}, {0, 64}, {0, 2}});
+            if (bound_out) {
+                out.bound(d, 0, 32).bound(x, 0, 64).bound(y, 0, 64).bound(b, 0, 2);
+            }
+            return Pipeline(out);
+        };
+        in.set_estimates({{0, 32}, {0, 64}, {0, 64}, {0, 2}});
+        dw_f.set_estimates({{0, 32}, {0, 3}, {0, 3}});
+        pw_f.set_estimates({{0, 32}, {0, 32}});
+
+        Pipeline p = make_dw_pw(/*bound_out=*/true);
+        DAGInfo dag = analyze_dag(p, cuda_sm80, gpu_hw);
+        auto cands = enumerate_subgraph_candidates(dag, TraceReport{}, 0, cuda_sm80, gpu_hw, 64, 31);
+        bool saw_bounded_reg_and_ro_slice = false;
+        for (const ScheduleTree &cand : cands) {
+            const FuncScheduleSpec *pws = cand.find_func("pw_conv");
+            const FuncScheduleSpec *dws = cand.find_func("dw_conv");
+            if (pws && dws &&
+                pws->placement == PlacementKind::ComputeAt &&
+                pws->memory_type == MemoryType::Register &&
+                dws->placement == PlacementKind::ComputeAt &&
+                dws->memory_type == MemoryType::GPUShared &&
+                !dws->bound_extents.empty()) {
+                saw_bounded_reg_and_ro_slice = true;
+                Pipeline p_chk = make_dw_pw(/*bound_out=*/true);
+                cand.apply_to_pipeline(p_chk, cuda_sm80);
+                Module m = p_chk.compile_to_module(
+                    p_chk.infer_arguments(), "pgas_dw_pw_sm80", cuda_sm80.with_feature(Target::NoRuntime));
+                PGAS_CHECK(!m.functions().empty());
+                break;
+            }
+        }
+        PGAS_CHECK(saw_bounded_reg_and_ro_slice);
+
+        // Also verify symbolic-bound `dw_pw_out` compiles cleanly to PTX without `guarded` crosstalk!
+        Pipeline p_sym = make_dw_pw(/*bound_out=*/false);
+        DAGInfo dag_sym = analyze_dag(p_sym, cuda_sm80, gpu_hw);
+        auto sym_cands = filter_and_rank_candidates(
+            enumerate_subgraph_candidates(dag_sym, TraceReport{}, 0, cuda_sm80, gpu_hw, 64, 31),
+            dag_sym, TraceReport{}, 0, cuda_sm80, gpu_hw, 6);
+        PGAS_CHECK(!sym_cands.empty());
+        Pipeline p_sym_chk = make_dw_pw(/*bound_out=*/false);
+        sym_cands[0].apply_to_pipeline(p_sym_chk, cuda_sm80);
+        Module m_sym = p_sym_chk.compile_to_module(
+            p_sym_chk.infer_arguments(), "pgas_dw_pw_sym_sm80", cuda_sm80.with_feature(Target::NoRuntime));
+        PGAS_CHECK(!m_sym.functions().empty());
+    }
+
+    // 2 & 3. Symbolic 4-channel `mux` output: inner `.unroll(ci)` + preserved 1-scanline
+    //        `ComputeAt(pg_yi)` `Stack` fusion + pure `mux` input table inlining + `DimSpecializationSpec::modulus_val`.
+    {
+        ImageParam img(UInt(8), 3, "comp_in");
+        Var x("x"), y("y"), c("c"), k("k");
+        auto make_comp = [&]() {
+            Func mux_tbl("comp_tbl"), row_state("comp_state"), out("comp_out");
+            mux_tbl(x, y, k) = mux(k, {img(x, y, 0), img(x, y, 1), img(x, y, 2), img(x, y, 3)});
+            row_state(x, y) = cast<uint16_t>(img(x, y, 0));
+            RDom r(0, 3, "r_comp");
+            row_state(x, y) = row_state(x, y) + cast<uint16_t>(mux_tbl(x, y, r));
+            out(x, y, c) = cast<uint8_t>(mux(c, {row_state(x, y),
+                                                 row_state(x, y) + uint16_t(1),
+                                                 row_state(x, y) + uint16_t(2),
+                                                 row_state(x, y) + uint16_t(3)}));
+            out.set_estimates({{0, 256}, {0, 128}, {0, 4}});
+            return Pipeline(out);
+        };
+        img.set_estimates({{0, 256}, {0, 128}, {0, 4}});
+
+        Pipeline p = make_comp();
+        DAGInfo dag = analyze_dag(p, host_t, cpu_hw);
+        auto cands = enumerate_subgraph_candidates(dag, TraceReport{}, 0, host_t, cpu_hw, 48, 37);
+        bool saw_unrolled_c_inlined_tbl_and_yi_stack = false;
+        for (const ScheduleTree &cand : cands) {
+            const FuncScheduleSpec *os = cand.find_func("comp_out");
+            const FuncScheduleSpec *rs = cand.find_func("comp_state");
+            const FuncScheduleSpec *ts = cand.find_func("comp_tbl");
+            if (!os || !rs || !ts || os->stages.empty()) {
+                continue;
+            }
+            bool has_unrolled_c = false;
+            for (const LoopBinding &lb : os->stages[0].bindings) {
+                if (lb.annotation == LoopAnnotation::Unroll && lb.var.find("pg_ci") == 0) {
+                    has_unrolled_c = true;
+                    break;
+                }
+            }
+            if (has_unrolled_c &&
+                ts->placement == PlacementKind::ComputeInline &&
+                rs->placement == PlacementKind::ComputeAt &&
+                rs->compute_at_var.find("pg_yi") == 0) {
+                saw_unrolled_c_inlined_tbl_and_yi_stack = true;
+                ScheduleTree mod_cand = cand;
+                mod_cand.find_func("comp_out")->specializations.push_back(DimSpecializationSpec{0, 0, 0, 16});
+                const std::string json_rt = mod_cand.to_json();
+                ScheduleTree parsed = ScheduleTree::parse_json(json_rt);
+                PGAS_CHECK(parsed.structural_hash() == mod_cand.structural_hash());
+                std::string cpp_src = emit_schedule_source(parsed, dag, host_t, "comp_spec");
+                PGAS_CHECK(cpp_src.find(".specialize(") != std::string::npos);
+                Pipeline p_chk = make_comp();
+                parsed.apply_to_pipeline(p_chk, host_t);
+                p_chk.compile_jit(host_t);
+                break;
+            }
+        }
+        PGAS_CHECK(saw_unrolled_c_inlined_tbl_and_yi_stack);
+    }
+
+    // 4 & 5. Coalesced 1D row-histogram GPU lane atomics + `CloneInSpec::anchor_func` across inlined caller.
+    if (host_t.arch == Target::X86) {
+        ImageParam lum(UInt(8), 2, "hist_lum");
+        Var x("x"), y("y");
+        auto make_hist = [&]() {
+            Func clamped("hist_clamp"), hrows("hist_rows");
+            clamped(x, y) = lum(clamp(x, 0, 255), clamp(y, 0, 127));
+            RDom rx(0, 256, "rx");
+            hrows(x, y) = 0;
+            hrows(clamp(cast<int>(clamped(rx, y)), 0, 255), y) += 1;
+            hrows.set_estimates({{0, 256}, {0, 128}});
+            return Pipeline(hrows);
+        };
+        lum.set_estimates({{0, 256}, {0, 128}});
+
+        Pipeline p = make_hist();
+        DAGInfo dag = analyze_dag(p, cuda_sm80, gpu_hw);
+        auto cands = enumerate_subgraph_candidates(dag, TraceReport{}, 0, cuda_sm80, gpu_hw, 48, 41);
+        bool saw_coalesced_row_atomic = false;
+        for (const ScheduleTree &cand : cands) {
+            const FuncScheduleSpec *hs = cand.find_func("hist_rows");
+            if (hs && hs->stages.size() >= 2 && hs->stages[1].use_atomic) {
+                for (const LoopBinding &lb : hs->stages[1].bindings) {
+                    if (lb.is_rvar && (lb.annotation == LoopAnnotation::GPULane ||
+                                       lb.annotation == LoopAnnotation::GPUThread)) {
+                        saw_coalesced_row_atomic = true;
+                        Pipeline p_chk = make_hist();
+                        cand.apply_to_pipeline(p_chk, cuda_sm80);
+                        Module m = p_chk.compile_to_module(
+                            p_chk.infer_arguments(), "pgas_row_hist_sm80", cuda_sm80.with_feature(Target::NoRuntime));
+                        PGAS_CHECK(!m.functions().empty());
+                        break;
+                    }
+                }
+            }
+            if (saw_coalesced_row_atomic) {
+                break;
+            }
+        }
+        PGAS_CHECK(saw_coalesced_row_atomic);
+    }
+
+    // Verify `CloneInSpec::anchor_func` lowers cleanly across an intermediate `ComputeInline` caller.
+    {
+        Buffer<float, 2> in(128, 128);
+        in.fill(2.0f);
+        Var x("x"), y("y");
+        auto make_clone_dag = [&]() {
+            Func shared_p("clone_shared_p"), inl_mid("clone_inl_mid"), c1("clone_c1"), out("clone_out");
+            shared_p(x, y) = in(clamp(x, 0, 127), clamp(y, 0, 127)) * 2.0f + 1.0f;
+            inl_mid(x, y) = shared_p(x, y) + 3.0f;
+            c1(x, y) = inl_mid(x, y) * 0.5f;
+            out(x, y) = c1(x, y) + shared_p(x, y);
+            out.set_estimates({{0, 128}, {0, 128}});
+            return Pipeline(out);
+        };
+
+        Pipeline p = make_clone_dag();
+        DAGInfo dag = analyze_dag(p, host_t, cpu_hw);
+        ScheduleTree tree;
+        tree.funcs.resize(dag.nodes.size());
+        for (size_t i = 0; i < dag.nodes.size(); ++i) {
+            tree.funcs[i] = build_safe_root_func_spec(dag.nodes[i], nullptr, host_t, cpu_hw);
+        }
+        FuncScheduleSpec *mid_s = tree.find_func("clone_inl_mid");
+        FuncScheduleSpec *c1_s = tree.find_func("clone_c1");
+        FuncScheduleSpec *sp_s = tree.find_func("clone_shared_p");
+        PGAS_CHECK(mid_s && c1_s && sp_s && !c1_s->stages.empty());
+        mid_s->placement = PlacementKind::ComputeInline;
+        mid_s->stages.clear();
+        CloneInSpec ci;
+        ci.consumer_func = "clone_inl_mid";
+        ci.anchor_func = "clone_c1";
+        ci.compute_at_var = c1_s->stages[0].reorder_vars.back();
+        ci.vec_lanes = 8;
+        sp_s->clone_in_specs = {ci};
+        sp_s->placement = PlacementKind::ComputeInline;
+        sp_s->stages.clear();
+
+        apply_rule4_hardware_binding_and_legality(tree, dag, nullptr, host_t, cpu_hw);
+        PGAS_CHECK(sp_s->placement == PlacementKind::ComputeInline && sp_s->clone_in_specs.size() == 1);
+        std::string cpp_src = emit_schedule_source(tree, dag, host_t, "clone_anchor_test");
+        PGAS_CHECK(cpp_src.find(".clone_in(") != std::string::npos);
+
+        Pipeline p_chk = make_clone_dag();
+        tree.apply_to_pipeline(p_chk, host_t);
+        Buffer<float, 2> res(128, 128);
+        p_chk.realize(res, host_t);
+        PGAS_CHECK(std::abs(res(10, 10) - 9.0f) < 1e-4f);
+
+        // Verify `DecisionLog` records cuts, phases, winner decisions, and emits valid RFC 8259 JSON.
+        DecisionLog dlog;
+        dlog.target = host_t.to_string();
+        dlog.schedule_mode = "full";
+        dlog.outcome_mode = "profile_guided";
+        dlog.budget_sec = 25.0;
+        dlog.total_elapsed_sec = 4.2;
+        dlog.total_candidates_evaluated = 12;
+        dlog.baseline_wall_ms = 5.0;
+        dlog.best_wall_ms = 1.25;
+        dlog.speedup_vs_baseline = 4.0;
+        dlog.equivalence_verified = true;
+        BudgetTimer bt(25.0);
+        dlog.record_dag_cuts(dag);
+        dlog.record_phase("phase1_analyze_dag", 0.05, bt, "unit_test");
+        dlog.record_winner_tree(dag, tree);
+        dlog.rewrites.push_back(RewriteProposalEntry{
+            "CloneSoftCut", {"clone_shared_p", "clone_c1"}, 1.30, true, 1.25, true, "accepted"});
+        const std::string report_json = dlog.to_json();
+        JsonValue parsed_rep = JsonParser(report_json, "DecisionLog").parse_root_object();
+        PGAS_CHECK(parsed_rep.type == JsonType::Object);
+        PGAS_CHECK(parsed_rep.object_val.count("phases") == 1);
+        PGAS_CHECK(parsed_rep.object_val.count("cuts") == 1);
+        PGAS_CHECK(parsed_rep.object_val.count("rewrites") == 1);
+        PGAS_CHECK(parsed_rep.object_val.count("winner_funcs") == 1);
+    }
+
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -1407,6 +1657,9 @@ int main() {
             return 1;
         }
         if (!test_five_universal_laws()) {
+            return 1;
+        }
+        if (!test_super_handwritten_extensions_1_to_5()) {
             return 1;
         }
     } catch (const Halide::Error &e) {

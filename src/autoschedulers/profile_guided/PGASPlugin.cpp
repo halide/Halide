@@ -1,5 +1,6 @@
 #include "DAGAnalyzer.h"
 #include "HardwareProfile.h"
+#include "PGASDecisionLog.h"
 #include "PGASOptions.h"
 #include "ScheduleCache.h"
 #include "ScheduleEmitter.h"
@@ -140,11 +141,26 @@ struct ProfileGuided {
         std::string cache_key;
         if (options.schedule_in_path.empty() &&
             try_apply_cached_schedule(pipeline, target, params_in, hw, options, &cache_key, results)) {
+            if (!options.report_out_path.empty()) {
+                DecisionLog hit_log;
+                hit_log.target = target.to_string();
+                hit_log.schedule_mode = "cache";
+                hit_log.outcome_mode = "cache_hit";
+                hit_log.budget_sec = options.budget_sec;
+                hit_log.total_elapsed_sec = timer.elapsed_sec();
+                hit_log.equivalence_verified = true;
+                hit_log.save_to_json_file(options.report_out_path);
+            }
             return;
         }
 
+        DecisionLog dlog;
+        dlog.target = target.to_string();
+        dlog.budget_sec = options.budget_sec;
+
         const double t_dag_start = timer.elapsed_sec();
         DAGInfo dag = analyze_dag(pipeline, target, hw, options.tuning);
+        dlog.record_dag_cuts(dag);
         int num_lifted_touched = 0;
         int num_nontrivial_funcs = 0;
         ScheduleTree lifted_schedule = ScheduleTree::lift_from_pipeline(
@@ -161,6 +177,13 @@ struct ProfileGuided {
                 if (!options.schedule_out_path.empty()) {
                     lifted_schedule.save_to_json_file(options.schedule_out_path);
                 }
+                if (!options.report_out_path.empty()) {
+                    dlog.schedule_mode = "schedule_in";
+                    dlog.outcome_mode = "schedule_in_json_replay";
+                    dlog.total_elapsed_sec = timer.elapsed_sec();
+                    dlog.record_winner_tree(dag, lifted_schedule);
+                    dlog.save_to_json_file(options.report_out_path);
+                }
                 std::string replay_src = emit_schedule_source(
                     lifted_schedule, dag, target, "// PGAS Summary: mode=schedule_in_json_replay");
                 if (results) {
@@ -172,6 +195,9 @@ struct ProfileGuided {
             }
         }
         const double t_dag_done = timer.elapsed_sec();
+        dlog.record_phase("phase1_analyze_dag", t_dag_done - t_dag_start, timer,
+                          "nodes=" + std::to_string(dag.nodes.size()) +
+                              ", subgraphs=" + std::to_string(dag.subgraphs.size()));
         aslog(1) << "ProfileGuided [Timing]: analyze_dag=" << (t_dag_done - t_dag_start)
                  << "s, lifted_touched=" << num_lifted_touched << "/" << num_nontrivial_funcs
                  << " (total_elapsed=" << t_dag_done << "s)\n";
@@ -181,21 +207,30 @@ struct ProfileGuided {
             !timer.expired(std::max(2.0, options.budget_sec * 0.7))) {
             const double t_tr_start = timer.elapsed_sec();
             trace = run_proxy_trace(pipeline, target, options, dag);
+            const double tr_dur = timer.elapsed_sec() - t_tr_start;
+            dlog.record_phase("phase1_proxy_trace", tr_dur, timer,
+                              trace.trace_succeeded ? "trace_ok" : "trace_skipped_or_failed");
             aslog(1) << "ProfileGuided [Timing]: run_proxy_trace="
-                     << (timer.elapsed_sec() - t_tr_start)
-                     << "s (total_elapsed=" << timer.elapsed_sec() << "s)\n";
+                     << tr_dur << "s (total_elapsed=" << timer.elapsed_sec() << "s)\n";
         }
 
         std::string summary_comment;
         ScheduleTree winner = run_tournament_and_refinement(
             pipeline, dag, trace, target, hw, options, timer, &summary_comment,
-            &lifted_schedule, num_lifted_touched, num_nontrivial_funcs);
+            &lifted_schedule, num_lifted_touched, num_nontrivial_funcs, &dlog);
 
         // Reset pre-existing partial/seed schedule state in place (preserving bounds, estimates,
         // and requirements) so repeated `apply_autoscheduler` calls remain idempotent.
         Pipeline mutable_pipe = pipeline;
         reset_pipeline_schedules_in_place(mutable_pipe);
         winner.apply_to_pipeline(mutable_pipe, target);
+
+        dlog.total_elapsed_sec = timer.elapsed_sec();
+        dlog.record_winner_tree(dag, winner);
+        dlog.emit_to_aslog();
+        if (!options.report_out_path.empty()) {
+            dlog.save_to_json_file(options.report_out_path);
+        }
 
         std::string schedule_source = emit_schedule_source(winner, dag, target, summary_comment);
         if (!options.schedule_out_path.empty()) {

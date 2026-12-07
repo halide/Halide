@@ -8,6 +8,7 @@
 #include "TraceAnalyzer.h"
 
 #include <cstdint>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -21,6 +22,14 @@ struct PruneDecision {
     bool repaired_tlb = false;
     double roofline_lower_bound_ns = 0.0;
     std::string reject_reason;
+};
+
+struct SubgraphPruneStats {
+    int unique_count = 0;
+    int feasible_count = 0;
+    bool soft_fallback_used = false;
+    std::map<std::string, int> reject_histogram;
+    std::vector<std::string> selected_archetypes;
 };
 
 // Evaluates the 5 physical pruning equations on `candidate` for `subgraph_id`,
@@ -46,7 +55,8 @@ std::vector<ScheduleTree> filter_and_rank_candidates(std::vector<ScheduleTree> c
                                                      const HardwareProfile &hw,
                                                      int keep_top_k,
                                                      uint64_t memory_limit_bytes = 0,
-                                                     const PGASTuningConfig &tuning = PGASTuningConfig{});
+                                                     const PGASTuningConfig &tuning = PGASTuningConfig{},
+                                                     SubgraphPruneStats *stats_out = nullptr);
 
 }  // namespace PGAS
 }  // namespace Autoscheduler

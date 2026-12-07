@@ -32,6 +32,7 @@ struct PGASOptions {
     std::string config_path;
     std::string schedule_in_path;
     std::string schedule_out_path;
+    std::string report_out_path;
     PGASTuningConfig tuning;
     double budget_sec = 60.0;
     int profile_runs = 5;

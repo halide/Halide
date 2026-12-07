@@ -224,6 +224,30 @@ void apply_gpu_update_stage(StageScheduleSpec &st,
         }
 
         if (dims.pure_dims.size() == 1) {
+            if (is_scatter && !dims.rvars.empty() && gpu_atomic_ok &&
+                gpu_cfg.rdom_strategy == RDomStrategy::AtomicParallel &&
+                dims.rvars.back().extent_est >= warp) {
+                // Law 4: Coalesce 1D row-histogram scatters (`hist_rows(bin(rx, y), y) += 1`) across
+                // `GPULane`/`GPUThread` along `rx` with hardware atomics and bind `y` to `GPUBlock`.
+                st.use_atomic = true;
+                const DimBound &rv0 = dims.rvars.back();
+                const bool use_lanes = gpu_cfg.use_gpu_lanes && target_supports_gpu_lanes(target, hw);
+                const int b1 = use_lanes ?
+                                   warp :
+                                   clamp_int(warp * 2, warp, (std::min)(max_threads, gtune.portable_gpu_max_workgroup));
+                std::string ro = make_unique_var("pg_ro", used_vars);
+                std::string ri = make_unique_var("pg_ri", used_vars);
+                st.splits.push_back({rv0.var, ro, ri, b1, TailStrategy::GuardWithIf, true});
+                for (size_t i = 0; i + 1 < dims.rvars.size(); ++i) {
+                    st.reorder_vars.push_back(dims.rvars[i].var);
+                }
+                st.reorder_vars.push_back(ri);
+                st.reorder_vars.push_back(ro);
+                st.reorder_vars.push_back(dims.pure_dims[0].var);
+                st.bindings.push_back({ri, use_lanes ? LoopAnnotation::GPULane : LoopAnnotation::GPUThread, true});
+                st.bindings.push_back({dims.pure_dims[0].var, LoopAnnotation::GPUBlock, false});
+                return;
+            }
             const int b1 = clamp_int(gpu_cfg.bx * gpu_cfg.by, warp, (std::min)(max_threads, gtune.portable_gpu_max_workgroup));
             std::string bx_var = make_unique_var("pg_bx", used_vars);
             std::string tx_var = make_unique_var("pg_tx", used_vars);

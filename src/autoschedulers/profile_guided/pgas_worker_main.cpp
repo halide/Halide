@@ -614,11 +614,7 @@ CandidateRunResult run_worker_single_evaluation(const Pipeline &p,
     }
 
     BudgetTimer deadline(req.worker_deadline_sec);
-    const SearchTuningConfig &stune = req.options.tuning.search;
-    const double per_cand_limit_sec = std::clamp(
-        req.worker_deadline_sec * stune.worker_per_cand_timeout_fraction,
-        stune.worker_per_cand_min_sec,
-        (std::max)(stune.worker_per_cand_min_sec, stune.worker_per_cand_max_sec));
+    const double per_cand_limit_sec = (std::max)(2.0, req.worker_deadline_sec - 0.15);
     ScopedCandidateWatchdog watchdog(per_cand_limit_sec);
     watchdog.begin_candidate();
 

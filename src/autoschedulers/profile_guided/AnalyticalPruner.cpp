@@ -893,10 +893,37 @@ void populate_compute_at_footprint(const FuncNode &node,
     }
 
     uint64_t alloc_x = fp.req_tx;
+    uint64_t alloc_y = fp.req_ty;
+    if (!spec.bound_extents.empty()) {
+        const std::vector<std::string> pargs = get_pure_storage_args(node);
+        uint64_t bound_extra = 1ULL;
+        bool has_bound_extra = false;
+        for (size_t d = 0; d < pargs.size(); ++d) {
+            uint64_t d_ext = dim_extent_u64(node, d);
+            for (const BoundExtentSpec &be : spec.bound_extents) {
+                if (be.dim_var == pargs[d] && be.extent > 0) {
+                    d_ext = (std::min)(d_ext, static_cast<uint64_t>(be.extent));
+                    if (d >= 2) {
+                        has_bound_extra = true;
+                    }
+                    break;
+                }
+            }
+            if (d == 0) {
+                alloc_x = (std::min)(alloc_x, d_ext);
+            } else if (d == 1) {
+                alloc_y = (std::min)(alloc_y, d_ext);
+            } else {
+                bound_extra = saturating_mul(bound_extra, d_ext);
+            }
+        }
+        if (has_bound_extra) {
+            eff_extra_ext = (std::min)(eff_extra_ext, bound_extra);
+        }
+    }
     if (spec.align_modulus > 1) {
         alloc_x = align_up(alloc_x, static_cast<uint64_t>(spec.align_modulus));
     }
-    uint64_t alloc_y = fp.req_ty;
     if (spec.fold_storage.has_value() && spec.fold_storage->factor > 0) {
         alloc_y = (std::min)(alloc_y, static_cast<uint64_t>(spec.fold_storage->factor));
     }
@@ -957,6 +984,41 @@ SubgraphFootprintPlan compute_subgraph_footprints(const ScheduleTree &candidate,
                 }
                 if (fp.req_box.size() >= 2) {
                     fp.req_box[1] = static_cast<int64_t>(ty);
+                }
+                if (!spec->stages.empty() && fp.req_box.size() >= 3) {
+                    const StageScheduleSpec &st0 = spec->stages[0];
+                    std::set<std::string> outer_task_vars;
+                    for (const LoopBinding &lb : st0.bindings) {
+                        if (lb.annotation == LoopAnnotation::GPUBlock ||
+                            lb.annotation == LoopAnnotation::Parallel) {
+                            outer_task_vars.insert(lb.var);
+                        }
+                    }
+                    for (int pass = 0; pass < 3; ++pass) {
+                        for (const FuseDirective &fd : st0.fuses) {
+                            if (outer_task_vars.count(fd.fused_var)) {
+                                outer_task_vars.insert(fd.var1);
+                                outer_task_vars.insert(fd.var2);
+                            }
+                        }
+                    }
+                    for (size_t d = 0; d < node.root_bounds.size() && d < fp.req_box.size(); ++d) {
+                        const std::string &vname = node.root_bounds[d].var;
+                        if (outer_task_vars.count(vname)) {
+                            fp.req_box[d] = 1;
+                            continue;
+                        }
+                        for (const SplitDirective &sp : st0.splits) {
+                            if (!sp.is_rvar && sp.old_var == vname && outer_task_vars.count(sp.outer_var)) {
+                                fp.req_box[d] = (std::min)(fp.req_box[d], static_cast<int64_t>((std::max)(1, sp.factor)));
+                                break;
+                            }
+                        }
+                    }
+                    fp.req_tx = static_cast<uint64_t>((std::max)(int64_t{1}, fp.req_box[0]));
+                    if (fp.req_box.size() >= 2) {
+                        fp.req_ty = static_cast<uint64_t>((std::max)(int64_t{1}, fp.req_box[1]));
+                    }
                 }
                 plan.root_funcs.push_back(f_idx);
             }
@@ -3113,12 +3175,17 @@ std::vector<ScheduleTree> filter_and_rank_candidates(std::vector<ScheduleTree> c
                                                      const HardwareProfile &hw,
                                                      int keep_top_k,
                                                      uint64_t memory_limit_bytes,
-                                                     const PGASTuningConfig &tuning) {
+                                                     const PGASTuningConfig &tuning,
+                                                     SubgraphPruneStats *stats_out) {
     const int k = (std::max)(1, keep_top_k);
     Subgraph fallback_sg;
     const Subgraph *sg = resolve_subgraph(dag, subgraph_id, &fallback_sg);
 
     std::vector<ScheduleTree> unique_inputs = deduplicate_candidates_by_hash(std::move(candidates));
+    if (stats_out != nullptr) {
+        *stats_out = SubgraphPruneStats{};
+        stats_out->unique_count = static_cast<int>(unique_inputs.size());
+    }
 
     std::vector<EvaluatedCandidate> feasible;
     feasible.reserve(unique_inputs.size());
@@ -3164,8 +3231,15 @@ std::vector<ScheduleTree> filter_and_rank_candidates(std::vector<ScheduleTree> c
         aslog(2) << "ProfileGuided [Phase 2]: subgraph " << subgraph_id
                  << " rejected " << cnt << " by " << rtag << "\n";
     }
+    if (stats_out != nullptr) {
+        stats_out->feasible_count = static_cast<int>(feasible.size());
+        stats_out->reject_histogram = reject_hist;
+    }
 
     if (feasible.empty()) {
+        if (stats_out != nullptr) {
+            stats_out->soft_fallback_used = true;
+        }
         return build_soft_bounded_fallback_candidates(
             unique_inputs, least_violating_rejected, dag, trace, subgraph_id,
             target, hw, k, memory_limit_bytes, tuning);
@@ -3183,6 +3257,9 @@ std::vector<ScheduleTree> filter_and_rank_candidates(std::vector<ScheduleTree> c
         std::vector<ScheduleTree> all_kept;
         all_kept.reserve(feasible.size());
         for (auto &ec : feasible) {
+            if (stats_out != nullptr) {
+                stats_out->selected_archetypes.push_back(ec.sig.coarse_archetype);
+            }
             all_kept.push_back(std::move(ec.tree));
         }
         return all_kept;
@@ -3196,6 +3273,9 @@ std::vector<ScheduleTree> filter_and_rank_candidates(std::vector<ScheduleTree> c
         aslog(2) << "ProfileGuided [Phase 2]: subgraph " << subgraph_id << " cand #" << pos
                  << " archetype=" << feasible[idx].sig.coarse_archetype
                  << " roofline_ms=" << (feasible[idx].roofline_ns * 1e-6) << "\n";
+        if (stats_out != nullptr) {
+            stats_out->selected_archetypes.push_back(feasible[idx].sig.coarse_archetype);
+        }
         result.push_back(std::move(feasible[idx].tree));
     }
     return result;

@@ -65,6 +65,7 @@ PGASOptions PGASOptions::parse(const AutoschedulerParams &params) {
     parser.parse("config", &opts.config_path);
     parser.parse("schedule_in", &opts.schedule_in_path);
     parser.parse("schedule_out", &opts.schedule_out_path);
+    parser.parse("report_out", &opts.report_out_path);
     parser.parse("budget_sec", &opts.budget_sec);
     parser.parse("profile_runs", &opts.profile_runs);
     parser.parse("warmup_runs", &opts.warmup_runs);

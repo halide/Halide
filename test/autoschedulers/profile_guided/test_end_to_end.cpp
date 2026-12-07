@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <string>
 
@@ -360,6 +361,10 @@ bool run_isolated_subgraph_wave_worker_test(const Target &target) {
     Buffer<float, 3> ref_out(128, 128, 3);
     ref_p.realize(ref_out, get_jit_target_from_environment());
 
+    const auto rep_path = std::filesystem::temp_directory_path() / "pgas_e2e_decision_report.json";
+    std::error_code ec;
+    std::filesystem::remove(rep_path, ec);
+
     Pipeline p_sched = make_multi_sg();
     AutoSchedulerResults res = p_sched.apply_autoscheduler(
         target,
@@ -368,10 +373,24 @@ bool run_isolated_subgraph_wave_worker_test(const Target &target) {
                              {"num_candidates", "6"},
                              {"profile_runs", "2"},
                              {"warmup_runs", "1"},
-                             {"sandbox_mode", "worker"}}));
+                             {"sandbox_mode", "worker"},
+                             {"report_out", rep_path.string()}}));
     if (res.schedule_source.empty()) {
         std::cerr << "Expected non-empty schedule_source on multi-subgraph wave worker test\n";
         return false;
+    }
+
+    {
+        std::ifstream rfs(rep_path);
+        std::string rtxt((std::istreambuf_iterator<char>(rfs)), std::istreambuf_iterator<char>());
+        std::filesystem::remove(rep_path, ec);
+        if (rtxt.find("\"schema_version\": 1") == std::string::npos ||
+            rtxt.find("\"phases\":") == std::string::npos ||
+            rtxt.find("\"subgraphs\":") == std::string::npos ||
+            rtxt.find("\"winner_funcs\":") == std::string::npos) {
+            std::cerr << "Missing expected sections in decision report JSON\n";
+            return false;
+        }
     }
 
     Buffer<float, 3> got_out(128, 128, 3);

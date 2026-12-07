@@ -3,6 +3,7 @@
 
 #include "DAGAnalyzer.h"
 #include "HardwareProfile.h"
+#include "PGASDecisionLog.h"
 #include "PGASOptions.h"
 #include "ScheduleTree.h"
 #include "TraceAnalyzer.h"
@@ -44,7 +45,8 @@ ScheduleTree run_tournament_and_refinement(const Pipeline &pipeline,
                                            std::string *summary_comment_out = nullptr,
                                            const ScheduleTree *lifted_schedule = nullptr,
                                            int num_lifted_touched = 0,
-                                           int num_nontrivial_funcs = 0);
+                                           int num_nontrivial_funcs = 0,
+                                           DecisionLog *decision_log = nullptr);
 
 }  // namespace PGAS
 }  // namespace Autoscheduler

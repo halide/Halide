@@ -962,14 +962,15 @@ Func find_cloned_func_by_index_or_name(Pipeline &cloned_full,
 // Remaps `candidate` onto `sub_dag` (treating synthetic `stand_in_names` as `ComputeInline`
 // while preserving any `.in(consumer)` shared-staging directives targeting consumers inside `sub_dag`).
 bool remap_candidate_to_isolated_subdag(const DAGInfo &sub_dag,
-                                        const std::set<std::string> &stand_in_names,
+                                        const std::map<std::string, std::string> &stand_in_to_orig,
                                         const ScheduleTree &candidate,
                                         ScheduleTree *sub_tree_out) {
     ScheduleTree sub_tree;
     sub_tree.funcs.reserve(sub_dag.nodes.size());
     for (const FuncNode &sub_node : sub_dag.nodes) {
-        const FuncScheduleSpec *orig = candidate.find_func(sub_node.name);
-        if (stand_in_names.count(sub_node.name) > 0) {
+        auto st_it = stand_in_to_orig.find(sub_node.name);
+        if (st_it != stand_in_to_orig.end()) {
+            const FuncScheduleSpec *orig = candidate.find_func(st_it->second);
             FuncScheduleSpec spec;
             spec.func_index = sub_node.topo_index;
             spec.func_name = sub_node.name;
@@ -981,7 +982,16 @@ bool remap_candidate_to_isolated_subdag(const DAGInfo &sub_dag,
             sub_tree.funcs.push_back(std::move(spec));
             continue;
         }
+        const FuncScheduleSpec *orig = candidate.find_func(sub_node.name);
         if (!orig) {
+            if (sub_node.is_wrapper && sub_node.producers.empty()) {
+                FuncScheduleSpec wrap_spec;
+                wrap_spec.func_index = sub_node.topo_index;
+                wrap_spec.func_name = sub_node.name;
+                wrap_spec.placement = PlacementKind::ComputeInline;
+                sub_tree.funcs.push_back(std::move(wrap_spec));
+                continue;
+            }
             return false;
         }
         FuncScheduleSpec spec = *orig;
@@ -1033,7 +1043,7 @@ bool try_build_isolated_subpipeline(Pipeline &cloned_full,
                                     DAGInfo *sub_dag_out,
                                     ScheduleTree *sub_tree_out,
                                     std::vector<ImageParam> *boundary_params_out,
-                                    std::set<std::string> *stand_in_names_out = nullptr) {
+                                    std::map<std::string, std::string> *stand_in_to_orig_out = nullptr) {
     if (isolated_subgraph_id < 0 ||
         isolated_subgraph_id >= static_cast<int>(dag.subgraphs.size())) {
         return false;
@@ -1064,7 +1074,8 @@ bool try_build_isolated_subpipeline(Pipeline &cloned_full,
     std::map<std::string, Function> cloned_env = build_environment(cloned_outs);
 
     std::vector<ImageParam> local_boundary_params;
-    std::set<std::string> stand_in_names;
+    std::set<std::string> stand_in_orig_names;
+    std::map<std::string, std::string> stand_in_to_orig;
     std::map<FunctionPtr, FunctionPtr> subst_map;
 
     for (int ext_idx : sg.external_producer_indices) {
@@ -1107,12 +1118,13 @@ bool try_build_isolated_subpipeline(Pipeline &cloned_full,
             stand_in(p_vars) = Tuple(tuple_vals);
         }
         subst_map.emplace(ext_fn.get_contents(), stand_in.function().get_contents());
-        stand_in_names.insert(ext_node.name);
+        stand_in_orig_names.insert(ext_node.name);
+        stand_in_to_orig[stand_in.name()] = ext_node.name;
     }
 
     if (!subst_map.empty()) {
         for (auto &[fname, fn_obj] : cloned_env) {
-            if (!stand_in_names.count(fname)) {
+            if (!stand_in_orig_names.count(fname)) {
                 fn_obj.substitute_calls(subst_map);
             }
         }
@@ -1124,11 +1136,11 @@ bool try_build_isolated_subpipeline(Pipeline &cloned_full,
         if (idx < 0 || static_cast<size_t>(idx) >= total_funcs) {
             return false;
         }
-        Func matched = find_cloned_func_by_index_or_name(
-            cloned_full, total_funcs, idx, dag.nodes[idx].name);
-        if (!matched.defined()) {
+        auto out_it = cloned_env.find(dag.nodes[idx].name);
+        if (out_it == cloned_env.end() || !out_it->second.get_contents().defined()) {
             return false;
         }
+        Func matched(out_it->second);
         const FuncNode &cut_node = dag.nodes[idx];
         const auto &m_args = matched.args();
         for (size_t d = 0; d < m_args.size() && d < cut_node.root_bounds.size(); ++d) {
@@ -1142,7 +1154,9 @@ bool try_build_isolated_subpipeline(Pipeline &cloned_full,
     Pipeline sub_pipe(sub_outputs);
     DAGInfo sub_dag = analyze_dag(sub_pipe, target, hw, tuning);
     for (FuncNode &sn : sub_dag.nodes) {
-        if (const FuncNode *orig_n = dag.find_node(sn.name)) {
+        auto st_it = stand_in_to_orig.find(sn.name);
+        const std::string &lookup_n = (st_it != stand_in_to_orig.end()) ? st_it->second : sn.name;
+        if (const FuncNode *orig_n = dag.find_node(lookup_n)) {
             if (orig_n->root_bounds.size() == sn.root_bounds.size()) {
                 sn.root_bounds = orig_n->root_bounds;
                 sn.estimated_root_points = orig_n->estimated_root_points;
@@ -1152,7 +1166,7 @@ bool try_build_isolated_subpipeline(Pipeline &cloned_full,
     }
 
     ScheduleTree sub_tree;
-    if (!remap_candidate_to_isolated_subdag(sub_dag, stand_in_names, candidate, &sub_tree)) {
+    if (!remap_candidate_to_isolated_subdag(sub_dag, stand_in_to_orig, candidate, &sub_tree)) {
         return false;
     }
 
@@ -1162,8 +1176,8 @@ bool try_build_isolated_subpipeline(Pipeline &cloned_full,
     if (boundary_params_out != nullptr) {
         *boundary_params_out = std::move(local_boundary_params);
     }
-    if (stand_in_names_out != nullptr) {
-        *stand_in_names_out = std::move(stand_in_names);
+    if (stand_in_to_orig_out != nullptr) {
+        *stand_in_to_orig_out = std::move(stand_in_to_orig);
     }
     return true;
 }
@@ -1576,6 +1590,11 @@ UniqueWinHandle create_worker_job_object(uint64_t memory_limit_bytes) {
 // Builds a failed `CandidateRunResult` from an abnormal Win32 worker exit code when no result file was written.
 CandidateRunResult format_win32_worker_crash_result(DWORD exit_code) {
     CandidateRunResult res;
+    if (exit_code == 3u) {
+        res.timed_out = true;
+        res.error_message = "Worker per-candidate watchdog timed out";
+        return res;
+    }
     // STATUS_NO_MEMORY (0xC0000017) or STATUS_COMMITMENT_LIMIT (0xC000012D)
     if (exit_code == 0xC0000017u || exit_code == 0xC000012Du) {
         res.out_of_memory = true;
@@ -2077,9 +2096,9 @@ void evaluate_batch_parallel_waves(const std::string &worker_bin,
 
         // Phase A: Wait until all workers in the wave finish `compile_jit` (or exit/timeout).
         const double compile_cap = std::clamp(
-            wave_rem * 0.78, stune.worker_per_cand_min_sec,
-            (std::max)(stune.worker_per_cand_min_sec, stune.worker_per_cand_max_sec + 2.0));
-        BudgetTimer compile_timer((std::min)(wave_rem - 0.3, compile_cap));
+            wave_rem - 0.35, stune.worker_per_cand_min_sec,
+            (std::max)(stune.worker_per_cand_min_sec, stune.worker_per_cand_max_sec + 6.0));
+        BudgetTimer compile_timer((std::max)(1.0, (std::min)(wave_rem - 0.3, compile_cap)));
         while (!compile_timer.expired(0.0)) {
             bool all_ready_or_done = true;
             for (auto &slot : slots) {
@@ -2293,6 +2312,10 @@ bool prepare_candidate_execution_pipeline(const Pipeline &pipeline,
     const bool use_isolated = try_build_isolated_subpipeline(
         cloned, dag, candidate, isolated_subgraph_id, base_target, hw, options.tuning,
         &isolated_pipe, &exec_out->isolated_dag, &exec_out->isolated_tree, &exec_out->boundary_params);
+    if (!use_isolated && isolated_subgraph_id >= 0) {
+        // Re-clone cleanly in case `try_build_isolated_subpipeline` partially substituted `cloned`.
+        cloned = clone_unscheduled_pipeline(pipeline);
+    }
 
     exec_out->active_pipe = use_isolated ? std::move(isolated_pipe) : std::move(cloned);
     const DAGInfo &active_dag = use_isolated ? exec_out->isolated_dag : dag;
@@ -2912,7 +2935,7 @@ std::vector<CandidateRunResult> evaluate_candidates_batch(
         Pipeline iso_pipe;
         DAGInfo iso_dag;
         std::vector<ImageParam> iso_boundary_params;
-        std::set<std::string> iso_stand_in_names;
+        std::map<std::string, std::string> iso_stand_in_to_orig;
         std::vector<ScheduleTree> iso_candidates;
         int eff_iso_id = isolated_subgraph_id;
 
@@ -2924,12 +2947,12 @@ std::vector<CandidateRunResult> evaluate_candidates_batch(
             ScheduleTree dummy_sub_tree;
             if (try_build_isolated_subpipeline(
                     cloned_src, dag, candidates[0], isolated_subgraph_id, clean_tgt, hw, options.tuning,
-                    &iso_pipe, &iso_dag, &dummy_sub_tree, &iso_boundary_params, &iso_stand_in_names)) {
+                    &iso_pipe, &iso_dag, &dummy_sub_tree, &iso_boundary_params, &iso_stand_in_to_orig)) {
                 iso_candidates.reserve(candidates.size());
                 bool all_remapped = true;
                 for (const ScheduleTree &c_tree : candidates) {
                     ScheduleTree mapped;
-                    if (!remap_candidate_to_isolated_subdag(iso_dag, iso_stand_in_names, c_tree, &mapped)) {
+                    if (!remap_candidate_to_isolated_subdag(iso_dag, iso_stand_in_to_orig, c_tree, &mapped)) {
                         all_remapped = false;
                         break;
                     }
@@ -2953,8 +2976,11 @@ std::vector<CandidateRunResult> evaluate_candidates_batch(
         const int phys_cores = hw.core_topology.performance_cores > 0 ?
                                    hw.core_topology.performance_cores :
                                    4;
-        const int max_workers = std::clamp(
+        int max_workers = std::clamp(
             options.tuning.search.parallel_compile_workers, 1, (std::max)(1, phys_cores / 2));
+        if (eff_iso_id < 0 && dag.nodes.size() >= 48) {
+            max_workers = (std::min)(max_workers, 2);
+        }
         if (max_workers >= 2 && active_cands.size() >= 2) {
             evaluate_batch_parallel_waves(
                 worker_bin, hlpipe_file.path, active_cands, target, hw, options,

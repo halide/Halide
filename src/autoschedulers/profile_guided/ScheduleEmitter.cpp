@@ -1012,7 +1012,7 @@ void append_stage_reshaping_and_bindings_cpp(const FuncScheduleSpec &spec,
             chain.push_back(".prefetch(" + func_cnames[p_it->second] + ", " +
                             vars.ref(pf.at_var, at_d->is_rvar) + ", " +
                             vars.ref(pf.from_var, from_d->is_rvar) + ", " +
-                            std::to_string(pf.offset) + ", ::Halide::PrefetchBoundStrategy::GuardWithIf)");
+                            std::to_string(pf.offset) + ", ::Halide::PrefetchBoundStrategy::NonFaulting)");
         }
     }
 }
@@ -1114,8 +1114,8 @@ void emit_func_placement_cpp(const FuncScheduleSpec &spec,
     }
 }
 
-// Emits chained single-equality `.specialize(min == M).specialize(extent == E)` C++ statements
-// on an output `Func` after its Stage 0 schedule directives.
+// Emits chained `.specialize(...)` C++ statements (exact small-extent equality and/or
+// vector-multiple divisibility) on an output `Func` after its Stage 0 schedule directives.
 void emit_func_specializations_cpp(const FuncScheduleSpec &spec,
                                    const SimFunc &sf,
                                    const std::string &fc,
@@ -1129,7 +1129,23 @@ void emit_func_specializations_cpp(const FuncScheduleSpec &spec,
              << "    if (!pg_obufs.empty()) {\n";
     bool first = true;
     for (const DimSpecializationSpec &ds : spec.specializations) {
-        if (ds.dim_index < 0 || ds.extent_val <= 0) {
+        if (ds.dim_index < 0) {
+            continue;
+        }
+        if (ds.modulus_val >= 2) {
+            const std::string d_ext = "pg_obufs[0].dim(" + std::to_string(ds.dim_index) + ").extent()";
+            const std::string cond = "(" + d_ext + " >= " + std::to_string(ds.modulus_val) + ") && ((" +
+                                     d_ext + " / " + std::to_string(ds.modulus_val) + ") * " +
+                                     std::to_string(ds.modulus_val) + " == " + d_ext + ")";
+            if (first) {
+                body_out << "        ::Halide::Stage pg_sp = " << fc << ".specialize(" << cond << ");\n";
+                first = false;
+            } else {
+                body_out << "        pg_sp = pg_sp.specialize(" << cond << ");\n";
+            }
+            continue;
+        }
+        if (ds.extent_val <= 0) {
             continue;
         }
         if (first) {
@@ -1165,7 +1181,8 @@ void emit_func_clone_in_cpp(const FuncScheduleSpec &spec,
     }
     for (const auto &[ci_ptr, cl_c] : clone_cnames) {
         const CloneInSpec &ci = *ci_ptr;
-        auto cons_it = name_to_pos.find(ci.consumer_func);
+        const std::string &anc_name = ci.anchor_func.empty() ? ci.consumer_func : ci.anchor_func;
+        auto cons_it = name_to_pos.find(anc_name);
         if (cons_it == name_to_pos.end() ||
             func_cnames[cons_it->second].empty() ||
             sim_funcs[cons_it->second].is_extern) {
@@ -1512,6 +1529,11 @@ std::string emit_schedule_source(const ScheduleTree &tree,
         for (const CloneInSpec &ci : spec.clone_in_specs) {
             if (!ci.consumer_func.empty()) {
                 if (auto it = name_to_pos.find(ci.consumer_func); it != name_to_pos.end()) {
+                    need_func[it->second] = true;
+                }
+            }
+            if (!ci.anchor_func.empty()) {
+                if (auto it = name_to_pos.find(ci.anchor_func); it != name_to_pos.end()) {
                     need_func[it->second] = true;
                 }
             }

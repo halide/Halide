@@ -157,15 +157,21 @@ void apply_gpu_root_tiling(FuncScheduleSpec &spec,
     std::string unrolled_tiny_outer;
 
     if (dims.pure_dims.size() >= 3) {
+        const bool specialized_back_c =
+            (node.is_output && dims.pure_dims.size() == 3 &&
+             gpu_cfg.coarsen_x <= 1 && gpu_cfg.coarsen_y <= 1 &&
+             gtune.specialize_max_const_extent > 0 &&
+             dims.pure_dims.back().extent_est >= 2 &&
+             dims.pure_dims.back().extent_est <= (std::min)(gtune.specialize_max_const_extent, reg_unroll_cap));
         if (dims.pure_dims[0].extent_est >= 2 &&
             dims.pure_dims[0].extent_est <= reg_unroll_cap &&
             dims.pure_dims[1].extent_est > dims.pure_dims[0].extent_est * 2) {
             inner_unroll_idx = 0;
             spatial0 = 1;
-        } else if ((dims.pure_dims.back().is_constant || node.has_interleaved_output_stride) &&
-                   dims.pure_dims.back().extent_est >= 2 &&
-                   dims.pure_dims.back().extent_est <= reg_unroll_cap &&
-                   (node.has_interleaved_output_stride || gpu_cfg.coarsen_x > 1)) {
+        } else if (((dims.pure_dims.back().is_constant || node.has_interleaved_output_stride || specialized_back_c) &&
+                    dims.pure_dims.back().extent_est >= 2 &&
+                    dims.pure_dims.back().extent_est <= reg_unroll_cap &&
+                    (node.has_interleaved_output_stride || specialized_back_c || gpu_cfg.coarsen_x > 1))) {
             inner_unroll_idx = static_cast<int>(dims.pure_dims.size()) - 1;
             spatial0 = 0;
         } else if (dims.pure_dims.size() >= 4 &&
@@ -307,7 +313,14 @@ void apply_gpu_root_tiling(FuncScheduleSpec &spec,
         txi_var = make_unique_var("pg_txi", used_vars);
         st.splits.push_back({dx.var, bx_var, tx_full, bx * cx, TailStrategy::GuardWithIf, false});
         st.splits.push_back({tx_full, tx_var, txi_var, cx, TailStrategy::GuardWithIf, false});
-        st.bindings.push_back({txi_var, LoopAnnotation::Unroll, false});
+        const bool can_vec_gpu_store =
+            (!is_contraction_epilogue && cy == 1 && (cx == 2 || cx == 4) &&
+             gpu_cfg.lattice_level == DominanceLatticeLevel::AllRoot &&
+             spatial0 == 0 && inner_unroll_idx < 0 && inner_serial_idx < 0 &&
+             node.stages.size() == 1 && !node.has_interleaved_output_stride &&
+             widest_output_type(node).bits() == 32 &&
+             (dx.extent_est % (bx * cx)) == 0);
+        st.bindings.push_back({txi_var, can_vec_gpu_store ? LoopAnnotation::Vectorize : LoopAnnotation::Unroll, false});
     } else {
         st.splits.push_back({dx.var, bx_var, tx_var, bx, TailStrategy::GuardWithIf, false});
     }
@@ -657,7 +670,7 @@ void populate_output_specializations(FuncScheduleSpec &spec,
         if (!db.is_constant && db.extent_est >= 1 &&
             db.extent_est <= gtune.specialize_max_const_extent) {
             spec.specializations.push_back(DimSpecializationSpec{
-                static_cast<int>(d), db.min_est, db.extent_est});
+                static_cast<int>(d), db.min_est, db.extent_est, 0});
             if (spec.specializations.size() >= 2) {
                 break;
             }
@@ -858,17 +871,28 @@ void apply_cpu_root_tiling(FuncScheduleSpec &spec,
         xo_var = vec_dim.var;
     }
 
-    // Always place `sec_idx` innermost when contiguous in memory (`sec_idx == 0` or interleaved
-    // output stride) to avoid strided gathers/scatters and cross-thread cache-line false sharing.
+    // Always place `sec_idx` innermost when contiguous in memory (`sec_idx == 0`, interleaved output
+    // stride, or small specialized output channel) to constant-fold `mux(c, ...)` and prevent outer
+    // channel loops from triggering $C\times$ recomputation of channel-independent producers.
     std::string co_var;
     std::string ci_var;
     std::string serial_inner_c;
-    const bool force_inner_sec = (sel.sec_idx == 0 || node.has_interleaved_output_stride);
+    const bool specialized_output_sec =
+        (node.is_output && dims.pure_dims.size() == 3 &&
+         gtune.specialize_max_const_extent > 0 && sel.sec_idx >= 0 &&
+         dims.pure_dims[sel.sec_idx].extent_est >= 2 &&
+         dims.pure_dims[sel.sec_idx].extent_est <= gtune.specialize_max_const_extent);
+    const bool force_inner_sec =
+        (sel.sec_idx == 0 || node.has_interleaved_output_stride);
     const bool do_inner_sec = (sel.sec_idx >= 0 && sel.sec_idx != y_idx &&
                                (force_inner_sec || cpu_cfg.inner_permute_non_stride1));
     if (do_inner_sec) {
         const int c_ext = static_cast<int>(dims.pure_dims[sel.sec_idx].extent_est);
-        if ((force_inner_sec || dims.pure_dims[sel.sec_idx].is_constant) && c_ext <= sel.reg_unroll_cap) {
+        const int c_unroll_cap = specialized_output_sec ?
+                                     (std::max)(gtune.specialize_max_const_extent, sel.reg_unroll_cap) :
+                                     sel.reg_unroll_cap;
+        if ((force_inner_sec || dims.pure_dims[sel.sec_idx].is_constant || specialized_output_sec) &&
+            c_ext <= c_unroll_cap) {
             co_var = make_unique_var("pg_co", used_vars);
             ci_var = make_unique_var("pg_ci", used_vars);
             st.splits.push_back({dims.pure_dims[sel.sec_idx].var, co_var, ci_var, c_ext, TailStrategy::GuardWithIf, false});
@@ -959,6 +983,9 @@ void apply_cpu_root_tiling(FuncScheduleSpec &spec,
 
     if (!ci_var.empty() && (sel.sec_idx == 0 || node.has_interleaved_output_stride)) {
         st.reorder_vars.push_back(ci_var);
+        if (!co_var.empty()) {
+            st.reorder_vars.push_back(co_var);
+        }
         if (!xi_var.empty()) {
             st.reorder_vars.push_back(xi_var);
         }
@@ -968,6 +995,9 @@ void apply_cpu_root_tiling(FuncScheduleSpec &spec,
         }
         if (!ci_var.empty()) {
             st.reorder_vars.push_back(ci_var);
+        }
+        if (!co_var.empty()) {
+            st.reorder_vars.push_back(co_var);
         }
     }
 
@@ -994,9 +1024,6 @@ void apply_cpu_root_tiling(FuncScheduleSpec &spec,
     }
     if (micro_tiled && !xo_var.empty()) {
         st.reorder_vars.push_back(xo_var);
-    }
-    if (!co_var.empty()) {
-        st.reorder_vars.push_back(co_var);
     }
 
     std::vector<std::string> outer_dims;

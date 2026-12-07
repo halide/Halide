@@ -9,6 +9,7 @@ add_autoscheduler(
     DAGAnalyzer.cpp
     HardwareProfile.cpp
     JsonParser.cpp
+    PGASDecisionLog.cpp
     PGASOptions.cpp
     PGASPlugin.cpp
     PGASTuningConfig.cpp

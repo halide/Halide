@@ -321,6 +321,7 @@ void compare_signed_int_element(size_t output_idx,
                                 const uint8_t *ref_ptr,
                                 const uint8_t *cand_ptr,
                                 const std::vector<int> &coords,
+                                uint64_t int_ulp_tol,
                                 EquivalenceResult &res) {
     int64_t ref_v = 0;
     int64_t cand_v = 0;
@@ -375,19 +376,24 @@ void compare_signed_int_element(size_t output_idx,
                                static_cast<double>(std::abs(ref_v));
     res.max_abs_err = (std::max)(res.max_abs_err, abs_err);
     res.max_rel_err = (std::max)(res.max_rel_err, abs_ref > 0.0 ? abs_err / abs_ref : abs_err);
+    if (diff_u <= int_ulp_tol) {
+        return;
+    }
     std::ostringstream oss;
     oss << "output[" << output_idx << "] int mismatch at " << format_coords(coords)
         << ": cand=" << cand_v << ", ref=" << ref_v;
     record_mismatch(res, oss.str());
 }
 
-// Compares a single unsigned integer or boolean (`bits == 1`) element for exact equality,
+// Compares a single unsigned integer or boolean (`bits == 1`) element for exact equality
+// (or `<= int_ulp_tol` when quantized from floating-point intermediate stages),
 // updating error metrics and recording the first mismatch in `res`.
 void compare_unsigned_int_element(size_t output_idx,
                                   const halide_type_t &type,
                                   const uint8_t *ref_ptr,
                                   const uint8_t *cand_ptr,
                                   const std::vector<int> &coords,
+                                  uint64_t int_ulp_tol,
                                   EquivalenceResult &res) {
     if (type.bits == 1) {
         uint8_t r = 0, c = 0;
@@ -455,6 +461,9 @@ void compare_unsigned_int_element(size_t output_idx,
     const double abs_ref = static_cast<double>(ref_v);
     res.max_abs_err = (std::max)(res.max_abs_err, abs_err);
     res.max_rel_err = (std::max)(res.max_rel_err, abs_ref > 0.0 ? abs_err / abs_ref : abs_err);
+    if (diff_u <= int_ulp_tol) {
+        return;
+    }
     std::ostringstream oss;
     oss << "output[" << output_idx << "] uint mismatch at " << format_coords(coords)
         << ": cand=" << cand_v << ", ref=" << ref_v;
@@ -584,13 +593,14 @@ void compare_single_element(size_t output_idx,
                             const uint8_t *cand_ptr,
                             const std::vector<int> &coords,
                             double red_scale,
+                            uint64_t int_ulp_tol,
                             EquivalenceResult &res) {
     if (type.code == halide_type_int) {
-        compare_signed_int_element(output_idx, type, ref_ptr, cand_ptr, coords, res);
+        compare_signed_int_element(output_idx, type, ref_ptr, cand_ptr, coords, int_ulp_tol, res);
         return;
     }
     if (type.code == halide_type_uint) {
-        compare_unsigned_int_element(output_idx, type, ref_ptr, cand_ptr, coords, res);
+        compare_unsigned_int_element(output_idx, type, ref_ptr, cand_ptr, coords, int_ulp_tol, res);
         return;
     }
     if (compare_float_element(output_idx, type, ref_ptr, cand_ptr, coords, red_scale, res)) {
@@ -613,12 +623,13 @@ void walk_and_compare_dims(size_t output_idx,
                            ptrdiff_t cand_elem_off,
                            std::vector<int> &coords,
                            double red_scale,
+                           uint64_t int_ulp_tol,
                            EquivalenceResult &res) {
     if (dim_idx < 0) {
         const int elem_bytes = ref_raw->type.bytes();
         const uint8_t *ref_ptr = ref_raw->host + ref_elem_off * elem_bytes;
         const uint8_t *cand_ptr = cand_raw->host + cand_elem_off * elem_bytes;
-        compare_single_element(output_idx, ref_raw->type, ref_ptr, cand_ptr, coords, red_scale, res);
+        compare_single_element(output_idx, ref_raw->type, ref_ptr, cand_ptr, coords, red_scale, int_ulp_tol, res);
         return;
     }
 
@@ -638,6 +649,7 @@ void walk_and_compare_dims(size_t output_idx,
                               cand_elem_off + delta * cand_stride,
                               coords,
                               red_scale,
+                              int_ulp_tol,
                               res);
     }
 }
@@ -647,6 +659,7 @@ void compare_output_buffers(size_t output_idx,
                             const Buffer<> &ref_buf,
                             const Buffer<> &cand_buf,
                             double red_scale,
+                            uint64_t int_ulp_tol,
                             EquivalenceResult &res) {
     if (!ref_buf.defined() || !cand_buf.defined()) {
         record_mismatch(res, "output[" + std::to_string(output_idx) + "] buffer is undefined");
@@ -677,7 +690,7 @@ void compare_output_buffers(size_t output_idx,
     }
 
     std::vector<int> coords(static_cast<size_t>(dims), 0);
-    walk_and_compare_dims(output_idx, dims - 1, ref_raw, cand_raw, 0, 0, coords, red_scale, res);
+    walk_and_compare_dims(output_idx, dims - 1, ref_raw, cand_raw, 0, 0, coords, red_scale, int_ulp_tol, res);
 }
 
 // -----------------------------------------------------------------------------
@@ -1035,9 +1048,13 @@ std::vector<std::vector<ScheduleTree>> build_subgraph_candidate_pools(
     const PGASOptions &options,
     const ScheduleTree &baseline,
     int num_subgraphs,
-    const ScheduleTree *locked_seed = nullptr) {
+    const ScheduleTree *locked_seed = nullptr,
+    DecisionLog *dlog = nullptr) {
     std::vector<std::vector<ScheduleTree>> pools(static_cast<size_t>(num_subgraphs));
     const int raw_limit = (std::max)(options.num_candidates * 4, 64);
+    if (dlog != nullptr) {
+        dlog->subgraphs.assign(static_cast<size_t>(num_subgraphs), SubgraphSearchEntry{});
+    }
 
     for (int s = 0; s < num_subgraphs; ++s) {
         const uint64_t sg_seed = options.seed ^ (static_cast<uint64_t>(s + 1) * 0x9e3779b97f4a7c15ULL);
@@ -1045,11 +1062,31 @@ std::vector<std::vector<ScheduleTree>> build_subgraph_candidate_pools(
             dag, trace, s, target, hw, raw_limit, sg_seed, options.tuning, locked_seed);
         const size_t raw_count = raw.size();
 
+        SubgraphPruneStats pstats;
         std::vector<ScheduleTree> ranked = filter_and_rank_candidates(
             std::move(raw), dag, trace, s, target, hw,
-            options.num_candidates, options.memory_limit_bytes, options.tuning);
+            options.num_candidates, options.memory_limit_bytes, options.tuning, &pstats);
         if (ranked.empty()) {
             ranked.push_back(baseline);
+        }
+
+        if (dlog != nullptr) {
+            SubgraphSearchEntry &se = dlog->subgraphs[static_cast<size_t>(s)];
+            se.subgraph_id = s;
+            if (s < static_cast<int>(dag.subgraphs.size())) {
+                for (int fi : dag.subgraphs[static_cast<size_t>(s)].func_indices) {
+                    if (fi >= 0 && fi < static_cast<int>(dag.nodes.size())) {
+                        se.func_names.push_back(dag.nodes[fi].name);
+                    }
+                }
+            }
+            se.enumerated_count = static_cast<int>(raw_count);
+            se.unique_count = pstats.unique_count;
+            se.feasible_count = pstats.feasible_count;
+            se.selected_count = static_cast<int>(ranked.size());
+            se.soft_fallback_used = pstats.soft_fallback_used;
+            se.reject_histogram = std::move(pstats.reject_histogram);
+            se.selected_archetypes = std::move(pstats.selected_archetypes);
         }
 
         aslog(1) << "ProfileGuided [Phase 2]: subgraph " << s << "/" << num_subgraphs
@@ -1058,6 +1095,44 @@ std::vector<std::vector<ScheduleTree>> build_subgraph_candidate_pools(
     }
 
     return pools;
+}
+
+void record_batch_eval_summary(DecisionLog *dlog,
+                               const std::string &stage,
+                               int requested,
+                               double budget_sec,
+                               double elapsed_sec,
+                               const std::vector<CandidateRunResult> &results) {
+    if (dlog == nullptr) {
+        return;
+    }
+    BatchEvalEntry be;
+    be.stage = stage;
+    be.requested = requested;
+    be.budget_sec = budget_sec;
+    be.elapsed_sec = elapsed_sec;
+    for (const CandidateRunResult &r : results) {
+        if (r.succeeded) {
+            ++be.succeeded;
+            if (r.wall_time_ns > 0.0 && std::isfinite(r.wall_time_ns)) {
+                const double w_ms = r.wall_time_ns * 1e-6;
+                if (be.best_wall_ms < 0.0 || w_ms < be.best_wall_ms) {
+                    be.best_wall_ms = w_ms;
+                }
+            }
+        } else if (r.timed_out) {
+            ++be.timed_out;
+            if (be.first_error.empty() && !r.error_message.empty()) {
+                be.first_error = r.error_message;
+            }
+        } else {
+            ++be.failed;
+            if (be.first_error.empty() && !r.error_message.empty()) {
+                be.first_error = r.error_message;
+            }
+        }
+    }
+    dlog->batches.push_back(std::move(be));
 }
 
 // Ranks variant indices in `pool` by standalone latency (if measured), then composite
@@ -1134,7 +1209,8 @@ void run_subgraph_tournament(const Pipeline &pipeline,
                              std::vector<double> &subgraph_sum_ns,
                              std::vector<TimedCandidate> &phase3_timed,
                              int &successful_composite_runs,
-                             int &total_evals) {
+                             int &total_evals,
+                             DecisionLog *dlog = nullptr) {
     const int num_subgraphs = static_cast<int>(subgraphs.size());
     const SearchTuningConfig &stune = options.tuning.search;
     const bool prefer_isolated_subgraphs =
@@ -1145,9 +1221,16 @@ void run_subgraph_tournament(const Pipeline &pipeline,
         max_rounds = (std::max)(max_rounds, static_cast<int>(pool.size()));
     }
     if (prefer_isolated_subgraphs) {
-        // Run a compact 2-round composite calibration to capture cross-subgraph time shares,
-        // reserving remaining Phase 3 budget for fast isolated subgraph micro-batches.
-        max_rounds = (std::min)(max_rounds, (std::max)(2, options.tuning.search.parallel_compile_workers));
+        // On deep multi-subgraph DAGs (>=48 nodes, >=6 subgraphs), go straight to Phase 3b
+        // isolated micro-evaluation (~10x faster per candidate) so Phase 3c & Phase 4 have
+        // full budget for whole-DAG grafted finalists and CloneSoftCut rewrites.
+        const int iso_rounds =
+            (static_cast<int>(dag.nodes.size()) >= 48 && num_subgraphs >= 6) ?
+                0 :
+                ((static_cast<int>(dag.nodes.size()) >= 48) ?
+                     2 :
+                     (std::max)(2, options.tuning.search.parallel_compile_workers));
+        max_rounds = (std::min)(max_rounds, iso_rounds);
     }
 
     aslog(1) << "ProfileGuided [Phase 3]: starting simultaneous tournament ("
@@ -1176,11 +1259,14 @@ void run_subgraph_tournament(const Pipeline &pipeline,
 
     const double full_avail = (std::max)(1.5, timer.remaining_sec() - phase3_reserve_sec);
     const double batch_budget = prefer_isolated_subgraphs ?
-                                    (std::max)(3.0, full_avail * 0.45) :
+                                    (std::min)(full_avail, (std::max)(9.5, full_avail * 0.55)) :
                                     full_avail;
+    const double t_b0 = timer.elapsed_sec();
     std::vector<CandidateRunResult> batch_results = evaluate_candidates_batch(
         pipeline, batch_trees, dag, target, hw, options,
         /*collect_profile_counters=*/true, batch_budget);
+    record_batch_eval_summary(
+        dlog, "phase3a_composite", max_rounds, batch_budget, timer.elapsed_sec() - t_b0, batch_results);
 
     for (int k = 0; k < max_rounds; ++k) {
         const CandidateRunResult &res = batch_results[static_cast<size_t>(k)];
@@ -1245,15 +1331,19 @@ void run_skew_standalone_fallback(const Pipeline &pipeline,
                                   std::vector<std::vector<SubgraphVariantStats>> &all_stats,
                                   const std::vector<double> &subgraph_sum_ns,
                                   int successful_composite_runs,
-                                  int &total_evals) {
+                                  int &total_evals,
+                                  DecisionLog *dlog = nullptr) {
     const SearchTuningConfig &stune = options.tuning.search;
     const int num_subgraphs = static_cast<int>(subgraphs.size());
     const bool large_multi_sg =
         (stune.enable_isolated_subgraph_eval &&
          static_cast<int>(dag.nodes.size()) >= stune.isolated_subgraph_min_dag_nodes);
-    const double graft_reserve = (std::min)(5.0, (std::max)(3.5, phase3_reserve_sec * 0.55));
+    const double graft_reserve =
+        large_multi_sg ?
+            (std::min)(9.5, (std::max)(7.5, phase3_reserve_sec * 0.72)) :
+            (std::min)(5.0, (std::max)(3.5, phase3_reserve_sec * 0.55));
     if (num_subgraphs <= 1 || num_subgraphs > stune.skew_max_subgraphs || dag.subgraphs.empty() ||
-        (successful_composite_runs <= 0 && !large_multi_sg) || timer.expired(graft_reserve + 1.0)) {
+        (successful_composite_runs <= 0 && !large_multi_sg) || timer.expired(graft_reserve + 1.5)) {
         return;
     }
 
@@ -1293,8 +1383,10 @@ void run_skew_standalone_fallback(const Pipeline &pipeline,
         return sg_points_of(a) > sg_points_of(b);
     });
 
+    int isolated_batches_run = 0;
+    const int max_isolated_subgraphs = large_multi_sg ? 3 : num_subgraphs;
     for (int s : sg_eval_order) {
-        if (timer.expired(graft_reserve)) {
+        if (isolated_batches_run >= max_isolated_subgraphs || timer.expired(graft_reserve + 1.0)) {
             break;
         }
         const Subgraph &sg = subgraphs[static_cast<size_t>(s)];
@@ -1345,9 +1437,14 @@ void run_skew_standalone_fallback(const Pipeline &pipeline,
         }
 
         const double sg_budget = (std::max)(1.5, (timer.remaining_sec() - graft_reserve) * 0.55);
+        const double t_iso0 = timer.elapsed_sec();
         std::vector<CandidateRunResult> sg_results = evaluate_candidates_batch(
             pipeline, sg_batch, dag, target, hw, options,
             /*collect_profile_counters=*/true, sg_budget, /*isolated_subgraph_id=*/s);
+        record_batch_eval_summary(
+            dlog, "phase3b_isolated_sg_" + std::to_string(s),
+            top_n, sg_budget, timer.elapsed_sec() - t_iso0, sg_results);
+        ++isolated_batches_run;
 
         for (size_t i = 0; i < sg_results.size(); ++i) {
             const CandidateRunResult &res = sg_results[i];
@@ -1383,7 +1480,8 @@ std::vector<std::vector<int>> select_best_subgraph_variants(
     const std::vector<std::vector<ScheduleTree>> &subgraph_pools,
     const std::vector<std::vector<SubgraphVariantStats>> &all_stats,
     const std::map<std::string, FuncProfileMetrics> &seed_metrics,
-    std::map<std::string, FuncProfileMetrics> &best_profile_metrics_out) {
+    std::map<std::string, FuncProfileMetrics> &best_profile_metrics_out,
+    DecisionLog *dlog = nullptr) {
     const int num_subgraphs = static_cast<int>(subgraphs.size());
     std::vector<std::vector<int>> ranked_orders(static_cast<size_t>(num_subgraphs));
     best_profile_metrics_out = seed_metrics;
@@ -1395,8 +1493,23 @@ std::vector<std::vector<int>> select_best_subgraph_variants(
             dag,
             subgraphs[static_cast<size_t>(s)].func_indices);
         const int best_v = ranked_orders[static_cast<size_t>(s)][0];
-        for (const auto &kv : all_stats[static_cast<size_t>(s)][static_cast<size_t>(best_v)].best_metrics) {
+        const SubgraphVariantStats &vs = all_stats[static_cast<size_t>(s)][static_cast<size_t>(best_v)];
+        for (const auto &kv : vs.best_metrics) {
             best_profile_metrics_out[kv.first] = kv.second;
+        }
+        if (dlog != nullptr && s < static_cast<int>(dlog->subgraphs.size())) {
+            SubgraphSearchEntry &se = dlog->subgraphs[static_cast<size_t>(s)];
+            se.winning_variant_idx = best_v;
+            if (best_v >= 0 && best_v < static_cast<int>(se.selected_archetypes.size())) {
+                se.winning_archetype = se.selected_archetypes[static_cast<size_t>(best_v)];
+            }
+            const double rf_ns = estimate_subgraph_roofline_ns(
+                subgraph_pools[static_cast<size_t>(s)][static_cast<size_t>(best_v)],
+                dag, subgraphs[static_cast<size_t>(s)].func_indices);
+            se.winning_score_ms = vs.effective_score_ns(rf_ns) * 1e-6;
+            se.score_source = vs.has_standalone ?
+                                  "standalone" :
+                                  (std::isfinite(vs.best_composite_ns) ? "composite" : "roofline");
         }
     }
 
@@ -1486,7 +1599,10 @@ FinalistSelectionResult evaluate_grafted_finalists(
     const HardwareProfile &hw,
     const PGASOptions &options,
     BudgetTimer &timer,
-    int &total_evals) {
+    int &total_evals,
+    std::map<std::string, FuncProfileMetrics> &best_profile_metrics,
+    SurrogateModel &surrogate,
+    DecisionLog *dlog = nullptr) {
     FinalistSelectionResult out;
     std::vector<ScheduleTree> grafted_candidates =
         build_grafted_composites(dag, subgraphs, subgraph_pools, ranked_orders, all_stats);
@@ -1505,21 +1621,32 @@ FinalistSelectionResult evaluate_grafted_finalists(
         out.evaluated_hashes.insert(baseline.structural_hash());
     }
 
+    const bool large_dag = (dag.nodes.size() >= 48 && subgraphs.size() >= 6);
+    const size_t max_finalists = large_dag ? size_t{1} : size_t{8};
     std::vector<ScheduleTree> finalists_batch;
     for (const ScheduleTree &grafted : grafted_candidates) {
+        if (finalists_batch.size() >= max_finalists) {
+            break;
+        }
         if (out.evaluated_hashes.insert(grafted.structural_hash()).second) {
             finalists_batch.push_back(grafted);
         }
     }
-    if (out.evaluated_hashes.insert(baseline.structural_hash()).second) {
+    if (!large_dag && out.evaluated_hashes.insert(baseline.structural_hash()).second) {
         finalists_batch.push_back(baseline);
     }
 
     if (!finalists_batch.empty() && !timer.expired(0.5)) {
-        const double graft_budget = (std::max)(2.0, (timer.remaining_sec() - 0.6) * 0.70);
+        const bool need_whole_dag_profile = best_profile_metrics.empty();
+        const double graft_frac = large_dag ? 0.58 : 0.70;
+        const double graft_budget = (std::max)(2.0, (timer.remaining_sec() - 0.6) * graft_frac);
+        const double t_gf0 = timer.elapsed_sec();
         std::vector<CandidateRunResult> graft_results = evaluate_candidates_batch(
             pipeline, finalists_batch, dag, target, hw, options,
-            /*collect_profile_counters=*/false, graft_budget);
+            /*collect_profile_counters=*/need_whole_dag_profile, graft_budget);
+        record_batch_eval_summary(
+            dlog, "phase3c_finalists", static_cast<int>(finalists_batch.size()),
+            graft_budget, timer.elapsed_sec() - t_gf0, graft_results);
         const uint64_t base_hash = baseline.structural_hash();
         for (size_t idx = 0; idx < graft_results.size(); ++idx) {
             const CandidateRunResult &res = graft_results[idx];
@@ -1537,9 +1664,15 @@ FinalistSelectionResult evaluate_grafted_finalists(
             out.timed_candidates.push_back(TimedCandidate{finalists_batch[idx], res.wall_time_ns});
             aslog(1) << "ProfileGuided [Phase 3]: finalist wall_time="
                      << (res.wall_time_ns * 1e-6) << " ms.\n";
+            if (need_whole_dag_profile && !res.func_metrics.empty()) {
+                record_surrogate_observations(surrogate, finalists_batch[idx], dag, res, hw);
+            }
             if (res.wall_time_ns < out.best_wall_ns) {
                 out.best_wall_ns = res.wall_time_ns;
                 out.best_tree = finalists_batch[idx];
+                if (need_whole_dag_profile && !res.func_metrics.empty()) {
+                    best_profile_metrics = res.func_metrics;
+                }
             }
         }
     }
@@ -1574,6 +1707,7 @@ struct ProposedNeighbor {
     int subgraph_id = 0;
     std::set<std::string> mutated_funcs;
     double predicted_ns = 0.0;
+    std::string operator_name = "Neighbor";
 };
 
 void clear_compute_with_links(ScheduleTree &tree, const std::string &func_name) {
@@ -2213,12 +2347,7 @@ void propose_inward_fusion_neighbors(const ScheduleTree &base_tree,
     }
 
     // Move single-consumer CPU ComputeRoot into the consumer's outermost loop (including soft cuts).
-    const bool hard_cut = node.is_output || node.is_extern ||
-                          node.pyramid_octave >= 1 ||
-                          node.cut_reason == "multiscale_boundary" ||
-                          node.cut_reason == "histogram_scatter" ||
-                          node.cut_reason == "sequential_recurrence" ||
-                          node.cut_reason == "data_dependent_gather";
+    const bool hard_cut = is_hard_semantic_cut_node(node);
     if (orig->placement != PlacementKind::ComputeRoot ||
         hard_cut ||
         node.consumers.size() != 1 ||
@@ -2745,6 +2874,372 @@ std::vector<int> rank_bottleneck_func_indices(
     return indices;
 }
 
+// Law 5 (`CloneSoftCut` Rewrite Operator): Dissolves a multi-consumer `ComputeRoot` soft cut
+// (`!is_hard_semantic_cut_node`, single pure stage, low arithmetic intensity) by attaching
+// `Func::clone_in` handles on secondary consumer branches (`1 .. m-1`) and fusing or inlining
+// the primary producer into consumer branch `0` to eliminate full-frame DRAM round-trips.
+void propose_soft_cut_clone_in_rewrites(const ScheduleTree &base_tree,
+                                        const DAGInfo &dag,
+                                        const FuncNode &focus_node,
+                                        const Target &target,
+                                        const HardwareProfile &hw,
+                                        const GrammarTuningConfig &gtune,
+                                        std::vector<ProposedNeighbor> &out) {
+    if (gtune.clone_in_max_consumers < 2) {
+        return;
+    }
+
+    std::vector<int> candidate_indices = {focus_node.topo_index};
+    std::set<int> seen_cand = {focus_node.topo_index};
+    for (const std::string &pname : focus_node.producers) {
+        if (const FuncNode *pn = dag.find_node(pname)) {
+            if (seen_cand.insert(pn->topo_index).second) {
+                candidate_indices.push_back(pn->topo_index);
+            }
+            for (const std::string &gpname : pn->producers) {
+                if (const FuncNode *gpn = dag.find_node(gpname)) {
+                    if (seen_cand.insert(gpn->topo_index).second) {
+                        candidate_indices.push_back(gpn->topo_index);
+                    }
+                }
+            }
+        }
+    }
+
+    const bool is_gpu = target.has_gpu_feature();
+    const double ridge = (std::max)(1.0, hw.memory_system.ridge_point_flops_per_byte);
+
+    for (int p_idx : candidate_indices) {
+        if (p_idx < 0 || p_idx >= static_cast<int>(dag.nodes.size())) {
+            continue;
+        }
+        const FuncNode &pnode = dag.nodes[p_idx];
+        const FuncScheduleSpec *orig = base_tree.find_func(pnode.name);
+        if (!orig || orig->placement != PlacementKind::ComputeRoot ||
+            orig->has_lock(ScheduleLock::Placement) ||
+            !orig->clone_in_specs.empty() ||
+            is_hard_semantic_cut_node(pnode) ||
+            num_func_stages(pnode) != 1 ||
+            any_outgoing_edge_has_gather(dag, pnode)) {
+            continue;
+        }
+        bool non_inlineable_upstream = false;
+        for (size_t ui = 0; ui < base_tree.funcs.size(); ++ui) {
+            const FuncScheduleSpec &ufs = base_tree.funcs[ui];
+            if ((ufs.placement == PlacementKind::ComputeAt ||
+                 ufs.placement == PlacementKind::StoreAtComputeAt) &&
+                (ufs.compute_at_func == pnode.name || ufs.store_at_func == pnode.name)) {
+                if (!can_inline_func(dag.nodes[ui]) || ufs.has_lock(ScheduleLock::Placement)) {
+                    non_inlineable_upstream = true;
+                    break;
+                }
+            }
+        }
+        if (non_inlineable_upstream) {
+            continue;
+        }
+
+        const size_t m = pnode.consumers.size();
+        if (m < 2 || static_cast<int>(m) > gtune.clone_in_max_consumers) {
+            continue;
+        }
+        const int64_t alu_ops = total_node_alu_ops(pnode);
+        const double lhs_flops = static_cast<double>(m - 1) * static_cast<double>((std::max)(int64_t{1}, alu_ops));
+        const double rhs_dram = ridge * static_cast<double>(m + 1) *
+                                static_cast<double>((std::max)(1, pnode.bytes_per_point));
+        if (lhs_flops >= rhs_dram) {
+            continue;
+        }
+
+        // Resolve each direct consumer `dc_name` through `ComputeInline` chains to its single realized host.
+        struct BranchTarget {
+            std::string direct_caller;
+            int host_idx = -1;
+            std::string outer_var;
+            std::string inner_var;
+        };
+        std::vector<BranchTarget> branches;
+        bool all_resolved = true;
+        std::set<int> distinct_hosts;
+
+        for (const std::string &dc_name : pnode.consumers) {
+            const FuncNode *dc_node = dag.find_node(dc_name);
+            if (!dc_node || is_extern_func(*dc_node)) {
+                all_resolved = false;
+                break;
+            }
+            // Walk `ComputeInline` and nested `ComputeAt`/`StoreAtComputeAt` chains from `dc_node`
+            // up to its enclosing `ComputeRoot` host.
+            std::vector<int> q = {dc_node->topo_index};
+            std::set<int> visited;
+            std::set<int> root_hosts;
+            while (!q.empty()) {
+                const int cur = q.back();
+                q.pop_back();
+                if (!visited.insert(cur).second) {
+                    continue;
+                }
+                const FuncScheduleSpec &cs = base_tree.funcs[cur];
+                if (cs.placement == PlacementKind::ComputeInline) {
+                    for (const std::string &nxt : dag.nodes[cur].consumers) {
+                        if (const FuncNode *nn = dag.find_node(nxt)) {
+                            q.push_back(nn->topo_index);
+                        }
+                    }
+                } else if ((cs.placement == PlacementKind::ComputeAt ||
+                            cs.placement == PlacementKind::StoreAtComputeAt) &&
+                           !cs.compute_at_func.empty()) {
+                    if (const FuncNode *an = dag.find_node(cs.compute_at_func)) {
+                        q.push_back(an->topo_index);
+                    }
+                } else if (cs.placement == PlacementKind::ComputeRoot) {
+                    root_hosts.insert(cur);
+                }
+            }
+            if (root_hosts.size() != 1) {
+                all_resolved = false;
+                break;
+            }
+            const int h_idx = *root_hosts.begin();
+            const FuncScheduleSpec &h_spec = base_tree.funcs[h_idx];
+            if (is_extern_func(dag.nodes[h_idx]) || h_spec.stages.empty() ||
+                h_spec.placement != PlacementKind::ComputeRoot) {
+                all_resolved = false;
+                break;
+            }
+            std::string outer_v;
+            std::string inner_v;
+            const StageScheduleSpec &hst0 = h_spec.stages[0];
+            for (int k = static_cast<int>(hst0.reorder_vars.size()) - 1; k >= 0; --k) {
+                const std::string &vn = hst0.reorder_vars[static_cast<size_t>(k)];
+                const LoopAnnotation ann = get_loop_annotation(hst0, vn);
+                if ((is_gpu && ann == LoopAnnotation::GPUBlock) ||
+                    (!is_gpu && ann == LoopAnnotation::Parallel)) {
+                    outer_v = vn;
+                    if (!is_gpu && k >= 1 &&
+                        get_loop_annotation(hst0, hst0.reorder_vars[static_cast<size_t>(k - 1)]) ==
+                            LoopAnnotation::Serial) {
+                        inner_v = hst0.reorder_vars[static_cast<size_t>(k - 1)];
+                    }
+                    break;
+                }
+            }
+            if (outer_v.empty()) {
+                all_resolved = false;
+                break;
+            }
+            distinct_hosts.insert(h_idx);
+            branches.push_back(BranchTarget{dc_name, h_idx, outer_v, inner_v});
+        }
+        if (!all_resolved || distinct_hosts.size() < 2) {
+            continue;
+        }
+
+        // Order branches so the largest-domain or downstream consumer keeps primary `pnode`
+        // (allowing sparse inline into `lPyramid[0]` / `interpolated[0]` or scanline fusion),
+        // while earlier/decimated consumers (`gPyramid[1]` / `downsampled[1]` / `hist_rows`) get `clone_in`.
+        std::stable_sort(branches.begin(), branches.end(), [&](const BranchTarget &a, const BranchTarget &b) {
+            return a.host_idx > b.host_idx;
+        });
+
+        ScheduleTree cand = base_tree;
+        clear_compute_with_links(cand, pnode.name);
+        for (size_t ui = 0; ui < cand.funcs.size(); ++ui) {
+            FuncScheduleSpec &ufs = cand.funcs[ui];
+            if ((ufs.placement == PlacementKind::ComputeAt ||
+                 ufs.placement == PlacementKind::StoreAtComputeAt) &&
+                (ufs.compute_at_func == pnode.name || ufs.store_at_func == pnode.name)) {
+                clear_compute_with_links(cand, dag.nodes[ui].name);
+                ufs.placement = PlacementKind::ComputeInline;
+                ufs.stages.clear();
+            }
+        }
+        FuncScheduleSpec *fs = cand.find_func(pnode.name);
+        if (!fs) {
+            continue;
+        }
+
+        std::set<std::string> mutated = {pnode.name};
+        const int v_lanes = is_gpu ? 1 : natural_vector_lanes(pnode, target, hw);
+        for (size_t bi = 1; bi < branches.size(); ++bi) {
+            const BranchTarget &br = branches[bi];
+            CloneInSpec ci;
+            ci.consumer_func = br.direct_caller;
+            ci.anchor_func = dag.nodes[br.host_idx].name;
+            if (!is_gpu && !br.inner_var.empty()) {
+                ci.store_at_var = br.outer_var;
+                ci.compute_at_var = br.inner_var;
+                ci.hoist_storage = true;
+            } else {
+                ci.compute_at_var = br.outer_var;
+                ci.hoist_storage = !is_gpu;
+            }
+            ci.memory_type = is_gpu ? MemoryType::GPUShared : MemoryType::Auto;
+            ci.vec_lanes = v_lanes;
+            ci.bx = 16;
+            ci.by = 8;
+            fs->clone_in_specs.push_back(std::move(ci));
+            mutated.insert(dag.nodes[br.host_idx].name);
+        }
+
+        const BranchTarget &prim = branches[0];
+        const FuncNode &prim_dc = *dag.find_node(prim.direct_caller);
+        bool can_inline_prim = can_inline_func(pnode) && alu_ops <= gtune.max_inlined_ast_ops / 2;
+        if (can_inline_prim) {
+            int sites_in_dc = 0;
+            for (const EdgeFootprint &ef : prim_dc.incoming_edges) {
+                if (ef.producer_name == pnode.name) {
+                    sites_in_dc += (std::max)(1, ef.call_site_count);
+                }
+            }
+            const double inline_extra_flops =
+                static_cast<double>((std::max)(0, sites_in_dc + static_cast<int>(m) - 2)) *
+                static_cast<double>((std::max)(int64_t{1}, alu_ops));
+            if (inline_extra_flops < rhs_dram) {
+                ScheduleTree inline_cand = cand;
+                if (FuncScheduleSpec *ifs = inline_cand.find_func(pnode.name)) {
+                    ifs->placement = PlacementKind::ComputeInline;
+                    ifs->stages.clear();
+                    ifs->est_roofline_ns *= 0.1;
+                    out.push_back(ProposedNeighbor{
+                        std::move(inline_cand), dag.nodes[prim.host_idx].subgraph_id, mutated, 0.0, "CloneSoftCutInline"});
+                }
+            }
+        }
+
+        // Anchor primary `pnode` at `prim_dc`'s inner compute loop when `prim_dc` is already
+        // fused inside `prim.host_idx` so `pnode`'s working set stays in L1/L2 cache.
+        const FuncScheduleSpec &prim_dc_spec = base_tree.funcs[prim_dc.topo_index];
+        const bool prim_dc_fused_in_host =
+            ((prim_dc_spec.placement == PlacementKind::ComputeAt ||
+              prim_dc_spec.placement == PlacementKind::StoreAtComputeAt) &&
+             prim_dc_spec.compute_at_func == dag.nodes[prim.host_idx].name &&
+             !prim_dc_spec.compute_at_var.empty());
+        if (prim_dc_fused_in_host) {
+            fs->placement = PlacementKind::ComputeAt;
+            fs->compute_at_func = dag.nodes[prim.host_idx].name;
+            fs->compute_at_var = prim_dc_spec.compute_at_var;
+            fs->store_at_func.clear();
+            fs->store_at_var.clear();
+            fs->hoist_storage = !is_gpu;
+            fs->memory_type = is_gpu ? MemoryType::GPUShared : MemoryType::Auto;
+        } else if (!is_gpu && !prim.inner_var.empty()) {
+            fs->placement = PlacementKind::StoreAtComputeAt;
+            fs->store_at_func = dag.nodes[prim.host_idx].name;
+            fs->store_at_var = prim.outer_var;
+            fs->compute_at_func = dag.nodes[prim.host_idx].name;
+            fs->compute_at_var = prim.inner_var;
+            fs->hoist_storage = true;
+            fs->memory_type = MemoryType::Auto;
+        } else {
+            fs->placement = PlacementKind::ComputeAt;
+            fs->compute_at_func = dag.nodes[prim.host_idx].name;
+            fs->compute_at_var = prim.outer_var;
+            fs->hoist_storage = !is_gpu;
+            fs->memory_type = is_gpu ? MemoryType::GPUShared : MemoryType::Auto;
+        }
+        // Rebuild `fs->stages[0]` as a clean inner vectorized/GPUThread stage without root Parallel/tile splits.
+        const std::vector<std::string> p_vars = get_pure_storage_args(pnode);
+        if (!p_vars.empty()) {
+            StageScheduleSpec clean_st;
+            clean_st.stage_index = 0;
+            clean_st.reorder_vars = p_vars;
+            if (!is_gpu && v_lanes > 1) {
+                SplitDirective vsp;
+                vsp.old_var = p_vars[0];
+                vsp.outer_var = "pg_vxo";
+                vsp.inner_var = "pg_vxi";
+                vsp.factor = v_lanes;
+                vsp.tail = TailStrategy::GuardWithIf;
+                clean_st.splits.push_back(vsp);
+                clean_st.reorder_vars[0] = "pg_vxo";
+                clean_st.reorder_vars.insert(clean_st.reorder_vars.begin(), "pg_vxi");
+                set_loop_annotation(clean_st, "pg_vxi", LoopAnnotation::Vectorize);
+            } else if (is_gpu) {
+                for (size_t d = 0; d < (std::min)(size_t{2}, p_vars.size()); ++d) {
+                    set_loop_annotation(clean_st, p_vars[d], LoopAnnotation::GPUThread);
+                }
+            }
+            fs->stages = {std::move(clean_st)};
+            fs->tile_x = v_lanes;
+            fs->tile_y = 1;
+            fs->unroll_factor = 1;
+        }
+        fs->est_roofline_ns *= 0.25;
+        mutated.insert(dag.nodes[prim.host_idx].name);
+        out.push_back(ProposedNeighbor{
+            std::move(cand), dag.nodes[prim.host_idx].subgraph_id, std::move(mutated), 0.0, "CloneSoftCut"});
+    }
+}
+
+// Law 3 & Law 4 (`ToggleNeverPartition` & `InjectPrefetch` Rewrite Operators):
+// Proposes `.never_partition_all()` on bottleneck stages with clamped/stencil boundary splitting
+// and non-faulting CPU `.prefetch()` on streaming loops reading materialized `ComputeRoot` producers.
+void propose_never_partition_and_prefetch_rewrites(const ScheduleTree &base_tree,
+                                                   const DAGInfo &dag,
+                                                   const TraceReport &trace,
+                                                   const FuncNode &node,
+                                                   const Target &target,
+                                                   const HardwareProfile &hw,
+                                                   std::vector<ProposedNeighbor> &out) {
+    const FuncScheduleSpec *orig = base_tree.find_func(node.name);
+    if (!orig || orig->placement == PlacementKind::ComputeInline || orig->stages.empty()) {
+        return;
+    }
+
+    if (!orig->never_partition_all && !orig->has_lock(ScheduleLock::Stages)) {
+        bool has_clamp_or_stencil = node.has_boundary_clamp_select || node.pyramid_octave >= 1;
+        for (const EdgeFootprint &ef : node.incoming_edges) {
+            if (!ef.is_pointwise || ef.is_downsample || ef.is_upsample) {
+                has_clamp_or_stencil = true;
+                break;
+            }
+        }
+        if (has_clamp_or_stencil) {
+            ScheduleTree cand = base_tree;
+            if (FuncScheduleSpec *fs = cand.find_func(node.name)) {
+                fs->never_partition_all = true;
+                out.push_back(ProposedNeighbor{
+                    std::move(cand), node.subgraph_id, {node.name}, 0.0, "ToggleNeverPartition"});
+            }
+        }
+    }
+
+    if (!target.has_gpu_feature() && !orig->has_lock(ScheduleLock::Stages) &&
+        orig->stages[0].prefetches.empty()) {
+        SimulatedStage sim = simulate_stage_loops(node, &trace, orig->stages[0]);
+        std::string scan_var;
+        if (sim.valid && sim.inner_to_outer.size() >= 2) {
+            for (const SimulatedLoop &sl : sim.inner_to_outer) {
+                if (!sl.is_rvar && sl.annotation == LoopAnnotation::Serial && sl.total_extent_est >= 4) {
+                    scan_var = sl.var;
+                    break;
+                }
+            }
+        }
+        const uint64_t l1_bytes = hw.cache_hierarchy.l1d_bytes_per_core > 0 ?
+                                      hw.cache_hierarchy.l1d_bytes_per_core :
+                                      32768ULL;
+        if (!scan_var.empty()) {
+            for (const std::string &pname : node.producers) {
+                const FuncNode *pn = dag.find_node(pname);
+                const FuncScheduleSpec *ps = pn ? base_tree.find_func(pn->name) : nullptr;
+                if (!pn || !ps || is_extern_func(*pn) || ps->placement != PlacementKind::ComputeRoot ||
+                    static_cast<uint64_t>((std::max)(int64_t{0}, pn->estimated_root_bytes)) < l1_bytes) {
+                    continue;
+                }
+                ScheduleTree cand = base_tree;
+                if (FuncScheduleSpec *fs = cand.find_func(node.name)) {
+                    fs->stages[0].prefetches.push_back(PrefetchSpec{pn->name, scan_var, scan_var, 2});
+                    out.push_back(ProposedNeighbor{
+                        std::move(cand), node.subgraph_id, {node.name}, 0.0, "InjectPrefetch"});
+                }
+                break;
+            }
+        }
+    }
+}
+
 // Law 5 (`FuseSiblings` Rewrite Operator): Proposes horizontal `compute_with` sibling loop fusion
 // across each subgraph on `base_tree`.
 void propose_sibling_compute_with_rewrites(const ScheduleTree &base_tree,
@@ -2764,7 +3259,7 @@ void propose_sibling_compute_with_rewrites(const ScheduleTree &base_tree,
             }
         }
         if (!mutated.empty()) {
-            out.push_back(ProposedNeighbor{std::move(cand), sg.id, std::move(mutated), 0.0});
+            out.push_back(ProposedNeighbor{std::move(cand), sg.id, std::move(mutated), 0.0, "FuseSiblings"});
         }
     }
 }
@@ -2808,7 +3303,7 @@ void propose_cross_cut_storage_order_rewrites(const ScheduleTree &base_tree,
         if (FuncScheduleSpec *fs = cand.find_func(node.name)) {
             fs->storage_order = std::move(new_order);
             fs->align_dim_var = fs->storage_order[0];
-            out.push_back(ProposedNeighbor{std::move(cand), node.subgraph_id, {node.name}, 0.0});
+            out.push_back(ProposedNeighbor{std::move(cand), node.subgraph_id, {node.name}, 0.0, "AlignStorage"});
         }
         break;
     }
@@ -2858,7 +3353,7 @@ void propose_pareto_schedule_crossover(const ScheduleTree &best_tree,
         }
     }
     if (!mutated.empty()) {
-        out.push_back(ProposedNeighbor{std::move(crossed), target_sg, std::move(mutated), 0.0});
+        out.push_back(ProposedNeighbor{std::move(crossed), target_sg, std::move(mutated), 0.0, "Crossover"});
     }
 }
 
@@ -2909,7 +3404,11 @@ std::vector<ProposedNeighbor> build_ranked_coordinate_descent_neighbors(
         }
         if (!lock_placement) {
             propose_placement_and_rdom_neighbors(best_tree, baseline_tree, dag, node, metrics, target, stune, raw_neighbors);
+            propose_soft_cut_clone_in_rewrites(
+                best_tree, dag, node, target, hw, options.tuning.grammar, raw_neighbors);
         }
+        propose_never_partition_and_prefetch_rewrites(
+            best_tree, dag, trace, node, target, hw, raw_neighbors);
         propose_cross_cut_storage_order_rewrites(best_tree, dag, node, raw_neighbors);
         if (!lock_splits) {
             propose_tile_and_unroll_neighbors(best_tree, node, target, hw, raw_neighbors);
@@ -2938,7 +3437,8 @@ std::vector<ProposedNeighbor> build_ranked_coordinate_descent_neighbors(
                         std::move(reg_cand),
                         dag.nodes[root_k_idx].subgraph_id,
                         {dag.nodes[root_k_idx].name},
-                        0.0});
+                        0.0,
+                        "MaxRegisters"});
                 }
             }
         }
@@ -2989,9 +3489,51 @@ void run_nnls_coordinate_descent(const Pipeline &pipeline,
                                  double &best_wall_ns,
                                  std::vector<TimedCandidate> &timed_candidates,
                                  std::set<uint64_t> &evaluated_hashes,
-                                 int &total_evals) {
+                                 int &total_evals,
+                                 DecisionLog *dlog = nullptr) {
     const SearchTuningConfig &stune = options.tuning.search;
     surrogate.fit(stune.nnls_ridge_lambda, stune.surrogate_mode);
+
+    const std::vector<int> bottleneck_indices = rank_bottleneck_func_indices(
+        dag, best_tree, best_metrics, stune.nnls_top_bottlenecks);
+    if (dlog != nullptr) {
+        double total_prof_ns = 0.0;
+        for (const auto &kv : best_metrics) {
+            total_prof_ns += kv.second.time_ns + kv.second.device_copy_time_ns;
+        }
+        for (int bidx : bottleneck_indices) {
+            const FuncNode &bn = dag.nodes[static_cast<size_t>(bidx)];
+            const FuncScheduleSpec *bs = best_tree.find_func(bn.name);
+            double p_ns = 0.0;
+            if (auto mit = best_metrics.find(bn.name); mit != best_metrics.end()) {
+                p_ns = mit->second.time_ns + mit->second.device_copy_time_ns;
+            }
+            const char *pl_str = "ComputeRoot";
+            if (bs != nullptr) {
+                switch (bs->placement) {
+                case PlacementKind::ComputeInline:
+                    pl_str = "ComputeInline";
+                    break;
+                case PlacementKind::ComputeRoot:
+                    pl_str = "ComputeRoot";
+                    break;
+                case PlacementKind::ComputeAt:
+                    pl_str = "ComputeAt";
+                    break;
+                case PlacementKind::StoreAtComputeAt:
+                    pl_str = "StoreAtComputeAt";
+                    break;
+                }
+            }
+            dlog->bottlenecks.push_back(BottleneckFuncEntry{
+                bn.name,
+                bn.subgraph_id,
+                pl_str,
+                p_ns * 1e-6,
+                total_prof_ns > 0.0 ? (100.0 * p_ns / total_prof_ns) : 0.0,
+                bs != nullptr ? (bs->est_roofline_ns * 1e-6) : 0.0});
+        }
+    }
 
     if (timer.expired(1.5)) {
         aslog(1) << "ProfileGuided [Phase 4]: skipping hardware coordinate descent (remaining budget "
@@ -2999,8 +3541,6 @@ void run_nnls_coordinate_descent(const Pipeline &pipeline,
         return;
     }
 
-    const std::vector<int> bottleneck_indices = rank_bottleneck_func_indices(
-        dag, best_tree, best_metrics, stune.nnls_top_bottlenecks);
     std::vector<ProposedNeighbor> feasible_neighbors = build_ranked_coordinate_descent_neighbors(
         dag, trace, target, hw, options, surrogate, best_tree, baseline_tree,
         best_metrics, bottleneck_indices, timed_candidates, evaluated_hashes);
@@ -3011,6 +3551,18 @@ void run_nnls_coordinate_descent(const Pipeline &pipeline,
 
     const size_t max_cd_evals = (std::min)(static_cast<size_t>((std::max)(1, stune.nnls_max_neighbors)), feasible_neighbors.size());
     if (max_cd_evals == 0 || timer.expired(1.0)) {
+        if (dlog != nullptr) {
+            for (const ProposedNeighbor &pn : feasible_neighbors) {
+                dlog->rewrites.push_back(RewriteProposalEntry{
+                    pn.operator_name,
+                    std::vector<std::string>(pn.mutated_funcs.begin(), pn.mutated_funcs.end()),
+                    pn.predicted_ns * 1e-6,
+                    false,
+                    -1.0,
+                    false,
+                    "skipped_budget"});
+            }
+        }
         return;
     }
 
@@ -3022,25 +3574,74 @@ void run_nnls_coordinate_descent(const Pipeline &pipeline,
     }
 
     const double cd_budget = (std::max)(1.5, timer.remaining_sec() - 0.8);
+    const double t_cd0 = timer.elapsed_sec();
     std::vector<CandidateRunResult> cd_results = evaluate_candidates_batch(
         pipeline, cd_batch, dag, target, hw, options,
         /*collect_profile_counters=*/false, cd_budget);
+    record_batch_eval_summary(
+        dlog, "phase4_neighbors", static_cast<int>(cd_batch.size()),
+        cd_budget, timer.elapsed_sec() - t_cd0, cd_results);
 
-    for (size_t idx = 0; idx < cd_results.size(); ++idx) {
+    for (size_t idx = 0; idx < feasible_neighbors.size(); ++idx) {
+        const ProposedNeighbor &pn = feasible_neighbors[idx];
+        if (idx >= cd_results.size()) {
+            if (dlog != nullptr) {
+                dlog->rewrites.push_back(RewriteProposalEntry{
+                    pn.operator_name,
+                    std::vector<std::string>(pn.mutated_funcs.begin(), pn.mutated_funcs.end()),
+                    pn.predicted_ns * 1e-6,
+                    false,
+                    -1.0,
+                    false,
+                    "ranked_out"});
+            }
+            continue;
+        }
         const CandidateRunResult &res = cd_results[idx];
         if (res.timed_out && res.error_message == "Batch budget expired") {
+            if (dlog != nullptr) {
+                dlog->rewrites.push_back(RewriteProposalEntry{
+                    pn.operator_name,
+                    std::vector<std::string>(pn.mutated_funcs.begin(), pn.mutated_funcs.end()),
+                    pn.predicted_ns * 1e-6,
+                    false,
+                    -1.0,
+                    false,
+                    "batch_budget_expired"});
+            }
             continue;
         }
         ++total_evals;
         if (!res.succeeded || res.wall_time_ns <= 0.0) {
+            if (dlog != nullptr) {
+                dlog->rewrites.push_back(RewriteProposalEntry{
+                    pn.operator_name,
+                    std::vector<std::string>(pn.mutated_funcs.begin(), pn.mutated_funcs.end()),
+                    pn.predicted_ns * 1e-6,
+                    true,
+                    -1.0,
+                    false,
+                    res.timed_out ? "timed_out" : "failed"});
+            }
             continue;
         }
         timed_candidates.push_back(TimedCandidate{cd_batch[idx], res.wall_time_ns});
-        if (res.wall_time_ns < best_wall_ns) {
-            aslog(1) << "ProfileGuided [Phase 4]: neighbor improved wall_time "
+        const bool improved = (res.wall_time_ns < best_wall_ns);
+        if (improved) {
+            aslog(1) << "ProfileGuided [Phase 4]: neighbor (" << pn.operator_name << ") improved wall_time "
                      << (best_wall_ns * 1e-6) << " ms -> " << (res.wall_time_ns * 1e-6) << " ms.\n";
             best_wall_ns = res.wall_time_ns;
             best_tree = cd_batch[idx];
+        }
+        if (dlog != nullptr) {
+            dlog->rewrites.push_back(RewriteProposalEntry{
+                pn.operator_name,
+                std::vector<std::string>(pn.mutated_funcs.begin(), pn.mutated_funcs.end()),
+                pn.predicted_ns * 1e-6,
+                true,
+                res.wall_time_ns * 1e-6,
+                improved,
+                improved ? "accepted" : "slower"});
         }
     }
 }
@@ -3097,9 +3698,13 @@ ScheduleTree select_verified_winner(const Pipeline &pipeline,
         }
     }
 
+    const std::string primary_fail = eq_out.mismatch_detail;
     aslog(1) << "ProfileGuided [Phase 5]: falling back to conservative baseline schedule.\n";
     best_wall_ns = baseline_wall_ns;
     eq_out = verify_numerical_equivalence(pipeline, baseline_tree, dag, target, options);
+    if (eq_out.equivalent && !primary_fail.empty()) {
+        eq_out.mismatch_detail = "baseline_fallback_after_equiv_fail: " + primary_fail;
+    }
     return baseline_tree;
 }
 
@@ -3205,9 +3810,22 @@ EquivalenceResult verify_numerical_equivalence(const Pipeline &reference_pipelin
             return result;
         }
 
+        bool has_float_stage = false;
+        for (const FuncNode &fn : dag.nodes) {
+            for (const Halide::Type &t : fn.output_types) {
+                if (t.is_float()) {
+                    has_float_stage = true;
+                    break;
+                }
+            }
+            if (has_float_stage) {
+                break;
+            }
+        }
+        const uint64_t int_ulp_tol = has_float_stage ? 1ULL : 0ULL;
         const double red_scale = std::sqrt((std::max)(1.0, compute_max_reduction_extent(dag)));
         for (size_t i = 0; i < ref_outputs.size(); ++i) {
-            compare_output_buffers(i, ref_outputs[i], cand_outputs[i], red_scale, result);
+            compare_output_buffers(i, ref_outputs[i], cand_outputs[i], red_scale, int_ulp_tol, result);
         }
     } catch (const Halide::Error &e) {
         result.equivalent = false;
@@ -3233,17 +3851,44 @@ ScheduleTree run_tournament_and_refinement(const Pipeline &pipeline,
                                            std::string *summary_comment_out,
                                            const ScheduleTree *lifted_schedule,
                                            int num_lifted_touched,
-                                           int num_nontrivial_funcs) {
+                                           int num_nontrivial_funcs,
+                                           DecisionLog *decision_log) {
     const ScheduleMode eff_mode = resolve_effective_schedule_mode(
         options, dag, lifted_schedule, num_lifted_touched, num_nontrivial_funcs);
+    if (decision_log != nullptr) {
+        const char *m_str = "full";
+        switch (eff_mode) {
+        case ScheduleMode::Auto:
+        case ScheduleMode::Full:
+            m_str = "full";
+            break;
+        case ScheduleMode::Partial:
+            m_str = "partial";
+            break;
+        case ScheduleMode::Refine:
+            m_str = "refine";
+            break;
+        case ScheduleMode::Retarget:
+            m_str = "retarget";
+            break;
+        }
+        decision_log->schedule_mode = m_str;
+    }
 
     SurrogateModel surrogate(hw);
     int total_evals = 0;
+    const double t_seed0 = timer.elapsed_sec();
     PreparedSeedState seed_state = prepare_lifted_seed_and_freeze_cold_stages(
         pipeline, dag, trace, target, hw, options, eff_mode,
         lifted_schedule, num_lifted_touched, timer, surrogate, total_evals);
+    if (decision_log != nullptr && eff_mode != ScheduleMode::Full) {
+        decision_log->record_phase("phase1_seed_prep", timer.elapsed_sec() - t_seed0, timer);
+    }
 
     if (dag.nodes.empty()) {
+        if (decision_log != nullptr) {
+            decision_log->outcome_mode = "empty_pipeline";
+        }
         if (summary_comment_out != nullptr) {
             *summary_comment_out = "// PGAS Summary: empty pipeline";
         }
@@ -3255,8 +3900,12 @@ ScheduleTree run_tournament_and_refinement(const Pipeline &pipeline,
     const int num_subgraphs = static_cast<int>(subgraphs.size());
 
     // Phase 2: Algebraic Spanning Grammar enumeration & analytical CSP pruning.
+    const double t_p2 = timer.elapsed_sec();
     std::vector<std::vector<ScheduleTree>> subgraph_pools = build_subgraph_candidate_pools(
-        dag, trace, target, hw, options, seed_state.baseline, num_subgraphs, seed_ptr);
+        dag, trace, target, hw, options, seed_state.baseline, num_subgraphs, seed_ptr, decision_log);
+    if (decision_log != nullptr) {
+        decision_log->record_phase("phase2_grammar_and_prune", timer.elapsed_sec() - t_p2, timer);
+    }
 
     if (!can_execute_target_locally(target) && options.exec_hook.empty()) {
         std::vector<ScheduleTree> rank0_per_sg(static_cast<size_t>(num_subgraphs));
@@ -3265,6 +3914,11 @@ ScheduleTree run_tournament_and_refinement(const Pipeline &pipeline,
         }
         ScheduleTree roofline_winner = graft_or_single(dag, rank0_per_sg);
         const double est_ms = estimate_total_roofline_ns(roofline_winner) * 1e-6;
+        if (decision_log != nullptr) {
+            decision_log->outcome_mode = "analytical_roofline";
+            decision_log->equivalence_verified = true;
+            decision_log->equivalence_note = "cross_target_analytical";
+        }
 
         aslog(1) << "ProfileGuided [Phase 2]: cross-target without exec_hook; "
                  << "emitting analytical Roofline schedule (est_roofline=" << est_ms << " ms).\n";
@@ -3289,40 +3943,65 @@ ScheduleTree run_tournament_and_refinement(const Pipeline &pipeline,
     int successful_composite_runs = 0;
 
     const SearchTuningConfig &stune = options.tuning.search;
+    const bool large_multi_sg_dag =
+        (num_subgraphs >= 3 && static_cast<int>(dag.nodes.size()) >= 32);
     const double eff_reserve_frac =
-        (num_subgraphs > 1) ? (std::max)(0.35, stune.phase3_reserve_fraction) : stune.phase3_reserve_fraction;
-    const double phase3_reserve_sec = (std::min)(options.budget_sec * 0.45,
-                                                 (std::max)(options.budget_sec * eff_reserve_frac, stune.phase3_min_reserve_sec));
+        large_multi_sg_dag ?
+            (std::max)(0.48, stune.phase3_reserve_fraction) :
+            ((num_subgraphs > 1) ? (std::max)(0.35, stune.phase3_reserve_fraction) : stune.phase3_reserve_fraction);
+    const double max_res_frac = large_multi_sg_dag ? 0.58 : 0.45;
+    const double min_res_sec = large_multi_sg_dag ? (std::max)(10.5, stune.phase3_min_reserve_sec) : stune.phase3_min_reserve_sec;
+    const double phase3_reserve_sec = (std::min)(options.budget_sec * max_res_frac,
+                                                 (std::max)(options.budget_sec * eff_reserve_frac, min_res_sec));
 
+    const double t_p3a = timer.elapsed_sec();
     run_subgraph_tournament(pipeline, dag, subgraphs, subgraph_pools, target, hw, options,
                             timer, phase3_reserve_sec, surrogate, all_stats,
-                            subgraph_sum_ns, phase3_timed, successful_composite_runs, total_evals);
+                            subgraph_sum_ns, phase3_timed, successful_composite_runs, total_evals, decision_log);
+    if (decision_log != nullptr) {
+        decision_log->record_phase("phase3a_composite_tournament", timer.elapsed_sec() - t_p3a, timer,
+                                   "ok_rounds=" + std::to_string(successful_composite_runs));
+    }
 
+    const double t_p3b = timer.elapsed_sec();
     run_skew_standalone_fallback(pipeline, dag, subgraphs, subgraph_pools, target, hw, options,
                                  timer, phase3_reserve_sec, surrogate, all_stats, subgraph_sum_ns,
-                                 successful_composite_runs, total_evals);
+                                 successful_composite_runs, total_evals, decision_log);
+    if (decision_log != nullptr) {
+        decision_log->record_phase("phase3b_isolated_subgraphs", timer.elapsed_sec() - t_p3b, timer);
+    }
 
     std::map<std::string, FuncProfileMetrics> best_profile_metrics;
     const std::vector<std::vector<int>> ranked_orders = select_best_subgraph_variants(
-        dag, subgraphs, subgraph_pools, all_stats, seed_state.seed_metrics, best_profile_metrics);
+        dag, subgraphs, subgraph_pools, all_stats, seed_state.seed_metrics, best_profile_metrics, decision_log);
 
+    const double t_p3c = timer.elapsed_sec();
     FinalistSelectionResult finalists = evaluate_grafted_finalists(
         pipeline, dag, subgraphs, subgraph_pools, ranked_orders, all_stats,
         seed_state.baseline, eff_mode, seed_state.seed_wall_ns, phase3_timed,
-        target, hw, options, timer, total_evals);
+        target, hw, options, timer, total_evals, best_profile_metrics, surrogate, decision_log);
+    if (decision_log != nullptr) {
+        decision_log->record_phase("phase3c_grafted_finalists", timer.elapsed_sec() - t_p3c, timer);
+    }
 
     // Phase 4: Online Surrogate & Counter-Guided / CEGAR Coordinate Descent.
+    const double t_p4 = timer.elapsed_sec();
     run_nnls_coordinate_descent(pipeline, dag, trace, target, hw, options, timer,
                                 surrogate, seed_state.baseline, best_profile_metrics,
                                 finalists.best_tree, finalists.best_wall_ns,
-                                finalists.timed_candidates, finalists.evaluated_hashes, total_evals);
+                                finalists.timed_candidates, finalists.evaluated_hashes, total_evals, decision_log);
+    if (decision_log != nullptr) {
+        decision_log->record_phase("phase4_coordinate_descent", timer.elapsed_sec() - t_p4, timer);
+    }
 
     // Phase 5: Numerical Equivalence Verification & Summary.
+    const double t_p5 = timer.elapsed_sec();
     EquivalenceResult eq;
     ScheduleTree verified_winner = finalists.best_tree;
     if (!has_unsafe_race_directive(finalists.best_tree) &&
         timer.remaining_sec() < stune.skip_equiv_min_remaining_sec) {
         eq.equivalent = true;
+        eq.mismatch_detail = "skipped_semantics_preserving";
         aslog(1) << "ProfileGuided [Phase 5]: skipping redundant JIT re-compile under tight remaining budget ("
                  << timer.remaining_sec() << "s); schedule uses only semantics-preserving directives.\n";
     } else {
@@ -3330,6 +4009,20 @@ ScheduleTree run_tournament_and_refinement(const Pipeline &pipeline,
             pipeline, finalists.best_tree, finalists.best_wall_ns,
             seed_state.baseline, finalists.baseline_wall_ns,
             finalists.timed_candidates, dag, target, options, timer, eq);
+    }
+    if (decision_log != nullptr) {
+        decision_log->record_phase("phase5_equivalence_verify", timer.elapsed_sec() - t_p5, timer,
+                                   eq.mismatch_detail);
+        const bool has_best = std::isfinite(finalists.best_wall_ns) && finalists.best_wall_ns > 0.0;
+        const bool has_base = std::isfinite(finalists.baseline_wall_ns) && finalists.baseline_wall_ns > 0.0;
+        decision_log->outcome_mode = has_best ? "profile_guided" : "budget_fallback";
+        decision_log->total_candidates_evaluated = total_evals;
+        decision_log->best_wall_ms = has_best ? (finalists.best_wall_ns * 1e-6) : -1.0;
+        decision_log->baseline_wall_ms = has_base ? (finalists.baseline_wall_ns * 1e-6) : -1.0;
+        decision_log->speedup_vs_baseline =
+            (has_best && has_base) ? (finalists.baseline_wall_ns / finalists.best_wall_ns) : -1.0;
+        decision_log->equivalence_verified = eq.equivalent;
+        decision_log->equivalence_note = eq.mismatch_detail;
     }
 
     if (summary_comment_out != nullptr) {

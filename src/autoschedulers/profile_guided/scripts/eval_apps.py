@@ -255,6 +255,7 @@ def generate_eval_cmakelists(
                     ]
                 )
             elif sched == "pgas":
+                report_posix = f"{cache_posix}/{app.name}_pgas.report.json"
                 lines.extend(
                     [
                         f"add_halide_library({lib_name} FROM {app.name}_gen.generator",
@@ -265,7 +266,8 @@ def generate_eval_cmakelists(
                             f"    PARAMS autoscheduler.budget_sec={budget_sec} "
                             f"autoscheduler.num_candidates={num_candidates} "
                             f"{cfg_clause}"
-                            f'"autoscheduler.cache_dir={cache_posix}" {extra_str}'
+                            f'"autoscheduler.cache_dir={cache_posix}" '
+                            f'"autoscheduler.report_out={report_posix}" {extra_str}'
                         ),
                         f"    REGISTRATION {reg_var}",
                         ")",

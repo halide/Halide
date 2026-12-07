@@ -64,6 +64,7 @@ add_executable(
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/DAGAnalyzer.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/HardwareProfile.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/JsonParser.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/PGASDecisionLog.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/PGASOptions.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/PGASTuningConfig.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/RuleGenerator.cpp

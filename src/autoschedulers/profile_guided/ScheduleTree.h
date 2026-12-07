@@ -123,7 +123,8 @@ struct SharedStageInSpec {
 };
 
 struct CloneInSpec {
-    std::string consumer_func;
+    std::string consumer_func;  // Direct AST caller passed to `Func::clone_in(consumer)`
+    std::string anchor_func;    // Realized ancestor `Func` hosting `compute_at` / `store_at` (empty => `consumer_func`)
     std::string compute_at_var;
     std::string store_at_var;
     bool hoist_storage = false;
@@ -137,6 +138,7 @@ struct DimSpecializationSpec {
     int dim_index = 0;
     int64_t min_val = 0;
     int64_t extent_val = 1;
+    int modulus_val = 0;  // >= 2 specializes `(dim.extent() / M) * M == dim.extent()`
 };
 
 struct FuncScheduleSpec {

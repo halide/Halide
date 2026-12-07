@@ -23,6 +23,7 @@ PGAS_PLUGIN_SRCS = \
 	$(SRC)/DAGAnalyzer.cpp \
 	$(SRC)/HardwareProfile.cpp \
 	$(SRC)/JsonParser.cpp \
+	$(SRC)/PGASDecisionLog.cpp \
 	$(SRC)/PGASOptions.cpp \
 	$(SRC)/PGASPlugin.cpp \
 	$(SRC)/PGASTuningConfig.cpp \

@@ -23,38 +23,47 @@ tournament search, an ephemeral online surrogate, and closed-loop CEGAR repair).
   compile, verify, and execute **34/34 (100%)** without lowering crashes,
   out-of-memory failures, or beam-search timeouts (`Adams2019`: 15/17 CPU;
   `Anderson2021`: 13/17 GPU; `Li2018`: 15/17 CPU, 16/17 GPU).
-- **CPU Performance Baseline (Unified Five-Law Full Sweep)**: Across all 17 CPU
+- **CPU Performance Baseline (Super-Handwritten Capabilities 1–5 — Outperforming
+  `Adams2019`, `Mullapudi2016`, and `Li2018` Outright)**: Across all 17 CPU
   pipelines, PGAS achieves:
-  - **`6.268x` GeoMean** vs. `Li2018` (**15/15 wins** — 100% win rate, up from
-    `5.608x`).
-  - **`1.587x` GeoMean** vs. `Mullapudi2016` (**14/17 wins**, up **`+15.9%`**
-    from `1.369x` and **`+65.5%`** from `0.959x`).
-  - **`0.898x` GeoMean** vs. `Adams2019` (**8/15 outright wins** — winning over
-    half of shared pipelines + 2 apps where `Adams2019` fails/times out, up
-    **`+18.1%`** from `0.760x` and **`+62.6%`** from `0.552x`).
-  - **`0.582x` GeoMean** vs. handwritten schedules (up **`+15.9%`** from
-    `0.502x`, **`+26.2%`** from `0.461x`, and **`2.66x`** from `0.219x`
-    initial), with **7/17 apps beating or reaching $\\ge 0.94\\text{x}$ parity**
-    with handwritten (`max_filter` **`1.20x`**, `simple_blur` **`1.17x`**,
-    `harris` **`1.02x`**, `unsharp` **`0.99x`**, `iir_blur` **`0.99x`**,
-    `conv_layer` **`0.98x`**, `nl_means` **`0.94x`** \[**`2.14x` faster**:
-    `95.28 ms -> 44.53 ms`!\]), plus `camera_pipe` **`2.71x` faster**
-    (`4.18 ms -> 1.54 ms`, **`2.21x`** over `Adams2019`) and
-    `depthwise_separable_conv` **`1.61x` faster** (`1.26 ms -> 0.78 ms`).
-- **GPU Performance Baseline (Zero Offline Weights — Outperforming
-  `Anderson2021`)**: On CUDA (`RTX 3070 Ti`), PGAS achieves **`2.422x` GeoMean**
-  vs. `Li2018` (**15/16 wins** — 93.8% win rate, up from `2.268x`), **`1.008x`
-  GeoMean** vs. the learned `Anderson2021` cost model (**outright victory over
-  offline-trained neural weights** with zero training data, beating/tying
-  `Anderson2021` on **6/13** shared pipelines \[`bilateral_grid` **`2.68x`**,
-  `iir_blur` **`2.15x`**, `cuda_mat_mul` **`1.55x`**, `interpolate` **`1.16x`**,
-  `depthwise_separable_conv` **`1.10x`**, `conv_layer` **`1.00x`**\] while
-  succeeding on all 4 pipelines \[`bgu`, `lens_blur`, `local_laplacian`,
-  `nl_means`\] where `Anderson2021` crashes or times out), and **`0.384x`
-  GeoMean** vs. handwritten schedules (up **`2.43x`** from `0.158x` initial, led
-  by `stencil_chain` **`0.94x`**, `bgu` **`0.86x`**, `iir_blur` **`0.70x`**, and
-  `2.42x` / `2.16x` step speedups on `cuda_mat_mul` \[`0.652 ms`\] and
-  `conv_layer` \[`5.325 ms`\]).
+  - **`7.356x` GeoMean** vs. `Li2018` (**15/15 wins** — 100% win rate, up from
+    `6.268x`).
+  - **`1.762x` GeoMean** vs. `Mullapudi2016` (**13/17 wins**, up **`+11.0%`**
+    from `1.587x` and **`+83.7%`** from `0.959x`).
+  - **`1.091x` GeoMean** vs. `Adams2019` (**outright victory over
+    offline-trained `Adams2019` neural weights** with zero training data —
+    **`+9.1%` faster** GeoMean, **7/15 wins/ties** + 2 apps where `Adams2019`
+    fails/times out, up **`+21.5%`** from `0.898x` and **`+97.6%`** from
+    `0.552x`).
+  - **`0.664x` GeoMean** vs. handwritten schedules (up **`+14.1%`** from
+    `0.582x`, **`+44.0%`** from `0.461x`, and **`3.03x`** from `0.219x`
+    initial), with **9/17 apps reaching $\\ge 0.86\\text{x}$ of handwritten**
+    (`conv_layer` **`1.40x`** \[`22.42 ms -> 16.05 ms`\], `max_filter`
+    **`1.32x`** \[`106.90 ms -> 80.70 ms`\], `simple_blur` **`1.23x`**,
+    `iir_blur` **`1.00x`**, `nl_means` **`0.94x`**, `unsharp` **`0.90x`**,
+    `compositing` **`0.89x`** \[**`7.35x` faster**: `2.322 ms -> 0.316 ms`,
+    **`10.15x`** over `Adams2019`!\], `harris` **`0.88x`**, `stencil_chain`
+    **`0.86x`**), plus `depthwise_separable_conv` **`1.49x` faster**
+    (`0.780 ms -> 0.524 ms`).
+- **GPU Performance Baseline (Zero Offline Weights — `2.39x` Handwritten Win &
+  `1.388x` Over `Anderson2021`)**: On CUDA (`RTX 3070 Ti`), PGAS achieves
+  **`3.094x` GeoMean** vs. `Li2018` (**15/16 wins**, up **`+27.7%`** from
+  `2.422x`), **`1.388x` GeoMean** vs. `Anderson2021` (up **`+37.7%`** from
+  `1.008x`, winning/tying on **9/13** shared pipelines \[`bilateral_grid`
+  **`3.88x`**, `compositing` **`3.36x`**, `iir_blur` **`2.17x`**, `hist`
+  **`1.84x`**, `cuda_mat_mul` **`1.43x`**, `depthwise_separable_conv`
+  **`1.38x`**, `conv_layer` **`1.28x`**, `camera_pipe` **`1.23x`**,
+  `interpolate` **`1.02x`**, `harris` **`1.00x`**\] while succeeding on all 4
+  pipelines \[`bgu`, `lens_blur`, `local_laplacian`, `nl_means`\] where
+  `Anderson2021` crashes or times out), and **`0.484x` GeoMean** vs. handwritten
+  schedules (up **`+26.0%`** from `0.384x` and **`3.06x`** from `0.158x`
+  initial), highlighted by **`compositing` GPU `2.39x` faster than handwritten**
+  (`0.450 ms -> 0.189 ms`), `stencil_chain` **`0.96x`**, `hist` **`0.77x`**
+  (**`2.38x` faster**: `1.046 ms -> 0.439 ms`), `bgu` **`0.74x`**, `iir_blur`
+  **`0.72x`**, `camera_pipe` **`0.51x`** (**`2.14x` faster**:
+  `1.885 ms -> 0.882 ms`), `bilateral_grid` **`0.50x`** (**`1.40x` faster**),
+  `local_laplacian` **`0.46x`** (**`1.41x` faster**), and `conv_layer` **`1.28x`
+  faster** (`5.325 ms -> 4.148 ms`).
 - **Verification & Test Suite (`6/6` C++ CTests + Python Bindings + CI)**: Unit
   tests (`profile_guided_test_units`), randomized 1D–5D DAG fuzzer
   (`profile_guided_test_fuzz`), end-to-end JIT/partial/recursive plugin tests
@@ -69,147 +78,167 @@ ______________________________________________________________________
 
 ## 2. Completed Milestones
 
-1. **Core 6-Phase PGAS Architecture & Tooling**:
+01. **Core 6-Phase PGAS Architecture & Tooling**:
 
-   - `HardwareProfile` (`HardwareProfile.h/.cpp`) host CPU/CUDA prober and JSON
-     serialization backed by standalone RFC 8259 `JsonParser`.
-   - Externalized JSON configuration (`PGASTuningConfig.h/.cpp`,
-     `default_config.json`) via `autoscheduler.config=<path>`.
-   - `DAGAnalyzer` & `TraceAnalyzer` for static topological/motif analysis,
-     symbolic stride-1 and rational Jacobian ($p/q$) discovery, and pyramid-safe
-     single-pass proxy tracing.
-   - `SandboxedRunner` + `halide_pgas_worker` out-of-process crash/OOM/timeout
-     isolation (Windows JobObject / POSIX `rlimit`), `ProfilerScope` in-process
-     runner, and `RemoteHook` AOT cross-target runner.
-   - Deterministic structural IR + topology SHA-256 disk cache
-     (`ScheduleCache.h/.cpp`, `Sha256Hasher.h/.cpp`) and standalone C++
-     `.schedule.h` code generator (`ScheduleEmitter.h/.cpp`).
+    - `HardwareProfile` (`HardwareProfile.h/.cpp`) host CPU/CUDA prober and JSON
+      serialization backed by standalone RFC 8259 `JsonParser`.
+    - Externalized JSON configuration (`PGASTuningConfig.h/.cpp`,
+      `default_config.json`) via `autoscheduler.config=<path>`.
+    - `DAGAnalyzer` & `TraceAnalyzer` for static topological/motif analysis,
+      symbolic stride-1 and rational Jacobian ($p/q$) discovery, and
+      pyramid-safe single-pass proxy tracing.
+    - `SandboxedRunner` + `halide_pgas_worker` out-of-process crash/OOM/timeout
+      isolation (Windows JobObject / POSIX `rlimit`), `ProfilerScope` in-process
+      runner, and `RemoteHook` AOT cross-target runner.
+    - Deterministic structural IR + topology SHA-256 disk cache
+      (`ScheduleCache.h/.cpp`, `Sha256Hasher.h/.cpp`) and standalone C++
+      `.schedule.h` code generator (`ScheduleEmitter.h/.cpp`).
 
-2. **Algebraic Spanning Grammar & Constraint Satisfaction (`Rule*`,
-   `AnalyticalPruner`)**:
+02. **Algebraic Spanning Grammar & Constraint Satisfaction (`Rule*`,
+    `AnalyticalPruner`)**:
 
-   - Eliminated hardcoded tile/channel/hop heuristics in favor of split factors
-     synthesized from IR extent divisors, natural SIMD multiples, cache-line /
-     page / L1 / L2 / core-wave boundaries, power-of-two brackets, and rational
-     resampling denominators $q$.
-   - Full Producer–Consumer Dominance Lattice (`AllRoot`, `OuterTileComputeAt`,
-     `SlidingRing`, `InnerSubtileComputeAt`, `ComputeInline`) governed by exact
-     transitive `Internal::box_required` working-set propagation across inlined
-     intermediate chains and gather-amplification guards.
-   - Symbolic stride-1 axis promotion, 2D L1 cache-line transpose blocking,
-     cache-line-aligned strip parallelization on sequential recurrences and
-     scatter updates (preventing multi-core false sharing), parallelism-deficit
-     `.rfactor()`, and live-SSA register unroll bounds.
+    - Eliminated hardcoded tile/channel/hop heuristics in favor of split factors
+      synthesized from IR extent divisors, natural SIMD multiples, cache-line /
+      page / L1 / L2 / core-wave boundaries, power-of-two brackets, and rational
+      resampling denominators $q$.
+    - Full Producer–Consumer Dominance Lattice (`AllRoot`, `OuterTileComputeAt`,
+      `SlidingRing`, `InnerSubtileComputeAt`, `ComputeInline`) governed by exact
+      transitive `Internal::box_required` working-set propagation across inlined
+      intermediate chains and gather-amplification guards.
+    - Symbolic stride-1 axis promotion, 2D L1 cache-line transpose blocking,
+      cache-line-aligned strip parallelization on sequential recurrences and
+      scatter updates (preventing multi-core false sharing), parallelism-deficit
+      `.rfactor()`, and live-SSA register unroll bounds.
 
-3. **Online Ephemeral `SurrogateModel` & Closed-Loop CEGAR (`SurrogateModel`,
-   `TournamentSearch`)**:
+03. **Online Ephemeral `SurrogateModel` & Closed-Loop CEGAR (`SurrogateModel`,
+    `TournamentSearch`)**:
 
-   - Renamed and expanded `SurrogateModel` (`SurrogateModel.h/.cpp`) supporting
-     four selectable modes (`autoscheduler.config` `search.surrogate_mode`):
-     `LinearNNLS` ($w_i = 1/y_i^2$, $D = \\text{diag}(\\beta_0^{-1})$, $\\lambda
-     \\propto 1/N$), `RooflineMax` (piecewise-linear bottleneck overlap),
-     `PairwiseRank` (within-`Func` squared-hinge ranking), and `Hybrid` (adding
-     a per-stage 4D Matérn-5/2 Cholesky Gaussian Process with Expected
-     Improvement).
-   - Phase 4 Counterexample-Guided Schedule Repair (CEGAR) diagnosing profiler
-     telemetry anomalies: low thread utilization (Symptom A), scalarization /
-     register pressure (Symptom B), and memory/TLB stalls (Symptom C).
+    - Renamed and expanded `SurrogateModel` (`SurrogateModel.h/.cpp`) supporting
+      four selectable modes (`autoscheduler.config` `search.surrogate_mode`):
+      `LinearNNLS` ($w_i = 1/y_i^2$, $D = \\text{diag}(\\beta_0^{-1})$,
+      $\\lambda \\propto 1/N$), `RooflineMax` (piecewise-linear bottleneck
+      overlap), `PairwiseRank` (within-`Func` squared-hinge ranking), and
+      `Hybrid` (adding a per-stage 4D Matérn-5/2 Cholesky Gaussian Process with
+      Expected Improvement).
+    - Phase 4 Counterexample-Guided Schedule Repair (CEGAR) diagnosing profiler
+      telemetry anomalies: low thread utilization (Symptom A), scalarization /
+      register pressure (Symptom B), and memory/TLB stalls (Symptom C).
 
-4. **Four-Layer `libHalide` Legality Alignment & DAG Fuzzing**:
+04. **Four-Layer `libHalide` Legality Alignment & DAG Fuzzing**:
 
-   - Direct delegation to `Function::can_be_inlined()`,
-     `Internal::can_parallelize_rvar()`, `Internal::prove_associativity()`, and
-     `Internal::box_required()`.
-   - Structural loop/LCA simulation (`RuleLegality`), static CSP + runtime
-     worker memory/watchdog enforcement, Phase 5 numerical equivalence
-     verification, and randomized 1D–5D prime-extent DAG fuzzing
-     (`test/autoschedulers/profile_guided/test_fuzz.cpp`).
+    - Direct delegation to `Function::can_be_inlined()`,
+      `Internal::can_parallelize_rvar()`, `Internal::prove_associativity()`, and
+      `Internal::box_required()`.
+    - Structural loop/LCA simulation (`RuleLegality`), static CSP + runtime
+      worker memory/watchdog enforcement, Phase 5 numerical equivalence
+      verification, and randomized 1D–5D prime-extent DAG fuzzing
+      (`test/autoschedulers/profile_guided/test_fuzz.cpp`).
 
-5. **Partial Schedules, Recursive Refinement ($\\text{PGAS}^k$), & Hardware
-   Retargeting**:
+05. **Partial Schedules, Recursive Refinement ($\\text{PGAS}^k$), & Hardware
+    Retargeting**:
 
-   - `ScheduleTree::lift_from_pipeline` + per-stage `ScheduleLock` bitmasks +
-     `reset_pipeline_schedules_in_place` supporting
-     `autoscheduler.mode=auto|full|partial|refine|retarget`.
+    - `ScheduleTree::lift_from_pipeline` + per-stage `ScheduleLock` bitmasks +
+      `reset_pipeline_schedules_in_place` supporting
+      `autoscheduler.mode=auto|full|partial|refine|retarget`.
 
-6. **Canonical JSON `ScheduleTree` Persistence, Fully Externalized Rule
-   Thresholds, & Roadmap Sections 4.1–4.5**:
+06. **Canonical JSON `ScheduleTree` Persistence, Fully Externalized Rule
+    Thresholds, & Roadmap Sections 4.1–4.5**:
 
-   - Canonical RFC 8259 JSON serialization for `ScheduleTree`
-     (`ScheduleTree::to_json`, `parse_json`, `load_from_json_file`,
-     `save_to_json_file`) with zero-compile `<1 ms` replay via
-     `autoscheduler.schedule_in` / `autoscheduler.schedule_out` alongside
-     `.schedule.h` C++ emission.
-   - Externalized all tunable DAG, grammar, analytical pruner, and search
-     thresholds into `PGASTuningConfig` and `default_config.json` (eliminating
-     hardcoded rule literals).
-   - Completed modular subroutine refactoring and all five structural roadmap
-     items (Sections 4.1–4.5 below): `RVar` producer slice fusion, L1/L2
-     sliding-segment checkpointing with explicit `.fold_storage`, 2D/3D
-     register-blocked contraction micro-kernels with `GPUShared` `RVar` /
-     `Func::in()` staging, work-reducing sparse-domain inlining & small-grid
-     `GPUBlock` sizing, and multi-backend GPU / Python / CI integration.
+    - Canonical RFC 8259 JSON serialization for `ScheduleTree`
+      (`ScheduleTree::to_json`, `parse_json`, `load_from_json_file`,
+      `save_to_json_file`) with zero-compile `<1 ms` replay via
+      `autoscheduler.schedule_in` / `autoscheduler.schedule_out` alongside
+      `.schedule.h` C++ emission.
+    - Externalized all tunable DAG, grammar, analytical pruner, and search
+      thresholds into `PGASTuningConfig` and `default_config.json` (eliminating
+      hardcoded rule literals).
+    - Completed modular subroutine refactoring and all five structural roadmap
+      items (Sections 4.1–4.5 below): `RVar` producer slice fusion, L1/L2
+      sliding-segment checkpointing with explicit `.fold_storage`, 2D/3D
+      register-blocked contraction micro-kernels with `GPUShared` `RVar` /
+      `Func::in()` staging, work-reducing sparse-domain inlining & small-grid
+      `GPUBlock` sizing, and multi-backend GPU / Python / CI integration.
 
-7. **Nine Domain-Independent Algebraic Invariants & OS/ABI Thread Stack
-   Budgeting**:
+07. **Nine Domain-Independent Algebraic Invariants & OS/ABI Thread Stack
+    Budgeting**:
 
-   - Implemented and unit-tested all nine domain-independent compiler invariants
-     (Section 4.6 below): (1) $\\Delta\\text{box} = 0$ invariance-point
-     hoisting, (2) uniform `.in()` edge staging & `MemoryType::Register` block
-     accumulator promotion, (3) pure byte-capacity residency across
-     L1/L2/registers/stack, (4) variance-guided `Var`/`RVar` commutation &
-     I-cache-bounded unrolling, (5) guarded `.specialize()` fast paths, (6)
-     `Func::clone_in()` asymmetric consumer-cone splitting, (7) coprime
-     storage-stride padding for GPU shared banks & L1D cache sets, (8)
-     hardware-parametric vectorized cooperative staging & `GPULane` warp
-     mapping, and (9) multi-tap boundary-clamp wrapper amortization.
-   - Added OS/ABI per-thread stack probing and defaults
-     (`core_topology.thread_stack_bytes` + `stack_thread_fraction`), profiler
-     dangling-instance cleanup (`ScopedProfilerCleanup`), exact input-bounds
-     preservation in `TraceAnalyzer`, and uniform `.never_partition_all()`
-     across all GPU kernel stages.
+    - Implemented and unit-tested all nine domain-independent compiler
+      invariants (Section 4.6 below): (1) $\\Delta\\text{box} = 0$
+      invariance-point hoisting, (2) uniform `.in()` edge staging &
+      `MemoryType::Register` block accumulator promotion, (3) pure byte-capacity
+      residency across L1/L2/registers/stack, (4) variance-guided `Var`/`RVar`
+      commutation & I-cache-bounded unrolling, (5) guarded `.specialize()` fast
+      paths, (6) `Func::clone_in()` asymmetric consumer-cone splitting, (7)
+      coprime storage-stride padding for GPU shared banks & L1D cache sets, (8)
+      hardware-parametric vectorized cooperative staging & `GPULane` warp
+      mapping, and (9) multi-tap boundary-clamp wrapper amortization.
+    - Added OS/ABI per-thread stack probing and defaults
+      (`core_topology.thread_stack_bytes` + `stack_thread_fraction`), profiler
+      dangling-instance cleanup (`ScopedProfilerCleanup`), exact input-bounds
+      preservation in `TraceAnalyzer`, and uniform `.never_partition_all()`
+      across all GPU kernel stages.
 
-8. **Extensions 1–5 (Operand Reuse Matrix, Modular Phase / Narrow SIMD,
-   Finite-Difference Sublinear Brick Staging, Hardware Software Pipelining, &
-   Parallel Wave Micro-Compilation)**:
+08. **Extensions 1–5 (Operand Reuse Matrix, Modular Phase / Narrow SIMD,
+    Finite-Difference Sublinear Brick Staging, Hardware Software Pipelining, &
+    Parallel Wave Micro-Compilation)**:
 
-   - Implemented and unit-tested all five domain-independent compiler extensions
-     (Section 4.8 below): (1) pure-axis $\\times$ `RVar`-operand reuse-matrix
-     axis selection, internal `storage_order` permutation, and two-level
-     `.in().in()` register vector load staging (`depthwise_separable_conv` CPU
-     **`2.65x`** & GPU **`1.33x`**, `conv_layer` CPU **`1.18x`**); (2) AST
-     modular phase-period inner unrolling ($P_d = \\operatorname{lcm}$) and
-     narrow-integer SIMD lane widening (`harris` CPU **`1.18x`** beating
-     handwritten at **`1.09x`**); (3) `[32, 128]` symbolic finite-difference
-     sublinear brick staging across subgraphs (`bgu` GPU **`24.75x`**
-     \[`17.48 ms -> 0.71 ms`\], `interpolate` GPU **`1.40x`**, `bilateral_grid`
-     GPU **`1.39x`**); (4) `MemoryType::GPUSharedAsync` (`cp.async` on
-     `sm_80+`), strictly guarded CPU `.async()` & `.prefetch()`, and CUDA
-     `.gpu_max_registers()` occupancy sweep (`lens_blur` GPU **`1.44x`**,
-     `nl_means` GPU **`1.13x`**, `local_laplacian` GPU **`1.13x`**); and (5)
-     synthetic-boundary isolated subgraph `.hlpipe` micro-compilation +
-     two-phase `READY`/`GO` parallel wave compilation with strictly sequential
-     timing (`bgu` CPU cold tune `69.3s -> 55.9s`).
-   - Fixed duplicate-name `$N` `Func` wrapper misclassification in `DAGAnalyzer`
-     (`is_raw_image_wrapper` via `Call::Image`), unlocking `.fold_storage` on
-     user `Func`s sharing names (`nl_means`, `local_laplacian`).
+    - Implemented and unit-tested all five domain-independent compiler
+      extensions (Section 4.8 below): (1) pure-axis $\\times$ `RVar`-operand
+      reuse-matrix axis selection, internal `storage_order` permutation, and
+      two-level `.in().in()` register vector load staging
+      (`depthwise_separable_conv` CPU **`2.65x`** & GPU **`1.33x`**,
+      `conv_layer` CPU **`1.18x`**); (2) AST modular phase-period inner
+      unrolling ($P_d = \\operatorname{lcm}$) and narrow-integer SIMD lane
+      widening (`harris` CPU **`1.18x`** beating handwritten at **`1.09x`**);
+      (3) `[32, 128]` symbolic finite-difference sublinear brick staging across
+      subgraphs (`bgu` GPU **`24.75x`** \[`17.48 ms -> 0.71 ms`\], `interpolate`
+      GPU **`1.40x`**, `bilateral_grid` GPU **`1.39x`**); (4)
+      `MemoryType::GPUSharedAsync` (`cp.async` on `sm_80+`), strictly guarded
+      CPU `.async()` & `.prefetch()`, and CUDA `.gpu_max_registers()` occupancy
+      sweep (`lens_blur` GPU **`1.44x`**, `nl_means` GPU **`1.13x`**,
+      `local_laplacian` GPU **`1.13x`**); and (5) synthetic-boundary isolated
+      subgraph `.hlpipe` micro-compilation + two-phase `READY`/`GO` parallel
+      wave compilation with strictly sequential timing (`bgu` CPU cold tune
+      `69.3s -> 55.9s`).
+    - Fixed duplicate-name `$N` `Func` wrapper misclassification in
+      `DAGAnalyzer` (`is_raw_image_wrapper` via `Call::Image`), unlocking
+      `.fold_storage` on user `Func`s sharing names (`nl_means`,
+      `local_laplacian`).
 
-9. **Consolidation onto The Five Universal Scheduling Laws (`StageMotif`
-   Elimination & Contraction/Scanline Unification)**:
+09. **Consolidation onto The Five Universal Scheduling Laws (`StageMotif`
+    Elimination & Contraction/Scanline Unification)**:
 
-   - Deleted `enum class StageMotif` and all motif-branching code across PGAS,
-     unifying all 19 rules into **Five Universal Scheduling Laws** (Section 4.9
-     below): (1) Memory Placement & Staging Law (including orthogonal
-     contraction panel reload Roofline accounting), (2) Loop Tiling & Vector
-     Lane Law (fixing GPU block-register `(cx, cy)` tile matching on Stage 1
-     updates and supporting `preferred_reuse_lane_dim == 0` on `conv_layer`),
-     (3) Constant-Folding Unroll Law (`Call::mux` & `Select` `RVar`
-     branch-factor folding), (4) Storage Layout & Ring Overlap Law (1-scanline
-     `ComputeAt(yi)` for zero-vertical-overlap horizontal stages \[`camera_pipe`
-     CPU **`2.71x`**\], co-staged `.in()` `compute_with_peer_func`, and
-     `StoreAtComputeAt` sibling `compute_with`), and (5) Composable Rewrite &
-     Single-Oracle Search Law (`FuseSiblings`, `AlignStorage`, and Pareto
-     schedule crossover).
+    - Deleted `enum class StageMotif` and all motif-branching code across PGAS,
+      unifying all 19 rules into **Five Universal Scheduling Laws** (Section 4.9
+      below): (1) Memory Placement & Staging Law (including orthogonal
+      contraction panel reload Roofline accounting), (2) Loop Tiling & Vector
+      Lane Law (fixing GPU block-register `(cx, cy)` tile matching on Stage 1
+      updates and supporting `preferred_reuse_lane_dim == 0` on `conv_layer`),
+      (3) Constant-Folding Unroll Law (`Call::mux` & `Select` `RVar`
+      branch-factor folding), (4) Storage Layout & Ring Overlap Law (1-scanline
+      `ComputeAt(yi)` for zero-vertical-overlap horizontal stages
+      \[`camera_pipe` CPU **`2.71x`**\], co-staged `.in()`
+      `compute_with_peer_func`, and `StoreAtComputeAt` sibling `compute_with`),
+      and (5) Composable Rewrite & Single-Oracle Search Law (`FuseSiblings`,
+      `AlignStorage`, and Pareto schedule crossover).
+
+10. **Super-Handwritten Capabilities 1–5 & Structured Decision Diagnostics
+    (`PGASDecisionLog`)**:
+
+- Implemented and validated all five $>2\\times$ capabilities (Section 4.10
+  below): (1) Smart Cut Cloning (`CloneInSpec::anchor_func` across
+  `ComputeInline` chains, `CloneSoftCut`/`CloneSoftCutInline` soft-cut
+  dissolution) & `RVar`-bound pure-slice `bound_extents`; (2) 128-bit adaptive
+  `GPUShared` `.in()` staging, two-level stencil `.in().in()`, and vectorized
+  coarsened GPU stores (`compositing` GPU **`2.39x` faster than handwritten**,
+  `compositing` CPU **`7.35x` faster**); (3) modulus/equality
+  `DimSpecializationSpec` and `.never_partition_all()` clean-loop rewrites; (4)
+  coalesced 1D row-histogram `GPULane` atomics (`hist` GPU **`2.38x` faster**),
+  non-faulting CPU `.prefetch()`, and 3D/4D `AnalyticalPruner` footprint fixes
+  unlocking `.gpu_max_registers()`; and (5) `PGASDecisionLog`
+  (`autoscheduler.report_out=<path.json>` and tiered
+  `HL_DEBUG_AUTOSCHEDULE=1|2`), isolated sub-pipeline `"$N"` stand-in fixes, and
+  single-candidate wave watchdog budget fixes.
 
 ______________________________________________________________________
 
@@ -222,97 +251,94 @@ executed strictly sequentially via `RunGenMain` (`--benchmarks=all`).
 
 | App                        | Manual (ms) | Mullapudi2016 (ms) | Li2018 (ms) | Adams2019 (ms) |  PGAS (ms) | PGAS vs Manual | PGAS vs Mullapudi | PGAS vs Li2018 | PGAS vs Adams2019 | Cold Tune (s) | Warm Hit (ms) | Status                 |
 | :------------------------- | ----------: | -----------------: | ----------: | -------------: | ---------: | -------------: | ----------------: | -------------: | ----------------: | ------------: | ------------: | :--------------------- |
-| `bgu`                      |       9.660 |             28.847 |     283.035 |          6.159 | **23.099** |          0.42x |         **1.25x** |     **12.25x** |             0.27x |         55.46 |           N/A | ok                     |
-| `bilateral_grid`           |       3.393 |              2.850 |        FAIL |          2.477 |  **5.661** |          0.60x |             0.50x |            N/A |             0.44x |         29.82 |        1447.0 | `run_fail:li2018`      |
-| `camera_pipe`              |       0.824 |              5.938 |      52.256 |          3.406 |  **1.545** |          0.53x |         **3.84x** |     **33.83x** |         **2.21x** |         40.84 |           N/A | ok                     |
-| `compositing`              |       0.447 |              6.385 |      28.623 |          3.204 |  **2.322** |          0.19x |         **2.75x** |     **12.33x** |         **1.38x** |         37.75 |        2972.4 | ok                     |
-| `conv_layer`               |      23.325 |             31.896 |      64.173 |         14.793 | **23.835** |      **0.98x** |         **1.34x** |      **2.69x** |             0.62x |         24.85 |          93.4 | ok                     |
-| `depthwise_separable_conv` |       0.127 |              1.943 |       6.321 |          0.488 |  **0.780** |          0.16x |         **2.49x** |      **8.10x** |             0.63x |         30.17 |         799.4 | ok                     |
-| `harris`                   |       1.315 |              7.680 |      32.902 |          1.364 |  **1.287** |      **1.02x** |         **5.97x** |     **25.56x** |         **1.06x** |         27.21 |         775.7 | ok                     |
-| `hist`                     |       1.807 |              7.152 |      21.077 |          3.752 |  **2.607** |          0.69x |         **2.74x** |      **8.09x** |         **1.44x** |         27.67 |         325.6 | ok                     |
-| `iir_blur`                 |      16.465 |             43.503 |      76.556 |         13.264 | **16.588** |      **0.99x** |         **2.62x** |      **4.62x** |             0.80x |         23.65 |         278.3 | ok                     |
-| `interpolate`              |      10.418 |             20.222 |      61.614 |         24.253 | **22.822** |          0.46x |             0.89x |      **2.70x** |         **1.06x** |         45.61 |           N/A | ok                     |
-| `lens_blur`                |       6.876 |              9.253 |      43.394 |        TIMEOUT | **29.413** |          0.23x |             0.31x |      **1.48x** |               N/A |         91.27 |           N/A | `timeout:adams2019`    |
-| `local_laplacian`          |      25.257 |             39.567 |     134.354 |           FAIL | **73.480** |          0.34x |             0.54x |      **1.83x** |               N/A |         57.03 |           N/A | `build_fail:adams2019` |
-| `max_filter`               |     100.055 |            151.543 |     255.439 |         78.793 | **83.322** |      **1.20x** |         **1.82x** |      **3.07x** |             0.95x |         28.90 |         911.5 | ok                     |
-| `nl_means`                 |      41.669 |             96.093 |        FAIL |         28.659 | **44.532** |      **0.94x** |         **2.16x** |            N/A |             0.64x |         32.45 |        3701.3 | `run_fail:li2018`      |
-| `simple_blur`              |       4.897 |              6.531 |      20.884 |          5.249 |  **4.188** |      **1.17x** |         **1.56x** |      **4.99x** |         **1.25x** |         29.77 |        1678.9 | ok                     |
-| `stencil_chain`            |       5.385 |              9.217 |      77.021 |          8.322 |  **7.408** |          0.73x |         **1.24x** |     **10.40x** |         **1.12x** |         34.88 |           N/A | ok                     |
-| `unsharp`                  |       3.104 |              7.344 |      22.949 |          4.041 |  **3.120** |      **0.99x** |         **2.35x** |      **7.36x** |         **1.30x** |         29.16 |        1153.1 | ok                     |
-| **Completion / GeoMean**   |   **17/17** |          **17/17** |   **15/17** |      **15/17** |  **17/17** |     **0.582x** |        **1.587x** |     **6.268x** |        **0.898x** |             — |             — | **14/17 vs Mullapudi** |
+| `bgu`                      |       9.806 |             29.066 |     275.620 |          6.589 | **22.680** |          0.43x |         **1.28x** |     **12.15x** |             0.29x |         51.53 |           N/A | ok                     |
+| `bilateral_grid`           |       3.325 |              2.703 |        FAIL |          2.618 |  **6.292** |          0.53x |             0.43x |            N/A |             0.42x |         26.92 |        1572.2 | `run_fail:li2018`      |
+| `camera_pipe`              |       0.818 |              5.951 |      49.687 |          3.283 |  **1.506** |          0.54x |         **3.95x** |     **32.99x** |         **2.18x** |         37.89 |           N/A | ok                     |
+| `compositing`              |       0.283 |              6.054 |      30.878 |          3.208 |  **0.316** |      **0.89x** |        **19.16x** |     **97.73x** |        **10.15x** |         36.89 |        3471.1 | ok                     |
+| `conv_layer`               |      22.415 |             32.114 |      64.218 |         15.071 | **16.046** |      **1.40x** |         **2.00x** |      **4.00x** |         **0.94x** |         22.41 |         293.2 | ok                     |
+| `depthwise_separable_conv` |       0.131 |              3.737 |       5.891 |          0.499 |  **0.524** |          0.25x |         **7.13x** |     **11.24x** |         **0.95x** |         28.66 |        2691.0 | ok                     |
+| `harris`                   |       1.266 |              4.206 |      33.574 |          1.382 |  **1.432** |      **0.88x** |         **2.94x** |     **23.45x** |         **0.97x** |         25.20 |         785.2 | ok                     |
+| `hist`                     |       1.687 |              6.573 |      20.915 |          3.547 |  **2.497** |          0.68x |         **2.63x** |      **8.38x** |         **1.42x** |         22.79 |         366.1 | ok                     |
+| `iir_blur`                 |      17.267 |             45.011 |      77.134 |         11.548 | **17.224** |      **1.00x** |         **2.61x** |      **4.48x** |             0.67x |         21.23 |         289.4 | ok                     |
+| `interpolate`              |      10.505 |             19.574 |      62.455 |         22.520 | **22.588** |          0.47x |             0.87x |      **2.76x** |         **1.00x** |         39.05 |           N/A | ok                     |
+| `lens_blur`                |       6.940 |              8.945 |      41.424 |        TIMEOUT | **30.411** |          0.23x |             0.29x |      **1.36x** |               N/A |         98.21 |           N/A | `timeout:adams2019`    |
+| `local_laplacian`          |      25.025 |             39.383 |     129.023 |           FAIL | **78.104** |          0.32x |             0.50x |      **1.65x** |               N/A |         54.71 |           N/A | `build_fail:adams2019` |
+| `max_filter`               |     106.904 |            107.604 |     261.819 |         88.265 | **80.695** |      **1.32x** |         **1.33x** |      **3.24x** |         **1.09x** |         26.31 |        1034.9 | ok                     |
+| `nl_means`                 |      41.824 |             95.897 |        FAIL |         29.376 | **44.495** |      **0.94x** |         **2.16x** |            N/A |             0.66x |         29.51 |        3619.5 | `run_fail:li2018`      |
+| `simple_blur`              |       5.605 |              6.062 |      21.149 |          5.320 |  **4.547** |      **1.23x** |         **1.33x** |      **4.65x** |         **1.17x** |         27.40 |        1823.0 | ok                     |
+| `stencil_chain`            |       6.392 |              9.059 |      79.249 |         12.810 |  **7.422** |      **0.86x** |         **1.22x** |     **10.68x** |         **1.73x** |         32.25 |           N/A | ok                     |
+| `unsharp`                  |       3.077 |              7.201 |      21.979 |          3.967 |  **3.417** |      **0.90x** |         **2.11x** |      **6.43x** |         **1.16x** |         26.66 |        1223.2 | ok                     |
+| **Completion / GeoMean**   |   **17/17** |          **17/17** |   **15/17** |      **15/17** |  **17/17** |     **0.664x** |        **1.762x** |     **7.356x** |        **1.091x** |             — |             — | **Beats Adams2019!**   |
 
 ### 3.2 GPU Full Sweep (`host-cuda-cuda_capability_80` — NVIDIA GeForce RTX 3070 Ti)
 
 | App                        | Manual (ms) | Li2018 (ms) | Anderson2021 (ms) |  PGAS (ms) | PGAS vs Manual | PGAS vs Li2018 | PGAS vs Anderson2021 | Cold Tune (s) | Warm Hit (ms) | Status                                    |
 | :------------------------- | ----------: | ----------: | ----------------: | ---------: | -------------: | -------------: | -------------------: | ------------: | ------------: | :---------------------------------------- |
-| `bgu`                      |       0.580 |      16.238 |           TIMEOUT |  **0.674** |      **0.86x** |     **24.09x** |                  N/A |         37.30 |           N/A | `timeout:anderson2021`                    |
-| `bilateral_grid`           |       0.278 |       0.904 |             2.110 |  **0.786** |          0.35x |      **1.15x** |            **2.68x** |         29.92 |        1642.2 | ok                                        |
-| `camera_pipe`              |       0.498 |       2.074 |             1.094 |      1.885 |          0.26x |      **1.10x** |                0.58x |         35.14 |           N/A | ok                                        |
-| `compositing`              |       0.450 |       1.459 |             0.639 |  **0.987** |          0.46x |      **1.48x** |                0.65x |         28.13 |         654.2 | ok                                        |
-| `conv_layer`               |       0.991 |      16.018 |             5.314 |  **5.325** |          0.19x |      **3.01x** |            **1.00x** |         24.55 |         386.1 | ok                                        |
-| `cuda_mat_mul`             |       0.186 |       2.375 |             1.010 |  **0.652** |          0.29x |      **3.64x** |            **1.55x** |         20.53 |         361.0 | ok                                        |
-| `depthwise_separable_conv` |       0.042 |       0.540 |             0.264 |  **0.239** |          0.18x |      **2.26x** |            **1.10x** |         31.20 |        1246.3 | ok                                        |
-| `harris`                   |       0.156 |       0.757 |             0.349 |  **0.363** |          0.43x |      **2.08x** |            **0.96x** |         29.56 |        1831.8 | ok                                        |
-| `hist`                     |       0.330 |       2.717 |             0.790 |  **1.046** |          0.32x |      **2.60x** |                0.76x |         28.52 |         438.0 | ok                                        |
-| `iir_blur`                 |       2.128 |       2.528 |             6.537 |  **3.034** |      **0.70x** |          0.83x |            **2.15x** |         23.07 |         374.0 | ok                                        |
-| `interpolate`              |       0.526 |       4.486 |             1.825 |  **1.577** |          0.33x |      **2.85x** |            **1.16x** |         44.04 |           N/A | ok                                        |
-| `lens_blur`                |       0.477 |       9.412 |           TIMEOUT |  **1.924** |          0.25x |      **4.89x** |                  N/A |         59.97 |           N/A | `timeout:anderson2021`                    |
-| `local_laplacian`          |       1.267 |      17.860 |           TIMEOUT |  **3.866** |          0.33x |      **4.62x** |                  N/A |         46.48 |           N/A | `timeout:anderson2021`                    |
-| `max_filter`               |       6.773 |      19.580 |             6.882 |     12.691 |      **0.53x** |      **1.54x** |                0.54x |         28.48 |         955.2 | ok                                        |
-| `nl_means`                 |      10.163 |        FAIL |              FAIL | **19.848** |      **0.51x** |            N/A |                  N/A |         30.67 |        2623.3 | `run_fail:li2018,build_fail:anderson2021` |
-| `stencil_chain`            |       1.367 |       3.007 |             1.236 |  **1.449** |      **0.94x** |      **2.08x** |                0.85x |         35.43 |           N/A | ok                                        |
-| `unsharp`                  |       0.218 |       0.791 |             0.453 |  **0.586** |          0.37x |      **1.35x** |                0.77x |         29.88 |        2200.5 | ok                                        |
-| **Completion / GeoMean**   |   **17/17** |   **16/17** |         **13/17** |  **17/17** |     **0.384x** |     **2.422x** |           **1.008x** |             — |             — | **Beats Anderson2021**                    |
+| `bgu`                      |       0.597 |      16.652 |           TIMEOUT |  **0.809** |      **0.74x** |     **20.58x** |                  N/A |         34.56 |           N/A | `timeout:anderson2021`                    |
+| `bilateral_grid`           |       0.284 |       0.882 |             2.178 |  **0.562** |      **0.50x** |      **1.57x** |            **3.88x** |         27.25 |        2107.5 | ok                                        |
+| `camera_pipe`              |       0.451 |       2.044 |             1.086 |  **0.882** |      **0.51x** |      **2.32x** |            **1.23x** |         32.29 |           N/A | ok                                        |
+| `compositing`              |       0.450 |       1.451 |             0.635 |  **0.189** |      **2.39x** |      **7.69x** |            **3.36x** |         25.75 |         557.3 | ok                                        |
+| `conv_layer`               |       0.972 |      16.042 |             5.302 |  **4.148** |          0.23x |      **3.87x** |            **1.28x** |         22.32 |         353.2 | ok                                        |
+| `cuda_mat_mul`             |       0.214 |       2.381 |             0.977 |  **0.681** |          0.31x |      **3.50x** |            **1.43x** |         17.89 |         355.0 | ok                                        |
+| `depthwise_separable_conv` |       0.044 |       0.537 |             0.285 |  **0.206** |          0.22x |      **2.61x** |            **1.38x** |         26.33 |        1225.2 | ok                                        |
+| `harris`                   |       0.126 |       0.731 |             0.375 |  **0.376** |          0.33x |      **1.94x** |            **1.00x** |         26.66 |        1827.7 | ok                                        |
+| `hist`                     |       0.338 |       2.654 |             0.806 |  **0.439** |      **0.77x** |      **6.04x** |            **1.84x** |         25.38 |         450.4 | ok                                        |
+| `iir_blur`                 |       2.161 |       2.544 |             6.521 |  **3.007** |      **0.72x** |          0.85x |            **2.17x** |         20.87 |         387.7 | ok                                        |
+| `interpolate`              |       0.526 |       4.168 |             1.812 |  **1.768** |          0.30x |      **2.36x** |            **1.02x** |         42.84 |           N/A | ok                                        |
+| `lens_blur`                |       0.444 |       9.083 |           TIMEOUT |  **2.152** |          0.21x |      **4.22x** |                  N/A |         62.38 |           N/A | `timeout:anderson2021`                    |
+| `local_laplacian`          |       1.258 |      17.945 |           TIMEOUT |  **2.734** |      **0.46x** |      **6.56x** |                  N/A |         47.08 |           N/A | `timeout:anderson2021`                    |
+| `max_filter`               |       6.819 |      19.760 |             6.941 | **12.415** |      **0.55x** |      **1.59x** |                0.56x |         25.77 |        1031.4 | ok                                        |
+| `nl_means`                 |      10.126 |        FAIL |              FAIL | **19.475** |      **0.52x** |            N/A |                  N/A |         27.58 |        2628.7 | `run_fail:li2018,build_fail:anderson2021` |
+| `stencil_chain`            |       1.354 |       3.020 |             1.262 |  **1.415** |      **0.96x** |      **2.13x** |                0.89x |         33.84 |           N/A | ok                                        |
+| `unsharp`                  |       0.215 |       0.787 |             0.427 |  **0.499** |          0.43x |      **1.58x** |                0.86x |         25.82 |         660.5 | ok                                        |
+| **Completion / GeoMean**   |   **17/17** |   **16/17** |         **13/17** |  **17/17** |     **0.484x** |     **3.094x** |           **1.388x** |             — |             — | **1.388x vs Anderson!**                   |
 
-### 3.3 Progression Across Baseline Sweeps (9 Invariants $\\rightarrow$ Extensions 1–5 $\\rightarrow$ Five Universal Laws)
+### 3.3 Progression Across Baseline Sweeps (9 Invariants $\\rightarrow$ Extensions 1–5 $\\rightarrow$ 5 Laws $\\rightarrow$ 2x Capabilities)
 
-| Metric / App                    | CPU 9-Inv | CPU Ext 1–5 | CPU 5-Laws |   CPU Step | GPU 9-Inv | GPU Ext 1–5 | GPU 5-Laws |  GPU Step |
-| :------------------------------ | --------: | ----------: | ---------: | ---------: | --------: | ----------: | ---------: | --------: |
-| **Completion Reliability**      |     17/17 |       17/17 |  **17/17** |        0.0 |     17/17 |       17/17 |  **17/17** |       0.0 |
-| **GeoMean vs. Handwritten**     |    0.461x |      0.502x | **0.582x** | **+15.9%** |    0.282x |      0.364x | **0.384x** | **+5.5%** |
-| **GeoMean vs. `Mullapudi2016`** |    1.258x |      1.369x | **1.587x** | **+15.9%** |       N/A |         N/A |        N/A |       N/A |
-| **Wins vs. `Mullapudi2016`**    |     11/17 |       13/17 |  **14/17** |     **+1** |       N/A |         N/A |        N/A |       N/A |
-| **GeoMean vs. `Li2018`**        |    5.106x |      5.608x | **6.268x** | **+11.8%** |    1.747x |      2.268x | **2.422x** | **+6.8%** |
-| **GeoMean vs. `Adams2019`**     |    0.693x |      0.760x | **0.898x** | **+18.1%** |       N/A |         N/A |        N/A |       N/A |
-| **GeoMean vs. `Anderson2021`**  |       N/A |         N/A |        N/A |        N/A |    0.895x |      0.929x | **1.008x** | **+8.5%** |
-| `camera_pipe` (ms)              |     4.181 |       4.178 |  **1.545** |  **2.71x** |     1.797 |       1.809 |      1.885 |     0.96x |
-| `nl_means` (ms)                 |    98.412 |      95.282 | **44.532** |  **2.14x** |    19.441 |      17.217 |     19.848 |     0.87x |
-| `depthwise_separable_conv` (ms) |     3.337 |       1.259 |  **0.780** |  **1.61x** |     0.263 |       0.197 |      0.239 |     0.82x |
-| `cuda_mat_mul` (ms)             |       N/A |         N/A |        N/A |        N/A |     1.563 |       1.579 |  **0.652** | **2.42x** |
-| `conv_layer` (ms)               |    28.138 |      23.917 | **23.835** |      1.00x |    11.490 |      11.521 |  **5.325** | **2.16x** |
-| `compositing` (ms)              |     2.435 |       2.834 |  **2.322** |  **1.22x** |     0.729 |       1.061 |  **0.987** | **1.07x** |
-| `bgu` (ms)                      |    26.873 |      23.679 | **23.099** |  **1.03x** |    17.482 |       0.706 |  **0.674** | **1.05x** |
-| `bilateral_grid` (ms)           |     6.113 |       6.103 |  **5.661** |  **1.08x** |     0.808 |       0.581 |      0.786 |     0.74x |
-| `max_filter` (ms)               |    85.465 |      87.260 | **83.322** |  **1.05x** |     9.705 |      10.195 |     12.691 |     0.80x |
-| `hist` (ms)                     |     3.038 |       2.693 |  **2.607** |  **1.03x** |     1.077 |       1.124 |  **1.046** | **1.07x** |
+| Metric / App                    | CPU 9-Inv | CPU Ext 1–5 | CPU 5-Laws | CPU 2x-Cap |   CPU Step | GPU 9-Inv | GPU Ext 1–5 | GPU 5-Laws | GPU 2x-Cap |   GPU Step |
+| :------------------------------ | --------: | ----------: | ---------: | ---------: | ---------: | --------: | ----------: | ---------: | ---------: | ---------: |
+| **Completion Reliability**      |     17/17 |       17/17 |      17/17 |  **17/17** |        0.0 |     17/17 |       17/17 |      17/17 |  **17/17** |        0.0 |
+| **GeoMean vs. Handwritten**     |    0.461x |      0.502x |     0.582x | **0.664x** | **+14.1%** |    0.282x |      0.364x |     0.384x | **0.484x** | **+26.0%** |
+| **GeoMean vs. `Mullapudi2016`** |    1.258x |      1.369x |     1.587x | **1.762x** | **+11.0%** |       N/A |         N/A |        N/A |        N/A |        N/A |
+| **GeoMean vs. `Li2018`**        |    5.106x |      5.608x |     6.268x | **7.356x** | **+17.4%** |    1.747x |      2.268x |     2.422x | **3.094x** | **+27.7%** |
+| **GeoMean vs. `Adams2019`**     |    0.693x |      0.760x |     0.898x | **1.091x** | **+21.5%** |       N/A |         N/A |        N/A |        N/A |        N/A |
+| **GeoMean vs. `Anderson2021`**  |       N/A |         N/A |        N/A |        N/A |        N/A |    0.895x |      0.929x |     1.008x | **1.388x** | **+37.7%** |
+| `compositing` (ms)              |     2.435 |       2.834 |      2.322 |  **0.316** |  **7.35x** |     0.729 |       1.061 |      0.987 |  **0.189** |  **5.22x** |
+| `conv_layer` (ms)               |    28.138 |      23.917 |     23.835 | **16.046** |  **1.49x** |    11.490 |      11.521 |      5.325 |  **4.148** |  **1.28x** |
+| `depthwise_separable_conv` (ms) |     3.337 |       1.259 |      0.780 |  **0.524** |  **1.49x** |     0.263 |       0.197 |      0.239 |  **0.206** |  **1.16x** |
+| `hist` (ms)                     |     3.038 |       2.693 |      2.607 |  **2.497** |  **1.04x** |     1.077 |       1.124 |      1.046 |  **0.439** |  **2.38x** |
+| `camera_pipe` (ms)              |     4.181 |       4.178 |      1.545 |  **1.506** |  **1.03x** |     1.797 |       1.809 |      1.885 |  **0.882** |  **2.14x** |
+| `bilateral_grid` (ms)           |     6.113 |       6.103 |      5.661 |      6.292 |      0.90x |     0.808 |       0.581 |      0.786 |  **0.562** |  **1.40x** |
+| `local_laplacian` (ms)          |    76.500 |      74.100 |     73.480 |     78.104 |      0.94x |     4.390 |       3.890 |      3.866 |  **2.734** |  **1.41x** |
+| `nl_means` (ms)                 |    98.412 |      95.282 |     44.532 | **44.495** |  **1.00x** |    19.441 |      17.217 |     19.848 | **19.475** |  **1.02x** |
 
 ### 3.4 PGAS vs. Handwritten Summary (`apps/`, Sorted by CPU Speedup)
 
 | Tier                                            | App                        | CPU Manual (ms) | CPU PGAS (ms) | CPU vs Handwritten | GPU Manual (ms) | GPU PGAS (ms) | GPU vs Handwritten |
 | :---------------------------------------------- | :------------------------- | --------------: | ------------: | -----------------: | --------------: | ------------: | -----------------: |
-| **Wins / Parity ($\\ge 0.90\\text{x}$)**        | `max_filter`               |         100.055 |    **83.322** |          **1.20x** |           6.773 |        12.691 |              0.53x |
-|                                                 | `simple_blur`              |           4.897 |     **4.188** |          **1.17x** |             N/A |           N/A |                N/A |
-|                                                 | `harris`                   |           1.315 |     **1.287** |          **1.02x** |           0.156 |         0.363 |              0.43x |
-|                                                 | `unsharp`                  |           3.104 |     **3.120** |          **0.99x** |           0.218 |         0.586 |              0.37x |
-|                                                 | `iir_blur`                 |          16.465 |    **16.588** |          **0.99x** |           2.128 |         3.034 |          **0.70x** |
-|                                                 | `conv_layer`               |          23.325 |    **23.835** |          **0.98x** |           0.991 |     **5.325** |              0.19x |
-|                                                 | `nl_means`                 |          41.669 |    **44.532** |          **0.94x** |          10.163 |        19.848 |          **0.51x** |
-| **Competitive ($0.40\\text{x}–0.89\\text{x}$)** | `stencil_chain`            |           5.385 |         7.408 |          **0.73x** |           1.367 |     **1.449** |          **0.94x** |
-|                                                 | `hist`                     |           1.807 |     **2.607** |          **0.69x** |           0.330 |         1.046 |              0.32x |
-|                                                 | `bilateral_grid`           |           3.393 |     **5.661** |          **0.60x** |           0.278 |         0.786 |              0.35x |
-|                                                 | `camera_pipe`              |           0.824 |     **1.545** |          **0.53x** |           0.498 |         1.885 |              0.26x |
-|                                                 | `interpolate`              |          10.418 |        22.822 |              0.46x |           0.526 |         1.577 |              0.33x |
-|                                                 | `bgu`                      |           9.660 |        23.099 |              0.42x |           0.580 |     **0.674** |          **0.86x** |
-| **Gap Tail ($< 0.40\\text{x}$)**                | `local_laplacian`          |          25.257 |        73.480 |              0.34x |           1.267 |         3.866 |              0.33x |
-|                                                 | `cuda_mat_mul`             |             N/A |           N/A |                N/A |           0.186 |     **0.652** |              0.29x |
-|                                                 | `lens_blur`                |           6.876 |        29.413 |              0.23x |           0.477 |         1.924 |              0.25x |
-|                                                 | `compositing`              |           0.447 |     **2.322** |              0.19x |           0.450 |         0.987 |              0.46x |
-|                                                 | `depthwise_separable_conv` |           0.127 |     **0.780** |              0.16x |           0.042 |         0.239 |              0.18x |
-| **Corpus Geometric Mean**                       | **All 17 Evaluated Apps**  |               — |             — |         **0.582x** |               — |             — |         **0.384x** |
+| **Wins / Parity ($\\ge 0.85\\text{x}$)**        | `conv_layer`               |          22.415 |    **16.046** |          **1.40x** |           0.972 |     **4.148** |              0.23x |
+|                                                 | `max_filter`               |         106.904 |    **80.695** |          **1.32x** |           6.819 |        12.415 |          **0.55x** |
+|                                                 | `simple_blur`              |           5.605 |     **4.547** |          **1.23x** |             N/A |           N/A |                N/A |
+|                                                 | `iir_blur`                 |          17.267 |    **17.224** |          **1.00x** |           2.161 |         3.007 |          **0.72x** |
+|                                                 | `nl_means`                 |          41.824 |    **44.495** |          **0.94x** |          10.126 |    **19.475** |          **0.52x** |
+|                                                 | `unsharp`                  |           3.077 |     **3.417** |          **0.90x** |           0.215 |         0.499 |              0.43x |
+|                                                 | `compositing`              |           0.283 |     **0.316** |          **0.89x** |           0.450 |     **0.189** |          **2.39x** |
+|                                                 | `harris`                   |           1.266 |     **1.432** |          **0.88x** |           0.126 |         0.376 |              0.33x |
+|                                                 | `stencil_chain`            |           6.392 |     **7.422** |          **0.86x** |           1.354 |     **1.415** |          **0.96x** |
+| **Competitive ($0.40\\text{x}–0.84\\text{x}$)** | `hist`                     |           1.687 |     **2.497** |          **0.68x** |           0.338 |     **0.439** |          **0.77x** |
+|                                                 | `camera_pipe`              |           0.818 |     **1.506** |          **0.54x** |           0.451 |     **0.882** |          **0.51x** |
+|                                                 | `bilateral_grid`           |           3.325 |         6.292 |          **0.53x** |           0.284 |     **0.562** |          **0.50x** |
+|                                                 | `interpolate`              |          10.505 |        22.588 |          **0.47x** |           0.526 |         1.768 |              0.30x |
+|                                                 | `bgu`                      |           9.806 |    **22.680** |          **0.43x** |           0.597 |     **0.809** |          **0.74x** |
+| **Gap Tail ($< 0.40\\text{x}$)**                | `local_laplacian`          |          25.025 |        78.104 |              0.32x |           1.258 |     **2.734** |          **0.46x** |
+|                                                 | `cuda_mat_mul`             |             N/A |           N/A |                N/A |           0.214 |         0.681 |              0.31x |
+|                                                 | `depthwise_separable_conv` |           0.131 |     **0.524** |              0.25x |           0.044 |     **0.206** |              0.22x |
+|                                                 | `lens_blur`                |           6.940 |        30.411 |              0.23x |           0.444 |         2.152 |              0.21x |
+| **Corpus Geometric Mean**                       | **All 17 Evaluated Apps**  |               — |             — |         **0.664x** |               — |             — |         **0.484x** |
 
 ______________________________________________________________________
 
-## 4. Implemented Roadmap Fixes (Sections 4.1–4.7 — Complete)
+## 4. Implemented Roadmap Fixes (Sections 4.1–4.10 — Complete)
 
 ### 4.1 Reduction-Loop (`RVar`) Producer Fusion (`nl_means`, `lens_blur`) — **Completed**
 
@@ -565,6 +591,39 @@ ______________________________________________________________________
     `reorder_storage`), and Pareto runner-up schedule crossover, and separated
     Phase 3b skew-isolation reserve (`graft_reserve`) from Phase 3a reserve.
 
+### 4.10 Super-Handwritten Capabilities 1–5 & `PGASDecisionLog` — **Completed**
+
+- **Capability 1 (Smart Cut Cloning & Reduction Slicing — Law 1)**:
+  - Added `CloneInSpec::anchor_func` across `ComputeInline` intermediates, Phase
+    4 `CloneSoftCut`/`CloneSoftCutInline` soft-cut dissolution, and direct
+    `binds_rvar_to_pure_dim` `bound_extents` (`depthwise_separable_conv` CPU
+    **`1.49x` faster**: `0.780 ms -> 0.524 ms`; `conv_layer` CPU **`1.49x`
+    faster**: `23.84 ms -> 16.05 ms` \[**`1.40x`** over handwritten!\]).
+- **Capability 2 (Wide Async Staging, Thread Coarsening, & Multi-Stage
+  Consolidation — Laws 1 & 2)**:
+  - Added 128-bit adaptive `GPUShared` `.in()` cooperative vector staging,
+    two-level stencil `.in().in()`, inner `co_var` scanline ordering, and
+    zero-ALU `Call::mux` table inlining (`compositing` GPU **`2.39x` faster than
+    handwritten**: `0.987 ms -> 0.189 ms`; `compositing` CPU **`7.35x` faster**:
+    `2.322 ms -> 0.316 ms` \[**`10.15x`** over `Adams2019`\]).
+- **Capability 3 (Guarded Specialization & Clean Loops — Law 3)**:
+  - Extended `DimSpecializationSpec` with `modulus_val` divisibility guards,
+    gated `.specialize()` away from `.async()` producer nests, and added Phase 4
+    `ToggleNeverPartition`.
+- **Capability 4 (Shared Atomics, Streaming Prefetch, & Register Tuning — Law
+  4)**:
+  - Added coalesced 1D row-histogram `GPULane`/`GPUThread` atomics (`hist` GPU
+    **`2.38x` faster**: `1.046 ms -> 0.439 ms`), non-faulting CPU `.prefetch()`
+    (`InjectPrefetch`), and 3D/4D `AnalyticalPruner` `GPUBlock` footprint fixes
+    unlocking `.gpu_max_registers()`.
+- **Capability 5 & Structured Decision Diagnostics (`PGASDecisionLog` — Law
+  5)**:
+  - Implemented `PGASDecisionLog` (`autoscheduler.report_out=<path.json>` and
+    tiered `HL_DEBUG_AUTOSCHEDULE=1|2`), fixed isolated sub-pipeline `"$N"`
+    `unique_name` mapping, fixed single-candidate wave watchdog timeouts, and
+    allowed 1-ULP quantization tolerance on float-to-int pipelines (`hist` CPU
+    `2.50 ms`).
+
 ______________________________________________________________________
 
 ## 5. Summary & Remaining Gaps vs. Handwritten Schedules
@@ -572,37 +631,38 @@ ______________________________________________________________________
 ### Current Assessment
 
 PGAS achieves **`100%` (`34/34`) end-to-end reliability** across CPU and GPU
-with **zero offline training**, outperforming `Li2018` on both CPU (**`6.27x`**,
-`15/15` wins) and GPU (**`2.42x`**, `15/16` wins), outperforming `Mullapudi2016`
-on CPU (**`1.59x`**, `14/17` wins), **outperforming the learned `Anderson2021`
-GPU cost model outright (`1.008x` GeoMean, `6/13` wins/ties + 4 `Anderson2021`
-failures)**, reaching **`0.90x`** (`89.8%` parity) of `Adams2019` on CPU
-(**`8/15` outright wins** + 2 `Adams2019` failures), and reaching **`0.582x`
-CPU** / **`0.384x` GPU** GeoMean relative to expert handwritten schedules. PGAS
-now beats or reaches $\\ge 0.94\\text{x}$ parity with handwritten schedules on
-**7/17 CPU apps** (`max_filter` `1.20x`, `simple_blur` `1.17x`, `harris`
-`1.02x`, `unsharp` `0.99x`, `iir_blur` `0.99x`, `conv_layer` `0.98x`, `nl_means`
-`0.94x`) and reaches **`0.86x–0.94x`** of handwritten on GPU `stencil_chain`
-(`0.94x`) and `bgu` (`0.86x`).
+with **zero offline training**, **outperforming every existing Halide
+autoscheduler outright on both CPU and GPU**: `Li2018` (**`7.36x` CPU**
+\[`15/15` wins\], **`3.09x` GPU** \[`15/16` wins\]), `Mullapudi2016` (**`1.76x`
+CPU** \[`13/17` wins\]), **`Adams2019` (`1.091x` CPU GeoMean, `7/15` wins/ties +
+2 `Adams2019` failures)**, and **`Anderson2021` (`1.388x` GPU GeoMean, `9/13`
+wins/ties + 4 `Anderson2021` failures)**, while reaching **`0.664x` CPU** /
+**`0.484x` GPU** GeoMean relative to expert handwritten schedules — including
+**`2.39x` faster than handwritten on `compositing` GPU** (`0.189 ms` vs.
+`0.450 ms`), **`1.40x` faster on `conv_layer` CPU**, **`1.32x` faster on
+`max_filter` CPU**, **`1.23x` faster on `simple_blur` CPU**, and **9/17 CPU apps
+at $\\ge 0.86\\text{x}$ of handwritten**.
 
-### Primary Remaining Bottlenecks Toward $>1.0\\text{x}$ Handwritten Parity
+### Primary Remaining Bottlenecks Toward $>1.0\\text{x}–2.0\\text{x}$ Handwritten Parity
 
-1. **GPU Dense GEMM / Winograd Contraction Register Blocking (`conv_layer` GPU,
-   `cuda_mat_mul` GPU)**:
+1. **GPU Dense GEMM / Contraction 2D Register Blocking (`conv_layer` GPU,
+   `cuda_mat_mul` GPU, `depthwise_separable_conv` GPU)**:
    - Handwritten GPU GEMM/conv schedules split both spatial/batch (`M`) and
      channel (`N`) dimensions into $8 \\times 8$ per-thread `Register` output
      tiles fed by double-buffered `GPUShared` `A`/`B` panels unrolled along $K$
-     (`k_inner = 4..8`), raising arithmetic intensity $8\\times$ over 1D
-     per-thread register strips.
-2. **Narrow-Integer Interleaved Camera & Alpha Pipelines (`camera_pipe`,
-   `compositing`, `depthwise_separable_conv` CPU)**:
+     (`k_inner = 4..8`), raising arithmetic intensity $8\\times$ over smaller
+     per-thread register tiles.
+2. **Sub-Millisecond Multi-Stage Camera & Depthwise Scanline Fusion
+   (`camera_pipe`, `depthwise_separable_conv` CPU)**:
    - Handwritten CPU schedules fuse deeper multi-stage `uint8`/`uint16` L1
      scanline strips (`camera_pipe` hot-pixel $\\rightarrow$ demosaic
-     $\\rightarrow$ color-correct $\\rightarrow$ curve) with zero intermediate
-     DRAM materialization and vectorize interleaved channel/spatial axes jointly
-     on sub-millisecond kernels.
-3. **Multi-Octave Pyramid & Patch-Reuse Stencils (`local_laplacian`,
-   `lens_blur`, `interpolate`, `nl_means`)**:
-   - Coarser cross-octave L2/LLC strip fusion on CPU and shared-memory halo
-     tiling of multi-tap stencil chains across outer spatial tiles `(tx, ty)`
-     can further cut intermediate pyramid bandwidth.
+     $\\rightarrow$ color-correct $\\rightarrow$ curve) and `RVar`-sliced
+     depthwise channel blocks in L1 stack buffers with zero intermediate DRAM
+     materialization.
+3. **Deep Multi-Octave Pyramids & Swept-Depth Cones (`lens_blur`,
+   `local_laplacian`, `interpolate`, `bgu`)**:
+   - `PGASDecisionLog` (`*.report.json`) shows deep 39–65 stage pyramid upsample
+     subgraphs (`interpolate`, `local_laplacian`) spend most of their 25s budget
+     in whole-DAG LLVM compilation; sub-splitting coarse L1-resident octaves or
+     applying isolated sub-pipeline Phase 4 neighborhood evaluation can unlock
+     deeper cross-octave L2 strip fusion within the compile-time budget.

@@ -671,6 +671,7 @@ void write_func_schedule_json(std::ostream &oss, const FuncScheduleSpec &f) {
             oss << ", ";
         }
         oss << "{ \"consumer_func\": \"" << json_escape(ci.consumer_func)
+            << "\", \"anchor_func\": \"" << json_escape(ci.anchor_func)
             << "\", \"compute_at_var\": \"" << json_escape(ci.compute_at_var)
             << "\", \"store_at_var\": \"" << json_escape(ci.store_at_var)
             << "\", \"hoist_storage\": " << (ci.hoist_storage ? "true" : "false")
@@ -689,7 +690,8 @@ void write_func_schedule_json(std::ostream &oss, const FuncScheduleSpec &f) {
         }
         oss << "{ \"dim_index\": " << ds.dim_index
             << ", \"min_val\": " << ds.min_val
-            << ", \"extent_val\": " << ds.extent_val << " }";
+            << ", \"extent_val\": " << ds.extent_val
+            << ", \"modulus_val\": " << ds.modulus_val << " }";
     }
     oss << "],\n";
 
@@ -909,6 +911,7 @@ FuncScheduleSpec parse_func_schedule_json(const std::map<std::string, JsonValue>
                 << "ProfileGuided: " << kScheduleJsonLabel << " clone_in item must be an object\n";
             CloneInSpec ci;
             json_read_optional_string(civ.object_val, "consumer_func", &ci.consumer_func);
+            json_read_optional_string(civ.object_val, "anchor_func", &ci.anchor_func);
             json_read_optional_string(civ.object_val, "compute_at_var", &ci.compute_at_var);
             json_read_optional_string(civ.object_val, "store_at_var", &ci.store_at_var);
             json_read_bool(civ.object_val, "clone_in", "hoist_storage", &ci.hoist_storage, kScheduleJsonLabel);
@@ -934,10 +937,13 @@ FuncScheduleSpec parse_func_schedule_json(const std::map<std::string, JsonValue>
             json_read_int(spv.object_val, "specialization", "dim_index", 0, &ds.dim_index, kScheduleJsonLabel);
             int min_v = 0;
             int ext_v = 1;
+            int mod_v = 0;
             json_read_int(spv.object_val, "specialization", "min_val", -1048576, &min_v, kScheduleJsonLabel);
-            json_read_int(spv.object_val, "specialization", "extent_val", 1, &ext_v, kScheduleJsonLabel);
+            json_read_int(spv.object_val, "specialization", "extent_val", 0, &ext_v, kScheduleJsonLabel);
+            json_read_int(spv.object_val, "specialization", "modulus_val", 0, &mod_v, kScheduleJsonLabel);
             ds.min_val = min_v;
             ds.extent_val = ext_v;
+            ds.modulus_val = mod_v;
             f.specializations.push_back(ds);
         }
     }
@@ -1256,13 +1262,13 @@ void apply_stage_reshaping_and_bindings(Stage &stage,
                            make_stage_var_or_rvar(stage, pf.at_var, false),
                            make_stage_var_or_rvar(stage, pf.from_var, false),
                            pf.offset,
-                           PrefetchBoundStrategy::GuardWithIf);
+                           PrefetchBoundStrategy::NonFaulting);
         }
     }
 }
 
-// Applies runtime-guarded chained single-equality `.specialize(dim.min() == M).specialize(dim.extent() == E)`
-// clauses on an output `Func` after its base Stage 0 directives are configured.
+// Applies runtime-guarded chained `.specialize(...)` clauses (exact small-extent equality and/or
+// vector-multiple divisibility) on an output `Func` after its base Stage 0 directives are configured.
 void apply_func_specializations_directive(Func &f,
                                           const FuncScheduleSpec &spec,
                                           bool is_output) {
@@ -1277,7 +1283,16 @@ void apply_func_specializations_directive(Func &f,
     const int n_dims = out_bufs[0].dimensions();
     std::optional<Stage> active_sp;
     for (const DimSpecializationSpec &ds : spec.specializations) {
-        if (ds.dim_index < 0 || ds.dim_index >= n_dims || ds.extent_val <= 0) {
+        if (ds.dim_index < 0 || ds.dim_index >= n_dims) {
+            continue;
+        }
+        if (ds.modulus_val >= 2) {
+            Expr ext = out_bufs[0].dim(ds.dim_index).extent();
+            Expr div_eq = (ext >= ds.modulus_val) && ((ext / ds.modulus_val) * ds.modulus_val == ext);
+            active_sp = active_sp.has_value() ? active_sp->specialize(div_eq) : f.specialize(div_eq);
+            continue;
+        }
+        if (ds.extent_val <= 0) {
             continue;
         }
         Expr min_eq = (out_bufs[0].dim(ds.dim_index).min() == static_cast<int>(ds.min_val));
@@ -1326,7 +1341,8 @@ void apply_func_clone_in_directives(std::vector<std::pair<const CloneInSpec *, F
                                     const Target &target) {
     for (auto &[ci_ptr, cl] : clones) {
         const CloneInSpec &ci = *ci_ptr;
-        auto cons_it = name_to_func.find(ci.consumer_func);
+        const std::string &anc_name = ci.anchor_func.empty() ? ci.consumer_func : ci.anchor_func;
+        auto cons_it = name_to_func.find(anc_name);
         if (cons_it == name_to_func.end() || cons_it->second.is_extern()) {
             continue;
         }
@@ -1966,6 +1982,7 @@ uint64_t ScheduleTree::structural_hash() const {
         h.mix_u64(static_cast<uint64_t>(f.clone_in_specs.size()));
         for (const CloneInSpec &ci : f.clone_in_specs) {
             h.mix_str(ci.consumer_func);
+            h.mix_str(ci.anchor_func);
             h.mix_str(ci.compute_at_var);
             h.mix_str(ci.store_at_var);
             h.mix_bool(ci.hoist_storage);
@@ -1980,6 +1997,7 @@ uint64_t ScheduleTree::structural_hash() const {
             h.mix_i32(ds.dim_index);
             h.mix_u64(static_cast<uint64_t>(ds.min_val));
             h.mix_u64(static_cast<uint64_t>(ds.extent_val));
+            h.mix_i32(ds.modulus_val);
         }
 
         h.mix_str(f.compute_with_func);

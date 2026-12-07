@@ -445,11 +445,21 @@ void enumerate_gpu_subgraph_candidates(const DAGInfo &dag,
                     gcfg.lattice_level = lvl;
                     run_gpu_cfg(gcfg, cx * cy <= 4 && lvl == DominanceLatticeLevel::OuterTileComputeAt && t == 0);
 
-                    if ((ch.has_associative_rdom || ch.has_rvar_bound_producer) &&
+                    if ((ch.has_stencil_edges || ch.has_associative_rdom || ch.has_rvar_bound_producer) &&
                         !ch.has_scatter && t < 2 && lvl != DominanceLatticeLevel::AllRoot) {
                         gcfg.stage_rvar_in_shared = true;
                         gcfg.rvar_chunk = gtune.rvar_stage_chunk_size;
-                        run_gpu_cfg(gcfg, false);
+                        run_gpu_cfg(gcfg, ch.has_stencil_edges && cx == 2 && cy == 2 && t == 0 &&
+                                              lvl == DominanceLatticeLevel::OuterTileComputeAt);
+
+                        if (gtune.enable_gpu_shared_async && target.has_feature(Target::CUDA) &&
+                            target.get_cuda_capability_lower_bound() >= 80 &&
+                            ch.has_stencil_edges && cx == 2 && cy == 2 && t == 0 &&
+                            lvl == DominanceLatticeLevel::OuterTileComputeAt) {
+                            GPUCandidateConfig async_st = gcfg;
+                            async_st.use_async_shared_copy = true;
+                            run_gpu_cfg(async_st, /*priority=*/true);
+                        }
 
                         if (target_supports_gpu_lanes(target, hw) && gcfg.bx == warp) {
                             gcfg.use_gpu_lanes = true;

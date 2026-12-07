@@ -1620,6 +1620,7 @@ void mark_structural_cut_nodes(const Target &target,
 
         bool has_gather_consumer = false;
         bool has_downsample_octave_change = false;
+        bool has_upsample_octave_change = false;
         bool has_coarse_upsample_consumer = false;
         bool has_clamped_octave_consumer = false;
         for (const std::string &cname : node.consumers) {
