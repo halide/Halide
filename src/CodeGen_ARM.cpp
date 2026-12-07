@@ -1594,7 +1594,7 @@ void CodeGen_ARM::visit(const Store *op) {
         return;
     }
 
-    if (simd_intrinsics_disabled()) {
+    if (simd_intrinsics_disabled() || emit_atomic_stores) {
         CodeGen_CPU::visit(op);
         return;
     }

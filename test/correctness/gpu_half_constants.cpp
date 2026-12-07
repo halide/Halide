@@ -4,8 +4,8 @@ using namespace Halide;
 
 int main(int argc, char **argv) {
     Target target = get_jit_target_from_environment();
-    if (!target.has_gpu_feature()) {
-        printf("[SKIP] No GPU target enabled.\n");
+    if (!target.has_feature(Target::CUDA)) {
+        printf("[SKIP] Test only applies to CUDA.\n");
         return 0;
     }
 

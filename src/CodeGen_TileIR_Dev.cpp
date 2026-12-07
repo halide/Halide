@@ -1679,7 +1679,7 @@ private:
         std::vector<int> src_bit(out_bits, -1);
         std::vector<int> out_bit(src_bits, -1);
         for (int k = 0; k < out_bits; k++) {
-            const int d = op->indices[1 << k] - base;
+            const int d = op->indices[(size_t)1 << k] - base;
             if (d == 0) {
                 continue;
             }

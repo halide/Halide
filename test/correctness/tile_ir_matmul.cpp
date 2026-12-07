@@ -21,10 +21,10 @@ int main(int argc, char **argv) {
     RDom k(0, N);
 
     A.for_each_value([&](float16_t &a) {
-        a = float16_t(rng() & 1);
+        a = float16_t((float)(rng() & 1));
     });
     B.for_each_value([&](float16_t &b) {
-        b = float16_t(rng() & 1);
+        b = float16_t((float)(rng() & 1));
     });
 
     auto &A_u16 = *reinterpret_cast<Buffer<uint16_t> *>(&A);
