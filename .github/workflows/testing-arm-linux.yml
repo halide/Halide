@@ -29,86 +29,9 @@ permissions:
   contents: read
 
 jobs:
-  arm-64:
+  arm-linux:
     if: "!contains(github.event.pull_request.labels.*.name, 'skip_buildbots')"
-    name: arm-64 / ${{ matrix.uv_group }}
-    runs-on: ubuntu-24.04-arm
-    strategy:
-      fail-fast: false
-      matrix:
-        uv_group: [ "ci-llvm-main", "ci-llvm-23", "ci-llvm-22" ]
-
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: astral-sh/setup-uv@v7
-
-      - name: Install system dependencies
-        run: |
-          apt_update() {
-            for i in 1 2 3; do
-              if sudo apt-get update; then return 0; fi
-              echo "apt-get update failed (attempt $i/3), retrying in 10s..."
-              sleep 10
-            done
-            return 1
-          }
-          apt_update
-
-          sudo apt-get install -y \
-            libpng-dev \
-            libjpeg-dev
-
-      - name: Sync CI environment
-        run: |
-          uv sync --frozen --python linux-aarch64-gnu --group '${{ matrix.uv_group }}' --no-install-workspace
-          echo "${GITHUB_WORKSPACE}/.venv/bin" >> "$GITHUB_PATH"
-          echo "VIRTUAL_ENV=${GITHUB_WORKSPACE}/.venv" >> "$GITHUB_ENV"
-
-      - name: Configure LLVM
-        run: echo "Halide_LLVM_ROOT=$(halide-llvm --prefix)" >> "$GITHUB_ENV"
-
-      - name: Configure CMake
-        run: cmake --preset ci-linux-arm-64
-
-      - name: Initial build
-        run: cmake --build build
-
-      - name: Detect host target
-        run: |
-          HOST_TARGET=$(./build/src/autoschedulers/common/get_host_target)
-          echo "HAS_SVE2=$([[ "$HOST_TARGET" == *sve2* ]] && echo true || echo false)" >> "$GITHUB_ENV"
-          echo "Detected host target: ${HOST_TARGET}"
-
-      - name: Test (host)
-        if: env.HAS_SVE2 == 'true'
-        run: |
-          cmake -S . -B build -DHalide_TARGET=host
-          cmake --build build
-          ctest --test-dir build --build-config RelWithDebInfo --output-on-failure -LE "performance|autoschedulers" -j "$(nproc)"
-          ctest --test-dir build --build-config RelWithDebInfo --output-on-failure -L "performance|autoschedulers" --repeat until-pass:5
-
-      - name: Test (NEON)
-        run: |
-          cmake -S . -B build -DHalide_TARGET=arm-64-linux-arm_dot_prod-arm_fp16
-          cmake --build build
-          ctest --test-dir build --build-config RelWithDebInfo --output-on-failure -LE "performance|autoschedulers" -j "$(nproc)"
-          ctest --test-dir build --build-config RelWithDebInfo --output-on-failure -L "performance|autoschedulers" --repeat until-pass:5
-
-      - name: Test (no extensions)
-        run: |
-          cmake -S . -B build -DHalide_TARGET=cmake
-          cmake --build build
-          ctest --test-dir build --build-config RelWithDebInfo --output-on-failure -LE "performance|autoschedulers" -j "$(nproc)"
-          ctest --test-dir build --build-config RelWithDebInfo --output-on-failure -L "performance|autoschedulers" --repeat until-pass:5
-
-  # GitHub's ARM runners can't execute 32-bit ARM code, so this job builds Halide
-  # natively on arm-64, cross-compiles the AOT generator tests and apps for
-  # arm-32-linux as described in doc/HalideCMakePackage.md ("Cross compiling"),
-  # and runs them under qemu-arm.
-  arm-32:
-    if: "!contains(github.event.pull_request.labels.*.name, 'skip_buildbots')"
-    name: arm-32 / ${{ matrix.uv_group }}
+    name: arm / ${{ matrix.uv_group }}
     runs-on: ubuntu-24.04-arm
     strategy:
       fail-fast: false
@@ -162,11 +85,45 @@ jobs:
       - name: Configure LLVM
         run: echo "Halide_LLVM_ROOT=$(halide-llvm --prefix)" >> "$GITHUB_ENV"
 
-      - name: Build and install Halide (host)
+      - name: Configure CMake
+        run: cmake --preset ci-linux-arm-64
+
+      - name: Initial build
+        run: cmake --build build
+
+      - name: Detect host target
         run: |
-          cmake --preset ci-linux-arm-64 -DWITH_TESTS=NO -DWITH_TUTORIALS=NO
+          HOST_TARGET=$(./build/src/autoschedulers/common/get_host_target)
+          echo "HAS_SVE2=$([[ "$HOST_TARGET" == *sve2* ]] && echo true || echo false)" >> "$GITHUB_ENV"
+          echo "Detected host target: ${HOST_TARGET}"
+
+      - name: Test (host)
+        if: env.HAS_SVE2 == 'true'
+        run: |
+          cmake -S . -B build -DHalide_TARGET=host
           cmake --build build
-          cmake --install build --prefix "${GITHUB_WORKSPACE}/local"
+          ctest --test-dir build --build-config RelWithDebInfo --output-on-failure -LE "performance|autoschedulers" -j "$(nproc)"
+          ctest --test-dir build --build-config RelWithDebInfo --output-on-failure -L "performance|autoschedulers" --repeat until-pass:5
+
+      - name: Test (NEON)
+        run: |
+          cmake -S . -B build -DHalide_TARGET=arm-64-linux-arm_dot_prod-arm_fp16
+          cmake --build build
+          ctest --test-dir build --build-config RelWithDebInfo --output-on-failure -LE "performance|autoschedulers" -j "$(nproc)"
+          ctest --test-dir build --build-config RelWithDebInfo --output-on-failure -L "performance|autoschedulers" --repeat until-pass:5
+
+      - name: Test (no extensions)
+        run: |
+          cmake -S . -B build -DHalide_TARGET=cmake
+          cmake --build build
+          ctest --test-dir build --build-config RelWithDebInfo --output-on-failure -LE "performance|autoschedulers" -j "$(nproc)"
+          ctest --test-dir build --build-config RelWithDebInfo --output-on-failure -L "performance|autoschedulers" --repeat until-pass:5
+
+      # GitHub's ARM runners can't execute 32-bit ARM code, so cross-compile the
+      # AOT generator tests and apps for arm-32-linux as described in
+      # doc/HalideCMakePackage.md ("Cross compiling") and run them under qemu-arm.
+      - name: Install Halide
+        run: cmake --install build --prefix "${GITHUB_WORKSPACE}/local"
 
       - name: Build generators (host)
         run: |
