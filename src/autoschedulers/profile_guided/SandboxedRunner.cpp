@@ -979,6 +979,24 @@ bool remap_candidate_to_isolated_subdag(const DAGInfo &sub_dag,
                 sub_dag.find_node(orig->shared_stage_in.consumer_func) != nullptr) {
                 spec.shared_stage_in = orig->shared_stage_in;
             }
+            if (orig) {
+                for (const VirtualStageSpec &vn : orig->virtual_nodes) {
+                    if (vn.kind == VirtualNodeKind::WrapEdge &&
+                        !vn.anchor_func.empty() && sub_dag.find_node(vn.anchor_func) != nullptr) {
+                        VirtualStageSpec kept = vn;
+                        std::vector<std::string> sub_cons;
+                        for (const std::string &cn : vn.consumer_funcs) {
+                            if (sub_dag.find_node(cn) != nullptr) {
+                                sub_cons.push_back(cn);
+                            }
+                        }
+                        if (vn.consumer_funcs.empty() || !sub_cons.empty()) {
+                            kept.consumer_funcs = std::move(sub_cons);
+                            spec.virtual_nodes.push_back(std::move(kept));
+                        }
+                    }
+                }
+            }
             sub_tree.funcs.push_back(std::move(spec));
             continue;
         }
@@ -1590,7 +1608,7 @@ UniqueWinHandle create_worker_job_object(uint64_t memory_limit_bytes) {
 // Builds a failed `CandidateRunResult` from an abnormal Win32 worker exit code when no result file was written.
 CandidateRunResult format_win32_worker_crash_result(DWORD exit_code) {
     CandidateRunResult res;
-    if (exit_code == 3u) {
+    if (exit_code == 77u) {
         res.timed_out = true;
         res.error_message = "Worker per-candidate watchdog timed out";
         return res;
@@ -1772,6 +1790,11 @@ CandidateRunResult format_posix_worker_crash_result(int status, uint64_t memory_
             res.out_of_memory = true;
         }
     } else if (WIFEXITED(status)) {
+        if (WEXITSTATUS(status) == 77) {
+            res.timed_out = true;
+            res.error_message = "Worker per-candidate watchdog timed out";
+            return res;
+        }
         res.error_message = "Worker exited with status " + std::to_string(WEXITSTATUS(status)) +
                             " without writing result";
     } else {
@@ -2095,20 +2118,34 @@ void evaluate_batch_parallel_waves(const std::string &worker_bin,
         }
 
         // Phase A: Wait until all workers in the wave finish `compile_jit` (or exit/timeout).
-        const double compile_cap = std::clamp(
-            wave_rem - 0.35, stune.worker_per_cand_min_sec,
-            (std::max)(stune.worker_per_cand_min_sec, stune.worker_per_cand_max_sec + 6.0));
-        BudgetTimer compile_timer((std::max)(1.0, (std::min)(wave_rem - 0.3, compile_cap)));
+        // Do NOT cut off the wave while `ready_count == 0` unless the full `compile_cap` expires;
+        // once >= 1 worker reaches `"READY"`, start a 2.0s straggler grace window so a single
+        // pathological candidate never starves already-compiled workers.
+        const double compile_cap = (std::max)(1.0, (std::min)(wave_rem - 0.6,
+                                                              (std::max)(stune.worker_per_cand_min_sec, stune.worker_per_cand_max_sec)));
+        BudgetTimer compile_timer(compile_cap);
+        std::optional<BudgetTimer> straggler_timer;
         while (!compile_timer.expired(0.0)) {
             bool all_ready_or_done = true;
+            int ready_count = 0;
             for (auto &slot : slots) {
-                if (!slot->proc.poll_exited() &&
-                    !has_signal_token(slot->compiled_file.path, "READY")) {
+                const bool is_ready = has_signal_token(slot->compiled_file.path, "READY");
+                if (is_ready) {
+                    ++ready_count;
+                }
+                if (!slot->proc.poll_exited() && !is_ready) {
                     all_ready_or_done = false;
                 }
             }
             if (all_ready_or_done) {
                 break;
+            }
+            if (ready_count >= 1) {
+                if (!straggler_timer.has_value()) {
+                    straggler_timer.emplace((std::min)(2.0, compile_timer.remaining_sec()));
+                } else if (straggler_timer->expired(0.0)) {
+                    break;
+                }
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(4));
         }
@@ -2328,7 +2365,18 @@ bool prepare_candidate_execution_pipeline(const Pipeline &pipeline,
     exec_out->run_target = collect_profile_counters ?
                                base_target.with_feature(Target::Profile) :
                                base_target;
-    active_tree.apply_to_pipeline(exec_out->active_pipe, exec_out->run_target);
+    if (base_target.has_gpu_feature() || active_dag.nodes.size() >= 10) {
+        // Strip `.specialize()` branches during intermediate JIT tournament screening on GPU
+        // (`2x` `ptxas` savings) and >=10-node CPU pipelines; full specialization emits in final AOT.
+        ScheduleTree lean_tree = active_tree;
+        for (FuncScheduleSpec &lfs : lean_tree.funcs) {
+            lfs.specializations.clear();
+            lfs.param_guards.clear();
+        }
+        lean_tree.apply_to_pipeline(exec_out->active_pipe, exec_out->run_target);
+    } else {
+        active_tree.apply_to_pipeline(exec_out->active_pipe, exec_out->run_target);
+    }
     configure_runner_handlers(exec_out->active_pipe, exec_out->ctx, options.memory_limit_bytes);
 
     exec_out->io = prepare_pipeline_io(
@@ -2439,6 +2487,10 @@ bool execute_calibrated_timing_epochs(PreparedCandidateExecution &exec,
         if (!run_timed_epoch_loop(exec, scrubber, output_realization, num_epochs, inner_iters,
                                   /*scrub_every_epoch=*/true, &min_wall_ns)) {
             return finalize_runner_failure(exec.ctx, result_out);
+        }
+        if (exec.run_target.has_gpu_feature() && min_wall_ns < 1000.0) {
+            result_out->error_message = "Degenerate zero-launch GPU schedule";
+            return false;
         }
 
         result_out->wall_time_ns = std::isfinite(min_wall_ns) ? min_wall_ns : 0.0;
@@ -2978,9 +3030,21 @@ std::vector<CandidateRunResult> evaluate_candidates_batch(
                                    4;
         int max_workers = std::clamp(
             options.tuning.search.parallel_compile_workers, 1, (std::max)(1, phys_cores / 2));
-        if (eff_iso_id < 0 && dag.nodes.size() >= 48) {
+        if (target.has_gpu_feature()) {
+            // Use persistent single-context batch worker on GPU to avoid WDDM/CUDA per-process
+            // `cuInit` + `cuCtxCreate` serialization overhead and duplicate `infer_input_bounds` compiles.
+            max_workers = 1;
+        }
+#ifdef _WIN32
+        // On Windows, persistent batch evaluation (`run_worker_batch_evaluation`) avoids repeated
+        // `CreateProcessA` + 150 MB `Halide.dll` load + duplicate IO allocation while still isolating
+        // crashes/watchdog timeouts per candidate (`start_idx = next_uncompleted + 1`).
+        max_workers = 1;
+#else
+        if (eff_iso_id < 0 && dag.nodes.size() >= 32) {
             max_workers = (std::min)(max_workers, 2);
         }
+#endif
         if (max_workers >= 2 && active_cands.size() >= 2) {
             evaluate_batch_parallel_waves(
                 worker_bin, hlpipe_file.path, active_cands, target, hw, options,
@@ -3031,7 +3095,7 @@ std::vector<CandidateRunResult> evaluate_candidates_batch(
                     proc_status.error_message;
             completed[next_uncompleted] = true;
 
-            if (proc_status.timed_out) {
+            if (proc_status.timed_out && batch_timer.expired(1.2)) {
                 mark_remaining_batch_timed_out(next_uncompleted + 1, completed, &results);
                 break;
             }

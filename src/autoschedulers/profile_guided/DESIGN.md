@@ -126,15 +126,15 @@ PGAS executes in six sequential phases (Phases 0–5):
 ```mermaid
 flowchart TD
     A["GenGen / Pipeline::apply_autoscheduler(target, params)"] --> P0
-    P0["Phase 0: Schedule Input, Cache Lookup & HardwareProfile Resolution<br/>Optional schedule_in JSON replay OR SHA-256(Version, Target, Topology, IR, Params)<br/>Hit: parse ScheduleTree JSON, apply to live Pipeline & set schedule_source (&lt;1 ms)"]
+    P0["Phase 0: Schedule Input, Cache Lookup &amp; HardwareProfile Resolution<br/>Optional schedule_in JSON replay OR SHA-256(Version, Target, Topology, IR, Params)<br/>Hit: parse ScheduleTree JSON, apply to live Pipeline &amp; set schedule_source (&lt;1 ms)"]
     P0 -- Cache Miss --> P1
-    P1["Phase 1: Static Bounds Analysis, Proxy Trace & Structural Partitioning<br/>Propagate ArgumentEstimates -> infer minimum-legal proxy dims (pyramid/weight safe)<br/>Single trace run -> footprints, dynamic RDoms, L2-aware multi-octave cuts"]
+    P1["Phase 1: Semantic-Only Hard-Cut DAG Analysis &amp; Proxy Trace<br/>Propagate ArgumentEstimates -&gt; hard cuts ONLY at extern/output/global-hazard<br/>Compute canonical AST/footprint isomorphism classes &amp; single proxy trace"]
     P1 --> P2
-    P2["Phase 2: Configurable Algebraic Spanning Grammar & Box-Inference CSP<br/>Lift partial/seed locks -> synthesize IR/HW/2D-core/Jacobian splits &amp; RVar scopes<br/>2D/3D register micro-kernels, GPUShared Func::in() staging, folded L1/L2 segments"]
+    P2["Phase 2: ScheduleGraph, FusionDP, 4-Tier TensorTiler &amp; GuardSynthesizer<br/>1. ScheduleGraph: recursive WrapEdge (.in), SplitCone (clone_in), FactorReduction (rfactor)<br/>2. FusionDP: exact box_required DP over L1/L2/L3/Shared trapezoids, cones &amp; gather halos<br/>3. TensorTiler: 4-tier N-D (Grid &sup; CTA/L2+ro &sup; Warp/SIMD/Tile &sup; Reg+ri) &amp; matrix units<br/>4. GuardSynthesizer: conjunctive Estimate fast-path .specialize() + RoundUp padding"]
     P2 --> P3
-    P3["Phase 3: Isolated Subgraph Tournament & Grafting<br/>halide_pgas_worker / ProfilerScope runs K=24 candidates (&gt;=150 samples + LLC scrub)<br/>Extract time + exact halide_profiler_func_stats counters; standalone fallback on &gt;10x skew<br/>Graft top subgraph schedules & verify end-to-end wall-clock without -profile"]
+    P3["Phase 3: IsoSearch Deduplicated Multi-Fidelity ASHA Tournament<br/>Tune 1 canonical micro-kernel per isomorphism class &amp; cache regime<br/>Persistent worker batching (1x bounds infer) + ASHA rung promotion -&gt; un-profiled graft"]
     P3 --> P4
-    P4["Phase 4: Hybrid Online SurrogateModel &amp; Closed-Loop CEGAR<br/>Fit scale-invariant prior-anchored surrogate (RooflineMax + PairwiseRank + 4D GP)<br/>Diagnose Symptom A/B/C profiler anomalies -> screen &amp; verify top repairs"]
+    P4["Phase 4: Hybrid Online SurrogateModel &amp; Closed-Loop CEGAR<br/>Fit scale-invariant prior-anchored surrogate (RooflineMax + PairwiseRank + 4D GP)<br/>Diagnose Symptom A/B/C profiler anomalies &amp; cross-cut FusionDP rewrites"]
     P4 --> P5
     P5["Phase 5: Numerical Equivalence Verification, JSON Persistence &amp; Emission<br/>Verify bit-exact ints &amp; reduction-scaled FP tolerances against baseline<br/>Apply ScheduleTree to Pipeline, save JSON cache / schedule_out &amp; emit .schedule.h"]
 ```
@@ -461,6 +461,59 @@ capabilities:
   domain- or target-specific tuning without recompiling `Halide_ProfileGuided`,
   and automatically incorporates active configuration state into the SHA-256
   `ScheduleCache` key.
+
+### Decision 10: Five Orthogonal `>2x` Compiler Modules (`ScheduleGraph`, `FusionDP`, `TensorTiler`, `IsoSearch`, `GuardSynthesizer`)
+
+- **Choice**: Eliminate remaining structural expressiveness, partitioning,
+  dimensionality, search-throughput, and symbolic-boundary ceilings via five
+  self-contained, heuristic-free compiler modules:
+  1. **`ScheduleGraph` *(Recursive Virtual-Node Staging IR)***: Promotes
+     `.in(v)` (`WrapEdge`, supporting global `f.in()` and multi-hop `.in().in()`
+     chains), `.clone_in(v)` (`SplitCone`), and `.rfactor(rv, u)`
+     (`FactorReduction`) into recursive first-class virtual stage specifications
+     (`VirtualStageSpec`) scheduled by the exact same placement, storage, and
+     loop grammar—unlocking privatized L1 `Stack` / `GPUShared` `.rfactor()` and
+     `f.in()` histograms (`hist`, `bilateral_grid`, `bgu`) and multi-consumer
+     shared tile staging (`lens_blur`, `harris`, `nl_means`).
+  2. **`FusionDP` *(Exact Box-Capacity Dynamic Programming Partitioner)***:
+     Restricts Phase 1 hard cuts strictly to semantic barriers (`extern`,
+     pipeline outputs, and global non-associative hazards) and solves
+     multi-stage region formation via Roofline dynamic programming over
+     transitive `Internal::box_required` footprints across $(C\_{L1}, C\_{L2},
+     C\_{L3}, C\_{\\text{Shared}})$—automatically discovering single-pass folded
+     L2 stencil chains (`stencil_chain` CPU), multi-stage `GPUShared` stencil
+     trapezoids (`stencil_chain` GPU), multi-octave L2/L3/`GPUShared` pyramid
+     wavefront cones (`local_laplacian`, `interpolate`, `lens_blur`), and shared
+     halo staging for bounded random gathers (`lens_blur`).
+  3. **`TensorTiler` *(Rank-Agnostic 4-Tier $N$-D & Cooperative-Matrix
+     Tiler)***: Generalizes 2D `RuleTiling`/`RuleReduction` into a 4-tier affine
+     tiling solver ($\\text{Grid} \\supset \\text{CTA/L2 Tile }(r_o, w_x \\times
+     w_y\\text{ warps}) \\supset \\text{Warp/SIMD/}\\texttt{MemoryType::Tile}
+     \\supset \\text{Register Micro-Tile }(r_i)$) maximizing operational
+     intensity $\\prod_d b_d \\big/ \\sum_e |\\text{Proj}\_e(b)|$ across
+     arbitrary $N$-D tensor subspaces (`(d, x, y, b)`), synthesizing multi-warp
+     $8 \\times 8$ / 64-register CTA contractions (`cuda_mat_mul`, `conv_layer`,
+     `depthwise_separable_conv`), `MemoryType::Tile` cooperative matrix / narrow
+     dot-product bindings, $\\ge 64\\text{ B}$ cache-line transpose strips
+     (`iir_blur`), and single-launch 3D GPU reduction grids (`nl_means`).
+  4. **`IsoSearch` *(Subgraph Isomorphism Deduplication & Multi-Fidelity
+     ASHA)***: Hashes subgraphs up to AST/footprint isomorphism modulo extent so
+     repeated structures (32 stencil stages, 8–10 pyramid octaves, ResNet
+     blocks) tune a single canonical micro-kernel per cache regime, paired with
+     persistent single-bounds-inference worker batching and Asynchronous
+     Successive Halving (ASHA) to evaluate $5\\text{--}10\\times$ more
+     candidates within `budget_sec`.
+  5. **`GuardSynthesizer` *(Estimate-Driven Conjunctive `.specialize()` Fast
+     Paths)***: Synthesizes a single runtime-guarded conjunctive
+     `.specialize(cond)` fast path from `ArgumentEstimates` (scalar reduction
+     extents, small constant channel/filter extents, unit-extent stride collapse
+     `extent_0 == 1 => stride_1 == 1`, and vector/warp-aligned extents) paired
+     with `align_storage` padding so inner loops legally upgrade `GuardWithIf`
+     $\\to$ `TailStrategy::RoundUp` while preserving an exact unspecialized
+     fallback.
+- **Justification**: Each module replaces ad-hoc special cases with one clean
+  algebraic invariant, allowing PGAS to surpass handwritten `apps/` schedules by
+  $>2\\times$ without domain-specific heuristics.
 
 ______________________________________________________________________
 
@@ -1026,16 +1079,16 @@ ______________________________________________________________________
 
 ## 5. Implementation Outline (`src/autoschedulers/profile_guided/`)
 
-| Module                         | Source Files                                                                                                                                                    | Responsibilities                                                                                                                                                                                                                                                                                              |
-| :----------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| **1. Plugin & Options**        | `PGASPlugin.cpp`, `PGASOptions.h/.cpp`, `PGASDecisionLog.h/.cpp`, `PGASTuningConfig.h/.cpp`, `default_config.json`                                              | Registers `ProfileGuided` via `REGISTER_AUTOSCHEDULER(ProfileGuided)`; parses `AutoschedulerParams::extra`, `schedule_in`/`schedule_out`/`report_out` JSON paths, and externalized JSON tuning thresholds (`autoscheduler.config`); emits tiered `ASLog(1\|2)` and structured JSON decision reports.          |
-| **2. Hardware Prober**         | `HardwareProfile.h/.cpp`, `JsonParser.h/.cpp`                                                                                                                   | Self-contained RFC 8259 `JsonParser` + host auto-prober (`GetLogicalProcessorInformationEx` on Windows, `sysctl` on macOS, `/sys/devices/system/cpu` on Linux, dynamic CUDA/DXGI/OpenCL GPU queries, and multi-backend `Target` presets).                                                                     |
-| **3. DAG & Proxy Tracer**      | `DAGAnalyzer.h/.cpp`, `TraceAnalyzer.h/.cpp`                                                                                                                    | Extracts `Function` DAG, propagates `ArgumentEstimates`, records call-site multiplicities and `RVar`-bound producer edges, computes pyramid/weight-safe proxy sizes, runs single-pass `halide_trace`, and identifies L2-aware multi-octave structural cuts.                                                   |
-| **4. Schedule Grammar**        | `ScheduleTree.h/.cpp`, `RuleGenerator.h/.cpp`, `RulePlacement.h/.cpp`, `RuleTiling.h/.cpp`, `RuleReduction.h/.cpp`, `RuleLegality.h/.cpp`, `RuleHelpers.h/.cpp` | Defines `ScheduleTree` AST, canonical JSON serialization, structural hashing, modular 4-rule CPU/GPU enumeration (`RVar` fusion, folded L1/L2 segments, 2D/3D register micro-kernels, `GPUShared` `Func::in()` staging, small-grid GPU blocks), and `Halide::Func` lowering.                                  |
-| **5. Analytical Pruner**       | `AnalyticalPruner.h/.cpp`                                                                                                                                       | Implements L1D/GPUShared working-set bounds (with `RVar`-sliced footprints), cluster-shared L2 & memory caps, span-aware TLB guard, accumulator-aware register pressure caps, and recompute-aware Roofline lower-bound ranking.                                                                               |
-| **6. Candidate Runner**        | `SandboxedRunner.h/.cpp`, `pgas_worker_main.cpp`, `RemoteHook.h/.cpp`                                                                                           | Cross-platform `halide_pgas_worker` isolation (Windows JobObject / POSIX `posix_spawn`+`rlimit` via `serialize_pipeline` + JSON `ScheduleTree` IPC), in-process `ProfilerScope` + `custom_malloc` fallback, `exec_hook` remote runner, $200;\\mu\\text{s}$ calibrated harness, and out-of-band LLC scrubbing. |
-| **7. Search, Cache & Codegen** | `TournamentSearch.h/.cpp`, `SurrogateModel.h/.cpp`, `ScheduleCache.h/.cpp`, `Sha256Hasher.h/.cpp`, `ScheduleEmitter.h/.cpp`                                     | Simultaneous subgraph tournament, skew-triggered standalone subgraph fallback, grafting + un-profiled wall-clock timing, 4-mode `SurrogateModel` + CEGAR refinement, equivalence verifier, FIPS 180-4 SHA-256 JSON disk cache, and `.schedule.h` C++ emitter.                                                 |
-| **8. Test & Evaluation Suite** | `scripts/eval_apps.py`, `test/autoschedulers/profile_guided/`                                                                                                   | Unit, end-to-end, multi-backend GPU codegen (`CUDA`/`Metal`/`Vulkan`/`D3D12`/`OpenCL`/`WebGPU`), Python bindings (`full`/`partial`/`refine`/`retarget`), 1D–5D DAG fuzzing, and sequential `apps/` CPU/GPU benchmarking.                                                                                      |
+| Module                            | Source Files                                                                                                                                                                                                                             | Responsibilities                                                                                                                                                                                                                                                                                                     |
+| :-------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **1. Plugin & Options**           | `PGASPlugin.cpp`, `PGASOptions.h/.cpp`, `PGASDecisionLog.h/.cpp`, `PGASTuningConfig.h/.cpp`, `default_config.json`                                                                                                                       | Registers `ProfileGuided` via `REGISTER_AUTOSCHEDULER(ProfileGuided)`; parses `AutoschedulerParams::extra`, `schedule_in`/`schedule_out`/`report_out` JSON paths, and externalized JSON tuning thresholds (`autoscheduler.config`); emits tiered `ASLog(1\|2)` and structured JSON decision reports.                 |
+| **2. Hardware Prober**            | `HardwareProfile.h/.cpp`, `JsonParser.h/.cpp`                                                                                                                                                                                            | Self-contained RFC 8259 `JsonParser` + host auto-prober (`GetLogicalProcessorInformationEx` on Windows, `sysctl` on macOS, `/sys/devices/system/cpu` on Linux, dynamic CUDA/DXGI/OpenCL GPU queries, and multi-backend `Target` presets).                                                                            |
+| **3. DAG & Fusion DP**            | `DAGAnalyzer.h/.cpp`, `FusionDP.h/.cpp`, `TraceAnalyzer.h/.cpp`                                                                                                                                                                          | Extracts `Function` DAG with semantic-only hard cuts, computes canonical AST/footprint isomorphism hashes, runs `FusionDP` Roofline region/trapezoid/pyramid-cone partitioning over transitive `box_required`, and executes single-pass proxy tracing.                                                               |
+| **4. Schedule Graph & Tiler**     | `ScheduleTree.h/.cpp`, `ScheduleGraph.h/.cpp`, `TensorTiler.h/.cpp`, `GuardSynthesizer.h/.cpp`, `RuleGenerator.h/.cpp`, `RulePlacement.h/.cpp`, `RuleTiling.h/.cpp`, `RuleReduction.h/.cpp`, `RuleLegality.h/.cpp`, `RuleHelpers.h/.cpp` | Defines `ScheduleTree` + recursive `ScheduleGraph` virtual staging nodes (`WrapEdge`, `SplitCone`, `FactorReduction`), 4-tier $N$-D `TensorTiler` (multi-warp CTA, `MemoryType::Tile`, cache-line transpose strips), `GuardSynthesizer` conjunctive `.specialize()` + `RoundUp` guards, and `Halide::Func` lowering. |
+| **5. Analytical Pruner**          | `AnalyticalPruner.h/.cpp`                                                                                                                                                                                                                | Implements L1D/GPUShared working-set bounds (with transitive inline & `RVar`-sliced footprints), cluster-shared L2/L3 & memory caps, span-aware TLB guard, accumulator-aware register pressure caps, and recompute-aware Roofline lower-bound ranking.                                                               |
+| **6. Candidate Runner**           | `SandboxedRunner.h/.cpp`, `pgas_worker_main.cpp`, `RemoteHook.h/.cpp`                                                                                                                                                                    | Cross-platform `halide_pgas_worker` isolation with persistent single-bounds-inference batching, non-starving wave compile barriers, in-process `ProfilerScope` + `custom_malloc` fallback, `exec_hook` remote runner, $200;\\mu\\text{s}$ calibrated harness, and out-of-band LLC scrubbing.                         |
+| **7. IsoSearch, Cache & Codegen** | `IsoSearch.h/.cpp`, `TournamentSearch.h/.cpp`, `SurrogateModel.h/.cpp`, `ScheduleCache.h/.cpp`, `Sha256Hasher.h/.cpp`, `ScheduleEmitter.h/.cpp`                                                                                          | Subgraph isomorphism deduplication, Asynchronous Successive Halving (ASHA) multi-fidelity micro-kernel screening, skew-triggered standalone fallback, un-profiled grafting, 4-mode `SurrogateModel` + CEGAR refinement, equivalence verifier, SHA-256 JSON cache, and `.schedule.h` C++ emitter.                     |
+| **8. Test & Evaluation Suite**    | `scripts/eval_apps.py`, `test/autoschedulers/profile_guided/`                                                                                                                                                                            | Unit, end-to-end, multi-backend GPU codegen (`CUDA`/`Metal`/`Vulkan`/`D3D12`/`OpenCL`/`WebGPU`), Python bindings (`full`/`partial`/`refine`/`retarget`), 1D–5D DAG fuzzing, and sequential `apps/` CPU/GPU benchmarking.                                                                                             |
 
 ### Code Simplicity, Clarity & Readability Principles
 

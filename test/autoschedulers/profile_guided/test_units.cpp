@@ -1,6 +1,9 @@
 #include "AnalyticalPruner.h"
 #include "DAGAnalyzer.h"
+#include "FusionDP.h"
+#include "GuardSynthesizer.h"
 #include "HardwareProfile.h"
+#include "IsoSearch.h"
 #include "JsonParser.h"
 #include "PGASDecisionLog.h"
 #include "PGASOptions.h"
@@ -11,9 +14,11 @@
 #include "RulePlacement.h"
 #include "ScheduleCache.h"
 #include "ScheduleEmitter.h"
+#include "ScheduleGraph.h"
 #include "ScheduleTree.h"
 #include "Sha256Hasher.h"
 #include "SurrogateModel.h"
+#include "TensorTiler.h"
 #include "TraceAnalyzer.h"
 
 #include <cmath>
@@ -1235,10 +1240,10 @@ bool test_five_universal_laws() {
         out.set_estimates({{0, 256}, {0, 256}});
         Pipeline p_lut(out);
         DAGInfo dag_lut = analyze_dag(p_lut, host_t, cpu_hw);
-        const FuncNode *lut_n = dag_lut.find_node("law1_lut");
-        const FuncNode *f0_n = dag_lut.find_node("law1_f0");
-        const FuncNode *g_n = dag_lut.find_node("law1_g");
-        const FuncNode *out_n = dag_lut.find_node("law1_out");
+        const FuncNode *lut_n = dag_lut.find_node(lut.name());
+        const FuncNode *f0_n = dag_lut.find_node(f0.name());
+        const FuncNode *g_n = dag_lut.find_node(g.name());
+        const FuncNode *out_n = dag_lut.find_node(out.name());
         PGAS_CHECK(lut_n && f0_n && g_n && out_n);
         PGAS_CHECK(lut_n->is_structural_cut && lut_n->cut_reason == "data_dependent_gather");
         PGAS_CHECK(!f0_n->is_structural_cut && !g_n->is_structural_cut);
@@ -1256,8 +1261,8 @@ bool test_five_universal_laws() {
         pout.set_estimates({{0, 64}, {0, 64}, {0, 16}, {0, 2}});
         Pipeline p_pyr(pout);
         DAGInfo dag_pyr = analyze_dag(p_pyr, host_t, cpu_hw);
-        const FuncNode *p1_n = dag_pyr.find_node("law1_pyr1");
-        const FuncNode *p2_n = dag_pyr.find_node("law1_pyr2");
+        const FuncNode *p1_n = dag_pyr.find_node(p1.name());
+        const FuncNode *p2_n = dag_pyr.find_node(p2.name());
         PGAS_CHECK(p1_n && p2_n);
         PGAS_CHECK(p1_n->has_slice_independent_pyramid && !p1_n->is_structural_cut);
         PGAS_CHECK(p2_n->has_slice_independent_pyramid && !p2_n->is_structural_cut);
@@ -1631,6 +1636,196 @@ bool test_super_handwritten_extensions_1_to_5() {
     return true;
 }
 
+bool test_v2_five_modular_pillars() {
+    const Target host_t = get_host_target();
+    const HardwareProfile cpu_hw = HardwareProfile::probe_for_target(host_t);
+    const Target cuda_sm80 = host_t.with_feature(Target::CUDA).with_feature(Target::CUDACapability80);
+    const HardwareProfile gpu_hw = HardwareProfile::probe_for_target(cuda_sm80);
+
+    // 1. Transitive diamond inline box propagation (`s1 -> s2 -> s3` + `s1 -> s3` must yield span_y == 3).
+    {
+        Var x("x"), y("y"), c("c");
+        Buffer<float, 3> in(64, 64, 3);
+        in.fill(1.0f);
+        Func s1("dia_s1"), s2("dia_s2"), s3("dia_s3");
+        s1(x, y, c) = in(clamp(x, 0, 63), clamp(y, 0, 63), c);
+        s2(x, y, c) = 0.25f * (s1(x, y - 1, c) + 2.0f * s1(x, y, c) + s1(x, y + 1, c));
+        s3(x, y, c) = 1.5f * s1(x, y, c) - 0.5f * s2(x, y, c);
+        s3.set_estimates({{0, 64}, {0, 64}, {0, 3}});
+
+        Pipeline p(s3);
+        DAGInfo dag = analyze_dag(p, host_t, cpu_hw);
+        const FuncNode *n1 = dag.find_node(s1.name());
+        const FuncNode *n3 = dag.find_node(s3.name());
+        PGAS_CHECK(n1 != nullptr && n3 != nullptr);
+        std::vector<int64_t> box = compute_exact_producer_box_extents(dag, *n1, *n3, {64, 1, 3});
+        PGAS_CHECK(box.size() >= 2 && box[1] == 3);
+    }
+
+    // 2. Module 1 (`ScheduleGraph::SelfWrapRoot` privatized scatter histogram + JSON/C++ round-trip) &
+    //    Module 5 (`GuardSynthesizer` conjunctive scalar + buffer-dim + stride collapse).
+    {
+        Var d("d"), x("x"), y("y"), b("b");
+        ImageParam inp(Float(32), 4, "gs_inp");
+        ImageParam dw_f(Float(32), 4, "gs_dw");
+        Param<int> k_rad("gs_krad");
+        inp.dim(0).set_estimate(0, 16);
+        inp.dim(1).set_estimate(0, 64);
+        inp.dim(2).set_estimate(0, 64);
+        inp.dim(3).set_estimate(0, 2);
+        dw_f.dim(0).set_estimate(0, 1);
+        dw_f.dim(1).set_estimate(0, 16);
+        dw_f.dim(2).set_estimate(0, 3);
+        dw_f.dim(3).set_estimate(0, 3);
+        k_rad.set_estimate(4);
+
+        auto build_guard_pipe = [&]() {
+            Func bounded("gs_bounded"), conv("gs_conv"), out("gs_out");
+            bounded(d, x, y, b) = inp(clamp(d, 0, 15), clamp(x, 0, 63), clamp(y, 0, 63), clamp(b, 0, 1));
+            RDom r(0, dw_f.dim(0).extent(), 0, dw_f.dim(2).extent(), 0, k_rad, "gs_r");
+            conv(d, x, y, b) = 0.0f;
+            conv(d, x, y, b) += dw_f(r.x, d, r.y, 0) *
+                                bounded(d / dw_f.dim(0).extent(), x + r.y - 1, y + r.z, b);
+            out(d, x, y, b) = max(conv(d, x, y, b), 0.0f);
+            out.set_estimates({{0, 16}, {0, 64}, {0, 64}, {0, 2}});
+            return Pipeline(out);
+        };
+
+        Pipeline p = build_guard_pipe();
+        DAGInfo dag = analyze_dag(p, host_t, cpu_hw);
+        ScheduleTree tree = generate_baseline_schedule(dag, host_t, cpu_hw);
+        synthesize_fast_path_guards(tree, dag, host_t, cpu_hw, GrammarTuningConfig{});
+        const FuncScheduleSpec *out_sp = tree.find_func(p.outputs()[0].name());
+        PGAS_CHECK(out_sp != nullptr && !out_sp->param_guards.empty());
+
+        bool saw_scalar_eq = false;
+        bool saw_stride_eq = false;
+        for (const ParamGuardSpec &pg : out_sp->param_guards) {
+            if (pg.kind == ParamGuardKind::ScalarEq && pg.param_name == "gs_krad" && pg.value == 4) {
+                saw_scalar_eq = true;
+            }
+            if (pg.kind == ParamGuardKind::BufferStrideEq && pg.param_name == "gs_dw" &&
+                pg.dim_index == 1 && pg.value == 1) {
+                saw_stride_eq = true;
+            }
+        }
+        PGAS_CHECK(saw_scalar_eq && saw_stride_eq);
+
+        // Verify JSON serialization + deserialization preserves `param_guards` and `virtual_nodes`.
+        ScheduleTree roundtrip = ScheduleTree::parse_json(tree.to_json());
+        PGAS_CHECK(roundtrip.structural_hash() == tree.structural_hash());
+        std::string cpp_code = emit_schedule_source(roundtrip, dag, host_t, "guard_test");
+        PGAS_CHECK(cpp_code.find(".specialize(pg_guard_cond)") != std::string::npos);
+
+        // Verify live execution on both matching fast-path (`k_rad = 4`) and fallback (`k_rad = 2`).
+        Buffer<float, 4> b_in(16, 64, 64, 2);
+        Buffer<float, 4> b_dw(1, 16, 3, 3);
+        b_in.fill(0.5f);
+        b_dw.fill(0.25f);
+        inp.set(b_in);
+        dw_f.set(b_dw);
+
+        Pipeline p_run = build_guard_pipe();
+        roundtrip.apply_to_pipeline(p_run, host_t);
+        for (int kr : {4, 2}) {
+            k_rad.set(kr);
+            Buffer<float, 4> b_out(16, 64, 64, 2);
+            p_run.realize(b_out, host_t);
+            const float expected = static_cast<float>(3 * kr) * (0.5f * 0.25f);
+            PGAS_CHECK(std::abs(b_out(3, 10, 10, 0) - expected) < 1e-4f);
+        }
+    }
+
+    // 3. Module 2 (`FusionDP` Bounded Gather Halo) + Module 3 (`TensorTiler` Multi-Warp CTA) +
+    //    Module 4 (`IsoSearch` Subgraph Isomorphism Grouping).
+    {
+        Var c("c"), x("x"), y("y"), n("n");
+        ImageParam act(Float(32), 4, "tt_act");
+        ImageParam flt(Float(32), 4, "tt_flt");
+        act.dim(0).set_bounds(0, 64);
+        act.dim(1).set_bounds(0, 42);
+        act.dim(2).set_bounds(0, 34);
+        act.dim(3).set_bounds(0, 2);
+        flt.dim(0).set_bounds(0, 64);
+        flt.dim(1).set_bounds(0, 3);
+        flt.dim(2).set_bounds(0, 3);
+        flt.dim(3).set_bounds(0, 64);
+
+        auto make_conv = [&]() {
+            Func conv("tt_conv"), relu("tt_relu");
+            RDom r(0, 64, 0, 3, 0, 3, "tt_r");
+            conv(c, x, y, n) = 0.0f;
+            conv(c, x, y, n) += flt(c, r.y, r.z, r.x) * act(r.x, x + r.y, y + r.z, n);
+            relu(c, x, y, n) = max(conv(c, x, y, n), 0.0f);
+            relu.output_buffer().dim(0).set_bounds(0, 64);
+            relu.output_buffer().dim(1).set_bounds(0, 40);
+            relu.output_buffer().dim(2).set_bounds(0, 32);
+            relu.output_buffer().dim(3).set_bounds(0, 2);
+            relu.set_estimates({{0, 64}, {0, 40}, {0, 32}, {0, 2}});
+            return Pipeline(relu);
+        };
+
+        Pipeline p = make_conv();
+        DAGInfo dag = analyze_dag(p, cuda_sm80, gpu_hw);
+        auto cands = enumerate_subgraph_candidates(dag, TraceReport{}, 0, cuda_sm80, gpu_hw, 48, 77);
+        bool saw_multiwarp_reg_block = false;
+        const std::string relu_name = p.outputs()[0].name();
+        std::string conv_name;
+        for (const FuncNode &fn : dag.nodes) {
+            if (!fn.is_output && !fn.is_wrapper) {
+                conv_name = fn.name;
+            }
+        }
+        for (const ScheduleTree &cand : cands) {
+            const FuncScheduleSpec *cs = cand.find_func(conv_name);
+            const FuncScheduleSpec *rs = cand.find_func(relu_name);
+            if (cs && rs && cs->memory_type == MemoryType::Register && !rs->stages.empty()) {
+                int n_thr_loops = 0;
+                for (const LoopBinding &lb : rs->stages[0].bindings) {
+                    if (lb.annotation == LoopAnnotation::GPUThread ||
+                        lb.annotation == LoopAnnotation::GPULane) {
+                        ++n_thr_loops;
+                    }
+                }
+                if (n_thr_loops >= 2) {
+                    Pipeline p_chk = make_conv();
+                    cand.apply_to_pipeline(p_chk, cuda_sm80);
+                    Module m = p_chk.compile_to_module(
+                        p_chk.infer_arguments(), "pgas_multiwarp_conv", cuda_sm80.with_feature(Target::NoRuntime));
+                    PGAS_CHECK(!m.functions().empty());
+                    saw_multiwarp_reg_block = true;
+                    break;
+                }
+            }
+        }
+        PGAS_CHECK(saw_multiwarp_reg_block);
+
+        // Verify `IsoSearch` groups structurally identical subgraphs in the same cache regime.
+        Func b0("iso_b0"), a1("iso_a1"), a2("iso_a2"), out_iso("iso_out");
+        Buffer<float, 2> iso_in(512, 512);
+        iso_in.fill(1.0f);
+        b0(x, y) = iso_in(clamp(x, 0, 511), clamp(y, 0, 511));
+        a1(x, y) = b0(x - 1, y) + 2.0f * b0(x, y) + b0(x + 1, y);
+        a2(x, y) = a1(x - 1, y) + 2.0f * a1(x, y) + a1(x + 1, y);
+        out_iso(x, y) = a2(x, y) * 0.25f;
+        out_iso.set_estimates({{0, 512}, {0, 512}});
+        Pipeline p_iso(out_iso);
+        DAGInfo iso_dag = analyze_dag(p_iso, host_t, cpu_hw);
+        const FuncNode *na1 = iso_dag.find_node(a1.name());
+        const FuncNode *na2 = iso_dag.find_node(a2.name());
+        const FuncNode *nb0 = iso_dag.find_node(b0.name());
+        PGAS_CHECK(nb0 && na1 && na2);
+        Subgraph sg0{0, {na1->topo_index}, {na1->topo_index}, {nb0->topo_index}};
+        Subgraph sg1{1, {na2->topo_index}, {na2->topo_index}, {na1->topo_index}};
+        auto groups = build_subgraph_isomorphism_groups(iso_dag, {sg0, sg1}, cpu_hw);
+        PGAS_CHECK(groups.size() == 1 && groups[0].member_subgraphs.size() == 2);
+        ASHABudgetPlan asha = plan_asha_rungs(24, 9, 5, 2, 12.0);
+        PGAS_CHECK(asha.rung1_candidates == 9 && asha.rung2_survivors >= 3 && asha.rung1_profile_runs == 1);
+    }
+
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -1660,6 +1855,9 @@ int main() {
             return 1;
         }
         if (!test_super_handwritten_extensions_1_to_5()) {
+            return 1;
+        }
+        if (!test_v2_five_modular_pillars()) {
             return 1;
         }
     } catch (const Halide::Error &e) {

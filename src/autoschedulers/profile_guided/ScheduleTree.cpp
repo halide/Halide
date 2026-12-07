@@ -1,7 +1,9 @@
 #include "ScheduleTree.h"
 
 #include "DAGAnalyzer.h"
+#include "GuardSynthesizer.h"
 #include "JsonParser.h"
+#include "ScheduleGraph.h"
 
 #include <algorithm>
 #include <cctype>
@@ -682,6 +684,8 @@ void write_func_schedule_json(std::ostream &oss, const FuncScheduleSpec &f) {
     }
     oss << "],\n";
 
+    write_virtual_nodes_json(oss, f.virtual_nodes);
+
     oss << "      \"specializations\": [";
     for (size_t j = 0; j < f.specializations.size(); ++j) {
         const DimSpecializationSpec &ds = f.specializations[j];
@@ -694,6 +698,8 @@ void write_func_schedule_json(std::ostream &oss, const FuncScheduleSpec &f) {
             << ", \"modulus_val\": " << ds.modulus_val << " }";
     }
     oss << "],\n";
+
+    write_param_guards_json(oss, f.param_guards);
 
     oss << "      \"compute_with_func\": \"" << json_escape(f.compute_with_func) << "\",\n"
         << "      \"compute_with_var\": \"" << json_escape(f.compute_with_var) << "\",\n"
@@ -928,6 +934,10 @@ FuncScheduleSpec parse_func_schedule_json(const std::map<std::string, JsonValue>
         }
     }
 
+    if (const auto *vn_arr = json_find_array(fobj, "virtual_nodes")) {
+        f.virtual_nodes = parse_virtual_nodes_json(*vn_arr);
+    }
+
     if (const auto *sp_arr = json_find_array(fobj, "specializations")) {
         f.specializations.reserve(sp_arr->size());
         for (const JsonValue &spv : *sp_arr) {
@@ -946,6 +956,10 @@ FuncScheduleSpec parse_func_schedule_json(const std::map<std::string, JsonValue>
             ds.modulus_val = mod_v;
             f.specializations.push_back(ds);
         }
+    }
+
+    if (const auto *pg_arr = json_find_array(fobj, "param_guards")) {
+        f.param_guards = parse_param_guards_json(*pg_arr);
     }
 
     json_read_optional_string(fobj, "compute_with_func", &f.compute_with_func);
@@ -1032,13 +1046,15 @@ void apply_func_storage_directives(Func &f,
 }
 
 // Applies associative `.rfactor(...)` decomposition on an update stage and schedules the
-// synthesized intermediate `Func`. Mutates `f` and reassigns `stage` to the updated definition.
+// synthesized intermediate `Func`. Mutates `f`, reassigns `stage` to the updated definition,
+// and records `inter` in `rfactor_handles_out[st.stage_index]` for `ScheduleGraph` overrides.
 void apply_stage_rfactor_directive(Func &f,
                                    Stage &stage,
                                    const FuncScheduleSpec &spec,
                                    const StageScheduleSpec &st,
                                    bool is_output,
-                                   const Target &target) {
+                                   const Target &target,
+                                   std::map<int, Func> &rfactor_handles_out) {
     if (!st.rfactor.enabled || st.stage_index < 1) {
         return;
     }
@@ -1060,6 +1076,7 @@ void apply_stage_rfactor_directive(Func &f,
                 rf.factor,
                 TailStrategy::GuardWithIf);
     Func inter = f.update(st.stage_index - 1).rfactor(RVar(rf.outer_rvar_name), Var(rf.helper_var_name));
+    rfactor_handles_out[st.stage_index] = inter;
     stage = f.update(st.stage_index - 1);
 
     if (spec.placement == PlacementKind::ComputeRoot || is_output) {
@@ -1267,46 +1284,6 @@ void apply_stage_reshaping_and_bindings(Stage &stage,
     }
 }
 
-// Applies runtime-guarded chained `.specialize(...)` clauses (exact small-extent equality and/or
-// vector-multiple divisibility) on an output `Func` after its base Stage 0 directives are configured.
-void apply_func_specializations_directive(Func &f,
-                                          const FuncScheduleSpec &spec,
-                                          bool is_output) {
-    if (!is_output || spec.specializations.empty() ||
-        !spec.compute_with_func.empty() || f.is_extern()) {
-        return;
-    }
-    const std::vector<OutputImageParam> out_bufs = f.output_buffers();
-    if (out_bufs.empty()) {
-        return;
-    }
-    const int n_dims = out_bufs[0].dimensions();
-    std::optional<Stage> active_sp;
-    for (const DimSpecializationSpec &ds : spec.specializations) {
-        if (ds.dim_index < 0 || ds.dim_index >= n_dims) {
-            continue;
-        }
-        if (ds.modulus_val >= 2) {
-            Expr ext = out_bufs[0].dim(ds.dim_index).extent();
-            Expr div_eq = (ext >= ds.modulus_val) && ((ext / ds.modulus_val) * ds.modulus_val == ext);
-            active_sp = active_sp.has_value() ? active_sp->specialize(div_eq) : f.specialize(div_eq);
-            continue;
-        }
-        if (ds.extent_val <= 0) {
-            continue;
-        }
-        Expr min_eq = (out_bufs[0].dim(ds.dim_index).min() == static_cast<int>(ds.min_val));
-        Expr ext_eq = (out_bufs[0].dim(ds.dim_index).extent() == static_cast<int>(ds.extent_val));
-        if (!active_sp.has_value()) {
-            Stage s1 = f.specialize(min_eq);
-            active_sp = s1.specialize(ext_eq);
-        } else {
-            Stage s1 = active_sp->specialize(min_eq);
-            active_sp = s1.specialize(ext_eq);
-        }
-    }
-}
-
 // Pass 0 helper: creates clean unsplit `Func::clone_in(consumer)` clones before Pass 1 mutates `f`'s stage splits.
 std::vector<std::vector<std::pair<const CloneInSpec *, Func>>>
 create_func_clone_in_handles(const std::vector<FuncScheduleSpec> &funcs,
@@ -1492,7 +1469,9 @@ void apply_func_shared_stage_in_directive(Func &f,
 
     const int vec_w = (std::max)(1, si.vec_lanes);
     if (w_args.size() == 1) {
-        const int b1 = (std::max)(2, si.bx * (std::max)(1, si.by));
+        // Keep `thread_id_x <= si.bx` so a 1D `.in()` wrapper inside a 2D `(bx, by)` threadblock
+        // never inflates `(max_tid_x * max_tid_y)` above hardware CTA thread limits.
+        const int b1 = (std::max)(2, si.bx);
         if (vec_w >= 2) {
             Var pxo("pg_in_xo"), pvec("pg_in_xvec"), pxi("pg_in_xi"), pv("pg_in_xv");
             wrap.split(w_args[0], pxo, pvec, b1 * vec_w, TailStrategy::GuardWithIf)
@@ -1511,39 +1490,51 @@ void apply_func_shared_stage_in_directive(Func &f,
     }
     if (w_args.size() >= 2) {
         const int bx = (std::max)(2, si.bx);
-        const int by = (std::max)(2, si.by);
+        const int by = (std::max)(1, si.by);
         Var pxo("pg_in_xo"), pxi("pg_in_xi"), pyo("pg_in_yo"), pyi("pg_in_yi");
         std::vector<VarOrRVar> order;
         if (vec_w >= 2) {
             Var pvec("pg_in_xvec"), pv("pg_in_xv");
             wrap.split(w_args[0], pxo, pvec, bx * vec_w, TailStrategy::GuardWithIf)
-                .split(pvec, pxi, pv, vec_w, TailStrategy::GuardWithIf)
-                .split(w_args[1], pyo, pyi, by, TailStrategy::GuardWithIf);
+                .split(pvec, pxi, pv, vec_w, TailStrategy::GuardWithIf);
+            if (by >= 2) {
+                wrap.split(w_args[1], pyo, pyi, by, TailStrategy::GuardWithIf);
+            }
             order.emplace_back(pv);
             for (size_t d = 2; d < w_args.size(); ++d) {
                 order.emplace_back(w_args[d]);
             }
             order.emplace_back(pxo);
-            order.emplace_back(pyo);
+            order.emplace_back(by >= 2 ? pyo : w_args[1]);
             order.emplace_back(pxi);
-            order.emplace_back(pyi);
+            if (by >= 2) {
+                order.emplace_back(pyi);
+            }
             wrap.reorder(order)
                 .vectorize(pv)
-                .gpu_threads(pxi)
-                .gpu_threads(pyi);
+                .gpu_threads(pxi);
+            if (by >= 2) {
+                wrap.gpu_threads(pyi);
+            }
         } else {
-            wrap.split(w_args[0], pxo, pxi, bx, TailStrategy::GuardWithIf)
-                .split(w_args[1], pyo, pyi, by, TailStrategy::GuardWithIf);
+            wrap.split(w_args[0], pxo, pxi, bx, TailStrategy::GuardWithIf);
+            if (by >= 2) {
+                wrap.split(w_args[1], pyo, pyi, by, TailStrategy::GuardWithIf);
+            }
             for (size_t d = 2; d < w_args.size(); ++d) {
                 order.emplace_back(w_args[d]);
             }
             order.emplace_back(pxo);
-            order.emplace_back(pyo);
+            order.emplace_back(by >= 2 ? pyo : w_args[1]);
             order.emplace_back(pxi);
-            order.emplace_back(pyi);
+            if (by >= 2) {
+                order.emplace_back(pyi);
+            }
             wrap.reorder(order)
-                .gpu_threads(pxi)
-                .gpu_threads(pyi);
+                .gpu_threads(pxi);
+            if (by >= 2) {
+                wrap.gpu_threads(pyi);
+            }
         }
         if (!si.compute_with_peer_func.empty() && si.compute_with_peer_func != spec.func_name) {
             auto peer_it = name_to_func.find(si.compute_with_peer_func);
@@ -1992,12 +1983,46 @@ uint64_t ScheduleTree::structural_hash() const {
             h.mix_i32(ci.by);
         }
 
+        h.mix_u64(static_cast<uint64_t>(f.virtual_nodes.size()));
+        for (const VirtualStageSpec &vn : f.virtual_nodes) {
+            h.mix_i32(static_cast<int32_t>(vn.kind));
+            h.mix_u64(static_cast<uint64_t>(vn.consumer_funcs.size()));
+            for (const std::string &cn : vn.consumer_funcs) {
+                h.mix_str(cn);
+            }
+            h.mix_str(vn.anchor_func);
+            h.mix_str(vn.compute_at_var);
+            h.mix_str(vn.store_at_var);
+            h.mix_i32(static_cast<int32_t>(vn.memory_type));
+            h.mix_bool(vn.hoist_storage);
+            h.mix_i32(vn.stage_index);
+            h.mix_i32(vn.bx);
+            h.mix_i32(vn.by);
+            h.mix_i32(vn.vec_lanes);
+            h.mix_i32(vn.unroll_outer);
+            h.mix_i32(vn.align_modulus);
+            h.mix_bool(vn.stage_loads_in_registers);
+            if (vn.stage_loads_in_registers) {
+                h.mix_str(vn.reg_compute_at_var);
+                h.mix_i32(vn.reg_vec_lanes);
+            }
+        }
+
         h.mix_u64(static_cast<uint64_t>(f.specializations.size()));
         for (const DimSpecializationSpec &ds : f.specializations) {
             h.mix_i32(ds.dim_index);
             h.mix_u64(static_cast<uint64_t>(ds.min_val));
             h.mix_u64(static_cast<uint64_t>(ds.extent_val));
             h.mix_i32(ds.modulus_val);
+        }
+
+        h.mix_u64(static_cast<uint64_t>(f.param_guards.size()));
+        for (const ParamGuardSpec &pg : f.param_guards) {
+            h.mix_i32(static_cast<int32_t>(pg.kind));
+            h.mix_str(pg.param_name);
+            h.mix_i32(pg.dim_index);
+            h.mix_u64(static_cast<uint64_t>(pg.min_val));
+            h.mix_u64(static_cast<uint64_t>(pg.value));
         }
 
         h.mix_str(f.compute_with_func);
@@ -2101,6 +2126,8 @@ void ScheduleTree::apply_to_pipeline(Pipeline &pipeline, const Target &target) c
 
     // Pass 0: Create clean unsplit `clone_in` handles before Pass 1 mutates producer stage schedules.
     auto clone_handles = create_func_clone_in_handles(funcs, idx_to_func, name_to_func);
+    auto virtual_clone_handles = create_virtual_clone_handles(funcs, idx_to_func, name_to_func);
+    std::vector<std::map<int, Func>> rfactor_handles(funcs.size());
 
     // Pass 1: Storage layout, rfactor, loop reshaping, and bindings on non-inlined Funcs.
     for (size_t idx : rev_order) {
@@ -2123,7 +2150,7 @@ void ScheduleTree::apply_to_pipeline(Pipeline &pipeline, const Target &target) c
                 continue;
             }
             Stage stage = (st.stage_index == 0) ? Stage(f) : f.update(st.stage_index - 1);
-            apply_stage_rfactor_directive(f, stage, spec, st, is_output, target);
+            apply_stage_rfactor_directive(f, stage, spec, st, is_output, target, rfactor_handles[idx]);
             apply_stage_reshaping_and_bindings(stage, spec, st, name_to_func, name_to_placement, target);
         }
 
@@ -2139,7 +2166,7 @@ void ScheduleTree::apply_to_pipeline(Pipeline &pipeline, const Target &target) c
                 }
             }
         }
-        apply_func_specializations_directive(f, spec, is_output);
+        apply_synthesized_guards_to_func(pipeline, f, spec, is_output);
     }
 
     // Pass 2: Placement and sibling `compute_with` in reverse topological order.
@@ -2176,6 +2203,12 @@ void ScheduleTree::apply_to_pipeline(Pipeline &pipeline, const Target &target) c
 
     for (size_t idx : rev_order) {
         apply_func_shared_stage_in_directive(idx_to_func[idx], funcs[idx], name_to_func, target);
+    }
+
+    for (size_t idx : rev_order) {
+        apply_virtual_stage_nodes_to_pipeline(
+            idx_to_func[idx], funcs[idx], virtual_clone_handles[idx],
+            rfactor_handles[idx], name_to_func, target);
     }
 }
 

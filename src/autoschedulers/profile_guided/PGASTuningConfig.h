@@ -47,8 +47,8 @@ struct GrammarTuningConfig {
     double l1d_budget_fraction = 0.75;
     double l2_budget_fraction = 0.85;
     double l2_smt_sharer_factor = 1.25;
-    double sliding_l1_segment_mult = 1.00;
-    double apron_checkpoint_max_ratio = 2.0;
+    double sliding_l1_segment_mult = 4.00;
+    double apron_checkpoint_max_ratio = 2.5;
     int apron_checkpoint_min_points = 4096;
     int coarse_recompute_min_points = 1024;
     double coarse_recompute_multistage_ratio = 1.50;
@@ -61,7 +61,7 @@ struct GrammarTuningConfig {
     double rvar_fusion_max_recompute_ratio = 1.50;
     int rvar_stage_chunk_size = 16;
     double register_accum_utilization_cap = 0.75;
-    int max_register_tile_dim = 4;
+    int max_register_tile_dim = 8;
     int small_rvar_unroll_max_extent = 8;
     int small_rvar_unroll_product_cap = 36;
     int max_unrolled_rvar_ast_ops = 4096;

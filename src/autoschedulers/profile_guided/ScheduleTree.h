@@ -139,6 +139,54 @@ struct DimSpecializationSpec {
     int64_t min_val = 0;
     int64_t extent_val = 1;
     int modulus_val = 0;  // >= 2 specializes `(dim.extent() / M) * M == dim.extent()`
+    bool upgrade_inner_to_round_up = false;
+};
+
+enum class ParamGuardKind {
+    ScalarEq = 0,        // `param == value`
+    BufferDimEq = 1,     // `buf.dim(dim_index).min() == min_val && buf.dim(dim_index).extent() == extent_val`
+    BufferStrideEq = 2,  // `buf.dim(dim_index).stride() == stride_val`
+    BufferModulus = 3,   // `buf.dim(dim_index).extent() >= mod && (ext / mod) * mod == ext`
+};
+
+struct ParamGuardSpec {
+    ParamGuardKind kind = ParamGuardKind::ScalarEq;
+    std::string param_name;
+    int dim_index = 0;
+    int64_t min_val = 0;
+    int64_t value = 1;  // scalar value, extent, stride, or modulus
+};
+
+enum class VirtualNodeKind {
+    WrapEdge = 0,         // `f.in(consumers)` or `f.in()` staged in GPUShared/GPUSharedAsync/Stack
+    SelfWrapRoot = 1,     // `w = f.in(); w.compute_root(); f.store_in(mem).compute_at(w, outer_var)`
+    SplitCone = 2,        // `f.clone_in(consumers)` scheduled independently per consumer cone
+    FactorReduction = 3,  // First-class schedule override for `f.update(stage_index - 1).rfactor(...)`
+};
+
+struct VirtualStageSpec {
+    VirtualNodeKind kind = VirtualNodeKind::WrapEdge;
+    std::vector<std::string> consumer_funcs;
+    std::string anchor_func;
+    std::string compute_at_var;
+    std::string store_at_var;
+    std::string compute_with_peer_func;
+    MemoryType memory_type = MemoryType::Auto;
+    bool hoist_storage = false;
+    int stage_index = 0;
+    int bx = 16;
+    int by = 16;
+    int vec_lanes = 1;
+    int unroll_outer = 1;
+    int align_modulus = 0;
+    uint64_t est_bytes = 0;
+    bool stage_loads_in_registers = false;
+    std::string reg_compute_at_var;
+    int reg_vec_lanes = 1;
+    int reg_unroll_x = 1;
+    int reg_unroll_y = 1;
+    std::vector<BoundExtentSpec> bound_extents;
+    std::vector<StageScheduleSpec> stages;
 };
 
 struct FuncScheduleSpec {
@@ -163,7 +211,9 @@ struct FuncScheduleSpec {
     std::optional<StorageFoldSpec> fold_storage;
     SharedStageInSpec shared_stage_in;
     std::vector<CloneInSpec> clone_in_specs;
+    std::vector<VirtualStageSpec> virtual_nodes;
     std::vector<DimSpecializationSpec> specializations;
+    std::vector<ParamGuardSpec> param_guards;
 
     std::string compute_with_func;
     std::string compute_with_var;
@@ -171,9 +221,10 @@ struct FuncScheduleSpec {
 
     std::vector<StageScheduleSpec> stages;
 
-    // Analytical footprint & Roofline annotations
+    // Analytical footprint & N-D tile annotations
     int tile_x = 1;
     int tile_y = 1;
+    std::vector<int> tile_extents;
     int unroll_factor = 1;
     uint64_t est_l1_bytes = 0;
     uint64_t est_l2_bytes = 0;

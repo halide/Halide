@@ -271,65 +271,83 @@ void enumerate_gpu_subgraph_candidates(const DAGInfo &dag,
                                 max_rdim :
                                 (std::min)(max_rdim, gpu_reg_cap);
 
-    // 0. Extension 1 & 4: High-reuse warp-lane axis (`prefer_reuse_axis`) + `GPUShared`/`GPUSharedAsync`
-    //    staging when an inner contraction exhibits orthogonal coalesced + broadcast operands.
+    // 0. Module 3 (`TensorTiler` 4-Tier Multi-Warp Reuse-Matrix Contractions + `GPUShared`/`GPUSharedAsync`):
     if (ch.has_reuse_axis && gtune.enable_reuse_matrix_axis && !ch.has_scatter) {
-        for (int cxy : {4, 2}) {
-            if (cxy > max_rdim) {
-                continue;
-            }
-            GPUCandidateConfig gcfg;
-            gcfg.bx = warp;
-            gcfg.by = 1;
-            gcfg.coarsen_x = cxy;
-            gcfg.coarsen_y = cxy;
-            gcfg.lattice_level = DominanceLatticeLevel::InnerSubtileComputeAt;
-            gcfg.prefer_reuse_axis = true;
-            gcfg.stage_rvar_in_shared = true;
-            gcfg.rvar_chunk = gtune.rvar_stage_chunk_size;
-            gcfg.use_gpu_lanes = target_supports_gpu_lanes(target, hw);
-            run_gpu_cfg(gcfg, /*priority=*/true);
+        for (int cta_warps : {4, 8, 1}) {
+            for (int cxy : {4, 2}) {
+                if (cxy > max_rdim) {
+                    continue;
+                }
+                GPUCandidateConfig gcfg;
+                gcfg.bx = warp;
+                gcfg.by = cta_warps;
+                gcfg.coarsen_x = cxy;
+                gcfg.coarsen_y = cxy;
+                gcfg.lattice_level = DominanceLatticeLevel::OuterTileComputeAt;
+                gcfg.prefer_reuse_axis = true;
+                gcfg.stage_rvar_in_shared = true;
+                gcfg.rvar_chunk = gtune.rvar_stage_chunk_size;
+                gcfg.use_gpu_lanes = target_supports_gpu_lanes(target, hw);
+                run_gpu_cfg(gcfg, /*priority=*/true);
 
-            if (gtune.enable_gpu_shared_async && target.has_feature(Target::CUDA) &&
-                target.get_cuda_capability_lower_bound() >= 80) {
-                GPUCandidateConfig async_cfg = gcfg;
-                async_cfg.use_async_shared_copy = true;
-                run_gpu_cfg(async_cfg, /*priority=*/true);
+                if (gtune.enable_gpu_shared_async && target.has_feature(Target::CUDA) &&
+                    target.get_cuda_capability_lower_bound() >= 80) {
+                    GPUCandidateConfig async_cfg = gcfg;
+                    async_cfg.use_async_shared_copy = true;
+                    run_gpu_cfg(async_cfg, /*priority=*/true);
+                }
             }
         }
     }
 
     // 1. High-arithmetic-intensity coarsened `(cx, cy)` register-tiled + `GPUShared` panel candidates
-    //    first for contractions / stencils so `max_candidates` never truncates register-tiled GEMM/Conv.
+    //    (including `4x8`, `8x4`, and `8x8` 32..64-register GEMM tiles) first so `max_candidates`
+    //    never truncates register-blocked contractions.
     if ((ch.has_associative_rdom || ch.has_rvar_bound_producer) && !ch.has_scatter && coarsen_cap >= 2) {
+        // Order 128-thread (`{16, 8}`, `{32, 4}`) and 256-thread CTAs ahead of 64-thread CTAs so
+        // 4-warp (`64x64`) register-blocked GEMM/contraction tiles take top priority slots.
         std::vector<BlockTile> prio_tiles;
-        for (const BlockTile &bt : block_tiles) {
-            const int prod = bt.bx * bt.by;
-            if (bt.bx <= warp && (prod == 64 || prod == 128 || prod == 256)) {
-                bool dup_prod = false;
-                for (const BlockTile &ebt : prio_tiles) {
-                    if (ebt.bx * ebt.by == prod) {
-                        dup_prod = true;
-                        break;
+        for (int target_prod : {128, 256, 64}) {
+            for (const BlockTile &bt : block_tiles) {
+                if (bt.bx <= warp && bt.bx * bt.by == target_prod) {
+                    bool dup_prod = false;
+                    for (const BlockTile &ebt : prio_tiles) {
+                        if (ebt.bx == bt.bx && ebt.by == bt.by) {
+                            dup_prod = true;
+                            break;
+                        }
                     }
-                }
-                if (!dup_prod) {
-                    prio_tiles.push_back(bt);
+                    if (!dup_prod && prio_tiles.size() < 4) {
+                        prio_tiles.push_back(bt);
+                    }
                 }
             }
         }
         if (prio_tiles.empty() && !block_tiles.empty()) {
             prio_tiles.push_back(block_tiles[0]);
         }
-        const std::array<std::pair<int, int>, 4> kRegTiles = {{{4, 4}, {4, 2}, {2, 4}, {2, 2}}};
-        for (const auto &[cx, cy] : kRegTiles) {
+        int num_input_bufs = 0;
+        for (const Argument &arg : dag.inferred_args) {
+            if (arg.is_input() && arg.is_buffer()) {
+                ++num_input_bufs;
+            }
+        }
+        const bool is_multi_operand_contraction =
+            (num_input_bufs >= 2 && sg.func_indices.size() <= 8);
+        const std::array<std::pair<int, int>, 6> kRegTiles = {{{4, 8}, {8, 4}, {8, 8}, {4, 4}, {4, 2}, {2, 2}}};
+        for (size_t rt_idx = 0; rt_idx < kRegTiles.size(); ++rt_idx) {
+            const auto [cx, cy] = kRegTiles[rt_idx];
+            if (!is_multi_operand_contraction && cx * cy > 16) {
+                continue;
+            }
             if (cx > coarsen_cap || cy > coarsen_cap ||
                 (!ch.has_associative_rdom && cx * cy > gpu_reg_cap)) {
                 continue;
             }
-            for (const BlockTile &bt : prio_tiles) {
-                for (int rchunk : {(std::max)(8, gtune.rvar_stage_chunk_size / 2),
-                                   gtune.rvar_stage_chunk_size}) {
+            for (size_t bt_idx = 0; bt_idx < prio_tiles.size(); ++bt_idx) {
+                const BlockTile &bt = prio_tiles[bt_idx];
+                for (int rchunk : {32, gtune.rvar_stage_chunk_size}) {
+                    const bool reg_prio = (rt_idx < 3 && bt_idx < 2);
                     GPUCandidateConfig gcfg;
                     gcfg.bx = bt.bx;
                     gcfg.by = bt.by;
@@ -338,13 +356,13 @@ void enumerate_gpu_subgraph_candidates(const DAGInfo &dag,
                     gcfg.lattice_level = DominanceLatticeLevel::OuterTileComputeAt;
                     gcfg.stage_rvar_in_shared = true;
                     gcfg.rvar_chunk = rchunk;
-                    run_gpu_cfg(gcfg, /*priority=*/true);
+                    run_gpu_cfg(gcfg, /*priority=*/reg_prio);
 
                     if (gtune.enable_gpu_shared_async && target.has_feature(Target::CUDA) &&
                         target.get_cuda_capability_lower_bound() >= 80) {
                         GPUCandidateConfig async_cfg = gcfg;
                         async_cfg.use_async_shared_copy = true;
-                        run_gpu_cfg(async_cfg, /*priority=*/true);
+                        run_gpu_cfg(async_cfg, /*priority=*/reg_prio);
                     }
 
                     if (target_supports_gpu_lanes(target, hw) && gcfg.bx == warp &&
@@ -354,7 +372,7 @@ void enumerate_gpu_subgraph_candidates(const DAGInfo &dag,
                         lane_cfg.use_async_shared_copy =
                             (gtune.enable_gpu_shared_async && target.has_feature(Target::CUDA) &&
                              target.get_cuda_capability_lower_bound() >= 80);
-                        run_gpu_cfg(lane_cfg, /*priority=*/true);
+                        run_gpu_cfg(lane_cfg, /*priority=*/reg_prio);
                     }
                 }
             }
@@ -417,6 +435,13 @@ void enumerate_gpu_subgraph_candidates(const DAGInfo &dag,
                 GPUCandidateConfig lane_rf = gcfg;
                 lane_rf.use_gpu_lanes = true;
                 run_gpu_cfg(lane_rf, ri == 0);
+
+                if (ch.has_scatter && ri == 0) {
+                    // Module 1 (`ScheduleGraph::SelfWrapRoot`): Privatize row/slice scatter in `GPUShared`.
+                    GPUCandidateConfig sh_hist = lane_rf;
+                    sh_hist.self_wrap_scatter = true;
+                    run_gpu_cfg(sh_hist, /*priority=*/true);
+                }
             }
 
             if (ch.has_associative_rdom) {
@@ -534,6 +559,42 @@ void enumerate_cpu_subgraph_candidates(const DAGInfo &dag,
         static_cast<int64_t>((std::max)(1, rep_node.bytes_per_point)) * 32,
         ch.active_buffers, hw, gtune);
 
+    // 0. Module 3 (`TensorTiler` CPU 2D/3D Channel-First Contraction Micro-Kernels):
+    // Prioritize multi-vector `(ud, ux, uy)` register-blocked accumulators (e.g., `3x4x1` = 12 YMM
+    // on `conv_layer`, `2x3x2` = 12 YMM on `depthwise_separable_conv` with `OuterTileComputeAt` so
+    // upstream depthwise producers fuse at the spatial L1 tile).
+    if (ch.has_associative_rdom && !ch.has_scatter && ch.has_reuse_axis && gtune.enable_reuse_matrix_axis) {
+        struct CpuMicroTile {
+            int uc;
+            int ux;
+            int uy;
+        };
+        const std::array<CpuMicroTile, 5> kMicroTiles = {{
+            {3, 4, 1},
+            {4, 3, 1},
+            {2, 3, 2},
+            {2, 4, 2},
+            {1, 4, 3},
+        }};
+        const int base_ty = ty_factors.empty() ? 8 : ty_factors.front();
+        for (const auto &mt : kMicroTiles) {
+            for (DominanceLatticeLevel lvl : {DominanceLatticeLevel::InnerSubtileComputeAt,
+                                              DominanceLatticeLevel::OuterTileComputeAt}) {
+                CPUCandidateConfig ccfg;
+                ccfg.lattice_level = lvl;
+                ccfg.unroll_c = mt.uc;
+                ccfg.unroll_x = mt.ux;
+                ccfg.unroll_y = mt.uy;
+                ccfg.tile_x = (lvl == DominanceLatticeLevel::OuterTileComputeAt) ? (mt.ux * 4) : 0;
+                ccfg.tile_y = (lvl == DominanceLatticeLevel::OuterTileComputeAt) ? (std::max)(base_ty, mt.uy * 4) : mt.uy;
+                ccfg.prefer_reuse_axis = true;
+                ccfg.fuse_outer_parallel = true;
+                ccfg.rvar_chunk = (std::max)(natural_v * mt.uc, gtune.rvar_stage_chunk_size);
+                run_cpu_cfg(ccfg, /*priority=*/true);
+            }
+        }
+    }
+
     // 1. Producer-consumer dominance lattice x Y-strip factors x inner SIMD width multipliers.
     bool emitted_prio_async = false;
     for (DominanceLatticeLevel lvl : {DominanceLatticeLevel::SlidingRing,
@@ -552,8 +613,10 @@ void enumerate_cpu_subgraph_candidates(const DAGInfo &dag,
                 ccfg.fuse_outer_parallel = true;
                 run_cpu_cfg(ccfg, lvl != DominanceLatticeLevel::AllRoot);
 
-                if (ch.has_stencil_edges && vm == 1 && lvl != DominanceLatticeLevel::AllRoot) {
-                    // Compare materialized ring/tile buffers directly against inlined small stencils.
+                if (ch.has_stencil_edges && vm == 1 && lvl != DominanceLatticeLevel::AllRoot &&
+                    sg.func_indices.size() <= 8) {
+                    // Compare materialized ring/tile buffers directly against inlined small stencils
+                    // on compact subgraphs (never forcing 25+ pointwise helper allocations on deep DAGs).
                     CPUCandidateConfig mat_cfg = ccfg;
                     mat_cfg.allow_inline = false;
                     run_cpu_cfg(mat_cfg, true);
@@ -582,12 +645,22 @@ void enumerate_cpu_subgraph_candidates(const DAGInfo &dag,
         }
     }
 
-    // 2. 2D outer tile & column-strip lattice (T_x x {T_y U full_H}).
+    // 2. 2D outer tile & column-strip lattice (T_x x {T_y U full_H}), including L1-compact
+    //    `8*natural_v x 8` (`64x8` on AVX2 = 2 KB/buffer) tiles for multi-offset `RVar` stencils.
+    std::vector<int> tx_2d_span = tx_factors;
+    const int l1_tx = natural_v * 8;
+    if (l1_tx >= 32 && static_cast<int64_t>(l1_tx) * 2 <= ch.rep_ext_x &&
+        std::find(tx_2d_span.begin(), tx_2d_span.end(), l1_tx) == tx_2d_span.end()) {
+        tx_2d_span.insert(tx_2d_span.begin(), l1_tx);
+    }
     std::vector<int> y_2d_span = ty_factors;
+    if (ch.rep_ext_y >= 16 && std::find(y_2d_span.begin(), y_2d_span.end(), 8) == y_2d_span.end()) {
+        y_2d_span.insert(y_2d_span.begin(), 8);
+    }
     if (ch.rep_ext_y > 1) {
         y_2d_span.push_back(static_cast<int>((std::min)(int64_t{4096}, ch.rep_ext_y)));
     }
-    for (int tx : tx_factors) {
+    for (int tx : tx_2d_span) {
         if (tx <= natural_v * 2 || static_cast<int64_t>(tx) * 2 > ch.rep_ext_x) {
             continue;
         }
@@ -743,6 +816,11 @@ void enumerate_cpu_subgraph_candidates(const DAGInfo &dag,
                     if (perm) {
                         ccfg.rdom_strategy = RDomStrategy::RegisterAccum;
                         run_cpu_cfg(ccfg, true);
+
+                        // Module 1 (`ScheduleGraph::SelfWrapRoot`): L1 `Stack` privatized row/slice histogram.
+                        CPUCandidateConfig sw_cfg = ccfg;
+                        sw_cfg.self_wrap_scatter = true;
+                        run_cpu_cfg(sw_cfg, /*priority=*/true);
                     }
                 }
             }
@@ -1050,13 +1128,23 @@ ScheduleTree graft_subgraph_schedules(const DAGInfo &dag,
             }
         }
         for (int ext_idx : sg.external_producer_indices) {
-            if (ext_idx < 0 || ext_idx >= n_funcs || grafted.funcs[ext_idx].shared_stage_in.enabled) {
+            if (ext_idx < 0 || ext_idx >= n_funcs) {
                 continue;
             }
             const FuncScheduleSpec *ext_src = src_tree.find_func(dag.nodes[ext_idx].name);
-            if (ext_src && ext_src->shared_stage_in.enabled &&
+            if (!ext_src) {
+                continue;
+            }
+            if (!grafted.funcs[ext_idx].shared_stage_in.enabled &&
+                ext_src->shared_stage_in.enabled &&
                 sg_names.count(ext_src->shared_stage_in.consumer_func) > 0) {
                 grafted.funcs[ext_idx].shared_stage_in = ext_src->shared_stage_in;
+            }
+            for (const VirtualStageSpec &vn : ext_src->virtual_nodes) {
+                if (vn.kind == VirtualNodeKind::WrapEdge &&
+                    !vn.anchor_func.empty() && sg_names.count(vn.anchor_func) > 0) {
+                    grafted.funcs[ext_idx].virtual_nodes.push_back(vn);
+                }
             }
         }
     }

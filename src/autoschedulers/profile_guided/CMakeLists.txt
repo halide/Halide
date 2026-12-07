@@ -7,7 +7,10 @@ add_autoscheduler(
     SOURCES
     AnalyticalPruner.cpp
     DAGAnalyzer.cpp
+    FusionDP.cpp
+    GuardSynthesizer.cpp
     HardwareProfile.cpp
+    IsoSearch.cpp
     JsonParser.cpp
     PGASDecisionLog.cpp
     PGASOptions.cpp
@@ -23,9 +26,11 @@ add_autoscheduler(
     SandboxedRunner.cpp
     ScheduleCache.cpp
     ScheduleEmitter.cpp
+    ScheduleGraph.cpp
     ScheduleTree.cpp
     Sha256Hasher.cpp
     SurrogateModel.cpp
+    TensorTiler.cpp
     TournamentSearch.cpp
     TraceAnalyzer.cpp
 )
@@ -38,12 +43,16 @@ target_include_directories(
 add_executable(
     halide_pgas_worker
     DAGAnalyzer.cpp
+    FusionDP.cpp
+    GuardSynthesizer.cpp
     HardwareProfile.cpp
     JsonParser.cpp
     PGASOptions.cpp
     PGASTuningConfig.cpp
     RemoteHook.cpp
+    RuleHelpers.cpp
     SandboxedRunner.cpp
+    ScheduleGraph.cpp
     ScheduleTree.cpp
     Sha256Hasher.cpp
     TraceAnalyzer.cpp

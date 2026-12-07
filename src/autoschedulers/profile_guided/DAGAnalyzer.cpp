@@ -1,5 +1,7 @@
 #include "DAGAnalyzer.h"
 
+#include "FusionDP.h"
+
 #include "ASLog.h"
 
 #include <algorithm>
@@ -1521,220 +1523,12 @@ void analyze_stage_operand_reuse_matrix(const std::vector<CollectedCallSite> &ca
     }
 }
 
-// Law 1 (Memory Placement & Staging Law) — Slice-Independent Pyramid Detector.
-// Approach: Checks whether a multi-scale pyramid stage (`node.pyramid_octave >= 1`) has outer
-//   batch/slice dimensions $d \ge 2$ (`slice_volume >= max(4, eff_threads / 2)`) along which all
-//   incoming and outgoing edges are pointwise (`stencil_span_per_dim[d] == 1`), and whose per-slice
-//   footprint `estimated_root_bytes / slice_volume` fits comfortably within per-core L2.
-// Key Points:
-//   - Fusing all pyramid octaves inside an independent outer slice loop (e.g., `(z, c)` in `lens_blur`)
-//     keeps spatial `(x, y)` bounds unsplit and constant at every octave (avoiding $O(2^L)$ `TrimNoOps`
-//     Presburger blowup) while eliminating cross-octave DRAM traffic.
-bool is_slice_independent_l2_pyramid_node(const DAGInfo &dag,
-                                          const FuncNode &node,
-                                          int eff_threads,
-                                          int64_t multiscale_l2_fit_bytes) {
-    if (node.pyramid_octave < 1 || node.root_bounds.size() < 3) {
-        return false;
-    }
-    int64_t slice_vol = 1;
-    for (size_t d = 2; d < node.root_bounds.size(); ++d) {
-        slice_vol = saturating_mul_i64(slice_vol, (std::max)(int64_t{1}, node.root_bounds[d].extent_est));
-    }
-    if (slice_vol < (std::max)(4, eff_threads / 2)) {
-        return false;
-    }
-    for (const EdgeFootprint &ef : node.incoming_edges) {
-        if (ef.has_data_dependent_gather) {
-            return false;
-        }
-        for (size_t d = 2; d < ef.stencil_span_per_dim.size(); ++d) {
-            if (ef.stencil_span_per_dim[d] > 1) {
-                return false;
-            }
-        }
-    }
-    for (const std::string &cname : node.consumers) {
-        const FuncNode *cn = dag.find_node(cname);
-        if (!cn || cn->root_bounds.size() < node.root_bounds.size()) {
-            return false;
-        }
-        for (const EdgeFootprint &ef : cn->incoming_edges) {
-            if (ef.producer_name != node.name) {
-                continue;
-            }
-            if (ef.has_data_dependent_gather) {
-                return false;
-            }
-            for (size_t d = 2; d < ef.stencil_span_per_dim.size(); ++d) {
-                if (ef.stencil_span_per_dim[d] > 1) {
-                    return false;
-                }
-            }
-        }
-    }
-    const int64_t per_slice_bytes = (node.estimated_root_bytes + slice_vol - 1) / slice_vol;
-    return per_slice_bytes * 2 <= multiscale_l2_fit_bytes;
-}
-
-// Marks hard semantic cut points (`pipeline_output`, `extern_stage`, `histogram_scatter`,
-// `sequential_recurrence`, `data_dependent_gather`) and capacity-driven soft cut seeds
-// (`multiscale_boundary`, `coarse_upsample_source`, `tiny_invariant_table`, `large_dag_partition`).
+// Marks structural cut points via `FusionDP` (`solve_fusion_dp_cuts`).
 void mark_structural_cut_nodes(const Target &target,
                                const HardwareProfile &hw,
                                const PGASTuningConfig &tuning,
                                DAGInfo &dag) {
-    const int num_nodes = static_cast<int>(dag.nodes.size());
-    const bool is_gpu = target.has_gpu_feature();
-    const int eff_threads = (std::max)(1, hw.core_topology.effective_threads());
-    const uint64_t l2_bytes = hw.cache_hierarchy.l2_bytes_per_core > 0 ?
-                                  hw.cache_hierarchy.l2_bytes_per_core :
-                                  1048576ULL;
-    const int64_t multiscale_l2_fit_bytes = static_cast<int64_t>(
-        tuning.dag.multiscale_l2_fit_fraction * static_cast<double>(l2_bytes));
-    const int64_t l3_cap_bytes = static_cast<int64_t>(
-        hw.cache_hierarchy.slc_or_l3_bytes > 0 ? hw.cache_hierarchy.slc_or_l3_bytes : (32ULL << 20));
-
-    for (int i = 0; i < num_nodes; ++i) {
-        FuncNode &node = dag.nodes[i];
-        auto mark_cut = [&](const std::string &reason) {
-            if (!node.is_structural_cut) {
-                node.is_structural_cut = true;
-                node.cut_reason = reason;
-            }
-        };
-
-        if (node.is_output) {
-            mark_cut("pipeline_output");
-        }
-        if (node.is_extern) {
-            mark_cut("extern_stage");
-        }
-        for (const StageAnalysis &sa : node.stages) {
-            if (sa.has_scatter_store) {
-                mark_cut("histogram_scatter");
-            } else if (sa.has_sequential_self_dep && sa.pure_dims.empty()) {
-                mark_cut("sequential_recurrence");
-            }
-        }
-
-        bool has_gather_consumer = false;
-        bool has_downsample_octave_change = false;
-        bool has_upsample_octave_change = false;
-        bool has_coarse_upsample_consumer = false;
-        bool has_clamped_octave_consumer = false;
-        for (const std::string &cname : node.consumers) {
-            const FuncNode *cnode = dag.find_node(cname);
-            if (!cnode) {
-                continue;
-            }
-            if (cnode->has_boundary_clamp_select) {
-                has_clamped_octave_consumer = true;
-            }
-            for (const EdgeFootprint &ef : cnode->incoming_edges) {
-                if (ef.producer_name != node.name) {
-                    continue;
-                }
-                if (ef.has_data_dependent_gather) {
-                    has_gather_consumer = true;
-                }
-                if (cnode->pyramid_octave != node.pyramid_octave && ef.is_downsample) {
-                    has_downsample_octave_change = true;
-                }
-                if (ef.is_upsample && ef.decimation_factor >= 4) {
-                    has_coarse_upsample_consumer = true;
-                }
-            }
-        }
-
-        if (has_gather_consumer) {
-            mark_cut("data_dependent_gather");
-        }
-        if (has_coarse_upsample_consumer) {
-            bool has_multistage_coarse_cone = (node.stages.size() >= 2);
-            if (!has_multistage_coarse_cone) {
-                for (const std::string &pname : node.producers) {
-                    const FuncNode *pnode = dag.find_node(pname);
-                    if (pnode && !pnode->is_structural_cut && pnode->stages.size() >= 2) {
-                        has_multistage_coarse_cone = true;
-                        break;
-                    }
-                }
-            }
-            if (has_multistage_coarse_cone || (is_gpu && node.estimated_root_bytes >= tuning.dag.multiscale_min_cut_bytes)) {
-                mark_cut("coarse_upsample_source");
-            }
-        }
-
-        // Law 1 (Memory Placement & Staging Law):
-        // Keep slice-independent multi-octave pyramids (`has_slice_independent_pyramid`) fused inside
-        // their consumer subgraph on CPU so all octaves execute inside the outer slice-parallel loop
-        // (`(z, c)`) in L2 cache without splitting clamped `/2^k` spatial axes.
-        node.has_slice_independent_pyramid =
-            (!is_gpu && is_slice_independent_l2_pyramid_node(dag, node, eff_threads, multiscale_l2_fit_bytes));
-
-        const bool clamped_pyramid_octave =
-            (node.pyramid_octave >= 1 &&
-             (node.has_boundary_clamp_select || has_clamped_octave_consumer) &&
-             node.consumers.size() >= 2);
-        const bool fits_in_l2_octave =
-            (!is_gpu && !clamped_pyramid_octave &&
-             (node.has_slice_independent_pyramid ||
-              node.estimated_root_bytes <= multiscale_l2_fit_bytes));
-
-        if (dag.max_pyramid_depth >= tuning.dag.multiscale_min_pyramid_depth &&
-            (clamped_pyramid_octave ||
-             (has_downsample_octave_change &&
-              !fits_in_l2_octave &&
-              node.consumers.size() >= 2 &&
-              node.estimated_root_bytes >= tuning.dag.multiscale_min_cut_bytes &&
-              node.estimated_root_bytes <= l3_cap_bytes))) {
-            mark_cut("multiscale_boundary");
-        }
-
-        if (!node.is_output && !node.is_extern && !node.consumers.empty() &&
-            node.estimated_root_points <= tuning.dag.tiny_invariant_table_max_points &&
-            node.func.dimensions() <= 2 &&
-            !node.stages.empty() && node.stages[0].ops.total_alu_ops() >= 3) {
-            const int64_t ratio_min = (std::max)(1, tuning.dag.tiny_table_consumer_ratio);
-            for (const std::string &cname : node.consumers) {
-                if (const FuncNode *cnode = dag.find_node(cname)) {
-                    if (cnode->estimated_root_points >= ratio_min * std::max<int64_t>(1, node.estimated_root_points)) {
-                        mark_cut("tiny_invariant_table");
-                        break;
-                    }
-                }
-            }
-        }
-
-        // Restore `large_dag_partition` soft cut on large DAGs (`num_nodes > large_dag_node_threshold`)
-        // whenever a stage has a large reduction or multiple consumers with footprint exceeding
-        // `large_dag_l2_cut_bytes` so per-candidate LLVM JIT compile time stays well within `budget_sec`
-        // (preventing `budget_fallback` on 28-60 stage pipelines like `camera_pipe` and `local_laplacian`),
-        // while Law 5 (`StepLCA`) can still dissolve soft cuts in Phase 4 when budget permits.
-        const int64_t large_dag_l2_cut_bytes = static_cast<int64_t>(
-            tuning.dag.large_dag_cut_l2_fraction * static_cast<double>(l2_bytes));
-        if (num_nodes > tuning.dag.large_dag_node_threshold) {
-            bool has_large_red = false;
-            for (const StageAnalysis &sa : node.stages) {
-                if (!sa.is_pure && !sa.rvars.empty()) {
-                    int64_t rdom_total = 1;
-                    for (const DimBound &rv : sa.rvars) {
-                        rdom_total = saturating_mul_i64(rdom_total, std::max<int64_t>(1, rv.extent_est));
-                    }
-                    if (rdom_total > tuning.dag.large_reduction_min_rdom_extent) {
-                        has_large_red = true;
-                        break;
-                    }
-                }
-            }
-            if (!node.has_slice_independent_pyramid &&
-                (has_large_red ||
-                 (node.consumers.size() >= 2 && node.estimated_root_bytes > large_dag_l2_cut_bytes))) {
-                mark_cut("large_dag_partition");
-            }
-        }
-    }
+    solve_fusion_dp_cuts(target, hw, tuning, dag);
 }
 
 // Partitions `dag.nodes` into coarsened `Subgraph`s rooted at structural cut nodes.
@@ -2497,6 +2291,24 @@ DAGInfo analyze_dag(const Pipeline &pipeline,
                 }
 
                 node.stages.push_back(std::move(sa));
+            }
+        }
+
+        // Propagate contraction reuse-lane axis across 1-to-1 pointwise epilogues (`relu`, `output`)
+        // even when the epilogue also references a broadcast scalar/bias (`incoming_edges.size() > 1`).
+        if (node.preferred_reuse_lane_dim < 0 && node.stages.size() == 1 &&
+            node.stages[0].rvars.empty()) {
+            for (const EdgeFootprint &ef : node.incoming_edges) {
+                if (!ef.is_pointwise) continue;
+                auto pit = dag.name_to_index.find(ef.producer_name);
+                if (pit != dag.name_to_index.end()) {
+                    const FuncNode &pn = dag.nodes[pit->second];
+                    if (pn.preferred_reuse_lane_dim >= 0 &&
+                        pn.root_bounds.size() == node.root_bounds.size()) {
+                        node.preferred_reuse_lane_dim = pn.preferred_reuse_lane_dim;
+                        break;
+                    }
+                }
             }
         }
 

@@ -21,7 +21,10 @@ PGAS_PLUGIN_SRCS = \
 	$(COMMON_DIR)/ASLog.cpp \
 	$(SRC)/AnalyticalPruner.cpp \
 	$(SRC)/DAGAnalyzer.cpp \
+	$(SRC)/FusionDP.cpp \
+	$(SRC)/GuardSynthesizer.cpp \
 	$(SRC)/HardwareProfile.cpp \
+	$(SRC)/IsoSearch.cpp \
 	$(SRC)/JsonParser.cpp \
 	$(SRC)/PGASDecisionLog.cpp \
 	$(SRC)/PGASOptions.cpp \
@@ -37,21 +40,27 @@ PGAS_PLUGIN_SRCS = \
 	$(SRC)/SandboxedRunner.cpp \
 	$(SRC)/ScheduleCache.cpp \
 	$(SRC)/ScheduleEmitter.cpp \
+	$(SRC)/ScheduleGraph.cpp \
 	$(SRC)/ScheduleTree.cpp \
 	$(SRC)/Sha256Hasher.cpp \
 	$(SRC)/SurrogateModel.cpp \
+	$(SRC)/TensorTiler.cpp \
 	$(SRC)/TournamentSearch.cpp \
 	$(SRC)/TraceAnalyzer.cpp
 
 PGAS_WORKER_SRCS = \
 	$(COMMON_DIR)/ASLog.cpp \
 	$(SRC)/DAGAnalyzer.cpp \
+	$(SRC)/FusionDP.cpp \
+	$(SRC)/GuardSynthesizer.cpp \
 	$(SRC)/HardwareProfile.cpp \
 	$(SRC)/JsonParser.cpp \
 	$(SRC)/PGASOptions.cpp \
 	$(SRC)/PGASTuningConfig.cpp \
 	$(SRC)/RemoteHook.cpp \
+	$(SRC)/RuleHelpers.cpp \
 	$(SRC)/SandboxedRunner.cpp \
+	$(SRC)/ScheduleGraph.cpp \
 	$(SRC)/ScheduleTree.cpp \
 	$(SRC)/Sha256Hasher.cpp \
 	$(SRC)/TraceAnalyzer.cpp \

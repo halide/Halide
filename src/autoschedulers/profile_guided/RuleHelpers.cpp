@@ -1373,6 +1373,7 @@ bool try_compute_exact_box_required(const DAGInfo &dag,
     }
 
     std::vector<int64_t> exact_ext(p_dims, 1);
+    bool any_dim_bounded = false;
     for (size_t d = 0; d < p_dims; ++d) {
         if (pinned_by_update_lhs[d]) {
             exact_ext[d] = (std::max)(int64_t{1}, producer.root_bounds[d].extent_est);
@@ -1381,11 +1382,19 @@ bool try_compute_exact_box_required(const DAGInfo &dag,
         auto bmin = eval_box_expr_i64(merged[d].min, scope, false);
         auto bmax = eval_box_expr_i64(merged[d].max, scope, true);
         if (!bmin || !bmax || *bmax < *bmin) {
-            return false;
+            // Partial data-dependent gather (e.g., `blury(x/8, y/8, zi, c)`): clamp only the
+            // unbounded gather axis `d` to its full extent while preserving exact affine/decimated
+            // bounds on the remaining axes!
+            exact_ext[d] = (std::max)(int64_t{1}, producer.root_bounds[d].extent_est);
+            continue;
         }
+        any_dim_bounded = true;
         const int64_t span = *bmax - *bmin + 1;
         exact_ext[d] = std::clamp<int64_t>(
             span, 1, (std::max)(int64_t{1}, producer.root_bounds[d].extent_est));
+    }
+    if (!any_dim_bounded) {
+        return false;
     }
 
     exact_ext_out = std::move(exact_ext);
@@ -1489,16 +1498,20 @@ std::vector<int64_t> compute_exact_producer_box_extents(
     bool direct_matched = false;
     std::vector<int64_t> direct_res = compute_direct_producer_box_extents(
         dag, producer, consumer, consumer_box_extents, fixed_rvar_extents, &direct_matched);
-    if (direct_matched) {
-        return direct_res;
-    }
 
-    // Propagate bounds transitively across inlined intermediate stages (`producer -> ... -> consumer`)
-    // in reverse topological order over `[producer.topo_index .. consumer.topo_index]`.
+    // Always propagate bounds transitively across intermediate stages (`producer -> ... -> consumer`)
+    // in `[producer.topo_index .. consumer.topo_index]` and union with any direct edge `producer -> consumer`
+    // so diamond topologies with inlined intermediates (`s1 -> s2 -> s3` + `s1 -> s3`) never under-size
+    // ring buffers or `fold_storage` factors.
     const int p_idx = producer.topo_index;
     const int c_idx = consumer.topo_index;
     const int n_nodes = static_cast<int>(dag.nodes.size());
     if (p_idx < 0 || c_idx <= p_idx || c_idx >= n_nodes) {
+        return direct_res;
+    }
+
+    // Fast path: if `consumer` only has direct edges and `c_idx == p_idx + 1`, no intermediate node exists.
+    if (direct_matched && c_idx == p_idx + 1) {
         return direct_res;
     }
 
@@ -1541,6 +1554,11 @@ std::vector<int64_t> compute_exact_producer_box_extents(
         }
     }
     if (active[0] && !boxes[0].empty()) {
+        if (direct_matched) {
+            for (size_t d = 0; d < boxes[0].size() && d < direct_res.size(); ++d) {
+                boxes[0][d] = (std::max)(boxes[0][d], direct_res[d]);
+            }
+        }
         return boxes[0];
     }
     return direct_res;

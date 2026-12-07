@@ -1,5 +1,7 @@
 #include "RuleReduction.h"
 
+#include "TensorTiler.h"
+
 #include <algorithm>
 #include <cstdint>
 #include <set>
@@ -89,7 +91,8 @@ void partition_stage_rvars_for_staging(StageScheduleSpec &st,
                                        const GrammarTuningConfig &gtune,
                                        std::set<std::string> &used_vars,
                                        std::vector<std::string> &inner_rvars,
-                                       std::vector<std::string> &outer_rvars) {
+                                       std::vector<std::string> &outer_rvars,
+                                       bool is_gpu = false) {
     inner_rvars.clear();
     outer_rvars.clear();
     if (!expose_outer_rvar || dims.rvars.empty()) {
@@ -109,26 +112,31 @@ void partition_stage_rvars_for_staging(StageScheduleSpec &st,
     }
 
     if (split_cand >= 0) {
+        std::vector<std::string> unrolled_rv;
+        std::vector<std::string> serial_in_rv;
+        const int sub_unroll = (is_gpu && dims.rvars.size() >= 2) ? 2 : 4;
         for (int i = 0; i < static_cast<int>(dims.rvars.size()); ++i) {
             const DimBound &rv = dims.rvars[i];
             if (i == split_cand) {
                 std::string ro = make_unique_var("pg_ro", used_vars);
                 std::string ri = make_unique_var("pg_ri", used_vars);
                 st.splits.push_back({rv.var, ro, ri, eff_chunk, TailStrategy::GuardWithIf, true});
-                if (unroll_small_inner && eff_chunk <= gtune.max_register_tile_dim) {
+                if (unroll_small_inner &&
+                    (eff_chunk <= gtune.max_register_tile_dim ||
+                     (is_gpu && dims.rvars.size() == 1 && eff_chunk <= 32))) {
                     st.bindings.push_back({ri, LoopAnnotation::Unroll, true});
-                    inner_rvars.push_back(ri);
-                } else if (unroll_small_inner && eff_chunk >= 8 && (eff_chunk % 4) == 0) {
-                    // Law 3: Unroll inner 4-step outer-product sub-chunk inside `pg_ri` so register
-                    // contractions pipeline shared-memory loads across 4 FMA steps per loop trip.
+                    unrolled_rv.push_back(ri);
+                } else if (unroll_small_inner && eff_chunk >= sub_unroll * 2 && (eff_chunk % sub_unroll) == 0) {
+                    // Law 3: Unroll inner sub-chunk inside `pg_ri` (ordered inside all serial RVars!)
+                    // so register contractions pipeline shared-memory loads without cloning `pg_rio`.
                     std::string rio = make_unique_var("pg_rio", used_vars);
                     std::string rii = make_unique_var("pg_rii", used_vars);
-                    st.splits.push_back({ri, rio, rii, 4, TailStrategy::GuardWithIf, true});
+                    st.splits.push_back({ri, rio, rii, sub_unroll, TailStrategy::GuardWithIf, true});
                     st.bindings.push_back({rii, LoopAnnotation::Unroll, true});
-                    inner_rvars.push_back(rii);
-                    inner_rvars.push_back(rio);
+                    unrolled_rv.push_back(rii);
+                    serial_in_rv.push_back(rio);
                 } else {
-                    inner_rvars.push_back(ri);
+                    serial_in_rv.push_back(ri);
                 }
                 outer_rvars.push_back(ro);
             } else if (rv.is_constant && rv.extent_est >= 2 &&
@@ -139,13 +147,17 @@ void partition_stage_rvars_for_staging(StageScheduleSpec &st,
                 st.splits.push_back({rv.var, ro, ri, rf, TailStrategy::GuardWithIf, true});
                 if (unroll_small_inner) {
                     st.bindings.push_back({ri, LoopAnnotation::Unroll, true});
+                    unrolled_rv.push_back(ri);
+                } else {
+                    serial_in_rv.push_back(ri);
                 }
-                inner_rvars.push_back(ri);
-                inner_rvars.push_back(ro);
+                serial_in_rv.push_back(ro);
             } else {
-                inner_rvars.push_back(rv.var);
+                serial_in_rv.push_back(rv.var);
             }
         }
+        inner_rvars.insert(inner_rvars.end(), unrolled_rv.begin(), unrolled_rv.end());
+        inner_rvars.insert(inner_rvars.end(), serial_in_rv.begin(), serial_in_rv.end());
         return;
     }
 
@@ -322,113 +334,79 @@ void apply_gpu_update_stage(StageScheduleSpec &st,
             }
         }
 
-        // Law 2 (Operand Reuse-Matrix Axis Selection on GPU Update Stage):
-        // When `sa->reuse_lane_dim >= 0` has >= `warp` elements (including dim 0 `c` in `conv_layer(c,x,y,n)`),
-        // bind that axis to `GPULane`/`GPUThread` and unroll `(cx, cy)` across the spatial broadcast axes.
-        if (gpu_cfg.prefer_reuse_axis && gtune.enable_reuse_matrix_axis &&
-            !is_seq_recurrence && !is_scatter && assoc.associative &&
-            sa && sa->reuse_lane_dim >= 0 &&
-            static_cast<size_t>(sa->reuse_lane_dim) < dims.pure_dims.size() &&
-            dims.pure_dims[sa->reuse_lane_dim].extent_est >= warp &&
-            dims.pure_dims.size() >= 3) {
-            const int lane_idx = sa->reuse_lane_dim;
-            int sp0 = -1;
-            int sp1 = -1;
-            for (int d = 0; d < static_cast<int>(dims.pure_dims.size()); ++d) {
-                if (d == lane_idx) {
-                    continue;
-                }
-                if (sp0 < 0) {
-                    sp0 = d;
-                } else if (sp1 < 0) {
-                    sp1 = d;
-                    break;
-                }
-            }
-            const int avail_regs = hw.gpu.max_registers_per_thread > 0 ?
-                                       (std::min)(64, hw.gpu.max_registers_per_thread) :
-                                       32;
-            const int acc_cap = clamp_int(
-                static_cast<int>(std::floor(gtune.register_accum_utilization_cap * avail_regs)), 2, 32);
-            const int req_cx = gpu_cfg.coarsen_x > 1 ? gpu_cfg.coarsen_x : 4;
-            const int req_cy = gpu_cfg.coarsen_y > 1 ? gpu_cfg.coarsen_y : 4;
-            const int cx = (dims.pure_dims[sp0].extent_est >= req_cx * 2) ?
-                               clamp_int(req_cx, 1, (std::min)(gtune.max_register_tile_dim, acc_cap)) :
+        // Sequential recurrence on GPU (e.g., causal/anti-causal IIR scan): bind stride-1 `dx` to
+        // `GPULane`/`GPUThread`, keep small trailing channel axes (`extent <= 8`) on `GPUBlock`
+        // (never `GPUThread` where `< warp` extents mask lanes idle), unroll `cx` independent chains
+        // per thread for MLP/ILP, and unroll sequential `RVar` steps by 8 to pipeline global loads.
+        if (is_seq_recurrence) {
+            const bool use_lanes = gpu_cfg.use_gpu_lanes && target_supports_gpu_lanes(target, hw);
+            const int b1 = use_lanes ? warp : clamp_int(gpu_cfg.bx, warp, (std::min)(max_threads, 128));
+            const int cx = (gpu_cfg.coarsen_x > 1 && dims.pure_dims[0].extent_est >= b1 * gpu_cfg.coarsen_x * 2) ?
+                               (std::min)(gpu_cfg.coarsen_x, 4) :
                                1;
-            const int cy = (dims.pure_dims[sp1].extent_est >= req_cy * 2) ?
-                               clamp_int(req_cy, 1, (std::min)(gtune.max_register_tile_dim, (std::max)(1, acc_cap / cx))) :
-                               1;
-
-            std::string bx_var = dims.pure_dims[sp0].var;
+            std::string bx_var = make_unique_var("pg_bx", used_vars);
+            std::string tx_var = make_unique_var("pg_tx", used_vars);
             std::string txi_var;
             if (cx > 1) {
-                bx_var = make_unique_var("pg_bx", used_vars);
+                std::string txf = make_unique_var("pg_txf", used_vars);
                 txi_var = make_unique_var("pg_txi", used_vars);
-                st.splits.push_back({dims.pure_dims[sp0].var, bx_var, txi_var, cx, TailStrategy::GuardWithIf, false});
+                st.splits.push_back({dims.pure_dims[0].var, bx_var, txf, b1 * cx, TailStrategy::GuardWithIf, false});
+                st.splits.push_back({txf, tx_var, txi_var, cx, TailStrategy::GuardWithIf, false});
                 st.bindings.push_back({txi_var, LoopAnnotation::Unroll, false});
-            }
-            std::string by_var = dims.pure_dims[sp1].var;
-            std::string tyi_var;
-            if (cy > 1) {
-                by_var = make_unique_var("pg_by", used_vars);
-                tyi_var = make_unique_var("pg_tyi", used_vars);
-                st.splits.push_back({dims.pure_dims[sp1].var, by_var, tyi_var, cy, TailStrategy::GuardWithIf, false});
-                st.bindings.push_back({tyi_var, LoopAnnotation::Unroll, false});
+            } else {
+                st.splits.push_back({dims.pure_dims[0].var, bx_var, tx_var, b1, TailStrategy::GuardWithIf, false});
             }
 
-            std::string co_var = make_unique_var("pg_co", used_vars);
-            std::string tx_var = make_unique_var("pg_tx", used_vars);
-            st.splits.push_back({dims.pure_dims[lane_idx].var, co_var, tx_var, warp, TailStrategy::GuardWithIf, false});
-
-            std::vector<std::string> in_rv;
-            std::vector<std::string> out_rv;
-            partition_stage_rvars_for_staging(
-                st, dims, expose_outer_rvar, rvar_chunk, cx * cy > 1, gtune, used_vars, in_rv, out_rv);
+            std::vector<std::string> rv_order;
+            for (size_t ri = 0; ri < dims.rvars.size(); ++ri) {
+                const DimBound &rv = dims.rvars[ri];
+                if (ri == 0 && rv.extent_est >= 32) {
+                    std::string ro = make_unique_var("pg_ro", used_vars);
+                    std::string rii = make_unique_var("pg_ri", used_vars);
+                    st.splits.push_back({rv.var, ro, rii, 8, TailStrategy::GuardWithIf, true});
+                    st.bindings.push_back({rii, LoopAnnotation::Unroll, true});
+                    rv_order.push_back(rii);
+                    rv_order.push_back(ro);
+                } else {
+                    rv_order.push_back(rv.var);
+                }
+            }
 
             if (!txi_var.empty()) {
                 st.reorder_vars.push_back(txi_var);
             }
-            if (!tyi_var.empty()) {
-                st.reorder_vars.push_back(tyi_var);
-            }
-            for (const std::string &rv : in_rv) {
-                st.reorder_vars.push_back(rv);
+            for (const std::string &rvn : rv_order) {
+                st.reorder_vars.push_back(rvn);
             }
             st.reorder_vars.push_back(tx_var);
-            for (const std::string &rv : out_rv) {
-                st.reorder_vars.push_back(rv);
-            }
             st.reorder_vars.push_back(bx_var);
-            st.reorder_vars.push_back(by_var);
-
-            std::vector<std::string> extra = {co_var};
-            st.reorder_vars.push_back(co_var);
-            for (int d = 0; d < static_cast<int>(dims.pure_dims.size()); ++d) {
-                if (d == lane_idx || d == sp0 || d == sp1) {
-                    continue;
-                }
-                extra.push_back(dims.pure_dims[d].var);
-                st.reorder_vars.push_back(dims.pure_dims[d].var);
+            std::vector<std::string> extra_blk;
+            for (size_t pi = 1; pi < dims.pure_dims.size(); ++pi) {
+                extra_blk.push_back(dims.pure_dims[pi].var);
+                st.reorder_vars.push_back(dims.pure_dims[pi].var);
             }
-
-            const LoopAnnotation lane_ann =
-                (gpu_cfg.use_gpu_lanes && target_supports_gpu_lanes(target, hw)) ?
-                    LoopAnnotation::GPULane :
-                    LoopAnnotation::GPUThread;
-            st.bindings.push_back({tx_var, lane_ann, false});
+            st.bindings.push_back({tx_var, use_lanes ? LoopAnnotation::GPULane : LoopAnnotation::GPUThread, false});
             st.bindings.push_back({bx_var, LoopAnnotation::GPUBlock, false});
-            st.bindings.push_back({by_var, LoopAnnotation::GPUBlock, false});
-            if (extra.size() == 1) {
-                st.bindings.push_back({extra[0], LoopAnnotation::GPUBlock, false});
-            } else {
-                std::string cur = extra[0];
-                for (size_t i = 1; i < extra.size(); ++i) {
+            if (extra_blk.size() == 1) {
+                st.bindings.push_back({extra_blk[0], LoopAnnotation::GPUBlock, false});
+            } else if (extra_blk.size() >= 2) {
+                std::string cur = extra_blk[0];
+                for (size_t k = 1; k < extra_blk.size(); ++k) {
                     std::string fz = make_unique_var("pg_bz", used_vars);
-                    st.fuses.push_back({cur, extra[i], fz});
+                    st.fuses.push_back({cur, extra_blk[k], fz});
                     cur = fz;
                 }
                 st.bindings.push_back({cur, LoopAnnotation::GPUBlock, false});
             }
+            return;
+        }
+
+        // Module 3 (`TensorTiler` 4-Tier Multi-Warp Reuse-Matrix Tiling on GPU Update Stage):
+        if (!is_seq_recurrence && !is_scatter && assoc.associative &&
+            apply_gpu_multiwarp_tensor_tiling(
+                const_cast<FuncScheduleSpec &>(spec), st, node, dims,
+                /*is_root_stage=*/true, /*is_update_stage=*/true,
+                nullptr, target, hw, gpu_cfg, gtune, used_vars)) {
             return;
         }
 
@@ -501,7 +479,7 @@ void apply_gpu_update_stage(StageScheduleSpec &st,
         std::vector<std::string> in_rv;
         std::vector<std::string> out_rv;
         partition_stage_rvars_for_staging(
-            st, dims, expose_outer_rvar, rvar_chunk, cx * cy > 1, gtune, used_vars, in_rv, out_rv);
+            st, dims, expose_outer_rvar, rvar_chunk, cx * cy > 1, gtune, used_vars, in_rv, out_rv, /*is_gpu=*/true);
 
         if (!ci_var.empty()) {
             st.reorder_vars.push_back(ci_var);
@@ -564,91 +542,12 @@ void apply_gpu_update_stage(StageScheduleSpec &st,
         return;
     }
 
-    // Law 2 (`MemoryType::Register` Block-Level Contraction Promotion):
-    // When a reduction `Func` is placed at `GPUBlock` (`MemoryType::Register` with block-sized
-    // `compute_box_extents`), map `(px, py)` (or `preferred_reuse_lane_dim` under `prefer_reuse_axis`)
-    // to `GPUThread`/`GPULane` with contiguous `(cx, cy)` unrolled register subtiles innermost and
-    // chunked `out_rv` (`pg_ro`) *outside* `GPUThread`, so cooperative `GPUShared` / `GPUSharedAsync`
-    // `.in()` panels load once per `pg_ro` step while accumulators remain private in each thread's registers.
-    if (spec.memory_type == MemoryType::Register &&
-        gpu_cfg.prefer_reuse_axis && gtune.enable_reuse_matrix_axis &&
-        node.preferred_reuse_lane_dim >= 0 &&
-        dims.pure_dims.size() >= 3 &&
-        static_cast<size_t>(node.preferred_reuse_lane_dim) < dims.pure_dims.size() &&
-        compute_box_extents != nullptr &&
-        static_cast<size_t>(node.preferred_reuse_lane_dim) < compute_box_extents->size() &&
-        (*compute_box_extents)[node.preferred_reuse_lane_dim] >= warp) {
-        const int lane_idx = node.preferred_reuse_lane_dim;
-        int sp0 = -1;
-        int sp1 = -1;
-        for (int d = 0; d < static_cast<int>(dims.pure_dims.size()); ++d) {
-            if (d == lane_idx) {
-                continue;
-            }
-            if (sp0 < 0) {
-                sp0 = d;
-            } else if (sp1 < 0) {
-                sp1 = d;
-                break;
-            }
-        }
-        const int cx = static_cast<int>((std::max)(int64_t{1}, (*compute_box_extents)[sp0]));
-        const int cy = static_cast<int>((std::max)(int64_t{1}, (*compute_box_extents)[sp1]));
-
-        std::string px_var = dims.pure_dims[sp0].var;
-        std::string py_var = dims.pure_dims[sp1].var;
-        std::string pxi_var;
-        std::string pyi_var;
-        if (cx > 1) {
-            px_var = make_unique_var("pg_ux", used_vars);
-            pxi_var = make_unique_var("pg_uxi", used_vars);
-            st.splits.push_back({dims.pure_dims[sp0].var, px_var, pxi_var, cx, TailStrategy::GuardWithIf, false});
-            st.bindings.push_back({pxi_var, LoopAnnotation::Unroll, false});
-        }
-        if (cy > 1) {
-            py_var = make_unique_var("pg_uy", used_vars);
-            pyi_var = make_unique_var("pg_uyi", used_vars);
-            st.splits.push_back({dims.pure_dims[sp1].var, py_var, pyi_var, cy, TailStrategy::GuardWithIf, false});
-            st.bindings.push_back({pyi_var, LoopAnnotation::Unroll, false});
-        }
-
-        std::string co_var = make_unique_var("pg_uco", used_vars);
-        std::string tx_var = make_unique_var("pg_utx", used_vars);
-        st.splits.push_back({dims.pure_dims[lane_idx].var, co_var, tx_var, warp, TailStrategy::GuardWithIf, false});
-
-        std::vector<std::string> in_rv;
-        std::vector<std::string> out_rv;
-        partition_stage_rvars_for_staging(
-            st, dims, expose_outer_rvar, rvar_chunk, cx * cy > 1, gtune, used_vars, in_rv, out_rv);
-
-        if (!pxi_var.empty()) {
-            st.reorder_vars.push_back(pxi_var);
-        }
-        if (!pyi_var.empty()) {
-            st.reorder_vars.push_back(pyi_var);
-        }
-        for (const std::string &rv : in_rv) {
-            st.reorder_vars.push_back(rv);
-        }
-        st.reorder_vars.push_back(tx_var);
-        st.reorder_vars.push_back(px_var);
-        st.reorder_vars.push_back(py_var);
-        st.reorder_vars.push_back(co_var);
-        for (int d = 0; d < static_cast<int>(dims.pure_dims.size()); ++d) {
-            if (d == lane_idx || d == sp0 || d == sp1) {
-                continue;
-            }
-            st.reorder_vars.push_back(dims.pure_dims[d].var);
-        }
-        for (const std::string &rv : out_rv) {
-            st.reorder_vars.push_back(rv);
-        }
-
-        const LoopAnnotation lane_ann =
-            (gpu_cfg.use_gpu_lanes && target_supports_gpu_lanes(target, hw)) ?
-                LoopAnnotation::GPULane :
-                LoopAnnotation::GPUThread;
-        st.bindings.push_back({tx_var, lane_ann, false});
+    // Module 3 (`TensorTiler` Block-Level `MemoryType::Register` Multi-Warp Contraction):
+    if (spec.memory_type == MemoryType::Register && compute_box_extents != nullptr &&
+        apply_gpu_multiwarp_tensor_tiling(
+            const_cast<FuncScheduleSpec &>(spec), st, node, dims,
+            /*is_root_stage=*/false, /*is_update_stage=*/true,
+            compute_box_extents, target, hw, gpu_cfg, gtune, used_vars)) {
         return;
     }
 
@@ -690,7 +589,7 @@ void apply_gpu_update_stage(StageScheduleSpec &st,
         std::vector<std::string> in_rv;
         std::vector<std::string> out_rv;
         partition_stage_rvars_for_staging(
-            st, dims, expose_outer_rvar, rvar_chunk, cx * cy > 1, gtune, used_vars, in_rv, out_rv);
+            st, dims, expose_outer_rvar, rvar_chunk, cx * cy > 1, gtune, used_vars, in_rv, out_rv, /*is_gpu=*/true);
 
         if (!pxi_var.empty()) {
             st.reorder_vars.push_back(pxi_var);
@@ -930,11 +829,13 @@ void apply_cpu_pure_update_stage(StageScheduleSpec &st,
 }
 
 // Schedules a non-associative sequential recurrence (e.g., causal/anti-causal IIR scan) on CPU,
-// vectorizing the orthogonal pure axis inside the serial `RVar` loop. Mutates `st` and `used_vars`.
+// vectorizing the orthogonal pure axis inside the serial `RVar` loop with Little's-Law ILP
+// unrolling (`ux` independent SIMD chains hiding FMA recurrence latency). Mutates `st` and `used_vars`.
 void apply_cpu_sequential_recurrence_stage(StageScheduleSpec &st,
                                            const FuncScheduleSpec &spec,
                                            const FuncNode &node,
                                            const StageDimsInfo &dims,
+                                           const CPUCandidateConfig &cpu_cfg,
                                            const HardwareProfile &hw,
                                            int natural_v,
                                            int eff_threads,
@@ -958,16 +859,20 @@ void apply_cpu_sequential_recurrence_stage(StageScheduleSpec &st,
     if (v_lanes >= 2) {
         xo_var = make_unique_var("pg_xo", used_vars);
         xi_var = make_unique_var("pg_xi", used_vars);
-        // Align parallel `dx` strips to `2 * cache_line_elems` (128 B) so adjacent worker threads
-        // advancing down the recurrence axis never false-share L1/L2 cache lines.
-        const int safe_cl_strip = (std::max)(v_lanes, cache_line_elems * 2);
-        if (is_root && safe_cl_strip > v_lanes && dx.extent_est >= safe_cl_strip * 2) {
+        // Align parallel/tiled `dx` strips to >= 2 cache lines (e.g., 32 floats = 128 B = 4 AVX2 vectors)
+        // and unroll `xti_var` when `ux <= 4` so 4 independent SIMD chains overlap 4-cycle FMA latency!
+        const int req_ux = cpu_cfg.unroll_x > 1 ? clamp_int(cpu_cfg.unroll_x, 2, 4) : 4;
+        const int safe_cl_strip = (std::max)({v_lanes * req_ux, cache_line_elems * 2});
+        if (safe_cl_strip > v_lanes && dx.extent_est >= safe_cl_strip) {
             strip_elems = safe_cl_strip;
             std::string xblk = make_unique_var("pg_xblk", used_vars);
             xti_var = make_unique_var("pg_xti", used_vars);
             st.splits.push_back({dx.var, xo_var, xblk, strip_elems, TailStrategy::GuardWithIf, false});
             st.splits.push_back({xblk, xti_var, xi_var, v_lanes, TailStrategy::GuardWithIf, false});
             st.bindings.push_back({xi_var, LoopAnnotation::Vectorize, false});
+            if (strip_elems / v_lanes <= 4) {
+                st.bindings.push_back({xti_var, LoopAnnotation::Unroll, false});
+            }
         } else {
             st.splits.push_back({dx.var, xo_var, xi_var, v_lanes, TailStrategy::GuardWithIf, false});
             st.bindings.push_back({xi_var, LoopAnnotation::Vectorize, false});
@@ -980,8 +885,20 @@ void apply_cpu_sequential_recurrence_stage(StageScheduleSpec &st,
     if (!xti_var.empty()) {
         st.reorder_vars.push_back(xti_var);
     }
-    for (const DimBound &rv : dims.rvars) {
-        st.reorder_vars.push_back(rv.var);
+    for (size_t ri_idx = 0; ri_idx < dims.rvars.size(); ++ri_idx) {
+        const DimBound &rv = dims.rvars[ri_idx];
+        if (ri_idx == 0 && rv.extent_est >= 32) {
+            // Unroll 4 steps along the sequential scan axis so LLVM hoists 4 independent input
+            // vector loads ahead of the loop-carried recurrence FMA chain.
+            std::string ro_scan = make_unique_var("pg_rscan_o", used_vars);
+            std::string ri_scan = make_unique_var("pg_rscan_i", used_vars);
+            st.splits.push_back({rv.var, ro_scan, ri_scan, 4, TailStrategy::GuardWithIf, true});
+            st.bindings.push_back({ri_scan, LoopAnnotation::Unroll, true});
+            st.reorder_vars.push_back(ri_scan);
+            st.reorder_vars.push_back(ro_scan);
+        } else {
+            st.reorder_vars.push_back(rv.var);
+        }
     }
     st.reorder_vars.push_back(xo_var);
     for (size_t i = 1; i < dims.pure_dims.size(); ++i) {
@@ -1138,6 +1055,7 @@ void apply_cpu_associative_reduction_stage(StageScheduleSpec &st,
                                            const StageAnalysis *sa,
                                            const AssocCheckInfo &assoc,
                                            const CPUCandidateConfig &cpu_cfg,
+                                           const Target &target,
                                            const HardwareProfile &hw,
                                            const GrammarTuningConfig &gtune,
                                            int natural_v,
@@ -1207,6 +1125,15 @@ void apply_cpu_associative_reduction_stage(StageScheduleSpec &st,
     }
 
     if (dims.pure_dims.empty()) {
+        return;
+    }
+
+    // Module 3 (`TensorTiler` 3D Channel-First CPU Micro-Kernel on Associative Reduction):
+    if (cpu_cfg.prefer_reuse_axis && gtune.enable_reuse_matrix_axis &&
+        (!node.is_output || (sa && sa->reuse_lane_dim == 0)) &&
+        apply_cpu_nd_channel_first_tiling(
+            const_cast<FuncScheduleSpec &>(spec), st, node, dims,
+            /*is_update_stage=*/true, target, hw, cpu_cfg, gtune, used_vars)) {
         return;
     }
 
@@ -1585,7 +1512,8 @@ void apply_rule3_rdom_decomposition(FuncScheduleSpec &spec,
         } else if (dims.rvars.empty()) {
             apply_cpu_pure_update_stage(st, spec, node, dims, sa, natural_v, eff_threads, used_vars);
         } else if (is_seq_recurrence) {
-            apply_cpu_sequential_recurrence_stage(st, spec, node, dims, hw, natural_v, eff_threads, used_vars);
+            apply_cpu_sequential_recurrence_stage(
+                st, spec, node, dims, cpu_cfg, hw, natural_v, eff_threads, used_vars);
         } else {
             const int reg_unroll_cap = max_live_ssa_unroll(
                 node, s_idx, hw, /*is_gpu=*/false, gtune.register_accum_utilization_cap);
@@ -1595,7 +1523,7 @@ void apply_rule3_rdom_decomposition(FuncScheduleSpec &spec,
                     st, spec, node, dims, assoc, cpu_cfg, eff_threads, reg_unroll_cap, deficit, used_vars);
             } else {
                 apply_cpu_associative_reduction_stage(
-                    st, spec, node, dims, sa, assoc, cpu_cfg, hw, gtune, natural_v, eff_threads, deficit, used_vars);
+                    st, spec, node, dims, sa, assoc, cpu_cfg, target, hw, gtune, natural_v, eff_threads, deficit, used_vars);
             }
         }
 

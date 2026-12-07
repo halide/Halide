@@ -426,12 +426,6 @@ PropagatedTileBox propagate_tile_across_edge(const DAGInfo &dag,
     for (size_t d = 0; d < prod_node.root_bounds.size(); ++d) {
         out.full_box[d] = (std::max)(int64_t{1}, prod_node.root_bounds[d].extent_est);
     }
-    if (edge.has_gather) {
-        out.nx = w_p;
-        out.ny = h_p;
-        return out;
-    }
-
     if (cons_node.func.get_contents().defined() && !prod_node.root_bounds.empty()) {
         std::vector<int64_t> cons_box(cons_node.root_bounds.size(), 1);
         for (size_t d = 0; d < cons_node.root_bounds.size(); ++d) {
@@ -450,6 +444,12 @@ PropagatedTileBox propagate_tile_across_edge(const DAGInfo &dag,
         out.nx = !p_box.empty() ? (std::min)(w_p, static_cast<uint64_t>((std::max)(int64_t{1}, p_box[0]))) : 1ULL;
         out.ny = p_box.size() >= 2 ? (std::min)(h_p, static_cast<uint64_t>((std::max)(int64_t{1}, p_box[1]))) : 1ULL;
         out.full_box = p_box;
+        return out;
+    }
+
+    if (edge.has_gather) {
+        out.nx = w_p;
+        out.ny = h_p;
         return out;
     }
 
@@ -2337,15 +2337,16 @@ bool check_stage_register_unroll_cap(const DAGInfo &dag,
 
     const bool is_gpu_register_tile =
         (spec.memory_type == MemoryType::Register && spec.placement == PlacementKind::ComputeAt);
+    int eff_reg_budget = reg_budget;
     if (is_assoc_fma_reduction || feeds_contraction_consumer || is_gpu_register_tile) {
-        // Register-promoted subtiles and associative FMA micro-kernels hold 1 register per
-        // `(ux, uy, uc)` element plus streaming operand temporaries.
-        max_unroll = (std::max)(1, static_cast<int>(std::floor(ptune.register_unroll_utilization_cap *
-                                                               static_cast<double>(available_regs))));
+        // Register-promoted subtiles, associative FMA micro-kernels, and their 1-to-1 epilogues hold
+        // 1 register per `(ux, uy, uc)` element plus 2 streaming operand temporaries (`12 + 2 <= 15` on AVX2).
+        max_unroll = (std::max)(1, available_regs - 3);
+        eff_reg_budget = (std::max)(reg_budget, available_regs - 1);
         total_live_regs = uf.spatial_unroll * uf.channel_unroll * tuple_elems + 2;
     }
     if ((uf.spatial_unroll > 1 || uf.channel_unroll > 1) &&
-        (uf.spatial_unroll > max_unroll || total_live_regs > reg_budget)) {
+        (uf.spatial_unroll > max_unroll || total_live_regs > eff_reg_budget)) {
         std::ostringstream oss;
         oss << "Rule 4 (Register pressure unroll cap): Func '" << node.name
             << "' stage " << s << " spatial unroll " << uf.spatial_unroll
@@ -2569,6 +2570,7 @@ double estimate_root_func_dram_bytes(int f_idx,
     collect_active_read_leaves(f_idx, fp.tile_x, fp.tile_y, candidate, dag,
                                &leaf_boxes, &ext_tile_bytes, &visited);
 
+    bool any_root_leaf = false;
     for (const auto &[p_idx, box] : leaf_boxes) {
         (void)box;
         const FuncNode &pnode = dag.nodes[p_idx];
@@ -2578,6 +2580,7 @@ double estimate_root_func_dram_bytes(int f_idx,
         if (!p_is_root) {
             continue;
         }
+        any_root_leaf = true;
         const EdgeSpanInfo edge = summarize_edge(pnode, node);
         const uint64_t h_p = dim_extent_u64(pnode, 1);
         const double strip_halo_factor =
@@ -2588,17 +2591,24 @@ double estimate_root_func_dram_bytes(int f_idx,
             static_cast<double>(estimated_root_bytes_u64(pnode)) * (std::min)(2.0, strip_halo_factor);
     }
 
-    if (leaf_boxes.empty() && ext_tile_bytes > 0) {
+    if (!any_root_leaf && (ext_tile_bytes > 0 || (node.is_output && !dag.inferred_args.empty()))) {
         double ext_bytes = static_cast<double>(estimate_external_input_root_bytes(node, dag));
         // Law 1 (Memory Placement & Staging Law — Contraction Panel Reload Accounting):
         // On outer-product contractions (`has_rvar_bound_producer`), each threadblock / L2 tile
         // re-streams external operand panels across orthogonal output tiles; cooperative `.in()`
         // staging (`shared_stage_in`) and 2D `(cx * cy)` register tiles divide off-chip reloads.
+        int num_in_bufs = 0;
+        for (const auto &arg : dag.inferred_args) {
+            if (arg.is_input() && arg.is_buffer()) {
+                ++num_in_bufs;
+            }
+        }
         bool has_rvar_operand = false;
-        if (node.root_bounds.size() >= 2) {
+        if (node.root_bounds.size() >= 2 && num_in_bufs >= 2) {
             for (int s_idx : sg_set) {
                 for (const StageAnalysis &sa : dag.nodes[s_idx].stages) {
-                    if (sa.has_rvar_bound_producer && !sa.has_scatter_store && !sa.has_sequential_self_dep) {
+                    if (sa.has_rvar_bound_producer && sa.rvar_mux_branch_factor <= 1 &&
+                        !sa.has_scatter_store && !sa.has_sequential_self_dep) {
                         has_rvar_operand = true;
                         break;
                     }
@@ -2754,6 +2764,8 @@ struct SubgraphPlacementSummary {
     bool has_rfactor = false;
     bool has_atomic = false;
     bool has_compute_with = false;
+    bool has_tensor_tile = false;
+    bool has_gpu_lanes = false;
     bool sink_has_2d_tile = false;
     bool sink_has_unroll = false;
     bool sink_has_inner_perm = false;
@@ -2841,12 +2853,20 @@ DiversitySignature compute_diversity_signature(const ScheduleTree &candidate,
         if (!spec->compute_with_func.empty()) {
             summary.has_compute_with = true;
         }
+        if (!spec->tile_extents.empty()) {
+            summary.has_tensor_tile = true;
+        }
         for (const auto &st : spec->stages) {
             if (st.rfactor.enabled) {
                 summary.has_rfactor = true;
             }
             if (st.use_atomic) {
                 summary.has_atomic = true;
+            }
+            for (const auto &lb : st.bindings) {
+                if (lb.annotation == LoopAnnotation::GPULane) {
+                    summary.has_gpu_lanes = true;
+                }
             }
         }
         if (spec->memory_type == MemoryType::GPUShared) {
@@ -2907,6 +2927,11 @@ DiversitySignature compute_diversity_signature(const ScheduleTree &candidate,
         }
         if (summary.max_reg_unroll >= 4) {
             coarse += "+reg2d";
+        }
+        if (summary.has_tensor_tile) {
+            coarse += summary.has_gpu_lanes ? "+tensor1w" : "+tensor";
+        } else if (summary.has_gpu_lanes) {
+            coarse += "+lanes";
         }
         if (summary.has_compute_with) {
             coarse += "+cwith";

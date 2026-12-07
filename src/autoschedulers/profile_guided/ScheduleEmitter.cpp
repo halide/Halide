@@ -1,5 +1,8 @@
 #include "ScheduleEmitter.h"
 
+#include "GuardSynthesizer.h"
+#include "ScheduleGraph.h"
+
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
@@ -1114,57 +1117,6 @@ void emit_func_placement_cpp(const FuncScheduleSpec &spec,
     }
 }
 
-// Emits chained `.specialize(...)` C++ statements (exact small-extent equality and/or
-// vector-multiple divisibility) on an output `Func` after its Stage 0 schedule directives.
-void emit_func_specializations_cpp(const FuncScheduleSpec &spec,
-                                   const SimFunc &sf,
-                                   const std::string &fc,
-                                   std::ostringstream &body_out) {
-    if (!sf.is_output || spec.specializations.empty() ||
-        !spec.compute_with_func.empty() || sf.is_extern) {
-        return;
-    }
-    body_out << "{\n"
-             << "    const auto pg_obufs = " << fc << ".output_buffers();\n"
-             << "    if (!pg_obufs.empty()) {\n";
-    bool first = true;
-    for (const DimSpecializationSpec &ds : spec.specializations) {
-        if (ds.dim_index < 0) {
-            continue;
-        }
-        if (ds.modulus_val >= 2) {
-            const std::string d_ext = "pg_obufs[0].dim(" + std::to_string(ds.dim_index) + ").extent()";
-            const std::string cond = "(" + d_ext + " >= " + std::to_string(ds.modulus_val) + ") && ((" +
-                                     d_ext + " / " + std::to_string(ds.modulus_val) + ") * " +
-                                     std::to_string(ds.modulus_val) + " == " + d_ext + ")";
-            if (first) {
-                body_out << "        ::Halide::Stage pg_sp = " << fc << ".specialize(" << cond << ");\n";
-                first = false;
-            } else {
-                body_out << "        pg_sp = pg_sp.specialize(" << cond << ");\n";
-            }
-            continue;
-        }
-        if (ds.extent_val <= 0) {
-            continue;
-        }
-        if (first) {
-            body_out << "        ::Halide::Stage pg_sp = " << fc
-                     << ".specialize(pg_obufs[0].dim(" << ds.dim_index << ").min() == " << ds.min_val << ")\n"
-                     << "            .specialize(pg_obufs[0].dim(" << ds.dim_index << ").extent() == " << ds.extent_val << ");\n";
-            first = false;
-        } else {
-            body_out << "        pg_sp = pg_sp.specialize(pg_obufs[0].dim(" << ds.dim_index << ").min() == " << ds.min_val << ")\n"
-                     << "            .specialize(pg_obufs[0].dim(" << ds.dim_index << ").extent() == " << ds.extent_val << ");\n";
-        }
-    }
-    if (!first) {
-        body_out << "        (void)pg_sp;\n";
-    }
-    body_out << "    }\n"
-             << "}\n";
-}
-
 // Emits Pass 2 scheduling statements for a `Func::clone_in(consumer)` handle declared in Pass 0.
 void emit_func_clone_in_cpp(const FuncScheduleSpec &spec,
                             const SimFunc &sf,
@@ -1294,7 +1246,7 @@ void emit_func_shared_stage_in_cpp(const FuncScheduleSpec &spec,
     const std::string cat_var =
         vars.ref(si.compute_at_var, anchor_sf.is_rvar_anywhere(si.compute_at_var));
     const int bx = (std::max)(2, si.bx);
-    const int by = (std::max)(2, si.by);
+    const int by = (std::max)(1, si.by);
     const int vec_w = (std::max)(1, si.vec_lanes);
 
     body_out << "{\n"
@@ -1381,7 +1333,7 @@ void emit_func_shared_stage_in_cpp(const FuncScheduleSpec &spec,
     if (vec_w >= 2) {
         body_out << "    if (pg_in_args.size() == 1) {\n"
                  << "        Var pg_in_xo(\"pg_in_xo\"), pg_in_xvec(\"pg_in_xvec\"), pg_in_xi(\"pg_in_xi\"), pg_in_xv(\"pg_in_xv\");\n"
-                 << "        pg_in.split(pg_in_args[0], pg_in_xo, pg_in_xvec, " << (bx * by * vec_w)
+                 << "        pg_in.split(pg_in_args[0], pg_in_xo, pg_in_xvec, " << (bx * vec_w)
                  << ", TailStrategy::GuardWithIf)\n"
                  << "            .split(pg_in_xvec, pg_in_xi, pg_in_xv, " << vec_w
                  << ", TailStrategy::GuardWithIf)\n"
@@ -1390,45 +1342,61 @@ void emit_func_shared_stage_in_cpp(const FuncScheduleSpec &spec,
                  << "            .gpu_threads(pg_in_xi);\n"
                  << "    } else if (pg_in_args.size() >= 2) {\n"
                  << "        Var pg_in_xo(\"pg_in_xo\"), pg_in_xvec(\"pg_in_xvec\"), pg_in_xi(\"pg_in_xi\"), pg_in_xv(\"pg_in_xv\");\n"
-                 << "        Var pg_in_yo(\"pg_in_yo\"), pg_in_yi(\"pg_in_yi\");\n"
                  << "        pg_in.split(pg_in_args[0], pg_in_xo, pg_in_xvec, " << (bx * vec_w)
                  << ", TailStrategy::GuardWithIf)\n"
                  << "            .split(pg_in_xvec, pg_in_xi, pg_in_xv, " << vec_w
-                 << ", TailStrategy::GuardWithIf)\n"
-                 << "            .split(pg_in_args[1], pg_in_yo, pg_in_yi, " << by
-                 << ", TailStrategy::GuardWithIf);\n"
-                 << "        std::vector<VarOrRVar> pg_in_ord;\n"
+                 << ", TailStrategy::GuardWithIf);\n";
+        if (by >= 2) {
+            body_out << "        Var pg_in_yo(\"pg_in_yo\"), pg_in_yi(\"pg_in_yi\");\n"
+                     << "        pg_in.split(pg_in_args[1], pg_in_yo, pg_in_yi, " << by
+                     << ", TailStrategy::GuardWithIf);\n";
+        }
+        body_out << "        std::vector<VarOrRVar> pg_in_ord;\n"
                  << "        pg_in_ord.emplace_back(pg_in_xv);\n"
                  << "        for (size_t pg_d = 2; pg_d < pg_in_args.size(); ++pg_d) { pg_in_ord.emplace_back(pg_in_args[pg_d]); }\n"
-                 << "        pg_in_ord.emplace_back(pg_in_xo); pg_in_ord.emplace_back(pg_in_yo);\n"
-                 << "        pg_in_ord.emplace_back(pg_in_xi); pg_in_ord.emplace_back(pg_in_yi);\n"
-                 << "        pg_in.reorder(pg_in_ord).vectorize(pg_in_xv).gpu_threads(pg_in_xi).gpu_threads(pg_in_yi);\n"
+                 << "        pg_in_ord.emplace_back(pg_in_xo);\n"
+                 << "        pg_in_ord.emplace_back(" << (by >= 2 ? "pg_in_yo" : "pg_in_args[1]") << ");\n"
+                 << "        pg_in_ord.emplace_back(pg_in_xi);\n";
+        if (by >= 2) {
+            body_out << "        pg_in_ord.emplace_back(pg_in_yi);\n";
+        }
+        body_out << "        pg_in.reorder(pg_in_ord).vectorize(pg_in_xv).gpu_threads(pg_in_xi)";
+        if (by >= 2) {
+            body_out << ".gpu_threads(pg_in_yi)";
+        }
+        body_out << ";\n"
                  << "    }\n";
     } else {
         body_out << "    if (pg_in_args.size() == 1) {\n"
                  << "        Var pg_in_xo(\"pg_in_xo\"), pg_in_xi(\"pg_in_xi\");\n"
-                 << "        pg_in.split(pg_in_args[0], pg_in_xo, pg_in_xi, " << (bx * by)
+                 << "        pg_in.split(pg_in_args[0], pg_in_xo, pg_in_xi, " << bx
                  << ", TailStrategy::GuardWithIf)\n"
                  << "            .reorder(pg_in_xo, pg_in_xi)\n"
                  << "            .gpu_threads(pg_in_xi);\n"
                  << "    } else if (pg_in_args.size() >= 2) {\n"
                  << "        Var pg_in_xo(\"pg_in_xo\"), pg_in_xi(\"pg_in_xi\");\n"
-                 << "        Var pg_in_yo(\"pg_in_yo\"), pg_in_yi(\"pg_in_yi\");\n"
                  << "        pg_in.split(pg_in_args[0], pg_in_xo, pg_in_xi, " << bx
-                 << ", TailStrategy::GuardWithIf)\n"
-                 << "            .split(pg_in_args[1], pg_in_yo, pg_in_yi, " << by
-                 << ", TailStrategy::GuardWithIf);\n"
-                 << "        std::vector<VarOrRVar> pg_in_ord;\n"
+                 << ", TailStrategy::GuardWithIf);\n";
+        if (by >= 2) {
+            body_out << "        Var pg_in_yo(\"pg_in_yo\"), pg_in_yi(\"pg_in_yi\");\n"
+                     << "        pg_in.split(pg_in_args[1], pg_in_yo, pg_in_yi, " << by
+                     << ", TailStrategy::GuardWithIf);\n";
+        }
+        body_out << "        std::vector<VarOrRVar> pg_in_ord;\n"
                  << "        for (size_t pg_d = 2; pg_d < pg_in_args.size(); ++pg_d) {\n"
                  << "            pg_in_ord.emplace_back(pg_in_args[pg_d]);\n"
                  << "        }\n"
                  << "        pg_in_ord.emplace_back(pg_in_xo);\n"
-                 << "        pg_in_ord.emplace_back(pg_in_yo);\n"
-                 << "        pg_in_ord.emplace_back(pg_in_xi);\n"
-                 << "        pg_in_ord.emplace_back(pg_in_yi);\n"
-                 << "        pg_in.reorder(pg_in_ord)\n"
-                 << "            .gpu_threads(pg_in_xi)\n"
-                 << "            .gpu_threads(pg_in_yi);\n"
+                 << "        pg_in_ord.emplace_back(" << (by >= 2 ? "pg_in_yo" : "pg_in_args[1]") << ");\n"
+                 << "        pg_in_ord.emplace_back(pg_in_xi);\n";
+        if (by >= 2) {
+            body_out << "        pg_in_ord.emplace_back(pg_in_yi);\n";
+        }
+        body_out << "        pg_in.reorder(pg_in_ord).gpu_threads(pg_in_xi)";
+        if (by >= 2) {
+            body_out << ".gpu_threads(pg_in_yi)";
+        }
+        body_out << ";\n"
                  << "    }\n";
     }
     if (!si.compute_with_peer_func.empty() && si.compute_with_peer_func != spec.func_name) {
@@ -1504,7 +1472,8 @@ std::string emit_schedule_source(const ScheduleTree &tree,
         }
         const bool is_output = dag_nodes[i] && dag_nodes[i]->is_output;
         if (tree.funcs[i].placement != PlacementKind::ComputeInline || is_output ||
-            tree.funcs[i].shared_stage_in.enabled || !tree.funcs[i].clone_in_specs.empty()) {
+            tree.funcs[i].shared_stage_in.enabled || !tree.funcs[i].clone_in_specs.empty() ||
+            !tree.funcs[i].virtual_nodes.empty()) {
             need_func[i] = true;
         }
     }
@@ -1525,6 +1494,19 @@ std::string emit_schedule_source(const ScheduleTree &tree,
         }
         if (spec.shared_stage_in.enabled) {
             need_func[i] = true;
+        }
+        for (const VirtualStageSpec &vn : spec.virtual_nodes) {
+            need_func[i] = true;
+            if (!vn.anchor_func.empty()) {
+                if (auto it = name_to_pos.find(vn.anchor_func); it != name_to_pos.end()) {
+                    need_func[it->second] = true;
+                }
+            }
+            for (const std::string &cn : vn.consumer_funcs) {
+                if (auto it = name_to_pos.find(cn); it != name_to_pos.end()) {
+                    need_func[it->second] = true;
+                }
+            }
         }
         for (const CloneInSpec &ci : spec.clone_in_specs) {
             if (!ci.consumer_func.empty()) {
@@ -1586,6 +1568,7 @@ std::string emit_schedule_source(const ScheduleTree &tree,
 
     // Pass 0: Emit clean unsplit `Func::clone_in` declarations before Pass 1 mutates producer stage splits.
     std::vector<std::vector<std::pair<const CloneInSpec *, std::string>>> clone_cnames(tree.funcs.size());
+    std::vector<std::vector<std::string>> virtual_clone_cnames(tree.funcs.size());
     for (size_t idx : rev_order) {
         if (!need_func[idx] || sim_funcs[idx].is_extern) {
             continue;
@@ -1608,6 +1591,9 @@ std::string emit_schedule_source(const ScheduleTree &tree,
                      << ".clone_in(" << func_cnames[cons_it->second] << ");\n";
             clone_cnames[idx].emplace_back(&ci, std::move(cl_c));
         }
+        virtual_clone_cnames[idx] = emit_virtual_clone_decls_cpp(
+            spec, func_cnames[idx], sim_funcs[idx].is_extern,
+            name_to_pos, func_cnames, used_identifiers, body_out);
     }
 
     // Pass 1: Storage layout, rfactor, loop reshaping, and bindings (reverse topological order).
@@ -1674,7 +1660,7 @@ std::string emit_schedule_source(const ScheduleTree &tree,
             }
             body_out << ";\n";
         }
-        emit_func_specializations_cpp(spec, sf, fc, body_out);
+        emit_synthesized_guards_cpp(spec, fc, sf.is_output, sf.is_extern, body_out);
     }
 
     // Pass 2: Placement, hoist_storage, async, and compute_with (reverse topological order).
@@ -1732,6 +1718,16 @@ std::string emit_schedule_source(const ScheduleTree &tree,
         emit_func_shared_stage_in_cpp(
             tree.funcs[idx], sim_funcs[idx], func_cnames[idx],
             name_to_pos, func_cnames, sim_funcs, target, vars, body_out);
+    }
+
+    for (size_t idx : rev_order) {
+        if (!need_func[idx]) {
+            continue;
+        }
+        emit_virtual_stage_nodes_cpp(
+            tree.funcs[idx], func_cnames[idx], sim_funcs[idx].is_extern,
+            virtual_clone_cnames[idx], name_to_pos, func_cnames, target,
+            used_identifiers, body_out);
     }
 
     std::ostringstream var_decls_out;

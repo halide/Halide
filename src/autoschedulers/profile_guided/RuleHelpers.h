@@ -49,6 +49,7 @@ struct CPUCandidateConfig {
     bool enable_prefetch = false;
     bool prefer_reuse_axis = false;
     bool enable_compute_with = false;
+    bool self_wrap_scatter = false;
     RDomStrategy rdom_strategy = RDomStrategy::RegisterAccum;
     int rfactor_split = 4;
 };
@@ -64,6 +65,7 @@ struct GPUCandidateConfig {
     bool prefer_reuse_axis = false;
     bool use_gpu_lanes = false;
     bool enable_compute_with = false;
+    bool self_wrap_scatter = false;
     DominanceLatticeLevel lattice_level = DominanceLatticeLevel::OuterTileComputeAt;
     bool allow_inline = true;
     RDomStrategy rdom_strategy = RDomStrategy::RegisterAccum;

@@ -31,8 +31,10 @@ add_halide_generator(
     pgas_demo_roundtrip.generator
     SOURCES schedule_roundtrip_generator.cpp "${PGAS_DEMO_SCHEDULE_FILE}"
 )
-target_include_directories(pgas_demo_roundtrip.generator PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
-add_dependencies(pgas_demo_roundtrip.generator pgas_demo.update)
+if (TARGET pgas_demo_roundtrip.generator)
+    target_include_directories(pgas_demo_roundtrip.generator PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+    add_dependencies(pgas_demo_roundtrip.generator pgas_demo.update)
+endif ()
 
 add_halide_library(
     pgas_demo_roundtrip
@@ -62,7 +64,10 @@ add_executable(
     test_units.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/AnalyticalPruner.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/DAGAnalyzer.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/FusionDP.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/GuardSynthesizer.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/HardwareProfile.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/IsoSearch.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/JsonParser.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/PGASDecisionLog.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/PGASOptions.cpp
@@ -75,9 +80,11 @@ add_executable(
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/RuleTiling.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/ScheduleCache.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/ScheduleEmitter.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/ScheduleGraph.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/ScheduleTree.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Sha256Hasher.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/SurrogateModel.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/TensorTiler.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/TraceAnalyzer.cpp
 )
 target_include_directories(
@@ -108,7 +115,10 @@ add_executable(
     test_fuzz.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/AnalyticalPruner.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/DAGAnalyzer.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/FusionDP.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/GuardSynthesizer.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/HardwareProfile.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/IsoSearch.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/JsonParser.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/PGASOptions.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/PGASTuningConfig.cpp
@@ -118,8 +128,10 @@ add_executable(
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/RulePlacement.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/RuleReduction.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/RuleTiling.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/ScheduleGraph.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/ScheduleTree.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Sha256Hasher.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/TensorTiler.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/TraceAnalyzer.cpp
 )
 target_include_directories(

@@ -460,23 +460,36 @@ void configure_platform_crash_suppression() {
 #endif
 }
 
-// Pre-binds input buffers once on a lightweight root-cut clone so batch candidates skip repeated `infer_input_bounds` compiles.
+// Pre-binds input buffers once on a fully-materialized host clone (`0.05s` bounds query without
+// device `ptxas` codegen or multi-stage stencil inlining) so batch candidates skip `infer_input_bounds`.
 void prebind_batch_pipeline_inputs(const Pipeline &p,
                                    const DAGInfo &dag,
                                    const Target &target,
                                    const PGASOptions &options) {
+    (void)target;
     try {
         Pipeline init_clone = clone_unscheduled_pipeline(p);
         for (size_t fi = 0; fi < dag.nodes.size(); ++fi) {
             const FuncNode &fn = dag.nodes[fi];
-            if (!fn.is_output && !fn.is_extern &&
+            bool has_gather_out = false;
+            for (const std::string &cname : fn.consumers) {
+                if (const FuncNode *cn = dag.find_node(cname)) {
+                    for (const EdgeFootprint &ef : cn->incoming_edges) {
+                        if (ef.producer_name == fn.name && ef.has_data_dependent_gather) {
+                            has_gather_out = true;
+                            break;
+                        }
+                    }
+                }
+                if (has_gather_out) break;
+            }
+            if (!fn.is_output && !fn.is_extern && !has_gather_out &&
                 !(fn.is_wrapper && fn.producers.empty()) &&
-                fn.estimated_root_bytes <= (int64_t{64} << 20) &&
-                (fn.is_structural_cut || fn.consumers.size() >= 2 || (fi % 6 == 0))) {
+                fn.estimated_root_bytes <= (int64_t{64} << 20)) {
                 init_clone.get_func(fi).compute_root();
             }
         }
-        const Target init_target = (target.has_unknowns() ? get_host_target() : target)
+        const Target init_target = get_host_target()
                                        .without_feature(Target::NoRuntime)
                                        .without_feature(Target::NoBoundsQuery)
                                        .without_feature(Target::Profile)
@@ -506,7 +519,8 @@ public:
                   const int64_t s_ns = active_start_ns_.load(std::memory_order_relaxed);
                   if (s_ns > 0 &&
                       static_cast<double>(now_steady_ns() - s_ns) * 1e-9 > per_cand_limit_sec) {
-                      std::_Exit(3);
+                      // Use distinct exit code 77 (avoiding MSVC CRT `abort()` exit code 3).
+                      std::_Exit(77);
                   }
               }
           }) {
@@ -551,9 +565,9 @@ int run_worker_batch_evaluation(const Pipeline &p,
 
     const SearchTuningConfig &stune = req.options.tuning.search;
     const double per_cand_limit_sec = std::clamp(
-        req.worker_deadline_sec * stune.worker_per_cand_timeout_fraction,
-        stune.worker_per_cand_min_sec,
-        (std::max)(stune.worker_per_cand_min_sec, stune.worker_per_cand_max_sec));
+        req.worker_deadline_sec * 0.60,
+        (std::min)(stune.worker_per_cand_min_sec, 7.5),
+        10.5);
     ScopedCandidateWatchdog watchdog(per_cand_limit_sec);
 
     for (size_t c = 0; c < req.candidates.size(); ++c) {
@@ -576,9 +590,11 @@ int run_worker_batch_evaluation(const Pipeline &p,
         if (!c_res.succeeded && share_full_pipeline_inputs &&
             (c_res.error_message.find("before the min") != std::string::npos ||
              c_res.error_message.find("beyond the min") != std::string::npos ||
-             c_res.error_message.find("beyond the max") != std::string::npos)) {
+             c_res.error_message.find("beyond the max") != std::string::npos ||
+             c_res.error_message.find("Constraint violated") != std::string::npos)) {
             shared_guard.restore();
             shared_guard = ScopedParameterBindings(p);
+            prebind_batch_pipeline_inputs(p, dag, req.target, req.options);
             c_res = evaluate_candidate_in_process(
                 p, req.candidates[c], dag, req.target, req.hw, req.options,
                 req.collect_profile_counters, req.isolated_subgraph_id,
@@ -607,10 +623,16 @@ CandidateRunResult run_worker_single_evaluation(const Pipeline &p,
         return err;
     }
 
+    ScopedParameterBindings shared_guard(p);
+    const bool share_full_inputs = (req.isolated_subgraph_id < 0);
+    if (share_full_inputs) {
+        prebind_batch_pipeline_inputs(p, dag, req.target, req.options);
+    }
+
     if (compiled_flag_path.empty() || go_flag_path.empty()) {
         return evaluate_candidate_in_process(
             p, req.candidates[0], dag, req.target, req.hw, req.options,
-            req.collect_profile_counters, req.isolated_subgraph_id);
+            req.collect_profile_counters, req.isolated_subgraph_id, share_full_inputs);
     }
 
     BudgetTimer deadline(req.worker_deadline_sec);
@@ -635,7 +657,7 @@ CandidateRunResult run_worker_single_evaluation(const Pipeline &p,
     CandidateRunResult res = evaluate_candidate_in_process(
         p, req.candidates[0], dag, req.target, req.hw, req.options,
         req.collect_profile_counters, req.isolated_subgraph_id,
-        /*reuse_bound_inputs=*/false, on_compiled_wait);
+        /*reuse_bound_inputs=*/share_full_inputs, on_compiled_wait);
     watchdog.end_candidate();
     return res;
 }
