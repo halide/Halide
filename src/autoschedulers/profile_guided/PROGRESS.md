@@ -743,3 +743,72 @@ GPU**:
      backend codegen when fusing $>4$ octaves simultaneously; extending
      `IsoSearch` with per-octave isolated sub-pipeline neighborhood search can
      further close the remaining $2\\times–2.5\\times$ gap on deep pyramids.
+
+______________________________________________________________________
+
+## 6. Proposed Next Architecture: Evolve, Don't Rewrite (Adversarial Review, 2026-12)
+
+An adversarial architecture review (divergent proposals → failure-mode
+pre-mortem → synthesis) evaluated three radical redesigns against the goals of
+generated-code performance, generality, elegance, and compile time:
+
+| Option                                                    | Verdict                                                                                                                                                                                           |
+| :-------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| **StmtMILP** (global fusion+tiling MILP + lowered-`Stmt`) | Rejected: linearized `boxes_required` cannot model stencils, $p/q$ resampling, gathers, update stages, or `rfactor`; `lower()` is not a 1–5 ms probe (`src/Lower.h:42-46`).                       |
+| **ParametricUber** (`Param<int>` split sweeps)            | Rejected for GPU: vector/unroll extents must be constant, and non-constant thread allocations lose register promotion (`src/FuseGPUThreadLoops.cpp:350-354`); interval DP is wrong for fan-out DAGs. |
+| **KernelMCTS** (kernel-memoized whole-DAG search)         | Core ideas kept, mechanism rejected: after `lower()`, parallel/GPU loops are already closures/offloaded kernels (`src/Lower.cpp:531-564`), so compiled kernels cannot be sliced and timed alone.   |
+
+The recommendation is to keep PGAS's sandboxed, empirical search — the source of
+`34/34` reliability — and evolve it with targeted changes.
+
+### 6.1 Planned Changes
+
+1. **Real-lowering verifier in the sandboxed worker**: lower surviving
+   candidates and inspect the pre-offload conceptual `Stmt`
+   (`Module::get_conceptual_stmt()`, captured at `src/Lower.cpp:518`) to reject
+   structural degradations (failed sliding windows / `fold_storage`, scalarized
+   tails, oversized `Allocate`s, thread allocations that will not reach
+   registers). Retire overlapping `RuleLegality` / `AnalyticalPruner` simulation
+   only after it agrees on all 34 configurations. Spills and occupancy remain
+   empirical decisions.
+2. **Per-kernel measurement memoization**: hash each top-level `Parallel` /
+   `GPUBlock` loop in the conceptual `Stmt` (alpha-renamed, keyed with
+   required-region and Halide/lowering-pass version). Reuse cached timings only
+   when *every* kernel of a candidate hits; otherwise run the whole pipeline.
+   Re-time a random 5% of hits to detect stale entries.
+3. **Cut-boundary re-tournament**: after per-subgraph tournaments, run a joint
+   tournament over each adjacent subgraph pair (merge or shift the cut), scored
+   by whole-pipeline wall clock, to fix premature cut commitment on `lens_blur`
+   (`0.17x` GPU), `local_laplacian` (`0.42x`–`0.45x`), and `interpolate`
+   (`0.36x` CPU).
+4. **Bottleneck-directed budget**: use per-`Func` profiler attribution to spend
+   most of the budget on the slowest kernel and its neighbours instead of a
+   uniform per-subgraph candidate quota.
+5. **Batched sub-ms / GPU timing**: time N back-to-back runs with a single sync,
+   with N chosen so total time exceeds ~20x timer resolution; rank GPU
+   candidates on this instead of `Target::Profile`, which syncs after every
+   kernel launch (`src/Profiling.cpp:1447-1456`). Per-kernel CUDA event timing
+   is an optional, flagged runtime patch.
+6. **Unified placement representation**: merge `SharedStageInSpec`,
+   `CloneInSpec`, and `VirtualStageSpec` into one placement node keyed by
+   `Func` / `LoopLevel` identity, with versioned JSON so existing
+   `schedule_in` files and caches still load.
+7. **Persistent workers over pipes**: keep process isolation but replace the
+   4 ms temp-file polling in `SandboxedRunner.cpp` with persistent workers
+   communicating over pipes.
+8. **Shadow-mode migration**: run new and legacy paths side by side and delete a
+   legacy module only after parity or better on all 34 apps for two consecutive
+   sweeps. Each `PGASTuningConfig` threshold must be justified by a sweep or
+   removed.
+
+Explicitly rejected: global MILP, parametric tile search on GPU, "provably
+optimal" interval fusion DP, and unsandboxed in-process compile/execute.
+
+### 6.2 Validation Spikes (Riskiest Assumption First)
+
+| #      | Question                                             | Experiment                                                                                                                                                                         | Go / No-Go                                                                                                                       | Effort   |
+| :----- | :--------------------------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------- | :------- |
+| **S1** | Is real lowering cheap and kernel hashing stable?    | `HL_TIME_LOWERING_PASSES` on `local_laplacian`, `lens_blur`, `camera_pipe` (host + CUDA), to conceptual `Stmt` vs. full; 20 random single-`Func` `compute_at`/tile edits → hit rate | Go if median ≤ 50 ms CPU / ≤ 150 ms GPU at ~60 stages **and** hit rate ≥ 60%; otherwise drop 6.1 items 1–2 and keep items 3–8 | 2–3 days |
+| S2     | Does cut re-tournament recover pyramid tails?        | Prototype 6.1 item 3 on `lens_blur` and `local_laplacian`, fixed 60 s budget, old vs. new                                                                                          | ≥ `1.5x` on at least one, no regressions on the other 32 configurations                                                         | 3–4 days |
+| S3     | Does batched timing fix sub-ms ranking?              | Re-rank `depthwise_separable_conv` (GPU) and one fast CPU app vs. 1,000-repetition ground truth                                                                                    | Spearman ρ ≥ 0.9 vs. ground truth (compare to current ρ)                                                                        | 1–2 days |
+| S4     | (Optional) Is parametric pre-screening viable on CPU? | Tiled blur, 30 outer-tile configs, `Param<int>` vs. constant builds                                                                                                               | Spearman ρ ≥ 0.85, otherwise abandon                                                                                             | 1 day    |
