@@ -344,8 +344,9 @@ void check_metadata(const halide_filter_metadata_t &md, bool expect_ucon_at_0) {
     if (!strstr(md.target, "x86") &&
         !strstr(md.target, "powerpc") &&
         !strstr(md.target, "wasm") &&
-        !strstr(md.target, "arm")) {
-        std::cerr << "Expected x86 or arm, Actual " << md.target << "\n";
+        !strstr(md.target, "arm") &&
+        !strstr(md.target, "riscv")) {
+        std::cerr << "Unexpected target " << md.target << "\n";
         exit(1);
     }
 

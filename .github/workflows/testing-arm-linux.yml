@@ -39,7 +39,8 @@ jobs:
         uv_group: [ "ci-llvm-main", "ci-llvm-23", "ci-llvm-22" ]
 
     env:
-      # These apps need JIT compilation, Python, or libraries unavailable for armhf.
+      # These apps need JIT compilation, Python, or libraries unavailable for the
+      # cross-compiled targets.
       APPS_CMAKE_ARGS: >-
         -DENABLE_APPS_FFT=OFF
         -DENABLE_APPS_HANNK=OFF
@@ -57,6 +58,7 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo dpkg --add-architecture armhf
+          sudo dpkg --add-architecture riscv64
 
           apt_update() {
             for i in 1 2 3; do
@@ -70,11 +72,14 @@ jobs:
 
           sudo apt-get install -y \
             g++-arm-linux-gnueabihf \
+            g++-riscv64-linux-gnu \
             qemu-user \
             libpng-dev \
             libjpeg-dev \
             libpng-dev:armhf \
-            libjpeg-dev:armhf
+            libjpeg-dev:armhf \
+            libpng-dev:riscv64 \
+            libjpeg-dev:riscv64
 
       - name: Sync CI environment
         run: |
@@ -119,9 +124,9 @@ jobs:
           ctest --test-dir build --build-config RelWithDebInfo --output-on-failure -LE "performance|autoschedulers" -j "$(nproc)"
           ctest --test-dir build --build-config RelWithDebInfo --output-on-failure -L "performance|autoschedulers" --repeat until-pass:5
 
-      # GitHub's ARM runners can't execute 32-bit ARM code, so cross-compile the
-      # AOT generator tests and apps for arm-32-linux as described in
-      # doc/HalideCMakePackage.md ("Cross compiling") and run them under qemu-arm.
+      # GitHub's ARM runners can't execute 32-bit ARM or RISC-V code, so
+      # cross-compile the AOT generator tests and apps as described in
+      # doc/HalideCMakePackage.md ("Cross compiling") and run them under qemu.
       - name: Install Halide
         run: cmake --install build --prefix "${GITHUB_WORKSPACE}/local"
 
@@ -145,22 +150,39 @@ jobs:
           prefixes=$(dirname "${configs[@]/#/${GITHUB_WORKSPACE}/}" | xargs dirname | paste -sd ';')
           echo "APPS_GENERATOR_PREFIXES=${prefixes}" >> "$GITHUB_ENV"
 
-      - name: Build and test generator tests (arm-32, qemu)
-        run: |
-          cmake -G Ninja -S test/generator -B build-generator-arm-32 \
-            --toolchain "${GITHUB_WORKSPACE}/cmake/toolchain.ci-linux-arm-32.cmake" \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_PREFIX_PATH="${GITHUB_WORKSPACE}/local;${GITHUB_WORKSPACE}/build-generator-host"
-          cmake --build build-generator-arm-32
-          ctest --test-dir build-generator-arm-32 --output-on-failure -j "$(nproc)"
-
-      - name: Build and test apps (arm-32, qemu)
+      - name: Build and test generator tests and apps (cross, qemu)
         run: |
           read -r -a app_args <<< "$APPS_CMAKE_ARGS"
-          cmake -G Ninja -S apps -B build-apps-arm-32 \
-            --toolchain "${GITHUB_WORKSPACE}/cmake/toolchain.ci-linux-arm-32.cmake" \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_PREFIX_PATH="${GITHUB_WORKSPACE}/local;${APPS_GENERATOR_PREFIXES}" \
-            "${app_args[@]}"
-          cmake --build build-apps-arm-32
-          ctest --test-dir build-apps-arm-32 --output-on-failure -j "$(nproc)"
+          # Each entry is: toolchain suffix, Halide target, extra app CMake args.
+          # hexagon_dma builds for the `cmake` meta-target, which lacks the
+          # vector_bits that RISC-V codegen requires.
+          cross_targets=(
+            "arm-32 arm-32-linux"
+            "riscv-64 riscv-64-linux-rvv-vector_bits_128 -DENABLE_APPS_HEXAGON_DMA=OFF"
+          )
+          for entry in "${cross_targets[@]}"; do
+            read -r arch target extra_app_args <<< "$entry"
+            read -r -a extra_app_args <<< "$extra_app_args"
+            toolchain="${GITHUB_WORKSPACE}/cmake/toolchain.ci-linux-${arch}.cmake"
+
+            echo "::group::Generator tests (${target})"
+            cmake -G Ninja -S test/generator -B "build-generator-${arch}" \
+              --toolchain "$toolchain" \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DHalide_TARGET="$target" \
+              -DCMAKE_PREFIX_PATH="${GITHUB_WORKSPACE}/local;${GITHUB_WORKSPACE}/build-generator-host"
+            cmake --build "build-generator-${arch}"
+            ctest --test-dir "build-generator-${arch}" --output-on-failure -j "$(nproc)"
+            echo "::endgroup::"
+
+            echo "::group::Apps (${target})"
+            cmake -G Ninja -S apps -B "build-apps-${arch}" \
+              --toolchain "$toolchain" \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DHalide_TARGET="$target" \
+              -DCMAKE_PREFIX_PATH="${GITHUB_WORKSPACE}/local;${APPS_GENERATOR_PREFIXES}" \
+              "${app_args[@]}" "${extra_app_args[@]}"
+            cmake --build "build-apps-${arch}"
+            ctest --test-dir "build-apps-${arch}" --output-on-failure -j "$(nproc)"
+            echo "::endgroup::"
+          done

@@ -106,7 +106,7 @@ const RISCVIntrinsic *MatchRISCVIntrisic(const Call *op) {
         } else {
             for (auto const &i : mixed_sign_intrinsic_defs) {
                 if (i.name == op->name &&
-                    op->args[0].type().code() != i.arg_types[0].type.code()) {
+                    op->args[0].type().code() == i.arg_types[0].type.code()) {
                     return &i;
                 }
             }
@@ -231,9 +231,15 @@ void CodeGen_RISCV::visit(const Call *op) {
     }
 }
 
-// For vscale types, the lane count must be rounded up to a multiple of vscale.
-int vscale_lanes(int vscale, const Type &type) {
-    return ((type.lanes() + vscale - 1) / vscale) * vscale;
+// For vscale types, the lane count must be rounded up to vscale times a power
+// of two.
+int vscale_lanes(int vscale, int lanes) {
+    int lanes_per_vscale = (lanes + vscale - 1) / vscale;
+    int p = 1;
+    while (p < lanes_per_vscale) {
+        p *= 2;
+    }
+    return p * vscale;
 }
 
 /* Currently this assumes the default pattern for RISC V intrinsics:
@@ -272,11 +278,22 @@ bool CodeGen_RISCV::call_riscv_vector_intrinsic(const RISCVIntrinsic &intrin, co
     int scalable = true;
     int effective_vscale = scalable ? target_vscale() : 1;
 
-    int op_max_lanes = vscale_lanes(effective_vscale, op->type);
+    int op_max_lanes = vscale_lanes(effective_vscale, op->type.lanes());
 
     for (const Expr &arg : op->args) {
         op_max_lanes = std::max(op_max_lanes,
-                                vscale_lanes(effective_vscale, arg.type()));
+                                vscale_lanes(effective_vscale, arg.type().lanes()));
+    }
+
+    // RVV register groups hold at most LMUL=8 registers.
+    if (scalable) {
+        int max_bits = op->type.bits();
+        for (const Expr &arg : op->args) {
+            max_bits = std::max(max_bits, arg.type().bits());
+        }
+        if ((op_max_lanes / effective_vscale) * max_bits > 64 * 8) {
+            return false;
+        }
     }
 
     Type ret_type = op->type.with_lanes(op_max_lanes);
@@ -307,34 +324,19 @@ bool CodeGen_RISCV::call_riscv_vector_intrinsic(const RISCVIntrinsic &intrin, co
         std::swap(left_arg, right_arg);
     }
 
-    // Promote args to vector types if necessary.
-    // TODO: break out into method. Scopes are to ensure no temporaries are
-    // used elsewhere.
-    {
-        llvm::Type *left_arg_type = left_arg->getType();
-        if (!left_arg_type->isVectorTy()) {
-            left_arg = create_broadcast(left_arg, op_max_lanes);
-            left_arg_type = left_arg->getType();
-        }
-        if (llvm::isa<llvm::FixedVectorType>(left_arg_type)) {
-            llvm::FixedVectorType *fixed = cast<llvm::FixedVectorType>(left_arg_type);
-            left_arg_type = get_vector_type(left_arg_type->getScalarType(),
-                                            (fixed->getNumElements() + effective_vscale - 1) / effective_vscale,
-                                            VectorTypeConstraint::VScale);
-        }
-        left_arg = convert_fixed_or_scalable_vector_type(left_arg, left_arg_type);
+    // Promote args to the intrinsic's vector types.
+    auto promote = [&](llvm::Value *arg) {
+        return convert_fixed_or_scalable_vector_type(
+            arg, get_vector_type(arg->getType()->getScalarType(),
+                                 op_max_lanes / effective_vscale,
+                                 VectorTypeConstraint::VScale));
+    };
+    if (!left_arg->getType()->isVectorTy()) {
+        left_arg = create_broadcast(left_arg, op_max_lanes);
     }
-    {
-        llvm::Type *right_arg_type = right_arg->getType();
-        if (llvm::isa<llvm::FixedVectorType>(right_arg_type)) {
-            llvm::FixedVectorType *fixed = cast<llvm::FixedVectorType>(right_arg_type);
-            right_arg_type = get_vector_type(right_arg_type->getScalarType(),
-                                             (fixed->getNumElements() + effective_vscale - 1) / effective_vscale,
-                                             VectorTypeConstraint::VScale);
-        }
-        if (right_arg_type->isVectorTy()) {
-            right_arg = convert_fixed_or_scalable_vector_type(right_arg, right_arg_type);
-        }
+    left_arg = promote(left_arg);
+    if (right_arg->getType()->isVectorTy()) {
+        right_arg = promote(right_arg);
     }
 
     const bool round_down = (intrin.flags & RoundDown) != 0;
