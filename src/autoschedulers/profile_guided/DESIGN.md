@@ -62,8 +62,8 @@ ______________________________________________________________________
 ### 2.1 CLI, CMake, & `AutoschedulerParams` Contract
 
 PGAS compiles as a standalone Halide plugin module
-(`libautoschedule_profileguided.so` / `.dylib` /
-`autoschedule_profileguided.dll`) exported as CMake target
+(`libautoschedule_profileguided.so` on Linux and macOS,
+`autoschedule_profileguided.dll` on Windows) exported as CMake target
 `Halide::ProfileGuided`, alongside a lightweight sandbox runner executable
 (`halide_profile_guided_worker`). Configuration flows through
 `AutoschedulerParams::extra`:
@@ -73,11 +73,11 @@ PGAS compiles as a standalone Halide plugin module
     -g isp_pipeline \
     -o ./build \
     -f isp_pipeline \
-    -p ./libautoschedule_profileguided.dylib \
+    -p ./libautoschedule_profileguided.so \
     -e static_library,c_header,schedule \
     target=arm-64-macos \
     autoscheduler=ProfileGuided \
-    autoscheduler.hw_profile=targets/apple_m_series.json \
+    autoscheduler.hw_profile=targets/apple_m5_max.json \
     autoscheduler.budget_sec=45 \
     autoscheduler.profile_runs=5 \
     autoscheduler.warmup_runs=2 \
@@ -1235,7 +1235,7 @@ ______________________________________________________________________
 | Module                            | Source Files                                                                                                                                                                                                                             | Responsibilities                                                                                                                                                                                                                                                                                                                             |
 | :-------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **1. Plugin & Options**           | `ProfileGuided.cpp`, `Options.h/.cpp`, `DecisionLog.h/.cpp`, `TuningConfig.h/.cpp`, `default_config.json`                                                                                                                                | Registers `ProfileGuided` via `REGISTER_AUTOSCHEDULER(ProfileGuided)`; parses `AutoschedulerParams::extra`, `schedule_in`/`schedule_out`/`report_out` JSON paths, and externalized JSON tuning thresholds (`autoscheduler.config`); emits tiered `ASLog(1\|2)` and structured JSON decision reports.                                         |
-| **2. Hardware Prober**            | `HardwareProfile.h/.cpp`, `JsonParser.h/.cpp`                                                                                                                                                                                            | Self-contained RFC 8259 `JsonParser` + host auto-prober (`GetLogicalProcessorInformationEx` on Windows, `sysctl` on macOS, `/sys/devices/system/cpu` on Linux, dynamic CUDA/DXGI/OpenCL GPU queries, and multi-backend `Target` presets).                                                                                                    |
+| **2. Hardware Prober**            | `HardwareProfile.h/.cpp`, `JsonParser.h/.cpp`                                                                                                                                                                                            | Self-contained RFC 8259 `JsonParser` + host auto-prober (`GetLogicalProcessorInformationEx` on Windows, `sysctl` `hw.perflevel*` core classes on macOS, `/sys/devices/system/cpu` on Linux, dynamic CUDA/DXGI/OpenCL GPU queries, the IORegistry Apple GPU core count, and multi-backend `Target` presets).                                  |
 | **3. DAG & Fusion DP**            | `DAGAnalyzer.h/.cpp`, `FusionDP.h/.cpp`, `RecomputeOrStore.h/.cpp`, `TraceAnalyzer.h/.cpp`                                                                                                                                               | Extracts `Function` DAG with semantic-only hard cuts, computes canonical AST/footprint isomorphism hashes, runs `FusionDP` Roofline region/trapezoid/pyramid-cone partitioning over transitive `box_required`, decides which shared intermediates are cheaper to recompute than to store, and executes single-pass proxy tracing.            |
 | **3b. Work & Group Measurement**  | `WorkModel.h/.cpp`, `GroupEval.h/.cpp`                                                                                                                                                                                                   | Schedule-independent work, I/O and gather selectivity; fusion-group partitioning and isolated group timing; host probes for intermediate allocation cost and sustained stencil throughput; the `work` / `time` / `group_additivity` experiments.                                                                                             |
 | **4. Schedule Graph & Tiler**     | `ScheduleTree.h/.cpp`, `ScheduleGraph.h/.cpp`, `TensorTiler.h/.cpp`, `GuardSynthesizer.h/.cpp`, `RuleGenerator.h/.cpp`, `RulePlacement.h/.cpp`, `RuleTiling.h/.cpp`, `RuleReduction.h/.cpp`, `RuleLegality.h/.cpp`, `RuleHelpers.h/.cpp` | Defines `ScheduleTree` + recursive `ScheduleGraph` virtual staging nodes (`WrapEdge`, `SplitCone`, `FactorReduction`), 4-tier $N$-D `TensorTiler` (multi-warp CTA, `MemoryType::Tile`, cache-line transpose strips), `GuardSynthesizer` conjunctive `.specialize()` + `RoundUp` guards, and `Halide::Func` lowering.                         |

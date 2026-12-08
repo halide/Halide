@@ -367,7 +367,10 @@ void append_cache_environment_header(std::ostringstream &oss,
                                      const Target &target,
                                      const HardwareProfile &hw,
                                      const Options &options) {
+    // Implied features are normalized in so that equivalent spellings of a target (e.g. `host`
+    // and the expanded string a `.schedule.h` header records) share cache entries.
     const Target normalized_target = target
+                                         .with_implied_features()
                                          .without_feature(Target::NoRuntime)
                                          .without_feature(Target::UserContext);
 

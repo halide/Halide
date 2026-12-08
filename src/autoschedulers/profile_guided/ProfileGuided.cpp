@@ -194,6 +194,8 @@ struct ProfileGuided {
 
         const double t_dag_start = timer.elapsed_sec();
         measure_host_costs(target, options, &hw);
+        aslog(1) << "ProfileGuided: hardware profile for " << target.to_string() << ":\n"
+                 << hw.to_json() << "\n";
         DAGInfo dag = analyze_dag(pipeline, target, hw, options.tuning);
         if (options.experiment == "work") {
             save_pipeline_work_json(compute_pipeline_work(dag), options.experiment_out);

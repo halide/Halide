@@ -206,6 +206,7 @@ def generate_eval_cmakelists(
     rungen_src: pathlib.Path,
     config_path: pathlib.Path | None = None,
     facts_mode: str = "auto",
+    hw_profile_path: pathlib.Path | None = None,
 ) -> str:
     adams_weights = (
         REPO_ROOT / "src/autoschedulers/adams2019/baseline.weights"
@@ -220,6 +221,10 @@ def generate_eval_cmakelists(
         if config_path is not None
         else ""
     )
+    if hw_profile_path is not None:
+        cfg_clause += (
+            f'"autoscheduler.hw_profile={hw_profile_path.resolve().as_posix()}" '
+        )
 
     lines = [
         "cmake_minimum_required(VERSION 3.28)",
@@ -568,6 +573,12 @@ def main() -> int:
     parser.add_argument("--budget-sec", type=float, default=25.0)
     parser.add_argument("--num-candidates", type=int, default=12)
     parser.add_argument("--config", type=pathlib.Path, default=None)
+    parser.add_argument(
+        "--hw-profile",
+        type=pathlib.Path,
+        default=None,
+        help="HardwareProfile JSON for PGAS (e.g. targets/apple_m5_max.json) instead of probing.",
+    )
     parser.add_argument("--benchmark-min-time", type=float, default=0.5)
     parser.add_argument(
         "--repeats",
@@ -639,6 +650,7 @@ def main() -> int:
             rungen_local,
             args.config,
             args.interface_facts,
+            args.hw_profile,
         ),
         encoding="utf-8",
     )
@@ -729,11 +741,8 @@ def main() -> int:
             if sched == "pgas" and not suffix:
                 row.pgas_cold_tune_s = elapsed_build
                 gen_exe = bld_dir / f"{app.name}_gen.generator{exe_suffix}"
-                plugin_ext = (
-                    ".dll"
-                    if sys.platform == "win32"
-                    else (".dylib" if sys.platform == "darwin" else ".so")
-                )
+                # Autoscheduler plugins are CMake MODULE libraries: `.so` on macOS as well.
+                plugin_ext = ".dll" if sys.platform == "win32" else ".so"
                 plugin_prefix = "" if sys.platform == "win32" else "lib"
                 plugin_path = (
                     lib_dir / f"{plugin_prefix}autoschedule_profileguided{plugin_ext}"
@@ -768,6 +777,10 @@ def main() -> int:
                     if args.config is not None:
                         warm_cmd.append(
                             f"autoscheduler.config={args.config.resolve().as_posix()}"
+                        )
+                    if args.hw_profile is not None:
+                        warm_cmd.append(
+                            f"autoscheduler.hw_profile={args.hw_profile.resolve().as_posix()}"
                         )
                     warm_cmd.extend(variant_params(app, facts).split())
                     try:

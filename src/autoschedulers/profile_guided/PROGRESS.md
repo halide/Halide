@@ -18,6 +18,16 @@ tournament search, an ephemeral online surrogate, and closed-loop CEGAR repair).
 
 ### Current Headline Status
 
+- **Section 8 (2026-12) Update: macOS / Apple M5 Max port.** All 6 CTests pass
+  on macOS. Fixed the Apple core-class probe (M5 Max "Super" + "Performance"
+  cores were treated as 6 P + 12 E, so PGAS planned for 6 of 18 threads), the
+  SME streaming width taken as the SIMD width (512 instead of 128-bit NEON), the
+  Metal GPU core count (12 estimated, 40 actual), Metal atomics (`hist` failed
+  to build), and warm-cache misses on ARM targets. CPU GeoMean vs handwritten
+  **`0.820x` → `0.944x`** (17/17, 6 wins); Metal **`1.237x`** (17/17, 11 wins).
+  Profiles for this machine are in [`targets/`](targets). See
+  [Section 8](#8-macos--apple-m5-max-port-2026-12).
+
 - **Section 7.6 (2026-12) Update**: a recompute-or-store cost model
   (`RecomputeOrStore`, measured allocation cost and stencil throughput) inlines
   shared intermediates that are cheaper to recompute than to allocate and store.
@@ -1684,3 +1694,126 @@ search-to-search variance.
 4. Measured group merging behind `search.engine=groups|legacy`; retire subsumed
    templates and config keys once it reaches parity, then measure DRAM bandwidth
    instead of deriving it.
+
+## 8. macOS / Apple M5 Max Port (2026-12)
+
+First runs on macOS 26 on an Apple M5 Max: 18 CPU cores (6 "Super" sharing a 16
+MB L2, 12 "Performance" in two clusters each sharing an 8 MB L2), 128-bit NEON
+with SME2 (512-bit streaming vectors), 48 GB unified memory, and a 40-core GPU.
+Halide was built against LLVM 23 from the `uv` environment. All 6 PGAS CTests
+pass, and `profile_guided_test_gpu` exercises Metal on the device.
+
+### 8.1 Fixes
+
+- **Core classes.** The probe counted `hw.perflevel0` as performance cores and
+  `hw.perflevel1` as efficiency cores. On M5 Max both levels are
+  performance-class ("Super" and "Performance"), so PGAS planned for 6 threads
+  while Halide's thread pool runs 18. Levels are now classified by
+  `hw.perflevel<N>.name`, and only "Efficiency" cores count as efficiency cores.
+  L1D and L2 sizes come from the performance-class level with the least cache
+  per core (64 KB and 8 MB per 6 cores here), because parallel loops run across
+  every class.
+- **SIMD width.** `probe_simd_from_target` took the SME streaming vector length
+  (`sme_svl512`) as the SIMD width. Halide only uses streaming vectors for loops
+  scheduled as streaming tasks; ordinary code is 128-bit NEON, as in
+  `Target::natural_vector_size`.
+- **Metal GPU.** The core count was estimated as twice the P-core count (12). It
+  now comes from the IORegistry (`AGXAccelerator` `gpu-core-count`, 40 here),
+  with bandwidth at ~11 GB/s per GPU core (440 GB/s; measured 447 GB/s).
+- **Metal atomics.** `supports_gpu_atomic_type` listed Metal, but Halide's Metal
+  backend rejects every `Atomic` node, so the `hist` GPU build failed.
+- **Cache keys.** Keys hashed `target.to_string()`. The warm-hit lookup in
+  `eval_apps.py` uses the target recorded in `.schedule.h`, which on ARM spells
+  out implied features (`armv81a`..`armv84a`), so it always missed. Keys now
+  normalize implied features.
+- **Scripts.** `eval_apps.py` looked for `libautoschedule_profileguided.dylib`
+  (CMake `MODULE` libraries are `.so` on macOS) and gained `--hw-profile`.
+  `scripts/roofline_probe.cpp`, which Section 7.2 used, is now checked in.
+  `HL_DEBUG_AUTOSCHEDULE=1` prints the resolved hardware profile.
+
+### 8.2 Machine Ceilings and Host Costs
+
+`roofline_probe` measures **345 GB/s** CPU DRAM bandwidth (14x the Windows
+host's 24.3 GB/s), ~1.2 TB/s aggregate L2 bandwidth (32 MB working set), and
+**447 GB/s** Metal DRAM bandwidth. PGAS's own probes measure a 3x3 stencil at
+~820-850 ops/ns. The allocation cost (`alloc_ns_per_byte`) is ~0: macOS `malloc`
+reuses freed large regions without new page faults (0.001-0.005 ns/byte from 2
+to 512 MB vs ~0.15 on Windows), so recompute-or-store decisions only weigh
+compute and DRAM traffic here.
+
+Using the measured 345 GB/s instead of the 152 GB/s formula gave GeoMean
+`0.939x` vs `0.944x`, with the same pattern as on Windows (`lens_blur` 0.31x →
+0.41x, `local_laplacian` 0.79x → 0.56x), so the formula stays (Section 7.6).
+[`targets/apple_m5_max.json`](targets/apple_m5_max.json) and
+[`targets/apple_m5_max_metal.json`](targets/apple_m5_max_metal.json) reproduce
+the probed profiles.
+
+### 8.3 CPU Sweep (30 s, 4 ABBA launches, facts off)
+
+"Before" is the unmodified branch after merging `main`; "Windows" is the Section
+7.6 column.
+
+| App                        | Manual (ms) | PGAS before (ms) | PGAS after (ms) |     Before |      After |    Windows |
+| :------------------------- | ----------: | ---------------: | --------------: | ---------: | ---------: | ---------: |
+| `bgu`                      |       5.550 |            4.437 |           4.740 |      1.15x |      1.17x |      1.27x |
+| `bilateral_grid`           |       1.536 |            1.659 |           1.518 |      0.86x |      1.01x |      0.63x |
+| `camera_pipe`              |       0.709 |            1.565 |           1.009 |      0.46x |      0.70x |      0.50x |
+| `compositing`              |       0.198 |            0.234 |           0.197 |      0.85x |      1.00x |      1.08x |
+| `conv_layer`               |       8.275 |           10.217 |          12.923 |      0.87x |      0.64x |      1.37x |
+| `depthwise_separable_conv` |       0.171 |            0.168 |           0.201 |      0.95x |      0.88x |      0.63x |
+| `harris`                   |       0.433 |            0.643 |           0.588 |      0.68x |      0.74x |      1.40x |
+| `hist`                     |       0.533 |            1.321 |           1.344 |      0.40x |      0.40x |      0.69x |
+| `iir_blur`                 |       2.162 |            1.533 |           1.830 |      1.42x |      1.18x |      0.94x |
+| `interpolate`              |       1.339 |            5.609 |           1.731 |      0.24x |      0.77x |      0.71x |
+| `lens_blur`                |       1.143 |            4.779 |           3.718 |      0.24x |      0.31x |      0.33x |
+| `local_laplacian`          |       4.069 |            6.256 |           5.151 |      0.64x |      0.79x |      0.99x |
+| `max_filter`               |      74.813 |            9.779 |           9.707 |      7.53x |      7.71x |      1.39x |
+| `nl_means`                 |      41.824 |           42.332 |          44.828 |      0.99x |      0.93x |      0.97x |
+| `simple_blur`              |       0.658 |            0.523 |           0.385 |      1.27x |      1.71x |      1.22x |
+| `stencil_chain`            |       4.600 |            5.767 |           4.417 |      0.80x |      1.04x |      0.92x |
+| `unsharp`                  |       0.486 |            0.493 |           0.499 |      0.99x |      0.97x |      0.99x |
+| **GeoMean**                |             |                  |                 | **0.820x** | **0.944x** | **0.882x** |
+
+The handwritten `max_filter` schedule is slow here (74.8 ms vs 9.7 ms for PGAS);
+without it the GeoMean is `0.714x` → `0.828x` (Windows `0.857x`). `interpolate`,
+`camera_pipe`, `stencil_chain` and `local_laplacian` gain most from planning for
+all 18 threads. `conv_layer` lost ground: the old 6-thread, 512-bit profile
+happened to pick 16-wide float vectors with a 4-row unroll (9.9 ms). Correcting
+either value alone still gives ~12.2 ms, and an added 32-register micro-tile
+ladder (`4x5x1` like the handwritten ARM schedule) changed nothing. The gap is a
+search-space limit: vectors are capped at 2x the native width.
+
+### 8.4 Metal Sweep (`host-metal`, 30 s, 4 ABBA launches, facts off)
+
+| App                        | Manual (ms) | PGAS (ms) | PGAS vs Manual |
+| :------------------------- | ----------: | --------: | -------------: |
+| `bgu`                      |       1.308 |     0.850 |          1.54x |
+| `bilateral_grid`           |       0.582 |     0.383 |          1.52x |
+| `camera_pipe`              |       0.173 |     1.296 |          0.13x |
+| `compositing`              |       0.717 |     0.248 |          2.90x |
+| `conv_layer`               |       9.316 |     1.371 |          6.78x |
+| `cuda_mat_mul`             |       0.445 |     0.433 |          1.03x |
+| `depthwise_separable_conv` |       0.197 |     0.310 |          0.65x |
+| `harris`                   |       0.297 |     0.330 |          0.90x |
+| `hist`                     |       1.244 |     1.384 |          0.90x |
+| `iir_blur`                 |      18.613 |     3.138 |          5.93x |
+| `interpolate`              |       1.009 |     1.416 |          0.71x |
+| `lens_blur`                |       1.654 |     1.099 |          1.51x |
+| `local_laplacian`          |       2.889 |     2.372 |          1.22x |
+| `max_filter`               |      16.187 |    15.305 |          1.06x |
+| `nl_means`                 |      22.322 |    31.123 |          0.72x |
+| `stencil_chain`            |       4.416 |     2.486 |          1.78x |
+| `unsharp`                  |       0.377 |     0.358 |          1.05x |
+| **GeoMean**                |             |           |     **1.237x** |
+
+The handwritten GPU schedules are tuned for CUDA (`conv_layer`, `iir_blur` and
+`compositing` are 3-7x slower than PGAS on Metal), so this GeoMean is not
+comparable with the CUDA `0.701x`. `hist` is from a rerun after the atomics fix.
+
+### 8.5 Next Steps
+
+1. Metal `camera_pipe` (0.13x) and `nl_means` (0.72x): compare the explained
+   schedules against the handwritten ones.
+2. CPU `conv_layer`: allow vector multiples above 2 on 32-register ISAs.
+3. CPU `hist` (0.40x) and `lens_blur` (0.31x) stay the furthest from
+   handwritten, as on Windows.

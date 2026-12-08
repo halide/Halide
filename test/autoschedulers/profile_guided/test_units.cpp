@@ -394,7 +394,9 @@ bool test_dag_tracer_grammar_pruner_and_cache() {
     tweaked_opts.tuning.pruner.l1d_utilization_cap = 0.60;
     std::string key3 = compute_cache_key(p, target, hw, tweaked_opts);
     PGAS_CHECK(key3 != key1);
-
+    // Equivalent target spellings (bare features vs. with their implied features) share a key.
+    PGAS_CHECK(compute_cache_key(p, Target("arm-64-macos-arm_dot_prod-arm_fp16"), hw, opts) ==
+               compute_cache_key(p, Target("arm-64-macos-arm_dot_prod-arm_fp16").with_implied_features(), hw, opts));
     std::filesystem::path tmp_cache = std::filesystem::temp_directory_path() / "halide_pgas_unit_cache";
     std::filesystem::remove_all(tmp_cache);
     store_cached_schedule(tmp_cache.string(), key1, grafted, cpp_body);
@@ -570,6 +572,12 @@ bool test_nine_algebraic_invariants() {
         mac_hw.core_topology.thread_stack_bytes = 786432ULL;
         HardwareProfile mac_rt = HardwareProfile::parse_json(mac_hw.to_json());
         PGAS_CHECK(mac_rt.core_topology.thread_stack_bytes == 786432ULL);
+
+        // SME streaming vectors only apply to streaming tasks; ordinary loops use NEON.
+        const Target sme_t("arm-64-macos-sme2-sme_svl512");
+        HardwareProfile sme_hw = HardwareProfile::probe_for_target(sme_t, false);
+        PGAS_CHECK(sme_hw.simd.vector_bits == 128);
+        PGAS_CHECK(sme_hw.simd.natural_lanes(Float(32)) == sme_t.natural_vector_size<float>());
     }
 
     // Invariant 1 (Footprint-Invariance Hoisting) & Invariant 9 (Boundary-Clamp Amortization)
@@ -1596,6 +1604,30 @@ bool test_super_handwritten_extensions_1_to_5() {
         PGAS_CHECK(saw_coalesced_row_atomic);
     }
 
+    // Halide's Metal backend has no atomics, so Metal scatter candidates must not use them.
+    {
+        ImageParam lum(UInt(8), 2, "mtl_hist_lum");
+        Var x("x"), y("y");
+        Func hrows("mtl_hist_rows");
+        RDom rx(0, 256, "rx");
+        hrows(x, y) = 0;
+        hrows(clamp(cast<int>(lum(rx, y)), 0, 255), y) += 1;
+        hrows.set_estimates({{0, 256}, {0, 128}});
+        lum.set_estimates({{0, 256}, {0, 128}});
+        Pipeline p(hrows);
+        const Target metal_t("arm-64-macos-metal");
+        const HardwareProfile metal_hw = HardwareProfile::probe_for_target(metal_t, /*allow_host_probe=*/false);
+        DAGInfo dag = analyze_dag(p, metal_t, metal_hw);
+        auto cands = enumerate_subgraph_candidates(dag, TraceReport{}, 0, metal_t, metal_hw, 48, 41);
+        PGAS_CHECK(!cands.empty());
+        for (const ScheduleTree &cand : cands) {
+            for (const FuncScheduleSpec &fs : cand.funcs) {
+                for (const StageScheduleSpec &ss : fs.stages) {
+                    PGAS_CHECK(!ss.use_atomic);
+                }
+            }
+        }
+    }
     // Verify `CloneInSpec::anchor_func` lowers cleanly across an intermediate `ComputeInline` caller.
     {
         Buffer<float, 2> in(128, 128);

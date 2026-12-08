@@ -79,3 +79,21 @@ add_halide_library(
 | `seed`               | `1337`                                       | Deterministic PRNG seed.                                                                                                   |
 | `memory_limit`       | `0`                                          | Optional per-candidate allocation cap in bytes.                                                                            |
 | `explain`            | `1`                                          | Comment each `Func` in the emitted schedule with why its directives were chosen (also the `reason` field in JSON/reports). |
+
+## Hardware Profiles
+
+Without `hw_profile`, PGAS probes the host
+(`HardwareProfile::probe_for_target`); run a generator with
+`HL_DEBUG_AUTOSCHEDULE=1` to print the probed profile. [`targets/`](targets)
+holds checked-in profiles that reproduce the probe of a specific machine, for
+cross-compiling to it or for `strict_determinism=1`:
+
+| File                                                                 | Machine                                                                       |
+| :------------------------------------------------------------------- | :---------------------------------------------------------------------------- |
+| [`targets/apple_m5_max.json`](targets/apple_m5_max.json)             | Apple M5 Max CPU (6 Super + 12 Performance cores, 128-bit NEON)               |
+| [`targets/apple_m5_max_metal.json`](targets/apple_m5_max_metal.json) | Apple M5 Max GPU (`target=...-metal`, 40 GPU cores, 32 KB threadgroup memory) |
+
+[`scripts/roofline_probe.cpp`](scripts/roofline_probe.cpp) measures a machine's
+DRAM and cache bandwidth for [`scripts/ceilings.py`](scripts/ceilings.py), and
+[`scripts/eval_apps.py`](scripts/eval_apps.py) `--hw-profile` runs a sweep with
+a fixed profile.

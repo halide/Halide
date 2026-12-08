@@ -59,8 +59,8 @@ bool supports_gpu_atomic_type(const Target &target, Type t) {
         return target.has_feature(Target::CUDA);
     }
     if (t.is_int() || t.is_uint()) {
+        // Halide's Metal backend rejects every `Atomic` node (`CodeGen_Metal_Dev`).
         return target.has_feature(Target::CUDA) ||
-               target.has_feature(Target::Metal) ||
                target.has_feature(Target::Vulkan) ||
                target.has_feature(Target::D3D12Compute) ||
                target.has_feature(Target::OpenCL);

@@ -6,6 +6,7 @@
 #include <cctype>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <locale>
 #include <map>
@@ -92,10 +93,9 @@ SimdInfo probe_simd_from_target(const Target &t) {
         if (t.has_feature(Target::NoNEON)) {
             simd.vector_bits = 32;
             simd.num_vector_registers = 16;
-        } else if (t.sme_streaming_vector_bits() > 0) {
-            simd.vector_bits = t.sme_streaming_vector_bits();
-            simd.num_vector_registers = 32;
         } else if (t.vector_bits > 0 && t.features_any_of({Target::SVE, Target::SVE2})) {
+            // SME streaming vectors (`sme_svl*`) only apply to loops scheduled as streaming
+            // tasks; ordinary codegen uses NEON or SVE, matching `Target::natural_vector_size`.
             simd.vector_bits = t.vector_bits;
             simd.num_vector_registers = 32;
         } else {
@@ -541,20 +541,87 @@ bool sysctl_read_i64(const char *name, int64_t *out) {
     return false;
 }
 
+bool sysctl_read_string(const char *name, std::string *out) {
+    char buf[64] = {};
+    size_t sz = sizeof(buf) - 1;
+    if (sysctlbyname(name, buf, &sz, nullptr, 0) != 0) {
+        return false;
+    }
+    *out = std::string(buf, strnlen(buf, sz));
+    return true;
+}
+
+// One `hw.perflevel<N>` core class (Apple Silicon); level 0 is the fastest.
+struct ApplePerfLevel {
+    int cores = 0;
+    int64_t l1d_bytes = 0;
+    int64_t l2_bytes = 0;
+    int cpus_per_l2 = 0;
+    bool efficiency = false;
+};
+
+std::vector<ApplePerfLevel> query_apple_perf_levels() {
+    std::vector<ApplePerfLevel> levels;
+    int64_t n = 0;
+    if (!sysctl_read_i64("hw.nperflevels", &n) || n <= 0) {
+        return levels;
+    }
+    for (int64_t i = 0; i < n; ++i) {
+        const std::string prefix = "hw.perflevel" + std::to_string(i) + ".";
+        auto read = [&](const char *key, int64_t *v) {
+            return sysctl_read_i64((prefix + key).c_str(), v) && *v > 0;
+        };
+        ApplePerfLevel level;
+        int64_t v = 0;
+        if (!read("physicalcpu", &v)) {
+            continue;
+        }
+        level.cores = static_cast<int>(v);
+        level.l1d_bytes = read("l1dcachesize", &v) ? v : 0;
+        level.l2_bytes = read("l2cachesize", &v) ? v : 0;
+        level.cpus_per_l2 = read("cpusperl2", &v) ? static_cast<int>(v) : 0;
+        // Only the "Efficiency" class is slower; e.g. M5 Max pairs "Super" with "Performance"
+        // cores, both of which Halide's thread pool uses at full speed.
+        std::string name;
+        level.efficiency = sysctl_read_string((prefix + "name").c_str(), &name) ? (name == "Efficiency") : (i > 0);
+        levels.push_back(level);
+    }
+    return levels;
+}
+
 void probe_host_cpu_into(HardwareProfile &hw) {
-    int64_t perf0 = 0;
-    int64_t perf1 = 0;
     int64_t phys_cpu = 0;
     int64_t logical_cpu = 0;
-
-    const bool has_perf0 = sysctl_read_i64("hw.perflevel0.physicalcpu", &perf0) && perf0 > 0;
-    const bool has_perf1 = sysctl_read_i64("hw.perflevel1.physicalcpu", &perf1) && perf1 >= 0;
     const bool has_phys = sysctl_read_i64("hw.physicalcpu", &phys_cpu) && phys_cpu > 0;
     const bool has_logical = sysctl_read_i64("hw.logicalcpu", &logical_cpu) && logical_cpu > 0;
 
-    if (has_perf0) {
-        hw.core_topology.performance_cores = static_cast<int>(perf0);
-        hw.core_topology.efficiency_cores = has_perf1 ? static_cast<int>(perf1) : 0;
+    int p_cores = 0;
+    int e_cores = 0;
+    // Caches of the performance-class level with the least of each per core: parallel loops
+    // spread over every performance-class core, so tiles must fit the smallest of them.
+    const ApplePerfLevel *l1_level = nullptr;
+    const ApplePerfLevel *l2_level = nullptr;
+    const std::vector<ApplePerfLevel> levels = query_apple_perf_levels();
+    for (const ApplePerfLevel &level : levels) {
+        if (level.efficiency) {
+            e_cores += level.cores;
+            continue;
+        }
+        p_cores += level.cores;
+        if (level.l1d_bytes > 0 && (!l1_level || level.l1d_bytes < l1_level->l1d_bytes)) {
+            l1_level = &level;
+        }
+        auto l2_per_core = [](const ApplePerfLevel &l) {
+            return l.l2_bytes / (std::max)(1, l.cpus_per_l2);
+        };
+        if (level.l2_bytes > 0 && (!l2_level || l2_per_core(level) < l2_per_core(*l2_level))) {
+            l2_level = &level;
+        }
+    }
+
+    if (p_cores > 0) {
+        hw.core_topology.performance_cores = p_cores;
+        hw.core_topology.efficiency_cores = e_cores;
     } else if (has_phys) {
         hw.core_topology.performance_cores = static_cast<int>(phys_cpu);
         hw.core_topology.efficiency_cores = 0;
@@ -566,21 +633,22 @@ void probe_host_cpu_into(HardwareProfile &hw) {
     }
 
     int64_t val = 0;
-    if ((sysctl_read_i64("hw.perflevel0.l1dcachesize", &val) && val > 0) ||
-        (sysctl_read_i64("hw.l1dcachesize", &val) && val > 0)) {
+    if (l1_level) {
+        hw.cache_hierarchy.l1d_bytes_per_core = static_cast<uint64_t>(l1_level->l1d_bytes);
+    } else if (sysctl_read_i64("hw.l1dcachesize", &val) && val > 0) {
         hw.cache_hierarchy.l1d_bytes_per_core = static_cast<uint64_t>(val);
     }
 
-    if ((sysctl_read_i64("hw.perflevel0.l2cachesize", &val) && val > 0) ||
-        (sysctl_read_i64("hw.l2cachesize", &val) && val > 0)) {
+    if (l2_level) {
+        hw.cache_hierarchy.l2_bytes_per_core = static_cast<uint64_t>(l2_level->l2_bytes);
+    } else if (sysctl_read_i64("hw.l2cachesize", &val) && val > 0) {
         hw.cache_hierarchy.l2_bytes_per_core = static_cast<uint64_t>(val);
     }
 
-    int64_t cpus_per_l2 = 0;
-    if (sysctl_read_i64("hw.perflevel0.cpusperl2", &cpus_per_l2) && cpus_per_l2 > 0) {
-        hw.cache_hierarchy.l2_shared_across_cluster = (cpus_per_l2 > 1);
-        hw.cache_hierarchy.cores_per_l2_cluster = static_cast<int>(cpus_per_l2);
-    } else if (has_perf0 && hw.arch_family == "arm64") {
+    if (l2_level && l2_level->cpus_per_l2 > 0) {
+        hw.cache_hierarchy.l2_shared_across_cluster = (l2_level->cpus_per_l2 > 1);
+        hw.cache_hierarchy.cores_per_l2_cluster = l2_level->cpus_per_l2;
+    } else if (p_cores > 0 && hw.arch_family == "arm64") {
         hw.cache_hierarchy.l2_shared_across_cluster = (hw.core_topology.performance_cores > 1);
         hw.cache_hierarchy.cores_per_l2_cluster = (std::max)(1, hw.core_topology.performance_cores);
     }
@@ -1265,14 +1333,77 @@ void try_probe_opencl_device(HardwareProfile &hw) {
 
 #undef PGAS_CLAPI
 
-// Refines Apple Silicon Metal GPU compute-unit and unified-memory roofline estimates from host CPU topology.
+#ifdef __APPLE__
+// Reads the Apple GPU's `gpu-core-count` from the IORegistry (`AGXAccelerator`); 0 when unavailable.
+// IOKit and CoreFoundation are loaded dynamically so the plugin does not link against them.
+int query_apple_gpu_core_count() {
+    using CFTypeRef = const void *;
+    using IOServiceMatchingFn = void *(*)(const char *);
+    using IOServiceGetMatchingServiceFn = uint32_t (*)(uint32_t, const void *);
+    using IORegistryEntryCreateCFPropertyFn = CFTypeRef (*)(uint32_t, CFTypeRef, const void *, uint32_t);
+    using IOObjectReleaseFn = int (*)(uint32_t);
+    using CFStringCreateWithCStringFn = CFTypeRef (*)(const void *, const char *, uint32_t);
+    using CFGetTypeIDFn = unsigned long (*)(CFTypeRef);
+    using CFNumberGetTypeIDFn = unsigned long (*)();
+    using CFNumberGetValueFn = unsigned char (*)(CFTypeRef, long, void *);
+    using CFReleaseFn = void (*)(CFTypeRef);
+    constexpr uint32_t kCFStringEncodingUTF8 = 0x08000100;
+    constexpr long kCFNumberSInt64Type = 4;
+
+    void *iokit = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY | RTLD_LOCAL);
+    void *cf = dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", RTLD_LAZY | RTLD_LOCAL);
+    if (!iokit || !cf) {
+        return 0;
+    }
+    auto service_matching = reinterpret_cast<IOServiceMatchingFn>(dlsym(iokit, "IOServiceMatching"));
+    auto get_matching_service = reinterpret_cast<IOServiceGetMatchingServiceFn>(dlsym(iokit, "IOServiceGetMatchingService"));
+    auto create_property = reinterpret_cast<IORegistryEntryCreateCFPropertyFn>(dlsym(iokit, "IORegistryEntryCreateCFProperty"));
+    auto object_release = reinterpret_cast<IOObjectReleaseFn>(dlsym(iokit, "IOObjectRelease"));
+    auto string_create = reinterpret_cast<CFStringCreateWithCStringFn>(dlsym(cf, "CFStringCreateWithCString"));
+    auto get_type_id = reinterpret_cast<CFGetTypeIDFn>(dlsym(cf, "CFGetTypeID"));
+    auto number_type_id = reinterpret_cast<CFNumberGetTypeIDFn>(dlsym(cf, "CFNumberGetTypeID"));
+    auto number_get_value = reinterpret_cast<CFNumberGetValueFn>(dlsym(cf, "CFNumberGetValue"));
+    auto cf_release = reinterpret_cast<CFReleaseFn>(dlsym(cf, "CFRelease"));
+    if (!service_matching || !get_matching_service || !create_property || !object_release || !string_create ||
+        !get_type_id || !number_type_id || !number_get_value || !cf_release) {
+        return 0;
+    }
+
+    // `IOServiceGetMatchingService` consumes the matching dictionary; port 0 is `kIOMainPortDefault`.
+    const uint32_t service = get_matching_service(0, service_matching("AGXAccelerator"));
+    if (service == 0) {
+        return 0;
+    }
+    int64_t cores = 0;
+    if (CFTypeRef key = string_create(nullptr, "gpu-core-count", kCFStringEncodingUTF8)) {
+        if (CFTypeRef value = create_property(service, key, nullptr, 0)) {
+            if (get_type_id(value) == number_type_id()) {
+                number_get_value(value, kCFNumberSInt64Type, &cores);
+            }
+            cf_release(value);
+        }
+        cf_release(key);
+    }
+    object_release(service);
+    return cores > 0 ? static_cast<int>(cores) : 0;
+}
+#endif
+
+// Refines Apple Silicon Metal GPU compute-unit and unified-memory roofline estimates from the
+// IORegistry GPU core count, falling back to an estimate from the host CPU topology.
 void refine_host_metal_profile(HardwareProfile &hw) {
 #ifdef __APPLE__
     if (hw.arch_family == "arm64" && hw.core_topology.performance_cores > 0) {
-        const int est_gpu_cores = (std::max)(8, hw.core_topology.performance_cores * 2);
+        const int probed_gpu_cores = query_apple_gpu_core_count();
+        const int est_gpu_cores =
+            probed_gpu_cores > 0 ? probed_gpu_cores : (std::max)(8, hw.core_topology.performance_cores * 2);
         hw.gpu.compute_units = est_gpu_cores;
+        // Unified-memory bandwidth scales with the GPU core count across Apple Silicon tiers
+        // (~10-15 GB/s peak per GPU core); ~11 GB/s per core is the sustained rate.
         hw.memory_system.sustained_dram_bw_gbps =
-            std::clamp(50.0 * static_cast<double>(hw.core_topology.performance_cores) / 2.0, 100.0, 800.0);
+            probed_gpu_cores > 0 ?
+                std::clamp(11.0 * static_cast<double>(probed_gpu_cores), 60.0, 1000.0) :
+                std::clamp(50.0 * static_cast<double>(hw.core_topology.performance_cores) / 2.0, 100.0, 800.0);
         hw.memory_system.peak_fp32_gflops = static_cast<double>(est_gpu_cores) * 128.0 * 2.0 * 1.35;
         hw.memory_system.ridge_point_flops_per_byte =
             hw.memory_system.peak_fp32_gflops / hw.memory_system.sustained_dram_bw_gbps;
