@@ -943,6 +943,7 @@ void populate_compute_at_footprint(const FuncNode &node,
     const bool inner_subtile_site =
         (spec.memory_type == MemoryType::Stack ||
          spec.compute_at_var.find("xo") != std::string::npos);
+    double eff_overlap_y = overlap_y;
     if (inner_subtile_site) {
         fp.active_l1_bytes = fp.alloc_bytes;
     } else {
@@ -950,8 +951,15 @@ void populate_compute_at_footprint(const FuncNode &node,
             (std::min)((std::max)(uint64_t{1}, alloc_y), (std::max)(uint64_t{1}, fp.max_cons_span_y));
         fp.active_l1_bytes = saturating_mul(
             saturating_mul(saturating_mul(alloc_x, active_rows), eff_extra_ext), bpp);
+        // Model cold-start `SlidingWindow` ring warm-up rows (`~0.5 * (alloc_y - active_rows)`)
+        // recomputed once per task height `host.ty` so taller tiles (`tile_y >= 256`) properly
+        // beat short tiles (`tile_y <= 120`) on deep stencil chains and upsample pyramids.
+        if (spec.placement == PlacementKind::StoreAtComputeAt && host.ty > 1 && alloc_y > active_rows) {
+            const double warmup_rows = 0.5 * static_cast<double>(alloc_y - active_rows);
+            eff_overlap_y *= (1.0 + warmup_rows / static_cast<double>(host.ty));
+        }
     }
-    fp.recompute_rho = (std::max)(1.0, host.rho * eff_overlap_x * overlap_y * channel_recompute);
+    fp.recompute_rho = (std::max)(1.0, host.rho * eff_overlap_x * eff_overlap_y * channel_recompute);
 }
 
 // Propagates tile halos, sliding-window ring buffer sizes, and recompute multipliers in

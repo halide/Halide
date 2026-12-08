@@ -1340,3 +1340,120 @@ workers, CPU with 4; "prev" is v9):
 | `stencil_chain`            |         1.442 |    0.96x (0.95–0.96) |    0.97x |        10.736 |    0.58x (0.57–0.60) |    0.65x |
 | `unsharp`                  |         0.253 |    0.87x (0.86–0.89) |    0.93x |         3.464 |    0.98x (0.96–1.02) |    1.02x |
 | **GeoMean**                |               |           **0.701x** |   0.679x |               |           **0.730x** |   0.663x |
+
+#### Sixth Follow-Up: GPU Scatter/Inlining/Tiling Fixes, CPU Sliding-Window Warm-Up & Phase 3 Budget Protection (2026-12)
+
+- **GPU scatter, reduction, and gather-table improvements
+  (`GPU GeoMean 0.701x → 0.850x`)**:
+  - `FusionDP.cpp`: extended `spatially_pure_scatter` to GPU (`bilateral_grid`
+    cuts pointwise `(x, y)` consumer `blurz` via `"scatter_consumer_root"` while
+    `histogram` lives in `GPUShared` at `blurz.pg_bx` with zero global atomics,
+    **`0.513 → 0.223 ms`**, **`1.25x`** over handwritten); required
+    `cnode->pyramid_octave != node.pyramid_octave` for
+    `has_upsample_octave_change` and skipped single-producer `upx` half-steps
+    from `multiscale_boundary` (`lens_blur` subgraphs `26 → 13`,
+    **`1.588 → 0.856 ms`**); added 2-pass `gpu_subgraph_partition` splitting
+    `>= 18`-non-wrapper-node GPU subgraphs near 50/50 DFS upstream cone size
+    (`camera_pipe` **`1.057 → 0.721 ms`**).
+  - `DAGAnalyzer.cpp` & `RulePlacement.cpp`: added `inline_oversized_shared` and
+    `allow_large_table_inline` for `>= 64 MB`, `<= 2`-consumer, 1-stage 3D+/4D+
+    tables (`local_laplacian` `gPyramid0`/`lPyramid0` **`2.285 → 1.358 ms`**
+    \[`0.93x`\]; `max_filter` `vert` **`11.079 → 8.127 ms`** \[`0.84x`\], even
+    when `DAGAnalyzer` clears `has_data_dependent_gather` on local `(x, y)`
+    shifts).
+  - `RuleTiling.cpp` & `RuleReduction.cpp`: scoped `is_contraction_epilogue`
+    strictly to `node.preferred_reuse_lane_dim >= 0` (eliminating false 48-reg
+    caps on non-contractions); unrolled small trailing `c <= 4` in 3D (`hist`
+    `output`, `compositing` **`3.28x`**) while capping 4D `back()` unrolling to
+    `<= 2` and keeping 4D `node.is_output` batch axes (`b = 4`) in `GPUBlock`
+    rather than serial `GPUThread` (`depthwise_separable_conv`, with block-level
+    `Register` promotion for `pointwise_convolved`); added 1D GPU
+    `AtomicParallel` (`severe_sm_underfill`, `hist` **`0.425 → 0.328 ms`**
+    \[`0.97x`\]) and coalesced 2D+ multi-`RVar` `GPUThread` scatter +
+    `atomic()`.
+  - `RulePlacement.cpp` & `RuleHelpers.cpp`: bypassed `GPUShared` for
+    zero-cross-thread-reuse 1:1 pointwise inlineable stages (`harris`
+    **`0.291 → 0.137 ms`** \[`0.91x`\]); fixed `affine_same_rank` rank checks
+    (`>=` with per-dim extent/channel verification),
+    `try_attach_register_load_stage_in` (`!is_gpu_sh` bug,
+    `binds_rvar_to_pure_dim`, multi-hop stencils), and
+    `adapt_gpu_shared_in_threads` `float4` vectorization (`conv_layer`
+    **`1.550 → 1.224 ms`**).
+- **CPU conversion inlining, sliding-window warm-up modeling, and Phase 3 budget
+  balance (`CPU GeoMean 0.730x → 0.748x`)**:
+  - `RuleHelpers.cpp` & `RulePlacement.cpp`: prevented arithmetic color
+    conversions (`gray` -> `Ix`/`Iy`) from matching
+    `is_pure_input_boundary_wrapper` while allowing cheap
+    single-site-per-consumer CPU conversions over raw/wrapped inputs (`Y` in
+    `hist`) to inline across subgraphs (`hist` **`2.392 ms`**; `harris`
+    **`1.285 ms`** \[`1.08x`\]).
+  - `RuleTiling.cpp` & `AnalyticalPruner.cpp`: absorbed small (`<= 25%`) halo
+    expansion slivers on internal CPU `ComputeRoot` checkpoints
+    (`!node.is_output`) and preserved exact `1`-wave 2D sliding-window grids
+    (`cur_tasks == eff_threads`); modeled cold-start `SlidingWindow` warm-up row
+    overhead (`0.5 * (alloc_y - active_rows) / host.ty`) in
+    `annotate_store_at_footprint` (`interpolate` **`24.88 → 21.85 ms`**, `bgu`
+    **`21.36 → 8.28 ms`** \[`1.23x`\]).
+  - `TournamentSearch.cpp` & `WorkerPool.cpp`: allowed `next == 0` in
+    `may_start()`; enabled `unattributed_multi_sg` GPU `phase3b` with
+    reduction/scatter prioritization and `SelfWrapRoot` inclusion; added
+    `enforce_batch_hard_cap` exclusively on Phase 3b (`phase3a` never aborts
+    Wave 1 mid-compile while `phase3b` stops before stealing `graft_reserve`);
+    restricted `+2.5 s` `timing_deadline` grace to micro-batches
+    (`budget_sec < 6.0`); focused `phase3c` on the top `1` grafted finalist
+    whenever `phase3a` has `0` completions (`stencil_chain` GPU **`0.94x`**).
+- **Tests**: added `test_gpu_scatter_inlining_and_tiling_rules` in
+  `test/autoschedulers/profile_guided/test_units.cpp` covering boundary-wrapper
+  arithmetic rejection, GPU `allow_large_table_inline` (`max_filter` `vert` &
+  `local_laplacian` `gPyramid0`), `FusionDP` `scatter_consumer_root` & `upx`
+  half-step non-cuts, 3D vs. 4D `specialized_back_c`, 1D GPU `AtomicParallel`,
+  internal CPU checkpoint sliver absorption, and CPU single-site conversion
+  inlining. All 6 `profile_guided` CTests pass.
+
+Interleaved v11 validation sweeps (4 ABBA launches each, 30 s budget; GPU with 8
+workers, CPU with 4; "prev" is v10):
+
+| App                        | GPU Manual (ms) | GPU PGAS (ms) | GPU vs Manual (band) | prev GPU | CPU Manual (ms) | CPU PGAS (ms) | CPU vs Manual (band) | prev CPU |
+| :------------------------- | --------------: | ------------: | -------------------: | -------: | --------------: | ------------: | -------------------: | -------: |
+| `bgu`                      |           0.600 |         0.585 |    1.03x (0.97–1.08) |    1.06x |          10.294 |         8.275 |    1.23x (1.17–1.29) |    0.49x |
+| `bilateral_grid`           |           0.280 |         0.223 |    1.25x (1.24–1.39) |    0.57x |           3.414 |         5.855 |    0.58x (0.58–0.59) |    0.63x |
+| `camera_pipe`              |           0.511 |         0.721 |    0.71x (0.64–0.71) |    0.43x |           0.835 |         1.634 |    0.51x (0.50–0.52) |    0.52x |
+| `compositing`              |           0.454 |         0.140 |    3.28x (2.92–3.87) |    2.78x |           0.276 |         0.286 |    0.97x (0.95–0.98) |    1.20x |
+| `conv_layer`               |           0.978 |         1.224 |    0.79x (0.79–0.81) |    0.63x |          21.831 |        17.846 |    1.21x (1.17–1.40) |    1.37x |
+| `cuda_mat_mul`             |           0.204 |         0.249 |    0.82x (0.75–0.88) |    0.80x |               — |             — |                    — |        — |
+| `depthwise_separable_conv` |           0.044 |         0.137 |    0.37x (0.32–0.54) |    0.36x |           0.129 |         0.271 |    0.48x (0.48–0.49) |    0.57x |
+| `harris`                   |           0.125 |         0.137 |    0.91x (0.91–1.12) |    0.45x |           1.412 |         1.285 |    1.08x (1.04–1.14) |    1.36x |
+| `hist`                     |           0.319 |         0.328 |    0.97x (0.82–0.97) |    0.76x |           1.765 |         2.392 |    0.74x (0.72–0.77) |    0.71x |
+| `iir_blur`                 |           2.130 |         1.367 |    1.56x (1.52–1.58) |    1.65x |          15.732 |        16.403 |    1.00x (0.92–1.04) |    1.04x |
+| `interpolate`              |           0.557 |         1.370 |    0.41x (0.39–0.41) |    0.57x |          10.393 |        21.850 |    0.48x (0.44–0.52) |    0.42x |
+| `lens_blur`                |           0.454 |         0.856 |    0.53x (0.50–0.54) |    0.30x |           6.424 |        19.432 |    0.33x (0.32–0.35) |    0.33x |
+| `local_laplacian`          |           1.260 |         1.358 |    0.93x (0.91–0.97) |    0.56x |          23.900 |        78.192 |    0.31x (0.29–0.32) |    0.29x |
+| `max_filter`               |           6.805 |         8.127 |    0.84x (0.84–0.84) |    0.62x |         104.386 |        89.294 |    1.18x (1.09–1.19) |    1.14x |
+| `nl_means`                 |          10.165 |        20.943 |    0.49x (0.48–0.49) |    0.66x |          41.706 |        43.886 |    0.95x (0.94–0.95) |    0.95x |
+| `simple_blur`              |               — |             — |                    — |        — |           4.916 |         4.012 |    1.24x (1.22–1.29) |    1.26x |
+| `stencil_chain`            |           1.372 |         1.453 |    0.94x (0.94–0.96) |    0.96x |           6.442 |        10.159 |    0.64x (0.61–0.64) |    0.58x |
+| `unsharp`                  |           0.231 |         0.276 |    0.85x (0.71–1.00) |    0.87x |           3.120 |         3.098 |    1.02x (0.98–1.04) |    0.98x |
+| **GeoMean**                |                 |               |           **0.850x** |   0.701x |                 |               |           **0.748x** |   0.730x |
+
+#### Remaining Gaps for Next Iteration
+
+1. **Deep multi-octave CPU pyramids (`local_laplacian` `78 ms`, `lens_blur`
+   `19.4 ms`, `interpolate` `21.9 ms`)**: 49–103 node composite LLVM
+   compilations take `15–20 s` on Windows, leaving 30 s budgets tight for both
+   `phase3b` `sg 0` and `phase3c_finalists`; `lens_blur` CPU's
+   `cost_pyramid_push0` (`21.4 ms`) also uses 1D `64x1` parallel splits across
+   `19,200` tasks instead of `(z, c)` slice-parallel outer loops
+   (`has_slice_independent_pyramid`).
+2. **CPU `stencil_chain` (`10.16 vs 6.44 ms`) & `camera_pipe`
+   (`1.63 vs 0.84 ms`)**: `stencil_chain` `phase3a` only completes Wave 1 (`4`
+   of `12` candidates at `~12.5 s`/compile) and still selects `512x120` (`4`
+   segments) ahead of `384x640` (`16` uniform tasks); `camera_pipe` materializes
+   `20` `StoreAtComputeAt` intermediate scanline ring buffers instead of
+   inlining small `<= 2`-consumer Demosaic terms.
+3. **GPU `depthwise_separable_conv` (`0.137 vs 0.044 ms`), `nl_means`
+   (`20.94 vs 10.17 ms`), & `interpolate` (`1.37 vs 0.56 ms`)**:
+   `depthwise_separable_conv` needs `depthwise_convolved.in()` `Register`
+   `float4` staging + `(2x2)` output coarsening with `output` driven by
+   `pointwise_convolved`'s `preferred_reuse_lane_dim`; `nl_means` still spills
+   `non_local_means_sum` (`4` channels vs `3` in `non_local_means`) into
+   `GPUShared` instead of `Register`.

@@ -191,6 +191,59 @@ void drop_bounds_not_covering_compute_site(ScheduleTree &tree,
         }
         spec.bound_extents = std::move(kept);
     }
+
+    // Also validate `WrapEdge` register-staging `bound_extents` (`vn.bound_extents`) against the
+    // single consumer's final loop nest at `vn.reg_compute_at_var`, dropping stale bounds that
+    // could fail `AllocationBoundsInference` inside GPU kernels.
+    for (size_t i = 0; i < tree.funcs.size() && i < dag.nodes.size(); ++i) {
+        FuncScheduleSpec &spec = tree.funcs[i];
+        if (spec.virtual_nodes.empty()) {
+            continue;
+        }
+        const FuncNode &node = dag.nodes[i];
+        for (VirtualStageSpec &vn : spec.virtual_nodes) {
+            if (vn.kind != VirtualNodeKind::WrapEdge || !vn.stage_loads_in_registers ||
+                vn.bound_extents.empty() || vn.consumer_funcs.size() != 1 ||
+                vn.reg_compute_at_var.empty()) {
+                continue;
+            }
+            const FuncNode *cons = dag.find_node(vn.consumer_funcs[0]);
+            if (cons == nullptr || cons->topo_index < 0 ||
+                cons->topo_index >= static_cast<int>(tree.funcs.size())) {
+                continue;
+            }
+            std::vector<int64_t> required;
+            for (const StageScheduleSpec &cst : tree.funcs[cons->topo_index].stages) {
+                std::optional<LoopFootprint> fp = footprint_inside_loop(*cons, trace, cst, vn.reg_compute_at_var);
+                if (!fp.has_value()) {
+                    continue;
+                }
+                std::vector<int64_t> box = compute_exact_producer_box_extents(
+                    dag, node, *cons, fp->pure_box, &fp->rvar_slices);
+                required.resize((std::max)(required.size(), box.size()), 0);
+                for (size_t d = 0; d < box.size(); ++d) {
+                    required[d] = (std::max)(required[d], box[d]);
+                }
+            }
+            if (required.empty()) {
+                continue;
+            }
+            std::vector<BoundExtentSpec> kept_vn_be;
+            for (const BoundExtentSpec &be : vn.bound_extents) {
+                bool covers = true;
+                for (size_t d = 0; d < node.root_bounds.size() && d < required.size(); ++d) {
+                    if (node.root_bounds[d].var == be.dim_var) {
+                        covers = (be.extent >= required[d]);
+                        break;
+                    }
+                }
+                if (covers) {
+                    kept_vn_be.push_back(be);
+                }
+            }
+            vn.bound_extents = std::move(kept_vn_be);
+        }
+    }
 }
 
 }  // namespace
@@ -200,6 +253,7 @@ bool is_hard_semantic_cut_node(const FuncNode &node) {
            is_extern_func(node) ||
            node.pyramid_octave >= 1 ||
            node.cut_reason == "histogram_scatter" ||
+           node.cut_reason == "scatter_consumer_root" ||
            node.cut_reason == "sequential_recurrence" ||
            node.cut_reason == "data_dependent_gather";
 }
@@ -759,12 +813,20 @@ void try_apply_sibling_compute_with(ScheduleTree &tree,
             if (!shares_common_producer(na, nb)) {
                 continue;
             }
-            // Identical effective read sites ensure a fused group is never partially skipped.
+            // Identical effective read sites ensure a fused group is never partially skipped; when
+            // siblings already share the exact same `(compute_at_func, compute_at_var)` enclosure
+            // and matching domain extents (e.g. `Ix`/`Iy` feeding `Sxx`/`Syy`/`Sxy`), they can also
+            // fuse cleanly as long as both remain live at that shared anchor.
             if (sa.placement == PlacementKind::ComputeAt ||
                 sa.placement == PlacementKind::StoreAtComputeAt) {
                 auto sites_a = collect_effective_read_sites(dag, tree, idx_a);
                 auto sites_b = collect_effective_read_sites(dag, tree, idx_b);
-                if (sites_a != sites_b || sites_a.empty()) {
+                if (sites_a.empty() || sites_b.empty()) {
+                    continue;
+                }
+                if (sites_a != sites_b &&
+                    (sa.placement != PlacementKind::ComputeAt ||
+                     na.root_bounds.size() != nb.root_bounds.size())) {
                     continue;
                 }
             }
@@ -776,6 +838,18 @@ void try_apply_sibling_compute_with(ScheduleTree &tree,
             SimulatedStage sim_b = simulate_stage_loops(nb, trace, sb.stages[0]);
             if (!have_identical_simulated_loops(sim_a, sim_b)) {
                 continue;
+            }
+            if (sa.placement == PlacementKind::ComputeAt) {
+                bool extents_match = true;
+                for (size_t k = 1; k < sim_a.inner_to_outer.size(); ++k) {
+                    if (sim_a.inner_to_outer[k].total_extent_est != sim_b.inner_to_outer[k].total_extent_est) {
+                        extents_match = false;
+                        break;
+                    }
+                }
+                if (!extents_match) {
+                    continue;
+                }
             }
 
             // Fuse down to the loop immediately outside the innermost vectorized loop.
@@ -970,7 +1044,7 @@ void apply_rule4_hardware_binding_and_legality(ScheduleTree &tree,
             }
         }
 
-        auto is_valid_anchor_scope = [&](const std::string &anc_name, const std::string &at_var) -> bool {
+        auto is_valid_anchor_scope = [&](const std::string &anc_name, const std::string &at_var, bool allow_gpu_thread) -> bool {
             const FuncNode *anc_n = dag.find_node(anc_name);
             if (!anc_n || is_extern_func(*anc_n) ||
                 tree.funcs[anc_n->topo_index].placement == PlacementKind::ComputeInline) {
@@ -984,8 +1058,9 @@ void apply_rule4_hardware_binding_and_legality(ScheduleTree &tree,
                     if (is_gpu && se.annotation == LoopAnnotation::GPUBlock) {
                         seen_outer = true;
                     }
-                    if ((is_gpu && (se.annotation == LoopAnnotation::GPUThread ||
-                                    se.annotation == LoopAnnotation::GPULane)) ||
+                    if ((!allow_gpu_thread && is_gpu &&
+                         (se.annotation == LoopAnnotation::GPUThread ||
+                          se.annotation == LoopAnnotation::GPULane)) ||
                         (!is_gpu && se.annotation == LoopAnnotation::Vectorize)) {
                         seen_inner_vec_or_thread = true;
                     }
@@ -1008,8 +1083,11 @@ void apply_rule4_hardware_binding_and_legality(ScheduleTree &tree,
                     continue;
                 }
                 const std::string eff_anchor = vn.effective_anchor_func();
-                if (!is_valid_anchor_scope(eff_anchor, vn.compute_at_var) ||
-                    (!vn.store_at_var.empty() && !is_valid_anchor_scope(eff_anchor, vn.store_at_var))) {
+                const bool allow_thread_anchor =
+                    (vn.kind == VirtualNodeKind::WrapEdge && vn.memory_type == MemoryType::Register &&
+                     vn.stage_loads_in_registers);
+                if (!is_valid_anchor_scope(eff_anchor, vn.compute_at_var, allow_thread_anchor) ||
+                    (!vn.store_at_var.empty() && !is_valid_anchor_scope(eff_anchor, vn.store_at_var, allow_thread_anchor))) {
                     continue;
                 }
                 if (vn.kind == VirtualNodeKind::WrapEdge) {
@@ -1025,6 +1103,26 @@ void apply_rule4_hardware_binding_and_legality(ScheduleTree &tree,
                             all_cons_ok = false;
                             break;
                         }
+                        // Ensure the consumer itself is nested inside `(eff_anchor, vn.compute_at_var)`
+                        // whenever the wrapper is anchored on an outer consumer rather than `cn_node`.
+                        if (eff_anchor != cn_node->name) {
+                            bool nested_inside_anchor = false;
+                            for (const auto &spath : stage_scopes[cn_node->topo_index]) {
+                                for (const ScopeEntry &se : spath) {
+                                    if (se.func_name == eff_anchor && se.var_name == vn.compute_at_var) {
+                                        nested_inside_anchor = true;
+                                        break;
+                                    }
+                                }
+                                if (nested_inside_anchor) {
+                                    break;
+                                }
+                            }
+                            if (!nested_inside_anchor) {
+                                all_cons_ok = false;
+                                break;
+                            }
+                        }
                         single_cons = cn_node;
                     }
                     if (!all_cons_ok) {
@@ -1035,7 +1133,7 @@ void apply_rule4_hardware_binding_and_legality(ScheduleTree &tree,
                         if (single_cons && vn.consumer_funcs.size() == 1) {
                             for (const auto &spath : stage_scopes[single_cons->topo_index]) {
                                 for (const ScopeEntry &se : spath) {
-                                    if (se.func_name == single_cons->name &&
+                                    if ((se.func_name == single_cons->name || se.func_name == eff_anchor) &&
                                         se.var_name == vn.reg_compute_at_var) {
                                         found_reg_scope = true;
                                         break;
@@ -1045,10 +1143,36 @@ void apply_rule4_hardware_binding_and_legality(ScheduleTree &tree,
                                     break;
                                 }
                             }
+                        } else if (vn.consumer_funcs.empty()) {
+                            found_reg_scope = is_valid_anchor_scope(eff_anchor, vn.reg_compute_at_var, true);
                         }
                         if (!found_reg_scope) {
                             vn.stage_loads_in_registers = false;
                             vn.reg_compute_at_var.clear();
+                        }
+                    }
+                    if (vn.memory_type == MemoryType::GPUSharedAsync && vn.vec_lanes >= 2) {
+                        const FuncNode *anc_n = dag.find_node(eff_anchor);
+                        int64_t req_ext0 = 0;
+                        if (anc_n && anc_n->topo_index >= 0 &&
+                            anc_n->topo_index < static_cast<int>(tree.funcs.size())) {
+                            for (const StageScheduleSpec &ast : tree.funcs[anc_n->topo_index].stages) {
+                                std::optional<LoopFootprint> fp =
+                                    footprint_inside_loop(*anc_n, trace, ast, vn.compute_at_var);
+                                if (!fp.has_value()) {
+                                    continue;
+                                }
+                                std::vector<int64_t> box = compute_exact_producer_box_extents(
+                                    dag, dag.nodes[i], *anc_n, fp->pure_box, &fp->rvar_slices);
+                                if (!box.empty()) {
+                                    req_ext0 = (std::max)(req_ext0, box[0]);
+                                }
+                            }
+                        }
+                        const int64_t need0 = static_cast<int64_t>((std::max)(2, vn.bx)) *
+                                              static_cast<int64_t>(vn.vec_lanes);
+                        if (req_ext0 > 0 && (req_ext0 < need0 || (req_ext0 % need0) != 0)) {
+                            vn.memory_type = MemoryType::GPUShared;
                         }
                     }
                     if (!vn.compute_with_peer_func.empty()) {

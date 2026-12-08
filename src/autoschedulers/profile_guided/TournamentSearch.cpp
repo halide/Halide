@@ -1060,8 +1060,13 @@ std::vector<std::vector<ScheduleTree>> build_subgraph_candidate_pools(
 
     for (int s = 0; s < num_subgraphs; ++s) {
         const uint64_t sg_seed = options.seed ^ (static_cast<uint64_t>(s + 1) * 0x9e3779b97f4a7c15ULL);
+        const int sg_nodes = (s < static_cast<int>(dag.subgraphs.size())) ?
+                                 static_cast<int>(dag.subgraphs[static_cast<size_t>(s)].func_indices.size()) :
+                                 8;
+        const int sg_raw_limit =
+            (num_subgraphs >= 8 && sg_nodes <= 4) ? (std::min)(raw_limit, 24) : raw_limit;
         std::vector<ScheduleTree> raw = enumerate_subgraph_candidates(
-            dag, trace, s, target, hw, raw_limit, sg_seed, options.tuning, locked_seed, &baseline);
+            dag, trace, s, target, hw, sg_raw_limit, sg_seed, options.tuning, locked_seed, &baseline);
         const size_t raw_count = raw.size();
 
         SubgraphPruneStats pstats;
@@ -1252,6 +1257,11 @@ void run_subgraph_tournament(const Pipeline &pipeline,
                      2 :
                      (std::max)(2, effective_compile_workers(options, hw, target)));
         max_rounds = (std::min)(max_rounds, iso_rounds);
+    } else if (target.has_gpu_feature() && num_subgraphs >= 2) {
+        // On multi-subgraph GPU pipelines, Phase 3a has no per-subgraph profile attribution;
+        // cap Phase 3a at 8 composite rounds so Phase 3b can isolate reduction/scatter subgraphs
+        // and Phase 3c can graft the independent winners.
+        max_rounds = (std::min)(max_rounds, 8);
     }
 
     aslog(1) << "ProfileGuided [Phase 3]: starting simultaneous tournament ("
@@ -1368,8 +1378,10 @@ void run_skew_standalone_fallback(const Pipeline &pipeline,
          static_cast<int>(dag.nodes.size()) >= stune.isolated_subgraph_min_dag_nodes);
     const double graft_reserve =
         large_multi_sg ?
-            (std::max)(7.5, phase3_reserve_sec * 0.72) :
-            (std::min)(5.0, (std::max)(3.5, phase3_reserve_sec * 0.55));
+            (successful_composite_runs <= 0 ?
+                 (std::min)(10.0, (std::max)(8.0, phase3_reserve_sec * 0.45)) :
+                 (std::max)(10.0, phase3_reserve_sec * 0.78)) :
+            (std::min)(6.5, (std::max)(4.5, phase3_reserve_sec * 0.55));
     if (num_subgraphs <= 1 || num_subgraphs > stune.skew_max_subgraphs || dag.subgraphs.empty() ||
         (successful_composite_runs <= 0 && !large_multi_sg) || timer.expired(graft_reserve + 1.5)) {
         return;
@@ -1402,11 +1414,31 @@ void run_skew_standalone_fallback(const Pipeline &pipeline,
         }
         return pts;
     };
+    auto sg_has_reduction_or_scatter = [&](int s) -> bool {
+        for (int fidx : subgraphs[static_cast<size_t>(s)].func_indices) {
+            if (fidx >= 0 && fidx < static_cast<int>(dag.nodes.size())) {
+                for (const StageAnalysis &sa : dag.nodes[fidx].stages) {
+                    if (sa.has_scatter_store || !sa.rvars.empty()) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    };
     std::stable_sort(sg_eval_order.begin(), sg_eval_order.end(), [&](int a, int b) {
         const double ta = mean_sg_ns[static_cast<size_t>(a)];
         const double tb = mean_sg_ns[static_cast<size_t>(b)];
         if (std::abs(ta - tb) > 1e-3) {
             return ta > tb;
+        }
+        // When composite profiling had no per-subgraph attribution (e.g. GPU targets), evaluate
+        // reduction/scatter subgraphs before pure pointwise subgraphs so Phase 3b optimizes
+        // bottlenecks first.
+        const bool ra = sg_has_reduction_or_scatter(a);
+        const bool rb = sg_has_reduction_or_scatter(b);
+        if (ra != rb) {
+            return ra;
         }
         return sg_points_of(a) > sg_points_of(b);
     });
@@ -1427,14 +1459,13 @@ void run_skew_standalone_fallback(const Pipeline &pipeline,
         }
     }
 
-    int isolated_batches_run = 0;
+    // Pre-filter runnable heavy subgraphs so we can slice remaining Phase 3b time fairly
+    // across them instead of letting the first large subgraph (`sg 0`) starve downstream hotspots.
     const int max_isolated_subgraphs = large_multi_sg ? 5 : num_subgraphs;
+    std::vector<int> runnable_sgs;
     for (int s : sg_eval_order) {
         if (non_rep_isomorphic_subgraphs.count(s) > 0) {
             continue;
-        }
-        if (isolated_batches_run >= max_isolated_subgraphs || timer.expired(graft_reserve + 1.0)) {
-            break;
         }
         const Subgraph &sg = subgraphs[static_cast<size_t>(s)];
         if ((!stune.enable_isolated_subgraph_eval && !sg.external_producer_indices.empty()) ||
@@ -1447,35 +1478,71 @@ void run_skew_standalone_fallback(const Pipeline &pipeline,
                 sg_total_points += (std::max)(int64_t{0}, dag.nodes[fidx].estimated_root_points);
             }
         }
-        // Skip tiny invariant LUT / parameter-table subgraphs (< 50 us and <= 8192 points) so
-        // standalone worker compiles are reserved for meaningful compute/memory subgraphs.
         if (sg_total_points <= 8192 && mean_sg_ns[static_cast<size_t>(s)] < 50000.0) {
             continue;
         }
-
         const bool below_share = (total_mean_ns > 0.0 &&
                                   mean_sg_ns[static_cast<size_t>(s)] < stune.skew_share_threshold * total_mean_ns);
         const bool high_ratio = (max_mean_ns > 0.0 &&
                                  mean_sg_ns[static_cast<size_t>(s)] * stune.skew_ratio_threshold < max_mean_ns);
         const bool unmeasured = (total_mean_ns <= 0.0);
+        const bool unattributed_multi_sg =
+            ((target.has_gpu_feature() || static_cast<int>(dag.nodes.size()) >= 22) &&
+             num_subgraphs >= 2 && pools[static_cast<size_t>(s)].size() >= 6);
         const bool heavy_unexhausted =
-            (large_multi_sg &&
-             static_cast<int>(pools[static_cast<size_t>(s)].size()) > successful_composite_runs &&
-             (unmeasured || mean_sg_ns[static_cast<size_t>(s)] >= 0.05 * total_mean_ns));
-        if (!below_share && !high_ratio && !unmeasured && !heavy_unexhausted) {
-            continue;
+            ((large_multi_sg &&
+              static_cast<int>(pools[static_cast<size_t>(s)].size()) > successful_composite_runs &&
+              (unmeasured || mean_sg_ns[static_cast<size_t>(s)] >= 0.05 * total_mean_ns)) ||
+             unattributed_multi_sg);
+        if (below_share || high_ratio || unmeasured || heavy_unexhausted) {
+            runnable_sgs.push_back(s);
+            if (static_cast<int>(runnable_sgs.size()) >= max_isolated_subgraphs) {
+                break;
+            }
         }
+    }
+
+    int isolated_batches_run = 0;
+    for (size_t r_idx = 0; r_idx < runnable_sgs.size(); ++r_idx) {
+        const int s = runnable_sgs[r_idx];
+        if (timer.expired(graft_reserve + 1.0)) {
+            break;
+        }
+        const Subgraph &sg = subgraphs[static_cast<size_t>(s)];
 
         std::vector<int> current_order = rank_subgraph_variants(
             pools[static_cast<size_t>(s)], all_stats[static_cast<size_t>(s)], dag, sg.func_indices);
-        const double rem_iso_sec = (std::max)(1.5, timer.remaining_sec() - graft_reserve);
+        const double rem_iso_sec = timer.remaining_sec() - graft_reserve;
+        // Stop before launching another multi-candidate compile batch on large multi-subgraph
+        // pipelines once less than 5s of isolation budget remain, protecting Phase 3c grafting.
+        if (rem_iso_sec < (r_idx > 0 && large_multi_sg ? 5.0 : 2.2)) {
+            break;
+        }
+        int total_rem_nodes = 0;
+        for (size_t k = r_idx; k < runnable_sgs.size(); ++k) {
+            total_rem_nodes += (std::max)(1, static_cast<int>(subgraphs[static_cast<size_t>(runnable_sgs[k])].func_indices.size()));
+        }
+        const int my_nodes = (std::max)(1, static_cast<int>(sg.func_indices.size()));
+        const int remaining_sgs = static_cast<int>(runnable_sgs.size() - r_idx);
+        const double sg_slice_sec =
+            (remaining_sgs > 1) ?
+                (std::max)(2.2, rem_iso_sec * (static_cast<double>(my_nodes) / static_cast<double>((std::max)(1, total_rem_nodes)))) :
+                rem_iso_sec;
         const ASHABudgetPlan asha = plan_asha_rungs(
             static_cast<int>(current_order.size()),
             (std::max)(stune.skew_top_candidates, 6),
             options.profile_runs,
             options.warmup_runs,
-            rem_iso_sec);
-        const int top_n = (std::min)(asha.rung1_candidates, static_cast<int>(current_order.size()));
+            sg_slice_sec);
+        int top_n = (std::min)(asha.rung1_candidates, static_cast<int>(current_order.size()));
+        if (large_multi_sg && r_idx == 0) {
+            // Keep the first giant-subgraph isolated batch to a lean single wave (`<= 3` CPU /
+            // `<= 4` GPU) so worker LLVM compiles do not contend and finish well inside `sg_slice_sec`.
+            const int lean_cap = target.has_gpu_feature() ? 4 : 3;
+            top_n = (std::min)({top_n, lean_cap, (std::max)(2, effective_compile_workers(options, hw, target))});
+        } else if (target.has_gpu_feature() && sg_slice_sec < 4.5) {
+            top_n = (std::min)(top_n, 4);
+        }
 
         aslog(1) << "ProfileGuided [Phase 3]: subgraph " << s
                  << " ASHA Rung 1 isolated micro-evaluation on top " << top_n << " candidates.\n";
@@ -1489,17 +1556,41 @@ void run_skew_standalone_fallback(const Pipeline &pipeline,
             sg_batch.push_back(pools[static_cast<size_t>(s)][static_cast<size_t>(v)]);
             sg_batch_v.push_back(v);
         }
+        // Ensure at least one `SelfWrapRoot` privatized scatter candidate (if present in the pool)
+        // is evaluated in Phase 3b even if composite rankings penalized it via another subgraph.
+        auto has_self_wrap = [](const ScheduleTree &t) {
+            for (const FuncScheduleSpec &fs : t.funcs) {
+                for (const VirtualStageSpec &vn : fs.virtual_nodes) {
+                    if (vn.kind == VirtualNodeKind::SelfWrapRoot) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        };
+        if (!sg_batch.empty() &&
+            std::none_of(sg_batch.begin(), sg_batch.end(), has_self_wrap)) {
+            for (size_t i = static_cast<size_t>(top_n); i < current_order.size(); ++i) {
+                const int v = current_order[i];
+                if (has_self_wrap(pools[static_cast<size_t>(s)][static_cast<size_t>(v)])) {
+                    sg_batch.back() = pools[static_cast<size_t>(s)][static_cast<size_t>(v)];
+                    sg_batch_v.back() = v;
+                    break;
+                }
+            }
+        }
 
         PGASOptions rung1_opts = options;
         rung1_opts.profile_runs = asha.rung1_profile_runs;
         rung1_opts.warmup_runs = asha.rung1_warmup_runs;
 
         const bool use_iso_prof = !target.has_gpu_feature() && (sg.func_indices.size() < 20);
-        const double sg_budget = (std::max)(1.5, rem_iso_sec * asha.rung1_budget_fraction);
+        const double sg_budget = (std::max)(1.5, sg_slice_sec * asha.rung1_budget_fraction);
         const double t_iso0 = timer.elapsed_sec();
         std::vector<CandidateRunResult> sg_results = evaluate_candidates_batch(
             pipeline, sg_batch, dag, target, hw, rung1_opts,
-            /*collect_profile_counters=*/use_iso_prof, sg_budget, /*isolated_subgraph_id=*/s);
+            /*collect_profile_counters=*/use_iso_prof, sg_budget,
+            /*isolated_subgraph_id=*/s, /*enforce_batch_hard_cap=*/true);
         record_batch_eval_summary(
             dlog, "phase3b_isolated_sg_" + std::to_string(s),
             top_n, sg_budget, timer.elapsed_sec() - t_iso0, sg_results);
@@ -1724,8 +1815,9 @@ FinalistSelectionResult evaluate_grafted_finalists(
         }
     }
 
-    const bool large_dag = (dag.nodes.size() >= 48 && subgraphs.size() >= 6);
-    const size_t max_finalists = large_dag ? size_t{1} : size_t{8};
+    const bool large_dag = (dag.nodes.size() >= 36 && subgraphs.size() >= 6);
+    const bool no_composite_yet = phase3_timed.empty() && !has_refined_seed_time;
+    const size_t max_finalists = (large_dag || no_composite_yet) ? size_t{1} : size_t{8};
     std::vector<ScheduleTree> finalists_batch;
     for (const ScheduleTree &grafted : grafted_candidates) {
         if (finalists_batch.size() >= max_finalists) {
@@ -1735,15 +1827,16 @@ FinalistSelectionResult evaluate_grafted_finalists(
             finalists_batch.push_back(grafted);
         }
     }
-    if (!large_dag && out.evaluated_hashes.insert(baseline.structural_hash()).second) {
+    if (!large_dag && !no_composite_yet &&
+        out.evaluated_hashes.insert(baseline.structural_hash()).second) {
         finalists_batch.push_back(baseline);
     }
 
     if (!finalists_batch.empty() && !timer.expired(0.5)) {
         const bool need_whole_dag_profile =
             best_profile_metrics.empty() && !target.has_gpu_feature() && (dag.nodes.size() < 22);
-        const double graft_frac = large_dag ? 0.90 : 0.70;
-        const double graft_budget = (std::max)(2.0, (timer.remaining_sec() - 0.5) * graft_frac);
+        const double graft_frac = (large_dag || no_composite_yet) ? 0.95 : 0.85;
+        const double graft_budget = (std::max)(2.0, (timer.remaining_sec() - 0.3) * graft_frac);
         const double t_gf0 = timer.elapsed_sec();
         std::vector<CandidateRunResult> graft_results = evaluate_candidates_batch(
             pipeline, finalists_batch, dag, target, hw, options,
@@ -3150,7 +3243,19 @@ void propose_soft_cut_clone_in_rewrites(const ScheduleTree &base_tree,
             }
             std::string outer_v;
             std::string inner_v;
-            const StageScheduleSpec &hst0 = h_spec.stages[0];
+            // Pick the host stage that actually reads `pnode` (e.g. stage 1 update of `hist_rows`),
+            // falling back to stage 0 when `dc_name` is a nested producer rather than `h_idx` itself.
+            size_t host_stage_idx = 0;
+            if (dc_name == dag.nodes[h_idx].name) {
+                for (const EdgeFootprint &ef : dag.nodes[h_idx].incoming_edges) {
+                    if (ef.producer_name == pnode.name && ef.consumer_stage >= 0 &&
+                        static_cast<size_t>(ef.consumer_stage) < h_spec.stages.size()) {
+                        host_stage_idx = static_cast<size_t>(ef.consumer_stage);
+                        break;
+                    }
+                }
+            }
+            const StageScheduleSpec &hst0 = h_spec.stages[host_stage_idx];
             for (int k = static_cast<int>(hst0.reorder_vars.size()) - 1; k >= 0; --k) {
                 const std::string &vn = hst0.reorder_vars[static_cast<size_t>(k)];
                 const LoopAnnotation ann = get_loop_annotation(hst0, vn);
@@ -4110,10 +4215,17 @@ ScheduleTree run_tournament_and_refinement(const Pipeline &pipeline,
         (num_subgraphs >= 3 && static_cast<int>(dag.nodes.size()) >= 32);
     const double eff_reserve_frac =
         large_multi_sg_dag ?
-            (std::max)(0.48, stune.phase3_reserve_fraction) :
-            ((num_subgraphs > 1) ? (std::max)(0.35, stune.phase3_reserve_fraction) : stune.phase3_reserve_fraction);
-    const double max_res_frac = large_multi_sg_dag ? 0.58 : 0.45;
-    const double min_res_sec = large_multi_sg_dag ? (std::max)(10.5, stune.phase3_min_reserve_sec) : stune.phase3_min_reserve_sec;
+            (std::max)(0.56, stune.phase3_reserve_fraction) :
+            ((num_subgraphs > 1) ?
+                 (target.has_gpu_feature() ? (std::max)(0.48, stune.phase3_reserve_fraction) :
+                                             (std::max)(0.42, stune.phase3_reserve_fraction)) :
+                 stune.phase3_reserve_fraction);
+    const double max_res_frac =
+        large_multi_sg_dag ? 0.65 : ((target.has_gpu_feature() && num_subgraphs > 1) ? 0.58 : 0.50);
+    const double min_res_sec =
+        large_multi_sg_dag ?
+            (std::max)(17.0, stune.phase3_min_reserve_sec) :
+            ((num_subgraphs > 1) ? (std::max)(13.0, stune.phase3_min_reserve_sec) : stune.phase3_min_reserve_sec);
     const double phase3_reserve_sec = (std::min)(options.budget_sec * max_res_frac,
                                                  (std::max)(options.budget_sec * eff_reserve_frac, min_res_sec));
 

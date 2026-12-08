@@ -116,7 +116,8 @@ std::vector<CandidateRunResult> evaluate_candidates_batch(
     const PGASOptions &options,
     bool collect_profile_counters,
     double total_timeout_sec,
-    int isolated_subgraph_id = -1);
+    int isolated_subgraph_id = -1,
+    bool enforce_batch_hard_cap = false);
 
 // Number of candidates compiled concurrently: `search.parallel_compile_workers`, or when it is 0,
 // half the physical cores for GPU targets and a quarter for CPU targets (each worker compiles

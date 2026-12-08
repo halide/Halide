@@ -264,6 +264,32 @@ void apply_gpu_update_stage(StageScheduleSpec &st,
             std::string bx_var = make_unique_var("pg_bx", used_vars);
             std::string tx_var = make_unique_var("pg_tx", used_vars);
             st.splits.push_back({dims.pure_dims[0].var, bx_var, tx_var, b1, TailStrategy::GuardWithIf, false});
+            const int64_t est_blocks_1d = (dims.pure_dims[0].extent_est + b1 - 1) / (std::max)(1, b1);
+            const int64_t min_sm_blocks = static_cast<int64_t>(
+                std::ceil(gtune.gpu_min_blocks_per_sm * (std::max)(1, hw.gpu.compute_units)));
+            const bool severe_sm_underfill =
+                (est_blocks_1d * 2 < min_sm_blocks && assoc.associative &&
+                 dims.rvars.size() == 1 && dims.rvars[0].extent_est >= 256);
+            if (!is_scatter &&
+                (gpu_cfg.rdom_strategy == RDomStrategy::AtomicParallel || severe_sm_underfill) &&
+                gpu_atomic_ok && dims.rvars.size() == 1 &&
+                dims.rvars[0].extent_est >= 32 && est_blocks_1d < min_sm_blocks) {
+                // Parallelize outer `RVar` across `GPUBlock`s via hardware atomics when the 1D
+                // pure output grid has fewer blocks than GPU SMs (e.g. `hist(x) += hist_rows(x, ry)`).
+                st.use_atomic = true;
+                const int r_blk = clamp_int(rvar_chunk, 16, 64);
+                std::string ro = make_unique_var("pg_ro", used_vars);
+                std::string ri = make_unique_var("pg_ri", used_vars);
+                st.splits.push_back({dims.rvars[0].var, ro, ri, r_blk, TailStrategy::GuardWithIf, true});
+                st.reorder_vars.push_back(ri);
+                st.reorder_vars.push_back(tx_var);
+                st.reorder_vars.push_back(ro);
+                st.reorder_vars.push_back(bx_var);
+                st.bindings.push_back({tx_var, LoopAnnotation::GPUThread, false});
+                st.bindings.push_back({ro, LoopAnnotation::GPUBlock, true});
+                st.bindings.push_back({bx_var, LoopAnnotation::GPUBlock, false});
+                return;
+            }
             std::vector<std::string> in_rv;
             std::vector<std::string> out_rv;
             partition_stage_rvars_for_staging(st, dims, expose_outer_rvar, rvar_chunk, false, gtune, used_vars, in_rv, out_rv);
@@ -280,14 +306,104 @@ void apply_gpu_update_stage(StageScheduleSpec &st,
             return;
         }
 
-        // Small-grid scatter update (e.g. bilateral histogram splat): unroll bounded channel dim
-        // and parallelize outer `RVar` across `GPUBlock`s via hardware atomics when SM grid is small.
+        // Small-grid scatter update OR 2D+ multi-RVar spatial scatter (e.g. bilateral histogram splat):
+        // coalesce `r0` (`r8_x`) and `x_inner` across `GPUThread` with `atomic()` and unroll bounded
+        // channel dim `c <= 4` so input loads are stride-1 coalesced per warp and `c` evaluates once.
         if (is_scatter && !dims.rvars.empty() && gpu_atomic_ok) {
             const int64_t est_blocks_xy =
                 ((dims.pure_dims[0].extent_est + gpu_cfg.bx - 1) / (std::max)(1, gpu_cfg.bx)) *
                 ((dims.pure_dims[1].extent_est + gpu_cfg.by - 1) / (std::max)(1, gpu_cfg.by));
             const int64_t min_sm_blocks = static_cast<int64_t>(
                 std::ceil(gtune.gpu_min_blocks_per_sm * (std::max)(1, hw.gpu.compute_units)));
+            if (dims.rvars.size() >= 2 && dims.pure_dims.size() >= 2 &&
+                dims.rvars[0].extent_est >= 4 && dims.pure_dims[0].extent_est >= 8 &&
+                gpu_cfg.rdom_strategy == RDomStrategy::AtomicParallel) {
+                st.use_atomic = true;
+                const int r0_thr = (dims.rvars[0].extent_est <= 16) ?
+                                       static_cast<int>(dims.rvars[0].extent_est) :
+                                       8;
+                const int x_cell = clamp_int(warp / r0_thr, 1, (std::min)(8, static_cast<int>(dims.pure_dims[0].extent_est / 4)));
+                const int r1_thr = (dims.rvars[1].extent_est >= 4) ?
+                                       clamp_int(max_threads / (r0_thr * x_cell), 1, (std::min)(8, static_cast<int>(dims.rvars[1].extent_est))) :
+                                       static_cast<int>((std::max)(int64_t{1}, dims.rvars[1].extent_est));
+                std::string bx_var = make_unique_var("pg_bx", used_vars);
+                std::string tx_var = make_unique_var("pg_tx", used_vars);
+                st.splits.push_back({dims.pure_dims[0].var, bx_var, tx_var, x_cell, TailStrategy::GuardWithIf, false});
+
+                std::string co_var;
+                std::string ci_var;
+                if (dims.pure_dims.size() >= 3 &&
+                    dims.pure_dims.back().extent_est >= 2 &&
+                    dims.pure_dims.back().extent_est <= gtune.small_rvar_unroll_product_cap * 2) {
+                    const int c_ext = static_cast<int>(dims.pure_dims.back().extent_est);
+                    co_var = make_unique_var("pg_co", used_vars);
+                    ci_var = make_unique_var("pg_ci", used_vars);
+                    st.splits.push_back({dims.pure_dims.back().var, co_var, ci_var, c_ext, TailStrategy::GuardWithIf, false});
+                    st.bindings.push_back({ci_var, LoopAnnotation::Unroll, false});
+                }
+
+                std::string r0_t = dims.rvars[0].var;
+                std::string r0_o;
+                if (dims.rvars[0].extent_est > r0_thr) {
+                    r0_o = make_unique_var("pg_r0o", used_vars);
+                    r0_t = make_unique_var("pg_r0t", used_vars);
+                    st.splits.push_back({dims.rvars[0].var, r0_o, r0_t, r0_thr, TailStrategy::GuardWithIf, true});
+                }
+                std::string r1_t = dims.rvars[1].var;
+                std::string r1_o;
+                if (dims.rvars[1].extent_est > r1_thr) {
+                    r1_o = make_unique_var("pg_r1o", used_vars);
+                    r1_t = make_unique_var("pg_r1t", used_vars);
+                    st.splits.push_back({dims.rvars[1].var, r1_o, r1_t, r1_thr, TailStrategy::GuardWithIf, true});
+                }
+
+                if (!ci_var.empty()) {
+                    st.reorder_vars.push_back(ci_var);
+                }
+                for (size_t ri = 2; ri < dims.rvars.size(); ++ri) {
+                    st.reorder_vars.push_back(dims.rvars[ri].var);
+                }
+                if (!r0_o.empty()) {
+                    st.reorder_vars.push_back(r0_o);
+                }
+                if (!r1_o.empty()) {
+                    st.reorder_vars.push_back(r1_o);
+                }
+                st.reorder_vars.push_back(r0_t);
+                st.reorder_vars.push_back(tx_var);
+                if (r1_thr > 1) {
+                    st.reorder_vars.push_back(r1_t);
+                }
+                st.reorder_vars.push_back(bx_var);
+                std::vector<std::string> extra_blk;
+                for (size_t pi = 1; pi + (ci_var.empty() ? 0 : 1) < dims.pure_dims.size(); ++pi) {
+                    extra_blk.push_back(dims.pure_dims[pi].var);
+                    st.reorder_vars.push_back(dims.pure_dims[pi].var);
+                }
+                if (!co_var.empty()) {
+                    extra_blk.push_back(co_var);
+                    st.reorder_vars.push_back(co_var);
+                }
+
+                st.bindings.push_back({r0_t, LoopAnnotation::GPUThread, true});
+                st.bindings.push_back({tx_var, LoopAnnotation::GPUThread, false});
+                if (r1_thr > 1) {
+                    st.bindings.push_back({r1_t, LoopAnnotation::GPUThread, true});
+                }
+                st.bindings.push_back({bx_var, LoopAnnotation::GPUBlock, false});
+                if (extra_blk.size() == 1) {
+                    st.bindings.push_back({extra_blk[0], LoopAnnotation::GPUBlock, false});
+                } else if (extra_blk.size() >= 2) {
+                    std::string cur = extra_blk[0];
+                    for (size_t k = 1; k < extra_blk.size(); ++k) {
+                        std::string fz = make_unique_var("pg_bz", used_vars);
+                        st.fuses.push_back({cur, extra_blk[k], fz});
+                        cur = fz;
+                    }
+                    st.bindings.push_back({cur, LoopAnnotation::GPUBlock, false});
+                }
+                return;
+            }
             if (est_blocks_xy < min_sm_blocks &&
                 (gpu_cfg.rdom_strategy == RDomStrategy::AtomicParallel || dims.pure_dims.size() >= 3)) {
                 st.use_atomic = true;
@@ -419,7 +535,7 @@ void apply_gpu_update_stage(StageScheduleSpec &st,
             ci_var = make_unique_var("pg_ci", used_vars);
             st.splits.push_back({dims.pure_dims[0].var, co_var, ci_var, c_ext, TailStrategy::GuardWithIf, false});
             st.bindings.push_back({ci_var, LoopAnnotation::Unroll, false});
-        } else if (!is_scatter && dims.pure_dims.size() >= 3 &&
+        } else if (dims.pure_dims.size() >= 3 &&
                    dims.pure_dims.back().extent_est >= 2 && dims.pure_dims.back().extent_est <= 4) {
             const int c_ext = static_cast<int>(dims.pure_dims.back().extent_est);
             co_var = make_unique_var("pg_co", used_vars);
@@ -657,7 +773,9 @@ void apply_gpu_update_stage(StageScheduleSpec &st,
         const int64_t st_alu = (std::max)(int64_t{1},
                                           ((sa ? sa->ops.total_alu_ops() : int64_t{4}) + mux_fold_div - 1) / mux_fold_div);
         int rv_prod = 1;
-        for (const DimBound &rv : dims.rvars) {
+        bool split_rvar_for_vec_in = false;
+        for (size_t rvi = 0; rvi < dims.rvars.size(); ++rvi) {
+            const DimBound &rv = dims.rvars[rvi];
             if (rv.is_constant && rv.extent_est >= 2 &&
                 rv.extent_est <= gtune.small_rvar_unroll_max_extent &&
                 rv_prod * rv.extent_est <= gtune.small_rvar_unroll_product_cap &&
@@ -670,19 +788,44 @@ void apply_gpu_update_stage(StageScheduleSpec &st,
                 rv_loops.push_back(ri);
                 rv_loops.push_back(ro);
                 rv_prod *= rf;
+            } else if (!split_rvar_for_vec_in && dims.rvars.size() == 1 &&
+                       sa && sa->has_rvar_bound_producer && rv.extent_est >= 8) {
+                // Split single large RDom inside a thread-local Register reduction by 4 (`ro, ri`)
+                // with `ri` unrolled inside the thread tile so upstream `GPUShared` producers
+                // (`depthwise_convolved -> pointwise_convolved`) can stage 4-wide vectorized
+                // `GPUShared -> Register` chunks at `ro`.
+                const int rf = (rv.extent_est % 4 == 0 || rv.extent_est >= 16) ? 4 : 2;
+                std::string ro = make_unique_var("pg_ro", used_vars);
+                std::string ri = make_unique_var("pg_ri", used_vars);
+                st.splits.push_back({rv.var, ro, ri, rf, TailStrategy::GuardWithIf, true});
+                st.bindings.push_back({ri, LoopAnnotation::Unroll, true});
+                rv_loops.push_back(ri);
+                rv_loops.push_back(ro);
+                split_rvar_for_vec_in = true;
             } else {
                 rv_loops.push_back(rv.var);
             }
         }
-        if (!inner_pures.empty() || rv_prod > 1) {
-            for (const std::string &ip : inner_pures) {
-                st.reorder_vars.push_back(ip);
-            }
-            for (const std::string &rv_n : rv_loops) {
-                st.reorder_vars.push_back(rv_n);
-            }
-            for (const std::string &op : outer_pures) {
-                st.reorder_vars.push_back(op);
+        if (!inner_pures.empty() || rv_prod > 1 || split_rvar_for_vec_in) {
+            if (split_rvar_for_vec_in && rv_loops.size() == 2) {
+                st.reorder_vars.push_back(rv_loops[0]);
+                for (const std::string &ip : inner_pures) {
+                    st.reorder_vars.push_back(ip);
+                }
+                for (const std::string &op : outer_pures) {
+                    st.reorder_vars.push_back(op);
+                }
+                st.reorder_vars.push_back(rv_loops[1]);
+            } else {
+                for (const std::string &ip : inner_pures) {
+                    st.reorder_vars.push_back(ip);
+                }
+                for (const std::string &rv_n : rv_loops) {
+                    st.reorder_vars.push_back(rv_n);
+                }
+                for (const std::string &op : outer_pures) {
+                    st.reorder_vars.push_back(op);
+                }
             }
         }
         return;
@@ -719,7 +862,7 @@ void apply_gpu_update_stage(StageScheduleSpec &st,
     const int s0 = (dims.pure_dims.size() >= 3 && dims.pure_dims[0].extent_est <= 4) ? 1 : 0;
     std::string co_var;
     std::string ci_var;
-    const bool unroll_back_c = (!is_scatter && s0 == 0 && dims.pure_dims.size() >= 3 &&
+    const bool unroll_back_c = (s0 == 0 && dims.pure_dims.size() >= 3 &&
                                 dims.pure_dims.back().extent_est >= 2 &&
                                 dims.pure_dims.back().extent_est <= 4);
     if (unroll_back_c) {
@@ -822,8 +965,9 @@ void apply_cpu_pure_update_stage(StageScheduleSpec &st,
     const int64_t stage_work = node.estimated_root_points * stage_ops;
     // Launching a parallel barrier on every stage of a many-stage Func (e.g. an unrolled
     // linear solve) hurts both compile time and runtime unless each stage has substantial work.
-    const int64_t min_work = num_func_stages(node) > 4 ?
-                                 static_cast<int64_t>(gtune.min_parallel_work_ops) * 4 :
+    const int n_stages = num_func_stages(node);
+    const int64_t min_work = n_stages > 4 ?
+                                 static_cast<int64_t>(gtune.min_parallel_work_ops) * static_cast<int64_t>(n_stages) :
                                  static_cast<int64_t>(gtune.min_parallel_work_ops);
     if (is_root && eff_threads > 1 && stage_work >= min_work) {
         if (outer_pures.size() >= 2 && dims.pure_dims.back().extent_est < 2 * eff_threads) {

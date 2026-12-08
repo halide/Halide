@@ -154,11 +154,15 @@ void solve_fusion_dp_cuts(const Target &target,
         for (const StageAnalysis &sa : node.stages) {
             if (sa.has_scatter_store) {
                 // If spatial dimensions 0 and 1 are pure un-scattered variables on all update stages
-                // (e.g. `histogram(x, y, clamp(...), c)` in bilateral grids), each `(x, y)` CPU tile
-                // owns a disjoint sub-grid in L1/L2 without requiring a global DRAM cut.
+                // (e.g. `histogram(x, y, clamp(...), c)` in bilateral grids), each `(x, y)` tile
+                // owns a disjoint sub-grid: on CPU it stays in L1/L2 without a DRAM cut; on GPU, if
+                // a single pointwise-(x, y) consumer can host an `8x8` tile inside `GPUShared`, cut
+                // that consumer instead (`scatter_consumer_root`) so the histogram stays in `GPUShared`.
                 bool spatially_pure_scatter =
-                    !is_gpu && node.root_bounds.size() >= 3 &&
-                    node.estimated_root_bytes <= l3_cap_bytes &&
+                    node.root_bounds.size() >= 3 &&
+                    (!is_gpu ? node.estimated_root_bytes <= l3_cap_bytes :
+                               (node.consumers.size() == 1 && node.root_bounds[0].extent_est >= 8 &&
+                                node.root_bounds[1].extent_est >= 8)) &&
                     node.func.get_contents().defined() && node.func.has_pure_definition() &&
                     node.func.args().size() >= 3;
                 if (spatially_pure_scatter) {
@@ -176,6 +180,37 @@ void solve_fusion_dp_cuts(const Target &target,
                             spatially_pure_scatter = false;
                             break;
                         }
+                    }
+                }
+                if (spatially_pure_scatter && is_gpu) {
+                    FuncNode *cnode = dag.find_node(node.consumers[0]);
+                    const int64_t b0 = (std::max)(int64_t{1}, node.root_bounds[0].extent_est);
+                    const int64_t b1 = (std::max)(int64_t{1}, node.root_bounds[1].extent_est);
+                    const uint64_t cell_bytes = static_cast<uint64_t>(
+                        (node.estimated_root_bytes + b0 * b1 - 1) / (b0 * b1));
+                    const uint64_t shared_budget =
+                        hw.gpu.threadgroup_memory_bytes > 0 ?
+                            hw.gpu.threadgroup_memory_bytes :
+                            uint64_t{49152};
+                    bool cons_ok =
+                        (cnode != nullptr && cnode->root_bounds.size() == node.root_bounds.size() &&
+                         cell_bytes > 0 && cell_bytes * 64ULL <= shared_budget);
+                    if (cons_ok) {
+                        for (const EdgeFootprint &ef : cnode->incoming_edges) {
+                            if (ef.producer_name == node.name &&
+                                (ef.is_downsample || ef.is_upsample || ef.has_data_dependent_gather)) {
+                                cons_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (cons_ok) {
+                        if (!cnode->is_structural_cut) {
+                            cnode->is_structural_cut = true;
+                            cnode->cut_reason = "scatter_consumer_root";
+                        }
+                    } else {
+                        spatially_pure_scatter = false;
                     }
                 }
                 if (!spatially_pure_scatter) {
@@ -212,7 +247,9 @@ void solve_fusion_dp_cuts(const Target &target,
                 }
                 if (ef.is_upsample) {
                     c_upsamples = true;
-                    has_upsample_octave_change = true;
+                    if (cnode->pyramid_octave != node.pyramid_octave) {
+                        has_upsample_octave_change = true;
+                    }
                     max_upsample_decim = (std::max)(max_upsample_decim, ef.decimation_factor);
                     if (ef.decimation_factor >= 4) {
                         has_coarse_upsample_consumer = true;
@@ -301,8 +338,12 @@ void solve_fusion_dp_cuts(const Target &target,
         }
         if (!node.is_structural_cut && dag.max_pyramid_depth >= tuning.dag.multiscale_min_pyramid_depth &&
             !node.has_slice_independent_pyramid) {
+            const bool is_upsample_half_step_or_wrap =
+                (node.consumers.size() == 1 && node.stages.size() == 1 && !has_gather_consumer &&
+                 (node.is_wrapper ||
+                  (node.incoming_edges.size() == 1 && node.incoming_edges[0].is_upsample)));
             if (is_gpu && has_upsample_octave_change && all_consumers_upsample &&
-                node.consumers.size() <= 2) {
+                node.consumers.size() <= 2 && !is_upsample_half_step_or_wrap) {
                 uint64_t downstream_sh = 0;
                 int downstream_min_oct = node.pyramid_octave;
                 for (const std::string &cname : node.consumers) {
@@ -388,6 +429,94 @@ void solve_fusion_dp_cuts(const Target &target,
             if (max_rdom > tuning.dag.large_reduction_min_rdom_extent * 2 &&
                 node.consumers.size() >= 2) {
                 mark_cut("large_dag_partition");
+            }
+        }
+    }
+
+    // 8. On GPU, split giant non-pyramid stencil subgraphs (>= 22 non-wrapper nodes, e.g.
+    //    `camera_pipe` demosaic+sharpen) at a narrow single-consumer pure midpoint so LLVM/NVPTX
+    //    compiles stay fast (~2-3s instead of >12s) and shared-memory budgets do not overflow.
+    if (is_gpu) {
+        for (int pass = 0; pass < 2; ++pass) {
+            bool any_split = false;
+            std::vector<int> sg_of(static_cast<size_t>(num_nodes), -1);
+            std::vector<int> sg_nontrivial_count(static_cast<size_t>(num_nodes), 0);
+            for (int i = num_nodes - 1; i >= 0; --i) {
+                const FuncNode &fn = dag.nodes[i];
+                if (fn.is_structural_cut) {
+                    sg_of[i] = i;
+                } else if (!fn.consumers.empty()) {
+                    for (const std::string &cname : fn.consumers) {
+                        if (const FuncNode *cn = dag.find_node(cname)) {
+                            if (sg_of[cn->topo_index] >= 0) {
+                                sg_of[i] = sg_of[cn->topo_index];
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (sg_of[i] >= 0 && !fn.is_wrapper && !fn.producers.empty()) {
+                    ++sg_nontrivial_count[sg_of[i]];
+                }
+            }
+            for (int cut_idx = 0; cut_idx < num_nodes; ++cut_idx) {
+                if (sg_nontrivial_count[cut_idx] < 18) {
+                    continue;
+                }
+                std::vector<int> members;
+                for (int i = 0; i < num_nodes; ++i) {
+                    if (sg_of[i] == cut_idx && !dag.nodes[i].is_wrapper && !dag.nodes[i].producers.empty()) {
+                        members.push_back(i);
+                    }
+                }
+                if (members.size() < 18) {
+                    continue;
+                }
+                std::set<int> member_set(members.begin(), members.end());
+                int best_mid = -1;
+                int best_dist = static_cast<int>(members.size());
+                const int target_up = static_cast<int>(members.size() / 2);
+                for (int cand_idx : members) {
+                    const FuncNode &cand = dag.nodes[cand_idx];
+                    if (cand.is_structural_cut || cand.stages.size() != 1 ||
+                        cand.consumers.size() != 1 || cand.root_bounds.size() < 2) {
+                        continue;
+                    }
+                    std::set<int> visited;
+                    std::vector<int> stack = {cand_idx};
+                    while (!stack.empty()) {
+                        const int cur = stack.back();
+                        stack.pop_back();
+                        if (!visited.insert(cur).second) {
+                            continue;
+                        }
+                        for (const std::string &pname : dag.nodes[cur].producers) {
+                            if (const FuncNode *pn = dag.find_node(pname)) {
+                                if (member_set.count(pn->topo_index) > 0) {
+                                    stack.push_back(pn->topo_index);
+                                }
+                            }
+                        }
+                    }
+                    const int up_cnt = static_cast<int>(visited.size());
+                    const int down_cnt = static_cast<int>(members.size()) - up_cnt;
+                    if (up_cnt < 6 || down_cnt < 5) {
+                        continue;
+                    }
+                    const int dist = std::abs(up_cnt - target_up);
+                    if (dist < best_dist) {
+                        best_dist = dist;
+                        best_mid = cand_idx;
+                    }
+                }
+                if (best_mid >= 0) {
+                    dag.nodes[best_mid].is_structural_cut = true;
+                    dag.nodes[best_mid].cut_reason = "gpu_subgraph_partition";
+                    any_split = true;
+                }
+            }
+            if (!any_split) {
+                break;
             }
         }
     }

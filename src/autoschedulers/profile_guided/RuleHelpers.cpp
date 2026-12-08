@@ -477,6 +477,37 @@ bool is_pure_input_boundary_wrapper(const DAGInfo &dag,
     if (node.producers.empty() && node.estimated_root_points > 256) {
         return true;
     }
+    // Derived boundary wrappers (e.g. `BoundaryConditions::repeat_edge` or `select(in_bounds,
+    // input(...), 0)`) contain only index clamping/predicates (`Min`/`Max`/`Select`/`Cast`) and no
+    // floating-point or multiplicative pixel math (`Mul`/`Div`), unlike color conversions (`gray`).
+    if (!node.producers.empty() && node.func.get_contents().defined() && node.func.has_pure_definition()) {
+        bool has_pixel_math = false;
+        for (const Expr &val : node.func.definition().values()) {
+            if (!val.defined()) {
+                continue;
+            }
+            visit_with(
+                val,
+                [&](auto *self, const Mul *op) {
+                    has_pixel_math = true;
+                    (void)op;
+                },
+                [&](auto *self, const Div *op) {
+                    has_pixel_math = true;
+                    (void)op;
+                },
+                [&](auto *self, const Add *op) {
+                    if (op->type.is_float()) {
+                        has_pixel_math = true;
+                        return;
+                    }
+                    self->visit_base(op);
+                });
+            if (has_pixel_math) {
+                return false;
+            }
+        }
+    }
     const FuncNode *cur = &node;
     int64_t chain_ops = alu_ops;
     for (int hop = 0; hop < 4 && cur->producers.size() == 1; ++hop) {

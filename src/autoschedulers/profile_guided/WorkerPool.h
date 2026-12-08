@@ -40,7 +40,8 @@ struct WorkerPoolBatch {
 // Returns std::nullopt when no worker process can be started (callers fall back to in-process).
 std::optional<std::vector<CandidateRunResult>> evaluate_on_worker_pool(const WorkerPoolConfig &config,
                                                                        const WorkerPoolBatch &batch,
-                                                                       double budget_sec);
+                                                                       double budget_sec,
+                                                                       bool enforce_batch_hard_cap = false);
 
 // Starts an autoscheduling run: no compile may outlive `budget_sec` from now.
 void begin_worker_pool_run(double budget_sec);

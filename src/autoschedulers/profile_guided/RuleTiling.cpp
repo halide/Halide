@@ -66,27 +66,35 @@ void apply_gpu_root_tiling(FuncScheduleSpec &spec,
     if (dims.pure_dims.size() >= 3) {
         const int max_c_unroll = (std::min)(gtune.specialize_max_const_extent > 0 ? gtune.specialize_max_const_extent : 4,
                                             reg_unroll_cap);
+        // Allow small trailing channel unrolling (`c <= 4` on 3D RGB/RGBA outputs, or `c <= 2` on
+        // 4D+ stages like bilateral grids/cost pyramids without unrolling 4D batch `b=4` axes) so
+        // each GPU thread evaluates all pixel channels together instead of launching redundant grids.
+        // Coarsening `(cx, cy)` is budgeted below against `reg_unroll_cap / c_ext`.
+        const int64_t back_ext = dims.pure_dims.back().extent_est;
+        const bool allow_back_c_ext =
+            (dims.pure_dims.size() == 3) ? (back_ext >= 2 && back_ext <= max_c_unroll) :
+                                           (back_ext >= 2 && back_ext <= 2);
         const bool specialized_back_c =
-            (node.is_output && dims.pure_dims.size() == 3 &&
+            (dims.pure_dims.size() >= 3 &&
+             (node.is_output || dims.pure_dims[0].extent_est >= 16) &&
              gtune.specialize_max_const_extent > 0 &&
-             dims.pure_dims.back().extent_est >= 2 &&
-             dims.pure_dims.back().extent_est <= max_c_unroll &&
-             dims.pure_dims.back().extent_est * (std::max)(1, gpu_cfg.coarsen_x) * (std::max)(1, gpu_cfg.coarsen_y) <= reg_unroll_cap);
+             allow_back_c_ext);
         if (dims.pure_dims[0].extent_est >= 2 &&
             dims.pure_dims[0].extent_est <= reg_unroll_cap &&
             dims.pure_dims[1].extent_est > dims.pure_dims[0].extent_est * 2) {
             inner_unroll_idx = 0;
             spatial0 = 1;
         } else if (((dims.pure_dims.back().is_constant || node.has_interleaved_output_stride || specialized_back_c) &&
-                    dims.pure_dims.back().extent_est >= 2 &&
-                    dims.pure_dims.back().extent_est <= reg_unroll_cap &&
-                    dims.pure_dims.back().extent_est * (std::max)(1, gpu_cfg.coarsen_x) * (std::max)(1, gpu_cfg.coarsen_y) <= reg_unroll_cap &&
+                    back_ext >= 2 &&
+                    back_ext <= reg_unroll_cap &&
+                    (dims.pure_dims.size() == 3 || back_ext <= 2 || node.has_interleaved_output_stride) &&
                     (node.has_interleaved_output_stride || specialized_back_c || gpu_cfg.coarsen_x > 1))) {
             inner_unroll_idx = static_cast<int>(dims.pure_dims.size()) - 1;
             spatial0 = 0;
         } else if (dims.pure_dims.size() >= 4 &&
                    !node.producers.empty() &&
-                   !(gpu_cfg.rdom_strategy == RDomStrategy::RegisterAccum && node.is_output) &&
+                   !node.is_output &&
+                   num_func_stages(node) == 1 &&
                    dims.pure_dims.back().extent_est >= 2 &&
                    dims.pure_dims.back().extent_est <= gtune.small_rvar_unroll_product_cap) {
             // Keep bounded trailing channel axis inside GPUThread whenever the leading 3D spatial
@@ -170,19 +178,39 @@ void apply_gpu_root_tiling(FuncScheduleSpec &spec,
         bx /= 2;
     }
 
+    const bool scatter_consumer_root = (node.cut_reason == "scatter_consumer_root");
+    if (scatter_consumer_root) {
+        // Host a spatially-pure scatter producer (e.g. `histogram`) in `GPUShared` once per `(x, y)` CTA
+        // by capping the CTA to <= 64-128 threads without `(cx, cy)` dilation and keeping outer `z` serial.
+        while (bx * by > 128 && by > 2) {
+            by /= 2;
+        }
+        while (bx * by > 128 && bx > 2) {
+            bx /= 2;
+        }
+    }
+
     const bool is_contraction_epilogue =
-        (gpu_cfg.rdom_strategy == RDomStrategy::RegisterAccum && !node.producers.empty());
+        (gpu_cfg.rdom_strategy == RDomStrategy::RegisterAccum &&
+         node.preferred_reuse_lane_dim >= 0 &&
+         !node.producers.empty());
     const int gpu_acc_cap = clamp_int(
         static_cast<int>(std::floor(0.75 *
                                     (hw.gpu.max_registers_per_thread > 0 ?
                                          (std::min)(96, hw.gpu.max_registers_per_thread) :
                                          64))),
         4, 64);
-    const int eff_coarsen_cap = is_contraction_epilogue ? gpu_acc_cap : reg_unroll_cap;
-    const int cx = (gpu_cfg.coarsen_x > 1 && dx.extent_est >= bx * gpu_cfg.coarsen_x * 2) ?
-                       (std::min)(gpu_cfg.coarsen_x, eff_coarsen_cap) :
+    const int base_coarsen_cap = is_contraction_epilogue ? gpu_acc_cap : reg_unroll_cap;
+    const int c_unroll = (inner_unroll_idx >= 0) ?
+                             static_cast<int>((std::max)(int64_t{1}, dims.pure_dims[inner_unroll_idx].extent_est)) :
+                             1;
+    const int capped_base = (c_unroll >= 4) ? (std::min)(8, base_coarsen_cap) : base_coarsen_cap;
+    const int eff_coarsen_cap = (std::max)(1, capped_base / c_unroll);
+    const int cx_max = is_contraction_epilogue ? eff_coarsen_cap : (std::min)(4, eff_coarsen_cap);
+    const int cx = (!scatter_consumer_root && gpu_cfg.coarsen_x > 1 && dx.extent_est >= bx * gpu_cfg.coarsen_x * 2) ?
+                       (std::min)(gpu_cfg.coarsen_x, cx_max) :
                        1;
-    const int cy = (gpu_cfg.coarsen_y > 1 && dy.extent_est >= by * gpu_cfg.coarsen_y * 2) ?
+    const int cy = (!scatter_consumer_root && gpu_cfg.coarsen_y > 1 && dy.extent_est >= by * gpu_cfg.coarsen_y * 2) ?
                        (std::min)(gpu_cfg.coarsen_y, (std::max)(1, eff_coarsen_cap / cx)) :
                        1;
 
@@ -272,10 +300,20 @@ void apply_gpu_root_tiling(FuncScheduleSpec &spec,
 
     st.reorder_vars.push_back(tx_var);
     st.reorder_vars.push_back(ty_var);
-    st.reorder_vars.push_back(bx_var);
-    st.reorder_vars.push_back(by_var);
-    for (const std::string &ev : extra_outer) {
-        st.reorder_vars.push_back(ev);
+    if (scatter_consumer_root) {
+        // Keep higher dims (`z`) inside `(bx_var, by_var)` so a `ComputeAt(..., bx_var)` scatter
+        // producer (`histogram`) executes once per `(x, y)` CTA inside `GPUShared`.
+        for (const std::string &ev : extra_outer) {
+            st.reorder_vars.push_back(ev);
+        }
+        st.reorder_vars.push_back(bx_var);
+        st.reorder_vars.push_back(by_var);
+    } else {
+        st.reorder_vars.push_back(bx_var);
+        st.reorder_vars.push_back(by_var);
+        for (const std::string &ev : extra_outer) {
+            st.reorder_vars.push_back(ev);
+        }
     }
 
     const LoopAnnotation tx_ann =
@@ -288,16 +326,18 @@ void apply_gpu_root_tiling(FuncScheduleSpec &spec,
     st.bindings.push_back({by_var, LoopAnnotation::GPUBlock, false});
 
     // GPU backends support at most 3 `gpu_blocks` dimensions; fuse extra outer dims beyond Z.
-    if (extra_outer.size() == 1) {
-        st.bindings.push_back({extra_outer[0], LoopAnnotation::GPUBlock, false});
-    } else if (extra_outer.size() >= 2) {
-        std::string cur = extra_outer[0];
-        for (size_t i = 1; i < extra_outer.size(); ++i) {
-            std::string fz = make_unique_var("pg_bz", used_vars);
-            st.fuses.push_back({cur, extra_outer[i], fz});
-            cur = fz;
+    if (!scatter_consumer_root) {
+        if (extra_outer.size() == 1) {
+            st.bindings.push_back({extra_outer[0], LoopAnnotation::GPUBlock, false});
+        } else if (extra_outer.size() >= 2) {
+            std::string cur = extra_outer[0];
+            for (size_t i = 1; i < extra_outer.size(); ++i) {
+                std::string fz = make_unique_var("pg_bz", used_vars);
+                st.fuses.push_back({cur, extra_outer[i], fz});
+                cur = fz;
+            }
+            st.bindings.push_back({cur, LoopAnnotation::GPUBlock, false});
         }
-        st.bindings.push_back({cur, LoopAnnotation::GPUBlock, false});
     }
 
     spec.tile_x = bx * cx;
@@ -699,7 +739,17 @@ void apply_cpu_root_tiling(FuncScheduleSpec &spec,
         } else if (cpu_cfg.tile_x > sel.v_lanes &&
                    vec_dim.extent_est >= static_cast<int64_t>(cpu_cfg.tile_x) * 2) {
             const int align_x = std::lcm(sel.v_lanes, qx);
-            const int tx_l2 = ((cpu_cfg.tile_x + align_x - 1) / align_x) * align_x;
+            int eff_tile_x = cpu_cfg.tile_x;
+            // On internal checkpoints with halo expansion (`w + apron`), absorb <= 25% boundary
+            // sliver into the task width so `ceil(ext / tx)` avoids adding an extra sliver wave.
+            if (!node.is_output && eff_tile_x >= 128) {
+                const int64_t nx_fit = vec_dim.extent_est / eff_tile_x;
+                const int64_t rem_x = vec_dim.extent_est - nx_fit * eff_tile_x;
+                if (nx_fit >= 2 && rem_x > 0 && rem_x * 4 <= nx_fit * eff_tile_x) {
+                    eff_tile_x = static_cast<int>((vec_dim.extent_est + nx_fit - 1) / nx_fit);
+                }
+            }
+            const int tx_l2 = ((eff_tile_x + align_x - 1) / align_x) * align_x;
             tx_outer_used = tx_l2;
             std::string xtile = make_unique_var("pg_xtile", used_vars);
             std::string xti = make_unique_var("pg_xti", used_vars);
@@ -758,8 +808,16 @@ void apply_cpu_root_tiling(FuncScheduleSpec &spec,
     if (y_idx >= 0) {
         const DimBound &dy = dims.pure_dims[y_idx];
         int req_ty = (std::max)(1, cpu_cfg.tile_y);
-        // Ensure enough outer parallel tasks (`>= 3x` hardware threads) for work-stealing and
-        // multi-CCD L3 balance whenever splitting `dy` finer leaves >= `min_parallel_work_ops` per task.
+        if (!node.is_output && req_ty >= 128 && dy.extent_est > req_ty * 2) {
+            const int64_t ny_fit = dy.extent_est / req_ty;
+            const int64_t rem_y = dy.extent_est - ny_fit * req_ty;
+            if (ny_fit >= 2 && rem_y > 0 && rem_y * 4 <= ny_fit * req_ty) {
+                req_ty = static_cast<int>((dy.extent_est + ny_fit - 1) / ny_fit);
+            }
+        }
+        // Ensure enough outer parallel tasks for work-stealing and multi-CCD L3 balance whenever
+        // splitting `dy` finer leaves >= `min_parallel_work_ops` per task; preserve exact 1-wave
+        // 2D sliding-window grids (`cur_tasks == eff_threads`) so warm-up recompute does not double.
         const int eff_threads_y = (std::max)(1, hw.core_topology.effective_threads());
         const int64_t x_tile_trips = (tx_outer_used > 0) ?
                                          ((vec_dim.extent_est + tx_outer_used - 1) / tx_outer_used) :
@@ -775,7 +833,11 @@ void apply_cpu_root_tiling(FuncScheduleSpec &spec,
                                                outer_extra_trips * (std::max)(int64_t{1}, dims.pure_dims[i].extent_est));
             }
             const int64_t cur_tasks = ((dy.extent_est + req_ty - 1) / req_ty) * outer_extra_trips;
-            const int64_t target_tasks = static_cast<int64_t>(eff_threads_y) * 2;
+            const bool exact_2d_wave =
+                (tx_outer_used > 0 && cur_tasks >= eff_threads_y && (cur_tasks % eff_threads_y) == 0);
+            const int64_t target_tasks = exact_2d_wave ?
+                                             static_cast<int64_t>(eff_threads_y) :
+                                             static_cast<int64_t>(eff_threads_y) * 2;
             if (cur_tasks < target_tasks &&
                 total_node_work_ops(node) >= target_tasks * gtune.min_parallel_work_ops) {
                 const int64_t max_ty_for_slack = (std::max)(int64_t{16},

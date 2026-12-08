@@ -2139,7 +2139,8 @@ std::vector<CandidateRunResult> evaluate_candidates_batch(
     const PGASOptions &options,
     bool collect_profile_counters,
     double total_timeout_sec,
-    int isolated_subgraph_id) {
+    int isolated_subgraph_id,
+    bool enforce_batch_hard_cap) {
     std::vector<CandidateRunResult> results(candidates.size());
     if (candidates.empty()) {
         return results;
@@ -2248,7 +2249,7 @@ std::vector<CandidateRunResult> evaluate_candidates_batch(
         pool_config.exec_timeout_sec = options.tuning.search.worker_per_cand_max_sec;
 
         std::optional<std::vector<CandidateRunResult>> pooled =
-            evaluate_on_worker_pool(pool_config, batch, batch_timer.remaining_sec());
+            evaluate_on_worker_pool(pool_config, batch, batch_timer.remaining_sec(), enforce_batch_hard_cap);
         if (pooled.has_value()) {
             return std::move(*pooled);
         }

@@ -405,26 +405,46 @@ public:
 
     std::optional<std::vector<CandidateRunResult>> evaluate(const WorkerPoolConfig &config,
                                                             const WorkerPoolBatch &batch,
-                                                            double budget_sec) {
+                                                            double budget_sec,
+                                                            bool enforce_batch_hard_cap) {
         std::lock_guard<std::mutex> api_lock(api_mutex_);
         configure(config);
 
         Batch b{batch, std::vector<CandidateRunResult>(batch.requests.size()),
                 std::vector<bool>(batch.requests.size(), false), compile_sec_[batch.pipeline_key]};
         const Clock::time_point batch_deadline = after_sec(budget_sec);
-        // A compile is only started when the observed compile time says it fits in the batch, and
-        // once started it may finish past the batch deadline (never past the run's): killing it would
-        // throw the work away. The batch therefore overruns by at most one compile.
+        // Only batches that explicitly reserve budget for downstream phases (Phase 3b protecting
+        // Phase 3c) enforce `batch_cap` against `hard_deadline`; Phase 3a/3c/4 allow an in-flight
+        // compile to finish up to `run_deadline_` so slow first waves are never aborted early.
+        const Clock::time_point batch_cap = batch_deadline + std::chrono::milliseconds(2000);
         const Clock::time_point hard_deadline =
-            run_deadline_.has_value() ? (std::max)(*run_deadline_, batch_deadline) : batch_deadline;
-        auto may_start = [&]() {
-            const Clock::time_point now = Clock::now();
-            return now < batch_deadline &&
-                   (b.compile_sec.empty() || now + to_duration(median(b.compile_sec)) <= batch_deadline);
-        };
-
+            run_deadline_.has_value() ?
+                ((enforce_batch_hard_cap && batch_cap + std::chrono::milliseconds(2000) < *run_deadline_) ?
+                     batch_cap :
+                     (std::max)(*run_deadline_, batch_deadline)) :
+                batch_deadline;
+        // Allow ready workers a bounded +2.5s grace window past `batch_deadline` only on short
+        // micro-batches (`budget_sec < 6.0`), so small Phase 3b GPU batches never overrun by 8-10s
+        // while full-pipeline Phase 3a/3c batches never discard an already-compiled candidate.
+        const Clock::time_point timing_deadline =
+            (budget_sec < 6.0) ?
+                (std::min)(hard_deadline, batch_deadline + std::chrono::milliseconds(2500)) :
+                hard_deadline;
         active_.assign(workers_.size(), std::nullopt);
         size_t next = 0;
+        auto may_start = [&]() {
+            const Clock::time_point now = Clock::now();
+            if (now >= batch_deadline) {
+                return false;
+            }
+            // Always allow the first candidate in a non-empty batch to launch when it fits inside
+            // the overall run deadline, so a slightly conservative batch_deadline never aborts in 0 ms.
+            if (next == 0) {
+                return true;
+            }
+            return b.compile_sec.empty() || now + to_duration(median(b.compile_sec)) <= batch_deadline;
+        };
+
         while (true) {
             for (size_t w = 0; w < workers_.size() && next < b.spec.requests.size() && may_start(); ++w) {
                 if (active_[w].has_value()) {
@@ -458,7 +478,7 @@ public:
                 }
                 break;
             }
-            on_event(ev, b, config, hard_deadline);
+            on_event(ev, b, config, timing_deadline);
         }
 
         for (size_t i = 0; i < b.results.size(); ++i) {
@@ -741,11 +761,12 @@ WorkerPool &global_pool() {
 
 std::optional<std::vector<CandidateRunResult>> evaluate_on_worker_pool(const WorkerPoolConfig &config,
                                                                        const WorkerPoolBatch &batch,
-                                                                       double budget_sec) {
+                                                                       double budget_sec,
+                                                                       bool enforce_batch_hard_cap) {
     if (batch.requests.empty()) {
         return std::vector<CandidateRunResult>{};
     }
-    return global_pool().evaluate(config, batch, budget_sec);
+    return global_pool().evaluate(config, batch, budget_sec, enforce_batch_hard_cap);
 }
 
 void begin_worker_pool_run(double budget_sec) {

@@ -400,6 +400,12 @@ void enumerate_gpu_subgraph_candidates(const DAGInfo &dag,
                 sh_cfg.rvar_chunk = gtune.rvar_stage_chunk_size;
                 run_gpu_cfg(sh_cfg, lvl == DominanceLatticeLevel::OuterTileComputeAt);
 
+                if (ch.has_stencil_edges && lvl == DominanceLatticeLevel::OuterTileComputeAt && t == 0) {
+                    GPUCandidateConfig cwith_sh = sh_cfg;
+                    cwith_sh.enable_compute_with = true;
+                    run_gpu_cfg(cwith_sh, /*priority=*/true);
+                }
+
                 if (gtune.enable_gpu_shared_async && target.has_feature(Target::CUDA) &&
                     target.get_cuda_capability_lower_bound() >= 80 &&
                     lvl == DominanceLatticeLevel::OuterTileComputeAt && t == 0) {
@@ -677,6 +683,24 @@ void enumerate_cpu_subgraph_candidates(const DAGInfo &dag,
     }
     if (ch.rep_ext_y > 1) {
         y_2d_span.push_back(static_cast<int>((std::min)(int64_t{4096}, ch.rep_ext_y)));
+    }
+    // Synthesize a core-balanced 1-task-per-core 2D grid (`w/4 x h/(cores/4)`) on large 2D spatial
+    // pipelines so multi-stage stencils minimize horizontal apron recomputation and task overhead.
+    if (ch.rep_ext_x >= 512 && ch.rep_ext_y >= 512 && eff_threads >= 8) {
+        const int nx = 4;
+        const int ny = (std::max)(2, eff_threads / nx);
+        const int tx_core = ((static_cast<int>(ch.rep_ext_x) / nx + natural_v - 1) / natural_v) * natural_v;
+        const int ty_core = (std::max)(16, static_cast<int>(ch.rep_ext_y) / ny);
+        if (tx_core >= natural_v * 4 && static_cast<int64_t>(tx_core) * 2 <= ch.rep_ext_x) {
+            CPUCandidateConfig core_cfg;
+            core_cfg.lattice_level = DominanceLatticeLevel::SlidingRing;
+            core_cfg.tile_x = tx_core;
+            core_cfg.tile_y = ty_core;
+            core_cfg.vec_width_mult = 1;
+            core_cfg.inner_permute_non_stride1 = ch.has_multi_pure_dims;
+            core_cfg.fuse_outer_parallel = true;
+            run_cpu_cfg(core_cfg, /*priority=*/true);
+        }
     }
     for (int tx : tx_2d_span) {
         if (tx <= natural_v * 2 || static_cast<int64_t>(tx) * 2 > ch.rep_ext_x) {

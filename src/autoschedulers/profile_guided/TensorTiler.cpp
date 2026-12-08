@@ -127,10 +127,15 @@ TensorTilePlan solve_gpu_nd_contraction_plan(const FuncNode &node,
                     const bool div1 = (sp1 < 0) || ((ext1 % cta1) == 0);
                     int score = (cand_cx * cand_cy) * 16 + (cand_wy * cand_wz) * 8;
                     if (thr_prod == target_cta_threads) score += 192;
-                    if (div0 && div1) score += 128;
+                    if (div0 && div1) score += 512;
                     else if (div0 || div1)
-                        score += 32;
-                    if (cand_cx == gpu_cfg.coarsen_x && cand_cy == gpu_cfg.coarsen_y) score += 48;
+                        score += 64;
+                    // Honor the candidate config's requested `(coarsen_x, coarsen_y)` among divisible
+                    // tiles so the tournament evaluates distinct `(2x2)`, `(4x4)`, and 1-warp `(5x5)`
+                    // register tiles instead of collapsing every configuration onto `5x5`.
+                    if (gpu_cfg.coarsen_x > 1 && cand_cx == gpu_cfg.coarsen_x) score += 128;
+                    if (gpu_cfg.coarsen_y > 1 && cand_cy == gpu_cfg.coarsen_y) score += 128;
+                    if (cand_cx == 5 && cand_cy == 5 && cand_wy * cand_wz > 1) score -= 256;
                     if (score > best_score) {
                         best_score = score;
                         best_wy = cand_wy;
