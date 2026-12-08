@@ -103,37 +103,6 @@ struct BoundExtentSpec {
     int extent = 0;
 };
 
-struct SharedStageInSpec {
-    bool enabled = false;
-    std::string consumer_func;
-    std::string compute_at_func;
-    std::string compute_at_var;
-    std::string compute_with_peer_func;
-    MemoryType memory_type = MemoryType::GPUShared;
-    int bx = 16;
-    int by = 16;
-    int vec_lanes = 1;
-    int align_modulus = 0;
-    uint64_t est_shared_bytes = 0;
-    bool stage_loads_in_registers = false;
-    std::string reg_compute_at_var;
-    int reg_vec_lanes = 1;
-    int reg_unroll_x = 1;
-    int reg_unroll_y = 1;
-};
-
-struct CloneInSpec {
-    std::string consumer_func;  // Direct AST caller passed to `Func::clone_in(consumer)`
-    std::string anchor_func;    // Realized ancestor `Func` hosting `compute_at` / `store_at` (empty => `consumer_func`)
-    std::string compute_at_var;
-    std::string store_at_var;
-    bool hoist_storage = false;
-    MemoryType memory_type = MemoryType::Auto;
-    int vec_lanes = 1;
-    int bx = 16;
-    int by = 16;
-};
-
 struct DimSpecializationSpec {
     int dim_index = 0;
     int64_t min_val = 0;
@@ -187,6 +156,13 @@ struct VirtualStageSpec {
     int reg_unroll_y = 1;
     std::vector<BoundExtentSpec> bound_extents;
     std::vector<StageScheduleSpec> stages;
+
+    std::string effective_anchor_func() const {
+        if (!anchor_func.empty()) {
+            return anchor_func;
+        }
+        return !consumer_funcs.empty() ? consumer_funcs[0] : std::string{};
+    }
 };
 
 struct FuncScheduleSpec {
@@ -209,8 +185,6 @@ struct FuncScheduleSpec {
     int align_modulus = 0;
     std::vector<BoundExtentSpec> bound_extents;
     std::optional<StorageFoldSpec> fold_storage;
-    SharedStageInSpec shared_stage_in;
-    std::vector<CloneInSpec> clone_in_specs;
     std::vector<VirtualStageSpec> virtual_nodes;
     std::vector<DimSpecializationSpec> specializations;
     std::vector<ParamGuardSpec> param_guards;

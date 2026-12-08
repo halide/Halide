@@ -72,12 +72,14 @@ add_executable(
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/PGASDecisionLog.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/PGASOptions.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/PGASTuningConfig.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/RemoteHook.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/RuleGenerator.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/RuleHelpers.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/RuleLegality.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/RulePlacement.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/RuleReduction.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/RuleTiling.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/SandboxedRunner.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/ScheduleCache.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/ScheduleEmitter.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/ScheduleGraph.cpp
@@ -86,12 +88,13 @@ add_executable(
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/SurrogateModel.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/TensorTiler.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/TraceAnalyzer.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/WorkerPool.cpp
 )
 target_include_directories(
     profile_guided_test_units
     PRIVATE ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided
 )
-target_link_libraries(profile_guided_test_units PRIVATE Halide::Plugin)
+target_link_libraries(profile_guided_test_units PRIVATE Halide::Plugin Halide::Tools)
 
 add_halide_test(profile_guided_test_units GROUPS profile_guided autoschedulers_cpu)
 

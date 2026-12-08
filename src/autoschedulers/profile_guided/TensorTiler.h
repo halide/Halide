@@ -89,7 +89,7 @@ bool apply_cpu_nd_channel_first_tiling(FuncScheduleSpec &spec,
 // Attaches paired `GPUShared` / `GPUSharedAsync` `.in()` staging (with `compute_with` barrier
 // fusion and optional 128-bit `float4` vector loads) across ALL `RVar`-indexed external/root
 // operands feeding a multi-warp contraction stage `cnode`.
-// Side effects: Mutates producer `shared_stage_in` / `virtual_nodes` in `tree` and `active_shared_bytes`.
+// Side effects: Mutates producer `virtual_nodes` (`WrapEdge`) in `tree` and `active_shared_bytes`.
 void stage_contraction_operands_in_shared(ScheduleTree &tree,
                                           const DAGInfo &dag,
                                           const FuncNode &cnode,

@@ -1138,15 +1138,12 @@ ScheduleTree graft_subgraph_schedules(const DAGInfo &dag,
             if (!ext_src) {
                 continue;
             }
-            if (!grafted.funcs[ext_idx].shared_stage_in.enabled &&
-                ext_src->shared_stage_in.enabled &&
-                sg_names.count(ext_src->shared_stage_in.consumer_func) > 0) {
-                grafted.funcs[ext_idx].shared_stage_in = ext_src->shared_stage_in;
-            }
             for (const VirtualStageSpec &vn : ext_src->virtual_nodes) {
-                if (vn.kind == VirtualNodeKind::WrapEdge &&
-                    !vn.anchor_func.empty() && sg_names.count(vn.anchor_func) > 0) {
-                    grafted.funcs[ext_idx].virtual_nodes.push_back(vn);
+                if (vn.kind == VirtualNodeKind::WrapEdge) {
+                    const std::string eff_anc = vn.effective_anchor_func();
+                    if (!eff_anc.empty() && sg_names.count(eff_anc) > 0) {
+                        grafted.funcs[ext_idx].virtual_nodes.push_back(vn);
+                    }
                 }
             }
         }
@@ -1157,16 +1154,21 @@ ScheduleTree graft_subgraph_schedules(const DAGInfo &dag,
         FuncScheduleSpec &spec = grafted.funcs[i];
         spec.func_index = i;
         spec.func_name = dag.nodes[i].name;
-        if (spec.shared_stage_in.enabled) {
-            FuncScheduleSpec probe = spec;
-            probe.placement = PlacementKind::ComputeAt;
-            probe.compute_at_func = spec.shared_stage_in.compute_at_func.empty() ?
-                                        spec.shared_stage_in.consumer_func :
-                                        spec.shared_stage_in.compute_at_func;
-            probe.compute_at_var = spec.shared_stage_in.compute_at_var;
-            if (!has_valid_grafted_compute_at_target(dag, grafted, probe)) {
-                spec.shared_stage_in = SharedStageInSpec{};
+        if (!spec.virtual_nodes.empty()) {
+            std::vector<VirtualStageSpec> kept_vn;
+            for (const VirtualStageSpec &vn : spec.virtual_nodes) {
+                if (vn.kind == VirtualNodeKind::WrapEdge) {
+                    FuncScheduleSpec probe = spec;
+                    probe.placement = PlacementKind::ComputeAt;
+                    probe.compute_at_func = vn.effective_anchor_func();
+                    probe.compute_at_var = vn.compute_at_var;
+                    if (!has_valid_grafted_compute_at_target(dag, grafted, probe)) {
+                        continue;
+                    }
+                }
+                kept_vn.push_back(vn);
             }
+            spec.virtual_nodes = std::move(kept_vn);
         }
         if (spec.placement != PlacementKind::ComputeAt &&
             spec.placement != PlacementKind::StoreAtComputeAt) {

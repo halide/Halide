@@ -984,8 +984,9 @@ void adapt_gpu_shared_in_threads(const FuncNode &node,
 }
 
 // Extension 4 (`MemoryType::GPUSharedAsync` `cp.async` Legality Verifier).
-// Approach: Upgrades a `SharedStageInSpec` from `MemoryType::GPUShared` to `MemoryType::GPUSharedAsync`
-//   on CUDA `sm_80+` only when all `CodeGen_PTX_Dev::codegen_async_copy` preconditions hold:
+// Approach: Upgrades a `VirtualStageSpec` (`WrapEdge`) from `MemoryType::GPUShared` to
+//   `MemoryType::GPUSharedAsync` on CUDA `sm_80+` only when all `CodeGen_PTX_Dev::codegen_async_copy`
+//   preconditions hold:
 //   (1) `target` has CUDA capability >= 80 and `gpu_cfg.use_async_shared_copy` is enabled;
 //   (2) `node` is a single-tuple global-memory source (`ComputeRoot` internal allocation, or a pure
 //       raw `Call::Image` wrapper with identity pure-variable arguments and constant-one predicate);
@@ -999,7 +1000,7 @@ void try_upgrade_to_gpu_shared_async(const FuncNode &node,
                                      const Target &target,
                                      const GPUCandidateConfig &gpu_cfg,
                                      const GrammarTuningConfig &gtune,
-                                     SharedStageInSpec &ss) {
+                                     VirtualStageSpec &ss) {
     if (!gtune.enable_gpu_shared_async || !gpu_cfg.use_async_shared_copy ||
         !target.has_feature(Target::CUDA) || target.get_cuda_capability_lower_bound() < 80 ||
         node.num_tuple_elements != 1 || node.has_boundary_clamp_select || is_extern_func(node)) {
@@ -1074,8 +1075,9 @@ void try_attach_register_load_stage_in(const FuncNode &node,
                                        const FuncNode &cnode,
                                        const FuncScheduleSpec &cspec,
                                        const GrammarTuningConfig &gtune,
-                                       SharedStageInSpec &ss) {
-    if (!gtune.enable_two_level_in_staging || !ss.enabled || node.num_tuple_elements != 1) {
+                                       VirtualStageSpec &ss) {
+    if (!gtune.enable_two_level_in_staging || ss.kind != VirtualNodeKind::WrapEdge ||
+        node.num_tuple_elements != 1) {
         return;
     }
     // On GPU, `pg_in` ALREADY resides in on-chip `GPUShared`/`GPUSharedAsync` SRAM (4-cycle `LDS`
@@ -1100,7 +1102,7 @@ void try_attach_register_load_stage_in(const FuncNode &node,
             has_2d_stencil_window = true;
         }
     }
-    const std::string eff_anchor_fn = ss.compute_at_func.empty() ? ss.consumer_func : ss.compute_at_func;
+    const std::string eff_anchor_fn = ss.effective_anchor_func();
     if (rvar_indexes_dim0) {
         for (const StageScheduleSpec &cst : cspec.stages) {
             if (cst.stage_index < 1) {
@@ -1342,28 +1344,30 @@ void place_producer_on_gpu_lattice(PlacementState &state,
                 }
                 if (anchor_node != nullptr && has_cross_thread_sharing) {
                     spec.placement = PlacementKind::ComputeInline;
-                    spec.shared_stage_in.enabled = true;
-                    spec.shared_stage_in.consumer_func = cnode.name;
-                    spec.shared_stage_in.compute_at_func = anchor_node->name;
-                    spec.shared_stage_in.compute_at_var = lcp[rvar_cand.lcp_pos].var_name;
-                    spec.shared_stage_in.memory_type = MemoryType::GPUShared;
+                    VirtualStageSpec vn;
+                    vn.kind = VirtualNodeKind::WrapEdge;
+                    vn.consumer_funcs.push_back(cnode.name);
+                    vn.anchor_func = anchor_node->name;
+                    vn.compute_at_var = lcp[rvar_cand.lcp_pos].var_name;
+                    vn.memory_type = MemoryType::GPUShared;
                     const int64_t p_e0 = !rvar_cand.box_extents.empty() ? rvar_cand.box_extents[0] : 1;
                     adapt_gpu_shared_in_threads(
                         node, target, hw, p_e0, eff_gpu_cfg.bx, eff_gpu_cfg.by,
-                        spec.shared_stage_in.bx, spec.shared_stage_in.by, spec.shared_stage_in.vec_lanes);
-                    spec.shared_stage_in.align_modulus = compute_coprime_stride_modulus(
+                        vn.bx, vn.by, vn.vec_lanes);
+                    vn.align_modulus = compute_coprime_stride_modulus(
                         node, rvar_cand.box_extents, /*is_gpu_shared=*/true,
-                        spec.shared_stage_in.vec_lanes, hw, gtune);
-                    spec.shared_stage_in.est_shared_bytes = rvar_cand.box_bytes;
+                        vn.vec_lanes, hw, gtune);
+                    vn.est_bytes = rvar_cand.box_bytes;
                     const FuncNode &const_ref_node =
                         (!anchor_node->root_bounds.empty() && anchor_node->root_bounds[0].is_constant) ?
                             *anchor_node :
                             dag.nodes[common_root_host];
                     try_upgrade_to_gpu_shared_async(
                         node, const_ref_node, PlacementKind::ComputeInline, rvar_cand.box_extents,
-                        target, eff_gpu_cfg, gtune, spec.shared_stage_in);
+                        target, eff_gpu_cfg, gtune, vn);
                     try_attach_register_load_stage_in(
-                        node, cnode, tree.funcs[cnode.topo_index], gtune, spec.shared_stage_in);
+                        node, cnode, tree.funcs[cnode.topo_index], gtune, vn);
+                    spec.virtual_nodes.push_back(std::move(vn));
                     state.active_shared_per_root[common_root_host] += rvar_cand.box_bytes;
                     return;
                 }
@@ -1642,24 +1646,26 @@ void place_producer_on_gpu_lattice(PlacementState &state,
         const FuncNode &cnode = dag.nodes[read_sites[0].first];
         const FuncNode *anchor_node = dag.find_node(lcp[innermost_block_pos].func_name);
         if (anchor_node != nullptr) {
-            spec.shared_stage_in.enabled = true;
-            spec.shared_stage_in.consumer_func = cnode.name;
-            spec.shared_stage_in.compute_at_func = anchor_node->name;
-            spec.shared_stage_in.compute_at_var = lcp[innermost_block_pos].var_name;
-            spec.shared_stage_in.memory_type = MemoryType::GPUShared;
+            VirtualStageSpec vn;
+            vn.kind = VirtualNodeKind::WrapEdge;
+            vn.consumer_funcs.push_back(cnode.name);
+            vn.anchor_func = anchor_node->name;
+            vn.compute_at_var = lcp[innermost_block_pos].var_name;
+            vn.memory_type = MemoryType::GPUShared;
             const int64_t p_e0 = !prop_outer_box.empty() ? prop_outer_box[0] : 1;
             adapt_gpu_shared_in_threads(
                 node, target, hw, p_e0, eff_gpu_cfg.bx, eff_gpu_cfg.by,
-                spec.shared_stage_in.bx, spec.shared_stage_in.by, spec.shared_stage_in.vec_lanes);
-            spec.shared_stage_in.align_modulus = compute_coprime_stride_modulus(
+                vn.bx, vn.by, vn.vec_lanes);
+            vn.align_modulus = compute_coprime_stride_modulus(
                 node, prop_outer_box, /*is_gpu_shared=*/true,
-                spec.shared_stage_in.vec_lanes, hw, gtune);
-            spec.shared_stage_in.est_shared_bytes = outer_box_bytes;
+                vn.vec_lanes, hw, gtune);
+            vn.est_bytes = outer_box_bytes;
             try_upgrade_to_gpu_shared_async(
                 node, *anchor_node, spec.placement, prop_outer_box,
-                target, eff_gpu_cfg, gtune, spec.shared_stage_in);
+                target, eff_gpu_cfg, gtune, vn);
             try_attach_register_load_stage_in(
-                node, cnode, tree.funcs[cnode.topo_index], gtune, spec.shared_stage_in);
+                node, cnode, tree.funcs[cnode.topo_index], gtune, vn);
+            spec.virtual_nodes.push_back(std::move(vn));
             state.active_shared_per_root[common_root_host] += outer_box_bytes;
         }
     }
@@ -1759,15 +1765,19 @@ void place_producer_on_cpu_lattice(PlacementState &state,
             const FuncNode &cnode = dag.nodes[read_sites[0].first];
             if (cnode.name == lcp[rvar_cand.lcp_pos].func_name) {
                 spec.placement = PlacementKind::ComputeInline;
-                spec.shared_stage_in.enabled = true;
-                spec.shared_stage_in.consumer_func = cnode.name;
-                spec.shared_stage_in.compute_at_var = lcp[rvar_cand.lcp_pos].var_name;
-                spec.shared_stage_in.memory_type = MemoryType::Stack;
-                spec.shared_stage_in.vec_lanes = natural_vector_lanes(node, target, hw);
-                spec.shared_stage_in.align_modulus = compute_coprime_stride_modulus(
+                VirtualStageSpec vn;
+                vn.kind = VirtualNodeKind::WrapEdge;
+                vn.consumer_funcs.push_back(cnode.name);
+                vn.anchor_func = cnode.name;
+                vn.compute_at_var = lcp[rvar_cand.lcp_pos].var_name;
+                vn.memory_type = MemoryType::Stack;
+                vn.hoist_storage = false;
+                vn.vec_lanes = natural_vector_lanes(node, target, hw);
+                vn.align_modulus = compute_coprime_stride_modulus(
                     node, rvar_cand.box_extents, /*is_gpu_shared=*/false,
-                    spec.shared_stage_in.vec_lanes, hw, gtune);
-                spec.shared_stage_in.est_shared_bytes = rvar_cand.box_bytes;
+                    vn.vec_lanes, hw, gtune);
+                vn.est_bytes = rvar_cand.box_bytes;
+                spec.virtual_nodes.push_back(std::move(vn));
                 return;
             }
         }
@@ -2226,7 +2236,7 @@ bool try_split_disjoint_consumer_cones(PlacementState &state,
 
     const bool is_gpu = target.has_gpu_feature();
     const uint64_t root_bytes = static_cast<uint64_t>((std::max)(int64_t{1}, node.estimated_root_bytes));
-    std::vector<CloneInSpec> clones;
+    std::vector<VirtualStageSpec> clones;
     clones.reserve(m - 1);
 
     for (size_t j = 0; j < m; ++j) {
@@ -2327,8 +2337,9 @@ bool try_split_disjoint_consumer_cones(PlacementState &state,
             if (direct_caller.empty()) {
                 return false;
             }
-            CloneInSpec ci;
-            ci.consumer_func = std::move(direct_caller);
+            VirtualStageSpec ci;
+            ci.kind = VirtualNodeKind::SplitCone;
+            ci.consumer_funcs.push_back(std::move(direct_caller));
             ci.anchor_func = dag.nodes[c_idx].name;
             ci.compute_at_var = cpath[anchor_pos].var_name;
             ci.memory_type = is_gpu ? MemoryType::GPUShared : MemoryType::Auto;
@@ -2340,7 +2351,9 @@ bool try_split_disjoint_consumer_cones(PlacementState &state,
         }
     }
 
-    tree.funcs[idx].clone_in_specs = std::move(clones);
+    for (VirtualStageSpec &vn : clones) {
+        tree.funcs[idx].virtual_nodes.push_back(std::move(vn));
+    }
     read_sites = collect_effective_read_sites(dag, tree, idx);
     return !read_sites.empty();
 }
@@ -2594,7 +2607,7 @@ void apply_rule1_placement_and_storage(ScheduleTree &tree,
             const FuncNode &enode = dag.nodes[ext_idx];
             FuncScheduleSpec &espec = tree.funcs[ext_idx];
             if (is_extern_func(enode) || espec.placement != PlacementKind::ComputeRoot ||
-                espec.shared_stage_in.enabled || !espec.virtual_nodes.empty()) {
+                !espec.virtual_nodes.empty()) {
                 continue;
             }
             const bool has_ext_gather = any_outgoing_edge_has_gather(dag, enode);
@@ -2688,52 +2701,64 @@ void apply_rule1_placement_and_storage(ScheduleTree &tree,
                 continue;
             }
             const auto [eff_bx, eff_by] = extract_effective_gpu_threads(tree.funcs[rh], gpu_cfg);
-            espec.shared_stage_in.enabled = true;
-            espec.shared_stage_in.consumer_func = cnode.name;
-            espec.shared_stage_in.compute_at_func = anchor_node->name;
-            espec.shared_stage_in.compute_at_var = cpath[blk_pos].var_name;
-            espec.shared_stage_in.memory_type = MemoryType::GPUShared;
-            espec.shared_stage_in.bx = eff_bx;
-            espec.shared_stage_in.by = eff_by;
+            VirtualStageSpec vn;
+            vn.kind = VirtualNodeKind::WrapEdge;
+            vn.consumer_funcs.push_back(cnode.name);
+            vn.anchor_func = anchor_node->name;
+            vn.compute_at_var = cpath[blk_pos].var_name;
+            vn.memory_type = MemoryType::GPUShared;
+            vn.bx = eff_bx;
+            vn.by = eff_by;
             const int64_t p_e0 = !brick_box.empty() ? brick_box[0] : 1;
-            espec.shared_stage_in.vec_lanes = compute_gpu_vector_load_lanes(enode, target, hw, p_e0, eff_bx);
-            espec.shared_stage_in.align_modulus = compute_coprime_stride_modulus(
-                enode, brick_box, /*is_gpu_shared=*/true, espec.shared_stage_in.vec_lanes, hw, gtune);
-            espec.shared_stage_in.est_shared_bytes = brick_bytes;
+            vn.vec_lanes = compute_gpu_vector_load_lanes(enode, target, hw, p_e0, eff_bx);
+            vn.align_modulus = compute_coprime_stride_modulus(
+                enode, brick_box, /*is_gpu_shared=*/true, vn.vec_lanes, hw, gtune);
+            vn.est_bytes = brick_bytes;
             try_upgrade_to_gpu_shared_async(
                 enode, *anchor_node, PlacementKind::ComputeRoot, brick_box,
-                target, gpu_cfg, gtune, espec.shared_stage_in);
+                target, gpu_cfg, gtune, vn);
+            espec.virtual_nodes.push_back(std::move(vn));
             state.active_shared_per_root[rh] += brick_bytes;
         }
 
         // Law 4 (Storage Layout & Ring Overlap Law — Co-Staged `.in()` Wrapper Sibling Fusion):
         // Merge cooperative `GPUShared` / `GPUSharedAsync` copy loops (`B.in(cons).compute_with(A.in(cons), pxi)`)
-        // when two staged 2D+ operands attach to the same `(consumer, compute_at_func, compute_at_var, bx, by)`,
+        // when two staged 2D+ operands attach to the same `(consumer, anchor_func, compute_at_var, bx, by)`,
         // halving shared-memory / `cp.async.wait_group` synchronization barriers per reduction step.
+        auto find_first_wrap_edge = [](FuncScheduleSpec &fs) -> VirtualStageSpec * {
+            for (VirtualStageSpec &vn : fs.virtual_nodes) {
+                if (vn.kind == VirtualNodeKind::WrapEdge) {
+                    return &vn;
+                }
+            }
+            return nullptr;
+        };
         std::unordered_set<int> paired_in_wrappers;
         for (size_t i = 0; i < tree.funcs.size(); ++i) {
-            const SharedStageInSpec &sia = tree.funcs[i].shared_stage_in;
-            if (!sia.enabled || !sia.compute_with_peer_func.empty() ||
+            VirtualStageSpec *sia = find_first_wrap_edge(tree.funcs[i]);
+            if (!sia || !sia->compute_with_peer_func.empty() ||
+                sia->consumer_funcs.size() != 1 ||
                 paired_in_wrappers.count(static_cast<int>(i)) > 0 ||
                 dag.nodes[i].root_bounds.size() < 2) {
                 continue;
             }
-            const std::string &anc_a = sia.compute_at_func.empty() ? sia.consumer_func : sia.compute_at_func;
+            const std::string anc_a = sia->effective_anchor_func();
             for (size_t j = i + 1; j < tree.funcs.size(); ++j) {
-                SharedStageInSpec &sib = tree.funcs[j].shared_stage_in;
-                if (!sib.enabled || !sib.compute_with_peer_func.empty() ||
+                VirtualStageSpec *sib = find_first_wrap_edge(tree.funcs[j]);
+                if (!sib || !sib->compute_with_peer_func.empty() ||
+                    sib->consumer_funcs.size() != 1 ||
                     paired_in_wrappers.count(static_cast<int>(j)) > 0 ||
                     dag.nodes[j].root_bounds.size() != dag.nodes[i].root_bounds.size()) {
                     continue;
                 }
-                const std::string &anc_b = sib.compute_at_func.empty() ? sib.consumer_func : sib.compute_at_func;
-                if (sia.consumer_func == sib.consumer_func &&
+                const std::string anc_b = sib->effective_anchor_func();
+                if (sia->consumer_funcs[0] == sib->consumer_funcs[0] &&
                     anc_a == anc_b &&
-                    sia.compute_at_var == sib.compute_at_var &&
-                    sia.bx == sib.bx && sia.by == sib.by &&
-                    ((sia.vec_lanes >= 2) == (sib.vec_lanes >= 2)) &&
-                    !sia.stage_loads_in_registers && !sib.stage_loads_in_registers) {
-                    sib.compute_with_peer_func = dag.nodes[i].name;
+                    sia->compute_at_var == sib->compute_at_var &&
+                    sia->bx == sib->bx && sia->by == sib->by &&
+                    ((sia->vec_lanes >= 2) == (sib->vec_lanes >= 2)) &&
+                    !sia->stage_loads_in_registers && !sib->stage_loads_in_registers) {
+                    sib->compute_with_peer_func = dag.nodes[i].name;
                     paired_in_wrappers.insert(static_cast<int>(i));
                     paired_in_wrappers.insert(static_cast<int>(j));
                     break;
@@ -2793,7 +2818,7 @@ void apply_rule1_placement_and_storage(ScheduleTree &tree,
             for (int idx : sg.func_indices) {
                 const FuncNode &node = dag.nodes[idx];
                 FuncScheduleSpec &spec = tree.funcs[idx];
-                if (is_extern_func(node) || spec.placement == PlacementKind::ComputeInline || spec.stages.empty()) {
+                if (is_extern_func(node) || spec.placement != PlacementKind::ComputeRoot || spec.stages.empty()) {
                     continue;
                 }
                 StageScheduleSpec &st0 = spec.stages[0];

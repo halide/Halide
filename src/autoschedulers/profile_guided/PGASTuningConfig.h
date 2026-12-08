@@ -22,12 +22,10 @@ struct DAGTuningConfig {
     int large_reduction_min_rdom_extent = 32;
     int multiscale_min_pyramid_depth = 3;
     int multiscale_min_cut_bytes = 16384;
-    int multiscale_cut_octave_stride = 2;
     double multiscale_l2_fit_fraction = 0.50;
     int tiny_invariant_table_max_points = 256;
     int tiny_table_consumer_ratio = 16;
     int large_dag_node_threshold = 50;
-    double large_dag_cut_l2_fraction = 0.50;
     int shared_helper_inline_max_ops = 20;
     int max_phase_lcm_period = 16;
     double sublinear_probe_max_growth_ratio = 1.50;
@@ -107,7 +105,6 @@ struct PrunerTuningConfig {
     uint64_t stack_hard_cap_bytes = 32768;
 
     // Physical Roofline throughput & dispatch overhead parameters
-    double scatter_simd_penalty = 1.50;
     double histogram_simd_penalty = 2.00;
     double strided_load_simd_penalty = 1.25;
     double cpu_parallel_barrier_ns = 25000.0;

@@ -706,7 +706,7 @@ void stage_contraction_operands_in_shared(ScheduleTree &tree,
             continue;
         }
         FuncScheduleSpec &pspec = tree.funcs[pnode->topo_index];
-        if (pspec.shared_stage_in.enabled || !pspec.virtual_nodes.empty()) {
+        if (!pspec.virtual_nodes.empty()) {
             continue;
         }
         const bool is_raw_wrap = (pnode->is_wrapper && pnode->producers.empty());
@@ -750,10 +750,10 @@ void stage_contraction_operands_in_shared(ScheduleTree &tree,
             continue;
         }
 
-        SharedStageInSpec &ss = pspec.shared_stage_in;
-        ss.enabled = true;
-        ss.consumer_func = cnode.name;
-        ss.compute_at_func = shared_anchor_func;
+        VirtualStageSpec ss;
+        ss.kind = VirtualNodeKind::WrapEdge;
+        ss.consumer_funcs.push_back(cnode.name);
+        ss.anchor_func = shared_anchor_func;
         ss.compute_at_var = shared_anchor_var;
         ss.memory_type = MemoryType::GPUShared;
         ss.bx = (std::max)(2, gpu_cfg.bx);
@@ -762,7 +762,7 @@ void stage_contraction_operands_in_shared(ScheduleTree &tree,
         ss.vec_lanes = compute_gpu_vector_load_lanes(*pnode, target, hw, p_e0, ss.bx);
         ss.align_modulus = compute_coprime_stride_modulus(
             *pnode, p_box, /*is_gpu_shared=*/true, ss.vec_lanes, hw, gtune);
-        ss.est_shared_bytes = p_bytes;
+        ss.est_bytes = p_bytes;
 
         if (gtune.enable_gpu_shared_async && gpu_cfg.use_async_shared_copy &&
             target.has_feature(Target::CUDA) && target.get_cuda_capability_lower_bound() >= 80 &&
@@ -800,6 +800,7 @@ void stage_contraction_operands_in_shared(ScheduleTree &tree,
             }
         }
 
+        pspec.virtual_nodes.push_back(std::move(ss));
         active_shared_bytes_inout += p_bytes;
     }
 }

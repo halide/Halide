@@ -1117,302 +1117,6 @@ void emit_func_placement_cpp(const FuncScheduleSpec &spec,
     }
 }
 
-// Emits Pass 2 scheduling statements for a `Func::clone_in(consumer)` handle declared in Pass 0.
-void emit_func_clone_in_cpp(const FuncScheduleSpec &spec,
-                            const SimFunc &sf,
-                            const std::vector<std::pair<const CloneInSpec *, std::string>> &clone_cnames,
-                            const std::map<std::string, size_t> &name_to_pos,
-                            const std::vector<std::string> &func_cnames,
-                            const std::vector<SimFunc> &sim_funcs,
-                            const Target &target,
-                            VarSymbolTable &vars,
-                            std::ostringstream &body_out) {
-    (void)spec;
-    if (clone_cnames.empty() || sf.is_extern) {
-        return;
-    }
-    for (const auto &[ci_ptr, cl_c] : clone_cnames) {
-        const CloneInSpec &ci = *ci_ptr;
-        const std::string &anc_name = ci.anchor_func.empty() ? ci.consumer_func : ci.anchor_func;
-        auto cons_it = name_to_pos.find(anc_name);
-        if (cons_it == name_to_pos.end() ||
-            func_cnames[cons_it->second].empty() ||
-            sim_funcs[cons_it->second].is_extern) {
-            continue;
-        }
-        const size_t cons_idx = cons_it->second;
-        const std::string &cons_c = func_cnames[cons_idx];
-        const SimFunc &cons_sf = sim_funcs[cons_idx];
-        const std::string cat_var =
-            vars.ref(ci.compute_at_var, cons_sf.is_rvar_anywhere(ci.compute_at_var));
-
-        body_out << "{\n";
-        if (ci.memory_type != MemoryType::Auto &&
-            (target.has_gpu_feature() ||
-             (ci.memory_type != MemoryType::GPUShared && ci.memory_type != MemoryType::GPUSharedAsync))) {
-            body_out << "    " << cl_c << ".store_in(" << memory_type_cpp(ci.memory_type) << ");\n";
-        }
-        if (!ci.store_at_var.empty()) {
-            if (ci.store_at_var == "__root") {
-                body_out << "    " << cl_c << ".store_root();\n";
-            } else {
-                const std::string sat_var =
-                    vars.ref(ci.store_at_var, cons_sf.is_rvar_anywhere(ci.store_at_var));
-                body_out << "    " << cl_c << ".store_at(" << cons_c << ", " << sat_var << ");\n";
-            }
-        }
-        body_out << "    " << cl_c << ".compute_at(" << cons_c << ", " << cat_var << ");\n";
-        if (ci.hoist_storage) {
-            const std::string anchor = !ci.store_at_var.empty() ? ci.store_at_var : ci.compute_at_var;
-            const std::string hoist_v = cons_sf.resolve_legal_hoist_var(anchor);
-            if (!hoist_v.empty() && hoist_v != anchor) {
-                body_out << "    " << cl_c << ".hoist_storage(" << cons_c << ", "
-                         << vars.ref(hoist_v, cons_sf.is_rvar_anywhere(hoist_v)) << ");\n";
-            }
-        }
-        body_out << "    const auto pg_cl_args = " << cl_c << ".args();\n";
-        if (target.has_gpu_feature()) {
-            const int bx = (std::max)(2, ci.bx);
-            const int by = (std::max)(2, ci.by);
-            body_out << "    if (pg_cl_args.size() == 1) {\n"
-                     << "        Var pg_cl_xo(\"pg_cl_xo\"), pg_cl_xi(\"pg_cl_xi\");\n"
-                     << "        " << cl_c << ".split(pg_cl_args[0], pg_cl_xo, pg_cl_xi, " << (bx * by)
-                     << ", TailStrategy::GuardWithIf).reorder(pg_cl_xo, pg_cl_xi).gpu_threads(pg_cl_xi);\n"
-                     << "    } else if (pg_cl_args.size() >= 2) {\n"
-                     << "        Var pg_cl_xo(\"pg_cl_xo\"), pg_cl_xi(\"pg_cl_xi\"), pg_cl_yo(\"pg_cl_yo\"), pg_cl_yi(\"pg_cl_yi\");\n"
-                     << "        " << cl_c << ".split(pg_cl_args[0], pg_cl_xo, pg_cl_xi, " << bx
-                     << ", TailStrategy::GuardWithIf).split(pg_cl_args[1], pg_cl_yo, pg_cl_yi, " << by
-                     << ", TailStrategy::GuardWithIf);\n"
-                     << "        std::vector<VarOrRVar> pg_cl_ord;\n"
-                     << "        for (size_t pg_d = 2; pg_d < pg_cl_args.size(); ++pg_d) { pg_cl_ord.emplace_back(pg_cl_args[pg_d]); }\n"
-                     << "        pg_cl_ord.emplace_back(pg_cl_xo); pg_cl_ord.emplace_back(pg_cl_yo);\n"
-                     << "        pg_cl_ord.emplace_back(pg_cl_xi); pg_cl_ord.emplace_back(pg_cl_yi);\n"
-                     << "        " << cl_c << ".reorder(pg_cl_ord).gpu_threads(pg_cl_xi).gpu_threads(pg_cl_yi);\n"
-                     << "    }\n";
-        } else if (ci.vec_lanes >= 2) {
-            body_out << "    if (!pg_cl_args.empty()) {\n"
-                     << "        Var pg_cl_xo(\"pg_cl_xo\"), pg_cl_xi(\"pg_cl_xi\");\n"
-                     << "        " << cl_c << ".split(pg_cl_args[0], pg_cl_xo, pg_cl_xi, " << ci.vec_lanes
-                     << ", TailStrategy::GuardWithIf).vectorize(pg_cl_xi);\n"
-                     << "    }\n";
-        }
-        body_out << "}\n";
-    }
-}
-
-// Emits uniform `Func::in(consumer)` edge-staging C++ statements (`GPUShared` vectorized loads on GPU
-// or L1 `Stack`/`Auto` packing on CPU) with optional coprime row-stride padding.
-// Inputs: `spec`, `sf`, `fc`, `name_to_pos`, `func_cnames`, `sim_funcs`, `target`.
-// Mutates: `vars`, `body_out`.
-void emit_func_shared_stage_in_cpp(const FuncScheduleSpec &spec,
-                                   const SimFunc &sf,
-                                   const std::string &fc,
-                                   const std::map<std::string, size_t> &name_to_pos,
-                                   const std::vector<std::string> &func_cnames,
-                                   const std::vector<SimFunc> &sim_funcs,
-                                   const Target &target,
-                                   VarSymbolTable &vars,
-                                   std::ostringstream &body_out) {
-    const SharedStageInSpec &si = spec.shared_stage_in;
-    if (!si.enabled || sf.is_extern ||
-        si.consumer_func.empty() || si.compute_at_var.empty() ||
-        si.consumer_func == spec.func_name) {
-        return;
-    }
-    const bool is_gpu_mem = (si.memory_type == MemoryType::GPUShared ||
-                             si.memory_type == MemoryType::GPUSharedAsync);
-    if ((is_gpu_mem && !target.has_gpu_feature()) ||
-        (!is_gpu_mem && target.has_gpu_feature())) {
-        return;
-    }
-    auto cons_it = name_to_pos.find(si.consumer_func);
-    if (cons_it == name_to_pos.end() ||
-        func_cnames[cons_it->second].empty() ||
-        sim_funcs[cons_it->second].is_extern) {
-        return;
-    }
-    const size_t cons_idx = cons_it->second;
-    const std::string &cons_c = func_cnames[cons_idx];
-    const SimFunc &cons_sf = sim_funcs[cons_idx];
-    const std::string &anchor_fn = si.compute_at_func.empty() ? si.consumer_func : si.compute_at_func;
-    auto anchor_it = name_to_pos.find(anchor_fn);
-    if (anchor_it == name_to_pos.end() ||
-        func_cnames[anchor_it->second].empty() ||
-        sim_funcs[anchor_it->second].is_extern) {
-        return;
-    }
-    const std::string &anchor_c = func_cnames[anchor_it->second];
-    const SimFunc &anchor_sf = sim_funcs[anchor_it->second];
-    const std::string cat_var =
-        vars.ref(si.compute_at_var, anchor_sf.is_rvar_anywhere(si.compute_at_var));
-    const int bx = (std::max)(2, si.bx);
-    const int by = (std::max)(1, si.by);
-    const int vec_w = (std::max)(1, si.vec_lanes);
-
-    body_out << "{\n"
-             << "    Func pg_in = " << fc << ".in(" << cons_c << ");\n";
-    if (si.memory_type != MemoryType::Auto) {
-        body_out << "    pg_in.store_in(" << memory_type_cpp(si.memory_type) << ");\n";
-    }
-    body_out << "    pg_in.compute_at(" << anchor_c << ", " << cat_var << ");\n"
-             << "    const auto pg_in_args = pg_in.args();\n";
-    if (si.align_modulus > 0) {
-        body_out << "    if (!pg_in_args.empty()) { pg_in.align_storage(pg_in_args[0], " << si.align_modulus << "); }\n";
-    }
-    auto emit_reg_stage_in = [&]() {
-        if (!si.stage_loads_in_registers || si.reg_compute_at_var.empty()) {
-            return;
-        }
-        const std::string rcat_var =
-            vars.ref(si.reg_compute_at_var, cons_sf.is_rvar_anywhere(si.reg_compute_at_var));
-        const int rvec = (std::max)(1, si.reg_vec_lanes);
-        body_out << "    Func pg_rin = pg_in.in(" << cons_c << ");\n"
-                 << "    pg_rin.compute_at(" << cons_c << ", " << rcat_var << ");\n"
-                 << "    const auto pg_rin_args = pg_rin.args();\n";
-        if (!target.has_gpu_feature()) {
-            body_out << "    pg_rin.store_in(MemoryType::Stack);\n";
-            if (rvec >= 2) {
-                body_out << "    if (!pg_rin_args.empty()) {\n"
-                         << "        Var pg_rin_xo(\"pg_rin_xo\"), pg_rin_xi(\"pg_rin_xi\");\n"
-                         << "        pg_rin.split(pg_rin_args[0], pg_rin_xo, pg_rin_xi, " << rvec
-                         << ", TailStrategy::RoundUp).vectorize(pg_rin_xi);\n"
-                         << "    }\n";
-            }
-            return;
-        }
-        if (rvec >= 2) {
-            const int ext0 = rvec * (std::max)(1, si.reg_unroll_x);
-            body_out << "    if (!pg_rin_args.empty()) {\n"
-                     << "        Var pg_rin_xo(\"pg_rin_xo\"), pg_rin_xi(\"pg_rin_xi\");\n"
-                     << "        pg_rin.bound_extent(pg_rin_args[0], " << ext0 << ")\n"
-                     << "            .split(pg_rin_args[0], pg_rin_xo, pg_rin_xi, " << rvec
-                     << ", TailStrategy::RoundUp)\n"
-                     << "            .vectorize(pg_rin_xi)\n"
-                     << "            .unroll(pg_rin_xo);\n"
-                     << "    }\n";
-        } else if (si.reg_unroll_x >= 2) {
-            body_out << "    if (!pg_rin_args.empty()) {\n"
-                     << "        Var pg_rin_xo(\"pg_rin_xo\"), pg_rin_xi(\"pg_rin_xi\");\n"
-                     << "        pg_rin.bound_extent(pg_rin_args[0], " << si.reg_unroll_x << ")\n"
-                     << "            .split(pg_rin_args[0], pg_rin_xo, pg_rin_xi, " << si.reg_unroll_x
-                     << ", TailStrategy::GuardWithIf)\n"
-                     << "            .unroll(pg_rin_xi);\n"
-                     << "    }\n";
-        }
-        if (si.reg_unroll_y >= 2) {
-            body_out << "    if (pg_rin_args.size() >= 2) {\n"
-                     << "        Var pg_rin_yo(\"pg_rin_yo\"), pg_rin_yi(\"pg_rin_yi\");\n"
-                     << "        pg_rin.bound_extent(pg_rin_args[1], " << si.reg_unroll_y << ")\n"
-                     << "            .split(pg_rin_args[1], pg_rin_yo, pg_rin_yi, " << si.reg_unroll_y
-                     << ", TailStrategy::GuardWithIf)\n"
-                     << "            .unroll(pg_rin_yi);\n"
-                     << "    }\n";
-        }
-    };
-
-    if (!target.has_gpu_feature()) {
-        if (si.memory_type != MemoryType::Stack && si.memory_type != MemoryType::Register) {
-            const std::string hoist_v = anchor_sf.resolve_legal_hoist_var(si.compute_at_var);
-            if (!hoist_v.empty() && hoist_v != si.compute_at_var) {
-                body_out << "    pg_in.hoist_storage(" << anchor_c << ", "
-                         << vars.ref(hoist_v, anchor_sf.is_rvar_anywhere(hoist_v)) << ");\n";
-            }
-        }
-        if (vec_w >= 2) {
-            body_out << "    if (!pg_in_args.empty()) {\n"
-                     << "        Var pg_in_xo(\"pg_in_xo\"), pg_in_xi(\"pg_in_xi\");\n"
-                     << "        pg_in.split(pg_in_args[0], pg_in_xo, pg_in_xi, " << vec_w
-                     << ", TailStrategy::GuardWithIf).vectorize(pg_in_xi);\n"
-                     << "    }\n";
-        }
-        emit_reg_stage_in();
-        body_out << "}\n";
-        return;
-    }
-
-    if (vec_w >= 2) {
-        body_out << "    if (pg_in_args.size() == 1) {\n"
-                 << "        Var pg_in_xo(\"pg_in_xo\"), pg_in_xvec(\"pg_in_xvec\"), pg_in_xi(\"pg_in_xi\"), pg_in_xv(\"pg_in_xv\");\n"
-                 << "        pg_in.split(pg_in_args[0], pg_in_xo, pg_in_xvec, " << (bx * vec_w)
-                 << ", TailStrategy::GuardWithIf)\n"
-                 << "            .split(pg_in_xvec, pg_in_xi, pg_in_xv, " << vec_w
-                 << ", TailStrategy::GuardWithIf)\n"
-                 << "            .reorder(pg_in_xv, pg_in_xo, pg_in_xi)\n"
-                 << "            .vectorize(pg_in_xv)\n"
-                 << "            .gpu_threads(pg_in_xi);\n"
-                 << "    } else if (pg_in_args.size() >= 2) {\n"
-                 << "        Var pg_in_xo(\"pg_in_xo\"), pg_in_xvec(\"pg_in_xvec\"), pg_in_xi(\"pg_in_xi\"), pg_in_xv(\"pg_in_xv\");\n"
-                 << "        pg_in.split(pg_in_args[0], pg_in_xo, pg_in_xvec, " << (bx * vec_w)
-                 << ", TailStrategy::GuardWithIf)\n"
-                 << "            .split(pg_in_xvec, pg_in_xi, pg_in_xv, " << vec_w
-                 << ", TailStrategy::GuardWithIf);\n";
-        if (by >= 2) {
-            body_out << "        Var pg_in_yo(\"pg_in_yo\"), pg_in_yi(\"pg_in_yi\");\n"
-                     << "        pg_in.split(pg_in_args[1], pg_in_yo, pg_in_yi, " << by
-                     << ", TailStrategy::GuardWithIf);\n";
-        }
-        body_out << "        std::vector<VarOrRVar> pg_in_ord;\n"
-                 << "        pg_in_ord.emplace_back(pg_in_xv);\n"
-                 << "        for (size_t pg_d = 2; pg_d < pg_in_args.size(); ++pg_d) { pg_in_ord.emplace_back(pg_in_args[pg_d]); }\n"
-                 << "        pg_in_ord.emplace_back(pg_in_xo);\n"
-                 << "        pg_in_ord.emplace_back(" << (by >= 2 ? "pg_in_yo" : "pg_in_args[1]") << ");\n"
-                 << "        pg_in_ord.emplace_back(pg_in_xi);\n";
-        if (by >= 2) {
-            body_out << "        pg_in_ord.emplace_back(pg_in_yi);\n";
-        }
-        body_out << "        pg_in.reorder(pg_in_ord).vectorize(pg_in_xv).gpu_threads(pg_in_xi)";
-        if (by >= 2) {
-            body_out << ".gpu_threads(pg_in_yi)";
-        }
-        body_out << ";\n"
-                 << "    }\n";
-    } else {
-        body_out << "    if (pg_in_args.size() == 1) {\n"
-                 << "        Var pg_in_xo(\"pg_in_xo\"), pg_in_xi(\"pg_in_xi\");\n"
-                 << "        pg_in.split(pg_in_args[0], pg_in_xo, pg_in_xi, " << bx
-                 << ", TailStrategy::GuardWithIf)\n"
-                 << "            .reorder(pg_in_xo, pg_in_xi)\n"
-                 << "            .gpu_threads(pg_in_xi);\n"
-                 << "    } else if (pg_in_args.size() >= 2) {\n"
-                 << "        Var pg_in_xo(\"pg_in_xo\"), pg_in_xi(\"pg_in_xi\");\n"
-                 << "        pg_in.split(pg_in_args[0], pg_in_xo, pg_in_xi, " << bx
-                 << ", TailStrategy::GuardWithIf);\n";
-        if (by >= 2) {
-            body_out << "        Var pg_in_yo(\"pg_in_yo\"), pg_in_yi(\"pg_in_yi\");\n"
-                     << "        pg_in.split(pg_in_args[1], pg_in_yo, pg_in_yi, " << by
-                     << ", TailStrategy::GuardWithIf);\n";
-        }
-        body_out << "        std::vector<VarOrRVar> pg_in_ord;\n"
-                 << "        for (size_t pg_d = 2; pg_d < pg_in_args.size(); ++pg_d) {\n"
-                 << "            pg_in_ord.emplace_back(pg_in_args[pg_d]);\n"
-                 << "        }\n"
-                 << "        pg_in_ord.emplace_back(pg_in_xo);\n"
-                 << "        pg_in_ord.emplace_back(" << (by >= 2 ? "pg_in_yo" : "pg_in_args[1]") << ");\n"
-                 << "        pg_in_ord.emplace_back(pg_in_xi);\n";
-        if (by >= 2) {
-            body_out << "        pg_in_ord.emplace_back(pg_in_yi);\n";
-        }
-        body_out << "        pg_in.reorder(pg_in_ord).gpu_threads(pg_in_xi)";
-        if (by >= 2) {
-            body_out << ".gpu_threads(pg_in_yi)";
-        }
-        body_out << ";\n"
-                 << "    }\n";
-    }
-    if (!si.compute_with_peer_func.empty() && si.compute_with_peer_func != spec.func_name) {
-        auto peer_it = name_to_pos.find(si.compute_with_peer_func);
-        if (peer_it != name_to_pos.end() && !func_cnames[peer_it->second].empty() &&
-            !sim_funcs[peer_it->second].is_extern) {
-            body_out << "    if (pg_in_args.size() >= 2) {\n"
-                     << "        pg_in.compute_with(" << func_cnames[peer_it->second]
-                     << ".in(" << cons_c << "), Var(\"pg_in_xi\"));\n"
-                     << "    }\n";
-        }
-    }
-    emit_reg_stage_in();
-    body_out << "}\n";
-}
-
 // Emits `Var` and `RVar` C++ declarations in deterministic order (Vars first, RVars second).
 void emit_var_and_rvar_declarations(std::ostringstream &out,
                                     const std::vector<VarDeclInfo> &ordered_decls,
@@ -1472,7 +1176,6 @@ std::string emit_schedule_source(const ScheduleTree &tree,
         }
         const bool is_output = dag_nodes[i] && dag_nodes[i]->is_output;
         if (tree.funcs[i].placement != PlacementKind::ComputeInline || is_output ||
-            tree.funcs[i].shared_stage_in.enabled || !tree.funcs[i].clone_in_specs.empty() ||
             !tree.funcs[i].virtual_nodes.empty()) {
             need_func[i] = true;
         }
@@ -1483,17 +1186,12 @@ std::string emit_schedule_source(const ScheduleTree &tree,
         }
         const auto &spec = tree.funcs[i];
         for (const std::string *ref_name :
-             {&spec.compute_at_func, &spec.store_at_func, &spec.compute_with_func,
-              &spec.shared_stage_in.consumer_func, &spec.shared_stage_in.compute_at_func,
-              &spec.shared_stage_in.compute_with_peer_func}) {
+             {&spec.compute_at_func, &spec.store_at_func, &spec.compute_with_func}) {
             if (!ref_name->empty()) {
                 if (auto it = name_to_pos.find(*ref_name); it != name_to_pos.end()) {
                     need_func[it->second] = true;
                 }
             }
-        }
-        if (spec.shared_stage_in.enabled) {
-            need_func[i] = true;
         }
         for (const VirtualStageSpec &vn : spec.virtual_nodes) {
             need_func[i] = true;
@@ -1502,24 +1200,16 @@ std::string emit_schedule_source(const ScheduleTree &tree,
                     need_func[it->second] = true;
                 }
             }
+            if (!vn.compute_with_peer_func.empty()) {
+                if (auto it = name_to_pos.find(vn.compute_with_peer_func); it != name_to_pos.end()) {
+                    need_func[it->second] = true;
+                }
+            }
             for (const std::string &cn : vn.consumer_funcs) {
                 if (auto it = name_to_pos.find(cn); it != name_to_pos.end()) {
                     need_func[it->second] = true;
                 }
             }
-        }
-        for (const CloneInSpec &ci : spec.clone_in_specs) {
-            if (!ci.consumer_func.empty()) {
-                if (auto it = name_to_pos.find(ci.consumer_func); it != name_to_pos.end()) {
-                    need_func[it->second] = true;
-                }
-            }
-            if (!ci.anchor_func.empty()) {
-                if (auto it = name_to_pos.find(ci.anchor_func); it != name_to_pos.end()) {
-                    need_func[it->second] = true;
-                }
-            }
-            need_func[i] = true;
         }
         for (const StageScheduleSpec &st : spec.stages) {
             for (const PrefetchSpec &pf : st.prefetches) {
@@ -1567,30 +1257,12 @@ std::string emit_schedule_source(const ScheduleTree &tree,
     std::ostringstream body_out;
 
     // Pass 0: Emit clean unsplit `Func::clone_in` declarations before Pass 1 mutates producer stage splits.
-    std::vector<std::vector<std::pair<const CloneInSpec *, std::string>>> clone_cnames(tree.funcs.size());
     std::vector<std::vector<std::string>> virtual_clone_cnames(tree.funcs.size());
     for (size_t idx : rev_order) {
         if (!need_func[idx] || sim_funcs[idx].is_extern) {
             continue;
         }
         const FuncScheduleSpec &spec = tree.funcs[idx];
-        for (const CloneInSpec &ci : spec.clone_in_specs) {
-            if (ci.consumer_func.empty() || ci.compute_at_var.empty() ||
-                ci.consumer_func == spec.func_name) {
-                continue;
-            }
-            auto cons_it = name_to_pos.find(ci.consumer_func);
-            if (cons_it == name_to_pos.end() ||
-                func_cnames[cons_it->second].empty() ||
-                sim_funcs[cons_it->second].is_extern) {
-                continue;
-            }
-            std::string cl_c = allocate_unique_identifier(
-                func_cnames[idx] + "_clone", "pg_clone", used_identifiers);
-            body_out << "Func " << cl_c << " = " << func_cnames[idx]
-                     << ".clone_in(" << func_cnames[cons_it->second] << ");\n";
-            clone_cnames[idx].emplace_back(&ci, std::move(cl_c));
-        }
         virtual_clone_cnames[idx] = emit_virtual_clone_decls_cpp(
             spec, func_cnames[idx], sim_funcs[idx].is_extern,
             name_to_pos, func_cnames, used_identifiers, body_out);
@@ -1702,24 +1374,13 @@ std::string emit_schedule_source(const ScheduleTree &tree,
         body_out << ");\n";
     }
 
-    for (size_t idx : rev_order) {
-        if (!need_func[idx]) {
-            continue;
+    auto resolve_hoist_var = [&](const std::string &anc_name, const std::string &anchor_var) -> std::string {
+        auto it = name_to_pos.find(anc_name);
+        if (it == name_to_pos.end()) {
+            return anchor_var;
         }
-        emit_func_clone_in_cpp(
-            tree.funcs[idx], sim_funcs[idx], clone_cnames[idx],
-            name_to_pos, func_cnames, sim_funcs, target, vars, body_out);
-    }
-
-    for (size_t idx : rev_order) {
-        if (!need_func[idx]) {
-            continue;
-        }
-        emit_func_shared_stage_in_cpp(
-            tree.funcs[idx], sim_funcs[idx], func_cnames[idx],
-            name_to_pos, func_cnames, sim_funcs, target, vars, body_out);
-    }
-
+        return sim_funcs[it->second].resolve_legal_hoist_var(anchor_var);
+    };
     for (size_t idx : rev_order) {
         if (!need_func[idx]) {
             continue;
@@ -1727,7 +1388,7 @@ std::string emit_schedule_source(const ScheduleTree &tree,
         emit_virtual_stage_nodes_cpp(
             tree.funcs[idx], func_cnames[idx], sim_funcs[idx].is_extern,
             virtual_clone_cnames[idx], name_to_pos, func_cnames, target,
-            used_identifiers, body_out);
+            used_identifiers, body_out, resolve_hoist_var);
     }
 
     std::ostringstream var_decls_out;

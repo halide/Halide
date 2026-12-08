@@ -12,6 +12,7 @@
 #include "RuleHelpers.h"
 #include "RuleLegality.h"
 #include "RulePlacement.h"
+#include "SandboxedRunner.h"
 #include "ScheduleCache.h"
 #include "ScheduleEmitter.h"
 #include "ScheduleGraph.h"
@@ -755,7 +756,11 @@ bool test_nine_algebraic_invariants() {
         apply_rule1_placement_and_storage(
             cand_m, dag_m, nullptr, full_sg, cpu_target, cpu_hw, ccfg, gcfg, GrammarTuningConfig{});
         const FuncScheduleSpec *sp_spec = cand_m.find_func("shared_pre");
-        PGAS_CHECK(sp_spec != nullptr && !sp_spec->clone_in_specs.empty());
+        const bool has_split_cone =
+            sp_spec != nullptr &&
+            std::any_of(sp_spec->virtual_nodes.begin(), sp_spec->virtual_nodes.end(),
+                        [](const VirtualStageSpec &vn) { return vn.kind == VirtualNodeKind::SplitCone; });
+        PGAS_CHECK(has_split_cone);
         PGAS_CHECK(sp_spec->placement != PlacementKind::ComputeRoot);
 
         ScheduleTree parsed_m = ScheduleTree::parse_json(cand_m.to_json());
@@ -806,10 +811,15 @@ bool test_nine_algebraic_invariants() {
                 }
                 bool any_in_staged = false;
                 for (const FuncScheduleSpec &fs : cand.funcs) {
-                    if (fs.shared_stage_in.enabled &&
-                        fs.shared_stage_in.memory_type == MemoryType::GPUShared &&
-                        fs.shared_stage_in.vec_lanes >= 2) {
-                        any_in_staged = true;
+                    for (const VirtualStageSpec &vn : fs.virtual_nodes) {
+                        if (vn.kind == VirtualNodeKind::WrapEdge &&
+                            vn.memory_type == MemoryType::GPUShared &&
+                            vn.vec_lanes >= 2) {
+                            any_in_staged = true;
+                            break;
+                        }
+                    }
+                    if (any_in_staged) {
                         break;
                     }
                 }
@@ -992,9 +1002,14 @@ bool test_extensions_1_to_5() {
                 }
                 bool has_async_in = false;
                 for (const FuncScheduleSpec &fs : cand.funcs) {
-                    if (fs.shared_stage_in.enabled &&
-                        fs.shared_stage_in.memory_type == MemoryType::GPUSharedAsync) {
-                        has_async_in = true;
+                    for (const VirtualStageSpec &vn : fs.virtual_nodes) {
+                        if (vn.kind == VirtualNodeKind::WrapEdge &&
+                            vn.memory_type == MemoryType::GPUSharedAsync) {
+                            has_async_in = true;
+                            break;
+                        }
+                    }
+                    if (has_async_in) {
                         break;
                     }
                 }
@@ -1300,11 +1315,13 @@ bool test_five_universal_laws() {
             int async_in_cnt = 0;
             bool saw_peer_cw = false;
             for (const FuncScheduleSpec &fs : cand.funcs) {
-                if (fs.shared_stage_in.enabled &&
-                    fs.shared_stage_in.memory_type == MemoryType::GPUSharedAsync) {
-                    ++async_in_cnt;
-                    if (!fs.shared_stage_in.compute_with_peer_func.empty()) {
-                        saw_peer_cw = true;
+                for (const VirtualStageSpec &vn : fs.virtual_nodes) {
+                    if (vn.kind == VirtualNodeKind::WrapEdge &&
+                        vn.memory_type == MemoryType::GPUSharedAsync) {
+                        ++async_in_cnt;
+                        if (!vn.compute_with_peer_func.empty()) {
+                            saw_peer_cw = true;
+                        }
                     }
                 }
             }
@@ -1588,17 +1605,18 @@ bool test_super_handwritten_extensions_1_to_5() {
         PGAS_CHECK(mid_s && c1_s && sp_s && !c1_s->stages.empty());
         mid_s->placement = PlacementKind::ComputeInline;
         mid_s->stages.clear();
-        CloneInSpec ci;
-        ci.consumer_func = "clone_inl_mid";
+        VirtualStageSpec ci;
+        ci.kind = VirtualNodeKind::SplitCone;
+        ci.consumer_funcs.push_back("clone_inl_mid");
         ci.anchor_func = "clone_c1";
         ci.compute_at_var = c1_s->stages[0].reorder_vars.back();
         ci.vec_lanes = 8;
-        sp_s->clone_in_specs = {ci};
+        sp_s->virtual_nodes.push_back(std::move(ci));
         sp_s->placement = PlacementKind::ComputeInline;
         sp_s->stages.clear();
 
         apply_rule4_hardware_binding_and_legality(tree, dag, nullptr, host_t, cpu_hw);
-        PGAS_CHECK(sp_s->placement == PlacementKind::ComputeInline && sp_s->clone_in_specs.size() == 1);
+        PGAS_CHECK(sp_s->placement == PlacementKind::ComputeInline && sp_s->virtual_nodes.size() == 1);
         std::string cpp_src = emit_schedule_source(tree, dag, host_t, "clone_anchor_test");
         PGAS_CHECK(cpp_src.find(".clone_in(") != std::string::npos);
 
@@ -2064,6 +2082,162 @@ bool test_gpu_upsample_octave_cap_and_multistage_parallel_guard() {
     return true;
 }
 
+bool test_prefetch_root_only_isolated_helper_and_v2_json_migration() {
+    const Target host_t = get_host_target();
+    const HardwareProfile cpu_hw = HardwareProfile::probe_for_target(host_t);
+    Var x("x"), y("y");
+
+    // 1. `.prefetch()` targeting a ComputeAt producer must be dropped by RuleLegality (only ComputeRoot
+    // targets are legal so enclosing ComputeAt bounds don't expand into giant inner prefetch loops).
+    {
+        Func prod("pf_prod"), cons("pf_cons"), out("pf_out");
+        prod(x, y) = x + y;
+        cons(x, y) = prod(x, y) + prod(x + 1, y);
+        out(x, y) = cons(x, y) * 2;
+        out.set_estimates({{0, 128}, {0, 64}});
+
+        Pipeline p(out);
+        DAGInfo dag = analyze_dag(p, host_t, cpu_hw);
+        ScheduleTree tree;
+        tree.funcs.resize(dag.nodes.size());
+        for (size_t i = 0; i < dag.nodes.size(); ++i) {
+            tree.funcs[i] = build_safe_root_func_spec(dag.nodes[i], nullptr, host_t, cpu_hw);
+        }
+        FuncScheduleSpec *ps = tree.find_func("pf_prod");
+        FuncScheduleSpec *cs = tree.find_func("pf_cons");
+        FuncScheduleSpec *os = tree.find_func("pf_out");
+        PGAS_CHECK(ps && cs && os && !os->stages.empty() && !cs->stages.empty() && !ps->stages.empty());
+        ps->placement = PlacementKind::ComputeAt;
+        ps->compute_at_func = "pf_cons";
+        ps->compute_at_var = cs->stages[0].reorder_vars.back();
+
+        PrefetchSpec bad_pf;
+        bad_pf.target_func = "pf_prod";
+        bad_pf.at_var = cs->stages[0].reorder_vars.back();
+        bad_pf.from_var = cs->stages[0].reorder_vars.front();
+        bad_pf.offset = 2;
+        cs->stages[0].prefetches.push_back(bad_pf);
+
+        apply_rule4_hardware_binding_and_legality(tree, dag, nullptr, host_t, cpu_hw);
+        PGAS_CHECK(cs->stages[0].prefetches.empty());
+        PGAS_CHECK(ps->placement == PlacementKind::ComputeAt);
+    }
+
+    // 2. Isolated sub-pipeline evaluation must cleanly inline/root a shared helper whose full-DAG
+    // `compute_at_func` points into a peer subgraph, rather than falling back or failing.
+    {
+        ImageParam in(Float(32), 2, "iso_in");
+        in.set_estimates({{0, 1024}, {0, 1024}});
+        Func helper("iso_helper");
+        helper(x, y) = in(clamp(x, 0, 1023), clamp(y, 0, 1023)) * 2.0f;
+
+        Func sg0_a("iso_sg0_a"), sg0_b("iso_sg0_b");
+        sg0_a(x, y) = helper(x, y) + 1.0f;
+        RDom r0(0, 8, "r0");
+        sg0_b(x, y) = 0.0f;
+        sg0_b(x, y) += sg0_a(x, y) + cast<float>(r0);
+
+        Func sg1_a("iso_sg1_a"), out("iso_out");
+        sg1_a(x, y) = sg0_b(clamp(cast<int>(helper(x, y)), 0, 511), clamp(y / 2, 0, 511)) + helper(x, y);
+        RDom r1(0, 8, "r1");
+        out(x, y) = 0.0f;
+        out(x, y) += sg1_a(x, y) + cast<float>(r1);
+        out.set_estimates({{0, 1024}, {0, 1024}});
+
+        Pipeline p(out);
+        DAGInfo dag = analyze_dag(p, host_t, cpu_hw);
+        ScheduleTree tree = generate_baseline_schedule(dag, host_t, cpu_hw);
+        const FuncNode *h_n = dag.find_node(helper.name());
+        const FuncNode *s0_n = dag.find_node(sg0_b.name());
+        const FuncNode *out_n = dag.find_node(out.name());
+        FuncScheduleSpec *hs = tree.find_func(helper.name());
+        FuncScheduleSpec *s0 = tree.find_func(sg0_b.name());
+        PGAS_CHECK(h_n != nullptr);
+        PGAS_CHECK(s0_n != nullptr);
+        PGAS_CHECK(out_n != nullptr);
+        PGAS_CHECK(hs != nullptr);
+        PGAS_CHECK(s0 != nullptr);
+        PGAS_CHECK(!s0->stages.empty());
+        PGAS_CHECK(out_n->subgraph_id != s0_n->subgraph_id);
+        // Anchor helper inside subgraph 0 (`iso_sg0_b`) while evaluating `iso_out`'s subgraph isolated.
+        *hs = build_safe_root_func_spec(*h_n, nullptr, host_t, cpu_hw);
+        hs->placement = PlacementKind::ComputeAt;
+        hs->compute_at_func = sg0_b.name();
+        hs->compute_at_var = s0->stages[0].reorder_vars.back();
+
+        PGASOptions opts;
+        opts.sandbox_mode = SandboxMode::InProcess;
+        CandidateRunResult res = evaluate_candidate_in_process(
+            p, tree, dag, host_t, cpu_hw, opts, /*collect_profile_counters=*/false, out_n->subgraph_id);
+        PGAS_CHECK(res.succeeded);
+    }
+
+    // 3. v1 JSON (`shared_stage_in` + `clone_in`) migrates cleanly into v2 `virtual_nodes`
+    // (`WrapEdge` + `SplitCone`) and survives v2 round-trip + C++ emission.
+    {
+        const std::string v1_json = R"({
+  "format": "halide_pgas_schedule_tree",
+  "version": 1,
+  "funcs": [
+    {
+      "func_index": 0,
+      "func_name": "p_in",
+      "placement": "ComputeInline",
+      "shared_stage_in": {
+        "enabled": true,
+        "consumer_func": "cons",
+        "compute_at_func": "cons",
+        "compute_at_var": "y",
+        "compute_with_peer_func": "p_peer",
+        "memory_type": "GPUShared",
+        "bx": 16,
+        "by": 1,
+        "vec_lanes": 4,
+        "align_modulus": 5,
+        "est_shared_bytes": 1024,
+        "stage_loads_in_registers": false
+      },
+      "clone_in": [
+        {
+          "consumer_func": "cons_b",
+          "anchor_func": "cons_b",
+          "compute_at_var": "y",
+          "store_at_var": "yo",
+          "hoist_storage": true,
+          "memory_type": "Auto",
+          "vec_lanes": 8,
+          "bx": 16,
+          "by": 16
+        }
+      ]
+    }
+  ]
+})";
+        ScheduleTree migrated = ScheduleTree::parse_json(v1_json);
+        PGAS_CHECK(migrated.funcs.size() == 1);
+        PGAS_CHECK(migrated.funcs[0].virtual_nodes.size() == 2);
+        const VirtualStageSpec &wrap_vn = migrated.funcs[0].virtual_nodes[0];
+        const VirtualStageSpec &clone_vn = migrated.funcs[0].virtual_nodes[1];
+        PGAS_CHECK(wrap_vn.kind == VirtualNodeKind::WrapEdge);
+        PGAS_CHECK(wrap_vn.anchor_func == "cons");
+        PGAS_CHECK(wrap_vn.compute_with_peer_func == "p_peer");
+        PGAS_CHECK(wrap_vn.by == 1);
+        PGAS_CHECK(wrap_vn.vec_lanes == 4);
+        PGAS_CHECK(clone_vn.kind == VirtualNodeKind::SplitCone);
+        PGAS_CHECK(clone_vn.hoist_storage);
+        PGAS_CHECK(clone_vn.store_at_var == "yo");
+
+        const std::string v2_json = migrated.to_json();
+        PGAS_CHECK(v2_json.find("\"version\": 2") != std::string::npos);
+        PGAS_CHECK(v2_json.find("\"shared_stage_in\"") == std::string::npos);
+        PGAS_CHECK(v2_json.find("\"clone_in\"") == std::string::npos);
+        ScheduleTree rt = ScheduleTree::parse_json(v2_json);
+        PGAS_CHECK(rt.structural_hash() == migrated.structural_hash());
+    }
+
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -2105,6 +2279,9 @@ int main() {
             return 1;
         }
         if (!test_gpu_upsample_octave_cap_and_multistage_parallel_guard()) {
+            return 1;
+        }
+        if (!test_prefetch_root_only_isolated_helper_and_v2_json_migration()) {
             return 1;
         }
     } catch (const Halide::Error &e) {

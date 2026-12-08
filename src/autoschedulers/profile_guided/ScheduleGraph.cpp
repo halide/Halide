@@ -161,6 +161,23 @@ void attach_store_at(Func &f, const Func &anchor, const std::string &var_name) {
     }
 }
 
+void attach_hoist_storage(Func &f, const Func &anchor, const std::string &var_name) {
+    if (var_name == "__root") {
+        f.hoist_storage_root();
+    } else if (var_name.empty() || var_name == "__outermost") {
+        f.hoist_storage(anchor, Var::outermost());
+    } else if (is_rvar_on_func(anchor, var_name)) {
+        f.hoist_storage(anchor, RVar(var_name));
+    } else {
+        f.hoist_storage(anchor, Var(var_name));
+    }
+}
+
+std::string short_dim_name_sg(const std::string &s) {
+    const size_t dot = s.rfind('.');
+    return (dot == std::string::npos) ? s : s.substr(dot + 1);
+}
+
 std::string sanitize_ident(const std::string &raw,
                            const char *prefix,
                            std::set<std::string> &used) {
@@ -232,34 +249,42 @@ void schedule_wrapper_tiling(Func &wrap,
 
     if (w_args.size() >= 2) {
         const int bx = (std::max)(2, vn.bx);
-        const int by = (std::max)(2, vn.by);
+        const int by = (std::max)(1, vn.by);
         Var pxo("pg_vg_xo"), pxi("pg_vg_xi"), pyo("pg_vg_yo"), pyi("pg_vg_yi");
         std::vector<VarOrRVar> order;
         if (vec_w >= 2) {
             Var pvec("pg_vg_xvec"), pv("pg_vg_xv");
             wrap.split(w_args[0], pxo, pvec, bx * vec_w, TailStrategy::GuardWithIf)
-                .split(pvec, pxi, pv, vec_w, TailStrategy::GuardWithIf)
-                .split(w_args[1], pyo, pyi, by, TailStrategy::GuardWithIf);
+                .split(pvec, pxi, pv, vec_w, TailStrategy::GuardWithIf);
+            if (by >= 2) {
+                wrap.split(w_args[1], pyo, pyi, by, TailStrategy::GuardWithIf);
+            }
             order.emplace_back(pv);
             for (size_t d = 2; d < w_args.size(); ++d) {
                 order.emplace_back(w_args[d]);
             }
             order.emplace_back(pxo);
-            order.emplace_back(pyo);
+            if (by >= 2) {
+                order.emplace_back(pyo);
+            }
             order.emplace_back(pxi);
-            order.emplace_back(pyi);
-            wrap.reorder(order).vectorize(pv).gpu_threads(pxi).gpu_threads(pyi);
+            order.emplace_back(by >= 2 ? pyi : w_args[1]);
+            wrap.reorder(order).vectorize(pv).gpu_threads(pxi).gpu_threads(by >= 2 ? pyi : w_args[1]);
         } else {
-            wrap.split(w_args[0], pxo, pxi, bx, TailStrategy::GuardWithIf)
-                .split(w_args[1], pyo, pyi, by, TailStrategy::GuardWithIf);
+            wrap.split(w_args[0], pxo, pxi, bx, TailStrategy::GuardWithIf);
+            if (by >= 2) {
+                wrap.split(w_args[1], pyo, pyi, by, TailStrategy::GuardWithIf);
+            }
             for (size_t d = 2; d < w_args.size(); ++d) {
                 order.emplace_back(w_args[d]);
             }
             order.emplace_back(pxo);
-            order.emplace_back(pyo);
+            if (by >= 2) {
+                order.emplace_back(pyo);
+            }
             order.emplace_back(pxi);
-            order.emplace_back(pyi);
-            wrap.reorder(order).gpu_threads(pxi).gpu_threads(pyi);
+            order.emplace_back(by >= 2 ? pyi : w_args[1]);
+            wrap.reorder(order).gpu_threads(pxi).gpu_threads(by >= 2 ? pyi : w_args[1]);
         }
     }
 }
@@ -374,6 +399,67 @@ void apply_self_wrap_root(Func &f,
 
 }  // namespace
 
+std::string resolve_legal_hoist_var_on_func(const Func &cons, const std::string &anchor_var) {
+    if (anchor_var.empty() || anchor_var == "__outermost" || anchor_var == "__root") {
+        return anchor_var;
+    }
+
+    auto collect_chain_for_dims = [&](const std::vector<Dim> &dims, std::vector<std::string> *out_chain) -> bool {
+        size_t pos = dims.size();
+        for (size_t i = 0; i < dims.size(); ++i) {
+            if (dim_matches_short(dims[i].var, anchor_var)) {
+                pos = i;
+                break;
+            }
+        }
+        if (pos == dims.size()) {
+            return false;
+        }
+        out_chain->clear();
+        for (size_t p = pos; p < dims.size(); ++p) {
+            out_chain->push_back(short_dim_name_sg(dims[p].var));
+            if (dims[p].is_parallel()) {
+                break;
+            }
+        }
+        return true;
+    };
+
+    std::vector<std::vector<std::string>> chains;
+    if (!cons.is_extern() && cons.function().has_pure_definition()) {
+        std::vector<std::string> ch;
+        if (collect_chain_for_dims(cons.function().definition().schedule().dims(), &ch)) {
+            chains.push_back(std::move(ch));
+        }
+    }
+    for (const auto &upd : cons.function().updates()) {
+        std::vector<std::string> ch;
+        if (collect_chain_for_dims(upd.schedule().dims(), &ch)) {
+            chains.push_back(std::move(ch));
+        }
+    }
+
+    if (chains.empty()) {
+        return anchor_var;
+    }
+
+    const auto &primary = chains.front();
+    for (size_t idx = primary.size(); idx > 0; --idx) {
+        const std::string &cand = primary[idx - 1];
+        bool in_all = true;
+        for (size_t k = 1; k < chains.size(); ++k) {
+            if (std::find(chains[k].begin(), chains[k].end(), cand) == chains[k].end()) {
+                in_all = false;
+                break;
+            }
+        }
+        if (in_all) {
+            return cand;
+        }
+    }
+    return anchor_var;
+}
+
 std::vector<std::vector<Func>> create_virtual_clone_handles(
     const std::vector<FuncScheduleSpec> &funcs,
     std::vector<Func> &idx_to_func,
@@ -422,6 +508,7 @@ void apply_virtual_stage_nodes_to_pipeline(
         return;
     }
 
+    std::map<std::string, Func> wrap_edge_handles;
     for (size_t vi = 0; vi < spec.virtual_nodes.size(); ++vi) {
         const VirtualStageSpec &vn = spec.virtual_nodes[vi];
         const bool is_gpu_mem = (vn.memory_type == MemoryType::GPUShared ||
@@ -438,10 +525,11 @@ void apply_virtual_stage_nodes_to_pipeline(
         }
 
         case VirtualNodeKind::WrapEdge: {
-            if (vn.anchor_func.empty() || vn.compute_at_var.empty()) {
+            const std::string eff_anchor = vn.effective_anchor_func();
+            if (eff_anchor.empty() || vn.compute_at_var.empty()) {
                 break;
             }
-            auto anc_it = name_to_func.find(vn.anchor_func);
+            auto anc_it = name_to_func.find(eff_anchor);
             if (anc_it == name_to_func.end() || anc_it->second.is_extern()) {
                 break;
             }
@@ -468,7 +556,27 @@ void apply_virtual_stage_nodes_to_pipeline(
                 attach_store_at(wrap, anc_it->second, vn.store_at_var);
             }
             attach_compute_at(wrap, anc_it->second, vn.compute_at_var);
+            if (!target.has_gpu_feature() && vn.hoist_storage &&
+                vn.memory_type != MemoryType::Stack && vn.memory_type != MemoryType::Register) {
+                const std::string &hoist_base = vn.store_at_var.empty() ? vn.compute_at_var : vn.store_at_var;
+                const std::string hoist_v = resolve_legal_hoist_var_on_func(anc_it->second, hoist_base);
+                if (!hoist_v.empty() && hoist_v != vn.compute_at_var) {
+                    attach_hoist_storage(wrap, anc_it->second, hoist_v);
+                }
+            }
             schedule_wrapper_tiling(wrap, vn, target);
+            if (!vn.compute_with_peer_func.empty() && vn.compute_with_peer_func != spec.func_name &&
+                targets.size() == 1 && !wrap.args().empty()) {
+                auto peer_it = name_to_func.find(vn.compute_with_peer_func);
+                if (peer_it != name_to_func.end() && !peer_it->second.is_extern()) {
+                    Func peer_fn = peer_it->second;
+                    Func peer_wrap = peer_fn.in(targets[0]);
+                    wrap.compute_with(peer_wrap, Var("pg_vg_xi"));
+                }
+            }
+            if (targets.size() == 1) {
+                wrap_edge_handles[vn.consumer_funcs[0]] = wrap;
+            }
 
             if (vn.stage_loads_in_registers && !vn.reg_compute_at_var.empty() && targets.size() == 1) {
                 Func reg_w = wrap.in(targets[0]);
@@ -481,6 +589,9 @@ void apply_virtual_stage_nodes_to_pipeline(
                         Var rxo("pg_vgr_xo"), rxi("pg_vgr_xi");
                         reg_w.split(rw_args[0], rxo, rxi, rvec, TailStrategy::RoundUp).vectorize(rxi);
                     }
+                    if (rw_args.size() >= 2 && vn.reg_unroll_y >= 2) {
+                        reg_w.unroll(rw_args[1], vn.reg_unroll_y, TailStrategy::GuardWithIf);
+                    }
                 } else if (!rw_args.empty() && rvec >= 2) {
                     const int ext0 = rvec * (std::max)(1, vn.reg_unroll_x);
                     reg_w.bound_extent(rw_args[0], ext0);
@@ -488,17 +599,22 @@ void apply_virtual_stage_nodes_to_pipeline(
                     reg_w.split(rw_args[0], rxo, rxi, rvec, TailStrategy::RoundUp)
                         .vectorize(rxi)
                         .unroll(rxo);
+                    if (rw_args.size() >= 2 && vn.reg_unroll_y >= 2) {
+                        reg_w.bound_extent(rw_args[1], vn.reg_unroll_y);
+                        reg_w.unroll(rw_args[1]);
+                    }
                 }
             }
             break;
         }
 
         case VirtualNodeKind::SplitCone: {
+            const std::string eff_anchor = vn.effective_anchor_func();
             if (vi >= virtual_clone_handles.size() || !virtual_clone_handles[vi].defined() ||
-                vn.anchor_func.empty() || vn.compute_at_var.empty()) {
+                eff_anchor.empty() || vn.compute_at_var.empty()) {
                 break;
             }
-            auto anc_it = name_to_func.find(vn.anchor_func);
+            auto anc_it = name_to_func.find(eff_anchor);
             if (anc_it == name_to_func.end() || anc_it->second.is_extern()) {
                 break;
             }
@@ -510,6 +626,14 @@ void apply_virtual_stage_nodes_to_pipeline(
                 attach_store_at(cl, anc_it->second, vn.store_at_var);
             }
             attach_compute_at(cl, anc_it->second, vn.compute_at_var);
+            if (vn.hoist_storage && vn.memory_type != MemoryType::Stack &&
+                vn.memory_type != MemoryType::Register) {
+                const std::string &hoist_base = vn.store_at_var.empty() ? vn.compute_at_var : vn.store_at_var;
+                const std::string hoist_v = resolve_legal_hoist_var_on_func(anc_it->second, hoist_base);
+                if (!hoist_v.empty() && hoist_v != vn.compute_at_var) {
+                    attach_hoist_storage(cl, anc_it->second, hoist_v);
+                }
+            }
             schedule_wrapper_tiling(cl, vn, target);
             break;
         }
@@ -596,7 +720,8 @@ void emit_virtual_stage_nodes_cpp(
     const std::vector<std::string> &func_cnames,
     const Target &target,
     std::set<std::string> &used_identifiers,
-    std::ostringstream &body_out) {
+    std::ostringstream &body_out,
+    const std::function<std::string(const std::string &, const std::string &)> &resolve_hoist_var) {
     (void)used_identifiers;
     if (spec.virtual_nodes.empty() || is_extern || fc.empty()) {
         return;
@@ -620,42 +745,64 @@ void emit_virtual_stage_nodes_cpp(
             return;
         }
         const int bx = (std::max)(2, vn.bx);
-        const int by = (std::max)(2, vn.by);
+        const int by = (std::max)(1, vn.by);
         if (vec_w >= 2) {
             body_out << "    if (pg_va.size() == 1) {\n"
                      << "        Var pg_vg_xo(\"pg_vg_xo\"), pg_vg_xvec(\"pg_vg_xvec\"), pg_vg_xi(\"pg_vg_xi\"), pg_vg_xv(\"pg_vg_xv\");\n"
                      << "        " << wname << ".split(pg_va[0], pg_vg_xo, pg_vg_xvec, " << (bx * vec_w)
                      << ", TailStrategy::GuardWithIf).split(pg_vg_xvec, pg_vg_xi, pg_vg_xv, " << vec_w
-                     << ", TailStrategy::GuardWithIf).reorder(pg_vg_xv, pg_vg_xo, pg_vg_xi).vectorize(pg_vg_xv).gpu_threads(pg_vg_xi);\n"
-                     << "    } else if (pg_va.size() >= 2) {\n"
+                     << ", TailStrategy::GuardWithIf).reorder(pg_vg_xv, pg_vg_xo, pg_vg_xi).vectorize(pg_vg_xv).gpu_threads(pg_vg_xi);\n";
+            if (vn.unroll_outer >= 2) {
+                body_out << "        " << wname << ".unroll(pg_vg_xo, " << vn.unroll_outer << ", TailStrategy::GuardWithIf);\n";
+            }
+            body_out << "    } else if (pg_va.size() >= 2) {\n"
                      << "        Var pg_vg_xo(\"pg_vg_xo\"), pg_vg_xvec(\"pg_vg_xvec\"), pg_vg_xi(\"pg_vg_xi\"), pg_vg_xv(\"pg_vg_xv\");\n"
-                     << "        Var pg_vg_yo(\"pg_vg_yo\"), pg_vg_yi(\"pg_vg_yi\");\n"
                      << "        " << wname << ".split(pg_va[0], pg_vg_xo, pg_vg_xvec, " << (bx * vec_w)
                      << ", TailStrategy::GuardWithIf).split(pg_vg_xvec, pg_vg_xi, pg_vg_xv, " << vec_w
-                     << ", TailStrategy::GuardWithIf).split(pg_va[1], pg_vg_yo, pg_vg_yi, " << by
-                     << ", TailStrategy::GuardWithIf);\n"
-                     << "        std::vector<VarOrRVar> pg_vo = {pg_vg_xv};\n"
+                     << ", TailStrategy::GuardWithIf);\n";
+            if (by >= 2) {
+                body_out << "        Var pg_vg_yo(\"pg_vg_yo\"), pg_vg_yi(\"pg_vg_yi\");\n"
+                         << "        " << wname << ".split(pg_va[1], pg_vg_yo, pg_vg_yi, " << by
+                         << ", TailStrategy::GuardWithIf);\n";
+            }
+            body_out << "        std::vector<VarOrRVar> pg_vo = {pg_vg_xv};\n"
                      << "        for (size_t pg_d = 2; pg_d < pg_va.size(); ++pg_d) { pg_vo.emplace_back(pg_va[pg_d]); }\n"
-                     << "        pg_vo.emplace_back(pg_vg_xo); pg_vo.emplace_back(pg_vg_yo);\n"
-                     << "        pg_vo.emplace_back(pg_vg_xi); pg_vo.emplace_back(pg_vg_yi);\n"
-                     << "        " << wname << ".reorder(pg_vo).vectorize(pg_vg_xv).gpu_threads(pg_vg_xi).gpu_threads(pg_vg_yi);\n"
-                     << "    }\n";
+                     << "        pg_vo.emplace_back(pg_vg_xo);\n";
+            if (by >= 2) {
+                body_out << "        pg_vo.emplace_back(pg_vg_yo);\n"
+                         << "        pg_vo.emplace_back(pg_vg_xi); pg_vo.emplace_back(pg_vg_yi);\n"
+                         << "        " << wname << ".reorder(pg_vo).vectorize(pg_vg_xv).gpu_threads(pg_vg_xi).gpu_threads(pg_vg_yi);\n";
+            } else {
+                body_out << "        pg_vo.emplace_back(pg_vg_xi); pg_vo.emplace_back(pg_va[1]);\n"
+                         << "        " << wname << ".reorder(pg_vo).vectorize(pg_vg_xv).gpu_threads(pg_vg_xi).gpu_threads(pg_va[1]);\n";
+            }
+            body_out << "    }\n";
         } else {
             body_out << "    if (pg_va.size() == 1) {\n"
                      << "        Var pg_vg_xo(\"pg_vg_xo\"), pg_vg_xi(\"pg_vg_xi\");\n"
                      << "        " << wname << ".split(pg_va[0], pg_vg_xo, pg_vg_xi, " << bx
                      << ", TailStrategy::GuardWithIf).reorder(pg_vg_xo, pg_vg_xi).gpu_threads(pg_vg_xi);\n"
                      << "    } else if (pg_va.size() >= 2) {\n"
-                     << "        Var pg_vg_xo(\"pg_vg_xo\"), pg_vg_xi(\"pg_vg_xi\"), pg_vg_yo(\"pg_vg_yo\"), pg_vg_yi(\"pg_vg_yi\");\n"
+                     << "        Var pg_vg_xo(\"pg_vg_xo\"), pg_vg_xi(\"pg_vg_xi\");\n"
                      << "        " << wname << ".split(pg_va[0], pg_vg_xo, pg_vg_xi, " << bx
-                     << ", TailStrategy::GuardWithIf).split(pg_va[1], pg_vg_yo, pg_vg_yi, " << by
-                     << ", TailStrategy::GuardWithIf);\n"
-                     << "        std::vector<VarOrRVar> pg_vo;\n"
+                     << ", TailStrategy::GuardWithIf);\n";
+            if (by >= 2) {
+                body_out << "        Var pg_vg_yo(\"pg_vg_yo\"), pg_vg_yi(\"pg_vg_yi\");\n"
+                         << "        " << wname << ".split(pg_va[1], pg_vg_yo, pg_vg_yi, " << by
+                         << ", TailStrategy::GuardWithIf);\n";
+            }
+            body_out << "        std::vector<VarOrRVar> pg_vo;\n"
                      << "        for (size_t pg_d = 2; pg_d < pg_va.size(); ++pg_d) { pg_vo.emplace_back(pg_va[pg_d]); }\n"
-                     << "        pg_vo.emplace_back(pg_vg_xo); pg_vo.emplace_back(pg_vg_yo);\n"
-                     << "        pg_vo.emplace_back(pg_vg_xi); pg_vo.emplace_back(pg_vg_yi);\n"
-                     << "        " << wname << ".reorder(pg_vo).gpu_threads(pg_vg_xi).gpu_threads(pg_vg_yi);\n"
-                     << "    }\n";
+                     << "        pg_vo.emplace_back(pg_vg_xo);\n";
+            if (by >= 2) {
+                body_out << "        pg_vo.emplace_back(pg_vg_yo);\n"
+                         << "        pg_vo.emplace_back(pg_vg_xi); pg_vo.emplace_back(pg_vg_yi);\n"
+                         << "        " << wname << ".reorder(pg_vo).gpu_threads(pg_vg_xi).gpu_threads(pg_vg_yi);\n";
+            } else {
+                body_out << "        pg_vo.emplace_back(pg_vg_xi); pg_vo.emplace_back(pg_va[1]);\n"
+                         << "        " << wname << ".reorder(pg_vo).gpu_threads(pg_vg_xi).gpu_threads(pg_va[1]);\n";
+            }
+            body_out << "    }\n";
         }
     };
 
@@ -740,7 +887,8 @@ void emit_virtual_stage_nodes_cpp(
         }
 
         if (vn.kind == VirtualNodeKind::WrapEdge) {
-            auto anc_it = name_to_pos.find(vn.anchor_func);
+            const std::string eff_anchor = vn.effective_anchor_func();
+            auto anc_it = name_to_pos.find(eff_anchor);
             if (anc_it == name_to_pos.end() || func_cnames[anc_it->second].empty() ||
                 vn.compute_at_var.empty()) {
                 continue;
@@ -772,6 +920,13 @@ void emit_virtual_stage_nodes_cpp(
             if (vn.memory_type != MemoryType::Auto) {
                 body_out << "    pg_vw.store_in(" << mem_type_to_cpp(vn.memory_type) << ");\n";
             }
+            if (!vn.store_at_var.empty()) {
+                if (vn.store_at_var == "__root") {
+                    body_out << "    pg_vw.store_root();\n";
+                } else {
+                    body_out << "    pg_vw.store_at(" << anc_c << ", Var(\"" << vn.store_at_var << "\"));\n";
+                }
+            }
             body_out << "    {\n"
                      << "        bool pg_is_rv = false;\n"
                      << "        for (int pg_u = 0; pg_u < " << anc_c << ".num_update_definitions(); ++pg_u) {\n"
@@ -785,14 +940,63 @@ void emit_virtual_stage_nodes_cpp(
                      << "        if (pg_is_rv) { pg_vw.compute_at(" << anc_c << ", RVar(\"" << vn.compute_at_var << "\")); }\n"
                      << "        else { pg_vw.compute_at(" << anc_c << ", Var(\"" << vn.compute_at_var << "\")); }\n"
                      << "    }\n";
+            if (!target.has_gpu_feature() && vn.hoist_storage &&
+                vn.memory_type != MemoryType::Stack && vn.memory_type != MemoryType::Register &&
+                resolve_hoist_var) {
+                const std::string &hoist_base = vn.store_at_var.empty() ? vn.compute_at_var : vn.store_at_var;
+                const std::string hoist_v = resolve_hoist_var(eff_anchor, hoist_base);
+                if (!hoist_v.empty() && hoist_v != vn.compute_at_var) {
+                    body_out << "    pg_vw.hoist_storage(" << anc_c << ", Var(\"" << hoist_v << "\"));\n";
+                }
+            }
             emit_tiling_block("pg_vw", vn);
+            if (!vn.compute_with_peer_func.empty() && vn.compute_with_peer_func != spec.func_name &&
+                target_cnames.size() == 1) {
+                auto peer_it = name_to_pos.find(vn.compute_with_peer_func);
+                if (peer_it != name_to_pos.end() && !func_cnames[peer_it->second].empty()) {
+                    body_out << "    {\n"
+                             << "        Func pg_peer_vw = " << func_cnames[peer_it->second] << ".in(" << target_cnames[0] << ");\n"
+                             << "        pg_vw.compute_with(pg_peer_vw, Var(\"pg_vg_xi\"));\n"
+                             << "    }\n";
+                }
+            }
+            if (vn.stage_loads_in_registers && !vn.reg_compute_at_var.empty() && target_cnames.size() == 1) {
+                const int rvec = (std::max)(1, vn.reg_vec_lanes);
+                body_out << "    {\n"
+                         << "        Func pg_vgr = pg_vw.in(" << target_cnames[0] << ");\n"
+                         << "        pg_vgr.compute_at(" << target_cnames[0] << ", Var(\"" << vn.reg_compute_at_var << "\"));\n"
+                         << "        const auto pg_rva = pg_vgr.args();\n";
+                if (!target.has_gpu_feature()) {
+                    body_out << "        pg_vgr.store_in(MemoryType::Stack);\n";
+                    if (rvec >= 2) {
+                        body_out << "        if (!pg_rva.empty()) { Var pg_vgr_xo(\"pg_vgr_xo\"), pg_vgr_xi(\"pg_vgr_xi\"); pg_vgr.split(pg_rva[0], pg_vgr_xo, pg_vgr_xi, "
+                                 << rvec << ", TailStrategy::RoundUp).vectorize(pg_vgr_xi); }\n";
+                    }
+                    if (vn.reg_unroll_y >= 2) {
+                        body_out << "        if (pg_rva.size() >= 2) { pg_vgr.unroll(pg_rva[1], " << vn.reg_unroll_y << ", TailStrategy::GuardWithIf); }\n";
+                    }
+                } else if (rvec >= 2) {
+                    const int ext0 = rvec * (std::max)(1, vn.reg_unroll_x);
+                    body_out << "        if (!pg_rva.empty()) {\n"
+                             << "            pg_vgr.bound_extent(pg_rva[0], " << ext0 << ");\n"
+                             << "            Var pg_vgr_xo(\"pg_vgr_xo\"), pg_vgr_xi(\"pg_vgr_xi\");\n"
+                             << "            pg_vgr.split(pg_rva[0], pg_vgr_xo, pg_vgr_xi, " << rvec
+                             << ", TailStrategy::RoundUp).vectorize(pg_vgr_xi).unroll(pg_vgr_xo);\n"
+                             << "        }\n";
+                    if (vn.reg_unroll_y >= 2) {
+                        body_out << "        if (pg_rva.size() >= 2) { pg_vgr.bound_extent(pg_rva[1], " << vn.reg_unroll_y << ").unroll(pg_rva[1]); }\n";
+                    }
+                }
+                body_out << "    }\n";
+            }
             body_out << "}\n";
             continue;
         }
 
         if (vn.kind == VirtualNodeKind::SplitCone &&
             vi < virtual_clone_cnames.size() && !virtual_clone_cnames[vi].empty()) {
-            auto anc_it = name_to_pos.find(vn.anchor_func);
+            const std::string eff_anchor = vn.effective_anchor_func();
+            auto anc_it = name_to_pos.find(eff_anchor);
             if (anc_it == name_to_pos.end() || func_cnames[anc_it->second].empty() ||
                 vn.compute_at_var.empty()) {
                 continue;
@@ -804,9 +1008,21 @@ void emit_virtual_stage_nodes_cpp(
                 body_out << "    " << cl_c << ".store_in(" << mem_type_to_cpp(vn.memory_type) << ");\n";
             }
             if (!vn.store_at_var.empty()) {
-                body_out << "    " << cl_c << ".store_at(" << anc_c << ", Var(\"" << vn.store_at_var << "\"));\n";
+                if (vn.store_at_var == "__root") {
+                    body_out << "    " << cl_c << ".store_root();\n";
+                } else {
+                    body_out << "    " << cl_c << ".store_at(" << anc_c << ", Var(\"" << vn.store_at_var << "\"));\n";
+                }
             }
             body_out << "    " << cl_c << ".compute_at(" << anc_c << ", Var(\"" << vn.compute_at_var << "\"));\n";
+            if (vn.hoist_storage && vn.memory_type != MemoryType::Stack &&
+                vn.memory_type != MemoryType::Register && resolve_hoist_var) {
+                const std::string &hoist_base = vn.store_at_var.empty() ? vn.compute_at_var : vn.store_at_var;
+                const std::string hoist_v = resolve_hoist_var(eff_anchor, hoist_base);
+                if (!hoist_v.empty() && hoist_v != vn.compute_at_var) {
+                    body_out << "    " << cl_c << ".hoist_storage(" << anc_c << ", Var(\"" << hoist_v << "\"));\n";
+                }
+            }
             emit_tiling_block(cl_c, vn);
             body_out << "}\n";
         }
@@ -826,6 +1042,7 @@ void write_virtual_nodes_json(std::ostream &oss, const std::vector<VirtualStageS
         oss << "], \"anchor_func\": \"" << json_escape(vn.anchor_func)
             << "\", \"compute_at_var\": \"" << json_escape(vn.compute_at_var)
             << "\", \"store_at_var\": \"" << json_escape(vn.store_at_var)
+            << "\", \"compute_with_peer_func\": \"" << json_escape(vn.compute_with_peer_func)
             << "\", \"memory_type\": \"" << mem_type_to_str(vn.memory_type)
             << "\", \"hoist_storage\": " << (vn.hoist_storage ? "true" : "false")
             << ", \"stage_index\": " << vn.stage_index
@@ -871,6 +1088,9 @@ std::vector<VirtualStageSpec> parse_virtual_nodes_json(const std::vector<JsonVal
         }
         if (auto it = o.find("store_at_var"); it != o.end() && it->second.type == JsonType::String) {
             vn.store_at_var = it->second.str_val;
+        }
+        if (auto it = o.find("compute_with_peer_func"); it != o.end() && it->second.type == JsonType::String) {
+            vn.compute_with_peer_func = it->second.str_val;
         }
         if (auto it = o.find("memory_type"); it != o.end() && it->second.type == JsonType::String) {
             vn.memory_type = mem_type_from_str(it->second.str_val);

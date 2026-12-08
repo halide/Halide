@@ -187,7 +187,11 @@ int transfer_isomorphic_winner_variant(const DAGInfo &dag,
             if (rf.placement != pf.placement) dist += 100.0;
             if (rf.memory_type != pf.memory_type) dist += 25.0;
             if (rf.fold_storage.has_value() != pf.fold_storage.has_value()) dist += 20.0;
-            if (rf.shared_stage_in.enabled != pf.shared_stage_in.enabled) dist += 20.0;
+            const auto has_wrap = [](const FuncScheduleSpec &fs) {
+                return std::any_of(fs.virtual_nodes.begin(), fs.virtual_nodes.end(),
+                                   [](const VirtualStageSpec &vn) { return vn.kind == VirtualNodeKind::WrapEdge; });
+            };
+            if (has_wrap(rf) != has_wrap(pf)) dist += 20.0;
             if (rf.async_producer != pf.async_producer) dist += 15.0;
             dist += std::abs(std::log2((std::max)(1, rf.tile_x)) - std::log2((std::max)(1, pf.tile_x)));
             dist += std::abs(std::log2((std::max)(1, rf.tile_y)) - std::log2((std::max)(1, pf.tile_y)));

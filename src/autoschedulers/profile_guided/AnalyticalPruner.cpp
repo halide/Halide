@@ -1053,12 +1053,19 @@ SubgraphFootprintPlan compute_subgraph_footprints(const ScheduleTree &candidate,
         fp.max_cons_span_y = demand.max_span_y;
 
         if (spec->placement == PlacementKind::ComputeInline) {
-            if (spec->shared_stage_in.enabled) {
+            const VirtualStageSpec *wrap_edge = nullptr;
+            for (const VirtualStageSpec &vn : spec->virtual_nodes) {
+                if (vn.kind == VirtualNodeKind::WrapEdge) {
+                    wrap_edge = &vn;
+                    break;
+                }
+            }
+            if (wrap_edge != nullptr) {
                 // `f.in(consumer)` stages the wrapper panel once per outer `RVar` / block tile
                 // rather than re-evaluating `f` per consumer FMA iteration.
                 fp.recompute_rho = 1.0;
-                fp.alloc_bytes = spec->shared_stage_in.est_shared_bytes;
-                fp.active_l1_bytes = spec->shared_stage_in.est_shared_bytes;
+                fp.alloc_bytes = wrap_edge->est_bytes;
+                fp.active_l1_bytes = wrap_edge->est_bytes;
                 continue;
             }
             double inline_rho = demand.inline_rho_sum;
@@ -1305,15 +1312,19 @@ bool evaluate_rule1_gpu(ScheduleTree &candidate,
             return false;
         }
 
-        if (spec->shared_stage_in.enabled && spec->shared_stage_in.est_shared_bytes > 0 &&
-            (spec->shared_stage_in.memory_type == MemoryType::GPUShared ||
-             spec->shared_stage_in.memory_type == MemoryType::GPUSharedAsync)) {
-            int cons_kernel = fp.root_host_idx;
-            if (const FuncNode *cn = dag.find_node(spec->shared_stage_in.consumer_func)) {
-                cons_kernel = resolve_root_host_index(cn->topo_index, candidate, dag);
+        for (const VirtualStageSpec &vn : spec->virtual_nodes) {
+            if (vn.kind == VirtualNodeKind::WrapEdge && vn.est_bytes > 0 &&
+                (vn.memory_type == MemoryType::GPUShared ||
+                 vn.memory_type == MemoryType::GPUSharedAsync)) {
+                int cons_kernel = fp.root_host_idx;
+                if (!vn.consumer_funcs.empty()) {
+                    if (const FuncNode *cn = dag.find_node(vn.consumer_funcs[0])) {
+                        cons_kernel = resolve_root_host_index(cn->topo_index, candidate, dag);
+                    }
+                }
+                shared_bytes_per_kernel[cons_kernel] =
+                    saturating_add(shared_bytes_per_kernel[cons_kernel], vn.est_bytes);
             }
-            shared_bytes_per_kernel[cons_kernel] =
-                saturating_add(shared_bytes_per_kernel[cons_kernel], spec->shared_stage_in.est_shared_bytes);
         }
 
         if (spec->memory_type == MemoryType::GPUShared &&
@@ -2596,7 +2607,7 @@ double estimate_root_func_dram_bytes(int f_idx,
         // Law 1 (Memory Placement & Staging Law — Contraction Panel Reload Accounting):
         // On outer-product contractions (`has_rvar_bound_producer`), each threadblock / L2 tile
         // re-streams external operand panels across orthogonal output tiles; cooperative `.in()`
-        // staging (`shared_stage_in`) and 2D `(cx * cy)` register tiles divide off-chip reloads.
+        // staging (`WrapEdge`) and 2D `(cx * cy)` register tiles divide off-chip reloads.
         int num_in_bufs = 0;
         for (const auto &arg : dag.inferred_args) {
             if (arg.is_input() && arg.is_buffer()) {
@@ -2622,10 +2633,12 @@ double estimate_root_func_dram_bytes(int f_idx,
             for (int s_idx : sg_set) {
                 if (const FuncScheduleSpec *ss = find_spec(candidate, dag.nodes[s_idx])) {
                     max_reg_tile = (std::max)(max_reg_tile, ss->unroll_factor);
-                    if (ss->shared_stage_in.enabled) {
-                        ++staged_in_count;
-                        if (ss->shared_stage_in.memory_type == MemoryType::GPUSharedAsync) {
-                            ++async_in_count;
+                    for (const VirtualStageSpec &vn : ss->virtual_nodes) {
+                        if (vn.kind == VirtualNodeKind::WrapEdge) {
+                            ++staged_in_count;
+                            if (vn.memory_type == MemoryType::GPUSharedAsync) {
+                                ++async_in_count;
+                            }
                         }
                     }
                 }
@@ -2834,22 +2847,26 @@ DiversitySignature compute_diversity_signature(const ScheduleTree &candidate,
         const bool is_sink = node.is_structural_cut || node.is_output ||
                              cut_sinks.count(f_idx) || node.consumers.empty();
 
+        int wrap_mem = -1;
+        for (const VirtualStageSpec &vn : spec->virtual_nodes) {
+            if (vn.kind == VirtualNodeKind::WrapEdge) {
+                wrap_mem = static_cast<int>(vn.memory_type);
+                ++summary.num_shared_in;
+                if (vn.memory_type == MemoryType::GPUSharedAsync) {
+                    ++summary.num_async_in;
+                }
+                if (!vn.compute_with_peer_func.empty()) {
+                    summary.has_compute_with = true;
+                }
+            }
+        }
         fine << static_cast<int>(spec->placement) << ':'
              << static_cast<int>(spec->memory_type) << ':'
              << (spec->fold_storage.has_value() ? 1 : 0) << ':'
              << spec->unroll_factor << ':'
-             << (spec->shared_stage_in.enabled ? static_cast<int>(spec->shared_stage_in.memory_type) : -1) << ';';
+             << wrap_mem << ';';
 
         summary.max_reg_unroll = (std::max)(summary.max_reg_unroll, spec->unroll_factor);
-        if (spec->shared_stage_in.enabled) {
-            ++summary.num_shared_in;
-            if (spec->shared_stage_in.memory_type == MemoryType::GPUSharedAsync) {
-                ++summary.num_async_in;
-            }
-            if (!spec->shared_stage_in.compute_with_peer_func.empty()) {
-                summary.has_compute_with = true;
-            }
-        }
         if (!spec->compute_with_func.empty()) {
             summary.has_compute_with = true;
         }

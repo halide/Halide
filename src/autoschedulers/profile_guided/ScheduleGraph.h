@@ -5,6 +5,7 @@
 #include "ScheduleTree.h"
 
 #include <cstdint>
+#include <functional>
 #include <iosfwd>
 #include <map>
 #include <set>
@@ -61,7 +62,12 @@ void emit_virtual_stage_nodes_cpp(
     const std::vector<std::string> &func_cnames,
     const Target &target,
     std::set<std::string> &used_identifiers,
-    std::ostringstream &body_out);
+    std::ostringstream &body_out,
+    const std::function<std::string(const std::string &, const std::string &)> &resolve_hoist_var = {});
+
+// Walks outward from `anchor_var` in `cons`'s loop nest, stopping at the first enclosing
+// parallel/vectorized/GPU loop so allocation hoisting never introduces a cross-thread race.
+std::string resolve_legal_hoist_var_on_func(const Func &cons, const std::string &anchor_var);
 
 // Serializes `virtual_nodes` as a formatted JSON array field into `oss`.
 void write_virtual_nodes_json(std::ostream &oss, const std::vector<VirtualStageSpec> &nodes);

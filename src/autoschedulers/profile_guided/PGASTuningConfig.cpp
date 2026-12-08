@@ -79,12 +79,10 @@ void parse_dag_tuning(const std::map<std::string, JsonValue> &dag, DAGTuningConf
     json_read_int(dag, "dag", "large_reduction_min_rdom_extent", 1, &out->large_reduction_min_rdom_extent, kLabel);
     json_read_int(dag, "dag", "multiscale_min_pyramid_depth", 1, &out->multiscale_min_pyramid_depth, kLabel);
     json_read_int(dag, "dag", "multiscale_min_cut_bytes", 0, &out->multiscale_min_cut_bytes, kLabel);
-    json_read_int(dag, "dag", "multiscale_cut_octave_stride", 1, &out->multiscale_cut_octave_stride, kLabel);
     json_read_nonneg_double(dag, "dag", "multiscale_l2_fit_fraction", &out->multiscale_l2_fit_fraction);
     json_read_int(dag, "dag", "tiny_invariant_table_max_points", 0, &out->tiny_invariant_table_max_points, kLabel);
     json_read_int(dag, "dag", "tiny_table_consumer_ratio", 1, &out->tiny_table_consumer_ratio, kLabel);
     json_read_int(dag, "dag", "large_dag_node_threshold", 1, &out->large_dag_node_threshold, kLabel);
-    json_read_positive_double(dag, "dag", "large_dag_cut_l2_fraction", &out->large_dag_cut_l2_fraction, kLabel);
     json_read_int(dag, "dag", "shared_helper_inline_max_ops", 0, &out->shared_helper_inline_max_ops, kLabel);
     json_read_int(dag, "dag", "max_phase_lcm_period", 1, &out->max_phase_lcm_period, kLabel);
     json_read_positive_double(dag, "dag", "sublinear_probe_max_growth_ratio", &out->sublinear_probe_max_growth_ratio, kLabel);
@@ -171,7 +169,6 @@ void parse_pruner_tuning(const std::map<std::string, JsonValue> &pr, PrunerTunin
     json_read_int(pr, "pruner", "max_rvar_unroll", 1, &out->max_rvar_unroll, kLabel);
     json_read_uint64(pr, "pruner", "stack_hard_cap_bytes", 1024, &out->stack_hard_cap_bytes, kLabel);
 
-    json_read_positive_double(pr, "pruner", "scatter_simd_penalty", &out->scatter_simd_penalty, kLabel);
     json_read_positive_double(pr, "pruner", "histogram_simd_penalty", &out->histogram_simd_penalty, kLabel);
     json_read_positive_double(pr, "pruner", "strided_load_simd_penalty", &out->strided_load_simd_penalty, kLabel);
     json_read_nonneg_double(pr, "pruner", "cpu_parallel_barrier_ns", &out->cpu_parallel_barrier_ns);
@@ -264,12 +261,10 @@ std::string PGASTuningConfig::to_json() const {
         << "    \"large_reduction_min_rdom_extent\": " << dag.large_reduction_min_rdom_extent << ",\n"
         << "    \"multiscale_min_pyramid_depth\": " << dag.multiscale_min_pyramid_depth << ",\n"
         << "    \"multiscale_min_cut_bytes\": " << dag.multiscale_min_cut_bytes << ",\n"
-        << "    \"multiscale_cut_octave_stride\": " << dag.multiscale_cut_octave_stride << ",\n"
         << "    \"multiscale_l2_fit_fraction\": " << format_json_double(dag.multiscale_l2_fit_fraction) << ",\n"
         << "    \"tiny_invariant_table_max_points\": " << dag.tiny_invariant_table_max_points << ",\n"
         << "    \"tiny_table_consumer_ratio\": " << dag.tiny_table_consumer_ratio << ",\n"
         << "    \"large_dag_node_threshold\": " << dag.large_dag_node_threshold << ",\n"
-        << "    \"large_dag_cut_l2_fraction\": " << format_json_double(dag.large_dag_cut_l2_fraction) << ",\n"
         << "    \"shared_helper_inline_max_ops\": " << dag.shared_helper_inline_max_ops << ",\n"
         << "    \"max_phase_lcm_period\": " << dag.max_phase_lcm_period << ",\n"
         << "    \"sublinear_probe_max_growth_ratio\": " << format_json_double(dag.sublinear_probe_max_growth_ratio) << "\n"
@@ -340,7 +335,6 @@ std::string PGASTuningConfig::to_json() const {
         << "    \"register_total_utilization_cap\": " << format_json_double(pruner.register_total_utilization_cap) << ",\n"
         << "    \"max_rvar_unroll\": " << pruner.max_rvar_unroll << ",\n"
         << "    \"stack_hard_cap_bytes\": " << pruner.stack_hard_cap_bytes << ",\n"
-        << "    \"scatter_simd_penalty\": " << format_json_double(pruner.scatter_simd_penalty) << ",\n"
         << "    \"histogram_simd_penalty\": " << format_json_double(pruner.histogram_simd_penalty) << ",\n"
         << "    \"strided_load_simd_penalty\": " << format_json_double(pruner.strided_load_simd_penalty) << ",\n"
         << "    \"cpu_parallel_barrier_ns\": " << format_json_double(pruner.cpu_parallel_barrier_ns) << ",\n"

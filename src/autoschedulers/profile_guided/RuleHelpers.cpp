@@ -874,9 +874,11 @@ std::vector<std::pair<int, int>> collect_effective_read_sites(const DAGInfo &dag
     const std::string &orig_name = dag.nodes[func_idx].name;
     std::set<std::string> cloned_consumers;
     if (func_idx >= 0 && func_idx < static_cast<int>(tree.funcs.size())) {
-        for (const CloneInSpec &ci : tree.funcs[func_idx].clone_in_specs) {
-            if (!ci.consumer_func.empty()) {
-                cloned_consumers.insert(ci.consumer_func);
+        for (const VirtualStageSpec &vn : tree.funcs[func_idx].virtual_nodes) {
+            if (vn.kind == VirtualNodeKind::SplitCone) {
+                for (const std::string &cn : vn.consumer_funcs) {
+                    cloned_consumers.insert(cn);
+                }
             }
         }
     }

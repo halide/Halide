@@ -1368,7 +1368,7 @@ void run_skew_standalone_fallback(const Pipeline &pipeline,
          static_cast<int>(dag.nodes.size()) >= stune.isolated_subgraph_min_dag_nodes);
     const double graft_reserve =
         large_multi_sg ?
-            (std::min)(9.5, (std::max)(7.5, phase3_reserve_sec * 0.72)) :
+            (std::max)(7.5, phase3_reserve_sec * 0.72) :
             (std::min)(5.0, (std::max)(3.5, phase3_reserve_sec * 0.55));
     if (num_subgraphs <= 1 || num_subgraphs > stune.skew_max_subgraphs || dag.subgraphs.empty() ||
         (successful_composite_runs <= 0 && !large_multi_sg) || timer.expired(graft_reserve + 1.5)) {
@@ -3057,7 +3057,8 @@ void propose_soft_cut_clone_in_rewrites(const ScheduleTree &base_tree,
         const FuncScheduleSpec *orig = base_tree.find_func(pnode.name);
         if (!orig || orig->placement != PlacementKind::ComputeRoot ||
             orig->has_lock(ScheduleLock::Placement) ||
-            !orig->clone_in_specs.empty() ||
+            std::any_of(orig->virtual_nodes.begin(), orig->virtual_nodes.end(),
+                        [](const VirtualStageSpec &vn) { return vn.kind == VirtualNodeKind::SplitCone; }) ||
             is_hard_semantic_cut_node(pnode) ||
             num_func_stages(pnode) != 1 ||
             any_outgoing_edge_has_gather(dag, pnode)) {
@@ -3203,8 +3204,9 @@ void propose_soft_cut_clone_in_rewrites(const ScheduleTree &base_tree,
         const int v_lanes = is_gpu ? 1 : natural_vector_lanes(pnode, target, hw);
         for (size_t bi = 1; bi < branches.size(); ++bi) {
             const BranchTarget &br = branches[bi];
-            CloneInSpec ci;
-            ci.consumer_func = br.direct_caller;
+            VirtualStageSpec ci;
+            ci.kind = VirtualNodeKind::SplitCone;
+            ci.consumer_funcs.push_back(br.direct_caller);
             ci.anchor_func = dag.nodes[br.host_idx].name;
             if (!is_gpu && !br.inner_var.empty()) {
                 ci.store_at_var = br.outer_var;
@@ -3218,7 +3220,7 @@ void propose_soft_cut_clone_in_rewrites(const ScheduleTree &base_tree,
             ci.vec_lanes = v_lanes;
             ci.bx = 16;
             ci.by = 8;
-            fs->clone_in_specs.push_back(std::move(ci));
+            fs->virtual_nodes.push_back(std::move(ci));
             mutated.insert(dag.nodes[br.host_idx].name);
         }
 
@@ -3345,8 +3347,8 @@ void propose_never_partition_and_prefetch_rewrites(const ScheduleTree &base_tree
         }
     }
 
-    if (!target.has_gpu_feature() && !orig->has_lock(ScheduleLock::Stages) &&
-        orig->stages[0].prefetches.empty()) {
+    if (!target.has_gpu_feature() && orig->placement == PlacementKind::ComputeRoot &&
+        !orig->has_lock(ScheduleLock::Stages) && orig->stages[0].prefetches.empty()) {
         SimulatedStage sim = simulate_stage_loops(node, &trace, orig->stages[0]);
         std::string scan_var;
         if (sim.valid && sim.inner_to_outer.size() >= 2) {
@@ -4179,7 +4181,7 @@ ScheduleTree run_tournament_and_refinement(const Pipeline &pipeline,
                                    "rounds=" + std::to_string(p4_rounds));
     }
 
-    // Confirmation: the emitted schedule is the winner re-legalized (`clone_in_specs`, `virtual_nodes`,
+    // Confirmation: the emitted schedule is the winner re-legalized (`virtual_nodes`,
     // GPU block nesting) and given fast-path `.specialize()` guards. Time exactly that tree, with its
     // specializations compiled in, next to the measured winner under identical conditions and keep
     // the faster, so no unmeasured post-search transformation can make the result slower.

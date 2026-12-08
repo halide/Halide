@@ -294,9 +294,12 @@ void normalize_func_placement_and_storage(int func_index,
 
     // Enforce `ComputeRoot` on all structural cuts throughout baseline generation and Phase 2/3
     // isolated subgraph grafting, unlocking soft cuts (`!is_hard_semantic_cut_node`) only when
-    // explicitly dissolved via whole-DAG `clone_in` (`CloneSoftCut`).
+    // explicitly dissolved via whole-DAG `clone_in` (`SplitCone`).
+    const bool has_split_cone = std::any_of(
+        spec.virtual_nodes.begin(), spec.virtual_nodes.end(),
+        [](const VirtualStageSpec &vn) { return vn.kind == VirtualNodeKind::SplitCone; });
     const bool allow_soft_cut_clone_dissolution =
-        (!is_hard_semantic_cut_node(node) && !spec.clone_in_specs.empty());
+        (!is_hard_semantic_cut_node(node) && has_split_cone);
     if ((node.is_output || (node.is_structural_cut && !allow_soft_cut_clone_dissolution)) &&
         spec.placement != PlacementKind::ComputeRoot &&
         !spec.has_lock(ScheduleLock::Placement)) {
@@ -309,10 +312,12 @@ void normalize_func_placement_and_storage(int func_index,
             spec = build_safe_root_func_spec(node, trace, target, hw, gtune);
             return;
         }
-        const SharedStageInSpec keep_shared_in =
-            (node.is_wrapper && node.producers.empty()) ?
-                spec.shared_stage_in :
-                SharedStageInSpec{};
+        std::vector<VirtualStageSpec> kept_vns;
+        for (VirtualStageSpec &vn : spec.virtual_nodes) {
+            if (vn.kind == VirtualNodeKind::WrapEdge || vn.kind == VirtualNodeKind::SplitCone) {
+                kept_vns.push_back(std::move(vn));
+            }
+        }
         spec.stages.clear();
         spec.compute_at_func.clear();
         spec.compute_at_var.clear();
@@ -326,7 +331,7 @@ void normalize_func_placement_and_storage(int func_index,
         spec.align_dim_var.clear();
         spec.align_modulus = 0;
         spec.fold_storage = std::nullopt;
-        spec.shared_stage_in = keep_shared_in;
+        spec.virtual_nodes = std::move(kept_vns);
         spec.compute_with_func.clear();
         spec.compute_with_var.clear();
         spec.tile_x = 1;
@@ -857,89 +862,6 @@ void apply_rule4_hardware_binding_and_legality(ScheduleTree &tree,
 
     for (int i = 0; i < n_funcs; ++i) {
         FuncScheduleSpec &sa = tree.funcs[i];
-        if (sa.shared_stage_in.enabled) {
-            bool valid_si = !is_extern_func(dag.nodes[i]);
-            const FuncNode *cons_n = valid_si ? dag.find_node(sa.shared_stage_in.consumer_func) : nullptr;
-            const std::string &anchor_fn = sa.shared_stage_in.compute_at_func.empty() ?
-                                               sa.shared_stage_in.consumer_func :
-                                               sa.shared_stage_in.compute_at_func;
-            const FuncNode *anchor_n = valid_si ? dag.find_node(anchor_fn) : nullptr;
-            if (!cons_n || !anchor_n || cons_n->topo_index == i ||
-                is_extern_func(*cons_n) || is_extern_func(*anchor_n) ||
-                tree.funcs[cons_n->topo_index].placement == PlacementKind::ComputeInline ||
-                tree.funcs[anchor_n->topo_index].placement == PlacementKind::ComputeInline) {
-                valid_si = false;
-            } else {
-                const bool is_gpu = target.has_gpu_feature();
-                bool found_scope = false;
-                for (const auto &spath : stage_scopes[cons_n->topo_index]) {
-                    bool seen_outer = !is_gpu;
-                    bool seen_inner_vec_or_thread = false;
-                    for (const ScopeEntry &se : spath) {
-                        if (is_gpu && se.annotation == LoopAnnotation::GPUBlock) {
-                            seen_outer = true;
-                        }
-                        if ((is_gpu && (se.annotation == LoopAnnotation::GPUThread ||
-                                        se.annotation == LoopAnnotation::GPULane)) ||
-                            (!is_gpu && se.annotation == LoopAnnotation::Vectorize)) {
-                            seen_inner_vec_or_thread = true;
-                        }
-                        if (se.func_name == anchor_n->name &&
-                            se.var_name == sa.shared_stage_in.compute_at_var &&
-                            seen_outer && !seen_inner_vec_or_thread) {
-                            found_scope = true;
-                            break;
-                        }
-                    }
-                    if (found_scope) {
-                        break;
-                    }
-                }
-                valid_si = found_scope;
-                if (valid_si && sa.shared_stage_in.stage_loads_in_registers) {
-                    bool found_reg_scope = false;
-                    for (const auto &spath : stage_scopes[cons_n->topo_index]) {
-                        for (const ScopeEntry &se : spath) {
-                            if (se.func_name == cons_n->name &&
-                                se.var_name == sa.shared_stage_in.reg_compute_at_var) {
-                                found_reg_scope = true;
-                                break;
-                            }
-                        }
-                    }
-                    if (!found_reg_scope) {
-                        sa.shared_stage_in.stage_loads_in_registers = false;
-                        sa.shared_stage_in.reg_compute_at_var.clear();
-                    }
-                }
-                if (valid_si && !sa.shared_stage_in.compute_with_peer_func.empty()) {
-                    const FuncNode *peer_n = dag.find_node(sa.shared_stage_in.compute_with_peer_func);
-                    bool peer_ok = false;
-                    if (peer_n && peer_n->topo_index >= 0 && peer_n->topo_index < i &&
-                        target.has_gpu_feature() &&
-                        dag.nodes[i].root_bounds.size() >= 2 &&
-                        peer_n->root_bounds.size() == dag.nodes[i].root_bounds.size() &&
-                        !sa.shared_stage_in.stage_loads_in_registers) {
-                        const SharedStageInSpec &psi = tree.funcs[peer_n->topo_index].shared_stage_in;
-                        const std::string &p_anc = psi.compute_at_func.empty() ? psi.consumer_func : psi.compute_at_func;
-                        peer_ok = psi.enabled && !psi.stage_loads_in_registers &&
-                                  psi.compute_with_peer_func.empty() &&
-                                  psi.consumer_func == sa.shared_stage_in.consumer_func &&
-                                  p_anc == anchor_fn &&
-                                  psi.compute_at_var == sa.shared_stage_in.compute_at_var &&
-                                  psi.bx == sa.shared_stage_in.bx &&
-                                  psi.by == sa.shared_stage_in.by &&
-                                  ((psi.vec_lanes >= 2) == (sa.shared_stage_in.vec_lanes >= 2));
-                    }
-                    if (!peer_ok) {
-                        sa.shared_stage_in.compute_with_peer_func.clear();
-                    }
-                }
-            }
-            if (!valid_si) {
-                sa.shared_stage_in = SharedStageInSpec{};
-            }
-        }
 
         // Strict `.async()` and `.prefetch()` post-pass legality verification (Extension 4).
         if (sa.async_producer) {
@@ -1000,7 +922,9 @@ void apply_rule4_hardware_binding_and_legality(ScheduleTree &tree,
             if (st.prefetches.empty()) {
                 continue;
             }
-            if (target.has_gpu_feature()) {
+            // Prefetch inside a ComputeAt stage without its own outer row loop widens the
+            // enclosing symbolic bounds into a multi-thousand-row inner prefetch loop.
+            if (target.has_gpu_feature() || sa.placement != PlacementKind::ComputeRoot) {
                 st.prefetches.clear();
                 continue;
             }
@@ -1074,30 +998,89 @@ void apply_rule4_hardware_binding_and_legality(ScheduleTree &tree,
             return false;
         };
 
-        if (!sa.clone_in_specs.empty()) {
-            std::vector<CloneInSpec> kept_cl;
-            for (const CloneInSpec &ci : sa.clone_in_specs) {
-                if (is_valid_anchor_scope(ci.anchor_func, ci.compute_at_var) &&
-                    (ci.store_at_var.empty() || is_valid_anchor_scope(ci.anchor_func, ci.store_at_var))) {
-                    kept_cl.push_back(ci);
-                }
-            }
-            sa.clone_in_specs = std::move(kept_cl);
-        }
-
         if (!sa.virtual_nodes.empty()) {
             std::vector<VirtualStageSpec> kept_vn;
-            for (const VirtualStageSpec &vn : sa.virtual_nodes) {
+            for (VirtualStageSpec vn : sa.virtual_nodes) {
                 if (vn.kind == VirtualNodeKind::SelfWrapRoot) {
                     if (sa.placement == PlacementKind::ComputeRoot && !dag.nodes[i].is_output) {
-                        kept_vn.push_back(vn);
+                        kept_vn.push_back(std::move(vn));
                     }
                     continue;
                 }
-                if (is_valid_anchor_scope(vn.anchor_func, vn.compute_at_var) &&
-                    (vn.store_at_var.empty() || is_valid_anchor_scope(vn.anchor_func, vn.store_at_var))) {
-                    kept_vn.push_back(vn);
+                const std::string eff_anchor = vn.effective_anchor_func();
+                if (!is_valid_anchor_scope(eff_anchor, vn.compute_at_var) ||
+                    (!vn.store_at_var.empty() && !is_valid_anchor_scope(eff_anchor, vn.store_at_var))) {
+                    continue;
                 }
+                if (vn.kind == VirtualNodeKind::WrapEdge) {
+                    if (is_extern_func(dag.nodes[i])) {
+                        continue;
+                    }
+                    bool all_cons_ok = true;
+                    const FuncNode *single_cons = nullptr;
+                    for (const std::string &cn : vn.consumer_funcs) {
+                        const FuncNode *cn_node = dag.find_node(cn);
+                        if (!cn_node || cn_node->topo_index == i || is_extern_func(*cn_node) ||
+                            tree.funcs[cn_node->topo_index].placement == PlacementKind::ComputeInline) {
+                            all_cons_ok = false;
+                            break;
+                        }
+                        single_cons = cn_node;
+                    }
+                    if (!all_cons_ok) {
+                        continue;
+                    }
+                    if (vn.stage_loads_in_registers) {
+                        bool found_reg_scope = false;
+                        if (single_cons && vn.consumer_funcs.size() == 1) {
+                            for (const auto &spath : stage_scopes[single_cons->topo_index]) {
+                                for (const ScopeEntry &se : spath) {
+                                    if (se.func_name == single_cons->name &&
+                                        se.var_name == vn.reg_compute_at_var) {
+                                        found_reg_scope = true;
+                                        break;
+                                    }
+                                }
+                                if (found_reg_scope) {
+                                    break;
+                                }
+                            }
+                        }
+                        if (!found_reg_scope) {
+                            vn.stage_loads_in_registers = false;
+                            vn.reg_compute_at_var.clear();
+                        }
+                    }
+                    if (!vn.compute_with_peer_func.empty()) {
+                        const FuncNode *peer_n = dag.find_node(vn.compute_with_peer_func);
+                        bool peer_ok = false;
+                        if (peer_n && peer_n->topo_index >= 0 && peer_n->topo_index < i &&
+                            target.has_gpu_feature() &&
+                            dag.nodes[i].root_bounds.size() >= 2 &&
+                            peer_n->root_bounds.size() == dag.nodes[i].root_bounds.size() &&
+                            !vn.stage_loads_in_registers &&
+                            vn.consumer_funcs.size() == 1) {
+                            for (const VirtualStageSpec &psi : tree.funcs[peer_n->topo_index].virtual_nodes) {
+                                if (psi.kind == VirtualNodeKind::WrapEdge &&
+                                    !psi.stage_loads_in_registers &&
+                                    psi.compute_with_peer_func.empty() &&
+                                    psi.consumer_funcs == vn.consumer_funcs &&
+                                    psi.effective_anchor_func() == eff_anchor &&
+                                    psi.compute_at_var == vn.compute_at_var &&
+                                    psi.bx == vn.bx &&
+                                    psi.by == vn.by &&
+                                    ((psi.vec_lanes >= 2) == (vn.vec_lanes >= 2))) {
+                                    peer_ok = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!peer_ok) {
+                            vn.compute_with_peer_func.clear();
+                        }
+                    }
+                }
+                kept_vn.push_back(std::move(vn));
             }
             sa.virtual_nodes = std::move(kept_vn);
         }

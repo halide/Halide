@@ -111,8 +111,7 @@ void DecisionLog::record_winner_tree(const DAGInfo &dag, const ScheduleTree &win
     for (size_t i = 0; i < dag.nodes.size() && i < winner.funcs.size(); ++i) {
         const FuncNode &node = dag.nodes[i];
         const FuncScheduleSpec &fs = winner.funcs[i];
-        if (node.is_wrapper && node.producers.empty() &&
-            !fs.shared_stage_in.enabled && fs.clone_in_specs.empty()) {
+        if (node.is_wrapper && node.producers.empty() && fs.virtual_nodes.empty()) {
             continue;
         }
         WinnerFuncEntry e;
@@ -133,18 +132,18 @@ void DecisionLog::record_winner_tree(const DAGInfo &dag, const ScheduleTree &win
         e.async_producer = fs.async_producer;
         e.never_partition_all = fs.never_partition_all;
         e.gpu_max_registers = fs.gpu_max_registers;
-        if (fs.shared_stage_in.enabled) {
-            const std::string &anchor_name = fs.shared_stage_in.compute_at_func.empty() ?
-                                                 fs.shared_stage_in.consumer_func :
-                                                 fs.shared_stage_in.compute_at_func;
-            e.shared_stage_in = std::string(memory_label(fs.shared_stage_in.memory_type)) + "@" +
-                                anchor_name + "." + fs.shared_stage_in.compute_at_var +
-                                "(v" + std::to_string(fs.shared_stage_in.vec_lanes) + ")";
-            e.stage_loads_in_registers = fs.shared_stage_in.stage_loads_in_registers;
-        }
-        for (const CloneInSpec &ci : fs.clone_in_specs) {
-            const std::string &anchor_name = ci.anchor_func.empty() ? ci.consumer_func : ci.anchor_func;
-            e.clone_in_targets.push_back(ci.consumer_func + "->" + anchor_name + "." + ci.compute_at_var);
+        for (const VirtualStageSpec &vn : fs.virtual_nodes) {
+            if (vn.kind == VirtualNodeKind::WrapEdge && e.shared_stage_in.empty()) {
+                const std::string anchor_name = vn.effective_anchor_func();
+                e.shared_stage_in = std::string(memory_label(vn.memory_type)) + "@" +
+                                    anchor_name + "." + vn.compute_at_var +
+                                    "(v" + std::to_string(vn.vec_lanes) + ")";
+                e.stage_loads_in_registers = vn.stage_loads_in_registers;
+            } else if (vn.kind == VirtualNodeKind::SplitCone) {
+                const std::string anchor_name = vn.effective_anchor_func();
+                const std::string cons_name = !vn.consumer_funcs.empty() ? vn.consumer_funcs[0] : "";
+                e.clone_in_targets.push_back(cons_name + "->" + anchor_name + "." + vn.compute_at_var);
+            }
         }
         e.specializations_count = static_cast<int>(fs.specializations.size());
         for (const StageScheduleSpec &st : fs.stages) {

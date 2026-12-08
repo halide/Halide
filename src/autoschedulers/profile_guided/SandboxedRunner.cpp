@@ -968,14 +968,11 @@ bool remap_candidate_to_isolated_subdag(const DAGInfo &sub_dag,
             spec.func_index = sub_node.topo_index;
             spec.func_name = sub_node.name;
             spec.placement = PlacementKind::ComputeInline;
-            if (orig && orig->shared_stage_in.enabled &&
-                sub_dag.find_node(orig->shared_stage_in.consumer_func) != nullptr) {
-                spec.shared_stage_in = orig->shared_stage_in;
-            }
             if (orig) {
                 for (const VirtualStageSpec &vn : orig->virtual_nodes) {
+                    const std::string eff_anc = vn.effective_anchor_func();
                     if (vn.kind == VirtualNodeKind::WrapEdge &&
-                        !vn.anchor_func.empty() && sub_dag.find_node(vn.anchor_func) != nullptr) {
+                        !eff_anc.empty() && sub_dag.find_node(eff_anc) != nullptr) {
                         VirtualStageSpec kept = vn;
                         std::vector<std::string> sub_cons;
                         for (const std::string &cn : vn.consumer_funcs) {
@@ -985,6 +982,10 @@ bool remap_candidate_to_isolated_subdag(const DAGInfo &sub_dag,
                         }
                         if (vn.consumer_funcs.empty() || !sub_cons.empty()) {
                             kept.consumer_funcs = std::move(sub_cons);
+                            if (!kept.compute_with_peer_func.empty() &&
+                                !sub_dag.find_node(kept.compute_with_peer_func)) {
+                                kept.compute_with_peer_func.clear();
+                            }
                             spec.virtual_nodes.push_back(std::move(kept));
                         }
                     }
@@ -1003,12 +1004,33 @@ bool remap_candidate_to_isolated_subdag(const DAGInfo &sub_dag,
                 sub_tree.funcs.push_back(std::move(wrap_spec));
                 continue;
             }
+            aslog(2) << "ProfileGuided [Iso]: missing orig for sub_node=" << sub_node.name << "\n";
             return false;
         }
         FuncScheduleSpec spec = *orig;
         spec.func_index = sub_node.topo_index;
-        if (sub_node.is_output && spec.placement != PlacementKind::ComputeRoot) {
-            spec.placement = PlacementKind::ComputeRoot;
+        if (sub_node.is_output) {
+            if (spec.placement != PlacementKind::ComputeRoot) {
+                spec.placement = PlacementKind::ComputeRoot;
+                spec.hoist_storage = false;
+                spec.async_producer = false;
+                spec.fold_storage.reset();
+            }
+            spec.compute_at_func.clear();
+            spec.compute_at_var.clear();
+            spec.store_at_func.clear();
+            spec.store_at_var.clear();
+        } else if ((!spec.compute_at_func.empty() && !sub_dag.find_node(spec.compute_at_func)) ||
+                   (!spec.store_at_func.empty() && !sub_dag.find_node(spec.store_at_func))) {
+            // Shared inlinable helper (`shared_helper_inline_max_ops`) whose full-DAG schedule
+            // anchored inside a peer subgraph: inline inside this isolated sub-pipeline instead of
+            // falling back to a 74-node whole-DAG compile.
+            if (sub_node.func.get_contents().defined() && sub_node.func.can_be_inlined()) {
+                spec.placement = PlacementKind::ComputeInline;
+                spec.stages.clear();
+            } else {
+                spec.placement = PlacementKind::ComputeRoot;
+            }
             spec.compute_at_func.clear();
             spec.compute_at_var.clear();
             spec.store_at_func.clear();
@@ -1016,21 +1038,16 @@ bool remap_candidate_to_isolated_subdag(const DAGInfo &sub_dag,
             spec.hoist_storage = false;
             spec.async_producer = false;
             spec.fold_storage.reset();
-        } else {
-            if (!spec.compute_at_func.empty() && !sub_dag.find_node(spec.compute_at_func)) {
-                return false;
-            }
-            if (!spec.store_at_func.empty() && !sub_dag.find_node(spec.store_at_func)) {
-                return false;
-            }
         }
         if (!spec.compute_with_func.empty() && !sub_dag.find_node(spec.compute_with_func)) {
             spec.compute_with_func.clear();
             spec.compute_with_var.clear();
         }
-        if (!spec.shared_stage_in.compute_with_peer_func.empty() &&
-            !sub_dag.find_node(spec.shared_stage_in.compute_with_peer_func)) {
-            spec.shared_stage_in.compute_with_peer_func.clear();
+        for (VirtualStageSpec &vn : spec.virtual_nodes) {
+            if (!vn.compute_with_peer_func.empty() &&
+                !sub_dag.find_node(vn.compute_with_peer_func)) {
+                vn.compute_with_peer_func.clear();
+            }
         }
         sub_tree.funcs.push_back(std::move(spec));
     }
@@ -2182,6 +2199,7 @@ std::vector<CandidateRunResult> evaluate_candidates_batch(
                 for (const ScheduleTree &c_tree : candidates) {
                     ScheduleTree mapped;
                     if (!remap_candidate_to_isolated_subdag(iso_dag, iso_stand_in_to_orig, c_tree, &mapped)) {
+                        aslog(2) << "ProfileGuided [Iso]: remap failed for subgraph " << isolated_subgraph_id << "\n";
                         all_remapped = false;
                         break;
                     }
@@ -2192,6 +2210,9 @@ std::vector<CandidateRunResult> evaluate_candidates_batch(
                 } else {
                     iso_candidates.clear();
                 }
+            } else {
+                aslog(2) << "ProfileGuided [Iso]: try_build_isolated_subpipeline failed for subgraph "
+                         << isolated_subgraph_id << "\n";
             }
         }
 

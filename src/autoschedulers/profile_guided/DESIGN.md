@@ -1078,7 +1078,7 @@ entries):
 ```json
 {
   "format": "halide_pgas_schedule_tree",
-  "version": 1,
+  "version": 2,
   "funcs": [
     {
       "func_index": 1,
@@ -1094,14 +1094,15 @@ entries):
       "align_modulus": 8,
       "bound_extents": [{ "dim_var": "c", "extent": 4 }],
       "fold_storage": { "dim_var": "y", "factor": 8, "fold_forward": true },
-      "shared_stage_in": {
-        "enabled": false,
-        "memory_type": "GPUShared",
-        "vec_lanes": 1,
-        "align_modulus": 0
-      },
-      "clone_in": [
-        { "consumer_func": "out", "compute_at_var": "pg_yi", "vec_lanes": 8 }
+      "virtual_nodes": [
+        {
+          "kind": "SplitCone",
+          "consumer_funcs": ["out"],
+          "anchor_func": "out",
+          "compute_at_var": "pg_yi",
+          "memory_type": "Auto",
+          "vec_lanes": 8
+        }
       ],
       "specializations": [
         { "dim_index": 2, "min_val": 0, "extent_val": 4 }
