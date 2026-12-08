@@ -60,6 +60,12 @@ struct MemorySystem {
     double sustained_dram_bw_gbps = 32.0;
     double peak_fp32_gflops = 512.0;
     double ridge_point_flops_per_byte = 16.0;
+    // Per-call cost of a fresh heap allocation per byte beyond writing it (first-touch page
+    // faults), measured on CPU hosts and quantized to power-of-two steps; 0 when unknown.
+    double alloc_ns_per_byte = 0.0;
+    // Sustained ops/ns of vectorized, parallel stencil code on cache-resident data, measured on
+    // CPU hosts and quantized to power-of-two steps; 0 when unknown (use `peak_fp32_gflops`).
+    double sustained_gops = 0.0;
 };
 
 struct GPUInfo {

@@ -8,6 +8,7 @@
 #include "IsoSearch.h"
 #include "JsonParser.h"
 #include "Options.h"
+#include "RecomputeOrStore.h"
 #include "RuleGenerator.h"
 #include "RuleHelpers.h"
 #include "RuleLegality.h"
@@ -3169,9 +3170,14 @@ bool test_schedule_explainer() {
     PGAS_CHECK(unexplained.structural_hash() == good.structural_hash());
 
     // Emission: each comment sits directly above its Func's first statement, wrapped at 100
-    // columns; inlined Funcs are summarized once; no comments without reasons.
+    // columns; no comments without reasons.
     const std::string src = emit_schedule_source(good, dag, cpu_t, "// summary");
-    PGAS_CHECK(contains(src, "// Inlined: recomputed inside their consumers where used, with no buffer: ex_lev, ex_blur."));
+    // Inlined Funcs the recompute-or-store model chose get their own cost comparison; the plain
+    // inlined summary is left out when every inlined Func has one.
+    PGAS_CHECK(dag.find_node("ex_lev")->prefer_inline && dag.find_node("ex_blur")->prefer_inline);
+    PGAS_CHECK(contains(src, "// ex_lev: Inlined into ex_out: recomputing it where it is used (~"));
+    PGAS_CHECK(contains(src, "// ex_blur: Inlined into ex_out: recomputing it where it is used (~"));
+    PGAS_CHECK(src.find("// Inlined: recomputed inside their consumers") == std::string::npos);
     PGAS_CHECK(src.find("allocated once per") == std::string::npos);
     std::istringstream lines(src);
     std::string line;
@@ -3240,6 +3246,110 @@ bool test_schedule_explainer() {
     return true;
 }
 
+// Recompute-or-store compares inlining a Func into every consumer against computing it once at
+// root plus allocating it and, when the pipeline's intermediates overflow the last-level cache,
+// writing it to and reading it back from DRAM. Fixed hardware numbers keep the decisions exact.
+bool test_recompute_or_store() {
+    const Target cpu_t("x86-64-linux-avx-avx2-fma");
+    HardwareProfile hw = HardwareProfile::probe_for_target(cpu_t, /*allow_host_probe=*/false);
+    hw.cache_hierarchy.slc_or_l3_bytes = 4 * 1024 * 1024;
+    hw.memory_system.sustained_gops = 256.0;
+    hw.memory_system.sustained_dram_bw_gbps = 25.0;
+    hw.memory_system.alloc_ns_per_byte = 0.15;
+
+    Var x("x"), y("y"), k("k");
+    Func gray("rs_gray"), levels("rs_levels"), table("rs_table"), lut("rs_heavy"), hist("rs_hist"),
+        small("rs_small"), out("rs_out");
+    gray(x, y) = cast<float>(x + y) * 0.01f;
+    // A level stack read at levels 1 and 6: materializing computes levels 1..6, inlining only the
+    // 2 that are read.
+    levels(x, y, k) = gray(x, y) * cast<float>(k) + 0.5f;
+    // Read at one data-dependent level of 8 per point: inlining evaluates 1 point instead of 8.
+    table(x, y, k) = gray(x, y) * cast<float>(k);
+    // Expensive per point and read at 3x3 taps: materializing once is cheaper than 9 recomputes.
+    Expr v = cast<float>(x + y);
+    for (int i = 0; i < 16; i++) {
+        v = v * 0.99f + sqrt(v + 1.0f);
+    }
+    lut(x, y) = v;
+    // Funcs with update stages are never inlined.
+    hist(x) = 0.0f;
+    hist(x) += 1.0f;
+    // Read at 3 taps by out: cheaper to recompute only while storing it costs allocation and DRAM.
+    small(x, y) = gray(x, y) + 1.0f;
+    Expr idx = clamp(cast<int>(gray(x, y)), 0, 7);
+    Expr heavy_taps = 0.0f;
+    for (int dy = -1; dy <= 1; dy++) {
+        for (int dx = -1; dx <= 1; dx++) {
+            heavy_taps += lut(x + dx, y + dy);
+        }
+    }
+    out(x, y) = levels(x, y, 1) + levels(x, y, 6) + table(x, y, idx) + heavy_taps + hist(clamp(x, 0, 15)) +
+                small(x, y - 1) + small(x, y) + small(x, y + 1);
+    out.set_estimates({{0, 2048}, {0, 2048}});
+    Pipeline p(out);
+
+    DAGInfo dag = analyze_dag(p, cpu_t, hw);
+    auto node = [&](const Func &f) { return dag.find_node(f.name()); };
+    PGAS_CHECK(node(levels)->prefer_inline);
+    PGAS_CHECK(node(levels)->recompute_ns * 3.0 < node(levels)->materialize_ns);
+    PGAS_CHECK(!node(lut)->prefer_inline && node(lut)->recompute_ns > node(lut)->materialize_ns);
+    PGAS_CHECK(!node(hist)->prefer_inline && node(hist)->recompute_ns == 0.0);
+    PGAS_CHECK(node(table)->prefer_inline);
+    PGAS_CHECK(!node(out)->prefer_inline);
+    PGAS_CHECK(node(small)->prefer_inline);
+
+    // With free allocation and intermediates that fit in cache, the 3-tap Func is cheaper to store.
+    HardwareProfile roomy = hw;
+    roomy.memory_system.alloc_ns_per_byte = 0.0;
+    roomy.cache_hierarchy.slc_or_l3_bytes = uint64_t{1} << 40;
+    DAGInfo roomy_dag = analyze_dag(p, cpu_t, roomy);
+    PGAS_CHECK(!roomy_dag.find_node(small.name())->prefer_inline);
+    PGAS_CHECK(roomy_dag.find_node(levels.name())->prefer_inline);
+
+    // Root placements of prefer_inline Funcs become inline unless something is anchored to them or
+    // the placement is locked.
+    auto all_root = [&]() {
+        ScheduleTree tree;
+        for (const FuncNode &n : dag.nodes) {
+            FuncScheduleSpec spec;
+            spec.func_index = n.topo_index;
+            spec.func_name = n.name;
+            tree.funcs.push_back(spec);
+        }
+        return tree;
+    };
+    auto spec_of = [](ScheduleTree &tree, const Func &f) { return tree.find_func(f.name()); };
+    ScheduleTree tree = all_root();
+    PGAS_CHECK(node(gray)->prefer_inline);
+    PGAS_CHECK(inline_cheaper_to_recompute(tree, dag) == 4);
+    PGAS_CHECK(spec_of(tree, gray)->placement == PlacementKind::ComputeInline);
+    PGAS_CHECK(spec_of(tree, levels)->placement == PlacementKind::ComputeInline);
+    PGAS_CHECK(spec_of(tree, small)->placement == PlacementKind::ComputeInline);
+    PGAS_CHECK(spec_of(tree, lut)->placement == PlacementKind::ComputeRoot);
+
+    tree = all_root();
+    spec_of(tree, gray)->placement = PlacementKind::ComputeAt;
+    spec_of(tree, gray)->compute_at_func = levels.name();
+    spec_of(tree, gray)->compute_at_var = "y";
+    spec_of(tree, small)->lock_mask = ScheduleLock::Placement;
+    PGAS_CHECK(!nothing_anchored_to(tree, levels.name()));
+    PGAS_CHECK(inline_cheaper_to_recompute(tree, dag) == 1);
+    PGAS_CHECK(spec_of(tree, table)->placement == PlacementKind::ComputeInline);
+    PGAS_CHECK(spec_of(tree, levels)->placement == PlacementKind::ComputeRoot);
+    PGAS_CHECK(spec_of(tree, small)->placement == PlacementKind::ComputeRoot);
+
+    // Through the legality pass, the inlined Funcs lose their storage and loop directives.
+    tree = all_root();
+    apply_rule4_hardware_binding_and_legality(tree, dag, nullptr, cpu_t, hw, GrammarTuningConfig{});
+    PGAS_CHECK(spec_of(tree, levels)->placement == PlacementKind::ComputeInline);
+    PGAS_CHECK(spec_of(tree, levels)->stages.empty());
+    PGAS_CHECK(spec_of(tree, lut)->placement == PlacementKind::ComputeRoot);
+    explain_schedule(tree, dag, cpu_t, hw);
+    PGAS_CHECK(contains(spec_of(tree, levels)->reason, "is cheaper than storing it at root (96.0 MB, ~"));
+    return true;
+}
+
 int main() {
     try {
         if (!test_sha256_and_json()) {
@@ -3297,6 +3407,9 @@ int main() {
             return 1;
         }
         if (!test_schedule_explainer()) {
+            return 1;
+        }
+        if (!test_recompute_or_store()) {
             return 1;
         }
     } catch (const Halide::Error &e) {

@@ -617,6 +617,23 @@ capabilities:
      index reads per consumer point, so recomputing a gathered producer is
      costed as `consumer points × values read`, not its full extent
      (`WorkModel::GatherWork`).
+- **Recompute or store** (`RecomputeOrStore`, implemented first because it needs
+  no search): for every inlinable single-stage `Func` that is not a structural
+  cut or pyramid level, `mark_cheaper_to_recompute` compares inlining it into
+  all consumers (`Σ call sites × consumer evaluations × ops / sustained ops/ns`,
+  visiting consumers first so inlined chains multiply) against computing it once
+  at root (`points × ops / ops/ns + bytes × alloc ns/byte`, plus a DRAM round
+  trip when the pipeline's intermediates together exceed the last-level cache).
+  The allocation cost and the sustained stencil throughput are measured per host
+  (`intermediate_alloc_ns_per_byte`, `sustained_stencil_gops`, rounded to
+  2^(k/4) steps and carried in `HardwareProfile::memory_system`). Funcs where
+  recomputing wins (`FuncNode::prefer_inline`) are not cut when shared across
+  subgraphs, and Rule 4 rewrites any `compute_root` of them to inline unless
+  another `Func` is anchored to them. It deliberately does not override
+  structural or gather cuts: dissolving pyramid cuts made `lens_blur` candidates
+  uncompilable within budget, and inlining a gathered producer moves its own
+  producers into the gathering consumer, where bounds inference computes them
+  over the whole gathered range per tile.
 - **Targets**: per app, at least
   `min(2x handwritten, 85% of the bandwidth roofline)` (`scripts/ceilings.py`;
   several handwritten CPU schedules already run at the DRAM roofline, so 2x is
@@ -659,7 +676,9 @@ ______________________________________________________________________
   "memory_system": {
     "sustained_dram_bw_gbps": 68.0,
     "peak_fp32_gflops": 1200.0,
-    "ridge_point_flops_per_byte": 17.6
+    "ridge_point_flops_per_byte": 17.6,
+    "alloc_ns_per_byte": 0.149,
+    "sustained_gops": 304.4
   },
   "gpu": {
     "present": true,
@@ -674,6 +693,15 @@ ______________________________________________________________________
   }
 }
 ```
+
+`alloc_ns_per_byte` (per-call cost of a fresh heap intermediate beyond writing
+it) and `sustained_gops` (ops/ns of vectorized, parallel stencil code) are
+optional; on host-JIT CPU targets with a probed profile they are measured at
+startup and rounded to 2^(k/4) steps. They drive the recompute-or-store decision
+(Decision 12). `sustained_dram_bw_gbps` is still a per-core formula when probed;
+measuring it (~25 GB/s on the dev host, against 98 GB/s from the formula)
+regressed `lens_blur` and `local_laplacian` because legacy thresholds were tuned
+against the formula, so it waits for those thresholds to be retired.
 
 Five algebraic pruning rules filter candidate `ScheduleTree`s before LLVM/device
 compilation:

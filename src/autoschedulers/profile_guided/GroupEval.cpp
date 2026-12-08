@@ -195,9 +195,110 @@ double intermediate_alloc_ns_per_byte(const Target &target) {
     return ns_per_byte;
 }
 
+double sustained_stencil_gops(const Target &target) {
+    if (target.has_gpu_feature()) {
+        return 0.0;
+    }
+    static std::mutex mutex;
+    static std::map<std::string, double> cache;
+    std::lock_guard<std::mutex> lock(mutex);
+    const std::string key = target.to_string();
+    auto it = cache.find(key);
+    if (it != cache.end()) {
+        return it->second;
+    }
+    // A 4 MB float input stays in the last-level cache, so the stencil is compute-bound.
+    const int w = 1024, h = 1024;
+    Buffer<float> in(w + 2, h + 2), out(w, h);
+    in.fill(1.0f);
+    ImageParam ip(Float(32), 2, "pg_gops_in");
+    ip.set(in);
+    Var x("x"), y("y"), yo("yo"), yi("yi");
+    Func stencil("pg_gops_stencil");
+    Expr sum;
+    for (int dy = 0; dy < 3; ++dy) {
+        for (int dx = 0; dx < 3; ++dx) {
+            Expr tap = ip(x + dx, y + dy) * (1.0f + 0.125f * (3 * dy + dx));
+            sum = sum.defined() ? sum + tap : tap;
+        }
+    }
+    stencil(x, y) = sum;
+    const Target jit_target = target.without_feature(Target::Profile).without_feature(Target::NoRuntime);
+    stencil.split(y, yo, yi, 16).parallel(yo).vectorize(x, jit_target.natural_vector_size<float>() * 2);
+    stencil.compile_jit(jit_target);
+    Tools::BenchmarkConfig cfg;
+    cfg.min_time = 0.1;
+    const double t = Tools::benchmark([&]() { stencil.realize(out, jit_target); }, cfg).wall_time;
+    // 9 loads, 9 multiplies, 8 adds per point.
+    const double gops = t > 0.0 ? 26.0 * w * h / (t * 1e9) : 0.0;
+    cache[key] = gops;
+    return gops;
+}
+
 bool GroupingMeasurement::all_groups_succeeded() const {
     return std::all_of(groups.begin(), groups.end(),
                        [](const GroupMeasurement &g) { return g.succeeded; });
+}
+
+int64_t intermediate_sink_bytes(const DAGInfo &dag, const ScheduleTree &tree, int sink_index) {
+    const FuncNode &sink = dag.nodes[sink_index];
+    const FuncScheduleSpec *spec = tree.find_func(sink.name);
+    if (sink.is_output || spec == nullptr) {
+        return 0;
+    }
+    std::vector<int64_t> required;
+    for (const DimBound &db : sink.root_bounds) {
+        required.push_back(db.extent_est);
+    }
+    int64_t bytes = sink.bytes_per_point;
+    for (int64_t e : round_up_computed_extents(*spec, sink.func.args(), required)) {
+        bytes *= e;
+    }
+    return bytes;
+}
+
+void run_time_experiment(const Pipeline &pipeline,
+                         const DAGInfo &dag,
+                         const ScheduleTree &tree,
+                         const Target &target,
+                         const HardwareProfile &hw,
+                         const Options &options,
+                         int rounds,
+                         const std::string &out_path) {
+    bool ok = false;
+    double best_ms = 0.0;
+    double compile_sec = 0.0;
+    std::string error;
+    for (int r = 0; r < (std::max)(1, rounds); ++r) {
+        const CandidateRunResult res = evaluate_candidate_in_process(
+            pipeline, tree, dag, target, hw, options, /*collect_profile_counters=*/false);
+        if (!res.succeeded) {
+            error = res.error_message;
+            continue;
+        }
+        const double ms = res.wall_time_ns * 1e-6;
+        best_ms = ok ? (std::min)(best_ms, ms) : ms;
+        compile_sec = ok ? (std::min)(compile_sec, res.compile_sec) : res.compile_sec;
+        ok = true;
+    }
+    int64_t bytes = 0;
+    int groups = 0;
+    for (const Subgraph &g : partition_into_groups(dag, tree)) {
+        ++groups;
+        for (int s : g.root_cut_func_indices) {
+            bytes += intermediate_sink_bytes(dag, tree, s);
+        }
+    }
+    const double alloc_ms = intermediate_alloc_ns_per_byte(target) * static_cast<double>(bytes) * 1e-6;
+    aslog(1) << "ProfileGuided [time]: " << (ok ? std::to_string(best_ms) + " ms" : "FAILED: " + error)
+             << ", compile " << compile_sec << " s, " << groups << " groups, intermediates "
+             << bytes / (1024 * 1024) << " MB (~" << alloc_ms << " ms to allocate)\n";
+    std::ofstream ofs(out_path, std::ios::out | std::ios::trunc);
+    user_assert(ofs.good()) << "ProfileGuided: cannot write experiment output '" << out_path << "'\n";
+    ofs << "{\"ok\": " << (ok ? "true" : "false") << ", \"wall_ms\": " << best_ms
+        << ", \"compile_sec\": " << compile_sec << ", \"groups\": " << groups
+        << ", \"intermediate_bytes\": " << bytes << ", \"alloc_ms\": " << alloc_ms
+        << ", \"error\": \"" << json_escape(error.substr(0, 300)) << "\"}\n";
 }
 
 GroupingMeasurement measure_grouping(const Pipeline &pipeline,
@@ -216,21 +317,8 @@ GroupingMeasurement measure_grouping(const Pipeline &pipeline,
     for (const Subgraph &g : gdag.subgraphs) {
         GroupMeasurement gm;
         for (int s : g.root_cut_func_indices) {
-            const FuncNode &sink = dag.nodes[s];
-            gm.sinks.push_back(sink.name);
-            const FuncScheduleSpec *spec = tree.find_func(sink.name);
-            if (sink.is_output || spec == nullptr) {
-                continue;
-            }
-            std::vector<int64_t> required;
-            for (const DimBound &db : sink.root_bounds) {
-                required.push_back(db.extent_est);
-            }
-            int64_t bytes = sink.bytes_per_point;
-            for (int64_t e : round_up_computed_extents(*spec, sink.func.args(), required)) {
-                bytes *= e;
-            }
-            gm.intermediate_bytes += bytes;
+            gm.sinks.push_back(dag.nodes[s].name);
+            gm.intermediate_bytes += intermediate_sink_bytes(dag, tree, s);
         }
         gm.num_funcs = static_cast<int>(g.func_indices.size());
         if (!can_isolate_subgraph(pipeline, gdag, tree, g.id, target, hw, options.tuning)) {

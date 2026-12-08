@@ -16,6 +16,7 @@ add_autoscheduler(
     DecisionLog.cpp
     Options.cpp
     ProfileGuided.cpp
+    RecomputeOrStore.cpp
     TuningConfig.cpp
     RemoteHook.cpp
     RuleGenerator.cpp
@@ -54,6 +55,7 @@ add_executable(
     HardwareProfile.cpp
     JsonParser.cpp
     Options.cpp
+    RecomputeOrStore.cpp
     TuningConfig.cpp
     RemoteHook.cpp
     RuleHelpers.cpp

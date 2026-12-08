@@ -105,13 +105,13 @@ Options Options::parse(const AutoschedulerParams &params) {
     user_assert(opts.warmup_runs >= 0) << "ProfileGuided: warmup_runs must be >= 0\n";
     user_assert(opts.num_candidates >= 1) << "ProfileGuided: num_candidates must be >= 1\n";
     user_assert(opts.experiment.empty() || opts.experiment == "group_additivity" ||
-                opts.experiment == "work")
+                opts.experiment == "time" || opts.experiment == "work")
         << "ProfileGuided: unknown experiment '" << opts.experiment
-        << "' (expected 'group_additivity' or 'work')\n";
+        << "' (expected 'group_additivity', 'time' or 'work')\n";
     user_assert(opts.experiment.empty() || !opts.experiment_out.empty())
         << "ProfileGuided: experiment requires experiment_out\n";
-    user_assert(opts.experiment != "group_additivity" || !opts.schedule_in_path.empty())
-        << "ProfileGuided: experiment=group_additivity requires schedule_in\n";
+    user_assert(opts.experiment == "work" || opts.experiment.empty() || !opts.schedule_in_path.empty())
+        << "ProfileGuided: experiment=" << opts.experiment << " requires schedule_in\n";
 
     return opts;
 }

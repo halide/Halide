@@ -72,6 +72,7 @@ add_executable(
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/JsonParser.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/DecisionLog.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Options.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/RecomputeOrStore.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/TuningConfig.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/RemoteHook.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/RuleGenerator.cpp
@@ -128,6 +129,7 @@ add_executable(
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/IsoSearch.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/JsonParser.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Options.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/RecomputeOrStore.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/TuningConfig.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/RuleGenerator.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/RuleHelpers.cpp

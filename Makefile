@@ -1571,6 +1571,7 @@ PGAS_INTERNAL_TEST_SRCS = \
 	$(SRC_DIR)/autoschedulers/profile_guided/HardwareProfile.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/JsonParser.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/Options.cpp \
+	$(SRC_DIR)/autoschedulers/profile_guided/RecomputeOrStore.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/TuningConfig.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/RuleGenerator.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/RuleHelpers.cpp \

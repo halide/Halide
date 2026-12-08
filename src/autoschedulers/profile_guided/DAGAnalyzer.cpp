@@ -1,6 +1,7 @@
 #include "DAGAnalyzer.h"
 
 #include "FusionDP.h"
+#include "RecomputeOrStore.h"
 
 #include "ASLog.h"
 
@@ -1627,7 +1628,7 @@ void mark_round_up_safe_funcs(const Scope<Interval> &param_scope,
 }
 
 // Partitions `dag.nodes` into coarsened `Subgraph`s rooted at structural cut nodes.
-void partition_dag_into_subgraphs(const TuningConfig &tuning, DAGInfo &dag, bool is_gpu) {
+void partition_dag_into_subgraphs(const TuningConfig &tuning, DAGInfo &dag) {
     const int num_nodes = static_cast<int>(dag.nodes.size());
     std::vector<int> owner_cut(num_nodes, -1);
 
@@ -1657,12 +1658,8 @@ void partition_dag_into_subgraphs(const TuningConfig &tuning, DAGInfo &dag, bool
             for (const StageAnalysis &sa : node.stages) {
                 ops += sa.ops.total_alu_ops() + sa.ops.loads;
             }
-            const bool inline_oversized_shared =
-                (is_gpu && node.consumers.size() <= 2 &&
-                 static_cast<uint64_t>(node.estimated_root_bytes) >= (64ULL << 20) &&
-                 ops <= tuning.grammar.max_inlined_ast_ops);
             if (node.func.can_be_inlined() &&
-                (ops <= tuning.dag.shared_helper_inline_max_ops || inline_oversized_shared)) {
+                (node.prefer_inline || ops <= tuning.dag.shared_helper_inline_max_ops)) {
                 owner_cut[i] = *consumer_cuts.rbegin();
             } else {
                 node.is_structural_cut = true;
@@ -2470,7 +2467,8 @@ DAGInfo analyze_dag(const Pipeline &pipeline,
 
     mark_round_up_safe_funcs(param_scope, func_val_bounds, dag);
     mark_structural_cut_nodes(target, hw, tuning, dag);
-    partition_dag_into_subgraphs(tuning, dag, target.has_gpu_feature());
+    mark_cheaper_to_recompute(target, hw, dag);
+    partition_dag_into_subgraphs(tuning, dag);
 
     aslog(1) << "ProfileGuided: DAG analyzed (" << dag.nodes.size() << " funcs, "
              << dag.subgraphs.size() << " subgraphs, max_pyramid_depth="

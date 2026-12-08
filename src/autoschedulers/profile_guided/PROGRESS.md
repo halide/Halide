@@ -18,6 +18,13 @@ tournament search, an ephemeral online surrogate, and closed-loop CEGAR repair).
 
 ### Current Headline Status
 
+- **Section 7.6 (2026-12) Update**: a recompute-or-store cost model
+  (`RecomputeOrStore`, measured allocation cost and stencil throughput) inlines
+  shared intermediates that are cheaper to recompute than to allocate and store.
+  CPU GeoMean **`0.809x` → `0.881x`** vs handwritten (17/17 complete, 6 wins);
+  `local_laplacian` **0.31x → 0.99x**, `interpolate` 0.48x → 0.71x. See
+  [Section 7.6](#76-recompute-or-store-recomputeorstore).
+
 - **Section 7 (2026-12) Update**: fresh CPU baseline **`0.809x`** GeoMean vs
   handwritten (5/17 wins); per-app roofline targets (`scripts/ceilings.py`) show
   2x is physically unreachable on `simple_blur` and `unsharp` (handwritten
@@ -1579,14 +1586,89 @@ schedule's key trick: `gPyramid0` (192 MB at root) is read through the inlined
 `lPyramid0` with a data-dependent index needing 2 of 8 levels per point, so a
 `clone_in` copy inside `outLPyramid0` would evaluate ~6.4x fewer points.
 
-### 7.6 Next Steps
+### 7.6 Recompute or Store (`RecomputeOrStore`)
 
-1. Finish G1 on `local_laplacian` and `lens_blur` (CPU), then GPU.
-2. Add the gather-selectivity, allocation and task-count terms to the cost
-   model, and the per-`Func` moves that the `Check:` notes call for (`clone_in`
-   into gathering consumers, slice-dimension hoisting) to the search, measured
-   per group.
-3. Measured group merging behind `search.engine=groups|legacy`; retire subsumed
-   templates and config keys once it reaches parity.
-4. Rename internal `PGAS` identifiers to `ProfileGuided` (namespace, files,
-   worker executable); keep "ProfileGuided (PGAS)" as the docs abbreviation.
+The `local_laplacian` explanation pointed at the largest CPU gap: the shipped
+schedule kept `gPyramid0` (192 MB) and `gray` (24 MB) at root, and with ~288 MB
+of root intermediates the whole run was dominated by allocation and DRAM
+traffic. Hand-edited trees, timed with the new `experiment=time` (whole-pipeline
+time of a `schedule_in` tree, with its intermediate bytes and estimated
+allocation time), showed inlining just those two takes the tree from 70.98 ms to
+24.67 ms.
+
+`mark_cheaper_to_recompute` turns that into a general cost decision for every
+inlinable single-stage `Func` (DESIGN.md Decision 12):
+
+- recompute = Σ call sites × consumer evaluations × ops / sustained ops/ns,
+  visiting consumers first so inlined chains multiply;
+- store = points × ops / ops/ns + bytes × allocation ns/byte + a DRAM round trip
+  when the pipeline's intermediates together exceed the LLC.
+
+Two host measurements feed it, taken at startup on CPU host-JIT targets and
+rounded to 2^(k/4) steps: allocation 0.14–0.17 ns/byte (flat from 2 MB to 128
+MB), and a 3x3 float stencil at 254–297 ops/ns (2.7x below the 761 GFLOP/s FMA
+peak). Shared `Func`s that recompute cheaper are not cut, and Rule 4 rewrites
+their `compute_root` to inline when nothing is anchored to them. Explained
+schedules state the comparison, e.g.
+`gPyramid0: Inlined into f4, lPyramid0: recomputing it where it is used (~8.2 ms) is cheaper than storing it at root (191.7 MB, ~38 ms to compute, allocate, and move through memory).`
+The shipped `local_laplacian` schedule is still `budget_fallback` after 4
+measured candidates; the gain comes entirely from the analytical decision
+applied to the fallback tree, which is the point: deep pipelines need placement
+decided before measurement.
+
+What did not work, and why the scope is narrow:
+
+- **Dissolving FusionDP's pyramid cuts** (`multiscale_boundary`,
+  `slice_pyramid_sink`) made `lens_blur` exceed the build timeout.
+- **Dissolving `data_dependent_gather` cuts** regressed `lens_blur` from 19.7 to
+  28.7 ms: inlining a gathered `Func` moves its producers into the gathering
+  consumer, where bounds inference computes them over the whole gathered range.
+- **Correcting the probed DRAM bandwidth** (formula 98 GB/s vs measured 25 GB/s)
+  moved `lens_blur` to 28.7 ms and `local_laplacian` to 28–29 ms through the
+  legacy thresholds that read it (FusionDP, RulePlacement's ridge point, the
+  pruner, the surrogate); with the formula left in place they measured 18.6 and
+  24.3 ms. The formula stays until those thresholds are retired.
+- **A host-expression-size guard** could not separate `lens_blur`'s upsampling
+  chain (110 ops) from `local_laplacian`'s profitable inlines (109–166 ops), so
+  it was dropped.
+
+CPU sweep (30 s, 4 ABBA launches, facts off) vs the Section 7.1 baseline:
+
+| App                        |   Baseline | Recompute or store |
+| :------------------------- | ---------: | -----------------: |
+| `bgu`                      |      1.28x |              1.27x |
+| `bilateral_grid`           |      0.66x |              0.63x |
+| `camera_pipe`              |      0.50x |              0.50x |
+| `compositing`              |      0.97x |              1.08x |
+| `conv_layer`               |      1.38x |              1.37x |
+| `depthwise_separable_conv` |      0.62x |              0.63x |
+| `harris`                   |      1.59x |              1.40x |
+| `hist`                     |      0.73x |              0.69x |
+| `iir_blur`                 |      0.98x |              0.94x |
+| `interpolate`              |      0.48x |              0.71x |
+| `lens_blur`                |      0.36x |              0.33x |
+| `local_laplacian`          |      0.31x |              0.99x |
+| `max_filter`               |      1.44x |              1.39x |
+| `nl_means`                 |      0.95x |              0.97x |
+| `simple_blur`              |      1.21x |              1.22x |
+| `stencil_chain`            |      0.87x |              0.92x |
+| `unsharp`                  |      0.88x |              0.99x |
+| **GeoMean**                | **0.809x** |         **0.881x** |
+
+`local_laplacian` (79.9 → 24.9 ms) and `interpolate` (21.8 → 15.6 ms) are the
+real changes; the other moves are within the paired noise bands and
+search-to-search variance.
+
+### 7.7 Next Steps
+
+1. `lens_blur` (0.33x) still ends in `budget_fallback`: the handwritten schedule
+   computes the whole pyramid per `(z, c)` slice inside `cost_pyramid_pull[1]`.
+   Slice-dimension hoisting is the next per-`Func` move.
+2. `camera_pipe` (0.50x), `bilateral_grid` (0.63x), `depthwise_separable_conv`
+   (0.63x), `hist` (0.69x): diff the explained schedules against the handwritten
+   ones for the next general levers (task counts below thread count, as flagged
+   on `bilateral_grid`'s `blury`, and `clone_in` into gathering consumers).
+3. Finish G1 on `local_laplacian` and `lens_blur` (CPU), then GPU.
+4. Measured group merging behind `search.engine=groups|legacy`; retire subsumed
+   templates and config keys once it reaches parity, then measure DRAM bandwidth
+   instead of deriving it.

@@ -1315,11 +1315,17 @@ std::string emit_schedule_source(const ScheduleTree &tree,
     std::ostringstream body_out;
 
     std::vector<std::string> inlined_explained;
+    std::ostringstream costed_inline_out;
     for (size_t idx : rev_order) {
         const FuncScheduleSpec &spec = tree.funcs[idx];
         if (spec.placement == PlacementKind::ComputeInline && !spec.reason.empty() &&
             !(dag_nodes[idx] && dag_nodes[idx]->is_output) && spec.virtual_nodes.empty()) {
-            inlined_explained.push_back(spec.func_name);
+            // Funcs inlined by the recompute-or-store cost model get their own cost comparison.
+            if (dag_nodes[idx] && dag_nodes[idx]->prefer_inline) {
+                emit_reason_comment(spec.func_name, spec.reason, costed_inline_out);
+            } else {
+                inlined_explained.push_back(spec.func_name);
+            }
         }
     }
     if (!inlined_explained.empty()) {
@@ -1330,6 +1336,7 @@ std::string emit_schedule_source(const ScheduleTree &tree,
         emit_reason_comment("Inlined", "recomputed inside their consumers where used, with no buffer: " + list + ".",
                             body_out);
     }
+    body_out << costed_inline_out.str();
 
     // Pass 0: Emit clean unsplit `Func::clone_in` declarations before Pass 1 mutates producer stage splits.
     std::vector<std::vector<std::string>> virtual_clone_cnames(tree.funcs.size());

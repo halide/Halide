@@ -1328,6 +1328,8 @@ void parse_memory_system_json(const std::map<std::string, JsonValue> *mem, Memor
         json_read_positive_double(*mem, "memory_system", "peak_fp32_gflops", &out->peak_fp32_gflops);
         has_explicit_ridge = json_read_positive_double(
             *mem, "memory_system", "ridge_point_flops_per_byte", &out->ridge_point_flops_per_byte);
+        json_read_positive_double(*mem, "memory_system", "alloc_ns_per_byte", &out->alloc_ns_per_byte);
+        json_read_positive_double(*mem, "memory_system", "sustained_gops", &out->sustained_gops);
     }
     if (!has_explicit_ridge && out->sustained_dram_bw_gbps > 0.0) {
         out->ridge_point_flops_per_byte = out->peak_fp32_gflops / out->sustained_dram_bw_gbps;
@@ -1468,7 +1470,15 @@ std::string HardwareProfile::to_json() const {
         << "  \"memory_system\": {\n"
         << "    \"sustained_dram_bw_gbps\": " << format_json_double(memory_system.sustained_dram_bw_gbps) << ",\n"
         << "    \"peak_fp32_gflops\": " << format_json_double(memory_system.peak_fp32_gflops) << ",\n"
-        << "    \"ridge_point_flops_per_byte\": " << format_json_double(memory_system.ridge_point_flops_per_byte) << "\n"
+        << "    \"ridge_point_flops_per_byte\": " << format_json_double(memory_system.ridge_point_flops_per_byte);
+    // Measured costs are written only when known (the reader requires positive values).
+    if (memory_system.alloc_ns_per_byte > 0.0) {
+        oss << ",\n    \"alloc_ns_per_byte\": " << format_json_double(memory_system.alloc_ns_per_byte);
+    }
+    if (memory_system.sustained_gops > 0.0) {
+        oss << ",\n    \"sustained_gops\": " << format_json_double(memory_system.sustained_gops);
+    }
+    oss << "\n"
         << "  },\n"
         << "  \"gpu\": {\n"
         << "    \"present\": " << (gpu.present ? "true" : "false") << ",\n"

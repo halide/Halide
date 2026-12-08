@@ -36,6 +36,13 @@ std::string format_ratio(double r) {
     return buf;
 }
 
+std::string format_ms(double ns) {
+    char buf[32];
+    const double ms = ns * 1e-6;
+    std::snprintf(buf, sizeof(buf), ms < 0.1 ? "%.3f ms" : (ms < 10.0 ? "%.1f ms" : "%.0f ms"), ms);
+    return buf;
+}
+
 std::string type_name(const Type &t) {
     std::string base = t.is_float() ? "float" : (t.is_uint() ? "uint" : (t.is_bool() ? "bool" : "int"));
     return t.is_bool() ? base : base + std::to_string(t.bits());
@@ -373,8 +380,15 @@ std::string explain_func(const FuncNode &node,
     } else {
         switch (spec.placement) {
         case PlacementKind::ComputeInline:
-            parts.push_back("Inlined into " + names_list(node.consumers) +
-                            ": recomputed where it is used, with no buffer.");
+            if (node.prefer_inline) {
+                parts.push_back("Inlined into " + names_list(node.consumers) + ": recomputing it where it is used (~" +
+                                format_ms(node.recompute_ns) + ") is cheaper than storing it at root (" +
+                                format_bytes(static_cast<double>(node.estimated_root_bytes)) + ", ~" +
+                                format_ms(node.materialize_ns) + " to compute, allocate, and move through memory).");
+            } else {
+                parts.push_back("Inlined into " + names_list(node.consumers) +
+                                ": recomputed where it is used, with no buffer.");
+            }
             break;
         case PlacementKind::ComputeRoot: {
             std::string s = "At root: " + join(shape, "x") + " " + type_name(t) + " (" + format_bytes(buffer_bytes) +

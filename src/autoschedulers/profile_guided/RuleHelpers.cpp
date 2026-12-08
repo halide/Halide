@@ -92,6 +92,16 @@ bool can_inline_func(const FuncNode &node) {
            node.stages[0].rvars.empty();
 }
 
+bool is_hard_semantic_cut_node(const FuncNode &node) {
+    return node.is_output ||
+           is_extern_func(node) ||
+           node.pyramid_octave >= 1 ||
+           node.cut_reason == "histogram_scatter" ||
+           node.cut_reason == "scatter_consumer_root" ||
+           node.cut_reason == "sequential_recurrence" ||
+           node.cut_reason == "data_dependent_gather";
+}
+
 bool is_pure_undef_stage(const FuncNode &node, int stage_index) {
     if (stage_index != 0 || !node.func.get_contents().defined() || !node.func.has_pure_definition()) {
         return false;

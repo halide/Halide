@@ -53,8 +53,9 @@ struct Options {
     // (`ScheduleExplainer`), and the ScheduleTree JSON / decision report with the same text.
     bool explain = true;
     // Diagnostic experiment run instead of searching: "group_additivity" (spike G1 on the
-    // `schedule_in` tree, see `GroupEval.h`) or "work" (schedule-independent work and I/O bytes,
-    // see `WorkModel.h`), with its variant count and JSON output.
+    // `schedule_in` tree, see `GroupEval.h`), "time" (whole-pipeline time of the `schedule_in`
+    // tree) or "work" (schedule-independent work and I/O bytes, see `WorkModel.h`), with its
+    // variant and round counts and JSON output.
     std::string experiment;
     int experiment_variants = 0;
     int experiment_rounds = 3;

@@ -51,6 +51,11 @@ struct GroupingMeasurement {
 // producer/consumer micro-pipeline. 0 on GPU targets, whose runtimes reuse device allocations.
 double intermediate_alloc_ns_per_byte(const Target &target);
 
+// Sustained ALU+load throughput (ops/ns, counted like `OpCounts::total_alu_ops() + loads`) of
+// parallel vectorized stencil code on cache-resident data, measured once per process with a 3x3
+// float stencil. 0 on GPU targets.
+double sustained_stencil_gops(const Target &target);
+
 // Times `tree` on the whole pipeline and each of its groups in isolation (in-process, RunGen
 // protocol, no profiler), keeping the fastest of `rounds` interleaved measurements of each.
 GroupingMeasurement measure_grouping(const Pipeline &pipeline,
@@ -73,6 +78,21 @@ void run_group_additivity_experiment(const Pipeline &pipeline,
                                      const Options &options,
                                      int num_variants,
                                      const std::string &out_path);
+
+// Bytes allocated per call for group sink `sink_index` when it is an intermediate (0 for outputs):
+// the region the schedule computes, including RoundUp tails.
+int64_t intermediate_sink_bytes(const DAGInfo &dag, const ScheduleTree &tree, int sink_index);
+
+// Times `tree` on the whole pipeline (fastest of `rounds`) and writes the time, compile time and
+// the intermediate bytes it allocates per call as JSON to `out_path` (`experiment=time`).
+void run_time_experiment(const Pipeline &pipeline,
+                         const DAGInfo &dag,
+                         const ScheduleTree &tree,
+                         const Target &target,
+                         const HardwareProfile &hw,
+                         const Options &options,
+                         int rounds,
+                         const std::string &out_path);
 
 }  // namespace ProfileGuided
 }  // namespace Autoscheduler

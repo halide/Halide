@@ -4,6 +4,7 @@
 #include "HardwareProfile.h"
 #include "Options.h"
 #include "RuleHelpers.h"
+#include "SandboxedRunner.h"
 #include "ScheduleCache.h"
 #include "ScheduleEmitter.h"
 #include "ScheduleExplainer.h"
@@ -17,6 +18,7 @@
 #include "HalidePlugin.h"
 
 #include <algorithm>
+#include <cmath>
 #include <string>
 #include <utility>
 
@@ -36,6 +38,26 @@ HardwareProfile resolve_hardware_profile(const Target &target, const Options &op
         return HardwareProfile::load_from_json_file(options.hw_profile_path);
     }
     return HardwareProfile::probe_for_target(target, /*allow_host_probe=*/!options.strict_determinism);
+}
+
+// Measures the per-byte cost of a fresh intermediate allocation and the sustained stencil
+// throughput on host-JIT CPU targets when the profile was probed; values are rounded to
+// quarter-octave steps (2^(k/4)) so run-to-run noise rarely changes a decision.
+void measure_host_costs(const Target &target, const Options &options, HardwareProfile *hw) {
+    if (!options.hw_profile_path.empty() || options.strict_determinism || target.has_gpu_feature() ||
+        !can_host_jit_execute(target)) {
+        return;
+    }
+    auto quantize = [](double v, double floor) {
+        return v < floor ? 0.0 : std::exp2(std::round(4.0 * std::log2(v)) / 4.0);
+    };
+    MemorySystem &mem = hw->memory_system;
+    const double ns_per_byte = intermediate_alloc_ns_per_byte(target);
+    const double gops = sustained_stencil_gops(target);
+    mem.alloc_ns_per_byte = quantize(ns_per_byte, 1.0 / 64);
+    mem.sustained_gops = quantize(gops, 1.0);
+    aslog(1) << "ProfileGuided: measured intermediate allocation " << ns_per_byte << " ns/byte, stencil "
+             << gops << " ops/ns (using " << mem.alloc_ns_per_byte << ", " << mem.sustained_gops << ")\n";
 }
 
 // Computes `*cache_key_out` when `options.cache_dir` is set; on a cache hit, applies the cached schedule in place to `pipeline`, populates `*results`, and returns true.
@@ -141,7 +163,7 @@ struct ProfileGuided {
 
         const Options options = Options::parse(params_in);
         BudgetTimer timer(options.budget_sec);
-        const HardwareProfile hw = resolve_hardware_profile(target, options);
+        HardwareProfile hw = resolve_hardware_profile(target, options);
         // Persistent candidate workers live only for this autoscheduling run (also on exceptions).
         struct PoolShutdown {
             ~PoolShutdown() {
@@ -171,6 +193,7 @@ struct ProfileGuided {
         dlog.budget_sec = options.budget_sec;
 
         const double t_dag_start = timer.elapsed_sec();
+        measure_host_costs(target, options, &hw);
         DAGInfo dag = analyze_dag(pipeline, target, hw, options.tuning);
         if (options.experiment == "work") {
             save_pipeline_work_json(compute_pipeline_work(dag), options.experiment_out);
@@ -206,6 +229,9 @@ struct ProfileGuided {
                 if (options.experiment == "group_additivity") {
                     run_group_additivity_experiment(pipeline, dag, lifted_schedule, target, hw, options,
                                                     options.experiment_variants, options.experiment_out);
+                } else if (options.experiment == "time") {
+                    run_time_experiment(pipeline, dag, lifted_schedule, target, hw, options,
+                                        options.experiment_rounds, options.experiment_out);
                 }
                 Pipeline mutable_pipe = pipeline;
                 reset_pipeline_schedules_in_place(mutable_pipe);

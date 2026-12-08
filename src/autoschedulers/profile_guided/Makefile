@@ -30,6 +30,7 @@ PROFILE_GUIDED_PLUGIN_SRCS = \
 	$(SRC)/DecisionLog.cpp \
 	$(SRC)/Options.cpp \
 	$(SRC)/ProfileGuided.cpp \
+	$(SRC)/RecomputeOrStore.cpp \
 	$(SRC)/TuningConfig.cpp \
 	$(SRC)/RemoteHook.cpp \
 	$(SRC)/RuleGenerator.cpp \
@@ -60,6 +61,7 @@ PROFILE_GUIDED_WORKER_SRCS = \
 	$(SRC)/HardwareProfile.cpp \
 	$(SRC)/JsonParser.cpp \
 	$(SRC)/Options.cpp \
+	$(SRC)/RecomputeOrStore.cpp \
 	$(SRC)/TuningConfig.cpp \
 	$(SRC)/RemoteHook.cpp \
 	$(SRC)/RuleHelpers.cpp \

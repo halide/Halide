@@ -125,6 +125,10 @@ int effective_vector_lanes(int natural_v, int64_t dim_extent);
 
 bool is_extern_func(const FuncNode &node);
 bool can_inline_func(const FuncNode &node);
+// Returns true when `node` requires a mandatory `ComputeRoot` buffer boundary under Halide semantics
+// (`pipeline_output`, `extern_stage`, `pyramid_octave >= 1`, `multiscale_boundary`, `histogram_scatter`,
+// 0D `sequential_recurrence`, or `data_dependent_gather`). Soft multi-consumer / large-DAG cuts return false.
+bool is_hard_semantic_cut_node(const FuncNode &node);
 bool is_pure_undef_stage(const FuncNode &node, int stage_index);
 int num_func_stages(const FuncNode &node);
 

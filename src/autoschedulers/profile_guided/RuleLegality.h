@@ -8,11 +8,6 @@ namespace Internal {
 namespace Autoscheduler {
 namespace ProfileGuided {
 
-// Returns true when `node` requires a mandatory `ComputeRoot` buffer boundary under Halide semantics
-// (`pipeline_output`, `extern_stage`, `pyramid_octave >= 1`, `multiscale_boundary`, `histogram_scatter`,
-// 0D `sequential_recurrence`, or `data_dependent_gather`). Soft multi-consumer / large-DAG cuts return false.
-bool is_hard_semantic_cut_node(const FuncNode &node);
-
 // Pairs independent sibling stages sharing common producers via compute_with.
 void try_apply_sibling_compute_with(ScheduleTree &tree,
                                     const DAGInfo &dag,

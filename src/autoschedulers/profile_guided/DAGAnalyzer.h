@@ -114,6 +114,12 @@ struct FuncNode {
     // True when `TailStrategy::RoundUp` may over-compute this Func without widening the region
     // required from any pipeline input or output buffer (see `mark_round_up_safe_funcs`).
     bool round_up_safe = false;
+    // Estimated whole-pipeline cost of inlining this Func into all its consumers versus computing
+    // it once at root (including allocation and DRAM traffic); `prefer_inline` when inlining is
+    // cheaper (see `mark_cheaper_to_recompute`).
+    bool prefer_inline = false;
+    double recompute_ns = 0.0;
+    double materialize_ns = 0.0;
 };
 
 struct Subgraph {

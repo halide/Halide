@@ -1,5 +1,6 @@
 #include "RuleLegality.h"
 
+#include "RecomputeOrStore.h"
 #include "RuleReduction.h"
 #include "RuleTiling.h"
 
@@ -245,20 +246,6 @@ void drop_bounds_not_covering_compute_site(ScheduleTree &tree,
         }
     }
 }
-
-}  // namespace
-
-bool is_hard_semantic_cut_node(const FuncNode &node) {
-    return node.is_output ||
-           is_extern_func(node) ||
-           node.pyramid_octave >= 1 ||
-           node.cut_reason == "histogram_scatter" ||
-           node.cut_reason == "scatter_consumer_root" ||
-           node.cut_reason == "sequential_recurrence" ||
-           node.cut_reason == "data_dependent_gather";
-}
-
-namespace {
 
 // Returns true if `node` is a single-stage, non-output, non-extern, non-async Func with no child
 // computed/stored inside it and a placement eligible for `compute_with` fusion.
@@ -909,6 +896,7 @@ void apply_rule4_hardware_binding_and_legality(ScheduleTree &tree,
                                                const GrammarTuningConfig &gtune) {
     const int n_funcs = static_cast<int>(dag.nodes.size());
     tree.funcs.resize(n_funcs);
+    inline_cheaper_to_recompute(tree, dag);
 
     for (int i = 0; i < n_funcs; ++i) {
         normalize_func_placement_and_storage(
@@ -926,6 +914,11 @@ void apply_rule4_hardware_binding_and_legality(ScheduleTree &tree,
         std::vector<ScopeEntry> enclosing_prefix;
         if (!verify_lca_scope_and_sanitize_gpu_nesting(
                 dag, tree, i, stage_scopes, target, spec, enclosing_prefix)) {
+            if (node.prefer_inline && nothing_anchored_to(tree, node.name)) {
+                spec.placement = PlacementKind::ComputeInline;
+                normalize_func_placement_and_storage(i, node, trace, target, hw, gtune, spec);
+                continue;
+            }
             spec = build_safe_root_func_spec(node, trace, target, hw, gtune);
             enclosing_prefix.clear();
         }
