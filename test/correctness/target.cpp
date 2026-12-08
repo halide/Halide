@@ -274,6 +274,14 @@ int main(int argc, char **argv) {
         {"arm-64-ios-arm64e_x1-armv89a", "arm-64-ios-arm64e_x1-armv88a", "arm-64-ios-arm64e_x1-armv88a"},
         {"arm-64-ios-arm64e_x1", "arm-64-ios-arm64e", ""},
         {"arm-64-ios-arm64e_x1", "arm-64-ios-arm64e-armv87a", ""},
+        {"arm-64-ios14.0", "arm-64-ios16.0", "arm-64-ios14.0"},
+        {"arm-64-ios16.0", "arm-64-ios14.0", "arm-64-ios14.0"},
+        {"arm-64-ios14.0", "arm-64-ios", "arm-64-ios14.0"},
+        {"arm-64-ios", "arm-64-ios14.0", "arm-64-ios14.0"},
+        {"arm-64-ios17.0", "arm-64-ios", "arm-64-ios"},
+        {"arm-64-ios15.0", "arm-64-ios", "arm-64-ios"},
+        {"arm-64-ios15.0", "arm-64-ios15.0", "arm-64-ios15.0"},
+        {"x86-64-macos10.15", "x86-64-macos", "x86-64-macos10.15"},
     };
     for (const auto &test : gcd_tests) {
         Target result{};
@@ -357,6 +365,88 @@ int main(int argc, char **argv) {
     if (with_sme_svl.sme_streaming_vector_bits() != 1024) {
         printf("SME SVL not populated in constructor.\n");
         return 1;
+    }
+
+    // Minimum OS deployment target version (e.g. ios14.0, macos13.5)
+    if (!Target().min_os_version.empty() ||
+        Target::OSVersion().to_string() != "" ||
+        Target::OSVersion(15).to_string() != "15.0" ||
+        Target::OSVersion(15, 2, 1).to_string() != "15.2.1" ||
+        !(Target::OSVersion(14, 0) < Target::OSVersion(14, 1)) ||
+        !(Target::OSVersion(14, 1) < Target::OSVersion(14, 1, 1)) ||
+        !(Target::OSVersion(14, 9, 9) < Target::OSVersion(15, 0, 0)) ||
+        !(Target::OSVersion(15) == Target::OSVersion(15, 0, 0))) {
+        printf("OSVersion basics failure.\n");
+        return 1;
+    }
+    {
+        Target t_ios_14("arm-64-ios14");
+        if (t_ios_14.min_os_version != Target::OSVersion(14, 0, 0) ||
+            t_ios_14.to_string() != "arm-64-ios14.0" ||
+            Target(t_ios_14.to_string()) != t_ios_14) {
+            printf("ios14 parse/roundtrip failure: %s\n", t_ios_14.to_string().c_str());
+            return 1;
+        }
+        Target t_ios_patch("arm-64-ios15.2.1-simulator");
+        if (t_ios_patch.min_os_version != Target::OSVersion(15, 2, 1) ||
+            !t_ios_patch.has_feature(Target::Simulator) ||
+            t_ios_patch.to_string() != "arm-64-ios15.2.1-simulator" ||
+            Target(t_ios_patch.to_string()) != t_ios_patch) {
+            printf("ios15.2.1 parse/roundtrip failure: %s\n", t_ios_patch.to_string().c_str());
+            return 1;
+        }
+        if (Target("x86-64-osx10.15").to_string() != "x86-64-macos10.15") {
+            printf("osx10.15 alias failure\n");
+            return 1;
+        }
+        if (get_host_target().os == Target::MacOS &&
+            Target("host-macos14.0") != get_host_target().with_min_os_version(Target::OSVersion(14, 0))) {
+            printf("host-macos14.0 failure\n");
+            return 1;
+        }
+        if (Target(Target::IOS, Target::ARM, 64, Target::ProcessorGeneric, {}, 0, Target::OSVersion(16, 4)) !=
+                Target("arm-64-ios16.4") ||
+            Target("arm-64-macos").with_min_os_version(Target::OSVersion(13, 5)) !=
+                Target("arm-64-macos13.5")) {
+            printf("Target min_os_version constructor/setter failure\n");
+            return 1;
+        }
+
+        const char *bad_min_os_syntax[] = {
+            "arm-64-ios0.1",
+            "arm-64-ios15.",
+            "arm-64-ios.15",
+            "arm-64-ios15.0.0.1",
+            "arm-64-ios15.256",
+            "arm-64-ios65536",
+            "arm-64-ios15a",
+            "arm-64-ios-14",
+            "arm-64-ios14.0-ios15.0",
+            "0-arch_unknown-os_unknown15.0",
+        };
+        for (const char *bad : bad_min_os_syntax) {
+            if (Target::validate_target_string(bad)) {
+                printf("Expected validate_target_string(\"%s\") to return false.\n", bad);
+                return 1;
+            }
+        }
+#ifdef HALIDE_WITH_EXCEPTIONS
+        auto expect_invalid = [](const char *label, auto &&fn) -> bool {
+            try {
+                fn();
+            } catch (const Halide::Error &) {
+                return true;
+            }
+            printf("Expected %s to fail validation.\n", label);
+            return false;
+        };
+        if (!expect_invalid("arm-64-linux15.0", []() { (void)Target("arm-64-linux15.0"); }) ||
+            !expect_invalid("OSVersion(0, 1, 0)", []() {
+                (void)Target(Target::IOS, Target::ARM, 64, Target::ProcessorGeneric, {}, 0, Target::OSVersion(0, 1, 0));
+            })) {
+            return 1;
+        }
+#endif
     }
 
     // Feature implications. Each entry is {input, set_implied_features result,

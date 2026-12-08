@@ -16,6 +16,7 @@ tests(
         simplify.cpp
         sliding_window.cpp
         solve.cpp
+        thread_pool.cpp
         widening_lerp.cpp
     # By default, the libfuzzer harness runs with a timeout of 1200 seconds.
     # Let's dial that back:
