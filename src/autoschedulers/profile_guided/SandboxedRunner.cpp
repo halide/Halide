@@ -1717,9 +1717,10 @@ bool execute_calibrated_timing_epochs(PreparedCandidateExecution &exec,
             return finalize_runner_failure(exec.ctx, result_out);
         }
         Halide::Tools::BenchmarkConfig config;
-        config.min_time = exec.run_target.has_gpu_feature() ? options.tuning.search.gpu_timing_min_sec :
-                                                              options.tuning.search.timing_min_sec;
-        config.max_time = 4.0 * config.min_time;
+        const bool is_gpu = exec.run_target.has_gpu_feature();
+        config.min_time = is_gpu ? options.tuning.search.gpu_timing_min_sec :
+                                   options.tuning.search.timing_min_sec;
+        config.max_time = (is_gpu ? 4.0 : 2.0) * config.min_time;
         bool run_ok = true;
         const Halide::Tools::BenchmarkResult bench = Halide::Tools::benchmark(
             [&]() {

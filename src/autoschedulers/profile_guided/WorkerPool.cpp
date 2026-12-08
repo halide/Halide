@@ -450,7 +450,7 @@ public:
                         // The elapsed time is a lower bound on this compile; recording it keeps later
                         // budget decisions (e.g. verification) from assuming compiles are cheap.
                         CandidateRunResult r = failed_result("Worker compile exceeded the run budget", /*timed_out=*/true);
-                        r.compile_sec = std::chrono::duration<double>(Clock::now() - active_[w]->started).count();
+                        r.compile_sec = elapsed_compile_sec(*active_[w]);
                         b.compile_sec.push_back(r.compile_sec);
                         finish(w, b, std::move(r));
                         retire(w);
@@ -488,6 +488,8 @@ private:
         size_t index;      // candidate index in the batch
         uint64_t eval_id;  // pool-unique, so replies from abandoned evaluations are ignored
         Clock::time_point started;
+        Clock::duration paused{0};  // time this worker spent suspended while another timed
+        double compile_sec = 0.0;   // active compile duration recorded at READY
     };
     struct Worker {
         std::unique_ptr<ChildProcess> proc;
@@ -501,6 +503,11 @@ private:
         std::vector<bool> done;
         std::vector<double> &compile_sec;  // observed compile durations for this pipeline
     };
+
+    static double elapsed_compile_sec(const Slot &s) {
+        const Clock::duration d = (Clock::now() - s.started) - s.paused;
+        return (std::max)(0.0, std::chrono::duration<double>(d).count());
+    }
 
     static Clock::duration to_duration(double sec) {
         return std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(sec));
@@ -538,6 +545,9 @@ private:
     }
 
     void finish(size_t w, Batch &b, CandidateRunResult result) {
+        if (active_[w]->compile_sec > 0.0) {
+            result.compile_sec = active_[w]->compile_sec;
+        }
         b.results[active_[w]->index] = std::move(result);
         b.done[active_[w]->index] = true;
         active_[w].reset();
@@ -563,7 +573,8 @@ private:
         if (cmd == "RESULT") {  // failed before compiling finished
             finish(w, b, CandidateRunResult::deserialize_text(ev.frame.payload));
         } else if (cmd == "READY") {
-            b.compile_sec.push_back(std::chrono::duration<double>(Clock::now() - active_[w]->started).count());
+            active_[w]->compile_sec = elapsed_compile_sec(*active_[w]);
+            b.compile_sec.push_back(active_[w]->compile_sec);
             time_ready_candidate(w, b, config, hard_deadline);
         }
     }
@@ -572,6 +583,7 @@ private:
     // never compete with compilation for cores, caches or memory bandwidth.
     void time_ready_candidate(size_t w, Batch &b, const WorkerPoolConfig &config, Clock::time_point hard_deadline) {
         std::vector<size_t> frozen;
+        const Clock::time_point freeze_started = Clock::now();
         for (size_t u = 0; u < workers_.size(); ++u) {
             if (u != w && active_[u].has_value() && workers_[u].proc) {
                 workers_[u].proc->set_suspended(true);
@@ -604,7 +616,11 @@ private:
                 }
             }
         }
+        const Clock::duration freeze_elapsed = Clock::now() - freeze_started;
         for (size_t u : frozen) {
+            if (active_[u].has_value()) {
+                active_[u]->paused += freeze_elapsed;
+            }
             if (workers_[u].proc) {
                 workers_[u].proc->set_suspended(false);
             }

@@ -33,7 +33,8 @@ std::vector<ScheduleTree> enumerate_subgraph_candidates(const DAGInfo &dag,
                                                         int max_candidates,
                                                         uint64_t seed,
                                                         const PGASTuningConfig &tuning = PGASTuningConfig{},
-                                                        const ScheduleTree *locked_seed = nullptr);
+                                                        const ScheduleTree *locked_seed = nullptr,
+                                                        const ScheduleTree *precomputed_baseline = nullptr);
 
 // Grafts one ScheduleTree per subgraph into a single composite pipeline ScheduleTree.
 ScheduleTree graft_subgraph_schedules(const DAGInfo &dag,

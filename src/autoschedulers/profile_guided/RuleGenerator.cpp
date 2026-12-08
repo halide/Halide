@@ -1030,8 +1030,11 @@ std::vector<ScheduleTree> enumerate_subgraph_candidates(const DAGInfo &dag,
                                                         int max_candidates,
                                                         uint64_t seed,
                                                         const PGASTuningConfig &tuning,
-                                                        const ScheduleTree *locked_seed) {
-    ScheduleTree baseline = generate_baseline_schedule(dag, target, hw, tuning, locked_seed);
+                                                        const ScheduleTree *locked_seed,
+                                                        const ScheduleTree *precomputed_baseline) {
+    ScheduleTree baseline = precomputed_baseline != nullptr ?
+                                *precomputed_baseline :
+                                generate_baseline_schedule(dag, target, hw, tuning, locked_seed);
     Subgraph fallback_sg;
     const Subgraph *sg_ptr = resolve_subgraph(dag, subgraph_id, &fallback_sg);
     if (dag.nodes.empty() || sg_ptr == nullptr || sg_ptr->func_indices.empty()) {

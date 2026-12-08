@@ -770,6 +770,7 @@ void apply_cpu_pure_update_stage(StageScheduleSpec &st,
                                  const FuncNode &node,
                                  const StageDimsInfo &dims,
                                  const StageAnalysis *sa,
+                                 const GrammarTuningConfig &gtune,
                                  int natural_v,
                                  int eff_threads,
                                  std::set<std::string> &used_vars) {
@@ -817,7 +818,14 @@ void apply_cpu_pure_update_stage(StageScheduleSpec &st,
     }
 
     const bool is_root = (spec.placement == PlacementKind::ComputeRoot);
-    if (is_root && eff_threads > 1 && node.estimated_root_points >= 4096) {
+    const int64_t stage_ops = (std::max)(int64_t{1}, sa ? sa->ops.total_alu_ops() : int64_t{1});
+    const int64_t stage_work = node.estimated_root_points * stage_ops;
+    // Launching a parallel barrier on every stage of a many-stage Func (e.g. an unrolled
+    // linear solve) hurts both compile time and runtime unless each stage has substantial work.
+    const int64_t min_work = num_func_stages(node) > 4 ?
+                                 static_cast<int64_t>(gtune.min_parallel_work_ops) * 4 :
+                                 static_cast<int64_t>(gtune.min_parallel_work_ops);
+    if (is_root && eff_threads > 1 && stage_work >= min_work) {
         if (outer_pures.size() >= 2 && dims.pure_dims.back().extent_est < 2 * eff_threads) {
             std::string par_var = make_unique_var("pg_par", used_vars);
             st.fuses.push_back({outer_pures[outer_pures.size() - 2], outer_pures.back(), par_var});
@@ -1510,7 +1518,7 @@ void apply_rule3_rdom_decomposition(FuncScheduleSpec &spec,
             apply_gpu_update_stage(st, spec, node, dims, compute_box_extents, sa, assoc,
                                    is_seq_recurrence, is_scatter, target, hw, gpu_cfg, gtune, used_vars);
         } else if (dims.rvars.empty()) {
-            apply_cpu_pure_update_stage(st, spec, node, dims, sa, natural_v, eff_threads, used_vars);
+            apply_cpu_pure_update_stage(st, spec, node, dims, sa, gtune, natural_v, eff_threads, used_vars);
         } else if (is_seq_recurrence) {
             apply_cpu_sequential_recurrence_stage(
                 st, spec, node, dims, cpu_cfg, hw, natural_v, eff_threads, used_vars);

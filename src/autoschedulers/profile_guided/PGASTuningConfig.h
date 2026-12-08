@@ -130,7 +130,7 @@ struct SearchTuningConfig {
     double phase3_reserve_fraction = 0.35;
     double phase3_min_reserve_sec = 6.0;
 
-    int skew_max_subgraphs = 24;
+    int skew_max_subgraphs = 64;
     double skew_share_threshold = 0.05;
     double skew_ratio_threshold = 10.0;
     int skew_top_candidates = 4;

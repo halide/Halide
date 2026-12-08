@@ -127,9 +127,13 @@ void solve_fusion_dp_cuts(const Target &target,
     }
     const int distinct_nonzero_octaves = static_cast<int>(nonzero_octaves.size());
 
-    // Track cumulative shared-memory bytes along upsampling pyramid chains on GPU so 2-3 octaves
-    // fuse per kernel rather than launching one global kernel per octave.
+    // Track cumulative shared-memory bytes and minimum octave along non-cut upsampling chains on
+    // GPU so <= 2 octaves fuse per kernel rather than building a 48-node mega-kernel.
     std::vector<uint64_t> gpu_upsample_chain_shared_bytes(static_cast<size_t>(num_nodes), 0);
+    std::vector<int> gpu_chain_min_octave(static_cast<size_t>(num_nodes), 0);
+    for (int i = 0; i < num_nodes; ++i) {
+        gpu_chain_min_octave[static_cast<size_t>(i)] = dag.nodes[static_cast<size_t>(i)].pyramid_octave;
+    }
 
     for (int i = num_nodes - 1; i >= 0; --i) {
         FuncNode &node = dag.nodes[i];
@@ -279,18 +283,35 @@ void solve_fusion_dp_cuts(const Target &target,
         //      use monotonically folded 4-row strip buffers (< 16 KB/octave in L1/L2) -> keep FUSED
         //      for octaves whose full domain exceeds `tiny_coarse_octave_bytes` (8 KB), cutting only
         //      tiny coarse tail octaves (`j >= 5`) so parallel strips never redundantly recompute the apex.
-        //    - On GPU, fuse consecutive upsampling octaves into `GPUShared` until cumulative block
-        //      panel bytes exceed `gpu_shared_cap`, eliminating 50-70% of pyramid kernel launches.
+        //    - On GPU, fuse consecutive upsampling octaves into `GPUShared` up to 2 octaves and
+        //      `gpu_shared_cap`, eliminating redundant launches without creating 48-node kernels.
+        if (is_gpu && !node.is_structural_cut) {
+            int min_oct = node.pyramid_octave;
+            uint64_t max_sh = 0;
+            for (const std::string &cname : node.consumers) {
+                if (const FuncNode *cn = dag.find_node(cname)) {
+                    if (!cn->is_structural_cut) {
+                        min_oct = (std::min)(min_oct, gpu_chain_min_octave[cn->topo_index]);
+                        max_sh = (std::max)(max_sh, gpu_upsample_chain_shared_bytes[cn->topo_index]);
+                    }
+                }
+            }
+            gpu_chain_min_octave[i] = min_oct;
+            gpu_upsample_chain_shared_bytes[i] = max_sh;
+        }
         if (!node.is_structural_cut && dag.max_pyramid_depth >= tuning.dag.multiscale_min_pyramid_depth &&
             !node.has_slice_independent_pyramid) {
             if (is_gpu && has_upsample_octave_change && all_consumers_upsample &&
                 node.consumers.size() <= 2) {
                 uint64_t downstream_sh = 0;
+                int downstream_min_oct = node.pyramid_octave;
                 for (const std::string &cname : node.consumers) {
                     if (const FuncNode *cn = dag.find_node(cname)) {
                         if (!cn->is_structural_cut) {
                             downstream_sh = (std::max)(downstream_sh,
                                                        gpu_upsample_chain_shared_bytes[cn->topo_index]);
+                            downstream_min_oct = (std::min)(downstream_min_oct,
+                                                            gpu_chain_min_octave[cn->topo_index]);
                         }
                     }
                 }
@@ -303,11 +324,13 @@ void solve_fusion_dp_cuts(const Target &target,
                 const uint64_t my_sh_bytes = static_cast<uint64_t>(
                     sat_mul_i64(sat_mul_i64(tile_w, tile_h),
                                 sat_mul_i64(extra_planes, (std::max)(1, node.bytes_per_point))));
-                if (downstream_sh + my_sh_bytes <= gpu_shared_cap &&
+                if ((node.pyramid_octave - downstream_min_oct) < 2 &&
+                    downstream_sh + my_sh_bytes <= gpu_shared_cap &&
                     node.estimated_root_bytes >= tuning.dag.multiscale_min_cut_bytes) {
                     gpu_upsample_chain_shared_bytes[i] = downstream_sh + my_sh_bytes;
                 } else {
                     mark_cut("multiscale_boundary");
+                    gpu_chain_min_octave[i] = node.pyramid_octave;
                 }
             } else if (!is_gpu && node.pyramid_octave >= 5 &&
                        node.estimated_root_bytes <= tuning.dag.multiscale_min_cut_bytes) {

@@ -97,7 +97,7 @@
     "llc_scrub_multiplier": 1.5,
     "phase3_reserve_fraction": 0.35,
     "phase3_min_reserve_sec": 6,
-    "skew_max_subgraphs": 24,
+    "skew_max_subgraphs": 64,
     "skew_share_threshold": 0.05,
     "skew_ratio_threshold": 10,
     "skew_top_candidates": 4,

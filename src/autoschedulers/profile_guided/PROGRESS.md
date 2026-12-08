@@ -31,6 +31,11 @@ tournament search, an ephemeral online surrogate, and closed-loop CEGAR repair).
   follow-up: memoized footprint queries (Phase 2 8.6 s → 1.5 s on `bgu` CPU),
   target-dependent compile-worker count, and an upstream `FuseGPUThreadLoops`
   fix; paired GeoMean **CPU `0.719x`**, **GPU `0.651x`** (`bgu` GPU `0.97x`).
+  Third follow-up: fixed `WorkerPool` suspension-time compile accounting, raised
+  `skew_max_subgraphs` (`24 → 64`), and capped GPU upsample chains at `<= 2`
+  octaves (`FusionDP`); paired GeoMean **CPU `0.725x`**, **GPU `0.691x`**
+  (`interpolate` GPU `0.41x → 0.59x`, `lens_blur` GPU `0.17x → 0.30x`,
+  `local_laplacian` GPU `0.44x → 0.51x`).
 
 - **End-to-End Reliability (`34/34 = 100%`)**: Across all **17 CPU** and **17
   GPU** autoschedulable `apps/` pipelines, PGAS is the **only** autoscheduler to
@@ -955,14 +960,14 @@ fails (`depthwise_separable_conv` CPU, below).
 3. **Item 6** (unified placement representation) and **item 8** shadow-mode
    deletion of `RuleLegality` / `AnalyticalPruner` simulation remain open; with
    item 1 dropped, the simulators stay the legality authority.
-4. The `>2x` vs. handwritten goal is not met: after the second follow-up below,
-   paired GeoMean is CPU `0.719x` and GPU `0.651x`; handwritten schedules still
-   win on 12/17 CPU and 15/17 GPU apps.
-5. **Next** (details in the second follow-up below): find the per-launch state
-   that makes `harris` CPU bimodal (0.82 vs 1.75 ms) and make measurement robust
-   to it (e.g. detect disagreement between two launches of the incumbent);
-   compile-bound search (gap 2: `bgu` CPU candidates still take ~22 s to
-   compile); item 3 / spike S2.
+4. The `>2x` vs. handwritten goal is not met: after the third follow-up below,
+   paired GeoMean is CPU `0.725x` and GPU `0.691x`; handwritten schedules still
+   win on 13/17 CPU and 15/17 GPU apps.
+5. **Next** (details in the third follow-up below): spike S2 / item 3
+   (cut-boundary re-tournament, plus cutting `bgu` CPU's 101-stage `f2` and
+   `lens_blur` CPU's 42-node `sg_5` so deep/many-stage CPU pipelines fit inside
+   a 30 s budget); item 6 (unified placement representation) and the rest of
+   item 8.
 
 #### Follow-Up: Stale Bounds, GPU Timing, and Interleaved Evaluation (2026-12)
 
@@ -1113,3 +1118,69 @@ Remaining sweep-to-sweep differences of ±10% on `iir_blur`, `max_filter` and
 `stencil_chain` CPU come mostly from the manual baseline's own launch-to-launch
 spread across sessions (e.g. `stencil_chain` manual 6.77 vs 4.90 ms), which
 paired ratios remove only within a sweep.
+
+#### Third Follow-Up: `harris` Dual-CCD Cause, `WorkerPool` Compile Accounting, and Pyramid Cut Fixes (2026-12)
+
+- **`harris` CPU bimodality diagnosed**: per-iteration probing of `harris_pgas`
+  (`1536x2560`, 32 parallel strips of 80 rows on 32 logical threads) showed that
+  Windows initially packs Halide's worker threads onto CCD0 (`ccd0=30..32`,
+  `ccd1=0..2`), thrashing CCD0's 32 MB L3 on the 62 MB working set (`47 MB`
+  input + `15 MB` output) at `1.7–1.9 ms` for the first ~250 calls (~0.45 s)
+  before spreading threads across both CCDs (`ccd0=18..22`, `ccd1=10..14`) into
+  64 MB combined L3 (`0.65–0.90 ms`). Pinning 16 threads across physical cores
+  (`0x55555555`) removes the slow mode immediately (`0.80 ms`), while pinning 16
+  threads to CCD0 (`0xFFFF`) stays flat at `1.77 ms`; `harris_manual` (`80`
+  strips of 32 rows) balances via work stealing. Capped CPU
+  `Halide::Tools::benchmark` `max_time` at `2.0 * min_time` (instead of `4.0 *`)
+  so mid-window transitions do not multiply timing overhead.
+- **`WorkerPool` compile-time accounting**: `WorkerPool` suspends peer workers
+  via `NtSuspendProcess` while timing a ready candidate, yet `Slot` wall time
+  (and the worker's own `steady_clock` `compile_sec`) kept counting suspension
+  time as compile time—causing `may_start()` to falsely abort Phase 4 with
+  `Batch budget expired` whenever `timing_min_sec` was raised. `Slot` now tracks
+  paused duration (`elapsed_compile_sec`) and writes the un-suspended compile
+  time into `CandidateRunResult::compile_sec` (`harris` CPU `1.3 s` median
+  compile, 44 evaluations in 29 s, shipping `0.890 ms` vs. `1.311 ms` manual =
+  `1.45x`).
+- **Deep pyramid Phase 3b & GPU mega-kernel fixes**:
+  - Raised `search.skew_max_subgraphs` (`24 → 64`), which had silently skipped
+    Phase 3b (`run_skew_standalone_fallback`) on `local_laplacian` CPU (30
+    subgraphs) and `lens_blur` GPU (26 subgraphs).
+  - Capped GPU upsample fusion chains in `FusionDP` at `<= 2` octaves (by
+    propagating the downstream non-cut minimum `pyramid_octave`, since pointwise
+    level outputs had previously reset the chain byte counter), splitting
+    `local_laplacian` GPU's 48-node `sg 0` (`16.4 s` compile) into `<= 21`-node
+    subgraphs (`6.8 s` compile).
+  - Passed `build_subgraph_candidate_pools`'s precomputed baseline into
+    `enumerate_subgraph_candidates` so multi-subgraph pipelines do not
+    re-generate the whole-DAG baseline 26–30 times in Phase 2.
+  - Gated `RuleReduction`'s `apply_cpu_pure_update_stage` parallelization by
+    per-stage work (`>= min_parallel_work_ops`, `4x` when `> 4` stages) so
+    many-stage small-work update chains do not emit redundant barriers.
+  - Tests: `test_gpu_upsample_octave_cap_and_multistage_parallel_guard`; all 6
+    `profile_guided` CTests pass.
+
+Interleaved sweeps (4 ABBA launches each; GPU with 8 workers, CPU with 4; "prev"
+is the second follow-up):
+
+| App                        | GPU PGAS (ms) | GPU vs Manual (band) | prev GPU | CPU PGAS (ms) | CPU vs Manual (band) | prev CPU |
+| :------------------------- | ------------: | -------------------: | -------: | ------------: | -------------------: | -------: |
+| `bgu`                      |         0.613 |    0.94x (0.90–0.99) |    0.97x |        23.592 |    0.42x (0.42–0.43) |    0.45x |
+| `bilateral_grid`           |         0.547 |    0.51x (0.51–0.51) |    0.52x |         5.391 |    0.63x (0.61–0.65) |    0.62x |
+| `camera_pipe`              |         1.029 |    0.44x (0.44–0.49) |    0.44x |         1.593 |    0.52x (0.51–0.52) |    0.52x |
+| `compositing`              |         0.186 |    2.46x (2.25–2.66) |    2.69x |         0.286 |    0.97x (0.95–0.97) |    0.98x |
+| `conv_layer`               |         1.046 |    0.92x (0.90–0.93) |    0.93x |        16.596 |    1.33x (1.29–1.44) |    1.28x |
+| `cuda_mat_mul`             |         0.244 |    0.77x (0.69–0.81) |    0.75x |             — |                    — |        — |
+| `depthwise_separable_conv` |         0.149 |    0.28x (0.27–0.40) |    0.30x |         0.217 |    0.60x (0.59–0.60) |    0.60x |
+| `harris`                   |         0.271 |    0.45x (0.45–0.46) |    0.41x |         0.890 |    1.45x (1.42–1.51) |    1.49x |
+| `hist`                     |         0.497 |    0.64x (0.64–0.70) |    0.63x |         2.335 |    0.73x (0.69–0.84) |    0.64x |
+| `iir_blur`                 |         1.289 |    1.65x (1.65–1.67) |    1.61x |        15.687 |    0.99x (0.92–1.14) |    0.91x |
+| `interpolate`              |         0.916 |    0.59x (0.56–0.60) |    0.41x |        28.684 |    0.39x (0.36–0.41) |    0.38x |
+| `lens_blur`                |         1.495 |    0.30x (0.30–0.33) |    0.17x |        20.798 |    0.31x (0.29–0.35) |    0.33x |
+| `local_laplacian`          |         2.487 |    0.51x (0.51–0.53) |    0.44x |        60.204 |    0.41x (0.40–0.42) |    0.42x |
+| `max_filter`               |        10.988 |    0.62x (0.62–0.63) |    0.62x |        90.286 |    1.08x (1.07–1.13) |    1.01x |
+| `nl_means`                 |        14.264 |    0.73x (0.72–0.74) |    0.73x |        45.172 |    0.94x (0.94–0.94) |    0.94x |
+| `simple_blur`              |             — |                    — |        — |         4.529 |    1.09x (1.07–1.11) |    1.19x |
+| `stencil_chain`            |         1.453 |    0.96x (0.95–0.96) |    0.96x |         9.120 |    0.69x (0.66–0.83) |    0.65x |
+| `unsharp`                  |         0.229 |    0.96x (0.95–0.96) |    0.99x |         3.235 |    1.00x (0.97–1.04) |    1.01x |
+| **GeoMean**                |               |           **0.691x** |   0.651x |               |           **0.725x** |   0.719x |

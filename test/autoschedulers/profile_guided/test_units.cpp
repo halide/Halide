@@ -2005,6 +2005,65 @@ bool test_bound_extents_cover_compute_site() {
     return true;
 }
 
+bool test_gpu_upsample_octave_cap_and_multistage_parallel_guard() {
+    const Target host_t = get_host_target();
+    const Target cuda_t = host_t.with_feature(Target::CUDA).with_feature(Target::CUDACapability80);
+    const HardwareProfile gpu_hw = HardwareProfile::probe_for_target(cuda_t);
+    const HardwareProfile cpu_hw = HardwareProfile::probe_for_target(host_t);
+    Var x("x"), y("y");
+
+    // 1. A 4-octave GPU upsampling chain (matching local_laplacian's upsample->pointwise pattern)
+    // must be cut rather than fused into one subgraph spanning > 2 octaves.
+    {
+        ImageParam in(Float(32), 2, "up_in");
+        in.set_estimates({{0, 512}, {0, 512}});
+        Func clamped = BoundaryConditions::repeat_edge(in);
+        std::vector<Func> g(4), outg(4);
+        g[0](x, y) = clamped(x, y) * 2.0f;
+        for (int j = 1; j < 4; ++j) {
+            Func dy("dy_" + std::to_string(j)), dx("dx_" + std::to_string(j));
+            dy(x, y) = (g[j - 1](x, 2 * y) + g[j - 1](x, 2 * y + 1)) * 0.5f;
+            dx(x, y) = (dy(2 * x, y) + dy(2 * x + 1, y)) * 0.5f;
+            g[j] = dx;
+        }
+        outg[3](x, y) = g[3](x, y) + 1.0f;
+        for (int j = 2; j >= 0; --j) {
+            Func ux("ux_" + std::to_string(j)), uy("uy_" + std::to_string(j));
+            ux(x, y) = lerp(g[j](x, y), outg[j + 1](x / 2, y / 2), 0.5f);
+            uy(x, y) = (ux(x, y) + ux(x, y + 1)) * 0.5f;
+            outg[j](x, y) = uy(x, y) + g[j](x, y);
+        }
+        outg[0].set_estimates({{0, 512}, {0, 512}});
+        DAGInfo gpu_dag = analyze_dag(Pipeline(outg[0]), cuda_t, gpu_hw);
+        PGAS_CHECK(gpu_dag.find_node(outg[2].name())->is_structural_cut);
+    }
+
+    // 2. A many-stage ComputeRoot Func with small per-stage work must not emit `.parallel()` on
+    // its pure update stages.
+    {
+        Func f("ms_f");
+        f(x, y) = x + y;
+        for (int s = 0; s < 6; ++s) {
+            f(x, y) = f(x, y) + 1;
+        }
+        f.set_estimates({{0, 128}, {0, 64}});  // 8192 points * 1 op < min_parallel_work_ops * 4
+        DAGInfo dag = analyze_dag(Pipeline(f), host_t, cpu_hw);
+        ScheduleTree base = generate_baseline_schedule(dag, host_t, cpu_hw);
+        const FuncScheduleSpec *fs = base.find_func("ms_f");
+        PGAS_CHECK(fs && fs->stages.size() >= 6);
+        for (const StageScheduleSpec &st : fs->stages) {
+            if (st.stage_index == 0) {
+                continue;
+            }
+            for (const LoopBinding &lb : st.bindings) {
+                PGAS_CHECK(lb.annotation != LoopAnnotation::Parallel);
+            }
+        }
+    }
+
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -2043,6 +2102,9 @@ int main() {
             return 1;
         }
         if (!test_bound_extents_cover_compute_site()) {
+            return 1;
+        }
+        if (!test_gpu_upsample_octave_cap_and_multistage_parallel_guard()) {
             return 1;
         }
     } catch (const Halide::Error &e) {

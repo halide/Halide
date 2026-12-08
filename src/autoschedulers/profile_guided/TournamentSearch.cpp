@@ -1061,7 +1061,7 @@ std::vector<std::vector<ScheduleTree>> build_subgraph_candidate_pools(
     for (int s = 0; s < num_subgraphs; ++s) {
         const uint64_t sg_seed = options.seed ^ (static_cast<uint64_t>(s + 1) * 0x9e3779b97f4a7c15ULL);
         std::vector<ScheduleTree> raw = enumerate_subgraph_candidates(
-            dag, trace, s, target, hw, raw_limit, sg_seed, options.tuning, locked_seed);
+            dag, trace, s, target, hw, raw_limit, sg_seed, options.tuning, locked_seed, &baseline);
         const size_t raw_count = raw.size();
 
         SubgraphPruneStats pstats;
