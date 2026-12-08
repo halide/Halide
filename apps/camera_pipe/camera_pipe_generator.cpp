@@ -197,11 +197,24 @@ private:
     FuncVec intermediates;
 };
 
+enum class InterfaceFacts { Auto,
+                            On,
+                            Off };
+
 class CameraPipe : public Halide::Generator<CameraPipe> {
 public:
     // Parameterized output type, because LLVM PTX (GPU) backend does not
     // currently allow 8-bit computations
     GeneratorParam<Type> result_type{"result_type", UInt(8)};
+    // Whether to promise that the output is even-sized with three channels.
+    // "auto" makes that promise only for the manual schedules; "on" and "off"
+    // apply to every scheduler, so the effect of the promise can be measured
+    // separately from the effect of the schedule.
+    GeneratorParam<InterfaceFacts> interface_facts{"interface_facts",
+                                                   InterfaceFacts::Auto,
+                                                   {{"auto", InterfaceFacts::Auto},
+                                                    {"on", InterfaceFacts::On},
+                                                    {"off", InterfaceFacts::Off}}};
 
     Input<Buffer<uint16_t, 2>> input{"input"};
     Input<Buffer<float, 2>> matrix_3200{"matrix_3200"};
@@ -410,20 +423,21 @@ void CameraPipe::generate() {
     processed.set_estimates({{0, 2592}, {0, 1968}, {0, 3}});
 
     // Schedule
+    const bool use_interface_facts =
+        interface_facts.value() == InterfaceFacts::On ||
+        (interface_facts.value() == InterfaceFacts::Auto && !using_autoscheduler());
+    if (use_interface_facts) {
+        // We can generate slightly better code if we know the output is even-sized
+        Expr out_width = processed.width();
+        Expr out_height = processed.height();
+        processed.bound(c, 0, 3)
+            .bound(x, 0, (out_width / 2) * 2)
+            .bound(y, 0, (out_height / 2) * 2);
+    }
+
     if (using_autoscheduler()) {
         // nothing
     } else if (get_target().has_gpu_feature()) {
-
-        // We can generate slightly better code if we know the output is even-sized
-        if (!using_autoscheduler()) {
-            // TODO: The autoscheduler really ought to be able to
-            // accommodate bounds on the output Func.
-            Expr out_width = processed.width();
-            Expr out_height = processed.height();
-            processed.bound(c, 0, 3)
-                .bound(x, 0, (out_width / 2) * 2)
-                .bound(y, 0, (out_height / 2) * 2);
-        }
 
         Var xi, yi, xii, xio;
 
@@ -541,7 +555,10 @@ void CameraPipe::generate() {
             corrected.align_storage(x, vec);
         }
 
-        // We can generate slightly better code if we know the splits divide the extent.
+        // We can generate slightly better code if we know the splits divide
+        // the extent. These bounds belong to this schedule's tiling (they
+        // override the even-size interface facts above), so they apply
+        // regardless of interface_facts.
         processed
             .bound(c, 0, 3)
             .bound(x, 0, ((out_width) / (2 * vec)) * (2 * vec))

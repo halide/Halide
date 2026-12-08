@@ -1210,6 +1210,65 @@ bool try_build_isolated_subpipeline(Pipeline &cloned_full,
     return true;
 }
 
+}  // namespace
+
+std::vector<int64_t> round_up_computed_extents(const FuncScheduleSpec &spec,
+                                               const std::vector<std::string> &pure_args,
+                                               const std::vector<int64_t> &required) {
+    std::vector<int64_t> computed = required;
+    const StageScheduleSpec *st = nullptr;
+    for (const StageScheduleSpec &s : spec.stages) {
+        if (s.stage_index == 0) {
+            st = &s;
+        }
+    }
+    if (st == nullptr) {
+        return computed;
+    }
+    std::map<std::string, const SplitDirective *> split_of;
+    for (const SplitDirective &sp : st->splits) {
+        split_of[sp.old_var] = &sp;
+    }
+    std::map<std::string, int64_t> extent;
+    for (size_t d = 0; d < pure_args.size() && d < required.size(); ++d) {
+        extent[pure_args[d]] = required[d];
+    }
+    for (const SplitDirective &sp : st->splits) {
+        const int64_t e = extent.count(sp.old_var) ? extent[sp.old_var] : 1;
+        const int64_t f = (std::max)(1, sp.factor);
+        extent[sp.outer_var] = (e + f - 1) / f;
+        extent[sp.inner_var] = f;
+    }
+    std::function<int64_t(const std::string &)> computed_extent = [&](const std::string &v) -> int64_t {
+        auto it = split_of.find(v);
+        if (it == split_of.end() || it->second->tail != TailStrategy::RoundUp) {
+            return extent[v];
+        }
+        return computed_extent(it->second->outer_var) * computed_extent(it->second->inner_var);
+    };
+    for (size_t d = 0; d < pure_args.size() && d < computed.size(); ++d) {
+        computed[d] = (std::max)(required[d], computed_extent(pure_args[d]));
+    }
+    return computed;
+}
+
+bool can_isolate_subgraph(const Pipeline &pipeline,
+                          const DAGInfo &dag,
+                          const ScheduleTree &candidate,
+                          int subgraph_id,
+                          const Target &target,
+                          const HardwareProfile &hw,
+                          const PGASTuningConfig &tuning) {
+    Pipeline cloned = clone_unscheduled_pipeline(pipeline);
+    Pipeline sub_pipe;
+    DAGInfo sub_dag;
+    ScheduleTree sub_tree;
+    return try_build_isolated_subpipeline(cloned, dag, candidate, subgraph_id, target, hw, tuning,
+                                          &sub_pipe, &sub_dag, &sub_tree, nullptr);
+}
+
+namespace {
+
 // -----------------------------------------------------------------------------
 // Out-of-process worker location, request serialization, and process execution
 // -----------------------------------------------------------------------------
@@ -1628,6 +1687,28 @@ bool prepare_candidate_execution_pipeline(const Pipeline &pipeline,
     }
     run_tree.apply_to_pipeline(exec_out->active_pipe, exec_out->run_target);
     configure_runner_handlers(exec_out->active_pipe, exec_out->ctx, options.memory_limit_bytes);
+
+    if (use_isolated) {
+        // A sub-pipeline output that is an intermediate of the full pipeline is realized there in
+        // a padded allocation; size its output buffer to what the schedule computes (RoundUp tails
+        // write past the required region), not to the exact required region.
+        for (FuncNode &sn : exec_out->isolated_dag.nodes) {
+            const FuncNode *orig = dag.find_node(sn.name);
+            const FuncScheduleSpec *spec = run_tree.find_func(sn.name);
+            if (!sn.is_output || orig == nullptr || orig->is_output || spec == nullptr) {
+                continue;
+            }
+            std::vector<int64_t> required;
+            for (const DimBound &db : sn.root_bounds) {
+                required.push_back(db.extent_est);
+            }
+            const std::vector<int64_t> computed =
+                round_up_computed_extents(*spec, sn.func.args(), required);
+            for (size_t d = 0; d < sn.root_bounds.size(); ++d) {
+                sn.root_bounds[d].extent_est = computed[d];
+            }
+        }
+    }
 
     exec_out->io = prepare_pipeline_io(
         exec_out->active_pipe, active_dag, base_target, options, /*use_proxy_scale=*/false);

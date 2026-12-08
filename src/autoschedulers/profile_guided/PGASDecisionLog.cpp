@@ -152,6 +152,7 @@ void DecisionLog::record_winner_tree(const DAGInfo &dag, const ScheduleTree &win
         if (!fs.compute_with_func.empty()) {
             e.compute_with = fs.compute_with_func + "." + fs.compute_with_var;
         }
+        e.reason = fs.reason;
         winner_funcs.push_back(std::move(e));
     }
 }
@@ -449,7 +450,8 @@ std::string DecisionLog::to_json() const {
         write_json_str_array(oss, w.clone_in_targets);
         oss << ", \"specializations_count\": " << w.specializations_count
             << ", \"prefetches_count\": " << w.prefetches_count
-            << ", \"compute_with\": \"" << json_escape(w.compute_with) << "\" }";
+            << ", \"compute_with\": \"" << json_escape(w.compute_with) << "\""
+            << ", \"reason\": \"" << json_escape(w.reason) << "\" }";
     }
     oss << (winner_funcs.empty() ? "]\n" : "\n  ]\n")
         << "}\n";

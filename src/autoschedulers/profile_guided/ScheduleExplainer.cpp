@@ -1,0 +1,511 @@
+#include "ScheduleExplainer.h"
+
+#include "SandboxedRunner.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <map>
+#include <set>
+#include <sstream>
+
+namespace Halide {
+namespace Internal {
+namespace Autoscheduler {
+namespace PGAS {
+
+namespace {
+
+std::string format_bytes(double bytes) {
+    char buf[32];
+    if (bytes < 1024.0) {
+        std::snprintf(buf, sizeof(buf), "%.0f B", bytes);
+    } else if (bytes < 1024.0 * 1024.0) {
+        std::snprintf(buf, sizeof(buf), "%.1f KB", bytes / 1024.0);
+    } else if (bytes < 1024.0 * 1024.0 * 1024.0) {
+        std::snprintf(buf, sizeof(buf), "%.1f MB", bytes / (1024.0 * 1024.0));
+    } else {
+        std::snprintf(buf, sizeof(buf), "%.1f GB", bytes / (1024.0 * 1024.0 * 1024.0));
+    }
+    return buf;
+}
+
+std::string format_ratio(double r) {
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), r < 10.0 ? "%.1f" : "%.0f", r);
+    return buf;
+}
+
+std::string type_name(const Type &t) {
+    std::string base = t.is_float() ? "float" : (t.is_uint() ? "uint" : (t.is_bool() ? "bool" : "int"));
+    return t.is_bool() ? base : base + std::to_string(t.bits());
+}
+
+std::string join(const std::vector<std::string> &items, const std::string &sep) {
+    std::string out;
+    for (size_t i = 0; i < items.size(); ++i) {
+        out += (i ? sep : "") + items[i];
+    }
+    return out;
+}
+
+std::string names_list(const std::vector<std::string> &names, size_t max_names = 3) {
+    std::vector<std::string> shown(names.begin(), names.begin() + (std::min)(names.size(), max_names));
+    std::string out = join(shown, ", ");
+    if (names.size() > max_names) {
+        out += " and " + std::to_string(names.size() - max_names) + " more";
+    }
+    return out;
+}
+
+std::string cache_fit(double bytes, const HardwareProfile &hw) {
+    const CacheHierarchy &c = hw.cache_hierarchy;
+    if (bytes <= static_cast<double>(c.l1d_bytes_per_core)) {
+        return "fits in L1";
+    }
+    if (bytes <= static_cast<double>(c.l2_bytes_per_core)) {
+        return "fits in L2";
+    }
+    const std::string llc = format_bytes(static_cast<double>(c.slc_or_l3_bytes));
+    if (bytes <= static_cast<double>(c.slc_or_l3_bytes)) {
+        return "fits in the " + llc + " last-level cache";
+    }
+    return "exceeds the " + llc + " last-level cache, so it goes through DRAM";
+}
+
+const char *memory_phrase(MemoryType m) {
+    switch (m) {
+    case MemoryType::Stack:
+        return "Kept on the stack, so it needs no heap allocation.";
+    case MemoryType::Register:
+        return "Held in registers.";
+    case MemoryType::GPUShared:
+        return "Kept in GPU shared memory.";
+    case MemoryType::GPUSharedAsync:
+        return "Kept in GPU shared memory, filled with asynchronous copies.";
+    case MemoryType::LockedCache:
+        return "Kept in locked cache.";
+    case MemoryType::VTCM:
+        return "Kept in VTCM.";
+    default:
+        return nullptr;
+    }
+}
+
+const char *memory_name(MemoryType m) {
+    switch (m) {
+    case MemoryType::Stack:
+        return "a stack";
+    case MemoryType::Register:
+        return "a register";
+    case MemoryType::GPUShared:
+    case MemoryType::GPUSharedAsync:
+        return "a shared-memory";
+    default:
+        return "a local";
+    }
+}
+
+// Loop extents of one stage, starting from the extents of its pure dims, plus the original dim
+// each loop var came from.
+struct LoopInfo {
+    std::map<std::string, int64_t> extent;
+    std::map<std::string, std::string> origin;
+};
+
+LoopInfo stage_loops(const StageScheduleSpec &st,
+                     const std::vector<std::string> &args,
+                     const std::vector<int64_t> &arg_extents) {
+    LoopInfo li;
+    for (size_t d = 0; d < args.size(); ++d) {
+        li.extent[args[d]] = d < arg_extents.size() ? arg_extents[d] : 0;
+        li.origin[args[d]] = args[d];
+    }
+    for (const SplitDirective &sp : st.splits) {
+        const int64_t e = li.extent.count(sp.old_var) ? li.extent[sp.old_var] : 0;
+        const int64_t f = (std::max)(1, sp.factor);
+        li.extent[sp.outer_var] = e > 0 ? (e + f - 1) / f : 0;
+        li.extent[sp.inner_var] = f;
+        const std::string o = li.origin.count(sp.old_var) ? li.origin[sp.old_var] : sp.old_var;
+        li.origin[sp.outer_var] = o;
+        li.origin[sp.inner_var] = o;
+    }
+    for (const FuseDirective &fu : st.fuses) {
+        const int64_t a = li.extent.count(fu.var1) ? li.extent[fu.var1] : 0;
+        const int64_t b = li.extent.count(fu.var2) ? li.extent[fu.var2] : 0;
+        li.extent[fu.fused_var] = (a > 0 && b > 0) ? a * b : 0;
+        const std::string oa = li.origin.count(fu.var1) ? li.origin[fu.var1] : fu.var1;
+        const std::string ob = li.origin.count(fu.var2) ? li.origin[fu.var2] : fu.var2;
+        li.origin[fu.fused_var] = oa == ob ? oa : oa + "," + ob;
+    }
+    return li;
+}
+
+std::string origin_of(const LoopInfo &li, const std::string &var) {
+    auto it = li.origin.find(var);
+    return it == li.origin.end() ? var : it->second;
+}
+
+int64_t extent_of(const LoopInfo &li, const std::string &var) {
+    auto it = li.extent.find(var);
+    return it == li.extent.end() ? 0 : it->second;
+}
+
+void describe_stage(const FuncNode &node,
+                    const FuncScheduleSpec &spec,
+                    const StageScheduleSpec &st,
+                    bool at_root,
+                    const Target &target,
+                    const HardwareProfile &hw,
+                    std::vector<std::string> &parts,
+                    std::vector<std::string> &checks) {
+    const std::vector<std::string> args = node.func.args();
+    std::vector<int64_t> arg_extents;
+    if (st.stage_index == 0 && at_root) {
+        for (const DimBound &db : node.root_bounds) {
+            arg_extents.push_back(db.extent_est);
+        }
+    }
+    const LoopInfo li = stage_loops(st, args, arg_extents);
+    const std::string prefix = st.stage_index == 0 ? "" : "Update " + std::to_string(st.stage_index) + ": ";
+    std::vector<std::string> facts;
+
+    std::set<std::string> bound_vars;
+    for (const LoopBinding &b : st.bindings) {
+        if (b.annotation == LoopAnnotation::Vectorize || b.annotation == LoopAnnotation::Unroll) {
+            bound_vars.insert(b.var);
+        }
+    }
+    std::vector<std::string> tile_dims;
+    std::vector<std::string> tile_sizes;
+    for (const SplitDirective &sp : st.splits) {
+        const bool first_level = std::find(args.begin(), args.end(), sp.old_var) != args.end();
+        if (first_level && !sp.is_rvar && !bound_vars.count(sp.inner_var) && sp.factor > 1) {
+            tile_dims.push_back(sp.old_var);
+            tile_sizes.push_back(std::to_string(sp.factor));
+        }
+    }
+    if (!tile_dims.empty()) {
+        facts.push_back("tiled " + join(tile_sizes, "x") + " over " + join(tile_dims, ", "));
+    }
+
+    const Type t = node.output_types.empty() ? Float(32) : node.output_types[0];
+    const int threads = (std::max)(1, hw.core_topology.effective_threads());
+    int64_t tasks = 1;
+    bool tasks_known = true;
+    std::vector<std::string> par_dims;
+    int64_t gpu_threads = 1;
+    bool any_gpu_thread = false;
+    for (const LoopBinding &b : st.bindings) {
+        const int64_t e = extent_of(li, b.var);
+        const std::string dim = origin_of(li, b.var);
+        switch (b.annotation) {
+        case LoopAnnotation::Parallel:
+            par_dims.push_back(dim);
+            tasks_known = tasks_known && e > 0;
+            tasks *= (std::max<int64_t>)(1, e);
+            break;
+        case LoopAnnotation::Vectorize: {
+            const int natural = target.has_gpu_feature() ? 1 : (std::max)(1, target.natural_vector_size(t));
+            if (e > 0) {
+                facts.push_back(std::to_string(e) + "-wide vectors over " + dim);
+                if (!target.has_gpu_feature() && e < natural) {
+                    checks.push_back("vectors over " + dim + " are " + std::to_string(e) +
+                                     " lanes, narrower than the native " + std::to_string(natural) +
+                                     " for " + type_name(t) + ".");
+                }
+            } else {
+                facts.push_back("vectorized over " + dim);
+            }
+            break;
+        }
+        case LoopAnnotation::Unroll:
+            facts.push_back("unrolled " + dim + (e > 0 ? " (" + std::to_string(e) + ")" : ""));
+            break;
+        case LoopAnnotation::GPUBlock:
+            par_dims.push_back(dim);
+            break;
+        case LoopAnnotation::GPUThread:
+        case LoopAnnotation::GPULane:
+            any_gpu_thread = true;
+            gpu_threads *= (std::max<int64_t>)(1, e);
+            break;
+        default:
+            break;
+        }
+    }
+    if (target.has_gpu_feature() && any_gpu_thread) {
+        facts.push_back("GPU blocks of " + std::to_string(gpu_threads) + " threads");
+        const int warp = (std::max)(1, hw.gpu.warp_or_simdgroup_width);
+        if (gpu_threads < warp) {
+            checks.push_back("blocks have " + std::to_string(gpu_threads) +
+                             " threads, fewer than one " + std::to_string(warp) + "-thread warp.");
+        } else if (gpu_threads % warp != 0) {
+            checks.push_back(std::to_string(gpu_threads) + " threads per block is not a multiple of the " +
+                             std::to_string(warp) + "-thread warp.");
+        }
+    } else if (!par_dims.empty()) {
+        if (at_root && st.stage_index == 0 && tasks_known) {
+            facts.push_back(std::to_string(tasks) + " parallel tasks over " + join(par_dims, ", ") + " (~" +
+                            format_ratio(static_cast<double>(tasks) / threads) + " per hardware thread)");
+            if (tasks < threads) {
+                checks.push_back("only " + std::to_string(tasks) + " parallel tasks for " +
+                                 std::to_string(threads) + " hardware threads, so some cores sit idle.");
+            }
+        } else {
+            facts.push_back("parallel over " + join(par_dims, ", "));
+        }
+    }
+    if (!facts.empty()) {
+        std::string s = prefix + join(facts, "; ") + ".";
+        s[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(s[0])));
+        parts.push_back(s);
+    }
+    if (st.rfactor.enabled) {
+        parts.push_back(prefix + "The reduction over " + st.rfactor.rvar_name + " is split into " +
+                        std::to_string(st.rfactor.factor) +
+                        " independent partial results (rfactor) that run in parallel and are then combined.");
+    }
+    if (st.use_atomic) {
+        parts.push_back(prefix + "Updates use atomic operations so they can run in parallel.");
+    }
+    for (const PrefetchSpec &pf : st.prefetches) {
+        parts.push_back(prefix + "Prefetches " + pf.target_func + " " + std::to_string(pf.offset) +
+                        " iteration(s) ahead.");
+    }
+    (void)spec;
+}
+
+// Flags a root buffer that a consumer reads through a data-dependent index while needing only a
+// few of its values per point: computing those values at each consumer point would do less work
+// than computing the whole buffer. Looks through inlined pointwise consumers (`l(x, y, k) =
+// g(x, y, k) - ...` inlined into a gather of `l`), since that is where the gather happens.
+void check_sparse_gathers(const FuncNode &node,
+                          const DAGInfo &dag,
+                          const ScheduleTree &tree,
+                          double buffer_bytes,
+                          std::vector<std::string> &checks) {
+    const double producer_points = static_cast<double>((std::max<int64_t>)(1, node.estimated_root_points));
+    std::set<std::string> visited;
+    std::vector<std::string> frontier{node.name};
+    while (!frontier.empty()) {
+        const std::string via = frontier.back();
+        frontier.pop_back();
+        const FuncNode *via_node = dag.find_node(via);
+        if (via_node == nullptr || !visited.insert(via).second) {
+            continue;
+        }
+        for (const std::string &cname : via_node->consumers) {
+            const FuncNode *consumer = dag.find_node(cname);
+            if (consumer == nullptr) {
+                continue;
+            }
+            for (const EdgeFootprint &e : consumer->incoming_edges) {
+                if (e.producer_name != via) {
+                    continue;
+                }
+                double per_point = 1.0;
+                std::vector<std::string> dims;
+                for (size_t d = 0; d < e.data_dependent_dims.size() && d < via_node->root_bounds.size(); ++d) {
+                    if (e.data_dependent_dims[d]) {
+                        const int k = (std::max)(1, e.distinct_index_exprs_per_dim[d]);
+                        per_point *= k;
+                        dims.push_back(std::to_string(k) + " of " +
+                                       std::to_string(via_node->root_bounds[d].extent_est) + " along " +
+                                       via_node->root_bounds[d].var);
+                    }
+                }
+                if (!dims.empty()) {
+                    const double recomputed =
+                        static_cast<double>((std::max<int64_t>)(1, consumer->estimated_root_points)) * per_point;
+                    const double ratio = producer_points / recomputed;
+                    if (ratio >= 2.0) {
+                        std::string s = cname + " reads " +
+                                        (via == node.name ? "this " + format_bytes(buffer_bytes) + " buffer" :
+                                                            "it (via inlined " + via + ")") +
+                                        " with a data-dependent index, needing " + join(dims, ", ") +
+                                        " per point; computing ";
+                        s += node.consumers.size() > 1 ? "a copy inside " + cname + " (clone_in)" :
+                                                         "it inside " + cname;
+                        checks.push_back(s + " would evaluate about " + format_ratio(ratio) + "x fewer points.");
+                        return;
+                    }
+                    continue;
+                }
+                const FuncScheduleSpec *cspec = tree.find_func(cname);
+                const bool inlined = cspec != nullptr && cspec->placement == PlacementKind::ComputeInline &&
+                                     !consumer->is_output;
+                if (inlined && e.is_pointwise && !e.is_upsample && !e.is_downsample) {
+                    frontier.push_back(cname);
+                }
+            }
+        }
+    }
+}
+
+std::string explain_func(const FuncNode &node,
+                         const FuncScheduleSpec &spec,
+                         const ScheduleTree &tree,
+                         const DAGInfo &dag,
+                         const Target &target,
+                         const HardwareProfile &hw,
+                         const DecisionLog *log) {
+    std::vector<std::string> parts;
+    std::vector<std::string> checks;
+    const bool gpu = target.has_gpu_feature();
+    const Type t = node.output_types.empty() ? Float(32) : node.output_types[0];
+    const bool at_root = node.is_output || spec.placement == PlacementKind::ComputeRoot;
+
+    std::vector<int64_t> required;
+    std::vector<std::string> shape;
+    for (const DimBound &db : node.root_bounds) {
+        required.push_back(db.extent_est);
+        shape.push_back(std::to_string(db.extent_est));
+    }
+    double buffer_bytes = static_cast<double>(node.bytes_per_point);
+    for (int64_t e : round_up_computed_extents(spec, node.func.args(), required)) {
+        buffer_bytes *= static_cast<double>(e);
+    }
+
+    if (node.is_output) {
+        parts.push_back("Pipeline output (" + join(shape, "x") + " " + type_name(t) + ", " +
+                        format_bytes(buffer_bytes) + ").");
+    } else {
+        switch (spec.placement) {
+        case PlacementKind::ComputeInline:
+            parts.push_back("Inlined into " + names_list(node.consumers) +
+                            ": recomputed where it is used, with no buffer.");
+            break;
+        case PlacementKind::ComputeRoot: {
+            std::string s = "At root: " + join(shape, "x") + " " + type_name(t) + " (" + format_bytes(buffer_bytes) +
+                            ", " + (gpu ? std::string("in GPU memory") : cache_fit(buffer_bytes, hw)) + ")";
+            if (node.consumers.size() > 1) {
+                s += ", computed once and shared by its " + std::to_string(node.consumers.size()) + " consumers (" +
+                     names_list(node.consumers) + ")";
+            }
+            parts.push_back(s + ".");
+            check_sparse_gathers(node, dag, tree, buffer_bytes, checks);
+            if (checks.empty() && !gpu && node.consumers.size() == 1 && node.stages.size() == 1 &&
+                buffer_bytes > static_cast<double>(hw.cache_hierarchy.slc_or_l3_bytes)) {
+                checks.push_back("single-consumer intermediate larger than the last-level cache; fusing it into " +
+                                 node.consumers[0] + " would avoid the DRAM round trip.");
+            }
+            break;
+        }
+        case PlacementKind::ComputeAt: {
+            std::string s = "Computed per " + spec.compute_at_func + "." + spec.compute_at_var +
+                            " iteration, right before use, so it never needs a full-size buffer";
+            if (spec.est_l1_bytes > 0) {
+                s += " (~" + format_bytes(static_cast<double>(spec.est_l1_bytes)) + " each, " +
+                     cache_fit(static_cast<double>(spec.est_l1_bytes), hw) + ")";
+            }
+            parts.push_back(s + ".");
+            break;
+        }
+        case PlacementKind::StoreAtComputeAt: {
+            const std::string store_f = spec.store_at_func.empty() ? spec.compute_at_func : spec.store_at_func;
+            std::string s = "Sliding window: stored per " + store_f + "." + spec.store_at_var + ", computed per " +
+                            spec.compute_at_func + "." + spec.compute_at_var +
+                            "; values from the previous iteration are reused, not recomputed";
+            if (spec.fold_storage.has_value()) {
+                s += " (rolling buffer of " + std::to_string(spec.fold_storage->factor) + " along " +
+                     spec.fold_storage->dim_var + ")";
+            }
+            parts.push_back(s + ".");
+            break;
+        }
+        }
+    }
+
+    if (const char *m = memory_phrase(spec.memory_type)) {
+        parts.emplace_back(m);
+    }
+    if (!spec.storage_order.empty()) {
+        parts.push_back("Storage order (" + join(spec.storage_order, ", ") + "), innermost first.");
+    }
+    if (spec.align_modulus > 1 && !spec.align_dim_var.empty()) {
+        parts.push_back("Storage along " + spec.align_dim_var + " padded to a multiple of " +
+                        std::to_string(spec.align_modulus) + ".");
+    }
+
+    if (spec.placement != PlacementKind::ComputeInline || node.is_output) {
+        for (const StageScheduleSpec &st : spec.stages) {
+            describe_stage(node, spec, st, at_root, target, hw, parts, checks);
+        }
+    }
+
+    for (const VirtualStageSpec &vn : spec.virtual_nodes) {
+        const std::string where = vn.effective_anchor_func() + "." + vn.compute_at_var;
+        switch (vn.kind) {
+        case VirtualNodeKind::WrapEdge:
+            parts.push_back(std::string("A copy in ") + memory_name(vn.memory_type) + " buffer at " + where +
+                            " (.in()) lets " + (gpu ? "the threads of a block share loads" : "repeated reads hit a small local buffer") +
+                            (vn.stage_loads_in_registers ? ", and a second copy keeps each thread's values in registers" : "") +
+                            ".");
+            break;
+        case VirtualNodeKind::SelfWrapRoot:
+            parts.push_back("Computed at root through a wrapper (.in()) so it can be produced inside the wrapper's tiles.");
+            break;
+        case VirtualNodeKind::SplitCone:
+            parts.push_back("A separate clone for " + names_list(vn.consumer_funcs) + " (clone_in) is computed at " +
+                            where + ", so that consumer gets its own placement.");
+            break;
+        case VirtualNodeKind::FactorReduction:
+            break;
+        }
+    }
+
+    if (!spec.compute_with_func.empty()) {
+        parts.push_back("Shares a loop with " + spec.compute_with_func + " at " + spec.compute_with_var +
+                        " (compute_with), so both are produced in one pass.");
+    }
+    if (spec.async_producer) {
+        parts.push_back("Runs asynchronously, overlapping with its consumer.");
+    }
+    if (!spec.specializations.empty() || !spec.param_guards.empty()) {
+        parts.push_back("Has a fast path specialized for the expected runtime sizes, with a general fallback.");
+    }
+    if (spec.never_partition_all) {
+        parts.push_back("No separate boundary-case loops are generated.");
+    }
+    if (spec.gpu_max_registers > 0) {
+        parts.push_back("Capped at " + std::to_string(spec.gpu_max_registers) +
+                        " registers per thread to fit more threads on each SM.");
+    }
+
+    if (log != nullptr) {
+        for (const BottleneckFuncEntry &b : log->bottlenecks) {
+            if (b.func_name == node.name && b.share_pct >= 1.0) {
+                parts.push_back("Measured: " + format_ratio(b.share_pct) + "% of profiled runtime.");
+                break;
+            }
+        }
+    }
+    for (const std::string &c : checks) {
+        parts.push_back("Check: " + c);
+    }
+    return join(parts, " ");
+}
+
+}  // namespace
+
+void explain_schedule(ScheduleTree &tree,
+                      const DAGInfo &dag,
+                      const Target &target,
+                      const HardwareProfile &hw,
+                      const DecisionLog *log) {
+    for (FuncScheduleSpec &spec : tree.funcs) {
+        const FuncNode *node = dag.find_node(spec.func_name);
+        if (node == nullptr || node->is_extern || !node->func.get_contents().defined() ||
+            (node->is_wrapper && node->producers.empty() && spec.virtual_nodes.empty())) {
+            spec.reason.clear();
+            continue;
+        }
+        spec.reason = explain_func(*node, spec, tree, dag, target, hw, log);
+    }
+}
+
+}  // namespace PGAS
+}  // namespace Autoscheduler
+}  // namespace Internal
+}  // namespace Halide

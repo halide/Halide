@@ -18,6 +18,16 @@ tournament search, an ephemeral online surrogate, and closed-loop CEGAR repair).
 
 ### Current Headline Status
 
+- **Section 7 (2026-12) Update**: fresh CPU baseline **`0.809x`** GeoMean vs
+  handwritten (5/17 wins); per-app roofline targets (`scripts/ceilings.py`) show
+  2x is physically unreachable on `simple_blur` and `unsharp` (handwritten
+  already at the DRAM roofline) and reachable elsewhere. Remaining gaps are
+  structural (whole-subgraph templates, 5–28 s compiles); the plan is
+  group-and-measure search (DESIGN.md Decision 12). Spike G1 groundwork, the
+  `interface_facts` generator switch, and per-`Func` schedule explanations
+  landed; see
+  [Section 7](#7-gap-analysis-and-group-and-measure-groundwork-2026-12).
+
 - **Section 6 (2026-12) Update**: Spikes S1 (No-Go) and S3 (Go) ran; a
   compile-throughput and measurement-fidelity pass replaced the worker layer
   with a persistent parallel pool and made the harness time what `RunGen` times.
@@ -1457,3 +1467,126 @@ workers, CPU with 4; "prev" is v10):
    `pointwise_convolved`'s `preferred_reuse_lane_dim`; `nl_means` still spills
    `non_local_means_sum` (`4` channels vs `3` in `non_local_means`) into
    `GPUShared` instead of `Register`.
+
+______________________________________________________________________
+
+## 7. Gap Analysis and Group-and-Measure Groundwork (2026-12)
+
+A deep dive into why handwritten schedules still win found the gaps are
+structural, not tuning (DESIGN.md Decision 12):
+
+- **Templates cannot reach per-`Func` decisions.** CPU candidates come from
+  whole-subgraph templates (`enumerate_cpu_subgraph_candidates`: lattice level ×
+  tile ladder × fixed `{3,4,1}`-style micro-tiles), steered by ~5,000 branches
+  and 108 config keys. The decisive handwritten choices are per `Func` and per
+  edge: `local_laplacian` inlines `gPyramid[0]` into the two levels its consumer
+  gathers and `clone_in`s it for `gPyramid[1]`; `lens_blur` computes its whole
+  7-level pyramid inside one fused `(z, c)` slice loop; `stencil_chain` roots
+  every 11th of 32 stages.
+- **Measurement is too expensive where it matters.** 5–28 s compiles leave 5–40
+  measured candidates per 30 s on the deep pipelines; the shipped
+  `local_laplacian` CPU schedule was `budget_fallback` after 5 evaluations.
+- **The cost terms behind handwritten decisions were missing**: gather
+  selectivity, per-call allocation of intermediates, and task/barrier counts.
+
+### 7.1 Fresh CPU Baseline (30 s, 4 ABBA launches, facts off)
+
+GeoMean **0.809x** vs handwritten (5/17 wins: `bgu` 1.28x, `conv_layer` 1.38x,
+`harris` 1.59x, `max_filter` 1.44x, `simple_blur` 1.21x). Worst:
+`local_laplacian` 0.31x, `lens_blur` 0.36x, `interpolate` 0.48x, `camera_pipe`
+0.50x, `depthwise_separable_conv` 0.62x, `bilateral_grid` 0.66x.
+
+### 7.2 Roofline Floors and Per-App Targets
+
+`roofline_probe` (Halide STREAM-scale and FMA kernels) measured CPU DRAM 24.3
+GB/s, LLC 99.9 GB/s, FP32 761 GFLOP/s; GPU DRAM 520 GB/s, FP32 17.9 TFLOP/s.
+`scripts/ceilings.py` runs `experiment=work` (compulsory I/O bytes; op counts
+are reported but are not a lower bound because they include index math, clamps
+and every `select` branch) and sets each target to
+`max(manual / 2, floor / 0.85)`:
+
+| App                        | I/O (MB) | Floor (ms) | Manual (ms) | Manual % roofline | Target (ms) | PGAS (ms) | PGAS / target |
+| :------------------------- | -------: | ---------: | ----------: | ----------------: | ----------: | --------: | ------------: |
+| `bgu`                      |     91.4 |      3.938 |      10.235 |               38% |       5.117 |     7.925 |          1.55 |
+| `bilateral_grid`           |     30.0 |      0.315 |       3.435 |                9% |       1.717 |     5.212 |          3.03 |
+| `camera_pipe`              |     24.3 |      0.255 |       0.819 |               31% |       0.410 |     1.651 |          4.03 |
+| `compositing`              |    105.0 |      4.524 |       0.281 |       not binding |       0.140 |     0.287 |          2.05 |
+| `conv_layer`               |     40.5 |      0.425 |      22.286 |                2% |      11.143 |    16.143 |          1.45 |
+| `depthwise_separable_conv` |      9.2 |      0.096 |       0.131 |               74% |       0.113 |     0.272 |          2.40 |
+| `harris`                   |     59.9 |      0.629 |       1.289 |               49% |       0.740 |     0.802 |          1.08 |
+| `hist`                     |     22.5 |      0.236 |       1.711 |               14% |       0.855 |     2.369 |          2.77 |
+| `iir_blur`                 |     90.0 |      3.877 |      14.667 |               26% |       7.334 |    16.047 |          2.19 |
+| `interpolate`              |    105.0 |      4.524 |      10.354 |               44% |       5.322 |    21.846 |          4.10 |
+| `lens_blur`                |      1.1 |      0.011 |       7.090 |                0% |       3.545 |    19.655 |          5.54 |
+| `local_laplacian`          |     45.0 |      0.472 |      23.904 |                2% |      11.952 |    79.897 |          6.68 |
+| `max_filter`               |     90.0 |      3.877 |     107.959 |                4% |      53.980 |    74.757 |          1.38 |
+| `nl_means`                 |     90.0 |      3.877 |      41.664 |                9% |      20.832 |    43.674 |          2.10 |
+| `simple_blur`              |    120.0 |      5.170 |       4.967 |              104% |       6.082 |     4.075 |          0.67 |
+| `stencil_chain`            |     15.0 |      0.157 |       6.216 |                3% |       3.108 |     7.157 |          2.30 |
+| `unsharp`                  |     90.0 |      3.877 |       3.774 |              103% |       4.562 |     4.261 |          0.93 |
+
+`simple_blur` and `unsharp` handwritten schedules already run at the DRAM
+roofline, so 2x is not physically reachable; PGAS meets their capped targets.
+`compositing` reads far less than its declared inputs (not binding). Everything
+else has 2x headroom; `local_laplacian`, `lens_blur`, `interpolate` and
+`camera_pipe` are furthest from target.
+
+### 7.3 Generator Interface Facts (`interface_facts=auto|on|off`)
+
+Three generators declared buffer facts only on the manual path. They now take an
+`interface_facts` GeneratorParam (`auto` keeps the old behavior), and
+`eval_apps.py --interface-facts both` builds every scheduler with the facts off
+and on. CPU: the `depthwise_separable_conv` filter-stride fact makes the
+handwritten schedule **1.29x** faster but PGAS only 1.01x and `Adams2019` 1.04x;
+`camera_pipe`'s even-size output bound changes nothing for anyone (and
+`Adams2019` rejects it as a non-constant bound). `cuda_mat_mul` (alignment,
+stride, bounds) is GPU-only and not yet swept.
+
+### 7.4 Spike G1: Do Isolated Group Times Add Up?
+
+`GroupEval` partitions a schedule into fusion groups and times the whole
+pipeline and each group in isolation, interleaved over rounds
+(`experiment=group_additivity`). Two measurement bugs surfaced and were fixed:
+
+1. A group whose sink is a full-pipeline intermediate with `RoundUp` tails
+   failed in isolation ("Output buffer accessed beyond max") because its output
+   buffer was sized to the required region; the shared isolation path (also used
+   by Phase 3) now sizes it to what the schedule computes
+   (`round_up_computed_extents`).
+2. A `compute_root` intermediate is allocated fresh on every call. On this
+   Windows host that costs **~160 ns/KB** of page faults (1.31 ms for 8.4 MB, 9x
+   the 0.15 ms to compute it); isolated timing writes into a preallocated buffer
+   instead. `intermediate_alloc_ns_per_byte` measures it per target.
+
+| App (CPU, shipped PGAS tree) | Groups | Whole (ms) | Sum of groups (ms) | Predicted, with allocation (ms) |  Error | Largest group compile |
+| :--------------------------- | -----: | ---------: | -----------------: | ------------------------------: | -----: | --------------------: |
+| `camera_pipe`                |      4 |      1.692 |              1.751 |                               — |  +3.5% |                 9.9 s |
+| `stencil_chain`              |      3 |      7.122 |              5.671 |                           8.422 | +18.3% |                 3.3 s |
+
+Isolation cuts compile time only when groups are small: `camera_pipe`'s
+33-`Func` group still compiles in ~10 s. `local_laplacian` and `lens_blur` are
+next; the Go criterion is ±15% and Spearman ≥ 0.9 across regroupings.
+
+### 7.5 Explained Schedules (`ScheduleExplainer`)
+
+Every `Func` in the emitted `.schedule.h` now carries a short comment derived
+from the final schedule: buffer sizes vs caches, compute/store sites, task
+counts vs threads, vector widths vs native widths, measured runtime shares, and
+`Check:` notes on decisions those facts contradict (`autoscheduler.explain=1` by
+default; also the `reason` field in ScheduleTree JSON and the decision report).
+On the shipped `local_laplacian` CPU schedule it flags the handwritten
+schedule's key trick: `gPyramid0` (192 MB at root) is read through the inlined
+`lPyramid0` with a data-dependent index needing 2 of 8 levels per point, so a
+`clone_in` copy inside `outLPyramid0` would evaluate ~6.4x fewer points.
+
+### 7.6 Next Steps
+
+1. Finish G1 on `local_laplacian` and `lens_blur` (CPU), then GPU.
+2. Add the gather-selectivity, allocation and task-count terms to the cost
+   model, and the per-`Func` moves that the `Check:` notes call for (`clone_in`
+   into gathering consumers, slice-dimension hoisting) to the search, measured
+   per group.
+3. Measured group merging behind `search.engine=groups|legacy`; retire subsumed
+   templates and config keys once it reaches parity.
+4. Rename internal `PGAS` identifiers to `ProfileGuided` (namespace, files,
+   worker executable); keep "ProfileGuided (PGAS)" as the docs abbreviation.

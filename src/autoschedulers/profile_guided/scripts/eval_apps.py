@@ -39,6 +39,8 @@ class AppSpec:
     needs_tools_link: bool = True
     gpu_only: bool = False
     cpu_only_manual: bool = False
+    # The generator has an `interface_facts=auto|on|off` GeneratorParam.
+    has_interface_facts: bool = False
 
 
 APPS_CORPUS: tuple[AppSpec, ...] = (
@@ -48,7 +50,12 @@ APPS_CORPUS: tuple[AppSpec, ...] = (
         "apps/bilateral_grid/bilateral_grid_generator.cpp",
         "bilateral_grid",
     ),
-    AppSpec("camera_pipe", "apps/camera_pipe/camera_pipe_generator.cpp", "camera_pipe"),
+    AppSpec(
+        "camera_pipe",
+        "apps/camera_pipe/camera_pipe_generator.cpp",
+        "camera_pipe",
+        has_interface_facts=True,
+    ),
     AppSpec("compositing", "apps/compositing/compositing_generator.cpp", "compositing"),
     AppSpec("conv_layer", "apps/conv_layer/conv_layer_generator.cpp", "conv_layer"),
     AppSpec(
@@ -67,6 +74,7 @@ APPS_CORPUS: tuple[AppSpec, ...] = (
             "B=zero:[1024,1024]",
         ),
         gpu_only=True,
+        has_interface_facts=True,
     ),
     AppSpec(
         "depthwise_separable_conv",
@@ -79,6 +87,7 @@ APPS_CORPUS: tuple[AppSpec, ...] = (
             "pointwise_filter=zero:[16,32]",
             "bias=zero:[16]",
         ),
+        has_interface_facts=True,
     ),
     AppSpec("harris", "apps/harris/harris_generator.cpp", "harris"),
     AppSpec("hist", "apps/hist/hist_generator.cpp", "hist"),
@@ -118,6 +127,28 @@ APPS_CORPUS: tuple[AppSpec, ...] = (
     AppSpec("unsharp", "apps/unsharp/unsharp_generator.cpp", "unsharp"),
 )
 
+FACTS_SUFFIX = "_facts"
+
+
+def facts_variants(app: AppSpec, mode: str) -> list[tuple[str, str | None]]:
+    """(suffix, interface_facts value) builds per scheduler for `app` under `--interface-facts`.
+
+    `both` builds facts-off under the plain scheduler name and facts-on under
+    `<scheduler>_facts`; apps without the GeneratorParam always get one plain build.
+    """
+    if not app.has_interface_facts or mode == "auto":
+        return [("", None)]
+    if mode == "both":
+        return [("", "off"), (FACTS_SUFFIX, "on")]
+    return [("", mode)]
+
+
+def variant_params(app: AppSpec, facts: str | None) -> str:
+    params = list(app.extra_params)
+    if facts is not None:
+        params.append(f"interface_facts={facts}")
+    return " ".join(params)
+
 
 @dataclass
 class AppEvalRow:
@@ -138,7 +169,13 @@ class AppEvalRow:
     # Min/max of the per-round paired manual/pgas ratios (the noise band of speedup_vs_manual).
     speedup_vs_manual_min: float | None = None
     speedup_vs_manual_max: float | None = None
+    # `--interface-facts both`: per scheduler, median paired (facts off / facts on) time ratio
+    # (> 1 means the facts make that scheduler's code faster), and PGAS vs manual with facts on.
+    facts_effect: dict[str, float] = field(default_factory=dict)
+    speedup_vs_manual_facts: float | None = None
     samples_ms: dict[str, list[float]] = field(default_factory=dict)
+    # `--quiet-max-busy`: whole-machine CPU busy % observed right before each launch.
+    launch_busy_pct: dict[str, list[float]] = field(default_factory=dict)
     status: str = "pending"
 
 
@@ -168,6 +205,7 @@ def generate_eval_cmakelists(
     cache_dir: pathlib.Path,
     rungen_src: pathlib.Path,
     config_path: pathlib.Path | None = None,
+    facts_mode: str = "auto",
 ) -> str:
     adams_weights = (
         REPO_ROOT / "src/autoschedulers/adams2019/baseline.weights"
@@ -203,10 +241,12 @@ def generate_eval_cmakelists(
         lines.append(
             f'add_halide_generator({app.name}_gen.generator SOURCES "{src_posix}" {link_clause})'
         )
-        extra_str = " ".join(app.extra_params)
-
-        for sched in schedulers:
-            lib_name = f"{app.name}_{sched}"
+        builds = [
+            (sched, f"{app.name}_{sched}{suffix}", variant_params(app, facts))
+            for sched in schedulers
+            for suffix, facts in facts_variants(app, facts_mode)
+        ]
+        for sched, lib_name, extra_str in builds:
             reg_var = f"{lib_name}_REG"
             if sched == "manual":
                 lines.extend(
@@ -263,7 +303,7 @@ def generate_eval_cmakelists(
                     ]
                 )
             elif sched == "pgas":
-                report_posix = f"{cache_posix}/{app.name}_pgas.report.json"
+                report_posix = f"{cache_posix}/{lib_name}.report.json"
                 lines.extend(
                     [
                         f"add_halide_library({lib_name} FROM {app.name}_gen.generator",
@@ -297,6 +337,40 @@ def geomean(values: list[float]) -> float | None:
     if not valid:
         return None
     return math.exp(sum(math.log(v) for v in valid) / len(valid))
+
+
+def system_busy_percent() -> float:
+    """Whole-machine CPU busy percentage, sampled over about a second."""
+    if sys.platform == "win32":
+        out = subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                "(Get-Counter '\\Processor(_Total)\\% Processor Time' -SampleInterval 1 "
+                "-MaxSamples 1).CounterSamples[0].CookedValue",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        try:
+            return float(out.stdout.strip())
+        except ValueError:
+            return 0.0
+    time.sleep(1.0)
+    return 100.0 * os.getloadavg()[0] / (os.cpu_count() or 1)
+
+
+def wait_for_quiet(max_busy_pct: float, timeout_sec: float) -> float:
+    """Waits until the machine is at most `max_busy_pct` busy (other processes, e.g. concurrent
+    benchmarks, distort timings) or `timeout_sec` passes; returns the last observed busy %."""
+    deadline = time.monotonic() + timeout_sec
+    busy = system_busy_percent()
+    while busy > max_busy_pct and time.monotonic() < deadline:
+        time.sleep(2.0)
+        busy = system_busy_percent()
+    return busy
 
 
 def balanced_launch_order(names: list[str], repeats: int) -> list[tuple[int, str]]:
@@ -432,6 +506,30 @@ def format_markdown_report(rows: list[AppEvalRow], schedulers: list[str]) -> str
                 "",
             ]
         )
+    facts_rows = [r for r in rows if r.facts_effect]
+    if facts_rows:
+        out.extend(
+            [
+                "## Interface Facts Effect",
+                "",
+                "Facts effect = median paired time ratio facts-off / facts-on (> 1: the facts help).",
+                "",
+                "| App | Scheduler | Facts Off (ms) | Facts On (ms) | Facts Effect | PGAS vs Manual (off) | PGAS vs Manual (on) |",
+                "| :--- | :--- | ---: | ---: | ---: | ---: | ---: |",
+            ]
+        )
+        for r in facts_rows:
+            for sched, effect in r.facts_effect.items():
+                off = r.samples_ms.get(sched)
+                on = r.samples_ms.get(f"{sched}{FACTS_SUFFIX}")
+                out.append(
+                    f"| `{r.app}` | {sched} | "
+                    f"{fmt(statistics.median(off) if off else None)} | "
+                    f"{fmt(statistics.median(on) if on else None)} | "
+                    f"{effect:.2f}x | {fmt(r.speedup_vs_manual, '.2f', 'x')} | "
+                    f"{fmt(r.speedup_vs_manual_facts, '.2f', 'x')} |"
+                )
+        out.append("")
     return "\n".join(out)
 
 
@@ -480,6 +578,23 @@ def main() -> int:
     )
     parser.add_argument("--output-json", type=pathlib.Path, default=None)
     parser.add_argument("--output-md", type=pathlib.Path, default=None)
+    parser.add_argument(
+        "--quiet-max-busy",
+        type=float,
+        default=0.0,
+        help="Before each timed launch, wait until whole-machine CPU busy %% is at most this "
+        "(0 disables); the observed load is recorded per launch.",
+    )
+    parser.add_argument("--quiet-timeout", type=float, default=300.0)
+    parser.add_argument(
+        "--interface-facts",
+        choices=("auto", "on", "off", "both"),
+        default="auto",
+        help="Generator interface facts (buffer strides, alignment, even sizes) for apps that "
+        "declare `interface_facts`: 'auto' = manual schedule only (historical behavior), "
+        "'on'/'off' = every scheduler, 'both' = build each scheduler with facts off "
+        f"(<sched>) and on (<sched>{FACTS_SUFFIX}) and report the facts effect.",
+    )
     args = parser.parse_args()
 
     is_gpu_target = any(
@@ -523,6 +638,7 @@ def main() -> int:
             cache_dir,
             rungen_local,
             args.config,
+            args.interface_facts,
         ),
         encoding="utf-8",
     )
@@ -565,8 +681,14 @@ def main() -> int:
         run_cmds: dict[str, list[str]] = {}
         print(f"=== Evaluating {app.name} ===", flush=True)
 
-        for sched in schedulers:
-            target_name = f"{app.name}_{sched}_rungen"
+        builds = [
+            (sched, suffix, facts)
+            for sched in schedulers
+            for suffix, facts in facts_variants(app, args.interface_facts)
+        ]
+        for sched, suffix, facts in builds:
+            key = f"{sched}{suffix}"
+            target_name = f"{app.name}_{key}_rungen"
             log_file = bld_dir / f"{target_name}_build.log"
             t0 = time.perf_counter()
             timed_out_build = False
@@ -586,8 +708,8 @@ def main() -> int:
                     with contextlib.suppress(subprocess.TimeoutExpired):
                         proc.wait(timeout=5.0)
             if timed_out_build:
-                print(f"  [{sched}] BUILD TIMED OUT", file=sys.stderr, flush=True)
-                failed_scheds.append(f"timeout:{sched}")
+                print(f"  [{key}] BUILD TIMED OUT", file=sys.stderr, flush=True)
+                failed_scheds.append(f"timeout:{key}")
                 continue
             elapsed_build = time.perf_counter() - t0
             if build_rc != 0:
@@ -597,14 +719,14 @@ def main() -> int:
                     else ""
                 )
                 print(
-                    f"  [{sched}] BUILD FAILED:\n{log_text}",
+                    f"  [{key}] BUILD FAILED:\n{log_text}",
                     file=sys.stderr,
                     flush=True,
                 )
-                failed_scheds.append(f"build_fail:{sched}")
+                failed_scheds.append(f"build_fail:{key}")
                 continue
 
-            if sched == "pgas":
+            if sched == "pgas" and not suffix:
                 row.pgas_cold_tune_s = elapsed_build
                 gen_exe = bld_dir / f"{app.name}_gen.generator{exe_suffix}"
                 plugin_ext = (
@@ -647,7 +769,7 @@ def main() -> int:
                         warm_cmd.append(
                             f"autoscheduler.config={args.config.resolve().as_posix()}"
                         )
-                    warm_cmd.extend(app.extra_params)
+                    warm_cmd.extend(variant_params(app, facts).split())
                     try:
                         tw0 = time.perf_counter()
                         wproc = subprocess.run(
@@ -671,13 +793,16 @@ def main() -> int:
                 run_cmd.extend(app.rungen_args)
             else:
                 run_cmd.append("--estimate_all")
-            run_cmds[sched] = run_cmd
+            run_cmds[key] = run_cmd
 
         # Interleaved measurement: one process per launch, balanced order across schedulers.
         samples: dict[str, dict[int, float]] = {s: {} for s in run_cmds}
         for rnd, sched in balanced_launch_order(list(run_cmds), args.repeats):
             if sched not in run_cmds:
                 continue  # dropped after an earlier failed launch
+            if args.quiet_max_busy > 0:
+                busy = wait_for_quiet(args.quiet_max_busy, args.quiet_timeout)
+                row.launch_busy_pct.setdefault(sched, []).append(round(busy, 1))
             try:
                 run_proc = subprocess.run(
                     run_cmds[sched],
@@ -746,6 +871,17 @@ def main() -> int:
             if manual_ratios:
                 row.speedup_vs_manual_min = min(manual_ratios)
                 row.speedup_vs_manual_max = max(manual_ratios)
+        for key in run_cmds:
+            base = key.removesuffix(FACTS_SUFFIX)
+            if base != key and base in run_cmds:
+                facts_ratios = paired_ratios(samples[base], samples[key])
+                if facts_ratios:
+                    row.facts_effect[base] = statistics.median(facts_ratios)
+        manual_f, pgas_f = f"manual{FACTS_SUFFIX}", f"pgas{FACTS_SUFFIX}"
+        if manual_f in run_cmds and pgas_f in run_cmds:
+            facts_ratios = paired_ratios(samples[manual_f], samples[pgas_f])
+            if facts_ratios:
+                row.speedup_vs_manual_facts = statistics.median(facts_ratios)
         rows.append(row)
 
     md_report = format_markdown_report(rows, schedulers)

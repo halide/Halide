@@ -9,6 +9,7 @@ add_autoscheduler(
     DAGAnalyzer.cpp
     FusionDP.cpp
     GuardSynthesizer.cpp
+    GroupEval.cpp
     HardwareProfile.cpp
     IsoSearch.cpp
     JsonParser.cpp
@@ -26,6 +27,7 @@ add_autoscheduler(
     SandboxedRunner.cpp
     ScheduleCache.cpp
     ScheduleEmitter.cpp
+    ScheduleExplainer.cpp
     ScheduleGraph.cpp
     ScheduleTree.cpp
     Sha256Hasher.cpp
@@ -33,6 +35,7 @@ add_autoscheduler(
     TensorTiler.cpp
     TournamentSearch.cpp
     TraceAnalyzer.cpp
+    WorkModel.cpp
     WorkerPool.cpp
 )
 

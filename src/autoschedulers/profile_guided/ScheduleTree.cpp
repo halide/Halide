@@ -605,6 +605,7 @@ void write_func_schedule_json(std::ostream &oss, const FuncScheduleSpec &f) {
     oss << "    {\n"
         << "      \"func_index\": " << f.func_index << ",\n"
         << "      \"func_name\": \"" << json_escape(f.func_name) << "\",\n"
+        << "      \"reason\": \"" << json_escape(f.reason) << "\",\n"
         << "      \"placement\": \"" << placement_to_str(f.placement) << "\",\n"
         << "      \"compute_at_func\": \"" << json_escape(f.compute_at_func) << "\",\n"
         << "      \"compute_at_var\": \"" << json_escape(f.compute_at_var) << "\",\n"
@@ -789,6 +790,7 @@ FuncScheduleSpec parse_func_schedule_json(const std::map<std::string, JsonValue>
     FuncScheduleSpec f;
     json_read_int(fobj, "func", "func_index", 0, &f.func_index, kScheduleJsonLabel);
     json_read_optional_string(fobj, "func_name", &f.func_name);
+    json_read_optional_string(fobj, "reason", &f.reason);
 
     std::string place_s;
     if (json_read_optional_string(fobj, "placement", &place_s) && !place_s.empty()) {

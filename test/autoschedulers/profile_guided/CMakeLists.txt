@@ -66,6 +66,7 @@ add_executable(
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/DAGAnalyzer.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/FusionDP.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/GuardSynthesizer.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/GroupEval.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/HardwareProfile.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/IsoSearch.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/JsonParser.cpp
@@ -82,6 +83,7 @@ add_executable(
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/SandboxedRunner.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/ScheduleCache.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/ScheduleEmitter.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/ScheduleExplainer.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/ScheduleGraph.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/ScheduleTree.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Sha256Hasher.cpp
@@ -89,6 +91,7 @@ add_executable(
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/TensorTiler.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/TournamentSearch.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/TraceAnalyzer.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/WorkModel.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/WorkerPool.cpp
 )
 target_include_directories(

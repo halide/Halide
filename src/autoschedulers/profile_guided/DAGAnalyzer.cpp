@@ -555,6 +555,7 @@ struct CollectedCallSite {
     Call::CallType call_type = Call::Halide;
     Type value_type = Float(32);
     std::vector<Expr> unfolded_args;
+    std::vector<bool> arg_has_load;  // Per arg: the index is computed from loaded data.
     bool any_arg_has_load = false;
 };
 
@@ -599,9 +600,9 @@ void collect_stage_calls(const Expr &root_expr,
                 site.value_type = op->type.element_of();
                 site.unfolded_args = op->args;
                 for (const Expr &a : op->args) {
-                    if (expr_has_data_load(a, let_load_scope)) {
-                        site.any_arg_has_load = true;
-                    }
+                    const bool has_load = expr_has_data_load(a, let_load_scope);
+                    site.arg_has_load.push_back(has_load);
+                    site.any_arg_has_load = site.any_arg_has_load || has_load;
                 }
                 sites.push_back(std::move(site));
             }
@@ -609,6 +610,31 @@ void collect_stage_calls(const Expr &root_expr,
     } collector(let_load_scope, sites);
 
     collector(unfolded);
+}
+
+// Per producer dim of one edge: whether any call site indexes it with loaded data, and how many
+// distinct index expressions the call sites use (the values read per consumer point on a
+// data-dependent dim, e.g. 2 for `f(x, y, k)` and `f(x, y, k + 1)` with `k` loaded).
+void record_gather_dims(const std::vector<const CollectedCallSite *> &sites, int pdims, EdgeFootprint &ef) {
+    ef.data_dependent_dims.assign((std::max)(0, pdims), false);
+    ef.distinct_index_exprs_per_dim.assign((std::max)(0, pdims), 0);
+    for (int pd = 0; pd < pdims; ++pd) {
+        std::vector<Expr> distinct;
+        for (const CollectedCallSite *cs : sites) {
+            if (pd >= static_cast<int>(cs->unfolded_args.size())) {
+                continue;
+            }
+            if (pd < static_cast<int>(cs->arg_has_load.size()) && cs->arg_has_load[pd]) {
+                ef.data_dependent_dims[pd] = true;
+            }
+            const Expr a = simplify(cs->unfolded_args[pd]);
+            if (std::none_of(distinct.begin(), distinct.end(),
+                             [&](const Expr &e) { return equal(e, a); })) {
+                distinct.push_back(a);
+            }
+        }
+        ef.distinct_index_exprs_per_dim[pd] = static_cast<int>(distinct.size());
+    }
 }
 
 // Law 3 (Constant-Folding Unroll Law) — `RVar`-Controlled `Select` / `mux` Branch Factor Detector.
@@ -2050,6 +2076,7 @@ DAGInfo analyze_dag(const Pipeline &pipeline,
                             }
                         }
                     }
+                    record_gather_dims(grp.sites, pdims, ef);
 
                     // Syntactic offset/scale analysis across call sites.
                     int affine_spatial_dims = 0;

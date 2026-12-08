@@ -1,0 +1,132 @@
+#include "WorkModel.h"
+
+#include <algorithm>
+#include <fstream>
+
+namespace Halide {
+namespace Internal {
+namespace Autoscheduler {
+namespace PGAS {
+
+namespace {
+
+int64_t domain_points(const std::vector<DimBound> &dims) {
+    int64_t points = 1;
+    for (const DimBound &d : dims) {
+        points *= (std::max)(int64_t{1}, d.extent_est);
+    }
+    return points;
+}
+
+int64_t estimated_buffer_bytes(const Argument &arg) {
+    const Region &region = arg.argument_estimates.buffer_estimates;
+    if (region.empty() || static_cast<int>(region.size()) != arg.dimensions) {
+        return 0;
+    }
+    int64_t points = 1;
+    for (const Range &r : region) {
+        const std::optional<int64_t> extent = as_const_int(r.extent);
+        if (!extent) {
+            return 0;
+        }
+        points *= (std::max)(int64_t{1}, *extent);
+    }
+    return points * arg.type.bytes();
+}
+
+}  // namespace
+
+PipelineWork compute_pipeline_work(const DAGInfo &dag) {
+    PipelineWork work;
+    for (const FuncNode &node : dag.nodes) {
+        if (node.is_extern || (node.is_wrapper && node.producers.empty())) {
+            continue;
+        }
+        for (const StageAnalysis &sa : node.stages) {
+            StageWork sw;
+            sw.func_name = node.name;
+            sw.stage_index = sa.stage_index;
+            // The pure stage covers the Func's whole estimated region; an update covers the
+            // pure dims its LHS iterates times its reduction domain.
+            sw.points = (sa.is_pure ? domain_points(node.root_bounds) : domain_points(sa.pure_dims)) *
+                        domain_points(sa.rvars);
+            sw.ops_per_point = sa.ops;
+            work.float_ops += sw.points * sa.ops.float_ops;
+            work.int_ops += sw.points * sa.ops.int_ops;
+            work.narrow_ops += sw.points * sa.ops.narrow_ops;
+            work.transcendental_ops += sw.points * sa.ops.transcendental_ops;
+            work.stages.push_back(std::move(sw));
+        }
+        if (node.is_output) {
+            work.output_bytes += node.estimated_root_points * node.bytes_per_point;
+        }
+        for (const EdgeFootprint &e : node.incoming_edges) {
+            const FuncNode *producer = dag.find_node(e.producer_name);
+            if (producer == nullptr ||
+                std::find(e.data_dependent_dims.begin(), e.data_dependent_dims.end(), true) ==
+                    e.data_dependent_dims.end()) {
+                continue;
+            }
+            int64_t per_consumer_point = 1;
+            for (size_t d = 0; d < e.data_dependent_dims.size(); ++d) {
+                if (e.data_dependent_dims[d]) {
+                    per_consumer_point *= (std::max)(1, e.distinct_index_exprs_per_dim[d]);
+                }
+            }
+            int64_t consumer_points = node.estimated_root_points;
+            if (e.consumer_stage < static_cast<int>(node.stages.size()) &&
+                !node.stages[e.consumer_stage].is_pure) {
+                const StageAnalysis &sa = node.stages[e.consumer_stage];
+                consumer_points = domain_points(sa.pure_dims) * domain_points(sa.rvars);
+            }
+            GatherWork g;
+            g.producer = producer->name;
+            g.consumer = node.name;
+            g.points_at_root = producer->estimated_root_points;
+            g.points_if_recomputed = consumer_points * per_consumer_point;
+            work.gathers.push_back(std::move(g));
+        }
+    }
+    for (const Argument &arg : dag.inferred_args) {
+        if (arg.is_buffer()) {
+            work.input_bytes += estimated_buffer_bytes(arg);
+        }
+    }
+    return work;
+}
+
+void save_pipeline_work_json(const PipelineWork &work, const std::string &path) {
+    std::ofstream os(path, std::ios::out | std::ios::trunc);
+    user_assert(os.good()) << "ProfileGuided: cannot write work report '" << path << "'\n";
+    os << "{\n  \"input_bytes\": " << work.input_bytes
+       << ",\n  \"output_bytes\": " << work.output_bytes
+       << ",\n  \"float_ops\": " << work.float_ops
+       << ",\n  \"int_ops\": " << work.int_ops
+       << ",\n  \"narrow_ops\": " << work.narrow_ops
+       << ",\n  \"transcendental_ops\": " << work.transcendental_ops
+       << ",\n  \"stages\": [\n";
+    for (size_t i = 0; i < work.stages.size(); ++i) {
+        const StageWork &s = work.stages[i];
+        os << "    {\"func\": \"" << s.func_name << "\", \"stage\": " << s.stage_index
+           << ", \"points\": " << s.points
+           << ", \"float_ops\": " << s.ops_per_point.float_ops
+           << ", \"int_ops\": " << s.ops_per_point.int_ops
+           << ", \"narrow_ops\": " << s.ops_per_point.narrow_ops
+           << ", \"transcendental_ops\": " << s.ops_per_point.transcendental_ops << "}"
+           << (i + 1 < work.stages.size() ? "," : "") << "\n";
+    }
+    os << "  ],\n  \"gathers\": [\n";
+    for (size_t i = 0; i < work.gathers.size(); ++i) {
+        const GatherWork &g = work.gathers[i];
+        os << "    {\"producer\": \"" << g.producer << "\", \"consumer\": \"" << g.consumer
+           << "\", \"points_at_root\": " << g.points_at_root
+           << ", \"points_if_recomputed\": " << g.points_if_recomputed << "}"
+           << (i + 1 < work.gathers.size() ? "," : "") << "\n";
+    }
+    os << "  ]\n}\n";
+}
+
+}  // namespace PGAS
+}  // namespace Autoscheduler
+}  // namespace Internal
+}  // namespace Halide

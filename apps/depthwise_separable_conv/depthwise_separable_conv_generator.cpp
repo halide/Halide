@@ -5,8 +5,22 @@ namespace {
 using namespace Halide;
 using namespace Halide::BoundaryConditions;
 
+enum class InterfaceFacts { Auto,
+                            On,
+                            Off };
+
 class DepthwiseSeparableConvolution : public Generator<DepthwiseSeparableConvolution> {
 public:
+    // Whether to promise that depthwise_filter is dense across its second
+    // dimension. "auto" makes that promise only for the manual schedule; "on"
+    // and "off" apply to every scheduler, so the effect of the promise can be
+    // measured separately from the effect of the schedule.
+    GeneratorParam<InterfaceFacts> interface_facts{"interface_facts",
+                                                   InterfaceFacts::Auto,
+                                                   {{"auto", InterfaceFacts::Auto},
+                                                    {"on", InterfaceFacts::On},
+                                                    {"off", InterfaceFacts::Off}}};
+
     // [in_channels, width, height, batch_size]
     Input<Buffer<float, 4>> input{"input"};
 
@@ -285,14 +299,20 @@ public:
                 .unroll(xi);
         }
 
-        if (!using_autoscheduler()) {
-            // We're going to specialize both schedules for channel_multiplier = 1,
+        const bool use_interface_facts =
+            interface_facts.value() == InterfaceFacts::On ||
+            (interface_facts.value() == InterfaceFacts::Auto && !using_autoscheduler());
+        if (use_interface_facts) {
+            // The manual schedule specializes for channel_multiplier = 1,
             // in which case it's nice to know that depthwise_filter
             // is dense across the second dimension.
             depthwise_filter.dim(1).set_stride(channel_multiplier);
+        }
+
+        if (!using_autoscheduler()) {
+            // Specialize both schedules for channel_multiplier = 1, a
+            // multiple-of-32 intermediate channels, and a 3x3 conv.
             Expr intermediate_channels = pointwise_filter.dim(1).extent();
-            // We'll also specialize for a multiple-of-32 intermediate
-            // channels, and a 3x3 conv.
             output.specialize(channel_multiplier == 1 &&
                               intermediate_channels == (intermediate_channels / 32) * 32 &&
                               depthwise_filter.dim(2).extent() == 3 &&

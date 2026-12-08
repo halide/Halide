@@ -49,6 +49,16 @@ struct PGASOptions {
     // Screening strips `.specialize()` fast paths on GPU and >= 10-stage CPU pipelines to halve
     // compile time; the final confirmation measurement sets this so the emitted code is what runs.
     bool compile_specializations = false;
+    // Annotate the emitted schedule with a comment per Func explaining its directives
+    // (`ScheduleExplainer`), and the ScheduleTree JSON / decision report with the same text.
+    bool explain = true;
+    // Diagnostic experiment run instead of searching: "group_additivity" (spike G1 on the
+    // `schedule_in` tree, see `GroupEval.h`) or "work" (schedule-independent work and I/O bytes,
+    // see `WorkModel.h`), with its variant count and JSON output.
+    std::string experiment;
+    int experiment_variants = 0;
+    int experiment_rounds = 3;
+    std::string experiment_out;
 
     static PGASOptions parse(const AutoschedulerParams &params);
     std::string canonical_cache_string() const;

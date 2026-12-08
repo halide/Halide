@@ -118,6 +118,7 @@ add_halide_library(
 | `cache_dir`          | Disabled                         | Content-addressed disk cache directory for canonical JSON `ScheduleTree` + `.schedule.h` bodies.   |
 | `strict_determinism` | `0`                              | Require explicit `hw_profile`, fixed PRNG `seed`, and deterministic analytical tie-breaking.       |
 | `seed`               | `1337`                           | Deterministic PRNG seed for synthetic inputs and tie-breaking.                                     |
+| `explain`            | `1`                              | Comment each `Func`'s directives in `.schedule.h` with their reasons (Decision 6).                 |
 
 ### 2.2 End-to-End Execution Pipeline
 
@@ -290,6 +291,20 @@ ______________________________________________________________________
   backward-compatible named fields as new scheduling directives are added,
   zero-compile replay in both C++ and Python, clean git diffs, and direct input
   seeding for `partial`, `refine`, and cross-silicon `retarget` workflows.
+- **Explained schedules**: with `explain=1` (default), `ScheduleExplainer`
+  writes a short plain-language reason for each `Func` into its
+  `FuncScheduleSpec::reason`, which `ScheduleEmitter` prints as a comment above
+  the `Func`'s directives and which the JSON tree and decision report keep.
+  Reasons are derived from the final schedule, not recorded from the rules that
+  produced it, so they always describe the code as emitted: buffer sizes against
+  the cache hierarchy, where a `Func` is computed and stored, parallel task
+  counts against hardware threads, vector widths against native widths, and
+  measured runtime shares. The emitter itself adds the `hoist_storage` note,
+  only when it emits that directive. The same facts drive `Check:` notes on
+  decisions that look wrong: too few tasks, narrow vectors, GPU blocks that are
+  not whole warps, large single-consumer intermediates, and root buffers read
+  through a data-dependent index where computing the few values needed per
+  consumer point (looking through inlined pointwise `Func`s) would do less work.
 
 ### Decision 7: The Five Universal Scheduling Laws (Replacing Motif Heuristics)
 
@@ -562,6 +577,52 @@ capabilities:
   splat bound as 1x1x1, timing bgu 5x too fast), and fixed-count GPU epochs
   never left idle clocks (Spearman rank correlation with ground truth -0.06;
   0.93 with the benchmark loop). A search can only be as good as its objective.
+
+### Decision 12: Group-and-Measure Search (Section 7 of `PROGRESS.md`; In Progress)
+
+- **Problem**: the remaining gaps to handwritten schedules are structural. The
+  rule layer emits whole-subgraph templates (a dominance-lattice level × tile
+  ladder × fixed micro-tiles), while the decisions that make the handwritten
+  `apps/` schedules fast are per `Func` and per edge (`local_laplacian` inlines
+  `gPyramid[0]` into the two levels its consumer gathers and `clone_in`s it for
+  the downsample; `lens_blur` computes its whole pyramid inside one `(z, c)`
+  slice loop; `stencil_chain` roots every 11th stage). Measuring is also too
+  expensive: 5–28 s whole-pipeline compiles leave 5–40 measurements per 30 s on
+  exactly the deep pipelines with the largest gaps.
+- **Choice**: make the **fusion group** the unit of search. A group is one
+  `Func` realized at root (its sink) plus everything computed inside its loop
+  nest; inlined `Func`s join every group that reads them
+  (`partition_into_groups`). Pipeline cost is the sum of isolated group times
+  (`measure_grouping`, reusing the synthetic-boundary sub-pipeline builder) plus
+  the per-call cost of allocating each intermediate sink. Groups are formed by
+  measured merges (merge iff the merged group measures faster than the sum of
+  its parts), refined with one small per-`Func` move set (inline / compute_at /
+  store_at / clone_in per edge / storage order / tiling / vector / parallel /
+  staging / rfactor / slice-dimension hoisting) ordered by a calibrated work +
+  bytes + overhead model, and confirmed on the whole pipeline. Subsumed
+  templates and `PGASTuningConfig` thresholds are deleted as the new engine
+  reaches parity (`search.engine=groups|legacy`).
+- **Measurement facts the model must include** (spike G1, `PROGRESS.md` Section
+  7):
+  1. A sink that is an intermediate of the full pipeline is realized there in a
+     padded allocation: `RoundUp` tails compute past the required region, so an
+     isolated group's output buffer is sized by `round_up_computed_extents`.
+  2. A `compute_root` intermediate is allocated on every call. On the Windows
+     dev host this costs ~160 ns/KB in first-touch page faults (1.31 ms for 8.4
+     MB, 9x the 0.15 ms to compute it), measured per target by
+     `intermediate_alloc_ns_per_byte`. It is a strong, machine-dependent force
+     toward fusion that no static schedule captures.
+  3. Gather selectivity: `EdgeFootprint::data_dependent_dims` /
+     `distinct_index_exprs_per_dim` record how many values a data-dependent
+     index reads per consumer point, so recomputing a gathered producer is
+     costed as `consumer points × values read`, not its full extent
+     (`WorkModel::GatherWork`).
+- **Targets**: per app, at least
+  `min(2x handwritten, 85% of the bandwidth roofline)` (`scripts/ceilings.py`;
+  several handwritten CPU schedules already run at the DRAM roofline, so 2x is
+  not physically reachable there), reported at 30 s and 120 s budgets, with
+  generator interface facts both on and off (`interface_facts`,
+  `eval_apps.py --interface-facts both`).
 
 ______________________________________________________________________
 
@@ -1259,15 +1320,15 @@ footprints, `hoist_storage` ring buffers, register unrolling, and GPU
 `MemoryType::GPUShared` fusion to the exact cache sizes, register count, core
 topology, and LLVM/driver codegen of the active target machine.
 
-| Criterion                                 | Mandatory Production Gate (Release Requirement)                                                                                                                                                        | Ideal / North-Star Target                                                                                                                                                                                                                                                                                                            |
-| :---------------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Pipeline Reliability**                  | **100% pass rate** across all eligible `apps/` generators on CPU & GPU: zero compiler assertions, invalid schedules, worker hangs, or unhandled OOMs.                                                  | **100% pass rate** across `apps/`, `hannk` ops, and randomized fuzz DAGs under arbitrary valid `ArgumentEstimates`.                                                                                                                                                                                                                  |
-| **Numerical Equivalence**                 | **100% verified**: bit-exact on integer/boolean pipelines; within reduction-scaled IEEE-754 tolerance + `NaN`/`Inf` parity on all FP pipelines.                                                        | **100% verified**, plus bit-exact determinism across repeated runs with `strict_determinism=1`.                                                                                                                                                                                                                                      |
-| **Sandbox Containment**                   | **100% containment** of injected crash, timeout, and memory-limit violations inside `halide_pgas_worker` without aborting `GenGen`.                                                                    | Zero orphaned worker processes or temp artifacts across Windows, macOS, and Linux.                                                                                                                                                                                                                                                   |
-| **Throughput vs. Handwritten `apps/`**    | $\\text{GeoMean}(S) \\ge \\mathbf{1.15\\times}$ over handwritten schedules; win/tie ($S_i \\ge 1.0\\times$) on $\\ge \\mathbf{85%}$ of apps; worst-case tail $\\min_i S_i \\ge \\mathbf{0.85\\times}$. | $\\text{GeoMean}(S) \\ge \\mathbf{2.00\\times}$ over handwritten schedules; **$S_i > 1.15\\times$ on 100% of `apps/`** ($\\min_i S_i > 1.15\\times$), exploiting guarded specialization, `clone_in`, 128-bit `cp.async`, `.in().in()` register prefetch, `.prefetch()`, and occupancy tuning left unused by static manual schedules. |
-| **Throughput vs. Learned Autoschedulers** | $\\text{GeoMean} \\ge \\mathbf{1.10\\times}$ over `Adams2019` (CPU) and `Anderson2021` (GPU) out-of-the-box weights, with zero training data.                                                          | $\\text{GeoMean} \\ge \\mathbf{1.25\\times}$ over `Adams2019` / `Anderson2021`, eliminating catastrophic outlier regressions on unseen motifs (`hist`, `iir_blur`, `bgu`).                                                                                                                                                           |
-| **Memory Footprint**                      | Peak heap + device memory $\\le \\mathbf{1.5\\times}$ handwritten schedule (and strictly $\\le$ `memory_limit` when specified); zero per-tile `halide_malloc`s inside parallel loops.                  | Peak memory $\\le \\mathbf{1.0\\times}$ handwritten schedule via `store_at` + `hoist_storage` + `fold_storage` and `MemoryType::Stack`.                                                                                                                                                                                              |
-| **Tuning & Cache Latency**                | Cold-cache tuning adheres to `budget_sec` ($\\le 60;\\text{s}$ default, valid schedule guaranteed at `budget_sec=5`); warm-cache hit $< \\mathbf{5;\\text{ms}}$.                                       | Cold-cache convergence in $\\le \\mathbf{20;\\text{s}}$ for 10–30 stage pipelines and $\\le \\mathbf{60;\\text{s}}$ for 100+ stage DAGs (`resnet_50`); warm-cache hit $< \\mathbf{2;\\text{ms}}$.                                                                                                                                    |
+| Criterion                                 | Mandatory Production Gate (Release Requirement)                                                                                                                                                        | Ideal / North-Star Target                                                                                                                                                                                                                                                                                                |
+| :---------------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Pipeline Reliability**                  | **100% pass rate** across all eligible `apps/` generators on CPU & GPU: zero compiler assertions, invalid schedules, worker hangs, or unhandled OOMs.                                                  | **100% pass rate** across `apps/`, `hannk` ops, and randomized fuzz DAGs under arbitrary valid `ArgumentEstimates`.                                                                                                                                                                                                      |
+| **Numerical Equivalence**                 | **100% verified**: bit-exact on integer/boolean pipelines; within reduction-scaled IEEE-754 tolerance + `NaN`/`Inf` parity on all FP pipelines.                                                        | **100% verified**, plus bit-exact determinism across repeated runs with `strict_determinism=1`.                                                                                                                                                                                                                          |
+| **Sandbox Containment**                   | **100% containment** of injected crash, timeout, and memory-limit violations inside `halide_pgas_worker` without aborting `GenGen`.                                                                    | Zero orphaned worker processes or temp artifacts across Windows, macOS, and Linux.                                                                                                                                                                                                                                       |
+| **Throughput vs. Handwritten `apps/`**    | $\\text{GeoMean}(S) \\ge \\mathbf{1.15\\times}$ over handwritten schedules; win/tie ($S_i \\ge 1.0\\times$) on $\\ge \\mathbf{85%}$ of apps; worst-case tail $\\min_i S_i \\ge \\mathbf{0.85\\times}$. | $\\text{GeoMean}(S) \\ge \\mathbf{2.00\\times}$ over handwritten schedules, and on every app a time no worse than $\\max(T\_{\\text{manual}}/2,; T\_{\\text{roofline}}/0.85)$ (`scripts/ceilings.py`): 2x where the bandwidth roofline allows it, 85% of the roofline where the handwritten schedule is already near it. |
+| **Throughput vs. Learned Autoschedulers** | $\\text{GeoMean} \\ge \\mathbf{1.10\\times}$ over `Adams2019` (CPU) and `Anderson2021` (GPU) out-of-the-box weights, with zero training data.                                                          | $\\text{GeoMean} \\ge \\mathbf{1.25\\times}$ over `Adams2019` / `Anderson2021`, eliminating catastrophic outlier regressions on unseen motifs (`hist`, `iir_blur`, `bgu`).                                                                                                                                               |
+| **Memory Footprint**                      | Peak heap + device memory $\\le \\mathbf{1.5\\times}$ handwritten schedule (and strictly $\\le$ `memory_limit` when specified); zero per-tile `halide_malloc`s inside parallel loops.                  | Peak memory $\\le \\mathbf{1.0\\times}$ handwritten schedule via `store_at` + `hoist_storage` + `fold_storage` and `MemoryType::Stack`.                                                                                                                                                                                  |
+| **Tuning & Cache Latency**                | Cold-cache tuning adheres to `budget_sec` ($\\le 60;\\text{s}$ default, valid schedule guaranteed at `budget_sec=5`); warm-cache hit $< \\mathbf{5;\\text{ms}}$.                                       | Cold-cache convergence in $\\le \\mathbf{20;\\text{s}}$ for 10–30 stage pipelines and $\\le \\mathbf{60;\\text{s}}$ for 100+ stage DAGs (`resnet_50`); warm-cache hit $< \\mathbf{2;\\text{ms}}$.                                                                                                                        |
 
 ______________________________________________________________________
 

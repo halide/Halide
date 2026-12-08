@@ -57,9 +57,22 @@ void set_alignment_and_bounds(OutputImageParam p, int size) {
 // ops per instruction. Reaching that needs mma's fragment layout, which this
 // schedule cannot express.
 //
+enum class InterfaceFacts { Auto,
+                            On,
+                            Off };
+
 class MatMul : public Halide::Generator<MatMul> {
 public:
     GeneratorParam<int> size{"size", 1024};
+    // Whether to promise that the operands and output are 16-byte aligned,
+    // exactly size wide, and densely packed. "auto" makes that promise only
+    // for the manual schedule; "on" and "off" apply to every scheduler, so the
+    // effect of the promise can be measured separately from the schedule.
+    GeneratorParam<InterfaceFacts> interface_facts{"interface_facts",
+                                                   InterfaceFacts::Auto,
+                                                   {{"auto", InterfaceFacts::Auto},
+                                                    {"on", InterfaceFacts::On},
+                                                    {"off", InterfaceFacts::Off}}};
     // For the float schedule: the tile of the output one block computes, the
     // piece of it one thread holds in registers, and how much of the reduction
     // is staged at a time.
@@ -134,16 +147,21 @@ public:
     }
 
     void schedule() {
+        const bool use_interface_facts =
+            interface_facts.value() == InterfaceFacts::On ||
+            (interface_facts.value() == InterfaceFacts::Auto && !using_autoscheduler());
+        if (use_interface_facts) {
+            set_alignment_and_bounds(A, size);
+            set_alignment_and_bounds(B, size);
+            set_alignment_and_bounds(out, size);
+        }
+
         if (using_autoscheduler()) {
             A.dim(0).set_estimate(0, size).dim(1).set_estimate(0, size);
             B.dim(0).set_estimate(0, size).dim(1).set_estimate(0, size);
             out.bound(x, 0, size).bound(y, 0, size);
             return;
         }
-
-        set_alignment_and_bounds(A, size);
-        set_alignment_and_bounds(B, size);
-        set_alignment_and_bounds(out, size);
 
         out.bound(x, 0, size).bound(y, 0, size);
 

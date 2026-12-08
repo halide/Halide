@@ -101,6 +101,7 @@ struct WinnerFuncEntry {
     int specializations_count = 0;
     int prefetches_count = 0;
     std::string compute_with;
+    std::string reason;
 };
 
 struct DecisionLog {

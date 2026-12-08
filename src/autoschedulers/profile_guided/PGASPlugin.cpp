@@ -1,13 +1,16 @@
 #include "DAGAnalyzer.h"
+#include "GroupEval.h"
 #include "HardwareProfile.h"
 #include "PGASDecisionLog.h"
 #include "PGASOptions.h"
 #include "RuleHelpers.h"
 #include "ScheduleCache.h"
 #include "ScheduleEmitter.h"
+#include "ScheduleExplainer.h"
 #include "ScheduleTree.h"
 #include "TournamentSearch.h"
 #include "TraceAnalyzer.h"
+#include "WorkModel.h"
 #include "WorkerPool.h"
 
 #include "ASLog.h"
@@ -169,6 +172,26 @@ struct ProfileGuided {
 
         const double t_dag_start = timer.elapsed_sec();
         DAGInfo dag = analyze_dag(pipeline, target, hw, options.tuning);
+        if (options.experiment == "work") {
+            save_pipeline_work_json(compute_pipeline_work(dag), options.experiment_out);
+            // Leave every Func at root so GenGen's lowering stays cheap (an unscheduled pyramid
+            // inlines exponentially).
+            ScheduleTree all_root;
+            for (const FuncNode &node : dag.nodes) {
+                FuncScheduleSpec spec;
+                spec.func_index = node.topo_index;
+                spec.func_name = node.name;
+                all_root.funcs.push_back(std::move(spec));
+            }
+            Pipeline mutable_pipe = pipeline;
+            reset_pipeline_schedules_in_place(mutable_pipe);
+            all_root.apply_to_pipeline(mutable_pipe, target);
+            if (results) {
+                results->target = target;
+                results->autoscheduler_params = params_in;
+            }
+            return;
+        }
         dlog.record_dag_cuts(dag);
         int num_lifted_touched = 0;
         int num_nontrivial_funcs = 0;
@@ -180,9 +203,16 @@ struct ProfileGuided {
                 options.schedule_in_path, dag, &lifted_schedule, &num_lifted_touched);
             if (options.schedule_mode == ScheduleMode::Auto ||
                 options.schedule_mode == ScheduleMode::Full) {
+                if (options.experiment == "group_additivity") {
+                    run_group_additivity_experiment(pipeline, dag, lifted_schedule, target, hw, options,
+                                                    options.experiment_variants, options.experiment_out);
+                }
                 Pipeline mutable_pipe = pipeline;
                 reset_pipeline_schedules_in_place(mutable_pipe);
                 lifted_schedule.apply_to_pipeline(mutable_pipe, target);
+                if (options.explain) {
+                    explain_schedule(lifted_schedule, dag, target, hw);
+                }
                 if (!options.schedule_out_path.empty()) {
                     lifted_schedule.save_to_json_file(options.schedule_out_path);
                 }
@@ -229,6 +259,9 @@ struct ProfileGuided {
             &lifted_schedule, num_lifted_touched, num_nontrivial_funcs, &dlog);
         // Emit the tails every candidate measurement was compiled with.
         promote_round_up_tails(winner, dag);
+        if (options.explain) {
+            explain_schedule(winner, dag, target, hw, &dlog);
+        }
 
         // Reset pre-existing partial/seed schedule state in place (preserving bounds, estimates,
         // and requirements) so repeated `apply_autoscheduler` calls remain idempotent.

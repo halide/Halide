@@ -54,6 +54,10 @@ struct EdgeFootprint {
     int scale_num = 1;
     int scale_den = 1;
     std::vector<int64_t> stencil_span_per_dim;
+    // Per producer dim: indexed by loaded data (a gather), and the number of distinct index
+    // expressions across call sites (values read per consumer point on a gathered dim).
+    std::vector<bool> data_dependent_dims;
+    std::vector<int> distinct_index_exprs_per_dim;
 };
 
 struct StageAnalysis {

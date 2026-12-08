@@ -1022,6 +1022,49 @@ void append_stage_reshaping_and_bindings_cpp(const FuncScheduleSpec &spec,
 
 // Emits Pass 2 placement calls (`.compute_root`, `.compute_at`, `.store_at`, `.hoist_storage`, `.async`)
 // for a single non-inlined `Func`. Mutates `vars` and `body_out`.
+// Where `.hoist_storage(...)` is emitted for `spec` (Func position and loop var), or an empty
+// var when it is not: the requested hoist must reach a loop outside the storage site.
+struct EmittedHoist {
+    size_t func_pos = 0;
+    std::string var;
+};
+
+EmittedHoist emitted_hoist(const FuncScheduleSpec &spec,
+                           const SimFunc &sf,
+                           const std::map<std::string, size_t> &name_to_pos,
+                           const std::vector<std::string> &func_cnames,
+                           const std::vector<SimFunc> &sim_funcs) {
+    EmittedHoist h;
+    if (sf.is_output || sf.is_extern || !spec.hoist_storage || spec.compute_at_var.empty()) {
+        return h;
+    }
+    auto comp_it = name_to_pos.find(spec.compute_at_func);
+    if (comp_it == name_to_pos.end() || func_cnames[comp_it->second].empty()) {
+        return h;
+    }
+    size_t anchor_pos = comp_it->second;
+    std::string anchor_var = spec.compute_at_var;
+    if (spec.placement == PlacementKind::StoreAtComputeAt) {
+        if (spec.store_at_var == "__root") {
+            return h;
+        }
+        const std::string &store_fn = spec.store_at_func.empty() ? spec.compute_at_func : spec.store_at_func;
+        auto store_it = name_to_pos.find(store_fn);
+        if (store_it != name_to_pos.end() && !spec.store_at_var.empty() && !func_cnames[store_it->second].empty()) {
+            anchor_pos = store_it->second;
+            anchor_var = spec.store_at_var;
+        }
+    } else if (spec.placement != PlacementKind::ComputeAt) {
+        return h;
+    }
+    const std::string hoist_v = sim_funcs[anchor_pos].resolve_legal_hoist_var(anchor_var);
+    if (!hoist_v.empty() && hoist_v != anchor_var) {
+        h.func_pos = anchor_pos;
+        h.var = hoist_v;
+    }
+    return h;
+}
+
 void emit_func_placement_cpp(const FuncScheduleSpec &spec,
                              const SimFunc &sf,
                              const std::string &fc,
@@ -1055,12 +1098,10 @@ void emit_func_placement_cpp(const FuncScheduleSpec &spec,
             const SimFunc &cons_sf = sim_funcs[cons_idx];
             pchain.push_back(".compute_at(" + cons_c + ", " +
                              vars.ref(spec.compute_at_var, cons_sf.is_rvar_anywhere(spec.compute_at_var)) + ")");
-            if (spec.hoist_storage && !sf.is_extern) {
-                const std::string hoist_v = cons_sf.resolve_legal_hoist_var(spec.compute_at_var);
-                if (!hoist_v.empty() && hoist_v != spec.compute_at_var) {
-                    pchain.push_back(".hoist_storage(" + cons_c + ", " +
-                                     vars.ref(hoist_v, cons_sf.is_rvar_anywhere(hoist_v)) + ")");
-                }
+            const EmittedHoist h = emitted_hoist(spec, sf, name_to_pos, func_cnames, sim_funcs);
+            if (!h.var.empty()) {
+                pchain.push_back(".hoist_storage(" + func_cnames[h.func_pos] + ", " +
+                                 vars.ref(h.var, sim_funcs[h.func_pos].is_rvar_anywhere(h.var)) + ")");
             }
             break;
         }
@@ -1091,14 +1132,10 @@ void emit_func_placement_cpp(const FuncScheduleSpec &spec,
             pchain.push_back(".compute_at(" + comp_c + ", " +
                              vars.ref(spec.compute_at_var, comp_sf.is_rvar_anywhere(spec.compute_at_var)) + ")");
 
-            if (spec.hoist_storage && !sf.is_extern && spec.store_at_var != "__root") {
-                const size_t anchor_idx = has_distinct_store ? store_it->second : comp_idx;
-                const std::string &anchor_var = has_distinct_store ? spec.store_at_var : spec.compute_at_var;
-                const std::string hoist_v = sim_funcs[anchor_idx].resolve_legal_hoist_var(anchor_var);
-                if (!hoist_v.empty() && hoist_v != anchor_var) {
-                    pchain.push_back(".hoist_storage(" + func_cnames[anchor_idx] + ", " +
-                                     vars.ref(hoist_v, sim_funcs[anchor_idx].is_rvar_anywhere(hoist_v)) + ")");
-                }
+            const EmittedHoist h = emitted_hoist(spec, sf, name_to_pos, func_cnames, sim_funcs);
+            if (!h.var.empty()) {
+                pchain.push_back(".hoist_storage(" + func_cnames[h.func_pos] + ", " +
+                                 vars.ref(h.var, sim_funcs[h.func_pos].is_rvar_anywhere(h.var)) + ")");
             } else if (spec.async_producer && !spec.hoist_storage && !target.has_gpu_feature() &&
                        has_distinct_store && spec.fold_storage.has_value() && !sf.is_extern) {
                 pchain.emplace_back(".async()");
@@ -1115,6 +1152,27 @@ void emit_func_placement_cpp(const FuncScheduleSpec &spec,
         }
         body_out << ";\n";
     }
+}
+
+// Writes `reason` as a `//` comment headed by `cname`, wrapped at 100 columns; returns whether
+// anything was written.
+bool emit_reason_comment(const std::string &cname, const std::string &reason, std::ostringstream &out) {
+    if (reason.empty()) {
+        return false;
+    }
+    constexpr size_t kWidth = 100;
+    std::istringstream words(cname + ": " + reason);
+    std::string word;
+    std::string line = "//";
+    while (words >> word) {
+        if (line.size() + 1 + word.size() > kWidth && line.size() > 4) {
+            out << line << "\n";
+            line = "//  ";
+        }
+        line += " " + word;
+    }
+    out << line << "\n";
+    return true;
 }
 
 // Emits `Var` and `RVar` C++ declarations in deterministic order (Vars first, RVars second).
@@ -1256,6 +1314,23 @@ std::string emit_schedule_source(const ScheduleTree &tree,
     VarSymbolTable vars{&used_identifiers, {}, {}};
     std::ostringstream body_out;
 
+    std::vector<std::string> inlined_explained;
+    for (size_t idx : rev_order) {
+        const FuncScheduleSpec &spec = tree.funcs[idx];
+        if (spec.placement == PlacementKind::ComputeInline && !spec.reason.empty() &&
+            !(dag_nodes[idx] && dag_nodes[idx]->is_output) && spec.virtual_nodes.empty()) {
+            inlined_explained.push_back(spec.func_name);
+        }
+    }
+    if (!inlined_explained.empty()) {
+        std::string list;
+        for (size_t i = 0; i < inlined_explained.size(); ++i) {
+            list += (i ? ", " : "") + inlined_explained[i];
+        }
+        emit_reason_comment("Inlined", "recomputed inside their consumers where used, with no buffer: " + list + ".",
+                            body_out);
+    }
+
     // Pass 0: Emit clean unsplit `Func::clone_in` declarations before Pass 1 mutates producer stage splits.
     std::vector<std::vector<std::string>> virtual_clone_cnames(tree.funcs.size());
     for (size_t idx : rev_order) {
@@ -1268,6 +1343,7 @@ std::string emit_schedule_source(const ScheduleTree &tree,
             name_to_pos, func_cnames, used_identifiers, body_out);
     }
 
+    std::vector<std::pair<size_t, std::string>> pass1_out;
     // Pass 1: Storage layout, rfactor, loop reshaping, and bindings (reverse topological order).
     for (size_t idx : rev_order) {
         if (!need_func[idx]) {
@@ -1279,6 +1355,7 @@ std::string emit_schedule_source(const ScheduleTree &tree,
         if (spec.placement == PlacementKind::ComputeInline && !sf.is_output) {
             continue;
         }
+        std::ostringstream func_out;
 
         const std::vector<std::string> func_storage_chain =
             build_func_storage_chain_cpp(spec, sf, target, vars);
@@ -1293,7 +1370,7 @@ std::string emit_schedule_source(const ScheduleTree &tree,
                 const std::string stage_expr = (st.stage_index == 0) ?
                                                    fc :
                                                    (fc + ".update(" + std::to_string(st.stage_index - 1) + ")");
-                emit_stage_rfactor_cpp(spec, st, sf, *sim_st, fc, stage_expr, target, vars, body_out);
+                emit_stage_rfactor_cpp(spec, st, sf, *sim_st, fc, stage_expr, target, vars, func_out);
 
                 std::vector<std::string> chain;
                 if (st.stage_index == 0 && !stage0_merged_storage) {
@@ -1303,11 +1380,11 @@ std::string emit_schedule_source(const ScheduleTree &tree,
                 append_stage_reshaping_and_bindings_cpp(
                     spec, st, *sim_st, name_to_pos, func_cnames, tree.funcs, sim_funcs, target, vars, chain);
                 if (!chain.empty()) {
-                    body_out << stage_expr;
+                    func_out << stage_expr;
                     for (const auto &c : chain) {
-                        body_out << "\n    " << c;
+                        func_out << "\n    " << c;
                     }
-                    body_out << ";\n";
+                    func_out << ";\n";
                 }
             }
 
@@ -1319,20 +1396,40 @@ std::string emit_schedule_source(const ScheduleTree &tree,
                 for (auto &sim_st : sf.stages) {
                     if (sim_st.stage_index >= 1 && !sim_st.touched) {
                         sim_st.touched = true;
-                        body_out << fc << ".update(" << (sim_st.stage_index - 1) << ").unscheduled();\n";
+                        func_out << fc << ".update(" << (sim_st.stage_index - 1) << ").unscheduled();\n";
                     }
                 }
             }
         }
 
         if (!stage0_merged_storage && !func_storage_chain.empty()) {
-            body_out << fc;
+            func_out << fc;
             for (const auto &c : func_storage_chain) {
-                body_out << "\n    " << c;
+                func_out << "\n    " << c;
             }
-            body_out << ";\n";
+            func_out << ";\n";
         }
-        emit_synthesized_guards_cpp(spec, fc, sf.is_output, sf.is_extern, body_out);
+        emit_synthesized_guards_cpp(spec, fc, sf.is_output, sf.is_extern, func_out);
+        if (!func_out.str().empty()) {
+            pass1_out.emplace_back(idx, func_out.str());
+        }
+    }
+
+    // Comments are written once every Func's loop structure is final, so the hoisting they
+    // describe is exactly what Pass 2 emits.
+    auto reason_for = [&](size_t idx) {
+        std::string reason = tree.funcs[idx].reason;
+        const EmittedHoist h = emitted_hoist(tree.funcs[idx], sim_funcs[idx], name_to_pos, func_cnames, sim_funcs);
+        if (!reason.empty() && !h.var.empty()) {
+            reason += " Its buffer is allocated once per " + func_cnames[h.func_pos] + "." + h.var +
+                      " iteration and reused.";
+        }
+        return reason;
+    };
+    std::vector<bool> commented(tree.funcs.size(), false);
+    for (const auto &[idx, text] : pass1_out) {
+        commented[idx] = emit_reason_comment(func_cnames[idx], reason_for(idx), body_out);
+        body_out << text;
     }
 
     // Pass 2: Placement, hoist_storage, async, and compute_with (reverse topological order).
@@ -1340,9 +1437,14 @@ std::string emit_schedule_source(const ScheduleTree &tree,
         if (!need_func[idx]) {
             continue;
         }
+        std::ostringstream func_out;
         emit_func_placement_cpp(
             tree.funcs[idx], sim_funcs[idx], func_cnames[idx],
-            name_to_pos, func_cnames, sim_funcs, target, vars, body_out);
+            name_to_pos, func_cnames, sim_funcs, target, vars, func_out);
+        if (!func_out.str().empty() && !commented[idx]) {
+            commented[idx] = emit_reason_comment(func_cnames[idx], reason_for(idx), body_out);
+        }
+        body_out << func_out.str();
     }
 
     for (size_t idx : rev_order) {

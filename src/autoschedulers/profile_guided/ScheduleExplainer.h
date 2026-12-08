@@ -1,0 +1,30 @@
+#ifndef HALIDE_PGAS_SCHEDULE_EXPLAINER_H
+#define HALIDE_PGAS_SCHEDULE_EXPLAINER_H
+
+#include "DAGAnalyzer.h"
+#include "HardwareProfile.h"
+#include "PGASDecisionLog.h"
+#include "ScheduleTree.h"
+
+namespace Halide {
+namespace Internal {
+namespace Autoscheduler {
+namespace PGAS {
+
+// Fills `FuncScheduleSpec::reason` for every Func in `tree` with a short plain-language
+// explanation of its directives, derived from the final schedule itself: buffer sizes against
+// the cache hierarchy, where each Func is computed and stored, task counts against hardware
+// threads, vector widths against native widths, and (when `log` is given) measured runtime
+// shares. Decisions that look questionable on these same facts get a "Check:" note.
+void explain_schedule(ScheduleTree &tree,
+                      const DAGInfo &dag,
+                      const Target &target,
+                      const HardwareProfile &hw,
+                      const DecisionLog *log = nullptr);
+
+}  // namespace PGAS
+}  // namespace Autoscheduler
+}  // namespace Internal
+}  // namespace Halide
+
+#endif  // HALIDE_PGAS_SCHEDULE_EXPLAINER_H

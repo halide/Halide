@@ -77,6 +77,11 @@ PGASOptions PGASOptions::parse(const AutoschedulerParams &params) {
     parser.parse("seed", &opts.seed);
     parser.parse("memory_limit", &opts.memory_limit_bytes);
     parser.parse("worker_path", &opts.worker_path);
+    parser.parse("explain", &opts.explain);
+    parser.parse("experiment", &opts.experiment);
+    parser.parse("experiment_variants", &opts.experiment_variants);
+    parser.parse("experiment_rounds", &opts.experiment_rounds);
+    parser.parse("experiment_out", &opts.experiment_out);
 
     std::string mode_str;
     if (parser.parse("sandbox_mode", &mode_str)) {
@@ -99,6 +104,14 @@ PGASOptions PGASOptions::parse(const AutoschedulerParams &params) {
     user_assert(opts.profile_runs >= 1) << "ProfileGuided: profile_runs must be >= 1\n";
     user_assert(opts.warmup_runs >= 0) << "ProfileGuided: warmup_runs must be >= 0\n";
     user_assert(opts.num_candidates >= 1) << "ProfileGuided: num_candidates must be >= 1\n";
+    user_assert(opts.experiment.empty() || opts.experiment == "group_additivity" ||
+                opts.experiment == "work")
+        << "ProfileGuided: unknown experiment '" << opts.experiment
+        << "' (expected 'group_additivity' or 'work')\n";
+    user_assert(opts.experiment.empty() || !opts.experiment_out.empty())
+        << "ProfileGuided: experiment requires experiment_out\n";
+    user_assert(opts.experiment != "group_additivity" || !opts.schedule_in_path.empty())
+        << "ProfileGuided: experiment=group_additivity requires schedule_in\n";
 
     return opts;
 }
@@ -111,6 +124,7 @@ std::string PGASOptions::canonical_cache_string() const {
         << ";seed=" << seed
         << ";memory_limit=" << memory_limit_bytes
         << ";input_spec=" << input_spec
+        << ";explain=" << (explain ? 1 : 0)
         << ";tuning=" << tuning.to_json();
     return oss.str();
 }

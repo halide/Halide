@@ -78,3 +78,4 @@ add_halide_library(
 | `strict_determinism` | `0`                                          | Enforce deterministic seed, tie-breaking, and profile.                                                                      |
 | `seed`               | `1337`                                       | Deterministic PRNG seed.                                                                                                    |
 | `memory_limit`       | `0`                                          | Optional per-candidate allocation cap in bytes.                                                                             |
+| `explain`            | `1`                                          | Comment each `Func` in the emitted schedule with why its directives were chosen (also the `reason` field in JSON/reports).  |

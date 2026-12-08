@@ -101,7 +101,26 @@ CandidateRunResult evaluate_candidate_in_process(
 // Returns true when `target` can be JIT-compiled and executed on the local host
 // (verifying OS/arch/ABI, CPU ISA extensions, and GPU/accelerator runtime availability
 // without aborting on unsupported cross-target device runtimes).
+// Extent the full pipeline computes for each pure dim of `spec`'s pure stage when the required
+// extent is `required[d]`: `RoundUp` splits round it up to a multiple of their factor (nested
+// splits compound), other tails compute exactly the required extent. Fusing outer loops does not
+// change the computed region; a split of a fused loop is treated as exact.
+std::vector<int64_t> round_up_computed_extents(const FuncScheduleSpec &spec,
+                                               const std::vector<std::string> &pure_args,
+                                               const std::vector<int64_t> &required);
+
 bool can_host_jit_execute(const Target &target, std::string *reason_out = nullptr);
+
+// True when subgraph `subgraph_id` of `dag` can be compiled as a standalone sub-pipeline whose
+// upstream producers are input buffers; otherwise isolated evaluation falls back to the whole
+// pipeline.
+bool can_isolate_subgraph(const Pipeline &pipeline,
+                          const DAGInfo &dag,
+                          const ScheduleTree &candidate,
+                          int subgraph_id,
+                          const Target &target,
+                          const HardwareProfile &hw,
+                          const PGASTuningConfig &tuning);
 
 // Evaluates a batch of candidates while amortizing pipeline serialization, worker
 // process startup, and input bounds inference across the entire batch. Preserves

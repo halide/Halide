@@ -23,6 +23,7 @@ PGAS_PLUGIN_SRCS = \
 	$(SRC)/DAGAnalyzer.cpp \
 	$(SRC)/FusionDP.cpp \
 	$(SRC)/GuardSynthesizer.cpp \
+	$(SRC)/GroupEval.cpp \
 	$(SRC)/HardwareProfile.cpp \
 	$(SRC)/IsoSearch.cpp \
 	$(SRC)/JsonParser.cpp \
@@ -40,6 +41,7 @@ PGAS_PLUGIN_SRCS = \
 	$(SRC)/SandboxedRunner.cpp \
 	$(SRC)/ScheduleCache.cpp \
 	$(SRC)/ScheduleEmitter.cpp \
+	$(SRC)/ScheduleExplainer.cpp \
 	$(SRC)/ScheduleGraph.cpp \
 	$(SRC)/ScheduleTree.cpp \
 	$(SRC)/Sha256Hasher.cpp \
@@ -47,6 +49,7 @@ PGAS_PLUGIN_SRCS = \
 	$(SRC)/TensorTiler.cpp \
 	$(SRC)/TournamentSearch.cpp \
 	$(SRC)/TraceAnalyzer.cpp \
+	$(SRC)/WorkModel.cpp \
 	$(SRC)/WorkerPool.cpp
 
 PGAS_WORKER_SRCS = \

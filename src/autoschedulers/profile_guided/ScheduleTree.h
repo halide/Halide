@@ -210,6 +210,10 @@ struct FuncScheduleSpec {
     bool has_lock(uint32_t mask) const {
         return (lock_mask & mask) == mask;
     }
+
+    // Plain-language explanation of this Func's directives (`ScheduleExplainer`), emitted as a
+    // comment above them; not part of structural_hash.
+    std::string reason;
 };
 
 struct ScheduleTree {
