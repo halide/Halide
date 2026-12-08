@@ -1391,7 +1391,7 @@ const std::vector<std::pair<Target::Feature, Target::Feature>> &implied_feature_
         {Target::AVX, Target::SSE41},
 
         // ARM
-        // Note: LLVM's Apple CPU models (e.g. apple-m5) use HasV8_7aOps rather than
+        // Note: LLVM's Apple CPU models (e.g. apple-m5, apple-m6) use HasV8_7aOps rather than
         // HasV8_8aOps/HasV8_9aOps because Apple cores do not implement FEAT_MOPS.
         {Target::ARM64eX1, Target::ARM64e},
         {Target::ARM64eX1, Target::ARMDotProd},
