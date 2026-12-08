@@ -1006,25 +1006,31 @@ class AttemptStorageFoldingOfFunction : public IRMutator {
                     // We are going to do the sem acquires and releases using static analysis of the boxes accessed.
                     sema.init = factor;
                     // Do the analysis of how much to acquire and release statically
-                    Expr to_acquire, to_release;
+                    Expr to_acquire, to_release, lead;
                     if (can_fold_forwards) {
                         Expr max_provided_prev = substitute(op->name, loop_var - 1, max_provided);
                         Expr min_required_next = substitute(op->name, loop_var + 1, min_required);
                         to_acquire = max_provided - max_provided_prev;  // This is the first time we use these entries
                         to_release = min_required_next - min_required;  // This is the last time we use these entries
+                        lead = max_provided - min_required;
                     } else {
                         internal_assert(can_fold_backwards);
                         Expr min_provided_prev = substitute(op->name, loop_var - 1, min_provided);
                         Expr max_required_next = substitute(op->name, loop_var + 1, max_required);
                         to_acquire = min_provided_prev - min_provided;  // This is the first time we use these entries
                         to_release = max_required - max_required_next;  // This is the last time we use these entries
+                        lead = max_required - min_provided;
                     }
 
                     // On the first iteration, we need to acquire the extent of the region shared
-                    // between the producer and consumer, and we need to release it on the last
-                    // iteration.
-                    to_acquire = select(loop_var > op->min, to_acquire, extent);
-                    to_release = select(loop_var < op->max, to_release, extent);
+                    // between the producer and consumer. On the last iteration we release
+                    // everything still held. The extent can depend on the loop variable, so
+                    // that's the first extent adjusted by how far the producer has pulled
+                    // ahead of the consumer since then.
+                    Expr first_extent = substitute(op->name, op->min, extent);
+                    to_acquire = select(loop_var > op->min, to_acquire, first_extent);
+                    to_release = select(loop_var < op->max, to_release,
+                                        first_extent + lead - substitute(op->name, op->min, lead));
 
                     // We may need dynamic assertions that a positive
                     // amount of the semaphore is acquired/released,
