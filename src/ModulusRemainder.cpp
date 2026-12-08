@@ -206,10 +206,11 @@ void ComputeModulusRemainder::visit(const Call *) {
 }
 
 void ComputeModulusRemainder::visit(const Let *op) {
-    if (op->value.type().is_int()) {
+    if (op->value.type().is_int() && op->value.type().is_scalar() && op->value.type().bits() >= 32) {
         ScopedBinding<ModulusRemainder> bind(scope, op->name, analyze(op->value));
         result = analyze(op->body);
     } else {
+        ScopedBinding<ModulusRemainder> bind(scope, op->name, ModulusRemainder{});
         result = analyze(op->body);
     }
 }

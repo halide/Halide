@@ -15,6 +15,7 @@ tests(
     aligned_split_reduction.cpp
     ambiguous_inline_reductions.cpp
     amx_matmul.cpp
+    apple_deployment_target.cpp
     argmax.cpp
     arm64e_codegen.cpp
     arm_cpu_detect.cpp
@@ -168,6 +169,7 @@ tests(
     dense_multiramp_index.cpp
     device_buffer_copies_with_profile.cpp
     device_buffer_copy.cpp
+    device_buffer_copy_strided.cpp
     device_copy_at_inner_loop.cpp
     device_crop.cpp
     device_dirty_with_no_device_support.cpp
@@ -246,6 +248,7 @@ tests(
     gpu_assertion_in_kernel.cpp
     gpu_async_copy.cpp
     gpu_async_copy_errors.cpp
+    gpu_atomics.cpp
     gpu_bounds_inference_failure.cpp
     gpu_condition_lifting.cpp
     gpu_cpu_simultaneous_read.cpp
@@ -623,6 +626,7 @@ tests(
     vectorized_load_from_vectorized_allocation.cpp
     vectorized_reduction_bug.cpp
     vulkan_bool_scalar_abi.cpp
+    vulkan_div_mod_no_int64.cpp
     warp_shuffle_hoisting.cpp
     widening_reduction.cpp
     wmma_matmul.cpp
