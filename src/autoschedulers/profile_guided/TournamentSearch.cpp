@@ -1250,7 +1250,7 @@ void run_subgraph_tournament(const Pipeline &pipeline,
                 0 :
                 ((static_cast<int>(dag.nodes.size()) >= 48) ?
                      2 :
-                     (std::max)(2, options.tuning.search.parallel_compile_workers));
+                     (std::max)(2, effective_compile_workers(options, hw, target)));
         max_rounds = (std::min)(max_rounds, iso_rounds);
     }
 

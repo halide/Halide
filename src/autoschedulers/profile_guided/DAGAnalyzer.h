@@ -7,6 +7,8 @@
 
 #include <cstdint>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -117,12 +119,21 @@ struct Subgraph {
     std::vector<int> external_producer_indices;
 };
 
+// Memo of direct producer-footprint queries (`Internal::box_required` + `simplify`, the dominant
+// Phase 2 cost). Keys include every input the answer depends on, so entries stay valid when node
+// bounds are refined after analysis.
+struct BoxQueryCache {
+    std::mutex mutex;
+    std::map<std::string, std::pair<bool, std::vector<int64_t>>> entries;
+};
+
 struct DAGInfo {
     std::vector<FuncNode> nodes;  // Topological order matching Pipeline::get_func(i)
     std::map<std::string, int> name_to_index;
     std::vector<Subgraph> subgraphs;
     int max_pyramid_depth = 0;
     std::vector<Argument> inferred_args;
+    std::shared_ptr<BoxQueryCache> box_cache = std::make_shared<BoxQueryCache>();
 
     const FuncNode *find_node(const std::string &name) const {
         auto it = name_to_index.find(name);

@@ -27,7 +27,10 @@ tournament search, an ephemeral online surrogate, and closed-loop CEGAR repair).
   [Section 6.3](#63-results-2026-12). Follow-up: stale `bound_extent` fix, 0.5 s
   GPU timing window (`bgu` GPU 0.45x → 0.87x), and interleaved ABBA evaluation;
   paired GeoMean **CPU `0.668x`**, **GPU `0.638x`**, with search-to-search
-  variance on compile-bound apps now the largest remaining noise source.
+  variance on compile-bound apps now the largest remaining noise source. Second
+  follow-up: memoized footprint queries (Phase 2 8.6 s → 1.5 s on `bgu` CPU),
+  target-dependent compile-worker count, and an upstream `FuseGPUThreadLoops`
+  fix; paired GeoMean **CPU `0.719x`**, **GPU `0.651x`** (`bgu` GPU `0.97x`).
 
 - **End-to-End Reliability (`34/34 = 100%`)**: Across all **17 CPU** and **17
   GPU** autoschedulable `apps/` pipelines, PGAS is the **only** autoscheduler to
@@ -952,14 +955,14 @@ fails (`depthwise_separable_conv` CPU, below).
 3. **Item 6** (unified placement representation) and **item 8** shadow-mode
    deletion of `RuleLegality` / `AnalyticalPruner` simulation remain open; with
    item 1 dropped, the simulators stay the legality authority.
-4. The `>2x` vs. handwritten goal is not met: after the follow-up below, paired
-   GeoMean is CPU `0.668x` and GPU `0.638x`; handwritten schedules still win on
-   13/17 CPU and 15/17 GPU apps.
-5. **Next, in priority order** (details in the follow-up below): seed pool
-   compile admission with the previous batch's compile median so the
-   confirmation reserve survives Phase 4 (`depthwise_separable_conv` CPU
-   specialization guards, 2.4x); cut Phase 2 time and compile-bound search on
-   `bgu` (gap 2); report the `FuseGPUThreadLoops` internal error upstream.
+4. The `>2x` vs. handwritten goal is not met: after the second follow-up below,
+   paired GeoMean is CPU `0.719x` and GPU `0.651x`; handwritten schedules still
+   win on 12/17 CPU and 15/17 GPU apps.
+5. **Next** (details in the second follow-up below): confirm that
+   concurrent-compile load is what makes CPU timing noisy and, if so, replace
+   the fixed CPU worker fraction with a cached `HardwareProfile` calibration;
+   compile-bound search (gap 2: `bgu` CPU candidates still take ~22 s to
+   compile); item 3 / spike S2.
 
 #### Follow-Up: Stale Bounds, GPU Timing, and Interleaved Evaluation (2026-12)
 
@@ -1037,3 +1040,68 @@ remaining differences between sweeps (same code, different runs):
    allocations share the name blurx"), wasting a 7.8 s compile slot each run.
 4. `bgu` GPU round-2 candidate is bimodal across processes (1.3 vs 2.5 ms); it
    never wins, but per-process state can matter for close rankings.
+
+#### Second Follow-Up: Phase 2 Cost, Worker Count, and `FuseGPUThreadLoops` (2026-12)
+
+- **Phase 2 footprint memo (variance item 1)**: 6.6 s of `bgu` CPU's 8.2 s Phase
+  2 was ~46k `Internal::box_required` + `simplify` calls, mostly repeated.
+  `compute_direct_producer_box_extents` is now memoized in a per-`DAGInfo`
+  `BoxQueryCache` keyed by every input the answer depends on (producer/consumer,
+  both nodes' bounds, consumer box, RVar slices), so entries stay valid when
+  bounds are refined after analysis. Phase 2 output is identical (candidate
+  lists diffed on `bgu` CPU and GPU) and takes 8.6 → 1.5 s on CPU and 7.2 → 3.2
+  s on GPU. `bgu` CPU now measures 7/12 Phase 3 candidates instead of 0–1
+  (shipping 22.6 ms instead of 20.9–36.6 ms).
+- **Worker count (variance item 2)**: the depthwise guard loss was not unseeded
+  admission (the pool already keeps compile medians per pipeline): the
+  stale-bound fix made the twelfth Phase 3 candidate compile, Phase 3 ran past
+  its budget, and the 7 s specialized compiles of Phase 4 / confirmation no
+  longer fit. Doubling compile workers (4 → 8 on 16 cores) restored it in 3/3
+  runs but made CPU timing noisier: the same `harris` tree measured 1.15–1.97 ms
+  across runs (1.23–1.27 ms with 4 workers), so Phase 4 started from the wrong
+  incumbent or stopped early and settled at 1.17–1.47 ms in 3/5 runs (4 workers:
+  0.79–0.93 ms in 5/5). Every other worker is suspended during timing, so the
+  likely cause is thermal/clock state after denser compile bursts; CPU
+  benchmarks use all cores, GPU benchmarks do not.
+  `search.parallel_compile_workers` now defaults to 0 = auto: half the physical
+  cores for GPU targets, a quarter for CPU targets (capped at half). With 4 CPU
+  workers, `depthwise_separable_conv` still found its guarded tree (0.217 ms)
+  once Phase 2 and the bound fix were in.
+- **`FuseGPUThreadLoops` internal error (variance item 3, fixed upstream-style
+  in its own commit)**: a `compute_at` without a stage index matches the thread
+  loop of every update stage, so a register Func gets one realization per stage
+  under differently named loops over the same thread dimension;
+  `merge_repeated_allocations` asserted equal loop names. It now merges by the
+  thread dimension `rewrap()` uses. Regression test
+  `correctness/gpu_register_computed_in_each_update`; all 54 `correctness_gpu_*`
+  tests pass on CUDA.
+
+Interleaved sweeps (4 ABBA launches each; GPU with 8 workers, CPU with 4 — the
+new auto defaults on this 16-core host; "prev" is the first follow-up):
+
+| App                        | GPU PGAS (ms) | GPU vs Manual (band) | prev GPU | CPU PGAS (ms) | CPU vs Manual (band) | prev CPU |
+| :------------------------- | ------------: | -------------------: | -------: | ------------: | -------------------: | -------: |
+| `bgu`                      |         0.629 |    0.97x (0.93–0.99) |    0.87x |        22.578 |    0.45x (0.41–0.48) |    0.27x |
+| `bilateral_grid`           |         0.543 |    0.52x (0.50–0.52) |    0.51x |         5.429 |    0.62x (0.60–0.63) |    0.63x |
+| `camera_pipe`              |         1.030 |    0.44x (0.44–0.47) |    0.37x |         1.583 |    0.52x (0.51–0.52) |    0.52x |
+| `compositing`              |         0.175 |    2.69x (2.60–2.77) |    2.47x |         0.287 |    0.98x (0.94–0.99) |    0.98x |
+| `conv_layer`               |         1.046 |    0.93x (0.91–0.93) |    0.93x |        17.915 |    1.28x (1.26–1.32) |    1.36x |
+| `cuda_mat_mul`             |         0.251 |    0.75x (0.75–0.85) |    0.78x |             — |                    — |        — |
+| `depthwise_separable_conv` |         0.152 |    0.30x (0.25–0.43) |    0.29x |         0.217 |    0.60x (0.60–0.63) |    0.24x |
+| `harris`                   |         0.303 |    0.41x (0.41–0.51) |    0.44x |         0.871 |    1.49x (1.46–1.52) |    1.47x |
+| `hist`                     |         0.515 |    0.63x (0.58–0.68) |    0.64x |         2.671 |    0.64x (0.63–0.67) |    0.70x |
+| `iir_blur`                 |         1.335 |    1.61x (1.60–1.63) |    1.67x |        15.820 |    0.91x (0.85–1.14) |    1.00x |
+| `interpolate`              |         1.287 |    0.41x (0.41–0.43) |    0.41x |        28.166 |    0.38x (0.37–0.44) |    0.37x |
+| `lens_blur`                |         2.732 |    0.17x (0.16–0.19) |    0.18x |        20.185 |    0.33x (0.31–0.38) |    0.32x |
+| `local_laplacian`          |         2.884 |    0.44x (0.44–0.46) |    0.43x |        59.744 |    0.42x (0.39–0.43) |    0.42x |
+| `max_filter`               |        11.114 |    0.62x (0.61–0.62) |    0.62x |        92.337 |    1.01x (1.01–1.21) |    1.10x |
+| `nl_means`                 |        13.977 |    0.73x (0.73–0.74) |    0.66x |        45.158 |    0.94x (0.93–0.94) |    0.94x |
+| `simple_blur`              |             — |                    — |        — |         4.352 |    1.19x (1.14–1.21) |    1.09x |
+| `stencil_chain`            |         1.441 |    0.96x (0.96–0.97) |    0.96x |         7.553 |    0.65x (0.62–0.67) |    0.75x |
+| `unsharp`                  |         0.231 |    0.99x (0.93–1.05) |    0.98x |         3.155 |    1.01x (0.98–1.07) |    0.88x |
+| **GeoMean**                |               |           **0.651x** |   0.638x |               |           **0.719x** |   0.668x |
+
+Remaining sweep-to-sweep differences of ±10% on `iir_blur`, `max_filter` and
+`stencil_chain` CPU come mostly from the manual baseline's own launch-to-launch
+spread across sessions (e.g. `stencil_chain` manual 6.77 vs 4.90 ms), which
+paired ratios remove only within a sweep.

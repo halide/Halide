@@ -162,7 +162,9 @@ struct SearchTuningConfig {
     double gpu_timing_min_sec = 0.5;
 
     // Extension 5: Parallel candidate compilation & isolated subgraph micro-evaluation
-    int parallel_compile_workers = 4;
+    // Concurrent candidate compiles; 0 = auto (GPU targets: half the physical cores, CPU targets:
+    // a quarter). Never more than half the physical cores.
+    int parallel_compile_workers = 0;
     bool enable_isolated_subgraph_eval = true;
     int isolated_subgraph_min_dag_nodes = 24;
 };

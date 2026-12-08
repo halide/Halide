@@ -1876,6 +1876,16 @@ void evaluate_batch_via_remote_hook(const Pipeline &pipeline,
 
 }  // namespace
 
+int effective_compile_workers(const PGASOptions &options, const HardwareProfile &hw, const Target &target) {
+    const int phys_cores = hw.core_topology.performance_cores > 0 ? hw.core_topology.performance_cores : 4;
+    const int cap = (std::max)(1, phys_cores / 2);
+    const int requested = options.tuning.search.parallel_compile_workers;
+    if (requested <= 0) {
+        return target.has_gpu_feature() ? cap : (std::max)(1, phys_cores / 4);
+    }
+    return (std::min)(requested, cap);
+}
+
 // -----------------------------------------------------------------------------
 // CandidateRunResult serialization & deserialization
 // -----------------------------------------------------------------------------
@@ -2209,11 +2219,9 @@ std::vector<CandidateRunResult> evaluate_candidates_batch(
 
         // Compile up to half the physical cores' worth of candidates at once; each worker is
         // single-threaded while compiling, and timing never overlaps compilation.
-        const int phys_cores = hw.core_topology.performance_cores > 0 ? hw.core_topology.performance_cores : 4;
         WorkerPoolConfig pool_config;
         pool_config.worker_bin = worker_bin;
-        pool_config.num_workers = std::clamp(options.tuning.search.parallel_compile_workers, 1,
-                                             (std::max)(1, phys_cores / 2));
+        pool_config.num_workers = effective_compile_workers(options, hw, target);
         pool_config.memory_limit_bytes = options.memory_limit_bytes;
         pool_config.exec_timeout_sec = options.tuning.search.worker_per_cand_max_sec;
 

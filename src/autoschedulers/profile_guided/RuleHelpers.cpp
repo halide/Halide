@@ -5,9 +5,11 @@
 #include <cstdint>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <numeric>
 #include <optional>
 #include <set>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -1453,7 +1455,7 @@ std::vector<int64_t> compute_affine_edge_box_fallback(
 // preferring exact `Internal::box_required` evaluation and falling back to affine `EdgeFootprint`s.
 // Inputs: `dag`, `producer`, `consumer`, `consumer_box_extents`.
 // Side effects: sets `*matched_out` (when non-null) to true iff a direct dependency was resolved.
-std::vector<int64_t> compute_direct_producer_box_extents(
+std::vector<int64_t> compute_direct_producer_box_extents_uncached(
     const DAGInfo &dag,
     const FuncNode &producer,
     const FuncNode &consumer,
@@ -1485,6 +1487,55 @@ std::vector<int64_t> compute_direct_producer_box_extents(
 
     return compute_affine_edge_box_fallback(
         producer, consumer, consumer_box_extents, pinned_by_update_lhs, full_ext, matched_out);
+}
+
+// Memoized `compute_direct_producer_box_extents_uncached` (see `BoxQueryCache`).
+std::vector<int64_t> compute_direct_producer_box_extents(
+    const DAGInfo &dag,
+    const FuncNode &producer,
+    const FuncNode &consumer,
+    const std::vector<int64_t> &consumer_box_extents,
+    const std::map<std::string, int64_t> *fixed_rvar_extents,
+    bool *matched_out) {
+    std::ostringstream key;
+    key << producer.name << '|' << consumer.name << '|';
+    for (const FuncNode *n : {&producer, &consumer}) {
+        for (const DimBound &b : n->root_bounds) {
+            key << b.min_est << ',' << b.extent_est << ';';
+        }
+        key << '|';
+    }
+    for (int64_t e : consumer_box_extents) {
+        key << e << ',';
+    }
+    key << '|';
+    if (fixed_rvar_extents != nullptr) {
+        for (const auto &[rv, ext] : *fixed_rvar_extents) {
+            key << rv << '=' << ext << ',';
+        }
+    }
+    const std::string k = key.str();
+    {
+        std::lock_guard<std::mutex> lock(dag.box_cache->mutex);
+        auto it = dag.box_cache->entries.find(k);
+        if (it != dag.box_cache->entries.end()) {
+            if (matched_out != nullptr) {
+                *matched_out = it->second.first;
+            }
+            return it->second.second;
+        }
+    }
+    bool matched = false;
+    std::vector<int64_t> res = compute_direct_producer_box_extents_uncached(
+        dag, producer, consumer, consumer_box_extents, fixed_rvar_extents, &matched);
+    {
+        std::lock_guard<std::mutex> lock(dag.box_cache->mutex);
+        dag.box_cache->entries.emplace(k, std::make_pair(matched, res));
+    }
+    if (matched_out != nullptr) {
+        *matched_out = matched;
+    }
+    return res;
 }
 
 }  // namespace
