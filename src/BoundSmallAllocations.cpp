@@ -121,8 +121,9 @@ class BoundSmallAllocations : public IRMutator {
 
         int64_t size = const_size ? *const_size : 0;
 
-        if (const_size && size == 0 && !op->new_expr.defined()) {
-            // This allocation is dead
+        if (const_size && size <= 0 && !op->new_expr.defined()) {
+            // This allocation is dead. A negative size means some extent is
+            // negative, so the region is empty.
             return op->with({0}, const_false(), mutate(op->body));
         }
 

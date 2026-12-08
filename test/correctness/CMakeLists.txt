@@ -15,6 +15,7 @@ tests(
     aligned_split_reduction.cpp
     ambiguous_inline_reductions.cpp
     amx_matmul.cpp
+    apple_deployment_target.cpp
     argmax.cpp
     arm64e_codegen.cpp
     arm_cpu_detect.cpp
@@ -252,6 +253,7 @@ tests(
     gpu_condition_lifting.cpp
     gpu_cpu_simultaneous_read.cpp
     gpu_data_flows.cpp
+    gpu_device_alignment.cpp
     gpu_different_blocks_threads_dimensions.cpp
     gpu_dynamic_and_register_realization.cpp
     gpu_dynamic_shared.cpp
@@ -471,6 +473,7 @@ tests(
     rfactor_guarded_merge.cpp
     rfactor_inner_dim_non_commutative.cpp
     rfactor_specialize_rvar_bounds.cpp
+    rotate_registers.cpp
     round.cpp
     round_up_and_blend_race.cpp
     run_process.cpp
@@ -500,6 +503,7 @@ tests(
     sliding_reduction.cpp
     sliding_window.cpp
     sliding_window_cascade.cpp
+    sliding_window_in_registers.cpp
     sme_streaming.cpp
     sme_streaming_without_target_feature.cpp
     solve.cpp
@@ -809,6 +813,7 @@ set_target_properties(
     correctness_sliding_over_guard_with_if
     correctness_sliding_reduction
     correctness_sliding_window
+    correctness_sliding_window_in_registers
     correctness_stage_strided_loads
     correctness_storage_folding
     # keep-sorted end
