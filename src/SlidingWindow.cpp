@@ -597,12 +597,9 @@ class SlidingWindowOnFunctionAndLoop : public IRMutator {
         ScopedBinding<> bind(enclosing_loops, op->name);
         ScopedBinding<> bind_building(!var_in_scope, loops_building_var, op->name);
         // The loops loop_var is built from bound it.
-        Interval loop_bounds;
-        if (!var_in_scope) {
-            loop_bounds = Interval(bounds_of_expr_in_scope(op->min, bounds_scope).min,
-                                   bounds_of_expr_in_scope(op->max, bounds_scope).max);
-        }
-        ScopedBinding<Interval> bind_bounds(!var_in_scope, bounds_scope, op->name, loop_bounds);
+        ScopedBinding<Interval> bind_bounds(!var_in_scope, bounds_scope, op->name,
+                                            Interval(bounds_of_expr_in_scope(op->min, bounds_scope).min,
+                                                     bounds_of_expr_in_scope(op->max, bounds_scope).max));
         if (equal(min, max)) {
             // Just treat it like a let
             Stmt s = LetStmt::make(op->name, min, op->body);
