@@ -178,10 +178,6 @@ class SlidingWindowOnFunctionAndLoop : public IRMutator {
     map<string, pair<Expr, Expr>> &first_iteration_values;
     Scope<Expr> first_iteration_scope;
 
-    // Whether loop_var is the variable of the loop whose body we're
-    // mutating, rather than a let inside it.
-    bool over_loop;
-
     // The loops loop_var is built from.
     Scope<> loops_building_var;
 
@@ -484,7 +480,7 @@ class SlidingWindowOnFunctionAndLoop : public IRMutator {
             // only collapses once the warm-up is peeled off, so
             // likely_if_innermost would never fire.
             auto mark = [&](const Expr &e) {
-                return over_loop ? likely_if_innermost(e) : likely(e);
+                return loops_building_var.size() == 0 ? likely_if_innermost(e) : likely(e);
             };
             if (can_slide_up) {
                 new_min = select(need_explicit_warmup, first_min_required, mark(new_min));
@@ -773,9 +769,8 @@ public:
         : func(std::move(f)), loop_var(std::move(v)), loop_min(std::move(v_min)),
           loop_max(std::move(v_max)), stride(std::move(stride)), unrolled(unrolled),
           slid_dimensions(slid_dimensions), bounds_scope(bounds_scope),
-          first_iteration_values(first_iteration_values), over_loop(outer_loop.empty()),
-          var_in_scope(outer_loop.empty()), producing(std::move(producing)) {
-        if (!over_loop) {
+          first_iteration_values(first_iteration_values), var_in_scope(outer_loop.empty()), producing(std::move(producing)) {
+        if (!var_in_scope) {
             loops_building_var.push(outer_loop);
         }
         decision.func_name = func.name();
@@ -1098,18 +1093,46 @@ public:
     }
 };
 
-// A let a Func was told to slide over, found in the body of a loop. A split
-// Var has no loop of its own, but it still has a let.
-struct SlideLet {
-    string name;
-    // Its value, and the loops between the loop and it (outermost first) with
-    // their bounds, all written in terms of names in scope at the loop.
+// Something a Func slides over at a particular serial loop: that loop's
+// variable, or a let inside it built from that loop and some loops inside it.
+// The window advances by one each time it does, and warms up by prepending
+// iterations to the loop.
+struct SlideTarget {
+    string var;
+    // Its value and the loops between the loop and it (outermost first) with
+    // their bounds, all written in terms of names in scope at the loop. For
+    // the loop itself, that's just the loop variable.
     Expr value;
-    vector<pair<string, Interval>> loops;
+    vector<pair<string, Interval>> inner_loops;
+    // How much one iteration of the loop advances var.
+    Expr stride = 1;
+
+    bool is_loop() const {
+        const Variable *v = value.as<Variable>();
+        return v && v->name == var;
+    }
+
+    // The value var first takes on the given iteration of the loop.
+    Expr at_iteration(const string &loop, const Expr &i) const {
+        Expr e = value;
+        for (auto it = inner_loops.rbegin(); it != inner_loops.rend(); it++) {
+            e = Let::make(it->first, it->second.min, e);
+        }
+        return simplify(Let::make(loop, i, e));
+    }
+
+    // The latest iteration of the loop no later than `from` on which var is
+    // at or before q, which it never passes.
+    Expr iteration_reaching(const string &loop, const Expr &from, const Expr &q) const {
+        internal_assert(is_positive_const(stride));
+        Expr steps = (at_iteration(loop, from) - q + stride - 1) / stride;
+        return simplify(from - steps);
+    }
 };
 
 // Find the lets inside a Stmt that a Func was told to slide over, and that
-// enclose its producer.
+// enclose its producer. A split Var has no loop of its own, but it still has a
+// let.
 class FindSlideLets : public IRVisitor {
     const Function &func;
     Scope<Expr> lets;
@@ -1147,46 +1170,10 @@ class FindSlideLets : public IRVisitor {
     }
 
 public:
-    vector<SlideLet> result;
+    vector<SlideTarget> result;
 
     FindSlideLets(const Function &func)
         : func(func) {
-    }
-};
-
-// Something a Func slides over at a particular serial loop: that loop's
-// variable, or a let inside it built from that loop and some loops inside it.
-// The window advances by one each time it does, and warms up by prepending
-// iterations to the loop.
-struct SlideTarget {
-    string var;
-    // Its value and the loops between the loop and it, as found by
-    // FindSlideLets. For the loop itself, that's just the loop variable.
-    Expr value;
-    vector<pair<string, Interval>> inner_loops;
-    // How much one iteration of the loop advances var.
-    Expr stride = 1;
-
-    bool is_loop() const {
-        const Variable *v = value.as<Variable>();
-        return v && v->name == var;
-    }
-
-    // The value var first takes on the given iteration of the loop.
-    Expr at_iteration(const string &loop, const Expr &i) const {
-        Expr e = value;
-        for (auto it = inner_loops.rbegin(); it != inner_loops.rend(); it++) {
-            e = Let::make(it->first, it->second.min, e);
-        }
-        return simplify(Let::make(loop, i, e));
-    }
-
-    // The latest iteration of the loop no later than `from` on which var is
-    // at or before q, which it never passes.
-    Expr iteration_reaching(const string &loop, const Expr &from, const Expr &q) const {
-        internal_assert(is_positive_const(stride));
-        Expr steps = (at_iteration(loop, from) - q + stride - 1) / stride;
-        return simplify(from - steps);
     }
 };
 
@@ -1202,35 +1189,13 @@ class SlidingWindow : public IRMutator {
     // Keep track of realizations we want to slide, from innermost to
     // outermost.
     list<Function> sliding;
-    // The loops we're inside of, outermost first.
-    vector<string> loop_stack;
-    // For each let in scope, the loops its value depends on, directly or
-    // through other lets.
-    Scope<set<string>> let_loops;
+    // The loops we're inside of.
+    Scope<> enclosing_loops;
     Scope<Interval> bounds_scope;
     Scope<Expr> let_values;
     vector<string> producing;
 
     using IRMutator::visit;
-
-    // The loops an Expr depends on, directly or through lets.
-    set<string> loops_used(const Expr &e) {
-        set<string> result;
-        visit_with(
-            e,
-            [&](auto *self, const Let *op) {
-                ScopedBinding<set<string>> bind(let_loops, op->name, loops_used(op->value));
-                op->body.accept(self);
-            },
-            [&](auto *self, const Variable *v) {
-                if (const set<string> *s = let_loops.find(v->name)) {
-                    result.insert(s->begin(), s->end());
-                } else if (std::find(loop_stack.begin(), loop_stack.end(), v->name) != loop_stack.end()) {
-                    result.insert(v->name);
-                }
-            });
-        return result;
-    }
 
     // The things func can slide over at the serial loop op, currently called
     // name and with the given body. A func not told what to slide over slides
@@ -1249,19 +1214,13 @@ class SlidingWindow : public IRMutator {
 
         FindSlideLets finder(func);
         body.accept(&finder);
-        for (const SlideLet &l : finder.result) {
-            set<string> used = loops_used(l.value);
-            size_t outer = 0;
-            while (outer < loop_stack.size() && !used.count(loop_stack[outer])) {
-                outer++;
-            }
-            if (outer < loop_stack.size() || !expr_uses_var(l.value, name)) {
+        for (SlideTarget &t : finder.result) {
+            if (expr_uses_vars(expand_expr(t.value, let_values), enclosing_loops) ||
+                !expr_uses_var(t.value, name)) {
                 // It slides at an outer or inner loop instead.
                 continue;
             }
-
-            SlideTarget t{l.name, l.value, l.loops};
-            ConstantInterval stride = derivative_bounds(l.value, name);
+            ConstantInterval stride = derivative_bounds(t.value, name);
             internal_assert(stride.is_single_point());
             t.stride = make_const(Int(32), stride.min);
             targets.push_back(t);
@@ -1287,7 +1246,6 @@ class SlidingWindow : public IRMutator {
         Interval b = is_constant ? Interval::single_point(simplify(op->value)) :
                                    bounds_of_expr_in_scope(op->value, bounds_scope);
         ScopedBinding<Interval> bind(bounds_scope, op->name, b);
-        ScopedBinding<set<string>> bind_loops(let_loops, op->name, loops_used(op->value));
         ScopedBinding<Expr> bind_value(let_values, op->name,
                                        simplify(expand_expr(op->value, let_values)));
         return IRMutator::visit(op);
@@ -1351,10 +1309,8 @@ class SlidingWindow : public IRMutator {
 
     Stmt visit(const For *op) override {
         if (!(op->for_type == ForType::Serial || op->for_type == ForType::Unrolled)) {
-            loop_stack.push_back(op->name);
-            Stmt s = IRMutator::visit(op);
-            loop_stack.pop_back();
-            return s;
+            ScopedBinding<> bind(enclosing_loops, op->name);
+            return IRMutator::visit(op);
         }
         debug(3) << "Doing sliding window analysis on loop " << op->name << "\n";
 
@@ -1389,9 +1345,8 @@ class SlidingWindow : public IRMutator {
             Interval lo = bounds_of_expr_in_scope(loop_min, bounds_scope);
             Interval hi = bounds_of_expr_in_scope(loop_max, bounds_scope);
             ScopedBinding<Interval> bind(bounds_scope, name, Interval(lo.min, hi.max));
-            loop_stack.push_back(name);
+            ScopedBinding<> bind_loop(enclosing_loops, name);
             body = mutate(body);
-            loop_stack.pop_back();
         }
 
         // Nothing slides over a loop with a single iteration, and claiming the
