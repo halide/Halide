@@ -592,16 +592,41 @@ void apply_virtual_stage_nodes_to_pipeline(
                     if (rw_args.size() >= 2 && vn.reg_unroll_y >= 2) {
                         reg_w.unroll(rw_args[1], vn.reg_unroll_y, TailStrategy::GuardWithIf);
                     }
-                } else if (!rw_args.empty() && rvec >= 2) {
-                    const int ext0 = rvec * (std::max)(1, vn.reg_unroll_x);
-                    reg_w.bound_extent(rw_args[0], ext0);
-                    Var rxo("pg_vgr_xo"), rxi("pg_vgr_xi");
-                    reg_w.split(rw_args[0], rxo, rxi, rvec, TailStrategy::RoundUp)
-                        .vectorize(rxi)
-                        .unroll(rxo);
-                    if (rw_args.size() >= 2 && vn.reg_unroll_y >= 2) {
-                        reg_w.bound_extent(rw_args[1], vn.reg_unroll_y);
-                        reg_w.unroll(rw_args[1]);
+                } else if (!rw_args.empty()) {
+                    // Two-level GPUShared -> Register staging: pin all N-D extents to compile-time
+                    // constants and store_in(MemoryType::Register) so Halide lowers to PTX registers
+                    // without `.local` spills.
+                    reg_w.store_in(MemoryType::Register);
+                    auto reg_bound_for_dim = [&](size_t d) -> int {
+                        if (d < vn.bound_extents.size() && vn.bound_extents[d].extent >= 1) {
+                            return vn.bound_extents[d].extent;
+                        }
+                        if (d == 0) {
+                            return rvec * (std::max)(1, vn.reg_unroll_x);
+                        }
+                        if (d == 1) {
+                            return (std::max)(1, vn.reg_unroll_y);
+                        }
+                        return 1;
+                    };
+                    for (size_t d = 0; d < rw_args.size(); ++d) {
+                        const int ext = reg_bound_for_dim(d);
+                        if (!vn.bound_extents.empty() || d == 0 || (d == 1 && ext >= 2)) {
+                            reg_w.bound_extent(rw_args[d], ext);
+                        }
+                    }
+                    if (rvec >= 2) {
+                        Var rxo("pg_vgr_xo"), rxi("pg_vgr_xi");
+                        reg_w.split(rw_args[0], rxo, rxi, rvec, TailStrategy::RoundUp)
+                            .vectorize(rxi)
+                            .unroll(rxo);
+                    } else if (reg_bound_for_dim(0) >= 2) {
+                        reg_w.unroll(rw_args[0]);
+                    }
+                    for (size_t d = 1; d < rw_args.size(); ++d) {
+                        if (reg_bound_for_dim(d) >= 2) {
+                            reg_w.unroll(rw_args[d]);
+                        }
                     }
                 }
             }
@@ -975,16 +1000,40 @@ void emit_virtual_stage_nodes_cpp(
                     if (vn.reg_unroll_y >= 2) {
                         body_out << "        if (pg_rva.size() >= 2) { pg_vgr.unroll(pg_rva[1], " << vn.reg_unroll_y << ", TailStrategy::GuardWithIf); }\n";
                     }
-                } else if (rvec >= 2) {
-                    const int ext0 = rvec * (std::max)(1, vn.reg_unroll_x);
-                    body_out << "        if (!pg_rva.empty()) {\n"
-                             << "            pg_vgr.bound_extent(pg_rva[0], " << ext0 << ");\n"
-                             << "            Var pg_vgr_xo(\"pg_vgr_xo\"), pg_vgr_xi(\"pg_vgr_xi\");\n"
-                             << "            pg_vgr.split(pg_rva[0], pg_vgr_xo, pg_vgr_xi, " << rvec
-                             << ", TailStrategy::RoundUp).vectorize(pg_vgr_xi).unroll(pg_vgr_xo);\n"
-                             << "        }\n";
-                    if (vn.reg_unroll_y >= 2) {
-                        body_out << "        if (pg_rva.size() >= 2) { pg_vgr.bound_extent(pg_rva[1], " << vn.reg_unroll_y << ").unroll(pg_rva[1]); }\n";
+                } else if (rvec >= 2 || !vn.bound_extents.empty()) {
+                    body_out << "        pg_vgr.store_in(MemoryType::Register);\n";
+                    auto reg_bound_for_dim = [&](size_t d) -> int {
+                        if (d < vn.bound_extents.size() && vn.bound_extents[d].extent >= 1) {
+                            return vn.bound_extents[d].extent;
+                        }
+                        if (d == 0) {
+                            return rvec * (std::max)(1, vn.reg_unroll_x);
+                        }
+                        if (d == 1) {
+                            return (std::max)(1, vn.reg_unroll_y);
+                        }
+                        return 1;
+                    };
+                    for (size_t d = 0; d < vn.bound_extents.size() || d < 2; ++d) {
+                        const int ext = reg_bound_for_dim(d);
+                        if (!vn.bound_extents.empty() || d == 0 || (d == 1 && ext >= 2)) {
+                            body_out << "        if (pg_rva.size() > " << d << ") { pg_vgr.bound_extent(pg_rva[" << d << "], " << ext << "); }\n";
+                        }
+                    }
+                    if (rvec >= 2) {
+                        body_out << "        if (!pg_rva.empty()) {\n"
+                                 << "            Var pg_vgr_xo(\"pg_vgr_xo\"), pg_vgr_xi(\"pg_vgr_xi\");\n"
+                                 << "            pg_vgr.split(pg_rva[0], pg_vgr_xo, pg_vgr_xi, " << rvec
+                                 << ", TailStrategy::RoundUp).vectorize(pg_vgr_xi).unroll(pg_vgr_xo);\n"
+                                 << "        }\n";
+                    } else if (reg_bound_for_dim(0) >= 2) {
+                        body_out << "        if (!pg_rva.empty()) { pg_vgr.unroll(pg_rva[0]); }\n";
+                    }
+                    const size_t max_d = (std::max)(size_t{2}, vn.bound_extents.size());
+                    for (size_t d = 1; d < max_d; ++d) {
+                        if (reg_bound_for_dim(d) >= 2) {
+                            body_out << "        if (pg_rva.size() > " << d << ") { pg_vgr.unroll(pg_rva[" << d << "]); }\n";
+                        }
                     }
                 }
                 body_out << "    }\n";
@@ -1056,7 +1105,14 @@ void write_virtual_nodes_json(std::ostream &oss, const std::vector<VirtualStageS
             << ", \"reg_compute_at_var\": \"" << json_escape(vn.reg_compute_at_var)
             << "\", \"reg_vec_lanes\": " << vn.reg_vec_lanes
             << ", \"reg_unroll_x\": " << vn.reg_unroll_x
-            << ", \"reg_unroll_y\": " << vn.reg_unroll_y << " }";
+            << ", \"reg_unroll_y\": " << vn.reg_unroll_y
+            << ", \"bound_extents\": [";
+        for (size_t b = 0; b < vn.bound_extents.size(); ++b) {
+            if (b > 0) oss << ", ";
+            oss << "{ \"dim_var\": \"" << json_escape(vn.bound_extents[b].dim_var)
+                << "\", \"extent\": " << vn.bound_extents[b].extent << " }";
+        }
+        oss << "] }";
     }
     oss << "],\n";
 }
@@ -1110,6 +1166,20 @@ std::vector<VirtualStageSpec> parse_virtual_nodes_json(const std::vector<JsonVal
         json_read_int(o, "virtual_node", "reg_vec_lanes", 1, &vn.reg_vec_lanes, kVirtJsonLabel);
         json_read_int(o, "virtual_node", "reg_unroll_x", 1, &vn.reg_unroll_x, kVirtJsonLabel);
         json_read_int(o, "virtual_node", "reg_unroll_y", 1, &vn.reg_unroll_y, kVirtJsonLabel);
+        if (auto it = o.find("bound_extents"); it != o.end() && it->second.type == JsonType::Array) {
+            for (const JsonValue &bev : it->second.array_val) {
+                if (bev.type != JsonType::Object) continue;
+                BoundExtentSpec be;
+                if (auto dv = bev.object_val.find("dim_var");
+                    dv != bev.object_val.end() && dv->second.type == JsonType::String) {
+                    be.dim_var = dv->second.str_val;
+                }
+                json_read_int(bev.object_val, "virtual_node.bound_extent", "extent", 0, &be.extent, kVirtJsonLabel);
+                if (!be.dim_var.empty() && be.extent > 0) {
+                    vn.bound_extents.push_back(std::move(be));
+                }
+            }
+        }
         out.push_back(std::move(vn));
     }
     return out;

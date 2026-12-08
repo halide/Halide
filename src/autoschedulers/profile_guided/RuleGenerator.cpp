@@ -1,5 +1,6 @@
 #include "RuleGenerator.h"
 
+#include "GuardSynthesizer.h"
 #include "RuleHelpers.h"
 #include "RuleLegality.h"
 #include "RulePlacement.h"
@@ -529,6 +530,17 @@ void enumerate_cpu_subgraph_candidates(const DAGInfo &dag,
             try_apply_sibling_compute_with(cand, dag, trace_ptr, sg);
         }
         emit_unique_candidate(cand, priority, dag, trace_ptr, target, hw, gtune, buckets);
+        // For compact <=2-subgraph CPU pipelines (<10 nodes), Phase 3a compiles `.specialize()`
+        // fast paths directly; attach synthesized buffer/scalar guards onto priority candidates
+        // so sub-ms CPU kernels do not depend on Phase 4 budget to discover them.
+        if (priority && !target.has_gpu_feature() &&
+            dag.subgraphs.size() <= 2 && dag.nodes.size() < 10) {
+            ScheduleTree guarded = cand;
+            synthesize_fast_path_guards(guarded, dag, target, hw, gtune);
+            if (guarded.structural_hash() != cand.structural_hash()) {
+                emit_unique_candidate(guarded, /*priority=*/true, dag, trace_ptr, target, hw, gtune, buckets);
+            }
+        }
     };
 
     const FuncNode &rep_node = dag.nodes[ch.rep_func_idx];
@@ -612,6 +624,12 @@ void enumerate_cpu_subgraph_candidates(const DAGInfo &dag,
                 ccfg.tile_y = ty;
                 ccfg.fuse_outer_parallel = true;
                 run_cpu_cfg(ccfg, lvl != DominanceLatticeLevel::AllRoot);
+
+                if (ch.has_multi_pure_dims && vm == 1 && lvl != DominanceLatticeLevel::AllRoot) {
+                    CPUCandidateConfig perm_cfg = ccfg;
+                    perm_cfg.inner_permute_non_stride1 = true;
+                    run_cpu_cfg(perm_cfg, true);
+                }
 
                 if (ch.has_stencil_edges && vm == 1 && lvl != DominanceLatticeLevel::AllRoot &&
                     sg.func_indices.size() <= 8) {

@@ -12,6 +12,7 @@
 #include "RuleHelpers.h"
 #include "RuleLegality.h"
 #include "RulePlacement.h"
+#include "RuleTiling.h"
 #include "SandboxedRunner.h"
 #include "ScheduleCache.h"
 #include "ScheduleEmitter.h"
@@ -20,6 +21,7 @@
 #include "Sha256Hasher.h"
 #include "SurrogateModel.h"
 #include "TensorTiler.h"
+#include "TournamentSearch.h"
 #include "TraceAnalyzer.h"
 #include "WorkerProtocol.h"
 
@@ -2238,6 +2240,392 @@ bool test_prefetch_root_only_isolated_helper_and_v2_json_migration() {
     return true;
 }
 
+bool test_direct_producer_box_tlb_and_items_1_to_4() {
+    const Target host_t = get_host_target();
+    const HardwareProfile cpu_hw = HardwareProfile::probe_for_target(host_t);
+    Var x("x"), y("y"), c("c"), k("k");
+
+    // 1. `compute_direct_producer_box_extents` must resolve direct edge boxes without pulling in
+    //    ComputeRoot pyramid shortcuts (fixing false 766x510 TLB blowups on local_laplacian).
+    {
+        ImageParam in(Float(32), 2, "dp_in");
+        in.set_estimates({{0, 512}, {0, 512}});
+        Func gray("dp_gray"), down("dp_down"), out("dp_out");
+        gray(x, y) = in(clamp(x, 0, 511), clamp(y, 0, 511)) * 0.5f;
+        down(x, y) = (gray(2 * x, 2 * y) + gray(2 * x + 1, 2 * y + 1)) * 0.5f;
+        out(x, y) = gray(x, y) + down(clamp(x / 2, 0, 255), clamp(y / 2, 0, 255));
+        out.set_estimates({{0, 512}, {0, 512}});
+
+        Pipeline p(out);
+        DAGInfo dag = analyze_dag(p, host_t, cpu_hw);
+        const FuncNode *gn = dag.find_node(gray.name());
+        const FuncNode *on = dag.find_node(out.name());
+        PGAS_CHECK(gn && on);
+        bool matched = false;
+        std::vector<int64_t> direct = compute_direct_producer_box_extents(
+            dag, *gn, *on, {16, 1}, nullptr, &matched);
+        PGAS_CHECK(matched && direct.size() >= 2);
+        PGAS_CHECK(direct[0] == 16 && direct[1] == 1);
+    }
+
+    // 2. `Rule 3 (TLB thrashing guard)` repairs wide multi-channel ComputeRoot stages without
+    //    collapsing outer spatial parallelism onto the 3-element channel axis.
+    {
+        ImageParam p0(Float(32), 3, "tlb_p0"), p1(Float(32), 3, "tlb_p1");
+        ImageParam p2(Float(32), 3, "tlb_p2"), p3(Float(32), 3, "tlb_p3");
+        for (auto *im : {&p0, &p1, &p2, &p3}) {
+            im->set_estimates({{0, 1536}, {0, 2560}, {0, 8}});
+        }
+        Func lp0("tlb_lp0"), lp1("tlb_lp1"), out("tlb_out");
+        Expr k0 = clamp(cast<int>(p0(x, y, 0) * 7.0f), 0, 7);
+        lp0(x, y, c) = p0(x, y, k0) + p1(x, y, k0);
+        lp1(x, y, c) = p2(x, y, k0) + p3(x, y, k0);
+        out(x, y, c) = lp0(x, y, c) + lp1(x, y, c);
+        out.set_estimates({{0, 1536}, {0, 2560}, {0, 3}});
+
+        Pipeline p(out);
+        DAGInfo dag = analyze_dag(p, host_t, cpu_hw);
+        auto cands = enumerate_subgraph_candidates(dag, TraceReport{}, 0, host_t, cpu_hw, 12, 11);
+        auto ranked = filter_and_rank_candidates(
+            std::move(cands), dag, TraceReport{}, 0, host_t, cpu_hw, 8, 0);
+        PGAS_CHECK(!ranked.empty());
+        const FuncScheduleSpec *os = ranked[0].find_func(out.name());
+        PGAS_CHECK(os && !os->stages.empty());
+        const StageScheduleSpec &st0 = os->stages[0];
+        bool has_spatial_par = false;
+        const std::string c_var = dag.find_node(out.name())->root_bounds[2].var;
+        for (const LoopBinding &lb : st0.bindings) {
+            if (lb.annotation == LoopAnnotation::Parallel && lb.var != c_var) {
+                has_spatial_par = true;
+                break;
+            }
+        }
+        PGAS_CHECK(has_spatial_par);
+    }
+
+    // 3. CPU coarse pyramid single-consumer same-octave helpers (< 16 KB) stay fused with their
+    //    consumer instead of becoming standalone 1-node subgraphs.
+    {
+        ImageParam in(Float(32), 2, "pyr_in");
+        in.set_estimates({{0, 1024}, {0, 1024}});
+        Func clamped = BoundaryConditions::repeat_edge(in);
+        std::vector<Func> g(7);
+        g[0](x, y) = clamped(x, y) * 2.0f;
+        for (int j = 1; j < 7; ++j) {
+            Func dy("pdy_" + std::to_string(j)), dx("pdx_" + std::to_string(j));
+            dy(x, y) = (g[j - 1](x, 2 * y) + g[j - 1](x, 2 * y + 1)) * 0.5f;
+            dx(x, y) = (dy(2 * x, y) + dy(2 * x + 1, y)) * 0.5f;
+            g[j] = dx;
+        }
+        Func helper("pyr_helper_6"), upy("pyr_upy_6"), out("pyr_out");
+        helper(x, y) = g[6](x, y) + 1.0f;
+        upy(x, y) = helper(x, y) + 2.0f;
+        out(x, y) = upy(x / 32, y / 32) + g[0](x, y);
+        out.set_estimates({{0, 1024}, {0, 1024}});
+        DAGInfo dag = analyze_dag(Pipeline(out), host_t, cpu_hw);
+        PGAS_CHECK(!dag.find_node(helper.name())->is_structural_cut);
+        PGAS_CHECK(dag.find_node(upy.name())->is_structural_cut);
+    }
+
+    // 4. Zero-halo multi-stage solver fuses inside trailing-channel `perm_in` consumer on CPU.
+    {
+        Func solver("z_solver"), line("z_line");
+        Var z("z"), vi("vi"), vj("vj");
+        solver(x, y, z, vi, vj) = cast<float>(x + y + z + vi + vj);
+        for (int s = 0; s < 6; ++s) {
+            solver(x, y, z, s % 4, (s + 1) % 4) += 0.5f;
+        }
+        line(x, y, z, c) = solver(x, y, z, clamp(c / 4, 0, 3), clamp(c % 4, 0, 3)) * 2.0f;
+        line.set_estimates({{0, 20}, {0, 17}, {0, 8}, {0, 12}});
+
+        Pipeline p(line);
+        DAGInfo dag = analyze_dag(p, host_t, cpu_hw);
+        ScheduleTree cand = generate_baseline_schedule(dag, host_t, cpu_hw);
+        CPUCandidateConfig ccfg;
+        ccfg.lattice_level = DominanceLatticeLevel::OuterTileComputeAt;
+        ccfg.inner_permute_non_stride1 = true;
+        ccfg.tile_y = 8;
+        ccfg.fuse_outer_parallel = true;
+        GPUCandidateConfig dummy_gpu;
+        apply_rule1_placement_and_storage(
+            cand, dag, nullptr, dag.subgraphs[0], host_t, cpu_hw, ccfg, dummy_gpu, GrammarTuningConfig{});
+        const FuncScheduleSpec *ss = cand.find_func(solver.name());
+        PGAS_CHECK(ss && ss->placement != PlacementKind::ComputeRoot);
+    }
+
+    // 5. CPU outer work-stealing task slack refines coarse Y-tiles when >= 2*threads tasks remain
+    //    above `min_parallel_work_ops`, and GPU N-D `WrapEdge` register staging emits full bounds.
+    {
+        HardwareProfile big_cpu = cpu_hw;
+        big_cpu.core_topology.performance_cores = 16;
+        big_cpu.core_topology.efficiency_cores = 0;
+        big_cpu.core_topology.smt_threads_per_core = 2;
+
+        ImageParam in(Float(32), 2, "ws_in");
+        in.set_estimates({{0, 1536}, {0, 2560}});
+        Func out("ws_out");
+        out(x, y) = in(clamp(x, 0, 1535), clamp(y, 0, 2559)) * 2.0f + 1.0f;
+        out.set_estimates({{0, 1536}, {0, 2560}});
+
+        DAGInfo dag = analyze_dag(Pipeline(out), host_t, big_cpu);
+        ScheduleTree tree = generate_baseline_schedule(dag, host_t, big_cpu);
+        FuncScheduleSpec *os = tree.find_func(out.name());
+        PGAS_CHECK(os);
+        CPUCandidateConfig ccfg;
+        ccfg.lattice_level = DominanceLatticeLevel::SlidingRing;
+        ccfg.tile_y = 128;
+        ccfg.fuse_outer_parallel = true;
+        GPUCandidateConfig dummy_gpu;
+        apply_rule2_canonical_tiling(
+            *os, *dag.find_node(out.name()), nullptr, host_t, big_cpu, ccfg, dummy_gpu, GrammarTuningConfig{});
+        PGAS_CHECK(os->tile_y <= 64);
+
+        const Target cuda_t = host_t.with_feature(Target::CUDA).with_feature(Target::CUDACapability80);
+        if (cuda_t.supported()) {
+            VirtualStageSpec vn;
+            vn.kind = VirtualNodeKind::WrapEdge;
+            vn.consumer_funcs = {"ws_out"};
+            vn.anchor_func = "ws_out";
+            vn.compute_at_var = "pg_ro";
+            vn.memory_type = MemoryType::GPUShared;
+            vn.bx = 16;
+            vn.by = 4;
+            vn.vec_lanes = 4;
+            vn.stage_loads_in_registers = true;
+            vn.reg_compute_at_var = "pg_tx";
+            vn.reg_vec_lanes = 4;
+            vn.reg_unroll_x = 1;
+            vn.reg_unroll_y = 2;
+            vn.bound_extents = {{"d", 4}, {"x", 2}, {"y", 1}};
+
+            FuncScheduleSpec spec;
+            spec.func_index = 0;
+            spec.func_name = "ws_in";
+            spec.placement = PlacementKind::ComputeInline;
+            spec.virtual_nodes.push_back(vn);
+
+            std::ostringstream cpp_out;
+            std::set<std::string> used_ids;
+            std::map<std::string, size_t> name_to_pos = {{"ws_in", 0}, {"ws_out", 1}};
+            std::vector<std::string> func_cnames = {"f_in", "f_out"};
+            emit_virtual_stage_nodes_cpp(
+                spec, "f_in", /*is_extern=*/false, {}, name_to_pos, func_cnames, cuda_t, used_ids, cpp_out);
+            const std::string emitted = cpp_out.str();
+            PGAS_CHECK(emitted.find("MemoryType::Register") != std::string::npos);
+            PGAS_CHECK(emitted.find("bound_extent(pg_rva[2], 1)") != std::string::npos);
+        }
+    }
+
+    // 6. Direct coverage of `evaluate_and_prune_subgraph`, `synthesize_rfactor_splits`,
+    //    `max_live_ssa_unroll`, `simulate_stage_loops`, and `collect_effective_read_sites`
+    //    (including `SplitCone` filtering).
+    {
+        Func p("rh_p"), mid("rh_mid"), c1("rh_c1"), c2("rh_c2");
+        RDom rk(0, 64, "rk");
+        p(x, y) = cast<float>(x + y);
+        mid(x, y) = p(x, y) * 2.0f;
+        c1(x, y) = 0.0f;
+        c1(x, y) += mid(x, y) + cast<float>(rk);
+        c2(x, y) = p(x, y) + c1(x, y);
+        c2.set_estimates({{0, 256}, {0, 256}});
+
+        Pipeline pipe(c2);
+        DAGInfo dag = analyze_dag(pipe, host_t, cpu_hw);
+        ScheduleTree tree = generate_baseline_schedule(dag, host_t, cpu_hw);
+
+        // `synthesize_rfactor_splits` produces valid divisors/multiples when pure parallelism < target.
+        std::vector<int> rf_splits = synthesize_rfactor_splits(64, 8, 64, 8);
+        PGAS_CHECK(!rf_splits.empty());
+        for (int f : rf_splits) {
+            PGAS_CHECK(f >= 2 && f < 64);
+        }
+
+        // `max_live_ssa_unroll` returns bounded positive unroll factor.
+        const FuncNode *c1_n = dag.find_node(c1.name());
+        PGAS_CHECK(c1_n != nullptr);
+        const int u_cap = max_live_ssa_unroll(*c1_n, 1, cpu_hw, /*is_gpu=*/false, 0.75);
+        PGAS_CHECK(u_cap >= 1 && u_cap <= 24);
+
+        // `simulate_stage_loops` preserves split hierarchy and vector annotations.
+        const FuncScheduleSpec *c2_s = tree.find_func(c2.name());
+        PGAS_CHECK(c2_s && !c2_s->stages.empty());
+        SimulatedStage sim = simulate_stage_loops(*dag.find_node(c2.name()), nullptr, c2_s->stages[0]);
+        PGAS_CHECK(sim.valid && !sim.inner_to_outer.empty());
+
+        // `collect_effective_read_sites` skips consumers handled via `SplitCone`.
+        FuncScheduleSpec *mid_s = tree.find_func(mid.name());
+        FuncScheduleSpec *p_s = tree.find_func(p.name());
+        PGAS_CHECK(mid_s && p_s);
+        mid_s->placement = PlacementKind::ComputeInline;
+        mid_s->stages.clear();
+        auto sites_before = collect_effective_read_sites(dag, tree, dag.find_node(p.name())->topo_index);
+        PGAS_CHECK(sites_before.size() == 2);
+        VirtualStageSpec split_cone;
+        split_cone.kind = VirtualNodeKind::SplitCone;
+        split_cone.consumer_funcs = {c2.name()};
+        split_cone.anchor_func = c2.name();
+        split_cone.compute_at_var = c2_s->stages[0].reorder_vars.back();
+        p_s->virtual_nodes.push_back(split_cone);
+        auto sites_after = collect_effective_read_sites(dag, tree, dag.find_node(p.name())->topo_index);
+        PGAS_CHECK(sites_after.size() == 1);
+
+        // `evaluate_and_prune_subgraph` accepts valid baseline and rejects tight `memory_limit_bytes`.
+        ScheduleTree ok_tree = generate_baseline_schedule(dag, host_t, cpu_hw);
+        PruneDecision ok_dec = evaluate_and_prune_subgraph(
+            ok_tree, dag, TraceReport{}, 0, host_t, cpu_hw, /*memory_limit_bytes=*/0);
+        PGAS_CHECK(ok_dec.feasible && ok_dec.roofline_lower_bound_ns > 0.0);
+
+        ScheduleTree oom_tree = generate_baseline_schedule(dag, host_t, cpu_hw);
+        PruneDecision oom_dec = evaluate_and_prune_subgraph(
+            oom_tree, dag, TraceReport{}, 0, host_t, cpu_hw, /*memory_limit_bytes=*/64);
+        PGAS_CHECK(!oom_dec.feasible && !oom_dec.reject_reason.empty());
+    }
+
+    return true;
+}
+
+bool test_dag_analyzer_cache_and_tournament() {
+    const Target host_t = get_host_target();
+    const HardwareProfile cpu_hw = HardwareProfile::probe_for_target(host_t);
+    Var x("x"), y("y");
+
+    // 1. Direct `DAGAnalyzer` stage/edge classification (`has_scatter_store`, `has_sequential_self_dep`,
+    //    `has_data_dependent_gather`, and `shared_across_subgraphs` vs. small shared helper).
+    {
+        ImageParam in(Int(32), 2, "da_in");
+        in.set_estimates({{0, 128}, {0, 128}});
+        Func small_h("da_small_h"), heavy_h("da_heavy_h"), hist("da_hist"), seq("da_seq"), out("da_out");
+        small_h(x, y) = in(clamp(x, 0, 127), clamp(y, 0, 127)) + 1;
+        // >20 ops so `heavy_h` exceeds `shared_helper_inline_max_ops` and triggers `shared_across_subgraphs`.
+        Expr hv = small_h(x, y);
+        for (int k = 0; k < 12; ++k) {
+            hv = hv * 3 + k;
+        }
+        heavy_h(x, y) = hv;
+
+        RDom rh(0, 128, 0, 16, "rh");
+        hist(x) = 0;
+        hist(clamp(heavy_h(rh.x, rh.y), 0, 127)) += 1;
+
+        RDom rx(1, 127, "rx");
+        seq(x, y) = heavy_h(x, y);
+        seq(rx, y) = seq(rx - 1, y) + 1;
+
+        out(x, y) = seq(x, y) + hist(clamp(small_h(x, y), 0, 127));
+        out.set_estimates({{0, 128}, {0, 128}});
+
+        DAGInfo dag = analyze_dag(Pipeline(out), host_t, cpu_hw);
+        const FuncNode *hn = dag.find_node(hist.name());
+        const FuncNode *sn = dag.find_node(seq.name());
+        const FuncNode *on = dag.find_node(out.name());
+        const FuncNode *sm = dag.find_node(small_h.name());
+        const FuncNode *hv_n = dag.find_node(heavy_h.name());
+        PGAS_CHECK(hn && sn && on && sm && hv_n);
+        PGAS_CHECK(hn->stages.size() >= 2 && hn->stages[1].has_scatter_store);
+        PGAS_CHECK(sn->stages.size() >= 2 && sn->stages[1].has_sequential_self_dep);
+        bool saw_gather = false;
+        for (const EdgeFootprint &ef : on->incoming_edges) {
+            if (ef.producer_name == hist.name() && ef.has_data_dependent_gather) {
+                saw_gather = true;
+            }
+        }
+        PGAS_CHECK(saw_gather);
+        PGAS_CHECK(!sm->is_structural_cut);
+        PGAS_CHECK(hv_n->is_structural_cut && hv_n->cut_reason == "shared_across_subgraphs");
+    }
+
+    // 2. `ScheduleCache` persistence/corrupt-file tolerance, `PGASOptions::canonical_cache_string()`,
+    //    and `effective_compile_workers` CPU vs. GPU scaling.
+    {
+        const std::filesystem::path tmp_cache =
+            std::filesystem::temp_directory_path() / "pgas_unit_sched_cache";
+        std::error_code ec;
+        std::filesystem::remove_all(tmp_cache, ec);
+        std::filesystem::create_directories(tmp_cache, ec);
+
+        Func f("sc_f");
+        f(x, y) = x + y;
+        f.set_estimates({{0, 64}, {0, 64}});
+        Pipeline pipe(f);
+        DAGInfo dag = analyze_dag(pipe, host_t, cpu_hw);
+        ScheduleTree tree = generate_baseline_schedule(dag, host_t, cpu_hw);
+
+        PGASOptions opt_a;
+        opt_a.budget_sec = 10.0;
+        PGASOptions opt_b;
+        opt_b.budget_sec = 20.0;
+        PGAS_CHECK(opt_a.canonical_cache_string() == opt_b.canonical_cache_string());
+        PGASOptions opt_c;
+        opt_c.tuning.grammar.max_inlined_ast_ops = 32;
+        PGAS_CHECK(opt_a.canonical_cache_string() != opt_c.canonical_cache_string());
+
+        const std::string key = compute_cache_key(pipe, host_t, cpu_hw, opt_a);
+        ScheduleTree loaded;
+        std::string loaded_src;
+        PGAS_CHECK(!try_load_cached_schedule(tmp_cache.string(), key, &loaded, &loaded_src));
+        store_cached_schedule(tmp_cache.string(), key, tree, "// cached_unit");
+        PGAS_CHECK(try_load_cached_schedule(tmp_cache.string(), key, &loaded, &loaded_src));
+        PGAS_CHECK(loaded.structural_hash() == tree.structural_hash());
+        PGAS_CHECK(loaded_src == "// cached_unit");
+
+        // Corrupt entry on disk must cleanly miss rather than crash.
+        {
+            std::ofstream corrupt(tmp_cache / (key + ".pgas"), std::ios::binary | std::ios::trunc);
+            corrupt << "{not valid cache payload";
+        }
+        PGAS_CHECK(!try_load_cached_schedule(tmp_cache.string(), key, &loaded, &loaded_src));
+        std::filesystem::remove_all(tmp_cache, ec);
+
+        HardwareProfile hw16 = cpu_hw;
+        hw16.core_topology.performance_cores = 16;
+        hw16.core_topology.efficiency_cores = 0;
+        PGASOptions w_opt;
+        w_opt.tuning.search.parallel_compile_workers = 0;
+        PGAS_CHECK(effective_compile_workers(w_opt, hw16, host_t) == 4);
+        const Target cuda_t = host_t.with_feature(Target::CUDA).with_feature(Target::CUDACapability80);
+        PGAS_CHECK(effective_compile_workers(w_opt, hw16, cuda_t) == 8);
+    }
+
+    // 3. `TournamentSearch`: `run_tournament_and_refinement` (in-process search + budget_sec=0
+    //    fallback) and `verify_numerical_equivalence` pass/fail detection.
+    {
+        Func a("ts_a"), b("ts_b");
+        a(x, y) = cast<float>(x * 3 + y);
+        b(x, y) = a(x, y) + a(x + 1, y);
+        b.set_estimates({{0, 64}, {0, 64}});
+
+        Pipeline p(b);
+        DAGInfo dag = analyze_dag(p, host_t, cpu_hw);
+        PGASOptions opts;
+        opts.sandbox_mode = SandboxMode::InProcess;
+        opts.num_candidates = 4;
+        opts.profile_runs = 2;
+        opts.warmup_runs = 1;
+        opts.budget_sec = 0.0;
+
+        BudgetTimer zero_timer(0.0);
+        std::string summary;
+        ScheduleTree fallback_winner = run_tournament_and_refinement(
+            p, dag, TraceReport{}, host_t, cpu_hw, opts, zero_timer, &summary);
+        PGAS_CHECK(!fallback_winner.funcs.empty());
+
+        EquivalenceResult eq_ok = verify_numerical_equivalence(p, fallback_winner, dag, host_t, opts);
+        PGAS_CHECK(eq_ok.equivalent);
+
+        // An invalid `bound_extents` constraint triggers a runtime check failure and must be
+        // rejected deterministically by `verify_numerical_equivalence`.
+        ScheduleTree broken = generate_baseline_schedule(dag, host_t, cpu_hw);
+        FuncScheduleSpec *as = broken.find_func(a.name());
+        PGAS_CHECK(as != nullptr && !dag.nodes[0].root_bounds.empty());
+        as->placement = PlacementKind::ComputeRoot;
+        as->bound_extents.push_back(BoundExtentSpec{dag.nodes[0].root_bounds[0].var, 1});
+        EquivalenceResult eq_fail = verify_numerical_equivalence(p, broken, dag, host_t, opts);
+        PGAS_CHECK(!eq_fail.equivalent && !eq_fail.mismatch_detail.empty());
+    }
+
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -2282,6 +2670,12 @@ int main() {
             return 1;
         }
         if (!test_prefetch_root_only_isolated_helper_and_v2_json_migration()) {
+            return 1;
+        }
+        if (!test_direct_producer_box_tlb_and_items_1_to_4()) {
+            return 1;
+        }
+        if (!test_dag_analyzer_cache_and_tournament()) {
             return 1;
         }
     } catch (const Halide::Error &e) {

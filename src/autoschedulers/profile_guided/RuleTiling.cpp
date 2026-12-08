@@ -64,12 +64,14 @@ void apply_gpu_root_tiling(FuncScheduleSpec &spec,
     std::string unrolled_tiny_outer;
 
     if (dims.pure_dims.size() >= 3) {
+        const int max_c_unroll = (std::min)(gtune.specialize_max_const_extent > 0 ? gtune.specialize_max_const_extent : 4,
+                                            reg_unroll_cap);
         const bool specialized_back_c =
             (node.is_output && dims.pure_dims.size() == 3 &&
-             gpu_cfg.coarsen_x <= 1 && gpu_cfg.coarsen_y <= 1 &&
              gtune.specialize_max_const_extent > 0 &&
              dims.pure_dims.back().extent_est >= 2 &&
-             dims.pure_dims.back().extent_est <= (std::min)(gtune.specialize_max_const_extent, reg_unroll_cap));
+             dims.pure_dims.back().extent_est <= max_c_unroll &&
+             dims.pure_dims.back().extent_est * (std::max)(1, gpu_cfg.coarsen_x) * (std::max)(1, gpu_cfg.coarsen_y) <= reg_unroll_cap);
         if (dims.pure_dims[0].extent_est >= 2 &&
             dims.pure_dims[0].extent_est <= reg_unroll_cap &&
             dims.pure_dims[1].extent_est > dims.pure_dims[0].extent_est * 2) {
@@ -78,6 +80,7 @@ void apply_gpu_root_tiling(FuncScheduleSpec &spec,
         } else if (((dims.pure_dims.back().is_constant || node.has_interleaved_output_stride || specialized_back_c) &&
                     dims.pure_dims.back().extent_est >= 2 &&
                     dims.pure_dims.back().extent_est <= reg_unroll_cap &&
+                    dims.pure_dims.back().extent_est * (std::max)(1, gpu_cfg.coarsen_x) * (std::max)(1, gpu_cfg.coarsen_y) <= reg_unroll_cap &&
                     (node.has_interleaved_output_stride || specialized_back_c || gpu_cfg.coarsen_x > 1))) {
             inner_unroll_idx = static_cast<int>(dims.pure_dims.size()) - 1;
             spatial0 = 0;
@@ -568,9 +571,13 @@ CPUVectorDims select_cpu_vector_and_secondary_dims(const FuncScheduleSpec &spec,
 
     if (dims.pure_dims.size() >= 3) {
         for (int i = 0; i < static_cast<int>(dims.pure_dims.size()); ++i) {
+            const bool is_trailing_small_chan =
+                (i == static_cast<int>(dims.pure_dims.size()) - 1 && !node.producers.empty() &&
+                 cpu_cfg.inner_permute_non_stride1);
             if (i != vec_idx && dims.pure_dims[i].extent_est >= 2 &&
                 dims.pure_dims[i].extent_est <= (std::max)(4, sel.reg_unroll_cap * 2) &&
-                dims.pure_dims[i].extent_est * 4 <= dims.pure_dims[vec_idx].extent_est) {
+                (dims.pure_dims[i].extent_est * 4 <= dims.pure_dims[vec_idx].extent_est ||
+                 is_trailing_small_chan)) {
                 sel.sec_idx = i;
                 break;
             }
@@ -751,6 +758,31 @@ void apply_cpu_root_tiling(FuncScheduleSpec &spec,
     if (y_idx >= 0) {
         const DimBound &dy = dims.pure_dims[y_idx];
         int req_ty = (std::max)(1, cpu_cfg.tile_y);
+        // Ensure enough outer parallel tasks (`>= 3x` hardware threads) for work-stealing and
+        // multi-CCD L3 balance whenever splitting `dy` finer leaves >= `min_parallel_work_ops` per task.
+        const int eff_threads_y = (std::max)(1, hw.core_topology.effective_threads());
+        const int64_t x_tile_trips = (tx_outer_used > 0) ?
+                                         ((vec_dim.extent_est + tx_outer_used - 1) / tx_outer_used) :
+                                         int64_t{1};
+        if (req_ty >= 16 && eff_threads_y >= 4 && cpu_cfg.unroll_y <= 1 && !want_transpose_l1 &&
+            dims.pure_dims[y_idx].extent_est > req_ty) {
+            int64_t outer_extra_trips = x_tile_trips;
+            for (int i = 0; i < static_cast<int>(dims.pure_dims.size()); ++i) {
+                if (i == sel.vec_idx || i == y_idx || (do_inner_sec && i == sel.sec_idx)) {
+                    continue;
+                }
+                outer_extra_trips = (std::min)(int64_t{1} << 20,
+                                               outer_extra_trips * (std::max)(int64_t{1}, dims.pure_dims[i].extent_est));
+            }
+            const int64_t cur_tasks = ((dy.extent_est + req_ty - 1) / req_ty) * outer_extra_trips;
+            const int64_t target_tasks = static_cast<int64_t>(eff_threads_y) * 2;
+            if (cur_tasks < target_tasks &&
+                total_node_work_ops(node) >= target_tasks * gtune.min_parallel_work_ops) {
+                const int64_t max_ty_for_slack = (std::max)(int64_t{16},
+                                                            (dy.extent_est * outer_extra_trips) / (std::max)(int64_t{1}, target_tasks));
+                req_ty = (std::min)(req_ty, static_cast<int>(max_ty_for_slack));
+            }
+        }
         if (qy > 1 && req_ty > 1) {
             req_ty = ((req_ty + qy - 1) / qy) * qy;
         }

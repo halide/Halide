@@ -333,8 +333,12 @@ void solve_fusion_dp_cuts(const Target &target,
                     gpu_chain_min_octave[i] = node.pyramid_octave;
                 }
             } else if (!is_gpu && node.pyramid_octave >= 5 &&
-                       node.estimated_root_bytes <= tuning.dag.multiscale_min_cut_bytes) {
-                // Coarse pyramid apex (< 16 KB): compute once at root rather than per parallel strip.
+                       node.estimated_root_bytes <= tuning.dag.multiscale_min_cut_bytes &&
+                       (has_downsample_octave_change || has_upsample_octave_change ||
+                        node.consumers.size() >= 2)) {
+                // Coarse pyramid apex (< 16 KB) at a scale boundary or fanout >= 2: compute once
+                // at root rather than per parallel strip, while keeping single-consumer same-octave
+                // helpers fused/inlined into their consumer's subgraph.
                 mark_cut("multiscale_boundary");
             } else if (has_downsample_octave_change &&
                        node.consumers.size() >= 2 &&

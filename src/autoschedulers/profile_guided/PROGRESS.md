@@ -41,7 +41,17 @@ tournament search, an ephemeral online surrogate, and closed-loop CEGAR repair).
   remapping (`lens_blur` GPU `sg_5` `28.09 → 1.71 s`), unified placement staging
   into `VirtualStageSpec` with v2 JSON (item 6 done), and removed unused
   `PGASTuningConfig` keys (item 8 done); v9 validation sweeps measure **CPU
-  `0.663x`** (6/17 wins), **GPU `0.679x`** (3/17 wins; `bgu` GPU `1.03x`).
+  `0.663x`** (6/17 wins), **GPU `0.679x`** (3/17 wins; `bgu` GPU `1.03x`). Fifth
+  follow-up: implemented general items 1–4 (direct-edge TLB footprint queries &
+  coarse single-consumer fusion, work-conserving zero-halo fusion & trailing
+  small-channel ordering + Phase 3a fast-path guards, GPU two-level
+  `GPUShared -> Register` N-D `.in().in()` staging & small-channel unrolling
+  with coarsening, and CPU outer task-count slack refinement) plus expanded unit
+  tests across `RuleHelpers`, `AnalyticalPruner`, `DAGAnalyzer`,
+  `ScheduleCache`, and `TournamentSearch`; v10 sweeps reach **CPU `0.730x`**
+  (6/17 wins; `bgu` `0.28x → 0.49x`, `depthwise_separable_conv` `0.24x → 0.57x`)
+  and **GPU `0.701x`** (3/17 wins; `compositing` `2.78x`, `bilateral_grid`
+  `0.39x → 0.57x`, `local_laplacian` `0.52x → 0.56x`, `bgu` `1.06x`).
 
 - **End-to-End Reliability (`34/34 = 100%`)**: Across all **17 CPU** and **17
   GPU** autoschedulable `apps/` pipelines, PGAS is the **only** autoscheduler to
@@ -1252,3 +1262,81 @@ At a 30 s budget, `depthwise_separable_conv` CPU (`0.550 ms` vs. `0.217 ms` in
 v8) and `bgu` CPU (`36.14 ms` vs. `23.59 ms`) sit on the Phase 4 / Phase 3a
 budget boundary (`SynthesizeGuards` recovers `depthwise_separable_conv` to
 `0.229 ms` at 60 s), and `bgu` GPU now beats handwritten (`0.564 ms`, `1.03x`).
+
+#### Fifth Follow-Up: General Items 1–4, Unit Test Coverage, and v10 Sweeps (2026-12)
+
+- **Item 1 (Multi-scale pyramid cuts, direct-edge TLB pruner, and Phase 3c
+  budget)**:
+  - `FusionDP.cpp`: keeps single-consumer same-octave CPU apex helpers
+    (`pyramid_octave >= 5 && <= multiscale_min_cut_bytes`) fused with their
+    consumer (`local_laplacian` subgraphs `30 → 19`).
+  - `RuleHelpers.h/.cpp` & `AnalyticalPruner.cpp`: switched
+    `propagate_tile_across_edge` from transitive
+    `compute_exact_producer_box_extents` to direct-edge
+    `compute_direct_producer_box_extents` (with transitive fallback only when no
+    direct edge matches) so upstream `ComputeRoot` downsamples do not bloat TLB
+    leaf page counts (`local_laplacian` `sg 0` went from `0/219` feasible with
+    `soft_fallback_used=true` to `176/203` feasible and `0` TLB rejections),
+    handled trivial full-extent `(co, ci)` planar channel splits while
+    preserving `Parallel`, fixed a dangling `fp` reference in
+    `evaluate_and_repair_rule3_tlb_pages`, and added progressive X-strip /
+    `tile_y` TLB repair.
+  - `TournamentSearch.cpp`: raised `large_dag` (`>= 48` nodes)
+    `phase3c_finalists` `graft_frac` from `0.58` to `0.90`.
+- **Item 2 (Compile starvation & Phase 3a fast-path guards)**:
+  - `RulePlacement.cpp`: enabled work-conserving zero-spatial-halo multi-stage
+    sliding/subtile fusion (`zero_spatial_halo`).
+  - `RuleTiling.cpp` & `RuleGenerator.cpp`: kept trailing small channels
+    (`<= 2 * reg_unroll_cap`, e.g., `c = 12` on `bgu` `line`) inner serial in
+    `select_cpu_vector_and_secondary_dims` instead of forcing outer 12x
+    recompute (`bgu` CPU `36.14 → 21.36 ms`), emitted
+    `inner_permute_non_stride1` in section 1 for multi-dim grids, and attached
+    `synthesize_fast_path_guards` onto priority CPU candidates for compact
+    (`<= 2` subgraphs, `< 10` nodes) DAGs so Phase 3a times `.specialize()` fast
+    paths directly (`depthwise_separable_conv` CPU `0.550 → 0.237 ms`).
+- **Item 3 (GPU two-level `.in().in()` register staging & channel unrolling)**:
+  - `RulePlacement.cpp`, `ScheduleGraph.cpp`, `ScheduleTree.cpp`: enabled
+    two-level `GPUShared -> MemoryType::Register` staging in
+    `try_attach_register_load_stage_in` when per-thread producer register
+    footprints fit `<= gpu_thread_local_max_bytes`, storing full N-D
+    `bound_extents` on `VirtualStageSpec` (with JSON serialization and
+    `structural_hash()`) and emitting `bound_extent` across all dims `0..N-1`.
+  - `RuleTiling.cpp`: allowed small-constant channel unrolling
+    (`specialized_back_c`) alongside `coarsen_x`/`coarsen_y` when
+    `c_ext * cx * cy <= reg_unroll_cap` (`bilateral_grid` GPU
+    `0.732 → 0.513 ms`, `depthwise_separable_conv` GPU `0.137 → 0.123 ms`).
+- **Item 4 (CPU outer work-stealing granularity)**:
+  - `RuleTiling.cpp`: refined `req_ty` when total parallel tasks
+    (`(dy / req_ty) * x_tile_trips * outer_extra_trips`) `< 2 * eff_threads` and
+    per-task ops stay `>= min_parallel_work_ops` (`max_filter` CPU
+    `1.04x → 1.14x`, `simple_blur` `1.09x → 1.26x`).
+- **Tests**: linked `TournamentSearch.cpp` into `profile_guided_test_units` and
+  added `test_direct_producer_box_tlb_and_items_1_to_4` and
+  `test_dag_analyzer_cache_and_tournament` covering `RuleHelpers`,
+  `AnalyticalPruner`, `DAGAnalyzer`, `ScheduleCache`, and `TournamentSearch`;
+  all 6 `profile_guided` CTests pass.
+
+Interleaved v10 validation sweeps (4 ABBA launches each, 30 s budget; GPU with 8
+workers, CPU with 4; "prev" is v9):
+
+| App                        | GPU PGAS (ms) | GPU vs Manual (band) | prev GPU | CPU PGAS (ms) | CPU vs Manual (band) | prev CPU |
+| :------------------------- | ------------: | -------------------: | -------: | ------------: | -------------------: | -------: |
+| `bgu`                      |         0.571 |    1.06x (0.98–1.08) |    1.03x |        21.359 |    0.49x (0.48–0.50) |    0.28x |
+| `bilateral_grid`           |         0.513 |    0.57x (0.52–0.60) |    0.39x |         5.563 |    0.63x (0.61–0.64) |    0.63x |
+| `camera_pipe`              |         1.057 |    0.43x (0.42–0.44) |    0.44x |         1.626 |    0.52x (0.52–0.53) |    0.51x |
+| `compositing`              |         0.168 |    2.78x (2.71–2.86) |    2.37x |         0.301 |    1.20x (0.99–1.72) |    0.99x |
+| `conv_layer`               |         1.550 |    0.63x (0.61–0.63) |    0.63x |        17.289 |    1.37x (1.30–1.37) |    1.31x |
+| `cuda_mat_mul`             |         0.253 |    0.80x (0.70–0.83) |    0.90x |             — |                    — |        — |
+| `depthwise_separable_conv` |         0.123 |    0.36x (0.36–0.37) |    0.30x |         0.237 |    0.57x (0.56–0.59) |    0.24x |
+| `harris`                   |         0.291 |    0.45x (0.43–0.52) |    0.45x |         0.944 |    1.36x (1.29–1.46) |    1.43x |
+| `hist`                     |         0.425 |    0.76x (0.75–0.77) |    0.70x |         2.432 |    0.71x (0.65–0.75) |    0.73x |
+| `iir_blur`                 |         1.299 |    1.65x (1.64–1.65) |    1.65x |        14.071 |    1.04x (1.01–1.18) |    1.01x |
+| `interpolate`              |         0.938 |    0.57x (0.56–0.57) |    0.58x |        24.884 |    0.42x (0.41–0.48) |    0.39x |
+| `lens_blur`                |         1.588 |    0.30x (0.29–0.32) |    0.31x |        19.279 |    0.33x (0.32–0.43) |    0.36x |
+| `local_laplacian`          |         2.285 |    0.56x (0.56–0.57) |    0.52x |        83.647 |    0.29x (0.29–0.30) |    0.33x |
+| `max_filter`               |        11.079 |    0.62x (0.61–0.63) |    0.62x |        87.292 |    1.14x (1.05–1.39) |    1.04x |
+| `nl_means`                 |        15.585 |    0.66x (0.65–0.66) |    0.73x |        45.242 |    0.95x (0.94–0.96) |    0.93x |
+| `simple_blur`              |             — |                    — |        — |         4.017 |    1.26x (1.23–1.28) |    1.09x |
+| `stencil_chain`            |         1.442 |    0.96x (0.95–0.96) |    0.97x |        10.736 |    0.58x (0.57–0.60) |    0.65x |
+| `unsharp`                  |         0.253 |    0.87x (0.86–0.89) |    0.93x |         3.464 |    0.98x (0.96–1.02) |    1.02x |
+| **GeoMean**                |               |           **0.701x** |   0.679x |               |           **0.730x** |   0.663x |

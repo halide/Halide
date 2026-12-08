@@ -1491,6 +1491,8 @@ std::vector<int64_t> compute_direct_producer_box_extents_uncached(
         producer, consumer, consumer_box_extents, pinned_by_update_lhs, full_ext, matched_out);
 }
 
+}  // namespace
+
 // Memoized `compute_direct_producer_box_extents_uncached` (see `BoxQueryCache`).
 std::vector<int64_t> compute_direct_producer_box_extents(
     const DAGInfo &dag,
@@ -1539,8 +1541,6 @@ std::vector<int64_t> compute_direct_producer_box_extents(
     }
     return res;
 }
-
-}  // namespace
 
 std::vector<int64_t> compute_exact_producer_box_extents(
     const DAGInfo &dag,

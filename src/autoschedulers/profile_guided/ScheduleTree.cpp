@@ -1700,6 +1700,11 @@ uint64_t ScheduleTree::structural_hash() const {
                 h.mix_i32(vn.reg_unroll_x);
                 h.mix_i32(vn.reg_unroll_y);
             }
+            h.mix_u64(static_cast<uint64_t>(vn.bound_extents.size()));
+            for (const BoundExtentSpec &be : vn.bound_extents) {
+                h.mix_str(be.dim_var);
+                h.mix_i32(be.extent);
+            }
         }
 
         h.mix_u64(static_cast<uint64_t>(f.specializations.size()));

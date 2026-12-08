@@ -439,8 +439,13 @@ PropagatedTileBox propagate_tile_across_edge(const DAGInfo &dag,
         if (cons_box.size() >= 2) {
             cons_box[1] = static_cast<int64_t>((std::min)(dim_extent_u64(cons_node, 1), (std::max)(uint64_t{1}, cons_ty)));
         }
-        const std::vector<int64_t> p_box =
-            compute_exact_producer_box_extents(dag, prod_node, cons_node, cons_box, fixed_rvar_extents);
+        bool direct_matched = false;
+        std::vector<int64_t> p_box = compute_direct_producer_box_extents(
+            dag, prod_node, cons_node, cons_box, fixed_rvar_extents, &direct_matched);
+        if (!direct_matched) {
+            p_box = compute_exact_producer_box_extents(
+                dag, prod_node, cons_node, cons_box, fixed_rvar_extents);
+        }
         out.nx = !p_box.empty() ? (std::min)(w_p, static_cast<uint64_t>((std::max)(int64_t{1}, p_box[0]))) : 1ULL;
         out.ny = p_box.size() >= 2 ? (std::min)(h_p, static_cast<uint64_t>((std::max)(int64_t{1}, p_box[1]))) : 1ULL;
         out.full_box = p_box;
@@ -1921,7 +1926,7 @@ bool update_split_factor_for_dim(FuncScheduleSpec &spec,
                 continue;
             }
             had_matching_split = true;
-            const int min_legal = (std::max)(2, min_child_split_factor(st, sp.inner_var));
+            const int min_legal = (std::max)(1, min_child_split_factor(st, sp.inner_var));
             const int clamped_factor = (std::max)(min_legal, new_factor);
             if ((sp.factor == old_factor || sp.factor > clamped_factor) &&
                 clamped_factor < sp.factor) {
@@ -1934,34 +1939,102 @@ bool update_split_factor_for_dim(FuncScheduleSpec &spec,
     return !had_matching_split || updated_any;
 }
 
-// Hoists an unsplit, unfused planar channel variable (`d == 2`) to outermost position in
-// `reorder_vars` across stages of `spec` to cut active TLB planes per tile. Mutates `spec`.
+// Hoists a planar channel variable (`d == 2`) to outermost position in `reorder_vars` across
+// stages of `spec` to cut active TLB planes per tile.
+// Intent & outcome: When `RuleTiling` splits a small channel axis at full extent `(co, ci, c_ext)`
+// for inner unrolling, the channel stays innermost and multiplies active TLB pages by `c_ext`.
+// Lifting either an unsplit/unfused channel or a trivial full-extent channel split to the outermost
+// loop reduces active planar TLB pages by `c_ext`x while preserving the spatial tile shape.
 bool try_hoist_planar_channel_loop(FuncScheduleSpec &spec, const FuncNode &node) {
     if (node.root_bounds.size() < 3 || spec.stages.empty()) {
         return false;
     }
     const std::string &c_var = node.root_bounds[2].var;
-    if (dim_extent_u64(node, 2) <= 1 ||
-        is_channel_hoisted_outside_spatial_tile(node, spec, c_var)) {
+    const uint64_t c_ext = dim_extent_u64(node, 2);
+    if (c_ext <= 1 || is_channel_hoisted_outside_spatial_tile(node, spec, c_var)) {
         return false;
     }
 
     bool changed = false;
     for (auto &st : spec.stages) {
-        bool split_or_fused = false;
-        for (const auto &sp : st.splits) {
-            if (sp.old_var == c_var || sp.outer_var == c_var || sp.inner_var == c_var) {
-                split_or_fused = true;
-                break;
-            }
-        }
+        // Check if `c_var` is fused or has a non-trivial partial split.
+        bool fused = false;
         for (const auto &fu : st.fuses) {
             if (fu.var1 == c_var || fu.var2 == c_var || fu.fused_var == c_var) {
-                split_or_fused = true;
+                fused = true;
                 break;
             }
         }
-        if (split_or_fused) {
+        if (fused) {
+            continue;
+        }
+
+        int full_split_idx = -1;
+        bool complex_split = false;
+        for (size_t si = 0; si < st.splits.size(); ++si) {
+            const auto &sp = st.splits[si];
+            if (sp.old_var == c_var || sp.outer_var == c_var || sp.inner_var == c_var) {
+                if (sp.old_var == c_var && static_cast<uint64_t>(sp.factor) >= c_ext &&
+                    full_split_idx < 0) {
+                    full_split_idx = static_cast<int>(si);
+                } else {
+                    complex_split = true;
+                    break;
+                }
+            }
+        }
+        if (complex_split) {
+            continue;
+        }
+
+        if (full_split_idx >= 0) {
+            const std::string co = st.splits[full_split_idx].outer_var;
+            const std::string ci = st.splits[full_split_idx].inner_var;
+            // Only rewrite when `co`/`ci` are not referenced by downstream splits/fuses.
+            bool ref_elsewhere = false;
+            for (size_t si = 0; si < st.splits.size(); ++si) {
+                if (static_cast<int>(si) != full_split_idx &&
+                    (st.splits[si].old_var == co || st.splits[si].old_var == ci)) {
+                    ref_elsewhere = true;
+                    break;
+                }
+            }
+            for (const auto &fu : st.fuses) {
+                if (fu.var1 == co || fu.var2 == co || fu.var1 == ci || fu.var2 == ci) {
+                    ref_elsewhere = true;
+                    break;
+                }
+            }
+            if (ref_elsewhere) {
+                continue;
+            }
+            bool co_was_parallel = false;
+            for (const LoopBinding &b : st.bindings) {
+                if (b.var == co && b.annotation == LoopAnnotation::Parallel) {
+                    co_was_parallel = true;
+                    break;
+                }
+            }
+            st.splits.erase(st.splits.begin() + full_split_idx);
+            st.bindings.erase(
+                std::remove_if(st.bindings.begin(), st.bindings.end(),
+                               [&](const LoopBinding &b) { return b.var == co || b.var == ci; }),
+                st.bindings.end());
+            st.reorder_vars.erase(
+                std::remove_if(st.reorder_vars.begin(), st.reorder_vars.end(),
+                               [&](const std::string &v) { return v == co || v == ci; }),
+                st.reorder_vars.end());
+            if (co_was_parallel && !st.reorder_vars.empty()) {
+                const std::string &outer_spatial = st.reorder_vars.back();
+                const bool has_par = std::any_of(
+                    st.bindings.begin(), st.bindings.end(),
+                    [](const LoopBinding &b) { return b.annotation == LoopAnnotation::Parallel; });
+                if (!has_par) {
+                    st.bindings.push_back({outer_spatial, LoopAnnotation::Parallel, false});
+                }
+            }
+            st.reorder_vars.push_back(c_var);
+            changed = true;
             continue;
         }
 
@@ -2192,6 +2265,7 @@ bool evaluate_and_repair_rule3_tlb_pages(ScheduleTree &candidate,
 
         if (pages > tlb_budget && try_hoist_planar_channel_loop(*spec, node)) {
             mutated = true;
+            plan = compute_subgraph_footprints(candidate, dag, trace, sg, hw);
             const auto &updated_fp = plan.by_func.at(f_idx);
             pages = compute_root_active_tlb_pages(
                 f_idx, updated_fp.tile_x, updated_fp.tile_y, candidate, dag, sg, plan, page_size);
@@ -2202,12 +2276,20 @@ bool evaluate_and_repair_rule3_tlb_pages(ScheduleTree &candidate,
             const uint64_t elem_b = (std::max)(uint64_t{1},
                                                bytes_per_point_u64(node) / static_cast<uint64_t>((std::max)(1, node.num_tuple_elements)));
             const int page_elems = (std::max)(nat_lanes, static_cast<int>(page_size / elem_b));
-            if (try_inject_x_strip_split_for_tlb(*spec, node, candidate, page_elems)) {
-                mutated = true;
-                plan = compute_subgraph_footprints(candidate, dag, trace, sg, hw);
-                const auto &updated_fp = plan.by_func.at(f_idx);
-                pages = compute_root_active_tlb_pages(
-                    f_idx, updated_fp.tile_x, updated_fp.tile_y, candidate, dag, sg, plan, page_size);
+            // Progressively narrow X strip width (`page_elems`, `/2`, `/4`, min `2 * nat_lanes`)
+            // when a single page-wide strip across deep multi-buffer pyramids still exceeds `tlb_budget`.
+            for (int div : {1, 2, 4}) {
+                if (pages <= tlb_budget) {
+                    break;
+                }
+                const int target_tx = (std::max)(nat_lanes * 2, page_elems / div);
+                if (try_inject_x_strip_split_for_tlb(*spec, node, candidate, target_tx)) {
+                    mutated = true;
+                    plan = compute_subgraph_footprints(candidate, dag, trace, sg, hw);
+                    const auto &updated_fp = plan.by_func.at(f_idx);
+                    pages = compute_root_active_tlb_pages(
+                        f_idx, updated_fp.tile_x, updated_fp.tile_y, candidate, dag, sg, plan, page_size);
+                }
             }
         }
 
@@ -2218,6 +2300,25 @@ bool evaluate_and_repair_rule3_tlb_pages(ScheduleTree &candidate,
                 << "' touches " << pages << " active pages > 0.80 * tlb_entries ("
                 << tlb_budget << " pages)";
             *reject_reason = oss.str();
+            if (aslog::aslog_level() >= 2) {
+                std::map<int, std::pair<uint64_t, uint64_t>> dbg_leaves;
+                uint64_t dbg_ext = 0;
+                std::unordered_set<int> dbg_vis;
+                const auto &dbg_fp = plan.by_func.at(f_idx);
+                collect_active_read_leaves(f_idx, dbg_fp.tile_x, dbg_fp.tile_y, candidate, dag,
+                                           &dbg_leaves, &dbg_ext, &dbg_vis);
+                aslog(2) << "ProfileGuided [Rule3]: " << *reject_reason
+                         << " (tx=" << dbg_fp.tile_x << ", ty=" << dbg_fp.tile_y
+                         << ", leaves=" << dbg_leaves.size() << ")\n";
+                for (const auto &[lp, lb] : dbg_leaves) {
+                    const FuncScheduleSpec *lps = find_spec(candidate, dag.nodes[lp]);
+                    const uint64_t alloc_b = plan.by_func.count(lp) ? plan.by_func.at(lp).alloc_bytes : 0ULL;
+                    aslog(2) << "   leaf=" << dag.nodes[lp].name
+                             << " box=" << lb.first << "x" << lb.second
+                             << " place=" << (lps ? static_cast<int>(lps->placement) : -1)
+                             << " alloc=" << alloc_b << "\n";
+                }
+            }
             return false;
         }
         if (mutated) {

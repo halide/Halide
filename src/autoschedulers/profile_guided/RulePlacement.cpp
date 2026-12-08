@@ -1065,100 +1065,6 @@ void try_upgrade_to_gpu_shared_async(const FuncNode &node,
     }
 }
 
-// Extension 1 (Two-Level `.in().in()` Shared -> Register Vector Staging).
-// Approach: Attaches `stage_loads_in_registers` onto a `GPUShared`/`Stack` `.in()` panel when either:
-//   (a) an associative reduction `cnode` has an inner unrolled `RVar` split `pg_ri` (`factor` in {2, 4})
-//       indexing `node`'s contiguous dimension 0 (`pg_ro` scope), or
-//   (b) a coarsened pure stencil consumer (`unroll_factor >= 4` on Stage 0) reads an overlapping
-//       2D stencil window (`span_x >= 3 && span_y >= 3`) inside its `GPUThread` loop.
-void try_attach_register_load_stage_in(const FuncNode &node,
-                                       const FuncNode &cnode,
-                                       const FuncScheduleSpec &cspec,
-                                       const GrammarTuningConfig &gtune,
-                                       VirtualStageSpec &ss) {
-    if (!gtune.enable_two_level_in_staging || ss.kind != VirtualNodeKind::WrapEdge ||
-        node.num_tuple_elements != 1) {
-        return;
-    }
-    // On GPU, `pg_in` ALREADY resides in on-chip `GPUShared`/`GPUSharedAsync` SRAM (4-cycle `LDS`
-    // directly into registers); creating a second `.in(cons)` buffer inside `GPUThread`/`GPULane`
-    // without full N-D `bound_extent` + `MemoryType::Register` spills per-thread arrays to `.local`
-    // DRAM AND blocks `.compute_with` between paired operand panels (`A.in()` + `B.in()`).
-    if (ss.memory_type == MemoryType::GPUShared || ss.memory_type == MemoryType::GPUSharedAsync) {
-        return;
-    }
-    bool rvar_indexes_dim0 = false;
-    bool has_2d_stencil_window = false;
-    for (const EdgeFootprint &ef : cnode.incoming_edges) {
-        if (ef.producer_name != node.name) {
-            continue;
-        }
-        if (ef.binds_rvar_to_pure_dim &&
-            !ef.stencil_span_per_dim.empty() && ef.stencil_span_per_dim[0] >= 4) {
-            rvar_indexes_dim0 = true;
-        }
-        if (ef.stencil_span_per_dim.size() >= 2 &&
-            ef.stencil_span_per_dim[0] >= 3 && ef.stencil_span_per_dim[1] >= 3) {
-            has_2d_stencil_window = true;
-        }
-    }
-    const std::string eff_anchor_fn = ss.effective_anchor_func();
-    if (rvar_indexes_dim0) {
-        for (const StageScheduleSpec &cst : cspec.stages) {
-            if (cst.stage_index < 1) {
-                continue;
-            }
-            for (const SplitDirective &sp : cst.splits) {
-                if (!sp.is_rvar || (sp.factor != 2 && sp.factor != 4)) {
-                    continue;
-                }
-                bool ri_unrolled = false;
-                for (const LoopBinding &lb : cst.bindings) {
-                    if (lb.var == sp.inner_var && lb.annotation == LoopAnnotation::Unroll) {
-                        ri_unrolled = true;
-                        break;
-                    }
-                }
-                if (ri_unrolled &&
-                    (eff_anchor_fn != cnode.name || sp.outer_var != ss.compute_at_var)) {
-                    ss.stage_loads_in_registers = true;
-                    ss.reg_compute_at_var = sp.outer_var;
-                    ss.reg_vec_lanes = sp.factor;
-                    ss.reg_unroll_x = 1;
-                    ss.reg_unroll_y = 1;
-                    return;
-                }
-            }
-        }
-    }
-    if (has_2d_stencil_window && cspec.unroll_factor >= 4 && cnode.stages.size() == 1 &&
-        !cspec.stages.empty() &&
-        (ss.memory_type == MemoryType::GPUShared || ss.memory_type == MemoryType::GPUSharedAsync)) {
-        const StageScheduleSpec &st0 = cspec.stages[0];
-        std::string inner_thread_var;
-        for (const std::string &rv : st0.reorder_vars) {
-            for (const LoopBinding &lb : st0.bindings) {
-                if (lb.var == rv && (lb.annotation == LoopAnnotation::GPUThread ||
-                                     lb.annotation == LoopAnnotation::GPULane)) {
-                    inner_thread_var = rv;
-                    break;
-                }
-            }
-            if (!inner_thread_var.empty()) {
-                break;
-            }
-        }
-        if (!inner_thread_var.empty() && inner_thread_var != ss.compute_at_var) {
-            const int elem_b = (std::max)(1, widest_output_type(node).bytes());
-            ss.stage_loads_in_registers = true;
-            ss.reg_compute_at_var = inner_thread_var;
-            ss.reg_vec_lanes = (elem_b <= 4) ? 2 : 1;
-            ss.reg_unroll_x = 1;
-            ss.reg_unroll_y = 1;
-        }
-    }
-}
-
 // Extracts per-thread consumer subtile extents and tracks which dimensions have compile-time
 // constant upper bounds (`root_bounds[d].is_constant` or split/bound by a constant factor).
 void compute_gpu_per_thread_consumer_box(const FuncNode &cnode,
@@ -1231,6 +1137,125 @@ void compute_gpu_per_thread_consumer_box(const FuncNode &cnode,
                 c_dim_const_out[d] = true;
                 break;
             }
+        }
+    }
+}
+
+// Extension 1 (Two-Level `.in().in()` Shared/Stack -> Register Vector Staging).
+// Intent & outcome: Attaches `stage_loads_in_registers` onto a `WrapEdge` (`Stack` on CPU, or
+//   unpaired `GPUShared`/`GPUSharedAsync` on GPU when full N-D `bound_extent` fits within
+//   `gpu_thread_local_max_bytes`) whenever an associative reduction `cnode` has an inner unrolled
+//   `RVar` split (`factor` in {2, 4}) indexing `node`'s contiguous dimension 0, enabling vectorized
+//   `GPUShared -> Register` loads without `.local` spills.
+void try_attach_register_load_stage_in(const DAGInfo &dag,
+                                       const FuncNode &node,
+                                       const FuncNode &cnode,
+                                       const FuncScheduleSpec &cspec,
+                                       const std::vector<int64_t> &c_outer_box,
+                                       const GPUCandidateConfig &gpu_cfg,
+                                       const GrammarTuningConfig &gtune,
+                                       VirtualStageSpec &ss) {
+    if (!gtune.enable_two_level_in_staging || ss.kind != VirtualNodeKind::WrapEdge ||
+        node.num_tuple_elements != 1 || !ss.compute_with_peer_func.empty()) {
+        return;
+    }
+    const bool is_gpu_sh =
+        (ss.memory_type == MemoryType::GPUShared || ss.memory_type == MemoryType::GPUSharedAsync);
+    bool rvar_indexes_dim0 = false;
+    bool has_2d_stencil_window = false;
+    for (const EdgeFootprint &ef : cnode.incoming_edges) {
+        if (ef.producer_name != node.name) {
+            continue;
+        }
+        if (ef.binds_rvar_to_pure_dim &&
+            !ef.stencil_span_per_dim.empty() && ef.stencil_span_per_dim[0] >= 4) {
+            rvar_indexes_dim0 = true;
+        }
+        if (ef.stencil_span_per_dim.size() >= 2 &&
+            ef.stencil_span_per_dim[0] >= 3 && ef.stencil_span_per_dim[1] >= 3) {
+            has_2d_stencil_window = true;
+        }
+    }
+    const std::string eff_anchor_fn = ss.effective_anchor_func();
+    if (rvar_indexes_dim0) {
+        for (const StageScheduleSpec &cst : cspec.stages) {
+            if (cst.stage_index < 1) {
+                continue;
+            }
+            for (const SplitDirective &sp : cst.splits) {
+                if (!sp.is_rvar || (sp.factor != 2 && sp.factor != 4)) {
+                    continue;
+                }
+                bool ri_unrolled = false;
+                for (const LoopBinding &lb : cst.bindings) {
+                    if (lb.var == sp.inner_var && lb.annotation == LoopAnnotation::Unroll) {
+                        ri_unrolled = true;
+                        break;
+                    }
+                }
+                if (ri_unrolled &&
+                    (eff_anchor_fn != cnode.name || sp.outer_var != ss.compute_at_var)) {
+                    if (is_gpu_sh) {
+                        if (node.root_bounds.size() > 4 || c_outer_box.empty()) {
+                            return;
+                        }
+                        std::vector<int64_t> c_tbox;
+                        std::vector<bool> c_dim_const;
+                        compute_gpu_per_thread_consumer_box(
+                            cnode, cspec, c_outer_box, gpu_cfg, c_tbox, c_dim_const);
+                        std::map<std::string, int64_t> fixed_rv = {{sp.old_var, static_cast<int64_t>(sp.factor)}};
+                        const std::vector<int64_t> reg_box = compute_exact_producer_box_extents(
+                            dag, node, cnode, c_tbox, &fixed_rv);
+                        const uint64_t reg_bytes = compute_box_bytes(node, reg_box);
+                        if (reg_box.empty() || reg_box[0] < sp.factor ||
+                            reg_bytes == 0 ||
+                            reg_bytes > static_cast<uint64_t>(gtune.gpu_thread_local_max_bytes)) {
+                            return;
+                        }
+                        ss.bound_extents.clear();
+                        for (size_t d = 0; d < reg_box.size() && d < node.root_bounds.size(); ++d) {
+                            ss.bound_extents.push_back(BoundExtentSpec{
+                                node.root_bounds[d].var,
+                                static_cast<int>((std::max)(int64_t{1}, reg_box[d]))});
+                        }
+                        ss.reg_unroll_x = static_cast<int>((std::max)(int64_t{1}, reg_box[0] / sp.factor));
+                        ss.reg_unroll_y = reg_box.size() >= 2 ? static_cast<int>((std::max)(int64_t{1}, reg_box[1])) : 1;
+                    } else {
+                        ss.reg_unroll_x = 1;
+                        ss.reg_unroll_y = 1;
+                    }
+                    ss.stage_loads_in_registers = true;
+                    ss.reg_compute_at_var = sp.outer_var;
+                    ss.reg_vec_lanes = sp.factor;
+                    return;
+                }
+            }
+        }
+    }
+    if (!is_gpu_sh && has_2d_stencil_window && cspec.unroll_factor >= 4 && cnode.stages.size() == 1 &&
+        !cspec.stages.empty() &&
+        (ss.memory_type == MemoryType::GPUShared || ss.memory_type == MemoryType::GPUSharedAsync)) {
+        const StageScheduleSpec &st0 = cspec.stages[0];
+        std::string inner_thread_var;
+        for (const std::string &rv : st0.reorder_vars) {
+            for (const LoopBinding &lb : st0.bindings) {
+                if (lb.var == rv && (lb.annotation == LoopAnnotation::GPUThread ||
+                                     lb.annotation == LoopAnnotation::GPULane)) {
+                    inner_thread_var = rv;
+                    break;
+                }
+            }
+            if (!inner_thread_var.empty()) {
+                break;
+            }
+        }
+        if (!inner_thread_var.empty() && inner_thread_var != ss.compute_at_var) {
+            const int elem_b = (std::max)(1, widest_output_type(node).bytes());
+            ss.stage_loads_in_registers = true;
+            ss.reg_compute_at_var = inner_thread_var;
+            ss.reg_vec_lanes = (elem_b <= 4) ? 2 : 1;
+            ss.reg_unroll_x = 1;
+            ss.reg_unroll_y = 1;
         }
     }
 }
@@ -1366,7 +1391,8 @@ void place_producer_on_gpu_lattice(PlacementState &state,
                         node, const_ref_node, PlacementKind::ComputeInline, rvar_cand.box_extents,
                         target, eff_gpu_cfg, gtune, vn);
                     try_attach_register_load_stage_in(
-                        node, cnode, tree.funcs[cnode.topo_index], gtune, vn);
+                        dag, node, cnode, tree.funcs[cnode.topo_index],
+                        state.outer_box_of[cnode.topo_index], eff_gpu_cfg, gtune, vn);
                     spec.virtual_nodes.push_back(std::move(vn));
                     state.active_shared_per_root[common_root_host] += rvar_cand.box_bytes;
                     return;
@@ -1664,7 +1690,8 @@ void place_producer_on_gpu_lattice(PlacementState &state,
                 node, *anchor_node, spec.placement, prop_outer_box,
                 target, eff_gpu_cfg, gtune, vn);
             try_attach_register_load_stage_in(
-                node, cnode, tree.funcs[cnode.topo_index], gtune, vn);
+                dag, node, cnode, tree.funcs[cnode.topo_index],
+                state.outer_box_of[cnode.topo_index], eff_gpu_cfg, gtune, vn);
             spec.virtual_nodes.push_back(std::move(vn));
             state.active_shared_per_root[common_root_host] += outer_box_bytes;
         }
@@ -1849,12 +1876,16 @@ void place_producer_on_cpu_lattice(PlacementState &state,
     const uint64_t yi_trips = (yi_pos > par_pos && yi_pos < static_cast<int>(lcp.size())) ?
                                   static_cast<uint64_t>((std::max)(int64_t{1}, lcp[yi_pos].trip_count_est)) :
                                   uint64_t{1};
+    const bool zero_spatial_halo =
+        (max_outgoing_stencil_span(dag, node, 0) <= 1 &&
+         max_outgoing_stencil_span(dag, node, 1) <= 1);
     const bool work_conserving_multistage =
         (read_sites.size() == 1 && !any_outgoing_edge_has_gather(dag, node) &&
-         yi_row_bytes < outer_box_bytes &&
-         static_cast<double>(yi_trips) * static_cast<double>(yi_row_bytes) <=
-             gtune.rvar_fusion_max_recompute_ratio *
-                 static_cast<double>((std::max)(uint64_t{1}, outer_box_bytes)));
+         (zero_spatial_halo ||
+          (yi_row_bytes < outer_box_bytes &&
+           static_cast<double>(yi_trips) * static_cast<double>(yi_row_bytes) <=
+               gtune.rvar_fusion_max_recompute_ratio *
+                   static_cast<double>((std::max)(uint64_t{1}, outer_box_bytes)))));
     const bool can_subtile_func = (num_func_stages(node) <= 1) ||
                                   (read_sites.size() == 1 && all_outgoing_edges_pointwise(dag, node)) ||
                                   work_conserving_multistage;
@@ -1976,8 +2007,11 @@ void place_producer_on_cpu_lattice(PlacementState &state,
          (yi_prod_box[1] >= 2 || max_span_y >= 2));
     const uint64_t eff_yi_l2_bytes = has_vertical_overlap ? ring_bytes : yi_row_bytes;
     const uint64_t eff_yi_l1_bytes = has_vertical_overlap ? steady_ring_l1_bytes : yi_row_bytes;
+    const bool zero_halo_multistage_stack =
+        (zero_spatial_halo && num_func_stages(node) >= 4 && read_sites.size() == 1 &&
+         !any_outgoing_edge_has_gather(dag, node) && yi_row_bytes <= state.budgets.stack_budget);
     const bool sliding_fits_segment =
-        (eff_yi_l2_bytes < outer_box_bytes &&
+        ((eff_yi_l2_bytes < outer_box_bytes || zero_halo_multistage_stack) &&
          state.active_l2_per_root[common_root_host] + eff_yi_l2_bytes <= state.budgets.l2_budget &&
          (state.active_sliding_l1_per_root[common_root_host] == 0 ||
           state.active_sliding_l1_per_root[common_root_host] + eff_yi_l1_bytes <=

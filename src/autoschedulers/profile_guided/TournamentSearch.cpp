@@ -1742,8 +1742,8 @@ FinalistSelectionResult evaluate_grafted_finalists(
     if (!finalists_batch.empty() && !timer.expired(0.5)) {
         const bool need_whole_dag_profile =
             best_profile_metrics.empty() && !target.has_gpu_feature() && (dag.nodes.size() < 22);
-        const double graft_frac = large_dag ? 0.58 : 0.70;
-        const double graft_budget = (std::max)(2.0, (timer.remaining_sec() - 0.6) * graft_frac);
+        const double graft_frac = large_dag ? 0.90 : 0.70;
+        const double graft_budget = (std::max)(2.0, (timer.remaining_sec() - 0.5) * graft_frac);
         const double t_gf0 = timer.elapsed_sec();
         std::vector<CandidateRunResult> graft_results = evaluate_candidates_batch(
             pipeline, finalists_batch, dag, target, hw, options,

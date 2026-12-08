@@ -203,6 +203,13 @@ std::vector<int> synthesize_rfactor_splits(int64_t rvar_extent,
 // 5. Exact producer box extents via Halide's Internal::box_required over consumer loop intervals,
 //    accounting for multi-stage update LHS domains (BoundsInference union invariant) and optional
 //    enclosing consumer `RVar` slice bounds (`fixed_rvar_extents`).
+std::vector<int64_t> compute_direct_producer_box_extents(
+    const DAGInfo &dag,
+    const FuncNode &producer,
+    const FuncNode &consumer,
+    const std::vector<int64_t> &consumer_box_extents,
+    const std::map<std::string, int64_t> *fixed_rvar_extents = nullptr,
+    bool *matched_out = nullptr);
 std::vector<int64_t> compute_exact_producer_box_extents(
     const DAGInfo &dag,
     const FuncNode &producer,
