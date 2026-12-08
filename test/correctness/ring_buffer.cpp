@@ -409,6 +409,236 @@ int main(int argc, char **argv) {
         });
     }
 
+    // Async ring-buffered producer with an update definition.
+    {
+        Func producer("producer"), consumer("consumer");
+        Var x, y, xo, yo, xi, yi;
+        RDom r(0, 3);
+
+        producer(x, y) = x + y;
+        producer(x, y) += r;
+        consumer(x, y) = producer(x, y) * 2;
+
+        consumer
+            .compute_root()
+            .tile(x, y, xo, yo, xi, yi, 16, 16, TailStrategy::RoundUp);
+        producer
+            .compute_at(consumer, xo)
+            .hoist_storage(consumer, yo)
+            .ring_buffer(2)
+            .async();
+
+        Buffer<int> out = consumer.realize({128, 128});
+
+        out.for_each_element([&](int x, int y) {
+            int correct = 2 * (x + y + 3);
+            if (out(x, y) != correct) {
+                printf("out(%d, %d) = %d instead of %d\n",
+                       x, y, out(x, y), correct);
+                exit(1);
+            }
+        });
+    }
+
+    // Async producers with ring buffers of various sizes.
+    for (int ring : {1, 3}) {
+        Func producer("producer"), consumer("consumer");
+        Var x, y, xo, yo, xi, yi;
+
+        producer(x, y) = x + y;
+        consumer(x, y) = producer(x - 1, y) + producer(x + 1, y);
+
+        consumer
+            .compute_root()
+            .tile(x, y, xo, yo, xi, yi, 4, 4, TailStrategy::RoundUp);
+        producer
+            .compute_at(consumer, xo)
+            .hoist_storage(consumer, yo)
+            .ring_buffer(ring)
+            .async();
+
+        for (int i = 0; i < 20; i++) {
+            Buffer<int> out = consumer.realize({128, 128});
+
+            out.for_each_element([&](int x, int y) {
+                int correct = 2 * (x + y);
+                if (out(x, y) != correct) {
+                    printf("ring_buffer(%d): out(%d, %d) = %d instead of %d\n",
+                           ring, x, y, out(x, y), correct);
+                    exit(1);
+                }
+            });
+        }
+    }
+
+    // An async producer nested inside an async ring-buffered producer.
+    {
+        Func inner("inner"), producer("producer"), consumer("consumer");
+        Var x, y, yo, yi;
+
+        inner(x, y) = x + y;
+        producer(x, y) = inner(x, y + 1);
+        consumer(x, y) = producer(x - 1, y - 1);
+
+        consumer.compute_root().split(y, yo, yi, 2);
+        producer
+            .compute_at(consumer, yo)
+            .hoist_storage_root()
+            .ring_buffer(1)
+            .async();
+        inner
+            .compute_at(producer, y)
+            .store_at(consumer, yo)
+            .async();
+
+        Buffer<int> out = consumer.realize({16, 16});
+
+        out.for_each_element([&](int x, int y) {
+            int correct = x + y - 1;
+            if (out(x, y) != correct) {
+                printf("out(%d, %d) = %d instead of %d\n",
+                       x, y, out(x, y), correct);
+                exit(1);
+            }
+        });
+    }
+
+    // An async ring-buffered producer whose footprint shrinks on the last
+    // iteration. The ring slots must not overlap.
+    {
+        Func producer("producer"), consumer("consumer");
+        Var x, y, yo, yi;
+
+        producer(x, y) = x + y;
+        consumer(x, y) = producer(x, y) + producer(x, y + 3);
+
+        consumer.compute_root().split(y, yo, yi, 3, TailStrategy::GuardWithIf);
+        producer
+            .compute_at(consumer, yo)
+            .hoist_storage_root()
+            .ring_buffer(3)
+            .async();
+
+        for (int i = 0; i < 20; i++) {
+            Buffer<int> out = consumer.realize({16, 5});
+
+            out.for_each_element([&](int x, int y) {
+                int correct = 2 * (x + y) + 3;
+                if (out(x, y) != correct) {
+                    printf("out(%d, %d) = %d instead of %d\n",
+                           x, y, out(x, y), correct);
+                    exit(1);
+                }
+            });
+        }
+    }
+
+    {
+        // Ring buffer with no loops between the hoisted storage and the compute_at level.
+        Func f0("f0"), f3("f3"), f4("f4"), f6("f6");
+        Var x("x"), y("y");
+        f0(x, y) = x + 2 * y;
+        f3(x, y) = f0(x, y);
+        f4(x, y) = f3(x, y - 1);
+        f6(x, y) = f4(x, y - 1);
+
+        f4.compute_at(f6, y);
+        f3.compute_at(f4, y).hoist_storage(f6, y).ring_buffer(2);
+        f0.compute_root();
+
+        Buffer<int> out = f6.realize({16, 8});
+        out.for_each_element([&](int x, int y) {
+            int correct = x + 2 * (y - 2);
+            if (out(x, y) != correct) {
+                printf("out(%d, %d) = %d instead of %d\n",
+                       x, y, out(x, y), correct);
+                exit(1);
+            }
+        });
+    }
+
+    // An async ring-buffered producer computed inside a guarded loop that
+    // only runs one iteration in four. Consecutive realizations must use
+    // distinct slots.
+    {
+        Func producer("producer"), mid("mid"), consumer("consumer");
+        Var x, y, yo, yi;
+
+        producer(x, y) = x + y;
+        mid(x, y) = producer(x - 1, y) + producer(x + 1, y);
+        consumer(x, y) = mid(x, y);
+
+        mid.compute_at(consumer, y).split(y, yo, yi, 4, TailStrategy::GuardWithIf);
+        producer.compute_at(mid, yi).hoist_storage_root().ring_buffer(2).async();
+
+        for (int i = 0; i < 20; i++) {
+            Buffer<int> out = consumer.realize({128, 128});
+
+            out.for_each_element([&](int x, int y) {
+                int correct = 2 * (x + y);
+                if (out(x, y) != correct) {
+                    printf("out(%d, %d) = %d instead of %d\n",
+                           x, y, out(x, y), correct);
+                    exit(1);
+                }
+            });
+        }
+    }
+
+    // An async ring-buffered producer computed inside a loop whose min shifts
+    // back on the last outer iteration.
+    {
+        Func producer("producer"), mid("mid"), consumer("consumer");
+        Var x, y, yo, yi;
+
+        producer(x, y) = x + y;
+        mid(x, y) = producer(x - 1, y) + producer(x + 1, y);
+        consumer(x, y) = mid(x, y);
+
+        consumer.split(y, yo, yi, 3, TailStrategy::ShiftInwards);
+        mid.compute_at(consumer, yo);
+        producer.compute_at(mid, y).hoist_storage_root().ring_buffer(2).async();
+
+        for (int i = 0; i < 20; i++) {
+            Buffer<int> out = consumer.realize({128, 128});
+
+            out.for_each_element([&](int x, int y) {
+                int correct = 2 * (x + y);
+                if (out(x, y) != correct) {
+                    printf("out(%d, %d) = %d instead of %d\n",
+                           x, y, out(x, y), correct);
+                    exit(1);
+                }
+            });
+        }
+    }
+
+    // An async ring-buffered producer computed inside an async consumer.
+    {
+        Func producer("producer"), mid("mid"), consumer("consumer");
+        Var x, y, yo, yi;
+
+        producer(x, y) = x + y;
+        mid(x, y) = producer(x, y - 1) * 2;
+        consumer(x, y) = mid(x + 1, y + 1);
+
+        mid.compute_at(consumer, x).async();
+        producer.compute_at(mid, y).hoist_storage_root().ring_buffer(2).async();
+
+        for (int i = 0; i < 20; i++) {
+            Buffer<int> out = consumer.realize({32, 32});
+
+            out.for_each_element([&](int x, int y) {
+                int correct = 2 * (x + y + 1);
+                if (out(x, y) != correct) {
+                    printf("out(%d, %d) = %d instead of %d\n",
+                           x, y, out(x, y), correct);
+                    exit(1);
+                }
+            });
+        }
+    }
+
     printf("Success!\n");
     return 0;
 }
