@@ -322,6 +322,11 @@ ______________________________________________________________________
 
 ## 3. Benchmark Results Across `apps/`
 
+These are the v2 sweeps, kept for history; some apps were ranked on under-sized
+harness inputs (Section 6.3). Current CPU figures are in
+[Section 7.6](#76-recompute-or-store-recomputeorstore) (`0.881x` GeoMean vs
+handwritten).
+
 All benchmarks were compiled ahead-of-time via `scripts/eval_apps.py` and
 executed strictly sequentially via `RunGenMain` (`--benchmarks=all`).
 
@@ -751,6 +756,13 @@ ______________________________________________________________________
 ## 5. Summary & Roofline Analysis vs. Handwritten Schedules
 
 ### Current Assessment
+
+As of Section 7.6 (CPU, 30 s budget, 4 ABBA launches): **`0.881x`** GeoMean vs
+handwritten, 17/17 complete, 6 wins (`bgu` 1.27x, `compositing` 1.08x,
+`conv_layer` 1.37x, `harris` 1.40x, `max_filter` 1.39x, `simple_blur` 1.22x).
+Largest gaps: `lens_blur` 0.33x, `camera_pipe` 0.50x, `bilateral_grid` 0.63x,
+`depthwise_separable_conv` 0.63x, `hist` 0.69x. The v2 figures below predate the
+harness input fix (Section 6.3).
 
 With the 5-module PGAS v2 architecture, PGAS achieves **`100%` (`34/34`)
 end-to-end reliability** across CPU and GPU with **zero offline training**,
