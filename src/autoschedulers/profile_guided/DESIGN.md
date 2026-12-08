@@ -237,12 +237,13 @@ ______________________________________________________________________
 - **Choice**:
   1. Execute untrusted candidates in `halide_pgas_worker --serve` processes
      (`WorkerPool.h/.cpp`): a pool of `parallel_compile_workers` (default 0 =
-     auto: half the physical cores for GPU targets, a quarter for CPU targets,
-     whose candidates are timed on all cores right after compile bursts; on a
-     16-core host 8 concurrent compiles made `harris` CPU measurements of the
-     same tree vary 1.15–1.97 ms and the search settle 1.7x slower; the cap is
-     half the physical cores) persistent children per autoscheduling run,
-     spawned via `CreateProcess` + kill-on-close Job Objects
+     auto: half the physical cores for GPU targets, a quarter for CPU targets;
+     on a 16-core host 8 concurrent compiles left the `harris` CPU search 1.7x
+     slower in 3/5 runs versus 0/5 with 4, an empirical choice: a direct test
+     timing a fixed binary after 0/2/4/8 cores of load showed no load
+     dependence, and `harris` is bimodal per launch (0.82 vs 1.75 ms)
+     regardless; the cap is half the physical cores) persistent children per
+     autoscheduling run, spawned via `CreateProcess` + kill-on-close Job Objects
      (`JOB_OBJECT_LIMIT_PROCESS_MEMORY`) on Windows and `fork`/`execv` +
      `setrlimit` on POSIX, each talking to the plugin over its stdin/stdout with
      length-prefixed frames (`WorkerProtocol.h`: `LOAD`/`EVAL`/`GO`/`SKIP` ->

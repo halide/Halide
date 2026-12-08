@@ -958,9 +958,9 @@ fails (`depthwise_separable_conv` CPU, below).
 4. The `>2x` vs. handwritten goal is not met: after the second follow-up below,
    paired GeoMean is CPU `0.719x` and GPU `0.651x`; handwritten schedules still
    win on 12/17 CPU and 15/17 GPU apps.
-5. **Next** (details in the second follow-up below): confirm that
-   concurrent-compile load is what makes CPU timing noisy and, if so, replace
-   the fixed CPU worker fraction with a cached `HardwareProfile` calibration;
+5. **Next** (details in the second follow-up below): find the per-launch state
+   that makes `harris` CPU bimodal (0.82 vs 1.75 ms) and make measurement robust
+   to it (e.g. detect disagreement between two launches of the incumbent);
    compile-bound search (gap 2: `bgu` CPU candidates still take ~22 s to
    compile); item 3 / spike S2.
 
@@ -1060,13 +1060,21 @@ remaining differences between sweeps (same code, different runs):
   runs but made CPU timing noisier: the same `harris` tree measured 1.15–1.97 ms
   across runs (1.23–1.27 ms with 4 workers), so Phase 4 started from the wrong
   incumbent or stopped early and settled at 1.17–1.47 ms in 3/5 runs (4 workers:
-  0.79–0.93 ms in 5/5). Every other worker is suspended during timing, so the
-  likely cause is thermal/clock state after denser compile bursts; CPU
-  benchmarks use all cores, GPU benchmarks do not.
-  `search.parallel_compile_workers` now defaults to 0 = auto: half the physical
-  cores for GPU targets, a quarter for CPU targets (capped at half). With 4 CPU
-  workers, `depthwise_separable_conv` still found its guarded tree (0.217 ms)
-  once Phase 2 and the bound fix were in.
+  0.79–0.93 ms in 5/5). `search.parallel_compile_workers` now defaults to 0 =
+  auto: half the physical cores for GPU targets, a quarter for CPU targets
+  (capped at half); this is an empirical choice. With 4 CPU workers,
+  `depthwise_separable_conv` still found its guarded tree (0.217 ms) once Phase
+  2 and the bound fix were in.
+- **CPU timing noise is not compile load**: timing the shipped `harris` RunGen
+  binary right after 2 s of 0, 2, 4 or 8 busy cores (then suspended, as the pool
+  does), 10 rotated trials each, gave the same median (2.04–2.07 ms) and spread
+  (12–20%) at every load. The binary is instead **bimodal per launch**:
+  0.81–0.90 ms or 1.69–1.79 ms at every `benchmark_min_time` from 0.1 to 0.5 s
+  (0.1 s windows were almost always slow; 0.3–1.0 s mostly fast). `unsharp` and
+  `conv_layer` show neither effect. A per-process state (buffer address aliasing
+  or thread placement across the two CCDs are the leading suspects) makes one
+  measurement of a tree unreliable for some pipelines, so a `HardwareProfile`
+  probe of the worker count would tune the wrong knob.
 - **`FuseGPUThreadLoops` internal error (variance item 3, fixed upstream-style
   in its own commit)**: a `compute_at` without a stage index matches the thread
   loop of every update stage, so a register Func gets one realization per stage

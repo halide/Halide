@@ -120,8 +120,8 @@ std::vector<CandidateRunResult> evaluate_candidates_batch(
 
 // Number of candidates compiled concurrently: `search.parallel_compile_workers`, or when it is 0,
 // half the physical cores for GPU targets and a quarter for CPU targets (each worker compiles
-// single-threaded; CPU candidates are timed on all cores right after compile bursts, and denser
-// bursts made those measurements noisier). Never more than half the physical cores.
+// single-threaded; on CPU, 8 workers on 16 cores left searches noisier than 4 for reasons not yet
+// identified -- prior CPU load alone was ruled out). Never more than half the physical cores.
 int effective_compile_workers(const PGASOptions &options, const HardwareProfile &hw, const Target &target);
 
 }  // namespace PGAS
