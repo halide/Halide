@@ -20,7 +20,7 @@
 namespace Halide {
 namespace Internal {
 namespace Autoscheduler {
-namespace PGAS {
+namespace ProfileGuided {
 
 namespace {
 
@@ -3370,7 +3370,7 @@ void apply_rule1_placement_and_storage(ScheduleTree &tree,
     }
 }
 
-}  // namespace PGAS
+}  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal
 }  // namespace Halide

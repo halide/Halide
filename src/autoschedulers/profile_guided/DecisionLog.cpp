@@ -1,4 +1,4 @@
-#include "PGASDecisionLog.h"
+#include "DecisionLog.h"
 
 #include "ASLog.h"
 #include "JsonParser.h"
@@ -14,7 +14,7 @@
 namespace Halide {
 namespace Internal {
 namespace Autoscheduler {
-namespace PGAS {
+namespace ProfileGuided {
 
 namespace {
 
@@ -473,7 +473,7 @@ void DecisionLog::save_to_json_file(const std::string &path) const {
     ofs.write(payload.data(), static_cast<std::streamsize>(payload.size()));
 }
 
-}  // namespace PGAS
+}  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal
 }  // namespace Halide

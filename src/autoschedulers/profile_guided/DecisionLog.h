@@ -1,8 +1,8 @@
-#ifndef HALIDE_PGAS_DECISION_LOG_H
-#define HALIDE_PGAS_DECISION_LOG_H
+#ifndef HALIDE_PROFILE_GUIDED_DECISION_LOG_H
+#define HALIDE_PROFILE_GUIDED_DECISION_LOG_H
 
 #include "DAGAnalyzer.h"
-#include "PGASOptions.h"
+#include "Options.h"
 #include "ScheduleTree.h"
 
 #include <cstdint>
@@ -13,7 +13,7 @@
 namespace Halide {
 namespace Internal {
 namespace Autoscheduler {
-namespace PGAS {
+namespace ProfileGuided {
 
 struct PhaseTimingEntry {
     std::string phase;
@@ -147,9 +147,9 @@ struct DecisionLog {
     void save_to_json_file(const std::string &path) const;
 };
 
-}  // namespace PGAS
+}  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal
 }  // namespace Halide
 
-#endif  // HALIDE_PGAS_DECISION_LOG_H
+#endif  // HALIDE_PROFILE_GUIDED_DECISION_LOG_H

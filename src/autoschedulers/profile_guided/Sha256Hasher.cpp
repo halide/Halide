@@ -6,7 +6,7 @@
 namespace Halide {
 namespace Internal {
 namespace Autoscheduler {
-namespace PGAS {
+namespace ProfileGuided {
 namespace {
 
 struct Sha256State {
@@ -283,7 +283,7 @@ std::string sha256_hex(const std::string &text) {
     return sha256_hex(text.data(), text.size());
 }
 
-}  // namespace PGAS
+}  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal
 }  // namespace Halide

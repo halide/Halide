@@ -11,7 +11,7 @@
 namespace Halide {
 namespace Internal {
 namespace Autoscheduler {
-namespace PGAS {
+namespace ProfileGuided {
 
 namespace {
 
@@ -471,7 +471,7 @@ std::vector<ParamGuardSpec> parse_param_guards_json(const std::vector<JsonValue>
     return out;
 }
 
-}  // namespace PGAS
+}  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal
 }  // namespace Halide

@@ -9,7 +9,7 @@
 namespace Halide {
 namespace Internal {
 namespace Autoscheduler {
-namespace PGAS {
+namespace ProfileGuided {
 
 namespace {
 
@@ -810,7 +810,7 @@ void stage_contraction_operands_in_shared(ScheduleTree &tree,
     }
 }
 
-}  // namespace PGAS
+}  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal
 }  // namespace Halide

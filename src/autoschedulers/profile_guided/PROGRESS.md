@@ -50,7 +50,7 @@ tournament search, an ephemeral online surrogate, and closed-loop CEGAR repair).
   CPU `1,831.79 → 55.66 ms` at 60 s) and cross-subgraph isolated-helper
   remapping (`lens_blur` GPU `sg_5` `28.09 → 1.71 s`), unified placement staging
   into `VirtualStageSpec` with v2 JSON (item 6 done), and removed unused
-  `PGASTuningConfig` keys (item 8 done); v9 validation sweeps measure **CPU
+  `TuningConfig` keys (item 8 done); v9 validation sweeps measure **CPU
   `0.663x`** (6/17 wins), **GPU `0.679x`** (3/17 wins; `bgu` GPU `1.03x`). Fifth
   follow-up: implemented general items 1–4 (direct-edge TLB footprint queries &
   coarse single-consumer fusion, work-conserving zero-halo fusion & trailing
@@ -132,14 +132,15 @@ ______________________________________________________________________
 
     - `HardwareProfile` (`HardwareProfile.h/.cpp`) host CPU/CUDA prober and JSON
       serialization backed by standalone RFC 8259 `JsonParser`.
-    - Externalized JSON configuration (`PGASTuningConfig.h/.cpp`,
+    - Externalized JSON configuration (`TuningConfig.h/.cpp`,
       `default_config.json`) via `autoscheduler.config=<path>`.
     - `DAGAnalyzer` & `TraceAnalyzer` for static topological/motif analysis,
       symbolic stride-1 and rational Jacobian ($p/q$) discovery, and
       pyramid-safe single-pass proxy tracing.
-    - `SandboxedRunner` + `halide_pgas_worker` out-of-process crash/OOM/timeout
-      isolation (Windows JobObject / POSIX `rlimit`), `ProfilerScope` in-process
-      runner, and `RemoteHook` AOT cross-target runner.
+    - `SandboxedRunner` + `halide_profile_guided_worker` out-of-process
+      crash/OOM/timeout isolation (Windows JobObject / POSIX `rlimit`),
+      `ProfilerScope` in-process runner, and `RemoteHook` AOT cross-target
+      runner.
     - Deterministic structural IR + topology SHA-256 disk cache
       (`ScheduleCache.h/.cpp`, `Sha256Hasher.h/.cpp`) and standalone C++
       `.schedule.h` code generator (`ScheduleEmitter.h/.cpp`).
@@ -200,7 +201,7 @@ ______________________________________________________________________
       `autoscheduler.schedule_in` / `autoscheduler.schedule_out` alongside
       `.schedule.h` C++ emission.
     - Externalized all tunable DAG, grammar, analytical pruner, and search
-      thresholds into `PGASTuningConfig` and `default_config.json` (eliminating
+      thresholds into `TuningConfig` and `default_config.json` (eliminating
       hardcoded rule literals).
     - Completed modular subroutine refactoring and all five structural roadmap
       items (Sections 4.1–4.5 below): `RVar` producer slice fusion, L1/L2
@@ -273,7 +274,7 @@ ______________________________________________________________________
       `AlignStorage`, and Pareto schedule crossover).
 
 10. **Super-Handwritten Capabilities 1–5 & Structured Decision Diagnostics
-    (`PGASDecisionLog`)**:
+    (`DecisionLog`)**:
 
     - Implemented and validated all five $>2\\times$ capabilities (Section 4.10
       below): (1) Smart Cut Cloning (`CloneInSpec::anchor_func` across
@@ -285,8 +286,8 @@ ______________________________________________________________________
       `DimSpecializationSpec` and `.never_partition_all()` clean-loop rewrites;
       (4) coalesced 1D row-histogram `GPULane` atomics (`hist` GPU **`2.38x`
       faster**), non-faulting CPU `.prefetch()`, and 3D/4D `AnalyticalPruner`
-      footprint fixes unlocking `.gpu_max_registers()`; and (5)
-      `PGASDecisionLog` (`autoscheduler.report_out=<path.json>` and tiered
+      footprint fixes unlocking `.gpu_max_registers()`; and (5) `DecisionLog`
+      (`autoscheduler.report_out=<path.json>` and tiered
       `HL_DEBUG_AUTOSCHEDULE=1|2`), isolated sub-pipeline `"$N"` stand-in fixes,
       and single-candidate wave watchdog budget fixes.
 
@@ -476,8 +477,8 @@ ______________________________________________________________________
     `schedule_out`/`schedule_in` replay, and live GPU execution.
   - Added Python bindings test `test/autoschedulers/profile_guided/test.py`
     covering `full`, `partial`, `refine`, `retarget`, and JSON schedule replay.
-  - Wired `autoschedule_profileguided` and `halide_pgas_worker` into `CMake`,
-    top-level `Makefile`, and `.github/workflows/testing-make.yml`.
+  - Wired `autoschedule_profileguided` and `halide_profile_guided_worker` into
+    `CMake`, top-level `Makefile`, and `.github/workflows/testing-make.yml`.
 
 ### 4.6 Nine Domain-Independent Algebraic Invariants & Platform Stack Budgeting — **Completed**
 
@@ -528,8 +529,7 @@ ______________________________________________________________________
 ### 4.7 Outline of Recent Subsystem Changes & Lowering/Runtime Fixes — **Completed**
 
 - **Design Spec & Hardware/OS Configuration (`DESIGN.md`,
-  `HardwareProfile.{h,cpp}`, `PGASTuningConfig.{h,cpp}`,
-  `default_config.json`)**:
+  `HardwareProfile.{h,cpp}`, `TuningConfig.{h,cpp}`, `default_config.json`)**:
   - Updated `DESIGN.md` with the formal specification of all nine algebraic
     compiler invariants and OS/ABI stack capacity budgeting.
   - Added host-probed and OS-target-defaulted `core_topology.thread_stack_bytes`
@@ -567,14 +567,15 @@ ______________________________________________________________________
     `.hoist_storage()` demotion in `AnalyticalPruner` when per-thread stack
     footprint exceeds `stack_budget`.
 - **Worker Sandbox & Sampling Profiler Stability (`SandboxedRunner.cpp`,
-  `TraceAnalyzer.cpp`, `pgas_worker_main.cpp`)**:
+  `TraceAnalyzer.cpp`, `worker_main.cpp`)**:
   - Preserved exact `infer_input_bounds` mins/extents in `TraceAnalyzer`
     (removing post-inference `mins -= 32; extents += 64` shifts that violated
     extent-dependent `RDom` bounds in `hist`).
   - Added `ScopedProfilerCleanup` clearing dangling stack-allocated
     `halide_profiler_state->instances` pointers before `~JITModule()` teardown
     and added `"before the min"` bounds-retry matching, eliminating `100%` of
-    `halide_pgas_worker` access violations during empirical tournament search.
+    `halide_profile_guided_worker` access violations during empirical tournament
+    search.
 - **Unit & Multi-Backend GPU Verification (`test_units.cpp`, `test_gpu.cpp`)**:
   - Added `test_nine_algebraic_invariants()` verifying all 9 invariants
     (including live CUDA lowering through `CheckGPUCrossTalk` and
@@ -661,7 +662,7 @@ ______________________________________________________________________
     `reorder_storage`), and Pareto runner-up schedule crossover, and separated
     Phase 3b skew-isolation reserve (`graft_reserve`) from Phase 3a reserve.
 
-### 4.10 Super-Handwritten Capabilities 1–5 & `PGASDecisionLog` — **Completed**
+### 4.10 Super-Handwritten Capabilities 1–5 & `DecisionLog` — **Completed**
 
 - **Capability 1 (Smart Cut Cloning & Reduction Slicing — Law 1)**:
   - Added `CloneInSpec::anchor_func` across `ComputeInline` intermediates, Phase
@@ -686,10 +687,9 @@ ______________________________________________________________________
     **`2.38x` faster**: `1.046 ms -> 0.439 ms`), non-faulting CPU `.prefetch()`
     (`InjectPrefetch`), and 3D/4D `AnalyticalPruner` `GPUBlock` footprint fixes
     unlocking `.gpu_max_registers()`.
-- **Capability 5 & Structured Decision Diagnostics (`PGASDecisionLog` — Law
-  5)**:
-  - Implemented `PGASDecisionLog` (`autoscheduler.report_out=<path.json>` and
-    tiered `HL_DEBUG_AUTOSCHEDULE=1|2`), fixed isolated sub-pipeline `"$N"`
+- **Capability 5 & Structured Decision Diagnostics (`DecisionLog` — Law 5)**:
+  - Implemented `DecisionLog` (`autoscheduler.report_out=<path.json>` and tiered
+    `HL_DEBUG_AUTOSCHEDULE=1|2`), fixed isolated sub-pipeline `"$N"`
     `unique_name` mapping, fixed single-candidate wave watchdog timeouts, and
     allowed 1-ULP quantization tolerance on float-to-int pipelines (`hist` CPU
     `2.50 ms`).
@@ -846,9 +846,9 @@ The recommendation is to keep PGAS's sandboxed, empirical search — the source 
    communicating over pipes.
 8. **[Done] Shadow-mode migration & config cleanup**: with S1 No-Go,
    `RuleLegality` and `AnalyticalPruner` remain the legality authority; removed
-   the three unused `PGASTuningConfig` fields (`multiscale_cut_octave_stride`,
-   `large_dag_cut_l2_fraction`, `scatter_simd_penalty`) from `PGASTuningConfig`
-   and `default_config.json`.
+   the three unused `TuningConfig` fields (`multiscale_cut_octave_stride`,
+   `large_dag_cut_l2_fraction`, `scatter_simd_penalty`) from `TuningConfig` and
+   `default_config.json`.
 
 Explicitly rejected: global MILP, parametric tile search on GPU, "provably
 optimal" interval fusion DP, and unsandboxed in-process compile/execute.
@@ -891,12 +891,13 @@ optimal" interval fusion DP, and unsandboxed in-process compile/execute.
 #### Implemented
 
 - **Persistent parallel worker pool** (`WorkerPool.h/.cpp`, `WorkerProtocol.h`,
-  `halide_pgas_worker --serve`; items 7 + compile throughput): up to half the
-  physical cores compile concurrently; the worker being timed runs while all
-  others are suspended; pipelines and bound inputs stay loaded across batches;
-  compiles start only when the observed median compile time fits the batch and
-  are never killed before the run deadline. Replaces the per-batch processes,
-  temp-file `READY`/`GO` polling and wave barriers (~780 lines removed).
+  `halide_profile_guided_worker --serve`; items 7 + compile throughput): up to
+  half the physical cores compile concurrently; the worker being timed runs
+  while all others are suspended; pipelines and bound inputs stay loaded across
+  batches; compiles start only when the observed median compile time fits the
+  batch and are never killed before the run deadline. Replaces the per-batch
+  processes, temp-file `READY`/`GO` polling and wave barriers (~780 lines
+  removed).
 - **RunGen-equivalent measurement** (item 5): wall-clock ranking uses
   `Halide::Tools::benchmark`; inputs are the estimate box unioned with the
   bounds query; the emitted tree (re-legalized, with `.specialize()` guards
@@ -1235,10 +1236,9 @@ is the second follow-up):
   `ScheduleGraph.cpp`, removed duplicate apply/emit paths in `ScheduleTree.cpp`
   and `ScheduleEmitter.cpp`, and bumped ScheduleTree JSON to `"version": 2` with
   automatic v1 migration on parse.
-- **Config cleanup (item 8 done)**: removed unused `PGASTuningConfig` fields
+- **Config cleanup (item 8 done)**: removed unused `TuningConfig` fields
   (`multiscale_cut_octave_stride`, `large_dag_cut_l2_fraction`,
-  `scatter_simd_penalty`) from `PGASTuningConfig.h/.cpp` and
-  `default_config.json`.
+  `scatter_simd_penalty`) from `TuningConfig.h/.cpp` and `default_config.json`.
 - **Tests**: added
   `test_prefetch_root_only_isolated_helper_and_v2_json_migration`
   (`profile_guided_test_units`); all 6 `profile_guided` CTests pass.

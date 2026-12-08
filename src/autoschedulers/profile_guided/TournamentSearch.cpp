@@ -27,7 +27,7 @@
 namespace Halide {
 namespace Internal {
 namespace Autoscheduler {
-namespace PGAS {
+namespace ProfileGuided {
 namespace {
 
 // -----------------------------------------------------------------------------
@@ -866,7 +866,7 @@ void capture_subgraph_func_metrics(const DAGInfo &dag,
 
 // Resolves `ScheduleMode::Auto` into `Full`, `Partial`, or `Refine` based on how many
 // non-trivial stages and outputs were already scheduled in `lifted_schedule`.
-ScheduleMode resolve_effective_schedule_mode(const PGASOptions &options,
+ScheduleMode resolve_effective_schedule_mode(const Options &options,
                                              const DAGInfo &dag,
                                              const ScheduleTree *lifted_schedule,
                                              int num_lifted_touched,
@@ -959,7 +959,7 @@ PreparedSeedState prepare_lifted_seed_and_freeze_cold_stages(const Pipeline &pip
                                                              const TraceReport &trace,
                                                              const Target &target,
                                                              const HardwareProfile &hw,
-                                                             const PGASOptions &options,
+                                                             const Options &options,
                                                              ScheduleMode eff_mode,
                                                              const ScheduleTree *lifted_schedule,
                                                              int num_lifted_touched,
@@ -1047,7 +1047,7 @@ std::vector<std::vector<ScheduleTree>> build_subgraph_candidate_pools(
     const TraceReport &trace,
     const Target &target,
     const HardwareProfile &hw,
-    const PGASOptions &options,
+    const Options &options,
     const ScheduleTree &baseline,
     int num_subgraphs,
     const ScheduleTree *locked_seed = nullptr,
@@ -1227,7 +1227,7 @@ void run_subgraph_tournament(const Pipeline &pipeline,
                              const std::vector<std::vector<ScheduleTree>> &pools,
                              const Target &target,
                              const HardwareProfile &hw,
-                             const PGASOptions &options,
+                             const Options &options,
                              BudgetTimer &timer,
                              double phase3_reserve_sec,
                              SurrogateModel &surrogate,
@@ -1362,7 +1362,7 @@ void run_skew_standalone_fallback(const Pipeline &pipeline,
                                   const std::vector<std::vector<ScheduleTree>> &pools,
                                   const Target &target,
                                   const HardwareProfile &hw,
-                                  const PGASOptions &options,
+                                  const Options &options,
                                   BudgetTimer &timer,
                                   double phase3_reserve_sec,
                                   SurrogateModel &surrogate,
@@ -1580,7 +1580,7 @@ void run_skew_standalone_fallback(const Pipeline &pipeline,
             }
         }
 
-        PGASOptions rung1_opts = options;
+        Options rung1_opts = options;
         rung1_opts.profile_runs = asha.rung1_profile_runs;
         rung1_opts.warmup_runs = asha.rung1_warmup_runs;
 
@@ -1771,7 +1771,7 @@ FinalistSelectionResult evaluate_grafted_finalists(
     const std::vector<TimedCandidate> &phase3_timed,
     const Target &target,
     const HardwareProfile &hw,
-    const PGASOptions &options,
+    const Options &options,
     BudgetTimer &timer,
     int &total_evals,
     std::map<std::string, FuncProfileMetrics> &best_profile_metrics,
@@ -3612,7 +3612,7 @@ std::vector<ProposedNeighbor> build_ranked_coordinate_descent_neighbors(
     const TraceReport &trace,
     const Target &target,
     const HardwareProfile &hw,
-    const PGASOptions &options,
+    const Options &options,
     const SurrogateModel &surrogate,
     const ScheduleTree &best_tree,
     const ScheduleTree &baseline_tree,
@@ -3749,7 +3749,7 @@ int run_nnls_coordinate_descent(const Pipeline &pipeline,
                                 const TraceReport &trace,
                                 const Target &target,
                                 const HardwareProfile &hw,
-                                const PGASOptions &options,
+                                const Options &options,
                                 BudgetTimer &timer,
                                 SurrogateModel &surrogate,
                                 const ScheduleTree &baseline_tree,
@@ -3924,7 +3924,7 @@ ScheduleTree select_verified_winner(const Pipeline &pipeline,
                                     std::vector<TimedCandidate> &timed_candidates,
                                     const DAGInfo &dag,
                                     const Target &target,
-                                    const PGASOptions &options,
+                                    const Options &options,
                                     BudgetTimer &timer,
                                     EquivalenceResult &eq_out) {
     eq_out = verify_numerical_equivalence(pipeline, best_tree, dag, target, options);
@@ -4006,7 +4006,7 @@ EquivalenceResult verify_numerical_equivalence(const Pipeline &reference_pipelin
                                                const ScheduleTree &candidate,
                                                const DAGInfo &dag,
                                                const Target &target,
-                                               const PGASOptions &options) {
+                                               const Options &options) {
     EquivalenceResult result;
     if (!reference_pipeline.defined() || dag.nodes.empty()) {
         return result;
@@ -4110,7 +4110,7 @@ ScheduleTree run_tournament_and_refinement(const Pipeline &pipeline,
                                            const TraceReport &trace,
                                            const Target &target,
                                            const HardwareProfile &hw,
-                                           const PGASOptions &options,
+                                           const Options &options,
                                            BudgetTimer &timer,
                                            std::string *summary_comment_out,
                                            const ScheduleTree *lifted_schedule,
@@ -4304,7 +4304,7 @@ ScheduleTree run_tournament_and_refinement(const Pipeline &pipeline,
     if (!winner_measured) {
         finalists.best_tree = emitted;  // nothing measured: emit the legalized roofline pick
     } else if (emitted.structural_hash() != finalists.best_tree.structural_hash() && !timer.expired(1.0)) {
-        PGASOptions confirm_opts = options;
+        Options confirm_opts = options;
         confirm_opts.compile_specializations = true;
         const double t_cf = timer.elapsed_sec();
         const std::vector<CandidateRunResult> confirm = evaluate_candidates_batch(
@@ -4370,7 +4370,7 @@ ScheduleTree run_tournament_and_refinement(const Pipeline &pipeline,
     return verified_winner;
 }
 
-}  // namespace PGAS
+}  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal
 }  // namespace Halide

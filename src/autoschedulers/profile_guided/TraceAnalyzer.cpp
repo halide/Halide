@@ -24,7 +24,7 @@
 namespace Halide {
 namespace Internal {
 namespace Autoscheduler {
-namespace PGAS {
+namespace ProfileGuided {
 
 namespace {
 
@@ -1279,7 +1279,7 @@ void finalize_proxy_trace_summaries(const Pipeline &pipeline,
 PreparedPipelineIO prepare_pipeline_io(Pipeline &pipeline,
                                        const DAGInfo &dag,
                                        const Target &target,
-                                       const PGASOptions &options,
+                                       const Options &options,
                                        bool use_proxy_scale) {
     user_assert(pipeline.defined()) << "prepare_pipeline_io: pipeline is undefined\n";
 
@@ -1368,7 +1368,7 @@ PreparedPipelineIO prepare_pipeline_io(Pipeline &pipeline,
 
 TraceReport run_proxy_trace(const Pipeline &pipeline,
                             const Target &target,
-                            const PGASOptions &options,
+                            const Options &options,
                             DAGInfo &dag) {
     (void)target;
     TraceReport report;
@@ -1472,7 +1472,7 @@ TraceReport run_proxy_trace(const Pipeline &pipeline,
     return report;
 }
 
-}  // namespace PGAS
+}  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal
 }  // namespace Halide

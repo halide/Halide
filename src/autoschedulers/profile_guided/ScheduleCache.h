@@ -1,9 +1,9 @@
-#ifndef HALIDE_PGAS_SCHEDULE_CACHE_H
-#define HALIDE_PGAS_SCHEDULE_CACHE_H
+#ifndef HALIDE_PROFILE_GUIDED_SCHEDULE_CACHE_H
+#define HALIDE_PROFILE_GUIDED_SCHEDULE_CACHE_H
 
 #include "DAGAnalyzer.h"
 #include "HardwareProfile.h"
-#include "PGASOptions.h"
+#include "Options.h"
 #include "ScheduleTree.h"
 #include "Sha256Hasher.h"
 
@@ -12,15 +12,15 @@
 namespace Halide {
 namespace Internal {
 namespace Autoscheduler {
-namespace PGAS {
+namespace ProfileGuided {
 
 // Computes deterministic content-addressed key over Halide version, Target,
 // HardwareProfile JSON, serialized pipeline IR (or structural fallback),
-// ArgumentEstimates, and schedule-affecting PGASOptions.
+// ArgumentEstimates, and schedule-affecting Options.
 std::string compute_cache_key(const Pipeline &pipeline,
                               const Target &target,
                               const HardwareProfile &hw,
-                              const PGASOptions &options);
+                              const Options &options);
 
 bool try_load_cached_schedule(const std::string &cache_dir,
                               const std::string &cache_key,
@@ -32,9 +32,9 @@ void store_cached_schedule(const std::string &cache_dir,
                            const ScheduleTree &tree,
                            const std::string &schedule_source);
 
-}  // namespace PGAS
+}  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal
 }  // namespace Halide
 
-#endif  // HALIDE_PGAS_SCHEDULE_CACHE_H
+#endif  // HALIDE_PROFILE_GUIDED_SCHEDULE_CACHE_H

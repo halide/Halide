@@ -1,4 +1,4 @@
-#include "PGASTuningConfig.h"
+#include "TuningConfig.h"
 
 #include "JsonParser.h"
 
@@ -9,11 +9,11 @@
 namespace Halide {
 namespace Internal {
 namespace Autoscheduler {
-namespace PGAS {
+namespace ProfileGuided {
 
 namespace {
 
-constexpr const char *kLabel = "PGASTuningConfig JSON";
+constexpr const char *kLabel = "TuningConfig JSON";
 
 // Reads an optional finite `>= 0.0` numeric field `key` from `obj` into `*out`; asserts on invalid type/range.
 bool json_read_nonneg_double(const std::map<std::string, JsonValue> &obj,
@@ -215,7 +215,7 @@ void parse_search_tuning(const std::map<std::string, JsonValue> &sr, SearchTunin
 
 }  // namespace
 
-PGASTuningConfig PGASTuningConfig::load_from_json_file(const std::string &path) {
+TuningConfig TuningConfig::load_from_json_file(const std::string &path) {
     user_assert(!path.empty()) << "ProfileGuided: tuning config path is empty\n";
     std::ifstream ifs(path, std::ios::in | std::ios::binary);
     user_assert(ifs.good())
@@ -227,12 +227,12 @@ PGASTuningConfig PGASTuningConfig::load_from_json_file(const std::string &path) 
     return parse_json(buffer.str());
 }
 
-PGASTuningConfig PGASTuningConfig::parse_json(const std::string &json_str) {
+TuningConfig TuningConfig::parse_json(const std::string &json_str) {
     JsonParser parser(json_str, kLabel);
     JsonValue root_val = parser.parse_root_object();
     const auto &root = root_val.object_val;
 
-    PGASTuningConfig cfg;
+    TuningConfig cfg;
     if (const auto *dag = json_find_object(root, "dag", kLabel)) {
         parse_dag_tuning(*dag, &cfg.dag);
     }
@@ -248,7 +248,7 @@ PGASTuningConfig PGASTuningConfig::parse_json(const std::string &json_str) {
     return cfg;
 }
 
-std::string PGASTuningConfig::to_json() const {
+std::string TuningConfig::to_json() const {
     std::ostringstream oss;
     oss << "{\n"
         << "  \"dag\": {\n"
@@ -374,7 +374,7 @@ std::string PGASTuningConfig::to_json() const {
     return oss.str();
 }
 
-}  // namespace PGAS
+}  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal
 }  // namespace Halide

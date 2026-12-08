@@ -1,5 +1,5 @@
-#ifndef HALIDE_PGAS_WORKER_PROTOCOL_H
-#define HALIDE_PGAS_WORKER_PROTOCOL_H
+#ifndef HALIDE_PROFILE_GUIDED_WORKER_PROTOCOL_H
+#define HALIDE_PROFILE_GUIDED_WORKER_PROTOCOL_H
 
 #include <cstddef>
 #include <cstdint>
@@ -9,9 +9,9 @@
 namespace Halide {
 namespace Internal {
 namespace Autoscheduler {
-namespace PGAS {
+namespace ProfileGuided {
 
-// Wire protocol between the plugin's `WorkerPool` and a persistent `halide_pgas_worker --serve`
+// Wire protocol between the plugin's `WorkerPool` and a persistent `halide_profile_guided_worker --serve`
 // process, carried over the worker's stdin/stdout. Every message is a header line
 // `<command> <id> <payload_bytes>\n` followed by exactly `payload_bytes` raw bytes.
 //
@@ -68,9 +68,9 @@ private:
     std::string buf_;
 };
 
-}  // namespace PGAS
+}  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal
 }  // namespace Halide
 
-#endif  // HALIDE_PGAS_WORKER_PROTOCOL_H
+#endif  // HALIDE_PROFILE_GUIDED_WORKER_PROTOCOL_H

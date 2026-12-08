@@ -17,7 +17,7 @@ endif
 
 CXXFLAGS += -I$(COMMON_DIR) -I$(SRC) -I$(HALIDE_ROOT)/tools
 
-PGAS_PLUGIN_SRCS = \
+PROFILE_GUIDED_PLUGIN_SRCS = \
 	$(COMMON_DIR)/ASLog.cpp \
 	$(SRC)/AnalyticalPruner.cpp \
 	$(SRC)/DAGAnalyzer.cpp \
@@ -27,10 +27,10 @@ PGAS_PLUGIN_SRCS = \
 	$(SRC)/HardwareProfile.cpp \
 	$(SRC)/IsoSearch.cpp \
 	$(SRC)/JsonParser.cpp \
-	$(SRC)/PGASDecisionLog.cpp \
-	$(SRC)/PGASOptions.cpp \
-	$(SRC)/PGASPlugin.cpp \
-	$(SRC)/PGASTuningConfig.cpp \
+	$(SRC)/DecisionLog.cpp \
+	$(SRC)/Options.cpp \
+	$(SRC)/ProfileGuided.cpp \
+	$(SRC)/TuningConfig.cpp \
 	$(SRC)/RemoteHook.cpp \
 	$(SRC)/RuleGenerator.cpp \
 	$(SRC)/RuleHelpers.cpp \
@@ -52,15 +52,15 @@ PGAS_PLUGIN_SRCS = \
 	$(SRC)/WorkModel.cpp \
 	$(SRC)/WorkerPool.cpp
 
-PGAS_WORKER_SRCS = \
+PROFILE_GUIDED_WORKER_SRCS = \
 	$(COMMON_DIR)/ASLog.cpp \
 	$(SRC)/DAGAnalyzer.cpp \
 	$(SRC)/FusionDP.cpp \
 	$(SRC)/GuardSynthesizer.cpp \
 	$(SRC)/HardwareProfile.cpp \
 	$(SRC)/JsonParser.cpp \
-	$(SRC)/PGASOptions.cpp \
-	$(SRC)/PGASTuningConfig.cpp \
+	$(SRC)/Options.cpp \
+	$(SRC)/TuningConfig.cpp \
 	$(SRC)/RemoteHook.cpp \
 	$(SRC)/RuleHelpers.cpp \
 	$(SRC)/SandboxedRunner.cpp \
@@ -69,12 +69,12 @@ PGAS_WORKER_SRCS = \
 	$(SRC)/Sha256Hasher.cpp \
 	$(SRC)/TraceAnalyzer.cpp \
 	$(SRC)/WorkerPool.cpp \
-	$(SRC)/pgas_worker_main.cpp
+	$(SRC)/worker_main.cpp
 
-$(BIN)/libautoschedule_profileguided.$(PLUGIN_EXT): $(PGAS_PLUGIN_SRCS) | $(LIB_HALIDE)
+$(BIN)/libautoschedule_profileguided.$(PLUGIN_EXT): $(PROFILE_GUIDED_PLUGIN_SRCS) | $(LIB_HALIDE)
 	@mkdir -p $(@D)
 	$(CXX) -shared $(USE_EXPORT_DYNAMIC) -fPIC -fvisibility=hidden -fvisibility-inlines-hidden $(CXXFLAGS) $(OPTIMIZE) $^ -o $@ $(HALIDE_RPATH_FOR_LIB)
 
-$(BIN)/halide_pgas_worker: $(PGAS_WORKER_SRCS) | $(LIB_HALIDE)
+$(BIN)/halide_profile_guided_worker: $(PROFILE_GUIDED_WORKER_SRCS) | $(LIB_HALIDE)
 	@mkdir -p $(@D)
 	$(CXX) $(CXXFLAGS) $(OPTIMIZE) $^ $(LIBHALIDE_LDFLAGS) -o $@ $(HALIDE_RPATH_FOR_BIN)

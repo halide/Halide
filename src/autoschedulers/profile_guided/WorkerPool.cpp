@@ -36,7 +36,7 @@
 namespace Halide {
 namespace Internal {
 namespace Autoscheduler {
-namespace PGAS {
+namespace ProfileGuided {
 
 namespace {
 
@@ -54,7 +54,7 @@ CandidateRunResult failed_result(const std::string &message, bool timed_out = fa
 }
 
 // -----------------------------------------------------------------------------
-// One sandboxed `halide_pgas_worker --serve` child connected by a duplex byte stream.
+// One sandboxed `halide_profile_guided_worker --serve` child connected by a duplex byte stream.
 // -----------------------------------------------------------------------------
 
 #ifdef _WIN32
@@ -777,7 +777,7 @@ void shutdown_worker_pool() {
     global_pool().shutdown();
 }
 
-}  // namespace PGAS
+}  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal
 }  // namespace Halide

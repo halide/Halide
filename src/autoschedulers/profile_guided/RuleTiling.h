@@ -1,12 +1,12 @@
-#ifndef HALIDE_PGAS_RULE_TILING_H
-#define HALIDE_PGAS_RULE_TILING_H
+#ifndef HALIDE_PROFILE_GUIDED_RULE_TILING_H
+#define HALIDE_PROFILE_GUIDED_RULE_TILING_H
 
 #include "RuleHelpers.h"
 
 namespace Halide {
 namespace Internal {
 namespace Autoscheduler {
-namespace PGAS {
+namespace ProfileGuided {
 
 // Rule 2: Canonical Tiling Grammar for pure stages (CPU cache-line SIMD, 1D strips,
 // 2D L2 tiles, workload-aware channel ordering, and GPU block/thread/coarsening).
@@ -22,9 +22,9 @@ void apply_rule2_canonical_tiling(FuncScheduleSpec &spec,
                                   const GrammarTuningConfig &gtune = GrammarTuningConfig{},
                                   const std::vector<int64_t> *compute_box_extents = nullptr);
 
-}  // namespace PGAS
+}  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal
 }  // namespace Halide
 
-#endif  // HALIDE_PGAS_RULE_TILING_H
+#endif  // HALIDE_PROFILE_GUIDED_RULE_TILING_H

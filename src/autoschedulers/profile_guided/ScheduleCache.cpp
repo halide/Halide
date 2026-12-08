@@ -30,7 +30,7 @@
 namespace Halide {
 namespace Internal {
 namespace Autoscheduler {
-namespace PGAS {
+namespace ProfileGuided {
 namespace {
 
 namespace fs = std::filesystem;
@@ -366,7 +366,7 @@ std::string make_temp_suffix() {
 void append_cache_environment_header(std::ostringstream &oss,
                                      const Target &target,
                                      const HardwareProfile &hw,
-                                     const PGASOptions &options) {
+                                     const Options &options) {
     const Target normalized_target = target
                                          .without_feature(Target::NoRuntime)
                                          .without_feature(Target::UserContext);
@@ -478,7 +478,7 @@ void append_partial_schedule_fingerprint(std::ostringstream &oss, const Function
 void append_function_fingerprint(std::ostringstream &oss,
                                  const Function &fn,
                                  const std::map<std::string, Function> &orig_env,
-                                 const PGASOptions &options,
+                                 const Options &options,
                                  std::set<std::string> &output_buffer_names) {
     oss << "func=" << fn.name()
         << ";origin=" << fn.origin_name()
@@ -652,7 +652,7 @@ std::string canonicalize_fingerprint_symbols(const std::string &raw,
 std::string compute_cache_key(const Pipeline &pipeline,
                               const Target &target,
                               const HardwareProfile &hw,
-                              const PGASOptions &options) {
+                              const Options &options) {
     std::ostringstream oss;
     oss.imbue(std::locale::classic());
     oss.precision(17);
@@ -949,7 +949,7 @@ void store_cached_schedule(const std::string &cache_dir,
     }
 }
 
-}  // namespace PGAS
+}  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal
 }  // namespace Halide

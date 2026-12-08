@@ -23,7 +23,7 @@
 namespace Halide {
 namespace Internal {
 namespace Autoscheduler {
-namespace PGAS {
+namespace ProfileGuided {
 
 namespace {
 
@@ -2063,7 +2063,7 @@ ScheduleTree ScheduleTree::lift_from_pipeline(const Pipeline &pipeline,
     return lifted;
 }
 
-}  // namespace PGAS
+}  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal
 }  // namespace Halide

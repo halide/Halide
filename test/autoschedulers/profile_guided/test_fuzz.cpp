@@ -12,7 +12,7 @@
 #include "AnalyticalPruner.h"
 #include "DAGAnalyzer.h"
 #include "HardwareProfile.h"
-#include "PGASOptions.h"
+#include "Options.h"
 #include "RuleGenerator.h"
 #include "ScheduleTree.h"
 #include "TraceAnalyzer.h"
@@ -25,7 +25,7 @@
 #include <vector>
 
 using namespace Halide;
-using namespace Halide::Internal::Autoscheduler::PGAS;
+using namespace Halide::Internal::Autoscheduler::ProfileGuided;
 
 namespace {
 
@@ -253,7 +253,7 @@ bool compare_buffers(const Buffer<float> &ref, const Buffer<float> &got, float a
 int main() {
     Target target = get_jit_target_from_environment();
     HardwareProfile hw = HardwareProfile::probe_for_target(target);
-    PGASOptions opts;
+    Options opts;
     opts.num_candidates = 8;
 
     std::mt19937_64 rng(0x5047415346555A5AULL);

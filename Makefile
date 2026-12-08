@@ -1570,8 +1570,8 @@ PGAS_INTERNAL_TEST_SRCS = \
 	$(SRC_DIR)/autoschedulers/profile_guided/DAGAnalyzer.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/HardwareProfile.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/JsonParser.cpp \
-	$(SRC_DIR)/autoschedulers/profile_guided/PGASOptions.cpp \
-	$(SRC_DIR)/autoschedulers/profile_guided/PGASTuningConfig.cpp \
+	$(SRC_DIR)/autoschedulers/profile_guided/Options.cpp \
+	$(SRC_DIR)/autoschedulers/profile_guided/TuningConfig.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/RuleGenerator.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/RuleHelpers.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/RuleLegality.cpp \
@@ -2626,9 +2626,9 @@ endif
 
 $(DISTRIB_DIR)/lib/libautoschedule_profileguided.$(PLUGIN_EXT): $(BIN_DIR)/libautoschedule_profileguided.$(PLUGIN_EXT)
 	@mkdir -p $(@D) $(DISTRIB_DIR)/bin
-	$(MAKE) -f $(SRC_DIR)/autoschedulers/profile_guided/Makefile $(BIN_DIR)/halide_pgas_worker HALIDE_DISTRIB_PATH=$(CURDIR)/$(DISTRIB_DIR)
+	$(MAKE) -f $(SRC_DIR)/autoschedulers/profile_guided/Makefile $(BIN_DIR)/halide_profile_guided_worker HALIDE_DISTRIB_PATH=$(CURDIR)/$(DISTRIB_DIR)
 	cp $< $(DISTRIB_DIR)/lib/
-	cp $(BIN_DIR)/halide_pgas_worker $(DISTRIB_DIR)/bin/
+	cp $(BIN_DIR)/halide_profile_guided_worker $(DISTRIB_DIR)/bin/
 ifeq ($(UNAME), Darwin)
 	install_name_tool -id @rpath/$(@F) $(CURDIR)/$@
 endif

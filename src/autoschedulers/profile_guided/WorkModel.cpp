@@ -6,7 +6,7 @@
 namespace Halide {
 namespace Internal {
 namespace Autoscheduler {
-namespace PGAS {
+namespace ProfileGuided {
 
 namespace {
 
@@ -126,7 +126,7 @@ void save_pipeline_work_json(const PipelineWork &work, const std::string &path) 
     os << "  ]\n}\n";
 }
 
-}  // namespace PGAS
+}  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal
 }  // namespace Halide

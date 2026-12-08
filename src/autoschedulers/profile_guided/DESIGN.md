@@ -65,7 +65,7 @@ PGAS compiles as a standalone Halide plugin module
 (`libautoschedule_profileguided.so` / `.dylib` /
 `autoschedule_profileguided.dll`) exported as CMake target
 `Halide::ProfileGuided`, alongside a lightweight sandbox runner executable
-(`halide_pgas_worker`). Configuration flows through
+(`halide_profile_guided_worker`). Configuration flows through
 `AutoschedulerParams::extra`:
 
 ```shell
@@ -101,24 +101,24 @@ add_halide_library(
 )
 ```
 
-| Parameter            | Default                          | Purpose                                                                                            |
-| :------------------- | :------------------------------- | :------------------------------------------------------------------------------------------------- |
-| `mode`               | `auto`                           | `auto`, `full`, `partial` (lock user anchors), `refine` (recursive tuning), or `retarget`.         |
-| `hw_profile`         | Auto-probed host / target        | Path to JSON hardware specification (`HardwareProfile`).                                           |
-| `config`             | `default_config.json`            | Optional `PGASTuningConfig` JSON file overriding DAG, grammar, pruner, and search thresholds.      |
-| `schedule_in`        | Empty                            | Optional `ScheduleTree` JSON file to replay directly (`<1 ms`) or seed `partial`/`refine` modes.   |
-| `schedule_out`       | Empty                            | Optional output path to persist the winning canonical `ScheduleTree` JSON alongside `.schedule.h`. |
-| `budget_sec`         | `60`                             | Hard wall-clock ceiling (seconds) for the entire autoscheduling pass.                              |
-| `profile_runs`       | `5`                              | Timed outer repetitions per candidate in tournament and verification rounds.                       |
-| `warmup_runs`        | `2`                              | Unmeasured warm-up iterations prior to profiler/timer measurement.                                 |
-| `num_candidates`     | `24`                             | Seed tournament population size ($K$) per subgraph after analytical pruning.                       |
-| `input_spec`         | Synthetic multi-regime           | Representative input tensors (`.raw` / `.npy` / JSON) or generator estimates.                      |
-| `sandbox_mode`       | `worker` (`in_process` fallback) | `worker` for isolated `halide_pgas_worker` subprocesses; `in_process` for `ProfilerScope`.         |
-| `exec_hook`          | Empty (local execution)          | Cross-compilation deployment command/script for remote target execution.                           |
-| `cache_dir`          | Disabled                         | Content-addressed disk cache directory for canonical JSON `ScheduleTree` + `.schedule.h` bodies.   |
-| `strict_determinism` | `0`                              | Require explicit `hw_profile`, fixed PRNG `seed`, and deterministic analytical tie-breaking.       |
-| `seed`               | `1337`                           | Deterministic PRNG seed for synthetic inputs and tie-breaking.                                     |
-| `explain`            | `1`                              | Comment each `Func`'s directives in `.schedule.h` with their reasons (Decision 6).                 |
+| Parameter            | Default                          | Purpose                                                                                              |
+| :------------------- | :------------------------------- | :--------------------------------------------------------------------------------------------------- |
+| `mode`               | `auto`                           | `auto`, `full`, `partial` (lock user anchors), `refine` (recursive tuning), or `retarget`.           |
+| `hw_profile`         | Auto-probed host / target        | Path to JSON hardware specification (`HardwareProfile`).                                             |
+| `config`             | `default_config.json`            | Optional `TuningConfig` JSON file overriding DAG, grammar, pruner, and search thresholds.            |
+| `schedule_in`        | Empty                            | Optional `ScheduleTree` JSON file to replay directly (`<1 ms`) or seed `partial`/`refine` modes.     |
+| `schedule_out`       | Empty                            | Optional output path to persist the winning canonical `ScheduleTree` JSON alongside `.schedule.h`.   |
+| `budget_sec`         | `60`                             | Hard wall-clock ceiling (seconds) for the entire autoscheduling pass.                                |
+| `profile_runs`       | `5`                              | Timed outer repetitions per candidate in tournament and verification rounds.                         |
+| `warmup_runs`        | `2`                              | Unmeasured warm-up iterations prior to profiler/timer measurement.                                   |
+| `num_candidates`     | `24`                             | Seed tournament population size ($K$) per subgraph after analytical pruning.                         |
+| `input_spec`         | Synthetic multi-regime           | Representative input tensors (`.raw` / `.npy` / JSON) or generator estimates.                        |
+| `sandbox_mode`       | `worker` (`in_process` fallback) | `worker` for isolated `halide_profile_guided_worker` subprocesses; `in_process` for `ProfilerScope`. |
+| `exec_hook`          | Empty (local execution)          | Cross-compilation deployment command/script for remote target execution.                             |
+| `cache_dir`          | Disabled                         | Content-addressed disk cache directory for canonical JSON `ScheduleTree` + `.schedule.h` bodies.     |
+| `strict_determinism` | `0`                              | Require explicit `hw_profile`, fixed PRNG `seed`, and deterministic analytical tie-breaking.         |
+| `seed`               | `1337`                           | Deterministic PRNG seed for synthetic inputs and tie-breaking.                                       |
+| `explain`            | `1`                              | Comment each `Func`'s directives in `.schedule.h` with their reasons (Decision 6).                   |
 
 ### 2.2 End-to-End Execution Pipeline
 
@@ -236,13 +236,13 @@ ______________________________________________________________________
 ### Decision 5: Persistent Parallel Worker Pool with Suspended-Timing Isolation
 
 - **Choice**:
-  1. Execute untrusted candidates in `halide_pgas_worker --serve` processes
-     (`WorkerPool.h/.cpp`): a pool of `parallel_compile_workers` (default 0 =
-     auto: half the physical cores for GPU targets, a quarter for CPU targets;
-     on a 16-core host 8 concurrent compiles left the `harris` CPU search 1.7x
-     slower in 3/5 runs versus 0/5 with 4, an empirical choice: a direct test
-     timing a fixed binary after 0/2/4/8 cores of load showed no load
-     dependence, and `harris` is bimodal per launch (0.82 vs 1.75 ms)
+  1. Execute untrusted candidates in `halide_profile_guided_worker --serve`
+     processes (`WorkerPool.h/.cpp`): a pool of `parallel_compile_workers`
+     (default 0 = auto: half the physical cores for GPU targets, a quarter for
+     CPU targets; on a 16-core host 8 concurrent compiles left the `harris` CPU
+     search 1.7x slower in 3/5 runs versus 0/5 with 4, an empirical choice: a
+     direct test timing a fixed binary after 0/2/4/8 cores of load showed no
+     load dependence, and `harris` is bimodal per launch (0.82 vs 1.75 ms)
      regardless; the cap is half the physical cores) persistent children per
      autoscheduling run, spawned via `CreateProcess` + kill-on-close Job Objects
      (`JOB_OBJECT_LIMIT_PROCESS_MEMORY`) on Windows and `fork`/`execv` +
@@ -279,11 +279,11 @@ ______________________________________________________________________
 - **Choice**: Represent every candidate and winning schedule as a canonical JSON
   `ScheduleTree` document (`ScheduleTree::to_json()` / `parse_json()`, sharing
   PGAS's standalone RFC 8259 `JsonParser` with `HardwareProfile` and
-  `PGASTuningConfig`), alongside Halide's C++ `schedule_source` body
+  `TuningConfig`), alongside Halide's C++ `schedule_source` body
   (`ScheduleEmitter`). Disk cache entries (`cache_dir`), worker IPC
-  (`halide_pgas_worker`), and explicit `schedule_in` / `schedule_out` files all
-  consume and emit canonical `ScheduleTree` JSON, replaying directives directly
-  onto the live `Pipeline`'s `Func`s in $\<1;\\text{ms}$.
+  (`halide_profile_guided_worker`), and explicit `schedule_in` / `schedule_out`
+  files all consume and emit canonical `ScheduleTree` JSON, replaying directives
+  directly onto the live `Pipeline`'s `Func`s in $\<1;\\text{ms}$.
 - **Justification**: While `GenGen -e schedule` requires C++ statements in
   `AutoSchedulerResults::schedule_source`, C++ source requires recompilation,
   cannot be `#include`d from Python (`halide.Pipeline`), and is brittle to parse
@@ -480,12 +480,12 @@ capabilities:
   turns PGAS into an interactive human-in-the-loop and iterative fixed-point
   optimizer without sacrificing safety or monotonicity.
 
-### Decision 9: Externalized JSON Rule Configuration (`PGASTuningConfig`) — Zero Hardcoded Literals
+### Decision 9: Externalized JSON Rule Configuration (`TuningConfig`) — Zero Hardcoded Literals
 
 - **Choice**: Externalize all tunable rule, DAG partitioning, grammar, pruner,
-  and search thresholds into `PGASTuningConfig` (`default_config.json`,
-  overridable via `autoscheduler.config=<path.json>`), forbidding hardcoded
-  threshold literals inside rule implementations (`DAGAnalyzer`, `Rule*`,
+  and search thresholds into `TuningConfig` (`default_config.json`, overridable
+  via `autoscheduler.config=<path.json>`), forbidding hardcoded threshold
+  literals inside rule implementations (`DAGAnalyzer`, `Rule*`,
   `AnalyticalPruner`, `TournamentSearch`).
 - **Justification**: Separating structural compiler mechanisms from numeric
   policy parameters keeps every rule subroutine transparent and testable, allows
@@ -600,8 +600,8 @@ capabilities:
   store_at / clone_in per edge / storage order / tiling / vector / parallel /
   staging / rfactor / slice-dimension hoisting) ordered by a calibrated work +
   bytes + overhead model, and confirmed on the whole pipeline. Subsumed
-  templates and `PGASTuningConfig` thresholds are deleted as the new engine
-  reaches parity (`search.engine=groups|legacy`).
+  templates and `TuningConfig` thresholds are deleted as the new engine reaches
+  parity (`search.engine=groups|legacy`).
 - **Measurement facts the model must include** (spike G1, `PROGRESS.md` Section
   7):
   1. A sink that is an intermediate of the full pipeline is realized there in a
@@ -1024,7 +1024,7 @@ concentric verification layers**:
 flowchart LR
     L1["Layer 1: libHalide Internal Provers<br/>can_be_inlined(), can_parallelize_rvar(),<br/>prove_associativity(), box_required()"] --> L2
     L2["Layer 2: Structural Grammar Invariants<br/>LCA dominance, constant Vectorize/Unroll,<br/>GuardWithIf on ComputeAt/update/RVar,<br/>&le;3 GPUBlock/GPUThread dims"] --> L3
-    L3["Layer 3: Static CSP &amp; Runtime Sandbox<br/>L1D/L2/GPUShared/TLB/Live-SSA caps +<br/>halide_pgas_worker / custom_malloc<br/>memory_limit &amp; timeout isolation"] --> L4
+    L3["Layer 3: Static CSP &amp; Runtime Sandbox<br/>L1D/L2/GPUShared/TLB/Live-SSA caps +<br/>halide_profile_guided_worker / custom_malloc<br/>memory_limit &amp; timeout isolation"] --> L4
     L4["Layer 4: Compiler &amp; Equivalence Oracles<br/>Real libHalide lower()/compile_jit() gate,<br/>Phase 5 reference comparison,<br/>CI 1D-5D prime-extent DAG fuzzing"]
 ```
 
@@ -1057,9 +1057,10 @@ flowchart LR
      vector register unroll bounds.
    - *Runtime enforcement*: Because static bounds rely on `ArgumentEstimates`
      (which data-dependent scatter/gather stages can exceed at runtime),
-     `halide_pgas_worker` (OS `JobObject` / `rlimit`) and `custom_malloc`
-     enforce hard runtime `memory_limit_bytes` caps and per-candidate timeouts,
-     turning OOMs or driver faults into clean candidate rejections.
+     `halide_profile_guided_worker` (OS `JobObject` / `rlimit`) and
+     `custom_malloc` enforce hard runtime `memory_limit_bytes` caps and
+     per-candidate timeouts, turning OOMs or driver faults into clean candidate
+     rejections.
 4. **Layer 4 — `libHalide` Lowering Gate, Phase 5 Equivalence, & Continuous DAG
    Fuzzing**:
    - *Ground-truth compiler oracle*: Every surviving candidate is lowered and
@@ -1191,12 +1192,12 @@ ______________________________________________________________________
 
 | Module                            | Source Files                                                                                                                                                                                                                             | Responsibilities                                                                                                                                                                                                                                                                                                     |
 | :-------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **1. Plugin & Options**           | `PGASPlugin.cpp`, `PGASOptions.h/.cpp`, `PGASDecisionLog.h/.cpp`, `PGASTuningConfig.h/.cpp`, `default_config.json`                                                                                                                       | Registers `ProfileGuided` via `REGISTER_AUTOSCHEDULER(ProfileGuided)`; parses `AutoschedulerParams::extra`, `schedule_in`/`schedule_out`/`report_out` JSON paths, and externalized JSON tuning thresholds (`autoscheduler.config`); emits tiered `ASLog(1\|2)` and structured JSON decision reports.                 |
+| **1. Plugin & Options**           | `ProfileGuided.cpp`, `Options.h/.cpp`, `DecisionLog.h/.cpp`, `TuningConfig.h/.cpp`, `default_config.json`                                                                                                                                | Registers `ProfileGuided` via `REGISTER_AUTOSCHEDULER(ProfileGuided)`; parses `AutoschedulerParams::extra`, `schedule_in`/`schedule_out`/`report_out` JSON paths, and externalized JSON tuning thresholds (`autoscheduler.config`); emits tiered `ASLog(1\|2)` and structured JSON decision reports.                 |
 | **2. Hardware Prober**            | `HardwareProfile.h/.cpp`, `JsonParser.h/.cpp`                                                                                                                                                                                            | Self-contained RFC 8259 `JsonParser` + host auto-prober (`GetLogicalProcessorInformationEx` on Windows, `sysctl` on macOS, `/sys/devices/system/cpu` on Linux, dynamic CUDA/DXGI/OpenCL GPU queries, and multi-backend `Target` presets).                                                                            |
 | **3. DAG & Fusion DP**            | `DAGAnalyzer.h/.cpp`, `FusionDP.h/.cpp`, `TraceAnalyzer.h/.cpp`                                                                                                                                                                          | Extracts `Function` DAG with semantic-only hard cuts, computes canonical AST/footprint isomorphism hashes, runs `FusionDP` Roofline region/trapezoid/pyramid-cone partitioning over transitive `box_required`, and executes single-pass proxy tracing.                                                               |
 | **4. Schedule Graph & Tiler**     | `ScheduleTree.h/.cpp`, `ScheduleGraph.h/.cpp`, `TensorTiler.h/.cpp`, `GuardSynthesizer.h/.cpp`, `RuleGenerator.h/.cpp`, `RulePlacement.h/.cpp`, `RuleTiling.h/.cpp`, `RuleReduction.h/.cpp`, `RuleLegality.h/.cpp`, `RuleHelpers.h/.cpp` | Defines `ScheduleTree` + recursive `ScheduleGraph` virtual staging nodes (`WrapEdge`, `SplitCone`, `FactorReduction`), 4-tier $N$-D `TensorTiler` (multi-warp CTA, `MemoryType::Tile`, cache-line transpose strips), `GuardSynthesizer` conjunctive `.specialize()` + `RoundUp` guards, and `Halide::Func` lowering. |
 | **5. Analytical Pruner**          | `AnalyticalPruner.h/.cpp`                                                                                                                                                                                                                | Implements L1D/GPUShared working-set bounds (with transitive inline & `RVar`-sliced footprints), cluster-shared L2/L3 & memory caps, span-aware TLB guard, accumulator-aware register pressure caps, and recompute-aware Roofline lower-bound ranking.                                                               |
-| **6. Candidate Runner**           | `SandboxedRunner.h/.cpp`, `WorkerPool.h/.cpp`, `WorkerProtocol.h`, `pgas_worker_main.cpp`, `RemoteHook.h/.cpp`                                                                                                                           | Persistent parallel `halide_pgas_worker --serve` pool (pipe protocol, compile-cost-aware admission, suspend-others-while-timing), RunGen-equivalent `Halide::Tools::benchmark` timing on estimate-sized inputs, in-process `ProfilerScope` + `custom_malloc` fallback, and `exec_hook` remote runner.                |
+| **6. Candidate Runner**           | `SandboxedRunner.h/.cpp`, `WorkerPool.h/.cpp`, `WorkerProtocol.h`, `worker_main.cpp`, `RemoteHook.h/.cpp`                                                                                                                                | Persistent parallel `halide_profile_guided_worker --serve` pool (pipe protocol, compile-cost-aware admission, suspend-others-while-timing), RunGen-equivalent `Halide::Tools::benchmark` timing on estimate-sized inputs, in-process `ProfilerScope` + `custom_malloc` fallback, and `exec_hook` remote runner.      |
 | **7. IsoSearch, Cache & Codegen** | `IsoSearch.h/.cpp`, `TournamentSearch.h/.cpp`, `SurrogateModel.h/.cpp`, `ScheduleCache.h/.cpp`, `Sha256Hasher.h/.cpp`, `ScheduleEmitter.h/.cpp`                                                                                          | Subgraph isomorphism deduplication, Asynchronous Successive Halving (ASHA) multi-fidelity micro-kernel screening, skew-triggered standalone fallback, un-profiled grafting, 4-mode `SurrogateModel` + CEGAR refinement, equivalence verifier, SHA-256 JSON cache, and `.schedule.h` C++ emitter.                     |
 | **8. Test & Evaluation Suite**    | `scripts/eval_apps.py`, `test/autoschedulers/profile_guided/`                                                                                                                                                                            | Unit, end-to-end, multi-backend GPU codegen (`CUDA`/`Metal`/`Vulkan`/`D3D12`/`OpenCL`/`WebGPU`), Python bindings (`full`/`partial`/`refine`/`retarget`), 1D–5D DAG fuzzing, and interleaved (ABBA) `apps/` CPU/GPU benchmarking.                                                                                     |
 
@@ -1235,8 +1236,8 @@ simplicity and readability rules:
    interleaved/pyramid recognizers, GPU shared/thread tiling) and
    `AnalyticalPruner`.
 3. **Milestone 3 (Cross-Platform Worker, Profiler Counter Harness & Subgraph
-   Tournament)**: Implement `halide_pgas_worker` + `ProfilerScope` runner,
-   $200;\\mu\\text{s}$ calibrated loop harness with LLC scrubbing, exact
+   Tournament)**: Implement `halide_profile_guided_worker` + `ProfilerScope`
+   runner, $200;\\mu\\text{s}$ calibrated loop harness with LLC scrubbing, exact
    `halide_profiler_func_stats` counter extraction, simultaneous subgraph
    tournament, standalone skew fallback, and un-profiled wall-clock grafting.
 4. **Milestone 4 (NNLS Coordinate Descent, Cache, Remote Hook & Test Suite)**:
@@ -1324,7 +1325,7 @@ topology, and LLVM/driver codegen of the active target machine.
 | :---------------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **Pipeline Reliability**                  | **100% pass rate** across all eligible `apps/` generators on CPU & GPU: zero compiler assertions, invalid schedules, worker hangs, or unhandled OOMs.                                                  | **100% pass rate** across `apps/`, `hannk` ops, and randomized fuzz DAGs under arbitrary valid `ArgumentEstimates`.                                                                                                                                                                                                      |
 | **Numerical Equivalence**                 | **100% verified**: bit-exact on integer/boolean pipelines; within reduction-scaled IEEE-754 tolerance + `NaN`/`Inf` parity on all FP pipelines.                                                        | **100% verified**, plus bit-exact determinism across repeated runs with `strict_determinism=1`.                                                                                                                                                                                                                          |
-| **Sandbox Containment**                   | **100% containment** of injected crash, timeout, and memory-limit violations inside `halide_pgas_worker` without aborting `GenGen`.                                                                    | Zero orphaned worker processes or temp artifacts across Windows, macOS, and Linux.                                                                                                                                                                                                                                       |
+| **Sandbox Containment**                   | **100% containment** of injected crash, timeout, and memory-limit violations inside `halide_profile_guided_worker` without aborting `GenGen`.                                                          | Zero orphaned worker processes or temp artifacts across Windows, macOS, and Linux.                                                                                                                                                                                                                                       |
 | **Throughput vs. Handwritten `apps/`**    | $\\text{GeoMean}(S) \\ge \\mathbf{1.15\\times}$ over handwritten schedules; win/tie ($S_i \\ge 1.0\\times$) on $\\ge \\mathbf{85%}$ of apps; worst-case tail $\\min_i S_i \\ge \\mathbf{0.85\\times}$. | $\\text{GeoMean}(S) \\ge \\mathbf{2.00\\times}$ over handwritten schedules, and on every app a time no worse than $\\max(T\_{\\text{manual}}/2,; T\_{\\text{roofline}}/0.85)$ (`scripts/ceilings.py`): 2x where the bandwidth roofline allows it, 85% of the roofline where the handwritten schedule is already near it. |
 | **Throughput vs. Learned Autoschedulers** | $\\text{GeoMean} \\ge \\mathbf{1.10\\times}$ over `Adams2019` (CPU) and `Anderson2021` (GPU) out-of-the-box weights, with zero training data.                                                          | $\\text{GeoMean} \\ge \\mathbf{1.25\\times}$ over `Adams2019` / `Anderson2021`, eliminating catastrophic outlier regressions on unseen motifs (`hist`, `iir_blur`, `bgu`).                                                                                                                                               |
 | **Memory Footprint**                      | Peak heap + device memory $\\le \\mathbf{1.5\\times}$ handwritten schedule (and strictly $\\le$ `memory_limit` when specified); zero per-tile `halide_malloc`s inside parallel loops.                  | Peak memory $\\le \\mathbf{1.0\\times}$ handwritten schedule via `store_at` + `hoist_storage` + `fold_storage` and `MemoryType::Stack`.                                                                                                                                                                                  |
@@ -1363,12 +1364,12 @@ ______________________________________________________________________
   multi-iteration harnesses, which can slightly alter DRAM prefetcher cadence
   despite out-of-band LLC scrubbing.
 
-| Trade-off Dimension                       | Chosen Approach                                                                                        | Alternative Rejected                                     | Rationale                                                                                                  |
-| :---------------------------------------- | :----------------------------------------------------------------------------------------------------- | :------------------------------------------------------- | :--------------------------------------------------------------------------------------------------------- |
-| **Evaluation Fidelity vs. Build Speed**   | Multi-fidelity tournament + SHA-256 disk cache with in-memory replay                                   | Pure static cost model or exhaustive autotuning          | Cache amortizes tuning cost across incremental builds while preserving true hardware fidelity.             |
-| **Search Completeness vs. Combinatorics** | Structural AST hashing + two-tier `compute_root` cuts + standalone skew fallback                       | Unconstrained random mutations or full Cartesian product | Subgraph factoring reduces $O(V^M)$ to $O(V)$ while preventing heavy subgraphs from starving small stages. |
-| **Process Safety vs. Portability**        | `halide_pgas_worker` (`CreateProcess`/`posix_spawn` + `serialize_pipeline`) + `ProfilerScope` fallback | Raw POSIX `fork()`                                       | Works cleanly on Windows, macOS (Metal/GCD), and Linux (CUDA/LLVM threads) without fork-safety crashes.    |
-| **Hardware & Surrogate Modeling**         | Explicit `HardwareProfile` JSON + Roofline-regularized online NNLS                                     | Offline black-box neural weights                         | Physical bounds remain invariant across compiler updates and regularize small-sample online fits.          |
+| Trade-off Dimension                       | Chosen Approach                                                                                                  | Alternative Rejected                                     | Rationale                                                                                                  |
+| :---------------------------------------- | :--------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------- | :--------------------------------------------------------------------------------------------------------- |
+| **Evaluation Fidelity vs. Build Speed**   | Multi-fidelity tournament + SHA-256 disk cache with in-memory replay                                             | Pure static cost model or exhaustive autotuning          | Cache amortizes tuning cost across incremental builds while preserving true hardware fidelity.             |
+| **Search Completeness vs. Combinatorics** | Structural AST hashing + two-tier `compute_root` cuts + standalone skew fallback                                 | Unconstrained random mutations or full Cartesian product | Subgraph factoring reduces $O(V^M)$ to $O(V)$ while preventing heavy subgraphs from starving small stages. |
+| **Process Safety vs. Portability**        | `halide_profile_guided_worker` (`CreateProcess`/`posix_spawn` + `serialize_pipeline`) + `ProfilerScope` fallback | Raw POSIX `fork()`                                       | Works cleanly on Windows, macOS (Metal/GCD), and Linux (CUDA/LLVM threads) without fork-safety crashes.    |
+| **Hardware & Surrogate Modeling**         | Explicit `HardwareProfile` JSON + Roofline-regularized online NNLS                                               | Offline black-box neural weights                         | Physical bounds remain invariant across compiler updates and regularize small-sample online fits.          |
 
 ______________________________________________________________________
 

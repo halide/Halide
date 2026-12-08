@@ -1,11 +1,11 @@
-#ifndef HALIDE_PGAS_GUARD_SYNTHESIZER_H
-#define HALIDE_PGAS_GUARD_SYNTHESIZER_H
+#ifndef HALIDE_PROFILE_GUIDED_GUARD_SYNTHESIZER_H
+#define HALIDE_PROFILE_GUIDED_GUARD_SYNTHESIZER_H
 
 #include "DAGAnalyzer.h"
 #include "HardwareProfile.h"
 #include "JsonParser.h"
-#include "PGASTuningConfig.h"
 #include "ScheduleTree.h"
+#include "TuningConfig.h"
 
 #include <iosfwd>
 #include <string>
@@ -14,7 +14,7 @@
 namespace Halide {
 namespace Internal {
 namespace Autoscheduler {
-namespace PGAS {
+namespace ProfileGuided {
 
 // Synthesizes a semantics-preserving conjunctive fast-path `.specialize(cond)` guard set on root
 // realized stages of `tree` from `dag.inferred_args` and `root_bounds` estimates:
@@ -54,9 +54,9 @@ void emit_synthesized_guards_cpp(const FuncScheduleSpec &spec,
 void write_param_guards_json(std::ostream &oss, const std::vector<ParamGuardSpec> &guards);
 std::vector<ParamGuardSpec> parse_param_guards_json(const std::vector<JsonValue> &arr);
 
-}  // namespace PGAS
+}  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal
 }  // namespace Halide
 
-#endif  // HALIDE_PGAS_GUARD_SYNTHESIZER_H
+#endif  // HALIDE_PROFILE_GUIDED_GUARD_SYNTHESIZER_H

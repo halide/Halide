@@ -1,4 +1,4 @@
-#include "PGASOptions.h"
+#include "Options.h"
 
 #include "ParamParser.h"
 
@@ -7,7 +7,7 @@
 namespace Halide {
 namespace Internal {
 namespace Autoscheduler {
-namespace PGAS {
+namespace ProfileGuided {
 namespace {
 
 // Parses `sandbox_mode` parameter text into `SandboxMode`, raising `user_error` on invalid values.
@@ -57,8 +57,8 @@ void consume_legacy_machine_params(ParamParser &parser) {
 
 }  // namespace
 
-PGASOptions PGASOptions::parse(const AutoschedulerParams &params) {
-    PGASOptions opts;
+Options Options::parse(const AutoschedulerParams &params) {
+    Options opts;
     ParamParser parser(params.extra);
 
     parser.parse("hw_profile", &opts.hw_profile_path);
@@ -97,7 +97,7 @@ PGASOptions PGASOptions::parse(const AutoschedulerParams &params) {
     parser.finish();
 
     if (!opts.config_path.empty()) {
-        opts.tuning = PGASTuningConfig::load_from_json_file(opts.config_path);
+        opts.tuning = TuningConfig::load_from_json_file(opts.config_path);
     }
 
     user_assert(opts.budget_sec > 0.0) << "ProfileGuided: budget_sec must be > 0\n";
@@ -116,7 +116,7 @@ PGASOptions PGASOptions::parse(const AutoschedulerParams &params) {
     return opts;
 }
 
-std::string PGASOptions::canonical_cache_string() const {
+std::string Options::canonical_cache_string() const {
     std::ostringstream oss;
     oss << "mode=" << static_cast<int>(schedule_mode)
         << ";num_candidates=" << num_candidates
@@ -129,7 +129,7 @@ std::string PGASOptions::canonical_cache_string() const {
     return oss.str();
 }
 
-}  // namespace PGAS
+}  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal
 }  // namespace Halide

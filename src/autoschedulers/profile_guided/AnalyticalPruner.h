@@ -1,11 +1,11 @@
-#ifndef HALIDE_PGAS_ANALYTICAL_PRUNER_H
-#define HALIDE_PGAS_ANALYTICAL_PRUNER_H
+#ifndef HALIDE_PROFILE_GUIDED_ANALYTICAL_PRUNER_H
+#define HALIDE_PROFILE_GUIDED_ANALYTICAL_PRUNER_H
 
 #include "DAGAnalyzer.h"
 #include "HardwareProfile.h"
-#include "PGASTuningConfig.h"
 #include "ScheduleTree.h"
 #include "TraceAnalyzer.h"
+#include "TuningConfig.h"
 
 #include <cstdint>
 #include <map>
@@ -15,7 +15,7 @@
 namespace Halide {
 namespace Internal {
 namespace Autoscheduler {
-namespace PGAS {
+namespace ProfileGuided {
 
 struct PruneDecision {
     bool feasible = true;
@@ -42,7 +42,7 @@ PruneDecision evaluate_and_prune_subgraph(ScheduleTree &candidate,
                                           const Target &target,
                                           const HardwareProfile &hw,
                                           uint64_t memory_limit_bytes = 0,
-                                          const PGASTuningConfig &tuning = PGASTuningConfig{});
+                                          const TuningConfig &tuning = TuningConfig{});
 
 // Prunes infeasible schedules, deduplicates by structural hash, sorts by Roofline
 // lower-bound latency, and retains up to `keep_top_k` diverse candidates (always
@@ -55,12 +55,12 @@ std::vector<ScheduleTree> filter_and_rank_candidates(std::vector<ScheduleTree> c
                                                      const HardwareProfile &hw,
                                                      int keep_top_k,
                                                      uint64_t memory_limit_bytes = 0,
-                                                     const PGASTuningConfig &tuning = PGASTuningConfig{},
+                                                     const TuningConfig &tuning = TuningConfig{},
                                                      SubgraphPruneStats *stats_out = nullptr);
 
-}  // namespace PGAS
+}  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal
 }  // namespace Halide
 
-#endif  // HALIDE_PGAS_ANALYTICAL_PRUNER_H
+#endif  // HALIDE_PROFILE_GUIDED_ANALYTICAL_PRUNER_H

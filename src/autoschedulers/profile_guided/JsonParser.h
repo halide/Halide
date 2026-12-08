@@ -1,5 +1,5 @@
-#ifndef HALIDE_PGAS_JSON_PARSER_H
-#define HALIDE_PGAS_JSON_PARSER_H
+#ifndef HALIDE_PROFILE_GUIDED_JSON_PARSER_H
+#define HALIDE_PROFILE_GUIDED_JSON_PARSER_H
 
 #include "HalidePlugin.h"
 
@@ -11,7 +11,7 @@
 namespace Halide {
 namespace Internal {
 namespace Autoscheduler {
-namespace PGAS {
+namespace ProfileGuided {
 
 enum class JsonType {
     Null,
@@ -107,9 +107,9 @@ bool json_read_positive_double(const std::map<std::string, JsonValue> &obj,
 std::string json_escape(const std::string &s);
 std::string format_json_double(double value);
 
-}  // namespace PGAS
+}  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal
 }  // namespace Halide
 
-#endif  // HALIDE_PGAS_JSON_PARSER_H
+#endif  // HALIDE_PROFILE_GUIDED_JSON_PARSER_H

@@ -21,7 +21,7 @@
 namespace Halide {
 namespace Internal {
 namespace Autoscheduler {
-namespace PGAS {
+namespace ProfileGuided {
 
 namespace {
 
@@ -1552,7 +1552,7 @@ void analyze_stage_operand_reuse_matrix(const std::vector<CollectedCallSite> &ca
 // Marks structural cut points via `FusionDP` (`solve_fusion_dp_cuts`).
 void mark_structural_cut_nodes(const Target &target,
                                const HardwareProfile &hw,
-                               const PGASTuningConfig &tuning,
+                               const TuningConfig &tuning,
                                DAGInfo &dag) {
     solve_fusion_dp_cuts(target, hw, tuning, dag);
 }
@@ -1627,7 +1627,7 @@ void mark_round_up_safe_funcs(const Scope<Interval> &param_scope,
 }
 
 // Partitions `dag.nodes` into coarsened `Subgraph`s rooted at structural cut nodes.
-void partition_dag_into_subgraphs(const PGASTuningConfig &tuning, DAGInfo &dag, bool is_gpu) {
+void partition_dag_into_subgraphs(const TuningConfig &tuning, DAGInfo &dag, bool is_gpu) {
     const int num_nodes = static_cast<int>(dag.nodes.size());
     std::vector<int> owner_cut(num_nodes, -1);
 
@@ -1713,7 +1713,7 @@ void partition_dag_into_subgraphs(const PGASTuningConfig &tuning, DAGInfo &dag, 
 DAGInfo analyze_dag(const Pipeline &pipeline,
                     const Target &target,
                     const HardwareProfile &hw,
-                    const PGASTuningConfig &tuning) {
+                    const TuningConfig &tuning) {
     user_assert(pipeline.defined()) << "analyze_dag: pipeline is undefined\n";
 
     DAGInfo dag;
@@ -2479,7 +2479,7 @@ DAGInfo analyze_dag(const Pipeline &pipeline,
     return dag;
 }
 
-}  // namespace PGAS
+}  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal
 }  // namespace Halide

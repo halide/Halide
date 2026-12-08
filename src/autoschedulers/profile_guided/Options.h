@@ -1,8 +1,8 @@
-#ifndef HALIDE_PGAS_OPTIONS_H
-#define HALIDE_PGAS_OPTIONS_H
+#ifndef HALIDE_PROFILE_GUIDED_OPTIONS_H
+#define HALIDE_PROFILE_GUIDED_OPTIONS_H
 
 #include "HalidePlugin.h"
-#include "PGASTuningConfig.h"
+#include "TuningConfig.h"
 
 #include <chrono>
 #include <cstdint>
@@ -11,7 +11,7 @@
 namespace Halide {
 namespace Internal {
 namespace Autoscheduler {
-namespace PGAS {
+namespace ProfileGuided {
 
 enum class SandboxMode {
     Worker,
@@ -26,14 +26,14 @@ enum class ScheduleMode {
     Retarget = 4,  // Lock placement skeleton; re-synthesize hardware-specific split/vector/unroll factors
 };
 
-struct PGASOptions {
+struct Options {
     ScheduleMode schedule_mode = ScheduleMode::Auto;
     std::string hw_profile_path;
     std::string config_path;
     std::string schedule_in_path;
     std::string schedule_out_path;
     std::string report_out_path;
-    PGASTuningConfig tuning;
+    TuningConfig tuning;
     double budget_sec = 60.0;
     int profile_runs = 5;
     int warmup_runs = 2;
@@ -60,7 +60,7 @@ struct PGASOptions {
     int experiment_rounds = 3;
     std::string experiment_out;
 
-    static PGASOptions parse(const AutoschedulerParams &params);
+    static Options parse(const AutoschedulerParams &params);
     std::string canonical_cache_string() const;
 };
 
@@ -89,9 +89,9 @@ public:
     }
 };
 
-}  // namespace PGAS
+}  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal
 }  // namespace Halide
 
-#endif  // HALIDE_PGAS_OPTIONS_H
+#endif  // HALIDE_PROFILE_GUIDED_OPTIONS_H

@@ -1,10 +1,10 @@
-#ifndef HALIDE_PGAS_FUSION_DP_H
-#define HALIDE_PGAS_FUSION_DP_H
+#ifndef HALIDE_PROFILE_GUIDED_FUSION_DP_H
+#define HALIDE_PROFILE_GUIDED_FUSION_DP_H
 
 #include "DAGAnalyzer.h"
 #include "HardwareProfile.h"
-#include "PGASTuningConfig.h"
 #include "ScheduleTree.h"
+#include "TuningConfig.h"
 
 #include <cstdint>
 #include <vector>
@@ -12,7 +12,7 @@
 namespace Halide {
 namespace Internal {
 namespace Autoscheduler {
-namespace PGAS {
+namespace ProfileGuided {
 
 // Roofline-driven Dynamic Programming partitioner over soft DAG edges (Module 2).
 // Objective:
@@ -28,7 +28,7 @@ namespace PGAS {
 //         hardware tiles `(C_L1, C_L2, C_Shared)`.
 void solve_fusion_dp_cuts(const Target &target,
                           const HardwareProfile &hw,
-                          const PGASTuningConfig &tuning,
+                          const TuningConfig &tuning,
                           DAGInfo &dag);
 
 // Evaluates the physical Roofline inequality for keeping producer `node` fused at tile box
@@ -59,9 +59,9 @@ bool can_stage_bounded_gather_halo(const DAGInfo &dag,
                                    std::vector<int64_t> *halo_box_out = nullptr,
                                    uint64_t *halo_bytes_out = nullptr);
 
-}  // namespace PGAS
+}  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal
 }  // namespace Halide
 
-#endif  // HALIDE_PGAS_FUSION_DP_H
+#endif  // HALIDE_PROFILE_GUIDED_FUSION_DP_H

@@ -1,5 +1,5 @@
-#ifndef HALIDE_PGAS_SCHEDULE_GRAPH_H
-#define HALIDE_PGAS_SCHEDULE_GRAPH_H
+#ifndef HALIDE_PROFILE_GUIDED_SCHEDULE_GRAPH_H
+#define HALIDE_PROFILE_GUIDED_SCHEDULE_GRAPH_H
 
 #include "JsonParser.h"
 #include "ScheduleTree.h"
@@ -15,7 +15,7 @@
 namespace Halide {
 namespace Internal {
 namespace Autoscheduler {
-namespace PGAS {
+namespace ProfileGuided {
 
 // Applies all `VirtualStageSpec` nodes (`WrapEdge`, `SplitCone`, `FactorReduction`) attached to
 // `spec` onto live `Pipeline` `Func` handles after base stage and placement directives are set.
@@ -75,9 +75,9 @@ void write_virtual_nodes_json(std::ostream &oss, const std::vector<VirtualStageS
 // Parses a JSON array of virtual stage node objects into `VirtualStageSpec` entries.
 std::vector<VirtualStageSpec> parse_virtual_nodes_json(const std::vector<JsonValue> &arr);
 
-}  // namespace PGAS
+}  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal
 }  // namespace Halide
 
-#endif  // HALIDE_PGAS_SCHEDULE_GRAPH_H
+#endif  // HALIDE_PROFILE_GUIDED_SCHEDULE_GRAPH_H

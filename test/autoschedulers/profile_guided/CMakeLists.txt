@@ -70,9 +70,9 @@ add_executable(
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/HardwareProfile.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/IsoSearch.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/JsonParser.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/PGASDecisionLog.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/PGASOptions.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/PGASTuningConfig.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/DecisionLog.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Options.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/TuningConfig.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/RemoteHook.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/RuleGenerator.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/RuleHelpers.cpp
@@ -108,7 +108,7 @@ target_link_libraries(
     profile_guided_test_end_to_end
     PRIVATE Halide::Halide Halide::Tools ${CMAKE_DL_LIBS}
 )
-add_dependencies(profile_guided_test_end_to_end Halide_ProfileGuided halide_pgas_worker)
+add_dependencies(profile_guided_test_end_to_end Halide_ProfileGuided halide_profile_guided_worker)
 
 add_halide_test(
     profile_guided_test_end_to_end
@@ -127,8 +127,8 @@ add_executable(
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/HardwareProfile.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/IsoSearch.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/JsonParser.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/PGASOptions.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/PGASTuningConfig.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Options.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/TuningConfig.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/RuleGenerator.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/RuleHelpers.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/RuleLegality.cpp
@@ -152,7 +152,7 @@ add_halide_test(profile_guided_test_fuzz GROUPS profile_guided autoschedulers_cp
 # 6. Multi-backend GPU codegen (CUDA, Metal, Vulkan, D3D12Compute, OpenCL, WebGPU) & live GPU test
 add_executable(profile_guided_test_gpu test_gpu.cpp)
 target_link_libraries(profile_guided_test_gpu PRIVATE Halide::Halide Halide::Tools ${CMAKE_DL_LIBS})
-add_dependencies(profile_guided_test_gpu Halide_ProfileGuided halide_pgas_worker)
+add_dependencies(profile_guided_test_gpu Halide_ProfileGuided halide_profile_guided_worker)
 
 add_halide_test(
     profile_guided_test_gpu

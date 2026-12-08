@@ -22,7 +22,7 @@
 namespace Halide {
 namespace Internal {
 namespace Autoscheduler {
-namespace PGAS {
+namespace ProfileGuided {
 
 namespace {
 
@@ -1003,7 +1003,7 @@ bool has_valid_grafted_compute_at_target(const DAGInfo &dag,
 ScheduleTree generate_baseline_schedule(const DAGInfo &dag,
                                         const Target &target,
                                         const HardwareProfile &hw,
-                                        const PGASTuningConfig &tuning,
+                                        const TuningConfig &tuning,
                                         const ScheduleTree *locked_seed) {
     ScheduleTree tree;
     const int n_funcs = static_cast<int>(dag.nodes.size());
@@ -1071,7 +1071,7 @@ std::vector<ScheduleTree> enumerate_subgraph_candidates(const DAGInfo &dag,
                                                         const HardwareProfile &hw,
                                                         int max_candidates,
                                                         uint64_t seed,
-                                                        const PGASTuningConfig &tuning,
+                                                        const TuningConfig &tuning,
                                                         const ScheduleTree *locked_seed,
                                                         const ScheduleTree *precomputed_baseline) {
     ScheduleTree baseline = precomputed_baseline != nullptr ?
@@ -1235,7 +1235,7 @@ ScheduleTree graft_subgraph_schedules(const DAGInfo &dag,
     return grafted;
 }
 
-}  // namespace PGAS
+}  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal
 }  // namespace Halide

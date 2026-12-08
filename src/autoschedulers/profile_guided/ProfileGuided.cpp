@@ -1,8 +1,8 @@
 #include "DAGAnalyzer.h"
+#include "DecisionLog.h"
 #include "GroupEval.h"
 #include "HardwareProfile.h"
-#include "PGASDecisionLog.h"
-#include "PGASOptions.h"
+#include "Options.h"
 #include "RuleHelpers.h"
 #include "ScheduleCache.h"
 #include "ScheduleEmitter.h"
@@ -23,11 +23,11 @@
 namespace Halide {
 namespace Internal {
 namespace Autoscheduler {
-namespace PGAS {
+namespace ProfileGuided {
 namespace {
 
 // Loads `HardwareProfile` from `options.hw_profile_path` when specified, or probes `target` (disabling host probes under `strict_determinism`).
-HardwareProfile resolve_hardware_profile(const Target &target, const PGASOptions &options) {
+HardwareProfile resolve_hardware_profile(const Target &target, const Options &options) {
     if (options.strict_determinism && options.hw_profile_path.empty()) {
         aslog(1) << "ProfileGuided: strict_determinism=1 without explicit hw_profile; "
                  << "using deterministic target-derived hardware profile.\n";
@@ -43,7 +43,7 @@ bool try_apply_cached_schedule(const Pipeline &pipeline,
                                const Target &target,
                                const AutoschedulerParams &params_in,
                                const HardwareProfile &hw,
-                               const PGASOptions &options,
+                               const Options &options,
                                std::string *cache_key_out,
                                AutoSchedulerResults *results) {
     if (options.cache_dir.empty()) {
@@ -139,7 +139,7 @@ struct ProfileGuided {
             << "Expected autoscheduler name 'ProfileGuided', got '" << params_in.name << "'\n";
         user_assert(pipeline.defined()) << "ProfileGuided: pipeline is undefined\n";
 
-        const PGASOptions options = PGASOptions::parse(params_in);
+        const Options options = Options::parse(params_in);
         BudgetTimer timer(options.budget_sec);
         const HardwareProfile hw = resolve_hardware_profile(target, options);
         // Persistent candidate workers live only for this autoscheduling run (also on exceptions).
@@ -295,7 +295,7 @@ struct ProfileGuided {
 REGISTER_AUTOSCHEDULER(ProfileGuided)
 
 }  // namespace
-}  // namespace PGAS
+}  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal
 }  // namespace Halide

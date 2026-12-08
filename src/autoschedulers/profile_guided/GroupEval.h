@@ -1,9 +1,9 @@
-#ifndef HALIDE_PGAS_GROUP_EVAL_H
-#define HALIDE_PGAS_GROUP_EVAL_H
+#ifndef HALIDE_PROFILE_GUIDED_GROUP_EVAL_H
+#define HALIDE_PROFILE_GUIDED_GROUP_EVAL_H
 
 #include "DAGAnalyzer.h"
 #include "HardwareProfile.h"
-#include "PGASOptions.h"
+#include "Options.h"
 #include "ScheduleTree.h"
 
 #include <string>
@@ -12,7 +12,7 @@
 namespace Halide {
 namespace Internal {
 namespace Autoscheduler {
-namespace PGAS {
+namespace ProfileGuided {
 
 // Partitions `tree` into fusion groups. A group is one Func realized at root (its sink) plus every
 // Func computed inside the sink's loop nest; inlined Funcs join each group that reads them.
@@ -58,7 +58,7 @@ GroupingMeasurement measure_grouping(const Pipeline &pipeline,
                                      const ScheduleTree &tree,
                                      const Target &target,
                                      const HardwareProfile &hw,
-                                     const PGASOptions &options,
+                                     const Options &options,
                                      const std::string &label,
                                      int rounds = 1);
 
@@ -70,13 +70,13 @@ void run_group_additivity_experiment(const Pipeline &pipeline,
                                      const ScheduleTree &tree,
                                      const Target &target,
                                      const HardwareProfile &hw,
-                                     const PGASOptions &options,
+                                     const Options &options,
                                      int num_variants,
                                      const std::string &out_path);
 
-}  // namespace PGAS
+}  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal
 }  // namespace Halide
 
-#endif  // HALIDE_PGAS_GROUP_EVAL_H
+#endif  // HALIDE_PROFILE_GUIDED_GROUP_EVAL_H

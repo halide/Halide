@@ -1,5 +1,5 @@
-#ifndef HALIDE_PGAS_TUNING_CONFIG_H
-#define HALIDE_PGAS_TUNING_CONFIG_H
+#ifndef HALIDE_PROFILE_GUIDED_TUNING_CONFIG_H
+#define HALIDE_PROFILE_GUIDED_TUNING_CONFIG_H
 
 #include "HalidePlugin.h"
 
@@ -10,7 +10,7 @@
 namespace Halide {
 namespace Internal {
 namespace Autoscheduler {
-namespace PGAS {
+namespace ProfileGuided {
 
 struct DAGTuningConfig {
     int default_spatial_extent = 1024;
@@ -166,7 +166,7 @@ struct SearchTuningConfig {
     int isolated_subgraph_min_dag_nodes = 24;
 };
 
-struct PGASTuningConfig {
+struct TuningConfig {
     DAGTuningConfig dag;
     GrammarTuningConfig grammar;
     PrunerTuningConfig pruner;
@@ -174,18 +174,18 @@ struct PGASTuningConfig {
 
     // Loads tuning overrides from a JSON file (partial overrides supported; unspecified
     // fields keep their defaults).
-    static PGASTuningConfig load_from_json_file(const std::string &path);
+    static TuningConfig load_from_json_file(const std::string &path);
 
     // Parses tuning overrides from a JSON string.
-    static PGASTuningConfig parse_json(const std::string &json_str);
+    static TuningConfig parse_json(const std::string &json_str);
 
     // Serializes the complete resolved configuration to canonical JSON.
     std::string to_json() const;
 };
 
-}  // namespace PGAS
+}  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal
 }  // namespace Halide
 
-#endif  // HALIDE_PGAS_TUNING_CONFIG_H
+#endif  // HALIDE_PROFILE_GUIDED_TUNING_CONFIG_H

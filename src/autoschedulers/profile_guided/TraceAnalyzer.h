@@ -1,8 +1,8 @@
-#ifndef HALIDE_PGAS_TRACE_ANALYZER_H
-#define HALIDE_PGAS_TRACE_ANALYZER_H
+#ifndef HALIDE_PROFILE_GUIDED_TRACE_ANALYZER_H
+#define HALIDE_PROFILE_GUIDED_TRACE_ANALYZER_H
 
 #include "DAGAnalyzer.h"
-#include "PGASOptions.h"
+#include "Options.h"
 
 #include <cstdint>
 #include <map>
@@ -12,7 +12,7 @@
 namespace Halide {
 namespace Internal {
 namespace Autoscheduler {
-namespace PGAS {
+namespace ProfileGuided {
 
 struct FuncTraceSummary {
     std::string func_name;
@@ -76,18 +76,18 @@ void reset_pipeline_schedules_in_place(Pipeline &pipeline);
 PreparedPipelineIO prepare_pipeline_io(Pipeline &pipeline,
                                        const DAGInfo &dag,
                                        const Target &target,
-                                       const PGASOptions &options,
+                                       const Options &options,
                                        bool use_proxy_scale);
 
 // Runs Phase 1 single-pass proxy tracing and refines dynamic bounds/reuse in `dag`.
 TraceReport run_proxy_trace(const Pipeline &pipeline,
                             const Target &target,
-                            const PGASOptions &options,
+                            const Options &options,
                             DAGInfo &dag);
 
-}  // namespace PGAS
+}  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal
 }  // namespace Halide
 
-#endif  // HALIDE_PGAS_TRACE_ANALYZER_H
+#endif  // HALIDE_PROFILE_GUIDED_TRACE_ANALYZER_H

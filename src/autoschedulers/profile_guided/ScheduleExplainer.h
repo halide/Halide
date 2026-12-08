@@ -1,15 +1,15 @@
-#ifndef HALIDE_PGAS_SCHEDULE_EXPLAINER_H
-#define HALIDE_PGAS_SCHEDULE_EXPLAINER_H
+#ifndef HALIDE_PROFILE_GUIDED_SCHEDULE_EXPLAINER_H
+#define HALIDE_PROFILE_GUIDED_SCHEDULE_EXPLAINER_H
 
 #include "DAGAnalyzer.h"
+#include "DecisionLog.h"
 #include "HardwareProfile.h"
-#include "PGASDecisionLog.h"
 #include "ScheduleTree.h"
 
 namespace Halide {
 namespace Internal {
 namespace Autoscheduler {
-namespace PGAS {
+namespace ProfileGuided {
 
 // Fills `FuncScheduleSpec::reason` for every Func in `tree` with a short plain-language
 // explanation of its directives, derived from the final schedule itself: buffer sizes against
@@ -22,9 +22,9 @@ void explain_schedule(ScheduleTree &tree,
                       const HardwareProfile &hw,
                       const DecisionLog *log = nullptr);
 
-}  // namespace PGAS
+}  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal
 }  // namespace Halide
 
-#endif  // HALIDE_PGAS_SCHEDULE_EXPLAINER_H
+#endif  // HALIDE_PROFILE_GUIDED_SCHEDULE_EXPLAINER_H

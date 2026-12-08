@@ -1,6 +1,6 @@
 #include "DAGAnalyzer.h"
 #include "HardwareProfile.h"
-#include "PGASOptions.h"
+#include "Options.h"
 #include "SandboxedRunner.h"
 #include "ScheduleTree.h"
 #include "TraceAnalyzer.h"
@@ -43,7 +43,7 @@ namespace {
 
 using namespace Halide;
 using namespace Halide::Internal;
-using namespace Halide::Internal::Autoscheduler::PGAS;
+using namespace Halide::Internal::Autoscheduler::ProfileGuided;
 
 // Unescapes `\\`, `\n`, `\r`, and `\t` sequences encoded in single-line worker request fields.
 std::string unescape_line(const std::string &s) {
@@ -230,7 +230,7 @@ void bind_decoded_scalar_value(Parameter &p, const std::string &encoded) {
 struct WorkerRequest {
     Target target;
     HardwareProfile hw;
-    PGASOptions options;
+    Options options;
     std::vector<ScheduleTree> candidates;
     bool collect_profile_counters = false;
     int isolated_subgraph_id = -1;
@@ -240,7 +240,7 @@ struct WorkerRequest {
 // Applies a single `opt.<opt_key>=<val>` line from the worker wire format into `*options`.
 void parse_worker_option_field(const std::string &opt_key,
                                const std::string &val,
-                               PGASOptions *options) {
+                               Options *options) {
     if (opt_key == "schedule_mode") {
         const int sm = parse_int_val(val, 0);
         if (sm >= 0 && sm <= 4) {
@@ -253,7 +253,7 @@ void parse_worker_option_field(const std::string &opt_key,
     } else if (opt_key == "tuning_json") {
         const std::string tj = unescape_line(val);
         if (!tj.empty()) {
-            options->tuning = PGASTuningConfig::parse_json(tj);
+            options->tuning = TuningConfig::parse_json(tj);
         }
     } else if (opt_key == "budget_sec") {
         options->budget_sec = parse_double_val(val, 60.0);
@@ -441,7 +441,7 @@ void configure_platform_crash_suppression() {
 void prebind_batch_pipeline_inputs(const Pipeline &p,
                                    const DAGInfo &dag,
                                    const Target &target,
-                                   const PGASOptions &options) {
+                                   const Options &options) {
     (void)target;
     try {
         Pipeline init_clone = clone_unscheduled_pipeline(p);
@@ -604,7 +604,7 @@ CandidateRunResult evaluate_request(LoadedPipeline &lp, const std::string &paylo
     return res;
 }
 
-// `halide_pgas_worker --serve`: evaluates candidates sent by the plugin's `WorkerPool` until QUIT
+// `halide_profile_guided_worker --serve`: evaluates candidates sent by the plugin's `WorkerPool` until QUIT
 // or end of input. Loaded pipelines are cached by key (a few, LRU) so alternating between the full
 // pipeline and isolated sub-pipelines does not repeat deserialization and input-bounds inference.
 int run_serve_loop() {
@@ -656,11 +656,11 @@ int run_serve_loop() {
                 res = evaluate_request(*loaded.front().second, frame.payload, frame.id, channel);
             } catch (const std::bad_alloc &) {
                 res.out_of_memory = true;
-                res.error_message = "std::bad_alloc in halide_pgas_worker";
+                res.error_message = "std::bad_alloc in halide_profile_guided_worker";
             } catch (const std::exception &e) {
                 res.error_message = e.what();
             } catch (...) {
-                res.error_message = "Unknown exception in halide_pgas_worker";
+                res.error_message = "Unknown exception in halide_profile_guided_worker";
             }
         }
         if (!channel.send("RESULT", frame.id, res.serialize_text())) {
@@ -675,7 +675,7 @@ int run_serve_loop() {
 int main(int argc, char **argv) {
     configure_platform_crash_suppression();
     if (argc != 2 || std::string(argv[1]) != "--serve") {
-        std::cerr << "Usage: halide_pgas_worker --serve\n"
+        std::cerr << "Usage: halide_profile_guided_worker --serve\n"
                      "Evaluates PGAS schedule candidates sent by the ProfileGuided plugin over stdin/stdout.\n";
         return 2;
     }

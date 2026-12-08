@@ -1,5 +1,5 @@
-#ifndef HALIDE_PGAS_HARDWARE_PROFILE_H
-#define HALIDE_PGAS_HARDWARE_PROFILE_H
+#ifndef HALIDE_PROFILE_GUIDED_HARDWARE_PROFILE_H
+#define HALIDE_PROFILE_GUIDED_HARDWARE_PROFILE_H
 
 #include "HalidePlugin.h"
 
@@ -9,7 +9,7 @@
 namespace Halide {
 namespace Internal {
 namespace Autoscheduler {
-namespace PGAS {
+namespace ProfileGuided {
 
 struct CoreTopology {
     int performance_cores = 4;
@@ -89,9 +89,9 @@ struct HardwareProfile {
     std::string to_json() const;
 };
 
-}  // namespace PGAS
+}  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal
 }  // namespace Halide
 
-#endif  // HALIDE_PGAS_HARDWARE_PROFILE_H
+#endif  // HALIDE_PROFILE_GUIDED_HARDWARE_PROFILE_H

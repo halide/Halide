@@ -8,7 +8,7 @@
 namespace Halide {
 namespace Internal {
 namespace Autoscheduler {
-namespace PGAS {
+namespace ProfileGuided {
 
 namespace {
 
@@ -1336,7 +1336,7 @@ std::vector<VirtualStageSpec> parse_virtual_nodes_json(const std::vector<JsonVal
     return out;
 }
 
-}  // namespace PGAS
+}  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal
 }  // namespace Halide

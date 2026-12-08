@@ -1,14 +1,13 @@
 #include "AnalyticalPruner.h"
 #include "DAGAnalyzer.h"
+#include "DecisionLog.h"
 #include "FusionDP.h"
 #include "GroupEval.h"
 #include "GuardSynthesizer.h"
 #include "HardwareProfile.h"
 #include "IsoSearch.h"
 #include "JsonParser.h"
-#include "PGASDecisionLog.h"
-#include "PGASOptions.h"
-#include "PGASTuningConfig.h"
+#include "Options.h"
 #include "RuleGenerator.h"
 #include "RuleHelpers.h"
 #include "RuleLegality.h"
@@ -26,6 +25,7 @@
 #include "TensorTiler.h"
 #include "TournamentSearch.h"
 #include "TraceAnalyzer.h"
+#include "TuningConfig.h"
 #include "WorkModel.h"
 #include "WorkerProtocol.h"
 
@@ -38,7 +38,7 @@
 #include <string>
 
 using namespace Halide;
-using namespace Halide::Internal::Autoscheduler::PGAS;
+using namespace Halide::Internal::Autoscheduler::ProfileGuided;
 
 namespace {
 
@@ -116,9 +116,9 @@ bool test_sha256_and_json() {
     PGAS_CHECK(cuda_hp.gpu.present);
     PGAS_CHECK(cuda_hp.gpu.warp_or_simdgroup_width == 32);
 
-    // Test PGASTuningConfig default serialization, partial JSON override, and file loading.
-    PGASTuningConfig def_cfg;
-    PGASTuningConfig rt_cfg = PGASTuningConfig::parse_json(def_cfg.to_json());
+    // Test TuningConfig default serialization, partial JSON override, and file loading.
+    TuningConfig def_cfg;
+    TuningConfig rt_cfg = TuningConfig::parse_json(def_cfg.to_json());
     PGAS_CHECK(rt_cfg.to_json() == def_cfg.to_json());
     PGAS_CHECK(rt_cfg.grammar.max_inlined_ast_ops == 64);
 
@@ -128,7 +128,7 @@ bool test_sha256_and_json() {
         "pruner": { "l1d_utilization_cap": 0.80 },
         "search": { "nnls_ridge_lambda": 2.5, "cegar_low_utilization_ratio": 0.60 }
     })";
-    PGASTuningConfig custom_cfg = PGASTuningConfig::parse_json(override_json);
+    TuningConfig custom_cfg = TuningConfig::parse_json(override_json);
     PGAS_CHECK(custom_cfg.dag.multiscale_min_pyramid_depth == 4);
     PGAS_CHECK(custom_cfg.dag.default_spatial_extent == 1024);
     PGAS_CHECK(custom_cfg.grammar.max_inlined_ast_ops == 80);
@@ -146,7 +146,7 @@ bool test_sha256_and_json() {
         PGAS_CHECK(ofs.good());
     }
     AutoschedulerParams params("ProfileGuided", {{"config", tmp_cfg_path.string()}});
-    PGASOptions parsed_opts = PGASOptions::parse(params);
+    Options parsed_opts = Options::parse(params);
     PGAS_CHECK(parsed_opts.tuning.grammar.max_inlined_ast_ops == 80);
     std::filesystem::remove(tmp_cfg_path);
 
@@ -279,7 +279,7 @@ bool test_partial_schedule_lifting() {
 
     // Enumerate partial-locked candidates and verify `blur_x` discovers `out`'s `user_yo`/`user_yi` loops!
     auto cands = enumerate_subgraph_candidates(
-        dag, TraceReport{}, 0, target, hw, 12, 1337, PGASTuningConfig{}, &lifted);
+        dag, TraceReport{}, 0, target, hw, 12, 1337, TuningConfig{}, &lifted);
     PGAS_CHECK(cands.size() >= 2);
     bool attached_to_user_var = false;
     for (const ScheduleTree &c : cands) {
@@ -302,7 +302,7 @@ bool test_partial_schedule_lifting() {
 bool test_dag_tracer_grammar_pruner_and_cache() {
     Target target = get_jit_target_from_environment();
     HardwareProfile hw = HardwareProfile::probe_for_target(target);
-    PGASOptions opts;
+    Options opts;
     opts.num_candidates = 12;
 
     // Build a 5-octave pyramid + fixed 3x4 color matrix + LUT pipeline to verify
@@ -389,7 +389,7 @@ bool test_dag_tracer_grammar_pruner_and_cache() {
     std::string key1 = compute_cache_key(p, target, hw, opts);
     std::string key2 = compute_cache_key(p, target, hw, opts);
     PGAS_CHECK(key1 == key2 && key1.size() == 64);
-    PGASOptions tweaked_opts = opts;
+    Options tweaked_opts = opts;
     tweaked_opts.tuning.pruner.l1d_utilization_cap = 0.60;
     std::string key3 = compute_cache_key(p, target, hw, tweaked_opts);
     PGAS_CHECK(key3 != key1);
@@ -916,7 +916,7 @@ bool test_extensions_1_to_5() {
 
     // 1. Config & ScheduleTree JSON / C++ Emitter round-trip for new Extension 1-5 fields.
     {
-        PGASTuningConfig cfg;
+        TuningConfig cfg;
         cfg.dag.max_phase_lcm_period = 8;
         cfg.dag.sublinear_probe_max_growth_ratio = 1.75;
         cfg.grammar.enable_reuse_matrix_axis = false;
@@ -931,7 +931,7 @@ bool test_extensions_1_to_5() {
         cfg.search.enable_isolated_subgraph_eval = false;
         cfg.search.isolated_subgraph_min_dag_nodes = 32;
 
-        PGASTuningConfig rt = PGASTuningConfig::parse_json(cfg.to_json());
+        TuningConfig rt = TuningConfig::parse_json(cfg.to_json());
         PGAS_CHECK(rt.dag.max_phase_lcm_period == 8);
         PGAS_CHECK(std::abs(rt.dag.sublinear_probe_max_growth_ratio - 1.75) < 1e-6);
         PGAS_CHECK(!rt.grammar.enable_reuse_matrix_axis);
@@ -1189,7 +1189,7 @@ bool test_extensions_1_to_5() {
             bx->hoist_storage = true;
             bx->async_producer = true;
             apply_rule4_hardware_binding_and_legality(
-                bad_hoist, dag_a, nullptr, host_t, cpu_hw, PGASTuningConfig{}.grammar);
+                bad_hoist, dag_a, nullptr, host_t, cpu_hw, TuningConfig{}.grammar);
             PGAS_CHECK(!bad_hoist.find_func("async_blur_x")->async_producer);
         }
         // (b) Downstream `async_blur_y` marked `async_producer` while upstream `async_blur_x` is non-async
@@ -1211,7 +1211,7 @@ bool test_extensions_1_to_5() {
             by->fold_storage = StorageFoldSpec{"y", 4, true};
             by->async_producer = true;
             apply_rule4_hardware_binding_and_legality(
-                bad_nest, dag_a, nullptr, host_t, cpu_hw, PGASTuningConfig{}.grammar);
+                bad_nest, dag_a, nullptr, host_t, cpu_hw, TuningConfig{}.grammar);
             PGAS_CHECK(!bad_nest.find_func("async_blur_y")->async_producer);
         }
         // (c) `.async()` and `.prefetch()` on GPU target -> cleared; `.gpu_max_registers` preserved on CUDA!
@@ -1228,7 +1228,7 @@ bool test_extensions_1_to_5() {
             }
             out_s->gpu_max_registers = 64;
             apply_rule4_hardware_binding_and_legality(
-                gpu_check, dag_a, nullptr, cuda_t, gpu_hw, PGASTuningConfig{}.grammar);
+                gpu_check, dag_a, nullptr, cuda_t, gpu_hw, TuningConfig{}.grammar);
             PGAS_CHECK(!gpu_check.find_func("async_blur_x")->async_producer);
             PGAS_CHECK(gpu_check.find_func("async_out")->stages[0].prefetches.empty());
             PGAS_CHECK(gpu_check.find_func("async_out")->gpu_max_registers == 64);
@@ -1976,7 +1976,7 @@ bool test_compile_throughput() {
     Pipeline hist_p(hist);
     DAGInfo hist_dag = analyze_dag(hist_p, host_t, cpu_hw);
     ScopedParameterBindings hist_guard(hist_p);
-    PreparedPipelineIO hist_io = prepare_pipeline_io(hist_p, hist_dag, host_t, PGASOptions{}, /*use_proxy_scale=*/false);
+    PreparedPipelineIO hist_io = prepare_pipeline_io(hist_p, hist_dag, host_t, Options{}, /*use_proxy_scale=*/false);
     const Buffer<> &hb = hist_io.input_buffers.at(hist_in.name());
     PGAS_CHECK(hb.dim(0).extent() == 64 && hb.dim(1).extent() == 48);
     return true;
@@ -2186,7 +2186,7 @@ bool test_prefetch_root_only_isolated_helper_and_v2_json_migration() {
         hs->compute_at_func = sg0_b.name();
         hs->compute_at_var = s0->stages[0].reorder_vars.back();
 
-        PGASOptions opts;
+        Options opts;
         opts.sandbox_mode = SandboxMode::InProcess;
         CandidateRunResult res = evaluate_candidate_in_process(
             p, tree, dag, host_t, cpu_hw, opts, /*collect_profile_counters=*/false, out_n->subgraph_id);
@@ -2553,7 +2553,7 @@ bool test_dag_analyzer_cache_and_tournament() {
         PGAS_CHECK(hv_n->is_structural_cut && hv_n->cut_reason == "shared_across_subgraphs");
     }
 
-    // 2. `ScheduleCache` persistence/corrupt-file tolerance, `PGASOptions::canonical_cache_string()`,
+    // 2. `ScheduleCache` persistence/corrupt-file tolerance, `Options::canonical_cache_string()`,
     //    and `effective_compile_workers` CPU vs. GPU scaling.
     {
         const std::filesystem::path tmp_cache =
@@ -2569,12 +2569,12 @@ bool test_dag_analyzer_cache_and_tournament() {
         DAGInfo dag = analyze_dag(pipe, host_t, cpu_hw);
         ScheduleTree tree = generate_baseline_schedule(dag, host_t, cpu_hw);
 
-        PGASOptions opt_a;
+        Options opt_a;
         opt_a.budget_sec = 10.0;
-        PGASOptions opt_b;
+        Options opt_b;
         opt_b.budget_sec = 20.0;
         PGAS_CHECK(opt_a.canonical_cache_string() == opt_b.canonical_cache_string());
-        PGASOptions opt_c;
+        Options opt_c;
         opt_c.tuning.grammar.max_inlined_ast_ops = 32;
         PGAS_CHECK(opt_a.canonical_cache_string() != opt_c.canonical_cache_string());
 
@@ -2598,7 +2598,7 @@ bool test_dag_analyzer_cache_and_tournament() {
         HardwareProfile hw16 = cpu_hw;
         hw16.core_topology.performance_cores = 16;
         hw16.core_topology.efficiency_cores = 0;
-        PGASOptions w_opt;
+        Options w_opt;
         w_opt.tuning.search.parallel_compile_workers = 0;
         PGAS_CHECK(effective_compile_workers(w_opt, hw16, host_t) == 4);
         const Target cuda_t = host_t.with_feature(Target::CUDA).with_feature(Target::CUDACapability80);
@@ -2615,7 +2615,7 @@ bool test_dag_analyzer_cache_and_tournament() {
 
         Pipeline p(b);
         DAGInfo dag = analyze_dag(p, host_t, cpu_hw);
-        PGASOptions opts;
+        Options opts;
         opts.sandbox_mode = SandboxMode::InProcess;
         opts.num_candidates = 4;
         opts.profile_runs = 2;
@@ -3002,7 +3002,7 @@ bool test_group_partition_and_gather_work() {
     PGAS_CHECK(out_group != nullptr && out_group->func_indices.size() == 3);
     PGAS_CHECK(out_group->external_producer_indices == std::vector<int>{g_idx});
 
-    PGASOptions opts;
+    Options opts;
     const GroupingMeasurement m = measure_grouping(p, dag, tree, host_t, cpu_hw, opts, "unit");
     PGAS_CHECK(m.whole_succeeded && m.groups.size() == 2 && m.all_groups_succeeded());
     PGAS_CHECK(m.sum_group_ms() > 0.0);

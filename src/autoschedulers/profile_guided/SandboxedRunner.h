@@ -1,9 +1,9 @@
-#ifndef HALIDE_PGAS_SANDBOXED_RUNNER_H
-#define HALIDE_PGAS_SANDBOXED_RUNNER_H
+#ifndef HALIDE_PROFILE_GUIDED_SANDBOXED_RUNNER_H
+#define HALIDE_PROFILE_GUIDED_SANDBOXED_RUNNER_H
 
 #include "DAGAnalyzer.h"
 #include "HardwareProfile.h"
-#include "PGASOptions.h"
+#include "Options.h"
 #include "ScheduleTree.h"
 
 #include <cstdint>
@@ -14,7 +14,7 @@
 namespace Halide {
 namespace Internal {
 namespace Autoscheduler {
-namespace PGAS {
+namespace ProfileGuided {
 
 struct FuncProfileMetrics {
     std::string func_name;
@@ -65,7 +65,7 @@ struct CandidateRunResult {
 };
 
 // Evaluates a single candidate ScheduleTree either in-process (ProfilerScope +
-// custom_malloc byte cap + custom_error) or inside an isolated `halide_pgas_worker`
+// custom_malloc byte cap + custom_error) or inside an isolated `halide_profile_guided_worker`
 // subprocess (Windows CreateProcess + JobObject / POSIX posix_spawn + setrlimit),
 // or via `RemoteHook` when `options.exec_hook` is configured.
 //
@@ -78,12 +78,12 @@ CandidateRunResult evaluate_candidate(const Pipeline &pipeline,
                                       const DAGInfo &dag,
                                       const Target &target,
                                       const HardwareProfile &hw,
-                                      const PGASOptions &options,
+                                      const Options &options,
                                       bool collect_profile_counters,
                                       double timeout_sec,
                                       int isolated_subgraph_id = -1);
 
-// Direct in-process evaluation entry point (also invoked inside `halide_pgas_worker`).
+// Direct in-process evaluation entry point (also invoked inside `halide_profile_guided_worker`).
 // When `on_compiled_wait_for_go` is non-null, invokes it immediately after `compile_jit`
 // completes and before warmup/timing epochs begin; returning false aborts execution cleanly.
 CandidateRunResult evaluate_candidate_in_process(
@@ -92,7 +92,7 @@ CandidateRunResult evaluate_candidate_in_process(
     const DAGInfo &dag,
     const Target &target,
     const HardwareProfile &hw,
-    const PGASOptions &options,
+    const Options &options,
     bool collect_profile_counters,
     int isolated_subgraph_id = -1,
     bool reuse_bound_inputs = false,
@@ -120,7 +120,7 @@ bool can_isolate_subgraph(const Pipeline &pipeline,
                           int subgraph_id,
                           const Target &target,
                           const HardwareProfile &hw,
-                          const PGASTuningConfig &tuning);
+                          const TuningConfig &tuning);
 
 // Evaluates a batch of candidates while amortizing pipeline serialization, worker
 // process startup, and input bounds inference across the entire batch. Preserves
@@ -132,7 +132,7 @@ std::vector<CandidateRunResult> evaluate_candidates_batch(
     const DAGInfo &dag,
     const Target &target,
     const HardwareProfile &hw,
-    const PGASOptions &options,
+    const Options &options,
     bool collect_profile_counters,
     double total_timeout_sec,
     int isolated_subgraph_id = -1,
@@ -142,11 +142,11 @@ std::vector<CandidateRunResult> evaluate_candidates_batch(
 // half the physical cores for GPU targets and a quarter for CPU targets (each worker compiles
 // single-threaded; on CPU, 8 workers on 16 cores left searches noisier than 4 for reasons not yet
 // identified -- prior CPU load alone was ruled out). Never more than half the physical cores.
-int effective_compile_workers(const PGASOptions &options, const HardwareProfile &hw, const Target &target);
+int effective_compile_workers(const Options &options, const HardwareProfile &hw, const Target &target);
 
-}  // namespace PGAS
+}  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal
 }  // namespace Halide
 
-#endif  // HALIDE_PGAS_SANDBOXED_RUNNER_H
+#endif  // HALIDE_PROFILE_GUIDED_SANDBOXED_RUNNER_H

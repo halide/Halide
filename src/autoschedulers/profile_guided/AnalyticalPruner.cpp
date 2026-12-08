@@ -20,7 +20,7 @@
 namespace Halide {
 namespace Internal {
 namespace Autoscheduler {
-namespace PGAS {
+namespace ProfileGuided {
 namespace {
 
 uint64_t saturating_mul(uint64_t a, uint64_t b) {
@@ -3134,7 +3134,7 @@ std::vector<ScheduleTree> build_soft_bounded_fallback_candidates(
     const HardwareProfile &hw,
     int k,
     uint64_t memory_limit_bytes,
-    const PGASTuningConfig &tuning) {
+    const TuningConfig &tuning) {
     aslog(1) << "ProfileGuided: strict cache bounds pruned all " << unique_inputs.size()
              << " candidates in subgraph " << subgraph_id
              << "; retaining top soft-bounded candidates + baseline.\n";
@@ -3245,7 +3245,7 @@ PruneDecision evaluate_and_prune_subgraph(ScheduleTree &candidate,
                                           const Target &target,
                                           const HardwareProfile &hw,
                                           uint64_t memory_limit_bytes,
-                                          const PGASTuningConfig &tuning) {
+                                          const TuningConfig &tuning) {
     PruneDecision decision;
     Subgraph fallback_sg;
     const Subgraph *sg = resolve_subgraph(dag, subgraph_id, &fallback_sg);
@@ -3326,7 +3326,7 @@ std::vector<ScheduleTree> filter_and_rank_candidates(std::vector<ScheduleTree> c
                                                      const HardwareProfile &hw,
                                                      int keep_top_k,
                                                      uint64_t memory_limit_bytes,
-                                                     const PGASTuningConfig &tuning,
+                                                     const TuningConfig &tuning,
                                                      SubgraphPruneStats *stats_out) {
     const int k = (std::max)(1, keep_top_k);
     Subgraph fallback_sg;
@@ -3432,7 +3432,7 @@ std::vector<ScheduleTree> filter_and_rank_candidates(std::vector<ScheduleTree> c
     return result;
 }
 
-}  // namespace PGAS
+}  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal
 }  // namespace Halide

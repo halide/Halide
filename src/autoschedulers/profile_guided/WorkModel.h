@@ -1,5 +1,5 @@
-#ifndef HALIDE_PGAS_WORK_MODEL_H
-#define HALIDE_PGAS_WORK_MODEL_H
+#ifndef HALIDE_PROFILE_GUIDED_WORK_MODEL_H
+#define HALIDE_PROFILE_GUIDED_WORK_MODEL_H
 
 #include "DAGAnalyzer.h"
 
@@ -9,7 +9,7 @@
 namespace Halide {
 namespace Internal {
 namespace Autoscheduler {
-namespace PGAS {
+namespace ProfileGuided {
 
 // Schedule-independent lower bounds on what any schedule of a pipeline must do: every Func
 // stage evaluated exactly once over its estimated domain (no recompute), and every pipeline
@@ -47,9 +47,9 @@ PipelineWork compute_pipeline_work(const DAGInfo &dag);
 
 void save_pipeline_work_json(const PipelineWork &work, const std::string &path);
 
-}  // namespace PGAS
+}  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal
 }  // namespace Halide
 
-#endif  // HALIDE_PGAS_WORK_MODEL_H
+#endif  // HALIDE_PROFILE_GUIDED_WORK_MODEL_H

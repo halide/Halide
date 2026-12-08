@@ -1,5 +1,5 @@
-#ifndef HALIDE_PGAS_SHA256_HASHER_H
-#define HALIDE_PGAS_SHA256_HASHER_H
+#ifndef HALIDE_PROFILE_GUIDED_SHA256_HASHER_H
+#define HALIDE_PROFILE_GUIDED_SHA256_HASHER_H
 
 #include <cstddef>
 #include <cstdint>
@@ -8,7 +8,7 @@
 namespace Halide {
 namespace Internal {
 namespace Autoscheduler {
-namespace PGAS {
+namespace ProfileGuided {
 
 class Sha256Hasher {
     uint32_t state_[8];
@@ -31,9 +31,9 @@ public:
 std::string sha256_hex(const void *data, size_t size);
 std::string sha256_hex(const std::string &text);
 
-}  // namespace PGAS
+}  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal
 }  // namespace Halide
 
-#endif  // HALIDE_PGAS_SHA256_HASHER_H
+#endif  // HALIDE_PROFILE_GUIDED_SHA256_HASHER_H

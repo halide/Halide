@@ -52,7 +52,7 @@
 namespace Halide {
 namespace Internal {
 namespace Autoscheduler {
-namespace PGAS {
+namespace ProfileGuided {
 namespace {
 
 namespace fs = std::filesystem;
@@ -1066,7 +1066,7 @@ bool try_build_isolated_subpipeline(Pipeline &cloned_full,
                                     int isolated_subgraph_id,
                                     const Target &target,
                                     const HardwareProfile &hw,
-                                    const PGASTuningConfig &tuning,
+                                    const TuningConfig &tuning,
                                     Pipeline *sub_pipe_out,
                                     DAGInfo *sub_dag_out,
                                     ScheduleTree *sub_tree_out,
@@ -1258,7 +1258,7 @@ bool can_isolate_subgraph(const Pipeline &pipeline,
                           int subgraph_id,
                           const Target &target,
                           const HardwareProfile &hw,
-                          const PGASTuningConfig &tuning) {
+                          const TuningConfig &tuning) {
     Pipeline cloned = clone_unscheduled_pipeline(pipeline);
     Pipeline sub_pipe;
     DAGInfo sub_dag;
@@ -1314,11 +1314,11 @@ std::string get_host_executable_directory() {
     return "";
 }
 
-std::string locate_worker_executable(const PGASOptions &options) {
+std::string locate_worker_executable(const Options &options) {
 #ifdef _WIN32
-    constexpr const char *kWorkerExe = "halide_pgas_worker.exe";
+    constexpr const char *kWorkerExe = "halide_profile_guided_worker.exe";
 #else
-    constexpr const char *kWorkerExe = "halide_pgas_worker";
+    constexpr const char *kWorkerExe = "halide_profile_guided_worker";
 #endif
 
     auto check_candidate = [](const fs::path &p) -> std::string {
@@ -1336,7 +1336,7 @@ std::string locate_worker_executable(const PGASOptions &options) {
         }
     }
 
-    std::string env_worker = get_env_variable("HL_PGAS_WORKER");
+    std::string env_worker = get_env_variable("HL_PROFILE_GUIDED_WORKER");
     if (!env_worker.empty()) {
         std::string found = check_candidate(fs::path(env_worker));
         if (!found.empty()) {
@@ -1455,10 +1455,10 @@ void serialize_parameter_records(const std::map<std::string, Parameter> &ext_par
     }
 }
 
-// Serializes a `pgas_worker_request_v1` payload for evaluating `candidate` inside `halide_pgas_worker`.
+// Serializes a `pgas_worker_request_v1` payload for evaluating `candidate` inside `halide_profile_guided_worker`.
 std::string serialize_worker_request(const Target &target,
                                      const HardwareProfile &hw,
-                                     const PGASOptions &options,
+                                     const Options &options,
                                      bool collect_profile_counters,
                                      int isolated_subgraph_id,
                                      const ScheduleTree &candidate,
@@ -1631,7 +1631,7 @@ bool prepare_candidate_execution_pipeline(const Pipeline &pipeline,
                                           const DAGInfo &dag,
                                           const Target &target,
                                           const HardwareProfile &hw,
-                                          const PGASOptions &options,
+                                          const Options &options,
                                           bool collect_profile_counters,
                                           int isolated_subgraph_id,
                                           bool reuse_bound_inputs,
@@ -1796,7 +1796,7 @@ bool run_timed_epoch_loop(PreparedCandidateExecution &exec,
 // Runs warmup calibration and timed epochs (inside `ProfilerScope` when `collect_profile_counters` is true), populating `*result_out`.
 bool execute_calibrated_timing_epochs(PreparedCandidateExecution &exec,
                                       const HardwareProfile &hw,
-                                      const PGASOptions &options,
+                                      const Options &options,
                                       bool collect_profile_counters,
                                       CandidateRunResult *result_out) {
     Realization output_realization(exec.io.output_buffers);
@@ -1918,7 +1918,7 @@ void evaluate_batch_in_process(const Pipeline &pipeline,
                                const DAGInfo &dag,
                                const Target &target,
                                const HardwareProfile &hw,
-                               const PGASOptions &options,
+                               const Options &options,
                                bool collect_profile_counters,
                                int isolated_subgraph_id,
                                BudgetTimer &batch_timer,
@@ -1957,7 +1957,7 @@ void evaluate_batch_via_remote_hook(const Pipeline &pipeline,
                                     const DAGInfo &dag,
                                     const Target &target,
                                     const HardwareProfile &hw,
-                                    const PGASOptions &options,
+                                    const Options &options,
                                     bool collect_profile_counters,
                                     BudgetTimer &batch_timer,
                                     std::vector<CandidateRunResult> *results) {
@@ -1975,7 +1975,7 @@ void evaluate_batch_via_remote_hook(const Pipeline &pipeline,
 
 }  // namespace
 
-int effective_compile_workers(const PGASOptions &options, const HardwareProfile &hw, const Target &target) {
+int effective_compile_workers(const Options &options, const HardwareProfile &hw, const Target &target) {
     const int phys_cores = hw.core_topology.performance_cores > 0 ? hw.core_topology.performance_cores : 4;
     const int cap = (std::max)(1, phys_cores / 2);
     const int requested = options.tuning.search.parallel_compile_workers;
@@ -2114,7 +2114,7 @@ CandidateRunResult evaluate_candidate_in_process(
     const DAGInfo &dag,
     const Target &target,
     const HardwareProfile &hw,
-    const PGASOptions &options,
+    const Options &options,
     bool collect_profile_counters,
     int isolated_subgraph_id,
     bool reuse_bound_inputs,
@@ -2203,7 +2203,7 @@ CandidateRunResult evaluate_candidate(const Pipeline &pipeline,
                                       const DAGInfo &dag,
                                       const Target &target,
                                       const HardwareProfile &hw,
-                                      const PGASOptions &options,
+                                      const Options &options,
                                       bool collect_profile_counters,
                                       double timeout_sec,
                                       int isolated_subgraph_id) {
@@ -2217,7 +2217,7 @@ std::vector<CandidateRunResult> evaluate_candidates_batch(
     const DAGInfo &dag,
     const Target &target,
     const HardwareProfile &hw,
-    const PGASOptions &options,
+    const Options &options,
     bool collect_profile_counters,
     double total_timeout_sec,
     int isolated_subgraph_id,
@@ -2334,7 +2334,7 @@ std::vector<CandidateRunResult> evaluate_candidates_batch(
         if (pooled.has_value()) {
             return std::move(*pooled);
         }
-        aslog(1) << "ProfileGuided: could not start halide_pgas_worker; evaluating in process.\n";
+        aslog(1) << "ProfileGuided: could not start halide_profile_guided_worker; evaluating in process.\n";
         evaluate_batch_in_process(
             pipeline, candidates, 0, dag, target, hw, options,
             collect_profile_counters, isolated_subgraph_id, batch_timer, &results);
@@ -2347,7 +2347,7 @@ std::vector<CandidateRunResult> evaluate_candidates_batch(
     }
 }
 
-}  // namespace PGAS
+}  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal
 }  // namespace Halide

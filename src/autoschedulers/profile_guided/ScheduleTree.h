@@ -1,5 +1,5 @@
-#ifndef HALIDE_PGAS_SCHEDULE_TREE_H
-#define HALIDE_PGAS_SCHEDULE_TREE_H
+#ifndef HALIDE_PROFILE_GUIDED_SCHEDULE_TREE_H
+#define HALIDE_PROFILE_GUIDED_SCHEDULE_TREE_H
 
 #include "HalidePlugin.h"
 
@@ -11,7 +11,7 @@
 namespace Halide {
 namespace Internal {
 namespace Autoscheduler {
-namespace PGAS {
+namespace ProfileGuided {
 
 struct DAGInfo;
 
@@ -241,9 +241,9 @@ struct ScheduleTree {
     FuncScheduleSpec *find_func(const std::string &name);
 };
 
-}  // namespace PGAS
+}  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal
 }  // namespace Halide
 
-#endif  // HALIDE_PGAS_SCHEDULE_TREE_H
+#endif  // HALIDE_PROFILE_GUIDED_SCHEDULE_TREE_H

@@ -1,9 +1,9 @@
-#ifndef HALIDE_PGAS_DAG_ANALYZER_H
-#define HALIDE_PGAS_DAG_ANALYZER_H
+#ifndef HALIDE_PROFILE_GUIDED_DAG_ANALYZER_H
+#define HALIDE_PROFILE_GUIDED_DAG_ANALYZER_H
 
 #include "HalidePlugin.h"
 #include "HardwareProfile.h"
-#include "PGASTuningConfig.h"
+#include "TuningConfig.h"
 
 #include <cstdint>
 #include <map>
@@ -15,7 +15,7 @@
 namespace Halide {
 namespace Internal {
 namespace Autoscheduler {
-namespace PGAS {
+namespace ProfileGuided {
 
 struct OpCounts {
     int64_t int_ops = 0;
@@ -153,11 +153,11 @@ struct DAGInfo {
 DAGInfo analyze_dag(const Pipeline &pipeline,
                     const Target &target,
                     const HardwareProfile &hw,
-                    const PGASTuningConfig &tuning = PGASTuningConfig{});
+                    const TuningConfig &tuning = TuningConfig{});
 
-}  // namespace PGAS
+}  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal
 }  // namespace Halide
 
-#endif  // HALIDE_PGAS_DAG_ANALYZER_H
+#endif  // HALIDE_PROFILE_GUIDED_DAG_ANALYZER_H

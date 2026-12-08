@@ -34,7 +34,7 @@
 namespace Halide {
 namespace Internal {
 namespace Autoscheduler {
-namespace PGAS {
+namespace ProfileGuided {
 namespace {
 
 std::string arch_family_for_target(const Target &t) {
@@ -1485,7 +1485,7 @@ std::string HardwareProfile::to_json() const {
     return oss.str();
 }
 
-}  // namespace PGAS
+}  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal
 }  // namespace Halide

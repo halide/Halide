@@ -1,11 +1,11 @@
-#ifndef HALIDE_PGAS_RULE_HELPERS_H
-#define HALIDE_PGAS_RULE_HELPERS_H
+#ifndef HALIDE_PROFILE_GUIDED_RULE_HELPERS_H
+#define HALIDE_PROFILE_GUIDED_RULE_HELPERS_H
 
 #include "DAGAnalyzer.h"
 #include "HardwareProfile.h"
-#include "PGASTuningConfig.h"
 #include "ScheduleTree.h"
 #include "TraceAnalyzer.h"
+#include "TuningConfig.h"
 
 #include <cstdint>
 #include <set>
@@ -16,7 +16,7 @@
 namespace Halide {
 namespace Internal {
 namespace Autoscheduler {
-namespace PGAS {
+namespace ProfileGuided {
 
 enum class DominanceLatticeLevel {
     AllRoot = 0,                // Top of lattice: materialize non-inline producers at ComputeRoot
@@ -235,9 +235,9 @@ int compute_coprime_stride_modulus(const FuncNode &node,
                                    const HardwareProfile &hw,
                                    const GrammarTuningConfig &gtune);
 
-}  // namespace PGAS
+}  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal
 }  // namespace Halide
 
-#endif  // HALIDE_PGAS_RULE_HELPERS_H
+#endif  // HALIDE_PROFILE_GUIDED_RULE_HELPERS_H

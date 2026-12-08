@@ -18,7 +18,7 @@
 namespace Halide {
 namespace Internal {
 namespace Autoscheduler {
-namespace PGAS {
+namespace ProfileGuided {
 
 namespace {
 
@@ -205,7 +205,7 @@ GroupingMeasurement measure_grouping(const Pipeline &pipeline,
                                      const ScheduleTree &tree,
                                      const Target &target,
                                      const HardwareProfile &hw,
-                                     const PGASOptions &options,
+                                     const Options &options,
                                      const std::string &label,
                                      int rounds) {
     GroupingMeasurement m;
@@ -278,7 +278,7 @@ void run_group_additivity_experiment(const Pipeline &pipeline,
                                      const ScheduleTree &tree,
                                      const Target &target,
                                      const HardwareProfile &hw,
-                                     const PGASOptions &options,
+                                     const Options &options,
                                      int num_variants,
                                      const std::string &out_path) {
     std::vector<std::pair<std::string, ScheduleTree>> groupings{{"base", tree}};
@@ -373,7 +373,7 @@ void run_group_additivity_experiment(const Pipeline &pipeline,
     ofs << os.str();
 }
 
-}  // namespace PGAS
+}  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal
 }  // namespace Halide

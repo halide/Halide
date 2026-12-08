@@ -125,7 +125,7 @@ install(
 set(utils Halide_GenRT)
 
 if (WITH_AUTOSCHEDULERS)
-    list(APPEND utils halide_pgas_worker)
+    list(APPEND utils halide_profile_guided_worker)
 endif ()
 
 if (WITH_AUTOSCHEDULERS AND WITH_UTILS)

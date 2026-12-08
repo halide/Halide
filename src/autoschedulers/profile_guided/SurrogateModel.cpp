@@ -13,7 +13,7 @@
 namespace Halide {
 namespace Internal {
 namespace Autoscheduler {
-namespace PGAS {
+namespace ProfileGuided {
 namespace {
 
 using Vec6 = SurrogateModel::FeatureVec;
@@ -1077,7 +1077,7 @@ double SurrogateModel::predict_func_candidate_score_ns(const std::string &func_n
     return evaluate_gp_expected_improvement(pts, gp, z_cand, base_mean_ns, best_obs_ns);
 }
 
-}  // namespace PGAS
+}  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal
 }  // namespace Halide

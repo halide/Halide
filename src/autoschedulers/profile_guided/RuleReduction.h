@@ -1,12 +1,12 @@
-#ifndef HALIDE_PGAS_RULE_REDUCTION_H
-#define HALIDE_PGAS_RULE_REDUCTION_H
+#ifndef HALIDE_PROFILE_GUIDED_RULE_REDUCTION_H
+#define HALIDE_PROFILE_GUIDED_RULE_REDUCTION_H
 
 #include "RuleHelpers.h"
 
 namespace Halide {
 namespace Internal {
 namespace Autoscheduler {
-namespace PGAS {
+namespace ProfileGuided {
 
 // Rule 3: Reduction (RDom) & Update Stage Decomposition (pure updates, sequential
 // recurrences, histogram/scatter rfactor & atomic schedules, 2D/3D register-blocked
@@ -21,9 +21,9 @@ void apply_rule3_rdom_decomposition(FuncScheduleSpec &spec,
                                     const GrammarTuningConfig &gtune = GrammarTuningConfig{},
                                     const std::vector<int64_t> *compute_box_extents = nullptr);
 
-}  // namespace PGAS
+}  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal
 }  // namespace Halide
 
-#endif  // HALIDE_PGAS_RULE_REDUCTION_H
+#endif  // HALIDE_PROFILE_GUIDED_RULE_REDUCTION_H

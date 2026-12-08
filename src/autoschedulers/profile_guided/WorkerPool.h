@@ -1,5 +1,5 @@
-#ifndef HALIDE_PGAS_WORKER_POOL_H
-#define HALIDE_PGAS_WORKER_POOL_H
+#ifndef HALIDE_PROFILE_GUIDED_WORKER_POOL_H
+#define HALIDE_PROFILE_GUIDED_WORKER_POOL_H
 
 #include "SandboxedRunner.h"
 
@@ -11,7 +11,7 @@
 namespace Halide {
 namespace Internal {
 namespace Autoscheduler {
-namespace PGAS {
+namespace ProfileGuided {
 
 struct WorkerPoolConfig {
     std::string worker_bin;
@@ -30,7 +30,7 @@ struct WorkerPoolBatch {
     std::vector<std::string> requests;  // one `pgas_worker_request_v1` text per candidate
 };
 
-// Evaluates `batch` on a process-wide pool of persistent `halide_pgas_worker --serve` processes.
+// Evaluates `batch` on a process-wide pool of persistent `halide_profile_guided_worker --serve` processes.
 // Every idle worker compiles the next candidate concurrently; whenever one finishes compiling, all
 // other workers are suspended while it is timed, so measurements never compete with compilation.
 // A new compile starts only while the median compile time observed for this pipeline still fits
@@ -49,9 +49,9 @@ void begin_worker_pool_run(double budget_sec);
 // Terminates all pooled workers and forgets per-run state. Called when a run finishes.
 void shutdown_worker_pool();
 
-}  // namespace PGAS
+}  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal
 }  // namespace Halide
 
-#endif  // HALIDE_PGAS_WORKER_POOL_H
+#endif  // HALIDE_PROFILE_GUIDED_WORKER_POOL_H

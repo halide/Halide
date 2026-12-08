@@ -13,10 +13,10 @@ add_autoscheduler(
     HardwareProfile.cpp
     IsoSearch.cpp
     JsonParser.cpp
-    PGASDecisionLog.cpp
-    PGASOptions.cpp
-    PGASPlugin.cpp
-    PGASTuningConfig.cpp
+    DecisionLog.cpp
+    Options.cpp
+    ProfileGuided.cpp
+    TuningConfig.cpp
     RemoteHook.cpp
     RuleGenerator.cpp
     RuleHelpers.cpp
@@ -47,14 +47,14 @@ target_include_directories(
 )
 
 add_executable(
-    halide_pgas_worker
+    halide_profile_guided_worker
     DAGAnalyzer.cpp
     FusionDP.cpp
     GuardSynthesizer.cpp
     HardwareProfile.cpp
     JsonParser.cpp
-    PGASOptions.cpp
-    PGASTuningConfig.cpp
+    Options.cpp
+    TuningConfig.cpp
     RemoteHook.cpp
     RuleHelpers.cpp
     SandboxedRunner.cpp
@@ -63,16 +63,16 @@ add_executable(
     Sha256Hasher.cpp
     TraceAnalyzer.cpp
     WorkerPool.cpp
-    pgas_worker_main.cpp
+    worker_main.cpp
 )
 
 target_include_directories(
-    halide_pgas_worker
+    halide_profile_guided_worker
     PRIVATE
     "${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided"
     "${Halide_SOURCE_DIR}/tools"
 )
 
-target_link_libraries(halide_pgas_worker PRIVATE Halide::Plugin)
+target_link_libraries(halide_profile_guided_worker PRIVATE Halide::Plugin)
 
-add_dependencies(Halide_ProfileGuided halide_pgas_worker)
+add_dependencies(Halide_ProfileGuided halide_profile_guided_worker)

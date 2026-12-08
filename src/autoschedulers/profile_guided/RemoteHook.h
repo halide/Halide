@@ -1,16 +1,16 @@
-#ifndef HALIDE_PGAS_REMOTE_HOOK_H
-#define HALIDE_PGAS_REMOTE_HOOK_H
+#ifndef HALIDE_PROFILE_GUIDED_REMOTE_HOOK_H
+#define HALIDE_PROFILE_GUIDED_REMOTE_HOOK_H
 
 #include "DAGAnalyzer.h"
 #include "HardwareProfile.h"
-#include "PGASOptions.h"
+#include "Options.h"
 #include "SandboxedRunner.h"
 #include "ScheduleTree.h"
 
 namespace Halide {
 namespace Internal {
 namespace Autoscheduler {
-namespace PGAS {
+namespace ProfileGuided {
 
 // Cross-compiles a candidate schedule to a static object/header bundle in a temporary
 // directory and invokes `options.exec_hook <bundle_dir> <result_file> <timeout_sec>`,
@@ -20,13 +20,13 @@ CandidateRunResult evaluate_candidate_via_remote_hook(const Pipeline &pipeline,
                                                       const DAGInfo &dag,
                                                       const Target &target,
                                                       const HardwareProfile &hw,
-                                                      const PGASOptions &options,
+                                                      const Options &options,
                                                       bool collect_profile_counters,
                                                       double timeout_sec);
 
-}  // namespace PGAS
+}  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal
 }  // namespace Halide
 
-#endif  // HALIDE_PGAS_REMOTE_HOOK_H
+#endif  // HALIDE_PROFILE_GUIDED_REMOTE_HOOK_H

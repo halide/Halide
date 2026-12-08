@@ -13,7 +13,7 @@
 namespace Halide {
 namespace Internal {
 namespace Autoscheduler {
-namespace PGAS {
+namespace ProfileGuided {
 
 namespace {
 
@@ -100,7 +100,7 @@ double effective_compute_ops_per_ns(bool is_gpu, const HardwareProfile &hw) {
 
 void solve_fusion_dp_cuts(const Target &target,
                           const HardwareProfile &hw,
-                          const PGASTuningConfig &tuning,
+                          const TuningConfig &tuning,
                           DAGInfo &dag) {
     const int num_nodes = static_cast<int>(dag.nodes.size());
     const bool is_gpu = target.has_gpu_feature();
@@ -638,7 +638,7 @@ bool can_stage_bounded_gather_halo(const DAGInfo &dag,
     return true;
 }
 
-}  // namespace PGAS
+}  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal
 }  // namespace Halide

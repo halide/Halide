@@ -14,7 +14,7 @@
 namespace Halide {
 namespace Internal {
 namespace Autoscheduler {
-namespace PGAS {
+namespace ProfileGuided {
 
 namespace {
 
@@ -1221,7 +1221,7 @@ void apply_rule4_hardware_binding_and_legality(ScheduleTree &tree,
     drop_bounds_not_covering_compute_site(tree, dag, trace);
 }
 
-}  // namespace PGAS
+}  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal
 }  // namespace Halide

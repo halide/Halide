@@ -1,10 +1,10 @@
-#ifndef HALIDE_PGAS_TOURNAMENT_SEARCH_H
-#define HALIDE_PGAS_TOURNAMENT_SEARCH_H
+#ifndef HALIDE_PROFILE_GUIDED_TOURNAMENT_SEARCH_H
+#define HALIDE_PROFILE_GUIDED_TOURNAMENT_SEARCH_H
 
 #include "DAGAnalyzer.h"
+#include "DecisionLog.h"
 #include "HardwareProfile.h"
-#include "PGASDecisionLog.h"
-#include "PGASOptions.h"
+#include "Options.h"
 #include "ScheduleTree.h"
 #include "TraceAnalyzer.h"
 
@@ -13,7 +13,7 @@
 namespace Halide {
 namespace Internal {
 namespace Autoscheduler {
-namespace PGAS {
+namespace ProfileGuided {
 
 struct EquivalenceResult {
     bool equivalent = true;
@@ -29,7 +29,7 @@ EquivalenceResult verify_numerical_equivalence(const Pipeline &reference_pipelin
                                                const ScheduleTree &candidate,
                                                const DAGInfo &dag,
                                                const Target &target,
-                                               const PGASOptions &options);
+                                               const Options &options);
 
 // Executes Phase 2 (Grammar + Analytical Pruning), Phase 3 (Simultaneous Subgraph
 // Tournament + Skew-Aware Standalone Fallback + Grafting + Un-Profiled Timing),
@@ -40,7 +40,7 @@ ScheduleTree run_tournament_and_refinement(const Pipeline &pipeline,
                                            const TraceReport &trace,
                                            const Target &target,
                                            const HardwareProfile &hw,
-                                           const PGASOptions &options,
+                                           const Options &options,
                                            BudgetTimer &timer,
                                            std::string *summary_comment_out = nullptr,
                                            const ScheduleTree *lifted_schedule = nullptr,
@@ -48,9 +48,9 @@ ScheduleTree run_tournament_and_refinement(const Pipeline &pipeline,
                                            int num_nontrivial_funcs = 0,
                                            DecisionLog *decision_log = nullptr);
 
-}  // namespace PGAS
+}  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal
 }  // namespace Halide
 
-#endif  // HALIDE_PGAS_TOURNAMENT_SEARCH_H
+#endif  // HALIDE_PROFILE_GUIDED_TOURNAMENT_SEARCH_H

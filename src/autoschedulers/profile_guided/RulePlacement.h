@@ -1,12 +1,12 @@
-#ifndef HALIDE_PGAS_RULE_PLACEMENT_H
-#define HALIDE_PGAS_RULE_PLACEMENT_H
+#ifndef HALIDE_PROFILE_GUIDED_RULE_PLACEMENT_H
+#define HALIDE_PROFILE_GUIDED_RULE_PLACEMENT_H
 
 #include "RuleHelpers.h"
 
 namespace Halide {
 namespace Internal {
 namespace Autoscheduler {
-namespace PGAS {
+namespace ProfileGuided {
 
 // Rule 1: Placement & Storage Lattice (reverse-topological subgraph walk choosing
 // ComputeInline, StoreAtComputeAt, ComputeAt, or ComputeRoot with Stack/GPUShared,
@@ -21,9 +21,9 @@ void apply_rule1_placement_and_storage(ScheduleTree &tree,
                                        const GPUCandidateConfig &gpu_cfg,
                                        const GrammarTuningConfig &gtune = GrammarTuningConfig{});
 
-}  // namespace PGAS
+}  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal
 }  // namespace Halide
 
-#endif  // HALIDE_PGAS_RULE_PLACEMENT_H
+#endif  // HALIDE_PROFILE_GUIDED_RULE_PLACEMENT_H

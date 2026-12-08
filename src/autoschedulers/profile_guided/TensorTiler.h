@@ -1,12 +1,12 @@
-#ifndef HALIDE_PGAS_TENSOR_TILER_H
-#define HALIDE_PGAS_TENSOR_TILER_H
+#ifndef HALIDE_PROFILE_GUIDED_TENSOR_TILER_H
+#define HALIDE_PROFILE_GUIDED_TENSOR_TILER_H
 
 #include "DAGAnalyzer.h"
 #include "HardwareProfile.h"
-#include "PGASTuningConfig.h"
 #include "RuleHelpers.h"
 #include "ScheduleTree.h"
 #include "TraceAnalyzer.h"
+#include "TuningConfig.h"
 
 #include <cstdint>
 #include <set>
@@ -16,7 +16,7 @@
 namespace Halide {
 namespace Internal {
 namespace Autoscheduler {
-namespace PGAS {
+namespace ProfileGuided {
 
 // 4-Tier Rank-Agnostic N-D Tensor & Contraction Tiling Descriptor (Module 3).
 // Maps `PureVars x RVars` onto:
@@ -105,9 +105,9 @@ void stage_contraction_operands_in_shared(ScheduleTree &tree,
                                           uint64_t shared_budget,
                                           uint64_t &active_shared_bytes_inout);
 
-}  // namespace PGAS
+}  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal
 }  // namespace Halide
 
-#endif  // HALIDE_PGAS_TENSOR_TILER_H
+#endif  // HALIDE_PROFILE_GUIDED_TENSOR_TILER_H

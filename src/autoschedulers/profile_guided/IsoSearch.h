@@ -1,10 +1,10 @@
-#ifndef HALIDE_PGAS_ISO_SEARCH_H
-#define HALIDE_PGAS_ISO_SEARCH_H
+#ifndef HALIDE_PROFILE_GUIDED_ISO_SEARCH_H
+#define HALIDE_PROFILE_GUIDED_ISO_SEARCH_H
 
 #include "DAGAnalyzer.h"
 #include "HardwareProfile.h"
-#include "PGASTuningConfig.h"
 #include "ScheduleTree.h"
+#include "TuningConfig.h"
 
 #include <cstdint>
 #include <map>
@@ -13,7 +13,7 @@
 namespace Halide {
 namespace Internal {
 namespace Autoscheduler {
-namespace PGAS {
+namespace ProfileGuided {
 
 // Equivalence class of structurally isomorphic subgraphs sharing identical AST op profiles,
 // stage ranks, incoming edge stencil/resampling footprints, and hardware cache-residency regime
@@ -63,9 +63,9 @@ ASHABudgetPlan plan_asha_rungs(int pool_size,
                                int base_warmup_runs,
                                double available_sec);
 
-}  // namespace PGAS
+}  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal
 }  // namespace Halide
 
-#endif  // HALIDE_PGAS_ISO_SEARCH_H
+#endif  // HALIDE_PROFILE_GUIDED_ISO_SEARCH_H

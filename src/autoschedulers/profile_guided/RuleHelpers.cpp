@@ -17,7 +17,7 @@
 namespace Halide {
 namespace Internal {
 namespace Autoscheduler {
-namespace PGAS {
+namespace ProfileGuided {
 
 int next_power_of_two_int(int64_t v) {
     if (v <= 1) {
@@ -1843,7 +1843,7 @@ void promote_round_up_tails(ScheduleTree &tree, const DAGInfo &dag) {
     }
 }
 
-}  // namespace PGAS
+}  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal
 }  // namespace Halide

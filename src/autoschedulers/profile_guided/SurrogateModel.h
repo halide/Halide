@@ -1,11 +1,11 @@
-#ifndef HALIDE_PGAS_SURROGATE_MODEL_H
-#define HALIDE_PGAS_SURROGATE_MODEL_H
+#ifndef HALIDE_PROFILE_GUIDED_SURROGATE_MODEL_H
+#define HALIDE_PROFILE_GUIDED_SURROGATE_MODEL_H
 
 #include "DAGAnalyzer.h"
 #include "HardwareProfile.h"
-#include "PGASTuningConfig.h"
 #include "SandboxedRunner.h"
 #include "ScheduleTree.h"
+#include "TuningConfig.h"
 
 #include <array>
 #include <string>
@@ -14,7 +14,7 @@
 namespace Halide {
 namespace Internal {
 namespace Autoscheduler {
-namespace PGAS {
+namespace ProfileGuided {
 
 // Online Ephemeral Surrogate Model Suite (`SurrogateMode`):
 //   - LinearNNLS:   Relative-error weighted (w_i = 1/y_i^2), scale-invariant (D = diag(beta_0^{-1})),
@@ -85,9 +85,9 @@ public:
     }
 };
 
-}  // namespace PGAS
+}  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal
 }  // namespace Halide
 
-#endif  // HALIDE_PGAS_SURROGATE_MODEL_H
+#endif  // HALIDE_PROFILE_GUIDED_SURROGATE_MODEL_H

@@ -36,7 +36,7 @@
 namespace Halide {
 namespace Internal {
 namespace Autoscheduler {
-namespace PGAS {
+namespace ProfileGuided {
 namespace {
 
 namespace fs = std::filesystem;
@@ -390,7 +390,7 @@ bool compile_remote_candidate_bundle(const Pipeline &pipeline,
                                      const ScheduleTree &candidate,
                                      const Target &target,
                                      bool collect_profile_counters,
-                                     const PGASOptions &options,
+                                     const Options &options,
                                      double timeout_sec,
                                      const std::string &bundle_dir,
                                      std::string *err_out) {
@@ -437,7 +437,7 @@ CandidateRunResult evaluate_candidate_via_remote_hook(const Pipeline &pipeline,
                                                       const DAGInfo &dag,
                                                       const Target &target,
                                                       const HardwareProfile &hw,
-                                                      const PGASOptions &options,
+                                                      const Options &options,
                                                       bool collect_profile_counters,
                                                       double timeout_sec) {
     (void)dag;
@@ -502,7 +502,7 @@ CandidateRunResult evaluate_candidate_via_remote_hook(const Pipeline &pipeline,
     }
 }
 
-}  // namespace PGAS
+}  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal
 }  // namespace Halide

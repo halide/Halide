@@ -1,12 +1,12 @@
-#ifndef HALIDE_PGAS_RULE_LEGALITY_H
-#define HALIDE_PGAS_RULE_LEGALITY_H
+#ifndef HALIDE_PROFILE_GUIDED_RULE_LEGALITY_H
+#define HALIDE_PROFILE_GUIDED_RULE_LEGALITY_H
 
 #include "RuleHelpers.h"
 
 namespace Halide {
 namespace Internal {
 namespace Autoscheduler {
-namespace PGAS {
+namespace ProfileGuided {
 
 // Returns true when `node` requires a mandatory `ComputeRoot` buffer boundary under Halide semantics
 // (`pipeline_output`, `extern_stage`, `pyramid_octave >= 1`, `multiscale_boundary`, `histogram_scatter`,
@@ -34,9 +34,9 @@ void apply_rule4_hardware_binding_and_legality(ScheduleTree &tree,
                                                const HardwareProfile &hw,
                                                const GrammarTuningConfig &gtune = GrammarTuningConfig{});
 
-}  // namespace PGAS
+}  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal
 }  // namespace Halide
 
-#endif  // HALIDE_PGAS_RULE_LEGALITY_H
+#endif  // HALIDE_PROFILE_GUIDED_RULE_LEGALITY_H
