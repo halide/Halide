@@ -4,6 +4,7 @@
 #include "RuleTiling.h"
 
 #include <algorithm>
+#include <map>
 #include <optional>
 #include <set>
 #include <string>
@@ -45,6 +46,151 @@ bool has_transitive_path(const DAGInfo &dag, int src_idx, int dst_idx) {
         }
     }
     return false;
+}
+
+// Per-iteration extent of every root dimension of `node`'s stage `st` inside one iteration of loop
+// `at_var`, from the stage's final split/fuse/reorder nest: a dimension with a loop at or outside
+// `at_var` spans that loop's step; any other dimension spans its full estimated extent.
+// Outputs: pure-dim box (in `node.root_bounds` order) and RVar slice extents, or nullopt if `at_var`
+// is not a loop of `st`.
+struct LoopFootprint {
+    std::vector<int64_t> pure_box;
+    std::map<std::string, int64_t> rvar_slices;
+};
+
+std::optional<LoopFootprint> footprint_inside_loop(const FuncNode &node,
+                                                   const TraceReport *trace,
+                                                   const StageScheduleSpec &st,
+                                                   const std::string &at_var) {
+    const SimulatedStage sim = simulate_stage_loops(node, trace, st);
+    if (!sim.valid) {
+        return std::nullopt;
+    }
+    int at_pos = -1;
+    for (int k = 0; k < static_cast<int>(sim.inner_to_outer.size()); ++k) {
+        if (sim.inner_to_outer[k].var == at_var) {
+            at_pos = k;
+            break;
+        }
+    }
+    if (at_pos < 0) {
+        return std::nullopt;
+    }
+
+    // (root dim, step) components of every loop var; fused vars carry both operands' components.
+    std::map<std::string, std::vector<std::pair<std::string, int64_t>>> comps;
+    const StageDimsInfo dims = extract_stage_dims(node, trace, st.stage_index);
+    for (const DimBound &d : dims.pure_dims) {
+        comps[d.var] = {{d.var, 1}};
+    }
+    for (const DimBound &d : dims.rvars) {
+        comps[d.var] = {{d.var, 1}};
+    }
+    for (const SplitDirective &sp : st.splits) {
+        auto it = comps.find(sp.old_var);
+        if (it == comps.end() || it->second.size() != 1) {
+            return std::nullopt;
+        }
+        const auto [root, step] = it->second[0];
+        comps[sp.inner_var] = {{root, step}};
+        comps[sp.outer_var] = {{root, step * (std::max)(1, sp.factor)}};
+    }
+    for (const FuseDirective &fz : st.fuses) {
+        auto a = comps.find(fz.var1);
+        auto b = comps.find(fz.var2);
+        if (a == comps.end() || b == comps.end()) {
+            return std::nullopt;
+        }
+        std::vector<std::pair<std::string, int64_t>> merged = a->second;
+        merged.insert(merged.end(), b->second.begin(), b->second.end());
+        comps[fz.fused_var] = std::move(merged);
+    }
+
+    std::map<std::string, int64_t> fixed_step;
+    for (int k = at_pos; k < static_cast<int>(sim.inner_to_outer.size()); ++k) {
+        auto it = comps.find(sim.inner_to_outer[k].var);
+        if (it == comps.end()) {
+            return std::nullopt;
+        }
+        for (const auto &[root, step] : it->second) {
+            auto [fit, inserted] = fixed_step.emplace(root, step);
+            if (!inserted) {
+                fit->second = (std::min)(fit->second, step);
+            }
+        }
+    }
+
+    LoopFootprint fp;
+    fp.pure_box.resize(node.root_bounds.size());
+    for (size_t d = 0; d < node.root_bounds.size(); ++d) {
+        const int64_t full = (std::max)(int64_t{1}, node.root_bounds[d].extent_est);
+        auto it = fixed_step.find(node.root_bounds[d].var);
+        fp.pure_box[d] = (it != fixed_step.end()) ? (std::min)(full, it->second) : full;
+    }
+    for (const DimBound &r : dims.rvars) {
+        if (auto it = fixed_step.find(r.var); it != fixed_step.end()) {
+            fp.rvar_slices[r.var] = it->second;
+        }
+    }
+    return fp;
+}
+
+// `.bound_extent()` is attached at placement time from the footprint the placement rule assumed;
+// any later change to the anchor's loops (or a mis-modeled anchor box) leaves a bound that no longer
+// covers the region Halide requires at the compute_at site, which fails compilation. Re-derives the
+// required region from the final anchor loop nest and drops every bound smaller than it. Dropping a
+// bound never invalidates a schedule; it only removes a constant-extent hint.
+void drop_bounds_not_covering_compute_site(ScheduleTree &tree,
+                                           const DAGInfo &dag,
+                                           const TraceReport *trace) {
+    for (size_t i = 0; i < tree.funcs.size() && i < dag.nodes.size(); ++i) {
+        FuncScheduleSpec &spec = tree.funcs[i];
+        if (spec.bound_extents.empty() || spec.compute_at_func.empty() ||
+            (spec.placement != PlacementKind::ComputeAt &&
+             spec.placement != PlacementKind::StoreAtComputeAt)) {
+            continue;
+        }
+        const FuncNode &node = dag.nodes[i];
+        const FuncNode *anchor = dag.find_node(spec.compute_at_func);
+        if (anchor == nullptr || anchor->topo_index < 0 ||
+            anchor->topo_index >= static_cast<int>(tree.funcs.size())) {
+            continue;
+        }
+
+        // Union of the producer's required box over every anchor stage that owns the loop; read
+        // sites in other Funcs nested inside the anchor are not modeled, so their bounds are kept.
+        std::vector<int64_t> required;
+        for (const StageScheduleSpec &ast : tree.funcs[anchor->topo_index].stages) {
+            std::optional<LoopFootprint> fp = footprint_inside_loop(*anchor, trace, ast, spec.compute_at_var);
+            if (!fp.has_value()) {
+                continue;
+            }
+            std::vector<int64_t> box = compute_exact_producer_box_extents(
+                dag, node, *anchor, fp->pure_box, &fp->rvar_slices);
+            required.resize((std::max)(required.size(), box.size()), 0);
+            for (size_t d = 0; d < box.size(); ++d) {
+                required[d] = (std::max)(required[d], box[d]);
+            }
+        }
+        if (required.empty()) {
+            continue;
+        }
+
+        std::vector<BoundExtentSpec> kept;
+        for (const BoundExtentSpec &be : spec.bound_extents) {
+            bool covers = true;
+            for (size_t d = 0; d < node.root_bounds.size() && d < required.size(); ++d) {
+                if (node.root_bounds[d].var == be.dim_var) {
+                    covers = (be.extent >= required[d]);
+                    break;
+                }
+            }
+            if (covers) {
+                kept.push_back(be);
+            }
+        }
+        spec.bound_extents = std::move(kept);
+    }
 }
 
 }  // namespace
@@ -964,6 +1110,8 @@ void apply_rule4_hardware_binding_and_legality(ScheduleTree &tree,
         sa.compute_with_var.clear();
         sa.compute_with_align = LoopAlignStrategy::Auto;
     }
+
+    drop_bounds_not_covering_compute_site(tree, dag, trace);
 }
 
 }  // namespace PGAS

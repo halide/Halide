@@ -3,8 +3,11 @@
 
 Compiles real Halide Generators in apps/ under handwritten schedules, baseline
 autoschedulers (Mullapudi2016, Adams2019), and ProfileGuided (PGAS), then
-executes each RunGen binary strictly sequentially to measure steady-state
-latency, cold/warm tuning overhead, and corpus geometric mean speedups.
+launches each app's RunGen binaries interleaved in balanced (ABBA) order, one
+process per launch, so slow drift (thermals, boost clocks, background load)
+cancels out of the per-app comparisons. Reports median latency per scheduler,
+paired speedups with their noise band, cold/warm tuning overhead, and corpus
+geometric mean speedups.
 """
 
 from __future__ import annotations
@@ -17,10 +20,11 @@ import os
 import pathlib
 import re
 import shutil
+import statistics
 import subprocess
 import sys
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[4]
 
@@ -131,6 +135,10 @@ class AppEvalRow:
     speedup_vs_li2018: float | None = None
     speedup_vs_adams2019: float | None = None
     speedup_vs_anderson2021: float | None = None
+    # Min/max of the per-round paired manual/pgas ratios (the noise band of speedup_vs_manual).
+    speedup_vs_manual_min: float | None = None
+    speedup_vs_manual_max: float | None = None
+    samples_ms: dict[str, list[float]] = field(default_factory=dict)
     status: str = "pending"
 
 
@@ -291,6 +299,21 @@ def geomean(values: list[float]) -> float | None:
     return math.exp(sum(math.log(v) for v in valid) / len(valid))
 
 
+def balanced_launch_order(names: list[str], repeats: int) -> list[tuple[int, str]]:
+    """Returns (round, name) launches alternating forward and reverse order per round
+    (A B | B A | A B | B A ...): with an even `repeats`, every name's mean launch position is
+    identical, so linear drift cancels out of comparisons between names."""
+    order: list[tuple[int, str]] = []
+    for r in range(repeats):
+        order.extend((r, name) for name in (names if r % 2 == 0 else reversed(names)))
+    return order
+
+
+def paired_ratios(num: dict[int, float], den: dict[int, float]) -> list[float]:
+    """Per-round ratios num[r] / den[r] over rounds where both launches succeeded."""
+    return [num[r] / den[r] for r in sorted(num) if r in den and den[r] > 0.0]
+
+
 def format_markdown_report(rows: list[AppEvalRow], schedulers: list[str]) -> str:
     has_anderson = "anderson2021" in schedulers
     if has_anderson:
@@ -317,6 +340,16 @@ def format_markdown_report(rows: list[AppEvalRow], schedulers: list[str]) -> str
     def fmt(val: float | None, spec: str = ".3f", suffix: str = "") -> str:
         return f"{val:{spec}}{suffix}" if val is not None else "N/A"
 
+    def vs_manual(r: AppEvalRow) -> str:
+        cell = fmt(r.speedup_vs_manual, ".2f", "x")
+        if (
+            r.speedup_vs_manual_min is not None
+            and r.speedup_vs_manual_max is not None
+            and (r.speedup_vs_manual_max > r.speedup_vs_manual_min)
+        ):
+            cell += f" ({r.speedup_vs_manual_min:.2f}-{r.speedup_vs_manual_max:.2f})"
+        return cell
+
     for r in rows:
         if r.speedup_vs_manual is not None:
             manual_speedups.append(r.speedup_vs_manual)
@@ -332,7 +365,7 @@ def format_markdown_report(rows: list[AppEvalRow], schedulers: list[str]) -> str
             out.append(
                 f"| `{r.app}` | {fmt(r.manual_ms)} | {fmt(r.li2018_ms)} | "
                 f"{fmt(r.anderson2021_ms)} | {fmt(r.pgas_ms)} | "
-                f"{fmt(r.speedup_vs_manual, '.2f', 'x')} | "
+                f"{vs_manual(r)} | "
                 f"{fmt(r.speedup_vs_li2018, '.2f', 'x')} | "
                 f"{fmt(r.speedup_vs_anderson2021, '.2f', 'x')} | "
                 f"{fmt(r.pgas_cold_tune_s, '.2f')} | "
@@ -342,7 +375,7 @@ def format_markdown_report(rows: list[AppEvalRow], schedulers: list[str]) -> str
             out.append(
                 f"| `{r.app}` | {fmt(r.manual_ms)} | {fmt(r.mullapudi_ms)} | "
                 f"{fmt(r.li2018_ms)} | {fmt(r.adams2019_ms)} | {fmt(r.pgas_ms)} | "
-                f"{fmt(r.speedup_vs_manual, '.2f', 'x')} | "
+                f"{vs_manual(r)} | "
                 f"{fmt(r.speedup_vs_mullapudi, '.2f', 'x')} | "
                 f"{fmt(r.speedup_vs_li2018, '.2f', 'x')} | "
                 f"{fmt(r.speedup_vs_adams2019, '.2f', 'x')} | "
@@ -438,6 +471,13 @@ def main() -> int:
     parser.add_argument("--num-candidates", type=int, default=12)
     parser.add_argument("--config", type=pathlib.Path, default=None)
     parser.add_argument("--benchmark-min-time", type=float, default=0.5)
+    parser.add_argument(
+        "--repeats",
+        type=int,
+        default=4,
+        help="RunGen launches per scheduler, interleaved in balanced ABBA order "
+        "(use an even count; 1 reproduces a single sequential launch).",
+    )
     parser.add_argument("--output-json", type=pathlib.Path, default=None)
     parser.add_argument("--output-md", type=pathlib.Path, default=None)
     args = parser.parse_args()
@@ -522,6 +562,7 @@ def main() -> int:
     for app in apps:
         row = AppEvalRow(app=app.name)
         failed_scheds: list[str] = []
+        run_cmds: dict[str, list[str]] = {}
         print(f"=== Evaluating {app.name} ===", flush=True)
 
         for sched in schedulers:
@@ -621,9 +662,8 @@ def main() -> int:
                     except subprocess.TimeoutExpired:
                         pass
 
-            exe_path = bld_dir / f"{target_name}{exe_suffix}"
             run_cmd = [
-                str(exe_path),
+                str(bld_dir / f"{target_name}{exe_suffix}"),
                 "--benchmarks=all",
                 f"--benchmark_min_time={args.benchmark_min_time}",
             ]
@@ -631,9 +671,16 @@ def main() -> int:
                 run_cmd.extend(app.rungen_args)
             else:
                 run_cmd.append("--estimate_all")
+            run_cmds[sched] = run_cmd
+
+        # Interleaved measurement: one process per launch, balanced order across schedulers.
+        samples: dict[str, dict[int, float]] = {s: {} for s in run_cmds}
+        for rnd, sched in balanced_launch_order(list(run_cmds), args.repeats):
+            if sched not in run_cmds:
+                continue  # dropped after an earlier failed launch
             try:
                 run_proc = subprocess.run(
-                    run_cmd,
+                    run_cmds[sched],
                     env=env,
                     capture_output=True,
                     text=True,
@@ -642,24 +689,30 @@ def main() -> int:
             except subprocess.TimeoutExpired:
                 print(f"  [{sched}] RUN TIMED OUT", file=sys.stderr, flush=True)
                 failed_scheds.append(f"run_timeout:{sched}")
+                del run_cmds[sched]
                 continue
-            if run_proc.returncode != 0:
+            sec = parse_rungen_seconds(run_proc.stdout + "\n" + run_proc.stderr)
+            if run_proc.returncode != 0 or sec is None:
                 print(
                     f"  [{sched}] RUN FAILED:\n{run_proc.stdout}\n{run_proc.stderr}",
                     file=sys.stderr,
                     flush=True,
                 )
                 failed_scheds.append(f"run_fail:{sched}")
+                del run_cmds[sched]
                 continue
+            samples[sched][rnd] = sec * 1000.0
 
-            sec = parse_rungen_seconds(run_proc.stdout + "\n" + run_proc.stderr)
-            ms = sec * 1000.0 if sec is not None else None
-            print(
-                f"  [{sched:14s}] {ms:.4f} ms"
-                if ms is not None
-                else f"  [{sched:14s}] N/A",
-                flush=True,
+        for sched in run_cmds:
+            vals = [samples[sched][r] for r in sorted(samples[sched])]
+            row.samples_ms[sched] = vals
+            ms = statistics.median(vals)
+            spread = (
+                f" (range {min(vals):.4f}-{max(vals):.4f}, n={len(vals)})"
+                if len(vals) > 1
+                else ""
             )
+            print(f"  [{sched:14s}] {ms:.4f} ms{spread}", flush=True)
 
             if sched == "manual":
                 row.manual_ms = ms
@@ -675,16 +728,24 @@ def main() -> int:
                 row.pgas_ms = ms
 
         row.status = "ok" if not failed_scheds else ",".join(failed_scheds)
-        if row.manual_ms and row.pgas_ms and row.pgas_ms > 0:
-            row.speedup_vs_manual = row.manual_ms / row.pgas_ms
-        if row.mullapudi_ms and row.pgas_ms and row.pgas_ms > 0:
-            row.speedup_vs_mullapudi = row.mullapudi_ms / row.pgas_ms
-        if row.li2018_ms and row.pgas_ms and row.pgas_ms > 0:
-            row.speedup_vs_li2018 = row.li2018_ms / row.pgas_ms
-        if row.adams2019_ms and row.pgas_ms and row.pgas_ms > 0:
-            row.speedup_vs_adams2019 = row.adams2019_ms / row.pgas_ms
-        if row.anderson2021_ms and row.pgas_ms and row.pgas_ms > 0:
-            row.speedup_vs_anderson2021 = row.anderson2021_ms / row.pgas_ms
+        pgas_samples = samples.get("pgas", {}) if "pgas" in run_cmds else {}
+
+        def paired_speedup(sched: str) -> float | None:
+            if sched not in run_cmds:
+                return None
+            ratios = paired_ratios(samples[sched], pgas_samples)
+            return statistics.median(ratios) if ratios else None
+
+        row.speedup_vs_manual = paired_speedup("manual")
+        row.speedup_vs_mullapudi = paired_speedup("mullapudi2016")
+        row.speedup_vs_li2018 = paired_speedup("li2018")
+        row.speedup_vs_adams2019 = paired_speedup("adams2019")
+        row.speedup_vs_anderson2021 = paired_speedup("anderson2021")
+        if "manual" in run_cmds:
+            manual_ratios = paired_ratios(samples["manual"], pgas_samples)
+            if manual_ratios:
+                row.speedup_vs_manual_min = min(manual_ratios)
+                row.speedup_vs_manual_max = max(manual_ratios)
         rows.append(row)
 
     md_report = format_markdown_report(rows, schedulers)

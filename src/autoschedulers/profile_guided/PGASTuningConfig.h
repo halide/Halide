@@ -157,6 +157,9 @@ struct SearchTuningConfig {
     double worker_per_cand_max_sec = 16.0;
     // Minimum measurement time of the wall-clock benchmark loop (Halide::Tools::benchmark default).
     double timing_min_sec = 0.1;
+    // GPU targets: GPU clocks ramp down during idle compile gaps and take longer than
+    // `timing_min_sec` to recover, so shorter windows can measure the same schedule up to 5x slow.
+    double gpu_timing_min_sec = 0.5;
 
     // Extension 5: Parallel candidate compilation & isolated subgraph micro-evaluation
     int parallel_compile_workers = 4;

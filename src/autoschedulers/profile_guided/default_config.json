@@ -115,6 +115,7 @@
     "equiv_proxy_threshold_bytes": 67108864,
     "worker_per_cand_max_sec": 16,
     "timing_min_sec": 0.1,
+    "gpu_timing_min_sec": 0.5,
     "parallel_compile_workers": 4,
     "enable_isolated_subgraph_eval": true,
     "isolated_subgraph_min_dag_nodes": 24

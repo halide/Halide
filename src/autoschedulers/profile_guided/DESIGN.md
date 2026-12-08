@@ -159,8 +159,11 @@ ______________________________________________________________________
      `Target::Profile` using exactly the ground-truth protocol of `RunGen`:
      Halide's adaptive `Halide::Tools::benchmark` loop over back-to-back calls
      (each followed by a device sync) until the best and third-best samples
-     agree within 3% (`search.timing_min_sec`, default 0.1 s), on inputs sized
-     like `RunGen --estimate_all` (estimate box unioned with the bounds query).
+     agree within 3% (`search.timing_min_sec`, default 0.1 s; GPU targets use
+     `search.gpu_timing_min_sec`, default 0.5 s, because GPU clocks idle down
+     during compile gaps and shorter windows measured the same `bgu` schedule
+     0.62–3.79 ms), on inputs sized like `RunGen --estimate_all` (estimate box
+     unioned with the bounds query).
 - **Justification**: Full-resolution load/store tracing adds
   $10\\text{--}100\\times$ overhead and distorts caches, whereas a single proxy
   pass captures data-dependent access patterns and dynamic `RDom` bounds.
@@ -1128,7 +1131,7 @@ ______________________________________________________________________
 | **5. Analytical Pruner**          | `AnalyticalPruner.h/.cpp`                                                                                                                                                                                                                | Implements L1D/GPUShared working-set bounds (with transitive inline & `RVar`-sliced footprints), cluster-shared L2/L3 & memory caps, span-aware TLB guard, accumulator-aware register pressure caps, and recompute-aware Roofline lower-bound ranking.                                                               |
 | **6. Candidate Runner**           | `SandboxedRunner.h/.cpp`, `WorkerPool.h/.cpp`, `WorkerProtocol.h`, `pgas_worker_main.cpp`, `RemoteHook.h/.cpp`                                                                                                                           | Persistent parallel `halide_pgas_worker --serve` pool (pipe protocol, compile-cost-aware admission, suspend-others-while-timing), RunGen-equivalent `Halide::Tools::benchmark` timing on estimate-sized inputs, in-process `ProfilerScope` + `custom_malloc` fallback, and `exec_hook` remote runner.                |
 | **7. IsoSearch, Cache & Codegen** | `IsoSearch.h/.cpp`, `TournamentSearch.h/.cpp`, `SurrogateModel.h/.cpp`, `ScheduleCache.h/.cpp`, `Sha256Hasher.h/.cpp`, `ScheduleEmitter.h/.cpp`                                                                                          | Subgraph isomorphism deduplication, Asynchronous Successive Halving (ASHA) multi-fidelity micro-kernel screening, skew-triggered standalone fallback, un-profiled grafting, 4-mode `SurrogateModel` + CEGAR refinement, equivalence verifier, SHA-256 JSON cache, and `.schedule.h` C++ emitter.                     |
-| **8. Test & Evaluation Suite**    | `scripts/eval_apps.py`, `test/autoschedulers/profile_guided/`                                                                                                                                                                            | Unit, end-to-end, multi-backend GPU codegen (`CUDA`/`Metal`/`Vulkan`/`D3D12`/`OpenCL`/`WebGPU`), Python bindings (`full`/`partial`/`refine`/`retarget`), 1D–5D DAG fuzzing, and sequential `apps/` CPU/GPU benchmarking.                                                                                             |
+| **8. Test & Evaluation Suite**    | `scripts/eval_apps.py`, `test/autoschedulers/profile_guided/`                                                                                                                                                                            | Unit, end-to-end, multi-backend GPU codegen (`CUDA`/`Metal`/`Vulkan`/`D3D12`/`OpenCL`/`WebGPU`), Python bindings (`full`/`partial`/`refine`/`retarget`), 1D–5D DAG fuzzing, and interleaved (ABBA) `apps/` CPU/GPU benchmarking.                                                                                     |
 
 ### Code Simplicity, Clarity & Readability Principles
 
@@ -1206,11 +1209,16 @@ grouped by structural motif:
 
 ### 6.2 Measurement Protocol
 
-1. **Contention-Free Sequential Execution**: All benchmark binaries execute
-   strictly sequentially on quiesced hardware (never concurrently via parallel
-   CTest jobs) using `RunGenMain`
-   (`--benchmarks=all --estimate_all --parsable_output`) and each app's native
-   `process`/`filter` harness.
+1. **Contention-Free Interleaved Execution**: All benchmark binaries execute one
+   at a time on quiesced hardware (never concurrently via parallel CTest jobs)
+   using `RunGenMain` (`--benchmarks=all --estimate_all --parsable_output`) and
+   each app's native `process`/`filter` harness. `scripts/eval_apps.py` builds
+   every scheduler's binary for an app first, then launches them in balanced
+   ABBA order (`--repeats`, default 4 launches each, one process per launch) so
+   slow drift cancels; it reports the median time per scheduler and the median
+   of per-round paired speedups with their min–max band. Separate launches of
+   the same binary differ by up to ~20% on some CPU apps (`iir_blur`), so
+   single-launch comparisons cannot resolve changes of that size.
 2. **Baselines**: Every pipeline is compiled and timed in four configurations on
    identical inputs and `Target` flags:
    - **Handwritten Reference**: Expert manual schedule in

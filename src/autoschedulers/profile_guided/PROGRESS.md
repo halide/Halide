@@ -24,7 +24,10 @@ tournament search, an ephemeral online surrogate, and closed-loop CEGAR repair).
   Re-measured sweeps (`manual` vs. `pgas`, 30 s budget): **CPU `0.699x`** and
   **GPU `0.609x`** GeoMean vs. handwritten (`34/34` complete). The v2 figures
   below were ranked on under-sized harness inputs for some apps; see
-  [Section 6.3](#63-results-2026-12).
+  [Section 6.3](#63-results-2026-12). Follow-up: stale `bound_extent` fix, 0.5 s
+  GPU timing window (`bgu` GPU 0.45x → 0.87x), and interleaved ABBA evaluation;
+  paired GeoMean **CPU `0.668x`**, **GPU `0.638x`**, with search-to-search
+  variance on compile-bound apps now the largest remaining noise source.
 
 - **End-to-End Reliability (`34/34 = 100%`)**: Across all **17 CPU** and **17
   GPU** autoschedulable `apps/` pipelines, PGAS is the **only** autoscheduler to
@@ -936,13 +939,11 @@ fails (`depthwise_separable_conv` CPU, below).
 
 #### Remaining Gaps and Next Steps
 
-1. **Stale `bound_extent` after legalization**: TensorTiler attaches
-   `.bound_extent()` from the register-tile box seen at placement; Rule 4 can
-   later rebuild the consumer's loops, and the bound is never re-checked. On
-   `depthwise_separable_conv` CPU this makes v2's winning archetype fail
-   (`Bounds given ... do not cover required region`); v2's tree runs in 0.257 ms
-   on the correct problem vs. 0.551 ms shipped. Fix: re-derive or drop bounds in
-   Rule 4 from the simulated compute-at footprint.
+1. ~~**Stale `bound_extent` after legalization**~~ — **Fixed** (see
+   [Follow-Up](#follow-up-stale-bounds-gpu-timing-and-interleaved-evaluation-2026-12)).
+   TensorTiler attached `.bound_extent()` from a mis-modeled anchor box; Rule 4
+   now re-derives the required region at the final compute_at loop and drops
+   bounds that do not cover it.
 2. **Compile-bound budgets on deep DAGs**: median compiles of 5–14 s still allow
    only a few full-pipeline measurements per 30 s on `bgu`, `camera_pipe`,
    `interpolate`, `lens_blur` and `local_laplacian`; these keep their v2
@@ -951,5 +952,88 @@ fails (`depthwise_separable_conv` CPU, below).
 3. **Item 6** (unified placement representation) and **item 8** shadow-mode
    deletion of `RuleLegality` / `AnalyticalPruner` simulation remain open; with
    item 1 dropped, the simulators stay the legality authority.
-4. The `>2x` vs. handwritten goal is not met (CPU `0.699x`, GPU `0.609x`);
-   handwritten schedules still win on 11/17 CPU and 15/17 GPU apps.
+4. The `>2x` vs. handwritten goal is not met: after the follow-up below, paired
+   GeoMean is CPU `0.668x` and GPU `0.638x`; handwritten schedules still win on
+   13/17 CPU and 15/17 GPU apps.
+5. **Next, in priority order** (details in the follow-up below): seed pool
+   compile admission with the previous batch's compile median so the
+   confirmation reserve survives Phase 4 (`depthwise_separable_conv` CPU
+   specialization guards, 2.4x); cut Phase 2 time and compile-bound search on
+   `bgu` (gap 2); report the `FuseGPUThreadLoops` internal error upstream.
+
+#### Follow-Up: Stale Bounds, GPU Timing, and Interleaved Evaluation (2026-12)
+
+- **Stale `bound_extent` (gap 1, fixed)**: for a root host, `init_root_tile_box`
+  uses the host's register-tile extents as the box per iteration of its parallel
+  loop. When that loop is a fused `(y, b)` with the tile loops inside it
+  (`pointwise_convolved`), the real box is a full row, so TensorTiler bounded
+  `depthwise_convolved` to `x` = 3 where Halide needs 112.
+  `apply_rule4_hardware_binding_and_legality` now rebuilds each anchor stage's
+  final loop nest, takes the per-iteration consumer box at `compute_at_var`,
+  maps it through `compute_exact_producer_box_extents` (`box_required`), and
+  drops any bound smaller than the required region (dropping never invalidates a
+  schedule). `depthwise_separable_conv` CPU Phase 3 now compiles 12/12
+  candidates (was 11/12); the pass dropped no bound on `max_filter`, `iir_blur`,
+  `simple_blur`, `harris` or `hist`, and adds no measurable Phase 2 time. Test:
+  `test_bound_extents_cover_compute_site` (fails without the pass).
+- **`bgu` GPU regression (measurement, fixed)**: the search was not at fault —
+  Phase 2's rank-0 tree is the best candidate — but the same tree measured
+  0.62–3.79 ms across runs with a 0.1 s benchmark window, because GPU clocks
+  idle down during compile gaps. With only 3 of 12 rounds measurable (7.8 s
+  compiles), one slow window shipped round 2 (1.38 ms). GPU targets now use
+  `search.gpu_timing_min_sec = 0.5` (RunGen's ground-truth window): rank 0
+  measured 0.606–0.636 ms in 8/8 runs and `bgu` GPU ships 0.673 ms (0.87x
+  manual, was 0.45x).
+- **Interleaved evaluation**: `eval_apps.py` now builds every scheduler for an
+  app first, then launches the binaries in balanced ABBA order (`--repeats`,
+  default 4; one process per launch), reporting median time and the median of
+  per-round paired speedups with their min–max band. Separate launches of one
+  binary vary by up to ~20% on CPU (`iir_blur` 14.4–16.9 ms), and a single slow
+  manual launch had inflated `depthwise_separable_conv` GPU from 0.29x to 0.47x
+  vs. manual in a single-launch sweep.
+
+Interleaved sweeps (`manual` vs. `pgas`, 30 s budget, 4 ABBA launches each; v4
+column is the single-launch sweep above):
+
+| App                        | GPU Manual (ms) | GPU PGAS (ms) | GPU vs Manual (band) | v4 GPU | CPU Manual (ms) | CPU PGAS (ms) | CPU vs Manual (band) | v4 CPU |
+| :------------------------- | --------------: | ------------: | -------------------: | -----: | --------------: | ------------: | -------------------: | -----: |
+| `bgu`                      |           0.585 |         0.673 |    0.87x (0.87–0.91) |  0.45x |          10.024 |        36.580 |    0.27x (0.27–0.28) |  0.43x |
+| `bilateral_grid`           |           0.281 |         0.549 |    0.51x (0.51–0.56) |  0.52x |           3.336 |         5.313 |    0.63x (0.62–0.64) |  0.62x |
+| `camera_pipe`              |           0.455 |         1.222 |    0.37x (0.36–0.38) |  0.37x |           0.824 |         1.589 |    0.52x (0.52–0.52) |  0.53x |
+| `compositing`              |           0.458 |         0.186 |    2.47x (2.14–2.47) |  2.63x |           0.276 |         0.284 |    0.98x (0.97–1.01) |  1.03x |
+| `conv_layer`               |           0.974 |         1.048 |    0.93x (0.92–0.94) |  0.92x |          22.752 |        16.720 |    1.36x (1.29–1.40) |  1.39x |
+| `cuda_mat_mul`             |           0.202 |         0.259 |    0.78x (0.69–0.88) |  0.76x |               — |             — |                    — |      — |
+| `depthwise_separable_conv` |           0.043 |         0.149 |    0.29x (0.28–0.48) |  0.22x |           0.129 |         0.532 |    0.24x (0.24–0.24) |  0.24x |
+| `harris`                   |           0.123 |         0.280 |    0.44x (0.42–0.57) |  0.58x |           1.293 |         0.880 |    1.47x (1.31–1.48) |  1.38x |
+| `hist`                     |           0.322 |         0.504 |    0.64x (0.63–0.64) |  0.63x |           1.712 |         2.426 |    0.70x (0.66–0.73) |  0.66x |
+| `iir_blur`                 |           2.168 |         1.301 |    1.67x (1.62–1.67) |  1.63x |          14.978 |        15.014 |    1.00x (0.97–1.03) |  0.98x |
+| `interpolate`              |           0.535 |         1.298 |    0.41x (0.41–0.42) |  0.40x |          10.404 |        28.057 |    0.37x (0.36–0.38) |  0.32x |
+| `lens_blur`                |           0.485 |         2.689 |    0.18x (0.17–0.18) |  0.16x |           6.617 |        20.923 |    0.32x (0.29–0.35) |  0.35x |
+| `local_laplacian`          |           1.268 |         2.975 |    0.43x (0.43–0.43) |  0.44x |          24.565 |        58.287 |    0.42x (0.41–0.43) |  0.41x |
+| `max_filter`               |           6.879 |        11.092 |    0.62x (0.61–0.63) |  0.61x |         102.129 |        93.365 |    1.10x (1.08–1.16) |  1.32x |
+| `nl_means`                 |          10.267 |        15.596 |    0.66x (0.66–0.66) |  0.65x |          42.380 |        44.992 |    0.94x (0.93–0.96) |  0.90x |
+| `simple_blur`              |               — |             — |                    — |      — |           5.046 |         4.551 |    1.09x (1.07–1.15) |  1.26x |
+| `stencil_chain`            |           1.387 |         1.447 |    0.96x (0.95–0.98) |  0.95x |           6.770 |         8.398 |    0.75x (0.68–0.81) |  0.67x |
+| `unsharp`                  |           0.229 |         0.233 |    0.98x (0.91–1.04) |  0.97x |           3.295 |         3.756 |    0.88x (0.86–0.90) |  1.14x |
+| **GeoMean**                |                 |               |           **0.638x** | 0.609x |                 |               |           **0.668x** | 0.699x |
+
+With measurement noise now bounded, **search-to-search variance** dominates the
+remaining differences between sweeps (same code, different runs):
+
+1. **Compile-bound search** (gap 2): `bgu` CPU spent 8 s in Phase 2 and compiled
+   at a 21.7 s median, so 1/12 candidates was measured and the first to compile
+   shipped (20.9 ms in one sweep, 36.6 ms in the next). `bgu` GPU also spends
+   7.4 s of 30 s in Phase 2.
+2. **Unmeasured fast-path guards**: on `depthwise_separable_conv` CPU the
+   `.specialize()` guards from `synthesize_fast_path_guards` are worth 2.4x
+   (0.55 → 0.23 ms), but ship only if a guarded tree is measured (a Phase 4
+   `SynthesizeGuards` neighbor or the confirmation step). The pool admits a
+   batch's first wave before any compile time is observed, so Phase 4 overruns
+   into the confirmation reserve and the guarded tree is often never timed
+   (0.219 ms in one sweep, 0.532 ms in the next). Seeding admission with the
+   previous batch's compile median would keep the reserve.
+3. **Halide internal error**: one `bgu` GPU candidate trips
+   `FuseGPUThreadLoops.cpp` `merge_repeated_allocations` ("Mismatched register
+   allocations share the name blurx"), wasting a 7.8 s compile slot each run.
+4. `bgu` GPU round-2 candidate is bimodal across processes (1.3 vs 2.5 ms); it
+   never wins, but per-process state can matter for close rankings.

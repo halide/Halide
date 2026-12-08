@@ -210,6 +210,7 @@ void parse_search_tuning(const std::map<std::string, JsonValue> &sr, SearchTunin
 
     json_read_positive_double(sr, "search", "worker_per_cand_max_sec", &out->worker_per_cand_max_sec, kLabel);
     json_read_positive_double(sr, "search", "timing_min_sec", &out->timing_min_sec, kLabel);
+    json_read_positive_double(sr, "search", "gpu_timing_min_sec", &out->gpu_timing_min_sec, kLabel);
     json_read_int(sr, "search", "parallel_compile_workers", 1, &out->parallel_compile_workers, kLabel);
     json_read_bool(sr, "search", "enable_isolated_subgraph_eval", &out->enable_isolated_subgraph_eval, kLabel);
     json_read_int(sr, "search", "isolated_subgraph_min_dag_nodes", 1, &out->isolated_subgraph_min_dag_nodes, kLabel);
@@ -370,6 +371,7 @@ std::string PGASTuningConfig::to_json() const {
         << "    \"equiv_proxy_threshold_bytes\": " << search.equiv_proxy_threshold_bytes << ",\n"
         << "    \"worker_per_cand_max_sec\": " << format_json_double(search.worker_per_cand_max_sec) << ",\n"
         << "    \"timing_min_sec\": " << format_json_double(search.timing_min_sec) << ",\n"
+        << "    \"gpu_timing_min_sec\": " << format_json_double(search.gpu_timing_min_sec) << ",\n"
         << "    \"parallel_compile_workers\": " << search.parallel_compile_workers << ",\n"
         << "    \"enable_isolated_subgraph_eval\": " << (search.enable_isolated_subgraph_eval ? "true" : "false") << ",\n"
         << "    \"isolated_subgraph_min_dag_nodes\": " << search.isolated_subgraph_min_dag_nodes << "\n"

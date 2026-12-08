@@ -1946,6 +1946,65 @@ bool test_compile_throughput() {
     return true;
 }
 
+// Rule 4 keeps a `.bound_extent()` only while it covers the producer region required at its
+// compute_at loop (PROGRESS.md 6.3 gap 1: a bound from a mis-modeled anchor box failed to compile).
+bool test_bound_extents_cover_compute_site() {
+    const Target host_t = get_host_target();
+    const HardwareProfile cpu_hw = HardwareProfile::probe_for_target(host_t);
+    Var x("x"), y("y");
+    auto make_pipeline = [&]() {
+        Func p("be_p"), c("be_c");
+        p(x, y) = x + y * 3;
+        c(x, y) = p(x, y) + p(x + 1, y);
+        c.set_estimates({{0, 128}, {0, 64}});
+        return Pipeline(c);
+    };
+    Pipeline ref = make_pipeline();
+    DAGInfo dag = analyze_dag(ref, host_t, cpu_hw);
+    Buffer<int> expected = ref.realize({128, 64}, host_t);
+
+    // `p` needs 9 points in x per `c_xo` iteration and a full 129-point row per `y` iteration.
+    for (const std::string at_var : {"c_xo", "y"}) {
+        ScheduleTree tree;
+        tree.funcs.resize(dag.nodes.size());
+        for (size_t i = 0; i < dag.nodes.size(); ++i) {
+            tree.funcs[i] = build_safe_root_func_spec(dag.nodes[i], nullptr, host_t, cpu_hw);
+        }
+        FuncScheduleSpec *ps = tree.find_func("be_p");
+        FuncScheduleSpec *cs = tree.find_func("be_c");
+        PGAS_CHECK(ps && cs);
+        StageScheduleSpec cst;
+        cst.stage_index = 0;
+        cst.splits.push_back({"x", "c_xo", "c_xi", 8, TailStrategy::ShiftInwards, false});
+        cst.reorder_vars = {"c_xi", "c_xo", "y"};
+        cs->stages = {cst};
+        StageScheduleSpec pst;
+        pst.stage_index = 0;
+        ps->stages = {pst};
+        ps->placement = PlacementKind::ComputeAt;
+        ps->compute_at_func = "be_c";
+        ps->compute_at_var = at_var;
+        ps->bound_extents = {{"x", 9}, {"y", 1}};
+
+        apply_rule4_hardware_binding_and_legality(tree, dag, nullptr, host_t, cpu_hw);
+        PGAS_CHECK(ps->placement == PlacementKind::ComputeAt && ps->compute_at_var == at_var);
+        std::set<std::string> bounded;
+        for (const BoundExtentSpec &be : ps->bound_extents) {
+            bounded.insert(be.dim_var);
+        }
+        PGAS_CHECK(bounded.count("y") == 1);
+        PGAS_CHECK(bounded.count("x") == (at_var == "c_xo" ? 1u : 0u));
+
+        Pipeline p_chk = make_pipeline();
+        tree.apply_to_pipeline(p_chk, host_t);
+        Buffer<int> got = p_chk.realize({128, 64}, host_t);
+        bool same = true;
+        got.for_each_element([&](int i, int j) { same = same && got(i, j) == expected(i, j); });
+        PGAS_CHECK(same);
+    }
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -1981,6 +2040,9 @@ int main() {
             return 1;
         }
         if (!test_compile_throughput()) {
+            return 1;
+        }
+        if (!test_bound_extents_cover_compute_site()) {
             return 1;
         }
     } catch (const Halide::Error &e) {
