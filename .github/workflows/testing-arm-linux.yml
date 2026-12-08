@@ -127,6 +127,7 @@ jobs:
 
       - name: Build generators (host)
         run: |
+          read -r -a app_args <<< "$APPS_CMAKE_ARGS"
           cmake -G Ninja -S test/generator -B build-generator-host \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_PREFIX_PATH="${GITHUB_WORKSPACE}/local"
@@ -135,10 +136,11 @@ jobs:
           cmake -G Ninja -S apps -B build-apps-host \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_PREFIX_PATH="${GITHUB_WORKSPACE}/local" \
-            ${APPS_CMAKE_ARGS}
+            "${app_args[@]}"
           # Each app is its own project, so it exports its own generator package.
           mapfile -t configs < <(find build-apps-host -name '*-halide_generatorsConfig.cmake')
-          cmake --build build-apps-host --target $(basename -a -s Config.cmake "${configs[@]}")
+          mapfile -t targets < <(basename -a -s Config.cmake "${configs[@]}")
+          cmake --build build-apps-host --target "${targets[@]}"
 
           prefixes=$(dirname "${configs[@]/#/${GITHUB_WORKSPACE}/}" | xargs dirname | paste -sd ';')
           echo "APPS_GENERATOR_PREFIXES=${prefixes}" >> "$GITHUB_ENV"
@@ -154,10 +156,11 @@ jobs:
 
       - name: Build and test apps (arm-32, qemu)
         run: |
+          read -r -a app_args <<< "$APPS_CMAKE_ARGS"
           cmake -G Ninja -S apps -B build-apps-arm-32 \
             --toolchain "${GITHUB_WORKSPACE}/cmake/toolchain.ci-linux-arm-32.cmake" \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_PREFIX_PATH="${GITHUB_WORKSPACE}/local;${APPS_GENERATOR_PREFIXES}" \
-            ${APPS_CMAKE_ARGS}
+            "${app_args[@]}"
           cmake --build build-apps-arm-32
           ctest --test-dir build-apps-arm-32 --output-on-failure -j "$(nproc)"
