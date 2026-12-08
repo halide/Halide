@@ -2239,12 +2239,12 @@ public:
 // consumer is split into must count through its values in order: serial,
 // adjacent, outer outside inner, with constant split factors, and with no tail
 // that skips or repeats values anywhere but the outermost of them. Returns
-// each var the dimension was split into on the way to those loops, starting
-// with the dimension itself, paired with the loops it spans, outermost first.
+// those loops, outermost first, each paired with the var the dimension was
+// split into that spans exactly the loops up to and including it, if any.
 // Returns nothing if the stage doesn't have the dimension.
-vector<pair<string, vector<string>>> validate_slide_level(const Function &f, const LoopLevel &l,
-                                                          const Function &g,
-                                                          const StageSchedule &s) {
+vector<pair<string, string>> validate_slide_level(const Function &f, const LoopLevel &l,
+                                                  const Function &g,
+                                                  const StageSchedule &s) {
     const string &v = l.var_name();
     auto matches = [&](const string &n) {
         return n == v || ends_with(n, "." + v);
@@ -2253,15 +2253,14 @@ vector<pair<string, vector<string>>> validate_slide_level(const Function &f, con
                                 l.to_string() + ", but ";
 
     map<string, Expr> alignment = known_extent_alignments(g.schedule(), s);
-    // The vars the dimension is currently split into, outermost first.
-    vector<string> digits;
-    // The vars each split var on the way there was split into.
-    map<string, vector<string>> parts;
-    string root;
+    // The vars the dimension is currently split into, outermost first, and
+    // the var it was split into on the way that spans exactly the ones up to
+    // and including each, if any. Only vars split off the outermost do.
+    vector<string> digits, spanning;
     for (const Split &split : s.splits()) {
         if (digits.empty() && matches(split.old_var)) {
             digits.push_back(split.old_var);
-            root = split.old_var;
+            spanning.push_back(split.old_var);
         }
         apply_split(split, "", alignment);
         auto k = std::find(digits.begin(), digits.end(), split.old_var);
@@ -2284,14 +2283,17 @@ vector<pair<string, vector<string>>> validate_slide_level(const Function &f, con
                     << "split of the dimension may have a tail, and it can't shift "
                     << "inwards. Use TailStrategy::RoundUp or GuardWithIf, or "
                     << "align_bounds.\n";
-                parts[split.old_var] = {split.outer, split.inner};
+                spanning.insert(spanning.begin() + (k - digits.begin()),
+                                k == digits.begin() ? split.outer : "");
                 *k = split.inner;
                 digits.insert(k, split.outer);
             }
             break;
         case Split::RenameVar:
             if (k != digits.end()) {
-                parts[split.old_var] = {split.outer};
+                if (k == digits.begin()) {
+                    spanning[0] = split.outer;
+                }
                 *k = split.outer;
             }
             break;
@@ -2310,7 +2312,7 @@ vector<pair<string, vector<string>>> validate_slide_level(const Function &f, con
         for (const Dim &d : loops) {
             if (matches(d.var)) {
                 digits.push_back(d.var);
-                root = d.var;
+                spanning.push_back(d.var);
                 break;
             }
         }
@@ -2333,23 +2335,10 @@ vector<pair<string, vector<string>>> validate_slide_level(const Function &f, con
             << "outside inner.\n";
     }
 
-    // Pre-order, so the dimension itself comes first.
-    vector<pair<string, vector<string>>> result;
-    std::function<vector<string>(const string &)> span = [&](const string &v) {
-        size_t idx = result.size();
-        result.emplace_back(v, vector<string>{});
-        auto it = parts.find(v);
-        if (it == parts.end()) {
-            result[idx].second = {v};
-        } else {
-            for (const string &p : it->second) {
-                vector<string> sub = span(p);
-                result[idx].second.insert(result[idx].second.end(), sub.begin(), sub.end());
-            }
-        }
-        return result[idx].second;
-    };
-    span(root);
+    vector<pair<string, string>> result;
+    for (size_t i = 0; i < digits.size(); i++) {
+        result.emplace_back(digits[i], spanning[i]);
+    }
     return result;
 }
 
@@ -2358,7 +2347,7 @@ struct SlideLoops {
     // The loops it slides along, outermost first.
     vector<LoopLevel> loops;
     // As returned by validate_slide_level.
-    vector<pair<string, vector<string>>> spans;
+    vector<pair<string, string>> vars;
 };
 
 // Returns the loops each slide level slides along, for every stage of the
@@ -2380,11 +2369,11 @@ vector<SlideLoops> validate_slide_levels(const Function &f,
             for (const Specialization &spec : defs[i].specializations()) {
                 defs.push_back(spec.definition);
             }
-            vector<pair<string, vector<string>>> spans =
+            vector<pair<string, string>> vars =
                 validate_slide_level(f, l, g, defs[i].schedule());
-            if (!spans.empty()) {
-                SlideLoops s{l, {}, spans};
-                for (const string &d : spans[0].second) {
+            if (!vars.empty()) {
+                SlideLoops s{l, {}, vars};
+                for (const auto &[d, var] : vars) {
                     s.loops.emplace_back(g, Var(d));
                     s.loops.back().lock();
                 }
@@ -2751,8 +2740,8 @@ bool validate_schedule(Function f, const Stmt &s, const Target &target, bool is_
         if (!around_uses) {
             continue;
         }
-        vector<string> enclosing;
-        for (const LoopLevel &loop : s.loops) {
+        for (size_t k = 0; k < s.loops.size(); k++) {
+            const LoopLevel &loop = s.loops[k];
             bool encloses = false;
             for (size_t i = 0; i < sites.size(); i++) {
                 if (!sites[i].loop_level.match(loop)) {
@@ -2769,22 +2758,15 @@ bool validate_schedule(Function f, const Stmt &s, const Target &target, bool is_
                 encloses |= (int)i <= compute_idx;
             }
             if (encloses) {
-                enclosing.push_back(s.spans[0].second[enclosing.size()]);
                 continue;
             }
-            user_assert(!enclosing.empty())
+            user_assert(k > 0)
                 << "Func " << f.name() << " was told to slide over " << s.level.to_string()
                 << ", but it is computed outside the loop " << loop.to_string()
                 << ", so the window would never move. Compute " << f.name()
                 << " at or inside that loop.\n";
             // Suggest the var split into exactly the loops around f, if any.
-            string outer;
-            for (const auto &[var, loops] : s.spans) {
-                if (loops.size() == enclosing.size() &&
-                    std::equal(loops.begin(), loops.end(), enclosing.begin())) {
-                    outer = var;
-                }
-            }
+            const string &outer = s.vars[k - 1].second;
             auto user_name = [&](const string &var) {
                 return s.level.func() + "." + var.substr(var.rfind('.') + 1);
             };
@@ -2798,9 +2780,9 @@ bool validate_schedule(Function f, const Stmt &s, const Target &target, bool is_
             }
             user_error
                 << "Func " << f.name() << " was told to slide over " << s.level.to_string()
-                << ", but it is computed outside the loop " << user_name(s.spans[0].second[enclosing.size()])
+                << ", but it is computed outside the loop " << user_name(s.vars[k].first)
                 << ", which that dimension also varies over. " << suggestion.str() << " at or inside "
-                << user_name(s.spans[0].second.back()) << ".\n";
+                << user_name(s.vars.back().first) << ".\n";
         }
     }
 

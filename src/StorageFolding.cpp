@@ -644,12 +644,9 @@ class AttemptStorageFoldingOfFunction : public IRMutator {
     // dimension built from it and some of the loops outside it (digits), in
     // which case only the dimensions of the footprint that move with it alone
     // can be folded.
-    Stmt fold_over(const string &name, const Interval &var_bounds,
-                   const Stmt &orig_body, const Stmt &orig,
+    Stmt fold_over(const string &name, const Interval &var_bounds, const Stmt &orig_body,
                    const std::function<Stmt(const Stmt &)> &rebuild,
                    const Scope<> &digits) {
-
-        Stmt stmt;
         Stmt body = orig_body;
 
         // A footprint that depends on a condition on the loop variable or the
@@ -1092,10 +1089,8 @@ class AttemptStorageFoldingOfFunction : public IRMutator {
                 // for further folding opportunities
                 // recursively.
             } else if (!body.same_as(orig_body)) {
-                stmt = rebuild(body);
                 break;
             } else {
-                stmt = orig;
                 debug(3) << "Not folding because loop min or max not monotonic in the loop variable\n"
                          << "min = " << min << "\n"
                          << "max = " << max << "\n";
@@ -1109,7 +1104,7 @@ class AttemptStorageFoldingOfFunction : public IRMutator {
         ScopedValue<bool> restore_marker(found_sliding_marker);
         body = mutate(body);
 
-        stmt = rebuild(body);
+        Stmt stmt = rebuild(body);
 
         if (func.schedule().async() && !dynamic_footprint.empty()) {
             // Step the counters backwards over the entire extent of
@@ -1187,7 +1182,7 @@ class AttemptStorageFoldingOfFunction : public IRMutator {
 
         const Variable *slid_over_var = slid_over.as<Variable>();
         if (!slid_over.defined() || (slid_over_var && slid_over_var->name == op->name)) {
-            return fold_over(op->name, Interval(op->min, op->max), op->body, op, [&](const Stmt &b) { return op->with(op->min, op->max, b); }, Scope<>());
+            return fold_over(op->name, Interval(op->min, op->max), op->body, [&](const Stmt &b) { return op->with(op->min, op->max, b); }, Scope<>());
         }
 
         // Fold over the dimension instead of the loop variable. Sliding window
@@ -1214,7 +1209,7 @@ class AttemptStorageFoldingOfFunction : public IRMutator {
 
         string name = unique_name('t');
         Stmt body = substitute(op->name, Variable::make(Int(32), name) - base, op->body);
-        return fold_over(name, Interval(simplify(lo), simplify(hi)), body, op, [&](const Stmt &b) {
+        return fold_over(name, Interval(simplify(lo), simplify(hi)), body, [&](const Stmt &b) {
                              if (b.same_as(body)) {
                                  return Stmt(op);
                              }
