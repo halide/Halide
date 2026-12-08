@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <utility>
 
 #include "Bounds.h"
@@ -1401,12 +1402,29 @@ public:
     }
 
     // Multiple realizations of the same Func inside the thread loops (e.g. from
-    // unrolling a loop that holds a register allocation) share a name with
-    // disjoint, sequential lifetimes. Coalesce them into one allocation sized
-    // to the largest, so the Func keeps its own name (needed for profiler
-    // attribution) and reuses the scarce register storage instead of getting
-    // one array per copy. The loads and stores already all use that name.
+    // unrolling a loop that holds a register allocation, or from a compute_at
+    // without a stage index matching the thread loop of every update stage)
+    // share a name with disjoint, sequential lifetimes. Coalesce them into one
+    // allocation sized to the largest, so the Func keeps its own name (needed
+    // for profiler attribution) and reuses the scarce register storage instead
+    // of getting one array per copy. The loads and stores already all use that
+    // name. Copies may sit under differently named per-stage loops over the
+    // same thread dimension; rewrap() places allocations by thread dimension, so
+    // the merged allocation goes at the outermost dimension any copy uses.
     void merge_repeated_allocations() {
+        // Index of the rewrap() level holding `loop_var`: 0 is the innermost thread
+        // dimension, and the block level (empty loop_var) is outermost.
+        auto level = [](const string &loop_var) {
+            if (loop_var.empty()) {
+                return std::numeric_limits<int>::max();
+            }
+            for (int i = 0; i < 3; i++) {
+                if (ends_with(loop_var, gpu_thread_name(i))) {
+                    return i;
+                }
+            }
+            return -1;
+        };
         vector<RegisterAllocation> merged;
         map<string, size_t> index;
         for (RegisterAllocation &s : allocations) {
@@ -1419,8 +1437,11 @@ public:
             RegisterAllocation &m = merged[it->second];
             internal_assert(m.type == s.type &&
                             m.memory_type == s.memory_type &&
-                            m.loop_var == s.loop_var)
+                            (m.loop_var == s.loop_var || (level(m.loop_var) >= 0 && level(s.loop_var) >= 0)))
                 << "Mismatched register allocations share the name " << s.name << "\n";
+            if (level(s.loop_var) > level(m.loop_var)) {
+                m.loop_var = s.loop_var;
+            }
             m.size = simplify(max(m.size, s.size));
         }
         allocations.swap(merged);

@@ -275,6 +275,7 @@ tests(
     gpu_object_lifetime_3.cpp
     gpu_param_allocation.cpp
     gpu_register_at_block_level.cpp
+    gpu_register_computed_in_each_update.cpp
     gpu_register_crosstalk.cpp
     gpu_register_dynamic_index.cpp
     gpu_register_shifted_between_threads.cpp
