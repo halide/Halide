@@ -868,7 +868,7 @@ flowchart LR
 ```
 
 Key Halide semantic legality and hard resource invariants enforced by
-construction (see [`HalideSchedulingGuide.md`](HalideSchedulingGuide.md)):
+construction (see [`../HalideSchedulingGuide.md`](../HalideSchedulingGuide.md)):
 
 - **Capacity-Driven Dominance-Lattice Cut Boundaries**: Rather than hardcoded
   stage-hop limits, reverse-topological lattice traversal accumulates exact

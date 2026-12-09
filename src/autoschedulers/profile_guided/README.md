@@ -23,8 +23,12 @@ featurization and offline neural network weights, it combines:
    Roofline-regularized online NNLS, un-profiled wall-clock verification,
    content-addressed caching, and numerical equivalence checks.
 
-See [`DESIGN.md`](DESIGN.md) for the complete architecture, pruning equations,
-schedule grammar, and evaluation criteria, and
+See [`docs/DESIGN.md`](docs/DESIGN.md) for the complete architecture, pruning
+equations, schedule grammar, and evaluation criteria;
+[`docs/PROGRESS.md`](docs/PROGRESS.md) for benchmark results and iteration
+history; [`docs/ARCHITECTURE_REVIEW.md`](docs/ARCHITECTURE_REVIEW.md) and
+[`docs/APPROACH_4_DESIGN.md`](docs/APPROACH_4_DESIGN.md) for the decoupled
+expression-algebra, hardware-capability, and tactical-search architecture; and
 [`HalideSchedulingGuide.md`](HalideSchedulingGuide.md) for the production CPU,
 GPU, and profiler-triage scheduling guide integrated into PGAS's grammar,
 pruner, and coordinate-descent rules.

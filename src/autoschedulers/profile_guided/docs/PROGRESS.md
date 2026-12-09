@@ -43,9 +43,10 @@ tournament search, an ephemeral online surrogate, and closed-loop CEGAR repair).
   Metal GPU core count (12 estimated, 40 actual), Metal atomics (`hist` failed
   to build), and warm-cache misses on ARM targets. CPU GeoMean vs handwritten
   **`0.820x` → `0.944x`** (17/17, 6 wins); Metal **`1.237x`** (17/17, 11 wins).
-  Profiles for this machine are in [`targets/`](targets). A follow-up fixed IIR
-  scans on 128-byte cache lines (`iir_blur` 1.19x → 1.44x): CPU GeoMean
-  **`0.986x`** (7 wins). See [Section 8](#8-macos--apple-m5-max-port-2026-12).
+  Profiles for this machine are in [`../targets/`](../targets). A follow-up
+  fixed IIR scans on 128-byte cache lines (`iir_blur` 1.19x → 1.44x): CPU
+  GeoMean **`0.986x`** (7 wins). See
+  [Section 8](#8-macos--apple-m5-max-port-2026-12).
 
 - **Section 7.6 (2026-12) Update**: a recompute-or-store cost model
   (`RecomputeOrStore`, measured allocation cost and stencil throughput) inlines
@@ -1764,9 +1765,9 @@ Using the measured 345 GB/s instead of the 152 GB/s formula gave GeoMean
 `0.939x` vs `0.944x`: `local_laplacian` regressed (0.79x → 0.56x) as on Windows,
 so the formula stays (Section 7.6). `lens_blur` also moved (0.31x → 0.41x), but
 its searches are bimodal (Section 8.5), so that move is not attributable to the
-profile. [`targets/apple_m5_max.json`](targets/apple_m5_max.json) and
-[`targets/apple_m5_max_metal.json`](targets/apple_m5_max_metal.json) reproduce
-the probed profiles.
+profile. [`../targets/apple_m5_max.json`](../targets/apple_m5_max.json) and
+[`../targets/apple_m5_max_metal.json`](../targets/apple_m5_max_metal.json)
+reproduce the probed profiles.
 
 ### 8.3 CPU Sweep (30 s, 4 ABBA launches, facts off)
 
