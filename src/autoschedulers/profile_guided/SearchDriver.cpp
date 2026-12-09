@@ -396,7 +396,7 @@ ScheduleTree run_search(const Pipeline &pipeline,
 
     // Phase 2: Candidate pool enumeration & analytical pruning.
     const double t_p2 = timer.elapsed_sec();
-    std::vector<std::vector<ScheduleTree>> subgraph_pools = build_subgraph_candidate_pools(
+    const std::vector<std::vector<ScheduleTree>> subgraph_pools = build_subgraph_candidate_pools(
         dag, trace, target, hw, options, seed_state.baseline, num_subgraphs, seed_ptr, decision_log);
     decision_log->record_phase("phase2_grammar_and_prune", timer.elapsed_sec() - t_p2, timer);
 
@@ -423,53 +423,44 @@ ScheduleTree run_search(const Pipeline &pipeline,
         return roofline_winner;
     }
 
-    // Phases 3-5: Execute modular `SearchPipeline` (`SubgraphGroupScreen` -> `TacticalGroupMerge`
-    // -> `BottleneckCEGAR` -> `GuardAndConfirm`).
+    // Phases 3-5: the measured search stages (SearchPipeline.h).
     const HardwareModel hw_model = HardwareModel::from_profile(target, hw, options.tuning);
     const bool has_refined_seed_time =
         (eff_mode == ScheduleMode::Refine && std::isfinite(seed_state.seed_wall_ns));
 
-    SearchSession session{pipeline,
+    const SearchInputs in{pipeline,
                           dag,
                           &trace,
                           target,
                           hw_model,
                           options,
-                          timer,
                           seed_state.baseline,
-                          has_refined_seed_time ?
-                              seed_state.seed_wall_ns :
-                              std::numeric_limits<double>::infinity(),
-                          total_evals,
-                          seed_state.seed_metrics,
-                          decision_log};
-    session.baseline_tree = seed_state.baseline;
-    session.baseline_wall_ns = seed_state.seed_wall_ns;
-    session.seed_ptr = seed_ptr;
-    session.eff_mode = eff_mode;
-    session.subgraphs = subgraphs;
-    session.subgraph_pools = std::move(subgraph_pools);
-    session.surrogate = &surrogate;
+                          seed_ptr,
+                          subgraphs,
+                          subgraph_pools};
+    SearchState st{timer, *decision_log, surrogate};
+    st.best_tree = seed_state.baseline;
+    st.total_evaluations = total_evals;
+    st.best_metrics = seed_state.seed_metrics;
+    st.baseline_wall_ns = seed_state.seed_wall_ns;
     if (has_refined_seed_time) {
-        session.timed_candidates.push_back(
-            TimedCandidate{seed_state.baseline, seed_state.seed_wall_ns});
-        session.evaluated_hashes.insert(seed_state.baseline.structural_hash());
+        st.best_score_ns = seed_state.seed_wall_ns;
+        st.timed_candidates.push_back(TimedCandidate{seed_state.baseline, seed_state.seed_wall_ns});
+        st.evaluated_hashes.insert(seed_state.baseline.structural_hash());
     }
 
-    SearchPipeline search_pipeline;
-    search_pipeline.add_stage(make_subgraph_group_screen_stage());
-    search_pipeline.add_stage(make_tactical_group_merge_stage());
-    search_pipeline.add_stage(make_bottleneck_cegar_stage());
-    search_pipeline.add_stage(make_guard_and_confirm_stage());
-    search_pipeline.execute(session);
+    screen_subgraph_groups(in, st);
+    merge_tactical_groups(in, st);
+    run_bottleneck_cegar(in, st);
+    guard_and_confirm(in, st);
 
     if (summary_comment_out != nullptr) {
         *summary_comment_out = format_summary_comment(
-            session.best_score_ns, session.baseline_wall_ns, num_subgraphs,
-            session.total_evaluations, session.equivalence_result);
+            st.best_score_ns, st.baseline_wall_ns, num_subgraphs,
+            st.total_evaluations, st.equivalence_result);
     }
 
-    return session.best_tree;
+    return st.best_tree;
 }
 
 }  // namespace ProfileGuided

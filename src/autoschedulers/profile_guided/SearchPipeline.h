@@ -1,8 +1,13 @@
 #ifndef HALIDE_PROFILE_GUIDED_SEARCH_PIPELINE_H
 #define HALIDE_PROFILE_GUIDED_SEARCH_PIPELINE_H
 
-// Pre-lowering `ScheduleTree`-hash `MemoizedGroupEvaluator` and composable `SearchStage` /
-// `SearchPipeline` interfaces (Layer 4).
+// The measured search stages run by `run_search` (SearchDriver.h), in order:
+//   1. screen_subgraph_groups  - whole-pipeline screening of Phase 2 candidates (compact DAGs)
+//                                or isolated per-subgraph screening + grafted seeds (large DAGs),
+//   2. merge_tactical_groups   - `TacticRegistry` group merges ranked by `MemoizedGroupEvaluator`,
+//                                then per-Func profile counters for the best schedule,
+//   3. run_bottleneck_cegar    - bottleneck-directed coordinate descent ranked by `SurrogateModel`,
+//   4. guard_and_confirm       - `.specialize()` guard confirmation and Phase 5 equivalence check.
 
 #include "Analyzer.h"
 #include "DecisionLog.h"
@@ -14,13 +19,10 @@
 #include "SurrogateModel.h"
 
 #include <cstdint>
-#include <functional>
 #include <limits>
 #include <map>
-#include <memory>
 #include <set>
 #include <string>
-#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -91,55 +93,45 @@ struct TimedCandidate {
     double wall_time_ns = std::numeric_limits<double>::infinity();
 };
 
-// Composable SearchSession & SearchStage pipeline for custom search orchestration.
-struct SearchSession {
+// Read-only inputs shared by the search stages.
+struct SearchInputs {
     const Pipeline &pipeline;
     const FuncGraphInfo &dag;
     const TraceReport *trace = nullptr;
     const Target &target;
     const HardwareModel &hw_model;
     const Options &options;
+    // Fallback schedule (the lifted schedule in Refine mode, otherwise the baseline).
+    const ScheduleTree &baseline_tree;
+    // Locked user seed for Partial/Refine/Retarget modes, or null.
+    const ScheduleTree *seed_ptr = nullptr;
+    const std::vector<Subgraph> &subgraphs;
+    // Phase 2 candidates per subgraph, best first; never empty.
+    const std::vector<std::vector<ScheduleTree>> &subgraph_pools;
+};
+
+// Search state updated by the stages.
+struct SearchState {
     BudgetTimer &timer;
+    DecisionLog &log;
+    SurrogateModel &surrogate;
     ScheduleTree best_tree;
-    double best_score_ns = 0.0;
+    double best_score_ns = std::numeric_limits<double>::infinity();
+    double baseline_wall_ns = std::numeric_limits<double>::infinity();
     int total_evaluations = 0;
     std::map<std::string, FuncProfileMetrics> best_metrics;
-    DecisionLog *decision_log = nullptr;
-
-    // Optional multi-stage empirical search state populated by `run_search`:
-    ScheduleTree baseline_tree;
-    double baseline_wall_ns = std::numeric_limits<double>::infinity();
-    const ScheduleTree *seed_ptr = nullptr;
-    ScheduleMode eff_mode = ScheduleMode::Full;
-    std::vector<Subgraph> subgraphs;
-    std::vector<std::vector<ScheduleTree>> subgraph_pools;
-    SurrogateModel *surrogate = nullptr;
+    // Every successfully measured whole-pipeline candidate (runner-ups for crossover and
+    // equivalence fallback).
     std::vector<TimedCandidate> timed_candidates;
+    // Structural hashes already measured or queued, so no candidate is timed twice.
     std::set<uint64_t> evaluated_hashes;
     EquivalenceResult equivalence_result;
 };
 
-class SearchStage {
-public:
-    virtual ~SearchStage() = default;
-    virtual std::string_view name() const = 0;
-    virtual void run(SearchSession &session) = 0;
-};
-
-class SearchPipeline {
-public:
-    void add_stage(std::unique_ptr<SearchStage> stage);
-    void execute(SearchSession &session) const;
-
-private:
-    std::vector<std::unique_ptr<SearchStage>> stages_;
-};
-
-// Production empirical SearchStages:
-std::unique_ptr<SearchStage> make_subgraph_group_screen_stage();
-std::unique_ptr<SearchStage> make_tactical_group_merge_stage();
-std::unique_ptr<SearchStage> make_bottleneck_cegar_stage();
-std::unique_ptr<SearchStage> make_guard_and_confirm_stage();
+void screen_subgraph_groups(const SearchInputs &in, SearchState &st);
+void merge_tactical_groups(const SearchInputs &in, SearchState &st);
+void run_bottleneck_cegar(const SearchInputs &in, SearchState &st);
+void guard_and_confirm(const SearchInputs &in, SearchState &st);
 
 }  // namespace ProfileGuided
 }  // namespace Autoscheduler
