@@ -3,7 +3,6 @@
 #include "Fusion.h"
 #include "GuardSynthesizer.h"
 #include "HardwareModel.h"
-#include "Reduction.h"
 #include "SaturatingMath.h"
 #include "ScheduleState.h"
 #include "TensorTiler.h"
@@ -279,8 +278,7 @@ void populate_node_stage_schedules_and_scopes(PlacementState &state,
                                               const std::vector<int64_t> *compute_box_extents = nullptr) {
     const FuncNode &node = dag.nodes[idx];
     FuncScheduleSpec &spec = tree.funcs[idx];
-    apply_canonical_tiling(spec, node, trace, target, hw, cpu_cfg, gpu_cfg, gtune, compute_box_extents);
-    apply_rdom_decomposition(spec, node, trace, target, hw, cpu_cfg, gpu_cfg, gtune, compute_box_extents);
+    apply_stage_schedules(spec, node, trace, target, hw, cpu_cfg, gpu_cfg, gtune, compute_box_extents);
     record_simulated_stage_scopes(state, idx, node, spec, trace, enclosing_prefix);
 }
 

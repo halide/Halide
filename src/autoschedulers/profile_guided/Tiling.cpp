@@ -1,6 +1,7 @@
 #include "Tiling.h"
 
 #include "HardwareModel.h"
+#include "Reduction.h"
 #include "TensorTiler.h"
 
 #include <algorithm>
@@ -1165,8 +1166,7 @@ void apply_cpu_nested_tiling(FuncScheduleSpec &spec,
     spec.unroll_factor = 1;
 }
 
-}  // namespace
-
+// Applies Rule 2 to the pure Stage 0 of `node`. Mutates `spec`.
 void apply_canonical_tiling(FuncScheduleSpec &spec,
                             const FuncNode &node,
                             const TraceReport *trace,
@@ -1293,6 +1293,21 @@ void apply_canonical_tiling(FuncScheduleSpec &spec,
     if (spec.placement == PlacementKind::ComputeRoot && node.is_output) {
         populate_output_specializations(spec, node, gtune);
     }
+}
+
+}  // namespace
+
+void apply_stage_schedules(FuncScheduleSpec &spec,
+                           const FuncNode &node,
+                           const TraceReport *trace,
+                           const Target &target,
+                           const HardwareProfile &hw,
+                           const CPUCandidateConfig &cpu_cfg,
+                           const GPUCandidateConfig &gpu_cfg,
+                           const GrammarTuningConfig &gtune,
+                           const std::vector<int64_t> *compute_box_extents) {
+    apply_canonical_tiling(spec, node, trace, target, hw, cpu_cfg, gpu_cfg, gtune, compute_box_extents);
+    apply_rdom_decomposition(spec, node, trace, target, hw, cpu_cfg, gpu_cfg, gtune, compute_box_extents);
 }
 
 }  // namespace ProfileGuided

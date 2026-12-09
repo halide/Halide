@@ -2,7 +2,6 @@
 
 #include "HardwareModel.h"
 #include "RecomputeOrStore.h"
-#include "Reduction.h"
 #include "ScheduleState.h"
 #include "Tiling.h"
 
@@ -765,8 +764,7 @@ FuncScheduleSpec build_safe_root_func_spec(const FuncNode &node,
     gpu_base.allow_inline = false;
     gpu_base.rdom_strategy = RDomStrategy::RegisterAccum;
 
-    apply_canonical_tiling(spec, node, trace, target, hw, cpu_base, gpu_base, gtune);
-    apply_rdom_decomposition(spec, node, trace, target, hw, cpu_base, gpu_base, gtune);
+    apply_stage_schedules(spec, node, trace, target, hw, cpu_base, gpu_base, gtune);
     return spec;
 }
 

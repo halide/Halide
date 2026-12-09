@@ -5,7 +5,6 @@
 #include "Helpers.h"
 #include "Legality.h"
 #include "Placement.h"
-#include "Reduction.h"
 #include "ScheduleState.h"
 #include "Tactics.h"
 #include "Tiling.h"
@@ -1041,8 +1040,7 @@ ScheduleTree generate_baseline_schedule(const FuncGraphInfo &dag,
                 GPUCandidateConfig gpu_base;
                 gpu_base.lattice_level = DominanceLatticeLevel::AllRoot;
                 gpu_base.allow_inline = false;
-                apply_canonical_tiling(spec, node, nullptr, target, hw, cpu_base, gpu_base, tuning.grammar);
-                apply_rdom_decomposition(spec, node, nullptr, target, hw, cpu_base, gpu_base, tuning.grammar);
+                apply_stage_schedules(spec, node, nullptr, target, hw, cpu_base, gpu_base, tuning.grammar);
             }
             continue;
         }
