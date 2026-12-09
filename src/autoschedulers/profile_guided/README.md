@@ -5,23 +5,34 @@ these docs, is a zero-training, hardware-parametric, profile-guided
 autoscheduler for CPU and GPU Halide pipelines. Instead of relying on static IR
 featurization and offline neural network weights, it combines:
 
-1. Explicit physical hardware bounds (`HardwareProfile` JSON or automatic host
-   probing),
-2. Single-pass proxy tracing and static bounds analysis to identify footprints,
-   dynamic `RDom` extents, and structural DAG cut points,
-3. Algebraic Spanning `ScheduleTree` Grammar (synthesizing split factors from IR
-   divisors, SIMD/cache-line/page boundaries, and rational scaling Jacobians
-   $p/q$, and enumerating the producer–consumer dominance lattice) filtered by
-   hard physical invariants (`Internal::box_required` L1D/L2 capacity,
-   span-aware TLB, and live-SSA register bounds),
-4. Empirical subgraph tournaments using Halide's exact per-`Func` runtime
-   profiler counters (`halide_profiler_func_stats`) and `RunGen`-equivalent
-   wall-clock benchmarks inside a pool of persistent, parallel-compiling worker
-   processes (`halide_profile_guided_worker --serve`) or in-process
-   `ProfilerScope` harnesses, and
-5. Counterexample-Guided Schedule Repair (CEGAR) paired with
-   Roofline-regularized online NNLS, un-profiled wall-clock verification,
-   content-addressed caching, and numerical equivalence checks.
+1. **Target-Free Program Algebra & Bounds Firewall (`ProgramAlgebra`,
+   `Analyzer`, `BoundsOracle`)**: Extracts stage traits (`StageAlgebra`:
+   contractions, scatters, scans, modular phase periods, branch-folding
+   predicates) and composable `AccessRelation`s (`compose` / `unify`) once in
+   Phase 1, isolating all downstream passes from raw Halide ASTs,
+2. **Declarative Hardware Capabilities & Cost Model (`HardwareProfile`,
+   `HardwareModel`, `TargetDirective`)**: Separates physical execution units
+   (SIMD, narrow `dotprod`/`VNNI`, ARM `SME2`, `MemoryType::Tile` `CUDA WMMA` /
+   `Intel AMX` / `Apple Silicon simdgroup_matrix`, `cp.async`, hardware atomics)
+   and N-tier memory capacities from Roofline cost parameters (including live
+   startup-probed `measured_dram_bw_gbps`, `sustained_stencil_gops`,
+   `alloc_ns_per_byte`, and `gpu_launch_ns`),
+3. **Unified `ScheduleState`, Lock-Aware `PrimitiveRewrites` &
+   `TacticRegistry`**: Evaluates loop extents, `RVar` slices, and topological
+   `GPUShared` liveness intervals through a single `ScheduleState` oracle while
+   synthesizing candidates from composable Level-A primitives and Level-B
+   hardware-parametric tactics,
+4. **Group-and-Measure `SearchPipeline` (`MemoizedGroupEvaluator` +
+   `IsoSearch`)**: Measures isolated fusion groups inside persistent,
+   parallel-compiling worker processes (`halide_profile_guided_worker --serve`),
+   reuses unchanged group timings in $O(1)$ via pre-lowering structural hashes,
+   and merges groups iteratively with per-group `Target::Profile` bottleneck
+   attribution, and
+5. **Closed-Loop CEGAR, Online `SurrogateModel` & `EquivalenceVerifier`**:
+   Repairs measured bottleneck stages (`TacticRegistry::cegar_registry()`)
+   screened by a Roofline-regularized hybrid surrogate, verifies un-profiled
+   `RunGen`-equivalent wall-clock speedups, caches canonical `ScheduleTree` JSON
+   by SHA-256, and checks numerical equivalence.
 
 See [`docs/DESIGN.md`](docs/DESIGN.md) for the complete architecture, pruning
 equations, schedule grammar, and evaluation criteria;
@@ -32,6 +43,15 @@ expression-algebra, hardware-capability, and tactical-search architecture; and
 [`HalideSchedulingGuide.md`](HalideSchedulingGuide.md) for the production CPU,
 GPU, and profiler-triage scheduling guide integrated into PGAS's grammar,
 pruner, and coordinate-descent rules.
+
+## Architecture Layers
+
+| Layer                           | Key Modules                                                            | Responsibility                                                                                                                                                                                |
+| :------------------------------ | :--------------------------------------------------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **1. Program Algebra**          | `ProgramAlgebra`, `Analyzer`, `Helpers::BoundsOracle`                  | Target-free `StageAlgebra` & `AccessRelation` extraction; AST firewall for downstream passes.                                                                                                 |
+| **2. Hardware Model**           | `HardwareProfile`, `HardwareModel`, `ScheduleTree::TargetDirective`    | Declarative `HardwareCapabilities` (`SIMD`, `SME2`, `CUDA WMMA`, `x86 AMX`, `Metal simdgroup_matrix`, atomics), `MemoryHierarchy`, and `CostModelParams`.                                     |
+| **3. Schedule State & Tactics** | `ScheduleState`, `PrimitiveRewrites`, `Tactics`, `Placement`, `Pruner` | Unified loop/footprint/`GPUShared`-liveness oracle, lock-aware Level-A rewrites, and Level-B `TacticRegistry` (`default_registry` & `cegar_registry`).                                        |
+| **4. Search & Verification**    | `SearchPipeline`, `GroupEval`, `SurrogateModel`, `EquivalenceVerifier` | 4-stage Group-and-Measure pipeline (`SubgraphGroupScreen` → `TacticalGroupMerge` → `BottleneckCEGAR` → `GuardAndConfirm`), $O(1)$ `MemoizedGroupEvaluator`, and numerical equivalence checks. |
 
 ## CMake Usage
 
@@ -67,7 +87,7 @@ add_halide_library(
 | Key                  | Default                                      | Description                                                                                                                |
 | :------------------- | :------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------- |
 | `mode`               | `auto`                                       | `auto`, `full` (from scratch), `partial` (lock user-scheduled anchors), `refine` (recursive monotonic tuning), `retarget`. |
-| `engine`             | `groups`                                     | Search engine (`groups` or `legacy`; alias `search_engine`, matching `search.engine` in `TuningConfig` JSON).              |
+| `engine`             | `groups`                                     | Search engine (`groups`; `legacy` accepted as a deprecated alias; matches `search.engine` in JSON).                        |
 | `hw_profile`         | Auto-probed                                  | Path to explicit `HardwareProfile` JSON file.                                                                              |
 | `config`             | [`default_config.json`](default_config.json) | Optional `TuningConfig` JSON file overriding `func_graph`, `grammar`, `pruner`, and `search` thresholds.                   |
 | `schedule_in`        | *(empty)*                                    | Optional canonical `ScheduleTree` JSON file to replay directly (`<1 ms`) or seed `partial`/`refine`/`retarget` modes.      |
@@ -93,10 +113,10 @@ Without `hw_profile`, PGAS probes the host
 holds checked-in profiles that reproduce the probe of a specific machine, for
 cross-compiling to it or for `strict_determinism=1`:
 
-| File                                                                 | Machine                                                                       |
-| :------------------------------------------------------------------- | :---------------------------------------------------------------------------- |
-| [`targets/apple_m5_max.json`](targets/apple_m5_max.json)             | Apple M5 Max CPU (6 Super + 12 Performance cores, 128-bit NEON)               |
-| [`targets/apple_m5_max_metal.json`](targets/apple_m5_max_metal.json) | Apple M5 Max GPU (`target=...-metal`, 40 GPU cores, 32 KB threadgroup memory) |
+| File                                                                 | Machine                                                                                                      |
+| :------------------------------------------------------------------- | :----------------------------------------------------------------------------------------------------------- |
+| [`targets/apple_m5_max.json`](targets/apple_m5_max.json)             | Apple M5 Max CPU (6 Super + 12 Performance cores, 128-bit NEON + `arm_dot_prod` + 512-bit `SME2`, 48 MB SLC) |
+| [`targets/apple_m5_max_metal.json`](targets/apple_m5_max_metal.json) | Apple M5 Max GPU (`target=...-metal`, 40 GPU cores, 32 KB threadgroup memory, `simdgroup_matrix` + atomics)  |
 
 [`scripts/roofline_probe.cpp`](scripts/roofline_probe.cpp) measures a machine's
 DRAM and cache bandwidth for [`scripts/ceilings.py`](scripts/ceilings.py), and

@@ -2066,10 +2066,12 @@ Simplified core module and type names across
 | CPU (`host`, `groups`)                |            0.92x |         0.50x |        0.91x |  0.82x |             0.67x |          — |
 | Metal (`host-metal`, `legacy`)        |            1.50x |         0.41x |        6.59x |      — |             0.33x |      0.76x |
 
-Remaining out-of-PGAS core Halide Metal items (deferred from PGAS-scoped work):
-caching `MTLComputePipelineState` across calls in `halide_metal_run`
-(`src/runtime/metal.cpp`), honoring `halide_reuse_device_allocations` in the
-Metal allocator, and adding `Atomic` codegen in `src/CodeGen_Metal_Dev.cpp`.
+Remaining out-of-PGAS core Halide Metal items (deferred from PGAS-scoped work in
+Section 9; **all completed in Section 11**): caching `MTLComputePipelineState`
+across calls in `halide_metal_run` (`src/runtime/metal.cpp`), honoring
+`halide_reuse_device_allocations` in the Metal allocator, and adding `Atomic`
+(plus `MemoryType::Tile` `simdgroup_matrix`) codegen in
+`src/CodeGen_Metal_Dev.cpp`.
 
 ______________________________________________________________________
 
@@ -2200,3 +2202,27 @@ Sequential 4-round ABBA evaluation on Apple M5 Max (`20 s` budget):
 | `local_laplacian` |           4.219 |         6.160 |         0.68x |             1.305 |           2.185 |       **0.60x** |
 | `unsharp`         |               — |             — |             — |             0.376 |           0.354 |       **1.06x** |
 | **GeoMean**       |                 |               |    **0.799x** |                   |                 |      **1.512x** |
+
+### Future Optimization Frontiers
+
+With the four-layer architecture, AST/`Target` firewall, multi-backend
+`MemoryType::Tile` tactics (`CUDA WMMA`, `Intel AMX`, `Metal simdgroup_matrix`),
+and core `libHalide` Metal runtime/atomic upgrades complete, remaining
+performance opportunities are purely tactical extensions within the existing
+layers:
+
+1. **Runtime-Parametric Bounds Tightening (`lens_blur` CPU)**: propagating
+   estimated scalar parameter bounds (`slices`, `focus_depth`,
+   `blur_radius_scale`) into unbounded `BoundaryConditions::repeat_edge`
+   wrappers at `1024×1024` so octaves `1..2` merge into the single `(z, c)`
+   slice-hoisted pyramid group without expanding `diff`/`cost` recomputation.
+2. **Cross-Stage L1 Strip Co-Sizing (`camera_pipe` CPU & `harris` CPU)**: adding
+   a `TacticRegistry` multi-sink strip-height sweep (`tile_y` `16..48` with
+   `StoreAtComputeAt` scanline rings across `deinterleaved` → `demosaic` →
+   `curved` → `unsharp_y`) so `unsharp_y` stays L1D-resident rather than
+   spilling `82`-row strips to L2.
+3. **Multi-Tile Cooperative Accumulator Blocking (`16×16` / `32×32`
+   `MemoryType::Tile`)**: unrolling `2×2` or `2×4` `8×8` `simdgroup_matrix` /
+   `16×16` WMMA accumulator subtiles per SIMD-group/warp in
+   `ContractionMicroKernelTactic` alongside `GPUShared` operand staging for
+   large GEMM and `conv_layer` shapes.

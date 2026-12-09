@@ -104,7 +104,7 @@ add_halide_library(
 | Parameter             | Default                          | Purpose                                                                                              |
 | :-------------------- | :------------------------------- | :--------------------------------------------------------------------------------------------------- |
 | `mode`                | `auto`                           | `auto`, `full`, `partial` (lock user anchors), `refine` (recursive tuning), or `retarget`.           |
-| `engine`              | `groups`                         | Search engine (`groups` or `legacy`; alias `search_engine`, matching `search.engine` in JSON).       |
+| `engine`              | `groups`                         | Search engine (`groups`; `legacy` accepted as a deprecated alias, matching `search.engine` in JSON). |
 | `hw_profile`          | Auto-probed host / target        | Path to JSON hardware specification (`HardwareProfile`).                                             |
 | `config`              | `default_config.json`            | Optional `TuningConfig` JSON file overriding `func_graph`, `grammar`, `pruner`, & `search` settings. |
 | `schedule_in`         | Empty                            | Optional `ScheduleTree` JSON file to replay directly (`<1 ms`) or seed `partial`/`refine` modes.     |
@@ -139,17 +139,17 @@ PGAS executes in six sequential phases (Phases 0–5):
 ```mermaid
 flowchart TD
     A["GenGen / Pipeline::apply_autoscheduler(target, params)"] --> P0
-    P0["Phase 0: Schedule Input, Cache Lookup &amp; HardwareProfile Resolution<br/>Optional schedule_in JSON replay OR SHA-256(Version, Target, Topology, IR, Params)<br/>Hit: parse ScheduleTree JSON, apply to live Pipeline &amp; set schedule_source (&lt;1 ms)"]
+    P0["Phase 0: Schedule Input, Cache Lookup &amp; HardwareModel Resolution<br/>Optional schedule_in JSON replay OR SHA-256(Version, Target, Topology, IR, Params)<br/>Probe startup DRAM BW / GOPS / alloc / launch &amp; build HardwareModel"]
     P0 -- Cache Miss --> P1
-    P1["Phase 1: Semantic-Only Hard-Cut DAG Analysis &amp; Proxy Trace<br/>Propagate ArgumentEstimates -&gt; hard cuts ONLY at extern/output/global-hazard<br/>Compute canonical AST/footprint isomorphism classes &amp; single proxy trace"]
+    P1["Phase 1: ProgramAlgebra Extraction, Hardware Partitioning &amp; Proxy Trace<br/>analyze_program_graph (StageAlgebra + AccessRelation) -&gt; partition_for_hardware<br/>BoundsOracle firewall, RecomputeOrStore &amp; single downscaled proxy trace"]
     P1 --> P2
-    P2["Phase 2: ScheduleGraph, Fusion, 4-Tier TensorTiler &amp; GuardSynthesizer<br/>1. ScheduleGraph: recursive WrapEdge (.in), SplitCone (clone_in), FactorReduction (rfactor)<br/>2. Fusion: exact box_required DP over L1/L2/L3/Shared trapezoids, cones &amp; gather halos<br/>3. TensorTiler: 4-tier N-D (Grid &sup; CTA/L2+ro &sup; Warp/SIMD/Tile &sup; Reg+ri) &amp; matrix units<br/>4. GuardSynthesizer: conjunctive Estimate fast-path .specialize() + RoundUp padding"]
+    P2["Phase 2: Spanning Lattice + TacticRegistry Seeding &amp; ScheduleState Pruning<br/>1. Placement &amp; 4-Tier TensorTiler over L1/L2/SLC/GPUShared/Tile Hierarchy<br/>2. TacticRegistry::default_registry() (WMMA / AMX / simdgroup_matrix / SME2 / SplitCone)<br/>3. ScheduleState L1/L2/TLB/Register &amp; SharedMemoryLivenessArena Pruning"]
     P2 --> P3
-    P3["Phase 3: IsoSearch Deduplicated Multi-Fidelity ASHA Tournament<br/>Tune 1 canonical micro-kernel per isomorphism class &amp; cache regime<br/>Persistent worker batching (1x bounds infer) + ASHA rung promotion -&gt; un-profiled graft"]
+    P3["Phase 3: SearchPipeline Group-and-Measure (SubgraphGroupScreen -&gt; TacticalGroupMerge)<br/>Isolated per-subgraph worker timing + IsoSearch peer transfer + multi-subgraph crossover<br/>O(1) MemoizedGroupEvaluator structural group-hash cache + Target::Profile attribution"]
     P3 --> P4
-    P4["Phase 4: Hybrid Online SurrogateModel &amp; Closed-Loop CEGAR<br/>Fit scale-invariant prior-anchored surrogate (RooflineMax + PairwiseRank + 4D GP)<br/>Diagnose Symptom A/B/C profiler anomalies &amp; cross-cut Fusion rewrites"]
+    P4["Phase 4: BottleneckCEGARStage (Online SurrogateModel + cegar_registry)<br/>Fit Roofline-regularized Hybrid surrogate over ScheduleState features<br/>Propose &amp; verify bottleneck repairs (LCA walk, split/unroll, rfactor, SplitCone)"]
     P4 --> P5
-    P5["Phase 5: Numerical Equivalence Verification, JSON Persistence &amp; Emission<br/>Verify bit-exact ints &amp; reduction-scaled FP tolerances against baseline<br/>Apply ScheduleTree to Pipeline, save JSON cache / schedule_out &amp; emit .schedule.h"]
+    P5["Phase 5: GuardAndConfirmStage, EquivalenceVerifier, Cache &amp; Emission<br/>Synthesize Estimate fast-path .specialize() + RoundUp tail promotion<br/>Verify numerical equivalence, persist ScheduleTree JSON &amp; emit explained .schedule.h"]
 ```
 
 ______________________________________________________________________
@@ -632,7 +632,7 @@ capabilities:
   never left idle clocks (Spearman rank correlation with ground truth -0.06;
   0.93 with the benchmark loop). A search can only be as good as its objective.
 
-### Decision 12: Group-and-Measure Search (`search.engine = "groups" | "legacy"`)
+### Decision 12: Group-and-Measure Search (`search.engine = "groups"`)
 
 - **Problem**: the remaining gaps to handwritten schedules are structural. The
   candidate layer emits whole-subgraph templates (a dominance-lattice level ×
@@ -644,22 +644,24 @@ capabilities:
   stage). Measuring is also too expensive: 5–28 s whole-pipeline compiles leave
   5–40 measurements per 30 s on exactly the deep pipelines with the largest
   gaps.
-- **Choice**: support `search.engine = "groups"` (`autoscheduler.engine=groups`)
-  alongside `"legacy"`. In `"groups"` mode, the **fusion group** is the unit of
-  search: one `Func` realized at root (its sink) plus everything computed inside
-  its loop nest; inlined `Func`s join every group that reads them
-  (`partition_into_groups`). Pipeline cost is the sum of isolated group times
-  (`measure_grouping`, reusing the synthetic-boundary sub-pipeline builder) plus
-  per-call intermediate allocation (`alloc_ns_per_byte`) and extra GPU kernel
-  launches (`gpu_launch_ns`). Groups are formed by isolated per-subgraph
-  measurement followed by measured pairwise merges
-  (`generate_group_structural_candidates`: `Inline`, tile `ComputeAt` /
-  `GPUShared`, and CPU `StoreAtComputeAt` sliding windows), per-edge gather
-  `SplitCone` (`clone_in`) moves, and 4D `(z, c)` slice-dimension pyramid
-  hoisting, with per-group bottleneck attribution
-  (`measure_group_profile_metrics`) feeding Phase 4 coordinate descent on both
-  `"groups"` and `"legacy"` (when `Target::Profile` is disabled on GPU, `SME2`,
-  or `>= 22`-node CPU graphs).
+- **Choice**: drive production search exclusively through
+  `search.engine = "groups"` (`autoscheduler.engine=groups`; `"legacy"` is
+  retired and accepted as a backward-compatible alias). In `"groups"` mode, the
+  **fusion group** is the unit of search: one `Func` realized at root (its sink)
+  plus everything computed inside its loop nest; inlined `Func`s join every
+  group that reads them (`partition_into_groups`). Pipeline cost is the sum of
+  isolated group times (`measure_grouping`, with $O(1)$ pre-lowering structural
+  hash reuse in `MemoizedGroupEvaluator`) plus per-call intermediate allocation
+  (`alloc_ns_per_byte`) and extra GPU kernel launches (`gpu_launch_ns`). Groups
+  are formed by `SubgraphGroupScreenStage` (isolated per-subgraph measurement,
+  `IsoSearch` peer transfer, and multi-subgraph crossover) followed by
+  `TacticalGroupMergeStage` (`TacticRegistry::default_registry()`: `Inline`,
+  tile `ComputeAt` / `GPUShared`, CPU `StoreAtComputeAt` sliding windows,
+  per-edge gather `SplitCone`, 4D `(z, c)` `SlicePyramidHoist`,
+  `ScatterPrivatization`, and `ContractionMicroKernel`), with per-group
+  bottleneck attribution (`measure_group_profile_metrics`) feeding
+  `BottleneckCEGARStage` when whole-pipeline `Target::Profile` is disabled (GPU,
+  `SME2`, or `>= 22`-node CPU graphs).
 - **Measurement facts the model must include** (spike G1, `PROGRESS.md` Sections
   7 and 9):
   1. A sink that is an intermediate of the full pipeline is realized there in a
@@ -697,6 +699,40 @@ capabilities:
   not physically reachable there), reported at 30 s and 120 s budgets, with
   generator interface facts both on and off (`interface_facts`,
   `eval_apps.py --interface-facts both`).
+
+### Decision 13: Four-Layer Decoupled Algebra, Hardware Model, Schedule State & Tactical Search
+
+- **Problem**: Coupling AST pattern matching (`node.func.*`), hardware ISA
+  checks (`Target::*` / `has_gpu_feature()`), loop-footprint simulation, and
+  schedule mutations inside monolithic passes made adding new hardware units or
+  customizing search phases invasive and hard to unit-test in isolation.
+- **Choice** (detailed in [`ARCHITECTURE_REVIEW.md`](ARCHITECTURE_REVIEW.md) and
+  [`APPROACH_4_DESIGN.md`](APPROACH_4_DESIGN.md)): enforce strict four-layer
+  separation across `src/autoschedulers/profile_guided/`:
+  1. **Layer 1 (`ProgramAlgebra` + `BoundsOracle`)**: extracts `StageAlgebra`
+     and `AccessRelation` once in `Analyzer::analyze_program_graph`; downstream
+     scheduling passes perform **zero** `.func.` AST traversals, querying
+     interval bounds exclusively through `BoundsOracle`.
+  2. **Layer 2 (`HardwareModel` + `TargetDirective`)**: maps `Target` and
+     `HardwareProfile` once into declarative `HardwareCapabilities`
+     (`ComputeUnitSpec`, `AsyncCopySpec`, `supported_atomic_types`), N-tier
+     `MemoryHierarchy`, and `CostModelParams`; downstream passes perform
+     **zero** `Target::*` / `has_gpu_feature()` checks, and target-specific
+     schedule intrinsics (`SMEStreaming`, `VNNISplitStorage`) travel as
+     extensible `TargetDirective` records on `ScheduleTree`.
+  3. **Layer 3 (`ScheduleState` + `PrimitiveRewrites` + `TacticRegistry`)**:
+     consolidates loop simulation, `StageLoopMetadata`, `RVar`-sliced
+     footprints, `SharedMemoryLivenessArena`, and analytical Roofline costing in
+     `ScheduleState` (shared by `Placement`, `Legality`, `Pruner`,
+     `SurrogateModel`, and `ScheduleExplainer`), while expressing all schedule
+     edits as lock-respecting Level-A primitives composed by Level-B tactics
+     (including multi-backend `MemoryType::Tile` contractions for `CUDA WMMA`,
+     `Intel AMX`, and `Apple Silicon simdgroup_matrix`).
+  4. **Layer 4 (`SearchPipeline` + `EquivalenceVerifier`)**: composes modular
+     `SearchStage`s and `CostEvaluator`s (`AnalyticalCostEvaluator`,
+     `SurrogateCostEvaluator`, `MemoizedGroupEvaluator`,
+     `EmpiricalWorkerEvaluator`) with standalone numerical equivalence
+     verification.
 
 ______________________________________________________________________
 
