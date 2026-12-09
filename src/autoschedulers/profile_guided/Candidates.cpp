@@ -49,6 +49,13 @@ struct SubgraphCharacteristics {
     int64_t min_assoc_pure_par = 1;
 };
 
+// Phase 2 tactic seeding: `default_registry` moves proposed on the first `kTacticSeedCount`
+// tier-1 candidates are inserted into tier 1 right after its first `kTacticInsertPos` entries,
+// at most `kMaxTacticInsertions` of them.
+constexpr size_t kTacticSeedCount = 4;
+constexpr size_t kTacticInsertPos = 2;
+constexpr int kMaxTacticInsertions = 8;
+
 struct BlockTile {
     int bx = 16;
     int by = 16;
@@ -1122,7 +1129,7 @@ std::vector<ScheduleTree> enumerate_subgraph_candidates(const FuncGraphInfo &dag
                 sg_func_names.insert(dag.nodes[f_idx].name);
             }
         }
-        const size_t seed_count = (std::min)(size_t{4}, buckets.tier1.size());
+        const size_t seed_count = (std::min)(kTacticSeedCount, buckets.tier1.size());
         std::vector<ScheduleTree> tactic_seeds(
             buckets.tier1.begin(), buckets.tier1.begin() + static_cast<ptrdiff_t>(seed_count));
         const TacticalContext tctx =
@@ -1132,7 +1139,7 @@ std::vector<ScheduleTree> enumerate_subgraph_candidates(const FuncGraphInfo &dag
             std::vector<ScheduleMove> moves =
                 TacticRegistry::default_registry().propose_moves(tctx, seed_cand);
             for (ScheduleMove &mv : moves) {
-                if (tactic_inserted >= 8) {
+                if (tactic_inserted >= kMaxTacticInsertions) {
                     break;
                 }
                 const bool touches_sg =
@@ -1149,7 +1156,7 @@ std::vector<ScheduleTree> enumerate_subgraph_candidates(const FuncGraphInfo &dag
                 if (buckets.tier1.size() > before_t1) {
                     ScheduleTree inserted = std::move(buckets.tier1.back());
                     buckets.tier1.pop_back();
-                    const size_t ins_pos = (std::min)(buckets.tier1.size(), size_t{2} + static_cast<size_t>(tactic_inserted));
+                    const size_t ins_pos = (std::min)(buckets.tier1.size(), kTacticInsertPos + static_cast<size_t>(tactic_inserted));
                     buckets.tier1.insert(buckets.tier1.begin() + static_cast<ptrdiff_t>(ins_pos),
                                          std::move(inserted));
                     ++tactic_inserted;
