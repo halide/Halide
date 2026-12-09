@@ -1706,6 +1706,302 @@ void propose_cegar_locality_moves(const ScheduleTree &base_tree,
 constexpr int kMaxLcaOutwardSteps = 3;
 constexpr int kMaxLcaInwardSteps = 2;
 
+// When profiling shows `node` recomputes too much, hoists it outward: stores it one loop out
+// (`StoreAtComputeAt`, CPU) or moves it back to root using `baseline_tree`'s spec when possible.
+void propose_outward_hoist(const ScheduleTree &base_tree,
+                           const ScheduleTree *baseline_tree,
+                           const FuncNode &node,
+                           const FuncScheduleSpec &orig,
+                           const FuncProfileMetrics &metrics,
+                           bool is_gpu,
+                           const SearchTuningConfig &stune,
+                           std::vector<ScheduleMove> &out) {
+    if (node.is_output || node.is_extern || metrics.points_required_at_root == 0 ||
+        !(static_cast<double>(metrics.points_computed) >
+          stune.cegar_recompute_ratio * static_cast<double>(metrics.points_required_at_root))) {
+        return;
+    }
+    if (orig.placement == PlacementKind::ComputeAt &&
+        !orig.compute_at_func.empty() && !orig.compute_at_var.empty() && !is_gpu) {
+        const FuncScheduleSpec *cons = base_tree.find_func(orig.compute_at_func);
+        if (cons != nullptr && !cons->stages.empty()) {
+            const auto &rvars = cons->stages[0].reorder_vars;
+            auto it = std::find(rvars.begin(), rvars.end(), orig.compute_at_var);
+            if (it != rvars.end() && (it + 1) != rvars.end()) {
+                const std::string outer_store_var = *(it + 1);
+                if (!is_fused_source_var(cons->stages[0], outer_store_var)) {
+                    ScheduleTree cand = base_tree;
+                    clear_compute_with_links(cand, node.name);
+                    if (FuncScheduleSpec *fs = cand.find_func(node.name)) {
+                        fs->placement = PlacementKind::StoreAtComputeAt;
+                        fs->store_at_func = orig.compute_at_func;
+                        fs->store_at_var = outer_store_var;
+                        fs->hoist_storage = true;
+                        if (fs->memory_type == MemoryType::Stack ||
+                            fs->memory_type == MemoryType::Register) {
+                            fs->memory_type = MemoryType::Auto;
+                        }
+                        emit_move(out, "Neighbor", node.name, std::move(cand), node.subgraph_id,
+                                  {node.name, orig.compute_at_func});
+                    }
+                }
+            }
+        }
+    }
+    if (orig.placement != PlacementKind::ComputeRoot && baseline_tree != nullptr) {
+        if (const FuncScheduleSpec *root_tmpl = baseline_tree->find_func(node.name)) {
+            ScheduleTree cand = base_tree;
+            clear_compute_with_links(cand, node.name);
+            std::set<std::string> mutated = {node.name};
+            if (!orig.compute_at_func.empty()) {
+                mutated.insert(orig.compute_at_func);
+            }
+            if (!has_upstream_attached_producers(cand, node.name)) {
+                if (FuncScheduleSpec *fs = cand.find_func(node.name)) {
+                    *fs = *root_tmpl;
+                    emit_move(out, "Neighbor", node.name, std::move(cand), node.subgraph_id,
+                              std::move(mutated));
+                }
+            } else if (!is_gpu && !orig.stages.empty()) {
+                if (FuncScheduleSpec *fs = cand.find_func(node.name)) {
+                    clear_placement_anchors(*fs);
+                    fs->memory_type = MemoryType::Auto;
+                    if (!fs->stages[0].reorder_vars.empty()) {
+                        const std::string &outermost = fs->stages[0].reorder_vars.back();
+                        if (get_loop_annotation(fs->stages[0], outermost) == LoopAnnotation::Serial) {
+                            set_loop_annotation(fs->stages[0], outermost, LoopAnnotation::Parallel);
+                        }
+                    }
+                    emit_move(out, "Neighbor", node.name, std::move(cand), node.subgraph_id,
+                              std::move(mutated));
+                }
+            }
+        }
+    }
+}
+
+// When profiling shows computing `node` one loop deeper grows its work only a little, moves its
+// `compute_at` one legal loop inward (or fuses a single-consumer root Func at that consumer's
+// outermost loop on CPU).
+void propose_inward_fusion_step(const ScheduleTree &base_tree,
+                                const FuncNode &node,
+                                const FuncScheduleSpec &orig,
+                                const FuncProfileMetrics &metrics,
+                                bool is_gpu,
+                                const SearchTuningConfig &stune,
+                                std::vector<ScheduleMove> &out) {
+    const uint64_t prod_req = (std::max)(uint64_t{1}, metrics.points_required_at_production);
+    if (node.is_output || node.is_extern || metrics.points_required_inwards == 0 ||
+        !(static_cast<double>(metrics.points_required_inwards) <=
+          stune.cegar_inward_max_growth * static_cast<double>(prod_req))) {
+        return;
+    }
+    if ((orig.placement == PlacementKind::ComputeAt ||
+         orig.placement == PlacementKind::StoreAtComputeAt) &&
+        !orig.compute_at_func.empty() && !orig.compute_at_var.empty()) {
+        if (const FuncScheduleSpec *cons = base_tree.find_func(orig.compute_at_func)) {
+            bool pushed_inward = false;
+            for (const StageScheduleSpec &cst : cons->stages) {
+                const auto &rvars = cst.reorder_vars;
+                auto it = std::find(rvars.begin(), rvars.end(), orig.compute_at_var);
+                if (it == rvars.end() || it == rvars.begin()) {
+                    continue;
+                }
+                for (auto cand_it = it - 1;; --cand_it) {
+                    const std::string &deeper_var = *cand_it;
+                    const LoopAnnotation ann = get_loop_annotation(cst, deeper_var);
+                    const bool legal_cpu =
+                        (ann != LoopAnnotation::Vectorize && ann != LoopAnnotation::GPULane);
+                    const bool legal_gpu =
+                        !is_gpu || (ann != LoopAnnotation::GPUThread && ann != LoopAnnotation::GPULane);
+                    if (legal_cpu && legal_gpu && !is_fused_source_var(cst, deeper_var)) {
+                        ScheduleTree cand = base_tree;
+                        clear_compute_with_links(cand, node.name);
+                        if (FuncScheduleSpec *fs = cand.find_func(node.name)) {
+                            fs->compute_at_var = deeper_var;
+                            emit_move(out, "Neighbor", node.name, std::move(cand), node.subgraph_id,
+                                      {node.name, orig.compute_at_func});
+                            pushed_inward = true;
+                        }
+                        break;
+                    }
+                    if (cand_it == rvars.begin()) {
+                        break;
+                    }
+                }
+                if (pushed_inward) {
+                    break;
+                }
+            }
+        }
+    } else if (orig.placement == PlacementKind::ComputeRoot &&
+               !is_hard_semantic_cut_node(node) && node.consumers.size() == 1 && !is_gpu) {
+        const std::string &cons_name = node.consumers[0];
+        const FuncScheduleSpec *cons = base_tree.find_func(cons_name);
+        if (cons != nullptr && cons->placement != PlacementKind::ComputeInline &&
+            !cons->stages.empty() && cons->stages[0].reorder_vars.size() >= 2) {
+            const std::string &outer_var = cons->stages[0].reorder_vars.back();
+            const LoopAnnotation ann = get_loop_annotation(cons->stages[0], outer_var);
+            if (ann != LoopAnnotation::Vectorize && !is_fused_source_var(cons->stages[0], outer_var)) {
+                ScheduleTree cand = base_tree;
+                clear_compute_with_links(cand, node.name);
+                if (FuncScheduleSpec *fs = cand.find_func(node.name)) {
+                    fs->placement = PlacementKind::ComputeAt;
+                    fs->compute_at_func = cons_name;
+                    fs->compute_at_var = outer_var;
+                    fs->hoist_storage = true;
+                    if (ann == LoopAnnotation::Parallel) {
+                        for (StageScheduleSpec &st : fs->stages) {
+                            for (LoopBinding &lb : st.bindings) {
+                                if (lb.annotation == LoopAnnotation::Parallel) {
+                                    lb.annotation = LoopAnnotation::Serial;
+                                }
+                            }
+                        }
+                    }
+                    emit_move(out, "Neighbor", node.name, std::move(cand), node.subgraph_id,
+                              {node.name, cons_name});
+                }
+            }
+        }
+    }
+}
+
+// Steps a `compute_at` Func up to `kMaxLcaOutwardSteps` loops outward and `kMaxLcaInwardSteps`
+// loops inward along its host's loop nest.
+void propose_lca_ladder(const ScheduleTree &base_tree,
+                        const FuncNode &node,
+                        const FuncScheduleSpec &orig,
+                        bool is_gpu,
+                        std::vector<ScheduleMove> &out) {
+    const FuncScheduleSpec *cons = base_tree.find_func(orig.compute_at_func);
+    if (cons == nullptr) {
+        return;
+    }
+    for (const StageScheduleSpec &cst : cons->stages) {
+        const auto &rvars = cst.reorder_vars;
+        auto it = std::find(rvars.begin(), rvars.end(), orig.compute_at_var);
+        if (it == rvars.end()) {
+            continue;
+        }
+        const int cur_pos = static_cast<int>(std::distance(rvars.begin(), it));
+        int outward_added = 0;
+        for (int k = cur_pos + 1; k < static_cast<int>(rvars.size()) && outward_added < kMaxLcaOutwardSteps; ++k) {
+            const std::string &outer_v = rvars[static_cast<size_t>(k)];
+            if (is_fused_source_var(cst, outer_v)) {
+                continue;
+            }
+            const LoopAnnotation ann = get_loop_annotation(cst, outer_v);
+            if (ann == LoopAnnotation::Vectorize || ann == LoopAnnotation::GPULane) {
+                continue;
+            }
+            if (is_gpu && ann == LoopAnnotation::GPUBlock) {
+                bool has_inner_gpu_block = false;
+                for (int bk = 0; bk < k; ++bk) {
+                    if (get_loop_annotation(cst, rvars[static_cast<size_t>(bk)]) ==
+                        LoopAnnotation::GPUBlock) {
+                        has_inner_gpu_block = true;
+                        break;
+                    }
+                }
+                if (has_inner_gpu_block) {
+                    continue;
+                }
+            }
+            ScheduleTree cand = base_tree;
+            clear_compute_with_links(cand, node.name);
+            if (FuncScheduleSpec *fs = cand.find_func(node.name)) {
+                fs->placement = PlacementKind::ComputeAt;
+                fs->compute_at_var = outer_v;
+                fs->store_at_func.clear();
+                fs->store_at_var.clear();
+                fs->fold_storage.reset();
+                fs->bound_extents.clear();
+                fs->hoist_storage = !is_gpu;
+                fs->memory_type = is_gpu ? MemoryType::GPUShared : MemoryType::Auto;
+                emit_move(out, "Neighbor", node.name, std::move(cand), node.subgraph_id,
+                          {node.name, orig.compute_at_func});
+                ++outward_added;
+            }
+        }
+        int inward_added = 0;
+        for (int k = cur_pos - 1; k >= 0 && inward_added < kMaxLcaInwardSteps; --k) {
+            const std::string &inner_v = rvars[static_cast<size_t>(k)];
+            if (is_fused_source_var(cst, inner_v)) {
+                continue;
+            }
+            const LoopAnnotation ann = get_loop_annotation(cst, inner_v);
+            if (ann == LoopAnnotation::Vectorize || ann == LoopAnnotation::GPULane ||
+                ann == LoopAnnotation::Unroll) {
+                continue;
+            }
+            if (is_gpu && ann == LoopAnnotation::GPUThread &&
+                (orig.memory_type == MemoryType::Register || node.stages.size() >= 2)) {
+                continue;
+            }
+            ScheduleTree cand = base_tree;
+            clear_compute_with_links(cand, node.name);
+            if (FuncScheduleSpec *fs = cand.find_func(node.name)) {
+                fs->compute_at_var = inner_v;
+                fs->bound_extents.clear();
+                if (is_gpu && ann == LoopAnnotation::GPUThread) {
+                    fs->memory_type = MemoryType::Auto;
+                } else if (fs->memory_type == MemoryType::Stack ||
+                           fs->memory_type == MemoryType::Register) {
+                    fs->memory_type = MemoryType::Auto;
+                }
+                emit_move(out, "Neighbor", node.name, std::move(cand), node.subgraph_id,
+                          {node.name, orig.compute_at_func});
+                ++inward_added;
+            }
+        }
+        break;
+    }
+}
+
+// Fuses a root Func read by a single consumer at that consumer's outermost parallel (CPU) or
+// GPU block loop.
+void propose_root_to_parallel_anchor(const ScheduleTree &base_tree,
+                                     const FuncGraphInfo &dag,
+                                     const FuncNode &node,
+                                     bool is_gpu,
+                                     std::vector<ScheduleMove> &out) {
+    const auto sites = collect_effective_read_sites(dag, base_tree, node.topo_index);
+    if (sites.empty()) {
+        return;
+    }
+    const int first_cons_idx = sites[0].first;
+    for (const auto &[c_idx, _] : sites) {
+        if (c_idx != first_cons_idx) {
+            return;
+        }
+    }
+    const std::string &cons_name = dag.nodes[first_cons_idx].name;
+    const FuncScheduleSpec *cons = base_tree.find_func(cons_name);
+    if (cons == nullptr || cons->placement == PlacementKind::ComputeInline || cons->stages.empty()) {
+        return;
+    }
+    for (int k = static_cast<int>(cons->stages[0].reorder_vars.size()) - 1; k >= 0; --k) {
+        const std::string &cand_v = cons->stages[0].reorder_vars[static_cast<size_t>(k)];
+        const LoopAnnotation ann = get_loop_annotation(cons->stages[0], cand_v);
+        if ((!is_gpu && ann == LoopAnnotation::Parallel) ||
+            (is_gpu && ann == LoopAnnotation::GPUBlock)) {
+            ScheduleTree cand = base_tree;
+            clear_compute_with_links(cand, node.name);
+            if (FuncScheduleSpec *fs = cand.find_func(node.name)) {
+                fs->placement = PlacementKind::ComputeAt;
+                fs->compute_at_func = cons_name;
+                fs->compute_at_var = cand_v;
+                fs->hoist_storage = !is_gpu;
+                fs->memory_type = is_gpu ? MemoryType::GPUShared : MemoryType::Auto;
+                emit_move(out, "Neighbor", node.name, std::move(cand), node.subgraph_id,
+                          {node.name, cons_name});
+            }
+            break;
+        }
+    }
+}
+
 void propose_placement_and_lca_moves(const ScheduleTree &base_tree,
                                      const ScheduleTree *baseline_tree,
                                      const FuncGraphInfo &dag,
@@ -1720,147 +2016,9 @@ void propose_placement_and_lca_moves(const ScheduleTree &base_tree,
         return;
     }
 
-    // 1. Outward recompute hoisting (`StoreAtComputeAt` or `ComputeRoot`).
-    if (!node.is_output && !node.is_extern &&
-        metrics.points_required_at_root > 0 &&
-        static_cast<double>(metrics.points_computed) >
-            stune.cegar_recompute_ratio * static_cast<double>(metrics.points_required_at_root)) {
-        if (orig->placement == PlacementKind::ComputeAt &&
-            !orig->compute_at_func.empty() && !orig->compute_at_var.empty() && !is_gpu) {
-            const FuncScheduleSpec *cons = base_tree.find_func(orig->compute_at_func);
-            if (cons != nullptr && !cons->stages.empty()) {
-                const auto &rvars = cons->stages[0].reorder_vars;
-                auto it = std::find(rvars.begin(), rvars.end(), orig->compute_at_var);
-                if (it != rvars.end() && (it + 1) != rvars.end()) {
-                    const std::string outer_store_var = *(it + 1);
-                    if (!is_fused_source_var(cons->stages[0], outer_store_var)) {
-                        ScheduleTree cand = base_tree;
-                        clear_compute_with_links(cand, node.name);
-                        if (FuncScheduleSpec *fs = cand.find_func(node.name)) {
-                            fs->placement = PlacementKind::StoreAtComputeAt;
-                            fs->store_at_func = orig->compute_at_func;
-                            fs->store_at_var = outer_store_var;
-                            fs->hoist_storage = true;
-                            if (fs->memory_type == MemoryType::Stack ||
-                                fs->memory_type == MemoryType::Register) {
-                                fs->memory_type = MemoryType::Auto;
-                            }
-                            emit_move(out, "Neighbor", node.name, std::move(cand), node.subgraph_id,
-                                      {node.name, orig->compute_at_func});
-                        }
-                    }
-                }
-            }
-        }
-        if (orig->placement != PlacementKind::ComputeRoot && baseline_tree != nullptr) {
-            if (const FuncScheduleSpec *root_tmpl = baseline_tree->find_func(node.name)) {
-                ScheduleTree cand = base_tree;
-                clear_compute_with_links(cand, node.name);
-                std::set<std::string> mutated = {node.name};
-                if (!orig->compute_at_func.empty()) {
-                    mutated.insert(orig->compute_at_func);
-                }
-                if (!has_upstream_attached_producers(cand, node.name)) {
-                    if (FuncScheduleSpec *fs = cand.find_func(node.name)) {
-                        *fs = *root_tmpl;
-                        emit_move(out, "Neighbor", node.name, std::move(cand), node.subgraph_id,
-                                  std::move(mutated));
-                    }
-                } else if (!is_gpu && !orig->stages.empty()) {
-                    if (FuncScheduleSpec *fs = cand.find_func(node.name)) {
-                        clear_placement_anchors(*fs);
-                        fs->memory_type = MemoryType::Auto;
-                        if (!fs->stages[0].reorder_vars.empty()) {
-                            const std::string &outermost = fs->stages[0].reorder_vars.back();
-                            if (get_loop_annotation(fs->stages[0], outermost) == LoopAnnotation::Serial) {
-                                set_loop_annotation(fs->stages[0], outermost, LoopAnnotation::Parallel);
-                            }
-                        }
-                        emit_move(out, "Neighbor", node.name, std::move(cand), node.subgraph_id,
-                                  std::move(mutated));
-                    }
-                }
-            }
-        }
-    }
+    propose_outward_hoist(base_tree, baseline_tree, node, *orig, metrics, is_gpu, stune, out);
+    propose_inward_fusion_step(base_tree, node, *orig, metrics, is_gpu, stune, out);
 
-    // 2. Profiler-oracle inward fusion step.
-    const uint64_t prod_req = (std::max)(uint64_t{1}, metrics.points_required_at_production);
-    if (!node.is_output && !node.is_extern && metrics.points_required_inwards > 0 &&
-        static_cast<double>(metrics.points_required_inwards) <=
-            stune.cegar_inward_max_growth * static_cast<double>(prod_req)) {
-        if ((orig->placement == PlacementKind::ComputeAt ||
-             orig->placement == PlacementKind::StoreAtComputeAt) &&
-            !orig->compute_at_func.empty() && !orig->compute_at_var.empty()) {
-            if (const FuncScheduleSpec *cons = base_tree.find_func(orig->compute_at_func)) {
-                bool pushed_inward = false;
-                for (const StageScheduleSpec &cst : cons->stages) {
-                    const auto &rvars = cst.reorder_vars;
-                    auto it = std::find(rvars.begin(), rvars.end(), orig->compute_at_var);
-                    if (it == rvars.end() || it == rvars.begin()) {
-                        continue;
-                    }
-                    for (auto cand_it = it - 1;; --cand_it) {
-                        const std::string &deeper_var = *cand_it;
-                        const LoopAnnotation ann = get_loop_annotation(cst, deeper_var);
-                        const bool legal_cpu =
-                            (ann != LoopAnnotation::Vectorize && ann != LoopAnnotation::GPULane);
-                        const bool legal_gpu =
-                            !is_gpu || (ann != LoopAnnotation::GPUThread && ann != LoopAnnotation::GPULane);
-                        if (legal_cpu && legal_gpu && !is_fused_source_var(cst, deeper_var)) {
-                            ScheduleTree cand = base_tree;
-                            clear_compute_with_links(cand, node.name);
-                            if (FuncScheduleSpec *fs = cand.find_func(node.name)) {
-                                fs->compute_at_var = deeper_var;
-                                emit_move(out, "Neighbor", node.name, std::move(cand), node.subgraph_id,
-                                          {node.name, orig->compute_at_func});
-                                pushed_inward = true;
-                            }
-                            break;
-                        }
-                        if (cand_it == rvars.begin()) {
-                            break;
-                        }
-                    }
-                    if (pushed_inward) {
-                        break;
-                    }
-                }
-            }
-        } else if (orig->placement == PlacementKind::ComputeRoot &&
-                   !is_hard_semantic_cut_node(node) && node.consumers.size() == 1 && !is_gpu) {
-            const std::string &cons_name = node.consumers[0];
-            const FuncScheduleSpec *cons = base_tree.find_func(cons_name);
-            if (cons != nullptr && cons->placement != PlacementKind::ComputeInline &&
-                !cons->stages.empty() && cons->stages[0].reorder_vars.size() >= 2) {
-                const std::string &outer_var = cons->stages[0].reorder_vars.back();
-                const LoopAnnotation ann = get_loop_annotation(cons->stages[0], outer_var);
-                if (ann != LoopAnnotation::Vectorize && !is_fused_source_var(cons->stages[0], outer_var)) {
-                    ScheduleTree cand = base_tree;
-                    clear_compute_with_links(cand, node.name);
-                    if (FuncScheduleSpec *fs = cand.find_func(node.name)) {
-                        fs->placement = PlacementKind::ComputeAt;
-                        fs->compute_at_func = cons_name;
-                        fs->compute_at_var = outer_var;
-                        fs->hoist_storage = true;
-                        if (ann == LoopAnnotation::Parallel) {
-                            for (StageScheduleSpec &st : fs->stages) {
-                                for (LoopBinding &lb : st.bindings) {
-                                    if (lb.annotation == LoopAnnotation::Parallel) {
-                                        lb.annotation = LoopAnnotation::Serial;
-                                    }
-                                }
-                            }
-                        }
-                        emit_move(out, "Neighbor", node.name, std::move(cand), node.subgraph_id,
-                                  {node.name, cons_name});
-                    }
-                }
-            }
-        }
-    }
-
-    // 3. Per-node LCA ancestor-chain steps.
     const bool hard_cut = node.is_output || node.is_extern || node.pyramid_octave >= 1 ||
                           node.cut_reason == "multiscale_boundary" ||
                           node.cut_reason == "histogram_scatter" ||
@@ -1873,127 +2031,9 @@ void propose_placement_and_lca_moves(const ScheduleTree &base_tree,
     if ((orig->placement == PlacementKind::ComputeAt ||
          orig->placement == PlacementKind::StoreAtComputeAt) &&
         !orig->compute_at_func.empty() && !orig->compute_at_var.empty()) {
-        const FuncScheduleSpec *cons = base_tree.find_func(orig->compute_at_func);
-        if (cons == nullptr) {
-            return;
-        }
-        for (const StageScheduleSpec &cst : cons->stages) {
-            const auto &rvars = cst.reorder_vars;
-            auto it = std::find(rvars.begin(), rvars.end(), orig->compute_at_var);
-            if (it == rvars.end()) {
-                continue;
-            }
-            const int cur_pos = static_cast<int>(std::distance(rvars.begin(), it));
-            int outward_added = 0;
-            for (int k = cur_pos + 1; k < static_cast<int>(rvars.size()) && outward_added < kMaxLcaOutwardSteps; ++k) {
-                const std::string &outer_v = rvars[static_cast<size_t>(k)];
-                if (is_fused_source_var(cst, outer_v)) {
-                    continue;
-                }
-                const LoopAnnotation ann = get_loop_annotation(cst, outer_v);
-                if (ann == LoopAnnotation::Vectorize || ann == LoopAnnotation::GPULane) {
-                    continue;
-                }
-                if (is_gpu && ann == LoopAnnotation::GPUBlock) {
-                    bool has_inner_gpu_block = false;
-                    for (int bk = 0; bk < k; ++bk) {
-                        if (get_loop_annotation(cst, rvars[static_cast<size_t>(bk)]) ==
-                            LoopAnnotation::GPUBlock) {
-                            has_inner_gpu_block = true;
-                            break;
-                        }
-                    }
-                    if (has_inner_gpu_block) {
-                        continue;
-                    }
-                }
-                ScheduleTree cand = base_tree;
-                clear_compute_with_links(cand, node.name);
-                if (FuncScheduleSpec *fs = cand.find_func(node.name)) {
-                    fs->placement = PlacementKind::ComputeAt;
-                    fs->compute_at_var = outer_v;
-                    fs->store_at_func.clear();
-                    fs->store_at_var.clear();
-                    fs->fold_storage.reset();
-                    fs->bound_extents.clear();
-                    fs->hoist_storage = !is_gpu;
-                    fs->memory_type = is_gpu ? MemoryType::GPUShared : MemoryType::Auto;
-                    emit_move(out, "Neighbor", node.name, std::move(cand), node.subgraph_id,
-                              {node.name, orig->compute_at_func});
-                    ++outward_added;
-                }
-            }
-            int inward_added = 0;
-            for (int k = cur_pos - 1; k >= 0 && inward_added < kMaxLcaInwardSteps; --k) {
-                const std::string &inner_v = rvars[static_cast<size_t>(k)];
-                if (is_fused_source_var(cst, inner_v)) {
-                    continue;
-                }
-                const LoopAnnotation ann = get_loop_annotation(cst, inner_v);
-                if (ann == LoopAnnotation::Vectorize || ann == LoopAnnotation::GPULane ||
-                    ann == LoopAnnotation::Unroll) {
-                    continue;
-                }
-                if (is_gpu && ann == LoopAnnotation::GPUThread &&
-                    (orig->memory_type == MemoryType::Register || node.stages.size() >= 2)) {
-                    continue;
-                }
-                ScheduleTree cand = base_tree;
-                clear_compute_with_links(cand, node.name);
-                if (FuncScheduleSpec *fs = cand.find_func(node.name)) {
-                    fs->compute_at_var = inner_v;
-                    fs->bound_extents.clear();
-                    if (is_gpu && ann == LoopAnnotation::GPUThread) {
-                        fs->memory_type = MemoryType::Auto;
-                    } else if (fs->memory_type == MemoryType::Stack ||
-                               fs->memory_type == MemoryType::Register) {
-                        fs->memory_type = MemoryType::Auto;
-                    }
-                    emit_move(out, "Neighbor", node.name, std::move(cand), node.subgraph_id,
-                              {node.name, orig->compute_at_func});
-                    ++inward_added;
-                }
-            }
-            break;
-        }
-        return;
-    }
-
-    if (orig->placement == PlacementKind::ComputeRoot) {
-        const auto sites = collect_effective_read_sites(dag, base_tree, node.topo_index);
-        if (sites.empty()) {
-            return;
-        }
-        const int first_cons_idx = sites[0].first;
-        for (const auto &[c_idx, _] : sites) {
-            if (c_idx != first_cons_idx) {
-                return;
-            }
-        }
-        const std::string &cons_name = dag.nodes[first_cons_idx].name;
-        const FuncScheduleSpec *cons = base_tree.find_func(cons_name);
-        if (cons == nullptr || cons->placement == PlacementKind::ComputeInline || cons->stages.empty()) {
-            return;
-        }
-        for (int k = static_cast<int>(cons->stages[0].reorder_vars.size()) - 1; k >= 0; --k) {
-            const std::string &cand_v = cons->stages[0].reorder_vars[static_cast<size_t>(k)];
-            const LoopAnnotation ann = get_loop_annotation(cons->stages[0], cand_v);
-            if ((!is_gpu && ann == LoopAnnotation::Parallel) ||
-                (is_gpu && ann == LoopAnnotation::GPUBlock)) {
-                ScheduleTree cand = base_tree;
-                clear_compute_with_links(cand, node.name);
-                if (FuncScheduleSpec *fs = cand.find_func(node.name)) {
-                    fs->placement = PlacementKind::ComputeAt;
-                    fs->compute_at_func = cons_name;
-                    fs->compute_at_var = cand_v;
-                    fs->hoist_storage = !is_gpu;
-                    fs->memory_type = is_gpu ? MemoryType::GPUShared : MemoryType::Auto;
-                    emit_move(out, "Neighbor", node.name, std::move(cand), node.subgraph_id,
-                              {node.name, cons_name});
-                }
-                break;
-            }
-        }
+        propose_lca_ladder(base_tree, node, *orig, is_gpu, out);
+    } else if (orig->placement == PlacementKind::ComputeRoot) {
+        propose_root_to_parallel_anchor(base_tree, dag, node, is_gpu, out);
     }
 }
 
