@@ -4622,7 +4622,7 @@ bool test_tactics_and_wmma_tile_lowering() {
     return true;
 }
 
-bool test_search_pipeline_and_memoized_group_evaluator() {
+bool test_memoized_group_evaluator() {
     Var x("x"), y("y");
     ImageParam in(Float(32), 2, "sp_in");
     in.set_estimates({{0, 256}, {0, 256}});
@@ -4660,7 +4660,7 @@ bool test_search_pipeline_and_memoized_group_evaluator() {
 
     BudgetTimer timer(10.0);
     int evals = 0;
-    const auto res_a = memo_eval.evaluate_batch({all_root}, timer, 0.0, evals, nullptr);
+    const auto res_a = memo_eval.evaluate_batch({all_root}, timer, 0.0, evals);
     PGAS_CHECK(res_a.size() == 1 && res_a[0].succeeded && res_a[0].estimated_ns > 0.0);
     PGAS_CHECK(memo_eval.cache_hits() == 0 && memo_eval.cache_misses() >= 3);
 
@@ -4669,22 +4669,12 @@ bool test_search_pipeline_and_memoized_group_evaluator() {
     PGAS_CHECK(prim_inline_func(merged_last, dag, g2_idx));
     apply_hardware_binding_and_legality(merged_last, dag, nullptr, host_t, hw);
 
-    const auto res_b = memo_eval.evaluate_batch({merged_last}, timer, 0.0, evals, nullptr);
+    const auto res_b = memo_eval.evaluate_batch({merged_last}, timer, 0.0, evals);
     PGAS_CHECK(res_b.size() == 1 && res_b[0].succeeded && res_b[0].estimated_ns > 0.0);
     // Groups `g0` and `g1` were untouched and MUST hit the pre-lowering group cache!
     PGAS_CHECK(memo_eval.cache_hits() >= 2);
 
-    // Composable SearchPipeline (`AnalyticalSeedStage` + `TacticalGroupBeamStage`) runs end-to-end.
-    BudgetTimer pipe_timer(10.0);
-    SearchSession session{pipe, dag, nullptr, host_t, hm, opts, pipe_timer};
-    SearchPipeline sp;
-    sp.add_stage(make_analytical_seed_stage());
-    sp.add_stage(make_tactical_group_beam_stage(nullptr, /*max_rounds=*/1, /*max_moves_per_round=*/4));
-    PGAS_CHECK(sp.num_stages() == 2);
-    sp.execute(session);
-    PGAS_CHECK(!session.best_tree.funcs.empty() && session.best_score_ns > 0.0);
-
-    EquivalenceResult eq = verify_numerical_equivalence(pipe, session.best_tree, dag, host_t, opts);
+    EquivalenceResult eq = verify_numerical_equivalence(pipe, merged_last, dag, host_t, opts);
     PGAS_CHECK(eq.equivalent);
 
     // Verify measured DRAM bandwidth probe, HardwareProfile JSON round-trip, and CostModelParams decoupling.
@@ -4861,7 +4851,7 @@ int main() {
         if (!test_tactics_and_wmma_tile_lowering()) {
             return 1;
         }
-        if (!test_search_pipeline_and_memoized_group_evaluator()) {
+        if (!test_memoized_group_evaluator()) {
             return 1;
         }
         if (!test_bounds_oracle_and_algebra_firewall()) {

@@ -244,7 +244,7 @@ std::vector<std::string> write_case_trees(const std::vector<TableEntry> &table, 
         for (const auto &gt : roundtrip_targets()) {
             const HardwareProfile hw = load_roundtrip_hardware(gt, PGAS_SOURCE_DIR, PGAS_GOLDEN_DIR);
             const FuncGraphInfo dag = analyze_func_graph(pipelines[f], Target(gt.target), hw);
-            for (const RoundtripCase &c : collect_cases(fixtures[f], pipelines[f], gt, hw, dag)) {
+            for (const RoundtripCase &c : collect_cases(fixtures[f], gt, hw, dag)) {
                 auto it = by_name.find(c.name);
                 if (it != by_name.end() && it->second->hash == c.tree.structural_hash()) {
                     c.tree.save_to_json_file(dir + "/" + c.name + ".json");

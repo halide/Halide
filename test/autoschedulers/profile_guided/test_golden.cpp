@@ -22,12 +22,12 @@
 #include "SandboxedRunner.h"
 #include "ScheduleEmitter.h"
 #include "ScheduleTree.h"
-#include "SearchPipeline.h"
 #include "Tactics.h"
 #include "TraceAnalyzer.h"
 #include "TuningConfig.h"
 #include "WorkerProtocol.h"
 
+#include "analytical_seed.h"
 #include "golden_fixtures.h"
 
 #include <algorithm>
@@ -467,13 +467,9 @@ std::string snapshot_case(const Fixture &fx, Pipeline &pipeline, const GoldenTar
     dump_schedule(o, "baseline", baseline, dag, target);
 
     const HardwareModel hm = HardwareModel::from_profile(target, hw, tuning);
-    BudgetTimer timer(1e9);
-    SearchSession session{pipeline, dag, nullptr, target, hm, options, timer};
-    SearchPipeline seed_pipeline;
-    seed_pipeline.add_stage(make_analytical_seed_stage());
-    seed_pipeline.execute(session);
-    o << "analytical_seed_score_ns=" << fmt_double(session.best_score_ns, "%.4g") << "\n";
-    dump_schedule(o, "analytical_seed", session.best_tree, dag, target);
+    const pgas_golden::AnalyticalSeed seed = pgas_golden::analytical_seed(dag, target, hm, tuning);
+    o << "analytical_seed_score_ns=" << fmt_double(seed.score_ns, "%.4g") << "\n";
+    dump_schedule(o, "analytical_seed", seed.tree, dag, target);
 
     // Phase 2, mirroring TournamentSearch's `build_subgraph_candidate_pools`.
     const int num_subgraphs = dag.subgraphs.empty() ? 1 : static_cast<int>(dag.subgraphs.size());
@@ -526,7 +522,7 @@ std::string snapshot_case(const Fixture &fx, Pipeline &pipeline, const GoldenTar
     TacticalContext ctx{dag, nullptr, target, hm, tuning};
     ctx.baseline_tree = &baseline;
     dump_moves(o, "default_registry(analytical_seed)",
-               TacticRegistry::default_registry().propose_moves(ctx, session.best_tree));
+               TacticRegistry::default_registry().propose_moves(ctx, seed.tree));
 
     // The CEGAR registry is driven by profiler telemetry; feed it synthetic, deterministic
     // counters so its proposal logic is still pinned.

@@ -12,11 +12,11 @@
 #include "Options.h"
 #include "Pruner.h"
 #include "ScheduleTree.h"
-#include "SearchPipeline.h"
 #include "Tactics.h"
 #include "TraceAnalyzer.h"
 #include "TuningConfig.h"
 
+#include "analytical_seed.h"
 #include "golden_fixtures.h"
 
 #include <algorithm>
@@ -117,7 +117,7 @@ inline const std::vector<Feature> &features() {
 // Every tree in the pool is a candidate the plugin may emit: the baseline, the analytical seed,
 // the cross-target roofline winner, each subgraph's ranked pool (grafted onto the baseline), and
 // the legalized default-registry tactic moves.
-inline std::vector<RoundtripCase> collect_cases(const pgas_golden::Fixture &fx, const Pipeline &pipeline,
+inline std::vector<RoundtripCase> collect_cases(const pgas_golden::Fixture &fx,
                                                 const pgas_golden::GoldenTarget &gt, const HardwareProfile &hw,
                                                 const FuncGraphInfo &dag) {
     const Target target(gt.target);
@@ -130,12 +130,8 @@ inline std::vector<RoundtripCase> collect_cases(const pgas_golden::Fixture &fx, 
     pool.emplace_back("baseline", baseline);
 
     const HardwareModel hm = HardwareModel::from_profile(target, hw, tuning);
-    BudgetTimer timer(1e9);
-    SearchSession session{pipeline, dag, nullptr, target, hm, options, timer};
-    SearchPipeline seed_pipeline;
-    seed_pipeline.add_stage(make_analytical_seed_stage());
-    seed_pipeline.execute(session);
-    pool.emplace_back("analytical_seed", session.best_tree);
+    const ScheduleTree seed = pgas_golden::analytical_seed(dag, target, hm, tuning).tree;
+    pool.emplace_back("analytical_seed", seed);
 
     const int num_subgraphs = dag.subgraphs.empty() ? 1 : static_cast<int>(dag.subgraphs.size());
     const int raw_limit = std::max(options.num_candidates * 4, 64);
@@ -171,7 +167,7 @@ inline std::vector<RoundtripCase> collect_cases(const pgas_golden::Fixture &fx, 
     }
     TacticalContext ctx{dag, nullptr, target, hm, tuning};
     ctx.baseline_tree = &baseline;
-    for (ScheduleMove &m : TacticRegistry::default_registry().propose_moves(ctx, session.best_tree)) {
+    for (ScheduleMove &m : TacticRegistry::default_registry().propose_moves(ctx, seed)) {
         pool.emplace_back("move", std::move(m.candidate));
     }
 

@@ -96,7 +96,7 @@ int main(int argc, char **argv) {
         for (const auto &gt : roundtrip_targets()) {
             const HardwareProfile hw = load_roundtrip_hardware(gt, argv[2], argv[3]);
             const FuncGraphInfo dag = analyze_func_graph(pipelines[f], Target(gt.target), hw);
-            for (const RoundtripCase &c : collect_cases(fixtures[f], pipelines[f], gt, hw, dag)) {
+            for (const RoundtripCase &c : collect_cases(fixtures[f], gt, hw, dag)) {
                 const std::string file = "pgas_rt_" + c.name + ".schedule.h";
                 const std::string body = emit_schedule_source(c.tree, dag, Target(gt.target));
                 const std::vector<std::string> extra = missing_usings(body);

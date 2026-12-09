@@ -1614,7 +1614,7 @@ $(BIN_DIR)/profile_guided_test_units: $(ROOT_DIR)/test/autoschedulers/profile_gu
 $(BIN_DIR)/profile_guided_test_fuzz: $(ROOT_DIR)/test/autoschedulers/profile_guided/test_fuzz.cpp $(PGAS_INTERNAL_TEST_SRCS) $(TEST_DEPS)
 	$(CXX) $(TEST_CXX_FLAGS) $(OPTIMIZE_FOR_BUILD_TIME) $< $(PGAS_INTERNAL_TEST_SRCS) -I$(INCLUDE_DIR) -I$(SRC_DIR)/autoschedulers/profile_guided -I$(SRC_DIR)/autoschedulers/common $(TEST_LD_FLAGS) -o $@
 
-$(BIN_DIR)/profile_guided_test_golden: $(ROOT_DIR)/test/autoschedulers/profile_guided/test_golden.cpp $(ROOT_DIR)/test/autoschedulers/profile_guided/golden_fixtures.h $(PGAS_INTERNAL_TEST_SRCS) $(TEST_DEPS)
+$(BIN_DIR)/profile_guided_test_golden: $(ROOT_DIR)/test/autoschedulers/profile_guided/test_golden.cpp $(ROOT_DIR)/test/autoschedulers/profile_guided/golden_fixtures.h $(ROOT_DIR)/test/autoschedulers/profile_guided/analytical_seed.h $(PGAS_INTERNAL_TEST_SRCS) $(TEST_DEPS)
 	$(CXX) $(TEST_CXX_FLAGS) $(OPTIMIZE_FOR_BUILD_TIME) $< $(PGAS_INTERNAL_TEST_SRCS) -I$(INCLUDE_DIR) -I$(SRC_DIR)/autoschedulers/profile_guided -I$(SRC_DIR)/autoschedulers/common -DPGAS_GOLDEN_DIR=\"$(ROOT_DIR)/test/autoschedulers/profile_guided/golden\" -DPGAS_SOURCE_DIR=\"$(SRC_DIR)/autoschedulers/profile_guided\" $(TEST_LD_FLAGS) -o $@
 
 $(BIN_DIR)/profile_guided_%: $(ROOT_DIR)/test/autoschedulers/profile_guided/%.cpp $(TEST_DEPS)

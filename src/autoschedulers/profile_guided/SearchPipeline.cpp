@@ -8,6 +8,7 @@
 #include "Pruner.h"
 #include "RecomputeOrStore.h"
 #include "SandboxedRunner.h"
+#include "Tactics.h"
 
 #include <algorithm>
 #include <cmath>
@@ -109,65 +110,6 @@ uint64_t compute_fusion_group_hash(const FuncGraphInfo &dag,
 }
 
 // -----------------------------------------------------------------------------
-// AnalyticalCostEvaluator & SurrogateCostEvaluator
-// -----------------------------------------------------------------------------
-
-AnalyticalCostEvaluator::AnalyticalCostEvaluator(const FuncGraphInfo &dag,
-                                                 const TraceReport *trace,
-                                                 const HardwareModel &hw_model)
-    : dag_(dag), trace_(trace), hw_model_(hw_model) {
-}
-
-CostEvaluation AnalyticalCostEvaluator::evaluate(const ScheduleTree &candidate, double /*budget_sec*/) {
-    const ScheduleDiagnosis diag = analyze_schedule_state(dag_, trace_, candidate, hw_model_);
-    CostEvaluation res;
-    res.succeeded = diag.legal && diag.capacities_feasible;
-    res.estimated_ns = diag.total_objective_ns;
-    res.exact_wall_clock = false;
-    return res;
-}
-
-SurrogateCostEvaluator::SurrogateCostEvaluator(const FuncGraphInfo &dag,
-                                               const HardwareProfile &hw,
-                                               const SurrogateModel &surrogate)
-    : dag_(dag),
-      trace_(nullptr),
-      owned_hw_model_(HardwareModel::from_profile(get_host_target(), hw)),
-      hw_model_(owned_hw_model_),
-      surrogate_(surrogate) {
-}
-
-SurrogateCostEvaluator::SurrogateCostEvaluator(const FuncGraphInfo &dag,
-                                               const TraceReport *trace,
-                                               const HardwareModel &hw_model,
-                                               const SurrogateModel &surrogate)
-    : dag_(dag), trace_(trace), owned_hw_model_(), hw_model_(hw_model), surrogate_(surrogate) {
-}
-
-CostEvaluation SurrogateCostEvaluator::evaluate(const ScheduleTree &candidate, double /*budget_sec*/) {
-    const ScheduleDiagnosis diag = analyze_schedule_state(dag_, trace_, candidate, hw_model_);
-    CostEvaluation res;
-    res.succeeded = diag.legal && diag.capacities_feasible;
-    double sum_ns = 0.0;
-    const size_t n = std::min(dag_.nodes.size(), candidate.funcs.size());
-    for (size_t i = 0; i < n; ++i) {
-        const FuncNode &node = dag_.nodes[i];
-        const FuncScheduleSpec &spec = candidate.funcs[i];
-        if (node.is_extern || (node.is_wrapper && node.producers.empty()) ||
-            (spec.placement == PlacementKind::ComputeInline && !node.is_output)) {
-            continue;
-        }
-        const EvaluatedFuncState *eval_st = i < diag.funcs.size() ? &diag.funcs[i] : nullptr;
-        const auto feats =
-            SurrogateModel::extract_features(spec, node, nullptr, hw_model_.raw_profile, eval_st);
-        sum_ns += surrogate_.predict_func_candidate_score_ns(node.name, spec, feats);
-    }
-    res.estimated_ns = sum_ns;
-    res.exact_wall_clock = false;
-    return res;
-}
-
-// -----------------------------------------------------------------------------
 // MemoizedGroupEvaluator
 // -----------------------------------------------------------------------------
 
@@ -183,19 +125,11 @@ MemoizedGroupEvaluator::MemoizedGroupEvaluator(const Pipeline &pipeline,
         std::min(0.08, options.tuning.search.gpu_timing_min_sec);
 }
 
-CostEvaluation MemoizedGroupEvaluator::evaluate(const ScheduleTree &candidate, double budget_sec) {
-    BudgetTimer local_timer(std::max(0.5, budget_sec));
-    int dummy_evals = 0;
-    auto batch_res = evaluate_batch({candidate}, local_timer, /*reserve_sec=*/0.0, dummy_evals, nullptr);
-    return batch_res.empty() ? CostEvaluation{} : batch_res.front();
-}
-
 std::vector<CostEvaluation> MemoizedGroupEvaluator::evaluate_batch(
     const std::vector<ScheduleTree> &candidates,
     BudgetTimer &timer,
     double reserve_sec,
-    int &total_evals,
-    DecisionLog * /*dlog*/) {
+    int &total_evals) {
     std::vector<CostEvaluation> results(candidates.size());
     if (candidates.empty()) {
         return results;
@@ -221,7 +155,7 @@ std::vector<CostEvaluation> MemoizedGroupEvaluator::evaluate_batch(
             if (auto hit = cache_.find(gh); hit != cache_.end()) {
                 ++cache_hits_;
                 if (hit->second.succeeded) {
-                    results[ci] = {true, hit->second.wall_ns + gpu_launch_ns, true};
+                    results[ci] = {true, hit->second.wall_ns + gpu_launch_ns};
                 }
                 continue;
             }
@@ -239,7 +173,7 @@ std::vector<CostEvaluation> MemoizedGroupEvaluator::evaluate_batch(
             entry.compile_sec = !r.empty() ? r[0].compile_sec : 0.0;
             cache_[gh] = entry;
             if (ok) {
-                results[ci] = {true, entry.wall_ns, true};
+                results[ci] = {true, entry.wall_ns};
             }
             continue;
         }
@@ -264,7 +198,7 @@ std::vector<CostEvaluation> MemoizedGroupEvaluator::evaluate_batch(
             ++total_evals;
             if (!r.empty() && r[0].succeeded && r[0].wall_time_ns > 0.0 &&
                 std::isfinite(r[0].wall_time_ns)) {
-                results[ci] = {true, r[0].wall_time_ns, true};
+                results[ci] = {true, r[0].wall_time_ns};
             }
             continue;
         }
@@ -315,7 +249,7 @@ std::vector<CostEvaluation> MemoizedGroupEvaluator::evaluate_batch(
 
         if (all_ok && predicted_ns > 0.0) {
             // Subtract one launch so single-dispatch vs N-dispatch scales identically to `GroupingMeasurement`.
-            results[ci] = {true, std::max(1.0, predicted_ns - gpu_launch_ns), false};
+            results[ci] = {true, std::max(1.0, predicted_ns - gpu_launch_ns)};
         }
     }
 
@@ -327,99 +261,6 @@ std::vector<CostEvaluation> MemoizedGroupEvaluator::evaluate_batch(
 // -----------------------------------------------------------------------------
 
 namespace {
-
-class AnalyticalSeedStage final : public SearchStage {
-public:
-    explicit AnalyticalSeedStage(const ScheduleTree *locked_seed)
-        : locked_seed_(locked_seed) {
-    }
-
-    std::string_view name() const override {
-        return "AnalyticalSeed";
-    }
-
-    void run(SearchSession &session) override {
-        ScheduleTree seed = generate_baseline_schedule(
-            session.dag, session.target, session.hw_model.raw_profile,
-            session.options.tuning, locked_seed_);
-        inline_cheaper_to_recompute(seed, session.dag);
-        apply_hardware_binding_and_legality(
-            seed, session.dag, session.trace, session.target,
-            session.hw_model.raw_profile, session.options.tuning.grammar);
-        AnalyticalCostEvaluator eval(session.dag, session.trace, session.hw_model);
-        const CostEvaluation c = eval.evaluate(seed, 0.1);
-        session.best_tree = std::move(seed);
-        session.best_score_ns = c.succeeded ? c.estimated_ns : std::numeric_limits<double>::infinity();
-    }
-
-private:
-    const ScheduleTree *locked_seed_ = nullptr;
-};
-
-class TacticalGroupBeamStage final : public SearchStage {
-public:
-    TacticalGroupBeamStage(const TacticRegistry *registry, int max_rounds, int max_moves)
-        : registry_(registry != nullptr ? registry : &TacticRegistry::default_registry()),
-          max_rounds_(std::max(1, max_rounds)),
-          max_moves_(std::max(1, max_moves)) {
-    }
-
-    std::string_view name() const override {
-        return "TacticalGroupBeam";
-    }
-
-    void run(SearchSession &session) override {
-        MemoizedGroupEvaluator group_eval(
-            session.pipeline, session.dag, session.target, session.hw_model, session.options);
-        std::unordered_set<uint64_t> seen{session.best_tree.structural_hash()};
-
-        // Seed the group cache with `session.best_tree`.
-        auto init_eval = group_eval.evaluate_batch(
-            {session.best_tree}, session.timer, /*reserve_sec=*/0.5,
-            session.total_evaluations, session.decision_log);
-        if (!init_eval.empty() && init_eval[0].succeeded) {
-            session.best_score_ns = init_eval[0].estimated_ns;
-        }
-
-        for (int round = 0; round < max_rounds_ && !session.timer.expired(1.0); ++round) {
-            TacticalContext tctx{session.dag, session.trace, session.target,
-                                 session.hw_model, session.options.tuning,
-                                 session.best_metrics.empty() ? nullptr : &session.best_metrics};
-            std::vector<ScheduleTree> all_cands = registry_->propose_candidates(tctx, session.best_tree);
-            std::vector<ScheduleTree> batch;
-            for (ScheduleTree &c : all_cands) {
-                if (static_cast<int>(batch.size()) >= max_moves_) {
-                    break;
-                }
-                if (seen.insert(c.structural_hash()).second) {
-                    batch.push_back(std::move(c));
-                }
-            }
-            if (batch.empty()) {
-                break;
-            }
-            const auto scores = group_eval.evaluate_batch(
-                batch, session.timer, /*reserve_sec=*/0.5,
-                session.total_evaluations, session.decision_log);
-            bool improved = false;
-            for (size_t i = 0; i < batch.size() && i < scores.size(); ++i) {
-                if (scores[i].succeeded && scores[i].estimated_ns < session.best_score_ns) {
-                    session.best_score_ns = scores[i].estimated_ns;
-                    session.best_tree = batch[i];
-                    improved = true;
-                }
-            }
-            if (!improved) {
-                break;
-            }
-        }
-    }
-
-private:
-    const TacticRegistry *registry_ = nullptr;
-    int max_rounds_ = 2;
-    int max_moves_ = 10;
-};
 
 // -----------------------------------------------------------------------------
 // Production Empirical SearchStages (Phase 3G -> Phase 4 CEGAR -> Phase 5)
@@ -489,8 +330,7 @@ double observed_full_compile_sec(const DecisionLog *dlog) {
     }
     double sec = 0.0;
     for (const BatchEvalEntry &b : dlog->batches) {
-        if (b.stage.rfind("groups_iso_sg_", 0) != 0 &&
-            b.stage.rfind("phase3b_isolated", 0) != 0) {
+        if (b.stage.rfind("groups_iso_sg_", 0) != 0) {
             sec = (std::max)(sec, b.median_compile_sec);
         }
     }
@@ -944,10 +784,6 @@ public:
 // counter/group bottleneck attribution.
 class TacticalGroupMergeStage final : public SearchStage {
 public:
-    explicit TacticalGroupMergeStage(const TacticRegistry *registry)
-        : registry_(registry != nullptr ? registry : &TacticRegistry::default_registry()) {
-    }
-
     std::string_view name() const override {
         return "TacticalGroupMerge";
     }
@@ -963,8 +799,7 @@ public:
             session.pipeline, session.dag, session.target, session.hw_model, session.options);
         if (num_subgraphs >= 3 && !session.timer.expired(phase4_reserve + 1.5)) {
             memo_group_eval.evaluate_batch(
-                {session.best_tree}, session.timer, phase4_reserve + 0.5,
-                session.total_evaluations, session.decision_log);
+                {session.best_tree}, session.timer, phase4_reserve + 0.5, session.total_evaluations);
         }
 
         for (int pass = 0; pass < 2 && !session.timer.expired(phase4_reserve + 1.0); ++pass) {
@@ -975,7 +810,7 @@ public:
                                  session.options.tuning,
                                  session.best_metrics.empty() ? nullptr : &session.best_metrics};
             std::vector<ScheduleTree> raw_moves =
-                registry_->propose_candidates(tctx, session.best_tree);
+                TacticRegistry::default_registry().propose_candidates(tctx, session.best_tree);
             std::vector<ScheduleTree> merge_batch;
             for (ScheduleTree &mv : raw_moves) {
                 if (merge_batch.size() >= 10) {
@@ -992,8 +827,7 @@ public:
             std::vector<ScheduleTree> finalists_to_confirm = merge_batch;
             if (num_subgraphs >= 3 && merge_batch.size() > 2) {
                 const auto group_scores = memo_group_eval.evaluate_batch(
-                    merge_batch, session.timer, phase4_reserve + 0.8,
-                    session.total_evaluations, session.decision_log);
+                    merge_batch, session.timer, phase4_reserve + 0.8, session.total_evaluations);
                 std::vector<std::pair<double, size_t>> ranked;
                 for (size_t i = 0; i < merge_batch.size() && i < group_scores.size(); ++i) {
                     if (group_scores[i].succeeded && std::isfinite(group_scores[i].estimated_ns)) {
@@ -1055,19 +889,12 @@ public:
                 session.total_evaluations, session.best_metrics, session.decision_log);
         }
     }
-
-private:
-    const TacticRegistry *registry_ = nullptr;
 };
 
 // Stage 3: Bottleneck-directed CEGAR coordinate descent (`TacticRegistry::cegar_registry()` +
 // `SurrogateModel` ranking + Pareto runner-up crossover).
 class BottleneckCEGARStage final : public SearchStage {
 public:
-    explicit BottleneckCEGARStage(const TacticRegistry *cegar_registry)
-        : cegar_registry_(cegar_registry != nullptr ? cegar_registry : &TacticRegistry::cegar_registry()) {
-    }
-
     std::string_view name() const override {
         return "BottleneckCEGAR";
     }
@@ -1108,8 +935,6 @@ public:
     }
 
 private:
-    const TacticRegistry *cegar_registry_ = nullptr;
-
     static std::vector<int> rank_bottlenecks(
         const FuncGraphInfo &dag,
         const ScheduleTree &best_tree,
@@ -1313,7 +1138,7 @@ private:
                              &session.baseline_tree,
                              &bottleneck_indices};
         std::vector<ScheduleMove> raw_moves =
-            cegar_registry_->propose_raw_moves(tctx, session.best_tree);
+            TacticRegistry::cegar_registry().propose_raw_moves(tctx, session.best_tree);
         append_pareto_crossover(session.best_tree, session.dag, session.timed_candidates, raw_moves);
 
         const int num_subgraphs = (std::max)(1, static_cast<int>(session.dag.subgraphs.size()));
@@ -1597,27 +1422,16 @@ void SearchPipeline::execute(SearchSession &session) const {
     }
 }
 
-std::unique_ptr<SearchStage> make_analytical_seed_stage(const ScheduleTree *locked_seed) {
-    return std::make_unique<AnalyticalSeedStage>(locked_seed);
-}
-
-std::unique_ptr<SearchStage> make_tactical_group_beam_stage(
-    const TacticRegistry *registry,
-    int max_rounds,
-    int max_moves_per_round) {
-    return std::make_unique<TacticalGroupBeamStage>(registry, max_rounds, max_moves_per_round);
-}
-
 std::unique_ptr<SearchStage> make_subgraph_group_screen_stage() {
     return std::make_unique<SubgraphGroupScreenStage>();
 }
 
-std::unique_ptr<SearchStage> make_tactical_group_merge_stage(const TacticRegistry *registry) {
-    return std::make_unique<TacticalGroupMergeStage>(registry);
+std::unique_ptr<SearchStage> make_tactical_group_merge_stage() {
+    return std::make_unique<TacticalGroupMergeStage>();
 }
 
-std::unique_ptr<SearchStage> make_bottleneck_cegar_stage(const TacticRegistry *cegar_registry) {
-    return std::make_unique<BottleneckCEGARStage>(cegar_registry);
+std::unique_ptr<SearchStage> make_bottleneck_cegar_stage() {
+    return std::make_unique<BottleneckCEGARStage>();
 }
 
 std::unique_ptr<SearchStage> make_guard_and_confirm_stage() {

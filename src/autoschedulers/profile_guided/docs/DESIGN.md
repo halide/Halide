@@ -729,10 +729,8 @@ capabilities:
      (including multi-backend `MemoryType::Tile` contractions for `CUDA WMMA`,
      `Intel AMX`, and `Apple Silicon simdgroup_matrix`).
   4. **Layer 4 (`SearchPipeline` + `EquivalenceVerifier`)**: composes modular
-     `SearchStage`s and `CostEvaluator`s (`AnalyticalCostEvaluator`,
-     `SurrogateCostEvaluator`, `MemoizedGroupEvaluator`,
-     `EmpiricalWorkerEvaluator`) with standalone numerical equivalence
-     verification.
+     `SearchStage`s with the pre-lowering group-hash `MemoizedGroupEvaluator`
+     and standalone numerical equivalence verification.
 
 ______________________________________________________________________
 

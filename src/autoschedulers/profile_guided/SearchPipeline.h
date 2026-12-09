@@ -1,8 +1,8 @@
 #ifndef HALIDE_PROFILE_GUIDED_SEARCH_PIPELINE_H
 #define HALIDE_PROFILE_GUIDED_SEARCH_PIPELINE_H
 
-// Pluggable `CostEvaluator` (including pre-lowering `ScheduleTree`-hash `MemoizedGroupEvaluator`)
-// and composable `SearchStage` / `SearchPipeline` interfaces (Layer 4).
+// Pre-lowering `ScheduleTree`-hash `MemoizedGroupEvaluator` and composable `SearchStage` /
+// `SearchPipeline` interfaces (Layer 4).
 
 #include "Analyzer.h"
 #include "DecisionLog.h"
@@ -12,7 +12,6 @@
 #include "Options.h"
 #include "ScheduleState.h"
 #include "SurrogateModel.h"
-#include "Tactics.h"
 
 #include <cstdint>
 #include <functional>
@@ -40,59 +39,11 @@ uint64_t compute_fusion_group_hash(const FuncGraphInfo &dag,
 struct CostEvaluation {
     bool succeeded = false;
     double estimated_ns = 0.0;
-    bool exact_wall_clock = false;
 };
 
-class CostEvaluator {
-public:
-    virtual ~CostEvaluator() = default;
-    virtual std::string_view name() const = 0;
-    virtual CostEvaluation evaluate(const ScheduleTree &candidate, double budget_sec) = 0;
-};
-
-// 1. Fast `<0.1 ms` static Roofline + capacity evaluator (`ScheduleState`).
-class AnalyticalCostEvaluator final : public CostEvaluator {
-public:
-    AnalyticalCostEvaluator(const FuncGraphInfo &dag,
-                            const TraceReport *trace,
-                            const HardwareModel &hw_model);
-    std::string_view name() const override {
-        return "AnalyticalCost";
-    }
-    CostEvaluation evaluate(const ScheduleTree &candidate, double budget_sec) override;
-
-private:
-    const FuncGraphInfo &dag_;
-    const TraceReport *trace_ = nullptr;
-    const HardwareModel &hw_model_;
-};
-
-// 2. Fast `<0.2 ms` online regularized `SurrogateModel` evaluator.
-class SurrogateCostEvaluator final : public CostEvaluator {
-public:
-    SurrogateCostEvaluator(const FuncGraphInfo &dag,
-                           const HardwareProfile &hw,
-                           const SurrogateModel &surrogate);
-    SurrogateCostEvaluator(const FuncGraphInfo &dag,
-                           const TraceReport *trace,
-                           const HardwareModel &hw_model,
-                           const SurrogateModel &surrogate);
-    std::string_view name() const override {
-        return "SurrogateCost";
-    }
-    CostEvaluation evaluate(const ScheduleTree &candidate, double budget_sec) override;
-
-private:
-    const FuncGraphInfo &dag_;
-    const TraceReport *trace_ = nullptr;
-    HardwareModel owned_hw_model_;
-    const HardwareModel &hw_model_;
-    const SurrogateModel &surrogate_;
-};
-
-// 3. Pre-lowering `ScheduleTree`-hash `MemoizedGroupEvaluator`: compiles and benchmarks ONLY
-//    uncached/mutated fusion groups while reusing unchanged groups in O(1) (`0 ms`).
-class MemoizedGroupEvaluator final : public CostEvaluator {
+// Pre-lowering `ScheduleTree`-hash `MemoizedGroupEvaluator`: compiles and benchmarks ONLY
+// uncached/mutated fusion groups while reusing unchanged groups in O(1) (`0 ms`).
+class MemoizedGroupEvaluator {
 public:
     struct CachedGroupEntry {
         bool succeeded = false;
@@ -107,19 +58,12 @@ public:
                            const HardwareModel &hw_model,
                            const Options &options);
 
-    std::string_view name() const override {
-        return "MemoizedGroup";
-    }
-
-    CostEvaluation evaluate(const ScheduleTree &candidate, double budget_sec) override;
-
     // Evaluates a batch of candidates, deduplicating shared uncached groups across the entire
     // batch and returning one `CostEvaluation` per candidate.
     std::vector<CostEvaluation> evaluate_batch(const std::vector<ScheduleTree> &candidates,
                                                BudgetTimer &timer,
                                                double reserve_sec,
-                                               int &total_evals,
-                                               DecisionLog *dlog = nullptr);
+                                               int &total_evals);
 
     int cache_hits() const {
         return cache_hits_;
@@ -186,25 +130,15 @@ class SearchPipeline {
 public:
     void add_stage(std::unique_ptr<SearchStage> stage);
     void execute(SearchSession &session) const;
-    size_t num_stages() const {
-        return stages_.size();
-    }
 
 private:
     std::vector<std::unique_ptr<SearchStage>> stages_;
 };
 
-// Built-in reusable SearchStages:
-std::unique_ptr<SearchStage> make_analytical_seed_stage(const ScheduleTree *locked_seed = nullptr);
-std::unique_ptr<SearchStage> make_tactical_group_beam_stage(
-    const TacticRegistry *registry = nullptr,
-    int max_rounds = 2,
-    int max_moves_per_round = 10);
-
 // Production empirical SearchStages:
 std::unique_ptr<SearchStage> make_subgraph_group_screen_stage();
-std::unique_ptr<SearchStage> make_tactical_group_merge_stage(const TacticRegistry *registry = nullptr);
-std::unique_ptr<SearchStage> make_bottleneck_cegar_stage(const TacticRegistry *cegar_registry = nullptr);
+std::unique_ptr<SearchStage> make_tactical_group_merge_stage();
+std::unique_ptr<SearchStage> make_bottleneck_cegar_stage();
 std::unique_ptr<SearchStage> make_guard_and_confirm_stage();
 
 }  // namespace ProfileGuided
