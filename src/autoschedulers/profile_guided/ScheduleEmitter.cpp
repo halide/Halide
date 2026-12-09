@@ -1130,125 +1130,123 @@ void emit_var_and_rvar_declarations(std::ostringstream &out,
     }
 }
 
-}  // namespace
-
-std::string emit_schedule_source(const ScheduleTree &tree,
-                                 const FuncGraphInfo &dag,
-                                 const Target &target,
-                                 const std::string &summary_comment) {
-    std::ostringstream header_out;
-    emit_summary_header(header_out, summary_comment);
-
-    if (tree.funcs.empty()) {
-        header_out << "(void)pipeline;\n(void)target;\n";
-        return header_out.str();
-    }
-
-    std::vector<size_t> rev_order(tree.funcs.size());
-    for (size_t i = 0; i < tree.funcs.size(); ++i) {
-        rev_order[i] = i;
-    }
-    std::stable_sort(rev_order.begin(), rev_order.end(), [&](size_t a, size_t b) {
-        return tree.funcs[a].func_index > tree.funcs[b].func_index;
-    });
-
-    std::vector<const FuncNode *> dag_nodes(tree.funcs.size(), nullptr);
-    std::vector<bool> need_func(tree.funcs.size(), false);
+// Per-tree state shared by the stages of `emit_schedule_source`. Funcs are indexed by their
+// position in `tree.funcs`.
+struct EmitContext {
+    const ScheduleTree &tree;
+    const Target &target;
+    std::vector<size_t> rev_order;  // Reverse topological order (descending `func_index`)
+    std::vector<const FuncNode *> dag_nodes;
     std::map<std::string, size_t> name_to_pos;
-    for (size_t i = 0; i < tree.funcs.size(); ++i) {
-        dag_nodes[i] = lookup_func_graph_node(dag, tree.funcs[i]);
-        if (!tree.funcs[i].func_name.empty()) {
-            name_to_pos.emplace(tree.funcs[i].func_name, i);
+    std::vector<bool> need_func;  // Funcs that need a `Func` handle in the emitted source
+    std::set<std::string> used_identifiers;
+    std::vector<std::string> func_cnames;
+    std::vector<SimFunc> sim_funcs;
+    std::map<std::string, std::string> pure_var_accessors;
+    std::map<std::string, std::string> rvar_accessors;
+    VarSymbolTable vars;
+
+    EmitContext(const ScheduleTree &tree, const FuncGraphInfo &dag, const Target &target)
+        : tree(tree), target(target) {
+        const size_t n = tree.funcs.size();
+        rev_order.resize(n);
+        for (size_t i = 0; i < n; ++i) {
+            rev_order[i] = i;
         }
-        const bool is_output = dag_nodes[i] && dag_nodes[i]->is_output;
-        if (tree.funcs[i].placement != PlacementKind::ComputeInline || is_output ||
-            !tree.funcs[i].virtual_nodes.empty()) {
-            need_func[i] = true;
+        std::stable_sort(rev_order.begin(), rev_order.end(), [&](size_t a, size_t b) {
+            return tree.funcs[a].func_index > tree.funcs[b].func_index;
+        });
+        dag_nodes.resize(n, nullptr);
+        for (size_t i = 0; i < n; ++i) {
+            dag_nodes[i] = lookup_func_graph_node(dag, tree.funcs[i]);
+            if (!tree.funcs[i].func_name.empty()) {
+                name_to_pos.emplace(tree.funcs[i].func_name, i);
+            }
+        }
+        need_func.resize(n, false);
+        func_cnames.resize(n);
+        sim_funcs.resize(n);
+        vars.used_identifiers = &used_identifiers;
+    }
+
+    bool is_output(size_t idx) const {
+        return dag_nodes[idx] && dag_nodes[idx]->is_output;
+    }
+
+    void mark_needed(const std::string &name) {
+        if (!name.empty()) {
+            if (auto it = name_to_pos.find(name); it != name_to_pos.end()) {
+                need_func[it->second] = true;
+            }
         }
     }
-    for (size_t i = 0; i < tree.funcs.size(); ++i) {
-        if (!need_func[i]) {
+};
+
+// Marks every Func that is scheduled (not inlined), an output, or owns virtual nodes, plus every
+// Func those refer to (placement anchors, `compute_with` peers, virtual-node anchors and
+// consumers, prefetch targets).
+void collect_needed_funcs(EmitContext &ctx) {
+    const auto &funcs = ctx.tree.funcs;
+    for (size_t i = 0; i < funcs.size(); ++i) {
+        if (funcs[i].placement != PlacementKind::ComputeInline || ctx.is_output(i) ||
+            !funcs[i].virtual_nodes.empty()) {
+            ctx.need_func[i] = true;
+        }
+    }
+    for (size_t i = 0; i < funcs.size(); ++i) {
+        if (!ctx.need_func[i]) {
             continue;
         }
-        const auto &spec = tree.funcs[i];
+        const auto &spec = funcs[i];
         for (const std::string *ref_name :
              {&spec.compute_at_func, &spec.store_at_func, &spec.compute_with_func}) {
-            if (!ref_name->empty()) {
-                if (auto it = name_to_pos.find(*ref_name); it != name_to_pos.end()) {
-                    need_func[it->second] = true;
-                }
-            }
+            ctx.mark_needed(*ref_name);
         }
         for (const VirtualStageSpec &vn : spec.virtual_nodes) {
-            if (!vn.anchor_func.empty()) {
-                if (auto it = name_to_pos.find(vn.anchor_func); it != name_to_pos.end()) {
-                    need_func[it->second] = true;
-                }
-            }
-            if (!vn.compute_with_peer_func.empty()) {
-                if (auto it = name_to_pos.find(vn.compute_with_peer_func); it != name_to_pos.end()) {
-                    need_func[it->second] = true;
-                }
-            }
+            ctx.mark_needed(vn.anchor_func);
+            ctx.mark_needed(vn.compute_with_peer_func);
             for (const std::string &cn : vn.consumer_funcs) {
-                if (auto it = name_to_pos.find(cn); it != name_to_pos.end()) {
-                    need_func[it->second] = true;
-                }
+                ctx.mark_needed(cn);
             }
         }
         for (const StageScheduleSpec &st : spec.stages) {
             for (const PrefetchSpec &pf : st.prefetches) {
-                if (!pf.target_func.empty()) {
-                    if (auto it = name_to_pos.find(pf.target_func); it != name_to_pos.end()) {
-                        need_func[it->second] = true;
-                    }
-                }
+                ctx.mark_needed(pf.target_func);
             }
         }
     }
+}
 
-    std::set<std::string> used_identifiers;
-    std::vector<std::string> func_cnames(tree.funcs.size());
-    std::ostringstream func_decls_out;
+// Writes `Func <name> = pipeline.get_func(i);` for every needed Func, allocating its C++ name.
+// Returns false when no Func is needed.
+bool declare_funcs(EmitContext &ctx, std::ostringstream &func_decls_out) {
     bool any_func_declared = false;
-
-    for (size_t idx : rev_order) {
-        if (!need_func[idx]) {
+    for (size_t idx : ctx.rev_order) {
+        if (!ctx.need_func[idx]) {
             continue;
         }
-        const auto &spec = tree.funcs[idx];
+        const auto &spec = ctx.tree.funcs[idx];
         const std::string raw_name = !spec.func_name.empty() ?
                                          spec.func_name :
-                                         (dag_nodes[idx] ? dag_nodes[idx]->name : ("func_" + std::to_string(spec.func_index)));
-        func_cnames[idx] = allocate_unique_identifier(raw_name, "f", used_identifiers);
-        func_decls_out << "Func " << func_cnames[idx] << " = pipeline.get_func(" << spec.func_index << ");\n";
+                                         (ctx.dag_nodes[idx] ? ctx.dag_nodes[idx]->name : ("func_" + std::to_string(spec.func_index)));
+        ctx.func_cnames[idx] = allocate_unique_identifier(raw_name, "f", ctx.used_identifiers);
+        func_decls_out << "Func " << ctx.func_cnames[idx] << " = pipeline.get_func(" << spec.func_index << ");\n";
         any_func_declared = true;
     }
+    return any_func_declared;
+}
 
-    if (!any_func_declared) {
-        header_out << "(void)pipeline;\n(void)target;\n";
-        return header_out.str();
-    }
-
-    std::map<std::string, std::string> pure_var_accessors;
-    std::map<std::string, std::string> rvar_accessors;
-    std::vector<SimFunc> sim_funcs(tree.funcs.size());
-    for (size_t idx : rev_order) {
-        sim_funcs[idx] = build_initial_sim_func(
-            tree.funcs[idx], dag_nodes[idx], func_cnames[idx], pure_var_accessors, rvar_accessors);
-    }
-
-    VarSymbolTable vars{&used_identifiers, {}, {}};
-    std::ostringstream body_out;
-
+// Writes the explanation comments for inlined Funcs: one shared line listing the plainly inlined
+// ones, then one comment per Func inlined by the recompute-or-store cost model.
+void emit_inline_summary(const EmitContext &ctx, std::ostringstream &body_out) {
     std::vector<std::string> inlined_explained;
     std::ostringstream costed_inline_out;
-    for (size_t idx : rev_order) {
-        const FuncScheduleSpec &spec = tree.funcs[idx];
+    for (size_t idx : ctx.rev_order) {
+        const FuncScheduleSpec &spec = ctx.tree.funcs[idx];
         if (spec.placement == PlacementKind::ComputeInline && !spec.reason.empty() &&
-            !(dag_nodes[idx] && dag_nodes[idx]->is_output) && spec.virtual_nodes.empty()) {
+            !ctx.is_output(idx) && spec.virtual_nodes.empty()) {
             // Funcs inlined by the recompute-or-store cost model get their own cost comparison.
-            if (dag_nodes[idx] && dag_nodes[idx]->prefer_inline) {
+            if (ctx.dag_nodes[idx] && ctx.dag_nodes[idx]->prefer_inline) {
                 emit_reason_comment(spec.func_name, spec.reason, costed_inline_out);
             } else {
                 inlined_explained.push_back(spec.func_name);
@@ -1264,129 +1262,150 @@ std::string emit_schedule_source(const ScheduleTree &tree,
                             body_out);
     }
     body_out << costed_inline_out.str();
+}
 
-    // Pass 0: Emit clean unsplit `Func::clone_in` declarations before Pass 1 mutates producer stage splits.
-    std::vector<std::vector<std::string>> virtual_clone_cnames(tree.funcs.size());
-    for (size_t idx : rev_order) {
-        if (!need_func[idx] || sim_funcs[idx].is_extern) {
+// Pass 0: Emit clean unsplit `Func::clone_in` declarations before Pass 1 mutates producer stage
+// splits. Returns the clone C++ names per Func, aligned with its `virtual_nodes`.
+std::vector<std::vector<std::string>> emit_virtual_clone_decls(EmitContext &ctx, std::ostringstream &body_out) {
+    std::vector<std::vector<std::string>> virtual_clone_cnames(ctx.tree.funcs.size());
+    for (size_t idx : ctx.rev_order) {
+        if (!ctx.need_func[idx] || ctx.sim_funcs[idx].is_extern) {
             continue;
         }
-        const FuncScheduleSpec &spec = tree.funcs[idx];
         virtual_clone_cnames[idx] = emit_virtual_clone_decls_cpp(
-            spec, func_cnames[idx], sim_funcs[idx].is_extern,
-            name_to_pos, func_cnames, used_identifiers, body_out);
+            ctx.tree.funcs[idx], ctx.func_cnames[idx], ctx.sim_funcs[idx].is_extern,
+            ctx.name_to_pos, ctx.func_cnames, ctx.used_identifiers, body_out);
+    }
+    return virtual_clone_cnames;
+}
+
+// Pass 1 for one Func: storage layout, rfactor, loop reshaping, bindings, and guards.
+std::string emit_pass1_func(EmitContext &ctx, size_t idx) {
+    const FuncScheduleSpec &spec = ctx.tree.funcs[idx];
+    SimFunc &sf = ctx.sim_funcs[idx];
+    const std::string &fc = ctx.func_cnames[idx];
+    std::ostringstream func_out;
+
+    const std::vector<std::string> func_storage_chain =
+        build_func_storage_chain_cpp(spec, sf, ctx.target, ctx.vars);
+    bool stage0_merged_storage = false;
+
+    if (!sf.is_extern) {
+        for (const auto &st : spec.stages) {
+            SimStage *sim_st = sf.find_stage(st.stage_index);
+            if (!sim_st) {
+                continue;
+            }
+            const std::string stage_expr = (st.stage_index == 0) ?
+                                               fc :
+                                               (fc + ".update(" + std::to_string(st.stage_index - 1) + ")");
+            emit_stage_rfactor_cpp(spec, st, sf, *sim_st, fc, stage_expr, ctx.target, ctx.vars, func_out);
+
+            std::vector<std::string> chain;
+            if (st.stage_index == 0 && !stage0_merged_storage) {
+                chain = func_storage_chain;
+                stage0_merged_storage = true;
+            }
+            append_stage_reshaping_and_bindings_cpp(
+                spec, st, *sim_st, ctx.name_to_pos, ctx.func_cnames, ctx.tree.funcs, ctx.sim_funcs, ctx.target,
+                ctx.vars, chain);
+            if (!chain.empty()) {
+                func_out << stage_expr;
+                for (const auto &c : chain) {
+                    func_out << "\n    " << c;
+                }
+                func_out << ";\n";
+            }
+        }
+
+        bool any_touched = false;
+        for (const auto &sim_st : sf.stages) {
+            any_touched = any_touched || sim_st.touched;
+        }
+        if (any_touched) {
+            for (auto &sim_st : sf.stages) {
+                if (sim_st.stage_index >= 1 && !sim_st.touched) {
+                    sim_st.touched = true;
+                    func_out << fc << ".update(" << (sim_st.stage_index - 1) << ").unscheduled();\n";
+                }
+            }
+        }
     }
 
+    if (!stage0_merged_storage && !func_storage_chain.empty()) {
+        func_out << fc;
+        for (const auto &c : func_storage_chain) {
+            func_out << "\n    " << c;
+        }
+        func_out << ";\n";
+    }
+    emit_synthesized_guards_cpp(spec, fc, sf.is_output, sf.is_extern, func_out);
+    return func_out.str();
+}
+
+// `spec.reason`, extended with where its buffer is hoisted when Pass 2 emits `.hoist_storage`.
+std::string reason_with_hoist(const EmitContext &ctx, size_t idx) {
+    std::string reason = ctx.tree.funcs[idx].reason;
+    const EmittedHoist h =
+        emitted_hoist(ctx.tree.funcs[idx], ctx.sim_funcs[idx], ctx.name_to_pos, ctx.func_cnames, ctx.sim_funcs);
+    if (!reason.empty() && !h.var.empty()) {
+        reason += " Its buffer is allocated once per " + ctx.func_cnames[h.func_pos] + "." + h.var +
+                  " iteration and reused.";
+    }
+    return reason;
+}
+
+// Pass 1: storage layout, rfactor, loop reshaping, and bindings (reverse topological order).
+// Each Func's reason comment is written once every Func's loop structure is final, so the
+// hoisting it describes is exactly what Pass 2 emits. Returns which Funcs got a comment.
+std::vector<bool> emit_pass1(EmitContext &ctx, std::ostringstream &body_out) {
     std::vector<std::pair<size_t, std::string>> pass1_out;
-    // Pass 1: Storage layout, rfactor, loop reshaping, and bindings (reverse topological order).
-    for (size_t idx : rev_order) {
-        if (!need_func[idx]) {
+    for (size_t idx : ctx.rev_order) {
+        if (!ctx.need_func[idx]) {
             continue;
         }
-        const FuncScheduleSpec &spec = tree.funcs[idx];
-        SimFunc &sf = sim_funcs[idx];
-        const std::string &fc = func_cnames[idx];
-        if (spec.placement == PlacementKind::ComputeInline && !sf.is_output) {
+        if (ctx.tree.funcs[idx].placement == PlacementKind::ComputeInline && !ctx.sim_funcs[idx].is_output) {
             continue;
         }
-        std::ostringstream func_out;
-
-        const std::vector<std::string> func_storage_chain =
-            build_func_storage_chain_cpp(spec, sf, target, vars);
-        bool stage0_merged_storage = false;
-
-        if (!sf.is_extern) {
-            for (const auto &st : spec.stages) {
-                SimStage *sim_st = sf.find_stage(st.stage_index);
-                if (!sim_st) {
-                    continue;
-                }
-                const std::string stage_expr = (st.stage_index == 0) ?
-                                                   fc :
-                                                   (fc + ".update(" + std::to_string(st.stage_index - 1) + ")");
-                emit_stage_rfactor_cpp(spec, st, sf, *sim_st, fc, stage_expr, target, vars, func_out);
-
-                std::vector<std::string> chain;
-                if (st.stage_index == 0 && !stage0_merged_storage) {
-                    chain = func_storage_chain;
-                    stage0_merged_storage = true;
-                }
-                append_stage_reshaping_and_bindings_cpp(
-                    spec, st, *sim_st, name_to_pos, func_cnames, tree.funcs, sim_funcs, target, vars, chain);
-                if (!chain.empty()) {
-                    func_out << stage_expr;
-                    for (const auto &c : chain) {
-                        func_out << "\n    " << c;
-                    }
-                    func_out << ";\n";
-                }
-            }
-
-            bool any_touched = false;
-            for (const auto &sim_st : sf.stages) {
-                any_touched = any_touched || sim_st.touched;
-            }
-            if (any_touched) {
-                for (auto &sim_st : sf.stages) {
-                    if (sim_st.stage_index >= 1 && !sim_st.touched) {
-                        sim_st.touched = true;
-                        func_out << fc << ".update(" << (sim_st.stage_index - 1) << ").unscheduled();\n";
-                    }
-                }
-            }
-        }
-
-        if (!stage0_merged_storage && !func_storage_chain.empty()) {
-            func_out << fc;
-            for (const auto &c : func_storage_chain) {
-                func_out << "\n    " << c;
-            }
-            func_out << ";\n";
-        }
-        emit_synthesized_guards_cpp(spec, fc, sf.is_output, sf.is_extern, func_out);
-        if (!func_out.str().empty()) {
-            pass1_out.emplace_back(idx, func_out.str());
+        std::string text = emit_pass1_func(ctx, idx);
+        if (!text.empty()) {
+            pass1_out.emplace_back(idx, std::move(text));
         }
     }
 
-    // Comments are written once every Func's loop structure is final, so the hoisting they
-    // describe is exactly what Pass 2 emits.
-    auto reason_for = [&](size_t idx) {
-        std::string reason = tree.funcs[idx].reason;
-        const EmittedHoist h = emitted_hoist(tree.funcs[idx], sim_funcs[idx], name_to_pos, func_cnames, sim_funcs);
-        if (!reason.empty() && !h.var.empty()) {
-            reason += " Its buffer is allocated once per " + func_cnames[h.func_pos] + "." + h.var +
-                      " iteration and reused.";
-        }
-        return reason;
-    };
-    std::vector<bool> commented(tree.funcs.size(), false);
+    std::vector<bool> commented(ctx.tree.funcs.size(), false);
     for (const auto &[idx, text] : pass1_out) {
-        commented[idx] = emit_reason_comment(func_cnames[idx], reason_for(idx), body_out);
+        commented[idx] = emit_reason_comment(ctx.func_cnames[idx], reason_with_hoist(ctx, idx), body_out);
         body_out << text;
     }
+    return commented;
+}
 
-    // Pass 2: Placement, hoist_storage, async, and compute_with (reverse topological order).
-    for (size_t idx : rev_order) {
-        if (!need_func[idx]) {
+// Pass 2: placement, hoist_storage, and async (reverse topological order).
+void emit_pass2(EmitContext &ctx, std::vector<bool> &commented, std::ostringstream &body_out) {
+    for (size_t idx : ctx.rev_order) {
+        if (!ctx.need_func[idx]) {
             continue;
         }
         std::ostringstream func_out;
         emit_func_placement_cpp(
-            tree.funcs[idx], sim_funcs[idx], func_cnames[idx],
-            name_to_pos, func_cnames, sim_funcs, target, vars, func_out);
+            ctx.tree.funcs[idx], ctx.sim_funcs[idx], ctx.func_cnames[idx],
+            ctx.name_to_pos, ctx.func_cnames, ctx.sim_funcs, ctx.target, ctx.vars, func_out);
         if (!func_out.str().empty() && !commented[idx]) {
-            commented[idx] = emit_reason_comment(func_cnames[idx], reason_for(idx), body_out);
+            commented[idx] = emit_reason_comment(ctx.func_cnames[idx], reason_with_hoist(ctx, idx), body_out);
         }
         body_out << func_out.str();
     }
+}
 
-    for (size_t idx : rev_order) {
-        if (!need_func[idx]) {
+// Sibling `compute_with` directives (reverse topological order).
+void emit_compute_with(EmitContext &ctx, std::ostringstream &body_out) {
+    for (size_t idx : ctx.rev_order) {
+        if (!ctx.need_func[idx]) {
             continue;
         }
-        const FuncScheduleSpec &spec = tree.funcs[idx];
-        const SimFunc &sf = sim_funcs[idx];
+        const FuncScheduleSpec &spec = ctx.tree.funcs[idx];
+        const SimFunc &sf = ctx.sim_funcs[idx];
         if (spec.placement == PlacementKind::ComputeInline ||
             spec.compute_with_func.empty() ||
             spec.compute_with_var.empty() ||
@@ -1394,40 +1413,83 @@ std::string emit_schedule_source(const ScheduleTree &tree,
             sf.is_extern) {
             continue;
         }
-        auto peer_it = name_to_pos.find(spec.compute_with_func);
-        if (peer_it == name_to_pos.end() ||
-            func_cnames[peer_it->second].empty() ||
-            sim_funcs[peer_it->second].is_extern) {
+        auto peer_it = ctx.name_to_pos.find(spec.compute_with_func);
+        if (peer_it == ctx.name_to_pos.end() ||
+            ctx.func_cnames[peer_it->second].empty() ||
+            ctx.sim_funcs[peer_it->second].is_extern) {
             continue;
         }
         const SimStage *s0 = sf.find_stage(0);
         const bool is_rv = s0 && s0->find_dim(spec.compute_with_var) && s0->find_dim(spec.compute_with_var)->is_rvar;
-        body_out << func_cnames[idx] << "\n    .compute_with(" << func_cnames[peer_it->second]
-                 << ", " << vars.ref(spec.compute_with_var, is_rv);
+        body_out << ctx.func_cnames[idx] << "\n    .compute_with(" << ctx.func_cnames[peer_it->second]
+                 << ", " << ctx.vars.ref(spec.compute_with_var, is_rv);
         if (spec.compute_with_align != LoopAlignStrategy::Auto) {
             body_out << ", " << loop_align_cpp(spec.compute_with_align);
         }
         body_out << ");\n";
     }
+}
 
+// Virtual nodes (`.in()` wrappers and `clone_in` clones), after all base directives.
+void emit_virtual_nodes(EmitContext &ctx,
+                        const std::vector<std::vector<std::string>> &virtual_clone_cnames,
+                        std::ostringstream &body_out) {
     auto resolve_hoist_var = [&](const std::string &anc_name, const std::string &anchor_var) -> std::string {
-        auto it = name_to_pos.find(anc_name);
-        if (it == name_to_pos.end()) {
+        auto it = ctx.name_to_pos.find(anc_name);
+        if (it == ctx.name_to_pos.end()) {
             return anchor_var;
         }
-        return sim_funcs[it->second].resolve_legal_hoist_var(anchor_var);
+        return ctx.sim_funcs[it->second].resolve_legal_hoist_var(anchor_var);
     };
-    for (size_t idx : rev_order) {
-        if (!need_func[idx]) {
+    for (size_t idx : ctx.rev_order) {
+        if (!ctx.need_func[idx]) {
             continue;
         }
         emit_virtual_stage_nodes_cpp(
-            tree.funcs[idx], func_cnames[idx], sim_funcs[idx].is_extern,
-            virtual_clone_cnames[idx], name_to_pos, func_cnames, target, body_out, resolve_hoist_var);
+            ctx.tree.funcs[idx], ctx.func_cnames[idx], ctx.sim_funcs[idx].is_extern,
+            virtual_clone_cnames[idx], ctx.name_to_pos, ctx.func_cnames, ctx.target, body_out, resolve_hoist_var);
+    }
+}
+
+}  // namespace
+
+std::string emit_schedule_source(const ScheduleTree &tree,
+                                 const FuncGraphInfo &dag,
+                                 const Target &target,
+                                 const std::string &summary_comment) {
+    std::ostringstream header_out;
+    emit_summary_header(header_out, summary_comment);
+
+    if (tree.funcs.empty()) {
+        header_out << "(void)pipeline;\n(void)target;\n";
+        return header_out.str();
     }
 
+    EmitContext ctx(tree, dag, target);
+    collect_needed_funcs(ctx);
+
+    std::ostringstream func_decls_out;
+    if (!declare_funcs(ctx, func_decls_out)) {
+        header_out << "(void)pipeline;\n(void)target;\n";
+        return header_out.str();
+    }
+
+    for (size_t idx : ctx.rev_order) {
+        ctx.sim_funcs[idx] = build_initial_sim_func(
+            tree.funcs[idx], ctx.dag_nodes[idx], ctx.func_cnames[idx], ctx.pure_var_accessors, ctx.rvar_accessors);
+    }
+
+    std::ostringstream body_out;
+    emit_inline_summary(ctx, body_out);
+    const std::vector<std::vector<std::string>> virtual_clone_cnames = emit_virtual_clone_decls(ctx, body_out);
+    std::vector<bool> commented = emit_pass1(ctx, body_out);
+    emit_pass2(ctx, commented, body_out);
+    emit_compute_with(ctx, body_out);
+    emit_virtual_nodes(ctx, virtual_clone_cnames, body_out);
+
     std::ostringstream var_decls_out;
-    emit_var_and_rvar_declarations(var_decls_out, vars.ordered_decls, pure_var_accessors, rvar_accessors);
+    emit_var_and_rvar_declarations(var_decls_out, ctx.vars.ordered_decls, ctx.pure_var_accessors,
+                                   ctx.rvar_accessors);
 
     std::ostringstream final_out;
     final_out << header_out.str() << "(void)target;\n"
