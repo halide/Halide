@@ -23,7 +23,8 @@ using std::map;
 using std::string;
 using std::vector;
 
-// Count the number of producers of a particular func.
+// Count the most producers of a particular func on any one path through the
+// Stmt. The two branches of an if, e.g. two specializations, are separate paths.
 class CountProducers : public IRVisitor {
     const std::string &name;
 
@@ -33,6 +34,17 @@ class CountProducers : public IRVisitor {
         } else {
             IRVisitor::visit(op);
         }
+    }
+
+    void visit(const IfThenElse *op) override {
+        int before = count;
+        op->then_case.accept(this);
+        int then_count = count;
+        count = before;
+        if (op->else_case.defined()) {
+            op->else_case.accept(this);
+        }
+        count = std::max(count, then_count);
     }
 
     using IRVisitor::visit;
@@ -442,38 +454,67 @@ public:
     bool result = false;
 };
 
+// Finds the widest vectorized loop that the coordinate of an access to a Func
+// along a candidate fold dimension depends on, directly or through lets. Such
+// an access spans that many consecutive coordinates, which can wrap around the
+// fold and turn a dense vector access into a gather or scatter. Ordinary
+// allocations therefore aren't folded along that dimension unless the
+// schedule asks for it. Allocations in registers are still folded, with the
+// factor rounded up to a multiple of the width, so that register rotation can
+// move whole vectors.
 class VectorAccessOfFoldedDim : public IRVisitor {
     using IRVisitor::visit;
+
+    int lanes_of(const Expr &e) const {
+        int l = 0;
+        visit_with(e, [&](auto *, const Variable *op) {
+            if (const int *v = vector_lanes.find(op->name)) {
+                l = std::max(l, *v);
+            }
+        });
+        return l;
+    }
 
     void visit(const Provide *op) override {
         if (op->name == func) {
             internal_assert(dim < (int)op->args.size());
-            if (expr_uses_vars(op->args[dim], vector_vars)) {
-                result = true;
-            }
-        } else {
-            IRVisitor::visit(op);
+            lanes = std::max(lanes, lanes_of(op->args[dim]));
         }
+        IRVisitor::visit(op);
     }
 
     void visit(const Call *op) override {
         if (op->name == func &&
             op->call_type == Call::Halide) {
             internal_assert(dim < (int)op->args.size());
-            if (expr_uses_vars(op->args[dim], vector_vars)) {
-                result = true;
-            }
-        } else {
-            IRVisitor::visit(op);
+            lanes = std::max(lanes, lanes_of(op->args[dim]));
         }
+        IRVisitor::visit(op);
+    }
+
+    std::optional<int64_t> as_constant(const Expr &e) const {
+        return as_const_int(simplify(substitute(constants, e)));
     }
 
     template<typename LetOrLetStmt>
     void visit_let(const LetOrLetStmt *op) {
         op->value.accept(this);
-        bool is_vec = expr_uses_vars(op->value, vector_vars);
-        ScopedBinding<> bind(is_vec, vector_vars, op->name);
+        int l = lanes_of(op->value);
+        ScopedBinding<int> bind(l > 0, vector_lanes, op->name, l);
+        auto c = op->value.type() == Int(32) ? as_constant(op->value) : std::nullopt;
+        auto old = constants.find(op->name);
+        Expr old_value = old == constants.end() ? Expr() : old->second;
+        if (c) {
+            constants[op->name] = (int)*c;
+        } else {
+            constants.erase(op->name);
+        }
         op->body.accept(this);
+        if (old_value.defined()) {
+            constants[op->name] = old_value;
+        } else {
+            constants.erase(op->name);
+        }
     }
 
     void visit(const Let *op) override {
@@ -485,17 +526,23 @@ class VectorAccessOfFoldedDim : public IRVisitor {
     }
 
     void visit(const For *op) override {
-        ScopedBinding<> bind(op->for_type == ForType::Vectorized,
-                             vector_vars, op->name);
+        int l = 0;
+        if (op->for_type == ForType::Vectorized) {
+            auto e = as_constant(op->extent());
+            l = e ? (int)*e : 1;
+        }
+        ScopedBinding<int> bind(l > 0, vector_lanes, op->name, l);
         IRVisitor::visit(op);
     }
 
-    Scope<> vector_vars;
+    Scope<int> vector_lanes;
+    std::map<string, Expr> constants;
     const string &func;
     int dim;
 
 public:
-    bool result = false;
+    // The widest vectorized loop the accesses along dim depend on, or zero.
+    int lanes = 0;
     VectorAccessOfFoldedDim(const string &func, int dim)
         : func(func), dim(dim) {
     }
@@ -530,6 +577,56 @@ class AttemptStorageFoldingOfFunction : public IRMutator {
         return op;
     }
 
+    // Both branches of an if that each produce the func, e.g. two
+    // specializations, share one allocation, so they must fold it identically.
+    Stmt visit(const IfThenElse *op) override {
+        if (!op->else_case.defined() ||
+            count_producers(op->then_case, func.name()) == 0 ||
+            count_producers(op->else_case, func.name()) == 0) {
+            return IRMutator::visit(op);
+        }
+        vector<Fold> before = std::move(dims_folded);
+        bool marker_before = found_sliding_marker;
+
+        dims_folded.clear();
+        Stmt then_case = mutate(op->then_case);
+        vector<Fold> then_folds = std::move(dims_folded);
+        bool then_marker = found_sliding_marker;
+
+        dims_folded.clear();
+        found_sliding_marker = marker_before;
+        Stmt else_case = mutate(op->else_case);
+        vector<Fold> else_folds = std::move(dims_folded);
+
+        auto same_folds = [](const vector<Fold> &a, const vector<Fold> &b) {
+            auto key = [](const vector<Fold> &folds) {
+                map<int, Expr> m;
+                for (const Fold &f : folds) {
+                    m.emplace(f.dim, f.factor);
+                }
+                return m;
+            };
+            map<int, Expr> ka = key(a), kb = key(b);
+            return ka.size() == kb.size() &&
+                   std::equal(ka.begin(), ka.end(), kb.begin(),
+                              [](const auto &x, const auto &y) {
+                                  return x.first == y.first && can_prove(x.second == y.second);
+                              });
+        };
+
+        dims_folded = std::move(before);
+        if (!same_folds(then_folds, else_folds)) {
+            debug(3) << "Not folding " << func.name()
+                     << " because the branches of an if would fold it differently\n";
+            found_sliding_marker = marker_before;
+            return op;
+        }
+        found_sliding_marker |= then_marker;
+        dims_folded.insert(dims_folded.end(), then_folds.begin(), then_folds.end());
+        dims_folded.insert(dims_folded.end(), else_folds.begin(), else_folds.end());
+        return IfThenElse::make(op->condition, then_case, else_case);
+    }
+
     Stmt visit(const Block *op) override {
         Stmt first = mutate(op->first);
         if (found_sliding_marker) {
@@ -553,8 +650,29 @@ class AttemptStorageFoldingOfFunction : public IRMutator {
         Stmt stmt;
         Stmt body = op->body;
 
-        Box provided = box_provided(body, func.name());
-        Box required = box_required(body, func.name());
+        // A footprint that depends on a condition on the loop variable, such
+        // as a sliding window's warm-up guard, isn't monotonic, so take the
+        // union of both sides of any such condition. A condition that also
+        // involves an inner loop's variable instead bounds that loop.
+        Scope<> inner_loops;
+        Stmt unconditional = mutate_with(
+            body,
+            [&](auto *self, const For *op_for) {
+                ScopedBinding<> bind(inner_loops, op_for->name);
+                return self->visit_base(op_for);
+            },
+            [&](auto *self, const IfThenElse *op_if) {
+                Stmt then_case = self->mutate(op_if->then_case);
+                Stmt else_case = self->mutate(op_if->else_case);
+                if (!expr_uses_var(op_if->condition, op->name) ||
+                    expr_uses_vars(op_if->condition, inner_loops)) {
+                    return IfThenElse::make(op_if->condition, then_case, else_case);
+                }
+                return else_case.defined() ? Block::make(then_case, else_case) : then_case;
+            });
+
+        Box provided = box_provided(unconditional, func.name());
+        Box required = box_required(unconditional, func.name());
         // For storage folding, we don't care about conditional reads.
         required.used = Expr();
         Box box = box_union(provided, required);
@@ -565,9 +683,6 @@ class AttemptStorageFoldingOfFunction : public IRMutator {
 
         Scope<Interval> bounds;
         bounds.push(op->name, Interval(op->min, op->max));
-
-        Scope<Interval> steady_bounds;
-        steady_bounds.push(op->name, Interval(simplify(op->min + 1), op->max));
 
         HasExternConsumer has_extern_consumer(func.name());
         body.accept(&has_extern_consumer);
@@ -580,8 +695,12 @@ class AttemptStorageFoldingOfFunction : public IRMutator {
                 continue;
             }
 
-            Expr min = simplify(common_subexpression_elimination(box[dim].min));
-            Expr max = simplify(common_subexpression_elimination(box[dim].max));
+            // Deliberately not CSE'd independently. Doing that gives the min
+            // and the max divergent let bindings for the same subexpression,
+            // which stops the terms they have in common from cancelling when
+            // we take their difference below.
+            Expr min = simplify(remove_likelies(box[dim].min));
+            Expr max = simplify(remove_likelies(box[dim].max));
 
             if (is_const(min) || is_const(max)) {
                 debug(3) << "\nNot considering folding " << func.name()
@@ -612,14 +731,28 @@ class AttemptStorageFoldingOfFunction : public IRMutator {
             Expr loop_var = Variable::make(Int(32), op->name);
             Expr steady_state = (op->min < loop_var);
 
-            Expr min_steady = simplify(substitute(steady_state, const_true(), min), steady_bounds);
-            Expr max_steady = simplify(substitute(steady_state, const_true(), max), steady_bounds);
-            Expr min_initial = simplify(substitute(steady_state, const_false(), min), bounds);
-            Expr max_initial = simplify(substitute(steady_state, const_false(), max), bounds);
-            Expr extent_initial = simplify(substitute(loop_var, op->min, max_initial - min_initial + 1), bounds);
-            Expr extent_steady = simplify(max_steady - min_steady + 1, steady_bounds);
-            Expr extent = Max::make(extent_initial, extent_steady);
-            extent = simplify(common_subexpression_elimination(extent), bounds);
+            // Take the difference before CSE, so that the terms the two ends
+            // have in common cancel rather than being hidden behind lets.
+            Expr diff = max - min;
+            Expr extent_expr = (Max::make(substitute(steady_state, const_true(), diff),
+                                          substitute(steady_state, const_false(), diff)) +
+                                1);
+            Expr extent = simplify(common_subexpression_elimination(extent_expr), bounds);
+
+            // The simplifier can't cancel promises across the two ends of a
+            // clamped index, so also try without them, and take whichever
+            // bounds more tightly. A promise can be the only thing bounding an
+            // index.
+            Expr no_promises = remove_promises(extent_expr);
+            if (!no_promises.same_as(extent_expr)) {
+                Expr stripped =
+                    simplify(common_subexpression_elimination(no_promises), bounds);
+                Expr a = find_constant_bound(extent, Direction::Upper, bounds);
+                Expr b = find_constant_bound(stripped, Direction::Upper, bounds);
+                if (b.defined() && (!a.defined() || can_prove(b < a))) {
+                    extent = stripped;
+                }
+            }
 
             const string &arg = func.args()[dim];
             if (storage_arg_was_split(func, arg)) {
@@ -659,20 +792,35 @@ class AttemptStorageFoldingOfFunction : public IRMutator {
             bool can_fold_forwards = false, can_fold_backwards = false;
 
             if (!explicit_only) {
-                // We can't clobber data that will be read later. If
-                // async, the producer can't un-release slots in the
-                // circular buffer.
-                can_fold_forwards = (is_monotonic(min, op->name) == Monotonic::Increasing);
-                can_fold_backwards = (is_monotonic(max, op->name) == Monotonic::Decreasing);
+                // We can't clobber data that will be read later.
+                // Either end advancing is enough. The footprint always fits
+                // in extent values, so if the max advances then everything
+                // below max - extent + 1 is outside every future footprint and
+                // is dead, and if the min advances then everything below it is
+                // dead. Either way the live values occupy extent distinct
+                // residues, and the other end is free to wander backwards
+                // within the window without aliasing anything live.
+                can_fold_forwards = (is_monotonic(min, op->name) == Monotonic::Increasing) ||
+                                    (is_monotonic(max, op->name) == Monotonic::Increasing);
+                can_fold_backwards = (is_monotonic(max, op->name) == Monotonic::Decreasing) ||
+                                     (is_monotonic(min, op->name) == Monotonic::Decreasing);
                 if (func.schedule().async()) {
                     // Our semaphore acquire primitive can't take
                     // negative values, so we can't un-acquire slots
                     // in the circular buffer.
                     can_fold_forwards &= (is_monotonic(max_provided, op->name) == Monotonic::Increasing);
                     can_fold_backwards &= (is_monotonic(min_provided, op->name) == Monotonic::Decreasing);
-                    // We need to be able to analyze the required footprint to know how much to release
-                    can_fold_forwards &= min_required.defined();
-                    can_fold_backwards &= max_required.defined();
+                    // We need to be able to analyze the required footprint to
+                    // know how much to release, and the amount released each
+                    // iteration can't be negative either. Checking the ends
+                    // above isn't enough for this, because either one alone
+                    // may satisfy it. The amount acquired is derived from
+                    // max_provided alone, which is why only that end is
+                    // checked just above.
+                    can_fold_forwards &= min_required.defined() &&
+                                         is_monotonic(min_required, op->name) == Monotonic::Increasing;
+                    can_fold_backwards &= max_required.defined() &&
+                                          is_monotonic(max_required, op->name) == Monotonic::Decreasing;
                 }
             }
 
@@ -731,10 +879,8 @@ class AttemptStorageFoldingOfFunction : public IRMutator {
                     // Can't do much with this dimension
                     if (!explicit_only) {
                         debug(3) << "Not folding because loop min or max not monotonic in the loop variable\n"
-                                 << "min_initial = " << min_initial << "\n"
-                                 << "min_steady = " << min_steady << "\n"
-                                 << "max_initial = " << max_initial << "\n"
-                                 << "max_steady = " << max_steady << "\n";
+                                 << "min = " << min << "\n"
+                                 << "max = " << max << "\n";
                     } else {
                         debug(3) << "Not folding because there is no explicit storage folding factor\n";
                     }
@@ -765,10 +911,15 @@ class AttemptStorageFoldingOfFunction : public IRMutator {
                 Expr max_extent = find_constant_bound(extent, Direction::Upper, scope);
                 scope.pop(op->name);
 
+                // A power of two makes the modulus cheap. A fold in registers
+                // is indexed by constants instead, so rounding up would only
+                // waste registers.
+                bool exact = func.schedule().memory_type() == MemoryType::Register;
                 const int max_fold = 1024;
                 auto const_max_extent = as_const_int(max_extent);
                 if (const_max_extent && *const_max_extent <= max_fold) {
-                    factor = static_cast<int>(next_power_of_two(*const_max_extent));
+                    factor = exact ? static_cast<int>(*const_max_extent) :
+                                     static_cast<int>(next_power_of_two(*const_max_extent));
                 } else {
                     // Try a little harder to find a bounding power of two
                     int e = max_fold * 2;
@@ -776,6 +927,17 @@ class AttemptStorageFoldingOfFunction : public IRMutator {
                     while (e > 0 && can_prove(extent <= e / 2)) {
                         success = true;
                         e /= 2;
+                    }
+                    if (success && exact) {
+                        int lo = e / 2 + 1;
+                        while (lo < e) {
+                            int mid = (lo + e) / 2;
+                            if (can_prove(extent <= mid)) {
+                                e = mid;
+                            } else {
+                                lo = mid + 1;
+                            }
+                        }
                     }
                     if (success) {
                         factor = e;
@@ -794,7 +956,17 @@ class AttemptStorageFoldingOfFunction : public IRMutator {
             if (!explicit_factor.defined()) {
                 VectorAccessOfFoldedDim vector_access_of_folded_dim{func.name(), dim};
                 body.accept(&vector_access_of_folded_dim);
-                if (vector_access_of_folded_dim.result) {
+                int lanes = vector_access_of_folded_dim.lanes;
+                if (func.schedule().memory_type() == MemoryType::Register) {
+                    // Folded registers get rotated so that every access has
+                    // constant indices. A multiple of the vector width lets
+                    // the rotation move whole vectors.
+                    if (lanes > 1) {
+                        auto f = as_const_int(factor);
+                        internal_assert(f);
+                        factor = (int)(((*f + lanes - 1) / lanes) * lanes);
+                    }
+                } else if (lanes > 0) {
                     user_warning
                         << "Not folding Func " << func.name() << " along dimension " << func.args()[dim]
                         << " because there is vectorized access to that Func in that dimension and "
@@ -920,7 +1092,8 @@ class AttemptStorageFoldingOfFunction : public IRMutator {
 
         // Attempt to fold an inner loop. This will bail out if it encounters a
         // ProducerConsumer node for the func, or if it hits a sliding window
-        // marker.
+        // marker. A marker only stops the search within its own loop body.
+        ScopedValue<bool> restore_marker(found_sliding_marker);
         body = mutate(body);
 
         stmt = op->with(op->min, op->max, body);

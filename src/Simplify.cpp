@@ -718,27 +718,6 @@ Stmt Simplify::ScopedFact::substitute_facts(const Stmt &s) {
 
 namespace {
 
-// Intersect acc with d, reporting whether the result would be empty rather than
-// constructing it. make_intersection asserts on an empty result, and empty means
-// the facts contradict each other, which means this code is unreachable. We
-// don't try to exploit that here; we just decline to tighten any further.
-bool intersect_if_nonempty(ConstantInterval &acc, const ConstantInterval &d) {
-    ConstantInterval result = acc;
-    if (d.min_defined && (!result.min_defined || d.min > result.min)) {
-        result.min = d.min;
-        result.min_defined = true;
-    }
-    if (d.max_defined && (!result.max_defined || d.max < result.max)) {
-        result.max = d.max;
-        result.max_defined = true;
-    }
-    if (result.min_defined && result.max_defined && result.min > result.max) {
-        return false;
-    }
-    acc = result;
-    return true;
-}
-
 // What the shape of the two sides says about (a - b) on its own, with no facts
 // involved: a min is at most either of its operands, and a max is at least
 // either of them. Only the immediate operands are inspected, so this stays a
@@ -815,7 +794,7 @@ ConstantInterval Simplify::known_linear_difference(const BaseExprNode *a, int64_
     } else if (coeff_a == 1 && coeff_b == 1) {
         // The structural heuristic is about (a - b) alone; it doesn't
         // generalize to a scaled combination.
-        intersect_if_nonempty(result, structural_difference(a, b));
+        result.intersect_if_nonempty(structural_difference(a, b));
     }
 
     if (!result.is_single_point() && !known_bounds.empty()) {
@@ -865,7 +844,7 @@ ConstantInterval Simplify::known_linear_difference(const BaseExprNode *a, int64_
                     if (num_holes < max_holes) {
                         holes[num_holes++] = d.min;
                     }
-                } else if (!intersect_if_nonempty(result, d)) {
+                } else if (!result.intersect_if_nonempty(d)) {
                     break;
                 }
             }
@@ -915,6 +894,72 @@ bool Simplify::known_min_diff(const BaseExprNode *a, int64_t ca, const BaseExprN
 
 bool Simplify::known_max_diff(const BaseExprNode *a, int64_t ca, const BaseExprNode *b, int64_t cb, int64_t *result) {
     ConstantInterval bounds = known_linear_difference(a, ca, b, cb);
+    if (bounds.max_defined) {
+        *result = bounds.max;
+        return true;
+    }
+    return false;
+}
+
+ConstantInterval Simplify::known_mod_bounds(const BaseExprNode *a, int64_t modulus) {
+    if (modulus == 0 || modulus == INT64_MIN ||
+        !a->type.is_scalar() || !no_overflow_int(a->type)) {
+        return ConstantInterval::everything();
+    }
+    const int64_t d = modulus < 0 ? -modulus : modulus;
+
+    ExprInfo mod_info;
+    mod_info.bounds = ConstantInterval(0, d - 1);
+    mod_info.alignment = modulus_remainder(Expr(a), let_var_alignment()) % d;
+    mod_info.trim_bounds_using_alignment();
+    if (mod_info.bounds.is_single_point()) {
+        return mod_info.bounds;
+    }
+
+    // Narrow with known constant bounds on a when available without building IR,
+    // peeling affine constant ops (Add/Sub/Mul/Div) via peel_affine_term.
+    const BaseExprNode *base = a;
+    int64_t coeff = 1, offset = 0, denom = 1;
+    ConstantInterval err = ConstantInterval::single_point(0);
+    peel_affine_term(base, coeff, offset, denom, err);
+
+    ConstantInterval base_bounds;
+    if (base->node_type == IRNodeType::Variable) {
+        if (const ExprInfo *b = find_bounds_and_alignment_info(((const Variable *)base)->name)) {
+            base_bounds = b->bounds;
+        }
+    } else if (base->node_type == IRNodeType::Mod) {
+        if (auto inner_m = as_const_int(((const Mod *)base)->b);
+            inner_m && *inner_m != 0 && *inner_m != INT64_MIN) {
+            const int64_t inner_d = *inner_m < 0 ? -*inner_m : *inner_m;
+            base_bounds = ConstantInterval(0, inner_d - 1);
+        }
+    }
+
+    if (base_bounds.is_bounded()) {
+        ConstantInterval a_bounds = solve_scaled_bound(base_bounds * coeff + offset + err, denom);
+        if (a_bounds.is_bounded() &&
+            div_imp(a_bounds.min, d) == div_imp(a_bounds.max, d)) {
+            mod_info.bounds.intersect_if_nonempty(
+                ConstantInterval(mod_imp(a_bounds.min, d), mod_imp(a_bounds.max, d)));
+            mod_info.trim_bounds_using_alignment();
+        }
+    }
+
+    return mod_info.bounds;
+}
+
+bool Simplify::known_min_mod(const BaseExprNode *a, int64_t modulus, int64_t *result) {
+    ConstantInterval bounds = known_mod_bounds(a, modulus);
+    if (bounds.min_defined) {
+        *result = bounds.min;
+        return true;
+    }
+    return false;
+}
+
+bool Simplify::known_max_mod(const BaseExprNode *a, int64_t modulus, int64_t *result) {
+    ConstantInterval bounds = known_mod_bounds(a, modulus);
     if (bounds.max_defined) {
         *result = bounds.max;
         return true;

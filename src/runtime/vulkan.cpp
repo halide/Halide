@@ -633,7 +633,7 @@ WEAK int halide_vulkan_copy_to_host(void *user_context, halide_buffer_t *halide_
     MemoryRequest request = {0};
     request.size = halide_buffer->size_in_bytes();
     request.properties.usage = MemoryUsage::TransferDst;
-    request.properties.caching = MemoryCaching::UncachedCoherent;
+    request.properties.caching = MemoryCaching::CachedCoherent;  // The host reads it.
     request.properties.visibility = MemoryVisibility::DeviceToHost;
 
     // allocate a new region for staging the transfer
@@ -870,7 +870,7 @@ WEAK int halide_vulkan_buffer_copy(void *user_context, struct halide_buffer_t *s
 
             // NOTE: We may re-use this buffer so enable both src and dst
             request.properties.usage = MemoryUsage::TransferSrcDst;
-            request.properties.caching = MemoryCaching::UncachedCoherent;
+            request.properties.caching = MemoryCaching::CachedCoherent;  // The host reads it.
             request.properties.visibility = MemoryVisibility::DeviceToHost;
 
             // allocate a new region
@@ -1508,6 +1508,7 @@ WEAK halide_device_interface_impl_t vulkan_device_interface_impl = {
     halide_vulkan_device_release_crop,
     halide_vulkan_wrap_vk_buffer,
     halide_vulkan_detach_vk_buffer,
+    nullptr,
 };
 
 WEAK halide_device_interface_t vulkan_device_interface = {

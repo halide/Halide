@@ -431,33 +431,50 @@ llvm::DataLayout get_data_layout_for_target(Target target) {
 
 }  // namespace
 
-namespace Internal {
-
 namespace {
 
-std::optional<llvm::VersionTuple> get_os_version_constraint(const llvm::Triple &triple) {
+struct OSVersionResolution {
+    std::optional<llvm::VersionTuple> version;
+    std::optional<llvm::VersionTuple> clamped_from;
+};
+
+OSVersionResolution resolve_os_version_constraint(const Target &target, const llvm::Triple &triple) {
+    const Target::OSVersion requested_os = Internal::resolve_requested_min_os_version(target);
+
     if (!triple.isOSBinFormatMachO()) {
-        return std::nullopt;
+        return {};
     }
 
-    // These version constraints track the minimum deployment targets
-    // supported by the latest Xcode version, which is currently 26.2.
-    // See the table here: https://developer.apple.com/support/xcode/
-    if (triple.isMacOSX() && triple.isX86()) {
-        return llvm::VersionTuple(11, 0, 0);
+    const llvm::VersionTuple min_supported = triple.getMinimumSupportedOSVersion();
+
+    if (!requested_os.empty()) {
+        const llvm::VersionTuple requested(requested_os.major_version,
+                                           requested_os.minor_version,
+                                           requested_os.patch_version);
+        if (!min_supported.empty() && requested < min_supported) {
+            return {min_supported, requested};
+        }
+        return {requested, std::nullopt};
     }
 
-    if (triple.isiOS()) {
-        return llvm::VersionTuple(15, 0, 0);
+    const Target::OSVersion default_ver = Internal::default_min_os_version(target.os);
+    if (!default_ver.empty()) {
+        const llvm::VersionTuple default_tuple(default_ver.major_version,
+                                               default_ver.minor_version,
+                                               default_ver.patch_version);
+        if (!min_supported.empty() && default_tuple < min_supported) {
+            return {min_supported, std::nullopt};
+        }
+        return {default_tuple, std::nullopt};
     }
 
-    llvm::VersionTuple t = triple.getMinimumSupportedOSVersion();
-    return t.empty() ? std::nullopt : std::make_optional(t);
+    if (!min_supported.empty()) {
+        return {min_supported, std::nullopt};
+    }
+    return {};
 }
 
-}  // namespace
-
-llvm::Triple get_triple_for_target(const Target &target) {
+llvm::Triple build_base_triple(const Target &target) {
     llvm::Triple triple;
 
     if (target.arch == Target::X86) {
@@ -504,7 +521,19 @@ llvm::Triple get_triple_for_target(const Target &target) {
         } else {
             user_assert(target.bits == 64) << "Target bits must be 32 or 64\n";
 #ifdef WITH_AARCH64
-            triple.setArch(llvm::Triple::aarch64);
+            if (target.has_feature(Target::ARM64e) || target.has_feature(Target::ARM64eX1)) {
+                // TODO: Use AArch64SubArch_arm64e_x1 for ARM64eX1 once minimum
+                // supported LLVM has full AArch64SubArch_arm64e_x1 codegen/MC
+                // support. AArch64SubArch_arm64e_x1 does not exist in LLVM 22,
+                // and in LLVM 23-24 Triple::isArm64e() returns false for it
+                // (disabling Darwin arm64e PAC ABI lowering) while
+                // MachObjectWriter::writeHeader() omits the versioned ptrauth
+                // ABI bit. Until then, compile_llvm_module_to_object() stamps
+                // the versioned arm64e.x1 Mach-O cpusubtype (0x8000000c).
+                triple.setArch(llvm::Triple::aarch64, llvm::Triple::AArch64SubArch_arm64e);
+            } else {
+                triple.setArch(llvm::Triple::aarch64);
+            }
 #else
             user_error << "AArch64 llvm target not enabled in this build of Halide\n";
 #endif
@@ -539,7 +568,9 @@ llvm::Triple get_triple_for_target(const Target &target) {
         } else if (target.os == Target::MacOS) {
             triple.setVendor(llvm::Triple::Apple);
             triple.setOS(llvm::Triple::MacOSX);
-            triple.setArchName("arm64");
+            if (!target.has_feature(Target::ARM64e) && !target.has_feature(Target::ARM64eX1)) {
+                triple.setArchName("arm64");
+            }
         } else if (target.os == Target::NoOS) {
             // For bare-metal environments
 
@@ -604,10 +635,37 @@ llvm::Triple get_triple_for_target(const Target &target) {
         triple.setEnvironment(llvm::Triple::Simulator);
     }
 
+    return triple;
+}
+
+llvm::Triple get_triple_for_module(const Target &target) {
+    llvm::Triple triple = build_base_triple(target);
+    const OSVersionResolution res = resolve_os_version_constraint(target, triple);
+    if (res.clamped_from) {
+        user_warning << "Requested minimum OS version " << res.clamped_from->getAsString()
+                     << " for target " << target.to_string()
+                     << " is lower than the minimum supported by this architecture ("
+                     << res.version->getAsString() << "); clamping to "
+                     << res.version->getAsString() << ".\n";
+    }
+    if (res.version) {
+        // llvm::Triple determines the version by parsing the OSName.
+        triple.setOSName((triple.getOSName() + res.version->getAsString()).str());
+    }
+    return triple;
+}
+
+}  // namespace
+
+namespace Internal {
+
+llvm::Triple get_triple_for_target(const Target &target) {
+    llvm::Triple triple = build_base_triple(target);
+
     // Setting a minimum OS version here enables LLVM to include platform
     // metadata in the MachO object file. Without this, Xcode 15's ld
     // issues warnings about missing the "platform load command".
-    if (auto version = get_os_version_constraint(triple)) {
+    if (auto version = resolve_os_version_constraint(target, triple).version) {
         // llvm::Triple determines the version by parsing the OSName.
         triple.setOSName((triple.getOSName() + version->getAsString()).str());
     }
@@ -636,7 +694,7 @@ void convert_weak_to_linkonce(llvm::GlobalValue &gv) {
 void link_modules(std::vector<std::unique_ptr<llvm::Module>> &modules, Target t,
                   bool allow_stripping_all_weak_functions = false) {
     llvm::DataLayout data_layout = get_data_layout_for_target(t);
-    llvm::Triple triple = Internal::get_triple_for_target(t);
+    llvm::Triple triple = get_triple_for_module(t);
 
     // Set the layout and triple on the modules before linking, so
     // llvm doesn't complain while combining them.

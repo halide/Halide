@@ -708,6 +708,61 @@ void check_vectors() {
     check(ramp(x * 16 + 14, 1, 4) / broadcast(16, 4),
           ramp(x * 16 + 14, 1, 4) / broadcast(16, 4));
 
+    // The same holds when the base's alignment is only known from its
+    // ExprInfo, e.g. for a sum of products, or for a variable with known
+    // alignment.
+    check(ramp(x * 32 + y * 16, 1, 4) / broadcast(64, 4),
+          broadcast((x * 32 + y * 16) / 64, 4));
+    check(ramp(x * 32 + y * 16, 2, 8) / broadcast(64, 8),
+          broadcast((x * 32 + y * 16) / 64, 8));
+    check(ramp(x * 32 + y * 16 + 3, -1, 4) / broadcast(64, 4),
+          broadcast((x * 32 + y * 16 + 3) / 64, 4));
+    check(ramp(x * 32 + y * 16, 1, 4) / broadcast(-64, 4),
+          broadcast((x * 32 + y * 16) / -64, 4));
+    check(ramp(x * 64 + (y % 2) * 16 + ((y % 4) / 2) * 32, 1, 4) / broadcast(128, 4),
+          broadcast((((y % 4) / 2) * 32 + (x * 64 + (y % 2) * 16)) / 128, 4));
+    {
+        Scope<ModulusRemainder> alignment;
+        alignment.push("x", ModulusRemainder(16, 12));
+        check(ramp(x, 1, 4) / broadcast(16, 4), broadcast(x / 16, 4), alignment);
+        check(ramp(x, 1, 5) / broadcast(16, 5), ramp(x, 1, 5) / broadcast(16, 5), alignment);
+    }
+    // ... but not when some lane crosses into a neighboring multiple.
+    check(ramp(x * 32 + y * 16 + 1, -1, 4) / broadcast(64, 4),
+          ramp(x * 32 + y * 16 + 1, -1, 4) / broadcast(64, 4));
+    check(ramp(x * 32 + y * 16 + 13, 1, 4) / broadcast(64, 4),
+          ramp(x * 32 + y * 16 + 13, 1, 4) / broadcast(64, 4));
+
+    // And the analogous Mod cases (without crossing a multiple vs crossing).
+    check(ramp(x * 32 + y * 16, 1, 4) % broadcast(64, 4),
+          ramp((x * 32 + y * 16) % 64, 1, 4));
+    check(ramp(x * 32 + y * 16 + 3, -1, 4) % broadcast(64, 4),
+          ramp((x * 32 + y * 16 + 3) % 64, -1, 4));
+    check(ramp(x * 32 + y * 16, 1, 4) % broadcast(-64, 4),
+          ramp((x * 32 + y * 16) % -64, 1, 4));
+    {
+        Scope<ModulusRemainder> alignment;
+        alignment.push("x", ModulusRemainder(16, 12));
+        check(ramp(x, 1, 4) % broadcast(16, 4), ramp(12, 1, 4), alignment);
+        check(ramp(x, 1, 5) % broadcast(16, 5), ramp(x, 1, 5) % broadcast(16, 5), alignment);
+    }
+    {
+        Scope<Interval> bounds;
+        bounds.push("x", Interval(16, 28));
+        check_in_bounds(ramp(x, 1, 4) % broadcast(16, 4), ramp(x % 16, 1, 4), bounds);
+        check_in_bounds(ramp(x, 1, 5) % broadcast(16, 5), ramp(x, 1, 5) % broadcast(16, 5), bounds);
+        check_in_bounds(ramp(x + 1, 1, 3) % broadcast(16, 3), ramp((x + 1) % 16, 1, 3), bounds);
+        check_in_bounds(ramp(x + 1, 1, 4) % broadcast(16, 4), ramp(x + 1, 1, 4) % broadcast(16, 4), bounds);
+        bounds.push("y", Interval(16, 19));
+        check_in_bounds(ramp(y * 4 + 2, 1, 4) % broadcast(32, 4), ramp((y * 4 + 2) % 32, 1, 4), bounds);
+        check_in_bounds(ramp(y * 4 + 2, 1, 18) % broadcast(32, 18), ramp((y * 4 + 2) % 32, 1, 18), bounds);
+        check_in_bounds(ramp(y * 4 + 2, 1, 19) % broadcast(32, 19), ramp(y * 4 + 2, 1, 19) % broadcast(32, 19), bounds);
+    }
+    check(ramp(x * 32 + y * 16 + 1, -1, 4) % broadcast(64, 4),
+          ramp(x * 32 + y * 16 + 1, -1, 4) % broadcast(64, 4));
+    check(ramp(x * 32 + y * 16 + 13, 1, 4) % broadcast(64, 4),
+          ramp(x * 32 + y * 16 + 13, 1, 4) % broadcast(64, 4));
+
     // Any linear combination of simple ramps and broadcasts should
     // reduce to a single ramp or broadcast.
     std::mt19937 rng(0);
@@ -1233,6 +1288,34 @@ void check_bounds() {
     // The condition c0 == c1 + c2 is necessary; these must not fire.
     check(min(max(x, 3), max(y, -1) + 5), min(max(x, 3), max(y, -1) + 5));
     check(max(min(x, 3), min(y, -1) + 5), max(min(x, 3), min(y, -1) + 5));
+
+    // A min or max with one side of a select that is offset from the other
+    // operand is known on that side.
+    check(min(x, select(y < z, x + -2, w)), select(y < z, x + -2, min(w, x)));
+    check(min(x, select(y < z, x + 2, w)), select(y < z, x, min(w, x)));
+    check(max(x, select(y < z, x + -2, w)), select(y < z, x, max(w, x)));
+    check(max(x, select(y < z, x + 2, w)), select(y < z, x + 2, max(w, x)));
+
+    // Nested mins and maxes where one term is an offset of another
+    check(min(min(x + -2, y), x), min(x + -2, y));
+    check(min(min(x + 2, y), x), min(x, y));
+    check(max(max(x + 2, y), x), max(x + 2, y));
+    check(max(max(x + -2, y), x), max(x, y));
+
+    // A min of two maxes, one of which is never greater than the other
+    check(min(max(x + -2, y), max(x, y) + 1), max(x + -2, y));
+    check(min(max(x + -4, y), max(x + -2, y) + 1), max(x + -4, y));
+    check(min(max(x + 2, y), max(x, y) + -1), max(x, y) + -1);
+    check(max(min(x + 2, y), min(x, y) + -1), min(x + 2, y));
+    check(max(min(x + 4, y), min(x + 2, y) + -1), min(x + 4, y));
+    check(max(min(x + -2, y), min(x, y) + 1), min(x, y) + 1);
+    // Neither max dominates; these must not fire.
+    check(min(max(x + 2, y), max(x, y) + 1), min(max(x + 2, y), max(x, y) + 1));
+    check(max(min(x + -2, y), min(x, y) + -1), max(min(x + -2, y), min(x, y) + -1));
+
+    // A comparison against a select whose sides give the same answer
+    check(select(w < z, y, min(y, x)) < x + -2, y < x + -2);
+    check(x + 2 < select(w < z, y, max(y, x)), x < y + -2);
     check(max(x + 1, y) - max(x, y - 1), 1);
     check(min(x + 1, y) - min(y - 1, x), 1);
     check(max(x + 1, y) - max(y - 1, x), 1);
@@ -2552,6 +2635,18 @@ void check_unreachable() {
           Evaluate::make(unreachable()));
     check(For::make("i", 0, x, ForType::Serial, Partition::Auto, DeviceAPI::None, Evaluate::make(unreachable())),
           Evaluate::make(0));
+
+    // Facts that contradict the bounds of a sum or difference make it
+    // unreachable. The facts about the pair have to come first, or the
+    // comparison itself would already fold to false.
+    Var z("z");
+    check_with_assumptions(max(z - x, y) / 2, unreachable(), {z <= x, 0 <= z, x <= -1});
+    check_with_assumptions(max(x + z * 5, y) / 2, unreachable(), {x > z * -5, x <= -1, z <= 0});
+
+    // An unreachable value in a require only means the requirement fails.
+    Expr r = Call::make(Int(32), Call::require, {0 < x, unreachable(), Expr("msg")}, Call::PureIntrinsic);
+    check(Block::make(not_no_op(r), not_no_op(y)),
+          Block::make(not_no_op(r), not_no_op(y)));
 }
 
 void check_facts() {

@@ -11,9 +11,34 @@ std::string target_repr(const Target &t) {
     return o.str();
 }
 
+std::string os_version_repr(const Target::OSVersion &v) {
+    std::ostringstream o;
+    o << "<halide.TargetOSVersion " << (v.empty() ? "empty" : v.to_string()) << ">";
+    return o.str();
+}
+
 }  // namespace
 
 void define_target(py::module_ &m) {
+    py::class_<Target::OSVersion>(m, "TargetOSVersion")
+        .def(py::init<>())
+        .def(py::init<int, int, int>(),
+             py::arg("major_version"), py::arg("minor_version") = 0, py::arg("patch_version") = 0)
+        .def_rw("major_version", &Target::OSVersion::major_version)
+        .def_rw("minor_version", &Target::OSVersion::minor_version)
+        .def_rw("patch_version", &Target::OSVersion::patch_version)
+        .def("empty", &Target::OSVersion::empty)
+        .def("__bool__", [](const Target::OSVersion &v) { return !v.empty(); })
+        .def("__repr__", &os_version_repr)
+        .def("__str__", &Target::OSVersion::to_string)
+        .def("to_string", &Target::OSVersion::to_string)
+        .def("__eq__", [](const Target::OSVersion &a, const Target::OSVersion *b) { return b && a == *b; })
+        .def("__ne__", [](const Target::OSVersion &a, const Target::OSVersion *b) { return !b || a != *b; })
+        .def("__lt__", [](const Target::OSVersion &a, const Target::OSVersion &b) { return a < b; })
+        .def("__le__", [](const Target::OSVersion &a, const Target::OSVersion &b) { return a <= b; })
+        .def("__gt__", [](const Target::OSVersion &a, const Target::OSVersion &b) { return a > b; })
+        .def("__ge__", [](const Target::OSVersion &a, const Target::OSVersion &b) { return a >= b; });
+
     // Disambiguate some ambiguous methods
     int (Target::*natural_vector_size_method)(const Type &t) const = &Target::natural_vector_size;
     bool (Target::*supports_type1_method)(const Type &t) const = &Target::supports_type;
@@ -35,6 +60,7 @@ void define_target(py::module_ &m) {
             .def_rw("arch", &Target::arch)
             .def_rw("bits", &Target::bits)
             .def_rw("processor_tune", &Target::processor_tune)
+            .def_rw("min_os_version", &Target::min_os_version)
 
             .def("__repr__", &target_repr)
             .def("__str__", &Target::to_string)
@@ -48,6 +74,7 @@ void define_target(py::module_ &m) {
             .def("set_features", &Target::set_features, py::arg("features"), py::arg("value") = true)
             .def("with_feature", &Target::with_feature, py::arg("feature"))
             .def("without_feature", &Target::without_feature, py::arg("feature"))
+            .def("with_min_os_version", &Target::with_min_os_version, py::arg("version"))
             .def("has_gpu_feature", &Target::has_gpu_feature)
             .def("supports_type", supports_type1_method, py::arg("type"))
             .def("supports_type", supports_type2_method, py::arg("type"), py::arg("device"))

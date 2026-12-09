@@ -517,12 +517,18 @@ default, the number of cores on the host is used.)
 
 `HL_TRACE_FILE=...` specifies a binary target file to dump tracing data into
 (ignored unless at least one `trace_` feature is enabled in the target). The
-output can be parsed programmatically by starting from the code in
-`utils/HalideTraceViz.cpp`.
+output can be visualized with `tools/halidoscope`, or parsed programmatically by
+starting from the code in `util/HalideTraceDump.cpp`.
 
 `HL_CACHE_DIR=...` enables the opt-in generator compile cache, restoring a
 generator's previously emitted artifacts instead of recompiling when its inputs
 are unchanged. See [Generator cache](doc/GeneratorCache.md).
+
+`IPHONEOS_DEPLOYMENT_TARGET=...` and `MACOSX_DEPLOYMENT_TARGET=...` configure
+the minimum iOS and macOS deployment target versions encoded into Mach-O object
+files when the target does not explicitly specify a version suffix on the OS
+name (e.g. `arm-64-ios14.0`, `arm-64-macos13.5`). An explicit OS version in the
+target string takes precedence over these environment variables.
 
 # Further references
 

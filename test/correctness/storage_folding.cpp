@@ -142,19 +142,29 @@ int main(int argc, char **argv) {
     {
         Func f, g;
 
-        f(x, y, c) = x;
+        f(x, y, c) = x + y + c;
         g(x, y, c) = f(x - 1, y + 1, c) + f(x, y - 1, c);
         f.store_root().compute_at(g, x);
         g.specialize(g.output_buffer().width() > 4).vectorize(x, 4);
 
-        // Make sure that storage folding doesn't happen if there are
-        // multiple producers of the folded buffer.
+        // Each specialization produces f, and both fold it the same way.
 
         Buffer<int> im = g.realize({100, 1000, 3});
 
-        size_t expected_size = 101 * 1002 * 3 * sizeof(int);
+        size_t expected_size = 101 * 4 * sizeof(int);
         if (!check_expected_mallocs({expected_size})) {
             return 1;
+        }
+        for (int c = 0; c < im.channels(); c++) {
+            for (int y = 0; y < im.height(); y++) {
+                for (int x = 0; x < im.width(); x++) {
+                    int correct = 2 * (x + y + c) - 1;
+                    if (im(x, y, c) != correct) {
+                        printf("im(%d, %d, %d) = %d instead of %d\n", x, y, c, im(x, y, c), correct);
+                        return 1;
+                    }
+                }
+            }
         }
     }
 
@@ -167,15 +177,37 @@ int main(int argc, char **argv) {
         g.specialize(g.output_buffer().width() > 4).vectorize(x, 4);
 
         // Make sure that explicit storage folding happens, even if
-        // there are multiple producers of the folded buffer. Note the
-        // automatic storage folding refused to fold this (the case
-        // above).
+        // there are multiple producers of the folded buffer.
 
         Buffer<int> im = g.realize({100, 1000});
 
         size_t expected_size = 101 * 3 * sizeof(int);
         if (!check_expected_mallocs({expected_size})) {
             return 1;
+        }
+    }
+
+    {
+        Func f, g;
+
+        f(x, y) = x + y;
+        g(x, y) = f(x - 1, y + 1) + f(x, y - 1);
+        f.store_root().compute_at(g, y).fold_storage(y, 3);
+        g.specialize(g.output_buffer().width() > 4).vectorize(x, 4);
+
+        // As above, but taking the unspecialized branch, which must also
+        // be folded. The output is tall enough that indexing the folded
+        // allocation without folding would run far out of bounds.
+
+        Buffer<int> im = g.realize({4, 100000});
+        for (int y = 0; y < im.height(); y++) {
+            for (int x = 0; x < im.width(); x++) {
+                int correct = 2 * (x + y) - 1;
+                if (im(x, y) != correct) {
+                    printf("im(%d, %d) = %d instead of %d\n", x, y, im(x, y), correct);
+                    return 1;
+                }
+            }
         }
     }
 

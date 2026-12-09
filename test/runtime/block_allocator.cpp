@@ -138,6 +138,34 @@ int main(int argc, char **argv) {
         HALIDE_CHECK(user_context, get_allocated_system_memory() == 0);
     }
 
+    // Regression: the initial region has to span exactly the block, so that no
+    // region derived from it reaches past the end of the block.
+    {
+        BlockResource block_resource = {};
+        block_resource.memory.size = 500;  // not a multiple of nearest_multiple
+        block_resource.memory.properties.nearest_multiple = 8;
+        allocate_block(user_context, &block_resource.memory);
+        RegionAllocator::MemoryAllocators allocators = {
+            system_allocator, {allocate_region, deallocate_region, nullptr}};
+        RegionAllocator *instance = RegionAllocator::create(user_context, &block_resource, allocators);
+
+        HALIDE_CHECK(user_context, block_resource.regions != nullptr);
+        HALIDE_CHECK(user_context, block_resource.regions->memory.allocation.offset == 0);
+        HALIDE_CHECK(user_context, block_resource.regions->memory.allocation.size == block_resource.memory.size);
+
+        MemoryRequest request = {};
+        request.size = 100;
+        MemoryRegion *region = instance->reserve(user_context, request);
+        check_region(user_context, region);
+        HALIDE_CHECK(user_context,
+                     (region->allocation.offset + region->allocation.size) <= block_resource.memory.size);
+
+        RegionAllocator::destroy(user_context, instance);
+        deallocate_block(user_context, &block_resource.memory);
+        HALIDE_CHECK(user_context, allocated_region_memory == 0);
+        HALIDE_CHECK(user_context, get_allocated_system_memory() == 0);
+    }
+
     // test region allocator class interface
     {
         // Use custom conform allocation request callbacks

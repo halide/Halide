@@ -152,18 +152,24 @@ function(add_halide_generator TARGET)
         else ()
             add_executable(${TARGET} ${ARG_SOURCES})
             add_executable(${gen} ALIAS ${TARGET})
-            list(LENGTH Halide_CMAKE_TARGET num_platforms)
-            if (
-                APPLE
-                AND num_platforms GREATER 1
-                AND Halide_HOST_TARGET MATCHES "^(arm|x86)-64-macos$"
-            )
-                _Halide_set_osx_arch("${TARGET}" "${Halide_HOST_TARGET}")
-            endif ()
 
             if (NOT TARGET Halide::Generator)
                 find_package(HalideCompiler REQUIRED)
             endif ()
+
+            list(LENGTH Halide_CMAKE_TARGET num_platforms)
+            get_property(is_imported TARGET Halide::Generator PROPERTY IMPORTED)
+            if (
+                APPLE
+                AND (num_platforms GREATER 1
+                    OR (is_imported
+                        AND CMAKE_SYSTEM_NAME STREQUAL "Darwin"
+                        AND NOT Halide_CMAKE_TARGET STREQUAL Halide_HOST_TARGET))
+                AND Halide_HOST_TARGET MATCHES "^(arm|x86)-64-macos(-arm64e(_x1)?)?$"
+            )
+                _Halide_set_osx_arch("${TARGET}" "${Halide_HOST_TARGET}")
+            endif ()
+
             target_link_libraries(${TARGET} PRIVATE Halide::Generator ${ARG_LINK_LIBRARIES})
 
             _Halide_place_dll(${TARGET})
@@ -592,9 +598,13 @@ endfunction()
 
 function(_Halide_set_osx_arch TARGET TRIPLE)
     if (APPLE)
-        if (TRIPLE STREQUAL "arm-64-macos" OR TRIPLE STREQUAL "arm-64-osx")
+        if (TRIPLE MATCHES "^arm-64-(macos|osx|ios)([0-9]+(\\.[0-9]+)*)?$")
             set_property(TARGET "${TARGET}" PROPERTY OSX_ARCHITECTURES "arm64")
-        elseif (TRIPLE STREQUAL "x86-64-macos" OR TRIPLE STREQUAL "x86-64-osx")
+        elseif (TRIPLE MATCHES "^arm-64-(macos|osx|ios)([0-9]+(\\.[0-9]+)*)?-arm64e$")
+            set_property(TARGET "${TARGET}" PROPERTY OSX_ARCHITECTURES "arm64e")
+        elseif (TRIPLE MATCHES "^arm-64-(macos|osx|ios)([0-9]+(\\.[0-9]+)*)?-arm64e_x1$")
+            set_property(TARGET "${TARGET}" PROPERTY OSX_ARCHITECTURES "arm64e.x1")
+        elseif (TRIPLE MATCHES "^x86-64-(macos|osx|ios)([0-9]+(\\.[0-9]+)*)?$")
             set_property(TARGET "${TARGET}" PROPERTY OSX_ARCHITECTURES "x86_64")
         else ()
             message(FATAL_ERROR "Could not set OSX_ARCHITECTURES for ${TRIPLE}")
@@ -744,6 +754,10 @@ function(add_halide_library TARGET)
             endforeach ()
         endforeach ()
     endforeach ()
+    foreach (os IN ITEMS ios macos osx)
+        list(APPEND features_args "FEATURES[arm-64-${os}-arm64e]")
+        list(APPEND features_args "FEATURES[arm-64-${os}-arm64e_x1]")
+    endforeach ()
 
     set(options C_BACKEND GRADIENT_DESCENT)
     set(oneValueArgs
@@ -850,8 +864,6 @@ function(add_halide_library TARGET)
         set(ARG_USE_RUNTIME "${TARGET}.runtime")
     elseif (NOT TARGET ${ARG_USE_RUNTIME})
         message(FATAL_ERROR "Invalid runtime target ${ARG_USE_RUNTIME}")
-    else ()
-        _Halide_add_targets_to_runtime(${ARG_USE_RUNTIME} TARGETS ${ARG_TARGETS})
     endif ()
 
     ##
@@ -942,6 +954,8 @@ function(add_halide_library TARGET)
         set(OUT_${output} "")
     endforeach ()
 
+    _Halide_cmake_deployment_target(cmake_min_os "${common_triple}" "${is_crosscompiling}")
+
     list(LENGTH Halide_CMAKE_TARGET num_platforms)
     if (common_triple STREQUAL "cmake" AND num_platforms GREATER 1)
         set(merged_base "")
@@ -959,6 +973,7 @@ function(add_halide_library TARGET)
 
             list(TRANSFORM targets_arch APPEND "-${ARG_FEATURES}")
             list(TRANSFORM targets_arch REPLACE "-$" "")
+            _Halide_apply_min_os(targets_arch "${cmake_min_os}" ${targets_arch})
 
             set(slice_args "")
             if (NOT merged_base AND NOT ARG_C_BACKEND)
@@ -997,6 +1012,7 @@ function(add_halide_library TARGET)
         if (ARG_FEATURES)
             list(TRANSFORM ARG_TARGETS APPEND "-${ARG_FEATURES}")
         endif ()
+        _Halide_apply_min_os(ARG_TARGETS "${cmake_min_os}" ${ARG_TARGETS})
 
         # Appends to OUT_c_header, OUT_<extra-output>, etc.
         _Halide_library_from_generator(
@@ -1042,9 +1058,20 @@ function(_Halide_validate_multitarget OUT_TRIPLE)
     set(triple "")
     set(all_features "")
     foreach (target IN LISTS ARGN)
-        if (target MATCHES "^(host|cmake|[^-]+-[^-]+-[^-]+)(-[^-]+)*$")
+        if (target MATCHES "^(host|cmake|[^-]+-[^-]+-[^-]+)((-[^-]+)*)$")
             set(this_triple "${CMAKE_MATCH_1}")
-            list(APPEND all_features ${CMAKE_MATCH_2})
+            set(rest "${CMAKE_MATCH_2}")
+            if (this_triple MATCHES "^arm-64-(macos|osx|ios)([0-9]+(\\.[0-9]+)*)?$")
+                if (rest MATCHES "-arm64e_x1($|-)")
+                    string(APPEND this_triple "-arm64e_x1")
+                    string(REGEX REPLACE "-arm64e_x1($|-)" "\\1" rest "${rest}")
+                    string(REGEX REPLACE "-arm64e($|-)" "\\1" rest "${rest}")
+                elseif (rest MATCHES "-arm64e($|-)")
+                    string(APPEND this_triple "-arm64e")
+                    string(REGEX REPLACE "-arm64e($|-)" "\\1" rest "${rest}")
+                endif ()
+            endif ()
+            list(APPEND all_features ${rest})
             if (NOT triple)
                 set(triple "${this_triple}")
             elseif (NOT this_triple STREQUAL triple)
@@ -1059,15 +1086,15 @@ function(_Halide_validate_multitarget OUT_TRIPLE)
 
     list(LENGTH Halide_CMAKE_TARGET num_platforms)
     if (num_platforms GREATER 1)
-        if (NOT all_features STREQUAL "")
+        if (triple STREQUAL "host" AND "${Halide_HOST_TARGET}" IN_LIST Halide_CMAKE_TARGET)
+            set(triple "cmake")
+        endif ()
+        if (triple STREQUAL "cmake" AND NOT all_features STREQUAL "")
             message(
                 FATAL_ERROR "Multiarch builds cannot include features in the target list. "
                 "Use FEATURES[arch] instead. "
                 "Halide_CMAKE_TARGET=${Halide_CMAKE_TARGET} and saw TARGETS ${ARGN}."
             )
-        endif ()
-        if (triple STREQUAL "host" AND "${Halide_HOST_TARGET}" IN_LIST Halide_CMAKE_TARGET)
-            set(triple "cmake")
         endif ()
     endif ()
 
@@ -1271,6 +1298,8 @@ function(add_halide_runtime RT)
         "$<LIST:TRANSFORM,${target_list},REPLACE,-(user_context|no_asserts|no_bounds_query|no_runtime|profile),>"
     )
 
+    _Halide_cmake_deployment_target(cmake_min_os "${common_triple}" "${is_crosscompiling}")
+
     if (is_crosscompiling)
         set(GEN_OUTS "${output_prefix}${ARG_FILE_BASE_NAME}${static_library_extension}")
         add_custom_command(
@@ -1298,8 +1327,24 @@ function(add_halide_runtime RT)
             set(base_rt "")
             set(arch_rt "")
             foreach (triple IN LISTS Halide_CMAKE_TARGET)
-                set(arch_target_list "$<LIST:TRANSFORM,${target_list},REPLACE,cmake,${triple}>")
-                set(arch_target_list "$<FILTER:${arch_target_list},INCLUDE,^${triple}>")
+                _Halide_apply_min_os(triple_with_min_os "${cmake_min_os}" "${triple}")
+                string(REGEX
+                    REPLACE "^([^-]+-[^-]+-(macos|osx|ios))($|-)"
+                    "\\1([0-9]+([.][0-9]+)*)?\\3"
+                    triple_pattern
+                    "${triple}"
+                )
+                set(arch_target_list
+                    "$<LIST:TRANSFORM,${target_list},REPLACE,cmake,${triple_with_min_os}>"
+                )
+                set(arch_target_list
+                    "$<FILTER:${arch_target_list},INCLUDE,^${triple_pattern}($|-)>"
+                )
+                if (NOT triple MATCHES "-arm64e(_x1)?$")
+                    set(arch_target_list "$<FILTER:${arch_target_list},EXCLUDE,-arm64e(_x1)?($|-)>")
+                elseif (NOT triple MATCHES "-arm64e_x1$")
+                    set(arch_target_list "$<FILTER:${arch_target_list},EXCLUDE,-arm64e_x1($|-)>")
+                endif ()
 
                 if (NOT base_rt)
                     set(this_rt "${RT}")
@@ -1327,7 +1372,12 @@ function(add_halide_runtime RT)
 
             _Halide_lipo(TARGET "${base_rt}" INPUTS ${arch_rt} OVERWRITE)
         else ()
-            set(target_list "$<LIST:TRANSFORM,${target_list},REPLACE,cmake,${Halide_CMAKE_TARGET}>")
+            _Halide_apply_min_os(
+                cmake_target_with_min_os "${cmake_min_os}" "${Halide_CMAKE_TARGET}"
+            )
+            set(target_list
+                "$<LIST:TRANSFORM,${target_list},REPLACE,cmake,${cmake_target_with_min_os}>"
+            )
             add_custom_command(
                 OUTPUT "${output_prefix}${ARG_FILE_BASE_NAME}${object_extension}"
                 COMMAND
@@ -1354,16 +1404,62 @@ function(add_halide_runtime RT)
     endif ()
 
     if (NOT ARG_NO_DEFAULT_TARGETS)
-        _Halide_add_targets_to_runtime("${RT}" TARGETS ${ARG_TARGETS})
+        _Halide_apply_min_os(rt_default_targets "${cmake_min_os}" ${ARG_TARGETS})
+        _Halide_add_targets_to_runtime("${RT}" TARGETS ${rt_default_targets})
     endif ()
 endfunction()
 
+function(_Halide_cmake_deployment_target OUT_VER COMMON_TRIPLE IS_CROSSCOMPILING)
+    set(result "")
+    if (APPLE AND CMAKE_SYSTEM_NAME MATCHES "^(Darwin|iOS)$" AND CMAKE_OSX_DEPLOYMENT_TARGET)
+        if (NOT IS_CROSSCOMPILING OR COMMON_TRIPLE IN_LIST Halide_CMAKE_TARGET)
+            string(STRIP "${CMAKE_OSX_DEPLOYMENT_TARGET}" result)
+        endif ()
+    endif ()
+    set("${OUT_VER}" "${result}" PARENT_SCOPE)
+endfunction()
+
+function(_Halide_apply_min_os OUT_TARGETS MIN_OS)
+    if (NOT MIN_OS)
+        set("${OUT_TARGETS}" ${ARGN} PARENT_SCOPE)
+        return()
+    endif ()
+
+    if (CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+        set(cmake_os "macos")
+    elseif (CMAKE_SYSTEM_NAME STREQUAL "iOS")
+        set(cmake_os "ios")
+    else ()
+        set("${OUT_TARGETS}" ${ARGN} PARENT_SCOPE)
+        return()
+    endif ()
+
+    set(updated "")
+    foreach (t IN LISTS ARGN)
+        if (t MATCHES "(^|-)(macos|osx|ios)[0-9]+(\\.[0-9]+)*($|-)" OR t MATCHES "^cmake($|-)")
+            list(APPEND updated "${t}")
+        elseif (t MATCHES "^[^-]+-[^-]+-(macos|osx|ios)($|-)")
+            string(REGEX REPLACE "^([^-]+-[^-]+-(macos|osx|ios))($|-)" "\\1${MIN_OS}\\3" t "${t}")
+            list(APPEND updated "${t}")
+        elseif (t MATCHES "^host($|-)")
+            list(APPEND updated "${t}-${cmake_os}${MIN_OS}")
+        else ()
+            list(APPEND updated "${t}")
+        endif ()
+    endforeach ()
+    set("${OUT_TARGETS}" ${updated} PARENT_SCOPE)
+endfunction()
+
 function(_Halide_is_crosscompiling OUT_XC triple)
-    if (triple MATCHES "host")
+    if (triple STREQUAL "host")
         set(triple "${Halide_HOST_TARGET}")
     endif ()
 
-    if (triple MATCHES "cmake" OR triple IN_LIST Halide_CMAKE_TARGET)
+    string(REGEX
+        REPLACE "^([^-]+-[^-]+-(macos|osx|ios))[0-9]+(\\.[0-9]+)*" "\\1" triple "${triple}"
+    )
+
+    if (triple STREQUAL "cmake" OR triple STREQUAL "${Halide_CMAKE_TARGET}")
         set("${OUT_XC}" 0 PARENT_SCOPE)
     else ()
         set("${OUT_XC}" 1 PARENT_SCOPE)
@@ -1470,7 +1566,7 @@ function(_Halide_targets_to_apple_platform OUT_PLATFORM)
     endif ()
 
     set(os "${CMAKE_MATCH_1}")
-    if (NOT os STREQUAL "ios")
+    if (NOT os MATCHES "^ios([0-9]+(\\.[0-9]+)*)?$")
         message(
             FATAL_ERROR "Unsupported Apple OS '${os}' in target '${first_target}'. "
             "add_halide_xcframework currently supports iOS targets only."

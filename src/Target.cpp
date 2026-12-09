@@ -261,6 +261,15 @@ Target calculate_host_target() {
 
 #ifdef __APPLE__
     detection = CpuDetect::detect_arm_features(ops, host_arm_arch);
+#if defined(__arm64e__)
+    // ACLE __ARM_FEATURE_PAC_DEFAULT bit 3 (0x8) indicates PC-diversified
+    // return-address signing (+pc / FEAT_PAuth_LR).
+#if defined(__arm64e_x1__) || (defined(__ARM_FEATURE_PAUTH_LR) && defined(__ARM_FEATURE_PAC_DEFAULT) && ((__ARM_FEATURE_PAC_DEFAULT & (1 << 3)) != 0))
+    initial_features.push_back(Target::ARM64eX1);
+#else
+    initial_features.push_back(Target::ARM64e);
+#endif
+#endif
 #endif  // __APPLE__
 
 #ifdef __linux__
@@ -472,16 +481,30 @@ const std::map<std::string, Target::OS> os_name_map = {
     {"wasmrt", Target::WebAssemblyRuntime},
     {"freebsd", Target::FreeBSD}};
 
-bool lookup_os(const std::string &tok, Target::OS &result) {
-    auto os_iter = os_name_map.find(tok);
-    if (os_iter != os_name_map.end()) {
-        result = os_iter->second;
-        if (tok == "osx") {
-            user_warning << "\"osx\" is a deprecated alias for \"macos\" in Halide target strings and will be removed in a future release.\n";
-        }
-        return true;
+bool lookup_os(const std::string &tok, Target::OS &os_result, Target::OSVersion &ver_result) {
+    // Split an optional trailing version starting at the first digit (e.g. "ios14.0", "macos13.5").
+    size_t ver_start = 0;
+    while (ver_start < tok.size() && (tok[ver_start] < '0' || tok[ver_start] > '9')) {
+        ++ver_start;
     }
-    return false;
+    const std::string os_name = tok.substr(0, ver_start);
+    auto os_iter = os_name_map.find(os_name);
+    if (os_iter == os_name_map.end()) {
+        return false;
+    }
+    Target::OSVersion parsed_ver;
+    if (ver_start < tok.size()) {
+        if (os_iter->second == Target::OSUnknown ||
+            !Target::OSVersion::parse(tok.substr(ver_start), parsed_ver)) {
+            return false;
+        }
+    }
+    os_result = os_iter->second;
+    ver_result = parsed_ver;
+    if (os_name == "osx") {
+        user_warning << "\"osx\" is a deprecated alias for \"macos\" in Halide target strings and will be removed in a future release.\n";
+    }
+    return true;
 }
 
 // Keep this list in sync in HalideGeneratorHelpers.cmake
@@ -663,6 +686,8 @@ const std::map<std::string, Target::Feature> feature_name_map = {
     {"x86apx", Target::X86APX},
     {"simulator", Target::Simulator},
     {"no_metadata", Target::NoMetadata},
+    {"arm64e", Target::ARM64e},
+    {"arm64e_x1", Target::ARM64eX1},
     // NOTE: When adding features to this map, be sure to update PyEnums.cpp as well.
 };
 
@@ -685,6 +710,25 @@ int parse_vector_bits(const std::string &tok) {
         }
     }
     return -1;
+}
+
+bool parse_version_component(const std::string &s, size_t start, size_t end, int max_val, int &out) {
+    if (start >= end) {
+        return false;
+    }
+    int val = 0;
+    for (size_t i = start; i < end; ++i) {
+        const char c = s[i];
+        if (c < '0' || c > '9') {
+            return false;
+        }
+        val = val * 10 + (c - '0');
+        if (val > max_val) {
+            return false;
+        }
+    }
+    out = val;
+    return true;
 }
 
 void set_sanitizer_bits(Target &t) {
@@ -729,6 +773,13 @@ Target get_jit_target_from_environment() {
             << "HL_JIT_TARGET must match the host OS, architecture, and bit width.\n"
             << "HL_JIT_TARGET was " << target << ". "
             << "Host is " << host.to_string() << ".\n";
+        auto pac_abi = [](const Target &x) {
+            return x.has_feature(Target::ARM64eX1) ? 2 : (x.has_feature(Target::ARM64e) ? 1 : 0);
+        };
+        user_assert(Internal::WasmModule::can_jit_target(t) || pac_abi(t) == pac_abi(host))
+            << "HL_JIT_TARGET must match the host arm64e pointer authentication ABI.\n"
+            << "HL_JIT_TARGET was " << target << ". "
+            << "Host is " << host.to_string() << ".\n";
         user_assert(!t.has_feature(Target::NoBoundsQuery))
             << "The Halide JIT requires the use of bounds query, but HL_JIT_TARGET was specified with no_bounds_query: " << target;
         set_sanitizer_bits(t);
@@ -754,6 +805,7 @@ bool merge_string(Target &t, const std::string &target) {
     for (size_t i = 0; i < tokens.size(); i++) {
         const string &tok = tokens[i];
         Target::Feature feature;
+        Target::OSVersion os_ver;
         int vector_bits;
 
         if (tok == "host") {
@@ -774,11 +826,12 @@ bool merge_string(Target &t, const std::string &target) {
                 return false;
             }
             arch_specified = true;
-        } else if (lookup_os(tok, t.os)) {
+        } else if (lookup_os(tok, t.os, os_ver)) {
             if (os_specified) {
                 return false;
             }
             os_specified = true;
+            t.min_os_version = os_ver;
         } else if (lookup_processor(tok, t.processor_tune)) {
             if (processor_specified) {
                 return false;
@@ -834,7 +887,8 @@ bool merge_string(Target &t, const std::string &target) {
         // to allow for roundtripping the string for default Target() ctor.
         if (!(arch_specified && t.arch == Target::ArchUnknown) ||
             !(os_specified && t.os == Target::OSUnknown) ||
-            features_specified) {
+            features_specified ||
+            !t.min_os_version.empty()) {
             return false;
         }
     }
@@ -879,7 +933,7 @@ void bad_target_string(const std::string &target) {
                << "Expected format is arch-bits-os-processor-feature1-feature2-...\n"
                << "Where arch is: " << architectures << ".\n"
                << "bits is either 32 or 64.\n"
-               << "os is: " << oses << ".\n"
+               << "os is: " << oses << " (macos and ios accept an optional version suffix, e.g. ios15.0, macos13.5).\n"
                << "processor is: " << processors << ".\n"
                << "\n"
                << "If arch, bits, or os are omitted, they default to the host.\n"
@@ -903,12 +957,28 @@ void do_check_bad(const Target &t, const std::initializer_list<Target::Feature> 
     }
 }
 
+void validate_min_os_version(const Target &t) {
+    if (t.min_os_version.empty()) {
+        return;
+    }
+    user_assert(t.os == Target::IOS || t.os == Target::MacOS)
+        << "Target min_os_version is only supported on iOS and macOS. (" << t << ")\n";
+    user_assert(t.min_os_version.major_version >= 1 && t.min_os_version.major_version <= 65535 &&
+                t.min_os_version.minor_version >= 0 && t.min_os_version.minor_version <= 255 &&
+                t.min_os_version.patch_version >= 0 && t.min_os_version.patch_version <= 255)
+        << "Invalid Target min_os_version: " << t.min_os_version.major_version << "."
+        << t.min_os_version.minor_version << "." << t.min_os_version.patch_version
+        << ". (" << t << ")\n";
+}
+
 }  // namespace
 
 void Target::validate_features() const {
     // Note that the features don't have to be exhaustive, but enough to avoid obvious mistakes is good.
     if (arch == X86) {
         do_check_bad(*this, {
+                                ARM64e,
+                                ARM64eX1,
                                 ARMDotProd,
                                 ARMFp16,
                                 ARMv7s,
@@ -956,6 +1026,8 @@ void Target::validate_features() const {
                             });
     } else if (arch == WebAssembly) {
         do_check_bad(*this, {
+                                ARM64e,
+                                ARM64eX1,
                                 ARMDotProd,
                                 ARMFp16,
                                 ARMv7s,
@@ -1024,7 +1096,103 @@ void Target::validate_features() const {
         << "Target feature sme2 requires exactly one SME_SVL feature.\n";
     user_assert(has_feature(SME2) || num_sme_svl_features == 0)
         << "Target features SME_SVL128, SME_SVL256, SME_SVL512, SME_SVL1024, and SME_SVL2048 require target feature sme2.\n";
+
+    if (has_feature(ARM64e)) {
+        user_assert(arch == ARM && bits == 64 && (os == IOS || os == MacOS))
+            << "Target feature arm64e requires 64-bit ARM on iOS or macOS. (" << *this << ")\n";
+        user_assert(!has_feature(Simulator))
+            << "Target feature arm64e cannot be combined with simulator. (" << *this << ")\n";
+    }
+    if (has_feature(ARM64eX1)) {
+        user_assert(arch == ARM && bits == 64 && (os == IOS || os == MacOS))
+            << "Target feature arm64e_x1 requires 64-bit ARM on iOS or macOS. (" << *this << ")\n";
+        user_assert(!has_feature(Simulator))
+            << "Target feature arm64e_x1 cannot be combined with simulator. (" << *this << ")\n";
+    }
+    validate_min_os_version(*this);
 }
+
+std::string Target::OSVersion::to_string() const {
+    if (empty()) {
+        return "";
+    }
+    std::string result = std::to_string(major_version) + "." + std::to_string(minor_version);
+    if (patch_version != 0) {
+        result += "." + std::to_string(patch_version);
+    }
+    return result;
+}
+
+bool Target::OSVersion::parse(const std::string &s, OSVersion &result) {
+    if (s.empty()) {
+        return false;
+    }
+    int parts[3] = {0, 0, 0};
+    constexpr int max_vals[3] = {65535, 255, 255};
+    int part_idx = 0;
+    size_t start = 0;
+    while (true) {
+        if (part_idx >= 3) {
+            return false;
+        }
+        const size_t dot = s.find('.', start);
+        const size_t end = (dot == std::string::npos) ? s.size() : dot;
+        if (!parse_version_component(s, start, end, max_vals[part_idx], parts[part_idx])) {
+            return false;
+        }
+        ++part_idx;
+        if (dot == std::string::npos) {
+            break;
+        }
+        start = dot + 1;
+    }
+    if (parts[0] < 1) {
+        return false;
+    }
+    result = OSVersion(parts[0], parts[1], parts[2]);
+    return true;
+}
+
+namespace Internal {
+
+Target::OSVersion default_min_os_version(Target::OS os) {
+    // These version constraints track the minimum deployment targets
+    // supported by the latest Xcode version, which is currently 26.2.
+    // See the table here: https://developer.apple.com/support/xcode/
+    if (os == Target::MacOS) {
+        return Target::OSVersion(11, 0, 0);
+    }
+    if (os == Target::IOS) {
+        return Target::OSVersion(15, 0, 0);
+    }
+    return Target::OSVersion();
+}
+
+Target::OSVersion resolve_requested_min_os_version(const Target &target) {
+    if (!target.min_os_version.empty()) {
+        validate_min_os_version(target);
+        return target.min_os_version;
+    }
+    const char *env_var = nullptr;
+    if (target.os == Target::IOS) {
+        env_var = "IPHONEOS_DEPLOYMENT_TARGET";
+    } else if (target.os == Target::MacOS) {
+        env_var = "MACOSX_DEPLOYMENT_TARGET";
+    }
+    if (env_var != nullptr) {
+        const std::string env_val = get_env_variable(env_var);
+        if (!env_val.empty()) {
+            Target::OSVersion parsed;
+            user_assert(Target::OSVersion::parse(env_val, parsed))
+                << "Invalid " << env_var << " value: '" << env_val
+                << "'. Expected <major>[.<minor>[.<patch>]].\n";
+            return parsed;
+        }
+    }
+    return Target::OSVersion();
+}
+
+}  // namespace Internal
 
 Target::Target(const std::string &target) {
     Target host = get_host_target();
@@ -1096,6 +1264,9 @@ std::string Target::to_string() const {
     for (const auto &os_entry : os_name_map) {
         if (os_entry.second == os) {
             result += "-" + os_entry.first;
+            if (!min_os_version.empty()) {
+                result += min_os_version.to_string();
+            }
             break;
         }
     }
@@ -1220,6 +1391,14 @@ const std::vector<std::pair<Target::Feature, Target::Feature>> &implied_feature_
         {Target::AVX, Target::SSE41},
 
         // ARM
+        // Note: LLVM's Apple CPU models (e.g. apple-m5) use HasV8_7aOps rather than
+        // HasV8_8aOps/HasV8_9aOps because Apple cores do not implement FEAT_MOPS.
+        {Target::ARM64eX1, Target::ARM64e},
+        {Target::ARM64eX1, Target::ARMDotProd},
+        {Target::ARM64eX1, Target::ARMFp16},
+        {Target::ARM64eX1, Target::ARMv87a},
+        {Target::ARM64e, Target::ARMFp16},
+        {Target::ARM64e, Target::ARMv83a},
         {Target::SVE2, Target::ARMDotProd},
         {Target::SVE2, Target::ARMFp16},
         {Target::SVE, Target::ARMFp16},
@@ -1356,6 +1535,13 @@ Target Target::without_feature(Feature f) const {
     return copy;
 }
 
+Target Target::with_min_os_version(OSVersion v) const {
+    Target copy = *this;
+    copy.min_os_version = v;
+    copy.validate_features();
+    return copy;
+}
+
 bool Target::has_gpu_feature() const {
     return (has_feature(CUDA) ||
             has_feature(OpenCL) ||
@@ -1465,37 +1651,34 @@ int Target::get_d3d12compute_capability_lower_bound() const {
 }
 
 int Target::get_arm_v8_lower_bound() const {
+    int bound = -1;
     if (has_feature(Target::ARMv8a)) {
-        return 80;
+        bound = 80;
+    } else if (has_feature(Target::ARMv81a)) {
+        bound = 81;
+    } else if (has_feature(Target::ARMv82a)) {
+        bound = 82;
+    } else if (has_feature(Target::ARMv83a)) {
+        bound = 83;
+    } else if (has_feature(Target::ARMv84a)) {
+        bound = 84;
+    } else if (has_feature(Target::ARMv85a)) {
+        bound = 85;
+    } else if (has_feature(Target::ARMv86a)) {
+        bound = 86;
+    } else if (has_feature(Target::ARMv87a)) {
+        bound = 87;
+    } else if (has_feature(Target::ARMv88a)) {
+        bound = 88;
+    } else if (has_feature(Target::ARMv89a)) {
+        bound = 89;
     }
-    if (has_feature(Target::ARMv81a)) {
-        return 81;
+    if (has_feature(Target::ARM64eX1)) {
+        bound = std::max(bound, 87);
+    } else if (has_feature(Target::ARM64e)) {
+        bound = std::max(bound, 83);
     }
-    if (has_feature(Target::ARMv82a)) {
-        return 82;
-    }
-    if (has_feature(Target::ARMv83a)) {
-        return 83;
-    }
-    if (has_feature(Target::ARMv84a)) {
-        return 84;
-    }
-    if (has_feature(Target::ARMv85a)) {
-        return 85;
-    }
-    if (has_feature(Target::ARMv86a)) {
-        return 86;
-    }
-    if (has_feature(Target::ARMv87a)) {
-        return 87;
-    }
-    if (has_feature(Target::ARMv88a)) {
-        return 88;
-    }
-    if (has_feature(Target::ARMv89a)) {
-        return 89;
-    }
-    return -1;
+    return bound;
 }
 
 bool Target::supports_type(const Type &t) const {
@@ -1822,6 +2005,8 @@ bool Target::get_runtime_compatible_target(const Target &other, Target &result) 
     }};
 
     const std::vector<Feature> matching_features = {{
+        ARM64e,
+        ARM64eX1,
         ASAN,
         Debug,
         EnableBacktraces,
@@ -1859,8 +2044,13 @@ bool Target::get_runtime_compatible_target(const Target &other, Target &result) 
         return false;
     }
 
-    if ((features & matching_mask) != (other.features & matching_mask)) {
-        debug(1) << "runtime targets must agree on SoftFloatABI, Debug, TSAN, ASAN, MSAN, HVX, HexagonDma, SanitizerCoverage\n"
+    // Compare matching_features after expanding implied features (e.g.
+    // ARM64eX1 implies ARM64e) so unexpanded targets match targets that have
+    // already had set_implied_features() applied.
+    const auto lhs_matching = with_implied_features().features & matching_mask;
+    const auto rhs_matching = other.with_implied_features().features & matching_mask;
+    if (lhs_matching != rhs_matching) {
+        debug(1) << "runtime targets must agree on ARM64e, ARM64eX1, ASAN, Debug, EnableBacktraces, HexagonDma, HVX, MSAN, SoftFloatABI, TSAN, WasmThreads, SanitizerCoverage, Simulator\n"
                  << "  this:  " << *this << "\n"
                  << "  other: " << other << "\n";
         return false;
@@ -1870,7 +2060,7 @@ bool Target::get_runtime_compatible_target(const Target &other, Target &result) 
     // Intersection of features is computed through bitwise-and and masked away, too.
     // We merge the bits via bitwise or.
     Target output = Target{os, arch, bits, processor_tune};
-    output.features = ((features | other.features) & union_mask) | ((features | other.features) & matching_mask) | ((features & other.features) & intersection_mask);
+    output.features = ((features | other.features) & union_mask) | lhs_matching | ((features & other.features) & intersection_mask);
 
     // Pick tight lower bound for CUDA capability. Use fall-through to clear redundant features
     int cuda_a = get_cuda_capability_lower_bound();
@@ -2027,6 +2217,32 @@ bool Target::get_runtime_compatible_target(const Target &other, Target &result) 
     }
     if (arm_v8_capability < 89) {
         output.features.reset(ARMv89a);
+    }
+    if (output.has_feature(ARM64eX1)) {
+        output.features.reset(ARM64e);
+        output.features.reset(ARMv8a);
+        output.features.reset(ARMv81a);
+        output.features.reset(ARMv82a);
+        output.features.reset(ARMv83a);
+        output.features.reset(ARMv84a);
+        output.features.reset(ARMv85a);
+        output.features.reset(ARMv86a);
+        output.features.reset(ARMv87a);
+    } else if (output.has_feature(ARM64e)) {
+        output.features.reset(ARMv8a);
+        output.features.reset(ARMv81a);
+        output.features.reset(ARMv82a);
+        output.features.reset(ARMv83a);
+    }
+
+    if (!min_os_version.empty() && !other.min_os_version.empty()) {
+        output.min_os_version = std::min(min_os_version, other.min_os_version);
+    } else if (!min_os_version.empty() || !other.min_os_version.empty()) {
+        const OSVersion &explicit_ver = !min_os_version.empty() ? min_os_version : other.min_os_version;
+        const OSVersion default_ver = Internal::default_min_os_version(os);
+        if (!default_ver.empty() && explicit_ver < default_ver) {
+            output.min_os_version = explicit_ver;
+        }
     }
 
     result = output;
