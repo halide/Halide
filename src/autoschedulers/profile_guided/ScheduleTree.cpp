@@ -3,9 +3,9 @@
 #include "Analyzer.h"
 #include "GuardSynthesizer.h"
 #include "JsonParser.h"
-#include "ScheduleGraph.h"
 #include "ScheduleIRUtils.h"
 #include "ScheduleNames.h"
+#include "VirtualNodes.h"
 
 #include <algorithm>
 #include <cctype>
@@ -736,7 +736,7 @@ void apply_func_storage_directives(Func &f,
 
 // Applies associative `.rfactor(...)` decomposition on an update stage and schedules the
 // synthesized intermediate `Func`. Mutates `f`, reassigns `stage` to the updated definition,
-// and records `inter` in `rfactor_handles_out[st.stage_index]` for `ScheduleGraph` overrides.
+// and records `inter` in `rfactor_handles_out[st.stage_index]` for `FactorReduction` overrides.
 void apply_stage_rfactor_directive(Func &f,
                                    Stage &stage,
                                    const FuncScheduleSpec &spec,

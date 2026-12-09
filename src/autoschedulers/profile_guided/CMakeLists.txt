@@ -32,7 +32,6 @@ add_autoscheduler(
     ScheduleCache.cpp
     ScheduleEmitter.cpp
     ScheduleExplainer.cpp
-    ScheduleGraph.cpp
     ScheduleIRUtils.cpp
     ScheduleState.cpp
     ScheduleTree.cpp
@@ -45,6 +44,7 @@ add_autoscheduler(
     TournamentSearch.cpp
     TraceAnalyzer.cpp
     TuningConfig.cpp
+    VirtualNodes.cpp
     WorkModel.cpp
     WorkerPool.cpp
 )
@@ -71,12 +71,12 @@ add_executable(
     RecomputeOrStore.cpp
     RemoteHook.cpp
     SandboxedRunner.cpp
-    ScheduleGraph.cpp
     ScheduleIRUtils.cpp
     ScheduleTree.cpp
     Sha256Hasher.cpp
     TraceAnalyzer.cpp
     TuningConfig.cpp
+    VirtualNodes.cpp
     WorkerPool.cpp
     worker_main.cpp
 )

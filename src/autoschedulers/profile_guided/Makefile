@@ -46,7 +46,6 @@ PROFILE_GUIDED_PLUGIN_SRCS = \
 	$(SRC)/ScheduleCache.cpp \
 	$(SRC)/ScheduleEmitter.cpp \
 	$(SRC)/ScheduleExplainer.cpp \
-	$(SRC)/ScheduleGraph.cpp \
 	$(SRC)/ScheduleIRUtils.cpp \
 	$(SRC)/ScheduleState.cpp \
 	$(SRC)/ScheduleTree.cpp \
@@ -59,6 +58,7 @@ PROFILE_GUIDED_PLUGIN_SRCS = \
 	$(SRC)/TournamentSearch.cpp \
 	$(SRC)/TraceAnalyzer.cpp \
 	$(SRC)/TuningConfig.cpp \
+	$(SRC)/VirtualNodes.cpp \
 	$(SRC)/WorkModel.cpp \
 	$(SRC)/WorkerPool.cpp
 
@@ -77,12 +77,12 @@ PROFILE_GUIDED_WORKER_SRCS = \
 	$(SRC)/RecomputeOrStore.cpp \
 	$(SRC)/RemoteHook.cpp \
 	$(SRC)/SandboxedRunner.cpp \
-	$(SRC)/ScheduleGraph.cpp \
 	$(SRC)/ScheduleIRUtils.cpp \
 	$(SRC)/ScheduleTree.cpp \
 	$(SRC)/Sha256Hasher.cpp \
 	$(SRC)/TraceAnalyzer.cpp \
 	$(SRC)/TuningConfig.cpp \
+	$(SRC)/VirtualNodes.cpp \
 	$(SRC)/WorkerPool.cpp \
 	$(SRC)/worker_main.cpp
 

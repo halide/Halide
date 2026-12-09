@@ -21,7 +21,6 @@
 #include "ScheduleCache.h"
 #include "ScheduleEmitter.h"
 #include "ScheduleExplainer.h"
-#include "ScheduleGraph.h"
 #include "ScheduleState.h"
 #include "ScheduleTree.h"
 #include "SearchPipeline.h"
@@ -33,6 +32,7 @@
 #include "TournamentSearch.h"
 #include "TraceAnalyzer.h"
 #include "TuningConfig.h"
+#include "VirtualNodes.h"
 #include "WorkModel.h"
 #include "WorkerProtocol.h"
 
@@ -1772,7 +1772,7 @@ bool test_v2_five_modular_pillars() {
         PGAS_CHECK(box.size() >= 2 && box[1] == 3);
     }
 
-    // 2. Module 1 (`ScheduleGraph::SelfWrapRoot` privatized scatter histogram + JSON/C++ round-trip) &
+    // 2. Module 1 (`VirtualNodes` `SelfWrapRoot` privatized scatter histogram + JSON/C++ round-trip) &
     //    Module 5 (`GuardSynthesizer` conjunctive scalar + buffer-dim + stride collapse).
     {
         Var d("d"), x("x"), y("y"), b("b");

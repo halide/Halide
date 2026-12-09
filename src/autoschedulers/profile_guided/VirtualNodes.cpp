@@ -1,4 +1,4 @@
-#include "ScheduleGraph.h"
+#include "VirtualNodes.h"
 
 #include "ScheduleIRUtils.h"
 #include "ScheduleNames.h"
@@ -15,7 +15,42 @@ namespace ProfileGuided {
 
 namespace {
 
-constexpr const char *kVirtJsonLabel = "ScheduleGraph JSON";
+constexpr const char *kVirtJsonLabel = "ScheduleTree JSON";
+
+// Resolves `vn.consumer_funcs` (other than `self_name`) to non-extern Func handles, in order.
+std::vector<Func> resolve_consumer_targets(const VirtualStageSpec &vn,
+                                           const std::string &self_name,
+                                           const std::map<std::string, Func> &name_to_func) {
+    std::vector<Func> targets;
+    for (const std::string &cn : vn.consumer_funcs) {
+        if (cn == self_name) {
+            continue;
+        }
+        auto it = name_to_func.find(cn);
+        if (it != name_to_func.end() && !it->second.is_extern()) {
+            targets.push_back(it->second);
+        }
+    }
+    return targets;
+}
+
+// Resolves `vn.consumer_funcs` (other than `self_name`) to declared `.schedule.h` Func names.
+std::vector<std::string> resolve_consumer_cnames(const VirtualStageSpec &vn,
+                                                 const std::string &self_name,
+                                                 const std::map<std::string, size_t> &name_to_pos,
+                                                 const std::vector<std::string> &func_cnames) {
+    std::vector<std::string> cnames;
+    for (const std::string &cn : vn.consumer_funcs) {
+        if (cn == self_name) {
+            continue;
+        }
+        auto it = name_to_pos.find(cn);
+        if (it != name_to_pos.end() && !func_cnames[it->second].empty()) {
+            cnames.push_back(func_cnames[it->second]);
+        }
+    }
+    return cnames;
+}
 
 std::string sanitize_ident(const std::string &raw,
                            const char *prefix,
@@ -145,16 +180,7 @@ void apply_self_wrap_root(Func &f,
 
     // Resolve explicit consumer `Func` handles so `f.in(targets)` eagerly substitutes `Call`
     // nodes even on `deep_copy`-cloned pipelines (where `follow_global_wrappers` is false).
-    std::vector<Func> targets;
-    for (const std::string &cn : vn.consumer_funcs) {
-        if (cn == f.name()) {
-            continue;
-        }
-        auto cit = name_to_func.find(cn);
-        if (cit != name_to_func.end() && !cit->second.is_extern()) {
-            targets.push_back(cit->second);
-        }
-    }
+    std::vector<Func> targets = resolve_consumer_targets(vn, f.name(), name_to_func);
     if (targets.empty()) {
         for (const auto &[cname, cfn] : name_to_func) {
             if (cname == f.name() || cfn.is_extern() || !cfn.function().get_contents().defined()) {
@@ -320,16 +346,7 @@ std::vector<std::vector<Func>> create_virtual_clone_handles(
                 out[i].emplace_back();
                 continue;
             }
-            std::vector<Func> targets;
-            for (const std::string &cn : vn.consumer_funcs) {
-                if (cn == spec.func_name) {
-                    continue;
-                }
-                auto it = name_to_func.find(cn);
-                if (it != name_to_func.end() && !it->second.is_extern()) {
-                    targets.push_back(it->second);
-                }
-            }
+            const std::vector<Func> targets = resolve_consumer_targets(vn, spec.func_name, name_to_func);
             if (targets.empty() || vn.compute_at_var.empty()) {
                 out[i].emplace_back();
                 continue;
@@ -377,16 +394,7 @@ void apply_virtual_stage_nodes_to_pipeline(
             if (anc_it == name_to_func.end() || anc_it->second.is_extern()) {
                 break;
             }
-            std::vector<Func> targets;
-            for (const std::string &cn : vn.consumer_funcs) {
-                if (cn == spec.func_name) {
-                    continue;
-                }
-                auto cit = name_to_func.find(cn);
-                if (cit != name_to_func.end() && !cit->second.is_extern()) {
-                    targets.push_back(cit->second);
-                }
-            }
+            const std::vector<Func> targets = resolve_consumer_targets(vn, spec.func_name, name_to_func);
             if (!vn.consumer_funcs.empty() && targets.empty()) {
                 break;
             }
@@ -588,16 +596,8 @@ std::vector<std::string> emit_virtual_clone_decls_cpp(
         if (vn.kind != VirtualNodeKind::SplitCone || vn.compute_at_var.empty()) {
             continue;
         }
-        std::vector<std::string> target_cnames;
-        for (const std::string &cn : vn.consumer_funcs) {
-            if (cn == spec.func_name) {
-                continue;
-            }
-            auto it = name_to_pos.find(cn);
-            if (it != name_to_pos.end() && !func_cnames[it->second].empty()) {
-                target_cnames.push_back(func_cnames[it->second]);
-            }
-        }
+        const std::vector<std::string> target_cnames =
+            resolve_consumer_cnames(vn, spec.func_name, name_to_pos, func_cnames);
         if (target_cnames.empty()) {
             continue;
         }
@@ -721,14 +721,8 @@ void emit_virtual_stage_nodes_cpp(
 
         if (vn.kind == VirtualNodeKind::SelfWrapRoot) {
             const int vec_w = (std::max)(1, vn.vec_lanes);
-            std::vector<std::string> sw_targets;
-            for (const std::string &cn : vn.consumer_funcs) {
-                if (cn == spec.func_name) continue;
-                auto cit = name_to_pos.find(cn);
-                if (cit != name_to_pos.end() && !func_cnames[cit->second].empty()) {
-                    sw_targets.push_back(func_cnames[cit->second]);
-                }
-            }
+            const std::vector<std::string> sw_targets =
+                resolve_consumer_cnames(vn, spec.func_name, name_to_pos, func_cnames);
             std::string in_call = ".in()";
             if (sw_targets.size() == 1) {
                 in_call = ".in(" + sw_targets[0] + ")";
@@ -842,14 +836,8 @@ void emit_virtual_stage_nodes_cpp(
                 vn.compute_at_var.empty()) {
                 continue;
             }
-            std::vector<std::string> target_cnames;
-            for (const std::string &cn : vn.consumer_funcs) {
-                if (cn == spec.func_name) continue;
-                auto cit = name_to_pos.find(cn);
-                if (cit != name_to_pos.end() && !func_cnames[cit->second].empty()) {
-                    target_cnames.push_back(func_cnames[cit->second]);
-                }
-            }
+            const std::vector<std::string> target_cnames =
+                resolve_consumer_cnames(vn, spec.func_name, name_to_pos, func_cnames);
             if (!vn.consumer_funcs.empty() && target_cnames.empty()) {
                 continue;
             }

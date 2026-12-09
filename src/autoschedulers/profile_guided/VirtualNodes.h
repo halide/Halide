@@ -1,5 +1,5 @@
-#ifndef HALIDE_PROFILE_GUIDED_SCHEDULE_GRAPH_H
-#define HALIDE_PROFILE_GUIDED_SCHEDULE_GRAPH_H
+#ifndef HALIDE_PROFILE_GUIDED_VIRTUAL_NODES_H
+#define HALIDE_PROFILE_GUIDED_VIRTUAL_NODES_H
 
 #include "JsonParser.h"
 #include "ScheduleTree.h"
@@ -75,4 +75,4 @@ std::vector<VirtualStageSpec> parse_virtual_nodes_json(const std::vector<JsonVal
 }  // namespace Internal
 }  // namespace Halide
 
-#endif  // HALIDE_PROFILE_GUIDED_SCHEDULE_GRAPH_H
+#endif  // HALIDE_PROFILE_GUIDED_VIRTUAL_NODES_H

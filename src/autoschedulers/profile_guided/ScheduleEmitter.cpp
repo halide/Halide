@@ -1,9 +1,9 @@
 #include "ScheduleEmitter.h"
 
 #include "GuardSynthesizer.h"
-#include "ScheduleGraph.h"
 #include "ScheduleIRUtils.h"
 #include "ScheduleNames.h"
+#include "VirtualNodes.h"
 
 #include <algorithm>
 #include <cctype>
