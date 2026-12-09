@@ -163,7 +163,7 @@ StageAlgebra analyze_stage_definition(
     bool is_pure_stage,
     int max_let_nodes = 32);
 
-// Convenience helpers for standalone `<1 ms` unit tests on raw `Expr`s without `Pipeline`:
+// Convenience helpers for unit tests on raw `Expr`s without a `Pipeline`:
 StageAlgebra analyze_pure_expr(const std::vector<Var> &pure_vars, const Expr &value);
 StageAlgebra analyze_reduction_expr(const std::vector<Var> &pure_vars,
                                     const Expr &rhs_update_term,

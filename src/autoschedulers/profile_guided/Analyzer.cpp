@@ -552,12 +552,9 @@ void record_gather_dims(const std::vector<const CollectedCallSite *> &sites, int
     }
 }
 
-// Law 3 (Constant-Folding Unroll Law) — `RVar`-Controlled `Select` / `mux` Branch Factor Detector.
-// Approach: Counts the maximum branch fanout $M \ge 2$ of nested `Select` chains (`mux(r, {b_0, ..., b_{M-1}})`)
-//   or `RDom::where` predicates controlled solely by `rvar_set` (independent of `pure_var_set`).
-// Key Points:
-//   - Unrolling a constant `RVar` over an $M$-way `mux` or `RDom::where(r == k)` folds away $M - 1$
-//     inactive branches per iteration via Halide's `Simplify`, dividing effective unrolled AST size by $M$.
+// Maximum branch fanout (capped at 16) of `Select` chains, `mux` calls, or an `RDom::where`
+// predicate controlled only by RVars (not pure vars). Unrolling a constant RVar over an M-way
+// branch lets `Simplify` fold away M - 1 inactive branches per iteration.
 int detect_rvar_mux_branch_factor(const Definition &def,
                                   const std::set<std::string> &rvar_set,
                                   const std::set<std::string> &pure_var_set,
@@ -1212,16 +1209,10 @@ void analyze_update_stage_hazards_and_associativity(
     }
 }
 
-// Invariant 4 (Variance-Guided Loop Commutation) — Static Variance Detector.
-// Approach: Inspects an update `Definition`'s `RDom::where` predicate and `Select` (`mux`) branch
-//   conditions to determine whether control flow or buffer selection depends on `RVar`s while
-//   remaining invariant with respect to the stage's stride-1 SIMD pure variable `stride1_var`.
-// Key Points:
-//   - When true (and `!has_sequential_self_dep && !has_scatter_store`), commuting the stride-1
-//     pure loop (`xi, xo`) *inside* the `RVar` loops hoists predicate/selector evaluation out of
-//     the inner SIMD loop while preserving exact per-pixel sequential `RVar` order.
-//   - Inputs: `def`, `rvar_set`, `stride1_var`, `max_let_nodes`. Outputs: true if pure-invariant
-//     `RVar` control/selection is present. Side effects: none.
+// True when an update stage's `RDom::where` predicate, `Select` conditions, or `mux` selectors
+// depend on RVars but not on the stride-1 pure var `stride1_var`. Moving the stride-1 loop inside
+// the RVar loops then hoists that control out of the inner SIMD loop while keeping the
+// per-point RVar order.
 bool detect_pure_invariant_rvar_control(const Definition &def,
                                         const std::set<std::string> &rvar_set,
                                         const std::string &stride1_var,
@@ -1284,15 +1275,9 @@ bool detect_pure_invariant_rvar_control(const Definition &def,
     return found;
 }
 
-// Invariant 9 (Boundary-Clamp Amortization in Edge Staging) — Clamp/Select Detector.
-// Approach: Identifies pure single-stage definitions whose RHS evaluates coordinate-dependent
-//   `Select`, `Min`, or `Max` expressions (such as `BoundaryConditions::repeat_edge`,
-//   `constant_exterior`, or `mirror_image` wrappers).
-// Key Points:
-//   - Inlining such a producer into a $K$-tap stencil duplicates clamp/select evaluation $K$ times
-//     per output point; staging it via `.in()` or tile buffers amortizes boundary logic to $1\times$.
-//   - Inputs: `def`, `pure_var_set`, `max_let_nodes`. Outputs: true if coordinate clamp/select
-//     is present. Side effects: none.
+// True when a pure definition evaluates coordinate-dependent `Select`, `Min`, or `Max` (as
+// `BoundaryConditions` wrappers do). Inlining such a producer into a K-tap stencil repeats the
+// clamp K times per point; staging it via `.in()` or a tile buffer evaluates it once.
 bool detect_boundary_clamp_select(const Definition &def,
                                   const std::set<std::string> &pure_var_set,
                                   int max_let_nodes) {
@@ -1333,14 +1318,10 @@ bool detect_boundary_clamp_select(const Definition &def,
     return found;
 }
 
-// Extension 2 (AST Modular Phase Period & Narrowest Element Width Discovery).
-// Approach: Scans unfolded stage values and predicates for `Mod(e, m)`, `Div(e, m)`, and
-//   `shift_right(e, k)` where `e` depends on a single pure dimension `f_args[d]` and
-//   `2 <= m <= max_phase_period`, accumulating `P_d = lcm(P_d, m)`, while tracking the
-//   minimum loaded/stored element byte width (`min_elem_bytes_inout`).
-// Key Points:
-//   - Aligning splits/unrolls to `P_d` folds interleaved/Bayer phase `Select`s via Halide's
-//     `Deinterleave` and `Simplify`, while `min_elem_bytes_inout` sizes full-register narrow SIMD loads.
+// Accumulates, per pure dim `d`, the LCM of the moduli `m` (2 <= m <= `max_phase_period`) of
+// `Mod(e, m)`, `Div(e, m)`, and `shift_right(e, k)` where `e` depends only on `f_args[d]`, and the
+// narrowest loaded/stored element width. Aligning splits/unrolls to the phase period lets
+// `Simplify` fold interleaved (e.g. Bayer) phase selects; the element width sizes narrow SIMD loads.
 void extract_ast_phase_periods_and_min_bytes(const Definition &def,
                                              const std::vector<std::string> &f_args,
                                              const std::vector<CollectedCallSite> &call_sites,
@@ -1433,14 +1414,11 @@ void extract_ast_phase_periods_and_min_bytes(const Definition &def,
     }
 }
 
-// Extension 1 (Operand Reuse-Matrix Axis Selection).
-// Approach: Builds the pure-dimension x RVar-operand incidence relation for associative update
-//   stages, counting per pure axis `d` how many `RVar`-indexed operands are stride-1 coalesced
-//   along `d` (`arg 0` unit-stride) vs. invariant/broadcast along `d` (independent of `v_d`).
-// Key Points:
-//   - Selects `sa.reuse_lane_dim` when an axis simultaneously coalesces >= 1 `RVar` operand and
-//     broadcasts >= 1 `RVar` operand (e.g., channel `c` in `conv_layer` / `d` in `pointwise_convolved`),
-//     and ranks orthogonal `broadcast_partner_dims` for outer-product register blocking.
+// For associative update stages, counts per pure axis how many RVar-indexed operands are
+// unit-stride along it (coalesced) and how many do not depend on it (broadcast). Sets
+// `sa.reuse_lane_dim` to the best axis that both coalesces and broadcasts at least one operand
+// (e.g. the output-channel axis of a convolution), and ranks the other broadcast axes as
+// `broadcast_partner_dims` for outer-product register blocking.
 void analyze_stage_operand_reuse_matrix(const std::vector<CollectedCallSite> &call_sites,
                                         const std::set<std::string> &pure_var_set,
                                         const std::set<std::string> &rvar_set,
