@@ -1,0 +1,399 @@
+// Unit tests for Tactics and PrimitiveRewrites.
+
+#include "pgas_test_util.h"
+
+#include "Candidates.h"
+#include "HardwareModel.h"
+#include "Legality.h"
+#include "PrimitiveRewrites.h"
+#include "ProxyTrace.h"
+#include "SandboxedRunner.h"
+#include "Tactics.h"
+#include "TuningConfig.h"
+
+namespace {
+
+// Per-edge gather `SplitCone` (`local_laplacian` pattern) + 4D `(z, c)` slice-pyramid hoisting
+// (`lens_blur` pattern) among the default tactic registry's candidates.
+PGAS_TEST(group_tactics_split_cone_and_slice_pyramid_hoisting) {
+    const Target cpu_t = fixed_cpu_target();
+    const HardwareProfile cpu_hw = fixed_cpu_hw();
+    const TuningConfig default_tuning;
+    const HardwareModel cpu_hm = HardwareModel::from_profile(cpu_t, cpu_hw, default_tuning);
+    auto propose_group_candidates = [&](const FuncGraphInfo &fg, const ScheduleTree &base) {
+        return TacticRegistry::default_registry().propose_candidates(
+            TacticalContext{fg, nullptr, cpu_t, cpu_hm, default_tuning}, base);
+    };
+
+    Var x("x"), y("y"), k("k");
+    ImageParam in_ll(Float(32), 2, "gs_ll_in");
+    in_ll.set_estimates({{0, 512}, {0, 512}});
+    Func g0("gs_g0"), down("gs_down"), out_ll("gs_ll_out");
+    Expr base_v = in_ll(clamp(x, 0, 511), clamp(y, 0, 511)) + cast<float>(k) * 0.125f;
+    for (int iter = 0; iter < 12; ++iter) {
+        base_v = base_v * 0.99f + sqrt(abs(base_v) + 1.0f);
+    }
+    g0(x, y, k) = base_v;
+    Expr dsum = 0.0f;
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            dsum += g0(clamp(2 * x + dx, 0, 511), clamp(2 * y + dy, 0, 511), k);
+        }
+    }
+    down(x, y, k) = dsum * (1.0f / 9.0f);
+    Expr kidx = clamp(cast<int>(in_ll(clamp(x, 0, 511), clamp(y, 0, 511)) * 6.0f), 0, 6);
+    out_ll(x, y) = g0(x, y, kidx) + g0(x, y, kidx + 1) +
+                   down(clamp(x / 2, 0, 255), clamp(y / 2, 0, 255), 0) +
+                   down(clamp(x / 2, 0, 255), clamp(y / 2, 0, 255), 7);
+    out_ll.set_estimates({{0, 512}, {0, 512}});
+    g0.set_estimate(k, 0, 8);
+
+    Pipeline p_ll(out_ll);
+    const FuncGraphInfo fg_ll = analyze_func_graph(p_ll, cpu_t, cpu_hw);
+    ScheduleTree root_ll = generate_baseline_schedule(fg_ll, cpu_t, cpu_hw);
+    const std::vector<ScheduleTree> moves_ll =
+        propose_group_candidates(fg_ll, root_ll);
+    bool saw_gather_split_cone = false;
+    for (const ScheduleTree &mv : moves_ll) {
+        const FuncScheduleSpec *gs = mv.find_func(g0.name());
+        if (!gs) continue;
+        for (const VirtualStageSpec &vn : gs->virtual_nodes) {
+            if (vn.kind == VirtualNodeKind::SplitCone &&
+                !vn.consumer_funcs.empty() && vn.consumer_funcs[0] == out_ll.name()) {
+                saw_gather_split_cone = true;
+                break;
+            }
+        }
+    }
+    PGAS_CHECK(saw_gather_split_cone);
+
+    // 4D `(x, y, z, c)` multi-octave pyramid hoisting (`lens_blur` pattern).
+    Var z("z"), c("c");
+    ImageParam in_4d(Float(32), 2, "gs_lb_in");
+    in_4d.set_estimates({{0, 256}, {0, 256}});
+    Func p0("gs_p0"), p1("gs_p1"), p2("gs_p2"), sink4("gs_sink4"), out4("gs_out4");
+    p0(x, y, z, c) = in_4d(clamp(x, 0, 255), clamp(y, 0, 255)) * cast<float>(z + c + 1);
+    p1(x, y, z, c) = 0.5f * (p0(clamp(2 * x, 0, 255), clamp(2 * y, 0, 255), z, c) +
+                             p0(clamp(2 * x + 1, 0, 255), clamp(2 * y + 1, 0, 255), z, c));
+    p2(x, y, z, c) = 0.5f * (p1(clamp(2 * x, 0, 127), clamp(2 * y, 0, 127), z, c) +
+                             p1(clamp(2 * x + 1, 0, 127), clamp(2 * y + 1, 0, 127), z, c));
+    sink4(x, y, z, c) = p1(x, y, z, c) + p2(clamp(x / 2, 0, 63), clamp(y / 2, 0, 63), z, c);
+    RDom rz(0, 8, "gs_rz");
+    out4(x, y, c) = 0.0f;
+    out4(x, y, c) += sink4(x, y, rz, c);
+    out4.set_estimates({{0, 128}, {0, 128}, {0, 3}});
+
+    Pipeline p_lb(out4);
+    const FuncGraphInfo fg_lb = analyze_func_graph(p_lb, cpu_t, cpu_hw);
+    ScheduleTree all_root_lb;
+    for (const FuncNode &fn : fg_lb.nodes) {
+        all_root_lb.funcs.push_back(build_safe_root_func_spec(fn, nullptr, cpu_t, cpu_hw));
+    }
+    const std::vector<ScheduleTree> moves_lb =
+        propose_group_candidates(fg_lb, all_root_lb);
+    bool saw_zc_hoist = false;
+    for (const ScheduleTree &mv : moves_lb) {
+        const FuncScheduleSpec *p1s = mv.find_func(p1.name());
+        if (p1s && p1s->placement == PlacementKind::ComputeAt &&
+            p1s->compute_at_func == sink4.name() &&
+            p1s->compute_at_var == "pg_zc_par" && p1s->hoist_storage) {
+            saw_zc_hoist = true;
+            break;
+        }
+    }
+    PGAS_CHECK(saw_zc_hoist);
+    return true;
+}
+
+// Level-A PrimitiveRewrites honor ScheduleLock bits and compose cleanly.
+PGAS_TEST(primitive_rewrites_honor_locks) {
+    Var x("x"), y("y");
+
+    ImageParam in(Float(32), 2, "pr_in");
+    in.set_estimates({{0, 128}, {0, 128}});
+    Func p0("pr_p0"), out("pr_out");
+    p0(x, y) = in(clamp(x, 0, 127), clamp(y, 0, 127)) * 2.0f;
+    out(x, y) = p0(x, y - 1) + p0(x, y + 1);
+    out.set_estimates({{0, 128}, {0, 128}});
+    Pipeline pipe(out);
+    const Target cpu_t("arm-64-macos");
+    const HardwareProfile hw = HardwareProfile::probe_for_target(cpu_t, false);
+    FuncGraphInfo dag = analyze_func_graph(pipe, cpu_t, hw);
+
+    ScheduleTree base = generate_baseline_schedule(dag, cpu_t, hw);
+    const int p0_idx = dag.find_node(p0.name())->topo_index;
+    base.funcs[p0_idx].lock_mask = ScheduleLock::Placement;
+    PGAS_CHECK(!prim_inline_func(base, dag, p0_idx));  // Placement lock respected!
+
+    base.funcs[p0_idx].lock_mask = ScheduleLock::None;
+    PGAS_CHECK(prim_inline_func(base, dag, p0_idx));
+    PGAS_CHECK(base.funcs[p0_idx].placement == PlacementKind::ComputeInline);
+    return true;
+}
+
+// End-to-end future-hardware proof point: ContractionMicroKernelTactic synthesizes a
+// `MemoryType::Tile` CUDA WMMA (`16x16x16` / `32x8x16` / `8x32x16`) schedule on an
+// `fp16 -> fp32` GEMM, and `libHalide` `ExtractWMMAOperations` lowers it to `wmma_mma`!
+PGAS_TEST(contraction_tactic_cuda_wmma) {
+    Var x("x"), y("y");
+
+    auto build_fp16_gemm = [&]() {
+        Buffer<float16_t> A(64, 64, "wmma_A");
+        Buffer<float16_t> B(64, 64, "wmma_B");
+        RDom rk(0, 64, "rk");
+        Func prod("wmma_prod"), out("wmma_out");
+        prod(x, y) = 0.0f;
+        prod(x, y) += cast<float>(A(rk, y)) * cast<float>(B(x, rk));
+        out(x, y) = prod(x, y);
+        out.bound(x, 0, 64).bound(y, 0, 64);
+        out.set_estimates({{0, 64}, {0, 64}});
+        return std::make_pair(Pipeline(out), prod.name());
+    };
+
+    const Target cuda_sm80("x86-64-linux-cuda-cuda_capability_80");
+    const HardwareProfile gpu_hw = HardwareProfile::probe_for_target(cuda_sm80, false);
+    const HardwareModel gpu_hm = HardwareModel::from_profile(cuda_sm80, gpu_hw);
+
+    auto [pipe, prod_name] = build_fp16_gemm();
+    FuncGraphInfo dag = analyze_func_graph(pipe, cuda_sm80, gpu_hw);
+    ScheduleTree base = generate_baseline_schedule(dag, cuda_sm80, gpu_hw);
+
+    TacticalContext ctx{dag, nullptr, cuda_sm80, gpu_hm, TuningConfig{}};
+    std::vector<ScheduleMove> moves = TacticRegistry::default_registry().propose_moves(ctx, base);
+
+    const ScheduleMove *wmma_move = nullptr;
+    for (const ScheduleMove &mv : moves) {
+        if (mv.tactic_name.find("ContractionMicroKernel:cuda_wmma_16x16x16") == 0) {
+            wmma_move = &mv;
+            break;
+        }
+    }
+    PGAS_CHECK(wmma_move != nullptr);
+    const FuncScheduleSpec *pspec = wmma_move->candidate.find_func(prod_name);
+    PGAS_CHECK(pspec != nullptr && pspec->memory_type == MemoryType::Tile);
+
+    // Apply to a fresh Pipeline and lower to a Halide Module on `cuda_sm80`, confirming
+    // `ExtractWMMAOperations` emits `Call::wmma_mma` in the conceptual Stmt AND `CodeGen_PTX_Dev`
+    // emits `wmma.mma` Tensor Core PTX instructions in the offloaded device kernel buffer!
+    auto [lower_pipe, _] = build_fp16_gemm();
+    wmma_move->candidate.apply_to_pipeline(lower_pipe, cuda_sm80);
+    Module mod = lower_pipe.compile_to_module(lower_pipe.infer_arguments(), "wmma_test_mod", cuda_sm80);
+    bool saw_wmma_mma = false;
+    if (mod.get_conceptual_stmt().defined()) {
+        Internal::visit_with(mod.get_conceptual_stmt(), [&](auto *self, const Internal::Call *op) {
+            if (op->is_intrinsic(Internal::Call::wmma_mma)) {
+                saw_wmma_mma = true;
+            }
+            self->visit_base(op);
+        });
+    }
+    bool saw_ptx_wmma = false;
+    for (const Buffer<> &dev_buf : mod.buffers()) {
+        if (dev_buf.type() != UInt(8) || dev_buf.data() == nullptr) {
+            continue;
+        }
+        const std::string ptx(reinterpret_cast<const char *>(dev_buf.data()), dev_buf.size_in_bytes());
+        if (ptx.find("wmma.mma") != std::string::npos) {
+            saw_ptx_wmma = true;
+        }
+    }
+    PGAS_CHECK(saw_wmma_mma && saw_ptx_wmma);
+
+    // Verify Phase 2 `enumerate_subgraph_candidates` also injects WMMA `MemoryType::Tile` directly!
+    const std::vector<ScheduleTree> p2_wmma_pool =
+        enumerate_subgraph_candidates(dag, TraceReport{}, 0, cuda_sm80, gpu_hw, 12, 1337);
+    bool p2_has_wmma_tile = false;
+    for (const ScheduleTree &c : p2_wmma_pool) {
+        if (const FuncScheduleSpec *ps = c.find_func(prod_name)) {
+            if (ps->memory_type == MemoryType::Tile) {
+                p2_has_wmma_tile = true;
+                break;
+            }
+        }
+    }
+    PGAS_CHECK(p2_has_wmma_tile);
+    return true;
+}
+
+// Second future-hardware proof point: ContractionMicroKernelTactic synthesizes a CPU
+// `MemoryType::Tile` + `VNNISplitStorage` Intel AMX (`16x16x64` int8 -> int32) schedule on
+// `x86-64-linux-avx512_sapphirerapids`, and `libHalide` `ExtractTileOperations` lowers it to
+// `tile_zero`, `tile_load`, `tile_matmul`, and `tile_store` intrinsics!
+PGAS_TEST(contraction_tactic_cpu_amx) {
+    Var x("x"), y("y");
+
+    auto build_int8_amx_gemm = [&]() {
+        Buffer<int8_t> A(64, 64, "amx_A");
+        Buffer<int8_t> B(64, 64, "amx_B");
+        RDom rk(0, 64, "rk");
+        Func Bf("amx_Bf"), prod("amx_prod"), out("amx_out");
+        Bf(x, y) = B(x, y);
+        prod(x, y) = 0;
+        prod(x, y) += cast<int32_t>(A(rk, y)) * cast<int32_t>(Bf(x, rk));
+        out(x, y) = prod(x, y);
+        out.bound(x, 0, 64).bound(y, 0, 64);
+        return std::make_tuple(Pipeline(out), prod.name(), Bf.name());
+    };
+
+    const Target amx_t("x86-64-linux-avx512_sapphirerapids");
+    const HardwareProfile amx_hw = HardwareProfile::probe_for_target(amx_t, false);
+    auto [amx_pipe, amx_prod_name, amx_bf_name] = build_int8_amx_gemm();
+    FuncGraphInfo amx_dag = analyze_func_graph(amx_pipe, amx_t, amx_hw);
+
+    // Phase 2 `enumerate_subgraph_candidates` should inject the AMX `MemoryType::Tile` candidate!
+    const std::vector<ScheduleTree> amx_pool =
+        enumerate_subgraph_candidates(amx_dag, TraceReport{}, 0, amx_t, amx_hw, 12, 1337);
+    const ScheduleTree *amx_cand = nullptr;
+    for (const ScheduleTree &c : amx_pool) {
+        if (const FuncScheduleSpec *ps = c.find_func(amx_prod_name)) {
+            if (ps->memory_type == MemoryType::Tile) {
+                amx_cand = &c;
+                break;
+            }
+        }
+    }
+    PGAS_CHECK(amx_cand != nullptr);
+    const FuncScheduleSpec *bf_spec = amx_cand->find_func(amx_bf_name);
+    PGAS_CHECK(bf_spec != nullptr && !bf_spec->target_directives.empty() &&
+               bf_spec->target_directives[0].kind == TargetDirectiveKind::VNNISplitStorage &&
+               bf_spec->target_directives[0].int_value == 4);
+
+    // JSON round-trip of `VNNISplitStorage` + `libHalide` `ExtractTileOperations` lowering!
+    const ScheduleTree amx_rt = ScheduleTree::parse_json(amx_cand->to_json());
+    auto [amx_lower_pipe, _1, _2] = build_int8_amx_gemm();
+    amx_rt.apply_to_pipeline(amx_lower_pipe, amx_t);
+    Module amx_mod =
+        amx_lower_pipe.compile_to_module(amx_lower_pipe.infer_arguments(), "amx_test_mod", amx_t);
+    bool saw_tile_matmul = false;
+    bool saw_tile_store = false;
+    for (const auto &fn : amx_mod.functions()) {
+        Internal::visit_with(fn.body, [&](auto *self, const Internal::Call *op) {
+            if (op->call_type == Internal::Call::Intrinsic && op->name == "tile_matmul") {
+                saw_tile_matmul = true;
+            } else if (op->call_type == Internal::Call::Intrinsic && op->name == "tile_store") {
+                saw_tile_store = true;
+            }
+            self->visit_base(op);
+        });
+    }
+    PGAS_CHECK(saw_tile_matmul && saw_tile_store);
+    return true;
+}
+
+// Third future-hardware proof point: ContractionMicroKernelTactic synthesizes a GPU
+// `MemoryType::Tile` Apple Silicon `simdgroup_matrix` (`8x8x8` fp16 -> fp32) schedule on
+// `arm-64-macos-metal`, lowers through `ExtractWMMAOperations` + `CodeGen_Metal_Dev`, and
+// executes live on Apple Silicon Metal matching exact CPU reference GEMM!
+PGAS_TEST(contraction_tactic_metal_simdgroup_matrix) {
+    Var x("x"), y("y");
+
+    Buffer<float16_t> mtl_A(32, 32, "mtl_mma_A");
+    Buffer<float16_t> mtl_B(32, 32, "mtl_mma_B");
+    for (int j = 0; j < 32; ++j) {
+        for (int i = 0; i < 32; ++i) {
+            mtl_A(i, j) = float16_t(static_cast<float>((i * 3 + j * 5) % 11 - 5) * 0.25f);
+            mtl_B(i, j) = float16_t(static_cast<float>((i * 7 + j * 2) % 9 - 4) * 0.25f);
+        }
+    }
+    auto build_mtl_gemm = [&]() {
+        RDom rk(0, 32, "rk");
+        Func prod("mtl_mma_prod"), out("mtl_mma_out");
+        prod(x, y) = 0.0f;
+        prod(x, y) += cast<float>(mtl_A(rk, y)) * cast<float>(mtl_B(x, rk));
+        out(x, y) = prod(x, y);
+        out.bound(x, 0, 32).bound(y, 0, 32);
+        return std::make_pair(Pipeline(out), prod.name());
+    };
+
+    const Target mtl_t("arm-64-macos-metal");
+    const HardwareProfile mtl_hw = HardwareProfile::probe_for_target(mtl_t, false);
+    auto [mtl_pipe, mtl_prod_name] = build_mtl_gemm();
+    FuncGraphInfo mtl_dag = analyze_func_graph(mtl_pipe, mtl_t, mtl_hw);
+    const std::vector<ScheduleTree> mtl_pool =
+        enumerate_subgraph_candidates(mtl_dag, TraceReport{}, 0, mtl_t, mtl_hw, 12, 1337);
+    const ScheduleTree *mtl_tile_cand = nullptr;
+    for (const ScheduleTree &c : mtl_pool) {
+        if (const FuncScheduleSpec *ps = c.find_func(mtl_prod_name)) {
+            if (ps->memory_type == MemoryType::Tile) {
+                mtl_tile_cand = &c;
+                break;
+            }
+        }
+    }
+    PGAS_CHECK(mtl_tile_cand != nullptr);
+
+    auto [mtl_lower_pipe, _] = build_mtl_gemm();
+    mtl_tile_cand->apply_to_pipeline(mtl_lower_pipe, mtl_t);
+    Module mtl_mod = mtl_lower_pipe.compile_to_module(
+        mtl_lower_pipe.infer_arguments(), "mtl_simdgroup_mod", mtl_t.with_feature(Target::NoRuntime));
+    PGAS_CHECK(!mtl_mod.functions().empty());
+
+    const Target host_mtl = get_host_target().with_feature(Target::Metal);
+    if (host_mtl.arch == Target::ARM && can_host_jit_execute(host_mtl)) {
+        auto [ref_pipe, _r] = build_mtl_gemm();
+        Buffer<float> ref_out(32, 32);
+        ref_pipe.realize(ref_out, get_host_target());
+
+        auto [jit_pipe, _j] = build_mtl_gemm();
+        mtl_tile_cand->apply_to_pipeline(jit_pipe, host_mtl);
+        Buffer<float> gpu_out(32, 32);
+        jit_pipe.realize(gpu_out, host_mtl);
+        gpu_out.copy_to_host();
+        for (int j = 0; j < 32; ++j) {
+            for (int i = 0; i < 32; ++i) {
+                PGAS_CHECK(std::abs(gpu_out(i, j) - ref_out(i, j)) < 1e-3f);
+            }
+        }
+    }
+    return true;
+}
+
+// Custom user/research ScheduleTactic plugs into TacticRegistry without touching core passes.
+PGAS_TEST(custom_tactic_plugs_into_registry) {
+    Var x("x"), y("y");
+
+    class CustomPrefetchTactic final : public ScheduleTactic {
+    public:
+        std::string_view name() const override {
+            return "CustomTestTactic";
+        }
+        void propose(const TacticalContext &ctx,
+                     const ScheduleTree &base_tree,
+                     std::vector<ScheduleMove> &out) const override {
+            for (const FuncNode &fn : ctx.dag.nodes) {
+                if (fn.is_output && !fn.root_bounds.empty()) {
+                    ScheduleTree c = base_tree;
+                    StageScheduleSpec st{0};
+                    st.splits.push_back(
+                        {fn.root_bounds[0].var, "ct_xo", "ct_xi", 8, TailStrategy::GuardWithIf, false});
+                    st.reorder_vars = {"ct_xi", "ct_xo", fn.root_bounds[1].var};
+                    st.bindings = {{"ct_xi", LoopAnnotation::Vectorize, false},
+                                   {fn.root_bounds[1].var, LoopAnnotation::Parallel, false}};
+                    prim_tile_and_order_stage(c, ctx.dag, fn.topo_index, std::move(st));
+                    out.push_back({std::string(name()), fn.name, std::move(c), -100.0});
+                }
+            }
+        }
+    };
+
+    ImageParam in(Float(32), 2, "ct_in");
+    in.set_estimates({{0, 64}, {0, 64}});
+    Func mid("ct_mid"), f("ct_f");
+    mid(x, y) = in(clamp(x, 0, 63), clamp(y, 0, 63)) * 2.0f;
+    f(x, y) = mid(x, y) + 1.0f;
+    f.set_estimates({{0, 64}, {0, 64}});
+    Pipeline p(f);
+    const Target cpu_t("arm-64-macos");
+    const HardwareProfile hw = HardwareProfile::probe_for_target(cpu_t, false);
+    const HardwareModel hm = HardwareModel::from_profile(cpu_t, hw);
+    FuncGraphInfo dag = analyze_func_graph(p, cpu_t, hw);
+    ScheduleTree base = generate_baseline_schedule(dag, cpu_t, hw);
+
+    TacticRegistry custom_reg;
+    custom_reg.register_tactic(std::make_unique<CustomPrefetchTactic>());
+    auto moves = custom_reg.propose_moves(TacticalContext{dag, nullptr, cpu_t, hm, TuningConfig{}}, base);
+    PGAS_CHECK(moves.size() == 1 && moves[0].tactic_name == "CustomTestTactic");
+    return true;
+}
+
+}  // namespace

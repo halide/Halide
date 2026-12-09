@@ -58,11 +58,43 @@ add_halide_test(
     GROUPS profile_guided autoschedulers_cpu multithreaded
 )
 
-# 3. Direct unit tests of PGAS subsystems
-add_executable(profile_guided_test_units test_units.cpp)
+# 3. Direct unit tests of PGAS subsystems, one file per module (see units/main.cpp)
+add_executable(
+    profile_guided_test_units
+    units/analyzer_test.cpp
+    units/candidates_test.cpp
+    units/config_test.cpp
+    units/explainer_test.cpp
+    units/hardware_test.cpp
+    units/main.cpp
+    units/placement_test.cpp
+    units/pruner_test.cpp
+    units/runner_test.cpp
+    units/schedule_state_test.cpp
+    units/schedule_tree_test.cpp
+    units/search_test.cpp
+    units/tactics_test.cpp
+    units/tiling_test.cpp
+)
+target_compile_definitions(
+    profile_guided_test_units
+    PRIVATE
+    PGAS_GOLDEN_DIR="${CMAKE_CURRENT_SOURCE_DIR}/golden"
+    PGAS_SOURCE_DIR="${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided"
+)
 target_link_libraries(profile_guided_test_units PRIVATE pgas_worker_core pgas_core)
 
 add_halide_test(profile_guided_test_units GROUPS profile_guided autoschedulers_cpu)
+
+# Host measurements (e.g. DRAM bandwidth) run alone so concurrent tests can't skew them.
+add_test(NAME profile_guided_test_units_host_perf COMMAND profile_guided_test_units --host-perf)
+set_tests_properties(
+    profile_guided_test_units_host_perf
+    PROPERTIES
+    LABELS "profile_guided;autoschedulers_cpu"
+    PASS_REGULAR_EXPRESSION "Success!"
+    RUN_SERIAL TRUE
+)
 
 # 4. End-to-end plugin loading, worker/in-process sandboxing, cache replay & motif equivalence test
 add_executable(profile_guided_test_end_to_end test_end_to_end.cpp)
