@@ -15,6 +15,11 @@ namespace ProfileGuided {
 
 namespace {
 
+// Minimum GPU threads per `SelfWrapRoot` wrapper block along `x`, and along the scatter dim of a
+// multi-D scatter.
+constexpr int kSelfWrapMinGpuThreads = 16;
+constexpr int kSelfWrapMinScatterThreads = 8;
+
 // Resolves `vn.consumer_funcs` (other than `self_name`) to non-extern Func handles, in order.
 std::vector<Func> resolve_consumer_targets(const VirtualStageSpec &vn,
                                            const std::string &self_name,
@@ -182,14 +187,15 @@ std::vector<Func> self_wrap_targets(const Func &f,
     return targets;
 }
 
-// Spatially-pure multi-D scatter (`histogram(x, y, zi, c)`): tile `x` by `x_tile`
-// and `scatter_dim` by `vn.bx` (`16`) as `GPUThread`s so `wrap` flushes contiguous `x`
-// vectors while `f` executes shared-memory atomics at `wrap`'s block loop `pg_sw_bz`.
+// Spatially-pure multi-D scatter (`histogram(x, y, zi, c)`); `vn.reg_unroll_x` holds the scatter
+// dim and `vn.reg_unroll_y` the `x` tile. `x` and the scatter dim (by `vn.bx`) are split into
+// `GPUThread`s so `wrap` flushes contiguous `x` vectors while `f` executes shared-memory atomics
+// at `wrap`'s fused block loop `pg_sw_bz`.
 void apply_self_wrap_root_gpu_scatter(Func &f, Func &wrap, const VirtualStageSpec &vn) {
     const std::vector<Var> w_args = wrap.args();
     const int x_tile = (std::max)(1, vn.reg_unroll_y);
     const int s_dim = vn.reg_unroll_x;
-    const int z_thr = (std::max)(8, vn.bx);
+    const int z_thr = (std::max)(kSelfWrapMinScatterThreads, vn.bx);
     Var wxo("pg_sw_xo"), wxi("pg_sw_xi"), wzo("pg_sw_zo"), wzi("pg_sw_zi");
     wrap.split(w_args[0], wxo, wxi, x_tile, TailStrategy::GuardWithIf)
         .split(w_args[s_dim], wzo, wzi, z_thr, TailStrategy::GuardWithIf);
@@ -224,7 +230,7 @@ void apply_self_wrap_root_gpu_scatter(Func &f, Func &wrap, const VirtualStageSpe
 void apply_self_wrap_root_gpu(Func &f, Func &wrap, const VirtualStageSpec &vn) {
     const std::vector<Var> w_args = wrap.args();
     const int vec_w = (std::max)(1, vn.vec_lanes);
-    const int threads = (std::max)(16, vn.bx);
+    const int threads = (std::max)(kSelfWrapMinGpuThreads, vn.bx);
     Var wxo("pg_sw_xo"), wxi("pg_sw_xi");
     if (vec_w >= 2) {
         Var wxvec("pg_sw_xvec"), wxv("pg_sw_xv");
@@ -697,7 +703,7 @@ void emit_wrapper_hoist_cpp(const std::string &wname,
 void emit_self_wrap_root_gpu_scatter_cpp(const std::string &fc, const VirtualStageSpec &vn, std::ostringstream &body_out) {
     const int x_tile = (std::max)(1, vn.reg_unroll_y);
     const int s_dim = vn.reg_unroll_x;
-    const int z_thr = (std::max)(8, vn.bx);
+    const int z_thr = (std::max)(kSelfWrapMinScatterThreads, vn.bx);
     const std::string mt = memory_type_cpp(
         vn.memory_type != MemoryType::Auto ? vn.memory_type : MemoryType::GPUShared);
     body_out << "        if (pg_swa.size() >= 3 && " << s_dim << " < static_cast<int>(pg_swa.size())) {\n"
@@ -722,7 +728,7 @@ void emit_self_wrap_root_gpu_scatter_cpp(const std::string &fc, const VirtualSta
 // `.schedule.h` text of `apply_self_wrap_root_gpu`, inside `if (!pg_swa.empty()) {`.
 void emit_self_wrap_root_gpu_cpp(const std::string &fc, const VirtualStageSpec &vn, std::ostringstream &body_out) {
     const int vec_w = (std::max)(1, vn.vec_lanes);
-    const int threads = (std::max)(16, vn.bx);
+    const int threads = (std::max)(kSelfWrapMinGpuThreads, vn.bx);
     const std::string mt = memory_type_cpp(
         vn.memory_type != MemoryType::Auto ? vn.memory_type : MemoryType::GPUShared);
     if (vec_w >= 2) {

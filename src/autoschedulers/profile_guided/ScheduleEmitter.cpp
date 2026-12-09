@@ -686,10 +686,10 @@ void emit_stage_rfactor_cpp(const FuncScheduleSpec &spec,
         const int vec_w = std::max(2, target.natural_vector_size(sf.primary_type));
         if (orig_ext.has_value() && *orig_ext > 0) {
             const int64_t outer_ext = (*orig_ext + rf.factor - 1) / rf.factor;
-            if (outer_ext >= 2 && outer_ext <= 16) {
+            if (outer_ext >= kRFactorMinVectorSlices && outer_ext <= kRFactorMaxWholeVectorSlices) {
                 body_out << "\n    .vectorize(" << u_c << ");\n"
                          << inter_c << ".update(0)\n    .vectorize(" << u_c << ");\n";
-            } else if (outer_ext > 16) {
+            } else if (outer_ext > kRFactorMaxWholeVectorSlices) {
                 body_out << "\n    .vectorize(" << u_c << ", " << vec_w << ", TailStrategy::GuardWithIf);\n"
                          << inter_c << ".update(0)\n    .vectorize(" << u_c << ", " << vec_w << ", TailStrategy::GuardWithIf);\n";
             } else {
@@ -879,14 +879,14 @@ void append_stage_reshaping_and_bindings_cpp(const FuncScheduleSpec &spec,
             chain.push_back(".unroll(" + vars.ref(b.var, is_rv) + ")");
             break;
         case LoopAnnotation::GPUBlock:
-            if (gpu_block_count < 3) {
+            if (gpu_block_count < kMaxGpuLoopDims) {
                 sim_st.mark_parallel(b.var);
                 chain.push_back(".gpu_blocks(" + vars.ref(b.var, is_rv) + ")");
                 ++gpu_block_count;
             }
             break;
         case LoopAnnotation::GPUThread:
-            if (gpu_thread_count < 3) {
+            if (gpu_thread_count < kMaxGpuLoopDims) {
                 sim_st.mark_parallel(b.var);
                 chain.push_back(".gpu_threads(" + vars.ref(b.var, is_rv) + ")");
                 ++gpu_thread_count;

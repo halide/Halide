@@ -15,6 +15,16 @@ namespace Internal {
 namespace Autoscheduler {
 namespace ProfileGuided {
 
+// Halide binds at most three GPU block and three GPU thread loops per stage; further
+// `GPUBlock` / `GPUThread` bindings are dropped.
+constexpr int kMaxGpuLoopDims = 3;
+
+// An rfactor intermediate with between `kRFactorMinVectorSlices` and `kRFactorMaxWholeVectorSlices`
+// partial results is vectorized across all of them; with more it is vectorized at the natural
+// vector width, and with fewer it is not vectorized.
+constexpr int64_t kRFactorMinVectorSlices = 2;
+constexpr int64_t kRFactorMaxWholeVectorSlices = 16;
+
 // Returns the loop name without its `func.sN.` qualifier (`"f.s0.x"` -> `"x"`).
 std::string short_dim_name(const std::string &qualified_dim);
 

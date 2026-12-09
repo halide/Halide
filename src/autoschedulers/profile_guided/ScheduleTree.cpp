@@ -98,6 +98,9 @@ std::optional<int64_t> constant_rvar_extent(const Stage &stage, const std::strin
     return std::nullopt;
 }
 
+// Cap on the product of unrolled split factors recorded as a lifted Func's `unroll_factor`.
+constexpr int kMaxLiftedUnrollFactor = 64;
+
 constexpr const char *kScheduleJsonLabel = "ScheduleTree JSON";
 constexpr const char *kScheduleJsonFormat = "halide_pgas_schedule_tree";
 // Version 3 adds `tile_extents`; version 2 files (without it) still load.
@@ -729,10 +732,10 @@ void apply_stage_rfactor_directive(Func &f,
         const int vec_w = std::max(2, target.natural_vector_size(elem_t));
         if (orig_ext.has_value() && *orig_ext > 0) {
             const int64_t outer_ext = (*orig_ext + rf.factor - 1) / rf.factor;
-            if (outer_ext >= 2 && outer_ext <= 16) {
+            if (outer_ext >= kRFactorMinVectorSlices && outer_ext <= kRFactorMaxWholeVectorSlices) {
                 inter.vectorize(Var(rf.helper_var_name));
                 inter.update(0).vectorize(Var(rf.helper_var_name));
-            } else if (outer_ext > 16) {
+            } else if (outer_ext > kRFactorMaxWholeVectorSlices) {
                 inter.vectorize(Var(rf.helper_var_name), vec_w, TailStrategy::GuardWithIf);
                 inter.update(0).vectorize(Var(rf.helper_var_name), vec_w, TailStrategy::GuardWithIf);
             }
@@ -885,13 +888,13 @@ void apply_stage_reshaping_and_bindings(Stage &stage,
             stage.unroll(loop_var);
             break;
         case LoopAnnotation::GPUBlock:
-            if (gpu_block_count < 3) {
+            if (gpu_block_count < kMaxGpuLoopDims) {
                 stage.gpu_blocks(loop_var);
                 ++gpu_block_count;
             }
             break;
         case LoopAnnotation::GPUThread:
-            if (gpu_thread_count < 3) {
+            if (gpu_thread_count < kMaxGpuLoopDims) {
                 stage.gpu_threads(loop_var);
                 ++gpu_thread_count;
             }
@@ -1246,7 +1249,7 @@ void lift_stage_schedule_from_definition(int s_idx,
             st.bindings.push_back(LoopBinding{short_v, ann, d.is_rvar()});
             if (ann == LoopAnnotation::Unroll && !d.is_rvar()) {
                 if (auto fit = inner_split_factors.find(short_v); fit != inner_split_factors.end()) {
-                    unroll_prod = std::min(64, unroll_prod * std::max(1, fit->second));
+                    unroll_prod = std::min(kMaxLiftedUnrollFactor, unroll_prod * std::max(1, fit->second));
                 }
             }
         }
