@@ -54,6 +54,44 @@ uint64_t single_func_spec_hash(const FuncScheduleSpec &fs) {
     return one.structural_hash();
 }
 
+// Shorter timing windows for screening isolated groups and subgraphs.
+constexpr double kScreenTimingMinSec = 0.03;
+constexpr double kScreenGpuTimingMinSec = 0.08;
+
+Options with_screen_timing(const Options &options) {
+    Options out = options;
+    out.tuning.search.timing_min_sec = (std::min)(kScreenTimingMinSec, options.tuning.search.timing_min_sec);
+    out.tuning.search.gpu_timing_min_sec =
+        (std::min)(kScreenGpuTimingMinSec, options.tuning.search.gpu_timing_min_sec);
+    return out;
+}
+
+// True when `r` measured a usable wall-clock time.
+bool is_valid_wall(const CandidateRunResult &r) {
+    return r.succeeded && r.wall_time_ns > 0.0 && std::isfinite(r.wall_time_ns);
+}
+
+// Share of the remaining budget given to one measured batch.
+struct BudgetSlice {
+    double frac;       // of the budget left after the caller's reserve
+    double floor_sec;  // lower bound, even when little or nothing is left
+};
+
+constexpr BudgetSlice kGroupWholePipelineSlice{1.0, 0.5};
+constexpr BudgetSlice kGroupNotIsolatableSlice{1.0, 0.8};
+constexpr BudgetSlice kGroupIsolatedSlice{1.0, 0.6};
+constexpr BudgetSlice kScreenSlice{0.65, 1.5};
+constexpr BudgetSlice kCrossoverSlice{0.55, 1.0};
+constexpr BudgetSlice kIsolatedScreenSlice{0.45, 1.5};
+constexpr BudgetSlice kGraftedSeedsSlice{0.6, 2.0};
+constexpr BudgetSlice kMergeSlice{0.7, 1.5};
+constexpr BudgetSlice kProfileBestSlice{1.0, 1.5};
+constexpr BudgetSlice kCegarSlice{1.0, 1.5};
+
+double slice_budget(const BudgetTimer &timer, double reserve_sec, BudgetSlice slice) {
+    return (std::max)(slice.floor_sec, (timer.remaining_sec() - reserve_sec) * slice.frac);
+}
+
 }  // namespace
 
 uint64_t compute_fusion_group_hash(const FuncGraphInfo &dag,
@@ -120,11 +158,8 @@ MemoizedGroupEvaluator::MemoizedGroupEvaluator(const Pipeline &pipeline,
                                                const Target &target,
                                                const HardwareModel &hw_model,
                                                const Options &options)
-    : pipeline_(pipeline), dag_(dag), target_(target), hw_model_(hw_model), group_options_(options) {
-    group_options_.tuning.search.timing_min_sec =
-        std::min(0.03, options.tuning.search.timing_min_sec);
-    group_options_.tuning.search.gpu_timing_min_sec =
-        std::min(0.08, options.tuning.search.gpu_timing_min_sec);
+    : pipeline_(pipeline), dag_(dag), target_(target), hw_model_(hw_model),
+      group_options_(with_screen_timing(options)) {
 }
 
 std::vector<CostEvaluation> MemoizedGroupEvaluator::evaluate_batch(
@@ -162,17 +197,14 @@ std::vector<CostEvaluation> MemoizedGroupEvaluator::evaluate_batch(
                 continue;
             }
             ++cache_misses_;
-            const double rem = std::max(0.5, timer.remaining_sec() - reserve_sec);
             const std::vector<CandidateRunResult> r = evaluate_candidates_batch(
                 pipeline_, {cand}, dag_, target_, hw_model_.raw_profile, group_options_,
-                /*collect_profile_counters=*/false, rem);
+                /*collect_profile_counters=*/false, slice_budget(timer, reserve_sec, kGroupWholePipelineSlice));
             ++total_evals;
-            const bool ok = !r.empty() && r[0].succeeded && r[0].wall_time_ns > 0.0 &&
-                            std::isfinite(r[0].wall_time_ns);
+            const bool ok = !r.empty() && is_valid_wall(r[0]);
             CachedGroupEntry entry;
             entry.succeeded = ok;
             entry.wall_ns = ok ? r[0].wall_time_ns : 0.0;
-            entry.compile_sec = !r.empty() ? r[0].compile_sec : 0.0;
             cache_[gh] = entry;
             if (ok) {
                 results[ci] = {true, entry.wall_ns};
@@ -193,13 +225,11 @@ std::vector<CostEvaluation> MemoizedGroupEvaluator::evaluate_batch(
         }
 
         if (!all_isolatable) {
-            const double rem = std::max(0.8, timer.remaining_sec() - reserve_sec);
             const std::vector<CandidateRunResult> r = evaluate_candidates_batch(
                 pipeline_, {cand}, dag_, target_, hw_model_.raw_profile, group_options_,
-                /*collect_profile_counters=*/false, rem);
+                /*collect_profile_counters=*/false, slice_budget(timer, reserve_sec, kGroupNotIsolatableSlice));
             ++total_evals;
-            if (!r.empty() && r[0].succeeded && r[0].wall_time_ns > 0.0 &&
-                std::isfinite(r[0].wall_time_ns)) {
+            if (!r.empty() && is_valid_wall(r[0])) {
                 results[ci] = {true, r[0].wall_time_ns};
             }
             continue;
@@ -222,20 +252,17 @@ std::vector<CostEvaluation> MemoizedGroupEvaluator::evaluate_batch(
                 for (int s : gdag.subgraphs[gi].root_cut_func_indices) {
                     interm_bytes += intermediate_sink_bytes(dag_, cand, s);
                 }
-                const double rem = std::max(0.6, timer.remaining_sec() - reserve_sec);
                 const std::vector<CandidateRunResult> gr = evaluate_candidates_batch(
                     pipeline_, {cand}, gdag, target_, hw_model_.raw_profile, group_options_,
-                    /*collect_profile_counters=*/false, rem,
+                    /*collect_profile_counters=*/false, slice_budget(timer, reserve_sec, kGroupIsolatedSlice),
                     /*isolated_subgraph_id=*/static_cast<int>(gi),
                     /*enforce_batch_hard_cap=*/true);
                 ++total_evals;
                 CachedGroupEntry entry;
                 entry.intermediate_bytes = interm_bytes;
-                if (!gr.empty() && gr[0].succeeded && gr[0].wall_time_ns > 0.0 &&
-                    std::isfinite(gr[0].wall_time_ns)) {
+                if (!gr.empty() && is_valid_wall(gr[0])) {
                     entry.succeeded = true;
                     entry.wall_ns = gr[0].wall_time_ns;
-                    entry.compile_sec = gr[0].compile_sec;
                 }
                 it = cache_.emplace(gh, entry).first;
             }
@@ -318,6 +345,50 @@ double observed_full_compile_sec(const DecisionLog &dlog) {
     return sec;
 }
 
+// Results that actually ran (not skipped for budget) count as evaluations.
+int count_evaluated(const std::vector<CandidateRunResult> &results) {
+    return static_cast<int>(std::count_if(results.begin(), results.end(),
+                                          [](const CandidateRunResult &r) { return !r.budget_skipped; }));
+}
+
+// `(wall_ns, index)` of every valid result, fastest first.
+std::vector<std::pair<double, size_t>> ranked_successes(const std::vector<CandidateRunResult> &results,
+                                                        size_t limit) {
+    std::vector<std::pair<double, size_t>> ranked;
+    for (size_t i = 0; i < limit && i < results.size(); ++i) {
+        if (is_valid_wall(results[i])) {
+            ranked.emplace_back(results[i].wall_time_ns, i);
+        }
+    }
+    std::sort(ranked.begin(), ranked.end());
+    return ranked;
+}
+
+// Times `batch` (whole pipeline, or subgraph `isolated_subgraph_id` alone) within `budget_sec`
+// and logs the batch as `stage`.
+std::vector<CandidateRunResult> measure_batch(const SearchInputs &in,
+                                              SearchState &st,
+                                              const std::string &stage,
+                                              const std::vector<ScheduleTree> &batch,
+                                              double budget_sec,
+                                              const Options &options,
+                                              int isolated_subgraph_id = -1) {
+    const double t0 = st.timer.elapsed_sec();
+    std::vector<CandidateRunResult> results =
+        isolated_subgraph_id < 0 ?
+            evaluate_candidates_batch(in.pipeline, batch, in.dag, in.target, in.hw_model.raw_profile,
+                                      options, /*collect_profile_counters=*/false, budget_sec) :
+            evaluate_candidates_batch(in.pipeline, batch, in.dag, in.target, in.hw_model.raw_profile,
+                                      options, /*collect_profile_counters=*/false, budget_sec,
+                                      isolated_subgraph_id, /*enforce_batch_hard_cap=*/true);
+    record_batch_summary(st.log, stage, static_cast<int>(batch.size()), budget_sec,
+                         st.timer.elapsed_sec() - t0, results);
+    return results;
+}
+
+// Records whole-pipeline `results` for `batch`: counts evaluations, feeds the surrogate, keeps
+// runner-ups, fills in the baseline time, and updates the best schedule. Returns true if the
+// best improved.
 bool record_whole_pipeline_batch(const SearchInputs &in, SearchState &st,
                                  const std::vector<ScheduleTree> &batch,
                                  const std::vector<CandidateRunResult> &results) {
@@ -325,11 +396,11 @@ bool record_whole_pipeline_batch(const SearchInputs &in, SearchState &st,
     const uint64_t base_h = in.baseline_tree.structural_hash();
     for (size_t i = 0; i < batch.size() && i < results.size(); ++i) {
         const CandidateRunResult &r = results[i];
-        if (r.timed_out && r.error_message == "Batch budget expired") {
+        if (r.budget_skipped) {
             continue;
         }
         ++st.total_evaluations;
-        if (!r.succeeded || r.wall_time_ns <= 0.0 || !std::isfinite(r.wall_time_ns)) {
+        if (!is_valid_wall(r)) {
             continue;
         }
         record_surrogate_observations(st.surrogate, batch[i], in.dag, r, in.hw_model.raw_profile);
@@ -346,8 +417,45 @@ bool record_whole_pipeline_batch(const SearchInputs &in, SearchState &st,
     return improved;
 }
 
+// Measures `batch` as whole pipelines and records the results; returns true if the best improved.
+bool measure_and_record(const SearchInputs &in,
+                        SearchState &st,
+                        const std::string &stage,
+                        const std::vector<ScheduleTree> &batch,
+                        double budget_sec) {
+    const std::vector<CandidateRunResult> results =
+        measure_batch(in, st, stage, batch, budget_sec, in.options);
+    return record_whole_pipeline_batch(in, st, batch, results);
+}
+
+// True when the best schedule can be re-run with `Target::Profile` per-Func counters.
+bool can_profile_best(const SearchInputs &in, const SearchState &st) {
+    return !in.hw_model.caps.is_gpu &&
+           !schedule_uses_profiler_incompatible_feature(st.best_tree, in.hw_model.caps);
+}
+
+// Profiles the best schedule; on success its per-Func counters replace `best_metrics` and feed
+// the surrogate.
+void profile_best(const SearchInputs &in, SearchState &st, double timeout_sec) {
+    const CandidateRunResult prof = evaluate_candidate(
+        in.pipeline, st.best_tree, in.dag, in.target, in.hw_model.raw_profile, in.options,
+        /*collect_profile_counters=*/true, timeout_sec);
+    ++st.total_evaluations;
+    if (prof.succeeded && !prof.func_metrics.empty()) {
+        st.best_metrics = prof.func_metrics;
+        record_surrogate_observations(st.surrogate, st.best_tree, in.dag, prof, in.hw_model.raw_profile);
+    }
+}
+
+// Budget held back for Phase 4 while Phase 3 runs: a quarter of the total, at least 3.5 s, at
+// most 35%.
+constexpr double kPhase4ReserveFrac = 0.25;
+constexpr double kPhase4ReserveMinSec = 3.5;
+constexpr double kPhase4ReserveMaxFrac = 0.35;
+
 double phase4_reserve_sec_for(const Options &options) {
-    return (std::min)(options.budget_sec * 0.35, (std::max)(3.5, options.budget_sec * 0.25));
+    return (std::min)(options.budget_sec * kPhase4ReserveMaxFrac,
+                      (std::max)(kPhase4ReserveMinSec, options.budget_sec * kPhase4ReserveFrac));
 }
 
 }  // namespace
@@ -467,26 +575,14 @@ void screen_subgraph_groups(const SearchInputs &in, SearchState &st) {
         push_cand(in.baseline_tree);
 
         if (!batch.empty() && !st.timer.expired(phase4_reserve)) {
-            const double b_sec =
-                (std::max)(1.5, (st.timer.remaining_sec() - phase4_reserve) * 0.65);
-            const double t0 = st.timer.elapsed_sec();
-            const std::vector<CandidateRunResult> res = evaluate_candidates_batch(
-                in.pipeline, batch, in.dag, in.target, hw, in.options,
-                /*collect_profile_counters=*/false, b_sec);
-            record_batch_summary(
-                st.log, "groups_single_screen", static_cast<int>(batch.size()),
-                b_sec, st.timer.elapsed_sec() - t0, res);
+            const std::vector<CandidateRunResult> res =
+                measure_batch(in, st, "groups_single_screen", batch,
+                              slice_budget(st.timer, phase4_reserve, kScreenSlice), in.options);
             record_whole_pipeline_batch(in, st, batch, res);
 
             if (num_subgraphs >= 2 && !st.timer.expired(phase4_reserve + 0.8)) {
-                std::vector<std::pair<double, size_t>> screen_ranked;
-                for (size_t i = 0; i < batch.size() && i < res.size(); ++i) {
-                    if (res[i].succeeded && res[i].wall_time_ns > 0.0 &&
-                        std::isfinite(res[i].wall_time_ns)) {
-                        screen_ranked.emplace_back(res[i].wall_time_ns, i);
-                    }
-                }
-                std::sort(screen_ranked.begin(), screen_ranked.end());
+                const std::vector<std::pair<double, size_t>> screen_ranked =
+                    ranked_successes(res, batch.size());
                 std::vector<ScheduleTree> cross_batch;
                 const ScheduleTree &best_c =
                     screen_ranked.empty() ? st.best_tree : batch[screen_ranked[0].second];
@@ -503,17 +599,8 @@ void screen_subgraph_groups(const SearchInputs &in, SearchState &st) {
                     }
                 }
                 if (!cross_batch.empty()) {
-                    const double c_sec =
-                        (std::max)(1.0, (st.timer.remaining_sec() - phase4_reserve) * 0.55);
-                    const double tc0 = st.timer.elapsed_sec();
-                    const std::vector<CandidateRunResult> c_res = evaluate_candidates_batch(
-                        in.pipeline, cross_batch, in.dag, in.target, hw,
-                        in.options, /*collect_profile_counters=*/false, c_sec);
-                    record_batch_summary(
-                        st.log, "groups_screen_crossover",
-                        static_cast<int>(cross_batch.size()),
-                        c_sec, st.timer.elapsed_sec() - tc0, c_res);
-                    record_whole_pipeline_batch(in, st, cross_batch, c_res);
+                    measure_and_record(in, st, "groups_screen_crossover", cross_batch,
+                                       slice_budget(st.timer, phase4_reserve, kCrossoverSlice));
                 }
             }
         }
@@ -575,13 +662,8 @@ void screen_subgraph_groups(const SearchInputs &in, SearchState &st) {
             runnable_sgs.resize(5);
         }
 
-        Options iso_opts = in.options;
-        iso_opts.tuning.search.timing_min_sec =
-            (std::min)(0.03, in.options.tuning.search.timing_min_sec);
-        iso_opts.tuning.search.gpu_timing_min_sec =
-            (std::min)(0.08, in.options.tuning.search.gpu_timing_min_sec);
-        const double iso_total_budget =
-            (std::max)(1.5, (st.timer.remaining_sec() - phase4_reserve) * 0.45);
+        const Options iso_opts = with_screen_timing(in.options);
+        const double iso_total_budget = slice_budget(st.timer, phase4_reserve, kIsolatedScreenSlice);
         const double iso_deadline = st.timer.elapsed_sec() + iso_total_budget;
 
         for (size_t oi = 0; oi < runnable_sgs.size(); ++oi) {
@@ -601,29 +683,12 @@ void screen_subgraph_groups(const SearchInputs &in, SearchState &st) {
             const double rem_iso = (std::max)(0.8, iso_deadline - st.timer.elapsed_sec());
             const double slice_sec =
                 (std::max)(0.8, rem_iso / static_cast<double>(runnable_sgs.size() - oi));
-            const double t0 = st.timer.elapsed_sec();
-            const std::vector<CandidateRunResult> sg_res = evaluate_candidates_batch(
-                in.pipeline, sg_batch, in.dag, in.target, hw, iso_opts,
-                /*collect_profile_counters=*/false, slice_sec,
-                /*isolated_subgraph_id=*/s, /*enforce_batch_hard_cap=*/true);
-            record_batch_summary(
-                st.log, "groups_iso_sg_" + std::to_string(s),
-                static_cast<int>(sg_batch.size()), slice_sec,
-                st.timer.elapsed_sec() - t0, sg_res);
-
-            std::vector<std::pair<double, size_t>> scored;
-            for (size_t i = 0; i < sg_res.size(); ++i) {
-                if (sg_res[i].timed_out && sg_res[i].error_message == "Batch budget expired") {
-                    continue;
-                }
-                ++st.total_evaluations;
-                if (sg_res[i].succeeded && sg_res[i].wall_time_ns > 0.0 &&
-                    std::isfinite(sg_res[i].wall_time_ns)) {
-                    scored.emplace_back(sg_res[i].wall_time_ns, i);
-                }
-            }
+            const std::vector<CandidateRunResult> sg_res =
+                measure_batch(in, st, "groups_iso_sg_" + std::to_string(s), sg_batch, slice_sec,
+                              iso_opts, /*isolated_subgraph_id=*/s);
+            st.total_evaluations += count_evaluated(sg_res);
+            const std::vector<std::pair<double, size_t>> scored = ranked_successes(sg_res, sg_res.size());
             if (!scored.empty()) {
-                std::sort(scored.begin(), scored.end());
                 const ScheduleTree &win1 = sg_batch[scored[0].second];
                 const ScheduleTree &win2 =
                     scored.size() > 1 ? sg_batch[scored[1].second] : win1;
@@ -708,19 +773,9 @@ void screen_subgraph_groups(const SearchInputs &in, SearchState &st) {
             push_seed(graft_or_single(in.dag, sw_per_sg));
         }
         if (!seed_composites.empty() && !st.timer.expired(1.5)) {
-            const double g_sec = (std::max)(2.0,
-                                            (st.timer.remaining_sec() -
-                                             (std::min)(phase4_reserve, st.timer.remaining_sec() * 0.5)) *
-                                                0.6);
-            const double t0 = st.timer.elapsed_sec();
-            const std::vector<CandidateRunResult> g_res = evaluate_candidates_batch(
-                in.pipeline, seed_composites, in.dag, in.target, hw,
-                in.options, /*collect_profile_counters=*/false, g_sec);
-            record_batch_summary(
-                st.log, "groups_grafted_seeds",
-                static_cast<int>(seed_composites.size()), g_sec,
-                st.timer.elapsed_sec() - t0, g_res);
-            record_whole_pipeline_batch(in, st, seed_composites, g_res);
+            measure_and_record(in, st, "groups_grafted_seeds", seed_composites,
+                               slice_budget(st.timer, (std::min)(phase4_reserve, st.timer.remaining_sec() * 0.5),
+                                            kGraftedSeedsSlice));
         }
     }
 
@@ -787,18 +842,10 @@ void merge_tactical_groups(const SearchInputs &in, SearchState &st) {
         if (finalists_to_confirm.empty() || st.timer.expired(phase4_reserve + 0.5)) {
             break;
         }
-        const double m_sec =
-            (std::max)(1.5, (st.timer.remaining_sec() - phase4_reserve) * 0.7);
-        const double t0 = st.timer.elapsed_sec();
-        const std::vector<CandidateRunResult> m_res = evaluate_candidates_batch(
-            in.pipeline, finalists_to_confirm, in.dag, in.target, hw,
-            in.options, /*collect_profile_counters=*/false, m_sec);
-        record_batch_summary(
-            st.log, "groups_merge_round" + std::to_string(pass),
-            static_cast<int>(finalists_to_confirm.size()), m_sec,
-            st.timer.elapsed_sec() - t0, m_res);
+        const double m_sec = slice_budget(st.timer, phase4_reserve, kMergeSlice);
         ++merge_rounds;
-        if (!record_whole_pipeline_batch(in, st, finalists_to_confirm, m_res)) {
+        if (!measure_and_record(in, st, "groups_merge_round" + std::to_string(pass),
+                                finalists_to_confirm, m_sec)) {
             break;
         }
     }
@@ -809,18 +856,8 @@ void merge_tactical_groups(const SearchInputs &in, SearchState &st) {
 
     // Populate instruction/thread counters via `Target::Profile` on compact CPU DAGs,
     // falling back to isolated per-group timing when `Target::Profile` is unavailable.
-    if (!in.hw_model.caps.is_gpu && in.dag.nodes.size() < 22 &&
-        !schedule_uses_profiler_incompatible_feature(st.best_tree, in.hw_model.caps) &&
-        !st.timer.expired(3.0)) {
-        const CandidateRunResult prof = evaluate_candidate(
-            in.pipeline, st.best_tree, in.dag, in.target, hw,
-            in.options, /*collect_profile_counters=*/true,
-            (std::max)(1.5, st.timer.remaining_sec() - 2.0));
-        ++st.total_evaluations;
-        if (prof.succeeded && !prof.func_metrics.empty()) {
-            st.best_metrics = prof.func_metrics;
-            record_surrogate_observations(st.surrogate, st.best_tree, in.dag, prof, hw);
-        }
+    if (can_profile_best(in, st) && in.dag.nodes.size() < 22 && !st.timer.expired(3.0)) {
+        profile_best(in, st, slice_budget(st.timer, /*reserve_sec=*/2.0, kProfileBestSlice));
     }
     if (st.best_metrics.empty()) {
         measure_group_profile_metrics(
@@ -971,16 +1008,24 @@ double predict_move_ns(const SurrogateModel &surrogate,
     return total_ns;
 }
 
-int run_one_cegar_round(const SearchInputs &in, SearchState &st, int round, double reserve_sec) {
-    const SearchTuningConfig &stune = in.options.tuning.search;
-    const HardwareProfile &hw = in.hw_model.raw_profile;
-    TraceReport empty_trace;
-    const TraceReport &trace_ref = in.trace != nullptr ? *in.trace : empty_trace;
+void log_rewrite(DecisionLog &log,
+                 const ScheduleMove &move,
+                 bool evaluated,
+                 double measured_ms,
+                 bool accepted,
+                 const char *status) {
+    log.rewrites.push_back(RewriteProposalEntry{
+        move.tactic_name,
+        std::vector<std::string>(move.mutated_funcs.begin(), move.mutated_funcs.end()),
+        move.estimated_delta_ns * 1e-6,
+        evaluated,
+        measured_ms,
+        accepted,
+        status});
+}
 
-    st.surrogate.fit(stune.nnls_ridge_lambda, stune.surrogate_mode);
-    const std::vector<int> bottleneck_indices = rank_bottlenecks(
-        in.dag, st.best_tree, st.best_metrics, stune.nnls_top_bottlenecks);
-
+// Logs each bottleneck Func with its profiled time and share of the profiled total.
+void record_bottlenecks(const SearchInputs &in, SearchState &st, const std::vector<int> &bottleneck_indices) {
     double total_prof_ns = 0.0;
     for (const auto &kv : st.best_metrics) {
         total_prof_ns += kv.second.time_ns + kv.second.device_copy_time_ns;
@@ -992,15 +1037,27 @@ int run_one_cegar_round(const SearchInputs &in, SearchState &st, int round, doub
         if (auto mit = st.best_metrics.find(bn.name); mit != st.best_metrics.end()) {
             p_ns = mit->second.time_ns + mit->second.device_copy_time_ns;
         }
-        const char *pl_str = bs != nullptr ? placement_name(bs->placement) : "ComputeRoot";
         st.log.bottlenecks.push_back(BottleneckFuncEntry{
             bn.name,
             bn.subgraph_id,
-            pl_str,
+            bs != nullptr ? placement_name(bs->placement) : "ComputeRoot",
             p_ns * 1e-6,
             total_prof_ns > 0.0 ? (100.0 * p_ns / total_prof_ns) : 0.0,
             bs != nullptr ? (bs->est_roofline_ns * 1e-6) : 0.0});
     }
+}
+
+int run_one_cegar_round(const SearchInputs &in, SearchState &st, int round, double reserve_sec) {
+    const SearchTuningConfig &stune = in.options.tuning.search;
+    const HardwareProfile &hw = in.hw_model.raw_profile;
+    TraceReport empty_trace;
+    const TraceReport &trace_ref = in.trace != nullptr ? *in.trace : empty_trace;
+
+    st.surrogate.fit(stune.nnls_ridge_lambda, stune.surrogate_mode);
+    const std::vector<int> bottleneck_indices = rank_bottlenecks(
+        in.dag, st.best_tree, st.best_metrics, stune.nnls_top_bottlenecks);
+
+    record_bottlenecks(in, st, bottleneck_indices);
 
     if (st.timer.expired(1.5 + reserve_sec)) {
         aslog(1) << "ProfileGuided [Phase 4]: skipping hardware coordinate descent (remaining budget "
@@ -1059,14 +1116,7 @@ int run_one_cegar_round(const SearchInputs &in, SearchState &st, int round, doub
                    feasible_neighbors.size());
     if (max_cd_evals == 0 || st.timer.expired(1.0 + reserve_sec)) {
         for (const ScheduleMove &pn : feasible_neighbors) {
-            st.log.rewrites.push_back(RewriteProposalEntry{
-                pn.tactic_name,
-                std::vector<std::string>(pn.mutated_funcs.begin(), pn.mutated_funcs.end()),
-                pn.estimated_delta_ns * 1e-6,
-                false,
-                -1.0,
-                false,
-                "skipped_budget"});
+            log_rewrite(st.log, pn, /*evaluated=*/false, -1.0, /*accepted=*/false, "skipped_budget");
         }
         return 0;
     }
@@ -1078,16 +1128,9 @@ int run_one_cegar_round(const SearchInputs &in, SearchState &st, int round, doub
         st.evaluated_hashes.insert(feasible_neighbors[idx].candidate.structural_hash());
     }
 
-    const double cd_budget =
-        (std::max)(1.5, st.timer.remaining_sec() - 0.8 - reserve_sec);
-    const double t_cd0 = st.timer.elapsed_sec();
-    const std::vector<CandidateRunResult> cd_results = evaluate_candidates_batch(
-        in.pipeline, cd_batch, in.dag, in.target, hw, in.options,
-        /*collect_profile_counters=*/false, cd_budget);
-    record_batch_summary(
-        st.log, "phase4_round" + std::to_string(round),
-        static_cast<int>(cd_batch.size()), cd_budget,
-        st.timer.elapsed_sec() - t_cd0, cd_results);
+    const std::vector<CandidateRunResult> cd_results =
+        measure_batch(in, st, "phase4_round" + std::to_string(round), cd_batch,
+                      slice_budget(st.timer, 0.8 + reserve_sec, kCegarSlice), in.options);
 
     int measured = 0;
     for (size_t idx = 0; idx < feasible_neighbors.size(); ++idx) {
@@ -1096,28 +1139,15 @@ int run_one_cegar_round(const SearchInputs &in, SearchState &st, int round, doub
             break;
         }
         const CandidateRunResult &res = cd_results[idx];
-        if (res.timed_out && res.error_message == "Batch budget expired") {
-            st.log.rewrites.push_back(RewriteProposalEntry{
-                pn.tactic_name,
-                std::vector<std::string>(pn.mutated_funcs.begin(), pn.mutated_funcs.end()),
-                pn.estimated_delta_ns * 1e-6,
-                false,
-                -1.0,
-                false,
-                "batch_budget_expired"});
+        if (res.budget_skipped) {
+            log_rewrite(st.log, pn, /*evaluated=*/false, -1.0, /*accepted=*/false, "batch_budget_expired");
             continue;
         }
         ++st.total_evaluations;
         ++measured;
         if (!res.succeeded || res.wall_time_ns <= 0.0) {
-            st.log.rewrites.push_back(RewriteProposalEntry{
-                pn.tactic_name,
-                std::vector<std::string>(pn.mutated_funcs.begin(), pn.mutated_funcs.end()),
-                pn.estimated_delta_ns * 1e-6,
-                true,
-                -1.0,
-                false,
-                res.timed_out ? "timed_out" : "failed"});
+            log_rewrite(st.log, pn, /*evaluated=*/true, -1.0, /*accepted=*/false,
+                        res.timed_out ? "timed_out" : "failed");
             continue;
         }
         st.timed_candidates.push_back(TimedCandidate{cd_batch[idx], res.wall_time_ns});
@@ -1129,14 +1159,8 @@ int run_one_cegar_round(const SearchInputs &in, SearchState &st, int round, doub
             st.best_score_ns = res.wall_time_ns;
             st.best_tree = cd_batch[idx];
         }
-        st.log.rewrites.push_back(RewriteProposalEntry{
-            pn.tactic_name,
-            std::vector<std::string>(pn.mutated_funcs.begin(), pn.mutated_funcs.end()),
-            pn.estimated_delta_ns * 1e-6,
-            true,
-            res.wall_time_ns * 1e-6,
-            improved,
-            improved ? "accepted" : "slower"});
+        log_rewrite(st.log, pn, /*evaluated=*/true, res.wall_time_ns * 1e-6, improved,
+                    improved ? "accepted" : "slower");
     }
     return measured;
 }
@@ -1155,19 +1179,9 @@ void run_bottleneck_cegar(const SearchInputs &in, SearchState &st) {
             break;
         }
         ++p4_rounds;
-        if (st.best_score_ns < before_ns && !in.hw_model.caps.is_gpu &&
-            !schedule_uses_profiler_incompatible_feature(st.best_tree, in.hw_model.caps) &&
+        if (st.best_score_ns < before_ns && can_profile_best(in, st) &&
             !st.timer.expired(confirm_reserve_sec + 1.5)) {
-            const CandidateRunResult prof = evaluate_candidate(
-                in.pipeline, st.best_tree, in.dag, in.target,
-                in.hw_model.raw_profile, in.options,
-                /*collect_profile_counters=*/true, st.timer.remaining_sec() - confirm_reserve_sec);
-            ++st.total_evaluations;
-            if (prof.succeeded && !prof.func_metrics.empty()) {
-                st.best_metrics = prof.func_metrics;
-                record_surrogate_observations(st.surrogate, st.best_tree, in.dag, prof,
-                                              in.hw_model.raw_profile);
-            }
+            profile_best(in, st, st.timer.remaining_sec() - confirm_reserve_sec);
         }
     }
     st.log.record_phase(
@@ -1250,13 +1264,9 @@ void guard_and_confirm(const SearchInputs &in, SearchState &st) {
                !st.timer.expired(1.0)) {
         Options confirm_opts = in.options;
         confirm_opts.compile_specializations = true;
-        const double t_cf = st.timer.elapsed_sec();
-        const std::vector<CandidateRunResult> confirm = evaluate_candidates_batch(
-            in.pipeline, {emitted, st.best_tree}, in.dag, in.target, hw,
-            confirm_opts, /*collect_profile_counters=*/false, st.timer.remaining_sec());
-        record_batch_summary(
-            st.log, "confirm_emitted", 2, st.timer.remaining_sec(),
-            st.timer.elapsed_sec() - t_cf, confirm);
+        const std::vector<CandidateRunResult> confirm =
+            measure_batch(in, st, "confirm_emitted", {emitted, st.best_tree},
+                          st.timer.remaining_sec(), confirm_opts);
         const bool emitted_ok = confirm[0].succeeded && confirm[0].wall_time_ns > 0.0;
         const bool measured_ok = confirm[1].succeeded && confirm[1].wall_time_ns > 0.0;
         if (emitted_ok && (!measured_ok || confirm[0].wall_time_ns <= confirm[1].wall_time_ns)) {

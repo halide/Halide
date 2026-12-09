@@ -47,13 +47,6 @@ struct CostEvaluation {
 // uncached/mutated fusion groups while reusing unchanged groups in O(1) (`0 ms`).
 class MemoizedGroupEvaluator {
 public:
-    struct CachedGroupEntry {
-        bool succeeded = false;
-        double wall_ns = 0.0;
-        double compile_sec = 0.0;
-        int64_t intermediate_bytes = 0;
-    };
-
     MemoizedGroupEvaluator(const Pipeline &pipeline,
                            const FuncGraphInfo &dag,
                            const Target &target,
@@ -78,6 +71,12 @@ public:
     }
 
 private:
+    struct CachedGroupEntry {
+        bool succeeded = false;
+        double wall_ns = 0.0;
+        int64_t intermediate_bytes = 0;
+    };
+
     const Pipeline &pipeline_;
     const FuncGraphInfo &dag_;
     const Target &target_;

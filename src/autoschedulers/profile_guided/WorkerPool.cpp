@@ -545,6 +545,7 @@ public:
         for (size_t i = 0; i < b.results.size(); ++i) {
             if (!b.done[i]) {
                 b.results[i] = failed_result("Batch budget expired", /*timed_out=*/true);
+                b.results[i].budget_skipped = true;
             }
         }
         return std::move(b.results);

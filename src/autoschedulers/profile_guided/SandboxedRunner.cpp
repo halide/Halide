@@ -1611,6 +1611,8 @@ void parse_top_level_result_field(const std::string &key,
         res->timed_out = parse_bool_val(val);
     } else if (key == "out_of_memory") {
         res->out_of_memory = parse_bool_val(val);
+    } else if (key == "budget_skipped") {
+        res->budget_skipped = parse_bool_val(val);
     } else if (key == "error_message") {
         res->error_message = unescape_line(val);
     } else if (key == "wall_time_ns") {
@@ -1960,6 +1962,7 @@ void evaluate_batch_in_process(const Pipeline &pipeline,
         if (batch_timer.expired(0.15)) {
             (*results)[i].succeeded = false;
             (*results)[i].timed_out = true;
+            (*results)[i].budget_skipped = true;
             (*results)[i].error_message = "Batch budget expired";
             continue;
         }
@@ -1992,6 +1995,7 @@ void evaluate_batch_via_remote_hook(const Pipeline &pipeline,
     for (size_t i = 0; i < candidates.size(); ++i) {
         if (batch_timer.expired(0.2)) {
             (*results)[i].timed_out = true;
+            (*results)[i].budget_skipped = true;
             (*results)[i].error_message = "Batch budget expired";
             continue;
         }
@@ -2026,6 +2030,7 @@ std::string CandidateRunResult::serialize_text() const {
     oss << "succeeded=" << (succeeded ? 1 : 0) << "\n";
     oss << "timed_out=" << (timed_out ? 1 : 0) << "\n";
     oss << "out_of_memory=" << (out_of_memory ? 1 : 0) << "\n";
+    oss << "budget_skipped=" << (budget_skipped ? 1 : 0) << "\n";
     oss << "error_message=" << escape_line(error_message) << "\n";
     oss << "wall_time_ns=" << wall_time_ns << "\n";
     oss << "profiled_total_ns=" << profiled_total_ns << "\n";
@@ -2196,6 +2201,7 @@ CandidateRunResult evaluate_candidate_in_process(
         result.compile_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_compile0).count();
         if (on_compiled_wait_for_go && !on_compiled_wait_for_go()) {
             result.timed_out = true;
+            result.budget_skipped = true;
             result.error_message = "Batch budget expired";
             return result;
         }

@@ -815,6 +815,7 @@ std::vector<std::string> check_worker_protocol_round_trip() {
     r.succeeded = true;
     r.timed_out = false;
     r.out_of_memory = true;
+    r.budget_skipped = true;
     r.error_message = "line one\nline two with spaces";
     r.wall_time_ns = 12345.5;
     r.profiled_total_ns = 9876.25;
