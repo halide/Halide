@@ -708,8 +708,188 @@ void initialize_topological_nodes(const std::vector<std::string> &order,
     }
 }
 
-// Resolves `DimBound` for dimension `d` of `node` by cascading explicit `Func::bound()`,
-// output buffer constraints, `set_estimate()`, downstream `boxes_required`, and update `boxes_provided`.
+// A dimension's min / extent as resolved so far by the `resolve_func_dim_bound` cascade, and
+// whether each came from a constant.
+struct PartialDimBound {
+    std::optional<int64_t> min;
+    std::optional<int64_t> extent;
+    bool min_is_const = false;
+    bool extent_is_const = false;
+
+    bool complete() const {
+        return min && extent;
+    }
+};
+
+// Explicit `Func::bound()` on `var`.
+void bound_from_schedule(const Function &fn,
+                         const std::string &var,
+                         const Scope<Interval> &param_scope,
+                         PartialDimBound &b) {
+    const auto &sched_bounds = fn.schedule().bounds();
+    auto sb_it = sched_bounds.find(var);
+    if (sb_it == sched_bounds.end()) {
+        return;
+    }
+    if (auto cm = try_eval_const_i64(sb_it->second.min)) {
+        b.min = *cm;
+        b.min_is_const = true;
+    } else if (auto em = try_eval_estimated_i64(sb_it->second.min, param_scope, false)) {
+        b.min = *em;
+    }
+    if (auto ce = try_eval_const_i64(sb_it->second.extent)) {
+        b.extent = std::max<int64_t>(1, *ce);
+        b.extent_is_const = true;
+    } else if (auto ee = try_eval_estimated_i64(sb_it->second.extent, param_scope, true)) {
+        b.extent = std::max<int64_t>(1, *ee);
+    }
+}
+
+// The output buffer's bound buffer (which overrides everything) or its min / extent constraints.
+void bound_from_output_buffer(const Function &fn,
+                              int d,
+                              const Scope<Interval> &param_scope,
+                              PartialDimBound &b) {
+    const auto &out_bufs = fn.output_buffers();
+    if (out_bufs.empty() || d >= out_bufs[0].dimensions()) {
+        return;
+    }
+    const Parameter &ob = out_bufs[0];
+    if (ob.buffer().defined()) {
+        b.min = ob.buffer().dim(d).min();
+        b.extent = std::max<int64_t>(1, ob.buffer().dim(d).extent());
+        b.min_is_const = true;
+        b.extent_is_const = true;
+        return;
+    }
+    if (!b.min) {
+        if (auto cm = try_eval_const_i64(ob.min_constraint(d))) {
+            b.min = *cm;
+            b.min_is_const = true;
+        } else {
+            b.min = try_eval_estimated_i64(ob.min_constraint(d), param_scope, false);
+        }
+    }
+    if (!b.extent) {
+        if (auto ce = try_eval_const_i64(ob.extent_constraint(d))) {
+            b.extent = std::max<int64_t>(1, *ce);
+            b.extent_is_const = true;
+        } else if (auto ee = try_eval_estimated_i64(ob.extent_constraint(d), param_scope, true)) {
+            b.extent = std::max<int64_t>(1, *ee);
+        }
+    }
+}
+
+// `Func::set_estimate()` on `var` (latest first), then the output buffer's estimate constraints.
+void bound_from_estimates(const Function &fn,
+                          const std::string &var,
+                          int d,
+                          const Scope<Interval> &param_scope,
+                          PartialDimBound &b) {
+    const auto &sched_estimates = fn.schedule().estimates();
+    for (int e_idx = static_cast<int>(sched_estimates.size()) - 1; e_idx >= 0; --e_idx) {
+        if (sched_estimates[e_idx].var != var) {
+            continue;
+        }
+        if (!b.min && sched_estimates[e_idx].min.defined()) {
+            b.min = try_eval_estimated_i64(sched_estimates[e_idx].min, param_scope, false);
+        }
+        if (!b.extent && sched_estimates[e_idx].extent.defined()) {
+            if (auto ee = try_eval_estimated_i64(sched_estimates[e_idx].extent, param_scope, true)) {
+                b.extent = std::max<int64_t>(1, *ee);
+            }
+        }
+        if (b.complete()) {
+            break;
+        }
+    }
+    const auto &out_bufs = fn.output_buffers();
+    if (!b.complete() && !out_bufs.empty() && d < out_bufs[0].dimensions()) {
+        const Parameter &ob = out_bufs[0];
+        if (!b.min) {
+            b.min = try_eval_estimated_i64(ob.min_constraint_estimate(d), param_scope, false);
+        }
+        if (!b.extent) {
+            if (auto ee = try_eval_estimated_i64(ob.extent_constraint_estimate(d), param_scope, true)) {
+                b.extent = std::max<int64_t>(1, *ee);
+            }
+        }
+    }
+}
+
+// The constant region consumers require (merged with constant update-stage writes when an update
+// does not keep dim `d` pure), when it is finite and sane.
+void bound_from_const_required_box(const Function &fn,
+                                   int d,
+                                   const Box &const_req_box,
+                                   const Box &const_update_box,
+                                   PartialDimBound &b) {
+    if (static_cast<size_t>(d) >= const_req_box.size()) {
+        return;
+    }
+    auto cmin = try_eval_const_i64(const_req_box[d].min);
+    auto cmax = try_eval_const_i64(const_req_box[d].max);
+    bool upd_ok = true;
+    if (!fn.updates().empty()) {
+        bool pure_lhs_on_all_updates = (static_cast<size_t>(d) < fn.args().size());
+        if (pure_lhs_on_all_updates) {
+            const std::string &pvar = fn.args()[static_cast<size_t>(d)];
+            for (const Definition &udef : fn.updates()) {
+                if (static_cast<size_t>(d) >= udef.args().size()) {
+                    pure_lhs_on_all_updates = false;
+                    break;
+                }
+                const Variable *uv = udef.args()[static_cast<size_t>(d)].as<Variable>();
+                if (!uv || uv->name != pvar || uv->reduction_domain.defined()) {
+                    pure_lhs_on_all_updates = false;
+                    break;
+                }
+            }
+        }
+        if (!pure_lhs_on_all_updates) {
+            if (static_cast<size_t>(d) >= const_update_box.size()) {
+                upd_ok = false;
+            } else {
+                auto umin = try_eval_const_i64(const_update_box[d].min);
+                auto umax = try_eval_const_i64(const_update_box[d].max);
+                if (!umin || !umax) {
+                    upd_ok = false;
+                } else if (cmin && cmax) {
+                    cmin = (std::min)(*cmin, *umin);
+                    cmax = (std::max)(*cmax, *umax);
+                }
+            }
+        }
+    }
+    if (upd_ok && cmin && cmax && *cmax >= *cmin && (*cmax - *cmin + 1) <= kMaxSaneDimExtent) {
+        if (!b.min) {
+            b.min = *cmin;
+            b.min_is_const = true;
+        }
+        if (!b.extent) {
+            b.extent = *cmax - *cmin + 1;
+            b.extent_is_const = true;
+        }
+    }
+}
+
+// A symbolic interval (propagated requirement or update write), when it evaluates to a sane range.
+void bound_from_interval(const Interval &iv, const Scope<Interval> &param_scope, PartialDimBound &b) {
+    auto bmin = try_eval_estimated_i64(iv.min, param_scope, false);
+    auto bmax = try_eval_estimated_i64(iv.max, param_scope, true);
+    if (bmin && bmax && *bmax >= *bmin && (*bmax - *bmin + 1) <= kMaxSaneDimExtent) {
+        if (!b.min) {
+            b.min = *bmin;
+        }
+        if (!b.extent) {
+            b.extent = *bmax - *bmin + 1;
+        }
+    }
+}
+
+// Resolves `DimBound` for dimension `d` of `fn` by cascading explicit `Func::bound()`, output
+// buffer constraints, `set_estimate()`, constant consumer requirements, downstream
+// `boxes_required`, and update `boxes_provided`, falling back to a name-based default extent.
 DimBound resolve_func_dim_bound(const Function &fn,
                                 bool is_output,
                                 int d,
@@ -721,163 +901,29 @@ DimBound resolve_func_dim_bound(const Function &fn,
                                 const Box *const_req_box,
                                 const Box &const_update_box) {
     const std::string &var = fn.args()[d];
-    const auto &sched_bounds = fn.schedule().bounds();
-    const auto &sched_estimates = fn.schedule().estimates();
-    const auto &out_bufs = fn.output_buffers();
-
-    std::optional<int64_t> resolved_min;
-    std::optional<int64_t> resolved_ext;
-    bool min_is_const = false;
-    bool ext_is_const = false;
-
-    if (auto sb_it = sched_bounds.find(var); sb_it != sched_bounds.end()) {
-        if (auto cm = try_eval_const_i64(sb_it->second.min)) {
-            resolved_min = *cm;
-            min_is_const = true;
-        } else if (auto em = try_eval_estimated_i64(sb_it->second.min, param_scope, false)) {
-            resolved_min = *em;
-        }
-        if (auto ce = try_eval_const_i64(sb_it->second.extent)) {
-            resolved_ext = std::max<int64_t>(1, *ce);
-            ext_is_const = true;
-        } else if (auto ee = try_eval_estimated_i64(sb_it->second.extent, param_scope, true)) {
-            resolved_ext = std::max<int64_t>(1, *ee);
-        }
+    PartialDimBound b;
+    bound_from_schedule(fn, var, param_scope, b);
+    bound_from_output_buffer(fn, d, param_scope, b);
+    if (!b.complete()) {
+        bound_from_estimates(fn, var, d, param_scope, b);
     }
-
-    if (!out_bufs.empty() && d < out_bufs[0].dimensions()) {
-        const Parameter &ob = out_bufs[0];
-        if (ob.buffer().defined()) {
-            resolved_min = ob.buffer().dim(d).min();
-            resolved_ext = std::max<int64_t>(1, ob.buffer().dim(d).extent());
-            min_is_const = true;
-            ext_is_const = true;
-        } else {
-            if (!resolved_min) {
-                if (auto cm = try_eval_const_i64(ob.min_constraint(d))) {
-                    resolved_min = *cm;
-                    min_is_const = true;
-                } else {
-                    resolved_min = try_eval_estimated_i64(ob.min_constraint(d), param_scope, false);
-                }
-            }
-            if (!resolved_ext) {
-                if (auto ce = try_eval_const_i64(ob.extent_constraint(d))) {
-                    resolved_ext = std::max<int64_t>(1, *ce);
-                    ext_is_const = true;
-                } else if (auto ee = try_eval_estimated_i64(ob.extent_constraint(d), param_scope, true)) {
-                    resolved_ext = std::max<int64_t>(1, *ee);
-                }
-            }
-        }
+    if (!is_output && !b.complete() && const_req_box != nullptr) {
+        bound_from_const_required_box(fn, d, *const_req_box, const_update_box, b);
     }
-
-    if (!resolved_min || !resolved_ext) {
-        for (int e_idx = static_cast<int>(sched_estimates.size()) - 1; e_idx >= 0; --e_idx) {
-            if (sched_estimates[e_idx].var != var) {
-                continue;
-            }
-            if (!resolved_min && sched_estimates[e_idx].min.defined()) {
-                resolved_min = try_eval_estimated_i64(sched_estimates[e_idx].min, param_scope, false);
-            }
-            if (!resolved_ext && sched_estimates[e_idx].extent.defined()) {
-                if (auto ee = try_eval_estimated_i64(sched_estimates[e_idx].extent, param_scope, true)) {
-                    resolved_ext = std::max<int64_t>(1, *ee);
-                }
-            }
-            if (resolved_min && resolved_ext) {
-                break;
-            }
-        }
-        if ((!resolved_min || !resolved_ext) && !out_bufs.empty() && d < out_bufs[0].dimensions()) {
-            const Parameter &ob = out_bufs[0];
-            if (!resolved_min) {
-                resolved_min = try_eval_estimated_i64(ob.min_constraint_estimate(d), param_scope, false);
-            }
-            if (!resolved_ext) {
-                if (auto ee = try_eval_estimated_i64(ob.extent_constraint_estimate(d), param_scope, true)) {
-                    resolved_ext = std::max<int64_t>(1, *ee);
-                }
-            }
-        }
+    if (!b.complete() && propagated_req_box != nullptr && static_cast<size_t>(d) < propagated_req_box->size()) {
+        bound_from_interval((*propagated_req_box)[d], param_scope, b);
     }
-
-    auto apply_interval_fallback = [&](const Interval &iv) {
-        auto bmin = try_eval_estimated_i64(iv.min, param_scope, false);
-        auto bmax = try_eval_estimated_i64(iv.max, param_scope, true);
-        if (bmin && bmax && *bmax >= *bmin && (*bmax - *bmin + 1) <= kMaxSaneDimExtent) {
-            if (!resolved_min) {
-                resolved_min = *bmin;
-            }
-            if (!resolved_ext) {
-                resolved_ext = *bmax - *bmin + 1;
-            }
-        }
-    };
-
-    if (!is_output && (!resolved_min || !resolved_ext) &&
-        const_req_box != nullptr && static_cast<size_t>(d) < const_req_box->size()) {
-        auto cmin = try_eval_const_i64((*const_req_box)[d].min);
-        auto cmax = try_eval_const_i64((*const_req_box)[d].max);
-        bool upd_ok = true;
-        if (!fn.updates().empty()) {
-            bool pure_lhs_on_all_updates = (static_cast<size_t>(d) < fn.args().size());
-            if (pure_lhs_on_all_updates) {
-                const std::string &pvar = fn.args()[static_cast<size_t>(d)];
-                for (const Definition &udef : fn.updates()) {
-                    if (static_cast<size_t>(d) >= udef.args().size()) {
-                        pure_lhs_on_all_updates = false;
-                        break;
-                    }
-                    const Variable *uv = udef.args()[static_cast<size_t>(d)].as<Variable>();
-                    if (!uv || uv->name != pvar || uv->reduction_domain.defined()) {
-                        pure_lhs_on_all_updates = false;
-                        break;
-                    }
-                }
-            }
-            if (!pure_lhs_on_all_updates) {
-                if (static_cast<size_t>(d) >= const_update_box.size()) {
-                    upd_ok = false;
-                } else {
-                    auto umin = try_eval_const_i64(const_update_box[d].min);
-                    auto umax = try_eval_const_i64(const_update_box[d].max);
-                    if (!umin || !umax) {
-                        upd_ok = false;
-                    } else if (cmin && cmax) {
-                        cmin = (std::min)(*cmin, *umin);
-                        cmax = (std::max)(*cmax, *umax);
-                    }
-                }
-            }
-        }
-        if (upd_ok && cmin && cmax && *cmax >= *cmin && (*cmax - *cmin + 1) <= kMaxSaneDimExtent) {
-            if (!resolved_min) {
-                resolved_min = *cmin;
-                min_is_const = true;
-            }
-            if (!resolved_ext) {
-                resolved_ext = *cmax - *cmin + 1;
-                ext_is_const = true;
-            }
-        }
-    }
-
-    if ((!resolved_min || !resolved_ext) && propagated_req_box != nullptr &&
-        static_cast<size_t>(d) < propagated_req_box->size()) {
-        apply_interval_fallback((*propagated_req_box)[d]);
-    }
-    if ((!resolved_min || !resolved_ext) && static_cast<size_t>(d) < update_provided_box.size()) {
-        apply_interval_fallback(update_provided_box[d]);
+    if (!b.complete() && static_cast<size_t>(d) < update_provided_box.size()) {
+        bound_from_interval(update_provided_box[d], param_scope, b);
     }
 
     DimBound db;
     db.var = var;
-    db.min_est = resolved_min.value_or(0);
+    db.min_est = b.min.value_or(0);
     db.extent_est = std::clamp<int64_t>(
-        resolved_ext.value_or(default_extent_for_dim(var, d, dims, dtune)),
+        b.extent.value_or(default_extent_for_dim(var, d, dims, dtune)),
         1, kMaxSaneDimExtent);
-    db.is_constant = (min_is_const && ext_is_const);
+    db.is_constant = (b.min_is_const && b.extent_is_const);
     db.is_rvar = false;
     return db;
 }
