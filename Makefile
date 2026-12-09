@@ -1595,6 +1595,7 @@ PGAS_INTERNAL_TEST_SRCS = \
 	$(SRC_DIR)/autoschedulers/profile_guided/ScheduleEmitter.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/ScheduleExplainer.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/ScheduleGraph.cpp \
+	$(SRC_DIR)/autoschedulers/profile_guided/ScheduleIRUtils.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/ScheduleState.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/ScheduleTree.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/SearchPipeline.cpp \

@@ -47,6 +47,7 @@ PROFILE_GUIDED_PLUGIN_SRCS = \
 	$(SRC)/ScheduleEmitter.cpp \
 	$(SRC)/ScheduleExplainer.cpp \
 	$(SRC)/ScheduleGraph.cpp \
+	$(SRC)/ScheduleIRUtils.cpp \
 	$(SRC)/ScheduleState.cpp \
 	$(SRC)/ScheduleTree.cpp \
 	$(SRC)/SearchPipeline.cpp \
@@ -77,6 +78,7 @@ PROFILE_GUIDED_WORKER_SRCS = \
 	$(SRC)/RemoteHook.cpp \
 	$(SRC)/SandboxedRunner.cpp \
 	$(SRC)/ScheduleGraph.cpp \
+	$(SRC)/ScheduleIRUtils.cpp \
 	$(SRC)/ScheduleTree.cpp \
 	$(SRC)/Sha256Hasher.cpp \
 	$(SRC)/TraceAnalyzer.cpp \

@@ -1,5 +1,6 @@
 #include "ScheduleGraph.h"
 
+#include "ScheduleIRUtils.h"
 #include "ScheduleNames.h"
 
 #include <algorithm>
@@ -15,75 +16,6 @@ namespace ProfileGuided {
 namespace {
 
 constexpr const char *kVirtJsonLabel = "ScheduleGraph JSON";
-
-bool dim_matches_short(const std::string &dim_var, const std::string &name) {
-    if (dim_var == name) {
-        return true;
-    }
-    return dim_var.size() > name.size() &&
-           dim_var[dim_var.size() - name.size() - 1] == '.' &&
-           dim_var.compare(dim_var.size() - name.size(), name.size(), name) == 0;
-}
-
-bool is_rvar_on_func(const Func &fn, const std::string &var_name) {
-    if (var_name.empty() || var_name == "__outermost" || var_name == "__root") {
-        return false;
-    }
-    if (!fn.is_extern() && fn.function().has_pure_definition()) {
-        for (const auto &d : fn.function().definition().schedule().dims()) {
-            if (dim_matches_short(d.var, var_name)) {
-                return d.is_rvar();
-            }
-        }
-    }
-    for (const auto &upd : fn.function().updates()) {
-        for (const auto &d : upd.schedule().dims()) {
-            if (dim_matches_short(d.var, var_name)) {
-                return d.is_rvar();
-            }
-        }
-    }
-    return false;
-}
-
-void attach_compute_at(Func &f, const Func &anchor, const std::string &var_name) {
-    if (var_name.empty() || var_name == "__outermost") {
-        f.compute_at(anchor, Var::outermost());
-    } else if (is_rvar_on_func(anchor, var_name)) {
-        f.compute_at(anchor, RVar(var_name));
-    } else {
-        f.compute_at(anchor, Var(var_name));
-    }
-}
-
-void attach_store_at(Func &f, const Func &anchor, const std::string &var_name) {
-    if (var_name == "__root") {
-        f.store_root();
-    } else if (var_name.empty() || var_name == "__outermost") {
-        f.store_at(anchor, Var::outermost());
-    } else if (is_rvar_on_func(anchor, var_name)) {
-        f.store_at(anchor, RVar(var_name));
-    } else {
-        f.store_at(anchor, Var(var_name));
-    }
-}
-
-void attach_hoist_storage(Func &f, const Func &anchor, const std::string &var_name) {
-    if (var_name == "__root") {
-        f.hoist_storage_root();
-    } else if (var_name.empty() || var_name == "__outermost") {
-        f.hoist_storage(anchor, Var::outermost());
-    } else if (is_rvar_on_func(anchor, var_name)) {
-        f.hoist_storage(anchor, RVar(var_name));
-    } else {
-        f.hoist_storage(anchor, Var(var_name));
-    }
-}
-
-std::string short_dim_name_sg(const std::string &s) {
-    const size_t dot = s.rfind('.');
-    return (dot == std::string::npos) ? s : s.substr(dot + 1);
-}
 
 std::string sanitize_ident(const std::string &raw,
                            const char *prefix,
@@ -372,67 +304,6 @@ void apply_self_wrap_root(Func &f,
 
 }  // namespace
 
-std::string resolve_legal_hoist_var_on_func(const Func &cons, const std::string &anchor_var) {
-    if (anchor_var.empty() || anchor_var == "__outermost" || anchor_var == "__root") {
-        return anchor_var;
-    }
-
-    auto collect_chain_for_dims = [&](const std::vector<Dim> &dims, std::vector<std::string> *out_chain) -> bool {
-        size_t pos = dims.size();
-        for (size_t i = 0; i < dims.size(); ++i) {
-            if (dim_matches_short(dims[i].var, anchor_var)) {
-                pos = i;
-                break;
-            }
-        }
-        if (pos == dims.size()) {
-            return false;
-        }
-        out_chain->clear();
-        for (size_t p = pos; p < dims.size(); ++p) {
-            out_chain->push_back(short_dim_name_sg(dims[p].var));
-            if (dims[p].is_parallel()) {
-                break;
-            }
-        }
-        return true;
-    };
-
-    std::vector<std::vector<std::string>> chains;
-    if (!cons.is_extern() && cons.function().has_pure_definition()) {
-        std::vector<std::string> ch;
-        if (collect_chain_for_dims(cons.function().definition().schedule().dims(), &ch)) {
-            chains.push_back(std::move(ch));
-        }
-    }
-    for (const auto &upd : cons.function().updates()) {
-        std::vector<std::string> ch;
-        if (collect_chain_for_dims(upd.schedule().dims(), &ch)) {
-            chains.push_back(std::move(ch));
-        }
-    }
-
-    if (chains.empty()) {
-        return anchor_var;
-    }
-
-    const auto &primary = chains.front();
-    for (size_t idx = primary.size(); idx > 0; --idx) {
-        const std::string &cand = primary[idx - 1];
-        bool in_all = true;
-        for (size_t k = 1; k < chains.size(); ++k) {
-            if (std::find(chains[k].begin(), chains[k].end(), cand) == chains[k].end()) {
-                in_all = false;
-                break;
-            }
-        }
-        if (in_all) {
-            return cand;
-        }
-    }
-    return anchor_var;
-}
-
 std::vector<std::vector<Func>> create_virtual_clone_handles(
     const std::vector<FuncScheduleSpec> &funcs,
     std::vector<Func> &idx_to_func,
@@ -525,7 +396,7 @@ void apply_virtual_stage_nodes_to_pipeline(
                 Func reg_w = targets.empty() ? f.in() : f.in(targets[0]);
                 const std::string &reg_var =
                     vn.reg_compute_at_var.empty() ? vn.compute_at_var : vn.reg_compute_at_var;
-                attach_compute_at(reg_w, anc_it->second, reg_var);
+                compute_at_target(reg_w, anc_it->second, reg_var);
                 const auto rw_args = reg_w.args();
                 const int rvec = (std::max)(1, vn.reg_vec_lanes);
                 if (target.has_gpu_feature() && !rw_args.empty()) {
@@ -563,15 +434,15 @@ void apply_virtual_stage_nodes_to_pipeline(
                 wrap.store_in(vn.memory_type);
             }
             if (!vn.store_at_var.empty()) {
-                attach_store_at(wrap, anc_it->second, vn.store_at_var);
+                store_at_target(wrap, anc_it->second, vn.store_at_var);
             }
-            attach_compute_at(wrap, anc_it->second, vn.compute_at_var);
+            compute_at_target(wrap, anc_it->second, vn.compute_at_var);
             if (!target.has_gpu_feature() && vn.hoist_storage &&
                 vn.memory_type != MemoryType::Stack && vn.memory_type != MemoryType::Register) {
                 const std::string &hoist_base = vn.store_at_var.empty() ? vn.compute_at_var : vn.store_at_var;
-                const std::string hoist_v = resolve_legal_hoist_var_on_func(anc_it->second, hoist_base);
+                const std::string hoist_v = resolve_legal_hoist_var(anc_it->second, hoist_base);
                 if (!hoist_v.empty() && hoist_v != vn.compute_at_var) {
-                    attach_hoist_storage(wrap, anc_it->second, hoist_v);
+                    hoist_storage_target(wrap, anc_it->second, hoist_v);
                 }
             }
             schedule_wrapper_tiling(wrap, vn, target);
@@ -590,7 +461,7 @@ void apply_virtual_stage_nodes_to_pipeline(
 
             if (vn.stage_loads_in_registers && !vn.reg_compute_at_var.empty() && targets.size() == 1) {
                 Func reg_w = wrap.in(targets[0]);
-                attach_compute_at(reg_w, targets[0], vn.reg_compute_at_var);
+                compute_at_target(reg_w, targets[0], vn.reg_compute_at_var);
                 const auto rw_args = reg_w.args();
                 const int rvec = (std::max)(1, vn.reg_vec_lanes);
                 if (!target.has_gpu_feature()) {
@@ -658,15 +529,15 @@ void apply_virtual_stage_nodes_to_pipeline(
                 cl.store_in(vn.memory_type);
             }
             if (!vn.store_at_var.empty()) {
-                attach_store_at(cl, anc_it->second, vn.store_at_var);
+                store_at_target(cl, anc_it->second, vn.store_at_var);
             }
-            attach_compute_at(cl, anc_it->second, vn.compute_at_var);
+            compute_at_target(cl, anc_it->second, vn.compute_at_var);
             if (vn.hoist_storage && vn.memory_type != MemoryType::Stack &&
                 vn.memory_type != MemoryType::Register) {
                 const std::string &hoist_base = vn.store_at_var.empty() ? vn.compute_at_var : vn.store_at_var;
-                const std::string hoist_v = resolve_legal_hoist_var_on_func(anc_it->second, hoist_base);
+                const std::string hoist_v = resolve_legal_hoist_var(anc_it->second, hoist_base);
                 if (!hoist_v.empty() && hoist_v != vn.compute_at_var) {
-                    attach_hoist_storage(cl, anc_it->second, hoist_v);
+                    hoist_storage_target(cl, anc_it->second, hoist_v);
                 }
             }
             schedule_wrapper_tiling(cl, vn, target);
@@ -686,9 +557,9 @@ void apply_virtual_stage_nodes_to_pipeline(
                 auto anc_it = name_to_func.find(vn.anchor_func);
                 if (anc_it != name_to_func.end() && !anc_it->second.is_extern()) {
                     if (!vn.store_at_var.empty()) {
-                        attach_store_at(intm, anc_it->second, vn.store_at_var);
+                        store_at_target(intm, anc_it->second, vn.store_at_var);
                     }
-                    attach_compute_at(intm, anc_it->second, vn.compute_at_var);
+                    compute_at_target(intm, anc_it->second, vn.compute_at_var);
                 }
             }
             if (!intm.args().empty() && vn.align_modulus > 0) {

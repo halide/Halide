@@ -4,6 +4,7 @@
 #include "GuardSynthesizer.h"
 #include "JsonParser.h"
 #include "ScheduleGraph.h"
+#include "ScheduleIRUtils.h"
 #include "ScheduleNames.h"
 
 #include <algorithm>
@@ -61,35 +62,6 @@ struct Fnv1a64 {
     }
 };
 
-std::string short_dim_name(const std::string &qualified_dim) {
-    size_t dot = qualified_dim.rfind('.');
-    if (dot == std::string::npos) {
-        return qualified_dim;
-    }
-    return qualified_dim.substr(dot + 1);
-}
-
-bool dim_name_matches(const std::string &dim_var, const std::string &name) {
-    if (dim_var == name) {
-        return true;
-    }
-    if (dim_var.size() > name.size() &&
-        dim_var[dim_var.size() - name.size() - 1] == '.' &&
-        dim_var.compare(dim_var.size() - name.size(), name.size(), name) == 0) {
-        return true;
-    }
-    return false;
-}
-
-const Dim *find_dims_entry(const std::vector<Dim> &dims, const std::string &var_name) {
-    for (const auto &d : dims) {
-        if (dim_name_matches(d.var, var_name)) {
-            return &d;
-        }
-    }
-    return nullptr;
-}
-
 const Dim *find_stage_dim(const Stage &stage, const std::string &var_name) {
     return find_dims_entry(stage.get_schedule().dims(), var_name);
 }
@@ -112,161 +84,6 @@ VarOrRVar make_stage_var_or_rvar(const Stage &stage, const std::string &var_name
         return d->is_rvar() ? VarOrRVar(RVar(var_name)) : VarOrRVar(Var(var_name));
     }
     return fallback_is_rvar ? VarOrRVar(RVar(var_name)) : VarOrRVar(Var(var_name));
-}
-
-bool is_rvar_on_consumer(const Func &cons, const std::string &var_name) {
-    if (var_name.empty() || var_name == "__outermost" || var_name == "__root") {
-        return false;
-    }
-    if (!cons.is_extern() && cons.function().has_pure_definition()) {
-        if (const Dim *d = find_dims_entry(cons.function().definition().schedule().dims(), var_name)) {
-            return d->is_rvar();
-        }
-    }
-    for (const auto &upd : cons.function().updates()) {
-        if (const Dim *d = find_dims_entry(upd.schedule().dims(), var_name)) {
-            return d->is_rvar();
-        }
-    }
-    return false;
-}
-
-void apply_compute_at_target(Func &f, const Func &cons, const std::string &var_name) {
-    if (var_name.empty() || var_name == "__outermost") {
-        f.compute_at(cons, Var::outermost());
-    } else if (is_rvar_on_consumer(cons, var_name)) {
-        f.compute_at(cons, RVar(var_name));
-    } else {
-        f.compute_at(cons, Var(var_name));
-    }
-}
-
-void apply_store_at_target(Func &f, const Func &cons, const std::string &var_name) {
-    if (var_name == "__root") {
-        f.store_root();
-    } else if (var_name.empty() || var_name == "__outermost") {
-        f.store_at(cons, Var::outermost());
-    } else if (is_rvar_on_consumer(cons, var_name)) {
-        f.store_at(cons, RVar(var_name));
-    } else {
-        f.store_at(cons, Var(var_name));
-    }
-}
-
-void apply_hoist_storage_target(Func &f, const Func &cons, const std::string &var_name) {
-    if (var_name == "__root") {
-        f.hoist_storage_root();
-    } else if (var_name.empty() || var_name == "__outermost") {
-        f.hoist_storage(cons, Var::outermost());
-    } else if (is_rvar_on_consumer(cons, var_name)) {
-        f.hoist_storage(cons, RVar(var_name));
-    } else {
-        f.hoist_storage(cons, Var(var_name));
-    }
-}
-
-// Walks outward from `anchor_var` in `cons`'s loop nest, stopping at (not past)
-// the first enclosing parallel/vectorized/GPU loop so allocation hoisting never
-// introduces a cross-thread data race.
-std::string resolve_legal_hoist_var(const Func &cons, const std::string &anchor_var) {
-    if (anchor_var.empty() || anchor_var == "__outermost" || anchor_var == "__root") {
-        return anchor_var;
-    }
-
-    auto collect_chain_for_dims = [&](const std::vector<Dim> &dims, std::vector<std::string> *out_chain) -> bool {
-        size_t pos = dims.size();
-        for (size_t i = 0; i < dims.size(); ++i) {
-            if (dim_name_matches(dims[i].var, anchor_var)) {
-                pos = i;
-                break;
-            }
-        }
-        if (pos == dims.size()) {
-            return false;
-        }
-        out_chain->clear();
-        for (size_t p = pos; p < dims.size(); ++p) {
-            out_chain->push_back(short_dim_name(dims[p].var));
-            if (dims[p].is_parallel()) {
-                break;
-            }
-        }
-        return true;
-    };
-
-    std::vector<std::vector<std::string>> chains;
-    if (!cons.is_extern() && cons.function().has_pure_definition()) {
-        std::vector<std::string> ch;
-        if (collect_chain_for_dims(cons.function().definition().schedule().dims(), &ch)) {
-            chains.push_back(std::move(ch));
-        }
-    }
-    for (const auto &upd : cons.function().updates()) {
-        std::vector<std::string> ch;
-        if (collect_chain_for_dims(upd.schedule().dims(), &ch)) {
-            chains.push_back(std::move(ch));
-        }
-    }
-
-    if (chains.empty()) {
-        return anchor_var;
-    }
-
-    const auto &primary = chains.front();
-    for (size_t idx = primary.size(); idx > 0; --idx) {
-        const std::string &cand = primary[idx - 1];
-        bool in_all = true;
-        for (size_t k = 1; k < chains.size(); ++k) {
-            if (std::find(chains[k].begin(), chains[k].end(), cand) == chains[k].end()) {
-                in_all = false;
-                break;
-            }
-        }
-        if (in_all) {
-            return cand;
-        }
-    }
-    return anchor_var;
-}
-
-TailStrategy sanitize_tail_strategy(TailStrategy tail, bool is_rvar, int stage_index) {
-    if (is_rvar) {
-        if (tail != TailStrategy::GuardWithIf && tail != TailStrategy::Auto) {
-            return TailStrategy::GuardWithIf;
-        }
-        return tail;
-    }
-    if (stage_index >= 1 && tail == TailStrategy::ShiftInwards) {
-        return TailStrategy::GuardWithIf;
-    }
-    return tail;
-}
-
-// Determines whether `reorder_vars` was authored against pre-fuse loop names
-// (e.g. `reorder(xi, yi, xo, yo)` followed by `fuse(xo, yo, tile_xy)`) rather
-// than post-fuse loop names (`fuse` first, then `reorder(xi, yi, tile_xy)`).
-bool should_reorder_before_fuse(const Stage &stage, const StageScheduleSpec &st) {
-    if (st.fuses.empty() || st.reorder_vars.size() < 2) {
-        return false;
-    }
-    for (const auto &rv : st.reorder_vars) {
-        if (rv != "__outermost" && find_stage_dim(stage, rv) == nullptr) {
-            for (const auto &fu : st.fuses) {
-                if (fu.fused_var == rv) {
-                    return false;
-                }
-            }
-        }
-    }
-    for (const auto &fu : st.fuses) {
-        for (const auto &rv : st.reorder_vars) {
-            if ((fu.var1 != fu.fused_var && rv == fu.var1) ||
-                (fu.var2 != fu.fused_var && rv == fu.var2)) {
-                return true;
-            }
-        }
-    }
-    return false;
 }
 
 std::optional<int64_t> constant_rvar_extent(const Stage &stage, const std::string &rvar_name) {
@@ -1077,7 +894,7 @@ void apply_stage_reshaping_and_bindings(Stage &stage,
         }
     };
 
-    if (should_reorder_before_fuse(stage, st)) {
+    if (should_reorder_before_fuse(st, [&](const std::string &v) { return find_stage_dim(stage, v) != nullptr; })) {
         apply_reorder();
         apply_fuses();
     } else {
@@ -1206,11 +1023,11 @@ void apply_func_placement_directives(Func &f,
             break;
         }
         const Func &cons = cons_it->second;
-        apply_compute_at_target(f, cons, spec.compute_at_var);
+        compute_at_target(f, cons, spec.compute_at_var);
         if (spec.hoist_storage && !f.is_extern()) {
             const std::string hoist_var = resolve_legal_hoist_var(cons, spec.compute_at_var);
             if (!hoist_var.empty() && hoist_var != spec.compute_at_var) {
-                apply_hoist_storage_target(f, cons, hoist_var);
+                hoist_storage_target(f, cons, hoist_var);
             }
         }
         break;
@@ -1227,15 +1044,15 @@ void apply_func_placement_directives(Func &f,
         const Func &comp_cons = comp_it->second;
         const bool has_distinct_store = (store_it != name_to_func.end() && !spec.store_at_var.empty());
         if (has_distinct_store) {
-            apply_store_at_target(f, store_it->second, spec.store_at_var);
+            store_at_target(f, store_it->second, spec.store_at_var);
         }
-        apply_compute_at_target(f, comp_cons, spec.compute_at_var);
+        compute_at_target(f, comp_cons, spec.compute_at_var);
         if (spec.hoist_storage && !f.is_extern() && spec.store_at_var != "__root") {
             const Func &anchor_cons = has_distinct_store ? store_it->second : comp_cons;
             const std::string &anchor_var = has_distinct_store ? spec.store_at_var : spec.compute_at_var;
             const std::string hoist_var = resolve_legal_hoist_var(anchor_cons, anchor_var);
             if (!hoist_var.empty() && hoist_var != anchor_var) {
-                apply_hoist_storage_target(f, anchor_cons, hoist_var);
+                hoist_storage_target(f, anchor_cons, hoist_var);
             }
         } else if (spec.async_producer && !spec.hoist_storage && !target.has_gpu_feature() &&
                    has_distinct_store && spec.fold_storage.has_value() && !f.is_extern()) {

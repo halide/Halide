@@ -33,6 +33,7 @@ add_autoscheduler(
     ScheduleEmitter.cpp
     ScheduleExplainer.cpp
     ScheduleGraph.cpp
+    ScheduleIRUtils.cpp
     ScheduleState.cpp
     ScheduleTree.cpp
     SearchPipeline.cpp
@@ -71,6 +72,7 @@ add_executable(
     RemoteHook.cpp
     SandboxedRunner.cpp
     ScheduleGraph.cpp
+    ScheduleIRUtils.cpp
     ScheduleTree.cpp
     Sha256Hasher.cpp
     TraceAnalyzer.cpp

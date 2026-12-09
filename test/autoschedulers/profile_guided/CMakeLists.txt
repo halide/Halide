@@ -88,6 +88,7 @@ set(PGAS_INTERNAL_SOURCES
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/ScheduleEmitter.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/ScheduleExplainer.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/ScheduleGraph.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/ScheduleIRUtils.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/ScheduleState.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/ScheduleTree.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/SearchPipeline.cpp
@@ -153,6 +154,7 @@ add_executable(
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/RecomputeOrStore.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Reduction.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/ScheduleGraph.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/ScheduleIRUtils.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/ScheduleState.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/ScheduleTree.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Sha256Hasher.cpp

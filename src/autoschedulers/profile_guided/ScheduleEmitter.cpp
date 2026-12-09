@@ -2,6 +2,7 @@
 
 #include "GuardSynthesizer.h"
 #include "ScheduleGraph.h"
+#include "ScheduleIRUtils.h"
 #include "ScheduleNames.h"
 
 #include <algorithm>
@@ -113,19 +114,6 @@ std::string escape_cpp_string(const std::string &s) {
         }
     }
     return out;
-}
-
-TailStrategy sanitize_tail_strategy(TailStrategy tail, bool is_rvar, int stage_index) {
-    if (is_rvar) {
-        if (tail != TailStrategy::GuardWithIf && tail != TailStrategy::Auto) {
-            return TailStrategy::GuardWithIf;
-        }
-        return tail;
-    }
-    if (stage_index >= 1 && tail == TailStrategy::ShiftInwards) {
-        return TailStrategy::GuardWithIf;
-    }
-    return tail;
 }
 
 struct SimDim {
@@ -290,8 +278,9 @@ struct SimFunc {
         return false;
     }
 
+    // The free `resolve_legal_hoist_var`, applied to the simulated loop nests.
     std::string resolve_legal_hoist_var(const std::string &anchor_var) const {
-        if (anchor_var.empty() || anchor_var == "__outermost" || anchor_var == "__root") {
+        if (is_hoist_sentinel(anchor_var)) {
             return anchor_var;
         }
         std::vector<std::vector<std::string>> chains;
@@ -309,50 +298,9 @@ struct SimFunc {
             }
             chains.push_back(std::move(ch));
         }
-        if (chains.empty()) {
-            return anchor_var;
-        }
-        const auto &primary = chains.front();
-        for (size_t idx = primary.size(); idx > 0; --idx) {
-            const std::string &cand = primary[idx - 1];
-            bool in_all = true;
-            for (size_t k = 1; k < chains.size(); ++k) {
-                if (std::find(chains[k].begin(), chains[k].end(), cand) == chains[k].end()) {
-                    in_all = false;
-                    break;
-                }
-            }
-            if (in_all) {
-                return cand;
-            }
-        }
-        return anchor_var;
+        return select_legal_hoist_var(chains, anchor_var);
     }
 };
-
-bool should_reorder_before_fuse_sim(const SimStage &stage, const StageScheduleSpec &st) {
-    if (st.fuses.empty() || st.reorder_vars.size() < 2) {
-        return false;
-    }
-    for (const auto &rv : st.reorder_vars) {
-        if (rv != "__outermost" && stage.find_dim(rv) == nullptr) {
-            for (const auto &fu : st.fuses) {
-                if (fu.fused_var == rv) {
-                    return false;
-                }
-            }
-        }
-    }
-    for (const auto &fu : st.fuses) {
-        for (const auto &rv : st.reorder_vars) {
-            if ((fu.var1 != fu.fused_var && rv == fu.var1) ||
-                (fu.var2 != fu.fused_var && rv == fu.var2)) {
-                return true;
-            }
-        }
-    }
-    return false;
-}
 
 const FuncNode *lookup_func_graph_node(const FuncGraphInfo &dag, const FuncScheduleSpec &spec) {
     if (!spec.func_name.empty()) {
@@ -880,7 +828,7 @@ void append_stage_reshaping_and_bindings_cpp(const FuncScheduleSpec &spec,
         chain.push_back(call.str());
     };
 
-    if (should_reorder_before_fuse_sim(sim_st, st)) {
+    if (should_reorder_before_fuse(st, [&](const std::string &v) { return sim_st.find_dim(v) != nullptr; })) {
         emit_reorder();
         emit_fuses();
     } else {
@@ -1232,7 +1180,6 @@ std::string emit_schedule_source(const ScheduleTree &tree,
             }
         }
         for (const VirtualStageSpec &vn : spec.virtual_nodes) {
-            need_func[i] = true;
             if (!vn.anchor_func.empty()) {
                 if (auto it = name_to_pos.find(vn.anchor_func); it != name_to_pos.end()) {
                     need_func[it->second] = true;
