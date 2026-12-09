@@ -3,6 +3,7 @@
 #include "Fusion.h"
 #include "GuardSynthesizer.h"
 #include "HardwareModel.h"
+#include "LoopBuilders.h"
 #include "SaturatingMath.h"
 #include "ScheduleState.h"
 #include "TensorTiler.h"
@@ -1666,9 +1667,7 @@ void place_producer_on_gpu_lattice(PlacementState &state,
         read_sites.size() == 1 && eff_gpu_cfg.rdom_strategy == RDomStrategy::RegisterAccum) {
         const FuncNode &cnode0 = ctx.dag.nodes[read_sites[0].first];
         const FuncScheduleSpec &cspec0 = tree.funcs[cnode0.topo_index];
-        const int warp = (std::max)(16, ctx.hw.gpu.warp_or_simdgroup_width > 0 ?
-                                            ctx.hw.gpu.warp_or_simdgroup_width :
-                                            32);
+        const int warp = gpu_warp(ctx.hw);
         bool reuse_lane_mode = false;
         uint64_t reuse_cta_threads = static_cast<uint64_t>(warp);
         if (eff_gpu_cfg.prefer_reuse_axis && ctx.gtune.enable_reuse_matrix_axis &&
