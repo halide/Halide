@@ -14,18 +14,11 @@ namespace Internal {
 namespace Autoscheduler {
 namespace ProfileGuided {
 
-// Roofline-driven Dynamic Programming partitioner over soft DAG edges (Module 2).
-// Objective:
-//   Replaces static Phase 1 motif/octave/hop cut heuristics with physical Roofline cost
-//   comparison between fusing `u -> v` inside L1/L2/L3/`GPUShared` tiles (including halo
-//   recomputation and folded ring buffers) versus materializing `u` at `ComputeRoot`
-//   (paying full-domain DRAM read+write bytes plus parallel/kernel launch latency).
-// Side effects:
-//   Sets `is_structural_cut` and `cut_reason` on `dag.nodes` strictly where either:
-//     (a) Halide semantics require a root boundary (`pipeline_output`, `extern_stage`,
-//         0-pure-dim sequential recurrence, or unbounded global scatter), or
-//     (b) Roofline DP proves `Cost(u @ root) < Cost(u @ consumer_tile)` across capacity-feasible
-//         hardware tiles `(C_L1, C_L2, C_Shared)`.
+// Chooses structural cuts (`FuncNode::is_structural_cut` / `cut_reason`) with a single
+// reverse-topological pass of rules over `dag.nodes`, followed on GPU by splitting oversized
+// subgraphs. Rules cover semantic boundaries Halide requires (outputs, extern stages, global
+// scatters, pure-dim-free recurrences), data-dependent gathers, multi-scale pyramid boundaries,
+// coarse upsample sources, tiny invariant tables, and a large-graph compile-budget cut.
 void solve_fusion_cuts(const Target &target,
                        const HardwareProfile &hw,
                        const TuningConfig &tuning,
