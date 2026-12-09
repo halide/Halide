@@ -3,6 +3,7 @@
 #include "ASLog.h"
 #include "JsonParser.h"
 #include "Legality.h"
+#include "ScheduleNames.h"
 
 #include <cmath>
 #include <filesystem>
@@ -17,46 +18,6 @@ namespace Autoscheduler {
 namespace ProfileGuided {
 
 namespace {
-
-const char *placement_label(PlacementKind p) {
-    switch (p) {
-    case PlacementKind::ComputeInline:
-        return "ComputeInline";
-    case PlacementKind::ComputeRoot:
-        return "ComputeRoot";
-    case PlacementKind::ComputeAt:
-        return "ComputeAt";
-    case PlacementKind::StoreAtComputeAt:
-        return "StoreAtComputeAt";
-    }
-    return "ComputeRoot";
-}
-
-const char *memory_label(MemoryType m) {
-    switch (m) {
-    case MemoryType::Auto:
-        return "Auto";
-    case MemoryType::Heap:
-        return "Heap";
-    case MemoryType::Stack:
-        return "Stack";
-    case MemoryType::Register:
-        return "Register";
-    case MemoryType::GPUShared:
-        return "GPUShared";
-    case MemoryType::GPUTexture:
-        return "GPUTexture";
-    case MemoryType::LockedCache:
-        return "LockedCache";
-    case MemoryType::VTCM:
-        return "VTCM";
-    case MemoryType::Tile:
-        return "Tile";
-    case MemoryType::GPUSharedAsync:
-        return "GPUSharedAsync";
-    }
-    return "Auto";
-}
 
 void write_json_num_or_null(std::ostream &oss, double v) {
     if (std::isfinite(v)) {
@@ -117,14 +78,14 @@ void DecisionLog::record_winner_tree(const FuncGraphInfo &dag, const ScheduleTre
         WinnerFuncEntry e;
         e.func_name = node.name;
         e.subgraph_id = node.subgraph_id;
-        e.placement = placement_label(fs.placement);
+        e.placement = placement_name(fs.placement);
         if (!fs.compute_at_func.empty() && !fs.compute_at_var.empty()) {
             e.compute_at = fs.compute_at_func + "." + fs.compute_at_var;
         }
         if (!fs.store_at_func.empty() && !fs.store_at_var.empty()) {
             e.store_at = fs.store_at_func + "." + fs.store_at_var;
         }
-        e.memory_type = memory_label(fs.memory_type);
+        e.memory_type = memory_type_name(fs.memory_type);
         e.tile_x = fs.tile_x;
         e.tile_y = fs.tile_y;
         e.unroll_factor = fs.unroll_factor;
@@ -135,7 +96,7 @@ void DecisionLog::record_winner_tree(const FuncGraphInfo &dag, const ScheduleTre
         for (const VirtualStageSpec &vn : fs.virtual_nodes) {
             if (vn.kind == VirtualNodeKind::WrapEdge && e.shared_stage_in.empty()) {
                 const std::string anchor_name = vn.effective_anchor_func();
-                e.shared_stage_in = std::string(memory_label(vn.memory_type)) + "@" +
+                e.shared_stage_in = std::string(memory_type_name(vn.memory_type)) + "@" +
                                     anchor_name + "." + vn.compute_at_var +
                                     "(v" + std::to_string(vn.vec_lanes) + ")";
                 e.stage_loads_in_registers = vn.stage_loads_in_registers;

@@ -1,5 +1,7 @@
 #include "ScheduleGraph.h"
 
+#include "ScheduleNames.h"
+
 #include <algorithm>
 #include <cctype>
 #include <sstream>
@@ -13,101 +15,6 @@ namespace ProfileGuided {
 namespace {
 
 constexpr const char *kVirtJsonLabel = "ScheduleGraph JSON";
-
-const char *virtual_kind_to_str(VirtualNodeKind k) {
-    switch (k) {
-    case VirtualNodeKind::WrapEdge:
-        return "WrapEdge";
-    case VirtualNodeKind::SelfWrapRoot:
-        return "SelfWrapRoot";
-    case VirtualNodeKind::SplitCone:
-        return "SplitCone";
-    case VirtualNodeKind::FactorReduction:
-        return "FactorReduction";
-    }
-    return "WrapEdge";
-}
-
-VirtualNodeKind virtual_kind_from_str(const std::string &s) {
-    if (s == "WrapEdge" || s == "0") {
-        return VirtualNodeKind::WrapEdge;
-    }
-    if (s == "SelfWrapRoot" || s == "1") {
-        return VirtualNodeKind::SelfWrapRoot;
-    }
-    if (s == "SplitCone" || s == "2") {
-        return VirtualNodeKind::SplitCone;
-    }
-    if (s == "FactorReduction" || s == "3") {
-        return VirtualNodeKind::FactorReduction;
-    }
-    return VirtualNodeKind::WrapEdge;
-}
-
-const char *mem_type_to_str(MemoryType m) {
-    switch (m) {
-    case MemoryType::Auto:
-        return "Auto";
-    case MemoryType::Heap:
-        return "Heap";
-    case MemoryType::Stack:
-        return "Stack";
-    case MemoryType::Register:
-        return "Register";
-    case MemoryType::GPUShared:
-        return "GPUShared";
-    case MemoryType::GPUTexture:
-        return "GPUTexture";
-    case MemoryType::LockedCache:
-        return "LockedCache";
-    case MemoryType::VTCM:
-        return "VTCM";
-    case MemoryType::Tile:
-        return "Tile";
-    case MemoryType::GPUSharedAsync:
-        return "GPUSharedAsync";
-    }
-    return "Auto";
-}
-
-const char *mem_type_to_cpp(MemoryType m) {
-    switch (m) {
-    case MemoryType::Auto:
-        return "MemoryType::Auto";
-    case MemoryType::Heap:
-        return "MemoryType::Heap";
-    case MemoryType::Stack:
-        return "MemoryType::Stack";
-    case MemoryType::Register:
-        return "MemoryType::Register";
-    case MemoryType::GPUShared:
-        return "MemoryType::GPUShared";
-    case MemoryType::GPUTexture:
-        return "MemoryType::GPUTexture";
-    case MemoryType::LockedCache:
-        return "MemoryType::LockedCache";
-    case MemoryType::VTCM:
-        return "MemoryType::VTCM";
-    case MemoryType::Tile:
-        return "MemoryType::Tile";
-    case MemoryType::GPUSharedAsync:
-        return "MemoryType::GPUSharedAsync";
-    }
-    return "MemoryType::Auto";
-}
-
-MemoryType mem_type_from_str(const std::string &s) {
-    if (s == "Heap") return MemoryType::Heap;
-    if (s == "Stack") return MemoryType::Stack;
-    if (s == "Register") return MemoryType::Register;
-    if (s == "GPUShared") return MemoryType::GPUShared;
-    if (s == "GPUTexture") return MemoryType::GPUTexture;
-    if (s == "LockedCache") return MemoryType::LockedCache;
-    if (s == "VTCM") return MemoryType::VTCM;
-    if (s == "Tile" || s == "AMXTile") return MemoryType::Tile;
-    if (s == "GPUSharedAsync") return MemoryType::GPUSharedAsync;
-    return MemoryType::Auto;
-}
 
 bool dim_matches_short(const std::string &dim_var, const std::string &name) {
     if (dim_var == name) {
@@ -972,7 +879,7 @@ void emit_virtual_stage_nodes_cpp(
                     const int x_tile = (std::max)(1, vn.reg_unroll_y);
                     const int s_dim = vn.reg_unroll_x;
                     const int z_thr = (std::max)(8, vn.bx);
-                    const char *mt = mem_type_to_cpp(
+                    const std::string mt = memory_type_cpp(
                         vn.memory_type != MemoryType::Auto ? vn.memory_type : MemoryType::GPUShared);
                     body_out << "        if (pg_swa.size() >= 3 && " << s_dim << " < static_cast<int>(pg_swa.size())) {\n"
                              << "            Var pg_sw_xo(\"pg_sw_xo\"), pg_sw_xi(\"pg_sw_xi\"), pg_sw_zo(\"pg_sw_zo\"), pg_sw_zi(\"pg_sw_zi\");\n"
@@ -995,7 +902,7 @@ void emit_virtual_stage_nodes_cpp(
                     continue;
                 }
                 const int threads = (std::max)(16, vn.bx);
-                const char *mt = mem_type_to_cpp(
+                const std::string mt = memory_type_cpp(
                     vn.memory_type != MemoryType::Auto ? vn.memory_type : MemoryType::GPUShared);
                 if (vec_w >= 2) {
                     body_out << "        Var pg_sw_xo(\"pg_sw_xo\"), pg_sw_xvec(\"pg_sw_xvec\"), pg_sw_xi(\"pg_sw_xi\"), pg_sw_xv(\"pg_sw_xv\");\n"
@@ -1030,7 +937,7 @@ void emit_virtual_stage_nodes_cpp(
                          << "            " << fc << ".store_in(" << mt << ").compute_at(pg_sw, pg_cur);\n"
                          << "        }\n";
             } else {
-                const char *mt = mem_type_to_cpp(
+                const std::string mt = memory_type_cpp(
                     vn.memory_type != MemoryType::Auto ? vn.memory_type : MemoryType::Stack);
                 body_out << "        Var pg_sw_xo(\"pg_sw_xo\"), pg_sw_xi(\"pg_sw_xi\");\n";
                 if (vec_w >= 2) {
@@ -1140,7 +1047,7 @@ void emit_virtual_stage_nodes_cpp(
             }
             body_out << ");\n";
             if (vn.memory_type != MemoryType::Auto) {
-                body_out << "    pg_vw.store_in(" << mem_type_to_cpp(vn.memory_type) << ");\n";
+                body_out << "    pg_vw.store_in(" << memory_type_cpp(vn.memory_type) << ");\n";
             }
             if (!vn.store_at_var.empty()) {
                 if (vn.store_at_var == "__root") {
@@ -1251,7 +1158,7 @@ void emit_virtual_stage_nodes_cpp(
             const std::string &anc_c = func_cnames[anc_it->second];
             body_out << "{\n";
             if (vn.memory_type != MemoryType::Auto) {
-                body_out << "    " << cl_c << ".store_in(" << mem_type_to_cpp(vn.memory_type) << ");\n";
+                body_out << "    " << cl_c << ".store_in(" << memory_type_cpp(vn.memory_type) << ");\n";
             }
             if (!vn.store_at_var.empty()) {
                 if (vn.store_at_var == "__root") {
@@ -1280,7 +1187,7 @@ void write_virtual_nodes_json(std::ostream &oss, const std::vector<VirtualStageS
     for (size_t i = 0; i < nodes.size(); ++i) {
         const VirtualStageSpec &vn = nodes[i];
         if (i > 0) oss << ", ";
-        oss << "{ \"kind\": \"" << virtual_kind_to_str(vn.kind) << "\", \"consumer_funcs\": [";
+        oss << "{ \"kind\": \"" << virtual_node_kind_name(vn.kind) << "\", \"consumer_funcs\": [";
         for (size_t c = 0; c < vn.consumer_funcs.size(); ++c) {
             if (c > 0) oss << ", ";
             oss << "\"" << json_escape(vn.consumer_funcs[c]) << "\"";
@@ -1289,7 +1196,7 @@ void write_virtual_nodes_json(std::ostream &oss, const std::vector<VirtualStageS
             << "\", \"compute_at_var\": \"" << json_escape(vn.compute_at_var)
             << "\", \"store_at_var\": \"" << json_escape(vn.store_at_var)
             << "\", \"compute_with_peer_func\": \"" << json_escape(vn.compute_with_peer_func)
-            << "\", \"memory_type\": \"" << mem_type_to_str(vn.memory_type)
+            << "\", \"memory_type\": \"" << memory_type_name(vn.memory_type)
             << "\", \"hoist_storage\": " << (vn.hoist_storage ? "true" : "false")
             << ", \"stage_index\": " << vn.stage_index
             << ", \"bx\": " << vn.bx
@@ -1324,7 +1231,8 @@ std::vector<VirtualStageSpec> parse_virtual_nodes_json(const std::vector<JsonVal
         VirtualStageSpec vn;
         const auto &o = v.object_val;
         if (auto it = o.find("kind"); it != o.end() && it->second.type == JsonType::String) {
-            vn.kind = virtual_kind_from_str(it->second.str_val);
+            vn.kind = parse_enum_name(kVirtualNodeKindNames, it->second.str_val, /*accept_index=*/true)
+                          .value_or(VirtualNodeKind::WrapEdge);
         }
         if (auto it = o.find("consumer_funcs"); it != o.end() && it->second.type == JsonType::Array) {
             for (const JsonValue &cv : it->second.array_val) {
@@ -1346,7 +1254,8 @@ std::vector<VirtualStageSpec> parse_virtual_nodes_json(const std::vector<JsonVal
             vn.compute_with_peer_func = it->second.str_val;
         }
         if (auto it = o.find("memory_type"); it != o.end() && it->second.type == JsonType::String) {
-            vn.memory_type = mem_type_from_str(it->second.str_val);
+            vn.memory_type = parse_enum_name(kMemoryTypeNames, it->second.str_val, /*accept_index=*/false)
+                                 .value_or(MemoryType::Auto);
         }
         json_read_bool(o, "virtual_node", "hoist_storage", &vn.hoist_storage, kVirtJsonLabel);
         json_read_int(o, "virtual_node", "stage_index", 0, &vn.stage_index, kVirtJsonLabel);

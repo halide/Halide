@@ -2,6 +2,7 @@
 
 #include "GuardSynthesizer.h"
 #include "ScheduleGraph.h"
+#include "ScheduleNames.h"
 
 #include <algorithm>
 #include <cctype>
@@ -112,68 +113,6 @@ std::string escape_cpp_string(const std::string &s) {
         }
     }
     return out;
-}
-
-const char *tail_strategy_cpp(TailStrategy t) {
-    switch (t) {
-    case TailStrategy::RoundUp:
-        return "TailStrategy::RoundUp";
-    case TailStrategy::GuardWithIf:
-        return "TailStrategy::GuardWithIf";
-    case TailStrategy::PredicateLoads:
-        return "TailStrategy::PredicateLoads";
-    case TailStrategy::PredicateStores:
-        return "TailStrategy::PredicateStores";
-    case TailStrategy::ShiftInwards:
-        return "TailStrategy::ShiftInwards";
-    case TailStrategy::ShiftInwardsAndBlend:
-        return "TailStrategy::ShiftInwardsAndBlend";
-    case TailStrategy::RoundUpAndBlend:
-        return "TailStrategy::RoundUpAndBlend";
-    case TailStrategy::Auto:
-        return "TailStrategy::Auto";
-    }
-    return "TailStrategy::Auto";
-}
-
-const char *memory_type_cpp(MemoryType m) {
-    switch (m) {
-    case MemoryType::Auto:
-        return "MemoryType::Auto";
-    case MemoryType::Heap:
-        return "MemoryType::Heap";
-    case MemoryType::Stack:
-        return "MemoryType::Stack";
-    case MemoryType::Register:
-        return "MemoryType::Register";
-    case MemoryType::GPUShared:
-        return "MemoryType::GPUShared";
-    case MemoryType::GPUTexture:
-        return "MemoryType::GPUTexture";
-    case MemoryType::LockedCache:
-        return "MemoryType::LockedCache";
-    case MemoryType::VTCM:
-        return "MemoryType::VTCM";
-    case MemoryType::Tile:
-        return "MemoryType::Tile";
-    case MemoryType::GPUSharedAsync:
-        return "MemoryType::GPUSharedAsync";
-    }
-    return "MemoryType::Auto";
-}
-
-const char *align_strategy_cpp(LoopAlignStrategy a) {
-    switch (a) {
-    case LoopAlignStrategy::AlignStart:
-        return "::Halide::LoopAlignStrategy::AlignStart";
-    case LoopAlignStrategy::AlignEnd:
-        return "::Halide::LoopAlignStrategy::AlignEnd";
-    case LoopAlignStrategy::NoAlign:
-        return "::Halide::LoopAlignStrategy::NoAlign";
-    case LoopAlignStrategy::Auto:
-        return "::Halide::LoopAlignStrategy::Auto";
-    }
-    return "::Halide::LoopAlignStrategy::Auto";
 }
 
 TailStrategy sanitize_tail_strategy(TailStrategy tail, bool is_rvar, int stage_index) {
@@ -1519,7 +1458,7 @@ std::string emit_schedule_source(const ScheduleTree &tree,
         body_out << func_cnames[idx] << "\n    .compute_with(" << func_cnames[peer_it->second]
                  << ", " << vars.ref(spec.compute_with_var, is_rv);
         if (spec.compute_with_align != LoopAlignStrategy::Auto) {
-            body_out << ", " << align_strategy_cpp(spec.compute_with_align);
+            body_out << ", " << loop_align_cpp(spec.compute_with_align);
         }
         body_out << ");\n";
     }

@@ -1,5 +1,7 @@
 #include "GuardSynthesizer.h"
 
+#include "ScheduleNames.h"
+
 #include <algorithm>
 #include <map>
 #include <optional>
@@ -16,28 +18,6 @@ namespace ProfileGuided {
 namespace {
 
 constexpr const char *kGuardJsonLabel = "GuardSynthesizer JSON";
-
-const char *guard_kind_to_str(ParamGuardKind k) {
-    switch (k) {
-    case ParamGuardKind::ScalarEq:
-        return "ScalarEq";
-    case ParamGuardKind::BufferDimEq:
-        return "BufferDimEq";
-    case ParamGuardKind::BufferStrideEq:
-        return "BufferStrideEq";
-    case ParamGuardKind::BufferModulus:
-        return "BufferModulus";
-    }
-    return "ScalarEq";
-}
-
-ParamGuardKind guard_kind_from_str(const std::string &s) {
-    if (s == "ScalarEq" || s == "0") return ParamGuardKind::ScalarEq;
-    if (s == "BufferDimEq" || s == "1") return ParamGuardKind::BufferDimEq;
-    if (s == "BufferStrideEq" || s == "2") return ParamGuardKind::BufferStrideEq;
-    if (s == "BufferModulus" || s == "3") return ParamGuardKind::BufferModulus;
-    return ParamGuardKind::ScalarEq;
-}
 
 std::string escape_cpp_str(const std::string &s) {
     std::string out;
@@ -360,7 +340,7 @@ void write_param_guards_json(std::ostream &oss, const std::vector<ParamGuardSpec
     for (size_t i = 0; i < guards.size(); ++i) {
         const ParamGuardSpec &pg = guards[i];
         if (i > 0) oss << ", ";
-        oss << "{ \"kind\": \"" << guard_kind_to_str(pg.kind)
+        oss << "{ \"kind\": \"" << param_guard_kind_name(pg.kind)
             << "\", \"param_name\": \"" << json_escape(pg.param_name)
             << "\", \"dim_index\": " << pg.dim_index
             << ", \"min_val\": " << pg.min_val
@@ -377,7 +357,8 @@ std::vector<ParamGuardSpec> parse_param_guards_json(const std::vector<JsonValue>
         const auto &o = v.object_val;
         ParamGuardSpec pg;
         if (auto it = o.find("kind"); it != o.end() && it->second.type == JsonType::String) {
-            pg.kind = guard_kind_from_str(it->second.str_val);
+            pg.kind = parse_enum_name(kParamGuardKindNames, it->second.str_val, /*accept_index=*/true)
+                          .value_or(ParamGuardKind::ScalarEq);
         }
         if (auto it = o.find("param_name"); it != o.end() && it->second.type == JsonType::String) {
             pg.param_name = it->second.str_val;

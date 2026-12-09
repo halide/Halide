@@ -4,6 +4,7 @@
 #include "GuardSynthesizer.h"
 #include "JsonParser.h"
 #include "ScheduleGraph.h"
+#include "ScheduleNames.h"
 
 #include <algorithm>
 #include <cctype>
@@ -277,112 +278,40 @@ std::optional<int64_t> constant_rvar_extent(const Stage &stage, const std::strin
     return std::nullopt;
 }
 
-const char *placement_to_str(PlacementKind p) {
-    switch (p) {
-    case PlacementKind::ComputeInline:
-        return "ComputeInline";
-    case PlacementKind::ComputeRoot:
-        return "ComputeRoot";
-    case PlacementKind::ComputeAt:
-        return "ComputeAt";
-    case PlacementKind::StoreAtComputeAt:
-        return "StoreAtComputeAt";
+// Parses `s` with `table`, raising `user_error` on unknown names.
+template<typename E, size_t N>
+E parse_enum_name_or_error(const EnumName<E> (&table)[N], const std::string &s, bool accept_index,
+                           const char *type_name, E fallback) {
+    if (std::optional<E> v = parse_enum_name(table, s, accept_index)) {
+        return *v;
     }
-    return "ComputeRoot";
+    user_error << "ProfileGuided: invalid " << type_name << " '" << s << "'\n";
+    return fallback;
 }
 
 PlacementKind placement_from_str(const std::string &s) {
-    if (s == "ComputeInline" || s == "0") {
-        return PlacementKind::ComputeInline;
-    }
-    if (s == "ComputeRoot" || s == "1") {
-        return PlacementKind::ComputeRoot;
-    }
-    if (s == "ComputeAt" || s == "2") {
-        return PlacementKind::ComputeAt;
-    }
-    if (s == "StoreAtComputeAt" || s == "3") {
-        return PlacementKind::StoreAtComputeAt;
-    }
-    user_error << "ProfileGuided: invalid PlacementKind '" << s << "'\n";
-    return PlacementKind::ComputeRoot;
-}
-
-const char *annotation_to_str(LoopAnnotation a) {
-    switch (a) {
-    case LoopAnnotation::Serial:
-        return "Serial";
-    case LoopAnnotation::Vectorize:
-        return "Vectorize";
-    case LoopAnnotation::Parallel:
-        return "Parallel";
-    case LoopAnnotation::Unroll:
-        return "Unroll";
-    case LoopAnnotation::GPUBlock:
-        return "GPUBlock";
-    case LoopAnnotation::GPUThread:
-        return "GPUThread";
-    case LoopAnnotation::GPULane:
-        return "GPULane";
-    }
-    return "Serial";
+    return parse_enum_name_or_error(kPlacementNames, s, true, "PlacementKind", PlacementKind::ComputeRoot);
 }
 
 LoopAnnotation annotation_from_str(const std::string &s) {
-    if (s == "Serial" || s == "0") {
-        return LoopAnnotation::Serial;
-    }
-    if (s == "Vectorize" || s == "1") {
-        return LoopAnnotation::Vectorize;
-    }
-    if (s == "Parallel" || s == "2") {
-        return LoopAnnotation::Parallel;
-    }
-    if (s == "Unroll" || s == "3") {
-        return LoopAnnotation::Unroll;
-    }
-    if (s == "GPUBlock" || s == "4") {
-        return LoopAnnotation::GPUBlock;
-    }
-    if (s == "GPUThread" || s == "5") {
-        return LoopAnnotation::GPUThread;
-    }
-    if (s == "GPULane" || s == "6") {
-        return LoopAnnotation::GPULane;
-    }
-    user_error << "ProfileGuided: invalid LoopAnnotation '" << s << "'\n";
-    return LoopAnnotation::Serial;
-}
-
-const char *target_directive_to_str(TargetDirectiveKind k) {
-    switch (k) {
-    case TargetDirectiveKind::SMEStreaming:
-        return "SMEStreaming";
-    case TargetDirectiveKind::CUDAMaxRegisters:
-        return "CUDAMaxRegisters";
-    case TargetDirectiveKind::StoreInTile:
-        return "StoreInTile";
-    case TargetDirectiveKind::VNNISplitStorage:
-        return "VNNISplitStorage";
-    }
-    return "SMEStreaming";
+    return parse_enum_name_or_error(kLoopAnnotationNames, s, true, "LoopAnnotation", LoopAnnotation::Serial);
 }
 
 TargetDirectiveKind target_directive_from_str(const std::string &s) {
-    if (s == "SMEStreaming" || s == "0") {
-        return TargetDirectiveKind::SMEStreaming;
-    }
-    if (s == "CUDAMaxRegisters" || s == "1") {
-        return TargetDirectiveKind::CUDAMaxRegisters;
-    }
-    if (s == "StoreInTile" || s == "2") {
-        return TargetDirectiveKind::StoreInTile;
-    }
-    if (s == "VNNISplitStorage" || s == "3") {
-        return TargetDirectiveKind::VNNISplitStorage;
-    }
-    user_error << "ProfileGuided: invalid TargetDirectiveKind '" << s << "'\n";
-    return TargetDirectiveKind::SMEStreaming;
+    return parse_enum_name_or_error(kTargetDirectiveNames, s, true, "TargetDirectiveKind",
+                                    TargetDirectiveKind::SMEStreaming);
+}
+
+TailStrategy tail_from_str(const std::string &s) {
+    return parse_enum_name_or_error(kTailStrategyNames, s, false, "TailStrategy", TailStrategy::Auto);
+}
+
+MemoryType memory_type_from_str(const std::string &s) {
+    return parse_enum_name_or_error(kMemoryTypeNames, s, false, "MemoryType", MemoryType::Auto);
+}
+
+LoopAlignStrategy align_strategy_from_str(const std::string &s) {
+    return parse_enum_name_or_error(kLoopAlignNames, s, false, "LoopAlignStrategy", LoopAlignStrategy::Auto);
 }
 
 void write_target_directives_json(std::ostream &oss,
@@ -397,7 +326,7 @@ void write_target_directives_json(std::ostream &oss,
         if (i > 0) {
             oss << ", ";
         }
-        oss << "{ \"kind\": \"" << target_directive_to_str(dirs[i].kind)
+        oss << "{ \"kind\": \"" << target_directive_name(dirs[i].kind)
             << "\", \"var_name\": \"" << json_escape(dirs[i].var_name)
             << "\", \"int_value\": " << dirs[i].int_value << " }";
     }
@@ -427,149 +356,6 @@ std::vector<TargetDirective> parse_target_directives_json(const std::vector<Json
         out.push_back(std::move(td));
     }
     return out;
-}
-
-const char *tail_to_str(TailStrategy t) {
-    switch (t) {
-    case TailStrategy::RoundUp:
-        return "RoundUp";
-    case TailStrategy::GuardWithIf:
-        return "GuardWithIf";
-    case TailStrategy::PredicateLoads:
-        return "PredicateLoads";
-    case TailStrategy::PredicateStores:
-        return "PredicateStores";
-    case TailStrategy::ShiftInwards:
-        return "ShiftInwards";
-    case TailStrategy::ShiftInwardsAndBlend:
-        return "ShiftInwardsAndBlend";
-    case TailStrategy::RoundUpAndBlend:
-        return "RoundUpAndBlend";
-    case TailStrategy::Auto:
-        return "Auto";
-    }
-    return "Auto";
-}
-
-TailStrategy tail_from_str(const std::string &s) {
-    if (s == "RoundUp") {
-        return TailStrategy::RoundUp;
-    }
-    if (s == "GuardWithIf" || s == "Predicate") {
-        return TailStrategy::GuardWithIf;
-    }
-    if (s == "PredicateLoads") {
-        return TailStrategy::PredicateLoads;
-    }
-    if (s == "PredicateStores") {
-        return TailStrategy::PredicateStores;
-    }
-    if (s == "ShiftInwards") {
-        return TailStrategy::ShiftInwards;
-    }
-    if (s == "ShiftInwardsAndBlend") {
-        return TailStrategy::ShiftInwardsAndBlend;
-    }
-    if (s == "RoundUpAndBlend") {
-        return TailStrategy::RoundUpAndBlend;
-    }
-    if (s == "Auto") {
-        return TailStrategy::Auto;
-    }
-    user_error << "ProfileGuided: invalid TailStrategy '" << s << "'\n";
-    return TailStrategy::Auto;
-}
-
-const char *memory_type_to_str(MemoryType m) {
-    switch (m) {
-    case MemoryType::Auto:
-        return "Auto";
-    case MemoryType::Heap:
-        return "Heap";
-    case MemoryType::Stack:
-        return "Stack";
-    case MemoryType::Register:
-        return "Register";
-    case MemoryType::GPUShared:
-        return "GPUShared";
-    case MemoryType::GPUTexture:
-        return "GPUTexture";
-    case MemoryType::LockedCache:
-        return "LockedCache";
-    case MemoryType::VTCM:
-        return "VTCM";
-    case MemoryType::Tile:
-        return "Tile";
-    case MemoryType::GPUSharedAsync:
-        return "GPUSharedAsync";
-    }
-    return "Auto";
-}
-
-MemoryType memory_type_from_str(const std::string &s) {
-    if (s == "Auto") {
-        return MemoryType::Auto;
-    }
-    if (s == "Heap") {
-        return MemoryType::Heap;
-    }
-    if (s == "Stack") {
-        return MemoryType::Stack;
-    }
-    if (s == "Register") {
-        return MemoryType::Register;
-    }
-    if (s == "GPUShared") {
-        return MemoryType::GPUShared;
-    }
-    if (s == "GPUTexture") {
-        return MemoryType::GPUTexture;
-    }
-    if (s == "LockedCache") {
-        return MemoryType::LockedCache;
-    }
-    if (s == "VTCM") {
-        return MemoryType::VTCM;
-    }
-    if (s == "Tile" || s == "AMXTile") {
-        return MemoryType::Tile;
-    }
-    if (s == "GPUSharedAsync") {
-        return MemoryType::GPUSharedAsync;
-    }
-    user_error << "ProfileGuided: invalid MemoryType '" << s << "'\n";
-    return MemoryType::Auto;
-}
-
-const char *align_strategy_to_str(LoopAlignStrategy a) {
-    switch (a) {
-    case LoopAlignStrategy::AlignStart:
-        return "AlignStart";
-    case LoopAlignStrategy::AlignEnd:
-        return "AlignEnd";
-    case LoopAlignStrategy::NoAlign:
-        return "NoAlign";
-    case LoopAlignStrategy::Auto:
-        return "Auto";
-    }
-    return "Auto";
-}
-
-LoopAlignStrategy align_strategy_from_str(const std::string &s) {
-    if (s == "AlignStart") {
-        return LoopAlignStrategy::AlignStart;
-    }
-    if (s == "AlignEnd") {
-        return LoopAlignStrategy::AlignEnd;
-    }
-    if (s == "NoAlign") {
-        return LoopAlignStrategy::NoAlign;
-    }
-    if (s == "Auto") {
-        return LoopAlignStrategy::Auto;
-    }
-    user_error << "ProfileGuided: invalid LoopAlignStrategy '" << s << "'\n";
-    return LoopAlignStrategy::Auto;
 }
 
 constexpr const char *kScheduleJsonLabel = "ScheduleTree JSON";
@@ -627,7 +413,7 @@ void write_stage_schedule_json(std::ostream &oss, const StageScheduleSpec &st) {
             << "\", \"outer_var\": \"" << json_escape(sp.outer_var)
             << "\", \"inner_var\": \"" << json_escape(sp.inner_var)
             << "\", \"factor\": " << sp.factor
-            << ", \"tail\": \"" << tail_to_str(sp.tail)
+            << ", \"tail\": \"" << tail_strategy_name(sp.tail)
             << "\", \"is_rvar\": " << (sp.is_rvar ? "true" : "false") << " }";
     }
     oss << (st.splits.empty() ? "],\n" : "\n          ],\n");
@@ -656,7 +442,7 @@ void write_stage_schedule_json(std::ostream &oss, const StageScheduleSpec &st) {
         const LoopBinding &b = st.bindings[k];
         oss << (k == 0 ? "\n" : ",\n")
             << "            { \"var\": \"" << json_escape(b.var)
-            << "\", \"annotation\": \"" << annotation_to_str(b.annotation)
+            << "\", \"annotation\": \"" << loop_annotation_name(b.annotation)
             << "\", \"is_rvar\": " << (b.is_rvar ? "true" : "false") << " }";
     }
     oss << (st.bindings.empty() ? "],\n" : "\n          ],\n");
@@ -685,7 +471,7 @@ void write_func_schedule_json(std::ostream &oss, const FuncScheduleSpec &f) {
         << "      \"func_index\": " << f.func_index << ",\n"
         << "      \"func_name\": \"" << json_escape(f.func_name) << "\",\n"
         << "      \"reason\": \"" << json_escape(f.reason) << "\",\n"
-        << "      \"placement\": \"" << placement_to_str(f.placement) << "\",\n"
+        << "      \"placement\": \"" << placement_name(f.placement) << "\",\n"
         << "      \"compute_at_func\": \"" << json_escape(f.compute_at_func) << "\",\n"
         << "      \"compute_at_var\": \"" << json_escape(f.compute_at_var) << "\",\n"
         << "      \"store_at_func\": \"" << json_escape(f.store_at_func) << "\",\n"
@@ -694,7 +480,7 @@ void write_func_schedule_json(std::ostream &oss, const FuncScheduleSpec &f) {
         << "      \"async_producer\": " << (f.async_producer ? "true" : "false") << ",\n"
         << "      \"never_partition_all\": " << (f.never_partition_all ? "true" : "false") << ",\n"
         << "      \"gpu_max_registers\": " << f.gpu_max_registers << ",\n"
-        << "      \"memory_type\": \"" << memory_type_to_str(f.memory_type) << "\",\n";
+        << "      \"memory_type\": \"" << memory_type_name(f.memory_type) << "\",\n";
 
     oss << "      \"storage_order\": [";
     for (size_t j = 0; j < f.storage_order.size(); ++j) {
@@ -745,7 +531,7 @@ void write_func_schedule_json(std::ostream &oss, const FuncScheduleSpec &f) {
 
     oss << "      \"compute_with_func\": \"" << json_escape(f.compute_with_func) << "\",\n"
         << "      \"compute_with_var\": \"" << json_escape(f.compute_with_var) << "\",\n"
-        << "      \"compute_with_align\": \"" << align_strategy_to_str(f.compute_with_align) << "\",\n"
+        << "      \"compute_with_align\": \"" << loop_align_name(f.compute_with_align) << "\",\n"
         << "      \"tile_x\": " << f.tile_x << ",\n"
         << "      \"tile_y\": " << f.tile_y << ",\n"
         << "      \"unroll_factor\": " << f.unroll_factor << ",\n"

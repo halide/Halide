@@ -7,6 +7,7 @@
 #include "RecomputeOrStore.h"
 #include "Reduction.h"
 #include "SandboxedRunner.h"
+#include "ScheduleNames.h"
 #include "Tiling.h"
 #include "WorkModel.h"
 
@@ -769,18 +770,10 @@ bool measure_group_profile_metrics(const Pipeline &pipeline,
             if (!fn || !fs) {
                 continue;
             }
-            const char *pl_str = "ComputeRoot";
-            if (fs->placement == PlacementKind::ComputeAt) {
-                pl_str = "ComputeAt";
-            } else if (fs->placement == PlacementKind::StoreAtComputeAt) {
-                pl_str = "StoreAtComputeAt";
-            } else if (fs->placement == PlacementKind::ComputeInline) {
-                pl_str = "ComputeInline";
-            }
             dlog->bottlenecks.push_back(BottleneckFuncEntry{
                 fn->name,
                 fn->subgraph_id,
-                pl_str,
+                placement_name(fs->placement),
                 ranked[i].second * 1e-6,
                 100.0 * ranked[i].second / total_measured_ns,
                 0.0});

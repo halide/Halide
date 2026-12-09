@@ -8,6 +8,7 @@
 #include "Pruner.h"
 #include "RecomputeOrStore.h"
 #include "SandboxedRunner.h"
+#include "ScheduleNames.h"
 #include "Tactics.h"
 
 #include <algorithm>
@@ -1094,23 +1095,7 @@ private:
                 if (auto mit = session.best_metrics.find(bn.name); mit != session.best_metrics.end()) {
                     p_ns = mit->second.time_ns + mit->second.device_copy_time_ns;
                 }
-                const char *pl_str = "ComputeRoot";
-                if (bs != nullptr) {
-                    switch (bs->placement) {
-                    case PlacementKind::ComputeInline:
-                        pl_str = "ComputeInline";
-                        break;
-                    case PlacementKind::ComputeRoot:
-                        pl_str = "ComputeRoot";
-                        break;
-                    case PlacementKind::ComputeAt:
-                        pl_str = "ComputeAt";
-                        break;
-                    case PlacementKind::StoreAtComputeAt:
-                        pl_str = "StoreAtComputeAt";
-                        break;
-                    }
-                }
+                const char *pl_str = bs != nullptr ? placement_name(bs->placement) : "ComputeRoot";
                 session.decision_log->bottlenecks.push_back(BottleneckFuncEntry{
                     bn.name,
                     bn.subgraph_id,
