@@ -1017,14 +1017,15 @@ void apply_cpu_sequential_recurrence_stage(StageScheduleSpec &st,
         const int safe_cl_strip = (std::max)({v_lanes * req_ux, cache_line_elems * 2});
         if (safe_cl_strip > v_lanes && dx.extent_est >= safe_cl_strip) {
             strip_elems = safe_cl_strip;
+            // With 128 B cache lines (Apple) a 128-bit strip holds 16 native vectors, too many to
+            // unroll; widen each vector instead so the strip is still at most 4 unrolled chains.
+            const int chain_lanes = v_lanes * ((strip_elems / v_lanes + 3) / 4);
             std::string xblk = make_unique_var("pg_xblk", used_vars);
             xti_var = make_unique_var("pg_xti", used_vars);
             st.splits.push_back({dx.var, xo_var, xblk, strip_elems, TailStrategy::GuardWithIf, false});
-            st.splits.push_back({xblk, xti_var, xi_var, v_lanes, TailStrategy::GuardWithIf, false});
+            st.splits.push_back({xblk, xti_var, xi_var, chain_lanes, TailStrategy::GuardWithIf, false});
             st.bindings.push_back({xi_var, LoopAnnotation::Vectorize, false});
-            if (strip_elems / v_lanes <= 4) {
-                st.bindings.push_back({xti_var, LoopAnnotation::Unroll, false});
-            }
+            st.bindings.push_back({xti_var, LoopAnnotation::Unroll, false});
         } else {
             st.splits.push_back({dx.var, xo_var, xi_var, v_lanes, TailStrategy::GuardWithIf, false});
             st.bindings.push_back({xi_var, LoopAnnotation::Vectorize, false});

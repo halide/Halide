@@ -639,7 +639,10 @@ capabilities:
      MB, 9x the 0.15 ms to compute it), measured per target by
      `intermediate_alloc_ns_per_byte`. It is a strong, machine-dependent force
      toward fusion that no static schedule captures: on macOS (Apple M5 Max)
-     `malloc` reuses freed large regions and the measured cost is ~0.
+     `malloc` reuses freed large regions and the measured cost is ~0. GPU
+     intermediates have the same per-call cost on backends whose runtime does
+     not pool device allocations (Halide's Metal runtime allocates a fresh
+     `MTLBuffer` per call), together with one kernel launch per root stage.
   3. Gather selectivity: `EdgeFootprint::data_dependent_dims` /
      `distinct_index_exprs_per_dim` record how many values a data-dependent
      index reads per consumer point, so recomputing a gathered producer is
@@ -870,7 +873,10 @@ construction (see [`HalideSchedulingGuide.md`](HalideSchedulingGuide.md)):
   domains fuse via `compute_with`; non-associative sequential `RDom`
   self-dependencies keep their `RVar` serial while vectorizing and tiling
   orthogonal pure axes (emitting 2D L1 transpose tiles when stride-1 axes
-  cross).
+  cross). The lanes are a scan's only parallelism, so each two-cache-line strip
+  is cut into at most 4 unrolled vector chains, widening each chain past the
+  native width when the strip holds more than 4 native vectors (128-byte lines
+  with 128-bit NEON).
 
 ### 4.3 Online Surrogate Cost Modeling, Available Options, & CEGAR
 

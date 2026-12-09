@@ -25,8 +25,9 @@ tournament search, an ephemeral online surrogate, and closed-loop CEGAR repair).
   Metal GPU core count (12 estimated, 40 actual), Metal atomics (`hist` failed
   to build), and warm-cache misses on ARM targets. CPU GeoMean vs handwritten
   **`0.820x` → `0.944x`** (17/17, 6 wins); Metal **`1.237x`** (17/17, 11 wins).
-  Profiles for this machine are in [`targets/`](targets). See
-  [Section 8](#8-macos--apple-m5-max-port-2026-12).
+  Profiles for this machine are in [`targets/`](targets). A follow-up fixed IIR
+  scans on 128-byte cache lines (`iir_blur` 1.19x → 1.44x): CPU GeoMean
+  **`0.986x`** (7 wins). See [Section 8](#8-macos--apple-m5-max-port-2026-12).
 
 - **Section 7.6 (2026-12) Update**: a recompute-or-store cost model
   (`RecomputeOrStore`, measured allocation cost and stencil throughput) inlines
@@ -1822,11 +1823,80 @@ The handwritten GPU schedules are tuned for CUDA (`conv_layer`, `iir_blur` and
 `compositing` are 3-7x slower than PGAS on Metal), so this GeoMean is not
 comparable with the CUDA `0.701x`. `hist` is from a rerun after the atomics fix.
 
-### 8.5 Next Steps
+### 8.5 Follow-Up: Scan ILP, Vector Width, Search Variance, Metal `camera_pipe`
 
-1. Metal `camera_pipe` (0.13x) and `nl_means` (0.72x): compare the explained
-   schedules against the handwritten ones.
-2. CPU `conv_layer` and `iir_blur`: try vector multiples of 4 on 128-bit,
-   32-register ISAs (NEON), where 2x native is only 8 floats.
-3. CPU `hist` (0.40x) and `lens_blur` (0.31x) stay the furthest from
-   handwritten, as on Windows.
+**Sequential scans on 128-byte cache lines.** `iir_blur`'s gain under the old
+512-bit profile was not about vector width. A recurrence scan
+(`apply_cpu_sequential_recurrence_stage`) is parallel only across its lanes, so
+each scan step must issue several independent vector chains. The rule splits `x`
+into strips of two cache lines and unrolls the native vectors in a strip when
+there are at most 4. That is 4 vectors on x86 (64-byte lines) but 16 on Apple
+(128-byte lines, 128-bit NEON), so the strip was left as a serial loop of single
+4-lane chains. The strip is now cut into at most 4 unrolled chains, each widened
+to a multiple of the native width (16 floats here; x86 is unchanged). All four
+`iir_blur` scans now issue 4 chains: **1.19x → 1.44x** (1.83 → 1.52 ms),
+matching the old profile's 1.42x. `test_sequential_recurrence_ilp` checks this.
+
+**Vector multiples above 2.** Letting the CPU grammar try 4x native vectors on
+NEON (up to 512 bits) changed neither `conv_layer` (12.1 ms) nor `iir_blur`,
+whose wide vectors come from the paths above rather than from `vec_width_mult`;
+`simple_blur` dropped to 1.43x, so this was not kept. `conv_layer` (0.66x)
+remains open.
+
+CPU sweep with the scan fix (30 s, 4 ABBA launches, facts off):
+
+| App                        | Manual (ms) | PGAS (ms) | PGAS vs Manual |
+| :------------------------- | ----------: | --------: | -------------: |
+| `bgu`                      |       5.280 |     4.778 |          1.10x |
+| `bilateral_grid`           |       1.510 |     1.473 |          1.02x |
+| `camera_pipe`              |       0.714 |     1.067 |          0.67x |
+| `compositing`              |       0.193 |     0.194 |          0.99x |
+| `conv_layer`               |       8.701 |    13.251 |          0.66x |
+| `depthwise_separable_conv` |       0.152 |     0.174 |          0.88x |
+| `harris`                   |       0.432 |     0.585 |          0.73x |
+| `hist`                     |       0.526 |     1.340 |          0.39x |
+| `iir_blur`                 |       2.183 |     1.519 |          1.44x |
+| `interpolate`              |       1.344 |     1.779 |          0.76x |
+| `lens_blur`                |       1.154 |     2.070 |          0.56x |
+| `local_laplacian`          |       4.084 |     5.205 |          0.79x |
+| `max_filter`               |      74.217 |     9.856 |          7.53x |
+| `nl_means`                 |      42.005 |    45.026 |          0.93x |
+| `simple_blur`              |       0.659 |     0.392 |          1.69x |
+| `stencil_chain`            |       4.603 |     4.445 |          1.03x |
+| `unsharp`                  |       0.485 |     0.451 |          1.08x |
+| **GeoMean**                |             |           |     **0.986x** |
+
+Without `max_filter` the GeoMean is `0.869x` (Windows `0.857x`). Only `iir_blur`
+and `max_filter` contain scans.
+
+**Search variance.** `lens_blur` (0.56x above) is bimodal: three identical 30 s
+searches gave 3.99, 2.05 and 2.07 ms. The two outcomes differ in which pyramid
+stages get parallel `y` loops and whether one stage is stored at root or hoisted
+under the output, so the first sweep's 0.31x and this 0.56x are the same code.
+Single sweeps of `lens_blur` cannot resolve changes smaller than 2x.
+
+**Metal `camera_pipe` (0.13x).** The handwritten schedule is one kernel: every
+stage is computed per 28x12 tile in threadgroup memory. PGAS cuts the pipeline
+into 6 subgraphs (shared stages `f7` and `f13`, a data-dependent `curve` gather,
+a 7-`Func` GPU partition) and stores `f3` and `f4` at root for their 5
+consumers. Per call it launches 7 kernels and allocates 7 device buffers (~20
+MB); its best fused group alone takes 0.84 ms against 0.17 ms for the whole
+handwritten pipeline. Halide's Metal runtime also ignores
+`halide_reuse_device_allocations` (CUDA, Vulkan and D3D12 honor it), so every
+`compute_root` intermediate is a fresh `MTLBuffer` on every call; a JIT probe
+bounds that at ~0.01 ns/byte (~0.2 ms here), so most of the gap is the
+structure. CUDA shows the same gap (0.37x, Section 3.2).
+
+### 8.6 Next Steps
+
+1. GPU recompute-or-store: `RecomputeOrStore` is CPU-only. Metal and CUDA
+   `camera_pipe` need its GPU analogue (recompute shared stages per tile in
+   threadgroup memory instead of storing them at root), costed with kernel
+   launches and device allocations.
+2. Metal `nl_means` (0.72x): compare the explained schedule against the
+   handwritten one.
+3. CPU `conv_layer` (0.66x) and `hist` (0.39x) remain the furthest from
+   handwritten; `lens_blur` needs a search that does not depend on its first
+   measured candidates.
+4. Honor `halide_reuse_device_allocations` in the Metal runtime (a Halide
+   runtime change, separate from PGAS).

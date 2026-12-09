@@ -3281,6 +3281,74 @@ bool test_schedule_explainer() {
 // Recompute-or-store compares inlining a Func into every consumer against computing it once at
 // root plus allocating it and, when the pipeline's intermediates overflow the last-level cache,
 // writing it to and reading it back from DRAM. Fixed hardware numbers keep the decisions exact.
+// A sequential IIR scan only has parallelism across its vector lanes, so every scan step must issue
+// several independent vector chains, including with Apple's 128 B cache lines on 128-bit NEON.
+bool test_sequential_recurrence_ilp() {
+    const Target arm_t("arm-64-macos");
+    const HardwareProfile hw = HardwareProfile::probe_for_target(arm_t, /*allow_host_probe=*/false);
+    PGAS_CHECK(hw.cache_hierarchy.cache_line_bytes == 128 && hw.simd.vector_bits == 128);
+    const int natural_v = arm_t.natural_vector_size<float>();
+
+    ImageParam in(Float(32), 2, "sr_in");
+    Var x("x"), y("y");
+    Func blur("sr_blur");
+    blur(x, y) = undef<float>();
+    blur(x, 0) = in(x, 0);
+    RDom ry(1, 511, "sr_ry");
+    blur(x, ry) = 0.75f * blur(x, ry - 1) + 0.25f * in(x, ry);
+    blur.set_estimates({{0, 1024}, {0, 512}});
+    in.set_estimates({{0, 1024}, {0, 512}});
+    Pipeline p(blur);
+
+    DAGInfo dag = analyze_dag(p, arm_t, hw);
+    int scans = 0;
+    for (size_t s = 0; s < dag.subgraphs.size(); ++s) {
+        for (const ScheduleTree &cand :
+             enumerate_subgraph_candidates(dag, TraceReport{}, static_cast<int>(s), arm_t, hw, 64, 7)) {
+            const FuncScheduleSpec *fs = cand.find_func(blur.name());
+            if (!fs) {
+                continue;
+            }
+            for (const StageScheduleSpec &st : fs->stages) {
+                const bool is_scan = std::any_of(st.splits.begin(), st.splits.end(), [](const SplitDirective &d) {
+                    return d.outer_var.rfind("pg_rscan_o", 0) == 0;
+                });
+                if (!is_scan) {
+                    continue;
+                }
+                ++scans;
+                int lanes = 1;
+                int strip = 0;
+                std::string vec_var;
+                for (const LoopBinding &b : st.bindings) {
+                    if (b.annotation == LoopAnnotation::Vectorize) {
+                        vec_var = b.var;
+                    }
+                }
+                std::string xti_var;
+                for (const SplitDirective &d : st.splits) {
+                    if (d.inner_var == vec_var) {
+                        lanes = d.factor;
+                        xti_var = d.outer_var;
+                    }
+                }
+                for (const SplitDirective &d : st.splits) {
+                    if (d.inner_var.rfind("pg_xblk", 0) == 0) {
+                        strip = d.factor;
+                    }
+                }
+                const bool xti_unrolled = std::any_of(st.bindings.begin(), st.bindings.end(), [&](const LoopBinding &b) {
+                    return b.var == xti_var && b.annotation == LoopAnnotation::Unroll;
+                });
+                const int chains = (lanes / natural_v) * ((xti_unrolled && strip > 0) ? strip / lanes : 1);
+                PGAS_CHECK(chains >= 4);
+            }
+        }
+    }
+    PGAS_CHECK(scans > 0);
+    return true;
+}
+
 bool test_recompute_or_store() {
     const Target cpu_t("x86-64-linux-avx-avx2-fma");
     HardwareProfile hw = HardwareProfile::probe_for_target(cpu_t, /*allow_host_probe=*/false);
@@ -3442,6 +3510,9 @@ int main() {
             return 1;
         }
         if (!test_recompute_or_store()) {
+            return 1;
+        }
+        if (!test_sequential_recurrence_ilp()) {
             return 1;
         }
     } catch (const Halide::Error &e) {
