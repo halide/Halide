@@ -38,6 +38,8 @@ namespace Autoscheduler {
 namespace ProfileGuided {
 namespace {
 
+constexpr const char *kLabel = "HardwareProfile JSON";
+
 std::string arch_family_for_target(const Target &t) {
     switch (t.arch) {
     case Target::X86:
@@ -250,15 +252,6 @@ void apply_target_cpu_defaults(const Target &t, HardwareProfile &hw) {
 
 #ifdef _WIN32
 
-int popcount_u64(uint64_t x) {
-    int count = 0;
-    while (x != 0) {
-        x &= (x - 1);
-        ++count;
-    }
-    return count;
-}
-
 struct WinCoreEntry {
     WORD group = 0;
     uint64_t mask = 0;
@@ -323,7 +316,7 @@ void enumerate_windows_physical_cores(std::vector<WinCoreEntry> *cores_out,
         uint64_t primary_mask = 0;
         for (WORD g = 0; g < pr.GroupCount; ++g) {
             const uint64_t m = static_cast<uint64_t>(pr.GroupMask[g].Mask);
-            threads += popcount_u64(m);
+            threads += popcount64(m);
             if (g == 0) {
                 primary_group = pr.GroupMask[g].Group;
                 primary_mask = m;
@@ -389,7 +382,7 @@ int count_sharing_cores_for_cache(const CACHE_RELATIONSHIP &cr,
         }
     }
     if (sharing_cores <= 0) {
-        const int logical_in_mask = popcount_u64(cm);
+        const int logical_in_mask = popcount64(cm);
         const int smt = (std::max)(1, smt_threads_per_core);
         sharing_cores = (std::max)(1, logical_in_mask / smt);
     }
@@ -1552,55 +1545,55 @@ void refine_host_metal_profile(HardwareProfile &hw) {
 
 // Applies optional `"core_topology"` JSON fields into `*out`.
 void parse_core_topology_json(const std::map<std::string, JsonValue> &topo, CoreTopology *out) {
-    json_read_int(topo, "core_topology", "performance_cores", 1, &out->performance_cores);
-    json_read_int(topo, "core_topology", "efficiency_cores", 0, &out->efficiency_cores);
-    json_read_int(topo, "core_topology", "smt_threads_per_core", 1, &out->smt_threads_per_core);
-    json_read_uint64(topo, "core_topology", "thread_stack_bytes", 65536, &out->thread_stack_bytes);
-    json_read_string(topo, "core_topology", "scheduler_policy", &out->scheduler_policy);
-    json_read_bool(topo, "core_topology", "heterogeneous_perf_cores", &out->heterogeneous_perf_cores);
+    json_read_int(topo, "core_topology", "performance_cores", 1, &out->performance_cores, kLabel);
+    json_read_int(topo, "core_topology", "efficiency_cores", 0, &out->efficiency_cores, kLabel);
+    json_read_int(topo, "core_topology", "smt_threads_per_core", 1, &out->smt_threads_per_core, kLabel);
+    json_read_uint64(topo, "core_topology", "thread_stack_bytes", 65536, &out->thread_stack_bytes, kLabel);
+    json_read_string(topo, "core_topology", "scheduler_policy", &out->scheduler_policy, kLabel);
+    json_read_bool(topo, "core_topology", "heterogeneous_perf_cores", &out->heterogeneous_perf_cores, kLabel);
 }
 
 // Applies optional `"simd"` JSON fields into `*out`.
 void parse_simd_info_json(const std::map<std::string, JsonValue> &simd, SimdInfo *out) {
-    json_read_int(simd, "simd", "vector_bits", 8, &out->vector_bits);
-    json_read_bool(simd, "simd", "fp16_native", &out->fp16_native);
-    json_read_bool(simd, "simd", "dot_product_i8", &out->dot_product_i8);
-    json_read_int(simd, "simd", "num_vector_registers", 1, &out->num_vector_registers);
+    json_read_int(simd, "simd", "vector_bits", 8, &out->vector_bits, kLabel);
+    json_read_bool(simd, "simd", "fp16_native", &out->fp16_native, kLabel);
+    json_read_bool(simd, "simd", "dot_product_i8", &out->dot_product_i8, kLabel);
+    json_read_int(simd, "simd", "num_vector_registers", 1, &out->num_vector_registers, kLabel);
 }
 
 // Applies optional `"cache_hierarchy"` JSON fields into `*out`, defaulting shared-cluster core count to `performance_cores`.
 void parse_cache_hierarchy_json(const std::map<std::string, JsonValue> &cache,
                                 int performance_cores,
                                 CacheHierarchy *out) {
-    json_read_uint64(cache, "cache_hierarchy", "l1d_bytes_per_core", 1, &out->l1d_bytes_per_core);
-    if (!json_read_uint64(cache, "cache_hierarchy", "l1d_set_stride_bytes", 64, &out->l1d_set_stride_bytes)) {
+    json_read_uint64(cache, "cache_hierarchy", "l1d_bytes_per_core", 1, &out->l1d_bytes_per_core, kLabel);
+    if (!json_read_uint64(cache, "cache_hierarchy", "l1d_set_stride_bytes", 64, &out->l1d_set_stride_bytes, kLabel)) {
         out->l1d_set_stride_bytes = (std::max)(uint64_t{4096}, out->l1d_bytes_per_core / 8ULL);
     }
-    json_read_uint64(cache, "cache_hierarchy", "l2_bytes_per_core", 1, &out->l2_bytes_per_core);
-    json_read_bool(cache, "cache_hierarchy", "l2_shared_across_cluster", &out->l2_shared_across_cluster);
+    json_read_uint64(cache, "cache_hierarchy", "l2_bytes_per_core", 1, &out->l2_bytes_per_core, kLabel);
+    json_read_bool(cache, "cache_hierarchy", "l2_shared_across_cluster", &out->l2_shared_across_cluster, kLabel);
     const bool has_cluster_cores =
-        json_read_int(cache, "cache_hierarchy", "cores_per_l2_cluster", 1, &out->cores_per_l2_cluster);
+        json_read_int(cache, "cache_hierarchy", "cores_per_l2_cluster", 1, &out->cores_per_l2_cluster, kLabel);
     if (!has_cluster_cores && out->l2_shared_across_cluster) {
         out->cores_per_l2_cluster = (std::max)(1, performance_cores);
     }
-    json_read_uint64(cache, "cache_hierarchy", "slc_or_l3_bytes", 0, &out->slc_or_l3_bytes);
-    json_read_int(cache, "cache_hierarchy", "cache_line_bytes", 1, &out->cache_line_bytes);
-    json_read_int(cache, "cache_hierarchy", "tlb_entries", 1, &out->tlb_entries);
-    json_read_int(cache, "cache_hierarchy", "page_size_bytes", 1, &out->page_size_bytes);
+    json_read_uint64(cache, "cache_hierarchy", "slc_or_l3_bytes", 0, &out->slc_or_l3_bytes, kLabel);
+    json_read_int(cache, "cache_hierarchy", "cache_line_bytes", 1, &out->cache_line_bytes, kLabel);
+    json_read_int(cache, "cache_hierarchy", "tlb_entries", 1, &out->tlb_entries, kLabel);
+    json_read_int(cache, "cache_hierarchy", "page_size_bytes", 1, &out->page_size_bytes, kLabel);
 }
 
 // Applies optional `"memory_system"` JSON fields into `*out`, deriving `ridge_point_flops_per_byte` when omitted.
 void parse_memory_system_json(const std::map<std::string, JsonValue> *mem, MemorySystem *out) {
     bool has_explicit_ridge = false;
     if (mem != nullptr) {
-        json_read_positive_double(*mem, "memory_system", "sustained_dram_bw_gbps", &out->sustained_dram_bw_gbps);
-        json_read_positive_double(*mem, "memory_system", "peak_fp32_gflops", &out->peak_fp32_gflops);
+        json_read_positive_double(*mem, "memory_system", "sustained_dram_bw_gbps", &out->sustained_dram_bw_gbps, kLabel);
+        json_read_positive_double(*mem, "memory_system", "peak_fp32_gflops", &out->peak_fp32_gflops, kLabel);
         has_explicit_ridge = json_read_positive_double(
-            *mem, "memory_system", "ridge_point_flops_per_byte", &out->ridge_point_flops_per_byte);
-        json_read_positive_double(*mem, "memory_system", "alloc_ns_per_byte", &out->alloc_ns_per_byte);
-        json_read_positive_double(*mem, "memory_system", "sustained_gops", &out->sustained_gops);
-        json_read_positive_double(*mem, "memory_system", "gpu_launch_ns", &out->gpu_launch_ns);
-        json_read_positive_double(*mem, "memory_system", "measured_dram_bw_gbps", &out->measured_dram_bw_gbps);
+            *mem, "memory_system", "ridge_point_flops_per_byte", &out->ridge_point_flops_per_byte, kLabel);
+        json_read_positive_double(*mem, "memory_system", "alloc_ns_per_byte", &out->alloc_ns_per_byte, kLabel);
+        json_read_positive_double(*mem, "memory_system", "sustained_gops", &out->sustained_gops, kLabel);
+        json_read_positive_double(*mem, "memory_system", "gpu_launch_ns", &out->gpu_launch_ns, kLabel);
+        json_read_positive_double(*mem, "memory_system", "measured_dram_bw_gbps", &out->measured_dram_bw_gbps, kLabel);
     }
     if (!has_explicit_ridge && out->sustained_dram_bw_gbps > 0.0) {
         out->ridge_point_flops_per_byte = out->peak_fp32_gflops / out->sustained_dram_bw_gbps;
@@ -1609,17 +1602,17 @@ void parse_memory_system_json(const std::map<std::string, JsonValue> *mem, Memor
 
 // Applies optional `"gpu"` JSON fields into `*out`.
 void parse_gpu_info_json(const std::map<std::string, JsonValue> &gpu, GPUInfo *out) {
-    json_read_bool(gpu, "gpu", "present", &out->present);
-    json_read_int(gpu, "gpu", "compute_units", 0, &out->compute_units);
-    json_read_int(gpu, "gpu", "warp_or_simdgroup_width", 1, &out->warp_or_simdgroup_width);
-    json_read_int(gpu, "gpu", "max_threads_per_threadgroup", 1, &out->max_threads_per_threadgroup);
-    json_read_uint64(gpu, "gpu", "threadgroup_memory_bytes", 0, &out->threadgroup_memory_bytes);
-    json_read_int(gpu, "gpu", "max_registers_per_thread", 1, &out->max_registers_per_thread);
-    json_read_int(gpu, "gpu", "max_vector_load_bytes", 1, &out->max_vector_load_bytes);
-    json_read_int(gpu, "gpu", "shared_memory_banks", 1, &out->shared_memory_banks);
-    json_read_int(gpu, "gpu", "shared_bank_width_bytes", 1, &out->shared_bank_width_bytes);
-    json_read_bool(gpu, "gpu", "unified_memory", &out->unified_memory);
-    json_read_bool(gpu, "gpu", "dynamic_caching", &out->dynamic_caching);
+    json_read_bool(gpu, "gpu", "present", &out->present, kLabel);
+    json_read_int(gpu, "gpu", "compute_units", 0, &out->compute_units, kLabel);
+    json_read_int(gpu, "gpu", "warp_or_simdgroup_width", 1, &out->warp_or_simdgroup_width, kLabel);
+    json_read_int(gpu, "gpu", "max_threads_per_threadgroup", 1, &out->max_threads_per_threadgroup, kLabel);
+    json_read_uint64(gpu, "gpu", "threadgroup_memory_bytes", 0, &out->threadgroup_memory_bytes, kLabel);
+    json_read_int(gpu, "gpu", "max_registers_per_thread", 1, &out->max_registers_per_thread, kLabel);
+    json_read_int(gpu, "gpu", "max_vector_load_bytes", 1, &out->max_vector_load_bytes, kLabel);
+    json_read_int(gpu, "gpu", "shared_memory_banks", 1, &out->shared_memory_banks, kLabel);
+    json_read_int(gpu, "gpu", "shared_bank_width_bytes", 1, &out->shared_bank_width_bytes, kLabel);
+    json_read_bool(gpu, "gpu", "unified_memory", &out->unified_memory, kLabel);
+    json_read_bool(gpu, "gpu", "dynamic_caching", &out->dynamic_caching, kLabel);
 }
 
 }  // namespace
@@ -1638,24 +1631,24 @@ HardwareProfile HardwareProfile::load_from_json_file(const std::string &path) {
 }
 
 HardwareProfile HardwareProfile::parse_json(const std::string &json_text) {
-    JsonParser parser(json_text, "HardwareProfile JSON");
+    JsonParser parser(json_text, kLabel);
     JsonValue root_val = parser.parse_root_object();
     const auto &root = root_val.object_val;
 
     HardwareProfile hp;
-    json_read_string(root, "", "arch_family", &hp.arch_family);
+    json_read_string(root, "", "arch_family", &hp.arch_family, kLabel);
 
-    if (const auto *topo = json_find_object(root, "core_topology")) {
+    if (const auto *topo = json_find_object(root, "core_topology", kLabel)) {
         parse_core_topology_json(*topo, &hp.core_topology);
     }
-    if (const auto *simd = json_find_object(root, "simd")) {
+    if (const auto *simd = json_find_object(root, "simd", kLabel)) {
         parse_simd_info_json(*simd, &hp.simd);
     }
-    if (const auto *cache = json_find_object(root, "cache_hierarchy")) {
+    if (const auto *cache = json_find_object(root, "cache_hierarchy", kLabel)) {
         parse_cache_hierarchy_json(*cache, hp.core_topology.performance_cores, &hp.cache_hierarchy);
     }
-    parse_memory_system_json(json_find_object(root, "memory_system"), &hp.memory_system);
-    if (const auto *gpu = json_find_object(root, "gpu")) {
+    parse_memory_system_json(json_find_object(root, "memory_system", kLabel), &hp.memory_system);
+    if (const auto *gpu = json_find_object(root, "gpu", kLabel)) {
         parse_gpu_info_json(*gpu, &hp.gpu);
     }
 
@@ -1700,10 +1693,8 @@ HardwareProfile HardwareProfile::probe_for_target(const Target &target, bool all
                 if (hw.gpu.compute_units <= 36) {
                     try_probe_opencl_device(hw);
                 }
-                if (resolved.has_feature(Target::Vulkan) || resolved.has_feature(Target::D3D12Compute)) {
-                    // Preserve portable HLSL/SPIR-V shared-memory ceiling (32 KB).
-                    hw.gpu.threadgroup_memory_bytes = (std::min)(hw.gpu.threadgroup_memory_bytes, uint64_t{32768});
-                }
+                // Preserve portable HLSL/SPIR-V shared-memory ceiling (32 KB).
+                hw.gpu.threadgroup_memory_bytes = (std::min)(hw.gpu.threadgroup_memory_bytes, uint64_t{32768});
             }
         }
     }
