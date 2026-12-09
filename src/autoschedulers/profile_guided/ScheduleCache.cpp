@@ -2,6 +2,7 @@
 
 #include "ASLog.h"
 #include "PipelineIO.h"
+#include "Sha256Hasher.h"
 
 #include <algorithm>
 #include <atomic>
@@ -621,6 +622,88 @@ void append_function_fingerprint(std::ostringstream &oss,
     }
 }
 
+// Appends the inferred pipeline arguments with their argument estimates.
+void append_inferred_args(std::ostringstream &oss, const std::vector<Argument> &inferred_args) {
+    oss << "inferred_args(" << inferred_args.size() << "):\n";
+    for (const Argument &arg : inferred_args) {
+        oss << "  arg=" << arg.name
+            << ";kind=" << static_cast<int>(arg.kind)
+            << ";dims=" << static_cast<int>(arg.dimensions)
+            << ";type=" << arg.type;
+        if (arg.is_scalar()) {
+            if (!arg.type.is_handle()) {
+                oss << ";def=";
+                append_expr(oss, arg.argument_estimates.scalar_def);
+            }
+            oss << ";min=";
+            append_expr(oss, arg.argument_estimates.scalar_min);
+            oss << ";max=";
+            append_expr(oss, arg.argument_estimates.scalar_max);
+            oss << ";est=";
+            append_expr(oss, arg.argument_estimates.scalar_estimate);
+        } else {
+            oss << ";buf_ests(" << arg.argument_estimates.buffer_estimates.size() << ")=";
+            for (const Range &r : arg.argument_estimates.buffer_estimates) {
+                oss << "[";
+                append_expr(oss, r.min);
+                oss << ",";
+                append_expr(oss, r.extent);
+                oss << "]";
+            }
+        }
+        oss << "\n";
+    }
+}
+
+// Appends metadata of every referenced Parameter except output buffers; returns the names of the
+// buffers bound to those Parameters.
+std::set<std::string> append_parameters(std::ostringstream &oss,
+                                        const ParameterAndBufferCollector &collector,
+                                        const std::set<std::string> &output_buffer_names) {
+    std::set<std::string> param_bound_buffer_names;
+    oss << "parameters(" << collector.params.size() << "):\n";
+    for (const auto &[pname, param] : collector.params) {
+        if (output_buffer_names.count(pname) > 0) {
+            continue;
+        }
+        if (param.is_buffer() && param.buffer().defined()) {
+            param_bound_buffer_names.insert(param.buffer().name());
+        }
+        oss << "  ";
+        append_parameter_metadata(oss, param);
+    }
+    return param_bound_buffer_names;
+}
+
+// Appends the shape of each Buffer embedded in the IR (and a content digest for small host
+// buffers), skipping output buffers and buffers bound to Parameters.
+void append_embedded_buffers(std::ostringstream &oss,
+                             const ParameterAndBufferCollector &collector,
+                             const std::set<std::string> &output_buffer_names,
+                             const std::set<std::string> &param_bound_buffer_names) {
+    oss << "embedded_buffers:\n";
+    for (const auto &[bname, buf] : collector.buffers) {
+        if (output_buffer_names.count(bname) > 0 ||
+            param_bound_buffer_names.count(bname) > 0) {
+            continue;
+        }
+        oss << "  buf=" << bname << ";type=" << buf.type() << ";dims=" << buf.dimensions();
+        for (int d = 0; d < buf.dimensions(); ++d) {
+            oss << "[" << buf.dim(d).min() << ","
+                << buf.dim(d).extent() << ","
+                << buf.dim(d).stride() << "]";
+        }
+        if (!buf.device_dirty() && buf.data() != nullptr &&
+            buf.size_in_bytes() > 0 && buf.size_in_bytes() <= kMaxHashedEmbeddedBufferBytes) {
+            Buffer<> compact = buf.copy();
+            oss << ";sha256=" << sha256_hex(compact.data(), compact.size_in_bytes());
+        } else {
+            oss << ";bytes=" << buf.size_in_bytes();
+        }
+        oss << "\n";
+    }
+}
+
 // Rewrites Function, Parameter, Buffer, and Halide `unique_name` counters (`f0`, `_0`, `foo$0`)
 // to deterministic structural ordinals (`F#i`, `P#i`, `B#i`, `U#i`).
 std::string canonicalize_fingerprint_symbols(const std::string &raw,
@@ -755,71 +838,10 @@ std::string compute_cache_key(const Pipeline &pipeline,
         append_function_fingerprint(oss, env.at(fname), orig_env, options, output_buffer_names);
     }
 
-    const std::vector<Argument> inferred_args = unscheduled.infer_arguments();
-    oss << "inferred_args(" << inferred_args.size() << "):\n";
-    for (const Argument &arg : inferred_args) {
-        oss << "  arg=" << arg.name
-            << ";kind=" << static_cast<int>(arg.kind)
-            << ";dims=" << static_cast<int>(arg.dimensions)
-            << ";type=" << arg.type;
-        if (arg.is_scalar()) {
-            if (!arg.type.is_handle()) {
-                oss << ";def=";
-                append_expr(oss, arg.argument_estimates.scalar_def);
-            }
-            oss << ";min=";
-            append_expr(oss, arg.argument_estimates.scalar_min);
-            oss << ";max=";
-            append_expr(oss, arg.argument_estimates.scalar_max);
-            oss << ";est=";
-            append_expr(oss, arg.argument_estimates.scalar_estimate);
-        } else {
-            oss << ";buf_ests(" << arg.argument_estimates.buffer_estimates.size() << ")=";
-            for (const Range &r : arg.argument_estimates.buffer_estimates) {
-                oss << "[";
-                append_expr(oss, r.min);
-                oss << ",";
-                append_expr(oss, r.extent);
-                oss << "]";
-            }
-        }
-        oss << "\n";
-    }
-
-    std::set<std::string> param_bound_buffer_names;
-    oss << "parameters(" << collector.params.size() << "):\n";
-    for (const auto &[pname, param] : collector.params) {
-        if (output_buffer_names.count(pname) > 0) {
-            continue;
-        }
-        if (param.is_buffer() && param.buffer().defined()) {
-            param_bound_buffer_names.insert(param.buffer().name());
-        }
-        oss << "  ";
-        append_parameter_metadata(oss, param);
-    }
-
-    oss << "embedded_buffers:\n";
-    for (const auto &[bname, buf] : collector.buffers) {
-        if (output_buffer_names.count(bname) > 0 ||
-            param_bound_buffer_names.count(bname) > 0) {
-            continue;
-        }
-        oss << "  buf=" << bname << ";type=" << buf.type() << ";dims=" << buf.dimensions();
-        for (int d = 0; d < buf.dimensions(); ++d) {
-            oss << "[" << buf.dim(d).min() << ","
-                << buf.dim(d).extent() << ","
-                << buf.dim(d).stride() << "]";
-        }
-        if (!buf.device_dirty() && buf.data() != nullptr &&
-            buf.size_in_bytes() > 0 && buf.size_in_bytes() <= kMaxHashedEmbeddedBufferBytes) {
-            Buffer<> compact = buf.copy();
-            oss << ";sha256=" << sha256_hex(compact.data(), compact.size_in_bytes());
-        } else {
-            oss << ";bytes=" << buf.size_in_bytes();
-        }
-        oss << "\n";
-    }
+    append_inferred_args(oss, unscheduled.infer_arguments());
+    const std::set<std::string> param_bound_buffer_names =
+        append_parameters(oss, collector, output_buffer_names);
+    append_embedded_buffers(oss, collector, output_buffer_names, param_bound_buffer_names);
 
     return sha256_hex(canonicalize_fingerprint_symbols(oss.str(), topo, collector));
 }
@@ -837,14 +859,16 @@ bool try_load_cached_schedule(const std::string &cache_dir,
     if (!in.is_open()) {
         return false;
     }
+    auto reject = [&](const char *what, const char *detail = "") {
+        aslog(1) << "ProfileGuided: " << what << " '" << entry_path.string() << "'" << detail << "\n";
+        return false;
+    };
 
     const std::streamoff end_pos = in.tellg();
     constexpr size_t kFooterLen = 7u + 64u + 1u;  // "SHA256 " + <64-hex> + "\n"
     if (end_pos <= static_cast<std::streamoff>(kFooterLen) ||
         static_cast<uint64_t>(end_pos) > kMaxCacheEntryBytes) {
-        aslog(1) << "ProfileGuided: ignoring invalid-size cache entry '"
-                 << entry_path.string() << "'\n";
-        return false;
+        return reject("ignoring invalid-size cache entry");
     }
 
     const size_t total_len = static_cast<size_t>(end_pos);
@@ -852,24 +876,18 @@ bool try_load_cached_schedule(const std::string &cache_dir,
     in.seekg(0, std::ios::beg);
     if (!in.read(&content[0], end_pos) ||
         static_cast<size_t>(in.gcount()) != total_len) {
-        aslog(1) << "ProfileGuided: failed reading cache entry '"
-                 << entry_path.string() << "'\n";
-        return false;
+        return reject("failed reading cache entry");
     }
 
     const size_t payload_len = total_len - kFooterLen;
     if (content.back() != '\n' || content.compare(payload_len, 7u, "SHA256 ") != 0) {
-        aslog(1) << "ProfileGuided: ignoring malformed cache entry '"
-                 << entry_path.string() << "'\n";
-        return false;
+        return reject("ignoring malformed cache entry");
     }
 
     const std::string_view expected_sha(content.data() + payload_len + 7u, 64u);
     const std::string actual_sha = sha256_hex(content.data(), payload_len);
     if (actual_sha != expected_sha) {
-        aslog(1) << "ProfileGuided: ignoring corrupted cache entry '"
-                 << entry_path.string() << "' (SHA-256 mismatch)\n";
-        return false;
+        return reject("ignoring corrupted cache entry", " (SHA-256 mismatch)");
     }
 
     const std::string_view payload(content.data(), payload_len);
@@ -877,9 +895,7 @@ bool try_load_cached_schedule(const std::string &cache_dir,
 
     std::string_view magic_line;
     if (!read_header_line(payload, pos, &magic_line) || magic_line != kCacheEntryMagic) {
-        aslog(1) << "ProfileGuided: ignoring incompatible cache entry '"
-                 << entry_path.string() << "'\n";
-        return false;
+        return reject("ignoring incompatible cache entry");
     }
 
     std::string_view key_line;
@@ -887,23 +903,17 @@ bool try_load_cached_schedule(const std::string &cache_dir,
         key_line.size() != 4u + cache_key.size() ||
         key_line.substr(0, 4u) != "KEY " ||
         key_line.substr(4u) != cache_key) {
-        aslog(1) << "ProfileGuided: ignoring mismatched key in cache entry '"
-                 << entry_path.string() << "'\n";
-        return false;
+        return reject("ignoring mismatched key in cache entry");
     }
 
     std::string tree_text;
     if (!parse_sized_block(payload, pos, "TREE ", &tree_text)) {
-        aslog(1) << "ProfileGuided: ignoring malformed TREE block in cache entry '"
-                 << entry_path.string() << "'\n";
-        return false;
+        return reject("ignoring malformed TREE block in cache entry");
     }
 
     std::string source_text;
     if (!parse_sized_block(payload, pos, "SOURCE ", &source_text) || pos != payload.size()) {
-        aslog(1) << "ProfileGuided: ignoring malformed SOURCE block in cache entry '"
-                 << entry_path.string() << "'\n";
-        return false;
+        return reject("ignoring malformed SOURCE block in cache entry");
     }
 
     ScheduleTree parsed_tree = ScheduleTree::parse_json(tree_text);

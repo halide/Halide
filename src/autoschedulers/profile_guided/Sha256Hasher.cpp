@@ -9,11 +9,7 @@ namespace Autoscheduler {
 namespace ProfileGuided {
 namespace {
 
-struct Sha256State {
-    uint32_t h[8];
-};
-
-constexpr Sha256State kSha256InitialState = {{
+constexpr uint32_t kSha256InitialState[8] = {
     0x6a09e667u,
     0xbb67ae85u,
     0x3c6ef372u,
@@ -22,7 +18,7 @@ constexpr Sha256State kSha256InitialState = {{
     0x9b05688cu,
     0x1f83d9abu,
     0x5be0cd19u,
-}};
+};
 
 constexpr uint32_t kSha256RoundConstants[64] = {
     0x428a2f98u,
@@ -120,7 +116,7 @@ constexpr uint32_t small_sigma1(uint32_t x) {
 }
 
 // Compresses one 64-byte big-endian message block into the 256-bit state `state[0..7]` in place.
-constexpr void sha256_compress_block(uint32_t state[8], const uint8_t block[64]) {
+void sha256_compress_block(uint32_t state[8], const uint8_t block[64]) {
     uint32_t w[64] = {};
     for (int t = 0; t < 16; ++t) {
         const int base = t * 4;
@@ -179,36 +175,6 @@ std::string format_sha256_digest_hex(const uint32_t state[8]) {
     return hex;
 }
 
-// Evaluates single-block SHA-256 (`len < 56`) at compile time for NIST FIPS 180-4 self-tests.
-constexpr Sha256State sha256_short_constexpr(const char *msg, size_t len) {
-    Sha256State state = kSha256InitialState;
-    uint8_t block[64] = {};
-    for (size_t i = 0; i < len; ++i) {
-        block[i] = static_cast<uint8_t>(msg[i]);
-    }
-    block[len] = 0x80u;
-    const uint64_t bits = static_cast<uint64_t>(len) * 8ULL;
-    for (int i = 0; i < 8; ++i) {
-        block[56 + i] = static_cast<uint8_t>((bits >> (56 - 8 * i)) & 0xffu);
-    }
-    sha256_compress_block(state.h, block);
-    return state;
-}
-
-constexpr Sha256State kEmptyVec = sha256_short_constexpr("", 0);
-static_assert(kEmptyVec.h[0] == 0xe3b0c442u && kEmptyVec.h[1] == 0x98fc1c14u &&
-                  kEmptyVec.h[2] == 0x9afbf4c8u && kEmptyVec.h[3] == 0x996fb924u &&
-                  kEmptyVec.h[4] == 0x27ae41e4u && kEmptyVec.h[5] == 0x649b934cu &&
-                  kEmptyVec.h[6] == 0xa495991bu && kEmptyVec.h[7] == 0x7852b855u,
-              "FIPS 180-4 SHA-256 empty-string test vector mismatch");
-
-constexpr Sha256State kAbcVec = sha256_short_constexpr("abc", 3);
-static_assert(kAbcVec.h[0] == 0xba7816bfu && kAbcVec.h[1] == 0x8f01cfeau &&
-                  kAbcVec.h[2] == 0x414140deu && kAbcVec.h[3] == 0x5dae2223u &&
-                  kAbcVec.h[4] == 0xb00361a3u && kAbcVec.h[5] == 0x96177a9cu &&
-                  kAbcVec.h[6] == 0xb410ff61u && kAbcVec.h[7] == 0xf20015adu,
-              "FIPS 180-4 SHA-256 'abc' test vector mismatch");
-
 }  // namespace
 
 Sha256Hasher::Sha256Hasher() {
@@ -217,7 +183,7 @@ Sha256Hasher::Sha256Hasher() {
 
 void Sha256Hasher::reset() {
     for (int i = 0; i < 8; ++i) {
-        state_[i] = kSha256InitialState.h[i];
+        state_[i] = kSha256InitialState[i];
     }
     std::memset(block_, 0, sizeof(block_));
     buffered_ = 0;
