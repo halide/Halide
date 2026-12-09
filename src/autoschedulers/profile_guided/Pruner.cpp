@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <iomanip>
 #include <limits>
 #include <map>
 #include <sstream>
@@ -1172,11 +1173,7 @@ bool check_gpu_func_threadgroup_cap(const FuncNode &node,
                                     const PerFuncFootprint &fp,
                                     uint64_t max_threads,
                                     Rejection *rejection) {
-    const size_t num_stages = (std::max)(size_t{1}, spec.stages.size());
-    for (size_t s = 0; s < num_stages; ++s) {
-        if (s >= spec.stages.size()) {
-            break;
-        }
+    for (size_t s = 0; s < spec.stages.size(); ++s) {
         const auto var_extents = compute_stage_var_extents(node, spec, s);
         uint64_t threads_product = 1ULL;
         bool has_thread_binding = false;
@@ -1361,8 +1358,8 @@ bool evaluate_cpu_l1_working_set(ScheduleTree &candidate,
                 fp.active_l1_bytes > l1d_budget) {
                 std::ostringstream oss;
                 oss << "Rule 1 (CPU L1D cap): inner ComputeAt tile for '" << node.name
-                    << "' requires " << fp.active_l1_bytes << " B > 0.75 * L1D ("
-                    << l1d_budget << " B)";
+                    << "' requires " << fp.active_l1_bytes << " B > " << std::fixed << std::setprecision(2)
+                    << ptune.l1d_utilization_cap << " * L1D (" << l1d_budget << " B)";
                 *rejection = {RejectKind::CpuL1Cap, oss.str()};
                 return false;
             }
@@ -1812,6 +1809,27 @@ uint64_t compute_root_active_tlb_pages(int root_idx,
     return active_pages;
 }
 
+// Sets and returns `est_tlb_pages` for Func `f_idx` (scheduled by `spec`) from `plan`: zero when
+// inlined, the active pages of one `ComputeRoot` tile, or the pages of a nested Func's allocation.
+uint64_t annotate_func_tlb_pages(FuncScheduleSpec &spec,
+                                 int f_idx,
+                                 const ScheduleTree &candidate,
+                                 const FuncGraphInfo &dag,
+                                 const Subgraph &sg,
+                                 const SubgraphFootprintPlan &plan,
+                                 uint64_t page_size_bytes) {
+    const PerFuncFootprint &fp = plan.by_func.at(f_idx);
+    if (spec.placement == PlacementKind::ComputeInline) {
+        spec.est_tlb_pages = 0;
+    } else if (spec.placement == PlacementKind::ComputeRoot) {
+        spec.est_tlb_pages = compute_root_active_tlb_pages(
+            f_idx, fp.tile_x, fp.tile_y, candidate, dag, sg, plan, page_size_bytes);
+    } else {
+        spec.est_tlb_pages = (std::max)(uint64_t{1}, ceil_div_u64(fp.alloc_bytes, page_size_bytes));
+    }
+    return spec.est_tlb_pages;
+}
+
 // Annotates `est_tlb_pages` on every Func in `sg` from `plan`. Mutates `candidate` in place.
 void annotate_subgraph_tlb_pages(ScheduleTree &candidate,
                                  const FuncGraphInfo &dag,
@@ -1819,19 +1837,8 @@ void annotate_subgraph_tlb_pages(ScheduleTree &candidate,
                                  const SubgraphFootprintPlan &plan,
                                  uint64_t page_size_bytes) {
     for (int f_idx : sg.func_indices) {
-        const FuncNode &node = dag.nodes[f_idx];
-        FuncScheduleSpec *spec = find_spec(candidate, node);
-        if (!spec) {
-            continue;
-        }
-        const PerFuncFootprint &fp = plan.by_func.at(f_idx);
-        if (spec->placement == PlacementKind::ComputeInline) {
-            spec->est_tlb_pages = 0;
-        } else if (spec->placement == PlacementKind::ComputeRoot) {
-            spec->est_tlb_pages = compute_root_active_tlb_pages(
-                f_idx, fp.tile_x, fp.tile_y, candidate, dag, sg, plan, page_size_bytes);
-        } else {
-            spec->est_tlb_pages = (std::max)(uint64_t{1}, ceil_div_u64(fp.alloc_bytes, page_size_bytes));
+        if (FuncScheduleSpec *spec = find_spec(candidate, dag.nodes[f_idx])) {
+            annotate_func_tlb_pages(*spec, f_idx, candidate, dag, sg, plan, page_size_bytes);
         }
     }
 }
@@ -2165,7 +2172,7 @@ bool try_halve_y_tile_for_tlb(int f_idx,
 }
 
 // Equation 3: Span-Aware TLB Page Thrashing Guard (with In-Place Strip/Channel Repair).
-// Annotates `est_tlb_pages` on `sg` and attempts Y-halving, channel hoisting, and X-strip
+// Expects `est_tlb_pages` on `sg` annotated from `plan` and attempts Y-halving, channel hoisting, and X-strip
 // splitting on CPU `ComputeRoot` stages exceeding `tlb_utilization_cap * tlb_entries`.
 bool evaluate_and_repair_tlb_pages(ScheduleTree &candidate,
                                    const FuncGraphInfo &dag,
@@ -2184,27 +2191,19 @@ bool evaluate_and_repair_tlb_pages(ScheduleTree &candidate,
     const uint64_t tlb_budget = (std::max)(uint64_t{1},
                                            static_cast<uint64_t>(std::floor(ptune.tlb_utilization_cap * static_cast<double>(tlb_entries))));
 
+    // `est_tlb_pages` already matches `plan` (see `annotate_subgraph_tlb_pages`) until a repair
+    // below changes the plan, after which each later Func is re-annotated.
+    bool plan_changed = false;
     for (int f_idx : sg.func_indices) {
         const FuncNode &node = dag.nodes[f_idx];
         FuncScheduleSpec *spec = find_spec(candidate, node);
         if (!spec) {
             continue;
         }
-        const PerFuncFootprint &fp = plan.by_func.at(f_idx);
-
-        if (spec->placement == PlacementKind::ComputeInline) {
-            spec->est_tlb_pages = 0;
-            continue;
-        }
-        if (spec->placement != PlacementKind::ComputeRoot) {
-            spec->est_tlb_pages = (std::max)(uint64_t{1}, ceil_div_u64(fp.alloc_bytes, page_size));
-            continue;
-        }
-
-        uint64_t pages = compute_root_active_tlb_pages(
-            f_idx, fp.tile_x, fp.tile_y, candidate, dag, sg, plan, page_size);
-        spec->est_tlb_pages = pages;
-        if (is_gpu || pages <= tlb_budget) {
+        uint64_t pages = plan_changed ?
+                             annotate_func_tlb_pages(*spec, f_idx, candidate, dag, sg, plan, page_size) :
+                             spec->est_tlb_pages;
+        if (spec->placement != PlacementKind::ComputeRoot || is_gpu || pages <= tlb_budget) {
             continue;
         }
 
@@ -2242,11 +2241,12 @@ bool evaluate_and_repair_tlb_pages(ScheduleTree &candidate,
         }
 
         spec->est_tlb_pages = pages;
+        plan_changed = plan_changed || mutated;
         if (pages > tlb_budget) {
             std::ostringstream oss;
             oss << "Rule 3 (TLB thrashing guard): Func '" << node.name
-                << "' touches " << pages << " active pages > 0.80 * tlb_entries ("
-                << tlb_budget << " pages)";
+                << "' touches " << pages << " active pages > " << std::fixed << std::setprecision(2)
+                << ptune.tlb_utilization_cap << " * tlb_entries (" << tlb_budget << " pages)";
             *rejection = {RejectKind::TlbThrashing, oss.str()};
             if (aslog::aslog_level() >= 2) {
                 std::map<int, std::pair<uint64_t, uint64_t>> dbg_leaves;
