@@ -1,5 +1,6 @@
 #include "TensorTiler.h"
 
+#include "HardwareModel.h"
 #include "Placement.h"
 
 #include <algorithm>
@@ -351,7 +352,7 @@ bool apply_gpu_multiwarp_tensor_tiling(FuncScheduleSpec &spec,
     const bool use_lanes =
         (gpu_cfg.use_gpu_lanes && lane_thr == warp &&
          ty_var.empty() && tz_var.empty() &&
-         target_supports_gpu_lanes(target, hw));
+         HardwareCapabilities::gpu_lanes_supported(target, hw));
     const LoopAnnotation tx_ann = use_lanes ? LoopAnnotation::GPULane : LoopAnnotation::GPUThread;
 
     st.reorder_vars.push_back(tx_var);

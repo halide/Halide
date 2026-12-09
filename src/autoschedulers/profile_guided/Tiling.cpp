@@ -318,7 +318,7 @@ void apply_gpu_root_tiling(FuncScheduleSpec &spec,
     }
 
     const LoopAnnotation tx_ann =
-        (gpu_cfg.use_gpu_lanes && bx == warp && target_supports_gpu_lanes(target, hw)) ?
+        (gpu_cfg.use_gpu_lanes && bx == warp && HardwareCapabilities::gpu_lanes_supported(target, hw)) ?
             LoopAnnotation::GPULane :
             LoopAnnotation::GPUThread;
     st.bindings.push_back({tx_var, tx_ann, false});
@@ -488,7 +488,7 @@ void apply_gpu_block_register_tiling(FuncScheduleSpec &spec,
     st.reorder_vars.push_back(py_var);
 
     const LoopAnnotation px_ann =
-        (gpu_cfg.use_gpu_lanes && bx == warp && target_supports_gpu_lanes(target, hw)) ?
+        (gpu_cfg.use_gpu_lanes && bx == warp && HardwareCapabilities::gpu_lanes_supported(target, hw)) ?
             LoopAnnotation::GPULane :
             LoopAnnotation::GPUThread;
     st.bindings.push_back({px_var, px_ann, false});

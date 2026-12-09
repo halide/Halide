@@ -96,6 +96,12 @@ struct HardwareCapabilities {
     // none when `enable_gpu_shared_async` is off.
     static std::vector<AsyncCopySpec> async_copy_units_for(const Target &target, bool enable_gpu_shared_async);
 
+    // Whether `target` can lower `ForType::GPULane` (`LowerWarpShuffles`), which needs
+    // fixed-width lockstep warp/SIMD-group shuffles: CUDA, or Metal on ARM (Apple 32-wide
+    // SIMD-groups), with a known width of at least 4. Shader backends (D3D12Compute, Vulkan,
+    // OpenCL, WebGPU) reject `GPULane` and use `GPUThread` + `Vectorize` instead.
+    static bool gpu_lanes_supported(const Target &target, const HardwareProfile &hw);
+
     bool supports_atomic(Type t) const;
     const ComputeUnitSpec *find_unit(const std::string &id) const;
     std::vector<const ComputeUnitSpec *> matching_units_for_stage(

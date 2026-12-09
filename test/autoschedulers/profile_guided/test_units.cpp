@@ -570,15 +570,15 @@ bool test_nine_algebraic_invariants() {
         const int cpu_pad = compute_coprime_stride_modulus(*fn, {1024, 8}, /*is_gpu_shared=*/false, 8, set_hw, gtune);
         PGAS_CHECK(cpu_pad == 1040);
 
-        // Invariant 8: Hardware-parametric `max_vector_load_bytes` & `target_supports_gpu_lanes`.
+        // Invariant 8: Hardware-parametric `max_vector_load_bytes` & `HardwareCapabilities::gpu_lanes_supported`.
         Target cuda_t("x86-64-linux-cuda-cuda_capability_80");
         Target vk_t("x86-64-linux-vulkan");
         Target metal_arm_t("arm-64-macos-metal");
         Target metal_x86_t("x86-64-macos-metal");
-        PGAS_CHECK(target_supports_gpu_lanes(cuda_t, gpu_hw));
-        PGAS_CHECK(target_supports_gpu_lanes(metal_arm_t, gpu_hw));
-        PGAS_CHECK(!target_supports_gpu_lanes(metal_x86_t, gpu_hw));
-        PGAS_CHECK(!target_supports_gpu_lanes(vk_t, gpu_hw));
+        PGAS_CHECK(HardwareCapabilities::gpu_lanes_supported(cuda_t, gpu_hw));
+        PGAS_CHECK(HardwareCapabilities::gpu_lanes_supported(metal_arm_t, gpu_hw));
+        PGAS_CHECK(!HardwareCapabilities::gpu_lanes_supported(metal_x86_t, gpu_hw));
+        PGAS_CHECK(!HardwareCapabilities::gpu_lanes_supported(vk_t, gpu_hw));
 
         gpu_hw.gpu.max_vector_load_bytes = 8;
         PGAS_CHECK(compute_gpu_vector_load_lanes(*fn, cuda_t, gpu_hw, 64, 16) == 2);

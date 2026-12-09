@@ -438,7 +438,7 @@ void enumerate_gpu_subgraph_candidates(const FuncGraphInfo &dag,
             gcfg.rfactor_split = rf;
             run_gpu_cfg(gcfg, ri == 0);
 
-            if (target_supports_gpu_lanes(target, hw)) {
+            if (HardwareCapabilities::gpu_lanes_supported(target, hw)) {
                 GPUCandidateConfig lane_rf = gcfg;
                 lane_rf.use_gpu_lanes = true;
                 run_gpu_cfg(lane_rf, ri == 0);

@@ -165,6 +165,12 @@ std::vector<AsyncCopySpec> HardwareCapabilities::async_copy_units_for(const Targ
     return units;
 }
 
+bool HardwareCapabilities::gpu_lanes_supported(const Target &target, const HardwareProfile &hw) {
+    return hw.gpu.warp_or_simdgroup_width >= 4 &&
+           (target.has_feature(Target::CUDA) ||
+            (target.has_feature(Target::Metal) && target.arch == Target::ARM));
+}
+
 namespace {
 
 // Fallback capacities when the profile leaves a field at 0.
@@ -212,10 +218,7 @@ HardwareCapabilities derive_capabilities(const Target &target,
         std::max(32, hw.gpu.max_threads_per_threadgroup > 0 ?
                          hw.gpu.max_threads_per_threadgroup :
                          tuning.grammar.portable_gpu_max_workgroup);
-    caps.supports_gpu_lanes =
-        hw.gpu.warp_or_simdgroup_width >= 4 &&
-        (target.has_feature(Target::CUDA) ||
-         (target.has_feature(Target::Metal) && target.arch == Target::ARM));
+    caps.supports_gpu_lanes = HardwareCapabilities::gpu_lanes_supported(target, hw);
 
     // Async DMA copy engines (`MemoryType::GPUSharedAsync` / `cp.async`).
     caps.async_copy_units =

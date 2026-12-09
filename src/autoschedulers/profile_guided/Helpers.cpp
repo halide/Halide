@@ -190,7 +190,6 @@ namespace {
 
 // Returns the Halide IR `Definition` for `stage_index` (0 = pure stage, >= 1 = update),
 // or nullptr if `node.func` is undefined or `stage_index` is out of range.
-// Inputs: `node`, `stage_index`. Outputs: `const Definition *`. Side effects: none.
 const Definition *find_stage_definition(const FuncNode &node, int stage_index) {
     if (!node.func.get_contents().defined()) {
         return nullptr;
@@ -205,7 +204,6 @@ const Definition *find_stage_definition(const FuncNode &node, int stage_index) {
 }
 
 // Resolves a pure dimension's `DimBound` from stage analysis, root bounds, or trace extents.
-// Inputs: `node`, `sa`, `ts`, `var_name`, `fallback_pos`. Outputs: `DimBound`. Side effects: none.
 DimBound lookup_pure_dim_bound(const FuncNode &node,
                                const StageAnalysis *sa,
                                const FuncTraceSummary *ts,
@@ -240,7 +238,6 @@ DimBound lookup_pure_dim_bound(const FuncNode &node,
 }
 
 // Resolves an RVar's `DimBound` from stage analysis, falling back to extent 16 when absent.
-// Inputs: `sa`, `var_name`. Outputs: `DimBound`. Side effects: none.
 DimBound lookup_rvar_dim_bound(const StageAnalysis *sa, const std::string &var_name) {
     if (sa != nullptr) {
         for (const DimBound &db : sa->rvars) {
@@ -604,8 +601,7 @@ namespace {
 
 // Builds the initial unsplit stage loop nest (RVars innermost, pure dims outermost, matching
 // Halide's `Function.cpp` default) and validates any `spec.rfactor` target RVar.
-// Inputs: `node`, `trace`, `spec`.
-// Side effects: populates `loops`. Outputs: false if `spec.rfactor` is invalid.
+// Populates `loops`; returns false if `spec.rfactor` is invalid.
 bool build_initial_simulated_loops(const FuncNode &node,
                                    const TraceReport *trace,
                                    const StageScheduleSpec &spec,
@@ -654,7 +650,7 @@ bool build_initial_simulated_loops(const FuncNode &node,
 // Applies `spec.splits` in sequence to `loops`, validating factors, tail strategies
 // (updates/RVars require GuardWithIf/Auto; outputs forbid RoundUp), rfactor exclusions,
 // and variable uniqueness.
-// Inputs: `node`, `spec`. Side effects: mutates `loops` in place. Outputs: false if illegal.
+// Mutates `loops` in place; returns false if illegal.
 bool apply_simulated_splits(const FuncNode &node,
                             const StageScheduleSpec &spec,
                             std::vector<SimulatedLoop> &loops) {
@@ -709,7 +705,7 @@ bool apply_simulated_splits(const FuncNode &node,
 
 // Permutes the subset of `loops` named in `spec.reorder_vars` into innermost-to-outermost
 // order, verifying uniqueness, rfactor exclusion, and RVar ordering on non-commutative updates.
-// Inputs: `node`, `spec`. Side effects: mutates `loops` in place. Outputs: false if illegal.
+// Mutates `loops` in place; returns false if illegal.
 bool apply_simulated_reorder(const FuncNode &node,
                              const StageScheduleSpec &spec,
                              std::vector<SimulatedLoop> &loops) {
@@ -764,7 +760,7 @@ bool apply_simulated_reorder(const FuncNode &node,
 
 // Applies `spec.fuses` in sequence to `loops`, pulling `var2` adjacent outside `var1`
 // (matching Halide's `Stage::fuse(inner, outer, fused)`) and combining constant-extent flags.
-// Inputs: `spec`. Side effects: mutates `loops` in place. Outputs: false if illegal.
+// Mutates `loops` in place; returns false if illegal.
 bool apply_simulated_fuses(const StageScheduleSpec &spec,
                            std::vector<SimulatedLoop> &loops) {
     for (const FuseDirective &fz : spec.fuses) {
@@ -816,7 +812,6 @@ bool apply_simulated_fuses(const StageScheduleSpec &spec,
 
 // Returns false when `spec.reorder_vars` references a post-fuse `fused_var` not yet in `loops`,
 // indicating fuses must execute before reorder (e.g. schedules lifted from user pipelines).
-// Inputs: `spec`, `loops`. Outputs: bool. Side effects: none.
 bool should_reorder_before_fuse(const StageScheduleSpec &spec,
                                 const std::vector<SimulatedLoop> &loops) {
     if (spec.fuses.empty() || spec.reorder_vars.empty()) {
@@ -844,7 +839,7 @@ bool should_reorder_before_fuse(const StageScheduleSpec &spec,
 
 // Applies `spec.bindings` (Vectorize, Parallel, Unroll, GPUBlock/Thread/Lane) to `loops`,
 // enforcing constant extents on Vectorize/Unroll and atomic/race/associativity rules on RVars.
-// Inputs: `node`, `spec`. Side effects: mutates `loops` annotations. Outputs: false if illegal.
+// Mutates `loops` annotations; returns false if illegal.
 bool apply_simulated_bindings(const FuncNode &node,
                               const StageScheduleSpec &spec,
                               std::vector<SimulatedLoop> &loops) {
@@ -1285,7 +1280,7 @@ namespace {
 
 // Identifies producer dimensions whose update stages use non-identity LHS arguments
 // (such as RVars or scatter expressions), which Halide's BoundsInference unions to full extent.
-// Inputs: `producer`, `p_dims`. Outputs: boolean mask of length `p_dims`. Side effects: none.
+// Returns a mask of length `p_dims`.
 std::vector<bool> detect_pinned_update_lhs_dims(const FuncNode &producer, size_t p_dims) {
     std::vector<bool> pinned(p_dims, false);
     if (!producer.func.get_contents().defined() || producer.func.updates().empty()) {
@@ -1306,7 +1301,6 @@ std::vector<bool> detect_pinned_update_lhs_dims(const FuncNode &producer, size_t
 
 // Builds an interval `Scope` binding scalar/buffer parameter estimates from `dag` and
 // centering `consumer`'s pure dimensions on interior tiles of width `consumer_box_extents`.
-// Inputs: `dag`, `consumer`, `consumer_box_extents`. Outputs: `Scope<Interval>`. Side effects: none.
 Scope<Interval> build_consumer_box_scope(const FuncGraphInfo &dag,
                                          const FuncNode &consumer,
                                          const std::vector<int64_t> &consumer_box_extents) {
@@ -1358,8 +1352,7 @@ Scope<Interval> build_consumer_box_scope(const FuncGraphInfo &dag,
 // Merges `Internal::box_required` footprints of `producer_name` across `def`'s values,
 // LHS args, and predicate under `parent_scope` extended with `def`'s RVar intervals
 // (narrowed to `fixed_rvar_extents` when computed inside an enclosing consumer RVar loop).
-// Inputs: `def`, `producer_name`, `parent_scope`, `fixed_rvar_extents`.
-// Side effects: expands `merged` in place.
+// Expands `merged` in place.
 void accumulate_definition_box_required(const Definition &def,
                                         const std::string &producer_name,
                                         const Scope<Interval> &parent_scope,
@@ -1403,8 +1396,7 @@ void accumulate_definition_box_required(const Definition &def,
 // Evaluates exact producer box extents via `Internal::box_required` over `consumer`'s IR
 // definitions when `consumer` is a non-extern Halide Func and all non-pinned bounds
 // simplify to finite constants.
-// Inputs: `dag`, `producer`, `consumer`, `consumer_box_extents`, `fixed_rvar_extents`, `pinned_by_update_lhs`.
-// Side effects: writes `exact_ext_out` on success. Outputs: true if exact box succeeded.
+// Writes `exact_ext_out` and returns true on success.
 bool try_compute_exact_box_required(const FuncGraphInfo &dag,
                                     const FuncNode &producer,
                                     const FuncNode &consumer,
@@ -1461,8 +1453,7 @@ bool try_compute_exact_box_required(const FuncGraphInfo &dag,
 // Computes producer box extents from the first matching `EdgeFootprint` on `consumer`
 // using rational Jacobian scaling `(scale_num / scale_den)` plus `stencil_span_per_dim` halo,
 // falling back to `default_full_ext` on data-dependent gathers or missing edges.
-// Inputs: `producer`, `consumer`, `consumer_box_extents`, `pinned_by_update_lhs`, `default_full_ext`.
-// Side effects: sets `*matched_out` (when non-null) to true iff a direct edge matched.
+// Sets `*matched_out` (when non-null) to true iff a direct edge matched.
 std::vector<int64_t> compute_affine_edge_box_fallback(
     const FuncNode &producer,
     const FuncNode &consumer,
@@ -1508,8 +1499,7 @@ std::vector<int64_t> compute_affine_edge_box_fallback(
 
 // Computes direct producer box extents for `producer -> consumer` given `consumer_box_extents`,
 // preferring exact `Internal::box_required` evaluation and falling back to affine `EdgeFootprint`s.
-// Inputs: `dag`, `producer`, `consumer`, `consumer_box_extents`.
-// Side effects: sets `*matched_out` (when non-null) to true iff a direct dependency was resolved.
+// Sets `*matched_out` (when non-null) to true iff a direct dependency was resolved.
 std::vector<int64_t> compute_direct_producer_box_extents_uncached(
     const FuncGraphInfo &dag,
     const FuncNode &producer,
@@ -1678,18 +1668,6 @@ uint64_t compute_box_bytes(const FuncNode &producer, const std::vector<int64_t> 
     return saturating_mul_u64(pts, static_cast<uint64_t>((std::max)(1, producer.bytes_per_point)));
 }
 
-// Invariant 8 (Hardware-Parametric Warp-Lane Mapping) — Backend Capability Guard.
-// Approach: Checks whether `target` and `hw.gpu` support Halide's `ForType::GPULane`
-//   (`LowerWarpShuffles`), which requires fixed-width lockstep warp/SIMD-group shuffles.
-// Key Points:
-//   - Halide's `LowerWarpShuffles` supports `DeviceAPI::CUDA` and `DeviceAPI::Metal` on ARM
-//     (Apple Silicon 32-wide SIMD-groups); shader backends (`D3D12Compute`, `Vulkan`, `OpenCL`,
-//     `WebGPU`) assert against `ForType::GPULane` and instead use `GPUThread` + `Vectorize`.
-//   - Inputs: `target`, `hw`. Outputs: true if `gpu_lanes` is supported. Side effects: none.
-bool target_supports_gpu_lanes(const Target &target, const HardwareProfile &hw) {
-    return HardwareModel::from_profile(target, hw).caps.supports_gpu_lanes;
-}
-
 int compute_gpu_vector_load_lanes(const FuncNode &node,
                                   const Target &target,
                                   const HardwareProfile &hw,
@@ -1724,8 +1702,7 @@ int compute_gpu_vector_load_lanes(const FuncNode &node,
 //     cache_line_bytes / sizeof(T))`; if byte stride `E0 * sizeof(T)` aliases L1D set stride
 //     (`gcd(stride_bytes, l1d_set_stride_bytes) >= l1d_set_stride_bytes / 2`), pads by `+Q_cl`
 //     (making row stride an odd number of cache lines, coprime to $2^k$ cache sets).
-//   - Inputs: `node`, `box_extents`, `is_gpu_shared`, `base_align_elems`, `hw`, `gtune`.
-//   - Outputs: alignment modulus in elements (`base_align_elems` when no padding is needed).
+//   - Returns the alignment modulus in elements (`base_align_elems` when no padding is needed).
 int compute_coprime_stride_modulus(const FuncNode &node,
                                    const std::vector<int64_t> &box_extents,
                                    bool is_gpu_shared,
