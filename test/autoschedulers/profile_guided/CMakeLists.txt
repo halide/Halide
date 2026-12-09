@@ -102,6 +102,7 @@ set(PGAS_INTERNAL_SOURCES
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/TuningConfig.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/WorkModel.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/WorkerPool.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/WorkerRequest.cpp
 )
 
 add_library(profile_guided_internal OBJECT ${PGAS_INTERNAL_SOURCES})

@@ -47,6 +47,7 @@ add_autoscheduler(
     TuningConfig.cpp
     WorkModel.cpp
     WorkerPool.cpp
+    WorkerRequest.cpp
 )
 
 target_include_directories(
@@ -77,6 +78,7 @@ add_executable(
     Sha256Hasher.cpp
     TuningConfig.cpp
     WorkerPool.cpp
+    WorkerRequest.cpp
     worker_main.cpp
 )
 

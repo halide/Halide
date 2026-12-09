@@ -60,7 +60,8 @@ PROFILE_GUIDED_PLUGIN_SRCS = \
 	$(SRC)/TournamentSearch.cpp \
 	$(SRC)/TuningConfig.cpp \
 	$(SRC)/WorkModel.cpp \
-	$(SRC)/WorkerPool.cpp
+	$(SRC)/WorkerPool.cpp \
+	$(SRC)/WorkerRequest.cpp
 
 PROFILE_GUIDED_WORKER_SRCS = \
 	$(COMMON_DIR)/ASLog.cpp \
@@ -83,6 +84,7 @@ PROFILE_GUIDED_WORKER_SRCS = \
 	$(SRC)/Sha256Hasher.cpp \
 	$(SRC)/TuningConfig.cpp \
 	$(SRC)/WorkerPool.cpp \
+	$(SRC)/WorkerRequest.cpp \
 	$(SRC)/worker_main.cpp
 
 $(BIN)/libautoschedule_profileguided.$(PLUGIN_EXT): $(PROFILE_GUIDED_PLUGIN_SRCS) | $(LIB_HALIDE)

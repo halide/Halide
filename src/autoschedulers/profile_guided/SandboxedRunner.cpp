@@ -6,6 +6,7 @@
 #include "PipelineIO.h"
 #include "RemoteHook.h"
 #include "WorkerPool.h"
+#include "WorkerRequest.h"
 #include "halide_benchmark.h"
 
 #include <algorithm>
@@ -60,109 +61,6 @@ namespace ProfileGuided {
 namespace {
 
 namespace fs = std::filesystem;
-
-// -----------------------------------------------------------------------------
-// Text escaping & parsing helpers
-// -----------------------------------------------------------------------------
-
-std::string escape_line(const std::string &s) {
-    std::string out;
-    out.reserve(s.size() + 8);
-    for (unsigned char ch : s) {
-        switch (ch) {
-        case '\\':
-            out += "\\\\";
-            break;
-        case '\n':
-            out += "\\n";
-            break;
-        case '\r':
-            out += "\\r";
-            break;
-        case '\t':
-            out += "\\t";
-            break;
-        default:
-            out.push_back(static_cast<char>(ch));
-            break;
-        }
-    }
-    return out;
-}
-
-std::string unescape_line(const std::string &s) {
-    std::string out;
-    out.reserve(s.size());
-    for (size_t i = 0; i < s.size(); ++i) {
-        if (s[i] == '\\' && i + 1 < s.size()) {
-            ++i;
-            switch (s[i]) {
-            case '\\':
-                out.push_back('\\');
-                break;
-            case 'n':
-                out.push_back('\n');
-                break;
-            case 'r':
-                out.push_back('\r');
-                break;
-            case 't':
-                out.push_back('\t');
-                break;
-            default:
-                out.push_back(s[i]);
-                break;
-            }
-        } else {
-            out.push_back(s[i]);
-        }
-    }
-    return out;
-}
-
-std::string trim_ws(const std::string &s) {
-    size_t b = 0;
-    while (b < s.size() && std::isspace(static_cast<unsigned char>(s[b]))) {
-        ++b;
-    }
-    size_t e = s.size();
-    while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1]))) {
-        --e;
-    }
-    return s.substr(b, e - b);
-}
-
-bool parse_bool_val(const std::string &v) {
-    std::string t = trim_ws(v);
-    return t == "1" || t == "true" || t == "TRUE" || t == "True";
-}
-
-uint64_t parse_u64_val(const std::string &v, uint64_t fallback = 0) {
-    std::istringstream iss(trim_ws(v));
-    iss.imbue(std::locale::classic());
-    uint64_t out = fallback;
-    if (!(iss >> out)) {
-        return fallback;
-    }
-    return out;
-}
-
-double parse_double_val(const std::string &v, double fallback = 0.0) {
-    const std::string t = trim_ws(v);
-    if (t == "inf" || t == "+inf" || t == "Infinity") {
-        return (std::numeric_limits<double>::infinity)();
-    }
-    if (t == "-inf" || t == "-Infinity") {
-        return -(std::numeric_limits<double>::infinity)();
-    }
-    if (t == "nan" || t == "NaN") {
-        return std::numeric_limits<double>::quiet_NaN();
-    }
-    std::istringstream iss(t);
-    iss.imbue(std::locale::classic());
-    double out = fallback;
-    return (iss >> out) ? out : fallback;
-}
 
 // Extracts the raw string/scalar value of `"<key>": <val>` from a flat JSON object, or `std::nullopt` if absent.
 // Only a string token followed by `:` is treated as a key, so a string value that happens to equal `key`
@@ -1414,115 +1312,6 @@ std::string locate_worker_executable(const Options &options) {
     return check_candidate(fs::current_path() / kWorkerExe);
 }
 
-// Encodes a constant scalar `Expr` as `i:<int64>`, `u:<uint64>`, or `f:<double>` for the worker wire protocol.
-std::optional<std::string> encode_const_expr(const Expr &e) {
-    if (!e.defined()) {
-        return std::nullopt;
-    }
-    std::ostringstream oss;
-    oss.imbue(std::locale::classic());
-    oss << std::setprecision(17);
-    if (auto vi = as_const_int(e)) {
-        oss << "i:" << *vi;
-        return oss.str();
-    }
-    if (auto vu = as_const_uint(e)) {
-        oss << "u:" << *vu;
-        return oss.str();
-    }
-    if (auto vf = as_const_float(e)) {
-        oss << "f:" << *vf;
-        return oss.str();
-    }
-    return std::nullopt;
-}
-
-// Appends `param.*` constraints, estimates, and bound scalar values onto `oss` because `.hlpipe` omits external Parameter metadata.
-void serialize_parameter_records(const std::map<std::string, Parameter> &ext_params,
-                                 std::ostream &oss) {
-    for (const auto &[pname, param] : ext_params) {
-        if (!param.defined()) {
-            continue;
-        }
-        const std::string ep = escape_line(pname);
-        if (param.is_buffer()) {
-            if (param.host_alignment() > 0) {
-                oss << "param.buf_align." << ep << "=" << param.host_alignment() << "\n";
-            }
-            const Buffer<void> bound_buf = param.buffer();
-            for (int d = 0; d < param.dimensions(); ++d) {
-                auto mc = as_const_int(param.min_constraint(d));
-                auto ec = as_const_int(param.extent_constraint(d));
-                auto sc = as_const_int(param.stride_constraint(d));
-                auto me = as_const_int(param.min_constraint_estimate(d));
-                auto ee = as_const_int(param.extent_constraint_estimate(d));
-                if (!me && bound_buf.defined() && d < bound_buf.dimensions()) {
-                    me = bound_buf.dim(d).min();
-                }
-                if (!ee && bound_buf.defined() && d < bound_buf.dimensions()) {
-                    ee = bound_buf.dim(d).extent();
-                }
-                if (mc || ec || sc || me || ee) {
-                    oss << "param.buf_dim." << ep << "." << d << "="
-                        << (mc ? 1 : 0) << "," << (mc ? *mc : 0) << ","
-                        << (ec ? 1 : 0) << "," << (ec ? *ec : 0) << ","
-                        << (sc ? 1 : 0) << "," << (sc ? *sc : 0) << ","
-                        << (me ? 1 : 0) << "," << (me ? *me : 0) << ","
-                        << (ee ? 1 : 0) << "," << (ee ? *ee : 0) << "\n";
-                }
-            }
-            continue;
-        }
-
-        if (param.has_scalar_value()) {
-            if (auto enc = encode_const_expr(param.scalar_expr())) {
-                oss << "param.scalar_val." << ep << "=" << *enc << "\n";
-            }
-        }
-        if (auto enc = encode_const_expr(param.estimate())) {
-            oss << "param.scalar_est." << ep << "=" << *enc << "\n";
-        }
-        if (auto enc = encode_const_expr(param.min_value())) {
-            oss << "param.scalar_min." << ep << "=" << *enc << "\n";
-        }
-        if (auto enc = encode_const_expr(param.max_value())) {
-            oss << "param.scalar_max." << ep << "=" << *enc << "\n";
-        }
-    }
-}
-
-// Serializes a `pgas_worker_request_v1` payload for evaluating `candidate` inside `halide_profile_guided_worker`.
-std::string serialize_worker_request(const Target &target,
-                                     const HardwareProfile &hw,
-                                     const Options &options,
-                                     bool collect_profile_counters,
-                                     int isolated_subgraph_id,
-                                     const ScheduleTree &candidate,
-                                     const std::map<std::string, Parameter> &ext_params) {
-    std::ostringstream oss;
-    oss.imbue(std::locale::classic());
-    oss << std::setprecision(17);
-
-    const Target resolved_target = target.has_unknowns() ? get_host_target() : target;
-    oss << "pgas_worker_request_v1\n";
-    oss << "target=" << escape_line(resolved_target.to_string()) << "\n";
-    oss << "collect_profile_counters=" << (collect_profile_counters ? 1 : 0) << "\n";
-    oss << "isolated_subgraph_id=" << isolated_subgraph_id << "\n";
-
-    oss << "opt.tuning_json=" << escape_line(options.tuning.to_json()) << "\n";
-    oss << "opt.profile_runs=" << options.profile_runs << "\n";
-    oss << "opt.warmup_runs=" << options.warmup_runs << "\n";
-    oss << "opt.input_spec=" << escape_line(options.input_spec) << "\n";
-    oss << "opt.seed=" << options.seed << "\n";
-    oss << "opt.memory_limit_bytes=" << options.memory_limit_bytes << "\n";
-    oss << "opt.compile_specializations=" << (options.compile_specializations ? 1 : 0) << "\n";
-
-    oss << "hw_json=" << escape_line(hw.to_json()) << "\n";
-    oss << "candidate_tree=" << escape_line(candidate.to_json()) << "\n";
-    serialize_parameter_records(ext_params, oss);
-    return oss.str();
-}
-
 struct ScopedTempFile {
     std::string path;
 
@@ -2333,19 +2122,25 @@ std::vector<CandidateRunResult> evaluate_candidates_batch(
         std::map<std::string, Parameter> ext_params;
         Halide::serialize_pipeline(serial_pipe, hlpipe_file.path, ext_params);
 
+        WorkerRequest request;
+        request.target = target;
+        request.hw = hw;
+        request.options = options;
+        request.collect_profile_counters = collect_profile_counters;
+        request.isolated_subgraph_id = eff_iso_id;
+        request.param_records = encode_parameter_records(ext_params);
+
         WorkerPoolBatch batch;
         batch.hlpipe_path = hlpipe_file.path;
         batch.requests.reserve(active_cands.size());
         for (const ScheduleTree &cand : active_cands) {
-            batch.requests.push_back(serialize_worker_request(
-                target, hw, options, collect_profile_counters, eff_iso_id, cand, ext_params));
+            request.candidate = cand;
+            batch.requests.push_back(encode_worker_request(request));
         }
         {
             std::string identity;
             try_read_text_file(hlpipe_file.path, &identity);
-            std::ostringstream records;
-            serialize_parameter_records(ext_params, records);
-            identity += records.str() + target.to_string() + hw.to_json();
+            identity += request.param_records + target.to_string() + hw.to_json();
             batch.pipeline_key = std::hash<std::string>{}(identity) | 1;  // 0 means "nothing loaded"
         }
 

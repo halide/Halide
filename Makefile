@@ -1608,7 +1608,8 @@ PGAS_INTERNAL_TEST_SRCS = \
 	$(SRC_DIR)/autoschedulers/profile_guided/TournamentSearch.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/TuningConfig.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/WorkModel.cpp \
-	$(SRC_DIR)/autoschedulers/profile_guided/WorkerPool.cpp
+	$(SRC_DIR)/autoschedulers/profile_guided/WorkerPool.cpp \
+	$(SRC_DIR)/autoschedulers/profile_guided/WorkerRequest.cpp
 
 $(BIN_DIR)/profile_guided_test_units: $(ROOT_DIR)/test/autoschedulers/profile_guided/test_units.cpp $(PGAS_INTERNAL_TEST_SRCS) $(TEST_DEPS)
 	$(CXX) $(TEST_CXX_FLAGS) $(OPTIMIZE_FOR_BUILD_TIME) $< $(PGAS_INTERNAL_TEST_SRCS) -I$(INCLUDE_DIR) -I$(SRC_DIR)/autoschedulers/profile_guided -I$(SRC_DIR)/autoschedulers/common $(TEST_LD_FLAGS) -o $@
