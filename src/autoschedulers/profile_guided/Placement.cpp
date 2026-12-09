@@ -822,7 +822,7 @@ InlineFacts collect_inline_facts(const PlacementState &state,
 bool is_large_gpu_table_inline(const PlacementContext &ctx, const FuncNode &node, const InlineFacts &f, int64_t alu_ops) {
     return ctx.caps.is_gpu && f.eff_fanout <= 2 && num_func_stages(node) == 1 &&
            (f.has_incoming_gather || f.gather_out || node.root_bounds.size() >= 3) && alu_ops <= 48 &&
-           node.estimated_root_bytes >= kLargeGpuTableBytes &&
+           static_cast<uint64_t>(node.estimated_root_bytes) >= kLargeGpuTableBytes &&
            f.total_out_evals <= 4.0 * static_cast<double>((std::max)(int64_t{1}, node.estimated_root_points)) &&
            can_inline_func(node) &&
            f.max_host_ast_ops + f.added_ast_ops <= ctx.gtune.max_inlined_ast_ops * 2;
