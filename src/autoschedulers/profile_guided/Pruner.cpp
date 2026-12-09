@@ -26,6 +26,9 @@ namespace Autoscheduler {
 namespace ProfileGuided {
 namespace {
 
+// Parallel tasks beyond this count are assumed to overlap their dispatch cost.
+constexpr double kMaxDispatchedTasks = 512.0;
+
 bool is_root_sentinel(const std::string &var_name) {
     return var_name == "root" || var_name == "__root";
 }
@@ -2503,7 +2506,7 @@ double compute_stage0_simd_penalty(const FuncNode &node,
                                    const HardwareProfile &hw,
                                    bool is_gpu,
                                    bool include_scatter_and_stride,
-                                   const PrunerTuningConfig &ptune) {
+                                   const CostModelParams &costs) {
     const Type t = primary_type(node);
     const bool is_vec = stage_is_vectorized_or_threaded(exec_spec, 0, is_gpu);
     double vec_penalty = 1.0;
@@ -2516,14 +2519,14 @@ double compute_stage0_simd_penalty(const FuncNode &node,
     if (include_scatter_and_stride) {
         for (const auto &st : node.stages) {
             if (st.has_scatter_store) {
-                vec_penalty *= ptune.histogram_simd_penalty;
+                vec_penalty *= costs.histogram_simd_penalty;
                 break;
             }
         }
         if (trace.trace_succeeded) {
             const auto tit = trace.func_summaries.find(node.name);
             if (tit != trace.func_summaries.end() && tit->second.inner_load_stride_abs > 1) {
-                vec_penalty *= ptune.strided_load_simd_penalty;
+                vec_penalty *= costs.strided_simd_penalty;
             }
         }
     }
@@ -2548,7 +2551,7 @@ double accumulate_inlined_host_flops(ScheduleTree &candidate,
                                      const SubgraphFootprintPlan &plan,
                                      const HardwareProfile &hw,
                                      bool is_gpu,
-                                     const PrunerTuningConfig &ptune,
+                                     const CostModelParams &costs,
                                      std::map<int, double> *inlined_flops_into_host) {
     double total_inline_flops = 0.0;
     for (int f_idx : sg.func_indices) {
@@ -2567,7 +2570,7 @@ double accumulate_inlined_host_flops(ScheduleTree &candidate,
         }
         const double base_ops = static_cast<double>(total_func_base_alu_ops(node));
         const double vec_penalty = compute_stage0_simd_penalty(
-            node, *exec_spec, trace, hw, is_gpu, /*include_scatter_and_stride=*/false, ptune);
+            node, *exec_spec, trace, hw, is_gpu, /*include_scatter_and_stride=*/false, costs);
         const double inline_flops = base_ops * fp.recompute_rho * vec_penalty;
         (*inlined_flops_into_host)[fp.root_host_idx] += inline_flops;
         total_inline_flops += inline_flops;
@@ -2712,6 +2715,7 @@ double estimate_root_imbalance_and_launch_ns(const FuncNode &node,
                                              uint64_t target_parallel_units,
                                              bool is_gpu,
                                              const HardwareProfile &hw,
+                                             const CostModelParams &costs,
                                              const PrunerTuningConfig &ptune) {
     const uint64_t trips = estimate_parallel_trips(node, spec, fp.tile_x, fp.tile_y, is_gpu);
     const bool tiny_serial_table =
@@ -2727,11 +2731,13 @@ double estimate_root_imbalance_and_launch_ns(const FuncNode &node,
         wave_imbalance_ns = ideal_func_ns * ((1.0 / (std::max)(1e-4, utilization)) - 1.0);
     }
 
+    // `is_gpu` also covers GPU-bound candidates on a non-GPU model, whose `costs` hold the CPU
+    // barrier, so the GPU launch cost is read from the profile directly.
     const double launch_overhead_ns =
         is_gpu ? (hw.memory_system.gpu_launch_ns > 0.0 ? hw.memory_system.gpu_launch_ns : ptune.gpu_kernel_launch_ns) :
-                 (trips > 1 ? (ptune.cpu_parallel_barrier_ns +
-                               ptune.cpu_per_task_dispatch_ns *
-                                   (std::min)(static_cast<double>(trips), 512.0)) :
+                 (trips > 1 ? (costs.launch_or_barrier_ns +
+                               costs.per_task_dispatch_ns *
+                                   (std::min)(static_cast<double>(trips), kMaxDispatchedTasks)) :
                               0.0);
     const double alloc_overhead_ns =
         !node.is_output ?
@@ -2752,6 +2758,7 @@ void evaluate_roofline_lower_bound(ScheduleTree &candidate,
                                    const HardwareProfile &hw,
                                    bool is_gpu,
                                    double *roofline_ns_out,
+                                   const CostModelParams &costs,
                                    const PrunerTuningConfig &ptune) {
     const double peak_flops_per_ns = (std::max)(1e-3, hw.memory_system.peak_fp32_gflops);
     const double dram_bytes_per_ns = (std::max)(1e-3, hw.memory_system.sustained_dram_bw_gbps);
@@ -2762,7 +2769,7 @@ void evaluate_roofline_lower_bound(ScheduleTree &candidate,
 
     std::map<int, double> inlined_flops_into_host;
     double total_effective_flops = accumulate_inlined_host_flops(
-        candidate, dag, trace, sg, plan, hw, is_gpu, ptune, &inlined_flops_into_host);
+        candidate, dag, trace, sg, plan, hw, is_gpu, costs, &inlined_flops_into_host);
     double total_dram_bytes = 0.0;
     double total_imbalance_and_launch_ns = 0.0;
 
@@ -2776,7 +2783,7 @@ void evaluate_roofline_lower_bound(ScheduleTree &candidate,
 
         const double base_ops = static_cast<double>(total_func_base_alu_ops(node));
         const double vec_penalty = compute_stage0_simd_penalty(
-            node, *spec, trace, hw, is_gpu, /*include_scatter_and_stride=*/true, ptune);
+            node, *spec, trace, hw, is_gpu, /*include_scatter_and_stride=*/true, costs);
         const double own_flops = base_ops * fp.recompute_rho * vec_penalty;
         const double func_flops = own_flops + inlined_flops_into_host[f_idx];
 
@@ -2789,7 +2796,7 @@ void evaluate_roofline_lower_bound(ScheduleTree &candidate,
         const double func_imbalance_ns =
             (spec->placement == PlacementKind::ComputeRoot) ?
                 estimate_root_imbalance_and_launch_ns(
-                    node, *spec, fp, ideal_func_ns, target_parallel_units, is_gpu, hw, ptune) :
+                    node, *spec, fp, ideal_func_ns, target_parallel_units, is_gpu, hw, costs, ptune) :
                 0.0;
 
         spec->est_roofline_ns = ideal_func_ns + func_imbalance_ns;
@@ -3222,7 +3229,7 @@ PruneDecision evaluate_and_prune_subgraph(ScheduleTree &candidate,
         candidate, dag, *sg, plan, hw, is_gpu, memory_limit_bytes, &r2_reason, ptune);
     annotate_subgraph_tlb_pages(candidate, dag, *sg, plan, page_sz);
     evaluate_roofline_lower_bound(
-        candidate, dag, trace, *sg, plan, hw, is_gpu, &decision.roofline_lower_bound_ns, ptune);
+        candidate, dag, trace, *sg, plan, hw, is_gpu, &decision.roofline_lower_bound_ns, hw_model.costs, ptune);
 
     if (!r1_ok) {
         decision.feasible = false;
@@ -3259,7 +3266,7 @@ PruneDecision evaluate_and_prune_subgraph(ScheduleTree &candidate,
 
     if (decision.repaired_tlb) {
         evaluate_roofline_lower_bound(
-            candidate, dag, trace, *sg, plan, hw, is_gpu, &decision.roofline_lower_bound_ns, ptune);
+            candidate, dag, trace, *sg, plan, hw, is_gpu, &decision.roofline_lower_bound_ns, hw_model.costs, ptune);
     }
 
     decision.feasible = true;
