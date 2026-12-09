@@ -1712,7 +1712,7 @@ CandidateRunResult evaluate_candidate_in_process(
     }
 
     try {
-        ScopedHighResTimer timer_guard;
+        [[maybe_unused]] ScopedHighResTimer timer_guard;
         PreparedCandidateExecution exec;
         // Declared after `exec` so `halide_profiler_reset()` always runs *before* `~exec` unmaps
         // the candidate's `JITModule` string constants (including on warmup/bounds error paths).

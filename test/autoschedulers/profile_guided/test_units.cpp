@@ -2270,8 +2270,10 @@ bool test_prefetch_root_only_isolated_helper_and_v1_json_rejection() {
     }
 
     // 3. v1 JSON (`shared_stage_in` + `clone_in`) is rejected with a clear error rather than
-    // silently loading without its virtual nodes.
-    {
+    // silently loading without its virtual nodes. Without exceptions the error aborts instead.
+    if (!Halide::exceptions_enabled()) {
+        std::cout << "[SKIP] v1 JSON rejection: Halide was built without exceptions\n";
+    } else {
         const std::string v1_json = R"({
   "format": "halide_pgas_schedule_tree",
   "version": 1,
