@@ -354,6 +354,76 @@ LoopAnnotation annotation_from_str(const std::string &s) {
     return LoopAnnotation::Serial;
 }
 
+const char *target_directive_to_str(TargetDirectiveKind k) {
+    switch (k) {
+    case TargetDirectiveKind::SMEStreaming:
+        return "SMEStreaming";
+    case TargetDirectiveKind::CUDAMaxRegisters:
+        return "CUDAMaxRegisters";
+    case TargetDirectiveKind::StoreInTile:
+        return "StoreInTile";
+    }
+    return "SMEStreaming";
+}
+
+TargetDirectiveKind target_directive_from_str(const std::string &s) {
+    if (s == "SMEStreaming" || s == "0") {
+        return TargetDirectiveKind::SMEStreaming;
+    }
+    if (s == "CUDAMaxRegisters" || s == "1") {
+        return TargetDirectiveKind::CUDAMaxRegisters;
+    }
+    if (s == "StoreInTile" || s == "2") {
+        return TargetDirectiveKind::StoreInTile;
+    }
+    user_error << "ProfileGuided: invalid TargetDirectiveKind '" << s << "'\n";
+    return TargetDirectiveKind::SMEStreaming;
+}
+
+void write_target_directives_json(std::ostream &oss,
+                                  const std::vector<TargetDirective> &dirs,
+                                  const char *indent) {
+    if (dirs.empty()) {
+        return;
+    }
+    oss << ",\n"
+        << indent << "\"target_directives\": [";
+    for (size_t i = 0; i < dirs.size(); ++i) {
+        if (i > 0) {
+            oss << ", ";
+        }
+        oss << "{ \"kind\": \"" << target_directive_to_str(dirs[i].kind)
+            << "\", \"var_name\": \"" << json_escape(dirs[i].var_name)
+            << "\", \"int_value\": " << dirs[i].int_value << " }";
+    }
+    oss << "]";
+}
+
+std::vector<TargetDirective> parse_target_directives_json(const std::vector<JsonValue> &arr) {
+    std::vector<TargetDirective> out;
+    out.reserve(arr.size());
+    for (const JsonValue &v : arr) {
+        if (v.type != JsonType::Object) {
+            continue;
+        }
+        TargetDirective td;
+        auto kit = v.object_val.find("kind");
+        if (kit != v.object_val.end() && kit->second.type == JsonType::String) {
+            td.kind = target_directive_from_str(kit->second.str_val);
+        }
+        auto vit = v.object_val.find("var_name");
+        if (vit != v.object_val.end() && vit->second.type == JsonType::String) {
+            td.var_name = vit->second.str_val;
+        }
+        auto iit = v.object_val.find("int_value");
+        if (iit != v.object_val.end() && iit->second.type == JsonType::Number) {
+            td.int_value = static_cast<int>(iit->second.num_val);
+        }
+        out.push_back(std::move(td));
+    }
+    return out;
+}
+
 const char *tail_to_str(TailStrategy t) {
     switch (t) {
     case TailStrategy::RoundUp:
@@ -599,6 +669,7 @@ void write_stage_schedule_json(std::ostream &oss, const StageScheduleSpec &st) {
     if (!st.sme_streaming_var.empty()) {
         oss << ",\n          \"sme_streaming_var\": \"" << json_escape(st.sme_streaming_var) << "\"";
     }
+    write_target_directives_json(oss, st.target_directives, "          ");
     oss << "\n        }";
 }
 
@@ -689,8 +760,9 @@ void write_func_schedule_json(std::ostream &oss, const FuncScheduleSpec &f) {
         oss << (s == 0 ? "\n" : ",\n");
         write_stage_schedule_json(oss, f.stages[s]);
     }
-    oss << (f.stages.empty() ? "]\n" : "\n      ]\n")
-        << "    }";
+    oss << (f.stages.empty() ? "]" : "\n      ]");
+    write_target_directives_json(oss, f.target_directives, "      ");
+    oss << "\n    }";
 }
 
 // Parses a JSON stage object into `StageScheduleSpec`.
@@ -783,6 +855,9 @@ StageScheduleSpec parse_stage_schedule_json(const std::map<std::string, JsonValu
                 st.prefetches.push_back(std::move(pf));
             }
         }
+    }
+    if (const auto *td_arr = json_find_array(sobj, "target_directives")) {
+        st.target_directives = parse_target_directives_json(*td_arr);
     }
 
     return st;
@@ -955,6 +1030,9 @@ FuncScheduleSpec parse_func_schedule_json(const std::map<std::string, JsonValue>
     if (const auto *pg_arr = json_find_array(fobj, "param_guards")) {
         f.param_guards = parse_param_guards_json(*pg_arr);
     }
+    if (const auto *td_arr = json_find_array(fobj, "target_directives")) {
+        f.target_directives = parse_target_directives_json(*td_arr);
+    }
 
     json_read_optional_string(fobj, "compute_with_func", &f.compute_with_func);
     json_read_optional_string(fobj, "compute_with_var", &f.compute_with_var);
@@ -1000,6 +1078,14 @@ void apply_func_storage_directives(Func &f,
                                    const Target &target) {
     if (spec.gpu_max_registers > 0 && target.has_feature(Target::CUDA)) {
         f.gpu_max_registers(DeviceAPI::CUDA, spec.gpu_max_registers);
+    }
+    for (const TargetDirective &td : spec.target_directives) {
+        if (td.kind == TargetDirectiveKind::CUDAMaxRegisters && td.int_value > 0 &&
+            target.has_feature(Target::CUDA)) {
+            f.gpu_max_registers(DeviceAPI::CUDA, td.int_value);
+        } else if (td.kind == TargetDirectiveKind::StoreInTile && !is_output) {
+            f.store_in(MemoryType::Tile);
+        }
     }
     if (spec.storage_order.size() >= 2) {
         std::vector<Var> storage_vars;
@@ -1257,12 +1343,21 @@ void apply_stage_reshaping_and_bindings(Stage &stage,
         }
     }
 
-    if (!st.sme_streaming_var.empty() && !target.has_gpu_feature() &&
+    std::string eff_sme_var = st.sme_streaming_var;
+    if (eff_sme_var.empty()) {
+        for (const TargetDirective &td : st.target_directives) {
+            if (td.kind == TargetDirectiveKind::SMEStreaming && !td.var_name.empty()) {
+                eff_sme_var = td.var_name;
+                break;
+            }
+        }
+    }
+    if (!eff_sme_var.empty() && !target.has_gpu_feature() &&
         target.has_feature(Target::SME2) && target.sme_streaming_vector_bits() > 0) {
-        if (st.sme_streaming_var == "__outermost") {
+        if (eff_sme_var == "__outermost") {
             stage.sme_streaming(Var::outermost());
-        } else if (const Dim *sd = find_stage_dim(stage, st.sme_streaming_var)) {
-            stage.sme_streaming(make_stage_var_or_rvar(stage, st.sme_streaming_var, sd->is_rvar()));
+        } else if (const Dim *sd = find_stage_dim(stage, eff_sme_var)) {
+            stage.sme_streaming(make_stage_var_or_rvar(stage, eff_sme_var, sd->is_rvar()));
         }
     }
 
@@ -1751,6 +1846,12 @@ uint64_t ScheduleTree::structural_hash() const {
         h.mix_str(f.compute_with_func);
         h.mix_str(f.compute_with_var);
         h.mix_i32(static_cast<int32_t>(f.compute_with_align));
+        h.mix_u64(static_cast<uint64_t>(f.target_directives.size()));
+        for (const TargetDirective &td : f.target_directives) {
+            h.mix_i32(static_cast<int32_t>(td.kind));
+            h.mix_str(td.var_name);
+            h.mix_i32(td.int_value);
+        }
 
         h.mix_u64(static_cast<uint64_t>(f.stages.size()));
         for (const auto &st : f.stages) {
@@ -1794,6 +1895,12 @@ uint64_t ScheduleTree::structural_hash() const {
             }
 
             h.mix_str(st.sme_streaming_var);
+            h.mix_u64(static_cast<uint64_t>(st.target_directives.size()));
+            for (const TargetDirective &td : st.target_directives) {
+                h.mix_i32(static_cast<int32_t>(td.kind));
+                h.mix_str(td.var_name);
+                h.mix_i32(td.int_value);
+            }
             h.mix_bool(st.use_atomic);
             h.mix_bool(st.allow_race_conditions);
 

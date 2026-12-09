@@ -1,6 +1,7 @@
 #include "SandboxedRunner.h"
 
 #include "ASLog.h"
+#include "HardwareModel.h"
 #include "Helpers.h"
 #include "RemoteHook.h"
 #include "TraceAnalyzer.h"
@@ -1710,19 +1711,11 @@ bool prepare_candidate_execution_pipeline(const Pipeline &pipeline,
         exec_out->isolated_param_guard = ScopedParameterBindings(exec_out->active_pipe);
     }
 
-    bool uses_sme_streaming = false;
-    for (const FuncScheduleSpec &fs : active_tree.funcs) {
-        for (const StageScheduleSpec &st : fs.stages) {
-            if (!st.sme_streaming_var.empty()) {
-                uses_sme_streaming = true;
-                break;
-            }
-        }
-        if (uses_sme_streaming) {
-            break;
-        }
-    }
-    exec_out->run_target = (collect_profile_counters && !uses_sme_streaming) ?
+    const HardwareCapabilities run_caps =
+        HardwareModel::from_profile(base_target, HardwareProfile{}, options.tuning).caps;
+    const bool profiler_incompatible =
+        schedule_uses_profiler_incompatible_feature(active_tree, run_caps);
+    exec_out->run_target = (collect_profile_counters && !profiler_incompatible) ?
                                base_target.with_feature(Target::Profile) :
                                base_target;
     // Compile exactly what would be emitted: codegen-time tail canonicalization applies here.

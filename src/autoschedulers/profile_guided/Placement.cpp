@@ -2,6 +2,7 @@
 
 #include "Fusion.h"
 #include "GuardSynthesizer.h"
+#include "HardwareModel.h"
 #include "Reduction.h"
 #include "TensorTiler.h"
 #include "Tiling.h"
@@ -1258,11 +1259,14 @@ void try_upgrade_to_gpu_shared_async(const FuncNode &node,
                                      const GPUCandidateConfig &gpu_cfg,
                                      const GrammarTuningConfig &gtune,
                                      VirtualStageSpec &ss) {
-    if (!gtune.enable_gpu_shared_async || !gpu_cfg.use_async_shared_copy ||
-        !target.has_feature(Target::CUDA) || target.get_cuda_capability_lower_bound() < 80 ||
+    TuningConfig tcfg;
+    tcfg.grammar = gtune;
+    const HardwareCapabilities caps = HardwareModel::from_profile(target, HardwareProfile{}, tcfg).caps;
+    if (!gpu_cfg.use_async_shared_copy || caps.async_copy_units.empty() ||
         node.num_tuple_elements != 1 || node.has_boundary_clamp_select || is_extern_func(node)) {
         return;
     }
+    const AsyncCopySpec &dma = caps.async_copy_units.front();
 
     bool valid_global_source = (node_placement == PlacementKind::ComputeRoot);
     if (!valid_global_source && node.is_wrapper && node.producers.empty() &&
@@ -1282,24 +1286,17 @@ void try_upgrade_to_gpu_shared_async(const FuncNode &node,
         (!anchor_node.root_bounds.empty() && anchor_node.root_bounds[0].is_constant) ||
         (!node.root_bounds.empty() && node.root_bounds[0].is_constant);
 
-    if (ss.vec_lanes >= 2) {
-        const int tx_bytes = elem_bytes * ss.vec_lanes;
-        const bool exact_unpredicated =
-            (tx_bytes == 4 || tx_bytes == 8 || tx_bytes == 16) &&
-            anchor_dim0_const &&
-            (ext0 % (ss.bx * ss.vec_lanes)) == 0;
-        if (exact_unpredicated) {
-            if (ss.align_modulus > 0 && (ss.align_modulus % ss.vec_lanes) != 0) {
-                ss.align_modulus = ((ss.align_modulus + ss.vec_lanes - 1) / ss.vec_lanes) * ss.vec_lanes;
-            }
-            ss.memory_type = MemoryType::GPUSharedAsync;
-            return;
+    if (dma.can_transfer_vector(elem_bytes, ss.vec_lanes, ext0, ss.bx, anchor_dim0_const)) {
+        if (ss.align_modulus > 0 && (ss.align_modulus % ss.vec_lanes) != 0) {
+            ss.align_modulus = ((ss.align_modulus + ss.vec_lanes - 1) / ss.vec_lanes) * ss.vec_lanes;
         }
+        ss.memory_type = dma.memory_type;
+        return;
     }
 
-    if (elem_bytes == 4 || elem_bytes == 8) {
+    if (dma.can_transfer_scalar(elem_bytes)) {
         ss.vec_lanes = 1;
-        ss.memory_type = MemoryType::GPUSharedAsync;
+        ss.memory_type = dma.memory_type;
     }
 }
 

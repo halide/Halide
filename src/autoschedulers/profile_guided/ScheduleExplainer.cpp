@@ -86,6 +86,8 @@ const char *memory_phrase(MemoryType m) {
         return "Kept on the stack, so it needs no heap allocation.";
     case MemoryType::Register:
         return "Held in registers.";
+    case MemoryType::Tile:
+        return "Held in hardware matrix tile registers.";
     case MemoryType::GPUShared:
         return "Kept in GPU shared memory.";
     case MemoryType::GPUSharedAsync:
@@ -241,10 +243,19 @@ void describe_stage(const FuncNode &node,
             break;
         }
     }
-    if (!st.sme_streaming_var.empty() && !target.has_gpu_feature() &&
+    std::string eff_sme_var = st.sme_streaming_var;
+    if (eff_sme_var.empty()) {
+        for (const TargetDirective &td : st.target_directives) {
+            if (td.kind == TargetDirectiveKind::SMEStreaming && !td.var_name.empty()) {
+                eff_sme_var = td.var_name;
+                break;
+            }
+        }
+    }
+    if (!eff_sme_var.empty() && !target.has_gpu_feature() &&
         target.has_feature(Target::SME2)) {
         facts.push_back("SME2 streaming (" + std::to_string(target.sme_streaming_vector_bits()) +
-                        "-bit) on " + st.sme_streaming_var);
+                        "-bit) on " + eff_sme_var);
     }
     if (target.has_gpu_feature() && any_gpu_thread) {
         facts.push_back("GPU blocks of " + std::to_string(gpu_threads) + " threads");
@@ -487,8 +498,14 @@ std::string explain_func(const FuncNode &node,
     if (spec.never_partition_all) {
         parts.push_back("No separate boundary-case loops are generated.");
     }
-    if (spec.gpu_max_registers > 0) {
-        parts.push_back("Capped at " + std::to_string(spec.gpu_max_registers) +
+    int eff_max_regs = spec.gpu_max_registers;
+    for (const TargetDirective &td : spec.target_directives) {
+        if (td.kind == TargetDirectiveKind::CUDAMaxRegisters && td.int_value > 0) {
+            eff_max_regs = td.int_value;
+        }
+    }
+    if (eff_max_regs > 0) {
+        parts.push_back("Capped at " + std::to_string(eff_max_regs) +
                         " registers per thread to fit more threads on each SM.");
     }
 

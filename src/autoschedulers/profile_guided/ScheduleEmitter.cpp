@@ -666,6 +666,15 @@ std::vector<std::string> build_func_storage_chain_cpp(const FuncScheduleSpec &sp
         chain.push_back(".gpu_max_registers(::Halide::DeviceAPI::CUDA, " +
                         std::to_string(spec.gpu_max_registers) + ")");
     }
+    for (const TargetDirective &td : spec.target_directives) {
+        if (td.kind == TargetDirectiveKind::CUDAMaxRegisters && td.int_value > 0 &&
+            target.has_feature(Target::CUDA)) {
+            chain.push_back(".gpu_max_registers(::Halide::DeviceAPI::CUDA, " +
+                            std::to_string(td.int_value) + ")");
+        } else if (td.kind == TargetDirectiveKind::StoreInTile && !sf.is_output) {
+            chain.emplace_back(".store_in(MemoryType::Tile)");
+        }
+    }
     if (spec.storage_order.size() >= 2) {
         std::vector<std::string> s_vars;
         std::set<std::string> seen;
@@ -993,14 +1002,23 @@ void append_stage_reshaping_and_bindings_cpp(const FuncScheduleSpec &spec,
         }
     }
 
-    if (!st.sme_streaming_var.empty() && !target.has_gpu_feature() &&
+    std::string eff_sme_var = st.sme_streaming_var;
+    if (eff_sme_var.empty()) {
+        for (const TargetDirective &td : st.target_directives) {
+            if (td.kind == TargetDirectiveKind::SMEStreaming && !td.var_name.empty()) {
+                eff_sme_var = td.var_name;
+                break;
+            }
+        }
+    }
+    if (!eff_sme_var.empty() && !target.has_gpu_feature() &&
         target.has_feature(Target::SME2) && target.sme_streaming_vector_bits() > 0) {
-        if (st.sme_streaming_var == "__outermost") {
+        if (eff_sme_var == "__outermost") {
             sim_st.touched = true;
             chain.push_back(".sme_streaming()");
-        } else if (const SimDim *sd = sim_st.find_dim(st.sme_streaming_var)) {
+        } else if (const SimDim *sd = sim_st.find_dim(eff_sme_var)) {
             sim_st.touched = true;
-            chain.push_back(".sme_streaming(" + vars.ref(st.sme_streaming_var, sd->is_rvar) + ")");
+            chain.push_back(".sme_streaming(" + vars.ref(eff_sme_var, sd->is_rvar) + ")");
         }
     }
 

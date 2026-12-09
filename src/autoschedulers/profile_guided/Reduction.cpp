@@ -1,5 +1,6 @@
 #include "Reduction.h"
 
+#include "HardwareModel.h"
 #include "TensorTiler.h"
 
 #include <algorithm>
@@ -52,20 +53,7 @@ bool has_cpu_parallelism_deficit(const StageDimsInfo &dims,
 // Returns true when `target`'s GPU backend supports hardware atomic updates on scalar type `t`.
 // Inputs: `target`, `t`. Outputs: bool. Side effects: none.
 bool supports_gpu_atomic_type(const Target &target, Type t) {
-    if (t.bits() != 32) {
-        return false;
-    }
-    if (t.is_float()) {
-        return target.has_feature(Target::CUDA);
-    }
-    if (t.is_int() || t.is_uint()) {
-        // Halide's Metal backend rejects every `Atomic` node (`CodeGen_Metal_Dev`).
-        return target.has_feature(Target::CUDA) ||
-               target.has_feature(Target::Vulkan) ||
-               target.has_feature(Target::D3D12Compute) ||
-               target.has_feature(Target::OpenCL);
-    }
-    return false;
+    return HardwareModel::from_profile(target, HardwareProfile{}).caps.supports_atomic(t);
 }
 
 // Computes the product of estimated reduction extents across `dims.rvars` (clamped at 2^30).

@@ -4,6 +4,7 @@
 #include "Fusion.h"
 #include "GroupEval.h"
 #include "GuardSynthesizer.h"
+#include "HardwareModel.h"
 #include "HardwareProfile.h"
 #include "Helpers.h"
 #include "IsoSearch.h"
@@ -4133,6 +4134,112 @@ bool test_program_algebra_and_composition() {
     return true;
 }
 
+bool test_hardware_model_and_target_directives() {
+    Var x("x"), y("y"), c("c");
+    RDom r(0, 16, "r");
+
+    // 1. CUDA sm_80 exposes WMMA MatrixTile units, cp.async DMA, GPULane, and fp32/i32 atomics.
+    {
+        const Target cuda_sm80("x86-64-linux-cuda-cuda_capability_80");
+        const HardwareProfile hw = HardwareProfile::probe_for_target(cuda_sm80, false);
+        const HardwareModel hm = HardwareModel::from_profile(cuda_sm80, hw);
+        PGAS_CHECK(hm.caps.is_gpu && hm.caps.supports_gpu_lanes);
+        PGAS_CHECK(hm.caps.supports_atomic(Float(32)) && hm.caps.supports_atomic(Int(32)));
+        PGAS_CHECK(!hm.caps.async_copy_units.empty());
+        PGAS_CHECK(hm.caps.find_unit("cuda_wmma_16x16x16") != nullptr);
+        PGAS_CHECK(hm.memory.find_tier(MemoryTierId::TileRegister) != nullptr);
+        PGAS_CHECK(hm.memory.find_tier(MemoryTierId::GPUSharedAsync) != nullptr);
+
+        // Bilinear fp16 -> fp32 contraction matches WMMA units; narrow Max filter does NOT!
+        ImageParam af16(Float(16), 2, "hm_af16"), bf16(Float(16), 2, "hm_bf16");
+        StageAlgebra mma_alg = analyze_reduction_expr(
+            {x, y}, r, cast<float>(af16(r, y)) * cast<float>(bf16(x, r)), AssocOpKind::Sum);
+        auto mma_units = hm.caps.matching_units_for_stage(mma_alg, Float(32));
+        bool found_wmma = false;
+        for (const ComputeUnitSpec *u : mma_units) {
+            if (u->kind == ComputeUnitKind::MatrixTile) {
+                found_wmma = true;
+            }
+        }
+        PGAS_CHECK(found_wmma);
+
+        StageAlgebra max_alg = analyze_reduction_expr({x, y}, r, af16(x + r, y), AssocOpKind::Max);
+        auto max_units = hm.caps.matching_units_for_stage(max_alg, Float(16));
+        for (const ComputeUnitSpec *u : max_units) {
+            PGAS_CHECK(u->kind != ComputeUnitKind::MatrixTile);
+        }
+    }
+
+    // 2. Metal on Apple Silicon excludes atomics, supports GPULane, and keeps simdgroup_matrix
+    //    gated off (`enabled_in_halide_codegen = false`) until CodeGen_Metal_Dev adds Tile lowering.
+    {
+        const Target metal_m5("arm-64-macos-metal");
+        const HardwareProfile hw = HardwareProfile::probe_for_target(metal_m5, false);
+        const HardwareModel hm = HardwareModel::from_profile(metal_m5, hw);
+        PGAS_CHECK(!hm.caps.supports_atomic(Int(32)) && !hm.caps.supports_atomic(Float(32)));
+        PGAS_CHECK(hm.caps.supports_gpu_lanes);
+        const ComputeUnitSpec *mtl_mma = hm.caps.find_unit("metal_simdgroup_8x8");
+        PGAS_CHECK(mtl_mma != nullptr && !mtl_mma->enabled_in_halide_codegen);
+    }
+
+    // 3. ARM64 SME2 + DotProd + X86 SapphireRapids AMX capabilities & TargetDirective round-trip.
+    {
+        const Target sme_t("arm-64-macos-arm_dot_prod-sme2-sme_svl512");
+        const HardwareProfile hw = HardwareProfile::probe_for_target(sme_t, false);
+        const HardwareModel hm = HardwareModel::from_profile(sme_t, hw);
+        PGAS_CHECK(hm.caps.find_unit("arm_dotprod_i8") != nullptr);
+        const ComputeUnitSpec *sme_u = hm.caps.find_unit("arm_sme2_streaming");
+        PGAS_CHECK(sme_u != nullptr && !sme_u->compatible_with_profiler && sme_u->vector_bits == 512);
+
+        const Target spr_t("x86-64-linux-avx512_sapphirerapids");
+        const HardwareModel spr_hm =
+            HardwareModel::from_profile(spr_t, HardwareProfile::probe_for_target(spr_t, false));
+        PGAS_CHECK(spr_hm.caps.find_unit("x86_amx_tile") != nullptr);
+        PGAS_CHECK(spr_hm.caps.find_unit("x86_vnni_i8") != nullptr);
+
+        // Verify TargetDirective JSON round-trip, C++ emission, and profiler-incompatibility query.
+        Func prod("td_prod"), out("td_out");
+        prod(x, y) = cast<float>(x + y);
+        out(x, y) = prod(x, y) * 2.0f;
+        out.set_estimates({{0, 64}, {0, 64}});
+        Pipeline p(out);
+        FuncGraphInfo dag = analyze_func_graph(p, sme_t, hw);
+
+        ScheduleTree tree;
+        for (const FuncNode &n : dag.nodes) {
+            FuncScheduleSpec fs;
+            fs.func_index = n.topo_index;
+            fs.func_name = n.name;
+            if (n.name == prod.name()) {
+                fs.target_directives.push_back(TargetDirective{TargetDirectiveKind::StoreInTile, "", 0});
+                fs.target_directives.push_back(TargetDirective{TargetDirectiveKind::CUDAMaxRegisters, "", 64});
+            } else if (n.name == out.name()) {
+                StageScheduleSpec st;
+                st.splits.push_back({"x", "xo", "xi", 16, TailStrategy::GuardWithIf, false});
+                st.reorder_vars = {"xi", "xo", "y"};
+                st.bindings = {{"xi", LoopAnnotation::Vectorize, false},
+                               {"y", LoopAnnotation::Parallel, false}};
+                st.target_directives.push_back(
+                    TargetDirective{TargetDirectiveKind::SMEStreaming, "xo", 512});
+                fs.stages.push_back(std::move(st));
+            }
+            tree.funcs.push_back(std::move(fs));
+        }
+
+        PGAS_CHECK(schedule_uses_profiler_incompatible_feature(tree, hm.caps));
+        const ScheduleTree rt = ScheduleTree::parse_json(tree.to_json());
+        PGAS_CHECK(rt.structural_hash() == tree.structural_hash());
+        const std::string cpp_sme = emit_schedule_source(rt, dag, sme_t);
+        PGAS_CHECK(contains(cpp_sme, ".sme_streaming("));
+        PGAS_CHECK(contains(cpp_sme, ".store_in(MemoryType::Tile)"));
+        const Target cuda_t("x86-64-linux-cuda-cuda_capability_80");
+        const std::string cpp_cuda = emit_schedule_source(rt, dag, cuda_t);
+        PGAS_CHECK(contains(cpp_cuda, ".gpu_max_registers(::Halide::DeviceAPI::CUDA, 64)"));
+    }
+
+    return true;
+}
+
 int main() {
     try {
         if (!test_sha256_and_json()) {
@@ -4211,6 +4318,9 @@ int main() {
             return 1;
         }
         if (!test_program_algebra_and_composition()) {
+            return 1;
+        }
+        if (!test_hardware_model_and_target_directives()) {
             return 1;
         }
     } catch (const Halide::Error &e) {

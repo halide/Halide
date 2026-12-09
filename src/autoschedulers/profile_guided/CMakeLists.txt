@@ -11,6 +11,7 @@ add_autoscheduler(
     Fusion.cpp
     GroupEval.cpp
     GuardSynthesizer.cpp
+    HardwareModel.cpp
     HardwareProfile.cpp
     Helpers.cpp
     IsoSearch.cpp
@@ -53,6 +54,7 @@ add_executable(
     Analyzer.cpp
     Fusion.cpp
     GuardSynthesizer.cpp
+    HardwareModel.cpp
     HardwareProfile.cpp
     Helpers.cpp
     JsonParser.cpp

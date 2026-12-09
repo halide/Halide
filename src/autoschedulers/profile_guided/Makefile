@@ -25,6 +25,7 @@ PROFILE_GUIDED_PLUGIN_SRCS = \
 	$(SRC)/Fusion.cpp \
 	$(SRC)/GroupEval.cpp \
 	$(SRC)/GuardSynthesizer.cpp \
+	$(SRC)/HardwareModel.cpp \
 	$(SRC)/HardwareProfile.cpp \
 	$(SRC)/Helpers.cpp \
 	$(SRC)/IsoSearch.cpp \
@@ -59,6 +60,7 @@ PROFILE_GUIDED_WORKER_SRCS = \
 	$(SRC)/Analyzer.cpp \
 	$(SRC)/Fusion.cpp \
 	$(SRC)/GuardSynthesizer.cpp \
+	$(SRC)/HardwareModel.cpp \
 	$(SRC)/HardwareProfile.cpp \
 	$(SRC)/Helpers.cpp \
 	$(SRC)/JsonParser.cpp \

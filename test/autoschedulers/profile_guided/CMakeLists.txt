@@ -68,6 +68,7 @@ add_executable(
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Fusion.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/GroupEval.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/GuardSynthesizer.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/HardwareModel.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/HardwareProfile.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Helpers.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/IsoSearch.cpp
@@ -126,6 +127,7 @@ add_executable(
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Candidates.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Fusion.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/GuardSynthesizer.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/HardwareModel.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/HardwareProfile.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Helpers.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/IsoSearch.cpp

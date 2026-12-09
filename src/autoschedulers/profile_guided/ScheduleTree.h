@@ -42,6 +42,18 @@ enum class LoopAnnotation {
     GPULane = 6,
 };
 
+enum class TargetDirectiveKind : uint8_t {
+    SMEStreaming = 0,      // `.sme_streaming(var)` on ARM SME2 targets
+    CUDAMaxRegisters = 1,  // `.gpu_max_registers(DeviceAPI::CUDA, int_value)`
+    StoreInTile = 2,       // `.store_in(MemoryType::Tile)` cooperative matrix / AMX tile
+};
+
+struct TargetDirective {
+    TargetDirectiveKind kind = TargetDirectiveKind::SMEStreaming;
+    std::string var_name;
+    int int_value = 0;
+};
+
 struct SplitDirective {
     std::string old_var;
     std::string outer_var;
@@ -87,6 +99,7 @@ struct StageScheduleSpec {
     std::vector<FuseDirective> fuses;
     std::vector<LoopBinding> bindings;
     std::vector<PrefetchSpec> prefetches;
+    std::vector<TargetDirective> target_directives;
     std::string sme_streaming_var;  // Loop var marked `.sme_streaming(...)` on ARM SME2 targets
     bool use_atomic = false;
     bool allow_race_conditions = false;
@@ -189,6 +202,7 @@ struct FuncScheduleSpec {
     std::vector<VirtualStageSpec> virtual_nodes;
     std::vector<DimSpecializationSpec> specializations;
     std::vector<ParamGuardSpec> param_guards;
+    std::vector<TargetDirective> target_directives;
 
     std::string compute_with_func;
     std::string compute_with_var;

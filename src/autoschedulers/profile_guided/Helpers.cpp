@@ -1,5 +1,7 @@
 #include "Helpers.h"
 
+#include "HardwareModel.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -1683,39 +1685,19 @@ uint64_t compute_box_bytes(const FuncNode &producer, const std::vector<int64_t> 
 //     `WebGPU`) assert against `ForType::GPULane` and instead use `GPUThread` + `Vectorize`.
 //   - Inputs: `target`, `hw`. Outputs: true if `gpu_lanes` is supported. Side effects: none.
 bool target_supports_gpu_lanes(const Target &target, const HardwareProfile &hw) {
-    if (hw.gpu.warp_or_simdgroup_width < 4) {
-        return false;
-    }
-    return target.has_feature(Target::CUDA) ||
-           (target.has_feature(Target::Metal) && target.arch == Target::ARM);
+    return HardwareModel::from_profile(target, hw).caps.supports_gpu_lanes;
 }
 
-// Invariant 8 (Hardware-Parametric Vectorized Cooperative Staging) — Transaction Width Selector.
-// Approach: Computes the widest portable power-of-two vector lane width
-//   `v = floor(hw.gpu.max_vector_load_bytes / sizeof(T))` for cooperative `.in()` GPU staging.
-// Key Points:
-//   - Reads `hw.gpu.max_vector_load_bytes` directly from `HardwareProfile` rather than assuming
-//     a fixed 128-bit bus width, adapting across narrow mobile GPUs and wide server GPUs.
-//   - Caps shader-backend (`Vulkan`, `D3D12Compute`, `WebGPU`) vector types at 4 lanes (`vec4`/`float4`)
-//     to obey HLSL/GLSL/WGSL vector type limits, and requires `dim0_extent >= threads_x * v` so
-//     every active thread issues a full coalesced vector transaction.
-//   - Inputs: `node`, `target`, `hw`, `dim0_extent`, `threads_x`. Outputs: vector width `>= 1`.
 int compute_gpu_vector_load_lanes(const FuncNode &node,
                                   const Target &target,
                                   const HardwareProfile &hw,
                                   int64_t dim0_extent,
                                   int threads_x) {
+    const HardwareModel hwm = HardwareModel::from_profile(target, hw);
     const int elem_bytes = (std::max)(1, widest_output_type(node).bytes());
     const int max_load_bytes = hw.gpu.max_vector_load_bytes > 0 ? hw.gpu.max_vector_load_bytes : 16;
     int raw_lanes = max_load_bytes / elem_bytes;
-    const bool shader_vec4_cap = target.has_feature(Target::Vulkan) ||
-                                 target.has_feature(Target::D3D12Compute) ||
-                                 target.has_feature(Target::WebGPU);
-    if (shader_vec4_cap) {
-        raw_lanes = (std::min)(raw_lanes, 4);
-    } else {
-        raw_lanes = (std::min)(raw_lanes, 16);
-    }
+    raw_lanes = (std::min)(raw_lanes, hwm.caps.max_shader_vector_lanes);
     int pow2_lanes = 1;
     while (pow2_lanes * 2 <= raw_lanes) {
         pow2_lanes *= 2;
