@@ -8,6 +8,7 @@
 #include "Pruner.h"
 #include "RecomputeOrStore.h"
 #include "SandboxedRunner.h"
+#include "SearchHelpers.h"
 #include "ScheduleNames.h"
 #include "Tactics.h"
 
@@ -267,17 +268,6 @@ namespace {
 // Production Empirical SearchStages (Phase 3G -> Phase 4 CEGAR -> Phase 5)
 // -----------------------------------------------------------------------------
 
-ScheduleTree graft_or_single_tree(const FuncGraphInfo &dag,
-                                  const std::vector<ScheduleTree> &per_sg) {
-    if (per_sg.empty()) {
-        return ScheduleTree{};
-    }
-    if (dag.subgraphs.empty()) {
-        return per_sg[0];
-    }
-    return graft_subgraph_schedules(dag, per_sg);
-}
-
 void record_batch_summary(DecisionLog *dlog,
                           const std::string &stage,
                           int requested,
@@ -338,29 +328,6 @@ double observed_full_compile_sec(const DecisionLog *dlog) {
     return sec;
 }
 
-void record_surrogate_obs(SurrogateModel *surrogate,
-                          const ScheduleTree &candidate,
-                          const FuncGraphInfo &dag,
-                          const CandidateRunResult &res,
-                          const HardwareProfile &hw) {
-    if (surrogate == nullptr) {
-        return;
-    }
-    for (const FuncNode &node : dag.nodes) {
-        const FuncScheduleSpec *spec = candidate.find_func(node.name);
-        auto mit = res.func_metrics.find(node.name);
-        if (spec != nullptr && mit != res.func_metrics.end() && mit->second.time_ns > 0.0) {
-            const double y_ns = mit->second.time_ns + mit->second.device_copy_time_ns;
-            const auto coords = SurrogateModel::extract_numeric_coords(*spec);
-            surrogate->add_observation(
-                SurrogateModel::extract_features(*spec, node, &mit->second, hw),
-                y_ns,
-                node.name,
-                &coords);
-        }
-    }
-}
-
 bool record_whole_pipeline_batch(SearchSession &session,
                                  const std::vector<ScheduleTree> &batch,
                                  const std::vector<CandidateRunResult> &results) {
@@ -375,8 +342,9 @@ bool record_whole_pipeline_batch(SearchSession &session,
         if (!r.succeeded || r.wall_time_ns <= 0.0 || !std::isfinite(r.wall_time_ns)) {
             continue;
         }
-        record_surrogate_obs(
-            session.surrogate, batch[i], session.dag, r, session.hw_model.raw_profile);
+        if (session.surrogate != nullptr) {
+            record_surrogate_observations(*session.surrogate, batch[i], session.dag, r, session.hw_model.raw_profile);
+        }
         session.timed_candidates.push_back(TimedCandidate{batch[i], r.wall_time_ns});
         if (batch[i].structural_hash() == base_h && !std::isfinite(session.baseline_wall_ns)) {
             session.baseline_wall_ns = r.wall_time_ns;
@@ -468,7 +436,7 @@ public:
                         const auto &p = session.subgraph_pools[static_cast<size_t>(s)];
                         per_sg[static_cast<size_t>(s)] = p[i % p.size()];
                     }
-                    push_cand(graft_or_single_tree(session.dag, per_sg));
+                    push_cand(graft_or_single(session.dag, per_sg));
                 }
             }
             if (!batch.empty()) {
@@ -502,7 +470,7 @@ public:
                     }
                 }
                 if (any_sw) {
-                    ScheduleTree sw_comp = graft_or_single_tree(session.dag, sw_per_sg);
+                    ScheduleTree sw_comp = graft_or_single(session.dag, sw_per_sg);
                     push_cand(sw_comp);
                     inline_cheaper_to_recompute(sw_comp, session.dag);
                     apply_hardware_binding_and_legality(
@@ -544,7 +512,7 @@ public:
                             std::vector<ScheduleTree> per_sg(
                                 static_cast<size_t>(num_subgraphs), best_c);
                             per_sg[static_cast<size_t>(s)] = alt_c;
-                            ScheduleTree crossed = graft_or_single_tree(session.dag, per_sg);
+                            ScheduleTree crossed = graft_or_single(session.dag, per_sg);
                             if (session.evaluated_hashes.insert(crossed.structural_hash()).second) {
                                 cross_batch.push_back(std::move(crossed));
                             }
@@ -708,9 +676,9 @@ public:
                     seed_composites.push_back(std::move(cand));
                 }
             };
-            push_seed(graft_or_single_tree(session.dag, top1_per_sg));
+            push_seed(graft_or_single(session.dag, top1_per_sg));
             {
-                ScheduleTree recomp_top1 = graft_or_single_tree(session.dag, top1_per_sg);
+                ScheduleTree recomp_top1 = graft_or_single(session.dag, top1_per_sg);
                 inline_cheaper_to_recompute(recomp_top1, session.dag);
                 apply_hardware_binding_and_legality(
                     recomp_top1, session.dag, session.trace, session.target, hw,
@@ -724,9 +692,9 @@ public:
                     std::vector<ScheduleTree> alt = top1_per_sg;
                     const int s = runnable_sgs[k];
                     alt[static_cast<size_t>(s)] = top2_per_sg[static_cast<size_t>(s)];
-                    push_seed(graft_or_single_tree(session.dag, alt));
+                    push_seed(graft_or_single(session.dag, alt));
                 }
-                push_seed(graft_or_single_tree(session.dag, top2_per_sg));
+                push_seed(graft_or_single(session.dag, top2_per_sg));
             }
             push_seed(all_root_recomp);
             if (!large_dag) {
@@ -753,7 +721,7 @@ public:
                 }
             }
             if (any_sw) {
-                push_seed(graft_or_single_tree(session.dag, sw_per_sg));
+                push_seed(graft_or_single(session.dag, sw_per_sg));
             }
             if (!seed_composites.empty() && !session.timer.expired(1.5)) {
                 const double g_sec = (std::max)(2.0,
@@ -878,7 +846,9 @@ public:
             ++session.total_evaluations;
             if (prof.succeeded && !prof.func_metrics.empty()) {
                 session.best_metrics = prof.func_metrics;
-                record_surrogate_obs(session.surrogate, session.best_tree, session.dag, prof, hw);
+                if (session.surrogate != nullptr) {
+                    record_surrogate_observations(*session.surrogate, session.best_tree, session.dag, prof, hw);
+                }
             }
         }
         if (session.best_metrics.empty()) {
@@ -921,8 +891,10 @@ public:
                 ++session.total_evaluations;
                 if (prof.succeeded && !prof.func_metrics.empty()) {
                     session.best_metrics = prof.func_metrics;
-                    record_surrogate_obs(session.surrogate, session.best_tree, session.dag, prof,
-                                         session.hw_model.raw_profile);
+                    if (session.surrogate != nullptr) {
+                        record_surrogate_observations(*session.surrogate, session.best_tree, session.dag, prof,
+                                                      session.hw_model.raw_profile);
+                    }
                 }
             }
         }

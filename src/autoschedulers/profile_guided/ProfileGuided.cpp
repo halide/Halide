@@ -10,7 +10,7 @@
 #include "ScheduleEmitter.h"
 #include "ScheduleExplainer.h"
 #include "ScheduleTree.h"
-#include "TournamentSearch.h"
+#include "SearchDriver.h"
 #include "TraceAnalyzer.h"
 #include "WorkModel.h"
 #include "WorkerPool.h"
@@ -297,7 +297,7 @@ struct ProfileGuided {
         }
 
         std::string summary_comment;
-        ScheduleTree winner = run_tournament_and_refinement(
+        ScheduleTree winner = run_search(
             pipeline, dag, trace, target, hw, options, timer, &summary_comment,
             &lifted_schedule, num_lifted_touched, num_nontrivial_funcs, &dlog);
         // Emit the tails every candidate measurement was compiled with.

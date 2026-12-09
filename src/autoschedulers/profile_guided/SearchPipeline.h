@@ -106,7 +106,7 @@ struct SearchSession {
     std::map<std::string, FuncProfileMetrics> best_metrics;
     DecisionLog *decision_log = nullptr;
 
-    // Optional multi-stage empirical search state populated by `TournamentSearch`:
+    // Optional multi-stage empirical search state populated by `run_search`:
     ScheduleTree baseline_tree;
     double baseline_wall_ns = std::numeric_limits<double>::infinity();
     const ScheduleTree *seed_ptr = nullptr;

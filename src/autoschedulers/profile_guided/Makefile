@@ -49,13 +49,13 @@ PROFILE_GUIDED_PLUGIN_SRCS = \
 	$(SRC)/ScheduleGraph.cpp \
 	$(SRC)/ScheduleState.cpp \
 	$(SRC)/ScheduleTree.cpp \
+	$(SRC)/SearchDriver.cpp \
 	$(SRC)/SearchPipeline.cpp \
 	$(SRC)/Sha256Hasher.cpp \
 	$(SRC)/SurrogateModel.cpp \
 	$(SRC)/Tactics.cpp \
 	$(SRC)/TensorTiler.cpp \
 	$(SRC)/Tiling.cpp \
-	$(SRC)/TournamentSearch.cpp \
 	$(SRC)/TraceAnalyzer.cpp \
 	$(SRC)/TuningConfig.cpp \
 	$(SRC)/WorkModel.cpp \

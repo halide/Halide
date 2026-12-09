@@ -1597,13 +1597,13 @@ PGAS_INTERNAL_TEST_SRCS = \
 	$(SRC_DIR)/autoschedulers/profile_guided/ScheduleGraph.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/ScheduleState.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/ScheduleTree.cpp \
+	$(SRC_DIR)/autoschedulers/profile_guided/SearchDriver.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/SearchPipeline.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/Sha256Hasher.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/SurrogateModel.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/Tactics.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/TensorTiler.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/Tiling.cpp \
-	$(SRC_DIR)/autoschedulers/profile_guided/TournamentSearch.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/TraceAnalyzer.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/TuningConfig.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/WorkModel.cpp \

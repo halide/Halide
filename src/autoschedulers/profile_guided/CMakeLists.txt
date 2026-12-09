@@ -35,13 +35,13 @@ add_autoscheduler(
     ScheduleGraph.cpp
     ScheduleState.cpp
     ScheduleTree.cpp
+    SearchDriver.cpp
     SearchPipeline.cpp
     Sha256Hasher.cpp
     SurrogateModel.cpp
     Tactics.cpp
     TensorTiler.cpp
     Tiling.cpp
-    TournamentSearch.cpp
     TraceAnalyzer.cpp
     TuningConfig.cpp
     WorkModel.cpp
