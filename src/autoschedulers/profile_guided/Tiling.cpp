@@ -1,5 +1,6 @@
 #include "Tiling.h"
 
+#include "FuncQueries.h"
 #include "HardwareModel.h"
 #include "LoopBuilders.h"
 #include "Reduction.h"
@@ -1278,6 +1279,25 @@ void apply_stage_schedules(FuncScheduleSpec &spec,
                            const std::vector<int64_t> *compute_box_extents) {
     apply_canonical_tiling(spec, node, trace, target, hw, cpu_cfg, gpu_cfg, gtune, compute_box_extents);
     apply_rdom_decomposition(spec, node, trace, target, hw, cpu_cfg, gpu_cfg, gtune, compute_box_extents);
+}
+
+TailStrategy select_tail_strategy(int stage_index,
+                                  bool is_rvar,
+                                  int64_t safe_extent,
+                                  int factor,
+                                  const Target &target,
+                                  bool outer_is_parallel) {
+    const HardwareCapabilities caps = HardwareCapabilities::from_target(target);
+    if (stage_index >= 1 || is_rvar || caps.is_gpu) {
+        return TailStrategy::GuardWithIf;
+    }
+    if (outer_is_parallel && caps.sanitizer_active) {
+        return TailStrategy::GuardWithIf;
+    }
+    if (safe_extent >= 2 * static_cast<int64_t>(factor)) {
+        return TailStrategy::ShiftInwards;
+    }
+    return TailStrategy::GuardWithIf;
 }
 
 }  // namespace ProfileGuided

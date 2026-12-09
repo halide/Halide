@@ -3,6 +3,7 @@
 
 #include "ASLog.h"
 #include "Candidates.h"
+#include "FuncQueries.h"
 #include "Pruner.h"
 #include "PrunerInternal.h"
 

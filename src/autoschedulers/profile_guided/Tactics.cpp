@@ -1,6 +1,7 @@
 #include "Tactics.h"
 
 #include "ASLog.h"
+#include "FuncQueries.h"
 #include "GuardSynthesizer.h"
 #include "Legality.h"
 #include "RecomputeOrStore.h"

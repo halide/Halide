@@ -1,5 +1,6 @@
 #include "Reduction.h"
 
+#include "FuncQueries.h"
 #include "HardwareModel.h"
 #include "LoopBuilders.h"
 #include "TensorTiler.h"

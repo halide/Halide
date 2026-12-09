@@ -11,11 +11,11 @@ add_library(
     AlgebraUtils.cpp
     Analyzer.cpp
     CandidateRunner.cpp
+    FuncQueries.cpp
     Fusion.cpp
     GuardSynthesizer.cpp
     HardwareModel.cpp
     HardwareProfile.cpp
-    Helpers.cpp
     JsonParser.cpp
     Options.cpp
     PipelineIO.cpp

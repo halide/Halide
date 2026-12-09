@@ -1,7 +1,12 @@
 #ifndef HALIDE_PROFILE_GUIDED_PLACEMENT_H
 #define HALIDE_PROFILE_GUIDED_PLACEMENT_H
 
-#include "Helpers.h"
+#include "Analyzer.h"
+#include "CandidateConfig.h"
+#include "HardwareProfile.h"
+#include "ProxyTrace.h"
+#include "ScheduleTree.h"
+#include "TuningConfig.h"
 
 namespace Halide {
 namespace Internal {

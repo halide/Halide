@@ -40,6 +40,28 @@ std::vector<ScheduleTree> enumerate_subgraph_candidates(const FuncGraphInfo &dag
 ScheduleTree graft_subgraph_schedules(const FuncGraphInfo &dag,
                                       const std::vector<ScheduleTree> &per_subgraph_trees);
 
+// Inner vector/cache-line split synthesis: {k * V} U {cache_line_bytes / sizeof(T)} U exact divisors.
+std::vector<int> synthesize_inner_vector_factors(int64_t extent,
+                                                 int elem_bytes,
+                                                 int natural_v,
+                                                 int cache_line_bytes,
+                                                 int max_vec_mult);
+
+// Outer tile/strip split synthesis from hardware cache/page/thread boundaries, IR divisors,
+// bracketing powers of two, and rational Jacobian denominator q-alignment.
+std::vector<int> synthesize_outer_tile_factors(int64_t extent,
+                                               int align_quantum,
+                                               int64_t row_stride_bytes,
+                                               int active_buffers,
+                                               const HardwareProfile &hw,
+                                               const GrammarTuningConfig &gtune);
+
+// Parallelism-deficit .rfactor() split synthesis from RVar divisors & missing parallel work.
+std::vector<int> synthesize_rfactor_splits(int64_t rvar_extent,
+                                           int64_t pure_parallelism,
+                                           int64_t target_parallelism,
+                                           int natural_v);
+
 }  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal

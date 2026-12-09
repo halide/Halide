@@ -1,8 +1,10 @@
 #include "TensorTiler.h"
 
+#include "FuncQueries.h"
 #include "HardwareModel.h"
 #include "LoopBuilders.h"
 #include "Placement.h"
+#include "Tiling.h"
 
 #include <algorithm>
 #include <cmath>

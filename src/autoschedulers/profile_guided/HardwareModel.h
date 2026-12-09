@@ -17,6 +17,8 @@ namespace Internal {
 namespace Autoscheduler {
 namespace ProfileGuided {
 
+struct FuncNode;
+
 enum class ExecutionScope : uint8_t {
     Thread = 0,
     ThreadSIMD = 1,
@@ -184,6 +186,29 @@ struct HardwareModel {
 // Halide's sampling `Target::Profile` runtime (e.g., ARM `SME2` `.sme_streaming()` closures).
 bool schedule_uses_profiler_incompatible_feature(const ScheduleTree &tree,
                                                  const HardwareCapabilities &caps);
+
+// Live-SSA vector register unroll bound: max(1, floor(reg_cap * num_vec_regs / live_ssa)).
+int max_live_ssa_unroll(const FuncNode &node,
+                        int stage_index,
+                        const HardwareProfile &hw,
+                        bool is_gpu,
+                        double reg_utilization_cap = 0.75);
+
+// Hardware-parametric coalesced GPU vector-load lanes.
+int compute_gpu_vector_load_lanes(const FuncNode &node,
+                                  const Target &target,
+                                  const HardwareProfile &hw,
+                                  int64_t dim0_extent,
+                                  int threads_x);
+
+// Number-theoretic coprime stride padding modulus (Invariant 7) avoiding GPU shared-memory
+// bank conflicts and CPU L1D power-of-two cache-set aliasing.
+int compute_coprime_stride_modulus(const FuncNode &node,
+                                   const std::vector<int64_t> &box_extents,
+                                   bool is_gpu_shared,
+                                   int base_align_elems,
+                                   const HardwareProfile &hw,
+                                   const GrammarTuningConfig &gtune);
 
 }  // namespace ProfileGuided
 }  // namespace Autoscheduler

@@ -1,7 +1,10 @@
 #include "HardwareModel.h"
 
+#include "FuncQueries.h"
+
 #include <algorithm>
 #include <cmath>
+#include <numeric>
 
 namespace Halide {
 namespace Internal {
@@ -610,6 +613,109 @@ bool schedule_uses_profiler_incompatible_feature(const ScheduleTree &tree,
         }
     }
     return false;
+}
+
+int max_live_ssa_unroll(const FuncNode &node,
+                        int stage_index,
+                        const HardwareProfile &hw,
+                        bool is_gpu,
+                        double reg_utilization_cap) {
+    const int avail_regs = is_gpu ?
+                               (std::max)(16, hw.gpu.max_registers_per_thread > 0 ?
+                                                  (std::min)(64, hw.gpu.max_registers_per_thread) :
+                                                  32) :
+                               (std::max)(8, hw.simd.num_vector_registers);
+    const StageAnalysis *sa = find_stage_analysis(node, stage_index);
+    const int live_ssa = sa ? (std::max)(2, sa->live_ssa_values) :
+                              (std::max)(2, node.num_tuple_elements + 2);
+    const int cap = static_cast<int>(std::floor(
+        reg_utilization_cap * static_cast<double>(avail_regs) / static_cast<double>(live_ssa)));
+    return clamp_int(cap, 1, 8);
+}
+
+int compute_gpu_vector_load_lanes(const FuncNode &node,
+                                  const Target &target,
+                                  const HardwareProfile &hw,
+                                  int64_t dim0_extent,
+                                  int threads_x) {
+    const HardwareCapabilities caps = HardwareCapabilities::from_target(target);
+    const int elem_bytes = (std::max)(1, widest_output_type(node).bytes());
+    const int max_load_bytes = hw.gpu.max_vector_load_bytes > 0 ? hw.gpu.max_vector_load_bytes : 16;
+    int raw_lanes = max_load_bytes / elem_bytes;
+    raw_lanes = (std::min)(raw_lanes, caps.max_shader_vector_lanes);
+    int pow2_lanes = 1;
+    while (pow2_lanes * 2 <= raw_lanes) {
+        pow2_lanes *= 2;
+    }
+    const int eff_tx = (std::max)(1, threads_x);
+    while (pow2_lanes > 1 && dim0_extent < static_cast<int64_t>(eff_tx) * pow2_lanes) {
+        pow2_lanes /= 2;
+    }
+    return pow2_lanes;
+}
+
+// Invariant 7 (Coprime Stride Padding: `gcd(RowStride, N_banks_or_sets) = 1`) — Stride Synthesizer.
+// Approach: Synthesizes an `.align_storage(dim_0, modulus)` element stride that preserves vector
+//   and cache-line alignment while breaking power-of-two stride aliasing across GPU shared-memory
+//   banks (`hw.gpu.shared_memory_banks`) or CPU L1D cache sets (`hw.cache_hierarchy.l1d_set_stride_bytes`).
+// Key Points:
+//   - On GPU `GPUShared` 2D+ panels: rounds `box_extents[0]` up to quantum `Q = max(base_align_elems,
+//     shared_bank_width_bytes / sizeof(T))`; if bank stride `S_b = (E0 * sizeof(T)) / bank_width`
+//     has `gcd(S_b, N_banks) >= 4 * max(1, (Q * sizeof(T)) / bank_width)`, pads by `+Q` when
+//     fractional overhead `Q / E0 <= gtune.coprime_pad_max_overhead_ratio`.
+//   - On CPU 2D+ tiles/rings: rounds `box_extents[0]` up to cache-line quantum `Q_cl = max(base_align_elems,
+//     cache_line_bytes / sizeof(T))`; if byte stride `E0 * sizeof(T)` aliases L1D set stride
+//     (`gcd(stride_bytes, l1d_set_stride_bytes) >= l1d_set_stride_bytes / 2`), pads by `+Q_cl`
+//     (making row stride an odd number of cache lines, coprime to $2^k$ cache sets).
+//   - Returns the alignment modulus in elements (`base_align_elems` when no padding is needed).
+int compute_coprime_stride_modulus(const FuncNode &node,
+                                   const std::vector<int64_t> &box_extents,
+                                   bool is_gpu_shared,
+                                   int base_align_elems,
+                                   const HardwareProfile &hw,
+                                   const GrammarTuningConfig &gtune) {
+    const int base_q = (std::max)(1, base_align_elems);
+    if (box_extents.size() < 2 || box_extents[1] < 2 || gtune.coprime_pad_max_overhead_ratio <= 0.0) {
+        return is_gpu_shared ? 0 : base_q;
+    }
+    const int elem_bytes = (std::max)(1, widest_output_type(node).bytes());
+    const int64_t raw_e0 = box_extents[0];
+    if (raw_e0 <= 0 || raw_e0 > 16384) {
+        return is_gpu_shared ? 0 : base_q;
+    }
+
+    if (is_gpu_shared) {
+        const int banks = hw.gpu.shared_memory_banks > 0 ? hw.gpu.shared_memory_banks : 32;
+        const int bank_bytes = hw.gpu.shared_bank_width_bytes > 0 ? hw.gpu.shared_bank_width_bytes : 4;
+        const int q = (std::max)(base_q, (std::max)(1, bank_bytes / elem_bytes));
+        const int64_t aligned_e0 = ((raw_e0 + q - 1) / q) * q;
+        if (aligned_e0 < 8) {
+            return 0;
+        }
+        const int64_t bank_stride = (aligned_e0 * elem_bytes) / bank_bytes;
+        const int64_t min_gcd = 4 * (std::max)(int64_t{1}, static_cast<int64_t>(q * elem_bytes) / bank_bytes);
+        if (bank_stride > 0 && std::gcd(bank_stride, static_cast<int64_t>(banks)) >= min_gcd &&
+            static_cast<double>(q) <= gtune.coprime_pad_max_overhead_ratio * static_cast<double>(aligned_e0)) {
+            return static_cast<int>(aligned_e0 + q);
+        }
+        return 0;
+    }
+
+    const int cl_bytes = hw.cache_hierarchy.cache_line_bytes > 0 ? hw.cache_hierarchy.cache_line_bytes : 64;
+    const uint64_t set_stride = hw.cache_hierarchy.l1d_set_stride_bytes > 0 ?
+                                    hw.cache_hierarchy.l1d_set_stride_bytes :
+                                    4096ULL;
+    const int q_cl = (std::max)(base_q, cl_bytes / elem_bytes);
+    const int64_t aligned_e0 = ((raw_e0 + q_cl - 1) / q_cl) * q_cl;
+    if (aligned_e0 < 32) {
+        return base_q;
+    }
+    const uint64_t row_bytes = static_cast<uint64_t>(aligned_e0) * static_cast<uint64_t>(elem_bytes);
+    if (set_stride >= 512 && std::gcd(row_bytes, set_stride) >= (set_stride / 2ULL) &&
+        static_cast<double>(q_cl) <= gtune.coprime_pad_max_overhead_ratio * static_cast<double>(aligned_e0)) {
+        return static_cast<int>(aligned_e0 + q_cl);
+    }
+    return base_q;
 }
 
 }  // namespace ProfileGuided

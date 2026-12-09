@@ -1,7 +1,7 @@
 #include "ScheduleExplainer.h"
 
+#include "FuncQueries.h"
 #include "HardwareModel.h"
-#include "Helpers.h"
 #include "ScheduleIRUtils.h"
 #include "ScheduleState.h"
 

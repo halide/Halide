@@ -28,11 +28,11 @@ PROFILE_GUIDED_WORKER_SRCS = \
 	$(SRC)/AlgebraUtils.cpp \
 	$(SRC)/Analyzer.cpp \
 	$(SRC)/CandidateRunner.cpp \
+	$(SRC)/FuncQueries.cpp \
 	$(SRC)/Fusion.cpp \
 	$(SRC)/GuardSynthesizer.cpp \
 	$(SRC)/HardwareModel.cpp \
 	$(SRC)/HardwareProfile.cpp \
-	$(SRC)/Helpers.cpp \
 	$(SRC)/JsonParser.cpp \
 	$(SRC)/Options.cpp \
 	$(SRC)/PipelineIO.cpp \

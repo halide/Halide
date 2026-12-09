@@ -264,6 +264,10 @@ std::vector<int64_t> round_up_computed_extents(const FuncScheduleSpec &spec,
                                                const std::vector<std::string> &pure_args,
                                                const std::vector<int64_t> &required);
 
+// Rewrites compute-neutral `ShiftInwards` tails to `RoundUp` on Funcs whose over-compute cannot
+// widen any pipeline input/output region. Apply only to trees about to be compiled (see definition).
+void promote_round_up_tails(ScheduleTree &tree, const FuncGraphInfo &dag);
+
 }  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal

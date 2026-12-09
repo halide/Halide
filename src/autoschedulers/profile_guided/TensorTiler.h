@@ -2,8 +2,9 @@
 #define HALIDE_PROFILE_GUIDED_TENSOR_TILER_H
 
 #include "Analyzer.h"
+#include "CandidateConfig.h"
+#include "FuncQueries.h"
 #include "HardwareProfile.h"
-#include "Helpers.h"
 #include "ProxyTrace.h"
 #include "ScheduleTree.h"
 #include "TuningConfig.h"

@@ -1,6 +1,7 @@
 #include "DecisionLog.h"
 
 #include "ASLog.h"
+#include "FuncQueries.h"
 #include "JsonParser.h"
 #include "Legality.h"
 #include "ScheduleNames.h"

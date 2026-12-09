@@ -1,6 +1,7 @@
 // Pruner footprint model: per-Func tile/halo propagation, sliding-window ring buffers, and
 // recompute multipliers across a subgraph, plus the Func size helpers shared by the Pruner.
 
+#include "FuncQueries.h"
 #include "Pruner.h"
 #include "PrunerInternal.h"
 #include "SaturatingMath.h"

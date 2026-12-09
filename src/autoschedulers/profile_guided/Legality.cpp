@@ -1,5 +1,6 @@
 #include "Legality.h"
 
+#include "FuncQueries.h"
 #include "HardwareModel.h"
 #include "RecomputeOrStore.h"
 #include "ScheduleState.h"

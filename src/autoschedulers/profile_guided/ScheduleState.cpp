@@ -1,5 +1,6 @@
 #include "ScheduleState.h"
 
+#include "FuncQueries.h"
 #include "SaturatingMath.h"
 
 #include <algorithm>
@@ -10,6 +11,408 @@ namespace Halide {
 namespace Internal {
 namespace Autoscheduler {
 namespace ProfileGuided {
+
+namespace {
+
+// Builds the initial unsplit stage loop nest (RVars innermost, pure dims outermost, matching
+// Halide's `Function.cpp` default) and validates any `spec.rfactor` target RVar.
+// Populates `loops`; returns false if `spec.rfactor` is invalid.
+bool build_initial_simulated_loops(const FuncNode &node,
+                                   const TraceReport *trace,
+                                   const StageScheduleSpec &spec,
+                                   std::vector<SimulatedLoop> &loops) {
+    StageDimsInfo dims_info = extract_stage_dims(node, trace, spec.stage_index);
+    loops.clear();
+    loops.reserve(dims_info.rvars.size() + dims_info.pure_dims.size());
+
+    // Halide's default unsplit stage order places RVars innermost, then pure dims outermost.
+    int rvar_ord = 0;
+    for (const DimBound &db : dims_info.rvars) {
+        SimulatedLoop sl;
+        sl.var = db.var;
+        sl.is_rvar = true;
+        sl.constant_extent = db.is_constant;
+        sl.rvar_ordinal = rvar_ord++;
+        sl.origin_rvar = db.var;
+        sl.step_extent = 1;
+        sl.total_extent_est = (std::max)(int64_t{1}, db.extent_est);
+        loops.push_back(std::move(sl));
+    }
+    for (const DimBound &db : dims_info.pure_dims) {
+        SimulatedLoop sl;
+        sl.var = db.var;
+        sl.is_rvar = false;
+        sl.constant_extent = db.is_constant;
+        sl.step_extent = 1;
+        sl.total_extent_est = (std::max)(int64_t{1}, db.extent_est);
+        loops.push_back(std::move(sl));
+    }
+
+    if (!spec.rfactor.enabled) {
+        return true;
+    }
+    if (spec.stage_index < 1 || spec.rfactor.factor < 2 || spec.rfactor.rvar_name.empty()) {
+        return false;
+    }
+    for (const SimulatedLoop &sl : loops) {
+        if (sl.var == spec.rfactor.rvar_name && sl.is_rvar) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Applies `spec.splits` in sequence to `loops`, validating factors, tail strategies
+// (updates/RVars require GuardWithIf/Auto; outputs forbid RoundUp), rfactor exclusions,
+// and variable uniqueness.
+// Mutates `loops` in place; returns false if illegal.
+bool apply_simulated_splits(const FuncNode &node,
+                            const StageScheduleSpec &spec,
+                            std::vector<SimulatedLoop> &loops) {
+    for (const SplitDirective &sp : spec.splits) {
+        if (sp.factor < 2 || sp.outer_var.empty() || sp.inner_var.empty() ||
+            sp.outer_var == sp.inner_var) {
+            return false;
+        }
+        if (spec.rfactor.enabled && sp.old_var == spec.rfactor.rvar_name) {
+            return false;
+        }
+        if ((spec.stage_index >= 1 || sp.is_rvar) &&
+            sp.tail != TailStrategy::GuardWithIf && sp.tail != TailStrategy::Auto) {
+            return false;
+        }
+        if (node.is_output && sp.tail == TailStrategy::RoundUp) {
+            return false;
+        }
+
+        int pos = -1;
+        for (int i = 0; i < static_cast<int>(loops.size()); ++i) {
+            if (loops[i].var == sp.old_var) {
+                pos = i;
+                break;
+            }
+        }
+        if (pos < 0 || loops[pos].is_rvar != sp.is_rvar) {
+            return false;
+        }
+        for (int i = 0; i < static_cast<int>(loops.size()); ++i) {
+            if (i != pos && (loops[i].var == sp.outer_var || loops[i].var == sp.inner_var)) {
+                return false;
+            }
+        }
+
+        const int64_t f_i64 = (std::max)(int64_t{2}, static_cast<int64_t>(sp.factor));
+        const int64_t prev_step = (std::max)(int64_t{1}, loops[pos].step_extent);
+        const int64_t prev_total = (std::max)(int64_t{1}, loops[pos].total_extent_est);
+
+        SimulatedLoop outer_l = loops[pos];
+        outer_l.var = sp.outer_var;
+        outer_l.step_extent = (std::min)(int64_t{1} << 28, prev_step * f_i64);
+        outer_l.total_extent_est = (prev_total + f_i64 - 1) / f_i64;
+
+        loops[pos].var = sp.inner_var;
+        loops[pos].constant_extent = true;
+        loops[pos].total_extent_est = f_i64;
+        loops.insert(loops.begin() + pos + 1, std::move(outer_l));
+    }
+    return true;
+}
+
+// Permutes the subset of `loops` named in `spec.reorder_vars` into innermost-to-outermost
+// order, verifying uniqueness, rfactor exclusion, and RVar ordering on non-commutative updates.
+// Mutates `loops` in place; returns false if illegal.
+bool apply_simulated_reorder(const FuncNode &node,
+                             const StageScheduleSpec &spec,
+                             std::vector<SimulatedLoop> &loops) {
+    if (spec.reorder_vars.empty()) {
+        return true;
+    }
+    std::vector<size_t> idx(spec.reorder_vars.size());
+    for (size_t i = 0; i < spec.reorder_vars.size(); ++i) {
+        if (spec.rfactor.enabled && spec.reorder_vars[i] == spec.rfactor.rvar_name) {
+            return false;
+        }
+        bool found = false;
+        for (size_t j = 0; j < loops.size(); ++j) {
+            if (loops[j].var == spec.reorder_vars[i]) {
+                idx[i] = j;
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            return false;
+        }
+        for (size_t k = 0; k < i; ++k) {
+            if (idx[k] == idx[i]) {
+                return false;
+            }
+        }
+    }
+
+    std::vector<SimulatedLoop> old_loops = loops;
+    std::vector<size_t> sorted = idx;
+    std::sort(sorted.begin(), sorted.end());
+    for (size_t i = 0; i < spec.reorder_vars.size(); ++i) {
+        loops[sorted[i]] = old_loops[idx[i]];
+    }
+
+    // Halide forbids reordering distinct RVars unless the update is associative & commutative.
+    AssocCheckInfo assoc = check_update_associativity(node, spec.stage_index);
+    if (!(assoc.associative && assoc.commutative)) {
+        int prev_ord = -1;
+        for (const SimulatedLoop &sl : loops) {
+            if (sl.is_rvar && sl.rvar_ordinal >= 0) {
+                if (sl.rvar_ordinal < prev_ord) {
+                    return false;
+                }
+                prev_ord = sl.rvar_ordinal;
+            }
+        }
+    }
+    return true;
+}
+
+// Applies `spec.fuses` in sequence to `loops`, pulling `var2` adjacent outside `var1`
+// (matching Halide's `Stage::fuse(inner, outer, fused)`) and combining constant-extent flags.
+// Mutates `loops` in place; returns false if illegal.
+bool apply_simulated_fuses(const StageScheduleSpec &spec,
+                           std::vector<SimulatedLoop> &loops) {
+    for (const FuseDirective &fz : spec.fuses) {
+        if (fz.var1.empty() || fz.var2.empty() || fz.fused_var.empty() || fz.var1 == fz.var2) {
+            return false;
+        }
+        int p1 = -1;
+        int p2 = -1;
+        for (int i = 0; i < static_cast<int>(loops.size()); ++i) {
+            if (loops[i].var == fz.var1) {
+                p1 = i;
+            }
+            if (loops[i].var == fz.var2) {
+                p2 = i;
+            }
+        }
+        if (p1 < 0 || p2 < 0 || loops[p1].is_rvar != loops[p2].is_rvar) {
+            return false;
+        }
+        for (int i = 0; i < static_cast<int>(loops.size()); ++i) {
+            if (i != p1 && i != p2 && loops[i].var == fz.fused_var) {
+                return false;
+            }
+        }
+        if (p2 != p1 + 1) {
+            SimulatedLoop outer_copy = loops[p2];
+            loops.erase(loops.begin() + p2);
+            int new_p1 = -1;
+            for (int i = 0; i < static_cast<int>(loops.size()); ++i) {
+                if (loops[i].var == fz.var1) {
+                    new_p1 = i;
+                    break;
+                }
+            }
+            loops.insert(loops.begin() + new_p1 + 1, std::move(outer_copy));
+            p1 = new_p1;
+            p2 = new_p1 + 1;
+        }
+        loops[p1].var = fz.fused_var;
+        loops[p1].constant_extent = loops[p1].constant_extent && loops[p2].constant_extent;
+        loops[p1].total_extent_est = (std::min)(int64_t{1} << 28,
+                                                (std::max)(int64_t{1}, loops[p1].total_extent_est) *
+                                                    (std::max)(int64_t{1}, loops[p2].total_extent_est));
+        loops[p1].origin_rvar.clear();
+        loops.erase(loops.begin() + p2);
+    }
+    return true;
+}
+
+// Returns false when `spec.reorder_vars` references a post-fuse `fused_var` not yet in `loops`,
+// indicating fuses must execute before reorder (e.g. schedules lifted from user pipelines).
+bool should_reorder_before_fuse(const StageScheduleSpec &spec,
+                                const std::vector<SimulatedLoop> &loops) {
+    if (spec.fuses.empty() || spec.reorder_vars.empty()) {
+        return true;
+    }
+    for (const std::string &rv : spec.reorder_vars) {
+        bool in_loops = false;
+        for (const SimulatedLoop &sl : loops) {
+            if (sl.var == rv) {
+                in_loops = true;
+                break;
+            }
+        }
+        if (in_loops) {
+            continue;
+        }
+        for (const FuseDirective &fu : spec.fuses) {
+            if (fu.fused_var == rv) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// Applies `spec.bindings` (Vectorize, Parallel, Unroll, GPUBlock/Thread/Lane) to `loops`,
+// enforcing constant extents on Vectorize/Unroll and atomic/race/associativity rules on RVars.
+// Mutates `loops` annotations; returns false if illegal.
+bool apply_simulated_bindings(const FuncNode &node,
+                              const StageScheduleSpec &spec,
+                              std::vector<SimulatedLoop> &loops) {
+    for (const LoopBinding &lb : spec.bindings) {
+        if (spec.rfactor.enabled && lb.var == spec.rfactor.rvar_name) {
+            return false;
+        }
+        int pos = -1;
+        for (int i = 0; i < static_cast<int>(loops.size()); ++i) {
+            if (loops[i].var == lb.var) {
+                pos = i;
+                break;
+            }
+        }
+        if (pos < 0 || loops[pos].is_rvar != lb.is_rvar) {
+            return false;
+        }
+        if ((lb.annotation == LoopAnnotation::Vectorize || lb.annotation == LoopAnnotation::Unroll) &&
+            !loops[pos].constant_extent) {
+            return false;
+        }
+        if (lb.is_rvar && lb.annotation != LoopAnnotation::Serial && lb.annotation != LoopAnnotation::Unroll) {
+            if (!spec.use_atomic && !spec.allow_race_conditions) {
+                return false;
+            }
+            AssocCheckInfo assoc = check_update_associativity(node, spec.stage_index);
+            if (spec.use_atomic && (!assoc.associative || !assoc.commutative || assoc.lhs_self_referential)) {
+                return false;
+            }
+        }
+        loops[pos].annotation = lb.annotation;
+    }
+    return true;
+}
+
+}  // namespace
+
+SimulatedStage simulate_stage_loops(const FuncNode &node,
+                                    const TraceReport *trace,
+                                    const StageScheduleSpec &spec) {
+    SimulatedStage result;
+    std::vector<SimulatedLoop> loops;
+    if (!build_initial_simulated_loops(node, trace, spec, loops) ||
+        !apply_simulated_splits(node, spec, loops)) {
+        result.valid = false;
+        return result;
+    }
+
+    const bool order_ok = should_reorder_before_fuse(spec, loops) ?
+                              (apply_simulated_reorder(node, spec, loops) &&
+                               apply_simulated_fuses(spec, loops)) :
+                              (apply_simulated_fuses(spec, loops) &&
+                               apply_simulated_reorder(node, spec, loops));
+    if (!order_ok || !apply_simulated_bindings(node, spec, loops)) {
+        result.valid = false;
+        return result;
+    }
+
+    result.inner_to_outer = std::move(loops);
+    return result;
+}
+
+bool is_parallel_like_annotation(LoopAnnotation a) {
+    return a == LoopAnnotation::Parallel ||
+           a == LoopAnnotation::Vectorize ||
+           a == LoopAnnotation::GPUBlock ||
+           a == LoopAnnotation::GPUThread ||
+           a == LoopAnnotation::GPULane;
+}
+
+// Collects all non-inlined (consumer_func_index, consumer_stage_index) pairs that
+// transitively read `func_idx` through any ComputeInline intermediates.
+std::vector<std::pair<int, int>> collect_effective_read_sites(const FuncGraphInfo &dag,
+                                                              const ScheduleTree &tree,
+                                                              int func_idx) {
+    std::vector<std::pair<int, int>> sites;
+    std::set<std::pair<int, int>> seen_sites;
+    std::set<int> visited_inlined;
+
+    const std::string &orig_name = dag.nodes[func_idx].name;
+    std::set<std::string> cloned_consumers;
+    if (func_idx >= 0 && func_idx < static_cast<int>(tree.funcs.size())) {
+        for (const VirtualStageSpec &vn : tree.funcs[func_idx].virtual_nodes) {
+            if (vn.kind == VirtualNodeKind::SplitCone) {
+                for (const std::string &cn : vn.consumer_funcs) {
+                    cloned_consumers.insert(cn);
+                }
+            }
+        }
+    }
+    std::vector<int> worklist = {func_idx};
+
+    while (!worklist.empty()) {
+        int cur_idx = worklist.back();
+        worklist.pop_back();
+        const FuncNode &cur_node = dag.nodes[cur_idx];
+
+        for (const std::string &cons_name : cur_node.consumers) {
+            if (cur_idx == func_idx && cloned_consumers.count(cons_name) > 0) {
+                continue;
+            }
+            const FuncNode *cons_node = dag.find_node(cons_name);
+            if (!cons_node) {
+                continue;
+            }
+            int cons_idx = cons_node->topo_index;
+            if (cons_name == orig_name) {
+                // Self-reads in update stages belong to `produce orig_name` itself.
+                continue;
+            }
+            if (cons_idx >= 0 && cons_idx < static_cast<int>(tree.funcs.size()) &&
+                tree.funcs[cons_idx].placement == PlacementKind::ComputeInline) {
+                if (visited_inlined.insert(cons_idx).second) {
+                    worklist.push_back(cons_idx);
+                }
+                continue;
+            }
+
+            bool matched_edge = false;
+            for (const EdgeFootprint &edge : cons_node->incoming_edges) {
+                if (edge.producer_name == cur_node.name) {
+                    matched_edge = true;
+                    std::pair<int, int> key{cons_idx, edge.consumer_stage};
+                    if (seen_sites.insert(key).second) {
+                        sites.push_back(key);
+                    }
+                }
+            }
+            if (!matched_edge) {
+                std::pair<int, int> key{cons_idx, 0};
+                if (seen_sites.insert(key).second) {
+                    sites.push_back(key);
+                }
+            }
+        }
+    }
+
+    return sites;
+}
+
+std::vector<ScopeEntry> longest_common_scope_prefix(const std::vector<std::vector<ScopeEntry>> &paths) {
+    if (paths.empty()) {
+        return {};
+    }
+    std::vector<ScopeEntry> prefix = paths[0];
+    for (size_t i = 1; i < paths.size(); ++i) {
+        size_t len = (std::min)(prefix.size(), paths[i].size());
+        size_t match = 0;
+        while (match < len && prefix[match] == paths[i][match]) {
+            ++match;
+        }
+        prefix.resize(match);
+        if (prefix.empty()) {
+            break;
+        }
+    }
+    return prefix;
+}
 
 namespace {
 

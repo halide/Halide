@@ -1,5 +1,6 @@
 #include "Placement.h"
 
+#include "FuncQueries.h"
 #include "Fusion.h"
 #include "GuardSynthesizer.h"
 #include "HardwareModel.h"

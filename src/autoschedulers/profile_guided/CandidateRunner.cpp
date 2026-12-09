@@ -4,8 +4,8 @@
 #include "SandboxedRunner.h"
 
 #include "ASLog.h"
+#include "FuncQueries.h"
 #include "HardwareModel.h"
-#include "Helpers.h"
 #include "PipelineIO.h"
 #include "ProcessUtil.h"
 #include "WorkerRequest.h"

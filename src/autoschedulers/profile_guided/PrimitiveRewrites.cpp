@@ -1,5 +1,6 @@
 #include "PrimitiveRewrites.h"
 
+#include "FuncQueries.h"
 #include "GuardSynthesizer.h"
 #include "RecomputeOrStore.h"
 #include "ScheduleState.h"

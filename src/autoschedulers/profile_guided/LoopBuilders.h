@@ -6,7 +6,10 @@
 // names come from `make_unique_var`, so callers must keep the same prefixes and call order to
 // keep generated schedules stable.
 
-#include "Helpers.h"
+#include "FuncQueries.h"
+#include "HardwareProfile.h"
+#include "ScheduleTree.h"
+#include "TuningConfig.h"
 
 #include <algorithm>
 #include <cmath>

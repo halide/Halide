@@ -4,8 +4,8 @@
 // Declarations shared by the Pruner implementation files (Pruner, PrunerFootprint,
 // PrunerCapacityRules, TlbRepair, PrunerRoofline, CandidateRanking). Not a public interface.
 
+#include "FuncQueries.h"
 #include "HardwareModel.h"
-#include "Helpers.h"
 #include "Pruner.h"
 
 #include <cstdint>

@@ -1,5 +1,6 @@
 #include "Pruner.h"
 
+#include "FuncQueries.h"
 #include "PrunerInternal.h"
 
 #include <cstddef>

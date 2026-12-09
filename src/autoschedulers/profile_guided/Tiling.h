@@ -1,7 +1,12 @@
 #ifndef HALIDE_PROFILE_GUIDED_TILING_H
 #define HALIDE_PROFILE_GUIDED_TILING_H
 
-#include "Helpers.h"
+#include "Analyzer.h"
+#include "CandidateConfig.h"
+#include "HardwareProfile.h"
+#include "ProxyTrace.h"
+#include "ScheduleTree.h"
+#include "TuningConfig.h"
 
 namespace Halide {
 namespace Internal {
@@ -22,6 +27,16 @@ void apply_stage_schedules(FuncScheduleSpec &spec,
                            const GPUCandidateConfig &gpu_cfg,
                            const GrammarTuningConfig &gtune = GrammarTuningConfig{},
                            const std::vector<int64_t> *compute_box_extents = nullptr);
+
+// Tail strategy for splitting a loop by `factor`: `ShiftInwards` for a pure CPU stage whose safe
+// extent holds at least two full blocks (and not a parallel outer loop under a sanitizer),
+// otherwise `GuardWithIf`.
+TailStrategy select_tail_strategy(int stage_index,
+                                  bool is_rvar,
+                                  int64_t safe_extent,
+                                  int factor,
+                                  const Target &target,
+                                  bool outer_is_parallel);
 
 }  // namespace ProfileGuided
 }  // namespace Autoscheduler

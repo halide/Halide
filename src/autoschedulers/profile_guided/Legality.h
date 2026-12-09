@@ -1,7 +1,11 @@
 #ifndef HALIDE_PROFILE_GUIDED_LEGALITY_H
 #define HALIDE_PROFILE_GUIDED_LEGALITY_H
 
-#include "Helpers.h"
+#include "Analyzer.h"
+#include "HardwareProfile.h"
+#include "ProxyTrace.h"
+#include "ScheduleTree.h"
+#include "TuningConfig.h"
 
 namespace Halide {
 namespace Internal {

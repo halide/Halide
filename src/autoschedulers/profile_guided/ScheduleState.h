@@ -6,7 +6,6 @@
 
 #include "Analyzer.h"
 #include "HardwareModel.h"
-#include "Helpers.h"
 #include "ProxyTrace.h"
 #include "ScheduleTree.h"
 
@@ -21,6 +20,51 @@ namespace Halide {
 namespace Internal {
 namespace Autoscheduler {
 namespace ProfileGuided {
+
+// Loop simulation: replays a stage's splits, fuses, reorders, and bindings to recover its loop
+// nest, innermost first.
+
+struct SimulatedLoop {
+    std::string var;
+    bool is_rvar = false;
+    bool constant_extent = false;
+    int rvar_ordinal = -1;
+    std::string origin_rvar;
+    int64_t step_extent = 1;
+    int64_t total_extent_est = 1;
+    LoopAnnotation annotation = LoopAnnotation::Serial;
+};
+
+struct SimulatedStage {
+    bool valid = true;
+    std::vector<SimulatedLoop> inner_to_outer;
+};
+
+struct ScopeEntry {
+    std::string func_name;
+    std::string var_name;
+    LoopAnnotation annotation = LoopAnnotation::Serial;
+    bool is_rvar = false;
+    std::string origin_rvar;
+    int64_t step_extent = 1;
+    int64_t trip_count_est = 1;
+
+    bool operator==(const ScopeEntry &other) const {
+        return func_name == other.func_name &&
+               var_name == other.var_name &&
+               annotation == other.annotation &&
+               is_rvar == other.is_rvar;
+    }
+};
+
+SimulatedStage simulate_stage_loops(const FuncNode &node,
+                                    const TraceReport *trace,
+                                    const StageScheduleSpec &spec);
+bool is_parallel_like_annotation(LoopAnnotation a);
+std::vector<std::pair<int, int>> collect_effective_read_sites(const FuncGraphInfo &dag,
+                                                              const ScheduleTree &tree,
+                                                              int func_idx);
+std::vector<ScopeEntry> longest_common_scope_prefix(const std::vector<std::vector<ScopeEntry>> &paths);
 
 // Per-iteration extent of every root pure dimension and RVar of `node`'s stage `st` inside one
 // iteration of loop `at_var` (derived from `simulate_stage_loops` across splits and fuses).

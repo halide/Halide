@@ -1,7 +1,7 @@
 #include "Fusion.h"
 
+#include "FuncQueries.h"
 #include "HardwareModel.h"
-#include "Helpers.h"
 #include "SaturatingMath.h"
 
 #include <algorithm>
