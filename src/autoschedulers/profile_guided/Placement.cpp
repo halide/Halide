@@ -124,29 +124,7 @@ void record_simulated_stage_scopes(PlacementState &state,
                                    const FuncScheduleSpec &spec,
                                    const TraceReport *trace,
                                    const std::vector<ScopeEntry> &enclosing_prefix) {
-    const int n_st = num_func_stages(node);
-    state.stage_scopes[idx].assign((std::max)(1, n_st), enclosing_prefix);
-    for (int s = 0; s < n_st; ++s) {
-        StageScheduleSpec empty_s;
-        empty_s.stage_index = s;
-        const StageScheduleSpec *s_ptr = &empty_s;
-        for (const StageScheduleSpec &cand_s : spec.stages) {
-            if (cand_s.stage_index == s) {
-                s_ptr = &cand_s;
-                break;
-            }
-        }
-        SimulatedStage sim = simulate_stage_loops(node, trace, *s_ptr);
-        std::vector<ScopeEntry> path = enclosing_prefix;
-        if (sim.valid) {
-            for (int k = static_cast<int>(sim.inner_to_outer.size()) - 1; k >= 0; --k) {
-                const SimulatedLoop &sl = sim.inner_to_outer[k];
-                path.push_back({node.name, sl.var, sl.annotation,
-                                sl.is_rvar, sl.origin_rvar, sl.step_extent, sl.total_extent_est});
-            }
-        }
-        state.stage_scopes[idx][s] = std::move(path);
-    }
+    state.stage_scopes[idx] = build_stage_scope_paths(node, spec, trace, enclosing_prefix);
 }
 
 // Initializes per-task tile, base-strip, and single-scanline (`yi`) box extents for a

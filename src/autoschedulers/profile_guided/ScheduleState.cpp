@@ -132,6 +132,103 @@ std::optional<LoopFootprint> compute_loop_footprint(const FuncNode &node,
     return fp;
 }
 
+const StageScheduleSpec *find_stage_spec(const FuncScheduleSpec &spec, int stage_index) {
+    for (const StageScheduleSpec &st : spec.stages) {
+        if (st.stage_index == stage_index) {
+            return &st;
+        }
+    }
+    return nullptr;
+}
+
+StageScheduleSpec *find_stage_spec(FuncScheduleSpec &spec, int stage_index) {
+    for (StageScheduleSpec &st : spec.stages) {
+        if (st.stage_index == stage_index) {
+            return &st;
+        }
+    }
+    return nullptr;
+}
+
+SimulatedStage simulate_func_stage(const FuncNode &node,
+                                   const TraceReport *trace,
+                                   const FuncScheduleSpec &spec,
+                                   int stage_index) {
+    if (const StageScheduleSpec *st = find_stage_spec(spec, stage_index)) {
+        return simulate_stage_loops(node, trace, *st);
+    }
+    StageScheduleSpec default_stage;
+    default_stage.stage_index = stage_index;
+    return simulate_stage_loops(node, trace, default_stage);
+}
+
+std::vector<ScopeEntry> stage_scope_path(const FuncNode &node,
+                                         const SimulatedStage &sim,
+                                         const std::vector<ScopeEntry> &enclosing_prefix) {
+    std::vector<ScopeEntry> path = enclosing_prefix;
+    if (sim.valid) {
+        for (int k = static_cast<int>(sim.inner_to_outer.size()) - 1; k >= 0; --k) {
+            const SimulatedLoop &sl = sim.inner_to_outer[k];
+            path.push_back({node.name, sl.var, sl.annotation,
+                            sl.is_rvar, sl.origin_rvar, sl.step_extent, sl.total_extent_est});
+        }
+    }
+    return path;
+}
+
+std::vector<std::vector<ScopeEntry>> build_stage_scope_paths(const FuncNode &node,
+                                                             const FuncScheduleSpec &spec,
+                                                             const TraceReport *trace,
+                                                             const std::vector<ScopeEntry> &enclosing_prefix) {
+    const int n_st = num_func_stages(node);
+    std::vector<std::vector<ScopeEntry>> paths((std::max)(1, n_st), enclosing_prefix);
+    for (int s = 0; s < n_st; ++s) {
+        paths[s] = stage_scope_path(node, simulate_func_stage(node, trace, spec, s), enclosing_prefix);
+    }
+    return paths;
+}
+
+std::vector<int64_t> required_producer_box_at(const FuncGraphInfo &dag,
+                                              const TraceReport *trace,
+                                              const FuncNode &producer,
+                                              const FuncNode &anchor,
+                                              const FuncScheduleSpec &anchor_spec,
+                                              const std::string &at_var) {
+    std::vector<int64_t> required;
+    for (const StageScheduleSpec &ast : anchor_spec.stages) {
+        std::optional<LoopFootprint> fp = compute_loop_footprint(anchor, trace, ast, at_var);
+        if (!fp.has_value()) {
+            continue;
+        }
+        std::vector<int64_t> box = compute_exact_producer_box_extents(
+            dag, producer, anchor, fp->pure_box, &fp->rvar_slices);
+        required.resize((std::max)(required.size(), box.size()), 0);
+        for (size_t d = 0; d < box.size(); ++d) {
+            required[d] = (std::max)(required[d], box[d]);
+        }
+    }
+    return required;
+}
+
+void drop_uncovering_bounds(std::vector<BoundExtentSpec> &bounds,
+                            const FuncNode &node,
+                            const std::vector<int64_t> &required) {
+    std::vector<BoundExtentSpec> kept;
+    for (const BoundExtentSpec &be : bounds) {
+        bool covers = true;
+        for (size_t d = 0; d < node.root_bounds.size() && d < required.size(); ++d) {
+            if (node.root_bounds[d].var == be.dim_var) {
+                covers = (be.extent >= required[d]);
+                break;
+            }
+        }
+        if (covers) {
+            kept.push_back(be);
+        }
+    }
+    bounds = std::move(kept);
+}
+
 StageLoopMetadata compute_stage_loop_metadata(const FuncNode &node,
                                               const FuncScheduleSpec &spec,
                                               size_t stage_idx,
@@ -351,32 +448,15 @@ ScheduleDiagnosis analyze_schedule_state(const FuncGraphInfo &dag,
         }
 
         for (int s = 0; s < n_st; ++s) {
-            StageScheduleSpec empty_s;
-            empty_s.stage_index = s;
-            const StageScheduleSpec *s_ptr = &empty_s;
-            for (const StageScheduleSpec &cand_s : spec.stages) {
-                if (cand_s.stage_index == s) {
-                    s_ptr = &cand_s;
-                    break;
-                }
-            }
-            SimulatedStage sim = simulate_stage_loops(node, trace, *s_ptr);
+            SimulatedStage sim = simulate_func_stage(node, trace, spec, s);
             if (!sim.valid && spec.placement != PlacementKind::ComputeInline && active_set.count(i) > 0) {
                 diag.legal = false;
                 if (diag.reject_reason.empty()) {
                     diag.reject_reason = "invalid_stage_loops:" + node.name;
                 }
             }
-            std::vector<ScopeEntry> path = enclosing_prefix;
-            if (sim.valid) {
-                for (int k = static_cast<int>(sim.inner_to_outer.size()) - 1; k >= 0; --k) {
-                    const SimulatedLoop &sl = sim.inner_to_outer[k];
-                    path.push_back({node.name, sl.var, sl.annotation,
-                                    sl.is_rvar, sl.origin_rvar, sl.step_extent, sl.total_extent_est});
-                }
-            }
+            fs.scope_paths[static_cast<size_t>(s)] = stage_scope_path(node, sim, enclosing_prefix);
             fs.stages[static_cast<size_t>(s)] = std::move(sim);
-            fs.scope_paths[static_cast<size_t>(s)] = std::move(path);
         }
 
         // Compute exact box extents & evaluation multiplier.
@@ -394,19 +474,10 @@ ScheduleDiagnosis analyze_schedule_state(const FuncGraphInfo &dag,
                    !spec.compute_at_func.empty()) {
             const FuncNode *anchor = dag.find_node(spec.compute_at_func);
             if (anchor != nullptr && anchor->topo_index >= 0 && anchor->topo_index < static_cast<int>(n)) {
-                const FuncScheduleSpec &anc_spec = tree.funcs[static_cast<size_t>(anchor->topo_index)];
-                std::vector<int64_t> req_box;
+                std::vector<int64_t> req_box = required_producer_box_at(
+                    dag, trace, node, *anchor, tree.funcs[static_cast<size_t>(anchor->topo_index)],
+                    spec.compute_at_var);
                 uint64_t site_trips = 1;
-                for (const StageScheduleSpec &ast : anc_spec.stages) {
-                    if (auto fp = compute_loop_footprint(*anchor, trace, ast, spec.compute_at_var)) {
-                        std::vector<int64_t> b = compute_exact_producer_box_extents(
-                            dag, node, *anchor, fp->pure_box, &fp->rvar_slices);
-                        req_box.resize(std::max(req_box.size(), b.size()), 0);
-                        for (size_t d = 0; d < b.size(); ++d) {
-                            req_box[d] = std::max(req_box[d], b[d]);
-                        }
-                    }
-                }
                 for (const auto &p : diag.funcs[static_cast<size_t>(anchor->topo_index)].scope_paths) {
                     for (const ScopeEntry &se : p) {
                         site_trips = saturating_mul_u64_half_max(site_trips, static_cast<uint64_t>(std::max<int64_t>(1, se.trip_count_est)));

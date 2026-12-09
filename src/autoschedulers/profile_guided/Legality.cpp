@@ -75,37 +75,11 @@ void drop_bounds_not_covering_compute_site(ScheduleTree &tree,
 
         // Union of the producer's required box over every anchor stage that owns the loop; read
         // sites in other Funcs nested inside the anchor are not modeled, so their bounds are kept.
-        std::vector<int64_t> required;
-        for (const StageScheduleSpec &ast : tree.funcs[anchor->topo_index].stages) {
-            std::optional<LoopFootprint> fp = compute_loop_footprint(*anchor, trace, ast, spec.compute_at_var);
-            if (!fp.has_value()) {
-                continue;
-            }
-            std::vector<int64_t> box = compute_exact_producer_box_extents(
-                dag, node, *anchor, fp->pure_box, &fp->rvar_slices);
-            required.resize((std::max)(required.size(), box.size()), 0);
-            for (size_t d = 0; d < box.size(); ++d) {
-                required[d] = (std::max)(required[d], box[d]);
-            }
+        const std::vector<int64_t> required = required_producer_box_at(
+            dag, trace, node, *anchor, tree.funcs[anchor->topo_index], spec.compute_at_var);
+        if (!required.empty()) {
+            drop_uncovering_bounds(spec.bound_extents, node, required);
         }
-        if (required.empty()) {
-            continue;
-        }
-
-        std::vector<BoundExtentSpec> kept;
-        for (const BoundExtentSpec &be : spec.bound_extents) {
-            bool covers = true;
-            for (size_t d = 0; d < node.root_bounds.size() && d < required.size(); ++d) {
-                if (node.root_bounds[d].var == be.dim_var) {
-                    covers = (be.extent >= required[d]);
-                    break;
-                }
-            }
-            if (covers) {
-                kept.push_back(be);
-            }
-        }
-        spec.bound_extents = std::move(kept);
     }
 
     // Also validate `WrapEdge` register-staging `bound_extents` (`vn.bound_extents`) against the
@@ -128,36 +102,11 @@ void drop_bounds_not_covering_compute_site(ScheduleTree &tree,
                 cons->topo_index >= static_cast<int>(tree.funcs.size())) {
                 continue;
             }
-            std::vector<int64_t> required;
-            for (const StageScheduleSpec &cst : tree.funcs[cons->topo_index].stages) {
-                std::optional<LoopFootprint> fp = compute_loop_footprint(*cons, trace, cst, vn.reg_compute_at_var);
-                if (!fp.has_value()) {
-                    continue;
-                }
-                std::vector<int64_t> box = compute_exact_producer_box_extents(
-                    dag, node, *cons, fp->pure_box, &fp->rvar_slices);
-                required.resize((std::max)(required.size(), box.size()), 0);
-                for (size_t d = 0; d < box.size(); ++d) {
-                    required[d] = (std::max)(required[d], box[d]);
-                }
+            const std::vector<int64_t> required = required_producer_box_at(
+                dag, trace, node, *cons, tree.funcs[cons->topo_index], vn.reg_compute_at_var);
+            if (!required.empty()) {
+                drop_uncovering_bounds(vn.bound_extents, node, required);
             }
-            if (required.empty()) {
-                continue;
-            }
-            std::vector<BoundExtentSpec> kept_vn_be;
-            for (const BoundExtentSpec &be : vn.bound_extents) {
-                bool covers = true;
-                for (size_t d = 0; d < node.root_bounds.size() && d < required.size(); ++d) {
-                    if (node.root_bounds[d].var == be.dim_var) {
-                        covers = (be.extent >= required[d]);
-                        break;
-                    }
-                }
-                if (covers) {
-                    kept_vn_be.push_back(be);
-                }
-            }
-            vn.bound_extents = std::move(kept_vn_be);
         }
     }
 }
@@ -621,28 +570,7 @@ void validate_or_rebuild_func_stages(const FuncNode &node,
     spec.tile_y = (std::max)(1, spec.tile_y);
     spec.unroll_factor = (std::max)(1, spec.unroll_factor);
 
-    out_scopes.assign((std::max)(1, n_st), enclosing_prefix);
-    for (int s = 0; s < n_st; ++s) {
-        StageScheduleSpec empty_s;
-        empty_s.stage_index = s;
-        const StageScheduleSpec *s_ptr = &empty_s;
-        for (const StageScheduleSpec &cand_s : spec.stages) {
-            if (cand_s.stage_index == s) {
-                s_ptr = &cand_s;
-                break;
-            }
-        }
-        SimulatedStage sim = simulate_stage_loops(node, trace, *s_ptr);
-        std::vector<ScopeEntry> path = enclosing_prefix;
-        if (sim.valid) {
-            for (int k = static_cast<int>(sim.inner_to_outer.size()) - 1; k >= 0; --k) {
-                const SimulatedLoop &sl = sim.inner_to_outer[k];
-                path.push_back({node.name, sl.var, sl.annotation,
-                                sl.is_rvar, sl.origin_rvar, sl.step_extent, sl.total_extent_est});
-            }
-        }
-        out_scopes[s] = std::move(path);
-    }
+    out_scopes = build_stage_scope_paths(node, spec, trace, enclosing_prefix);
 }
 
 // Verifies that `sa`'s `compute_with` target exists, shares placement, is single-stage,
@@ -1105,17 +1033,10 @@ void apply_hardware_binding_and_legality(ScheduleTree &tree,
                         int64_t req_ext0 = 0;
                         if (anc_n && anc_n->topo_index >= 0 &&
                             anc_n->topo_index < static_cast<int>(tree.funcs.size())) {
-                            for (const StageScheduleSpec &ast : tree.funcs[anc_n->topo_index].stages) {
-                                std::optional<LoopFootprint> fp =
-                                    compute_loop_footprint(*anc_n, trace, ast, vn.compute_at_var);
-                                if (!fp.has_value()) {
-                                    continue;
-                                }
-                                std::vector<int64_t> box = compute_exact_producer_box_extents(
-                                    dag, dag.nodes[i], *anc_n, fp->pure_box, &fp->rvar_slices);
-                                if (!box.empty()) {
-                                    req_ext0 = (std::max)(req_ext0, box[0]);
-                                }
+                            const std::vector<int64_t> required = required_producer_box_at(
+                                dag, trace, dag.nodes[i], *anc_n, tree.funcs[anc_n->topo_index], vn.compute_at_var);
+                            if (!required.empty()) {
+                                req_ext0 = required[0];
                             }
                         }
                         const int64_t need0 = static_cast<int64_t>((std::max)(2, vn.bx)) *

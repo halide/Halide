@@ -2,6 +2,7 @@
 
 #include "GuardSynthesizer.h"
 #include "RecomputeOrStore.h"
+#include "ScheduleState.h"
 
 #include <algorithm>
 
@@ -221,13 +222,7 @@ bool prim_factor_reduction(ScheduleTree &tree,
     if (!assoc.associative) {
         return false;
     }
-    StageScheduleSpec *target_st = nullptr;
-    for (StageScheduleSpec &st : spec.stages) {
-        if (st.stage_index == stage_idx) {
-            target_st = &st;
-            break;
-        }
-    }
+    StageScheduleSpec *target_st = find_stage_spec(spec, stage_idx);
     if (target_st == nullptr) {
         spec.stages.push_back(StageScheduleSpec{stage_idx});
         target_st = &spec.stages.back();

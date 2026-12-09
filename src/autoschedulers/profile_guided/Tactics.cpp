@@ -5,6 +5,7 @@
 #include "Legality.h"
 #include "RecomputeOrStore.h"
 #include "Reduction.h"
+#include "ScheduleState.h"
 #include "Tiling.h"
 #include "WorkModel.h"
 
@@ -759,13 +760,7 @@ private:
         if (!orig) {
             return;
         }
-        const StageScheduleSpec *orig_st = nullptr;
-        for (const StageScheduleSpec &st : orig->stages) {
-            if (st.stage_index == sa.stage_index) {
-                orig_st = &st;
-                break;
-            }
-        }
+        const StageScheduleSpec *orig_st = find_stage_spec(*orig, sa.stage_index);
         if (!orig_st || orig_st->rfactor.enabled || orig_st->use_atomic ||
             !orig_st->sme_streaming_var.empty()) {
             return;

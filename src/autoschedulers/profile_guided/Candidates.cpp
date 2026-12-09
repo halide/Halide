@@ -6,6 +6,7 @@
 #include "Legality.h"
 #include "Placement.h"
 #include "Reduction.h"
+#include "ScheduleState.h"
 #include "Tactics.h"
 #include "Tiling.h"
 
@@ -988,16 +989,7 @@ bool has_valid_grafted_compute_at_target(const FuncGraphInfo &dag,
     bool found_store = (spec.placement != PlacementKind::StoreAtComputeAt);
     const int n_st = num_func_stages(*target_node);
     for (int s = 0; s < n_st; ++s) {
-        StageScheduleSpec empty_s;
-        empty_s.stage_index = s;
-        const StageScheduleSpec *s_ptr = &empty_s;
-        for (const StageScheduleSpec &cs : tspec.stages) {
-            if (cs.stage_index == s) {
-                s_ptr = &cs;
-                break;
-            }
-        }
-        SimulatedStage sim = simulate_stage_loops(*target_node, nullptr, *s_ptr);
+        SimulatedStage sim = simulate_func_stage(*target_node, nullptr, tspec, s);
         for (const SimulatedLoop &sl : sim.inner_to_outer) {
             if (sl.var == spec.compute_at_var) {
                 found_comp = true;

@@ -34,6 +34,45 @@ std::optional<LoopFootprint> compute_loop_footprint(const FuncNode &node,
                                                     const StageScheduleSpec &st,
                                                     const std::string &at_var);
 
+// The schedule of stage `stage_index` in `spec`, or nullptr if `spec` leaves it unscheduled.
+const StageScheduleSpec *find_stage_spec(const FuncScheduleSpec &spec, int stage_index);
+StageScheduleSpec *find_stage_spec(FuncScheduleSpec &spec, int stage_index);
+
+// Simulates stage `stage_index` of `node` under `spec` (an unscheduled stage uses the default
+// `StageScheduleSpec`).
+SimulatedStage simulate_func_stage(const FuncNode &node,
+                                   const TraceReport *trace,
+                                   const FuncScheduleSpec &spec,
+                                   int stage_index);
+
+// Outer-to-inner scope path of one simulated stage: `enclosing_prefix` followed by `sim`'s loops
+// (just `enclosing_prefix` if `sim` is invalid).
+std::vector<ScopeEntry> stage_scope_path(const FuncNode &node,
+                                         const SimulatedStage &sim,
+                                         const std::vector<ScopeEntry> &enclosing_prefix);
+
+// `stage_scope_path` for every stage of `node` under `spec`. Always returns at least one path; a
+// Func with no stages gets a single path equal to `enclosing_prefix`.
+std::vector<std::vector<ScopeEntry>> build_stage_scope_paths(const FuncNode &node,
+                                                             const FuncScheduleSpec &spec,
+                                                             const TraceReport *trace,
+                                                             const std::vector<ScopeEntry> &enclosing_prefix);
+
+// Per-dimension max of `producer`'s required box over every stage of `anchor` (scheduled by
+// `anchor_spec`) at one iteration of loop `at_var`; empty if no stage of `anchor` has that loop.
+std::vector<int64_t> required_producer_box_at(const FuncGraphInfo &dag,
+                                              const TraceReport *trace,
+                                              const FuncNode &producer,
+                                              const FuncNode &anchor,
+                                              const FuncScheduleSpec &anchor_spec,
+                                              const std::string &at_var);
+
+// Removes every bound in `bounds` on a dimension of `node` whose extent is smaller than
+// `required` along that dimension.
+void drop_uncovering_bounds(std::vector<BoundExtentSpec> &bounds,
+                            const FuncNode &node,
+                            const std::vector<int64_t> &required);
+
 // Unified loop-variable extent & origin-dimension propagation across `StageScheduleSpec` splits
 // and fuses (shared by `Pruner` capacity checks and `ScheduleExplainer` annotations).
 struct StageLoopMetadata {
