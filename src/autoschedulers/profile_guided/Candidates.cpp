@@ -545,8 +545,7 @@ void enumerate_cpu_subgraph_candidates(const FuncGraphInfo &dag,
         // For compact <=2-subgraph CPU pipelines (<10 nodes), Phase 3a compiles `.specialize()`
         // fast paths directly; attach synthesized buffer/scalar guards onto priority candidates
         // so sub-ms CPU kernels do not depend on Phase 4 budget to discover them.
-        if (priority && !hw_model.caps.is_gpu &&
-            dag.subgraphs.size() <= 2 && dag.nodes.size() < 10) {
+        if (priority && dag.subgraphs.size() <= 2 && dag.nodes.size() < 10) {
             ScheduleTree guarded = cand;
             synthesize_fast_path_guards(guarded, dag, gtune);
             if (guarded.structural_hash() != cand.structural_hash()) {
@@ -1136,6 +1135,9 @@ std::vector<ScheduleTree> enumerate_subgraph_candidates(const FuncGraphInfo &dag
             TacticalContext{dag, trace_ptr, target, hw_model, tuning}.with_baseline(&baseline);
         int tactic_inserted = 0;
         for (const ScheduleTree &seed_cand : tactic_seeds) {
+            if (tactic_inserted >= kMaxTacticInsertions) {
+                break;
+            }
             std::vector<ScheduleMove> moves =
                 TacticRegistry::default_registry().propose_moves(tctx, seed_cand);
             for (ScheduleMove &mv : moves) {
