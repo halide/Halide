@@ -32,6 +32,31 @@ bool json_read_nonneg_double(const std::map<std::string, JsonValue> &obj,
     return true;
 }
 
+// Parses a `search.engine` JSON value into `SearchEngine`, raising `user_error` on unknown strings.
+SearchEngine parse_search_engine(const JsonValue &se) {
+    user_assert(se.type == JsonType::String) << kLabel << ": 'search.engine' must be a string\n";
+    const std::string &sv = se.str_val;
+    if (sv == "legacy") {
+        return SearchEngine::Legacy;
+    }
+    if (sv == "groups") {
+        return SearchEngine::Groups;
+    }
+    user_error << kLabel << ": unknown search.engine '" << sv
+               << "' (expected 'legacy' or 'groups')\n";
+    return SearchEngine::Legacy;
+}
+
+const char *search_engine_to_string(SearchEngine eng) {
+    switch (eng) {
+    case SearchEngine::Legacy:
+        return "legacy";
+    case SearchEngine::Groups:
+        return "groups";
+    }
+    return "legacy";
+}
+
 // Parses a `search.surrogate_mode` JSON value into `SurrogateMode`, raising `user_error` on unknown strings.
 SurrogateMode parse_surrogate_mode(const JsonValue &sm) {
     user_assert(sm.type == JsonType::String) << kLabel << ": 'search.surrogate_mode' must be a string\n";
@@ -68,24 +93,28 @@ const char *surrogate_mode_to_string(SurrogateMode mode) {
     return "hybrid";
 }
 
-// Applies optional `"dag"` JSON overrides into `*out`.
-void parse_dag_tuning(const std::map<std::string, JsonValue> &dag, DAGTuningConfig *out) {
-    json_read_int(dag, "dag", "default_spatial_extent", 1, &out->default_spatial_extent, kLabel);
-    json_read_int(dag, "dag", "default_channel_extent", 1, &out->default_channel_extent, kLabel);
-    json_read_int(dag, "dag", "default_batch_extent", 1, &out->default_batch_extent, kLabel);
-    json_read_int(dag, "dag", "default_high_dim_extent", 1, &out->default_high_dim_extent, kLabel);
-    json_read_int(dag, "dag", "small_let_unfold_max_nodes", 1, &out->small_let_unfold_max_nodes, kLabel);
-    json_read_int(dag, "dag", "value_bounds_max_dag_nodes", 1, &out->value_bounds_max_dag_nodes, kLabel);
-    json_read_int(dag, "dag", "large_reduction_min_rdom_extent", 1, &out->large_reduction_min_rdom_extent, kLabel);
-    json_read_int(dag, "dag", "multiscale_min_pyramid_depth", 1, &out->multiscale_min_pyramid_depth, kLabel);
-    json_read_int(dag, "dag", "multiscale_min_cut_bytes", 0, &out->multiscale_min_cut_bytes, kLabel);
-    json_read_nonneg_double(dag, "dag", "multiscale_l2_fit_fraction", &out->multiscale_l2_fit_fraction);
-    json_read_int(dag, "dag", "tiny_invariant_table_max_points", 0, &out->tiny_invariant_table_max_points, kLabel);
-    json_read_int(dag, "dag", "tiny_table_consumer_ratio", 1, &out->tiny_table_consumer_ratio, kLabel);
-    json_read_int(dag, "dag", "large_dag_node_threshold", 1, &out->large_dag_node_threshold, kLabel);
-    json_read_int(dag, "dag", "shared_helper_inline_max_ops", 0, &out->shared_helper_inline_max_ops, kLabel);
-    json_read_int(dag, "dag", "max_phase_lcm_period", 1, &out->max_phase_lcm_period, kLabel);
-    json_read_positive_double(dag, "dag", "sublinear_probe_max_growth_ratio", &out->sublinear_probe_max_growth_ratio, kLabel);
+// Applies optional `"func_graph"` (or legacy `"dag"`) JSON overrides into `*out`.
+void parse_func_graph_tuning(const std::map<std::string, JsonValue> &fg,
+                             const char *sec_name,
+                             FuncGraphTuningConfig *out) {
+    json_read_int(fg, sec_name, "default_spatial_extent", 1, &out->default_spatial_extent, kLabel);
+    json_read_int(fg, sec_name, "default_channel_extent", 1, &out->default_channel_extent, kLabel);
+    json_read_int(fg, sec_name, "default_batch_extent", 1, &out->default_batch_extent, kLabel);
+    json_read_int(fg, sec_name, "default_high_dim_extent", 1, &out->default_high_dim_extent, kLabel);
+    json_read_int(fg, sec_name, "small_let_unfold_max_nodes", 1, &out->small_let_unfold_max_nodes, kLabel);
+    json_read_int(fg, sec_name, "value_bounds_max_dag_nodes", 1, &out->value_bounds_max_func_graph_nodes, kLabel);
+    json_read_int(fg, sec_name, "value_bounds_max_func_graph_nodes", 1, &out->value_bounds_max_func_graph_nodes, kLabel);
+    json_read_int(fg, sec_name, "large_reduction_min_rdom_extent", 1, &out->large_reduction_min_rdom_extent, kLabel);
+    json_read_int(fg, sec_name, "multiscale_min_pyramid_depth", 1, &out->multiscale_min_pyramid_depth, kLabel);
+    json_read_int(fg, sec_name, "multiscale_min_cut_bytes", 0, &out->multiscale_min_cut_bytes, kLabel);
+    json_read_nonneg_double(fg, sec_name, "multiscale_l2_fit_fraction", &out->multiscale_l2_fit_fraction);
+    json_read_int(fg, sec_name, "tiny_invariant_table_max_points", 0, &out->tiny_invariant_table_max_points, kLabel);
+    json_read_int(fg, sec_name, "tiny_table_consumer_ratio", 1, &out->tiny_table_consumer_ratio, kLabel);
+    json_read_int(fg, sec_name, "large_dag_node_threshold", 1, &out->large_func_graph_node_threshold, kLabel);
+    json_read_int(fg, sec_name, "large_func_graph_node_threshold", 1, &out->large_func_graph_node_threshold, kLabel);
+    json_read_int(fg, sec_name, "shared_helper_inline_max_ops", 0, &out->shared_helper_inline_max_ops, kLabel);
+    json_read_int(fg, sec_name, "max_phase_lcm_period", 1, &out->max_phase_lcm_period, kLabel);
+    json_read_positive_double(fg, sec_name, "sublinear_probe_max_growth_ratio", &out->sublinear_probe_max_growth_ratio, kLabel);
 }
 
 // Applies optional `"grammar"` JSON overrides into `*out`.
@@ -179,6 +208,9 @@ void parse_pruner_tuning(const std::map<std::string, JsonValue> &pr, PrunerTunin
 
 // Applies optional `"search"` JSON overrides into `*out`.
 void parse_search_tuning(const std::map<std::string, JsonValue> &sr, SearchTuningConfig *out) {
+    if (auto it = sr.find("engine"); it != sr.end()) {
+        out->engine = parse_search_engine(it->second);
+    }
     json_read_int(sr, "search", "profiler_sleep_us", 10, &out->profiler_sleep_us, kLabel);
     json_read_nonneg_double(sr, "search", "llc_scrub_multiplier", &out->llc_scrub_multiplier);
     json_read_nonneg_double(sr, "search", "phase3_reserve_fraction", &out->phase3_reserve_fraction);
@@ -210,7 +242,8 @@ void parse_search_tuning(const std::map<std::string, JsonValue> &sr, SearchTunin
     json_read_positive_double(sr, "search", "gpu_timing_min_sec", &out->gpu_timing_min_sec, kLabel);
     json_read_int(sr, "search", "parallel_compile_workers", 0, &out->parallel_compile_workers, kLabel);
     json_read_bool(sr, "search", "enable_isolated_subgraph_eval", &out->enable_isolated_subgraph_eval, kLabel);
-    json_read_int(sr, "search", "isolated_subgraph_min_dag_nodes", 1, &out->isolated_subgraph_min_dag_nodes, kLabel);
+    json_read_int(sr, "search", "isolated_subgraph_min_dag_nodes", 1, &out->isolated_subgraph_min_func_graph_nodes, kLabel);
+    json_read_int(sr, "search", "isolated_subgraph_min_func_graph_nodes", 1, &out->isolated_subgraph_min_func_graph_nodes, kLabel);
 }
 
 }  // namespace
@@ -234,7 +267,10 @@ TuningConfig TuningConfig::parse_json(const std::string &json_str) {
 
     TuningConfig cfg;
     if (const auto *dag = json_find_object(root, "dag", kLabel)) {
-        parse_dag_tuning(*dag, &cfg.dag);
+        parse_func_graph_tuning(*dag, "dag", &cfg.func_graph);
+    }
+    if (const auto *fg = json_find_object(root, "func_graph", kLabel)) {
+        parse_func_graph_tuning(*fg, "func_graph", &cfg.func_graph);
     }
     if (const auto *gr = json_find_object(root, "grammar", kLabel)) {
         parse_grammar_tuning(*gr, &cfg.grammar);
@@ -251,23 +287,23 @@ TuningConfig TuningConfig::parse_json(const std::string &json_str) {
 std::string TuningConfig::to_json() const {
     std::ostringstream oss;
     oss << "{\n"
-        << "  \"dag\": {\n"
-        << "    \"default_spatial_extent\": " << dag.default_spatial_extent << ",\n"
-        << "    \"default_channel_extent\": " << dag.default_channel_extent << ",\n"
-        << "    \"default_batch_extent\": " << dag.default_batch_extent << ",\n"
-        << "    \"default_high_dim_extent\": " << dag.default_high_dim_extent << ",\n"
-        << "    \"small_let_unfold_max_nodes\": " << dag.small_let_unfold_max_nodes << ",\n"
-        << "    \"value_bounds_max_dag_nodes\": " << dag.value_bounds_max_dag_nodes << ",\n"
-        << "    \"large_reduction_min_rdom_extent\": " << dag.large_reduction_min_rdom_extent << ",\n"
-        << "    \"multiscale_min_pyramid_depth\": " << dag.multiscale_min_pyramid_depth << ",\n"
-        << "    \"multiscale_min_cut_bytes\": " << dag.multiscale_min_cut_bytes << ",\n"
-        << "    \"multiscale_l2_fit_fraction\": " << format_json_double(dag.multiscale_l2_fit_fraction) << ",\n"
-        << "    \"tiny_invariant_table_max_points\": " << dag.tiny_invariant_table_max_points << ",\n"
-        << "    \"tiny_table_consumer_ratio\": " << dag.tiny_table_consumer_ratio << ",\n"
-        << "    \"large_dag_node_threshold\": " << dag.large_dag_node_threshold << ",\n"
-        << "    \"shared_helper_inline_max_ops\": " << dag.shared_helper_inline_max_ops << ",\n"
-        << "    \"max_phase_lcm_period\": " << dag.max_phase_lcm_period << ",\n"
-        << "    \"sublinear_probe_max_growth_ratio\": " << format_json_double(dag.sublinear_probe_max_growth_ratio) << "\n"
+        << "  \"func_graph\": {\n"
+        << "    \"default_spatial_extent\": " << func_graph.default_spatial_extent << ",\n"
+        << "    \"default_channel_extent\": " << func_graph.default_channel_extent << ",\n"
+        << "    \"default_batch_extent\": " << func_graph.default_batch_extent << ",\n"
+        << "    \"default_high_dim_extent\": " << func_graph.default_high_dim_extent << ",\n"
+        << "    \"small_let_unfold_max_nodes\": " << func_graph.small_let_unfold_max_nodes << ",\n"
+        << "    \"value_bounds_max_func_graph_nodes\": " << func_graph.value_bounds_max_func_graph_nodes << ",\n"
+        << "    \"large_reduction_min_rdom_extent\": " << func_graph.large_reduction_min_rdom_extent << ",\n"
+        << "    \"multiscale_min_pyramid_depth\": " << func_graph.multiscale_min_pyramid_depth << ",\n"
+        << "    \"multiscale_min_cut_bytes\": " << func_graph.multiscale_min_cut_bytes << ",\n"
+        << "    \"multiscale_l2_fit_fraction\": " << format_json_double(func_graph.multiscale_l2_fit_fraction) << ",\n"
+        << "    \"tiny_invariant_table_max_points\": " << func_graph.tiny_invariant_table_max_points << ",\n"
+        << "    \"tiny_table_consumer_ratio\": " << func_graph.tiny_table_consumer_ratio << ",\n"
+        << "    \"large_func_graph_node_threshold\": " << func_graph.large_func_graph_node_threshold << ",\n"
+        << "    \"shared_helper_inline_max_ops\": " << func_graph.shared_helper_inline_max_ops << ",\n"
+        << "    \"max_phase_lcm_period\": " << func_graph.max_phase_lcm_period << ",\n"
+        << "    \"sublinear_probe_max_growth_ratio\": " << format_json_double(func_graph.sublinear_probe_max_growth_ratio) << "\n"
         << "  },\n"
         << "  \"grammar\": {\n"
         << "    \"max_inlined_ast_ops\": " << grammar.max_inlined_ast_ops << ",\n"
@@ -343,6 +379,7 @@ std::string TuningConfig::to_json() const {
         << "    \"tiny_serial_table_max_points\": " << pruner.tiny_serial_table_max_points << "\n"
         << "  },\n"
         << "  \"search\": {\n"
+        << "    \"engine\": \"" << search_engine_to_string(search.engine) << "\",\n"
         << "    \"profiler_sleep_us\": " << search.profiler_sleep_us << ",\n"
         << "    \"llc_scrub_multiplier\": " << format_json_double(search.llc_scrub_multiplier) << ",\n"
         << "    \"phase3_reserve_fraction\": " << format_json_double(search.phase3_reserve_fraction) << ",\n"
@@ -368,7 +405,7 @@ std::string TuningConfig::to_json() const {
         << "    \"gpu_timing_min_sec\": " << format_json_double(search.gpu_timing_min_sec) << ",\n"
         << "    \"parallel_compile_workers\": " << search.parallel_compile_workers << ",\n"
         << "    \"enable_isolated_subgraph_eval\": " << (search.enable_isolated_subgraph_eval ? "true" : "false") << ",\n"
-        << "    \"isolated_subgraph_min_dag_nodes\": " << search.isolated_subgraph_min_dag_nodes << "\n"
+        << "    \"isolated_subgraph_min_func_graph_nodes\": " << search.isolated_subgraph_min_func_graph_nodes << "\n"
         << "  }\n"
         << "}\n";
     return oss.str();

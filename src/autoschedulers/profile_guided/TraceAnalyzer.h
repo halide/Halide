@@ -1,7 +1,7 @@
 #ifndef HALIDE_PROFILE_GUIDED_TRACE_ANALYZER_H
 #define HALIDE_PROFILE_GUIDED_TRACE_ANALYZER_H
 
-#include "DAGAnalyzer.h"
+#include "Analyzer.h"
 #include "Options.h"
 
 #include <cstdint>
@@ -74,7 +74,7 @@ void reset_pipeline_schedules_in_place(Pipeline &pipeline);
 // unbound input buffers legally, and populates inputs with deterministic multi-regime values.
 // Caller must hold a ScopedParameterBindings guard while calling this and realizing `pipeline`.
 PreparedPipelineIO prepare_pipeline_io(Pipeline &pipeline,
-                                       const DAGInfo &dag,
+                                       const FuncGraphInfo &dag,
                                        const Target &target,
                                        const Options &options,
                                        bool use_proxy_scale);
@@ -83,7 +83,7 @@ PreparedPipelineIO prepare_pipeline_io(Pipeline &pipeline,
 TraceReport run_proxy_trace(const Pipeline &pipeline,
                             const Target &target,
                             const Options &options,
-                            DAGInfo &dag);
+                            FuncGraphInfo &dag);
 
 }  // namespace ProfileGuided
 }  // namespace Autoscheduler

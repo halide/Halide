@@ -17,6 +17,9 @@ struct CoreTopology {
     int smt_threads_per_core = 1;
     uint64_t thread_stack_bytes = 1048576;
     std::string scheduler_policy = "p_cores_only";
+    // True when performance-class cores span distinct speed/cache clusters (e.g. Apple M5
+    // "Super" + "Performance" levels), favoring finer parallel task granularity for work-stealing.
+    bool heterogeneous_perf_cores = false;
 
     int effective_threads() const {
         int base_cores = performance_cores > 0 ? performance_cores : 1;
@@ -64,8 +67,11 @@ struct MemorySystem {
     // faults), measured on CPU hosts and quantized to power-of-two steps; 0 when unknown.
     double alloc_ns_per_byte = 0.0;
     // Sustained ops/ns of vectorized, parallel stencil code on cache-resident data, measured on
-    // CPU hosts and quantized to power-of-two steps; 0 when unknown (use `peak_fp32_gflops`).
+    // CPU/GPU hosts and quantized to power-of-two steps; 0 when unknown (use `peak_fp32_gflops`).
     double sustained_gops = 0.0;
+    // Per-kernel dispatch overhead (ns) measured on host-capable GPU targets and quantized to
+    // power-of-two steps; 0 when unknown (use `PrunerTuningConfig::gpu_kernel_launch_ns`).
+    double gpu_launch_ns = 0.0;
 };
 
 struct GPUInfo {
@@ -78,6 +84,8 @@ struct GPUInfo {
     int max_vector_load_bytes = 16;
     int shared_memory_banks = 32;
     int shared_bank_width_bytes = 4;
+    bool unified_memory = false;
+    bool dynamic_caching = false;
 };
 
 struct HardwareProfile {

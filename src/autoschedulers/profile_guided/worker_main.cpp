@@ -1,4 +1,4 @@
-#include "DAGAnalyzer.h"
+#include "Analyzer.h"
 #include "HardwareProfile.h"
 #include "Options.h"
 #include "SandboxedRunner.h"
@@ -7,6 +7,7 @@
 #include "WorkerProtocol.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstdint>
 #include <cstdlib>
@@ -18,6 +19,7 @@
 #include <memory>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -37,6 +39,11 @@
 #else
 #include <cerrno>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <mach/mach.h>
+#include <sys/event.h>
+#include <sys/time.h>
+#endif
 #endif
 
 namespace {
@@ -439,7 +446,7 @@ void configure_platform_crash_suppression() {
 // Pre-binds input buffers once on a fully-materialized host clone (`0.05s` bounds query without
 // device `ptxas` codegen or multi-stage stencil inlining) so batch candidates skip `infer_input_bounds`.
 void prebind_batch_pipeline_inputs(const Pipeline &p,
-                                   const DAGInfo &dag,
+                                   const FuncGraphInfo &dag,
                                    const Target &target,
                                    const Options &options) {
     (void)target;
@@ -478,7 +485,7 @@ void prebind_batch_pipeline_inputs(const Pipeline &p,
 // A pipeline loaded once per persistent worker, with its inputs bound for every candidate.
 struct LoadedPipeline {
     Pipeline pipeline;
-    DAGInfo dag;
+    FuncGraphInfo dag;
     ScopedParameterBindings bindings;  // destroyed first, restoring the Parameters it bound
     bool inputs_prebound = false;
 };
@@ -562,10 +569,93 @@ std::unique_ptr<LoadedPipeline> load_pipeline(const std::string &payload) {
     apply_parameter_records(req.param_records, params);
     auto loaded = std::make_unique<LoadedPipeline>();
     loaded->pipeline = deserialize_pipeline(hlpipe_path, params);
-    loaded->dag = analyze_dag(loaded->pipeline, req.target, req.hw, req.options.tuning);
+    loaded->dag = analyze_func_graph(loaded->pipeline, req.target, req.hw, req.options.tuning);
     loaded->bindings = ScopedParameterBindings(loaded->pipeline);
     return loaded;
 }
+
+#ifdef __APPLE__
+uint64_t query_darwin_phys_footprint_bytes() {
+    task_vm_info_data_t vm_info{};
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&vm_info), &count) == KERN_SUCCESS) {
+        return static_cast<uint64_t>(vm_info.phys_footprint);
+    }
+    return 0;
+}
+
+struct ActiveMacOSMemoryLimit {
+    std::atomic<uint64_t> limit_bytes{0};
+    std::atomic<uint64_t> baseline_bytes{0};
+};
+
+ActiveMacOSMemoryLimit &macos_memory_watchdog_state() {
+    static ActiveMacOSMemoryLimit state;
+    return state;
+}
+
+// Watches parent process exit via `kqueue(EVFILT_PROC, NOTE_EXIT)` so workers exit immediately if
+// `GenGen` crashes during an LLVM/Metal compile, and enforces `memory_limit_bytes` against XNU
+// `phys_footprint` (which includes unified-memory `MTLBuffer` GPU allocations; `RLIMIT_AS` is a no-op on macOS).
+void start_macos_parent_and_footprint_watchdog() {
+    pid_t expected_ppid = getppid();
+    if (const char *env_ppid = std::getenv("PGAS_PARENT_PID")) {
+        const long parsed = std::strtol(env_ppid, nullptr, 10);
+        if (parsed > 1) {
+            expected_ppid = static_cast<pid_t>(parsed);
+        }
+    }
+    if (expected_ppid <= 1) {
+        return;
+    }
+
+    std::thread([expected_ppid]() {
+        const int kq = kqueue();
+        if (kq < 0) {
+            return;
+        }
+        struct kevent change{};
+        EV_SET(&change, static_cast<uintptr_t>(expected_ppid), EVFILT_PROC, EV_ADD | EV_ENABLE | EV_ONESHOT,
+               NOTE_EXIT, 0, nullptr);
+        if (kevent(kq, &change, 1, nullptr, 0, nullptr) < 0) {
+            if (errno == ESRCH || getppid() != expected_ppid) {
+                close(kq);
+                std::_Exit(0);
+            }
+            close(kq);
+            return;
+        }
+        if (getppid() != expected_ppid) {
+            close(kq);
+            std::_Exit(0);
+        }
+
+        constexpr uint64_t kJitHeadroomBytes = 512ULL << 20;
+        while (true) {
+            struct timespec ts{0, 250000000L};  // 250 ms
+            struct kevent event{};
+            const int n = kevent(kq, nullptr, 0, &event, 1, &ts);
+            if (n > 0 && (event.fflags & NOTE_EXIT) != 0) {
+                close(kq);
+                std::_Exit(0);
+            }
+            if (getppid() != expected_ppid) {
+                close(kq);
+                std::_Exit(0);
+            }
+            const uint64_t lim = macos_memory_watchdog_state().limit_bytes.load(std::memory_order_relaxed);
+            if (lim > 0) {
+                const uint64_t base = macos_memory_watchdog_state().baseline_bytes.load(std::memory_order_relaxed);
+                const uint64_t cur = query_darwin_phys_footprint_bytes();
+                if (cur > base && (cur - base) > lim + kJitHeadroomBytes) {
+                    close(kq);
+                    std::_Exit(78);  // Dedicated OOM status recognized by `ChildProcess::exit_result()`
+                }
+            }
+        }
+    }).detach();
+}
+#endif
 
 // `EVAL <id>`: compiles the candidate, reports READY, waits for GO (or SKIP), then times it.
 CandidateRunResult evaluate_request(LoadedPipeline &lp, const std::string &payload,
@@ -581,6 +671,20 @@ CandidateRunResult evaluate_request(LoadedPipeline &lp, const std::string &paylo
         prebind_batch_pipeline_inputs(lp.pipeline, lp.dag, req.target, req.options);
         lp.inputs_prebound = true;
     }
+#ifdef __APPLE__
+    struct ScopedMacOSFootprintLimit {
+        explicit ScopedMacOSFootprintLimit(uint64_t limit_bytes) {
+            if (limit_bytes > 0) {
+                macos_memory_watchdog_state().baseline_bytes.store(
+                    query_darwin_phys_footprint_bytes(), std::memory_order_relaxed);
+                macos_memory_watchdog_state().limit_bytes.store(limit_bytes, std::memory_order_relaxed);
+            }
+        }
+        ~ScopedMacOSFootprintLimit() {
+            macos_memory_watchdog_state().limit_bytes.store(0, std::memory_order_relaxed);
+        }
+    } macos_limit_guard(req.options.memory_limit_bytes);
+#endif
     auto wait_for_go = [&]() {
         WorkerFrame frame;
         if (!channel.send("READY", id) || !channel.recv(&frame)) {
@@ -608,6 +712,9 @@ CandidateRunResult evaluate_request(LoadedPipeline &lp, const std::string &paylo
 // or end of input. Loaded pipelines are cached by key (a few, LRU) so alternating between the full
 // pipeline and isolated sub-pipelines does not repeat deserialization and input-bounds inference.
 int run_serve_loop() {
+#ifdef __APPLE__
+    start_macos_parent_and_footprint_watchdog();
+#endif
     constexpr size_t kMaxLoadedPipelines = 3;
     ServeChannel channel;
     std::deque<std::pair<uint64_t, std::unique_ptr<LoadedPipeline>>> loaded;  // most recent first

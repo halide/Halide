@@ -1,6 +1,6 @@
 #include "TensorTiler.h"
 
-#include "RulePlacement.h"
+#include "Placement.h"
 
 #include <algorithm>
 #include <cmath>
@@ -514,17 +514,23 @@ bool apply_cpu_nd_channel_first_tiling(FuncScheduleSpec &spec,
     }
     ud = (std::min)(ud, (std::max)(1, acc_reg_cap / 2));
     const int rem_regs = (std::max)(1, acc_reg_cap / ud);
+    const int eff_max_x_dim = (acc_reg_cap >= 20 && cpu_cfg.unroll_y <= 1) ?
+                                  (std::max)(gtune.max_register_tile_dim, 6) :
+                                  gtune.max_register_tile_dim;
     const int min_mult = is_root ? 2 : 1;
     int ux = 1;
     int uy = 1;
     if (!is_root && nested_box.size() >= 3) {
-        ux = (d1_ext >= 2 && d1_ext <= gtune.max_register_tile_dim) ? static_cast<int>(d1_ext) : 1;
+        const int nested_max_x = (d2_ext <= 1 && acc_reg_cap >= 20) ?
+                                     (std::max)(gtune.max_register_tile_dim, 6) :
+                                     gtune.max_register_tile_dim;
+        ux = (d1_ext >= 2 && d1_ext <= nested_max_x && d1_ext <= rem_regs) ? static_cast<int>(d1_ext) : 1;
         uy = (d2_ext >= 2 && d2_ext <= gtune.max_register_tile_dim && ux * d2_ext <= rem_regs) ?
                  static_cast<int>(d2_ext) :
                  1;
     } else {
         ux = (d1_ext >= static_cast<int64_t>(cpu_cfg.unroll_x) * min_mult) ?
-                 clamp_int(cpu_cfg.unroll_x, 1, (std::min)(gtune.max_register_tile_dim, rem_regs)) :
+                 clamp_int(cpu_cfg.unroll_x, 1, (std::min)(eff_max_x_dim, rem_regs)) :
                  1;
         uy = (d2_ext >= static_cast<int64_t>(cpu_cfg.unroll_y) * min_mult) ?
                  clamp_int(cpu_cfg.unroll_y, 1, (std::min)(gtune.max_register_tile_dim, (std::max)(1, rem_regs / ux))) :
@@ -566,8 +572,11 @@ bool apply_cpu_nd_channel_first_tiling(FuncScheduleSpec &spec,
     if (ud > 1) {
         std::string dvec = make_unique_var(std::string(pfx) + "dvec", used_vars);
         dui_var = make_unique_var(std::string(pfx) + "dui", used_vars);
+        const TailStrategy dvec_tail =
+            is_update_stage ? TailStrategy::GuardWithIf :
+                              (node.is_output ? TailStrategy::ShiftInwards : TailStrategy::RoundUp);
         st.splits.push_back({dims.pure_dims[0].var, do_var, dvec, natural_v * ud, d_tail, false});
-        st.splits.push_back({dvec, dui_var, di_var, natural_v, is_update_stage ? TailStrategy::GuardWithIf : TailStrategy::RoundUp, false});
+        st.splits.push_back({dvec, dui_var, di_var, natural_v, dvec_tail, false});
         st.bindings.push_back({di_var, LoopAnnotation::Vectorize, false});
         st.bindings.push_back({dui_var, LoopAnnotation::Unroll, false});
     } else {
@@ -578,7 +587,7 @@ bool apply_cpu_nd_channel_first_tiling(FuncScheduleSpec &spec,
     // 2. Spatial `(x, y)` register blocking:
     //    On `is_root`, `select_tail_strategy` emits `ShiftInwards` so every tile has constant `(ux, uy)`
     //    extent; on `!is_root`, `RoundUp` (Stage 0) + `bound_extent` + `GuardWithIf` (Stage 1) fold
-    //    to constant-trip `0..0` outer loops with zero runtime branches while satisfying `RuleLegality`.
+    //    to constant-trip `0..0` outer loops with zero runtime branches while satisfying `Legality`.
     std::string xo_var = dims.pure_dims[1].var;
     std::string xi_var;
     if (ux > 1 && (is_root || d1_ext >= ux)) {
@@ -605,10 +614,19 @@ bool apply_cpu_nd_channel_first_tiling(FuncScheduleSpec &spec,
         st.bindings.push_back({yi_var, LoopAnnotation::Unroll, false});
     }
 
+    // Determine whether `node` (or the contraction feeding this output epilogue) has a real
+    // non-wrapper `RVar`-bound `Func` producer (e.g. `depthwise_convolved -> pointwise_convolved`,
+    // which is invariant to output channel `c` and requires `do_var` inside `xo_var`). When all
+    // `RVar` operands are raw `Input<Buffer>` wrappers (`conv_layer`), placing `do_var` (`co`)
+    // OUTSIDE `xo_var` keeps each task's 16-channel filter slice resident across all `xo_var` tiles
+    // and exposes `xo_var` as the innermost `InnerSubtileComputeAt` register-accumulator scope!
+    const bool has_nonwrapper_rvar_prod = node.has_nonwrapper_rvar_producer;
+
     // 3. Partition `RVars` (when `is_update_stage`) so outer `pg_ro` sits OUTSIDE the micro-tile
     //    when `rvar_chunk > 0` (`depthwise_convolved` computed at `pg_ro` in L1 `Stack`!).
     std::vector<std::string> in_rv;
     std::vector<std::string> out_rv;
+    std::string unrolled_rxi;
     if (is_update_stage && !dims.rvars.empty()) {
         const StageAnalysis *sa = find_stage_analysis(node, st.stage_index);
         const bool expose_ro = (cpu_cfg.rvar_chunk > 0) || (sa && sa->has_rvar_bound_producer);
@@ -628,7 +646,16 @@ bool apply_cpu_nd_channel_first_tiling(FuncScheduleSpec &spec,
                 std::string ro = make_unique_var("pg_ro", used_vars);
                 std::string ri = make_unique_var("pg_ri", used_vars);
                 st.splits.push_back({rv.var, ro, ri, chunk, TailStrategy::GuardWithIf, true});
-                in_rv.push_back(ri);
+                if (!has_nonwrapper_rvar_prod && num_vec_regs >= 32 &&
+                    ud * ux * uy >= 12 && ud * ux * uy <= 20 && chunk >= 4 && (chunk % 2) == 0) {
+                    std::string rio = make_unique_var("pg_rio", used_vars);
+                    unrolled_rxi = make_unique_var("pg_rii", used_vars);
+                    st.splits.push_back({ri, rio, unrolled_rxi, 2, TailStrategy::GuardWithIf, true});
+                    st.bindings.push_back({unrolled_rxi, LoopAnnotation::Unroll, true});
+                    in_rv.push_back(rio);
+                } else {
+                    in_rv.push_back(ri);
+                }
                 out_rv.push_back(ro);
             } else {
                 in_rv.push_back(rv.var);
@@ -640,6 +667,7 @@ bool apply_cpu_nd_channel_first_tiling(FuncScheduleSpec &spec,
     if (!dui_var.empty()) st.reorder_vars.push_back(dui_var);
     if (!xi_var.empty()) st.reorder_vars.push_back(xi_var);
     if (!yi_var.empty()) st.reorder_vars.push_back(yi_var);
+    if (!unrolled_rxi.empty()) st.reorder_vars.push_back(unrolled_rxi);
     for (const std::string &rv : in_rv) {
         st.reorder_vars.push_back(rv);
     }
@@ -648,11 +676,23 @@ bool apply_cpu_nd_channel_first_tiling(FuncScheduleSpec &spec,
             st.reorder_vars.push_back(rv);
         }
     }
-    st.reorder_vars.push_back(do_var);
-    if (!xo_var.empty()) st.reorder_vars.push_back(xo_var);
-    if (!yo_var.empty()) st.reorder_vars.push_back(yo_var);
-    for (size_t d = 3; d < dims.pure_dims.size(); ++d) {
-        st.reorder_vars.push_back(dims.pure_dims[d].var);
+    if (has_nonwrapper_rvar_prod || !is_root) {
+        st.reorder_vars.push_back(do_var);
+        if (!xo_var.empty()) st.reorder_vars.push_back(xo_var);
+        if (!yo_var.empty()) st.reorder_vars.push_back(yo_var);
+        for (size_t d = 3; d < dims.pure_dims.size(); ++d) {
+            st.reorder_vars.push_back(dims.pure_dims[d].var);
+        }
+    } else {
+        // Channel-outer (`co` outside `xo`, `y`, `n`): keeps each parallel task's `ud * natural_v`
+        // filter block cache-resident across the full `xo` row sweep while exposing `xo_var`
+        // directly outside the `(ud, ux, uy)` register tile for `InnerSubtileComputeAt`!
+        if (!xo_var.empty()) st.reorder_vars.push_back(xo_var);
+        if (!yo_var.empty()) st.reorder_vars.push_back(yo_var);
+        for (size_t d = 3; d < dims.pure_dims.size(); ++d) {
+            st.reorder_vars.push_back(dims.pure_dims[d].var);
+        }
+        st.reorder_vars.push_back(do_var);
     }
     if (!is_root) {
         for (const std::string &rv : out_rv) {
@@ -663,7 +703,16 @@ bool apply_cpu_nd_channel_first_tiling(FuncScheduleSpec &spec,
     if (is_root) {
         const int eff_threads = (std::max)(1, hw.core_topology.effective_threads());
         if (eff_threads > 1 && total_node_work_ops(node) >= gtune.min_parallel_work_ops) {
-            if (dims.pure_dims.size() >= 4) {
+            if (!has_nonwrapper_rvar_prod && dims.pure_dims.size() >= 4 && st.reorder_vars.size() >= 3) {
+                const std::string v0 = st.reorder_vars[st.reorder_vars.size() - 3];
+                const std::string v1 = st.reorder_vars[st.reorder_vars.size() - 2];
+                const std::string v2 = st.reorder_vars.back();
+                std::string par01 = make_unique_var("pg_par0", used_vars);
+                std::string par_v = make_unique_var("pg_par", used_vars);
+                st.fuses.push_back({v0, v1, par01});
+                st.fuses.push_back({par01, v2, par_v});
+                st.bindings.push_back({par_v, LoopAnnotation::Parallel, false});
+            } else if (dims.pure_dims.size() >= 4) {
                 const std::string &v_in = st.reorder_vars[st.reorder_vars.size() - 2];
                 const std::string &v_out = st.reorder_vars.back();
                 std::string par_v = make_unique_var("pg_par", used_vars);
@@ -683,7 +732,7 @@ bool apply_cpu_nd_channel_first_tiling(FuncScheduleSpec &spec,
 }
 
 void stage_contraction_operands_in_shared(ScheduleTree &tree,
-                                          const DAGInfo &dag,
+                                          const FuncGraphInfo &dag,
                                           const FuncNode &cnode,
                                           const FuncNode &root_host_node,
                                           const std::string &shared_anchor_func,

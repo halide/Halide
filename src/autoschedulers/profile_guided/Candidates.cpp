@@ -1,11 +1,11 @@
-#include "RuleGenerator.h"
+#include "Candidates.h"
 
 #include "GuardSynthesizer.h"
-#include "RuleHelpers.h"
-#include "RuleLegality.h"
-#include "RulePlacement.h"
-#include "RuleReduction.h"
-#include "RuleTiling.h"
+#include "Helpers.h"
+#include "Legality.h"
+#include "Placement.h"
+#include "Reduction.h"
+#include "Tiling.h"
 
 #include <algorithm>
 #include <array>
@@ -61,7 +61,7 @@ struct CandidateBuckets {
 // Summarizes structural, dimensional, alignment, and reduction traits across all Funcs
 // in `sg` to parameterize grammar enumeration.
 // Inputs: `dag`, `sg`. Outputs: `SubgraphCharacteristics`. Side effects: none.
-SubgraphCharacteristics inspect_subgraph(const DAGInfo &dag, const Subgraph &sg) {
+SubgraphCharacteristics inspect_subgraph(const FuncGraphInfo &dag, const Subgraph &sg) {
     SubgraphCharacteristics ch;
     if (!sg.func_indices.empty()) {
         ch.rep_func_idx = sg.func_indices.back();
@@ -150,7 +150,7 @@ SubgraphCharacteristics inspect_subgraph(const DAGInfo &dag, const Subgraph &sg)
 // Returns true when `locked_seed` is non-null and every non-extern, non-raw-wrapper Func
 // in `sg` has Placement, Stages, and SplitFactors locked in `baseline`.
 // Inputs: `dag`, `sg`, `baseline`, `locked_seed`. Outputs: bool. Side effects: none.
-bool is_subgraph_fully_locked(const DAGInfo &dag,
+bool is_subgraph_fully_locked(const FuncGraphInfo &dag,
                               const Subgraph &sg,
                               const ScheduleTree &baseline,
                               const ScheduleTree *locked_seed) {
@@ -181,13 +181,13 @@ bool is_subgraph_fully_locked(const DAGInfo &dag,
 // Side effects: mutates/moves `cand` and inserts into `buckets`.
 void emit_unique_candidate(ScheduleTree &cand,
                            bool high_priority,
-                           const DAGInfo &dag,
+                           const FuncGraphInfo &dag,
                            const TraceReport *trace_ptr,
                            const Target &target,
                            const HardwareProfile &hw,
                            const GrammarTuningConfig &gtune,
                            CandidateBuckets &buckets) {
-    apply_rule4_hardware_binding_and_legality(cand, dag, trace_ptr, target, hw, gtune);
+    apply_hardware_binding_and_legality(cand, dag, trace_ptr, target, hw, gtune);
     const uint64_t h = cand.structural_hash();
     if (!buckets.seen_hashes.insert(h).second) {
         return;
@@ -214,7 +214,7 @@ std::vector<BlockTile> synthesize_gpu_block_tiles(const HardwareProfile &hw,
     const int prod_cap = (std::min)(max_wg, 256);
 
     std::vector<BlockTile> block_tiles;
-    for (int bx : {warp / 2, warp, warp * 2, warp * 4}) {
+    for (int bx : {warp, warp * 2, warp / 2, warp * 4}) {
         if (bx < 8 || bx > max_wg) {
             continue;
         }
@@ -235,7 +235,7 @@ std::vector<BlockTile> synthesize_gpu_block_tiles(const HardwareProfile &hw,
 // reduction decomposition strategies, and live-SSA-bounded thread coarsening factors.
 // Inputs: `dag`, `trace_ptr`, `sg`, `ch`, `baseline`, `target`, `hw`, `gtune`.
 // Side effects: appends deduplicated candidates into `buckets`.
-void enumerate_gpu_subgraph_candidates(const DAGInfo &dag,
+void enumerate_gpu_subgraph_candidates(const FuncGraphInfo &dag,
                                        const TraceReport *trace_ptr,
                                        const Subgraph &sg,
                                        const SubgraphCharacteristics &ch,
@@ -261,7 +261,7 @@ void enumerate_gpu_subgraph_candidates(const DAGInfo &dag,
     auto run_gpu_cfg = [&](const GPUCandidateConfig &gcfg, bool priority) {
         ScheduleTree cand = baseline;
         CPUCandidateConfig dummy_cpu;
-        apply_rule1_placement_and_storage(cand, dag, trace_ptr, sg, target, hw, dummy_cpu, gcfg, gtune);
+        apply_placement_and_storage(cand, dag, trace_ptr, sg, target, hw, dummy_cpu, gcfg, gtune);
         if (gcfg.enable_compute_with) {
             try_apply_sibling_compute_with(cand, dag, trace_ptr, sg);
         }
@@ -519,7 +519,7 @@ void enumerate_gpu_subgraph_candidates(const DAGInfo &dag,
 // transpose tiles, >=3D axis permutations, live-SSA micro-tiles, reductions, and `compute_with`.
 // Inputs: `dag`, `trace_ptr`, `sg`, `ch`, `baseline`, `target`, `hw`, `gtune`.
 // Side effects: appends deduplicated candidates into `buckets`.
-void enumerate_cpu_subgraph_candidates(const DAGInfo &dag,
+void enumerate_cpu_subgraph_candidates(const FuncGraphInfo &dag,
                                        const TraceReport *trace_ptr,
                                        const Subgraph &sg,
                                        const SubgraphCharacteristics &ch,
@@ -531,7 +531,7 @@ void enumerate_cpu_subgraph_candidates(const DAGInfo &dag,
     auto run_cpu_cfg = [&](const CPUCandidateConfig &ccfg, bool priority) {
         ScheduleTree cand = baseline;
         GPUCandidateConfig dummy_gpu;
-        apply_rule1_placement_and_storage(cand, dag, trace_ptr, sg, target, hw, ccfg, dummy_gpu, gtune);
+        apply_placement_and_storage(cand, dag, trace_ptr, sg, target, hw, ccfg, dummy_gpu, gtune);
         if (ccfg.enable_compute_with) {
             try_apply_sibling_compute_with(cand, dag, trace_ptr, sg);
         }
@@ -578,24 +578,28 @@ void enumerate_cpu_subgraph_candidates(const DAGInfo &dag,
         ch.active_buffers, hw, gtune);
 
     // 0. Module 3 (`TensorTiler` CPU 2D/3D Channel-First Contraction Micro-Kernels):
-    // Prioritize multi-vector `(ud, ux, uy)` register-blocked accumulators (e.g., `3x4x1` = 12 YMM
-    // on `conv_layer`, `2x3x2` = 12 YMM on `depthwise_separable_conv` with `OuterTileComputeAt` so
-    // upstream depthwise producers fuse at the spatial L1 tile).
+    // Prioritize multi-vector `(ud, ux, uy)` register-blocked accumulators (e.g., `4x5x1` = 20 NEON
+    // regs on 32-reg ARM64, `3x4x1` = 12 YMM on `conv_layer`, `2x3x2` = 12 YMM on
+    // `depthwise_separable_conv` with `OuterTileComputeAt` so upstream depthwise producers fuse at
+    // the spatial L1 tile).
     if (ch.has_associative_rdom && !ch.has_scatter && ch.has_reuse_axis && gtune.enable_reuse_matrix_axis) {
         struct CpuMicroTile {
             int uc;
             int ux;
             int uy;
         };
-        const std::array<CpuMicroTile, 5> kMicroTiles = {{
-            {3, 4, 1},
-            {4, 3, 1},
-            {2, 3, 2},
-            {2, 4, 2},
-            {1, 4, 3},
-        }};
+        std::vector<CpuMicroTile> micro_tiles;
+        if (hw.simd.num_vector_registers >= 32) {
+            micro_tiles.push_back({4, 5, 1});
+            micro_tiles.push_back({4, 4, 1});
+        }
+        micro_tiles.push_back({3, 4, 1});
+        micro_tiles.push_back({4, 3, 1});
+        micro_tiles.push_back({2, 3, 2});
+        micro_tiles.push_back({2, 4, 2});
+        micro_tiles.push_back({1, 4, 3});
         const int base_ty = ty_factors.empty() ? 8 : ty_factors.front();
-        for (const auto &mt : kMicroTiles) {
+        for (const auto &mt : micro_tiles) {
             for (DominanceLatticeLevel lvl : {DominanceLatticeLevel::InnerSubtileComputeAt,
                                               DominanceLatticeLevel::OuterTileComputeAt}) {
                 CPUCandidateConfig ccfg;
@@ -607,6 +611,10 @@ void enumerate_cpu_subgraph_candidates(const DAGInfo &dag,
                 ccfg.tile_y = (lvl == DominanceLatticeLevel::OuterTileComputeAt) ? (std::max)(base_ty, mt.uy * 4) : mt.uy;
                 ccfg.prefer_reuse_axis = true;
                 ccfg.fuse_outer_parallel = true;
+                if (mt.uc == 4 && mt.ux == 5 && lvl == DominanceLatticeLevel::InnerSubtileComputeAt) {
+                    ccfg.rvar_chunk = 0;
+                    run_cpu_cfg(ccfg, /*priority=*/true);
+                }
                 ccfg.rvar_chunk = (std::max)(natural_v * mt.uc, gtune.rvar_stage_chunk_size);
                 run_cpu_cfg(ccfg, /*priority=*/true);
             }
@@ -793,7 +801,9 @@ void enumerate_cpu_subgraph_candidates(const DAGInfo &dag,
         }
         for (int uy : uy_cands) {
             const int max_uc = (is_contraction_sg && ch.has_multi_pure_dims) ?
-                                   (std::min)(2, (std::max)(1, eff_cap / (ux * uy))) :
+                                   ((acc_reg_cap >= 20 && natural_v <= 4 && uy == 1) ?
+                                        (std::min)(4, (std::max)(1, eff_cap / ux)) :
+                                        (std::min)(2, (std::max)(1, eff_cap / (ux * uy)))) :
                                    1;
             for (int uc = 1; uc <= max_uc; ++uc) {
                 for (int ty : ty_factors) {
@@ -807,9 +817,14 @@ void enumerate_cpu_subgraph_candidates(const DAGInfo &dag,
                     ccfg.unroll_c = uc;
                     ccfg.tile_y = (uy > 1) ? uy : ty;
                     ccfg.fuse_outer_parallel = true;
-                    run_cpu_cfg(ccfg, ux >= 2 && uy >= 2);
+                    run_cpu_cfg(ccfg, ux >= 2 && (uy >= 2 || uc >= 2));
 
-                    if (is_contraction_sg && ux >= 2 && uy >= 2) {
+                    if (is_contraction_sg && ux >= 2 && (uy >= 2 || uc >= 2)) {
+                        if (ch.has_reuse_axis && gtune.enable_reuse_matrix_axis) {
+                            CPUCandidateConfig reuse_no_chunk = ccfg;
+                            reuse_no_chunk.prefer_reuse_axis = true;
+                            run_cpu_cfg(reuse_no_chunk, true);
+                        }
                         ccfg.rvar_chunk = (std::max)(natural_v * ux, gtune.rvar_stage_chunk_size);
                         run_cpu_cfg(ccfg, true);
 
@@ -881,6 +896,115 @@ void enumerate_cpu_subgraph_candidates(const DAGInfo &dag,
                 ccfg.tile_y = ty;
                 ccfg.enable_compute_with = true;
                 run_cpu_cfg(ccfg, lvl == DominanceLatticeLevel::SlidingRing && ty == ty_factors.front());
+            }
+        }
+    }
+
+    // 8. ARM SME2 streaming candidates (`.sme_streaming(var)` at `sme_streaming_vector_bits()`).
+    //    Added alongside 128-bit NEON candidates so tournament timing selects between cluster-shared
+    //    SVL512 streaming execution and per-core private NEON units per subgraph.
+    if (target.has_feature(Target::SME2) && target.sme_streaming_vector_bits() >= 256 &&
+        !buckets.tier1.empty()) {
+        const int sme_bits = target.sme_streaming_vector_bits();
+        const size_t seed_count = (std::min)(size_t{4}, buckets.tier1.size());
+        std::vector<ScheduleTree> sme_seeds(
+            buckets.tier1.begin(), buckets.tier1.begin() + static_cast<ptrdiff_t>(seed_count));
+        int sme_emitted = 0;
+        for (const ScheduleTree &src_cand : sme_seeds) {
+            ScheduleTree sme_cand = src_cand;
+            bool modified_any = false;
+            for (int f_idx : sg.func_indices) {
+                if (f_idx < 0 || f_idx >= static_cast<int>(dag.nodes.size())) {
+                    continue;
+                }
+                const FuncNode &node = dag.nodes[f_idx];
+                FuncScheduleSpec &fspec = sme_cand.funcs[f_idx];
+                if (is_extern_func(node) || fspec.has_lock(ScheduleLock::Stages) ||
+                    fspec.placement == PlacementKind::ComputeInline) {
+                    continue;
+                }
+                const int elem_bits = (std::max)(8, node.bytes_per_point * 8);
+                const int sme_lanes = (std::max)(2, sme_bits / elem_bits);
+                for (StageScheduleSpec &st : fspec.stages) {
+                    if (st.rfactor.enabled || st.use_atomic) {
+                        continue;
+                    }
+                    const int64_t st_alu_ops =
+                        (st.stage_index >= 0 && st.stage_index < static_cast<int>(node.stages.size())) ?
+                            node.stages[st.stage_index].ops.total_alu_ops() :
+                            int64_t{0};
+                    // Require compute-dense arithmetic (>= 12 ALU ops/pt) before entering SME2
+                    // streaming mode so memory-bound zero-inits/copies do not contend on cluster SME units.
+                    if (st_alu_ops < 12) {
+                        continue;
+                    }
+                    std::string vec_inner;
+                    for (const LoopBinding &lb : st.bindings) {
+                        if (lb.annotation == LoopAnnotation::Vectorize) {
+                            vec_inner = lb.var;
+                            break;
+                        }
+                    }
+                    if (vec_inner.empty()) {
+                        continue;
+                    }
+                    for (SplitDirective &sp : st.splits) {
+                        if (sp.inner_var == vec_inner && !sp.is_rvar && sp.factor < sme_lanes) {
+                            int64_t axis_ext = 0;
+                            for (const DimBound &db : node.root_bounds) {
+                                if (db.var == sp.old_var) {
+                                    axis_ext = db.extent_est;
+                                    break;
+                                }
+                            }
+                            if (axis_ext == 0) {
+                                for (const SplitDirective &psp : st.splits) {
+                                    if (!psp.is_rvar && psp.inner_var == sp.old_var) {
+                                        axis_ext = psp.factor;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (axis_ext >= sme_lanes) {
+                                sp.factor = sme_lanes;
+                                modified_any = true;
+                            }
+                        }
+                    }
+                    if (fspec.placement == PlacementKind::ComputeRoot) {
+                        SimulatedStage sim = simulate_stage_loops(node, trace_ptr, st);
+                        if (!sim.valid || sim.inner_to_outer.empty()) {
+                            continue;
+                        }
+                        std::string best_sme_var;
+                        for (const SimulatedLoop &sl : sim.inner_to_outer) {
+                            if (sl.annotation == LoopAnnotation::Parallel) {
+                                break;
+                            }
+                            best_sme_var = sl.var;
+                        }
+                        if (!best_sme_var.empty()) {
+                            st.sme_streaming_var = best_sme_var;
+                            modified_any = true;
+                        }
+                    }
+                }
+            }
+            if (modified_any) {
+                const size_t before_t1 = buckets.tier1.size();
+                emit_unique_candidate(
+                    sme_cand, sme_emitted < 2, dag, trace_ptr, target, hw, gtune, buckets);
+                if (buckets.tier1.size() > before_t1) {
+                    // Place top SME2 streaming candidates right after the leading NEON seeds so
+                    // `pool_cap` never truncates them behind 60+ narrow-SIMD tile permutations.
+                    ScheduleTree inserted = std::move(buckets.tier1.back());
+                    buckets.tier1.pop_back();
+                    const size_t ins_pos =
+                        (std::min)(buckets.tier1.size(), size_t{2} + static_cast<size_t>(sme_emitted));
+                    buckets.tier1.insert(buckets.tier1.begin() + static_cast<ptrdiff_t>(ins_pos),
+                                         std::move(inserted));
+                }
+                ++sme_emitted;
             }
         }
     }
@@ -958,7 +1082,7 @@ bool try_assign_func_from_tree(const ScheduleTree &src_tree,
 // Verifies that `spec`'s `compute_at` (and optional `store_at`) target Func is non-extern,
 // non-inlined, and still exposes the referenced loop variables in `grafted`.
 // Inputs: `dag`, `grafted`, `spec`. Outputs: true if target loops exist. Side effects: none.
-bool has_valid_grafted_compute_at_target(const DAGInfo &dag,
+bool has_valid_grafted_compute_at_target(const FuncGraphInfo &dag,
                                          const ScheduleTree &grafted,
                                          const FuncScheduleSpec &spec) {
     const FuncNode *target_node = dag.find_node(spec.compute_at_func);
@@ -1000,7 +1124,7 @@ bool has_valid_grafted_compute_at_target(const DAGInfo &dag,
 
 }  // namespace
 
-ScheduleTree generate_baseline_schedule(const DAGInfo &dag,
+ScheduleTree generate_baseline_schedule(const FuncGraphInfo &dag,
                                         const Target &target,
                                         const HardwareProfile &hw,
                                         const TuningConfig &tuning,
@@ -1035,8 +1159,8 @@ ScheduleTree generate_baseline_schedule(const DAGInfo &dag,
                 GPUCandidateConfig gpu_base;
                 gpu_base.lattice_level = DominanceLatticeLevel::AllRoot;
                 gpu_base.allow_inline = false;
-                apply_rule2_canonical_tiling(spec, node, nullptr, target, hw, cpu_base, gpu_base, tuning.grammar);
-                apply_rule3_rdom_decomposition(spec, node, nullptr, target, hw, cpu_base, gpu_base, tuning.grammar);
+                apply_canonical_tiling(spec, node, nullptr, target, hw, cpu_base, gpu_base, tuning.grammar);
+                apply_rdom_decomposition(spec, node, nullptr, target, hw, cpu_base, gpu_base, tuning.grammar);
             }
             continue;
         }
@@ -1060,11 +1184,11 @@ ScheduleTree generate_baseline_schedule(const DAGInfo &dag,
         }
     }
 
-    apply_rule4_hardware_binding_and_legality(tree, dag, nullptr, target, hw, tuning.grammar);
+    apply_hardware_binding_and_legality(tree, dag, nullptr, target, hw, tuning.grammar);
     return tree;
 }
 
-std::vector<ScheduleTree> enumerate_subgraph_candidates(const DAGInfo &dag,
+std::vector<ScheduleTree> enumerate_subgraph_candidates(const FuncGraphInfo &dag,
                                                         const TraceReport &trace,
                                                         int subgraph_id,
                                                         const Target &target,
@@ -1109,7 +1233,7 @@ std::vector<ScheduleTree> enumerate_subgraph_candidates(const DAGInfo &dag,
     return select_prioritized_candidates(buckets, baseline, pool_cap, subgraph_id, seed);
 }
 
-ScheduleTree graft_subgraph_schedules(const DAGInfo &dag,
+ScheduleTree graft_subgraph_schedules(const FuncGraphInfo &dag,
                                       const std::vector<ScheduleTree> &per_subgraph_trees) {
     const int n_funcs = static_cast<int>(dag.nodes.size());
     ScheduleTree grafted;
@@ -1181,7 +1305,7 @@ ScheduleTree graft_subgraph_schedules(const DAGInfo &dag,
                 continue;
             }
             for (const VirtualStageSpec &vn : ext_src->virtual_nodes) {
-                if (vn.kind == VirtualNodeKind::WrapEdge) {
+                if (vn.kind == VirtualNodeKind::WrapEdge || vn.kind == VirtualNodeKind::SplitCone) {
                     const std::string eff_anc = vn.effective_anchor_func();
                     if (!eff_anc.empty() && sg_names.count(eff_anc) > 0) {
                         grafted.funcs[ext_idx].virtual_nodes.push_back(vn);
@@ -1199,11 +1323,16 @@ ScheduleTree graft_subgraph_schedules(const DAGInfo &dag,
         if (!spec.virtual_nodes.empty()) {
             std::vector<VirtualStageSpec> kept_vn;
             for (const VirtualStageSpec &vn : spec.virtual_nodes) {
-                if (vn.kind == VirtualNodeKind::WrapEdge) {
+                if (vn.kind == VirtualNodeKind::WrapEdge || vn.kind == VirtualNodeKind::SplitCone) {
                     FuncScheduleSpec probe = spec;
                     probe.placement = PlacementKind::ComputeAt;
                     probe.compute_at_func = vn.effective_anchor_func();
                     probe.compute_at_var = vn.compute_at_var;
+                    if (!vn.store_at_var.empty()) {
+                        probe.placement = PlacementKind::StoreAtComputeAt;
+                        probe.store_at_func = vn.effective_anchor_func();
+                        probe.store_at_var = vn.store_at_var;
+                    }
                     if (!has_valid_grafted_compute_at_target(dag, grafted, probe)) {
                         continue;
                     }

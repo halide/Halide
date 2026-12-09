@@ -415,7 +415,7 @@ bool should_reorder_before_fuse_sim(const SimStage &stage, const StageScheduleSp
     return false;
 }
 
-const FuncNode *lookup_dag_node(const DAGInfo &dag, const FuncScheduleSpec &spec) {
+const FuncNode *lookup_func_graph_node(const FuncGraphInfo &dag, const FuncScheduleSpec &spec) {
     if (!spec.func_name.empty()) {
         if (const FuncNode *n = dag.find_node(spec.func_name)) {
             return n;
@@ -477,7 +477,7 @@ SimFunc build_initial_sim_func(const FuncScheduleSpec &spec,
             s0.dims.push_back(SimDim{"__outermost", false, false});
             sf.stages.push_back(std::move(s0));
 
-            // Update stages from DAGInfo::StageAnalysis (captured prior to any in-memory scheduling).
+            // Update stages from FuncGraphInfo::StageAnalysis (captured prior to any in-memory scheduling).
             int max_update_stage = 0;
             for (const auto &sa : node->stages) {
                 max_update_stage = std::max(max_update_stage, sa.stage_index);
@@ -537,7 +537,7 @@ SimFunc build_initial_sim_func(const FuncScheduleSpec &spec,
         return sf;
     }
 
-    // Fallback when `DAGInfo` does not contain a matching node (e.g. standalone unit tests):
+    // Fallback when `FuncGraphInfo` does not contain a matching node (e.g. standalone unit tests):
     // infer initial pure and reduction dimensions directly from the ScheduleTree spec.
     for (const auto &so : spec.storage_order) {
         if (!so.empty() && std::find(sf.pure_args.begin(), sf.pure_args.end(), so) == sf.pure_args.end()) {
@@ -797,7 +797,9 @@ void emit_stage_rfactor_cpp(const FuncScheduleSpec &spec,
     }
 
     if ((spec.placement == PlacementKind::ComputeRoot || sf.is_output) && !target.has_gpu_feature()) {
-        const int cl_elems = std::max(2, 64 / std::max(1, sf.primary_type.bytes()));
+        const int line_bytes =
+            (target.arch == Target::ARM && (target.os == Target::MacOS || target.os == Target::IOS)) ? 128 : 64;
+        const int cl_elems = std::max(2, line_bytes / std::max(1, sf.primary_type.bytes()));
         if (!sf.pure_args.empty()) {
             body_out << "\n    .align_storage(" << inter_c << ".args()[0], " << cl_elems << ")";
         }
@@ -988,6 +990,17 @@ void append_stage_reshaping_and_bindings_cpp(const FuncScheduleSpec &spec,
             sim_st.mark_parallel(b.var);
             chain.push_back(".gpu_lanes(" + vars.ref(b.var, is_rv) + ")");
             break;
+        }
+    }
+
+    if (!st.sme_streaming_var.empty() && !target.has_gpu_feature() &&
+        target.has_feature(Target::SME2) && target.sme_streaming_vector_bits() > 0) {
+        if (st.sme_streaming_var == "__outermost") {
+            sim_st.touched = true;
+            chain.push_back(".sme_streaming()");
+        } else if (const SimDim *sd = sim_st.find_dim(st.sme_streaming_var)) {
+            sim_st.touched = true;
+            chain.push_back(".sme_streaming(" + vars.ref(st.sme_streaming_var, sd->is_rvar) + ")");
         }
     }
 
@@ -1205,7 +1218,7 @@ void emit_var_and_rvar_declarations(std::ostringstream &out,
 }  // namespace
 
 std::string emit_schedule_source(const ScheduleTree &tree,
-                                 const DAGInfo &dag,
+                                 const FuncGraphInfo &dag,
                                  const Target &target,
                                  const std::string &summary_comment) {
     std::ostringstream header_out;
@@ -1228,7 +1241,7 @@ std::string emit_schedule_source(const ScheduleTree &tree,
     std::vector<bool> need_func(tree.funcs.size(), false);
     std::map<std::string, size_t> name_to_pos;
     for (size_t i = 0; i < tree.funcs.size(); ++i) {
-        dag_nodes[i] = lookup_dag_node(dag, tree.funcs[i]);
+        dag_nodes[i] = lookup_func_graph_node(dag, tree.funcs[i]);
         if (!tree.funcs[i].func_name.empty()) {
             name_to_pos.emplace(tree.funcs[i].func_name, i);
         }

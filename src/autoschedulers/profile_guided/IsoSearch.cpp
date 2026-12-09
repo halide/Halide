@@ -31,7 +31,7 @@ struct IsoHash64 {
 
 // Classifies a subgraph's total working-set bytes into hardware residency regime:
 // 0 = L1-resident, 1 = L2-resident, 2 = L3/DRAM-streaming.
-int classify_cache_residency_tier(const DAGInfo &dag,
+int classify_cache_residency_tier(const FuncGraphInfo &dag,
                                   const Subgraph &sg,
                                   const HardwareProfile &hw) {
     uint64_t total_bytes = 0;
@@ -58,7 +58,7 @@ int classify_cache_residency_tier(const DAGInfo &dag,
 
 // Computes an extent-invariant structural hash for `sg` capturing node count, topological local
 // wiring, stage ranks, RVar counts/associativity, op-type profile, element widths, and cache tier.
-uint64_t compute_subgraph_iso_signature(const DAGInfo &dag,
+uint64_t compute_subgraph_iso_signature(const FuncGraphInfo &dag,
                                         const Subgraph &sg,
                                         const HardwareProfile &hw) {
     IsoHash64 h;
@@ -121,7 +121,7 @@ uint64_t compute_subgraph_iso_signature(const DAGInfo &dag,
 }  // namespace
 
 std::vector<SubgraphIsoGroup> build_subgraph_isomorphism_groups(
-    const DAGInfo &dag,
+    const FuncGraphInfo &dag,
     const std::vector<Subgraph> &subgraphs,
     const HardwareProfile &hw) {
     std::vector<SubgraphIsoGroup> groups;
@@ -155,7 +155,7 @@ std::vector<SubgraphIsoGroup> build_subgraph_isomorphism_groups(
     return groups;
 }
 
-int transfer_isomorphic_winner_variant(const DAGInfo &dag,
+int transfer_isomorphic_winner_variant(const FuncGraphInfo &dag,
                                        const Subgraph &rep_sg,
                                        const ScheduleTree &rep_winner,
                                        const Subgraph &peer_sg,

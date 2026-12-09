@@ -63,8 +63,9 @@ add_halide_library(
 | Key                  | Default                                      | Description                                                                                                                |
 | :------------------- | :------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------- |
 | `mode`               | `auto`                                       | `auto`, `full` (from scratch), `partial` (lock user-scheduled anchors), `refine` (recursive monotonic tuning), `retarget`. |
+| `engine`             | `legacy`                                     | Search engine (`legacy` or `groups`; alias `search_engine`, matching `search.engine` in `TuningConfig` JSON).              |
 | `hw_profile`         | Auto-probed                                  | Path to explicit `HardwareProfile` JSON file.                                                                              |
-| `config`             | [`default_config.json`](default_config.json) | Optional `TuningConfig` JSON file overriding DAG, grammar, pruner, and search thresholds (partial overrides supported).    |
+| `config`             | [`default_config.json`](default_config.json) | Optional `TuningConfig` JSON file overriding `func_graph`, `grammar`, `pruner`, and `search` thresholds.                   |
 | `schedule_in`        | *(empty)*                                    | Optional canonical `ScheduleTree` JSON file to replay directly (`<1 ms`) or seed `partial`/`refine`/`retarget` modes.      |
 | `schedule_out`       | *(empty)*                                    | Optional output path to save the winning canonical `ScheduleTree` JSON alongside `.schedule.h`.                            |
 | `budget_sec`         | `60`                                         | Wall-clock time budget in seconds.                                                                                         |

@@ -36,7 +36,7 @@ int64_t estimated_buffer_bytes(const Argument &arg) {
 
 }  // namespace
 
-PipelineWork compute_pipeline_work(const DAGInfo &dag) {
+PipelineWork compute_pipeline_work(const FuncGraphInfo &dag) {
     PipelineWork work;
     for (const FuncNode &node : dag.nodes) {
         if (node.is_extern || (node.is_wrapper && node.producers.empty())) {

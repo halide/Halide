@@ -1,6 +1,6 @@
-#include "DAGAnalyzer.h"
+#include "Analyzer.h"
 
-#include "FusionDP.h"
+#include "Fusion.h"
 #include "RecomputeOrStore.h"
 
 #include "ASLog.h"
@@ -86,7 +86,7 @@ bool is_channel_dim_name(const std::string &var) {
 int64_t default_extent_for_dim(const std::string &var,
                                int dim_idx,
                                int total_dims,
-                               const DAGTuningConfig &dtune) {
+                               const FuncGraphTuningConfig &dtune) {
     if (var == "rgba") {
         return 4;
     }
@@ -127,7 +127,7 @@ Interval make_scalar_param_interval(const Parameter &p) {
 
 Scope<Interval> build_parameter_scope(const std::vector<Function> &outputs,
                                       const std::vector<Stmt> &requirements,
-                                      const DAGTuningConfig &dtune) {
+                                      const FuncGraphTuningConfig &dtune) {
     Scope<Interval> scope;
     Stmt req_stmt = requirements.empty() ? Stmt() : Block::make(requirements);
     std::vector<InferredArgument> inferred = Halide::Internal::infer_arguments(req_stmt, outputs);
@@ -736,7 +736,7 @@ int int_log2_floor(int v) {
 void initialize_topological_nodes(const std::vector<std::string> &order,
                                   const std::map<std::string, Function> &env,
                                   const std::set<std::string> &output_names,
-                                  DAGInfo &dag,
+                                  FuncGraphInfo &dag,
                                   std::unordered_map<std::string, int> &lookup_index) {
     const int num_nodes = static_cast<int>(order.size());
     dag.nodes.resize(num_nodes);
@@ -786,7 +786,7 @@ DimBound resolve_func_dim_bound(const Function &fn,
                                 bool is_output,
                                 int d,
                                 int dims,
-                                const DAGTuningConfig &dtune,
+                                const FuncGraphTuningConfig &dtune,
                                 const Scope<Interval> &param_scope,
                                 const Box *propagated_req_box,
                                 const Box &update_provided_box,
@@ -893,16 +893,33 @@ DimBound resolve_func_dim_bound(const Function &fn,
         auto cmax = try_eval_const_i64((*const_req_box)[d].max);
         bool upd_ok = true;
         if (!fn.updates().empty()) {
-            if (static_cast<size_t>(d) >= const_update_box.size()) {
-                upd_ok = false;
-            } else {
-                auto umin = try_eval_const_i64(const_update_box[d].min);
-                auto umax = try_eval_const_i64(const_update_box[d].max);
-                if (!umin || !umax) {
+            bool pure_lhs_on_all_updates = (static_cast<size_t>(d) < fn.args().size());
+            if (pure_lhs_on_all_updates) {
+                const std::string &pvar = fn.args()[static_cast<size_t>(d)];
+                for (const Definition &udef : fn.updates()) {
+                    if (static_cast<size_t>(d) >= udef.args().size()) {
+                        pure_lhs_on_all_updates = false;
+                        break;
+                    }
+                    const Variable *uv = udef.args()[static_cast<size_t>(d)].as<Variable>();
+                    if (!uv || uv->name != pvar || uv->reduction_domain.defined()) {
+                        pure_lhs_on_all_updates = false;
+                        break;
+                    }
+                }
+            }
+            if (!pure_lhs_on_all_updates) {
+                if (static_cast<size_t>(d) >= const_update_box.size()) {
                     upd_ok = false;
-                } else if (cmin && cmax) {
-                    cmin = (std::min)(*cmin, *umin);
-                    cmax = (std::max)(*cmax, *umax);
+                } else {
+                    auto umin = try_eval_const_i64(const_update_box[d].min);
+                    auto umax = try_eval_const_i64(const_update_box[d].max);
+                    if (!umin || !umax) {
+                        upd_ok = false;
+                    } else if (cmin && cmax) {
+                        cmin = (std::min)(*cmin, *umin);
+                        cmax = (std::max)(*cmax, *umax);
+                    }
                 }
             }
         }
@@ -939,10 +956,10 @@ DimBound resolve_func_dim_bound(const Function &fn,
 
 // Propagates `root_bounds` and `estimated_root_bytes` backward from outputs to producers.
 void propagate_root_bounds_backward(const std::vector<std::string> &order,
-                                    const DAGTuningConfig &dtune,
+                                    const FuncGraphTuningConfig &dtune,
                                     const Scope<Interval> &param_scope,
                                     const FuncValueBounds &func_val_bounds,
-                                    DAGInfo &dag) {
+                                    FuncGraphInfo &dag) {
     const int num_nodes = static_cast<int>(dag.nodes.size());
     std::map<std::string, Box> required_boxes;
     std::map<std::string, Box> const_required_boxes;
@@ -1095,7 +1112,7 @@ void propagate_root_bounds_backward(const std::vector<std::string> &order,
 // Populates `StageAnalysis` and incoming `EdgeFootprint`s for an extern `FuncNode`.
 void analyze_extern_func_node(int node_idx,
                               const std::unordered_map<std::string, int> &lookup_index,
-                              DAGInfo &dag,
+                              FuncGraphInfo &dag,
                               std::vector<std::vector<std::pair<bool, bool>>> &edge_decimates_xy,
                               std::vector<std::vector<std::pair<bool, bool>>> &edge_upsamples_xy) {
     FuncNode &node = dag.nodes[node_idx];
@@ -1550,12 +1567,12 @@ void analyze_stage_operand_reuse_matrix(const std::vector<CollectedCallSite> &ca
     }
 }
 
-// Marks structural cut points via `FusionDP` (`solve_fusion_dp_cuts`).
+// Marks structural cut points via `Fusion` (`solve_fusion_cuts`).
 void mark_structural_cut_nodes(const Target &target,
                                const HardwareProfile &hw,
                                const TuningConfig &tuning,
-                               DAGInfo &dag) {
-    solve_fusion_dp_cuts(target, hw, tuning, dag);
+                               FuncGraphInfo &dag) {
+    solve_fusion_cuts(target, hw, tuning, dag);
 }
 
 // Sets `FuncNode::round_up_safe`. A `RoundUp` split over-computes up to `factor - 1` extra points,
@@ -1566,7 +1583,7 @@ void mark_structural_cut_nodes(const Target &target,
 // producer, which must itself be widening-safe. Nodes are in topological order (producers first).
 void mark_round_up_safe_funcs(const Scope<Interval> &param_scope,
                               const FuncValueBounds &func_val_bounds,
-                              DAGInfo &dag) {
+                              FuncGraphInfo &dag) {
     const size_t n = dag.nodes.size();
     std::vector<bool> widening_safe(n, false);
     for (size_t i = 0; i < n; ++i) {
@@ -1628,7 +1645,7 @@ void mark_round_up_safe_funcs(const Scope<Interval> &param_scope,
 }
 
 // Partitions `dag.nodes` into coarsened `Subgraph`s rooted at structural cut nodes.
-void partition_dag_into_subgraphs(const TuningConfig &tuning, DAGInfo &dag) {
+void partition_func_graph_into_subgraphs(const TuningConfig &tuning, FuncGraphInfo &dag) {
     const int num_nodes = static_cast<int>(dag.nodes.size());
     std::vector<int> owner_cut(num_nodes, -1);
 
@@ -1659,7 +1676,7 @@ void partition_dag_into_subgraphs(const TuningConfig &tuning, DAGInfo &dag) {
                 ops += sa.ops.total_alu_ops() + sa.ops.loads;
             }
             if (node.func.can_be_inlined() &&
-                (node.prefer_inline || ops <= tuning.dag.shared_helper_inline_max_ops)) {
+                (node.prefer_inline || ops <= tuning.func_graph.shared_helper_inline_max_ops)) {
                 owner_cut[i] = *consumer_cuts.rbegin();
             } else {
                 node.is_structural_cut = true;
@@ -1707,13 +1724,13 @@ void partition_dag_into_subgraphs(const TuningConfig &tuning, DAGInfo &dag) {
 
 }  // namespace
 
-DAGInfo analyze_dag(const Pipeline &pipeline,
-                    const Target &target,
-                    const HardwareProfile &hw,
-                    const TuningConfig &tuning) {
-    user_assert(pipeline.defined()) << "analyze_dag: pipeline is undefined\n";
+FuncGraphInfo analyze_func_graph(const Pipeline &pipeline,
+                                 const Target &target,
+                                 const HardwareProfile &hw,
+                                 const TuningConfig &tuning) {
+    user_assert(pipeline.defined()) << "analyze_func_graph: pipeline is undefined\n";
 
-    DAGInfo dag;
+    FuncGraphInfo dag;
     Pipeline mutable_pipe = pipeline;
     dag.inferred_args = mutable_pipe.infer_arguments();
 
@@ -1735,11 +1752,11 @@ DAGInfo analyze_dag(const Pipeline &pipeline,
     std::unordered_map<std::string, int> lookup_index;
     initialize_topological_nodes(order, env, output_names, dag, lookup_index);
 
-    Scope<Interval> param_scope = build_parameter_scope(outputs, pipeline.requirements(), tuning.dag);
+    Scope<Interval> param_scope = build_parameter_scope(outputs, pipeline.requirements(), tuning.func_graph);
     FuncValueBounds func_val_bounds =
-        build_safe_func_value_bounds(order, env, tuning.dag.value_bounds_max_dag_nodes);
+        build_safe_func_value_bounds(order, env, tuning.func_graph.value_bounds_max_func_graph_nodes);
 
-    propagate_root_bounds_backward(order, tuning.dag, param_scope, func_val_bounds, dag);
+    propagate_root_bounds_backward(order, tuning.func_graph, param_scope, func_val_bounds, dag);
 
     std::vector<std::pair<int, int>> node_octaves_xy(num_nodes, {0, 0});
     std::vector<std::vector<std::pair<bool, bool>>> edge_decimates_xy(num_nodes);
@@ -1858,7 +1875,7 @@ DAGInfo analyze_dag(const Pipeline &pipeline,
                 }
 
                 // Collect all Halide Func and Image calls in this stage.
-                const int max_let_nodes = (std::max)(1, tuning.dag.small_let_unfold_max_nodes);
+                const int max_let_nodes = (std::max)(1, tuning.func_graph.small_let_unfold_max_nodes);
                 std::vector<CollectedCallSite> call_sites;
                 for (const Expr &v : def.values()) {
                     collect_stage_calls(v, call_sites, max_let_nodes);
@@ -2269,7 +2286,7 @@ DAGInfo analyze_dag(const Pipeline &pipeline,
                                         dag.nodes[grp.prod_idx].root_bounds[pd].extent_est :
                                         cons_ext;
                                 if (s32 >= 1 && s128 >= s32 && s128 < 96 &&
-                                    static_cast<double>(delta_s) * tuning.dag.sublinear_probe_max_growth_ratio <= 96.0 &&
+                                    static_cast<double>(delta_s) * tuning.func_graph.sublinear_probe_max_growth_ratio <= 96.0 &&
                                     (grp.prod_idx < 0 || prod_ext * 2 <= cons_ext)) {
                                     const int ratio_q = (grp.prod_idx >= 0 && prod_ext >= 1) ?
                                                             static_cast<int>(cons_ext / prod_ext) :
@@ -2316,10 +2333,22 @@ DAGInfo analyze_dag(const Pipeline &pipeline,
                     }
 
                     if (grp.call_type == Call::Halide && grp.prod_idx >= 0) {
+                        FuncNode &prod_node = dag.nodes[grp.prod_idx];
                         if (ef.binds_rvar_to_pure_dim) {
                             sa.has_rvar_bound_producer = true;
+                            bool only_raw_input_chain = prod_node.producers.empty();
+                            if (!only_raw_input_chain && prod_node.producers.size() == 1) {
+                                if (const FuncNode *gp = dag.find_node(prod_node.producers[0])) {
+                                    only_raw_input_chain = gp->is_wrapper && gp->producers.empty();
+                                }
+                            }
+                            const bool is_leaf_input_wrap =
+                                only_raw_input_chain && prod_node.stages.size() == 1 &&
+                                prod_node.stages[0].ops.total_alu_ops() <= 4;
+                            if (!is_leaf_input_wrap) {
+                                node.has_nonwrapper_rvar_producer = true;
+                            }
                         }
-                        FuncNode &prod_node = dag.nodes[grp.prod_idx];
                         if (std::find(node.producers.begin(), node.producers.end(), prod_node.name) ==
                             node.producers.end()) {
                             node.producers.push_back(prod_node.name);
@@ -2335,7 +2364,7 @@ DAGInfo analyze_dag(const Pipeline &pipeline,
                 }
 
                 extract_ast_phase_periods_and_min_bytes(
-                    def, f_args, call_sites, tuning.dag.max_phase_lcm_period, max_let_nodes,
+                    def, f_args, call_sites, tuning.func_graph.max_phase_lcm_period, max_let_nodes,
                     node.phase_period_per_dim, node.min_ast_elem_bytes);
                 analyze_stage_operand_reuse_matrix(
                     call_sites, pure_var_set, rvar_set, i, lookup_index, sa);
@@ -2346,6 +2375,9 @@ DAGInfo analyze_dag(const Pipeline &pipeline,
                 } else if (s == 0 && num_stages == 1 && sa.rvars.empty() && groups.size() == 1 &&
                            groups[0].call_type == Call::Halide && groups[0].prod_idx >= 0) {
                     const FuncNode &pnode = dag.nodes[groups[0].prod_idx];
+                    if (pnode.has_nonwrapper_rvar_producer) {
+                        node.has_nonwrapper_rvar_producer = true;
+                    }
                     if (pnode.preferred_reuse_lane_dim >= 0 &&
                         static_cast<size_t>(pnode.preferred_reuse_lane_dim) <
                             groups[0].sites.front()->unfolded_args.size()) {
@@ -2468,7 +2500,7 @@ DAGInfo analyze_dag(const Pipeline &pipeline,
     mark_round_up_safe_funcs(param_scope, func_val_bounds, dag);
     mark_structural_cut_nodes(target, hw, tuning, dag);
     mark_cheaper_to_recompute(target, hw, dag);
-    partition_dag_into_subgraphs(tuning, dag);
+    partition_func_graph_into_subgraphs(tuning, dag);
 
     aslog(1) << "ProfileGuided: DAG analyzed (" << dag.nodes.size() << " funcs, "
              << dag.subgraphs.size() << " subgraphs, max_pyramid_depth="

@@ -18,6 +18,24 @@ tournament search, an ephemeral online surrogate, and closed-loop CEGAR repair).
 
 ### Current Headline Status
 
+- **Section 9 (2026-12) Update: module/`FuncGraph` naming cleanup, M5 CPU/Metal
+  upgrades, ARM `SME2`, and `search.engine=groups|legacy`.** Renamed core
+  modules (`Analyzer`, `Fusion`, `Pruner`, `Candidates`, `Helpers`, `Legality`,
+  `Placement`, `Reduction`, `Tiling`) and `FuncGraph*` types; added live macOS
+  `MTLDevice` + 48 MiB SLC probing, Darwin `kqueue(EVFILT_PROC)` parent-exit
+  cleanup, and XNU `phys_footprint` memory caps; extended `RecomputeOrStore` to
+  GPU/SLC with topological liveness-interval `GPUShared` accounting and
+  capacity-driven Metal partitioning (`camera_pipe` Metal
+  **`0.13x → 0.41–0.44x`**, `nl_means` Metal **`0.72x → 0.76–0.78x`**,
+  `bilateral_grid` Metal **`1.50x`** via explicit-consumer `SelfWrapRoot`);
+  resolved M5 CPU `4x5x1` 20-register NEON contraction blockers (`conv_layer`
+  CPU **`0.66x → 0.93x`**) and added vectorized scanline `SplitCone` (`hist` CPU
+  **`0.39x → 0.82–0.83x`**) plus ARM `SME2` `.sme_streaming()` candidates; and
+  implemented GPU `group_additivity`, per-group hardware bottleneck attribution,
+  and `search.engine=groups|legacy` (`bilateral_grid` CPU **`0.92x`**, `hist`
+  CPU **`0.82x`**). See
+  [Section 9](#9-module-naming-simplification-m5-cpumetal-upgrades--groups-engine-2026-12).
+
 - **Section 8 (2026-12) Update: macOS / Apple M5 Max port.** All 6 CTests pass
   on macOS. Fixed the Apple core-class probe (M5 Max "Super" + "Performance"
   cores were treated as 6 P + 12 E, so PGAS planned for 6 of 18 threads), the
@@ -1901,3 +1919,111 @@ structure. CUDA shows the same gap (0.37x, Section 3.2).
    measured candidates.
 4. Honor `halide_reuse_device_allocations` in the Metal runtime (a Halide
    runtime change, separate from PGAS).
+
+______________________________________________________________________
+
+## 9. Module Naming Simplification, M5 CPU/Metal Upgrades & `groups` Engine (2026-12)
+
+### 9.1 Module & `FuncGraph` Naming Cleanup
+
+Simplified core module and type names across
+`src/autoschedulers/profile_guided/`:
+
+- Renamed `DAGAnalyzer` → `Analyzer` (`FuncGraphInfo`, `analyze_func_graph`,
+  `FuncGraphTuningConfig`), `FusionDP` → `Fusion`, `AnalyticalPruner` →
+  `Pruner`, `RuleGenerator` → `Candidates`, and dropped the `Rule` prefix from
+  `Helpers`, `Legality`, `Placement`, `Reduction`, and `Tiling`.
+- Replaced numbered `_rule1_.._rule5_` entry points with descriptive names
+  (`apply_placement_and_storage`, `apply_canonical_tiling`,
+  `apply_rdom_decomposition`, `apply_hardware_binding_and_legality`,
+  `evaluate_l1_and_gpu_shared`, `evaluate_l2_and_memory_limit`,
+  `evaluate_and_repair_tlb_pages`, `evaluate_register_unroll_cap`,
+  `evaluate_roofline_lower_bound`), while keeping backward-compatible JSON
+  parsing for legacy `"dag"` and `*_dag_*` keys.
+
+### 9.2 Apple Silicon M5 Max Probing & macOS Worker Sandboxing
+
+- **`HardwareProfile`**: added runtime `MTLDevice` probing via `dlopen`
+  (`maxThreadgroupMemoryLength`, `maxThreadsPerThreadgroup`, `hasUnifiedMemory`,
+  and `MTLGPUFamilyApple9`+ `dynamic_caching`), Apple Silicon SLC estimation
+  (`48 MiB` on M5 Max), `CoreTopology::heterogeneous_perf_cores` (`true` when
+  multiple performance-class clusters such as "Super" + "Performance" coexist),
+  and `MemorySystem::gpu_launch_ns`, updating `targets/apple_m5_max*.json`.
+- **macOS Worker Pool & Memory Cap**: added `kqueue(EVFILT_PROC, NOTE_EXIT)`
+  parent-exit cleanup in `worker_main.cpp`, default `SIGHUP`/`SIGTERM`
+  restoration and `SIGCONT` in `WorkerPool.cpp`, and Darwin
+  `task_info(TASK_VM_INFO)` `phys_footprint` enforcement in `worker_main.cpp`
+  and `SandboxedRunner.cpp` (since XNU `setrlimit(RLIMIT_AS)` is a no-op).
+
+### 9.3 GPU `RecomputeOrStore`, Topological `GPUShared` Liveness & Metal `nl_means`
+
+- **GPU `RecomputeOrStore` & Cost Probes**: added `gpu_kernel_launch_ns`, GPU
+  `intermediate_alloc_ns_per_byte`, and GPU `sustained_stencil_gops` in
+  `GroupEval`, extending `mark_cheaper_to_recompute` to GPU and unified-memory
+  SLC targets.
+- **Liveness-Interval `GPUShared` Accounting & Metal Partitioning**: replaced
+  monotonic per-kernel `GPUShared` sums in `Placement` and `Pruner` with
+  topological `[birth, last_consumer_read]` liveness intervals matching
+  `FuseGPUThreadLoops.cpp`, and made `Fusion`'s `gpu_subgraph_partition`
+  capacity-driven on Metal / `dynamic_caching` GPUs so 28-stage `camera_pipe`
+  fuses into one subgraph instead of splitting into 6 kernels (`0.13x` →
+  `0.41–0.44x`, `1.30 ms` → `0.89–0.97 ms`, >3x faster on M5 Metal; remaining
+  gap is per-call `MTLComputePipelineState` compilation in core Halide's
+  `src/runtime/metal.cpp`).
+- **Metal `nl_means` & `SelfWrapRoot`**: preserved pure-LHS pass-through
+  constant bounds across update stages in `Analyzer`, promoted 4-channel
+  spatially-pointwise accumulators (`non_local_means_sum`) to
+  `MemoryType::Register` at `GPUThread` (`nl_means` `0.72x` → `0.76–0.78x`), and
+  fixed `ScheduleGraph::apply_self_wrap_root` to pass explicit consumer handles
+  (`f.in(targets)`) so `deep_copy`-cloned pipelines substitute calls cleanly
+  (`bilateral_grid` Metal `0.384 ms` vs `0.575 ms` manual = `1.50x`).
+
+### 9.4 Apple M5 CPU Contractions (`conv_layer`), Scatter `SplitCone` (`hist`) & ARM `SME2`
+
+- **`conv_layer` (`0.66x` → `0.93x`, `13.25 ms` → `8.73–9.20 ms`)**: resolved
+  three interacting blockers that previously defeated the `4x5x1` (20-register
+  NEON) micro-tile: (1) `TensorTiler` used `TailStrategy::RoundUp` on inner
+  `dvec` splits of output epilogues (`relu`), causing `Legality` to reset `relu`
+  to a 1-vector fallback; (2) `Placement::init_root_tile_box` shrank
+  `outer_box_of` along non-parallel `x`, preventing `conv` from nesting at
+  `relu.pg_xo`; and (3) leaf input wrappers (`input_im`, `filter_im`) blocked
+  channel-outer (`co` outside `xo`) ordering.
+- **`hist` (`0.39x` → `0.82–0.83x`, `1.34 ms` → `0.67 ms`)**: added vectorized
+  scanline `SplitCone` (`Y.clone_in(hist_rows)` on `MemoryType::Stack`) for pure
+  conversions shared with scalar scatter stages, preserved cross-subgraph
+  `SplitCone` nodes in `graft_subgraph_schedules`, and added `+selfwrap` /
+  `+sme2` diversity tags in `Pruner` alongside the `SelfWrapRoot`
+  `f.in(targets)` fix.
+- **ARM `SME2` (`.sme_streaming(...)`)**: plumbed
+  `StageScheduleSpec::sme_streaming_var` end-to-end (`ScheduleTree`,
+  `ScheduleEmitter`, `ScheduleExplainer`, `Legality`, `Candidates`) for
+  compute-dense stages (`>= 12` ALU ops/pt, SVL512 16-lane float32 vectors
+  nested inside `.parallel(...)`), guarded `Target::Profile` against
+  `.sme_streaming()` closures in `SandboxedRunner`, and prevented profiled Phase
+  3a timings from poisoning un-instrumented Phase 3c finalist selection.
+
+### 9.5 `search.engine = "groups" | "legacy"` & Per-Group Attribution
+
+- Unlocked `GroupEval::promote_to_root` and `experiment=group_additivity` on GPU
+  targets via `build_safe_root_func_spec`.
+- Added `measure_group_profile_metrics` in `GroupEval` to attribute isolated
+  group runtimes + intermediate allocation + GPU launch overhead onto
+  `FuncProfileMetrics` and `DecisionLog::bottlenecks` whenever `Target::Profile`
+  is disabled (GPU, `SME2`, and `>= 22`-node CPU graphs).
+- Implemented `SearchEngine::Groups` (`search.engine = "groups"` /
+  `autoscheduler.engine=groups`): isolated per-subgraph timing, `all_root` +
+  `RecomputeOrStore` seeding, iterative pairwise group merges (`Inline`, tile
+  `ComputeAt` / `GPUShared`, CPU `StoreAtComputeAt`), per-edge gather
+  `SplitCone` (`local_laplacian`), and 4D `(x, y, z, c)` slice-pyramid hoisting
+  (`lens_blur`).
+
+| Target & Engine (M5 Max, 20 s budget) | `bilateral_grid` | `camera_pipe` | `conv_layer` | `hist` | `local_laplacian` | `nl_means` |
+| :------------------------------------ | ---------------: | ------------: | -----------: | -----: | ----------------: | ---------: |
+| CPU (`host`, `legacy`)                |            0.86x |         0.61x |        0.93x |  0.83x |             0.68x |          — |
+| CPU (`host`, `groups`)                |            0.92x |         0.50x |        0.91x |  0.82x |             0.67x |          — |
+| Metal (`host-metal`, `legacy`)        |            1.50x |         0.41x |        6.59x |      — |             0.33x |      0.76x |
+
+Remaining out-of-PGAS core Halide Metal items (deferred from PGAS-scoped work):
+caching `MTLComputePipelineState` across calls in `halide_metal_run`
+(`src/runtime/metal.cpp`), honoring `halide_reuse_device_allocations` in the
+Metal allocator, and adding `Atomic` codegen in `src/CodeGen_Metal_Dev.cpp`.

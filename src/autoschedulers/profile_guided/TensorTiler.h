@@ -1,9 +1,9 @@
 #ifndef HALIDE_PROFILE_GUIDED_TENSOR_TILER_H
 #define HALIDE_PROFILE_GUIDED_TENSOR_TILER_H
 
-#include "DAGAnalyzer.h"
+#include "Analyzer.h"
 #include "HardwareProfile.h"
-#include "RuleHelpers.h"
+#include "Helpers.h"
 #include "ScheduleTree.h"
 #include "TraceAnalyzer.h"
 #include "TuningConfig.h"
@@ -91,7 +91,7 @@ bool apply_cpu_nd_channel_first_tiling(FuncScheduleSpec &spec,
 // operands feeding a multi-warp contraction stage `cnode`.
 // Side effects: Mutates producer `virtual_nodes` (`WrapEdge`) in `tree` and `active_shared_bytes`.
 void stage_contraction_operands_in_shared(ScheduleTree &tree,
-                                          const DAGInfo &dag,
+                                          const FuncGraphInfo &dag,
                                           const FuncNode &cnode,
                                           const FuncNode &root_host_node,
                                           const std::string &shared_anchor_func,

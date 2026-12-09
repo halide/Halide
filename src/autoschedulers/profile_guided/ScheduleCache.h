@@ -1,7 +1,7 @@
 #ifndef HALIDE_PROFILE_GUIDED_SCHEDULE_CACHE_H
 #define HALIDE_PROFILE_GUIDED_SCHEDULE_CACHE_H
 
-#include "DAGAnalyzer.h"
+#include "Analyzer.h"
 #include "HardwareProfile.h"
 #include "Options.h"
 #include "ScheduleTree.h"

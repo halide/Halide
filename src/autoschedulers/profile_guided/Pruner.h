@@ -1,7 +1,7 @@
-#ifndef HALIDE_PROFILE_GUIDED_ANALYTICAL_PRUNER_H
-#define HALIDE_PROFILE_GUIDED_ANALYTICAL_PRUNER_H
+#ifndef HALIDE_PROFILE_GUIDED_PRUNER_H
+#define HALIDE_PROFILE_GUIDED_PRUNER_H
 
-#include "DAGAnalyzer.h"
+#include "Analyzer.h"
 #include "HardwareProfile.h"
 #include "ScheduleTree.h"
 #include "TraceAnalyzer.h"
@@ -36,7 +36,7 @@ struct SubgraphPruneStats {
 // annotating estimated L1/L2/TLB/Roofline fields on each FuncScheduleSpec and
 // optionally injecting strip/channel splits when TLB active pages exceed budget.
 PruneDecision evaluate_and_prune_subgraph(ScheduleTree &candidate,
-                                          const DAGInfo &dag,
+                                          const FuncGraphInfo &dag,
                                           const TraceReport &trace,
                                           int subgraph_id,
                                           const Target &target,
@@ -48,7 +48,7 @@ PruneDecision evaluate_and_prune_subgraph(ScheduleTree &candidate,
 // lower-bound latency, and retains up to `keep_top_k` diverse candidates (always
 // preserving at least one valid schedule via baseline fallback).
 std::vector<ScheduleTree> filter_and_rank_candidates(std::vector<ScheduleTree> candidates,
-                                                     const DAGInfo &dag,
+                                                     const FuncGraphInfo &dag,
                                                      const TraceReport &trace,
                                                      int subgraph_id,
                                                      const Target &target,
@@ -63,4 +63,4 @@ std::vector<ScheduleTree> filter_and_rank_candidates(std::vector<ScheduleTree> c
 }  // namespace Internal
 }  // namespace Halide
 
-#endif  // HALIDE_PROFILE_GUIDED_ANALYTICAL_PRUNER_H
+#endif  // HALIDE_PROFILE_GUIDED_PRUNER_H

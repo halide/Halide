@@ -1,7 +1,7 @@
 #ifndef HALIDE_PROFILE_GUIDED_GUARD_SYNTHESIZER_H
 #define HALIDE_PROFILE_GUIDED_GUARD_SYNTHESIZER_H
 
-#include "DAGAnalyzer.h"
+#include "Analyzer.h"
 #include "HardwareProfile.h"
 #include "JsonParser.h"
 #include "ScheduleTree.h"
@@ -27,7 +27,7 @@ namespace ProfileGuided {
 // the hot path while keeping an exact unspecialized fallback for arbitrary runtime inputs.
 // Side effects: Populates `param_guards` and `specializations` on eligible root `FuncScheduleSpec`s.
 void synthesize_fast_path_guards(ScheduleTree &tree,
-                                 const DAGInfo &dag,
+                                 const FuncGraphInfo &dag,
                                  const Target &target,
                                  const HardwareProfile &hw,
                                  const GrammarTuningConfig &gtune);

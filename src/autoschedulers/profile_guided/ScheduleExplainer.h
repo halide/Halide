@@ -1,7 +1,7 @@
 #ifndef HALIDE_PROFILE_GUIDED_SCHEDULE_EXPLAINER_H
 #define HALIDE_PROFILE_GUIDED_SCHEDULE_EXPLAINER_H
 
-#include "DAGAnalyzer.h"
+#include "Analyzer.h"
 #include "DecisionLog.h"
 #include "HardwareProfile.h"
 #include "ScheduleTree.h"
@@ -17,7 +17,7 @@ namespace ProfileGuided {
 // threads, vector widths against native widths, and (when `log` is given) measured runtime
 // shares. Decisions that look questionable on these same facts get a "Check:" note.
 void explain_schedule(ScheduleTree &tree,
-                      const DAGInfo &dag,
+                      const FuncGraphInfo &dag,
                       const Target &target,
                       const HardwareProfile &hw,
                       const DecisionLog *log = nullptr);

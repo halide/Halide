@@ -1,6 +1,6 @@
 #include "ScheduleTree.h"
 
-#include "DAGAnalyzer.h"
+#include "Analyzer.h"
 #include "GuardSynthesizer.h"
 #include "JsonParser.h"
 #include "ScheduleGraph.h"
@@ -595,8 +595,11 @@ void write_stage_schedule_json(std::ostream &oss, const StageScheduleSpec &st) {
             << "\", \"from_var\": \"" << json_escape(pf.from_var)
             << "\", \"offset\": " << pf.offset << " }";
     }
-    oss << (st.prefetches.empty() ? "]\n" : "\n          ]\n")
-        << "        }";
+    oss << (st.prefetches.empty() ? "]" : "\n          ]");
+    if (!st.sme_streaming_var.empty()) {
+        oss << ",\n          \"sme_streaming_var\": \"" << json_escape(st.sme_streaming_var) << "\"";
+    }
+    oss << "\n        }";
 }
 
 // Writes one `FuncScheduleSpec` as formatted JSON into `oss`.
@@ -697,6 +700,7 @@ StageScheduleSpec parse_stage_schedule_json(const std::map<std::string, JsonValu
     json_read_int(sobj, "stage", "stage_index", 0, &st.stage_index, kScheduleJsonLabel);
     json_read_bool(sobj, "stage", "use_atomic", &st.use_atomic, kScheduleJsonLabel);
     json_read_bool(sobj, "stage", "allow_race_conditions", &st.allow_race_conditions, kScheduleJsonLabel);
+    json_read_optional_string(sobj, "sme_streaming_var", &st.sme_streaming_var);
 
     if (const auto *rf = json_find_object(sobj, "rfactor", kScheduleJsonLabel)) {
         json_read_bool(*rf, "rfactor", "enabled", &st.rfactor.enabled, kScheduleJsonLabel);
@@ -1095,9 +1099,12 @@ void apply_stage_rfactor_directive(Func &f,
     }
 
     if ((spec.placement == PlacementKind::ComputeRoot || is_output) && !target.has_gpu_feature()) {
-        // Pad intermediate slices to 64B cache lines so threads updating distinct `u` lanes never false-share.
+        // Pad intermediate slices to hardware cache lines (128B on Apple Silicon, 64B elsewhere)
+        // so threads updating distinct `u` lanes never false-share.
         const Type elem_t = f.types().empty() ? Float(32) : f.types()[0];
-        const int cl_elems = std::max(2, 64 / std::max(1, elem_t.bytes()));
+        const int line_bytes =
+            (target.arch == Target::ARM && (target.os == Target::MacOS || target.os == Target::IOS)) ? 128 : 64;
+        const int cl_elems = std::max(2, line_bytes / std::max(1, elem_t.bytes()));
         if (inter.args().size() >= 2) {
             inter.align_storage(inter.args()[0], cl_elems);
         }
@@ -1247,6 +1254,15 @@ void apply_stage_reshaping_and_bindings(Stage &stage,
         case LoopAnnotation::GPULane:
             stage.gpu_lanes(loop_var);
             break;
+        }
+    }
+
+    if (!st.sme_streaming_var.empty() && !target.has_gpu_feature() &&
+        target.has_feature(Target::SME2) && target.sme_streaming_vector_bits() > 0) {
+        if (st.sme_streaming_var == "__outermost") {
+            stage.sme_streaming(Var::outermost());
+        } else if (const Dim *sd = find_stage_dim(stage, st.sme_streaming_var)) {
+            stage.sme_streaming(make_stage_var_or_rvar(stage, st.sme_streaming_var, sd->is_rvar()));
         }
     }
 
@@ -1555,9 +1571,15 @@ void lift_stage_schedule_from_definition(int s_idx,
 
     for (const Dim &d : ss.dims()) {
         if (d.var == Var::outermost().name()) {
+            if (d.device_api == DeviceAPI::SMEStreaming && st.sme_streaming_var.empty()) {
+                st.sme_streaming_var = "__outermost";
+            }
             continue;
         }
         const std::string short_v = short_dim_name(d.var);
+        if (d.device_api == DeviceAPI::SMEStreaming) {
+            st.sme_streaming_var = short_v;
+        }
         st.reorder_vars.push_back(short_v);
         if (!d.is_rvar()) {
             ++pure_dim_cnt;
@@ -1771,6 +1793,7 @@ uint64_t ScheduleTree::structural_hash() const {
                 h.mix_i32(pf.offset);
             }
 
+            h.mix_str(st.sme_streaming_var);
             h.mix_bool(st.use_atomic);
             h.mix_bool(st.allow_race_conditions);
 
@@ -1980,7 +2003,7 @@ ScheduleTree ScheduleTree::deserialize_text(const std::string &text) {
 }
 
 ScheduleTree ScheduleTree::lift_from_pipeline(const Pipeline &pipeline,
-                                              const DAGInfo &dag,
+                                              const FuncGraphInfo &dag,
                                               int *num_touched_funcs_out,
                                               int *num_nontrivial_funcs_out) {
     (void)pipeline;

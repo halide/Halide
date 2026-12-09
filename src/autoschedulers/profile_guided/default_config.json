@@ -1,18 +1,18 @@
 {
-  "dag": {
+  "func_graph": {
     "default_spatial_extent": 1024,
     "default_channel_extent": 3,
     "default_batch_extent": 4,
     "default_high_dim_extent": 16,
     "small_let_unfold_max_nodes": 32,
-    "value_bounds_max_dag_nodes": 48,
+    "value_bounds_max_func_graph_nodes": 48,
     "large_reduction_min_rdom_extent": 32,
     "multiscale_min_pyramid_depth": 3,
     "multiscale_min_cut_bytes": 16384,
     "multiscale_l2_fit_fraction": 0.5,
     "tiny_invariant_table_max_points": 256,
     "tiny_table_consumer_ratio": 16,
-    "large_dag_node_threshold": 50,
+    "large_func_graph_node_threshold": 50,
     "shared_helper_inline_max_ops": 20,
     "max_phase_lcm_period": 16,
     "sublinear_probe_max_growth_ratio": 1.5
@@ -90,6 +90,7 @@
     "tiny_serial_table_max_points": 4096
   },
   "search": {
+    "engine": "legacy",
     "profiler_sleep_us": 200,
     "llc_scrub_multiplier": 1.5,
     "phase3_reserve_fraction": 0.35,
@@ -115,6 +116,6 @@
     "gpu_timing_min_sec": 0.5,
     "parallel_compile_workers": 0,
     "enable_isolated_subgraph_eval": true,
-    "isolated_subgraph_min_dag_nodes": 24
+    "isolated_subgraph_min_func_graph_nodes": 24
   }
 }

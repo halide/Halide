@@ -294,6 +294,7 @@ void schedule_wrapper_tiling(Func &wrap,
 // inside L1D or `GPUShared` and flushing coalesced vectors once to DRAM.
 void apply_self_wrap_root(Func &f,
                           const VirtualStageSpec &vn,
+                          const std::map<std::string, Func> &name_to_func,
                           const Target &target) {
     if (f.is_extern()) {
         return;
@@ -303,7 +304,35 @@ void apply_self_wrap_root(Func &f,
         return;
     }
 
-    Func wrap = f.in();
+    // Resolve explicit consumer `Func` handles so `f.in(targets)` eagerly substitutes `Call`
+    // nodes even on `deep_copy`-cloned pipelines (where `follow_global_wrappers` is false).
+    std::vector<Func> targets;
+    for (const std::string &cn : vn.consumer_funcs) {
+        if (cn == f.name()) {
+            continue;
+        }
+        auto cit = name_to_func.find(cn);
+        if (cit != name_to_func.end() && !cit->second.is_extern()) {
+            targets.push_back(cit->second);
+        }
+    }
+    if (targets.empty()) {
+        for (const auto &[cname, cfn] : name_to_func) {
+            if (cname == f.name() || cfn.is_extern() || !cfn.function().get_contents().defined()) {
+                continue;
+            }
+            const auto calls = find_direct_calls(cfn.function());
+            if (calls.count(f.name()) > 0) {
+                targets.push_back(cfn);
+            }
+        }
+    }
+    if (targets.empty()) {
+        // In an isolated subpipeline where `f` itself is the output, `f` must remain `compute_root`.
+        return;
+    }
+
+    Func wrap = (targets.size() == 1) ? f.in(targets[0]) : f.in(targets);
     wrap.compute_root();
     const std::vector<Var> w_args = wrap.args();
     const int vec_w = (std::max)(1, vn.vec_lanes);
@@ -557,7 +586,7 @@ void apply_virtual_stage_nodes_to_pipeline(
 
         switch (vn.kind) {
         case VirtualNodeKind::SelfWrapRoot: {
-            apply_self_wrap_root(f, vn, target);
+            apply_self_wrap_root(f, vn, name_to_func, target);
             break;
         }
 
@@ -916,8 +945,27 @@ void emit_virtual_stage_nodes_cpp(
 
         if (vn.kind == VirtualNodeKind::SelfWrapRoot) {
             const int vec_w = (std::max)(1, vn.vec_lanes);
+            std::vector<std::string> sw_targets;
+            for (const std::string &cn : vn.consumer_funcs) {
+                if (cn == spec.func_name) continue;
+                auto cit = name_to_pos.find(cn);
+                if (cit != name_to_pos.end() && !func_cnames[cit->second].empty()) {
+                    sw_targets.push_back(func_cnames[cit->second]);
+                }
+            }
+            std::string in_call = ".in()";
+            if (sw_targets.size() == 1) {
+                in_call = ".in(" + sw_targets[0] + ")";
+            } else if (sw_targets.size() > 1) {
+                in_call = ".in({";
+                for (size_t ti = 0; ti < sw_targets.size(); ++ti) {
+                    if (ti > 0) in_call += ", ";
+                    in_call += sw_targets[ti];
+                }
+                in_call += "})";
+            }
             body_out << "{\n"
-                     << "    Func pg_sw = " << fc << ".in();\n"
+                     << "    Func pg_sw = " << fc << in_call << ";\n"
                      << "    pg_sw.compute_root();\n"
                      << "    const auto pg_swa = pg_sw.args();\n"
                      << "    if (!pg_swa.empty()) {\n";

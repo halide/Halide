@@ -9,11 +9,11 @@
 //   2. Bitwise / floating-point associativity equivalence against an unscheduled
 //      `compute_root()` reference pipeline.
 
-#include "AnalyticalPruner.h"
-#include "DAGAnalyzer.h"
+#include "Analyzer.h"
+#include "Candidates.h"
 #include "HardwareProfile.h"
 #include "Options.h"
-#include "RuleGenerator.h"
+#include "Pruner.h"
 #include "ScheduleTree.h"
 #include "TraceAnalyzer.h"
 
@@ -265,7 +265,7 @@ int main() {
             FuzzCase fc = build_random_dag(d, rng);
             std::cout << "Testing " << fc.name << "...\n"
                       << std::flush;
-            DAGInfo dag = analyze_dag(fc.pipeline, target, hw, opts.tuning);
+            FuncGraphInfo dag = analyze_func_graph(fc.pipeline, target, hw, opts.tuning);
             TraceReport trace = run_proxy_trace(fc.pipeline, target, opts, dag);
 
             // Compute reference output via unscheduled `compute_root()`.

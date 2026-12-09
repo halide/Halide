@@ -1,7 +1,7 @@
-#ifndef HALIDE_PROFILE_GUIDED_FUSION_DP_H
-#define HALIDE_PROFILE_GUIDED_FUSION_DP_H
+#ifndef HALIDE_PROFILE_GUIDED_FUSION_H
+#define HALIDE_PROFILE_GUIDED_FUSION_H
 
-#include "DAGAnalyzer.h"
+#include "Analyzer.h"
 #include "HardwareProfile.h"
 #include "ScheduleTree.h"
 #include "TuningConfig.h"
@@ -26,10 +26,10 @@ namespace ProfileGuided {
 //         0-pure-dim sequential recurrence, or unbounded global scatter), or
 //     (b) Roofline DP proves `Cost(u @ root) < Cost(u @ consumer_tile)` across capacity-feasible
 //         hardware tiles `(C_L1, C_L2, C_Shared)`.
-void solve_fusion_dp_cuts(const Target &target,
-                          const HardwareProfile &hw,
-                          const TuningConfig &tuning,
-                          DAGInfo &dag);
+void solve_fusion_cuts(const Target &target,
+                       const HardwareProfile &hw,
+                       const TuningConfig &tuning,
+                       FuncGraphInfo &dag);
 
 // Evaluates the physical Roofline inequality for keeping producer `node` fused at tile box
 // `prop_outer_box` across `n_host_tasks` tiles vs. checkpointing `node` at `ComputeRoot`:
@@ -37,7 +37,7 @@ void solve_fusion_dp_cuts(const Target &target,
 // Returns true iff checkpointing at `ComputeRoot` is strictly cheaper (or capacity-required)
 // than keeping the producer fused in the current trapezoidal tile/ring segment.
 // Pure function with no side effects.
-bool should_checkpoint_trapezoid_by_roofline(const DAGInfo &dag,
+bool should_checkpoint_trapezoid_by_roofline(const FuncGraphInfo &dag,
                                              const FuncNode &node,
                                              uint64_t outer_box_bytes,
                                              uint64_t base_box_bytes,
@@ -50,7 +50,7 @@ bool should_checkpoint_trapezoid_by_roofline(const DAGInfo &dag,
 // per-tile `Internal::box_required` neighborhood (e.g., clamped bokeh disk or bilateral grid
 // lookup) that fits within `shared_or_l1_budget` with `>= min_reuse` byte reuse, allowing
 // `ScheduleGraph` `WrapEdge` (`f.in(consumers)`) staging into `GPUShared` or L1 `Stack`.
-bool can_stage_bounded_gather_halo(const DAGInfo &dag,
+bool can_stage_bounded_gather_halo(const FuncGraphInfo &dag,
                                    const FuncNode &producer,
                                    const FuncNode &consumer,
                                    const std::vector<int64_t> &consumer_tile_box,
@@ -64,4 +64,4 @@ bool can_stage_bounded_gather_halo(const DAGInfo &dag,
 }  // namespace Internal
 }  // namespace Halide
 
-#endif  // HALIDE_PROFILE_GUIDED_FUSION_DP_H
+#endif  // HALIDE_PROFILE_GUIDED_FUSION_H

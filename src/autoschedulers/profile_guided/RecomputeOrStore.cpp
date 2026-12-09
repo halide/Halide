@@ -1,5 +1,5 @@
 #include "RecomputeOrStore.h"
-#include "RuleHelpers.h"
+#include "Helpers.h"
 
 #include "ASLog.h"
 
@@ -30,7 +30,7 @@ double stage_points(const FuncNode &node, int stage_index) {
     return domain_points(sa.pure_dims) * domain_points(sa.rvars);
 }
 
-bool is_recompute_candidate(const FuncNode &node, const DAGInfo &dag) {
+bool is_recompute_candidate(const FuncNode &node, const FuncGraphInfo &dag) {
     // Structural cuts keep their placement rules. Inlining a gathered producer would also move its
     // producers into the gathering consumer, where bounds inference computes them over the whole
     // gathered range per tile.
@@ -53,26 +53,35 @@ bool is_recompute_candidate(const FuncNode &node, const DAGInfo &dag) {
 
 }  // namespace
 
-void mark_cheaper_to_recompute(const Target &target, const HardwareProfile &hw, DAGInfo &dag) {
+void mark_cheaper_to_recompute(const Target &target, const HardwareProfile &hw, FuncGraphInfo &dag) {
+    const bool is_gpu = target.has_gpu_feature();
     const double ops_per_ns = (std::max)(1.0, hw.memory_system.sustained_gops > 0.0 ?
                                                   hw.memory_system.sustained_gops :
-                                                  hw.memory_system.peak_fp32_gflops);
+                                                  ((is_gpu ? 0.35 : 1.0) * hw.memory_system.peak_fp32_gflops));
     const double dram_bytes_per_ns = (std::max)(1.0, hw.memory_system.sustained_dram_bw_gbps);
-    // Device caches are not in the profile, so GPU intermediates are assumed to go through DRAM.
-    // On CPU a materialized buffer is read back from cache only if the pipeline's intermediates
-    // fit there together; otherwise later stages evict it before its consumers run.
+    const double launch_ns =
+        is_gpu ? (hw.memory_system.gpu_launch_ns > 0.0 ? hw.memory_system.gpu_launch_ns : 5000.0) : 0.0;
+    // Discrete GPUs lack a profiled LLC, so intermediates go through VRAM. On unified-memory GPUs
+    // (Apple Silicon SLC) and CPUs, intermediates stay in SLC/LLC only if their total fits there.
     double intermediate_bytes = 0.0;
     for (const FuncNode &node : dag.nodes) {
         if (!node.is_output && !is_extern_func(node)) {
             intermediate_bytes += static_cast<double>(node.estimated_root_bytes);
         }
     }
-    const bool spills_to_dram = target.has_gpu_feature() ||
-                                intermediate_bytes > static_cast<double>(hw.cache_hierarchy.slc_or_l3_bytes);
+    const bool fits_in_slc =
+        (!is_gpu || hw.gpu.unified_memory) &&
+        intermediate_bytes <= static_cast<double>(hw.cache_hierarchy.slc_or_l3_bytes);
+    const bool spills_to_dram = !fits_in_slc;
+    // Unified-memory GPU kernels still write and read back global buffers through the GPU L2 / SLC
+    // hierarchy (~2.5x DRAM bandwidth when SLC-resident) even when avoiding off-package DRAM.
+    const double mem_roundtrip_bw =
+        spills_to_dram ? dram_bytes_per_ns : (is_gpu ? (2.5 * dram_bytes_per_ns) : 0.0);
     aslog(1) << "ProfileGuided [RecomputeOrStore]: " << ops_per_ns << " ops/ns, "
-             << hw.memory_system.alloc_ns_per_byte << " ns/byte to allocate, " << dram_bytes_per_ns
-             << " GB/s DRAM, intermediates " << intermediate_bytes / (1 << 20) << " MB"
-             << (spills_to_dram ? " (spill to DRAM)" : "") << "\n";
+             << hw.memory_system.alloc_ns_per_byte << " ns/byte to allocate, "
+             << (is_gpu ? std::to_string(launch_ns * 1e-3) + " us launch, " : "")
+             << dram_bytes_per_ns << " GB/s DRAM, intermediates " << intermediate_bytes / (1 << 20) << " MB"
+             << (spills_to_dram ? " (spill to DRAM)" : " (SLC/LLC resident)") << "\n";
 
     const int n = static_cast<int>(dag.nodes.size());
     // Points evaluated per Func once every `prefer_inline` Func is inlined into its consumers.
@@ -106,8 +115,9 @@ void mark_cheaper_to_recompute(const Target &target, const HardwareProfile &hw, 
         const double bytes = static_cast<double>((std::max)(int64_t{1}, node.estimated_root_bytes));
         node.recompute_ns = inline_evals * ops_per_point / ops_per_ns;
         node.materialize_ns = points * ops_per_point / ops_per_ns +
+                              launch_ns +
                               bytes * hw.memory_system.alloc_ns_per_byte +
-                              (spills_to_dram ? 2.0 * bytes / dram_bytes_per_ns : 0.0);
+                              (mem_roundtrip_bw > 0.0 ? 2.0 * bytes / mem_roundtrip_bw : 0.0);
         if (node.recompute_ns < node.materialize_ns) {
             node.prefer_inline = true;
             evals[i] = inline_evals;
@@ -140,13 +150,17 @@ bool nothing_anchored_to(const ScheduleTree &tree, const std::string &func_name)
     return true;
 }
 
-int inline_cheaper_to_recompute(ScheduleTree &tree, const DAGInfo &dag) {
+int inline_cheaper_to_recompute(ScheduleTree &tree, const FuncGraphInfo &dag) {
     int rewritten = 0;
     const size_t n = (std::min)(tree.funcs.size(), dag.nodes.size());
     for (size_t i = 0; i < n; ++i) {
         const FuncNode &node = dag.nodes[i];
         FuncScheduleSpec &spec = tree.funcs[i];
+        const bool has_split_cone = std::any_of(
+            spec.virtual_nodes.begin(), spec.virtual_nodes.end(),
+            [](const VirtualStageSpec &vn) { return vn.kind == VirtualNodeKind::SplitCone; });
         if (node.prefer_inline && spec.placement == PlacementKind::ComputeRoot &&
+            !has_split_cone &&
             !spec.has_lock(ScheduleLock::Placement) && nothing_anchored_to(tree, node.name)) {
             spec.placement = PlacementKind::ComputeInline;
             ++rewritten;

@@ -1,8 +1,8 @@
 #include "SandboxedRunner.h"
 
 #include "ASLog.h"
+#include "Helpers.h"
 #include "RemoteHook.h"
-#include "RuleHelpers.h"
 #include "TraceAnalyzer.h"
 #include "WorkerPool.h"
 #include "halide_benchmark.h"
@@ -47,6 +47,9 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <mach/mach.h>
+#endif
 #endif
 
 namespace Halide {
@@ -554,6 +557,7 @@ struct RunnerJITUserContext : public JITUserContext {
     std::atomic<bool> out_of_memory{false};
 
     uint64_t limit_bytes = 0;
+    uint64_t baseline_phys_footprint_bytes = 0;
     std::atomic<uint64_t> live_bytes{0};
     std::atomic<uint64_t> peak_bytes{0};
 
@@ -687,8 +691,22 @@ struct RunnerJITUserContext : public JITUserContext {
     }
 };
 
+#ifdef __APPLE__
+uint64_t query_runner_phys_footprint_bytes() {
+    task_vm_info_data_t vm_info{};
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&vm_info), &count) == KERN_SUCCESS) {
+        return static_cast<uint64_t>(vm_info.phys_footprint);
+    }
+    return 0;
+}
+#endif
+
 void configure_runner_handlers(Pipeline &p, RunnerJITUserContext &ctx, uint64_t memory_limit_bytes) {
     ctx.limit_bytes = memory_limit_bytes;
+#ifdef __APPLE__
+    ctx.baseline_phys_footprint_bytes = query_runner_phys_footprint_bytes();
+#endif
     JITHandlers h;
     h.custom_print = &RunnerJITUserContext::quiet_print_cb;
     h.custom_error = &RunnerJITUserContext::custom_error_cb;
@@ -711,6 +729,27 @@ bool sync_output_buffers(std::vector<Buffer<>> &outputs, RunnerJITUserContext &c
             }
         }
     }
+#ifdef __APPLE__
+    if (ctx.limit_bytes > 0) {
+        const uint64_t cur = query_runner_phys_footprint_bytes();
+        const uint64_t delta = cur > ctx.baseline_phys_footprint_bytes ?
+                                   (cur - ctx.baseline_phys_footprint_bytes) :
+                                   0ULL;
+        uint64_t prev_peak = ctx.peak_bytes.load(std::memory_order_relaxed);
+        while (delta > prev_peak &&
+               !ctx.peak_bytes.compare_exchange_weak(
+                   prev_peak, delta, std::memory_order_relaxed, std::memory_order_relaxed)) {
+        }
+        // Allow 64 MiB of one-time Metal compiler / command-queue state above the baseline before
+        // rejecting device-buffer spikes against `limit_bytes`.
+        constexpr uint64_t kDeviceStateGraceBytes = 64ULL << 20;
+        if (delta > ctx.limit_bytes + kDeviceStateGraceBytes) {
+            ctx.out_of_memory.store(true, std::memory_order_relaxed);
+            ctx.record_error("Candidate exceeded memory_limit_bytes (unified/GPU physical footprint)");
+            return false;
+        }
+    }
+#endif
     return !ctx.had_error.load(std::memory_order_acquire) &&
            !ctx.out_of_memory.load(std::memory_order_relaxed);
 }
@@ -954,10 +993,10 @@ Func find_cloned_func_by_index_or_name(Pipeline &cloned_full,
 
 // Remaps `candidate` onto `sub_dag` (treating synthetic `stand_in_names` as `ComputeInline`
 // while preserving any `.in(consumer)` shared-staging directives targeting consumers inside `sub_dag`).
-bool remap_candidate_to_isolated_subdag(const DAGInfo &sub_dag,
-                                        const std::map<std::string, std::string> &stand_in_to_orig,
-                                        const ScheduleTree &candidate,
-                                        ScheduleTree *sub_tree_out) {
+bool remap_candidate_to_isolated_subgraph(const FuncGraphInfo &sub_dag,
+                                          const std::map<std::string, std::string> &stand_in_to_orig,
+                                          const ScheduleTree &candidate,
+                                          ScheduleTree *sub_tree_out) {
     ScheduleTree sub_tree;
     sub_tree.funcs.reserve(sub_dag.nodes.size());
     for (const FuncNode &sub_node : sub_dag.nodes) {
@@ -1061,14 +1100,14 @@ bool remap_candidate_to_isolated_subdag(const DAGInfo &sub_dag,
 //   and estimated `root_bounds`, rewrites calls inside `sg` via `Function::substitute_calls`, and
 //   stamps exact full-DAG `root_bounds` onto `sub_outputs` and `sub_dag`.
 bool try_build_isolated_subpipeline(Pipeline &cloned_full,
-                                    const DAGInfo &dag,
+                                    const FuncGraphInfo &dag,
                                     const ScheduleTree &candidate,
                                     int isolated_subgraph_id,
                                     const Target &target,
                                     const HardwareProfile &hw,
                                     const TuningConfig &tuning,
                                     Pipeline *sub_pipe_out,
-                                    DAGInfo *sub_dag_out,
+                                    FuncGraphInfo *sub_dag_out,
                                     ScheduleTree *sub_tree_out,
                                     std::vector<ImageParam> *boundary_params_out,
                                     std::map<std::string, std::string> *stand_in_to_orig_out = nullptr) {
@@ -1180,7 +1219,7 @@ bool try_build_isolated_subpipeline(Pipeline &cloned_full,
     }
 
     Pipeline sub_pipe(sub_outputs);
-    DAGInfo sub_dag = analyze_dag(sub_pipe, target, hw, tuning);
+    FuncGraphInfo sub_dag = analyze_func_graph(sub_pipe, target, hw, tuning);
     for (FuncNode &sn : sub_dag.nodes) {
         auto st_it = stand_in_to_orig.find(sn.name);
         const std::string &lookup_n = (st_it != stand_in_to_orig.end()) ? st_it->second : sn.name;
@@ -1194,7 +1233,7 @@ bool try_build_isolated_subpipeline(Pipeline &cloned_full,
     }
 
     ScheduleTree sub_tree;
-    if (!remap_candidate_to_isolated_subdag(sub_dag, stand_in_to_orig, candidate, &sub_tree)) {
+    if (!remap_candidate_to_isolated_subgraph(sub_dag, stand_in_to_orig, candidate, &sub_tree)) {
         return false;
     }
 
@@ -1253,7 +1292,7 @@ std::vector<int64_t> round_up_computed_extents(const FuncScheduleSpec &spec,
 }
 
 bool can_isolate_subgraph(const Pipeline &pipeline,
-                          const DAGInfo &dag,
+                          const FuncGraphInfo &dag,
                           const ScheduleTree &candidate,
                           int subgraph_id,
                           const Target &target,
@@ -1261,7 +1300,7 @@ bool can_isolate_subgraph(const Pipeline &pipeline,
                           const TuningConfig &tuning) {
     Pipeline cloned = clone_unscheduled_pipeline(pipeline);
     Pipeline sub_pipe;
-    DAGInfo sub_dag;
+    FuncGraphInfo sub_dag;
     ScheduleTree sub_tree;
     return try_build_isolated_subpipeline(cloned, dag, candidate, subgraph_id, target, hw, tuning,
                                           &sub_pipe, &sub_dag, &sub_tree, nullptr);
@@ -1602,7 +1641,7 @@ struct PreparedCandidateExecution {
     ScopedParameterBindings pipeline_param_guard;
     std::vector<ImageParam> boundary_params;
     Pipeline active_pipe;
-    DAGInfo isolated_dag;
+    FuncGraphInfo isolated_dag;
     ScheduleTree isolated_tree;
     ScopedParameterBindings isolated_param_guard;
     Target run_target;
@@ -1628,7 +1667,7 @@ bool finalize_runner_failure(RunnerJITUserContext &ctx, CandidateRunResult *resu
 // Clones or isolates `pipeline`, applies `candidate`, binds IO buffers, and JIT-compiles into `*exec_out`; returns false on bounds/OOM error.
 bool prepare_candidate_execution_pipeline(const Pipeline &pipeline,
                                           const ScheduleTree &candidate,
-                                          const DAGInfo &dag,
+                                          const FuncGraphInfo &dag,
                                           const Target &target,
                                           const HardwareProfile &hw,
                                           const Options &options,
@@ -1664,14 +1703,26 @@ bool prepare_candidate_execution_pipeline(const Pipeline &pipeline,
     }
 
     exec_out->active_pipe = use_isolated ? std::move(isolated_pipe) : std::move(cloned);
-    const DAGInfo &active_dag = use_isolated ? exec_out->isolated_dag : dag;
+    const FuncGraphInfo &active_dag = use_isolated ? exec_out->isolated_dag : dag;
     const ScheduleTree &active_tree = use_isolated ? exec_out->isolated_tree : candidate;
 
     if (use_isolated) {
         exec_out->isolated_param_guard = ScopedParameterBindings(exec_out->active_pipe);
     }
 
-    exec_out->run_target = collect_profile_counters ?
+    bool uses_sme_streaming = false;
+    for (const FuncScheduleSpec &fs : active_tree.funcs) {
+        for (const StageScheduleSpec &st : fs.stages) {
+            if (!st.sme_streaming_var.empty()) {
+                uses_sme_streaming = true;
+                break;
+            }
+        }
+        if (uses_sme_streaming) {
+            break;
+        }
+    }
+    exec_out->run_target = (collect_profile_counters && !uses_sme_streaming) ?
                                base_target.with_feature(Target::Profile) :
                                base_target;
     // Compile exactly what would be emitted: codegen-time tail canonicalization applies here.
@@ -1805,7 +1856,7 @@ bool execute_calibrated_timing_epochs(PreparedCandidateExecution &exec,
     const int num_epochs = (std::max)(1, options.profile_runs);
     const int num_warmups = (std::max)(0, options.warmup_runs);
 
-    if (!collect_profile_counters) {
+    if (!collect_profile_counters || !exec.run_target.has_feature(Target::Profile)) {
         // Wall-clock ranking uses exactly the protocol of the ground truth (RunGen): Halide's
         // adaptive benchmark loop over back-to-back calls, each followed by a device sync, sampled
         // until the best and third-best samples agree within its accuracy bound. This also absorbs
@@ -1915,7 +1966,7 @@ bool execute_calibrated_timing_epochs(PreparedCandidateExecution &exec,
 void evaluate_batch_in_process(const Pipeline &pipeline,
                                const std::vector<ScheduleTree> &candidates,
                                size_t start_idx,
-                               const DAGInfo &dag,
+                               const FuncGraphInfo &dag,
                                const Target &target,
                                const HardwareProfile &hw,
                                const Options &options,
@@ -1954,7 +2005,7 @@ void evaluate_batch_in_process(const Pipeline &pipeline,
 // Evaluates `candidates` sequentially through `options.exec_hook` under `batch_timer`.
 void evaluate_batch_via_remote_hook(const Pipeline &pipeline,
                                     const std::vector<ScheduleTree> &candidates,
-                                    const DAGInfo &dag,
+                                    const FuncGraphInfo &dag,
                                     const Target &target,
                                     const HardwareProfile &hw,
                                     const Options &options,
@@ -2111,7 +2162,7 @@ CandidateRunResult CandidateRunResult::deserialize_text(const std::string &text)
 CandidateRunResult evaluate_candidate_in_process(
     const Pipeline &pipeline,
     const ScheduleTree &candidate,
-    const DAGInfo &dag,
+    const FuncGraphInfo &dag,
     const Target &target,
     const HardwareProfile &hw,
     const Options &options,
@@ -2200,7 +2251,7 @@ CandidateRunResult evaluate_candidate_in_process(
 
 CandidateRunResult evaluate_candidate(const Pipeline &pipeline,
                                       const ScheduleTree &candidate,
-                                      const DAGInfo &dag,
+                                      const FuncGraphInfo &dag,
                                       const Target &target,
                                       const HardwareProfile &hw,
                                       const Options &options,
@@ -2214,7 +2265,7 @@ CandidateRunResult evaluate_candidate(const Pipeline &pipeline,
 std::vector<CandidateRunResult> evaluate_candidates_batch(
     const Pipeline &pipeline,
     const std::vector<ScheduleTree> &candidates,
-    const DAGInfo &dag,
+    const FuncGraphInfo &dag,
     const Target &target,
     const HardwareProfile &hw,
     const Options &options,
@@ -2261,7 +2312,7 @@ std::vector<CandidateRunResult> evaluate_candidates_batch(
 
     try {
         Pipeline iso_pipe;
-        DAGInfo iso_dag;
+        FuncGraphInfo iso_dag;
         std::vector<ImageParam> iso_boundary_params;
         std::map<std::string, std::string> iso_stand_in_to_orig;
         std::vector<ScheduleTree> iso_candidates;
@@ -2280,7 +2331,7 @@ std::vector<CandidateRunResult> evaluate_candidates_batch(
                 bool all_remapped = true;
                 for (const ScheduleTree &c_tree : candidates) {
                     ScheduleTree mapped;
-                    if (!remap_candidate_to_isolated_subdag(iso_dag, iso_stand_in_to_orig, c_tree, &mapped)) {
+                    if (!remap_candidate_to_isolated_subgraph(iso_dag, iso_stand_in_to_orig, c_tree, &mapped)) {
                         aslog(2) << "ProfileGuided [Iso]: remap failed for subgraph " << isolated_subgraph_id << "\n";
                         all_remapped = false;
                         break;

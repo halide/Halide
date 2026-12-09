@@ -244,6 +244,8 @@ public:
         int one = 1;
         setsockopt(in_fds[0], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 #endif
+        const pid_t parent_pid = getpid();
+        const std::string parent_pid_str = std::to_string(parent_pid);
         pid_ = fork();
         if (pid_ < 0) {
             *error = std::string("fork() failed: ") + std::strerror(errno);
@@ -251,6 +253,11 @@ public:
         }
         if (pid_ == 0) {
             setpgid(0, 0);
+            // Restore default SIGHUP/SIGTERM disposition (e.g. if parent ran under `nohup`) so
+            // kernel SIGHUP+SIGCONT delivery to an orphaned stopped process group terminates cleanly.
+            std::signal(SIGHUP, SIG_DFL);
+            std::signal(SIGTERM, SIG_DFL);
+            setenv("PGAS_PARENT_PID", parent_pid_str.c_str(), 1);
             struct rlimit core_rl{};
             setrlimit(RLIMIT_CORE, &core_rl);
 #if defined(__linux__) && !defined(HALIDE_INTERNAL_USING_ASAN)
@@ -317,6 +324,7 @@ public:
         }
         ::kill(-pid_, SIGKILL);
         ::kill(pid_, SIGKILL);
+        ::kill(-pid_, SIGCONT);
         reap();
     }
 
@@ -334,7 +342,11 @@ public:
             r.out_of_memory = (sig == SIGKILL);
             r.error_message = "Worker terminated by signal " + std::to_string(sig);
         } else if (WIFEXITED(status_)) {
-            r.error_message = "Worker exited with status " + std::to_string(WEXITSTATUS(status_));
+            const int code = WEXITSTATUS(status_);
+            r.out_of_memory = (code == 78);
+            r.error_message = r.out_of_memory ?
+                                  "Worker exceeded memory_limit_bytes (exit status 78)" :
+                                  ("Worker exited with status " + std::to_string(code));
         } else {
             r.error_message = "Worker exited abnormally";
         }

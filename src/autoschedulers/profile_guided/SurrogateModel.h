@@ -1,7 +1,7 @@
 #ifndef HALIDE_PROFILE_GUIDED_SURROGATE_MODEL_H
 #define HALIDE_PROFILE_GUIDED_SURROGATE_MODEL_H
 
-#include "DAGAnalyzer.h"
+#include "Analyzer.h"
 #include "HardwareProfile.h"
 #include "SandboxedRunner.h"
 #include "ScheduleTree.h"

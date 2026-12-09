@@ -1,7 +1,7 @@
 #ifndef HALIDE_PROFILE_GUIDED_REMOTE_HOOK_H
 #define HALIDE_PROFILE_GUIDED_REMOTE_HOOK_H
 
-#include "DAGAnalyzer.h"
+#include "Analyzer.h"
 #include "HardwareProfile.h"
 #include "Options.h"
 #include "SandboxedRunner.h"
@@ -17,7 +17,7 @@ namespace ProfileGuided {
 // parsing the returned JSON/key-value CandidateRunResult telemetry.
 CandidateRunResult evaluate_candidate_via_remote_hook(const Pipeline &pipeline,
                                                       const ScheduleTree &candidate,
-                                                      const DAGInfo &dag,
+                                                      const FuncGraphInfo &dag,
                                                       const Target &target,
                                                       const HardwareProfile &hw,
                                                       const Options &options,

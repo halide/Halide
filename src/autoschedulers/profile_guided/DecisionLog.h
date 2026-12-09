@@ -1,7 +1,7 @@
 #ifndef HALIDE_PROFILE_GUIDED_DECISION_LOG_H
 #define HALIDE_PROFILE_GUIDED_DECISION_LOG_H
 
-#include "DAGAnalyzer.h"
+#include "Analyzer.h"
 #include "Options.h"
 #include "ScheduleTree.h"
 
@@ -132,9 +132,9 @@ struct DecisionLog {
                       const BudgetTimer &timer,
                       const std::string &note = "");
 
-    void record_dag_cuts(const DAGInfo &dag);
+    void record_func_graph_cuts(const FuncGraphInfo &dag);
 
-    void record_winner_tree(const DAGInfo &dag, const ScheduleTree &winner);
+    void record_winner_tree(const FuncGraphInfo &dag, const ScheduleTree &winner);
 
     // Emits concise phase/cut/bottleneck/rewrite summaries to `aslog(1)` and detailed
     // pruner rejection histograms + per-Func Law 1-5 schedule choices to `aslog(2)`.

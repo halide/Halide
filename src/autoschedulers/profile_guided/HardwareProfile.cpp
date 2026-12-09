@@ -196,6 +196,8 @@ void apply_target_cpu_defaults(const Target &t, HardwareProfile &hw) {
             hw.cache_hierarchy.cache_line_bytes = 128;
             hw.cache_hierarchy.tlb_entries = 1024;
             hw.cache_hierarchy.page_size_bytes = 16384;
+            hw.gpu.threadgroup_memory_bytes = 32768ULL;
+            hw.gpu.max_registers_per_thread = 128;
         } else {
             hw.core_topology.performance_cores = 4;
             hw.core_topology.efficiency_cores = (t.os == Target::Android) ? 4 : 0;
@@ -519,6 +521,9 @@ void probe_host_cpu_into(HardwareProfile &hw) {
 
 #elif defined(__APPLE__)
 
+// Forward declaration for Apple Silicon System Level Cache (SLC) sizing.
+int query_apple_gpu_core_count();
+
 bool sysctl_read_i64(const char *name, int64_t *out) {
     int64_t buf = 0;
     size_t sz = sizeof(buf);
@@ -597,6 +602,8 @@ void probe_host_cpu_into(HardwareProfile &hw) {
 
     int p_cores = 0;
     int e_cores = 0;
+    int p_perf_levels = 0;
+    uint64_t total_p_l2_bytes = 0;
     // Caches of the performance-class level with the least of each per core: parallel loops
     // spread over every performance-class core, so tiles must fit the smallest of them.
     const ApplePerfLevel *l1_level = nullptr;
@@ -608,6 +615,14 @@ void probe_host_cpu_into(HardwareProfile &hw) {
             continue;
         }
         p_cores += level.cores;
+        ++p_perf_levels;
+        if (level.l2_bytes > 0) {
+            const int clusters = (level.cpus_per_l2 > 0) ?
+                                     ((level.cores + level.cpus_per_l2 - 1) / level.cpus_per_l2) :
+                                     level.cores;
+            total_p_l2_bytes += static_cast<uint64_t>((std::max)(1, clusters)) *
+                                static_cast<uint64_t>(level.l2_bytes);
+        }
         if (level.l1d_bytes > 0 && (!l1_level || level.l1d_bytes < l1_level->l1d_bytes)) {
             l1_level = &level;
         }
@@ -622,6 +637,7 @@ void probe_host_cpu_into(HardwareProfile &hw) {
     if (p_cores > 0) {
         hw.core_topology.performance_cores = p_cores;
         hw.core_topology.efficiency_cores = e_cores;
+        hw.core_topology.heterogeneous_perf_cores = (p_perf_levels >= 2);
     } else if (has_phys) {
         hw.core_topology.performance_cores = static_cast<int>(phys_cpu);
         hw.core_topology.efficiency_cores = 0;
@@ -656,8 +672,20 @@ void probe_host_cpu_into(HardwareProfile &hw) {
     if (sysctl_read_i64("hw.l3cachesize", &val) && val > 0) {
         hw.cache_hierarchy.slc_or_l3_bytes = static_cast<uint64_t>(val);
     } else if (hw.arch_family == "arm64") {
-        hw.cache_hierarchy.slc_or_l3_bytes =
-            (std::max)(uint64_t{16777216}, hw.cache_hierarchy.l2_bytes_per_core * 2ULL);
+        // Darwin does not expose Apple Silicon's System Level Cache (SLC) via sysctl; across
+        // Base / Pro / Max / Ultra dies SLC scales at ~1.2 MiB per GPU core and is at least the
+        // aggregate performance-cluster L2 capacity.
+        const int gpu_cores = query_apple_gpu_core_count();
+        constexpr uint64_t kStepBytes = 8ULL << 20;
+        const uint64_t from_gpu =
+            gpu_cores > 0 ?
+                (((static_cast<uint64_t>(gpu_cores) * 1258291ULL) + kStepBytes / 2) / kStepBytes) * kStepBytes :
+                0ULL;
+        const uint64_t floor_bytes =
+            (std::max)(uint64_t{16} << 20,
+                       (std::max)(total_p_l2_bytes, hw.cache_hierarchy.l2_bytes_per_core * 2ULL));
+        hw.cache_hierarchy.slc_or_l3_bytes = std::clamp(
+            (std::max)(from_gpu, floor_bytes), uint64_t{16} << 20, uint64_t{128} << 20);
     }
 
     if (sysctl_read_i64("hw.cachelinesize", &val) && val > 0) {
@@ -952,6 +980,7 @@ void apply_gpu_api_defaults(const Target &t, HardwareProfile &hw) {
         hw.gpu.max_vector_load_bytes = 16;
         hw.gpu.shared_memory_banks = 32;
         hw.gpu.shared_bank_width_bytes = 4;
+        hw.gpu.unified_memory = (t.arch == Target::ARM);
     } else if (t.has_feature(Target::Vulkan)) {
         apply_fixed_gpu_preset(hw, 32, 32, 1024, 32768ULL, 128, 320.0, 8192.0);
         hw.gpu.max_vector_load_bytes = 16;
@@ -1337,67 +1366,175 @@ void try_probe_opencl_device(HardwareProfile &hw) {
 // Reads the Apple GPU's `gpu-core-count` from the IORegistry (`AGXAccelerator`); 0 when unavailable.
 // IOKit and CoreFoundation are loaded dynamically so the plugin does not link against them.
 int query_apple_gpu_core_count() {
-    using CFTypeRef = const void *;
-    using IOServiceMatchingFn = void *(*)(const char *);
-    using IOServiceGetMatchingServiceFn = uint32_t (*)(uint32_t, const void *);
-    using IORegistryEntryCreateCFPropertyFn = CFTypeRef (*)(uint32_t, CFTypeRef, const void *, uint32_t);
-    using IOObjectReleaseFn = int (*)(uint32_t);
-    using CFStringCreateWithCStringFn = CFTypeRef (*)(const void *, const char *, uint32_t);
-    using CFGetTypeIDFn = unsigned long (*)(CFTypeRef);
-    using CFNumberGetTypeIDFn = unsigned long (*)();
-    using CFNumberGetValueFn = unsigned char (*)(CFTypeRef, long, void *);
-    using CFReleaseFn = void (*)(CFTypeRef);
-    constexpr uint32_t kCFStringEncodingUTF8 = 0x08000100;
-    constexpr long kCFNumberSInt64Type = 4;
+    static const int cached_cores = []() -> int {
+        using CFTypeRef = const void *;
+        using IOServiceMatchingFn = void *(*)(const char *);
+        using IOServiceGetMatchingServiceFn = uint32_t (*)(uint32_t, const void *);
+        using IORegistryEntryCreateCFPropertyFn = CFTypeRef (*)(uint32_t, CFTypeRef, const void *, uint32_t);
+        using IOObjectReleaseFn = int (*)(uint32_t);
+        using CFStringCreateWithCStringFn = CFTypeRef (*)(const void *, const char *, uint32_t);
+        using CFGetTypeIDFn = unsigned long (*)(CFTypeRef);
+        using CFNumberGetTypeIDFn = unsigned long (*)();
+        using CFNumberGetValueFn = unsigned char (*)(CFTypeRef, long, void *);
+        using CFReleaseFn = void (*)(CFTypeRef);
+        constexpr uint32_t kCFStringEncodingUTF8 = 0x08000100;
+        constexpr long kCFNumberSInt64Type = 4;
 
-    void *iokit = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY | RTLD_LOCAL);
-    void *cf = dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", RTLD_LAZY | RTLD_LOCAL);
-    if (!iokit || !cf) {
-        return 0;
-    }
-    auto service_matching = reinterpret_cast<IOServiceMatchingFn>(dlsym(iokit, "IOServiceMatching"));
-    auto get_matching_service = reinterpret_cast<IOServiceGetMatchingServiceFn>(dlsym(iokit, "IOServiceGetMatchingService"));
-    auto create_property = reinterpret_cast<IORegistryEntryCreateCFPropertyFn>(dlsym(iokit, "IORegistryEntryCreateCFProperty"));
-    auto object_release = reinterpret_cast<IOObjectReleaseFn>(dlsym(iokit, "IOObjectRelease"));
-    auto string_create = reinterpret_cast<CFStringCreateWithCStringFn>(dlsym(cf, "CFStringCreateWithCString"));
-    auto get_type_id = reinterpret_cast<CFGetTypeIDFn>(dlsym(cf, "CFGetTypeID"));
-    auto number_type_id = reinterpret_cast<CFNumberGetTypeIDFn>(dlsym(cf, "CFNumberGetTypeID"));
-    auto number_get_value = reinterpret_cast<CFNumberGetValueFn>(dlsym(cf, "CFNumberGetValue"));
-    auto cf_release = reinterpret_cast<CFReleaseFn>(dlsym(cf, "CFRelease"));
-    if (!service_matching || !get_matching_service || !create_property || !object_release || !string_create ||
-        !get_type_id || !number_type_id || !number_get_value || !cf_release) {
-        return 0;
-    }
-
-    // `IOServiceGetMatchingService` consumes the matching dictionary; port 0 is `kIOMainPortDefault`.
-    const uint32_t service = get_matching_service(0, service_matching("AGXAccelerator"));
-    if (service == 0) {
-        return 0;
-    }
-    int64_t cores = 0;
-    if (CFTypeRef key = string_create(nullptr, "gpu-core-count", kCFStringEncodingUTF8)) {
-        if (CFTypeRef value = create_property(service, key, nullptr, 0)) {
-            if (get_type_id(value) == number_type_id()) {
-                number_get_value(value, kCFNumberSInt64Type, &cores);
-            }
-            cf_release(value);
+        void *iokit = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY | RTLD_LOCAL);
+        void *cf = dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", RTLD_LAZY | RTLD_LOCAL);
+        if (!iokit || !cf) {
+            return 0;
         }
-        cf_release(key);
-    }
-    object_release(service);
-    return cores > 0 ? static_cast<int>(cores) : 0;
+        auto service_matching = reinterpret_cast<IOServiceMatchingFn>(dlsym(iokit, "IOServiceMatching"));
+        auto get_matching_service = reinterpret_cast<IOServiceGetMatchingServiceFn>(dlsym(iokit, "IOServiceGetMatchingService"));
+        auto create_property = reinterpret_cast<IORegistryEntryCreateCFPropertyFn>(dlsym(iokit, "IORegistryEntryCreateCFProperty"));
+        auto object_release = reinterpret_cast<IOObjectReleaseFn>(dlsym(iokit, "IOObjectRelease"));
+        auto string_create = reinterpret_cast<CFStringCreateWithCStringFn>(dlsym(cf, "CFStringCreateWithCString"));
+        auto get_type_id = reinterpret_cast<CFGetTypeIDFn>(dlsym(cf, "CFGetTypeID"));
+        auto number_type_id = reinterpret_cast<CFNumberGetTypeIDFn>(dlsym(cf, "CFNumberGetTypeID"));
+        auto number_get_value = reinterpret_cast<CFNumberGetValueFn>(dlsym(cf, "CFNumberGetValue"));
+        auto cf_release = reinterpret_cast<CFReleaseFn>(dlsym(cf, "CFRelease"));
+        if (!service_matching || !get_matching_service || !create_property || !object_release || !string_create ||
+            !get_type_id || !number_type_id || !number_get_value || !cf_release) {
+            return 0;
+        }
+
+        // `IOServiceGetMatchingService` consumes the matching dictionary; port 0 is `kIOMainPortDefault`.
+        const uint32_t service = get_matching_service(0, service_matching("AGXAccelerator"));
+        if (service == 0) {
+            return 0;
+        }
+        int64_t cores = 0;
+        if (CFTypeRef key = string_create(nullptr, "gpu-core-count", kCFStringEncodingUTF8)) {
+            if (CFTypeRef value = create_property(service, key, nullptr, 0)) {
+                if (get_type_id(value) == number_type_id()) {
+                    number_get_value(value, kCFNumberSInt64Type, &cores);
+                }
+                cf_release(value);
+            }
+            cf_release(key);
+        }
+        object_release(service);
+        return cores > 0 ? static_cast<int>(cores) : 0;
+    }();
+    return cached_cores;
+}
+
+struct AppleMetalDeviceInfo {
+    bool valid = false;
+    uint64_t max_threadgroup_memory_bytes = 0;
+    int max_threads_per_threadgroup = 0;
+    bool unified_memory = false;
+    bool dynamic_caching = false;  // `MTLGPUFamilyApple9`+ (M3/M4/M5+)
+};
+
+// Queries the default `MTLDevice` dynamically via `Metal.framework` and `libobjc` without link dependencies.
+AppleMetalDeviceInfo query_apple_metal_device() {
+    static const AppleMetalDeviceInfo cached = []() -> AppleMetalDeviceInfo {
+        AppleMetalDeviceInfo info;
+        void *metal = dlopen("/System/Library/Frameworks/Metal.framework/Metal", RTLD_LAZY | RTLD_LOCAL);
+        void *objc = dlopen("/usr/lib/libobjc.A.dylib", RTLD_LAZY | RTLD_LOCAL);
+        if (!metal || !objc) {
+            return info;
+        }
+        using SelGetUidFn = void *(*)(const char *);
+        using CreateDevFn = void *(*)();
+        using CopyDevsFn = void *(*)();
+        auto sel_uid = reinterpret_cast<SelGetUidFn>(dlsym(objc, "sel_getUid"));
+        void *msg_send = dlsym(objc, "objc_msgSend");
+        auto create_dev = reinterpret_cast<CreateDevFn>(dlsym(metal, "MTLCreateSystemDefaultDevice"));
+        if (!sel_uid || !msg_send || !create_dev) {
+            return info;
+        }
+
+        void *dev = create_dev();
+        if (!dev) {
+            if (auto copy_devs = reinterpret_cast<CopyDevsFn>(dlsym(metal, "MTLCopyAllDevices"))) {
+                if (void *arr = copy_devs()) {
+                    using FirstObjFn = void *(*)(void *, void *);
+                    dev = reinterpret_cast<FirstObjFn>(msg_send)(arr, sel_uid("firstObject"));
+                }
+            }
+        }
+        if (!dev) {
+            return info;
+        }
+
+        using MsgU64Fn = uint64_t (*)(void *, void *);
+        using MsgBoolFn = bool (*)(void *, void *);
+        using MsgRespondsFn = bool (*)(void *, void *, void *);
+        using MsgFamilyFn = bool (*)(void *, void *, long);
+
+        auto responds = [&](const char *sel_name) -> bool {
+            return reinterpret_cast<MsgRespondsFn>(msg_send)(dev, sel_uid("respondsToSelector:"), sel_uid(sel_name));
+        };
+
+        info.valid = true;
+        if (responds("maxThreadgroupMemoryLength")) {
+            info.max_threadgroup_memory_bytes =
+                reinterpret_cast<MsgU64Fn>(msg_send)(dev, sel_uid("maxThreadgroupMemoryLength"));
+        }
+        if (responds("hasUnifiedMemory")) {
+            info.unified_memory =
+                reinterpret_cast<MsgBoolFn>(msg_send)(dev, sel_uid("hasUnifiedMemory"));
+        }
+        if (responds("supportsFamily:")) {
+            // `MTLGPUFamilyApple9 = 1009` introduces hardware Dynamic Caching (M3/M4/M5+).
+            info.dynamic_caching =
+                reinterpret_cast<MsgFamilyFn>(msg_send)(dev, sel_uid("supportsFamily:"), 1009L);
+        }
+        if (responds("maxThreadsPerThreadgroup")) {
+            struct MtlSize {
+                uint64_t width;
+                uint64_t height;
+                uint64_t depth;
+            };
+#if defined(__aarch64__)
+            using MsgSizeFn = MtlSize (*)(void *, void *);
+            const MtlSize sz = reinterpret_cast<MsgSizeFn>(msg_send)(dev, sel_uid("maxThreadsPerThreadgroup"));
+            if (sz.width >= 32) {
+                info.max_threads_per_threadgroup = static_cast<int>((std::min)(sz.width, uint64_t{1024}));
+            }
+#elif defined(__x86_64__)
+            if (void *stret = dlsym(objc, "objc_msgSend_stret")) {
+                using StretSizeFn = void (*)(MtlSize *, void *, void *);
+                MtlSize sz{0, 0, 0};
+                reinterpret_cast<StretSizeFn>(stret)(&sz, dev, sel_uid("maxThreadsPerThreadgroup"));
+                if (sz.width >= 32) {
+                    info.max_threads_per_threadgroup = static_cast<int>((std::min)(sz.width, uint64_t{1024}));
+                }
+            }
+#endif
+        }
+        return info;
+    }();
+    return cached;
 }
 #endif
 
-// Refines Apple Silicon Metal GPU compute-unit and unified-memory roofline estimates from the
-// IORegistry GPU core count, falling back to an estimate from the host CPU topology.
+// Refines Apple Silicon Metal GPU compute-unit, threadgroup/capability limits, and unified-memory
+// roofline estimates from `MTLDevice` and the IORegistry GPU core count.
 void refine_host_metal_profile(HardwareProfile &hw) {
 #ifdef __APPLE__
+    const AppleMetalDeviceInfo mtl = query_apple_metal_device();
+    if (mtl.valid) {
+        if (mtl.max_threadgroup_memory_bytes >= 16384) {
+            hw.gpu.threadgroup_memory_bytes = mtl.max_threadgroup_memory_bytes;
+        }
+        if (mtl.max_threads_per_threadgroup >= 32) {
+            hw.gpu.max_threads_per_threadgroup = mtl.max_threads_per_threadgroup;
+        }
+        hw.gpu.unified_memory = mtl.unified_memory;
+        hw.gpu.dynamic_caching = mtl.dynamic_caching;
+    }
     if (hw.arch_family == "arm64" && hw.core_topology.performance_cores > 0) {
         const int probed_gpu_cores = query_apple_gpu_core_count();
         const int est_gpu_cores =
             probed_gpu_cores > 0 ? probed_gpu_cores : (std::max)(8, hw.core_topology.performance_cores * 2);
         hw.gpu.compute_units = est_gpu_cores;
+        if (!mtl.valid) {
+            hw.gpu.unified_memory = true;
+        }
         // Unified-memory bandwidth scales with the GPU core count across Apple Silicon tiers
         // (~10-15 GB/s peak per GPU core); ~11 GB/s per core is the sustained rate.
         hw.memory_system.sustained_dram_bw_gbps =
@@ -1420,6 +1557,7 @@ void parse_core_topology_json(const std::map<std::string, JsonValue> &topo, Core
     json_read_int(topo, "core_topology", "smt_threads_per_core", 1, &out->smt_threads_per_core);
     json_read_uint64(topo, "core_topology", "thread_stack_bytes", 65536, &out->thread_stack_bytes);
     json_read_string(topo, "core_topology", "scheduler_policy", &out->scheduler_policy);
+    json_read_bool(topo, "core_topology", "heterogeneous_perf_cores", &out->heterogeneous_perf_cores);
 }
 
 // Applies optional `"simd"` JSON fields into `*out`.
@@ -1461,6 +1599,7 @@ void parse_memory_system_json(const std::map<std::string, JsonValue> *mem, Memor
             *mem, "memory_system", "ridge_point_flops_per_byte", &out->ridge_point_flops_per_byte);
         json_read_positive_double(*mem, "memory_system", "alloc_ns_per_byte", &out->alloc_ns_per_byte);
         json_read_positive_double(*mem, "memory_system", "sustained_gops", &out->sustained_gops);
+        json_read_positive_double(*mem, "memory_system", "gpu_launch_ns", &out->gpu_launch_ns);
     }
     if (!has_explicit_ridge && out->sustained_dram_bw_gbps > 0.0) {
         out->ridge_point_flops_per_byte = out->peak_fp32_gflops / out->sustained_dram_bw_gbps;
@@ -1478,6 +1617,8 @@ void parse_gpu_info_json(const std::map<std::string, JsonValue> &gpu, GPUInfo *o
     json_read_int(gpu, "gpu", "max_vector_load_bytes", 1, &out->max_vector_load_bytes);
     json_read_int(gpu, "gpu", "shared_memory_banks", 1, &out->shared_memory_banks);
     json_read_int(gpu, "gpu", "shared_bank_width_bytes", 1, &out->shared_bank_width_bytes);
+    json_read_bool(gpu, "gpu", "unified_memory", &out->unified_memory);
+    json_read_bool(gpu, "gpu", "dynamic_caching", &out->dynamic_caching);
 }
 
 }  // namespace
@@ -1579,8 +1720,11 @@ std::string HardwareProfile::to_json() const {
         << "    \"efficiency_cores\": " << core_topology.efficiency_cores << ",\n"
         << "    \"smt_threads_per_core\": " << core_topology.smt_threads_per_core << ",\n"
         << "    \"thread_stack_bytes\": " << core_topology.thread_stack_bytes << ",\n"
-        << "    \"scheduler_policy\": \"" << json_escape(core_topology.scheduler_policy) << "\"\n"
-        << "  },\n"
+        << "    \"scheduler_policy\": \"" << json_escape(core_topology.scheduler_policy) << "\"";
+    if (core_topology.heterogeneous_perf_cores) {
+        oss << ",\n    \"heterogeneous_perf_cores\": true";
+    }
+    oss << "\n  },\n"
         << "  \"simd\": {\n"
         << "    \"vector_bits\": " << simd.vector_bits << ",\n"
         << "    \"fp16_native\": " << (simd.fp16_native ? "true" : "false") << ",\n"
@@ -1609,6 +1753,9 @@ std::string HardwareProfile::to_json() const {
     if (memory_system.sustained_gops > 0.0) {
         oss << ",\n    \"sustained_gops\": " << format_json_double(memory_system.sustained_gops);
     }
+    if (memory_system.gpu_launch_ns > 0.0) {
+        oss << ",\n    \"gpu_launch_ns\": " << format_json_double(memory_system.gpu_launch_ns);
+    }
     oss << "\n"
         << "  },\n"
         << "  \"gpu\": {\n"
@@ -1620,8 +1767,14 @@ std::string HardwareProfile::to_json() const {
         << "    \"max_registers_per_thread\": " << gpu.max_registers_per_thread << ",\n"
         << "    \"max_vector_load_bytes\": " << gpu.max_vector_load_bytes << ",\n"
         << "    \"shared_memory_banks\": " << gpu.shared_memory_banks << ",\n"
-        << "    \"shared_bank_width_bytes\": " << gpu.shared_bank_width_bytes << "\n"
-        << "  }\n"
+        << "    \"shared_bank_width_bytes\": " << gpu.shared_bank_width_bytes;
+    if (gpu.unified_memory) {
+        oss << ",\n    \"unified_memory\": true";
+    }
+    if (gpu.dynamic_caching) {
+        oss << ",\n    \"dynamic_caching\": true";
+    }
+    oss << "\n  }\n"
         << "}\n";
     return oss.str();
 }

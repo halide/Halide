@@ -1,7 +1,7 @@
 #ifndef HALIDE_PROFILE_GUIDED_TOURNAMENT_SEARCH_H
 #define HALIDE_PROFILE_GUIDED_TOURNAMENT_SEARCH_H
 
-#include "DAGAnalyzer.h"
+#include "Analyzer.h"
 #include "DecisionLog.h"
 #include "HardwareProfile.h"
 #include "Options.h"
@@ -27,7 +27,7 @@ struct EquivalenceResult {
 // outputs, and NaN/Inf parity + reduction-scaled IEEE-754 tolerances for floats.
 EquivalenceResult verify_numerical_equivalence(const Pipeline &reference_pipeline,
                                                const ScheduleTree &candidate,
-                                               const DAGInfo &dag,
+                                               const FuncGraphInfo &dag,
                                                const Target &target,
                                                const Options &options);
 
@@ -36,7 +36,7 @@ EquivalenceResult verify_numerical_equivalence(const Pipeline &reference_pipelin
 // Phase 4 (Roofline-Regularized NNLS + Counter-Guided Coordinate Descent), and
 // Phase 5 Equivalence Verification, returning a verified winning ScheduleTree.
 ScheduleTree run_tournament_and_refinement(const Pipeline &pipeline,
-                                           const DAGInfo &dag,
+                                           const FuncGraphInfo &dag,
                                            const TraceReport &trace,
                                            const Target &target,
                                            const HardwareProfile &hw,

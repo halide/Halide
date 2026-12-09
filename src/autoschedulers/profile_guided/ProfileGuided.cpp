@@ -1,9 +1,9 @@
-#include "DAGAnalyzer.h"
+#include "Analyzer.h"
 #include "DecisionLog.h"
 #include "GroupEval.h"
 #include "HardwareProfile.h"
+#include "Helpers.h"
 #include "Options.h"
-#include "RuleHelpers.h"
 #include "SandboxedRunner.h"
 #include "ScheduleCache.h"
 #include "ScheduleEmitter.h"
@@ -40,11 +40,11 @@ HardwareProfile resolve_hardware_profile(const Target &target, const Options &op
     return HardwareProfile::probe_for_target(target, /*allow_host_probe=*/!options.strict_determinism);
 }
 
-// Measures the per-byte cost of a fresh intermediate allocation and the sustained stencil
-// throughput on host-JIT CPU targets when the profile was probed; values are rounded to
+// Measures per-byte intermediate allocation cost, kernel launch overhead (on GPU), and sustained
+// stencil throughput on host-JIT targets when the profile was probed; values are rounded to
 // quarter-octave steps (2^(k/4)) so run-to-run noise rarely changes a decision.
 void measure_host_costs(const Target &target, const Options &options, HardwareProfile *hw) {
-    if (!options.hw_profile_path.empty() || options.strict_determinism || target.has_gpu_feature() ||
+    if (!options.hw_profile_path.empty() || options.strict_determinism ||
         !can_host_jit_execute(target)) {
         return;
     }
@@ -54,10 +54,18 @@ void measure_host_costs(const Target &target, const Options &options, HardwarePr
     MemorySystem &mem = hw->memory_system;
     const double ns_per_byte = intermediate_alloc_ns_per_byte(target);
     const double gops = sustained_stencil_gops(target);
-    mem.alloc_ns_per_byte = quantize(ns_per_byte, 1.0 / 64);
+    mem.alloc_ns_per_byte = quantize(ns_per_byte, target.has_gpu_feature() ? (1.0 / 256.0) : (1.0 / 64.0));
     mem.sustained_gops = quantize(gops, 1.0);
-    aslog(1) << "ProfileGuided: measured intermediate allocation " << ns_per_byte << " ns/byte, stencil "
-             << gops << " ops/ns (using " << mem.alloc_ns_per_byte << ", " << mem.sustained_gops << ")\n";
+    if (target.has_gpu_feature()) {
+        const double launch_ns = gpu_kernel_launch_ns(target);
+        mem.gpu_launch_ns = quantize(launch_ns, 500.0);
+        aslog(1) << "ProfileGuided: measured GPU launch " << launch_ns << " ns, intermediate allocation "
+                 << ns_per_byte << " ns/byte, stencil " << gops << " ops/ns (using "
+                 << mem.gpu_launch_ns << " ns, " << mem.alloc_ns_per_byte << ", " << mem.sustained_gops << ")\n";
+    } else {
+        aslog(1) << "ProfileGuided: measured intermediate allocation " << ns_per_byte << " ns/byte, stencil "
+                 << gops << " ops/ns (using " << mem.alloc_ns_per_byte << ", " << mem.sustained_gops << ")\n";
+    }
 }
 
 // Computes `*cache_key_out` when `options.cache_dir` is set; on a cache hit, applies the cached schedule in place to `pipeline`, populates `*results`, and returns true.
@@ -98,7 +106,7 @@ bool try_apply_cached_schedule(const Pipeline &pipeline,
 // and marking `ScheduleLock` bits for `Partial`/`Refine`/`Retarget` modes).
 // Inputs: `path`, `dag`. Side effects: populates `*out_tree` and `*touched_out`.
 void load_and_bind_input_schedule_json(const std::string &path,
-                                       const DAGInfo &dag,
+                                       const FuncGraphInfo &dag,
                                        ScheduleTree *out_tree,
                                        int *touched_out) {
     ScheduleTree loaded = ScheduleTree::load_from_json_file(path);
@@ -135,7 +143,7 @@ void load_and_bind_input_schedule_json(const std::string &path,
 }
 
 // Returns true when `dag` contains a `histogram_scatter` stage without explicit bounds/estimates whose root extent fell back to `default_spatial_extent`.
-bool needs_dynamic_proxy_trace(const DAGInfo &dag, const DAGTuningConfig &dag_tuning) {
+bool needs_dynamic_proxy_trace(const FuncGraphInfo &dag, const FuncGraphTuningConfig &dag_tuning) {
     for (const FuncNode &fn : dag.nodes) {
         if (fn.cut_reason != "histogram_scatter") {
             continue;
@@ -196,7 +204,7 @@ struct ProfileGuided {
         measure_host_costs(target, options, &hw);
         aslog(1) << "ProfileGuided: hardware profile for " << target.to_string() << ":\n"
                  << hw.to_json() << "\n";
-        DAGInfo dag = analyze_dag(pipeline, target, hw, options.tuning);
+        FuncGraphInfo dag = analyze_func_graph(pipeline, target, hw, options.tuning);
         if (options.experiment == "work") {
             save_pipeline_work_json(compute_pipeline_work(dag), options.experiment_out);
             // Leave every Func at root so GenGen's lowering stays cheap (an unscheduled pyramid
@@ -217,7 +225,7 @@ struct ProfileGuided {
             }
             return;
         }
-        dlog.record_dag_cuts(dag);
+        dlog.record_func_graph_cuts(dag);
         int num_lifted_touched = 0;
         int num_nontrivial_funcs = 0;
         ScheduleTree lifted_schedule = ScheduleTree::lift_from_pipeline(
@@ -262,15 +270,15 @@ struct ProfileGuided {
             }
         }
         const double t_dag_done = timer.elapsed_sec();
-        dlog.record_phase("phase1_analyze_dag", t_dag_done - t_dag_start, timer,
+        dlog.record_phase("phase1_analyze_func_graph", t_dag_done - t_dag_start, timer,
                           "nodes=" + std::to_string(dag.nodes.size()) +
                               ", subgraphs=" + std::to_string(dag.subgraphs.size()));
-        aslog(1) << "ProfileGuided [Timing]: analyze_dag=" << (t_dag_done - t_dag_start)
+        aslog(1) << "ProfileGuided [Timing]: analyze_func_graph=" << (t_dag_done - t_dag_start)
                  << "s, lifted_touched=" << num_lifted_touched << "/" << num_nontrivial_funcs
                  << " (total_elapsed=" << t_dag_done << "s)\n";
 
         TraceReport trace;
-        if (needs_dynamic_proxy_trace(dag, options.tuning.dag) &&
+        if (needs_dynamic_proxy_trace(dag, options.tuning.func_graph) &&
             !timer.expired(std::max(2.0, options.budget_sec * 0.7))) {
             const double t_tr_start = timer.elapsed_sec();
             trace = run_proxy_trace(pipeline, target, options, dag);

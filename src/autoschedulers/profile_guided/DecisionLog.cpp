@@ -2,7 +2,7 @@
 
 #include "ASLog.h"
 #include "JsonParser.h"
-#include "RuleLegality.h"
+#include "Legality.h"
 
 #include <cmath>
 #include <filesystem>
@@ -87,7 +87,7 @@ void DecisionLog::record_phase(const std::string &name,
         name, duration_sec, timer.elapsed_sec(), timer.remaining_sec(), note});
 }
 
-void DecisionLog::record_dag_cuts(const DAGInfo &dag) {
+void DecisionLog::record_func_graph_cuts(const FuncGraphInfo &dag) {
     num_nodes = static_cast<int>(dag.nodes.size());
     num_subgraphs = static_cast<int>(dag.subgraphs.size());
     cuts.clear();
@@ -106,7 +106,7 @@ void DecisionLog::record_dag_cuts(const DAGInfo &dag) {
     }
 }
 
-void DecisionLog::record_winner_tree(const DAGInfo &dag, const ScheduleTree &winner) {
+void DecisionLog::record_winner_tree(const FuncGraphInfo &dag, const ScheduleTree &winner) {
     winner_funcs.clear();
     for (size_t i = 0; i < dag.nodes.size() && i < winner.funcs.size(); ++i) {
         const FuncNode &node = dag.nodes[i];

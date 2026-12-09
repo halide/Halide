@@ -828,7 +828,7 @@ struct ProxyTraceJITContext : JITUserContext {
     }
 };
 
-bool has_unbounded_gather_consumer(const DAGInfo &dag, int node_idx) {
+bool has_unbounded_gather_consumer(const FuncGraphInfo &dag, int node_idx) {
     const FuncNode &node = dag.nodes[node_idx];
     if (!node.func.schedule().bounds().empty()) {
         return false;
@@ -1014,7 +1014,7 @@ namespace {
 
 // Allocates zero-initialized output realization buffers sized from `dag` estimates or `spec`.
 void allocate_pipeline_output_buffers(const Pipeline &pipeline,
-                                      const DAGInfo &dag,
+                                      const FuncGraphInfo &dag,
                                       const ParsedInputSpec &spec,
                                       int64_t min_spatial,
                                       bool use_proxy_scale,
@@ -1194,7 +1194,7 @@ void pad_and_populate_input_buffers(std::vector<InferredArgument> &inferred,
 // root bounds in `dag`.
 void finalize_proxy_trace_summaries(const Pipeline &pipeline,
                                     const ProxyTraceJITContext &ctx,
-                                    DAGInfo &dag,
+                                    FuncGraphInfo &dag,
                                     TraceReport &report) {
     report.trace_succeeded = true;
     for (const auto &[fname, acc] : ctx.accumulators) {
@@ -1277,7 +1277,7 @@ void finalize_proxy_trace_summaries(const Pipeline &pipeline,
 }  // namespace
 
 PreparedPipelineIO prepare_pipeline_io(Pipeline &pipeline,
-                                       const DAGInfo &dag,
+                                       const FuncGraphInfo &dag,
                                        const Target &target,
                                        const Options &options,
                                        bool use_proxy_scale) {
@@ -1369,7 +1369,7 @@ PreparedPipelineIO prepare_pipeline_io(Pipeline &pipeline,
 TraceReport run_proxy_trace(const Pipeline &pipeline,
                             const Target &target,
                             const Options &options,
-                            DAGInfo &dag) {
+                            FuncGraphInfo &dag) {
     (void)target;
     TraceReport report;
     if (!pipeline.defined() || dag.nodes.empty()) {

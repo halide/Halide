@@ -434,7 +434,7 @@ bool compile_remote_candidate_bundle(const Pipeline &pipeline,
 
 CandidateRunResult evaluate_candidate_via_remote_hook(const Pipeline &pipeline,
                                                       const ScheduleTree &candidate,
-                                                      const DAGInfo &dag,
+                                                      const FuncGraphInfo &dag,
                                                       const Target &target,
                                                       const HardwareProfile &hw,
                                                       const Options &options,

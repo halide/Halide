@@ -5,26 +5,24 @@
 add_autoscheduler(
     NAME ProfileGuided
     SOURCES
-    AnalyticalPruner.cpp
-    DAGAnalyzer.cpp
-    FusionDP.cpp
-    GuardSynthesizer.cpp
+    Analyzer.cpp
+    Candidates.cpp
+    DecisionLog.cpp
+    Fusion.cpp
     GroupEval.cpp
+    GuardSynthesizer.cpp
     HardwareProfile.cpp
+    Helpers.cpp
     IsoSearch.cpp
     JsonParser.cpp
-    DecisionLog.cpp
+    Legality.cpp
     Options.cpp
+    Placement.cpp
     ProfileGuided.cpp
+    Pruner.cpp
     RecomputeOrStore.cpp
-    TuningConfig.cpp
+    Reduction.cpp
     RemoteHook.cpp
-    RuleGenerator.cpp
-    RuleHelpers.cpp
-    RuleLegality.cpp
-    RulePlacement.cpp
-    RuleReduction.cpp
-    RuleTiling.cpp
     SandboxedRunner.cpp
     ScheduleCache.cpp
     ScheduleEmitter.cpp
@@ -34,8 +32,10 @@ add_autoscheduler(
     Sha256Hasher.cpp
     SurrogateModel.cpp
     TensorTiler.cpp
+    Tiling.cpp
     TournamentSearch.cpp
     TraceAnalyzer.cpp
+    TuningConfig.cpp
     WorkModel.cpp
     WorkerPool.cpp
 )
@@ -49,21 +49,21 @@ target_include_directories(
 
 add_executable(
     halide_profile_guided_worker
-    DAGAnalyzer.cpp
-    FusionDP.cpp
+    Analyzer.cpp
+    Fusion.cpp
     GuardSynthesizer.cpp
     HardwareProfile.cpp
+    Helpers.cpp
     JsonParser.cpp
     Options.cpp
     RecomputeOrStore.cpp
-    TuningConfig.cpp
     RemoteHook.cpp
-    RuleHelpers.cpp
     SandboxedRunner.cpp
     ScheduleGraph.cpp
     ScheduleTree.cpp
     Sha256Hasher.cpp
     TraceAnalyzer.cpp
+    TuningConfig.cpp
     WorkerPool.cpp
     worker_main.cpp
 )

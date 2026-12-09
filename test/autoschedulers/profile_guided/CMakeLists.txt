@@ -62,25 +62,23 @@ add_halide_test(
 add_executable(
     profile_guided_test_units
     test_units.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/AnalyticalPruner.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/DAGAnalyzer.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/FusionDP.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/GuardSynthesizer.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Analyzer.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Candidates.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/DecisionLog.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Fusion.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/GroupEval.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/GuardSynthesizer.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/HardwareProfile.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Helpers.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/IsoSearch.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/JsonParser.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/DecisionLog.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Legality.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Options.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Placement.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Pruner.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/RecomputeOrStore.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/TuningConfig.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Reduction.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/RemoteHook.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/RuleGenerator.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/RuleHelpers.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/RuleLegality.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/RulePlacement.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/RuleReduction.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/RuleTiling.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/SandboxedRunner.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/ScheduleCache.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/ScheduleEmitter.cpp
@@ -90,8 +88,10 @@ add_executable(
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Sha256Hasher.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/SurrogateModel.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/TensorTiler.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Tiling.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/TournamentSearch.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/TraceAnalyzer.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/TuningConfig.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/WorkModel.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/WorkerPool.cpp
 )
@@ -117,31 +117,31 @@ add_halide_test(
     GROUPS profile_guided autoschedulers_cpu multithreaded
 )
 
-# 5. Property-based randomized 1D-5D DAG fuzzer & metamorphic equivalence test
+# 5. Property-based randomized 1D-5D FuncGraph fuzzer & metamorphic equivalence test
 add_executable(
     profile_guided_test_fuzz
     test_fuzz.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/AnalyticalPruner.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/DAGAnalyzer.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/FusionDP.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Analyzer.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Candidates.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Fusion.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/GuardSynthesizer.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/HardwareProfile.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Helpers.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/IsoSearch.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/JsonParser.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Legality.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Options.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Placement.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Pruner.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/RecomputeOrStore.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/TuningConfig.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/RuleGenerator.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/RuleHelpers.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/RuleLegality.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/RulePlacement.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/RuleReduction.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/RuleTiling.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Reduction.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/ScheduleGraph.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/ScheduleTree.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Sha256Hasher.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/TensorTiler.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Tiling.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/TraceAnalyzer.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/TuningConfig.cpp
 )
 target_include_directories(
     profile_guided_test_fuzz

@@ -1,7 +1,7 @@
 #ifndef HALIDE_PROFILE_GUIDED_WORK_MODEL_H
 #define HALIDE_PROFILE_GUIDED_WORK_MODEL_H
 
-#include "DAGAnalyzer.h"
+#include "Analyzer.h"
 
 #include <string>
 #include <vector>
@@ -43,7 +43,7 @@ struct PipelineWork {
     int64_t transcendental_ops = 0;
 };
 
-PipelineWork compute_pipeline_work(const DAGInfo &dag);
+PipelineWork compute_pipeline_work(const FuncGraphInfo &dag);
 
 void save_pipeline_work_json(const PipelineWork &work, const std::string &path);
 

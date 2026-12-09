@@ -55,7 +55,7 @@ std::string escape_cpp_str(const std::string &s) {
 // Scans all `Definition` expressions, predicates, and `RVar` bounds in `dag` to identify scalar
 // integer parameters and buffer `.extent.` / `.min.` symbols that govern loop trip counts,
 // coordinate divisions/moduli, or clamp ranges.
-void collect_structural_param_references(const DAGInfo &dag,
+void collect_structural_param_references(const FuncGraphInfo &dag,
                                          std::set<std::string> &hot_scalar_params,
                                          std::set<std::pair<std::string, int>> &hot_buffer_dims) {
     auto record_var = [&](const Variable *v) {
@@ -136,7 +136,7 @@ void collect_structural_param_references(const DAGInfo &dag,
 }  // namespace
 
 void synthesize_fast_path_guards(ScheduleTree &tree,
-                                 const DAGInfo &dag,
+                                 const FuncGraphInfo &dag,
                                  const Target &target,
                                  const HardwareProfile &hw,
                                  const GrammarTuningConfig &gtune) {

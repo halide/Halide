@@ -13,7 +13,7 @@ namespace Internal {
 namespace Autoscheduler {
 namespace ProfileGuided {
 
-struct DAGInfo;
+struct FuncGraphInfo;
 
 // Per-Func lock bitmask for Partial Anchor, Recursive Refinement, & Hardware Retargeting modes.
 namespace ScheduleLock {
@@ -87,6 +87,7 @@ struct StageScheduleSpec {
     std::vector<FuseDirective> fuses;
     std::vector<LoopBinding> bindings;
     std::vector<PrefetchSpec> prefetches;
+    std::string sme_streaming_var;  // Loop var marked `.sme_streaming(...)` on ARM SME2 targets
     bool use_atomic = false;
     bool allow_race_conditions = false;
     RFactorSpec rfactor;
@@ -225,7 +226,7 @@ struct ScheduleTree {
     // Lifts any pre-existing Halide FuncSchedule and StageSchedule directives from `pipeline`
     // into a `ScheduleTree`, tagging user-touched functions with `ScheduleLock` bits.
     static ScheduleTree lift_from_pipeline(const Pipeline &pipeline,
-                                           const DAGInfo &dag,
+                                           const FuncGraphInfo &dag,
                                            int *num_touched_funcs_out = nullptr,
                                            int *num_nontrivial_funcs_out = nullptr);
 

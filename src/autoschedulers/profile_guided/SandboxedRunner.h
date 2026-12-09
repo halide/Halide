@@ -1,7 +1,7 @@
 #ifndef HALIDE_PROFILE_GUIDED_SANDBOXED_RUNNER_H
 #define HALIDE_PROFILE_GUIDED_SANDBOXED_RUNNER_H
 
-#include "DAGAnalyzer.h"
+#include "Analyzer.h"
 #include "HardwareProfile.h"
 #include "Options.h"
 #include "ScheduleTree.h"
@@ -75,7 +75,7 @@ struct CandidateRunResult {
 // execution time (preserving GPU async kernel overlap).
 CandidateRunResult evaluate_candidate(const Pipeline &pipeline,
                                       const ScheduleTree &candidate,
-                                      const DAGInfo &dag,
+                                      const FuncGraphInfo &dag,
                                       const Target &target,
                                       const HardwareProfile &hw,
                                       const Options &options,
@@ -89,7 +89,7 @@ CandidateRunResult evaluate_candidate(const Pipeline &pipeline,
 CandidateRunResult evaluate_candidate_in_process(
     const Pipeline &pipeline,
     const ScheduleTree &candidate,
-    const DAGInfo &dag,
+    const FuncGraphInfo &dag,
     const Target &target,
     const HardwareProfile &hw,
     const Options &options,
@@ -115,7 +115,7 @@ bool can_host_jit_execute(const Target &target, std::string *reason_out = nullpt
 // upstream producers are input buffers; otherwise isolated evaluation falls back to the whole
 // pipeline.
 bool can_isolate_subgraph(const Pipeline &pipeline,
-                          const DAGInfo &dag,
+                          const FuncGraphInfo &dag,
                           const ScheduleTree &candidate,
                           int subgraph_id,
                           const Target &target,
@@ -129,7 +129,7 @@ bool can_isolate_subgraph(const Pipeline &pipeline,
 std::vector<CandidateRunResult> evaluate_candidates_batch(
     const Pipeline &pipeline,
     const std::vector<ScheduleTree> &candidates,
-    const DAGInfo &dag,
+    const FuncGraphInfo &dag,
     const Target &target,
     const HardwareProfile &hw,
     const Options &options,

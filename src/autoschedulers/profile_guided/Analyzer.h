@@ -1,5 +1,5 @@
-#ifndef HALIDE_PROFILE_GUIDED_DAG_ANALYZER_H
-#define HALIDE_PROFILE_GUIDED_DAG_ANALYZER_H
+#ifndef HALIDE_PROFILE_GUIDED_ANALYZER_H
+#define HALIDE_PROFILE_GUIDED_ANALYZER_H
 
 #include "HalidePlugin.h"
 #include "HardwareProfile.h"
@@ -104,6 +104,7 @@ struct FuncNode {
     int subgraph_id = 0;
     int pyramid_octave = 0;
     int preferred_reuse_lane_dim = -1;
+    bool has_nonwrapper_rvar_producer = false;
     int align_quantum_x = 1;
     int align_quantum_y = 1;
     std::vector<int> phase_period_per_dim;
@@ -124,7 +125,7 @@ struct FuncNode {
 
 struct Subgraph {
     int id = 0;
-    std::vector<int> func_indices;           // Indices into DAGInfo::nodes in topological order
+    std::vector<int> func_indices;           // Indices into FuncGraphInfo::nodes in topological order
     std::vector<int> root_cut_func_indices;  // Sink structural-cut / output Func indices
     std::vector<int> external_producer_indices;
 };
@@ -137,7 +138,7 @@ struct BoxQueryCache {
     std::map<std::string, std::pair<bool, std::vector<int64_t>>> entries;
 };
 
-struct DAGInfo {
+struct FuncGraphInfo {
     std::vector<FuncNode> nodes;  // Topological order matching Pipeline::get_func(i)
     std::map<std::string, int> name_to_index;
     std::vector<Subgraph> subgraphs;
@@ -156,14 +157,14 @@ struct DAGInfo {
     }
 };
 
-DAGInfo analyze_dag(const Pipeline &pipeline,
-                    const Target &target,
-                    const HardwareProfile &hw,
-                    const TuningConfig &tuning = TuningConfig{});
+FuncGraphInfo analyze_func_graph(const Pipeline &pipeline,
+                                 const Target &target,
+                                 const HardwareProfile &hw,
+                                 const TuningConfig &tuning = TuningConfig{});
 
 }  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal
 }  // namespace Halide
 
-#endif  // HALIDE_PROFILE_GUIDED_DAG_ANALYZER_H
+#endif  // HALIDE_PROFILE_GUIDED_ANALYZER_H

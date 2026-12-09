@@ -1,7 +1,7 @@
 #ifndef HALIDE_PROFILE_GUIDED_RECOMPUTE_OR_STORE_H
 #define HALIDE_PROFILE_GUIDED_RECOMPUTE_OR_STORE_H
 
-#include "DAGAnalyzer.h"
+#include "Analyzer.h"
 #include "HardwareProfile.h"
 #include "ScheduleTree.h"
 
@@ -15,13 +15,13 @@ namespace ProfileGuided {
 // materializing it at root. Partitioning then merges such a Func into a consumer's subgraph instead
 // of cutting it when it is shared across subgraphs. Nodes are visited consumers first, so a Func's
 // evaluation count accounts for consumers that are themselves inlined.
-void mark_cheaper_to_recompute(const Target &target, const HardwareProfile &hw, DAGInfo &dag);
+void mark_cheaper_to_recompute(const Target &target, const HardwareProfile &hw, FuncGraphInfo &dag);
 
 // Rewrites `ComputeRoot` placements of `prefer_inline` Funcs to `ComputeInline` when no other Func
 // is computed, stored, fused, or prefetched relative to them, and returns the number rewritten.
 // Placements locked by the caller are kept. `tree.funcs` must be index-aligned with `dag.nodes`;
-// the caller normalizes the rewritten specs (`apply_rule4_hardware_binding_and_legality`).
-int inline_cheaper_to_recompute(ScheduleTree &tree, const DAGInfo &dag);
+// the caller normalizes the rewritten specs (`apply_hardware_binding_and_legality`).
+int inline_cheaper_to_recompute(ScheduleTree &tree, const FuncGraphInfo &dag);
 
 // True when no Func in `tree` is computed, stored, fused, or prefetched relative to `func_name`.
 bool nothing_anchored_to(const ScheduleTree &tree, const std::string &func_name);

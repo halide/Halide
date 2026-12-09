@@ -1,20 +1,19 @@
-#include "AnalyticalPruner.h"
-#include "DAGAnalyzer.h"
+#include "Analyzer.h"
+#include "Candidates.h"
 #include "DecisionLog.h"
-#include "FusionDP.h"
+#include "Fusion.h"
 #include "GroupEval.h"
 #include "GuardSynthesizer.h"
 #include "HardwareProfile.h"
+#include "Helpers.h"
 #include "IsoSearch.h"
 #include "JsonParser.h"
+#include "Legality.h"
 #include "Options.h"
+#include "Placement.h"
+#include "Pruner.h"
 #include "RecomputeOrStore.h"
-#include "RuleGenerator.h"
-#include "RuleHelpers.h"
-#include "RuleLegality.h"
-#include "RulePlacement.h"
-#include "RuleReduction.h"
-#include "RuleTiling.h"
+#include "Reduction.h"
 #include "SandboxedRunner.h"
 #include "ScheduleCache.h"
 #include "ScheduleEmitter.h"
@@ -24,6 +23,7 @@
 #include "Sha256Hasher.h"
 #include "SurrogateModel.h"
 #include "TensorTiler.h"
+#include "Tiling.h"
 #include "TournamentSearch.h"
 #include "TraceAnalyzer.h"
 #include "TuningConfig.h"
@@ -130,8 +130,8 @@ bool test_sha256_and_json() {
         "search": { "nnls_ridge_lambda": 2.5, "cegar_low_utilization_ratio": 0.60 }
     })";
     TuningConfig custom_cfg = TuningConfig::parse_json(override_json);
-    PGAS_CHECK(custom_cfg.dag.multiscale_min_pyramid_depth == 4);
-    PGAS_CHECK(custom_cfg.dag.default_spatial_extent == 1024);
+    PGAS_CHECK(custom_cfg.func_graph.multiscale_min_pyramid_depth == 4);
+    PGAS_CHECK(custom_cfg.func_graph.default_spatial_extent == 1024);
     PGAS_CHECK(custom_cfg.grammar.max_inlined_ast_ops == 80);
     PGAS_CHECK(custom_cfg.grammar.max_splits_per_axis == 8);
     PGAS_CHECK(std::abs(custom_cfg.pruner.l1d_utilization_cap - 0.80) < 1e-9);
@@ -267,7 +267,7 @@ bool test_partial_schedule_lifting() {
         .parallel(user_yo);
 
     Pipeline p(out);
-    DAGInfo dag = analyze_dag(p, target, hw);
+    FuncGraphInfo dag = analyze_func_graph(p, target, hw);
     int touched = 0;
     int nontrivial = 0;
     ScheduleTree lifted = ScheduleTree::lift_from_pipeline(p, dag, &touched, &nontrivial);
@@ -300,7 +300,7 @@ bool test_partial_schedule_lifting() {
     return true;
 }
 
-bool test_dag_tracer_grammar_pruner_and_cache() {
+bool test_func_graph_tracer_grammar_pruner_and_cache() {
     Target target = get_jit_target_from_environment();
     HardwareProfile hw = HardwareProfile::probe_for_target(target);
     Options opts;
@@ -347,7 +347,7 @@ bool test_dag_tracer_grammar_pruner_and_cache() {
     out.set_estimates({{0, 1024}, {0, 768}, {0, 3}});
 
     Pipeline p(out);
-    DAGInfo dag = analyze_dag(p, target, hw);
+    FuncGraphInfo dag = analyze_func_graph(p, target, hw);
     PGAS_CHECK(dag.nodes.size() >= 8);
     PGAS_CHECK(dag.max_pyramid_depth >= 4);
     PGAS_CHECK(!dag.subgraphs.empty());
@@ -421,7 +421,7 @@ bool test_dag_tracer_grammar_pruner_and_cache() {
         Target gpu_target(ts);
         HardwareProfile gpu_hw = HardwareProfile::probe_for_target(gpu_target, /*allow_host_probe=*/false);
         PGAS_CHECK(gpu_hw.gpu.present && gpu_hw.gpu.compute_units >= 1);
-        DAGInfo gpu_dag = analyze_dag(p, gpu_target, gpu_hw);
+        FuncGraphInfo gpu_dag = analyze_func_graph(p, gpu_target, gpu_hw);
         for (size_t s = 0; s < gpu_dag.subgraphs.size(); ++s) {
             auto gpu_cands = enumerate_subgraph_candidates(
                 gpu_dag, TraceReport{}, static_cast<int>(s), gpu_target, gpu_hw, 8, opts.seed);
@@ -458,7 +458,7 @@ bool test_rvar_fusion_l2_segments_and_sparse_inline() {
     out.set_estimates({{0, 128}, {0, 128}, {0, 3}});
 
     Pipeline p_nlm(out);
-    DAGInfo dag_nlm = analyze_dag(p_nlm, target, hw);
+    FuncGraphInfo dag_nlm = analyze_func_graph(p_nlm, target, hw);
     const FuncNode *accum_node = dag_nlm.find_node("accum");
     const FuncNode *dblur_node = dag_nlm.find_node("d_blur");
     PGAS_CHECK(accum_node != nullptr && dblur_node != nullptr);
@@ -494,7 +494,7 @@ bool test_rvar_fusion_l2_segments_and_sparse_inline() {
     slice_out.set_estimates({{0, 128}, {0, 128}, {0, 3}});
 
     Pipeline p_sparse(slice_out);
-    DAGInfo dag_sparse = analyze_dag(p_sparse, target, hw);
+    FuncGraphInfo dag_sparse = analyze_func_graph(p_sparse, target, hw);
     auto sparse_cands = enumerate_subgraph_candidates(
         dag_sparse, TraceReport{}, static_cast<int>(dag_sparse.subgraphs.size() - 1), target, hw, 8, 1337);
     bool inlined_sparse = false;
@@ -526,7 +526,7 @@ bool test_nine_algebraic_invariants() {
         Func f_dummy("f_dummy");
         f_dummy(x, y) = cast<float>(x + y);
         f_dummy.set_estimates({{0, 1024}, {0, 64}});
-        DAGInfo d_dummy = analyze_dag(Pipeline(f_dummy), cpu_target, cpu_hw);
+        FuncGraphInfo d_dummy = analyze_func_graph(Pipeline(f_dummy), cpu_target, cpu_hw);
         const FuncNode *fn = d_dummy.find_node("f_dummy");
         PGAS_CHECK(fn != nullptr);
 
@@ -604,7 +604,7 @@ bool test_nine_algebraic_invariants() {
         out_isp.set_estimates({{0, 128}, {0, 128}, {0, 3}});
 
         Pipeline p_isp(out_isp);
-        DAGInfo dag_isp = analyze_dag(p_isp, cpu_target, cpu_hw);
+        FuncGraphInfo dag_isp = analyze_func_graph(p_isp, cpu_target, cpu_hw);
         const FuncNode *clamp_node = dag_isp.find_node(clamped.name());
         PGAS_CHECK(clamp_node != nullptr && clamp_node->has_boundary_clamp_select);
 
@@ -704,7 +704,7 @@ bool test_nine_algebraic_invariants() {
         out_comp.set_estimates({{0, 128}, {0, 64}});
 
         Pipeline p_comp(out_comp);
-        DAGInfo dag_comp = analyze_dag(p_comp, cpu_target, cpu_hw);
+        FuncGraphInfo dag_comp = analyze_func_graph(p_comp, cpu_target, cpu_hw);
         const FuncNode *blend_node = dag_comp.find_node("blend");
         PGAS_CHECK(blend_node != nullptr && blend_node->stages.size() == 2);
         PGAS_CHECK(blend_node->stages[1].has_pure_invariant_rvar_control);
@@ -754,7 +754,7 @@ bool test_nine_algebraic_invariants() {
         out_b.set_estimates({{0, 128}, {0, 128}});
 
         Pipeline p_multi({out_a, out_b});
-        DAGInfo dag_m = analyze_dag(p_multi, cpu_target, cpu_hw);
+        FuncGraphInfo dag_m = analyze_func_graph(p_multi, cpu_target, cpu_hw);
         ScheduleTree baseline_m = generate_baseline_schedule(dag_m, cpu_target, cpu_hw);
         CPUCandidateConfig ccfg;
         ccfg.lattice_level = DominanceLatticeLevel::OuterTileComputeAt;
@@ -769,7 +769,7 @@ bool test_nine_algebraic_invariants() {
             }
         }
         ScheduleTree cand_m = baseline_m;
-        apply_rule1_placement_and_storage(
+        apply_placement_and_storage(
             cand_m, dag_m, nullptr, full_sg, cpu_target, cpu_hw, ccfg, gcfg, GrammarTuningConfig{});
         const FuncScheduleSpec *sp_spec = cand_m.find_func("shared_pre");
         const bool has_split_cone =
@@ -813,7 +813,7 @@ bool test_nine_algebraic_invariants() {
             gemm_out.set_estimates({{0, 128}, {0, 128}});
 
             Pipeline p_gemm(gemm_out);
-            DAGInfo dag_gemm = analyze_dag(p_gemm, gpu_t, gpu_hw);
+            FuncGraphInfo dag_gemm = analyze_func_graph(p_gemm, gpu_t, gpu_hw);
             auto gemm_cands = enumerate_subgraph_candidates(dag_gemm, TraceReport{}, 0, gpu_t, gpu_hw, 20, 7);
             auto gemm_ranked = filter_and_rank_candidates(
                 std::move(gemm_cands), dag_gemm, TraceReport{}, 0, gpu_t, gpu_hw, 12, 0);
@@ -877,7 +877,7 @@ bool test_nine_algebraic_invariants() {
             line_out.set_estimates({{0, 32}, {0, 32}});
 
             Pipeline p_mat(line_out);
-            DAGInfo dag_mat = analyze_dag(p_mat, gpu_t, gpu_hw);
+            FuncGraphInfo dag_mat = analyze_func_graph(p_mat, gpu_t, gpu_hw);
             auto mat_cands = enumerate_subgraph_candidates(dag_mat, TraceReport{}, 0, gpu_t, gpu_hw, 12, 11);
             bool saw_thread_reg_solver = false;
             for (const ScheduleTree &cand : mat_cands) {
@@ -926,8 +926,8 @@ bool test_extensions_1_to_5() {
     // 1. Config & ScheduleTree JSON / C++ Emitter round-trip for new Extension 1-5 fields.
     {
         TuningConfig cfg;
-        cfg.dag.max_phase_lcm_period = 8;
-        cfg.dag.sublinear_probe_max_growth_ratio = 1.75;
+        cfg.func_graph.max_phase_lcm_period = 8;
+        cfg.func_graph.sublinear_probe_max_growth_ratio = 1.75;
         cfg.grammar.enable_reuse_matrix_axis = false;
         cfg.grammar.enable_two_level_in_staging = false;
         cfg.grammar.enable_narrow_simd_widening = false;
@@ -938,11 +938,11 @@ bool test_extensions_1_to_5() {
         cfg.grammar.gpu_max_registers_candidates = {48, 64, 96};
         cfg.search.parallel_compile_workers = 6;
         cfg.search.enable_isolated_subgraph_eval = false;
-        cfg.search.isolated_subgraph_min_dag_nodes = 32;
+        cfg.search.isolated_subgraph_min_func_graph_nodes = 32;
 
         TuningConfig rt = TuningConfig::parse_json(cfg.to_json());
-        PGAS_CHECK(rt.dag.max_phase_lcm_period == 8);
-        PGAS_CHECK(std::abs(rt.dag.sublinear_probe_max_growth_ratio - 1.75) < 1e-6);
+        PGAS_CHECK(rt.func_graph.max_phase_lcm_period == 8);
+        PGAS_CHECK(std::abs(rt.func_graph.sublinear_probe_max_growth_ratio - 1.75) < 1e-6);
         PGAS_CHECK(!rt.grammar.enable_reuse_matrix_axis);
         PGAS_CHECK(!rt.grammar.enable_two_level_in_staging);
         PGAS_CHECK(!rt.grammar.enable_narrow_simd_widening);
@@ -954,7 +954,7 @@ bool test_extensions_1_to_5() {
                    rt.grammar.gpu_max_registers_candidates[1] == 64);
         PGAS_CHECK(rt.search.parallel_compile_workers == 6);
         PGAS_CHECK(!rt.search.enable_isolated_subgraph_eval);
-        PGAS_CHECK(rt.search.isolated_subgraph_min_dag_nodes == 32);
+        PGAS_CHECK(rt.search.isolated_subgraph_min_func_graph_nodes == 32);
     }
 
     // 2. Extension 1: Operand reuse-matrix axis discovery (`c` in 4D conv) + CPU/GPU candidate codegen.
@@ -979,7 +979,7 @@ bool test_extensions_1_to_5() {
         relu.set_estimates({{0, 48}, {0, 38}, {0, 64}, {0, 2}});
 
         Pipeline p_conv(relu);
-        DAGInfo dag_cpu = analyze_dag(p_conv, host_t, cpu_hw);
+        FuncGraphInfo dag_cpu = analyze_func_graph(p_conv, host_t, cpu_hw);
         const FuncNode *conv_n = dag_cpu.find_node("conv");
         const FuncNode *relu_n = dag_cpu.find_node("relu");
         PGAS_CHECK(conv_n != nullptr && relu_n != nullptr);
@@ -1007,7 +1007,7 @@ bool test_extensions_1_to_5() {
             gpu_hw.gpu.max_registers_per_thread = 64;
             gpu_hw.gpu.compute_units = 48;
 
-            DAGInfo dag_gpu = analyze_dag(p_conv, gpu_t, gpu_hw);
+            FuncGraphInfo dag_gpu = analyze_func_graph(p_conv, gpu_t, gpu_hw);
             auto gpu_cands = enumerate_subgraph_candidates(dag_gpu, TraceReport{}, 0, gpu_t, gpu_hw, 20, 3);
             bool saw_gpu_reuse_and_async_shared = false;
             for (const ScheduleTree &cand : gpu_cands) {
@@ -1064,7 +1064,7 @@ bool test_extensions_1_to_5() {
         demosaic.set_estimates({{0, 512}, {0, 512}});
 
         Pipeline p_dem(demosaic);
-        DAGInfo dag_dem = analyze_dag(p_dem, host_t, cpu_hw);
+        FuncGraphInfo dag_dem = analyze_func_graph(p_dem, host_t, cpu_hw);
         const FuncNode *dn = dag_dem.find_node("demosaic");
         PGAS_CHECK(dn != nullptr);
         PGAS_CHECK(dn->bytes_per_point == 2 && dn->min_ast_elem_bytes == 1);
@@ -1119,7 +1119,7 @@ bool test_extensions_1_to_5() {
         upsampled.set_estimates({{0, 512}, {0, 512}, {0, 4}});
 
         Pipeline p_up(upsampled);
-        DAGInfo dag_up = analyze_dag(p_up, host_t, cpu_hw);
+        FuncGraphInfo dag_up = analyze_func_graph(p_up, host_t, cpu_hw);
         const FuncNode *gn = dag_up.find_node("coarse_grid");
         const FuncNode *un = dag_up.find_node("upsampled");
         PGAS_CHECK(gn != nullptr && un != nullptr);
@@ -1156,7 +1156,7 @@ bool test_extensions_1_to_5() {
         Buffer<float, 2> ref_out(256, 256);
         ref_p.realize(ref_out, host_t);
 
-        DAGInfo dag_a = analyze_dag(ref_p, host_t, cpu_hw);
+        FuncGraphInfo dag_a = analyze_func_graph(ref_p, host_t, cpu_hw);
         auto a_cands = enumerate_subgraph_candidates(dag_a, TraceReport{}, 0, host_t, cpu_hw, 24, 9);
         const ScheduleTree *valid_async_cand = nullptr;
         for (const ScheduleTree &cand : a_cands) {
@@ -1189,7 +1189,7 @@ bool test_extensions_1_to_5() {
             }
         }
 
-        // Verify `RuleLegality` rejects illegal `.async()` combinations:
+        // Verify `Legality` rejects illegal `.async()` combinations:
         // (a) `hoist_storage == true` + `async_producer == true` -> cleared!
         {
             ScheduleTree bad_hoist = *valid_async_cand;
@@ -1197,7 +1197,7 @@ bool test_extensions_1_to_5() {
             PGAS_CHECK(bx != nullptr);
             bx->hoist_storage = true;
             bx->async_producer = true;
-            apply_rule4_hardware_binding_and_legality(
+            apply_hardware_binding_and_legality(
                 bad_hoist, dag_a, nullptr, host_t, cpu_hw, TuningConfig{}.grammar);
             PGAS_CHECK(!bad_hoist.find_func("async_blur_x")->async_producer);
         }
@@ -1219,7 +1219,7 @@ bool test_extensions_1_to_5() {
             by->hoist_storage = false;
             by->fold_storage = StorageFoldSpec{"y", 4, true};
             by->async_producer = true;
-            apply_rule4_hardware_binding_and_legality(
+            apply_hardware_binding_and_legality(
                 bad_nest, dag_a, nullptr, host_t, cpu_hw, TuningConfig{}.grammar);
             PGAS_CHECK(!bad_nest.find_func("async_blur_y")->async_producer);
         }
@@ -1236,7 +1236,7 @@ bool test_extensions_1_to_5() {
                 out_s->stages[0].prefetches.push_back(PrefetchSpec{"async_blur_x", "y", "y", 2});
             }
             out_s->gpu_max_registers = 64;
-            apply_rule4_hardware_binding_and_legality(
+            apply_hardware_binding_and_legality(
                 gpu_check, dag_a, nullptr, cuda_t, gpu_hw, TuningConfig{}.grammar);
             PGAS_CHECK(!gpu_check.find_func("async_blur_x")->async_producer);
             PGAS_CHECK(gpu_check.find_func("async_out")->stages[0].prefetches.empty());
@@ -1272,7 +1272,7 @@ bool test_five_universal_laws() {
         out(x, y) = lut(clamp(cast<int>(g(x, y)), 0, 1023));
         out.set_estimates({{0, 256}, {0, 256}});
         Pipeline p_lut(out);
-        DAGInfo dag_lut = analyze_dag(p_lut, host_t, cpu_hw);
+        FuncGraphInfo dag_lut = analyze_func_graph(p_lut, host_t, cpu_hw);
         const FuncNode *lut_n = dag_lut.find_node(lut.name());
         const FuncNode *f0_n = dag_lut.find_node(f0.name());
         const FuncNode *g_n = dag_lut.find_node(g.name());
@@ -1293,7 +1293,7 @@ bool test_five_universal_laws() {
         pout(x, y, z, c) = p1(x, y, z, c) + p2(x / 2, y / 2, z, c) + p3(x / 4, y / 4, z, c);
         pout.set_estimates({{0, 64}, {0, 64}, {0, 16}, {0, 2}});
         Pipeline p_pyr(pout);
-        DAGInfo dag_pyr = analyze_dag(p_pyr, host_t, cpu_hw);
+        FuncGraphInfo dag_pyr = analyze_func_graph(p_pyr, host_t, cpu_hw);
         const FuncNode *p1_n = dag_pyr.find_node(p1.name());
         const FuncNode *p2_n = dag_pyr.find_node(p2.name());
         PGAS_CHECK(p1_n && p2_n);
@@ -1318,7 +1318,7 @@ bool test_five_universal_laws() {
 
         Target cuda_t = host_t.with_feature(Target::CUDA).with_feature(Target::CUDACapability80);
         HardwareProfile gpu_hw = HardwareProfile::probe_for_target(cuda_t, /*allow_host_probe=*/false);
-        DAGInfo dag_mm = analyze_dag(p_mm, cuda_t, gpu_hw);
+        FuncGraphInfo dag_mm = analyze_func_graph(p_mm, cuda_t, gpu_hw);
         auto mm_cands = enumerate_subgraph_candidates(dag_mm, TraceReport{}, 0, cuda_t, gpu_hw, 24, 17);
 
         bool saw_2d_block_reg_with_fused_async_in = false;
@@ -1387,7 +1387,7 @@ bool test_five_universal_laws() {
         out.set_estimates({{0, 128}, {0, 128}});
 
         Pipeline p(out);
-        DAGInfo dag = analyze_dag(p, host_t, cpu_hw);
+        FuncGraphInfo dag = analyze_func_graph(p, host_t, cpu_hw);
         const FuncNode *mn = dag.find_node("law3_mux");
         PGAS_CHECK(mn != nullptr && mn->stages.size() == 2);
         PGAS_CHECK(mn->stages[1].rvar_mux_branch_factor >= 4);
@@ -1455,7 +1455,7 @@ bool test_super_handwritten_extensions_1_to_5() {
         pw_f.set_estimates({{0, 32}, {0, 32}});
 
         Pipeline p = make_dw_pw(/*bound_out=*/true);
-        DAGInfo dag = analyze_dag(p, cuda_sm80, gpu_hw);
+        FuncGraphInfo dag = analyze_func_graph(p, cuda_sm80, gpu_hw);
         auto cands = enumerate_subgraph_candidates(dag, TraceReport{}, 0, cuda_sm80, gpu_hw, 64, 31);
         bool saw_bounded_reg_and_ro_slice = false;
         for (const ScheduleTree &cand : cands) {
@@ -1480,7 +1480,7 @@ bool test_super_handwritten_extensions_1_to_5() {
 
         // Also verify symbolic-bound `dw_pw_out` compiles cleanly to PTX without `guarded` crosstalk!
         Pipeline p_sym = make_dw_pw(/*bound_out=*/false);
-        DAGInfo dag_sym = analyze_dag(p_sym, cuda_sm80, gpu_hw);
+        FuncGraphInfo dag_sym = analyze_func_graph(p_sym, cuda_sm80, gpu_hw);
         auto sym_cands = filter_and_rank_candidates(
             enumerate_subgraph_candidates(dag_sym, TraceReport{}, 0, cuda_sm80, gpu_hw, 64, 31),
             dag_sym, TraceReport{}, 0, cuda_sm80, gpu_hw, 6);
@@ -1513,7 +1513,7 @@ bool test_super_handwritten_extensions_1_to_5() {
         img.set_estimates({{0, 256}, {0, 128}, {0, 4}});
 
         Pipeline p = make_comp();
-        DAGInfo dag = analyze_dag(p, host_t, cpu_hw);
+        FuncGraphInfo dag = analyze_func_graph(p, host_t, cpu_hw);
         const std::string out_name = p.outputs()[0].name();
         std::string state_name;
         std::string tbl_name;
@@ -1578,7 +1578,7 @@ bool test_super_handwritten_extensions_1_to_5() {
         lum.set_estimates({{0, 256}, {0, 128}});
 
         Pipeline p = make_hist();
-        DAGInfo dag = analyze_dag(p, cuda_sm80, gpu_hw);
+        FuncGraphInfo dag = analyze_func_graph(p, cuda_sm80, gpu_hw);
         auto cands = enumerate_subgraph_candidates(dag, TraceReport{}, 0, cuda_sm80, gpu_hw, 48, 41);
         bool saw_coalesced_row_atomic = false;
         for (const ScheduleTree &cand : cands) {
@@ -1617,7 +1617,7 @@ bool test_super_handwritten_extensions_1_to_5() {
         Pipeline p(hrows);
         const Target metal_t("arm-64-macos-metal");
         const HardwareProfile metal_hw = HardwareProfile::probe_for_target(metal_t, /*allow_host_probe=*/false);
-        DAGInfo dag = analyze_dag(p, metal_t, metal_hw);
+        FuncGraphInfo dag = analyze_func_graph(p, metal_t, metal_hw);
         auto cands = enumerate_subgraph_candidates(dag, TraceReport{}, 0, metal_t, metal_hw, 48, 41);
         PGAS_CHECK(!cands.empty());
         for (const ScheduleTree &cand : cands) {
@@ -1644,7 +1644,7 @@ bool test_super_handwritten_extensions_1_to_5() {
         };
 
         Pipeline p = make_clone_dag();
-        DAGInfo dag = analyze_dag(p, host_t, cpu_hw);
+        FuncGraphInfo dag = analyze_func_graph(p, host_t, cpu_hw);
         ScheduleTree tree;
         tree.funcs.resize(dag.nodes.size());
         for (size_t i = 0; i < dag.nodes.size(); ++i) {
@@ -1666,7 +1666,7 @@ bool test_super_handwritten_extensions_1_to_5() {
         sp_s->placement = PlacementKind::ComputeInline;
         sp_s->stages.clear();
 
-        apply_rule4_hardware_binding_and_legality(tree, dag, nullptr, host_t, cpu_hw);
+        apply_hardware_binding_and_legality(tree, dag, nullptr, host_t, cpu_hw);
         PGAS_CHECK(sp_s->placement == PlacementKind::ComputeInline && sp_s->virtual_nodes.size() == 1);
         std::string cpp_src = emit_schedule_source(tree, dag, host_t, "clone_anchor_test");
         PGAS_CHECK(cpp_src.find(".clone_in(") != std::string::npos);
@@ -1690,8 +1690,8 @@ bool test_super_handwritten_extensions_1_to_5() {
         dlog.speedup_vs_baseline = 4.0;
         dlog.equivalence_verified = true;
         BudgetTimer bt(25.0);
-        dlog.record_dag_cuts(dag);
-        dlog.record_phase("phase1_analyze_dag", 0.05, bt, "unit_test");
+        dlog.record_func_graph_cuts(dag);
+        dlog.record_phase("phase1_analyze_func_graph", 0.05, bt, "unit_test");
         dlog.record_winner_tree(dag, tree);
         dlog.rewrites.push_back(RewriteProposalEntry{
             "CloneSoftCut", {"clone_shared_p", "clone_c1"}, 1.30, true, 1.25, true, "accepted"});
@@ -1725,7 +1725,7 @@ bool test_v2_five_modular_pillars() {
         s3.set_estimates({{0, 64}, {0, 64}, {0, 3}});
 
         Pipeline p(s3);
-        DAGInfo dag = analyze_dag(p, host_t, cpu_hw);
+        FuncGraphInfo dag = analyze_func_graph(p, host_t, cpu_hw);
         const FuncNode *n1 = dag.find_node(s1.name());
         const FuncNode *n3 = dag.find_node(s3.name());
         PGAS_CHECK(n1 != nullptr && n3 != nullptr);
@@ -1763,7 +1763,7 @@ bool test_v2_five_modular_pillars() {
         };
 
         Pipeline p = build_guard_pipe();
-        DAGInfo dag = analyze_dag(p, host_t, cpu_hw);
+        FuncGraphInfo dag = analyze_func_graph(p, host_t, cpu_hw);
         ScheduleTree tree = generate_baseline_schedule(dag, host_t, cpu_hw);
         synthesize_fast_path_guards(tree, dag, host_t, cpu_hw, GrammarTuningConfig{});
         const FuncScheduleSpec *out_sp = tree.find_func(p.outputs()[0].name());
@@ -1807,7 +1807,7 @@ bool test_v2_five_modular_pillars() {
         }
     }
 
-    // 3. Module 2 (`FusionDP` Bounded Gather Halo) + Module 3 (`TensorTiler` Multi-Warp CTA) +
+    // 3. Module 2 (`Fusion` Bounded Gather Halo) + Module 3 (`TensorTiler` Multi-Warp CTA) +
     //    Module 4 (`IsoSearch` Subgraph Isomorphism Grouping).
     {
         Var c("c"), x("x"), y("y"), n("n");
@@ -1837,7 +1837,7 @@ bool test_v2_five_modular_pillars() {
         };
 
         Pipeline p = make_conv();
-        DAGInfo dag = analyze_dag(p, cuda_sm80, gpu_hw);
+        FuncGraphInfo dag = analyze_func_graph(p, cuda_sm80, gpu_hw);
         auto cands = enumerate_subgraph_candidates(dag, TraceReport{}, 0, cuda_sm80, gpu_hw, 48, 77);
         bool saw_multiwarp_reg_block = false;
         const std::string relu_name = p.outputs()[0].name();
@@ -1881,7 +1881,7 @@ bool test_v2_five_modular_pillars() {
         out_iso(x, y) = a2(x, y) * 0.25f;
         out_iso.set_estimates({{0, 512}, {0, 512}});
         Pipeline p_iso(out_iso);
-        DAGInfo iso_dag = analyze_dag(p_iso, host_t, cpu_hw);
+        FuncGraphInfo iso_dag = analyze_func_graph(p_iso, host_t, cpu_hw);
         const FuncNode *na1 = iso_dag.find_node(a1.name());
         const FuncNode *na2 = iso_dag.find_node(a2.name());
         const FuncNode *nb0 = iso_dag.find_node(b0.name());
@@ -1913,7 +1913,7 @@ bool test_compile_throughput() {
     by.set_estimates({{0, 1000}, {0, 600}});
     in.set_estimates({{0, 1000}, {0, 600}});
     Pipeline safe_p(by);
-    DAGInfo safe_dag = analyze_dag(safe_p, host_t, cpu_hw);
+    FuncGraphInfo safe_dag = analyze_func_graph(safe_p, host_t, cpu_hw);
     PGAS_CHECK(safe_dag.find_node(bx.name())->round_up_safe);
     PGAS_CHECK(!safe_dag.find_node(by.name())->round_up_safe);
 
@@ -1921,7 +1921,7 @@ bool test_compile_throughput() {
     rx(x, y) = sqrt(in(x, y) * in(x + 1, y) + in(x + 2, y) * in(x + 3, y) + 1.0f);
     rout(x, y) = rx(x, y - 1) + rx(x, y) + rx(x, y + 1) + rx(x - 1, y) + rx(x + 1, y);
     rout.set_estimates({{1, 995}, {1, 598}});
-    DAGInfo raw_dag = analyze_dag(Pipeline(rout), host_t, cpu_hw);
+    FuncGraphInfo raw_dag = analyze_func_graph(Pipeline(rout), host_t, cpu_hw);
     PGAS_CHECK(!raw_dag.find_node(rx.name())->round_up_safe);
 
     // Codegen-time canonicalization promotes ShiftInwards to RoundUp only on safe Funcs, and the
@@ -1939,7 +1939,7 @@ bool test_compile_throughput() {
         return tails;
     };
     // Every enumerated (and legalized) candidate across all subgraphs, canonicalized for codegen.
-    auto all_candidates = [&](const DAGInfo &dag) {
+    auto all_candidates = [&](const FuncGraphInfo &dag) {
         std::vector<ScheduleTree> out;
         const int num_sg = (std::max)(1, static_cast<int>(dag.subgraphs.size()));
         for (int sg = 0; sg < num_sg; ++sg) {
@@ -2007,7 +2007,7 @@ bool test_compile_throughput() {
     hist(clamp(cast<int>(hist_in(r.x, r.y)), 0, 255)) += 1;
     hist.set_estimates({{0, 256}});
     Pipeline hist_p(hist);
-    DAGInfo hist_dag = analyze_dag(hist_p, host_t, cpu_hw);
+    FuncGraphInfo hist_dag = analyze_func_graph(hist_p, host_t, cpu_hw);
     ScopedParameterBindings hist_guard(hist_p);
     PreparedPipelineIO hist_io = prepare_pipeline_io(hist_p, hist_dag, host_t, Options{}, /*use_proxy_scale=*/false);
     const Buffer<> &hb = hist_io.input_buffers.at(hist_in.name());
@@ -2029,7 +2029,7 @@ bool test_bound_extents_cover_compute_site() {
         return Pipeline(c);
     };
     Pipeline ref = make_pipeline();
-    DAGInfo dag = analyze_dag(ref, host_t, cpu_hw);
+    FuncGraphInfo dag = analyze_func_graph(ref, host_t, cpu_hw);
     PGAS_CHECK(dag.nodes.size() == 2);
     const std::string p_name = dag.nodes[0].name;
     const std::string c_name = dag.nodes[1].name;
@@ -2058,7 +2058,7 @@ bool test_bound_extents_cover_compute_site() {
         ps->compute_at_var = at_var;
         ps->bound_extents = {{"x", 9}, {"y", 1}};
 
-        apply_rule4_hardware_binding_and_legality(tree, dag, nullptr, host_t, cpu_hw);
+        apply_hardware_binding_and_legality(tree, dag, nullptr, host_t, cpu_hw);
         PGAS_CHECK(ps->placement == PlacementKind::ComputeAt && ps->compute_at_var == at_var);
         std::set<std::string> bounded;
         for (const BoundExtentSpec &be : ps->bound_extents) {
@@ -2106,7 +2106,7 @@ bool test_gpu_upsample_octave_cap_and_multistage_parallel_guard() {
             outg[j](x, y) = uy(x, y) + g[j](x, y);
         }
         outg[0].set_estimates({{0, 512}, {0, 512}});
-        DAGInfo gpu_dag = analyze_dag(Pipeline(outg[0]), cuda_t, gpu_hw);
+        FuncGraphInfo gpu_dag = analyze_func_graph(Pipeline(outg[0]), cuda_t, gpu_hw);
         PGAS_CHECK(gpu_dag.find_node(outg[2].name())->is_structural_cut);
     }
 
@@ -2119,7 +2119,7 @@ bool test_gpu_upsample_octave_cap_and_multistage_parallel_guard() {
             f(x, y) = f(x, y) + 1;
         }
         f.set_estimates({{0, 128}, {0, 64}});  // 8192 points * 1 op < min_parallel_work_ops * 4
-        DAGInfo dag = analyze_dag(Pipeline(f), host_t, cpu_hw);
+        FuncGraphInfo dag = analyze_func_graph(Pipeline(f), host_t, cpu_hw);
         ScheduleTree base = generate_baseline_schedule(dag, host_t, cpu_hw);
         const FuncScheduleSpec *fs = base.find_func("ms_f");
         PGAS_CHECK(fs && fs->stages.size() >= 6);
@@ -2141,7 +2141,7 @@ bool test_prefetch_root_only_isolated_helper_and_v2_json_migration() {
     const HardwareProfile cpu_hw = HardwareProfile::probe_for_target(host_t);
     Var x("x"), y("y");
 
-    // 1. `.prefetch()` targeting a ComputeAt producer must be dropped by RuleLegality (only ComputeRoot
+    // 1. `.prefetch()` targeting a ComputeAt producer must be dropped by Legality (only ComputeRoot
     // targets are legal so enclosing ComputeAt bounds don't expand into giant inner prefetch loops).
     {
         Func prod("pf_prod"), cons("pf_cons"), out("pf_out");
@@ -2151,7 +2151,7 @@ bool test_prefetch_root_only_isolated_helper_and_v2_json_migration() {
         out.set_estimates({{0, 128}, {0, 64}});
 
         Pipeline p(out);
-        DAGInfo dag = analyze_dag(p, host_t, cpu_hw);
+        FuncGraphInfo dag = analyze_func_graph(p, host_t, cpu_hw);
         ScheduleTree tree;
         tree.funcs.resize(dag.nodes.size());
         for (size_t i = 0; i < dag.nodes.size(); ++i) {
@@ -2172,7 +2172,7 @@ bool test_prefetch_root_only_isolated_helper_and_v2_json_migration() {
         bad_pf.offset = 2;
         cs->stages[0].prefetches.push_back(bad_pf);
 
-        apply_rule4_hardware_binding_and_legality(tree, dag, nullptr, host_t, cpu_hw);
+        apply_hardware_binding_and_legality(tree, dag, nullptr, host_t, cpu_hw);
         PGAS_CHECK(cs->stages[0].prefetches.empty());
         PGAS_CHECK(ps->placement == PlacementKind::ComputeAt);
     }
@@ -2199,7 +2199,7 @@ bool test_prefetch_root_only_isolated_helper_and_v2_json_migration() {
         out.set_estimates({{0, 1024}, {0, 1024}});
 
         Pipeline p(out);
-        DAGInfo dag = analyze_dag(p, host_t, cpu_hw);
+        FuncGraphInfo dag = analyze_func_graph(p, host_t, cpu_hw);
         ScheduleTree tree = generate_baseline_schedule(dag, host_t, cpu_hw);
         const FuncNode *h_n = dag.find_node(helper.name());
         const FuncNode *s0_n = dag.find_node(sg0_b.name());
@@ -2309,7 +2309,7 @@ bool test_direct_producer_box_tlb_and_items_1_to_4() {
         out.set_estimates({{0, 512}, {0, 512}});
 
         Pipeline p(out);
-        DAGInfo dag = analyze_dag(p, host_t, cpu_hw);
+        FuncGraphInfo dag = analyze_func_graph(p, host_t, cpu_hw);
         const FuncNode *gn = dag.find_node(gray.name());
         const FuncNode *on = dag.find_node(out.name());
         PGAS_CHECK(gn && on);
@@ -2336,7 +2336,7 @@ bool test_direct_producer_box_tlb_and_items_1_to_4() {
         out.set_estimates({{0, 1536}, {0, 2560}, {0, 3}});
 
         Pipeline p(out);
-        DAGInfo dag = analyze_dag(p, host_t, cpu_hw);
+        FuncGraphInfo dag = analyze_func_graph(p, host_t, cpu_hw);
         auto cands = enumerate_subgraph_candidates(dag, TraceReport{}, 0, host_t, cpu_hw, 12, 11);
         auto ranked = filter_and_rank_candidates(
             std::move(cands), dag, TraceReport{}, 0, host_t, cpu_hw, 8, 0);
@@ -2374,7 +2374,7 @@ bool test_direct_producer_box_tlb_and_items_1_to_4() {
         upy(x, y) = helper(x, y) + 2.0f;
         out(x, y) = upy(x / 32, y / 32) + g[0](x, y);
         out.set_estimates({{0, 1024}, {0, 1024}});
-        DAGInfo dag = analyze_dag(Pipeline(out), host_t, cpu_hw);
+        FuncGraphInfo dag = analyze_func_graph(Pipeline(out), host_t, cpu_hw);
         PGAS_CHECK(!dag.find_node(helper.name())->is_structural_cut);
         PGAS_CHECK(dag.find_node(upy.name())->is_structural_cut);
     }
@@ -2391,7 +2391,7 @@ bool test_direct_producer_box_tlb_and_items_1_to_4() {
         line.set_estimates({{0, 20}, {0, 17}, {0, 8}, {0, 12}});
 
         Pipeline p(line);
-        DAGInfo dag = analyze_dag(p, host_t, cpu_hw);
+        FuncGraphInfo dag = analyze_func_graph(p, host_t, cpu_hw);
         ScheduleTree cand = generate_baseline_schedule(dag, host_t, cpu_hw);
         CPUCandidateConfig ccfg;
         ccfg.lattice_level = DominanceLatticeLevel::OuterTileComputeAt;
@@ -2399,7 +2399,7 @@ bool test_direct_producer_box_tlb_and_items_1_to_4() {
         ccfg.tile_y = 8;
         ccfg.fuse_outer_parallel = true;
         GPUCandidateConfig dummy_gpu;
-        apply_rule1_placement_and_storage(
+        apply_placement_and_storage(
             cand, dag, nullptr, dag.subgraphs[0], host_t, cpu_hw, ccfg, dummy_gpu, GrammarTuningConfig{});
         const FuncScheduleSpec *ss = cand.find_func(solver.name());
         PGAS_CHECK(ss && ss->placement != PlacementKind::ComputeRoot);
@@ -2419,7 +2419,7 @@ bool test_direct_producer_box_tlb_and_items_1_to_4() {
         out(x, y) = in(clamp(x, 0, 1535), clamp(y, 0, 2559)) * 2.0f + 1.0f;
         out.set_estimates({{0, 1536}, {0, 2560}});
 
-        DAGInfo dag = analyze_dag(Pipeline(out), host_t, big_cpu);
+        FuncGraphInfo dag = analyze_func_graph(Pipeline(out), host_t, big_cpu);
         ScheduleTree tree = generate_baseline_schedule(dag, host_t, big_cpu);
         FuncScheduleSpec *os = tree.find_func(out.name());
         PGAS_CHECK(os);
@@ -2428,7 +2428,7 @@ bool test_direct_producer_box_tlb_and_items_1_to_4() {
         ccfg.tile_y = 128;
         ccfg.fuse_outer_parallel = true;
         GPUCandidateConfig dummy_gpu;
-        apply_rule2_canonical_tiling(
+        apply_canonical_tiling(
             *os, *dag.find_node(out.name()), nullptr, host_t, big_cpu, ccfg, dummy_gpu, GrammarTuningConfig{});
         PGAS_CHECK(os->tile_y <= 64);
 
@@ -2482,7 +2482,7 @@ bool test_direct_producer_box_tlb_and_items_1_to_4() {
         c2.set_estimates({{0, 256}, {0, 256}});
 
         Pipeline pipe(c2);
-        DAGInfo dag = analyze_dag(pipe, host_t, cpu_hw);
+        FuncGraphInfo dag = analyze_func_graph(pipe, host_t, cpu_hw);
         ScheduleTree tree = generate_baseline_schedule(dag, host_t, cpu_hw);
 
         // `synthesize_rfactor_splits` produces valid divisors/multiples when pure parallelism < target.
@@ -2536,12 +2536,12 @@ bool test_direct_producer_box_tlb_and_items_1_to_4() {
     return true;
 }
 
-bool test_dag_analyzer_cache_and_tournament() {
+bool test_analyzer_cache_and_tournament() {
     const Target host_t = get_host_target();
     const HardwareProfile cpu_hw = HardwareProfile::probe_for_target(host_t);
     Var x("x"), y("y");
 
-    // 1. Direct `DAGAnalyzer` stage/edge classification (`has_scatter_store`, `has_sequential_self_dep`,
+    // 1. Direct `Analyzer` stage/edge classification (`has_scatter_store`, `has_sequential_self_dep`,
     //    `has_data_dependent_gather`, and `shared_across_subgraphs` vs. small shared helper).
     {
         ImageParam in(Int(32), 2, "da_in");
@@ -2566,7 +2566,7 @@ bool test_dag_analyzer_cache_and_tournament() {
         out(x, y) = seq(x, y) + hist(clamp(small_h(x, y), 0, 127));
         out.set_estimates({{0, 128}, {0, 128}});
 
-        DAGInfo dag = analyze_dag(Pipeline(out), host_t, cpu_hw);
+        FuncGraphInfo dag = analyze_func_graph(Pipeline(out), host_t, cpu_hw);
         const FuncNode *hn = dag.find_node(hist.name());
         const FuncNode *sn = dag.find_node(seq.name());
         const FuncNode *on = dag.find_node(out.name());
@@ -2599,7 +2599,7 @@ bool test_dag_analyzer_cache_and_tournament() {
         f(x, y) = x + y;
         f.set_estimates({{0, 64}, {0, 64}});
         Pipeline pipe(f);
-        DAGInfo dag = analyze_dag(pipe, host_t, cpu_hw);
+        FuncGraphInfo dag = analyze_func_graph(pipe, host_t, cpu_hw);
         ScheduleTree tree = generate_baseline_schedule(dag, host_t, cpu_hw);
 
         Options opt_a;
@@ -2647,7 +2647,7 @@ bool test_dag_analyzer_cache_and_tournament() {
         b.set_estimates({{0, 64}, {0, 64}});
 
         Pipeline p(b);
-        DAGInfo dag = analyze_dag(p, host_t, cpu_hw);
+        FuncGraphInfo dag = analyze_func_graph(p, host_t, cpu_hw);
         Options opts;
         opts.sandbox_mode = SandboxMode::InProcess;
         opts.num_candidates = 4;
@@ -2695,7 +2695,7 @@ bool test_gpu_scatter_inlining_and_tiling_rules() {
         out(x, y) = gray(x, y) * 2.0f;
         out.set_estimates({{0, 256}, {0, 256}});
 
-        DAGInfo dag = analyze_dag(Pipeline(out), host_t, HardwareProfile::probe_for_target(host_t));
+        FuncGraphInfo dag = analyze_func_graph(Pipeline(out), host_t, HardwareProfile::probe_for_target(host_t));
         const FuncNode *gn = dag.find_node(gray.name());
         PGAS_CHECK(gn != nullptr);
         PGAS_CHECK(!is_pure_input_boundary_wrapper(dag, *gn, total_node_alu_ops(*gn), 32));
@@ -2731,7 +2731,7 @@ bool test_gpu_scatter_inlining_and_tiling_rules() {
         out_mf(x, y, c) = maximum(vert(x + dx, y, c, clamp(fh(dx), 0, 26)));
         out_mf.set_estimates({{0, 1536}, {0, 2560}, {0, 3}});
 
-        DAGInfo mf_dag = analyze_dag(Pipeline(out_mf), cuda_t, gpu_hw);
+        FuncGraphInfo mf_dag = analyze_func_graph(Pipeline(out_mf), cuda_t, gpu_hw);
         const FuncNode *vn = mf_dag.find_node(vert.name());
         PGAS_CHECK(vn != nullptr);
         std::vector<ScheduleTree> mf_cands =
@@ -2764,7 +2764,7 @@ bool test_gpu_scatter_inlining_and_tiling_rules() {
         out_ll(x, y) = l0(x, y, clamp(cast<int>(in_ll(x, y) * 7.0f), 0, 7));
         out_ll.set_estimates({{0, 1536}, {0, 2560}});
 
-        DAGInfo ll_dag = analyze_dag(Pipeline(out_ll), cuda_t, gpu_hw);
+        FuncGraphInfo ll_dag = analyze_func_graph(Pipeline(out_ll), cuda_t, gpu_hw);
         const FuncNode *g0n = ll_dag.find_node(g0.name());
         PGAS_CHECK(g0n != nullptr);
         std::vector<ScheduleTree> ll_cands =
@@ -2780,7 +2780,7 @@ bool test_gpu_scatter_inlining_and_tiling_rules() {
         PGAS_CHECK(g0_inlined);
     }
 
-    // 3. `FusionDP`: GPU `spatially_pure_scatter` cuts the pointwise `(x, y)` consumer (`blurz`)
+    // 3. `Fusion`: GPU `spatially_pure_scatter` cuts the pointwise `(x, y)` consumer (`blurz`)
     //    via `scatter_consumer_root` and skips `upx` half-steps for `multiscale_boundary`.
     {
         ImageParam in_bg(Float(32), 2, "bg_in");
@@ -2800,7 +2800,7 @@ bool test_gpu_scatter_inlining_and_tiling_rules() {
         out_bg(x, y) = blury(clamp(x / 8, 0, 191), clamp(y / 8, 0, 319), 0, 0);
         out_bg.set_estimates({{0, 1536}, {0, 2560}});
 
-        DAGInfo bg_dag = analyze_dag(Pipeline(out_bg), cuda_t, gpu_hw);
+        FuncGraphInfo bg_dag = analyze_func_graph(Pipeline(out_bg), cuda_t, gpu_hw);
         const FuncNode *bn = bg_dag.find_node(blurz.name());
         const FuncNode *hn = bg_dag.find_node(hist.name());
         PGAS_CHECK(bn && hn);
@@ -2813,12 +2813,12 @@ bool test_gpu_scatter_inlining_and_tiling_rules() {
         upx(x, y) = 0.5f * (small(clamp(x / 2, 0, 127), y) + small(clamp((x + 1) / 2, 0, 127), y));
         upy(x, y) = 0.5f * (upx(x, clamp(y / 2, 0, 127)) + upx(x, clamp((y + 1) / 2, 0, 127)));
         upy.set_estimates({{0, 256}, {0, 256}});
-        DAGInfo up_dag = analyze_dag(Pipeline(upy), cuda_t, gpu_hw);
+        FuncGraphInfo up_dag = analyze_func_graph(Pipeline(upy), cuda_t, gpu_hw);
         const FuncNode *uxn = up_dag.find_node(upx.name());
         PGAS_CHECK(uxn != nullptr && !uxn->is_structural_cut);
     }
 
-    // 4. `RuleTiling` & `RuleReduction`:
+    // 4. `Tiling` & `Reduction`:
     //    - 3D `(x, y, c)` (`c=3`) output unrolls `c` via `specialized_back_c` without triggering
     //      `is_contraction_epilogue` when `preferred_reuse_lane_dim < 0`; 4D `b=4` batch does not unroll `b`.
     //    - 1D GPU reduction uses `AtomicParallel` (`gpu_blocks(pg_ro)`) under SM underfill, while
@@ -2829,11 +2829,11 @@ bool test_gpu_scatter_inlining_and_tiling_rules() {
         Func out_3d("rt_out3d");
         out_3d(x, y, c) = in_rgb(x, y, c) * 2.0f + 1.0f;
         out_3d.set_estimates({{0, 512}, {0, 512}, {0, 3}});
-        DAGInfo d3 = analyze_dag(Pipeline(out_3d), cuda_t, gpu_hw);
+        FuncGraphInfo d3 = analyze_func_graph(Pipeline(out_3d), cuda_t, gpu_hw);
         FuncScheduleSpec s3 = build_safe_root_func_spec(*d3.find_node(out_3d.name()), nullptr, cuda_t, gpu_hw);
         GPUCandidateConfig gcfg;
         gcfg.coarsen_x = 1;
-        apply_rule2_canonical_tiling(
+        apply_canonical_tiling(
             s3, *d3.find_node(out_3d.name()), nullptr, cuda_t, gpu_hw, CPUCandidateConfig{}, gcfg, GrammarTuningConfig{});
         bool unrolled_c3 = false;
         for (const SplitDirective &sp : s3.stages[0].splits) {
@@ -2848,9 +2848,9 @@ bool test_gpu_scatter_inlining_and_tiling_rules() {
         Func out_4d("rt_out4d");
         out_4d(k, x, y, b) = in_4d(k, x, y, b) * 2.0f;
         out_4d.set_estimates({{0, 16}, {0, 112}, {0, 112}, {0, 4}});
-        DAGInfo d4 = analyze_dag(Pipeline(out_4d), cuda_t, gpu_hw);
+        FuncGraphInfo d4 = analyze_func_graph(Pipeline(out_4d), cuda_t, gpu_hw);
         FuncScheduleSpec s4 = build_safe_root_func_spec(*d4.find_node(out_4d.name()), nullptr, cuda_t, gpu_hw);
-        apply_rule2_canonical_tiling(
+        apply_canonical_tiling(
             s4, *d4.find_node(out_4d.name()), nullptr, cuda_t, gpu_hw, CPUCandidateConfig{}, gcfg, GrammarTuningConfig{});
         bool unrolled_b4 = false;
         for (const SplitDirective &sp : s4.stages[0].splits) {
@@ -2867,7 +2867,7 @@ bool test_gpu_scatter_inlining_and_tiling_rules() {
         RDom ry(0, 2560, "rr_ry");
         h1d(x) += in_h(x, ry);
         h1d.set_estimates({{0, 256}});
-        DAGInfo dh = analyze_dag(Pipeline(h1d), cuda_t, gpu_hw);
+        FuncGraphInfo dh = analyze_func_graph(Pipeline(h1d), cuda_t, gpu_hw);
         ScheduleTree th = generate_baseline_schedule(dh, cuda_t, gpu_hw);
         const FuncScheduleSpec *hs = th.find_func(h1d.name());
         PGAS_CHECK(hs != nullptr && hs->stages.size() >= 2);
@@ -2895,7 +2895,7 @@ bool test_gpu_scatter_inlining_and_tiling_rules() {
         hw16.core_topology.efficiency_cores = 0;
         hw16.core_topology.smt_threads_per_core = 2;
 
-        DAGInfo dsc = analyze_dag(Pipeline(out_sc), host_t, hw16);
+        FuncGraphInfo dsc = analyze_func_graph(Pipeline(out_sc), host_t, hw16);
         CPUCandidateConfig ccfg;
         ccfg.lattice_level = DominanceLatticeLevel::SlidingRing;
         ccfg.tile_x = 384;
@@ -2903,12 +2903,12 @@ bool test_gpu_scatter_inlining_and_tiling_rules() {
         ccfg.fuse_outer_parallel = true;
 
         FuncScheduleSpec s_out = build_safe_root_func_spec(*dsc.find_node(out_sc.name()), nullptr, host_t, hw16);
-        apply_rule2_canonical_tiling(
+        apply_canonical_tiling(
             s_out, *dsc.find_node(out_sc.name()), nullptr, host_t, hw16, ccfg, GPUCandidateConfig{}, GrammarTuningConfig{});
         PGAS_CHECK(s_out.tile_x == 384 && s_out.tile_y == 640);
 
         FuncScheduleSpec s_mid = build_safe_root_func_spec(*dsc.find_node(mid.name()), nullptr, host_t, hw16);
-        apply_rule2_canonical_tiling(
+        apply_canonical_tiling(
             s_mid, *dsc.find_node(mid.name()), nullptr, host_t, hw16, ccfg, GPUCandidateConfig{}, GrammarTuningConfig{});
         PGAS_CHECK(s_mid.tile_x > 384 && s_mid.tile_x * 4 >= 1656);
         PGAS_CHECK(s_mid.tile_y > 640 && s_mid.tile_y * 4 >= 2680);
@@ -2929,7 +2929,7 @@ bool test_gpu_scatter_inlining_and_tiling_rules() {
         out_y.set_estimates({{0, 512}, {0, 512}});
 
         const HardwareProfile cpu_hw = HardwareProfile::probe_for_target(host_t);
-        DAGInfo dy = analyze_dag(Pipeline(out_y), host_t, cpu_hw);
+        FuncGraphInfo dy = analyze_func_graph(Pipeline(out_y), host_t, cpu_hw);
         const FuncNode *on = dy.find_node(out_y.name());
         PGAS_CHECK(on != nullptr);
         std::vector<ScheduleTree> cands =
@@ -2951,10 +2951,10 @@ bool test_gpu_scatter_inlining_and_tiling_rules() {
         red4(x, y, k, b) = in_4r(clamp(x, 0, 255), clamp(y, 0, 255));
         red4(x, y, k, b) += cast<float>(r4) * 0.1f;
         red4.set_estimates({{0, 256}, {0, 256}, {0, 7}, {0, 7}});
-        DAGInfo dr4 = analyze_dag(Pipeline(red4), cuda_t, gpu_hw);
+        FuncGraphInfo dr4 = analyze_func_graph(Pipeline(red4), cuda_t, gpu_hw);
         FuncScheduleSpec sr4 = build_safe_root_func_spec(*dr4.find_node(red4.name()), nullptr, cuda_t, gpu_hw);
         GPUCandidateConfig gcfg;
-        apply_rule2_canonical_tiling(
+        apply_canonical_tiling(
             sr4, *dr4.find_node(red4.name()), nullptr, cuda_t, gpu_hw, CPUCandidateConfig{}, gcfg, GrammarTuningConfig{});
         bool b_is_block = false;
         for (const LoopBinding &lb : sr4.stages[0].bindings) {
@@ -2983,7 +2983,7 @@ bool test_group_partition_and_gather_work() {
     out.set_estimates({{0, 256}, {0, 128}});
     table.set_estimate(k, 0, 8);
     Pipeline p(out);
-    DAGInfo dag = analyze_dag(p, host_t, cpu_hw);
+    FuncGraphInfo dag = analyze_func_graph(p, host_t, cpu_hw);
 
     // The gather reads 2 of table's 8 levels per output point.
     const FuncNode *out_node = dag.find_node(out.name());
@@ -3084,7 +3084,7 @@ bool test_schedule_explainer() {
         return Pipeline(out);
     };
     Pipeline p = make_pipeline();
-    DAGInfo dag = analyze_dag(p, cpu_t, hw);
+    FuncGraphInfo dag = analyze_func_graph(p, cpu_t, hw);
 
     // out: 64-row strips (512 / 64 = 8 tasks for 8 threads), 8-wide float vectors (native on AVX2).
     // ex_small slides over out's rows in a 4-row ring; ex_blur is inlined; ex_gray and ex_table
@@ -3250,7 +3250,7 @@ bool test_schedule_explainer() {
     const Target cuda_t("x86-64-linux-avx-avx2-fma-cuda-cuda_capability_80");
     HardwareProfile gpu_hw = HardwareProfile::probe_for_target(cuda_t, /*allow_host_probe=*/false);
     gpu_hw.gpu.warp_or_simdgroup_width = 32;
-    DAGInfo gpu_dag = analyze_dag(p, cuda_t, gpu_hw);
+    FuncGraphInfo gpu_dag = analyze_func_graph(p, cuda_t, gpu_hw);
     ScheduleTree gpu_tree;
     for (const FuncNode &node : gpu_dag.nodes) {
         FuncScheduleSpec spec;
@@ -3300,7 +3300,7 @@ bool test_sequential_recurrence_ilp() {
     in.set_estimates({{0, 1024}, {0, 512}});
     Pipeline p(blur);
 
-    DAGInfo dag = analyze_dag(p, arm_t, hw);
+    FuncGraphInfo dag = analyze_func_graph(p, arm_t, hw);
     int scans = 0;
     for (size_t s = 0; s < dag.subgraphs.size(); ++s) {
         for (const ScheduleTree &cand :
@@ -3389,7 +3389,7 @@ bool test_recompute_or_store() {
     out.set_estimates({{0, 2048}, {0, 2048}});
     Pipeline p(out);
 
-    DAGInfo dag = analyze_dag(p, cpu_t, hw);
+    FuncGraphInfo dag = analyze_func_graph(p, cpu_t, hw);
     auto node = [&](const Func &f) { return dag.find_node(f.name()); };
     PGAS_CHECK(node(levels)->prefer_inline);
     PGAS_CHECK(node(levels)->recompute_ns * 3.0 < node(levels)->materialize_ns);
@@ -3403,7 +3403,7 @@ bool test_recompute_or_store() {
     HardwareProfile roomy = hw;
     roomy.memory_system.alloc_ns_per_byte = 0.0;
     roomy.cache_hierarchy.slc_or_l3_bytes = uint64_t{1} << 40;
-    DAGInfo roomy_dag = analyze_dag(p, cpu_t, roomy);
+    FuncGraphInfo roomy_dag = analyze_func_graph(p, cpu_t, roomy);
     PGAS_CHECK(!roomy_dag.find_node(small.name())->prefer_inline);
     PGAS_CHECK(roomy_dag.find_node(levels.name())->prefer_inline);
 
@@ -3441,12 +3441,578 @@ bool test_recompute_or_store() {
 
     // Through the legality pass, the inlined Funcs lose their storage and loop directives.
     tree = all_root();
-    apply_rule4_hardware_binding_and_legality(tree, dag, nullptr, cpu_t, hw, GrammarTuningConfig{});
+    apply_hardware_binding_and_legality(tree, dag, nullptr, cpu_t, hw, GrammarTuningConfig{});
     PGAS_CHECK(spec_of(tree, levels)->placement == PlacementKind::ComputeInline);
     PGAS_CHECK(spec_of(tree, levels)->stages.empty());
     PGAS_CHECK(spec_of(tree, lut)->placement == PlacementKind::ComputeRoot);
     explain_schedule(tree, dag, cpu_t, hw);
     PGAS_CHECK(contains(spec_of(tree, levels)->reason, "is cheaper than storing it at root (96.0 MB, ~"));
+    return true;
+}
+
+bool test_macos_metal_profile_and_memory_limit() {
+    HardwareProfile hp;
+    hp.arch_family = "arm64";
+    hp.core_topology.performance_cores = 18;
+    hp.core_topology.heterogeneous_perf_cores = true;
+    hp.memory_system.sustained_dram_bw_gbps = 440.0;
+    hp.memory_system.peak_fp32_gflops = 13824.0;
+    hp.memory_system.gpu_launch_ns = 12000.0;
+    hp.gpu.present = true;
+    hp.gpu.compute_units = 40;
+    hp.gpu.threadgroup_memory_bytes = 32768;
+    hp.gpu.max_registers_per_thread = 128;
+    hp.gpu.unified_memory = true;
+    hp.gpu.dynamic_caching = true;
+
+    const HardwareProfile rt = HardwareProfile::parse_json(hp.to_json());
+    PGAS_CHECK(rt.core_topology.heterogeneous_perf_cores);
+    PGAS_CHECK(std::abs(rt.memory_system.gpu_launch_ns - 12000.0) < 1e-6);
+    PGAS_CHECK(rt.gpu.unified_memory);
+    PGAS_CHECK(rt.gpu.dynamic_caching);
+
+    // Verify new `"func_graph"` key and field names parse alongside legacy `"dag"`.
+    const TuningConfig fg_cfg = TuningConfig::parse_json(R"({
+        "func_graph": {
+            "value_bounds_max_func_graph_nodes": 60,
+            "large_func_graph_node_threshold": 72
+        },
+        "search": {
+            "isolated_subgraph_min_func_graph_nodes": 18
+        }
+    })");
+    PGAS_CHECK(fg_cfg.func_graph.value_bounds_max_func_graph_nodes == 60);
+    PGAS_CHECK(fg_cfg.func_graph.large_func_graph_node_threshold == 72);
+    PGAS_CHECK(fg_cfg.search.isolated_subgraph_min_func_graph_nodes == 18);
+
+    const HardwareProfile metal_cross =
+        HardwareProfile::probe_for_target(Target("arm-64-macos-metal"), /*allow_host_probe=*/false);
+    PGAS_CHECK(metal_cross.gpu.present);
+    PGAS_CHECK(metal_cross.gpu.unified_memory);
+    PGAS_CHECK(metal_cross.gpu.threadgroup_memory_bytes == 32768);
+
+#ifdef __APPLE__
+    const Target host_metal = get_host_target().with_feature(Target::Metal);
+    if (host_metal.arch == Target::ARM) {
+        const HardwareProfile host_mtl_hp = HardwareProfile::probe_for_target(host_metal);
+        PGAS_CHECK(host_mtl_hp.gpu.present);
+        PGAS_CHECK(host_mtl_hp.gpu.unified_memory);
+        PGAS_CHECK(host_mtl_hp.gpu.threadgroup_memory_bytes >= 32768);
+        PGAS_CHECK(host_mtl_hp.cache_hierarchy.slc_or_l3_bytes >= 16777216ULL);
+    }
+
+    // Verify in-process CPU memory_limit_bytes cleanly rejects oversized intermediates with out_of_memory.
+    {
+        Var x("x"), y("y");
+        Func big("big"), out("out");
+        big(x, y) = cast<float>(x + y);
+        out(x, y) = big(x, y) + 1.0f;
+        out.set_estimates({{0, 2048}, {0, 2048}});  // 16 MiB intermediate `big`
+        Pipeline p(out);
+        const Target host_cpu = get_host_target();
+        const HardwareProfile host_hw = HardwareProfile::probe_for_target(host_cpu);
+        const FuncGraphInfo fg = analyze_func_graph(p, host_cpu, host_hw);
+        ScheduleTree tree = generate_baseline_schedule(fg, host_cpu, host_hw);
+        if (FuncScheduleSpec *bs = tree.find_func(big.name())) {
+            bs->placement = PlacementKind::ComputeRoot;
+            bs->lock_mask = ScheduleLock::Placement;
+        }
+        Options opts;
+        opts.sandbox_mode = SandboxMode::InProcess;
+        opts.memory_limit_bytes = 2ULL << 20;  // 2 MiB cap < 16 MiB intermediate
+        const CandidateRunResult res =
+            evaluate_candidate_in_process(p, tree, fg, host_cpu, host_hw, opts, /*collect_profile_counters=*/false);
+        PGAS_CHECK(!res.succeeded && res.out_of_memory);
+    }
+#endif
+    return true;
+}
+
+bool test_gpu_liveness_fusion_and_register_accum() {
+    const Target metal_t("arm-64-macos-metal");
+    HardwareProfile hw = HardwareProfile::probe_for_target(metal_t, /*allow_host_probe=*/false);
+    hw.gpu.dynamic_caching = true;
+    hw.gpu.threadgroup_memory_bytes = 32768;
+    hw.memory_system.gpu_launch_ns = 15000.0;
+    hw.memory_system.alloc_ns_per_byte = 0.01;
+    hw.memory_system.sustained_gops = 1200.0;
+
+    // 1. 22-stage 3x3 stencil chain on Metal: peak live `GPUShared` is only 2 tiles (~5 KB << 32 KB),
+    //    whereas cumulative non-liveness sum would exceed 24 KB (`21 * ~2.5 KB > 24 KB`).
+    //    Verify `Fusion` keeps 1 subgraph (no `gpu_subgraph_partition`) and `Placement` + `Pruner`
+    //    keep all intermediate stencil stages in `GPUShared` without evicting upstream stages to root.
+    {
+        Var x("x"), y("y");
+        ImageParam in(Float(32), 2, "chain_in");
+        in.set_estimates({{0, 1024}, {0, 1024}});
+        Func cur = BoundaryConditions::repeat_edge(in, {{0, 1024}, {0, 1024}});
+        std::vector<Func> stages;
+        for (int i = 0; i < 22; ++i) {
+            Func s("st_" + std::to_string(i));
+            s(x, y) = 0.2f * (cur(x - 1, y) + cur(x + 1, y) + cur(x, y - 1) + cur(x, y + 1) + cur(x, y));
+            stages.push_back(s);
+            cur = s;
+        }
+        stages.back().set_estimates({{0, 1024}, {0, 1024}});
+        Pipeline p(stages.back());
+        const FuncGraphInfo fg = analyze_func_graph(p, metal_t, hw);
+        PGAS_CHECK(fg.subgraphs.size() == 1);
+
+        TraceReport tr;
+        std::vector<ScheduleTree> cands =
+            enumerate_subgraph_candidates(fg, tr, 0, metal_t, hw, 8, 1337);
+        PGAS_CHECK(!cands.empty());
+        bool found_all_shared = false;
+        for (ScheduleTree &cand : cands) {
+            const PruneDecision pd = evaluate_and_prune_subgraph(cand, fg, tr, 0, metal_t, hw);
+            if (!pd.feasible) {
+                continue;
+            }
+            bool all_sh = true;
+            for (size_t i = 0; i + 1 < stages.size(); ++i) {
+                const FuncScheduleSpec *sp = cand.find_func(stages[i].name());
+                if (!sp || sp->placement != PlacementKind::ComputeAt ||
+                    sp->memory_type != MemoryType::GPUShared) {
+                    all_sh = false;
+                    break;
+                }
+            }
+            if (all_sh) {
+                found_all_shared = true;
+                break;
+            }
+        }
+        PGAS_CHECK(found_all_shared);
+    }
+
+    // 2. `nl_means`-shaped 4-channel accumulator (`sum(x, y, 0..3)`) normalized into 3-channel output
+    //    (`out(x, y, c) = sum(x, y, c) / sum(x, y, 3)`): spatial dims `(x, y)` are 1:1 thread-private,
+    //    so `sum` must be eligible for `MemoryType::Register` at `GPUThread`.
+    {
+        Var x("x"), y("y"), c("c");
+        ImageParam img(Float(32), 3, "nlm_in");
+        img.set_estimates({{0, 512}, {0, 512}, {0, 4}});
+        Func sum("nlm_sum"), out("nlm_out");
+        RDom r(-2, 5, -2, 5);
+        sum(x, y, c) = 0.0f;
+        sum(x, y, c) += img(clamp(x + r.x, 0, 511), clamp(y + r.y, 0, 511), c);
+        out(x, y, c) = sum(x, y, c) / (sum(x, y, 3) + 1e-4f);
+        out.output_buffer().dim(2).set_bounds(0, 3);
+        out.set_estimates({{0, 512}, {0, 512}, {0, 3}});
+
+        Pipeline p(out);
+        const FuncGraphInfo fg = analyze_func_graph(p, metal_t, hw);
+        TraceReport tr;
+        std::vector<ScheduleTree> cands =
+            enumerate_subgraph_candidates(fg, tr, 0, metal_t, hw, 12, 1337);
+        bool saw_register_sum = false;
+        for (const ScheduleTree &cand : cands) {
+            if (const FuncScheduleSpec *ss = cand.find_func(sum.name())) {
+                if (ss->placement == PlacementKind::ComputeAt &&
+                    ss->memory_type == MemoryType::Register) {
+                    saw_register_sum = true;
+                    break;
+                }
+            }
+        }
+        PGAS_CHECK(saw_register_sum);
+    }
+    return true;
+}
+
+bool test_m5_cpu_contraction_scatter_and_sme2() {
+    const Target arm_neon("arm-64-macos");
+    HardwareProfile m5_hw = HardwareProfile::probe_for_target(arm_neon, /*allow_host_probe=*/false);
+    m5_hw.core_topology.performance_cores = 18;
+    m5_hw.core_topology.efficiency_cores = 0;
+    m5_hw.core_topology.smt_threads_per_core = 1;
+    m5_hw.core_topology.heterogeneous_perf_cores = true;
+    m5_hw.cache_hierarchy.l1d_bytes_per_core = 65536;
+    m5_hw.cache_hierarchy.l2_bytes_per_core = 8 * 1024 * 1024;
+    m5_hw.cache_hierarchy.slc_or_l3_bytes = 48 * 1024 * 1024;
+    m5_hw.cache_hierarchy.cache_line_bytes = 128;
+    m5_hw.simd.vector_bits = 128;
+    m5_hw.simd.num_vector_registers = 32;
+
+    // 1. `conv_layer`-shaped 4D contraction with raw input/filter wrappers:
+    //    `TensorTiler` selects 4x5 (20 NEON accumulators, channel-outer `do_var = c`) and
+    //    `Placement` nests `conv` inside `relu` (`InnerSubtileComputeAt`) despite input wrappers.
+    {
+        Var c("c"), x("x"), y("y"), n("n");
+        ImageParam inp(Float(32), 4, "cl_in");
+        ImageParam flt(Float(32), 4, "cl_flt");
+        ImageParam bias(Float(32), 1, "cl_bias");
+        inp.set_estimates({{0, 64}, {0, 128}, {0, 128}, {0, 4}});
+        flt.set_estimates({{0, 64}, {0, 3}, {0, 3}, {0, 64}});
+        bias.set_estimates({{0, 64}});
+
+        Func in_w("cl_in_w"), flt_w("cl_flt_w"), conv("cl_conv"), relu("cl_relu");
+        in_w(c, x, y, n) = inp(c, x, y, n);
+        flt_w(c, x, y, n) = flt(c, x, y, n);
+        RDom r(0, 64, 0, 3, 0, 3, "cl_r");
+        conv(c, x, y, n) = bias(c);
+        conv(c, x, y, n) += flt_w(c, r.y, r.z, r.x) * in_w(r.x, x + r.y, y + r.z, n);
+        relu(c, x, y, n) = max(0.0f, conv(c, x, y, n));
+        relu.set_estimates({{0, 64}, {0, 126}, {0, 126}, {0, 4}});
+
+        Pipeline p(relu);
+        const FuncGraphInfo fg = analyze_func_graph(p, arm_neon, m5_hw);
+        const FuncNode *cn = fg.find_node(conv.name());
+        PGAS_CHECK(cn != nullptr);
+        const FuncNode *rn = fg.find_node(relu.name());
+        PGAS_CHECK(rn != nullptr);
+        std::vector<ScheduleTree> cands =
+            enumerate_subgraph_candidates(fg, TraceReport{}, rn->subgraph_id, arm_neon, m5_hw, 16, 42);
+        bool saw_subtile_4x5_conv = false;
+        for (const ScheduleTree &cand : cands) {
+            const FuncScheduleSpec *cs = cand.find_func(conv.name());
+            const FuncScheduleSpec *rs = cand.find_func(relu.name());
+            if (!cs || !rs || cs->placement != PlacementKind::ComputeAt ||
+                cs->compute_at_func != relu.name() ||
+                cs->compute_at_var.find("pg_xo") != 0) {
+                continue;
+            }
+            bool saw_c16 = false;
+            bool saw_x5 = false;
+            bool c_outer_parallel = false;
+            if (!rs->stages.empty()) {
+                for (const SplitDirective &sp : rs->stages[0].splits) {
+                    if (sp.old_var == "c" && sp.factor == 16) {
+                        saw_c16 = true;
+                    }
+                    if (sp.old_var == "x" && sp.factor == 5) {
+                        saw_x5 = true;
+                    }
+                }
+                // Verify `do` (channel outer) sits outside `xo`/`yo` in `reorder_vars`.
+                int pos_do = -1;
+                int pos_xo = -1;
+                for (int k = 0; k < static_cast<int>(rs->stages[0].reorder_vars.size()); ++k) {
+                    const std::string &rv = rs->stages[0].reorder_vars[k];
+                    if (rv.find("pg_do") == 0 || rv.find("pg_c_b") == 0) {
+                        pos_do = k;
+                    }
+                    if (rv.find("pg_xo") == 0) {
+                        pos_xo = k;
+                    }
+                }
+                c_outer_parallel = (pos_do > pos_xo && pos_xo >= 0);
+            }
+            if (saw_c16 && saw_x5 && c_outer_parallel) {
+                saw_subtile_4x5_conv = true;
+                break;
+            }
+        }
+        PGAS_CHECK(saw_subtile_4x5_conv);
+    }
+
+    // 2. `hist`-shaped RGB->luma `Y` shared between scalar scatter `hist_rows.update(0)` and `output`:
+    //    `graft_subgraph_schedules` keeps `Y` `ComputeInline` into `output` while attaching a
+    //    vectorized L1 `SplitCone` (`Y.clone_in(hist_rows)`) on `MemoryType::Stack`.
+    {
+        Var x("x"), y("y"), c("c");
+        ImageParam rgb(UInt(8), 3, "hs_rgb");
+        rgb.set_estimates({{0, 512}, {0, 512}, {0, 3}});
+        Func ylum("hs_y"), hrows("hs_rows"), hsum("hs_sum"), out("hs_out");
+        ylum(x, y) = 0.299f * rgb(clamp(x, 0, 511), clamp(y, 0, 511), 0) +
+                     0.587f * rgb(clamp(x, 0, 511), clamp(y, 0, 511), 1) +
+                     0.114f * rgb(clamp(x, 0, 511), clamp(y, 0, 511), 2);
+        RDom rx(0, 512, "hs_rx");
+        hrows(x, y) = 0;
+        hrows(clamp(cast<int>(ylum(rx, y)), 0, 255), y) += 1;
+        RDom ry(0, 512, "hs_ry");
+        hsum(x) = 0;
+        hsum(x) += hrows(x, ry);
+        out(x, y) = ylum(x, y) + cast<float>(hsum(clamp(cast<int>(ylum(x, y)), 0, 255)));
+        out.set_estimates({{0, 512}, {0, 512}});
+
+        Pipeline p(out);
+        const FuncGraphInfo fg = analyze_func_graph(p, arm_neon, m5_hw);
+        PGAS_CHECK(fg.subgraphs.size() >= 2);
+        std::vector<ScheduleTree> per_sg;
+        for (size_t s = 0; s < fg.subgraphs.size(); ++s) {
+            std::vector<ScheduleTree> sc =
+                enumerate_subgraph_candidates(fg, TraceReport{}, static_cast<int>(s), arm_neon, m5_hw, 8, 42);
+            PGAS_CHECK(!sc.empty());
+            ScheduleTree pick = sc.front();
+            for (const ScheduleTree &cand : sc) {
+                const FuncScheduleSpec *ys = cand.find_func(ylum.name());
+                if (ys && (ys->placement == PlacementKind::ComputeInline || !ys->virtual_nodes.empty())) {
+                    pick = cand;
+                    break;
+                }
+            }
+            per_sg.push_back(std::move(pick));
+        }
+        ScheduleTree grafted = graft_subgraph_schedules(fg, per_sg);
+        const FuncScheduleSpec *ys = grafted.find_func(ylum.name());
+        PGAS_CHECK(ys != nullptr && ys->placement == PlacementKind::ComputeInline);
+        bool saw_split_cone = false;
+        for (const VirtualStageSpec &vn : ys->virtual_nodes) {
+            if (vn.kind == VirtualNodeKind::SplitCone &&
+                vn.effective_anchor_func() == hrows.name() &&
+                vn.memory_type == MemoryType::Stack &&
+                vn.vec_lanes >= 8) {
+                saw_split_cone = true;
+                break;
+            }
+        }
+        PGAS_CHECK(saw_split_cone);
+    }
+
+    // 3. ARM `SME2` (`arm-64-macos-sme2-sme_svl512`): candidate generation, JSON/source/lift round-trip,
+    //    explainer note, and legality stripping on non-SME2 or inner-parallel stages.
+    {
+        const Target sme_t("arm-64-macos-sme2-sme_svl512");
+        PGAS_CHECK(sme_t.sme_streaming_vector_bits() == 512);
+        Var x("x"), y("y");
+        ImageParam in_s(Float(32), 2, "sme_in");
+        in_s.set_estimates({{0, 1024}, {0, 1024}});
+        Func blur("sme_blur"), out_s("sme_out");
+        blur(x, y) = 0.25f * (in_s(clamp(x - 1, 0, 1023), y) + 2.0f * in_s(clamp(x, 0, 1023), y) +
+                              in_s(clamp(x + 1, 0, 1023), y));
+        Expr acc = 0.0f;
+        for (int dy = -2; dy <= 2; ++dy) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                acc += blur(clamp(x + dx, 0, 1023), clamp(y + dy, 0, 1023)) * 0.0625f;
+            }
+        }
+        out_s(x, y) = acc;
+        out_s.set_estimates({{0, 1024}, {0, 1024}});
+
+        Pipeline p(out_s);
+        const FuncGraphInfo fg = analyze_func_graph(p, sme_t, m5_hw);
+        std::vector<ScheduleTree> cands =
+            enumerate_subgraph_candidates(fg, TraceReport{}, 0, sme_t, m5_hw, 16, 42);
+        const ScheduleTree *sme_cand = nullptr;
+        for (const ScheduleTree &cand : cands) {
+            const FuncScheduleSpec *os = cand.find_func(out_s.name());
+            if (os && !os->stages.empty() && !os->stages[0].sme_streaming_var.empty()) {
+                sme_cand = &cand;
+                break;
+            }
+        }
+        PGAS_CHECK(sme_cand != nullptr);
+
+        // Verify 16-lane SVL512 float32 vectorization, JSON round-trip, C++ source emission, and explainer.
+        ScheduleTree parsed = ScheduleTree::parse_json(sme_cand->to_json());
+        PGAS_CHECK(parsed.structural_hash() == sme_cand->structural_hash());
+        const FuncScheduleSpec *pos = parsed.find_func(out_s.name());
+        PGAS_CHECK(pos != nullptr && !pos->stages.empty() && !pos->stages[0].sme_streaming_var.empty());
+        bool saw_16_lanes = false;
+        for (const SplitDirective &sp : pos->stages[0].splits) {
+            if (sp.factor == 16) {
+                saw_16_lanes = true;
+            }
+        }
+        PGAS_CHECK(saw_16_lanes);
+
+        explain_schedule(parsed, fg, sme_t, m5_hw);
+        PGAS_CHECK(contains(parsed.find_func(out_s.name())->reason, "SME2 streaming (512-bit)"));
+        const std::string src = emit_schedule_source(parsed, fg, sme_t, "// sme2");
+        PGAS_CHECK(contains(src, ".sme_streaming("));
+
+        // Verify `ScheduleTree::lift_from_pipeline` round-trips `.sme_streaming(...)` from a live `Halide::Pipeline`.
+        Pipeline p_lift(out_s);
+        parsed.apply_to_pipeline(p_lift, sme_t);
+        const ScheduleTree lifted = ScheduleTree::lift_from_pipeline(p_lift, fg);
+        const FuncScheduleSpec *los = lifted.find_func(out_s.name());
+        PGAS_CHECK(los != nullptr && !los->stages.empty() &&
+                   los->stages[0].sme_streaming_var == pos->stages[0].sme_streaming_var);
+
+        // Verify `Legality` strips `sme_streaming_var` when target lacks `Target::SME2`.
+        ScheduleTree non_sme = parsed;
+        apply_hardware_binding_and_legality(non_sme, fg, nullptr, arm_neon, m5_hw, GrammarTuningConfig{});
+        PGAS_CHECK(non_sme.find_func(out_s.name())->stages[0].sme_streaming_var.empty());
+    }
+    return true;
+}
+
+bool test_group_search_engine_and_gpu_additivity() {
+    // 1. Config & Options parsing for `search.engine` ("legacy" vs "groups") + cache key separation.
+    {
+        const TuningConfig gcfg = TuningConfig::parse_json(R"({"search": {"engine": "groups"}})");
+        PGAS_CHECK(gcfg.search.engine == SearchEngine::Groups);
+        const TuningConfig rt = TuningConfig::parse_json(gcfg.to_json());
+        PGAS_CHECK(rt.search.engine == SearchEngine::Groups);
+
+        AutoschedulerParams p_leg("ProfileGuided", {{"engine", "legacy"}});
+        AutoschedulerParams p_grp("ProfileGuided", {{"engine", "groups"}});
+        const Options o_leg = Options::parse(p_leg);
+        const Options o_grp = Options::parse(p_grp);
+        PGAS_CHECK(o_leg.tuning.search.engine == SearchEngine::Legacy);
+        PGAS_CHECK(o_grp.tuning.search.engine == SearchEngine::Groups);
+        PGAS_CHECK(o_leg.canonical_cache_string() != o_grp.canonical_cache_string());
+    }
+
+    const Target host_t = get_host_target();
+    const HardwareProfile cpu_hw = HardwareProfile::probe_for_target(host_t);
+
+    // 2. Per-edge gather `SplitCone` (`local_laplacian` pattern) + 4D `(z, c)` slice-pyramid hoisting
+    //    (`lens_blur` pattern) in `generate_group_structural_candidates`.
+    {
+        Var x("x"), y("y"), k("k");
+        ImageParam in_ll(Float(32), 2, "gs_ll_in");
+        in_ll.set_estimates({{0, 512}, {0, 512}});
+        Func g0("gs_g0"), down("gs_down"), out_ll("gs_ll_out");
+        Expr base_v = in_ll(clamp(x, 0, 511), clamp(y, 0, 511)) + cast<float>(k) * 0.125f;
+        for (int iter = 0; iter < 12; ++iter) {
+            base_v = base_v * 0.99f + sqrt(abs(base_v) + 1.0f);
+        }
+        g0(x, y, k) = base_v;
+        Expr dsum = 0.0f;
+        for (int dy = -1; dy <= 1; ++dy) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                dsum += g0(clamp(2 * x + dx, 0, 511), clamp(2 * y + dy, 0, 511), k);
+            }
+        }
+        down(x, y, k) = dsum * (1.0f / 9.0f);
+        Expr kidx = clamp(cast<int>(in_ll(clamp(x, 0, 511), clamp(y, 0, 511)) * 6.0f), 0, 6);
+        out_ll(x, y) = g0(x, y, kidx) + g0(x, y, kidx + 1) +
+                       down(clamp(x / 2, 0, 255), clamp(y / 2, 0, 255), 0) +
+                       down(clamp(x / 2, 0, 255), clamp(y / 2, 0, 255), 7);
+        out_ll.set_estimates({{0, 512}, {0, 512}});
+        g0.set_estimate(k, 0, 8);
+
+        Pipeline p_ll(out_ll);
+        const FuncGraphInfo fg_ll = analyze_func_graph(p_ll, host_t, cpu_hw);
+        ScheduleTree root_ll = generate_baseline_schedule(fg_ll, host_t, cpu_hw);
+        const std::vector<ScheduleTree> moves_ll =
+            generate_group_structural_candidates(fg_ll, nullptr, root_ll, host_t, cpu_hw, TuningConfig{});
+        bool saw_gather_split_cone = false;
+        for (const ScheduleTree &mv : moves_ll) {
+            const FuncScheduleSpec *gs = mv.find_func(g0.name());
+            if (!gs) continue;
+            for (const VirtualStageSpec &vn : gs->virtual_nodes) {
+                if (vn.kind == VirtualNodeKind::SplitCone &&
+                    !vn.consumer_funcs.empty() && vn.consumer_funcs[0] == out_ll.name()) {
+                    saw_gather_split_cone = true;
+                    break;
+                }
+            }
+        }
+        PGAS_CHECK(saw_gather_split_cone);
+
+        // 4D `(x, y, z, c)` multi-octave pyramid hoisting (`lens_blur` pattern).
+        Var z("z"), c("c");
+        ImageParam in_4d(Float(32), 2, "gs_lb_in");
+        in_4d.set_estimates({{0, 256}, {0, 256}});
+        Func p0("gs_p0"), p1("gs_p1"), p2("gs_p2"), sink4("gs_sink4"), out4("gs_out4");
+        p0(x, y, z, c) = in_4d(clamp(x, 0, 255), clamp(y, 0, 255)) * cast<float>(z + c + 1);
+        p1(x, y, z, c) = 0.5f * (p0(clamp(2 * x, 0, 255), clamp(2 * y, 0, 255), z, c) +
+                                 p0(clamp(2 * x + 1, 0, 255), clamp(2 * y + 1, 0, 255), z, c));
+        p2(x, y, z, c) = 0.5f * (p1(clamp(2 * x, 0, 127), clamp(2 * y, 0, 127), z, c) +
+                                 p1(clamp(2 * x + 1, 0, 127), clamp(2 * y + 1, 0, 127), z, c));
+        sink4(x, y, z, c) = p1(x, y, z, c) + p2(clamp(x / 2, 0, 63), clamp(y / 2, 0, 63), z, c);
+        RDom rz(0, 8, "gs_rz");
+        out4(x, y, c) = 0.0f;
+        out4(x, y, c) += sink4(x, y, rz, c);
+        out4.set_estimates({{0, 128}, {0, 128}, {0, 3}});
+
+        Pipeline p_lb(out4);
+        const FuncGraphInfo fg_lb = analyze_func_graph(p_lb, host_t, cpu_hw);
+        ScheduleTree all_root_lb;
+        for (const FuncNode &fn : fg_lb.nodes) {
+            all_root_lb.funcs.push_back(build_safe_root_func_spec(fn, nullptr, host_t, cpu_hw));
+        }
+        const std::vector<ScheduleTree> moves_lb =
+            generate_group_structural_candidates(fg_lb, nullptr, all_root_lb, host_t, cpu_hw, TuningConfig{});
+        bool saw_zc_hoist = false;
+        for (const ScheduleTree &mv : moves_lb) {
+            const FuncScheduleSpec *p1s = mv.find_func(p1.name());
+            if (p1s && p1s->placement == PlacementKind::ComputeAt &&
+                p1s->compute_at_func == sink4.name() &&
+                p1s->compute_at_var == "pg_zc_par" && p1s->hoist_storage) {
+                saw_zc_hoist = true;
+                break;
+            }
+        }
+        PGAS_CHECK(saw_zc_hoist);
+    }
+
+    // 3. End-to-end `SearchEngine::Groups` run + `measure_group_profile_metrics` attribution.
+    {
+        Var x("x"), y("y");
+        Func a("gs_a"), b("gs_b"), out("gs_out");
+        a(x, y) = cast<float>(x * 3 + y) * 0.01f;
+        b(x, y) = a(clamp(x - 1, 0, 255), y) + 2.0f * a(clamp(x, 0, 255), y) + a(clamp(x + 1, 0, 255), y);
+        out(x, y) = b(x, clamp(y - 1, 0, 255)) + b(x, clamp(y + 1, 0, 255));
+        out.set_estimates({{0, 256}, {0, 256}});
+
+        Pipeline p(out);
+        const FuncGraphInfo fg = analyze_func_graph(p, host_t, cpu_hw);
+        Options opts;
+        opts.sandbox_mode = SandboxMode::InProcess;
+        opts.budget_sec = 8.0;
+        opts.num_candidates = 6;
+        opts.tuning.search.engine = SearchEngine::Groups;
+        opts.tuning.search.timing_min_sec = 0.01;
+        BudgetTimer timer(opts.budget_sec);
+        DecisionLog dlog;
+        std::string summary;
+        ScheduleTree win = run_tournament_and_refinement(
+            p, fg, TraceReport{}, host_t, cpu_hw, opts, timer, &summary, nullptr, 0, 0, &dlog);
+        PGAS_CHECK(dlog.equivalence_verified);
+        bool saw_groups_phase = false;
+        for (const PhaseTimingEntry &pe : dlog.phases) {
+            if (pe.phase.find("phase3g_") == 0) {
+                saw_groups_phase = true;
+                break;
+            }
+        }
+        PGAS_CHECK(saw_groups_phase);
+
+        // Verify `measure_group_profile_metrics` on a 2-group tree populates bottlenecks.
+        ScheduleTree two_grp;
+        for (const FuncNode &fn : fg.nodes) {
+            two_grp.funcs.push_back(build_safe_root_func_spec(fn, nullptr, host_t, cpu_hw));
+        }
+        int evals = 0;
+        std::map<std::string, FuncProfileMetrics> gmetrics;
+        DecisionLog glog;
+        BudgetTimer gtimer(6.0);
+        PGAS_CHECK(measure_group_profile_metrics(
+            p, fg, two_grp, host_t, cpu_hw, opts, gtimer, 0.2, evals, gmetrics, &glog));
+        PGAS_CHECK(!gmetrics.empty() && !glog.bottlenecks.empty());
+    }
+
+#ifdef __APPLE__
+    // 4. GPU `run_group_additivity_experiment` (`promote_to_root` on Metal GPU).
+    {
+        const Target metal_t = get_host_target().with_feature(Target::Metal);
+        if (can_host_jit_execute(metal_t)) {
+            const HardwareProfile mtl_hw = HardwareProfile::probe_for_target(metal_t);
+            Var x("x"), y("y");
+            Func g1("mtl_g1"), g2("mtl_g2"), out_m("mtl_out");
+            g1(x, y) = cast<float>(x + y) * 0.25f;
+            g2(x, y) = g1(clamp(x - 1, 0, 255), y) + g1(clamp(x + 1, 0, 255), y);
+            out_m(x, y) = g2(x, clamp(y - 1, 0, 255)) + g2(x, clamp(y + 1, 0, 255));
+            out_m.set_estimates({{0, 256}, {0, 256}});
+
+            Pipeline pm(out_m);
+            const FuncGraphInfo fgm = analyze_func_graph(pm, metal_t, mtl_hw);
+            ScheduleTree base_m = generate_baseline_schedule(fgm, metal_t, mtl_hw);
+            if (FuncScheduleSpec *g2s = base_m.find_func(g2.name())) {
+                g2s->placement = PlacementKind::ComputeInline;
+                g2s->stages.clear();
+            }
+            Options mopts;
+            mopts.sandbox_mode = SandboxMode::InProcess;
+            mopts.experiment_rounds = 1;
+            mopts.tuning.search.gpu_timing_min_sec = 0.02;
+            const std::filesystem::path tmp_json =
+                std::filesystem::temp_directory_path() / "pgas_test_metal_g1.json";
+            run_group_additivity_experiment(pm, fgm, base_m, metal_t, mtl_hw, mopts, 1, tmp_json.string());
+            std::ifstream ifs(tmp_json);
+            std::stringstream buf;
+            buf << ifs.rdbuf();
+            std::filesystem::remove(tmp_json);
+            PGAS_CHECK(contains(buf.str(), "\"whole_ok\": true"));
+            PGAS_CHECK(contains(buf.str(), "\"promote:"));
+            PGAS_CHECK(contains(buf.str(), "\"gpu_launch_ns\":"));
+        }
+    }
+#endif
     return true;
 }
 
@@ -3461,7 +4027,7 @@ int main() {
         if (!test_partial_schedule_lifting()) {
             return 1;
         }
-        if (!test_dag_tracer_grammar_pruner_and_cache()) {
+        if (!test_func_graph_tracer_grammar_pruner_and_cache()) {
             return 1;
         }
         if (!test_rvar_fusion_l2_segments_and_sparse_inline()) {
@@ -3497,7 +4063,7 @@ int main() {
         if (!test_direct_producer_box_tlb_and_items_1_to_4()) {
             return 1;
         }
-        if (!test_dag_analyzer_cache_and_tournament()) {
+        if (!test_analyzer_cache_and_tournament()) {
             return 1;
         }
         if (!test_gpu_scatter_inlining_and_tiling_rules()) {
@@ -3513,6 +4079,18 @@ int main() {
             return 1;
         }
         if (!test_sequential_recurrence_ilp()) {
+            return 1;
+        }
+        if (!test_macos_metal_profile_and_memory_limit()) {
+            return 1;
+        }
+        if (!test_gpu_liveness_fusion_and_register_accum()) {
+            return 1;
+        }
+        if (!test_m5_cpu_contraction_scatter_and_sme2()) {
+            return 1;
+        }
+        if (!test_group_search_engine_and_gpu_additivity()) {
             return 1;
         }
     } catch (const Halide::Error &e) {

@@ -1,7 +1,7 @@
 #ifndef HALIDE_PROFILE_GUIDED_ISO_SEARCH_H
 #define HALIDE_PROFILE_GUIDED_ISO_SEARCH_H
 
-#include "DAGAnalyzer.h"
+#include "Analyzer.h"
 #include "HardwareProfile.h"
 #include "ScheduleTree.h"
 #include "TuningConfig.h"
@@ -30,7 +30,7 @@ struct SubgraphIsoGroup {
 // pyramid octaves never inherit streaming DRAM schedules from full-resolution octaves).
 // Pure function with no side effects.
 std::vector<SubgraphIsoGroup> build_subgraph_isomorphism_groups(
-    const DAGInfo &dag,
+    const FuncGraphInfo &dag,
     const std::vector<Subgraph> &subgraphs,
     const HardwareProfile &hw);
 
@@ -39,7 +39,7 @@ std::vector<SubgraphIsoGroup> build_subgraph_isomorphism_groups(
 // (placement pattern, memory types, fold/stage flags, and relative split/unroll structure)
 // within `peer_pool`. Returns the best matching variant index in `peer_pool`.
 // Pure function with no side effects.
-int transfer_isomorphic_winner_variant(const DAGInfo &dag,
+int transfer_isomorphic_winner_variant(const FuncGraphInfo &dag,
                                        const Subgraph &rep_sg,
                                        const ScheduleTree &rep_winner,
                                        const Subgraph &peer_sg,

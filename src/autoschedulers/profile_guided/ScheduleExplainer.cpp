@@ -241,6 +241,11 @@ void describe_stage(const FuncNode &node,
             break;
         }
     }
+    if (!st.sme_streaming_var.empty() && !target.has_gpu_feature() &&
+        target.has_feature(Target::SME2)) {
+        facts.push_back("SME2 streaming (" + std::to_string(target.sme_streaming_vector_bits()) +
+                        "-bit) on " + st.sme_streaming_var);
+    }
     if (target.has_gpu_feature() && any_gpu_thread) {
         facts.push_back("GPU blocks of " + std::to_string(gpu_threads) + " threads");
         const int warp = (std::max)(1, hw.gpu.warp_or_simdgroup_width);
@@ -288,7 +293,7 @@ void describe_stage(const FuncNode &node,
 // than computing the whole buffer. Looks through inlined pointwise consumers (`l(x, y, k) =
 // g(x, y, k) - ...` inlined into a gather of `l`), since that is where the gather happens.
 void check_sparse_gathers(const FuncNode &node,
-                          const DAGInfo &dag,
+                          const FuncGraphInfo &dag,
                           const ScheduleTree &tree,
                           double buffer_bytes,
                           std::vector<std::string> &checks) {
@@ -353,7 +358,7 @@ void check_sparse_gathers(const FuncNode &node,
 std::string explain_func(const FuncNode &node,
                          const FuncScheduleSpec &spec,
                          const ScheduleTree &tree,
-                         const DAGInfo &dag,
+                         const FuncGraphInfo &dag,
                          const Target &target,
                          const HardwareProfile &hw,
                          const DecisionLog *log) {
@@ -504,7 +509,7 @@ std::string explain_func(const FuncNode &node,
 }  // namespace
 
 void explain_schedule(ScheduleTree &tree,
-                      const DAGInfo &dag,
+                      const FuncGraphInfo &dag,
                       const Target &target,
                       const HardwareProfile &hw,
                       const DecisionLog *log) {

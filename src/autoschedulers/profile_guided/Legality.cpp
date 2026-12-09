@@ -1,8 +1,8 @@
-#include "RuleLegality.h"
+#include "Legality.h"
 
 #include "RecomputeOrStore.h"
-#include "RuleReduction.h"
-#include "RuleTiling.h"
+#include "Reduction.h"
+#include "Tiling.h"
 
 #include <algorithm>
 #include <map>
@@ -21,7 +21,7 @@ namespace {
 
 // Returns true if a directed producer->consumer dependency path exists from `src_idx` to `dst_idx`.
 // Inputs: `dag`, `src_idx`, `dst_idx`. Outputs: bool. Side effects: none.
-bool has_transitive_path(const DAGInfo &dag, int src_idx, int dst_idx) {
+bool has_transitive_path(const FuncGraphInfo &dag, int src_idx, int dst_idx) {
     if (src_idx == dst_idx) {
         return true;
     }
@@ -142,7 +142,7 @@ std::optional<LoopFootprint> footprint_inside_loop(const FuncNode &node,
 // required region from the final anchor loop nest and drops every bound smaller than it. Dropping a
 // bound never invalidates a schedule; it only removes a constant-extent hint.
 void drop_bounds_not_covering_compute_site(ScheduleTree &tree,
-                                           const DAGInfo &dag,
+                                           const FuncGraphInfo &dag,
                                            const TraceReport *trace) {
     for (size_t i = 0; i < tree.funcs.size() && i < dag.nodes.size(); ++i) {
         FuncScheduleSpec &spec = tree.funcs[i];
@@ -460,7 +460,7 @@ void normalize_func_placement_and_storage(int func_index,
 // Side effects: sanitizes `spec` bindings/memory_type and populates `enclosing_prefix` when valid.
 // Outputs: true if placement is valid (including `ComputeRoot`); false if it must be reset to root.
 bool verify_lca_scope_and_sanitize_gpu_nesting(
-    const DAGInfo &dag,
+    const FuncGraphInfo &dag,
     const ScheduleTree &tree,
     int func_idx,
     const std::vector<std::vector<std::vector<ScopeEntry>>> &stage_scopes,
@@ -660,6 +660,39 @@ void validate_or_rebuild_func_stages(const FuncNode &node,
                                      std::vector<ScopeEntry> &enclosing_prefix,
                                      std::vector<std::vector<ScopeEntry>> &out_scopes) {
     const int n_st = num_func_stages(node);
+    const bool allow_sme = !target.has_gpu_feature() &&
+                           target.has_feature(Target::SME2) &&
+                           target.sme_streaming_vector_bits() > 0;
+    for (StageScheduleSpec &st : spec.stages) {
+        if (st.sme_streaming_var.empty()) {
+            continue;
+        }
+        if (!allow_sme) {
+            st.sme_streaming_var.clear();
+            continue;
+        }
+        SimulatedStage sim = simulate_stage_loops(node, trace, st);
+        if (!sim.valid) {
+            st.sme_streaming_var.clear();
+            continue;
+        }
+        bool found_sme_var = (st.sme_streaming_var == "__outermost");
+        bool illegal_inner_parallel = false;
+        for (const SimulatedLoop &sl : sim.inner_to_outer) {
+            if (sl.annotation == LoopAnnotation::Parallel && !found_sme_var) {
+                illegal_inner_parallel = true;
+            }
+            if (sl.var == st.sme_streaming_var) {
+                if (sl.annotation == LoopAnnotation::Parallel) {
+                    illegal_inner_parallel = true;
+                }
+                found_sme_var = true;
+            }
+        }
+        if (!found_sme_var || illegal_inner_parallel) {
+            st.sme_streaming_var.clear();
+        }
+    }
     if (!are_func_stages_valid(node, trace, target, spec, n_st)) {
         spec = build_safe_root_func_spec(node, trace, target, hw, gtune);
         enclosing_prefix.clear();
@@ -696,7 +729,7 @@ void validate_or_rebuild_func_stages(const FuncNode &node,
 // Verifies that `sa`'s `compute_with` target exists, shares placement, is single-stage,
 // and matches loop names, annotations, and RVar flags from `compute_with_var` outward.
 // Inputs: `dag`, `tree`, `trace`, `func_idx`, `sa`. Outputs: bool. Side effects: none.
-bool is_valid_compute_with_pair(const DAGInfo &dag,
+bool is_valid_compute_with_pair(const FuncGraphInfo &dag,
                                 const ScheduleTree &tree,
                                 const TraceReport *trace,
                                 int func_idx,
@@ -721,6 +754,9 @@ bool is_valid_compute_with_pair(const DAGInfo &dag,
         return false;
     }
 
+    if (sa.stages[0].sme_streaming_var != sb.stages[0].sme_streaming_var) {
+        return false;
+    }
     SimulatedStage sim_a = simulate_stage_loops(dag.nodes[func_idx], trace, sa.stages[0]);
     SimulatedStage sim_b = simulate_stage_loops(*nb, trace, sb.stages[0]);
     if (!sim_a.valid || !sim_b.valid ||
@@ -747,7 +783,7 @@ bool is_valid_compute_with_pair(const DAGInfo &dag,
 }  // namespace
 
 void try_apply_sibling_compute_with(ScheduleTree &tree,
-                                    const DAGInfo &dag,
+                                    const FuncGraphInfo &dag,
                                     const TraceReport *trace,
                                     const Subgraph &sg) {
     std::set<std::string> has_child_computed_at;
@@ -883,17 +919,17 @@ FuncScheduleSpec build_safe_root_func_spec(const FuncNode &node,
     gpu_base.allow_inline = false;
     gpu_base.rdom_strategy = RDomStrategy::RegisterAccum;
 
-    apply_rule2_canonical_tiling(spec, node, trace, target, hw, cpu_base, gpu_base, gtune);
-    apply_rule3_rdom_decomposition(spec, node, trace, target, hw, cpu_base, gpu_base, gtune);
+    apply_canonical_tiling(spec, node, trace, target, hw, cpu_base, gpu_base, gtune);
+    apply_rdom_decomposition(spec, node, trace, target, hw, cpu_base, gpu_base, gtune);
     return spec;
 }
 
-void apply_rule4_hardware_binding_and_legality(ScheduleTree &tree,
-                                               const DAGInfo &dag,
-                                               const TraceReport *trace,
-                                               const Target &target,
-                                               const HardwareProfile &hw,
-                                               const GrammarTuningConfig &gtune) {
+void apply_hardware_binding_and_legality(ScheduleTree &tree,
+                                         const FuncGraphInfo &dag,
+                                         const TraceReport *trace,
+                                         const Target &target,
+                                         const HardwareProfile &hw,
+                                         const GrammarTuningConfig &gtune) {
     const int n_funcs = static_cast<int>(dag.nodes.size());
     tree.funcs.resize(n_funcs);
     inline_cheaper_to_recompute(tree, dag);

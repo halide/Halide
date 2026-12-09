@@ -19,26 +19,24 @@ CXXFLAGS += -I$(COMMON_DIR) -I$(SRC) -I$(HALIDE_ROOT)/tools
 
 PROFILE_GUIDED_PLUGIN_SRCS = \
 	$(COMMON_DIR)/ASLog.cpp \
-	$(SRC)/AnalyticalPruner.cpp \
-	$(SRC)/DAGAnalyzer.cpp \
-	$(SRC)/FusionDP.cpp \
-	$(SRC)/GuardSynthesizer.cpp \
+	$(SRC)/Analyzer.cpp \
+	$(SRC)/Candidates.cpp \
+	$(SRC)/DecisionLog.cpp \
+	$(SRC)/Fusion.cpp \
 	$(SRC)/GroupEval.cpp \
+	$(SRC)/GuardSynthesizer.cpp \
 	$(SRC)/HardwareProfile.cpp \
+	$(SRC)/Helpers.cpp \
 	$(SRC)/IsoSearch.cpp \
 	$(SRC)/JsonParser.cpp \
-	$(SRC)/DecisionLog.cpp \
+	$(SRC)/Legality.cpp \
 	$(SRC)/Options.cpp \
+	$(SRC)/Placement.cpp \
 	$(SRC)/ProfileGuided.cpp \
+	$(SRC)/Pruner.cpp \
 	$(SRC)/RecomputeOrStore.cpp \
-	$(SRC)/TuningConfig.cpp \
+	$(SRC)/Reduction.cpp \
 	$(SRC)/RemoteHook.cpp \
-	$(SRC)/RuleGenerator.cpp \
-	$(SRC)/RuleHelpers.cpp \
-	$(SRC)/RuleLegality.cpp \
-	$(SRC)/RulePlacement.cpp \
-	$(SRC)/RuleReduction.cpp \
-	$(SRC)/RuleTiling.cpp \
 	$(SRC)/SandboxedRunner.cpp \
 	$(SRC)/ScheduleCache.cpp \
 	$(SRC)/ScheduleEmitter.cpp \
@@ -48,28 +46,30 @@ PROFILE_GUIDED_PLUGIN_SRCS = \
 	$(SRC)/Sha256Hasher.cpp \
 	$(SRC)/SurrogateModel.cpp \
 	$(SRC)/TensorTiler.cpp \
+	$(SRC)/Tiling.cpp \
 	$(SRC)/TournamentSearch.cpp \
 	$(SRC)/TraceAnalyzer.cpp \
+	$(SRC)/TuningConfig.cpp \
 	$(SRC)/WorkModel.cpp \
 	$(SRC)/WorkerPool.cpp
 
 PROFILE_GUIDED_WORKER_SRCS = \
 	$(COMMON_DIR)/ASLog.cpp \
-	$(SRC)/DAGAnalyzer.cpp \
-	$(SRC)/FusionDP.cpp \
+	$(SRC)/Analyzer.cpp \
+	$(SRC)/Fusion.cpp \
 	$(SRC)/GuardSynthesizer.cpp \
 	$(SRC)/HardwareProfile.cpp \
+	$(SRC)/Helpers.cpp \
 	$(SRC)/JsonParser.cpp \
 	$(SRC)/Options.cpp \
 	$(SRC)/RecomputeOrStore.cpp \
-	$(SRC)/TuningConfig.cpp \
 	$(SRC)/RemoteHook.cpp \
-	$(SRC)/RuleHelpers.cpp \
 	$(SRC)/SandboxedRunner.cpp \
 	$(SRC)/ScheduleGraph.cpp \
 	$(SRC)/ScheduleTree.cpp \
 	$(SRC)/Sha256Hasher.cpp \
 	$(SRC)/TraceAnalyzer.cpp \
+	$(SRC)/TuningConfig.cpp \
 	$(SRC)/WorkerPool.cpp \
 	$(SRC)/worker_main.cpp
 

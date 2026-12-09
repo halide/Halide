@@ -1568,25 +1568,38 @@ $(BIN_DIR)/adams2019_%: $(ROOT_DIR)/test/autoschedulers/adams2019/%.cpp $(TEST_D
 
 PGAS_INTERNAL_TEST_SRCS = \
 	$(SRC_DIR)/autoschedulers/common/ASLog.cpp \
-	$(SRC_DIR)/autoschedulers/profile_guided/AnalyticalPruner.cpp \
-	$(SRC_DIR)/autoschedulers/profile_guided/DAGAnalyzer.cpp \
+	$(SRC_DIR)/autoschedulers/profile_guided/Analyzer.cpp \
+	$(SRC_DIR)/autoschedulers/profile_guided/Candidates.cpp \
+	$(SRC_DIR)/autoschedulers/profile_guided/DecisionLog.cpp \
+	$(SRC_DIR)/autoschedulers/profile_guided/Fusion.cpp \
+	$(SRC_DIR)/autoschedulers/profile_guided/GroupEval.cpp \
+	$(SRC_DIR)/autoschedulers/profile_guided/GuardSynthesizer.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/HardwareProfile.cpp \
+	$(SRC_DIR)/autoschedulers/profile_guided/Helpers.cpp \
+	$(SRC_DIR)/autoschedulers/profile_guided/IsoSearch.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/JsonParser.cpp \
+	$(SRC_DIR)/autoschedulers/profile_guided/Legality.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/Options.cpp \
+	$(SRC_DIR)/autoschedulers/profile_guided/Placement.cpp \
+	$(SRC_DIR)/autoschedulers/profile_guided/Pruner.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/RecomputeOrStore.cpp \
-	$(SRC_DIR)/autoschedulers/profile_guided/TuningConfig.cpp \
-	$(SRC_DIR)/autoschedulers/profile_guided/RuleGenerator.cpp \
-	$(SRC_DIR)/autoschedulers/profile_guided/RuleHelpers.cpp \
-	$(SRC_DIR)/autoschedulers/profile_guided/RuleLegality.cpp \
-	$(SRC_DIR)/autoschedulers/profile_guided/RulePlacement.cpp \
-	$(SRC_DIR)/autoschedulers/profile_guided/RuleReduction.cpp \
-	$(SRC_DIR)/autoschedulers/profile_guided/RuleTiling.cpp \
+	$(SRC_DIR)/autoschedulers/profile_guided/Reduction.cpp \
+	$(SRC_DIR)/autoschedulers/profile_guided/RemoteHook.cpp \
+	$(SRC_DIR)/autoschedulers/profile_guided/SandboxedRunner.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/ScheduleCache.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/ScheduleEmitter.cpp \
+	$(SRC_DIR)/autoschedulers/profile_guided/ScheduleExplainer.cpp \
+	$(SRC_DIR)/autoschedulers/profile_guided/ScheduleGraph.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/ScheduleTree.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/Sha256Hasher.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/SurrogateModel.cpp \
-	$(SRC_DIR)/autoschedulers/profile_guided/TraceAnalyzer.cpp
+	$(SRC_DIR)/autoschedulers/profile_guided/TensorTiler.cpp \
+	$(SRC_DIR)/autoschedulers/profile_guided/Tiling.cpp \
+	$(SRC_DIR)/autoschedulers/profile_guided/TournamentSearch.cpp \
+	$(SRC_DIR)/autoschedulers/profile_guided/TraceAnalyzer.cpp \
+	$(SRC_DIR)/autoschedulers/profile_guided/TuningConfig.cpp \
+	$(SRC_DIR)/autoschedulers/profile_guided/WorkModel.cpp \
+	$(SRC_DIR)/autoschedulers/profile_guided/WorkerPool.cpp
 
 $(BIN_DIR)/profile_guided_test_units: $(ROOT_DIR)/test/autoschedulers/profile_guided/test_units.cpp $(PGAS_INTERNAL_TEST_SRCS) $(TEST_DEPS)
 	$(CXX) $(TEST_CXX_FLAGS) $(OPTIMIZE_FOR_BUILD_TIME) $< $(PGAS_INTERNAL_TEST_SRCS) -I$(INCLUDE_DIR) -I$(SRC_DIR)/autoschedulers/profile_guided -I$(SRC_DIR)/autoschedulers/common $(TEST_LD_FLAGS) -o $@

@@ -12,20 +12,20 @@ namespace Internal {
 namespace Autoscheduler {
 namespace ProfileGuided {
 
-struct DAGTuningConfig {
+struct FuncGraphTuningConfig {
     int default_spatial_extent = 1024;
     int default_channel_extent = 3;
     int default_batch_extent = 4;
     int default_high_dim_extent = 16;
     int small_let_unfold_max_nodes = 32;
-    int value_bounds_max_dag_nodes = 48;
+    int value_bounds_max_func_graph_nodes = 48;
     int large_reduction_min_rdom_extent = 32;
     int multiscale_min_pyramid_depth = 3;
     int multiscale_min_cut_bytes = 16384;
     double multiscale_l2_fit_fraction = 0.50;
     int tiny_invariant_table_max_points = 256;
     int tiny_table_consumer_ratio = 16;
-    int large_dag_node_threshold = 50;
+    int large_func_graph_node_threshold = 50;
     int shared_helper_inline_max_ops = 20;
     int max_phase_lcm_period = 16;
     double sublinear_probe_max_growth_ratio = 1.50;
@@ -120,7 +120,13 @@ enum class SurrogateMode {
     Hybrid = 3,        // RooflineMax + PairwiseRank + per-stage 4D Matern-5/2 GP (Expected Improvement)
 };
 
+enum class SearchEngine {
+    Legacy = 0,  // Simultaneous subgraph tournament + surrogate-guided coordinate descent
+    Groups = 1,  // Measurement-driven Group-and-Measure (isolated group timing, merging, per-edge moves)
+};
+
 struct SearchTuningConfig {
+    SearchEngine engine = SearchEngine::Legacy;
     int profiler_sleep_us = 200;
     double llc_scrub_multiplier = 1.5;
 
@@ -163,11 +169,11 @@ struct SearchTuningConfig {
     // a quarter). Never more than half the physical cores.
     int parallel_compile_workers = 0;
     bool enable_isolated_subgraph_eval = true;
-    int isolated_subgraph_min_dag_nodes = 24;
+    int isolated_subgraph_min_func_graph_nodes = 24;
 };
 
 struct TuningConfig {
-    DAGTuningConfig dag;
+    FuncGraphTuningConfig func_graph;
     GrammarTuningConfig grammar;
     PrunerTuningConfig pruner;
     SearchTuningConfig search;

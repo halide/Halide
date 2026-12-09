@@ -1,11 +1,13 @@
 #include "TournamentSearch.h"
 
 #include "ASLog.h"
-#include "AnalyticalPruner.h"
+#include "Candidates.h"
+#include "GroupEval.h"
 #include "GuardSynthesizer.h"
 #include "IsoSearch.h"
-#include "RuleGenerator.h"
-#include "RuleLegality.h"
+#include "Legality.h"
+#include "Pruner.h"
+#include "RecomputeOrStore.h"
 #include "SandboxedRunner.h"
 #include "SurrogateModel.h"
 
@@ -97,7 +99,7 @@ struct EquivalenceJITContext : JITUserContext {
 
 // Computes the largest estimated reduction trip count across all stages in `dag`
 // (capped at 1e12) to scale floating-point error tolerances by sqrt(N_red).
-double compute_max_reduction_extent(const DAGInfo &dag) {
+double compute_max_reduction_extent(const FuncGraphInfo &dag) {
     double max_n_red = 1.0;
     for (const FuncNode &node : dag.nodes) {
         for (const StageAnalysis &stage : node.stages) {
@@ -117,7 +119,7 @@ double compute_max_reduction_extent(const DAGInfo &dag) {
 
 // Returns true only when total estimated output bytes exceed `threshold_bytes`; smaller outputs
 // verify at full dimensions so wide ShiftInwards tiles never fail on tiny proxy extents.
-bool should_use_proxy_verification_bounds(const DAGInfo &dag, uint64_t threshold_bytes) {
+bool should_use_proxy_verification_bounds(const FuncGraphInfo &dag, uint64_t threshold_bytes) {
     uint64_t total_est_out_bytes = 0;
     for (const FuncNode &fn : dag.nodes) {
         if (fn.is_output) {
@@ -237,7 +239,7 @@ void bind_unified_verification_inputs(Pipeline &cand_pipe,
 // Populates `error_out` and returns false if reference execution fails.
 bool realize_reference_outputs(const Pipeline &reference_pipeline,
                                Pipeline &ref_pipe,
-                               const DAGInfo &dag,
+                               const FuncGraphInfo &dag,
                                const Target &host_target,
                                std::vector<Buffer<>> &ref_outputs,
                                std::string &error_out) {
@@ -740,7 +742,7 @@ struct FinalistSelectionResult {
 };
 
 double estimate_subgraph_roofline_ns(const ScheduleTree &tree,
-                                     const DAGInfo &dag,
+                                     const FuncGraphInfo &dag,
                                      const std::vector<int> &func_indices) {
     double sum = 0.0;
     for (int idx : func_indices) {
@@ -765,7 +767,7 @@ double estimate_total_roofline_ns(const ScheduleTree &tree) {
 }
 
 // Returns `dag.subgraphs`, or a single synthetic whole-DAG subgraph when `dag.subgraphs` is empty.
-std::vector<Subgraph> build_effective_subgraphs(const DAGInfo &dag) {
+std::vector<Subgraph> build_effective_subgraphs(const FuncGraphInfo &dag) {
     if (!dag.subgraphs.empty()) {
         return dag.subgraphs;
     }
@@ -780,7 +782,7 @@ std::vector<Subgraph> build_effective_subgraphs(const DAGInfo &dag) {
     return {sg};
 }
 
-ScheduleTree graft_or_single(const DAGInfo &dag, const std::vector<ScheduleTree> &per_sg) {
+ScheduleTree graft_or_single(const FuncGraphInfo &dag, const std::vector<ScheduleTree> &per_sg) {
     if (per_sg.empty()) {
         return ScheduleTree{};
     }
@@ -791,7 +793,7 @@ ScheduleTree graft_or_single(const DAGInfo &dag, const std::vector<ScheduleTree>
 }
 
 double sum_subgraph_profile_ns(const CandidateRunResult &res,
-                               const DAGInfo &dag,
+                               const FuncGraphInfo &dag,
                                const std::vector<int> &func_indices) {
     double total_ns = 0.0;
     for (int idx : func_indices) {
@@ -810,7 +812,7 @@ double sum_subgraph_profile_ns(const CandidateRunResult &res,
 // (restricted to `restrict_indices` when non-null).
 void record_surrogate_observations(SurrogateModel &surrogate,
                                    const ScheduleTree &candidate,
-                                   const DAGInfo &dag,
+                                   const FuncGraphInfo &dag,
                                    const CandidateRunResult &res,
                                    const HardwareProfile &hw,
                                    const std::vector<int> *restrict_indices = nullptr) {
@@ -844,7 +846,7 @@ void record_surrogate_observations(SurrogateModel &surrogate,
 
 // Copies profiled metrics for `func_indices` from `run_metrics` into `dest`,
 // optionally clearing `dest` first.
-void capture_subgraph_func_metrics(const DAGInfo &dag,
+void capture_subgraph_func_metrics(const FuncGraphInfo &dag,
                                    const std::vector<int> &func_indices,
                                    const std::map<std::string, FuncProfileMetrics> &run_metrics,
                                    bool clear_existing,
@@ -867,7 +869,7 @@ void capture_subgraph_func_metrics(const DAGInfo &dag,
 // Resolves `ScheduleMode::Auto` into `Full`, `Partial`, or `Refine` based on how many
 // non-trivial stages and outputs were already scheduled in `lifted_schedule`.
 ScheduleMode resolve_effective_schedule_mode(const Options &options,
-                                             const DAGInfo &dag,
+                                             const FuncGraphInfo &dag,
                                              const ScheduleTree *lifted_schedule,
                                              int num_lifted_touched,
                                              int num_nontrivial_funcs) {
@@ -898,7 +900,7 @@ ScheduleMode resolve_effective_schedule_mode(const Options &options,
 // on `working_seed` while unlocking hot bottleneck stages and their same-subgraph producers;
 // returns the count of unlocked stages.
 size_t freeze_cold_stages_for_refinement(ScheduleTree &working_seed,
-                                         const DAGInfo &dag,
+                                         const FuncGraphInfo &dag,
                                          const std::map<std::string, FuncProfileMetrics> &seed_metrics,
                                          const SearchTuningConfig &stune) {
     struct StageCost {
@@ -955,7 +957,7 @@ size_t freeze_cold_stages_for_refinement(ScheduleTree &working_seed,
 // In `Refine` mode, profiles and times the lifted seed (updating `surrogate` and `total_evals`)
 // and freezes cold stages so Phase 2-4 focus solely on hot bottlenecks.
 PreparedSeedState prepare_lifted_seed_and_freeze_cold_stages(const Pipeline &pipeline,
-                                                             const DAGInfo &dag,
+                                                             const FuncGraphInfo &dag,
                                                              const TraceReport &trace,
                                                              const Target &target,
                                                              const HardwareProfile &hw,
@@ -991,7 +993,7 @@ PreparedSeedState prepare_lifted_seed_and_freeze_cold_stages(const Pipeline &pip
             aslog(1) << "ProfileGuided: mode=retarget (preserving placement skeleton across "
                      << num_lifted_touched << " funcs).\n";
         } else if (eff_mode == ScheduleMode::Refine) {
-            apply_rule4_hardware_binding_and_legality(
+            apply_hardware_binding_and_legality(
                 *state.working_seed, dag, trace.trace_succeeded ? &trace : nullptr,
                 target, hw, options.tuning.grammar);
 
@@ -1033,7 +1035,7 @@ PreparedSeedState prepare_lifted_seed_and_freeze_cold_stages(const Pipeline &pip
                          *lifted_schedule :
                          generate_baseline_schedule(dag, target, hw, options.tuning, seed_ptr);
     if (eff_mode == ScheduleMode::Refine) {
-        apply_rule4_hardware_binding_and_legality(
+        apply_hardware_binding_and_legality(
             state.baseline, dag, trace.trace_succeeded ? &trace : nullptr,
             target, hw, options.tuning.grammar);
     }
@@ -1043,7 +1045,7 @@ PreparedSeedState prepare_lifted_seed_and_freeze_cold_stages(const Pipeline &pip
 // Phase 2: Enumerates and analytically prunes/ranks candidate ScheduleTrees per subgraph,
 // falling back to `baseline` whenever a subgraph pool would otherwise be empty.
 std::vector<std::vector<ScheduleTree>> build_subgraph_candidate_pools(
-    const DAGInfo &dag,
+    const FuncGraphInfo &dag,
     const TraceReport &trace,
     const Target &target,
     const HardwareProfile &hw,
@@ -1165,7 +1167,7 @@ double full_pipeline_compile_sec(const DecisionLog &dlog) {
 // tournament latency, then analytical Roofline lower bound.
 std::vector<int> rank_subgraph_variants(const std::vector<ScheduleTree> &pool,
                                         const std::vector<SubgraphVariantStats> &stats,
-                                        const DAGInfo &dag,
+                                        const FuncGraphInfo &dag,
                                         const std::vector<int> &func_indices) {
     bool any_standalone = false;
     bool any_composite = false;
@@ -1222,7 +1224,7 @@ std::vector<int> rank_subgraph_variants(const std::vector<ScheduleTree> &pool,
 // updating `surrogate`, per-variant `all_stats`, `subgraph_sum_ns`, `phase3_timed`,
 // `successful_composite_runs`, and `total_evals`.
 void run_subgraph_tournament(const Pipeline &pipeline,
-                             const DAGInfo &dag,
+                             const FuncGraphInfo &dag,
                              const std::vector<Subgraph> &subgraphs,
                              const std::vector<std::vector<ScheduleTree>> &pools,
                              const Target &target,
@@ -1241,7 +1243,7 @@ void run_subgraph_tournament(const Pipeline &pipeline,
     const SearchTuningConfig &stune = options.tuning.search;
     const bool prefer_isolated_subgraphs =
         (stune.enable_isolated_subgraph_eval && num_subgraphs > 1 &&
-         static_cast<int>(dag.nodes.size()) >= stune.isolated_subgraph_min_dag_nodes);
+         static_cast<int>(dag.nodes.size()) >= stune.isolated_subgraph_min_func_graph_nodes);
     int max_rounds = 0;
     for (const auto &pool : pools) {
         max_rounds = (std::max)(max_rounds, static_cast<int>(pool.size()));
@@ -1293,10 +1295,28 @@ void run_subgraph_tournament(const Pipeline &pipeline,
                                     (std::min)(full_avail, (std::max)(9.5, full_avail * 0.55)) :
                                     full_avail;
     // Disable host-thread sampling profiler (`Target::Profile`) on GPU targets, deep (`>= 22`-node)
-    // CPU chains, and single-subgraph pipelines (`subgraphs.size() == 1`, where exact `wall_time_ns`
-    // directly ranks every candidate without doubling LLVM compile time or inserting atomic profiler locks).
+    // CPU chains, single-subgraph pipelines (`subgraphs.size() == 1`), and batches containing
+    // `.sme_streaming()` closures (which `LowerSMEStreamingTasks` outlines outside profiler scopes).
+    bool batch_uses_sme_streaming = false;
+    for (const ScheduleTree &bt : batch_trees) {
+        for (const FuncScheduleSpec &fs : bt.funcs) {
+            for (const StageScheduleSpec &st : fs.stages) {
+                if (!st.sme_streaming_var.empty()) {
+                    batch_uses_sme_streaming = true;
+                    break;
+                }
+            }
+            if (batch_uses_sme_streaming) {
+                break;
+            }
+        }
+        if (batch_uses_sme_streaming) {
+            break;
+        }
+    }
     const bool use_composite_prof =
-        !target.has_gpu_feature() && (dag.nodes.size() < 22) && (subgraphs.size() > 1);
+        !target.has_gpu_feature() && !batch_uses_sme_streaming &&
+        (dag.nodes.size() < 22) && (subgraphs.size() > 1);
     const double t_b0 = timer.elapsed_sec();
     std::vector<CandidateRunResult> batch_results = evaluate_candidates_batch(
         pipeline, batch_trees, dag, target, hw, options,
@@ -1320,7 +1340,9 @@ void run_subgraph_tournament(const Pipeline &pipeline,
         }
 
         ++successful_composite_runs;
-        if (res.wall_time_ns > 0.0 && std::isfinite(res.wall_time_ns)) {
+        // Only carry Phase 3a wall-clock times directly into Phase 3c finalist comparison when
+        // Phase 3a ran un-instrumented (`!use_composite_prof`, i.e. `Halide::Tools::benchmark`).
+        if (!use_composite_prof && res.wall_time_ns > 0.0 && std::isfinite(res.wall_time_ns)) {
             phase3_timed.push_back(TimedCandidate{composite, res.wall_time_ns});
         }
         record_surrogate_observations(surrogate, composite, dag, res, hw);
@@ -1357,7 +1379,7 @@ void run_subgraph_tournament(const Pipeline &pipeline,
 // Phase 3b: Runs isolated standalone profiling on self-contained subgraphs whose sampling
 // profiler signal was starved by much heavier subgraphs during composite tournament rounds.
 void run_skew_standalone_fallback(const Pipeline &pipeline,
-                                  const DAGInfo &dag,
+                                  const FuncGraphInfo &dag,
                                   const std::vector<Subgraph> &subgraphs,
                                   const std::vector<std::vector<ScheduleTree>> &pools,
                                   const Target &target,
@@ -1375,7 +1397,7 @@ void run_skew_standalone_fallback(const Pipeline &pipeline,
     const int num_subgraphs = static_cast<int>(subgraphs.size());
     const bool large_multi_sg =
         (stune.enable_isolated_subgraph_eval &&
-         static_cast<int>(dag.nodes.size()) >= stune.isolated_subgraph_min_dag_nodes);
+         static_cast<int>(dag.nodes.size()) >= stune.isolated_subgraph_min_func_graph_nodes);
     const double graft_reserve =
         large_multi_sg ?
             (successful_composite_runs <= 0 ?
@@ -1649,7 +1671,7 @@ void run_skew_standalone_fallback(const Pipeline &pipeline,
 // Ranks variants for every subgraph and merges the top-1 variant's profiled metrics
 // on top of `seed_metrics` into `best_profile_metrics_out`.
 std::vector<std::vector<int>> select_best_subgraph_variants(
-    const DAGInfo &dag,
+    const FuncGraphInfo &dag,
     const std::vector<Subgraph> &subgraphs,
     const std::vector<std::vector<ScheduleTree>> &subgraph_pools,
     const std::vector<std::vector<SubgraphVariantStats>> &all_stats,
@@ -1693,7 +1715,7 @@ std::vector<std::vector<int>> select_best_subgraph_variants(
 // Builds deduplicated composite finalist schedules from per-subgraph top-1/top-2 variants
 // (all-top-1, single-subgraph top-2 swaps for up to the 3 heaviest subgraphs, and all-top-2).
 std::vector<ScheduleTree> build_grafted_composites(
-    const DAGInfo &dag,
+    const FuncGraphInfo &dag,
     const std::vector<Subgraph> &subgraphs,
     const std::vector<std::vector<ScheduleTree>> &pools,
     const std::vector<std::vector<int>> &ranked_orders,
@@ -1760,7 +1782,7 @@ std::vector<ScheduleTree> build_grafted_composites(
 // `phase3_timed` if budget expires before finalist runs complete.
 FinalistSelectionResult evaluate_grafted_finalists(
     const Pipeline &pipeline,
-    const DAGInfo &dag,
+    const FuncGraphInfo &dag,
     const std::vector<Subgraph> &subgraphs,
     const std::vector<std::vector<ScheduleTree>> &subgraph_pools,
     const std::vector<std::vector<int>> &ranked_orders,
@@ -1833,14 +1855,14 @@ FinalistSelectionResult evaluate_grafted_finalists(
     }
 
     if (!finalists_batch.empty() && !timer.expired(0.5)) {
-        const bool need_whole_dag_profile =
+        const bool need_whole_func_graph_profile =
             best_profile_metrics.empty() && !target.has_gpu_feature() && (dag.nodes.size() < 22);
         const double graft_frac = (large_dag || no_composite_yet) ? 0.95 : 0.85;
         const double graft_budget = (std::max)(2.0, (timer.remaining_sec() - 0.3) * graft_frac);
         const double t_gf0 = timer.elapsed_sec();
         std::vector<CandidateRunResult> graft_results = evaluate_candidates_batch(
             pipeline, finalists_batch, dag, target, hw, options,
-            /*collect_profile_counters=*/need_whole_dag_profile, graft_budget);
+            /*collect_profile_counters=*/need_whole_func_graph_profile, graft_budget);
         record_batch_eval_summary(
             dlog, "phase3c_finalists", static_cast<int>(finalists_batch.size()),
             graft_budget, timer.elapsed_sec() - t_gf0, graft_results);
@@ -1861,13 +1883,13 @@ FinalistSelectionResult evaluate_grafted_finalists(
             out.timed_candidates.push_back(TimedCandidate{finalists_batch[idx], res.wall_time_ns});
             aslog(1) << "ProfileGuided [Phase 3]: finalist wall_time="
                      << (res.wall_time_ns * 1e-6) << " ms.\n";
-            if (need_whole_dag_profile && !res.func_metrics.empty()) {
+            if (need_whole_func_graph_profile && !res.func_metrics.empty()) {
                 record_surrogate_observations(surrogate, finalists_batch[idx], dag, res, hw);
             }
             if (res.wall_time_ns < out.best_wall_ns) {
                 out.best_wall_ns = res.wall_time_ns;
                 out.best_tree = finalists_batch[idx];
-                if (need_whole_dag_profile && !res.func_metrics.empty()) {
+                if (need_whole_func_graph_profile && !res.func_metrics.empty()) {
                     best_profile_metrics = res.func_metrics;
                 }
             }
@@ -2595,9 +2617,9 @@ void propose_inward_fusion_neighbors(const ScheduleTree &base_tree,
 //     paired with inner-vector `x` accumulation on downstream reductions) without exponential
 //     combinatorial enumeration in Phase 2.
 //   - Every proposed neighbor is subsequently legalized via `enforce_schedule_legality` and
-//     filtered by `AnalyticalPruner` before surrogate ranking.
+//     filtered by `Pruner` before surrogate ranking.
 void propose_lca_chain_placement_neighbors(const ScheduleTree &base_tree,
-                                           const DAGInfo &dag,
+                                           const FuncGraphInfo &dag,
                                            const FuncNode &node,
                                            const Target &target,
                                            std::vector<ProposedNeighbor> &out) {
@@ -2753,7 +2775,7 @@ void propose_lca_chain_placement_neighbors(const ScheduleTree &base_tree,
 // and per-node LCA ancestor-chain steps) when `node`'s placement is unlocked.
 void propose_placement_and_rdom_neighbors(const ScheduleTree &base_tree,
                                           const ScheduleTree &baseline_tree,
-                                          const DAGInfo &dag,
+                                          const FuncGraphInfo &dag,
                                           const FuncNode &node,
                                           const FuncProfileMetrics &metrics,
                                           const Target &target,
@@ -3031,7 +3053,7 @@ void propose_tile_and_unroll_neighbors(const ScheduleTree &base_tree,
 // mutated stages with fitted surrogate predictions (using cached `best_metrics`) on unchanged stages.
 double predict_tree_ns(const SurrogateModel &surrogate,
                        const ProposedNeighbor &prop,
-                       const DAGInfo &dag,
+                       const FuncGraphInfo &dag,
                        const std::map<std::string, FuncProfileMetrics> &best_metrics,
                        const HardwareProfile &hw) {
     double total_ns = 0.0;
@@ -3061,7 +3083,7 @@ double predict_tree_ns(const SurrogateModel &surrogate,
 // Returns up to `max_bottlenecks` non-extern DAG node indices ordered by descending profiled
 // time (`time_ns + device_copy_time_ns`), with scaled Roofline lower-bound fallback when unmeasured.
 std::vector<int> rank_bottleneck_func_indices(
-    const DAGInfo &dag,
+    const FuncGraphInfo &dag,
     const ScheduleTree &best_tree,
     const std::map<std::string, FuncProfileMetrics> &best_metrics,
     int max_bottlenecks) {
@@ -3112,7 +3134,7 @@ std::vector<int> rank_bottleneck_func_indices(
 // `Func::clone_in` handles on secondary consumer branches (`1 .. m-1`) and fusing or inlining
 // the primary producer into consumer branch `0` to eliminate full-frame DRAM round-trips.
 void propose_soft_cut_clone_in_rewrites(const ScheduleTree &base_tree,
-                                        const DAGInfo &dag,
+                                        const FuncGraphInfo &dag,
                                         const FuncNode &focus_node,
                                         const Target &target,
                                         const HardwareProfile &hw,
@@ -3423,7 +3445,7 @@ void propose_soft_cut_clone_in_rewrites(const ScheduleTree &base_tree,
 // Proposes `.never_partition_all()` on bottleneck stages with clamped/stencil boundary splitting
 // and non-faulting CPU `.prefetch()` on streaming loops reading materialized `ComputeRoot` producers.
 void propose_never_partition_and_prefetch_rewrites(const ScheduleTree &base_tree,
-                                                   const DAGInfo &dag,
+                                                   const FuncGraphInfo &dag,
                                                    const TraceReport &trace,
                                                    const FuncNode &node,
                                                    const Target &target,
@@ -3490,7 +3512,7 @@ void propose_never_partition_and_prefetch_rewrites(const ScheduleTree &base_tree
 // Law 5 (`FuseSiblings` Rewrite Operator): Proposes horizontal `compute_with` sibling loop fusion
 // across each subgraph on `base_tree`.
 void propose_sibling_compute_with_rewrites(const ScheduleTree &base_tree,
-                                           const DAGInfo &dag,
+                                           const FuncGraphInfo &dag,
                                            const TraceReport &trace,
                                            std::vector<ProposedNeighbor> &out) {
     for (const Subgraph &sg : dag.subgraphs) {
@@ -3514,7 +3536,7 @@ void propose_sibling_compute_with_rewrites(const ScheduleTree &base_tree,
 // Law 5 (`AlignStorage` Rewrite Operator): Aligns a `ComputeRoot` bottleneck producer's stride-1
 // `storage_order[0]` with its dominant consumer's preferred reuse / stride-1 lane dimension.
 void propose_cross_cut_storage_order_rewrites(const ScheduleTree &base_tree,
-                                              const DAGInfo &dag,
+                                              const FuncGraphInfo &dag,
                                               const FuncNode &node,
                                               std::vector<ProposedNeighbor> &out) {
     if (node.is_output || node.is_extern || node.root_bounds.size() < 2 || node.consumers.empty()) {
@@ -3559,7 +3581,7 @@ void propose_cross_cut_storage_order_rewrites(const ScheduleTree &base_tree,
 // Law 5 (`Crossover` Rewrite Operator): Recombines non-conflicting `ComputeRoot` stage/storage
 // schedules from the runner-up measured candidate in `timed_candidates` onto `best_tree`.
 void propose_pareto_schedule_crossover(const ScheduleTree &best_tree,
-                                       const DAGInfo &dag,
+                                       const FuncGraphInfo &dag,
                                        const std::vector<TimedCandidate> &timed_candidates,
                                        std::vector<ProposedNeighbor> &out) {
     if (timed_candidates.size() < 2) {
@@ -3608,7 +3630,7 @@ void propose_pareto_schedule_crossover(const ScheduleTree &best_tree,
 // per-Func `ScheduleLock` bits), analytically prunes infeasible trees, deduplicates against
 // `evaluated_hashes` and `best_tree`, and sorts feasible neighbors by surrogate predicted runtime.
 std::vector<ProposedNeighbor> build_ranked_coordinate_descent_neighbors(
-    const DAGInfo &dag,
+    const FuncGraphInfo &dag,
     const TraceReport &trace,
     const Target &target,
     const HardwareProfile &hw,
@@ -3719,7 +3741,7 @@ std::vector<ProposedNeighbor> build_ranked_coordinate_descent_neighbors(
 
     for (ProposedNeighbor &prop : raw_neighbors) {
         const int sg_id = std::clamp(prop.subgraph_id, 0, num_subgraphs - 1);
-        apply_rule4_hardware_binding_and_legality(
+        apply_hardware_binding_and_legality(
             prop.tree, dag, &trace, target, hw, options.tuning.grammar);
         PruneDecision pd = evaluate_and_prune_subgraph(
             prop.tree, dag, trace, sg_id, target, hw, options.memory_limit_bytes, options.tuning);
@@ -3745,7 +3767,7 @@ std::vector<ProposedNeighbor> build_ranked_coordinate_descent_neighbors(
 // yet in `evaluated_hashes`, and updates `best_tree` / `best_wall_ns` on improvement.
 // Returns how many neighbors were actually measured (0 when none remain or the budget is spent).
 int run_nnls_coordinate_descent(const Pipeline &pipeline,
-                                const DAGInfo &dag,
+                                const FuncGraphInfo &dag,
                                 const TraceReport &trace,
                                 const Target &target,
                                 const HardwareProfile &hw,
@@ -3922,7 +3944,7 @@ ScheduleTree select_verified_winner(const Pipeline &pipeline,
                                     const ScheduleTree &baseline_tree,
                                     double baseline_wall_ns,
                                     std::vector<TimedCandidate> &timed_candidates,
-                                    const DAGInfo &dag,
+                                    const FuncGraphInfo &dag,
                                     const Target &target,
                                     const Options &options,
                                     BudgetTimer &timer,
@@ -3996,6 +4018,286 @@ std::string format_summary_comment(double best_wall_ns,
     return oss.str();
 }
 
+// Executes the measurement-driven Group-and-Measure Phase 3 (`search.engine = "groups"`):
+//   1. Isolated un-profiled timing of per-subgraph candidate pools (or whole-pipeline screening
+//      when `num_subgraphs == 1`), grafted alongside an `all_root` + `RecomputeOrStore` seed,
+//   2. Iterative pairwise group merging, per-edge gather `SplitCone` (`clone_in`), and 4D `(z, c)`
+//      slice-pyramid hoisting (`generate_group_structural_candidates`),
+//   3. Isolated per-group bottleneck attribution (`measure_group_profile_metrics`) for Phase 4.
+FinalistSelectionResult run_groups_engine_phase3(
+    const Pipeline &pipeline,
+    const FuncGraphInfo &dag,
+    const TraceReport &trace,
+    const std::vector<Subgraph> &subgraphs,
+    const std::vector<std::vector<ScheduleTree>> &subgraph_pools,
+    const ScheduleTree &baseline,
+    ScheduleMode eff_mode,
+    double seed_wall_ns,
+    const ScheduleTree *seed_ptr,
+    const Target &target,
+    const HardwareProfile &hw,
+    const Options &options,
+    BudgetTimer &timer,
+    int &total_evals,
+    std::map<std::string, FuncProfileMetrics> &best_profile_metrics,
+    SurrogateModel &surrogate,
+    DecisionLog *dlog) {
+    FinalistSelectionResult out;
+    const int num_subgraphs = static_cast<int>(subgraphs.size());
+    const bool has_refined_seed_time =
+        (eff_mode == ScheduleMode::Refine && std::isfinite(seed_wall_ns));
+    out.best_tree = baseline;
+    out.best_wall_ns = has_refined_seed_time ?
+                           seed_wall_ns :
+                           std::numeric_limits<double>::infinity();
+    out.baseline_wall_ns = seed_wall_ns;
+    if (has_refined_seed_time) {
+        out.timed_candidates.push_back(TimedCandidate{baseline, seed_wall_ns});
+        out.evaluated_hashes.insert(baseline.structural_hash());
+    }
+
+    auto record_whole_batch = [&](const std::vector<ScheduleTree> &batch,
+                                  const std::vector<CandidateRunResult> &results) -> bool {
+        bool improved = false;
+        const uint64_t base_h = baseline.structural_hash();
+        for (size_t i = 0; i < batch.size() && i < results.size(); ++i) {
+            const CandidateRunResult &r = results[i];
+            if (r.timed_out && r.error_message == "Batch budget expired") {
+                continue;
+            }
+            ++total_evals;
+            if (!r.succeeded || r.wall_time_ns <= 0.0 || !std::isfinite(r.wall_time_ns)) {
+                continue;
+            }
+            record_surrogate_observations(surrogate, batch[i], dag, r, hw);
+            out.timed_candidates.push_back(TimedCandidate{batch[i], r.wall_time_ns});
+            if (batch[i].structural_hash() == base_h && !std::isfinite(out.baseline_wall_ns)) {
+                out.baseline_wall_ns = r.wall_time_ns;
+            }
+            if (r.wall_time_ns < out.best_wall_ns) {
+                out.best_wall_ns = r.wall_time_ns;
+                out.best_tree = batch[i];
+                improved = true;
+            }
+        }
+        return improved;
+    };
+
+    const double phase4_reserve =
+        (std::min)(options.budget_sec * 0.35, (std::max)(3.5, options.budget_sec * 0.25));
+
+    // Step 3G-a: Isolated per-subgraph candidate measurement + grafted finalists.
+    const double t_g0 = timer.elapsed_sec();
+    if (num_subgraphs <= 1) {
+        std::vector<ScheduleTree> batch;
+        if (!subgraph_pools.empty()) {
+            const size_t cap =
+                (std::min)(static_cast<size_t>((std::max)(4, options.num_candidates)),
+                           subgraph_pools[0].size());
+            for (size_t i = 0; i < cap; ++i) {
+                if (out.evaluated_hashes.insert(subgraph_pools[0][i].structural_hash()).second) {
+                    batch.push_back(subgraph_pools[0][i]);
+                }
+            }
+        }
+        if (out.evaluated_hashes.insert(baseline.structural_hash()).second) {
+            batch.push_back(baseline);
+        }
+        if (!batch.empty() && !timer.expired(phase4_reserve)) {
+            const double b_sec = (std::max)(1.5, (timer.remaining_sec() - phase4_reserve) * 0.65);
+            const double t0 = timer.elapsed_sec();
+            const std::vector<CandidateRunResult> res = evaluate_candidates_batch(
+                pipeline, batch, dag, target, hw, options,
+                /*collect_profile_counters=*/false, b_sec);
+            record_batch_eval_summary(
+                dlog, "groups_single_screen", static_cast<int>(batch.size()),
+                b_sec, timer.elapsed_sec() - t0, res);
+            record_whole_batch(batch, res);
+        }
+    } else {
+        std::vector<ScheduleTree> top1_per_sg(static_cast<size_t>(num_subgraphs));
+        std::vector<ScheduleTree> top2_per_sg(static_cast<size_t>(num_subgraphs));
+        for (int s = 0; s < num_subgraphs; ++s) {
+            top1_per_sg[static_cast<size_t>(s)] = subgraph_pools[static_cast<size_t>(s)][0];
+            top2_per_sg[static_cast<size_t>(s)] =
+                subgraph_pools[static_cast<size_t>(s)].size() > 1 ?
+                    subgraph_pools[static_cast<size_t>(s)][1] :
+                    subgraph_pools[static_cast<size_t>(s)][0];
+        }
+
+        std::vector<int> sg_order(static_cast<size_t>(num_subgraphs));
+        for (int s = 0; s < num_subgraphs; ++s) {
+            sg_order[static_cast<size_t>(s)] = s;
+        }
+        auto sg_pts = [&](int s) -> int64_t {
+            int64_t pts = 0;
+            for (int fidx : subgraphs[static_cast<size_t>(s)].func_indices) {
+                if (fidx >= 0 && fidx < static_cast<int>(dag.nodes.size())) {
+                    pts += (std::max)(int64_t{0}, dag.nodes[fidx].estimated_root_points);
+                }
+            }
+            return pts;
+        };
+        std::stable_sort(sg_order.begin(), sg_order.end(),
+                         [&](int a, int b) { return sg_pts(a) > sg_pts(b); });
+
+        Options iso_opts = options;
+        iso_opts.tuning.search.timing_min_sec =
+            (std::min)(0.03, options.tuning.search.timing_min_sec);
+        iso_opts.tuning.search.gpu_timing_min_sec =
+            (std::min)(0.08, options.tuning.search.gpu_timing_min_sec);
+        const double iso_total_budget =
+            (std::max)(1.5, (timer.remaining_sec() - phase4_reserve) * 0.45);
+        const double iso_deadline = timer.elapsed_sec() + iso_total_budget;
+
+        for (size_t oi = 0; oi < sg_order.size(); ++oi) {
+            const int s = sg_order[oi];
+            const auto &pool = subgraph_pools[static_cast<size_t>(s)];
+            if (pool.size() <= 1 || timer.elapsed_sec() >= iso_deadline - 0.3) {
+                continue;
+            }
+            if (!can_isolate_subgraph(pipeline, dag, pool[0], s, target, hw, iso_opts.tuning)) {
+                continue;
+            }
+            const size_t k_cap = (std::min)(size_t{6}, pool.size());
+            std::vector<ScheduleTree> sg_batch(pool.begin(), pool.begin() + static_cast<ptrdiff_t>(k_cap));
+            const double rem_iso = (std::max)(0.8, iso_deadline - timer.elapsed_sec());
+            const double slice_sec =
+                (std::max)(0.8, rem_iso / static_cast<double>(sg_order.size() - oi));
+            const double t0 = timer.elapsed_sec();
+            const std::vector<CandidateRunResult> sg_res = evaluate_candidates_batch(
+                pipeline, sg_batch, dag, target, hw, iso_opts,
+                /*collect_profile_counters=*/false, slice_sec,
+                /*isolated_subgraph_id=*/s, /*enforce_batch_hard_cap=*/true);
+            record_batch_eval_summary(
+                dlog, "groups_iso_sg_" + std::to_string(s), static_cast<int>(sg_batch.size()),
+                slice_sec, timer.elapsed_sec() - t0, sg_res);
+
+            std::vector<std::pair<double, size_t>> scored;
+            for (size_t i = 0; i < sg_res.size(); ++i) {
+                if (sg_res[i].timed_out && sg_res[i].error_message == "Batch budget expired") {
+                    continue;
+                }
+                ++total_evals;
+                if (sg_res[i].succeeded && sg_res[i].wall_time_ns > 0.0 &&
+                    std::isfinite(sg_res[i].wall_time_ns)) {
+                    scored.emplace_back(sg_res[i].wall_time_ns, i);
+                }
+            }
+            if (!scored.empty()) {
+                std::sort(scored.begin(), scored.end());
+                top1_per_sg[static_cast<size_t>(s)] = sg_batch[scored[0].second];
+                top2_per_sg[static_cast<size_t>(s)] =
+                    scored.size() > 1 ? sg_batch[scored[1].second] : sg_batch[scored[0].second];
+            }
+        }
+
+        ScheduleTree all_root_recomp =
+            generate_baseline_schedule(dag, target, hw, options.tuning, seed_ptr);
+        inline_cheaper_to_recompute(all_root_recomp, dag);
+        apply_hardware_binding_and_legality(
+            all_root_recomp, dag, &trace, target, hw, options.tuning.grammar);
+
+        std::vector<ScheduleTree> seed_composites;
+        for (ScheduleTree cand : {graft_or_single(dag, top1_per_sg),
+                                  graft_or_single(dag, top2_per_sg),
+                                  all_root_recomp,
+                                  baseline}) {
+            if (out.evaluated_hashes.insert(cand.structural_hash()).second) {
+                seed_composites.push_back(std::move(cand));
+            }
+        }
+        // `SelfWrapRoot` (`f.in(consumers)`) privatizes cross-subgraph scatter intermediates and
+        // degenerates to plain `ComputeRoot` inside isolated single-subgraph runs; always include
+        // one whole-pipeline composite testing `SelfWrapRoot` when present in any subgraph pool.
+        std::vector<ScheduleTree> sw_per_sg = top1_per_sg;
+        bool any_sw = false;
+        for (int s = 0; s < num_subgraphs; ++s) {
+            for (const ScheduleTree &sc : subgraph_pools[static_cast<size_t>(s)]) {
+                bool has_sw = false;
+                for (const FuncScheduleSpec &fs : sc.funcs) {
+                    for (const VirtualStageSpec &vn : fs.virtual_nodes) {
+                        if (vn.kind == VirtualNodeKind::SelfWrapRoot) {
+                            has_sw = true;
+                            break;
+                        }
+                    }
+                    if (has_sw) break;
+                }
+                if (has_sw) {
+                    sw_per_sg[static_cast<size_t>(s)] = sc;
+                    any_sw = true;
+                    break;
+                }
+            }
+        }
+        if (any_sw) {
+            ScheduleTree sw_comp = graft_or_single(dag, sw_per_sg);
+            if (out.evaluated_hashes.insert(sw_comp.structural_hash()).second) {
+                seed_composites.push_back(std::move(sw_comp));
+            }
+        }
+        if (!seed_composites.empty() && !timer.expired(1.5)) {
+            const double g_sec =
+                (std::max)(2.0, (timer.remaining_sec() - (std::min)(phase4_reserve, timer.remaining_sec() * 0.5)) * 0.6);
+            const double t0 = timer.elapsed_sec();
+            const std::vector<CandidateRunResult> g_res = evaluate_candidates_batch(
+                pipeline, seed_composites, dag, target, hw, options,
+                /*collect_profile_counters=*/false, g_sec);
+            record_batch_eval_summary(
+                dlog, "groups_grafted_seeds", static_cast<int>(seed_composites.size()),
+                g_sec, timer.elapsed_sec() - t0, g_res);
+            record_whole_batch(seed_composites, g_res);
+        }
+    }
+    if (dlog != nullptr) {
+        dlog->record_phase("phase3g_isolated_and_seeds", timer.elapsed_sec() - t_g0, timer);
+    }
+
+    // Step 3G-b: Iterative group merging + per-edge gather `SplitCone` + `(z, c)` slice hoisting.
+    const double t_gm = timer.elapsed_sec();
+    int merge_rounds = 0;
+    for (int pass = 0; pass < 2 && !timer.expired(phase4_reserve + 1.0); ++pass) {
+        std::vector<ScheduleTree> raw_moves = generate_group_structural_candidates(
+            dag, &trace, out.best_tree, target, hw, options.tuning);
+        std::vector<ScheduleTree> merge_batch;
+        for (ScheduleTree &mv : raw_moves) {
+            if (merge_batch.size() >= 10) {
+                break;
+            }
+            if (out.evaluated_hashes.insert(mv.structural_hash()).second) {
+                merge_batch.push_back(std::move(mv));
+            }
+        }
+        if (merge_batch.empty()) {
+            break;
+        }
+        const double m_sec = (std::max)(1.5, (timer.remaining_sec() - phase4_reserve) * 0.7);
+        const double t0 = timer.elapsed_sec();
+        const std::vector<CandidateRunResult> m_res = evaluate_candidates_batch(
+            pipeline, merge_batch, dag, target, hw, options,
+            /*collect_profile_counters=*/false, m_sec);
+        record_batch_eval_summary(
+            dlog, "groups_merge_round" + std::to_string(pass),
+            static_cast<int>(merge_batch.size()), m_sec, timer.elapsed_sec() - t0, m_res);
+        ++merge_rounds;
+        if (!record_whole_batch(merge_batch, m_res)) {
+            break;
+        }
+    }
+    if (dlog != nullptr) {
+        dlog->record_phase("phase3g_group_merges", timer.elapsed_sec() - t_gm, timer,
+                           "rounds=" + std::to_string(merge_rounds));
+    }
+
+    // Step 3G-c: Populate measured per-group bottleneck profile metrics for Phase 4 & explainer.
+    measure_group_profile_metrics(
+        pipeline, dag, out.best_tree, target, hw, options, timer,
+        /*reserve_sec=*/2.5, total_evals, best_profile_metrics, dlog);
+
+    return out;
+}
+
 }  // namespace
 
 // -----------------------------------------------------------------------------
@@ -4004,7 +4306,7 @@ std::string format_summary_comment(double best_wall_ns,
 
 EquivalenceResult verify_numerical_equivalence(const Pipeline &reference_pipeline,
                                                const ScheduleTree &candidate,
-                                               const DAGInfo &dag,
+                                               const FuncGraphInfo &dag,
                                                const Target &target,
                                                const Options &options) {
     EquivalenceResult result;
@@ -4106,7 +4408,7 @@ EquivalenceResult verify_numerical_equivalence(const Pipeline &reference_pipelin
 }
 
 ScheduleTree run_tournament_and_refinement(const Pipeline &pipeline,
-                                           const DAGInfo &dag,
+                                           const FuncGraphInfo &dag,
                                            const TraceReport &trace,
                                            const Target &target,
                                            const HardwareProfile &hw,
@@ -4200,63 +4502,81 @@ ScheduleTree run_tournament_and_refinement(const Pipeline &pipeline,
         return roofline_winner;
     }
 
-    // Phase 3: Simultaneous Subgraph Tournament, Skew Standalone Fallback, and Finalist Grafting.
-    std::vector<std::vector<SubgraphVariantStats>> all_stats(static_cast<size_t>(num_subgraphs));
-    for (int s = 0; s < num_subgraphs; ++s) {
-        all_stats[static_cast<size_t>(s)].resize(subgraph_pools[static_cast<size_t>(s)].size());
-    }
-
-    std::vector<double> subgraph_sum_ns(static_cast<size_t>(num_subgraphs), 0.0);
-    std::vector<TimedCandidate> phase3_timed;
-    int successful_composite_runs = 0;
-
     const SearchTuningConfig &stune = options.tuning.search;
-    const bool large_multi_sg_dag =
-        (num_subgraphs >= 3 && static_cast<int>(dag.nodes.size()) >= 32);
-    const double eff_reserve_frac =
-        large_multi_sg_dag ?
-            (std::max)(0.56, stune.phase3_reserve_fraction) :
-            ((num_subgraphs > 1) ?
-                 (target.has_gpu_feature() ? (std::max)(0.48, stune.phase3_reserve_fraction) :
-                                             (std::max)(0.42, stune.phase3_reserve_fraction)) :
-                 stune.phase3_reserve_fraction);
-    const double max_res_frac =
-        large_multi_sg_dag ? 0.65 : ((target.has_gpu_feature() && num_subgraphs > 1) ? 0.58 : 0.50);
-    const double min_res_sec =
-        large_multi_sg_dag ?
-            (std::max)(17.0, stune.phase3_min_reserve_sec) :
-            ((num_subgraphs > 1) ? (std::max)(13.0, stune.phase3_min_reserve_sec) : stune.phase3_min_reserve_sec);
-    const double phase3_reserve_sec = (std::min)(options.budget_sec * max_res_frac,
-                                                 (std::max)(options.budget_sec * eff_reserve_frac, min_res_sec));
-
-    const double t_p3a = timer.elapsed_sec();
-    run_subgraph_tournament(pipeline, dag, subgraphs, subgraph_pools, target, hw, options,
-                            timer, phase3_reserve_sec, surrogate, all_stats,
-                            subgraph_sum_ns, phase3_timed, successful_composite_runs, total_evals, decision_log);
-    if (decision_log != nullptr) {
-        decision_log->record_phase("phase3a_composite_tournament", timer.elapsed_sec() - t_p3a, timer,
-                                   "ok_rounds=" + std::to_string(successful_composite_runs));
-    }
-
-    const double t_p3b = timer.elapsed_sec();
-    run_skew_standalone_fallback(pipeline, dag, subgraphs, subgraph_pools, target, hw, options,
-                                 timer, phase3_reserve_sec, surrogate, all_stats, subgraph_sum_ns,
-                                 successful_composite_runs, total_evals, decision_log);
-    if (decision_log != nullptr) {
-        decision_log->record_phase("phase3b_isolated_subgraphs", timer.elapsed_sec() - t_p3b, timer);
-    }
-
     std::map<std::string, FuncProfileMetrics> best_profile_metrics;
-    const std::vector<std::vector<int>> ranked_orders = select_best_subgraph_variants(
-        dag, subgraphs, subgraph_pools, all_stats, seed_state.seed_metrics, best_profile_metrics, decision_log);
+    FinalistSelectionResult finalists;
 
-    const double t_p3c = timer.elapsed_sec();
-    FinalistSelectionResult finalists = evaluate_grafted_finalists(
-        pipeline, dag, subgraphs, subgraph_pools, ranked_orders, all_stats,
-        seed_state.baseline, eff_mode, seed_state.seed_wall_ns, phase3_timed,
-        target, hw, options, timer, total_evals, best_profile_metrics, surrogate, decision_log);
-    if (decision_log != nullptr) {
-        decision_log->record_phase("phase3c_grafted_finalists", timer.elapsed_sec() - t_p3c, timer);
+    if (stune.engine == SearchEngine::Groups) {
+        finalists = run_groups_engine_phase3(
+            pipeline, dag, trace, subgraphs, subgraph_pools,
+            seed_state.baseline, eff_mode, seed_state.seed_wall_ns, seed_ptr,
+            target, hw, options, timer, total_evals, best_profile_metrics,
+            surrogate, decision_log);
+    } else {
+        // Phase 3: Simultaneous Subgraph Tournament, Skew Standalone Fallback, and Finalist Grafting.
+        std::vector<std::vector<SubgraphVariantStats>> all_stats(static_cast<size_t>(num_subgraphs));
+        for (int s = 0; s < num_subgraphs; ++s) {
+            all_stats[static_cast<size_t>(s)].resize(subgraph_pools[static_cast<size_t>(s)].size());
+        }
+
+        std::vector<double> subgraph_sum_ns(static_cast<size_t>(num_subgraphs), 0.0);
+        std::vector<TimedCandidate> phase3_timed;
+        int successful_composite_runs = 0;
+
+        const bool large_multi_sg_dag =
+            (num_subgraphs >= 3 && static_cast<int>(dag.nodes.size()) >= 32);
+        const double eff_reserve_frac =
+            large_multi_sg_dag ?
+                (std::max)(0.56, stune.phase3_reserve_fraction) :
+                ((num_subgraphs > 1) ?
+                     (target.has_gpu_feature() ? (std::max)(0.48, stune.phase3_reserve_fraction) :
+                                                 (std::max)(0.42, stune.phase3_reserve_fraction)) :
+                     stune.phase3_reserve_fraction);
+        const double max_res_frac =
+            large_multi_sg_dag ? 0.65 : ((target.has_gpu_feature() && num_subgraphs > 1) ? 0.58 : 0.50);
+        const double min_res_sec =
+            large_multi_sg_dag ?
+                (std::max)(17.0, stune.phase3_min_reserve_sec) :
+                ((num_subgraphs > 1) ? (std::max)(13.0, stune.phase3_min_reserve_sec) : stune.phase3_min_reserve_sec);
+        const double phase3_reserve_sec = (std::min)(options.budget_sec * max_res_frac,
+                                                     (std::max)(options.budget_sec * eff_reserve_frac, min_res_sec));
+
+        const double t_p3a = timer.elapsed_sec();
+        run_subgraph_tournament(pipeline, dag, subgraphs, subgraph_pools, target, hw, options,
+                                timer, phase3_reserve_sec, surrogate, all_stats,
+                                subgraph_sum_ns, phase3_timed, successful_composite_runs, total_evals, decision_log);
+        if (decision_log != nullptr) {
+            decision_log->record_phase("phase3a_composite_tournament", timer.elapsed_sec() - t_p3a, timer,
+                                       "ok_rounds=" + std::to_string(successful_composite_runs));
+        }
+
+        const double t_p3b = timer.elapsed_sec();
+        run_skew_standalone_fallback(pipeline, dag, subgraphs, subgraph_pools, target, hw, options,
+                                     timer, phase3_reserve_sec, surrogate, all_stats, subgraph_sum_ns,
+                                     successful_composite_runs, total_evals, decision_log);
+        if (decision_log != nullptr) {
+            decision_log->record_phase("phase3b_isolated_subgraphs", timer.elapsed_sec() - t_p3b, timer);
+        }
+
+        const std::vector<std::vector<int>> ranked_orders = select_best_subgraph_variants(
+            dag, subgraphs, subgraph_pools, all_stats, seed_state.seed_metrics, best_profile_metrics, decision_log);
+
+        const double t_p3c = timer.elapsed_sec();
+        finalists = evaluate_grafted_finalists(
+            pipeline, dag, subgraphs, subgraph_pools, ranked_orders, all_stats,
+            seed_state.baseline, eff_mode, seed_state.seed_wall_ns, phase3_timed,
+            target, hw, options, timer, total_evals, best_profile_metrics, surrogate, decision_log);
+        if (decision_log != nullptr) {
+            decision_log->record_phase("phase3c_grafted_finalists", timer.elapsed_sec() - t_p3c, timer);
+        }
+
+        // When host sampling `Target::Profile` was disabled (GPU, SME2, or >=22-node CPU pipelines),
+        // measure isolated fusion groups so Phase 4 and `ScheduleExplainer` rank real hardware bottlenecks.
+        if (best_profile_metrics.empty() && num_subgraphs >= 2 && !timer.expired(3.5)) {
+            measure_group_profile_metrics(
+                pipeline, dag, finalists.best_tree, target, hw, options, timer,
+                /*reserve_sec=*/3.0, total_evals, best_profile_metrics, decision_log);
+        }
     }
 
     // Phase 4: bottleneck-directed coordinate descent. Rounds repeat around the current best while
@@ -4298,7 +4618,7 @@ ScheduleTree run_tournament_and_refinement(const Pipeline &pipeline,
     // specializations compiled in, next to the measured winner under identical conditions and keep
     // the faster, so no unmeasured post-search transformation can make the result slower.
     ScheduleTree emitted = finalists.best_tree;
-    apply_rule4_hardware_binding_and_legality(emitted, dag, &trace, target, hw, options.tuning.grammar);
+    apply_hardware_binding_and_legality(emitted, dag, &trace, target, hw, options.tuning.grammar);
     synthesize_fast_path_guards(emitted, dag, target, hw, options.tuning.grammar);
     const bool winner_measured = std::isfinite(finalists.best_wall_ns) && finalists.best_wall_ns > 0.0;
     if (!winner_measured) {

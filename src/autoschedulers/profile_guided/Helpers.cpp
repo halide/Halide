@@ -1,4 +1,4 @@
-#include "RuleHelpers.h"
+#include "Helpers.h"
 
 #include <algorithm>
 #include <cmath>
@@ -477,7 +477,7 @@ int64_t total_node_work_ops(const FuncNode &node) {
     return (std::max)(total, node.estimated_root_points);
 }
 
-bool is_pure_input_boundary_wrapper(const DAGInfo &dag,
+bool is_pure_input_boundary_wrapper(const FuncGraphInfo &dag,
                                     const FuncNode &node,
                                     int64_t alu_ops,
                                     int max_ops) {
@@ -537,7 +537,7 @@ bool is_pure_input_boundary_wrapper(const DAGInfo &dag,
     return false;
 }
 
-bool all_outgoing_edges_pointwise(const DAGInfo &dag, const FuncNode &producer) {
+bool all_outgoing_edges_pointwise(const FuncGraphInfo &dag, const FuncNode &producer) {
     for (const std::string &cname : producer.consumers) {
         const FuncNode *cnode = dag.find_node(cname);
         if (!cnode) {
@@ -555,7 +555,7 @@ bool all_outgoing_edges_pointwise(const DAGInfo &dag, const FuncNode &producer) 
     return true;
 }
 
-bool any_outgoing_edge_has_gather(const DAGInfo &dag, const FuncNode &producer) {
+bool any_outgoing_edge_has_gather(const FuncGraphInfo &dag, const FuncNode &producer) {
     for (const std::string &cname : producer.consumers) {
         const FuncNode *cnode = dag.find_node(cname);
         if (!cnode) {
@@ -570,7 +570,7 @@ bool any_outgoing_edge_has_gather(const DAGInfo &dag, const FuncNode &producer) 
     return false;
 }
 
-int64_t max_outgoing_stencil_span(const DAGInfo &dag, const FuncNode &producer, int dim_index) {
+int64_t max_outgoing_stencil_span(const FuncGraphInfo &dag, const FuncNode &producer, int dim_index) {
     int64_t max_span = 1;
     for (const std::string &cname : producer.consumers) {
         const FuncNode *cnode = dag.find_node(cname);
@@ -905,7 +905,7 @@ bool is_parallel_like_annotation(LoopAnnotation a) {
 
 // Collects all non-inlined (consumer_func_index, consumer_stage_index) pairs that
 // transitively read `func_idx` through any ComputeInline intermediates.
-std::vector<std::pair<int, int>> collect_effective_read_sites(const DAGInfo &dag,
+std::vector<std::pair<int, int>> collect_effective_read_sites(const FuncGraphInfo &dag,
                                                               const ScheduleTree &tree,
                                                               int func_idx) {
     std::vector<std::pair<int, int>> sites;
@@ -992,7 +992,7 @@ std::vector<ScopeEntry> longest_common_scope_prefix(const std::vector<std::vecto
     return prefix;
 }
 
-const Subgraph *resolve_subgraph(const DAGInfo &dag, int subgraph_id, Subgraph *fallback_storage) {
+const Subgraph *resolve_subgraph(const FuncGraphInfo &dag, int subgraph_id, Subgraph *fallback_storage) {
     if (subgraph_id >= 0 && static_cast<size_t>(subgraph_id) < dag.subgraphs.size() &&
         dag.subgraphs[subgraph_id].id == subgraph_id) {
         return &dag.subgraphs[subgraph_id];
@@ -1295,7 +1295,7 @@ std::vector<bool> detect_pinned_update_lhs_dims(const FuncNode &producer, size_t
 // Builds an interval `Scope` binding scalar/buffer parameter estimates from `dag` and
 // centering `consumer`'s pure dimensions on interior tiles of width `consumer_box_extents`.
 // Inputs: `dag`, `consumer`, `consumer_box_extents`. Outputs: `Scope<Interval>`. Side effects: none.
-Scope<Interval> build_consumer_box_scope(const DAGInfo &dag,
+Scope<Interval> build_consumer_box_scope(const FuncGraphInfo &dag,
                                          const FuncNode &consumer,
                                          const std::vector<int64_t> &consumer_box_extents) {
     Scope<Interval> scope;
@@ -1393,7 +1393,7 @@ void accumulate_definition_box_required(const Definition &def,
 // simplify to finite constants.
 // Inputs: `dag`, `producer`, `consumer`, `consumer_box_extents`, `fixed_rvar_extents`, `pinned_by_update_lhs`.
 // Side effects: writes `exact_ext_out` on success. Outputs: true if exact box succeeded.
-bool try_compute_exact_box_required(const DAGInfo &dag,
+bool try_compute_exact_box_required(const FuncGraphInfo &dag,
                                     const FuncNode &producer,
                                     const FuncNode &consumer,
                                     const std::vector<int64_t> &consumer_box_extents,
@@ -1499,7 +1499,7 @@ std::vector<int64_t> compute_affine_edge_box_fallback(
 // Inputs: `dag`, `producer`, `consumer`, `consumer_box_extents`.
 // Side effects: sets `*matched_out` (when non-null) to true iff a direct dependency was resolved.
 std::vector<int64_t> compute_direct_producer_box_extents_uncached(
-    const DAGInfo &dag,
+    const FuncGraphInfo &dag,
     const FuncNode &producer,
     const FuncNode &consumer,
     const std::vector<int64_t> &consumer_box_extents,
@@ -1536,7 +1536,7 @@ std::vector<int64_t> compute_direct_producer_box_extents_uncached(
 
 // Memoized `compute_direct_producer_box_extents_uncached` (see `BoxQueryCache`).
 std::vector<int64_t> compute_direct_producer_box_extents(
-    const DAGInfo &dag,
+    const FuncGraphInfo &dag,
     const FuncNode &producer,
     const FuncNode &consumer,
     const std::vector<int64_t> &consumer_box_extents,
@@ -1584,7 +1584,7 @@ std::vector<int64_t> compute_direct_producer_box_extents(
 }
 
 std::vector<int64_t> compute_exact_producer_box_extents(
-    const DAGInfo &dag,
+    const FuncGraphInfo &dag,
     const FuncNode &producer,
     const FuncNode &consumer,
     const std::vector<int64_t> &consumer_box_extents,
@@ -1805,7 +1805,7 @@ int compute_coprime_stride_modulus(const FuncNode &node,
 // compute-neutral there. Folded and explicitly bounded dimensions keep their tails (their footprint
 // must not grow), as do `compute_with` members (loop structures must stay aligned) and user-locked
 // stages. Idempotent.
-void promote_round_up_tails(ScheduleTree &tree, const DAGInfo &dag) {
+void promote_round_up_tails(ScheduleTree &tree, const FuncGraphInfo &dag) {
     std::set<std::string> compute_with_members;
     for (const FuncScheduleSpec &fs : tree.funcs) {
         if (!fs.compute_with_func.empty()) {

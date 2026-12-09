@@ -5,7 +5,8 @@
     "efficiency_cores": 0,
     "smt_threads_per_core": 1,
     "thread_stack_bytes": 524288,
-    "scheduler_policy": "p_cores_only"
+    "scheduler_policy": "p_cores_only",
+    "heterogeneous_perf_cores": true
   },
   "simd": {
     "vector_bits": 128,
@@ -19,7 +20,7 @@
     "l2_bytes_per_core": 8388608,
     "l2_shared_across_cluster": true,
     "cores_per_l2_cluster": 6,
-    "slc_or_l3_bytes": 16777216,
+    "slc_or_l3_bytes": 50331648,
     "cache_line_bytes": 128,
     "tlb_entries": 1024,
     "page_size_bytes": 16384
@@ -35,8 +36,8 @@
     "compute_units": 0,
     "warp_or_simdgroup_width": 32,
     "max_threads_per_threadgroup": 1024,
-    "threadgroup_memory_bytes": 49152,
-    "max_registers_per_thread": 255,
+    "threadgroup_memory_bytes": 32768,
+    "max_registers_per_thread": 128,
     "max_vector_load_bytes": 16,
     "shared_memory_banks": 32,
     "shared_bank_width_bytes": 4

@@ -1,4 +1,4 @@
-#include "RuleReduction.h"
+#include "Reduction.h"
 
 #include "TensorTiler.h"
 
@@ -1600,15 +1600,15 @@ void apply_cpu_associative_reduction_stage(StageScheduleSpec &st,
 
 }  // namespace
 
-void apply_rule3_rdom_decomposition(FuncScheduleSpec &spec,
-                                    const FuncNode &node,
-                                    const TraceReport *trace,
-                                    const Target &target,
-                                    const HardwareProfile &hw,
-                                    const CPUCandidateConfig &cpu_cfg,
-                                    const GPUCandidateConfig &gpu_cfg,
-                                    const GrammarTuningConfig &gtune,
-                                    const std::vector<int64_t> *compute_box_extents) {
+void apply_rdom_decomposition(FuncScheduleSpec &spec,
+                              const FuncNode &node,
+                              const TraceReport *trace,
+                              const Target &target,
+                              const HardwareProfile &hw,
+                              const CPUCandidateConfig &cpu_cfg,
+                              const GPUCandidateConfig &gpu_cfg,
+                              const GrammarTuningConfig &gtune,
+                              const std::vector<int64_t> *compute_box_extents) {
     if (is_extern_func(node) || spec.placement == PlacementKind::ComputeInline) {
         return;
     }

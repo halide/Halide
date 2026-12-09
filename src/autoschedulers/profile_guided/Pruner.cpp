@@ -1,8 +1,8 @@
-#include "AnalyticalPruner.h"
+#include "Pruner.h"
 
 #include "ASLog.h"
-#include "RuleGenerator.h"
-#include "RuleHelpers.h"
+#include "Candidates.h"
+#include "Helpers.h"
 
 #include <algorithm>
 #include <cmath>
@@ -148,7 +148,7 @@ bool target_uses_gpu(const Target &target) {
 // Returns true when `target` has GPU features or any Func in `sg` binds GPU loops/shared memory.
 bool candidate_uses_gpu(const ScheduleTree &candidate,
                         const Subgraph &sg,
-                        const DAGInfo &dag,
+                        const FuncGraphInfo &dag,
                         const Target &target) {
     if (target_uses_gpu(target)) {
         return true;
@@ -411,7 +411,7 @@ struct PropagatedTileBox {
 
 // Computes the required producer box `(nx, ny, full_box)` in `prod_node` to evaluate `cons_box`
 // in `cons_node` (with optional `fixed_rvar_extents` when attached inside a consumer `RVar` loop).
-PropagatedTileBox propagate_tile_across_edge(const DAGInfo &dag,
+PropagatedTileBox propagate_tile_across_edge(const FuncGraphInfo &dag,
                                              uint64_t cons_tx,
                                              uint64_t cons_ty,
                                              const std::vector<int64_t> *cons_full_box,
@@ -504,7 +504,7 @@ struct SubgraphFootprintPlan {
 // `ComputeRoot` host Func index in `dag`. Pure function.
 int resolve_root_host_index(int start_idx,
                             const ScheduleTree &candidate,
-                            const DAGInfo &dag) {
+                            const FuncGraphInfo &dag) {
     int curr = start_idx;
     for (size_t hop = 0; hop <= dag.nodes.size(); ++hop) {
         if (curr < 0 || static_cast<size_t>(curr) >= dag.nodes.size()) {
@@ -641,7 +641,7 @@ ConsumerTileDemand accumulate_consumer_tile_demands(const FuncNode &node,
                                                     const FuncScheduleSpec *prod_spec,
                                                     const PerFuncFootprint &fp,
                                                     const ScheduleTree &candidate,
-                                                    const DAGInfo &dag,
+                                                    const FuncGraphInfo &dag,
                                                     const std::unordered_set<int> &sg_set,
                                                     const SubgraphFootprintPlan &plan) {
     const uint64_t w = dim_extent_u64(node, 0);
@@ -740,7 +740,7 @@ struct HostTileAnchor {
 // for a nested `ComputeAt` or `StoreAtComputeAt` producer `fp`. Pure function.
 HostTileAnchor resolve_host_tile_anchor(const PerFuncFootprint &fp,
                                         const ScheduleTree &candidate,
-                                        const DAGInfo &dag,
+                                        const FuncGraphInfo &dag,
                                         const SubgraphFootprintPlan &plan) {
     HostTileAnchor anchor;
     anchor.tx = fp.tile_x;
@@ -965,7 +965,7 @@ void populate_compute_at_footprint(const FuncNode &node,
 // Propagates tile halos, sliding-window ring buffer sizes, and recompute multipliers in
 // reverse topological order (consumers -> producers) across `sg`. Pure function.
 SubgraphFootprintPlan compute_subgraph_footprints(const ScheduleTree &candidate,
-                                                  const DAGInfo &dag,
+                                                  const FuncGraphInfo &dag,
                                                   const TraceReport &trace,
                                                   const Subgraph &sg,
                                                   const HardwareProfile &hw) {
@@ -1139,7 +1139,7 @@ void collect_active_read_leaves(int consumer_idx,
                                 uint64_t curr_tx,
                                 uint64_t curr_ty,
                                 const ScheduleTree &candidate,
-                                const DAGInfo &dag,
+                                const FuncGraphInfo &dag,
                                 std::map<int, std::pair<uint64_t, uint64_t>> *leaf_boxes,
                                 uint64_t *external_input_tile_bytes,
                                 std::unordered_set<int> *visited) {
@@ -1202,7 +1202,7 @@ uint64_t compute_root_inner_l1_bytes(int root_idx,
                                      uint64_t eval_tx,
                                      uint64_t eval_ty,
                                      const ScheduleTree &candidate,
-                                     const DAGInfo &dag,
+                                     const FuncGraphInfo &dag,
                                      const Subgraph &sg,
                                      const SubgraphFootprintPlan &plan) {
     const FuncNode &rnode = dag.nodes[root_idx];
@@ -1299,19 +1299,60 @@ bool check_gpu_func_threadgroup_cap(const FuncNode &node,
 
 // Enforces Equation 1 on GPU candidates: threadgroup thread-count bound and per-kernel
 // `GPUShared` memory bound, while annotating `spec->est_l1_bytes`.
-bool evaluate_rule1_gpu(ScheduleTree &candidate,
-                        const DAGInfo &dag,
-                        const Subgraph &sg,
-                        const SubgraphFootprintPlan &plan,
-                        const HardwareProfile &hw,
-                        std::string *reject_reason) {
+bool evaluate_gpu_shared_working_set(ScheduleTree &candidate,
+                                     const FuncGraphInfo &dag,
+                                     const Subgraph &sg,
+                                     const SubgraphFootprintPlan &plan,
+                                     const HardwareProfile &hw,
+                                     std::string *reject_reason) {
     const uint64_t shared_limit = hw.gpu.threadgroup_memory_bytes > 0 ?
                                       hw.gpu.threadgroup_memory_bytes :
                                       49152ULL;
     const uint64_t max_threads = static_cast<uint64_t>(
         hw.gpu.max_threads_per_threadgroup > 0 ? hw.gpu.max_threads_per_threadgroup : 1024);
 
-    std::map<int, uint64_t> shared_bytes_per_kernel;
+    const int total_nodes = static_cast<int>(dag.nodes.size());
+    std::map<int, std::vector<uint64_t>> live_shared_steps_per_kernel;
+    auto add_live_shared = [&](int kernel_idx, int birth_step, int death_step, uint64_t bytes) {
+        if (bytes == 0 || total_nodes <= 0) {
+            return;
+        }
+        const uint64_t aligned = (bytes + 15ULL) & ~uint64_t{15};
+        auto &steps = live_shared_steps_per_kernel[kernel_idx];
+        if (steps.empty()) {
+            steps.assign(static_cast<size_t>(total_nodes), 0);
+        }
+        const int lo = std::clamp((std::min)(birth_step, death_step), 0, total_nodes - 1);
+        const int hi = std::clamp((std::max)(birth_step, death_step), 0, total_nodes - 1);
+        for (int s = lo; s <= hi; ++s) {
+            steps[static_cast<size_t>(s)] = saturating_add(steps[static_cast<size_t>(s)], aligned);
+        }
+    };
+    auto block_step_in_kernel = [&](int c_idx, int kernel_idx) -> int {
+        int cur = c_idx;
+        for (int hop = 0; hop < 16 && cur >= 0 && cur < total_nodes; ++hop) {
+            if (cur == kernel_idx) {
+                return kernel_idx;
+            }
+            const FuncScheduleSpec *cs = find_spec(candidate, dag.nodes[static_cast<size_t>(cur)]);
+            if (!cs || (cs->placement != PlacementKind::ComputeAt &&
+                        cs->placement != PlacementKind::StoreAtComputeAt)) {
+                return kernel_idx;
+            }
+            if (kernel_idx >= 0 && kernel_idx < total_nodes &&
+                cs->compute_at_func == dag.nodes[static_cast<size_t>(kernel_idx)].name &&
+                cs->memory_type == MemoryType::GPUShared) {
+                return cur;
+            }
+            const FuncNode *hn = dag.find_node(cs->compute_at_func);
+            if (!hn) {
+                return kernel_idx;
+            }
+            cur = hn->topo_index;
+        }
+        return kernel_idx;
+    };
+
     for (int f_idx : sg.func_indices) {
         const FuncNode &node = dag.nodes[f_idx];
         FuncScheduleSpec *spec = find_spec(candidate, node);
@@ -1330,13 +1371,23 @@ bool evaluate_rule1_gpu(ScheduleTree &candidate,
                 (vn.memory_type == MemoryType::GPUShared ||
                  vn.memory_type == MemoryType::GPUSharedAsync)) {
                 int cons_kernel = fp.root_host_idx;
-                if (!vn.consumer_funcs.empty()) {
+                int birth = f_idx;
+                int death = cons_kernel >= 0 ? cons_kernel : f_idx;
+                if (const FuncNode *an = dag.find_node(vn.effective_anchor_func())) {
+                    cons_kernel = resolve_root_host_index(an->topo_index, candidate, dag);
+                    birth = (spec->placement == PlacementKind::ComputeInline ||
+                             spec->placement == PlacementKind::ComputeRoot) ?
+                                an->topo_index :
+                                f_idx;
+                    death = block_step_in_kernel(an->topo_index, cons_kernel);
+                } else if (!vn.consumer_funcs.empty()) {
                     if (const FuncNode *cn = dag.find_node(vn.consumer_funcs[0])) {
                         cons_kernel = resolve_root_host_index(cn->topo_index, candidate, dag);
+                        birth = block_step_in_kernel(cn->topo_index, cons_kernel);
+                        death = birth;
                     }
                 }
-                shared_bytes_per_kernel[cons_kernel] =
-                    saturating_add(shared_bytes_per_kernel[cons_kernel], vn.est_bytes);
+                add_live_shared(cons_kernel, birth, death, vn.est_bytes);
             }
         }
 
@@ -1348,8 +1399,13 @@ bool evaluate_rule1_gpu(ScheduleTree &candidate,
                     saturating_mul(saturating_mul(fp.req_tx, fp.req_ty),
                                    saturating_mul(extra_dims_extent_u64(node), bytes_per_point_u64(node)));
             spec->est_l1_bytes = shmem;
-            shared_bytes_per_kernel[fp.root_host_idx] =
-                saturating_add(shared_bytes_per_kernel[fp.root_host_idx], shmem);
+            int death_step = f_idx;
+            for (const auto &[c_idx, _] : collect_effective_read_sites(dag, candidate, f_idx)) {
+                if (resolve_root_host_index(c_idx, candidate, dag) == fp.root_host_idx) {
+                    death_step = (std::max)(death_step, block_step_in_kernel(c_idx, fp.root_host_idx));
+                }
+            }
+            add_live_shared(fp.root_host_idx, f_idx, death_step, shmem);
         } else if (spec->placement == PlacementKind::ComputeRoot) {
             spec->est_l1_bytes =
                 compute_root_inner_l1_bytes(f_idx, fp.tile_x, fp.tile_y, candidate, dag, sg, plan);
@@ -1358,7 +1414,11 @@ bool evaluate_rule1_gpu(ScheduleTree &candidate,
         }
     }
 
-    for (const auto &[kernel_idx, total_shared] : shared_bytes_per_kernel) {
+    for (const auto &[kernel_idx, steps] : live_shared_steps_per_kernel) {
+        uint64_t total_shared = 0;
+        for (uint64_t v : steps) {
+            total_shared = (std::max)(total_shared, v);
+        }
         if (total_shared > shared_limit) {
             const std::string kname =
                 (kernel_idx >= 0 && static_cast<size_t>(kernel_idx) < dag.nodes.size()) ?
@@ -1378,13 +1438,13 @@ bool evaluate_rule1_gpu(ScheduleTree &candidate,
 // Enforces Equation 1 on CPU candidates: Stack allocation cap, inner `xo` subtile L1D cap,
 // and `ComputeRoot` inner scanline/unrolled-row working-set cap (with single-row soft grace),
 // while annotating `spec->est_l1_bytes`.
-bool evaluate_rule1_cpu(ScheduleTree &candidate,
-                        const DAGInfo &dag,
-                        const Subgraph &sg,
-                        const SubgraphFootprintPlan &plan,
-                        const HardwareProfile &hw,
-                        std::string *reject_reason,
-                        const PrunerTuningConfig &ptune) {
+bool evaluate_cpu_l1_working_set(ScheduleTree &candidate,
+                                 const FuncGraphInfo &dag,
+                                 const Subgraph &sg,
+                                 const SubgraphFootprintPlan &plan,
+                                 const HardwareProfile &hw,
+                                 std::string *reject_reason,
+                                 const PrunerTuningConfig &ptune) {
     const uint64_t l1d_bytes = hw.cache_hierarchy.l1d_bytes_per_core > 0 ?
                                    hw.cache_hierarchy.l1d_bytes_per_core :
                                    32768ULL;
@@ -1469,18 +1529,18 @@ bool evaluate_rule1_cpu(ScheduleTree &candidate,
 }
 
 // Equation 1: L1D (CPU) / Shared-Memory & Threadgroup (GPU) Inner Working-Set Cap.
-bool evaluate_rule1_l1_and_gpu_shared(ScheduleTree &candidate,
-                                      const DAGInfo &dag,
-                                      const Subgraph &sg,
-                                      const SubgraphFootprintPlan &plan,
-                                      const HardwareProfile &hw,
-                                      bool is_gpu,
-                                      std::string *reject_reason,
-                                      const PrunerTuningConfig &ptune = PrunerTuningConfig{}) {
+bool evaluate_l1_and_gpu_shared(ScheduleTree &candidate,
+                                const FuncGraphInfo &dag,
+                                const Subgraph &sg,
+                                const SubgraphFootprintPlan &plan,
+                                const HardwareProfile &hw,
+                                bool is_gpu,
+                                std::string *reject_reason,
+                                const PrunerTuningConfig &ptune = PrunerTuningConfig{}) {
     if (is_gpu) {
-        return evaluate_rule1_gpu(candidate, dag, sg, plan, hw, reject_reason);
+        return evaluate_gpu_shared_working_set(candidate, dag, sg, plan, hw, reject_reason);
     }
-    return evaluate_rule1_cpu(candidate, dag, sg, plan, hw, reject_reason, ptune);
+    return evaluate_cpu_l1_working_set(candidate, dag, sg, plan, hw, reject_reason, ptune);
 }
 
 // Estimates the product of outer parallel (CPU) or `GPUBlock` (GPU) loop trip counts on
@@ -1533,7 +1593,7 @@ struct SubgraphL2Accounting {
 // Annotates `est_l2_bytes` on non-root Funcs in `sg` and aggregates per-root nested L2/heap
 // footprints plus total `ComputeRoot` and `.rfactor()` buffer allocations.
 SubgraphL2Accounting accumulate_subgraph_l2_footprints(ScheduleTree &candidate,
-                                                       const DAGInfo &dag,
+                                                       const FuncGraphInfo &dag,
                                                        const Subgraph &sg,
                                                        const SubgraphFootprintPlan &plan,
                                                        bool is_gpu) {
@@ -1586,15 +1646,15 @@ SubgraphL2Accounting accumulate_subgraph_l2_footprints(ScheduleTree &candidate,
 // Equation 2: Cluster-Shared L2 Line/Tile-Buffer Cap & Peak Memory Limit.
 // Annotates `est_l2_bytes` on `ComputeRoot` Funcs and rejects schedules exceeding per-thread
 // shared-L2 capacity or `memory_limit_bytes` (when > 0).
-bool evaluate_rule2_l2_and_memory_limit(ScheduleTree &candidate,
-                                        const DAGInfo &dag,
-                                        const Subgraph &sg,
-                                        const SubgraphFootprintPlan &plan,
-                                        const HardwareProfile &hw,
-                                        bool is_gpu,
-                                        uint64_t memory_limit_bytes,
-                                        std::string *reject_reason,
-                                        const PrunerTuningConfig &ptune = PrunerTuningConfig{}) {
+bool evaluate_l2_and_memory_limit(ScheduleTree &candidate,
+                                  const FuncGraphInfo &dag,
+                                  const Subgraph &sg,
+                                  const SubgraphFootprintPlan &plan,
+                                  const HardwareProfile &hw,
+                                  bool is_gpu,
+                                  uint64_t memory_limit_bytes,
+                                  std::string *reject_reason,
+                                  const PrunerTuningConfig &ptune = PrunerTuningConfig{}) {
     const int smt = (std::max)(1, hw.core_topology.smt_threads_per_core);
     const int cluster_cores = hw.cache_hierarchy.l2_shared_across_cluster ?
                                   (std::max)(1, hw.cache_hierarchy.cores_per_l2_cluster) :
@@ -1748,7 +1808,7 @@ PlanePageSpec build_buffer_plane_spec(const FuncNode &buf_node,
 // has no internal Func producers. Pure function.
 uint64_t compute_external_input_tlb_pages(const FuncNode &rnode,
                                           const FuncScheduleSpec &rspec,
-                                          const DAGInfo &dag,
+                                          const FuncGraphInfo &dag,
                                           uint64_t eval_tx,
                                           uint64_t eval_ty,
                                           bool host_has_reduction,
@@ -1814,7 +1874,7 @@ uint64_t compute_root_active_tlb_pages(int root_idx,
                                        uint64_t eval_tx,
                                        uint64_t eval_ty,
                                        const ScheduleTree &candidate,
-                                       const DAGInfo &dag,
+                                       const FuncGraphInfo &dag,
                                        const Subgraph &sg,
                                        const SubgraphFootprintPlan &plan,
                                        uint64_t page_size_bytes) {
@@ -1874,7 +1934,7 @@ uint64_t compute_root_active_tlb_pages(int root_idx,
 
 // Annotates `est_tlb_pages` on every Func in `sg` from `plan`. Mutates `candidate` in place.
 void annotate_subgraph_tlb_pages(ScheduleTree &candidate,
-                                 const DAGInfo &dag,
+                                 const FuncGraphInfo &dag,
                                  const Subgraph &sg,
                                  const SubgraphFootprintPlan &plan,
                                  uint64_t page_size_bytes) {
@@ -1949,7 +2009,7 @@ bool update_split_factor_for_dim(FuncScheduleSpec &spec,
 
 // Hoists a planar channel variable (`d == 2`) to outermost position in `reorder_vars` across
 // stages of `spec` to cut active TLB planes per tile.
-// Intent & outcome: When `RuleTiling` splits a small channel axis at full extent `(co, ci, c_ext)`
+// Intent & outcome: When `Tiling` splits a small channel axis at full extent `(co, ci, c_ext)`
 // for inner unrolling, the channel stays innermost and multiplies active TLB pages by `c_ext`.
 // Lifting either an unsplit/unfused channel or a trivial full-extent channel split to the outermost
 // loop reduces active planar TLB pages by `c_ext`x while preserving the spatial tile shape.
@@ -2181,7 +2241,7 @@ bool try_halve_y_tile_for_tlb(int f_idx,
                               FuncScheduleSpec &spec,
                               const FuncNode &node,
                               ScheduleTree &candidate,
-                              const DAGInfo &dag,
+                              const FuncGraphInfo &dag,
                               const TraceReport &trace,
                               const Subgraph &sg,
                               const HardwareProfile &hw,
@@ -2227,16 +2287,16 @@ bool try_halve_y_tile_for_tlb(int f_idx,
 // Equation 3: Span-Aware TLB Page Thrashing Guard (with In-Place Strip/Channel Repair).
 // Annotates `est_tlb_pages` on `sg` and attempts Y-halving, channel hoisting, and X-strip
 // splitting on CPU `ComputeRoot` stages exceeding `tlb_utilization_cap * tlb_entries`.
-bool evaluate_and_repair_rule3_tlb_pages(ScheduleTree &candidate,
-                                         const DAGInfo &dag,
-                                         const Subgraph &sg,
-                                         SubgraphFootprintPlan &plan,
-                                         const TraceReport &trace,
-                                         const HardwareProfile &hw,
-                                         bool is_gpu,
-                                         bool *repaired_tlb,
-                                         std::string *reject_reason,
-                                         const PrunerTuningConfig &ptune = PrunerTuningConfig{}) {
+bool evaluate_and_repair_tlb_pages(ScheduleTree &candidate,
+                                   const FuncGraphInfo &dag,
+                                   const Subgraph &sg,
+                                   SubgraphFootprintPlan &plan,
+                                   const TraceReport &trace,
+                                   const HardwareProfile &hw,
+                                   bool is_gpu,
+                                   bool *repaired_tlb,
+                                   std::string *reject_reason,
+                                   const PrunerTuningConfig &ptune = PrunerTuningConfig{}) {
     const uint64_t page_size = static_cast<uint64_t>(
         hw.cache_hierarchy.page_size_bytes > 0 ? hw.cache_hierarchy.page_size_bytes : 4096);
     const uint64_t tlb_entries = static_cast<uint64_t>(
@@ -2315,7 +2375,7 @@ bool evaluate_and_repair_rule3_tlb_pages(ScheduleTree &candidate,
                 const auto &dbg_fp = plan.by_func.at(f_idx);
                 collect_active_read_leaves(f_idx, dbg_fp.tile_x, dbg_fp.tile_y, candidate, dag,
                                            &dbg_leaves, &dbg_ext, &dbg_vis);
-                aslog(2) << "ProfileGuided [Rule3]: " << *reject_reason
+                aslog(2) << "ProfileGuided [Pruner]: " << *reject_reason
                          << " (tx=" << dbg_fp.tile_x << ", ty=" << dbg_fp.tile_y
                          << ", leaves=" << dbg_leaves.size() << ")\n";
                 for (const auto &[lp, lb] : dbg_leaves) {
@@ -2341,7 +2401,7 @@ bool evaluate_and_repair_rule3_tlb_pages(ScheduleTree &candidate,
 // (bounded to depth 8). Pure function.
 int64_t sum_inlined_loads(const FuncNode &node,
                           const ScheduleTree &candidate,
-                          const DAGInfo &dag,
+                          const FuncGraphInfo &dag,
                           int depth = 0) {
     if (depth > 8) {
         return 0;
@@ -2406,7 +2466,7 @@ StageUnrollFactors compute_stage_unroll_factors(const FuncNode &node,
 
 // Verifies stage `s` of `node` stays within vector/thread live-SSA register pressure and RDom
 // unroll bounds. Writes `reject_reason` and returns false on violation.
-bool check_stage_register_unroll_cap(const DAGInfo &dag,
+bool check_stage_register_unroll_cap(const FuncGraphInfo &dag,
                                      const FuncNode &node,
                                      const FuncScheduleSpec &spec,
                                      size_t s,
@@ -2489,13 +2549,13 @@ bool check_stage_register_unroll_cap(const DAGInfo &dag,
 }
 
 // Equation 4: Vector / Thread Register Pressure Unroll Cap.
-bool evaluate_rule4_register_unroll_cap(const ScheduleTree &candidate,
-                                        const DAGInfo &dag,
-                                        const Subgraph &sg,
-                                        const HardwareProfile &hw,
-                                        bool is_gpu,
-                                        std::string *reject_reason,
-                                        const PrunerTuningConfig &ptune = PrunerTuningConfig{}) {
+bool evaluate_register_unroll_cap(const ScheduleTree &candidate,
+                                  const FuncGraphInfo &dag,
+                                  const Subgraph &sg,
+                                  const HardwareProfile &hw,
+                                  bool is_gpu,
+                                  std::string *reject_reason,
+                                  const PrunerTuningConfig &ptune = PrunerTuningConfig{}) {
     const int cpu_vec_regs = (std::max)(1, hw.simd.num_vector_registers);
     const int gpu_thread_regs = hw.gpu.max_registers_per_thread > 0 ?
                                     (std::min)(96, hw.gpu.max_registers_per_thread) :
@@ -2613,7 +2673,7 @@ double compute_stage0_simd_penalty(const FuncNode &node,
 // Zeroes `est_roofline_ns` on `ComputeInline` Funcs in `sg` and attributes their recomputed
 // FLOPs to their enclosing realized host in `*inlined_flops_into_host`; returns total inline FLOPs.
 double accumulate_inlined_host_flops(ScheduleTree &candidate,
-                                     const DAGInfo &dag,
+                                     const FuncGraphInfo &dag,
                                      const TraceReport &trace,
                                      const Subgraph &sg,
                                      const SubgraphFootprintPlan &plan,
@@ -2648,7 +2708,7 @@ double accumulate_inlined_host_flops(ScheduleTree &candidate,
 
 // Estimates external input buffer DRAM bytes read by a `ComputeRoot` stage `node` that has no
 // internal Func producers, bounded to `16x` output bytes to guard unestimated huge inputs.
-uint64_t estimate_external_input_root_bytes(const FuncNode &node, const DAGInfo &dag) {
+uint64_t estimate_external_input_root_bytes(const FuncNode &node, const FuncGraphInfo &dag) {
     uint64_t ext_root_bytes = 0;
     for (const auto &arg : dag.inferred_args) {
         if (!arg.is_input() || !arg.is_buffer()) {
@@ -2679,7 +2739,7 @@ double estimate_root_func_dram_bytes(int f_idx,
                                      const FuncNode &node,
                                      const PerFuncFootprint &fp,
                                      const ScheduleTree &candidate,
-                                     const DAGInfo &dag,
+                                     const FuncGraphInfo &dag,
                                      const std::unordered_set<int> &sg_set,
                                      bool is_gpu) {
     double func_dram_bytes = static_cast<double>(estimated_root_bytes_u64(node));
@@ -2782,6 +2842,7 @@ double estimate_root_imbalance_and_launch_ns(const FuncNode &node,
                                              double ideal_func_ns,
                                              uint64_t target_parallel_units,
                                              bool is_gpu,
+                                             const HardwareProfile &hw,
                                              const PrunerTuningConfig &ptune) {
     const uint64_t trips = estimate_parallel_trips(node, spec, fp.tile_x, fp.tile_y, is_gpu);
     const bool tiny_serial_table =
@@ -2798,26 +2859,31 @@ double estimate_root_imbalance_and_launch_ns(const FuncNode &node,
     }
 
     const double launch_overhead_ns =
-        is_gpu ? ptune.gpu_kernel_launch_ns :
+        is_gpu ? (hw.memory_system.gpu_launch_ns > 0.0 ? hw.memory_system.gpu_launch_ns : ptune.gpu_kernel_launch_ns) :
                  (trips > 1 ? (ptune.cpu_parallel_barrier_ns +
                                ptune.cpu_per_task_dispatch_ns *
                                    (std::min)(static_cast<double>(trips), 512.0)) :
                               0.0);
-    return wave_imbalance_ns + launch_overhead_ns;
+    const double alloc_overhead_ns =
+        !node.is_output ?
+            (static_cast<double>((std::max)(int64_t{0}, node.estimated_root_bytes)) *
+             hw.memory_system.alloc_ns_per_byte) :
+            0.0;
+    return wave_imbalance_ns + launch_overhead_ns + alloc_overhead_ns;
 }
 
 // Equation 5: Recompute- & Fanout-Aware Roofline Lower-Bound Latency Scorer.
 // Annotates `est_roofline_ns` on each Func in `sg` and writes total subgraph Roofline
 // lower-bound latency (`max(FLOPs / PeakFLOPs, DRAM / BW_DRAM) + T_imbalance`) to `*roofline_ns_out`.
-void evaluate_rule5_roofline_lower_bound(ScheduleTree &candidate,
-                                         const DAGInfo &dag,
-                                         const TraceReport &trace,
-                                         const Subgraph &sg,
-                                         const SubgraphFootprintPlan &plan,
-                                         const HardwareProfile &hw,
-                                         bool is_gpu,
-                                         double *roofline_ns_out,
-                                         const PrunerTuningConfig &ptune = PrunerTuningConfig{}) {
+void evaluate_roofline_lower_bound(ScheduleTree &candidate,
+                                   const FuncGraphInfo &dag,
+                                   const TraceReport &trace,
+                                   const Subgraph &sg,
+                                   const SubgraphFootprintPlan &plan,
+                                   const HardwareProfile &hw,
+                                   bool is_gpu,
+                                   double *roofline_ns_out,
+                                   const PrunerTuningConfig &ptune = PrunerTuningConfig{}) {
     const double peak_flops_per_ns = (std::max)(1e-3, hw.memory_system.peak_fp32_gflops);
     const double dram_bytes_per_ns = (std::max)(1e-3, hw.memory_system.sustained_dram_bw_gbps);
     const std::unordered_set<int> sg_set(sg.func_indices.begin(), sg.func_indices.end());
@@ -2854,7 +2920,7 @@ void evaluate_rule5_roofline_lower_bound(ScheduleTree &candidate,
         const double func_imbalance_ns =
             (spec->placement == PlacementKind::ComputeRoot) ?
                 estimate_root_imbalance_and_launch_ns(
-                    node, *spec, fp, ideal_func_ns, target_parallel_units, is_gpu, ptune) :
+                    node, *spec, fp, ideal_func_ns, target_parallel_units, is_gpu, hw, ptune) :
                 0.0;
 
         spec->est_roofline_ns = ideal_func_ns + func_imbalance_ns;
@@ -2888,6 +2954,8 @@ struct SubgraphPlacementSummary {
     bool has_compute_with = false;
     bool has_tensor_tile = false;
     bool has_gpu_lanes = false;
+    bool has_self_wrap = false;
+    bool has_sme_streaming = false;
     bool sink_has_2d_tile = false;
     bool sink_has_unroll = false;
     bool sink_has_inner_perm = false;
@@ -2935,7 +3003,7 @@ std::string classify_base_coarse_archetype(const SubgraphPlacementSummary &s, bo
 // Computes coarse strategy archetype and fine per-Func placement signature for diversity-aware
 // candidate selection. Pure function.
 DiversitySignature compute_diversity_signature(const ScheduleTree &candidate,
-                                               const DAGInfo &dag,
+                                               const FuncGraphInfo &dag,
                                                const Subgraph &sg,
                                                bool is_gpu) {
     const std::unordered_set<int> cut_sinks(sg.root_cut_func_indices.begin(),
@@ -2967,12 +3035,15 @@ DiversitySignature compute_diversity_signature(const ScheduleTree &candidate,
                 if (!vn.compute_with_peer_func.empty()) {
                     summary.has_compute_with = true;
                 }
+            } else if (vn.kind == VirtualNodeKind::SelfWrapRoot) {
+                summary.has_self_wrap = true;
             }
         }
         fine << static_cast<int>(spec->placement) << ':'
              << static_cast<int>(spec->memory_type) << ':'
              << (spec->fold_storage.has_value() ? 1 : 0) << ':'
              << spec->unroll_factor << ':'
+             << (summary.has_self_wrap ? 1 : 0) << ':'
              << wrap_mem << ';';
 
         summary.max_reg_unroll = (std::max)(summary.max_reg_unroll, spec->unroll_factor);
@@ -2988,6 +3059,9 @@ DiversitySignature compute_diversity_signature(const ScheduleTree &candidate,
             }
             if (st.use_atomic) {
                 summary.has_atomic = true;
+            }
+            if (!st.sme_streaming_var.empty()) {
+                summary.has_sme_streaming = true;
             }
             for (const auto &lb : st.bindings) {
                 if (lb.annotation == LoopAnnotation::GPULane) {
@@ -3067,8 +3141,17 @@ DiversitySignature compute_diversity_signature(const ScheduleTree &candidate,
         }
     }
 
+    if (summary.has_self_wrap) {
+        coarse += "+selfwrap";
+    }
+    if (summary.has_sme_streaming) {
+        coarse += "+sme2";
+    }
+
     fine << "|rf=" << (summary.has_rfactor ? 1 : 0)
          << "|at=" << (summary.has_atomic ? 1 : 0)
+         << "|sw=" << (summary.has_self_wrap ? 1 : 0)
+         << "|sme2=" << (summary.has_sme_streaming ? 1 : 0)
          << "|cw=" << (summary.has_compute_with ? 1 : 0)
          << "|2d=" << (summary.sink_has_2d_tile ? 1 : 0);
 
@@ -3078,7 +3161,7 @@ DiversitySignature compute_diversity_signature(const ScheduleTree &candidate,
 // Checks that all subgraph Func indices are valid, present in `candidate`, and do not inline
 // output, extern, or multi-stage update Funcs. Writes `reject_reason` on failure.
 bool validate_subgraph_specs(const ScheduleTree &candidate,
-                             const DAGInfo &dag,
+                             const FuncGraphInfo &dag,
                              const Subgraph &sg,
                              std::string *reject_reason) {
     for (int f_idx : sg.func_indices) {
@@ -3127,7 +3210,7 @@ std::vector<ScheduleTree> deduplicate_candidates_by_hash(std::vector<ScheduleTre
 std::vector<ScheduleTree> build_soft_bounded_fallback_candidates(
     std::vector<ScheduleTree> &unique_inputs,
     const ScheduleTree *least_violating_rejected,
-    const DAGInfo &dag,
+    const FuncGraphInfo &dag,
     const TraceReport &trace,
     int subgraph_id,
     const Target &target,
@@ -3239,7 +3322,7 @@ std::vector<size_t> select_diverse_top_k_indices(const std::vector<EvaluatedCand
 }  // namespace
 
 PruneDecision evaluate_and_prune_subgraph(ScheduleTree &candidate,
-                                          const DAGInfo &dag,
+                                          const FuncGraphInfo &dag,
                                           const TraceReport &trace,
                                           int subgraph_id,
                                           const Target &target,
@@ -3268,12 +3351,12 @@ PruneDecision evaluate_and_prune_subgraph(ScheduleTree &candidate,
     // complete diagnostic metrics for soft-bound fallback ranking.
     std::string r1_reason;
     std::string r2_reason;
-    const bool r1_ok = evaluate_rule1_l1_and_gpu_shared(
+    const bool r1_ok = evaluate_l1_and_gpu_shared(
         candidate, dag, *sg, plan, hw, is_gpu, &r1_reason, ptune);
-    const bool r2_ok = evaluate_rule2_l2_and_memory_limit(
+    const bool r2_ok = evaluate_l2_and_memory_limit(
         candidate, dag, *sg, plan, hw, is_gpu, memory_limit_bytes, &r2_reason, ptune);
     annotate_subgraph_tlb_pages(candidate, dag, *sg, plan, page_sz);
-    evaluate_rule5_roofline_lower_bound(
+    evaluate_roofline_lower_bound(
         candidate, dag, trace, *sg, plan, hw, is_gpu, &decision.roofline_lower_bound_ns, ptune);
 
     if (!r1_ok) {
@@ -3287,30 +3370,30 @@ PruneDecision evaluate_and_prune_subgraph(ScheduleTree &candidate,
         return decision;
     }
 
-    if (!evaluate_and_repair_rule3_tlb_pages(candidate, dag, *sg, plan, trace, hw, is_gpu,
-                                             &decision.repaired_tlb, &decision.reject_reason, ptune)) {
+    if (!evaluate_and_repair_tlb_pages(candidate, dag, *sg, plan, trace, hw, is_gpu,
+                                       &decision.repaired_tlb, &decision.reject_reason, ptune)) {
         decision.feasible = false;
         return decision;
     }
 
     if (decision.repaired_tlb) {
-        if (!evaluate_rule1_l1_and_gpu_shared(candidate, dag, *sg, plan, hw, is_gpu,
-                                              &decision.reject_reason, ptune) ||
-            !evaluate_rule2_l2_and_memory_limit(candidate, dag, *sg, plan, hw, is_gpu,
-                                                memory_limit_bytes, &decision.reject_reason, ptune)) {
+        if (!evaluate_l1_and_gpu_shared(candidate, dag, *sg, plan, hw, is_gpu,
+                                        &decision.reject_reason, ptune) ||
+            !evaluate_l2_and_memory_limit(candidate, dag, *sg, plan, hw, is_gpu,
+                                          memory_limit_bytes, &decision.reject_reason, ptune)) {
             decision.feasible = false;
             return decision;
         }
     }
 
-    if (!evaluate_rule4_register_unroll_cap(candidate, dag, *sg, hw, is_gpu,
-                                            &decision.reject_reason, ptune)) {
+    if (!evaluate_register_unroll_cap(candidate, dag, *sg, hw, is_gpu,
+                                      &decision.reject_reason, ptune)) {
         decision.feasible = false;
         return decision;
     }
 
     if (decision.repaired_tlb) {
-        evaluate_rule5_roofline_lower_bound(
+        evaluate_roofline_lower_bound(
             candidate, dag, trace, *sg, plan, hw, is_gpu, &decision.roofline_lower_bound_ns, ptune);
     }
 
@@ -3319,7 +3402,7 @@ PruneDecision evaluate_and_prune_subgraph(ScheduleTree &candidate,
 }
 
 std::vector<ScheduleTree> filter_and_rank_candidates(std::vector<ScheduleTree> candidates,
-                                                     const DAGInfo &dag,
+                                                     const FuncGraphInfo &dag,
                                                      const TraceReport &trace,
                                                      int subgraph_id,
                                                      const Target &target,

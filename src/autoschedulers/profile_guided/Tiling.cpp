@@ -1,4 +1,4 @@
-#include "RuleTiling.h"
+#include "Tiling.h"
 
 #include "TensorTiler.h"
 
@@ -834,14 +834,19 @@ void apply_cpu_root_tiling(FuncScheduleSpec &spec,
             }
             const int64_t cur_tasks = ((dy.extent_est + req_ty - 1) / req_ty) * outer_extra_trips;
             const bool exact_2d_wave =
+                (cpu_cfg.lattice_level == DominanceLatticeLevel::SlidingRing ||
+                 !hw.core_topology.heterogeneous_perf_cores) &&
                 (tx_outer_used > 0 && cur_tasks >= eff_threads_y && (cur_tasks % eff_threads_y) == 0);
+            const int64_t slack_mult = hw.core_topology.heterogeneous_perf_cores ? int64_t{4} : int64_t{2};
             const int64_t target_tasks = exact_2d_wave ?
                                              static_cast<int64_t>(eff_threads_y) :
-                                             static_cast<int64_t>(eff_threads_y) * 2;
+                                             static_cast<int64_t>(eff_threads_y) * slack_mult;
             if (cur_tasks < target_tasks &&
                 total_node_work_ops(node) >= target_tasks * gtune.min_parallel_work_ops) {
-                const int64_t max_ty_for_slack = (std::max)(int64_t{16},
-                                                            (dy.extent_est * outer_extra_trips) / (std::max)(int64_t{1}, target_tasks));
+                const int64_t min_ty_floor = hw.core_topology.heterogeneous_perf_cores ? int64_t{8} : int64_t{16};
+                const int64_t max_ty_for_slack =
+                    (std::max)(min_ty_floor,
+                               (dy.extent_est * outer_extra_trips) / (std::max)(int64_t{1}, target_tasks));
                 req_ty = (std::min)(req_ty, static_cast<int>(max_ty_for_slack));
             }
         }
@@ -1009,8 +1014,17 @@ void apply_cpu_root_tiling(FuncScheduleSpec &spec,
     }
 
     const int eff_threads = (std::max)(1, hw.core_topology.effective_threads());
-    const int64_t total_est_ops = total_node_work_ops(node);
-    const bool worthwhile_parallel = (eff_threads > 1) && (total_est_ops >= gtune.min_parallel_work_ops);
+    int64_t stage0_pts = 1;
+    for (const DimBound &db : dims.pure_dims) {
+        stage0_pts = (std::min)(int64_t{1} << 40, stage0_pts * (std::max)(int64_t{1}, db.extent_est));
+    }
+    const StageAnalysis *sa_st0 = find_stage_analysis(node, st.stage_index);
+    const int64_t stage0_ops_per_pt =
+        sa_st0 ? (std::max)(int64_t{1}, sa_st0->ops.total_alu_ops() + sa_st0->ops.loads + sa_st0->ops.stores) :
+                 int64_t{1};
+    const int64_t stage0_est_ops =
+        (stage0_pts > (int64_t{1} << 40) / stage0_ops_per_pt) ? (int64_t{1} << 40) : (stage0_pts * stage0_ops_per_pt);
+    const bool worthwhile_parallel = (eff_threads > 1) && (stage0_est_ops >= gtune.min_parallel_work_ops);
 
     if (worthwhile_parallel && !outer_dims.empty()) {
         int64_t outermost_tasks = 1;
@@ -1154,15 +1168,15 @@ void apply_cpu_nested_tiling(FuncScheduleSpec &spec,
 
 }  // namespace
 
-void apply_rule2_canonical_tiling(FuncScheduleSpec &spec,
-                                  const FuncNode &node,
-                                  const TraceReport *trace,
-                                  const Target &target,
-                                  const HardwareProfile &hw,
-                                  const CPUCandidateConfig &cpu_cfg,
-                                  const GPUCandidateConfig &gpu_cfg,
-                                  const GrammarTuningConfig &gtune,
-                                  const std::vector<int64_t> *compute_box_extents) {
+void apply_canonical_tiling(FuncScheduleSpec &spec,
+                            const FuncNode &node,
+                            const TraceReport *trace,
+                            const Target &target,
+                            const HardwareProfile &hw,
+                            const CPUCandidateConfig &cpu_cfg,
+                            const GPUCandidateConfig &gpu_cfg,
+                            const GrammarTuningConfig &gtune,
+                            const std::vector<int64_t> *compute_box_extents) {
     spec.stages.clear();
     if (is_extern_func(node) || spec.placement == PlacementKind::ComputeInline) {
         return;

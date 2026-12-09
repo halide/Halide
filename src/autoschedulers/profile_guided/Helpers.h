@@ -1,7 +1,7 @@
-#ifndef HALIDE_PROFILE_GUIDED_RULE_HELPERS_H
-#define HALIDE_PROFILE_GUIDED_RULE_HELPERS_H
+#ifndef HALIDE_PROFILE_GUIDED_HELPERS_H
+#define HALIDE_PROFILE_GUIDED_HELPERS_H
 
-#include "DAGAnalyzer.h"
+#include "Analyzer.h"
 #include "HardwareProfile.h"
 #include "ScheduleTree.h"
 #include "TraceAnalyzer.h"
@@ -148,7 +148,7 @@ TailStrategy select_tail_strategy(int stage_index,
 
 // Rewrites compute-neutral `ShiftInwards` tails to `RoundUp` on Funcs whose over-compute cannot
 // widen any pipeline input/output region. Apply only to trees about to be compiled (see definition).
-void promote_round_up_tails(ScheduleTree &tree, const DAGInfo &dag);
+void promote_round_up_tails(ScheduleTree &tree, const FuncGraphInfo &dag);
 
 AssocCheckInfo check_update_associativity(const FuncNode &node, int stage_index);
 std::set<std::string> collect_all_func_var_names(const FuncNode &node, const TraceReport *trace);
@@ -156,23 +156,23 @@ std::string make_unique_var(const std::string &base, std::set<std::string> &used
 
 int64_t total_node_alu_ops(const FuncNode &node);
 int64_t total_node_work_ops(const FuncNode &node);
-bool is_pure_input_boundary_wrapper(const DAGInfo &dag,
+bool is_pure_input_boundary_wrapper(const FuncGraphInfo &dag,
                                     const FuncNode &node,
                                     int64_t alu_ops,
                                     int max_ops = 16);
-bool all_outgoing_edges_pointwise(const DAGInfo &dag, const FuncNode &producer);
-bool any_outgoing_edge_has_gather(const DAGInfo &dag, const FuncNode &producer);
-int64_t max_outgoing_stencil_span(const DAGInfo &dag, const FuncNode &producer, int dim_index);
+bool all_outgoing_edges_pointwise(const FuncGraphInfo &dag, const FuncNode &producer);
+bool any_outgoing_edge_has_gather(const FuncGraphInfo &dag, const FuncNode &producer);
+int64_t max_outgoing_stencil_span(const FuncGraphInfo &dag, const FuncNode &producer, int dim_index);
 
 SimulatedStage simulate_stage_loops(const FuncNode &node,
                                     const TraceReport *trace,
                                     const StageScheduleSpec &spec);
 bool is_parallel_like_annotation(LoopAnnotation a);
-std::vector<std::pair<int, int>> collect_effective_read_sites(const DAGInfo &dag,
+std::vector<std::pair<int, int>> collect_effective_read_sites(const FuncGraphInfo &dag,
                                                               const ScheduleTree &tree,
                                                               int func_idx);
 std::vector<ScopeEntry> longest_common_scope_prefix(const std::vector<std::vector<ScopeEntry>> &paths);
-const Subgraph *resolve_subgraph(const DAGInfo &dag, int subgraph_id, Subgraph *fallback_storage);
+const Subgraph *resolve_subgraph(const FuncGraphInfo &dag, int subgraph_id, Subgraph *fallback_storage);
 
 // Algebraic Spanning Grammar helpers:
 // 1. Live-SSA vector register unroll bound: max(1, floor(reg_cap * num_vec_regs / live_ssa)).
@@ -208,14 +208,14 @@ std::vector<int> synthesize_rfactor_splits(int64_t rvar_extent,
 //    accounting for multi-stage update LHS domains (BoundsInference union invariant) and optional
 //    enclosing consumer `RVar` slice bounds (`fixed_rvar_extents`).
 std::vector<int64_t> compute_direct_producer_box_extents(
-    const DAGInfo &dag,
+    const FuncGraphInfo &dag,
     const FuncNode &producer,
     const FuncNode &consumer,
     const std::vector<int64_t> &consumer_box_extents,
     const std::map<std::string, int64_t> *fixed_rvar_extents = nullptr,
     bool *matched_out = nullptr);
 std::vector<int64_t> compute_exact_producer_box_extents(
-    const DAGInfo &dag,
+    const FuncGraphInfo &dag,
     const FuncNode &producer,
     const FuncNode &consumer,
     const std::vector<int64_t> &consumer_box_extents,
@@ -244,4 +244,4 @@ int compute_coprime_stride_modulus(const FuncNode &node,
 }  // namespace Internal
 }  // namespace Halide
 
-#endif  // HALIDE_PROFILE_GUIDED_RULE_HELPERS_H
+#endif  // HALIDE_PROFILE_GUIDED_HELPERS_H
