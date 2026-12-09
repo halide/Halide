@@ -5,6 +5,7 @@
 add_autoscheduler(
     NAME ProfileGuided
     SOURCES
+    AlgebraUtils.cpp
     Analyzer.cpp
     Candidates.cpp
     DecisionLog.cpp
@@ -56,6 +57,7 @@ target_include_directories(
 
 add_executable(
     halide_profile_guided_worker
+    AlgebraUtils.cpp
     Analyzer.cpp
     Fusion.cpp
     GuardSynthesizer.cpp

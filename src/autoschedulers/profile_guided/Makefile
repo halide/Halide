@@ -19,6 +19,7 @@ CXXFLAGS += -I$(COMMON_DIR) -I$(SRC) -I$(HALIDE_ROOT)/tools
 
 PROFILE_GUIDED_PLUGIN_SRCS = \
 	$(COMMON_DIR)/ASLog.cpp \
+	$(SRC)/AlgebraUtils.cpp \
 	$(SRC)/Analyzer.cpp \
 	$(SRC)/Candidates.cpp \
 	$(SRC)/DecisionLog.cpp \
@@ -62,6 +63,7 @@ PROFILE_GUIDED_PLUGIN_SRCS = \
 
 PROFILE_GUIDED_WORKER_SRCS = \
 	$(COMMON_DIR)/ASLog.cpp \
+	$(SRC)/AlgebraUtils.cpp \
 	$(SRC)/Analyzer.cpp \
 	$(SRC)/Fusion.cpp \
 	$(SRC)/GuardSynthesizer.cpp \

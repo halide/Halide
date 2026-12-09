@@ -61,6 +61,7 @@ add_halide_test(
 # 3. Direct unit tests of PGAS subsystems
 # Every PGAS source except the plugin entry point and the worker main.
 set(PGAS_INTERNAL_SOURCES
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/AlgebraUtils.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Analyzer.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Candidates.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/DecisionLog.cpp
@@ -133,6 +134,7 @@ add_halide_test(
 add_executable(
     profile_guided_test_fuzz
     test_fuzz.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/AlgebraUtils.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Analyzer.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Candidates.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Fusion.cpp

@@ -1,5 +1,6 @@
 #include "ProgramAlgebra.h"
 
+#include "AlgebraUtils.h"
 #include "SaturatingMath.h"
 
 #include <algorithm>
@@ -65,93 +66,6 @@ int count_var_occurrences(const Expr &e, const std::string &var_name) {
     return count;
 }
 
-int expr_node_count_bounded(const Expr &e, int limit) {
-    if (!e.defined()) {
-        return 0;
-    }
-    int count = 0;
-    visit_with(e, [&](auto *self, const auto *op) {
-        if (++count <= limit) {
-            self->visit_base(op);
-        }
-    });
-    return count;
-}
-
-Expr unfold_small_lets_impl(const Expr &e,
-                            const std::map<std::string, Expr> &let_env,
-                            int max_let_nodes) {
-    if (!e.defined()) {
-        return e;
-    }
-    return mutate_with(
-        e,
-        [&](auto *self, const Let *op) -> Expr {
-            Expr new_val = self->mutate(op->value);
-            if (expr_node_count_bounded(new_val, max_let_nodes) <= max_let_nodes) {
-                std::map<std::string, Expr> next_env = let_env;
-                next_env[op->name] = new_val;
-                return unfold_small_lets_impl(op->body, next_env, max_let_nodes);
-            }
-            return Let::make(op->name, new_val, self->mutate(op->body));
-        },
-        [&](auto *, const Variable *op) -> Expr {
-            auto it = let_env.find(op->name);
-            return (it != let_env.end()) ? it->second : Expr(op);
-        });
-}
-
-Expr unfold_small_lets(const Expr &e, int max_let_nodes) {
-    std::map<std::string, Expr> empty_env;
-    return unfold_small_lets_impl(e, empty_env, max_let_nodes);
-}
-
-bool expr_contains_data_load(const Expr &e, Scope<int> &let_load_scope) {
-    if (!e.defined()) {
-        return false;
-    }
-    bool found = false;
-    visit_with(
-        e,
-        [&](auto *, const Let *op) {
-            const bool val_has = expr_contains_data_load(op->value, let_load_scope);
-            ScopedBinding<int> bind(let_load_scope, op->name, val_has ? 1 : 0);
-            if (expr_contains_data_load(op->body, let_load_scope)) {
-                found = true;
-            }
-        },
-        [&](auto *, const Variable *op) {
-            if (let_load_scope.contains(op->name) && let_load_scope.get(op->name) != 0) {
-                found = true;
-            }
-        },
-        [&](auto *self, const Load *op) {
-            found = true;
-            self->visit_base(op);
-        },
-        [&](auto *self, const Call *op) {
-            if (op->call_type == Call::Halide || op->call_type == Call::Image) {
-                found = true;
-            }
-            self->visit_base(op);
-        });
-    return found;
-}
-
-bool expr_uses_any(const Expr &e, const std::set<std::string> &vars) {
-    if (!e.defined() || vars.empty()) {
-        return false;
-    }
-    bool used = false;
-    visit_with(e, [&](auto *self, const Variable *op) {
-        if (vars.count(op->name) > 0) {
-            used = true;
-        }
-        self->visit_base(op);
-    });
-    return used;
-}
-
 void collect_referenced_vars(const Expr &e,
                              const std::map<std::string, int> &var_to_ordinal,
                              std::set<int> &ordinals_out,
@@ -178,7 +92,7 @@ int extract_var_phase_period(const Expr &e, const std::string &var_name, int max
     const std::set<std::string> target_set{var_name};
     int period = 1;
     auto record_m = [&](const Expr &lhs, int64_t m) {
-        if (m >= 2 && m <= max_period && expr_uses_any(lhs, target_set)) {
+        if (m >= 2 && m <= max_period && expr_uses_any_var(lhs, target_set)) {
             const int next = std::lcm(period, static_cast<int>(m));
             if (next <= max_period) {
                 period = next;
@@ -371,7 +285,7 @@ DimRelation analyze_single_dim_relation(const Expr &raw_arg,
     Expr simplified = simplify(unfolded);
 
     Scope<int> let_load_scope;
-    const bool has_load = expr_contains_data_load(unfolded, let_load_scope);
+    const bool has_load = expr_has_data_load(unfolded, let_load_scope);
 
     std::set<int> used_ordinals;
     collect_referenced_vars(simplified, var_to_ordinal, used_ordinals, rel.var_dep_mask);
@@ -475,21 +389,6 @@ DimRelation analyze_single_dim_relation(const Expr &raw_arg,
 
     rel.kind = CoordKind::Monotone;
     return rel;
-}
-
-bool is_transcendental_extern_name(const std::string &name) {
-    static const char *const kPrefixes[] = {
-        "sin_", "cos_", "tan_", "asin_", "acos_", "atan_",
-        "atan2_", "sinh_", "cosh_", "tanh_", "asinh_", "acosh_",
-        "atanh_", "exp_", "log_", "pow_", "sqrt_", "rsqrt_",
-        "hypot_", "erf_", "fast_exp", "fast_log", "fast_pow", "fast_sin",
-        "fast_cos", "halide_exp", "halide_log"};
-    for (const char *prefix : kPrefixes) {
-        if (name.rfind(prefix, 0) == 0 || name == prefix) {
-            return true;
-        }
-    }
-    return false;
 }
 
 void classify_type_op(Type t, int64_t count, OpSpectrum &ops) {
@@ -626,7 +525,7 @@ void accumulate_op_spectrum(const Expr &canonical_expr,
             } else if (op->call_type == Call::PureExtern ||
                        op->call_type == Call::Extern ||
                        op->call_type == Call::ExternCPlusPlus) {
-                if (is_transcendental_extern_name(op->name)) {
+                if (is_transcendental_name(op->name)) {
                     ops.transcendental_ops += 1;
                 } else {
                     classify_type_op(op->type, 2, ops);
@@ -697,7 +596,7 @@ bool match_bilinear_product_operands(const Expr &canonical_rhs,
         if (matched) {
             return;
         }
-        if (expr_uses_any(a, rvar_set) && expr_uses_any(b, rvar_set)) {
+        if (expr_uses_any_var(a, rvar_set) && expr_uses_any_var(b, rvar_set)) {
             lhs_t_out = peel_widening_source_type(a);
             rhs_t_out = peel_widening_source_type(b);
             matched = true;
@@ -1254,7 +1153,7 @@ StageAlgebra analyze_stage_definition(
             visit_with(
                 cv,
                 [&](auto *self, const Select *op) {
-                    if (expr_uses_any(op->condition, pure_set)) {
+                    if (expr_uses_any_var(op->condition, pure_set)) {
                         clamp_found = true;
                         return;
                     }
@@ -1264,7 +1163,7 @@ StageAlgebra analyze_stage_definition(
                     if (op->call_type == Call::Image || op->call_type == Call::Halide) {
                         for (const Expr &a : op->args) {
                             if ((a.as<Min>() || a.as<Max>() || a.as<Select>()) &&
-                                expr_uses_any(a, pure_set)) {
+                                expr_uses_any_var(a, pure_set)) {
                                 clamp_found = true;
                                 return;
                             }
@@ -1317,7 +1216,7 @@ StageAlgebra analyze_stage_definition(
             for (size_t d = 0; d < n_cmp; ++d) {
                 Expr diff = simplify(cs.args[d] - canon_args[d]);
                 if (!is_const_zero(diff) &&
-                    (expr_uses_any(canon_args[d], rvar_set) || expr_uses_any(cs.args[d], rvar_set))) {
+                    (expr_uses_any_var(canon_args[d], rvar_set) || expr_uses_any_var(cs.args[d], rvar_set))) {
                     has_seq_self_dep = true;
                     break;
                 }
@@ -1348,8 +1247,8 @@ StageAlgebra analyze_stage_definition(
         if (is_const(canon_args[d])) {
             continue;
         }
-        if (expr_contains_data_load(canon_args[d], empty_scope) ||
-            (!has_seq_self_dep && any_impure_rvar && expr_uses_any(canon_args[d], rvar_set))) {
+        if (expr_has_data_load(canon_args[d], empty_scope) ||
+            (!has_seq_self_dep && any_impure_rvar && expr_uses_any_var(canon_args[d], rvar_set))) {
             scattered_lhs_dims.push_back(static_cast<int>(d));
         }
     }
@@ -1385,8 +1284,8 @@ StageAlgebra analyze_stage_definition(
         int max_fanout = 1;
         auto count_sel_chain = [&](auto &self_fn, const Expr &cur) -> int {
             const Select *sel = cur.as<Select>();
-            if (!sel || !expr_uses_any(sel->condition, rvar_set) ||
-                expr_uses_any(sel->condition, pure_set)) {
+            if (!sel || !expr_uses_any_var(sel->condition, rvar_set) ||
+                expr_uses_any_var(sel->condition, pure_set)) {
                 return 1;
             }
             return self_fn(self_fn, sel->true_value) + self_fn(self_fn, sel->false_value);
@@ -1396,31 +1295,31 @@ StageAlgebra analyze_stage_definition(
                 cv,
                 [&](auto *self, const Select *op) {
                     max_fanout = std::max(max_fanout, std::min(16, count_sel_chain(count_sel_chain, Expr(op))));
-                    if (!stride1_set.empty() && expr_uses_any(op->condition, rvar_set) &&
-                        !expr_uses_any(op->condition, stride1_set)) {
+                    if (!stride1_set.empty() && expr_uses_any_var(op->condition, rvar_set) &&
+                        !expr_uses_any_var(op->condition, stride1_set)) {
                         alg.branch_folding.has_pure_invariant_rvar_control = true;
                     }
                     self->visit_base(op);
                 },
                 [&](auto *self, const Call *op) {
                     if (op->is_intrinsic(Call::mux) && op->args.size() >= 3 &&
-                        expr_uses_any(op->args[0], rvar_set)) {
-                        if (!expr_uses_any(op->args[0], pure_set)) {
+                        expr_uses_any_var(op->args[0], rvar_set)) {
+                        if (!expr_uses_any_var(op->args[0], pure_set)) {
                             max_fanout = std::max(
                                 max_fanout, std::min(16, static_cast<int>(op->args.size()) - 1));
                         }
-                        if (!stride1_set.empty() && !expr_uses_any(op->args[0], stride1_set)) {
+                        if (!stride1_set.empty() && !expr_uses_any_var(op->args[0], stride1_set)) {
                             alg.branch_folding.has_pure_invariant_rvar_control = true;
                         }
                     }
                     self->visit_base(op);
                 });
         }
-        if (canon_pred.defined() && !is_const_one(canon_pred) && expr_uses_any(canon_pred, rvar_set)) {
-            if (!expr_uses_any(canon_pred, pure_set)) {
+        if (canon_pred.defined() && !is_const_one(canon_pred) && expr_uses_any_var(canon_pred, rvar_set)) {
+            if (!expr_uses_any_var(canon_pred, pure_set)) {
                 max_fanout = std::max(max_fanout, 2);
             }
-            if (!stride1_set.empty() && !expr_uses_any(canon_pred, stride1_set)) {
+            if (!stride1_set.empty() && !expr_uses_any_var(canon_pred, stride1_set)) {
                 alg.branch_folding.has_pure_invariant_rvar_control = true;
             }
         }
@@ -1456,7 +1355,7 @@ StageAlgebra analyze_stage_definition(
             }
             bool uses_rvar = false;
             for (const Expr &a : cs.args) {
-                if (expr_uses_any(a, rvar_set)) {
+                if (expr_uses_any_var(a, rvar_set)) {
                     uses_rvar = true;
                     break;
                 }

@@ -1568,6 +1568,7 @@ $(BIN_DIR)/adams2019_%: $(ROOT_DIR)/test/autoschedulers/adams2019/%.cpp $(TEST_D
 
 PGAS_INTERNAL_TEST_SRCS = \
 	$(SRC_DIR)/autoschedulers/common/ASLog.cpp \
+	$(SRC_DIR)/autoschedulers/profile_guided/AlgebraUtils.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/Analyzer.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/Candidates.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/DecisionLog.cpp \
