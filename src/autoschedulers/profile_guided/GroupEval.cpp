@@ -349,6 +349,70 @@ double sustained_stencil_gops(const Target &target) {
     return gops;
 }
 
+double sustained_dram_bandwidth_gbps(const Target &target, uint64_t llc_bytes) {
+    static std::mutex mutex;
+    static std::map<std::string, double> cache;
+    std::lock_guard<std::mutex> lock(mutex);
+    // Size the two-buffer working set (`8 * n` bytes) well past `llc_bytes` (clamped to 64..256 MB).
+    const uint64_t min_ws_bytes =
+        std::clamp(llc_bytes > 0 ? (llc_bytes * 3ULL) : (128ULL << 20), 64ULL << 20, 256ULL << 20);
+    const int n = static_cast<int>((min_ws_bytes / 8ULL + 4095ULL) & ~uint64_t{4095});
+    const std::string key = target.to_string() + "|n=" + std::to_string(n);
+    auto it = cache.find(key);
+    if (it != cache.end()) {
+        return it->second;
+    }
+    if (!can_host_jit_execute(target)) {
+        cache[key] = 0.0;
+        return 0.0;
+    }
+
+    double gbps = 0.0;
+    try {
+        Buffer<float> in(n), out(n);
+        in.fill(1.0f);
+        out.fill(0.0f);
+        in.set_host_dirty();
+        ImageParam ip(Float(32), 1, "pg_dram_in");
+        ip.set(in);
+        Var x("x"), xo("xo"), xi("xi");
+        Func scale("pg_dram_scale");
+        scale(x) = ip(x) * 3.0f;
+        const Target jit_target =
+            target.without_feature(Target::Profile).without_feature(Target::NoRuntime);
+        if (jit_target.has_gpu_feature()) {
+            scale.gpu_tile(x, xo, xi, 256);
+        } else {
+            scale.split(x, xo, xi, 1 << 14)
+                .parallel(xo)
+                .vectorize(xi, jit_target.natural_vector_size<float>() * 4);
+        }
+        scale.compile_jit(jit_target);
+        scale.realize(out, jit_target);
+        if (jit_target.has_gpu_feature()) {
+            out.device_sync();
+        }
+        Tools::BenchmarkConfig cfg;
+        cfg.min_time = 0.06;
+        cfg.max_time = 0.16;
+        const double sec = Tools::benchmark(
+                               [&]() {
+                                   scale.realize(out, jit_target);
+                                   if (jit_target.has_gpu_feature()) {
+                                       out.device_sync();
+                                   }
+                               },
+                               cfg)
+                               .wall_time;
+        if (sec > 0.0) {
+            gbps = (8.0 * static_cast<double>(n)) / (sec * 1e9);
+        }
+    } catch (...) {
+    }
+    cache[key] = gbps;
+    return gbps;
+}
+
 bool GroupingMeasurement::all_groups_succeeded() const {
     return std::all_of(groups.begin(), groups.end(),
                        [](const GroupMeasurement &g) { return g.succeeded; });

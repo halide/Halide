@@ -1308,7 +1308,18 @@ ScheduleTree graft_subgraph_schedules(const FuncGraphInfo &dag,
                 if (vn.kind == VirtualNodeKind::WrapEdge || vn.kind == VirtualNodeKind::SplitCone) {
                     const std::string eff_anc = vn.effective_anchor_func();
                     if (!eff_anc.empty() && sg_names.count(eff_anc) > 0) {
-                        grafted.funcs[ext_idx].virtual_nodes.push_back(vn);
+                        auto &dst_vns = grafted.funcs[ext_idx].virtual_nodes;
+                        auto dup_it = std::find_if(
+                            dst_vns.begin(), dst_vns.end(), [&](const VirtualStageSpec &cur) {
+                                return cur.kind == vn.kind &&
+                                       cur.effective_anchor_func() == eff_anc &&
+                                       cur.consumer_funcs == vn.consumer_funcs;
+                            });
+                        if (dup_it != dst_vns.end()) {
+                            *dup_it = vn;
+                        } else {
+                            dst_vns.push_back(vn);
+                        }
                     }
                 }
             }

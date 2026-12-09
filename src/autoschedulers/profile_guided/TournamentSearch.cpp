@@ -3431,21 +3431,103 @@ FinalistSelectionResult run_groups_engine_phase3(
 
     // Step 3G-a: Isolated per-subgraph candidate measurement + grafted finalists.
     const double t_g0 = timer.elapsed_sec();
-    if (num_subgraphs <= 1) {
-        std::vector<ScheduleTree> batch;
-        if (!subgraph_pools.empty()) {
-            const size_t cap =
-                (std::min)(static_cast<size_t>((std::max)(4, options.num_candidates)),
-                           subgraph_pools[0].size());
-            for (size_t i = 0; i < cap; ++i) {
-                if (out.evaluated_hashes.insert(subgraph_pools[0][i].structural_hash()).second) {
-                    batch.push_back(subgraph_pools[0][i]);
-                }
+    auto sg_pts = [&](int s) -> int64_t {
+        int64_t pts = 0;
+        for (int fidx : subgraphs[static_cast<size_t>(s)].func_indices) {
+            if (fidx >= 0 && fidx < static_cast<int>(dag.nodes.size())) {
+                pts += (std::max)(int64_t{0}, dag.nodes[fidx].estimated_root_points);
             }
         }
-        if (out.evaluated_hashes.insert(baseline.structural_hash()).second) {
-            batch.push_back(baseline);
+        return pts;
+    };
+    std::vector<int> heavy_sgs;
+    for (int s = 0; s < num_subgraphs; ++s) {
+        if (sg_pts(s) > 8192 && subgraph_pools[static_cast<size_t>(s)].size() > 1) {
+            heavy_sgs.push_back(s);
         }
+    }
+
+    ScheduleTree all_root_recomp =
+        generate_baseline_schedule(dag, target, hw, options.tuning, seed_ptr);
+    inline_cheaper_to_recompute(all_root_recomp, dag);
+    apply_hardware_binding_and_legality(
+        all_root_recomp, dag, &trace, target, hw, options.tuning.grammar);
+
+    const int iso_min_nodes =
+        (std::max)(16, options.tuning.search.isolated_subgraph_min_func_graph_nodes);
+    const bool compact_whole_screen =
+        (num_subgraphs <= 1) ||
+        (static_cast<int>(dag.nodes.size()) < iso_min_nodes) ||
+        (heavy_sgs.size() <= 1 && dag.nodes.size() <= 35);
+
+    if (compact_whole_screen) {
+        std::vector<ScheduleTree> batch;
+        auto push_cand = [&](ScheduleTree cand) {
+            if (out.evaluated_hashes.insert(cand.structural_hash()).second) {
+                batch.push_back(std::move(cand));
+            }
+        };
+        size_t max_pool = 0;
+        for (const auto &p : subgraph_pools) {
+            max_pool = (std::max)(max_pool, p.size());
+        }
+        const bool fast_small_dag = (static_cast<int>(dag.nodes.size()) < iso_min_nodes);
+        const size_t cap =
+            (std::min)({static_cast<size_t>((std::max)(4, options.num_candidates)),
+                        fast_small_dag ? size_t{12} : size_t{8},
+                        max_pool});
+        for (size_t i = 0; i < cap; ++i) {
+            if (num_subgraphs <= 1) {
+                push_cand(subgraph_pools[0][i]);
+            } else {
+                std::vector<ScheduleTree> per_sg(static_cast<size_t>(num_subgraphs));
+                for (int s = 0; s < num_subgraphs; ++s) {
+                    const auto &p = subgraph_pools[static_cast<size_t>(s)];
+                    per_sg[static_cast<size_t>(s)] = p[i % p.size()];
+                }
+                push_cand(graft_or_single(dag, per_sg));
+            }
+        }
+        if (!batch.empty()) {
+            ScheduleTree recomp_top1 = batch[0];
+            inline_cheaper_to_recompute(recomp_top1, dag);
+            apply_hardware_binding_and_legality(
+                recomp_top1, dag, &trace, target, hw, options.tuning.grammar);
+            push_cand(std::move(recomp_top1));
+        }
+        if (num_subgraphs >= 2) {
+            std::vector<ScheduleTree> sw_per_sg(static_cast<size_t>(num_subgraphs));
+            bool any_sw = false;
+            for (int s = 0; s < num_subgraphs; ++s) {
+                sw_per_sg[static_cast<size_t>(s)] = subgraph_pools[static_cast<size_t>(s)][0];
+                for (const ScheduleTree &sc : subgraph_pools[static_cast<size_t>(s)]) {
+                    const bool has_sw = std::any_of(
+                        sc.funcs.begin(), sc.funcs.end(), [](const FuncScheduleSpec &fs) {
+                            return std::any_of(
+                                fs.virtual_nodes.begin(), fs.virtual_nodes.end(),
+                                [](const VirtualStageSpec &vn) {
+                                    return vn.kind == VirtualNodeKind::SelfWrapRoot;
+                                });
+                        });
+                    if (has_sw) {
+                        sw_per_sg[static_cast<size_t>(s)] = sc;
+                        any_sw = true;
+                        break;
+                    }
+                }
+            }
+            if (any_sw) {
+                ScheduleTree sw_comp = graft_or_single(dag, sw_per_sg);
+                push_cand(sw_comp);
+                inline_cheaper_to_recompute(sw_comp, dag);
+                apply_hardware_binding_and_legality(
+                    sw_comp, dag, &trace, target, hw, options.tuning.grammar);
+                push_cand(std::move(sw_comp));
+            }
+        }
+        push_cand(all_root_recomp);
+        push_cand(baseline);
+
         if (!batch.empty() && !timer.expired(phase4_reserve)) {
             const double b_sec = (std::max)(1.5, (timer.remaining_sec() - phase4_reserve) * 0.65);
             const double t0 = timer.elapsed_sec();
@@ -3456,6 +3538,46 @@ FinalistSelectionResult run_groups_engine_phase3(
                 dlog, "groups_single_screen", static_cast<int>(batch.size()),
                 b_sec, timer.elapsed_sec() - t0, res);
             record_whole_batch(batch, res);
+
+            // Cross single-subgraph slices between the top-3 distinct composites when `num_subgraphs >= 2`
+            // so a strong variant in one subgraph (e.g. `SelfWrapRoot` on `hist_rows`) pairs with a
+            // strong variant in another subgraph (e.g. `cpu_strip_fused_1d` on `output`).
+            if (num_subgraphs >= 2 && !timer.expired(phase4_reserve + 0.8)) {
+                std::vector<std::pair<double, size_t>> screen_ranked;
+                for (size_t i = 0; i < batch.size() && i < res.size(); ++i) {
+                    if (res[i].succeeded && res[i].wall_time_ns > 0.0 &&
+                        std::isfinite(res[i].wall_time_ns)) {
+                        screen_ranked.emplace_back(res[i].wall_time_ns, i);
+                    }
+                }
+                std::sort(screen_ranked.begin(), screen_ranked.end());
+                std::vector<ScheduleTree> cross_batch;
+                const ScheduleTree &best_c =
+                    screen_ranked.empty() ? out.best_tree : batch[screen_ranked[0].second];
+                for (size_t rk = 1; rk < std::min<size_t>(4, screen_ranked.size()); ++rk) {
+                    const ScheduleTree &alt_c = batch[screen_ranked[rk].second];
+                    for (int s = 0; s < num_subgraphs && cross_batch.size() < 6; ++s) {
+                        std::vector<ScheduleTree> per_sg(static_cast<size_t>(num_subgraphs), best_c);
+                        per_sg[static_cast<size_t>(s)] = alt_c;
+                        ScheduleTree crossed = graft_or_single(dag, per_sg);
+                        if (out.evaluated_hashes.insert(crossed.structural_hash()).second) {
+                            cross_batch.push_back(std::move(crossed));
+                        }
+                    }
+                }
+                if (!cross_batch.empty()) {
+                    const double c_sec =
+                        (std::max)(1.0, (timer.remaining_sec() - phase4_reserve) * 0.55);
+                    const double tc0 = timer.elapsed_sec();
+                    const std::vector<CandidateRunResult> c_res = evaluate_candidates_batch(
+                        pipeline, cross_batch, dag, target, hw, options,
+                        /*collect_profile_counters=*/false, c_sec);
+                    record_batch_eval_summary(
+                        dlog, "groups_screen_crossover", static_cast<int>(cross_batch.size()),
+                        c_sec, timer.elapsed_sec() - tc0, c_res);
+                    record_whole_batch(cross_batch, c_res);
+                }
+            }
         }
     } else {
         std::vector<ScheduleTree> top1_per_sg(static_cast<size_t>(num_subgraphs));
@@ -3468,21 +3590,53 @@ FinalistSelectionResult run_groups_engine_phase3(
                     subgraph_pools[static_cast<size_t>(s)][0];
         }
 
-        std::vector<int> sg_order(static_cast<size_t>(num_subgraphs));
-        for (int s = 0; s < num_subgraphs; ++s) {
-            sg_order[static_cast<size_t>(s)] = s;
-        }
-        auto sg_pts = [&](int s) -> int64_t {
-            int64_t pts = 0;
-            for (int fidx : subgraphs[static_cast<size_t>(s)].func_indices) {
-                if (fidx >= 0 && fidx < static_cast<int>(dag.nodes.size())) {
-                    pts += (std::max)(int64_t{0}, dag.nodes[fidx].estimated_root_points);
+        // Deduplicate isomorphic pyramid/stencil subgraphs (`IsoSearch`) so repeated octaves only
+        // compile and benchmark their canonical representative once.
+        const std::vector<SubgraphIsoGroup> iso_groups =
+            build_subgraph_isomorphism_groups(dag, subgraphs, hw);
+        std::map<int, const SubgraphIsoGroup *> rep_to_iso_group;
+        std::set<int> non_rep_isomorphic_subgraphs;
+        for (const SubgraphIsoGroup &grp : iso_groups) {
+            rep_to_iso_group[grp.representative_sg] = &grp;
+            for (int member : grp.member_subgraphs) {
+                if (member != grp.representative_sg) {
+                    non_rep_isomorphic_subgraphs.insert(member);
                 }
             }
-            return pts;
+        }
+
+        auto sg_has_red_or_scatter = [&](int s) -> bool {
+            for (int fidx : subgraphs[static_cast<size_t>(s)].func_indices) {
+                if (fidx >= 0 && fidx < static_cast<int>(dag.nodes.size())) {
+                    for (const StageAnalysis &sa : dag.nodes[fidx].stages) {
+                        if (sa.has_scatter_store || !sa.rvars.empty()) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            return false;
         };
-        std::stable_sort(sg_order.begin(), sg_order.end(),
-                         [&](int a, int b) { return sg_pts(a) > sg_pts(b); });
+
+        std::vector<int> runnable_sgs;
+        for (int s : heavy_sgs) {
+            if (non_rep_isomorphic_subgraphs.count(s) == 0) {
+                runnable_sgs.push_back(s);
+            }
+        }
+        std::stable_sort(runnable_sgs.begin(), runnable_sgs.end(), [&](int a, int b) {
+            if (target.has_gpu_feature()) {
+                const bool ra = sg_has_red_or_scatter(a);
+                const bool rb = sg_has_red_or_scatter(b);
+                if (ra != rb) {
+                    return ra;
+                }
+            }
+            return sg_pts(a) > sg_pts(b);
+        });
+        if (dag.nodes.size() >= 24 && runnable_sgs.size() > 5) {
+            runnable_sgs.resize(5);
+        }
 
         Options iso_opts = options;
         iso_opts.tuning.search.timing_min_sec =
@@ -3493,8 +3647,8 @@ FinalistSelectionResult run_groups_engine_phase3(
             (std::max)(1.5, (timer.remaining_sec() - phase4_reserve) * 0.45);
         const double iso_deadline = timer.elapsed_sec() + iso_total_budget;
 
-        for (size_t oi = 0; oi < sg_order.size(); ++oi) {
-            const int s = sg_order[oi];
+        for (size_t oi = 0; oi < runnable_sgs.size(); ++oi) {
+            const int s = runnable_sgs[oi];
             const auto &pool = subgraph_pools[static_cast<size_t>(s)];
             if (pool.size() <= 1 || timer.elapsed_sec() >= iso_deadline - 0.3) {
                 continue;
@@ -3506,7 +3660,7 @@ FinalistSelectionResult run_groups_engine_phase3(
             std::vector<ScheduleTree> sg_batch(pool.begin(), pool.begin() + static_cast<ptrdiff_t>(k_cap));
             const double rem_iso = (std::max)(0.8, iso_deadline - timer.elapsed_sec());
             const double slice_sec =
-                (std::max)(0.8, rem_iso / static_cast<double>(sg_order.size() - oi));
+                (std::max)(0.8, rem_iso / static_cast<double>(runnable_sgs.size() - oi));
             const double t0 = timer.elapsed_sec();
             const std::vector<CandidateRunResult> sg_res = evaluate_candidates_batch(
                 pipeline, sg_batch, dag, target, hw, iso_opts,
@@ -3529,26 +3683,62 @@ FinalistSelectionResult run_groups_engine_phase3(
             }
             if (!scored.empty()) {
                 std::sort(scored.begin(), scored.end());
-                top1_per_sg[static_cast<size_t>(s)] = sg_batch[scored[0].second];
-                top2_per_sg[static_cast<size_t>(s)] =
-                    scored.size() > 1 ? sg_batch[scored[1].second] : sg_batch[scored[0].second];
+                const ScheduleTree &win1 = sg_batch[scored[0].second];
+                const ScheduleTree &win2 =
+                    scored.size() > 1 ? sg_batch[scored[1].second] : win1;
+                top1_per_sg[static_cast<size_t>(s)] = win1;
+                top2_per_sg[static_cast<size_t>(s)] = win2;
+
+                auto git = rep_to_iso_group.find(s);
+                if (git != rep_to_iso_group.end() && git->second->member_subgraphs.size() > 1) {
+                    for (int peer : git->second->member_subgraphs) {
+                        if (peer == s || subgraph_pools[static_cast<size_t>(peer)].empty()) {
+                            continue;
+                        }
+                        const int peer_v1 = transfer_isomorphic_winner_variant(
+                            dag, subgraphs[static_cast<size_t>(s)], win1,
+                            subgraphs[static_cast<size_t>(peer)],
+                            subgraph_pools[static_cast<size_t>(peer)]);
+                        top1_per_sg[static_cast<size_t>(peer)] =
+                            subgraph_pools[static_cast<size_t>(peer)][static_cast<size_t>(peer_v1)];
+                        const int peer_v2 = transfer_isomorphic_winner_variant(
+                            dag, subgraphs[static_cast<size_t>(s)], win2,
+                            subgraphs[static_cast<size_t>(peer)],
+                            subgraph_pools[static_cast<size_t>(peer)]);
+                        top2_per_sg[static_cast<size_t>(peer)] =
+                            subgraph_pools[static_cast<size_t>(peer)][static_cast<size_t>(peer_v2)];
+                    }
+                }
             }
         }
 
-        ScheduleTree all_root_recomp =
-            generate_baseline_schedule(dag, target, hw, options.tuning, seed_ptr);
-        inline_cheaper_to_recompute(all_root_recomp, dag);
-        apply_hardware_binding_and_legality(
-            all_root_recomp, dag, &trace, target, hw, options.tuning.grammar);
-
         std::vector<ScheduleTree> seed_composites;
-        for (ScheduleTree cand : {graft_or_single(dag, top1_per_sg),
-                                  graft_or_single(dag, top2_per_sg),
-                                  all_root_recomp,
-                                  baseline}) {
+        auto push_seed = [&](ScheduleTree cand) {
             if (out.evaluated_hashes.insert(cand.structural_hash()).second) {
                 seed_composites.push_back(std::move(cand));
             }
+        };
+        push_seed(graft_or_single(dag, top1_per_sg));
+        {
+            ScheduleTree recomp_top1 = graft_or_single(dag, top1_per_sg);
+            inline_cheaper_to_recompute(recomp_top1, dag);
+            apply_hardware_binding_and_legality(
+                recomp_top1, dag, &trace, target, hw, options.tuning.grammar);
+            push_seed(std::move(recomp_top1));
+        }
+        const bool large_dag = (dag.nodes.size() >= 36 && subgraphs.size() >= 6);
+        if (!large_dag) {
+            for (size_t k = 0; k < std::min<size_t>(2, runnable_sgs.size()); ++k) {
+                std::vector<ScheduleTree> alt = top1_per_sg;
+                const int s = runnable_sgs[k];
+                alt[static_cast<size_t>(s)] = top2_per_sg[static_cast<size_t>(s)];
+                push_seed(graft_or_single(dag, alt));
+            }
+            push_seed(graft_or_single(dag, top2_per_sg));
+        }
+        push_seed(all_root_recomp);
+        if (!large_dag) {
+            push_seed(baseline);
         }
         // `SelfWrapRoot` (`f.in(consumers)`) privatizes cross-subgraph scatter intermediates and
         // degenerates to plain `ComputeRoot` inside isolated single-subgraph runs; always include
@@ -3575,10 +3765,7 @@ FinalistSelectionResult run_groups_engine_phase3(
             }
         }
         if (any_sw) {
-            ScheduleTree sw_comp = graft_or_single(dag, sw_per_sg);
-            if (out.evaluated_hashes.insert(sw_comp.structural_hash()).second) {
-                seed_composites.push_back(std::move(sw_comp));
-            }
+            push_seed(graft_or_single(dag, sw_per_sg));
         }
         if (!seed_composites.empty() && !timer.expired(1.5)) {
             const double g_sec =
@@ -3663,10 +3850,26 @@ FinalistSelectionResult run_groups_engine_phase3(
                                ", group_hits=" + std::to_string(memo_group_eval.cache_hits()));
     }
 
-    // Step 3G-c: Populate measured per-group bottleneck profile metrics for Phase 4 & explainer.
-    measure_group_profile_metrics(
-        pipeline, dag, out.best_tree, target, hw, options, timer,
-        /*reserve_sec=*/2.5, total_evals, best_profile_metrics, dlog);
+    // Step 3G-c: Populate hardware instruction/thread counters via `Target::Profile` on compact
+    // CPU pipelines so Phase 4 CEGAR sees `gathers`/`scatters`/`vector_loads`/`avg_active_threads`,
+    // falling back to isolated per-group timing when `Target::Profile` is unavailable.
+    if (!target.has_gpu_feature() && dag.nodes.size() < 22 &&
+        !schedule_uses_profiler_incompatible_feature(out.best_tree, hw_model.caps) &&
+        !timer.expired(3.0)) {
+        const CandidateRunResult prof = evaluate_candidate(
+            pipeline, out.best_tree, dag, target, hw, options,
+            /*collect_profile_counters=*/true, (std::max)(1.5, timer.remaining_sec() - 2.0));
+        ++total_evals;
+        if (prof.succeeded && !prof.func_metrics.empty()) {
+            best_profile_metrics = prof.func_metrics;
+            record_surrogate_observations(surrogate, out.best_tree, dag, prof, hw);
+        }
+    }
+    if (best_profile_metrics.empty()) {
+        measure_group_profile_metrics(
+            pipeline, dag, out.best_tree, target, hw, options, timer,
+            /*reserve_sec=*/2.5, total_evals, best_profile_metrics, dlog);
+    }
 
     return out;
 }

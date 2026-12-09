@@ -126,7 +126,7 @@ enum class SearchEngine {
 };
 
 struct SearchTuningConfig {
-    SearchEngine engine = SearchEngine::Legacy;
+    SearchEngine engine = SearchEngine::Groups;
     int profiler_sleep_us = 200;
     double llc_scrub_multiplier = 1.5;
 

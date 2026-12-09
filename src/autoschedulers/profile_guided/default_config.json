@@ -90,7 +90,7 @@
     "tiny_serial_table_max_points": 4096
   },
   "search": {
-    "engine": "legacy",
+    "engine": "groups",
     "profiler_sleep_us": 200,
     "llc_scrub_multiplier": 1.5,
     "phase3_reserve_fraction": 0.35,

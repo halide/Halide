@@ -3,6 +3,7 @@
 #include "ASLog.h"
 #include "Candidates.h"
 #include "Helpers.h"
+#include "ScheduleState.h"
 
 #include <algorithm>
 #include <cmath>
@@ -1312,45 +1313,12 @@ bool evaluate_gpu_shared_working_set(ScheduleTree &candidate,
         hw.gpu.max_threads_per_threadgroup > 0 ? hw.gpu.max_threads_per_threadgroup : 1024);
 
     const int total_nodes = static_cast<int>(dag.nodes.size());
-    std::map<int, std::vector<uint64_t>> live_shared_steps_per_kernel;
-    auto add_live_shared = [&](int kernel_idx, int birth_step, int death_step, uint64_t bytes) {
-        if (bytes == 0 || total_nodes <= 0) {
-            return;
-        }
-        const uint64_t aligned = (bytes + 15ULL) & ~uint64_t{15};
-        auto &steps = live_shared_steps_per_kernel[kernel_idx];
-        if (steps.empty()) {
-            steps.assign(static_cast<size_t>(total_nodes), 0);
-        }
-        const int lo = std::clamp((std::min)(birth_step, death_step), 0, total_nodes - 1);
-        const int hi = std::clamp((std::max)(birth_step, death_step), 0, total_nodes - 1);
-        for (int s = lo; s <= hi; ++s) {
-            steps[static_cast<size_t>(s)] = saturating_add(steps[static_cast<size_t>(s)], aligned);
-        }
-    };
+    SharedMemoryLivenessArena shared_arena;
+    shared_arena.reset(static_cast<size_t>((std::max)(1, total_nodes)), shared_limit);
+    std::set<int> touched_kernels;
+
     auto block_step_in_kernel = [&](int c_idx, int kernel_idx) -> int {
-        int cur = c_idx;
-        for (int hop = 0; hop < 16 && cur >= 0 && cur < total_nodes; ++hop) {
-            if (cur == kernel_idx) {
-                return kernel_idx;
-            }
-            const FuncScheduleSpec *cs = find_spec(candidate, dag.nodes[static_cast<size_t>(cur)]);
-            if (!cs || (cs->placement != PlacementKind::ComputeAt &&
-                        cs->placement != PlacementKind::StoreAtComputeAt)) {
-                return kernel_idx;
-            }
-            if (kernel_idx >= 0 && kernel_idx < total_nodes &&
-                cs->compute_at_func == dag.nodes[static_cast<size_t>(kernel_idx)].name &&
-                cs->memory_type == MemoryType::GPUShared) {
-                return cur;
-            }
-            const FuncNode *hn = dag.find_node(cs->compute_at_func);
-            if (!hn) {
-                return kernel_idx;
-            }
-            cur = hn->topo_index;
-        }
-        return kernel_idx;
+        return compute_gpu_shared_death_step(dag, candidate, kernel_idx, c_idx, {{c_idx, 0}});
     };
 
     for (int f_idx : sg.func_indices) {
@@ -1387,7 +1355,9 @@ bool evaluate_gpu_shared_working_set(ScheduleTree &candidate,
                         death = birth;
                     }
                 }
-                add_live_shared(cons_kernel, birth, death, vn.est_bytes);
+                const int eff_kernel = std::clamp(cons_kernel, 0, (std::max)(0, total_nodes - 1));
+                shared_arena.reserve(eff_kernel, birth, death, vn.est_bytes);
+                touched_kernels.insert(eff_kernel);
             }
         }
 
@@ -1399,13 +1369,12 @@ bool evaluate_gpu_shared_working_set(ScheduleTree &candidate,
                     saturating_mul(saturating_mul(fp.req_tx, fp.req_ty),
                                    saturating_mul(extra_dims_extent_u64(node), bytes_per_point_u64(node)));
             spec->est_l1_bytes = shmem;
-            int death_step = f_idx;
-            for (const auto &[c_idx, _] : collect_effective_read_sites(dag, candidate, f_idx)) {
-                if (resolve_root_host_index(c_idx, candidate, dag) == fp.root_host_idx) {
-                    death_step = (std::max)(death_step, block_step_in_kernel(c_idx, fp.root_host_idx));
-                }
-            }
-            add_live_shared(fp.root_host_idx, f_idx, death_step, shmem);
+            const auto read_sites = collect_effective_read_sites(dag, candidate, f_idx);
+            const int death_step =
+                compute_gpu_shared_death_step(dag, candidate, fp.root_host_idx, f_idx, read_sites);
+            const int eff_kernel = std::clamp(fp.root_host_idx, 0, (std::max)(0, total_nodes - 1));
+            shared_arena.reserve(eff_kernel, f_idx, death_step, shmem);
+            touched_kernels.insert(eff_kernel);
         } else if (spec->placement == PlacementKind::ComputeRoot) {
             spec->est_l1_bytes =
                 compute_root_inner_l1_bytes(f_idx, fp.tile_x, fp.tile_y, candidate, dag, sg, plan);
@@ -1414,11 +1383,11 @@ bool evaluate_gpu_shared_working_set(ScheduleTree &candidate,
         }
     }
 
-    for (const auto &[kernel_idx, steps] : live_shared_steps_per_kernel) {
-        uint64_t total_shared = 0;
-        for (uint64_t v : steps) {
-            total_shared = (std::max)(total_shared, v);
-        }
+    for (int kernel_idx : touched_kernels) {
+        const uint64_t total_shared =
+            (kernel_idx >= 0 && static_cast<size_t>(kernel_idx) < shared_arena.peak_per_root.size()) ?
+                shared_arena.peak_per_root[static_cast<size_t>(kernel_idx)] :
+                0ULL;
         if (total_shared > shared_limit) {
             const std::string kname =
                 (kernel_idx >= 0 && static_cast<size_t>(kernel_idx) < dag.nodes.size()) ?

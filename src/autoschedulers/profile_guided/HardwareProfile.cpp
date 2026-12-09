@@ -1600,6 +1600,7 @@ void parse_memory_system_json(const std::map<std::string, JsonValue> *mem, Memor
         json_read_positive_double(*mem, "memory_system", "alloc_ns_per_byte", &out->alloc_ns_per_byte);
         json_read_positive_double(*mem, "memory_system", "sustained_gops", &out->sustained_gops);
         json_read_positive_double(*mem, "memory_system", "gpu_launch_ns", &out->gpu_launch_ns);
+        json_read_positive_double(*mem, "memory_system", "measured_dram_bw_gbps", &out->measured_dram_bw_gbps);
     }
     if (!has_explicit_ridge && out->sustained_dram_bw_gbps > 0.0) {
         out->ridge_point_flops_per_byte = out->peak_fp32_gflops / out->sustained_dram_bw_gbps;
@@ -1755,6 +1756,9 @@ std::string HardwareProfile::to_json() const {
     }
     if (memory_system.gpu_launch_ns > 0.0) {
         oss << ",\n    \"gpu_launch_ns\": " << format_json_double(memory_system.gpu_launch_ns);
+    }
+    if (memory_system.measured_dram_bw_gbps > 0.0) {
+        oss << ",\n    \"measured_dram_bw_gbps\": " << format_json_double(memory_system.measured_dram_bw_gbps);
     }
     oss << "\n"
         << "  },\n"

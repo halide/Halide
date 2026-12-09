@@ -54,17 +54,23 @@ void measure_host_costs(const Target &target, const Options &options, HardwarePr
     MemorySystem &mem = hw->memory_system;
     const double ns_per_byte = intermediate_alloc_ns_per_byte(target);
     const double gops = sustained_stencil_gops(target);
+    const double dram_gbps =
+        sustained_dram_bandwidth_gbps(target, hw->cache_hierarchy.slc_or_l3_bytes);
     mem.alloc_ns_per_byte = quantize(ns_per_byte, target.has_gpu_feature() ? (1.0 / 256.0) : (1.0 / 64.0));
     mem.sustained_gops = quantize(gops, 1.0);
+    mem.measured_dram_bw_gbps = quantize(dram_gbps, 1.0);
     if (target.has_gpu_feature()) {
         const double launch_ns = gpu_kernel_launch_ns(target);
         mem.gpu_launch_ns = quantize(launch_ns, 500.0);
         aslog(1) << "ProfileGuided: measured GPU launch " << launch_ns << " ns, intermediate allocation "
-                 << ns_per_byte << " ns/byte, stencil " << gops << " ops/ns (using "
-                 << mem.gpu_launch_ns << " ns, " << mem.alloc_ns_per_byte << ", " << mem.sustained_gops << ")\n";
+                 << ns_per_byte << " ns/byte, stencil " << gops << " ops/ns, DRAM " << dram_gbps
+                 << " GB/s (using " << mem.gpu_launch_ns << " ns, " << mem.alloc_ns_per_byte << ", "
+                 << mem.sustained_gops << ", " << mem.measured_dram_bw_gbps << " GB/s)\n";
     } else {
-        aslog(1) << "ProfileGuided: measured intermediate allocation " << ns_per_byte << " ns/byte, stencil "
-                 << gops << " ops/ns (using " << mem.alloc_ns_per_byte << ", " << mem.sustained_gops << ")\n";
+        aslog(1) << "ProfileGuided: measured intermediate allocation " << ns_per_byte
+                 << " ns/byte, stencil " << gops << " ops/ns, DRAM " << dram_gbps
+                 << " GB/s (using " << mem.alloc_ns_per_byte << ", " << mem.sustained_gops
+                 << ", " << mem.measured_dram_bw_gbps << " GB/s)\n";
     }
 }
 

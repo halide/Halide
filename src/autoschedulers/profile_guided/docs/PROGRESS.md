@@ -18,6 +18,27 @@ tournament search, an ephemeral online surrogate, and closed-loop CEGAR repair).
 
 ### Current Headline Status
 
+- **Section 10 (2026-12) Update: Approach 4 architecture decoupling, WMMA
+  `MemoryType::Tile` codegen, measured DRAM bandwidth, and promotion of
+  `search.engine = "groups"` to default.** Decoupled PGAS into four testable
+  layers ([`ARCHITECTURE_REVIEW.md`](ARCHITECTURE_REVIEW.md),
+  [`APPROACH_4_DESIGN.md`](APPROACH_4_DESIGN.md)): target-free `ProgramAlgebra`
+  (`AccessRelation::compose`/`unify`, `StageAlgebra` `IRMatcher`s), declarative
+  `HardwareModel` + `TargetDirective`s (including end-to-end `CUDA sm_80`
+  `MemoryType::Tile` `wmma.mma` Tensor Core lowering), unified `ScheduleState`
+  loop/footprint/`GPUShared`-arena oracle, two-level `PrimitiveRewrites` +
+  `Tactics` (`TacticRegistry`), extracted `EquivalenceVerifier`, and
+  pre-lowering group-hash `MemoizedGroupEvaluator` + `SearchPipeline`. Added
+  `sustained_dram_bandwidth_gbps` (`~345 GB/s` M5 Max CPU, `~447 GB/s` Metal)
+  decoupled via `CostModelParams`, fixed duplicate `SplitCone` grafting in
+  `graft_subgraph_schedules`, and promoted `search.engine = "groups"` to default
+  after sequential 4-round ABBA sweeps beat `legacy` on CPU (`0.835x` vs
+  `0.785x` GeoMean, `4/9` wins over handwritten including **`hist` `1.03x`**
+  \[`0.510 ms` vs `0.526 ms`\] and **`bilateral_grid` `1.01x`** \[`1.397 ms` vs
+  `1.405 ms`\]) and matched Metal GPU parity (`9/9` complete, `1.270x` GeoMean
+  vs handwritten). See
+  [Section 10](#10-approach-4-architecture-decoupling-wmma-tiles--groups-promotion-2026-12).
+
 - **Section 9 (2026-12) Update: module/`FuncGraph` naming cleanup, M5 CPU/Metal
   upgrades, ARM `SME2`, and `search.engine=groups|legacy`.** Renamed core
   modules (`Analyzer`, `Fusion`, `Pruner`, `Candidates`, `Helpers`, `Legality`,
@@ -2028,3 +2049,62 @@ Remaining out-of-PGAS core Halide Metal items (deferred from PGAS-scoped work):
 caching `MTLComputePipelineState` across calls in `halide_metal_run`
 (`src/runtime/metal.cpp`), honoring `halide_reuse_device_allocations` in the
 Metal allocator, and adding `Atomic` codegen in `src/CodeGen_Metal_Dev.cpp`.
+
+______________________________________________________________________
+
+## 10. Approach 4 Architecture Decoupling, WMMA Tiles & `groups` Promotion (2026-12)
+
+Implemented the four-layer architecture described in
+[`ARCHITECTURE_REVIEW.md`](ARCHITECTURE_REVIEW.md) and
+[`APPROACH_4_DESIGN.md`](APPROACH_4_DESIGN.md):
+
+1. **Layer 1 (`ProgramAlgebra.h/.cpp`)**: extracted target-free stage and edge
+   algebra (`StageAlgebra` over `IRMatcher`, `find_intrinsics`, `is_monotonic`,
+   `solve_expression`, `prove_associativity`, and composable `AccessRelation`
+   with `compose` / `unify`), split `analyze_program_graph` from
+   `partition_for_hardware` in `Analyzer`, and eliminated raw AST walks in
+   `Placement`, `Fusion`, and `TensorTiler`.
+2. **Layer 2 (`HardwareModel.h/.cpp` & `TargetDirective`)**: split declarative
+   `HardwareCapabilities` (`ComputeUnitSpec` covering SIMD, `dotprod`/`VNNI`,
+   `SME2`, `CUDA WMMA`, `x86 AMX`, and gated `metal_simdgroup_8x8`;
+   `AsyncCopySpec`; atomics), N-tier `MemoryHierarchy`, and `CostModelParams`
+   (decoupling startup-probed `measured_dram_bw_gbps` via
+   `sustained_dram_bandwidth_gbps` from structural ridge-point priors), plus
+   extensible `TargetDirective`s on `ScheduleTree` / `ScheduleEmitter` /
+   `ScheduleExplainer`.
+3. **Layer 3 (`ScheduleState.h/.cpp`, `PrimitiveRewrites.h/.cpp`,
+   `Tactics.h/.cpp`)**: unified loop-footprint simulation, `GPUShared`
+   `SharedMemoryLivenessArena` intervals (deduplicating `Placement`, `Legality`,
+   and `Pruner`), and analytical Roofline costing; replaced duplicated schedule
+   builders in `GroupEval` with lock-aware Level-A primitives and Level-B
+   `TacticRegistry` tactics, including end-to-end `CUDA sm_80`
+   `MemoryType::Tile` (`Call::wmma_mma` + `wmma.mma` PTX) codegen verification.
+4. **Layer 4 (`EquivalenceVerifier.h/.cpp`, `SearchPipeline.h/.cpp`, `groups`
+   default promotion)**: extracted numerical verification from
+   `TournamentSearch`, added pre-lowering group-hash `MemoizedGroupEvaluator`
+   (`O(1)` reuse of unchanged `FusionGroup`s) and composable `SearchPipeline`
+   stages, fixed duplicate cross-subgraph `SplitCone` attachment in
+   `graft_subgraph_schedules`, added compact multi-subgraph crossover +
+   `IsoSearch` peer transfer + `Target::Profile` counter collection in
+   `run_groups_engine_phase3`, and promoted `search.engine = "groups"` to
+   default.
+
+Sequential 4-round ABBA comparison on Apple M5 Max (`20 s` budget):
+
+| App               | CPU `legacy` vs Manual | CPU `groups` vs Manual | Metal `legacy` vs Manual | Metal `groups` vs Manual |
+| :---------------- | ---------------------: | ---------------------: | -----------------------: | -----------------------: |
+| `bgu`             |                  1.24x |                  1.22x |                        — |                        — |
+| `bilateral_grid`  |                  0.83x |              **1.01x** |                    1.49x |                **1.51x** |
+| `camera_pipe`     |                  0.61x |                  0.58x |                    0.43x |                    0.42x |
+| `conv_layer`      |                  0.93x |                  0.91x |                    7.32x |                **7.57x** |
+| `cuda_mat_mul`    |                      — |                      — |             `0.406 ms`\* |             `0.399 ms`\* |
+| `harris`          |                  0.74x |              **0.78x** |                    0.96x |                    0.87x |
+| `hist`            |                  0.91x |              **1.03x** |                    0.81x |                    0.79x |
+| `iir_blur`        |                  1.33x |              **1.45x** |                    5.96x |                **6.02x** |
+| `lens_blur`       |                  0.30x |                  0.31x |                        — |                        — |
+| `local_laplacian` |                  0.71x |                  0.72x |                    0.33x |                    0.32x |
+| `unsharp`         |                      — |                      — |                    1.06x |                    1.06x |
+| **GeoMean**       |             **0.785x** |             **0.835x** |               **1.287x** |               **1.270x** |
+
+\*`cuda_mat_mul` manual `interface_facts` alignment check is unsupported on
+Metal; PGAS completes in `0.399 ms`.

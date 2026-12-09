@@ -448,7 +448,10 @@ HardwareModel HardwareModel::from_profile(const Target &target,
 
     // 5. Calibrated CostModelParams.
     CostModelParams &c = model.costs;
-    c.dram_bw_bytes_per_ns = std::max(1.0, hw.memory_system.sustained_dram_bw_gbps);
+    c.dram_bw_bytes_per_ns =
+        std::max(1.0, hw.memory_system.measured_dram_bw_gbps > 0.0 ?
+                          hw.memory_system.measured_dram_bw_gbps :
+                          hw.memory_system.sustained_dram_bw_gbps);
     c.slc_bw_bytes_per_ns = c.dram_bw_bytes_per_ns * 2.5;
     c.l2_bw_bytes_per_ns = c.dram_bw_bytes_per_ns * 6.0;
     c.l1_bw_bytes_per_ns = c.dram_bw_bytes_per_ns * 14.0;

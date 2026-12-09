@@ -65,6 +65,10 @@ double gpu_kernel_launch_ns(const Target &target);
 // process with a 3x3 float stencil.
 double sustained_stencil_gops(const Target &target);
 
+// Sustained STREAM-scale DRAM bandwidth (GB/s) on `target` over a working set exceeding
+// `llc_bytes`, measured once per process with a parallel vectorized / GPU-tiled scale kernel.
+double sustained_dram_bandwidth_gbps(const Target &target, uint64_t llc_bytes = 0);
+
 // Times `tree` on the whole pipeline and each of its groups in isolation (in-process, RunGen
 // protocol, no profiler), keeping the fastest of `rounds` interleaved measurements of each.
 GroupingMeasurement measure_grouping(const Pipeline &pipeline,

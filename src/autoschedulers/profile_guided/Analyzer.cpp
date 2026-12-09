@@ -26,7 +26,6 @@ namespace ProfileGuided {
 
 namespace {
 
-constexpr int64_t kDefaultSpatialExtent = 1024;
 constexpr int64_t kMaxSaneDimExtent = (int64_t(1) << 24);
 constexpr int64_t kMaxScopeI32 = (int64_t(1) << 29);
 
@@ -2039,12 +2038,6 @@ FuncGraphInfo analyze_program_graph(const Pipeline &pipeline,
                     }
                 }
 
-                bool stage_any_downsample = false;
-                bool stage_any_upsample = false;
-                bool stage_any_sep_x = false;
-                bool stage_any_sep_y = false;
-                bool stage_any_2d_stencil = false;
-
                 // Track stride-1 vote per pure dim for symbolic d* discovery.
                 std::vector<int> stride1_votes(sa.pure_dims.size(), 0);
                 if (!sa.pure_dims.empty() && !def.args().empty()) {
@@ -2355,15 +2348,6 @@ FuncGraphInfo analyze_program_graph(const Pipeline &pipeline,
                         } else if (ef.stencil_span_per_dim.size() >= 2 && ef.stencil_span_per_dim[1] > 1) {
                             ef.is_separable_y = true;
                         }
-                    }
-
-                    stage_any_downsample |= ef.is_downsample;
-                    stage_any_upsample |= ef.is_upsample;
-                    stage_any_sep_x |= ef.is_separable_x;
-                    stage_any_sep_y |= ef.is_separable_y;
-                    if (wide_dims >= 2 || ef.has_data_dependent_gather ||
-                        (wide_dims == 1 && !ef.is_separable_x && !ef.is_separable_y)) {
-                        stage_any_2d_stencil = true;
                     }
 
                     if (grp.call_type == Call::Halide && grp.prod_idx >= 0) {

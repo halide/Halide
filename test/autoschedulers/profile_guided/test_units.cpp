@@ -3835,8 +3835,9 @@ bool test_m5_cpu_contraction_scatter_and_sme2() {
 }
 
 bool test_group_search_engine_and_gpu_additivity() {
-    // 1. Config & Options parsing for `search.engine` ("legacy" vs "groups") + cache key separation.
+    // 1. Config & Options parsing for `search.engine` (default "groups", explicit "legacy" vs "groups") + cache key separation.
     {
+        PGAS_CHECK(TuningConfig{}.search.engine == SearchEngine::Groups);
         const TuningConfig gcfg = TuningConfig::parse_json(R"({"search": {"engine": "groups"}})");
         PGAS_CHECK(gcfg.search.engine == SearchEngine::Groups);
         const TuningConfig rt = TuningConfig::parse_json(gcfg.to_json());
@@ -4508,6 +4509,49 @@ bool test_search_pipeline_and_memoized_group_evaluator() {
 
     EquivalenceResult eq = verify_numerical_equivalence(pipe, session.best_tree, dag, host_t, opts);
     PGAS_CHECK(eq.equivalent);
+
+    // Verify measured DRAM bandwidth probe, HardwareProfile JSON round-trip, and CostModelParams decoupling.
+    const double measured_dram = sustained_dram_bandwidth_gbps(host_t, 8ULL << 20);
+    PGAS_CHECK(measured_dram > 5.0 && std::isfinite(measured_dram));
+    HardwareProfile hw_with_dram = hw;
+    hw_with_dram.memory_system.sustained_dram_bw_gbps = 128.0;
+    hw_with_dram.memory_system.measured_dram_bw_gbps = 340.0;
+    const HardwareProfile parsed_hw = HardwareProfile::parse_json(hw_with_dram.to_json());
+    PGAS_CHECK(std::abs(parsed_hw.memory_system.measured_dram_bw_gbps - 340.0) < 1e-3);
+    PGAS_CHECK(std::abs(parsed_hw.memory_system.sustained_dram_bw_gbps - 128.0) < 1e-3);
+    const HardwareModel hm_dram = HardwareModel::from_profile(host_t, parsed_hw);
+    PGAS_CHECK(std::abs(hm_dram.costs.dram_bw_bytes_per_ns - 340.0) < 1e-3);
+
+    // Verify `graft_subgraph_schedules` is idempotent on cross-subgraph `SplitCone` `virtual_nodes`
+    // (never duplicating `clone_in` entries when crossing two already-grafted composite trees).
+    {
+        Var x_h("x"), y_h("y");
+        RDom r_h(0, 64, "r_h");
+        ImageParam in_h(UInt(8), 3, "idemp_in");
+        in_h.set_estimates({{0, 128}, {0, 128}, {0, 3}});
+        Func Y_h("idemp_Y"), hrows("idemp_hrows"), out_h("idemp_out");
+        Y_h(x_h, y_h) = cast<int32_t>(in_h(clamp(x_h, 0, 127), clamp(y_h, 0, 127), 0));
+        hrows(x_h, y_h) = 0;
+        hrows(clamp(Y_h(r_h, y_h), 0, 127), y_h) += 1;
+        out_h(x_h, y_h) = Y_h(x_h, y_h) + hrows(clamp(x_h, 0, 127), y_h);
+        out_h.set_estimates({{0, 128}, {0, 128}});
+        Pipeline p_h(out_h);
+        FuncGraphInfo fg_h = analyze_func_graph(p_h, host_t, hw);
+        PGAS_CHECK(fg_h.subgraphs.size() >= 2);
+
+        ScheduleTree comp = generate_baseline_schedule(fg_h, host_t, hw);
+        const int y_idx = fg_h.find_node(Y_h.name())->topo_index;
+        const int hr_idx = fg_h.find_node(hrows.name())->topo_index;
+        const std::string hr_loop = comp.funcs[hr_idx].stages[0].reorder_vars.back();
+        PGAS_CHECK(prim_split_clone_cone(comp, fg_h, y_idx, {hrows.name()}, hrows.name(), hr_loop,
+                                         /*store_var=*/"", MemoryType::Stack, 8,
+                                         /*hoist_storage=*/false));
+        PGAS_CHECK(comp.funcs[y_idx].virtual_nodes.size() == 1);
+
+        std::vector<ScheduleTree> per_sg(fg_h.subgraphs.size(), comp);
+        ScheduleTree regrafted = graft_subgraph_schedules(fg_h, per_sg);
+        PGAS_CHECK(regrafted.funcs[y_idx].virtual_nodes.size() == 1);
+    }
     return true;
 }
 

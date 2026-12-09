@@ -72,6 +72,9 @@ struct MemorySystem {
     // Per-kernel dispatch overhead (ns) measured on host-capable GPU targets and quantized to
     // power-of-two steps; 0 when unknown (use `PrunerTuningConfig::gpu_kernel_launch_ns`).
     double gpu_launch_ns = 0.0;
+    // STREAM-scale DRAM bandwidth (GB/s) measured on host-JIT targets and quantized to
+    // quarter-octave steps; 0 when unknown (use `sustained_dram_bw_gbps`).
+    double measured_dram_bw_gbps = 0.0;
 };
 
 struct GPUInfo {
