@@ -23,6 +23,16 @@ bool is_narrow_matrix_contraction(const FuncNode &node, const StageDimsInfo &dim
     if (out_t.bytes() < 2) {
         return false;
     }
+    bool has_bilinear_mma = false;
+    for (const StageAnalysis &sa : node.stages) {
+        if (sa.algebra.contraction.has_value() && sa.algebra.contraction->is_bilinear_mma) {
+            has_bilinear_mma = true;
+            break;
+        }
+    }
+    if (!has_bilinear_mma) {
+        return false;
+    }
     return dims.pure_dims[0].extent_est >= 16 &&
            dims.pure_dims[1].extent_est >= 16 &&
            dims.rvars[0].extent_est >= 16;

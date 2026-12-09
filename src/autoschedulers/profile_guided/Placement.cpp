@@ -1266,27 +1266,8 @@ void try_upgrade_to_gpu_shared_async(const FuncNode &node,
 
     bool valid_global_source = (node_placement == PlacementKind::ComputeRoot);
     if (!valid_global_source && node.is_wrapper && node.producers.empty() &&
-        node.func.get_contents().defined() && node.func.has_pure_definition() &&
-        node.func.updates().empty()) {
-        const Definition &def = node.func.definition();
-        if (!def.predicate().defined() || is_const_one(def.predicate())) {
-            if (def.values().size() == 1 && def.values()[0].defined()) {
-                if (const Call *c = def.values()[0].as<Call>()) {
-                    if (c->call_type == Call::Image && c->args.size() == def.args().size()) {
-                        bool identity_args = true;
-                        for (size_t i = 0; i < c->args.size(); ++i) {
-                            const Variable *va = c->args[i].as<Variable>();
-                            const Variable *vd = def.args()[i].as<Variable>();
-                            if (!va || !vd || va->name != vd->name) {
-                                identity_args = false;
-                                break;
-                            }
-                        }
-                        valid_global_source = identity_args;
-                    }
-                }
-            }
-        }
+        node.stages.size() == 1) {
+        valid_global_source = node.stages[0].algebra.branch_folding.is_identity_image_wrapper;
     }
     if (!valid_global_source) {
         return;

@@ -11,6 +11,7 @@
 #include "Legality.h"
 #include "Options.h"
 #include "Placement.h"
+#include "ProgramAlgebra.h"
 #include "Pruner.h"
 #include "RecomputeOrStore.h"
 #include "Reduction.h"
@@ -4016,6 +4017,122 @@ bool test_group_search_engine_and_gpu_additivity() {
     return true;
 }
 
+bool test_program_algebra_and_composition() {
+    Var x("x"), y("y"), c("c"), k("k");
+    RDom r(0, 16, "r");
+
+    // 1. Standalone <1ms StageAlgebra: widening u8 * i8 -> i32 bilinear MMA vs narrow Max reduction.
+    {
+        ImageParam a_u8(UInt(8), 2, "alg_a_u8");
+        ImageParam b_i8(Int(8), 2, "alg_b_i8");
+        StageAlgebra dot_alg = analyze_reduction_expr(
+            {x, c}, r, cast<int32_t>(a_u8(r, x)) * cast<int32_t>(b_i8(c, r)), AssocOpKind::Sum);
+        PGAS_CHECK(dot_alg.contraction.has_value());
+        PGAS_CHECK(dot_alg.contraction->op == AssocOpKind::Sum);
+        PGAS_CHECK(dot_alg.contraction->is_bilinear_mma);
+        PGAS_CHECK(dot_alg.contraction->acc_type == Int(32));
+        PGAS_CHECK(dot_alg.ops.widening_macc_ops >= 1 || dot_alg.ops.min_elem_bytes == 1);
+        PGAS_CHECK(dot_alg.contraction->preferred_lane_dim == 1);
+        PGAS_CHECK(!dot_alg.contraction->broadcast_partner_dims.empty() &&
+                   dot_alg.contraction->broadcast_partner_dims[0] == 0);
+
+        StageAlgebra max_alg = analyze_reduction_expr(
+            {x, y}, r, a_u8(x + r, y), AssocOpKind::Max);
+        PGAS_CHECK(max_alg.contraction.has_value());
+        PGAS_CHECK(max_alg.contraction->op == AssocOpKind::Max);
+        PGAS_CHECK(!max_alg.contraction->is_bilinear_mma);
+
+        // Bayer / modular phase period & pure boundary-clamp wrapper detection on raw Exprs.
+        StageAlgebra bayer_alg = analyze_pure_expr(
+            {x, y}, select((x % 2) == 0 && (y % 4) == 0, a_u8(x / 2, y), uint8_t(0)));
+        PGAS_CHECK(bayer_alg.branch_folding.phase_periods_per_dim.size() == 2);
+        PGAS_CHECK(bayer_alg.branch_folding.phase_periods_per_dim[0] == 2);
+        PGAS_CHECK(bayer_alg.branch_folding.phase_periods_per_dim[1] == 4);
+        PGAS_CHECK(bayer_alg.branch_folding.is_pure_boundary_clamp);
+
+        Buffer<uint8_t> raw_buf(64, 64, "alg_raw_buf");
+        StageAlgebra id_wrap = analyze_pure_expr({x, y}, raw_buf(x, y));
+        PGAS_CHECK(id_wrap.branch_folding.is_identity_image_wrapper);
+    }
+
+    // 2. AccessRelation algebraic laws: identity, nested affine solving, unify, and compose.
+    {
+        AccessRelation id2 = AccessRelation::identity(2);
+        PGAS_CHECK(id2.is_pointwise_identity());
+
+        // Nested affine expression `2 * (x + 3) - 1` == `2 * x + 5` solved via `solve_expression`.
+        AccessRelation nested = analyze_call_access({"x", "y"}, {}, {2 * (x + 3) - 1, (y + 4) / 2});
+        PGAS_CHECK(nested.dims.size() == 2);
+        PGAS_CHECK(nested.dims[0].kind == CoordKind::Affine);
+        PGAS_CHECK(nested.dims[0].scale_num == 2 && nested.dims[0].scale_den == 1);
+        PGAS_CHECK(nested.dims[0].min_offset == 5 && nested.dims[0].max_offset == 5);
+        PGAS_CHECK(nested.dims[1].kind == CoordKind::Affine);
+        PGAS_CHECK(nested.dims[1].scale_num == 1 && nested.dims[1].scale_den == 2);
+
+        // Identity law: `compose(I, R) == R` and `compose(R, I) == R`.
+        AccessRelation left_id = AccessRelation::compose(id2, nested);
+        AccessRelation right_id = AccessRelation::compose(nested, id2);
+        PGAS_CHECK(left_id.dims[0].scale_num == 2 && left_id.dims[0].min_offset == 5);
+        PGAS_CHECK(right_id.dims[1].scale_den == 2);
+
+        // Metamorphic composition check: `u(x) -> v(x) = u(2*x)` composed with `w(x) = v(x-1) + v(x+1)`
+        // equals direct inlined relation `w_inl(x) = u(2*(x-1)) + u(2*(x+1))` (`scale=2/1`, `[-2..2]`, `span=5`).
+        AccessRelation u_to_v = analyze_call_access({"x"}, {}, {2 * x});
+        AccessRelation v_to_w = analyze_multi_site_access({"x"}, {}, {{x - 1}, {x + 1}});
+        AccessRelation composed = AccessRelation::compose(u_to_v, v_to_w);
+        AccessRelation direct_inlined =
+            analyze_multi_site_access({"x"}, {}, {{2 * (x - 1)}, {2 * (x + 1)}});
+        PGAS_CHECK(composed.dims[0].kind == CoordKind::Affine);
+        PGAS_CHECK(composed.dims[0].scale_num == direct_inlined.dims[0].scale_num);
+        PGAS_CHECK(composed.dims[0].min_offset == direct_inlined.dims[0].min_offset);
+        PGAS_CHECK(composed.dims[0].max_offset == direct_inlined.dims[0].max_offset);
+        PGAS_CHECK(composed.dims[0].stencil_span() == 5);
+
+        // Gather selectivity composition (`local_laplacian` pattern):
+        // `g0(x, y, k) -> l0(x, y, k)` (Identity) composed with `out(x, y) = l0(x, y, idx) + l0(x, y, idx+1)`.
+        ImageParam idx_im(Int(32), 2, "alg_idx_im");
+        Expr idx = clamp(idx_im(x, y), 0, 6);
+        AccessRelation g0_to_l0 = AccessRelation::identity(3);
+        AccessRelation l0_to_out =
+            analyze_multi_site_access({"x", "y"}, {}, {{x, y, idx}, {x, y, clamp(idx + 1, 0, 7)}}, {1024, 1024, 8});
+        AccessRelation g0_to_out = AccessRelation::compose(g0_to_l0, l0_to_out);
+        PGAS_CHECK(g0_to_out.is_pure_spatial_affine(2));
+        PGAS_CHECK(g0_to_out.dims[2].is_data_dependent());
+        PGAS_CHECK(g0_to_out.dims[2].distinct_exprs == 2);
+        PGAS_CHECK(g0_to_out.evaluated_points_per_consumer_point({1024, 1024, 8}) == 2);
+    }
+
+    // 3. Target-free `analyze_program_graph` reused across distinct CPU and GPU `partition_for_hardware` runs.
+    {
+        ImageParam in(Float(32), 2, "alg_reuse_in");
+        in.set_estimates({{0, 512}, {0, 512}});
+        Func f0("alg_f0"), f1("alg_f1"), out("alg_out");
+        f0(x, y) = in(clamp(x, 0, 511), clamp(y, 0, 511)) * 2.0f;
+        f1(x, y) = f0(x - 1, y) + f0(x + 1, y);
+        out(x, y) = f1(x, y - 1) + f1(x, y + 1);
+        out.set_estimates({{0, 512}, {0, 512}});
+        Pipeline p(out);
+
+        FuncGraphInfo base_prog = analyze_program_graph(p);
+        PGAS_CHECK(base_prog.subgraphs.empty());  // No hardware partitioning applied yet!
+        const int f0_i = base_prog.find_node(f0.name())->topo_index;
+        const int out_i = base_prog.find_node(out.name())->topo_index;
+        AccessRelation eff_rel = compose_effective_edge_relation(base_prog, f0_i, out_i);
+        PGAS_CHECK(eff_rel.dims.size() == 2);
+        PGAS_CHECK(eff_rel.dims[0].stencil_span() == 3 && eff_rel.dims[1].stencil_span() == 3);
+
+        const Target cpu_t("x86-64-linux-avx2");
+        const Target gpu_t("x86-64-linux-cuda-cuda_capability_80");
+        FuncGraphInfo cpu_dag = base_prog;
+        FuncGraphInfo gpu_dag = base_prog;
+        partition_for_hardware(cpu_t, HardwareProfile::probe_for_target(cpu_t, false), TuningConfig{}, cpu_dag);
+        partition_for_hardware(gpu_t, HardwareProfile::probe_for_target(gpu_t, false), TuningConfig{}, gpu_dag);
+        PGAS_CHECK(!cpu_dag.subgraphs.empty() && !gpu_dag.subgraphs.empty());
+    }
+
+    return true;
+}
+
 int main() {
     try {
         if (!test_sha256_and_json()) {
@@ -4091,6 +4208,9 @@ int main() {
             return 1;
         }
         if (!test_group_search_engine_and_gpu_additivity()) {
+            return 1;
+        }
+        if (!test_program_algebra_and_composition()) {
             return 1;
         }
     } catch (const Halide::Error &e) {

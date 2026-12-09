@@ -75,6 +75,7 @@ add_executable(
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Legality.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Options.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Placement.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/ProgramAlgebra.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Pruner.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/RecomputeOrStore.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Reduction.cpp
@@ -132,6 +133,7 @@ add_executable(
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Legality.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Options.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Placement.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/ProgramAlgebra.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Pruner.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/RecomputeOrStore.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Reduction.cpp

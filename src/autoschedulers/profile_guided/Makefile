@@ -33,6 +33,7 @@ PROFILE_GUIDED_PLUGIN_SRCS = \
 	$(SRC)/Options.cpp \
 	$(SRC)/Placement.cpp \
 	$(SRC)/ProfileGuided.cpp \
+	$(SRC)/ProgramAlgebra.cpp \
 	$(SRC)/Pruner.cpp \
 	$(SRC)/RecomputeOrStore.cpp \
 	$(SRC)/Reduction.cpp \
@@ -62,6 +63,7 @@ PROFILE_GUIDED_WORKER_SRCS = \
 	$(SRC)/Helpers.cpp \
 	$(SRC)/JsonParser.cpp \
 	$(SRC)/Options.cpp \
+	$(SRC)/ProgramAlgebra.cpp \
 	$(SRC)/RecomputeOrStore.cpp \
 	$(SRC)/RemoteHook.cpp \
 	$(SRC)/SandboxedRunner.cpp \

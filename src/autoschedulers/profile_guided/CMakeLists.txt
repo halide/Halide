@@ -19,6 +19,7 @@ add_autoscheduler(
     Options.cpp
     Placement.cpp
     ProfileGuided.cpp
+    ProgramAlgebra.cpp
     Pruner.cpp
     RecomputeOrStore.cpp
     Reduction.cpp
@@ -56,6 +57,7 @@ add_executable(
     Helpers.cpp
     JsonParser.cpp
     Options.cpp
+    ProgramAlgebra.cpp
     RecomputeOrStore.cpp
     RemoteHook.cpp
     SandboxedRunner.cpp

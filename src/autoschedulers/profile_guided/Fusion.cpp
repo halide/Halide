@@ -166,20 +166,16 @@ void solve_fusion_cuts(const Target &target,
                     (!is_gpu ? node.estimated_root_bytes <= l3_cap_bytes :
                                (node.consumers.size() == 1 && node.root_bounds[0].extent_est >= 8 &&
                                 node.root_bounds[1].extent_est >= 8)) &&
-                    node.func.get_contents().defined() && node.func.has_pure_definition() &&
-                    node.func.args().size() >= 3;
+                    !node.stages.empty() && node.stages[0].is_pure;
                 if (spatially_pure_scatter) {
-                    const std::string &v0 = node.func.args()[0];
-                    const std::string &v1 = node.func.args()[1];
-                    for (const Definition &udef : node.func.updates()) {
-                        if (udef.args().size() < 2) {
-                            spatially_pure_scatter = false;
-                            break;
+                    for (size_t si = 1; si < node.stages.size(); ++si) {
+                        const auto &sc = node.stages[si].algebra.scatter;
+                        if (!sc.has_value()) {
+                            continue;
                         }
-                        const Variable *a0 = udef.args()[0].as<Variable>();
-                        const Variable *a1 = udef.args()[1].as<Variable>();
-                        if (!a0 || !a1 || a0->name != v0 || a1->name != v1 ||
-                            a0->reduction_domain.defined() || a1->reduction_domain.defined()) {
+                        const auto &pt = sc->pure_tileable_dims;
+                        if (std::find(pt.begin(), pt.end(), 0) == pt.end() ||
+                            std::find(pt.begin(), pt.end(), 1) == pt.end()) {
                             spatially_pure_scatter = false;
                             break;
                         }

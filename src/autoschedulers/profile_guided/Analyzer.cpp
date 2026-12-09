@@ -1222,12 +1222,15 @@ void analyze_update_stage_hazards_and_associativity(
     }
 
     if (!sa.rvars.empty()) {
-        AssociativeOp assoc = prove_associativity(node.func.name(), def.args(), def.values());
+        const bool is_assoc = (sa.algebra.contraction.has_value() && sa.algebra.contraction->associative) ||
+                              (sa.algebra.scatter.has_value() && sa.algebra.scatter->associative);
+        const bool is_comm = (sa.algebra.contraction.has_value() && sa.algebra.contraction->commutative) ||
+                             (sa.algebra.scatter.has_value() && sa.algebra.scatter->commutative);
         sa.rvar_is_associative.resize(sa.rvars.size(), false);
         for (size_t rv_i = 0; rv_i < sa.rvars.size(); ++rv_i) {
             sa.rvar_is_associative[rv_i] =
-                assoc.associative() && !sa.has_sequential_self_dep &&
-                (sa.rvars.size() == 1 || rv_i + 1 == sa.rvars.size() || assoc.commutative());
+                is_assoc && !sa.has_sequential_self_dep &&
+                (sa.rvars.size() == 1 || rv_i + 1 == sa.rvars.size() || is_comm);
         }
     }
 }
@@ -1724,11 +1727,9 @@ void partition_func_graph_into_subgraphs(const TuningConfig &tuning, FuncGraphIn
 
 }  // namespace
 
-FuncGraphInfo analyze_func_graph(const Pipeline &pipeline,
-                                 const Target &target,
-                                 const HardwareProfile &hw,
-                                 const TuningConfig &tuning) {
-    user_assert(pipeline.defined()) << "analyze_func_graph: pipeline is undefined\n";
+FuncGraphInfo analyze_program_graph(const Pipeline &pipeline,
+                                    const FuncGraphTuningConfig &dtune) {
+    user_assert(pipeline.defined()) << "analyze_program_graph: pipeline is undefined\n";
 
     FuncGraphInfo dag;
     Pipeline mutable_pipe = pipeline;
@@ -1752,11 +1753,11 @@ FuncGraphInfo analyze_func_graph(const Pipeline &pipeline,
     std::unordered_map<std::string, int> lookup_index;
     initialize_topological_nodes(order, env, output_names, dag, lookup_index);
 
-    Scope<Interval> param_scope = build_parameter_scope(outputs, pipeline.requirements(), tuning.func_graph);
+    Scope<Interval> param_scope = build_parameter_scope(outputs, pipeline.requirements(), dtune);
     FuncValueBounds func_val_bounds =
-        build_safe_func_value_bounds(order, env, tuning.func_graph.value_bounds_max_func_graph_nodes);
+        build_safe_func_value_bounds(order, env, dtune.value_bounds_max_func_graph_nodes);
 
-    propagate_root_bounds_backward(order, tuning.func_graph, param_scope, func_val_bounds, dag);
+    propagate_root_bounds_backward(order, dtune, param_scope, func_val_bounds, dag);
 
     std::vector<std::pair<int, int>> node_octaves_xy(num_nodes, {0, 0});
     std::vector<std::vector<std::pair<bool, bool>>> edge_decimates_xy(num_nodes);
@@ -1875,7 +1876,15 @@ FuncGraphInfo analyze_func_graph(const Pipeline &pipeline,
                 }
 
                 // Collect all Halide Func and Image calls in this stage.
-                const int max_let_nodes = (std::max)(1, tuning.func_graph.small_let_unfold_max_nodes);
+                const int max_let_nodes = (std::max)(1, dtune.small_let_unfold_max_nodes);
+                std::vector<int64_t> root_ext_ests;
+                root_ext_ests.reserve(node.root_bounds.size());
+                for (const DimBound &rb : node.root_bounds) {
+                    root_ext_ests.push_back(rb.extent_est);
+                }
+                sa.algebra = analyze_stage_definition(
+                    node.name, f_args, root_ext_ests, def, sa.is_pure,
+                    max_let_nodes, dtune.max_phase_lcm_period);
                 std::vector<CollectedCallSite> call_sites;
                 for (const Expr &v : def.values()) {
                     collect_stage_calls(v, call_sites, max_let_nodes);
@@ -2091,6 +2100,31 @@ FuncGraphInfo analyze_func_graph(const Pipeline &pipeline,
                         }
                     }
                     record_gather_dims(grp.sites, pdims, ef);
+                    {
+                        std::vector<std::string> stage_pure_names;
+                        stage_pure_names.reserve(sa.pure_dims.size());
+                        for (const DimBound &pd_b : sa.pure_dims) {
+                            stage_pure_names.push_back(pd_b.var);
+                        }
+                        std::vector<std::string> stage_rvar_names;
+                        stage_rvar_names.reserve(sa.rvars.size());
+                        for (const DimBound &rv_b : sa.rvars) {
+                            stage_rvar_names.push_back(rv_b.var);
+                        }
+                        std::vector<std::vector<Expr>> site_arg_lists;
+                        site_arg_lists.reserve(grp.sites.size());
+                        for (const CollectedCallSite *cs : grp.sites) {
+                            site_arg_lists.push_back(cs->unfolded_args);
+                        }
+                        std::vector<int64_t> prod_exts;
+                        if (grp.prod_idx >= 0) {
+                            for (const DimBound &pb : dag.nodes[grp.prod_idx].root_bounds) {
+                                prod_exts.push_back(pb.extent_est);
+                            }
+                        }
+                        ef.relation = analyze_multi_site_access(
+                            stage_pure_names, stage_rvar_names, site_arg_lists, prod_exts, max_let_nodes);
+                    }
 
                     // Syntactic offset/scale analysis across call sites.
                     int affine_spatial_dims = 0;
@@ -2286,7 +2320,7 @@ FuncGraphInfo analyze_func_graph(const Pipeline &pipeline,
                                         dag.nodes[grp.prod_idx].root_bounds[pd].extent_est :
                                         cons_ext;
                                 if (s32 >= 1 && s128 >= s32 && s128 < 96 &&
-                                    static_cast<double>(delta_s) * tuning.func_graph.sublinear_probe_max_growth_ratio <= 96.0 &&
+                                    static_cast<double>(delta_s) * dtune.sublinear_probe_max_growth_ratio <= 96.0 &&
                                     (grp.prod_idx < 0 || prod_ext * 2 <= cons_ext)) {
                                     const int ratio_q = (grp.prod_idx >= 0 && prod_ext >= 1) ?
                                                             static_cast<int>(cons_ext / prod_ext) :
@@ -2364,7 +2398,7 @@ FuncGraphInfo analyze_func_graph(const Pipeline &pipeline,
                 }
 
                 extract_ast_phase_periods_and_min_bytes(
-                    def, f_args, call_sites, tuning.func_graph.max_phase_lcm_period, max_let_nodes,
+                    def, f_args, call_sites, dtune.max_phase_lcm_period, max_let_nodes,
                     node.phase_period_per_dim, node.min_ast_elem_bytes);
                 analyze_stage_operand_reuse_matrix(
                     call_sites, pure_var_set, rvar_set, i, lookup_index, sa);
@@ -2498,6 +2532,24 @@ FuncGraphInfo analyze_func_graph(const Pipeline &pipeline,
     }
 
     mark_round_up_safe_funcs(param_scope, func_val_bounds, dag);
+    return dag;
+}
+
+void partition_for_hardware(const Target &target,
+                            const HardwareProfile &hw,
+                            const TuningConfig &tuning,
+                            FuncGraphInfo &dag) {
+    dag.subgraphs.clear();
+    for (FuncNode &node : dag.nodes) {
+        node.is_structural_cut = false;
+        node.cut_reason.clear();
+        node.subgraph_id = 0;
+        node.has_slice_independent_pyramid = false;
+        node.prefer_inline = false;
+        node.recompute_ns = 0.0;
+        node.materialize_ns = 0.0;
+    }
+
     mark_structural_cut_nodes(target, hw, tuning, dag);
     mark_cheaper_to_recompute(target, hw, dag);
     partition_func_graph_into_subgraphs(tuning, dag);
@@ -2505,7 +2557,53 @@ FuncGraphInfo analyze_func_graph(const Pipeline &pipeline,
     aslog(1) << "ProfileGuided: DAG analyzed (" << dag.nodes.size() << " funcs, "
              << dag.subgraphs.size() << " subgraphs, max_pyramid_depth="
              << dag.max_pyramid_depth << ")\n";
+}
 
+AccessRelation compose_effective_edge_relation(const FuncGraphInfo &dag,
+                                               int producer_idx,
+                                               int consumer_idx) {
+    const int n = static_cast<int>(dag.nodes.size());
+    if (producer_idx < 0 || producer_idx >= n || consumer_idx < 0 || consumer_idx >= n) {
+        return AccessRelation{};
+    }
+    if (producer_idx == consumer_idx) {
+        return AccessRelation::identity(static_cast<int>(dag.nodes[producer_idx].root_bounds.size()));
+    }
+
+    const FuncNode &pnode = dag.nodes[producer_idx];
+    const FuncNode &cnode = dag.nodes[consumer_idx];
+    std::optional<AccessRelation> accumulated;
+
+    for (const EdgeFootprint &ef : cnode.incoming_edges) {
+        if (ef.producer_name == pnode.name) {
+            accumulated = accumulated.has_value() ?
+                              AccessRelation::unify(*accumulated, ef.relation) :
+                              ef.relation;
+            continue;
+        }
+        auto mid_it = dag.name_to_index.find(ef.producer_name);
+        if (mid_it == dag.name_to_index.end() || mid_it->second <= producer_idx ||
+            mid_it->second >= consumer_idx) {
+            continue;
+        }
+        AccessRelation upstream = compose_effective_edge_relation(dag, producer_idx, mid_it->second);
+        if (!upstream.dims.empty()) {
+            AccessRelation path_rel = AccessRelation::compose(upstream, ef.relation);
+            accumulated = accumulated.has_value() ?
+                              AccessRelation::unify(*accumulated, path_rel) :
+                              std::move(path_rel);
+        }
+    }
+
+    return accumulated.value_or(AccessRelation{});
+}
+
+FuncGraphInfo analyze_func_graph(const Pipeline &pipeline,
+                                 const Target &target,
+                                 const HardwareProfile &hw,
+                                 const TuningConfig &tuning) {
+    FuncGraphInfo dag = analyze_program_graph(pipeline, tuning.func_graph);
+    partition_for_hardware(target, hw, tuning, dag);
     return dag;
 }
 

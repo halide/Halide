@@ -3,6 +3,7 @@
 
 #include "HalidePlugin.h"
 #include "HardwareProfile.h"
+#include "ProgramAlgebra.h"
 #include "TuningConfig.h"
 
 #include <cstdint>
@@ -58,6 +59,7 @@ struct EdgeFootprint {
     // expressions across call sites (values read per consumer point on a gathered dim).
     std::vector<bool> data_dependent_dims;
     std::vector<int> distinct_index_exprs_per_dim;
+    AccessRelation relation;
 };
 
 struct StageAnalysis {
@@ -66,6 +68,7 @@ struct StageAnalysis {
     std::vector<DimBound> pure_dims;
     std::vector<DimBound> rvars;
     OpCounts ops;
+    StageAlgebra algebra;
     bool has_scatter_store = false;
     bool has_sequential_self_dep = false;
     bool has_transposed_access = false;
@@ -156,6 +159,25 @@ struct FuncGraphInfo {
         return it == name_to_index.end() ? nullptr : &nodes[it->second];
     }
 };
+
+// Target- and hardware-independent static program analysis (Layer 1).
+// Extracts topological FuncNodes, root_bounds, StageAlgebra, AccessRelations, pyramid octaves,
+// and round_up_safe invariants without consulting Target or HardwareProfile.
+FuncGraphInfo analyze_program_graph(const Pipeline &pipeline,
+                                    const FuncGraphTuningConfig &dtune = FuncGraphTuningConfig{});
+
+// Applies target- and hardware-dependent cut selection, recompute-or-store decisions, and
+// subgraph partitioning onto an already-analyzed `dag` (idempotent across repeated calls).
+void partition_for_hardware(const Target &target,
+                            const HardwareProfile &hw,
+                            const TuningConfig &tuning,
+                            FuncGraphInfo &dag);
+
+// Composes `AccessRelation`s along directed paths from `producer_idx` to `consumer_idx`
+// (representing the effective edge relation if intermediate stages along the path are inlined).
+AccessRelation compose_effective_edge_relation(const FuncGraphInfo &dag,
+                                               int producer_idx,
+                                               int consumer_idx);
 
 FuncGraphInfo analyze_func_graph(const Pipeline &pipeline,
                                  const Target &target,
