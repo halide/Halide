@@ -402,6 +402,7 @@ tests(
     narrow_predicates.cpp
     negative_split_factors.cpp
     nested_tail_strategies.cpp
+    nested_vectors_after_flattening.cpp
     newtons_method.cpp
     no_default_device.cpp
     no_metadata.cpp

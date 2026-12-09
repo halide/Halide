@@ -2471,6 +2471,7 @@ void CodeGen_LLVM::visit(const Load *op) {
 }
 
 void CodeGen_LLVM::visit(const Ramp *op) {
+    internal_assert(op->base.type().is_scalar()) << "Nested vector reached codegen: " << Expr(op) << "\n";
     if (is_const(op->stride) && !is_const(op->base)) {
         // If the stride is const and the base is not (e.g. ramp(x, 1,
         // 4)), we can lift out the stride and broadcast the base so
@@ -2518,6 +2519,7 @@ llvm::Value *CodeGen_LLVM::create_broadcast(llvm::Value *v, int lanes) {
 }
 
 void CodeGen_LLVM::visit(const Broadcast *op) {
+    internal_assert(op->value.type().is_scalar()) << "Nested vector reached codegen: " << Expr(op) << "\n";
     Value *v = codegen(op->value);
     value = create_broadcast(v, op->lanes);
 }
