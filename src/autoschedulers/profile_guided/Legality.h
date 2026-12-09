@@ -21,7 +21,10 @@ FuncScheduleSpec build_safe_root_func_spec(const FuncNode &node,
                                            const HardwareProfile &hw,
                                            const GrammarTuningConfig &gtune = GrammarTuningConfig{});
 
-// Rule 4: Hardware Binding & Legality Validator/Repairer across the full ScheduleTree.
+// Hardware binding & legality validator/repairer: normalizes every Func's placement and storage,
+// demotes illegal loop bindings, rebuilds illegal Funcs as safe roots, and drops or repairs
+// directives (async, prefetch, specialize, virtual nodes, compute_with, bound_extent) that the
+// final loop nests cannot support.
 void apply_hardware_binding_and_legality(ScheduleTree &tree,
                                          const FuncGraphInfo &dag,
                                          const TraceReport *trace,

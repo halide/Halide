@@ -33,7 +33,43 @@ struct Rejection {
     std::string reason;
 };
 
+// Fallbacks for hardware fields a profile leaves unset (<= 0).
 constexpr uint64_t kDefaultPageSizeBytes = 4096;
+constexpr int kDefaultTlbEntries = 1024;
+constexpr uint64_t kDefaultL1dBytes = 32768;
+constexpr uint64_t kDefaultL2BytesPerCore = 1048576;
+constexpr uint64_t kDefaultThreadStackBytes = 1048576;
+constexpr uint64_t kDefaultGpuSharedBytes = 49152;
+constexpr int kDefaultMaxThreadsPerThreadgroup = 1024;
+constexpr int kDefaultGpuThreadRegisters = 32;
+// Per-thread GPU registers the unroll cap assumes are usable, whatever the hardware maximum.
+constexpr int kMaxGpuThreadRegisters = 96;
+
+// Stack allocations are capped at a fraction of the thread stack, but never below a page.
+constexpr uint64_t kMinStackLimitBytes = 4096;
+constexpr uint64_t kThreadStackFractionDivisor = 16;
+// Halide's StorageFolding never folds a line buffer to more rows than this.
+constexpr uint64_t kMaxAutoFoldRows = 256;
+// Producers with 2..4 channels are recomputed per channel when the channel loop is outside them.
+constexpr uint64_t kMaxRecomputedChannels = 4;
+// The CPU root-loop L1D check evaluates a sub-tile of 4 vectors per row and up to 8 unrolled rows.
+constexpr uint64_t kL1EvalVectorsPerRow = 4;
+constexpr uint64_t kMaxL1EvalUnrolledRows = 8;
+// Inlined producer chains deeper than this contribute no extra loads.
+constexpr int kMaxInlineLoadDepth = 8;
+// Unroll products saturate here.
+constexpr int kMaxUnrollProduct = 1024;
+// Small channel loops (`pg_ci*`) of at most this extent share coordinate loads when unrolled.
+constexpr int kMaxSharedLoadChannelUnroll = 4;
+// External input reads are bounded to this multiple of the output bytes (at least 64 B).
+constexpr uint64_t kMaxExternalInputToOutputRatio = 16;
+// Contraction operand reload model: orthogonal tile count cap, async-copy overlap discount,
+// single-operand staging penalty, unstaged reload factor, and the default parallel trip count.
+constexpr double kMaxOrthogonalOperandBlocks = 64.0;
+constexpr double kAsyncStagingOverlapDiscount = 0.90;
+constexpr double kSingleOperandStagingPenalty = 1.35;
+constexpr double kUnstagedOperandReloadFactor = 4.0;
+constexpr uint64_t kDefaultContractionTrips = 16;
 
 // Parallel tasks beyond this count are assumed to overlap their dispatch cost.
 constexpr double kMaxDispatchedTasks = 512.0;
@@ -473,7 +509,7 @@ double compute_outer_channel_recompute(const FuncNode &host_node,
         return 1.0;
     }
     const uint64_t c_ext = dim_extent_u64(host_node, 2);
-    if (c_ext < 2 || c_ext > 4) {
+    if (c_ext < 2 || c_ext > kMaxRecomputedChannels) {
         return 1.0;
     }
     const std::string &c_var = host_node.root_bounds[2].var;
@@ -761,7 +797,7 @@ void populate_sliding_window_footprint(const FuncNode &node,
         const uint64_t warmup_rows =
             (std::max)(uint64_t{2}, (std::max)(uint64_t{1} + cum_halo_y, fp.max_cons_span_y + uint64_t{1}));
         uint64_t auto_fold_rows = 1ULL;
-        while (auto_fold_rows < warmup_rows && auto_fold_rows < 256ULL) {
+        while (auto_fold_rows < warmup_rows && auto_fold_rows < kMaxAutoFoldRows) {
             auto_fold_rows <<= 1;
         }
         alloc_y = (std::min)(alloc_y, auto_fold_rows);
@@ -1216,9 +1252,9 @@ bool evaluate_gpu_shared_working_set(ScheduleTree &candidate,
                                      Rejection *rejection) {
     const uint64_t shared_limit = hw.gpu.threadgroup_memory_bytes > 0 ?
                                       hw.gpu.threadgroup_memory_bytes :
-                                      49152ULL;
+                                      kDefaultGpuSharedBytes;
     const uint64_t max_threads = static_cast<uint64_t>(
-        hw.gpu.max_threads_per_threadgroup > 0 ? hw.gpu.max_threads_per_threadgroup : 1024);
+        hw.gpu.max_threads_per_threadgroup > 0 ? hw.gpu.max_threads_per_threadgroup : kDefaultMaxThreadsPerThreadgroup);
 
     const int total_nodes = static_cast<int>(dag.nodes.size());
     SharedMemoryLivenessArena shared_arena;
@@ -1324,13 +1360,13 @@ bool evaluate_cpu_l1_working_set(ScheduleTree &candidate,
                                  const PrunerTuningConfig &ptune) {
     const uint64_t l1d_bytes = hw.cache_hierarchy.l1d_bytes_per_core > 0 ?
                                    hw.cache_hierarchy.l1d_bytes_per_core :
-                                   32768ULL;
+                                   kDefaultL1dBytes;
     const uint64_t l1d_budget =
         static_cast<uint64_t>(ptune.l1d_utilization_cap * static_cast<double>(l1d_bytes));
     const uint64_t thread_stack = hw.core_topology.thread_stack_bytes > 0 ?
                                       hw.core_topology.thread_stack_bytes :
-                                      1048576ULL;
-    const uint64_t os_stack_limit = (std::max)(uint64_t{4096}, thread_stack / 16ULL);
+                                      kDefaultThreadStackBytes;
+    const uint64_t os_stack_limit = (std::max)(kMinStackLimitBytes, thread_stack / kThreadStackFractionDivisor);
     const uint64_t stack_limit = (std::min)({l1d_budget, ptune.stack_hard_cap_bytes, os_stack_limit});
 
     for (int f_idx : sg.func_indices) {
@@ -1370,14 +1406,14 @@ bool evaluate_cpu_l1_working_set(ScheduleTree &candidate,
         if (!spec->stages.empty()) {
             for (const auto &b : spec->stages[0].bindings) {
                 if (b.annotation == LoopAnnotation::Unroll && b.var.find("yi") != std::string::npos) {
-                    inner_eval_ty = (std::min)(fp.tile_y, uint64_t{8});
+                    inner_eval_ty = (std::min)(fp.tile_y, kMaxL1EvalUnrolledRows);
                     break;
                 }
             }
         }
         const uint64_t nat_lanes_root =
             static_cast<uint64_t>((std::max)(1, hw.simd.natural_lanes(primary_type(node))));
-        const uint64_t inner_eval_tx = (std::min)(fp.tile_x, nat_lanes_root * uint64_t{4});
+        const uint64_t inner_eval_tx = (std::min)(fp.tile_x, nat_lanes_root * kL1EvalVectorsPerRow);
         const uint64_t ws_l1 = compute_root_inner_l1_bytes(
             f_idx, (std::max)(uint64_t{1}, inner_eval_tx), inner_eval_ty, candidate, dag, sg, plan);
         spec->est_l1_bytes = ws_l1;
@@ -1539,7 +1575,7 @@ bool evaluate_l2_and_memory_limit(ScheduleTree &candidate,
     const uint64_t n_shared_threads = static_cast<uint64_t>(cluster_cores * smt);
     const uint64_t l2_capacity = hw.cache_hierarchy.l2_bytes_per_core > 0 ?
                                      hw.cache_hierarchy.l2_bytes_per_core :
-                                     1048576ULL;
+                                     kDefaultL2BytesPerCore;
     const double effective_sharers =
         static_cast<double>(cluster_cores) * (smt > 1 ? ptune.l2_smt_contention_factor : 1.0);
     const uint64_t l2_budget_per_thread = (std::max)(uint64_t{1},
@@ -2187,7 +2223,7 @@ bool evaluate_and_repair_tlb_pages(ScheduleTree &candidate,
     const uint64_t page_size = static_cast<uint64_t>(
         hw.cache_hierarchy.page_size_bytes > 0 ? hw.cache_hierarchy.page_size_bytes : kDefaultPageSizeBytes);
     const uint64_t tlb_entries = static_cast<uint64_t>(
-        hw.cache_hierarchy.tlb_entries > 0 ? hw.cache_hierarchy.tlb_entries : 1024);
+        hw.cache_hierarchy.tlb_entries > 0 ? hw.cache_hierarchy.tlb_entries : kDefaultTlbEntries);
     const uint64_t tlb_budget = (std::max)(uint64_t{1},
                                            static_cast<uint64_t>(std::floor(ptune.tlb_utilization_cap * static_cast<double>(tlb_entries))));
 
@@ -2283,7 +2319,7 @@ int64_t sum_inlined_loads(const FuncNode &node,
                           const ScheduleTree &candidate,
                           const FuncGraphInfo &dag,
                           int depth = 0) {
-    if (depth > 8) {
+    if (depth > kMaxInlineLoadDepth) {
         return 0;
     }
     int64_t extra_loads = 0;
@@ -2329,15 +2365,15 @@ StageUnrollFactors compute_stage_unroll_factors(const FuncNode &node,
         int ext = 1;
         const auto it = var_extents.find(b.var);
         if (it != var_extents.end()) {
-            ext = static_cast<int>((std::min)(it->second, uint64_t{1024}));
+            ext = static_cast<int>((std::min)(it->second, static_cast<uint64_t>(kMaxUnrollProduct)));
         }
         if (b.is_rvar) {
-            uf.rvar_unroll = (std::min)(1024, uf.rvar_unroll * (std::max)(1, ext));
-        } else if (b.var.rfind("pg_ci", 0) == 0 && ext <= 4) {
+            uf.rvar_unroll = (std::min)(kMaxUnrollProduct, uf.rvar_unroll * (std::max)(1, ext));
+        } else if (b.var.rfind("pg_ci", 0) == 0 && ext <= kMaxSharedLoadChannelUnroll) {
             // Small channel unrolling (`0..3`) shares spatial/coordinate loads via CSE.
             uf.channel_unroll = (std::max)(uf.channel_unroll, ext);
         } else {
-            binding_spatial_prod = (std::min)(1024, binding_spatial_prod * (std::max)(1, ext));
+            binding_spatial_prod = (std::min)(kMaxUnrollProduct, binding_spatial_prod * (std::max)(1, ext));
         }
     }
     uf.spatial_unroll = (std::max)(uf.spatial_unroll, binding_spatial_prod);
@@ -2438,8 +2474,8 @@ bool evaluate_register_unroll_cap(const ScheduleTree &candidate,
                                   const PrunerTuningConfig &ptune) {
     const int cpu_vec_regs = (std::max)(1, hw.simd.num_vector_registers);
     const int gpu_thread_regs = hw.gpu.max_registers_per_thread > 0 ?
-                                    (std::min)(96, hw.gpu.max_registers_per_thread) :
-                                    32;
+                                    (std::min)(kMaxGpuThreadRegisters, hw.gpu.max_registers_per_thread) :
+                                    kDefaultGpuThreadRegisters;
     const int available_regs = is_gpu ? (std::max)(cpu_vec_regs, gpu_thread_regs) : cpu_vec_regs;
 
     for (int f_idx : sg.func_indices) {
@@ -2608,7 +2644,7 @@ uint64_t estimate_external_input_root_bytes(const FuncNode &node, const FuncGrap
             saturating_mul_u64(pts, static_cast<uint64_t>((std::max)(1, arg.type.bytes()))));
     }
     const uint64_t max_reasonable_in =
-        saturating_mul_u64((std::max)(uint64_t{64}, estimated_root_bytes_u64(node)), 16ULL);
+        saturating_mul_u64((std::max)(uint64_t{64}, estimated_root_bytes_u64(node)), kMaxExternalInputToOutputRatio);
     ext_root_bytes = (std::min)(ext_root_bytes, max_reasonable_in);
     return ext_root_bytes > 0 ? ext_root_bytes : estimated_root_bytes_u64(node);
 }
@@ -2653,8 +2689,7 @@ double estimate_root_func_dram_bytes(int f_idx,
 
     if (!any_root_leaf && (ext_tile_bytes > 0 || (node.is_output && !dag.inferred_args.empty()))) {
         double ext_bytes = static_cast<double>(estimate_external_input_root_bytes(node, dag));
-        // Law 1 (Memory Placement & Staging Law — Contraction Panel Reload Accounting):
-        // On outer-product contractions (`has_rvar_bound_producer`), each threadblock / L2 tile
+        // Contraction panel reload accounting: on outer-product contractions (`has_rvar_bound_producer`), each threadblock / L2 tile
         // re-streams external operand panels across orthogonal output tiles; cooperative `.in()`
         // staging (`WrapEdge`) and 2D `(cx * cy)` register tiles divide off-chip reloads.
         int num_in_bufs = 0;
@@ -2695,16 +2730,16 @@ double estimate_root_func_dram_bytes(int f_idx,
             const FuncScheduleSpec *root_spec = find_spec(candidate, node);
             const uint64_t trips = root_spec ?
                                        estimate_parallel_trips(node, *root_spec, fp.tile_x, fp.tile_y, is_gpu) :
-                                       uint64_t{16};
-            const double ortho_blocks = std::clamp(std::sqrt(static_cast<double>((std::max)(uint64_t{1}, trips))), 1.0, 64.0);
+                                       kDefaultContractionTrips;
+            const double ortho_blocks = std::clamp(std::sqrt(static_cast<double>((std::max)(uint64_t{1}, trips))), 1.0, kMaxOrthogonalOperandBlocks);
             double reload_mult = 1.0;
             if (staged_in_count > 0) {
-                const double overlap_discount = (async_in_count > 0) ? 0.90 : 1.0;
-                const double dual_stage_div = (staged_in_count >= 2) ? 1.0 : 1.35;
+                const double overlap_discount = (async_in_count > 0) ? kAsyncStagingOverlapDiscount : 1.0;
+                const double dual_stage_div = (staged_in_count >= 2) ? 1.0 : kSingleOperandStagingPenalty;
                 reload_mult = ortho_blocks * overlap_discount * dual_stage_div /
                               std::sqrt(static_cast<double>((std::max)(1, max_reg_tile)));
             } else {
-                reload_mult = ortho_blocks * 4.0 /
+                reload_mult = ortho_blocks * kUnstagedOperandReloadFactor /
                               std::sqrt(static_cast<double>((std::max)(1, max_reg_tile)));
             }
             ext_bytes *= (std::max)(1.0, reload_mult);

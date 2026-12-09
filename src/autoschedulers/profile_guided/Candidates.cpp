@@ -178,7 +178,7 @@ bool is_subgraph_fully_locked(const FuncGraphInfo &dag,
     return true;
 }
 
-// Legalizes `cand` via Rule 4 and appends it to `buckets.tier1` (if `high_priority`) or
+// Legalizes `cand` via `apply_hardware_binding_and_legality` and appends it to `buckets.tier1` (if `high_priority`) or
 // `buckets.tier2` when its `structural_hash()` has not been seen yet.
 // Inputs: `high_priority`, `dag`, `trace_ptr`, `target`, `hw`, `gtune`.
 // Side effects: mutates/moves `cand` and inserts into `buckets`.
