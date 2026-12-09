@@ -4,6 +4,7 @@
 #include "Analyzer.h"
 #include "HardwareProfile.h"
 #include "SandboxedRunner.h"
+#include "ScheduleState.h"
 #include "ScheduleTree.h"
 #include "TuningConfig.h"
 
@@ -51,7 +52,8 @@ public:
     static FeatureVec extract_features(const FuncScheduleSpec &spec,
                                        const FuncNode &node,
                                        const FuncProfileMetrics *metrics,
-                                       const HardwareProfile &hw);
+                                       const HardwareProfile &hw,
+                                       const EvaluatedFuncState *eval_state = nullptr);
 
     void add_observation(const FeatureVec &x,
                          double measured_time_ns,

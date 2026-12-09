@@ -34,6 +34,19 @@ std::optional<LoopFootprint> compute_loop_footprint(const FuncNode &node,
                                                     const StageScheduleSpec &st,
                                                     const std::string &at_var);
 
+// Unified loop-variable extent & origin-dimension propagation across `StageScheduleSpec` splits
+// and fuses (shared by `Pruner` capacity checks and `ScheduleExplainer` annotations).
+struct StageLoopMetadata {
+    std::map<std::string, uint64_t> est_extent;
+    std::map<std::string, int64_t> known_extent;
+    std::map<std::string, std::string> origin_dim;
+};
+
+StageLoopMetadata compute_stage_loop_metadata(const FuncNode &node,
+                                              const FuncScheduleSpec &spec,
+                                              size_t stage_idx,
+                                              bool root_extents_known = true);
+
 // Computes the last block-level topological realization step inside `root_host`'s GPU kernel at
 // which `read_sites` consume a `GPUShared` stage `idx`.
 int compute_gpu_shared_death_step(const FuncGraphInfo &dag,

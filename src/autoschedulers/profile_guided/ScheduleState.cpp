@@ -138,6 +138,77 @@ std::optional<LoopFootprint> compute_loop_footprint(const FuncNode &node,
     return fp;
 }
 
+StageLoopMetadata compute_stage_loop_metadata(const FuncNode &node,
+                                              const FuncScheduleSpec &spec,
+                                              size_t stage_idx,
+                                              bool root_extents_known) {
+    StageLoopMetadata meta;
+    if (stage_idx < node.stages.size()) {
+        const StageAnalysis &sa = node.stages[stage_idx];
+        for (const auto &d : sa.pure_dims) {
+            meta.est_extent[d.var] = static_cast<uint64_t>((std::max)(int64_t{1}, d.extent_est));
+            meta.known_extent[d.var] = (stage_idx == 0 && root_extents_known) ? d.extent_est : 0;
+            meta.origin_dim[d.var] = d.var;
+        }
+        for (const auto &r : sa.rvars) {
+            meta.est_extent[r.var] = static_cast<uint64_t>((std::max)(int64_t{1}, r.extent_est));
+            meta.known_extent[r.var] = 0;
+            meta.origin_dim[r.var] = r.var;
+        }
+    }
+    if (meta.est_extent.empty()) {
+        for (const auto &d : node.root_bounds) {
+            meta.est_extent[d.var] = static_cast<uint64_t>((std::max)(int64_t{1}, d.extent_est));
+            meta.known_extent[d.var] = (stage_idx == 0 && root_extents_known) ? d.extent_est : 0;
+            meta.origin_dim[d.var] = d.var;
+        }
+    }
+    for (const BoundExtentSpec &be : spec.bound_extents) {
+        if (!be.dim_var.empty() && be.extent > 0) {
+            auto it = meta.est_extent.find(be.dim_var);
+            if (it != meta.est_extent.end()) {
+                it->second = static_cast<uint64_t>(be.extent);
+            }
+        }
+    }
+    if (stage_idx >= spec.stages.size()) {
+        return meta;
+    }
+
+    const StageScheduleSpec &ss = spec.stages[stage_idx];
+    for (const SplitDirective &sp : ss.splits) {
+        const uint64_t factor = static_cast<uint64_t>((std::max)(1, sp.factor));
+        const auto eit = meta.est_extent.find(sp.old_var);
+        const uint64_t parent_est = (eit != meta.est_extent.end()) ? eit->second : factor;
+        meta.est_extent[sp.inner_var] = factor;
+        meta.est_extent[sp.outer_var] = (std::max)(uint64_t{1}, (parent_est + factor - 1ULL) / factor);
+
+        const int64_t ke = meta.known_extent.count(sp.old_var) ? meta.known_extent[sp.old_var] : 0;
+        const int64_t kf = static_cast<int64_t>(factor);
+        meta.known_extent[sp.outer_var] = ke > 0 ? (ke + kf - 1) / kf : 0;
+        meta.known_extent[sp.inner_var] = kf;
+
+        const std::string orig =
+            meta.origin_dim.count(sp.old_var) ? meta.origin_dim[sp.old_var] : sp.old_var;
+        meta.origin_dim[sp.outer_var] = orig;
+        meta.origin_dim[sp.inner_var] = orig;
+    }
+    for (const FuseDirective &fu : ss.fuses) {
+        const uint64_t e1 = meta.est_extent.count(fu.var1) ? meta.est_extent[fu.var1] : 1ULL;
+        const uint64_t e2 = meta.est_extent.count(fu.var2) ? meta.est_extent[fu.var2] : 1ULL;
+        meta.est_extent[fu.fused_var] = sat_mul_u64(e1, e2);
+
+        const int64_t ka = meta.known_extent.count(fu.var1) ? meta.known_extent[fu.var1] : 0;
+        const int64_t kb = meta.known_extent.count(fu.var2) ? meta.known_extent[fu.var2] : 0;
+        meta.known_extent[fu.fused_var] = (ka > 0 && kb > 0) ? (ka * kb) : 0;
+
+        const std::string oa = meta.origin_dim.count(fu.var1) ? meta.origin_dim[fu.var1] : fu.var1;
+        const std::string ob = meta.origin_dim.count(fu.var2) ? meta.origin_dim[fu.var2] : fu.var2;
+        meta.origin_dim[fu.fused_var] = (oa == ob) ? oa : (oa + "," + ob);
+    }
+    return meta;
+}
+
 int compute_gpu_shared_death_step(const FuncGraphInfo &dag,
                                   const ScheduleTree &tree,
                                   int root_host,

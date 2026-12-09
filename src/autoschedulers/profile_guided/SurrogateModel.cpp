@@ -70,7 +70,8 @@ void classify_traffic_gb(const FuncScheduleSpec &spec,
                          const HardwareProfile &hw,
                          double total_gb,
                          double dev_copy_gb,
-                         Vec6 &x) {
+                         Vec6 &x,
+                         const EvaluatedFuncState *eval_state = nullptr) {
     const uint64_t l1_cap = (std::max)(uint64_t{1024}, hw.cache_hierarchy.l1d_bytes_per_core);
     const uint64_t l2_cap = (std::max)(l1_cap, hw.cache_hierarchy.l2_bytes_per_core);
     x[3] += dev_copy_gb;
@@ -97,16 +98,20 @@ void classify_traffic_gb(const FuncScheduleSpec &spec,
     }
 
     if (spec.placement == PlacementKind::StoreAtComputeAt) {
-        if (spec.est_l2_bytes > l2_cap) {
+        const uint64_t ring_bytes =
+            spec.est_l2_bytes > 0 ?
+                spec.est_l2_bytes :
+                (eval_state != nullptr ? eval_state->store_box_bytes : 0ULL);
+        if (ring_bytes > l2_cap) {
             const double dram_frac = std::clamp(
-                1.0 - static_cast<double>(l2_cap) / static_cast<double>(spec.est_l2_bytes), 0.2, 0.8);
+                1.0 - static_cast<double>(l2_cap) / static_cast<double>(ring_bytes), 0.2, 0.8);
             x[1] += 0.3 * (1.0 - dram_frac) * total_gb;
             x[2] += 0.7 * (1.0 - dram_frac) * total_gb;
             x[3] += dram_frac * total_gb;
             return;
         }
         const double l1_share =
-            (spec.fold_storage.has_value() || (spec.est_l2_bytes > 0 && spec.est_l2_bytes <= l1_cap)) ? 0.6 : 0.4;
+            (spec.fold_storage.has_value() || (ring_bytes > 0 && ring_bytes <= l1_cap)) ? 0.6 : 0.4;
         x[1] += l1_share * total_gb;
         x[2] += (1.0 - l1_share) * total_gb;
         return;
@@ -117,9 +122,11 @@ void classify_traffic_gb(const FuncScheduleSpec &spec,
             0 :
             ((spec.est_l1_bytes > 0) ?
                  spec.est_l1_bytes :
-                 static_cast<uint64_t>((std::max)(1, spec.tile_x)) *
-                     static_cast<uint64_t>((std::max)(1, spec.tile_y)) *
-                     static_cast<uint64_t>((std::max)(1, node.bytes_per_point)));
+                 ((eval_state != nullptr && eval_state->store_box_bytes > 0) ?
+                      eval_state->store_box_bytes :
+                      static_cast<uint64_t>((std::max)(1, spec.tile_x)) *
+                          static_cast<uint64_t>((std::max)(1, spec.tile_y)) *
+                          static_cast<uint64_t>((std::max)(1, node.bytes_per_point))));
     if (tile_bytes <= l1_cap) {
         x[1] += total_gb;
     } else if (tile_bytes <= l2_cap) {
@@ -416,7 +423,8 @@ Vec6 estimate_analytical_features(const FuncScheduleSpec &spec,
                                   const FuncNode &node,
                                   const HardwareProfile &hw,
                                   StageOpRates rates,
-                                  double root_pts) {
+                                  double root_pts,
+                                  const EvaluatedFuncState *eval_state) {
     Vec6 x{};
     int64_t halo_x = 0;
     int64_t halo_y = 0;
@@ -438,7 +446,9 @@ Vec6 estimate_analytical_features(const FuncScheduleSpec &spec,
     const double fanout = static_cast<double>((std::max)(size_t{1}, node.consumers.size()));
 
     double recompute = 1.0;
-    if (spec.placement == PlacementKind::ComputeInline) {
+    if (eval_state != nullptr && eval_state->evaluation_multiplier > 0.0) {
+        recompute = eval_state->evaluation_multiplier;
+    } else if (spec.placement == PlacementKind::ComputeInline) {
         recompute = fanout * static_cast<double>((1 + halo_x) * (1 + halo_y));
     } else if (spec.placement == PlacementKind::StoreAtComputeAt) {
         recompute = fanout * ((tx + static_cast<double>(halo_x)) / tx);
@@ -458,7 +468,7 @@ Vec6 estimate_analytical_features(const FuncScheduleSpec &spec,
     const double eff_stores_per_pt =
         (spec.placement == PlacementKind::ComputeInline) ? 0.0 : rates.stores_per_pt;
     const double total_gb = pts * (rates.loads_per_pt + eff_stores_per_pt) * bpp * 1e-9;
-    classify_traffic_gb(spec, node, hw, total_gb, 0.0, x);
+    classify_traffic_gb(spec, node, hw, total_gb, 0.0, x, eval_state);
 
     bool has_parallel = false;
     bool has_vectorize = (spec.placement == PlacementKind::ComputeInline);
@@ -881,10 +891,13 @@ SurrogateModel::FeatureVec SurrogateModel::compute_roofline_prior(const Hardware
         (std::isfinite(hw.memory_system.peak_fp32_gflops) && hw.memory_system.peak_fp32_gflops > 1.0) ?
             hw.memory_system.peak_fp32_gflops :
             1.0;
+    const double raw_dram_bw =
+        (std::isfinite(hw.memory_system.measured_dram_bw_gbps) &&
+         hw.memory_system.measured_dram_bw_gbps > 1.0) ?
+            hw.memory_system.measured_dram_bw_gbps :
+            hw.memory_system.sustained_dram_bw_gbps;
     const double dram_bw_gbps =
-        (std::isfinite(hw.memory_system.sustained_dram_bw_gbps) && hw.memory_system.sustained_dram_bw_gbps > 1.0) ?
-            hw.memory_system.sustained_dram_bw_gbps :
-            1.0;
+        (std::isfinite(raw_dram_bw) && raw_dram_bw > 1.0) ? raw_dram_bw : 1.0;
     const double l1_bw_gbps = (std::max)(dram_bw_gbps * 8.0, 256.0);
     const double l2_bw_gbps = (std::max)(dram_bw_gbps * 3.0, 128.0);
 
@@ -901,14 +914,15 @@ SurrogateModel::FeatureVec SurrogateModel::compute_roofline_prior(const Hardware
 SurrogateModel::FeatureVec SurrogateModel::extract_features(const FuncScheduleSpec &spec,
                                                             const FuncNode &node,
                                                             const FuncProfileMetrics *metrics,
-                                                            const HardwareProfile &hw) {
+                                                            const HardwareProfile &hw,
+                                                            const EvaluatedFuncState *eval_state) {
     const int64_t root_pts_i64 = (std::max)(int64_t{1}, node.estimated_root_points);
     const double root_pts = static_cast<double>(root_pts_i64);
     const StageOpRates rates = accumulate_stage_op_rates(spec, node, root_pts_i64);
     if (metrics != nullptr) {
         return extract_measured_features(spec, node, *metrics, hw, rates, root_pts);
     }
-    return estimate_analytical_features(spec, node, hw, rates, root_pts);
+    return estimate_analytical_features(spec, node, hw, rates, root_pts, eval_state);
 }
 
 SurrogateModel::NumericCoords4D SurrogateModel::extract_numeric_coords(const FuncScheduleSpec &spec) {

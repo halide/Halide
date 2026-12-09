@@ -73,6 +73,10 @@ public:
     SurrogateCostEvaluator(const FuncGraphInfo &dag,
                            const HardwareProfile &hw,
                            const SurrogateModel &surrogate);
+    SurrogateCostEvaluator(const FuncGraphInfo &dag,
+                           const TraceReport *trace,
+                           const HardwareModel &hw_model,
+                           const SurrogateModel &surrogate);
     std::string_view name() const override {
         return "SurrogateCost";
     }
@@ -80,7 +84,9 @@ public:
 
 private:
     const FuncGraphInfo &dag_;
-    const HardwareProfile &hw_;
+    const TraceReport *trace_ = nullptr;
+    HardwareModel owned_hw_model_;
+    const HardwareModel &hw_model_;
     const SurrogateModel &surrogate_;
 };
 

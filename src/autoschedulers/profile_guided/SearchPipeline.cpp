@@ -130,12 +130,24 @@ CostEvaluation AnalyticalCostEvaluator::evaluate(const ScheduleTree &candidate, 
 SurrogateCostEvaluator::SurrogateCostEvaluator(const FuncGraphInfo &dag,
                                                const HardwareProfile &hw,
                                                const SurrogateModel &surrogate)
-    : dag_(dag), hw_(hw), surrogate_(surrogate) {
+    : dag_(dag),
+      trace_(nullptr),
+      owned_hw_model_(HardwareModel::from_profile(get_host_target(), hw)),
+      hw_model_(owned_hw_model_),
+      surrogate_(surrogate) {
+}
+
+SurrogateCostEvaluator::SurrogateCostEvaluator(const FuncGraphInfo &dag,
+                                               const TraceReport *trace,
+                                               const HardwareModel &hw_model,
+                                               const SurrogateModel &surrogate)
+    : dag_(dag), trace_(trace), owned_hw_model_(), hw_model_(hw_model), surrogate_(surrogate) {
 }
 
 CostEvaluation SurrogateCostEvaluator::evaluate(const ScheduleTree &candidate, double /*budget_sec*/) {
+    const ScheduleDiagnosis diag = analyze_schedule_state(dag_, trace_, candidate, hw_model_);
     CostEvaluation res;
-    res.succeeded = true;
+    res.succeeded = diag.legal && diag.capacities_feasible;
     double sum_ns = 0.0;
     const size_t n = std::min(dag_.nodes.size(), candidate.funcs.size());
     for (size_t i = 0; i < n; ++i) {
@@ -145,7 +157,9 @@ CostEvaluation SurrogateCostEvaluator::evaluate(const ScheduleTree &candidate, d
             (spec.placement == PlacementKind::ComputeInline && !node.is_output)) {
             continue;
         }
-        const auto feats = SurrogateModel::extract_features(spec, node, nullptr, hw_);
+        const EvaluatedFuncState *eval_st = i < diag.funcs.size() ? &diag.funcs[i] : nullptr;
+        const auto feats =
+            SurrogateModel::extract_features(spec, node, nullptr, hw_model_.raw_profile, eval_st);
         sum_ns += surrogate_.predict_func_candidate_score_ns(node.name, spec, feats);
     }
     res.estimated_ns = sum_ns;
@@ -1203,10 +1217,14 @@ private:
     static double predict_move_ns(const SurrogateModel &surrogate,
                                   const ScheduleMove &mv,
                                   const FuncGraphInfo &dag,
-                                  const std::map<std::string, FuncProfileMetrics> &best_metrics,
-                                  const HardwareProfile &hw) {
+                                  const TraceReport *trace,
+                                  const HardwareModel &hw_model,
+                                  const std::map<std::string, FuncProfileMetrics> &best_metrics) {
+        const ScheduleDiagnosis diag = analyze_schedule_state(dag, trace, mv.candidate, hw_model);
+        const HardwareProfile &hw = hw_model.raw_profile;
         double total_ns = 0.0;
-        for (const FuncNode &node : dag.nodes) {
+        for (size_t i = 0; i < dag.nodes.size(); ++i) {
+            const FuncNode &node = dag.nodes[i];
             const FuncScheduleSpec *spec = mv.candidate.find_func(node.name);
             if (spec == nullptr || spec->placement == PlacementKind::ComputeInline) {
                 continue;
@@ -1219,7 +1237,9 @@ private:
                     m_ptr = &it->second;
                 }
             }
-            const auto feat = SurrogateModel::extract_features(*spec, node, m_ptr, hw);
+            const EvaluatedFuncState *eval_st =
+                i < diag.funcs.size() ? &diag.funcs[i] : nullptr;
+            const auto feat = SurrogateModel::extract_features(*spec, node, m_ptr, hw, eval_st);
             if (is_mutated) {
                 total_ns += surrogate.predict_func_candidate_score_ns(node.name, *spec, feat);
             } else {
@@ -1315,8 +1335,9 @@ private:
             if (!neighbor_hashes.insert(mv.candidate.structural_hash()).second) {
                 continue;
             }
-            mv.estimated_delta_ns =
-                predict_move_ns(*session.surrogate, mv, session.dag, session.best_metrics, hw);
+            mv.estimated_delta_ns = predict_move_ns(
+                *session.surrogate, mv, session.dag, session.trace, session.hw_model,
+                session.best_metrics);
             feasible_neighbors.push_back(std::move(mv));
         }
 

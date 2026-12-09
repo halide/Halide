@@ -1,6 +1,9 @@
 #include "ScheduleExplainer.h"
 
+#include "HardwareModel.h"
+#include "Helpers.h"
 #include "SandboxedRunner.h"
+#include "ScheduleState.h"
 
 #include <algorithm>
 #include <cmath>
@@ -115,67 +118,28 @@ const char *memory_name(MemoryType m) {
     }
 }
 
-// Loop extents of one stage, starting from the extents of its pure dims, plus the original dim
-// each loop var came from.
-struct LoopInfo {
-    std::map<std::string, int64_t> extent;
-    std::map<std::string, std::string> origin;
-};
-
-LoopInfo stage_loops(const StageScheduleSpec &st,
-                     const std::vector<std::string> &args,
-                     const std::vector<int64_t> &arg_extents) {
-    LoopInfo li;
-    for (size_t d = 0; d < args.size(); ++d) {
-        li.extent[args[d]] = d < arg_extents.size() ? arg_extents[d] : 0;
-        li.origin[args[d]] = args[d];
-    }
-    for (const SplitDirective &sp : st.splits) {
-        const int64_t e = li.extent.count(sp.old_var) ? li.extent[sp.old_var] : 0;
-        const int64_t f = (std::max)(1, sp.factor);
-        li.extent[sp.outer_var] = e > 0 ? (e + f - 1) / f : 0;
-        li.extent[sp.inner_var] = f;
-        const std::string o = li.origin.count(sp.old_var) ? li.origin[sp.old_var] : sp.old_var;
-        li.origin[sp.outer_var] = o;
-        li.origin[sp.inner_var] = o;
-    }
-    for (const FuseDirective &fu : st.fuses) {
-        const int64_t a = li.extent.count(fu.var1) ? li.extent[fu.var1] : 0;
-        const int64_t b = li.extent.count(fu.var2) ? li.extent[fu.var2] : 0;
-        li.extent[fu.fused_var] = (a > 0 && b > 0) ? a * b : 0;
-        const std::string oa = li.origin.count(fu.var1) ? li.origin[fu.var1] : fu.var1;
-        const std::string ob = li.origin.count(fu.var2) ? li.origin[fu.var2] : fu.var2;
-        li.origin[fu.fused_var] = oa == ob ? oa : oa + "," + ob;
-    }
-    return li;
+std::string origin_of(const StageLoopMetadata &li, const std::string &var) {
+    auto it = li.origin_dim.find(var);
+    return it == li.origin_dim.end() ? var : it->second;
 }
 
-std::string origin_of(const LoopInfo &li, const std::string &var) {
-    auto it = li.origin.find(var);
-    return it == li.origin.end() ? var : it->second;
-}
-
-int64_t extent_of(const LoopInfo &li, const std::string &var) {
-    auto it = li.extent.find(var);
-    return it == li.extent.end() ? 0 : it->second;
+int64_t extent_of(const StageLoopMetadata &li, const std::string &var) {
+    auto it = li.known_extent.find(var);
+    return it == li.known_extent.end() ? 0 : it->second;
 }
 
 void describe_stage(const FuncNode &node,
                     const FuncScheduleSpec &spec,
-                    const StageScheduleSpec &st,
+                    size_t stage_pos,
                     bool at_root,
-                    const Target &target,
-                    const HardwareProfile &hw,
+                    const HardwareModel &hw_model,
                     std::vector<std::string> &parts,
                     std::vector<std::string> &checks) {
-    const std::vector<std::string> args = node.func.args();
-    std::vector<int64_t> arg_extents;
-    if (st.stage_index == 0 && at_root) {
-        for (const DimBound &db : node.root_bounds) {
-            arg_extents.push_back(db.extent_est);
-        }
-    }
-    const LoopInfo li = stage_loops(st, args, arg_extents);
+    const StageScheduleSpec &st = spec.stages[stage_pos];
+    const HardwareProfile &hw = hw_model.raw_profile;
+    const bool is_gpu = hw_model.caps.is_gpu;
+    const std::vector<std::string> args = get_pure_storage_args(node);
+    const StageLoopMetadata li = compute_stage_loop_metadata(node, spec, stage_pos, at_root);
     const std::string prefix = st.stage_index == 0 ? "" : "Update " + std::to_string(st.stage_index) + ": ";
     std::vector<std::string> facts;
 
@@ -215,10 +179,10 @@ void describe_stage(const FuncNode &node,
             tasks *= (std::max<int64_t>)(1, e);
             break;
         case LoopAnnotation::Vectorize: {
-            const int natural = target.has_gpu_feature() ? 1 : (std::max)(1, target.natural_vector_size(t));
+            const int natural = is_gpu ? 1 : (std::max)(1, hw.simd.natural_lanes(t));
             if (e > 0) {
                 facts.push_back(std::to_string(e) + "-wide vectors over " + dim);
-                if (!target.has_gpu_feature() && e < natural) {
+                if (!is_gpu && e < natural) {
                     checks.push_back("vectors over " + dim + " are " + std::to_string(e) +
                                      " lanes, narrower than the native " + std::to_string(natural) +
                                      " for " + type_name(t) + ".");
@@ -244,22 +208,28 @@ void describe_stage(const FuncNode &node,
         }
     }
     std::string eff_sme_var = st.sme_streaming_var;
-    if (eff_sme_var.empty()) {
-        for (const TargetDirective &td : st.target_directives) {
-            if (td.kind == TargetDirectiveKind::SMEStreaming && !td.var_name.empty()) {
+    int sme_bits = 0;
+    if (const ComputeUnitSpec *sme_unit = hw_model.caps.find_unit("arm_sme2_streaming")) {
+        sme_bits = sme_unit->vector_bits;
+    }
+    for (const TargetDirective &td : st.target_directives) {
+        if (td.kind == TargetDirectiveKind::SMEStreaming && !td.var_name.empty()) {
+            if (eff_sme_var.empty()) {
                 eff_sme_var = td.var_name;
-                break;
             }
+            if (sme_bits <= 0 && td.int_value > 0) {
+                sme_bits = td.int_value;
+            }
+            break;
         }
     }
-    if (!eff_sme_var.empty() && !target.has_gpu_feature() &&
-        target.has_feature(Target::SME2)) {
-        facts.push_back("SME2 streaming (" + std::to_string(target.sme_streaming_vector_bits()) +
+    if (!eff_sme_var.empty() && !is_gpu && sme_bits > 0) {
+        facts.push_back("SME2 streaming (" + std::to_string(sme_bits) +
                         "-bit) on " + eff_sme_var);
     }
-    if (target.has_gpu_feature() && any_gpu_thread) {
+    if (is_gpu && any_gpu_thread) {
         facts.push_back("GPU blocks of " + std::to_string(gpu_threads) + " threads");
-        const int warp = (std::max)(1, hw.gpu.warp_or_simdgroup_width);
+        const int warp = (std::max)(1, hw_model.caps.warp_width);
         if (gpu_threads < warp) {
             checks.push_back("blocks have " + std::to_string(gpu_threads) +
                              " threads, fewer than one " + std::to_string(warp) + "-thread warp.");
@@ -370,12 +340,12 @@ std::string explain_func(const FuncNode &node,
                          const FuncScheduleSpec &spec,
                          const ScheduleTree &tree,
                          const FuncGraphInfo &dag,
-                         const Target &target,
-                         const HardwareProfile &hw,
+                         const HardwareModel &hw_model,
                          const DecisionLog *log) {
     std::vector<std::string> parts;
     std::vector<std::string> checks;
-    const bool gpu = target.has_gpu_feature();
+    const HardwareProfile &hw = hw_model.raw_profile;
+    const bool gpu = hw_model.caps.is_gpu;
     const Type t = node.output_types.empty() ? Float(32) : node.output_types[0];
     const bool at_root = node.is_output || spec.placement == PlacementKind::ComputeRoot;
 
@@ -386,7 +356,7 @@ std::string explain_func(const FuncNode &node,
         shape.push_back(std::to_string(db.extent_est));
     }
     double buffer_bytes = static_cast<double>(node.bytes_per_point);
-    for (int64_t e : round_up_computed_extents(spec, node.func.args(), required)) {
+    for (int64_t e : round_up_computed_extents(spec, get_pure_storage_args(node), required)) {
         buffer_bytes *= static_cast<double>(e);
     }
 
@@ -459,8 +429,8 @@ std::string explain_func(const FuncNode &node,
     }
 
     if (spec.placement != PlacementKind::ComputeInline || node.is_output) {
-        for (const StageScheduleSpec &st : spec.stages) {
-            describe_stage(node, spec, st, at_root, target, hw, parts, checks);
+        for (size_t sp_i = 0; sp_i < spec.stages.size(); ++sp_i) {
+            describe_stage(node, spec, sp_i, at_root, hw_model, parts, checks);
         }
     }
 
@@ -534,14 +504,15 @@ void explain_schedule(ScheduleTree &tree,
                       const Target &target,
                       const HardwareProfile &hw,
                       const DecisionLog *log) {
+    const HardwareModel hw_model = HardwareModel::from_profile(target, hw);
     for (FuncScheduleSpec &spec : tree.funcs) {
         const FuncNode *node = dag.find_node(spec.func_name);
-        if (node == nullptr || node->is_extern || !node->func.get_contents().defined() ||
+        if (node == nullptr || node->is_extern || node->stages.empty() ||
             (node->is_wrapper && node->producers.empty() && spec.virtual_nodes.empty())) {
             spec.reason.clear();
             continue;
         }
-        spec.reason = explain_func(*node, spec, tree, dag, target, hw, log);
+        spec.reason = explain_func(*node, spec, tree, dag, hw_model, log);
     }
 }
 

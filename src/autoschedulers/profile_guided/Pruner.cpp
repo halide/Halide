@@ -2,6 +2,7 @@
 
 #include "ASLog.h"
 #include "Candidates.h"
+#include "HardwareModel.h"
 #include "Helpers.h"
 #include "ScheduleState.h"
 
@@ -140,18 +141,12 @@ uint64_t estimated_root_bytes_u64(const FuncNode &node) {
     return (std::max)(uint64_t{1}, computed);
 }
 
-bool target_uses_gpu(const Target &target) {
-    return target.has_gpu_feature() ||
-           target.has_feature(Target::Vulkan) ||
-           target.has_feature(Target::WebGPU);
-}
-
-// Returns true when `target` has GPU features or any Func in `sg` binds GPU loops/shared memory.
+// Returns true when `hw_model` targets GPU or any Func in `sg` binds GPU loops/shared memory.
 bool candidate_uses_gpu(const ScheduleTree &candidate,
                         const Subgraph &sg,
                         const FuncGraphInfo &dag,
-                        const Target &target) {
-    if (target_uses_gpu(target)) {
+                        const HardwareModel &hw_model) {
+    if (hw_model.caps.is_gpu) {
         return true;
     }
     for (int f_idx : sg.func_indices) {
@@ -178,52 +173,11 @@ bool candidate_uses_gpu(const ScheduleTree &candidate,
     return false;
 }
 
-// Propagates pure and reduction loop extents through `StageScheduleSpec` splits and fuses
-// for `stage_idx`. Pure function; returns map from loop variable name to estimated extent.
+// Propagates pure and reduction loop extents via `ScheduleState::compute_stage_loop_metadata`.
 std::map<std::string, uint64_t> compute_stage_var_extents(const FuncNode &node,
                                                           const FuncScheduleSpec &spec,
                                                           size_t stage_idx) {
-    std::map<std::string, uint64_t> extents;
-    if (stage_idx < node.stages.size()) {
-        const StageAnalysis &sa = node.stages[stage_idx];
-        for (const auto &d : sa.pure_dims) {
-            extents[d.var] = static_cast<uint64_t>((std::max)(int64_t{1}, d.extent_est));
-        }
-        for (const auto &r : sa.rvars) {
-            extents[r.var] = static_cast<uint64_t>((std::max)(int64_t{1}, r.extent_est));
-        }
-    }
-    if (extents.empty()) {
-        for (const auto &d : node.root_bounds) {
-            extents[d.var] = static_cast<uint64_t>((std::max)(int64_t{1}, d.extent_est));
-        }
-    }
-    for (const BoundExtentSpec &be : spec.bound_extents) {
-        if (!be.dim_var.empty() && be.extent > 0) {
-            auto it = extents.find(be.dim_var);
-            if (it != extents.end()) {
-                it->second = static_cast<uint64_t>(be.extent);
-            }
-        }
-    }
-    if (stage_idx >= spec.stages.size()) {
-        return extents;
-    }
-
-    const StageScheduleSpec &ss = spec.stages[stage_idx];
-    for (const auto &sp : ss.splits) {
-        const uint64_t factor = static_cast<uint64_t>((std::max)(1, sp.factor));
-        const auto it = extents.find(sp.old_var);
-        const uint64_t parent_ext = (it != extents.end()) ? it->second : factor;
-        extents[sp.inner_var] = factor;
-        extents[sp.outer_var] = (std::max)(uint64_t{1}, ceil_div(parent_ext, factor));
-    }
-    for (const auto &fu : ss.fuses) {
-        const uint64_t e1 = extents.count(fu.var1) ? extents[fu.var1] : 1ULL;
-        const uint64_t e2 = extents.count(fu.var2) ? extents[fu.var2] : 1ULL;
-        extents[fu.fused_var] = saturating_mul(e1, e2);
-    }
-    return extents;
+    return compute_stage_loop_metadata(node, spec, stage_idx, /*root_extents_known=*/true).est_extent;
 }
 
 // Infers effective spatial tile `(tx, ty)` in elements along dimensions 0 and 1, clamped
@@ -427,7 +381,7 @@ PropagatedTileBox propagate_tile_across_edge(const FuncGraphInfo &dag,
     for (size_t d = 0; d < prod_node.root_bounds.size(); ++d) {
         out.full_box[d] = (std::max)(int64_t{1}, prod_node.root_bounds[d].extent_est);
     }
-    if (cons_node.func.get_contents().defined() && !prod_node.root_bounds.empty()) {
+    if (!cons_node.stages.empty() && !prod_node.root_bounds.empty()) {
         std::vector<int64_t> cons_box(cons_node.root_bounds.size(), 1);
         for (size_t d = 0; d < cons_node.root_bounds.size(); ++d) {
             cons_box[d] = (cons_full_box != nullptr && d < cons_full_box->size() && (*cons_full_box)[d] > 0) ?
@@ -601,39 +555,20 @@ struct ConsumerTileDemand {
     double inline_rho_sum = 1.0;
 };
 
-// Extracts active RVar step extents (`origin_rvar -> step_extent`) when `prod_spec` is
-// `ComputeAt` an `RVar` loop of `cons_node`. Pure function.
+// Extracts active RVar step extents via `ScheduleState::compute_loop_footprint`.
 std::map<std::string, int64_t> extract_fixed_rvars_for_consumer(const FuncNode &cons_node,
                                                                 const FuncScheduleSpec *cons_spec,
                                                                 const FuncScheduleSpec *prod_spec) {
-    std::map<std::string, int64_t> fixed_rv;
     if (!cons_spec || !prod_spec || prod_spec->placement != PlacementKind::ComputeAt ||
         prod_spec->compute_at_func != cons_node.name || prod_spec->compute_at_var.empty()) {
-        return fixed_rv;
+        return {};
     }
     for (const StageScheduleSpec &cst : cons_spec->stages) {
-        SimulatedStage sim = simulate_stage_loops(cons_node, nullptr, cst);
-        if (!sim.valid) {
-            continue;
-        }
-        int match_k = -1;
-        for (int k = static_cast<int>(sim.inner_to_outer.size()) - 1; k >= 0; --k) {
-            if (sim.inner_to_outer[k].var == prod_spec->compute_at_var) {
-                match_k = k;
-                break;
-            }
-        }
-        if (match_k >= 0) {
-            for (int k = static_cast<int>(sim.inner_to_outer.size()) - 1; k >= match_k; --k) {
-                const SimulatedLoop &sl = sim.inner_to_outer[k];
-                if (sl.is_rvar && !sl.origin_rvar.empty()) {
-                    fixed_rv[sl.origin_rvar] = sl.step_extent;
-                }
-            }
-            break;
+        if (auto fp = compute_loop_footprint(cons_node, nullptr, cst, prod_spec->compute_at_var)) {
+            return fp->rvar_slices;
         }
     }
-    return fixed_rv;
+    return {};
 }
 
 // Aggregates required producer box dimensions `(req_tx, req_ty, req_box)`, vertical stencil span,
@@ -3310,7 +3245,8 @@ PruneDecision evaluate_and_prune_subgraph(ScheduleTree &candidate,
         return decision;
     }
 
-    const bool is_gpu = candidate_uses_gpu(candidate, *sg, dag, target);
+    const HardwareModel hw_model = HardwareModel::from_profile(target, hw, tuning);
+    const bool is_gpu = candidate_uses_gpu(candidate, *sg, dag, hw_model);
     SubgraphFootprintPlan plan = compute_subgraph_footprints(candidate, dag, trace, *sg, hw);
     const PrunerTuningConfig &ptune = tuning.pruner;
     const uint64_t page_sz = static_cast<uint64_t>(
@@ -3398,6 +3334,7 @@ std::vector<ScheduleTree> filter_and_rank_candidates(std::vector<ScheduleTree> c
     double best_rejected_roofline_ns = std::numeric_limits<double>::infinity();
     std::map<std::string, int> reject_hist;
 
+    const HardwareModel hw_model = HardwareModel::from_profile(target, hw, tuning);
     for (auto &cand : unique_inputs) {
         const PruneDecision dec = evaluate_and_prune_subgraph(
             cand, dag, trace, subgraph_id, target, hw, memory_limit_bytes, tuning);
@@ -3413,7 +3350,7 @@ std::vector<ScheduleTree> filter_and_rank_candidates(std::vector<ScheduleTree> c
         }
 
         const uint64_t post_hash = cand.structural_hash();
-        const bool is_gpu = sg ? candidate_uses_gpu(cand, *sg, dag, target) : target_uses_gpu(target);
+        const bool is_gpu = sg ? candidate_uses_gpu(cand, *sg, dag, hw_model) : hw_model.caps.is_gpu;
         DiversitySignature sig = sg ?
                                      compute_diversity_signature(cand, dag, *sg, is_gpu) :
                                      DiversitySignature{"default", "default"};
