@@ -60,8 +60,8 @@ bool is_recompute_candidate(const FuncNode &node, const FuncGraphInfo &dag, bool
 }  // namespace
 
 void mark_cheaper_to_recompute(const Target &target, const HardwareProfile &hw, FuncGraphInfo &dag) {
-    const HardwareModel hw_model = HardwareModel::from_profile(target, hw);
-    const bool is_gpu = hw_model.caps.is_gpu;
+    const HardwareCapabilities target_caps = HardwareCapabilities::from_target(target);
+    const bool is_gpu = target_caps.is_gpu;
     const double ops_per_ns = (std::max)(1.0, hw.memory_system.sustained_gops > 0.0 ?
                                                   hw.memory_system.sustained_gops :
                                                   ((is_gpu ? 0.35 : 1.0) * hw.memory_system.peak_fp32_gflops));

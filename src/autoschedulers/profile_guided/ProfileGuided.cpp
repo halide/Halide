@@ -57,11 +57,11 @@ void measure_host_costs(const Target &target, const Options &options, HardwarePr
     const double gops = sustained_stencil_gops(target);
     const double dram_gbps =
         sustained_dram_bandwidth_gbps(target, hw->cache_hierarchy.slc_or_l3_bytes);
-    const HardwareModel hw_model = HardwareModel::from_profile(target, *hw);
-    mem.alloc_ns_per_byte = quantize(ns_per_byte, hw_model.caps.is_gpu ? (1.0 / 256.0) : (1.0 / 64.0));
+    const bool is_gpu = HardwareCapabilities::from_target(target).is_gpu;
+    mem.alloc_ns_per_byte = quantize(ns_per_byte, is_gpu ? (1.0 / 256.0) : (1.0 / 64.0));
     mem.sustained_gops = quantize(gops, 1.0);
     mem.measured_dram_bw_gbps = quantize(dram_gbps, 1.0);
-    if (hw_model.caps.is_gpu) {
+    if (is_gpu) {
         const double launch_ns = gpu_kernel_launch_ns(target);
         mem.gpu_launch_ns = quantize(launch_ns, 500.0);
         aslog(1) << "ProfileGuided: measured GPU launch " << launch_ns << " ns, intermediate allocation "

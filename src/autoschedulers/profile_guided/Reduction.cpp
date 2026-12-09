@@ -53,7 +53,7 @@ bool has_cpu_parallelism_deficit(const StageDimsInfo &dims,
 // Returns true when `target`'s GPU backend supports hardware atomic updates on scalar type `t`.
 // Inputs: `target`, `t`. Outputs: bool. Side effects: none.
 bool supports_gpu_atomic_type(const Target &target, Type t) {
-    return HardwareModel::from_profile(target, HardwareProfile{}).caps.supports_atomic(t);
+    return HardwareCapabilities::from_target(target).supports_atomic(t);
 }
 
 // Computes the product of estimated reduction extents across `dims.rvars` (clamped at 2^30).
@@ -1647,8 +1647,8 @@ void apply_rdom_decomposition(FuncScheduleSpec &spec,
         // and tile freely across independent pure coordinates while keeping `RVar` order intact.
         const bool is_seq_recurrence = sa && sa->has_sequential_self_dep;
 
-        const HardwareModel hw_model = HardwareModel::from_profile(target, hw);
-        if (hw_model.caps.is_gpu) {
+        const HardwareCapabilities target_caps = HardwareCapabilities::from_target(target);
+        if (target_caps.is_gpu) {
             apply_gpu_update_stage(st, spec, node, dims, compute_box_extents, sa, assoc,
                                    is_seq_recurrence, is_scatter, target, hw, gpu_cfg, gtune, used_vars);
         } else if (dims.rvars.empty()) {

@@ -256,11 +256,11 @@ void normalize_func_placement_and_storage(int func_index,
         spec.fold_storage = std::nullopt;
     }
 
-    const HardwareModel hw_model = HardwareModel::from_profile(target, hw);
-    if (!hw_model.caps.supports_cuda_max_registers || spec.gpu_max_registers < 0) {
+    const HardwareCapabilities target_caps = HardwareCapabilities::from_target(target);
+    if (!target_caps.supports_cuda_max_registers || spec.gpu_max_registers < 0) {
         spec.gpu_max_registers = 0;
     }
-    if (hw_model.caps.is_gpu || !hw_model.caps.supports_cpu_threads) {
+    if (target_caps.is_gpu || !target_caps.supports_cpu_threads) {
         spec.async_producer = false;
     }
 
@@ -382,8 +382,7 @@ bool verify_lca_scope_and_sanitize_gpu_nesting(
         }
     }
 
-    const HardwareModel hm = HardwareModel::from_profile(target, HardwareProfile{});
-    if (hm.caps.is_gpu) {
+    if (HardwareCapabilities::from_target(target).is_gpu) {
         bool inside_gpu_block = false;
         bool inside_gpu_thread = false;
         for (int k = 0; k <= comp_pos; ++k) {
@@ -517,18 +516,18 @@ bool are_func_stages_valid(const FuncNode &node,
 // Validates all stages of `spec`; if any stage is illegal, rebuilds `spec` as a standalone
 // safe `ComputeRoot` schedule and clears `enclosing_prefix`. Clamps tile/unroll metadata
 // and populates `out_scopes` with each stage's outer-to-inner `ScopeEntry` path.
-// Inputs: `node`, `trace`, `target`, `hw`, `gtune`.
+// Inputs: `node`, `trace`, `target`, `hw`, `hw_model` (built from `target` and `hw`), `gtune`.
 // Side effects: may rebuild `spec`, clear `enclosing_prefix`, and populate `out_scopes`.
 void validate_or_rebuild_func_stages(const FuncNode &node,
                                      const TraceReport *trace,
                                      const Target &target,
                                      const HardwareProfile &hw,
+                                     const HardwareModel &hw_model,
                                      const GrammarTuningConfig &gtune,
                                      FuncScheduleSpec &spec,
                                      std::vector<ScopeEntry> &enclosing_prefix,
                                      std::vector<std::vector<ScopeEntry>> &out_scopes) {
     const int n_st = num_func_stages(node);
-    const HardwareModel hw_model = HardwareModel::from_profile(target, hw);
     const bool allow_sme = !hw_model.caps.is_gpu &&
                            hw_model.caps.find_unit("arm_sme2_streaming") != nullptr;
     for (StageScheduleSpec &st : spec.stages) {
@@ -780,6 +779,7 @@ void apply_hardware_binding_and_legality(ScheduleTree &tree,
     const int n_funcs = static_cast<int>(dag.nodes.size());
     tree.funcs.resize(n_funcs);
     inline_cheaper_to_recompute(tree, dag);
+    const HardwareModel hw_model = HardwareModel::from_profile(target, hw);
 
     for (int i = 0; i < n_funcs; ++i) {
         normalize_func_placement_and_storage(
@@ -807,18 +807,18 @@ void apply_hardware_binding_and_legality(ScheduleTree &tree,
         }
 
         validate_or_rebuild_func_stages(
-            node, trace, target, hw, gtune, spec, enclosing_prefix, stage_scopes[i]);
+            node, trace, target, hw, hw_model, gtune, spec, enclosing_prefix, stage_scopes[i]);
     }
 
-    const HardwareModel hw_model = HardwareModel::from_profile(target, hw);
+    const HardwareCapabilities target_caps = HardwareCapabilities::from_target(target);
     for (int i = 0; i < n_funcs; ++i) {
         FuncScheduleSpec &sa = tree.funcs[i];
 
         // Strict `.async()` and `.prefetch()` post-pass legality verification (Extension 4).
         if (sa.async_producer) {
             bool async_ok =
-                !hw_model.caps.is_gpu &&
-                hw_model.caps.supports_cpu_threads &&
+                !target_caps.is_gpu &&
+                target_caps.supports_cpu_threads &&
                 !sa.hoist_storage &&
                 sa.placement == PlacementKind::StoreAtComputeAt &&
                 sa.fold_storage.has_value() &&
@@ -875,7 +875,7 @@ void apply_hardware_binding_and_legality(ScheduleTree &tree,
             }
             // Prefetch inside a ComputeAt stage without its own outer row loop widens the
             // enclosing symbolic bounds into a multi-thousand-row inner prefetch loop.
-            if (hw_model.caps.is_gpu || sa.placement != PlacementKind::ComputeRoot) {
+            if (target_caps.is_gpu || sa.placement != PlacementKind::ComputeRoot) {
                 st.prefetches.clear();
                 continue;
             }
@@ -927,7 +927,7 @@ void apply_hardware_binding_and_legality(ScheduleTree &tree,
                 tree.funcs[anc_n->topo_index].placement == PlacementKind::ComputeInline) {
                 return false;
             }
-            const bool is_gpu = hw_model.caps.is_gpu;
+            const bool is_gpu = target_caps.is_gpu;
             for (const auto &spath : stage_scopes[anc_n->topo_index]) {
                 bool seen_outer = !is_gpu;
                 bool seen_inner_vec_or_thread = false;
@@ -1049,7 +1049,7 @@ void apply_hardware_binding_and_legality(ScheduleTree &tree,
                         const FuncNode *peer_n = dag.find_node(vn.compute_with_peer_func);
                         bool peer_ok = false;
                         if (peer_n && peer_n->topo_index >= 0 && peer_n->topo_index < i &&
-                            hw_model.caps.is_gpu &&
+                            target_caps.is_gpu &&
                             dag.nodes[i].root_bounds.size() >= 2 &&
                             peer_n->root_bounds.size() == dag.nodes[i].root_bounds.size() &&
                             !vn.stage_loads_in_registers &&

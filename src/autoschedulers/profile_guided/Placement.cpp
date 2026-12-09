@@ -36,7 +36,7 @@ struct CacheBudgets {
 };
 
 struct PlacementState {
-    HardwareModel hw_model;
+    HardwareCapabilities caps;
     std::unordered_set<int> sg_set;
     std::unordered_set<int> root_cut_set;
     CacheBudgets budgets;
@@ -140,7 +140,7 @@ void init_root_tile_box(PlacementState &state,
     for (size_t d = 0; d < node.root_bounds.size(); ++d) {
         box[d] = (std::max)(int64_t{1}, node.root_bounds[d].extent_est);
     }
-    if (!spec.stages.empty() && state.hw_model.caps.is_gpu) {
+    if (!spec.stages.empty() && state.caps.is_gpu) {
         // Compute exact per-threadblock box across all pure dimensions (regardless of which axis
         // `prefer_reuse_axis` bound to `GPULane`/`GPUThread`) from `GPUBlock` splits/fuses.
         const StageScheduleSpec &st0 = spec.stages[0];
@@ -401,7 +401,7 @@ void apply_locked_node_placement(PlacementState &state,
     state.yi_box_of[idx] = compute_exact_producer_box_extents(
         dag, node, *cnode, state.yi_box_of[cnode->topo_index]);
     const uint64_t b_bytes = compute_box_bytes(node, state.outer_box_of[idx]);
-    if (state.hw_model.caps.is_gpu && spec.memory_type == MemoryType::GPUShared) {
+    if (state.caps.is_gpu && spec.memory_type == MemoryType::GPUShared) {
         state.reserve_gpu_shared(host_root, idx, cnode->topo_index, b_bytes);
     } else {
         state.active_l2_per_root[host_root] += b_bytes;
@@ -546,7 +546,7 @@ bool should_stage_wrapper_edge_panel(const PlacementState &state,
         return false;
     }
 
-    const bool is_gpu = state.hw_model.caps.is_gpu;
+    const bool is_gpu = state.caps.is_gpu;
     if (is_gpu && !gpu_cfg.stage_rvar_in_shared) {
         return false;
     }
@@ -720,7 +720,7 @@ bool should_inline_producer(const PlacementState &state,
             break;
         }
     }
-    const bool is_gpu = state.hw_model.caps.is_gpu;
+    const bool is_gpu = state.caps.is_gpu;
     const bool allow_large_table_inline =
         (is_gpu && eff_fanout <= 2 && num_func_stages(node) == 1 &&
          (has_incoming_gather || gather_out || node.root_bounds.size() >= 3) && alu_ops <= 48 &&
@@ -1140,14 +1140,13 @@ void try_upgrade_to_gpu_shared_async(const FuncNode &node,
                                      const GPUCandidateConfig &gpu_cfg,
                                      const GrammarTuningConfig &gtune,
                                      VirtualStageSpec &ss) {
-    TuningConfig tcfg;
-    tcfg.grammar = gtune;
-    const HardwareCapabilities caps = HardwareModel::from_profile(target, HardwareProfile{}, tcfg).caps;
-    if (!gpu_cfg.use_async_shared_copy || caps.async_copy_units.empty() ||
+    const std::vector<AsyncCopySpec> async_units =
+        HardwareCapabilities::async_copy_units_for(target, gtune.enable_gpu_shared_async);
+    if (!gpu_cfg.use_async_shared_copy || async_units.empty() ||
         node.num_tuple_elements != 1 || node.has_boundary_clamp_select || is_extern_func(node)) {
         return;
     }
-    const AsyncCopySpec &dma = caps.async_copy_units.front();
+    const AsyncCopySpec &dma = async_units.front();
 
     bool valid_global_source = (node_placement == PlacementKind::ComputeRoot);
     if (!valid_global_source && node.is_wrapper && node.producers.empty() &&
@@ -2503,7 +2502,7 @@ void configure_internal_storage_layout(const PlacementState &state,
     // Extension 1: When `prefer_reuse_axis` selects a non-zero pure axis `d*` as the SIMD vector
     // axis on an internal allocation (e.g. `conv(x, y, c, n)` vectorized along `c`), permute `d*`
     // first in memory so both Stage 0 initialization and Stage 1 FMA updates execute unit-stride.
-    if (!state.hw_model.caps.is_gpu && cpu_cfg.prefer_reuse_axis && gtune.enable_reuse_matrix_axis &&
+    if (!state.caps.is_gpu && cpu_cfg.prefer_reuse_axis && gtune.enable_reuse_matrix_axis &&
         node.preferred_reuse_lane_dim >= 1 &&
         static_cast<size_t>(node.preferred_reuse_lane_dim) < p_args.size() &&
         spec.storage_order.empty()) {
@@ -2539,7 +2538,7 @@ void configure_internal_storage_layout(const PlacementState &state,
         }
     }
 
-    if (state.hw_model.caps.is_gpu) {
+    if (state.caps.is_gpu) {
         if (spec.memory_type == MemoryType::GPUShared &&
             idx >= 0 && static_cast<size_t>(idx) < state.outer_box_of.size() &&
             !state.outer_box_of[idx].empty()) {
@@ -2623,7 +2622,7 @@ bool try_split_disjoint_consumer_cones(PlacementState &state,
         return false;
     }
 
-    const bool is_gpu = state.hw_model.caps.is_gpu;
+    const bool is_gpu = state.caps.is_gpu;
     const uint64_t root_bytes = static_cast<uint64_t>((std::max)(int64_t{1}, node.estimated_root_bytes));
     std::vector<VirtualStageSpec> clones;
     clones.reserve(m - 1);
@@ -2760,8 +2759,8 @@ void apply_placement_and_storage(ScheduleTree &tree,
                                  const GrammarTuningConfig &gtune) {
     const size_t num_nodes = dag.nodes.size();
     PlacementState state;
-    state.hw_model = HardwareModel::from_profile(target, hw);
-    const bool is_gpu = state.hw_model.caps.is_gpu;
+    state.caps = HardwareCapabilities::from_target(target);
+    const bool is_gpu = state.caps.is_gpu;
     state.sg_set.insert(sg.func_indices.begin(), sg.func_indices.end());
     state.root_cut_set.insert(sg.root_cut_func_indices.begin(), sg.root_cut_func_indices.end());
     state.budgets = compute_cache_budgets(hw, gtune);
@@ -3325,7 +3324,7 @@ void apply_placement_and_storage(ScheduleTree &tree,
         // Forward-topological pass for guarded CPU `.async()` double-buffering on leaf folded
         // `StoreAtComputeAt` stages after all upstream placements in `sg` are finalized.
         if (gtune.enable_cpu_async && cpu_cfg.enable_async_ring &&
-            state.hw_model.caps.supports_cpu_threads) {
+            state.caps.supports_cpu_threads) {
             for (int idx : sg.func_indices) {
                 if (state.async_count >= gtune.max_async_producers_per_subgraph) {
                     break;

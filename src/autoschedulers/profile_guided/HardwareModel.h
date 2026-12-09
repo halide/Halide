@@ -86,6 +86,16 @@ struct HardwareCapabilities {
     int max_gpu_workgroup_threads = 1024;
     int warp_width = 32;
 
+    // Capabilities determined by `target` alone: `is_gpu`, `supports_cpu_threads`,
+    // `supports_cuda_max_registers`, `supports_gpu_tensor_cores`, `portable_gpu_workgroup_cap`,
+    // `sanitizer_active`, `max_shader_vector_lanes`, and `supported_atomic_types`. The remaining
+    // fields keep their defaults; use `HardwareModel::from_profile` when they are needed.
+    static HardwareCapabilities from_target(const Target &target);
+
+    // Async global->shared copy engines available on `target` (CUDA `cp.async` on sm_80+), or
+    // none when `enable_gpu_shared_async` is off.
+    static std::vector<AsyncCopySpec> async_copy_units_for(const Target &target, bool enable_gpu_shared_async);
+
     bool supports_atomic(Type t) const;
     const ComputeUnitSpec *find_unit(const std::string &id) const;
     std::vector<const ComputeUnitSpec *> matching_units_for_stage(

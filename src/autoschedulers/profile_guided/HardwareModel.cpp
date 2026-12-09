@@ -119,6 +119,53 @@ uint64_t MemoryHierarchy::effective_budget(MemoryTierId id, uint64_t fallback) c
     return (t != nullptr && t->capacity_bytes > 0) ? t->effective_budget_bytes() : fallback;
 }
 
+HardwareCapabilities HardwareCapabilities::from_target(const Target &target) {
+    HardwareCapabilities caps;
+    caps.is_gpu = target.has_gpu_feature();
+    caps.supports_cpu_threads =
+        !(target.arch == Target::WebAssembly && !target.has_feature(Target::WasmThreads));
+    caps.supports_cuda_max_registers = target.has_feature(Target::CUDA);
+    caps.supports_gpu_tensor_cores =
+        target.has_feature(Target::CUDA) && target.get_cuda_capability_lower_bound() >= 75;
+    caps.portable_gpu_workgroup_cap = target.has_feature(Target::OpenCL) ||
+                                      target.has_feature(Target::Vulkan) ||
+                                      target.has_feature(Target::WebGPU);
+    caps.sanitizer_active =
+        target.features_any_of({Target::TSAN, Target::ASAN, Target::MSAN});
+    const bool shader_vec4_cap = target.has_feature(Target::Vulkan) ||
+                                 target.has_feature(Target::D3D12Compute) ||
+                                 target.has_feature(Target::WebGPU);
+    caps.max_shader_vector_lanes = shader_vec4_cap ? 4 : 16;
+
+    // Atomic capabilities per backend (`CodeGen_*_Dev` alignment).
+    if (!caps.is_gpu) {
+        caps.supported_atomic_types = {Int(32), UInt(32), Int(64), UInt(64), Float(32), Float(64)};
+    } else if (target.has_feature(Target::CUDA) || target.has_feature(Target::Metal)) {
+        caps.supported_atomic_types = {Int(32), UInt(32), Float(32)};
+    } else if (target.has_feature(Target::Vulkan) ||
+               target.has_feature(Target::D3D12Compute) ||
+               target.has_feature(Target::OpenCL)) {
+        caps.supported_atomic_types = {Int(32), UInt(32)};
+    }
+    return caps;
+}
+
+std::vector<AsyncCopySpec> HardwareCapabilities::async_copy_units_for(const Target &target,
+                                                                      bool enable_gpu_shared_async) {
+    std::vector<AsyncCopySpec> units;
+    if (target.has_gpu_feature() && target.has_feature(Target::CUDA) &&
+        target.get_cuda_capability_lower_bound() >= 80 && enable_gpu_shared_async) {
+        AsyncCopySpec cp_async;
+        cp_async.id = "cuda_cp_async";
+        cp_async.memory_type = MemoryType::GPUSharedAsync;
+        cp_async.transaction_bytes = {4, 8, 16};
+        cp_async.requires_unpredicated_bounds = true;
+        cp_async.requires_constant_dim0_modulus = true;
+        units.push_back(std::move(cp_async));
+    }
+    return units;
+}
+
 HardwareModel HardwareModel::from_profile(const Target &target,
                                           const HardwareProfile &hw,
                                           const TuningConfig &tuning) {
@@ -126,19 +173,9 @@ HardwareModel HardwareModel::from_profile(const Target &target,
     model.raw_profile = hw;
 
     HardwareCapabilities &caps = model.caps;
-    caps.is_gpu = target.has_gpu_feature();
-    caps.supports_cpu_threads =
-        !(target.arch == Target::WebAssembly && !target.has_feature(Target::WasmThreads));
-    caps.supports_cuda_max_registers = target.has_feature(Target::CUDA);
-    caps.supports_gpu_tensor_cores =
-        target.has_feature(Target::CUDA) && target.get_cuda_capability_lower_bound() >= 75;
+    caps = HardwareCapabilities::from_target(target);
     caps.prefers_capacity_driven_gpu_fusion =
         target.has_feature(Target::Metal) || hw.gpu.dynamic_caching;
-    caps.portable_gpu_workgroup_cap = target.has_feature(Target::OpenCL) ||
-                                      target.has_feature(Target::Vulkan) ||
-                                      target.has_feature(Target::WebGPU);
-    caps.sanitizer_active =
-        target.features_any_of({Target::TSAN, Target::ASAN, Target::MSAN});
     caps.warp_width = std::max(4, hw.gpu.warp_or_simdgroup_width > 0 ?
                                       hw.gpu.warp_or_simdgroup_width :
                                       32);
@@ -150,36 +187,12 @@ HardwareModel HardwareModel::from_profile(const Target &target,
         hw.gpu.warp_or_simdgroup_width >= 4 &&
         (target.has_feature(Target::CUDA) ||
          (target.has_feature(Target::Metal) && target.arch == Target::ARM));
-    const bool shader_vec4_cap = target.has_feature(Target::Vulkan) ||
-                                 target.has_feature(Target::D3D12Compute) ||
-                                 target.has_feature(Target::WebGPU);
-    caps.max_shader_vector_lanes = shader_vec4_cap ? 4 : 16;
 
-    // 1. Atomic capabilities per backend (`CodeGen_*_Dev` alignment).
-    if (!caps.is_gpu) {
-        caps.supported_atomic_types = {Int(32), UInt(32), Int(64), UInt(64), Float(32), Float(64)};
-    } else if (target.has_feature(Target::CUDA) || target.has_feature(Target::Metal)) {
-        caps.supported_atomic_types = {Int(32), UInt(32), Float(32)};
-    } else if (target.has_feature(Target::Vulkan) ||
-               target.has_feature(Target::D3D12Compute) ||
-               target.has_feature(Target::OpenCL)) {
-        caps.supported_atomic_types = {Int(32), UInt(32)};
-    }
+    // Async DMA copy engines (`MemoryType::GPUSharedAsync` / `cp.async`).
+    caps.async_copy_units =
+        HardwareCapabilities::async_copy_units_for(target, tuning.grammar.enable_gpu_shared_async);
 
-    // 2. Async DMA copy engines (`MemoryType::GPUSharedAsync` / `cp.async`).
-    if (caps.is_gpu && target.has_feature(Target::CUDA) &&
-        target.get_cuda_capability_lower_bound() >= 80 &&
-        tuning.grammar.enable_gpu_shared_async) {
-        AsyncCopySpec cp_async;
-        cp_async.id = "cuda_cp_async";
-        cp_async.memory_type = MemoryType::GPUSharedAsync;
-        cp_async.transaction_bytes = {4, 8, 16};
-        cp_async.requires_unpredicated_bounds = true;
-        cp_async.requires_constant_dim0_modulus = true;
-        caps.async_copy_units.push_back(std::move(cp_async));
-    }
-
-    // 3. Compute units (Scalar, Native SIMD, Narrow Dot-Product, SME2 Streaming, Matrix Tiles).
+    // 1. Compute units (Scalar, Native SIMD, Narrow Dot-Product, SME2 Streaming, Matrix Tiles).
     const double peak_gops = std::max(16.0, hw.memory_system.peak_fp32_gflops);
     {
         ComputeUnitSpec scalar;
@@ -329,7 +342,7 @@ HardwareModel HardwareModel::from_profile(const Target &target,
         }
     }
 
-    // 4. Ordered N-tier MemoryHierarchy.
+    // 2. Ordered N-tier MemoryHierarchy.
     auto &tiers = model.memory.tiers;
     {
         MemoryTierSpec reg;
@@ -455,7 +468,7 @@ HardwareModel HardwareModel::from_profile(const Target &target,
         tiers.push_back(std::move(dram));
     }
 
-    // 5. Calibrated CostModelParams.
+    // 3. Calibrated CostModelParams.
     CostModelParams &c = model.costs;
     c.dram_bw_bytes_per_ns =
         std::max(1.0, hw.memory_system.measured_dram_bw_gbps > 0.0 ?

@@ -674,9 +674,9 @@ bool measure_group_profile_metrics(const Pipeline &pipeline,
         hw.memory_system.alloc_ns_per_byte > 0.0 ?
             hw.memory_system.alloc_ns_per_byte :
             intermediate_alloc_ns_per_byte(target);
-    const HardwareModel hw_model = HardwareModel::from_profile(target, hw, options.tuning);
+    const HardwareCapabilities target_caps = HardwareCapabilities::from_target(target);
     const double launch_ns =
-        hw_model.caps.is_gpu ?
+        target_caps.is_gpu ?
             (hw.memory_system.gpu_launch_ns > 0.0 ?
                  hw.memory_system.gpu_launch_ns :
                  gpu_kernel_launch_ns(target)) :

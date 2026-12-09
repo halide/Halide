@@ -353,11 +353,11 @@ TailStrategy select_tail_strategy(int stage_index,
                                   int factor,
                                   const Target &target,
                                   bool outer_is_parallel) {
-    const HardwareModel hm = HardwareModel::from_profile(target, HardwareProfile{});
-    if (stage_index >= 1 || is_rvar || hm.caps.is_gpu) {
+    const HardwareCapabilities caps = HardwareCapabilities::from_target(target);
+    if (stage_index >= 1 || is_rvar || caps.is_gpu) {
         return TailStrategy::GuardWithIf;
     }
-    if (outer_is_parallel && hm.caps.sanitizer_active) {
+    if (outer_is_parallel && caps.sanitizer_active) {
         return TailStrategy::GuardWithIf;
     }
     if (safe_extent >= 2 * static_cast<int64_t>(factor)) {
@@ -1695,11 +1695,11 @@ int compute_gpu_vector_load_lanes(const FuncNode &node,
                                   const HardwareProfile &hw,
                                   int64_t dim0_extent,
                                   int threads_x) {
-    const HardwareModel hwm = HardwareModel::from_profile(target, hw);
+    const HardwareCapabilities caps = HardwareCapabilities::from_target(target);
     const int elem_bytes = (std::max)(1, widest_output_type(node).bytes());
     const int max_load_bytes = hw.gpu.max_vector_load_bytes > 0 ? hw.gpu.max_vector_load_bytes : 16;
     int raw_lanes = max_load_bytes / elem_bytes;
-    raw_lanes = (std::min)(raw_lanes, hwm.caps.max_shader_vector_lanes);
+    raw_lanes = (std::min)(raw_lanes, caps.max_shader_vector_lanes);
     int pow2_lanes = 1;
     while (pow2_lanes * 2 <= raw_lanes) {
         pow2_lanes *= 2;

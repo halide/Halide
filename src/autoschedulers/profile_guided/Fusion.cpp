@@ -580,8 +580,8 @@ bool should_checkpoint_trapezoid_by_roofline(const FuncNode &node,
 
     // Physical Roofline test: compare extra halo ALU nanoseconds against saved DRAM read+write
     // plus kernel/barrier launch overhead.
-    const HardwareModel hw_model = HardwareModel::from_profile(target, hw);
-    const bool is_gpu = hw_model.caps.is_gpu;
+    const HardwareCapabilities target_caps = HardwareCapabilities::from_target(target);
+    const bool is_gpu = target_caps.is_gpu;
     const uint64_t bpp = static_cast<uint64_t>((std::max)(1, node.bytes_per_point));
     const uint64_t box_pts = (std::max)(uint64_t{1}, outer_box_bytes / bpp);
     const uint64_t root_pts = static_cast<uint64_t>((std::max)(int64_t{1}, node.estimated_root_points));

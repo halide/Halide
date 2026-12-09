@@ -1081,8 +1081,7 @@ void apply_cpu_nested_tiling(FuncScheduleSpec &spec,
     if (sel.v_lanes >= 2) {
         xo_var = make_unique_var("pg_xo", used_vars);
         xi_var = make_unique_var("pg_xi", used_vars);
-        const HardwareModel hm = HardwareModel::from_profile(target, HardwareProfile{});
-        const bool can_shift_nested = (!hm.caps.sanitizer_active &&
+        const bool can_shift_nested = (!HardwareCapabilities::from_target(target).sanitizer_active &&
                                        sel.comp_vec_ext >= 2 * static_cast<int64_t>(sel.v_lanes) &&
                                        sel.vec_safe_ext >= 2 * static_cast<int64_t>(sel.v_lanes));
         const TailStrategy nested_tail = can_shift_nested ? TailStrategy::ShiftInwards : TailStrategy::GuardWithIf;
@@ -1186,8 +1185,8 @@ void apply_canonical_tiling(FuncScheduleSpec &spec,
         return;
     }
 
-    const HardwareModel hw_model = HardwareModel::from_profile(target, hw);
-    if (hw_model.caps.is_gpu) {
+    const HardwareCapabilities target_caps = HardwareCapabilities::from_target(target);
+    if (target_caps.is_gpu) {
         // Prevent PartitionLoops from splitting any GPU stage (ComputeRoot, GPUShared, or Register)
         // around boundary-clamp conditions before FuseGPUThreadLoops injects `gpu_thread_barrier()`,
         // which otherwise creates thread-divergent barriers and exponential NVPTX loop duplication.
@@ -1211,8 +1210,8 @@ void apply_canonical_tiling(FuncScheduleSpec &spec,
     StageScheduleSpec st;
     st.stage_index = 0;
 
-    if (hw_model.caps.is_gpu) {
-        const bool portable_wg_cap = hw_model.caps.portable_gpu_workgroup_cap;
+    if (target_caps.is_gpu) {
+        const bool portable_wg_cap = target_caps.portable_gpu_workgroup_cap;
         int max_threads = (std::max)(32, hw.gpu.max_threads_per_threadgroup > 0 ?
                                              hw.gpu.max_threads_per_threadgroup :
                                              gtune.portable_gpu_max_workgroup);
