@@ -86,7 +86,7 @@ public:
                                                 const ScheduleTree &base_tree) const;
 
     // Proposes deduplicated, legalized `ScheduleMove`s across all registered tactics,
-    // ranked ascending by `estimated_delta_ns` (most negative = largest estimated speedup first).
+    // ranked ascending by `estimated_delta_ns` (most negative = highest priority first).
     std::vector<ScheduleMove> propose_moves(const TacticalContext &ctx,
                                             const ScheduleTree &base_tree) const;
 

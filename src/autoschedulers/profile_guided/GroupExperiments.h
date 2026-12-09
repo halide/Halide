@@ -55,7 +55,7 @@ GroupingMeasurement measure_grouping(const Pipeline &pipeline,
                                      const std::string &label,
                                      int rounds = 1);
 
-// Spike G1: does the sum of isolated group times predict whole-pipeline time? Measures `tree`
+// Group additivity: does the sum of isolated group times predict whole-pipeline time? Measures `tree`
 // and `num_variants` regroupings of it (random non-root Funcs promoted to root on CPU or GPU),
 // and writes all measurements as JSON to `out_path`.
 void run_group_additivity_experiment(const Pipeline &pipeline,

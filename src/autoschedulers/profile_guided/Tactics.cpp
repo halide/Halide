@@ -587,10 +587,10 @@ public:
     }
 
 private:
-    // Inverts outer `(z, c)` inside `pg_yo [Parallel]` when a 3D/4D `ComputeRoot` stage
-    // reads a lower-dimensional (`2D`) reduction/stencil producer fused inside it (e.g.,
-    // `cost_pyramid_push[0](x, y, z, c)` reading `cost_confidence(x, y)`), eliminating `z * c`
-    // redundant broadcast evaluations of the lower-dimensional producer.
+    // Inverts outer `(z, c)` inside `pg_yo [Parallel]` when a 4D `ComputeRoot` stage reads a
+    // lower-dimensional (`2D`) reduction/stencil producer fused inside it (e.g., a cost volume
+    // `f(x, y, z, c)` reading a confidence map `g(x, y)`), eliminating `z * c` redundant
+    // broadcast evaluations of the lower-dimensional producer.
     void propose_invert_broadcast(const TacticalContext &ctx,
                                   const ScheduleTree &base_tree,
                                   const FuncNode &rnode,
@@ -690,9 +690,9 @@ private:
         }
     }
 
-    // Part B: Hoist multi-octave 4D `(x, y, z, c)` slice-independent pyramids inside one outer
-    // fused `(z, c)` parallel loop on the pyramid sink (`cost_pyramid_pull[0]`), re-anchoring
-    // internal octaves and helpers cleanly so all 2D octave slices stay L1/L2-resident per thread.
+    // Hoists a multi-octave 4D `(x, y, z, c)` slice-independent pyramid inside one outer fused
+    // `(z, c)` parallel loop on the pyramid sink `snode`, re-anchoring internal octaves and helpers
+    // so all 2D octave slices stay L1/L2-resident per thread.
     void propose_zc_hoist(const TacticalContext &ctx,
                           const ScheduleTree &base_tree,
                           const FuncNode &snode,
@@ -1183,7 +1183,7 @@ private:
 };
 
 // -----------------------------------------------------------------------------
-// 5. ScatterPrivatizationTactic: `SelfWrapRoot` & `FactorReduction`
+// 5. ScatterPrivatizationTactic: per-task `SelfWrapRoot` scatter buffers
 // -----------------------------------------------------------------------------
 class ScatterPrivatizationTactic final : public ScheduleTactic {
 public:

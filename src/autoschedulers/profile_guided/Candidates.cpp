@@ -184,7 +184,7 @@ bool is_subgraph_fully_locked(const FuncGraphInfo &dag,
     return true;
 }
 
-// Legalizes `cand` via Rule 4 and appends it to `buckets.tier1` (if `high_priority`) or
+// Legalizes `cand` (`apply_hardware_binding_and_legality`) and appends it to `buckets.tier1` (if `high_priority`) or
 // `buckets.tier2` when its `structural_hash()` has not been seen yet.
 // Inputs: `high_priority`, `dag`, `trace_ptr`, `target`, `hw`, `gtune`.
 // Side effects: mutates/moves `cand` and inserts into `buckets`.
@@ -458,7 +458,7 @@ struct GpuCandidateEnumerator {
                     run_gpu_cfg(lane_rf, ri == 0);
 
                     if (ch.has_scatter && ri == 0) {
-                        // Module 1 (`ScheduleGraph::SelfWrapRoot`): Privatize row/slice scatter in `GPUShared`.
+                        // Privatize the row/slice scatter in a `GPUShared` `SelfWrapRoot` virtual node.
                         GPUCandidateConfig sh_hist = lane_rf;
                         sh_hist.self_wrap_scatter = true;
                         run_gpu_cfg(sh_hist, /*priority=*/true);
@@ -620,11 +620,9 @@ struct CpuCandidateEnumerator {
         }
     }
 
-    // Module 3 (`TensorTiler` CPU 2D/3D Channel-First Contraction Micro-Kernels):
-    // Prioritize multi-vector `(ud, ux, uy)` register-blocked accumulators (e.g., `4x5x1` = 20 NEON
-    // regs on 32-reg ARM64, `3x4x1` = 12 YMM on `conv_layer`, `2x3x2` = 12 YMM on
-    // `depthwise_separable_conv` with `OuterTileComputeAt` so upstream depthwise producers fuse at
-    // the spatial L1 tile).
+    // `TensorTiler` CPU 2D/3D channel-first contraction micro-kernels: multi-vector `(uc, ux, uy)`
+    // register-blocked accumulators (`4x5x1` = 20 accumulators needs 32 vector registers), at the
+    // inner subtile and at the outer tile so upstream producers fuse at the spatial L1 tile.
     void channel_first_micro_kernels() {
         if (ch.has_associative_rdom && !ch.has_scatter && ch.has_reuse_axis && gtune.enable_reuse_matrix_axis) {
             struct CpuMicroTile {
@@ -930,7 +928,7 @@ struct CpuCandidateEnumerator {
                             ccfg.rdom_strategy = RDomStrategy::RegisterAccum;
                             run_cpu_cfg(ccfg, true);
 
-                            // Module 1 (`ScheduleGraph::SelfWrapRoot`): L1 `Stack` privatized row/slice histogram.
+                            // Privatize the row/slice histogram in an L1 `Stack` `SelfWrapRoot` virtual node.
                             CPUCandidateConfig sw_cfg = ccfg;
                             sw_cfg.self_wrap_scatter = true;
                             run_cpu_cfg(sw_cfg, /*priority=*/true);
