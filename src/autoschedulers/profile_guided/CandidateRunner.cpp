@@ -1316,6 +1316,21 @@ bool finalize_runner_failure(RunnerJITUserContext &ctx, CandidateRunResult *resu
     return false;
 }
 
+// RunGen-style benchmarking samples for at most this multiple of its minimum time.
+constexpr double kCpuMaxTimeFactor = 2.0;
+constexpr double kGpuMaxTimeFactor = 4.0;
+// A GPU candidate faster than this launched no real work.
+constexpr double kMinGpuWallNs = 1000.0;
+// Profiled timing spans about `kProfiledTimingSec` in total, but each epoch at least
+// `kMinProfiledEpochSec` and at most `kMaxProfiledInnerIters` calls.
+constexpr double kProfiledTimingSec = 0.030;
+constexpr double kMinProfiledEpochSec = 0.006;
+constexpr int kMaxProfiledInnerIters = 150;
+constexpr int kMinProfilerSleepUs = 10;
+
+// Intermediate screening of CPU pipelines with at least this many Funcs skips specializations.
+constexpr size_t kMinFuncsToStripSpecializations = 10;
+
 // Clones or isolates `pipeline`, applies `candidate`, binds IO buffers, and JIT-compiles into `*exec_out`; returns false on bounds/OOM error.
 bool prepare_candidate_execution_pipeline(const Pipeline &pipeline,
                                           const ScheduleTree &candidate,
@@ -1372,9 +1387,10 @@ bool prepare_candidate_execution_pipeline(const Pipeline &pipeline,
     // Compile exactly what would be emitted: codegen-time tail canonicalization applies here.
     ScheduleTree run_tree = active_tree;
     promote_round_up_tails(run_tree, active_dag);
-    if (!options.compile_specializations && (base_target.has_gpu_feature() || active_dag.nodes.size() >= 10)) {
-        // Strip `.specialize()` branches during intermediate JIT tournament screening on GPU
-        // (`2x` `ptxas` savings) and >=10-node CPU pipelines; the final confirmation compiles them.
+    if (!options.compile_specializations &&
+        (base_target.has_gpu_feature() || active_dag.nodes.size() >= kMinFuncsToStripSpecializations)) {
+        // Strip `.specialize()` branches during intermediate screening on GPU (where they multiply
+        // `ptxas` time) and on large CPU pipelines; the final confirmation compiles them.
         for (FuncScheduleSpec &lfs : run_tree.funcs) {
             lfs.specializations.clear();
             lfs.param_guards.clear();
@@ -1422,18 +1438,6 @@ bool prepare_candidate_execution_pipeline(const Pipeline &pipeline,
     exec_out->active_pipe.compile_jit(exec_out->run_target);
     return true;
 }
-
-// RunGen-style benchmarking samples for at most this multiple of its minimum time.
-constexpr double kCpuMaxTimeFactor = 2.0;
-constexpr double kGpuMaxTimeFactor = 4.0;
-// A GPU candidate faster than this launched no real work.
-constexpr double kMinGpuWallNs = 1000.0;
-// Profiled timing spans about `kProfiledTimingSec` in total, but each epoch at least
-// `kMinProfiledEpochSec` and at most `kMaxProfiledInnerIters` calls.
-constexpr double kProfiledTimingSec = 0.030;
-constexpr double kMinProfiledEpochSec = 0.006;
-constexpr int kMaxProfiledInnerIters = 150;
-constexpr int kMinProfilerSleepUs = 10;
 
 // Runs `max(1, num_warmups)` realizations outside `ProfilerScope` and records the last call's duration in `*single_call_sec_out`.
 bool run_warmup_calibration(PreparedCandidateExecution &exec,

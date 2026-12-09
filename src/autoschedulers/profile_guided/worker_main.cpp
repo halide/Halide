@@ -61,8 +61,12 @@ void configure_platform_crash_suppression() {
 #endif
 }
 
-// Pre-binds input buffers once on a fully-materialized host clone (`0.05s` bounds query without
-// device `ptxas` codegen or multi-stage stencil inlining) so batch candidates skip `infer_input_bounds`.
+// Largest intermediate `prebind_batch_pipeline_inputs` computes at root.
+constexpr int64_t kMaxPrebindRootBytes = int64_t{64} << 20;
+
+// Pre-binds input buffers once on a host clone with small intermediates computed at root (a cheap
+// bounds query without device codegen or deep stencil inlining) so batch candidates skip
+// `infer_input_bounds`.
 void prebind_batch_pipeline_inputs(const Pipeline &p,
                                    const FuncGraphInfo &dag,
                                    const Options &options) {
@@ -84,7 +88,7 @@ void prebind_batch_pipeline_inputs(const Pipeline &p,
             }
             if (!fn.is_output && !fn.is_extern && !has_gather_out &&
                 !(fn.is_wrapper && fn.producers.empty()) &&
-                fn.estimated_root_bytes <= (int64_t{64} << 20)) {
+                fn.estimated_root_bytes <= kMaxPrebindRootBytes) {
                 init_clone.get_func(fi).compute_root();
             }
         }

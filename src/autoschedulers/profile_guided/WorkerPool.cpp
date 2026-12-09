@@ -79,9 +79,9 @@ BatchDeadlines make_batch_deadlines(double budget_sec, std::optional<Clock::time
                       batch_cap :
                       (std::max)(*run_deadline, d.start_by)) :
                  d.start_by;
-    // Short micro-batches give ready workers only a bounded grace window, so small Phase 3b GPU
-    // batches never overrun by 8-10 s, while full-pipeline Phase 3a/3c batches never discard an
-    // already-compiled candidate.
+    // Short micro-batches give ready workers only a bounded grace window past their budget, so
+    // they cannot overrun by many seconds, while full-pipeline Phase 3a/3c batches never discard
+    // an already-compiled candidate.
     d.timing = (budget_sec < kShortBatchSec) ?
                    (std::min)(d.hard, d.start_by + kShortBatchTimingGrace) :
                    d.hard;

@@ -159,10 +159,11 @@ bool remap_candidate_to_isolated_subgraph(const FuncGraphInfo &sub_dag,
                                           const ScheduleTree &candidate,
                                           ScheduleTree *sub_tree_out);
 
-// Evaluates a batch of candidates while amortizing pipeline serialization, worker
-// process startup, and input bounds inference across the entire batch. Preserves
-// full OS worker isolation and flushes per-candidate results incrementally so
-// mid-batch crashes/OOMs/timeouts are isolated to the offending candidate.
+// Evaluates a batch of candidates, amortizing pipeline serialization, worker startup, and input
+// bounds inference across the batch (and, in the worker pool, across batches on the same
+// pipeline). Candidates still run in separate worker processes, so a crash, OOM or timeout only
+// fails the candidate in flight. `total_timeout_sec` bounds the batch; `enforce_batch_hard_cap`
+// also abandons compiles still running shortly after it (see `evaluate_on_worker_pool`).
 std::vector<CandidateRunResult> evaluate_candidates_batch(
     const Pipeline &pipeline,
     const std::vector<ScheduleTree> &candidates,
@@ -177,8 +178,8 @@ std::vector<CandidateRunResult> evaluate_candidates_batch(
 
 // Number of candidates compiled concurrently: `search.parallel_compile_workers`, or when it is 0,
 // half the physical cores for GPU targets and a quarter for CPU targets (each worker compiles
-// single-threaded; on CPU, 8 workers on 16 cores left searches noisier than 4 for reasons not yet
-// identified -- prior CPU load alone was ruled out). Never more than half the physical cores.
+// single-threaded; more concurrent compiles make CPU timings noisier). Never more than half the
+// physical cores.
 int effective_compile_workers(const Options &options, const HardwareProfile &hw, const Target &target);
 
 }  // namespace ProfileGuided
