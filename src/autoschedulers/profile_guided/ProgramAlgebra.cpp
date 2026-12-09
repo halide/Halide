@@ -235,9 +235,6 @@ bool try_match_single_var_rational_affine(const Expr &simplified_in,
 
     // Strip outer constant additive offset `e_core + c` or `e_core - c`.
     int64_t outer_off = 0;
-    IRMatcher::Wild<0> wx;
-    IRMatcher::WildConst<0> wc0;
-    IRMatcher::WildConst<1> wc1;
     Type et = e.type();
     if (et.is_int() && et.lanes() == 1) {
         if (const Add *add = e.as<Add>()) {
@@ -362,9 +359,6 @@ bool try_match_single_var_rational_affine(const Expr &simplified_in,
         }
     }
 
-    (void)wx;
-    (void)wc0;
-    (void)wc1;
     return false;
 }
 
@@ -1025,15 +1019,6 @@ bool AccessRelation::is_pure_spatial_affine(int spatial_dims) const {
     return true;
 }
 
-bool AccessRelation::is_invariant_under_loop_mask(uint32_t inner_loops_mask) const {
-    for (const DimRelation &dr : dims) {
-        if (dr.is_data_dependent() || (dr.var_dep_mask & inner_loops_mask) != 0) {
-            return false;
-        }
-    }
-    return true;
-}
-
 bool AccessRelation::supports_sliding_along(int consumer_pure_dim) const {
     if (consumer_pure_dim < 0 || consumer_pure_dim >= consumer_pure_dims) {
         return false;
@@ -1055,19 +1040,6 @@ bool AccessRelation::supports_sliding_along(int consumer_pure_dim) const {
         }
     }
     return found_dim;
-}
-
-bool AccessRelation::binds_rvar_only_to_pure_dim() const {
-    for (const DimRelation &dr : dims) {
-        if (dr.depends_on_rvar && !dr.is_data_dependent()) {
-            const uint32_t pure_mask =
-                (consumer_pure_dims >= 32) ? ~uint32_t{0} : ((uint32_t{1} << consumer_pure_dims) - 1u);
-            if ((dr.var_dep_mask & pure_mask) == 0) {
-                return true;
-            }
-        }
-    }
-    return false;
 }
 
 int64_t AccessRelation::evaluated_points_per_consumer_point(
@@ -1599,7 +1571,6 @@ StageAlgebra analyze_pure_expr(const std::vector<Var> &pure_vars, const Expr &va
 }
 
 StageAlgebra analyze_reduction_expr(const std::vector<Var> &pure_vars,
-                                    const RDom &rdom,
                                     const Expr &rhs_update_term,
                                     AssocOpKind update_op) {
     Func f("pgas_alg_red");
@@ -1622,7 +1593,6 @@ StageAlgebra analyze_reduction_expr(const std::vector<Var> &pure_vars,
         f(pure_vars) += rhs_update_term;
         break;
     }
-    (void)rdom;
     std::vector<std::string> names;
     std::vector<int64_t> exts;
     for (const Var &v : pure_vars) {

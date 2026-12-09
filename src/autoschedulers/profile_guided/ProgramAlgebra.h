@@ -77,9 +77,7 @@ struct AccessRelation {
 
     bool is_pointwise_identity() const;
     bool is_pure_spatial_affine(int spatial_dims = 2) const;
-    bool is_invariant_under_loop_mask(uint32_t inner_loops_mask) const;
     bool supports_sliding_along(int consumer_pure_dim) const;
-    bool binds_rvar_only_to_pure_dim() const;
     int64_t evaluated_points_per_consumer_point(const std::vector<int64_t> &prod_extents) const;
 };
 
@@ -187,7 +185,6 @@ StageAlgebra analyze_stage_definition(
 // Convenience helpers for standalone `<1 ms` unit tests on raw `Expr`s without `Pipeline`:
 StageAlgebra analyze_pure_expr(const std::vector<Var> &pure_vars, const Expr &value);
 StageAlgebra analyze_reduction_expr(const std::vector<Var> &pure_vars,
-                                    const RDom &rdom,
                                     const Expr &rhs_update_term,
                                     AssocOpKind update_op = AssocOpKind::Sum);
 

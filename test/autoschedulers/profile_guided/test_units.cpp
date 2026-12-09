@@ -4058,7 +4058,7 @@ bool test_program_algebra_and_composition() {
         ImageParam a_u8(UInt(8), 2, "alg_a_u8");
         ImageParam b_i8(Int(8), 2, "alg_b_i8");
         StageAlgebra dot_alg = analyze_reduction_expr(
-            {x, c}, r, cast<int32_t>(a_u8(r, x)) * cast<int32_t>(b_i8(c, r)), AssocOpKind::Sum);
+            {x, c}, cast<int32_t>(a_u8(r, x)) * cast<int32_t>(b_i8(c, r)), AssocOpKind::Sum);
         PGAS_CHECK(dot_alg.contraction.has_value());
         PGAS_CHECK(dot_alg.contraction->op == AssocOpKind::Sum);
         PGAS_CHECK(dot_alg.contraction->is_bilinear_mma);
@@ -4069,7 +4069,7 @@ bool test_program_algebra_and_composition() {
                    dot_alg.contraction->broadcast_partner_dims[0] == 0);
 
         StageAlgebra max_alg = analyze_reduction_expr(
-            {x, y}, r, a_u8(x + r, y), AssocOpKind::Max);
+            {x, y}, a_u8(x + r, y), AssocOpKind::Max);
         PGAS_CHECK(max_alg.contraction.has_value());
         PGAS_CHECK(max_alg.contraction->op == AssocOpKind::Max);
         PGAS_CHECK(!max_alg.contraction->is_bilinear_mma);
@@ -4153,6 +4153,28 @@ bool test_program_algebra_and_composition() {
         PGAS_CHECK(eff_rel.dims.size() == 2);
         PGAS_CHECK(eff_rel.dims[0].stencil_span() == 3 && eff_rel.dims[1].stencil_span() == 3);
 
+        // A chain of 30 diamonds has 2^30 producer->consumer paths; composition must stay linear.
+        {
+            ImageParam din(Float(32), 2, "alg_diamond_in");
+            din.set_estimates({{0, 512}, {0, 512}});
+            Func head("alg_diamond_head");
+            head(x, y) = din(clamp(x, 0, 511), clamp(y, 0, 511));
+            Func cur = head;
+            for (int i = 0; i < 30; ++i) {
+                Func l("alg_diamond_l" + std::to_string(i)), r("alg_diamond_r" + std::to_string(i));
+                Func j("alg_diamond_j" + std::to_string(i));
+                l(x, y) = cur(x, y) * 2.0f;
+                r(x, y) = cur(x + 1, y) + 1.0f;
+                j(x, y) = l(x, y) + r(x, y);
+                cur = j;
+            }
+            cur.set_estimates({{0, 512}, {0, 512}});
+            FuncGraphInfo diamond = analyze_program_graph(Pipeline(cur));
+            AccessRelation chain_rel = compose_effective_edge_relation(
+                diamond, diamond.find_node(head.name())->topo_index, diamond.find_node(cur.name())->topo_index);
+            PGAS_CHECK(chain_rel.dims.size() == 2);
+        }
+
         const Target cpu_t("x86-64-linux-avx2");
         const Target gpu_t("x86-64-linux-cuda-cuda_capability_80");
         FuncGraphInfo cpu_dag = base_prog;
@@ -4184,7 +4206,7 @@ bool test_hardware_model_and_target_directives() {
         // Bilinear fp16 -> fp32 contraction matches WMMA units; narrow Max filter does NOT!
         ImageParam af16(Float(16), 2, "hm_af16"), bf16(Float(16), 2, "hm_bf16");
         StageAlgebra mma_alg = analyze_reduction_expr(
-            {x, y}, r, cast<float>(af16(r, y)) * cast<float>(bf16(x, r)), AssocOpKind::Sum);
+            {x, y}, cast<float>(af16(r, y)) * cast<float>(bf16(x, r)), AssocOpKind::Sum);
         auto mma_units = hm.caps.matching_units_for_stage(mma_alg, Float(32));
         bool found_wmma = false;
         for (const ComputeUnitSpec *u : mma_units) {
@@ -4194,7 +4216,7 @@ bool test_hardware_model_and_target_directives() {
         }
         PGAS_CHECK(found_wmma);
 
-        StageAlgebra max_alg = analyze_reduction_expr({x, y}, r, af16(x + r, y), AssocOpKind::Max);
+        StageAlgebra max_alg = analyze_reduction_expr({x, y}, af16(x + r, y), AssocOpKind::Max);
         auto max_units = hm.caps.matching_units_for_stage(max_alg, Float(16));
         for (const ComputeUnitSpec *u : max_units) {
             PGAS_CHECK(u->kind != ComputeUnitKind::MatrixTile);

@@ -2634,17 +2634,17 @@ void partition_for_hardware(const Target &target,
              << dag.max_pyramid_depth << ")\n";
 }
 
-AccessRelation compose_effective_edge_relation(const FuncGraphInfo &dag,
-                                               int producer_idx,
-                                               int consumer_idx) {
-    const int n = static_cast<int>(dag.nodes.size());
-    if (producer_idx < 0 || producer_idx >= n || consumer_idx < 0 || consumer_idx >= n) {
-        return AccessRelation{};
-    }
-    if (producer_idx == consumer_idx) {
-        return AccessRelation::identity(static_cast<int>(dag.nodes[producer_idx].root_bounds.size()));
-    }
+namespace {
 
+// `memo` caches the composed relation from the fixed `producer_idx` to each visited consumer, so
+// diamond-shaped paths are composed once per node instead of once per path.
+AccessRelation compose_effective_edge_relation_memo(const FuncGraphInfo &dag,
+                                                    int producer_idx,
+                                                    int consumer_idx,
+                                                    std::unordered_map<int, AccessRelation> &memo) {
+    if (auto it = memo.find(consumer_idx); it != memo.end()) {
+        return it->second;
+    }
     const FuncNode &pnode = dag.nodes[producer_idx];
     const FuncNode &cnode = dag.nodes[consumer_idx];
     std::optional<AccessRelation> accumulated;
@@ -2661,7 +2661,7 @@ AccessRelation compose_effective_edge_relation(const FuncGraphInfo &dag,
             mid_it->second >= consumer_idx) {
             continue;
         }
-        AccessRelation upstream = compose_effective_edge_relation(dag, producer_idx, mid_it->second);
+        AccessRelation upstream = compose_effective_edge_relation_memo(dag, producer_idx, mid_it->second, memo);
         if (!upstream.dims.empty()) {
             AccessRelation path_rel = AccessRelation::compose(upstream, ef.relation);
             accumulated = accumulated.has_value() ?
@@ -2670,7 +2670,25 @@ AccessRelation compose_effective_edge_relation(const FuncGraphInfo &dag,
         }
     }
 
-    return accumulated.value_or(AccessRelation{});
+    AccessRelation result = accumulated.value_or(AccessRelation{});
+    memo.emplace(consumer_idx, result);
+    return result;
+}
+
+}  // namespace
+
+AccessRelation compose_effective_edge_relation(const FuncGraphInfo &dag,
+                                               int producer_idx,
+                                               int consumer_idx) {
+    const int n = static_cast<int>(dag.nodes.size());
+    if (producer_idx < 0 || producer_idx >= n || consumer_idx < 0 || consumer_idx >= n) {
+        return AccessRelation{};
+    }
+    if (producer_idx == consumer_idx) {
+        return AccessRelation::identity(static_cast<int>(dag.nodes[producer_idx].root_bounds.size()));
+    }
+    std::unordered_map<int, AccessRelation> memo;
+    return compose_effective_edge_relation_memo(dag, producer_idx, consumer_idx, memo);
 }
 
 FuncGraphInfo analyze_func_graph(const Pipeline &pipeline,
