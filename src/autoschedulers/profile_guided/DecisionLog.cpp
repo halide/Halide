@@ -5,40 +5,14 @@
 #include "Legality.h"
 #include "ScheduleNames.h"
 
-#include <cmath>
 #include <filesystem>
 #include <fstream>
-#include <iomanip>
-#include <locale>
 #include <sstream>
 
 namespace Halide {
 namespace Internal {
 namespace Autoscheduler {
 namespace ProfileGuided {
-
-namespace {
-
-void write_json_num_or_null(std::ostream &oss, double v) {
-    if (std::isfinite(v)) {
-        oss << format_json_double(v);
-    } else {
-        oss << "null";
-    }
-}
-
-void write_json_str_array(std::ostream &oss, const std::vector<std::string> &items) {
-    oss << "[";
-    for (size_t i = 0; i < items.size(); ++i) {
-        if (i > 0) {
-            oss << ", ";
-        }
-        oss << "\"" << json_escape(items[i]) << "\"";
-    }
-    oss << "]";
-}
-
-}  // namespace
 
 void DecisionLog::record_phase(const std::string &name,
                                double duration_sec,
@@ -251,172 +225,147 @@ void DecisionLog::emit_to_aslog() const {
 }
 
 std::string DecisionLog::to_json() const {
-    std::ostringstream oss;
-    oss.imbue(std::locale::classic());
-    oss << "{\n"
-        << "  \"schema_version\": 1,\n"
-        << "  \"target\": \"" << json_escape(target) << "\",\n"
-        << "  \"schedule_mode\": \"" << json_escape(schedule_mode) << "\",\n"
-        << "  \"outcome_mode\": \"" << json_escape(outcome_mode) << "\",\n"
-        << "  \"budget_sec\": ";
-    write_json_num_or_null(oss, budget_sec);
-    oss << ",\n  \"total_elapsed_sec\": ";
-    write_json_num_or_null(oss, total_elapsed_sec);
-    oss << ",\n  \"num_nodes\": " << num_nodes
-        << ",\n  \"num_subgraphs\": " << num_subgraphs
-        << ",\n  \"total_candidates_evaluated\": " << total_candidates_evaluated
-        << ",\n  \"baseline_wall_ms\": ";
-    write_json_num_or_null(oss, baseline_wall_ms);
-    oss << ",\n  \"best_wall_ms\": ";
-    write_json_num_or_null(oss, best_wall_ms);
-    oss << ",\n  \"speedup_vs_baseline\": ";
-    write_json_num_or_null(oss, speedup_vs_baseline);
-    oss << ",\n  \"equivalence_verified\": " << (equivalence_verified ? "true" : "false")
-        << ",\n  \"equivalence_note\": \"" << json_escape(equivalence_note) << "\",\n";
+    using Layout = JsonWriter::Layout;
+    JsonWriter w;
+    w.begin_object()
+        .field("schema_version", 1)
+        .field("target", target)
+        .field("schedule_mode", schedule_mode)
+        .field("outcome_mode", outcome_mode)
+        .field("budget_sec", budget_sec)
+        .field("total_elapsed_sec", total_elapsed_sec)
+        .field("num_nodes", num_nodes)
+        .field("num_subgraphs", num_subgraphs)
+        .field("total_candidates_evaluated", total_candidates_evaluated)
+        .field("baseline_wall_ms", baseline_wall_ms)
+        .field("best_wall_ms", best_wall_ms)
+        .field("speedup_vs_baseline", speedup_vs_baseline)
+        .field("equivalence_verified", equivalence_verified)
+        .field("equivalence_note", equivalence_note);
 
-    oss << "  \"phases\": [";
-    for (size_t i = 0; i < phases.size(); ++i) {
-        const auto &p = phases[i];
-        oss << (i == 0 ? "\n" : ",\n")
-            << "    { \"phase\": \"" << json_escape(p.phase) << "\", \"duration_sec\": ";
-        write_json_num_or_null(oss, p.duration_sec);
-        oss << ", \"elapsed_sec\": ";
-        write_json_num_or_null(oss, p.elapsed_sec);
-        oss << ", \"remaining_sec\": ";
-        write_json_num_or_null(oss, p.remaining_sec);
-        oss << ", \"note\": \"" << json_escape(p.note) << "\" }";
+    w.key("phases").begin_array();
+    for (const PhaseTimingEntry &p : phases) {
+        w.begin_object(Layout::Inline)
+            .field("phase", p.phase)
+            .field("duration_sec", p.duration_sec)
+            .field("elapsed_sec", p.elapsed_sec)
+            .field("remaining_sec", p.remaining_sec)
+            .field("note", p.note)
+            .end_object();
     }
-    oss << (phases.empty() ? "],\n" : "\n  ],\n");
+    w.end_array();
 
-    oss << "  \"cuts\": [";
-    for (size_t i = 0; i < cuts.size(); ++i) {
-        const auto &c = cuts[i];
-        oss << (i == 0 ? "\n" : ",\n")
-            << "    { \"func_name\": \"" << json_escape(c.func_name)
-            << "\", \"subgraph_id\": " << c.subgraph_id
-            << ", \"cut_reason\": \"" << json_escape(c.cut_reason)
-            << "\", \"is_hard_cut\": " << (c.is_hard_cut ? "true" : "false")
-            << ", \"pyramid_octave\": " << c.pyramid_octave
-            << ", \"num_consumers\": " << c.num_consumers
-            << ", \"estimated_root_bytes\": " << c.estimated_root_bytes << " }";
+    w.key("cuts").begin_array();
+    for (const CutDecisionEntry &c : cuts) {
+        w.begin_object(Layout::Inline)
+            .field("func_name", c.func_name)
+            .field("subgraph_id", c.subgraph_id)
+            .field("cut_reason", c.cut_reason)
+            .field("is_hard_cut", c.is_hard_cut)
+            .field("pyramid_octave", c.pyramid_octave)
+            .field("num_consumers", c.num_consumers)
+            .field("estimated_root_bytes", c.estimated_root_bytes)
+            .end_object();
     }
-    oss << (cuts.empty() ? "],\n" : "\n  ],\n");
+    w.end_array();
 
-    oss << "  \"subgraphs\": [";
-    for (size_t i = 0; i < subgraphs.size(); ++i) {
-        const auto &s = subgraphs[i];
-        oss << (i == 0 ? "\n" : ",\n")
-            << "    {\n"
-            << "      \"subgraph_id\": " << s.subgraph_id << ",\n"
-            << "      \"func_names\": ";
-        write_json_str_array(oss, s.func_names);
-        oss << ",\n      \"enumerated_count\": " << s.enumerated_count
-            << ",\n      \"unique_count\": " << s.unique_count
-            << ",\n      \"feasible_count\": " << s.feasible_count
-            << ",\n      \"selected_count\": " << s.selected_count
-            << ",\n      \"soft_fallback_used\": " << (s.soft_fallback_used ? "true" : "false")
-            << ",\n      \"reject_histogram\": {";
-        bool first_r = true;
-        for (const auto &[rk, rv] : s.reject_histogram) {
-            oss << (first_r ? " " : ", ") << "\"" << json_escape(rk) << "\": " << rv;
-            first_r = false;
+    w.key("subgraphs").begin_array();
+    for (const SubgraphSearchEntry &sg : subgraphs) {
+        w.begin_object()
+            .field("subgraph_id", sg.subgraph_id)
+            .string_array("func_names", sg.func_names)
+            .field("enumerated_count", sg.enumerated_count)
+            .field("unique_count", sg.unique_count)
+            .field("feasible_count", sg.feasible_count)
+            .field("selected_count", sg.selected_count)
+            .field("soft_fallback_used", sg.soft_fallback_used);
+        w.key("reject_histogram").begin_object(Layout::Inline);
+        for (const auto &[reason, count] : sg.reject_histogram) {
+            w.field(reason.c_str(), count);
         }
-        oss << (first_r ? "},\n" : " },\n")
-            << "      \"selected_archetypes\": ";
-        write_json_str_array(oss, s.selected_archetypes);
-        oss << ",\n      \"winning_variant_idx\": " << s.winning_variant_idx
-            << ",\n      \"winning_archetype\": \"" << json_escape(s.winning_archetype)
-            << "\",\n      \"winning_score_ms\": ";
-        write_json_num_or_null(oss, s.winning_score_ms);
-        oss << ",\n      \"score_source\": \"" << json_escape(s.score_source) << "\"\n"
-            << "    }";
+        w.end_object()
+            .string_array("selected_archetypes", sg.selected_archetypes)
+            .field("winning_variant_idx", sg.winning_variant_idx)
+            .field("winning_archetype", sg.winning_archetype)
+            .field("winning_score_ms", sg.winning_score_ms)
+            .field("score_source", sg.score_source)
+            .end_object();
     }
-    oss << (subgraphs.empty() ? "],\n" : "\n  ],\n");
+    w.end_array();
 
-    oss << "  \"batches\": [";
-    for (size_t i = 0; i < batches.size(); ++i) {
-        const auto &b = batches[i];
-        oss << (i == 0 ? "\n" : ",\n")
-            << "    { \"stage\": \"" << json_escape(b.stage)
-            << "\", \"requested\": " << b.requested
-            << ", \"succeeded\": " << b.succeeded
-            << ", \"timed_out\": " << b.timed_out
-            << ", \"failed\": " << b.failed
-            << ", \"budget_sec\": ";
-        write_json_num_or_null(oss, b.budget_sec);
-        oss << ", \"elapsed_sec\": ";
-        write_json_num_or_null(oss, b.elapsed_sec);
-        oss << ", \"best_wall_ms\": ";
-        write_json_num_or_null(oss, b.best_wall_ms);
-        oss << ", \"median_compile_sec\": ";
-        write_json_num_or_null(oss, b.median_compile_sec);
-        oss << ", \"first_error\": \"" << json_escape(b.first_error) << "\" }";
+    w.key("batches").begin_array();
+    for (const BatchEvalEntry &b : batches) {
+        w.begin_object(Layout::Inline)
+            .field("stage", b.stage)
+            .field("requested", b.requested)
+            .field("succeeded", b.succeeded)
+            .field("timed_out", b.timed_out)
+            .field("failed", b.failed)
+            .field("budget_sec", b.budget_sec)
+            .field("elapsed_sec", b.elapsed_sec)
+            .field("best_wall_ms", b.best_wall_ms)
+            .field("median_compile_sec", b.median_compile_sec)
+            .field("first_error", b.first_error)
+            .end_object();
     }
-    oss << (batches.empty() ? "],\n" : "\n  ],\n");
+    w.end_array();
 
-    oss << "  \"bottlenecks\": [";
-    for (size_t i = 0; i < bottlenecks.size(); ++i) {
-        const auto &bn = bottlenecks[i];
-        oss << (i == 0 ? "\n" : ",\n")
-            << "    { \"func_name\": \"" << json_escape(bn.func_name)
-            << "\", \"subgraph_id\": " << bn.subgraph_id
-            << ", \"placement\": \"" << json_escape(bn.placement)
-            << "\", \"profiled_ms\": ";
-        write_json_num_or_null(oss, bn.profiled_ms);
-        oss << ", \"share_pct\": ";
-        write_json_num_or_null(oss, bn.share_pct);
-        oss << ", \"est_roofline_ms\": ";
-        write_json_num_or_null(oss, bn.est_roofline_ms);
-        oss << " }";
+    w.key("bottlenecks").begin_array();
+    for (const BottleneckFuncEntry &bn : bottlenecks) {
+        w.begin_object(Layout::Inline)
+            .field("func_name", bn.func_name)
+            .field("subgraph_id", bn.subgraph_id)
+            .field("placement", bn.placement)
+            .field("profiled_ms", bn.profiled_ms)
+            .field("share_pct", bn.share_pct)
+            .field("est_roofline_ms", bn.est_roofline_ms)
+            .end_object();
     }
-    oss << (bottlenecks.empty() ? "],\n" : "\n  ],\n");
+    w.end_array();
 
-    oss << "  \"rewrites\": [";
-    for (size_t i = 0; i < rewrites.size(); ++i) {
-        const auto &rw = rewrites[i];
-        oss << (i == 0 ? "\n" : ",\n")
-            << "    { \"operator_name\": \"" << json_escape(rw.operator_name)
-            << "\", \"target_funcs\": ";
-        write_json_str_array(oss, rw.target_funcs);
-        oss << ", \"predicted_ms\": ";
-        write_json_num_or_null(oss, rw.predicted_ms);
-        oss << ", \"evaluated_on_hw\": " << (rw.evaluated_on_hw ? "true" : "false")
-            << ", \"measured_ms\": ";
-        write_json_num_or_null(oss, rw.measured_ms);
-        oss << ", \"accepted\": " << (rw.accepted ? "true" : "false")
-            << ", \"status\": \"" << json_escape(rw.status) << "\" }";
+    w.key("rewrites").begin_array();
+    for (const RewriteProposalEntry &rw : rewrites) {
+        w.begin_object(Layout::Inline)
+            .field("operator_name", rw.operator_name)
+            .string_array("target_funcs", rw.target_funcs)
+            .field("predicted_ms", rw.predicted_ms)
+            .field("evaluated_on_hw", rw.evaluated_on_hw)
+            .field("measured_ms", rw.measured_ms)
+            .field("accepted", rw.accepted)
+            .field("status", rw.status)
+            .end_object();
     }
-    oss << (rewrites.empty() ? "],\n" : "\n  ],\n");
+    w.end_array();
 
-    oss << "  \"winner_funcs\": [";
-    for (size_t i = 0; i < winner_funcs.size(); ++i) {
-        const auto &w = winner_funcs[i];
-        oss << (i == 0 ? "\n" : ",\n")
-            << "    { \"func_name\": \"" << json_escape(w.func_name)
-            << "\", \"subgraph_id\": " << w.subgraph_id
-            << ", \"placement\": \"" << json_escape(w.placement)
-            << "\", \"compute_at\": \"" << json_escape(w.compute_at)
-            << "\", \"store_at\": \"" << json_escape(w.store_at)
-            << "\", \"memory_type\": \"" << json_escape(w.memory_type)
-            << "\", \"tile_x\": " << w.tile_x
-            << ", \"tile_y\": " << w.tile_y
-            << ", \"unroll_factor\": " << w.unroll_factor
-            << ", \"fold_factor\": " << w.fold_factor
-            << ", \"async_producer\": " << (w.async_producer ? "true" : "false")
-            << ", \"never_partition_all\": " << (w.never_partition_all ? "true" : "false")
-            << ", \"gpu_max_registers\": " << w.gpu_max_registers
-            << ", \"shared_stage_in\": \"" << json_escape(w.shared_stage_in)
-            << "\", \"stage_loads_in_registers\": " << (w.stage_loads_in_registers ? "true" : "false")
-            << ", \"clone_in_targets\": ";
-        write_json_str_array(oss, w.clone_in_targets);
-        oss << ", \"specializations_count\": " << w.specializations_count
-            << ", \"prefetches_count\": " << w.prefetches_count
-            << ", \"compute_with\": \"" << json_escape(w.compute_with) << "\""
-            << ", \"reason\": \"" << json_escape(w.reason) << "\" }";
+    w.key("winner_funcs").begin_array();
+    for (const WinnerFuncEntry &wf : winner_funcs) {
+        w.begin_object(Layout::Inline)
+            .field("func_name", wf.func_name)
+            .field("subgraph_id", wf.subgraph_id)
+            .field("placement", wf.placement)
+            .field("compute_at", wf.compute_at)
+            .field("store_at", wf.store_at)
+            .field("memory_type", wf.memory_type)
+            .field("tile_x", wf.tile_x)
+            .field("tile_y", wf.tile_y)
+            .field("unroll_factor", wf.unroll_factor)
+            .field("fold_factor", wf.fold_factor)
+            .field("async_producer", wf.async_producer)
+            .field("never_partition_all", wf.never_partition_all)
+            .field("gpu_max_registers", wf.gpu_max_registers)
+            .field("shared_stage_in", wf.shared_stage_in)
+            .field("stage_loads_in_registers", wf.stage_loads_in_registers)
+            .string_array("clone_in_targets", wf.clone_in_targets)
+            .field("specializations_count", wf.specializations_count)
+            .field("prefetches_count", wf.prefetches_count)
+            .field("compute_with", wf.compute_with)
+            .field("reason", wf.reason)
+            .end_object();
     }
-    oss << (winner_funcs.empty() ? "]\n" : "\n  ]\n")
-        << "}\n";
-    return oss.str();
+    w.end_array();
+
+    w.end_object();
+    return w.str() + "\n";
 }
 
 void DecisionLog::save_to_json_file(const std::string &path) const {

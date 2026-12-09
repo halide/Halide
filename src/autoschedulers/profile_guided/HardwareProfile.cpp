@@ -8,7 +8,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
-#include <locale>
 #include <map>
 #include <sstream>
 #include <string>
@@ -1702,75 +1701,78 @@ HardwareProfile HardwareProfile::probe_for_target(const Target &target, bool all
 }
 
 std::string HardwareProfile::to_json() const {
-    std::ostringstream oss;
-    oss.imbue(std::locale::classic());
-    oss << "{\n"
-        << "  \"arch_family\": \"" << json_escape(arch_family) << "\",\n"
-        << "  \"core_topology\": {\n"
-        << "    \"performance_cores\": " << core_topology.performance_cores << ",\n"
-        << "    \"efficiency_cores\": " << core_topology.efficiency_cores << ",\n"
-        << "    \"smt_threads_per_core\": " << core_topology.smt_threads_per_core << ",\n"
-        << "    \"thread_stack_bytes\": " << core_topology.thread_stack_bytes << ",\n"
-        << "    \"scheduler_policy\": \"" << json_escape(core_topology.scheduler_policy) << "\"";
+    JsonWriter w;
+    w.begin_object().field("arch_family", arch_family);
+
+    w.key("core_topology").begin_object();
+    w.field("performance_cores", core_topology.performance_cores)
+        .field("efficiency_cores", core_topology.efficiency_cores)
+        .field("smt_threads_per_core", core_topology.smt_threads_per_core)
+        .field("thread_stack_bytes", core_topology.thread_stack_bytes)
+        .field("scheduler_policy", core_topology.scheduler_policy);
     if (core_topology.heterogeneous_perf_cores) {
-        oss << ",\n    \"heterogeneous_perf_cores\": true";
+        w.field("heterogeneous_perf_cores", true);
     }
-    oss << "\n  },\n"
-        << "  \"simd\": {\n"
-        << "    \"vector_bits\": " << simd.vector_bits << ",\n"
-        << "    \"fp16_native\": " << (simd.fp16_native ? "true" : "false") << ",\n"
-        << "    \"dot_product_i8\": " << (simd.dot_product_i8 ? "true" : "false") << ",\n"
-        << "    \"num_vector_registers\": " << simd.num_vector_registers << "\n"
-        << "  },\n"
-        << "  \"cache_hierarchy\": {\n"
-        << "    \"l1d_bytes_per_core\": " << cache_hierarchy.l1d_bytes_per_core << ",\n"
-        << "    \"l1d_set_stride_bytes\": " << cache_hierarchy.l1d_set_stride_bytes << ",\n"
-        << "    \"l2_bytes_per_core\": " << cache_hierarchy.l2_bytes_per_core << ",\n"
-        << "    \"l2_shared_across_cluster\": " << (cache_hierarchy.l2_shared_across_cluster ? "true" : "false") << ",\n"
-        << "    \"cores_per_l2_cluster\": " << cache_hierarchy.cores_per_l2_cluster << ",\n"
-        << "    \"slc_or_l3_bytes\": " << cache_hierarchy.slc_or_l3_bytes << ",\n"
-        << "    \"cache_line_bytes\": " << cache_hierarchy.cache_line_bytes << ",\n"
-        << "    \"tlb_entries\": " << cache_hierarchy.tlb_entries << ",\n"
-        << "    \"page_size_bytes\": " << cache_hierarchy.page_size_bytes << "\n"
-        << "  },\n"
-        << "  \"memory_system\": {\n"
-        << "    \"sustained_dram_bw_gbps\": " << format_json_double(memory_system.sustained_dram_bw_gbps) << ",\n"
-        << "    \"peak_fp32_gflops\": " << format_json_double(memory_system.peak_fp32_gflops) << ",\n"
-        << "    \"ridge_point_flops_per_byte\": " << format_json_double(memory_system.ridge_point_flops_per_byte);
+    w.end_object();
+
+    w.key("simd").begin_object();
+    w.field("vector_bits", simd.vector_bits)
+        .field("fp16_native", simd.fp16_native)
+        .field("dot_product_i8", simd.dot_product_i8)
+        .field("num_vector_registers", simd.num_vector_registers);
+    w.end_object();
+
+    w.key("cache_hierarchy").begin_object();
+    w.field("l1d_bytes_per_core", cache_hierarchy.l1d_bytes_per_core)
+        .field("l1d_set_stride_bytes", cache_hierarchy.l1d_set_stride_bytes)
+        .field("l2_bytes_per_core", cache_hierarchy.l2_bytes_per_core)
+        .field("l2_shared_across_cluster", cache_hierarchy.l2_shared_across_cluster)
+        .field("cores_per_l2_cluster", cache_hierarchy.cores_per_l2_cluster)
+        .field("slc_or_l3_bytes", cache_hierarchy.slc_or_l3_bytes)
+        .field("cache_line_bytes", cache_hierarchy.cache_line_bytes)
+        .field("tlb_entries", cache_hierarchy.tlb_entries)
+        .field("page_size_bytes", cache_hierarchy.page_size_bytes);
+    w.end_object();
+
+    w.key("memory_system").begin_object();
+    w.field("sustained_dram_bw_gbps", memory_system.sustained_dram_bw_gbps)
+        .field("peak_fp32_gflops", memory_system.peak_fp32_gflops)
+        .field("ridge_point_flops_per_byte", memory_system.ridge_point_flops_per_byte);
     // Measured costs are written only when known (the reader requires positive values).
     if (memory_system.alloc_ns_per_byte > 0.0) {
-        oss << ",\n    \"alloc_ns_per_byte\": " << format_json_double(memory_system.alloc_ns_per_byte);
+        w.field("alloc_ns_per_byte", memory_system.alloc_ns_per_byte);
     }
     if (memory_system.sustained_gops > 0.0) {
-        oss << ",\n    \"sustained_gops\": " << format_json_double(memory_system.sustained_gops);
+        w.field("sustained_gops", memory_system.sustained_gops);
     }
     if (memory_system.gpu_launch_ns > 0.0) {
-        oss << ",\n    \"gpu_launch_ns\": " << format_json_double(memory_system.gpu_launch_ns);
+        w.field("gpu_launch_ns", memory_system.gpu_launch_ns);
     }
     if (memory_system.measured_dram_bw_gbps > 0.0) {
-        oss << ",\n    \"measured_dram_bw_gbps\": " << format_json_double(memory_system.measured_dram_bw_gbps);
+        w.field("measured_dram_bw_gbps", memory_system.measured_dram_bw_gbps);
     }
-    oss << "\n"
-        << "  },\n"
-        << "  \"gpu\": {\n"
-        << "    \"present\": " << (gpu.present ? "true" : "false") << ",\n"
-        << "    \"compute_units\": " << gpu.compute_units << ",\n"
-        << "    \"warp_or_simdgroup_width\": " << gpu.warp_or_simdgroup_width << ",\n"
-        << "    \"max_threads_per_threadgroup\": " << gpu.max_threads_per_threadgroup << ",\n"
-        << "    \"threadgroup_memory_bytes\": " << gpu.threadgroup_memory_bytes << ",\n"
-        << "    \"max_registers_per_thread\": " << gpu.max_registers_per_thread << ",\n"
-        << "    \"max_vector_load_bytes\": " << gpu.max_vector_load_bytes << ",\n"
-        << "    \"shared_memory_banks\": " << gpu.shared_memory_banks << ",\n"
-        << "    \"shared_bank_width_bytes\": " << gpu.shared_bank_width_bytes;
+    w.end_object();
+
+    w.key("gpu").begin_object();
+    w.field("present", gpu.present)
+        .field("compute_units", gpu.compute_units)
+        .field("warp_or_simdgroup_width", gpu.warp_or_simdgroup_width)
+        .field("max_threads_per_threadgroup", gpu.max_threads_per_threadgroup)
+        .field("threadgroup_memory_bytes", gpu.threadgroup_memory_bytes)
+        .field("max_registers_per_thread", gpu.max_registers_per_thread)
+        .field("max_vector_load_bytes", gpu.max_vector_load_bytes)
+        .field("shared_memory_banks", gpu.shared_memory_banks)
+        .field("shared_bank_width_bytes", gpu.shared_bank_width_bytes);
     if (gpu.unified_memory) {
-        oss << ",\n    \"unified_memory\": true";
+        w.field("unified_memory", true);
     }
     if (gpu.dynamic_caching) {
-        oss << ",\n    \"dynamic_caching\": true";
+        w.field("dynamic_caching", true);
     }
-    oss << "\n  }\n"
-        << "}\n";
-    return oss.str();
+    w.end_object();
+
+    w.end_object();
+    return w.str() + "\n";
 }
 
 }  // namespace ProfileGuided
