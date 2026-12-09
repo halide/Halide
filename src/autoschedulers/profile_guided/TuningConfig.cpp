@@ -226,46 +226,26 @@ struct FieldReader {
     }
 };
 
-// Appends `"key": value` lines of one section to `oss`, comma-separated.
-class FieldWriter {
-    std::ostringstream &oss;
-    bool first = true;
+// Writes each field of one section as an object member.
+struct FieldWriter {
+    JsonWriter &w;
 
-    std::ostringstream &key(const char *k) {
-        oss << (first ? "" : ",\n") << "    \"" << k << "\": ";
-        first = false;
-        return oss;
+    template<typename T, typename Rule>
+    void operator()(const char *key, const T &f, Rule) {
+        w.field(key, f);
     }
-
-public:
-    explicit FieldWriter(std::ostringstream &oss)
-        : oss(oss) {
+    void operator()(const char *key, bool f) {
+        w.field(key, f);
     }
-
-    void operator()(const char *k, int f, int) {
-        key(k) << f;
+    void operator()(const char *key, SurrogateMode f) {
+        w.field(key, surrogate_mode_to_string(f));
     }
-    void operator()(const char *k, uint64_t f, uint64_t) {
-        key(k) << f;
-    }
-    void operator()(const char *k, double f, Positive) {
-        key(k) << format_json_double(f);
-    }
-    void operator()(const char *k, double f, NonNegative) {
-        key(k) << format_json_double(f);
-    }
-    void operator()(const char *k, bool f) {
-        key(k) << (f ? "true" : "false");
-    }
-    void operator()(const char *k, SurrogateMode f) {
-        key(k) << "\"" << surrogate_mode_to_string(f) << "\"";
-    }
-    void operator()(const char *k, const std::vector<int> &f, IntRange) {
-        key(k) << "[";
-        for (size_t i = 0; i < f.size(); ++i) {
-            oss << (i > 0 ? ", " : "") << f[i];
+    void operator()(const char *key, const std::vector<int> &f, IntRange) {
+        w.key(key).begin_array(JsonWriter::Layout::Inline);
+        for (int v : f) {
+            w.value(v);
         }
-        oss << "]";
+        w.end_array();
     }
 };
 
@@ -367,16 +347,15 @@ TuningConfig TuningConfig::parse_json(const std::string &json_str) {
 std::string TuningConfig::to_json() const {
     // visit() takes mutable sections so one field list serves both parsing and writing.
     TuningConfig cfg = *this;
-    std::ostringstream oss;
-    oss << "{";
-    bool first_section = true;
+    JsonWriter w;
+    w.begin_object();
     for_each_section(cfg, [&](const char *name, auto &section) {
-        oss << (first_section ? "\n" : "\n  },\n") << "  \"" << name << "\": {\n";
-        first_section = false;
-        visit(section, FieldWriter(oss));
+        w.key(name).begin_object();
+        visit(section, FieldWriter{w});
+        w.end_object();
     });
-    oss << "\n  }\n}\n";
-    return oss.str();
+    w.end_object();
+    return w.str() + "\n";
 }
 
 }  // namespace ProfileGuided
