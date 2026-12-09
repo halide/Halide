@@ -65,6 +65,7 @@ add_executable(
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Analyzer.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Candidates.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/DecisionLog.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/EquivalenceVerifier.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Fusion.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/GroupEval.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/GuardSynthesizer.cpp
@@ -89,6 +90,7 @@ add_executable(
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/ScheduleGraph.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/ScheduleState.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/ScheduleTree.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/SearchPipeline.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Sha256Hasher.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/SurrogateModel.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Tactics.cpp

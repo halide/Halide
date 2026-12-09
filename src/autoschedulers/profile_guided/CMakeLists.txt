@@ -8,6 +8,7 @@ add_autoscheduler(
     Analyzer.cpp
     Candidates.cpp
     DecisionLog.cpp
+    EquivalenceVerifier.cpp
     Fusion.cpp
     GroupEval.cpp
     GuardSynthesizer.cpp
@@ -33,6 +34,7 @@ add_autoscheduler(
     ScheduleGraph.cpp
     ScheduleState.cpp
     ScheduleTree.cpp
+    SearchPipeline.cpp
     Sha256Hasher.cpp
     SurrogateModel.cpp
     Tactics.cpp

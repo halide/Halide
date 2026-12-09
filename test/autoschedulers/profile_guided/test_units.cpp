@@ -24,6 +24,7 @@
 #include "ScheduleGraph.h"
 #include "ScheduleState.h"
 #include "ScheduleTree.h"
+#include "SearchPipeline.h"
 #include "Sha256Hasher.h"
 #include "SurrogateModel.h"
 #include "Tactics.h"
@@ -4443,6 +4444,73 @@ bool test_tactics_and_wmma_tile_lowering() {
     return true;
 }
 
+bool test_search_pipeline_and_memoized_group_evaluator() {
+    Var x("x"), y("y");
+    ImageParam in(Float(32), 2, "sp_in");
+    in.set_estimates({{0, 256}, {0, 256}});
+    Func g0("sp_g0"), g1("sp_g1"), g2("sp_g2"), out("sp_out");
+    g0(x, y) = in(clamp(x, 0, 255), clamp(y, 0, 255)) * 1.25f + 0.5f;
+    g1(x, y) = g0(x - 1, y) + 2.0f * g0(x, y) + g0(x + 1, y);
+    g2(x, y) = g1(x, y - 1) + 2.0f * g1(x, y) + g1(x, y + 1);
+    out(x, y) = g2(x - 1, y) + g2(x + 1, y);
+    out.set_estimates({{0, 256}, {0, 256}});
+    Pipeline pipe(out);
+
+    const Target host_t = get_host_target();
+    const HardwareProfile hw = HardwareProfile::probe_for_target(host_t);
+    const HardwareModel hm = HardwareModel::from_profile(host_t, hw);
+    FuncGraphInfo dag = analyze_func_graph(pipe, host_t, hw);
+
+    // Build an all-root 4-group schedule, then mutate ONLY `g2 -> out` so groups `g0` and `g1`
+    // remain identical and hit `MemoizedGroupEvaluator`'s pre-lowering group cache in O(1)!
+    ScheduleTree all_root = generate_baseline_schedule(dag, host_t, hw);
+    for (FuncScheduleSpec &fs : all_root.funcs) {
+        if (fs.placement == PlacementKind::ComputeInline) {
+            const FuncNode *fn = dag.find_node(fs.func_name);
+            if (fn != nullptr && !fn->is_wrapper) {
+                fs = build_safe_root_func_spec(*fn, nullptr, host_t, hw);
+            }
+        }
+    }
+    const auto groups_a = partition_into_groups(dag, all_root);
+    PGAS_CHECK(groups_a.size() >= 3);
+
+    Options opts;
+    opts.sandbox_mode = SandboxMode::InProcess;
+    opts.budget_sec = 10.0;
+    MemoizedGroupEvaluator memo_eval(pipe, dag, host_t, hm, opts);
+
+    BudgetTimer timer(10.0);
+    int evals = 0;
+    const auto res_a = memo_eval.evaluate_batch({all_root}, timer, 0.0, evals, nullptr);
+    PGAS_CHECK(res_a.size() == 1 && res_a[0].succeeded && res_a[0].estimated_ns > 0.0);
+    PGAS_CHECK(memo_eval.cache_hits() == 0 && memo_eval.cache_misses() >= 3);
+
+    ScheduleTree merged_last = all_root;
+    const int g2_idx = dag.find_node(g2.name())->topo_index;
+    PGAS_CHECK(prim_inline_func(merged_last, dag, g2_idx));
+    apply_hardware_binding_and_legality(merged_last, dag, nullptr, host_t, hw);
+
+    const auto res_b = memo_eval.evaluate_batch({merged_last}, timer, 0.0, evals, nullptr);
+    PGAS_CHECK(res_b.size() == 1 && res_b[0].succeeded && res_b[0].estimated_ns > 0.0);
+    // Groups `g0` and `g1` were untouched and MUST hit the pre-lowering group cache!
+    PGAS_CHECK(memo_eval.cache_hits() >= 2);
+
+    // Composable SearchPipeline (`AnalyticalSeedStage` + `TacticalGroupBeamStage`) runs end-to-end.
+    BudgetTimer pipe_timer(10.0);
+    SearchSession session{pipe, dag, nullptr, host_t, hm, opts, pipe_timer};
+    SearchPipeline sp;
+    sp.add_stage(make_analytical_seed_stage());
+    sp.add_stage(make_tactical_group_beam_stage(nullptr, /*max_rounds=*/1, /*max_moves_per_round=*/4));
+    PGAS_CHECK(sp.num_stages() == 2);
+    sp.execute(session);
+    PGAS_CHECK(!session.best_tree.funcs.empty() && session.best_score_ns > 0.0);
+
+    EquivalenceResult eq = verify_numerical_equivalence(pipe, session.best_tree, dag, host_t, opts);
+    PGAS_CHECK(eq.equivalent);
+    return true;
+}
+
 int main() {
     try {
         if (!test_sha256_and_json()) {
@@ -4530,6 +4598,9 @@ int main() {
             return 1;
         }
         if (!test_tactics_and_wmma_tile_lowering()) {
+            return 1;
+        }
+        if (!test_search_pipeline_and_memoized_group_evaluator()) {
             return 1;
         }
     } catch (const Halide::Error &e) {

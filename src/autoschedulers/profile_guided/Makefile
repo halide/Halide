@@ -22,6 +22,7 @@ PROFILE_GUIDED_PLUGIN_SRCS = \
 	$(SRC)/Analyzer.cpp \
 	$(SRC)/Candidates.cpp \
 	$(SRC)/DecisionLog.cpp \
+	$(SRC)/EquivalenceVerifier.cpp \
 	$(SRC)/Fusion.cpp \
 	$(SRC)/GroupEval.cpp \
 	$(SRC)/GuardSynthesizer.cpp \
@@ -47,6 +48,7 @@ PROFILE_GUIDED_PLUGIN_SRCS = \
 	$(SRC)/ScheduleGraph.cpp \
 	$(SRC)/ScheduleState.cpp \
 	$(SRC)/ScheduleTree.cpp \
+	$(SRC)/SearchPipeline.cpp \
 	$(SRC)/Sha256Hasher.cpp \
 	$(SRC)/SurrogateModel.cpp \
 	$(SRC)/Tactics.cpp \
