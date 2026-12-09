@@ -541,7 +541,6 @@ void lower_impl(const vector<Function> &output_funcs,
     // IR node of the stmt it was made from, which must then be printed in one
     // place only.
     s = copy_shared_nodes(s);
-    log("Lowering after copying shared IR nodes:", s);
 
     // Make a copy of the Stmt code, before we lower anything to less human-readable code.
     result_module.set_conceptual_code_stmt(s);
