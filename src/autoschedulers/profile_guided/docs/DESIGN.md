@@ -144,11 +144,11 @@ flowchart TD
     P1 --> P2
     P2["Phase 2: Spanning Lattice + TacticRegistry Seeding &amp; ScheduleState Pruning<br/>1. Placement &amp; 4-Tier TensorTiler over L1/L2/SLC/GPUShared/Tile Hierarchy<br/>2. TacticRegistry::default_registry() (WMMA / AMX / simdgroup_matrix / SME2 / SplitCone)<br/>3. ScheduleState L1/L2/TLB/Register &amp; SharedMemoryLivenessArena Pruning"]
     P2 --> P3
-    P3["Phase 3: SearchPipeline Group-and-Measure (SubgraphGroupScreen -&gt; TacticalGroupMerge)<br/>Isolated per-subgraph worker timing + IsoSearch peer transfer + multi-subgraph crossover<br/>O(1) MemoizedGroupEvaluator structural group-hash cache + Target::Profile attribution"]
+    P3["Phase 3: SearchPipeline Group-and-Measure (screen_subgraph_groups -&gt; merge_tactical_groups)<br/>Isolated per-subgraph worker timing + IsoSearch peer transfer + multi-subgraph crossover<br/>O(1) MemoizedGroupEvaluator structural group-hash cache + Target::Profile attribution"]
     P3 --> P4
-    P4["Phase 4: BottleneckCEGARStage (Online SurrogateModel + cegar_registry)<br/>Fit Roofline-regularized Hybrid surrogate over ScheduleState features<br/>Propose &amp; verify bottleneck repairs (LCA walk, split/unroll, rfactor, SplitCone)"]
+    P4["Phase 4: run_bottleneck_cegar (Online SurrogateModel + cegar_registry)<br/>Fit Roofline-regularized Hybrid surrogate over ScheduleState features<br/>Propose &amp; verify bottleneck repairs (LCA walk, split/unroll, rfactor, SplitCone)"]
     P4 --> P5
-    P5["Phase 5: GuardAndConfirmStage, EquivalenceVerifier, Cache &amp; Emission<br/>Synthesize Estimate fast-path .specialize() + RoundUp tail promotion<br/>Verify numerical equivalence, persist ScheduleTree JSON &amp; emit explained .schedule.h"]
+    P5["Phase 5: guard_and_confirm, EquivalenceVerifier, Cache &amp; Emission<br/>Synthesize Estimate fast-path .specialize() + RoundUp tail promotion<br/>Verify numerical equivalence, persist ScheduleTree JSON &amp; emit explained .schedule.h"]
 ```
 
 ______________________________________________________________________
@@ -531,8 +531,8 @@ capabilities:
   overridable via `autoscheduler.config=<path.json>`), forbidding hardcoded
   threshold literals inside pass implementations (`Analyzer`, `Candidates`,
   `Placement`, `Tiling`, `Reduction`, `Legality`, `Helpers`, `Pruner`,
-  `SearchDriver`). Override files may be partial; unknown sections and keys
-  are logged at `aslog(1)` and ignored.
+  `SearchDriver`). Override files may be partial; unknown sections and keys are
+  logged at `aslog(1)` and ignored.
 - **Justification**: Separating structural compiler mechanisms from numeric
   policy parameters keeps every scheduling pass transparent and testable, allows
   domain- or target-specific tuning without recompiling `Halide_ProfileGuided`,
@@ -651,15 +651,15 @@ capabilities:
   isolated group times (`measure_grouping`, with $O(1)$ pre-lowering structural
   hash reuse in `MemoizedGroupEvaluator`) plus per-call intermediate allocation
   (`alloc_ns_per_byte`) and extra GPU kernel launches (`gpu_launch_ns`). Groups
-  are formed by `SubgraphGroupScreenStage` (isolated per-subgraph measurement,
+  are formed by `screen_subgraph_groups` (isolated per-subgraph measurement,
   `IsoSearch` peer transfer, and multi-subgraph crossover) followed by
-  `TacticalGroupMergeStage` (`TacticRegistry::default_registry()`: `Inline`,
-  tile `ComputeAt` / `GPUShared`, CPU `StoreAtComputeAt` sliding windows,
-  per-edge gather `SplitCone`, 4D `(z, c)` `SlicePyramidHoist`,
-  `ScatterPrivatization`, and `ContractionMicroKernel`), with per-group
-  bottleneck attribution (`measure_group_profile_metrics`) feeding
-  `BottleneckCEGARStage` when whole-pipeline `Target::Profile` is disabled (GPU,
-  `SME2`, or `>= 22`-node CPU graphs).
+  `merge_tactical_groups` (`TacticRegistry::default_registry()`: `Inline`, tile
+  `ComputeAt` / `GPUShared`, CPU `StoreAtComputeAt` sliding windows, per-edge
+  gather `SplitCone`, 4D `(z, c)` `SlicePyramidHoist`, `ScatterPrivatization`,
+  and `ContractionMicroKernel`), with per-group bottleneck attribution
+  (`measure_group_profile_metrics`) feeding `run_bottleneck_cegar` when
+  whole-pipeline `Target::Profile` is disabled (GPU, `SME2`, or `>= 22`-node CPU
+  graphs).
 - **Measurement facts the model must include** (spike G1, `PROGRESS.md` Sections
   7 and 9):
   1. A sink that is an intermediate of the full pipeline is realized there in a
@@ -728,9 +728,10 @@ capabilities:
      edits as lock-respecting Level-A primitives composed by Level-B tactics
      (including multi-backend `MemoryType::Tile` contractions for `CUDA WMMA`,
      `Intel AMX`, and `Apple Silicon simdgroup_matrix`).
-  4. **Layer 4 (`SearchPipeline` + `EquivalenceVerifier`)**: composes modular
-     `SearchStage`s with the pre-lowering group-hash `MemoizedGroupEvaluator`
-     and standalone numerical equivalence verification.
+  4. **Layer 4 (`SearchDriver` + `SearchPipeline` + `EquivalenceVerifier`)**:
+     `run_search` calls four stage functions in order, backed by the
+     pre-lowering group-hash `MemoizedGroupEvaluator` and standalone numerical
+     equivalence verification.
 
 ______________________________________________________________________
 
@@ -1329,7 +1330,7 @@ ______________________________________________________________________
 | **4. Schedule IR, Primitives & Tactics** | `ScheduleTree.h/.cpp`, `ScheduleGraph.h/.cpp`, `ScheduleState.h/.cpp`, `PrimitiveRewrites.h/.cpp`, `Tactics.h/.cpp`, `TensorTiler.h/.cpp`, `GuardSynthesizer.h/.cpp`, `Candidates.h/.cpp`, `Placement.h/.cpp`, `Tiling.h/.cpp`, `Reduction.h/.cpp`, `Legality.h/.cpp`, `Helpers.h/.cpp` | `ScheduleTree` (with extensible `TargetDirective`s including `SMEStreaming` & `VNNISplitStorage`), unified `ScheduleState` loop/footprint/`GPUShared`-arena oracle, Level-A lock-aware `PrimitiveRewrites`, Level-B hardware-parametric `Tactics` (`default_registry` & `cegar_registry`, including `MemoryType::Tile` WMMA/AMX/`simdgroup_matrix`), `TensorTiler`, and `Halide::Func` lowering. |
 | **5. Analytical Pruner**                 | `Pruner.h/.cpp`                                                                                                                                                                                                                                                                         | Implements L1D and `ScheduleState::SharedMemoryLivenessArena` `GPUShared` bounds (with transitive inline & `RVar`-sliced footprints), cluster-shared L2/SLC & memory caps, span-aware TLB guard, accumulator-aware register pressure caps, `+selfwrap`/`+sme2` diversity signatures, and `ScheduleState`-backed Roofline lower-bound ranking.                                                    |
 | **6. Candidate Runner**                  | `SandboxedRunner.h/.cpp`, `WorkerPool.h/.cpp`, `WorkerProtocol.h`, `worker_main.cpp`, `RemoteHook.h/.cpp`                                                                                                                                                                               | Persistent parallel `halide_profile_guided_worker --serve` pool (Windows JobObjects, Linux `rlimit`, macOS `kqueue(EVFILT_PROC)` parent-exit cleanup & XNU `phys_footprint` cap, suspend-others-while-timing), RunGen-equivalent `Halide::Tools::benchmark` timing, profiler-incompatibility guard, `ProfilerScope` fallback, and `exec_hook` runner.                                            |
-| **7. Search Pipeline, Cache & Codegen**  | `SearchDriver.h/.cpp`, `SearchPipeline.h/.cpp`, `EquivalenceVerifier.h/.cpp`, `IsoSearch.h/.cpp`, `SurrogateModel.h/.cpp`, `ScheduleCache.h/.cpp`, `Sha256Hasher.h/.cpp`, `ScheduleEmitter.h/.cpp`, `ScheduleExplainer.h/.cpp`                                                      | End-to-end 4-stage `SearchPipeline` (`SubgraphGroupScreenStage` -> `TacticalGroupMergeStage` -> `BottleneckCEGARStage` -> `GuardAndConfirmStage`), pre-lowering group-hash `MemoizedGroupEvaluator`, `ScheduleState`-backed `SurrogateModel` & `ScheduleExplainer`, `EquivalenceVerifier`, and SHA-256 JSON cache.                                                                               |
+| **7. Search Pipeline, Cache & Codegen**  | `SearchDriver.h/.cpp`, `SearchPipeline.h/.cpp`, `EquivalenceVerifier.h/.cpp`, `IsoSearch.h/.cpp`, `SurrogateModel.h/.cpp`, `ScheduleCache.h/.cpp`, `Sha256Hasher.h/.cpp`, `ScheduleEmitter.h/.cpp`, `ScheduleExplainer.h/.cpp`                                                          | `run_search` driver and 4-stage `SearchPipeline` (`screen_subgraph_groups` -> `merge_tactical_groups` -> `run_bottleneck_cegar` -> `guard_and_confirm`), pre-lowering group-hash `MemoizedGroupEvaluator`, `ScheduleState`-backed `SurrogateModel` & `ScheduleExplainer`, `EquivalenceVerifier`, and SHA-256 JSON cache.                                                                         |
 | **8. Test & Evaluation Suite**           | `scripts/eval_apps.py`, `scripts/ceilings.py`, `scripts/roofline_probe.cpp`, `targets/`, `test/autoschedulers/profile_guided/`                                                                                                                                                          | Unit, end-to-end, multi-backend GPU codegen (`CUDA`/`Metal`/`Vulkan`/`D3D12`/`OpenCL`/`WebGPU`), Python bindings (`full`/`partial`/`refine`/`retarget`), 1D–5D DAG fuzzing, and interleaved (ABBA) `apps/` CPU/GPU benchmarking.                                                                                                                                                                 |
 
 ### Code Simplicity, Clarity & Readability Principles

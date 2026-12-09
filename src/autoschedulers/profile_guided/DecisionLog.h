@@ -78,7 +78,7 @@ struct RewriteProposalEntry {
     bool evaluated_on_hw = false;
     double measured_ms = -1.0;
     bool accepted = false;
-    std::string status;  // "accepted", "slower", "pruned", "duplicate", "ranked_out", "failed_or_timeout"
+    std::string status;  // "accepted", "slower", "failed", "timed_out", "batch_budget_expired", "skipped_budget"
 };
 
 // Surrogate state for one Phase 4 CEGAR round.

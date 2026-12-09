@@ -31,9 +31,9 @@ namespace Internal {
 namespace Autoscheduler {
 namespace ProfileGuided {
 
-// Computes a deterministic `<0.05 ms` structural hash of fusion `group` directly on `tree`
-// without invoking `libHalide` `lower()`: mixes member Func ScheduleSpecs, sink RoundUp bounds,
-// and any external producer `WrapEdge` / `SplitCone` virtual nodes targeting `group`.
+// Structural hash of fusion `group` in `tree`, computed without lowering: mixes the member Func
+// schedules, the group's sink intermediate sizes, and any external producer virtual nodes
+// (`WrapEdge` / `SplitCone`, ...) that target the group. Equal hashes time the same.
 uint64_t compute_fusion_group_hash(const FuncGraphInfo &dag,
                                    const ScheduleTree &tree,
                                    const Subgraph &group);
@@ -43,8 +43,8 @@ struct CostEvaluation {
     double estimated_ns = 0.0;
 };
 
-// Pre-lowering `ScheduleTree`-hash `MemoizedGroupEvaluator`: compiles and benchmarks ONLY
-// uncached/mutated fusion groups while reusing unchanged groups in O(1) (`0 ms`).
+// Estimates whole-pipeline candidate times from cached per-fusion-group timings, keyed by
+// `compute_fusion_group_hash`, so only groups a candidate changed are compiled and timed.
 class MemoizedGroupEvaluator {
 public:
     MemoizedGroupEvaluator(const Pipeline &pipeline,
@@ -53,8 +53,10 @@ public:
                            const HardwareModel &hw_model,
                            const Options &options);
 
-    // Evaluates a batch of candidates, deduplicating shared uncached groups across the entire
-    // batch and returning one `CostEvaluation` per candidate.
+    // Returns one estimate per candidate: the sum of its groups' isolated times plus intermediate
+    // allocation cost (and launch cost per extra group on GPU), timing only uncached groups.
+    // Single-group candidates and candidates with a group that cannot be isolated are timed as
+    // whole pipelines instead. Stops once `timer` has less than `reserve_sec` (+0.25 s) left.
     std::vector<CostEvaluation> evaluate_batch(const std::vector<ScheduleTree> &candidates,
                                                BudgetTimer &timer,
                                                double reserve_sec,
