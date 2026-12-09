@@ -1019,12 +1019,15 @@ void append_pareto_crossover(const ScheduleTree &best_tree,
     }
 }
 
+// Predicted whole-pipeline time of `mv.candidate`: mutated Funcs are scored from their new
+// schedule (counted in `round_log`), the others from the best schedule's profile counters.
 double predict_move_ns(const SurrogateModel &surrogate,
                        const ScheduleMove &mv,
                        const FuncGraphInfo &dag,
                        const TraceReport *trace,
                        const HardwareModel &hw_model,
-                       const std::map<std::string, FuncProfileMetrics> &best_metrics) {
+                       const std::map<std::string, FuncProfileMetrics> &best_metrics,
+                       SurrogateRoundEntry &round_log) {
     const ScheduleDiagnosis diag = analyze_schedule_state(dag, trace, mv.candidate, hw_model);
     const HardwareProfile &hw = hw_model.raw_profile;
     double total_ns = 0.0;
@@ -1046,7 +1049,10 @@ double predict_move_ns(const SurrogateModel &surrogate,
             i < diag.funcs.size() ? &diag.funcs[i] : nullptr;
         const auto feat = SurrogateModel::extract_features(*spec, node, m_ptr, hw, eval_st);
         if (is_mutated) {
-            total_ns += surrogate.predict_func_candidate_score_ns(node.name, *spec, feat);
+            bool used_gp = false;
+            total_ns += surrogate.predict_func_candidate_score_ns(node.name, *spec, feat, &used_gp);
+            ++round_log.predictions;
+            round_log.gp_predictions += used_gp ? 1 : 0;
         } else {
             total_ns += surrogate.predict_ns(feat);
         }
@@ -1100,6 +1106,8 @@ int run_one_cegar_round(const SearchInputs &in, SearchState &st, int round, doub
     const TraceReport &trace_ref = in.trace != nullptr ? *in.trace : empty_trace;
 
     st.surrogate.fit(stune.nnls_ridge_lambda, stune.surrogate_mode);
+    st.log.surrogate_rounds.push_back(
+        SurrogateRoundEntry{round, static_cast<int>(st.surrogate.num_observations()), 0, 0});
     const std::vector<int> bottleneck_indices = rank_bottlenecks(
         in.dag, st.best_tree, st.best_metrics, stune.nnls_top_bottlenecks);
 
@@ -1144,7 +1152,7 @@ int run_one_cegar_round(const SearchInputs &in, SearchState &st, int round, doub
         }
         mv.estimated_delta_ns = predict_move_ns(
             st.surrogate, mv, in.dag, in.trace, in.hw_model,
-            st.best_metrics);
+            st.best_metrics, st.log.surrogate_rounds.back());
         feasible_neighbors.push_back(std::move(mv));
     }
 
@@ -1154,8 +1162,10 @@ int run_one_cegar_round(const SearchInputs &in, SearchState &st, int round, doub
                      });
 
     aslog(1) << "ProfileGuided [Phase 4]: evaluating up to " << feasible_neighbors.size()
-             << " counter-guided neighbors ranked by NNLS ("
-             << st.surrogate.num_observations() << " observations).\n";
+             << " counter-guided neighbors ranked by the surrogate ("
+             << st.surrogate.num_observations() << " observations, GP scored "
+             << st.log.surrogate_rounds.back().gp_predictions << "/"
+             << st.log.surrogate_rounds.back().predictions << " mutated-Func predictions).\n";
 
     const size_t max_cd_evals =
         (std::min)(static_cast<size_t>((std::max)(1, stune.nnls_max_neighbors)),

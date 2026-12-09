@@ -210,6 +210,11 @@ void DecisionLog::emit_to_aslog() const {
         }
     }
 
+    for (const SurrogateRoundEntry &sr : surrogate_rounds) {
+        aslog(1) << "  [Surrogate] round " << sr.round << ": observations=" << sr.num_observations
+                 << ", gp_predictions=" << sr.gp_predictions << "/" << sr.predictions << "\n";
+    }
+
     if (aslog::aslog_level() >= 2) {
         aslog(2) << "  [Winner Decisions] Per-Func schedule:\n";
         for (const WinnerFuncEntry &wf : winner_funcs) {
@@ -387,6 +392,17 @@ std::string DecisionLog::to_json() const {
             << ", \"status\": \"" << json_escape(rw.status) << "\" }";
     }
     oss << (rewrites.empty() ? "],\n" : "\n  ],\n");
+
+    oss << "  \"surrogate_rounds\": [";
+    for (size_t i = 0; i < surrogate_rounds.size(); ++i) {
+        const auto &sr = surrogate_rounds[i];
+        oss << (i == 0 ? "\n" : ",\n")
+            << "    { \"round\": " << sr.round
+            << ", \"num_observations\": " << sr.num_observations
+            << ", \"predictions\": " << sr.predictions
+            << ", \"gp_predictions\": " << sr.gp_predictions << " }";
+    }
+    oss << (surrogate_rounds.empty() ? "],\n" : "\n  ],\n");
 
     oss << "  \"winner_funcs\": [";
     for (size_t i = 0; i < winner_funcs.size(); ++i) {
