@@ -4,7 +4,6 @@
 #include "GuardSynthesizer.h"
 #include "Legality.h"
 #include "RecomputeOrStore.h"
-#include "Reduction.h"
 #include "ScheduleState.h"
 #include "Tiling.h"
 #include "WorkModel.h"
@@ -208,10 +207,8 @@ public:
                         GPUCandidateConfig gcfg;
                         gcfg.bx = 32;
                         gcfg.by = 8;
-                        apply_canonical_tiling(ps, pnode, ctx.trace, ctx.target, ctx.hw_model.raw_profile,
-                                               CPUCandidateConfig{}, gcfg, ctx.tuning.grammar, &pbox);
-                        apply_rdom_decomposition(ps, pnode, ctx.trace, ctx.target, ctx.hw_model.raw_profile,
-                                                 CPUCandidateConfig{}, gcfg, ctx.tuning.grammar, &pbox);
+                        apply_stage_schedules(ps, pnode, ctx.trace, ctx.target, ctx.hw_model.raw_profile,
+                                              CPUCandidateConfig{}, gcfg, ctx.tuning.grammar, &pbox);
                         out.push_back({std::string(name()), pnode.name, std::move(sh_cand), -saved_ns});
                     }
                 }
@@ -224,10 +221,8 @@ public:
                         FuncScheduleSpec &ps = tile_cand.funcs[static_cast<size_t>(p_idx)];
                         CPUCandidateConfig ccfg;
                         ccfg.lattice_level = DominanceLatticeLevel::OuterTileComputeAt;
-                        apply_canonical_tiling(ps, pnode, ctx.trace, ctx.target, ctx.hw_model.raw_profile,
-                                               ccfg, GPUCandidateConfig{}, ctx.tuning.grammar);
-                        apply_rdom_decomposition(ps, pnode, ctx.trace, ctx.target, ctx.hw_model.raw_profile,
-                                                 ccfg, GPUCandidateConfig{}, ctx.tuning.grammar);
+                        apply_stage_schedules(ps, pnode, ctx.trace, ctx.target, ctx.hw_model.raw_profile,
+                                              ccfg, GPUCandidateConfig{}, ctx.tuning.grammar);
                         out.push_back({std::string(name()), pnode.name, std::move(tile_cand), -0.8 * saved_ns});
                     }
                 }
@@ -269,10 +264,8 @@ public:
                                 FuncScheduleSpec &ps = slide_cand.funcs[static_cast<size_t>(p_idx)];
                                 CPUCandidateConfig ccfg;
                                 ccfg.lattice_level = DominanceLatticeLevel::SlidingRing;
-                                apply_canonical_tiling(ps, pnode, ctx.trace, ctx.target, ctx.hw_model.raw_profile,
-                                                       ccfg, GPUCandidateConfig{}, ctx.tuning.grammar);
-                                apply_rdom_decomposition(ps, pnode, ctx.trace, ctx.target, ctx.hw_model.raw_profile,
-                                                         ccfg, GPUCandidateConfig{}, ctx.tuning.grammar);
+                                apply_stage_schedules(ps, pnode, ctx.trace, ctx.target, ctx.hw_model.raw_profile,
+                                                      ccfg, GPUCandidateConfig{}, ctx.tuning.grammar);
                                 out.push_back({std::string(name()), pnode.name, std::move(slide_cand), -saved_ns});
                             }
                         }
@@ -522,10 +515,8 @@ public:
                         FuncScheduleSpec &ps = inv_cand.funcs[static_cast<size_t>(pi)];
                         CPUCandidateConfig ccfg;
                         ccfg.lattice_level = DominanceLatticeLevel::OuterTileComputeAt;
-                        apply_canonical_tiling(ps, pn, ctx.trace, ctx.target, ctx.hw_model.raw_profile,
-                                               ccfg, GPUCandidateConfig{}, ctx.tuning.grammar);
-                        apply_rdom_decomposition(ps, pn, ctx.trace, ctx.target, ctx.hw_model.raw_profile,
-                                                 ccfg, GPUCandidateConfig{}, ctx.tuning.grammar);
+                        apply_stage_schedules(ps, pn, ctx.trace, ctx.target, ctx.hw_model.raw_profile,
+                                              ccfg, GPUCandidateConfig{}, ctx.tuning.grammar);
                         mutated.insert(pn.name);
                     }
                 }
@@ -698,10 +689,8 @@ public:
                 } else {
                     CPUCandidateConfig ccfg;
                     ccfg.lattice_level = DominanceLatticeLevel::OuterTileComputeAt;
-                    apply_canonical_tiling(us, un, ctx.trace, ctx.target, ctx.hw_model.raw_profile,
-                                           ccfg, GPUCandidateConfig{}, ctx.tuning.grammar);
-                    apply_rdom_decomposition(us, un, ctx.trace, ctx.target, ctx.hw_model.raw_profile,
-                                             ccfg, GPUCandidateConfig{}, ctx.tuning.grammar);
+                    apply_stage_schedules(us, un, ctx.trace, ctx.target, ctx.hw_model.raw_profile,
+                                          ccfg, GPUCandidateConfig{}, ctx.tuning.grammar);
                 }
                 mutated.insert(un.name);
             }

@@ -18,7 +18,6 @@
 #include "ProxyTrace.h"
 #include "Pruner.h"
 #include "RecomputeOrStore.h"
-#include "Reduction.h"
 #include "SandboxedRunner.h"
 #include "ScheduleCache.h"
 #include "ScheduleEmitter.h"
@@ -2420,7 +2419,7 @@ bool test_direct_producer_box_tlb_and_items_1_to_4() {
         ccfg.tile_y = 128;
         ccfg.fuse_outer_parallel = true;
         GPUCandidateConfig dummy_gpu;
-        apply_canonical_tiling(
+        apply_stage_schedules(
             *os, *dag.find_node(out.name()), nullptr, host_t, big_cpu, ccfg, dummy_gpu, GrammarTuningConfig{});
         PGAS_CHECK(os->tile_y <= 64);
 
@@ -2825,7 +2824,7 @@ bool test_gpu_scatter_inlining_and_tiling_rules() {
         FuncScheduleSpec s3 = build_safe_root_func_spec(*d3.find_node(out_3d.name()), nullptr, cuda_t, gpu_hw);
         GPUCandidateConfig gcfg;
         gcfg.coarsen_x = 1;
-        apply_canonical_tiling(
+        apply_stage_schedules(
             s3, *d3.find_node(out_3d.name()), nullptr, cuda_t, gpu_hw, CPUCandidateConfig{}, gcfg, GrammarTuningConfig{});
         bool unrolled_c3 = false;
         for (const SplitDirective &sp : s3.stages[0].splits) {
@@ -2842,7 +2841,7 @@ bool test_gpu_scatter_inlining_and_tiling_rules() {
         out_4d.set_estimates({{0, 16}, {0, 112}, {0, 112}, {0, 4}});
         FuncGraphInfo d4 = analyze_func_graph(Pipeline(out_4d), cuda_t, gpu_hw);
         FuncScheduleSpec s4 = build_safe_root_func_spec(*d4.find_node(out_4d.name()), nullptr, cuda_t, gpu_hw);
-        apply_canonical_tiling(
+        apply_stage_schedules(
             s4, *d4.find_node(out_4d.name()), nullptr, cuda_t, gpu_hw, CPUCandidateConfig{}, gcfg, GrammarTuningConfig{});
         bool unrolled_b4 = false;
         for (const SplitDirective &sp : s4.stages[0].splits) {
@@ -2895,12 +2894,12 @@ bool test_gpu_scatter_inlining_and_tiling_rules() {
         ccfg.fuse_outer_parallel = true;
 
         FuncScheduleSpec s_out = build_safe_root_func_spec(*dsc.find_node(out_sc.name()), nullptr, host_t, hw16);
-        apply_canonical_tiling(
+        apply_stage_schedules(
             s_out, *dsc.find_node(out_sc.name()), nullptr, host_t, hw16, ccfg, GPUCandidateConfig{}, GrammarTuningConfig{});
         PGAS_CHECK(s_out.tile_x == 384 && s_out.tile_y == 640);
 
         FuncScheduleSpec s_mid = build_safe_root_func_spec(*dsc.find_node(mid.name()), nullptr, host_t, hw16);
-        apply_canonical_tiling(
+        apply_stage_schedules(
             s_mid, *dsc.find_node(mid.name()), nullptr, host_t, hw16, ccfg, GPUCandidateConfig{}, GrammarTuningConfig{});
         PGAS_CHECK(s_mid.tile_x > 384 && s_mid.tile_x * 4 >= 1656);
         PGAS_CHECK(s_mid.tile_y > 640 && s_mid.tile_y * 4 >= 2680);
@@ -2946,7 +2945,7 @@ bool test_gpu_scatter_inlining_and_tiling_rules() {
         FuncGraphInfo dr4 = analyze_func_graph(Pipeline(red4), cuda_t, gpu_hw);
         FuncScheduleSpec sr4 = build_safe_root_func_spec(*dr4.find_node(red4.name()), nullptr, cuda_t, gpu_hw);
         GPUCandidateConfig gcfg;
-        apply_canonical_tiling(
+        apply_stage_schedules(
             sr4, *dr4.find_node(red4.name()), nullptr, cuda_t, gpu_hw, CPUCandidateConfig{}, gcfg, GrammarTuningConfig{});
         bool b_is_block = false;
         for (const LoopBinding &lb : sr4.stages[0].bindings) {

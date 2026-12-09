@@ -1,9 +1,11 @@
 #include "TensorTiler.h"
 
+#include "LoopBuilders.h"
 #include "Placement.h"
 
 #include <algorithm>
 #include <cmath>
+#include <tuple>
 #include <utility>
 
 namespace Halide {
@@ -21,9 +23,7 @@ TensorTilePlan solve_gpu_nd_contraction_plan(const FuncNode &node,
         return plan;
     }
 
-    const int warp = (std::max)(16, hw.gpu.warp_or_simdgroup_width > 0 ?
-                                        hw.gpu.warp_or_simdgroup_width :
-                                        32);
+    const int warp = gpu_warp(hw);
     const int max_wg = (std::min)(gtune.portable_gpu_max_workgroup * 4,
                                   hw.gpu.max_threads_per_threadgroup > 0 ?
                                       hw.gpu.max_threads_per_threadgroup :
@@ -136,6 +136,136 @@ TensorTilePlan solve_gpu_nd_contraction_plan(const FuncNode &node,
     return plan;
 }
 
+namespace {
+
+// Loops produced by `split_spatial_axis` for one spatial axis of a multi-warp contraction tile.
+struct SpatialAxisLoops {
+    std::string outer;   // `GPUBlock` loop on root stages; per-block outer loop otherwise
+    std::string thread;  // `GPUThread` loop over the axis' warps (empty when there is one warp)
+    std::string inner;   // Unrolled per-thread register loop (empty when not unrolled)
+};
+
+// `make_unique_var` prefixes for one spatial axis. Root stages use the `root_*` names; nested
+// and update stages prepend the stage prefix (`pg_p` / `pg_u`) to the `nested_*` suffixes.
+struct SpatialAxisNames {
+    const char *root_block;
+    const char *root_full;
+    const char *root_thread;
+    const char *root_inner;
+    const char *nested_reg_outer;
+    const char *nested_inner;
+    const char *nested_block;
+    const char *nested_thread;
+};
+
+constexpr SpatialAxisNames kSpatialAxis0Names = {"pg_bx", "pg_s0f", "pg_ty", "pg_txi", "x", "xi", "xo", "ty"};
+constexpr SpatialAxisNames kSpatialAxis1Names = {"pg_by", "pg_s1f", "pg_tz", "pg_tyi", "y", "yi", "yo", "tz"};
+
+// Splits spatial pure `var` into `warps` `GPUThread` warps times `regs` unrolled register points
+// per thread. Root stages first split off a `warps * regs` CTA tile under a `GPUBlock` loop;
+// nested/update stages split the register tile innermost with tail strategy `tail`.
+SpatialAxisLoops split_spatial_axis(StageScheduleSpec &st,
+                                    const std::string &var,
+                                    int warps,
+                                    int regs,
+                                    bool is_root_stage,
+                                    const std::string &pfx,
+                                    TailStrategy tail,
+                                    const SpatialAxisNames &names,
+                                    std::set<std::string> &used_vars) {
+    SpatialAxisLoops loops;
+    loops.outer = var;
+    if (is_root_stage) {
+        const int cta = warps * regs;
+        if (cta > 1) {
+            loops.outer = make_unique_var(names.root_block, used_vars);
+            std::string full = make_unique_var(names.root_full, used_vars);
+            st.splits.push_back({var, loops.outer, full, cta, TailStrategy::GuardWithIf, false});
+            if (warps > 1 && regs > 1) {
+                std::tie(loops.thread, loops.inner) =
+                    split_and_unroll(st, full, regs, names.root_thread, names.root_inner, used_vars);
+            } else if (warps > 1) {
+                loops.thread = full;
+            } else {
+                loops.inner = full;
+                st.bindings.push_back({loops.inner, LoopAnnotation::Unroll, false});
+            }
+        }
+        return loops;
+    }
+    std::string warp_src = var;
+    if (regs > 1) {
+        warp_src = make_unique_var(pfx + names.nested_reg_outer, used_vars);
+        loops.inner = make_unique_var(pfx + names.nested_inner, used_vars);
+        st.splits.push_back({var, warp_src, loops.inner, regs, tail, false});
+        st.bindings.push_back({loops.inner, LoopAnnotation::Unroll, false});
+        loops.outer = warp_src;
+    }
+    if (warps > 1) {
+        loops.outer = make_unique_var(pfx + names.nested_block, used_vars);
+        loops.thread = make_unique_var(pfx + names.nested_thread, used_vars);
+        st.splits.push_back({warp_src, loops.outer, loops.thread, warps, tail, false});
+    }
+    return loops;
+}
+
+// `RVar` loops of a multi-warp contraction update stage, inner to outer within each group.
+struct ContractionRVarLoops {
+    std::vector<std::string> unrolled;      // Unrolled filter / k-step loops (innermost)
+    std::vector<std::string> serial_inner;  // Serial loops inside the thread loops
+    std::vector<std::string> outer;         // `pg_ro` panel loops outside the thread loops
+};
+
+// Splits the largest `RVar` into `rvar_chunk` panels and unrolls small constant `RVar`s so
+// unrolled filter/k-step loops always sit innermost inside any serial `pg_rio` loop (preventing
+// exponential loop-body cloning and register spills).
+ContractionRVarLoops partition_contraction_rvars(StageScheduleSpec &st,
+                                                 const StageDimsInfo &dims,
+                                                 int rvar_chunk,
+                                                 const GrammarTuningConfig &gtune,
+                                                 std::set<std::string> &used_vars) {
+    ContractionRVarLoops loops;
+    int split_cand = -1;
+    const int eff_chunk = (std::max)(4, rvar_chunk);
+    for (int i = 0; i < static_cast<int>(dims.rvars.size()); ++i) {
+        if (dims.rvars[i].extent_est >= 2 * static_cast<int64_t>(eff_chunk) &&
+            (split_cand < 0 || dims.rvars[i].extent_est > dims.rvars[split_cand].extent_est)) {
+            split_cand = i;
+        }
+    }
+    const int sub_unroll = (dims.rvars.size() >= 2) ? 2 : 4;
+    for (int i = 0; i < static_cast<int>(dims.rvars.size()); ++i) {
+        const DimBound &rv = dims.rvars[i];
+        if (i == split_cand) {
+            std::string ro = make_unique_var("pg_ro", used_vars);
+            std::string ri = make_unique_var("pg_ri", used_vars);
+            st.splits.push_back({rv.var, ro, ri, eff_chunk, TailStrategy::GuardWithIf, true});
+            if (dims.rvars.size() == 1 && eff_chunk <= 32) {
+                st.bindings.push_back({ri, LoopAnnotation::Unroll, true});
+                loops.unrolled.push_back(ri);
+            } else if (eff_chunk >= sub_unroll * 2 && (eff_chunk % sub_unroll) == 0) {
+                const auto [rio, rii] = split_and_unroll(st, ri, sub_unroll, "pg_rio", "pg_rii", used_vars, /*is_rvar=*/true);
+                loops.unrolled.push_back(rii);
+                loops.serial_inner.push_back(rio);
+            } else {
+                loops.serial_inner.push_back(ri);
+            }
+            loops.outer.push_back(ro);
+        } else if (rv.is_constant && rv.extent_est >= 2 &&
+                   rv.extent_est <= gtune.small_rvar_unroll_max_extent) {
+            const int rf = static_cast<int>(rv.extent_est);
+            const auto [ro, ri] = split_and_unroll(st, rv.var, rf, "pg_ro", "pg_ri", used_vars, /*is_rvar=*/true);
+            loops.unrolled.push_back(ri);
+            loops.serial_inner.push_back(ro);
+        } else {
+            loops.serial_inner.push_back(rv.var);
+        }
+    }
+    return loops;
+}
+
+}  // namespace
+
 bool apply_gpu_multiwarp_tensor_tiling(FuncScheduleSpec &spec,
                                        StageScheduleSpec &st,
                                        const FuncNode &node,
@@ -159,9 +289,7 @@ bool apply_gpu_multiwarp_tensor_tiling(FuncScheduleSpec &spec,
         return false;
     }
 
-    const int warp = (std::max)(16, hw.gpu.warp_or_simdgroup_width > 0 ?
-                                        hw.gpu.warp_or_simdgroup_width :
-                                        32);
+    const int warp = gpu_warp(hw);
     const int lane_idx = plan.lane_dim;
     const int sp0 = plan.spatial_dims[0];
     const int sp1 = plan.spatial_dims[1];
@@ -193,149 +321,36 @@ bool apply_gpu_multiwarp_tensor_tiling(FuncScheduleSpec &spec,
         }
     }
 
-    const char *pfx = is_update_stage ? "pg_u" : (is_root_stage ? "pg_" : "pg_p");
+    const std::string pfx = is_update_stage ? "pg_u" : (is_root_stage ? "pg_" : "pg_p");
     const TailStrategy inner_stage_tail =
         (is_root_stage || is_update_stage) ? TailStrategy::GuardWithIf : TailStrategy::RoundUp;
 
     // 1. Split `lane_idx` into `(co_var, tx_var)` of width `lane_thr`.
-    std::string co_var = make_unique_var(std::string(pfx) + "co", used_vars);
-    std::string tx_var = make_unique_var(std::string(pfx) + "tx", used_vars);
+    std::string co_var = make_unique_var(pfx + "co", used_vars);
+    std::string tx_var = make_unique_var(pfx + "tx", used_vars);
     st.splits.push_back({dims.pure_dims[lane_idx].var, co_var, tx_var, lane_thr, inner_stage_tail, false});
 
-    // 2. Split `sp0` into `(bx_var [GPUBlock if root], ty_var [GPUThread if wy>1], txi_var [Unroll])`.
-    std::string bx_var = dims.pure_dims[sp0].var;
-    std::string ty_var;
-    std::string txi_var;
-    if (is_root_stage) {
-        const int cta_s0 = wy * cx;
-        if (cta_s0 > 1) {
-            bx_var = make_unique_var("pg_bx", used_vars);
-            std::string s0_in = make_unique_var("pg_s0f", used_vars);
-            st.splits.push_back({dims.pure_dims[sp0].var, bx_var, s0_in, cta_s0, TailStrategy::GuardWithIf, false});
-            if (wy > 1 && cx > 1) {
-                ty_var = make_unique_var("pg_ty", used_vars);
-                txi_var = make_unique_var("pg_txi", used_vars);
-                st.splits.push_back({s0_in, ty_var, txi_var, cx, TailStrategy::GuardWithIf, false});
-                st.bindings.push_back({txi_var, LoopAnnotation::Unroll, false});
-            } else if (wy > 1) {
-                ty_var = s0_in;
-            } else {
-                txi_var = s0_in;
-                st.bindings.push_back({txi_var, LoopAnnotation::Unroll, false});
-            }
-        }
-    } else {
-        if (cx > 1) {
-            std::string outer_s0 = make_unique_var(std::string(pfx) + "x", used_vars);
-            txi_var = make_unique_var(std::string(pfx) + "xi", used_vars);
-            st.splits.push_back({dims.pure_dims[sp0].var, outer_s0, txi_var, cx, inner_stage_tail, false});
-            st.bindings.push_back({txi_var, LoopAnnotation::Unroll, false});
-            if (wy > 1) {
-                bx_var = make_unique_var(std::string(pfx) + "xo", used_vars);
-                ty_var = make_unique_var(std::string(pfx) + "ty", used_vars);
-                st.splits.push_back({outer_s0, bx_var, ty_var, wy, inner_stage_tail, false});
-            } else {
-                bx_var = outer_s0;
-            }
-        } else if (wy > 1) {
-            bx_var = make_unique_var(std::string(pfx) + "xo", used_vars);
-            ty_var = make_unique_var(std::string(pfx) + "ty", used_vars);
-            st.splits.push_back({dims.pure_dims[sp0].var, bx_var, ty_var, wy, inner_stage_tail, false});
-        }
-    }
+    // 2. Split `sp0` into `(bx_var [GPUBlock if root], ty_var [GPUThread if wy>1], txi_var [Unroll])`
+    //    and 3. `sp1` into `(by_var [GPUBlock if root], tz_var [GPUThread if wz>1], tyi_var [Unroll])`.
+    const SpatialAxisLoops s0_loops = split_spatial_axis(
+        st, dims.pure_dims[sp0].var, wy, cx, is_root_stage, pfx, inner_stage_tail, kSpatialAxis0Names, used_vars);
+    const SpatialAxisLoops s1_loops = split_spatial_axis(
+        st, dims.pure_dims[sp1].var, wz, cy, is_root_stage, pfx, inner_stage_tail, kSpatialAxis1Names, used_vars);
+    const std::string &bx_var = s0_loops.outer;
+    const std::string &ty_var = s0_loops.thread;
+    const std::string &txi_var = s0_loops.inner;
+    const std::string &by_var = s1_loops.outer;
+    const std::string &tz_var = s1_loops.thread;
+    const std::string &tyi_var = s1_loops.inner;
 
-    // 3. Split `sp1` into `(by_var [GPUBlock if root], tz_var [GPUThread if wz>1], tyi_var [Unroll])`.
-    std::string by_var = dims.pure_dims[sp1].var;
-    std::string tz_var;
-    std::string tyi_var;
-    if (is_root_stage) {
-        const int cta_s1 = wz * cy;
-        if (cta_s1 > 1) {
-            by_var = make_unique_var("pg_by", used_vars);
-            std::string s1_in = make_unique_var("pg_s1f", used_vars);
-            st.splits.push_back({dims.pure_dims[sp1].var, by_var, s1_in, cta_s1, TailStrategy::GuardWithIf, false});
-            if (wz > 1 && cy > 1) {
-                tz_var = make_unique_var("pg_tz", used_vars);
-                tyi_var = make_unique_var("pg_tyi", used_vars);
-                st.splits.push_back({s1_in, tz_var, tyi_var, cy, TailStrategy::GuardWithIf, false});
-                st.bindings.push_back({tyi_var, LoopAnnotation::Unroll, false});
-            } else if (wz > 1) {
-                tz_var = s1_in;
-            } else {
-                tyi_var = s1_in;
-                st.bindings.push_back({tyi_var, LoopAnnotation::Unroll, false});
-            }
-        }
-    } else {
-        if (cy > 1) {
-            std::string outer_s1 = make_unique_var(std::string(pfx) + "y", used_vars);
-            tyi_var = make_unique_var(std::string(pfx) + "yi", used_vars);
-            st.splits.push_back({dims.pure_dims[sp1].var, outer_s1, tyi_var, cy, inner_stage_tail, false});
-            st.bindings.push_back({tyi_var, LoopAnnotation::Unroll, false});
-            if (wz > 1) {
-                by_var = make_unique_var(std::string(pfx) + "yo", used_vars);
-                tz_var = make_unique_var(std::string(pfx) + "tz", used_vars);
-                st.splits.push_back({outer_s1, by_var, tz_var, wz, inner_stage_tail, false});
-            } else {
-                by_var = outer_s1;
-            }
-        } else if (wz > 1) {
-            by_var = make_unique_var(std::string(pfx) + "yo", used_vars);
-            tz_var = make_unique_var(std::string(pfx) + "tz", used_vars);
-            st.splits.push_back({dims.pure_dims[sp1].var, by_var, tz_var, wz, inner_stage_tail, false});
-        }
-    }
-
-    // 4. Partition RVars (when `is_update_stage`) into `unrolled_rv`, `serial_in_rv`, and `out_rv`
-    //    so unrolled filter/k-step loops ALWAYS sit innermost inside any serial `pg_rio` loop
-    //    (preventing exponential loop-body cloning and register spills).
-    std::vector<std::string> unrolled_rv;
-    std::vector<std::string> serial_in_rv;
-    std::vector<std::string> out_rv;
+    // 4. Partition RVars (when `is_update_stage`) into unrolled, serial inner, and outer panel loops.
+    ContractionRVarLoops rv_loops;
     if (is_update_stage && !dims.rvars.empty()) {
-        int split_cand = -1;
-        const int eff_chunk = (std::max)(4, plan.rvar_chunk);
-        for (int i = 0; i < static_cast<int>(dims.rvars.size()); ++i) {
-            if (dims.rvars[i].extent_est >= 2 * static_cast<int64_t>(eff_chunk) &&
-                (split_cand < 0 || dims.rvars[i].extent_est > dims.rvars[split_cand].extent_est)) {
-                split_cand = i;
-            }
-        }
-        const int sub_unroll = (dims.rvars.size() >= 2) ? 2 : 4;
-        for (int i = 0; i < static_cast<int>(dims.rvars.size()); ++i) {
-            const DimBound &rv = dims.rvars[i];
-            if (i == split_cand) {
-                std::string ro = make_unique_var("pg_ro", used_vars);
-                std::string ri = make_unique_var("pg_ri", used_vars);
-                st.splits.push_back({rv.var, ro, ri, eff_chunk, TailStrategy::GuardWithIf, true});
-                if (dims.rvars.size() == 1 && eff_chunk <= 32) {
-                    st.bindings.push_back({ri, LoopAnnotation::Unroll, true});
-                    unrolled_rv.push_back(ri);
-                } else if (eff_chunk >= sub_unroll * 2 && (eff_chunk % sub_unroll) == 0) {
-                    std::string rio = make_unique_var("pg_rio", used_vars);
-                    std::string rii = make_unique_var("pg_rii", used_vars);
-                    st.splits.push_back({ri, rio, rii, sub_unroll, TailStrategy::GuardWithIf, true});
-                    st.bindings.push_back({rii, LoopAnnotation::Unroll, true});
-                    unrolled_rv.push_back(rii);
-                    serial_in_rv.push_back(rio);
-                } else {
-                    serial_in_rv.push_back(ri);
-                }
-                out_rv.push_back(ro);
-            } else if (rv.is_constant && rv.extent_est >= 2 &&
-                       rv.extent_est <= gtune.small_rvar_unroll_max_extent) {
-                const int rf = static_cast<int>(rv.extent_est);
-                std::string ro = make_unique_var("pg_ro", used_vars);
-                std::string ri = make_unique_var("pg_ri", used_vars);
-                st.splits.push_back({rv.var, ro, ri, rf, TailStrategy::GuardWithIf, true});
-                st.bindings.push_back({ri, LoopAnnotation::Unroll, true});
-                unrolled_rv.push_back(ri);
-                serial_in_rv.push_back(ro);
-            } else {
-                serial_in_rv.push_back(rv.var);
-            }
-        }
+        rv_loops = partition_contraction_rvars(st, dims, plan.rvar_chunk, gtune, used_vars);
     }
+    const std::vector<std::string> &unrolled_rv = rv_loops.unrolled;
+    const std::vector<std::string> &serial_in_rv = rv_loops.serial_inner;
+    const std::vector<std::string> &out_rv = rv_loops.outer;
 
     // 5. Assemble inner-to-outer loop order:
     //    `[txi, tyi, unrolled_rv..., serial_in_rv..., tx, ty, tz, ...]`
@@ -415,6 +430,66 @@ bool apply_gpu_multiwarp_tensor_tiling(FuncScheduleSpec &spec,
     return true;
 }
 
+namespace {
+
+// Register tile of a channel-first CPU micro-kernel: `ud` SIMD vectors along the channel dim times
+// `ux x uy` spatial accumulators.
+struct ChannelFirstRegisterTile {
+    int ud = 1;
+    int ux = 1;
+    int uy = 1;
+};
+
+// Choose `ud` vector registers along `d` (`1..4`, e.g., `2 * 8 = 16` or `3 * 8 = 24` channels on AVX2)
+// and `(ux, uy)` spatial register accumulators along `(x, y)` so `ud * ux * uy <= acc_reg_cap`.
+ChannelFirstRegisterTile choose_channel_first_register_tile(bool is_root,
+                                                            const std::vector<int64_t> &nested_box,
+                                                            int64_t d0_ext,
+                                                            int64_t d1_ext,
+                                                            int64_t d2_ext,
+                                                            int natural_v,
+                                                            int acc_reg_cap,
+                                                            const CPUCandidateConfig &cpu_cfg,
+                                                            const GrammarTuningConfig &gtune) {
+    int ud = 1;
+    if (!is_root && !nested_box.empty() && d0_ext >= natural_v * 2 && (d0_ext % natural_v) == 0 &&
+        d0_ext / natural_v <= 4) {
+        ud = static_cast<int>(d0_ext / natural_v);
+    } else if (cpu_cfg.unroll_c >= 2 && d0_ext >= static_cast<int64_t>(natural_v) * cpu_cfg.unroll_c) {
+        ud = clamp_int(cpu_cfg.unroll_c, 1, 4);
+    } else if (d0_ext >= static_cast<int64_t>(natural_v) * 2 &&
+               (cpu_cfg.vec_width_mult >= 2 || (d0_ext == static_cast<int64_t>(natural_v) * 2 && acc_reg_cap >= 12))) {
+        ud = 2;
+    }
+    ud = (std::min)(ud, (std::max)(1, acc_reg_cap / 2));
+    const int rem_regs = (std::max)(1, acc_reg_cap / ud);
+    const int eff_max_x_dim = (acc_reg_cap >= 20 && cpu_cfg.unroll_y <= 1) ?
+                                  (std::max)(gtune.max_register_tile_dim, 6) :
+                                  gtune.max_register_tile_dim;
+    const int min_mult = is_root ? 2 : 1;
+    int ux = 1;
+    int uy = 1;
+    if (!is_root && nested_box.size() >= 3) {
+        const int nested_max_x = (d2_ext <= 1 && acc_reg_cap >= 20) ?
+                                     (std::max)(gtune.max_register_tile_dim, 6) :
+                                     gtune.max_register_tile_dim;
+        ux = (d1_ext >= 2 && d1_ext <= nested_max_x && d1_ext <= rem_regs) ? static_cast<int>(d1_ext) : 1;
+        uy = (d2_ext >= 2 && d2_ext <= gtune.max_register_tile_dim && ux * d2_ext <= rem_regs) ?
+                 static_cast<int>(d2_ext) :
+                 1;
+    } else {
+        ux = (d1_ext >= static_cast<int64_t>(cpu_cfg.unroll_x) * min_mult) ?
+                 clamp_int(cpu_cfg.unroll_x, 1, (std::min)(eff_max_x_dim, rem_regs)) :
+                 1;
+        uy = (d2_ext >= static_cast<int64_t>(cpu_cfg.unroll_y) * min_mult) ?
+                 clamp_int(cpu_cfg.unroll_y, 1, (std::min)(gtune.max_register_tile_dim, (std::max)(1, rem_regs / ux))) :
+                 1;
+    }
+    return {ud, ux, uy};
+}
+
+}  // namespace
+
 bool apply_cpu_nd_channel_first_tiling(FuncScheduleSpec &spec,
                                        StageScheduleSpec &st,
                                        const FuncNode &node,
@@ -474,47 +549,13 @@ bool apply_cpu_nd_channel_first_tiling(FuncScheduleSpec &spec,
     const int acc_reg_cap = clamp_int(
         static_cast<int>(std::floor(0.75 * static_cast<double>(num_vec_regs))), 4, 24);
 
-    // Choose `ud` vector registers along `d` (`1..4`, e.g., `2 * 8 = 16` or `3 * 8 = 24` channels on AVX2)
-    // and `(ux, uy)` spatial register accumulators along `(x, y)` so `ud * ux * uy <= acc_reg_cap`.
-    int ud = 1;
-    if (!is_root && !nested_box.empty() && d0_ext >= natural_v * 2 && (d0_ext % natural_v) == 0 &&
-        d0_ext / natural_v <= 4) {
-        ud = static_cast<int>(d0_ext / natural_v);
-    } else if (cpu_cfg.unroll_c >= 2 && d0_ext >= static_cast<int64_t>(natural_v) * cpu_cfg.unroll_c) {
-        ud = clamp_int(cpu_cfg.unroll_c, 1, 4);
-    } else if (d0_ext >= static_cast<int64_t>(natural_v) * 2 &&
-               (cpu_cfg.vec_width_mult >= 2 || (d0_ext == static_cast<int64_t>(natural_v) * 2 && acc_reg_cap >= 12))) {
-        ud = 2;
-    }
-    ud = (std::min)(ud, (std::max)(1, acc_reg_cap / 2));
-    const int rem_regs = (std::max)(1, acc_reg_cap / ud);
-    const int eff_max_x_dim = (acc_reg_cap >= 20 && cpu_cfg.unroll_y <= 1) ?
-                                  (std::max)(gtune.max_register_tile_dim, 6) :
-                                  gtune.max_register_tile_dim;
-    const int min_mult = is_root ? 2 : 1;
-    int ux = 1;
-    int uy = 1;
-    if (!is_root && nested_box.size() >= 3) {
-        const int nested_max_x = (d2_ext <= 1 && acc_reg_cap >= 20) ?
-                                     (std::max)(gtune.max_register_tile_dim, 6) :
-                                     gtune.max_register_tile_dim;
-        ux = (d1_ext >= 2 && d1_ext <= nested_max_x && d1_ext <= rem_regs) ? static_cast<int>(d1_ext) : 1;
-        uy = (d2_ext >= 2 && d2_ext <= gtune.max_register_tile_dim && ux * d2_ext <= rem_regs) ?
-                 static_cast<int>(d2_ext) :
-                 1;
-    } else {
-        ux = (d1_ext >= static_cast<int64_t>(cpu_cfg.unroll_x) * min_mult) ?
-                 clamp_int(cpu_cfg.unroll_x, 1, (std::min)(eff_max_x_dim, rem_regs)) :
-                 1;
-        uy = (d2_ext >= static_cast<int64_t>(cpu_cfg.unroll_y) * min_mult) ?
-                 clamp_int(cpu_cfg.unroll_y, 1, (std::min)(gtune.max_register_tile_dim, (std::max)(1, rem_regs / ux))) :
-                 1;
-    }
+    const auto [ud, ux, uy] = choose_channel_first_register_tile(is_root, nested_box, d0_ext, d1_ext, d2_ext,
+                                                                 natural_v, acc_reg_cap, cpu_cfg, gtune);
     if (ux <= 1 && uy <= 1 && ud <= 1) {
         return false;
     }
 
-    const char *pfx = is_update_stage ? "pg_u" : "pg_";
+    const std::string pfx = is_update_stage ? "pg_u" : "pg_";
 
     // 1. Split `d` (`pure_dims[0]`) into `(do_var, dui_var [Unroll], di_var [Vectorize])`.
     //    Note: Halide requires `GuardWithIf`/`Auto` on update stages (`is_update_stage == true`);
@@ -536,16 +577,16 @@ bool apply_cpu_nd_channel_first_tiling(FuncScheduleSpec &spec,
         ensure_bound(dims.pure_dims[2].var, uy);
     }
 
-    std::string do_var = make_unique_var(std::string(pfx) + "do", used_vars);
-    std::string di_var = make_unique_var(std::string(pfx) + "di", used_vars);
+    std::string do_var = make_unique_var(pfx + "do", used_vars);
+    std::string di_var = make_unique_var(pfx + "di", used_vars);
     std::string dui_var;
     const TailStrategy d_tail = is_update_stage ?
                                     TailStrategy::GuardWithIf :
                                     (!is_root ? TailStrategy::RoundUp :
                                                 select_tail_strategy(0, false, d0_ext, natural_v * ud, target, false));
     if (ud > 1) {
-        std::string dvec = make_unique_var(std::string(pfx) + "dvec", used_vars);
-        dui_var = make_unique_var(std::string(pfx) + "dui", used_vars);
+        std::string dvec = make_unique_var(pfx + "dvec", used_vars);
+        dui_var = make_unique_var(pfx + "dui", used_vars);
         const TailStrategy dvec_tail =
             is_update_stage ? TailStrategy::GuardWithIf :
                               (node.is_output ? TailStrategy::ShiftInwards : TailStrategy::RoundUp);
@@ -565,8 +606,8 @@ bool apply_cpu_nd_channel_first_tiling(FuncScheduleSpec &spec,
     std::string xo_var = dims.pure_dims[1].var;
     std::string xi_var;
     if (ux > 1 && (is_root || d1_ext >= ux)) {
-        xo_var = make_unique_var(std::string(pfx) + "xo", used_vars);
-        xi_var = make_unique_var(std::string(pfx) + "xi", used_vars);
+        xo_var = make_unique_var(pfx + "xo", used_vars);
+        xi_var = make_unique_var(pfx + "xi", used_vars);
         const TailStrategy x_tail = is_update_stage ?
                                         TailStrategy::GuardWithIf :
                                         (!is_root ? TailStrategy::RoundUp :
@@ -578,8 +619,8 @@ bool apply_cpu_nd_channel_first_tiling(FuncScheduleSpec &spec,
     std::string yo_var = dims.pure_dims[2].var;
     std::string yi_var;
     if (uy > 1 && (is_root || d2_ext >= uy)) {
-        yo_var = make_unique_var(std::string(pfx) + "yo", used_vars);
-        yi_var = make_unique_var(std::string(pfx) + "yi", used_vars);
+        yo_var = make_unique_var(pfx + "yo", used_vars);
+        yi_var = make_unique_var(pfx + "yi", used_vars);
         const TailStrategy y_tail = is_update_stage ?
                                         TailStrategy::GuardWithIf :
                                         (!is_root ? TailStrategy::RoundUp :
@@ -589,15 +630,15 @@ bool apply_cpu_nd_channel_first_tiling(FuncScheduleSpec &spec,
     }
 
     // Determine whether `node` (or the contraction feeding this output epilogue) has a real
-    // non-wrapper `RVar`-bound `Func` producer (e.g. `depthwise_convolved -> pointwise_convolved`,
-    // which is invariant to output channel `c` and requires `do_var` inside `xo_var`). When all
-    // `RVar` operands are raw `Input<Buffer>` wrappers (`conv_layer`), placing `do_var` (`co`)
+    // non-wrapper `RVar`-bound `Func` producer (e.g. a depthwise convolution feeding a pointwise
+    // one, which is invariant to output channel `c` and requires `do_var` inside `xo_var`). When all
+    // `RVar` operands are raw `Input<Buffer>` wrappers, placing `do_var` (`co`)
     // OUTSIDE `xo_var` keeps each task's 16-channel filter slice resident across all `xo_var` tiles
     // and exposes `xo_var` as the innermost `InnerSubtileComputeAt` register-accumulator scope!
     const bool has_nonwrapper_rvar_prod = node.has_nonwrapper_rvar_producer;
 
     // 3. Partition `RVars` (when `is_update_stage`) so outer `pg_ro` sits OUTSIDE the micro-tile
-    //    when `rvar_chunk > 0` (`depthwise_convolved` computed at `pg_ro` in L1 `Stack`!).
+    //    when `rvar_chunk > 0` (so an `RVar`-bound producer can be computed at `pg_ro` in L1 `Stack`).
     std::vector<std::string> in_rv;
     std::vector<std::string> out_rv;
     std::string unrolled_rxi;
@@ -622,10 +663,8 @@ bool apply_cpu_nd_channel_first_tiling(FuncScheduleSpec &spec,
                 st.splits.push_back({rv.var, ro, ri, chunk, TailStrategy::GuardWithIf, true});
                 if (!has_nonwrapper_rvar_prod && num_vec_regs >= 32 &&
                     ud * ux * uy >= 12 && ud * ux * uy <= 20 && chunk >= 4 && (chunk % 2) == 0) {
-                    std::string rio = make_unique_var("pg_rio", used_vars);
-                    unrolled_rxi = make_unique_var("pg_rii", used_vars);
-                    st.splits.push_back({ri, rio, unrolled_rxi, 2, TailStrategy::GuardWithIf, true});
-                    st.bindings.push_back({unrolled_rxi, LoopAnnotation::Unroll, true});
+                    std::string rio;
+                    std::tie(rio, unrolled_rxi) = split_and_unroll(st, ri, 2, "pg_rio", "pg_rii", used_vars, /*is_rvar=*/true);
                     in_rv.push_back(rio);
                 } else {
                     in_rv.push_back(ri);
