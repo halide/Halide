@@ -50,7 +50,6 @@ namespace Autoscheduler {
 namespace ProfileGuided {
 namespace {
 
-
 // Extracts the raw string/scalar value of `"<key>": <val>` from a flat JSON object, or `std::nullopt` if absent.
 // Only a string token followed by `:` is treated as a key, so a string value that happens to equal `key`
 // is never mistaken for it.
