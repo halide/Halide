@@ -1,5 +1,66 @@
 # Approach 4 Design Specification: Algebraic, Capability-Driven, Tactical PGAS
 
+> **Historical design record.** This is the design as proposed before
+> implementation (2026-12). The code differs in places; see
+> [Current status](#current-status) below, [`DESIGN.md`](DESIGN.md) for the
+> architecture as built, and [`PROGRESS.md`](PROGRESS.md) Section 3 for the
+> remaining work. Names below (for example `SearchStage`, `CostEvaluator`,
+> `TournamentSearch`) are those of the proposal.
+
+## Current status
+
+What landed (PROGRESS.md Sections 5.15, 5.16, and 2):
+
+- **Layer 1**: `ProgramAlgebra` with `AccessRelation::compose` / `unify` and
+  `StageAlgebra` traits; `analyze_program_graph` is separate from
+  `partition_for_hardware`. Trait outputs that only tests read, and
+  `is_invariant_under_loop_mask`, were later removed.
+- **Layer 2**: `HardwareModel` with `HardwareCapabilities`, `MemoryHierarchy`,
+  and `CostModelParams`; `HardwareCapabilities::from_target` serves target-only
+  queries. CUDA WMMA, x86 AMX, and Metal `simdgroup_matrix` `MemoryType::Tile`
+  units are wired end to end.
+- **Layer 3**: `ScheduleState` provides loop metadata, footprints, the
+  `GPUShared` liveness arena, and per-Func costs to `Legality`,
+  `SurrogateModel`, `ScheduleExplainer`, and parts of `Pruner`. The twelve
+  Level-A primitives exist (`PrimitiveRewrites.h`, `prim_*`).
+- **Layer 4**: `EquivalenceVerifier`, `MemoizedGroupEvaluator`, and Group-and-
+  Measure search as four functions (`screen_subgraph_groups`,
+  `merge_tactical_groups`, `run_bottleneck_cegar`, `guard_and_confirm`) called
+  by `run_search`. The tournament search and its `legacy` switch are gone.
+
+What differs from this design or remains:
+
+- **Footprint simulators (§4.1)**: three simulators became two-and-a-half, not
+  one. `Placement` (`init_root_tile_box`, `compute_gpu_per_thread_consumer_box`)
+  and `Pruner` (`compute_subgraph_footprints`) still simulate loop boxes
+  alongside `ScheduleState`, and their root-host resolvers and fallback
+  capacities differ.
+- **Cost formulas (§3.1, §4.1)**: Roofline-style formulas are not unified on
+  `CostModelParams`; `Fusion`, `RecomputeOrStore`, `Pruner`, `SurrogateModel`,
+  and `GroupEval` each keep their own, and some passes build a default
+  `TuningConfig` instead of the user's. There is no `AnalyticalBreakdown`; the
+  output is `ScheduleDiagnosis`, and its compute time ignores RDom extents. The
+  synthetic DRAM-bandwidth formula is still used by legacy thresholds.
+- **`TargetDirective` registry (§3.2)**: not implemented as described.
+  `TargetDirectiveKind` is a fixed enum (`SMEStreaming`, `CUDAMaxRegisters`,
+  `StoreInTile`, `VNNISplitStorage`) interpreted by `switch`es in lowering,
+  emission, and explanation; there is no 4-method registry. SME streaming and
+  CUDA max-registers are also still stored as dedicated fields, so the two
+  copies can disagree.
+- **Tactics (§4.2)**: the registry holds `GroupMerge`, `GatherSplitCone`,
+  `SlicePyramidHoist`, `ContractionMicroKernel`, `ScatterPrivatization`,
+  `SiblingFusion`, `GuardSynthesis`, and `BottleneckRefinement` tactics;
+  recompute-or-store, sliding rings, and scans stay in `RecomputeOrStore`,
+  `Placement`, and `Reduction`. Phase 4 CEGAR placement moves (outward hoist,
+  inward step, LCA ladder, soft-cut clone) still edit `FuncScheduleSpec`s
+  directly instead of composing Level-A primitives.
+- **Search (§5)**: there are no `CostEvaluator` classes and no
+  `AnalyticalSeedStage`, `TacticalGroupBeamStage`, `IsoSubgraphASHA`, or
+  separate `EquivalenceVerifyStage`; Phase 5 verification runs inside
+  `guard_and_confirm`, and ASHA budgeting was removed.
+- **Program algebra (§2)**: legacy `StageAnalysis` flags and op counts in
+  `Analyzer` still duplicate `StageAlgebra` and can disagree with it.
+
 This document specifies **Approach 4** for decoupling `Halide::ProfileGuided`
 (`src/autoschedulers/profile_guided/`) into four orthogonal, independently
 testable layers while preserving 100% (`34/34`) `apps/` reliability.

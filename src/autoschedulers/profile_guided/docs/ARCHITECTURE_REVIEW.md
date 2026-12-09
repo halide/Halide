@@ -1,5 +1,47 @@
 # PGAS Architecture Review & Decoupling Options
 
+> **Historical design record.** This review describes the code as it was before
+> the Approach 4 refactor (2026-12, ~46.2K LOC); file names, sizes, and
+> couplings below are those of that time. See [Current status](#current-status)
+> for what has changed since, [`DESIGN.md`](DESIGN.md) for the architecture as
+> built, and [`PROGRESS.md`](PROGRESS.md) Section 3 for the remaining work.
+
+## Current status
+
+How the four couplings diagnosed in Section 2 stand after Approach 4
+(PROGRESS.md Sections 5.15–5.16) and the code cleanup (PROGRESS.md Section 2):
+
+- **Coupling 1 (expression matching and AST leakage)**: largely addressed.
+  `ProgramAlgebra` uses `IRMatcher`, `find_intrinsics`, `is_monotonic`, and
+  `solve_expression`; `analyze_program_graph` no longer calls `Fusion` or
+  `RecomputeOrStore`; scheduling passes read Func ASTs only through the shared
+  producer-box queries. Legacy `StageAnalysis` flags and op counts still
+  duplicate `StageAlgebra` and can disagree with it.
+- **Coupling 2 (scattered hardware checks, conflated costs)**: partly addressed.
+  Target and ISA checks moved into `HardwareModel` / `HardwareCapabilities`
+  (only lowering in `ScheduleTree.cpp` and `VirtualNodes.cpp` tests `Target`
+  features directly). The synthetic DRAM bandwidth formula is still used by the
+  legacy thresholds, and some passes still build a default `TuningConfig`
+  instead of the user's.
+- **Coupling 3 (duplicated simulators and Roofline formulas)**: partly
+  addressed. `Legality`, `SurrogateModel`, and `ScheduleExplainer` use
+  `ScheduleState`, but `Placement` and `Pruner` keep their own footprint
+  simulators, and Roofline-style formulas now live in five places (`Fusion`,
+  `RecomputeOrStore`, `Pruner`, `SurrogateModel`, `GroupEval`) rather than one.
+- **Coupling 4 (monolithic search, uniform templates)**: addressed for search
+  structure. `TournamentSearch.cpp` is gone (now `SearchDriver.cpp` with
+  `run_search` and four stage functions in `SearchPipeline.cpp`); GroupEval's
+  duplicate builders were replaced by tactics. Phase 2 candidates are still
+  subgraph-uniform templates, and Phase 4 CEGAR placement moves still edit specs
+  directly instead of composing Level-A primitives.
+- **Monolithic files**: `Pruner.cpp` was split into footprint, capacity, TLB,
+  Roofline, and ranking files; `SandboxedRunner.cpp`, `TraceAnalyzer.cpp`, and
+  `GroupEval.cpp` were split; the longest functions (up to 867 lines) were
+  broken into named steps. `Placement.cpp` remains the largest file.
+- **`TargetDirective` registry (Section 3)**: not implemented as described; it
+  is a fixed enum interpreted by `switch`es, and SME streaming and CUDA
+  max-registers are also stored as dedicated fields.
+
 This document reviews the architecture of `Halide::ProfileGuided`
 (`src/autoschedulers/profile_guided/`, ~46.2K LOC) and evaluates architectural
 options for decoupling:

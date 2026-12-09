@@ -6,7 +6,7 @@ autoscheduler for CPU and GPU Halide pipelines. Instead of relying on static IR
 featurization and offline neural network weights, it combines:
 
 1. **Target-Free Program Algebra & Bounds Firewall (`ProgramAlgebra`,
-   `Analyzer`, `Helpers` producer-box queries)**: Extracts stage traits
+   `Analyzer`, shared producer-box queries)**: Extracts stage traits
    (`StageAlgebra`: contractions, scatters, scans, modular phase periods,
    branch-folding predicates) and composable `AccessRelation`s (`compose` /
    `unify`) once in Phase 1, isolating all downstream passes from raw Halide
@@ -37,22 +37,27 @@ featurization and offline neural network weights, it combines:
 
 See [`docs/DESIGN.md`](docs/DESIGN.md) for the complete architecture, pruning
 equations, schedule grammar, and evaluation criteria;
-[`docs/PROGRESS.md`](docs/PROGRESS.md) for benchmark results and iteration
-history; [`docs/ARCHITECTURE_REVIEW.md`](docs/ARCHITECTURE_REVIEW.md) and
-[`docs/APPROACH_4_DESIGN.md`](docs/APPROACH_4_DESIGN.md) for the decoupled
-expression-algebra, hardware-capability, and tactical-search architecture; and
-[`HalideSchedulingGuide.md`](HalideSchedulingGuide.md) for the production CPU,
-GPU, and profiler-triage scheduling guide integrated into PGAS's grammar,
-pruner, and coordinate-descent rules.
+[`docs/PROGRESS.md`](docs/PROGRESS.md) for current status, benchmark results,
+the backlog, and iteration history;
+[`docs/ARCHITECTURE_REVIEW.md`](docs/ARCHITECTURE_REVIEW.md) and
+[`docs/APPROACH_4_DESIGN.md`](docs/APPROACH_4_DESIGN.md) for the historical
+design records behind the four-layer architecture (each with a current-status
+section); and [`HalideSchedulingGuide.md`](HalideSchedulingGuide.md) for the
+production CPU, GPU, and profiler-triage scheduling guide integrated into PGAS's
+grammar, pruner, and coordinate-descent rules.
 
 ## Architecture Layers
 
-| Layer                           | Key Modules                                                            | Responsibility                                                                                                                                                                                             |
-| :------------------------------ | :--------------------------------------------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **1. Program Algebra**          | `ProgramAlgebra`, `Analyzer`, `Helpers` producer-box queries           | Target-free `StageAlgebra` & `AccessRelation` extraction; AST firewall for downstream passes.                                                                                                              |
-| **2. Hardware Model**           | `HardwareProfile`, `HardwareModel`, `ScheduleTree::TargetDirective`    | Declarative `HardwareCapabilities` (`SIMD`, `SME2`, `CUDA WMMA`, `x86 AMX`, `Metal simdgroup_matrix`, atomics), `MemoryHierarchy`, and `CostModelParams`.                                                  |
-| **3. Schedule State & Tactics** | `ScheduleState`, `PrimitiveRewrites`, `Tactics`, `Placement`, `Pruner` | Unified loop/footprint/`GPUShared`-liveness oracle, lock-aware Level-A rewrites, and Level-B `TacticRegistry` (`default_registry` & `cegar_registry`).                                                     |
-| **4. Search & Verification**    | `SearchPipeline`, `GroupEval`, `SurrogateModel`, `EquivalenceVerifier` | 4-stage Group-and-Measure pipeline (`screen_subgraph_groups` → `merge_tactical_groups` → `run_bottleneck_cegar` → `guard_and_confirm`), $O(1)$ `MemoizedGroupEvaluator`, and numerical equivalence checks. |
+| Layer                           | Key Modules                                                                                                                            | Responsibility                                                                                                                                                                                                                        |
+| :------------------------------ | :------------------------------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| **1. Program Algebra**          | `ProgramAlgebra`, `Analyzer`, `Fusion`, `RecomputeOrStore`, `ProxyTrace`                                                               | Target-free `StageAlgebra` & `AccessRelation` extraction, rule-based structural cuts, recompute-or-store marking, and the downscaled proxy trace.                                                                                     |
+| **2. Hardware Model**           | `HardwareProfile`, `HardwareModel`, `HardwareCalibration`, `TuningConfig`                                                              | Probed or loaded `HardwareProfile`; `HardwareCapabilities` (`SIMD`, `SME2`, `CUDA WMMA`, `x86 AMX`, `Metal simdgroup_matrix`, atomics), `MemoryHierarchy`, and `CostModelParams`.                                                     |
+| **3. Schedule State & Tactics** | `ScheduleState`, `Candidates`, `Placement`, `Tiling`, `Reduction`, `TensorTiler`, `PrimitiveRewrites`, `Tactics`, `Legality`, `Pruner` | Candidate families, placement and tiling, the loop/footprint/`GPUShared`-liveness oracle, Level-A lock-aware rewrites, Level-B tactics, legality repair, and analytical pruning and ranking.                                          |
+| **4. Search & Verification**    | `SearchDriver`, `SearchPipeline`, `IsoSearch`, `GroupEval`, `SurrogateModel`, `EquivalenceVerifier`                                    | `run_search` and the 4-stage Group-and-Measure search (`screen_subgraph_groups` → `merge_tactical_groups` → `run_bottleneck_cegar` → `guard_and_confirm`) with the $O(1)$ `MemoizedGroupEvaluator`, and numerical equivalence checks. |
+| **Schedule IR & Emission**      | `ScheduleTree`, `VirtualNodes`, `ScheduleIRUtils`, `ScheduleEmitter`, `ScheduleExplainer`, `GuardSynthesizer`                          | The `ScheduleTree` data model and JSON (v3), application to a `Pipeline`, virtual nodes, `.schedule.h` emission with per-Func explanations, and `.specialize()` guards.                                                               |
+| **Candidate Runner & Cache**    | `EvaluationDispatch`, `WorkerPool`, `CandidateRunner`, `worker_main`, `PipelineIO`, `RemoteHook`, `ScheduleCache`                      | Persistent `halide_profile_guided_worker --serve` pool, in-process and `exec_hook` runners, RunGen-equivalent timing and profiler counters, and the SHA-256 schedule cache.                                                           |
+
+[`docs/DESIGN.md`](docs/DESIGN.md) §5 lists every source file.
 
 ## CMake Usage
 
@@ -101,7 +106,7 @@ add_halide_library(
 | `sandbox_mode`        | `worker`          | `worker` (`halide_profile_guided_worker`) or `in_process`.                                                                 |
 | `exec_hook`           | *(empty)*         | Cross-compilation remote execution wrapper script.                                                                         |
 | `cache_dir`           | *(disabled)*      | Content-addressed disk cache directory (keyed by pipeline, target, options, and the plugin binary's hash).                 |
-| `strict_determinism`  | `0`               | Enforce deterministic seed, tie-breaking, and profile.                                                                     |
+| `strict_determinism`  | `0`               | Skip host hardware and startup cost probes (use `hw_profile` or a target-derived profile); winners are still measured.     |
 | `seed`                | `1337`            | Deterministic PRNG seed.                                                                                                   |
 | `memory_limit`        | `0`               | Optional per-candidate allocation cap in bytes.                                                                            |
 | `worker_path`         | Searched          | `halide_profile_guided_worker` path; else `HL_PROFILE_GUIDED_WORKER`, then next to the plugin or host executable.          |
