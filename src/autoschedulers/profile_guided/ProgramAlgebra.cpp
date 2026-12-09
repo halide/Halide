@@ -1032,67 +1032,56 @@ AccessRelation analyze_multi_site_access(
     return merged;
 }
 
-StageAlgebra analyze_stage_definition(
-    const std::string &func_name,
-    const std::vector<std::string> &func_pure_args,
-    const Definition &def,
-    bool is_pure_stage,
-    int max_let_nodes) {
-    StageAlgebra alg;
-    if (!def.defined()) {
-        return alg;
-    }
+namespace {
 
-    std::vector<std::string> stage_rvars;
-    for (const ReductionVariable &rv : def.schedule().rvars()) {
-        stage_rvars.push_back(rv.var);
-    }
-    std::set<std::string> rvar_set(stage_rvars.begin(), stage_rvars.end());
+// A stage's RHS values, LHS args, and predicate after `canonicalize_for_algebra`.
+struct CanonicalStage {
+    std::vector<Expr> values;
+    std::vector<Expr> args;
+    Expr predicate;
+};
 
-    // Canonicalize stage expressions once.
-    std::vector<Expr> canon_vals;
-    canon_vals.reserve(def.values().size());
-    alg.ops.stores = static_cast<int64_t>(def.values().size());
+CanonicalStage canonicalize_stage(const Definition &def, int max_let_nodes) {
+    CanonicalStage c;
+    c.values.reserve(def.values().size());
+    for (const Expr &v : def.values()) {
+        c.values.push_back(canonicalize_for_algebra(v, max_let_nodes));
+    }
+    c.args.reserve(def.args().size());
+    for (const Expr &a : def.args()) {
+        c.args.push_back(canonicalize_for_algebra(a, max_let_nodes));
+    }
+    if (def.predicate().defined()) {
+        c.predicate = canonicalize_for_algebra(def.predicate(), max_let_nodes);
+    }
+    return c;
+}
+
+OpSpectrum stage_op_spectrum(const Definition &def, const CanonicalStage &canon) {
+    OpSpectrum ops;
+    ops.stores = static_cast<int64_t>(def.values().size());
     for (const Expr &v : def.values()) {
         if (v.defined() && v.type().bits() >= 8) {
-            alg.ops.min_elem_bytes = std::min(alg.ops.min_elem_bytes, v.type().element_of().bytes());
+            ops.min_elem_bytes = std::min(ops.min_elem_bytes, v.type().element_of().bytes());
         }
-        canon_vals.push_back(canonicalize_for_algebra(v, max_let_nodes));
     }
-    std::vector<Expr> canon_args;
-    canon_args.reserve(def.args().size());
-    for (const Expr &a : def.args()) {
-        canon_args.push_back(canonicalize_for_algebra(a, max_let_nodes));
-    }
-    Expr canon_pred = def.predicate().defined() ?
-                          canonicalize_for_algebra(def.predicate(), max_let_nodes) :
-                          Expr();
-
     std::unordered_set<const IRNode *> visited_lets;
-    for (const Expr &cv : canon_vals) {
-        accumulate_op_spectrum(cv, alg.ops, visited_lets);
+    for (const Expr &cv : canon.values) {
+        accumulate_op_spectrum(cv, ops, visited_lets);
     }
-    for (const Expr &ca : canon_args) {
-        accumulate_op_spectrum(ca, alg.ops, visited_lets);
+    for (const Expr &ca : canon.args) {
+        accumulate_op_spectrum(ca, ops, visited_lets);
     }
-    if (canon_pred.defined()) {
-        accumulate_op_spectrum(canon_pred, alg.ops, visited_lets);
+    if (canon.predicate.defined()) {
+        accumulate_op_spectrum(canon.predicate, ops, visited_lets);
     }
+    return ops;
+}
 
-    // Collect call sites across RHS + LHS + predicate.
-    std::vector<SimpleCallSite> calls;
-    for (const Expr &cv : canon_vals) {
-        collect_calls(cv, calls);
-    }
-    for (const Expr &ca : canon_args) {
-        collect_calls(ca, calls);
-    }
-    if (canon_pred.defined()) {
-        collect_calls(canon_pred, calls);
-    }
-
-    // 1. Branch folding & identity-image wrapper traits.
-    if (is_pure_stage && (!def.predicate().defined() || is_const_one(def.predicate())) &&
+// Identity-image-wrapper and select/mux traits of a pure stage.
+BranchFoldTrait branch_fold_trait(const std::vector<std::string> &func_pure_args, const Definition &def) {
+    BranchFoldTrait bf;
+    if ((!def.predicate().defined() || is_const_one(def.predicate())) &&
         def.values().size() == 1 && def.values()[0].defined()) {
         if (const Call *ic = def.values()[0].as<Call>()) {
             if (ic->call_type == Call::Image && ic->args.size() == func_pure_args.size()) {
@@ -1104,53 +1093,71 @@ StageAlgebra analyze_stage_definition(
                         break;
                     }
                 }
-                alg.branch_folding.is_identity_image_wrapper = identity;
+                bf.is_identity_image_wrapper = identity;
             }
         }
     }
 
-    if (is_pure_stage) {
-        bool saw_select_or_mux = false;
-        bool saw_arith = false;
-        for (const Expr &raw_v : def.values()) {
-            if (!raw_v.defined()) {
-                continue;
-            }
-            visit_with(
-                raw_v,
-                [&](auto *self, const Call *op) {
-                    if (op->is_intrinsic(Call::mux)) {
-                        saw_select_or_mux = true;
-                    }
-                    self->visit_base(op);
-                },
-                [&](auto *self, const auto *op) {
-                    if (op->node_type == IRNodeType::Select) {
-                        saw_select_or_mux = true;
-                    } else if (op->node_type == IRNodeType::Add ||
-                               op->node_type == IRNodeType::Sub ||
-                               op->node_type == IRNodeType::Mul ||
-                               op->node_type == IRNodeType::Div ||
-                               op->node_type == IRNodeType::Mod) {
-                        saw_arith = true;
-                    }
-                    self->visit_base(op);
-                });
+    bool saw_select_or_mux = false;
+    bool saw_arith = false;
+    for (const Expr &raw_v : def.values()) {
+        if (!raw_v.defined()) {
+            continue;
         }
-        alg.branch_folding.has_select_or_mux = saw_select_or_mux;
-        alg.branch_folding.is_pure_select_mux_only = saw_select_or_mux && !saw_arith;
-        return alg;
+        visit_with(
+            raw_v,
+            [&](auto *self, const Call *op) {
+                if (op->is_intrinsic(Call::mux)) {
+                    saw_select_or_mux = true;
+                }
+                self->visit_base(op);
+            },
+            [&](auto *self, const auto *op) {
+                if (op->node_type == IRNodeType::Select) {
+                    saw_select_or_mux = true;
+                } else if (op->node_type == IRNodeType::Add ||
+                           op->node_type == IRNodeType::Sub ||
+                           op->node_type == IRNodeType::Mul ||
+                           op->node_type == IRNodeType::Div ||
+                           op->node_type == IRNodeType::Mod) {
+                    saw_arith = true;
+                }
+                self->visit_base(op);
+            });
+    }
+    bf.has_select_or_mux = saw_select_or_mux;
+    bf.is_pure_select_mux_only = saw_select_or_mux && !saw_arith;
+    return bf;
+}
+
+// Sets `alg.scan` when the update stage reads itself at a different RVar-dependent coordinate,
+// and `alg.scatter` when an LHS coordinate is data-dependent (or RVar-driven without a scan).
+void scan_and_scatter_traits(const std::string &func_name,
+                             const std::vector<std::string> &func_pure_args,
+                             const Definition &def,
+                             const CanonicalStage &canon,
+                             const std::set<std::string> &rvar_set,
+                             const AssociativeOp &assoc,
+                             StageAlgebra &alg) {
+    std::vector<SimpleCallSite> calls;
+    for (const Expr &cv : canon.values) {
+        collect_calls(cv, calls);
+    }
+    for (const Expr &ca : canon.args) {
+        collect_calls(ca, calls);
+    }
+    if (canon.predicate.defined()) {
+        collect_calls(canon.predicate, calls);
     }
 
-    // 2. Update stage: sequential self-dependencies (Scan) & scatter LHS traits.
     bool has_seq_self_dep = false;
     for (const SimpleCallSite &cs : calls) {
         if (cs.call_type == Call::Halide && cs.name == func_name) {
-            const size_t n_cmp = std::min(canon_args.size(), cs.args.size());
+            const size_t n_cmp = std::min(canon.args.size(), cs.args.size());
             for (size_t d = 0; d < n_cmp; ++d) {
-                Expr diff = simplify(cs.args[d] - canon_args[d]);
+                Expr diff = simplify(cs.args[d] - canon.args[d]);
                 if (!is_const_zero(diff) &&
-                    (expr_uses_any_var(canon_args[d], rvar_set) || expr_uses_any_var(cs.args[d], rvar_set))) {
+                    (expr_uses_any_var(canon.args[d], rvar_set) || expr_uses_any_var(cs.args[d], rvar_set))) {
                     has_seq_self_dep = true;
                     break;
                 }
@@ -1169,8 +1176,8 @@ StageAlgebra analyze_stage_definition(
     std::vector<int> pure_lhs_dims;
     bool has_scattered_lhs_dim = false;
     Scope<int> empty_scope;
-    for (size_t d = 0; d < canon_args.size(); ++d) {
-        const Variable *v = canon_args[d].as<Variable>();
+    for (size_t d = 0; d < canon.args.size(); ++d) {
+        const Variable *v = canon.args[d].as<Variable>();
         const bool matching_pure =
             (v && !v->param.defined() && !v->reduction_domain.defined() &&
              d < func_pure_args.size() && v->name == func_pure_args[d]);
@@ -1178,18 +1185,14 @@ StageAlgebra analyze_stage_definition(
             pure_lhs_dims.push_back(static_cast<int>(d));
             continue;
         }
-        if (is_const(canon_args[d])) {
+        if (is_const(canon.args[d])) {
             continue;
         }
-        if (expr_has_data_load(canon_args[d], empty_scope) ||
-            (!has_seq_self_dep && any_impure_rvar && expr_uses_any_var(canon_args[d], rvar_set))) {
+        if (expr_has_data_load(canon.args[d], empty_scope) ||
+            (!has_seq_self_dep && any_impure_rvar && expr_uses_any_var(canon.args[d], rvar_set))) {
             has_scattered_lhs_dim = true;
         }
     }
-
-    AssociativeOp assoc = !stage_rvars.empty() ?
-                              prove_associativity(func_name, def.args(), def.values()) :
-                              AssociativeOp{};
 
     if (has_scattered_lhs_dim) {
         ScatterTrait sc;
@@ -1198,35 +1201,67 @@ StageAlgebra analyze_stage_definition(
         sc.commutative = assoc.commutative();
         alg.scatter = std::move(sc);
     }
-
     if (has_seq_self_dep) {
         alg.scan = ScanTrait{};
     }
+}
 
-    // 3. Associative contraction.
-    if (!stage_rvars.empty() && !has_seq_self_dep && !alg.scatter.has_value() && assoc.associative()) {
-        ContractionTrait ct;
-        ct.associative = true;
-        ct.commutative = assoc.commutative();
-        ct.op = classify_associative_op_kind(assoc);
-        ct.acc_type = !canon_vals.empty() && canon_vals[0].defined() ?
-                          canon_vals[0].type().element_of() :
-                          Float(32);
-        ct.lhs_type = ct.acc_type;
-        ct.rhs_type = ct.acc_type;
+// Associative reduction trait of an update stage that is neither a scan nor a scatter.
+ContractionTrait contraction_trait(const CanonicalStage &canon,
+                                   const std::set<std::string> &rvar_set,
+                                   const AssociativeOp &assoc) {
+    ContractionTrait ct;
+    ct.associative = true;
+    ct.commutative = assoc.commutative();
+    ct.op = classify_associative_op_kind(assoc);
+    ct.acc_type = !canon.values.empty() && canon.values[0].defined() ?
+                      canon.values[0].type().element_of() :
+                      Float(32);
+    ct.lhs_type = ct.acc_type;
+    ct.rhs_type = ct.acc_type;
 
-        if (ct.op == AssocOpKind::Sum) {
-            for (const Expr &cv : canon_vals) {
-                if (match_bilinear_product_operands(cv, rvar_set, ct.lhs_type, ct.rhs_type)) {
-                    ct.is_bilinear_mma = true;
-                    break;
-                }
+    if (ct.op == AssocOpKind::Sum) {
+        for (const Expr &cv : canon.values) {
+            if (match_bilinear_product_operands(cv, rvar_set, ct.lhs_type, ct.rhs_type)) {
+                ct.is_bilinear_mma = true;
+                break;
             }
         }
+    }
+    return ct;
+}
 
-        alg.contraction = std::move(ct);
+}  // namespace
+
+StageAlgebra analyze_stage_definition(
+    const std::string &func_name,
+    const std::vector<std::string> &func_pure_args,
+    const Definition &def,
+    bool is_pure_stage,
+    int max_let_nodes) {
+    StageAlgebra alg;
+    if (!def.defined()) {
+        return alg;
     }
 
+    const CanonicalStage canon = canonicalize_stage(def, max_let_nodes);
+    alg.ops = stage_op_spectrum(def, canon);
+    if (is_pure_stage) {
+        alg.branch_folding = branch_fold_trait(func_pure_args, def);
+        return alg;
+    }
+
+    std::set<std::string> rvar_set;
+    for (const ReductionVariable &rv : def.schedule().rvars()) {
+        rvar_set.insert(rv.var);
+    }
+    const AssociativeOp assoc = !rvar_set.empty() ?
+                                    prove_associativity(func_name, def.args(), def.values()) :
+                                    AssociativeOp{};
+    scan_and_scatter_traits(func_name, func_pure_args, def, canon, rvar_set, assoc, alg);
+    if (!rvar_set.empty() && !alg.scan.has_value() && !alg.scatter.has_value() && assoc.associative()) {
+        alg.contraction = contraction_trait(canon, rvar_set, assoc);
+    }
     return alg;
 }
 
