@@ -2106,20 +2106,19 @@ void place_producer_on_gpu_lattice(PlacementState &state,
     place_gpu_root_with_in_staging(state, tree, ctx, eff_ctx, site, innermost_block_pos, block_death_step);
 }
 
-// Places producer `idx` along the CPU dominance lattice (`InnerSubtileComputeAt` -> `SlidingRing` ->
-// `OuterTileComputeAt` -> `ComputeRoot`) under exact L1/L2 capacity and recomputation bounds.
-// Mutates `tree.funcs[idx]`, stage scopes, boxes, and `state.active_l2_per_root`.
-void place_producer_on_cpu_lattice(PlacementState &state,
-                                   ScheduleTree &tree,
-                                   const PlacementContext &ctx,
-                                   const LatticeSite &site,
-                                   int64_t alu_ops) {
-    const FuncNode &node = ctx.dag.nodes[site.idx];
-    FuncScheduleSpec &spec = tree.funcs[site.idx];
+// Loop positions in the consumers' common scope path `lcp` that anchor CPU nested placements:
+// the innermost parallel loop `par_pos` (or the outermost loop), the scanline loop `yi_pos`
+// directly inside it, and the innermost serial x-tile loop `xo_pos` (-1 when absent).
+struct CPUAnchorScopes {
+    int par_pos = 0;
+    int yi_pos = -1;
+    int xo_pos = -1;
+};
 
+CPUAnchorScopes find_cpu_anchor_scopes(const std::vector<ScopeEntry> &lcp, const FuncNode &node) {
     int par_pos = -1;
-    for (int k = 0; k < static_cast<int>(site.lcp.size()); ++k) {
-        if (site.lcp[k].annotation == LoopAnnotation::Parallel) {
+    for (int k = 0; k < static_cast<int>(lcp.size()); ++k) {
+        if (lcp[k].annotation == LoopAnnotation::Parallel) {
             par_pos = k;
         }
     }
@@ -2127,42 +2126,41 @@ void place_producer_on_cpu_lattice(PlacementState &state,
         par_pos = 0;
     }
 
-    const std::string &anchor_func = site.lcp[par_pos].func_name;
+    const std::string &anchor_func = lcp[par_pos].func_name;
     int yi_pos = -1;
     int xo_pos = -1;
     // `yi_pos` for `SlidingRing` must be the immediate outer scanline loop `par_pos + 1`
     // (never inside an unfused `pg_xo` tile loop, which would re-warm the ring buffer per X-tile).
-    if (par_pos + 1 < static_cast<int>(site.lcp.size()) &&
-        site.lcp[par_pos + 1].func_name == anchor_func &&
-        !site.lcp[par_pos + 1].is_rvar &&
-        site.lcp[par_pos + 1].annotation == LoopAnnotation::Serial &&
-        site.lcp[par_pos + 1].var_name.find("pg_xo") != 0) {
+    if (par_pos + 1 < static_cast<int>(lcp.size()) &&
+        lcp[par_pos + 1].func_name == anchor_func &&
+        !lcp[par_pos + 1].is_rvar &&
+        lcp[par_pos + 1].annotation == LoopAnnotation::Serial &&
+        lcp[par_pos + 1].var_name.find("pg_xo") != 0) {
         yi_pos = par_pos + 1;
     }
     const bool has_rvar_func_prod = node.has_nonwrapper_rvar_producer;
-    for (int k = par_pos + 1; k < static_cast<int>(site.lcp.size()); ++k) {
-        if (site.lcp[k].func_name != anchor_func || is_parallel_like_annotation(site.lcp[k].annotation)) {
+    for (int k = par_pos + 1; k < static_cast<int>(lcp.size()); ++k) {
+        if (lcp[k].func_name != anchor_func || is_parallel_like_annotation(lcp[k].annotation)) {
             break;
         }
-        if (!site.lcp[k].is_rvar && site.lcp[k].annotation == LoopAnnotation::Serial &&
-            (site.lcp[k].var_name.find("pg_xo") == 0 ||
-             (!has_rvar_func_prod && site.lcp[k].var_name.find("pg_do") == 0) ||
-             (yi_pos >= 0 && k > yi_pos && (has_rvar_func_prod ? site.lcp[k].var_name.find("pg_do") != 0 : true)))) {
+        if (!lcp[k].is_rvar && lcp[k].annotation == LoopAnnotation::Serial &&
+            (lcp[k].var_name.find("pg_xo") == 0 ||
+             (!has_rvar_func_prod && lcp[k].var_name.find("pg_do") == 0) ||
+             (yi_pos >= 0 && k > yi_pos && (has_rvar_func_prod ? lcp[k].var_name.find("pg_do") != 0 : true)))) {
             xo_pos = k;
         }
     }
+    return {par_pos, yi_pos, xo_pos};
+}
 
-    // Invariant 1 (Footprint-Invariance Hoisting): if `node`'s required domain inside `par_pos`
-    // equals its full `ComputeRoot` domain (`outer_box_bytes >= root_bytes_u64`) across `n_host_tasks > 1`,
-    // hoist immediately above the parallel loop to `ComputeRoot`.
-    uint64_t n_host_tasks = 1ULL;
-    if (should_hoist_invariant_producer_to_root(
-            state, ctx.dag, node, site.common_root_host, site.outer_box_bytes, nullptr, /*is_gpu=*/false, &n_host_tasks)) {
-        place_at_root(state, tree, ctx, site.idx);
-        return;
-    }
-
-    // 1. Update-stage `RVar` / `ro` producer slice fusion & Uniform Input Edge Staging (Invariants 2 + 7).
+// 1. Update-stage `RVar` / `ro` producer slice fusion & Uniform Input Edge Staging (Invariants 2 + 7).
+bool try_place_cpu_rvar_slice(PlacementState &state,
+                              ScheduleTree &tree,
+                              const PlacementContext &ctx,
+                              const LatticeSite &site,
+                              int par_pos) {
+    const FuncNode &node = ctx.dag.nodes[site.idx];
+    FuncScheduleSpec &spec = tree.funcs[site.idx];
     const bool is_raw_cpu_in_wrap = (node.is_wrapper && node.producers.empty() && ctx.cpu_cfg.rvar_chunk > 0);
     RVarFusionCandidate rvar_cand = find_rvar_fusion_candidate(
         state, ctx.dag, node, site.read_sites, site.lcp, par_pos,
@@ -2187,7 +2185,7 @@ void place_producer_on_cpu_lattice(PlacementState &state,
                     vn.vec_lanes, ctx.hw, ctx.gtune);
                 vn.est_bytes = rvar_cand.box_bytes;
                 spec.virtual_nodes.push_back(std::move(vn));
-                return;
+                return true;
             }
         }
         spec.placement = PlacementKind::ComputeAt;
@@ -2205,6 +2203,123 @@ void place_producer_on_cpu_lattice(PlacementState &state,
         state.rvar_scope_key_of[site.idx] =
             site.lcp[rvar_cand.lcp_pos].func_name + "." + site.lcp[rvar_cand.lcp_pos].var_name;
         commit_nested(state, tree, ctx, site, rvar_cand.lcp_pos, rvar_cand.box_extents, rvar_cand.box_extents);
+        return true;
+    }
+    return false;
+}
+
+// Producer box required by the consumers' inner x-tile (`xo_pos`) iteration: the root host's
+// per-task tile extents (widened along dim 0 when a `pg_do` loop sits inside `xo`), or the
+// configured unrolled micro-tile when the host has no tile extents.
+std::vector<int64_t> inner_xo_producer_box(const ScheduleTree &tree,
+                                           const PlacementContext &ctx,
+                                           const LatticeSite &site,
+                                           int xo_pos,
+                                           const std::string &anchor_func) {
+    const FuncNode &node = ctx.dag.nodes[site.idx];
+    std::vector<int64_t> xo_prod_box(node.root_bounds.size(), 1);
+    const int natural_v = natural_vector_lanes(node, ctx.hw);
+    const FuncScheduleSpec &host_spec = tree.funcs[site.common_root_host];
+    std::vector<int64_t> xo_cons_box(ctx.dag.nodes[site.common_root_host].root_bounds.size(), 1);
+    if (!host_spec.tile_extents.empty()) {
+        for (size_t d = 0; d < xo_cons_box.size() && d < host_spec.tile_extents.size(); ++d) {
+            xo_cons_box[d] = (std::max)(int64_t{1}, static_cast<int64_t>(host_spec.tile_extents[d]));
+        }
+        bool do_is_inner_to_xo = false;
+        for (size_t j = static_cast<size_t>(xo_pos) + 1; j < site.lcp.size(); ++j) {
+            if (site.lcp[j].func_name == anchor_func && site.lcp[j].var_name.find("pg_do") == 0) {
+                do_is_inner_to_xo = true;
+                break;
+            }
+        }
+        if (do_is_inner_to_xo && !xo_cons_box.empty()) {
+            xo_cons_box[0] = (std::max)(xo_cons_box[0], ctx.dag.nodes[site.common_root_host].root_bounds[0].extent_est);
+        }
+    } else {
+        if (!xo_cons_box.empty()) {
+            xo_cons_box[0] = (std::max)(8, natural_v * (std::max)(1, ctx.cpu_cfg.unroll_x));
+        }
+        if (xo_cons_box.size() >= 2 && ctx.cpu_cfg.unroll_y > 1) {
+            xo_cons_box[1] = ctx.cpu_cfg.unroll_y;
+        }
+        if (xo_cons_box.size() >= 3 && ctx.cpu_cfg.unroll_c > 1) {
+            xo_cons_box[2] = ctx.cpu_cfg.unroll_c;
+        }
+    }
+    for (const auto &[c_idx, _] : site.read_sites) {
+        auto pb = compute_exact_producer_box_extents(ctx.dag, node, ctx.dag.nodes[c_idx], xo_cons_box);
+        for (size_t d = 0; d < xo_prod_box.size() && d < pb.size(); ++d) {
+            xo_prod_box[d] = (std::max)(xo_prod_box[d], pb[d]);
+        }
+    }
+    return xo_prod_box;
+}
+
+// Fold monotonic sliding rings (including multi-octave upsampling pyramids `outGPyramid`,
+// `interpolated`, and multi-stage stencil chains) whenever `yi_prod_box[1] <= 128`.
+void try_fold_sliding_storage(FuncScheduleSpec &spec,
+                              const PlacementContext &ctx,
+                              const LatticeSite &site,
+                              bool can_slide_func,
+                              const std::vector<int64_t> &yi_prod_box,
+                              int64_t max_span_y) {
+    const FuncNode &node = ctx.dag.nodes[site.idx];
+    const bool has_downsample_out = any_outgoing_edge(ctx.dag, node, [](const FuncNode &, const EdgeFootprint &ef) {
+        return ef.is_downsample;
+    });
+
+    if (can_slide_func &&
+        ctx.cpu_cfg.enable_explicit_fold &&
+        !node.is_wrapper &&
+        !has_downsample_out &&
+        num_func_stages(node) <= 2 &&
+        site.read_sites.size() <= 2) {
+        std::vector<std::string> p_args = get_pure_storage_args(node);
+        if (p_args.size() >= 2 && ctx.cpu_cfg.tile_y >= 4) {
+            int64_t y_ext = node.root_bounds.size() > 1 ? node.root_bounds[1].extent_est : 0;
+            int64_t y_safe = node.root_bounds.size() > 1 ?
+                                 min_safe_extent_for_dim(node, ctx.trace, node.root_bounds[1]) :
+                                 0;
+            const int explicit_fold_k = next_power_of_two_int(
+                (std::max)(yi_prod_box[1], max_span_y) + 1);
+            if (yi_prod_box[1] >= 2 && yi_prod_box[1] <= 128 &&
+                y_ext > explicit_fold_k * 2 &&
+                y_safe > explicit_fold_k) {
+                StorageFoldSpec fold;
+                fold.dim_var = p_args[1];
+                fold.factor = explicit_fold_k;
+                fold.fold_forward = true;
+                spec.fold_storage = fold;
+            }
+        }
+    }
+}
+
+// Places producer `idx` along the CPU dominance lattice (`InnerSubtileComputeAt` -> `SlidingRing` ->
+// `OuterTileComputeAt` -> `ComputeRoot`) under exact L1/L2 capacity and recomputation bounds.
+// Mutates `tree.funcs[idx]`, stage scopes, boxes, and `state.active_l2_per_root`.
+void place_producer_on_cpu_lattice(PlacementState &state,
+                                   ScheduleTree &tree,
+                                   const PlacementContext &ctx,
+                                   const LatticeSite &site,
+                                   int64_t alu_ops) {
+    const FuncNode &node = ctx.dag.nodes[site.idx];
+    FuncScheduleSpec &spec = tree.funcs[site.idx];
+
+    const auto [par_pos, yi_pos, xo_pos] = find_cpu_anchor_scopes(site.lcp, node);
+    const std::string &anchor_func = site.lcp[par_pos].func_name;
+
+    // Invariant 1 (Footprint-Invariance Hoisting): if `node`'s required domain inside `par_pos`
+    // equals its full `ComputeRoot` domain (`outer_box_bytes >= root_bytes_u64`) across `n_host_tasks > 1`,
+    // hoist immediately above the parallel loop to `ComputeRoot`.
+    uint64_t n_host_tasks = 1ULL;
+    if (should_hoist_invariant_producer_to_root(
+            state, ctx.dag, node, site.common_root_host, site.outer_box_bytes, nullptr, /*is_gpu=*/false, &n_host_tasks)) {
+        place_at_root(state, tree, ctx, site.idx);
+        return;
+    }
+
+    if (try_place_cpu_rvar_slice(state, tree, ctx, site, par_pos)) {
         return;
     }
 
@@ -2271,40 +2386,7 @@ void place_producer_on_cpu_lattice(PlacementState &state,
     uint64_t inner_xo_bytes = (std::numeric_limits<uint64_t>::max)();
     std::vector<int64_t> xo_prod_box(node.root_bounds.size(), 1);
     if (xo_pos > par_pos && can_subtile_func) {
-        const int natural_v = natural_vector_lanes(node, ctx.hw);
-        const FuncScheduleSpec &host_spec = tree.funcs[site.common_root_host];
-        std::vector<int64_t> xo_cons_box(ctx.dag.nodes[site.common_root_host].root_bounds.size(), 1);
-        if (!host_spec.tile_extents.empty()) {
-            for (size_t d = 0; d < xo_cons_box.size() && d < host_spec.tile_extents.size(); ++d) {
-                xo_cons_box[d] = (std::max)(int64_t{1}, static_cast<int64_t>(host_spec.tile_extents[d]));
-            }
-            bool do_is_inner_to_xo = false;
-            for (size_t j = static_cast<size_t>(xo_pos) + 1; j < site.lcp.size(); ++j) {
-                if (site.lcp[j].func_name == anchor_func && site.lcp[j].var_name.find("pg_do") == 0) {
-                    do_is_inner_to_xo = true;
-                    break;
-                }
-            }
-            if (do_is_inner_to_xo && !xo_cons_box.empty()) {
-                xo_cons_box[0] = (std::max)(xo_cons_box[0], ctx.dag.nodes[site.common_root_host].root_bounds[0].extent_est);
-            }
-        } else {
-            if (!xo_cons_box.empty()) {
-                xo_cons_box[0] = (std::max)(8, natural_v * (std::max)(1, ctx.cpu_cfg.unroll_x));
-            }
-            if (xo_cons_box.size() >= 2 && ctx.cpu_cfg.unroll_y > 1) {
-                xo_cons_box[1] = ctx.cpu_cfg.unroll_y;
-            }
-            if (xo_cons_box.size() >= 3 && ctx.cpu_cfg.unroll_c > 1) {
-                xo_cons_box[2] = ctx.cpu_cfg.unroll_c;
-            }
-        }
-        for (const auto &[c_idx, _] : site.read_sites) {
-            auto pb = compute_exact_producer_box_extents(ctx.dag, node, ctx.dag.nodes[c_idx], xo_cons_box);
-            for (size_t d = 0; d < xo_prod_box.size() && d < pb.size(); ++d) {
-                xo_prod_box[d] = (std::max)(xo_prod_box[d], pb[d]);
-            }
-        }
+        xo_prod_box = inner_xo_producer_box(tree, ctx, site, xo_pos, anchor_func);
         inner_xo_bytes = compute_box_bytes(node, xo_prod_box);
     }
 
@@ -2393,37 +2475,7 @@ void place_producer_on_cpu_lattice(PlacementState &state,
             spec.hoist_storage = true;
         }
 
-        const bool has_downsample_out = any_outgoing_edge(ctx.dag, node, [](const FuncNode &, const EdgeFootprint &ef) {
-            return ef.is_downsample;
-        });
-
-        // Fold monotonic sliding rings (including multi-octave upsampling pyramids `outGPyramid`,
-        // `interpolated`, and multi-stage stencil chains) whenever `yi_prod_box[1] <= 128`.
-        if (can_slide_func &&
-            ctx.cpu_cfg.enable_explicit_fold &&
-            !node.is_wrapper &&
-            !has_downsample_out &&
-            num_func_stages(node) <= 2 &&
-            site.read_sites.size() <= 2) {
-            std::vector<std::string> p_args = get_pure_storage_args(node);
-            if (p_args.size() >= 2 && ctx.cpu_cfg.tile_y >= 4) {
-                int64_t y_ext = node.root_bounds.size() > 1 ? node.root_bounds[1].extent_est : 0;
-                int64_t y_safe = node.root_bounds.size() > 1 ?
-                                     min_safe_extent_for_dim(node, ctx.trace, node.root_bounds[1]) :
-                                     0;
-                const int explicit_fold_k = next_power_of_two_int(
-                    (std::max)(yi_prod_box[1], max_span_y) + 1);
-                if (yi_prod_box[1] >= 2 && yi_prod_box[1] <= 128 &&
-                    y_ext > explicit_fold_k * 2 &&
-                    y_safe > explicit_fold_k) {
-                    StorageFoldSpec fold;
-                    fold.dim_var = p_args[1];
-                    fold.factor = explicit_fold_k;
-                    fold.fold_forward = true;
-                    spec.fold_storage = fold;
-                }
-            }
-        }
+        try_fold_sliding_storage(spec, ctx, site, can_slide_func, yi_prod_box, max_span_y);
 
         state.active_l2_per_root[site.common_root_host] += eff_yi_l2_bytes;
         state.active_sliding_l1_per_root[site.common_root_host] += eff_yi_l1_bytes;
