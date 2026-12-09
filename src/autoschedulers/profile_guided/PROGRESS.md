@@ -1743,9 +1743,10 @@ to 512 MB vs ~0.15 on Windows), so recompute-or-store decisions only weigh
 compute and DRAM traffic here.
 
 Using the measured 345 GB/s instead of the 152 GB/s formula gave GeoMean
-`0.939x` vs `0.944x`, with the same pattern as on Windows (`lens_blur` 0.31x →
-0.41x, `local_laplacian` 0.79x → 0.56x), so the formula stays (Section 7.6).
-[`targets/apple_m5_max.json`](targets/apple_m5_max.json) and
+`0.939x` vs `0.944x`: `local_laplacian` regressed (0.79x → 0.56x) as on Windows,
+so the formula stays (Section 7.6). `lens_blur` also moved (0.31x → 0.41x), but
+its searches are bimodal (Section 8.5), so that move is not attributable to the
+profile. [`targets/apple_m5_max.json`](targets/apple_m5_max.json) and
 [`targets/apple_m5_max_metal.json`](targets/apple_m5_max_metal.json) reproduce
 the probed profiles.
 

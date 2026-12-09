@@ -734,8 +734,8 @@ measuring it (~25 GB/s on the Windows dev host, against 98 GB/s from the
 formula) regressed `lens_blur` and `local_laplacian` because legacy thresholds
 were tuned against the formula, so it waits for those thresholds to be retired.
 Apple M5 Max shows the same pattern with the error in the other direction
-(measured 345 GB/s, formula 152 GB/s): `lens_blur` improves and
-`local_laplacian` regresses, for no net change.
+(measured 345 GB/s, formula 152 GB/s): `local_laplacian` regresses, for no net
+change (`lens_blur`'s search outcome is bimodal and does not resolve it).
 
 Five algebraic pruning rules filter candidate `ScheduleTree`s before LLVM/device
 compilation:
