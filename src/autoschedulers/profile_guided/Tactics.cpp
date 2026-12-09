@@ -88,6 +88,55 @@ bool find_root_host_anchors(const FuncNode &host_node,
     return !outer_anchor->empty();
 }
 
+template<typename Pred>
+bool any_stage(const FuncNode &node, Pred pred) {
+    return std::any_of(node.stages.begin(), node.stages.end(), pred);
+}
+
+bool has_virtual_node(const FuncScheduleSpec &spec, VirtualNodeKind kind) {
+    return std::any_of(spec.virtual_nodes.begin(), spec.virtual_nodes.end(),
+                       [&](const VirtualStageSpec &vn) { return vn.kind == kind; });
+}
+
+// Detaches `spec` from any host loop: computed and stored at root with no folding or hoisting.
+void clear_placement_anchors(FuncScheduleSpec &spec) {
+    spec.placement = PlacementKind::ComputeRoot;
+    spec.compute_at_func.clear();
+    spec.compute_at_var.clear();
+    spec.store_at_func.clear();
+    spec.store_at_var.clear();
+    spec.fold_storage.reset();
+    spec.hoist_storage = false;
+}
+
+// Rebuilds the loop nest of a Func a tactic just attached inside a CPU host at lattice `level`.
+void retile_attached(FuncScheduleSpec &spec,
+                     const FuncNode &node,
+                     const TacticalContext &ctx,
+                     DominanceLatticeLevel level) {
+    CPUCandidateConfig ccfg;
+    ccfg.lattice_level = level;
+    apply_stage_schedules(spec, node, ctx.trace, ctx.target, ctx.hw_model.raw_profile, ccfg,
+                          GPUCandidateConfig{}, ctx.tuning.grammar);
+}
+
+// GPU thread block GroupMerge uses for a producer staged in `GPUShared` under a host block loop.
+constexpr int kSharedMergeBlockX = 32;
+constexpr int kSharedMergeBlockY = 8;
+
+// Rebuilds the loop nest of a Func attached in `GPUShared` under a GPU host block, computing the
+// per-block `compute_box` region.
+void retile_attached_gpu_shared(FuncScheduleSpec &spec,
+                                const FuncNode &node,
+                                const TacticalContext &ctx,
+                                const std::vector<int64_t> &compute_box) {
+    GPUCandidateConfig gcfg;
+    gcfg.bx = kSharedMergeBlockX;
+    gcfg.by = kSharedMergeBlockY;
+    apply_stage_schedules(spec, node, ctx.trace, ctx.target, ctx.hw_model.raw_profile,
+                          CPUCandidateConfig{}, gcfg, ctx.tuning.grammar, &compute_box);
+}
+
 // -----------------------------------------------------------------------------
 // 1. GroupMergeTactic: Inline, ComputeAt / GPUShared, & Folded Sliding Windows
 // -----------------------------------------------------------------------------
@@ -113,14 +162,9 @@ public:
                 ps->has_lock(ScheduleLock::Placement)) {
                 continue;
             }
-            bool zero_dim_scan = false;
-            for (const StageAnalysis &sa : node.stages) {
-                if (sa.algebra.scan.has_value() && sa.pure_dims.empty()) {
-                    zero_dim_scan = true;
-                    break;
-                }
-            }
-            if (zero_dim_scan) {
+            if (any_stage(node, [](const StageAnalysis &sa) {
+                    return sa.algebra.scan.has_value() && sa.pure_dims.empty();
+                })) {
                 continue;
             }
             root_prods.emplace_back(node.topo_index,
@@ -168,14 +212,7 @@ public:
                 !nothing_anchored_to(base_tree, pnode.name)) {
                 continue;
             }
-            bool has_scatter = false;
-            for (const StageAnalysis &sa : pnode.stages) {
-                if (sa.algebra.scatter.has_value()) {
-                    has_scatter = true;
-                    break;
-                }
-            }
-            if (has_scatter) {
+            if (any_stage(pnode, [](const StageAnalysis &sa) { return sa.algebra.scatter.has_value(); })) {
                 continue;
             }
 
@@ -203,12 +240,7 @@ public:
                     ScheduleTree sh_cand = base_tree;
                     if (prim_attach_compute_at(sh_cand, ctx.dag, p_idx, hnode.name, outer_var,
                                                MemoryType::GPUShared, /*hoist=*/false)) {
-                        FuncScheduleSpec &ps = sh_cand.funcs[static_cast<size_t>(p_idx)];
-                        GPUCandidateConfig gcfg;
-                        gcfg.bx = 32;
-                        gcfg.by = 8;
-                        apply_stage_schedules(ps, pnode, ctx.trace, ctx.target, ctx.hw_model.raw_profile,
-                                              CPUCandidateConfig{}, gcfg, ctx.tuning.grammar, &pbox);
+                        retile_attached_gpu_shared(sh_cand.funcs[static_cast<size_t>(p_idx)], pnode, ctx, pbox);
                         out.push_back({std::string(name()), pnode.name, std::move(sh_cand), -saved_ns});
                     }
                 }
@@ -218,11 +250,8 @@ public:
                     const std::string &at_v = !inner_var.empty() ? inner_var : outer_var;
                     if (prim_attach_compute_at(tile_cand, ctx.dag, p_idx, hnode.name, at_v,
                                                MemoryType::Auto, /*hoist=*/!inner_var.empty())) {
-                        FuncScheduleSpec &ps = tile_cand.funcs[static_cast<size_t>(p_idx)];
-                        CPUCandidateConfig ccfg;
-                        ccfg.lattice_level = DominanceLatticeLevel::OuterTileComputeAt;
-                        apply_stage_schedules(ps, pnode, ctx.trace, ctx.target, ctx.hw_model.raw_profile,
-                                              ccfg, GPUCandidateConfig{}, ctx.tuning.grammar);
+                        retile_attached(tile_cand.funcs[static_cast<size_t>(p_idx)], pnode, ctx,
+                                        DominanceLatticeLevel::OuterTileComputeAt);
                         out.push_back({std::string(name()), pnode.name, std::move(tile_cand), -0.8 * saved_ns});
                     }
                 }
@@ -261,11 +290,8 @@ public:
                             ScheduleTree slide_cand = base_tree;
                             if (prim_attach_sliding_ring(slide_cand, ctx.dag, p_idx, hnode.name, outer_var,
                                                          inner_var, pnode.root_bounds[1].var, fold_f)) {
-                                FuncScheduleSpec &ps = slide_cand.funcs[static_cast<size_t>(p_idx)];
-                                CPUCandidateConfig ccfg;
-                                ccfg.lattice_level = DominanceLatticeLevel::SlidingRing;
-                                apply_stage_schedules(ps, pnode, ctx.trace, ctx.target, ctx.hw_model.raw_profile,
-                                                      ccfg, GPUCandidateConfig{}, ctx.tuning.grammar);
+                                retile_attached(slide_cand.funcs[static_cast<size_t>(p_idx)], pnode, ctx,
+                                                DominanceLatticeLevel::SlidingRing);
                                 out.push_back({std::string(name()), pnode.name, std::move(slide_cand), -saved_ns});
                             }
                         }
@@ -307,10 +333,7 @@ public:
                 orig_ps->has_lock(ScheduleLock::Placement)) {
                 continue;
             }
-            const bool already_split = std::any_of(
-                orig_ps->virtual_nodes.begin(), orig_ps->virtual_nodes.end(),
-                [](const VirtualStageSpec &vn) { return vn.kind == VirtualNodeKind::SplitCone; });
-            if (already_split) {
+            if (has_virtual_node(*orig_ps, VirtualNodeKind::SplitCone)) {
                 continue;
             }
 
@@ -472,14 +495,7 @@ public:
             ScheduleTree inv_cand = base_tree;
             // Temporarily clear anchors pointing at `rnode`'s old stage-0 loops before replacing `st0`.
             for (int pi : nested_subspace_prods) {
-                FuncScheduleSpec &ps = inv_cand.funcs[static_cast<size_t>(pi)];
-                ps.placement = PlacementKind::ComputeRoot;
-                ps.compute_at_func.clear();
-                ps.compute_at_var.clear();
-                ps.store_at_func.clear();
-                ps.store_at_var.clear();
-                ps.fold_storage.reset();
-                ps.hoist_storage = false;
+                clear_placement_anchors(inv_cand.funcs[static_cast<size_t>(pi)]);
             }
 
             StageScheduleSpec st0;
@@ -512,11 +528,8 @@ public:
                     const FuncNode &pn = ctx.dag.nodes[static_cast<size_t>(pi)];
                     if (prim_attach_compute_at(inv_cand, ctx.dag, pi, rnode.name, "pg_inv_yi",
                                                MemoryType::Auto, /*hoist=*/true)) {
-                        FuncScheduleSpec &ps = inv_cand.funcs[static_cast<size_t>(pi)];
-                        CPUCandidateConfig ccfg;
-                        ccfg.lattice_level = DominanceLatticeLevel::OuterTileComputeAt;
-                        apply_stage_schedules(ps, pn, ctx.trace, ctx.target, ctx.hw_model.raw_profile,
-                                              ccfg, GPUCandidateConfig{}, ctx.tuning.grammar);
+                        retile_attached(inv_cand.funcs[static_cast<size_t>(pi)], pn, ctx,
+                                        DominanceLatticeLevel::OuterTileComputeAt);
                         mutated.insert(pn.name);
                     }
                 }
@@ -623,13 +636,7 @@ public:
                 if (us.placement == PlacementKind::ComputeInline) {
                     continue;
                 }
-                us.placement = PlacementKind::ComputeRoot;
-                us.compute_at_func.clear();
-                us.compute_at_var.clear();
-                us.store_at_func.clear();
-                us.store_at_var.clear();
-                us.fold_storage.reset();
-                us.hoist_storage = false;
+                clear_placement_anchors(us);
                 hoist_members.push_back(u_idx);
             }
             if (hoist_members.empty()) {
@@ -687,10 +694,7 @@ public:
                         us.stages.push_back(std::move(ust0));
                     }
                 } else {
-                    CPUCandidateConfig ccfg;
-                    ccfg.lattice_level = DominanceLatticeLevel::OuterTileComputeAt;
-                    apply_stage_schedules(us, un, ctx.trace, ctx.target, ctx.hw_model.raw_profile,
-                                          ccfg, GPUCandidateConfig{}, ctx.tuning.grammar);
+                    retile_attached(us, un, ctx, DominanceLatticeLevel::OuterTileComputeAt);
                 }
                 mutated.insert(un.name);
             }
@@ -1032,21 +1036,9 @@ public:
                 spec->has_lock(ScheduleLock::Placement)) {
                 continue;
             }
-            bool has_scatter = false;
-            for (const StageAnalysis &sa : node.stages) {
-                if (sa.algebra.scatter.has_value()) {
-                    has_scatter = true;
-                    break;
-                }
-            }
-            if (!has_scatter || spec->stages.empty()) {
-                continue;
-            }
-
-            const bool already_wrapped = std::any_of(
-                spec->virtual_nodes.begin(), spec->virtual_nodes.end(),
-                [](const VirtualStageSpec &vn) { return vn.kind == VirtualNodeKind::SelfWrapRoot; });
-            if (already_wrapped) {
+            if (spec->stages.empty() ||
+                !any_stage(node, [](const StageAnalysis &sa) { return sa.algebra.scatter.has_value(); }) ||
+                has_virtual_node(*spec, VirtualNodeKind::SelfWrapRoot)) {
                 continue;
             }
 
@@ -1676,13 +1668,7 @@ void propose_placement_and_lca_moves(const ScheduleTree &base_tree,
                     }
                 } else if (!is_gpu && !orig->stages.empty()) {
                     if (FuncScheduleSpec *fs = cand.find_func(node.name)) {
-                        fs->placement = PlacementKind::ComputeRoot;
-                        fs->compute_at_func.clear();
-                        fs->compute_at_var.clear();
-                        fs->store_at_func.clear();
-                        fs->store_at_var.clear();
-                        fs->hoist_storage = false;
-                        fs->fold_storage.reset();
+                        clear_placement_anchors(*fs);
                         fs->memory_type = MemoryType::Auto;
                         if (!fs->stages[0].reorder_vars.empty()) {
                             const std::string &outermost = fs->stages[0].reorder_vars.back();
@@ -1950,8 +1936,7 @@ void propose_soft_cut_clone_in_moves(const ScheduleTree &base_tree,
         const FuncScheduleSpec *orig = base_tree.find_func(pnode.name);
         if (!orig || orig->placement != PlacementKind::ComputeRoot ||
             orig->has_lock(ScheduleLock::Placement) ||
-            std::any_of(orig->virtual_nodes.begin(), orig->virtual_nodes.end(),
-                        [](const VirtualStageSpec &vn) { return vn.kind == VirtualNodeKind::SplitCone; }) ||
+            has_virtual_node(*orig, VirtualNodeKind::SplitCone) ||
             is_hard_semantic_cut_node(pnode) ||
             num_func_stages(pnode) != 1 ||
             any_outgoing_edge_has_gather(dag, pnode)) {
