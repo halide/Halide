@@ -1000,19 +1000,68 @@ void apply_gpu_api_defaults(const Target &t, HardwareProfile &hw) {
         hw.memory_system.peak_fp32_gflops / hw.memory_system.sustained_dram_bw_gbps;
 }
 
+// Calling convention of the CUDA driver and OpenCL entry points (`__stdcall` on 32-bit Windows).
 #if defined(_WIN32) && !defined(_WIN64)
-#define PGAS_CUDAAPI __stdcall
+#define PGAS_DRIVER_API __stdcall
 #else
-#define PGAS_CUDAAPI
+#define PGAS_DRIVER_API
 #endif
+
+// Candidate GPU driver library names per host OS, most specific first.
+#ifdef _WIN32
+constexpr const char *kCudaLibraries[] = {"nvcuda.dll"};
+constexpr const char *kOpenCLLibraries[] = {"OpenCL.dll"};
+#elif defined(__APPLE__)
+constexpr const char *kCudaLibraries[] = {"libcuda.dylib", "/Library/Frameworks/CUDA.framework/CUDA"};
+constexpr const char *kOpenCLLibraries[] = {"/System/Library/Frameworks/OpenCL.framework/OpenCL"};
+#else
+constexpr const char *kCudaLibraries[] = {"libcuda.so.1", "libcuda.so"};
+constexpr const char *kOpenCLLibraries[] = {"libOpenCL.so.1", "libOpenCL.so"};
+#endif
+
+// Loads the first library in `names` that opens; nullptr when none do (or the host has no
+// dynamic loader). Driver libraries stay loaded for the life of the process.
+template<size_t N>
+void *open_first_library(const char *const (&names)[N]) {
+    for (const char *name : names) {
+#ifdef _WIN32
+        if (HMODULE mod = LoadLibraryA(name)) {
+            return reinterpret_cast<void *>(mod);
+        }
+#elif defined(__linux__) || defined(__APPLE__)
+        if (void *mod = dlopen(name, RTLD_LAZY | RTLD_LOCAL)) {
+            return mod;
+        }
+#else
+        (void)name;
+#endif
+    }
+    return nullptr;
+}
+
+// Looks up `name` in a library returned by `open_first_library`, cast to function pointer type `Fn`.
+template<typename Fn>
+Fn lookup_symbol(void *lib, const char *name) {
+    if (lib == nullptr) {
+        return nullptr;
+    }
+#ifdef _WIN32
+    return reinterpret_cast<Fn>(GetProcAddress(reinterpret_cast<HMODULE>(lib), name));
+#elif defined(__linux__) || defined(__APPLE__)
+    return reinterpret_cast<Fn>(dlsym(lib, name));
+#else
+    (void)name;
+    return nullptr;
+#endif
+}
 
 struct CudaDriverApi {
     using CuResult = int;
     using CuDevice = int;
-    using CuInitFn = CuResult(PGAS_CUDAAPI *)(unsigned int);
-    using CuDeviceGetCountFn = CuResult(PGAS_CUDAAPI *)(int *);
-    using CuDeviceGetFn = CuResult(PGAS_CUDAAPI *)(CuDevice *, int);
-    using CuDeviceGetAttributeFn = CuResult(PGAS_CUDAAPI *)(int *, int, CuDevice);
+    using CuInitFn = CuResult(PGAS_DRIVER_API *)(unsigned int);
+    using CuDeviceGetCountFn = CuResult(PGAS_DRIVER_API *)(int *);
+    using CuDeviceGetFn = CuResult(PGAS_DRIVER_API *)(CuDevice *, int);
+    using CuDeviceGetAttributeFn = CuResult(PGAS_DRIVER_API *)(int *, int, CuDevice);
 
     bool available = false;
     CuInitFn cu_init = nullptr;
@@ -1028,51 +1077,12 @@ struct CudaDriverApi {
 private:
     static CudaDriverApi load() {
         CudaDriverApi api;
-#ifdef _WIN32
-        HMODULE mod = LoadLibraryA("nvcuda.dll");
-        if (!mod) {
-            return api;
-        }
-        auto sym = [mod](const char *name) -> void * {
-            return reinterpret_cast<void *>(GetProcAddress(mod, name));
-        };
-#elif defined(__linux__) || defined(__APPLE__)
-        void *mod = nullptr;
-        const char *candidates[] = {
-#ifdef __APPLE__
-            "libcuda.dylib",
-            "/Library/Frameworks/CUDA.framework/CUDA",
-#else
-            "libcuda.so.1",
-            "libcuda.so",
-#endif
-        };
-        for (const char *lib_name : candidates) {
-            mod = dlopen(lib_name, RTLD_LAZY | RTLD_LOCAL);
-            if (mod) {
-                break;
-            }
-        }
-        if (!mod) {
-            return api;
-        }
-        auto sym = [mod](const char *name) -> void * {
-            return dlsym(mod, name);
-        };
-#else
-        auto sym = [](const char *) -> void * {
-            return nullptr;
-        };
-#endif
-
-        api.cu_init = reinterpret_cast<CuInitFn>(sym("cuInit"));
-        api.cu_device_get_count = reinterpret_cast<CuDeviceGetCountFn>(sym("cuDeviceGetCount"));
-        api.cu_device_get = reinterpret_cast<CuDeviceGetFn>(sym("cuDeviceGet"));
-        api.cu_device_get_attribute = reinterpret_cast<CuDeviceGetAttributeFn>(sym("cuDeviceGetAttribute"));
-
-        if (api.cu_init && api.cu_device_get && api.cu_device_get_attribute && api.cu_init(0) == 0) {
-            api.available = true;
-        }
+        void *lib = open_first_library(kCudaLibraries);
+        api.cu_init = lookup_symbol<CuInitFn>(lib, "cuInit");
+        api.cu_device_get_count = lookup_symbol<CuDeviceGetCountFn>(lib, "cuDeviceGetCount");
+        api.cu_device_get = lookup_symbol<CuDeviceGetFn>(lib, "cuDeviceGet");
+        api.cu_device_get_attribute = lookup_symbol<CuDeviceGetAttributeFn>(lib, "cuDeviceGetAttribute");
+        api.available = api.cu_init && api.cu_device_get && api.cu_device_get_attribute && api.cu_init(0) == 0;
         return api;
     }
 };
@@ -1230,67 +1240,53 @@ void try_probe_cuda_device(HardwareProfile &hw) {
     probe_cuda_memory_and_throughput(cuda, dev, hw.gpu, cc_major, cc_minor, &hw.memory_system);
 }
 
-#undef PGAS_CUDAAPI
-
-#if defined(_WIN32) && !defined(_WIN64)
-#define PGAS_CLAPI __stdcall
-#else
-#define PGAS_CLAPI
-#endif
-
-// Dynamically queries OpenCL runtime (`OpenCL.dll` / `libOpenCL.so`) for compute units,
-// workgroup thread limit, local shared memory, and clock rate when targeting OpenCL.
-// Inputs/Side effects: updates `hw.gpu` and `hw.memory_system` in place if an OpenCL GPU is present.
-void try_probe_opencl_device(HardwareProfile &hw) {
+struct OpenCLApi {
     using ClInt = int32_t;
     using ClUint = uint32_t;
     using ClUlong = uint64_t;
     using ClPlatformId = void *;
     using ClDeviceId = void *;
-    using ClGetPlatformIDsFn = ClInt(PGAS_CLAPI *)(ClUint, ClPlatformId *, ClUint *);
-    using ClGetDeviceIDsFn = ClInt(PGAS_CLAPI *)(ClPlatformId, ClUlong, ClUint, ClDeviceId *, ClUint *);
-    using ClGetDeviceInfoFn = ClInt(PGAS_CLAPI *)(ClDeviceId, ClUint, size_t, void *, size_t *);
+    using ClGetPlatformIDsFn = ClInt(PGAS_DRIVER_API *)(ClUint, ClPlatformId *, ClUint *);
+    using ClGetDeviceIDsFn = ClInt(PGAS_DRIVER_API *)(ClPlatformId, ClUlong, ClUint, ClDeviceId *, ClUint *);
+    using ClGetDeviceInfoFn = ClInt(PGAS_DRIVER_API *)(ClDeviceId, ClUint, size_t, void *, size_t *);
 
-#ifdef _WIN32
-    HMODULE mod = LoadLibraryA("OpenCL.dll");
-    if (!mod) {
-        return;
-    }
-    auto sym = [mod](const char *name) -> void * {
-        return reinterpret_cast<void *>(GetProcAddress(mod, name));
-    };
-#elif defined(__linux__) || defined(__APPLE__)
-    void *mod = nullptr;
-    const char *candidates[] = {
-#ifdef __APPLE__
-        "/System/Library/Frameworks/OpenCL.framework/OpenCL",
-#else
-        "libOpenCL.so.1",
-        "libOpenCL.so",
-#endif
-    };
-    for (const char *lib_name : candidates) {
-        mod = dlopen(lib_name, RTLD_LAZY | RTLD_LOCAL);
-        if (mod) {
-            break;
-        }
-    }
-    if (!mod) {
-        return;
-    }
-    auto sym = [mod](const char *name) -> void * {
-        return dlsym(mod, name);
-    };
-#else
-    return;
-#endif
+    ClGetPlatformIDsFn get_platforms = nullptr;
+    ClGetDeviceIDsFn get_devices = nullptr;
+    ClGetDeviceInfoFn get_info = nullptr;
 
-    auto get_platforms = reinterpret_cast<ClGetPlatformIDsFn>(sym("clGetPlatformIDs"));
-    auto get_devices = reinterpret_cast<ClGetDeviceIDsFn>(sym("clGetDeviceIDs"));
-    auto get_info = reinterpret_cast<ClGetDeviceInfoFn>(sym("clGetDeviceInfo"));
-    if (!get_platforms || !get_devices || !get_info) {
+    bool available() const {
+        return get_platforms && get_devices && get_info;
+    }
+
+    static const OpenCLApi &instance() {
+        static const OpenCLApi api = [] {
+            OpenCLApi a;
+            void *lib = open_first_library(kOpenCLLibraries);
+            a.get_platforms = lookup_symbol<ClGetPlatformIDsFn>(lib, "clGetPlatformIDs");
+            a.get_devices = lookup_symbol<ClGetDeviceIDsFn>(lib, "clGetDeviceIDs");
+            a.get_info = lookup_symbol<ClGetDeviceInfoFn>(lib, "clGetDeviceInfo");
+            return a;
+        }();
+        return api;
+    }
+};
+
+#undef PGAS_DRIVER_API
+
+// Dynamically queries the OpenCL runtime for compute units, workgroup thread limit, local
+// shared memory, and clock rate, updating `hw.gpu` and `hw.memory_system` when a GPU is found.
+void try_probe_opencl_device(HardwareProfile &hw) {
+    const OpenCLApi &cl = OpenCLApi::instance();
+    if (!cl.available()) {
         return;
     }
+    using ClUint = OpenCLApi::ClUint;
+    using ClUlong = OpenCLApi::ClUlong;
+    using ClPlatformId = OpenCLApi::ClPlatformId;
+    using ClDeviceId = OpenCLApi::ClDeviceId;
+    const auto get_platforms = cl.get_platforms;
+    const auto get_devices = cl.get_devices;
+    const auto get_info = cl.get_info;
 
     constexpr ClUlong kClDeviceTypeGpu = 4ULL;
     constexpr ClUint kClMaxComputeUnits = 0x1002U;
@@ -1352,8 +1348,6 @@ void try_probe_opencl_device(HardwareProfile &hw) {
         }
     }
 }
-
-#undef PGAS_CLAPI
 
 #ifdef __APPLE__
 // Reads the Apple GPU's `gpu-core-count` from the IORegistry (`AGXAccelerator`); 0 when unavailable.
