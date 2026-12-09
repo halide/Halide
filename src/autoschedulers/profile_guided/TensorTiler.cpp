@@ -1,6 +1,5 @@
 #include "TensorTiler.h"
 
-#include "HardwareModel.h"
 #include "Placement.h"
 
 #include <algorithm>
@@ -12,38 +11,8 @@ namespace Internal {
 namespace Autoscheduler {
 namespace ProfileGuided {
 
-namespace {
-
-// Returns true when `node` contains a narrow-type (`f16`, `bf16`, `i8`, `u8`) widening multiply-add
-// contraction eligible for hardware matrix/dot-product units (`MemoryType::Tile` WMMA/MMA/AMX).
-bool is_narrow_matrix_contraction(const FuncNode &node, const StageDimsInfo &dims) {
-    if (dims.pure_dims.size() < 2 || dims.rvars.empty() || node.min_ast_elem_bytes > 2) {
-        return false;
-    }
-    const Type out_t = widest_output_type(node);
-    if (out_t.bytes() < 2) {
-        return false;
-    }
-    bool has_bilinear_mma = false;
-    for (const StageAnalysis &sa : node.stages) {
-        if (sa.algebra.contraction.has_value() && sa.algebra.contraction->is_bilinear_mma) {
-            has_bilinear_mma = true;
-            break;
-        }
-    }
-    if (!has_bilinear_mma) {
-        return false;
-    }
-    return dims.pure_dims[0].extent_est >= 16 &&
-           dims.pure_dims[1].extent_est >= 16 &&
-           dims.rvars[0].extent_est >= 16;
-}
-
-}  // namespace
-
 TensorTilePlan solve_gpu_nd_contraction_plan(const FuncNode &node,
                                              const StageDimsInfo &dims,
-                                             const Target &target,
                                              const HardwareProfile &hw,
                                              const GPUCandidateConfig &gpu_cfg,
                                              const GrammarTuningConfig &gtune) {
@@ -103,7 +72,6 @@ TensorTilePlan solve_gpu_nd_contraction_plan(const FuncNode &node,
     const int req_cx = gpu_cfg.coarsen_x > 1 ? gpu_cfg.coarsen_x : 4;
     const int req_cy = gpu_cfg.coarsen_y > 1 ? gpu_cfg.coarsen_y : 4;
 
-    plan.reg_lane = 1;
     plan.reg_s0 = (dims.pure_dims[sp0].extent_est >= req_cx * 2) ?
                       clamp_int(req_cx, 1, (std::min)(max_rdim, acc_cap)) :
                       1;
@@ -159,16 +127,11 @@ TensorTilePlan solve_gpu_nd_contraction_plan(const FuncNode &node,
         }
     }
 
-    plan.warp_x = 1;
     plan.warp_y = best_wy;
     plan.warp_z = best_wz;
     plan.reg_s0 = best_cx;
     plan.reg_s1 = best_cy;
     plan.rvar_chunk = gpu_cfg.rvar_chunk > 0 ? gpu_cfg.rvar_chunk : gtune.rvar_stage_chunk_size;
-    plan.rvar_inner_unroll = 4;
-    const HardwareModel hm = HardwareModel::from_profile(target, hw);
-    plan.use_tensor_core_tile =
-        hm.caps.supports_gpu_tensor_cores && is_narrow_matrix_contraction(node, dims);
     plan.valid = (plan.lane_width * plan.warp_y * plan.warp_z >= warp);
     return plan;
 }
@@ -191,7 +154,7 @@ bool apply_gpu_multiwarp_tensor_tiling(FuncScheduleSpec &spec,
         return false;
     }
 
-    TensorTilePlan plan = solve_gpu_nd_contraction_plan(node, dims, target, hw, gpu_cfg, gtune);
+    TensorTilePlan plan = solve_gpu_nd_contraction_plan(node, dims, hw, gpu_cfg, gtune);
     if (!plan.valid || plan.spatial_dims.size() < 2) {
         return false;
     }
@@ -740,135 +703,6 @@ bool apply_cpu_nd_channel_first_tiling(FuncScheduleSpec &spec,
     spec.tile_y = ux;
     spec.unroll_factor = ud * ux * uy;
     return true;
-}
-
-void stage_contraction_operands_in_shared(ScheduleTree &tree,
-                                          const FuncGraphInfo &dag,
-                                          const FuncNode &cnode,
-                                          const FuncNode &root_host_node,
-                                          const std::string &shared_anchor_func,
-                                          const std::string &shared_anchor_var,
-                                          const std::vector<int64_t> &cta_box,
-                                          const std::map<std::string, int64_t> *fixed_rvar_step,
-                                          const Target &target,
-                                          const HardwareProfile &hw,
-                                          const GPUCandidateConfig &gpu_cfg,
-                                          const GrammarTuningConfig &gtune,
-                                          uint64_t shared_budget,
-                                          uint64_t &active_shared_bytes_inout) {
-    const HardwareModel hw_model = HardwareModel::from_profile(target, hw);
-    if (!hw_model.caps.is_gpu || !gpu_cfg.stage_rvar_in_shared || shared_anchor_var.empty()) {
-        return;
-    }
-
-    std::string first_staged_peer;
-    int staged_bx = 0;
-    int staged_by = 0;
-    int staged_vec = 0;
-
-    for (const std::string &pname : cnode.producers) {
-        const FuncNode *pnode = dag.find_node(pname);
-        if (!pnode || is_extern_func(*pnode) || pnode->num_tuple_elements != 1) {
-            continue;
-        }
-        FuncScheduleSpec &pspec = tree.funcs[pnode->topo_index];
-        if (!pspec.virtual_nodes.empty()) {
-            continue;
-        }
-        const bool is_raw_wrap = (pnode->is_wrapper && pnode->producers.empty());
-        if (!is_raw_wrap && pspec.placement != PlacementKind::ComputeRoot) {
-            continue;
-        }
-
-        // Only stage operands that actually depend on an RVar (contraction panels `A`, `B`, `filter`, `input`).
-        bool uses_rvar = false;
-        for (const EdgeFootprint &ef : cnode.incoming_edges) {
-            if (ef.producer_name == pnode->name && ef.consumer_stage >= 1 && !ef.has_data_dependent_gather) {
-                uses_rvar = true;
-                break;
-            }
-        }
-        if (!uses_rvar) {
-            continue;
-        }
-
-        const std::vector<int64_t> p_box =
-            compute_exact_producer_box_extents(dag, *pnode, cnode, cta_box, fixed_rvar_step);
-        const uint64_t p_bytes = compute_box_bytes(*pnode, p_box);
-        if (p_bytes == 0 || active_shared_bytes_inout + p_bytes > shared_budget) {
-            continue;
-        }
-
-        // Compute reuse across the CTA tile.
-        uint64_t cta_pts = 1;
-        for (int64_t e : cta_box) {
-            cta_pts *= static_cast<uint64_t>((std::max)(int64_t{1}, e));
-        }
-        uint64_t r_step_pts = 1;
-        if (fixed_rvar_step != nullptr) {
-            for (const auto &kv : *fixed_rvar_step) {
-                r_step_pts *= static_cast<uint64_t>((std::max)(int64_t{1}, kv.second));
-            }
-        }
-        const uint64_t panel_pts = (std::max)(uint64_t{1}, p_bytes / (std::max)(1, pnode->bytes_per_point));
-        if (static_cast<double>(cta_pts * r_step_pts) <
-            gtune.gpu_shared_stage_min_reuse * static_cast<double>(panel_pts)) {
-            continue;
-        }
-
-        VirtualStageSpec ss;
-        ss.kind = VirtualNodeKind::WrapEdge;
-        ss.consumer_funcs.push_back(cnode.name);
-        ss.anchor_func = shared_anchor_func;
-        ss.compute_at_var = shared_anchor_var;
-        ss.memory_type = MemoryType::GPUShared;
-        ss.bx = (std::max)(2, gpu_cfg.bx);
-        ss.by = (std::max)(2, gpu_cfg.by);
-        const int64_t p_e0 = !p_box.empty() ? p_box[0] : 1;
-        ss.vec_lanes = compute_gpu_vector_load_lanes(*pnode, target, hw, p_e0, ss.bx);
-        ss.align_modulus = compute_coprime_stride_modulus(
-            *pnode, p_box, /*is_gpu_shared=*/true, ss.vec_lanes, hw, gtune);
-        ss.est_bytes = p_bytes;
-
-        if (gtune.enable_gpu_shared_async && gpu_cfg.use_async_shared_copy &&
-            !hw_model.caps.async_copy_units.empty() &&
-            !pnode->has_boundary_clamp_select && p_e0 >= 4) {
-            const int elem_b = (std::max)(1, widest_output_type(*pnode).bytes());
-            const bool root_aligned_vec =
-                (pspec.placement == PlacementKind::ComputeRoot &&
-                 !root_host_node.root_bounds.empty() && root_host_node.root_bounds[0].is_constant &&
-                 ss.vec_lanes >= 2 && (elem_b * ss.vec_lanes == 8 || elem_b * ss.vec_lanes == 16) &&
-                 (p_e0 % (ss.bx * ss.vec_lanes)) == 0);
-            if (root_aligned_vec) {
-                if (ss.align_modulus > 0 && (ss.align_modulus % ss.vec_lanes) != 0) {
-                    ss.align_modulus = ((ss.align_modulus + ss.vec_lanes - 1) / ss.vec_lanes) * ss.vec_lanes;
-                }
-                ss.memory_type = MemoryType::GPUSharedAsync;
-            } else if (elem_b == 4 || elem_b == 8) {
-                ss.vec_lanes = 1;
-                ss.memory_type = MemoryType::GPUSharedAsync;
-            }
-        }
-
-        // Fuse co-staged operand copy loops (`B.in().compute_with(A.in(), pxi)`) to halve CTA barriers.
-        if (first_staged_peer.empty() && pnode->root_bounds.size() >= 2) {
-            first_staged_peer = pnode->name;
-            staged_bx = ss.bx;
-            staged_by = ss.by;
-            staged_vec = ss.vec_lanes;
-        } else if (!first_staged_peer.empty() &&
-                   pnode->root_bounds.size() >= 2 &&
-                   ss.bx == staged_bx && ss.by == staged_by && ss.vec_lanes == staged_vec) {
-            const FuncNode *peer_n = dag.find_node(first_staged_peer);
-            if (peer_n && peer_n->root_bounds.size() == pnode->root_bounds.size() &&
-                peer_n->topo_index < pnode->topo_index) {
-                ss.compute_with_peer_func = first_staged_peer;
-            }
-        }
-
-        pspec.virtual_nodes.push_back(std::move(ss));
-        active_shared_bytes_inout += p_bytes;
-    }
 }
 
 }  // namespace ProfileGuided

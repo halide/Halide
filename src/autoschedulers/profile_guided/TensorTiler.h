@@ -29,15 +29,11 @@ struct TensorTilePlan {
     int lane_dim = 0;               // Contiguous SIMD / GPULane pure axis
     std::vector<int> spatial_dims;  // Orthogonal pure axes ranked by operand broadcast reuse
     int lane_width = 1;             // SIMD vector width or warp lane count
-    int warp_x = 1;                 // Warps/threads along lane_dim (`bx = lane_width * warp_x`)
     int warp_y = 1;                 // Warps/threads along spatial_dims[0]
     int warp_z = 1;                 // Warps/threads along spatial_dims[1] (for >=3D CTAs)
-    int reg_lane = 1;               // Register vectors/elements per thread along lane_dim
     int reg_s0 = 1;                 // Register unroll along spatial_dims[0]
     int reg_s1 = 1;                 // Register unroll along spatial_dims[1]
     int rvar_chunk = 16;            // Outer reduction panel step `ro`
-    int rvar_inner_unroll = 4;      // Inner FMA pipeline unroll `rii`
-    bool use_tensor_core_tile = false;
 };
 
 // Solves for the operational-intensity-maximizing 4-tier GPU multi-warp contraction tile plan
@@ -45,7 +41,6 @@ struct TensorTilePlan {
 // Pure function with no side effects.
 TensorTilePlan solve_gpu_nd_contraction_plan(const FuncNode &node,
                                              const StageDimsInfo &dims,
-                                             const Target &target,
                                              const HardwareProfile &hw,
                                              const GPUCandidateConfig &gpu_cfg,
                                              const GrammarTuningConfig &gtune);
@@ -85,25 +80,6 @@ bool apply_cpu_nd_channel_first_tiling(FuncScheduleSpec &spec,
                                        const GrammarTuningConfig &gtune,
                                        std::set<std::string> &used_vars,
                                        const std::vector<int64_t> *compute_box_extents = nullptr);
-
-// Attaches paired `GPUShared` / `GPUSharedAsync` `.in()` staging (with `compute_with` barrier
-// fusion and optional 128-bit `float4` vector loads) across ALL `RVar`-indexed external/root
-// operands feeding a multi-warp contraction stage `cnode`.
-// Side effects: Mutates producer `virtual_nodes` (`WrapEdge`) in `tree` and `active_shared_bytes`.
-void stage_contraction_operands_in_shared(ScheduleTree &tree,
-                                          const FuncGraphInfo &dag,
-                                          const FuncNode &cnode,
-                                          const FuncNode &root_host_node,
-                                          const std::string &shared_anchor_func,
-                                          const std::string &shared_anchor_var,
-                                          const std::vector<int64_t> &cta_box,
-                                          const std::map<std::string, int64_t> *fixed_rvar_step,
-                                          const Target &target,
-                                          const HardwareProfile &hw,
-                                          const GPUCandidateConfig &gpu_cfg,
-                                          const GrammarTuningConfig &gtune,
-                                          uint64_t shared_budget,
-                                          uint64_t &active_shared_bytes_inout);
 
 }  // namespace ProfileGuided
 }  // namespace Autoscheduler

@@ -1715,7 +1715,7 @@ void place_producer_on_gpu_lattice(PlacementState &state,
             reuse_lane_mode = true;
             StageDimsInfo cdims = extract_stage_dims(cnode0, trace, 0);
             TensorTilePlan tplan = solve_gpu_nd_contraction_plan(
-                cnode0, cdims, target, hw, gpu_cfg, gtune);
+                cnode0, cdims, hw, gpu_cfg, gtune);
             if (tplan.valid) {
                 reuse_cta_threads = static_cast<uint64_t>(
                     tplan.lane_width * tplan.warp_y * tplan.warp_z);
