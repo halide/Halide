@@ -1,7 +1,6 @@
 #include "Tactics.h"
 
 #include "ASLog.h"
-#include "GroupEval.h"
 #include "GuardSynthesizer.h"
 #include "Legality.h"
 #include "RecomputeOrStore.h"
@@ -125,7 +124,7 @@ public:
                 continue;
             }
             root_prods.emplace_back(node.topo_index,
-                                    intermediate_sink_bytes(ctx.dag, base_tree, node.topo_index));
+                                    (std::max)(int64_t{1}, node.estimated_root_bytes));
         }
         std::stable_sort(root_prods.begin(), root_prods.end(),
                          [](const auto &a, const auto &b) { return a.second > b.second; });
@@ -553,13 +552,15 @@ private:
         std::string vec_var;
         std::string stream_var;
         for (const SimulatedLoop &sl : sim.inner_to_outer) {
-            if (sl.annotation == LoopAnnotation::Vectorize) {
-                vec_var = sl.var;
-            } else if (sl.annotation == LoopAnnotation::Serial && !sl.is_rvar && stream_var.empty()) {
-                stream_var = sl.var;
+            if (sl.annotation == LoopAnnotation::Parallel) {
+                break;
             }
+            if (sl.annotation == LoopAnnotation::Vectorize && vec_var.empty()) {
+                vec_var = sl.var;
+            }
+            stream_var = sl.var;
         }
-        if (vec_var.empty() || stream_var.empty()) {
+        if (vec_var.empty() || stream_var.empty() || stream_var == vec_var) {
             return;
         }
 
@@ -568,29 +569,35 @@ private:
         ScheduleTree cand = base_tree;
         StageScheduleSpec new_st = *orig_st;
         for (SplitDirective &sp : new_st.splits) {
-            if (sp.inner_var == vec_var) {
+            if (sp.inner_var == vec_var && !sp.is_rvar && sp.factor < sme_lanes) {
                 sp.factor = sme_lanes;
                 sp.tail = TailStrategy::GuardWithIf;
             }
+        }
+        if (orig->placement == PlacementKind::ComputeRoot) {
+            new_st.sme_streaming_var = stream_var;
         }
         if (prim_tile_and_order_stage(cand, ctx.dag, node.topo_index, std::move(new_st)) &&
             prim_bind_execution_unit(
                 cand, node.topo_index, sa.stage_index, {},
                 {TargetDirective{TargetDirectiveKind::SMEStreaming, stream_var, unit.vector_bits}})) {
-            out.push_back({std::string(name()) + ":" + unit.id, node.name, std::move(cand), -1e5});
+            out.push_back({std::string(name()) + ":" + unit.id, node.name, std::move(cand), -1e5, node.subgraph_id, {node.name}});
         }
     }
 
-    // Synthesizes a canonical `MemoryType::Tile` cooperative-matrix (CUDA WMMA) schedule on a 2D
-    // bilinear MMA contraction `prod(x, y) += cast(acc, A) * cast(acc, B)` feeding a 1-to-1
-    // pointwise output/epilogue `out(x, y) = ...`, matching `src/ExtractWMMAOperations.cpp`.
+    // Synthesizes a canonical `MemoryType::Tile` matrix-multiply schedule on a 2D bilinear MMA
+    // contraction `prod(x, y) += cast(acc, A) * cast(acc, B)` feeding a 1-to-1 pointwise epilogue
+    // `out(x, y) = ...`:
+    //   - GPU (`ExecutionScope::WarpCooperative`, CUDA WMMA): matches `src/ExtractWMMAOperations.cpp`.
+    //   - CPU (`ExecutionScope::Thread`, Intel AMX): stages VNNI-packed `B` (`VNNISplitStorage`) at
+    //     the column panel loop and `prod` in `MemoryType::Tile`, matching `src/ExtractTileOperations.cpp`.
     void propose_matrix_tile_move(const TacticalContext &ctx,
                                   const ScheduleTree &base_tree,
                                   const FuncNode &prod_node,
                                   const StageAnalysis &upd_sa,
                                   const ComputeUnitSpec &unit,
                                   std::vector<ScheduleMove> &out) const {
-        if (!ctx.hw_model.caps.is_gpu || prod_node.is_output || prod_node.consumers.size() != 1) {
+        if (prod_node.is_output || prod_node.consumers.size() != 1) {
             return;
         }
         const FuncNode *epilogue = ctx.dag.find_node(prod_node.consumers[0]);
@@ -617,7 +624,123 @@ private:
         const int64_t ext_x = epilogue->root_bounds[0].extent_est;
         const int64_t ext_y = epilogue->root_bounds[1].extent_est;
         const int64_t ext_k = upd_sa.rvars[0].extent_est;
-        if (ext_x < unit.tile_n || ext_y < unit.tile_m || ext_k < unit.tile_k) {
+        if (ext_x < unit.tile_n || ext_y < unit.tile_m) {
+            return;
+        }
+
+        const std::string &px = prod_node.root_bounds[0].var;
+        const std::string &py = prod_node.root_bounds[1].var;
+        const std::string &rk = upd_sa.rvars[0].var;
+
+        if (!ctx.hw_model.caps.is_gpu) {
+            // CPU MatrixTile (Intel AMX `ExtractTileOperations`): find the 2D pure RHS producer `B(x, rk)`
+            // so we can pack its `K` dimension into 32-bit VNNI groups via `VNNISplitStorage`.
+            const FuncNode *rhs_node = nullptr;
+            for (const EdgeFootprint &ef : prod_node.incoming_edges) {
+                if (ef.consumer_stage != 1 || ef.relation.dims.size() != 2) {
+                    continue;
+                }
+                const FuncNode *cand_p = ctx.dag.find_node(ef.producer_name);
+                if (!cand_p || is_extern_func(*cand_p) || cand_p->stages.size() != 1 ||
+                    !cand_p->stages[0].rvars.empty() || cand_p->root_bounds.size() != 2) {
+                    continue;
+                }
+                if (ef.relation.dims[0].is_identity_on(0) &&
+                    ef.relation.dims[1].kind == CoordKind::Affine &&
+                    ef.relation.dims[1].depends_on_rvar &&
+                    ef.relation.dims[1].var_ordinal == 2) {
+                    rhs_node = cand_p;
+                    break;
+                }
+            }
+            if (!rhs_node) {
+                return;
+            }
+            const int elem_bytes = std::max(1, widest_output_type(*rhs_node).bytes());
+            if (elem_bytes > 2 || (4 % elem_bytes) != 0) {
+                return;
+            }
+            const int vnni_group = 4 / elem_bytes;
+            const int eff_tile_k = (elem_bytes == 2) ? std::min(unit.tile_k, 32) : unit.tile_k;
+            if (ext_k < eff_tile_k || (eff_tile_k % vnni_group) != 0) {
+                return;
+            }
+
+            ScheduleTree cand = base_tree;
+            // 1. Tile epilogue `out(x, y)` into `(pg_mmxi [Vec], pg_mmyi [Vec], pg_by, pg_bx [Parallel])`.
+            {
+                const std::string &ox = epilogue->root_bounds[0].var;
+                const std::string &oy = epilogue->root_bounds[1].var;
+                StageScheduleSpec ost;
+                ost.stage_index = 0;
+                ost.splits.push_back({ox, "pg_bx", "pg_mmxi", unit.tile_n, TailStrategy::GuardWithIf, false});
+                ost.splits.push_back({oy, "pg_by", "pg_mmyi", unit.tile_m, TailStrategy::GuardWithIf, false});
+                ost.reorder_vars = {"pg_mmxi", "pg_mmyi", "pg_by", "pg_bx"};
+                ost.bindings.push_back({"pg_mmxi", LoopAnnotation::Vectorize, false});
+                ost.bindings.push_back({"pg_mmyi", LoopAnnotation::Vectorize, false});
+                if (ctx.hw_model.caps.supports_cpu_threads && ext_x >= static_cast<int64_t>(unit.tile_n) * 2) {
+                    ost.bindings.push_back({"pg_bx", LoopAnnotation::Parallel, false});
+                }
+                if (!prim_tile_and_order_stage(cand, ctx.dag, epilogue->topo_index, std::move(ost))) {
+                    return;
+                }
+            }
+
+            // 2. Stage VNNI-packed `rhs_node` at `(epilogue, pg_bx)` across each column panel.
+            {
+                if (!prim_attach_compute_at(cand, ctx.dag, rhs_node->topo_index, epilogue->name,
+                                            "pg_bx", MemoryType::Auto, /*hoist=*/false)) {
+                    return;
+                }
+                const std::string &bx_var = rhs_node->root_bounds[0].var;
+                const std::string &bk_var = rhs_node->root_bounds[1].var;
+                StageScheduleSpec bst;
+                bst.stage_index = 0;
+                bst.splits.push_back({bx_var, "pg_bxo", "pg_bxi", unit.tile_n, TailStrategy::GuardWithIf, false});
+                bst.splits.push_back({bk_var, "pg_lko", "pg_lki", vnni_group, TailStrategy::GuardWithIf, false});
+                bst.reorder_vars = {"pg_lki", "pg_bxi", "pg_bxo", "pg_lko"};
+                bst.bindings = {{"pg_lki", LoopAnnotation::Vectorize, false},
+                                {"pg_bxi", LoopAnnotation::Vectorize, false}};
+                if (!prim_tile_and_order_stage(cand, ctx.dag, rhs_node->topo_index, std::move(bst)) ||
+                    !prim_bind_execution_unit(
+                        cand, rhs_node->topo_index, 0, {}, {},
+                        {TargetDirective{TargetDirectiveKind::VNNISplitStorage, bk_var, vnni_group}})) {
+                    return;
+                }
+            }
+
+            // 3. Attach `prod_node` at `(epilogue, pg_by)` in `MemoryType::Tile` for AMX tile lowering.
+            if (!prim_attach_compute_at(cand, ctx.dag, prod_node.topo_index, epilogue->name,
+                                        "pg_by", MemoryType::Tile, /*hoist=*/false)) {
+                return;
+            }
+            StageScheduleSpec pst0;
+            pst0.stage_index = 0;
+            pst0.splits.push_back({px, "pg_rxo", "pg_rxi", unit.tile_n, TailStrategy::GuardWithIf, false});
+            pst0.splits.push_back({py, "pg_ryo", "pg_ryi", unit.tile_m, TailStrategy::GuardWithIf, false});
+            pst0.reorder_vars = {"pg_rxi", "pg_ryi", "pg_rxo", "pg_ryo"};
+            pst0.bindings = {{"pg_rxi", LoopAnnotation::Vectorize, false},
+                             {"pg_ryi", LoopAnnotation::Vectorize, false}};
+
+            StageScheduleSpec pst1;
+            pst1.stage_index = 1;
+            pst1.splits.push_back({px, "pg_uxo", "pg_urxi", unit.tile_n, TailStrategy::GuardWithIf, false});
+            pst1.splits.push_back({py, "pg_uyo", "pg_uryi", unit.tile_m, TailStrategy::GuardWithIf, false});
+            pst1.splits.push_back({rk, "pg_rro", "pg_rri", eff_tile_k, TailStrategy::GuardWithIf, true});
+            pst1.reorder_vars = {"pg_rri", "pg_urxi", "pg_uryi", "pg_uxo", "pg_uyo", "pg_rro"};
+            pst1.use_atomic = true;
+            pst1.bindings = {{"pg_rri", LoopAnnotation::Vectorize, true},
+                             {"pg_urxi", LoopAnnotation::Vectorize, false},
+                             {"pg_uryi", LoopAnnotation::Vectorize, false}};
+
+            if (prim_tile_and_order_stage(cand, ctx.dag, prod_node.topo_index, std::move(pst0)) &&
+                prim_tile_and_order_stage(cand, ctx.dag, prod_node.topo_index, std::move(pst1))) {
+                out.push_back({std::string(name()) + ":" + unit.id, prod_node.name, std::move(cand), -4e5, epilogue->subgraph_id, {prod_node.name, epilogue->name, rhs_node->name}});
+            }
+            return;
+        }
+
+        if (ext_k < unit.tile_k) {
             return;
         }
 
@@ -651,9 +774,6 @@ private:
                                     MemoryType::Tile, /*hoist=*/false)) {
             return;
         }
-        const std::string &px = prod_node.root_bounds[0].var;
-        const std::string &py = prod_node.root_bounds[1].var;
-        const std::string &rk = upd_sa.rvars[0].var;
 
         StageScheduleSpec pst0;
         pst0.stage_index = 0;
@@ -676,7 +796,7 @@ private:
 
         if (prim_tile_and_order_stage(cand, ctx.dag, prod_node.topo_index, std::move(pst0)) &&
             prim_tile_and_order_stage(cand, ctx.dag, prod_node.topo_index, std::move(pst1))) {
-            out.push_back({std::string(name()) + ":" + unit.id, prod_node.name, std::move(cand), -4e5});
+            out.push_back({std::string(name()) + ":" + unit.id, prod_node.name, std::move(cand), -4e5, epilogue->subgraph_id, {prod_node.name, epilogue->name}});
         }
     }
 };

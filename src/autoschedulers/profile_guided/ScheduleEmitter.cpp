@@ -673,6 +673,16 @@ std::vector<std::string> build_func_storage_chain_cpp(const FuncScheduleSpec &sp
                             std::to_string(td.int_value) + ")");
         } else if (td.kind == TargetDirectiveKind::StoreInTile && !sf.is_output) {
             chain.emplace_back(".store_in(MemoryType::Tile)");
+        } else if (td.kind == TargetDirectiveKind::VNNISplitStorage && !sf.is_output &&
+                   !td.var_name.empty() && td.int_value >= 2 &&
+                   sf.pure_args.size() >= 2 && sf.has_storage_dim(td.var_name)) {
+            const std::string sko = vars.ref("pg_sko", false);
+            const std::string ski = vars.ref("pg_ski", false);
+            const std::string k_ref = vars.ref(td.var_name, false);
+            const std::string x_ref = vars.ref(sf.pure_args[0], false);
+            chain.push_back(".split_storage(" + k_ref + ", " + sko + ", " + ski + ", " +
+                            std::to_string(td.int_value) + ")");
+            chain.push_back(".reorder_storage(" + ski + ", " + x_ref + ", " + sko + ")");
         }
     }
     if (spec.storage_order.size() >= 2) {

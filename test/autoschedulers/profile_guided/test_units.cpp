@@ -4397,6 +4397,82 @@ bool test_tactics_and_wmma_tile_lowering() {
             }
         }
         PGAS_CHECK(saw_wmma_mma && saw_ptx_wmma);
+
+        // Verify Phase 2 `enumerate_subgraph_candidates` also injects WMMA `MemoryType::Tile` directly!
+        const std::vector<ScheduleTree> p2_wmma_pool =
+            enumerate_subgraph_candidates(dag, TraceReport{}, 0, cuda_sm80, gpu_hw, 12, 1337);
+        bool p2_has_wmma_tile = false;
+        for (const ScheduleTree &c : p2_wmma_pool) {
+            if (const FuncScheduleSpec *ps = c.find_func(prod_name)) {
+                if (ps->memory_type == MemoryType::Tile) {
+                    p2_has_wmma_tile = true;
+                    break;
+                }
+            }
+        }
+        PGAS_CHECK(p2_has_wmma_tile);
+    }
+
+    // 2b. Second future-hardware proof point: ContractionMicroKernelTactic synthesizes a CPU
+    //     `MemoryType::Tile` + `VNNISplitStorage` Intel AMX (`16x16x64` int8 -> int32) schedule on
+    //     `x86-64-linux-avx512_sapphirerapids`, and `libHalide` `ExtractTileOperations` lowers it to
+    //     `tile_zero`, `tile_load`, `tile_matmul`, and `tile_store` intrinsics!
+    {
+        auto build_int8_amx_gemm = [&]() {
+            Buffer<int8_t> A(64, 64, "amx_A");
+            Buffer<int8_t> B(64, 64, "amx_B");
+            RDom rk(0, 64, "rk");
+            Func Bf("amx_Bf"), prod("amx_prod"), out("amx_out");
+            Bf(x, y) = B(x, y);
+            prod(x, y) = 0;
+            prod(x, y) += cast<int32_t>(A(rk, y)) * cast<int32_t>(Bf(x, rk));
+            out(x, y) = prod(x, y);
+            out.bound(x, 0, 64).bound(y, 0, 64);
+            return std::make_tuple(Pipeline(out), prod.name(), Bf.name());
+        };
+
+        const Target amx_t("x86-64-linux-avx512_sapphirerapids");
+        const HardwareProfile amx_hw = HardwareProfile::probe_for_target(amx_t, false);
+        auto [amx_pipe, amx_prod_name, amx_bf_name] = build_int8_amx_gemm();
+        FuncGraphInfo amx_dag = analyze_func_graph(amx_pipe, amx_t, amx_hw);
+
+        // Phase 2 `enumerate_subgraph_candidates` should inject the AMX `MemoryType::Tile` candidate!
+        const std::vector<ScheduleTree> amx_pool =
+            enumerate_subgraph_candidates(amx_dag, TraceReport{}, 0, amx_t, amx_hw, 12, 1337);
+        const ScheduleTree *amx_cand = nullptr;
+        for (const ScheduleTree &c : amx_pool) {
+            if (const FuncScheduleSpec *ps = c.find_func(amx_prod_name)) {
+                if (ps->memory_type == MemoryType::Tile) {
+                    amx_cand = &c;
+                    break;
+                }
+            }
+        }
+        PGAS_CHECK(amx_cand != nullptr);
+        const FuncScheduleSpec *bf_spec = amx_cand->find_func(amx_bf_name);
+        PGAS_CHECK(bf_spec != nullptr && !bf_spec->target_directives.empty() &&
+                   bf_spec->target_directives[0].kind == TargetDirectiveKind::VNNISplitStorage &&
+                   bf_spec->target_directives[0].int_value == 4);
+
+        // JSON round-trip of `VNNISplitStorage` + `libHalide` `ExtractTileOperations` lowering!
+        const ScheduleTree amx_rt = ScheduleTree::parse_json(amx_cand->to_json());
+        auto [amx_lower_pipe, _1, _2] = build_int8_amx_gemm();
+        amx_rt.apply_to_pipeline(amx_lower_pipe, amx_t);
+        Module amx_mod =
+            amx_lower_pipe.compile_to_module(amx_lower_pipe.infer_arguments(), "amx_test_mod", amx_t);
+        bool saw_tile_matmul = false;
+        bool saw_tile_store = false;
+        for (const auto &fn : amx_mod.functions()) {
+            Internal::visit_with(fn.body, [&](auto *self, const Internal::Call *op) {
+                if (op->call_type == Internal::Call::Intrinsic && op->name == "tile_matmul") {
+                    saw_tile_matmul = true;
+                } else if (op->call_type == Internal::Call::Intrinsic && op->name == "tile_store") {
+                    saw_tile_store = true;
+                }
+                self->visit_base(op);
+            });
+        }
+        PGAS_CHECK(saw_tile_matmul && saw_tile_store);
     }
 
     // 3. Custom user/research ScheduleTactic plugs into TacticRegistry without touching core passes.

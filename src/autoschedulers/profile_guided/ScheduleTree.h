@@ -46,6 +46,7 @@ enum class TargetDirectiveKind : uint8_t {
     SMEStreaming = 0,      // `.sme_streaming(var)` on ARM SME2 targets
     CUDAMaxRegisters = 1,  // `.gpu_max_registers(DeviceAPI::CUDA, int_value)`
     StoreInTile = 2,       // `.store_in(MemoryType::Tile)` cooperative matrix / AMX tile
+    VNNISplitStorage = 3,  // `.split_storage(var, sko, ski, int_value).reorder_storage(ski, dim0, sko)`
 };
 
 struct TargetDirective {

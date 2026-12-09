@@ -502,6 +502,10 @@ std::string explain_func(const FuncNode &node,
     for (const TargetDirective &td : spec.target_directives) {
         if (td.kind == TargetDirectiveKind::CUDAMaxRegisters && td.int_value > 0) {
             eff_max_regs = td.int_value;
+        } else if (td.kind == TargetDirectiveKind::VNNISplitStorage && td.int_value >= 2 &&
+                   !td.var_name.empty()) {
+            parts.push_back("Storage along " + td.var_name + " packed into " +
+                            std::to_string(td.int_value) + "-element VNNI/AMX blocks.");
         }
     }
     if (eff_max_regs > 0) {

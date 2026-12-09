@@ -362,6 +362,8 @@ const char *target_directive_to_str(TargetDirectiveKind k) {
         return "CUDAMaxRegisters";
     case TargetDirectiveKind::StoreInTile:
         return "StoreInTile";
+    case TargetDirectiveKind::VNNISplitStorage:
+        return "VNNISplitStorage";
     }
     return "SMEStreaming";
 }
@@ -375,6 +377,9 @@ TargetDirectiveKind target_directive_from_str(const std::string &s) {
     }
     if (s == "StoreInTile" || s == "2") {
         return TargetDirectiveKind::StoreInTile;
+    }
+    if (s == "VNNISplitStorage" || s == "3") {
+        return TargetDirectiveKind::VNNISplitStorage;
     }
     user_error << "ProfileGuided: invalid TargetDirectiveKind '" << s << "'\n";
     return TargetDirectiveKind::SMEStreaming;
@@ -1085,6 +1090,12 @@ void apply_func_storage_directives(Func &f,
             f.gpu_max_registers(DeviceAPI::CUDA, td.int_value);
         } else if (td.kind == TargetDirectiveKind::StoreInTile && !is_output) {
             f.store_in(MemoryType::Tile);
+        } else if (td.kind == TargetDirectiveKind::VNNISplitStorage && !is_output &&
+                   !td.var_name.empty() && td.int_value >= 2 &&
+                   f.args().size() >= 2 && has_storage_dim(f, td.var_name)) {
+            Var pg_sko("pg_sko"), pg_ski("pg_ski");
+            f.split_storage(Var(td.var_name), pg_sko, pg_ski, td.int_value)
+                .reorder_storage(pg_ski, f.args()[0], pg_sko);
         }
     }
     if (spec.storage_order.size() >= 2) {
