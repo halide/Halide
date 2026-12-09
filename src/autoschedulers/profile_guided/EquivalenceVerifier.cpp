@@ -645,6 +645,8 @@ EquivalenceResult verify_numerical_equivalence(const Pipeline &reference_pipelin
                                                const Options &options) {
     EquivalenceResult result;
     if (!reference_pipeline.defined() || dag.nodes.empty()) {
+        // Nothing to compare.
+        result.equivalent = true;
         return result;
     }
 
@@ -724,6 +726,7 @@ EquivalenceResult verify_numerical_equivalence(const Pipeline &reference_pipelin
         }
         const uint64_t int_ulp_tol = has_float_stage ? 1ULL : 0ULL;
         const double red_scale = std::sqrt(std::max(1.0, compute_max_reduction_extent(dag)));
+        result.equivalent = true;  // until record_mismatch() reports a difference
         for (size_t i = 0; i < ref_outputs.size(); ++i) {
             compare_output_buffers(i, ref_outputs[i], cand_outputs[i], red_scale, int_ulp_tol, result);
         }

@@ -13,7 +13,7 @@ namespace Autoscheduler {
 namespace ProfileGuided {
 
 struct EquivalenceResult {
-    bool equivalent = true;
+    bool equivalent = false;
     double max_abs_err = 0.0;
     double max_rel_err = 0.0;
     std::string mismatch_detail;
