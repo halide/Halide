@@ -3,6 +3,8 @@
 #include "DecisionLog.h"
 #include "Fusion.h"
 #include "GroupEval.h"
+#include "GroupExperiments.h"
+#include "HardwareCalibration.h"
 #include "GuardSynthesizer.h"
 #include "HardwareModel.h"
 #include "HardwareProfile.h"

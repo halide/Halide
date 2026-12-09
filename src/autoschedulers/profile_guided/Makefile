@@ -26,7 +26,9 @@ PROFILE_GUIDED_PLUGIN_SRCS = \
 	$(SRC)/EquivalenceVerifier.cpp \
 	$(SRC)/Fusion.cpp \
 	$(SRC)/GroupEval.cpp \
+	$(SRC)/GroupExperiments.cpp \
 	$(SRC)/GuardSynthesizer.cpp \
+	$(SRC)/HardwareCalibration.cpp \
 	$(SRC)/HardwareModel.cpp \
 	$(SRC)/HardwareProfile.cpp \
 	$(SRC)/Helpers.cpp \

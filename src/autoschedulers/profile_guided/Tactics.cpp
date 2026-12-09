@@ -20,6 +20,9 @@ namespace ProfileGuided {
 
 namespace {
 
+// Index of the root-realized group sink each Func is computed under, or -1 for inlined Funcs.
+// Unlike `group_sinks` (GroupEval.h), Funcs without a spec or whose `compute_at` host is not in
+// `dag` are -1 rather than their own sink.
 std::vector<int> resolve_group_sinks(const FuncGraphInfo &dag, const ScheduleTree &tree) {
     const int n = static_cast<int>(dag.nodes.size());
     std::vector<int> sink(static_cast<size_t>(n), -1);
