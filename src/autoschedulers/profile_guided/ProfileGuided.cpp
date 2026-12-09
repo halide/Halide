@@ -76,6 +76,25 @@ void measure_host_costs(const Target &target, const Options &options, HardwarePr
     }
 }
 
+// Clears any existing schedule on `pipeline` (keeping bounds, estimates and requirements, so
+// repeated `apply_autoscheduler` calls are idempotent) and applies `tree`.
+void apply_schedule(const Pipeline &pipeline, const Target &target, const ScheduleTree &tree) {
+    Pipeline mutable_pipe = pipeline;
+    reset_pipeline_schedules_in_place(mutable_pipe);
+    tree.apply_to_pipeline(mutable_pipe, target);
+}
+
+void fill_results(AutoSchedulerResults *results,
+                  const Target &target,
+                  const AutoschedulerParams &params,
+                  std::string schedule_source) {
+    if (results) {
+        results->target = target;
+        results->autoscheduler_params = params;
+        results->schedule_source = std::move(schedule_source);
+    }
+}
+
 // Computes `*cache_key_out` when `options.cache_dir` is set; on a cache hit, applies the cached schedule in place to `pipeline`, populates `*results`, and returns true.
 bool try_apply_cached_schedule(const Pipeline &pipeline,
                                const Target &target,
@@ -96,17 +115,11 @@ bool try_apply_cached_schedule(const Pipeline &pipeline,
     }
 
     aslog(1) << "ProfileGuided: cache hit (" << cache_key_out->substr(0, 12) << ")\n";
-    Pipeline mutable_pipe = pipeline;
-    reset_pipeline_schedules_in_place(mutable_pipe);
-    cached_tree.apply_to_pipeline(mutable_pipe, target);
+    apply_schedule(pipeline, target, cached_tree);
     if (!options.schedule_out_path.empty()) {
         cached_tree.save_to_json_file(options.schedule_out_path);
     }
-    if (results) {
-        results->target = target;
-        results->autoscheduler_params = params_in;
-        results->schedule_source = std::move(cached_source);
-    }
+    fill_results(results, target, params_in, std::move(cached_source));
     return true;
 }
 
@@ -168,6 +181,78 @@ bool needs_dynamic_proxy_trace(const FuncGraphInfo &dag, const FuncGraphTuningCo
     return false;
 }
 
+void record_cache_hit_report(const Options &options, const Target &target, const BudgetTimer &timer) {
+    if (options.report_out_path.empty()) {
+        return;
+    }
+    DecisionLog hit_log;
+    hit_log.target = target.to_string();
+    hit_log.schedule_mode = "cache";
+    hit_log.outcome_mode = "cache_hit";
+    hit_log.budget_sec = options.budget_sec;
+    hit_log.total_elapsed_sec = timer.elapsed_sec();
+    hit_log.equivalence_verified = true;
+    hit_log.save_to_json_file(options.report_out_path);
+}
+
+// `experiment=work`: writes the pipeline work model and leaves every Func at root so GenGen's
+// lowering stays cheap (an unscheduled pyramid inlines exponentially).
+void run_work_experiment(const Pipeline &pipeline,
+                         const FuncGraphInfo &dag,
+                         const Target &target,
+                         const AutoschedulerParams &params,
+                         const Options &options,
+                         AutoSchedulerResults *results) {
+    save_pipeline_work_json(compute_pipeline_work(dag), options.experiment_out);
+    ScheduleTree all_root;
+    for (const FuncNode &node : dag.nodes) {
+        FuncScheduleSpec spec;
+        spec.func_index = node.topo_index;
+        spec.func_name = node.name;
+        all_root.funcs.push_back(std::move(spec));
+    }
+    apply_schedule(pipeline, target, all_root);
+    fill_results(results, target, params, std::string{});
+}
+
+// `schedule_in` with mode auto/full: runs any requested timing experiment on the input schedule,
+// then applies and emits it unchanged.
+void replay_input_schedule(const Pipeline &pipeline,
+                           const FuncGraphInfo &dag,
+                           ScheduleTree &input_schedule,
+                           const Target &target,
+                           const HardwareProfile &hw,
+                           const AutoschedulerParams &params,
+                           const Options &options,
+                           const BudgetTimer &timer,
+                           DecisionLog &dlog,
+                           AutoSchedulerResults *results) {
+    if (options.experiment == "group_additivity") {
+        run_group_additivity_experiment(pipeline, dag, input_schedule, target, hw, options,
+                                        options.experiment_variants, options.experiment_out);
+    } else if (options.experiment == "time") {
+        run_time_experiment(pipeline, dag, input_schedule, target, hw, options,
+                            options.experiment_rounds, options.experiment_out);
+    }
+    apply_schedule(pipeline, target, input_schedule);
+    if (options.explain) {
+        explain_schedule(input_schedule, dag, target, hw);
+    }
+    if (!options.schedule_out_path.empty()) {
+        input_schedule.save_to_json_file(options.schedule_out_path);
+    }
+    if (!options.report_out_path.empty()) {
+        dlog.schedule_mode = "schedule_in";
+        dlog.outcome_mode = "schedule_in_json_replay";
+        dlog.total_elapsed_sec = timer.elapsed_sec();
+        dlog.record_winner_tree(dag, input_schedule);
+        dlog.save_to_json_file(options.report_out_path);
+    }
+    fill_results(results, target, params,
+                 emit_schedule_source(input_schedule, dag, target,
+                                      "// PGAS Summary: mode=schedule_in_json_replay"));
+}
+
 struct ProfileGuided {
     void operator()(const Pipeline &pipeline,
                     const Target &target,
@@ -191,16 +276,7 @@ struct ProfileGuided {
         std::string cache_key;
         if (options.schedule_in_path.empty() &&
             try_apply_cached_schedule(pipeline, target, params_in, hw, options, &cache_key, results)) {
-            if (!options.report_out_path.empty()) {
-                DecisionLog hit_log;
-                hit_log.target = target.to_string();
-                hit_log.schedule_mode = "cache";
-                hit_log.outcome_mode = "cache_hit";
-                hit_log.budget_sec = options.budget_sec;
-                hit_log.total_elapsed_sec = timer.elapsed_sec();
-                hit_log.equivalence_verified = true;
-                hit_log.save_to_json_file(options.report_out_path);
-            }
+            record_cache_hit_report(options, target, timer);
             return;
         }
 
@@ -214,23 +290,7 @@ struct ProfileGuided {
                  << hw.to_json() << "\n";
         FuncGraphInfo dag = analyze_func_graph(pipeline, target, hw, options.tuning);
         if (options.experiment == "work") {
-            save_pipeline_work_json(compute_pipeline_work(dag), options.experiment_out);
-            // Leave every Func at root so GenGen's lowering stays cheap (an unscheduled pyramid
-            // inlines exponentially).
-            ScheduleTree all_root;
-            for (const FuncNode &node : dag.nodes) {
-                FuncScheduleSpec spec;
-                spec.func_index = node.topo_index;
-                spec.func_name = node.name;
-                all_root.funcs.push_back(std::move(spec));
-            }
-            Pipeline mutable_pipe = pipeline;
-            reset_pipeline_schedules_in_place(mutable_pipe);
-            all_root.apply_to_pipeline(mutable_pipe, target);
-            if (results) {
-                results->target = target;
-                results->autoscheduler_params = params_in;
-            }
+            run_work_experiment(pipeline, dag, target, params_in, options, results);
             return;
         }
         dlog.record_func_graph_cuts(dag);
@@ -243,36 +303,8 @@ struct ProfileGuided {
                 options.schedule_in_path, dag, &lifted_schedule, &num_lifted_touched);
             if (options.schedule_mode == ScheduleMode::Auto ||
                 options.schedule_mode == ScheduleMode::Full) {
-                if (options.experiment == "group_additivity") {
-                    run_group_additivity_experiment(pipeline, dag, lifted_schedule, target, hw, options,
-                                                    options.experiment_variants, options.experiment_out);
-                } else if (options.experiment == "time") {
-                    run_time_experiment(pipeline, dag, lifted_schedule, target, hw, options,
-                                        options.experiment_rounds, options.experiment_out);
-                }
-                Pipeline mutable_pipe = pipeline;
-                reset_pipeline_schedules_in_place(mutable_pipe);
-                lifted_schedule.apply_to_pipeline(mutable_pipe, target);
-                if (options.explain) {
-                    explain_schedule(lifted_schedule, dag, target, hw);
-                }
-                if (!options.schedule_out_path.empty()) {
-                    lifted_schedule.save_to_json_file(options.schedule_out_path);
-                }
-                if (!options.report_out_path.empty()) {
-                    dlog.schedule_mode = "schedule_in";
-                    dlog.outcome_mode = "schedule_in_json_replay";
-                    dlog.total_elapsed_sec = timer.elapsed_sec();
-                    dlog.record_winner_tree(dag, lifted_schedule);
-                    dlog.save_to_json_file(options.report_out_path);
-                }
-                std::string replay_src = emit_schedule_source(
-                    lifted_schedule, dag, target, "// PGAS Summary: mode=schedule_in_json_replay");
-                if (results) {
-                    results->target = target;
-                    results->autoscheduler_params = params_in;
-                    results->schedule_source = std::move(replay_src);
-                }
+                replay_input_schedule(pipeline, dag, lifted_schedule, target, hw, params_in, options,
+                                      timer, dlog, results);
                 return;
             }
         }
@@ -306,11 +338,7 @@ struct ProfileGuided {
             explain_schedule(winner, dag, target, hw, &dlog);
         }
 
-        // Reset pre-existing partial/seed schedule state in place (preserving bounds, estimates,
-        // and requirements) so repeated `apply_autoscheduler` calls remain idempotent.
-        Pipeline mutable_pipe = pipeline;
-        reset_pipeline_schedules_in_place(mutable_pipe);
-        winner.apply_to_pipeline(mutable_pipe, target);
+        apply_schedule(pipeline, target, winner);
 
         dlog.total_elapsed_sec = timer.elapsed_sec();
         dlog.record_winner_tree(dag, winner);
@@ -327,11 +355,7 @@ struct ProfileGuided {
             store_cached_schedule(options.cache_dir, cache_key, winner, schedule_source);
         }
 
-        if (results) {
-            results->target = target;
-            results->autoscheduler_params = params_in;
-            results->schedule_source = std::move(schedule_source);
-        }
+        fill_results(results, target, params_in, std::move(schedule_source));
     }
 };
 
