@@ -220,7 +220,7 @@ bool test_surrogate_model() {
         }
         surrogate.add_observation(x, y);
     }
-    surrogate.fit(1e-3);
+    surrogate.fit(1e-3, SurrogateMode::LinearNNLS);
 
     for (double w : surrogate.weights()) {
         PGAS_CHECK(w >= 0.0 && std::isfinite(w));
