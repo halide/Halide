@@ -1,7 +1,6 @@
-#ifndef HALIDE_PROFILE_GUIDED_SCHEDULE_GRAPH_H
-#define HALIDE_PROFILE_GUIDED_SCHEDULE_GRAPH_H
+#ifndef HALIDE_PROFILE_GUIDED_VIRTUAL_NODES_H
+#define HALIDE_PROFILE_GUIDED_VIRTUAL_NODES_H
 
-#include "JsonParser.h"
 #include "ScheduleTree.h"
 
 #include <cstdint>
@@ -51,7 +50,11 @@ std::vector<std::string> emit_virtual_clone_decls_cpp(
     std::set<std::string> &used_identifiers,
     std::ostringstream &body_out);
 
-// Emits standalone C++ `.schedule.h` statements for `WrapEdge` and `SplitCone` virtual nodes on `spec`.
+// Maps `(anchor Func name, anchor loop var)` to the loop where emitted wrapper storage is hoisted.
+using HoistVarResolver = std::function<std::string(const std::string &, const std::string &)>;
+
+// Emits standalone C++ `.schedule.h` statements for the `SelfWrapRoot`, `WrapEdge`, and `SplitCone`
+// virtual nodes on `spec`.
 // Side effects: appends C++ scheduling blocks to `body_out`.
 void emit_virtual_stage_nodes_cpp(
     const FuncScheduleSpec &spec,
@@ -62,21 +65,11 @@ void emit_virtual_stage_nodes_cpp(
     const std::vector<std::string> &func_cnames,
     const Target &target,
     std::ostringstream &body_out,
-    const std::function<std::string(const std::string &, const std::string &)> &resolve_hoist_var = {});
-
-// Walks outward from `anchor_var` in `cons`'s loop nest, stopping at the first enclosing
-// parallel/vectorized/GPU loop so allocation hoisting never introduces a cross-thread race.
-std::string resolve_legal_hoist_var_on_func(const Func &cons, const std::string &anchor_var);
-
-// Serializes `virtual_nodes` as a formatted JSON array field into `oss`.
-void write_virtual_nodes_json(std::ostream &oss, const std::vector<VirtualStageSpec> &nodes);
-
-// Parses a JSON array of virtual stage node objects into `VirtualStageSpec` entries.
-std::vector<VirtualStageSpec> parse_virtual_nodes_json(const std::vector<JsonValue> &arr);
+    const HoistVarResolver &resolve_hoist_var = {});
 
 }  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal
 }  // namespace Halide
 
-#endif  // HALIDE_PROFILE_GUIDED_SCHEDULE_GRAPH_H
+#endif  // HALIDE_PROFILE_GUIDED_VIRTUAL_NODES_H

@@ -1,7 +1,5 @@
 #include "GuardSynthesizer.h"
 
-#include "ScheduleNames.h"
-
 #include <algorithm>
 #include <map>
 #include <optional>
@@ -16,8 +14,6 @@ namespace Autoscheduler {
 namespace ProfileGuided {
 
 namespace {
-
-constexpr const char *kGuardJsonLabel = "GuardSynthesizer JSON";
 
 std::string escape_cpp_str(const std::string &s) {
     std::string out;
@@ -333,48 +329,6 @@ void emit_synthesized_guards_cpp(const FuncScheduleSpec &spec,
              << "        " << fc << ".specialize(pg_guard_cond);\n"
              << "    }\n"
              << "}\n";
-}
-
-void write_param_guards_json(std::ostream &oss, const std::vector<ParamGuardSpec> &guards) {
-    oss << "      \"param_guards\": [";
-    for (size_t i = 0; i < guards.size(); ++i) {
-        const ParamGuardSpec &pg = guards[i];
-        if (i > 0) oss << ", ";
-        oss << "{ \"kind\": \"" << param_guard_kind_name(pg.kind)
-            << "\", \"param_name\": \"" << json_escape(pg.param_name)
-            << "\", \"dim_index\": " << pg.dim_index
-            << ", \"min_val\": " << pg.min_val
-            << ", \"value\": " << pg.value << " }";
-    }
-    oss << "],\n";
-}
-
-std::vector<ParamGuardSpec> parse_param_guards_json(const std::vector<JsonValue> &arr) {
-    std::vector<ParamGuardSpec> out;
-    out.reserve(arr.size());
-    for (const JsonValue &v : arr) {
-        if (v.type != JsonType::Object) continue;
-        const auto &o = v.object_val;
-        ParamGuardSpec pg;
-        if (auto it = o.find("kind"); it != o.end() && it->second.type == JsonType::String) {
-            pg.kind = parse_enum_name(kParamGuardKindNames, it->second.str_val, /*accept_index=*/true)
-                          .value_or(ParamGuardKind::ScalarEq);
-        }
-        if (auto it = o.find("param_name"); it != o.end() && it->second.type == JsonType::String) {
-            pg.param_name = it->second.str_val;
-        }
-        json_read_int(o, "param_guard", "dim_index", 0, &pg.dim_index, kGuardJsonLabel);
-        int mv = 0;
-        int val = 1;
-        json_read_int(o, "param_guard", "min_val", -1048576, &mv, kGuardJsonLabel);
-        json_read_int(o, "param_guard", "value", -1048576, &val, kGuardJsonLabel);
-        pg.min_val = mv;
-        pg.value = val;
-        if (!pg.param_name.empty()) {
-            out.push_back(std::move(pg));
-        }
-    }
-    return out;
 }
 
 }  // namespace ProfileGuided

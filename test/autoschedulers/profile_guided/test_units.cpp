@@ -23,7 +23,6 @@
 #include "ScheduleCache.h"
 #include "ScheduleEmitter.h"
 #include "ScheduleExplainer.h"
-#include "ScheduleGraph.h"
 #include "ScheduleState.h"
 #include "ScheduleTree.h"
 #include "SearchPipeline.h"
@@ -34,6 +33,7 @@
 #include "Tiling.h"
 #include "TournamentSearch.h"
 #include "TuningConfig.h"
+#include "VirtualNodes.h"
 #include "WorkModel.h"
 #include "WorkerProtocol.h"
 
@@ -1773,7 +1773,7 @@ bool test_v2_five_modular_pillars() {
         PGAS_CHECK(box.size() >= 2 && box[1] == 3);
     }
 
-    // 2. Module 1 (`ScheduleGraph::SelfWrapRoot` privatized scatter histogram + JSON/C++ round-trip) &
+    // 2. Module 1 (`VirtualNodes` `SelfWrapRoot` privatized scatter histogram + JSON/C++ round-trip) &
     //    Module 5 (`GuardSynthesizer` conjunctive scalar + buffer-dim + stride collapse).
     {
         Var d("d"), x("x"), y("y"), b("b");
@@ -2174,7 +2174,7 @@ bool test_gpu_upsample_octave_cap_and_multistage_parallel_guard() {
     return true;
 }
 
-bool test_prefetch_root_only_isolated_helper_and_v2_json_migration() {
+bool test_prefetch_root_only_isolated_helper_and_v1_json_rejection() {
     const Target host_t = get_host_target();
     const HardwareProfile cpu_hw = HardwareProfile::probe_for_target(host_t);
     Var x("x"), y("y");
@@ -2264,67 +2264,21 @@ bool test_prefetch_root_only_isolated_helper_and_v2_json_migration() {
         PGAS_CHECK(res.succeeded);
     }
 
-    // 3. v1 JSON (`shared_stage_in` + `clone_in`) migrates cleanly into v2 `virtual_nodes`
-    // (`WrapEdge` + `SplitCone`) and survives v2 round-trip + C++ emission.
+    // 3. v1 JSON (`shared_stage_in` + `clone_in`) is rejected with a clear error rather than
+    // silently loading without its virtual nodes.
     {
         const std::string v1_json = R"({
   "format": "halide_pgas_schedule_tree",
   "version": 1,
-  "funcs": [
-    {
-      "func_index": 0,
-      "func_name": "p_in",
-      "placement": "ComputeInline",
-      "shared_stage_in": {
-        "enabled": true,
-        "consumer_func": "cons",
-        "compute_at_func": "cons",
-        "compute_at_var": "y",
-        "compute_with_peer_func": "p_peer",
-        "memory_type": "GPUShared",
-        "bx": 16,
-        "by": 1,
-        "vec_lanes": 4,
-        "align_modulus": 5,
-        "est_shared_bytes": 1024,
-        "stage_loads_in_registers": false
-      },
-      "clone_in": [
-        {
-          "consumer_func": "cons_b",
-          "anchor_func": "cons_b",
-          "compute_at_var": "y",
-          "store_at_var": "yo",
-          "hoist_storage": true,
-          "memory_type": "Auto",
-          "vec_lanes": 8,
-          "bx": 16,
-          "by": 16
-        }
-      ]
-    }
-  ]
+  "funcs": [ { "func_index": 0, "func_name": "p_in", "placement": "ComputeInline" } ]
 })";
-        ScheduleTree migrated = ScheduleTree::parse_json(v1_json);
-        PGAS_CHECK(migrated.funcs.size() == 1);
-        PGAS_CHECK(migrated.funcs[0].virtual_nodes.size() == 2);
-        const VirtualStageSpec &wrap_vn = migrated.funcs[0].virtual_nodes[0];
-        const VirtualStageSpec &clone_vn = migrated.funcs[0].virtual_nodes[1];
-        PGAS_CHECK(wrap_vn.kind == VirtualNodeKind::WrapEdge);
-        PGAS_CHECK(wrap_vn.anchor_func == "cons");
-        PGAS_CHECK(wrap_vn.compute_with_peer_func == "p_peer");
-        PGAS_CHECK(wrap_vn.by == 1);
-        PGAS_CHECK(wrap_vn.vec_lanes == 4);
-        PGAS_CHECK(clone_vn.kind == VirtualNodeKind::SplitCone);
-        PGAS_CHECK(clone_vn.hoist_storage);
-        PGAS_CHECK(clone_vn.store_at_var == "yo");
-
-        const std::string v2_json = migrated.to_json();
-        PGAS_CHECK(v2_json.find("\"version\": 2") != std::string::npos);
-        PGAS_CHECK(v2_json.find("\"shared_stage_in\"") == std::string::npos);
-        PGAS_CHECK(v2_json.find("\"clone_in\"") == std::string::npos);
-        ScheduleTree rt = ScheduleTree::parse_json(v2_json);
-        PGAS_CHECK(rt.structural_hash() == migrated.structural_hash());
+        std::string error;
+        try {
+            (void)ScheduleTree::parse_json(v1_json);
+        } catch (const Halide::Error &e) {
+            error = e.what();
+        }
+        PGAS_CHECK(error.find("version 1") != std::string::npos);
     }
 
     return true;
@@ -3313,6 +3267,19 @@ bool test_schedule_explainer() {
     PGAS_CHECK(contains(gpu_r, "Check: 48 threads per block is not a multiple of the 32-thread warp."));
     PGAS_CHECK(contains(gpu_tree.find_func("ex_table")->reason, "At root: 1024x512x8 float32 (16.0 MB, in GPU memory)"));
     PGAS_CHECK(gpu_tree.find_func("ex_table")->reason.find("last-level cache") == std::string::npos);
+
+    // Storage explanations follow what lowering applies: outputs keep their memory type, register
+    // caps apply only on CUDA, and `StoreInTile` places a buffer in tile registers.
+    ScheduleTree storage_tree = make_tree(64, 8);
+    FuncScheduleSpec *storage_out = storage_tree.find_func("ex_out");
+    storage_out->memory_type = MemoryType::Stack;
+    storage_out->gpu_max_registers = 64;
+    FuncScheduleSpec *storage_table = storage_tree.find_func("ex_table");
+    storage_table->target_directives.push_back({TargetDirectiveKind::StoreInTile, "", 0});
+    explain_schedule(storage_tree, dag, cpu_t, hw);
+    PGAS_CHECK(storage_out->reason.find("Kept on the stack") == std::string::npos);
+    PGAS_CHECK(storage_out->reason.find("registers per thread") == std::string::npos);
+    PGAS_CHECK(contains(storage_table->reason, "Held in hardware matrix tile registers."));
     return true;
 }
 
@@ -4806,7 +4773,7 @@ int main() {
         if (!test_gpu_upsample_octave_cap_and_multistage_parallel_guard()) {
             return 1;
         }
-        if (!test_prefetch_root_only_isolated_helper_and_v2_json_migration()) {
+        if (!test_prefetch_root_only_isolated_helper_and_v1_json_rejection()) {
             return 1;
         }
         if (!test_direct_producer_box_tlb_and_items_1_to_4()) {

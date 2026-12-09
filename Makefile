@@ -1596,7 +1596,7 @@ PGAS_INTERNAL_TEST_SRCS = \
 	$(SRC_DIR)/autoschedulers/profile_guided/ScheduleCache.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/ScheduleEmitter.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/ScheduleExplainer.cpp \
-	$(SRC_DIR)/autoschedulers/profile_guided/ScheduleGraph.cpp \
+	$(SRC_DIR)/autoschedulers/profile_guided/ScheduleIRUtils.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/ScheduleState.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/ScheduleTree.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/SearchPipeline.cpp \
@@ -1607,6 +1607,7 @@ PGAS_INTERNAL_TEST_SRCS = \
 	$(SRC_DIR)/autoschedulers/profile_guided/Tiling.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/TournamentSearch.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/TuningConfig.cpp \
+	$(SRC_DIR)/autoschedulers/profile_guided/VirtualNodes.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/WorkModel.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/WorkerPool.cpp
 

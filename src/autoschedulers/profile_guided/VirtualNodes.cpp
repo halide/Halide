@@ -1,0 +1,1165 @@
+#include "VirtualNodes.h"
+
+#include "ScheduleIRUtils.h"
+#include "ScheduleNames.h"
+
+#include <algorithm>
+#include <cctype>
+#include <sstream>
+#include <utility>
+
+namespace Halide {
+namespace Internal {
+namespace Autoscheduler {
+namespace ProfileGuided {
+
+namespace {
+
+// Minimum GPU threads per `SelfWrapRoot` wrapper block along `x`, and along the scatter dim of a
+// multi-D scatter.
+constexpr int kSelfWrapMinGpuThreads = 16;
+constexpr int kSelfWrapMinScatterThreads = 8;
+
+// Resolves `vn.consumer_funcs` (other than `self_name`) to non-extern Func handles, in order.
+std::vector<Func> resolve_consumer_targets(const VirtualStageSpec &vn,
+                                           const std::string &self_name,
+                                           const std::map<std::string, Func> &name_to_func) {
+    std::vector<Func> targets;
+    for (const std::string &cn : vn.consumer_funcs) {
+        if (cn == self_name) {
+            continue;
+        }
+        auto it = name_to_func.find(cn);
+        if (it != name_to_func.end() && !it->second.is_extern()) {
+            targets.push_back(it->second);
+        }
+    }
+    return targets;
+}
+
+// Resolves `vn.consumer_funcs` (other than `self_name`) to declared `.schedule.h` Func names.
+std::vector<std::string> resolve_consumer_cnames(const VirtualStageSpec &vn,
+                                                 const std::string &self_name,
+                                                 const std::map<std::string, size_t> &name_to_pos,
+                                                 const std::vector<std::string> &func_cnames) {
+    std::vector<std::string> cnames;
+    for (const std::string &cn : vn.consumer_funcs) {
+        if (cn == self_name) {
+            continue;
+        }
+        auto it = name_to_pos.find(cn);
+        if (it != name_to_pos.end() && !func_cnames[it->second].empty()) {
+            cnames.push_back(func_cnames[it->second]);
+        }
+    }
+    return cnames;
+}
+
+std::string sanitize_ident(const std::string &raw,
+                           const char *prefix,
+                           std::set<std::string> &used) {
+    std::string base;
+    for (char ch : raw) {
+        const unsigned char c = static_cast<unsigned char>(ch);
+        base.push_back((std::isalnum(c) || ch == '_') ? ch : '_');
+    }
+    if (base.empty() || std::isdigit(static_cast<unsigned char>(base[0])) || base[0] == '_') {
+        base = std::string(prefix) + "_" + base;
+    }
+    std::string cand = base;
+    int suffix = 1;
+    while (used.count(cand) > 0) {
+        cand = base + "_" + std::to_string(suffix++);
+    }
+    used.insert(cand);
+    return cand;
+}
+
+// Schedules a cooperative GPU or vectorized CPU wrapper `wrap` using `(bx, by, vec_lanes, align_modulus)`.
+// Objective: Coalesces 128-bit/256-bit global->shared/L1 loads across all active threads/lanes.
+// Side effects: Mutates `wrap` schedule in place.
+void schedule_wrapper_tiling(Func &wrap,
+                             const VirtualStageSpec &vn,
+                             const Target &target) {
+    const std::vector<Var> w_args = wrap.args();
+    if (!w_args.empty() && vn.align_modulus > 0) {
+        wrap.align_storage(w_args[0], vn.align_modulus);
+    }
+    for (const BoundExtentSpec &be : vn.bound_extents) {
+        for (const Var &wa : w_args) {
+            if (wa.name() == be.dim_var && be.extent > 0) {
+                wrap.bound_extent(wa, be.extent);
+            }
+        }
+    }
+
+    const int vec_w = (std::max)(1, vn.vec_lanes);
+    if (!target.has_gpu_feature()) {
+        if (vec_w >= 2 && !w_args.empty()) {
+            Var pxo("pg_vg_xo"), pxi("pg_vg_xi");
+            wrap.split(w_args[0], pxo, pxi, vec_w, TailStrategy::GuardWithIf)
+                .vectorize(pxi);
+        }
+        return;
+    }
+
+    if (w_args.size() == 1) {
+        const int b1 = (std::max)(2, vn.bx);
+        if (vec_w >= 2) {
+            Var pxo("pg_vg_xo"), pvec("pg_vg_xvec"), pxi("pg_vg_xi"), pv("pg_vg_xv");
+            wrap.split(w_args[0], pxo, pvec, b1 * vec_w, TailStrategy::GuardWithIf)
+                .split(pvec, pxi, pv, vec_w, TailStrategy::GuardWithIf)
+                .reorder(pv, pxo, pxi)
+                .vectorize(pv)
+                .gpu_threads(pxi);
+            if (vn.unroll_outer >= 2) {
+                wrap.unroll(pxo, vn.unroll_outer, TailStrategy::GuardWithIf);
+            }
+        } else {
+            Var pxo("pg_vg_xo"), pxi("pg_vg_xi");
+            wrap.split(w_args[0], pxo, pxi, b1, TailStrategy::GuardWithIf)
+                .reorder(pxo, pxi)
+                .gpu_threads(pxi);
+        }
+        return;
+    }
+
+    if (w_args.size() >= 2) {
+        const int bx = (std::max)(2, vn.bx);
+        const int by = (std::max)(1, vn.by);
+        Var pxo("pg_vg_xo"), pxi("pg_vg_xi"), pyo("pg_vg_yo"), pyi("pg_vg_yi");
+        std::vector<VarOrRVar> order;
+        if (vec_w >= 2) {
+            Var pvec("pg_vg_xvec"), pv("pg_vg_xv");
+            wrap.split(w_args[0], pxo, pvec, bx * vec_w, TailStrategy::GuardWithIf)
+                .split(pvec, pxi, pv, vec_w, TailStrategy::GuardWithIf);
+            if (by >= 2) {
+                wrap.split(w_args[1], pyo, pyi, by, TailStrategy::GuardWithIf);
+            }
+            order.emplace_back(pv);
+            for (size_t d = 2; d < w_args.size(); ++d) {
+                order.emplace_back(w_args[d]);
+            }
+            order.emplace_back(pxo);
+            if (by >= 2) {
+                order.emplace_back(pyo);
+            }
+            order.emplace_back(pxi);
+            order.emplace_back(by >= 2 ? pyi : w_args[1]);
+            wrap.reorder(order).vectorize(pv).gpu_threads(pxi).gpu_threads(by >= 2 ? pyi : w_args[1]);
+        } else {
+            wrap.split(w_args[0], pxo, pxi, bx, TailStrategy::GuardWithIf);
+            if (by >= 2) {
+                wrap.split(w_args[1], pyo, pyi, by, TailStrategy::GuardWithIf);
+            }
+            for (size_t d = 2; d < w_args.size(); ++d) {
+                order.emplace_back(w_args[d]);
+            }
+            order.emplace_back(pxo);
+            if (by >= 2) {
+                order.emplace_back(pyo);
+            }
+            order.emplace_back(pxi);
+            order.emplace_back(by >= 2 ? pyi : w_args[1]);
+            wrap.reorder(order).gpu_threads(pxi).gpu_threads(by >= 2 ? pyi : w_args[1]);
+        }
+    }
+}
+
+// Consumers that a `SelfWrapRoot` wrapper of `f` substitutes into: `vn.consumer_funcs`, or else
+// every Func that calls `f`. Explicit handles make `f.in(targets)` eagerly substitute `Call`
+// nodes even on `deep_copy`-cloned pipelines (where `follow_global_wrappers` is false).
+std::vector<Func> self_wrap_targets(const Func &f,
+                                    const VirtualStageSpec &vn,
+                                    const std::map<std::string, Func> &name_to_func) {
+    std::vector<Func> targets = resolve_consumer_targets(vn, f.name(), name_to_func);
+    if (targets.empty()) {
+        for (const auto &[cname, cfn] : name_to_func) {
+            if (cname == f.name() || cfn.is_extern() || !cfn.function().get_contents().defined()) {
+                continue;
+            }
+            const auto calls = find_direct_calls(cfn.function());
+            if (calls.count(f.name()) > 0) {
+                targets.push_back(cfn);
+            }
+        }
+    }
+    return targets;
+}
+
+// Spatially-pure multi-D scatter (`histogram(x, y, zi, c)`); `vn.reg_unroll_x` holds the scatter
+// dim and `vn.reg_unroll_y` the `x` tile. `x` and the scatter dim (by `vn.bx`) are split into
+// `GPUThread`s so `wrap` flushes contiguous `x` vectors while `f` executes shared-memory atomics
+// at `wrap`'s fused block loop `pg_sw_bz`.
+void apply_self_wrap_root_gpu_scatter(Func &f, Func &wrap, const VirtualStageSpec &vn) {
+    const std::vector<Var> w_args = wrap.args();
+    const int x_tile = (std::max)(1, vn.reg_unroll_y);
+    const int s_dim = vn.reg_unroll_x;
+    const int z_thr = (std::max)(kSelfWrapMinScatterThreads, vn.bx);
+    Var wxo("pg_sw_xo"), wxi("pg_sw_xi"), wzo("pg_sw_zo"), wzi("pg_sw_zi");
+    wrap.split(w_args[0], wxo, wxi, x_tile, TailStrategy::GuardWithIf)
+        .split(w_args[s_dim], wzo, wzi, z_thr, TailStrategy::GuardWithIf);
+    std::vector<Var> blk_vars = {wxo};
+    for (size_t d = 1; d < w_args.size(); ++d) {
+        if (static_cast<int>(d) == s_dim) {
+            continue;
+        }
+        if (d + 1 == w_args.size() && w_args.size() >= 4) {
+            continue;  // Keep trailing channel loop inside `pg_sw_bz`
+        }
+        blk_vars.push_back(w_args[d]);
+    }
+    Var cur_b = blk_vars[0];
+    for (size_t k = 1; k < blk_vars.size(); ++k) {
+        Var nxt("pg_sw_bz_" + std::to_string(k));
+        wrap.fuse(cur_b, blk_vars[k], nxt);
+        cur_b = nxt;
+    }
+    std::vector<VarOrRVar> word = {wxi, wzi, wzo};
+    if (w_args.size() >= 4 && s_dim != static_cast<int>(w_args.size()) - 1) {
+        word.emplace_back(w_args.back());
+    }
+    word.emplace_back(cur_b);
+    wrap.reorder(word).gpu_threads(wxi).gpu_threads(wzi).gpu_blocks(cur_b);
+    f.store_in(vn.memory_type != MemoryType::Auto ? vn.memory_type : MemoryType::GPUShared)
+        .compute_at(wrap, cur_b);
+}
+
+// GPU `SelfWrapRoot`: `wrap` runs `x` across a block's threads and the remaining dims across
+// blocks; `f` is computed per block in shared memory.
+void apply_self_wrap_root_gpu(Func &f, Func &wrap, const VirtualStageSpec &vn) {
+    const std::vector<Var> w_args = wrap.args();
+    const int vec_w = (std::max)(1, vn.vec_lanes);
+    const int threads = (std::max)(kSelfWrapMinGpuThreads, vn.bx);
+    Var wxo("pg_sw_xo"), wxi("pg_sw_xi");
+    if (vec_w >= 2) {
+        Var wxvec("pg_sw_xvec"), wxv("pg_sw_xv");
+        wrap.split(w_args[0], wxo, wxvec, threads * vec_w, TailStrategy::GuardWithIf)
+            .split(wxvec, wxi, wxv, vec_w, TailStrategy::GuardWithIf);
+        std::vector<VarOrRVar> word = {wxv, wxo, wxi};
+        for (size_t d = 1; d < w_args.size(); ++d) {
+            word.emplace_back(w_args[d]);
+        }
+        wrap.reorder(word).vectorize(wxv).gpu_threads(wxi);
+    } else {
+        wrap.split(w_args[0], wxo, wxi, threads, TailStrategy::GuardWithIf);
+        std::vector<VarOrRVar> word = {wxo, wxi};
+        for (size_t d = 1; d < w_args.size(); ++d) {
+            word.emplace_back(w_args[d]);
+        }
+        wrap.reorder(word).gpu_threads(wxi);
+    }
+
+    std::string blk_anchor_var;
+    if (w_args.size() == 1) {
+        wrap.gpu_blocks(wxo);
+        blk_anchor_var = wxo.name();
+    } else if (w_args.size() == 2) {
+        wrap.gpu_blocks(w_args[1]);
+        blk_anchor_var = w_args[1].name();
+    } else {
+        Var cur = w_args[1];
+        for (size_t d = 2; d < w_args.size(); ++d) {
+            Var nxt("pg_sw_bz_" + std::to_string(d));
+            wrap.fuse(cur, w_args[d], nxt);
+            cur = nxt;
+        }
+        wrap.gpu_blocks(cur);
+        blk_anchor_var = cur.name();
+    }
+
+    if (vn.memory_type != MemoryType::Auto) {
+        f.store_in(vn.memory_type);
+    } else {
+        f.store_in(MemoryType::GPUShared);
+    }
+    f.compute_at(wrap, Var(blk_anchor_var));
+}
+
+// CPU `SelfWrapRoot`: `wrap` is vectorized along `x` and parallel over its outermost dim; `f` is
+// computed per parallel iteration on the stack.
+void apply_self_wrap_root_cpu(Func &f, Func &wrap, const VirtualStageSpec &vn) {
+    const std::vector<Var> w_args = wrap.args();
+    const int vec_w = (std::max)(1, vn.vec_lanes);
+    Var wxo("pg_sw_xo"), wxi("pg_sw_xi");
+    if (vec_w >= 2) {
+        wrap.split(w_args[0], wxo, wxi, vec_w, TailStrategy::GuardWithIf)
+            .vectorize(wxi);
+    }
+    std::string par_anchor;
+    if (w_args.size() >= 2) {
+        const int strip = (std::max)(1, vn.by);
+        if (strip >= 2) {
+            Var wyo("pg_sw_yo"), wyi("pg_sw_yi");
+            wrap.split(w_args.back(), wyo, wyi, strip, TailStrategy::GuardWithIf)
+                .parallel(wyo);
+            par_anchor = wyi.name();
+        } else {
+            wrap.parallel(w_args.back());
+            par_anchor = w_args.back().name();
+        }
+    } else {
+        wrap.parallel(vec_w >= 2 ? wxo : w_args[0]);
+        par_anchor = (vec_w >= 2 ? wxo : w_args[0]).name();
+    }
+    f.store_in(vn.memory_type != MemoryType::Auto ? vn.memory_type : MemoryType::Stack);
+    f.compute_at(wrap, Var(par_anchor));
+    // Clear any outer `.parallel()` bindings placed on `f` when `f` was initially tiled as a root stage
+    // so `MemoryType::Stack` inside `wrap`'s parallel loop executes thread-locally without nested fork races.
+    if (f.function().has_pure_definition()) {
+        for (Dim &d : f.function().definition().schedule().dims()) {
+            if (d.for_type == ForType::Parallel) {
+                d.for_type = ForType::Serial;
+            }
+        }
+    }
+    for (int u_idx = 0; u_idx < static_cast<int>(f.function().updates().size()); ++u_idx) {
+        for (Dim &d : f.function().update(u_idx).schedule().dims()) {
+            if (d.for_type == ForType::Parallel) {
+                d.for_type = ForType::Serial;
+            }
+        }
+    }
+}
+
+// Applies a `SelfWrapRoot` privatized staging wrapper (`Func w = f.in(); w.compute_root();
+// f.store_in(Stack/GPUShared).compute_at(w, outer_var)`), keeping scatter/histogram updates
+// inside L1D or `GPUShared` and flushing coalesced vectors once to DRAM.
+void apply_self_wrap_root(Func &f,
+                          const VirtualStageSpec &vn,
+                          const std::map<std::string, Func> &name_to_func,
+                          const Target &target) {
+    if (f.is_extern() || f.args().empty()) {
+        return;
+    }
+    const std::vector<Func> targets = self_wrap_targets(f, vn, name_to_func);
+    if (targets.empty()) {
+        // In an isolated subpipeline where `f` itself is the output, `f` must remain `compute_root`.
+        return;
+    }
+
+    Func wrap = (targets.size() == 1) ? f.in(targets[0]) : f.in(targets);
+    wrap.compute_root();
+    const size_t n_args = wrap.args().size();
+    if (!target.has_gpu_feature()) {
+        apply_self_wrap_root_cpu(f, wrap, vn);
+    } else if (vn.reg_unroll_x >= 2 && static_cast<size_t>(vn.reg_unroll_x) < n_args && n_args >= 3) {
+        apply_self_wrap_root_gpu_scatter(f, wrap, vn);
+    } else {
+        apply_self_wrap_root_gpu(f, wrap, vn);
+    }
+}
+
+// Virtual nodes staged in GPU shared memory only apply on GPU targets, and `Stack` ones only on CPU.
+bool virtual_node_applies_to_target(const VirtualStageSpec &vn, const Target &target) {
+    const bool is_gpu_mem = (vn.memory_type == MemoryType::GPUShared ||
+                             vn.memory_type == MemoryType::GPUSharedAsync);
+    return !((is_gpu_mem && !target.has_gpu_feature()) ||
+             (vn.memory_type == MemoryType::Stack && target.has_gpu_feature()));
+}
+
+// Places wrapper or clone `w` at `anchor` per `vn` (`store_in`, `store_at`, `compute_at`, and,
+// when `allow_hoist`, a legal `hoist_storage`).
+void place_wrapper(Func &w, const Func &anchor, const VirtualStageSpec &vn, bool allow_hoist) {
+    if (vn.memory_type != MemoryType::Auto) {
+        w.store_in(vn.memory_type);
+    }
+    if (!vn.store_at_var.empty()) {
+        store_at_target(w, anchor, vn.store_at_var);
+    }
+    compute_at_target(w, anchor, vn.compute_at_var);
+    if (allow_hoist && vn.hoist_storage &&
+        vn.memory_type != MemoryType::Stack && vn.memory_type != MemoryType::Register) {
+        const std::string &hoist_base = vn.store_at_var.empty() ? vn.compute_at_var : vn.store_at_var;
+        const std::string hoist_v = resolve_legal_hoist_var(anchor, hoist_base);
+        if (!hoist_v.empty() && hoist_v != vn.compute_at_var) {
+            hoist_storage_target(w, anchor, hoist_v);
+        }
+    }
+}
+
+// Direct `GPUShared -> Register` wrapper on a producer already placed in `GPUShared`.
+void apply_register_wrapper(Func &f,
+                            const VirtualStageSpec &vn,
+                            const std::vector<Func> &targets,
+                            const Func &anchor,
+                            const Target &target) {
+    Func reg_w = targets.empty() ? f.in() : f.in(targets[0]);
+    const std::string &reg_var =
+        vn.reg_compute_at_var.empty() ? vn.compute_at_var : vn.reg_compute_at_var;
+    compute_at_target(reg_w, anchor, reg_var);
+    const auto rw_args = reg_w.args();
+    const int rvec = (std::max)(1, vn.reg_vec_lanes);
+    if (!target.has_gpu_feature() || rw_args.empty()) {
+        return;
+    }
+    reg_w.store_in(MemoryType::Register);
+    for (const BoundExtentSpec &be : vn.bound_extents) {
+        for (const Var &rwa : rw_args) {
+            if (rwa.name() == be.dim_var && be.extent >= 1) {
+                reg_w.bound_extent(rwa, be.extent);
+            }
+        }
+    }
+    if (rvec >= 2) {
+        Var rxo("pg_vgr_xo"), rxi("pg_vgr_xi");
+        reg_w.split(rw_args[0], rxo, rxi, rvec, TailStrategy::RoundUp)
+            .vectorize(rxi)
+            .unroll(rxo);
+    } else if (!vn.bound_extents.empty() && vn.bound_extents[0].extent >= 2) {
+        reg_w.unroll(rw_args[0]);
+    }
+    for (size_t d = 1; d < rw_args.size(); ++d) {
+        const bool has_be_unroll =
+            (d < vn.bound_extents.size() && vn.bound_extents[d].extent >= 2);
+        const bool has_y_unroll = (d == 1 && vn.reg_unroll_y >= 2);
+        if (has_be_unroll || has_y_unroll) {
+            reg_w.unroll(rw_args[d]);
+        }
+    }
+}
+
+// Second-level staging of a `WrapEdge` wrapper into registers (GPU) or a stack tile (CPU)
+// computed at `consumer`'s `reg_compute_at_var`.
+void apply_wrap_edge_register_stage(Func &wrap,
+                                    const VirtualStageSpec &vn,
+                                    const Func &consumer,
+                                    const Target &target) {
+    Func reg_w = wrap.in(consumer);
+    compute_at_target(reg_w, consumer, vn.reg_compute_at_var);
+    const auto rw_args = reg_w.args();
+    const int rvec = (std::max)(1, vn.reg_vec_lanes);
+    if (!target.has_gpu_feature()) {
+        reg_w.store_in(MemoryType::Stack);
+        if (!rw_args.empty() && rvec >= 2) {
+            Var rxo("pg_vgr_xo"), rxi("pg_vgr_xi");
+            reg_w.split(rw_args[0], rxo, rxi, rvec, TailStrategy::RoundUp).vectorize(rxi);
+        }
+        if (rw_args.size() >= 2 && vn.reg_unroll_y >= 2) {
+            reg_w.unroll(rw_args[1], vn.reg_unroll_y, TailStrategy::GuardWithIf);
+        }
+        return;
+    }
+    if (rw_args.empty()) {
+        return;
+    }
+    // Two-level GPUShared -> Register staging: pin all N-D extents to compile-time
+    // constants and store_in(MemoryType::Register) so Halide lowers to PTX registers
+    // without `.local` spills.
+    reg_w.store_in(MemoryType::Register);
+    auto reg_bound_for_dim = [&](size_t d) -> int {
+        if (d < vn.bound_extents.size() && vn.bound_extents[d].extent >= 1) {
+            return vn.bound_extents[d].extent;
+        }
+        if (d == 0) {
+            return rvec * (std::max)(1, vn.reg_unroll_x);
+        }
+        if (d == 1) {
+            return (std::max)(1, vn.reg_unroll_y);
+        }
+        return 1;
+    };
+    for (size_t d = 0; d < rw_args.size(); ++d) {
+        const int ext = reg_bound_for_dim(d);
+        if (!vn.bound_extents.empty() || d == 0 || (d == 1 && ext >= 2)) {
+            reg_w.bound_extent(rw_args[d], ext);
+        }
+    }
+    if (rvec >= 2) {
+        Var rxo("pg_vgr_xo"), rxi("pg_vgr_xi");
+        reg_w.split(rw_args[0], rxo, rxi, rvec, TailStrategy::RoundUp)
+            .vectorize(rxi)
+            .unroll(rxo);
+    } else if (reg_bound_for_dim(0) >= 2) {
+        reg_w.unroll(rw_args[0]);
+    }
+    for (size_t d = 1; d < rw_args.size(); ++d) {
+        if (reg_bound_for_dim(d) >= 2) {
+            reg_w.unroll(rw_args[d]);
+        }
+    }
+}
+
+// `WrapEdge`: `f.in(consumers)` (or `f.in()`) staged at the anchor consumer's `compute_at_var`.
+void apply_wrap_edge(Func &f,
+                     const FuncScheduleSpec &spec,
+                     const VirtualStageSpec &vn,
+                     const std::map<std::string, Func> &name_to_func,
+                     const Target &target) {
+    const std::string eff_anchor = vn.effective_anchor_func();
+    if (eff_anchor.empty() || vn.compute_at_var.empty()) {
+        return;
+    }
+    auto anc_it = name_to_func.find(eff_anchor);
+    if (anc_it == name_to_func.end() || anc_it->second.is_extern()) {
+        return;
+    }
+    const std::vector<Func> targets = resolve_consumer_targets(vn, spec.func_name, name_to_func);
+    if (!vn.consumer_funcs.empty() && targets.empty()) {
+        return;
+    }
+    if (vn.memory_type == MemoryType::Register && vn.stage_loads_in_registers &&
+        (targets.size() == 1 || vn.consumer_funcs.empty())) {
+        apply_register_wrapper(f, vn, targets, anc_it->second, target);
+        return;
+    }
+    Func wrap = targets.empty() ?
+                    f.in() :
+                    (targets.size() == 1 ? f.in(targets[0]) : f.in(targets));
+    place_wrapper(wrap, anc_it->second, vn, /*allow_hoist=*/!target.has_gpu_feature());
+    schedule_wrapper_tiling(wrap, vn, target);
+    if (!vn.compute_with_peer_func.empty() && vn.compute_with_peer_func != spec.func_name &&
+        targets.size() == 1 && !wrap.args().empty()) {
+        auto peer_it = name_to_func.find(vn.compute_with_peer_func);
+        if (peer_it != name_to_func.end() && !peer_it->second.is_extern()) {
+            Func peer_fn = peer_it->second;
+            Func peer_wrap = peer_fn.in(targets[0]);
+            wrap.compute_with(peer_wrap, Var("pg_vg_xi"));
+        }
+    }
+    if (vn.stage_loads_in_registers && !vn.reg_compute_at_var.empty() && targets.size() == 1) {
+        apply_wrap_edge_register_stage(wrap, vn, targets[0], target);
+    }
+}
+
+// `SplitCone`: schedules the pre-split `clone_in` handle `cl` at the anchor consumer.
+void apply_split_cone(Func &cl,
+                      const VirtualStageSpec &vn,
+                      const std::map<std::string, Func> &name_to_func,
+                      const Target &target) {
+    const std::string eff_anchor = vn.effective_anchor_func();
+    if (!cl.defined() || eff_anchor.empty() || vn.compute_at_var.empty()) {
+        return;
+    }
+    auto anc_it = name_to_func.find(eff_anchor);
+    if (anc_it == name_to_func.end() || anc_it->second.is_extern()) {
+        return;
+    }
+    place_wrapper(cl, anc_it->second, vn, /*allow_hoist=*/true);
+    schedule_wrapper_tiling(cl, vn, target);
+}
+
+// `FactorReduction`: overrides placement and storage of the rfactor intermediate `intm`.
+void apply_factor_reduction(Func &intm,
+                            const VirtualStageSpec &vn,
+                            const std::map<std::string, Func> &name_to_func) {
+    if (vn.memory_type != MemoryType::Auto) {
+        intm.store_in(vn.memory_type);
+    }
+    if (!vn.anchor_func.empty() && !vn.compute_at_var.empty()) {
+        auto anc_it = name_to_func.find(vn.anchor_func);
+        if (anc_it != name_to_func.end() && !anc_it->second.is_extern()) {
+            if (!vn.store_at_var.empty()) {
+                store_at_target(intm, anc_it->second, vn.store_at_var);
+            }
+            compute_at_target(intm, anc_it->second, vn.compute_at_var);
+        }
+    }
+    if (!intm.args().empty() && vn.align_modulus > 0) {
+        intm.align_storage(intm.args()[0], vn.align_modulus);
+    }
+}
+
+// `.schedule.h` text of `schedule_wrapper_tiling` applied to the wrapper or clone `wname`.
+void emit_wrapper_tiling_cpp(const std::string &wname,
+                             const VirtualStageSpec &vn,
+                             const Target &target,
+                             std::ostringstream &body_out) {
+    body_out << "    const auto pg_va = " << wname << ".args();\n";
+    if (vn.align_modulus > 0) {
+        body_out << "    if (!pg_va.empty()) { " << wname << ".align_storage(pg_va[0], "
+                 << vn.align_modulus << "); }\n";
+    }
+    const int vec_w = (std::max)(1, vn.vec_lanes);
+    if (!target.has_gpu_feature()) {
+        if (vec_w >= 2) {
+            body_out << "    if (!pg_va.empty()) {\n"
+                     << "        Var pg_vg_xo(\"pg_vg_xo\"), pg_vg_xi(\"pg_vg_xi\");\n"
+                     << "        " << wname << ".split(pg_va[0], pg_vg_xo, pg_vg_xi, " << vec_w
+                     << ", TailStrategy::GuardWithIf).vectorize(pg_vg_xi);\n"
+                     << "    }\n";
+        }
+        return;
+    }
+    const int bx = (std::max)(2, vn.bx);
+    const int by = (std::max)(1, vn.by);
+    if (vec_w >= 2) {
+        body_out << "    if (pg_va.size() == 1) {\n"
+                 << "        Var pg_vg_xo(\"pg_vg_xo\"), pg_vg_xvec(\"pg_vg_xvec\"), pg_vg_xi(\"pg_vg_xi\"), pg_vg_xv(\"pg_vg_xv\");\n"
+                 << "        " << wname << ".split(pg_va[0], pg_vg_xo, pg_vg_xvec, " << (bx * vec_w)
+                 << ", TailStrategy::GuardWithIf).split(pg_vg_xvec, pg_vg_xi, pg_vg_xv, " << vec_w
+                 << ", TailStrategy::GuardWithIf).reorder(pg_vg_xv, pg_vg_xo, pg_vg_xi).vectorize(pg_vg_xv).gpu_threads(pg_vg_xi);\n";
+        if (vn.unroll_outer >= 2) {
+            body_out << "        " << wname << ".unroll(pg_vg_xo, " << vn.unroll_outer << ", TailStrategy::GuardWithIf);\n";
+        }
+        body_out << "    } else if (pg_va.size() >= 2) {\n"
+                 << "        Var pg_vg_xo(\"pg_vg_xo\"), pg_vg_xvec(\"pg_vg_xvec\"), pg_vg_xi(\"pg_vg_xi\"), pg_vg_xv(\"pg_vg_xv\");\n"
+                 << "        " << wname << ".split(pg_va[0], pg_vg_xo, pg_vg_xvec, " << (bx * vec_w)
+                 << ", TailStrategy::GuardWithIf).split(pg_vg_xvec, pg_vg_xi, pg_vg_xv, " << vec_w
+                 << ", TailStrategy::GuardWithIf);\n";
+        if (by >= 2) {
+            body_out << "        Var pg_vg_yo(\"pg_vg_yo\"), pg_vg_yi(\"pg_vg_yi\");\n"
+                     << "        " << wname << ".split(pg_va[1], pg_vg_yo, pg_vg_yi, " << by
+                     << ", TailStrategy::GuardWithIf);\n";
+        }
+        body_out << "        std::vector<VarOrRVar> pg_vo = {pg_vg_xv};\n"
+                 << "        for (size_t pg_d = 2; pg_d < pg_va.size(); ++pg_d) { pg_vo.emplace_back(pg_va[pg_d]); }\n"
+                 << "        pg_vo.emplace_back(pg_vg_xo);\n";
+        if (by >= 2) {
+            body_out << "        pg_vo.emplace_back(pg_vg_yo);\n"
+                     << "        pg_vo.emplace_back(pg_vg_xi); pg_vo.emplace_back(pg_vg_yi);\n"
+                     << "        " << wname << ".reorder(pg_vo).vectorize(pg_vg_xv).gpu_threads(pg_vg_xi).gpu_threads(pg_vg_yi);\n";
+        } else {
+            body_out << "        pg_vo.emplace_back(pg_vg_xi); pg_vo.emplace_back(pg_va[1]);\n"
+                     << "        " << wname << ".reorder(pg_vo).vectorize(pg_vg_xv).gpu_threads(pg_vg_xi).gpu_threads(pg_va[1]);\n";
+        }
+        body_out << "    }\n";
+    } else {
+        body_out << "    if (pg_va.size() == 1) {\n"
+                 << "        Var pg_vg_xo(\"pg_vg_xo\"), pg_vg_xi(\"pg_vg_xi\");\n"
+                 << "        " << wname << ".split(pg_va[0], pg_vg_xo, pg_vg_xi, " << bx
+                 << ", TailStrategy::GuardWithIf).reorder(pg_vg_xo, pg_vg_xi).gpu_threads(pg_vg_xi);\n"
+                 << "    } else if (pg_va.size() >= 2) {\n"
+                 << "        Var pg_vg_xo(\"pg_vg_xo\"), pg_vg_xi(\"pg_vg_xi\");\n"
+                 << "        " << wname << ".split(pg_va[0], pg_vg_xo, pg_vg_xi, " << bx
+                 << ", TailStrategy::GuardWithIf);\n";
+        if (by >= 2) {
+            body_out << "        Var pg_vg_yo(\"pg_vg_yo\"), pg_vg_yi(\"pg_vg_yi\");\n"
+                     << "        " << wname << ".split(pg_va[1], pg_vg_yo, pg_vg_yi, " << by
+                     << ", TailStrategy::GuardWithIf);\n";
+        }
+        body_out << "        std::vector<VarOrRVar> pg_vo;\n"
+                 << "        for (size_t pg_d = 2; pg_d < pg_va.size(); ++pg_d) { pg_vo.emplace_back(pg_va[pg_d]); }\n"
+                 << "        pg_vo.emplace_back(pg_vg_xo);\n";
+        if (by >= 2) {
+            body_out << "        pg_vo.emplace_back(pg_vg_yo);\n"
+                     << "        pg_vo.emplace_back(pg_vg_xi); pg_vo.emplace_back(pg_vg_yi);\n"
+                     << "        " << wname << ".reorder(pg_vo).gpu_threads(pg_vg_xi).gpu_threads(pg_vg_yi);\n";
+        } else {
+            body_out << "        pg_vo.emplace_back(pg_vg_xi); pg_vo.emplace_back(pg_va[1]);\n"
+                     << "        " << wname << ".reorder(pg_vo).gpu_threads(pg_vg_xi).gpu_threads(pg_va[1]);\n";
+        }
+        body_out << "    }\n";
+    }
+}
+
+// `.schedule.h` text for `wname.compute_at(anc_c, var)` that decides at schedule-application
+// time whether `var` is a Var or an RVar of `anc_c`'s update stages.
+void emit_compute_at_rvar_probe_cpp(const std::string &wname,
+                                    const std::string &anc_c,
+                                    const std::string &var,
+                                    std::ostringstream &body_out) {
+    body_out << "    {\n"
+             << "        bool pg_is_rv = false;\n"
+             << "        for (int pg_u = 0; pg_u < " << anc_c << ".num_update_definitions(); ++pg_u) {\n"
+             << "            for (const auto &pg_d : " << anc_c << ".update(pg_u).get_schedule().dims()) {\n"
+             << "                if (pg_d.var == \"" << var << "\" || "
+             << "(pg_d.var.size() > " << (var.size() + 1)
+             << " && pg_d.var.substr(pg_d.var.size() - " << (var.size() + 1)
+             << ") == \"." << var << "\")) { pg_is_rv = pg_d.is_rvar(); }\n"
+             << "            }\n"
+             << "        }\n"
+             << "        if (pg_is_rv) { " << wname << ".compute_at(" << anc_c << ", RVar(\"" << var << "\")); }\n"
+             << "        else { " << wname << ".compute_at(" << anc_c << ", Var(\"" << var << "\")); }\n"
+             << "    }\n";
+}
+
+// `.schedule.h` text of the `store_in` / `store_at` part of `place_wrapper`.
+void emit_wrapper_storage_cpp(const std::string &wname,
+                              const std::string &anc_c,
+                              const VirtualStageSpec &vn,
+                              std::ostringstream &body_out) {
+    if (vn.memory_type != MemoryType::Auto) {
+        body_out << "    " << wname << ".store_in(" << memory_type_cpp(vn.memory_type) << ");\n";
+    }
+    if (!vn.store_at_var.empty()) {
+        if (vn.store_at_var == "__root") {
+            body_out << "    " << wname << ".store_root();\n";
+        } else {
+            body_out << "    " << wname << ".store_at(" << anc_c << ", Var(\"" << vn.store_at_var << "\"));\n";
+        }
+    }
+}
+
+// `.schedule.h` text of the `hoist_storage` part of `place_wrapper`.
+void emit_wrapper_hoist_cpp(const std::string &wname,
+                            const std::string &anc_c,
+                            const std::string &anchor_func,
+                            const VirtualStageSpec &vn,
+                            const HoistVarResolver &resolve_hoist_var,
+                            std::ostringstream &body_out) {
+    if (!vn.hoist_storage || vn.memory_type == MemoryType::Stack ||
+        vn.memory_type == MemoryType::Register || !resolve_hoist_var) {
+        return;
+    }
+    const std::string &hoist_base = vn.store_at_var.empty() ? vn.compute_at_var : vn.store_at_var;
+    const std::string hoist_v = resolve_hoist_var(anchor_func, hoist_base);
+    if (!hoist_v.empty() && hoist_v != vn.compute_at_var) {
+        body_out << "    " << wname << ".hoist_storage(" << anc_c << ", Var(\"" << hoist_v << "\"));\n";
+    }
+}
+
+// `.schedule.h` text of `apply_self_wrap_root_gpu_scatter`, inside `if (!pg_swa.empty()) {`.
+void emit_self_wrap_root_gpu_scatter_cpp(const std::string &fc, const VirtualStageSpec &vn, std::ostringstream &body_out) {
+    const int x_tile = (std::max)(1, vn.reg_unroll_y);
+    const int s_dim = vn.reg_unroll_x;
+    const int z_thr = (std::max)(kSelfWrapMinScatterThreads, vn.bx);
+    const std::string mt = memory_type_cpp(
+        vn.memory_type != MemoryType::Auto ? vn.memory_type : MemoryType::GPUShared);
+    body_out << "        if (pg_swa.size() >= 3 && " << s_dim << " < static_cast<int>(pg_swa.size())) {\n"
+             << "            Var pg_sw_xo(\"pg_sw_xo\"), pg_sw_xi(\"pg_sw_xi\"), pg_sw_zo(\"pg_sw_zo\"), pg_sw_zi(\"pg_sw_zi\");\n"
+             << "            pg_sw.split(pg_swa[0], pg_sw_xo, pg_sw_xi, " << x_tile << ", TailStrategy::GuardWithIf)\n"
+             << "                 .split(pg_swa[" << s_dim << "], pg_sw_zo, pg_sw_zi, " << z_thr << ", TailStrategy::GuardWithIf);\n"
+             << "            Var pg_cur = pg_sw_xo;\n"
+             << "            for (size_t pg_d = 1; pg_d < pg_swa.size(); ++pg_d) {\n"
+             << "                if (static_cast<int>(pg_d) == " << s_dim << " || (pg_d + 1 == pg_swa.size() && pg_swa.size() >= 4)) { continue; }\n"
+             << "                Var pg_nxt(\"pg_sw_bz_\" + std::to_string(pg_d));\n"
+             << "                pg_sw.fuse(pg_cur, pg_swa[pg_d], pg_nxt);\n"
+             << "                pg_cur = pg_nxt;\n"
+             << "            }\n"
+             << "            std::vector<VarOrRVar> pg_swo = {pg_sw_xi, pg_sw_zi, pg_sw_zo};\n"
+             << "            if (pg_swa.size() >= 4 && " << s_dim << " != static_cast<int>(pg_swa.size()) - 1) { pg_swo.emplace_back(pg_swa.back()); }\n"
+             << "            pg_swo.push_back(pg_cur);\n"
+             << "            pg_sw.reorder(pg_swo).gpu_threads(pg_sw_xi).gpu_threads(pg_sw_zi).gpu_blocks(pg_cur);\n"
+             << "            " << fc << ".store_in(" << mt << ").compute_at(pg_sw, pg_cur);\n"
+             << "        }\n";
+}
+
+// `.schedule.h` text of `apply_self_wrap_root_gpu`, inside `if (!pg_swa.empty()) {`.
+void emit_self_wrap_root_gpu_cpp(const std::string &fc, const VirtualStageSpec &vn, std::ostringstream &body_out) {
+    const int vec_w = (std::max)(1, vn.vec_lanes);
+    const int threads = (std::max)(kSelfWrapMinGpuThreads, vn.bx);
+    const std::string mt = memory_type_cpp(
+        vn.memory_type != MemoryType::Auto ? vn.memory_type : MemoryType::GPUShared);
+    if (vec_w >= 2) {
+        body_out << "        Var pg_sw_xo(\"pg_sw_xo\"), pg_sw_xvec(\"pg_sw_xvec\"), pg_sw_xi(\"pg_sw_xi\"), pg_sw_xv(\"pg_sw_xv\");\n"
+                 << "        pg_sw.split(pg_swa[0], pg_sw_xo, pg_sw_xvec, " << (threads * vec_w)
+                 << ", TailStrategy::GuardWithIf).split(pg_sw_xvec, pg_sw_xi, pg_sw_xv, " << vec_w
+                 << ", TailStrategy::GuardWithIf);\n"
+                 << "        std::vector<VarOrRVar> pg_swo = {pg_sw_xv, pg_sw_xo, pg_sw_xi};\n"
+                 << "        for (size_t pg_d = 1; pg_d < pg_swa.size(); ++pg_d) { pg_swo.emplace_back(pg_swa[pg_d]); }\n"
+                 << "        pg_sw.reorder(pg_swo).vectorize(pg_sw_xv).gpu_threads(pg_sw_xi);\n";
+    } else {
+        body_out << "        Var pg_sw_xo(\"pg_sw_xo\"), pg_sw_xi(\"pg_sw_xi\");\n"
+                 << "        pg_sw.split(pg_swa[0], pg_sw_xo, pg_sw_xi, " << threads
+                 << ", TailStrategy::GuardWithIf);\n"
+                 << "        std::vector<VarOrRVar> pg_swo = {pg_sw_xo, pg_sw_xi};\n"
+                 << "        for (size_t pg_d = 1; pg_d < pg_swa.size(); ++pg_d) { pg_swo.emplace_back(pg_swa[pg_d]); }\n"
+                 << "        pg_sw.reorder(pg_swo).gpu_threads(pg_sw_xi);\n";
+    }
+    body_out << "        if (pg_swa.size() == 1) {\n"
+             << "            pg_sw.gpu_blocks(pg_sw_xo);\n"
+             << "            " << fc << ".store_in(" << mt << ").compute_at(pg_sw, pg_sw_xo);\n"
+             << "        } else if (pg_swa.size() == 2) {\n"
+             << "            pg_sw.gpu_blocks(pg_swa[1]);\n"
+             << "            " << fc << ".store_in(" << mt << ").compute_at(pg_sw, pg_swa[1]);\n"
+             << "        } else {\n"
+             << "            Var pg_cur = pg_swa[1];\n"
+             << "            for (size_t pg_d = 2; pg_d < pg_swa.size(); ++pg_d) {\n"
+             << "                Var pg_nxt(\"pg_sw_bz_\" + std::to_string(pg_d));\n"
+             << "                pg_sw.fuse(pg_cur, pg_swa[pg_d], pg_nxt);\n"
+             << "                pg_cur = pg_nxt;\n"
+             << "            }\n"
+             << "            pg_sw.gpu_blocks(pg_cur);\n"
+             << "            " << fc << ".store_in(" << mt << ").compute_at(pg_sw, pg_cur);\n"
+             << "        }\n";
+}
+
+// `.schedule.h` text of `apply_self_wrap_root_cpu`, inside `if (!pg_swa.empty()) {`.
+void emit_self_wrap_root_cpu_cpp(const std::string &fc, const VirtualStageSpec &vn, std::ostringstream &body_out) {
+    const int vec_w = (std::max)(1, vn.vec_lanes);
+    const std::string mt = memory_type_cpp(
+        vn.memory_type != MemoryType::Auto ? vn.memory_type : MemoryType::Stack);
+    body_out << "        Var pg_sw_xo(\"pg_sw_xo\"), pg_sw_xi(\"pg_sw_xi\");\n";
+    if (vec_w >= 2) {
+        body_out << "        pg_sw.split(pg_swa[0], pg_sw_xo, pg_sw_xi, " << vec_w
+                 << ", TailStrategy::GuardWithIf).vectorize(pg_sw_xi);\n";
+    }
+    body_out << "        if (pg_swa.size() >= 2) {\n";
+    if (vn.by >= 2) {
+        body_out << "            Var pg_sw_yo(\"pg_sw_yo\"), pg_sw_yi(\"pg_sw_yi\");\n"
+                 << "            pg_sw.split(pg_swa.back(), pg_sw_yo, pg_sw_yi, " << vn.by
+                 << ", TailStrategy::GuardWithIf).parallel(pg_sw_yo);\n"
+                 << "            " << fc << ".store_in(" << mt << ").compute_at(pg_sw, pg_sw_yi);\n";
+    } else {
+        body_out << "            pg_sw.parallel(pg_swa.back());\n"
+                 << "            " << fc << ".store_in(" << mt << ").compute_at(pg_sw, pg_swa.back());\n";
+    }
+    body_out << "        } else {\n"
+             << "            Var pg_pv = " << (vec_w >= 2 ? "pg_sw_xo" : "pg_swa[0]") << ";\n"
+             << "            pg_sw.parallel(pg_pv);\n"
+             << "            " << fc << ".store_in(" << mt << ").compute_at(pg_sw, pg_pv);\n"
+             << "        }\n";
+}
+
+// `.schedule.h` text of `apply_self_wrap_root`.
+void emit_self_wrap_root_cpp(const FuncScheduleSpec &spec,
+                             const std::string &fc,
+                             const VirtualStageSpec &vn,
+                             const std::map<std::string, size_t> &name_to_pos,
+                             const std::vector<std::string> &func_cnames,
+                             const Target &target,
+                             std::ostringstream &body_out) {
+    const std::vector<std::string> sw_targets =
+        resolve_consumer_cnames(vn, spec.func_name, name_to_pos, func_cnames);
+    std::string in_call = ".in()";
+    if (sw_targets.size() == 1) {
+        in_call = ".in(" + sw_targets[0] + ")";
+    } else if (sw_targets.size() > 1) {
+        in_call = ".in({";
+        for (size_t ti = 0; ti < sw_targets.size(); ++ti) {
+            if (ti > 0) in_call += ", ";
+            in_call += sw_targets[ti];
+        }
+        in_call += "})";
+    }
+    body_out << "{\n"
+             << "    Func pg_sw = " << fc << in_call << ";\n"
+             << "    pg_sw.compute_root();\n"
+             << "    const auto pg_swa = pg_sw.args();\n"
+             << "    if (!pg_swa.empty()) {\n";
+    if (!target.has_gpu_feature()) {
+        emit_self_wrap_root_cpu_cpp(fc, vn, body_out);
+    } else if (vn.reg_unroll_x >= 2) {
+        emit_self_wrap_root_gpu_scatter_cpp(fc, vn, body_out);
+    } else {
+        emit_self_wrap_root_gpu_cpp(fc, vn, body_out);
+    }
+    body_out << "    }\n}\n";
+}
+
+// `.schedule.h` text of `apply_register_wrapper`.
+void emit_register_wrapper_cpp(const std::string &fc,
+                               const VirtualStageSpec &vn,
+                               const std::vector<std::string> &target_cnames,
+                               const std::string &anc_c,
+                               const Target &target,
+                               std::ostringstream &body_out) {
+    const std::string &reg_var =
+        vn.reg_compute_at_var.empty() ? vn.compute_at_var : vn.reg_compute_at_var;
+    const int rvec = (std::max)(1, vn.reg_vec_lanes);
+    body_out << "{\n"
+             << "    Func pg_vgr = " << fc << ".in("
+             << (target_cnames.size() == 1 ? target_cnames[0] : "") << ");\n";
+    emit_compute_at_rvar_probe_cpp("pg_vgr", anc_c, reg_var, body_out);
+    body_out << "    const auto pg_rva = pg_vgr.args();\n";
+    if (target.has_gpu_feature()) {
+        body_out << "    pg_vgr.store_in(MemoryType::Register);\n";
+        for (size_t d = 0; d < vn.bound_extents.size(); ++d) {
+            if (vn.bound_extents[d].extent >= 1) {
+                body_out << "    if (pg_rva.size() > " << d << ") { pg_vgr.bound_extent(pg_rva[" << d << "], "
+                         << vn.bound_extents[d].extent << "); }\n";
+            }
+        }
+        if (rvec >= 2) {
+            body_out << "    if (!pg_rva.empty()) {\n"
+                     << "        Var pg_vgr_xo(\"pg_vgr_xo\"), pg_vgr_xi(\"pg_vgr_xi\");\n"
+                     << "        pg_vgr.split(pg_rva[0], pg_vgr_xo, pg_vgr_xi, " << rvec
+                     << ", TailStrategy::RoundUp).vectorize(pg_vgr_xi).unroll(pg_vgr_xo);\n"
+                     << "    }\n";
+        } else if (!vn.bound_extents.empty() && vn.bound_extents[0].extent >= 2) {
+            body_out << "    if (!pg_rva.empty()) { pg_vgr.unroll(pg_rva[0]); }\n";
+        }
+        for (size_t d = 1; d < vn.bound_extents.size() || (d == 1 && vn.reg_unroll_y >= 2); ++d) {
+            const bool has_be_unroll =
+                (d < vn.bound_extents.size() && vn.bound_extents[d].extent >= 2);
+            const bool has_y_unroll = (d == 1 && vn.reg_unroll_y >= 2);
+            if (has_be_unroll || has_y_unroll) {
+                body_out << "    if (pg_rva.size() > " << d << ") { pg_vgr.unroll(pg_rva[" << d << "]); }\n";
+            }
+        }
+    }
+    body_out << "}\n";
+}
+
+// `.schedule.h` text of `apply_wrap_edge_register_stage`.
+void emit_wrap_edge_register_stage_cpp(const VirtualStageSpec &vn,
+                                       const std::string &consumer_c,
+                                       const Target &target,
+                                       std::ostringstream &body_out) {
+    const int rvec = (std::max)(1, vn.reg_vec_lanes);
+    body_out << "    {\n"
+             << "        Func pg_vgr = pg_vw.in(" << consumer_c << ");\n"
+             << "        pg_vgr.compute_at(" << consumer_c << ", Var(\"" << vn.reg_compute_at_var << "\"));\n"
+             << "        const auto pg_rva = pg_vgr.args();\n";
+    if (!target.has_gpu_feature()) {
+        body_out << "        pg_vgr.store_in(MemoryType::Stack);\n";
+        if (rvec >= 2) {
+            body_out << "        if (!pg_rva.empty()) { Var pg_vgr_xo(\"pg_vgr_xo\"), pg_vgr_xi(\"pg_vgr_xi\"); pg_vgr.split(pg_rva[0], pg_vgr_xo, pg_vgr_xi, "
+                     << rvec << ", TailStrategy::RoundUp).vectorize(pg_vgr_xi); }\n";
+        }
+        if (vn.reg_unroll_y >= 2) {
+            body_out << "        if (pg_rva.size() >= 2) { pg_vgr.unroll(pg_rva[1], " << vn.reg_unroll_y << ", TailStrategy::GuardWithIf); }\n";
+        }
+    } else if (rvec >= 2 || !vn.bound_extents.empty()) {
+        body_out << "        pg_vgr.store_in(MemoryType::Register);\n";
+        auto reg_bound_for_dim = [&](size_t d) -> int {
+            if (d < vn.bound_extents.size() && vn.bound_extents[d].extent >= 1) {
+                return vn.bound_extents[d].extent;
+            }
+            if (d == 0) {
+                return rvec * (std::max)(1, vn.reg_unroll_x);
+            }
+            if (d == 1) {
+                return (std::max)(1, vn.reg_unroll_y);
+            }
+            return 1;
+        };
+        for (size_t d = 0; d < vn.bound_extents.size() || d < 2; ++d) {
+            const int ext = reg_bound_for_dim(d);
+            if (!vn.bound_extents.empty() || d == 0 || (d == 1 && ext >= 2)) {
+                body_out << "        if (pg_rva.size() > " << d << ") { pg_vgr.bound_extent(pg_rva[" << d << "], " << ext << "); }\n";
+            }
+        }
+        if (rvec >= 2) {
+            body_out << "        if (!pg_rva.empty()) {\n"
+                     << "            Var pg_vgr_xo(\"pg_vgr_xo\"), pg_vgr_xi(\"pg_vgr_xi\");\n"
+                     << "            pg_vgr.split(pg_rva[0], pg_vgr_xo, pg_vgr_xi, " << rvec
+                     << ", TailStrategy::RoundUp).vectorize(pg_vgr_xi).unroll(pg_vgr_xo);\n"
+                     << "        }\n";
+        } else if (reg_bound_for_dim(0) >= 2) {
+            body_out << "        if (!pg_rva.empty()) { pg_vgr.unroll(pg_rva[0]); }\n";
+        }
+        const size_t max_d = (std::max)(size_t{2}, vn.bound_extents.size());
+        for (size_t d = 1; d < max_d; ++d) {
+            if (reg_bound_for_dim(d) >= 2) {
+                body_out << "        if (pg_rva.size() > " << d << ") { pg_vgr.unroll(pg_rva[" << d << "]); }\n";
+            }
+        }
+    }
+    body_out << "    }\n";
+}
+
+// `.schedule.h` text of `apply_wrap_edge`.
+void emit_wrap_edge_cpp(const FuncScheduleSpec &spec,
+                        const std::string &fc,
+                        const VirtualStageSpec &vn,
+                        const std::map<std::string, size_t> &name_to_pos,
+                        const std::vector<std::string> &func_cnames,
+                        const Target &target,
+                        const HoistVarResolver &resolve_hoist_var,
+                        std::ostringstream &body_out) {
+    const std::string eff_anchor = vn.effective_anchor_func();
+    auto anc_it = name_to_pos.find(eff_anchor);
+    if (anc_it == name_to_pos.end() || func_cnames[anc_it->second].empty() ||
+        vn.compute_at_var.empty()) {
+        return;
+    }
+    const std::vector<std::string> target_cnames =
+        resolve_consumer_cnames(vn, spec.func_name, name_to_pos, func_cnames);
+    if (!vn.consumer_funcs.empty() && target_cnames.empty()) {
+        return;
+    }
+    const std::string &anc_c = func_cnames[anc_it->second];
+    if (vn.memory_type == MemoryType::Register && vn.stage_loads_in_registers &&
+        (target_cnames.size() == 1 || vn.consumer_funcs.empty())) {
+        emit_register_wrapper_cpp(fc, vn, target_cnames, anc_c, target, body_out);
+        return;
+    }
+    body_out << "{\n    Func pg_vw = " << fc << ".in(";
+    if (target_cnames.size() == 1) {
+        body_out << target_cnames[0];
+    } else if (target_cnames.size() >= 2) {
+        body_out << "{";
+        for (size_t k = 0; k < target_cnames.size(); ++k) {
+            if (k > 0) body_out << ", ";
+            body_out << target_cnames[k];
+        }
+        body_out << "}";
+    }
+    body_out << ");\n";
+    emit_wrapper_storage_cpp("pg_vw", anc_c, vn, body_out);
+    emit_compute_at_rvar_probe_cpp("pg_vw", anc_c, vn.compute_at_var, body_out);
+    if (!target.has_gpu_feature()) {
+        emit_wrapper_hoist_cpp("pg_vw", anc_c, eff_anchor, vn, resolve_hoist_var, body_out);
+    }
+    emit_wrapper_tiling_cpp("pg_vw", vn, target, body_out);
+    if (!vn.compute_with_peer_func.empty() && vn.compute_with_peer_func != spec.func_name &&
+        target_cnames.size() == 1) {
+        auto peer_it = name_to_pos.find(vn.compute_with_peer_func);
+        if (peer_it != name_to_pos.end() && !func_cnames[peer_it->second].empty()) {
+            body_out << "    {\n"
+                     << "        Func pg_peer_vw = " << func_cnames[peer_it->second] << ".in(" << target_cnames[0] << ");\n"
+                     << "        pg_vw.compute_with(pg_peer_vw, Var(\"pg_vg_xi\"));\n"
+                     << "    }\n";
+        }
+    }
+    if (vn.stage_loads_in_registers && !vn.reg_compute_at_var.empty() && target_cnames.size() == 1) {
+        emit_wrap_edge_register_stage_cpp(vn, target_cnames[0], target, body_out);
+    }
+    body_out << "}\n";
+}
+
+// `.schedule.h` text of `apply_split_cone` for the clone declared as `cl_c`.
+void emit_split_cone_cpp(const std::string &cl_c,
+                         const VirtualStageSpec &vn,
+                         const std::map<std::string, size_t> &name_to_pos,
+                         const std::vector<std::string> &func_cnames,
+                         const Target &target,
+                         const HoistVarResolver &resolve_hoist_var,
+                         std::ostringstream &body_out) {
+    const std::string eff_anchor = vn.effective_anchor_func();
+    auto anc_it = name_to_pos.find(eff_anchor);
+    if (anc_it == name_to_pos.end() || func_cnames[anc_it->second].empty() ||
+        vn.compute_at_var.empty()) {
+        return;
+    }
+    const std::string &anc_c = func_cnames[anc_it->second];
+    body_out << "{\n";
+    emit_wrapper_storage_cpp(cl_c, anc_c, vn, body_out);
+    body_out << "    " << cl_c << ".compute_at(" << anc_c << ", Var(\"" << vn.compute_at_var << "\"));\n";
+    emit_wrapper_hoist_cpp(cl_c, anc_c, eff_anchor, vn, resolve_hoist_var, body_out);
+    emit_wrapper_tiling_cpp(cl_c, vn, target, body_out);
+    body_out << "}\n";
+}
+
+}  // namespace
+
+std::vector<std::vector<Func>> create_virtual_clone_handles(
+    const std::vector<FuncScheduleSpec> &funcs,
+    std::vector<Func> &idx_to_func,
+    const std::map<std::string, Func> &name_to_func) {
+    std::vector<std::vector<Func>> out(funcs.size());
+    for (size_t i = 0; i < funcs.size(); ++i) {
+        const FuncScheduleSpec &spec = funcs[i];
+        Func &f = idx_to_func[i];
+        if (spec.virtual_nodes.empty() || f.is_extern()) {
+            continue;
+        }
+        for (const VirtualStageSpec &vn : spec.virtual_nodes) {
+            if (vn.kind != VirtualNodeKind::SplitCone) {
+                out[i].emplace_back();
+                continue;
+            }
+            const std::vector<Func> targets = resolve_consumer_targets(vn, spec.func_name, name_to_func);
+            if (targets.empty() || vn.compute_at_var.empty()) {
+                out[i].emplace_back();
+                continue;
+            }
+            Func cl = (targets.size() == 1) ? f.clone_in(targets[0]) : f.clone_in(targets);
+            out[i].push_back(std::move(cl));
+        }
+    }
+    return out;
+}
+
+void apply_virtual_stage_nodes_to_pipeline(
+    Func &f,
+    const FuncScheduleSpec &spec,
+    std::vector<Func> &virtual_clone_handles,
+    std::map<int, Func> &rfactor_handles,
+    const std::map<std::string, Func> &name_to_func,
+    const Target &target) {
+    if (spec.virtual_nodes.empty() || f.is_extern()) {
+        return;
+    }
+
+    for (size_t vi = 0; vi < spec.virtual_nodes.size(); ++vi) {
+        const VirtualStageSpec &vn = spec.virtual_nodes[vi];
+        if (!virtual_node_applies_to_target(vn, target)) {
+            continue;
+        }
+
+        switch (vn.kind) {
+        case VirtualNodeKind::SelfWrapRoot:
+            apply_self_wrap_root(f, vn, name_to_func, target);
+            break;
+        case VirtualNodeKind::WrapEdge:
+            apply_wrap_edge(f, spec, vn, name_to_func, target);
+            break;
+        case VirtualNodeKind::SplitCone:
+            if (vi < virtual_clone_handles.size()) {
+                apply_split_cone(virtual_clone_handles[vi], vn, name_to_func, target);
+            }
+            break;
+        case VirtualNodeKind::FactorReduction: {
+            auto rf_it = rfactor_handles.find(vn.stage_index);
+            if (rf_it != rfactor_handles.end() && rf_it->second.defined()) {
+                apply_factor_reduction(rf_it->second, vn, name_to_func);
+            }
+            break;
+        }
+        }
+    }
+}
+
+std::vector<std::string> emit_virtual_clone_decls_cpp(
+    const FuncScheduleSpec &spec,
+    const std::string &fc,
+    bool is_extern,
+    const std::map<std::string, size_t> &name_to_pos,
+    const std::vector<std::string> &func_cnames,
+    std::set<std::string> &used_identifiers,
+    std::ostringstream &body_out) {
+    std::vector<std::string> cnames(spec.virtual_nodes.size());
+    if (is_extern || fc.empty()) {
+        return cnames;
+    }
+    for (size_t i = 0; i < spec.virtual_nodes.size(); ++i) {
+        const VirtualStageSpec &vn = spec.virtual_nodes[i];
+        if (vn.kind != VirtualNodeKind::SplitCone || vn.compute_at_var.empty()) {
+            continue;
+        }
+        const std::vector<std::string> target_cnames =
+            resolve_consumer_cnames(vn, spec.func_name, name_to_pos, func_cnames);
+        if (target_cnames.empty()) {
+            continue;
+        }
+        const std::string cl_c = sanitize_ident(fc + "_vclone", "pg_vcl", used_identifiers);
+        if (target_cnames.size() == 1) {
+            body_out << "Func " << cl_c << " = " << fc << ".clone_in(" << target_cnames[0] << ");\n";
+        } else {
+            body_out << "Func " << cl_c << " = " << fc << ".clone_in({";
+            for (size_t k = 0; k < target_cnames.size(); ++k) {
+                if (k > 0) body_out << ", ";
+                body_out << target_cnames[k];
+            }
+            body_out << "});\n";
+        }
+        cnames[i] = cl_c;
+    }
+    return cnames;
+}
+
+void emit_virtual_stage_nodes_cpp(
+    const FuncScheduleSpec &spec,
+    const std::string &fc,
+    bool is_extern,
+    const std::vector<std::string> &virtual_clone_cnames,
+    const std::map<std::string, size_t> &name_to_pos,
+    const std::vector<std::string> &func_cnames,
+    const Target &target,
+    std::ostringstream &body_out,
+    const HoistVarResolver &resolve_hoist_var) {
+    if (spec.virtual_nodes.empty() || is_extern || fc.empty()) {
+        return;
+    }
+
+    for (size_t vi = 0; vi < spec.virtual_nodes.size(); ++vi) {
+        const VirtualStageSpec &vn = spec.virtual_nodes[vi];
+        if (!virtual_node_applies_to_target(vn, target)) {
+            continue;
+        }
+        switch (vn.kind) {
+        case VirtualNodeKind::SelfWrapRoot:
+            emit_self_wrap_root_cpp(spec, fc, vn, name_to_pos, func_cnames, target, body_out);
+            break;
+        case VirtualNodeKind::WrapEdge:
+            emit_wrap_edge_cpp(spec, fc, vn, name_to_pos, func_cnames, target, resolve_hoist_var, body_out);
+            break;
+        case VirtualNodeKind::SplitCone:
+            if (vi < virtual_clone_cnames.size() && !virtual_clone_cnames[vi].empty()) {
+                emit_split_cone_cpp(virtual_clone_cnames[vi], vn, name_to_pos, func_cnames, target,
+                                    resolve_hoist_var, body_out);
+            }
+            break;
+        case VirtualNodeKind::FactorReduction:
+            break;
+        }
+    }
+}
+
+}  // namespace ProfileGuided
+}  // namespace Autoscheduler
+}  // namespace Internal
+}  // namespace Halide

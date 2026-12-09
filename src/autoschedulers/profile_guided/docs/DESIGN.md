@@ -539,12 +539,12 @@ capabilities:
   and automatically incorporates active configuration state into the SHA-256
   `ScheduleCache` key.
 
-### Decision 10: Five Orthogonal `>2x` Compiler Modules (`ScheduleGraph`, `Fusion`, `TensorTiler`, `IsoSearch`, `GuardSynthesizer`)
+### Decision 10: Five Orthogonal `>2x` Compiler Modules (`VirtualNodes`, `Fusion`, `TensorTiler`, `IsoSearch`, `GuardSynthesizer`)
 
 - **Choice**: Eliminate remaining structural expressiveness, partitioning,
   dimensionality, search-throughput, and symbolic-boundary ceilings via five
   self-contained, heuristic-free compiler modules:
-  1. **`ScheduleGraph` *(Recursive Virtual-Node Staging IR)***: Promotes
+  1. **`VirtualNodes` *(Recursive Virtual-Node Staging IR)***: Promotes
      `.in(v)` (`WrapEdge` and explicit-consumer `SelfWrapRoot` `f.in(consumers)`
      compatible with `deep_copy`-cloned pipelines, plus multi-hop `.in().in()`
      chains), `.clone_in(v)` (`SplitCone`, including vectorized L1 scanline
@@ -1262,14 +1262,18 @@ flowchart LR
 ### 4.6 Canonical `ScheduleTree` JSON Schema
 
 `ScheduleTree` serializes to and from self-describing RFC 8259 JSON
-(`version: 2`) for disk caching, worker IPC, and user-facing `schedule_in` /
-`schedule_out` files (preserving backward compatibility with v1 JSON and legacy
-text cache entries):
+(`version: 3`) for disk caching, worker IPC, and user-facing `schedule_in` /
+`schedule_out` files. Each struct's `visit_fields` list in `ScheduleTree.cpp`
+drives the writer, the reader, and `structural_hash` (estimate and explanation
+fields such as `est_*`, `tile_*`, and `reason` are serialized but not hashed).
+Missing fields keep their defaults; version 2 files (without `tile_extents`)
+still load, and version 1 files (`shared_stage_in` / `clone_in`) are rejected
+with an error. Abridged example:
 
 ```json
 {
   "format": "halide_pgas_schedule_tree",
-  "version": 2,
+  "version": 3,
   "funcs": [
     {
       "func_index": 1,
@@ -1326,7 +1330,7 @@ ______________________________________________________________________
 | **2. Hardware Model & Prober**           | `HardwareProfile.h/.cpp`, `HardwareModel.h/.cpp`, `JsonParser.h/.cpp`                                                                                                                                                                                                                   | Host auto-prober + declarative `HardwareCapabilities` (`ComputeUnitSpec` for SIMD, `dotprod`, `SME2`, `CUDA WMMA`, `x86 AMX`, `Metal simdgroup_matrix`; `AsyncCopySpec`; atomics), N-tier `MemoryHierarchy` (`Reg -> TileReg -> Stack/L1D/GPUShared -> L2 -> SLC/LLC -> DRAM`), and `CostModelParams` (decoupling `measured_dram_bw_gbps` from priors).                                          |
 | **3. Program Algebra & Fusion**          | `ProgramAlgebra.h/.cpp`, `Analyzer.h/.cpp`, `Fusion.h/.cpp`, `RecomputeOrStore.h/.cpp`, `ProxyTrace.h/.cpp`                                                                                                                                                                             | Target-free `StageAlgebra` (`IRMatcher`, `find_intrinsics`, `is_monotonic`, `solve_expression`, `prove_associativity`) and composable `AccessRelation` (`compose`/`unify`), pure `analyze_program_graph` separated from `partition_for_hardware`, producer-box query AST firewall, rule-based `Fusion` cuts, `RecomputeOrStore`, and proxy tracing.                                              |
 | **3b. Work & Group-and-Measure**         | `WorkModel.h/.cpp`, `GroupEval.h/.cpp`                                                                                                                                                                                                                                                  | Schedule-independent work, I/O and gather selectivity; fusion-group partitioning, startup `sustained_dram_bandwidth_gbps` / `sustained_stencil_gops` / `intermediate_alloc_ns_per_byte` / `gpu_kernel_launch_ns` probes, isolated group timing (`measure_group_profile_metrics`), and `work` / `time` / `group_additivity` experiments.                                                          |
-| **4. Schedule IR, Primitives & Tactics** | `ScheduleTree.h/.cpp`, `ScheduleGraph.h/.cpp`, `ScheduleState.h/.cpp`, `PrimitiveRewrites.h/.cpp`, `Tactics.h/.cpp`, `TensorTiler.h/.cpp`, `GuardSynthesizer.h/.cpp`, `Candidates.h/.cpp`, `Placement.h/.cpp`, `Tiling.h/.cpp`, `Reduction.h/.cpp`, `Legality.h/.cpp`, `Helpers.h/.cpp` | `ScheduleTree` (with extensible `TargetDirective`s including `SMEStreaming` & `VNNISplitStorage`), unified `ScheduleState` loop/footprint/`GPUShared`-arena oracle, Level-A lock-aware `PrimitiveRewrites`, Level-B hardware-parametric `Tactics` (`default_registry` & `cegar_registry`, including `MemoryType::Tile` WMMA/AMX/`simdgroup_matrix`), `TensorTiler`, and `Halide::Func` lowering. |
+| **4. Schedule IR, Primitives & Tactics** | `ScheduleTree.h/.cpp`, `VirtualNodes.h/.cpp`, `ScheduleIRUtils.h/.cpp`, `ScheduleState.h/.cpp`, `PrimitiveRewrites.h/.cpp`, `Tactics.h/.cpp`, `TensorTiler.h/.cpp`, `GuardSynthesizer.h/.cpp`, `Candidates.h/.cpp`, `Placement.h/.cpp`, `Tiling.h/.cpp`, `Reduction.h/.cpp`, `Legality.h/.cpp`, `Helpers.h/.cpp` | `ScheduleTree` (with extensible `TargetDirective`s including `SMEStreaming` & `VNNISplitStorage`), unified `ScheduleState` loop/footprint/`GPUShared`-arena oracle, Level-A lock-aware `PrimitiveRewrites`, Level-B hardware-parametric `Tactics` (`default_registry` & `cegar_registry`, including `MemoryType::Tile` WMMA/AMX/`simdgroup_matrix`), `TensorTiler`, and `Halide::Func` lowering. |
 | **5. Analytical Pruner**                 | `Pruner.h/.cpp`                                                                                                                                                                                                                                                                         | Implements L1D and `ScheduleState::SharedMemoryLivenessArena` `GPUShared` bounds (with transitive inline & `RVar`-sliced footprints), cluster-shared L2/SLC & memory caps, span-aware TLB guard, accumulator-aware register pressure caps, `+selfwrap`/`+sme2` diversity signatures, and `ScheduleState`-backed Roofline lower-bound ranking.                                                    |
 | **6. Candidate Runner**                  | `SandboxedRunner.h/.cpp`, `WorkerPool.h/.cpp`, `WorkerProtocol.h`, `worker_main.cpp`, `RemoteHook.h/.cpp`, `PipelineIO.h/.cpp`                                                                                                                                                          | Persistent parallel `halide_profile_guided_worker --serve` pool (Windows JobObjects, Linux `rlimit`, macOS `kqueue(EVFILT_PROC)` parent-exit cleanup & XNU `phys_footprint` cap, suspend-others-while-timing), RunGen-equivalent `Halide::Tools::benchmark` timing, profiler-incompatibility guard, `ProfilerScope` fallback, and `exec_hook` runner.                                            |
 | **7. Search Pipeline, Cache & Codegen**  | `SearchPipeline.h/.cpp`, `TournamentSearch.h/.cpp`, `EquivalenceVerifier.h/.cpp`, `IsoSearch.h/.cpp`, `SurrogateModel.h/.cpp`, `ScheduleCache.h/.cpp`, `Sha256Hasher.h/.cpp`, `ScheduleEmitter.h/.cpp`, `ScheduleExplainer.h/.cpp`                                                      | End-to-end 4-stage `SearchPipeline` (`SubgraphGroupScreenStage` -> `TacticalGroupMergeStage` -> `BottleneckCEGARStage` -> `GuardAndConfirmStage`), pre-lowering group-hash `MemoizedGroupEvaluator`, `ScheduleState`-backed `SurrogateModel` & `ScheduleExplainer`, `EquivalenceVerifier`, and SHA-256 JSON cache.                                                                               |
