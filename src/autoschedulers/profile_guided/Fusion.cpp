@@ -133,7 +133,7 @@ void solve_fusion_cuts(const Target &target,
 
     for (int i = num_nodes - 1; i >= 0; --i) {
         FuncNode &node = dag.nodes[i];
-        auto mark_cut = [&](const std::string &reason) {
+        auto mark_cut = [&](CutReason reason) {
             if (!node.is_structural_cut) {
                 node.is_structural_cut = true;
                 node.cut_reason = reason;
@@ -142,10 +142,10 @@ void solve_fusion_cuts(const Target &target,
 
         // 1. Hard semantic boundaries required by Halide's execution model.
         if (node.is_output) {
-            mark_cut("pipeline_output");
+            mark_cut(CutReason::PipelineOutput);
         }
         if (node.is_extern) {
-            mark_cut("extern_stage");
+            mark_cut(CutReason::ExternStage);
         }
         for (const StageAnalysis &sa : node.stages) {
             if (sa.has_scatter_store) {
@@ -199,17 +199,17 @@ void solve_fusion_cuts(const Target &target,
                     if (cons_ok) {
                         if (!cnode->is_structural_cut) {
                             cnode->is_structural_cut = true;
-                            cnode->cut_reason = "scatter_consumer_root";
+                            cnode->cut_reason = CutReason::ScatterConsumerRoot;
                         }
                     } else {
                         spatially_pure_scatter = false;
                     }
                 }
                 if (!spatially_pure_scatter) {
-                    mark_cut("histogram_scatter");
+                    mark_cut(CutReason::HistogramScatter);
                 }
             } else if (sa.has_sequential_self_dep && sa.pure_dims.empty()) {
-                mark_cut("sequential_recurrence");
+                mark_cut(CutReason::SequentialRecurrence);
             }
         }
 
@@ -276,17 +276,17 @@ void solve_fusion_cuts(const Target &target,
              is_slice_parallel_pyramid_node(dag, node, eff_threads, multiscale_l2_fit_bytes));
         if (slice_dims_collapsed_downstream) {
             node.has_slice_independent_pyramid = true;
-            mark_cut("slice_pyramid_sink");
+            mark_cut(CutReason::SlicePyramidSink);
         } else if (!is_gpu &&
                    distinct_nonzero_octaves >= tuning.func_graph.multiscale_min_pyramid_depth &&
                    node.pyramid_octave == 0 && node.root_bounds.size() >= 4 &&
                    has_downsample_octave_change && node.consumers.size() >= 2 &&
                    node.estimated_root_bytes > multiscale_l2_fit_bytes) {
-            mark_cut("multiscale_boundary");
+            mark_cut(CutReason::MultiscaleBoundary);
         }
 
         if (has_gather_consumer) {
-            mark_cut("data_dependent_gather");
+            mark_cut(CutReason::DataDependentGather);
         }
 
         // 4. Coarse sublinear brick sources (`decimation >= 4`, e.g., bilateral affine solver `line`).
@@ -303,7 +303,7 @@ void solve_fusion_cuts(const Target &target,
             }
             if (has_multistage_coarse_cone ||
                 (is_gpu && node.estimated_root_bytes >= tuning.func_graph.multiscale_min_cut_bytes)) {
-                mark_cut("coarse_upsample_source");
+                mark_cut(CutReason::CoarseUpsampleSource);
             }
         }
 
@@ -362,7 +362,7 @@ void solve_fusion_cuts(const Target &target,
                     node.estimated_root_bytes >= tuning.func_graph.multiscale_min_cut_bytes) {
                     gpu_upsample_chain_shared_bytes[i] = downstream_sh + my_sh_bytes;
                 } else {
-                    mark_cut("multiscale_boundary");
+                    mark_cut(CutReason::MultiscaleBoundary);
                     gpu_chain_min_octave[i] = node.pyramid_octave;
                 }
             } else if (!is_gpu && node.pyramid_octave >= 5 &&
@@ -372,7 +372,7 @@ void solve_fusion_cuts(const Target &target,
                 // Coarse pyramid apex (< 16 KB) at a scale boundary or fanout >= 2: compute once
                 // at root rather than per parallel strip, while keeping single-consumer same-octave
                 // helpers fused/inlined into their consumer's subgraph.
-                mark_cut("multiscale_boundary");
+                mark_cut(CutReason::MultiscaleBoundary);
             } else if (has_downsample_octave_change &&
                        node.consumers.size() >= 2 &&
                        node.pyramid_octave >= 1 &&
@@ -382,7 +382,7 @@ void solve_fusion_cuts(const Target &target,
                 // cut at root when reused by both finer Laplacian/alpha blend and coarser decimation,
                 // while leaving octave 0 (`gPyramid[0]`, `downsampled[0]`, `gray`) open for `clone_in`
                 // so 60-125 MB full-resolution buffers never hit DRAM.
-                mark_cut("multiscale_boundary");
+                mark_cut(CutReason::MultiscaleBoundary);
             }
         }
 
@@ -397,7 +397,7 @@ void solve_fusion_cuts(const Target &target,
                 if (const FuncNode *cnode = dag.find_node(cname)) {
                     if (cnode->estimated_root_points >=
                         ratio_min * (std::max)(int64_t{1}, node.estimated_root_points)) {
-                        mark_cut("tiny_invariant_table");
+                        mark_cut(CutReason::TinyInvariantTable);
                         break;
                     }
                 }
@@ -420,7 +420,7 @@ void solve_fusion_cuts(const Target &target,
             }
             if (max_rdom > tuning.func_graph.large_reduction_min_rdom_extent * 2 &&
                 node.consumers.size() >= 2) {
-                mark_cut("large_func_graph_partition");
+                mark_cut(CutReason::LargeFuncGraphPartition);
             }
         }
     }
@@ -545,7 +545,7 @@ void solve_fusion_cuts(const Target &target,
                 }
                 if (best_mid >= 0) {
                     dag.nodes[best_mid].is_structural_cut = true;
-                    dag.nodes[best_mid].cut_reason = "gpu_subgraph_partition";
+                    dag.nodes[best_mid].cut_reason = CutReason::GpuSubgraphPartition;
                     any_split = true;
                 }
             }

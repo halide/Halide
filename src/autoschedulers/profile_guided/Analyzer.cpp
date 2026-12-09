@@ -1562,7 +1562,7 @@ void partition_func_graph_into_subgraphs(const TuningConfig &tuning, FuncGraphIn
             owner_cut[i] = *consumer_cuts.begin();
         } else if (consumer_cuts.empty()) {
             node.is_structural_cut = true;
-            node.cut_reason = "isolated_sink";
+            node.cut_reason = CutReason::IsolatedSink;
             owner_cut[i] = i;
         } else {
             int64_t ops = 0;
@@ -1574,7 +1574,7 @@ void partition_func_graph_into_subgraphs(const TuningConfig &tuning, FuncGraphIn
                 owner_cut[i] = *consumer_cuts.rbegin();
             } else {
                 node.is_structural_cut = true;
-                node.cut_reason = "shared_across_subgraphs";
+                node.cut_reason = CutReason::SharedAcrossSubgraphs;
                 owner_cut[i] = i;
             }
         }
@@ -1617,6 +1617,42 @@ void partition_func_graph_into_subgraphs(const TuningConfig &tuning, FuncGraphIn
 }
 
 }  // namespace
+
+const char *to_string(CutReason r) {
+    switch (r) {
+    case CutReason::None:
+        return "";
+    case CutReason::PipelineOutput:
+        return "pipeline_output";
+    case CutReason::ExternStage:
+        return "extern_stage";
+    case CutReason::HistogramScatter:
+        return "histogram_scatter";
+    case CutReason::ScatterConsumerRoot:
+        return "scatter_consumer_root";
+    case CutReason::SequentialRecurrence:
+        return "sequential_recurrence";
+    case CutReason::SlicePyramidSink:
+        return "slice_pyramid_sink";
+    case CutReason::MultiscaleBoundary:
+        return "multiscale_boundary";
+    case CutReason::DataDependentGather:
+        return "data_dependent_gather";
+    case CutReason::CoarseUpsampleSource:
+        return "coarse_upsample_source";
+    case CutReason::TinyInvariantTable:
+        return "tiny_invariant_table";
+    case CutReason::LargeFuncGraphPartition:
+        return "large_func_graph_partition";
+    case CutReason::GpuSubgraphPartition:
+        return "gpu_subgraph_partition";
+    case CutReason::IsolatedSink:
+        return "isolated_sink";
+    case CutReason::SharedAcrossSubgraphs:
+        return "shared_across_subgraphs";
+    }
+    return "";
+}
 
 FuncGraphInfo analyze_program_graph(const Pipeline &pipeline,
                                     const FuncGraphTuningConfig &dtune) {
@@ -2478,7 +2514,7 @@ void partition_for_hardware(const Target &target,
     dag.subgraphs.clear();
     for (FuncNode &node : dag.nodes) {
         node.is_structural_cut = false;
-        node.cut_reason.clear();
+        node.cut_reason = CutReason::None;
         node.subgraph_id = 0;
         node.has_slice_independent_pyramid = false;
         node.prefer_inline = false;

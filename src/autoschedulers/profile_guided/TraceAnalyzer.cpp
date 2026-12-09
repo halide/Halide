@@ -1237,8 +1237,8 @@ void finalize_proxy_trace_summaries(const Pipeline &pipeline,
             continue;
         }
         const FuncTraceSummary &sum = sit->second;
-        const bool is_gather_lut = (node.cut_reason == "data_dependent_gather" ||
-                                    node.cut_reason == "histogram_scatter");
+        const bool is_gather_lut = (node.cut_reason == CutReason::DataDependentGather ||
+                                    node.cut_reason == CutReason::HistogramScatter);
         if ((!proxy_matches_full_scale && !is_gather_lut) ||
             sum.observed_extent.size() != node.root_bounds.size()) {
             continue;

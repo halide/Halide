@@ -1146,7 +1146,7 @@ bool test_extensions_1_to_5() {
         const FuncNode *gn = dag_up.find_node("coarse_grid");
         const FuncNode *un = dag_up.find_node("upsampled");
         PGAS_CHECK(gn != nullptr && un != nullptr);
-        PGAS_CHECK(gn->is_structural_cut && gn->cut_reason == "coarse_upsample_source");
+        PGAS_CHECK(gn->is_structural_cut && gn->cut_reason == CutReason::CoarseUpsampleSource);
         bool saw_upsample_edge = false;
         for (const EdgeFootprint &ef : un->incoming_edges) {
             if (ef.producer_name == "coarse_grid" && ef.is_upsample && ef.decimation_factor >= 8) {
@@ -1301,7 +1301,7 @@ bool test_five_universal_laws() {
         const FuncNode *g_n = dag_lut.find_node(g.name());
         const FuncNode *out_n = dag_lut.find_node(out.name());
         PGAS_CHECK(lut_n && f0_n && g_n && out_n);
-        PGAS_CHECK(lut_n->is_structural_cut && lut_n->cut_reason == "data_dependent_gather");
+        PGAS_CHECK(lut_n->is_structural_cut && lut_n->cut_reason == CutReason::DataDependentGather);
         PGAS_CHECK(!f0_n->is_structural_cut && !g_n->is_structural_cut);
         PGAS_CHECK(f0_n->subgraph_id == out_n->subgraph_id && g_n->subgraph_id == out_n->subgraph_id);
 
@@ -2620,7 +2620,7 @@ bool test_analyzer_cache_and_tournament() {
         }
         PGAS_CHECK(saw_gather);
         PGAS_CHECK(!sm->is_structural_cut);
-        PGAS_CHECK(hv_n->is_structural_cut && hv_n->cut_reason == "shared_across_subgraphs");
+        PGAS_CHECK(hv_n->is_structural_cut && hv_n->cut_reason == CutReason::SharedAcrossSubgraphs);
     }
 
     // 2. `ScheduleCache` persistence/corrupt-file tolerance, `Options::canonical_cache_string()`,
@@ -2841,7 +2841,7 @@ bool test_gpu_scatter_inlining_and_tiling_rules() {
         const FuncNode *bn = bg_dag.find_node(blurz.name());
         const FuncNode *hn = bg_dag.find_node(hist.name());
         PGAS_CHECK(bn && hn);
-        PGAS_CHECK(bn->is_structural_cut && bn->cut_reason == "scatter_consumer_root");
+        PGAS_CHECK(bn->is_structural_cut && bn->cut_reason == CutReason::ScatterConsumerRoot);
         PGAS_CHECK(!hn->is_structural_cut);
 
         // Single-producer `upx` upsample half-step must not produce a separate `multiscale_boundary` cut.

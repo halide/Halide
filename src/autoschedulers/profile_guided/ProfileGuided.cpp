@@ -153,7 +153,7 @@ void load_and_bind_input_schedule_json(const std::string &path,
 // Returns true when `dag` contains a `histogram_scatter` stage without explicit bounds/estimates whose root extent fell back to `default_spatial_extent`.
 bool needs_dynamic_proxy_trace(const FuncGraphInfo &dag, const FuncGraphTuningConfig &dag_tuning) {
     for (const FuncNode &fn : dag.nodes) {
-        if (fn.cut_reason != "histogram_scatter") {
+        if (fn.cut_reason != CutReason::HistogramScatter) {
             continue;
         }
         if (fn.has_explicit_bounds_or_estimates) {

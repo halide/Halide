@@ -179,7 +179,7 @@ void apply_gpu_root_tiling(FuncScheduleSpec &spec,
         bx /= 2;
     }
 
-    const bool scatter_consumer_root = (node.cut_reason == "scatter_consumer_root");
+    const bool scatter_consumer_root = (node.cut_reason == CutReason::ScatterConsumerRoot);
     if (scatter_consumer_root) {
         // Host a spatially-pure scatter producer (e.g. `histogram`) in `GPUShared` once per `(x, y)` CTA
         // by capping the CTA to <= 64-128 threads without `(cx, cy)` dilation and keeping outer `z` serial.

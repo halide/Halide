@@ -206,7 +206,7 @@ void dump_func_graph(std::ostream &o, const FuncGraphInfo &dag) {
         dump_dims(o, n.root_bounds);
         o << " points=" << n.estimated_root_points << " bytes=" << n.estimated_root_bytes << "\n";
         o << "  producers=" << join(n.producers) << " consumers=" << join(n.consumers) << "\n";
-        o << "  cut=" << b(n.is_structural_cut) << " cut_reason=\"" << n.cut_reason << "\" subgraph=" << n.subgraph_id
+        o << "  cut=" << b(n.is_structural_cut) << " cut_reason=\"" << to_string(n.cut_reason) << "\" subgraph=" << n.subgraph_id
           << " octave=" << n.pyramid_octave << " reuse_lane=" << n.preferred_reuse_lane_dim
           << " nonwrapper_rvar_producer=" << b(n.has_nonwrapper_rvar_producer) << "\n";
         o << "  align_q=" << n.align_quantum_x << "x" << n.align_quantum_y << " phase=" << join(n.phase_period_per_dim)
