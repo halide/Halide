@@ -219,6 +219,8 @@ struct FuncScheduleSpec {
     int unroll_factor = 1;
     uint64_t est_l1_bytes = 0;
     uint64_t est_l2_bytes = 0;
+    // Active TLB pages per tile, set by the Pruner; diagnostic only (written to JSON, never read
+    // back by the search).
     uint64_t est_tlb_pages = 0;
     double est_roofline_ns = 0.0;
 

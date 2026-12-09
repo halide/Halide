@@ -1570,6 +1570,7 @@ PGAS_INTERNAL_TEST_SRCS = \
 	$(SRC_DIR)/autoschedulers/common/ASLog.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/AlgebraUtils.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/Analyzer.cpp \
+	$(SRC_DIR)/autoschedulers/profile_guided/CandidateRanking.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/Candidates.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/DecisionLog.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/EquivalenceVerifier.cpp \
@@ -1589,6 +1590,9 @@ PGAS_INTERNAL_TEST_SRCS = \
 	$(SRC_DIR)/autoschedulers/profile_guided/ProgramAlgebra.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/ProxyTrace.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/Pruner.cpp \
+	$(SRC_DIR)/autoschedulers/profile_guided/PrunerCapacityRules.cpp \
+	$(SRC_DIR)/autoschedulers/profile_guided/PrunerFootprint.cpp \
+	$(SRC_DIR)/autoschedulers/profile_guided/PrunerRoofline.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/RecomputeOrStore.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/Reduction.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/RemoteHook.cpp \
@@ -1606,6 +1610,7 @@ PGAS_INTERNAL_TEST_SRCS = \
 	$(SRC_DIR)/autoschedulers/profile_guided/Tactics.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/TensorTiler.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/Tiling.cpp \
+	$(SRC_DIR)/autoschedulers/profile_guided/TlbRepair.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/TuningConfig.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/VirtualNodes.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/WorkModel.cpp \

@@ -1,0 +1,491 @@
+// Pruner candidate ranking: deduplication, diversity-aware top-k selection, and the
+// soft-bounded fallback when every candidate is pruned.
+
+#include "ASLog.h"
+#include "Candidates.h"
+#include "Pruner.h"
+#include "PrunerInternal.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <map>
+#include <sstream>
+#include <string>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+namespace Halide {
+namespace Internal {
+namespace Autoscheduler {
+namespace ProfileGuided {
+namespace {
+
+struct DiversitySignature {
+    std::string coarse_archetype;
+    std::string fine_signature;
+};
+
+struct SubgraphPlacementSummary {
+    int num_inline = 0;
+    int num_sliding_window = 0;
+    int num_tile_2d = 0;
+    int num_strip_1d = 0;
+    int num_internal_root = 0;
+    int num_gpu_shared = 0;
+    int num_shared_in = 0;
+    int num_async_in = 0;
+    int max_reg_unroll = 1;
+    bool has_rfactor = false;
+    bool has_atomic = false;
+    bool has_compute_with = false;
+    bool has_tensor_tile = false;
+    bool has_gpu_lanes = false;
+    bool has_self_wrap = false;
+    bool has_sme_streaming = false;
+    bool sink_has_2d_tile = false;
+    bool sink_has_unroll = false;
+    bool sink_has_inner_perm = false;
+};
+
+// Maps subgraph placement counts into a coarse strategy archetype name before RDom/fusion suffixes.
+std::string classify_base_coarse_archetype(const SubgraphPlacementSummary &s, bool is_gpu) {
+    if (is_gpu) {
+        if (s.num_gpu_shared > 0) {
+            return "gpu_shared_fused";
+        }
+        if (s.num_internal_root > 0) {
+            return "gpu_multi_kernel";
+        }
+        if (s.num_tile_2d + s.num_strip_1d + s.num_sliding_window > 0) {
+            return "gpu_local_fused";
+        }
+        if (s.num_inline > 0) {
+            return "gpu_inline_fused";
+        }
+        return s.sink_has_unroll ? "gpu_single_unrolled" : "gpu_single_base";
+    }
+
+    if (s.num_sliding_window > 0) {
+        return "cpu_sliding_window";
+    }
+    if (s.num_tile_2d > 0) {
+        return "cpu_tile_fused_2d";
+    }
+    if (s.num_strip_1d > 0) {
+        return "cpu_strip_fused_1d";
+    }
+    if (s.num_internal_root > 0) {
+        return "cpu_conservative_root";
+    }
+    if (s.num_inline > 0) {
+        return "cpu_all_inline";
+    }
+    if (s.sink_has_2d_tile) {
+        return s.sink_has_unroll ? "cpu_single_2d_unrolled" : "cpu_single_2d";
+    }
+    return "cpu_single_1d";
+}
+
+// Computes coarse strategy archetype and fine per-Func placement signature for diversity-aware
+// candidate selection. Pure function.
+DiversitySignature compute_diversity_signature(const ScheduleTree &candidate,
+                                               const FuncGraphInfo &dag,
+                                               const Subgraph &sg,
+                                               bool is_gpu) {
+    const std::unordered_set<int> cut_sinks(sg.root_cut_func_indices.begin(),
+                                            sg.root_cut_func_indices.end());
+    SubgraphPlacementSummary summary;
+    std::ostringstream fine;
+
+    for (int f_idx : sg.func_indices) {
+        if (f_idx < 0 || static_cast<size_t>(f_idx) >= dag.nodes.size()) {
+            continue;
+        }
+        const FuncNode &node = dag.nodes[f_idx];
+        const FuncScheduleSpec *spec = find_spec(candidate, node);
+        if (!spec) {
+            continue;
+        }
+
+        const bool is_sink = node.is_structural_cut || node.is_output ||
+                             cut_sinks.count(f_idx) || node.consumers.empty();
+
+        int wrap_mem = -1;
+        for (const VirtualStageSpec &vn : spec->virtual_nodes) {
+            if (vn.kind == VirtualNodeKind::WrapEdge) {
+                wrap_mem = static_cast<int>(vn.memory_type);
+                ++summary.num_shared_in;
+                if (vn.memory_type == MemoryType::GPUSharedAsync) {
+                    ++summary.num_async_in;
+                }
+                if (!vn.compute_with_peer_func.empty()) {
+                    summary.has_compute_with = true;
+                }
+            } else if (vn.kind == VirtualNodeKind::SelfWrapRoot) {
+                summary.has_self_wrap = true;
+            }
+        }
+        fine << static_cast<int>(spec->placement) << ':'
+             << static_cast<int>(spec->memory_type) << ':'
+             << (spec->fold_storage.has_value() ? 1 : 0) << ':'
+             << spec->unroll_factor << ':'
+             << (summary.has_self_wrap ? 1 : 0) << ':'
+             << wrap_mem << ';';
+
+        summary.max_reg_unroll = (std::max)(summary.max_reg_unroll, spec->unroll_factor);
+        if (!spec->compute_with_func.empty()) {
+            summary.has_compute_with = true;
+        }
+        if (!spec->tile_extents.empty()) {
+            summary.has_tensor_tile = true;
+        }
+        for (const auto &st : spec->stages) {
+            if (st.rfactor.enabled) {
+                summary.has_rfactor = true;
+            }
+            if (st.use_atomic) {
+                summary.has_atomic = true;
+            }
+            if (!st.sme_streaming_var.empty()) {
+                summary.has_sme_streaming = true;
+            }
+            for (const auto &lb : st.bindings) {
+                if (lb.annotation == LoopAnnotation::GPULane) {
+                    summary.has_gpu_lanes = true;
+                }
+            }
+        }
+        if (spec->memory_type == MemoryType::GPUShared) {
+            ++summary.num_gpu_shared;
+        }
+
+        if (is_sink) {
+            const auto [tx, ty] = infer_tile_xy(node, *spec);
+            (void)tx;
+            if (ty > 1) {
+                summary.sink_has_2d_tile = true;
+            }
+            if (spec->unroll_factor > 1) {
+                summary.sink_has_unroll = true;
+            }
+            if (node.root_bounds.size() >= 3 &&
+                !is_channel_hoisted_outside_spatial_tile(node, *spec, node.root_bounds[2].var)) {
+                summary.sink_has_inner_perm = true;
+            }
+            continue;
+        }
+
+        switch (spec->placement) {
+        case PlacementKind::ComputeInline:
+            ++summary.num_inline;
+            break;
+        case PlacementKind::StoreAtComputeAt:
+            ++summary.num_sliding_window;
+            break;
+        case PlacementKind::ComputeAt: {
+            const auto [tx, ty] = infer_tile_xy(node, *spec);
+            (void)tx;
+            if (ty > 1 || spec->memory_type == MemoryType::GPUShared) {
+                ++summary.num_tile_2d;
+            } else {
+                ++summary.num_strip_1d;
+            }
+            break;
+        }
+        case PlacementKind::ComputeRoot:
+            ++summary.num_internal_root;
+            break;
+        }
+    }
+
+    std::string coarse = classify_base_coarse_archetype(summary, is_gpu);
+    const bool is_all_root = (coarse == "cpu_conservative_root" || coarse == "gpu_multi_kernel");
+    if (summary.has_rfactor) {
+        coarse += "+rfactor";
+    } else if (summary.has_atomic) {
+        coarse += "+atomic";
+    }
+    if (!is_all_root) {
+        if (summary.num_async_in > 0) {
+            coarse += "+cp_async";
+        } else if (summary.num_shared_in > 0) {
+            coarse += "+sh_in";
+        }
+        if (summary.max_reg_unroll >= 4) {
+            coarse += "+reg2d";
+        }
+        if (summary.has_tensor_tile) {
+            coarse += summary.has_gpu_lanes ? "+tensor1w" : "+tensor";
+        } else if (summary.has_gpu_lanes) {
+            coarse += "+lanes";
+        }
+        if (summary.has_compute_with) {
+            coarse += "+cwith";
+        }
+        if (summary.sink_has_inner_perm) {
+            coarse += "+perm_in";
+        }
+    }
+
+    if (summary.has_self_wrap) {
+        coarse += "+selfwrap";
+    }
+    if (summary.has_sme_streaming) {
+        coarse += "+sme2";
+    }
+
+    fine << "|rf=" << (summary.has_rfactor ? 1 : 0)
+         << "|at=" << (summary.has_atomic ? 1 : 0)
+         << "|sw=" << (summary.has_self_wrap ? 1 : 0)
+         << "|sme2=" << (summary.has_sme_streaming ? 1 : 0)
+         << "|cw=" << (summary.has_compute_with ? 1 : 0)
+         << "|2d=" << (summary.sink_has_2d_tile ? 1 : 0);
+
+    return {coarse, fine.str()};
+}
+
+struct EvaluatedCandidate {
+    ScheduleTree tree;
+    uint64_t hash = 0;
+    double roofline_ns = 0.0;
+    DiversitySignature sig;
+};
+
+// Deduplicates input schedules by `structural_hash()`, preserving first-seen order.
+std::vector<ScheduleTree> deduplicate_candidates_by_hash(std::vector<ScheduleTree> candidates) {
+    std::vector<ScheduleTree> unique_inputs;
+    unique_inputs.reserve(candidates.size());
+    std::unordered_set<uint64_t> seen_hashes;
+    for (auto &cand : candidates) {
+        if (seen_hashes.insert(cand.structural_hash()).second) {
+            unique_inputs.push_back(std::move(cand));
+        }
+    }
+    return unique_inputs;
+}
+
+// Retains soft-bounded candidates (excluding `is_hard_reject` violations) plus a
+// baseline schedule when strict cache bounds prune every candidate in `subgraph_id`.
+std::vector<ScheduleTree> build_soft_bounded_fallback_candidates(
+    std::vector<ScheduleTree> &unique_inputs,
+    const FuncGraphInfo &dag,
+    const TraceReport &trace,
+    int subgraph_id,
+    const Target &target,
+    const HardwareProfile &hw,
+    int k,
+    uint64_t memory_limit_bytes,
+    const TuningConfig &tuning) {
+    aslog(1) << "ProfileGuided: strict cache bounds pruned all " << unique_inputs.size()
+             << " candidates in subgraph " << subgraph_id
+             << "; retaining top soft-bounded candidates + baseline.\n";
+
+    std::vector<std::pair<double, ScheduleTree>> soft_pool;
+    for (auto &cand : unique_inputs) {
+        const PruneDecision dec = evaluate_and_prune_subgraph(
+            cand, dag, trace, subgraph_id, target, hw, memory_limit_bytes, tuning);
+        if (!is_hard_reject(dec.reject_kind) &&
+            std::isfinite(dec.roofline_lower_bound_ns) &&
+            dec.roofline_lower_bound_ns > 0.0) {
+            soft_pool.emplace_back(dec.roofline_lower_bound_ns, std::move(cand));
+        }
+    }
+    std::sort(soft_pool.begin(), soft_pool.end(),
+              [](const auto &a, const auto &b) { return a.first < b.first; });
+
+    std::vector<ScheduleTree> fallback_out;
+    const int keep_soft = (std::min)((std::max)(1, k - 1), static_cast<int>(soft_pool.size()));
+    for (int i = 0; i < keep_soft; ++i) {
+        fallback_out.push_back(std::move(soft_pool[static_cast<size_t>(i)].second));
+    }
+
+    ScheduleTree baseline = generate_baseline_schedule(dag, target, hw, tuning);
+    if (!baseline.funcs.empty()) {
+        (void)evaluate_and_prune_subgraph(
+            baseline, dag, trace, subgraph_id, target, hw, memory_limit_bytes, tuning);
+    }
+    if (!baseline.funcs.empty() || fallback_out.empty()) {
+        fallback_out.push_back(std::move(baseline));
+    }
+    return fallback_out;
+}
+
+// Selects up to `k` indices from Roofline-sorted `feasible` across 3 passes (coarse archetype
+// representatives, fine placement signatures up to `k / 2`, then pure Roofline rank), ordering
+// fused archetypes ahead of multi-kernel `AllRoot` in Pass 1 so fast-compiling fused schedules
+// run first under tight profiling budgets.
+std::vector<size_t> select_diverse_top_k_indices(const std::vector<EvaluatedCandidate> &feasible,
+                                                 int k) {
+    std::vector<bool> picked(feasible.size(), false);
+    std::vector<size_t> selected_indices;
+    selected_indices.reserve(static_cast<size_t>(k));
+
+    std::unordered_set<std::string> seen_coarse;
+    for (size_t i = 0; i < feasible.size() && static_cast<int>(selected_indices.size()) < k; ++i) {
+        if (seen_coarse.insert(feasible[i].sig.coarse_archetype).second) {
+            picked[i] = true;
+            selected_indices.push_back(i);
+        }
+    }
+
+    const int fine_diversity_cap = (std::max)(static_cast<int>(selected_indices.size()), k / 2);
+    std::unordered_set<std::string> seen_fine;
+    for (size_t idx : selected_indices) {
+        seen_fine.insert(feasible[idx].sig.fine_signature);
+    }
+    for (size_t i = 0;
+         i < feasible.size() && static_cast<int>(selected_indices.size()) < fine_diversity_cap;
+         ++i) {
+        if (!picked[i] && seen_fine.insert(feasible[i].sig.fine_signature).second) {
+            picked[i] = true;
+            selected_indices.push_back(i);
+        }
+    }
+
+    for (size_t i = 0; i < feasible.size() && static_cast<int>(selected_indices.size()) < k; ++i) {
+        if (!picked[i]) {
+            picked[i] = true;
+            selected_indices.push_back(i);
+        }
+    }
+
+    const size_t num_pass1 = seen_coarse.size();
+    if (selected_indices.size() > num_pass1) {
+        std::sort(selected_indices.begin() + static_cast<std::ptrdiff_t>(num_pass1),
+                  selected_indices.end());
+    }
+    std::stable_sort(
+        selected_indices.begin(),
+        selected_indices.begin() + static_cast<std::ptrdiff_t>((std::min)(num_pass1, selected_indices.size())),
+        [&](size_t a, size_t b) {
+            const bool a_root = feasible[a].sig.coarse_archetype == "cpu_conservative_root" ||
+                                feasible[a].sig.coarse_archetype == "gpu_multi_kernel";
+            const bool b_root = feasible[b].sig.coarse_archetype == "cpu_conservative_root" ||
+                                feasible[b].sig.coarse_archetype == "gpu_multi_kernel";
+            if (a_root != b_root) {
+                return !a_root;
+            }
+            return feasible[a].roofline_ns < feasible[b].roofline_ns;
+        });
+
+    return selected_indices;
+}
+
+}  // namespace
+
+std::vector<ScheduleTree> filter_and_rank_candidates(std::vector<ScheduleTree> candidates,
+                                                     const FuncGraphInfo &dag,
+                                                     const TraceReport &trace,
+                                                     int subgraph_id,
+                                                     const Target &target,
+                                                     const HardwareProfile &hw,
+                                                     int keep_top_k,
+                                                     uint64_t memory_limit_bytes,
+                                                     const TuningConfig &tuning,
+                                                     SubgraphPruneStats *stats_out) {
+    const int k = (std::max)(1, keep_top_k);
+    Subgraph fallback_sg;
+    const Subgraph *sg = resolve_subgraph(dag, subgraph_id, &fallback_sg);
+
+    std::vector<ScheduleTree> unique_inputs = deduplicate_candidates_by_hash(std::move(candidates));
+    if (stats_out != nullptr) {
+        *stats_out = SubgraphPruneStats{};
+        stats_out->unique_count = static_cast<int>(unique_inputs.size());
+    }
+
+    std::vector<EvaluatedCandidate> feasible;
+    feasible.reserve(unique_inputs.size());
+    std::map<uint64_t, size_t> feasible_by_hash;
+
+    std::map<std::string, int> reject_hist;
+
+    const HardwareModel hw_model = HardwareModel::from_profile(target, hw, tuning);
+    for (auto &cand : unique_inputs) {
+        const PruneDecision dec = evaluate_and_prune_subgraph(
+            cand, dag, trace, subgraph_id, target, hw, memory_limit_bytes, tuning);
+
+        if (!dec.feasible) {
+            const std::string tag = dec.reject_reason.substr(0, dec.reject_reason.find(':'));
+            reject_hist[tag]++;
+            continue;
+        }
+
+        const uint64_t post_hash = cand.structural_hash();
+        const bool is_gpu = sg ? candidate_uses_gpu(cand, *sg, dag, hw_model) : hw_model.caps.is_gpu;
+        DiversitySignature sig = sg ?
+                                     compute_diversity_signature(cand, dag, *sg, is_gpu) :
+                                     DiversitySignature{"default", "default"};
+
+        const auto existing_it = feasible_by_hash.find(post_hash);
+        if (existing_it == feasible_by_hash.end()) {
+            feasible_by_hash[post_hash] = feasible.size();
+            feasible.push_back(EvaluatedCandidate{
+                std::move(cand), post_hash, dec.roofline_lower_bound_ns, std::move(sig)});
+        } else if (dec.roofline_lower_bound_ns < feasible[existing_it->second].roofline_ns) {
+            feasible[existing_it->second].tree = std::move(cand);
+            feasible[existing_it->second].roofline_ns = dec.roofline_lower_bound_ns;
+            feasible[existing_it->second].sig = std::move(sig);
+        }
+    }
+
+    for (const auto &[rtag, cnt] : reject_hist) {
+        aslog(2) << "ProfileGuided [Phase 2]: subgraph " << subgraph_id
+                 << " rejected " << cnt << " by " << rtag << "\n";
+    }
+    if (stats_out != nullptr) {
+        stats_out->feasible_count = static_cast<int>(feasible.size());
+        stats_out->reject_histogram = reject_hist;
+    }
+
+    if (feasible.empty()) {
+        if (stats_out != nullptr) {
+            stats_out->soft_fallback_used = true;
+        }
+        return build_soft_bounded_fallback_candidates(
+            unique_inputs, dag, trace, subgraph_id,
+            target, hw, k, memory_limit_bytes, tuning);
+    }
+
+    std::sort(feasible.begin(), feasible.end(),
+              [](const EvaluatedCandidate &a, const EvaluatedCandidate &b) {
+                  if (a.roofline_ns != b.roofline_ns) {
+                      return a.roofline_ns < b.roofline_ns;
+                  }
+                  return a.hash < b.hash;
+              });
+
+    if (static_cast<int>(feasible.size()) <= k) {
+        std::vector<ScheduleTree> all_kept;
+        all_kept.reserve(feasible.size());
+        for (auto &ec : feasible) {
+            if (stats_out != nullptr) {
+                stats_out->selected_archetypes.push_back(ec.sig.coarse_archetype);
+            }
+            all_kept.push_back(std::move(ec.tree));
+        }
+        return all_kept;
+    }
+
+    const std::vector<size_t> selected_indices = select_diverse_top_k_indices(feasible, k);
+    std::vector<ScheduleTree> result;
+    result.reserve(selected_indices.size());
+    for (size_t pos = 0; pos < selected_indices.size(); ++pos) {
+        const size_t idx = selected_indices[pos];
+        aslog(2) << "ProfileGuided [Phase 2]: subgraph " << subgraph_id << " cand #" << pos
+                 << " archetype=" << feasible[idx].sig.coarse_archetype
+                 << " roofline_ms=" << (feasible[idx].roofline_ns * 1e-6) << "\n";
+        if (stats_out != nullptr) {
+            stats_out->selected_archetypes.push_back(feasible[idx].sig.coarse_archetype);
+        }
+        result.push_back(std::move(feasible[idx].tree));
+    }
+    return result;
+}
+
+}  // namespace ProfileGuided
+}  // namespace Autoscheduler
+}  // namespace Internal
+}  // namespace Halide

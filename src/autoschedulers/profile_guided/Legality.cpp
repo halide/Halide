@@ -50,61 +50,53 @@ bool has_transitive_path(const FuncGraphInfo &dag, int src_idx, int dst_idx) {
     return false;
 }
 
+// Drops every bound in `bounds` on `node` smaller than the region Halide requires for `node`
+// at loop `at_var` of `site` (the union over every `site` stage that owns the loop). Read sites
+// in other Funcs nested inside `site` are not modeled, so their bounds are kept.
+void drop_bounds_not_covering_site(std::vector<BoundExtentSpec> &bounds,
+                                   const ScheduleTree &tree,
+                                   const FuncGraphInfo &dag,
+                                   const TraceReport *trace,
+                                   const FuncNode &node,
+                                   const std::string &site_func,
+                                   const std::string &at_var) {
+    const FuncNode *site = dag.find_node(site_func);
+    if (site == nullptr || site->topo_index < 0 ||
+        site->topo_index >= static_cast<int>(tree.funcs.size())) {
+        return;
+    }
+    const std::vector<int64_t> required =
+        required_producer_box_at(dag, trace, node, *site, tree.funcs[site->topo_index], at_var);
+    if (!required.empty()) {
+        drop_uncovering_bounds(bounds, node, required);
+    }
+}
+
 // `.bound_extent()` is attached at placement time from the footprint the placement rule assumed;
 // any later change to the anchor's loops (or a mis-modeled anchor box) leaves a bound that no longer
 // covers the region Halide requires at the compute_at site, which fails compilation. Re-derives the
 // required region from the final anchor loop nest and drops every bound smaller than it. Dropping a
-// bound never invalidates a schedule; it only removes a constant-extent hint.
+// bound never invalidates a schedule; it only removes a constant-extent hint. `WrapEdge`
+// register-staging bounds are checked the same way against their single consumer's loop
+// `reg_compute_at_var`, since stale ones fail `AllocationBoundsInference` inside GPU kernels.
 void drop_bounds_not_covering_compute_site(ScheduleTree &tree,
                                            const FuncGraphInfo &dag,
                                            const TraceReport *trace) {
     for (size_t i = 0; i < tree.funcs.size() && i < dag.nodes.size(); ++i) {
         FuncScheduleSpec &spec = tree.funcs[i];
-        if (spec.bound_extents.empty() || spec.compute_at_func.empty() ||
-            (spec.placement != PlacementKind::ComputeAt &&
-             spec.placement != PlacementKind::StoreAtComputeAt)) {
-            continue;
-        }
         const FuncNode &node = dag.nodes[i];
-        const FuncNode *anchor = dag.find_node(spec.compute_at_func);
-        if (anchor == nullptr || anchor->topo_index < 0 ||
-            anchor->topo_index >= static_cast<int>(tree.funcs.size())) {
-            continue;
+        if (!spec.bound_extents.empty() && !spec.compute_at_func.empty() &&
+            (spec.placement == PlacementKind::ComputeAt ||
+             spec.placement == PlacementKind::StoreAtComputeAt)) {
+            drop_bounds_not_covering_site(spec.bound_extents, tree, dag, trace, node,
+                                          spec.compute_at_func, spec.compute_at_var);
         }
-
-        // Union of the producer's required box over every anchor stage that owns the loop; read
-        // sites in other Funcs nested inside the anchor are not modeled, so their bounds are kept.
-        const std::vector<int64_t> required = required_producer_box_at(
-            dag, trace, node, *anchor, tree.funcs[anchor->topo_index], spec.compute_at_var);
-        if (!required.empty()) {
-            drop_uncovering_bounds(spec.bound_extents, node, required);
-        }
-    }
-
-    // Also validate `WrapEdge` register-staging `bound_extents` (`vn.bound_extents`) against the
-    // single consumer's final loop nest at `vn.reg_compute_at_var`, dropping stale bounds that
-    // could fail `AllocationBoundsInference` inside GPU kernels.
-    for (size_t i = 0; i < tree.funcs.size() && i < dag.nodes.size(); ++i) {
-        FuncScheduleSpec &spec = tree.funcs[i];
-        if (spec.virtual_nodes.empty()) {
-            continue;
-        }
-        const FuncNode &node = dag.nodes[i];
         for (VirtualStageSpec &vn : spec.virtual_nodes) {
-            if (vn.kind != VirtualNodeKind::WrapEdge || !vn.stage_loads_in_registers ||
-                vn.bound_extents.empty() || vn.consumer_funcs.size() != 1 ||
-                vn.reg_compute_at_var.empty()) {
-                continue;
-            }
-            const FuncNode *cons = dag.find_node(vn.consumer_funcs[0]);
-            if (cons == nullptr || cons->topo_index < 0 ||
-                cons->topo_index >= static_cast<int>(tree.funcs.size())) {
-                continue;
-            }
-            const std::vector<int64_t> required = required_producer_box_at(
-                dag, trace, node, *cons, tree.funcs[cons->topo_index], vn.reg_compute_at_var);
-            if (!required.empty()) {
-                drop_uncovering_bounds(vn.bound_extents, node, required);
+            if (vn.kind == VirtualNodeKind::WrapEdge && vn.stage_loads_in_registers &&
+                !vn.bound_extents.empty() && vn.consumer_funcs.size() == 1 &&
+                !vn.reg_compute_at_var.empty()) {
+                drop_bounds_not_covering_site(vn.bound_extents, tree, dag, trace, node,
+                                              vn.consumer_funcs[0], vn.reg_compute_at_var);
             }
         }
     }
@@ -125,6 +117,27 @@ bool is_eligible_for_compute_with(const FuncNode &node,
     return spec.placement == PlacementKind::ComputeRoot ||
            spec.placement == PlacementKind::ComputeAt ||
            spec.placement == PlacementKind::StoreAtComputeAt;
+}
+
+bool is_nested_placement(const FuncScheduleSpec &spec) {
+    return spec.placement == PlacementKind::ComputeAt ||
+           spec.placement == PlacementKind::StoreAtComputeAt;
+}
+
+// Returns true if `sa` and `sb` are both `ComputeRoot`, or both nested at the same
+// `(compute_at_func, compute_at_var)` loop.
+bool share_compute_site(const FuncScheduleSpec &sa, const FuncScheduleSpec &sb) {
+    if (sa.placement == PlacementKind::ComputeRoot && sb.placement == PlacementKind::ComputeRoot) {
+        return true;
+    }
+    return is_nested_placement(sa) && is_nested_placement(sb) &&
+           sa.compute_at_func == sb.compute_at_func &&
+           sa.compute_at_var == sb.compute_at_var;
+}
+
+// Returns true if two simulated loops have the same variable name, annotation, and RVar flag.
+bool same_loop_shape(const SimulatedLoop &a, const SimulatedLoop &b) {
+    return a.var == b.var && a.annotation == b.annotation && a.is_rvar == b.is_rvar;
 }
 
 // Returns true if `na` and `nb` read from at least one common producer Func.
@@ -165,13 +178,40 @@ bool have_identical_simulated_loops(const SimulatedStage &sim_a, const Simulated
         return false;
     }
     for (size_t k = 0; k < sim_a.inner_to_outer.size(); ++k) {
-        if (sim_a.inner_to_outer[k].var != sim_b.inner_to_outer[k].var ||
-            sim_a.inner_to_outer[k].annotation != sim_b.inner_to_outer[k].annotation ||
-            sim_a.inner_to_outer[k].is_rvar != sim_b.inner_to_outer[k].is_rvar) {
+        if (!same_loop_shape(sim_a.inner_to_outer[k], sim_b.inner_to_outer[k])) {
             return false;
         }
     }
     return true;
+}
+
+// Clears the storage directives (hoisting, async, memory type, layout, alignment, folding) that
+// an `is_output` or inlined Func cannot carry.
+void clear_storage_directives(FuncScheduleSpec &spec) {
+    spec.hoist_storage = false;
+    spec.async_producer = false;
+    spec.memory_type = MemoryType::Auto;
+    spec.storage_order.clear();
+    spec.align_dim_var.clear();
+    spec.align_modulus = 0;
+    spec.fold_storage = std::nullopt;
+}
+
+// Clears every loop, placement-site, storage, and `compute_with` directive that only a realized
+// Func can carry. Locks, guards, specializations, virtual nodes, and `est_*` annotations are kept.
+void clear_materialization_fields(FuncScheduleSpec &spec) {
+    spec.stages.clear();
+    spec.compute_at_func.clear();
+    spec.compute_at_var.clear();
+    spec.store_at_func.clear();
+    spec.store_at_var.clear();
+    spec.gpu_max_registers = 0;
+    clear_storage_directives(spec);
+    spec.compute_with_func.clear();
+    spec.compute_with_var.clear();
+    spec.tile_x = 1;
+    spec.tile_y = 1;
+    spec.unroll_factor = 1;
 }
 
 // Normalizes a Func's placement, storage layout, memory type, alignment, and folding
@@ -222,37 +262,14 @@ void normalize_func_placement_and_storage(int func_index,
                 kept_vns.push_back(std::move(vn));
             }
         }
-        spec.stages.clear();
-        spec.compute_at_func.clear();
-        spec.compute_at_var.clear();
-        spec.store_at_func.clear();
-        spec.store_at_var.clear();
-        spec.hoist_storage = false;
-        spec.async_producer = false;
-        spec.gpu_max_registers = 0;
-        spec.memory_type = MemoryType::Auto;
-        spec.storage_order.clear();
-        spec.align_dim_var.clear();
-        spec.align_modulus = 0;
-        spec.fold_storage = std::nullopt;
+        clear_materialization_fields(spec);
         spec.virtual_nodes = std::move(kept_vns);
-        spec.compute_with_func.clear();
-        spec.compute_with_var.clear();
-        spec.tile_x = 1;
-        spec.tile_y = 1;
-        spec.unroll_factor = 1;
         return;
     }
 
     // Output Funcs bind to caller-owned external buffers, so layout/storage mutations are forbidden.
     if (node.is_output) {
-        spec.hoist_storage = false;
-        spec.async_producer = false;
-        spec.memory_type = MemoryType::Auto;
-        spec.storage_order.clear();
-        spec.align_dim_var.clear();
-        spec.align_modulus = 0;
-        spec.fold_storage = std::nullopt;
+        clear_storage_directives(spec);
     }
 
     const HardwareCapabilities target_caps = HardwareCapabilities::from_target(target);
@@ -331,8 +348,7 @@ bool verify_lca_scope_and_sanitize_gpu_nesting(
     FuncScheduleSpec &spec,
     std::vector<ScopeEntry> &enclosing_prefix) {
     enclosing_prefix.clear();
-    if (spec.placement != PlacementKind::ComputeAt &&
-        spec.placement != PlacementKind::StoreAtComputeAt) {
+    if (!is_nested_placement(spec)) {
         return true;
     }
 
@@ -587,15 +603,7 @@ bool is_valid_compute_with_pair(const FuncGraphInfo &dag,
     if (sa.async_producer || sb.async_producer) {
         return false;
     }
-    const bool same_nested_compute_at =
-        (sa.placement == PlacementKind::ComputeAt || sa.placement == PlacementKind::StoreAtComputeAt) &&
-        (sb.placement == PlacementKind::ComputeAt || sb.placement == PlacementKind::StoreAtComputeAt) &&
-        sa.compute_at_func == sb.compute_at_func &&
-        sa.compute_at_var == sb.compute_at_var;
-    const bool same_placement =
-        (sa.placement == PlacementKind::ComputeRoot && sb.placement == PlacementKind::ComputeRoot) ||
-        same_nested_compute_at;
-    if (!same_placement || sa.stages.size() != 1 || sb.stages.size() != 1) {
+    if (!share_compute_site(sa, sb) || sa.stages.size() != 1 || sb.stages.size() != 1) {
         return false;
     }
 
@@ -614,15 +622,329 @@ bool is_valid_compute_with_pair(const FuncGraphInfo &dag,
         if (sim_a.inner_to_outer[k].var == sa.compute_with_var) {
             match_pos = k;
         }
-        if (match_pos >= 0) {
-            if (sim_a.inner_to_outer[k].var != sim_b.inner_to_outer[k].var ||
-                sim_a.inner_to_outer[k].annotation != sim_b.inner_to_outer[k].annotation ||
-                sim_a.inner_to_outer[k].is_rvar != sim_b.inner_to_outer[k].is_rvar) {
+        if (match_pos >= 0 && !same_loop_shape(sim_a.inner_to_outer[k], sim_b.inner_to_outer[k])) {
+            return false;
+        }
+    }
+    return match_pos >= 0;
+}
+
+// Read-only inputs shared by the per-Func directive checks of `apply_hardware_binding_and_legality`.
+struct DirectiveCheckContext {
+    const FuncGraphInfo &dag;
+    const TraceReport *trace;
+    const HardwareCapabilities &caps;
+    // Outer-to-inner scope path of every stage of every realized Func (empty for inlined/extern Funcs).
+    const std::vector<std::vector<std::vector<ScopeEntry>>> &stage_scopes;
+};
+
+// Returns true if any entry of any path in `paths` satisfies `pred`.
+template<typename Pred>
+bool scope_paths_contain(const std::vector<std::vector<ScopeEntry>> &paths, Pred pred) {
+    for (const auto &path : paths) {
+        for (const ScopeEntry &se : path) {
+            if (pred(se)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Returns true if `.async()` on Func `func_idx` meets Halide's `AsyncProducers` requirements: a
+// CPU-threaded target, a forward-folded (factor >= 2) `StoreAtComputeAt` ring without hoisting or
+// parallel loops, a single-stage single-valued Func, and no realized upstream producer nested
+// between `store_at` and `compute_at` (`bad_producer_nesting_error`).
+bool is_async_producer_legal(const DirectiveCheckContext &ctx, const ScheduleTree &tree, int func_idx) {
+    const FuncScheduleSpec &sa = tree.funcs[func_idx];
+    const FuncNode &node = ctx.dag.nodes[func_idx];
+    if (ctx.caps.is_gpu || !ctx.caps.supports_cpu_threads || sa.hoist_storage ||
+        sa.placement != PlacementKind::StoreAtComputeAt ||
+        !sa.fold_storage.has_value() || sa.fold_storage->factor < 2 || !sa.fold_storage->fold_forward ||
+        is_extern_func(node) || node.num_tuple_elements != 1 || num_func_stages(node) != 1) {
+        return false;
+    }
+    for (const StageScheduleSpec &st : sa.stages) {
+        for (const LoopBinding &lb : st.bindings) {
+            if (lb.annotation == LoopAnnotation::Parallel) {
                 return false;
             }
         }
     }
-    return match_pos >= 0;
+    std::vector<int> p_stack = {func_idx};
+    std::set<int> seen_up;
+    while (!p_stack.empty()) {
+        const int cur = p_stack.back();
+        p_stack.pop_back();
+        for (const std::string &up_name : ctx.dag.nodes[cur].producers) {
+            const FuncNode *up_n = ctx.dag.find_node(up_name);
+            if (!up_n || !seen_up.insert(up_n->topo_index).second) {
+                continue;
+            }
+            const FuncScheduleSpec &up_sp = tree.funcs[up_n->topo_index];
+            if (up_sp.placement == PlacementKind::ComputeInline) {
+                p_stack.push_back(up_n->topo_index);
+            } else if (up_sp.placement != PlacementKind::ComputeRoot &&
+                       !(up_sp.async_producer &&
+                         up_sp.placement == PlacementKind::StoreAtComputeAt &&
+                         up_sp.store_at_func == sa.store_at_func &&
+                         up_sp.store_at_var == sa.store_at_var)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// Keeps only the prefetches of Func `func_idx` that target a realized `ComputeRoot` Func with a
+// positive offset and whose `at`/`from` loops both exist. Prefetches are dropped entirely on GPU
+// and off `ComputeRoot`: inside a `ComputeAt` stage without its own outer row loop they widen the
+// enclosing symbolic bounds into a multi-thousand-row inner prefetch loop.
+void prune_illegal_prefetches(const DirectiveCheckContext &ctx, ScheduleTree &tree, int func_idx) {
+    FuncScheduleSpec &sa = tree.funcs[func_idx];
+    for (StageScheduleSpec &st : sa.stages) {
+        if (st.prefetches.empty()) {
+            continue;
+        }
+        if (ctx.caps.is_gpu || sa.placement != PlacementKind::ComputeRoot) {
+            st.prefetches.clear();
+            continue;
+        }
+        SimulatedStage sim = simulate_stage_loops(ctx.dag.nodes[func_idx], ctx.trace, st);
+        std::vector<PrefetchSpec> kept_pf;
+        for (const PrefetchSpec &pf : st.prefetches) {
+            const FuncNode *tn = ctx.dag.find_node(pf.target_func);
+            if (!tn || is_extern_func(*tn) || pf.offset < 1 ||
+                tree.funcs[tn->topo_index].placement != PlacementKind::ComputeRoot) {
+                continue;
+            }
+            bool has_at = false;
+            bool has_from = false;
+            for (const SimulatedLoop &sl : sim.inner_to_outer) {
+                if (sl.var == pf.at_var) {
+                    has_at = true;
+                }
+                if (sl.var == pf.from_var) {
+                    has_from = true;
+                }
+            }
+            if (has_at && has_from) {
+                kept_pf.push_back(pf);
+            }
+        }
+        st.prefetches = std::move(kept_pf);
+    }
+}
+
+// Drops `.specialize()` and parameter guards on Func `func_idx` when it uses `compute_with`, when
+// any Func in `tree` is `.async()`, or on DAGs with more than 3 subgraphs.
+void suppress_unsafe_specializations(const DirectiveCheckContext &ctx, ScheduleTree &tree, int func_idx) {
+    FuncScheduleSpec &sa = tree.funcs[func_idx];
+    if (sa.specializations.empty() && sa.param_guards.empty()) {
+        return;
+    }
+    const bool any_async = std::any_of(tree.funcs.begin(), tree.funcs.end(),
+                                       [](const FuncScheduleSpec &f) { return f.async_producer; });
+    if (!sa.compute_with_func.empty() || ctx.dag.subgraphs.size() > 3 || any_async) {
+        sa.specializations.clear();
+        sa.param_guards.clear();
+    }
+}
+
+// Returns true if loop `at_var` of realized Func `anc_name` can host a virtual node: on CPU it must
+// sit outside every vectorized loop; on GPU it must sit inside a `GPUBlock` loop and (unless
+// `allow_gpu_thread`) outside every `GPUThread`/`GPULane` loop.
+bool is_valid_anchor_scope(const DirectiveCheckContext &ctx,
+                           const ScheduleTree &tree,
+                           const std::string &anc_name,
+                           const std::string &at_var,
+                           bool allow_gpu_thread) {
+    const FuncNode *anc_n = ctx.dag.find_node(anc_name);
+    if (!anc_n || is_extern_func(*anc_n) ||
+        tree.funcs[anc_n->topo_index].placement == PlacementKind::ComputeInline) {
+        return false;
+    }
+    const bool is_gpu = ctx.caps.is_gpu;
+    for (const auto &spath : ctx.stage_scopes[anc_n->topo_index]) {
+        bool seen_outer = !is_gpu;
+        bool seen_inner_vec_or_thread = false;
+        for (const ScopeEntry &se : spath) {
+            if (is_gpu && se.annotation == LoopAnnotation::GPUBlock) {
+                seen_outer = true;
+            }
+            if ((!allow_gpu_thread && is_gpu &&
+                 (se.annotation == LoopAnnotation::GPUThread ||
+                  se.annotation == LoopAnnotation::GPULane)) ||
+                (!is_gpu && se.annotation == LoopAnnotation::Vectorize)) {
+                seen_inner_vec_or_thread = true;
+            }
+            if (se.func_name == anc_n->name && se.var_name == at_var &&
+                seen_outer && !seen_inner_vec_or_thread) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Returns true if every consumer of `WrapEdge` `vn` on Func `func_idx` is a realized, non-extern
+// Func other than `func_idx` that (when the wrapper is anchored on an outer Func) is nested inside
+// `(eff_anchor, vn.compute_at_var)`. Sets `*single_cons` to the last consumer checked.
+bool consumers_nested_in_anchor(const DirectiveCheckContext &ctx,
+                                const ScheduleTree &tree,
+                                int func_idx,
+                                const VirtualStageSpec &vn,
+                                const std::string &eff_anchor,
+                                const FuncNode **single_cons) {
+    for (const std::string &cn : vn.consumer_funcs) {
+        const FuncNode *cn_node = ctx.dag.find_node(cn);
+        if (!cn_node || cn_node->topo_index == func_idx || is_extern_func(*cn_node) ||
+            tree.funcs[cn_node->topo_index].placement == PlacementKind::ComputeInline) {
+            return false;
+        }
+        if (eff_anchor != cn_node->name &&
+            !scope_paths_contain(ctx.stage_scopes[cn_node->topo_index], [&](const ScopeEntry &se) {
+                return se.func_name == eff_anchor && se.var_name == vn.compute_at_var;
+            })) {
+            return false;
+        }
+        *single_cons = cn_node;
+    }
+    return true;
+}
+
+// Returns true if register-staging `WrapEdge` `vn` has a valid `reg_compute_at_var` loop: in its
+// single consumer's (or the anchor's) scope, or at a valid anchor scope when it has no consumers.
+bool has_register_staging_scope(const DirectiveCheckContext &ctx,
+                                const ScheduleTree &tree,
+                                const VirtualStageSpec &vn,
+                                const std::string &eff_anchor,
+                                const FuncNode *single_cons) {
+    if (single_cons && vn.consumer_funcs.size() == 1) {
+        return scope_paths_contain(ctx.stage_scopes[single_cons->topo_index], [&](const ScopeEntry &se) {
+            return (se.func_name == single_cons->name || se.func_name == eff_anchor) &&
+                   se.var_name == vn.reg_compute_at_var;
+        });
+    }
+    if (vn.consumer_funcs.empty()) {
+        return is_valid_anchor_scope(ctx, tree, eff_anchor, vn.reg_compute_at_var, true);
+    }
+    return false;
+}
+
+// Downgrades a vectorized `GPUSharedAsync` `WrapEdge` `vn` on Func `func_idx` to synchronous
+// `GPUShared` when the region required at its anchor loop is not a whole multiple of the
+// `max(2, bx) * vec_lanes` copy width along dimension 0.
+void downgrade_misaligned_async_copy(const DirectiveCheckContext &ctx,
+                                     const ScheduleTree &tree,
+                                     int func_idx,
+                                     const std::string &eff_anchor,
+                                     VirtualStageSpec &vn) {
+    if (vn.memory_type != MemoryType::GPUSharedAsync || vn.vec_lanes < 2) {
+        return;
+    }
+    const FuncNode *anc_n = ctx.dag.find_node(eff_anchor);
+    int64_t req_ext0 = 0;
+    if (anc_n && anc_n->topo_index >= 0 &&
+        anc_n->topo_index < static_cast<int>(tree.funcs.size())) {
+        const std::vector<int64_t> required = required_producer_box_at(
+            ctx.dag, ctx.trace, ctx.dag.nodes[func_idx], *anc_n, tree.funcs[anc_n->topo_index], vn.compute_at_var);
+        if (!required.empty()) {
+            req_ext0 = required[0];
+        }
+    }
+    const int64_t need0 = static_cast<int64_t>((std::max)(2, vn.bx)) *
+                          static_cast<int64_t>(vn.vec_lanes);
+    if (req_ext0 > 0 && (req_ext0 < need0 || (req_ext0 % need0) != 0)) {
+        vn.memory_type = MemoryType::GPUShared;
+    }
+}
+
+// Returns true if `WrapEdge` `vn` on Func `func_idx` can `compute_with` its peer: on GPU, an
+// earlier Func of the same rank with a matching non-register, non-chained `WrapEdge` (same single
+// consumer, anchor loop, block shape, and vectorization).
+bool validate_compute_with_peer(const DirectiveCheckContext &ctx,
+                                const ScheduleTree &tree,
+                                int func_idx,
+                                const std::string &eff_anchor,
+                                const VirtualStageSpec &vn) {
+    const FuncNode &node = ctx.dag.nodes[func_idx];
+    const FuncNode *peer_n = ctx.dag.find_node(vn.compute_with_peer_func);
+    if (!peer_n || peer_n->topo_index < 0 || peer_n->topo_index >= func_idx ||
+        !ctx.caps.is_gpu ||
+        node.root_bounds.size() < 2 ||
+        peer_n->root_bounds.size() != node.root_bounds.size() ||
+        vn.stage_loads_in_registers ||
+        vn.consumer_funcs.size() != 1) {
+        return false;
+    }
+    for (const VirtualStageSpec &psi : tree.funcs[peer_n->topo_index].virtual_nodes) {
+        if (psi.kind == VirtualNodeKind::WrapEdge &&
+            !psi.stage_loads_in_registers &&
+            psi.compute_with_peer_func.empty() &&
+            psi.consumer_funcs == vn.consumer_funcs &&
+            psi.effective_anchor_func() == eff_anchor &&
+            psi.compute_at_var == vn.compute_at_var &&
+            psi.bx == vn.bx &&
+            psi.by == vn.by &&
+            ((psi.vec_lanes >= 2) == (vn.vec_lanes >= 2))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Validates `WrapEdge` `vn` on Func `func_idx` anchored at `eff_anchor`. Returns false if it must be
+// dropped; otherwise repairs register staging, async copy, and `compute_with` peer fields in place.
+bool sanitize_wrap_edge(const DirectiveCheckContext &ctx,
+                        const ScheduleTree &tree,
+                        int func_idx,
+                        const std::string &eff_anchor,
+                        VirtualStageSpec &vn) {
+    if (is_extern_func(ctx.dag.nodes[func_idx])) {
+        return false;
+    }
+    const FuncNode *single_cons = nullptr;
+    if (!consumers_nested_in_anchor(ctx, tree, func_idx, vn, eff_anchor, &single_cons)) {
+        return false;
+    }
+    if (vn.stage_loads_in_registers &&
+        !has_register_staging_scope(ctx, tree, vn, eff_anchor, single_cons)) {
+        vn.stage_loads_in_registers = false;
+        vn.reg_compute_at_var.clear();
+    }
+    downgrade_misaligned_async_copy(ctx, tree, func_idx, eff_anchor, vn);
+    if (!vn.compute_with_peer_func.empty() &&
+        !validate_compute_with_peer(ctx, tree, func_idx, eff_anchor, vn)) {
+        vn.compute_with_peer_func.clear();
+    }
+    return true;
+}
+
+// Returns false if virtual node `vn` of Func `func_idx` must be dropped: a `SelfWrapRoot` off a
+// non-output `ComputeRoot` Func, an anchor (or store) loop that cannot host it, or an invalid
+// `WrapEdge`. Repairs `vn` in place otherwise.
+bool sanitize_virtual_node(const DirectiveCheckContext &ctx,
+                           const ScheduleTree &tree,
+                           int func_idx,
+                           VirtualStageSpec &vn) {
+    if (vn.kind == VirtualNodeKind::SelfWrapRoot) {
+        return tree.funcs[func_idx].placement == PlacementKind::ComputeRoot &&
+               !ctx.dag.nodes[func_idx].is_output;
+    }
+    const std::string eff_anchor = vn.effective_anchor_func();
+    const bool allow_thread_anchor =
+        (vn.kind == VirtualNodeKind::WrapEdge && vn.memory_type == MemoryType::Register &&
+         vn.stage_loads_in_registers);
+    if (!is_valid_anchor_scope(ctx, tree, eff_anchor, vn.compute_at_var, allow_thread_anchor) ||
+        (!vn.store_at_var.empty() &&
+         !is_valid_anchor_scope(ctx, tree, eff_anchor, vn.store_at_var, allow_thread_anchor))) {
+        return false;
+    }
+    if (vn.kind == VirtualNodeKind::WrapEdge) {
+        return sanitize_wrap_edge(ctx, tree, func_idx, eff_anchor, vn);
+    }
+    return true;
 }
 
 }  // namespace
@@ -633,8 +955,7 @@ void try_apply_sibling_compute_with(ScheduleTree &tree,
                                     const Subgraph &sg) {
     std::set<std::string> has_child_computed_at;
     for (const FuncScheduleSpec &fs : tree.funcs) {
-        if (fs.placement != PlacementKind::ComputeAt &&
-            fs.placement != PlacementKind::StoreAtComputeAt) {
+        if (!is_nested_placement(fs)) {
             continue;
         }
         has_child_computed_at.insert(fs.compute_at_func);
@@ -665,14 +986,7 @@ void try_apply_sibling_compute_with(ScheduleTree &tree,
             if (!is_eligible_for_compute_with(nb, sb, has_child_computed_at)) {
                 continue;
             }
-            const bool both_root =
-                (sa.placement == PlacementKind::ComputeRoot && sb.placement == PlacementKind::ComputeRoot);
-            const bool both_same_compute_at =
-                (sa.placement == PlacementKind::ComputeAt || sa.placement == PlacementKind::StoreAtComputeAt) &&
-                (sb.placement == PlacementKind::ComputeAt || sb.placement == PlacementKind::StoreAtComputeAt) &&
-                sa.compute_at_func == sb.compute_at_func &&
-                sa.compute_at_var == sb.compute_at_var;
-            if (!both_root && !both_same_compute_at) {
+            if (!share_compute_site(sa, sb)) {
                 continue;
             }
             if (has_transitive_path(dag, idx_a, idx_b) || has_transitive_path(dag, idx_b, idx_a)) {
@@ -685,8 +999,7 @@ void try_apply_sibling_compute_with(ScheduleTree &tree,
             // siblings already share the exact same `(compute_at_func, compute_at_var)` enclosure
             // and matching domain extents (e.g. `Ix`/`Iy` feeding `Sxx`/`Syy`/`Sxy`), they can also
             // fuse cleanly as long as both remain live at that shared anchor.
-            if (sa.placement == PlacementKind::ComputeAt ||
-                sa.placement == PlacementKind::StoreAtComputeAt) {
+            if (is_nested_placement(sa)) {
                 auto sites_a = collect_effective_read_sites(dag, tree, idx_a);
                 auto sites_b = collect_effective_read_sites(dag, tree, idx_b);
                 if (sites_a.empty() || sites_b.empty()) {
@@ -808,282 +1121,32 @@ void apply_hardware_binding_and_legality(ScheduleTree &tree,
             node, trace, target, hw, hw_model, gtune, spec, enclosing_prefix, stage_scopes[i]);
     }
 
+    // Per-Func post-pass over directives that depend on other Funcs' final placements and loops.
     const HardwareCapabilities target_caps = HardwareCapabilities::from_target(target);
+    const DirectiveCheckContext ctx{dag, trace, target_caps, stage_scopes};
     for (int i = 0; i < n_funcs; ++i) {
         FuncScheduleSpec &sa = tree.funcs[i];
-
-        // Strict `.async()` and `.prefetch()` post-pass legality verification (Extension 4).
-        if (sa.async_producer) {
-            bool async_ok =
-                !target_caps.is_gpu &&
-                target_caps.supports_cpu_threads &&
-                !sa.hoist_storage &&
-                sa.placement == PlacementKind::StoreAtComputeAt &&
-                sa.fold_storage.has_value() &&
-                sa.fold_storage->factor >= 2 &&
-                sa.fold_storage->fold_forward &&
-                !is_extern_func(dag.nodes[i]) &&
-                dag.nodes[i].num_tuple_elements == 1 &&
-                num_func_stages(dag.nodes[i]) == 1;
-            if (async_ok) {
-                for (const StageScheduleSpec &st : sa.stages) {
-                    for (const LoopBinding &lb : st.bindings) {
-                        if (lb.annotation == LoopAnnotation::Parallel) {
-                            async_ok = false;
-                            break;
-                        }
-                    }
-                }
-            }
-            if (async_ok) {
-                // Verify no non-inline upstream producer is nested between `store_at` and `compute_at`
-                // (`AsyncProducers` `bad_producer_nesting_error` invariant).
-                std::vector<int> p_stack = {i};
-                std::set<int> seen_up;
-                while (!p_stack.empty() && async_ok) {
-                    const int cur = p_stack.back();
-                    p_stack.pop_back();
-                    for (const std::string &up_name : dag.nodes[cur].producers) {
-                        const FuncNode *up_n = dag.find_node(up_name);
-                        if (!up_n || !seen_up.insert(up_n->topo_index).second) {
-                            continue;
-                        }
-                        const FuncScheduleSpec &up_sp = tree.funcs[up_n->topo_index];
-                        if (up_sp.placement == PlacementKind::ComputeInline) {
-                            p_stack.push_back(up_n->topo_index);
-                        } else if (up_sp.placement != PlacementKind::ComputeRoot &&
-                                   !(up_sp.async_producer &&
-                                     up_sp.placement == PlacementKind::StoreAtComputeAt &&
-                                     up_sp.store_at_func == sa.store_at_func &&
-                                     up_sp.store_at_var == sa.store_at_var)) {
-                            async_ok = false;
-                            break;
-                        }
-                    }
-                }
-            }
-            if (!async_ok) {
-                sa.async_producer = false;
-            }
+        if (sa.async_producer && !is_async_producer_legal(ctx, tree, i)) {
+            sa.async_producer = false;
         }
-
-        for (StageScheduleSpec &st : sa.stages) {
-            if (st.prefetches.empty()) {
-                continue;
-            }
-            // Prefetch inside a ComputeAt stage without its own outer row loop widens the
-            // enclosing symbolic bounds into a multi-thousand-row inner prefetch loop.
-            if (target_caps.is_gpu || sa.placement != PlacementKind::ComputeRoot) {
-                st.prefetches.clear();
-                continue;
-            }
-            SimulatedStage sim = simulate_stage_loops(dag.nodes[i], trace, st);
-            std::vector<PrefetchSpec> kept_pf;
-            for (const PrefetchSpec &pf : st.prefetches) {
-                const FuncNode *tn = dag.find_node(pf.target_func);
-                if (!tn || is_extern_func(*tn) || pf.offset < 1 ||
-                    tree.funcs[tn->topo_index].placement != PlacementKind::ComputeRoot) {
-                    continue;
-                }
-                bool has_at = false;
-                bool has_from = false;
-                for (const SimulatedLoop &sl : sim.inner_to_outer) {
-                    if (sl.var == pf.at_var) {
-                        has_at = true;
-                    }
-                    if (sl.var == pf.from_var) {
-                        has_from = true;
-                    }
-                }
-                if (has_at && has_from) {
-                    kept_pf.push_back(pf);
-                }
-            }
-            st.prefetches = std::move(kept_pf);
-        }
-
-        if (!sa.specializations.empty() || !sa.param_guards.empty()) {
-            // Suppress `.specialize()` when `compute_with` or `.async()` is active, or on >3-subgraph DAGs.
-            bool suppress_spec = !sa.compute_with_func.empty() || dag.subgraphs.size() > 3;
-            if (!suppress_spec) {
-                for (int j = 0; j < n_funcs; ++j) {
-                    if (tree.funcs[j].async_producer) {
-                        suppress_spec = true;
-                        break;
-                    }
-                }
-            }
-            if (suppress_spec) {
-                sa.specializations.clear();
-                sa.param_guards.clear();
-            }
-        }
-
-        auto is_valid_anchor_scope = [&](const std::string &anc_name, const std::string &at_var, bool allow_gpu_thread) -> bool {
-            const FuncNode *anc_n = dag.find_node(anc_name);
-            if (!anc_n || is_extern_func(*anc_n) ||
-                tree.funcs[anc_n->topo_index].placement == PlacementKind::ComputeInline) {
-                return false;
-            }
-            const bool is_gpu = target_caps.is_gpu;
-            for (const auto &spath : stage_scopes[anc_n->topo_index]) {
-                bool seen_outer = !is_gpu;
-                bool seen_inner_vec_or_thread = false;
-                for (const ScopeEntry &se : spath) {
-                    if (is_gpu && se.annotation == LoopAnnotation::GPUBlock) {
-                        seen_outer = true;
-                    }
-                    if ((!allow_gpu_thread && is_gpu &&
-                         (se.annotation == LoopAnnotation::GPUThread ||
-                          se.annotation == LoopAnnotation::GPULane)) ||
-                        (!is_gpu && se.annotation == LoopAnnotation::Vectorize)) {
-                        seen_inner_vec_or_thread = true;
-                    }
-                    if (se.func_name == anc_n->name && se.var_name == at_var &&
-                        seen_outer && !seen_inner_vec_or_thread) {
-                        return true;
-                    }
-                }
-            }
-            return false;
-        };
+        prune_illegal_prefetches(ctx, tree, i);
+        suppress_unsafe_specializations(ctx, tree, i);
 
         if (!sa.virtual_nodes.empty()) {
             std::vector<VirtualStageSpec> kept_vn;
             for (VirtualStageSpec vn : sa.virtual_nodes) {
-                if (vn.kind == VirtualNodeKind::SelfWrapRoot) {
-                    if (sa.placement == PlacementKind::ComputeRoot && !dag.nodes[i].is_output) {
-                        kept_vn.push_back(std::move(vn));
-                    }
-                    continue;
+                if (sanitize_virtual_node(ctx, tree, i, vn)) {
+                    kept_vn.push_back(std::move(vn));
                 }
-                const std::string eff_anchor = vn.effective_anchor_func();
-                const bool allow_thread_anchor =
-                    (vn.kind == VirtualNodeKind::WrapEdge && vn.memory_type == MemoryType::Register &&
-                     vn.stage_loads_in_registers);
-                if (!is_valid_anchor_scope(eff_anchor, vn.compute_at_var, allow_thread_anchor) ||
-                    (!vn.store_at_var.empty() && !is_valid_anchor_scope(eff_anchor, vn.store_at_var, allow_thread_anchor))) {
-                    continue;
-                }
-                if (vn.kind == VirtualNodeKind::WrapEdge) {
-                    if (is_extern_func(dag.nodes[i])) {
-                        continue;
-                    }
-                    bool all_cons_ok = true;
-                    const FuncNode *single_cons = nullptr;
-                    for (const std::string &cn : vn.consumer_funcs) {
-                        const FuncNode *cn_node = dag.find_node(cn);
-                        if (!cn_node || cn_node->topo_index == i || is_extern_func(*cn_node) ||
-                            tree.funcs[cn_node->topo_index].placement == PlacementKind::ComputeInline) {
-                            all_cons_ok = false;
-                            break;
-                        }
-                        // Ensure the consumer itself is nested inside `(eff_anchor, vn.compute_at_var)`
-                        // whenever the wrapper is anchored on an outer consumer rather than `cn_node`.
-                        if (eff_anchor != cn_node->name) {
-                            bool nested_inside_anchor = false;
-                            for (const auto &spath : stage_scopes[cn_node->topo_index]) {
-                                for (const ScopeEntry &se : spath) {
-                                    if (se.func_name == eff_anchor && se.var_name == vn.compute_at_var) {
-                                        nested_inside_anchor = true;
-                                        break;
-                                    }
-                                }
-                                if (nested_inside_anchor) {
-                                    break;
-                                }
-                            }
-                            if (!nested_inside_anchor) {
-                                all_cons_ok = false;
-                                break;
-                            }
-                        }
-                        single_cons = cn_node;
-                    }
-                    if (!all_cons_ok) {
-                        continue;
-                    }
-                    if (vn.stage_loads_in_registers) {
-                        bool found_reg_scope = false;
-                        if (single_cons && vn.consumer_funcs.size() == 1) {
-                            for (const auto &spath : stage_scopes[single_cons->topo_index]) {
-                                for (const ScopeEntry &se : spath) {
-                                    if ((se.func_name == single_cons->name || se.func_name == eff_anchor) &&
-                                        se.var_name == vn.reg_compute_at_var) {
-                                        found_reg_scope = true;
-                                        break;
-                                    }
-                                }
-                                if (found_reg_scope) {
-                                    break;
-                                }
-                            }
-                        } else if (vn.consumer_funcs.empty()) {
-                            found_reg_scope = is_valid_anchor_scope(eff_anchor, vn.reg_compute_at_var, true);
-                        }
-                        if (!found_reg_scope) {
-                            vn.stage_loads_in_registers = false;
-                            vn.reg_compute_at_var.clear();
-                        }
-                    }
-                    if (vn.memory_type == MemoryType::GPUSharedAsync && vn.vec_lanes >= 2) {
-                        const FuncNode *anc_n = dag.find_node(eff_anchor);
-                        int64_t req_ext0 = 0;
-                        if (anc_n && anc_n->topo_index >= 0 &&
-                            anc_n->topo_index < static_cast<int>(tree.funcs.size())) {
-                            const std::vector<int64_t> required = required_producer_box_at(
-                                dag, trace, dag.nodes[i], *anc_n, tree.funcs[anc_n->topo_index], vn.compute_at_var);
-                            if (!required.empty()) {
-                                req_ext0 = required[0];
-                            }
-                        }
-                        const int64_t need0 = static_cast<int64_t>((std::max)(2, vn.bx)) *
-                                              static_cast<int64_t>(vn.vec_lanes);
-                        if (req_ext0 > 0 && (req_ext0 < need0 || (req_ext0 % need0) != 0)) {
-                            vn.memory_type = MemoryType::GPUShared;
-                        }
-                    }
-                    if (!vn.compute_with_peer_func.empty()) {
-                        const FuncNode *peer_n = dag.find_node(vn.compute_with_peer_func);
-                        bool peer_ok = false;
-                        if (peer_n && peer_n->topo_index >= 0 && peer_n->topo_index < i &&
-                            target_caps.is_gpu &&
-                            dag.nodes[i].root_bounds.size() >= 2 &&
-                            peer_n->root_bounds.size() == dag.nodes[i].root_bounds.size() &&
-                            !vn.stage_loads_in_registers &&
-                            vn.consumer_funcs.size() == 1) {
-                            for (const VirtualStageSpec &psi : tree.funcs[peer_n->topo_index].virtual_nodes) {
-                                if (psi.kind == VirtualNodeKind::WrapEdge &&
-                                    !psi.stage_loads_in_registers &&
-                                    psi.compute_with_peer_func.empty() &&
-                                    psi.consumer_funcs == vn.consumer_funcs &&
-                                    psi.effective_anchor_func() == eff_anchor &&
-                                    psi.compute_at_var == vn.compute_at_var &&
-                                    psi.bx == vn.bx &&
-                                    psi.by == vn.by &&
-                                    ((psi.vec_lanes >= 2) == (vn.vec_lanes >= 2))) {
-                                    peer_ok = true;
-                                    break;
-                                }
-                            }
-                        }
-                        if (!peer_ok) {
-                            vn.compute_with_peer_func.clear();
-                        }
-                    }
-                }
-                kept_vn.push_back(std::move(vn));
             }
             sa.virtual_nodes = std::move(kept_vn);
         }
 
-        if (sa.compute_with_func.empty() ||
-            is_valid_compute_with_pair(dag, tree, trace, i, sa)) {
-            continue;
+        if (!sa.compute_with_func.empty() && !is_valid_compute_with_pair(dag, tree, trace, i, sa)) {
+            sa.compute_with_func.clear();
+            sa.compute_with_var.clear();
+            sa.compute_with_align = LoopAlignStrategy::Auto;
         }
-        sa.compute_with_func.clear();
-        sa.compute_with_var.clear();
-        sa.compute_with_align = LoopAlignStrategy::Auto;
     }
 
     drop_bounds_not_covering_compute_site(tree, dag, trace);

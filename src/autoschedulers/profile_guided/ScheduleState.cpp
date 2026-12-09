@@ -5,7 +5,6 @@
 #include <algorithm>
 #include <cmath>
 #include <set>
-#include <unordered_set>
 
 namespace Halide {
 namespace Internal {
@@ -13,6 +12,16 @@ namespace Autoscheduler {
 namespace ProfileGuided {
 
 namespace {
+
+// Fallback tier budgets when `HardwareModel` has no matching tier.
+constexpr uint64_t kDefaultGpuSharedBudget = 24576;
+constexpr uint64_t kDefaultL1Budget = 24576;
+constexpr uint64_t kDefaultL2Budget = 524288;
+// A sliding-window producer recomputes only its warm-up rows per store site.
+constexpr double kSlidingWindowEvalMultiplier = 1.05;
+constexpr double kMaxNestedEvalMultiplier = 16.0;
+// Realized AST ops (own + inlined) compiled before the compile-time penalty applies.
+constexpr int64_t kFreeAstOps = 64;
 
 int resolve_root_owner(const FuncGraphInfo &dag, const ScheduleTree &tree, int idx) {
     int cur = idx;
@@ -382,6 +391,193 @@ void SharedMemoryLivenessArena::reserve(int root_host, int birth_step, int death
     }
 }
 
+namespace {
+
+// Memory-tier capacity budgets used to pick the bandwidth tier of each buffer.
+struct TierBudgets {
+    uint64_t gpu_shared = 0;
+    uint64_t l1 = 0;
+    uint64_t l2 = 0;
+    uint64_t slc = 0;
+};
+
+// Records the first legality/capacity rejection reason in `diag`.
+void note_reject(ScheduleDiagnosis &diag, const std::string &reason) {
+    if (diag.reject_reason.empty()) {
+        diag.reject_reason = reason;
+    }
+}
+
+// Scope path from the root down to loop `(spec.compute_at_func, spec.compute_at_var)` in the first
+// already-simulated anchor stage containing it. Returns false only if the anchor is a later Func
+// in `diag` but none of its stages has that loop.
+bool resolve_enclosing_prefix(const FuncGraphInfo &dag,
+                              const ScheduleDiagnosis &diag,
+                              const FuncScheduleSpec &spec,
+                              int func_idx,
+                              std::vector<ScopeEntry> *prefix) {
+    prefix->clear();
+    if ((spec.placement != PlacementKind::ComputeAt &&
+         spec.placement != PlacementKind::StoreAtComputeAt) ||
+        spec.compute_at_func.empty()) {
+        return true;
+    }
+    const FuncNode *anchor = dag.find_node(spec.compute_at_func);
+    if (anchor == nullptr || anchor->topo_index <= func_idx ||
+        anchor->topo_index >= static_cast<int>(diag.funcs.size())) {
+        return true;
+    }
+    for (const auto &p : diag.funcs[static_cast<size_t>(anchor->topo_index)].scope_paths) {
+        auto vit = std::find_if(p.begin(), p.end(), [&](const ScopeEntry &se) {
+            return se.func_name == anchor->name && se.var_name == spec.compute_at_var;
+        });
+        if (vit != p.end()) {
+            prefix->assign(p.begin(), vit + 1);
+            return true;
+        }
+    }
+    return false;
+}
+
+// Sets `fs`'s compute/store box, their bytes, and evaluation multiplier for a Func nested at
+// `(spec.compute_at_func, spec.compute_at_var)` of `anchor`, whose state in `diag` is final.
+void nested_box_and_multiplier(const FuncGraphInfo &dag,
+                               const TraceReport *trace,
+                               const ScheduleTree &tree,
+                               const ScheduleDiagnosis &diag,
+                               const FuncNode &node,
+                               const FuncScheduleSpec &spec,
+                               const FuncNode &anchor,
+                               EvaluatedFuncState &fs) {
+    std::vector<int64_t> req_box = required_producer_box_at(
+        dag, trace, node, anchor, tree.funcs[static_cast<size_t>(anchor.topo_index)], spec.compute_at_var);
+    // Trip count of the compute site along the anchor's first stage.
+    uint64_t site_trips = 1;
+    const auto &anchor_paths = diag.funcs[static_cast<size_t>(anchor.topo_index)].scope_paths;
+    if (!anchor_paths.empty()) {
+        for (const ScopeEntry &se : anchor_paths.front()) {
+            site_trips = saturating_mul_u64_half_max(site_trips, static_cast<uint64_t>(std::max<int64_t>(1, se.trip_count_est)));
+            if (se.func_name == anchor.name && se.var_name == spec.compute_at_var) {
+                break;
+            }
+        }
+    }
+    if (!req_box.empty()) {
+        fs.compute_box = std::move(req_box);
+    }
+    fs.compute_box_bytes = compute_box_bytes(node, fs.compute_box);
+    fs.store_box_bytes = fs.compute_box_bytes;
+    if (spec.fold_storage.has_value() && spec.fold_storage->factor > 0 &&
+        !fs.compute_box.empty()) {
+        for (size_t d = 0; d < node.root_bounds.size() && d < fs.compute_box.size(); ++d) {
+            if (node.root_bounds[d].var == spec.fold_storage->dim_var) {
+                std::vector<int64_t> fbox = fs.compute_box;
+                fbox[d] = spec.fold_storage->factor;
+                fs.store_box_bytes = compute_box_bytes(node, fbox);
+                break;
+            }
+        }
+    }
+    const double root_b = static_cast<double>(std::max<int64_t>(1, node.estimated_root_bytes));
+    if (spec.placement == PlacementKind::StoreAtComputeAt) {
+        fs.evaluation_multiplier = kSlidingWindowEvalMultiplier;
+    } else {
+        fs.evaluation_multiplier = std::clamp(
+            (static_cast<double>(site_trips) * static_cast<double>(fs.compute_box_bytes)) / root_b,
+            1.0, kMaxNestedEvalMultiplier);
+    }
+}
+
+// Reserves Func `func_idx`'s `GPUShared` store box in its root kernel's liveness arena, marking
+// `diag` capacity-infeasible when it overflows and `active`.
+void reserve_gpu_shared(const FuncGraphInfo &dag,
+                        const ScheduleTree &tree,
+                        int func_idx,
+                        const EvaluatedFuncState &fs,
+                        bool active,
+                        ScheduleDiagnosis &diag) {
+    const auto sites = collect_effective_read_sites(dag, tree, func_idx);
+    const int death = compute_gpu_shared_death_step(dag, tree, fs.root_host_index, func_idx, sites);
+    if (!diag.gpu_shared_arena.can_fit(fs.root_host_index, func_idx, death, fs.store_box_bytes) && active) {
+        diag.capacities_feasible = false;
+        note_reject(diag, "gpu_shared_overflow:" + dag.nodes[static_cast<size_t>(func_idx)].name);
+    }
+    diag.gpu_shared_arena.reserve(fs.root_host_index, func_idx, death, fs.store_box_bytes);
+}
+
+// Charges inlined Func `func_idx`'s AST ops to each distinct later consumer in `diag` and returns
+// its evaluation multiplier: the sum over consumer call sites of the consumer's multiplier (>= 1).
+double charge_inline_to_consumers(const FuncGraphInfo &dag,
+                                  const FuncNode &node,
+                                  int func_idx,
+                                  int64_t realized_ast_ops,
+                                  ScheduleDiagnosis &diag) {
+    const int n = static_cast<int>(diag.funcs.size());
+    double inl_mult = 0.0;
+    for (const std::string &cname : std::set<std::string>(node.consumers.begin(), node.consumers.end())) {
+        const FuncNode *cn = dag.find_node(cname);
+        if (cn == nullptr || cn->topo_index <= func_idx || cn->topo_index >= n) {
+            continue;
+        }
+        EvaluatedFuncState &cfs = diag.funcs[static_cast<size_t>(cn->topo_index)];
+        for (const EdgeFootprint &ef : cn->incoming_edges) {
+            if (ef.producer_name == node.name) {
+                inl_mult += std::max(1, ef.call_site_count) * cfs.evaluation_multiplier;
+            }
+        }
+        cfs.realized_ast_ops += realized_ast_ops;
+    }
+    return std::max(1.0, inl_mult);
+}
+
+// Analytical Roofline + allocation + launch + AST-compile cost of one evaluated Func.
+AnalyticalFuncCost estimate_func_cost(const FuncNode &node,
+                                      const FuncScheduleSpec &spec,
+                                      const EvaluatedFuncState &fs,
+                                      const TraceReport *trace,
+                                      const HardwareModel &hw_model,
+                                      const TierBudgets &budgets) {
+    const CostModelParams &costs = hw_model.costs;
+    AnalyticalFuncCost fc;
+    const double base_pts = static_cast<double>(std::max<int64_t>(1, node.estimated_root_points));
+    const double ops_per_pt = static_cast<double>(std::max<int64_t>(1, total_node_alu_ops(node)));
+    fc.compute_ns = (base_pts * fs.evaluation_multiplier * ops_per_pt) /
+                    std::max(1.0, costs.sustained_alu_ops_per_ns);
+
+    if (spec.placement == PlacementKind::ComputeInline && !node.is_output) {
+        return fc;
+    }
+
+    const double root_bytes = static_cast<double>(std::max<int64_t>(1, node.estimated_root_bytes));
+    if (spec.placement == PlacementKind::ComputeRoot || node.is_output) {
+        const double eff_bw = (budgets.slc > 0 && root_bytes <= static_cast<double>(budgets.slc)) ?
+                                  costs.slc_bw_bytes_per_ns :
+                                  costs.dram_bw_bytes_per_ns;
+        fc.mem_transfer_ns = ((node.is_output ? 1.0 : 2.0) * root_bytes) / std::max(1.0, eff_bw);
+        if (!node.is_output) {
+            fc.alloc_ns = root_bytes * costs.alloc_ns_per_byte;
+        }
+        const uint64_t par_tasks =
+            estimate_parallel_task_trips(node, trace, spec, hw_model.caps.is_gpu);
+        fc.launch_sync_ns = costs.launch_or_barrier_ns +
+                            (hw_model.caps.is_gpu ? 0.0 :
+                                                    static_cast<double>(par_tasks) * costs.per_task_dispatch_ns);
+        if (fs.realized_ast_ops > kFreeAstOps) {
+            fc.ast_compile_penalty_ns =
+                static_cast<double>(fs.realized_ast_ops - kFreeAstOps) * costs.ast_inline_compile_penalty_ns_per_op;
+        }
+    } else {
+        const uint64_t buf_b = fs.store_box_bytes;
+        const double tier_bw = (buf_b <= budgets.l1 || buf_b <= budgets.gpu_shared) ? costs.l1_bw_bytes_per_ns :
+                               (buf_b <= budgets.l2)                                ? costs.l2_bw_bytes_per_ns :
+                                                                                      costs.dram_bw_bytes_per_ns;
+        fc.mem_transfer_ns = (2.0 * root_bytes * fs.evaluation_multiplier) / std::max(1.0, tier_bw);
+    }
+    return fc;
+}
+
+}  // namespace
+
 ScheduleDiagnosis analyze_schedule_state(const FuncGraphInfo &dag,
                                          const TraceReport *trace,
                                          const ScheduleTree &tree,
@@ -391,27 +587,28 @@ ScheduleDiagnosis analyze_schedule_state(const FuncGraphInfo &dag,
     const size_t n = std::min(dag.nodes.size(), tree.funcs.size());
     diag.funcs.resize(n);
 
-    std::unordered_set<int> active_set;
+    // Funcs whose legality, capacity, and cost are reported (the subgraph, or every Func).
+    std::vector<bool> active(n, subgraph_id < 0 || subgraph_id >= static_cast<int>(dag.subgraphs.size()));
     if (subgraph_id >= 0 && subgraph_id < static_cast<int>(dag.subgraphs.size())) {
         for (int idx : dag.subgraphs[static_cast<size_t>(subgraph_id)].func_indices) {
-            active_set.insert(idx);
-        }
-    } else {
-        for (size_t i = 0; i < n; ++i) {
-            active_set.insert(static_cast<int>(i));
+            if (idx >= 0 && static_cast<size_t>(idx) < n) {
+                active[static_cast<size_t>(idx)] = true;
+            }
         }
     }
 
-    const uint64_t sh_budget = hw_model.memory.effective_budget(MemoryTierId::GPUShared, 24576ULL);
-    const uint64_t l1_budget = hw_model.memory.effective_budget(MemoryTierId::L1D, 24576ULL);
-    const uint64_t l2_budget = hw_model.memory.effective_budget(MemoryTierId::L2, 524288ULL);
-    const uint64_t slc_budget = hw_model.memory.effective_budget(MemoryTierId::SLCOrLLC, 0ULL);
-    diag.gpu_shared_arena.reset(n, sh_budget);
+    TierBudgets budgets;
+    budgets.gpu_shared = hw_model.memory.effective_budget(MemoryTierId::GPUShared, kDefaultGpuSharedBudget);
+    budgets.l1 = hw_model.memory.effective_budget(MemoryTierId::L1D, kDefaultL1Budget);
+    budgets.l2 = hw_model.memory.effective_budget(MemoryTierId::L2, kDefaultL2Budget);
+    budgets.slc = hw_model.memory.effective_budget(MemoryTierId::SLCOrLLC, 0ULL);
+    diag.gpu_shared_arena.reset(n, budgets.gpu_shared);
 
     // 1. Simulate stage loop nests and resolve root hosts in reverse topological order.
     for (int i = static_cast<int>(n) - 1; i >= 0; --i) {
         const FuncNode &node = dag.nodes[static_cast<size_t>(i)];
         const FuncScheduleSpec &spec = tree.funcs[static_cast<size_t>(i)];
+        const bool is_active = active[static_cast<size_t>(i)];
         EvaluatedFuncState &fs = diag.funcs[static_cast<size_t>(i)];
         fs.func_index = i;
         fs.root_host_index = resolve_root_owner(dag, tree, i);
@@ -422,38 +619,16 @@ ScheduleDiagnosis analyze_schedule_state(const FuncGraphInfo &dag,
         fs.scope_paths.resize(static_cast<size_t>(std::max(1, n_st)));
 
         std::vector<ScopeEntry> enclosing_prefix;
-        if ((spec.placement == PlacementKind::ComputeAt ||
-             spec.placement == PlacementKind::StoreAtComputeAt) &&
-            !spec.compute_at_func.empty()) {
-            if (const FuncNode *anchor = dag.find_node(spec.compute_at_func)) {
-                if (anchor->topo_index > i && anchor->topo_index < static_cast<int>(n)) {
-                    const auto &anc_paths = diag.funcs[static_cast<size_t>(anchor->topo_index)].scope_paths;
-                    for (const auto &p : anc_paths) {
-                        auto vit = std::find_if(p.begin(), p.end(), [&](const ScopeEntry &se) {
-                            return se.func_name == anchor->name && se.var_name == spec.compute_at_var;
-                        });
-                        if (vit != p.end()) {
-                            enclosing_prefix.assign(p.begin(), vit + 1);
-                            break;
-                        }
-                    }
-                    if (enclosing_prefix.empty() && active_set.count(i) > 0) {
-                        diag.legal = false;
-                        if (diag.reject_reason.empty()) {
-                            diag.reject_reason = "missing_compute_at_var:" + node.name;
-                        }
-                    }
-                }
-            }
+        if (!resolve_enclosing_prefix(dag, diag, spec, i, &enclosing_prefix) && is_active) {
+            diag.legal = false;
+            note_reject(diag, "missing_compute_at_var:" + node.name);
         }
 
         for (int s = 0; s < n_st; ++s) {
             SimulatedStage sim = simulate_func_stage(node, trace, spec, s);
-            if (!sim.valid && spec.placement != PlacementKind::ComputeInline && active_set.count(i) > 0) {
+            if (!sim.valid && spec.placement != PlacementKind::ComputeInline && is_active) {
                 diag.legal = false;
-                if (diag.reject_reason.empty()) {
-                    diag.reject_reason = "invalid_stage_loops:" + node.name;
-                }
+                note_reject(diag, "invalid_stage_loops:" + node.name);
             }
             fs.scope_paths[static_cast<size_t>(s)] = stage_scope_path(node, sim, enclosing_prefix);
             fs.stages[static_cast<size_t>(s)] = std::move(sim);
@@ -474,132 +649,33 @@ ScheduleDiagnosis analyze_schedule_state(const FuncGraphInfo &dag,
                    !spec.compute_at_func.empty()) {
             const FuncNode *anchor = dag.find_node(spec.compute_at_func);
             if (anchor != nullptr && anchor->topo_index >= 0 && anchor->topo_index < static_cast<int>(n)) {
-                std::vector<int64_t> req_box = required_producer_box_at(
-                    dag, trace, node, *anchor, tree.funcs[static_cast<size_t>(anchor->topo_index)],
-                    spec.compute_at_var);
-                uint64_t site_trips = 1;
-                for (const auto &p : diag.funcs[static_cast<size_t>(anchor->topo_index)].scope_paths) {
-                    for (const ScopeEntry &se : p) {
-                        site_trips = saturating_mul_u64_half_max(site_trips, static_cast<uint64_t>(std::max<int64_t>(1, se.trip_count_est)));
-                        if (se.func_name == anchor->name && se.var_name == spec.compute_at_var) {
-                            break;
-                        }
-                    }
-                    break;
-                }
-                if (!req_box.empty()) {
-                    fs.compute_box = std::move(req_box);
-                }
-                fs.compute_box_bytes = compute_box_bytes(node, fs.compute_box);
-                fs.store_box_bytes = fs.compute_box_bytes;
-                if (spec.fold_storage.has_value() && spec.fold_storage->factor > 0 &&
-                    !fs.compute_box.empty()) {
-                    for (size_t d = 0; d < node.root_bounds.size() && d < fs.compute_box.size(); ++d) {
-                        if (node.root_bounds[d].var == spec.fold_storage->dim_var) {
-                            std::vector<int64_t> fbox = fs.compute_box;
-                            fbox[d] = spec.fold_storage->factor;
-                            fs.store_box_bytes = compute_box_bytes(node, fbox);
-                            break;
-                        }
-                    }
-                }
-                const double root_b = static_cast<double>(std::max<int64_t>(1, node.estimated_root_bytes));
-                if (spec.placement == PlacementKind::StoreAtComputeAt) {
-                    fs.evaluation_multiplier = 1.05;
-                } else {
-                    fs.evaluation_multiplier = std::clamp(
-                        (static_cast<double>(site_trips) * static_cast<double>(fs.compute_box_bytes)) / root_b,
-                        1.0, 16.0);
-                }
-
+                nested_box_and_multiplier(dag, trace, tree, diag, node, spec, *anchor, fs);
                 if (hw_model.caps.is_gpu &&
                     (spec.memory_type == MemoryType::GPUShared ||
                      spec.memory_type == MemoryType::GPUSharedAsync) &&
                     fs.root_host_index >= 0) {
-                    const auto sites = collect_effective_read_sites(dag, tree, i);
-                    const int death = compute_gpu_shared_death_step(dag, tree, fs.root_host_index, i, sites);
-                    if (!diag.gpu_shared_arena.can_fit(fs.root_host_index, i, death, fs.store_box_bytes) &&
-                        active_set.count(i) > 0) {
-                        diag.capacities_feasible = false;
-                        if (diag.reject_reason.empty()) {
-                            diag.reject_reason = "gpu_shared_overflow:" + node.name;
-                        }
-                    }
-                    diag.gpu_shared_arena.reserve(fs.root_host_index, i, death, fs.store_box_bytes);
+                    reserve_gpu_shared(dag, tree, i, fs, is_active, diag);
                 }
             }
         } else if (spec.placement == PlacementKind::ComputeInline) {
-            double inl_mult = 0.0;
-            for (const std::string &cname : std::set<std::string>(node.consumers.begin(), node.consumers.end())) {
-                const FuncNode *cn = dag.find_node(cname);
-                if (cn == nullptr || cn->topo_index <= i || cn->topo_index >= static_cast<int>(n)) {
-                    continue;
-                }
-                const EvaluatedFuncState &cfs = diag.funcs[static_cast<size_t>(cn->topo_index)];
-                for (const EdgeFootprint &ef : cn->incoming_edges) {
-                    if (ef.producer_name == node.name) {
-                        inl_mult += std::max(1, ef.call_site_count) * cfs.evaluation_multiplier;
-                    }
-                }
-                diag.funcs[static_cast<size_t>(cn->topo_index)].realized_ast_ops += fs.realized_ast_ops;
-            }
-            fs.evaluation_multiplier = std::max(1.0, inl_mult);
+            fs.evaluation_multiplier = charge_inline_to_consumers(dag, node, i, fs.realized_ast_ops, diag);
         }
     }
 
     // 2. Unified analytical Roofline + allocation + launch + AST compile complexity breakdown.
-    const CostModelParams &costs = hw_model.costs;
-    for (int idx : active_set) {
-        if (idx < 0 || static_cast<size_t>(idx) >= n) {
+    for (size_t idx = 0; idx < n; ++idx) {
+        if (!active[idx]) {
             continue;
         }
-        const FuncNode &node = dag.nodes[static_cast<size_t>(idx)];
-        const FuncScheduleSpec &spec = tree.funcs[static_cast<size_t>(idx)];
+        const FuncNode &node = dag.nodes[idx];
+        const FuncScheduleSpec &spec = tree.funcs[idx];
         if (node.is_extern || (node.is_wrapper && node.producers.empty() && spec.virtual_nodes.empty())) {
             continue;
         }
-        EvaluatedFuncState &fs = diag.funcs[static_cast<size_t>(idx)];
-        AnalyticalFuncCost &fc = fs.cost;
-
-        const double base_pts = static_cast<double>(std::max<int64_t>(1, node.estimated_root_points));
-        const double ops_per_pt = static_cast<double>(std::max<int64_t>(1, total_node_alu_ops(node)));
-        fc.compute_ns = (base_pts * fs.evaluation_multiplier * ops_per_pt) /
-                        std::max(1.0, costs.sustained_alu_ops_per_ns);
-
-        if (spec.placement == PlacementKind::ComputeInline && !node.is_output) {
-            diag.total_runtime_ns += fc.runtime_ns();
-            diag.total_objective_ns += fc.objective_ns();
-            continue;
-        }
-
-        const double root_bytes = static_cast<double>(std::max<int64_t>(1, node.estimated_root_bytes));
-        if (spec.placement == PlacementKind::ComputeRoot || node.is_output) {
-            const double eff_bw = (slc_budget > 0 && root_bytes <= static_cast<double>(slc_budget)) ?
-                                      costs.slc_bw_bytes_per_ns :
-                                      costs.dram_bw_bytes_per_ns;
-            fc.mem_transfer_ns = ((node.is_output ? 1.0 : 2.0) * root_bytes) / std::max(1.0, eff_bw);
-            if (!node.is_output) {
-                fc.alloc_ns = root_bytes * costs.alloc_ns_per_byte;
-            }
-            const uint64_t par_tasks =
-                estimate_parallel_task_trips(node, trace, spec, hw_model.caps.is_gpu);
-            fc.launch_sync_ns = costs.launch_or_barrier_ns +
-                                (hw_model.caps.is_gpu ? 0.0 :
-                                                        static_cast<double>(par_tasks) * costs.per_task_dispatch_ns);
-            if (fs.realized_ast_ops > 64) {
-                fc.ast_compile_penalty_ns =
-                    static_cast<double>(fs.realized_ast_ops - 64) * costs.ast_inline_compile_penalty_ns_per_op;
-            }
-        } else {
-            const uint64_t buf_b = fs.store_box_bytes;
-            const double tier_bw = (buf_b <= l1_budget || buf_b <= sh_budget) ? costs.l1_bw_bytes_per_ns :
-                                   (buf_b <= l2_budget)                       ? costs.l2_bw_bytes_per_ns :
-                                                                                costs.dram_bw_bytes_per_ns;
-            fc.mem_transfer_ns = (2.0 * root_bytes * fs.evaluation_multiplier) / std::max(1.0, tier_bw);
-        }
-
-        diag.total_runtime_ns += fc.runtime_ns();
-        diag.total_objective_ns += fc.objective_ns();
+        EvaluatedFuncState &fs = diag.funcs[idx];
+        fs.cost = estimate_func_cost(node, spec, fs, trace, hw_model, budgets);
+        diag.total_runtime_ns += fs.cost.runtime_ns();
+        diag.total_objective_ns += fs.cost.objective_ns();
     }
 
     return diag;
