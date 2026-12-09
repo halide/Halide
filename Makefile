@@ -2619,6 +2619,13 @@ ifeq ($(UNAME), Darwin)
 	install_name_tool -id @rpath/$(@F) $(CURDIR)/$@
 endif
 
+# The plugin's name doesn't match its source directory, so the libautoschedule_% rule can't build it.
+$(BIN_DIR)/libautoschedule_profileguided.$(PLUGIN_EXT): $(DISTRIB_DIR)/lib/libHalide.$(SHARED_EXT)
+	$(MAKE) -f $(SRC_DIR)/autoschedulers/profile_guided/Makefile $@ HALIDE_DISTRIB_PATH=$(CURDIR)/$(DISTRIB_DIR)
+ifeq ($(UNAME), Darwin)
+	install_name_tool -id @rpath/$(@F) $(CURDIR)/$@
+endif
+
 $(DISTRIB_DIR)/lib/libautoschedule_profileguided.$(PLUGIN_EXT): $(BIN_DIR)/libautoschedule_profileguided.$(PLUGIN_EXT)
 	@mkdir -p $(@D) $(DISTRIB_DIR)/bin
 	$(MAKE) -f $(SRC_DIR)/autoschedulers/profile_guided/Makefile $(BIN_DIR)/halide_profile_guided_worker HALIDE_DISTRIB_PATH=$(CURDIR)/$(DISTRIB_DIR)
