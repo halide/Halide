@@ -152,30 +152,17 @@ void dump_algebra(std::ostream &o, const std::string &indent, const StageAlgebra
         const ContractionTrait &c = *a.contraction;
         o << indent << "contraction op=" << static_cast<int>(c.op) << " assoc=" << b(c.associative)
           << " comm=" << b(c.commutative) << " mma=" << b(c.is_bilinear_mma) << " lhs=" << type_str(c.lhs_type)
-          << " rhs=" << type_str(c.rhs_type) << " acc=" << type_str(c.acc_type) << " lane=" << c.preferred_lane_dim
-          << " partners=" << join(c.broadcast_partner_dims) << " roles=[";
-        for (size_t i = 0; i < c.operand_roles.size(); ++i) {
-            o << (i ? "," : "") << "[";
-            for (size_t j = 0; j < c.operand_roles[i].size(); ++j) {
-                o << (j ? "," : "") << static_cast<int>(c.operand_roles[i][j]);
-            }
-            o << "]";
-        }
-        o << "]\n";
+          << " rhs=" << type_str(c.rhs_type) << " acc=" << type_str(c.acc_type) << "\n";
     }
     if (a.scatter) {
-        o << indent << "scatter tileable=" << join(a.scatter->pure_tileable_dims)
-          << " scattered=" << join(a.scatter->scattered_dims) << " assoc=" << b(a.scatter->associative)
+        o << indent << "scatter tileable=" << join(a.scatter->pure_tileable_dims) << " assoc=" << b(a.scatter->associative)
           << " comm=" << b(a.scatter->commutative) << "\n";
     }
     if (a.scan) {
-        o << indent << "scan serial_rvars=" << join(a.scan->serial_rvar_indices)
-          << " lanes=" << join(a.scan->parallel_lane_pure_dims) << "\n";
+        o << indent << "scan\n";
     }
     const BranchFoldTrait &bf = a.branch_folding;
-    o << indent << "branch phases=" << join(bf.phase_periods_per_dim) << " fanout=" << bf.rvar_mux_fanout
-      << " pure_inv_ctrl=" << b(bf.has_pure_invariant_rvar_control) << " clamp=" << b(bf.is_pure_boundary_clamp)
-      << " id_wrapper=" << b(bf.is_identity_image_wrapper) << " select_mux=" << b(bf.has_select_or_mux)
+    o << indent << "branch id_wrapper=" << b(bf.is_identity_image_wrapper) << " select_mux=" << b(bf.has_select_or_mux)
       << " select_mux_only=" << b(bf.is_pure_select_mux_only) << "\n";
 }
 
@@ -223,7 +210,6 @@ void dump_func_graph(std::ostream &o, const FuncGraphInfo &dag) {
           << " octave=" << n.pyramid_octave << " reuse_lane=" << n.preferred_reuse_lane_dim
           << " nonwrapper_rvar_producer=" << b(n.has_nonwrapper_rvar_producer) << "\n";
         o << "  align_q=" << n.align_quantum_x << "x" << n.align_quantum_y << " phase=" << join(n.phase_period_per_dim)
-          << " interleaved_ch=" << b(n.prefers_interleaved_channels)
           << " interleaved_stride=" << b(n.has_interleaved_output_stride)
           << " clamp_select=" << b(n.has_boundary_clamp_select)
           << " slice_indep_pyr=" << b(n.has_slice_independent_pyramid) << "\n";

@@ -1035,34 +1035,13 @@ AccessRelation analyze_multi_site_access(
 StageAlgebra analyze_stage_definition(
     const std::string &func_name,
     const std::vector<std::string> &func_pure_args,
-    const std::vector<int64_t> &pure_extent_estimates,
     const Definition &def,
     bool is_pure_stage,
-    int max_let_nodes,
-    int max_phase_period) {
+    int max_let_nodes) {
     StageAlgebra alg;
     if (!def.defined()) {
         return alg;
     }
-
-    // Extract active pure vars and RVars for this stage.
-    std::vector<std::string> stage_pure_vars;
-    std::vector<int64_t> stage_pure_exts;
-    if (is_pure_stage) {
-        stage_pure_vars = func_pure_args;
-        stage_pure_exts = pure_extent_estimates;
-    } else {
-        for (size_t i = 0; i < def.args().size() && i < func_pure_args.size(); ++i) {
-            const Variable *v = def.args()[i].as<Variable>();
-            if (v && !v->param.defined() && !v->reduction_domain.defined() &&
-                v->name == func_pure_args[i]) {
-                stage_pure_vars.push_back(v->name);
-                stage_pure_exts.push_back(
-                    i < pure_extent_estimates.size() ? pure_extent_estimates[i] : 64);
-            }
-        }
-    }
-    std::set<std::string> pure_set(stage_pure_vars.begin(), stage_pure_vars.end());
 
     std::vector<std::string> stage_rvars;
     for (const ReductionVariable &rv : def.schedule().rvars()) {
@@ -1113,20 +1092,6 @@ StageAlgebra analyze_stage_definition(
     }
 
     // 1. Branch folding & identity-image wrapper traits.
-    alg.branch_folding.phase_periods_per_dim.assign(func_pure_args.size(), 1);
-    for (size_t d = 0; d < func_pure_args.size(); ++d) {
-        int p = 1;
-        for (const Expr &cv : canon_vals) {
-            p = std::min(max_phase_period,
-                         std::lcm(p, extract_var_phase_period(cv, func_pure_args[d], max_phase_period)));
-        }
-        if (canon_pred.defined()) {
-            p = std::min(max_phase_period,
-                         std::lcm(p, extract_var_phase_period(canon_pred, func_pure_args[d], max_phase_period)));
-        }
-        alg.branch_folding.phase_periods_per_dim[d] = p;
-    }
-
     if (is_pure_stage && (!def.predicate().defined() || is_const_one(def.predicate())) &&
         def.values().size() == 1 && def.values()[0].defined()) {
         if (const Call *ic = def.values()[0].as<Call>()) {
@@ -1142,37 +1107,6 @@ StageAlgebra analyze_stage_definition(
                 alg.branch_folding.is_identity_image_wrapper = identity;
             }
         }
-    }
-
-    if (is_pure_stage && !pure_set.empty()) {
-        bool clamp_found = false;
-        for (const Expr &cv : canon_vals) {
-            if (!cv.defined() || clamp_found) {
-                break;
-            }
-            visit_with(
-                cv,
-                [&](auto *self, const Select *op) {
-                    if (expr_uses_any_var(op->condition, pure_set)) {
-                        clamp_found = true;
-                        return;
-                    }
-                    self->visit_base(op);
-                },
-                [&](auto *self, const Call *op) {
-                    if (op->call_type == Call::Image || op->call_type == Call::Halide) {
-                        for (const Expr &a : op->args) {
-                            if ((a.as<Min>() || a.as<Max>() || a.as<Select>()) &&
-                                expr_uses_any_var(a, pure_set)) {
-                                clamp_found = true;
-                                return;
-                            }
-                        }
-                    }
-                    self->visit_base(op);
-                });
-        }
-        alg.branch_folding.is_pure_boundary_clamp = clamp_found;
     }
 
     if (is_pure_stage) {
@@ -1233,7 +1167,7 @@ StageAlgebra analyze_stage_definition(
     }
 
     std::vector<int> pure_lhs_dims;
-    std::vector<int> scattered_lhs_dims;
+    bool has_scattered_lhs_dim = false;
     Scope<int> empty_scope;
     for (size_t d = 0; d < canon_args.size(); ++d) {
         const Variable *v = canon_args[d].as<Variable>();
@@ -1249,7 +1183,7 @@ StageAlgebra analyze_stage_definition(
         }
         if (expr_has_data_load(canon_args[d], empty_scope) ||
             (!has_seq_self_dep && any_impure_rvar && expr_uses_any_var(canon_args[d], rvar_set))) {
-            scattered_lhs_dims.push_back(static_cast<int>(d));
+            has_scattered_lhs_dim = true;
         }
     }
 
@@ -1257,76 +1191,19 @@ StageAlgebra analyze_stage_definition(
                               prove_associativity(func_name, def.args(), def.values()) :
                               AssociativeOp{};
 
-    if (!scattered_lhs_dims.empty()) {
+    if (has_scattered_lhs_dim) {
         ScatterTrait sc;
         sc.pure_tileable_dims = std::move(pure_lhs_dims);
-        sc.scattered_dims = std::move(scattered_lhs_dims);
         sc.associative = assoc.associative();
         sc.commutative = assoc.commutative();
         alg.scatter = std::move(sc);
     }
 
     if (has_seq_self_dep) {
-        ScanTrait st;
-        for (size_t ri = 0; ri < stage_rvars.size(); ++ri) {
-            st.serial_rvar_indices.push_back(static_cast<int>(ri));
-        }
-        for (size_t pi = 0; pi < stage_pure_vars.size(); ++pi) {
-            st.parallel_lane_pure_dims.push_back(static_cast<int>(pi));
-        }
-        alg.scan = std::move(st);
+        alg.scan = ScanTrait{};
     }
 
-    // RVar mux / Select constant-folding fanout & pure-invariant RVar control.
-    if (!rvar_set.empty()) {
-        const std::set<std::string> stride1_set =
-            !stage_pure_vars.empty() ? std::set<std::string>{stage_pure_vars[0]} : std::set<std::string>{};
-        int max_fanout = 1;
-        auto count_sel_chain = [&](auto &self_fn, const Expr &cur) -> int {
-            const Select *sel = cur.as<Select>();
-            if (!sel || !expr_uses_any_var(sel->condition, rvar_set) ||
-                expr_uses_any_var(sel->condition, pure_set)) {
-                return 1;
-            }
-            return self_fn(self_fn, sel->true_value) + self_fn(self_fn, sel->false_value);
-        };
-        for (const Expr &cv : canon_vals) {
-            visit_with(
-                cv,
-                [&](auto *self, const Select *op) {
-                    max_fanout = std::max(max_fanout, std::min(16, count_sel_chain(count_sel_chain, Expr(op))));
-                    if (!stride1_set.empty() && expr_uses_any_var(op->condition, rvar_set) &&
-                        !expr_uses_any_var(op->condition, stride1_set)) {
-                        alg.branch_folding.has_pure_invariant_rvar_control = true;
-                    }
-                    self->visit_base(op);
-                },
-                [&](auto *self, const Call *op) {
-                    if (op->is_intrinsic(Call::mux) && op->args.size() >= 3 &&
-                        expr_uses_any_var(op->args[0], rvar_set)) {
-                        if (!expr_uses_any_var(op->args[0], pure_set)) {
-                            max_fanout = std::max(
-                                max_fanout, std::min(16, static_cast<int>(op->args.size()) - 1));
-                        }
-                        if (!stride1_set.empty() && !expr_uses_any_var(op->args[0], stride1_set)) {
-                            alg.branch_folding.has_pure_invariant_rvar_control = true;
-                        }
-                    }
-                    self->visit_base(op);
-                });
-        }
-        if (canon_pred.defined() && !is_const_one(canon_pred) && expr_uses_any_var(canon_pred, rvar_set)) {
-            if (!expr_uses_any_var(canon_pred, pure_set)) {
-                max_fanout = std::max(max_fanout, 2);
-            }
-            if (!stride1_set.empty() && !expr_uses_any_var(canon_pred, stride1_set)) {
-                alg.branch_folding.has_pure_invariant_rvar_control = true;
-            }
-        }
-        alg.branch_folding.rvar_mux_fanout = max_fanout;
-    }
-
-    // 3. Associative Contraction & Operand-vs-Pure-Axis Reuse Matrix.
+    // 3. Associative contraction.
     if (!stage_rvars.empty() && !has_seq_self_dep && !alg.scatter.has_value() && assoc.associative()) {
         ContractionTrait ct;
         ct.associative = true;
@@ -1347,103 +1224,6 @@ StageAlgebra analyze_stage_definition(
             }
         }
 
-        // Build operand-vs-pure-dim incidence matrix over distinct non-self RVar-indexed operands.
-        std::map<std::string, AccessRelation> rvar_operand_rels;
-        for (const SimpleCallSite &cs : calls) {
-            if (cs.call_type == Call::Halide && cs.name == func_name) {
-                continue;
-            }
-            bool uses_rvar = false;
-            for (const Expr &a : cs.args) {
-                if (expr_uses_any_var(a, rvar_set)) {
-                    uses_rvar = true;
-                    break;
-                }
-            }
-            if (!uses_rvar) {
-                continue;
-            }
-            const std::string key = (cs.call_type == Call::Halide ? "F:" : "I:") + cs.name;
-            AccessRelation site_rel = analyze_call_access(stage_pure_vars, stage_rvars, cs.args, {}, max_let_nodes);
-            auto it = rvar_operand_rels.find(key);
-            if (it == rvar_operand_rels.end()) {
-                rvar_operand_rels.emplace(key, std::move(site_rel));
-            } else {
-                it->second = AccessRelation::unify(it->second, site_rel);
-            }
-        }
-
-        const int n_pure = static_cast<int>(stage_pure_vars.size());
-        std::vector<int> coalesced_cnt(static_cast<size_t>(n_pure), 0);
-        std::vector<int> broadcast_cnt(static_cast<size_t>(n_pure), 0);
-
-        for (const auto &[_, orel] : rvar_operand_rels) {
-            std::vector<OperandDimRole> roles(static_cast<size_t>(n_pure), OperandDimRole::Broadcast);
-            for (int d = 0; d < n_pure; ++d) {
-                const uint32_t bit = (d < 32) ? (uint32_t{1} << d) : 0u;
-                bool any_dep = false;
-                bool any_gather = false;
-                for (const DimRelation &dr : orel.dims) {
-                    if ((dr.var_dep_mask & bit) != 0) {
-                        any_dep = true;
-                        any_gather = any_gather || dr.is_data_dependent();
-                    }
-                }
-                if (!any_dep) {
-                    roles[static_cast<size_t>(d)] = OperandDimRole::Broadcast;
-                    ++broadcast_cnt[static_cast<size_t>(d)];
-                } else if (any_gather) {
-                    roles[static_cast<size_t>(d)] = OperandDimRole::Gathered;
-                } else if (!orel.dims.empty() && orel.dims[0].kind == CoordKind::Affine &&
-                           orel.dims[0].var_ordinal == d &&
-                           orel.dims[0].scale_num == 1 && orel.dims[0].scale_den == 1) {
-                    roles[static_cast<size_t>(d)] = OperandDimRole::Coalesced;
-                    ++coalesced_cnt[static_cast<size_t>(d)];
-                } else {
-                    roles[static_cast<size_t>(d)] = OperandDimRole::AffineOrStencil;
-                }
-            }
-            ct.operand_roles.push_back(std::move(roles));
-        }
-
-        if (rvar_operand_rels.size() >= 2) {
-            int best_lane = -1;
-            int best_score = -1;
-            for (int d = 0; d < n_pure; ++d) {
-                const int64_t ext = (d < static_cast<int>(stage_pure_exts.size())) ? stage_pure_exts[d] : 64;
-                if (ext < 8) {
-                    continue;
-                }
-                if (coalesced_cnt[static_cast<size_t>(d)] >= 1 &&
-                    broadcast_cnt[static_cast<size_t>(d)] >= 1) {
-                    const int score = 2 * coalesced_cnt[static_cast<size_t>(d)] +
-                                      broadcast_cnt[static_cast<size_t>(d)];
-                    if (score > best_score) {
-                        best_score = score;
-                        best_lane = d;
-                    }
-                }
-            }
-            ct.preferred_lane_dim = best_lane;
-            if (best_lane >= 0) {
-                std::vector<std::pair<int64_t, int>> partners;
-                for (int d = 0; d < n_pure; ++d) {
-                    const int64_t ext = (d < static_cast<int>(stage_pure_exts.size())) ? stage_pure_exts[d] : 64;
-                    if (d == best_lane || ext < 2 || broadcast_cnt[static_cast<size_t>(d)] < 1) {
-                        continue;
-                    }
-                    const int64_t key = static_cast<int64_t>(broadcast_cnt[static_cast<size_t>(d)]) * 1024 +
-                                        std::min<int64_t>(ext, 512);
-                    partners.emplace_back(key, d);
-                }
-                std::stable_sort(partners.begin(), partners.end(),
-                                 [](const auto &a, const auto &b) { return a.first > b.first; });
-                for (const auto &[_, d] : partners) {
-                    ct.broadcast_partner_dims.push_back(d);
-                }
-            }
-        }
-
         alg.contraction = std::move(ct);
     }
 
@@ -1454,13 +1234,11 @@ StageAlgebra analyze_pure_expr(const std::vector<Var> &pure_vars, const Expr &va
     Func f("pgas_alg_pure");
     f(pure_vars) = value;
     std::vector<std::string> names;
-    std::vector<int64_t> exts;
     for (const Var &v : pure_vars) {
         names.push_back(v.name());
-        exts.push_back(64);
     }
     return analyze_stage_definition(
-        f.name(), names, exts, f.function().definition(), /*is_pure_stage=*/true);
+        f.name(), names, f.function().definition(), /*is_pure_stage=*/true);
 }
 
 StageAlgebra analyze_reduction_expr(const std::vector<Var> &pure_vars,
@@ -1487,13 +1265,11 @@ StageAlgebra analyze_reduction_expr(const std::vector<Var> &pure_vars,
         break;
     }
     std::vector<std::string> names;
-    std::vector<int64_t> exts;
     for (const Var &v : pure_vars) {
         names.push_back(v.name());
-        exts.push_back(64);
     }
     return analyze_stage_definition(
-        f.name(), names, exts, f.function().updates()[0], /*is_pure_stage=*/false);
+        f.name(), names, f.function().updates()[0], /*is_pure_stage=*/false);
 }
 
 }  // namespace ProfileGuided

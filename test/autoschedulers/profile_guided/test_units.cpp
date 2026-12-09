@@ -4064,23 +4064,12 @@ bool test_program_algebra_and_composition() {
         PGAS_CHECK(dot_alg.contraction->is_bilinear_mma);
         PGAS_CHECK(dot_alg.contraction->acc_type == Int(32));
         PGAS_CHECK(dot_alg.ops.widening_macc_ops >= 1 || dot_alg.ops.min_elem_bytes == 1);
-        PGAS_CHECK(dot_alg.contraction->preferred_lane_dim == 1);
-        PGAS_CHECK(!dot_alg.contraction->broadcast_partner_dims.empty() &&
-                   dot_alg.contraction->broadcast_partner_dims[0] == 0);
 
         StageAlgebra max_alg = analyze_reduction_expr(
             {x, y}, a_u8(x + r, y), AssocOpKind::Max);
         PGAS_CHECK(max_alg.contraction.has_value());
         PGAS_CHECK(max_alg.contraction->op == AssocOpKind::Max);
         PGAS_CHECK(!max_alg.contraction->is_bilinear_mma);
-
-        // Bayer / modular phase period & pure boundary-clamp wrapper detection on raw Exprs.
-        StageAlgebra bayer_alg = analyze_pure_expr(
-            {x, y}, select((x % 2) == 0 && (y % 4) == 0, a_u8(x / 2, y), uint8_t(0)));
-        PGAS_CHECK(bayer_alg.branch_folding.phase_periods_per_dim.size() == 2);
-        PGAS_CHECK(bayer_alg.branch_folding.phase_periods_per_dim[0] == 2);
-        PGAS_CHECK(bayer_alg.branch_folding.phase_periods_per_dim[1] == 4);
-        PGAS_CHECK(bayer_alg.branch_folding.is_pure_boundary_clamp);
 
         Buffer<uint8_t> raw_buf(64, 64, "alg_raw_buf");
         StageAlgebra id_wrap = analyze_pure_expr({x, y}, raw_buf(x, y));

@@ -1671,18 +1671,8 @@ FuncGraphInfo analyze_program_graph(const Pipeline &pipeline,
                 std::optional<int64_t> sd = try_eval_const_i64(ob.stride_constraint(od));
                 if (sd && *sd == 1 && (!s0 || *s0 > 1)) {
                     node.has_interleaved_output_stride = true;
-                    node.prefers_interleaved_channels = true;
                     break;
                 }
-            }
-        }
-        if (node.root_bounds.size() >= 3 && !node.prefers_interleaved_channels) {
-            int64_t ext0 = node.root_bounds[0].extent_est;
-            int64_t ext1 = node.root_bounds[1].extent_est;
-            int64_t ext2 = node.root_bounds[2].extent_est;
-            if (((ext2 >= 2 && ext2 <= 4) && ext0 > 4 && ext1 > 4) ||
-                ((ext0 >= 2 && ext0 <= 4) && ext1 > 4 && ext2 > 4)) {
-                node.prefers_interleaved_channels = true;
             }
         }
 
@@ -1768,14 +1758,7 @@ FuncGraphInfo analyze_program_graph(const Pipeline &pipeline,
 
                 // Collect all Halide Func and Image calls in this stage.
                 const int max_let_nodes = (std::max)(1, dtune.small_let_unfold_max_nodes);
-                std::vector<int64_t> root_ext_ests;
-                root_ext_ests.reserve(node.root_bounds.size());
-                for (const DimBound &rb : node.root_bounds) {
-                    root_ext_ests.push_back(rb.extent_est);
-                }
-                sa.algebra = analyze_stage_definition(
-                    node.name, f_args, root_ext_ests, def, sa.is_pure,
-                    max_let_nodes, dtune.max_phase_lcm_period);
+                sa.algebra = analyze_stage_definition(node.name, f_args, def, sa.is_pure, max_let_nodes);
                 std::vector<CollectedCallSite> call_sites;
                 for (const Expr &v : def.values()) {
                     collect_stage_calls(v, call_sites, max_let_nodes);

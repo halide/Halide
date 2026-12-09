@@ -115,7 +115,6 @@ struct FuncNode {
     int align_quantum_x = 1;
     int align_quantum_y = 1;
     std::vector<int> phase_period_per_dim;
-    bool prefers_interleaved_channels = false;
     bool has_interleaved_output_stride = false;
     bool has_boundary_clamp_select = false;
     bool has_slice_independent_pyramid = false;
