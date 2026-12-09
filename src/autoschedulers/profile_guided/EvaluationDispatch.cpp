@@ -12,10 +12,12 @@
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <optional>
 #include <sstream>
 #include <string>
+#include <stdexcept>
 #include <system_error>
 #include <utility>
 #include <vector>
@@ -39,21 +41,6 @@ namespace ProfileGuided {
 namespace {
 
 namespace fs = std::filesystem;
-
-bool try_read_text_file(const std::string &path, std::string *out) {
-    std::ifstream in(path, std::ios::in | std::ios::binary);
-    if (!in.is_open()) {
-        return false;
-    }
-    std::ostringstream ss;
-    ss << in.rdbuf();
-    if (in.bad()) {
-        return false;
-    }
-    *out = ss.str();
-    return true;
-}
-
 
 // -----------------------------------------------------------------------------
 // Out-of-process worker location, request serialization, and process execution
@@ -164,23 +151,91 @@ std::string locate_worker_executable(const Options &options) {
     return check_candidate(fs::current_path() / kWorkerExe);
 }
 
-struct ScopedTempFile {
-    std::string path;
+// Candidates remapped onto one isolated sub-pipeline shared by a whole batch.
+struct IsolatedBatch {
+    Pipeline pipeline;
+    std::vector<ImageParam> boundary_params;
+    std::vector<ScheduleTree> candidates;
+};
 
-    ScopedTempFile(const std::string &prefix, const std::string &suffix)
-        : path(file_make_temp(prefix, suffix)) {
+// Builds subgraph `isolated_subgraph_id` of `dag` as a standalone sub-pipeline and remaps every
+// candidate onto it, or returns std::nullopt (evaluate the full pipeline) when either step fails.
+std::optional<IsolatedBatch> try_isolate_batch(const Pipeline &pipeline,
+                                               const std::vector<ScheduleTree> &candidates,
+                                               const FuncGraphInfo &dag,
+                                               const Target &target,
+                                               const HardwareProfile &hw,
+                                               const Options &options,
+                                               int isolated_subgraph_id) {
+    const Target clean_tgt = (target.has_unknowns() ? get_host_target() : target)
+                                 .without_feature(Target::NoRuntime)
+                                 .without_feature(Target::Profile);
+    Pipeline cloned_src = clone_unscheduled_pipeline(pipeline);
+    IsolatedBatch iso;
+    FuncGraphInfo iso_dag;
+    ScheduleTree first_sub_tree;
+    std::map<std::string, std::string> stand_in_to_orig;
+    if (!try_build_isolated_subpipeline(
+            cloned_src, dag, candidates[0], isolated_subgraph_id, clean_tgt, hw, options.tuning,
+            &iso.pipeline, &iso_dag, &first_sub_tree, &iso.boundary_params, &stand_in_to_orig)) {
+        aslog(2) << "ProfileGuided [Iso]: try_build_isolated_subpipeline failed for subgraph "
+                 << isolated_subgraph_id << "\n";
+        return std::nullopt;
     }
+    iso.candidates.reserve(candidates.size());
+    for (const ScheduleTree &c_tree : candidates) {
+        ScheduleTree mapped;
+        if (!remap_candidate_to_isolated_subgraph(iso_dag, stand_in_to_orig, c_tree, &mapped)) {
+            aslog(2) << "ProfileGuided [Iso]: remap failed for subgraph " << isolated_subgraph_id << "\n";
+            return std::nullopt;
+        }
+        iso.candidates.push_back(std::move(mapped));
+    }
+    return iso;
+}
 
-    ~ScopedTempFile() {
-        if (!path.empty()) {
-            std::error_code ec;
-            fs::remove(fs::path(path), ec);
+// Serializes `pipe` to `hlpipe_path` and encodes one worker request per candidate. The pipeline
+// key identifies (serialized pipeline, parameter records, target, hardware profile).
+WorkerPoolBatch make_pool_batch(const Pipeline &pipe,
+                                const std::vector<ScheduleTree> &candidates,
+                                const std::string &hlpipe_path,
+                                const Target &target,
+                                const HardwareProfile &hw,
+                                const Options &options,
+                                bool collect_profile_counters,
+                                int isolated_subgraph_id) {
+    std::vector<uint8_t> hlpipe;
+    std::map<std::string, Parameter> ext_params;
+    Halide::serialize_pipeline(pipe, hlpipe, ext_params);
+    {
+        std::ofstream out(hlpipe_path, std::ios::out | std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char *>(hlpipe.data()), static_cast<std::streamsize>(hlpipe.size()));
+        if (!out) {
+            throw std::runtime_error("failed to write " + hlpipe_path);
         }
     }
 
-    ScopedTempFile(const ScopedTempFile &) = delete;
-    ScopedTempFile &operator=(const ScopedTempFile &) = delete;
-};
+    WorkerRequest request;
+    request.target = target;
+    request.hw = hw;
+    request.options = options;
+    request.collect_profile_counters = collect_profile_counters;
+    request.isolated_subgraph_id = isolated_subgraph_id;
+    request.param_records = encode_parameter_records(ext_params);
+
+    WorkerPoolBatch batch;
+    batch.hlpipe_path = hlpipe_path;
+    batch.requests.reserve(candidates.size());
+    for (const ScheduleTree &cand : candidates) {
+        request.candidate = cand;
+        batch.requests.push_back(encode_worker_request(request));
+    }
+    const std::string identity = std::string(hlpipe.begin(), hlpipe.end()) + request.param_records +
+                                 target.to_string() + hw.to_json();
+    batch.pipeline_key = std::hash<std::string>{}(identity) | 1;  // 0 means "nothing loaded"
+    return batch;
+}
+
 // Evaluates `candidates` sequentially in process, re-inferring shared input bounds if any candidate halo overflows.
 void evaluate_batch_in_process(const Pipeline &pipeline,
                                const std::vector<ScheduleTree> &candidates,
@@ -316,72 +371,17 @@ std::vector<CandidateRunResult> evaluate_candidates_batch(
     }
 
     try {
-        Pipeline iso_pipe;
-        FuncGraphInfo iso_dag;
-        std::vector<ImageParam> iso_boundary_params;
-        std::map<std::string, std::string> iso_stand_in_to_orig;
-        std::vector<ScheduleTree> iso_candidates;
-        int eff_iso_id = isolated_subgraph_id;
-
+        std::optional<IsolatedBatch> isolated;
         if (isolated_subgraph_id >= 0 && options.tuning.search.enable_isolated_subgraph_eval) {
-            Target clean_tgt = (target.has_unknowns() ? get_host_target() : target)
-                                   .without_feature(Target::NoRuntime)
-                                   .without_feature(Target::Profile);
-            Pipeline cloned_src = clone_unscheduled_pipeline(pipeline);
-            ScheduleTree dummy_sub_tree;
-            if (try_build_isolated_subpipeline(
-                    cloned_src, dag, candidates[0], isolated_subgraph_id, clean_tgt, hw, options.tuning,
-                    &iso_pipe, &iso_dag, &dummy_sub_tree, &iso_boundary_params, &iso_stand_in_to_orig)) {
-                iso_candidates.reserve(candidates.size());
-                bool all_remapped = true;
-                for (const ScheduleTree &c_tree : candidates) {
-                    ScheduleTree mapped;
-                    if (!remap_candidate_to_isolated_subgraph(iso_dag, iso_stand_in_to_orig, c_tree, &mapped)) {
-                        aslog(2) << "ProfileGuided [Iso]: remap failed for subgraph " << isolated_subgraph_id << "\n";
-                        all_remapped = false;
-                        break;
-                    }
-                    iso_candidates.push_back(std::move(mapped));
-                }
-                if (all_remapped) {
-                    eff_iso_id = -1;
-                } else {
-                    iso_candidates.clear();
-                }
-            } else {
-                aslog(2) << "ProfileGuided [Iso]: try_build_isolated_subpipeline failed for subgraph "
-                         << isolated_subgraph_id << "\n";
-            }
+            isolated = try_isolate_batch(pipeline, candidates, dag, target, hw, options, isolated_subgraph_id);
         }
 
-        const Pipeline &serial_pipe = iso_candidates.empty() ? pipeline : iso_pipe;
-        const std::vector<ScheduleTree> &active_cands = iso_candidates.empty() ? candidates : iso_candidates;
-
-        ScopedTempFile hlpipe_file("pgas_bpipe_", ".hlpipe");
-        std::map<std::string, Parameter> ext_params;
-        Halide::serialize_pipeline(serial_pipe, hlpipe_file.path, ext_params);
-
-        WorkerRequest request;
-        request.target = target;
-        request.hw = hw;
-        request.options = options;
-        request.collect_profile_counters = collect_profile_counters;
-        request.isolated_subgraph_id = eff_iso_id;
-        request.param_records = encode_parameter_records(ext_params);
-
-        WorkerPoolBatch batch;
-        batch.hlpipe_path = hlpipe_file.path;
-        batch.requests.reserve(active_cands.size());
-        for (const ScheduleTree &cand : active_cands) {
-            request.candidate = cand;
-            batch.requests.push_back(encode_worker_request(request));
-        }
-        {
-            std::string identity;
-            try_read_text_file(hlpipe_file.path, &identity);
-            identity += request.param_records + target.to_string() + hw.to_json();
-            batch.pipeline_key = std::hash<std::string>{}(identity) | 1;  // 0 means "nothing loaded"
-        }
+        // Workers load the pipeline from this file, so it must outlive the pool evaluation.
+        TemporaryFile hlpipe_file("pgas_bpipe_", ".hlpipe");
+        const WorkerPoolBatch batch = make_pool_batch(
+            isolated ? isolated->pipeline : pipeline, isolated ? isolated->candidates : candidates,
+            hlpipe_file.pathname(), target, hw, options, collect_profile_counters,
+            isolated ? -1 : isolated_subgraph_id);
 
         // Compile up to half the physical cores' worth of candidates at once; each worker is
         // single-threaded while compiling, and timing never overlaps compilation.
@@ -414,7 +414,6 @@ std::vector<CandidateRunResult> evaluate_candidates_batch(
         collect_profile_counters, isolated_subgraph_id, batch_timer, &results);
     return results;
 }
-
 
 }  // namespace ProfileGuided
 }  // namespace Autoscheduler
