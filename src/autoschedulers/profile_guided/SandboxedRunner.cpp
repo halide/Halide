@@ -722,36 +722,70 @@ public:
     ScopedProfilerSleepTime &operator=(const ScopedProfilerSleepTime &) = delete;
 };
 
+// -----------------------------------------------------------------------------
+// FuncProfileMetrics fields
+// -----------------------------------------------------------------------------
+
+// One `FuncProfileMetrics` field: its `pgas_candidate_result_v1` key (after `func.`) and member
+// (`real` or `count`). `per_run` fields copy a `halide_profiler_func_stats` counter that is summed
+// over a Func's profiler slots and divided by the pipeline's `runs`.
+struct FuncMetricField {
+    const char *key;
+    double FuncProfileMetrics::*real;
+    uint64_t FuncProfileMetrics::*count;
+    uint64_t halide_profiler_func_stats::*per_run;
+    double parse_fallback;
+};
+
+#define PGAS_REAL_FIELD(name, fallback) {#name, &FuncProfileMetrics::name, nullptr, nullptr, fallback}
+#define PGAS_COUNT_FIELD(name) {#name, nullptr, &FuncProfileMetrics::name, nullptr, 0.0}
+#define PGAS_PER_RUN_FIELD(name) {#name, nullptr, &FuncProfileMetrics::name, &halide_profiler_func_stats::name, 0.0}
+
+// In serialization order.
+const FuncMetricField kFuncMetricFields[] = {
+    PGAS_REAL_FIELD(time_ns, 0.0),
+    PGAS_COUNT_FIELD(memory_peak),
+    PGAS_COUNT_FIELD(stack_peak),
+    PGAS_PER_RUN_FIELD(memory_total),
+    PGAS_PER_RUN_FIELD(num_allocs),
+    PGAS_REAL_FIELD(avg_active_threads, 1.0),
+    PGAS_PER_RUN_FIELD(parallel_loops),
+    PGAS_PER_RUN_FIELD(parallel_tasks),
+    PGAS_PER_RUN_FIELD(points_required_at_root),
+    PGAS_PER_RUN_FIELD(points_computed),
+    PGAS_PER_RUN_FIELD(scalar_loads),
+    PGAS_PER_RUN_FIELD(vector_loads),
+    PGAS_PER_RUN_FIELD(gathers),
+    PGAS_PER_RUN_FIELD(bytes_loaded),
+    PGAS_PER_RUN_FIELD(scalar_stores),
+    PGAS_PER_RUN_FIELD(vector_stores),
+    PGAS_PER_RUN_FIELD(scatters),
+    PGAS_PER_RUN_FIELD(bytes_stored),
+    PGAS_PER_RUN_FIELD(realizations),
+    PGAS_PER_RUN_FIELD(productions),
+    PGAS_PER_RUN_FIELD(points_required_at_realization),
+    PGAS_PER_RUN_FIELD(points_required_at_production),
+    PGAS_PER_RUN_FIELD(points_required_inwards),
+    PGAS_PER_RUN_FIELD(productions_if_inwards),
+    PGAS_REAL_FIELD(device_copy_time_ns, 0.0),
+    PGAS_COUNT_FIELD(device_copy_bytes),
+};
+
+#undef PGAS_REAL_FIELD
+#undef PGAS_COUNT_FIELD
+#undef PGAS_PER_RUN_FIELD
+
 // Raw accumulator for rolling up multiple profiler slots sharing the same Func IR name.
 struct RawFuncAccum {
     std::string func_name;
     uint64_t time = 0;
     uint64_t memory_peak = 0;
     uint64_t stack_peak = 0;
-    uint64_t memory_total = 0;
-    uint64_t num_allocs = 0;
     uint64_t active_threads_num = 0;
     uint64_t active_threads_den = 0;
-    uint64_t parallel_loops = 0;
-    uint64_t parallel_tasks = 0;
-    uint64_t points_required_at_root = 0;
-    uint64_t points_computed = 0;
-    uint64_t scalar_loads = 0;
-    uint64_t vector_loads = 0;
-    uint64_t gathers = 0;
-    uint64_t bytes_loaded = 0;
-    uint64_t scalar_stores = 0;
-    uint64_t vector_stores = 0;
-    uint64_t scatters = 0;
-    uint64_t bytes_stored = 0;
-    uint64_t realizations = 0;
-    uint64_t productions = 0;
-    uint64_t points_required_at_realization = 0;
-    uint64_t points_required_at_production = 0;
-    uint64_t points_required_inwards = 0;
-    uint64_t productions_if_inwards = 0;
     uint64_t device_copy_time = 0;
     uint64_t device_copy_bytes = 0;
+    FuncProfileMetrics per_run_totals;  // sums of the `per_run` fields of kFuncMetricFields
 };
 
 // Resolves the canonical Func IR name for profiler slot `idx` in `p`, or returns empty if out of range/unnamed.
@@ -785,28 +819,13 @@ void accumulate_profiler_func_slot(const halide_profiler_pipeline_stats *p,
         a.time += f.time;
         a.memory_peak = (std::max)(a.memory_peak, f.memory_peak);
         a.stack_peak = (std::max)(a.stack_peak, f.stack_peak);
-        a.memory_total += f.memory_total;
-        a.num_allocs += f.num_allocs;
         a.active_threads_num += f.active_threads_numerator;
         a.active_threads_den += f.active_threads_denominator;
-        a.parallel_loops += f.parallel_loops;
-        a.parallel_tasks += f.parallel_tasks;
-        a.points_required_at_root += f.points_required_at_root;
-        a.points_computed += f.points_computed;
-        a.scalar_loads += f.scalar_loads;
-        a.vector_loads += f.vector_loads;
-        a.gathers += f.gathers;
-        a.bytes_loaded += f.bytes_loaded;
-        a.scalar_stores += f.scalar_stores;
-        a.vector_stores += f.vector_stores;
-        a.scatters += f.scatters;
-        a.bytes_stored += f.bytes_stored;
-        a.realizations += f.realizations;
-        a.productions += f.productions;
-        a.points_required_at_realization += f.points_required_at_realization;
-        a.points_required_at_production += f.points_required_at_production;
-        a.points_required_inwards += f.points_required_inwards;
-        a.productions_if_inwards += f.productions_if_inwards;
+        for (const FuncMetricField &field : kFuncMetricFields) {
+            if (field.per_run != nullptr) {
+                a.per_run_totals.*field.count += f.*field.per_run;
+            }
+        }
         return;
     }
 
@@ -834,30 +853,15 @@ FuncProfileMetrics build_func_profile_metrics(const RawFuncAccum &a,
     m.time_ns = static_cast<double>(a.time) / static_cast<double>(billed_runs);
     m.memory_peak = a.memory_peak;
     m.stack_peak = a.stack_peak;
-    m.memory_total = a.memory_total / runs;
-    m.num_allocs = a.num_allocs / runs;
     m.avg_active_threads = a.active_threads_den > 0 ?
                                static_cast<double>(a.active_threads_num) /
                                    static_cast<double>(a.active_threads_den) :
                                1.0;
-    m.parallel_loops = a.parallel_loops / runs;
-    m.parallel_tasks = a.parallel_tasks / runs;
-    m.points_required_at_root = a.points_required_at_root / runs;
-    m.points_computed = a.points_computed / runs;
-    m.scalar_loads = a.scalar_loads / runs;
-    m.vector_loads = a.vector_loads / runs;
-    m.gathers = a.gathers / runs;
-    m.bytes_loaded = a.bytes_loaded / runs;
-    m.scalar_stores = a.scalar_stores / runs;
-    m.vector_stores = a.vector_stores / runs;
-    m.scatters = a.scatters / runs;
-    m.bytes_stored = a.bytes_stored / runs;
-    m.realizations = a.realizations / runs;
-    m.productions = a.productions / runs;
-    m.points_required_at_realization = a.points_required_at_realization / runs;
-    m.points_required_at_production = a.points_required_at_production / runs;
-    m.points_required_inwards = a.points_required_inwards / runs;
-    m.productions_if_inwards = a.productions_if_inwards / runs;
+    for (const FuncMetricField &field : kFuncMetricFields) {
+        if (field.per_run != nullptr) {
+            m.*field.count = a.per_run_totals.*field.count / runs;
+        }
+    }
     m.device_copy_time_ns = static_cast<double>(a.device_copy_time) / static_cast<double>(billed_runs);
     m.device_copy_bytes = a.device_copy_bytes / runs;
     return m;
@@ -1335,58 +1339,22 @@ void parse_func_metric_field(const std::string &key,
                              FuncProfileMetrics *func) {
     if (key == "func.func_name") {
         func->func_name = unescape_line(val);
-    } else if (key == "func.time_ns") {
-        func->time_ns = parse_double_val(val);
-    } else if (key == "func.memory_peak") {
-        func->memory_peak = parse_u64_val(val);
-    } else if (key == "func.stack_peak") {
-        func->stack_peak = parse_u64_val(val);
-    } else if (key == "func.memory_total") {
-        func->memory_total = parse_u64_val(val);
-    } else if (key == "func.num_allocs") {
-        func->num_allocs = parse_u64_val(val);
-    } else if (key == "func.avg_active_threads") {
-        func->avg_active_threads = parse_double_val(val, 1.0);
-    } else if (key == "func.parallel_loops") {
-        func->parallel_loops = parse_u64_val(val);
-    } else if (key == "func.parallel_tasks") {
-        func->parallel_tasks = parse_u64_val(val);
-    } else if (key == "func.points_required_at_root") {
-        func->points_required_at_root = parse_u64_val(val);
-    } else if (key == "func.points_computed") {
-        func->points_computed = parse_u64_val(val);
-    } else if (key == "func.scalar_loads") {
-        func->scalar_loads = parse_u64_val(val);
-    } else if (key == "func.vector_loads") {
-        func->vector_loads = parse_u64_val(val);
-    } else if (key == "func.gathers") {
-        func->gathers = parse_u64_val(val);
-    } else if (key == "func.bytes_loaded") {
-        func->bytes_loaded = parse_u64_val(val);
-    } else if (key == "func.scalar_stores") {
-        func->scalar_stores = parse_u64_val(val);
-    } else if (key == "func.vector_stores") {
-        func->vector_stores = parse_u64_val(val);
-    } else if (key == "func.scatters") {
-        func->scatters = parse_u64_val(val);
-    } else if (key == "func.bytes_stored") {
-        func->bytes_stored = parse_u64_val(val);
-    } else if (key == "func.realizations") {
-        func->realizations = parse_u64_val(val);
-    } else if (key == "func.productions") {
-        func->productions = parse_u64_val(val);
-    } else if (key == "func.points_required_at_realization") {
-        func->points_required_at_realization = parse_u64_val(val);
-    } else if (key == "func.points_required_at_production") {
-        func->points_required_at_production = parse_u64_val(val);
-    } else if (key == "func.points_required_inwards") {
-        func->points_required_inwards = parse_u64_val(val);
-    } else if (key == "func.productions_if_inwards") {
-        func->productions_if_inwards = parse_u64_val(val);
-    } else if (key == "func.device_copy_time_ns") {
-        func->device_copy_time_ns = parse_double_val(val);
-    } else if (key == "func.device_copy_bytes") {
-        func->device_copy_bytes = parse_u64_val(val);
+        return;
+    }
+    if (!starts_with(key, "func.")) {
+        return;
+    }
+    const std::string name = key.substr(5);
+    for (const FuncMetricField &field : kFuncMetricFields) {
+        if (name != field.key) {
+            continue;
+        }
+        if (field.real != nullptr) {
+            func->*field.real = parse_double_val(val, field.parse_fallback);
+        } else {
+            func->*field.count = parse_u64_val(val);
+        }
+        return;
     }
 }
 
@@ -1827,32 +1795,15 @@ std::string CandidateRunResult::serialize_text() const {
         const std::string &fname = m.func_name.empty() ? key : m.func_name;
         oss << "func.begin=" << escape_line(key) << "\n";
         oss << "func.func_name=" << escape_line(fname) << "\n";
-        oss << "func.time_ns=" << m.time_ns << "\n";
-        oss << "func.memory_peak=" << m.memory_peak << "\n";
-        oss << "func.stack_peak=" << m.stack_peak << "\n";
-        oss << "func.memory_total=" << m.memory_total << "\n";
-        oss << "func.num_allocs=" << m.num_allocs << "\n";
-        oss << "func.avg_active_threads=" << m.avg_active_threads << "\n";
-        oss << "func.parallel_loops=" << m.parallel_loops << "\n";
-        oss << "func.parallel_tasks=" << m.parallel_tasks << "\n";
-        oss << "func.points_required_at_root=" << m.points_required_at_root << "\n";
-        oss << "func.points_computed=" << m.points_computed << "\n";
-        oss << "func.scalar_loads=" << m.scalar_loads << "\n";
-        oss << "func.vector_loads=" << m.vector_loads << "\n";
-        oss << "func.gathers=" << m.gathers << "\n";
-        oss << "func.bytes_loaded=" << m.bytes_loaded << "\n";
-        oss << "func.scalar_stores=" << m.scalar_stores << "\n";
-        oss << "func.vector_stores=" << m.vector_stores << "\n";
-        oss << "func.scatters=" << m.scatters << "\n";
-        oss << "func.bytes_stored=" << m.bytes_stored << "\n";
-        oss << "func.realizations=" << m.realizations << "\n";
-        oss << "func.productions=" << m.productions << "\n";
-        oss << "func.points_required_at_realization=" << m.points_required_at_realization << "\n";
-        oss << "func.points_required_at_production=" << m.points_required_at_production << "\n";
-        oss << "func.points_required_inwards=" << m.points_required_inwards << "\n";
-        oss << "func.productions_if_inwards=" << m.productions_if_inwards << "\n";
-        oss << "func.device_copy_time_ns=" << m.device_copy_time_ns << "\n";
-        oss << "func.device_copy_bytes=" << m.device_copy_bytes << "\n";
+        for (const FuncMetricField &field : kFuncMetricFields) {
+            oss << "func." << field.key << "=";
+            if (field.real != nullptr) {
+                oss << m.*field.real;
+            } else {
+                oss << m.*field.count;
+            }
+            oss << "\n";
+        }
         oss << "func.end\n";
     }
 
