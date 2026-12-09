@@ -1530,17 +1530,10 @@ std::string serialize_worker_request(const Target &target,
     oss << "collect_profile_counters=" << (collect_profile_counters ? 1 : 0) << "\n";
     oss << "isolated_subgraph_id=" << isolated_subgraph_id << "\n";
 
-    oss << "opt.schedule_mode=" << static_cast<int>(options.schedule_mode) << "\n";
-    oss << "opt.hw_profile_path=" << escape_line(options.hw_profile_path) << "\n";
-    oss << "opt.config_path=" << escape_line(options.config_path) << "\n";
     oss << "opt.tuning_json=" << escape_line(options.tuning.to_json()) << "\n";
-    oss << "opt.budget_sec=" << options.budget_sec << "\n";
     oss << "opt.profile_runs=" << options.profile_runs << "\n";
     oss << "opt.warmup_runs=" << options.warmup_runs << "\n";
-    oss << "opt.num_candidates=" << options.num_candidates << "\n";
     oss << "opt.input_spec=" << escape_line(options.input_spec) << "\n";
-    oss << "opt.cache_dir=" << escape_line(options.cache_dir) << "\n";
-    oss << "opt.strict_determinism=" << (options.strict_determinism ? 1 : 0) << "\n";
     oss << "opt.seed=" << options.seed << "\n";
     oss << "opt.memory_limit_bytes=" << options.memory_limit_bytes << "\n";
     oss << "opt.compile_specializations=" << (options.compile_specializations ? 1 : 0) << "\n";

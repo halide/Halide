@@ -123,7 +123,6 @@ struct DimSpecializationSpec {
     int64_t min_val = 0;
     int64_t extent_val = 1;
     int modulus_val = 0;  // >= 2 specializes `(dim.extent() / M) * M == dim.extent()`
-    bool upgrade_inner_to_round_up = false;
 };
 
 enum class ParamGuardKind {
@@ -170,7 +169,6 @@ struct VirtualStageSpec {
     int reg_unroll_x = 1;
     int reg_unroll_y = 1;
     std::vector<BoundExtentSpec> bound_extents;
-    std::vector<StageScheduleSpec> stages;
 
     std::string effective_anchor_func() const {
         if (!anchor_func.empty()) {

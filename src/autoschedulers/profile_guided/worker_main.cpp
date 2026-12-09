@@ -248,34 +248,17 @@ struct WorkerRequest {
 void parse_worker_option_field(const std::string &opt_key,
                                const std::string &val,
                                Options *options) {
-    if (opt_key == "schedule_mode") {
-        const int sm = parse_int_val(val, 0);
-        if (sm >= 0 && sm <= 4) {
-            options->schedule_mode = static_cast<ScheduleMode>(sm);
-        }
-    } else if (opt_key == "hw_profile_path") {
-        options->hw_profile_path = unescape_line(val);
-    } else if (opt_key == "config_path") {
-        options->config_path = unescape_line(val);
-    } else if (opt_key == "tuning_json") {
+    if (opt_key == "tuning_json") {
         const std::string tj = unescape_line(val);
         if (!tj.empty()) {
             options->tuning = TuningConfig::parse_json(tj);
         }
-    } else if (opt_key == "budget_sec") {
-        options->budget_sec = parse_double_val(val, 60.0);
     } else if (opt_key == "profile_runs") {
         options->profile_runs = parse_int_val(val, 5);
     } else if (opt_key == "warmup_runs") {
         options->warmup_runs = parse_int_val(val, 2);
-    } else if (opt_key == "num_candidates") {
-        options->num_candidates = parse_int_val(val, 24);
     } else if (opt_key == "input_spec") {
         options->input_spec = unescape_line(val);
-    } else if (opt_key == "cache_dir") {
-        options->cache_dir = unescape_line(val);
-    } else if (opt_key == "strict_determinism") {
-        options->strict_determinism = parse_bool_val(val);
     } else if (opt_key == "seed") {
         options->seed = parse_u64_val(val, 1337);
     } else if (opt_key == "memory_limit_bytes") {

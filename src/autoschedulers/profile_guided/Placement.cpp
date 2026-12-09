@@ -71,7 +71,6 @@ struct PlacementState {
 struct RVarFusionCandidate {
     bool valid = false;
     int lcp_pos = -1;
-    uint64_t rvar_trips = 1;
     std::vector<int64_t> box_extents;
     uint64_t box_bytes = 0;
 };
@@ -1048,7 +1047,6 @@ RVarFusionCandidate find_rvar_fusion_candidate(const PlacementState &state,
 
         res.valid = true;
         res.lcp_pos = rvar_pos;
-        res.rvar_trips = cand_trips;
         res.box_extents = std::move(rvar_box);
         res.box_bytes = rvar_bytes;
         return res;

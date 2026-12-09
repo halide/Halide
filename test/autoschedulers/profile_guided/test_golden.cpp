@@ -731,9 +731,6 @@ private:
         v.reg_unroll_x = range(1, 4);
         v.reg_unroll_y = range(1, 4);
         v.bound_extents = bound_extents();
-        for (int i = range(0, 2); i > 0; --i) {
-            v.stages.push_back(stage(range(0, 2)));
-        }
         return v;
     }
     FuncScheduleSpec func(int index) {
@@ -763,7 +760,7 @@ private:
             f.virtual_nodes.push_back(virtual_node());
         }
         for (int i = range(0, 2); i > 0; --i) {
-            f.specializations.push_back({range(0, 3), range(-4, 4), range(1, 1024), range(0, 1) * range(2, 16), coin()});
+            f.specializations.push_back({range(0, 3), range(-4, 4), range(1, 1024), range(0, 1) * range(2, 16)});
         }
         for (int i = range(0, 2); i > 0; --i) {
             f.param_guards.push_back({static_cast<ParamGuardKind>(range(0, 3)), "p" + std::to_string(range(0, 3)),

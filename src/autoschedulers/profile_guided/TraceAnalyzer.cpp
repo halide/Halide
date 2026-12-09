@@ -670,7 +670,6 @@ struct BoundsQueryJITContext : JITUserContext {
 struct FuncTraceAccumulator {
     uint64_t loads = 0;
     uint64_t stores = 0;
-    uint64_t realizations = 0;
     std::vector<int64_t> min_coord;
     std::vector<int64_t> max_coord;
     bool has_prev_load = false;
@@ -749,9 +748,6 @@ struct ProxyTraceJITContext : JITUserContext {
 
         if (ev->event == halide_trace_begin_realization ||
             ev->event == halide_trace_bounds_required) {
-            if (ev->event == halide_trace_begin_realization) {
-                acc.realizations += 1;
-            }
             if (ev->coordinates && ev->dimensions >= 2) {
                 int spatial_dims = ev->dimensions / 2;
                 for (int d = 0; d < spatial_dims; ++d) {
@@ -1199,11 +1195,6 @@ void finalize_proxy_trace_summaries(const Pipeline &pipeline,
     report.trace_succeeded = true;
     for (const auto &[fname, acc] : ctx.accumulators) {
         FuncTraceSummary summary;
-        summary.func_name = fname;
-        summary.loads = acc.loads;
-        summary.stores = acc.stores;
-        summary.realizations = acc.realizations;
-
         const size_t num_dims = acc.min_coord.size();
         summary.observed_min.resize(num_dims, 0);
         summary.observed_extent.resize(num_dims, 1);

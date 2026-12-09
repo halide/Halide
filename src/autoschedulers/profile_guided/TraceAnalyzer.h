@@ -15,10 +15,6 @@ namespace Autoscheduler {
 namespace ProfileGuided {
 
 struct FuncTraceSummary {
-    std::string func_name;
-    uint64_t loads = 0;
-    uint64_t stores = 0;
-    uint64_t realizations = 0;
     std::vector<int64_t> observed_min;
     std::vector<int64_t> observed_extent;
     double empirical_reuse_per_store = 1.0;
