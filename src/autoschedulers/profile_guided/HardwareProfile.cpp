@@ -39,6 +39,19 @@ namespace {
 
 constexpr const char *kLabel = "HardwareProfile JSON";
 
+// Peak-rate model constants for the target presets and driver probes.
+constexpr double kFlopsPerFma = 2.0;
+constexpr double kEfficiencyCoreWeight = 0.5;  // E-core throughput relative to a P-core
+constexpr double kCudaPresetBoostGhz = 1.7;
+constexpr double kMetalPresetGhz = 1.3;
+constexpr double kAppleGpuGhz = 1.35;
+constexpr double kAppleFp32LanesPerGpuCore = 128.0;
+constexpr double kOpenCLFp32LanesPerComputeUnit = 64.0;
+constexpr double kSustainedOverPeakDramBw = 0.80;
+constexpr double kAppleSustainedGbpsPerGpuCore = 11.0;
+// Portable HLSL/SPIR-V shared-memory ceiling kept for Vulkan/D3D12 even when the driver reports more.
+constexpr uint64_t kPortableShaderSharedBytes = 32768;
+
 std::string arch_family_for_target(const Target &t) {
     switch (t.arch) {
     case Target::X86:
@@ -874,7 +887,7 @@ void compute_cpu_memory_system_defaults(const Target &t, HardwareProfile &hw) {
     const int e_cores = (std::max)(0, hw.core_topology.efficiency_cores);
     const double active_core_equiv =
         (hw.core_topology.scheduler_policy == "all_cores") ?
-            (static_cast<double>(p_cores) + 0.5 * static_cast<double>(e_cores)) :
+            (static_cast<double>(p_cores) + kEfficiencyCoreWeight * static_cast<double>(e_cores)) :
             static_cast<double>(p_cores);
     const int total_physical_cores = p_cores + e_cores;
     const double fp32_lanes = (std::max)(1.0, static_cast<double>(hw.simd.vector_bits) / 32.0);
@@ -945,14 +958,15 @@ GpuPreset cuda_gpu_preset(const Target &t) {
     const int max_regs = (major == 3 && minor == 0) ? 63 : 255;
     const double bw_gbps = (cc >= 80) ? 600.0 : 360.0;
     const double gflops =
-        static_cast<double>(cus) * static_cast<double>(cuda_fp32_cores_per_sm(major, minor)) * 2.0 * 1.7;
+        static_cast<double>(cus) * static_cast<double>(cuda_fp32_cores_per_sm(major, minor)) * kFlopsPerFma *
+        kCudaPresetBoostGhz;
     return {cus, 1024, 49152, max_regs, bw_gbps, gflops};
 }
 
 GpuPreset metal_gpu_preset(const Target &t) {
     const int cus = (t.os == Target::IOS) ? 6 : 16;
     const double bw_gbps = (t.os == Target::IOS) ? 68.0 : 150.0;
-    const double gflops = static_cast<double>(cus) * 128.0 * 2.0 * 1.3;
+    const double gflops = static_cast<double>(cus) * kAppleFp32LanesPerGpuCore * kFlopsPerFma * kMetalPresetGhz;
     return {cus, 1024, 32768, 128, bw_gbps, gflops};
 }
 
@@ -1205,14 +1219,14 @@ void probe_cuda_memory_and_throughput(const CudaDriverApi &cuda,
         const double peak_bw_gbps = 2.0 * static_cast<double>(mem_clock_khz) *
                                     (static_cast<double>(mem_bus_bits) / 8.0) * 1.0e-6;
         if (peak_bw_gbps > 20.0) {
-            mem_out->sustained_dram_bw_gbps = 0.80 * peak_bw_gbps;
+            mem_out->sustained_dram_bw_gbps = kSustainedOverPeakDramBw * peak_bw_gbps;
         }
     }
 
     int sm_clock_khz = 0;
     if (query_attr(kCuAttrClockRateKHz, &sm_clock_khz) && sm_clock_khz > 0 && gpu.compute_units > 0) {
         const double cores_per_sm = static_cast<double>(cuda_fp32_cores_per_sm(cc_major, cc_minor));
-        const double gflops = static_cast<double>(gpu.compute_units) * cores_per_sm * 2.0 *
+        const double gflops = static_cast<double>(gpu.compute_units) * cores_per_sm * kFlopsPerFma *
                               (static_cast<double>(sm_clock_khz) * 1.0e-6);
         if (gflops > 10.0) {
             mem_out->peak_fp32_gflops = gflops;
@@ -1344,7 +1358,8 @@ void try_probe_opencl_device(HardwareProfile &hw) {
     }
     ClUint clock_mhz = 0;
     if (get_info(best_dev, kClMaxClockFreqMHz, sizeof(clock_mhz), &clock_mhz, nullptr) == 0 && clock_mhz > 100) {
-        const double gflops = static_cast<double>(best_cus) * 64.0 * 2.0 * (static_cast<double>(clock_mhz) * 1e-3);
+        const double gflops = static_cast<double>(best_cus) * kOpenCLFp32LanesPerComputeUnit * kFlopsPerFma *
+                              (static_cast<double>(clock_mhz) * 1e-3);
         if (gflops > 50.0) {
             hw.memory_system.peak_fp32_gflops = gflops;
             hw.memory_system.ridge_point_flops_per_byte =
@@ -1530,9 +1545,9 @@ void refine_host_metal_profile(HardwareProfile &hw) {
         // (~10-15 GB/s peak per GPU core); ~11 GB/s per core is the sustained rate.
         hw.memory_system.sustained_dram_bw_gbps =
             probed_gpu_cores > 0 ?
-                std::clamp(11.0 * static_cast<double>(probed_gpu_cores), 60.0, 1000.0) :
+                std::clamp(kAppleSustainedGbpsPerGpuCore * static_cast<double>(probed_gpu_cores), 60.0, 1000.0) :
                 std::clamp(50.0 * static_cast<double>(hw.core_topology.performance_cores) / 2.0, 100.0, 800.0);
-        hw.memory_system.peak_fp32_gflops = static_cast<double>(est_gpu_cores) * 128.0 * 2.0 * 1.35;
+        hw.memory_system.peak_fp32_gflops = static_cast<double>(est_gpu_cores) * kAppleFp32LanesPerGpuCore * kFlopsPerFma * kAppleGpuGhz;
         hw.memory_system.ridge_point_flops_per_byte =
             hw.memory_system.peak_fp32_gflops / hw.memory_system.sustained_dram_bw_gbps;
     }
@@ -1691,8 +1706,7 @@ HardwareProfile HardwareProfile::probe_for_target(const Target &target, bool all
                 if (hw.gpu.compute_units <= 36) {
                     try_probe_opencl_device(hw);
                 }
-                // Preserve portable HLSL/SPIR-V shared-memory ceiling (32 KB).
-                hw.gpu.threadgroup_memory_bytes = (std::min)(hw.gpu.threadgroup_memory_bytes, uint64_t{32768});
+                hw.gpu.threadgroup_memory_bytes = (std::min)(hw.gpu.threadgroup_memory_bytes, kPortableShaderSharedBytes);
             }
         }
     }
