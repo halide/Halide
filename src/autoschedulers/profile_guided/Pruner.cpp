@@ -30,16 +30,9 @@ bool is_root_sentinel(const std::string &var_name) {
     return var_name == "root" || var_name == "__root";
 }
 
-FuncScheduleSpec *find_spec(ScheduleTree &tree, const FuncNode &node) {
-    if (node.topo_index >= 0 &&
-        static_cast<size_t>(node.topo_index) < tree.funcs.size() &&
-        tree.funcs[node.topo_index].func_name == node.name) {
-        return &tree.funcs[node.topo_index];
-    }
-    return tree.find_func(node.name);
-}
-
-const FuncScheduleSpec *find_spec(const ScheduleTree &tree, const FuncNode &node) {
+// `tree`'s spec for `node`, found by topological index when it lines up and by name otherwise.
+template<typename Tree>
+auto *find_spec(Tree &tree, const FuncNode &node) {
     if (node.topo_index >= 0 &&
         static_cast<size_t>(node.topo_index) < tree.funcs.size() &&
         tree.funcs[node.topo_index].func_name == node.name) {
