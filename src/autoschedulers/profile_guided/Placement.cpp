@@ -736,47 +736,45 @@ bool is_work_reducing_sparse_inline(const FuncGraphInfo &dag,
                static_cast<double>((std::max)(int64_t{1}, node.estimated_root_points));
 }
 
-// Decides whether pure producer `node` should be inlined (`ComputeInline`) while respecting
-// the compiler AST tractability bound `gtune.max_inlined_ast_ops`. Writes substituted AST ops per
-// consumer into `*added_ast_ops_out`.
-bool should_inline_producer(const PlacementState &state,
-                            const PlacementContext &ctx,
-                            const FuncNode &node,
-                            const std::vector<std::pair<int, int>> &read_sites,
-                            int64_t alu_ops,
-                            bool gather_out,
-                            int64_t *added_ast_ops_out) {
-    if (!can_inline_func(node)) {
-        return false;
-    }
+// How producer `node` is read by its effective consumer read sites, shared by the inlining
+// predicates below.
+struct InlineFacts {
+    size_t eff_fanout = 1;         // Effective read sites (at least 1)
+    int64_t max_host_ast_ops = 0;  // Largest substituted AST size among the reading consumers
+    bool pointwise_out = false;    // Every outgoing edge is pointwise
+    int64_t distinct_taps = 1;     // Distinct stencil taps per consumer point (1..4)
+    int64_t added_ast_ops = 0;     // AST ops substituted into each consumer
+    double total_out_evals = 0.0;  // Evaluations of `node` if inlined into every consumer
+    bool broadcasts_across_extra_dims = false;
+    bool has_incoming_gather = false;
+    bool gather_out = false;
+};
 
-    const size_t eff_fanout = (std::max)(size_t{1}, read_sites.size());
-    int64_t max_host_ast_ops = 0;
+InlineFacts collect_inline_facts(const PlacementState &state,
+                                 const PlacementContext &ctx,
+                                 const FuncNode &node,
+                                 const std::vector<std::pair<int, int>> &read_sites,
+                                 int64_t alu_ops,
+                                 bool gather_out) {
+    InlineFacts f;
+    f.gather_out = gather_out;
+    f.eff_fanout = (std::max)(size_t{1}, read_sites.size());
     for (const auto &[c_idx, _] : read_sites) {
         if (c_idx >= 0 && static_cast<size_t>(c_idx) < ctx.dag.nodes.size()) {
-            max_host_ast_ops = (std::max)(max_host_ast_ops, state.realized_ast_ops[c_idx]);
+            f.max_host_ast_ops = (std::max)(f.max_host_ast_ops, state.realized_ast_ops[c_idx]);
         }
     }
 
     const int64_t max_span_x = max_outgoing_stencil_span(ctx.dag, node, 0);
     const int64_t max_span_y = max_outgoing_stencil_span(ctx.dag, node, 1);
-    const bool pointwise_out = all_outgoing_edges_pointwise(ctx.dag, node);
-    const int64_t distinct_taps = std::clamp<int64_t>(
-        pointwise_out ? int64_t{1} :
-                        (std::min)(int64_t{4}, (max_span_x > 1 ? int64_t{2} : int64_t{1}) *
-                                                   (max_span_y > 1 ? int64_t{2} : int64_t{1})),
+    f.pointwise_out = all_outgoing_edges_pointwise(ctx.dag, node);
+    f.distinct_taps = std::clamp<int64_t>(
+        f.pointwise_out ? int64_t{1} :
+                          (std::min)(int64_t{4}, (max_span_x > 1 ? int64_t{2} : int64_t{1}) *
+                                                     (max_span_y > 1 ? int64_t{2} : int64_t{1})),
         1, 4);
-    const int64_t added_ast_ops = alu_ops * distinct_taps;
-    *added_ast_ops_out = added_ast_ops;
+    f.added_ast_ops = alu_ops * f.distinct_taps;
 
-    if (node.is_wrapper && node.producers.empty()) {
-        if (should_stage_wrapper_edge_panel(state, ctx, node, read_sites, alu_ops, distinct_taps)) {
-            return false;
-        }
-        return true;
-    }
-
-    double total_out_evals = 0.0;
     for (const std::string &cname : node.consumers) {
         if (const FuncNode *cn = ctx.dag.find_node(cname)) {
             int sites_in_cn = 0;
@@ -785,128 +783,113 @@ bool should_inline_producer(const PlacementState &state,
                     sites_in_cn += (std::max)(1, ef.call_site_count);
                 }
             }
-            total_out_evals += static_cast<double>((std::max)(1, sites_in_cn)) *
-                               static_cast<double>((std::max)(int64_t{1}, cn->estimated_root_points));
+            f.total_out_evals += static_cast<double>((std::max)(1, sites_in_cn)) *
+                                 static_cast<double>((std::max)(int64_t{1}, cn->estimated_root_points));
         }
     }
-    const bool broadcasts_across_extra_dims =
-        (total_out_evals > 1.1 * static_cast<double>((std::max)(int64_t{1}, node.estimated_root_points)));
+    f.broadcasts_across_extra_dims =
+        (f.total_out_evals > 1.1 * static_cast<double>((std::max)(int64_t{1}, node.estimated_root_points)));
 
-    const bool sparse_work_reducing = is_work_reducing_sparse_inline(ctx.dag, node, ctx.gtune);
-
-    bool has_incoming_gather = false;
     for (const EdgeFootprint &ef : node.incoming_edges) {
         if (ef.has_data_dependent_gather) {
-            has_incoming_gather = true;
+            f.has_incoming_gather = true;
             break;
         }
     }
-    const bool is_gpu = ctx.caps.is_gpu;
-    const bool allow_large_table_inline =
-        (is_gpu && eff_fanout <= 2 && num_func_stages(node) == 1 &&
-         (has_incoming_gather || gather_out || node.root_bounds.size() >= 3) && alu_ops <= 48 &&
-         node.estimated_root_bytes >= (64ULL << 20) &&
-         total_out_evals <= 4.0 * static_cast<double>((std::max)(int64_t{1}, node.estimated_root_points)) &&
-         can_inline_func(node) &&
-         max_host_ast_ops + added_ast_ops <= ctx.gtune.max_inlined_ast_ops * 2);
-    if (allow_large_table_inline) {
-        return true;
-    }
+    return f;
+}
 
-    const bool duplicates_gather =
-        has_incoming_gather && !sparse_work_reducing &&
-        (eff_fanout > 1 || !pointwise_out || broadcasts_across_extra_dims);
-    if (gather_out || duplicates_gather) {
+// GPU: inline a large (>= 64 MiB) cheap single-stage gather table or 3D+ grid read by at most two
+// sites rather than materializing it in DRAM.
+bool is_large_gpu_table_inline(const PlacementContext &ctx, const FuncNode &node, const InlineFacts &f, int64_t alu_ops) {
+    return ctx.caps.is_gpu && f.eff_fanout <= 2 && num_func_stages(node) == 1 &&
+           (f.has_incoming_gather || f.gather_out || node.root_bounds.size() >= 3) && alu_ops <= 48 &&
+           node.estimated_root_bytes >= (64ULL << 20) &&
+           f.total_out_evals <= 4.0 * static_cast<double>((std::max)(int64_t{1}, node.estimated_root_points)) &&
+           can_inline_func(node) &&
+           f.max_host_ast_ops + f.added_ast_ops <= ctx.gtune.max_inlined_ast_ops * 2;
+}
+
+// Preserve SIMD vectorization on single-consumer pure producers (`eff_fanout == 1`, `alu_ops >= 3`)
+// when read solely by a scalar scatter/histogram update stage; multi-consumer producers (e.g. `Y`
+// in `hist`) stay inlineable so cross-subgraph `output` does not materialize a full-frame DRAM buffer.
+bool feeds_only_scalar_scatter(const PlacementContext &ctx,
+                               const FuncNode &node,
+                               const std::vector<std::pair<int, int>> &read_sites,
+                               const InlineFacts &f,
+                               int64_t alu_ops) {
+    if (ctx.caps.is_gpu || f.eff_fanout != 1 || alu_ops < 3 ||
+        node.root_bounds.size() < 2 || node.root_bounds[0].extent_est < 8) {
         return false;
     }
-
-    // Preserve SIMD vectorization on single-consumer pure producers (`eff_fanout == 1`, `alu_ops >= 3`)
-    // when read solely by a scalar scatter/histogram update stage; multi-consumer producers (e.g. `Y`
-    // in `hist`) stay inlineable so cross-subgraph `output` does not materialize a full-frame DRAM buffer.
-    if (!is_gpu && eff_fanout == 1 && alu_ops >= 3 &&
-        node.root_bounds.size() >= 2 && node.root_bounds[0].extent_est >= 8) {
-        for (const auto &rs : read_sites) {
-            const FuncNode &cn = ctx.dag.nodes[rs.first];
-            if (rs.second >= 0 && static_cast<size_t>(rs.second) < cn.stages.size() &&
-                cn.stages[rs.second].has_scatter_store) {
-                return false;
-            }
-        }
-    }
-
-    if (is_pure_input_boundary_wrapper(ctx.dag, node, alu_ops, (std::max)(24, ctx.gtune.max_inlined_ast_ops / 2))) {
-        if (should_stage_wrapper_edge_panel(state, ctx, node, read_sites, alu_ops, distinct_taps)) {
-            return false;
-        }
-        return true;
-    }
-
-    // Inline cheap 1-call-site-per-consumer pixel conversions directly over raw/wrapped inputs
-    // (e.g. `Y` in `hist`, where `hist_rows` calls `Y(rx, y)` once and `output` calls `Y(x, y)` once)
-    // on CPU so cross-subgraph consumers avoid writing/reading a full-frame DRAM buffer, while
-    // keeping multi-tap stencil conversions (`gray` -> 3-tap `Ix`/`Iy`) materialized.
-    if (!is_gpu && node.stages.size() == 1 && !node.producers.empty() &&
-        alu_ops <= 24 && !gather_out && !has_incoming_gather &&
-        total_out_evals <= 4.0 * static_cast<double>((std::max)(int64_t{1}, node.estimated_root_points)) &&
-        max_host_ast_ops + alu_ops <= ctx.gtune.max_inlined_ast_ops) {
-        const bool single_site_edges = !any_outgoing_edge(ctx.dag, node, [](const FuncNode &, const EdgeFootprint &ef) {
-            const int64_t s0 = ef.stencil_span_per_dim.size() > 0 ? ef.stencil_span_per_dim[0] : 1;
-            const int64_t s1 = ef.stencil_span_per_dim.size() > 1 ? ef.stencil_span_per_dim[1] : 1;
-            const bool ok_edge =
-                !ef.is_downsample && !ef.is_upsample && !ef.has_data_dependent_gather &&
-                (ef.binds_rvar_to_pure_dim ? (ef.call_site_count <= 2) : (ef.is_pointwise && s0 <= 1 && s1 <= 1));
-            return !ok_edge;
-        });
-        bool all_raw_or_wrap = single_site_edges;
-        for (const std::string &pname : node.producers) {
-            if (!all_raw_or_wrap) {
-                break;
-            }
-            const FuncNode *pn = ctx.dag.find_node(pname);
-            if (!pn || !is_pure_input_boundary_wrapper(ctx.dag, *pn, total_node_alu_ops(*pn), 16)) {
-                all_raw_or_wrap = false;
-            }
-        }
-        if (all_raw_or_wrap) {
+    for (const auto &rs : read_sites) {
+        const FuncNode &cn = ctx.dag.nodes[rs.first];
+        if (rs.second >= 0 && static_cast<size_t>(rs.second) < cn.stages.size() &&
+            cn.stages[rs.second].has_scatter_store) {
             return true;
         }
     }
+    return false;
+}
 
-    const bool has_scale_change_out = any_outgoing_edge(ctx.dag, node, [](const FuncNode &, const EdgeFootprint &ef) {
-        return ef.is_downsample || ef.is_upsample;
-    });
-    if (has_scale_change_out && eff_fanout >= 2) {
+// Inline cheap 1-call-site-per-consumer pixel conversions directly over raw/wrapped inputs
+// (e.g. `Y` in `hist`, where `hist_rows` calls `Y(rx, y)` once and `output` calls `Y(x, y)` once)
+// on CPU so cross-subgraph consumers avoid writing/reading a full-frame DRAM buffer, while
+// keeping multi-tap stencil conversions (`gray` -> 3-tap `Ix`/`Iy`) materialized.
+bool is_cheap_cpu_input_conversion(const PlacementContext &ctx, const FuncNode &node, const InlineFacts &f, int64_t alu_ops) {
+    if (ctx.caps.is_gpu || node.stages.size() != 1 || node.producers.empty() ||
+        alu_ops > 24 || f.gather_out || f.has_incoming_gather ||
+        f.total_out_evals > 4.0 * static_cast<double>((std::max)(int64_t{1}, node.estimated_root_points)) ||
+        f.max_host_ast_ops + alu_ops > ctx.gtune.max_inlined_ast_ops) {
         return false;
     }
-
-    // Pure zero-arithmetic `Select`/`mux` input-dispatch tables (e.g. `layer_muxed(x, y, k) = mux(k, layers)`
-    // over raw input buffers): materializing eagerly loads all $N$ input buffers unconditionally, whereas
-    // inlining evaluates only the active predicated/unrolled branch (`1` load vs. $N$ loads + store + load).
-    // Restricted to raw-input producers so recursive multi-octave `BoundaryConditions` (`repeat_edge`)
-    // are never inlined across pyramid levels (which causes $O(2^L)$ `Select` blowup in `BoundsInference`).
-    const bool is_pure_select_mux_table = [&]() {
-        if (node.stages.size() != 1 || !node.stages[0].is_pure ||
-            eff_fanout != 1 || distinct_taps != 1 || node.producers.empty() ||
-            !node.stages[0].algebra.branch_folding.is_pure_select_mux_only) {
+    const bool single_site_edges = !any_outgoing_edge(ctx.dag, node, [](const FuncNode &, const EdgeFootprint &ef) {
+        const int64_t s0 = ef.stencil_span_per_dim.size() > 0 ? ef.stencil_span_per_dim[0] : 1;
+        const int64_t s1 = ef.stencil_span_per_dim.size() > 1 ? ef.stencil_span_per_dim[1] : 1;
+        const bool ok_edge =
+            !ef.is_downsample && !ef.is_upsample && !ef.has_data_dependent_gather &&
+            (ef.binds_rvar_to_pure_dim ? (ef.call_site_count <= 2) : (ef.is_pointwise && s0 <= 1 && s1 <= 1));
+        return !ok_edge;
+    });
+    if (!single_site_edges) {
+        return false;
+    }
+    for (const std::string &pname : node.producers) {
+        const FuncNode *pn = ctx.dag.find_node(pname);
+        if (!pn || !is_pure_input_boundary_wrapper(ctx.dag, *pn, total_node_alu_ops(*pn), 16)) {
             return false;
         }
-        for (const std::string &pname : node.producers) {
-            const FuncNode *pn = ctx.dag.find_node(pname);
-            if (pn == nullptr || !(pn->is_wrapper && pn->producers.empty())) {
-                return false;
-            }
-        }
-        return true;
-    }();
-    if (is_pure_select_mux_table && added_ast_ops <= ctx.gtune.max_inlined_ast_ops) {
-        return true;
     }
+    return true;
+}
 
-    // Zero-arithmetic single-load channel/slice projections (e.g. `g_gr(x, y) = deinterleaved(x, y, 0)`
-    // in Bayer demosaicing) add zero ALU ops and zero memory loads when substituted directly into
-    // their consumers, eliminating redundant intermediate ring/shared buffers and barriers.
-    // Requires pointwise incoming coordinates (excluding transposes like `tr(x, y) = scan(y, x)`),
-    // `max_pyramid_depth <= 1`, and `!has_boundary_clamp_select`.
+// Pure zero-arithmetic `Select`/`mux` input-dispatch tables (e.g. `layer_muxed(x, y, k) = mux(k, layers)`
+// over raw input buffers): materializing eagerly loads all $N$ input buffers unconditionally, whereas
+// inlining evaluates only the active predicated/unrolled branch (`1` load vs. $N$ loads + store + load).
+// Restricted to raw-input producers so recursive multi-octave `BoundaryConditions` (`repeat_edge`)
+// are never inlined across pyramid levels (which causes $O(2^L)$ `Select` blowup in `BoundsInference`).
+bool is_pure_select_mux_table(const PlacementContext &ctx, const FuncNode &node, const InlineFacts &f) {
+    if (node.stages.size() != 1 || !node.stages[0].is_pure ||
+        f.eff_fanout != 1 || f.distinct_taps != 1 || node.producers.empty() ||
+        !node.stages[0].algebra.branch_folding.is_pure_select_mux_only) {
+        return false;
+    }
+    for (const std::string &pname : node.producers) {
+        const FuncNode *pn = ctx.dag.find_node(pname);
+        if (pn == nullptr || !(pn->is_wrapper && pn->producers.empty())) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Zero-arithmetic single-load channel/slice projections (e.g. `g_gr(x, y) = deinterleaved(x, y, 0)`
+// in Bayer demosaicing) add zero ALU ops and zero memory loads when substituted directly into
+// their consumers, eliminating redundant intermediate ring/shared buffers and barriers.
+// Requires pointwise incoming coordinates (excluding transposes like `tr(x, y) = scan(y, x)`),
+// `max_pyramid_depth <= 1`, and `!has_boundary_clamp_select`.
+bool is_identity_slice_projection(const PlacementContext &ctx, const FuncNode &node, const InlineFacts &f,
+                                  bool has_scale_change_out) {
     const bool all_incoming_identity_slice =
         !node.incoming_edges.empty() &&
         std::all_of(node.incoming_edges.begin(), node.incoming_edges.end(),
@@ -922,61 +905,119 @@ bool should_inline_producer(const PlacementState &state,
                         }
                         return true;
                     });
-    if (node.stages.size() == 1 && node.stages[0].is_pure && node.stages[0].rvars.empty() &&
-        node.stages[0].algebra.ops.total_alu_ops() == 0 && node.stages[0].algebra.ops.loads == 1 &&
-        node.producers.size() == 1 && all_incoming_identity_slice && !node.has_boundary_clamp_select &&
-        ctx.dag.max_pyramid_depth <= 1 && !gather_out && !has_incoming_gather &&
-        !has_scale_change_out) {
+    return node.stages.size() == 1 && node.stages[0].is_pure && node.stages[0].rvars.empty() &&
+           node.stages[0].algebra.ops.total_alu_ops() == 0 && node.stages[0].algebra.ops.loads == 1 &&
+           node.producers.size() == 1 && all_incoming_identity_slice && !node.has_boundary_clamp_select &&
+           ctx.dag.max_pyramid_depth <= 1 && !f.gather_out && !f.has_incoming_gather &&
+           !has_scale_change_out;
+}
+
+// Single-consumer sub-lattice leaf feeding a `Select`/`mux` interleave dispatcher (e.g.
+// `interleave_x(r_gr, r_r) = select((x % 2) == 0, r_gr(x/2, y), r_r(x/2, y))`): each pixel of
+// the consumer evaluates only the active branch (zero work amplification) and unrolling
+// collapses inactive branches, eliminating per-branch ring/shared buffers and barriers.
+bool is_single_branch_select_leaf(const PlacementContext &ctx, const FuncNode &node, const InlineFacts &f, int64_t alu_ops) {
+    const bool safe_sublattice_octave =
+        (node.pyramid_octave == 0) || (node.pyramid_octave == 1 && ctx.dag.max_pyramid_depth <= 1);
+    if (node.stages.size() != 1 || node.consumers.size() != 1 || f.eff_fanout != 1 ||
+        !safe_sublattice_octave || alu_ops > 48 ||
+        f.max_host_ast_ops + f.added_ast_ops > ctx.gtune.max_inlined_ast_ops * 4) {
+        return false;
+    }
+    const FuncNode *cn = ctx.dag.find_node(node.consumers[0]);
+    if (!cn || cn->stages.size() != 1 || !cn->stages[0].is_pure ||
+        !cn->stages[0].algebra.branch_folding.has_select_or_mux) {
+        return false;
+    }
+    for (const EdgeFootprint &ef : cn->incoming_edges) {
+        if (ef.producer_name == node.name &&
+            (ef.call_site_count > 1 || ef.is_downsample || ef.has_data_dependent_gather)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Decides whether pure producer `node` should be inlined (`ComputeInline`) while respecting
+// the compiler AST tractability bound `gtune.max_inlined_ast_ops`. Writes substituted AST ops per
+// consumer into `*added_ast_ops_out`.
+bool should_inline_producer(const PlacementState &state,
+                            const PlacementContext &ctx,
+                            const FuncNode &node,
+                            const std::vector<std::pair<int, int>> &read_sites,
+                            int64_t alu_ops,
+                            bool gather_out,
+                            int64_t *added_ast_ops_out) {
+    if (!can_inline_func(node)) {
+        return false;
+    }
+
+    const InlineFacts f = collect_inline_facts(state, ctx, node, read_sites, alu_ops, gather_out);
+    *added_ast_ops_out = f.added_ast_ops;
+    const GrammarTuningConfig &gtune = ctx.gtune;
+
+    if (node.is_wrapper && node.producers.empty()) {
+        return !should_stage_wrapper_edge_panel(state, ctx, node, read_sites, alu_ops, f.distinct_taps);
+    }
+
+    const bool sparse_work_reducing = is_work_reducing_sparse_inline(ctx.dag, node, gtune);
+    if (is_large_gpu_table_inline(ctx, node, f, alu_ops)) {
         return true;
     }
 
-    // Single-consumer sub-lattice leaf feeding a `Select`/`mux` interleave dispatcher (e.g.
-    // `interleave_x(r_gr, r_r) = select((x % 2) == 0, r_gr(x/2, y), r_r(x/2, y))`): each pixel of
-    // the consumer evaluates only the active branch (zero work amplification) and unrolling
-    // collapses inactive branches, eliminating per-branch ring/shared buffers and barriers.
-    const bool is_single_branch_select_leaf = [&]() {
-        const bool safe_sublattice_octave =
-            (node.pyramid_octave == 0) || (node.pyramid_octave == 1 && ctx.dag.max_pyramid_depth <= 1);
-        if (node.stages.size() != 1 || node.consumers.size() != 1 || eff_fanout != 1 ||
-            !safe_sublattice_octave || alu_ops > 48 ||
-            max_host_ast_ops + added_ast_ops > ctx.gtune.max_inlined_ast_ops * 4) {
-            return false;
-        }
-        const FuncNode *cn = ctx.dag.find_node(node.consumers[0]);
-        if (!cn || cn->stages.size() != 1 || !cn->stages[0].is_pure ||
-            !cn->stages[0].algebra.branch_folding.has_select_or_mux) {
-            return false;
-        }
-        for (const EdgeFootprint &ef : cn->incoming_edges) {
-            if (ef.producer_name == node.name &&
-                (ef.call_site_count > 1 || ef.is_downsample || ef.has_data_dependent_gather)) {
-                return false;
-            }
-        }
+    const bool duplicates_gather =
+        f.has_incoming_gather && !sparse_work_reducing &&
+        (f.eff_fanout > 1 || !f.pointwise_out || f.broadcasts_across_extra_dims);
+    if (gather_out || duplicates_gather) {
+        return false;
+    }
+    if (feeds_only_scalar_scatter(ctx, node, read_sites, f, alu_ops)) {
+        return false;
+    }
+
+    if (is_pure_input_boundary_wrapper(ctx.dag, node, alu_ops, (std::max)(24, gtune.max_inlined_ast_ops / 2))) {
+        return !should_stage_wrapper_edge_panel(state, ctx, node, read_sites, alu_ops, f.distinct_taps);
+    }
+    if (is_cheap_cpu_input_conversion(ctx, node, f, alu_ops)) {
         return true;
-    }();
-    if (is_single_branch_select_leaf) {
+    }
+
+    const bool has_scale_change_out = any_outgoing_edge(ctx.dag, node, [](const FuncNode &, const EdgeFootprint &ef) {
+        return ef.is_downsample || ef.is_upsample;
+    });
+    if (has_scale_change_out && f.eff_fanout >= 2) {
+        return false;
+    }
+
+    if (is_pure_select_mux_table(ctx, node, f) && f.added_ast_ops <= gtune.max_inlined_ast_ops) {
+        return true;
+    }
+    if (is_identity_slice_projection(ctx, node, f, has_scale_change_out)) {
+        return true;
+    }
+    if (is_single_branch_select_leaf(ctx, node, f, alu_ops)) {
         return true;
     }
 
     // Single-consumer work-preserving pointwise substitution or sparse-domain work-reducing substitution.
-    if (((eff_fanout == 1 && pointwise_out && !broadcasts_across_extra_dims) ||
+    const int64_t inlined_ast_ops = f.max_host_ast_ops + f.added_ast_ops;
+    if (((f.eff_fanout == 1 && f.pointwise_out && !f.broadcasts_across_extra_dims) ||
          sparse_work_reducing) &&
-        max_host_ast_ops + added_ast_ops <= ctx.gtune.max_inlined_ast_ops * 2) {
+        inlined_ast_ops <= gtune.max_inlined_ast_ops * 2) {
         return true;
     }
 
-    if (max_host_ast_ops + added_ast_ops > ctx.gtune.max_inlined_ast_ops) {
+    if (inlined_ast_ops > gtune.max_inlined_ast_ops) {
         return false;
     }
-    if (node.is_wrapper && distinct_taps <= 2 &&
-        static_cast<int>(eff_fanout) <= ctx.gtune.inline_max_fanout) {
+    if (node.is_wrapper && f.distinct_taps <= 2 &&
+        static_cast<int>(f.eff_fanout) <= gtune.inline_max_fanout) {
         return true;
     }
     return state.allow_inline &&
-           ((alu_ops * distinct_taps <= ctx.gtune.inline_small_alu_ops &&
-             static_cast<int>(eff_fanout) <= ctx.gtune.inline_max_fanout) ||
-            (alu_ops * static_cast<int64_t>(eff_fanout) * distinct_taps <= ctx.gtune.max_inlined_ast_ops / 3));
+           ((alu_ops * f.distinct_taps <= gtune.inline_small_alu_ops &&
+             static_cast<int>(f.eff_fanout) <= gtune.inline_max_fanout) ||
+            (alu_ops * static_cast<int64_t>(f.eff_fanout) * f.distinct_taps <= gtune.max_inlined_ast_ops / 3));
 }
 
 // Searches `lcp` after `outer_anchor_pos` (stopping before any parallel/vectorized/GPUThread loop)
