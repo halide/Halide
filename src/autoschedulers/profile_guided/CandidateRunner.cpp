@@ -1181,7 +1181,6 @@ bool try_build_isolated_subpipeline(Pipeline &cloned_full,
     return true;
 }
 
-
 bool can_isolate_subgraph(const Pipeline &pipeline,
                           const FuncGraphInfo &dag,
                           const ScheduleTree &candidate,

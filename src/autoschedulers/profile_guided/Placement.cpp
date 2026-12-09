@@ -2910,7 +2910,7 @@ void stage_external_producer_bricks(PlacementState &state,
         }
         const FuncNode &cnode = ctx.dag.nodes[c_idx];
         if (has_ext_gather) {
-            // Module 1 + 2 (`ScheduleGraph::WrapEdge` + `Fusion` Bounded Gather Halo Staging):
+            // Bounded gather halo staging through a `WrapEdge` virtual node (see `Fusion`):
             std::vector<int64_t> halo_box;
             uint64_t halo_bytes = 0;
             const uint64_t cur_peak_sh = state.peak_gpu_shared_in_span(rh, anchor_node->topo_index, rh);
@@ -3440,9 +3440,9 @@ void self_wrap_scatter_slices(const PlacementContext &ctx, const FuncNode &node,
     spec.virtual_nodes.push_back(std::move(vn));
 }
 
-// Module 1 (`ScheduleGraph::SelfWrapRoot`): Privatize per-row/per-slice scatter/histogram
-// accumulations (`hist_rows`, `histogram`) into L1 `Stack` (CPU) or `GPUShared` (GPU)
-// via `f.in()`, flushing coalesced vectors once to DRAM.
+// Privatizes per-row/per-slice scatter/histogram accumulations (`hist_rows`, `histogram`) into
+// an L1 `Stack` (CPU) or `GPUShared` (GPU) `SelfWrapRoot` virtual node via `f.in()`, flushing
+// coalesced vectors once to DRAM.
 void try_attach_self_wrap_scatter(const PlacementState &state,
                                   const PlacementContext &ctx,
                                   const FuncNode &node,
