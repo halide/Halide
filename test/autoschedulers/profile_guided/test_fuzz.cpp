@@ -13,9 +13,10 @@
 #include "Candidates.h"
 #include "HardwareProfile.h"
 #include "Options.h"
+#include "PipelineIO.h"
+#include "ProxyTrace.h"
 #include "Pruner.h"
 #include "ScheduleTree.h"
-#include "TraceAnalyzer.h"
 
 #include <cmath>
 #include <cstdint>

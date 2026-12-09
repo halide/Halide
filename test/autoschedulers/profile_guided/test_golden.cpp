@@ -18,12 +18,12 @@
 #include "HardwareProfile.h"
 #include "JsonParser.h"
 #include "Options.h"
+#include "ProxyTrace.h"
 #include "Pruner.h"
 #include "SandboxedRunner.h"
 #include "ScheduleEmitter.h"
 #include "ScheduleTree.h"
 #include "Tactics.h"
-#include "TraceAnalyzer.h"
 #include "TuningConfig.h"
 #include "WorkerProtocol.h"
 

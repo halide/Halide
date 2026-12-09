@@ -3,8 +3,8 @@
 
 #include "Analyzer.h"
 #include "HardwareProfile.h"
+#include "ProxyTrace.h"
 #include "ScheduleTree.h"
-#include "TraceAnalyzer.h"
 #include "TuningConfig.h"
 
 #include <cstdint>

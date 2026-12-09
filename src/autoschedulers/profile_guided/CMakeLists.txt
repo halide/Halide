@@ -20,10 +20,12 @@ add_autoscheduler(
     JsonParser.cpp
     Legality.cpp
     Options.cpp
+    PipelineIO.cpp
     Placement.cpp
     PrimitiveRewrites.cpp
     ProfileGuided.cpp
     ProgramAlgebra.cpp
+    ProxyTrace.cpp
     Pruner.cpp
     RecomputeOrStore.cpp
     Reduction.cpp
@@ -42,7 +44,6 @@ add_autoscheduler(
     TensorTiler.cpp
     Tiling.cpp
     TournamentSearch.cpp
-    TraceAnalyzer.cpp
     TuningConfig.cpp
     WorkModel.cpp
     WorkerPool.cpp
@@ -66,6 +67,7 @@ add_executable(
     Helpers.cpp
     JsonParser.cpp
     Options.cpp
+    PipelineIO.cpp
     ProgramAlgebra.cpp
     RecomputeOrStore.cpp
     RemoteHook.cpp
@@ -73,7 +75,6 @@ add_executable(
     ScheduleGraph.cpp
     ScheduleTree.cpp
     Sha256Hasher.cpp
-    TraceAnalyzer.cpp
     TuningConfig.cpp
     WorkerPool.cpp
     worker_main.cpp

@@ -2636,7 +2636,6 @@ void collect_structural_params(FuncGraphInfo &dag) {
     }
 }
 
-
 }  // namespace
 
 const char *to_string(CutReason r) {

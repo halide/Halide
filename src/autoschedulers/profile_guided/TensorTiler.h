@@ -4,8 +4,8 @@
 #include "Analyzer.h"
 #include "HardwareProfile.h"
 #include "Helpers.h"
+#include "ProxyTrace.h"
 #include "ScheduleTree.h"
-#include "TraceAnalyzer.h"
 #include "TuningConfig.h"
 
 #include <cstdint>

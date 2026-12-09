@@ -6,8 +6,8 @@
 #include "Analyzer.h"
 #include "HardwareModel.h"
 #include "Legality.h"
+#include "ProxyTrace.h"
 #include "ScheduleTree.h"
-#include "TraceAnalyzer.h"
 
 #include <string>
 #include <vector>

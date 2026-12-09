@@ -10,10 +10,10 @@
 #include "HardwareModel.h"
 #include "HardwareProfile.h"
 #include "Options.h"
+#include "ProxyTrace.h"
 #include "Pruner.h"
 #include "ScheduleTree.h"
 #include "Tactics.h"
-#include "TraceAnalyzer.h"
 #include "TuningConfig.h"
 
 #include "analytical_seed.h"

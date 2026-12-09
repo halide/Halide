@@ -5,9 +5,9 @@
 #include "DecisionLog.h"
 #include "HardwareProfile.h"
 #include "Options.h"
+#include "ProxyTrace.h"
 #include "SandboxedRunner.h"
 #include "ScheduleTree.h"
-#include "TraceAnalyzer.h"
 
 #include <map>
 #include <string>
