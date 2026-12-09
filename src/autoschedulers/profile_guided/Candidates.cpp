@@ -240,19 +240,27 @@ std::vector<BlockTile> synthesize_gpu_block_tiles(const HardwareProfile &hw,
     return block_tiles;
 }
 
+constexpr std::array<DominanceLatticeLevel, 3> kGpuLevels = {{
+    DominanceLatticeLevel::OuterTileComputeAt,
+    DominanceLatticeLevel::InnerSubtileComputeAt,
+    DominanceLatticeLevel::AllRoot,
+}};
+
 // Enumerates GPU schedule candidates across dominance lattice levels, threadblock tiles,
-// reduction decomposition strategies, and live-SSA-bounded thread coarsening factors.
-// Inputs: `dag`, `trace_ptr`, `sg`, `ch`, `baseline`, `target`, `hw`, `gtune`.
-// Side effects: appends deduplicated candidates into `buckets`.
-void enumerate_gpu_subgraph_candidates(const FuncGraphInfo &dag,
-                                       const TraceReport *trace_ptr,
-                                       const Subgraph &sg,
-                                       const SubgraphCharacteristics &ch,
-                                       const ScheduleTree &baseline,
-                                       const Target &target,
-                                       const HardwareModel &hw_model,
-                                       const GrammarTuningConfig &gtune,
-                                       CandidateBuckets &buckets) {
+// reduction decomposition strategies, and live-SSA-bounded thread coarsening factors, appending
+// deduplicated candidates into `buckets`. Each member function is one family of candidates;
+// `enumerate_gpu_subgraph_candidates` runs them in priority order.
+struct GpuCandidateEnumerator {
+    const FuncGraphInfo &dag;
+    const TraceReport *trace_ptr;
+    const Subgraph &sg;
+    const SubgraphCharacteristics &ch;
+    const ScheduleTree &baseline;
+    const Target &target;
+    const HardwareModel &hw_model;
+    const GrammarTuningConfig &gtune;
+    CandidateBuckets &buckets;
+
     const HardwareProfile &hw = hw_model.raw_profile;
     const bool has_async_copy =
         gtune.enable_gpu_shared_async && !hw_model.caps.async_copy_units.empty();
@@ -262,14 +270,11 @@ void enumerate_gpu_subgraph_candidates(const FuncGraphInfo &dag,
     const int gpu_reg_cap = max_live_ssa_unroll(
         dag.nodes[ch.rep_func_idx], 0, hw, /*is_gpu=*/true, gtune.register_accum_utilization_cap);
     const int max_rdim = (std::max)(1, gtune.max_register_tile_dim);
+    const int coarsen_cap = (ch.has_associative_rdom && !ch.has_scatter) ?
+                                max_rdim :
+                                (std::min)(max_rdim, gpu_reg_cap);
 
-    constexpr std::array<DominanceLatticeLevel, 3> kGpuLevels = {{
-        DominanceLatticeLevel::OuterTileComputeAt,
-        DominanceLatticeLevel::InnerSubtileComputeAt,
-        DominanceLatticeLevel::AllRoot,
-    }};
-
-    auto run_gpu_cfg = [&](const GPUCandidateConfig &gcfg, bool priority) {
+    void run_gpu_cfg(const GPUCandidateConfig &gcfg, bool priority) const {
         ScheduleTree cand = baseline;
         CPUCandidateConfig dummy_cpu;
         apply_placement_and_storage(cand, dag, trace_ptr, sg, target, hw, dummy_cpu, gcfg, gtune);
@@ -277,230 +282,109 @@ void enumerate_gpu_subgraph_candidates(const FuncGraphInfo &dag,
             try_apply_sibling_compute_with(cand, dag, trace_ptr, sg);
         }
         emit_unique_candidate(cand, priority, dag, trace_ptr, target, hw, gtune, buckets);
-    };
-
-    const int coarsen_cap = (ch.has_associative_rdom && !ch.has_scatter) ?
-                                max_rdim :
-                                (std::min)(max_rdim, gpu_reg_cap);
-
-    // 0. Module 3 (`TensorTiler` 4-Tier Multi-Warp Reuse-Matrix Contractions + `GPUShared`/`GPUSharedAsync`):
-    if (ch.has_reuse_axis && gtune.enable_reuse_matrix_axis && !ch.has_scatter) {
-        for (int cta_warps : {4, 8, 1}) {
-            for (int cxy : {4, 2}) {
-                if (cxy > max_rdim) {
-                    continue;
-                }
-                GPUCandidateConfig gcfg;
-                gcfg.bx = warp;
-                gcfg.by = cta_warps;
-                gcfg.coarsen_x = cxy;
-                gcfg.coarsen_y = cxy;
-                gcfg.lattice_level = DominanceLatticeLevel::OuterTileComputeAt;
-                gcfg.prefer_reuse_axis = true;
-                gcfg.stage_rvar_in_shared = true;
-                gcfg.rvar_chunk = gtune.rvar_stage_chunk_size;
-                gcfg.use_gpu_lanes = has_gpu_lanes;
-                run_gpu_cfg(gcfg, /*priority=*/true);
-
-                if (has_async_copy) {
-                    GPUCandidateConfig async_cfg = gcfg;
-                    async_cfg.use_async_shared_copy = true;
-                    run_gpu_cfg(async_cfg, /*priority=*/true);
-                }
-            }
-        }
     }
 
-    // 1. High-arithmetic-intensity coarsened `(cx, cy)` register-tiled + `GPUShared` panel candidates
-    //    (including `4x8`, `8x4`, and `8x8` 32..64-register GEMM tiles) first so `max_candidates`
-    //    never truncates register-blocked contractions.
-    if ((ch.has_associative_rdom || ch.has_rvar_bound_producer) && !ch.has_scatter && coarsen_cap >= 2) {
-        // Order 128-thread (`{16, 8}`, `{32, 4}`) and 256-thread CTAs ahead of 64-thread CTAs so
-        // 4-warp (`64x64`) register-blocked GEMM/contraction tiles take top priority slots.
-        std::vector<BlockTile> prio_tiles;
-        for (int target_prod : {128, 256, 64}) {
-            for (const BlockTile &bt : block_tiles) {
-                if (bt.bx <= warp && bt.bx * bt.by == target_prod) {
-                    bool dup_prod = false;
-                    for (const BlockTile &ebt : prio_tiles) {
-                        if (ebt.bx == bt.bx && ebt.by == bt.by) {
-                            dup_prod = true;
-                            break;
-                        }
+    // `TensorTiler` multi-warp reuse-matrix contractions (+ `GPUShared` / `GPUSharedAsync`).
+    void reuse_matrix_contractions() {
+        if (ch.has_reuse_axis && gtune.enable_reuse_matrix_axis && !ch.has_scatter) {
+            for (int cta_warps : {4, 8, 1}) {
+                for (int cxy : {4, 2}) {
+                    if (cxy > max_rdim) {
+                        continue;
                     }
-                    if (!dup_prod && prio_tiles.size() < 4) {
-                        prio_tiles.push_back(bt);
-                    }
-                }
-            }
-        }
-        if (prio_tiles.empty() && !block_tiles.empty()) {
-            prio_tiles.push_back(block_tiles[0]);
-        }
-        int num_input_bufs = 0;
-        for (const Argument &arg : dag.inferred_args) {
-            if (arg.is_input() && arg.is_buffer()) {
-                ++num_input_bufs;
-            }
-        }
-        const bool is_multi_operand_contraction =
-            (num_input_bufs >= 2 && sg.func_indices.size() <= 8);
-        const std::array<std::pair<int, int>, 6> kRegTiles = {{{4, 8}, {8, 4}, {8, 8}, {4, 4}, {4, 2}, {2, 2}}};
-        for (size_t rt_idx = 0; rt_idx < kRegTiles.size(); ++rt_idx) {
-            const auto [cx, cy] = kRegTiles[rt_idx];
-            if (!is_multi_operand_contraction && cx * cy > 16) {
-                continue;
-            }
-            if (cx > coarsen_cap || cy > coarsen_cap ||
-                (!ch.has_associative_rdom && cx * cy > gpu_reg_cap)) {
-                continue;
-            }
-            for (size_t bt_idx = 0; bt_idx < prio_tiles.size(); ++bt_idx) {
-                const BlockTile &bt = prio_tiles[bt_idx];
-                for (int rchunk : {32, gtune.rvar_stage_chunk_size}) {
-                    const bool reg_prio = (rt_idx < 3 && bt_idx < 2);
                     GPUCandidateConfig gcfg;
-                    gcfg.bx = bt.bx;
-                    gcfg.by = bt.by;
-                    gcfg.coarsen_x = cx;
-                    gcfg.coarsen_y = cy;
+                    gcfg.bx = warp;
+                    gcfg.by = cta_warps;
+                    gcfg.coarsen_x = cxy;
+                    gcfg.coarsen_y = cxy;
                     gcfg.lattice_level = DominanceLatticeLevel::OuterTileComputeAt;
+                    gcfg.prefer_reuse_axis = true;
                     gcfg.stage_rvar_in_shared = true;
-                    gcfg.rvar_chunk = rchunk;
-                    run_gpu_cfg(gcfg, /*priority=*/reg_prio);
+                    gcfg.rvar_chunk = gtune.rvar_stage_chunk_size;
+                    gcfg.use_gpu_lanes = has_gpu_lanes;
+                    run_gpu_cfg(gcfg, /*priority=*/true);
 
                     if (has_async_copy) {
                         GPUCandidateConfig async_cfg = gcfg;
                         async_cfg.use_async_shared_copy = true;
-                        run_gpu_cfg(async_cfg, /*priority=*/reg_prio);
-                    }
-
-                    if (has_gpu_lanes && gcfg.bx == warp &&
-                        rchunk == gtune.rvar_stage_chunk_size) {
-                        GPUCandidateConfig lane_cfg = gcfg;
-                        lane_cfg.use_gpu_lanes = true;
-                        lane_cfg.use_async_shared_copy = has_async_copy;
-                        run_gpu_cfg(lane_cfg, /*priority=*/reg_prio);
+                        run_gpu_cfg(async_cfg, /*priority=*/true);
                     }
                 }
             }
         }
     }
 
-    // 2. Uncoarsened lattice x threadblock sweep.
-    for (DominanceLatticeLevel lvl : kGpuLevels) {
-        for (size_t t = 0; t < block_tiles.size(); ++t) {
-            GPUCandidateConfig gcfg;
-            gcfg.bx = block_tiles[t].bx;
-            gcfg.by = block_tiles[t].by;
-            gcfg.lattice_level = lvl;
-            const bool base_prio =
-                (lvl == DominanceLatticeLevel::OuterTileComputeAt && t < 2) ||
-                (lvl != DominanceLatticeLevel::OuterTileComputeAt && t == 0);
-            run_gpu_cfg(gcfg, base_prio);
-
-            if ((ch.has_stencil_edges || ch.has_associative_rdom ||
-                 ch.has_rvar_bound_producer || ch.has_external_producers) &&
-                t < 2 && lvl != DominanceLatticeLevel::InnerSubtileComputeAt) {
-                GPUCandidateConfig sh_cfg = gcfg;
-                sh_cfg.stage_rvar_in_shared = true;
-                sh_cfg.rvar_chunk = gtune.rvar_stage_chunk_size;
-                run_gpu_cfg(sh_cfg, lvl == DominanceLatticeLevel::OuterTileComputeAt);
-
-                if (ch.has_stencil_edges && lvl == DominanceLatticeLevel::OuterTileComputeAt && t == 0) {
-                    GPUCandidateConfig cwith_sh = sh_cfg;
-                    cwith_sh.enable_compute_with = true;
-                    run_gpu_cfg(cwith_sh, /*priority=*/true);
-                }
-
-                if (has_async_copy &&
-                    lvl == DominanceLatticeLevel::OuterTileComputeAt && t == 0) {
-                    GPUCandidateConfig async_sh = sh_cfg;
-                    async_sh.use_async_shared_copy = true;
-                    run_gpu_cfg(async_sh, /*priority=*/true);
+    // High-arithmetic-intensity coarsened `(cx, cy)` register-tiled + `GPUShared` panel candidates
+    // (including `4x8`, `8x4`, and `8x8` 32..64-register GEMM tiles) first so `max_candidates`
+    // never truncates register-blocked contractions.
+    void coarsened_register_tiles() {
+        if ((ch.has_associative_rdom || ch.has_rvar_bound_producer) && !ch.has_scatter && coarsen_cap >= 2) {
+            // Order 128-thread (`{16, 8}`, `{32, 4}`) and 256-thread CTAs ahead of 64-thread CTAs so
+            // 4-warp (`64x64`) register-blocked GEMM/contraction tiles take top priority slots.
+            std::vector<BlockTile> prio_tiles;
+            for (int target_prod : {128, 256, 64}) {
+                for (const BlockTile &bt : block_tiles) {
+                    if (bt.bx <= warp && bt.bx * bt.by == target_prod) {
+                        bool dup_prod = false;
+                        for (const BlockTile &ebt : prio_tiles) {
+                            if (ebt.bx == bt.bx && ebt.by == bt.by) {
+                                dup_prod = true;
+                                break;
+                            }
+                        }
+                        if (!dup_prod && prio_tiles.size() < 4) {
+                            prio_tiles.push_back(bt);
+                        }
+                    }
                 }
             }
-
-            if (has_gpu_lanes && gcfg.bx == warp && t < 2) {
-                GPUCandidateConfig lane_cfg = gcfg;
-                lane_cfg.use_gpu_lanes = true;
-                run_gpu_cfg(lane_cfg, lvl == DominanceLatticeLevel::OuterTileComputeAt && t == 0);
+            if (prio_tiles.empty() && !block_tiles.empty()) {
+                prio_tiles.push_back(block_tiles[0]);
             }
-        }
-    }
-
-    // 3. Associative / atomic reduction decomposition splits.
-    if (ch.has_reductions) {
-        const int64_t gpu_par_target = static_cast<int64_t>((std::max)(1, hw.gpu.compute_units)) * warp;
-        const std::vector<int> rf_splits = synthesize_rfactor_splits(
-            ch.max_assoc_rvar_ext, ch.min_assoc_pure_par, gpu_par_target, warp);
-        for (size_t ri = 0; ri < rf_splits.size(); ++ri) {
-            const int rf = rf_splits[ri];
-            GPUCandidateConfig gcfg;
-            gcfg.bx = warp;
-            gcfg.by = 4;
-            gcfg.lattice_level = DominanceLatticeLevel::OuterTileComputeAt;
-            gcfg.rdom_strategy = RDomStrategy::AtomicParallel;
-            gcfg.rfactor_split = rf;
-            run_gpu_cfg(gcfg, ri == 0);
-
-            if (target_supports_gpu_lanes(target, hw)) {
-                GPUCandidateConfig lane_rf = gcfg;
-                lane_rf.use_gpu_lanes = true;
-                run_gpu_cfg(lane_rf, ri == 0);
-
-                if (ch.has_scatter && ri == 0) {
-                    // Module 1 (`ScheduleGraph::SelfWrapRoot`): Privatize row/slice scatter in `GPUShared`.
-                    GPUCandidateConfig sh_hist = lane_rf;
-                    sh_hist.self_wrap_scatter = true;
-                    run_gpu_cfg(sh_hist, /*priority=*/true);
+            int num_input_bufs = 0;
+            for (const Argument &arg : dag.inferred_args) {
+                if (arg.is_input() && arg.is_buffer()) {
+                    ++num_input_bufs;
                 }
             }
-
-            if (ch.has_associative_rdom) {
-                gcfg.rdom_strategy = RDomStrategy::RFactorParallel;
-                run_gpu_cfg(gcfg, ri < 2);
-            }
-        }
-    }
-
-    // 4. Remaining coarsened `(cx, cy)` thread-subtile sweep across all lattice levels.
-    for (int cx = 1; cx <= coarsen_cap; cx *= 2) {
-        for (int cy = 1; cy <= coarsen_cap; cy *= 2) {
-            if (cx == 1 && cy == 1) {
-                continue;
-            }
-            if (!ch.has_associative_rdom && cx * cy > gpu_reg_cap) {
-                continue;
-            }
-            for (DominanceLatticeLevel lvl : kGpuLevels) {
-                for (size_t t = 0; t < (std::min)(size_t{3}, block_tiles.size()); ++t) {
-                    GPUCandidateConfig gcfg;
-                    gcfg.bx = block_tiles[t].bx;
-                    gcfg.by = block_tiles[t].by;
-                    gcfg.coarsen_x = cx;
-                    gcfg.coarsen_y = cy;
-                    gcfg.lattice_level = lvl;
-                    run_gpu_cfg(gcfg, cx * cy <= 4 && lvl == DominanceLatticeLevel::OuterTileComputeAt && t == 0);
-
-                    if ((ch.has_stencil_edges || ch.has_associative_rdom || ch.has_rvar_bound_producer) &&
-                        !ch.has_scatter && t < 2 && lvl != DominanceLatticeLevel::AllRoot) {
+            const bool is_multi_operand_contraction =
+                (num_input_bufs >= 2 && sg.func_indices.size() <= 8);
+            const std::array<std::pair<int, int>, 6> kRegTiles = {{{4, 8}, {8, 4}, {8, 8}, {4, 4}, {4, 2}, {2, 2}}};
+            for (size_t rt_idx = 0; rt_idx < kRegTiles.size(); ++rt_idx) {
+                const auto [cx, cy] = kRegTiles[rt_idx];
+                if (!is_multi_operand_contraction && cx * cy > 16) {
+                    continue;
+                }
+                if (cx > coarsen_cap || cy > coarsen_cap ||
+                    (!ch.has_associative_rdom && cx * cy > gpu_reg_cap)) {
+                    continue;
+                }
+                for (size_t bt_idx = 0; bt_idx < prio_tiles.size(); ++bt_idx) {
+                    const BlockTile &bt = prio_tiles[bt_idx];
+                    for (int rchunk : {32, gtune.rvar_stage_chunk_size}) {
+                        const bool reg_prio = (rt_idx < 3 && bt_idx < 2);
+                        GPUCandidateConfig gcfg;
+                        gcfg.bx = bt.bx;
+                        gcfg.by = bt.by;
+                        gcfg.coarsen_x = cx;
+                        gcfg.coarsen_y = cy;
+                        gcfg.lattice_level = DominanceLatticeLevel::OuterTileComputeAt;
                         gcfg.stage_rvar_in_shared = true;
-                        gcfg.rvar_chunk = gtune.rvar_stage_chunk_size;
-                        run_gpu_cfg(gcfg, ch.has_stencil_edges && cx == 2 && cy == 2 && t == 0 &&
-                                              lvl == DominanceLatticeLevel::OuterTileComputeAt);
+                        gcfg.rvar_chunk = rchunk;
+                        run_gpu_cfg(gcfg, /*priority=*/reg_prio);
 
-                        if (has_async_copy &&
-                            ch.has_stencil_edges && cx == 2 && cy == 2 && t == 0 &&
-                            lvl == DominanceLatticeLevel::OuterTileComputeAt) {
-                            GPUCandidateConfig async_st = gcfg;
-                            async_st.use_async_shared_copy = true;
-                            run_gpu_cfg(async_st, /*priority=*/true);
+                        if (has_async_copy) {
+                            GPUCandidateConfig async_cfg = gcfg;
+                            async_cfg.use_async_shared_copy = true;
+                            run_gpu_cfg(async_cfg, /*priority=*/reg_prio);
                         }
 
-                        if (has_gpu_lanes && gcfg.bx == warp) {
-                            gcfg.use_gpu_lanes = true;
-                            run_gpu_cfg(gcfg, false);
+                        if (has_gpu_lanes && gcfg.bx == warp &&
+                            rchunk == gtune.rvar_stage_chunk_size) {
+                            GPUCandidateConfig lane_cfg = gcfg;
+                            lane_cfg.use_gpu_lanes = true;
+                            lane_cfg.use_async_shared_copy = has_async_copy;
+                            run_gpu_cfg(lane_cfg, /*priority=*/reg_prio);
                         }
                     }
                 }
@@ -508,23 +392,148 @@ void enumerate_gpu_subgraph_candidates(const FuncGraphInfo &dag,
         }
     }
 
-    // 5. Law 4: Sibling `compute_with` fusion on GPU (preserving `allow_inline = true`).
-    if (ch.has_sibling_candidates && !block_tiles.empty()) {
-        GPUCandidateConfig gcfg;
-        gcfg.bx = block_tiles[0].bx;
-        gcfg.by = (std::max)(4, block_tiles[0].by);
-        gcfg.lattice_level = DominanceLatticeLevel::OuterTileComputeAt;
-        gcfg.allow_inline = true;
-        gcfg.enable_compute_with = true;
-        run_gpu_cfg(gcfg, /*priority=*/false);
-    }
-}
+    // Uncoarsened lattice x threadblock sweep.
+    void lattice_block_sweep() {
+        for (DominanceLatticeLevel lvl : kGpuLevels) {
+            for (size_t t = 0; t < block_tiles.size(); ++t) {
+                GPUCandidateConfig gcfg;
+                gcfg.bx = block_tiles[t].bx;
+                gcfg.by = block_tiles[t].by;
+                gcfg.lattice_level = lvl;
+                const bool base_prio =
+                    (lvl == DominanceLatticeLevel::OuterTileComputeAt && t < 2) ||
+                    (lvl != DominanceLatticeLevel::OuterTileComputeAt && t == 0);
+                run_gpu_cfg(gcfg, base_prio);
 
-// Enumerates CPU schedule candidates across dominance lattice levels, cache-aware 1D/2D tiles,
-// transpose tiles, >=3D axis permutations, live-SSA micro-tiles, reductions, and `compute_with`.
-// Inputs: `dag`, `trace_ptr`, `sg`, `ch`, `baseline`, `target`, `hw_model`, `gtune`.
-// Side effects: appends deduplicated candidates into `buckets`.
-void enumerate_cpu_subgraph_candidates(const FuncGraphInfo &dag,
+                if ((ch.has_stencil_edges || ch.has_associative_rdom ||
+                     ch.has_rvar_bound_producer || ch.has_external_producers) &&
+                    t < 2 && lvl != DominanceLatticeLevel::InnerSubtileComputeAt) {
+                    GPUCandidateConfig sh_cfg = gcfg;
+                    sh_cfg.stage_rvar_in_shared = true;
+                    sh_cfg.rvar_chunk = gtune.rvar_stage_chunk_size;
+                    run_gpu_cfg(sh_cfg, lvl == DominanceLatticeLevel::OuterTileComputeAt);
+
+                    if (ch.has_stencil_edges && lvl == DominanceLatticeLevel::OuterTileComputeAt && t == 0) {
+                        GPUCandidateConfig cwith_sh = sh_cfg;
+                        cwith_sh.enable_compute_with = true;
+                        run_gpu_cfg(cwith_sh, /*priority=*/true);
+                    }
+
+                    if (has_async_copy &&
+                        lvl == DominanceLatticeLevel::OuterTileComputeAt && t == 0) {
+                        GPUCandidateConfig async_sh = sh_cfg;
+                        async_sh.use_async_shared_copy = true;
+                        run_gpu_cfg(async_sh, /*priority=*/true);
+                    }
+                }
+
+                if (has_gpu_lanes && gcfg.bx == warp && t < 2) {
+                    GPUCandidateConfig lane_cfg = gcfg;
+                    lane_cfg.use_gpu_lanes = true;
+                    run_gpu_cfg(lane_cfg, lvl == DominanceLatticeLevel::OuterTileComputeAt && t == 0);
+                }
+            }
+        }
+    }
+
+    // Associative / atomic reduction decomposition splits.
+    void reduction_decompositions() {
+        if (ch.has_reductions) {
+            const int64_t gpu_par_target = static_cast<int64_t>((std::max)(1, hw.gpu.compute_units)) * warp;
+            const std::vector<int> rf_splits = synthesize_rfactor_splits(
+                ch.max_assoc_rvar_ext, ch.min_assoc_pure_par, gpu_par_target, warp);
+            for (size_t ri = 0; ri < rf_splits.size(); ++ri) {
+                const int rf = rf_splits[ri];
+                GPUCandidateConfig gcfg;
+                gcfg.bx = warp;
+                gcfg.by = 4;
+                gcfg.lattice_level = DominanceLatticeLevel::OuterTileComputeAt;
+                gcfg.rdom_strategy = RDomStrategy::AtomicParallel;
+                gcfg.rfactor_split = rf;
+                run_gpu_cfg(gcfg, ri == 0);
+
+                if (target_supports_gpu_lanes(target, hw)) {
+                    GPUCandidateConfig lane_rf = gcfg;
+                    lane_rf.use_gpu_lanes = true;
+                    run_gpu_cfg(lane_rf, ri == 0);
+
+                    if (ch.has_scatter && ri == 0) {
+                        // Module 1 (`ScheduleGraph::SelfWrapRoot`): Privatize row/slice scatter in `GPUShared`.
+                        GPUCandidateConfig sh_hist = lane_rf;
+                        sh_hist.self_wrap_scatter = true;
+                        run_gpu_cfg(sh_hist, /*priority=*/true);
+                    }
+                }
+
+                if (ch.has_associative_rdom) {
+                    gcfg.rdom_strategy = RDomStrategy::RFactorParallel;
+                    run_gpu_cfg(gcfg, ri < 2);
+                }
+            }
+        }
+    }
+
+    // Remaining coarsened `(cx, cy)` thread-subtile sweep across all lattice levels.
+    void coarsened_subtile_sweep() {
+        for (int cx = 1; cx <= coarsen_cap; cx *= 2) {
+            for (int cy = 1; cy <= coarsen_cap; cy *= 2) {
+                if (cx == 1 && cy == 1) {
+                    continue;
+                }
+                if (!ch.has_associative_rdom && cx * cy > gpu_reg_cap) {
+                    continue;
+                }
+                for (DominanceLatticeLevel lvl : kGpuLevels) {
+                    for (size_t t = 0; t < (std::min)(size_t{3}, block_tiles.size()); ++t) {
+                        GPUCandidateConfig gcfg;
+                        gcfg.bx = block_tiles[t].bx;
+                        gcfg.by = block_tiles[t].by;
+                        gcfg.coarsen_x = cx;
+                        gcfg.coarsen_y = cy;
+                        gcfg.lattice_level = lvl;
+                        run_gpu_cfg(gcfg, cx * cy <= 4 && lvl == DominanceLatticeLevel::OuterTileComputeAt && t == 0);
+
+                        if ((ch.has_stencil_edges || ch.has_associative_rdom || ch.has_rvar_bound_producer) &&
+                            !ch.has_scatter && t < 2 && lvl != DominanceLatticeLevel::AllRoot) {
+                            gcfg.stage_rvar_in_shared = true;
+                            gcfg.rvar_chunk = gtune.rvar_stage_chunk_size;
+                            run_gpu_cfg(gcfg, ch.has_stencil_edges && cx == 2 && cy == 2 && t == 0 &&
+                                                  lvl == DominanceLatticeLevel::OuterTileComputeAt);
+
+                            if (has_async_copy &&
+                                ch.has_stencil_edges && cx == 2 && cy == 2 && t == 0 &&
+                                lvl == DominanceLatticeLevel::OuterTileComputeAt) {
+                                GPUCandidateConfig async_st = gcfg;
+                                async_st.use_async_shared_copy = true;
+                                run_gpu_cfg(async_st, /*priority=*/true);
+                            }
+
+                            if (has_gpu_lanes && gcfg.bx == warp) {
+                                gcfg.use_gpu_lanes = true;
+                                run_gpu_cfg(gcfg, false);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Sibling `compute_with` fusion (keeping `allow_inline = true`).
+    void sibling_fusion() {
+        if (ch.has_sibling_candidates && !block_tiles.empty()) {
+            GPUCandidateConfig gcfg;
+            gcfg.bx = block_tiles[0].bx;
+            gcfg.by = (std::max)(4, block_tiles[0].by);
+            gcfg.lattice_level = DominanceLatticeLevel::OuterTileComputeAt;
+            gcfg.allow_inline = true;
+            gcfg.enable_compute_with = true;
+            run_gpu_cfg(gcfg, /*priority=*/false);
+        }
+    }
+};
+
+void enumerate_gpu_subgraph_candidates(const FuncGraphInfo &dag,
                                        const TraceReport *trace_ptr,
                                        const Subgraph &sg,
                                        const SubgraphCharacteristics &ch,
@@ -533,8 +542,65 @@ void enumerate_cpu_subgraph_candidates(const FuncGraphInfo &dag,
                                        const HardwareModel &hw_model,
                                        const GrammarTuningConfig &gtune,
                                        CandidateBuckets &buckets) {
+    GpuCandidateEnumerator e{dag, trace_ptr, sg, ch, baseline, target, hw_model, gtune, buckets};
+    e.reuse_matrix_contractions();
+    e.coarsened_register_tiles();
+    e.lattice_block_sweep();
+    e.reduction_decompositions();
+    e.coarsened_subtile_sweep();
+    e.sibling_fusion();
+}
+
+// Distinct inner-vector width multipliers (1 or 2 natural vectors) of `synthesize_inner_vector_factors`.
+std::vector<int> cpu_vec_mults(const SubgraphCharacteristics &ch, int elem_bytes, int natural_v, int cl_bytes,
+                               const GrammarTuningConfig &gtune) {
+    const std::vector<int> vec_factors = synthesize_inner_vector_factors(
+        ch.rep_ext_x, elem_bytes, natural_v, cl_bytes, (std::min)(2, gtune.max_vector_multiple));
+    std::vector<int> vec_mults;
+    for (int vf : vec_factors) {
+        const int vm = clamp_int(vf / (std::max)(1, natural_v), 1, 2);
+        if (std::find(vec_mults.begin(), vec_mults.end(), vm) == vec_mults.end()) {
+            vec_mults.push_back(vm);
+        }
+    }
+    if (vec_mults.empty()) {
+        vec_mults.push_back(1);
+    }
+    return vec_mults;
+}
+
+// Enumerates CPU schedule candidates across dominance lattice levels, cache-aware 1D/2D tiles,
+// transpose tiles, >=3D axis permutations, live-SSA micro-tiles, reductions, and `compute_with`,
+// appending deduplicated candidates into `buckets`. Each member function is one family of
+// candidates; `enumerate_cpu_subgraph_candidates` runs them in priority order.
+struct CpuCandidateEnumerator {
+    const FuncGraphInfo &dag;
+    const TraceReport *trace_ptr;
+    const Subgraph &sg;
+    const SubgraphCharacteristics &ch;
+    const ScheduleTree &baseline;
+    const Target &target;
+    const HardwareModel &hw_model;
+    const GrammarTuningConfig &gtune;
+    CandidateBuckets &buckets;
+
     const HardwareProfile &hw = hw_model.raw_profile;
-    auto run_cpu_cfg = [&](const CPUCandidateConfig &ccfg, bool priority) {
+    const FuncNode &rep_node = dag.nodes[ch.rep_func_idx];
+    const int natural_v = natural_vector_lanes(rep_node, hw);
+    const int elem_bytes = (std::max)(1, widest_output_type(rep_node).bytes());
+    const int cl_bytes = hw.cache_hierarchy.cache_line_bytes > 0 ? hw.cache_hierarchy.cache_line_bytes : 64;
+    const int64_t row_stride_bytes = ch.rep_ext_x * (std::max)(1, rep_node.bytes_per_point);
+    const int reg_unroll_cap = max_live_ssa_unroll(rep_node, 0, hw, /*is_gpu=*/false);
+    const int eff_threads = (std::max)(1, hw.core_topology.effective_threads());
+    const std::vector<int> vec_mults = cpu_vec_mults(ch, elem_bytes, natural_v, cl_bytes, gtune);
+    const std::vector<int> ty_factors = synthesize_outer_tile_factors(
+        ch.rep_ext_y, ch.lcm_qy, row_stride_bytes, ch.active_buffers, hw, gtune);
+    const std::vector<int> tx_factors = synthesize_outer_tile_factors(
+        ch.rep_ext_x, std::lcm(natural_v, ch.lcm_qx),
+        static_cast<int64_t>((std::max)(1, rep_node.bytes_per_point)) * 32,
+        ch.active_buffers, hw, gtune);
+
+    void run_cpu_cfg(const CPUCandidateConfig &ccfg, bool priority) const {
         ScheduleTree cand = baseline;
         GPUCandidateConfig dummy_gpu;
         apply_placement_and_storage(cand, dag, trace_ptr, sg, target, hw, ccfg, dummy_gpu, gtune);
@@ -552,358 +618,366 @@ void enumerate_cpu_subgraph_candidates(const FuncGraphInfo &dag,
                 emit_unique_candidate(guarded, /*priority=*/true, dag, trace_ptr, target, hw, gtune, buckets);
             }
         }
-    };
-
-    const FuncNode &rep_node = dag.nodes[ch.rep_func_idx];
-    const int natural_v = natural_vector_lanes(rep_node, hw);
-    const int elem_bytes = (std::max)(1, widest_output_type(rep_node).bytes());
-    const int cl_bytes = hw.cache_hierarchy.cache_line_bytes > 0 ? hw.cache_hierarchy.cache_line_bytes : 64;
-    const int64_t row_stride_bytes = ch.rep_ext_x * (std::max)(1, rep_node.bytes_per_point);
-    const int reg_unroll_cap = max_live_ssa_unroll(rep_node, 0, hw, /*is_gpu=*/false);
-    const int eff_threads = (std::max)(1, hw.core_topology.effective_threads());
-
-    const std::vector<int> vec_factors = synthesize_inner_vector_factors(
-        ch.rep_ext_x, elem_bytes, natural_v, cl_bytes, (std::min)(2, gtune.max_vector_multiple));
-    std::vector<int> vec_mults;
-    for (int vf : vec_factors) {
-        const int vm = clamp_int(vf / (std::max)(1, natural_v), 1, 2);
-        if (std::find(vec_mults.begin(), vec_mults.end(), vm) == vec_mults.end()) {
-            vec_mults.push_back(vm);
-        }
-    }
-    if (vec_mults.empty()) {
-        vec_mults.push_back(1);
     }
 
-    const std::vector<int> ty_factors = synthesize_outer_tile_factors(
-        ch.rep_ext_y, ch.lcm_qy, row_stride_bytes, ch.active_buffers, hw, gtune);
-    const std::vector<int> tx_factors = synthesize_outer_tile_factors(
-        ch.rep_ext_x, std::lcm(natural_v, ch.lcm_qx),
-        static_cast<int64_t>((std::max)(1, rep_node.bytes_per_point)) * 32,
-        ch.active_buffers, hw, gtune);
-
-    // 0. Module 3 (`TensorTiler` CPU 2D/3D Channel-First Contraction Micro-Kernels):
+    // Module 3 (`TensorTiler` CPU 2D/3D Channel-First Contraction Micro-Kernels):
     // Prioritize multi-vector `(ud, ux, uy)` register-blocked accumulators (e.g., `4x5x1` = 20 NEON
     // regs on 32-reg ARM64, `3x4x1` = 12 YMM on `conv_layer`, `2x3x2` = 12 YMM on
     // `depthwise_separable_conv` with `OuterTileComputeAt` so upstream depthwise producers fuse at
     // the spatial L1 tile).
-    if (ch.has_associative_rdom && !ch.has_scatter && ch.has_reuse_axis && gtune.enable_reuse_matrix_axis) {
-        struct CpuMicroTile {
-            int uc;
-            int ux;
-            int uy;
-        };
-        std::vector<CpuMicroTile> micro_tiles;
-        if (hw.simd.num_vector_registers >= 32) {
-            micro_tiles.push_back({4, 5, 1});
-            micro_tiles.push_back({4, 4, 1});
-        }
-        micro_tiles.push_back({3, 4, 1});
-        micro_tiles.push_back({4, 3, 1});
-        micro_tiles.push_back({2, 3, 2});
-        micro_tiles.push_back({2, 4, 2});
-        micro_tiles.push_back({1, 4, 3});
-        const int base_ty = ty_factors.empty() ? 8 : ty_factors.front();
-        for (const auto &mt : micro_tiles) {
-            for (DominanceLatticeLevel lvl : {DominanceLatticeLevel::InnerSubtileComputeAt,
-                                              DominanceLatticeLevel::OuterTileComputeAt}) {
-                CPUCandidateConfig ccfg;
-                ccfg.lattice_level = lvl;
-                ccfg.unroll_c = mt.uc;
-                ccfg.unroll_x = mt.ux;
-                ccfg.unroll_y = mt.uy;
-                ccfg.tile_x = (lvl == DominanceLatticeLevel::OuterTileComputeAt) ? (mt.ux * 4) : 0;
-                ccfg.tile_y = (lvl == DominanceLatticeLevel::OuterTileComputeAt) ? (std::max)(base_ty, mt.uy * 4) : mt.uy;
-                ccfg.prefer_reuse_axis = true;
-                ccfg.fuse_outer_parallel = true;
-                if (mt.uc == 4 && mt.ux == 5 && lvl == DominanceLatticeLevel::InnerSubtileComputeAt) {
-                    ccfg.rvar_chunk = 0;
+    void channel_first_micro_kernels() {
+        if (ch.has_associative_rdom && !ch.has_scatter && ch.has_reuse_axis && gtune.enable_reuse_matrix_axis) {
+            struct CpuMicroTile {
+                int uc;
+                int ux;
+                int uy;
+            };
+            std::vector<CpuMicroTile> micro_tiles;
+            if (hw.simd.num_vector_registers >= 32) {
+                micro_tiles.push_back({4, 5, 1});
+                micro_tiles.push_back({4, 4, 1});
+            }
+            micro_tiles.push_back({3, 4, 1});
+            micro_tiles.push_back({4, 3, 1});
+            micro_tiles.push_back({2, 3, 2});
+            micro_tiles.push_back({2, 4, 2});
+            micro_tiles.push_back({1, 4, 3});
+            const int base_ty = ty_factors.empty() ? 8 : ty_factors.front();
+            for (const auto &mt : micro_tiles) {
+                for (DominanceLatticeLevel lvl : {DominanceLatticeLevel::InnerSubtileComputeAt,
+                                                  DominanceLatticeLevel::OuterTileComputeAt}) {
+                    CPUCandidateConfig ccfg;
+                    ccfg.lattice_level = lvl;
+                    ccfg.unroll_c = mt.uc;
+                    ccfg.unroll_x = mt.ux;
+                    ccfg.unroll_y = mt.uy;
+                    ccfg.tile_x = (lvl == DominanceLatticeLevel::OuterTileComputeAt) ? (mt.ux * 4) : 0;
+                    ccfg.tile_y = (lvl == DominanceLatticeLevel::OuterTileComputeAt) ? (std::max)(base_ty, mt.uy * 4) : mt.uy;
+                    ccfg.prefer_reuse_axis = true;
+                    ccfg.fuse_outer_parallel = true;
+                    if (mt.uc == 4 && mt.ux == 5 && lvl == DominanceLatticeLevel::InnerSubtileComputeAt) {
+                        ccfg.rvar_chunk = 0;
+                        run_cpu_cfg(ccfg, /*priority=*/true);
+                    }
+                    ccfg.rvar_chunk = (std::max)(natural_v * mt.uc, gtune.rvar_stage_chunk_size);
                     run_cpu_cfg(ccfg, /*priority=*/true);
                 }
-                ccfg.rvar_chunk = (std::max)(natural_v * mt.uc, gtune.rvar_stage_chunk_size);
-                run_cpu_cfg(ccfg, /*priority=*/true);
             }
         }
     }
 
-    // 1. Producer-consumer dominance lattice x Y-strip factors x inner SIMD width multipliers.
-    bool emitted_prio_async = false;
-    for (DominanceLatticeLevel lvl : {DominanceLatticeLevel::SlidingRing,
-                                      DominanceLatticeLevel::OuterTileComputeAt,
-                                      DominanceLatticeLevel::AllRoot}) {
-        for (int ty : ty_factors) {
-            if (lvl == DominanceLatticeLevel::SlidingRing && ty <= 2) {
-                continue;
-            }
-            for (int vm : vec_mults) {
-                CPUCandidateConfig ccfg;
-                ccfg.lattice_level = lvl;
-                ccfg.allow_inline = true;
-                ccfg.vec_width_mult = vm;
-                ccfg.tile_y = ty;
-                ccfg.fuse_outer_parallel = true;
-                run_cpu_cfg(ccfg, lvl != DominanceLatticeLevel::AllRoot);
-
-                if (ch.has_multi_pure_dims && vm == 1 && lvl != DominanceLatticeLevel::AllRoot) {
-                    CPUCandidateConfig perm_cfg = ccfg;
-                    perm_cfg.inner_permute_non_stride1 = true;
-                    run_cpu_cfg(perm_cfg, true);
-                }
-
-                if (ch.has_stencil_edges && vm == 1 && lvl != DominanceLatticeLevel::AllRoot &&
-                    sg.func_indices.size() <= 8) {
-                    // Compare materialized ring/tile buffers directly against inlined small stencils
-                    // on compact subgraphs (never forcing 25+ pointwise helper allocations on deep DAGs).
-                    CPUCandidateConfig mat_cfg = ccfg;
-                    mat_cfg.allow_inline = false;
-                    run_cpu_cfg(mat_cfg, true);
-                }
-
-                if (lvl == DominanceLatticeLevel::SlidingRing && ch.has_stencil_edges && vm == 1) {
-                    CPUCandidateConfig fold_cfg = ccfg;
-                    fold_cfg.allow_inline = false;
-                    fold_cfg.enable_explicit_fold = true;
-                    run_cpu_cfg(fold_cfg, true);
-
-                    if (gtune.enable_cpu_async && ty >= 8) {
-                        CPUCandidateConfig async_cfg = fold_cfg;
-                        async_cfg.enable_async_ring = true;
-                        run_cpu_cfg(async_cfg, !emitted_prio_async);
-                        emitted_prio_async = true;
-                    }
-                }
-                if (ch.has_external_producers && gtune.cpu_prefetch_offset > 0 && vm == 1 &&
-                    lvl != DominanceLatticeLevel::AllRoot) {
-                    CPUCandidateConfig pf_cfg = ccfg;
-                    pf_cfg.enable_prefetch = true;
-                    run_cpu_cfg(pf_cfg, false);
-                }
-            }
-        }
-    }
-
-    // 2. 2D outer tile & column-strip lattice (T_x x {T_y U full_H}), including L1-compact
-    //    `8*natural_v x 8` (`64x8` on AVX2 = 2 KB/buffer) tiles for multi-offset `RVar` stencils.
-    std::vector<int> tx_2d_span = tx_factors;
-    const int l1_tx = natural_v * 8;
-    if (l1_tx >= 32 && static_cast<int64_t>(l1_tx) * 2 <= ch.rep_ext_x &&
-        std::find(tx_2d_span.begin(), tx_2d_span.end(), l1_tx) == tx_2d_span.end()) {
-        tx_2d_span.insert(tx_2d_span.begin(), l1_tx);
-    }
-    std::vector<int> y_2d_span = ty_factors;
-    if (ch.rep_ext_y >= 16 && std::find(y_2d_span.begin(), y_2d_span.end(), 8) == y_2d_span.end()) {
-        y_2d_span.insert(y_2d_span.begin(), 8);
-    }
-    if (ch.rep_ext_y > 1) {
-        y_2d_span.push_back(static_cast<int>((std::min)(int64_t{4096}, ch.rep_ext_y)));
-    }
-    // Synthesize a core-balanced 1-task-per-core 2D grid (`w/4 x h/(cores/4)`) on large 2D spatial
-    // pipelines so multi-stage stencils minimize horizontal apron recomputation and task overhead.
-    if (ch.rep_ext_x >= 512 && ch.rep_ext_y >= 512 && eff_threads >= 8) {
-        const int nx = 4;
-        const int ny = (std::max)(2, eff_threads / nx);
-        const int tx_core = ((static_cast<int>(ch.rep_ext_x) / nx + natural_v - 1) / natural_v) * natural_v;
-        const int ty_core = (std::max)(16, static_cast<int>(ch.rep_ext_y) / ny);
-        if (tx_core >= natural_v * 4 && static_cast<int64_t>(tx_core) * 2 <= ch.rep_ext_x) {
-            CPUCandidateConfig core_cfg;
-            core_cfg.lattice_level = DominanceLatticeLevel::SlidingRing;
-            core_cfg.tile_x = tx_core;
-            core_cfg.tile_y = ty_core;
-            core_cfg.vec_width_mult = 1;
-            core_cfg.inner_permute_non_stride1 = ch.has_multi_pure_dims;
-            core_cfg.fuse_outer_parallel = true;
-            run_cpu_cfg(core_cfg, /*priority=*/true);
-        }
-    }
-    for (int tx : tx_2d_span) {
-        if (tx <= natural_v * 2 || static_cast<int64_t>(tx) * 2 > ch.rep_ext_x) {
-            continue;
-        }
-        for (int ty : y_2d_span) {
-            if (ty < 8) {
-                continue;
-            }
-            for (DominanceLatticeLevel lvl : {DominanceLatticeLevel::SlidingRing,
-                                              DominanceLatticeLevel::OuterTileComputeAt}) {
-                CPUCandidateConfig ccfg;
-                ccfg.lattice_level = lvl;
-                ccfg.tile_x = tx;
-                ccfg.tile_y = ty;
-                ccfg.inner_permute_non_stride1 = ch.has_multi_pure_dims;
-                ccfg.fuse_outer_parallel = true;
-                run_cpu_cfg(ccfg, true);
-
-                if (lvl == DominanceLatticeLevel::SlidingRing && ch.has_stencil_edges) {
-                    CPUCandidateConfig fold_2d_cfg = ccfg;
-                    fold_2d_cfg.allow_inline = false;
-                    fold_2d_cfg.enable_explicit_fold = true;
-                    run_cpu_cfg(fold_2d_cfg, true);
-                }
-            }
-        }
-    }
-
-    // 3. L1 cache-line transpose tiling when stages exhibit crossed stride-1 accesses.
-    if (ch.has_transposed_access) {
-        for (DominanceLatticeLevel lvl : {DominanceLatticeLevel::OuterTileComputeAt,
-                                          DominanceLatticeLevel::AllRoot}) {
-            for (int ty : ty_factors) {
-                CPUCandidateConfig ccfg;
-                ccfg.lattice_level = lvl;
-                ccfg.tile_y = ty;
-                ccfg.transpose_tile_l1 = true;
-                ccfg.fuse_outer_parallel = true;
-                run_cpu_cfg(ccfg, true);
-            }
-        }
-    }
-
-    // 4. Secondary pure-axis permutations (inner-to-tile vs outer-to-tile) for >= 3D stages.
-    if (ch.has_multi_pure_dims) {
-        for (DominanceLatticeLevel lvl : {DominanceLatticeLevel::SlidingRing,
-                                          DominanceLatticeLevel::OuterTileComputeAt}) {
-            for (int vm : vec_mults) {
-                for (int ty : ty_factors) {
-                    CPUCandidateConfig ccfg;
-                    ccfg.lattice_level = lvl;
-                    ccfg.vec_width_mult = vm;
-                    ccfg.tile_y = ty;
-                    ccfg.inner_permute_non_stride1 = true;
-                    ccfg.fuse_outer_parallel = false;
-                    run_cpu_cfg(ccfg, true);
-                }
-            }
-        }
-    }
-
-    // 5. Inner-subtile & 2D/3D register-blocked micro-tiles (`ux * uy * uc <= acc_reg_cap`).
-    const int acc_reg_cap = clamp_int(
-        static_cast<int>(std::floor(gtune.register_accum_utilization_cap *
-                                    (std::max)(8, hw.simd.num_vector_registers))),
-        2, 24);
-    const int max_rdim = (std::max)(1, gtune.max_register_tile_dim);
-    const bool is_contraction_sg = ch.has_associative_rdom && !ch.has_scatter;
-    const int ux_cap = is_contraction_sg ? max_rdim : (std::min)(max_rdim, reg_unroll_cap);
-
-    std::vector<int> ux_cands;
-    for (int ux = 1; ux <= ux_cap; ++ux) {
-        if (ux <= 2 || ux == 3 || (ux & (ux - 1)) == 0) {
-            ux_cands.push_back(ux);
-        }
-    }
-    for (int ux : ux_cands) {
-        const int eff_cap = is_contraction_sg ? acc_reg_cap : reg_unroll_cap;
-        const int max_uy = (std::min)(max_rdim, (std::max)(1, eff_cap / ux));
-        std::vector<int> uy_cands = {1};
-        if (max_uy >= 2) {
-            uy_cands.push_back(2);
-        }
-        if (max_uy >= 4 && max_uy != 2) {
-            uy_cands.push_back(4);
-        }
-        if (max_uy > 4) {
-            uy_cands.push_back(max_uy);
-        }
-        for (int uy : uy_cands) {
-            const int max_uc = (is_contraction_sg && ch.has_multi_pure_dims) ?
-                                   ((acc_reg_cap >= 20 && natural_v <= 4 && uy == 1) ?
-                                        (std::min)(4, (std::max)(1, eff_cap / ux)) :
-                                        (std::min)(2, (std::max)(1, eff_cap / (ux * uy)))) :
-                                   1;
-            for (int uc = 1; uc <= max_uc; ++uc) {
-                for (int ty : ty_factors) {
-                    if (uy > 1 && ty != ty_factors.front()) {
-                        continue;
-                    }
-                    CPUCandidateConfig ccfg;
-                    ccfg.lattice_level = DominanceLatticeLevel::InnerSubtileComputeAt;
-                    ccfg.unroll_x = ux;
-                    ccfg.unroll_y = uy;
-                    ccfg.unroll_c = uc;
-                    ccfg.tile_y = (uy > 1) ? uy : ty;
-                    ccfg.fuse_outer_parallel = true;
-                    run_cpu_cfg(ccfg, ux >= 2 && (uy >= 2 || uc >= 2));
-
-                    if (is_contraction_sg && ux >= 2 && (uy >= 2 || uc >= 2)) {
-                        if (ch.has_reuse_axis && gtune.enable_reuse_matrix_axis) {
-                            CPUCandidateConfig reuse_no_chunk = ccfg;
-                            reuse_no_chunk.prefer_reuse_axis = true;
-                            run_cpu_cfg(reuse_no_chunk, true);
-                        }
-                        ccfg.rvar_chunk = (std::max)(natural_v * ux, gtune.rvar_stage_chunk_size);
-                        run_cpu_cfg(ccfg, true);
-
-                        if (ch.has_reuse_axis && gtune.enable_reuse_matrix_axis) {
-                            CPUCandidateConfig reuse_cfg = ccfg;
-                            reuse_cfg.prefer_reuse_axis = true;
-                            run_cpu_cfg(reuse_cfg, true);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // 6. Parallelism-deficit `.rfactor()` & `.atomic()` reductions.
-    if (ch.has_reductions) {
-        if (ch.has_associative_rdom) {
-            const int64_t target_par = static_cast<int64_t>(
-                std::ceil(gtune.parallel_deficit_core_mult * eff_threads));
-            const std::vector<int> rf_splits = synthesize_rfactor_splits(
-                ch.max_assoc_rvar_ext, ch.min_assoc_pure_par, target_par, natural_v);
-            for (int rf : rf_splits) {
-                for (DominanceLatticeLevel lvl : {DominanceLatticeLevel::OuterTileComputeAt,
-                                                  DominanceLatticeLevel::AllRoot}) {
-                    CPUCandidateConfig ccfg;
-                    ccfg.lattice_level = lvl;
-                    ccfg.tile_y = ty_factors[ty_factors.size() / 2];
-                    ccfg.rdom_strategy = RDomStrategy::RFactorParallel;
-                    ccfg.rfactor_split = rf;
-                    run_cpu_cfg(ccfg, true);
-                }
-            }
-        }
-
-        if (ch.has_scatter) {
-            for (DominanceLatticeLevel lvl : {DominanceLatticeLevel::OuterTileComputeAt,
-                                              DominanceLatticeLevel::AllRoot}) {
-                for (bool perm : {false, true}) {
-                    CPUCandidateConfig ccfg;
-                    ccfg.lattice_level = lvl;
-                    ccfg.tile_y = ty_factors[ty_factors.size() / 2];
-                    ccfg.inner_permute_non_stride1 = perm;
-                    ccfg.rdom_strategy = RDomStrategy::AtomicParallel;
-                    run_cpu_cfg(ccfg, true);
-
-                    if (perm) {
-                        ccfg.rdom_strategy = RDomStrategy::RegisterAccum;
-                        run_cpu_cfg(ccfg, true);
-
-                        // Module 1 (`ScheduleGraph::SelfWrapRoot`): L1 `Stack` privatized row/slice histogram.
-                        CPUCandidateConfig sw_cfg = ccfg;
-                        sw_cfg.self_wrap_scatter = true;
-                        run_cpu_cfg(sw_cfg, /*priority=*/true);
-                    }
-                }
-            }
-        }
-    }
-
-    // 7. Law 4: Sibling `compute_with` fusion when independent stages share producers.
-    if (ch.has_sibling_candidates) {
+    // Producer-consumer dominance lattice x Y-strip factors x inner SIMD width multipliers.
+    void lattice_strips() {
+        bool emitted_prio_async = false;
         for (DominanceLatticeLevel lvl : {DominanceLatticeLevel::SlidingRing,
                                           DominanceLatticeLevel::OuterTileComputeAt,
                                           DominanceLatticeLevel::AllRoot}) {
             for (int ty : ty_factors) {
-                CPUCandidateConfig ccfg;
-                ccfg.lattice_level = lvl;
-                ccfg.allow_inline = false;
-                ccfg.tile_y = ty;
-                ccfg.enable_compute_with = true;
-                run_cpu_cfg(ccfg, lvl == DominanceLatticeLevel::SlidingRing && ty == ty_factors.front());
+                if (lvl == DominanceLatticeLevel::SlidingRing && ty <= 2) {
+                    continue;
+                }
+                for (int vm : vec_mults) {
+                    CPUCandidateConfig ccfg;
+                    ccfg.lattice_level = lvl;
+                    ccfg.allow_inline = true;
+                    ccfg.vec_width_mult = vm;
+                    ccfg.tile_y = ty;
+                    ccfg.fuse_outer_parallel = true;
+                    run_cpu_cfg(ccfg, lvl != DominanceLatticeLevel::AllRoot);
+
+                    if (ch.has_multi_pure_dims && vm == 1 && lvl != DominanceLatticeLevel::AllRoot) {
+                        CPUCandidateConfig perm_cfg = ccfg;
+                        perm_cfg.inner_permute_non_stride1 = true;
+                        run_cpu_cfg(perm_cfg, true);
+                    }
+
+                    if (ch.has_stencil_edges && vm == 1 && lvl != DominanceLatticeLevel::AllRoot &&
+                        sg.func_indices.size() <= 8) {
+                        // Compare materialized ring/tile buffers directly against inlined small stencils
+                        // on compact subgraphs (never forcing 25+ pointwise helper allocations on deep DAGs).
+                        CPUCandidateConfig mat_cfg = ccfg;
+                        mat_cfg.allow_inline = false;
+                        run_cpu_cfg(mat_cfg, true);
+                    }
+
+                    if (lvl == DominanceLatticeLevel::SlidingRing && ch.has_stencil_edges && vm == 1) {
+                        CPUCandidateConfig fold_cfg = ccfg;
+                        fold_cfg.allow_inline = false;
+                        fold_cfg.enable_explicit_fold = true;
+                        run_cpu_cfg(fold_cfg, true);
+
+                        if (gtune.enable_cpu_async && ty >= 8) {
+                            CPUCandidateConfig async_cfg = fold_cfg;
+                            async_cfg.enable_async_ring = true;
+                            run_cpu_cfg(async_cfg, !emitted_prio_async);
+                            emitted_prio_async = true;
+                        }
+                    }
+                    if (ch.has_external_producers && gtune.cpu_prefetch_offset > 0 && vm == 1 &&
+                        lvl != DominanceLatticeLevel::AllRoot) {
+                        CPUCandidateConfig pf_cfg = ccfg;
+                        pf_cfg.enable_prefetch = true;
+                        run_cpu_cfg(pf_cfg, false);
+                    }
+                }
             }
         }
     }
+
+    // 2D outer tile & column-strip lattice (T_x x {T_y U full_H}), including L1-compact
+    // `8*natural_v x 8` (`64x8` on AVX2 = 2 KB/buffer) tiles for multi-offset `RVar` stencils.
+    void outer_2d_tiles() {
+        std::vector<int> tx_2d_span = tx_factors;
+        const int l1_tx = natural_v * 8;
+        if (l1_tx >= 32 && static_cast<int64_t>(l1_tx) * 2 <= ch.rep_ext_x &&
+            std::find(tx_2d_span.begin(), tx_2d_span.end(), l1_tx) == tx_2d_span.end()) {
+            tx_2d_span.insert(tx_2d_span.begin(), l1_tx);
+        }
+        std::vector<int> y_2d_span = ty_factors;
+        if (ch.rep_ext_y >= 16 && std::find(y_2d_span.begin(), y_2d_span.end(), 8) == y_2d_span.end()) {
+            y_2d_span.insert(y_2d_span.begin(), 8);
+        }
+        if (ch.rep_ext_y > 1) {
+            y_2d_span.push_back(static_cast<int>((std::min)(int64_t{4096}, ch.rep_ext_y)));
+        }
+        // Synthesize a core-balanced 1-task-per-core 2D grid (`w/4 x h/(cores/4)`) on large 2D spatial
+        // pipelines so multi-stage stencils minimize horizontal apron recomputation and task overhead.
+        if (ch.rep_ext_x >= 512 && ch.rep_ext_y >= 512 && eff_threads >= 8) {
+            const int nx = 4;
+            const int ny = (std::max)(2, eff_threads / nx);
+            const int tx_core = ((static_cast<int>(ch.rep_ext_x) / nx + natural_v - 1) / natural_v) * natural_v;
+            const int ty_core = (std::max)(16, static_cast<int>(ch.rep_ext_y) / ny);
+            if (tx_core >= natural_v * 4 && static_cast<int64_t>(tx_core) * 2 <= ch.rep_ext_x) {
+                CPUCandidateConfig core_cfg;
+                core_cfg.lattice_level = DominanceLatticeLevel::SlidingRing;
+                core_cfg.tile_x = tx_core;
+                core_cfg.tile_y = ty_core;
+                core_cfg.vec_width_mult = 1;
+                core_cfg.inner_permute_non_stride1 = ch.has_multi_pure_dims;
+                core_cfg.fuse_outer_parallel = true;
+                run_cpu_cfg(core_cfg, /*priority=*/true);
+            }
+        }
+        for (int tx : tx_2d_span) {
+            if (tx <= natural_v * 2 || static_cast<int64_t>(tx) * 2 > ch.rep_ext_x) {
+                continue;
+            }
+            for (int ty : y_2d_span) {
+                if (ty < 8) {
+                    continue;
+                }
+                for (DominanceLatticeLevel lvl : {DominanceLatticeLevel::SlidingRing,
+                                                  DominanceLatticeLevel::OuterTileComputeAt}) {
+                    CPUCandidateConfig ccfg;
+                    ccfg.lattice_level = lvl;
+                    ccfg.tile_x = tx;
+                    ccfg.tile_y = ty;
+                    ccfg.inner_permute_non_stride1 = ch.has_multi_pure_dims;
+                    ccfg.fuse_outer_parallel = true;
+                    run_cpu_cfg(ccfg, true);
+
+                    if (lvl == DominanceLatticeLevel::SlidingRing && ch.has_stencil_edges) {
+                        CPUCandidateConfig fold_2d_cfg = ccfg;
+                        fold_2d_cfg.allow_inline = false;
+                        fold_2d_cfg.enable_explicit_fold = true;
+                        run_cpu_cfg(fold_2d_cfg, true);
+                    }
+                }
+            }
+        }
+    }
+
+    // L1 cache-line transpose tiling when stages exhibit crossed stride-1 accesses.
+    void transpose_tiles() {
+        if (ch.has_transposed_access) {
+            for (DominanceLatticeLevel lvl : {DominanceLatticeLevel::OuterTileComputeAt,
+                                              DominanceLatticeLevel::AllRoot}) {
+                for (int ty : ty_factors) {
+                    CPUCandidateConfig ccfg;
+                    ccfg.lattice_level = lvl;
+                    ccfg.tile_y = ty;
+                    ccfg.transpose_tile_l1 = true;
+                    ccfg.fuse_outer_parallel = true;
+                    run_cpu_cfg(ccfg, true);
+                }
+            }
+        }
+    }
+
+    // Secondary pure-axis permutations (inner-to-tile vs outer-to-tile) for >= 3D stages.
+    void axis_permutations() {
+        if (ch.has_multi_pure_dims) {
+            for (DominanceLatticeLevel lvl : {DominanceLatticeLevel::SlidingRing,
+                                              DominanceLatticeLevel::OuterTileComputeAt}) {
+                for (int vm : vec_mults) {
+                    for (int ty : ty_factors) {
+                        CPUCandidateConfig ccfg;
+                        ccfg.lattice_level = lvl;
+                        ccfg.vec_width_mult = vm;
+                        ccfg.tile_y = ty;
+                        ccfg.inner_permute_non_stride1 = true;
+                        ccfg.fuse_outer_parallel = false;
+                        run_cpu_cfg(ccfg, true);
+                    }
+                }
+            }
+        }
+    }
+
+    // Inner-subtile & 2D/3D register-blocked micro-tiles (`ux * uy * uc <= acc_reg_cap`).
+    void register_micro_tiles() {
+        const int acc_reg_cap = clamp_int(
+            static_cast<int>(std::floor(gtune.register_accum_utilization_cap *
+                                        (std::max)(8, hw.simd.num_vector_registers))),
+            2, 24);
+        const int max_rdim = (std::max)(1, gtune.max_register_tile_dim);
+        const bool is_contraction_sg = ch.has_associative_rdom && !ch.has_scatter;
+        const int ux_cap = is_contraction_sg ? max_rdim : (std::min)(max_rdim, reg_unroll_cap);
+
+        std::vector<int> ux_cands;
+        for (int ux = 1; ux <= ux_cap; ++ux) {
+            if (ux <= 2 || ux == 3 || (ux & (ux - 1)) == 0) {
+                ux_cands.push_back(ux);
+            }
+        }
+        for (int ux : ux_cands) {
+            const int eff_cap = is_contraction_sg ? acc_reg_cap : reg_unroll_cap;
+            const int max_uy = (std::min)(max_rdim, (std::max)(1, eff_cap / ux));
+            std::vector<int> uy_cands = {1};
+            if (max_uy >= 2) {
+                uy_cands.push_back(2);
+            }
+            if (max_uy >= 4 && max_uy != 2) {
+                uy_cands.push_back(4);
+            }
+            if (max_uy > 4) {
+                uy_cands.push_back(max_uy);
+            }
+            for (int uy : uy_cands) {
+                const int max_uc = (is_contraction_sg && ch.has_multi_pure_dims) ?
+                                       ((acc_reg_cap >= 20 && natural_v <= 4 && uy == 1) ?
+                                            (std::min)(4, (std::max)(1, eff_cap / ux)) :
+                                            (std::min)(2, (std::max)(1, eff_cap / (ux * uy)))) :
+                                       1;
+                for (int uc = 1; uc <= max_uc; ++uc) {
+                    for (int ty : ty_factors) {
+                        if (uy > 1 && ty != ty_factors.front()) {
+                            continue;
+                        }
+                        CPUCandidateConfig ccfg;
+                        ccfg.lattice_level = DominanceLatticeLevel::InnerSubtileComputeAt;
+                        ccfg.unroll_x = ux;
+                        ccfg.unroll_y = uy;
+                        ccfg.unroll_c = uc;
+                        ccfg.tile_y = (uy > 1) ? uy : ty;
+                        ccfg.fuse_outer_parallel = true;
+                        run_cpu_cfg(ccfg, ux >= 2 && (uy >= 2 || uc >= 2));
+
+                        if (is_contraction_sg && ux >= 2 && (uy >= 2 || uc >= 2)) {
+                            if (ch.has_reuse_axis && gtune.enable_reuse_matrix_axis) {
+                                CPUCandidateConfig reuse_no_chunk = ccfg;
+                                reuse_no_chunk.prefer_reuse_axis = true;
+                                run_cpu_cfg(reuse_no_chunk, true);
+                            }
+                            ccfg.rvar_chunk = (std::max)(natural_v * ux, gtune.rvar_stage_chunk_size);
+                            run_cpu_cfg(ccfg, true);
+
+                            if (ch.has_reuse_axis && gtune.enable_reuse_matrix_axis) {
+                                CPUCandidateConfig reuse_cfg = ccfg;
+                                reuse_cfg.prefer_reuse_axis = true;
+                                run_cpu_cfg(reuse_cfg, true);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Parallelism-deficit `.rfactor()` & `.atomic()` reductions.
+    void reductions() {
+        if (ch.has_reductions) {
+            if (ch.has_associative_rdom) {
+                const int64_t target_par = static_cast<int64_t>(
+                    std::ceil(gtune.parallel_deficit_core_mult * eff_threads));
+                const std::vector<int> rf_splits = synthesize_rfactor_splits(
+                    ch.max_assoc_rvar_ext, ch.min_assoc_pure_par, target_par, natural_v);
+                for (int rf : rf_splits) {
+                    for (DominanceLatticeLevel lvl : {DominanceLatticeLevel::OuterTileComputeAt,
+                                                      DominanceLatticeLevel::AllRoot}) {
+                        CPUCandidateConfig ccfg;
+                        ccfg.lattice_level = lvl;
+                        ccfg.tile_y = ty_factors[ty_factors.size() / 2];
+                        ccfg.rdom_strategy = RDomStrategy::RFactorParallel;
+                        ccfg.rfactor_split = rf;
+                        run_cpu_cfg(ccfg, true);
+                    }
+                }
+            }
+
+            if (ch.has_scatter) {
+                for (DominanceLatticeLevel lvl : {DominanceLatticeLevel::OuterTileComputeAt,
+                                                  DominanceLatticeLevel::AllRoot}) {
+                    for (bool perm : {false, true}) {
+                        CPUCandidateConfig ccfg;
+                        ccfg.lattice_level = lvl;
+                        ccfg.tile_y = ty_factors[ty_factors.size() / 2];
+                        ccfg.inner_permute_non_stride1 = perm;
+                        ccfg.rdom_strategy = RDomStrategy::AtomicParallel;
+                        run_cpu_cfg(ccfg, true);
+
+                        if (perm) {
+                            ccfg.rdom_strategy = RDomStrategy::RegisterAccum;
+                            run_cpu_cfg(ccfg, true);
+
+                            // Module 1 (`ScheduleGraph::SelfWrapRoot`): L1 `Stack` privatized row/slice histogram.
+                            CPUCandidateConfig sw_cfg = ccfg;
+                            sw_cfg.self_wrap_scatter = true;
+                            run_cpu_cfg(sw_cfg, /*priority=*/true);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Sibling `compute_with` fusion when independent stages share producers.
+    void sibling_fusion() {
+        if (ch.has_sibling_candidates) {
+            for (DominanceLatticeLevel lvl : {DominanceLatticeLevel::SlidingRing,
+                                              DominanceLatticeLevel::OuterTileComputeAt,
+                                              DominanceLatticeLevel::AllRoot}) {
+                for (int ty : ty_factors) {
+                    CPUCandidateConfig ccfg;
+                    ccfg.lattice_level = lvl;
+                    ccfg.allow_inline = false;
+                    ccfg.tile_y = ty;
+                    ccfg.enable_compute_with = true;
+                    run_cpu_cfg(ccfg, lvl == DominanceLatticeLevel::SlidingRing && ty == ty_factors.front());
+                }
+            }
+        }
+    }
+};
+
+void enumerate_cpu_subgraph_candidates(const FuncGraphInfo &dag,
+                                       const TraceReport *trace_ptr,
+                                       const Subgraph &sg,
+                                       const SubgraphCharacteristics &ch,
+                                       const ScheduleTree &baseline,
+                                       const Target &target,
+                                       const HardwareModel &hw_model,
+                                       const GrammarTuningConfig &gtune,
+                                       CandidateBuckets &buckets) {
+    CpuCandidateEnumerator e{dag, trace_ptr, sg, ch, baseline, target, hw_model, gtune, buckets};
+    e.channel_first_micro_kernels();
+    e.lattice_strips();
+    e.outer_2d_tiles();
+    e.transpose_tiles();
+    e.axis_permutations();
+    e.register_micro_tiles();
+    e.reductions();
+    e.sibling_fusion();
 }
 
 // Builds the final candidate pool up to `pool_cap` by taking Tier 1 candidates in order
