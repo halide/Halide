@@ -17,10 +17,30 @@ namespace Internal {
 namespace Autoscheduler {
 namespace ProfileGuided {
 
+// The pruning rule that rejected a candidate.
+enum class RejectKind {
+    None,
+    InvalidSubgraph,  // Bad Func index or missing FuncScheduleSpec.
+    IllegalInline,    // ComputeInline on an output, extern, or update Func.
+    GpuThreads,       // Threads per threadgroup.
+    GpuSharedMemory,  // Per-kernel GPUShared bytes.
+    CpuL1Cap,         // Inner working set vs L1D.
+    L2Cap,            // Per-thread tile/line buffers vs L2.
+    MemoryLimit,      // Peak allocation vs memory_limit_bytes.
+    TlbThrashing,     // Active pages vs TLB entries.
+    RegisterUnroll,   // Unrolled live registers vs register file.
+    RDomUnroll,       // RVar unroll product.
+};
+
+// Hard rejections (illegal schedules, GPU resource limits, and the memory limit) are never
+// relaxed by the soft-bounded fallback; the others only exceed a cache or register budget.
+bool is_hard_reject(RejectKind kind);
+
 struct PruneDecision {
     bool feasible = true;
     bool repaired_tlb = false;
     double roofline_lower_bound_ns = 0.0;
+    RejectKind reject_kind = RejectKind::None;
     std::string reject_reason;
 };
 

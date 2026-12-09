@@ -26,6 +26,14 @@ namespace Autoscheduler {
 namespace ProfileGuided {
 namespace {
 
+// Which rule rejected a candidate, and the human-readable reject message.
+struct Rejection {
+    RejectKind kind = RejectKind::None;
+    std::string reason;
+};
+
+constexpr uint64_t kDefaultPageSizeBytes = 4096;
+
 // Parallel tasks beyond this count are assumed to overlap their dispatch cost.
 constexpr double kMaxDispatchedTasks = 512.0;
 
@@ -1158,12 +1166,12 @@ uint64_t compute_root_inner_l1_bytes(int root_idx,
 }
 
 // Verifies that every stage of non-inlined GPU Func `node` binds at most `max_threads`
-// threads per threadgroup across `GPUThread` and `GPULane` loops. Writes `reject_reason` on failure.
+// threads per threadgroup across `GPUThread` and `GPULane` loops. Writes `*rejection` on failure.
 bool check_gpu_func_threadgroup_cap(const FuncNode &node,
                                     const FuncScheduleSpec &spec,
                                     const PerFuncFootprint &fp,
                                     uint64_t max_threads,
-                                    std::string *reject_reason) {
+                                    Rejection *rejection) {
     const size_t num_stages = (std::max)(size_t{1}, spec.stages.size());
     for (size_t s = 0; s < num_stages; ++s) {
         if (s >= spec.stages.size()) {
@@ -1194,7 +1202,7 @@ bool check_gpu_func_threadgroup_cap(const FuncNode &node,
             oss << "Rule 1 (GPU threads): Func '" << node.name
                 << "' stage " << s << " requires " << threads_product
                 << " threads/block > max_threads_per_threadgroup (" << max_threads << ")";
-            *reject_reason = oss.str();
+            *rejection = {RejectKind::GpuThreads, oss.str()};
             return false;
         }
     }
@@ -1208,7 +1216,7 @@ bool evaluate_gpu_shared_working_set(ScheduleTree &candidate,
                                      const Subgraph &sg,
                                      const SubgraphFootprintPlan &plan,
                                      const HardwareProfile &hw,
-                                     std::string *reject_reason) {
+                                     Rejection *rejection) {
     const uint64_t shared_limit = hw.gpu.threadgroup_memory_bytes > 0 ?
                                       hw.gpu.threadgroup_memory_bytes :
                                       49152ULL;
@@ -1233,7 +1241,7 @@ bool evaluate_gpu_shared_working_set(ScheduleTree &candidate,
         const PerFuncFootprint &fp = plan.by_func.at(f_idx);
 
         if (spec->placement != PlacementKind::ComputeInline &&
-            !check_gpu_func_threadgroup_cap(node, *spec, fp, max_threads, reject_reason)) {
+            !check_gpu_func_threadgroup_cap(node, *spec, fp, max_threads, rejection)) {
             return false;
         }
 
@@ -1300,7 +1308,7 @@ bool evaluate_gpu_shared_working_set(ScheduleTree &candidate,
             oss << "Rule 1 (GPU shared memory): kernel '" << kname
                 << "' uses " << total_shared << " B > threadgroup_memory_bytes ("
                 << shared_limit << " B)";
-            *reject_reason = oss.str();
+            *rejection = {RejectKind::GpuSharedMemory, oss.str()};
             return false;
         }
     }
@@ -1315,7 +1323,7 @@ bool evaluate_cpu_l1_working_set(ScheduleTree &candidate,
                                  const Subgraph &sg,
                                  const SubgraphFootprintPlan &plan,
                                  const HardwareProfile &hw,
-                                 std::string *reject_reason,
+                                 Rejection *rejection,
                                  const PrunerTuningConfig &ptune) {
     const uint64_t l1d_bytes = hw.cache_hierarchy.l1d_bytes_per_core > 0 ?
                                    hw.cache_hierarchy.l1d_bytes_per_core :
@@ -1355,7 +1363,7 @@ bool evaluate_cpu_l1_working_set(ScheduleTree &candidate,
                 oss << "Rule 1 (CPU L1D cap): inner ComputeAt tile for '" << node.name
                     << "' requires " << fp.active_l1_bytes << " B > 0.75 * L1D ("
                     << l1d_budget << " B)";
-                *reject_reason = oss.str();
+                *rejection = {RejectKind::CpuL1Cap, oss.str()};
                 return false;
             }
             continue;
@@ -1392,7 +1400,7 @@ bool evaluate_cpu_l1_working_set(ScheduleTree &candidate,
             oss << "Rule 1 (CPU L1D cap): root loop '" << node.name
                 << "' tile (" << fp.tile_x << "x" << fp.tile_y << ") working set "
                 << ws_l1 << " B > L1D budget (" << effective_l1_limit << " B)";
-            *reject_reason = oss.str();
+            *rejection = {RejectKind::CpuL1Cap, oss.str()};
             return false;
         }
     }
@@ -1407,12 +1415,12 @@ bool evaluate_l1_and_gpu_shared(ScheduleTree &candidate,
                                 const SubgraphFootprintPlan &plan,
                                 const HardwareProfile &hw,
                                 bool is_gpu,
-                                std::string *reject_reason,
+                                Rejection *rejection,
                                 const PrunerTuningConfig &ptune) {
     if (is_gpu) {
-        return evaluate_gpu_shared_working_set(candidate, dag, sg, plan, hw, reject_reason);
+        return evaluate_gpu_shared_working_set(candidate, dag, sg, plan, hw, rejection);
     }
-    return evaluate_cpu_l1_working_set(candidate, dag, sg, plan, hw, reject_reason, ptune);
+    return evaluate_cpu_l1_working_set(candidate, dag, sg, plan, hw, rejection, ptune);
 }
 
 // Estimates the product of outer parallel (CPU) or `GPUBlock` (GPU) loop trip counts on
@@ -1525,7 +1533,7 @@ bool evaluate_l2_and_memory_limit(ScheduleTree &candidate,
                                   const HardwareProfile &hw,
                                   bool is_gpu,
                                   uint64_t memory_limit_bytes,
-                                  std::string *reject_reason,
+                                  Rejection *rejection,
                                   const PrunerTuningConfig &ptune) {
     const int smt = (std::max)(1, hw.core_topology.smt_threads_per_core);
     const int cluster_cores = hw.cache_hierarchy.l2_shared_across_cluster ?
@@ -1564,7 +1572,7 @@ bool evaluate_l2_and_memory_limit(ScheduleTree &candidate,
             oss << "Rule 2 (Cluster L2 cap): per-thread tile/line buffers in '" << node.name
                 << "' require " << nested_l2 << " B > L2 budget/thread ("
                 << l2_budget_per_thread << " B across " << n_shared_threads << " shared threads)";
-            *reject_reason = oss.str();
+            *rejection = {RejectKind::L2Cap, oss.str()};
             return false;
         }
 
@@ -1581,7 +1589,7 @@ bool evaluate_l2_and_memory_limit(ScheduleTree &candidate,
                 std::ostringstream oss;
                 oss << "Rule 2 (Cluster L2 cap): nested tile/line buffers require "
                     << nested_l2 << " B > L2 budget/thread (" << l2_budget_per_thread << " B)";
-                *reject_reason = oss.str();
+                *rejection = {RejectKind::L2Cap, oss.str()};
                 return false;
             }
         }
@@ -1594,7 +1602,7 @@ bool evaluate_l2_and_memory_limit(ScheduleTree &candidate,
             std::ostringstream oss;
             oss << "Rule 2 (Memory limit): peak subgraph allocation " << peak_bytes
                 << " B exceeds memory_limit_bytes (" << memory_limit_bytes << " B)";
-            *reject_reason = oss.str();
+            *rejection = {RejectKind::MemoryLimit, oss.str()};
             return false;
         }
     }
@@ -2167,10 +2175,10 @@ bool evaluate_and_repair_tlb_pages(ScheduleTree &candidate,
                                    const HardwareProfile &hw,
                                    bool is_gpu,
                                    bool *repaired_tlb,
-                                   std::string *reject_reason,
+                                   Rejection *rejection,
                                    const PrunerTuningConfig &ptune) {
     const uint64_t page_size = static_cast<uint64_t>(
-        hw.cache_hierarchy.page_size_bytes > 0 ? hw.cache_hierarchy.page_size_bytes : 4096);
+        hw.cache_hierarchy.page_size_bytes > 0 ? hw.cache_hierarchy.page_size_bytes : kDefaultPageSizeBytes);
     const uint64_t tlb_entries = static_cast<uint64_t>(
         hw.cache_hierarchy.tlb_entries > 0 ? hw.cache_hierarchy.tlb_entries : 1024);
     const uint64_t tlb_budget = (std::max)(uint64_t{1},
@@ -2239,7 +2247,7 @@ bool evaluate_and_repair_tlb_pages(ScheduleTree &candidate,
             oss << "Rule 3 (TLB thrashing guard): Func '" << node.name
                 << "' touches " << pages << " active pages > 0.80 * tlb_entries ("
                 << tlb_budget << " pages)";
-            *reject_reason = oss.str();
+            *rejection = {RejectKind::TlbThrashing, oss.str()};
             if (aslog::aslog_level() >= 2) {
                 std::map<int, std::pair<uint64_t, uint64_t>> dbg_leaves;
                 uint64_t dbg_ext = 0;
@@ -2247,7 +2255,7 @@ bool evaluate_and_repair_tlb_pages(ScheduleTree &candidate,
                 const auto &dbg_fp = plan.by_func.at(f_idx);
                 collect_active_read_leaves(f_idx, dbg_fp.tile_x, dbg_fp.tile_y, candidate, dag,
                                            &dbg_leaves, &dbg_ext, &dbg_vis);
-                aslog(2) << "ProfileGuided [Pruner]: " << *reject_reason
+                aslog(2) << "ProfileGuided [Pruner]: " << rejection->reason
                          << " (tx=" << dbg_fp.tile_x << ", ty=" << dbg_fp.tile_y
                          << ", leaves=" << dbg_leaves.size() << ")\n";
                 for (const auto &[lp, lb] : dbg_leaves) {
@@ -2337,7 +2345,7 @@ StageUnrollFactors compute_stage_unroll_factors(const FuncNode &node,
 }
 
 // Verifies stage `s` of `node` stays within vector/thread live-SSA register pressure and RDom
-// unroll bounds. Writes `reject_reason` and returns false on violation.
+// unroll bounds. Writes `*rejection` and returns false on violation.
 bool check_stage_register_unroll_cap(const FuncGraphInfo &dag,
                                      const FuncNode &node,
                                      const FuncScheduleSpec &spec,
@@ -2346,7 +2354,7 @@ bool check_stage_register_unroll_cap(const FuncGraphInfo &dag,
                                      int64_t inlined_loads,
                                      int available_regs,
                                      const PrunerTuningConfig &ptune,
-                                     std::string *reject_reason) {
+                                     Rejection *rejection) {
     const bool is_assoc_fma_reduction =
         (s < node.stages.size() && !node.stages[s].rvars.empty() &&
          !node.stages[s].has_scatter_store && !node.stages[s].has_sequential_self_dep);
@@ -2404,7 +2412,7 @@ bool check_stage_register_unroll_cap(const FuncGraphInfo &dag,
             << "' stage " << s << " spatial unroll " << uf.spatial_unroll
             << " (channel_unroll=" << uf.channel_unroll << ", live_regs=" << total_live_regs
             << ") > RegBudget (" << reg_budget << ", Regs=" << available_regs << ")";
-        *reject_reason = oss.str();
+        *rejection = {RejectKind::RegisterUnroll, oss.str()};
         return false;
     }
 
@@ -2414,7 +2422,7 @@ bool check_stage_register_unroll_cap(const FuncGraphInfo &dag,
         oss << "Rule 4 (RDom unroll cap): Func '" << node.name
             << "' stage " << s << " RVar unroll " << uf.rvar_unroll
             << " > cap (" << max_rvar_unroll << ")";
-        *reject_reason = oss.str();
+        *rejection = {RejectKind::RDomUnroll, oss.str()};
         return false;
     }
     return true;
@@ -2426,7 +2434,7 @@ bool evaluate_register_unroll_cap(const ScheduleTree &candidate,
                                   const Subgraph &sg,
                                   const HardwareProfile &hw,
                                   bool is_gpu,
-                                  std::string *reject_reason,
+                                  Rejection *rejection,
                                   const PrunerTuningConfig &ptune) {
     const int cpu_vec_regs = (std::max)(1, hw.simd.num_vector_registers);
     const int gpu_thread_regs = hw.gpu.max_registers_per_thread > 0 ?
@@ -2446,7 +2454,7 @@ bool evaluate_register_unroll_cap(const ScheduleTree &candidate,
         const size_t num_stages = (std::max)(size_t{1}, node.stages.size());
         for (size_t s = 0; s < num_stages; ++s) {
             if (!check_stage_register_unroll_cap(
-                    dag, node, *spec, s, tuple_elems, inlined_loads, available_regs, ptune, reject_reason)) {
+                    dag, node, *spec, s, tuple_elems, inlined_loads, available_regs, ptune, rejection)) {
                 return false;
             }
         }
@@ -3035,26 +3043,26 @@ DiversitySignature compute_diversity_signature(const ScheduleTree &candidate,
 }
 
 // Checks that all subgraph Func indices are valid, present in `candidate`, and do not inline
-// output, extern, or multi-stage update Funcs. Writes `reject_reason` on failure.
+// output, extern, or multi-stage update Funcs. Writes `*rejection` on failure.
 bool validate_subgraph_specs(const ScheduleTree &candidate,
                              const FuncGraphInfo &dag,
                              const Subgraph &sg,
-                             std::string *reject_reason) {
+                             Rejection *rejection) {
     for (int f_idx : sg.func_indices) {
         if (f_idx < 0 || static_cast<size_t>(f_idx) >= dag.nodes.size()) {
-            *reject_reason = "Invalid Func index in subgraph";
+            *rejection = {RejectKind::InvalidSubgraph, "Invalid Func index in subgraph"};
             return false;
         }
         const FuncNode &node = dag.nodes[f_idx];
         const FuncScheduleSpec *spec = find_spec(candidate, node);
         if (!spec) {
-            *reject_reason = "Missing FuncScheduleSpec for '" + node.name + "'";
+            *rejection = {RejectKind::InvalidSubgraph, "Missing FuncScheduleSpec for '" + node.name + "'"};
             return false;
         }
         if (spec->placement == PlacementKind::ComputeInline &&
             (node.is_output || node.is_extern || node.stages.size() > 1)) {
-            *reject_reason =
-                "Illegal ComputeInline on output, extern, or update Func '" + node.name + "'";
+            *rejection = {RejectKind::IllegalInline,
+                          "Illegal ComputeInline on output, extern, or update Func '" + node.name + "'"};
             return false;
         }
     }
@@ -3081,7 +3089,7 @@ std::vector<ScheduleTree> deduplicate_candidates_by_hash(std::vector<ScheduleTre
     return unique_inputs;
 }
 
-// Retains soft-bounded candidates (excluding hard GPU/memory-limit/legality violations) plus a
+// Retains soft-bounded candidates (excluding `is_hard_reject` violations) plus a
 // baseline schedule when strict cache bounds prune every candidate in `subgraph_id`.
 std::vector<ScheduleTree> build_soft_bounded_fallback_candidates(
     std::vector<ScheduleTree> &unique_inputs,
@@ -3101,9 +3109,7 @@ std::vector<ScheduleTree> build_soft_bounded_fallback_candidates(
     for (auto &cand : unique_inputs) {
         const PruneDecision dec = evaluate_and_prune_subgraph(
             cand, dag, trace, subgraph_id, target, hw, memory_limit_bytes, tuning);
-        if (dec.reject_reason.find("GPU") == std::string::npos &&
-            dec.reject_reason.find("memory_limit") == std::string::npos &&
-            dec.reject_reason.find("Illegal") == std::string::npos &&
+        if (!is_hard_reject(dec.reject_kind) &&
             std::isfinite(dec.roofline_lower_bound_ns) &&
             dec.roofline_lower_bound_ns > 0.0) {
             soft_pool.emplace_back(dec.roofline_lower_bound_ns, std::move(cand));
@@ -3192,6 +3198,18 @@ std::vector<size_t> select_diverse_top_k_indices(const std::vector<EvaluatedCand
 
 }  // namespace
 
+bool is_hard_reject(RejectKind kind) {
+    switch (kind) {
+    case RejectKind::IllegalInline:
+    case RejectKind::GpuThreads:
+    case RejectKind::GpuSharedMemory:
+    case RejectKind::MemoryLimit:
+        return true;
+    default:
+        return false;
+    }
+}
+
 PruneDecision evaluate_and_prune_subgraph(ScheduleTree &candidate,
                                           const FuncGraphInfo &dag,
                                           const TraceReport &trace,
@@ -3201,15 +3219,21 @@ PruneDecision evaluate_and_prune_subgraph(ScheduleTree &candidate,
                                           uint64_t memory_limit_bytes,
                                           const TuningConfig &tuning) {
     PruneDecision decision;
+    auto reject = [&](Rejection &&rejection) {
+        decision.feasible = false;
+        decision.reject_kind = rejection.kind;
+        decision.reject_reason = std::move(rejection.reason);
+        return decision;
+    };
     Subgraph fallback_sg;
     const Subgraph *sg = resolve_subgraph(dag, subgraph_id, &fallback_sg);
     if (!sg || sg->func_indices.empty()) {
         return decision;
     }
 
-    if (!validate_subgraph_specs(candidate, dag, *sg, &decision.reject_reason)) {
-        decision.feasible = false;
-        return decision;
+    Rejection rejection;
+    if (!validate_subgraph_specs(candidate, dag, *sg, &rejection)) {
+        return reject(std::move(rejection));
     }
 
     const HardwareModel hw_model = HardwareModel::from_profile(target, hw, tuning);
@@ -3217,51 +3241,42 @@ PruneDecision evaluate_and_prune_subgraph(ScheduleTree &candidate,
     SubgraphFootprintPlan plan = compute_subgraph_footprints(candidate, dag, trace, *sg, hw);
     const PrunerTuningConfig &ptune = tuning.pruner;
     const uint64_t page_sz = static_cast<uint64_t>(
-        hw.cache_hierarchy.page_size_bytes > 0 ? hw.cache_hierarchy.page_size_bytes : 4096);
+        hw.cache_hierarchy.page_size_bytes > 0 ? hw.cache_hierarchy.page_size_bytes : kDefaultPageSizeBytes);
 
     // Pre-populate L1, L2, TLB, and Roofline annotations so rejected candidates still carry
     // complete diagnostic metrics for soft-bound fallback ranking.
-    std::string r1_reason;
-    std::string r2_reason;
+    Rejection r1_rejection;
+    Rejection r2_rejection;
     const bool r1_ok = evaluate_l1_and_gpu_shared(
-        candidate, dag, *sg, plan, hw, is_gpu, &r1_reason, ptune);
+        candidate, dag, *sg, plan, hw, is_gpu, &r1_rejection, ptune);
     const bool r2_ok = evaluate_l2_and_memory_limit(
-        candidate, dag, *sg, plan, hw, is_gpu, memory_limit_bytes, &r2_reason, ptune);
+        candidate, dag, *sg, plan, hw, is_gpu, memory_limit_bytes, &r2_rejection, ptune);
     annotate_subgraph_tlb_pages(candidate, dag, *sg, plan, page_sz);
     evaluate_roofline_lower_bound(
         candidate, dag, trace, *sg, plan, hw, is_gpu, &decision.roofline_lower_bound_ns, hw_model.costs, ptune);
 
     if (!r1_ok) {
-        decision.feasible = false;
-        decision.reject_reason = std::move(r1_reason);
-        return decision;
+        return reject(std::move(r1_rejection));
     }
     if (!r2_ok) {
-        decision.feasible = false;
-        decision.reject_reason = std::move(r2_reason);
-        return decision;
+        return reject(std::move(r2_rejection));
     }
 
     if (!evaluate_and_repair_tlb_pages(candidate, dag, *sg, plan, trace, hw, is_gpu,
-                                       &decision.repaired_tlb, &decision.reject_reason, ptune)) {
-        decision.feasible = false;
-        return decision;
+                                       &decision.repaired_tlb, &rejection, ptune)) {
+        return reject(std::move(rejection));
     }
 
     if (decision.repaired_tlb) {
-        if (!evaluate_l1_and_gpu_shared(candidate, dag, *sg, plan, hw, is_gpu,
-                                        &decision.reject_reason, ptune) ||
+        if (!evaluate_l1_and_gpu_shared(candidate, dag, *sg, plan, hw, is_gpu, &rejection, ptune) ||
             !evaluate_l2_and_memory_limit(candidate, dag, *sg, plan, hw, is_gpu,
-                                          memory_limit_bytes, &decision.reject_reason, ptune)) {
-            decision.feasible = false;
-            return decision;
+                                          memory_limit_bytes, &rejection, ptune)) {
+            return reject(std::move(rejection));
         }
     }
 
-    if (!evaluate_register_unroll_cap(candidate, dag, *sg, hw, is_gpu,
-                                      &decision.reject_reason, ptune)) {
-        decision.feasible = false;
-        return decision;
+    if (!evaluate_register_unroll_cap(candidate, dag, *sg, hw, is_gpu, &rejection, ptune)) {
+        return reject(std::move(rejection));
     }
 
     if (decision.repaired_tlb) {
