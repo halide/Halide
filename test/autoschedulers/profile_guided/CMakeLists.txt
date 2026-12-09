@@ -219,3 +219,42 @@ target_compile_definitions(
 target_link_libraries(profile_guided_test_golden PRIVATE profile_guided_internal)
 
 add_halide_test(profile_guided_test_golden GROUPS profile_guided golden autoschedulers_cpu)
+
+# 9. Emitted .schedule.h round trip across fixtures and targets: pgas_roundtrip_emit writes one
+#    schedule header per case (virtual nodes, rfactor, GPU, target directives, ...), and the test
+#    checks that each lowers identically to applying the same ScheduleTree in-process.
+add_executable(pgas_roundtrip_emit roundtrip_emit.cpp)
+target_link_libraries(pgas_roundtrip_emit PRIVATE profile_guided_internal)
+
+set(PGAS_RT_DIR "${CMAKE_CURRENT_BINARY_DIR}/schedule_roundtrip")
+set(PGAS_GOLDEN_HW_PROFILES
+    "${CMAKE_CURRENT_SOURCE_DIR}/golden/hw/cuda_sm80.json"
+    "${CMAKE_CURRENT_SOURCE_DIR}/golden/hw/x86_64_linux_avx2.json"
+    "${CMAKE_CURRENT_SOURCE_DIR}/golden/hw/x86_64_linux_spr.json"
+    "${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/targets/apple_m5_max.json"
+    "${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/targets/apple_m5_max_metal.json"
+)
+add_custom_command(
+    OUTPUT "${PGAS_RT_DIR}/pgas_rt_all.h"
+    COMMAND
+        pgas_roundtrip_emit "${PGAS_RT_DIR}" "${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided"
+        "${CMAKE_CURRENT_SOURCE_DIR}/golden"
+    DEPENDS pgas_roundtrip_emit ${PGAS_GOLDEN_HW_PROFILES}
+    VERBATIM
+)
+
+add_executable(
+    profile_guided_test_schedule_roundtrip
+    test_schedule_roundtrip.cpp
+    "${PGAS_RT_DIR}/pgas_rt_all.h"
+)
+target_include_directories(profile_guided_test_schedule_roundtrip PRIVATE "${PGAS_RT_DIR}")
+target_compile_definitions(
+    profile_guided_test_schedule_roundtrip
+    PRIVATE
+    PGAS_GOLDEN_DIR="${CMAKE_CURRENT_SOURCE_DIR}/golden"
+    PGAS_SOURCE_DIR="${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided"
+)
+target_link_libraries(profile_guided_test_schedule_roundtrip PRIVATE profile_guided_internal)
+
+add_halide_test(profile_guided_test_schedule_roundtrip GROUPS profile_guided autoschedulers_cpu)

@@ -1050,6 +1050,8 @@ int run_fixture_child(const std::string &fixture_name, const fs::path &out_dir, 
         std::string snapshot;
         try {
             snapshot = snapshot_case(*it, pipeline, targets[t], hws[t]);
+        } catch (const Halide::Error &e) {
+            snapshot = std::string("# EXCEPTION: ") + e.what() + "\n";
         } catch (const std::exception &e) {
             snapshot = std::string("# EXCEPTION: ") + e.what() + "\n";
         }
@@ -1106,6 +1108,8 @@ int main(int argc, char **argv) {
                 runner.failures.push_back(std::string(label) + ": " + f);
             }
         } catch (const std::exception &e) {
+            runner.failures.push_back(std::string(label) + ": exception: " + e.what());
+        } catch (const Halide::Error &e) {
             runner.failures.push_back(std::string(label) + ": exception: " + e.what());
         }
     };
