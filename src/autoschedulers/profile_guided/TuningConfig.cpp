@@ -1,5 +1,6 @@
 #include "TuningConfig.h"
 
+#include "ASLog.h"
 #include "JsonParser.h"
 
 #include <cmath>
@@ -36,25 +37,21 @@ bool json_read_nonneg_double(const std::map<std::string, JsonValue> &obj,
 SearchEngine parse_search_engine(const JsonValue &se) {
     user_assert(se.type == JsonType::String) << kLabel << ": 'search.engine' must be a string\n";
     const std::string &sv = se.str_val;
-    if (sv == "legacy") {
-        return SearchEngine::Legacy;
-    }
     if (sv == "groups") {
         return SearchEngine::Groups;
     }
+    if (sv == "legacy") {
+        aslog(1) << "ProfileGuided: search.engine='legacy' has been retired; using 'groups'.\n";
+        return SearchEngine::Groups;
+    }
     user_error << kLabel << ": unknown search.engine '" << sv
-               << "' (expected 'legacy' or 'groups')\n";
-    return SearchEngine::Legacy;
+               << "' (expected 'groups')\n";
+    return SearchEngine::Groups;
 }
 
 const char *search_engine_to_string(SearchEngine eng) {
-    switch (eng) {
-    case SearchEngine::Legacy:
-        return "legacy";
-    case SearchEngine::Groups:
-        return "groups";
-    }
-    return "legacy";
+    (void)eng;
+    return "groups";
 }
 
 // Parses a `search.surrogate_mode` JSON value into `SurrogateMode`, raising `user_error` on unknown strings.
@@ -213,13 +210,6 @@ void parse_search_tuning(const std::map<std::string, JsonValue> &sr, SearchTunin
     }
     json_read_int(sr, "search", "profiler_sleep_us", 10, &out->profiler_sleep_us, kLabel);
     json_read_nonneg_double(sr, "search", "llc_scrub_multiplier", &out->llc_scrub_multiplier);
-    json_read_nonneg_double(sr, "search", "phase3_reserve_fraction", &out->phase3_reserve_fraction);
-    json_read_nonneg_double(sr, "search", "phase3_min_reserve_sec", &out->phase3_min_reserve_sec);
-
-    json_read_int(sr, "search", "skew_max_subgraphs", 1, &out->skew_max_subgraphs, kLabel);
-    json_read_nonneg_double(sr, "search", "skew_share_threshold", &out->skew_share_threshold);
-    json_read_positive_double(sr, "search", "skew_ratio_threshold", &out->skew_ratio_threshold, kLabel);
-    json_read_int(sr, "search", "skew_top_candidates", 1, &out->skew_top_candidates, kLabel);
 
     json_read_positive_double(sr, "search", "cegar_low_utilization_ratio", &out->cegar_low_utilization_ratio, kLabel);
     json_read_positive_double(sr, "search", "cegar_recompute_ratio", &out->cegar_recompute_ratio, kLabel);
@@ -382,12 +372,6 @@ std::string TuningConfig::to_json() const {
         << "    \"engine\": \"" << search_engine_to_string(search.engine) << "\",\n"
         << "    \"profiler_sleep_us\": " << search.profiler_sleep_us << ",\n"
         << "    \"llc_scrub_multiplier\": " << format_json_double(search.llc_scrub_multiplier) << ",\n"
-        << "    \"phase3_reserve_fraction\": " << format_json_double(search.phase3_reserve_fraction) << ",\n"
-        << "    \"phase3_min_reserve_sec\": " << format_json_double(search.phase3_min_reserve_sec) << ",\n"
-        << "    \"skew_max_subgraphs\": " << search.skew_max_subgraphs << ",\n"
-        << "    \"skew_share_threshold\": " << format_json_double(search.skew_share_threshold) << ",\n"
-        << "    \"skew_ratio_threshold\": " << format_json_double(search.skew_ratio_threshold) << ",\n"
-        << "    \"skew_top_candidates\": " << search.skew_top_candidates << ",\n"
         << "    \"cegar_low_utilization_ratio\": " << format_json_double(search.cegar_low_utilization_ratio) << ",\n"
         << "    \"cegar_recompute_ratio\": " << format_json_double(search.cegar_recompute_ratio) << ",\n"
         << "    \"cegar_inward_max_growth\": " << format_json_double(search.cegar_inward_max_growth) << ",\n"

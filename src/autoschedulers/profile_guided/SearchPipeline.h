@@ -6,6 +6,7 @@
 
 #include "Analyzer.h"
 #include "DecisionLog.h"
+#include "EquivalenceVerifier.h"
 #include "GroupEval.h"
 #include "HardwareModel.h"
 #include "Options.h"
@@ -15,8 +16,10 @@
 
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -133,6 +136,11 @@ private:
     int cache_misses_ = 0;
 };
 
+struct TimedCandidate {
+    ScheduleTree tree;
+    double wall_time_ns = std::numeric_limits<double>::infinity();
+};
+
 // Composable SearchSession & SearchStage pipeline for custom search orchestration.
 struct SearchSession {
     const Pipeline &pipeline;
@@ -147,6 +155,18 @@ struct SearchSession {
     int total_evaluations = 0;
     std::map<std::string, FuncProfileMetrics> best_metrics;
     DecisionLog *decision_log = nullptr;
+
+    // Optional multi-stage empirical search state populated by `TournamentSearch`:
+    ScheduleTree baseline_tree;
+    double baseline_wall_ns = std::numeric_limits<double>::infinity();
+    const ScheduleTree *seed_ptr = nullptr;
+    ScheduleMode eff_mode = ScheduleMode::Full;
+    std::vector<Subgraph> subgraphs;
+    std::vector<std::vector<ScheduleTree>> subgraph_pools;
+    SurrogateModel *surrogate = nullptr;
+    std::vector<TimedCandidate> timed_candidates;
+    std::set<uint64_t> evaluated_hashes;
+    EquivalenceResult equivalence_result;
 };
 
 class SearchStage {
@@ -174,6 +194,12 @@ std::unique_ptr<SearchStage> make_tactical_group_beam_stage(
     const TacticRegistry *registry = nullptr,
     int max_rounds = 2,
     int max_moves_per_round = 10);
+
+// Production empirical SearchStages:
+std::unique_ptr<SearchStage> make_subgraph_group_screen_stage();
+std::unique_ptr<SearchStage> make_tactical_group_merge_stage(const TacticRegistry *registry = nullptr);
+std::unique_ptr<SearchStage> make_bottleneck_cegar_stage(const TacticRegistry *cegar_registry = nullptr);
+std::unique_ptr<SearchStage> make_guard_and_confirm_stage();
 
 }  // namespace ProfileGuided
 }  // namespace Autoscheduler

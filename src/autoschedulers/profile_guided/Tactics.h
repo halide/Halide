@@ -12,6 +12,7 @@
 
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -28,6 +29,8 @@ struct TacticalContext {
     const HardwareModel &hw_model;
     const TuningConfig &tuning;
     const std::map<std::string, FuncProfileMetrics> *telemetry = nullptr;
+    const ScheduleTree *baseline_tree = nullptr;
+    const std::vector<int> *bottleneck_indices = nullptr;
 };
 
 struct ScheduleMove {
@@ -35,6 +38,8 @@ struct ScheduleMove {
     std::string target_func;
     ScheduleTree candidate;
     double estimated_delta_ns = 0.0;
+    int subgraph_id = 0;
+    std::set<std::string> mutated_funcs;
 };
 
 class ScheduleTactic {
@@ -55,6 +60,10 @@ public:
         return tactics_;
     }
 
+    // Proposes raw un-legalized `ScheduleMove`s across all registered tactics.
+    std::vector<ScheduleMove> propose_raw_moves(const TacticalContext &ctx,
+                                                const ScheduleTree &base_tree) const;
+
     // Proposes deduplicated, legalized `ScheduleMove`s across all registered tactics,
     // ranked ascending by `estimated_delta_ns` (most negative = largest estimated speedup first).
     std::vector<ScheduleMove> propose_moves(const TacticalContext &ctx,
@@ -64,7 +73,11 @@ public:
     std::vector<ScheduleTree> propose_candidates(const TacticalContext &ctx,
                                                  const ScheduleTree &base_tree) const;
 
+    // Structural fusion-group & macro-tactic registry (used for group merging & seeding).
     static const TacticRegistry &default_registry();
+
+    // Bottleneck-directed CEGAR & local neighborhood tactic registry (used for Phase 4 refinement).
+    static const TacticRegistry &cegar_registry();
 
 private:
     std::vector<std::unique_ptr<ScheduleTactic>> tactics_;
@@ -77,6 +90,8 @@ std::unique_ptr<ScheduleTactic> make_slice_pyramid_hoist_tactic();
 std::unique_ptr<ScheduleTactic> make_contraction_micro_kernel_tactic();
 std::unique_ptr<ScheduleTactic> make_scatter_privatization_tactic();
 std::unique_ptr<ScheduleTactic> make_bottleneck_refinement_tactic();
+std::unique_ptr<ScheduleTactic> make_sibling_fusion_tactic();
+std::unique_ptr<ScheduleTactic> make_guard_synthesis_tactic();
 
 }  // namespace ProfileGuided
 }  // namespace Autoscheduler

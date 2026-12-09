@@ -1,5 +1,6 @@
 #include "Options.h"
 
+#include "ASLog.h"
 #include "ParamParser.h"
 
 #include <sstream>
@@ -104,13 +105,14 @@ Options Options::parse(const AutoschedulerParams &params) {
         opts.tuning = TuningConfig::load_from_json_file(opts.config_path);
     }
     if (has_engine_param) {
-        if (engine_str == "legacy") {
-            opts.tuning.search.engine = SearchEngine::Legacy;
-        } else if (engine_str == "groups") {
+        if (engine_str == "groups") {
+            opts.tuning.search.engine = SearchEngine::Groups;
+        } else if (engine_str == "legacy") {
+            aslog(1) << "ProfileGuided: engine='legacy' has been retired; using 'groups'.\n";
             opts.tuning.search.engine = SearchEngine::Groups;
         } else {
             user_error << "ProfileGuided: unknown engine '" << engine_str
-                       << "' (expected 'legacy' or 'groups')\n";
+                       << "' (expected 'groups')\n";
         }
     }
 

@@ -130,6 +130,8 @@ HardwareModel HardwareModel::from_profile(const Target &target,
     caps.supports_cpu_threads =
         !(target.arch == Target::WebAssembly && !target.has_feature(Target::WasmThreads));
     caps.supports_cuda_max_registers = target.has_feature(Target::CUDA);
+    caps.sanitizer_active =
+        target.features_any_of({Target::TSAN, Target::ASAN, Target::MSAN});
     caps.warp_width = std::max(4, hw.gpu.warp_or_simdgroup_width > 0 ?
                                       hw.gpu.warp_or_simdgroup_width :
                                       32);

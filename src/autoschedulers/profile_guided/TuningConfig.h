@@ -121,22 +121,13 @@ enum class SurrogateMode {
 };
 
 enum class SearchEngine {
-    Legacy = 0,  // Simultaneous subgraph tournament + surrogate-guided coordinate descent
-    Groups = 1,  // Measurement-driven Group-and-Measure (isolated group timing, merging, per-edge moves)
+    Groups = 0,  // Measurement-driven Group-and-Measure (isolated group timing, tactical merges, CEGAR)
 };
 
 struct SearchTuningConfig {
     SearchEngine engine = SearchEngine::Groups;
     int profiler_sleep_us = 200;
     double llc_scrub_multiplier = 1.5;
-
-    double phase3_reserve_fraction = 0.35;
-    double phase3_min_reserve_sec = 6.0;
-
-    int skew_max_subgraphs = 64;
-    double skew_share_threshold = 0.05;
-    double skew_ratio_threshold = 10.0;
-    int skew_top_candidates = 4;
 
     // Counterexample-Guided Schedule Repair (CEGAR) anomaly thresholds
     double cegar_low_utilization_ratio = 0.50;

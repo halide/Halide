@@ -3835,10 +3835,12 @@ bool test_m5_cpu_contraction_scatter_and_sme2() {
 }
 
 bool test_group_search_engine_and_gpu_additivity() {
-    // 1. Config & Options parsing for `search.engine` (default "groups", explicit "legacy" vs "groups") + cache key separation.
+    // 1. Config & Options parsing for `search.engine` ("groups", with retired "legacy" alias) +
+    //    backward-compatible ignoring of retired skew/phase3 JSON keys.
     {
         PGAS_CHECK(TuningConfig{}.search.engine == SearchEngine::Groups);
-        const TuningConfig gcfg = TuningConfig::parse_json(R"({"search": {"engine": "groups"}})");
+        const TuningConfig gcfg = TuningConfig::parse_json(
+            R"({"search": {"engine": "legacy", "skew_max_subgraphs": 32, "phase3_reserve_fraction": 0.4}})");
         PGAS_CHECK(gcfg.search.engine == SearchEngine::Groups);
         const TuningConfig rt = TuningConfig::parse_json(gcfg.to_json());
         PGAS_CHECK(rt.search.engine == SearchEngine::Groups);
@@ -3847,9 +3849,9 @@ bool test_group_search_engine_and_gpu_additivity() {
         AutoschedulerParams p_grp("ProfileGuided", {{"engine", "groups"}});
         const Options o_leg = Options::parse(p_leg);
         const Options o_grp = Options::parse(p_grp);
-        PGAS_CHECK(o_leg.tuning.search.engine == SearchEngine::Legacy);
+        PGAS_CHECK(o_leg.tuning.search.engine == SearchEngine::Groups);
         PGAS_CHECK(o_grp.tuning.search.engine == SearchEngine::Groups);
-        PGAS_CHECK(o_leg.canonical_cache_string() != o_grp.canonical_cache_string());
+        PGAS_CHECK(o_leg.canonical_cache_string() == o_grp.canonical_cache_string());
     }
 
     const Target host_t = get_host_target();
