@@ -519,8 +519,7 @@ std::string snapshot_case(const Fixture &fx, Pipeline &pipeline, const GoldenTar
     o << "roofline_winner_ns=" << fmt_double(total_roofline_ns(winner), "%.4g") << "\n";
     dump_schedule(o, "roofline_winner", winner, dag, target);
 
-    TacticalContext ctx{dag, nullptr, target, hm, tuning};
-    ctx.baseline_tree = &baseline;
+    const TacticalContext ctx = TacticalContext{dag, nullptr, target, hm, tuning}.with_baseline(&baseline);
     dump_moves(o, "default_registry(analytical_seed)",
                TacticRegistry::default_registry().propose_moves(ctx, seed.tree));
 
@@ -529,7 +528,7 @@ std::string snapshot_case(const Fixture &fx, Pipeline &pipeline, const GoldenTar
     std::vector<int> bottlenecks;
     const std::map<std::string, FuncProfileMetrics> telemetry = synthetic_telemetry(dag, winner, &bottlenecks);
     o << "synthetic_bottlenecks=" << join(bottlenecks) << "\n";
-    TacticalContext cegar_ctx{dag, nullptr, target, hm, tuning, &telemetry, &baseline, &bottlenecks};
+    const TacticalContext cegar_ctx = ctx.with_telemetry(&telemetry).with_bottlenecks(&bottlenecks);
     dump_moves(o, "cegar_registry_raw(roofline_winner)",
                TacticRegistry::cegar_registry().propose_raw_moves(cegar_ctx, winner));
     return o.str();

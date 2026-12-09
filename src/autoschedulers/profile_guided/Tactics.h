@@ -22,15 +22,36 @@ namespace Internal {
 namespace Autoscheduler {
 namespace ProfileGuided {
 
+// Inputs shared by all tactics. Construct with `{dag, trace, target, hw_model, tuning}` and add
+// the optional profile-driven inputs with the `with_*` setters.
 struct TacticalContext {
     const FuncGraphInfo &dag;
     const TraceReport *trace = nullptr;
     const Target &target;
     const HardwareModel &hw_model;
     const TuningConfig &tuning;
+    // Measured per-Func metrics of `base_tree`; BottleneckRefinement ranks bottlenecks from it.
     const std::map<std::string, FuncProfileMetrics> *telemetry = nullptr;
+    // Fallback root schedule that outward-hoisting moves copy a Func's spec from.
     const ScheduleTree *baseline_tree = nullptr;
+    // Explicit bottleneck Func indices; overrides ranking `telemetry` when set.
     const std::vector<int> *bottleneck_indices = nullptr;
+
+    TacticalContext with_telemetry(const std::map<std::string, FuncProfileMetrics> *t) const {
+        TacticalContext c = *this;
+        c.telemetry = t;
+        return c;
+    }
+    TacticalContext with_baseline(const ScheduleTree *b) const {
+        TacticalContext c = *this;
+        c.baseline_tree = b;
+        return c;
+    }
+    TacticalContext with_bottlenecks(const std::vector<int> *b) const {
+        TacticalContext c = *this;
+        c.bottleneck_indices = b;
+        return c;
+    }
 };
 
 struct ScheduleMove {

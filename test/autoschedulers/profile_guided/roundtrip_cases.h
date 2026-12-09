@@ -165,8 +165,7 @@ inline std::vector<RoundtripCase> collect_cases(const pgas_golden::Fixture &fx,
             pool.emplace_back("pool", graft(per_sg));
         }
     }
-    TacticalContext ctx{dag, nullptr, target, hm, tuning};
-    ctx.baseline_tree = &baseline;
+    const TacticalContext ctx = TacticalContext{dag, nullptr, target, hm, tuning}.with_baseline(&baseline);
     for (ScheduleMove &m : TacticRegistry::default_registry().propose_moves(ctx, seed)) {
         pool.emplace_back("move", std::move(m.candidate));
     }

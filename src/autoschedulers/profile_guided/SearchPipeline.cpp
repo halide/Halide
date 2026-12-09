@@ -802,12 +802,10 @@ public:
         }
 
         for (int pass = 0; pass < 2 && !session.timer.expired(phase4_reserve + 1.0); ++pass) {
-            TacticalContext tctx{session.dag,
-                                 session.trace,
-                                 session.target,
-                                 session.hw_model,
-                                 session.options.tuning,
-                                 session.best_metrics.empty() ? nullptr : &session.best_metrics};
+            const TacticalContext tctx =
+                TacticalContext{session.dag, session.trace, session.target, session.hw_model,
+                                session.options.tuning}
+                    .with_telemetry(session.best_metrics.empty() ? nullptr : &session.best_metrics);
             std::vector<ScheduleTree> raw_moves =
                 TacticRegistry::default_registry().propose_candidates(tctx, session.best_tree);
             std::vector<ScheduleTree> merge_batch;
@@ -1112,14 +1110,12 @@ private:
             return 0;
         }
 
-        TacticalContext tctx{session.dag,
-                             session.trace,
-                             session.target,
-                             session.hw_model,
-                             session.options.tuning,
-                             &session.best_metrics,
-                             &session.baseline_tree,
-                             &bottleneck_indices};
+        const TacticalContext tctx =
+            TacticalContext{session.dag, session.trace, session.target, session.hw_model,
+                            session.options.tuning}
+                .with_telemetry(&session.best_metrics)
+                .with_baseline(&session.baseline_tree)
+                .with_bottlenecks(&bottleneck_indices);
         std::vector<ScheduleMove> raw_moves =
             TacticRegistry::cegar_registry().propose_raw_moves(tctx, session.best_tree);
         append_pareto_crossover(session.best_tree, session.dag, session.timed_candidates, raw_moves);

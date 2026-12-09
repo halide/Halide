@@ -1125,7 +1125,8 @@ std::vector<ScheduleTree> enumerate_subgraph_candidates(const FuncGraphInfo &dag
         const size_t seed_count = (std::min)(size_t{4}, buckets.tier1.size());
         std::vector<ScheduleTree> tactic_seeds(
             buckets.tier1.begin(), buckets.tier1.begin() + static_cast<ptrdiff_t>(seed_count));
-        TacticalContext tctx{dag, trace_ptr, target, hw_model, tuning, nullptr, &baseline, nullptr};
+        const TacticalContext tctx =
+            TacticalContext{dag, trace_ptr, target, hw_model, tuning}.with_baseline(&baseline);
         int tactic_inserted = 0;
         for (const ScheduleTree &seed_cand : tactic_seeds) {
             std::vector<ScheduleMove> moves =
