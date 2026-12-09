@@ -4736,6 +4736,39 @@ bool test_producer_box_queries_and_algebra_firewall() {
     return true;
 }
 
+// Candidates a batch reaches after its budget runs out are reported as `budget_skipped`, so the
+// search can tell them from candidates that ran and failed or timed out.
+bool test_batch_budget_expiry_marks_budget_skipped() {
+#ifdef _WIN32
+    std::cout << "[SKIP] batch budget expiry: the stand-in exec_hook needs a POSIX shell\n";
+    return true;
+#else
+    const Target host_t = get_host_target();
+    const HardwareProfile cpu_hw = HardwareProfile::probe_for_target(host_t, /*allow_host_probe=*/false);
+    Var x("x");
+    Func f("budget_f");
+    f(x) = x * 2;
+    f.set_estimates({{0, 64}});
+    Pipeline p(f);
+    const FuncGraphInfo dag = analyze_func_graph(p, host_t, cpu_hw);
+    const std::vector<ScheduleTree> candidates(3, generate_baseline_schedule(dag, host_t, cpu_hw));
+
+    // The hook outlives the batch's minimum 0.5 s budget, so the first candidate uses it all up.
+    Options opts;
+    opts.exec_hook = "exec sleep 2 #";
+    const std::vector<CandidateRunResult> results =
+        evaluate_candidates_batch(p, candidates, dag, host_t, cpu_hw, opts,
+                                  /*collect_profile_counters=*/false, /*total_timeout_sec=*/0.0);
+    PGAS_CHECK(results.size() == 3);
+    PGAS_CHECK(!results[0].budget_skipped && !results[0].succeeded);
+    for (size_t i = 1; i < results.size(); ++i) {
+        PGAS_CHECK(results[i].budget_skipped && results[i].timed_out && !results[i].succeeded);
+        PGAS_CHECK(results[i].error_message == "Batch budget expired");
+    }
+    return true;
+#endif
+}
+
 int main() {
     try {
         if (!test_sha256_and_json()) {
@@ -4832,6 +4865,9 @@ int main() {
             return 1;
         }
         if (!test_producer_box_queries_and_algebra_firewall()) {
+            return 1;
+        }
+        if (!test_batch_budget_expiry_marks_budget_skipped()) {
             return 1;
         }
     } catch (const Halide::Error &e) {
