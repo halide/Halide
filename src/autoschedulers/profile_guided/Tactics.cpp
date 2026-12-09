@@ -2041,16 +2041,8 @@ void propose_placement_and_lca_moves(const ScheduleTree &base_tree,
 constexpr int kCloneBlockX = 16;
 constexpr int kCloneBlockY = 8;
 
-void propose_soft_cut_clone_in_moves(const ScheduleTree &base_tree,
-                                     const FuncGraphInfo &dag,
-                                     const FuncNode &focus_node,
-                                     const HardwareModel &hw_model,
-                                     const GrammarTuningConfig &gtune,
-                                     std::vector<ScheduleMove> &out) {
-    if (gtune.clone_in_max_consumers < 2) {
-        return;
-    }
-
+// `focus_node`, then its producers and their producers (first-seen order, no duplicates).
+std::vector<int> collect_clone_candidates(const FuncGraphInfo &dag, const FuncNode &focus_node) {
     std::vector<int> candidate_indices = {focus_node.topo_index};
     std::set<int> seen_cand = {focus_node.topo_index};
     for (const std::string &pname : focus_node.producers) {
@@ -2067,6 +2059,233 @@ void propose_soft_cut_clone_in_moves(const ScheduleTree &base_tree,
             }
         }
     }
+    return candidate_indices;
+}
+
+// The loop a `SplitCone` clone of `pnode` is computed at for one consumer branch: the root Func
+// hosting `direct_caller` and its outermost parallel (CPU) or GPU block loop, plus the serial loop
+// just inside it on CPU.
+struct BranchTarget {
+    std::string direct_caller;
+    int host_idx = -1;
+    std::string outer_var;
+    std::string inner_var;
+};
+
+// Resolves one `BranchTarget` per consumer of `pnode`, sorted by descending host index. Fails
+// unless every consumer resolves to a single root host and there are at least two hosts.
+bool resolve_branch_targets(const ScheduleTree &base_tree,
+                            const FuncGraphInfo &dag,
+                            const FuncNode &pnode,
+                            bool is_gpu,
+                            std::vector<BranchTarget> &branches) {
+    std::set<int> distinct_hosts;
+    for (const std::string &dc_name : pnode.consumers) {
+        const FuncNode *dc_node = dag.find_node(dc_name);
+        if (!dc_node || is_extern_func(*dc_node)) {
+            return false;
+        }
+        std::vector<int> q = {dc_node->topo_index};
+        std::set<int> visited;
+        std::set<int> root_hosts;
+        while (!q.empty()) {
+            const int cur = q.back();
+            q.pop_back();
+            if (!visited.insert(cur).second) {
+                continue;
+            }
+            const FuncScheduleSpec &cs = base_tree.funcs[cur];
+            if (cs.placement == PlacementKind::ComputeInline) {
+                for (const std::string &nxt : dag.nodes[cur].consumers) {
+                    if (const FuncNode *nn = dag.find_node(nxt)) {
+                        q.push_back(nn->topo_index);
+                    }
+                }
+            } else if ((cs.placement == PlacementKind::ComputeAt ||
+                        cs.placement == PlacementKind::StoreAtComputeAt) &&
+                       !cs.compute_at_func.empty()) {
+                if (const FuncNode *an = dag.find_node(cs.compute_at_func)) {
+                    q.push_back(an->topo_index);
+                }
+            } else if (cs.placement == PlacementKind::ComputeRoot) {
+                root_hosts.insert(cur);
+            }
+        }
+        if (root_hosts.size() != 1) {
+            return false;
+        }
+        const int h_idx = *root_hosts.begin();
+        const FuncScheduleSpec &h_spec = base_tree.funcs[h_idx];
+        if (is_extern_func(dag.nodes[h_idx]) || h_spec.stages.empty() ||
+            h_spec.placement != PlacementKind::ComputeRoot) {
+            return false;
+        }
+        std::string outer_v;
+        std::string inner_v;
+        size_t host_stage_idx = 0;
+        if (dc_name == dag.nodes[h_idx].name) {
+            for (const EdgeFootprint &ef : dag.nodes[h_idx].incoming_edges) {
+                if (ef.producer_name == pnode.name && ef.consumer_stage >= 0 &&
+                    static_cast<size_t>(ef.consumer_stage) < h_spec.stages.size()) {
+                    host_stage_idx = static_cast<size_t>(ef.consumer_stage);
+                    break;
+                }
+            }
+        }
+        const StageScheduleSpec &hst0 = h_spec.stages[host_stage_idx];
+        for (int k = static_cast<int>(hst0.reorder_vars.size()) - 1; k >= 0; --k) {
+            const std::string &vn = hst0.reorder_vars[static_cast<size_t>(k)];
+            const LoopAnnotation ann = get_loop_annotation(hst0, vn);
+            if ((is_gpu && ann == LoopAnnotation::GPUBlock) ||
+                (!is_gpu && ann == LoopAnnotation::Parallel)) {
+                outer_v = vn;
+                if (!is_gpu && k >= 1 &&
+                    get_loop_annotation(hst0, hst0.reorder_vars[static_cast<size_t>(k - 1)]) ==
+                        LoopAnnotation::Serial) {
+                    inner_v = hst0.reorder_vars[static_cast<size_t>(k - 1)];
+                }
+                break;
+            }
+        }
+        if (outer_v.empty()) {
+            return false;
+        }
+        distinct_hosts.insert(h_idx);
+        branches.push_back(BranchTarget{dc_name, h_idx, outer_v, inner_v});
+    }
+    if (distinct_hosts.size() < 2) {
+        return false;
+    }
+    std::stable_sort(branches.begin(), branches.end(),
+                     [](const BranchTarget &a, const BranchTarget &b) {
+                         return a.host_idx > b.host_idx;
+                     });
+    return true;
+}
+
+// Copies `base_tree` with `pnode` prepared for cloning: Funcs computed inside `pnode` are inlined
+// and every branch but the first (the primary, which keeps `pnode` itself) gets a `SplitCone`
+// clone at its host loop. Adds the clone hosts to `mutated`.
+ScheduleTree build_clone_cone_tree(const ScheduleTree &base_tree,
+                                   const FuncGraphInfo &dag,
+                                   const FuncNode &pnode,
+                                   const std::vector<BranchTarget> &branches,
+                                   bool is_gpu,
+                                   int v_lanes,
+                                   std::set<std::string> &mutated) {
+    ScheduleTree cand = base_tree;
+    clear_compute_with_links(cand, pnode.name);
+    for (size_t ui = 0; ui < cand.funcs.size(); ++ui) {
+        FuncScheduleSpec &ufs = cand.funcs[ui];
+        if ((ufs.placement == PlacementKind::ComputeAt ||
+             ufs.placement == PlacementKind::StoreAtComputeAt) &&
+            (ufs.compute_at_func == pnode.name || ufs.store_at_func == pnode.name)) {
+            clear_compute_with_links(cand, dag.nodes[ui].name);
+            ufs.placement = PlacementKind::ComputeInline;
+            ufs.stages.clear();
+        }
+    }
+    FuncScheduleSpec *fs = cand.find_func(pnode.name);
+    if (!fs) {
+        return cand;
+    }
+    for (size_t bi = 1; bi < branches.size(); ++bi) {
+        const BranchTarget &br = branches[bi];
+        VirtualStageSpec ci;
+        ci.kind = VirtualNodeKind::SplitCone;
+        ci.consumer_funcs.push_back(br.direct_caller);
+        ci.anchor_func = dag.nodes[br.host_idx].name;
+        if (!is_gpu && !br.inner_var.empty()) {
+            ci.store_at_var = br.outer_var;
+            ci.compute_at_var = br.inner_var;
+            ci.hoist_storage = true;
+        } else {
+            ci.compute_at_var = br.outer_var;
+            ci.hoist_storage = !is_gpu;
+        }
+        ci.memory_type = is_gpu ? MemoryType::GPUShared : MemoryType::Auto;
+        ci.vec_lanes = v_lanes;
+        ci.bx = kCloneBlockX;
+        ci.by = kCloneBlockY;
+        fs->virtual_nodes.push_back(std::move(ci));
+        mutated.insert(dag.nodes[br.host_idx].name);
+    }
+    return cand;
+}
+
+// Moves the primary branch's `pnode` (`fs`) into its host: next to the direct caller when that is
+// already fused in the host, else at the host's parallel / block loop, with a fresh vectorized
+// (CPU) or thread-mapped (GPU) stage-0 loop nest.
+void place_primary_clone(FuncScheduleSpec &fs,
+                         const ScheduleTree &base_tree,
+                         const FuncGraphInfo &dag,
+                         const FuncNode &pnode,
+                         const BranchTarget &prim,
+                         bool is_gpu,
+                         int v_lanes) {
+    const FuncScheduleSpec &prim_dc_spec = base_tree.funcs[dag.find_node(prim.direct_caller)->topo_index];
+    const bool prim_dc_fused_in_host =
+        ((prim_dc_spec.placement == PlacementKind::ComputeAt ||
+          prim_dc_spec.placement == PlacementKind::StoreAtComputeAt) &&
+         prim_dc_spec.compute_at_func == dag.nodes[prim.host_idx].name &&
+         !prim_dc_spec.compute_at_var.empty());
+    if (prim_dc_fused_in_host) {
+        fs.placement = PlacementKind::ComputeAt;
+        fs.compute_at_func = dag.nodes[prim.host_idx].name;
+        fs.compute_at_var = prim_dc_spec.compute_at_var;
+        fs.store_at_func.clear();
+        fs.store_at_var.clear();
+        fs.hoist_storage = !is_gpu;
+        fs.memory_type = is_gpu ? MemoryType::GPUShared : MemoryType::Auto;
+    } else if (!is_gpu && !prim.inner_var.empty()) {
+        fs.placement = PlacementKind::StoreAtComputeAt;
+        fs.store_at_func = dag.nodes[prim.host_idx].name;
+        fs.store_at_var = prim.outer_var;
+        fs.compute_at_func = dag.nodes[prim.host_idx].name;
+        fs.compute_at_var = prim.inner_var;
+        fs.hoist_storage = true;
+        fs.memory_type = MemoryType::Auto;
+    } else {
+        fs.placement = PlacementKind::ComputeAt;
+        fs.compute_at_func = dag.nodes[prim.host_idx].name;
+        fs.compute_at_var = prim.outer_var;
+        fs.hoist_storage = !is_gpu;
+        fs.memory_type = is_gpu ? MemoryType::GPUShared : MemoryType::Auto;
+    }
+
+    const std::vector<std::string> p_vars = get_pure_storage_args(pnode);
+    if (!p_vars.empty()) {
+        StageScheduleSpec clean_st;
+        clean_st.stage_index = 0;
+        clean_st.reorder_vars = p_vars;
+        if (!is_gpu && v_lanes > 1) {
+            split_loop_in_place(clean_st, p_vars[0], "pg_vxo", "pg_vxi", v_lanes, TailStrategy::GuardWithIf,
+                                /*is_rvar=*/false);
+            set_loop_annotation(clean_st, "pg_vxi", LoopAnnotation::Vectorize);
+        } else if (is_gpu) {
+            for (size_t d = 0; d < (std::min)(size_t{2}, p_vars.size()); ++d) {
+                set_loop_annotation(clean_st, p_vars[d], LoopAnnotation::GPUThread);
+            }
+        }
+        fs.stages = {std::move(clean_st)};
+        fs.tile_x = v_lanes;
+        fs.tile_y = 1;
+        fs.unroll_factor = 1;
+    }
+    fs.est_roofline_ns *= 0.25;
+}
+
+void propose_soft_cut_clone_in_moves(const ScheduleTree &base_tree,
+                                     const FuncGraphInfo &dag,
+                                     const FuncNode &focus_node,
+                                     const HardwareModel &hw_model,
+                                     const GrammarTuningConfig &gtune,
+                                     std::vector<ScheduleMove> &out) {
+    if (gtune.clone_in_max_consumers < 2) {
+        return;
+    }
+
+    const std::vector<int> candidate_indices = collect_clone_candidates(dag, focus_node);
 
     const bool is_gpu = hw_model.caps.is_gpu;
     const HardwareProfile &hw = hw_model.raw_profile;
@@ -2115,141 +2334,17 @@ void propose_soft_cut_clone_in_moves(const ScheduleTree &base_tree,
             continue;
         }
 
-        struct BranchTarget {
-            std::string direct_caller;
-            int host_idx = -1;
-            std::string outer_var;
-            std::string inner_var;
-        };
         std::vector<BranchTarget> branches;
-        bool all_resolved = true;
-        std::set<int> distinct_hosts;
-
-        for (const std::string &dc_name : pnode.consumers) {
-            const FuncNode *dc_node = dag.find_node(dc_name);
-            if (!dc_node || is_extern_func(*dc_node)) {
-                all_resolved = false;
-                break;
-            }
-            std::vector<int> q = {dc_node->topo_index};
-            std::set<int> visited;
-            std::set<int> root_hosts;
-            while (!q.empty()) {
-                const int cur = q.back();
-                q.pop_back();
-                if (!visited.insert(cur).second) {
-                    continue;
-                }
-                const FuncScheduleSpec &cs = base_tree.funcs[cur];
-                if (cs.placement == PlacementKind::ComputeInline) {
-                    for (const std::string &nxt : dag.nodes[cur].consumers) {
-                        if (const FuncNode *nn = dag.find_node(nxt)) {
-                            q.push_back(nn->topo_index);
-                        }
-                    }
-                } else if ((cs.placement == PlacementKind::ComputeAt ||
-                            cs.placement == PlacementKind::StoreAtComputeAt) &&
-                           !cs.compute_at_func.empty()) {
-                    if (const FuncNode *an = dag.find_node(cs.compute_at_func)) {
-                        q.push_back(an->topo_index);
-                    }
-                } else if (cs.placement == PlacementKind::ComputeRoot) {
-                    root_hosts.insert(cur);
-                }
-            }
-            if (root_hosts.size() != 1) {
-                all_resolved = false;
-                break;
-            }
-            const int h_idx = *root_hosts.begin();
-            const FuncScheduleSpec &h_spec = base_tree.funcs[h_idx];
-            if (is_extern_func(dag.nodes[h_idx]) || h_spec.stages.empty() ||
-                h_spec.placement != PlacementKind::ComputeRoot) {
-                all_resolved = false;
-                break;
-            }
-            std::string outer_v;
-            std::string inner_v;
-            size_t host_stage_idx = 0;
-            if (dc_name == dag.nodes[h_idx].name) {
-                for (const EdgeFootprint &ef : dag.nodes[h_idx].incoming_edges) {
-                    if (ef.producer_name == pnode.name && ef.consumer_stage >= 0 &&
-                        static_cast<size_t>(ef.consumer_stage) < h_spec.stages.size()) {
-                        host_stage_idx = static_cast<size_t>(ef.consumer_stage);
-                        break;
-                    }
-                }
-            }
-            const StageScheduleSpec &hst0 = h_spec.stages[host_stage_idx];
-            for (int k = static_cast<int>(hst0.reorder_vars.size()) - 1; k >= 0; --k) {
-                const std::string &vn = hst0.reorder_vars[static_cast<size_t>(k)];
-                const LoopAnnotation ann = get_loop_annotation(hst0, vn);
-                if ((is_gpu && ann == LoopAnnotation::GPUBlock) ||
-                    (!is_gpu && ann == LoopAnnotation::Parallel)) {
-                    outer_v = vn;
-                    if (!is_gpu && k >= 1 &&
-                        get_loop_annotation(hst0, hst0.reorder_vars[static_cast<size_t>(k - 1)]) ==
-                            LoopAnnotation::Serial) {
-                        inner_v = hst0.reorder_vars[static_cast<size_t>(k - 1)];
-                    }
-                    break;
-                }
-            }
-            if (outer_v.empty()) {
-                all_resolved = false;
-                break;
-            }
-            distinct_hosts.insert(h_idx);
-            branches.push_back(BranchTarget{dc_name, h_idx, outer_v, inner_v});
-        }
-        if (!all_resolved || distinct_hosts.size() < 2) {
-            continue;
-        }
-
-        std::stable_sort(branches.begin(), branches.end(),
-                         [](const BranchTarget &a, const BranchTarget &b) {
-                             return a.host_idx > b.host_idx;
-                         });
-
-        ScheduleTree cand = base_tree;
-        clear_compute_with_links(cand, pnode.name);
-        for (size_t ui = 0; ui < cand.funcs.size(); ++ui) {
-            FuncScheduleSpec &ufs = cand.funcs[ui];
-            if ((ufs.placement == PlacementKind::ComputeAt ||
-                 ufs.placement == PlacementKind::StoreAtComputeAt) &&
-                (ufs.compute_at_func == pnode.name || ufs.store_at_func == pnode.name)) {
-                clear_compute_with_links(cand, dag.nodes[ui].name);
-                ufs.placement = PlacementKind::ComputeInline;
-                ufs.stages.clear();
-            }
-        }
-        FuncScheduleSpec *fs = cand.find_func(pnode.name);
-        if (!fs) {
+        if (!resolve_branch_targets(base_tree, dag, pnode, is_gpu, branches)) {
             continue;
         }
 
         std::set<std::string> mutated = {pnode.name};
         const int v_lanes = is_gpu ? 1 : natural_vector_lanes(pnode, hw);
-        for (size_t bi = 1; bi < branches.size(); ++bi) {
-            const BranchTarget &br = branches[bi];
-            VirtualStageSpec ci;
-            ci.kind = VirtualNodeKind::SplitCone;
-            ci.consumer_funcs.push_back(br.direct_caller);
-            ci.anchor_func = dag.nodes[br.host_idx].name;
-            if (!is_gpu && !br.inner_var.empty()) {
-                ci.store_at_var = br.outer_var;
-                ci.compute_at_var = br.inner_var;
-                ci.hoist_storage = true;
-            } else {
-                ci.compute_at_var = br.outer_var;
-                ci.hoist_storage = !is_gpu;
-            }
-            ci.memory_type = is_gpu ? MemoryType::GPUShared : MemoryType::Auto;
-            ci.vec_lanes = v_lanes;
-            ci.bx = kCloneBlockX;
-            ci.by = kCloneBlockY;
-            fs->virtual_nodes.push_back(std::move(ci));
-            mutated.insert(dag.nodes[br.host_idx].name);
+        ScheduleTree cand = build_clone_cone_tree(base_tree, dag, pnode, branches, is_gpu, v_lanes, mutated);
+        FuncScheduleSpec *fs = cand.find_func(pnode.name);
+        if (!fs) {
+            continue;
         }
 
         const BranchTarget &prim = branches[0];
@@ -2277,63 +2372,7 @@ void propose_soft_cut_clone_in_moves(const ScheduleTree &base_tree,
             }
         }
 
-        const FuncScheduleSpec &prim_dc_spec = base_tree.funcs[prim_dc.topo_index];
-        const bool prim_dc_fused_in_host =
-            ((prim_dc_spec.placement == PlacementKind::ComputeAt ||
-              prim_dc_spec.placement == PlacementKind::StoreAtComputeAt) &&
-             prim_dc_spec.compute_at_func == dag.nodes[prim.host_idx].name &&
-             !prim_dc_spec.compute_at_var.empty());
-        if (prim_dc_fused_in_host) {
-            fs->placement = PlacementKind::ComputeAt;
-            fs->compute_at_func = dag.nodes[prim.host_idx].name;
-            fs->compute_at_var = prim_dc_spec.compute_at_var;
-            fs->store_at_func.clear();
-            fs->store_at_var.clear();
-            fs->hoist_storage = !is_gpu;
-            fs->memory_type = is_gpu ? MemoryType::GPUShared : MemoryType::Auto;
-        } else if (!is_gpu && !prim.inner_var.empty()) {
-            fs->placement = PlacementKind::StoreAtComputeAt;
-            fs->store_at_func = dag.nodes[prim.host_idx].name;
-            fs->store_at_var = prim.outer_var;
-            fs->compute_at_func = dag.nodes[prim.host_idx].name;
-            fs->compute_at_var = prim.inner_var;
-            fs->hoist_storage = true;
-            fs->memory_type = MemoryType::Auto;
-        } else {
-            fs->placement = PlacementKind::ComputeAt;
-            fs->compute_at_func = dag.nodes[prim.host_idx].name;
-            fs->compute_at_var = prim.outer_var;
-            fs->hoist_storage = !is_gpu;
-            fs->memory_type = is_gpu ? MemoryType::GPUShared : MemoryType::Auto;
-        }
-
-        const std::vector<std::string> p_vars = get_pure_storage_args(pnode);
-        if (!p_vars.empty()) {
-            StageScheduleSpec clean_st;
-            clean_st.stage_index = 0;
-            clean_st.reorder_vars = p_vars;
-            if (!is_gpu && v_lanes > 1) {
-                SplitDirective vsp;
-                vsp.old_var = p_vars[0];
-                vsp.outer_var = "pg_vxo";
-                vsp.inner_var = "pg_vxi";
-                vsp.factor = v_lanes;
-                vsp.tail = TailStrategy::GuardWithIf;
-                clean_st.splits.push_back(vsp);
-                clean_st.reorder_vars[0] = "pg_vxo";
-                clean_st.reorder_vars.insert(clean_st.reorder_vars.begin(), "pg_vxi");
-                set_loop_annotation(clean_st, "pg_vxi", LoopAnnotation::Vectorize);
-            } else if (is_gpu) {
-                for (size_t d = 0; d < (std::min)(size_t{2}, p_vars.size()); ++d) {
-                    set_loop_annotation(clean_st, p_vars[d], LoopAnnotation::GPUThread);
-                }
-            }
-            fs->stages = {std::move(clean_st)};
-            fs->tile_x = v_lanes;
-            fs->tile_y = 1;
-            fs->unroll_factor = 1;
-        }
-        fs->est_roofline_ns *= 0.25;
+        place_primary_clone(*fs, base_tree, dag, pnode, prim, is_gpu, v_lanes);
         mutated.insert(dag.nodes[prim.host_idx].name);
         emit_move(out, "CloneSoftCut", pnode.name, std::move(cand),
                   dag.nodes[prim.host_idx].subgraph_id, std::move(mutated), MovePriority::kSoftCutClone);
