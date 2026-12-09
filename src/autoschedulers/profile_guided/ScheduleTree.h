@@ -15,6 +15,9 @@ namespace ProfileGuided {
 
 struct FuncGraphInfo;
 
+// The JSON format and `ScheduleTree::structural_hash` are driven by one `visit_fields` list per
+// struct in ScheduleTree.cpp; a new field must be added there to be serialized and hashed.
+
 // Per-Func lock bitmask for Partial Anchor, Recursive Refinement, & Hardware Retargeting modes.
 namespace ScheduleLock {
 constexpr uint32_t None = 0u;
@@ -219,7 +222,7 @@ struct FuncScheduleSpec {
     uint64_t est_tlb_pages = 0;
     double est_roofline_ns = 0.0;
 
-    // Partial / recursive schedule lock bitmask (`ScheduleLock::*`; not part of structural_hash).
+    // Partial / recursive schedule lock bitmask (`ScheduleLock::*`; neither serialized nor hashed).
     uint32_t lock_mask = ScheduleLock::None;
     bool has_lock(uint32_t mask) const {
         return (lock_mask & mask) == mask;

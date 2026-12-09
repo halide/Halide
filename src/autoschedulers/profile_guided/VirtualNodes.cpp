@@ -15,8 +15,6 @@ namespace ProfileGuided {
 
 namespace {
 
-constexpr const char *kVirtJsonLabel = "ScheduleTree JSON";
-
 // Resolves `vn.consumer_funcs` (other than `self_name`) to non-extern Func handles, in order.
 std::vector<Func> resolve_consumer_targets(const VirtualStageSpec &vn,
                                            const std::string &self_name,
@@ -1153,115 +1151,6 @@ void emit_virtual_stage_nodes_cpp(
             break;
         }
     }
-}
-
-void write_virtual_nodes_json(std::ostream &oss, const std::vector<VirtualStageSpec> &nodes) {
-    oss << "      \"virtual_nodes\": [";
-    for (size_t i = 0; i < nodes.size(); ++i) {
-        const VirtualStageSpec &vn = nodes[i];
-        if (i > 0) oss << ", ";
-        oss << "{ \"kind\": \"" << virtual_node_kind_name(vn.kind) << "\", \"consumer_funcs\": [";
-        for (size_t c = 0; c < vn.consumer_funcs.size(); ++c) {
-            if (c > 0) oss << ", ";
-            oss << "\"" << json_escape(vn.consumer_funcs[c]) << "\"";
-        }
-        oss << "], \"anchor_func\": \"" << json_escape(vn.anchor_func)
-            << "\", \"compute_at_var\": \"" << json_escape(vn.compute_at_var)
-            << "\", \"store_at_var\": \"" << json_escape(vn.store_at_var)
-            << "\", \"compute_with_peer_func\": \"" << json_escape(vn.compute_with_peer_func)
-            << "\", \"memory_type\": \"" << memory_type_name(vn.memory_type)
-            << "\", \"hoist_storage\": " << (vn.hoist_storage ? "true" : "false")
-            << ", \"stage_index\": " << vn.stage_index
-            << ", \"bx\": " << vn.bx
-            << ", \"by\": " << vn.by
-            << ", \"vec_lanes\": " << vn.vec_lanes
-            << ", \"unroll_outer\": " << vn.unroll_outer
-            << ", \"align_modulus\": " << vn.align_modulus
-            << ", \"est_bytes\": " << vn.est_bytes
-            << ", \"stage_loads_in_registers\": " << (vn.stage_loads_in_registers ? "true" : "false")
-            << ", \"reg_compute_at_var\": \"" << json_escape(vn.reg_compute_at_var)
-            << "\", \"reg_vec_lanes\": " << vn.reg_vec_lanes
-            << ", \"reg_unroll_x\": " << vn.reg_unroll_x
-            << ", \"reg_unroll_y\": " << vn.reg_unroll_y
-            << ", \"bound_extents\": [";
-        for (size_t b = 0; b < vn.bound_extents.size(); ++b) {
-            if (b > 0) oss << ", ";
-            oss << "{ \"dim_var\": \"" << json_escape(vn.bound_extents[b].dim_var)
-                << "\", \"extent\": " << vn.bound_extents[b].extent << " }";
-        }
-        oss << "] }";
-    }
-    oss << "],\n";
-}
-
-std::vector<VirtualStageSpec> parse_virtual_nodes_json(const std::vector<JsonValue> &arr) {
-    std::vector<VirtualStageSpec> out;
-    out.reserve(arr.size());
-    for (const JsonValue &v : arr) {
-        if (v.type != JsonType::Object) {
-            continue;
-        }
-        VirtualStageSpec vn;
-        const auto &o = v.object_val;
-        if (auto it = o.find("kind"); it != o.end() && it->second.type == JsonType::String) {
-            vn.kind = parse_enum_name(kVirtualNodeKindNames, it->second.str_val, /*accept_index=*/true)
-                          .value_or(VirtualNodeKind::WrapEdge);
-        }
-        if (auto it = o.find("consumer_funcs"); it != o.end() && it->second.type == JsonType::Array) {
-            for (const JsonValue &cv : it->second.array_val) {
-                if (cv.type == JsonType::String && !cv.str_val.empty()) {
-                    vn.consumer_funcs.push_back(cv.str_val);
-                }
-            }
-        }
-        if (auto it = o.find("anchor_func"); it != o.end() && it->second.type == JsonType::String) {
-            vn.anchor_func = it->second.str_val;
-        }
-        if (auto it = o.find("compute_at_var"); it != o.end() && it->second.type == JsonType::String) {
-            vn.compute_at_var = it->second.str_val;
-        }
-        if (auto it = o.find("store_at_var"); it != o.end() && it->second.type == JsonType::String) {
-            vn.store_at_var = it->second.str_val;
-        }
-        if (auto it = o.find("compute_with_peer_func"); it != o.end() && it->second.type == JsonType::String) {
-            vn.compute_with_peer_func = it->second.str_val;
-        }
-        if (auto it = o.find("memory_type"); it != o.end() && it->second.type == JsonType::String) {
-            vn.memory_type = parse_enum_name(kMemoryTypeNames, it->second.str_val, /*accept_index=*/false)
-                                 .value_or(MemoryType::Auto);
-        }
-        json_read_bool(o, "virtual_node", "hoist_storage", &vn.hoist_storage, kVirtJsonLabel);
-        json_read_int(o, "virtual_node", "stage_index", 0, &vn.stage_index, kVirtJsonLabel);
-        json_read_int(o, "virtual_node", "bx", 1, &vn.bx, kVirtJsonLabel);
-        json_read_int(o, "virtual_node", "by", 1, &vn.by, kVirtJsonLabel);
-        json_read_int(o, "virtual_node", "vec_lanes", 1, &vn.vec_lanes, kVirtJsonLabel);
-        json_read_int(o, "virtual_node", "unroll_outer", 1, &vn.unroll_outer, kVirtJsonLabel);
-        json_read_int(o, "virtual_node", "align_modulus", 0, &vn.align_modulus, kVirtJsonLabel);
-        json_read_uint64(o, "virtual_node", "est_bytes", 0, &vn.est_bytes, kVirtJsonLabel);
-        json_read_bool(o, "virtual_node", "stage_loads_in_registers", &vn.stage_loads_in_registers, kVirtJsonLabel);
-        if (auto it = o.find("reg_compute_at_var"); it != o.end() && it->second.type == JsonType::String) {
-            vn.reg_compute_at_var = it->second.str_val;
-        }
-        json_read_int(o, "virtual_node", "reg_vec_lanes", 1, &vn.reg_vec_lanes, kVirtJsonLabel);
-        json_read_int(o, "virtual_node", "reg_unroll_x", 1, &vn.reg_unroll_x, kVirtJsonLabel);
-        json_read_int(o, "virtual_node", "reg_unroll_y", 1, &vn.reg_unroll_y, kVirtJsonLabel);
-        if (auto it = o.find("bound_extents"); it != o.end() && it->second.type == JsonType::Array) {
-            for (const JsonValue &bev : it->second.array_val) {
-                if (bev.type != JsonType::Object) continue;
-                BoundExtentSpec be;
-                if (auto dv = bev.object_val.find("dim_var");
-                    dv != bev.object_val.end() && dv->second.type == JsonType::String) {
-                    be.dim_var = dv->second.str_val;
-                }
-                json_read_int(bev.object_val, "virtual_node.bound_extent", "extent", 0, &be.extent, kVirtJsonLabel);
-                if (!be.dim_var.empty() && be.extent > 0) {
-                    vn.bound_extents.push_back(std::move(be));
-                }
-            }
-        }
-        out.push_back(std::move(vn));
-    }
-    return out;
 }
 
 }  // namespace ProfileGuided

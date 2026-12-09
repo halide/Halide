@@ -3,7 +3,6 @@
 
 #include "Analyzer.h"
 #include "HardwareProfile.h"
-#include "JsonParser.h"
 #include "ScheduleTree.h"
 #include "TuningConfig.h"
 
@@ -47,10 +46,6 @@ void emit_synthesized_guards_cpp(const FuncScheduleSpec &spec,
                                  bool is_output,
                                  bool is_extern,
                                  std::ostringstream &body_out);
-
-// JSON serialization and deserialization helpers for `ParamGuardSpec`.
-void write_param_guards_json(std::ostream &oss, const std::vector<ParamGuardSpec> &guards);
-std::vector<ParamGuardSpec> parse_param_guards_json(const std::vector<JsonValue> &arr);
 
 }  // namespace ProfileGuided
 }  // namespace Autoscheduler

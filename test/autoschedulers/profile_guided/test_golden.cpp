@@ -800,6 +800,14 @@ std::vector<std::string> check_schedule_tree_round_trip() {
         } else if (parsed.to_json() != json) {
             failures.push_back("ScheduleTree JSON round trip is not idempotent (fuzz iteration " +
                                std::to_string(iter) + ")");
+        } else {
+            for (size_t i = 0; i < t.funcs.size(); ++i) {
+                if (parsed.funcs[i].tile_extents != t.funcs[i].tile_extents) {
+                    failures.push_back("ScheduleTree JSON round trip dropped tile_extents (fuzz iteration " +
+                                       std::to_string(iter) + ")");
+                    break;
+                }
+            }
         }
         if (failures.size() >= 5) {
             break;

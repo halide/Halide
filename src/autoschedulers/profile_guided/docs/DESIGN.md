@@ -1262,14 +1262,18 @@ flowchart LR
 ### 4.6 Canonical `ScheduleTree` JSON Schema
 
 `ScheduleTree` serializes to and from self-describing RFC 8259 JSON
-(`version: 2`) for disk caching, worker IPC, and user-facing `schedule_in` /
-`schedule_out` files (preserving backward compatibility with v1 JSON and legacy
-text cache entries):
+(`version: 3`) for disk caching, worker IPC, and user-facing `schedule_in` /
+`schedule_out` files. Each struct's `visit_fields` list in `ScheduleTree.cpp`
+drives the writer, the reader, and `structural_hash` (estimate and explanation
+fields such as `est_*`, `tile_*`, and `reason` are serialized but not hashed).
+Missing fields keep their defaults; version 2 files (without `tile_extents`)
+still load, and version 1 files (`shared_stage_in` / `clone_in`) are rejected
+with an error. Abridged example:
 
 ```json
 {
   "format": "halide_pgas_schedule_tree",
-  "version": 2,
+  "version": 3,
   "funcs": [
     {
       "func_index": 1,

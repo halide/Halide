@@ -1,7 +1,6 @@
 #ifndef HALIDE_PROFILE_GUIDED_VIRTUAL_NODES_H
 #define HALIDE_PROFILE_GUIDED_VIRTUAL_NODES_H
 
-#include "JsonParser.h"
 #include "ScheduleTree.h"
 
 #include <cstdint>
@@ -67,12 +66,6 @@ void emit_virtual_stage_nodes_cpp(
     const Target &target,
     std::ostringstream &body_out,
     const HoistVarResolver &resolve_hoist_var = {});
-
-// Serializes `virtual_nodes` as a formatted JSON array field into `oss`.
-void write_virtual_nodes_json(std::ostream &oss, const std::vector<VirtualStageSpec> &nodes);
-
-// Parses a JSON array of virtual stage node objects into `VirtualStageSpec` entries.
-std::vector<VirtualStageSpec> parse_virtual_nodes_json(const std::vector<JsonValue> &arr);
 
 }  // namespace ProfileGuided
 }  // namespace Autoscheduler
