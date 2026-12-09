@@ -111,6 +111,12 @@ bool json_read_positive_double(const std::map<std::string, JsonValue> &obj,
                                double *out,
                                const char *context_label = "JSON");
 
+bool json_read_nonneg_double(const std::map<std::string, JsonValue> &obj,
+                             const char *section,
+                             const char *key,
+                             double *out,
+                             const char *context_label = "JSON");
+
 std::string json_escape(const std::string &s);
 std::string format_json_double(double value);
 

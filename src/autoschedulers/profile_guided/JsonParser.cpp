@@ -599,6 +599,23 @@ bool json_read_positive_double(const std::map<std::string, JsonValue> &obj,
     return true;
 }
 
+bool json_read_nonneg_double(const std::map<std::string, JsonValue> &obj,
+                             const char *section,
+                             const char *key,
+                             double *out,
+                             const char *context_label) {
+    auto it = obj.find(key);
+    if (it == obj.end()) {
+        return false;
+    }
+    const JsonValue &v = it->second;
+    user_assert(v.type == JsonType::Number && std::isfinite(v.num_val) && v.num_val >= 0.0)
+        << "ProfileGuided: " << context_label << " field '" << qualify_field(section, key)
+        << "' must be a finite number >= 0\n";
+    *out = v.num_val;
+    return true;
+}
+
 std::string json_escape(const std::string &s) {
     std::string out;
     out.reserve(s.size() + 2);
