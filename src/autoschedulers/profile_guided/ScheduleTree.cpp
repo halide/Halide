@@ -1019,15 +1019,10 @@ FuncScheduleSpec parse_func_schedule_json(const std::map<std::string, JsonValue>
                 << "ProfileGuided: " << kScheduleJsonLabel << " specializations item must be an object\n";
             DimSpecializationSpec ds;
             json_read_int(spv.object_val, "specialization", "dim_index", 0, &ds.dim_index, kScheduleJsonLabel);
-            int min_v = 0;
-            int ext_v = 1;
-            int mod_v = 0;
-            json_read_int(spv.object_val, "specialization", "min_val", -1048576, &min_v, kScheduleJsonLabel);
-            json_read_int(spv.object_val, "specialization", "extent_val", 0, &ext_v, kScheduleJsonLabel);
-            json_read_int(spv.object_val, "specialization", "modulus_val", 0, &mod_v, kScheduleJsonLabel);
-            ds.min_val = min_v;
-            ds.extent_val = ext_v;
-            ds.modulus_val = mod_v;
+            json_read_int64(spv.object_val, "specialization", "min_val",
+                            std::numeric_limits<int64_t>::min(), &ds.min_val, kScheduleJsonLabel);
+            json_read_int64(spv.object_val, "specialization", "extent_val", 0, &ds.extent_val, kScheduleJsonLabel);
+            json_read_int(spv.object_val, "specialization", "modulus_val", 0, &ds.modulus_val, kScheduleJsonLabel);
             f.specializations.push_back(ds);
         }
     }

@@ -91,6 +91,13 @@ bool json_read_int(const std::map<std::string, JsonValue> &obj,
                    int *out,
                    const char *context_label = "JSON");
 
+bool json_read_int64(const std::map<std::string, JsonValue> &obj,
+                     const char *section,
+                     const char *key,
+                     int64_t min_val,
+                     int64_t *out,
+                     const char *context_label = "JSON");
+
 bool json_read_uint64(const std::map<std::string, JsonValue> &obj,
                       const char *section,
                       const char *key,
