@@ -542,7 +542,7 @@ bool apply_cpu_nd_channel_first_tiling(FuncScheduleSpec &spec,
     const TailStrategy d_tail = is_update_stage ?
                                     TailStrategy::GuardWithIf :
                                     (!is_root ? TailStrategy::RoundUp :
-                                                select_tail_strategy(0, false, d0_ext, natural_v * ud, target, false, !node.is_output));
+                                                select_tail_strategy(0, false, d0_ext, natural_v * ud, target, false));
     if (ud > 1) {
         std::string dvec = make_unique_var(std::string(pfx) + "dvec", used_vars);
         dui_var = make_unique_var(std::string(pfx) + "dui", used_vars);
@@ -570,7 +570,7 @@ bool apply_cpu_nd_channel_first_tiling(FuncScheduleSpec &spec,
         const TailStrategy x_tail = is_update_stage ?
                                         TailStrategy::GuardWithIf :
                                         (!is_root ? TailStrategy::RoundUp :
-                                                    select_tail_strategy(1, false, d1_ext, ux, target, false, !node.is_output));
+                                                    select_tail_strategy(1, false, d1_ext, ux, target, false));
         st.splits.push_back({dims.pure_dims[1].var, xo_var, xi_var, ux, x_tail, false});
         st.bindings.push_back({xi_var, LoopAnnotation::Unroll, false});
     }
@@ -583,7 +583,7 @@ bool apply_cpu_nd_channel_first_tiling(FuncScheduleSpec &spec,
         const TailStrategy y_tail = is_update_stage ?
                                         TailStrategy::GuardWithIf :
                                         (!is_root ? TailStrategy::RoundUp :
-                                                    select_tail_strategy(2, false, d2_ext, uy, target, false, !node.is_output));
+                                                    select_tail_strategy(2, false, d2_ext, uy, target, false));
         st.splits.push_back({dims.pure_dims[2].var, yo_var, yi_var, uy, y_tail, false});
         st.bindings.push_back({yi_var, LoopAnnotation::Unroll, false});
     }

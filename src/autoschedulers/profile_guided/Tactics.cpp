@@ -1263,7 +1263,7 @@ public:
                  std::vector<ScheduleMove> &out) const override {
         ScheduleTree guarded = base_tree;
         if (!prim_synthesize_guards(
-                guarded, ctx.dag, ctx.target, ctx.hw_model.raw_profile, ctx.tuning.grammar)) {
+                guarded, ctx.dag, ctx.tuning.grammar)) {
             return;
         }
         std::set<std::string> g_mut;

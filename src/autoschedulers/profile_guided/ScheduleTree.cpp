@@ -2115,11 +2115,9 @@ ScheduleTree ScheduleTree::deserialize_text(const std::string &text) {
     return parse_json(text);
 }
 
-ScheduleTree ScheduleTree::lift_from_pipeline(const Pipeline &pipeline,
-                                              const FuncGraphInfo &dag,
+ScheduleTree ScheduleTree::lift_from_pipeline(const FuncGraphInfo &dag,
                                               int *num_touched_funcs_out,
                                               int *num_nontrivial_funcs_out) {
-    (void)pipeline;
     ScheduleTree lifted;
     const size_t n_funcs = dag.nodes.size();
     lifted.funcs.resize(n_funcs);

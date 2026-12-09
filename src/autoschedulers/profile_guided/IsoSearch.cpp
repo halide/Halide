@@ -155,8 +155,7 @@ std::vector<SubgraphIsoGroup> build_subgraph_isomorphism_groups(
     return groups;
 }
 
-int transfer_isomorphic_winner_variant(const FuncGraphInfo &dag,
-                                       const Subgraph &rep_sg,
+int transfer_isomorphic_winner_variant(const Subgraph &rep_sg,
                                        const ScheduleTree &rep_winner,
                                        const Subgraph &peer_sg,
                                        const std::vector<ScheduleTree> &peer_pool) {
@@ -181,7 +180,6 @@ int transfer_isomorphic_winner_variant(const FuncGraphInfo &dag,
                 static_cast<size_t>(p_fi) >= cand.funcs.size()) {
                 continue;
             }
-            (void)dag;
             const FuncScheduleSpec &rf = rep_winner.funcs[r_fi];
             const FuncScheduleSpec &pf = cand.funcs[p_fi];
             if (rf.placement != pf.placement) dist += 100.0;

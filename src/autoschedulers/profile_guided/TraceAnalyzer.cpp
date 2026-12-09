@@ -1165,7 +1165,6 @@ void widen_inputs_to_estimates(std::vector<InferredArgument> &inferred,
 // fills newly allocated buffers with deterministic synthetic data, and records `io.input_buffers`.
 void pad_and_populate_input_buffers(std::vector<InferredArgument> &inferred,
                                     const std::set<std::string> &newly_allocated_inputs,
-                                    bool use_proxy_scale,
                                     uint64_t seed,
                                     PreparedPipelineIO &io) {
     for (InferredArgument &ia : inferred) {
@@ -1338,7 +1337,7 @@ PreparedPipelineIO prepare_pipeline_io(Pipeline &pipeline,
         }
     }
 
-    pad_and_populate_input_buffers(inferred, newly_allocated_inputs, use_proxy_scale, options.seed, io);
+    pad_and_populate_input_buffers(inferred, newly_allocated_inputs, options.seed, io);
     if (aslog::aslog_level() >= 2) {
         auto shape = [](const Buffer<> &b) {
             std::string s;
@@ -1358,10 +1357,8 @@ PreparedPipelineIO prepare_pipeline_io(Pipeline &pipeline,
 }
 
 TraceReport run_proxy_trace(const Pipeline &pipeline,
-                            const Target &target,
                             const Options &options,
                             FuncGraphInfo &dag) {
-    (void)target;
     TraceReport report;
     if (!pipeline.defined() || dag.nodes.empty()) {
         return report;

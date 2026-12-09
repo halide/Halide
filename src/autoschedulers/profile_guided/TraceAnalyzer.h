@@ -77,7 +77,6 @@ PreparedPipelineIO prepare_pipeline_io(Pipeline &pipeline,
 
 // Runs Phase 1 single-pass proxy tracing and refines dynamic bounds/reuse in `dag`.
 TraceReport run_proxy_trace(const Pipeline &pipeline,
-                            const Target &target,
                             const Options &options,
                             FuncGraphInfo &dag);
 

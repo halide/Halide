@@ -17,9 +17,7 @@ namespace ProfileGuided {
 // parsing the returned JSON/key-value CandidateRunResult telemetry.
 CandidateRunResult evaluate_candidate_via_remote_hook(const Pipeline &pipeline,
                                                       const ScheduleTree &candidate,
-                                                      const FuncGraphInfo &dag,
                                                       const Target &target,
-                                                      const HardwareProfile &hw,
                                                       const Options &options,
                                                       bool collect_profile_counters,
                                                       double timeout_sec);

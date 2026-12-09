@@ -236,8 +236,7 @@ struct ProfileGuided {
         dlog.record_func_graph_cuts(dag);
         int num_lifted_touched = 0;
         int num_nontrivial_funcs = 0;
-        ScheduleTree lifted_schedule = ScheduleTree::lift_from_pipeline(
-            pipeline, dag, &num_lifted_touched, &num_nontrivial_funcs);
+        ScheduleTree lifted_schedule = ScheduleTree::lift_from_pipeline(dag, &num_lifted_touched, &num_nontrivial_funcs);
 
         if (!options.schedule_in_path.empty()) {
             load_and_bind_input_schedule_json(
@@ -289,7 +288,7 @@ struct ProfileGuided {
         if (needs_dynamic_proxy_trace(dag, options.tuning.func_graph) &&
             !timer.expired(std::max(2.0, options.budget_sec * 0.7))) {
             const double t_tr_start = timer.elapsed_sec();
-            trace = run_proxy_trace(pipeline, target, options, dag);
+            trace = run_proxy_trace(pipeline, options, dag);
             const double tr_dur = timer.elapsed_sec() - t_tr_start;
             dlog.record_phase("phase1_proxy_trace", tr_dur, timer,
                               trace.trace_succeeded ? "trace_ok" : "trace_skipped_or_failed");

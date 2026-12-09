@@ -1819,11 +1819,10 @@ bool run_timed_epoch_loop(PreparedCandidateExecution &exec,
                           Realization &output_realization,
                           int num_epochs,
                           int inner_iters,
-                          bool scrub_every_epoch,
                           double *min_wall_ns_out) {
     double min_wall_ns = (std::numeric_limits<double>::infinity)();
     for (int epoch = 0; epoch < num_epochs; ++epoch) {
-        if (scrub_every_epoch || (inner_iters == 1 && epoch > 0)) {
+        if (inner_iters == 1 && epoch > 0) {
             scrubber.scrub();
         }
         const auto t0 = std::chrono::steady_clock::now();
@@ -1945,8 +1944,7 @@ bool execute_calibrated_timing_epochs(PreparedCandidateExecution &exec,
     bool epochs_ok = false;
     {
         ProfilerScope scope(exec.active_pipe);
-        epochs_ok = run_timed_epoch_loop(exec, scrubber, output_realization, num_epochs, inner_iters,
-                                         /*scrub_every_epoch=*/false, &min_wall_ns);
+        epochs_ok = run_timed_epoch_loop(exec, scrubber, output_realization, num_epochs, inner_iters, &min_wall_ns);
         if (epochs_ok) {
             populate_profiler_stage_metrics(scope.pipeline_stats(), result_out);
         }
@@ -1965,10 +1963,9 @@ bool execute_calibrated_timing_epochs(PreparedCandidateExecution &exec,
     return true;
 }
 
-// Evaluates `candidates[start_idx..]` sequentially in process, re-inferring shared input bounds if any candidate halo overflows.
+// Evaluates `candidates` sequentially in process, re-inferring shared input bounds if any candidate halo overflows.
 void evaluate_batch_in_process(const Pipeline &pipeline,
                                const std::vector<ScheduleTree> &candidates,
-                               size_t start_idx,
                                const FuncGraphInfo &dag,
                                const Target &target,
                                const HardwareProfile &hw,
@@ -1980,7 +1977,7 @@ void evaluate_batch_in_process(const Pipeline &pipeline,
     ScopedParameterBindings shared_guard(pipeline);
     const bool share_full_inputs = (isolated_subgraph_id < 0);
 
-    for (size_t i = start_idx; i < candidates.size(); ++i) {
+    for (size_t i = 0; i < candidates.size(); ++i) {
         if (batch_timer.expired(0.15)) {
             (*results)[i].succeeded = false;
             (*results)[i].timed_out = true;
@@ -2008,9 +2005,7 @@ void evaluate_batch_in_process(const Pipeline &pipeline,
 // Evaluates `candidates` sequentially through `options.exec_hook` under `batch_timer`.
 void evaluate_batch_via_remote_hook(const Pipeline &pipeline,
                                     const std::vector<ScheduleTree> &candidates,
-                                    const FuncGraphInfo &dag,
                                     const Target &target,
-                                    const HardwareProfile &hw,
                                     const Options &options,
                                     bool collect_profile_counters,
                                     BudgetTimer &batch_timer,
@@ -2022,7 +2017,7 @@ void evaluate_batch_via_remote_hook(const Pipeline &pipeline,
             continue;
         }
         (*results)[i] = evaluate_candidate_via_remote_hook(
-            pipeline, candidates[i], dag, target, hw, options,
+            pipeline, candidates[i], target, options,
             collect_profile_counters, batch_timer.remaining_sec());
     }
 }
@@ -2285,14 +2280,14 @@ std::vector<CandidateRunResult> evaluate_candidates_batch(
 
     if (!options.exec_hook.empty()) {
         evaluate_batch_via_remote_hook(
-            pipeline, candidates, dag, target, hw, options,
+            pipeline, candidates, target, options,
             collect_profile_counters, batch_timer, &results);
         return results;
     }
 
     if (options.sandbox_mode == SandboxMode::InProcess) {
         evaluate_batch_in_process(
-            pipeline, candidates, 0, dag, target, hw, options,
+            pipeline, candidates, dag, target, hw, options,
             collect_profile_counters, isolated_subgraph_id, batch_timer, &results);
         return results;
     }
@@ -2308,7 +2303,7 @@ std::vector<CandidateRunResult> evaluate_candidates_batch(
     const std::string worker_bin = locate_worker_executable(options);
     if (worker_bin.empty()) {
         evaluate_batch_in_process(
-            pipeline, candidates, 0, dag, target, hw, options,
+            pipeline, candidates, dag, target, hw, options,
             collect_profile_counters, isolated_subgraph_id, batch_timer, &results);
         return results;
     }
@@ -2390,7 +2385,7 @@ std::vector<CandidateRunResult> evaluate_candidates_batch(
         }
         aslog(1) << "ProfileGuided: could not start halide_profile_guided_worker; evaluating in process.\n";
         evaluate_batch_in_process(
-            pipeline, candidates, 0, dag, target, hw, options,
+            pipeline, candidates, dag, target, hw, options,
             collect_profile_counters, isolated_subgraph_id, batch_timer, &results);
         return results;
     } catch (const Halide::Error &e) {
@@ -2402,7 +2397,7 @@ std::vector<CandidateRunResult> evaluate_candidates_batch(
         aslog(1) << "ProfileGuided: worker batch setup failed (unknown exception); evaluating in process.\n";
     }
     evaluate_batch_in_process(
-        pipeline, candidates, 0, dag, target, hw, options,
+        pipeline, candidates, dag, target, hw, options,
         collect_profile_counters, isolated_subgraph_id, batch_timer, &results);
     return results;
 }

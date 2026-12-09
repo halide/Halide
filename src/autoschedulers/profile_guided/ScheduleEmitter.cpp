@@ -1537,8 +1537,7 @@ std::string emit_schedule_source(const ScheduleTree &tree,
         }
         emit_virtual_stage_nodes_cpp(
             tree.funcs[idx], func_cnames[idx], sim_funcs[idx].is_extern,
-            virtual_clone_cnames[idx], name_to_pos, func_cnames, target,
-            used_identifiers, body_out, resolve_hoist_var);
+            virtual_clone_cnames[idx], name_to_pos, func_cnames, target, body_out, resolve_hoist_var);
     }
 
     std::ostringstream var_decls_out;

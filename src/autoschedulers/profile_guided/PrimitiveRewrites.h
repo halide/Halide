@@ -109,8 +109,6 @@ bool prim_align_and_order_storage(ScheduleTree &tree,
 // 12. Attaches conjunctive fast-path `.specialize()` parameter and dimension guards.
 bool prim_synthesize_guards(ScheduleTree &tree,
                             const FuncGraphInfo &dag,
-                            const Target &target,
-                            const HardwareProfile &hw,
                             const GrammarTuningConfig &gtune);
 
 }  // namespace ProfileGuided

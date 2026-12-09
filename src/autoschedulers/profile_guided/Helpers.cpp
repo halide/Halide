@@ -356,9 +356,7 @@ TailStrategy select_tail_strategy(int stage_index,
                                   int64_t safe_extent,
                                   int factor,
                                   const Target &target,
-                                  bool outer_is_parallel,
-                                  bool is_internal_alloc) {
-    (void)is_internal_alloc;
+                                  bool outer_is_parallel) {
     const HardwareModel hm = HardwareModel::from_profile(target, HardwareProfile{});
     if (stage_index >= 1 || is_rvar || hm.caps.is_gpu) {
         return TailStrategy::GuardWithIf;

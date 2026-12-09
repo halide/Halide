@@ -354,7 +354,6 @@ void apply_gpu_shared_tiling(FuncScheduleSpec &spec,
                              const StageDimsInfo &dims,
                              const GPUCandidateConfig &gpu_cfg,
                              int max_threads,
-                             int warp,
                              std::set<std::string> &used_vars) {
     int bx = clamp_int(gpu_cfg.bx, 2, max_threads);
     int by = clamp_int(gpu_cfg.by, 2, (std::max)(2, max_threads / bx));
@@ -717,22 +716,22 @@ void apply_cpu_root_tiling(FuncScheduleSpec &spec,
             if (tx_blk > sel.v_lanes && vec_dim.extent_est >= tx_blk * 2) {
                 std::string xtile = make_unique_var("pg_xtile", used_vars);
                 std::string xti = make_unique_var("pg_xti", used_vars);
-                TailStrategy t_out = select_tail_strategy(0, false, sel.vec_safe_ext, tx_blk, target, false, !node.is_output);
+                TailStrategy t_out = select_tail_strategy(0, false, sel.vec_safe_ext, tx_blk, target, false);
                 st.splits.push_back({vec_dim.var, xo_var, xtile, tx_blk, t_out, false});
                 TailStrategy t_in = select_tail_strategy(0, false, (std::min)(sel.vec_safe_ext, int64_t{tx_blk}),
-                                                         sel.v_lanes, target, false, !node.is_output);
+                                                         sel.v_lanes, target, false);
                 st.splits.push_back({xtile, xti, xi_var, sel.v_lanes, t_in, false});
                 st.bindings.push_back({xi_var, LoopAnnotation::Vectorize, false});
                 xoi_var = xti;
             } else {
-                TailStrategy tx = select_tail_strategy(0, false, sel.vec_safe_ext, sel.v_lanes, target, false, !node.is_output);
+                TailStrategy tx = select_tail_strategy(0, false, sel.vec_safe_ext, sel.v_lanes, target, false);
                 st.splits.push_back({vec_dim.var, xo_var, xi_var, sel.v_lanes, tx, false});
                 st.bindings.push_back({xi_var, LoopAnnotation::Vectorize, false});
             }
         } else if (ux > 1) {
             std::string xvec = make_unique_var("pg_xvec", used_vars);
             xoi_var = make_unique_var("pg_xoi", used_vars);
-            TailStrategy t1 = select_tail_strategy(0, false, sel.vec_safe_ext, sel.v_lanes * ux, target, false, !node.is_output);
+            TailStrategy t1 = select_tail_strategy(0, false, sel.vec_safe_ext, sel.v_lanes * ux, target, false);
             st.splits.push_back({vec_dim.var, xo_var, xvec, sel.v_lanes * ux, t1, false});
             st.splits.push_back({xvec, xoi_var, xi_var, sel.v_lanes, TailStrategy::GuardWithIf, false});
             st.bindings.push_back({xi_var, LoopAnnotation::Vectorize, false});
@@ -754,15 +753,15 @@ void apply_cpu_root_tiling(FuncScheduleSpec &spec,
             tx_outer_used = tx_l2;
             std::string xtile = make_unique_var("pg_xtile", used_vars);
             std::string xti = make_unique_var("pg_xti", used_vars);
-            TailStrategy t_outer = select_tail_strategy(0, false, sel.vec_safe_ext, tx_l2, target, true, !node.is_output);
+            TailStrategy t_outer = select_tail_strategy(0, false, sel.vec_safe_ext, tx_l2, target, true);
             st.splits.push_back({vec_dim.var, xo_var, xtile, tx_l2, t_outer, false});
-            TailStrategy t2 = select_tail_strategy(0, false, (std::min)(sel.vec_safe_ext, int64_t{tx_l2}), sel.v_lanes, target, false, !node.is_output);
+            TailStrategy t2 = select_tail_strategy(0, false, (std::min)(sel.vec_safe_ext, int64_t{tx_l2}), sel.v_lanes, target, false);
             st.splits.push_back({xtile, xti, xi_var, sel.v_lanes, t2, false});
             st.bindings.push_back({xi_var, LoopAnnotation::Vectorize, false});
             xoi_var = xti;
         } else {
             const bool xo_becomes_par = (y_idx < 0 && node.estimated_root_points >= 256);
-            TailStrategy tx = select_tail_strategy(0, false, sel.vec_safe_ext, sel.v_lanes, target, xo_becomes_par, !node.is_output);
+            TailStrategy tx = select_tail_strategy(0, false, sel.vec_safe_ext, sel.v_lanes, target, xo_becomes_par);
             st.splits.push_back({vec_dim.var, xo_var, xi_var, sel.v_lanes, tx, false});
             st.bindings.push_back({xi_var, LoopAnnotation::Vectorize, false});
         }
@@ -860,7 +859,7 @@ void apply_cpu_root_tiling(FuncScheduleSpec &spec,
             yi_var = make_unique_var("pg_yi", used_vars);
             const TailStrategy ty_tail =
                 (cpu_cfg.unroll_y > 1 && dy.extent_est >= static_cast<int64_t>(ty_used) * 2) ?
-                    select_tail_strategy(0, false, dy.extent_est, ty_used, target, false, !node.is_output) :
+                    select_tail_strategy(0, false, dy.extent_est, ty_used, target, false) :
                     TailStrategy::GuardWithIf;
             st.splits.push_back({dy.var, yo_var, yi_var, ty_used, ty_tail, false});
 
@@ -1243,7 +1242,7 @@ void apply_canonical_tiling(FuncScheduleSpec &spec,
         if (spec.placement == PlacementKind::ComputeRoot) {
             apply_gpu_root_tiling(spec, st, node, target, dims, hw, gpu_cfg, gtune, max_threads, warp, used_vars);
         } else if (spec.memory_type == MemoryType::GPUShared) {
-            apply_gpu_shared_tiling(spec, st, dims, gpu_cfg, max_threads, warp, used_vars);
+            apply_gpu_shared_tiling(spec, st, dims, gpu_cfg, max_threads, used_vars);
         } else if (is_reuse_block_reg || is_spatial_block_reg) {
             apply_gpu_block_register_tiling(
                 spec, st, node, dims, compute_box_extents, gpu_cfg, gtune, target, hw, warp, used_vars);

@@ -430,9 +430,7 @@ void configure_platform_crash_suppression() {
 // device `ptxas` codegen or multi-stage stencil inlining) so batch candidates skip `infer_input_bounds`.
 void prebind_batch_pipeline_inputs(const Pipeline &p,
                                    const FuncGraphInfo &dag,
-                                   const Target &target,
                                    const Options &options) {
-    (void)target;
     try {
         Pipeline init_clone = clone_unscheduled_pipeline(p);
         for (size_t fi = 0; fi < dag.nodes.size(); ++fi) {
@@ -651,7 +649,7 @@ CandidateRunResult evaluate_request(LoadedPipeline &lp, const std::string &paylo
     }
     const bool share_inputs = (req.isolated_subgraph_id < 0);
     if (share_inputs && !lp.inputs_prebound) {
-        prebind_batch_pipeline_inputs(lp.pipeline, lp.dag, req.target, req.options);
+        prebind_batch_pipeline_inputs(lp.pipeline, lp.dag, req.options);
         lp.inputs_prebound = true;
     }
 #ifdef __APPLE__
@@ -683,7 +681,7 @@ CandidateRunResult evaluate_request(LoadedPipeline &lp, const std::string &paylo
         // pool already released this worker to run, so no second READY/GO handshake is needed.
         lp.bindings.restore();
         lp.bindings = ScopedParameterBindings(lp.pipeline);
-        prebind_batch_pipeline_inputs(lp.pipeline, lp.dag, req.target, req.options);
+        prebind_batch_pipeline_inputs(lp.pipeline, lp.dag, req.options);
         res = evaluate_candidate_in_process(
             lp.pipeline, req.candidates[0], lp.dag, req.target, req.hw, req.options,
             req.collect_profile_counters, req.isolated_subgraph_id, /*reuse_bound_inputs=*/true);

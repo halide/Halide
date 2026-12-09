@@ -436,15 +436,10 @@ bool compile_remote_candidate_bundle(const Pipeline &pipeline,
 
 CandidateRunResult evaluate_candidate_via_remote_hook(const Pipeline &pipeline,
                                                       const ScheduleTree &candidate,
-                                                      const FuncGraphInfo &dag,
                                                       const Target &target,
-                                                      const HardwareProfile &hw,
                                                       const Options &options,
                                                       bool collect_profile_counters,
                                                       double timeout_sec) {
-    (void)dag;
-    (void)hw;
-
     CandidateRunResult result;
     if (!pipeline.defined()) {
         result.error_message = "Pipeline is undefined";

@@ -238,8 +238,7 @@ struct ScheduleTree {
 
     // Lifts any pre-existing Halide FuncSchedule and StageSchedule directives from `pipeline`
     // into a `ScheduleTree`, tagging user-touched functions with `ScheduleLock` bits.
-    static ScheduleTree lift_from_pipeline(const Pipeline &pipeline,
-                                           const FuncGraphInfo &dag,
+    static ScheduleTree lift_from_pipeline(const FuncGraphInfo &dag,
                                            int *num_touched_funcs_out = nullptr,
                                            int *num_nontrivial_funcs_out = nullptr);
 

@@ -565,15 +565,13 @@ void solve_fusion_cuts(const Target &target,
     }
 }
 
-bool should_checkpoint_trapezoid_by_roofline(const FuncGraphInfo &dag,
-                                             const FuncNode &node,
+bool should_checkpoint_trapezoid_by_roofline(const FuncNode &node,
                                              uint64_t outer_box_bytes,
                                              uint64_t base_box_bytes,
                                              uint64_t n_host_tasks,
                                              const Target &target,
                                              const HardwareProfile &hw,
                                              const GrammarTuningConfig &gtune) {
-    (void)dag;
     if (node.estimated_root_points < gtune.apron_checkpoint_min_points ||
         outer_box_bytes <= base_box_bytes) {
         return false;

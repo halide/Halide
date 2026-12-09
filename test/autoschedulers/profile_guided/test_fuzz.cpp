@@ -266,7 +266,7 @@ int main() {
             std::cout << "Testing " << fc.name << "...\n"
                       << std::flush;
             FuncGraphInfo dag = analyze_func_graph(fc.pipeline, target, hw, opts.tuning);
-            TraceReport trace = run_proxy_trace(fc.pipeline, target, opts, dag);
+            TraceReport trace = run_proxy_trace(fc.pipeline, opts, dag);
 
             // Compute reference output via unscheduled `compute_root()`.
             Pipeline ref_pipe = clone_unscheduled_pipeline(fc.pipeline);

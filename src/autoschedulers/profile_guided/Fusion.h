@@ -37,8 +37,7 @@ void solve_fusion_cuts(const Target &target,
 // Returns true iff checkpointing at `ComputeRoot` is strictly cheaper (or capacity-required)
 // than keeping the producer fused in the current trapezoidal tile/ring segment.
 // Pure function with no side effects.
-bool should_checkpoint_trapezoid_by_roofline(const FuncGraphInfo &dag,
-                                             const FuncNode &node,
+bool should_checkpoint_trapezoid_by_roofline(const FuncNode &node,
                                              uint64_t outer_box_bytes,
                                              uint64_t base_box_bytes,
                                              uint64_t n_host_tasks,

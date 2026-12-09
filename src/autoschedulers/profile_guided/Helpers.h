@@ -143,8 +143,7 @@ TailStrategy select_tail_strategy(int stage_index,
                                   int64_t safe_extent,
                                   int factor,
                                   const Target &target,
-                                  bool outer_is_parallel,
-                                  bool is_internal_alloc = false);
+                                  bool outer_is_parallel);
 
 // Rewrites compute-neutral `ShiftInwards` tails to `RoundUp` on Funcs whose over-compute cannot
 // widen any pipeline input/output region. Apply only to trees about to be compiled (see definition).

@@ -293,7 +293,7 @@ bool test_partial_schedule_lifting() {
     FuncGraphInfo dag = analyze_func_graph(p, target, hw);
     int touched = 0;
     int nontrivial = 0;
-    ScheduleTree lifted = ScheduleTree::lift_from_pipeline(p, dag, &touched, &nontrivial);
+    ScheduleTree lifted = ScheduleTree::lift_from_pipeline(dag, &touched, &nontrivial);
     PGAS_CHECK(touched == 1 && nontrivial >= 2);
 
     const FuncScheduleSpec *out_spec = lifted.find_func("out");
@@ -386,7 +386,7 @@ bool test_func_graph_tracer_grammar_pruner_and_cache() {
     // Verify Parameter state is untouched across proxy trace.
     PGAS_CHECK(!img.get().defined());
     PGAS_CHECK(!color_mtx.get().defined());
-    TraceReport trace = run_proxy_trace(p, target, opts, dag);
+    TraceReport trace = run_proxy_trace(p, opts, dag);
     PGAS_CHECK(trace.trace_succeeded);
     PGAS_CHECK(!img.get().defined());
     PGAS_CHECK(!color_mtx.get().defined());
@@ -1804,7 +1804,7 @@ bool test_v2_five_modular_pillars() {
         Pipeline p = build_guard_pipe();
         FuncGraphInfo dag = analyze_func_graph(p, host_t, cpu_hw);
         ScheduleTree tree = generate_baseline_schedule(dag, host_t, cpu_hw);
-        synthesize_fast_path_guards(tree, dag, host_t, cpu_hw, GrammarTuningConfig{});
+        synthesize_fast_path_guards(tree, dag, GrammarTuningConfig{});
         const FuncScheduleSpec *out_sp = tree.find_func(p.outputs()[0].name());
         PGAS_CHECK(out_sp != nullptr && !out_sp->param_guards.empty());
 
@@ -2498,7 +2498,7 @@ bool test_direct_producer_box_tlb_and_items_1_to_4() {
             std::map<std::string, size_t> name_to_pos = {{"ws_in", 0}, {"ws_out", 1}};
             std::vector<std::string> func_cnames = {"f_in", "f_out"};
             emit_virtual_stage_nodes_cpp(
-                spec, "f_in", /*is_extern=*/false, {}, name_to_pos, func_cnames, cuda_t, used_ids, cpp_out);
+                spec, "f_in", /*is_extern=*/false, {}, name_to_pos, func_cnames, cuda_t, cpp_out);
             const std::string emitted = cpp_out.str();
             PGAS_CHECK(emitted.find("MemoryType::Register") != std::string::npos);
             PGAS_CHECK(emitted.find("bound_extent(pg_rva[2], 1)") != std::string::npos);
@@ -3852,7 +3852,7 @@ bool test_m5_cpu_contraction_scatter_and_sme2() {
         // Verify `ScheduleTree::lift_from_pipeline` round-trips `.sme_streaming(...)` from a live `Halide::Pipeline`.
         Pipeline p_lift(out_s);
         parsed.apply_to_pipeline(p_lift, sme_t);
-        const ScheduleTree lifted = ScheduleTree::lift_from_pipeline(p_lift, fg);
+        const ScheduleTree lifted = ScheduleTree::lift_from_pipeline(fg);
         const FuncScheduleSpec *los = lifted.find_func(out_s.name());
         PGAS_CHECK(los != nullptr && !los->stages.empty() &&
                    los->stages[0].sme_streaming_var == pos->stages[0].sme_streaming_var);

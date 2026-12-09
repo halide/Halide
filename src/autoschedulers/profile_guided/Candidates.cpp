@@ -541,7 +541,7 @@ void enumerate_cpu_subgraph_candidates(const FuncGraphInfo &dag,
         if (priority && !hw_model.caps.is_gpu &&
             dag.subgraphs.size() <= 2 && dag.nodes.size() < 10) {
             ScheduleTree guarded = cand;
-            synthesize_fast_path_guards(guarded, dag, target, hw, gtune);
+            synthesize_fast_path_guards(guarded, dag, gtune);
             if (guarded.structural_hash() != cand.structural_hash()) {
                 emit_unique_candidate(guarded, /*priority=*/true, dag, trace_ptr, target, hw, gtune, buckets);
             }

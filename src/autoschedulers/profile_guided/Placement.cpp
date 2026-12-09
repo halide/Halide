@@ -153,7 +153,6 @@ void record_simulated_stage_scopes(PlacementState &state,
 void init_root_tile_box(PlacementState &state,
                         const FuncGraphInfo &dag,
                         const ScheduleTree &tree,
-                        const Target &target,
                         const CPUCandidateConfig &cpu_cfg,
                         int idx) {
     const FuncNode &node = dag.nodes[idx];
@@ -312,7 +311,6 @@ void initialize_external_subgraph_scopes(PlacementState &state,
                                          const FuncGraphInfo &dag,
                                          const ScheduleTree &tree,
                                          const TraceReport *trace,
-                                         const Target &target,
                                          const CPUCandidateConfig &cpu_cfg) {
     for (int i = static_cast<int>(dag.nodes.size()) - 1; i >= 0; --i) {
         if (state.sg_set.count(i)) {
@@ -324,7 +322,7 @@ void initialize_external_subgraph_scopes(PlacementState &state,
         state.stage_scopes[i].assign((std::max)(1, n_st), {});
         if (spec.placement == PlacementKind::ComputeRoot) {
             record_simulated_stage_scopes(state, i, node, spec, trace, {});
-            init_root_tile_box(state, dag, tree, target, cpu_cfg, i);
+            init_root_tile_box(state, dag, tree, cpu_cfg, i);
         }
     }
 }
@@ -349,7 +347,7 @@ void apply_locked_node_placement(PlacementState &state,
 
     if (is_extern_func(node)) {
         spec.placement = PlacementKind::ComputeRoot;
-        init_root_tile_box(state, dag, tree, target, cpu_cfg, idx);
+        init_root_tile_box(state, dag, tree, cpu_cfg, idx);
         return;
     }
 
@@ -406,14 +404,14 @@ void apply_locked_node_placement(PlacementState &state,
     }
 
     if (spec.placement == PlacementKind::ComputeRoot) {
-        init_root_tile_box(state, dag, tree, target, cpu_cfg, idx);
+        init_root_tile_box(state, dag, tree, cpu_cfg, idx);
         return;
     }
 
     state.root_host_of[idx] = host_root;
     const FuncNode *cnode = dag.find_node(spec.compute_at_func);
     if (!cnode || state.outer_box_of[cnode->topo_index].empty()) {
-        init_root_tile_box(state, dag, tree, target, cpu_cfg, idx);
+        init_root_tile_box(state, dag, tree, cpu_cfg, idx);
         return;
     }
 
@@ -537,7 +535,7 @@ bool should_hoist_invariant_producer_to_root(const PlacementState &state,
 // Key Points:
 //   - Credits both DRAM byte reuse (`block_evals / panel_pts >= gpu_shared_stage_min_reuse`) and
 //     eliminated multi-tap boundary-clamp ALU ops (`(taps - 1) * alu_ops / bpp >= clamp_stage_min_saved_ops_per_byte`).
-//   - Inputs: `state`, `dag`, `node`, `read_sites`, `alu_ops`, `distinct_taps`, `target`, `cpu_cfg`, `gpu_cfg`, `gtune`.
+//   - Inputs: `state`, `dag`, `node`, `read_sites`, `alu_ops`, `distinct_taps`, `cpu_cfg`, `gpu_cfg`, `gtune`.
 //   - Outputs: true when `node` should NOT be inlined so it can stage into L1/`GPUShared`.
 bool should_stage_wrapper_edge_panel(const PlacementState &state,
                                      const FuncGraphInfo &dag,
@@ -545,7 +543,6 @@ bool should_stage_wrapper_edge_panel(const PlacementState &state,
                                      const std::vector<std::pair<int, int>> &read_sites,
                                      int64_t alu_ops,
                                      int64_t distinct_taps,
-                                     const Target &target,
                                      const CPUCandidateConfig &cpu_cfg,
                                      const GPUCandidateConfig &gpu_cfg,
                                      const GrammarTuningConfig &gtune) {
@@ -684,7 +681,6 @@ bool should_inline_producer(const PlacementState &state,
                             const std::vector<std::pair<int, int>> &read_sites,
                             int64_t alu_ops,
                             bool gather_out,
-                            const Target &target,
                             const CPUCandidateConfig &cpu_cfg,
                             const GPUCandidateConfig &gpu_cfg,
                             const GrammarTuningConfig &gtune,
@@ -714,7 +710,7 @@ bool should_inline_producer(const PlacementState &state,
 
     if (node.is_wrapper && node.producers.empty()) {
         if (should_stage_wrapper_edge_panel(
-                state, dag, node, read_sites, alu_ops, distinct_taps, target, cpu_cfg, gpu_cfg, gtune)) {
+                state, dag, node, read_sites, alu_ops, distinct_taps, cpu_cfg, gpu_cfg, gtune)) {
             return false;
         }
         return true;
@@ -780,7 +776,7 @@ bool should_inline_producer(const PlacementState &state,
 
     if (is_pure_input_boundary_wrapper(dag, node, alu_ops, (std::max)(24, gtune.max_inlined_ast_ops / 2))) {
         if (should_stage_wrapper_edge_panel(
-                state, dag, node, read_sites, alu_ops, distinct_taps, target, cpu_cfg, gpu_cfg, gtune)) {
+                state, dag, node, read_sites, alu_ops, distinct_taps, cpu_cfg, gpu_cfg, gtune)) {
             return false;
         }
         return true;
@@ -1562,7 +1558,7 @@ void place_producer_on_gpu_lattice(PlacementState &state,
         spec.placement = PlacementKind::ComputeRoot;
         populate_node_stage_schedules_and_scopes(
             state, tree, dag, trace, target, hw, cpu_cfg, gpu_cfg, gtune, idx, {});
-        init_root_tile_box(state, dag, tree, target, cpu_cfg, idx);
+        init_root_tile_box(state, dag, tree, cpu_cfg, idx);
         return;
     }
 
@@ -2084,7 +2080,7 @@ void place_producer_on_gpu_lattice(PlacementState &state,
     if (!is_raw_wrap) {
         populate_node_stage_schedules_and_scopes(
             state, tree, dag, trace, target, hw, cpu_cfg, gpu_cfg, gtune, idx, {});
-        init_root_tile_box(state, dag, tree, target, cpu_cfg, idx);
+        init_root_tile_box(state, dag, tree, cpu_cfg, idx);
     }
 }
 
@@ -2155,7 +2151,7 @@ void place_producer_on_cpu_lattice(PlacementState &state,
         spec.placement = PlacementKind::ComputeRoot;
         populate_node_stage_schedules_and_scopes(
             state, tree, dag, trace, target, hw, cpu_cfg, gpu_cfg, gtune, idx, {});
-        init_root_tile_box(state, dag, tree, target, cpu_cfg, idx);
+        init_root_tile_box(state, dag, tree, cpu_cfg, idx);
         return;
     }
 
@@ -2507,7 +2503,7 @@ void place_producer_on_cpu_lattice(PlacementState &state,
     spec.placement = PlacementKind::ComputeRoot;
     populate_node_stage_schedules_and_scopes(
         state, tree, dag, trace, target, hw, cpu_cfg, gpu_cfg, gtune, idx, {});
-    init_root_tile_box(state, dag, tree, target, cpu_cfg, idx);
+    init_root_tile_box(state, dag, tree, cpu_cfg, idx);
 }
 
 // Configures `storage_order` (for gather-read LUTs/grids) and SIMD row alignment on
@@ -2814,7 +2810,7 @@ void apply_placement_and_storage(ScheduleTree &tree,
         state.realized_ast_ops[i] = total_node_alu_ops(dag.nodes[i]);
     }
 
-    initialize_external_subgraph_scopes(state, dag, tree, trace, target, cpu_cfg);
+    initialize_external_subgraph_scopes(state, dag, tree, trace, cpu_cfg);
 
     // Walk subgraph functions in reverse topological order (sinks to sources).
     for (int pos = static_cast<int>(sg.func_indices.size()) - 1; pos >= 0; --pos) {
@@ -2834,7 +2830,7 @@ void apply_placement_and_storage(ScheduleTree &tree,
 
         if (is_extern_func(node)) {
             spec.placement = PlacementKind::ComputeRoot;
-            init_root_tile_box(state, dag, tree, target, cpu_cfg, idx);
+            init_root_tile_box(state, dag, tree, cpu_cfg, idx);
             continue;
         }
 
@@ -2844,7 +2840,7 @@ void apply_placement_and_storage(ScheduleTree &tree,
             spec.placement = PlacementKind::ComputeRoot;
             populate_node_stage_schedules_and_scopes(
                 state, tree, dag, trace, target, hw, cpu_cfg, gpu_cfg, gtune, idx, {});
-            init_root_tile_box(state, dag, tree, target, cpu_cfg, idx);
+            init_root_tile_box(state, dag, tree, cpu_cfg, idx);
 
             // Module 1 (`ScheduleGraph::SelfWrapRoot`): Privatize per-row/per-slice scatter/histogram
             // accumulations (`hist_rows`, `histogram`) into L1 `Stack` (CPU) or `GPUShared` (GPU)
@@ -3067,7 +3063,7 @@ void apply_placement_and_storage(ScheduleTree &tree,
 
         int64_t added_ast_ops = 0;
         if (should_inline_producer(
-                state, dag, node, read_sites, alu_ops, gather_out, target, cpu_cfg, gpu_cfg, gtune, &added_ast_ops)) {
+                state, dag, node, read_sites, alu_ops, gather_out, cpu_cfg, gpu_cfg, gtune, &added_ast_ops)) {
             spec.placement = PlacementKind::ComputeInline;
             for (const auto &[c_idx, _] : read_sites) {
                 if (c_idx >= 0 && static_cast<size_t>(c_idx) < state.realized_ast_ops.size()) {
@@ -3096,7 +3092,7 @@ void apply_placement_and_storage(ScheduleTree &tree,
             spec.placement = PlacementKind::ComputeRoot;
             populate_node_stage_schedules_and_scopes(
                 state, tree, dag, trace, target, hw, cpu_cfg, gpu_cfg, gtune, idx, {});
-            init_root_tile_box(state, dag, tree, target, cpu_cfg, idx);
+            init_root_tile_box(state, dag, tree, cpu_cfg, idx);
             continue;
         }
 
@@ -3136,7 +3132,7 @@ void apply_placement_and_storage(ScheduleTree &tree,
             spec.placement = PlacementKind::ComputeRoot;
             populate_node_stage_schedules_and_scopes(
                 state, tree, dag, trace, target, hw, cpu_cfg, gpu_cfg, gtune, idx, {});
-            init_root_tile_box(state, dag, tree, target, cpu_cfg, idx);
+            init_root_tile_box(state, dag, tree, cpu_cfg, idx);
             continue;
         }
 
@@ -3163,14 +3159,13 @@ void apply_placement_and_storage(ScheduleTree &tree,
         should_hoist_invariant_producer_to_root(
             state, dag, node, common_root_host, outer_box_bytes,
             &prop_outer_box, is_gpu, &est_host_tasks);
-        const bool apron_saturated = should_checkpoint_trapezoid_by_roofline(
-            dag, node, outer_box_bytes, base_box_bytes, est_host_tasks, target, hw, gtune);
+        const bool apron_saturated = should_checkpoint_trapezoid_by_roofline(node, outer_box_bytes, base_box_bytes, est_host_tasks, target, hw, gtune);
 
         if (apron_saturated || gather_out) {
             spec.placement = PlacementKind::ComputeRoot;
             populate_node_stage_schedules_and_scopes(
                 state, tree, dag, trace, target, hw, cpu_cfg, gpu_cfg, gtune, idx, {});
-            init_root_tile_box(state, dag, tree, target, cpu_cfg, idx);
+            init_root_tile_box(state, dag, tree, cpu_cfg, idx);
         } else if (is_gpu) {
             place_producer_on_gpu_lattice(
                 state, tree, dag, trace, target, hw, cpu_cfg, gpu_cfg, gtune,

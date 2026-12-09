@@ -66,11 +66,7 @@ void collect_structural_param_references(const FuncGraphInfo &dag,
 
 void synthesize_fast_path_guards(ScheduleTree &tree,
                                  const FuncGraphInfo &dag,
-                                 const Target &target,
-                                 const HardwareProfile &hw,
                                  const GrammarTuningConfig &gtune) {
-    (void)target;
-    (void)hw;
     if (tree.funcs.empty() || dag.nodes.empty() || gtune.specialize_max_const_extent <= 0) {
         return;
     }

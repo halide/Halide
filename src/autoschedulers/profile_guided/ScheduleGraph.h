@@ -61,7 +61,6 @@ void emit_virtual_stage_nodes_cpp(
     const std::map<std::string, size_t> &name_to_pos,
     const std::vector<std::string> &func_cnames,
     const Target &target,
-    std::set<std::string> &used_identifiers,
     std::ostringstream &body_out,
     const std::function<std::string(const std::string &, const std::string &)> &resolve_hoist_var = {});
 

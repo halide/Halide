@@ -684,17 +684,15 @@ public:
                                 session.subgraph_pools[static_cast<size_t>(peer)].empty()) {
                                 continue;
                             }
-                            const int peer_v1 = transfer_isomorphic_winner_variant(
-                                session.dag, session.subgraphs[static_cast<size_t>(s)], win1,
-                                session.subgraphs[static_cast<size_t>(peer)],
-                                session.subgraph_pools[static_cast<size_t>(peer)]);
+                            const int peer_v1 = transfer_isomorphic_winner_variant(session.subgraphs[static_cast<size_t>(s)], win1,
+                                                                                   session.subgraphs[static_cast<size_t>(peer)],
+                                                                                   session.subgraph_pools[static_cast<size_t>(peer)]);
                             top1_per_sg[static_cast<size_t>(peer)] =
                                 session.subgraph_pools[static_cast<size_t>(peer)]
                                                       [static_cast<size_t>(peer_v1)];
-                            const int peer_v2 = transfer_isomorphic_winner_variant(
-                                session.dag, session.subgraphs[static_cast<size_t>(s)], win2,
-                                session.subgraphs[static_cast<size_t>(peer)],
-                                session.subgraph_pools[static_cast<size_t>(peer)]);
+                            const int peer_v2 = transfer_isomorphic_winner_variant(session.subgraphs[static_cast<size_t>(s)], win2,
+                                                                                   session.subgraphs[static_cast<size_t>(peer)],
+                                                                                   session.subgraph_pools[static_cast<size_t>(peer)]);
                             top2_per_sg[static_cast<size_t>(peer)] =
                                 session.subgraph_pools[static_cast<size_t>(peer)]
                                                       [static_cast<size_t>(peer_v2)];
@@ -1288,7 +1286,7 @@ public:
             emitted, session.dag, session.trace, session.target, hw,
             session.options.tuning.grammar);
         synthesize_fast_path_guards(
-            emitted, session.dag, session.target, hw, session.options.tuning.grammar);
+            emitted, session.dag, session.options.tuning.grammar);
 
         const bool winner_measured =
             std::isfinite(session.best_score_ns) && session.best_score_ns > 0.0;

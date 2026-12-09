@@ -266,7 +266,6 @@ void describe_stage(const FuncNode &node,
         parts.push_back(prefix + "Prefetches " + pf.target_func + " " + std::to_string(pf.offset) +
                         " iteration(s) ahead.");
     }
-    (void)spec;
 }
 
 // Flags a root buffer that a consumer reads through a data-dependent index while needing only a

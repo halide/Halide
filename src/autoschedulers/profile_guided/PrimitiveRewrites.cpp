@@ -327,11 +327,9 @@ bool prim_align_and_order_storage(ScheduleTree &tree,
 
 bool prim_synthesize_guards(ScheduleTree &tree,
                             const FuncGraphInfo &dag,
-                            const Target &target,
-                            const HardwareProfile &hw,
                             const GrammarTuningConfig &gtune) {
     const uint64_t before = tree.structural_hash();
-    synthesize_fast_path_guards(tree, dag, target, hw, gtune);
+    synthesize_fast_path_guards(tree, dag, gtune);
     return tree.structural_hash() != before;
 }
 
