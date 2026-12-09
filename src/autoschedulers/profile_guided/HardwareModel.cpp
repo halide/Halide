@@ -355,7 +355,7 @@ HardwareModel HardwareModel::from_profile(const Target &target,
                                  static_cast<uint64_t>((std::max(8, hw.simd.num_vector_registers) *
                                                         std::max(64, hw.simd.vector_bits)) /
                                                        8);
-        reg.utilization_cap = tuning.pruner.register_unroll_utilization_cap;
+        reg.utilization_cap = tuning.grammar.register_accum_utilization_cap;
         reg.line_or_bank_bytes = 4;
         reg.requires_constant_extents = true;
         tiers.push_back(std::move(reg));

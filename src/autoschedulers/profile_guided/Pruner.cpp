@@ -1320,17 +1320,17 @@ bool evaluate_cpu_l1_working_set(ScheduleTree &candidate,
                                  const SubgraphFootprintPlan &plan,
                                  const HardwareProfile &hw,
                                  std::string *reject_reason,
-                                 const PrunerTuningConfig &ptune) {
+                                 const TuningConfig &tuning) {
     const uint64_t l1d_bytes = hw.cache_hierarchy.l1d_bytes_per_core > 0 ?
                                    hw.cache_hierarchy.l1d_bytes_per_core :
                                    32768ULL;
     const uint64_t l1d_budget =
-        static_cast<uint64_t>(ptune.l1d_utilization_cap * static_cast<double>(l1d_bytes));
+        static_cast<uint64_t>(tuning.grammar.l1d_budget_fraction * static_cast<double>(l1d_bytes));
     const uint64_t thread_stack = hw.core_topology.thread_stack_bytes > 0 ?
                                       hw.core_topology.thread_stack_bytes :
                                       1048576ULL;
     const uint64_t os_stack_limit = (std::max)(uint64_t{4096}, thread_stack / 16ULL);
-    const uint64_t stack_limit = (std::min)({l1d_budget, ptune.stack_hard_cap_bytes, os_stack_limit});
+    const uint64_t stack_limit = (std::min)({l1d_budget, tuning.pruner.stack_hard_cap_bytes, os_stack_limit});
 
     for (int f_idx : sg.func_indices) {
         const FuncNode &node = dag.nodes[f_idx];
@@ -1412,11 +1412,11 @@ bool evaluate_l1_and_gpu_shared(ScheduleTree &candidate,
                                 const HardwareProfile &hw,
                                 bool is_gpu,
                                 std::string *reject_reason,
-                                const PrunerTuningConfig &ptune) {
+                                const TuningConfig &tuning) {
     if (is_gpu) {
         return evaluate_gpu_shared_working_set(candidate, dag, sg, plan, hw, reject_reason);
     }
-    return evaluate_cpu_l1_working_set(candidate, dag, sg, plan, hw, reject_reason, ptune);
+    return evaluate_cpu_l1_working_set(candidate, dag, sg, plan, hw, reject_reason, tuning);
 }
 
 // Estimates the product of outer parallel (CPU) or `GPUBlock` (GPU) loop trip counts on
@@ -1530,7 +1530,7 @@ bool evaluate_l2_and_memory_limit(ScheduleTree &candidate,
                                   bool is_gpu,
                                   uint64_t memory_limit_bytes,
                                   std::string *reject_reason,
-                                  const PrunerTuningConfig &ptune) {
+                                  const TuningConfig &tuning) {
     const int smt = (std::max)(1, hw.core_topology.smt_threads_per_core);
     const int cluster_cores = hw.cache_hierarchy.l2_shared_across_cluster ?
                                   (std::max)(1, hw.cache_hierarchy.cores_per_l2_cluster) :
@@ -1540,9 +1540,9 @@ bool evaluate_l2_and_memory_limit(ScheduleTree &candidate,
                                      hw.cache_hierarchy.l2_bytes_per_core :
                                      1048576ULL;
     const double effective_sharers =
-        static_cast<double>(cluster_cores) * (smt > 1 ? ptune.l2_smt_contention_factor : 1.0);
+        static_cast<double>(cluster_cores) * (smt > 1 ? tuning.grammar.l2_smt_sharer_factor : 1.0);
     const uint64_t l2_budget_per_thread = (std::max)(uint64_t{1},
-                                                     static_cast<uint64_t>((ptune.l2_utilization_cap * static_cast<double>(l2_capacity)) /
+                                                     static_cast<uint64_t>((tuning.grammar.l2_budget_fraction * static_cast<double>(l2_capacity)) /
                                                                            (std::max)(1e-3, effective_sharers)));
 
     SubgraphL2Accounting acc = accumulate_subgraph_l2_footprints(candidate, dag, sg, plan, is_gpu);
@@ -2349,7 +2349,7 @@ bool check_stage_register_unroll_cap(const FuncGraphInfo &dag,
                                      int tuple_elems,
                                      int64_t inlined_loads,
                                      int available_regs,
-                                     const PrunerTuningConfig &ptune,
+                                     const TuningConfig &tuning,
                                      std::string *reject_reason) {
     const bool is_assoc_fma_reduction =
         (s < node.stages.size() && !node.stages[s].rvars.empty() &&
@@ -2383,9 +2383,9 @@ bool check_stage_register_unroll_cap(const FuncGraphInfo &dag,
     const int live_vectors_per_iter = std::clamp(base_live_ssa, 2, (std::min)(8, max_simultaneous));
 
     const StageUnrollFactors uf = compute_stage_unroll_factors(node, spec, s);
-    const int reg_budget = (std::max)(2, static_cast<int>(std::floor(ptune.register_total_utilization_cap *
+    const int reg_budget = (std::max)(2, static_cast<int>(std::floor(tuning.pruner.register_total_utilization_cap *
                                                                      static_cast<double>(available_regs))));
-    int max_unroll = (std::max)(1, static_cast<int>(std::floor(ptune.register_unroll_utilization_cap *
+    int max_unroll = (std::max)(1, static_cast<int>(std::floor(tuning.grammar.register_accum_utilization_cap *
                                                                static_cast<double>(available_regs) /
                                                                static_cast<double>(live_vectors_per_iter))));
     int total_live_regs =
@@ -2412,7 +2412,7 @@ bool check_stage_register_unroll_cap(const FuncGraphInfo &dag,
         return false;
     }
 
-    const int max_rvar_unroll = (std::max)(ptune.max_rvar_unroll, max_unroll * 4);
+    const int max_rvar_unroll = (std::max)(tuning.pruner.max_rvar_unroll, max_unroll * 4);
     if (uf.rvar_unroll > max_rvar_unroll) {
         std::ostringstream oss;
         oss << "Rule 4 (RDom unroll cap): Func '" << node.name
@@ -2431,7 +2431,7 @@ bool evaluate_register_unroll_cap(const ScheduleTree &candidate,
                                   const HardwareProfile &hw,
                                   bool is_gpu,
                                   std::string *reject_reason,
-                                  const PrunerTuningConfig &ptune) {
+                                  const TuningConfig &tuning) {
     const int cpu_vec_regs = (std::max)(1, hw.simd.num_vector_registers);
     const int gpu_thread_regs = hw.gpu.max_registers_per_thread > 0 ?
                                     (std::min)(96, hw.gpu.max_registers_per_thread) :
@@ -2450,7 +2450,7 @@ bool evaluate_register_unroll_cap(const ScheduleTree &candidate,
         const size_t num_stages = (std::max)(size_t{1}, node.stages.size());
         for (size_t s = 0; s < num_stages; ++s) {
             if (!check_stage_register_unroll_cap(
-                    dag, node, *spec, s, tuple_elems, inlined_loads, available_regs, ptune, reject_reason)) {
+                    dag, node, *spec, s, tuple_elems, inlined_loads, available_regs, tuning, reject_reason)) {
                 return false;
             }
         }
@@ -3224,9 +3224,9 @@ PruneDecision evaluate_and_prune_subgraph(ScheduleTree &candidate,
     std::string r1_reason;
     std::string r2_reason;
     const bool r1_ok = evaluate_l1_and_gpu_shared(
-        candidate, dag, *sg, plan, hw, is_gpu, &r1_reason, ptune);
+        candidate, dag, *sg, plan, hw, is_gpu, &r1_reason, tuning);
     const bool r2_ok = evaluate_l2_and_memory_limit(
-        candidate, dag, *sg, plan, hw, is_gpu, memory_limit_bytes, &r2_reason, ptune);
+        candidate, dag, *sg, plan, hw, is_gpu, memory_limit_bytes, &r2_reason, tuning);
     annotate_subgraph_tlb_pages(candidate, dag, *sg, plan, page_sz);
     evaluate_roofline_lower_bound(
         candidate, dag, trace, *sg, plan, hw, is_gpu, &decision.roofline_lower_bound_ns, ptune);
@@ -3250,16 +3250,16 @@ PruneDecision evaluate_and_prune_subgraph(ScheduleTree &candidate,
 
     if (decision.repaired_tlb) {
         if (!evaluate_l1_and_gpu_shared(candidate, dag, *sg, plan, hw, is_gpu,
-                                        &decision.reject_reason, ptune) ||
+                                        &decision.reject_reason, tuning) ||
             !evaluate_l2_and_memory_limit(candidate, dag, *sg, plan, hw, is_gpu,
-                                          memory_limit_bytes, &decision.reject_reason, ptune)) {
+                                          memory_limit_bytes, &decision.reject_reason, tuning)) {
             decision.feasible = false;
             return decision;
         }
     }
 
     if (!evaluate_register_unroll_cap(candidate, dag, *sg, hw, is_gpu,
-                                      &decision.reject_reason, ptune)) {
+                                      &decision.reject_reason, tuning)) {
         decision.feasible = false;
         return decision;
     }

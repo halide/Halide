@@ -136,11 +136,7 @@ void visit(GrammarTuningConfig &c, V &&v) {
 
 template<typename V>
 void visit(PrunerTuningConfig &c, V &&v) {
-    v("l1d_utilization_cap", c.l1d_utilization_cap, Positive{});
-    v("l2_utilization_cap", c.l2_utilization_cap, Positive{});
-    v("l2_smt_contention_factor", c.l2_smt_contention_factor, Positive{});
     v("tlb_utilization_cap", c.tlb_utilization_cap, Positive{});
-    v("register_unroll_utilization_cap", c.register_unroll_utilization_cap, Positive{});
     v("register_total_utilization_cap", c.register_total_utilization_cap, Positive{});
     v("max_rvar_unroll", c.max_rvar_unroll, 1);
     v("stack_hard_cap_bytes", c.stack_hard_cap_bytes, uint64_t{1024});
@@ -273,6 +269,50 @@ public:
     }
 };
 
+// Pruner key names that were merged into identical grammar knobs. They are still accepted
+// (the grammar key wins when both are set) and will be removed in a later release.
+struct DeprecatedAlias {
+    const char *section;
+    const char *key;
+    const char *grammar_key;
+    double GrammarTuningConfig::*field;
+};
+
+constexpr DeprecatedAlias kDeprecatedAliases[] = {
+    {"pruner", "l1d_utilization_cap", "l1d_budget_fraction", &GrammarTuningConfig::l1d_budget_fraction},
+    {"pruner", "l2_utilization_cap", "l2_budget_fraction", &GrammarTuningConfig::l2_budget_fraction},
+    {"pruner", "l2_smt_contention_factor", "l2_smt_sharer_factor", &GrammarTuningConfig::l2_smt_sharer_factor},
+    {"pruner", "register_unroll_utilization_cap", "register_accum_utilization_cap",
+     &GrammarTuningConfig::register_accum_utilization_cap},
+};
+
+bool is_deprecated_alias(const std::string &section, const std::string &key) {
+    for (const DeprecatedAlias &a : kDeprecatedAliases) {
+        if (section == a.section && key == a.key) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void apply_deprecated_aliases(const std::map<std::string, JsonValue> &root, GrammarTuningConfig *grammar) {
+    const auto *grammar_obj = json_find_object(root, "grammar", kLabel);
+    for (const DeprecatedAlias &a : kDeprecatedAliases) {
+        const auto *obj = json_find_object(root, a.section, kLabel);
+        if (obj == nullptr || obj->count(a.key) == 0) {
+            continue;
+        }
+        if (grammar_obj != nullptr && grammar_obj->count(a.grammar_key) != 0) {
+            aslog(1) << "ProfileGuided: ignoring deprecated " << kLabel << " key '" << a.section << "." << a.key
+                     << "' because 'grammar." << a.grammar_key << "' is set\n";
+            continue;
+        }
+        aslog(1) << "ProfileGuided: " << kLabel << " key '" << a.section << "." << a.key
+                 << "' is deprecated; use 'grammar." << a.grammar_key << "'\n";
+        json_read_positive_double(*obj, a.section, a.key, &(grammar->*a.field), kLabel);
+    }
+}
+
 // Logs keys in `root` that `TuningConfig::to_json()` never emits; they are ignored.
 void log_unknown_keys(const std::map<std::string, JsonValue> &root) {
     static const JsonValue schema = JsonParser(TuningConfig{}.to_json(), kLabel).parse_root_object();
@@ -286,7 +326,7 @@ void log_unknown_keys(const std::map<std::string, JsonValue> &root) {
             continue;
         }
         for (const auto &kv : value.object_val) {
-            if (known->second.object_val.count(kv.first) == 0) {
+            if (known->second.object_val.count(kv.first) == 0 && !is_deprecated_alias(section, kv.first)) {
                 aslog(1) << "ProfileGuided: ignoring unknown " << kLabel << " key '" << section << "."
                          << kv.first << "'\n";
             }
@@ -320,6 +360,7 @@ TuningConfig TuningConfig::parse_json(const std::string &json_str) {
             visit(section, FieldReader{*obj, name});
         }
     });
+    apply_deprecated_aliases(root, &cfg.grammar);
     return cfg;
 }
 

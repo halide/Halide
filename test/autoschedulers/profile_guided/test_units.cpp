@@ -158,7 +158,11 @@ bool test_sha256_and_json() {
     PGAS_CHECK(custom_cfg.func_graph.default_spatial_extent == 1024);
     PGAS_CHECK(custom_cfg.grammar.max_inlined_ast_ops == 80);
     PGAS_CHECK(custom_cfg.grammar.max_splits_per_axis == 8);
-    PGAS_CHECK(std::abs(custom_cfg.pruner.l1d_utilization_cap - 0.80) < 1e-9);
+    // Deprecated pruner alias of grammar.l1d_budget_fraction; the grammar key wins when both are set.
+    PGAS_CHECK(std::abs(custom_cfg.grammar.l1d_budget_fraction - 0.80) < 1e-9);
+    const TuningConfig both_cfg = TuningConfig::parse_json(
+        R"({"grammar": {"l2_budget_fraction": 0.7}, "pruner": {"l2_utilization_cap": 0.5}})");
+    PGAS_CHECK(std::abs(both_cfg.grammar.l2_budget_fraction - 0.7) < 1e-9);
     PGAS_CHECK(std::abs(custom_cfg.search.nnls_ridge_lambda - 2.5) < 1e-9);
     PGAS_CHECK(std::abs(custom_cfg.search.cegar_low_utilization_ratio - 0.60) < 1e-9);
 
@@ -415,7 +419,7 @@ bool test_func_graph_tracer_grammar_pruner_and_cache() {
     std::string key2 = compute_cache_key(p, target, hw, opts);
     PGAS_CHECK(key1 == key2 && key1.size() == 64);
     Options tweaked_opts = opts;
-    tweaked_opts.tuning.pruner.l1d_utilization_cap = 0.60;
+    tweaked_opts.tuning.grammar.l1d_budget_fraction = 0.60;
     std::string key3 = compute_cache_key(p, target, hw, tweaked_opts);
     PGAS_CHECK(key3 != key1);
     // Equivalent target spellings (bare features vs. with their implied features) share a key.

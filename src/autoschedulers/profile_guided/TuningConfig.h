@@ -42,6 +42,7 @@ struct GrammarTuningConfig {
     int max_vector_multiple = 8;
     int max_splits_per_axis = 6;
     double parallel_deficit_core_mult = 2.0;
+    // Cache capacity fractions shared by tiling/placement and the Pruner's capacity checks.
     double l1d_budget_fraction = 0.75;
     double l2_budget_fraction = 0.85;
     double l2_smt_sharer_factor = 1.25;
@@ -58,6 +59,8 @@ struct GrammarTuningConfig {
     // Reduction RVar fusion, variance commutation & 2D/3D register-blocked micro-kernel bounds
     double rvar_fusion_max_recompute_ratio = 1.50;
     int rvar_stage_chunk_size = 16;
+    // Fraction of vector registers available to accumulators and unrolled live values (also
+    // the Pruner's register unroll cap).
     double register_accum_utilization_cap = 0.75;
     int max_register_tile_dim = 8;
     int small_rvar_unroll_max_extent = 8;
@@ -95,11 +98,8 @@ struct GrammarTuningConfig {
 
 struct PrunerTuningConfig {
     // Hard physical hardware capacity & live-SSA register feasibility bounds
-    double l1d_utilization_cap = 0.75;
-    double l2_utilization_cap = 0.85;
-    double l2_smt_contention_factor = 1.25;
+    // L1D/L2/register unroll caps live in GrammarTuningConfig (l1d_budget_fraction, ...).
     double tlb_utilization_cap = 0.80;
-    double register_unroll_utilization_cap = 0.75;
     double register_total_utilization_cap = 0.85;
     int max_rvar_unroll = 64;
     uint64_t stack_hard_cap_bytes = 32768;
