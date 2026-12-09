@@ -3266,6 +3266,19 @@ bool test_schedule_explainer() {
     PGAS_CHECK(contains(gpu_r, "Check: 48 threads per block is not a multiple of the 32-thread warp."));
     PGAS_CHECK(contains(gpu_tree.find_func("ex_table")->reason, "At root: 1024x512x8 float32 (16.0 MB, in GPU memory)"));
     PGAS_CHECK(gpu_tree.find_func("ex_table")->reason.find("last-level cache") == std::string::npos);
+
+    // Storage explanations follow what lowering applies: outputs keep their memory type, register
+    // caps apply only on CUDA, and `StoreInTile` places a buffer in tile registers.
+    ScheduleTree storage_tree = make_tree(64, 8);
+    FuncScheduleSpec *storage_out = storage_tree.find_func("ex_out");
+    storage_out->memory_type = MemoryType::Stack;
+    storage_out->gpu_max_registers = 64;
+    FuncScheduleSpec *storage_table = storage_tree.find_func("ex_table");
+    storage_table->target_directives.push_back({TargetDirectiveKind::StoreInTile, "", 0});
+    explain_schedule(storage_tree, dag, cpu_t, hw);
+    PGAS_CHECK(storage_out->reason.find("Kept on the stack") == std::string::npos);
+    PGAS_CHECK(storage_out->reason.find("registers per thread") == std::string::npos);
+    PGAS_CHECK(contains(storage_table->reason, "Held in hardware matrix tile registers."));
     return true;
 }
 

@@ -2,6 +2,7 @@
 
 #include "HardwareModel.h"
 #include "Helpers.h"
+#include "ScheduleIRUtils.h"
 #include "ScheduleState.h"
 
 #include <algorithm>
@@ -338,6 +339,7 @@ std::string explain_func(const FuncNode &node,
                          const FuncScheduleSpec &spec,
                          const ScheduleTree &tree,
                          const FuncGraphInfo &dag,
+                         const Target &target,
                          const HardwareModel &hw_model,
                          const DecisionLog *log) {
     std::vector<std::string> parts;
@@ -415,13 +417,36 @@ std::string explain_func(const FuncNode &node,
         }
     }
 
-    if (const char *m = memory_phrase(spec.memory_type)) {
-        parts.emplace_back(m);
+    // Storage directives are described only when `ScheduleTree::apply_to_pipeline` applies them:
+    // dims must exist, and outputs keep their memory type and alignment.
+    const std::vector<std::string> storage_args = get_pure_storage_args(node);
+    auto has_storage_dim = [&](const std::string &v) {
+        return std::any_of(storage_args.begin(), storage_args.end(),
+                           [&](const std::string &a) { return dim_name_matches(a, v); });
+    };
+    if (!node.is_output) {
+        MemoryType mem = spec.memory_type;
+        for (const TargetDirective &td : spec.target_directives) {
+            if (mem == MemoryType::Auto && td.kind == TargetDirectiveKind::StoreInTile) {
+                mem = MemoryType::Tile;
+            }
+        }
+        if (const char *m = memory_phrase(mem)) {
+            parts.emplace_back(m);
+        }
     }
-    if (!spec.storage_order.empty()) {
-        parts.push_back("Storage order (" + join(spec.storage_order, ", ") + "), innermost first.");
+    std::vector<std::string> storage_order;
+    for (const std::string &v : spec.storage_order) {
+        if (!v.empty() && has_storage_dim(v) &&
+            std::find(storage_order.begin(), storage_order.end(), v) == storage_order.end()) {
+            storage_order.push_back(v);
+        }
     }
-    if (spec.align_modulus > 1 && !spec.align_dim_var.empty()) {
+    if (spec.storage_order.size() >= 2 && storage_order.size() >= 2) {
+        parts.push_back("Storage order (" + join(storage_order, ", ") + "), innermost first.");
+    }
+    if (!node.is_output && spec.align_modulus > 1 && !spec.align_dim_var.empty() &&
+        has_storage_dim(spec.align_dim_var)) {
         parts.push_back("Storage along " + spec.align_dim_var + " padded to a multiple of " +
                         std::to_string(spec.align_modulus) + ".");
     }
@@ -471,12 +496,13 @@ std::string explain_func(const FuncNode &node,
         if (td.kind == TargetDirectiveKind::CUDAMaxRegisters && td.int_value > 0) {
             eff_max_regs = td.int_value;
         } else if (td.kind == TargetDirectiveKind::VNNISplitStorage && td.int_value >= 2 &&
-                   !td.var_name.empty()) {
+                   !td.var_name.empty() && !node.is_output && storage_args.size() >= 2 &&
+                   has_storage_dim(td.var_name)) {
             parts.push_back("Storage along " + td.var_name + " packed into " +
                             std::to_string(td.int_value) + "-element VNNI/AMX blocks.");
         }
     }
-    if (eff_max_regs > 0) {
+    if (eff_max_regs > 0 && target.has_feature(Target::CUDA)) {
         parts.push_back("Capped at " + std::to_string(eff_max_regs) +
                         " registers per thread to fit more threads on each SM.");
     }
@@ -510,7 +536,7 @@ void explain_schedule(ScheduleTree &tree,
             spec.reason.clear();
             continue;
         }
-        spec.reason = explain_func(*node, spec, tree, dag, hw_model, log);
+        spec.reason = explain_func(*node, spec, tree, dag, target, hw_model, log);
     }
 }
 
