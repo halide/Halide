@@ -1,12 +1,12 @@
 #include "GroupEval.h"
 
+#include "HardwareModel.h"
 #include "Helpers.h"
 #include "JsonParser.h"
 #include "Legality.h"
 #include "RecomputeOrStore.h"
 #include "Reduction.h"
 #include "SandboxedRunner.h"
-#include "Tactics.h"
 #include "Tiling.h"
 #include "WorkModel.h"
 
@@ -787,17 +787,6 @@ bool measure_group_profile_metrics(const Pipeline &pipeline,
         }
     }
     return true;
-}
-
-std::vector<ScheduleTree> generate_group_structural_candidates(const FuncGraphInfo &dag,
-                                                               const TraceReport *trace,
-                                                               const ScheduleTree &base_tree,
-                                                               const Target &target,
-                                                               const HardwareProfile &hw,
-                                                               const TuningConfig &tuning) {
-    const HardwareModel hw_model = HardwareModel::from_profile(target, hw, tuning);
-    const TacticalContext ctx{dag, trace, target, hw_model, tuning, nullptr};
-    return TacticRegistry::default_registry().propose_candidates(ctx, base_tree);
 }
 
 }  // namespace ProfileGuided

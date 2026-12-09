@@ -45,24 +45,6 @@ int transfer_isomorphic_winner_variant(const FuncGraphInfo &dag,
                                        const Subgraph &peer_sg,
                                        const std::vector<ScheduleTree> &peer_pool);
 
-// Computes two-rung Asynchronous Successive Halving (ASHA) budgets and candidate counts:
-//   - Rung 1 screens up to `rung1_count` diverse candidates with minimal warmup/epochs (`1/1`),
-//   - Rung 2 promotes the top `ceil(rung1_count / eta)` empirical survivors for calibrated
-//     multi-epoch profiling.
-struct ASHABudgetPlan {
-    int rung1_candidates = 12;
-    int rung2_survivors = 4;
-    int rung1_profile_runs = 1;
-    int rung1_warmup_runs = 1;
-    double rung1_budget_fraction = 0.55;
-};
-
-ASHABudgetPlan plan_asha_rungs(int pool_size,
-                               int requested_candidates,
-                               int base_profile_runs,
-                               int base_warmup_runs,
-                               double available_sec);
-
 }  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal

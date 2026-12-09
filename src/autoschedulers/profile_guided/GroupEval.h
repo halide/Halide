@@ -107,18 +107,6 @@ bool measure_group_profile_metrics(const Pipeline &pipeline,
                                    std::map<std::string, FuncProfileMetrics> &out_metrics,
                                    DecisionLog *dlog = nullptr);
 
-// Generates legalized Group-and-Measure structural neighbor schedules from `base_tree`:
-//   1. Pairwise producer->consumer group merges (`Inline`, tile `ComputeAt` / `GPUShared`, and
-//      CPU monotonic `StoreAtComputeAt` sliding windows) ordered by intermediate boundary bytes,
-//   2. Per-edge data-dependent gather `SplitCone` (`clone_in`) decompositions (`local_laplacian`),
-//   3. 4D `(x, y, z, c)` slice-dimension pyramid hoisting (`lens_blur`).
-std::vector<ScheduleTree> generate_group_structural_candidates(const FuncGraphInfo &dag,
-                                                               const TraceReport *trace,
-                                                               const ScheduleTree &base_tree,
-                                                               const Target &target,
-                                                               const HardwareProfile &hw,
-                                                               const TuningConfig &tuning);
-
 // Bytes allocated per call for group sink `sink_index` when it is an intermediate (0 for outputs):
 // the region the schedule computes, including RoundUp tails.
 int64_t intermediate_sink_bytes(const FuncGraphInfo &dag, const ScheduleTree &tree, int sink_index);

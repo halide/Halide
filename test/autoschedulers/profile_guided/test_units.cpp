@@ -1929,8 +1929,6 @@ bool test_v2_five_modular_pillars() {
         Subgraph sg1{1, {na2->topo_index}, {na2->topo_index}, {na1->topo_index}};
         auto groups = build_subgraph_isomorphism_groups(iso_dag, {sg0, sg1}, cpu_hw);
         PGAS_CHECK(groups.size() == 1 && groups[0].member_subgraphs.size() == 2);
-        ASHABudgetPlan asha = plan_asha_rungs(24, 9, 5, 2, 12.0);
-        PGAS_CHECK(asha.rung1_candidates == 9 && asha.rung2_survivors >= 3 && asha.rung1_profile_runs == 1);
     }
 
     return true;
@@ -3879,7 +3877,13 @@ bool test_group_search_and_gpu_additivity() {
     const HardwareProfile cpu_hw = HardwareProfile::probe_for_target(host_t);
 
     // 2. Per-edge gather `SplitCone` (`local_laplacian` pattern) + 4D `(z, c)` slice-pyramid hoisting
-    //    (`lens_blur` pattern) in `generate_group_structural_candidates`.
+    //    (`lens_blur` pattern) among the default tactic registry's candidates.
+    const TuningConfig default_tuning;
+    const HardwareModel cpu_hm = HardwareModel::from_profile(host_t, cpu_hw, default_tuning);
+    auto propose_group_candidates = [&](const FuncGraphInfo &fg, const ScheduleTree &base) {
+        return TacticRegistry::default_registry().propose_candidates(
+            TacticalContext{fg, nullptr, host_t, cpu_hm, default_tuning, nullptr}, base);
+    };
     {
         Var x("x"), y("y"), k("k");
         ImageParam in_ll(Float(32), 2, "gs_ll_in");
@@ -3908,7 +3912,7 @@ bool test_group_search_and_gpu_additivity() {
         const FuncGraphInfo fg_ll = analyze_func_graph(p_ll, host_t, cpu_hw);
         ScheduleTree root_ll = generate_baseline_schedule(fg_ll, host_t, cpu_hw);
         const std::vector<ScheduleTree> moves_ll =
-            generate_group_structural_candidates(fg_ll, nullptr, root_ll, host_t, cpu_hw, TuningConfig{});
+            propose_group_candidates(fg_ll, root_ll);
         bool saw_gather_split_cone = false;
         for (const ScheduleTree &mv : moves_ll) {
             const FuncScheduleSpec *gs = mv.find_func(g0.name());
@@ -3946,7 +3950,7 @@ bool test_group_search_and_gpu_additivity() {
             all_root_lb.funcs.push_back(build_safe_root_func_spec(fn, nullptr, host_t, cpu_hw));
         }
         const std::vector<ScheduleTree> moves_lb =
-            generate_group_structural_candidates(fg_lb, nullptr, all_root_lb, host_t, cpu_hw, TuningConfig{});
+            propose_group_candidates(fg_lb, all_root_lb);
         bool saw_zc_hoist = false;
         for (const ScheduleTree &mv : moves_lb) {
             const FuncScheduleSpec *p1s = mv.find_func(p1.name());

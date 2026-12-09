@@ -206,21 +206,6 @@ int transfer_isomorphic_winner_variant(const FuncGraphInfo &dag,
     return best_idx;
 }
 
-ASHABudgetPlan plan_asha_rungs(int pool_size,
-                               int requested_candidates,
-                               int base_profile_runs,
-                               int base_warmup_runs,
-                               double available_sec) {
-    ASHABudgetPlan plan;
-    const int cap = (std::max)(1, (std::min)(pool_size, requested_candidates));
-    plan.rung1_candidates = cap;
-    plan.rung2_survivors = (std::max)(2, (std::min)(cap, (cap + 2) / 3));
-    plan.rung1_profile_runs = (available_sec < 18.0) ? 1 : (std::min)(2, (std::max)(1, base_profile_runs));
-    plan.rung1_warmup_runs = (std::min)(1, (std::max)(0, base_warmup_runs));
-    plan.rung1_budget_fraction = (available_sec >= 14.0) ? 0.65 : 0.85;
-    return plan;
-}
-
 }  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal
