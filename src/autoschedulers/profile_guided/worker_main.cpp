@@ -732,6 +732,7 @@ int run_serve_loop() {
                 auto entry = std::move(*it);
                 loaded.erase(it);
                 loaded.push_front(std::move(entry));
+                load_error.clear();
                 channel.send("LOADED", frame.id);
                 continue;
             }
@@ -742,6 +743,9 @@ int run_serve_loop() {
                 }
                 load_error.clear();
                 channel.send("LOADED", frame.id);
+            } catch (const Halide::Error &e) {
+                load_error = e.what();
+                channel.send("LOADFAIL", frame.id, load_error);
             } catch (const std::exception &e) {
                 load_error = e.what();
                 channel.send("LOADFAIL", frame.id, load_error);
@@ -764,6 +768,8 @@ int run_serve_loop() {
             } catch (const std::bad_alloc &) {
                 res.out_of_memory = true;
                 res.error_message = "std::bad_alloc in halide_profile_guided_worker";
+            } catch (const Halide::Error &e) {
+                res.error_message = e.what();
             } catch (const std::exception &e) {
                 res.error_message = e.what();
             } catch (...) {

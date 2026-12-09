@@ -226,7 +226,9 @@ PreparedSeedState prepare_lifted_seed_and_freeze_cold_stages(const Pipeline &pip
                 target, hw, options.tuning.grammar);
 
             if (can_execute_target_locally(target) || !options.exec_hook.empty()) {
-                const double seed_timeout = (std::min)(15.0, (std::max)(3.0, timer.remaining_sec() * 0.25));
+                // Two evaluations follow, so neither may take more than half of what remains.
+                const double seed_timeout = (std::min)(timer.remaining_sec() * 0.5,
+                                                       (std::min)(15.0, (std::max)(3.0, timer.remaining_sec() * 0.25)));
                 CandidateRunResult prof_res = evaluate_candidate(
                     pipeline, *state.working_seed, dag, target, hw, options,
                     /*collect_profile_counters=*/true, seed_timeout);

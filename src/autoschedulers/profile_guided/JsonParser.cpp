@@ -510,6 +510,39 @@ bool json_read_int(const std::map<std::string, JsonValue> &obj,
     return true;
 }
 
+bool json_read_int64(const std::map<std::string, JsonValue> &obj,
+                     const char *section,
+                     const char *key,
+                     int64_t min_val,
+                     int64_t *out,
+                     const char *context_label) {
+    auto it = obj.find(key);
+    if (it == obj.end()) {
+        return false;
+    }
+    const JsonValue &v = it->second;
+    user_assert(v.type == JsonType::Number)
+        << "ProfileGuided: " << context_label << " field '" << qualify_field(section, key)
+        << "' must be an integer\n";
+
+    int64_t parsed = 0;
+    if (v.has_int) {
+        parsed = v.int_val;
+    } else {
+        const double d = v.num_val;
+        constexpr double kMaxExactDouble = 9007199254740992.0;  // 2^53
+        user_assert(std::isfinite(d) && std::floor(d) == d && std::abs(d) <= kMaxExactDouble)
+            << "ProfileGuided: " << context_label << " field '" << qualify_field(section, key)
+            << "' must be an exact integer within 64-bit range\n";
+        parsed = static_cast<int64_t>(d);
+    }
+    user_assert(parsed >= min_val)
+        << "ProfileGuided: " << context_label << " field '" << qualify_field(section, key)
+        << "' must be >= " << min_val << " (got " << parsed << ")\n";
+    *out = parsed;
+    return true;
+}
+
 bool json_read_uint64(const std::map<std::string, JsonValue> &obj,
                       const char *section,
                       const char *key,

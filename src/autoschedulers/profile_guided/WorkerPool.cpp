@@ -1,5 +1,6 @@
 #include "WorkerPool.h"
 
+#include "ASLog.h"
 #include "WorkerProtocol.h"
 
 #include <algorithm>
@@ -31,6 +32,11 @@
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <crt_externs.h>
+#else
+extern char **environ;
+#endif
 #endif
 
 namespace Halide {
@@ -75,6 +81,11 @@ public:
         HANDLE in_read = nullptr, in_write = nullptr, out_read = nullptr, out_write = nullptr;
         if (!CreatePipe(&in_read, &in_write, &sa, 0) || !CreatePipe(&out_read, &out_write, &sa, 0)) {
             *error = "CreatePipe failed (Win32 error " + std::to_string(GetLastError()) + ")";
+            for (HANDLE h : {in_read, in_write, out_read, out_write}) {
+                if (h != nullptr) {
+                    CloseHandle(h);
+                }
+            }
             return false;
         }
         SetHandleInformation(in_write, HANDLE_FLAG_INHERIT, 0);
@@ -138,7 +149,10 @@ public:
                                static_cast<uint64_t>((std::numeric_limits<SIZE_T>::max)())));
             }
             SetInformationJobObject(job_, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli));
-            AssignProcessToJobObject(job_, pi.hProcess);
+            if (!AssignProcessToJobObject(job_, pi.hProcess)) {
+                aslog(1) << "ProfileGuided: AssignProcessToJobObject failed for worker (Win32 error "
+                         << GetLastError() << "); its memory limit is not enforced.\n";
+            }
         }
         proc_ = pi.hProcess;
         ResumeThread(pi.hThread);
@@ -218,6 +232,15 @@ private:
 
 #else  // POSIX
 
+// Shared libraries on macOS cannot reference `environ` directly.
+char **host_environ() {
+#ifdef __APPLE__
+    return *_NSGetEnviron();
+#else
+    return environ;
+#endif
+}
+
 class ChildProcess {
 public:
     ~ChildProcess() {
@@ -230,11 +253,36 @@ public:
     }
 
     bool spawn(const std::string &bin, uint64_t memory_limit_bytes, std::string *error) {
+        // Build the child's environment before forking: only async-signal-safe calls may run
+        // between fork() and exec() in a multithreaded host.
+        std::vector<std::string> env_strings;
+        for (char **e = host_environ(); e != nullptr && *e != nullptr; ++e) {
+            if (std::strncmp(*e, "PGAS_PARENT_PID=", 16) != 0) {
+                env_strings.emplace_back(*e);
+            }
+        }
+        env_strings.push_back("PGAS_PARENT_PID=" + std::to_string(getpid()));
+        std::vector<char *> envp;
+        envp.reserve(env_strings.size() + 1);
+        for (std::string &s : env_strings) {
+            envp.push_back(s.data());
+        }
+        envp.push_back(nullptr);
+        char *argv_exec[] = {const_cast<char *>(bin.c_str()), const_cast<char *>("--serve"), nullptr};
+
         // A socket pair (rather than pipes) lets writes to a dead child fail with EPIPE instead of
         // raising SIGPIPE in the host process.
         int in_fds[2] = {-1, -1}, out_fds[2] = {-1, -1};
+        auto close_all = [&]() {
+            for (int fd : {in_fds[0], in_fds[1], out_fds[0], out_fds[1]}) {
+                if (fd >= 0) {
+                    close(fd);
+                }
+            }
+        };
         if (socketpair(AF_UNIX, SOCK_STREAM, 0, in_fds) != 0 || socketpair(AF_UNIX, SOCK_STREAM, 0, out_fds) != 0) {
             *error = std::string("socketpair() failed: ") + std::strerror(errno);
+            close_all();
             return false;
         }
         for (int fd : {in_fds[0], in_fds[1], out_fds[0], out_fds[1]}) {
@@ -244,11 +292,10 @@ public:
         int one = 1;
         setsockopt(in_fds[0], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 #endif
-        const pid_t parent_pid = getpid();
-        const std::string parent_pid_str = std::to_string(parent_pid);
         pid_ = fork();
         if (pid_ < 0) {
             *error = std::string("fork() failed: ") + std::strerror(errno);
+            close_all();
             return false;
         }
         if (pid_ == 0) {
@@ -257,7 +304,6 @@ public:
             // kernel SIGHUP+SIGCONT delivery to an orphaned stopped process group terminates cleanly.
             std::signal(SIGHUP, SIG_DFL);
             std::signal(SIGTERM, SIG_DFL);
-            setenv("PGAS_PARENT_PID", parent_pid_str.c_str(), 1);
             struct rlimit core_rl{};
             setrlimit(RLIMIT_CORE, &core_rl);
 #if defined(__linux__) && !defined(HALIDE_INTERNAL_USING_ASAN)
@@ -277,10 +323,13 @@ public:
 #endif
             dup2(in_fds[1], STDIN_FILENO);
             dup2(out_fds[1], STDOUT_FILENO);
-            char *argv_exec[] = {const_cast<char *>(bin.c_str()), const_cast<char *>("--serve"), nullptr};
-            execv(bin.c_str(), argv_exec);
+            execve(bin.c_str(), argv_exec, envp.data());
             _exit(127);
         }
+        // Also set the child's process group from the parent so a SIGSTOP/SIGKILL sent to `-pid_`
+        // reaches it even if the child has not run its own setpgid() yet. Failure (EACCES once the
+        // child has exec'd) is harmless: the child set it itself by then.
+        setpgid(pid_, pid_);
         close(in_fds[1]);
         close(out_fds[1]);
         to_child_ = in_fds[0];

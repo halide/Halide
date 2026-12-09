@@ -165,15 +165,32 @@ double parse_double_val(const std::string &v, double fallback = 0.0) {
 }
 
 // Extracts the raw string/scalar value of `"<key>": <val>` from a flat JSON object, or `std::nullopt` if absent.
+// Only a string token followed by `:` is treated as a key, so a string value that happens to equal `key`
+// is never mistaken for it.
 std::optional<std::string> extract_flat_json_field(const std::string &json, const char *key) {
-    const std::string quoted = std::string("\"") + key + "\"";
-    size_t pos = json.find(quoted);
-    if (pos == std::string::npos) {
-        return std::nullopt;
-    }
-    pos = json.find(':', pos + quoted.size());
-    if (pos == std::string::npos) {
-        return std::nullopt;
+    size_t pos = 0;
+    while (true) {
+        pos = json.find('"', pos);
+        if (pos == std::string::npos) {
+            return std::nullopt;
+        }
+        const size_t token_begin = ++pos;
+        while (pos < json.size() && json[pos] != '"') {
+            pos += (json[pos] == '\\') ? 2 : 1;
+        }
+        if (pos >= json.size()) {
+            return std::nullopt;
+        }
+        const size_t token_end = pos++;
+        size_t after = pos;
+        while (after < json.size() && std::isspace(static_cast<unsigned char>(json[after]))) {
+            ++after;
+        }
+        if (after < json.size() && json[after] == ':' &&
+            json.compare(token_begin, token_end - token_begin, key) == 0) {
+            pos = after;
+            break;
+        }
     }
     ++pos;
     while (pos < json.size() && std::isspace(static_cast<unsigned char>(json[pos]))) {
@@ -2383,12 +2400,18 @@ std::vector<CandidateRunResult> evaluate_candidates_batch(
             pipeline, candidates, 0, dag, target, hw, options,
             collect_profile_counters, isolated_subgraph_id, batch_timer, &results);
         return results;
+    } catch (const Halide::Error &e) {
+        // Includes serialize_pipeline() failing in WITH_SERIALIZATION=OFF builds.
+        aslog(1) << "ProfileGuided: worker batch setup failed (" << e.what() << "); evaluating in process.\n";
+    } catch (const std::exception &e) {
+        aslog(1) << "ProfileGuided: worker batch setup failed (" << e.what() << "); evaluating in process.\n";
     } catch (...) {
-        evaluate_batch_in_process(
-            pipeline, candidates, 0, dag, target, hw, options,
-            collect_profile_counters, isolated_subgraph_id, batch_timer, &results);
-        return results;
+        aslog(1) << "ProfileGuided: worker batch setup failed (unknown exception); evaluating in process.\n";
     }
+    evaluate_batch_in_process(
+        pipeline, candidates, 0, dag, target, hw, options,
+        collect_profile_counters, isolated_subgraph_id, batch_timer, &results);
+    return results;
 }
 
 }  // namespace ProfileGuided

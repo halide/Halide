@@ -258,30 +258,34 @@ double intermediate_alloc_ns_per_byte(const Target &target) {
     }
     // A pointwise uint16 pass over 8 MB costs ~0.15 ms; as an intermediate it costs that plus the
     // allocation, so (producer + consumer) - consumer - producer-into-reused-buffer isolates it.
-    const int w = 1600, h = 2624;
-    Buffer<uint16_t> in(w, h), out(w, h);
-    in.fill(1);
-    ImageParam ip(UInt(16), 2, "pg_alloc_in");
-    ip.set(in);
-    Var x("x"), y("y"), yo("yo"), yi("yi");
-    auto sched = [&](Func f) { f.split(y, yo, yi, 64).parallel(yo).vectorize(x, 16); };
-    Func single("pg_alloc_single"), tmp("pg_alloc_tmp"), pair("pg_alloc_pair");
-    single(x, y) = ip(x, y) + 1;
-    tmp(x, y) = ip(x, y) + 1;
-    pair(x, y) = tmp(x, y) + 1;
-    sched(single);
-    sched(pair);
-    tmp.compute_root();
-    sched(tmp);
-    const Target jit_target = target.without_feature(Target::Profile).without_feature(Target::NoRuntime);
-    single.compile_jit(jit_target);
-    pair.compile_jit(jit_target);
-    Tools::BenchmarkConfig cfg;
-    cfg.min_time = 0.2;
-    const double t_single = Tools::benchmark([&]() { single.realize(out, jit_target); }, cfg).wall_time;
-    const double t_pair = Tools::benchmark([&]() { pair.realize(out, jit_target); }, cfg).wall_time;
-    const double ns_per_byte =
-        (std::max)(0.0, (t_pair - 2.0 * t_single) * 1e9 / (static_cast<double>(w) * h * sizeof(uint16_t)));
+    double ns_per_byte = 0.0;
+    try {
+        const int w = 1600, h = 2624;
+        Buffer<uint16_t> in(w, h), out(w, h);
+        in.fill(1);
+        ImageParam ip(UInt(16), 2, "pg_alloc_in");
+        ip.set(in);
+        Var x("x"), y("y"), yo("yo"), yi("yi");
+        auto sched = [&](Func f) { f.split(y, yo, yi, 64).parallel(yo).vectorize(x, 16); };
+        Func single("pg_alloc_single"), tmp("pg_alloc_tmp"), pair("pg_alloc_pair");
+        single(x, y) = ip(x, y) + 1;
+        tmp(x, y) = ip(x, y) + 1;
+        pair(x, y) = tmp(x, y) + 1;
+        sched(single);
+        sched(pair);
+        tmp.compute_root();
+        sched(tmp);
+        const Target jit_target = target.without_feature(Target::Profile).without_feature(Target::NoRuntime);
+        single.compile_jit(jit_target);
+        pair.compile_jit(jit_target);
+        Tools::BenchmarkConfig cfg;
+        cfg.min_time = 0.2;
+        const double t_single = Tools::benchmark([&]() { single.realize(out, jit_target); }, cfg).wall_time;
+        const double t_pair = Tools::benchmark([&]() { pair.realize(out, jit_target); }, cfg).wall_time;
+        ns_per_byte =
+            (std::max)(0.0, (t_pair - 2.0 * t_single) * 1e9 / (static_cast<double>(w) * h * sizeof(uint16_t)));
+    } catch (...) {
+    }
     cache[key] = ns_per_byte;
     return ns_per_byte;
 }

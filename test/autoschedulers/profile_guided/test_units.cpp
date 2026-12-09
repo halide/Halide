@@ -58,6 +58,23 @@ namespace {
         }                                                                          \
     } while (0)
 
+bool test_specialization_int64_roundtrip() {
+    // `DimSpecializationSpec` bounds are int64 estimates; every emitted value must parse back.
+    ScheduleTree tree;
+    FuncScheduleSpec fs;
+    fs.func_name = "f";
+    fs.specializations.push_back(DimSpecializationSpec{0, -(int64_t{1} << 40), int64_t{3} << 33, 0});
+    fs.specializations.push_back(DimSpecializationSpec{1, -2000000, 7, 0});
+    tree.funcs.push_back(fs);
+    ScheduleTree rt = ScheduleTree::parse_json(tree.to_json());
+    PGAS_CHECK(rt.funcs.size() == 1 && rt.funcs[0].specializations.size() == 2);
+    PGAS_CHECK(rt.funcs[0].specializations[0].min_val == -(int64_t{1} << 40));
+    PGAS_CHECK(rt.funcs[0].specializations[0].extent_val == (int64_t{3} << 33));
+    PGAS_CHECK(rt.funcs[0].specializations[1].min_val == -2000000);
+    PGAS_CHECK(rt.structural_hash() == tree.structural_hash());
+    return true;
+}
+
 bool test_sha256_and_json() {
     PGAS_CHECK(sha256_hex("") ==
                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
@@ -4755,6 +4772,9 @@ bool test_bounds_oracle_and_algebra_firewall() {
 int main() {
     try {
         if (!test_sha256_and_json()) {
+            return 1;
+        }
+        if (!test_specialization_int64_roundtrip()) {
             return 1;
         }
         if (!test_surrogate_model()) {

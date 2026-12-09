@@ -1087,11 +1087,11 @@ public:
             ++p4_rounds;
             if (session.best_score_ns < before_ns && !session.hw_model.caps.is_gpu &&
                 !schedule_uses_profiler_incompatible_feature(session.best_tree, session.hw_model.caps) &&
-                !session.timer.expired(1.5)) {
+                !session.timer.expired(confirm_reserve_sec + 1.5)) {
                 const CandidateRunResult prof = evaluate_candidate(
                     session.pipeline, session.best_tree, session.dag, session.target,
                     session.hw_model.raw_profile, session.options,
-                    /*collect_profile_counters=*/true, session.timer.remaining_sec());
+                    /*collect_profile_counters=*/true, session.timer.remaining_sec() - confirm_reserve_sec);
                 ++session.total_evaluations;
                 if (prof.succeeded && !prof.func_metrics.empty()) {
                     session.best_metrics = prof.func_metrics;
@@ -1448,6 +1448,9 @@ private:
 
 // Stage 4: Runtime `.specialize()` guard confirmation + Phase 5 `EquivalenceVerifier` check.
 class GuardAndConfirmStage final : public SearchStage {
+    // Estimated cost of one equivalence verification, in full-pipeline compiles.
+    static constexpr double kVerificationCompiles = 4.0;
+
 public:
     std::string_view name() const override {
         return "GuardAndConfirm";
@@ -1491,7 +1494,6 @@ public:
                      << (measured_ok ? confirm[1].wall_time_ns * 1e-6 : -1.0) << " ms.\n";
         }
 
-        constexpr double kVerificationCompiles = 4.0;
         const double t_p5 = session.timer.elapsed_sec();
         EquivalenceResult eq;
         const double compile_sec = observed_full_compile_sec(session.decision_log);
@@ -1548,9 +1550,10 @@ private:
                          });
 
         std::set<uint64_t> tried = {session.best_tree.structural_hash()};
+        const double verify_sec = kVerificationCompiles * observed_full_compile_sec(session.decision_log);
         int checked = 0;
         for (const TimedCandidate &cand : session.timed_candidates) {
-            if (checked >= 5 || session.timer.expired(0.2)) {
+            if (checked >= 5 || session.timer.expired(0.2 + verify_sec)) {
                 break;
             }
             if (!tried.insert(cand.tree.structural_hash()).second) {
