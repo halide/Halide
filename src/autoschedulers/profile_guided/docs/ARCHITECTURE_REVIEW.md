@@ -36,8 +36,10 @@ How the four couplings diagnosed in Section 2 stand after Approach 4
   directly instead of composing Level-A primitives.
 - **Monolithic files**: `Pruner.cpp` was split into footprint, capacity, TLB,
   Roofline, and ranking files; `SandboxedRunner.cpp`, `TraceAnalyzer.cpp`, and
-  `GroupEval.cpp` were split; the longest functions (up to 867 lines) were
-  broken into named steps. `Placement.cpp` remains the largest file.
+  `GroupEval.cpp` were split; `Helpers.cpp` was distributed to the modules that
+  own each helper (Func/graph queries in `FuncQueries.cpp`); the longest
+  functions (up to 867 lines) were broken into named steps. `Placement.cpp`
+  remains the largest file.
 - **`TargetDirective` registry (Section 3)**: not implemented as described; it
   is a fixed enum interpreted by `switch`es, and SME streaming and CUDA
   max-registers are also stored as dedicated fields.

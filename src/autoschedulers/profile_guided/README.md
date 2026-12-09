@@ -136,6 +136,9 @@ a fixed profile.
 
 ## Regression Testing
 
+- `profile_guided_test_units` runs the per-module unit tests in
+  `test/autoschedulers/profile_guided/units/` (`<module>_test.cpp`, registered
+  with `PGAS_TEST`); pass test-name substrings to run a subset.
 - `profile_guided_test_golden` (CTest label `golden`) snapshots the
   deterministic phases (analysis, candidate enumeration, pruning and ranking,
   analytical seeding, tactic proposals) of named fixtures on fixed targets with

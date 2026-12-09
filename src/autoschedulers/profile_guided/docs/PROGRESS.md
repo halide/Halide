@@ -33,12 +33,13 @@ ______________________________________________________________________
   consolidation is partial; see the "Current status" sections of
   [`APPROACH_4_DESIGN.md`](APPROACH_4_DESIGN.md) and
   [`ARCHITECTURE_REVIEW.md`](ARCHITECTURE_REVIEW.md).
-- **Tests** (CTest label `profile_guided`): `test_units`, `test_fuzz`,
-  `test_end_to_end`, `test_gpu`, `test_golden` (analysis, candidates, ranking,
-  seeding and tactic snapshots for 13 fixtures on 5 fixed targets),
-  `test_schedule_roundtrip` (183 emitted `.schedule.h` headers: 160 pass, 16
-  known emitter mismatches, 6 candidates that fail to lower on both paths),
-  `demo_rungen`, `roundtrip_rungen`, and the Python `test_py`.
+- **Tests** (CTest label `profile_guided`): `test_units` (per-module files in
+  `units/`), `test_units_host_perf`, `test_fuzz`, `test_end_to_end`, `test_gpu`,
+  `test_golden` (analysis, candidates, ranking, seeding and tactic snapshots for
+  13 fixtures on 5 fixed targets), `test_schedule_roundtrip` (183 emitted
+  `.schedule.h` headers: 160 pass, 16 known emitter mismatches, 6 candidates
+  that fail to lower on both paths), `demo_rungen`, `roundtrip_rungen`, and the
+  Python `test_py`.
 - **Benchmarks were not re-run after the code cleanup** (Section 2). Every
   cleanup change was checked to leave the golden snapshots and all emitted
   headers byte-identical, so the analytical phases are unchanged; an ABBA
@@ -227,20 +228,23 @@ differ from before when the budget is nearly exhausted.
 
 ### 2.5 Files renamed or split
 
-| Before                         | After                                                                                                                                              |
-| :----------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `TournamentSearch.{h,cpp}`     | `SearchDriver.{h,cpp}` (`run_search`), `SearchHelpers.h`                                                                                           |
-| `TraceAnalyzer.{h,cpp}`        | `PipelineIO.{h,cpp}` (serialization, cloning, inputs, isolation) + `ProxyTrace.{h,cpp}`                                                            |
-| `ScheduleGraph.{h,cpp}`        | `VirtualNodes.{h,cpp}`                                                                                                                             |
-| `SandboxedRunner.cpp`          | `CandidateRunner.cpp` (worker side) + `EvaluationDispatch.cpp` (plugin side); `SandboxedRunner.h` kept as the shared header                        |
-| `Pruner.cpp`                   | `Pruner.cpp` + `PrunerFootprint.cpp`, `PrunerCapacityRules.cpp`, `TlbRepair.cpp`, `PrunerRoofline.cpp`, `CandidateRanking.cpp`, `PrunerInternal.h` |
-| `GroupEval.{h,cpp}`            | `GroupEval` + `HardwareCalibration.{h,cpp}` + `GroupExperiments.{h,cpp}`                                                                           |
-| `SearchPipeline` stage classes | `screen_subgraph_groups`, `merge_tactical_groups`, `run_bottleneck_cegar`, `guard_and_confirm`                                                     |
+| Before                         | After                                                                                                                                                                                                              |
+| :----------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `TournamentSearch.{h,cpp}`     | `SearchDriver.{h,cpp}` (`run_search`), `SearchHelpers.h`                                                                                                                                                           |
+| `TraceAnalyzer.{h,cpp}`        | `PipelineIO.{h,cpp}` (serialization, cloning, inputs, isolation) + `ProxyTrace.{h,cpp}`                                                                                                                            |
+| `ScheduleGraph.{h,cpp}`        | `VirtualNodes.{h,cpp}`                                                                                                                                                                                             |
+| `SandboxedRunner.cpp`          | `CandidateRunner.cpp` (worker side) + `EvaluationDispatch.cpp` (plugin side); `SandboxedRunner.h` kept as the shared header                                                                                        |
+| `Pruner.cpp`                   | `Pruner.cpp` + `PrunerFootprint.cpp`, `PrunerCapacityRules.cpp`, `TlbRepair.cpp`, `PrunerRoofline.cpp`, `CandidateRanking.cpp`, `PrunerInternal.h`                                                                 |
+| `GroupEval.{h,cpp}`            | `GroupEval` + `HardwareCalibration.{h,cpp}` + `GroupExperiments.{h,cpp}`                                                                                                                                           |
+| `Helpers.{h,cpp}`              | `FuncQueries.{h,cpp}` (Func/graph queries, stage dims, `resolve_subgraph`, producer boxes), `CandidateConfig.h`, and the owning modules (`ScheduleState`, `Candidates`, `HardwareModel`, `ScheduleTree`, `Tiling`) |
+| `test_units.cpp`               | `test/autoschedulers/profile_guided/units/`: one `<module>_test.cpp` per module, `main.cpp` (name-substring filters, `--host-perf`), `pgas_test_util.h`                                                            |
+| `SearchPipeline` stage classes | `screen_subgraph_groups`, `merge_tactical_groups`, `run_bottleneck_cegar`, `guard_and_confirm`                                                                                                                     |
 
 The worker no longer compiles `WorkerPool`, `RemoteHook`, `Sha256Hasher`, or the
-plugin-side dispatch. Build files and test layout are being reorganized in a
-follow-up (a shared core library for plugin, worker and tests; per-module unit
-test files; `Helpers` functions moving to their owning modules).
+plugin-side dispatch. CMake builds the PGAS sources once into two object
+libraries, `pgas_worker_core` (the worker's subset) and `pgas_core` (the rest),
+which the plugin, worker and tests link; the Makefiles derive their file lists
+with `$(wildcard)`, and the top-level Makefile builds the plugin.
 
 ### 2.6 Format changes
 
@@ -349,9 +353,9 @@ registries; Phase 2 and Phase 4 pick vector lanes from different output types.
 promotion or specialization stripping, target from the environment); in-process
 and worker input-bounds retries differ; on macOS the `memory_limit` footprint
 check runs inside timed loops. \[BP\]: profiler cleanup race, redundant
-isolation work, a unit test for `budget_skipped`, the Makefile build (`-Werror`
-unused `timer_guard`; `test_units` needs `WITH_EXCEPTIONS=1`), Windows/Linux CI
-for the process code, and one ABBA confirmation sweep of the cleanup.
+isolation work, a unit test for the in-process `budget_skipped` path (the
+remote-hook path has one), Windows/Linux CI for the process code, and one ABBA
+confirmation sweep of the cleanup.
 
 ______________________________________________________________________
 
