@@ -1,5 +1,6 @@
 #include "RemoteHook.h"
 
+#include "ASLog.h"
 #include "JsonParser.h"
 #include "TraceAnalyzer.h"
 
@@ -250,8 +251,9 @@ bool invoke_hook_with_timeout(const std::string &exec_hook,
     UniqueWinHandle thread_handle(pi.hThread);
 
     // Assign to the JobObject before resuming the initial thread so descendants cannot escape termination.
-    if (job.h != nullptr) {
-        AssignProcessToJobObject(job.h, proc_handle.h);
+    if (job.h != nullptr && !AssignProcessToJobObject(job.h, proc_handle.h)) {
+        aslog(1) << "ProfileGuided: AssignProcessToJobObject failed for exec_hook (Win32 error "
+                 << GetLastError() << "); its descendants may outlive a timeout.\n";
     }
     ResumeThread(thread_handle.h);
 
