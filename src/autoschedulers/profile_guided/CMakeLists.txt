@@ -7,6 +7,7 @@ add_autoscheduler(
     SOURCES
     AlgebraUtils.cpp
     Analyzer.cpp
+    CandidateRanking.cpp
     Candidates.cpp
     DecisionLog.cpp
     EquivalenceVerifier.cpp
@@ -27,6 +28,9 @@ add_autoscheduler(
     ProgramAlgebra.cpp
     ProxyTrace.cpp
     Pruner.cpp
+    PrunerCapacityRules.cpp
+    PrunerFootprint.cpp
+    PrunerRoofline.cpp
     RecomputeOrStore.cpp
     Reduction.cpp
     RemoteHook.cpp
@@ -43,6 +47,7 @@ add_autoscheduler(
     Tactics.cpp
     TensorTiler.cpp
     Tiling.cpp
+    TlbRepair.cpp
     TournamentSearch.cpp
     TuningConfig.cpp
     WorkModel.cpp

@@ -21,6 +21,7 @@ PROFILE_GUIDED_PLUGIN_SRCS = \
 	$(COMMON_DIR)/ASLog.cpp \
 	$(SRC)/AlgebraUtils.cpp \
 	$(SRC)/Analyzer.cpp \
+	$(SRC)/CandidateRanking.cpp \
 	$(SRC)/Candidates.cpp \
 	$(SRC)/DecisionLog.cpp \
 	$(SRC)/EquivalenceVerifier.cpp \
@@ -41,6 +42,9 @@ PROFILE_GUIDED_PLUGIN_SRCS = \
 	$(SRC)/ProgramAlgebra.cpp \
 	$(SRC)/ProxyTrace.cpp \
 	$(SRC)/Pruner.cpp \
+	$(SRC)/PrunerCapacityRules.cpp \
+	$(SRC)/PrunerFootprint.cpp \
+	$(SRC)/PrunerRoofline.cpp \
 	$(SRC)/RecomputeOrStore.cpp \
 	$(SRC)/Reduction.cpp \
 	$(SRC)/RemoteHook.cpp \
@@ -57,6 +61,7 @@ PROFILE_GUIDED_PLUGIN_SRCS = \
 	$(SRC)/Tactics.cpp \
 	$(SRC)/TensorTiler.cpp \
 	$(SRC)/Tiling.cpp \
+	$(SRC)/TlbRepair.cpp \
 	$(SRC)/TournamentSearch.cpp \
 	$(SRC)/TuningConfig.cpp \
 	$(SRC)/WorkModel.cpp \
