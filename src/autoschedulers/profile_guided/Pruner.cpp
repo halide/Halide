@@ -1442,7 +1442,7 @@ bool evaluate_l1_and_gpu_shared(ScheduleTree &candidate,
                                 const HardwareProfile &hw,
                                 bool is_gpu,
                                 std::string *reject_reason,
-                                const PrunerTuningConfig &ptune = PrunerTuningConfig{}) {
+                                const PrunerTuningConfig &ptune) {
     if (is_gpu) {
         return evaluate_gpu_shared_working_set(candidate, dag, sg, plan, hw, reject_reason);
     }
@@ -1560,7 +1560,7 @@ bool evaluate_l2_and_memory_limit(ScheduleTree &candidate,
                                   bool is_gpu,
                                   uint64_t memory_limit_bytes,
                                   std::string *reject_reason,
-                                  const PrunerTuningConfig &ptune = PrunerTuningConfig{}) {
+                                  const PrunerTuningConfig &ptune) {
     const int smt = (std::max)(1, hw.core_topology.smt_threads_per_core);
     const int cluster_cores = hw.cache_hierarchy.l2_shared_across_cluster ?
                                   (std::max)(1, hw.cache_hierarchy.cores_per_l2_cluster) :
@@ -2202,7 +2202,7 @@ bool evaluate_and_repair_tlb_pages(ScheduleTree &candidate,
                                    bool is_gpu,
                                    bool *repaired_tlb,
                                    std::string *reject_reason,
-                                   const PrunerTuningConfig &ptune = PrunerTuningConfig{}) {
+                                   const PrunerTuningConfig &ptune) {
     const uint64_t page_size = static_cast<uint64_t>(
         hw.cache_hierarchy.page_size_bytes > 0 ? hw.cache_hierarchy.page_size_bytes : 4096);
     const uint64_t tlb_entries = static_cast<uint64_t>(
@@ -2461,7 +2461,7 @@ bool evaluate_register_unroll_cap(const ScheduleTree &candidate,
                                   const HardwareProfile &hw,
                                   bool is_gpu,
                                   std::string *reject_reason,
-                                  const PrunerTuningConfig &ptune = PrunerTuningConfig{}) {
+                                  const PrunerTuningConfig &ptune) {
     const int cpu_vec_regs = (std::max)(1, hw.simd.num_vector_registers);
     const int gpu_thread_regs = hw.gpu.max_registers_per_thread > 0 ?
                                     (std::min)(96, hw.gpu.max_registers_per_thread) :
@@ -2789,7 +2789,7 @@ void evaluate_roofline_lower_bound(ScheduleTree &candidate,
                                    const HardwareProfile &hw,
                                    bool is_gpu,
                                    double *roofline_ns_out,
-                                   const PrunerTuningConfig &ptune = PrunerTuningConfig{}) {
+                                   const PrunerTuningConfig &ptune) {
     const double peak_flops_per_ns = (std::max)(1e-3, hw.memory_system.peak_fp32_gflops);
     const double dram_bytes_per_ns = (std::max)(1e-3, hw.memory_system.sustained_dram_bw_gbps);
     const std::unordered_set<int> sg_set(sg.func_indices.begin(), sg.func_indices.end());
@@ -3115,7 +3115,6 @@ std::vector<ScheduleTree> deduplicate_candidates_by_hash(std::vector<ScheduleTre
 // baseline schedule when strict cache bounds prune every candidate in `subgraph_id`.
 std::vector<ScheduleTree> build_soft_bounded_fallback_candidates(
     std::vector<ScheduleTree> &unique_inputs,
-    const ScheduleTree *least_violating_rejected,
     const FuncGraphInfo &dag,
     const TraceReport &trace,
     int subgraph_id,
@@ -3153,15 +3152,11 @@ std::vector<ScheduleTree> build_soft_bounded_fallback_candidates(
     if (!baseline.funcs.empty()) {
         (void)evaluate_and_prune_subgraph(
             baseline, dag, trace, subgraph_id, target, hw, memory_limit_bytes, tuning);
+    }
+    if (!baseline.funcs.empty() || fallback_out.empty()) {
         fallback_out.push_back(std::move(baseline));
     }
-    if (!fallback_out.empty()) {
-        return fallback_out;
-    }
-    if (least_violating_rejected) {
-        return {*least_violating_rejected};
-    }
-    return {generate_baseline_schedule(dag, target, hw, tuning)};
+    return fallback_out;
 }
 
 // Selects up to `k` indices from Roofline-sorted `feasible` across 3 passes (coarse archetype
@@ -3332,8 +3327,6 @@ std::vector<ScheduleTree> filter_and_rank_candidates(std::vector<ScheduleTree> c
     feasible.reserve(unique_inputs.size());
     std::map<uint64_t, size_t> feasible_by_hash;
 
-    const ScheduleTree *least_violating_rejected = nullptr;
-    double best_rejected_roofline_ns = std::numeric_limits<double>::infinity();
     std::map<std::string, int> reject_hist;
 
     const HardwareModel hw_model = HardwareModel::from_profile(target, hw, tuning);
@@ -3344,10 +3337,6 @@ std::vector<ScheduleTree> filter_and_rank_candidates(std::vector<ScheduleTree> c
         if (!dec.feasible) {
             const std::string tag = dec.reject_reason.substr(0, dec.reject_reason.find(':'));
             reject_hist[tag]++;
-            if (!least_violating_rejected || dec.roofline_lower_bound_ns < best_rejected_roofline_ns) {
-                least_violating_rejected = &cand;
-                best_rejected_roofline_ns = dec.roofline_lower_bound_ns;
-            }
             continue;
         }
 
@@ -3383,7 +3372,7 @@ std::vector<ScheduleTree> filter_and_rank_candidates(std::vector<ScheduleTree> c
             stats_out->soft_fallback_used = true;
         }
         return build_soft_bounded_fallback_candidates(
-            unique_inputs, least_violating_rejected, dag, trace, subgraph_id,
+            unique_inputs, dag, trace, subgraph_id,
             target, hw, k, memory_limit_bytes, tuning);
     }
 

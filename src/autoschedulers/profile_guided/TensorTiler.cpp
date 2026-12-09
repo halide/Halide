@@ -439,7 +439,7 @@ bool apply_cpu_nd_channel_first_tiling(FuncScheduleSpec &spec,
         dims.pure_dims.size() < 3 || (cpu_cfg.unroll_x <= 1 && cpu_cfg.unroll_y <= 1)) {
         return false;
     }
-    const int natural_v = natural_vector_lanes(node, target, hw);
+    const int natural_v = natural_vector_lanes(node, hw);
     if (natural_v < 2) {
         return false;
     }

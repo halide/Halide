@@ -2107,14 +2107,6 @@ void ScheduleTree::save_to_json_file(const std::string &path) const {
         << "ProfileGuided: I/O error writing ScheduleTree JSON file '" << path << "'\n";
 }
 
-std::string ScheduleTree::serialize_text() const {
-    return to_json();
-}
-
-ScheduleTree ScheduleTree::deserialize_text(const std::string &text) {
-    return parse_json(text);
-}
-
 ScheduleTree ScheduleTree::lift_from_pipeline(const FuncGraphInfo &dag,
                                               int *num_touched_funcs_out,
                                               int *num_nontrivial_funcs_out) {

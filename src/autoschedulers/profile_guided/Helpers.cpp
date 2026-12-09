@@ -49,13 +49,8 @@ Type widest_output_type(const FuncNode &node) {
     return best;
 }
 
-int natural_vector_lanes(const FuncNode &node, const Target &target, const HardwareProfile &hw) {
-    Type t = widest_output_type(node);
-    int lanes = hw.simd.natural_lanes(t);
-    if (lanes <= 0) {
-        lanes = target.natural_vector_size(t);
-    }
-    return clamp_int(lanes, 1, 64);
+int natural_vector_lanes(const FuncNode &node, const HardwareProfile &hw) {
+    return clamp_int(hw.simd.natural_lanes(widest_output_type(node)), 1, 64);
 }
 
 int effective_vector_lanes(int natural_v, int64_t dim_extent) {
@@ -1196,8 +1191,8 @@ std::vector<int> synthesize_outer_tile_factors(int64_t extent,
 
     // Collect principled hardware & partition boundary targets.
     std::vector<int> anchors;
-    const double l1_frac = gtune.l1d_budget_fraction > 0.0 ? gtune.l1d_budget_fraction : 0.75;
-    const double l2_frac = gtune.l2_budget_fraction > 0.0 ? gtune.l2_budget_fraction : 0.85;
+    const double l1_frac = gtune.l1d_budget_fraction;
+    const double l2_frac = gtune.l2_budget_fraction;
     const int b_l1 = clamp_int(
         static_cast<int>((static_cast<double>(l1_b) * l1_frac) / static_cast<double>(n_buf * stride_b)),
         1, max_ext);
@@ -1847,27 +1842,6 @@ void promote_round_up_tails(ScheduleTree &tree, const FuncGraphInfo &dag) {
             }
         }
     }
-}
-
-std::vector<int64_t> BoundsOracle::query_direct_box(
-    const FuncGraphInfo &dag,
-    const FuncNode &producer,
-    const FuncNode &consumer,
-    const std::vector<int64_t> &consumer_box_extents,
-    const std::map<std::string, int64_t> *fixed_rvar_extents,
-    bool *matched_out) {
-    return compute_direct_producer_box_extents(
-        dag, producer, consumer, consumer_box_extents, fixed_rvar_extents, matched_out);
-}
-
-std::vector<int64_t> BoundsOracle::query_exact_box(
-    const FuncGraphInfo &dag,
-    const FuncNode &producer,
-    const FuncNode &consumer,
-    const std::vector<int64_t> &consumer_box_extents,
-    const std::map<std::string, int64_t> *fixed_rvar_extents) {
-    return compute_exact_producer_box_extents(
-        dag, producer, consumer, consumer_box_extents, fixed_rvar_extents);
 }
 
 }  // namespace ProfileGuided

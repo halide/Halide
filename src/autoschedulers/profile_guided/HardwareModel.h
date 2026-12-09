@@ -162,8 +162,6 @@ struct HardwareModel {
     static HardwareModel from_profile(const Target &target,
                                       const HardwareProfile &hw,
                                       const TuningConfig &tuning = TuningConfig{});
-
-    std::string to_json() const;
 };
 
 // Returns true when `tree` activates any compute unit or target directive incompatible with

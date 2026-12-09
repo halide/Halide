@@ -1583,14 +1583,6 @@ void analyze_stage_operand_reuse_matrix(const std::vector<CollectedCallSite> &ca
     }
 }
 
-// Marks structural cut points via `Fusion` (`solve_fusion_cuts`).
-void mark_structural_cut_nodes(const Target &target,
-                               const HardwareProfile &hw,
-                               const TuningConfig &tuning,
-                               FuncGraphInfo &dag) {
-    solve_fusion_cuts(target, hw, tuning, dag);
-}
-
 // Sets `FuncNode::round_up_safe`. A `RoundUp` split over-computes up to `factor - 1` extra points,
 // which is harmless for a Halide-allocated intermediate unless the extra points widen the region
 // read from a pipeline input or output buffer (callers size those exactly). Each producer edge is
@@ -2625,7 +2617,7 @@ void partition_for_hardware(const Target &target,
         node.materialize_ns = 0.0;
     }
 
-    mark_structural_cut_nodes(target, hw, tuning, dag);
+    solve_fusion_cuts(target, hw, tuning, dag);
     mark_cheaper_to_recompute(target, hw, dag);
     partition_func_graph_into_subgraphs(tuning, dag);
 

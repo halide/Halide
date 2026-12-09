@@ -253,7 +253,7 @@ public:
                     }
                     if (can_slide_y) {
                         const std::vector<int64_t> req_pbox =
-                            BoundsOracle::query_exact_box(ctx.dag, pnode, hnode, inner_fp->pure_box);
+                            compute_exact_producer_box_extents(ctx.dag, pnode, hnode, inner_fp->pure_box);
                         const int64_t min_fold =
                             std::max<int64_t>(span_y, req_pbox.size() >= 2 ? req_pbox[1] : span_y) + 1;
                         int fold_f = 2;
@@ -371,7 +371,7 @@ public:
             if (pnode.consumers.size() >= 2) {
                 ScheduleTree clone_cand = base_tree;
                 bool added_clone = false;
-                const int vlanes = is_gpu ? 1 : natural_vector_lanes(pnode, ctx.target, ctx.hw_model.raw_profile);
+                const int vlanes = is_gpu ? 1 : natural_vector_lanes(pnode, ctx.hw_model.raw_profile);
                 for (const FuncNode *gcons : gather_direct_consumers) {
                     const int h_idx =
                         (gcons->topo_index >= 0 && gcons->topo_index < static_cast<int>(sink.size())) ?
@@ -490,7 +490,7 @@ public:
 
             StageScheduleSpec st0;
             st0.stage_index = 0;
-            const int vlanes = natural_vector_lanes(rnode, ctx.target, ctx.hw_model.raw_profile);
+            const int vlanes = natural_vector_lanes(rnode, ctx.hw_model.raw_profile);
             const TailStrategy x_tail = rnode.round_up_safe ? TailStrategy::RoundUp : TailStrategy::GuardWithIf;
             const std::string &vx = rnode.root_bounds[0].var;
             const std::string &vy = rnode.root_bounds[1].var;
@@ -646,7 +646,7 @@ public:
 
             StageScheduleSpec st0;
             st0.stage_index = 0;
-            const int vlanes = natural_vector_lanes(snode, ctx.target, ctx.hw_model.raw_profile);
+            const int vlanes = natural_vector_lanes(snode, ctx.hw_model.raw_profile);
             const TailStrategy s_tail = snode.round_up_safe ? TailStrategy::RoundUp : TailStrategy::GuardWithIf;
             if (vlanes >= 2 && snode.root_bounds[0].extent_est >= vlanes) {
                 st0.splits.push_back(
@@ -677,7 +677,7 @@ public:
                 FuncScheduleSpec &us = zc_cand.funcs[static_cast<size_t>(u_idx)];
                 us.stages.clear();
                 if (un.stages.size() == 1 && un.stages[0].is_pure && !un.root_bounds.empty()) {
-                    const int u_vlanes = natural_vector_lanes(un, ctx.target, ctx.hw_model.raw_profile);
+                    const int u_vlanes = natural_vector_lanes(un, ctx.hw_model.raw_profile);
                     const int64_t u_ext0 = un.root_bounds[0].extent_est;
                     StageScheduleSpec ust0;
                     ust0.stage_index = 0;
@@ -1082,7 +1082,7 @@ public:
                 continue;
             }
             const MemoryType mem = ctx.hw_model.caps.is_gpu ? MemoryType::GPUShared : MemoryType::Stack;
-            const int vlanes = natural_vector_lanes(node, ctx.target, ctx.hw_model.raw_profile);
+            const int vlanes = natural_vector_lanes(node, ctx.hw_model.raw_profile);
             ScheduleTree cand = base_tree;
             if (prim_self_wrap_scatter(cand, ctx.dag, node.topo_index, outer_var, mem, vlanes)) {
                 out.push_back({std::string(name()), node.name, std::move(cand), -1.5e5});
@@ -1930,7 +1930,6 @@ void propose_placement_and_lca_moves(const ScheduleTree &base_tree,
 void propose_soft_cut_clone_in_moves(const ScheduleTree &base_tree,
                                      const FuncGraphInfo &dag,
                                      const FuncNode &focus_node,
-                                     const Target &target,
                                      const HardwareModel &hw_model,
                                      const GrammarTuningConfig &gtune,
                                      std::vector<ScheduleMove> &out) {
@@ -2117,7 +2116,7 @@ void propose_soft_cut_clone_in_moves(const ScheduleTree &base_tree,
         }
 
         std::set<std::string> mutated = {pnode.name};
-        const int v_lanes = is_gpu ? 1 : natural_vector_lanes(pnode, target, hw);
+        const int v_lanes = is_gpu ? 1 : natural_vector_lanes(pnode, hw);
         for (size_t bi = 1; bi < branches.size(); ++bi) {
             const BranchTarget &br = branches[bi];
             VirtualStageSpec ci;
@@ -2649,7 +2648,7 @@ public:
                 propose_placement_and_lca_moves(
                     base_tree, ctx.baseline_tree, ctx.dag, node, metrics, ctx.hw_model, stune, out);
                 propose_soft_cut_clone_in_moves(
-                    base_tree, ctx.dag, node, ctx.target, ctx.hw_model, ctx.tuning.grammar, out);
+                    base_tree, ctx.dag, node, ctx.hw_model, ctx.tuning.grammar, out);
             }
             propose_never_partition_and_prefetch_moves(
                 base_tree, ctx.dag, ctx.trace, node, ctx.hw_model, out);

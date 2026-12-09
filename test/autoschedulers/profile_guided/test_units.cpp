@@ -4735,7 +4735,7 @@ bool test_memoized_group_evaluator() {
     return true;
 }
 
-bool test_bounds_oracle_and_algebra_firewall() {
+bool test_producer_box_queries_and_algebra_firewall() {
     Var x("x"), y("y"), k("k");
     ImageParam a(Float(32), 2, "bo_a"), b(Float(32), 2, "bo_b");
     a.set_estimates({{0, 64}, {0, 64}});
@@ -4764,10 +4764,10 @@ bool test_bounds_oracle_and_algebra_firewall() {
 
     bool matched = false;
     const std::vector<int64_t> direct_box =
-        BoundsOracle::query_direct_box(dag, *mux_n, *blur_n, {16, 8}, nullptr, &matched);
+        compute_direct_producer_box_extents(dag, *mux_n, *blur_n, {16, 8}, nullptr, &matched);
     PGAS_CHECK(matched && direct_box.size() == 3 && direct_box[0] == 18 && direct_box[1] == 8);
     const std::vector<int64_t> exact_box =
-        BoundsOracle::query_exact_box(dag, *mux_n, *out_n, {16, 8});
+        compute_exact_producer_box_extents(dag, *mux_n, *out_n, {16, 8});
     PGAS_CHECK(exact_box.size() == 3 && exact_box[0] == 18 && exact_box[1] == 8);
     return true;
 }
@@ -4867,7 +4867,7 @@ int main() {
         if (!test_memoized_group_evaluator()) {
             return 1;
         }
-        if (!test_bounds_oracle_and_algebra_firewall()) {
+        if (!test_producer_box_queries_and_algebra_firewall()) {
             return 1;
         }
     } catch (const Halide::Error &e) {

@@ -247,9 +247,6 @@ struct ScheduleTree {
     static ScheduleTree load_from_json_file(const std::string &path);
     void save_to_json_file(const std::string &path) const;
 
-    std::string serialize_text() const;
-    static ScheduleTree deserialize_text(const std::string &text);
-
     const FuncScheduleSpec *find_func(const std::string &name) const;
     FuncScheduleSpec *find_func(const std::string &name);
 };

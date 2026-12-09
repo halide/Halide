@@ -988,27 +988,6 @@ void populate_profiler_stage_metrics(const halide_profiler_pipeline_stats *p,
     }
 }
 
-// Resolves Func `wanted_name` from `cloned_full`, checking topological slot `idx` first before scanning all Funcs.
-Func find_cloned_func_by_index_or_name(Pipeline &cloned_full,
-                                       size_t total_funcs,
-                                       int idx,
-                                       const std::string &wanted_name) {
-    if (idx < 0 || static_cast<size_t>(idx) >= total_funcs) {
-        return Func();
-    }
-    Func direct = cloned_full.get_func(static_cast<size_t>(idx));
-    if (direct.defined() && direct.name() == wanted_name) {
-        return direct;
-    }
-    for (size_t k = 0; k < total_funcs; ++k) {
-        Func f = cloned_full.get_func(k);
-        if (f.defined() && f.name() == wanted_name) {
-            return f;
-        }
-    }
-    return Func();
-}
-
 // Remaps `candidate` onto `sub_dag` (treating synthetic `stand_in_names` as `ComputeInline`
 // while preserving any `.in(consumer)` shared-staging directives targeting consumers inside `sub_dag`).
 bool remap_candidate_to_isolated_subgraph(const FuncGraphInfo &sub_dag,
@@ -1539,7 +1518,7 @@ std::string serialize_worker_request(const Target &target,
     oss << "opt.compile_specializations=" << (options.compile_specializations ? 1 : 0) << "\n";
 
     oss << "hw_json=" << escape_line(hw.to_json()) << "\n";
-    oss << "candidate_tree=" << escape_line(candidate.serialize_text()) << "\n";
+    oss << "candidate_tree=" << escape_line(candidate.to_json()) << "\n";
     serialize_parameter_records(ext_params, oss);
     return oss.str();
 }

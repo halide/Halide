@@ -569,13 +569,12 @@ CPUVectorDims select_cpu_vector_and_secondary_dims(const FuncScheduleSpec &spec,
                                                    const FuncNode &node,
                                                    const StageDimsInfo &dims,
                                                    const TraceReport *trace,
-                                                   const Target &target,
                                                    const HardwareProfile &hw,
                                                    const CPUCandidateConfig &cpu_cfg,
                                                    const GrammarTuningConfig &gtune,
                                                    const std::vector<int64_t> *compute_box_extents) {
     CPUVectorDims sel;
-    const int natural_v = natural_vector_lanes(node, target, hw);
+    const int natural_v = natural_vector_lanes(node, hw);
     const StageAnalysis *sa0 = find_stage_analysis(node, 0);
     const FuncTraceSummary *ts = find_trace_summary(trace, node.name);
     sel.reg_unroll_cap = max_live_ssa_unroll(node, 0, hw, /*is_gpu=*/false);
@@ -1265,7 +1264,7 @@ void apply_canonical_tiling(FuncScheduleSpec &spec,
                 eff_cpu_cfg.fuse_outer_parallel = true;
             }
             const CPUVectorDims sel = select_cpu_vector_and_secondary_dims(
-                spec, node, dims, trace, target, hw, eff_cpu_cfg, gtune, compute_box_extents);
+                spec, node, dims, trace, hw, eff_cpu_cfg, gtune, compute_box_extents);
             if (spec.placement == PlacementKind::ComputeRoot) {
                 apply_cpu_root_tiling(spec, st, node, dims, sel, target, hw, eff_cpu_cfg, gtune, used_vars);
             } else {

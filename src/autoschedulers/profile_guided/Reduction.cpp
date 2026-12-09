@@ -1606,7 +1606,7 @@ void apply_rdom_decomposition(FuncScheduleSpec &spec,
         return;
     }
 
-    const int natural_v = natural_vector_lanes(node, target, hw);
+    const int natural_v = natural_vector_lanes(node, hw);
     const int eff_threads = (std::max)(1, hw.core_topology.effective_threads());
     std::set<std::string> base_used_vars = collect_all_func_var_names(node, trace);
     for (const StageScheduleSpec &existing_st : spec.stages) {

@@ -549,7 +549,7 @@ void enumerate_cpu_subgraph_candidates(const FuncGraphInfo &dag,
     };
 
     const FuncNode &rep_node = dag.nodes[ch.rep_func_idx];
-    const int natural_v = natural_vector_lanes(rep_node, target, hw);
+    const int natural_v = natural_vector_lanes(rep_node, hw);
     const int elem_bytes = (std::max)(1, widest_output_type(rep_node).bytes());
     const int cl_bytes = hw.cache_hierarchy.cache_line_bytes > 0 ? hw.cache_hierarchy.cache_line_bytes : 64;
     const int64_t row_stride_bytes = ch.rep_ext_x * (std::max)(1, rep_node.bytes_per_point);

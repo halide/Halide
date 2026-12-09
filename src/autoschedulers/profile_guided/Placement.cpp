@@ -2174,7 +2174,7 @@ void place_producer_on_cpu_lattice(PlacementState &state,
                 vn.compute_at_var = lcp[rvar_cand.lcp_pos].var_name;
                 vn.memory_type = MemoryType::Stack;
                 vn.hoist_storage = false;
-                vn.vec_lanes = natural_vector_lanes(node, target, hw);
+                vn.vec_lanes = natural_vector_lanes(node, hw);
                 vn.align_modulus = compute_coprime_stride_modulus(
                     node, rvar_cand.box_extents, /*is_gpu_shared=*/false,
                     vn.vec_lanes, hw, gtune);
@@ -2296,7 +2296,7 @@ void place_producer_on_cpu_lattice(PlacementState &state,
     uint64_t inner_xo_bytes = (std::numeric_limits<uint64_t>::max)();
     std::vector<int64_t> xo_prod_box(node.root_bounds.size(), 1);
     if (xo_pos > par_pos && can_subtile_func) {
-        const int natural_v = natural_vector_lanes(node, target, hw);
+        const int natural_v = natural_vector_lanes(node, hw);
         const FuncScheduleSpec &host_spec = tree.funcs[common_root_host];
         std::vector<int64_t> xo_cons_box(dag.nodes[common_root_host].root_bounds.size(), 1);
         if (!host_spec.tile_extents.empty()) {
@@ -2513,7 +2513,6 @@ void configure_internal_storage_layout(const PlacementState &state,
                                        int idx,
                                        FuncScheduleSpec &spec,
                                        const FuncNode &node,
-                                       const Target &target,
                                        const HardwareProfile &hw,
                                        const CPUCandidateConfig &cpu_cfg,
                                        const GrammarTuningConfig &gtune,
@@ -2581,7 +2580,7 @@ void configure_internal_storage_layout(const PlacementState &state,
         return;
     }
 
-    const int v_lanes = natural_vector_lanes(node, target, hw);
+    const int v_lanes = natural_vector_lanes(node, hw);
     const std::string &inner_storage = spec.storage_order.empty() ? p_args[0] : spec.storage_order[0];
     int64_t inner_ext = 64;
     for (const DimBound &rb : node.root_bounds) {
@@ -2622,7 +2621,6 @@ bool try_split_disjoint_consumer_cones(PlacementState &state,
                                        int idx,
                                        int64_t alu_ops,
                                        bool gather_out,
-                                       const Target &target,
                                        const HardwareProfile &hw,
                                        const GPUCandidateConfig &gpu_cfg,
                                        const GrammarTuningConfig &gtune,
@@ -2761,7 +2759,7 @@ bool try_split_disjoint_consumer_cones(PlacementState &state,
             ci.compute_at_var = cpath[anchor_pos].var_name;
             ci.memory_type = is_gpu ? MemoryType::GPUShared : MemoryType::Auto;
             ci.hoist_storage = (!is_gpu && c_bytes > state.budgets.stack_budget);
-            ci.vec_lanes = is_gpu ? 1 : natural_vector_lanes(node, target, hw);
+            ci.vec_lanes = is_gpu ? 1 : natural_vector_lanes(node, hw);
             ci.bx = gpu_cfg.bx;
             ci.by = gpu_cfg.by;
             clones.push_back(std::move(ci));
@@ -2986,7 +2984,7 @@ void apply_placement_and_storage(ScheduleTree &tree,
                             vn.vec_lanes = is_gpu ?
                                                compute_gpu_vector_load_lanes(
                                                    node, target, hw, node.root_bounds[0].extent_est, 64) :
-                                               natural_vector_lanes(node, target, hw);
+                                               natural_vector_lanes(node, hw);
                             vn.est_bytes = slice_bytes;
                             // Strip outer `.parallel()` / `GPUBlock` annotations from `spec.stages` because
                             // `SelfWrapRoot` nests `f` inside `wrap`'s outer parallel/threadblock loop.
@@ -3084,7 +3082,7 @@ void apply_placement_and_storage(ScheduleTree &tree,
 
         if (has_external_consumer &&
             try_split_disjoint_consumer_cones(
-                state, tree, dag, node, idx, alu_ops, gather_out, target, hw, gpu_cfg, gtune, read_sites)) {
+                state, tree, dag, node, idx, alu_ops, gather_out, hw, gpu_cfg, gtune, read_sites)) {
             has_external_consumer = false;
         }
 
@@ -3125,7 +3123,7 @@ void apply_placement_and_storage(ScheduleTree &tree,
         compute_lca_for_sites(lcp, common_root_host);
         if ((lcp.empty() || common_root_host < 0) &&
             try_split_disjoint_consumer_cones(
-                state, tree, dag, node, idx, alu_ops, gather_out, target, hw, gpu_cfg, gtune, read_sites)) {
+                state, tree, dag, node, idx, alu_ops, gather_out, hw, gpu_cfg, gtune, read_sites)) {
             compute_lca_for_sites(lcp, common_root_host);
         }
         if (lcp.empty() || common_root_host < 0) {
@@ -3177,7 +3175,7 @@ void apply_placement_and_storage(ScheduleTree &tree,
                 prop_outer_box, prop_base_box, outer_box_bytes);
         }
 
-        configure_internal_storage_layout(state, idx, spec, node, target, hw, cpu_cfg, gtune, gather_out);
+        configure_internal_storage_layout(state, idx, spec, node, hw, cpu_cfg, gtune, gather_out);
     }
 
     // Extension 3 & 4: Post-pass cross-subgraph brick staging (`GPUShared` / `GPUSharedAsync` for
@@ -3527,7 +3525,7 @@ void apply_placement_and_storage(ScheduleTree &tree,
                 if (already_staged) {
                     continue;
                 }
-                const int nat_v = natural_vector_lanes(*pnode, target, hw);
+                const int nat_v = natural_vector_lanes(*pnode, hw);
                 const int elem_bits = (std::max)(8, pnode->bytes_per_point * 8);
                 const int wide_v = (std::max)(nat_v, (std::max)(128, hw.simd.vector_bits * 2) / elem_bits);
                 if (pnode->root_bounds[0].extent_est < static_cast<int64_t>(nat_v) * 2) {

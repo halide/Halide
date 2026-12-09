@@ -906,7 +906,7 @@ bool try_load_cached_schedule(const std::string &cache_dir,
         return false;
     }
 
-    ScheduleTree parsed_tree = ScheduleTree::deserialize_text(tree_text);
+    ScheduleTree parsed_tree = ScheduleTree::parse_json(tree_text);
     if (out_tree != nullptr) {
         *out_tree = std::move(parsed_tree);
     }
@@ -938,7 +938,7 @@ void store_cached_schedule(const std::string &cache_dir,
         return;
     }
 
-    const std::string tree_text = tree.serialize_text();
+    const std::string tree_text = tree.to_json();
 
     std::string payload;
     payload.reserve(tree_text.size() + schedule_source.size() + cache_key.size() + 128u);

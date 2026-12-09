@@ -801,11 +801,6 @@ std::vector<std::string> check_schedule_tree_round_trip() {
             failures.push_back("ScheduleTree JSON round trip is not idempotent (fuzz iteration " +
                                std::to_string(iter) + ")");
         }
-        const ScheduleTree text_parsed = ScheduleTree::deserialize_text(t.serialize_text());
-        if (text_parsed.structural_hash() != t.structural_hash()) {
-            failures.push_back("ScheduleTree text round trip changed structural_hash (fuzz iteration " +
-                               std::to_string(iter) + ")");
-        }
         if (failures.size() >= 5) {
             break;
         }

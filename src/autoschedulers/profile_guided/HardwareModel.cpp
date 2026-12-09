@@ -481,41 +481,6 @@ HardwareModel HardwareModel::from_profile(const Target &target,
     return model;
 }
 
-std::string HardwareModel::to_json() const {
-    std::ostringstream oss;
-    oss << "{\n  \"is_gpu\": " << (caps.is_gpu ? "true" : "false")
-        << ",\n  \"supports_gpu_lanes\": " << (caps.supports_gpu_lanes ? "true" : "false")
-        << ",\n  \"max_shader_vector_lanes\": " << caps.max_shader_vector_lanes
-        << ",\n  \"compute_units\": [";
-    for (size_t i = 0; i < caps.compute_units.size(); ++i) {
-        const ComputeUnitSpec &u = caps.compute_units[i];
-        oss << (i == 0 ? "\n" : ",\n")
-            << "    { \"id\": \"" << u.id
-            << "\", \"tile\": [" << u.tile_m << ", " << u.tile_n << ", " << u.tile_k << "]"
-            << ", \"vector_bits\": " << u.vector_bits
-            << ", \"profiler_safe\": " << (u.compatible_with_profiler ? "true" : "false")
-            << ", \"codegen_enabled\": " << (u.enabled_in_halide_codegen ? "true" : "false") << " }";
-    }
-    oss << (caps.compute_units.empty() ? "],\n" : "\n  ],\n");
-    oss << "  \"memory_tiers\": [";
-    for (size_t i = 0; i < memory.tiers.size(); ++i) {
-        const MemoryTierSpec &t = memory.tiers[i];
-        oss << (i == 0 ? "\n" : ",\n")
-            << "    { \"name\": \"" << t.name
-            << "\", \"capacity_bytes\": " << t.capacity_bytes
-            << ", \"budget_bytes\": " << t.effective_budget_bytes() << " }";
-    }
-    oss << (memory.tiers.empty() ? "],\n" : "\n  ],\n");
-    oss << "  \"costs\": {\n"
-        << "    \"dram_bw_bytes_per_ns\": " << costs.dram_bw_bytes_per_ns << ",\n"
-        << "    \"sustained_alu_ops_per_ns\": " << costs.sustained_alu_ops_per_ns << ",\n"
-        << "    \"alloc_ns_per_byte\": " << costs.alloc_ns_per_byte << ",\n"
-        << "    \"launch_or_barrier_ns\": " << costs.launch_or_barrier_ns << ",\n"
-        << "    \"ast_inline_compile_penalty_ns_per_op\": " << costs.ast_inline_compile_penalty_ns_per_op << "\n"
-        << "  }\n}";
-    return oss.str();
-}
-
 bool schedule_uses_profiler_incompatible_feature(const ScheduleTree &tree,
                                                  const HardwareCapabilities &caps) {
     bool sme_incompatible = false;

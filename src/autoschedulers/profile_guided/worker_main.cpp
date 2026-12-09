@@ -315,7 +315,7 @@ WorkerRequest parse_worker_request(const std::string &req_text) {
                                HardwareProfile::parse_json(hw_json);
     req.candidates.reserve(tree_strs.size());
     for (const std::string &ts : tree_strs) {
-        req.candidates.push_back(ScheduleTree::deserialize_text(ts));
+        req.candidates.push_back(ScheduleTree::parse_json(ts));
     }
     return req;
 }
