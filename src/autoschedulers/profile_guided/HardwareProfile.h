@@ -64,13 +64,13 @@ struct MemorySystem {
     double peak_fp32_gflops = 512.0;
     double ridge_point_flops_per_byte = 16.0;
     // Per-call cost of a fresh heap allocation per byte beyond writing it (first-touch page
-    // faults), measured on CPU hosts and quantized to power-of-two steps; 0 when unknown.
+    // faults), measured on CPU hosts and quantized to quarter-octave steps; 0 when unknown.
     double alloc_ns_per_byte = 0.0;
     // Sustained ops/ns of vectorized, parallel stencil code on cache-resident data, measured on
-    // CPU/GPU hosts and quantized to power-of-two steps; 0 when unknown (use `peak_fp32_gflops`).
+    // CPU/GPU hosts and quantized to quarter-octave steps; 0 when unknown (use `peak_fp32_gflops`).
     double sustained_gops = 0.0;
     // Per-kernel dispatch overhead (ns) measured on host-capable GPU targets and quantized to
-    // power-of-two steps; 0 when unknown (use `PrunerTuningConfig::gpu_kernel_launch_ns`).
+    // quarter-octave steps; 0 when unknown (use `PrunerTuningConfig::gpu_kernel_launch_ns`).
     double gpu_launch_ns = 0.0;
     // STREAM-scale DRAM bandwidth (GB/s) measured on host-JIT targets and quantized to
     // quarter-octave steps; 0 when unknown (use `sustained_dram_bw_gbps`).

@@ -105,9 +105,10 @@ add_halide_library(
 | :-------------------- | :------------------------------- | :--------------------------------------------------------------------------------------------------- |
 | `mode`                | `auto`                           | `auto`, `full`, `partial` (lock user anchors), `refine` (recursive tuning), or `retarget`.           |
 | `hw_profile`          | Auto-probed host / target        | Path to JSON hardware specification (`HardwareProfile`).                                             |
-| `config`              | `default_config.json`            | Optional `TuningConfig` JSON file overriding `func_graph`, `grammar`, `pruner`, & `search` settings. |
+| `config`              | Built-in `TuningConfig` defaults | Optional `TuningConfig` JSON file overriding `func_graph`, `grammar`, `pruner`, & `search` settings. |
 | `schedule_in`         | Empty                            | Optional `ScheduleTree` JSON file to replay directly (`<1 ms`) or seed `partial`/`refine` modes.     |
 | `schedule_out`        | Empty                            | Optional output path to persist the winning canonical `ScheduleTree` JSON alongside `.schedule.h`.   |
+| `report_out`          | Empty                            | Optional output path for the JSON decision report (`DecisionLog`: phases, cuts, batches, winner).    |
 | `budget_sec`          | `60`                             | Hard wall-clock ceiling (seconds) for the entire autoscheduling pass.                                |
 | `profile_runs`        | `5`                              | Timed outer repetitions per candidate in tournament and verification rounds.                         |
 | `warmup_runs`         | `2`                              | Unmeasured warm-up iterations prior to profiler/timer measurement.                                   |
@@ -118,6 +119,8 @@ add_halide_library(
 | `cache_dir`           | Disabled                         | Content-addressed disk cache directory for canonical JSON `ScheduleTree` + `.schedule.h` bodies.     |
 | `strict_determinism`  | `0`                              | Require explicit `hw_profile`, fixed PRNG `seed`, and deterministic analytical tie-breaking.         |
 | `seed`                | `1337`                           | Deterministic PRNG seed for synthetic inputs and tie-breaking.                                       |
+| `memory_limit`        | `0` (no limit)                   | Per-candidate allocation cap in bytes; also prunes candidates whose estimated peak exceeds it.       |
+| `worker_path`         | Searched                         | `halide_profile_guided_worker` path; else `HL_PROFILE_GUIDED_WORKER`, then near the plugin/host exe. |
 | `explain`             | `1`                              | Comment each `Func`'s directives in `.schedule.h` with their reasons (Decision 6).                   |
 | `experiment`          | Empty (search)                   | Diagnostic run instead of a search: `work`, `time`, or `group_additivity` (Decision 12).             |
 | `experiment_rounds`   | `3`                              | Interleaved timing rounds for `time` / `group_additivity`; the fastest round is kept.                |
@@ -130,6 +133,13 @@ times the `schedule_in` tree on the whole pipeline and reports its root
 intermediate bytes and estimated allocation time; and `group_additivity` times
 the tree whole and as isolated fusion groups (`GroupEval`). `time` and
 `group_additivity` require `schedule_in`.
+
+[`default_config.json`](../default_config.json) lists every `TuningConfig` key
+with its built-in default (a test keeps the two in sync), so it is a template
+for `config` files rather than a file that is loaded by default. The
+Mullapudi2016 machine params (`parallelism`, `last_level_cache_size`, `balance`)
+are accepted and ignored so scripts written for that autoscheduler can switch to
+ProfileGuided unchanged.
 
 ### 2.2 End-to-End Execution Pipeline
 

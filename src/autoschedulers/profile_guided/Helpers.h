@@ -218,8 +218,7 @@ std::vector<int64_t> compute_exact_producer_box_extents(
     const std::map<std::string, int64_t> *fixed_rvar_extents = nullptr);
 uint64_t compute_box_bytes(const FuncNode &producer, const std::vector<int64_t> &box_extents);
 
-// 6. Hardware-parametric GPU warp-lane & coalesced vector-load transaction helpers (Invariant 8).
-bool target_supports_gpu_lanes(const Target &target, const HardwareProfile &hw);
+// 6. Hardware-parametric coalesced GPU vector-load lanes.
 int compute_gpu_vector_load_lanes(const FuncNode &node,
                                   const Target &target,
                                   const HardwareProfile &hw,

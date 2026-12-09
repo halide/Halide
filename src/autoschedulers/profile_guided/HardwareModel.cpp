@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <sstream>
 
 namespace Halide {
 namespace Internal {
@@ -166,14 +165,50 @@ std::vector<AsyncCopySpec> HardwareCapabilities::async_copy_units_for(const Targ
     return units;
 }
 
-HardwareModel HardwareModel::from_profile(const Target &target,
-                                          const HardwareProfile &hw,
-                                          const TuningConfig &tuning) {
-    HardwareModel model;
-    model.raw_profile = hw;
+bool HardwareCapabilities::gpu_lanes_supported(const Target &target, const HardwareProfile &hw) {
+    return hw.gpu.warp_or_simdgroup_width >= 4 &&
+           (target.has_feature(Target::CUDA) ||
+            (target.has_feature(Target::Metal) && target.arch == Target::ARM));
+}
 
-    HardwareCapabilities &caps = model.caps;
-    caps = HardwareCapabilities::from_target(target);
+namespace {
+
+// Fallback capacities when the profile leaves a field at 0.
+constexpr uint64_t kDefaultL1dBytes = 32768;
+constexpr uint64_t kDefaultL2Bytes = 1048576;
+constexpr uint64_t kDefaultThreadStackBytes = 1048576;
+constexpr uint64_t kDefaultGpuSharedBytes = 32768;
+constexpr uint64_t kTileRegisterBytes = 8192;
+constexpr double kSlcUtilizationCap = 0.85;
+
+// Compute-unit throughput relative to the profile's peak FP32 rate.
+constexpr double kScalarPeakFraction = 0.05;
+constexpr double kDotProductPeakMult = 4.0;
+constexpr double kSmeStreamingPeakMult = 1.5;
+constexpr double kAmxPeakMult = 8.0;
+constexpr double kWmmaPeakMult = 4.0;
+constexpr double kMetalSimdgroupMatrixPeakMult = 2.0;
+
+// On-chip bandwidth relative to DRAM, and sustained/peak ALU fraction when not measured.
+constexpr double kSlcOverDramBw = 2.5;
+constexpr double kL2OverDramBw = 6.0;
+constexpr double kL1OverDramBw = 14.0;
+constexpr double kGpuSustainedPeakFraction = 0.35;
+constexpr double kCpuSustainedPeakFraction = 0.40;
+
+double peak_gops_of(const HardwareProfile &hw) {
+    return std::max(16.0, hw.memory_system.peak_fp32_gflops);
+}
+
+int cache_line_bytes_of(const HardwareProfile &hw) {
+    return std::max(32, hw.cache_hierarchy.cache_line_bytes);
+}
+
+// Target flags plus the profile-dependent GPU fields (warp width, workgroup cap, lanes, async copy).
+HardwareCapabilities derive_capabilities(const Target &target,
+                                         const HardwareProfile &hw,
+                                         const TuningConfig &tuning) {
+    HardwareCapabilities caps = HardwareCapabilities::from_target(target);
     caps.prefers_capacity_driven_gpu_fusion =
         target.has_feature(Target::Metal) || hw.gpu.dynamic_caching;
     caps.warp_width = std::max(4, hw.gpu.warp_or_simdgroup_width > 0 ?
@@ -183,268 +218,307 @@ HardwareModel HardwareModel::from_profile(const Target &target,
         std::max(32, hw.gpu.max_threads_per_threadgroup > 0 ?
                          hw.gpu.max_threads_per_threadgroup :
                          tuning.grammar.portable_gpu_max_workgroup);
-    caps.supports_gpu_lanes =
-        hw.gpu.warp_or_simdgroup_width >= 4 &&
-        (target.has_feature(Target::CUDA) ||
-         (target.has_feature(Target::Metal) && target.arch == Target::ARM));
+    caps.supports_gpu_lanes = HardwareCapabilities::gpu_lanes_supported(target, hw);
 
     // Async DMA copy engines (`MemoryType::GPUSharedAsync` / `cp.async`).
     caps.async_copy_units =
         HardwareCapabilities::async_copy_units_for(target, tuning.grammar.enable_gpu_shared_async);
+    return caps;
+}
 
-    // 1. Compute units (Scalar, Native SIMD, Narrow Dot-Product, SME2 Streaming, Matrix Tiles).
-    const double peak_gops = std::max(16.0, hw.memory_system.peak_fp32_gflops);
-    {
-        ComputeUnitSpec scalar;
-        scalar.id = "scalar";
-        scalar.kind = ComputeUnitKind::Scalar;
-        scalar.scope = ExecutionScope::Thread;
-        scalar.vector_bits = 32;
-        scalar.register_count = 16;
-        scalar.throughput_ops_per_ns = std::max(1.0, peak_gops * 0.05);
-        caps.compute_units.push_back(std::move(scalar));
+// CPU compute units: native SIMD, narrow dot product, SME2 streaming, and AMX tiles.
+void add_cpu_compute_units(const Target &target,
+                           const HardwareProfile &hw,
+                           double peak_gops,
+                           std::vector<ComputeUnitSpec> *units) {
+    const int vbits = std::max(64, hw.simd.vector_bits);
+    const int vregs = std::max(8, hw.simd.num_vector_registers);
+    ComputeUnitSpec simd;
+    simd.id = (target.arch == Target::ARM)   ? "neon_" + std::to_string(vbits) :
+              (target.arch == Target::X86)   ? "x86_simd_" + std::to_string(vbits) :
+              (target.arch == Target::RISCV) ? "rvv_" + std::to_string(vbits) :
+                                               "cpu_simd_" + std::to_string(vbits);
+    simd.kind = ComputeUnitKind::NativeSIMD;
+    simd.scope = ExecutionScope::ThreadSIMD;
+    simd.tile_m = std::max(1, vbits / 32);
+    simd.vector_bits = vbits;
+    simd.register_count = vregs;
+    simd.throughput_ops_per_ns = peak_gops;
+    units->push_back(std::move(simd));
+
+    if (hw.simd.dot_product_i8 || target.has_feature(Target::ARMDotProd) ||
+        target.has_feature(Target::AVXVNNI) || target.has_feature(Target::AVX512_SapphireRapids)) {
+        ComputeUnitSpec dp;
+        dp.id = (target.arch == Target::ARM) ? "arm_dotprod_i8" : "x86_vnni_i8";
+        dp.kind = ComputeUnitKind::NarrowDotProduct;
+        dp.scope = ExecutionScope::ThreadSIMD;
+        dp.requires_bilinear_mma = true;
+        dp.supported_lhs_types = {Int(8), UInt(8)};
+        dp.supported_acc_types = {Int(32), UInt(32)};
+        dp.tile_m = std::max(1, vbits / 32);
+        dp.tile_n = 1;
+        dp.tile_k = 4;
+        dp.vector_bits = vbits;
+        dp.register_count = vregs;
+        dp.throughput_ops_per_ns = peak_gops * kDotProductPeakMult;
+        units->push_back(std::move(dp));
     }
 
-    bool any_matrix_tile_unit = false;
-    if (!caps.is_gpu) {
-        const int vbits = std::max(64, hw.simd.vector_bits);
-        const int vregs = std::max(8, hw.simd.num_vector_registers);
-        ComputeUnitSpec simd;
-        simd.id = (target.arch == Target::ARM)   ? "neon_" + std::to_string(vbits) :
-                  (target.arch == Target::X86)   ? "x86_simd_" + std::to_string(vbits) :
-                  (target.arch == Target::RISCV) ? "rvv_" + std::to_string(vbits) :
-                                                   "cpu_simd_" + std::to_string(vbits);
-        simd.kind = ComputeUnitKind::NativeSIMD;
-        simd.scope = ExecutionScope::ThreadSIMD;
-        simd.tile_m = std::max(1, vbits / 32);
-        simd.vector_bits = vbits;
-        simd.register_count = vregs;
-        simd.throughput_ops_per_ns = peak_gops;
-        caps.compute_units.push_back(std::move(simd));
-
-        if (hw.simd.dot_product_i8 || target.has_feature(Target::ARMDotProd) ||
-            target.has_feature(Target::AVXVNNI) || target.has_feature(Target::AVX512_SapphireRapids)) {
-            ComputeUnitSpec dp;
-            dp.id = (target.arch == Target::ARM) ? "arm_dotprod_i8" : "x86_vnni_i8";
-            dp.kind = ComputeUnitKind::NarrowDotProduct;
-            dp.scope = ExecutionScope::ThreadSIMD;
-            dp.requires_bilinear_mma = true;
-            dp.supported_lhs_types = {Int(8), UInt(8)};
-            dp.supported_acc_types = {Int(32), UInt(32)};
-            dp.tile_m = std::max(1, vbits / 32);
-            dp.tile_n = 1;
-            dp.tile_k = 4;
-            dp.vector_bits = vbits;
-            dp.register_count = vregs;
-            dp.throughput_ops_per_ns = peak_gops * 4.0;
-            caps.compute_units.push_back(std::move(dp));
+    if (target.has_feature(Target::SME2)) {
+        const int svl = target.sme_streaming_vector_bits() > 0 ?
+                            target.sme_streaming_vector_bits() :
+                            512;
+        if (svl >= 256) {
+            ComputeUnitSpec sme_unit;
+            sme_unit.id = "arm_sme2_streaming";
+            sme_unit.kind = ComputeUnitKind::StreamingSIMD;
+            sme_unit.scope = ExecutionScope::ClusterStreaming;
+            sme_unit.tile_m = svl / 32;
+            sme_unit.vector_bits = svl;
+            sme_unit.register_count = 32;
+            sme_unit.throughput_ops_per_ns = peak_gops * kSmeStreamingPeakMult;
+            sme_unit.min_stage_alu_ops = 12;
+            sme_unit.compatible_with_profiler = false;
+            units->push_back(std::move(sme_unit));
         }
+    }
 
-        if (target.has_feature(Target::SME2)) {
-            const int svl = target.sme_streaming_vector_bits() > 0 ?
-                                target.sme_streaming_vector_bits() :
-                                512;
-            if (svl >= 256) {
-                ComputeUnitSpec sme_unit;
-                sme_unit.id = "arm_sme2_streaming";
-                sme_unit.kind = ComputeUnitKind::StreamingSIMD;
-                sme_unit.scope = ExecutionScope::ClusterStreaming;
-                sme_unit.tile_m = svl / 32;
-                sme_unit.vector_bits = svl;
-                sme_unit.register_count = 32;
-                sme_unit.throughput_ops_per_ns = peak_gops * 1.5;
-                sme_unit.min_stage_alu_ops = 12;
-                sme_unit.compatible_with_profiler = false;
-                caps.compute_units.push_back(std::move(sme_unit));
-            }
-        }
+    if (target.arch == Target::X86 && target.has_feature(Target::AVX512_SapphireRapids)) {
+        ComputeUnitSpec amx;
+        amx.id = "x86_amx_tile";
+        amx.kind = ComputeUnitKind::MatrixTile;
+        amx.scope = ExecutionScope::Thread;
+        amx.requires_bilinear_mma = true;
+        amx.supported_lhs_types = {BFloat(16), Int(8), UInt(8)};
+        amx.supported_acc_types = {Float(32), Int(32)};
+        amx.tile_m = 16;
+        amx.tile_n = 16;
+        amx.tile_k = 32;
+        amx.vector_bits = 512;
+        amx.register_count = 8;
+        amx.throughput_ops_per_ns = peak_gops * kAmxPeakMult;
+        amx.enabled_in_halide_codegen = true;
+        units->push_back(std::move(amx));
+    }
+}
 
-        if (target.arch == Target::X86 && target.has_feature(Target::AVX512_SapphireRapids)) {
-            ComputeUnitSpec amx;
-            amx.id = "x86_amx_tile";
-            amx.kind = ComputeUnitKind::MatrixTile;
-            amx.scope = ExecutionScope::Thread;
-            amx.requires_bilinear_mma = true;
-            amx.supported_lhs_types = {BFloat(16), Int(8), UInt(8)};
-            amx.supported_acc_types = {Float(32), Int(32)};
-            amx.tile_m = 16;
-            amx.tile_n = 16;
-            amx.tile_k = 32;
-            amx.vector_bits = 512;
-            amx.register_count = 8;
-            amx.throughput_ops_per_ns = peak_gops * 8.0;
-            amx.enabled_in_halide_codegen = true;
-            caps.compute_units.push_back(std::move(amx));
-            any_matrix_tile_unit = true;
+// GPU compute units: warp SIMD, CUDA tensor-core WMMA shapes, and Metal `simdgroup_matrix`.
+void add_gpu_compute_units(const Target &target,
+                           const HardwareProfile &hw,
+                           int warp_width,
+                           double peak_gops,
+                           std::vector<ComputeUnitSpec> *units) {
+    ComputeUnitSpec gpu_simd;
+    gpu_simd.id = "gpu_warp_simd";
+    gpu_simd.kind = ComputeUnitKind::NativeSIMD;
+    gpu_simd.scope = ExecutionScope::WarpCooperative;
+    gpu_simd.tile_m = warp_width;
+    gpu_simd.vector_bits = warp_width * 32;
+    gpu_simd.register_count = std::max(32, hw.gpu.max_registers_per_thread);
+    gpu_simd.throughput_ops_per_ns = peak_gops;
+    units->push_back(std::move(gpu_simd));
+
+    // NVIDIA Tensor Core WMMA shapes supported by `src/ExtractWMMAOperations.cpp`.
+    if (target.has_feature(Target::CUDA) && target.get_cuda_capability_lower_bound() >= 75) {
+        struct WmmaShape {
+            const char *id;
+            int m;
+            int n;
+            int k;
+        };
+        constexpr WmmaShape kShapes[] = {
+            {"cuda_wmma_16x16x16", 16, 16, 16},
+            {"cuda_wmma_32x8x16", 32, 8, 16},
+            {"cuda_wmma_8x32x16", 8, 32, 16},
+        };
+        for (const WmmaShape &sh : kShapes) {
+            ComputeUnitSpec wmma;
+            wmma.id = sh.id;
+            wmma.kind = ComputeUnitKind::MatrixTile;
+            wmma.scope = ExecutionScope::WarpCooperative;
+            wmma.requires_bilinear_mma = true;
+            wmma.supported_lhs_types = {Float(16), BFloat(16), Int(8), UInt(8)};
+            wmma.supported_acc_types = {Float(32), Float(16), Int(32)};
+            wmma.tile_m = sh.m;
+            wmma.tile_n = sh.n;
+            wmma.tile_k = sh.k;
+            wmma.vector_bits = warp_width * 32;
+            wmma.register_count = std::max(64, hw.gpu.max_registers_per_thread);
+            wmma.throughput_ops_per_ns = peak_gops * kWmmaPeakMult;
+            wmma.enabled_in_halide_codegen = true;
+            units->push_back(std::move(wmma));
         }
+    }
+
+    // Apple Silicon `simdgroup_matrix` (`8x8x8` `MemoryType::Tile` lowering in `CodeGen_Metal_Dev`).
+    if (target.has_feature(Target::Metal) && target.arch == Target::ARM) {
+        ComputeUnitSpec mtl_mma;
+        mtl_mma.id = "metal_simdgroup_8x8";
+        mtl_mma.kind = ComputeUnitKind::MatrixTile;
+        mtl_mma.scope = ExecutionScope::WarpCooperative;
+        mtl_mma.requires_bilinear_mma = true;
+        mtl_mma.supported_lhs_types = {Float(16), Float(32)};
+        mtl_mma.supported_acc_types = {Float(32), Float(16)};
+        mtl_mma.tile_m = 8;
+        mtl_mma.tile_n = 8;
+        mtl_mma.tile_k = 8;
+        mtl_mma.vector_bits = warp_width * 32;
+        mtl_mma.register_count = std::max(64, hw.gpu.max_registers_per_thread);
+        mtl_mma.throughput_ops_per_ns = peak_gops * kMetalSimdgroupMatrixPeakMult;
+        mtl_mma.enabled_in_halide_codegen = true;
+        units->push_back(std::move(mtl_mma));
+    }
+}
+
+// Scalar unit first, then the CPU or GPU units.
+std::vector<ComputeUnitSpec> derive_compute_units(const Target &target,
+                                                  const HardwareProfile &hw,
+                                                  const HardwareCapabilities &caps) {
+    const double peak_gops = peak_gops_of(hw);
+    std::vector<ComputeUnitSpec> units;
+    ComputeUnitSpec scalar;
+    scalar.id = "scalar";
+    scalar.kind = ComputeUnitKind::Scalar;
+    scalar.scope = ExecutionScope::Thread;
+    scalar.vector_bits = 32;
+    scalar.register_count = 16;
+    scalar.throughput_ops_per_ns = std::max(1.0, peak_gops * kScalarPeakFraction);
+    units.push_back(std::move(scalar));
+
+    if (caps.is_gpu) {
+        add_gpu_compute_units(target, hw, caps.warp_width, peak_gops, &units);
     } else {
-        ComputeUnitSpec gpu_simd;
-        gpu_simd.id = "gpu_warp_simd";
-        gpu_simd.kind = ComputeUnitKind::NativeSIMD;
-        gpu_simd.scope = ExecutionScope::WarpCooperative;
-        gpu_simd.tile_m = caps.warp_width;
-        gpu_simd.vector_bits = caps.warp_width * 32;
-        gpu_simd.register_count = std::max(32, hw.gpu.max_registers_per_thread);
-        gpu_simd.throughput_ops_per_ns = peak_gops;
-        caps.compute_units.push_back(std::move(gpu_simd));
-
-        // NVIDIA Tensor Core WMMA shapes supported by `src/ExtractWMMAOperations.cpp`.
-        if (target.has_feature(Target::CUDA) && target.get_cuda_capability_lower_bound() >= 75) {
-            struct WmmaShape {
-                const char *id;
-                int m;
-                int n;
-                int k;
-            };
-            constexpr WmmaShape kShapes[] = {
-                {"cuda_wmma_16x16x16", 16, 16, 16},
-                {"cuda_wmma_32x8x16", 32, 8, 16},
-                {"cuda_wmma_8x32x16", 8, 32, 16},
-            };
-            for (const WmmaShape &sh : kShapes) {
-                ComputeUnitSpec wmma;
-                wmma.id = sh.id;
-                wmma.kind = ComputeUnitKind::MatrixTile;
-                wmma.scope = ExecutionScope::WarpCooperative;
-                wmma.requires_bilinear_mma = true;
-                wmma.supported_lhs_types = {Float(16), BFloat(16), Int(8), UInt(8)};
-                wmma.supported_acc_types = {Float(32), Float(16), Int(32)};
-                wmma.tile_m = sh.m;
-                wmma.tile_n = sh.n;
-                wmma.tile_k = sh.k;
-                wmma.vector_bits = caps.warp_width * 32;
-                wmma.register_count = std::max(64, hw.gpu.max_registers_per_thread);
-                wmma.throughput_ops_per_ns = peak_gops * 4.0;
-                wmma.enabled_in_halide_codegen = true;
-                caps.compute_units.push_back(std::move(wmma));
-            }
-            any_matrix_tile_unit = true;
-        }
-
-        // Apple Silicon `simdgroup_matrix` (`8x8x8` `MemoryType::Tile` lowering in `CodeGen_Metal_Dev`).
-        if (target.has_feature(Target::Metal) && target.arch == Target::ARM) {
-            ComputeUnitSpec mtl_mma;
-            mtl_mma.id = "metal_simdgroup_8x8";
-            mtl_mma.kind = ComputeUnitKind::MatrixTile;
-            mtl_mma.scope = ExecutionScope::WarpCooperative;
-            mtl_mma.requires_bilinear_mma = true;
-            mtl_mma.supported_lhs_types = {Float(16), Float(32)};
-            mtl_mma.supported_acc_types = {Float(32), Float(16)};
-            mtl_mma.tile_m = 8;
-            mtl_mma.tile_n = 8;
-            mtl_mma.tile_k = 8;
-            mtl_mma.vector_bits = caps.warp_width * 32;
-            mtl_mma.register_count = std::max(64, hw.gpu.max_registers_per_thread);
-            mtl_mma.throughput_ops_per_ns = peak_gops * 2.0;
-            mtl_mma.enabled_in_halide_codegen = true;
-            caps.compute_units.push_back(std::move(mtl_mma));
-            any_matrix_tile_unit = true;
-        }
+        add_cpu_compute_units(target, hw, peak_gops, &units);
     }
+    return units;
+}
 
-    // 2. Ordered N-tier MemoryHierarchy.
-    auto &tiers = model.memory.tiers;
-    {
-        MemoryTierSpec reg;
-        reg.tier = MemoryTierId::Register;
-        reg.name = "register";
-        reg.halide_mem_type = MemoryType::Register;
-        reg.scope = ExecutionScope::Thread;
-        reg.capacity_bytes = caps.is_gpu ?
-                                 static_cast<uint64_t>(std::max(64, tuning.grammar.gpu_thread_local_max_bytes)) :
-                                 static_cast<uint64_t>((std::max(8, hw.simd.num_vector_registers) *
-                                                        std::max(64, hw.simd.vector_bits)) /
-                                                       8);
-        reg.utilization_cap = tuning.pruner.register_unroll_utilization_cap;
-        reg.line_or_bank_bytes = 4;
-        reg.requires_constant_extents = true;
-        tiers.push_back(std::move(reg));
+// CPU stack, L1D, and per-thread share of L2.
+void add_cpu_cache_tiers(const HardwareProfile &hw,
+                         const TuningConfig &tuning,
+                         std::vector<MemoryTierSpec> *tiers) {
+    const uint64_t thread_stack = hw.core_topology.thread_stack_bytes > 0 ?
+                                      hw.core_topology.thread_stack_bytes :
+                                      kDefaultThreadStackBytes;
+    const uint64_t os_stack = static_cast<uint64_t>(
+        tuning.grammar.stack_thread_fraction * static_cast<double>(thread_stack));
+    MemoryTierSpec stk;
+    stk.tier = MemoryTierId::CPUStack;
+    stk.name = "stack";
+    stk.halide_mem_type = MemoryType::Stack;
+    stk.scope = ExecutionScope::Thread;
+    stk.capacity_bytes = std::min<uint64_t>(
+        os_stack, static_cast<uint64_t>(std::max(0, tuning.grammar.stack_alloc_max_bytes)));
+    stk.utilization_cap = 1.0;
+    stk.line_or_bank_bytes = cache_line_bytes_of(hw);
+    stk.requires_constant_extents = true;
+    tiers->push_back(std::move(stk));
+
+    MemoryTierSpec l1;
+    l1.tier = MemoryTierId::L1D;
+    l1.name = "l1d";
+    l1.halide_mem_type = MemoryType::Auto;
+    l1.scope = ExecutionScope::BlockOrCore;
+    l1.capacity_bytes = hw.cache_hierarchy.l1d_bytes_per_core > 0 ?
+                            hw.cache_hierarchy.l1d_bytes_per_core :
+                            kDefaultL1dBytes;
+    l1.utilization_cap = tuning.grammar.l1d_budget_fraction;
+    l1.line_or_bank_bytes = cache_line_bytes_of(hw);
+    tiers->push_back(std::move(l1));
+
+    const int smt = std::max(1, hw.core_topology.smt_threads_per_core);
+    const int cluster_cores = hw.cache_hierarchy.l2_shared_across_cluster ?
+                                  std::max(1, hw.cache_hierarchy.cores_per_l2_cluster) :
+                                  1;
+    const double eff_sharers =
+        static_cast<double>(cluster_cores) * (smt > 1 ? tuning.grammar.l2_smt_sharer_factor : 1.0);
+    const uint64_t raw_l2 = hw.cache_hierarchy.l2_bytes_per_core > 0 ?
+                                hw.cache_hierarchy.l2_bytes_per_core :
+                                kDefaultL2Bytes;
+    MemoryTierSpec l2;
+    l2.tier = MemoryTierId::L2;
+    l2.name = "l2";
+    l2.halide_mem_type = MemoryType::Auto;
+    l2.scope = hw.cache_hierarchy.l2_shared_across_cluster ?
+                   ExecutionScope::Cluster :
+                   ExecutionScope::BlockOrCore;
+    l2.capacity_bytes = static_cast<uint64_t>(static_cast<double>(raw_l2) / eff_sharers);
+    l2.utilization_cap = tuning.grammar.l2_budget_fraction;
+    l2.line_or_bank_bytes = cache_line_bytes_of(hw);
+    tiers->push_back(std::move(l2));
+}
+
+// GPU shared memory, plus an async-copy alias of it when `cp.async` is available.
+void add_gpu_shared_tiers(const HardwareProfile &hw,
+                          const HardwareCapabilities &caps,
+                          const TuningConfig &tuning,
+                          std::vector<MemoryTierSpec> *tiers) {
+    MemoryTierSpec sh;
+    sh.tier = MemoryTierId::GPUShared;
+    sh.name = "gpu_shared";
+    sh.halide_mem_type = MemoryType::GPUShared;
+    sh.scope = ExecutionScope::BlockOrCore;
+    sh.capacity_bytes = hw.gpu.threadgroup_memory_bytes > 0 ?
+                            hw.gpu.threadgroup_memory_bytes :
+                            kDefaultGpuSharedBytes;
+    sh.utilization_cap = tuning.grammar.gpu_shared_utilization_cap;
+    sh.line_or_bank_bytes = std::max(4, hw.gpu.shared_bank_width_bytes);
+    sh.num_banks_or_sets = std::max(1, hw.gpu.shared_memory_banks);
+    sh.liveness_interval_packed = true;
+    tiers->push_back(sh);
+
+    if (!caps.async_copy_units.empty()) {
+        MemoryTierSpec sha = std::move(sh);
+        sha.tier = MemoryTierId::GPUSharedAsync;
+        sha.name = "gpu_shared_async";
+        sha.halide_mem_type = MemoryType::GPUSharedAsync;
+        tiers->push_back(std::move(sha));
     }
+}
+
+// Ordered tiers from registers out to DRAM.
+MemoryHierarchy derive_memory_tiers(const HardwareProfile &hw,
+                                    const HardwareCapabilities &caps,
+                                    const TuningConfig &tuning) {
+    MemoryHierarchy memory;
+    auto &tiers = memory.tiers;
+
+    MemoryTierSpec reg;
+    reg.tier = MemoryTierId::Register;
+    reg.name = "register";
+    reg.halide_mem_type = MemoryType::Register;
+    reg.scope = ExecutionScope::Thread;
+    reg.capacity_bytes = caps.is_gpu ?
+                             static_cast<uint64_t>(std::max(64, tuning.grammar.gpu_thread_local_max_bytes)) :
+                             static_cast<uint64_t>((std::max(8, hw.simd.num_vector_registers) *
+                                                    std::max(64, hw.simd.vector_bits)) /
+                                                   8);
+    reg.utilization_cap = tuning.grammar.register_accum_utilization_cap;
+    reg.line_or_bank_bytes = 4;
+    reg.requires_constant_extents = true;
+    tiers.push_back(std::move(reg));
+
+    const bool any_matrix_tile_unit =
+        std::any_of(caps.compute_units.begin(), caps.compute_units.end(),
+                    [](const ComputeUnitSpec &u) { return u.kind == ComputeUnitKind::MatrixTile; });
     if (any_matrix_tile_unit) {
         MemoryTierSpec tile_reg;
         tile_reg.tier = MemoryTierId::TileRegister;
         tile_reg.name = "tile_register";
         tile_reg.halide_mem_type = MemoryType::Tile;
         tile_reg.scope = caps.is_gpu ? ExecutionScope::WarpCooperative : ExecutionScope::Thread;
-        tile_reg.capacity_bytes = 8192;
+        tile_reg.capacity_bytes = kTileRegisterBytes;
         tile_reg.utilization_cap = 1.0;
         tile_reg.requires_constant_extents = true;
         tiers.push_back(std::move(tile_reg));
     }
-    if (!caps.is_gpu) {
-        const uint64_t thread_stack = hw.core_topology.thread_stack_bytes > 0 ?
-                                          hw.core_topology.thread_stack_bytes :
-                                          1048576ULL;
-        const uint64_t os_stack = static_cast<uint64_t>(
-            tuning.grammar.stack_thread_fraction * static_cast<double>(thread_stack));
-        MemoryTierSpec stk;
-        stk.tier = MemoryTierId::CPUStack;
-        stk.name = "stack";
-        stk.halide_mem_type = MemoryType::Stack;
-        stk.scope = ExecutionScope::Thread;
-        stk.capacity_bytes = std::min<uint64_t>(
-            os_stack, static_cast<uint64_t>(std::max(0, tuning.grammar.stack_alloc_max_bytes)));
-        stk.utilization_cap = 1.0;
-        stk.line_or_bank_bytes = std::max(32, hw.cache_hierarchy.cache_line_bytes);
-        stk.requires_constant_extents = true;
-        tiers.push_back(std::move(stk));
 
-        MemoryTierSpec l1;
-        l1.tier = MemoryTierId::L1D;
-        l1.name = "l1d";
-        l1.halide_mem_type = MemoryType::Auto;
-        l1.scope = ExecutionScope::BlockOrCore;
-        l1.capacity_bytes = hw.cache_hierarchy.l1d_bytes_per_core > 0 ?
-                                hw.cache_hierarchy.l1d_bytes_per_core :
-                                32768ULL;
-        l1.utilization_cap = tuning.grammar.l1d_budget_fraction;
-        l1.line_or_bank_bytes = std::max(32, hw.cache_hierarchy.cache_line_bytes);
-        tiers.push_back(std::move(l1));
-
-        const int smt = std::max(1, hw.core_topology.smt_threads_per_core);
-        const int cluster_cores = hw.cache_hierarchy.l2_shared_across_cluster ?
-                                      std::max(1, hw.cache_hierarchy.cores_per_l2_cluster) :
-                                      1;
-        const double eff_sharers =
-            static_cast<double>(cluster_cores) * (smt > 1 ? tuning.grammar.l2_smt_sharer_factor : 1.0);
-        const uint64_t raw_l2 = hw.cache_hierarchy.l2_bytes_per_core > 0 ?
-                                    hw.cache_hierarchy.l2_bytes_per_core :
-                                    1048576ULL;
-        MemoryTierSpec l2;
-        l2.tier = MemoryTierId::L2;
-        l2.name = "l2";
-        l2.halide_mem_type = MemoryType::Auto;
-        l2.scope = hw.cache_hierarchy.l2_shared_across_cluster ?
-                       ExecutionScope::Cluster :
-                       ExecutionScope::BlockOrCore;
-        l2.capacity_bytes = static_cast<uint64_t>(static_cast<double>(raw_l2) / eff_sharers);
-        l2.utilization_cap = tuning.grammar.l2_budget_fraction;
-        l2.line_or_bank_bytes = std::max(32, hw.cache_hierarchy.cache_line_bytes);
-        tiers.push_back(std::move(l2));
+    if (caps.is_gpu) {
+        add_gpu_shared_tiers(hw, caps, tuning, &tiers);
     } else {
-        const uint64_t sh_bytes = hw.gpu.threadgroup_memory_bytes > 0 ?
-                                      hw.gpu.threadgroup_memory_bytes :
-                                      32768ULL;
-        MemoryTierSpec sh;
-        sh.tier = MemoryTierId::GPUShared;
-        sh.name = "gpu_shared";
-        sh.halide_mem_type = MemoryType::GPUShared;
-        sh.scope = ExecutionScope::BlockOrCore;
-        sh.capacity_bytes = sh_bytes;
-        sh.utilization_cap = tuning.grammar.gpu_shared_utilization_cap;
-        sh.line_or_bank_bytes = std::max(4, hw.gpu.shared_bank_width_bytes);
-        sh.num_banks_or_sets = std::max(1, hw.gpu.shared_memory_banks);
-        sh.liveness_interval_packed = true;
-        tiers.push_back(std::move(sh));
-
-        if (!caps.async_copy_units.empty()) {
-            MemoryTierSpec sha = tiers.back();
-            sha.tier = MemoryTierId::GPUSharedAsync;
-            sha.name = "gpu_shared_async";
-            sha.halide_mem_type = MemoryType::GPUSharedAsync;
-            tiers.push_back(std::move(sha));
-        }
+        add_cpu_cache_tiers(hw, tuning, &tiers);
     }
+
     if (hw.cache_hierarchy.slc_or_l3_bytes > 0 && (!caps.is_gpu || hw.gpu.unified_memory)) {
         MemoryTierSpec slc;
         slc.tier = MemoryTierId::SLCOrLLC;
@@ -452,45 +526,60 @@ HardwareModel HardwareModel::from_profile(const Target &target,
         slc.halide_mem_type = MemoryType::Auto;
         slc.scope = ExecutionScope::Device;
         slc.capacity_bytes = hw.cache_hierarchy.slc_or_l3_bytes;
-        slc.utilization_cap = 0.85;
-        slc.line_or_bank_bytes = std::max(32, hw.cache_hierarchy.cache_line_bytes);
+        slc.utilization_cap = kSlcUtilizationCap;
+        slc.line_or_bank_bytes = cache_line_bytes_of(hw);
         tiers.push_back(std::move(slc));
     }
-    {
-        MemoryTierSpec dram;
-        dram.tier = MemoryTierId::DRAM;
-        dram.name = "dram";
-        dram.halide_mem_type = caps.is_gpu ? MemoryType::GPUTexture : MemoryType::Heap;
-        dram.scope = ExecutionScope::Device;
-        dram.capacity_bytes = 0;  // Unbounded device DRAM
-        dram.utilization_cap = 1.0;
-        dram.line_or_bank_bytes = std::max(32, hw.cache_hierarchy.cache_line_bytes);
-        tiers.push_back(std::move(dram));
-    }
 
-    // 3. Calibrated CostModelParams.
-    CostModelParams &c = model.costs;
+    MemoryTierSpec dram;
+    dram.tier = MemoryTierId::DRAM;
+    dram.name = "dram";
+    dram.halide_mem_type = caps.is_gpu ? MemoryType::GPUTexture : MemoryType::Heap;
+    dram.scope = ExecutionScope::Device;
+    dram.capacity_bytes = 0;  // Unbounded device DRAM
+    dram.utilization_cap = 1.0;
+    dram.line_or_bank_bytes = cache_line_bytes_of(hw);
+    tiers.push_back(std::move(dram));
+    return memory;
+}
+
+// Probed rates (with fixed on-chip/DRAM ratios) and the TuningConfig overhead priors.
+CostModelParams derive_costs(const HardwareProfile &hw, bool is_gpu, const TuningConfig &tuning) {
+    CostModelParams c;
     c.dram_bw_bytes_per_ns =
         std::max(1.0, hw.memory_system.measured_dram_bw_gbps > 0.0 ?
                           hw.memory_system.measured_dram_bw_gbps :
                           hw.memory_system.sustained_dram_bw_gbps);
-    c.slc_bw_bytes_per_ns = c.dram_bw_bytes_per_ns * 2.5;
-    c.l2_bw_bytes_per_ns = c.dram_bw_bytes_per_ns * 6.0;
-    c.l1_bw_bytes_per_ns = c.dram_bw_bytes_per_ns * 14.0;
+    c.slc_bw_bytes_per_ns = c.dram_bw_bytes_per_ns * kSlcOverDramBw;
+    c.l2_bw_bytes_per_ns = c.dram_bw_bytes_per_ns * kL2OverDramBw;
+    c.l1_bw_bytes_per_ns = c.dram_bw_bytes_per_ns * kL1OverDramBw;
     c.sustained_alu_ops_per_ns =
         std::max(1.0, hw.memory_system.sustained_gops > 0.0 ?
                           hw.memory_system.sustained_gops :
-                          ((caps.is_gpu ? 0.35 : 0.40) * peak_gops));
+                          ((is_gpu ? kGpuSustainedPeakFraction : kCpuSustainedPeakFraction) * peak_gops_of(hw)));
     c.alloc_ns_per_byte = std::max(0.0, hw.memory_system.alloc_ns_per_byte);
     c.launch_or_barrier_ns =
-        caps.is_gpu ? (hw.memory_system.gpu_launch_ns > 0.0 ?
-                           hw.memory_system.gpu_launch_ns :
-                           tuning.pruner.gpu_kernel_launch_ns) :
-                      tuning.pruner.cpu_parallel_barrier_ns;
+        is_gpu ? (hw.memory_system.gpu_launch_ns > 0.0 ?
+                      hw.memory_system.gpu_launch_ns :
+                      tuning.pruner.gpu_kernel_launch_ns) :
+                 tuning.pruner.cpu_parallel_barrier_ns;
     c.per_task_dispatch_ns = tuning.pruner.cpu_per_task_dispatch_ns;
     c.strided_simd_penalty = tuning.pruner.strided_load_simd_penalty;
     c.histogram_simd_penalty = tuning.pruner.histogram_simd_penalty;
+    return c;
+}
 
+}  // namespace
+
+HardwareModel HardwareModel::from_profile(const Target &target,
+                                          const HardwareProfile &hw,
+                                          const TuningConfig &tuning) {
+    HardwareModel model;
+    model.raw_profile = hw;
+    model.caps = derive_capabilities(target, hw, tuning);
+    model.caps.compute_units = derive_compute_units(target, hw, model.caps);
+    model.memory = derive_memory_tiers(hw, model.caps, tuning);
+    model.costs = derive_costs(hw, model.caps.is_gpu, tuning);
     return model;
 }
 

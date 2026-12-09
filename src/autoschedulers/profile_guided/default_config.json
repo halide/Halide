@@ -74,11 +74,7 @@
     ]
   },
   "pruner": {
-    "l1d_utilization_cap": 0.75,
-    "l2_utilization_cap": 0.85,
-    "l2_smt_contention_factor": 1.25,
     "tlb_utilization_cap": 0.8,
-    "register_unroll_utilization_cap": 0.75,
     "register_total_utilization_cap": 0.85,
     "max_rvar_unroll": 64,
     "stack_hard_cap_bytes": 32768,

@@ -599,6 +599,23 @@ bool json_read_positive_double(const std::map<std::string, JsonValue> &obj,
     return true;
 }
 
+bool json_read_nonneg_double(const std::map<std::string, JsonValue> &obj,
+                             const char *section,
+                             const char *key,
+                             double *out,
+                             const char *context_label) {
+    auto it = obj.find(key);
+    if (it == obj.end()) {
+        return false;
+    }
+    const JsonValue &v = it->second;
+    user_assert(v.type == JsonType::Number && std::isfinite(v.num_val) && v.num_val >= 0.0)
+        << "ProfileGuided: " << context_label << " field '" << qualify_field(section, key)
+        << "' must be a finite number >= 0\n";
+    *out = v.num_val;
+    return true;
+}
+
 std::string json_escape(const std::string &s) {
     std::string out;
     out.reserve(s.size() + 2);
@@ -654,6 +671,121 @@ std::string format_json_double(double value) {
         s += ".0";
     }
     return s;
+}
+
+JsonWriter::JsonWriter() {
+    os_.imbue(std::locale::classic());
+}
+
+void JsonWriter::newline_indent(size_t depth) {
+    os_ << '\n'
+        << std::string(2 * depth, ' ');
+}
+
+void JsonWriter::before_value() {
+    if (after_key_) {
+        after_key_ = false;
+        return;
+    }
+    if (stack_.empty()) {
+        return;
+    }
+    Frame &f = stack_.back();
+    internal_assert(!f.is_object) << "JsonWriter: object member written without a key\n";
+    if (f.is_inline) {
+        os_ << (f.empty ? "" : ", ");
+    } else {
+        os_ << (f.empty ? "" : ",");
+        newline_indent(stack_.size());
+    }
+    f.empty = false;
+}
+
+JsonWriter &JsonWriter::key(const char *k) {
+    internal_assert(!stack_.empty() && stack_.back().is_object && !after_key_)
+        << "JsonWriter: key '" << k << "' outside an object\n";
+    Frame &f = stack_.back();
+    if (f.is_inline) {
+        os_ << (f.empty ? " " : ", ");
+    } else {
+        os_ << (f.empty ? "" : ",");
+        newline_indent(stack_.size());
+    }
+    f.empty = false;
+    os_ << "\"" << json_escape(k) << "\": ";
+    after_key_ = true;
+    return *this;
+}
+
+JsonWriter &JsonWriter::begin(bool is_object, Layout layout, char open) {
+    before_value();
+    const bool parent_inline = !stack_.empty() && stack_.back().is_inline;
+    stack_.push_back(Frame{is_object, parent_inline || layout == Layout::Inline});
+    os_ << open;
+    return *this;
+}
+
+JsonWriter &JsonWriter::end(char close) {
+    internal_assert(!stack_.empty() && !after_key_) << "JsonWriter: unbalanced '" << close << "'\n";
+    const Frame f = stack_.back();
+    stack_.pop_back();
+    if (!f.empty) {
+        if (!f.is_inline) {
+            newline_indent(stack_.size());
+        } else if (f.is_object) {
+            os_ << " ";
+        }
+    }
+    os_ << close;
+    return *this;
+}
+
+JsonWriter &JsonWriter::begin_object(Layout layout) {
+    return begin(/*is_object=*/true, layout, '{');
+}
+
+JsonWriter &JsonWriter::end_object() {
+    internal_assert(!stack_.empty() && stack_.back().is_object) << "JsonWriter: end_object outside an object\n";
+    return end('}');
+}
+
+JsonWriter &JsonWriter::begin_array(Layout layout) {
+    return begin(/*is_object=*/false, layout, '[');
+}
+
+JsonWriter &JsonWriter::end_array() {
+    internal_assert(!stack_.empty() && !stack_.back().is_object) << "JsonWriter: end_array outside an array\n";
+    return end(']');
+}
+
+JsonWriter &JsonWriter::value(const std::string &s) {
+    before_value();
+    os_ << "\"" << json_escape(s) << "\"";
+    return *this;
+}
+
+JsonWriter &JsonWriter::value(const char *s) {
+    return value(std::string(s));
+}
+
+JsonWriter &JsonWriter::value(bool b) {
+    before_value();
+    os_ << (b ? "true" : "false");
+    return *this;
+}
+
+JsonWriter &JsonWriter::value(double d) {
+    before_value();
+    os_ << (std::isfinite(d) ? format_json_double(d) : "null");
+    return *this;
+}
+
+JsonWriter &JsonWriter::string_array(const char *k, const std::vector<std::string> &items) {
+    key(k).begin_array(Layout::Inline);
+    for (const std::string &item : items) {
+        value(item);
+    }
+    return end_array();
 }
 
 }  // namespace ProfileGuided

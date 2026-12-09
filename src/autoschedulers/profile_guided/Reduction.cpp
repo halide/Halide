@@ -178,7 +178,7 @@ void schedule_gpu_scalar_root_update(StageScheduleSpec &st,
     const DimBound &rv0 = dims.rvars.back();
     if (u.gpu_cfg.rdom_strategy == RDomStrategy::AtomicParallel && u.gpu_atomic_ok && rv0.extent_est >= 32) {
         st.use_atomic = true;
-        const bool use_lanes = u.gpu_cfg.use_gpu_lanes && target_supports_gpu_lanes(u.target, u.hw);
+        const bool use_lanes = u.gpu_cfg.use_gpu_lanes && HardwareCapabilities::gpu_lanes_supported(u.target, u.hw);
         const int b1 = use_lanes ?
                            u.warp :
                            clamp_int(u.warp * 4, u.warp, (std::min)(u.max_threads, u.gtune.portable_gpu_max_workgroup));
@@ -212,7 +212,7 @@ void schedule_gpu_1d_root_update(StageScheduleSpec &st,
         // `GPULane`/`GPUThread` along `rx` with hardware atomics and bind `y` to `GPUBlock`.
         st.use_atomic = true;
         const DimBound &rv0 = dims.rvars.back();
-        const bool use_lanes = u.gpu_cfg.use_gpu_lanes && target_supports_gpu_lanes(u.target, u.hw);
+        const bool use_lanes = u.gpu_cfg.use_gpu_lanes && HardwareCapabilities::gpu_lanes_supported(u.target, u.hw);
         const int b1 = use_lanes ?
                            u.warp :
                            clamp_int(u.warp * 2, u.warp, (std::min)(u.max_threads, u.gtune.portable_gpu_max_workgroup));
@@ -415,7 +415,7 @@ void schedule_gpu_sequential_recurrence_update(StageScheduleSpec &st,
                                                const StageDimsInfo &dims,
                                                const GPUUpdateContext &u,
                                                std::set<std::string> &used_vars) {
-    const bool use_lanes = u.gpu_cfg.use_gpu_lanes && target_supports_gpu_lanes(u.target, u.hw);
+    const bool use_lanes = u.gpu_cfg.use_gpu_lanes && HardwareCapabilities::gpu_lanes_supported(u.target, u.hw);
     const int b1 = use_lanes ? u.warp : clamp_int(u.gpu_cfg.bx, u.warp, (std::min)(u.max_threads, 128));
     const int cx = (u.gpu_cfg.coarsen_x > 1 && dims.pure_dims[0].extent_est >= b1 * u.gpu_cfg.coarsen_x * 2) ?
                        (std::min)(u.gpu_cfg.coarsen_x, 4) :
@@ -545,7 +545,7 @@ void schedule_gpu_root_update_tiles(StageScheduleSpec &st,
     }
 
     const LoopAnnotation tx_ann =
-        (u.gpu_cfg.use_gpu_lanes && bx == u.warp && target_supports_gpu_lanes(u.target, u.hw)) ?
+        (u.gpu_cfg.use_gpu_lanes && bx == u.warp && HardwareCapabilities::gpu_lanes_supported(u.target, u.hw)) ?
             LoopAnnotation::GPULane :
             LoopAnnotation::GPUThread;
     st.bindings.push_back({tx_var, tx_ann, false});
@@ -623,7 +623,7 @@ bool try_schedule_gpu_block_register_update(StageScheduleSpec &st,
         }
 
         const LoopAnnotation px_ann =
-            (u.gpu_cfg.use_gpu_lanes && bx == u.warp && target_supports_gpu_lanes(u.target, u.hw)) ?
+            (u.gpu_cfg.use_gpu_lanes && bx == u.warp && HardwareCapabilities::gpu_lanes_supported(u.target, u.hw)) ?
                 LoopAnnotation::GPULane :
                 LoopAnnotation::GPUThread;
         st.bindings.push_back({px_var, px_ann, false});

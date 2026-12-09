@@ -157,7 +157,11 @@ bool test_sha256_and_json() {
     PGAS_CHECK(custom_cfg.func_graph.default_spatial_extent == 1024);
     PGAS_CHECK(custom_cfg.grammar.max_inlined_ast_ops == 80);
     PGAS_CHECK(custom_cfg.grammar.max_splits_per_axis == 8);
-    PGAS_CHECK(std::abs(custom_cfg.pruner.l1d_utilization_cap - 0.80) < 1e-9);
+    // Deprecated pruner alias of grammar.l1d_budget_fraction; the grammar key wins when both are set.
+    PGAS_CHECK(std::abs(custom_cfg.grammar.l1d_budget_fraction - 0.80) < 1e-9);
+    const TuningConfig both_cfg = TuningConfig::parse_json(
+        R"({"grammar": {"l2_budget_fraction": 0.7}, "pruner": {"l2_utilization_cap": 0.5}})");
+    PGAS_CHECK(std::abs(both_cfg.grammar.l2_budget_fraction - 0.7) < 1e-9);
     PGAS_CHECK(std::abs(custom_cfg.search.nnls_ridge_lambda - 2.5) < 1e-9);
     PGAS_CHECK(std::abs(custom_cfg.search.cegar_low_utilization_ratio - 0.60) < 1e-9);
 
@@ -414,7 +418,7 @@ bool test_func_graph_tracer_grammar_pruner_and_cache() {
     std::string key2 = compute_cache_key(p, target, hw, opts);
     PGAS_CHECK(key1 == key2 && key1.size() == 64);
     Options tweaked_opts = opts;
-    tweaked_opts.tuning.pruner.l1d_utilization_cap = 0.60;
+    tweaked_opts.tuning.grammar.l1d_budget_fraction = 0.60;
     std::string key3 = compute_cache_key(p, target, hw, tweaked_opts);
     PGAS_CHECK(key3 != key1);
     // Equivalent target spellings (bare features vs. with their implied features) share a key.
@@ -565,15 +569,15 @@ bool test_nine_algebraic_invariants() {
         const int cpu_pad = compute_coprime_stride_modulus(*fn, {1024, 8}, /*is_gpu_shared=*/false, 8, set_hw, gtune);
         PGAS_CHECK(cpu_pad == 1040);
 
-        // Invariant 8: Hardware-parametric `max_vector_load_bytes` & `target_supports_gpu_lanes`.
+        // Invariant 8: Hardware-parametric `max_vector_load_bytes` & `HardwareCapabilities::gpu_lanes_supported`.
         Target cuda_t("x86-64-linux-cuda-cuda_capability_80");
         Target vk_t("x86-64-linux-vulkan");
         Target metal_arm_t("arm-64-macos-metal");
         Target metal_x86_t("x86-64-macos-metal");
-        PGAS_CHECK(target_supports_gpu_lanes(cuda_t, gpu_hw));
-        PGAS_CHECK(target_supports_gpu_lanes(metal_arm_t, gpu_hw));
-        PGAS_CHECK(!target_supports_gpu_lanes(metal_x86_t, gpu_hw));
-        PGAS_CHECK(!target_supports_gpu_lanes(vk_t, gpu_hw));
+        PGAS_CHECK(HardwareCapabilities::gpu_lanes_supported(cuda_t, gpu_hw));
+        PGAS_CHECK(HardwareCapabilities::gpu_lanes_supported(metal_arm_t, gpu_hw));
+        PGAS_CHECK(!HardwareCapabilities::gpu_lanes_supported(metal_x86_t, gpu_hw));
+        PGAS_CHECK(!HardwareCapabilities::gpu_lanes_supported(vk_t, gpu_hw));
 
         gpu_hw.gpu.max_vector_load_bytes = 8;
         PGAS_CHECK(compute_gpu_vector_load_lanes(*fn, cuda_t, gpu_hw, 64, 16) == 2);

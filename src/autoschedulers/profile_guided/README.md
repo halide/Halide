@@ -85,25 +85,31 @@ add_halide_library(
 
 ## Parameters (`autoscheduler.<key>=<value>`)
 
-| Key                  | Default                                      | Description                                                                                                                |
-| :------------------- | :------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------- |
-| `mode`               | `auto`                                       | `auto`, `full` (from scratch), `partial` (lock user-scheduled anchors), `refine` (recursive monotonic tuning), `retarget`. |
-| `hw_profile`         | Auto-probed                                  | Path to explicit `HardwareProfile` JSON file.                                                                              |
-| `config`             | [`default_config.json`](default_config.json) | Optional `TuningConfig` JSON file overriding `func_graph`, `grammar`, `pruner`, and `search` thresholds.                   |
-| `schedule_in`        | *(empty)*                                    | Optional canonical `ScheduleTree` JSON file to replay directly (`<1 ms`) or seed `partial`/`refine`/`retarget` modes.      |
-| `schedule_out`       | *(empty)*                                    | Optional output path to save the winning canonical `ScheduleTree` JSON alongside `.schedule.h`.                            |
-| `budget_sec`         | `60`                                         | Wall-clock time budget in seconds.                                                                                         |
-| `profile_runs`       | `5`                                          | Profiled (`Target::Profile`) epochs per candidate; wall-clock ranking uses Halide's adaptive benchmark loop instead.       |
-| `warmup_runs`        | `2`                                          | Unmeasured warmup runs before timing/profiling (also surfaces runtime errors before measurement).                          |
-| `num_candidates`     | `24`                                         | Seed tournament candidates evaluated per subgraph.                                                                         |
-| `input_spec`         | Synthetic                                    | Optional representative input specification JSON.                                                                          |
-| `sandbox_mode`       | `worker`                                     | `worker` (`halide_profile_guided_worker`) or `in_process`.                                                                 |
-| `exec_hook`          | *(empty)*                                    | Cross-compilation remote execution wrapper script.                                                                         |
-| `cache_dir`          | *(disabled)*                                 | Content-addressed disk cache directory (keyed by pipeline, target, options, and the plugin binary's hash).                 |
-| `strict_determinism` | `0`                                          | Enforce deterministic seed, tie-breaking, and profile.                                                                     |
-| `seed`               | `1337`                                       | Deterministic PRNG seed.                                                                                                   |
-| `memory_limit`       | `0`                                          | Optional per-candidate allocation cap in bytes.                                                                            |
-| `explain`            | `1`                                          | Comment each `Func` in the emitted schedule with why its directives were chosen (also the `reason` field in JSON/reports). |
+| Key                   | Default           | Description                                                                                                                |
+| :-------------------- | :---------------- | :------------------------------------------------------------------------------------------------------------------------- |
+| `mode`                | `auto`            | `auto`, `full` (from scratch), `partial` (lock user-scheduled anchors), `refine` (recursive monotonic tuning), `retarget`. |
+| `hw_profile`          | Auto-probed       | Path to explicit `HardwareProfile` JSON file.                                                                              |
+| `config`              | Built-in defaults | Optional `TuningConfig` JSON file overriding `func_graph`, `grammar`, `pruner`, and `search` thresholds.                   |
+| `schedule_in`         | *(empty)*         | Optional canonical `ScheduleTree` JSON file to replay directly (`<1 ms`) or seed `partial`/`refine`/`retarget` modes.      |
+| `schedule_out`        | *(empty)*         | Optional output path to save the winning canonical `ScheduleTree` JSON alongside `.schedule.h`.                            |
+| `report_out`          | *(empty)*         | Optional output path for the JSON decision report (phases, cuts, batches, per-Func winner choices).                        |
+| `budget_sec`          | `60`              | Wall-clock time budget in seconds.                                                                                         |
+| `profile_runs`        | `5`               | Profiled (`Target::Profile`) epochs per candidate; wall-clock ranking uses Halide's adaptive benchmark loop instead.       |
+| `warmup_runs`         | `2`               | Unmeasured warmup runs before timing/profiling (also surfaces runtime errors before measurement).                          |
+| `num_candidates`      | `24`              | Seed tournament candidates evaluated per subgraph.                                                                         |
+| `input_spec`          | Synthetic         | Optional representative input specification JSON.                                                                          |
+| `sandbox_mode`        | `worker`          | `worker` (`halide_profile_guided_worker`) or `in_process`.                                                                 |
+| `exec_hook`           | *(empty)*         | Cross-compilation remote execution wrapper script.                                                                         |
+| `cache_dir`           | *(disabled)*      | Content-addressed disk cache directory (keyed by pipeline, target, options, and the plugin binary's hash).                 |
+| `strict_determinism`  | `0`               | Enforce deterministic seed, tie-breaking, and profile.                                                                     |
+| `seed`                | `1337`            | Deterministic PRNG seed.                                                                                                   |
+| `memory_limit`        | `0`               | Optional per-candidate allocation cap in bytes.                                                                            |
+| `worker_path`         | Searched          | `halide_profile_guided_worker` path; else `HL_PROFILE_GUIDED_WORKER`, then next to the plugin or host executable.          |
+| `explain`             | `1`               | Comment each `Func` in the emitted schedule with why its directives were chosen (also the `reason` field in JSON/reports). |
+| `experiment`          | *(empty)*         | Diagnostic run instead of a search: `work`, `time`, or `group_additivity` (see `docs/DESIGN.md` §2.1).                     |
+| `experiment_rounds`   | `3`               | Interleaved timing rounds for `time` / `group_additivity`; the fastest round is kept.                                      |
+| `experiment_variants` | `0`               | Extra regroupings of the `schedule_in` tree measured by `group_additivity`.                                                |
+| `experiment_out`      | *(empty)*         | JSON output path for the experiment's results (required with `experiment`).                                                |
 
 ## Hardware Profiles
 
