@@ -38,6 +38,10 @@ constexpr int64_t kMaxStencilSpan = 4096;
 constexpr int64_t kUnknownProducerExtent = 4096;
 // Alignment quanta (`align_quantum_x/y`) are capped at this many points.
 constexpr int kMaxAlignQuantum = 64;
+// RVar-controlled branch fanout is capped at this many branches.
+constexpr int kMaxRVarMuxFanout = 16;
+// A reuse lane must span at least this many points.
+constexpr int64_t kMinReuseLaneExtent = 8;
 
 // Interior probes of a stage's required boxes (see `compute_probe_boxes`): the shift applied to
 // the domain midpoint and the minimum extent to probe it, and the narrow / wide windows of the
@@ -552,7 +556,7 @@ void record_gather_dims(const std::vector<const CollectedCallSite *> &sites, int
     }
 }
 
-// Maximum branch fanout (capped at 16) of `Select` chains, `mux` calls, or an `RDom::where`
+// Maximum branch fanout (capped at `kMaxRVarMuxFanout`) of `Select` chains, `mux` calls, or an `RDom::where`
 // predicate controlled only by RVars (not pure vars). Unrolling a constant RVar over an M-way
 // branch lets `Simplify` fold away M - 1 inactive branches per iteration.
 int detect_rvar_mux_branch_factor(const Definition &def,
@@ -606,7 +610,7 @@ int detect_rvar_mux_branch_factor(const Definition &def,
                 }
                 const int chain = count_chain(count_chain, Expr(op));
                 if (chain > max_branches) {
-                    max_branches = (std::min)(16, chain);
+                    max_branches = (std::min)(kMaxRVarMuxFanout, chain);
                 }
                 self->visit_base(op);
             },
@@ -619,7 +623,7 @@ int detect_rvar_mux_branch_factor(const Definition &def,
                     !expr_uses_any_var(op->args[0], pure_var_set)) {
                     const int m = static_cast<int>(op->args.size()) - 1;
                     if (m > max_branches) {
-                        max_branches = (std::min)(16, m);
+                        max_branches = (std::min)(kMaxRVarMuxFanout, m);
                     }
                 }
                 self->visit_base(op);
@@ -1491,7 +1495,7 @@ void analyze_stage_operand_reuse_matrix(const std::vector<CollectedCallSite> &ca
     int best_lane = -1;
     int best_score = -1;
     for (int d = 0; d < n_pure; ++d) {
-        if (sa.pure_dims[static_cast<size_t>(d)].extent_est < 8) {
+        if (sa.pure_dims[static_cast<size_t>(d)].extent_est < kMinReuseLaneExtent) {
             continue;
         }
         if (coalesced[static_cast<size_t>(d)] >= 1 && broadcast[static_cast<size_t>(d)] >= 1) {
@@ -2352,7 +2356,7 @@ void inherit_reuse_lane_from_sole_producer(const FuncGraphInfo &dag,
         grp.sites.front()->unfolded_args[pnode.preferred_reuse_lane_dim], pure_var_set);
     if (lpat.matched && lpat.mul_factor == 1 && lpat.div_factor == 1) {
         for (size_t di = 0; di < sa.pure_dims.size(); ++di) {
-            if (sa.pure_dims[di].var == lpat.pure_var && sa.pure_dims[di].extent_est >= 8) {
+            if (sa.pure_dims[di].var == lpat.pure_var && sa.pure_dims[di].extent_est >= kMinReuseLaneExtent) {
                 node.preferred_reuse_lane_dim = static_cast<int>(di);
                 break;
             }
