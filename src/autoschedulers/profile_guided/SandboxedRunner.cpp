@@ -2383,12 +2383,18 @@ std::vector<CandidateRunResult> evaluate_candidates_batch(
             pipeline, candidates, 0, dag, target, hw, options,
             collect_profile_counters, isolated_subgraph_id, batch_timer, &results);
         return results;
+    } catch (const Halide::Error &e) {
+        // Includes serialize_pipeline() failing in WITH_SERIALIZATION=OFF builds.
+        aslog(1) << "ProfileGuided: worker batch setup failed (" << e.what() << "); evaluating in process.\n";
+    } catch (const std::exception &e) {
+        aslog(1) << "ProfileGuided: worker batch setup failed (" << e.what() << "); evaluating in process.\n";
     } catch (...) {
-        evaluate_batch_in_process(
-            pipeline, candidates, 0, dag, target, hw, options,
-            collect_profile_counters, isolated_subgraph_id, batch_timer, &results);
-        return results;
+        aslog(1) << "ProfileGuided: worker batch setup failed (unknown exception); evaluating in process.\n";
     }
+    evaluate_batch_in_process(
+        pipeline, candidates, 0, dag, target, hw, options,
+        collect_profile_counters, isolated_subgraph_id, batch_timer, &results);
+    return results;
 }
 
 }  // namespace ProfileGuided
