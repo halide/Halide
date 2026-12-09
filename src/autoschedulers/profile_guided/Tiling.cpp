@@ -1,5 +1,6 @@
 #include "Tiling.h"
 
+#include "HardwareModel.h"
 #include "TensorTiler.h"
 
 #include <algorithm>
@@ -1082,7 +1083,8 @@ void apply_cpu_nested_tiling(FuncScheduleSpec &spec,
     if (sel.v_lanes >= 2) {
         xo_var = make_unique_var("pg_xo", used_vars);
         xi_var = make_unique_var("pg_xi", used_vars);
-        const bool can_shift_nested = (!target.has_feature(Target::TSAN) &&
+        const HardwareModel hm = HardwareModel::from_profile(target, HardwareProfile{});
+        const bool can_shift_nested = (!hm.caps.sanitizer_active &&
                                        sel.comp_vec_ext >= 2 * static_cast<int64_t>(sel.v_lanes) &&
                                        sel.vec_safe_ext >= 2 * static_cast<int64_t>(sel.v_lanes));
         const TailStrategy nested_tail = can_shift_nested ? TailStrategy::ShiftInwards : TailStrategy::GuardWithIf;
@@ -1186,16 +1188,15 @@ void apply_canonical_tiling(FuncScheduleSpec &spec,
         return;
     }
 
-    if (target.has_gpu_feature()) {
+    const HardwareModel hw_model = HardwareModel::from_profile(target, hw);
+    if (hw_model.caps.is_gpu) {
         // Prevent PartitionLoops from splitting any GPU stage (ComputeRoot, GPUShared, or Register)
         // around boundary-clamp conditions before FuseGPUThreadLoops injects `gpu_thread_barrier()`,
         // which otherwise creates thread-divergent barriers and exponential NVPTX loop duplication.
         spec.never_partition_all = true;
     }
 
-    const bool has_pure_def = !node.func.get_contents().defined() ?
-                                  (!node.stages.empty() && node.stages[0].stage_index == 0) :
-                                  node.func.has_pure_definition();
+    const bool has_pure_def = !node.stages.empty() && node.stages[0].is_pure;
     if (!has_pure_def || is_pure_undef_stage(node, 0)) {
         return;
     }
@@ -1212,10 +1213,8 @@ void apply_canonical_tiling(FuncScheduleSpec &spec,
     StageScheduleSpec st;
     st.stage_index = 0;
 
-    if (target.has_gpu_feature()) {
-        const bool portable_wg_cap = target.has_feature(Target::OpenCL) ||
-                                     target.has_feature(Target::Vulkan) ||
-                                     target.has_feature(Target::WebGPU);
+    if (hw_model.caps.is_gpu) {
+        const bool portable_wg_cap = hw_model.caps.portable_gpu_workgroup_cap;
         int max_threads = (std::max)(32, hw.gpu.max_threads_per_threadgroup > 0 ?
                                              hw.gpu.max_threads_per_threadgroup :
                                              gtune.portable_gpu_max_workgroup);

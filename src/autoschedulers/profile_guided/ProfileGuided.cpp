@@ -1,6 +1,7 @@
 #include "Analyzer.h"
 #include "DecisionLog.h"
 #include "GroupEval.h"
+#include "HardwareModel.h"
 #include "HardwareProfile.h"
 #include "Helpers.h"
 #include "Options.h"
@@ -56,10 +57,11 @@ void measure_host_costs(const Target &target, const Options &options, HardwarePr
     const double gops = sustained_stencil_gops(target);
     const double dram_gbps =
         sustained_dram_bandwidth_gbps(target, hw->cache_hierarchy.slc_or_l3_bytes);
-    mem.alloc_ns_per_byte = quantize(ns_per_byte, target.has_gpu_feature() ? (1.0 / 256.0) : (1.0 / 64.0));
+    const HardwareModel hw_model = HardwareModel::from_profile(target, *hw);
+    mem.alloc_ns_per_byte = quantize(ns_per_byte, hw_model.caps.is_gpu ? (1.0 / 256.0) : (1.0 / 64.0));
     mem.sustained_gops = quantize(gops, 1.0);
     mem.measured_dram_bw_gbps = quantize(dram_gbps, 1.0);
-    if (target.has_gpu_feature()) {
+    if (hw_model.caps.is_gpu) {
         const double launch_ns = gpu_kernel_launch_ns(target);
         mem.gpu_launch_ns = quantize(launch_ns, 500.0);
         aslog(1) << "ProfileGuided: measured GPU launch " << launch_ns << " ns, intermediate allocation "
@@ -154,7 +156,7 @@ bool needs_dynamic_proxy_trace(const FuncGraphInfo &dag, const FuncGraphTuningCo
         if (fn.cut_reason != "histogram_scatter") {
             continue;
         }
-        if (!fn.func.schedule().estimates().empty() || !fn.func.schedule().bounds().empty()) {
+        if (fn.has_explicit_bounds_or_estimates) {
             continue;
         }
         for (const DimBound &db : fn.root_bounds) {

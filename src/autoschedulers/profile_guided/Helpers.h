@@ -204,9 +204,26 @@ std::vector<int> synthesize_rfactor_splits(int64_t rvar_extent,
                                            int64_t target_parallelism,
                                            int natural_v);
 
-// 5. Exact producer box extents via Halide's Internal::box_required over consumer loop intervals,
-//    accounting for multi-stage update LHS domains (BoundsInference union invariant) and optional
-//    enclosing consumer `RVar` slice bounds (`fixed_rvar_extents`).
+// 5. BoundsOracle: encapsulates Halide's `Internal::box_required` queries over consumer loop
+//    intervals behind a clean service interface so downstream scheduling/tactic passes never
+//    touch raw `Halide::Internal::Function` ASTs directly.
+struct BoundsOracle {
+    static std::vector<int64_t> query_direct_box(
+        const FuncGraphInfo &dag,
+        const FuncNode &producer,
+        const FuncNode &consumer,
+        const std::vector<int64_t> &consumer_box_extents,
+        const std::map<std::string, int64_t> *fixed_rvar_extents = nullptr,
+        bool *matched_out = nullptr);
+
+    static std::vector<int64_t> query_exact_box(
+        const FuncGraphInfo &dag,
+        const FuncNode &producer,
+        const FuncNode &consumer,
+        const std::vector<int64_t> &consumer_box_extents,
+        const std::map<std::string, int64_t> *fixed_rvar_extents = nullptr);
+};
+
 std::vector<int64_t> compute_direct_producer_box_extents(
     const FuncGraphInfo &dag,
     const FuncNode &producer,

@@ -4633,6 +4633,43 @@ bool test_search_pipeline_and_memoized_group_evaluator() {
     return true;
 }
 
+bool test_bounds_oracle_and_algebra_firewall() {
+    Var x("x"), y("y"), k("k");
+    ImageParam a(Float(32), 2, "bo_a"), b(Float(32), 2, "bo_b");
+    a.set_estimates({{0, 64}, {0, 64}});
+    b.set_estimates({{0, 64}, {0, 64}});
+
+    Func mux_tbl("bo_mux"), blur("bo_blur"), out("bo_out");
+    mux_tbl(x, y, k) = mux(k, {a(x, y), b(x, y)});
+    blur(x, y) = mux_tbl(x - 1, y, 0) + mux_tbl(x, y, 1) + mux_tbl(x + 1, y, 0);
+    out(x, y) = blur(x, y) * 0.5f;
+    out.set_estimates({{0, 64}, {0, 64}});
+
+    Pipeline p(out);
+    const Target host_t = get_host_target();
+    HardwareProfile hw = HardwareProfile::probe_for_target(host_t, /*allow_host_probe=*/false);
+    FuncGraphInfo dag = analyze_func_graph(p, host_t, hw);
+
+    const FuncNode *mux_n = dag.find_node(mux_tbl.name());
+    const FuncNode *blur_n = dag.find_node(blur.name());
+    const FuncNode *out_n = dag.find_node(out.name());
+    PGAS_CHECK(mux_n != nullptr && blur_n != nullptr && out_n != nullptr);
+    PGAS_CHECK(!mux_n->stages.empty() &&
+               mux_n->stages[0].algebra.branch_folding.has_select_or_mux &&
+               mux_n->stages[0].algebra.branch_folding.is_pure_select_mux_only);
+    PGAS_CHECK(!blur_n->stages.empty() &&
+               !blur_n->stages[0].algebra.branch_folding.is_pure_select_mux_only);
+
+    bool matched = false;
+    const std::vector<int64_t> direct_box =
+        BoundsOracle::query_direct_box(dag, *mux_n, *blur_n, {16, 8}, nullptr, &matched);
+    PGAS_CHECK(matched && direct_box.size() == 3 && direct_box[0] == 18 && direct_box[1] == 8);
+    const std::vector<int64_t> exact_box =
+        BoundsOracle::query_exact_box(dag, *mux_n, *out_n, {16, 8});
+    PGAS_CHECK(exact_box.size() == 3 && exact_box[0] == 18 && exact_box[1] == 8);
+    return true;
+}
+
 int main() {
     try {
         if (!test_sha256_and_json()) {
@@ -4723,6 +4760,9 @@ int main() {
             return 1;
         }
         if (!test_search_pipeline_and_memoized_group_evaluator()) {
+            return 1;
+        }
+        if (!test_bounds_oracle_and_algebra_firewall()) {
             return 1;
         }
     } catch (const Halide::Error &e) {

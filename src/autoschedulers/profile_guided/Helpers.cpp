@@ -86,6 +86,9 @@ bool can_inline_func(const FuncNode &node) {
     if (node.is_output || is_extern_func(node) || node.is_structural_cut) {
         return false;
     }
+    if (node.can_be_inlined) {
+        return true;
+    }
     if (node.func.get_contents().defined()) {
         return node.func.can_be_inlined();
     }
@@ -105,7 +108,13 @@ bool is_hard_semantic_cut_node(const FuncNode &node) {
 }
 
 bool is_pure_undef_stage(const FuncNode &node, int stage_index) {
-    if (stage_index != 0 || !node.func.get_contents().defined() || !node.func.has_pure_definition()) {
+    if (stage_index != 0) {
+        return false;
+    }
+    if (node.is_pure_undef) {
+        return true;
+    }
+    if (!node.func.get_contents().defined() || !node.func.has_pure_definition()) {
         return false;
     }
     const std::vector<Expr> &vals = node.func.values();
@@ -124,12 +133,15 @@ int num_func_stages(const FuncNode &node) {
     if (is_extern_func(node)) {
         return 0;
     }
+    if (!node.stages.empty()) {
+        return static_cast<int>(node.stages.size());
+    }
     if (node.func.get_contents().defined()) {
         int n = node.func.has_pure_definition() ? 1 : 0;
         n += static_cast<int>(node.func.updates().size());
         return n;
     }
-    return static_cast<int>(node.stages.size());
+    return 0;
 }
 
 const StageAnalysis *find_stage_analysis(const FuncNode &node, int stage_index) {
@@ -153,6 +165,9 @@ const FuncTraceSummary *find_trace_summary(const TraceReport *trace, const std::
 }
 
 std::vector<std::string> get_pure_storage_args(const FuncNode &node) {
+    if (!node.pure_args.empty()) {
+        return node.pure_args;
+    }
     if (node.func.get_contents().defined() && !node.func.args().empty()) {
         return node.func.args();
     }
@@ -344,10 +359,11 @@ TailStrategy select_tail_strategy(int stage_index,
                                   bool outer_is_parallel,
                                   bool is_internal_alloc) {
     (void)is_internal_alloc;
-    if (stage_index >= 1 || is_rvar || target.has_gpu_feature()) {
+    const HardwareModel hm = HardwareModel::from_profile(target, HardwareProfile{});
+    if (stage_index >= 1 || is_rvar || hm.caps.is_gpu) {
         return TailStrategy::GuardWithIf;
     }
-    if (outer_is_parallel && target.has_feature(Target::TSAN)) {
+    if (outer_is_parallel && hm.caps.sanitizer_active) {
         return TailStrategy::GuardWithIf;
     }
     if (safe_extent >= 2 * static_cast<int64_t>(factor)) {
@@ -1809,7 +1825,7 @@ void promote_round_up_tails(ScheduleTree &tree, const FuncGraphInfo &dag) {
         for (const BoundExtentSpec &b : spec.bound_extents) {
             pinned_dims.insert(b.dim_var);
         }
-        const std::vector<std::string> &pure_args = node.func.args();
+        const std::vector<std::string> pure_args = get_pure_storage_args(node);
         for (StageScheduleSpec &st : spec.stages) {
             if (st.stage_index != 0) {
                 continue;
@@ -1833,6 +1849,27 @@ void promote_round_up_tails(ScheduleTree &tree, const FuncGraphInfo &dag) {
             }
         }
     }
+}
+
+std::vector<int64_t> BoundsOracle::query_direct_box(
+    const FuncGraphInfo &dag,
+    const FuncNode &producer,
+    const FuncNode &consumer,
+    const std::vector<int64_t> &consumer_box_extents,
+    const std::map<std::string, int64_t> *fixed_rvar_extents,
+    bool *matched_out) {
+    return compute_direct_producer_box_extents(
+        dag, producer, consumer, consumer_box_extents, fixed_rvar_extents, matched_out);
+}
+
+std::vector<int64_t> BoundsOracle::query_exact_box(
+    const FuncGraphInfo &dag,
+    const FuncNode &producer,
+    const FuncNode &consumer,
+    const std::vector<int64_t> &consumer_box_extents,
+    const std::map<std::string, int64_t> *fixed_rvar_extents) {
+    return compute_exact_producer_box_extents(
+        dag, producer, consumer, consumer_box_extents, fixed_rvar_extents);
 }
 
 }  // namespace ProfileGuided

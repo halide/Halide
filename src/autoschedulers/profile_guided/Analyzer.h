@@ -90,6 +90,10 @@ struct FuncNode {
     bool is_output = false;
     bool is_extern = false;
     bool is_wrapper = false;
+    bool can_be_inlined = false;
+    bool has_explicit_bounds_or_estimates = false;
+    bool is_pure_undef = false;
+    std::vector<std::string> pure_args;
     int num_tuple_elements = 1;
     std::vector<Type> output_types;
     int bytes_per_point = 4;
@@ -147,6 +151,8 @@ struct FuncGraphInfo {
     std::vector<Subgraph> subgraphs;
     int max_pyramid_depth = 0;
     std::vector<Argument> inferred_args;
+    std::set<std::string> structural_scalar_params;
+    std::set<std::pair<std::string, int>> structural_buffer_dims;
     std::shared_ptr<BoxQueryCache> box_cache = std::make_shared<BoxQueryCache>();
 
     const FuncNode *find_node(const std::string &name) const {

@@ -58,79 +58,8 @@ std::string escape_cpp_str(const std::string &s) {
 void collect_structural_param_references(const FuncGraphInfo &dag,
                                          std::set<std::string> &hot_scalar_params,
                                          std::set<std::pair<std::string, int>> &hot_buffer_dims) {
-    auto record_var = [&](const Variable *v) {
-        if (!v || !v->param.defined()) {
-            return;
-        }
-        if (!v->param.is_buffer()) {
-            if (v->type.is_int() || v->type.is_uint()) {
-                hot_scalar_params.insert(v->param.name());
-            }
-            return;
-        }
-        const std::string &pname = v->param.name();
-        const std::string ext_prefix = pname + ".extent.";
-        if (v->name.rfind(ext_prefix, 0) == 0) {
-            const int d = std::atoi(v->name.c_str() + ext_prefix.size());
-            if (d >= 0 && d < v->param.dimensions()) {
-                hot_buffer_dims.emplace(pname, d);
-            }
-        }
-    };
-
-    auto scan_expr = [&](const Expr &root, bool in_rdom_or_div) {
-        if (!root.defined()) {
-            return;
-        }
-        std::unordered_set<const IRNode *> visited;
-        visit_with(
-            root,
-            [&](auto *, const Variable *op) {
-                if (in_rdom_or_div) {
-                    record_var(op);
-                }
-            },
-            [&](auto *self, const Div *op) {
-                if (!visited.insert(op).second) return;
-                visit_with(op->b, [&](auto *, const Variable *v) { record_var(v); });
-                self->visit_base(op);
-            },
-            [&](auto *self, const Mod *op) {
-                if (!visited.insert(op).second) return;
-                visit_with(op->b, [&](auto *, const Variable *v) { record_var(v); });
-                self->visit_base(op);
-            },
-            [&](auto *self, const Let *op) {
-                if (!visited.insert(op).second) return;
-                self->visit_base(op);
-            });
-    };
-
-    for (const FuncNode &fn : dag.nodes) {
-        if (!fn.func.get_contents().defined() || fn.is_extern) {
-            continue;
-        }
-        auto scan_def = [&](const Definition &def) {
-            if (!def.defined()) return;
-            for (const ReductionVariable &rv : def.schedule().rvars()) {
-                scan_expr(rv.min, true);
-                scan_expr(rv.extent, true);
-            }
-            for (const Expr &v : def.values()) {
-                scan_expr(v, false);
-            }
-            for (const Expr &a : def.args()) {
-                scan_expr(a, false);
-            }
-            if (def.predicate().defined()) {
-                scan_expr(def.predicate(), true);
-            }
-        };
-        scan_def(fn.func.definition());
-        for (const Definition &u : fn.func.updates()) {
-            scan_def(u);
-        }
-    }
+    hot_scalar_params = dag.structural_scalar_params;
+    hot_buffer_dims = dag.structural_buffer_dims;
 }
 
 }  // namespace

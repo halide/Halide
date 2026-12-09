@@ -1,4 +1,6 @@
 #include "RecomputeOrStore.h"
+
+#include "HardwareModel.h"
 #include "Helpers.h"
 
 #include "ASLog.h"
@@ -39,7 +41,7 @@ bool is_recompute_candidate(const FuncNode &node, const FuncGraphInfo &dag) {
         node.consumers.empty()) {
         return false;
     }
-    if (node.func.get_contents().defined() && !node.func.can_be_inlined()) {
+    if (!can_inline_func(node)) {
         return false;
     }
     for (const std::string &c : node.consumers) {
@@ -54,7 +56,8 @@ bool is_recompute_candidate(const FuncNode &node, const FuncGraphInfo &dag) {
 }  // namespace
 
 void mark_cheaper_to_recompute(const Target &target, const HardwareProfile &hw, FuncGraphInfo &dag) {
-    const bool is_gpu = target.has_gpu_feature();
+    const HardwareModel hw_model = HardwareModel::from_profile(target, hw);
+    const bool is_gpu = hw_model.caps.is_gpu;
     const double ops_per_ns = (std::max)(1.0, hw.memory_system.sustained_gops > 0.0 ?
                                                   hw.memory_system.sustained_gops :
                                                   ((is_gpu ? 0.35 : 1.0) * hw.memory_system.peak_fp32_gflops));

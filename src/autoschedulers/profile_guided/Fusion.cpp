@@ -1,5 +1,6 @@
 #include "Fusion.h"
 
+#include "HardwareModel.h"
 #include "Helpers.h"
 
 #include <algorithm>
@@ -105,8 +106,9 @@ void solve_fusion_cuts(const Target &target,
                        const HardwareProfile &hw,
                        const TuningConfig &tuning,
                        FuncGraphInfo &dag) {
+    const HardwareModel hw_model = HardwareModel::from_profile(target, hw, tuning);
     const int num_nodes = static_cast<int>(dag.nodes.size());
-    const bool is_gpu = target.has_gpu_feature();
+    const bool is_gpu = hw_model.caps.is_gpu;
     const int eff_threads = (std::max)(1, hw.core_topology.effective_threads());
     const uint64_t l2_bytes = hw.cache_hierarchy.l2_bytes_per_core > 0 ?
                                   hw.cache_hierarchy.l2_bytes_per_core :
@@ -397,7 +399,7 @@ void solve_fusion_cuts(const Target &target,
         //    $\Delta\text{box} = 0$ hoists them to `ComputeRoot` once in < 5 us.
         if (!node.is_output && !node.is_extern && !node.consumers.empty() &&
             node.estimated_root_points <= tuning.func_graph.tiny_invariant_table_max_points &&
-            node.func.dimensions() <= 2 &&
+            node.root_bounds.size() <= 2 &&
             !node.stages.empty() && node.stages[0].ops.total_alu_ops() >= 3) {
             const int64_t ratio_min = (std::max)(1, tuning.func_graph.tiny_table_consumer_ratio);
             for (const std::string &cname : node.consumers) {
@@ -436,8 +438,7 @@ void solve_fusion_cuts(const Target &target,
     //    `GPUShared` tile working set (on a canonical 32x16 CTA) overflows `gpu_shared_cap` or
     //    when slow PTX backend compilation (`!Metal && !dynamic_caching`) requires a size cap.
     if (is_gpu) {
-        const bool fast_shader_codegen =
-            target.has_feature(Target::Metal) || hw.gpu.dynamic_caching;
+        const bool fast_shader_codegen = hw_model.caps.prefers_capacity_driven_gpu_fusion;
         const size_t min_split_members = fast_shader_codegen ? size_t{36} : size_t{18};
         for (int pass = 0; pass < 2; ++pass) {
             bool any_split = false;
@@ -590,7 +591,8 @@ bool should_checkpoint_trapezoid_by_roofline(const FuncGraphInfo &dag,
 
     // Physical Roofline test: compare extra halo ALU nanoseconds against saved DRAM read+write
     // plus kernel/barrier launch overhead.
-    const bool is_gpu = target.has_gpu_feature();
+    const HardwareModel hw_model = HardwareModel::from_profile(target, hw);
+    const bool is_gpu = hw_model.caps.is_gpu;
     const uint64_t bpp = static_cast<uint64_t>((std::max)(1, node.bytes_per_point));
     const uint64_t box_pts = (std::max)(uint64_t{1}, outer_box_bytes / bpp);
     const uint64_t root_pts = static_cast<uint64_t>((std::max)(int64_t{1}, node.estimated_root_points));

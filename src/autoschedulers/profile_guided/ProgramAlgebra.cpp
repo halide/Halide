@@ -1311,6 +1311,35 @@ StageAlgebra analyze_stage_definition(
     }
 
     if (is_pure_stage) {
+        bool saw_select_or_mux = false;
+        bool saw_arith = false;
+        for (const Expr &raw_v : def.values()) {
+            if (!raw_v.defined()) {
+                continue;
+            }
+            visit_with(
+                raw_v,
+                [&](auto *self, const Call *op) {
+                    if (op->is_intrinsic(Call::mux)) {
+                        saw_select_or_mux = true;
+                    }
+                    self->visit_base(op);
+                },
+                [&](auto *self, const auto *op) {
+                    if (op->node_type == IRNodeType::Select) {
+                        saw_select_or_mux = true;
+                    } else if (op->node_type == IRNodeType::Add ||
+                               op->node_type == IRNodeType::Sub ||
+                               op->node_type == IRNodeType::Mul ||
+                               op->node_type == IRNodeType::Div ||
+                               op->node_type == IRNodeType::Mod) {
+                        saw_arith = true;
+                    }
+                    self->visit_base(op);
+                });
+        }
+        alg.branch_folding.has_select_or_mux = saw_select_or_mux;
+        alg.branch_folding.is_pure_select_mux_only = saw_select_or_mux && !saw_arith;
         return alg;
     }
 

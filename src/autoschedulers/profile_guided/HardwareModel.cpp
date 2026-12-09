@@ -130,6 +130,13 @@ HardwareModel HardwareModel::from_profile(const Target &target,
     caps.supports_cpu_threads =
         !(target.arch == Target::WebAssembly && !target.has_feature(Target::WasmThreads));
     caps.supports_cuda_max_registers = target.has_feature(Target::CUDA);
+    caps.supports_gpu_tensor_cores =
+        target.has_feature(Target::CUDA) && target.get_cuda_capability_lower_bound() >= 75;
+    caps.prefers_capacity_driven_gpu_fusion =
+        target.has_feature(Target::Metal) || hw.gpu.dynamic_caching;
+    caps.portable_gpu_workgroup_cap = target.has_feature(Target::OpenCL) ||
+                                      target.has_feature(Target::Vulkan) ||
+                                      target.has_feature(Target::WebGPU);
     caps.sanitizer_active =
         target.features_any_of({Target::TSAN, Target::ASAN, Target::MSAN});
     caps.warp_width = std::max(4, hw.gpu.warp_or_simdgroup_width > 0 ?

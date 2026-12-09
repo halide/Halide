@@ -1,5 +1,6 @@
 #include "TensorTiler.h"
 
+#include "HardwareModel.h"
 #include "Placement.h"
 
 #include <algorithm>
@@ -165,9 +166,9 @@ TensorTilePlan solve_gpu_nd_contraction_plan(const FuncNode &node,
     plan.reg_s1 = best_cy;
     plan.rvar_chunk = gpu_cfg.rvar_chunk > 0 ? gpu_cfg.rvar_chunk : gtune.rvar_stage_chunk_size;
     plan.rvar_inner_unroll = 4;
+    const HardwareModel hm = HardwareModel::from_profile(target, hw);
     plan.use_tensor_core_tile =
-        target.has_feature(Target::CUDA) && target.get_cuda_capability_lower_bound() >= 75 &&
-        is_narrow_matrix_contraction(node, dims);
+        hm.caps.supports_gpu_tensor_cores && is_narrow_matrix_contraction(node, dims);
     plan.valid = (plan.lane_width * plan.warp_y * plan.warp_z >= warp);
     return plan;
 }
@@ -755,7 +756,8 @@ void stage_contraction_operands_in_shared(ScheduleTree &tree,
                                           const GrammarTuningConfig &gtune,
                                           uint64_t shared_budget,
                                           uint64_t &active_shared_bytes_inout) {
-    if (!target.has_gpu_feature() || !gpu_cfg.stage_rvar_in_shared || shared_anchor_var.empty()) {
+    const HardwareModel hw_model = HardwareModel::from_profile(target, hw);
+    if (!hw_model.caps.is_gpu || !gpu_cfg.stage_rvar_in_shared || shared_anchor_var.empty()) {
         return;
     }
 
@@ -829,7 +831,7 @@ void stage_contraction_operands_in_shared(ScheduleTree &tree,
         ss.est_bytes = p_bytes;
 
         if (gtune.enable_gpu_shared_async && gpu_cfg.use_async_shared_copy &&
-            target.has_feature(Target::CUDA) && target.get_cuda_capability_lower_bound() >= 80 &&
+            !hw_model.caps.async_copy_units.empty() &&
             !pnode->has_boundary_clamp_select && p_e0 >= 4) {
             const int elem_b = (std::max)(1, widest_output_type(*pnode).bytes());
             const bool root_aligned_vec =

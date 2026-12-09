@@ -1647,7 +1647,8 @@ void apply_rdom_decomposition(FuncScheduleSpec &spec,
         // and tile freely across independent pure coordinates while keeping `RVar` order intact.
         const bool is_seq_recurrence = sa && sa->has_sequential_self_dep;
 
-        if (target.has_gpu_feature()) {
+        const HardwareModel hw_model = HardwareModel::from_profile(target, hw);
+        if (hw_model.caps.is_gpu) {
             apply_gpu_update_stage(st, spec, node, dims, compute_box_extents, sa, assoc,
                                    is_seq_recurrence, is_scatter, target, hw, gpu_cfg, gtune, used_vars);
         } else if (dims.rvars.empty()) {

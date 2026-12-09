@@ -163,6 +163,8 @@ struct BranchFoldTrait {
     bool has_pure_invariant_rvar_control = false;
     bool is_pure_boundary_clamp = false;
     bool is_identity_image_wrapper = false;
+    bool has_select_or_mux = false;
+    bool is_pure_select_mux_only = false;
 };
 
 struct StageAlgebra {

@@ -429,7 +429,7 @@ int64_t intermediate_sink_bytes(const FuncGraphInfo &dag, const ScheduleTree &tr
         required.push_back(db.extent_est);
     }
     int64_t bytes = sink.bytes_per_point;
-    for (int64_t e : round_up_computed_extents(*spec, sink.func.args(), required)) {
+    for (int64_t e : round_up_computed_extents(*spec, get_pure_storage_args(sink), required)) {
         bytes *= e;
     }
     return bytes;
@@ -575,7 +575,7 @@ void run_group_additivity_experiment(const Pipeline &pipeline,
             };
             if (sink[i] != i && producers_outside(node) && !node.is_extern && !node.is_wrapper &&
                 !hosts.count(node.name) &&
-                node.func.has_pure_definition() &&
+                !node.stages.empty() && node.stages[0].is_pure &&
                 tree.find_func(node.name) != nullptr) {
                 promotable.push_back(i);
             }
@@ -669,8 +669,9 @@ bool measure_group_profile_metrics(const Pipeline &pipeline,
         hw.memory_system.alloc_ns_per_byte > 0.0 ?
             hw.memory_system.alloc_ns_per_byte :
             intermediate_alloc_ns_per_byte(target);
+    const HardwareModel hw_model = HardwareModel::from_profile(target, hw, options.tuning);
     const double launch_ns =
-        target.has_gpu_feature() ?
+        hw_model.caps.is_gpu ?
             (hw.memory_system.gpu_launch_ns > 0.0 ?
                  hw.memory_system.gpu_launch_ns :
                  gpu_kernel_launch_ns(target)) :

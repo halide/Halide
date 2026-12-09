@@ -78,6 +78,9 @@ struct HardwareCapabilities {
     bool supports_gpu_lanes = false;
     bool supports_cpu_threads = true;
     bool supports_cuda_max_registers = false;
+    bool supports_gpu_tensor_cores = false;
+    bool prefers_capacity_driven_gpu_fusion = false;
+    bool portable_gpu_workgroup_cap = false;
     bool sanitizer_active = false;
     int max_shader_vector_lanes = 16;
     int max_gpu_workgroup_threads = 1024;
