@@ -73,25 +73,19 @@ public:
     std::vector<ScheduleTree> propose_candidates(const TacticalContext &ctx,
                                                  const ScheduleTree &base_tree) const;
 
-    // Structural fusion-group & macro-tactic registry (used for group merging & seeding).
+    // GroupMerge, GatherSplitCone, SlicePyramidHoist, ContractionMicroKernel,
+    // ScatterPrivatization, and BottleneckRefinement. Seeds Phase 2 candidate pools
+    // (`enumerate_subgraph_candidates`) and drives the Phase 4 group-merge passes.
+    // BottleneckRefinement proposes nothing without telemetry or bottleneck indices.
     static const TacticRegistry &default_registry();
 
-    // Bottleneck-directed CEGAR & local neighborhood tactic registry (used for Phase 4 refinement).
+    // FuseSiblings, SynthesizeGuards, and BottleneckRefinement: the Phase 4 CEGAR neighborhood
+    // around the current best schedule.
     static const TacticRegistry &cegar_registry();
 
 private:
     std::vector<std::unique_ptr<ScheduleTactic>> tactics_;
 };
-
-// Built-in Level-B Macro-Tactic factories:
-std::unique_ptr<ScheduleTactic> make_group_merge_tactic();
-std::unique_ptr<ScheduleTactic> make_gather_split_cone_tactic();
-std::unique_ptr<ScheduleTactic> make_slice_pyramid_hoist_tactic();
-std::unique_ptr<ScheduleTactic> make_contraction_micro_kernel_tactic();
-std::unique_ptr<ScheduleTactic> make_scatter_privatization_tactic();
-std::unique_ptr<ScheduleTactic> make_bottleneck_refinement_tactic();
-std::unique_ptr<ScheduleTactic> make_sibling_fusion_tactic();
-std::unique_ptr<ScheduleTactic> make_guard_synthesis_tactic();
 
 }  // namespace ProfileGuided
 }  // namespace Autoscheduler

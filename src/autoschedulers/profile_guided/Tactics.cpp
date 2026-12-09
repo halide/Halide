@@ -2725,12 +2725,12 @@ std::vector<ScheduleTree> TacticRegistry::propose_candidates(const TacticalConte
 const TacticRegistry &TacticRegistry::default_registry() {
     static const TacticRegistry reg = []() {
         TacticRegistry r;
-        r.register_tactic(make_group_merge_tactic());
-        r.register_tactic(make_gather_split_cone_tactic());
-        r.register_tactic(make_slice_pyramid_hoist_tactic());
-        r.register_tactic(make_contraction_micro_kernel_tactic());
-        r.register_tactic(make_scatter_privatization_tactic());
-        r.register_tactic(make_bottleneck_refinement_tactic());
+        r.register_tactic(std::make_unique<GroupMergeTactic>());
+        r.register_tactic(std::make_unique<GatherSplitConeTactic>());
+        r.register_tactic(std::make_unique<SlicePyramidHoistTactic>());
+        r.register_tactic(std::make_unique<ContractionMicroKernelTactic>());
+        r.register_tactic(std::make_unique<ScatterPrivatizationTactic>());
+        r.register_tactic(std::make_unique<BottleneckRefinementTactic>());
         return r;
     }();
     return reg;
@@ -2739,44 +2739,12 @@ const TacticRegistry &TacticRegistry::default_registry() {
 const TacticRegistry &TacticRegistry::cegar_registry() {
     static const TacticRegistry reg = []() {
         TacticRegistry r;
-        r.register_tactic(make_sibling_fusion_tactic());
-        r.register_tactic(make_guard_synthesis_tactic());
-        r.register_tactic(make_bottleneck_refinement_tactic());
+        r.register_tactic(std::make_unique<SiblingFusionTactic>());
+        r.register_tactic(std::make_unique<GuardSynthesisTactic>());
+        r.register_tactic(std::make_unique<BottleneckRefinementTactic>());
         return r;
     }();
     return reg;
-}
-
-std::unique_ptr<ScheduleTactic> make_group_merge_tactic() {
-    return std::make_unique<GroupMergeTactic>();
-}
-
-std::unique_ptr<ScheduleTactic> make_gather_split_cone_tactic() {
-    return std::make_unique<GatherSplitConeTactic>();
-}
-
-std::unique_ptr<ScheduleTactic> make_slice_pyramid_hoist_tactic() {
-    return std::make_unique<SlicePyramidHoistTactic>();
-}
-
-std::unique_ptr<ScheduleTactic> make_contraction_micro_kernel_tactic() {
-    return std::make_unique<ContractionMicroKernelTactic>();
-}
-
-std::unique_ptr<ScheduleTactic> make_scatter_privatization_tactic() {
-    return std::make_unique<ScatterPrivatizationTactic>();
-}
-
-std::unique_ptr<ScheduleTactic> make_bottleneck_refinement_tactic() {
-    return std::make_unique<BottleneckRefinementTactic>();
-}
-
-std::unique_ptr<ScheduleTactic> make_sibling_fusion_tactic() {
-    return std::make_unique<SiblingFusionTactic>();
-}
-
-std::unique_ptr<ScheduleTactic> make_guard_synthesis_tactic() {
-    return std::make_unique<GuardSynthesisTactic>();
 }
 
 }  // namespace ProfileGuided
