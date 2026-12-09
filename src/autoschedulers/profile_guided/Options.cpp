@@ -45,7 +45,10 @@ ScheduleMode parse_schedule_mode(const std::string &sched_mode_str) {
     return ScheduleMode::Auto;
 }
 
-// Consumes legacy `MachineParams` keys forwarded by generic autoscheduler harnesses so `parser.finish()` succeeds.
+// Accepts and ignores the Mullapudi2016 machine params (`parallelism`, `last_level_cache_size`,
+// `balance`) so build scripts written for that autoscheduler (tutorial lesson 21, several
+// apps/ CMakeLists) can switch to ProfileGuided unchanged; the hardware comes from
+// `hw_profile` or probing instead. Remove once those scripts pass per-autoscheduler params.
 void consume_legacy_machine_params(ParamParser &parser) {
     int dummy_parallelism = 0;
     uint64_t dummy_llc = 0;
