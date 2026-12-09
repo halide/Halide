@@ -5,7 +5,6 @@
 #include <algorithm>
 #include <cmath>
 #include <set>
-#include <unordered_set>
 
 namespace Halide {
 namespace Internal {
@@ -588,14 +587,13 @@ ScheduleDiagnosis analyze_schedule_state(const FuncGraphInfo &dag,
     const size_t n = std::min(dag.nodes.size(), tree.funcs.size());
     diag.funcs.resize(n);
 
-    std::unordered_set<int> active_set;
+    // Funcs whose legality, capacity, and cost are reported (the subgraph, or every Func).
+    std::vector<bool> active(n, subgraph_id < 0 || subgraph_id >= static_cast<int>(dag.subgraphs.size()));
     if (subgraph_id >= 0 && subgraph_id < static_cast<int>(dag.subgraphs.size())) {
         for (int idx : dag.subgraphs[static_cast<size_t>(subgraph_id)].func_indices) {
-            active_set.insert(idx);
-        }
-    } else {
-        for (size_t i = 0; i < n; ++i) {
-            active_set.insert(static_cast<int>(i));
+            if (idx >= 0 && static_cast<size_t>(idx) < n) {
+                active[static_cast<size_t>(idx)] = true;
+            }
         }
     }
 
@@ -610,7 +608,7 @@ ScheduleDiagnosis analyze_schedule_state(const FuncGraphInfo &dag,
     for (int i = static_cast<int>(n) - 1; i >= 0; --i) {
         const FuncNode &node = dag.nodes[static_cast<size_t>(i)];
         const FuncScheduleSpec &spec = tree.funcs[static_cast<size_t>(i)];
-        const bool active = active_set.count(i) > 0;
+        const bool is_active = active[static_cast<size_t>(i)];
         EvaluatedFuncState &fs = diag.funcs[static_cast<size_t>(i)];
         fs.func_index = i;
         fs.root_host_index = resolve_root_owner(dag, tree, i);
@@ -621,14 +619,14 @@ ScheduleDiagnosis analyze_schedule_state(const FuncGraphInfo &dag,
         fs.scope_paths.resize(static_cast<size_t>(std::max(1, n_st)));
 
         std::vector<ScopeEntry> enclosing_prefix;
-        if (!resolve_enclosing_prefix(dag, diag, spec, i, &enclosing_prefix) && active) {
+        if (!resolve_enclosing_prefix(dag, diag, spec, i, &enclosing_prefix) && is_active) {
             diag.legal = false;
             note_reject(diag, "missing_compute_at_var:" + node.name);
         }
 
         for (int s = 0; s < n_st; ++s) {
             SimulatedStage sim = simulate_func_stage(node, trace, spec, s);
-            if (!sim.valid && spec.placement != PlacementKind::ComputeInline && active) {
+            if (!sim.valid && spec.placement != PlacementKind::ComputeInline && is_active) {
                 diag.legal = false;
                 note_reject(diag, "invalid_stage_loops:" + node.name);
             }
@@ -656,7 +654,7 @@ ScheduleDiagnosis analyze_schedule_state(const FuncGraphInfo &dag,
                     (spec.memory_type == MemoryType::GPUShared ||
                      spec.memory_type == MemoryType::GPUSharedAsync) &&
                     fs.root_host_index >= 0) {
-                    reserve_gpu_shared(dag, tree, i, fs, active, diag);
+                    reserve_gpu_shared(dag, tree, i, fs, is_active, diag);
                 }
             }
         } else if (spec.placement == PlacementKind::ComputeInline) {
@@ -665,16 +663,16 @@ ScheduleDiagnosis analyze_schedule_state(const FuncGraphInfo &dag,
     }
 
     // 2. Unified analytical Roofline + allocation + launch + AST compile complexity breakdown.
-    for (int idx : active_set) {
-        if (idx < 0 || static_cast<size_t>(idx) >= n) {
+    for (size_t idx = 0; idx < n; ++idx) {
+        if (!active[idx]) {
             continue;
         }
-        const FuncNode &node = dag.nodes[static_cast<size_t>(idx)];
-        const FuncScheduleSpec &spec = tree.funcs[static_cast<size_t>(idx)];
+        const FuncNode &node = dag.nodes[idx];
+        const FuncScheduleSpec &spec = tree.funcs[idx];
         if (node.is_extern || (node.is_wrapper && node.producers.empty() && spec.virtual_nodes.empty())) {
             continue;
         }
-        EvaluatedFuncState &fs = diag.funcs[static_cast<size_t>(idx)];
+        EvaluatedFuncState &fs = diag.funcs[idx];
         fs.cost = estimate_func_cost(node, spec, fs, trace, hw_model, budgets);
         diag.total_runtime_ns += fs.cost.runtime_ns();
         diag.total_objective_ns += fs.cost.objective_ns();
