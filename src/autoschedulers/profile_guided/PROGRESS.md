@@ -1777,11 +1777,23 @@ the probed profiles.
 The handwritten `max_filter` schedule is slow here (74.8 ms vs 9.7 ms for PGAS);
 without it the GeoMean is `0.714x` → `0.828x` (Windows `0.857x`). `interpolate`,
 `camera_pipe`, `stencil_chain` and `local_laplacian` gain most from planning for
-all 18 threads. `conv_layer` lost ground: the old 6-thread, 512-bit profile
-happened to pick 16-wide float vectors with a 4-row unroll (9.9 ms). Correcting
-either value alone still gives ~12.2 ms, and an added 32-register micro-tile
-ladder (`4x5x1` like the handwritten ARM schedule) changed nothing. The gap is a
-search-space limit: vectors are capped at 2x the native width.
+all 18 threads. `conv_layer` and `iir_blur` lost ground: the old 6-thread,
+512-bit profile let PGAS use 16-wide float vectors (4x NEON), and `conv_layer`
+picked them with a 4-row unroll (9.9 ms). Isolating the two fields with
+`--hw-profile`:
+
+| Profile                       | `conv_layer` (ms) | `iir_blur` vs manual |
+| :---------------------------- | ----------------: | -------------------: |
+| 18 threads, 128-bit (shipped) |             12.51 |                1.20x |
+| 6 threads, 128-bit            |             12.21 |                1.02x |
+| 18 threads, 512-bit           |             15.17 |                1.30x |
+
+The thread count is right (it helps `iir_blur` and costs `conv_layer` nothing).
+Neither app is recovered by the profile alone: the grammar caps vectors at 2x
+the native width (`max_vector_multiple`), and `iir_blur` wants 4x NEON while
+`conv_layer` wants 4x NEON with a different unroll than the 512-bit profile
+produced. An added 32-register micro-tile ladder (`4x5x1`, as in the handwritten
+ARM schedule) did not change `conv_layer` and was dropped.
 
 ### 8.4 Metal Sweep (`host-metal`, 30 s, 4 ABBA launches, facts off)
 
@@ -1814,6 +1826,7 @@ comparable with the CUDA `0.701x`. `hist` is from a rerun after the atomics fix.
 
 1. Metal `camera_pipe` (0.13x) and `nl_means` (0.72x): compare the explained
    schedules against the handwritten ones.
-2. CPU `conv_layer`: allow vector multiples above 2 on 32-register ISAs.
+2. CPU `conv_layer` and `iir_blur`: try vector multiples of 4 on 128-bit,
+   32-register ISAs (NEON), where 2x native is only 8 floats.
 3. CPU `hist` (0.40x) and `lens_blur` (0.31x) stay the furthest from
    handwritten, as on Windows.

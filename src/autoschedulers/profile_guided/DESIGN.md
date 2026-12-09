@@ -212,6 +212,18 @@ ______________________________________________________________________
   require concrete physical boundaries to prevent register-spilling unroll
   factors, L1-thrashing tile heights, per-tile heap allocations, and
   TLB-thrashing planar channel loops.
+- **Probing rules** (from the macOS port, `PROGRESS.md` Section 8): every field
+  describes what Halide's generated code uses, not the most capable unit the
+  chip has. `performance_cores` counts every core class Halide's thread pool
+  runs at full speed (Apple `hw.perflevel<N>` levels are classified by name, so
+  M5 Max's "Super" and "Performance" levels are both performance cores); cache
+  sizes come from the performance class with the least cache per core;
+  `vector_bits` is the NEON/SVE/AVX width ordinary loops use, never the SME
+  streaming length; GPU core counts come from the driver (CUDA, OpenCL) or the
+  IORegistry (Metal). Getting these wrong cost more than any tuning threshold:
+  planning for 6 of 18 threads put M5 Max at 0.82x of handwritten instead of
+  0.94x. Checked-in profiles for specific machines live in `targets/`, and
+  `HL_DEBUG_AUTOSCHEDULE=1` prints the probed one.
 
 ### Decision 4: Soft Subgraph Partitioning, Skew-Aware Isolation, & Layout-Coordinated Grafting
 
@@ -442,7 +454,8 @@ capabilities:
 
 - **Shared Atomics, Streaming Prefetch, & Register Tuning *(Law 4)***:
   Privatizes data-dependent histogram/grid scatters across coalesced GPU warp
-  lanes (`.atomic()` + `GPUShared` / `GPULane`), emits non-faulting CPU
+  lanes (`.atomic()` + `GPUShared` / `GPULane`; only on backends whose Halide
+  codegen supports atomics, which excludes Metal), emits non-faulting CPU
   `.prefetch()` across streaming spatial loops, and sweeps
   `.gpu_max_registers()` occupancy caps on top CUDA kernels.
 
@@ -625,7 +638,8 @@ capabilities:
      dev host this costs ~160 ns/KB in first-touch page faults (1.31 ms for 8.4
      MB, 9x the 0.15 ms to compute it), measured per target by
      `intermediate_alloc_ns_per_byte`. It is a strong, machine-dependent force
-     toward fusion that no static schedule captures.
+     toward fusion that no static schedule captures: on macOS (Apple M5 Max)
+     `malloc` reuses freed large regions and the measured cost is ~0.
   3. Gather selectivity: `EdgeFootprint::data_dependent_dims` /
      `distinct_index_exprs_per_dim` record how many values a data-dependent
      index reads per consumer point, so recomputing a gathered producer is
@@ -713,9 +727,12 @@ it) and `sustained_gops` (ops/ns of vectorized, parallel stencil code) are
 optional; on host-JIT CPU targets with a probed profile they are measured at
 startup and rounded to 2^(k/4) steps. They drive the recompute-or-store decision
 (Decision 12). `sustained_dram_bw_gbps` is still a per-core formula when probed;
-measuring it (~25 GB/s on the dev host, against 98 GB/s from the formula)
-regressed `lens_blur` and `local_laplacian` because legacy thresholds were tuned
-against the formula, so it waits for those thresholds to be retired.
+measuring it (~25 GB/s on the Windows dev host, against 98 GB/s from the
+formula) regressed `lens_blur` and `local_laplacian` because legacy thresholds
+were tuned against the formula, so it waits for those thresholds to be retired.
+Apple M5 Max shows the same pattern with the error in the other direction
+(measured 345 GB/s, formula 152 GB/s): `lens_blur` improves and
+`local_laplacian` regresses, for no net change.
 
 Five algebraic pruning rules filter candidate `ScheduleTree`s before LLVM/device
 compilation:
@@ -1242,7 +1259,7 @@ ______________________________________________________________________
 | **5. Analytical Pruner**          | `AnalyticalPruner.h/.cpp`                                                                                                                                                                                                                | Implements L1D/GPUShared working-set bounds (with transitive inline & `RVar`-sliced footprints), cluster-shared L2/L3 & memory caps, span-aware TLB guard, accumulator-aware register pressure caps, and recompute-aware Roofline lower-bound ranking.                                                                                       |
 | **6. Candidate Runner**           | `SandboxedRunner.h/.cpp`, `WorkerPool.h/.cpp`, `WorkerProtocol.h`, `worker_main.cpp`, `RemoteHook.h/.cpp`                                                                                                                                | Persistent parallel `halide_profile_guided_worker --serve` pool (pipe protocol, compile-cost-aware admission, suspend-others-while-timing), RunGen-equivalent `Halide::Tools::benchmark` timing on estimate-sized inputs, in-process `ProfilerScope` + `custom_malloc` fallback, and `exec_hook` remote runner.                              |
 | **7. IsoSearch, Cache & Codegen** | `IsoSearch.h/.cpp`, `TournamentSearch.h/.cpp`, `SurrogateModel.h/.cpp`, `ScheduleCache.h/.cpp`, `Sha256Hasher.h/.cpp`, `ScheduleEmitter.h/.cpp`, `ScheduleExplainer.h/.cpp`                                                              | Subgraph isomorphism deduplication, Asynchronous Successive Halving (ASHA) multi-fidelity micro-kernel screening, skew-triggered standalone fallback, un-profiled grafting, 4-mode `SurrogateModel` + CEGAR refinement, equivalence verifier, SHA-256 JSON cache, and `.schedule.h` C++ emitter with plain-language per-`Func` explanations. |
-| **8. Test & Evaluation Suite**    | `scripts/eval_apps.py`, `test/autoschedulers/profile_guided/`                                                                                                                                                                            | Unit, end-to-end, multi-backend GPU codegen (`CUDA`/`Metal`/`Vulkan`/`D3D12`/`OpenCL`/`WebGPU`), Python bindings (`full`/`partial`/`refine`/`retarget`), 1D–5D DAG fuzzing, and interleaved (ABBA) `apps/` CPU/GPU benchmarking.                                                                                                             |
+| **8. Test & Evaluation Suite**    | `scripts/eval_apps.py`, `scripts/ceilings.py`, `scripts/roofline_probe.cpp`, `targets/`, `test/autoschedulers/profile_guided/`                                                                                                           | Unit, end-to-end, multi-backend GPU codegen (`CUDA`/`Metal`/`Vulkan`/`D3D12`/`OpenCL`/`WebGPU`), Python bindings (`full`/`partial`/`refine`/`retarget`), 1D–5D DAG fuzzing, and interleaved (ABBA) `apps/` CPU/GPU benchmarking.                                                                                                             |
 
 ### Code Simplicity, Clarity & Readability Principles
 
