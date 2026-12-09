@@ -30,6 +30,7 @@ add_autoscheduler(
     ScheduleEmitter.cpp
     ScheduleExplainer.cpp
     ScheduleGraph.cpp
+    ScheduleState.cpp
     ScheduleTree.cpp
     Sha256Hasher.cpp
     SurrogateModel.cpp

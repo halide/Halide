@@ -4,6 +4,7 @@
 #include "GuardSynthesizer.h"
 #include "HardwareModel.h"
 #include "Reduction.h"
+#include "ScheduleState.h"
 #include "TensorTiler.h"
 #include "Tiling.h"
 
@@ -48,56 +49,21 @@ struct PlacementState {
     std::vector<std::string> rvar_scope_key_of;
     std::vector<uint64_t> active_l2_per_root;
     std::vector<uint64_t> active_sliding_l1_per_root;
-    std::vector<uint64_t> active_shared_per_root;
-    // Per-kernel live `GPUShared` bytes indexed by topological step (`FuseGPUThreadLoops` packs
-    // non-overlapping `GPUShared` liveness intervals into one shared arena).
-    std::vector<std::vector<uint64_t>> live_shared_steps_per_root;
+    SharedMemoryLivenessArena shared_arena;
     std::vector<std::vector<std::vector<ScopeEntry>>> stage_scopes;
     std::vector<int64_t> realized_ast_ops;
     int async_count = 0;
 
     uint64_t peak_gpu_shared_in_span(int root_host, int birth_step, int death_step) const {
-        if (root_host < 0 || static_cast<size_t>(root_host) >= live_shared_steps_per_root.size()) {
-            return 0;
-        }
-        const auto &steps = live_shared_steps_per_root[static_cast<size_t>(root_host)];
-        if (steps.empty()) {
-            return active_shared_per_root[static_cast<size_t>(root_host)];
-        }
-        const int n = static_cast<int>(steps.size());
-        const int lo = std::clamp((std::min)(birth_step, death_step), 0, n - 1);
-        const int hi = std::clamp((std::max)(birth_step, death_step), 0, n - 1);
-        uint64_t peak = 0;
-        for (int s = lo; s <= hi; ++s) {
-            peak = (std::max)(peak, steps[static_cast<size_t>(s)]);
-        }
-        return peak;
+        return shared_arena.peak_in_span(root_host, birth_step, death_step);
     }
 
     bool can_fit_gpu_shared(int root_host, int birth_step, int death_step, uint64_t add_bytes) const {
-        const uint64_t aligned = (add_bytes + 15ULL) & ~uint64_t{15};
-        return peak_gpu_shared_in_span(root_host, birth_step, death_step) + aligned <=
-               budgets.gpu_shared_budget;
+        return shared_arena.can_fit(root_host, birth_step, death_step, add_bytes);
     }
 
     void reserve_gpu_shared(int root_host, int birth_step, int death_step, uint64_t add_bytes) {
-        if (root_host < 0 || static_cast<size_t>(root_host) >= active_shared_per_root.size()) {
-            return;
-        }
-        const uint64_t aligned = (add_bytes + 15ULL) & ~uint64_t{15};
-        auto &steps = live_shared_steps_per_root[static_cast<size_t>(root_host)];
-        if (steps.empty()) {
-            steps.assign(active_shared_per_root.size(), 0);
-        }
-        const int n = static_cast<int>(steps.size());
-        const int lo = std::clamp((std::min)(birth_step, death_step), 0, n - 1);
-        const int hi = std::clamp((std::max)(birth_step, death_step), 0, n - 1);
-        for (int s = lo; s <= hi; ++s) {
-            steps[static_cast<size_t>(s)] += aligned;
-            active_shared_per_root[static_cast<size_t>(root_host)] =
-                (std::max)(active_shared_per_root[static_cast<size_t>(root_host)],
-                           steps[static_cast<size_t>(s)]);
-        }
+        shared_arena.reserve(root_host, birth_step, death_step, add_bytes);
     }
 };
 
@@ -463,42 +429,6 @@ void apply_locked_node_placement(PlacementState &state,
     } else {
         state.active_l2_per_root[host_root] += b_bytes;
     }
-}
-
-// Computes the last block-level topological realization step inside `root_host`'s GPU kernel at
-// which `read_sites` consume a `GPUShared` stage `idx`.
-int compute_gpu_shared_death_step(const FuncGraphInfo &dag,
-                                  const ScheduleTree &tree,
-                                  int root_host,
-                                  int idx,
-                                  const std::vector<std::pair<int, int>> &read_sites) {
-    int death_step = idx;
-    for (const auto &[c_idx, _] : read_sites) {
-        int cur = c_idx;
-        for (int hop = 0; hop < 16 && cur >= 0 && cur < static_cast<int>(tree.funcs.size()); ++hop) {
-            if (cur == root_host) {
-                break;
-            }
-            const FuncScheduleSpec &cs = tree.funcs[static_cast<size_t>(cur)];
-            if (cs.placement != PlacementKind::ComputeAt &&
-                cs.placement != PlacementKind::StoreAtComputeAt) {
-                cur = root_host;
-                break;
-            }
-            if (cs.compute_at_func == dag.nodes[root_host].name &&
-                cs.memory_type == MemoryType::GPUShared) {
-                break;  // `cur` is a sibling block-level stage inside `root_host`
-            }
-            const FuncNode *hn = dag.find_node(cs.compute_at_func);
-            if (!hn) {
-                cur = root_host;
-                break;
-            }
-            cur = hn->topo_index;
-        }
-        death_step = (std::max)(death_step, cur);
-    }
-    return death_step;
 }
 
 // True when every outgoing edge of `node` is pointwise along spatial GPU block/thread axes
@@ -2897,8 +2827,7 @@ void apply_placement_and_storage(ScheduleTree &tree,
     state.rvar_scope_key_of.assign(num_nodes, "");
     state.active_l2_per_root.assign(num_nodes, 0);
     state.active_sliding_l1_per_root.assign(num_nodes, 0);
-    state.active_shared_per_root.assign(num_nodes, 0);
-    state.live_shared_steps_per_root.resize(num_nodes);
+    state.shared_arena.reset(num_nodes, state.budgets.gpu_shared_budget);
     state.stage_scopes.resize(num_nodes);
     state.realized_ast_ops.resize(num_nodes, 0);
     for (size_t i = 0; i < num_nodes; ++i) {

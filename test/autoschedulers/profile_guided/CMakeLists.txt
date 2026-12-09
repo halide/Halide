@@ -86,6 +86,7 @@ add_executable(
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/ScheduleEmitter.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/ScheduleExplainer.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/ScheduleGraph.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/ScheduleState.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/ScheduleTree.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Sha256Hasher.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/SurrogateModel.cpp
@@ -140,6 +141,7 @@ add_executable(
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/RecomputeOrStore.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Reduction.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/ScheduleGraph.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/ScheduleState.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/ScheduleTree.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Sha256Hasher.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/TensorTiler.cpp

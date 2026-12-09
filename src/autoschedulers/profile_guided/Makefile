@@ -44,6 +44,7 @@ PROFILE_GUIDED_PLUGIN_SRCS = \
 	$(SRC)/ScheduleEmitter.cpp \
 	$(SRC)/ScheduleExplainer.cpp \
 	$(SRC)/ScheduleGraph.cpp \
+	$(SRC)/ScheduleState.cpp \
 	$(SRC)/ScheduleTree.cpp \
 	$(SRC)/Sha256Hasher.cpp \
 	$(SRC)/SurrogateModel.cpp \
