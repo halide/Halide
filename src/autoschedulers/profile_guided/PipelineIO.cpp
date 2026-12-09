@@ -634,6 +634,35 @@ void reset_stage_schedule_to_default(const Function &fn, Definition &def, bool i
     ss.dims().push_back(Dim{Var::outermost().name(), ForType::Serial, DeviceAPI::None, DimType::PureVar, Partition::Auto});
 }
 
+// Resets `fn`'s FuncSchedule and stage schedules to Halide defaults, computed and stored inline
+// or (`at_root`) at root.
+void reset_function_schedule(Function &fn, bool at_root) {
+    FuncSchedule &fs = fn.schedule();
+    fs.store_level() = at_root ? LoopLevel::root() : LoopLevel::inlined();
+    fs.compute_level() = at_root ? LoopLevel::root() : LoopLevel::inlined();
+    fs.hoist_storage_level() = LoopLevel::inlined();
+    fs.storage_splits().clear();
+    fs.storage_dims().clear();
+    for (const std::string &arg : fn.args()) {
+        fs.storage_dims().push_back(StorageDim{arg, Expr(), Expr(), Expr(), true});
+    }
+    fs.wrappers().clear();
+    fs.memory_type() = MemoryType::Auto;
+    fs.gpu_max_registers() = 0;
+    fs.memoized() = false;
+    fs.memoize_eviction_key() = Expr();
+    fs.async() = false;
+    fs.ring_buffer() = Expr();
+
+    if (fn.has_pure_definition() || fn.has_extern_definition()) {
+        reset_stage_schedule_to_default(fn, fn.definition(), /*is_update=*/false);
+    }
+    const int num_updates = static_cast<int>(fn.updates().size());
+    for (int u = 0; u < num_updates; ++u) {
+        reset_stage_schedule_to_default(fn, fn.update(u), /*is_update=*/true);
+    }
+}
+
 bool host_can_jit_target(const Target &target) {
     if (target.has_unknowns()) {
         return false;
@@ -737,32 +766,7 @@ Pipeline clone_unscheduled_pipeline(const Pipeline &src) {
     auto [copy_outputs, copy_env] = Halide::Internal::deep_copy(src_outputs, env);
 
     for (auto &kv : copy_env) {
-        Function &fn = kv.second;
-        FuncSchedule &fs = fn.schedule();
-
-        fs.store_level() = LoopLevel::inlined();
-        fs.compute_level() = LoopLevel::inlined();
-        fs.hoist_storage_level() = LoopLevel::inlined();
-        fs.storage_splits().clear();
-        fs.storage_dims().clear();
-        for (const std::string &arg : fn.args()) {
-            fs.storage_dims().push_back(StorageDim{arg, Expr(), Expr(), Expr(), true});
-        }
-        fs.wrappers().clear();
-        fs.memory_type() = MemoryType::Auto;
-        fs.gpu_max_registers() = 0;
-        fs.memoized() = false;
-        fs.memoize_eviction_key() = Expr();
-        fs.async() = false;
-        fs.ring_buffer() = Expr();
-
-        if (fn.has_pure_definition() || fn.has_extern_definition()) {
-            reset_stage_schedule_to_default(fn, fn.definition(), /*is_update=*/false);
-        }
-        const int num_updates = static_cast<int>(fn.updates().size());
-        for (int u = 0; u < num_updates; ++u) {
-            reset_stage_schedule_to_default(fn, fn.update(u), /*is_update=*/true);
-        }
+        reset_function_schedule(kv.second, /*at_root=*/false);
     }
 
     std::vector<Func> out_funcs;
@@ -797,32 +801,7 @@ void reset_pipeline_schedules_in_place(Pipeline &pipeline) {
     std::map<std::string, Function> env = build_environment(out_funcs);
     for (auto &kv : env) {
         Function &fn = kv.second;
-        FuncSchedule &fs = fn.schedule();
-
-        const bool is_out = out_names.count(fn.name()) > 0;
-        fs.store_level() = is_out ? LoopLevel::root() : LoopLevel::inlined();
-        fs.compute_level() = is_out ? LoopLevel::root() : LoopLevel::inlined();
-        fs.hoist_storage_level() = LoopLevel::inlined();
-        fs.storage_splits().clear();
-        fs.storage_dims().clear();
-        for (const std::string &arg : fn.args()) {
-            fs.storage_dims().push_back(StorageDim{arg, Expr(), Expr(), Expr(), true});
-        }
-        fs.wrappers().clear();
-        fs.memory_type() = MemoryType::Auto;
-        fs.gpu_max_registers() = 0;
-        fs.memoized() = false;
-        fs.memoize_eviction_key() = Expr();
-        fs.async() = false;
-        fs.ring_buffer() = Expr();
-
-        if (fn.has_pure_definition() || fn.has_extern_definition()) {
-            reset_stage_schedule_to_default(fn, fn.definition(), /*is_update=*/false);
-        }
-        const int num_updates = static_cast<int>(fn.updates().size());
-        for (int u = 0; u < num_updates; ++u) {
-            reset_stage_schedule_to_default(fn, fn.update(u), /*is_update=*/true);
-        }
+        reset_function_schedule(fn, /*at_root=*/out_names.count(fn.name()) > 0);
     }
 }
 
