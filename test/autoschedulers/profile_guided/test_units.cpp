@@ -12,6 +12,7 @@
 #include "Legality.h"
 #include "Options.h"
 #include "Placement.h"
+#include "PrimitiveRewrites.h"
 #include "ProgramAlgebra.h"
 #include "Pruner.h"
 #include "RecomputeOrStore.h"
@@ -25,6 +26,7 @@
 #include "ScheduleTree.h"
 #include "Sha256Hasher.h"
 #include "SurrogateModel.h"
+#include "Tactics.h"
 #include "TensorTiler.h"
 #include "Tiling.h"
 #include "TournamentSearch.h"
@@ -4300,6 +4302,147 @@ bool test_schedule_state_oracle() {
     return true;
 }
 
+bool test_tactics_and_wmma_tile_lowering() {
+    Var x("x"), y("y");
+
+    // 1. Level-A PrimitiveRewrites honor ScheduleLock bits and compose cleanly.
+    {
+        ImageParam in(Float(32), 2, "pr_in");
+        in.set_estimates({{0, 128}, {0, 128}});
+        Func p0("pr_p0"), out("pr_out");
+        p0(x, y) = in(clamp(x, 0, 127), clamp(y, 0, 127)) * 2.0f;
+        out(x, y) = p0(x, y - 1) + p0(x, y + 1);
+        out.set_estimates({{0, 128}, {0, 128}});
+        Pipeline pipe(out);
+        const Target cpu_t("arm-64-macos");
+        const HardwareProfile hw = HardwareProfile::probe_for_target(cpu_t, false);
+        FuncGraphInfo dag = analyze_func_graph(pipe, cpu_t, hw);
+
+        ScheduleTree base = generate_baseline_schedule(dag, cpu_t, hw);
+        const int p0_idx = dag.find_node(p0.name())->topo_index;
+        base.funcs[p0_idx].lock_mask = ScheduleLock::Placement;
+        PGAS_CHECK(!prim_inline_func(base, dag, p0_idx));  // Placement lock respected!
+
+        base.funcs[p0_idx].lock_mask = ScheduleLock::None;
+        PGAS_CHECK(prim_inline_func(base, dag, p0_idx));
+        PGAS_CHECK(base.funcs[p0_idx].placement == PlacementKind::ComputeInline);
+    }
+
+    // 2. End-to-end future-hardware proof point: ContractionMicroKernelTactic synthesizes a
+    //    `MemoryType::Tile` CUDA WMMA (`16x16x16` / `32x8x16` / `8x32x16`) schedule on an
+    //    `fp16 -> fp32` GEMM, and `libHalide` `ExtractWMMAOperations` lowers it to `wmma_mma`!
+    {
+        auto build_fp16_gemm = [&]() {
+            Buffer<float16_t> A(64, 64, "wmma_A");
+            Buffer<float16_t> B(64, 64, "wmma_B");
+            RDom rk(0, 64, "rk");
+            Func prod("wmma_prod"), out("wmma_out");
+            prod(x, y) = 0.0f;
+            prod(x, y) += cast<float>(A(rk, y)) * cast<float>(B(x, rk));
+            out(x, y) = prod(x, y);
+            out.bound(x, 0, 64).bound(y, 0, 64);
+            out.set_estimates({{0, 64}, {0, 64}});
+            return std::make_pair(Pipeline(out), prod.name());
+        };
+
+        const Target cuda_sm80("x86-64-linux-cuda-cuda_capability_80");
+        const HardwareProfile gpu_hw = HardwareProfile::probe_for_target(cuda_sm80, false);
+        const HardwareModel gpu_hm = HardwareModel::from_profile(cuda_sm80, gpu_hw);
+
+        auto [pipe, prod_name] = build_fp16_gemm();
+        FuncGraphInfo dag = analyze_func_graph(pipe, cuda_sm80, gpu_hw);
+        ScheduleTree base = generate_baseline_schedule(dag, cuda_sm80, gpu_hw);
+
+        TacticalContext ctx{dag, nullptr, cuda_sm80, gpu_hm, TuningConfig{}, nullptr};
+        std::vector<ScheduleMove> moves = TacticRegistry::default_registry().propose_moves(ctx, base);
+
+        const ScheduleMove *wmma_move = nullptr;
+        for (const ScheduleMove &mv : moves) {
+            if (mv.tactic_name.find("ContractionMicroKernel:cuda_wmma_16x16x16") == 0) {
+                wmma_move = &mv;
+                break;
+            }
+        }
+        PGAS_CHECK(wmma_move != nullptr);
+        const FuncScheduleSpec *pspec = wmma_move->candidate.find_func(prod_name);
+        PGAS_CHECK(pspec != nullptr && pspec->memory_type == MemoryType::Tile);
+
+        // Apply to a fresh Pipeline and lower to a Halide Module on `cuda_sm80`, confirming
+        // `ExtractWMMAOperations` emits `Call::wmma_mma` in the conceptual Stmt AND `CodeGen_PTX_Dev`
+        // emits `wmma.mma` Tensor Core PTX instructions in the offloaded device kernel buffer!
+        auto [lower_pipe, _] = build_fp16_gemm();
+        wmma_move->candidate.apply_to_pipeline(lower_pipe, cuda_sm80);
+        Module mod = lower_pipe.compile_to_module(lower_pipe.infer_arguments(), "wmma_test_mod", cuda_sm80);
+        bool saw_wmma_mma = false;
+        if (mod.get_conceptual_stmt().defined()) {
+            Internal::visit_with(mod.get_conceptual_stmt(), [&](auto *self, const Internal::Call *op) {
+                if (op->is_intrinsic(Internal::Call::wmma_mma)) {
+                    saw_wmma_mma = true;
+                }
+                self->visit_base(op);
+            });
+        }
+        bool saw_ptx_wmma = false;
+        for (const Buffer<> &dev_buf : mod.buffers()) {
+            if (dev_buf.type() != UInt(8) || dev_buf.data() == nullptr) {
+                continue;
+            }
+            const std::string ptx(reinterpret_cast<const char *>(dev_buf.data()), dev_buf.size_in_bytes());
+            if (ptx.find("wmma.mma") != std::string::npos) {
+                saw_ptx_wmma = true;
+            }
+        }
+        PGAS_CHECK(saw_wmma_mma && saw_ptx_wmma);
+    }
+
+    // 3. Custom user/research ScheduleTactic plugs into TacticRegistry without touching core passes.
+    {
+        class CustomPrefetchTactic final : public ScheduleTactic {
+        public:
+            std::string_view name() const override {
+                return "CustomTestTactic";
+            }
+            void propose(const TacticalContext &ctx,
+                         const ScheduleTree &base_tree,
+                         std::vector<ScheduleMove> &out) const override {
+                for (const FuncNode &fn : ctx.dag.nodes) {
+                    if (fn.is_output && !fn.root_bounds.empty()) {
+                        ScheduleTree c = base_tree;
+                        StageScheduleSpec st{0};
+                        st.splits.push_back(
+                            {fn.root_bounds[0].var, "ct_xo", "ct_xi", 8, TailStrategy::GuardWithIf, false});
+                        st.reorder_vars = {"ct_xi", "ct_xo", fn.root_bounds[1].var};
+                        st.bindings = {{"ct_xi", LoopAnnotation::Vectorize, false},
+                                       {fn.root_bounds[1].var, LoopAnnotation::Parallel, false}};
+                        prim_tile_and_order_stage(c, ctx.dag, fn.topo_index, std::move(st));
+                        out.push_back({std::string(name()), fn.name, std::move(c), -100.0});
+                    }
+                }
+            }
+        };
+
+        ImageParam in(Float(32), 2, "ct_in");
+        in.set_estimates({{0, 64}, {0, 64}});
+        Func mid("ct_mid"), f("ct_f");
+        mid(x, y) = in(clamp(x, 0, 63), clamp(y, 0, 63)) * 2.0f;
+        f(x, y) = mid(x, y) + 1.0f;
+        f.set_estimates({{0, 64}, {0, 64}});
+        Pipeline p(f);
+        const Target cpu_t("arm-64-macos");
+        const HardwareProfile hw = HardwareProfile::probe_for_target(cpu_t, false);
+        const HardwareModel hm = HardwareModel::from_profile(cpu_t, hw);
+        FuncGraphInfo dag = analyze_func_graph(p, cpu_t, hw);
+        ScheduleTree base = generate_baseline_schedule(dag, cpu_t, hw);
+
+        TacticRegistry custom_reg;
+        custom_reg.register_tactic(std::make_unique<CustomPrefetchTactic>());
+        auto moves = custom_reg.propose_moves(TacticalContext{dag, nullptr, cpu_t, hm, TuningConfig{}}, base);
+        PGAS_CHECK(moves.size() == 1 && moves[0].tactic_name == "CustomTestTactic");
+    }
+
+    return true;
+}
+
 int main() {
     try {
         if (!test_sha256_and_json()) {
@@ -4384,6 +4527,9 @@ int main() {
             return 1;
         }
         if (!test_schedule_state_oracle()) {
+            return 1;
+        }
+        if (!test_tactics_and_wmma_tile_lowering()) {
             return 1;
         }
     } catch (const Halide::Error &e) {

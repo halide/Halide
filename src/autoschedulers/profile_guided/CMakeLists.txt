@@ -19,6 +19,7 @@ add_autoscheduler(
     Legality.cpp
     Options.cpp
     Placement.cpp
+    PrimitiveRewrites.cpp
     ProfileGuided.cpp
     ProgramAlgebra.cpp
     Pruner.cpp
@@ -34,6 +35,7 @@ add_autoscheduler(
     ScheduleTree.cpp
     Sha256Hasher.cpp
     SurrogateModel.cpp
+    Tactics.cpp
     TensorTiler.cpp
     Tiling.cpp
     TournamentSearch.cpp

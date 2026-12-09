@@ -33,6 +33,7 @@ PROFILE_GUIDED_PLUGIN_SRCS = \
 	$(SRC)/Legality.cpp \
 	$(SRC)/Options.cpp \
 	$(SRC)/Placement.cpp \
+	$(SRC)/PrimitiveRewrites.cpp \
 	$(SRC)/ProfileGuided.cpp \
 	$(SRC)/ProgramAlgebra.cpp \
 	$(SRC)/Pruner.cpp \
@@ -48,6 +49,7 @@ PROFILE_GUIDED_PLUGIN_SRCS = \
 	$(SRC)/ScheduleTree.cpp \
 	$(SRC)/Sha256Hasher.cpp \
 	$(SRC)/SurrogateModel.cpp \
+	$(SRC)/Tactics.cpp \
 	$(SRC)/TensorTiler.cpp \
 	$(SRC)/Tiling.cpp \
 	$(SRC)/TournamentSearch.cpp \

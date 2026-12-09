@@ -76,6 +76,7 @@ add_executable(
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Legality.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Options.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Placement.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/PrimitiveRewrites.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/ProgramAlgebra.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Pruner.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/RecomputeOrStore.cpp
@@ -90,6 +91,7 @@ add_executable(
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/ScheduleTree.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Sha256Hasher.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/SurrogateModel.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Tactics.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/TensorTiler.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Tiling.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/TournamentSearch.cpp

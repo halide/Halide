@@ -444,8 +444,10 @@ bool verify_lca_scope_and_sanitize_gpu_nesting(
                 inside_gpu_thread = true;
             }
         }
-        if (inside_gpu_thread && spec.memory_type != MemoryType::Register) {
-            // Non-register allocations inside `GPUThread` force per-thread global scratch allocations on GPU.
+        if (inside_gpu_thread &&
+            spec.memory_type != MemoryType::Register &&
+            spec.memory_type != MemoryType::Tile) {
+            // Non-register/tile allocations inside `GPUThread` force per-thread global scratch allocations on GPU.
             return false;
         }
         if (spec.memory_type == MemoryType::GPUShared && lcp[comp_pos].is_rvar) {
@@ -456,7 +458,8 @@ bool verify_lca_scope_and_sanitize_gpu_nesting(
             }
             const FuncScheduleSpec &rv_spec = tree.funcs[rv_owner->topo_index];
             if (rv_spec.placement != PlacementKind::ComputeRoot &&
-                rv_spec.memory_type != MemoryType::Register) {
+                rv_spec.memory_type != MemoryType::Register &&
+                rv_spec.memory_type != MemoryType::Tile) {
                 return false;
             }
         }
