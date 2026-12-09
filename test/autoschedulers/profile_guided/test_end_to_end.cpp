@@ -6,11 +6,117 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <sstream>
 #include <string>
+
+#ifndef _WIN32
+#include <csignal>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 using namespace Halide;
 
 namespace {
+
+#ifndef _WIN32
+// Drives `halide_profile_guided_worker --serve` directly: after a failed LOAD, a LOAD that hits the
+// worker's pipeline cache must leave it able to evaluate again.
+bool run_worker_load_recovery_test(const std::string &plugin_path) {
+    namespace fs = std::filesystem;
+    const fs::path worker = fs::path(plugin_path).parent_path() / "halide_profile_guided_worker";
+    if (!fs::exists(worker)) {
+        std::cout << "[SKIP] worker load recovery: " << worker << " not found\n";
+        return true;
+    }
+    Var x("x");
+    Func f("worker_recovery_f");
+    f(x) = x * 2;
+    const std::string hlpipe =
+        (fs::temp_directory_path() / ("pgas_worker_recovery_" + std::to_string(getpid()) + ".hlpipe")).string();
+    try {
+        serialize_pipeline(Pipeline(f), hlpipe);
+    } catch (const Halide::Error &) {
+        std::cout << "[SKIP] worker load recovery: serialization unavailable\n";
+        return true;
+    }
+
+    int to_child[2], from_child[2];
+    if (pipe(to_child) != 0 || pipe(from_child) != 0) {
+        std::cerr << "pipe() failed\n";
+        return false;
+    }
+    const pid_t pid = fork();
+    if (pid == 0) {
+        dup2(to_child[0], STDIN_FILENO);
+        dup2(from_child[1], STDOUT_FILENO);
+        for (int fd : {to_child[0], to_child[1], from_child[0], from_child[1]}) {
+            close(fd);
+        }
+        execl(worker.c_str(), worker.c_str(), "--serve", static_cast<char *>(nullptr));
+        _exit(127);
+    }
+    close(to_child[0]);
+    close(from_child[1]);
+    std::signal(SIGPIPE, SIG_IGN);
+
+    auto send = [&](const std::string &cmd, int id, const std::string &payload) {
+        const std::string frame = cmd + " " + std::to_string(id) + " " + std::to_string(payload.size()) + "\n" + payload;
+        return write(to_child[1], frame.data(), frame.size()) == static_cast<ssize_t>(frame.size());
+    };
+    auto recv = [&](std::string *cmd, std::string *payload) {
+        std::string header;
+        char ch = 0;
+        while (read(from_child[0], &ch, 1) == 1 && ch != '\n') {
+            header.push_back(ch);
+        }
+        std::istringstream hs(header);
+        int id = 0;
+        size_t bytes = 0;
+        if (!(hs >> *cmd >> id >> bytes)) {
+            return false;
+        }
+        payload->assign(bytes, '\0');
+        size_t got = 0;
+        while (got < bytes) {
+            const ssize_t n = read(from_child[0], &(*payload)[got], bytes - got);
+            if (n <= 0) {
+                return false;
+            }
+            got += static_cast<size_t>(n);
+        }
+        return true;
+    };
+
+    bool ok = true;
+    std::string cmd, payload;
+    auto expect = [&](const char *what, const std::string &want) {
+        if (!recv(&cmd, &payload) || cmd != want) {
+            std::cerr << "Worker load recovery: expected " << want << " after " << what
+                      << ", got '" << cmd << "' " << payload << "\n";
+            ok = false;
+        }
+        return ok;
+    };
+    if (send("LOAD", 1, hlpipe + "\n") && expect("first LOAD", "LOADED") &&
+        send("LOAD", 2, hlpipe + ".missing\n") && expect("bad LOAD", "LOADFAIL") &&
+        send("LOAD", 1, hlpipe + "\n") && expect("cached LOAD", "LOADED") &&
+        send("EVAL", 3, "") && expect("EVAL", "RESULT")) {
+        if (payload.find("No pipeline loaded") != std::string::npos ||
+            payload.find("No candidate_tree") == std::string::npos) {
+            std::cerr << "Worker load recovery: unexpected EVAL result: " << payload << "\n";
+            ok = false;
+        }
+    }
+    send("QUIT", 0, "");
+    close(to_child[1]);
+    close(from_child[0]);
+    int status = 0;
+    waitpid(pid, &status, 0);
+    fs::remove(hlpipe);
+    return ok;
+}
+#endif
 
 bool run_stencil_and_cache_test(const Target &target) {
     Var x("x"), y("y"), c("c");
@@ -423,6 +529,11 @@ int main(int argc, char **argv) {
         load_plugin(argv[1]);
         Target target = get_jit_target_from_environment();
 
+#ifndef _WIN32
+        if (!run_worker_load_recovery_test(argv[1])) {
+            return 1;
+        }
+#endif
         if (!run_stencil_and_cache_test(target)) {
             return 1;
         }

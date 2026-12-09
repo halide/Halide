@@ -732,6 +732,7 @@ int run_serve_loop() {
                 auto entry = std::move(*it);
                 loaded.erase(it);
                 loaded.push_front(std::move(entry));
+                load_error.clear();
                 channel.send("LOADED", frame.id);
                 continue;
             }
