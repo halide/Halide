@@ -1570,9 +1570,11 @@ PGAS_INTERNAL_TEST_SRCS = \
 	$(SRC_DIR)/autoschedulers/common/ASLog.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/AlgebraUtils.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/Analyzer.cpp \
+	$(SRC_DIR)/autoschedulers/profile_guided/CandidateRunner.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/Candidates.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/DecisionLog.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/EquivalenceVerifier.cpp \
+	$(SRC_DIR)/autoschedulers/profile_guided/EvaluationDispatch.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/Fusion.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/GroupEval.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/GuardSynthesizer.cpp \
@@ -1593,7 +1595,6 @@ PGAS_INTERNAL_TEST_SRCS = \
 	$(SRC_DIR)/autoschedulers/profile_guided/RecomputeOrStore.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/Reduction.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/RemoteHook.cpp \
-	$(SRC_DIR)/autoschedulers/profile_guided/SandboxedRunner.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/ScheduleCache.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/ScheduleEmitter.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/ScheduleExplainer.cpp \

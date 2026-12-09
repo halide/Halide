@@ -21,9 +21,11 @@ PROFILE_GUIDED_PLUGIN_SRCS = \
 	$(COMMON_DIR)/ASLog.cpp \
 	$(SRC)/AlgebraUtils.cpp \
 	$(SRC)/Analyzer.cpp \
+	$(SRC)/CandidateRunner.cpp \
 	$(SRC)/Candidates.cpp \
 	$(SRC)/DecisionLog.cpp \
 	$(SRC)/EquivalenceVerifier.cpp \
+	$(SRC)/EvaluationDispatch.cpp \
 	$(SRC)/Fusion.cpp \
 	$(SRC)/GroupEval.cpp \
 	$(SRC)/GuardSynthesizer.cpp \
@@ -45,7 +47,6 @@ PROFILE_GUIDED_PLUGIN_SRCS = \
 	$(SRC)/RecomputeOrStore.cpp \
 	$(SRC)/Reduction.cpp \
 	$(SRC)/RemoteHook.cpp \
-	$(SRC)/SandboxedRunner.cpp \
 	$(SRC)/ScheduleCache.cpp \
 	$(SRC)/ScheduleEmitter.cpp \
 	$(SRC)/ScheduleExplainer.cpp \
@@ -68,6 +69,7 @@ PROFILE_GUIDED_WORKER_SRCS = \
 	$(COMMON_DIR)/ASLog.cpp \
 	$(SRC)/AlgebraUtils.cpp \
 	$(SRC)/Analyzer.cpp \
+	$(SRC)/CandidateRunner.cpp \
 	$(SRC)/Fusion.cpp \
 	$(SRC)/GuardSynthesizer.cpp \
 	$(SRC)/HardwareModel.cpp \
@@ -79,13 +81,9 @@ PROFILE_GUIDED_WORKER_SRCS = \
 	$(SRC)/ProcessUtil.cpp \
 	$(SRC)/ProgramAlgebra.cpp \
 	$(SRC)/RecomputeOrStore.cpp \
-	$(SRC)/RemoteHook.cpp \
-	$(SRC)/SandboxedRunner.cpp \
 	$(SRC)/ScheduleGraph.cpp \
 	$(SRC)/ScheduleTree.cpp \
-	$(SRC)/Sha256Hasher.cpp \
 	$(SRC)/TuningConfig.cpp \
-	$(SRC)/WorkerPool.cpp \
 	$(SRC)/WorkerRequest.cpp \
 	$(SRC)/worker_main.cpp
 

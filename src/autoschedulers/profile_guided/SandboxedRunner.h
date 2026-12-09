@@ -10,6 +10,7 @@
 #include <functional>
 #include <map>
 #include <string>
+#include <vector>
 
 namespace Halide {
 namespace Internal {
@@ -64,13 +65,17 @@ struct CandidateRunResult {
     static CandidateRunResult deserialize_text(const std::string &text);
 };
 
-// Evaluates a single candidate ScheduleTree either in-process (ProfilerScope +
-// custom_malloc byte cap + custom_error) or inside an isolated `halide_profile_guided_worker`
-// subprocess (Windows CreateProcess + JobObject / POSIX posix_spawn + setrlimit),
-// or via `RemoteHook` when `options.exec_hook` is configured.
+// Candidate evaluation. The plugin-side entry points (`evaluate_candidate`,
+// `evaluate_candidates_batch`, `effective_compile_workers`) live in EvaluationDispatch.cpp; the
+// rest, which `halide_profile_guided_worker` also links, live in CandidateRunner.cpp.
+
+// Evaluates a single candidate ScheduleTree via `options.exec_hook` when configured, else inside a
+// pooled `halide_profile_guided_worker` subprocess (Windows CreateProcess + Job Object; POSIX
+// fork/exec + setrlimit, plus a phys_footprint watchdog on macOS), else in process (custom_malloc
+// byte cap + custom_error).
 //
-// When `collect_profile_counters` is true, compiles with `Target::Profile` (200 us
-// sampling interval) and populates `func_metrics` with exact `halide_profiler_func_stats`
+// When `collect_profile_counters` is true, compiles with `Target::Profile` (sampling every
+// `search.profiler_sleep_us`) and populates `func_metrics` with exact `halide_profiler_func_stats`
 // counters. When false, compiles without `Target::Profile` to measure pure wall-clock
 // execution time (preserving GPU async kernel overlap).
 CandidateRunResult evaluate_candidate(const Pipeline &pipeline,
@@ -98,9 +103,6 @@ CandidateRunResult evaluate_candidate_in_process(
     bool reuse_bound_inputs = false,
     const std::function<bool()> &on_compiled_wait_for_go = nullptr);
 
-// Returns true when `target` can be JIT-compiled and executed on the local host
-// (verifying OS/arch/ABI, CPU ISA extensions, and GPU/accelerator runtime availability
-// without aborting on unsupported cross-target device runtimes).
 // Extent the full pipeline computes for each pure dim of `spec`'s pure stage when the required
 // extent is `required[d]`: `RoundUp` splits round it up to a multiple of their factor (nested
 // splits compound), other tails compute exactly the required extent. Fusing outer loops does not
@@ -109,7 +111,14 @@ std::vector<int64_t> round_up_computed_extents(const FuncScheduleSpec &spec,
                                                const std::vector<std::string> &pure_args,
                                                const std::vector<int64_t> &required);
 
+// Returns true when `target` can be JIT-compiled and executed on the local host
+// (verifying OS/arch/ABI, CPU ISA extensions, and GPU/accelerator runtime availability
+// without aborting on unsupported cross-target device runtimes).
 bool can_host_jit_execute(const Target &target, std::string *reason_out = nullptr);
+
+// True when a failed run's `error_message` reports a buffer access outside the bound input
+// region (the shared input binding is too small for this candidate).
+bool is_input_bounds_error_text(const std::string &error_message);
 
 // True when subgraph `subgraph_id` of `dag` can be compiled as a standalone sub-pipeline whose
 // upstream producers are input buffers; otherwise isolated evaluation falls back to the whole
@@ -121,6 +130,34 @@ bool can_isolate_subgraph(const Pipeline &pipeline,
                           const Target &target,
                           const HardwareProfile &hw,
                           const TuningConfig &tuning);
+
+// Builds the standalone sub-pipeline for subgraph `subgraph_id` of `dag` from `cloned_full` (an
+// unscheduled clone of the full pipeline, whose Functions are modified in place): each external
+// producer becomes a same-named pure Func over fresh `ImageParam`s (one per tuple element, returned
+// in `*boundary_params_out`), and the subgraph's root cuts become the outputs. `*sub_dag_out` is
+// re-analyzed but keeps the full DAG's root bounds, and `*sub_tree_out` is `candidate` remapped onto
+// it. Returns false when the subgraph cannot be isolated.
+bool try_build_isolated_subpipeline(Pipeline &cloned_full,
+                                    const FuncGraphInfo &dag,
+                                    const ScheduleTree &candidate,
+                                    int subgraph_id,
+                                    const Target &target,
+                                    const HardwareProfile &hw,
+                                    const TuningConfig &tuning,
+                                    Pipeline *sub_pipe_out,
+                                    FuncGraphInfo *sub_dag_out,
+                                    ScheduleTree *sub_tree_out,
+                                    std::vector<ImageParam> *boundary_params_out,
+                                    std::map<std::string, std::string> *stand_in_to_orig_out = nullptr);
+
+// Remaps `candidate` onto isolated sub-pipeline `sub_dag`: boundary stand-ins (keys of
+// `stand_in_to_orig`) are inlined, keeping their `.in(consumer)` staging for consumers inside
+// `sub_dag`; sub-pipeline outputs become compute_root; schedule anchors outside `sub_dag` are
+// dropped. Returns false when a non-wrapper Func of `sub_dag` has no schedule in `candidate`.
+bool remap_candidate_to_isolated_subgraph(const FuncGraphInfo &sub_dag,
+                                          const std::map<std::string, std::string> &stand_in_to_orig,
+                                          const ScheduleTree &candidate,
+                                          ScheduleTree *sub_tree_out);
 
 // Evaluates a batch of candidates while amortizing pipeline serialization, worker
 // process startup, and input bounds inference across the entire batch. Preserves
