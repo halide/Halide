@@ -15,6 +15,7 @@
 #include <limits>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <unordered_set>
 #include <utility>
@@ -26,6 +27,23 @@ namespace Autoscheduler {
 namespace ProfileGuided {
 
 namespace {
+
+// Fallback sizes when the hardware profile omits them.
+constexpr uint64_t kDefaultL1DBytes = 32768;
+constexpr uint64_t kDefaultL2Bytes = 1048576;
+constexpr uint64_t kDefaultThreadStackBytes = 1048576;
+constexpr uint64_t kDefaultGPUSharedBudgetBytes = 24576;
+
+// Largest `RVar` slice extent pinned with `bound_extent` on a dim bound 1:1 to an `RVar`.
+constexpr int64_t kMaxBoundedRVarSliceExtent = 128;
+// Largest compile-time-constant trailing channel extent a thread may read whole.
+constexpr int64_t kMaxThreadPrivateChannelExtent = 8;
+// Inlining evaluations above this multiple of the producer's points count as broadcasting.
+constexpr double kBroadcastEvalSlack = 1.1;
+// GPU gather tables / grids at least this large are inlined instead of materialized.
+constexpr uint64_t kLargeGpuTableBytes = uint64_t{64} << 20;
+// Largest scanline span folded into an explicit `fold_storage` ring.
+constexpr int64_t kMaxExplicitFoldRows = 128;
 
 struct CacheBudgets {
     uint64_t l1_budget = 0;
@@ -112,7 +130,7 @@ CacheBudgets compute_cache_budgets(const HardwareProfile &hw,
     CacheBudgets budgets;
     const uint64_t l1_bytes = hw.cache_hierarchy.l1d_bytes_per_core > 0 ?
                                   hw.cache_hierarchy.l1d_bytes_per_core :
-                                  32768ULL;
+                                  kDefaultL1DBytes;
     budgets.l1_budget = static_cast<uint64_t>(gtune.l1d_budget_fraction * static_cast<double>(l1_bytes));
     budgets.sliding_l1_segment_budget =
         static_cast<uint64_t>(gtune.sliding_l1_segment_mult * static_cast<double>(l1_bytes));
@@ -123,7 +141,7 @@ CacheBudgets compute_cache_budgets(const HardwareProfile &hw,
                                   1;
     const uint64_t l2_bytes = hw.cache_hierarchy.l2_bytes_per_core > 0 ?
                                   hw.cache_hierarchy.l2_bytes_per_core :
-                                  1048576ULL;
+                                  kDefaultL2Bytes;
     const double eff_sharers =
         static_cast<double>(cluster_cores) * (smt > 1 ? gtune.l2_smt_sharer_factor : 1.0);
     budgets.l2_budget =
@@ -133,10 +151,10 @@ CacheBudgets compute_cache_budgets(const HardwareProfile &hw,
         hw.gpu.threadgroup_memory_bytes > 0 ?
             static_cast<uint64_t>(gtune.gpu_shared_utilization_cap *
                                   static_cast<double>(hw.gpu.threadgroup_memory_bytes)) :
-            24576ULL;
+            kDefaultGPUSharedBudgetBytes;
     const uint64_t thread_stack = hw.core_topology.thread_stack_bytes > 0 ?
                                       hw.core_topology.thread_stack_bytes :
-                                      1048576ULL;
+                                      kDefaultThreadStackBytes;
     const uint64_t os_stack_cap =
         static_cast<uint64_t>(gtune.stack_thread_fraction * static_cast<double>(thread_stack));
     budgets.stack_budget =
@@ -501,15 +519,15 @@ void bound_direct_rvar_dim0(FuncScheduleSpec &spec,
     }
     const std::vector<std::string> p_args = get_pure_storage_args(node);
     if (direct_1to1_rvar && !p_args.empty() && !rvar_box.empty() && !node.root_bounds.empty() &&
-        rvar_box[0] < node.root_bounds[0].extent_est && rvar_box[0] <= 128) {
+        rvar_box[0] < node.root_bounds[0].extent_est && rvar_box[0] <= kMaxBoundedRVarSliceExtent) {
         spec.bound_extents.push_back(
             BoundExtentSpec{p_args[0], static_cast<int>((std::max)(int64_t{1}, rvar_box[0]))});
     }
 }
 
 // True when every outgoing edge of `node` is pointwise along spatial GPU block/thread axes
-// (`d < 2`) and any wider span on trailing dims (`d >= 2`, e.g. reading channels `c` and `3` in
-// `non_local_means_sum`) is a small compile-time-constant channel axis (`<= 8`) not bound to threads.
+// (`d < 2`) and any wider span on trailing dims (`d >= 2`, e.g. reading channels `c` and `3`) is a
+// small compile-time-constant channel axis (`<= 8`) not bound to threads.
 bool outgoing_edges_spatially_thread_private(const FuncGraphInfo &dag, const FuncNode &node) {
     if (all_outgoing_edges_pointwise(dag, node)) {
         return true;
@@ -527,7 +545,7 @@ bool outgoing_edges_spatially_thread_private(const FuncGraphInfo &dag, const Fun
                 continue;
             }
             if (d < 2 || d >= node.root_bounds.size() ||
-                !node.root_bounds[d].is_constant || node.root_bounds[d].extent_est > 8) {
+                !node.root_bounds[d].is_constant || node.root_bounds[d].extent_est > kMaxThreadPrivateChannelExtent) {
                 return true;
             }
         }
@@ -788,7 +806,7 @@ InlineFacts collect_inline_facts(const PlacementState &state,
         }
     }
     f.broadcasts_across_extra_dims =
-        (f.total_out_evals > 1.1 * static_cast<double>((std::max)(int64_t{1}, node.estimated_root_points)));
+        (f.total_out_evals > kBroadcastEvalSlack * static_cast<double>((std::max)(int64_t{1}, node.estimated_root_points)));
 
     for (const EdgeFootprint &ef : node.incoming_edges) {
         if (ef.has_data_dependent_gather) {
@@ -804,15 +822,16 @@ InlineFacts collect_inline_facts(const PlacementState &state,
 bool is_large_gpu_table_inline(const PlacementContext &ctx, const FuncNode &node, const InlineFacts &f, int64_t alu_ops) {
     return ctx.caps.is_gpu && f.eff_fanout <= 2 && num_func_stages(node) == 1 &&
            (f.has_incoming_gather || f.gather_out || node.root_bounds.size() >= 3) && alu_ops <= 48 &&
-           node.estimated_root_bytes >= (64ULL << 20) &&
+           node.estimated_root_bytes >= kLargeGpuTableBytes &&
            f.total_out_evals <= 4.0 * static_cast<double>((std::max)(int64_t{1}, node.estimated_root_points)) &&
            can_inline_func(node) &&
            f.max_host_ast_ops + f.added_ast_ops <= ctx.gtune.max_inlined_ast_ops * 2;
 }
 
 // Preserve SIMD vectorization on single-consumer pure producers (`eff_fanout == 1`, `alu_ops >= 3`)
-// when read solely by a scalar scatter/histogram update stage; multi-consumer producers (e.g. `Y`
-// in `hist`) stay inlineable so cross-subgraph `output` does not materialize a full-frame DRAM buffer.
+// when read solely by a scalar scatter/histogram update stage; multi-consumer producers (e.g. a luma
+// conversion read by both a histogram and the output) stay inlineable so a cross-subgraph consumer
+// does not materialize a full-frame DRAM buffer.
 bool feeds_only_scalar_scatter(const PlacementContext &ctx,
                                const FuncNode &node,
                                const std::vector<std::pair<int, int>> &read_sites,
@@ -833,9 +852,9 @@ bool feeds_only_scalar_scatter(const PlacementContext &ctx,
 }
 
 // Inline cheap 1-call-site-per-consumer pixel conversions directly over raw/wrapped inputs
-// (e.g. `Y` in `hist`, where `hist_rows` calls `Y(rx, y)` once and `output` calls `Y(x, y)` once)
+// (e.g. a luma conversion that a histogram row pass and the output each call once per point)
 // on CPU so cross-subgraph consumers avoid writing/reading a full-frame DRAM buffer, while
-// keeping multi-tap stencil conversions (`gray` -> 3-tap `Ix`/`Iy`) materialized.
+// keeping multi-tap stencil conversions (e.g. grayscale feeding 3-tap gradients) materialized.
 bool is_cheap_cpu_input_conversion(const PlacementContext &ctx, const FuncNode &node, const InlineFacts &f, int64_t alu_ops) {
     if (ctx.caps.is_gpu || node.stages.size() != 1 || node.producers.empty() ||
         alu_ops > 24 || f.gather_out || f.has_incoming_gather ||
@@ -1059,8 +1078,8 @@ RVarFusionCandidate find_rvar_fusion_candidate(const PlacementState &state,
     }
 
     // Evaluate candidate RVar scopes from innermost (`ri` / `s_dom.x`) outward (`ro` / `s_dom.y`)
-    // so chunked stride-1 reductions (`depthwise_convolved` at `pg_ro` with `step_extent = 16 >= 8`)
-    // succeed cleanly when the scalar inner loop `pg_ri` (`step_extent = 1 < 8`) is too narrow for SIMD.
+    // so chunked stride-1 reductions (computed at `pg_ro` with `step_extent = 16 >= 8`) succeed
+    // cleanly when the scalar inner loop `pg_ri` (`step_extent = 1 < 8`) is too narrow for SIMD.
     for (int ci = static_cast<int>(rvar_cands.size()) - 1; ci >= 0; --ci) {
         const int rvar_pos = rvar_cands[ci].pos;
         const uint64_t cand_trips = rvar_cands[ci].trips;
@@ -1593,8 +1612,8 @@ bool try_place_gpu_rvar_panel(PlacementState &state,
         if (is_raw_in_wrap && site.read_sites.size() == 1) {
             // Stage raw `Input<Buffer>` panel via `f.in(consumer)` ONLY when distinct threads
             // in the CTA actually share elements of the panel (`N_threads * B_1thread >= 2 * B_CTA`);
-            // thread-disjoint panels (e.g., `filter(c, ...)` on a 1-warp `c`-lane CTA) get 1.0x
-            // cross-thread reuse and are served faster from L1/constant cache without wasting `GPUShared`.
+            // thread-disjoint panels (e.g. a per-channel filter on a 1-warp channel-lane CTA) have no
+            // cross-thread reuse and are better served from L1/constant cache than from `GPUShared`.
             const FuncNode &cnode = ctx.dag.nodes[site.read_sites[0].first];
             const FuncNode *anchor_node = ctx.dag.find_node(site.lcp[rvar_cand.lcp_pos].func_name);
             bool has_cross_thread_sharing = true;
@@ -1668,7 +1687,7 @@ bool try_place_gpu_rvar_panel(PlacementState &state,
 
 // 2. Law 1 & Law 2 — Block-Level `MemoryType::Register` Contraction Promotion (Checked BEFORE
 //    `GPUThread` placement so `pg_ro` stays *outside* `GPUThread` for cooperative `GPUShared` /
-//    `GPUSharedAsync` `.in()` operand panels on `cuda_mat_mul`, `conv_layer`, `depthwise_separable_conv`).
+//    `GPUSharedAsync` `.in()` operand panels of GEMM / convolution contractions).
 bool try_place_gpu_block_register(PlacementState &state,
                                   ScheduleTree &tree,
                                   const PlacementContext &ctx,
@@ -1774,8 +1793,8 @@ bool try_place_gpu_block_register(PlacementState &state,
 
 // 3. Per-thread (`GPUThread`) `MemoryType::Register` fusion (Law 1: Pure Byte-Capacity Residency).
 //    Fires on `InnerSubtileComputeAt`, whenever a producer is 100% thread-private (`pointwise_thread_private`
-//    with zero cross-thread stencil sharing, e.g. `Sxx`/`Syy`, `maximum`, `non_local_means_sum`, or
-//    thread-private associative reductions like `pointwise_convolved`), or when its block footprint
+//    with zero cross-thread stencil sharing, e.g. structure-tensor products or per-pixel maxima, or
+//    thread-private associative reductions), or when its block footprint
 //    exceeds `gpu_shared_budget`. Never promote raw-input boundary wrappers (`is_pure_input_boundary_wrapper`)
 //    into thread registers with RDom-dilated symbolic bounds; fall back to `ComputeInline` for them.
 bool try_place_gpu_thread_register(PlacementState &state,
@@ -1922,8 +1941,8 @@ bool try_place_gpu_block_shared(PlacementState &state,
         state.reserve_gpu_shared(site.common_root_host, site.idx, block_death_step, site.outer_box_bytes);
         commit_nested(state, tree, eff_ctx, site, innermost_block_pos, site.prop_outer_box, site.prop_outer_box);
         // When this `GPUShared` tile feeds realized consumers with an unrolled `RVar` dim-0
-        // split (e.g. `depthwise_convolved -> pointwise_convolved`) or a 2D stencil window on an
-        // unrolled thread tile (e.g. `Ix -> Sxx`/`output`), stage shared->register loads via
+        // split (e.g. a depthwise -> pointwise convolution) or a 2D stencil window on an
+        // unrolled thread tile (e.g. a gradient feeding a 3x3 box sum), stage shared->register loads via
         // `Register` `WrapEdge`. Multi-consumer `ComputeAt` tiles use `f.in()` (`consumer_funcs`
         // empty) so Halide never rejects partial wrapper definitions across inlined siblings.
         if (ctx.gtune.enable_two_level_in_staging && !site.read_sites.empty() &&
@@ -2176,7 +2195,7 @@ CPUAnchorScopes find_cpu_anchor_scopes(const std::vector<ScopeEntry> &lcp, const
         lcp[par_pos + 1].func_name == anchor_func &&
         !lcp[par_pos + 1].is_rvar &&
         lcp[par_pos + 1].annotation == LoopAnnotation::Serial &&
-        lcp[par_pos + 1].var_name.find("pg_xo") != 0) {
+        lcp[par_pos + 1].var_name.find(kVecTileOuterPrefix) != 0) {
         yi_pos = par_pos + 1;
     }
     const bool has_rvar_func_prod = node.has_nonwrapper_rvar_producer;
@@ -2185,9 +2204,9 @@ CPUAnchorScopes find_cpu_anchor_scopes(const std::vector<ScopeEntry> &lcp, const
             break;
         }
         if (!lcp[k].is_rvar && lcp[k].annotation == LoopAnnotation::Serial &&
-            (lcp[k].var_name.find("pg_xo") == 0 ||
-             (!has_rvar_func_prod && lcp[k].var_name.find("pg_do") == 0) ||
-             (yi_pos >= 0 && k > yi_pos && (has_rvar_func_prod ? lcp[k].var_name.find("pg_do") != 0 : true)))) {
+            (lcp[k].var_name.find(kVecTileOuterPrefix) == 0 ||
+             (!has_rvar_func_prod && lcp[k].var_name.find(kChannelTileOuterPrefix) == 0) ||
+             (yi_pos >= 0 && k > yi_pos && (has_rvar_func_prod ? lcp[k].var_name.find(kChannelTileOuterPrefix) != 0 : true)))) {
             xo_pos = k;
         }
     }
@@ -2268,7 +2287,7 @@ std::vector<int64_t> inner_xo_producer_box(const ScheduleTree &tree,
         }
         bool do_is_inner_to_xo = false;
         for (size_t j = static_cast<size_t>(xo_pos) + 1; j < site.lcp.size(); ++j) {
-            if (site.lcp[j].func_name == anchor_func && site.lcp[j].var_name.find("pg_do") == 0) {
+            if (site.lcp[j].func_name == anchor_func && site.lcp[j].var_name.find(kChannelTileOuterPrefix) == 0) {
                 do_is_inner_to_xo = true;
                 break;
             }
@@ -2296,8 +2315,9 @@ std::vector<int64_t> inner_xo_producer_box(const ScheduleTree &tree,
     return xo_prod_box;
 }
 
-// Fold monotonic sliding rings (including multi-octave upsampling pyramids `outGPyramid`,
-// `interpolated`, and multi-stage stencil chains) whenever `yi_prod_box[1] <= 128`.
+// Folds monotonic sliding rings (including multi-octave upsampling pyramids and multi-stage
+// stencil chains) into an explicit power-of-two `fold_storage` whenever the scanline warm-up
+// span `yi_prod_box[1]` is at most `kMaxExplicitFoldRows`.
 void try_fold_sliding_storage(FuncScheduleSpec &spec,
                               const PlacementContext &ctx,
                               const LatticeSite &site,
@@ -2323,7 +2343,7 @@ void try_fold_sliding_storage(FuncScheduleSpec &spec,
                                  0;
             const int explicit_fold_k = next_power_of_two_int(
                 (std::max)(yi_prod_box[1], max_span_y) + 1);
-            if (yi_prod_box[1] >= 2 && yi_prod_box[1] <= 128 &&
+            if (yi_prod_box[1] >= 2 && yi_prod_box[1] <= kMaxExplicitFoldRows &&
                 y_ext > explicit_fold_k * 2 &&
                 y_safe > explicit_fold_k) {
                 StorageFoldSpec fold;
@@ -2831,7 +2851,7 @@ PlacementState init_placement_state(const PlacementContext &ctx, const Subgraph 
 }
 
 // Extension 3 & 4: post-pass cross-subgraph brick staging into `GPUShared` / `GPUSharedAsync`
-// for coarse sublinear external `ComputeRoot` producers (like `line` in `bgu`), including
+// for coarse sublinear external `ComputeRoot` producers (e.g. a low-resolution fitted grid), including
 // bounded data-dependent gather halos.
 void stage_external_producer_bricks(PlacementState &state,
                                     ScheduleTree &tree,
@@ -2858,7 +2878,7 @@ void stage_external_producer_bricks(PlacementState &state,
             continue;
         }
         // Allow multiple stage read sites when all belong to the same enclosing `ComputeRoot` host
-        // (e.g., bounded bokeh disk gathers across `sample_weight` and `output` in `lens_blur`).
+        // (e.g. bounded disk gathers read by two stages of the same root).
         int common_ext_rh = -1;
         std::set<std::string> unique_sg_consumers;
         for (const auto &[sc_idx, _] : sg_sites) {
@@ -3107,7 +3127,7 @@ void attach_cpu_prefetches(const PlacementState &state,
 }
 
 // Vectorized L1 scanline `SplitCone` (`p.clone_in(scatter_cons)`) for pure conversions
-// (such as RGB->luma `Y` in `hist`) shared with or inlined into a scalar scatter RVar stage,
+// (such as an RGB->luma conversion) shared with or inlined into a scalar scatter RVar stage,
 // avoiding scalar per-bin recomputation while keeping downstream consumers fused/inlined.
 void attach_scatter_scanline_cones(const PlacementState &state,
                                    ScheduleTree &tree,

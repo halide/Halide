@@ -630,15 +630,15 @@ bool apply_cpu_nd_channel_first_tiling(FuncScheduleSpec &spec,
     }
 
     // Determine whether `node` (or the contraction feeding this output epilogue) has a real
-    // non-wrapper `RVar`-bound `Func` producer (e.g. `depthwise_convolved -> pointwise_convolved`,
-    // which is invariant to output channel `c` and requires `do_var` inside `xo_var`). When all
-    // `RVar` operands are raw `Input<Buffer>` wrappers (`conv_layer`), placing `do_var` (`co`)
+    // non-wrapper `RVar`-bound `Func` producer (e.g. a depthwise convolution feeding a pointwise
+    // one, which is invariant to output channel `c` and requires `do_var` inside `xo_var`). When all
+    // `RVar` operands are raw `Input<Buffer>` wrappers, placing `do_var` (`co`)
     // OUTSIDE `xo_var` keeps each task's 16-channel filter slice resident across all `xo_var` tiles
     // and exposes `xo_var` as the innermost `InnerSubtileComputeAt` register-accumulator scope!
     const bool has_nonwrapper_rvar_prod = node.has_nonwrapper_rvar_producer;
 
     // 3. Partition `RVars` (when `is_update_stage`) so outer `pg_ro` sits OUTSIDE the micro-tile
-    //    when `rvar_chunk > 0` (`depthwise_convolved` computed at `pg_ro` in L1 `Stack`!).
+    //    when `rvar_chunk > 0` (so an `RVar`-bound producer can be computed at `pg_ro` in L1 `Stack`).
     std::vector<std::string> in_rv;
     std::vector<std::string> out_rv;
     std::string unrolled_rxi;

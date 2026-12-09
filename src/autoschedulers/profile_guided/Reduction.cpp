@@ -678,7 +678,7 @@ void schedule_gpu_thread_local_update(StageScheduleSpec &st,
                    u.sa && u.sa->has_rvar_bound_producer && rv.extent_est >= 8) {
             // Split single large RDom inside a thread-local Register reduction by 4 (`ro, ri`)
             // with `ri` unrolled inside the thread tile so upstream `GPUShared` producers
-            // (`depthwise_convolved -> pointwise_convolved`) can stage 4-wide vectorized
+            // (e.g. a depthwise convolution feeding a pointwise one) can stage 4-wide vectorized
             // `GPUShared -> Register` chunks at `ro`.
             const int rf = (rv.extent_est % 4 == 0 || rv.extent_est >= 16) ? 4 : 2;
             const auto [ro, ri] = split_and_unroll(st, rv.var, rf, "pg_ro", "pg_ri", used_vars, /*is_rvar=*/true);
@@ -912,7 +912,7 @@ void apply_cpu_pure_update_stage(StageScheduleSpec &st,
     std::string xo_var = dx.var;
     std::string xi_var;
     if (v_lanes >= 2) {
-        xo_var = make_unique_var("pg_xo", used_vars);
+        xo_var = make_unique_var(kVecTileOuterPrefix, used_vars);
         xi_var = make_unique_var("pg_xi", used_vars);
         st.splits.push_back({dx.var, xo_var, xi_var, v_lanes, TailStrategy::GuardWithIf, false});
         st.bindings.push_back({xi_var, LoopAnnotation::Vectorize, false});
@@ -981,7 +981,7 @@ void apply_cpu_sequential_recurrence_stage(StageScheduleSpec &st,
     int strip_elems = v_lanes;
 
     if (v_lanes >= 2) {
-        xo_var = make_unique_var("pg_xo", used_vars);
+        xo_var = make_unique_var(kVecTileOuterPrefix, used_vars);
         xi_var = make_unique_var("pg_xi", used_vars);
         // Align parallel/tiled `dx` strips to >= 2 cache lines (e.g., 32 floats = 128 B = 4 AVX2 vectors)
         // and unroll `xti_var` when `ux <= 4` so 4 independent SIMD chains overlap 4-cycle FMA latency!
@@ -1217,7 +1217,7 @@ void apply_cpu_associative_reduction_stage(StageScheduleSpec &st,
             const DimBound &dx = dims.pure_dims[0];
             const int v_lanes = effective_vector_lanes(natural_v, dx.extent_est);
             if (v_lanes >= 2) {
-                std::string xo = make_unique_var("pg_xo", used_vars);
+                std::string xo = make_unique_var(kVecTileOuterPrefix, used_vars);
                 std::string xi = make_unique_var("pg_xi", used_vars);
                 st.splits.push_back({dx.var, xo, xi, v_lanes, TailStrategy::GuardWithIf, false});
                 st.bindings.push_back({xi, LoopAnnotation::Vectorize, false});
@@ -1312,7 +1312,7 @@ void apply_cpu_associative_reduction_stage(StageScheduleSpec &st,
          dx.extent_est >= static_cast<int64_t>(cpu_cfg.tile_x) * 2);
 
     if (v_lanes >= 2) {
-        xo_var = make_unique_var("pg_xo", used_vars);
+        xo_var = make_unique_var(kVecTileOuterPrefix, used_vars);
         xi_var = make_unique_var("pg_xi", used_vars);
         if (use_outer_2d_tile_x) {
             const int tx_l2 = ((cpu_cfg.tile_x + v_lanes - 1) / v_lanes) * v_lanes;

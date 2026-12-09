@@ -20,6 +20,12 @@ namespace Internal {
 namespace Autoscheduler {
 namespace ProfileGuided {
 
+// Prefixes of loop names that placement matches in consumer scope paths: the outer loop of a
+// stage's SIMD x split, and the outer loop of a channel-first micro-kernel's vector split
+// (`TensorTiler` builds it as `pg_` + `do` on root stages).
+constexpr char kVecTileOuterPrefix[] = "pg_xo";
+constexpr char kChannelTileOuterPrefix[] = "pg_do";
+
 // GPU warp / SIMD-group width used for tiling: the profiled width (32 when unknown), at least 16.
 inline int gpu_warp(const HardwareProfile &hw) {
     return (std::max)(16, hw.gpu.warp_or_simdgroup_width > 0 ? hw.gpu.warp_or_simdgroup_width : 32);

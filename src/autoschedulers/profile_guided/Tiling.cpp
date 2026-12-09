@@ -743,7 +743,7 @@ void apply_cpu_root_tiling(FuncScheduleSpec &spec,
     int tx_outer_used = 0;
 
     if (sel.v_lanes >= 2) {
-        xo_var = make_unique_var("pg_xo", used_vars);
+        xo_var = make_unique_var(kVecTileOuterPrefix, used_vars);
         xi_var = make_unique_var("pg_xi", used_vars);
         if (want_transpose_l1 && vec_dim.extent_est >= sel.cache_line_elems * 2) {
             // 2D L1 cache-line block keeps crossed producer/consumer stride-1 axes L1-resident.
@@ -966,8 +966,8 @@ void apply_cpu_root_tiling(FuncScheduleSpec &spec,
         !node.has_slice_independent_pyramid) {
         // On 2D spatial tiles (`tx_outer_used > 0`), place extra channel/grid axes (`z, c`)
         // INSIDE `(xo_var, yo_var)` so `fuse(xo_var, yo_var, pg_par)` actually parallelizes the
-        // 2D spatial tile grid and allows scatter-pinned 3D/4D producers (`histogram`, `blurz`,
-        // `f2`) to fuse per `(xo, yo)` tile in L1/L2 cache!
+        // 2D spatial tile grid and allows scatter-pinned 3D/4D producers (e.g. histogram grids and
+        // their blurs) to fuse per `(xo, yo)` tile in L1/L2 cache.
         if (!zo_var.empty()) {
             outer_dims.push_back(zo_var);
         }
@@ -1060,7 +1060,7 @@ void apply_cpu_nested_tiling(FuncScheduleSpec &spec,
     std::string xo_var;
     std::string xi_var;
     if (sel.v_lanes >= 2) {
-        xo_var = make_unique_var("pg_xo", used_vars);
+        xo_var = make_unique_var(kVecTileOuterPrefix, used_vars);
         xi_var = make_unique_var("pg_xi", used_vars);
         const bool can_shift_nested = (!HardwareCapabilities::from_target(target).sanitizer_active &&
                                        sel.comp_vec_ext >= 2 * static_cast<int64_t>(sel.v_lanes) &&
