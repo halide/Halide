@@ -388,7 +388,7 @@ void lower_impl(const vector<Function> &output_funcs,
     if (t.has_gpu_feature() ||
         t.has_feature(Target::Vulkan)) {
         debug(1) << "Extracting tensor core operations...\n";
-        s = extract_wmma_operations(s);
+        s = extract_wmma_operations(s, t);
         log("Lowering after extracting tensor core operations:", s);
     }
 

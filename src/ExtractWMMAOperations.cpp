@@ -1,6 +1,7 @@
 #include "ExtractWMMAOperations.h"
 
 #include "CanonicalizeGPUVars.h"
+#include "DeviceInterface.h"
 #include "FindIntrinsics.h"
 #include "IREquality.h"
 #include "IRMutator.h"
@@ -54,7 +55,8 @@ namespace {
 struct Shape {
     int M, N, K;
 };
-const Shape supported_shapes[] = {{16, 16, 16}, {32, 8, 16}, {8, 32, 16}};
+const Shape cuda_supported_shapes[] = {{16, 16, 16}, {32, 8, 16}, {8, 32, 16}};
+const Shape metal_supported_shapes[] = {{8, 8, 8}};
 
 // A matrix operand is stored either with its rows contiguous or its columns
 // contiguous.
@@ -109,7 +111,15 @@ constexpr int half_operand_elements = 16;
 // floats, brain floats accumulate into floats, and eight-bit integers
 // accumulate into 32-bit ones. The multiplicands must match each other: at
 // this shape there is no instruction for mixed signedness.
-bool wmma_types_supported(Type operand, Type accumulator) {
+bool wmma_types_supported(Type operand, Type accumulator, DeviceAPI api) {
+    if (api == DeviceAPI::Metal) {
+        if (operand == Float(16)) {
+            return accumulator == Float(16) || accumulator == Float(32);
+        } else if (operand == Float(32)) {
+            return accumulator == Float(32);
+        }
+        return false;
+    }
     if (operand == Float(16)) {
         return accumulator == Float(16) || accumulator == Float(32);
     } else if (operand == BFloat(16)) {
@@ -129,7 +139,12 @@ void fragment_matrix_shape(Role role, const Shape &shape, int *rows, int *cols) 
 // How many elements of a fragment each lane holds. Every type but half
 // precision holds exactly its share of the matrix, so this follows from the
 // shape; half precision is the fixed size above however small the shape is.
-int elements_per_lane(Role role, const Shape &shape, Type t) {
+int elements_per_lane(Role role, const Shape &shape, Type t, DeviceAPI api) {
+    if (api == DeviceAPI::Metal) {
+        int rows, cols;
+        fragment_matrix_shape(role, shape, &rows, &cols);
+        return (rows * cols) / warp_lanes;
+    }
     if (role == Role::Accumulator) {
         return accumulator_elements;
     }
@@ -196,11 +211,11 @@ Expr make_lane(const string &name) {
     return Variable::make(Int(32), name);
 }
 
-Stmt in_lane_loop(const Expr &lane, Stmt s) {
+Stmt in_lane_loop(const Expr &lane, DeviceAPI api, Stmt s) {
     const Variable *v = lane.as<Variable>();
     internal_assert(v) << "the lane of a tensor core operation is not a variable\n";
     return For::make(v->name, 0, warp_lanes - 1, ForType::GPULane, Partition::Never,
-                     DeviceAPI::CUDA, std::move(s));
+                     api, std::move(s));
 }
 
 // The matrix a wmma load or store moves, described as a Load of every element
@@ -229,13 +244,13 @@ Expr make_matrix_address(const string &name, Type element_type, const Expr &base
 
 Expr make_matrix_to_fragment(Role role, const Shape &shape, Layout layout,
                              const Load *load, const Expr &base, const Expr &stride,
-                             const Expr &lane) {
+                             const Expr &lane, DeviceAPI api) {
     int rows, cols;
     fragment_matrix_shape(role, shape, &rows, &cols);
     Expr address = make_matrix_address(load->name, load->type.element_of(), base,
                                        rows, cols, layout, stride, load->image, load->param);
     Type type = load->type.element_of().with_lanes(
-        elements_per_lane(role, shape, load->type.element_of()));
+        elements_per_lane(role, shape, load->type.element_of(), api));
     return Call::make(type, intrinsic_for_role(role),
                       {shape.M, shape.N, shape.K, std::move(address), lane},
                       Call::Intrinsic);
@@ -252,7 +267,7 @@ struct MatmulInfo {
     vector<std::pair<string, Expr>> peeled_lets;
 };
 
-MatmulInfo analyze_matmul(const Store *op) {
+MatmulInfo analyze_matmul(const Store *op, DeviceAPI api) {
     // We expect the pattern:
     //
     // out[idx] = reduce_add(widen(lhs[multiramp]) * widen(rhs[multiramp])) + out[idx]
@@ -332,7 +347,7 @@ MatmulInfo analyze_matmul(const Store *op) {
     if (info.rhs.load->type.element_of() != operand_type) {
         return fail("the matrix multiply operands do not have the same type");
     }
-    if (!wmma_types_supported(operand_type, info.accumulator_type)) {
+    if (!wmma_types_supported(operand_type, info.accumulator_type, api)) {
         return fail("there is no tensor core instruction that multiplies these "
                     "operands into an accumulator of this type");
     }
@@ -353,7 +368,12 @@ MatmulInfo analyze_matmul(const Store *op) {
     // Deduce which operand is which and what tile shape this is by trying each
     // supported shape and seeing which one the access patterns fit.
     const Shape *shape = nullptr;
-    for (const Shape &candidate : supported_shapes) {
+    const Shape *shapes_begin = (api == DeviceAPI::Metal) ? std::begin(metal_supported_shapes) :
+                                                            std::begin(cuda_supported_shapes);
+    const Shape *shapes_end = (api == DeviceAPI::Metal) ? std::end(metal_supported_shapes) :
+                                                          std::end(cuda_supported_shapes);
+    for (const Shape *cand_it = shapes_begin; cand_it != shapes_end; ++cand_it) {
+        const Shape &candidate = *cand_it;
         if (candidate.M * candidate.N != MN || candidate.K != K) {
             continue;
         }
@@ -376,9 +396,12 @@ MatmulInfo analyze_matmul(const Store *op) {
     }
 
     if (!shape) {
-        return fail("the operands' access patterns do not describe a matrix "
-                    "multiply of a tile shape the tensor cores support (16x16x16, "
-                    "32x8x16, or 8x32x16)");
+        return fail(api == DeviceAPI::Metal ?
+                        "the operands' access patterns do not describe an 8x8x8 matrix "
+                        "multiply supported by Metal simdgroup_matrix" :
+                        "the operands' access patterns do not describe a matrix "
+                        "multiply of a tile shape the tensor cores support (16x16x16, "
+                        "32x8x16, or 8x32x16)");
     }
     info.shape = *shape;
     return info;
@@ -395,8 +418,30 @@ bool is_fill(const Store *op) {
     return load && load->name != op->name;
 }
 
+// Everything we learn about one tile allocation from the way it is
+// used. The role and the shape come from the matrix multiplies it takes part
+// in, so neither is known until those have been found.
+struct Fragment {
+    string name;
+    // The prefix of the names of the per-fragment allocations this one becomes.
+    string fragment_name;
+    Type element_type;
+    DeviceAPI api = DeviceAPI::CUDA;
+    Role role = Role::Unknown;
+    Shape shape{};
+    bool found_shape = false;
+    // An allocation may hold several fragments as disjoint sub-tiles, each of
+    // which becomes its own allocation.
+    vector<MultiRamp> subtiles;
+
+    Type value_type() const {
+        return element_type.with_lanes(
+            elements_per_lane(role, shape, element_type, api));
+    }
+};
+
 Stmt convert_to_tile_store(const Store *op, const Expr &store_index,
-                           const string &new_name, const Shape &shape) {
+                           const string &new_name, const Fragment &src_frag) {
     auto fail = [&](const char *reason) {
         user_error << "Store of a tensor core accumulator to memory not supported. "
                    << reason << ".\n"
@@ -411,6 +456,7 @@ Stmt convert_to_tile_store(const Store *op, const Expr &store_index,
     if (!is_multiramp(store_index, Scope<Expr>::empty_scope(), &mr)) {
         return fail("The store index is not affine");
     }
+    const Shape &shape = src_frag.shape;
     WMMAMatrixLayout mem;
     if (!wmma_matrix_layout(mr, shape.M, shape.N, &mem)) {
         return fail("The store is not to a dense tile of the deduced matrix shape");
@@ -422,8 +468,9 @@ Stmt convert_to_tile_store(const Store *op, const Expr &store_index,
     // accumulator.
     Expr index = make_matrix_index(mem.base, shape.M, shape.N, layout, mem.stride);
     Type element_type = op->value.type().element_of();
-    Expr frag = Load::make(element_type.with_lanes(accumulator_elements), new_name,
-                           Ramp::make(0, 1, accumulator_elements));
+    Type frag_type = src_frag.value_type();
+    Expr frag = Load::make(frag_type, new_name,
+                           Ramp::make(0, 1, frag_type.lanes()));
     const int lanes = shape.M * shape.N;
     Expr lane = make_lane(unique_name("wmma_lane") + gpu_thread_name(0));
     Expr matrix = Call::make(element_type.with_lanes(lanes), Call::wmma_fragment_to_matrix_d,
@@ -431,32 +478,11 @@ Stmt convert_to_tile_store(const Store *op, const Expr &store_index,
                              Call::Intrinsic);
     Expr owned = Call::make(UInt(1, lanes), Call::wmma_lane_owns,
                             {shape.M, shape.N, shape.K, lane}, Call::Intrinsic);
-    return in_lane_loop(lane,
+    return in_lane_loop(lane, src_frag.api,
                         Store::make(op->name, std::move(matrix), std::move(index),
                                     op->param, std::move(owned), ModulusRemainder(),
                                     op->is_streaming));
 }
-
-// Everything we learn about one tile allocation from the way it is
-// used. The role and the shape come from the matrix multiplies it takes part
-// in, so neither is known until those have been found.
-struct Fragment {
-    string name;
-    // The prefix of the names of the per-fragment allocations this one becomes.
-    string fragment_name;
-    Type element_type;
-    Role role = Role::Unknown;
-    Shape shape{};
-    bool found_shape = false;
-    // An allocation may hold several fragments as disjoint sub-tiles, each of
-    // which becomes its own allocation.
-    vector<MultiRamp> subtiles;
-
-    Type value_type() const {
-        return element_type.with_lanes(
-            elements_per_lane(role, shape, element_type));
-    }
-};
 
 class ExtractWMMAOperations : public IRMutator {
     using IRMutator::visit;
@@ -476,6 +502,7 @@ class ExtractWMMAOperations : public IRMutator {
     // device API of the innermost one.
     vector<string> gpu_loop_vars;
     DeviceAPI device_api = DeviceAPI::Host;
+    DeviceAPI default_gpu_api = DeviceAPI::None;
 
     Fragment *find_fragment(const string &name) {
         for (const string &n : in_scope) {
@@ -562,7 +589,7 @@ class ExtractWMMAOperations : public IRMutator {
             return Load::make(f->value_type(), name, Ramp::make(0, 1, lanes));
         }
         return make_matrix_to_fragment(role, shape, layout, operand.load,
-                                       operand.mr.base, stride, lane);
+                                       operand.mr.base, stride, lane, device_api);
     }
 
     Stmt convert_to_fill(const Store *op, Fragment *f) {
@@ -616,11 +643,11 @@ class ExtractWMMAOperations : public IRMutator {
             } else {
                 value = make_matrix_to_fragment(
                     f->role, f->shape, mem.row_major ? Layout::Row : Layout::Col,
-                    matrix, mem.base, mem.stride, lane);
+                    matrix, mem.base, mem.stride, lane, f->api);
             }
         }
         return in_lane_loop(
-            lane, Store::make(name, std::move(value), Ramp::make(0, 1, lanes)));
+            lane, f->api, Store::make(name, std::move(value), Ramp::make(0, 1, lanes)));
     }
 
     Stmt convert_to_matmul(const Store *op, Fragment *f, const MatmulInfo &info) {
@@ -628,8 +655,8 @@ class ExtractWMMAOperations : public IRMutator {
         Expr a = operand_value(info.lhs, Role::A, info.shape, info.lhs_layout, info.lda, lane);
         Expr b = operand_value(info.rhs, Role::B, info.shape, info.rhs_layout, info.ldb, lane);
 
-        Type acc_type = info.accumulator_type.with_lanes(accumulator_elements);
-        Expr frag_idx = Ramp::make(0, 1, accumulator_elements);
+        Type acc_type = f->value_type();
+        Expr frag_idx = Ramp::make(0, 1, acc_type.lanes());
         const string name = subtile_name(f, op->index);
         Expr c = Load::make(acc_type, name, frag_idx);
 
@@ -640,7 +667,7 @@ class ExtractWMMAOperations : public IRMutator {
                               Call::Intrinsic);
 
         Stmt store = in_lane_loop(
-            lane, Store::make(name, std::move(mma), frag_idx));
+            lane, f->api, Store::make(name, std::move(mma), frag_idx));
         for (const auto &[let_name, v] : reverse_view(info.peeled_lets)) {
             store = LetStmt::make(let_name, v, store);
         }
@@ -652,7 +679,11 @@ class ExtractWMMAOperations : public IRMutator {
             return IRMutator::visit(op);
         }
         gpu_loop_vars.push_back(op->name);
-        ScopedValue<DeviceAPI> old(device_api, op->device_api);
+        const DeviceAPI resolved_api =
+            (op->device_api == DeviceAPI::Default_GPU && default_gpu_api != DeviceAPI::None) ?
+                default_gpu_api :
+                op->device_api;
+        ScopedValue<DeviceAPI> old(device_api, resolved_api);
         Stmt s = IRMutator::visit(op);
         gpu_loop_vars.pop_back();
         return s;
@@ -664,9 +695,9 @@ class ExtractWMMAOperations : public IRMutator {
             return IRMutator::visit(op);
         }
 
-        user_assert(device_api == DeviceAPI::CUDA)
+        user_assert(device_api == DeviceAPI::CUDA || device_api == DeviceAPI::Metal)
             << op->name << " is stored in Tile memory inside GPU code for "
-            << device_api << ", but tensor core tiles are only supported on CUDA.\n";
+            << device_api << ", but GPU matrix tiles are only supported on CUDA and Metal.\n";
 
         user_assert(op->type == Float(32) || op->type == Float(16) ||
                     op->type == BFloat(16) || op->type == Int(32) ||
@@ -680,6 +711,7 @@ class ExtractWMMAOperations : public IRMutator {
             f.name = op->name;
             f.fragment_name = op->name + ".wmma.";
             f.element_type = op->type;
+            f.api = device_api;
         }
 
         in_scope.push_back(op->name);
@@ -766,7 +798,7 @@ class ExtractWMMAOperations : public IRMutator {
                     << "memory, but it holds " << role_name(src->role) << " of a matrix "
                     << "multiply. Only an accumulator can be copied out.\n";
                 return convert_to_tile_store(op, store_index,
-                                             subtile_name(src, load->index), src->shape);
+                                             subtile_name(src, load->index), *src);
             }
             // Not a copy of a tile out to memory. Recurse, so that any use of a
             // fragment buried in here gets reported as an error.
@@ -780,7 +812,7 @@ class ExtractWMMAOperations : public IRMutator {
             return pass == 0 ? Stmt(op) : convert_to_fill(op, f);
         }
 
-        MatmulInfo info = analyze_matmul(op);
+        MatmulInfo info = analyze_matmul(op, f->api);
         if (pass == 0) {
             set_role(f, Role::Accumulator);
             set_shape(f, info.shape);
@@ -793,6 +825,10 @@ class ExtractWMMAOperations : public IRMutator {
     }
 
 public:
+    explicit ExtractWMMAOperations(DeviceAPI default_gpu_api)
+        : default_gpu_api(default_gpu_api) {
+    }
+
     void next_pass() {
         pass = 1;
     }
@@ -800,8 +836,8 @@ public:
 
 }  // namespace
 
-Stmt extract_wmma_operations(const Stmt &s) {
-    ExtractWMMAOperations mutator;
+Stmt extract_wmma_operations(const Stmt &s, const Target &t) {
+    ExtractWMMAOperations mutator(get_default_device_api_for_target(t));
     // The first pass only looks. What it learns about a fragment from one use
     // of it is needed at all the others, including the ones it has already
     // walked past.

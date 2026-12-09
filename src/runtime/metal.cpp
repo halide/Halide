@@ -316,9 +316,143 @@ WEAK mtl_command_queue *queue;
 struct device_handle {
     mtl_buffer *buf;
     uint64_t offset;
+    uint64_t busy_until_submit_id;
 };
 
-WEAK Halide::Internal::GPUCompilationCache<mtl_device *, mtl_library *> compilation_cache;
+struct cached_pipeline_entry {
+    char *entry_name;
+    size_t entry_len;
+    mtl_function *function;
+    mtl_compute_pipeline_state *pipeline_state;
+    cached_pipeline_entry *next;
+};
+
+struct metal_module_state {
+    mtl_library *library;
+    halide_mutex mutex;
+    cached_pipeline_entry *pipelines;
+};
+
+WEAK metal_module_state *wrap_metal_library(mtl_library *lib) {
+    if (lib == nullptr) {
+        return nullptr;
+    }
+    metal_module_state *mod = (metal_module_state *)malloc(sizeof(metal_module_state));
+    if (mod == nullptr) {
+        release_ns_object(lib);
+        return nullptr;
+    }
+    memset(mod, 0, sizeof(metal_module_state));
+    mod->library = lib;
+    return mod;
+}
+
+WEAK metal_module_state *new_module_with_source(mtl_device *dev, const char *source, size_t source_len) {
+    return wrap_metal_library(new_library_with_source(dev, source, source_len));
+}
+
+WEAK metal_module_state *new_module_from_data(mtl_device *dev, const char *source_data, size_t source_len) {
+    return wrap_metal_library(new_library_from_data(dev, source_data, source_len));
+}
+
+WEAK void free_metal_module_state(metal_module_state *mod) {
+    if (mod == nullptr) {
+        return;
+    }
+    cached_pipeline_entry *p = mod->pipelines;
+    while (p != nullptr) {
+        cached_pipeline_entry *next = p->next;
+        if (p->pipeline_state != nullptr) {
+            release_ns_object(p->pipeline_state);
+        }
+        // See issues #3395 / #3408: only release cached MTLFunction objects at
+        // module teardown after device synchronization has completed.
+        if (p->function != nullptr) {
+            release_ns_object(p->function);
+        }
+        free(p->entry_name);
+        free(p);
+        p = next;
+    }
+    if (mod->library != nullptr) {
+        release_ns_object(mod->library);
+    }
+    free(mod);
+}
+
+WEAK mtl_compute_pipeline_state *get_or_create_pipeline_state(void *user_context,
+                                                              mtl_device *dev,
+                                                              metal_module_state *mod,
+                                                              const char *entry_name,
+                                                              size_t entry_len) {
+    ScopedMutexLock lock(&mod->mutex);
+    for (cached_pipeline_entry *p = mod->pipelines; p != nullptr; p = p->next) {
+        if (p->entry_len == entry_len && memcmp(p->entry_name, entry_name, entry_len) == 0) {
+            return p->pipeline_state;
+        }
+    }
+
+    mtl_function *function = new_function_with_name(mod->library, entry_name, entry_len);
+    if (function == nullptr) {
+        error(user_context) << "Metal: Could not get function " << entry_name << "from Metal library.";
+        return nullptr;
+    }
+
+    mtl_compute_pipeline_state *pipeline_state = new_compute_pipeline_state_with_function(dev, function);
+    if (pipeline_state == nullptr) {
+        error(user_context) << "Metal: Could not allocate pipeline state.";
+        return nullptr;
+    }
+
+    cached_pipeline_entry *entry = (cached_pipeline_entry *)malloc(sizeof(cached_pipeline_entry));
+    char *name_copy = (char *)malloc(entry_len + 1);
+    if (entry == nullptr || name_copy == nullptr) {
+        free(entry);
+        free(name_copy);
+        // Still usable even if caching metadata allocation failed; caller does not release cached PSOs,
+        // so leak-guard is omitted only on hard OOM.
+        return pipeline_state;
+    }
+    memcpy(name_copy, entry_name, entry_len);
+    name_copy[entry_len] = '\0';
+    entry->entry_name = name_copy;
+    entry->entry_len = entry_len;
+    entry->function = function;
+    entry->pipeline_state = pipeline_state;
+    entry->next = mod->pipelines;
+    mod->pipelines = entry;
+    return pipeline_state;
+}
+
+WEAK Halide::Internal::GPUCompilationCache<mtl_device *, metal_module_state *> compilation_cache;
+
+struct FreeListItem {
+    mtl_device *dev;
+    mtl_command_queue *q;
+    size_t size;
+    mtl_buffer *buf;
+    uint64_t busy_until_submit_id;
+    FreeListItem *next;
+};
+
+WEAK halide_mutex free_list_lock;
+WEAK FreeListItem *free_list = nullptr;
+WEAK uint64_t submitted_cmd_id = 0;
+WEAK uint64_t completed_cmd_id = 0;
+
+ALWAYS_INLINE uint64_t quantize_metal_allocation_size(uint64_t sz) {
+    if (sz == 0) {
+        return 0;
+    }
+    int z = __builtin_clzll(sz);
+    if (z < 60) {
+        sz--;
+        sz = sz >> (60 - z);
+        sz++;
+        sz = sz << (60 - z);
+    }
+    return sz;
+}
 
 // API Capabilities.  If more capabilities need to be checked,
 // this can be refactored to something more robust/general.
@@ -636,6 +770,45 @@ using namespace Halide::Runtime::Internal::Metal;
 
 extern "C" {
 
+WEAK int halide_metal_release_unused_device_allocations(void *user_context) {
+    FreeListItem *to_free = nullptr;
+    {
+        ScopedMutexLock lock(&free_list_lock);
+        to_free = free_list;
+        free_list = nullptr;
+    }
+    while (to_free != nullptr) {
+        FreeListItem *next = to_free->next;
+        release_ns_object(to_free->buf);
+        free(to_free);
+        to_free = next;
+    }
+    return halide_error_code_success;
+}
+
+}  // extern "C"
+
+namespace Halide {
+namespace Runtime {
+namespace Internal {
+namespace Metal {
+
+WEAK halide_device_allocation_pool metal_allocation_pool;
+
+WEAK __attribute__((constructor)) void register_metal_allocation_pool() {
+    metal_allocation_pool.release_unused = &halide_metal_release_unused_device_allocations;
+    halide_register_device_allocation_pool(&metal_allocation_pool);
+}
+
+WEAK void halide_metal_device_sync_internal(mtl_command_queue *q, struct halide_buffer_t *buffer);
+
+}  // namespace Metal
+}  // namespace Internal
+}  // namespace Runtime
+}  // namespace Halide
+
+extern "C" {
+
 WEAK int halide_metal_device_malloc(void *user_context, halide_buffer_t *buf) {
     debug(user_context)
         << "halide_metal_device_malloc (user_context: " << user_context
@@ -645,6 +818,10 @@ WEAK int halide_metal_device_malloc(void *user_context, halide_buffer_t *buf) {
     if (size == 0) {
         error(user_context) << "halide_metal_device_malloc: Failed to allocate buffer of size 0.";
         return halide_error_code_generic_error;
+    }
+    const bool can_reuse = halide_can_reuse_device_allocations(user_context);
+    if (can_reuse) {
+        size = (size_t)quantize_metal_allocation_size(size);
     }
 
     if (buf->device) {
@@ -676,15 +853,67 @@ WEAK int halide_metal_device_malloc(void *user_context, halide_buffer_t *buf) {
         return halide_error_code_out_of_memory;
     }
 
-    mtl_buffer *metal_buf = new_buffer(metal_context.device, size);
+    mtl_buffer *metal_buf = nullptr;
+    uint64_t busy_until = 0;
+    FreeListItem *to_free = nullptr;
+    if (can_reuse) {
+        ScopedMutexLock lock(&free_list_lock);
+        FreeListItem *best = nullptr;
+        FreeListItem *item = free_list;
+        FreeListItem **best_prev = nullptr;
+        FreeListItem **prev_ptr = &free_list;
+        int depth = 0;
+        while (item != nullptr) {
+            if ((size <= item->size) &&
+                (size >= (item->size / 8) * 7) &&
+                (metal_context.device == item->dev) &&
+                (metal_context.queue == item->q) &&
+                ((best == nullptr) || (best->size > item->size))) {
+                best = item;
+                best_prev = prev_ptr;
+                prev_ptr = &item->next;
+                item = item->next;
+            } else if (depth > 32) {
+                to_free = item;
+                *prev_ptr = nullptr;
+                break;
+            } else {
+                prev_ptr = &item->next;
+                item = item->next;
+            }
+            depth++;
+        }
+        if (best != nullptr) {
+            metal_buf = best->buf;
+            busy_until = best->busy_until_submit_id;
+            *best_prev = best->next;
+            free(best);
+        }
+    }
+
+    while (to_free != nullptr) {
+        FreeListItem *next = to_free->next;
+        release_ns_object(to_free->buf);
+        free(to_free);
+        to_free = next;
+    }
+
     if (metal_buf == nullptr) {
-        free(handle);
-        error(user_context) << "Metal: Failed to allocate buffer of size " << (int64_t)size << ".\n";
-        return halide_error_code_out_of_memory;
+        metal_buf = new_buffer(metal_context.device, size);
+        if (metal_buf == nullptr && can_reuse) {
+            (void)halide_metal_release_unused_device_allocations(user_context);
+            metal_buf = new_buffer(metal_context.device, size);
+        }
+        if (metal_buf == nullptr) {
+            free(handle);
+            error(user_context) << "Metal: Failed to allocate buffer of size " << (int64_t)size << ".\n";
+            return halide_error_code_out_of_memory;
+        }
     }
 
     handle->buf = metal_buf;
     handle->offset = 0;
+    handle->busy_until_submit_id = busy_until;
 
     buf->device = (uint64_t)handle;
     buf->device_interface = &metal_device_interface;
@@ -710,12 +939,32 @@ WEAK int halide_metal_device_free(void *user_context, halide_buffer_t *buf) {
 #endif
 
     device_handle *handle = (device_handle *)buf->device;
-    if (((device_handle *)buf->device)->offset != 0) {
+    if (handle->offset != 0) {
         error(user_context) << "halide_metal_device_free: halide_metal_device_free called on buffer obtained from halide_device_crop.";
         return halide_error_code_generic_error;
     }
 
-    release_ns_object(handle->buf);
+    bool cached = false;
+    if (halide_can_reuse_device_allocations(user_context)) {
+        MetalContextHolder metal_context(user_context, false);
+        if (!metal_context.error() && metal_context.device != nullptr && metal_context.queue != nullptr) {
+            FreeListItem *item = (FreeListItem *)malloc(sizeof(FreeListItem));
+            if (item != nullptr) {
+                item->dev = metal_context.device;
+                item->q = metal_context.queue;
+                item->size = (size_t)quantize_metal_allocation_size(buf->size_in_bytes());
+                item->buf = handle->buf;
+                item->busy_until_submit_id = submitted_cmd_id;
+                ScopedMutexLock lock(&free_list_lock);
+                item->next = free_list;
+                free_list = item;
+                cached = true;
+            }
+        }
+    }
+    if (!cached) {
+        release_ns_object(handle->buf);
+    }
     free(handle);
     buf->device = 0;
     buf->device_interface->impl->release_module();
@@ -749,7 +998,7 @@ WEAK int halide_metal_initialize_kernels(void *user_context, void **state_ptr, c
     uint64_t t_before = halide_current_time_ns(user_context);
 #endif
 
-    mtl_library *library{};
+    metal_module_state *mod_state{};
     bool precompiled_shader = is_compiled_metallib(source, source_size);
     if (precompiled_shader) {
         debug(user_context) << "halide_metal_initialize_kernels: using embedded metallib\n";
@@ -757,10 +1006,10 @@ WEAK int halide_metal_initialize_kernels(void *user_context, void **state_ptr, c
         debug(user_context) << "halide_metal_initialize_kernels: using embedded shader source\n";
     }
 
-    const bool setup = compilation_cache.kernel_state_setup(user_context, state_ptr, metal_context.device, library,
-                                                            precompiled_shader ? new_library_from_data : new_library_with_source,
+    const bool setup = compilation_cache.kernel_state_setup(user_context, state_ptr, metal_context.device, mod_state,
+                                                            precompiled_shader ? new_module_from_data : new_module_with_source,
                                                             metal_context.device, source, source_size);
-    if (!setup || library == nullptr) {
+    if (!setup || mod_state == nullptr || mod_state->library == nullptr) {
         error(user_context) << "halide_metal_initialize_kernels: setup failed.\n";
         return halide_error_code_generic_error;
     }
@@ -780,11 +1029,16 @@ WEAK void halide_metal_finalize_kernels(void *user_context, void *state_ptr) {
     }
 }
 
-namespace {
+}  // extern "C"
 
-WEAK void halide_metal_device_sync_internal(mtl_command_queue *queue, struct halide_buffer_t *buffer) {
+namespace Halide {
+namespace Runtime {
+namespace Internal {
+namespace Metal {
+
+WEAK void halide_metal_device_sync_internal(mtl_command_queue *q, struct halide_buffer_t *buffer) {
     const char *buffer_label = "halide_metal_device_sync_internal";
-    mtl_command_buffer *sync_command_buffer = new_command_buffer(queue, buffer_label, strlen(buffer_label));
+    mtl_command_buffer *sync_command_buffer = new_command_buffer(q, buffer_label, strlen(buffer_label));
     if (buffer != nullptr) {
         mtl_buffer *metal_buffer = ((device_handle *)buffer->device)->buf;
         if (is_buffer_managed(metal_buffer)) {
@@ -793,11 +1047,18 @@ WEAK void halide_metal_device_sync_internal(mtl_command_queue *queue, struct hal
             end_encoding(blit_encoder);
         }
     }
+    ++submitted_cmd_id;
     commit_command_buffer(sync_command_buffer);
     wait_until_completed(sync_command_buffer);
+    completed_cmd_id = submitted_cmd_id;
 }
 
-}  // namespace
+}  // namespace Metal
+}  // namespace Internal
+}  // namespace Runtime
+}  // namespace Halide
+
+extern "C" {
 
 WEAK int halide_metal_device_sync(void *user_context, struct halide_buffer_t *buffer) {
 #ifdef DEBUG_RUNTIME
@@ -831,9 +1092,10 @@ WEAK int halide_metal_device_release(void *user_context) {
 
     if (acquired_device) {
         halide_metal_device_sync_internal(queue, nullptr);
+        (void)halide_metal_release_unused_device_allocations(user_context);
 
         debug(user_context) << "Calling delete context on device " << acquired_device << "\n";
-        compilation_cache.delete_context(user_context, acquired_device, release_ns_object);
+        compilation_cache.delete_context(user_context, acquired_device, free_metal_module_state);
 
         // Release the device itself, if we created it.
         if (acquired_device == device) {
@@ -864,6 +1126,12 @@ WEAK int halide_metal_copy_to_device(void *user_context, halide_buffer_t *buffer
         error(user_context) << "halide_metal_copy_to_device: either host or device is null.";
         return halide_error_code_generic_error;
     }
+
+    device_handle *dst_handle = (device_handle *)buffer->device;
+    if (dst_handle->busy_until_submit_id > completed_cmd_id) {
+        halide_metal_device_sync_internal(metal_context.queue, nullptr);
+    }
+    dst_handle->busy_until_submit_id = 0;
 
     device_copy c = make_host_to_device_copy(buffer);
     mtl_buffer *metal_buffer = ((device_handle *)c.dst)->buf;
@@ -959,22 +1227,17 @@ WEAK int halide_metal_run(void *user_context,
         return halide_error_code_generic_error;
     }
 
-    mtl_library *library{};
-    bool found = compilation_cache.lookup(metal_context.device, state_ptr, library);
-    if (!(found && library != nullptr)) {
+    metal_module_state *mod_state{};
+    bool found = compilation_cache.lookup(metal_context.device, state_ptr, mod_state);
+    if (!(found && mod_state != nullptr && mod_state->library != nullptr)) {
         error(user_context) << "Metal: cache lookup failed to find library.";
         return halide_error_code_generic_error;
     }
 
-    mtl_function *function = new_function_with_name(library, entry_name, strlen(entry_name));
-    if (function == nullptr) {
-        error(user_context) << "Metal: Could not get function " << entry_name << "from Metal library.";
-        return halide_error_code_generic_error;
-    }
-
-    mtl_compute_pipeline_state *pipeline_state = new_compute_pipeline_state_with_function(metal_context.device, function);
+    mtl_compute_pipeline_state *pipeline_state =
+        get_or_create_pipeline_state(user_context, metal_context.device, mod_state,
+                                     entry_name, strlen(entry_name));
     if (pipeline_state == nullptr) {
-        error(user_context) << "Metal: Could not allocate pipeline state.";
         return halide_error_code_generic_error;
     }
 
@@ -982,7 +1245,6 @@ WEAK int halide_metal_run(void *user_context,
     int64_t max_total_threads_per_threadgroup = get_max_total_threads_per_threadgroup(pipeline_state);
     if (max_total_threads_per_threadgroup < threadsX * threadsY * threadsZ) {
         end_encoding(encoder);
-        release_ns_object(pipeline_state);
         error(user_context) << "Metal: threadsX(" << threadsX << ") * threadsY("
                             << threadsY << ") * threadsZ(" << threadsZ
                             << ") (" << (threadsX * threadsY * threadsZ)
@@ -1041,7 +1303,6 @@ WEAK int halide_metal_run(void *user_context,
         } else {
             args_buffer = new_buffer(metal_context.device, padded_args_size);
             if (args_buffer == nullptr) {
-                release_ns_object(pipeline_state);
                 error(user_context) << "Metal: Could not allocate arguments buffer.";
                 return halide_error_code_generic_error;
             }
@@ -1097,13 +1358,8 @@ WEAK int halide_metal_run(void *user_context,
 
     add_command_buffer_completed_handler(command_buffer, &command_buffer_completed_handler_block);
 
+    ++submitted_cmd_id;
     commit_command_buffer(command_buffer);
-
-    // We deliberately don't release the function here; this was causing
-    // crashes on Mojave (issues #3395 and #3408).
-    // We're still releasing the pipeline state object, as that seems to not
-    // cause zombied objects.
-    release_ns_object(pipeline_state);
 
 #ifdef DEBUG_RUNTIME
     uint64_t t_after = halide_current_time_ns(user_context);
@@ -1120,7 +1376,17 @@ WEAK int halide_metal_device_and_host_malloc(void *user_context, struct halide_b
         return result;
     }
 
-    mtl_buffer *metal_buffer = ((device_handle *)(buffer->device))->buf;
+    device_handle *handle = (device_handle *)(buffer->device);
+    if (handle->busy_until_submit_id > completed_cmd_id) {
+        MetalContextHolder metal_context(user_context, true);
+        if (metal_context.error()) {
+            return metal_context.get_and_clear_error();
+        }
+        halide_metal_device_sync_internal(metal_context.queue, nullptr);
+    }
+    handle->busy_until_submit_id = 0;
+
+    mtl_buffer *metal_buffer = handle->buf;
     buffer->host = (uint8_t *)buffer_contents(metal_buffer);
     debug(user_context) << "halide_metal_device_and_host_malloc"
                         << " device = " << (void *)buffer->device
@@ -1196,6 +1462,7 @@ WEAK int halide_metal_buffer_copy(void *user_context, struct halide_buffer_t *sr
                                      ((device_handle *)c.src)->offset + c.src_begin,
                                      ((device_handle *)c.dst)->offset + c.dst_begin, dst->dimensions);
             end_encoding(blit_encoder);
+            ++submitted_cmd_id;
             commit_command_buffer(blit_command_buffer);
         } else {
             if (!from_host) {
@@ -1263,6 +1530,7 @@ WEAK int metal_device_crop_from_offset(void *user_context,
     retain_ns_object(((device_handle *)src->device)->buf);
     new_handle->buf = ((device_handle *)src->device)->buf;
     new_handle->offset = ((device_handle *)src->device)->offset + offset;
+    new_handle->busy_until_submit_id = ((device_handle *)src->device)->busy_until_submit_id;
     dst->device = (uint64_t)new_handle;
     return halide_error_code_success;
 }
@@ -1324,6 +1592,7 @@ WEAK int halide_metal_wrap_buffer(void *user_context, struct halide_buffer_t *bu
     }
     handle->buf = (mtl_buffer *)buffer;
     handle->offset = 0;
+    handle->busy_until_submit_id = 0;
 
     buf->device = (uint64_t)handle;
     buf->device_interface = &metal_device_interface;
@@ -1368,7 +1637,8 @@ WEAK const struct halide_device_interface_t *halide_metal_device_interface() {
 
 namespace {
 WEAK __attribute__((destructor)) void halide_metal_cleanup() {
-    compilation_cache.release_all(nullptr, release_ns_object);
+    (void)halide_metal_release_unused_device_allocations(nullptr);
+    compilation_cache.release_all(nullptr, free_metal_module_state);
     (void)halide_metal_device_release(nullptr);  // ignore errors
 }
 }  // namespace

@@ -325,8 +325,8 @@ int main(int argc, char **argv) {
         printf("[SKIP] No GPU target enabled.\n");
         return 0;
     }
-    if (!target.has_feature(Target::Vulkan)) {
-        printf("[SKIP] These atomic updates are only tested on Vulkan.\n");
+    if (!target.has_feature(Target::Vulkan) && !target.has_feature(Target::Metal)) {
+        printf("[SKIP] These atomic updates are only tested on Vulkan and Metal.\n");
         return 0;
     }
 

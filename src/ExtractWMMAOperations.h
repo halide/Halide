@@ -8,6 +8,7 @@
 
 #include "Expr.h"
 #include "MultiRamp.h"
+#include "Target.h"
 
 namespace Halide {
 namespace Internal {
@@ -16,9 +17,9 @@ struct Call;
 struct Store;
 
 /** Rewrite matrix multiplies that accumulate into Tile memory as
- * calls to the wmma intrinsics understood by the PTX backend, and wrap them in
- * a loop over the 32 lanes of a warp. */
-Stmt extract_wmma_operations(const Stmt &s);
+ * calls to the wmma intrinsics understood by the PTX and Metal backends, and
+ * wrap them in a loop over the 32 lanes of a warp / SIMD-group. */
+Stmt extract_wmma_operations(const Stmt &s, const Target &t = Target());
 
 /** Whether a Call is one of the wmma intrinsics produced by the pass above. */
 bool is_wmma_intrinsic(const Call *op);

@@ -1621,18 +1621,34 @@ bool test_super_handwritten_extensions_1_to_5() {
         hrows.set_estimates({{0, 256}, {0, 128}});
         lum.set_estimates({{0, 256}, {0, 128}});
         Pipeline p(hrows);
-        const Target metal_t("arm-64-macos-metal");
-        const HardwareProfile metal_hw = HardwareProfile::probe_for_target(metal_t, /*allow_host_probe=*/false);
-        FuncGraphInfo dag = analyze_func_graph(p, metal_t, metal_hw);
-        auto cands = enumerate_subgraph_candidates(dag, TraceReport{}, 0, metal_t, metal_hw, 48, 41);
-        PGAS_CHECK(!cands.empty());
-        for (const ScheduleTree &cand : cands) {
+        const Target webgpu_t("arm-64-macos-webgpu");
+        const HardwareProfile webgpu_hw = HardwareProfile::probe_for_target(webgpu_t, /*allow_host_probe=*/false);
+        FuncGraphInfo wdag = analyze_func_graph(p, webgpu_t, webgpu_hw);
+        auto wcands = enumerate_subgraph_candidates(wdag, TraceReport{}, 0, webgpu_t, webgpu_hw, 48, 41);
+        PGAS_CHECK(!wcands.empty());
+        for (const ScheduleTree &cand : wcands) {
             for (const FuncScheduleSpec &fs : cand.funcs) {
                 for (const StageScheduleSpec &ss : fs.stages) {
                     PGAS_CHECK(!ss.use_atomic);
                 }
             }
         }
+
+        const Target metal_t("arm-64-macos-metal");
+        const HardwareProfile metal_hw = HardwareProfile::probe_for_target(metal_t, /*allow_host_probe=*/false);
+        FuncGraphInfo mdag = analyze_func_graph(p, metal_t, metal_hw);
+        auto mcands = enumerate_subgraph_candidates(mdag, TraceReport{}, 0, metal_t, metal_hw, 48, 41);
+        bool saw_metal_atomic = false;
+        for (const ScheduleTree &cand : mcands) {
+            for (const FuncScheduleSpec &fs : cand.funcs) {
+                for (const StageScheduleSpec &ss : fs.stages) {
+                    if (ss.use_atomic) {
+                        saw_metal_atomic = true;
+                    }
+                }
+            }
+        }
+        PGAS_CHECK(saw_metal_atomic);
     }
     // Verify `CloneInSpec::anchor_func` lowers cleanly across an intermediate `ComputeInline` caller.
     {
@@ -4177,16 +4193,17 @@ bool test_hardware_model_and_target_directives() {
         }
     }
 
-    // 2. Metal on Apple Silicon excludes atomics, supports GPULane, and keeps simdgroup_matrix
-    //    gated off (`enabled_in_halide_codegen = false`) until CodeGen_Metal_Dev adds Tile lowering.
+    // 2. Metal on Apple Silicon supports 32-bit atomics, GPULane, and `MemoryType::Tile`
+    //    `simdgroup_matrix` (`8x8x8` `metal_simdgroup_8x8`).
     {
         const Target metal_m5("arm-64-macos-metal");
         const HardwareProfile hw = HardwareProfile::probe_for_target(metal_m5, false);
         const HardwareModel hm = HardwareModel::from_profile(metal_m5, hw);
-        PGAS_CHECK(!hm.caps.supports_atomic(Int(32)) && !hm.caps.supports_atomic(Float(32)));
+        PGAS_CHECK(hm.caps.supports_atomic(Int(32)) && hm.caps.supports_atomic(Float(32)) &&
+                   !hm.caps.supports_atomic(Int(64)));
         PGAS_CHECK(hm.caps.supports_gpu_lanes);
         const ComputeUnitSpec *mtl_mma = hm.caps.find_unit("metal_simdgroup_8x8");
-        PGAS_CHECK(mtl_mma != nullptr && !mtl_mma->enabled_in_halide_codegen);
+        PGAS_CHECK(mtl_mma != nullptr && mtl_mma->enabled_in_halide_codegen);
     }
 
     // 3. ARM64 SME2 + DotProd + X86 SapphireRapids AMX capabilities & TargetDirective round-trip.
@@ -4473,6 +4490,71 @@ bool test_tactics_and_wmma_tile_lowering() {
             });
         }
         PGAS_CHECK(saw_tile_matmul && saw_tile_store);
+    }
+
+    // 2c. Third future-hardware proof point: ContractionMicroKernelTactic synthesizes a GPU
+    //     `MemoryType::Tile` Apple Silicon `simdgroup_matrix` (`8x8x8` fp16 -> fp32) schedule on
+    //     `arm-64-macos-metal`, lowers through `ExtractWMMAOperations` + `CodeGen_Metal_Dev`, and
+    //     executes live on Apple Silicon Metal matching exact CPU reference GEMM!
+    {
+        Buffer<float16_t> mtl_A(32, 32, "mtl_mma_A");
+        Buffer<float16_t> mtl_B(32, 32, "mtl_mma_B");
+        for (int j = 0; j < 32; ++j) {
+            for (int i = 0; i < 32; ++i) {
+                mtl_A(i, j) = float16_t(static_cast<float>((i * 3 + j * 5) % 11 - 5) * 0.25f);
+                mtl_B(i, j) = float16_t(static_cast<float>((i * 7 + j * 2) % 9 - 4) * 0.25f);
+            }
+        }
+        auto build_mtl_gemm = [&]() {
+            RDom rk(0, 32, "rk");
+            Func prod("mtl_mma_prod"), out("mtl_mma_out");
+            prod(x, y) = 0.0f;
+            prod(x, y) += cast<float>(mtl_A(rk, y)) * cast<float>(mtl_B(x, rk));
+            out(x, y) = prod(x, y);
+            out.bound(x, 0, 32).bound(y, 0, 32);
+            return std::make_pair(Pipeline(out), prod.name());
+        };
+
+        const Target mtl_t("arm-64-macos-metal");
+        const HardwareProfile mtl_hw = HardwareProfile::probe_for_target(mtl_t, false);
+        auto [mtl_pipe, mtl_prod_name] = build_mtl_gemm();
+        FuncGraphInfo mtl_dag = analyze_func_graph(mtl_pipe, mtl_t, mtl_hw);
+        const std::vector<ScheduleTree> mtl_pool =
+            enumerate_subgraph_candidates(mtl_dag, TraceReport{}, 0, mtl_t, mtl_hw, 12, 1337);
+        const ScheduleTree *mtl_tile_cand = nullptr;
+        for (const ScheduleTree &c : mtl_pool) {
+            if (const FuncScheduleSpec *ps = c.find_func(mtl_prod_name)) {
+                if (ps->memory_type == MemoryType::Tile) {
+                    mtl_tile_cand = &c;
+                    break;
+                }
+            }
+        }
+        PGAS_CHECK(mtl_tile_cand != nullptr);
+
+        auto [mtl_lower_pipe, _] = build_mtl_gemm();
+        mtl_tile_cand->apply_to_pipeline(mtl_lower_pipe, mtl_t);
+        Module mtl_mod = mtl_lower_pipe.compile_to_module(
+            mtl_lower_pipe.infer_arguments(), "mtl_simdgroup_mod", mtl_t.with_feature(Target::NoRuntime));
+        PGAS_CHECK(!mtl_mod.functions().empty());
+
+        const Target host_mtl = get_host_target().with_feature(Target::Metal);
+        if (host_mtl.arch == Target::ARM && can_host_jit_execute(host_mtl)) {
+            auto [ref_pipe, _r] = build_mtl_gemm();
+            Buffer<float> ref_out(32, 32);
+            ref_pipe.realize(ref_out, get_host_target());
+
+            auto [jit_pipe, _j] = build_mtl_gemm();
+            mtl_tile_cand->apply_to_pipeline(jit_pipe, host_mtl);
+            Buffer<float> gpu_out(32, 32);
+            jit_pipe.realize(gpu_out, host_mtl);
+            gpu_out.copy_to_host();
+            for (int j = 0; j < 32; ++j) {
+                for (int i = 0; i < 32; ++i) {
+                    PGAS_CHECK(std::abs(gpu_out(i, j) - ref_out(i, j)) < 1e-3f);
+                }
+            }
+        }
     }
 
     // 3. Custom user/research ScheduleTactic plugs into TacticRegistry without touching core passes.

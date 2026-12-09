@@ -720,20 +720,22 @@ uint64_t effective_unhoisted_extra_extent(const FuncNode &node,
         is_root_sentinel(alloc_anchor_var)) {
         return eff_extra_ext;
     }
-    const std::string &hc_var = host_node->root_bounds[2].var;
-    bool hc_at_or_outside_anchor =
-        is_channel_hoisted_outside_spatial_tile(*host_node, *host_spec, hc_var);
-    if (!hc_at_or_outside_anchor && !host_spec->stages.empty()) {
-        for (const auto &fu : host_spec->stages[0].fuses) {
-            if (fu.fused_var == alloc_anchor_var && (fu.var1 == hc_var || fu.var2 == hc_var)) {
-                hc_at_or_outside_anchor = true;
-                break;
+    for (size_t d = 2; d < (std::min)(node.root_bounds.size(), host_node->root_bounds.size()); ++d) {
+        const std::string &hd_var = host_node->root_bounds[d].var;
+        bool hd_at_or_outside_anchor =
+            is_channel_hoisted_outside_spatial_tile(*host_node, *host_spec, hd_var);
+        if (!hd_at_or_outside_anchor && !host_spec->stages.empty()) {
+            for (const auto &fu : host_spec->stages[0].fuses) {
+                if (fu.fused_var == alloc_anchor_var && (fu.var1 == hd_var || fu.var2 == hd_var)) {
+                    hd_at_or_outside_anchor = true;
+                    break;
+                }
             }
         }
-    }
-    if (hc_at_or_outside_anchor && dim_extent_u64(node, 2) == dim_extent_u64(*host_node, 2)) {
-        eff_extra_ext = (std::max)(uint64_t{1},
-                                   eff_extra_ext / (std::max)(uint64_t{1}, dim_extent_u64(node, 2)));
+        if (hd_at_or_outside_anchor && dim_extent_u64(node, d) == dim_extent_u64(*host_node, d)) {
+            eff_extra_ext = (std::max)(uint64_t{1},
+                                       eff_extra_ext / (std::max)(uint64_t{1}, dim_extent_u64(node, d)));
+        }
     }
     return eff_extra_ext;
 }

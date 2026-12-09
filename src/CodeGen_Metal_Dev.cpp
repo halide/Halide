@@ -3,12 +3,20 @@
 #include <sstream>
 #include <utility>
 
+#include "CSE.h"
 #include "CanonicalizeGPUVars.h"
 #include "CodeGen_GPU_Dev.h"
 #include "CodeGen_Internal.h"
 #include "CodeGen_Metal_Dev.h"
 #include "Debug.h"
+#include "Deinterleave.h"
+#include "ExprUsesVar.h"
+#include "ExtractWMMAOperations.h"
+#include "IREquality.h"
+#include "IRMutator.h"
 #include "IROperator.h"
+#include "Simplify.h"
+#include "Substitute.h"
 #include "Util.h"
 
 namespace Halide {
@@ -124,8 +132,11 @@ protected:
         std::string print_reinterpret(Type type, const Expr &e) override;
 
         std::string get_memory_space(const std::string &);
+        void atomic_store_scalar(const Store *op, const Expr &index, const Expr &value);
 
         std::string shared_name;
+        Scope<Type> tile_allocations;
+        Scope<> thread_local_allocations;
 
         const std::string simd_lane_id_name = "_simd_lane_id";
 
@@ -341,7 +352,39 @@ void CodeGen_Metal_Dev::CodeGen_Metal_C::visit(const Broadcast *op) {
 }
 
 void CodeGen_Metal_Dev::CodeGen_Metal_C::visit(const Call *op) {
-    if (op->is_intrinsic(Call::gpu_thread_barrier)) {
+    if (is_wmma_intrinsic(op)) {
+        if (op->is_intrinsic(Call::wmma_mma)) {
+            string id_a = print_expr(op->args[5]);
+            string id_b = print_expr(op->args[6]);
+            string id_c = print_expr(op->args[7]);
+            string tmp = unique_name('_');
+            string elem_t = print_type(op->type.element_of());
+            stream << get_indent() << "simdgroup_matrix<" << elem_t << ", 8, 8> " << tmp << ";\n";
+            stream << get_indent() << "simdgroup_multiply_accumulate("
+                   << tmp << ", " << id_a << ", " << id_b << ", " << id_c << ");\n";
+            id = tmp;
+            return;
+        }
+        const Expr &arg = op->args[wmma_matrix_arg(op)];
+        MultiRamp mr;
+        const Load *matrix = is_load_of_multiramp(arg, Scope<Expr>::empty_scope(), &mr);
+        user_assert(matrix && matrix->type.element_of() == arg.type().element_of())
+            << "Metal simdgroup_matrix fragment load requires an affine matrix load.\n";
+        WMMAMatrixLayout mem;
+        user_assert(wmma_matrix_layout(mr, 8, 8, &mem))
+            << "Metal simdgroup_matrix fragment load requires a dense 8x8 tile.\n";
+        string id_base = print_expr(mem.base);
+        string id_stride = print_expr(mem.stride);
+        string tmp = unique_name('_');
+        string elem_t = print_type(op->type.element_of());
+        stream << get_indent() << "simdgroup_matrix<" << elem_t << ", 8, 8> " << tmp << ";\n";
+        stream << get_indent() << "simdgroup_load(" << tmp << ", (const "
+               << get_memory_space(matrix->name) << " " << elem_t << " *)"
+               << print_name(matrix->name) << " + " << id_base << ", (ulong)("
+               << id_stride << "), ulong2(0, 0), " << (mem.row_major ? "false" : "true") << ");\n";
+        id = tmp;
+        return;
+    } else if (op->is_intrinsic(Call::gpu_thread_barrier)) {
         internal_assert(op->args.size() == 1) << "gpu_thread_barrier() intrinsic must specify memory fence type.\n";
 
         auto fence_type_ptr = as_const_int(op->args[0]);
@@ -430,6 +473,10 @@ string CodeGen_Metal_Dev::CodeGen_Metal_C::get_memory_space(const string &buf) {
 }
 
 void CodeGen_Metal_Dev::CodeGen_Metal_C::visit(const Load *op) {
+    if (tile_allocations.contains(op->name)) {
+        id = print_name(op->name);
+        return;
+    }
     user_assert(is_const_one(op->predicate)) << "Predicated load is not supported inside Metal kernel.\n";
     user_assert(op->type.lanes() <= 4) << "Vectorization by widths greater than 4 is not supported by Metal -- type is " << op->type << ".\n";
 
@@ -498,8 +545,200 @@ void CodeGen_Metal_Dev::CodeGen_Metal_C::visit(const Load *op) {
     }
 }
 
+namespace {
+
+class ReplaceMetalAtomicLoad : public IRMutator {
+    using IRMutator::visit;
+
+    Expr visit(const Load *op) override {
+        if (op->name == name && op->type == replacement.type() && equal(op->index, index)) {
+            return replacement;
+        }
+        return IRMutator::visit(op);
+    }
+
+public:
+    using IRMutator::mutate;
+
+    ReplaceMetalAtomicLoad(string name, Expr index, Expr replacement)
+        : name(std::move(name)), index(std::move(index)), replacement(std::move(replacement)) {
+    }
+
+    string name;
+    Expr index;
+    Expr replacement;
+};
+
+}  // namespace
+
+void CodeGen_Metal_Dev::CodeGen_Metal_C::atomic_store_scalar(const Store *op, const Expr &index, const Expr &value) {
+    if (thread_local_allocations.contains(op->name)) {
+        ScopedValue<bool> old_emit_atomic(emit_atomic_stores, false);
+        Stmt scalar_stmt = op->with(value, index, op->predicate, op->alignment);
+        scalar_stmt.accept(this);
+        return;
+    }
+
+    Type value_type = value.type();
+    user_assert(value_type.is_scalar() && value_type.bits() == 32 &&
+                (value_type.is_int() || value_type.is_uint() || value_type.is_float()))
+        << "Metal only supports 32-bit int, uint, or float atomic updates (got " << value_type << ").\n";
+
+    string id_index = print_expr(index);
+    string addr_space = get_memory_space(op->name);
+    string raw_int_type = value_type.is_int() ? "int" : "uint";
+    string atomic_type = value_type.is_int() ? "atomic_int" : "atomic_uint";
+
+    const string old_name = unique_name("_atomic_old");
+    Expr old_var = Variable::make(value_type, old_name);
+    Expr new_value = ReplaceMetalAtomicLoad(op->name, substitute_in_all_lets(index), old_var)
+                         .mutate(substitute_in_all_lets(value));
+
+    bool loads_buffer = false;
+    visit_with(new_value, [&](auto *self, const Load *load) {
+        loads_buffer |= (load->name == op->name);
+        self->visit_base(load);
+    });
+
+    auto emit_atomic_ptr = [&](std::ostream &os) {
+        os << "(volatile " << addr_space << " " << atomic_type << " *)(("
+           << addr_space << " " << raw_int_type << " *)" << print_name(op->name)
+           << " + " << id_index << ")";
+    };
+
+    if (!expr_uses_var(new_value, old_name) && !loads_buffer) {
+        string id_val = print_expr(common_subexpression_elimination(new_value));
+        if (value_type.is_float()) {
+            id_val = "as_type<uint>(" + id_val + ")";
+        }
+        stream << get_indent() << "atomic_store_explicit(";
+        emit_atomic_ptr(stream);
+        stream << ", " << id_val << ", memory_order_relaxed);\n";
+        cache.clear();
+        return;
+    }
+
+    if (value_type.is_int_or_uint() && !loads_buffer) {
+        const char *atomic_fn = nullptr;
+        Expr operand;
+        auto match_operand = [&](const Expr &a, const Expr &b) {
+            if (equal(a, old_var) && !expr_uses_var(b, old_name)) {
+                operand = b;
+            } else if (equal(b, old_var) && !expr_uses_var(a, old_name)) {
+                operand = a;
+            }
+            return operand.defined();
+        };
+
+        Expr delta = simplify(common_subexpression_elimination(new_value - old_var));
+        const Call *call = new_value.as<Call>();
+        if (!expr_uses_var(delta, old_name)) {
+            atomic_fn = "atomic_fetch_add_explicit";
+            operand = delta;
+        } else if (const Min *min_op = new_value.as<Min>(); min_op && match_operand(min_op->a, min_op->b)) {
+            atomic_fn = "atomic_fetch_min_explicit";
+        } else if (const Max *max_op = new_value.as<Max>(); max_op && match_operand(max_op->a, max_op->b)) {
+            atomic_fn = "atomic_fetch_max_explicit";
+        } else if (call && call->is_intrinsic(Call::bitwise_and) && match_operand(call->args[0], call->args[1])) {
+            atomic_fn = "atomic_fetch_and_explicit";
+        } else if (call && call->is_intrinsic(Call::bitwise_or) && match_operand(call->args[0], call->args[1])) {
+            atomic_fn = "atomic_fetch_or_explicit";
+        } else if (call && call->is_intrinsic(Call::bitwise_xor) && match_operand(call->args[0], call->args[1])) {
+            atomic_fn = "atomic_fetch_xor_explicit";
+        }
+
+        if (atomic_fn != nullptr) {
+            string id_rhs = print_expr(common_subexpression_elimination(operand));
+            stream << get_indent() << atomic_fn << "(";
+            emit_atomic_ptr(stream);
+            stream << ", " << id_rhs << ", memory_order_relaxed);\n";
+            cache.clear();
+            return;
+        }
+    }
+
+    // General 32-bit compare-and-swap loop (covers float32 and non-native integer RMWs such as Mul).
+    string ptr_name = unique_name("_atomic_ptr");
+    string exp_name = unique_name("_atomic_exp");
+    string des_name = unique_name("_atomic_des");
+    stream << get_indent() << "{\n";
+    indent += 2;
+    stream << get_indent() << "volatile " << addr_space << " atomic_uint *" << ptr_name
+           << " = (volatile " << addr_space << " atomic_uint *)(("
+           << addr_space << " uint *)" << print_name(op->name) << " + " << id_index << ");\n";
+    stream << get_indent() << "uint " << exp_name << " = atomic_load_explicit("
+           << ptr_name << ", memory_order_relaxed);\n";
+    stream << get_indent() << "uint " << des_name << ";\n";
+    stream << get_indent() << "do {\n";
+    indent += 2;
+    stream << get_indent() << print_type(value_type) << " " << print_name(old_name)
+           << " = as_type<" << print_type(value_type) << ">(" << exp_name << ");\n";
+    cache.clear();
+    string id_new;
+    {
+        ScopedBinding<string> bind(bound_ids, old_name, old_name);
+        id_new = print_expr(common_subexpression_elimination(new_value));
+    }
+    stream << get_indent() << des_name << " = as_type<uint>(" << id_new << ");\n";
+    indent -= 2;
+    stream << get_indent() << "} while (!atomic_compare_exchange_weak_explicit("
+           << ptr_name << ", &" << exp_name << ", " << des_name
+           << ", memory_order_relaxed, memory_order_relaxed));\n";
+    indent -= 2;
+    stream << get_indent() << "}\n";
+    cache.clear();
+}
+
 void CodeGen_Metal_Dev::CodeGen_Metal_C::visit(const Store *op) {
+    if (tile_allocations.contains(op->name)) {
+        string elem_t = print_type(op->value.type().element_of());
+        if (is_const_zero(op->value)) {
+            stream << get_indent() << print_name(op->name)
+                   << " = make_filled_simdgroup_matrix<" << elem_t << ", 8, 8>(("
+                   << elem_t << ")0);\n";
+        } else {
+            string id_val = print_expr(op->value);
+            stream << get_indent() << print_name(op->name) << " = " << id_val << ";\n";
+        }
+        cache.clear();
+        return;
+    }
+
+    if (is_wmma_matrix_store(op)) {
+        Expr index;
+        const Call *inflate = peel_store_permutations(op, &index).as<Call>();
+        internal_assert(inflate && inflate->args.size() == 5);
+        MultiRamp mr;
+        internal_assert(is_multiramp(index, Scope<Expr>::empty_scope(), &mr));
+        WMMAMatrixLayout mem;
+        user_assert(wmma_matrix_layout(mr, 8, 8, &mem))
+            << "Metal simdgroup_matrix store requires a dense 8x8 tile.\n";
+        string id_frag = print_expr(inflate->args[3]);
+        string id_base = print_expr(mem.base);
+        string id_stride = print_expr(mem.stride);
+        string elem_t = print_type(op->value.type().element_of());
+        stream << get_indent() << "simdgroup_store(" << id_frag << ", ("
+               << get_memory_space(op->name) << " " << elem_t << " *)"
+               << print_name(op->name) << " + " << id_base << ", (ulong)("
+               << id_stride << "), ulong2(0, 0), " << (mem.row_major ? "false" : "true") << ");\n";
+        cache.clear();
+        return;
+    }
+
     user_assert(is_const_one(op->predicate)) << "Predicated store is not supported inside Metal kernel.\n";
+
+    if (emit_atomic_stores) {
+        Type t = op->value.type();
+        if (t.is_scalar()) {
+            atomic_store_scalar(op, op->index, op->value);
+        } else {
+            for (int i = 0; i < t.lanes(); ++i) {
+                atomic_store_scalar(op, extract_lane(op->index, i), extract_lane(op->value, i));
+            }
+        }
+        return;
+    }
+
     user_assert(op->value.type().lanes() <= 4) << "Vectorization by widths greater than 4 is not supported by Metal -- type is " << op->value.type() << ".\n";
 
     string id_value = print_expr(op->value);
@@ -570,6 +809,15 @@ void CodeGen_Metal_Dev::CodeGen_Metal_C::visit(const Allocate *op) {
     if (is_gpu_shared(op->memory_type)) {
         // Already handled
         op->body.accept(this);
+    } else if (op->memory_type == MemoryType::Tile) {
+        open_scope();
+        string elem_t = print_type(op->type.element_of());
+        stream << get_indent() << "simdgroup_matrix<" << elem_t << ", 8, 8> "
+               << print_name(op->name) << ";\n";
+        tile_allocations.push(op->name, op->type);
+        op->body.accept(this);
+        internal_assert(!tile_allocations.contains(op->name));
+        close_scope("tile alloc " + print_name(op->name));
     } else {
         open_scope();
 
@@ -599,6 +847,7 @@ void CodeGen_Metal_Dev::CodeGen_Metal_C::visit(const Allocate *op) {
         Allocation alloc;
         alloc.type = op->type;
         allocations.push(op->name, alloc);
+        thread_local_allocations.push(op->name);
 
         op->body.accept(this);
 
@@ -612,10 +861,15 @@ void CodeGen_Metal_Dev::CodeGen_Metal_C::visit(const Allocate *op) {
 void CodeGen_Metal_Dev::CodeGen_Metal_C::visit(const Free *op) {
     if (op->name == shared_name) {
         return;
+    } else if (tile_allocations.contains(op->name)) {
+        tile_allocations.pop(op->name);
     } else {
         // Should have been freed internally
         internal_assert(allocations.contains(op->name));
         allocations.pop(op->name);
+        if (thread_local_allocations.contains(op->name)) {
+            thread_local_allocations.pop(op->name);
+        }
         stream << get_indent() << "#undef " << get_memory_space(op->name) << "\n";
     }
 }
@@ -625,9 +879,20 @@ void CodeGen_Metal_Dev::CodeGen_Metal_C::visit(const Cast *op) {
 }
 
 void CodeGen_Metal_Dev::CodeGen_Metal_C::visit(const Atomic *op) {
-    // It might be possible to support atomic but this is not trivial.
-    // Metal requires atomic data types to be wrapped in an atomic integer data type.
-    user_assert(false) << "Atomic updates are not supported inside Metal kernels";
+    user_assert(op->mutex_name.empty())
+        << "Metal does not support atomic operations that require a mutex lock.\n";
+    Stmt body = mutate_with(op->body, [&](auto *self, const LetStmt *let) -> Stmt {
+        Stmt inner = self->mutate(let->body);
+        if (expr_uses_var(let->value, op->producer_name)) {
+            return substitute(let->name, let->value, inner);
+        }
+        if (inner.same_as(let->body)) {
+            return let;
+        }
+        return LetStmt::make(let->name, let->value, inner);
+    });
+    ScopedValue<bool> old_emit_atomic_stores(emit_atomic_stores, true);
+    body.accept(this);
 }
 
 void CodeGen_Metal_Dev::CodeGen_Metal_C::visit(const AssertStmt *op) {
@@ -886,6 +1151,9 @@ void CodeGen_Metal_Dev::init_module() {
     src_stream << "#pragma clang diagnostic ignored \"-Wunused-function\"\n"
                << "#pragma METAL fp math_mode(" << (any_strict_float ? "safe)\n" : "fast)\n")
                << "#include <metal_stdlib>\n"
+               << "#if __METAL_VERSION__ >= 230\n"
+               << "#include <metal_simdgroup_matrix>\n"
+               << "#endif\n"
                << "using namespace metal;\n"  // Seems like the right way to go.
                << "namespace {\n"
                << "constexpr float float_from_bits(unsigned int x) {return as_type<float>(x);}\n"

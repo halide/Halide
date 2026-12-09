@@ -18,6 +18,27 @@ tournament search, an ephemeral online surrogate, and closed-loop CEGAR repair).
 
 ### Current Headline Status
 
+- **Section 11 (2026-12) Update: Legacy search retirement, AST/`Target` firewall
+  completion, Intel AMX & Apple Silicon `simdgroup_matrix` `MemoryType::Tile`
+  support, and core `libHalide` Metal runtime/atomic upgrades.** Retired
+  `SearchEngine::Legacy` and shrank `TournamentSearch.cpp` from `4,169` to `509`
+  LOC on top of `SearchPipeline` + `TacticRegistry::cegar_registry()`; wired
+  `TacticRegistry::default_registry()` into Phase 2 seeding and added Intel AMX
+  (`x86_amx_tile` + `VNNISplitStorage`) and Apple Silicon `simdgroup_matrix`
+  (`metal_simdgroup_8x8`) `MemoryType::Tile` lowering alongside `CUDA WMMA`;
+  consolidated `ScheduleExplainer`, `SurrogateModel`, and `Pruner` onto
+  `ScheduleState`; closed all remaining `.func.` and `Target::*` leaks across
+  scheduling passes via `BoundsOracle`, `StageAlgebra`, and
+  `HardwareCapabilities`; and upgraded core `libHalide` Metal
+  (`src/runtime/metal.cpp` `MTLComputePipelineState` caching +
+  `halide_reuse_device_allocations` buffer pooling, and
+  `src/CodeGen_Metal_Dev.cpp` 32-bit `Atomic` + `simdgroup_matrix` lowering),
+  lifting Apple M5 Max Metal GeoMean from **`1.270x` to `1.512x`** (`9/9`
+  complete, `5/8` wins/ties including **`hist` `1.78x`**, **`camera_pipe`
+  `0.42x → 0.65x`**, and **`local_laplacian` `0.32x → 0.60x`**) and CPU `hist`
+  to **`1.26x`** (`0.443 ms` vs `0.553 ms` manual). See
+  [Section 11](#11-legacy-retirement-asttarget-firewall-amxsimdgroup-tiles--metal-runtimecodegen-2026-12).
+
 - **Section 10 (2026-12) Update: Approach 4 architecture decoupling, WMMA
   `MemoryType::Tile` codegen, measured DRAM bandwidth, and promotion of
   `search.engine = "groups"` to default.** Decoupled PGAS into four testable
@@ -2108,3 +2129,74 @@ Sequential 4-round ABBA comparison on Apple M5 Max (`20 s` budget):
 
 \*`cuda_mat_mul` manual `interface_facts` alignment check is unsupported on
 Metal; PGAS completes in `0.399 ms`.
+
+______________________________________________________________________
+
+## 11. Legacy Retirement, AST/`Target` Firewall, AMX/`simdgroup` Tiles & Metal Runtime/Codegen (2026-12)
+
+Completed all five post-strangler-fig retirement, firewall, multi-backend matrix
+tile, and core `libHalide` Metal workstreams:
+
+1. **Retired `SearchEngine::Legacy` & Inline CEGAR Mutators**: removed the
+   legacy Phase 3a/3b/3c tournament path and obsolete `skew_*` /
+   `phase3_reserve_*` config keys (`engine="legacy"` aliases `"groups"` with a
+   notice), extracted all ~12 Phase 4 CEGAR and local neighborhood mutators into
+   `TacticRegistry::cegar_registry()`, implemented the 4-stage production
+   `SearchPipeline` (`SubgraphGroupScreenStage` → `TacticalGroupMergeStage` →
+   `BottleneckCEGARStage` → `GuardAndConfirmStage`), and reduced
+   `TournamentSearch.cpp` from **4,169 LOC to 509 LOC**.
+2. **Phase 2 `TacticRegistry` Seeding & Intel AMX `MemoryType::Tile`**: wired
+   `TacticRegistry::default_registry()` directly into
+   `Candidates::enumerate_subgraph_candidates`, removing hardcoded
+   `Target::SME2` loops, and added `TargetDirectiveKind::VNNISplitStorage` +
+   Intel AMX (`x86_amx_tile` `16x16x64` `int8 → int32` and `16x16x32`
+   `bf16 → fp32`) synthesis in `ContractionMicroKernelTactic`, verified against
+   `libHalide` `ExtractTileOperations` (`tile_zero` / `tile_load` /
+   `tile_matmul` / `tile_store`).
+3. **`ScheduleState` Single-Source Consolidation**: added
+   `compute_stage_loop_metadata` to `ScheduleState`, deleting duplicate loop and
+   `RVar`-slice simulators in `ScheduleExplainer` and `Pruner`, and routed
+   `SurrogateModel` feature extraction and Phase 4 analytical deltas through
+   `analyze_schedule_state`.
+4. **Closed `.func.` AST & `Target::*` Firewall**: added `BoundsOracle` in
+   `Helpers`, cached `FuncNode` inlineability / structural parameter references
+   in `Analyzer`, and added
+   `BranchFoldTrait::{has_select_or_mux,is_pure_select_mux_only}` in
+   `ProgramAlgebra` plus `HardwareCapabilities` flags, reducing `.func.` AST and
+   `Target::*` / `has_gpu_feature()` checks to **zero** across all PGAS
+   scheduling, placement, fusion, tiling, reduction, legality, pruner, tactic,
+   surrogate, explainer, and search passes.
+5. **Core `libHalide` Metal Runtime/Codegen & Algorithmic Refinements**:
+   - `src/runtime/metal.cpp`: added per-`MTLLibrary` `MTLComputePipelineState`
+     caching in `halide_metal_run` and `halide_reuse_device_allocations`
+     best-fit `MTLBuffer` pooling (with command-buffer submission/completion IDs
+     guarding host writes), verified by `correctness_gpu_allocation_cache`.
+   - `src/CodeGen_Metal_Dev.cpp`, `src/ExtractWMMAOperations.cpp`,
+     `src/CanonicalizeGPUVars.cpp`, `src/CodeGen_GPU_Dev.cpp`: added 32-bit
+     `int`/`uint`/`float` `Atomic` lowering (`device` and `threadgroup`,
+     verified by `correctness_gpu_atomics`) and Apple Silicon `8x8x8`
+     `MemoryType::Tile` `simdgroup_matrix` (`<metal_simdgroup_matrix>`)
+     lowering, enabling both in `HardwareModel.cpp` and verifying live M5 Max
+     Metal `MemoryType::Tile` GEMM execution in `test_units.cpp`.
+   - `Placement.cpp`, `RecomputeOrStore.cpp`, `Pruner.cpp`, `Tactics.cpp`:
+     refined zero-ALU identity slice projections and single-octave sub-lattice
+     `Select`/`mux` leaf inlining (`camera_pipe`), fixed 4D `d >= 2`
+     extra-dimension L2 accounting in `Pruner`, and generalized
+     `SlicePyramidHoistTactic`.
+
+Sequential 4-round ABBA evaluation on Apple M5 Max (`20 s` budget):
+
+| App               | CPU Manual (ms) | CPU PGAS (ms) | CPU vs Manual | Metal Manual (ms) | Metal PGAS (ms) | Metal vs Manual |
+| :---------------- | --------------: | ------------: | ------------: | ----------------: | --------------: | --------------: |
+| `bgu`             |           5.327 |         4.338 |     **1.23x** |                 — |               — |               — |
+| `bilateral_grid`  |           1.539 |         1.529 |     **1.01x** |             0.326 |           0.322 |       **1.02x** |
+| `camera_pipe`     |           0.739 |         1.385 |         0.53x |             0.386 |           0.596 |       **0.65x** |
+| `conv_layer`      |           9.213 |        10.060 |         0.91x |             9.914 |           1.833 |       **5.42x** |
+| `cuda_mat_mul`    |               — |             — |             — |              FAIL |       **0.425** |               — |
+| `harris`          |           0.464 |         0.653 |         0.71x |             0.284 |           0.323 |           0.96x |
+| `hist`            |           0.553 |         0.443 |     **1.26x** |             0.926 |           0.514 |       **1.78x** |
+| `iir_blur`        |           2.252 |         1.722 |     **1.31x** |            15.682 |           2.234 |       **7.02x** |
+| `lens_blur`       |           1.185 |         4.225 |         0.28x |                 — |               — |               — |
+| `local_laplacian` |           4.219 |         6.160 |         0.68x |             1.305 |           2.185 |       **0.60x** |
+| `unsharp`         |               — |             — |             — |             0.376 |           0.354 |       **1.06x** |
+| **GeoMean**       |                 |               |    **0.799x** |                   |                 |      **1.512x** |

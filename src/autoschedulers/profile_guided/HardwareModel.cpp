@@ -158,7 +158,7 @@ HardwareModel HardwareModel::from_profile(const Target &target,
     // 1. Atomic capabilities per backend (`CodeGen_*_Dev` alignment).
     if (!caps.is_gpu) {
         caps.supported_atomic_types = {Int(32), UInt(32), Int(64), UInt(64), Float(32), Float(64)};
-    } else if (target.has_feature(Target::CUDA)) {
+    } else if (target.has_feature(Target::CUDA) || target.has_feature(Target::Metal)) {
         caps.supported_atomic_types = {Int(32), UInt(32), Float(32)};
     } else if (target.has_feature(Target::Vulkan) ||
                target.has_feature(Target::D3D12Compute) ||
@@ -308,8 +308,7 @@ HardwareModel HardwareModel::from_profile(const Target &target,
             any_matrix_tile_unit = true;
         }
 
-        // Apple Silicon `simdgroup_matrix` descriptor slot (marked `enabled_in_halide_codegen = false`
-        // until `CodeGen_Metal_Dev` adds `MemoryType::Tile` lowering).
+        // Apple Silicon `simdgroup_matrix` (`8x8x8` `MemoryType::Tile` lowering in `CodeGen_Metal_Dev`).
         if (target.has_feature(Target::Metal) && target.arch == Target::ARM) {
             ComputeUnitSpec mtl_mma;
             mtl_mma.id = "metal_simdgroup_8x8";
@@ -324,8 +323,9 @@ HardwareModel HardwareModel::from_profile(const Target &target,
             mtl_mma.vector_bits = caps.warp_width * 32;
             mtl_mma.register_count = std::max(64, hw.gpu.max_registers_per_thread);
             mtl_mma.throughput_ops_per_ns = peak_gops * 2.0;
-            mtl_mma.enabled_in_halide_codegen = false;
+            mtl_mma.enabled_in_halide_codegen = true;
             caps.compute_units.push_back(std::move(mtl_mma));
+            any_matrix_tile_unit = true;
         }
     }
 

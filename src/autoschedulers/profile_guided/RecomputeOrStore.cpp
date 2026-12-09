@@ -32,11 +32,15 @@ double stage_points(const FuncNode &node, int stage_index) {
     return domain_points(sa.pure_dims) * domain_points(sa.rvars);
 }
 
-bool is_recompute_candidate(const FuncNode &node, const FuncGraphInfo &dag) {
+bool is_recompute_candidate(const FuncNode &node, const FuncGraphInfo &dag, bool is_gpu) {
     // Structural cuts keep their placement rules. Inlining a gathered producer would also move its
     // producers into the gathering consumer, where bounds inference computes them over the whole
-    // gathered range per tile.
-    if (node.is_output || is_extern_func(node) || node.pyramid_octave >= 1 || node.is_structural_cut ||
+    // gathered range per tile. Single-octave GPU sub-lattices (`max_pyramid_depth == 1`, e.g. Bayer
+    // 2x2 deinterleave -> demosaic -> interleave) are eligible to save kernel launches, whereas CPU
+    // sub-lattices and multi-octave pyramids keep `StoreAtComputeAt` ring / octave boundaries intact.
+    const bool in_pyramid_sublattice =
+        node.pyramid_octave >= 1 && (!is_gpu || dag.max_pyramid_depth >= 2);
+    if (node.is_output || is_extern_func(node) || in_pyramid_sublattice || node.is_structural_cut ||
         node.stages.size() != 1 || !node.stages[0].is_pure || !node.stages[0].rvars.empty() ||
         node.consumers.empty()) {
         return false;
@@ -94,7 +98,7 @@ void mark_cheaper_to_recompute(const Target &target, const HardwareProfile &hw, 
         node.prefer_inline = false;
         node.recompute_ns = 0.0;
         node.materialize_ns = 0.0;
-        if (!is_recompute_candidate(node, dag)) {
+        if (!is_recompute_candidate(node, dag, is_gpu)) {
             continue;
         }
         double inline_evals = 0.0;

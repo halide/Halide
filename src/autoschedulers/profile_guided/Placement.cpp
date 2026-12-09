@@ -871,13 +871,43 @@ bool should_inline_producer(const PlacementState &state,
         return true;
     }
 
+    // Zero-arithmetic single-load channel/slice projections (e.g. `g_gr(x, y) = deinterleaved(x, y, 0)`
+    // in Bayer demosaicing) add zero ALU ops and zero memory loads when substituted directly into
+    // their consumers, eliminating redundant intermediate ring/shared buffers and barriers.
+    // Requires pointwise incoming coordinates (excluding transposes like `tr(x, y) = scan(y, x)`),
+    // `max_pyramid_depth <= 1`, and `!has_boundary_clamp_select`.
+    const bool all_incoming_identity_slice =
+        !node.incoming_edges.empty() &&
+        std::all_of(node.incoming_edges.begin(), node.incoming_edges.end(),
+                    [](const EdgeFootprint &ef) {
+                        const int n_cons = ef.relation.consumer_pure_dims;
+                        if (n_cons <= 0 || static_cast<int>(ef.relation.dims.size()) < n_cons) {
+                            return false;
+                        }
+                        for (int d = 0; d < n_cons; ++d) {
+                            if (!ef.relation.dims[static_cast<size_t>(d)].is_identity_on(d)) {
+                                return false;
+                            }
+                        }
+                        return true;
+                    });
+    if (node.stages.size() == 1 && node.stages[0].is_pure && node.stages[0].rvars.empty() &&
+        node.stages[0].algebra.ops.total_alu_ops() == 0 && node.stages[0].algebra.ops.loads == 1 &&
+        node.producers.size() == 1 && all_incoming_identity_slice && !node.has_boundary_clamp_select &&
+        dag.max_pyramid_depth <= 1 && !gather_out && !has_incoming_gather &&
+        !has_scale_change_out) {
+        return true;
+    }
+
     // Single-consumer sub-lattice leaf feeding a `Select`/`mux` interleave dispatcher (e.g.
     // `interleave_x(r_gr, r_r) = select((x % 2) == 0, r_gr(x/2, y), r_r(x/2, y))`): each pixel of
     // the consumer evaluates only the active branch (zero work amplification) and unrolling
     // collapses inactive branches, eliminating per-branch ring/shared buffers and barriers.
     const bool is_single_branch_select_leaf = [&]() {
+        const bool safe_sublattice_octave =
+            (node.pyramid_octave == 0) || (node.pyramid_octave == 1 && dag.max_pyramid_depth <= 1);
         if (node.stages.size() != 1 || node.consumers.size() != 1 || eff_fanout != 1 ||
-            node.pyramid_octave != 0 || alu_ops > 24 ||
+            !safe_sublattice_octave || alu_ops > 48 ||
             max_host_ast_ops + added_ast_ops > gtune.max_inlined_ast_ops * 4) {
             return false;
         }
