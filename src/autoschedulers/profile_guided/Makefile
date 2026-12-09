@@ -17,62 +17,12 @@ endif
 
 CXXFLAGS += -I$(COMMON_DIR) -I$(SRC) -I$(HALIDE_ROOT)/tools
 
+# Every PGAS source except the worker's main().
 PROFILE_GUIDED_PLUGIN_SRCS = \
 	$(COMMON_DIR)/ASLog.cpp \
-	$(SRC)/AlgebraUtils.cpp \
-	$(SRC)/Analyzer.cpp \
-	$(SRC)/CandidateRanking.cpp \
-	$(SRC)/CandidateRunner.cpp \
-	$(SRC)/Candidates.cpp \
-	$(SRC)/DecisionLog.cpp \
-	$(SRC)/EquivalenceVerifier.cpp \
-	$(SRC)/EvaluationDispatch.cpp \
-	$(SRC)/Fusion.cpp \
-	$(SRC)/GroupEval.cpp \
-	$(SRC)/GroupExperiments.cpp \
-	$(SRC)/GuardSynthesizer.cpp \
-	$(SRC)/HardwareCalibration.cpp \
-	$(SRC)/HardwareModel.cpp \
-	$(SRC)/HardwareProfile.cpp \
-	$(SRC)/Helpers.cpp \
-	$(SRC)/IsoSearch.cpp \
-	$(SRC)/JsonParser.cpp \
-	$(SRC)/Legality.cpp \
-	$(SRC)/Options.cpp \
-	$(SRC)/PipelineIO.cpp \
-	$(SRC)/Placement.cpp \
-	$(SRC)/PrimitiveRewrites.cpp \
-	$(SRC)/ProcessUtil.cpp \
-	$(SRC)/ProfileGuided.cpp \
-	$(SRC)/ProgramAlgebra.cpp \
-	$(SRC)/ProxyTrace.cpp \
-	$(SRC)/Pruner.cpp \
-	$(SRC)/PrunerCapacityRules.cpp \
-	$(SRC)/PrunerFootprint.cpp \
-	$(SRC)/PrunerRoofline.cpp \
-	$(SRC)/RecomputeOrStore.cpp \
-	$(SRC)/Reduction.cpp \
-	$(SRC)/RemoteHook.cpp \
-	$(SRC)/ScheduleCache.cpp \
-	$(SRC)/ScheduleEmitter.cpp \
-	$(SRC)/ScheduleExplainer.cpp \
-	$(SRC)/ScheduleIRUtils.cpp \
-	$(SRC)/ScheduleState.cpp \
-	$(SRC)/ScheduleTree.cpp \
-	$(SRC)/SearchDriver.cpp \
-	$(SRC)/SearchPipeline.cpp \
-	$(SRC)/Sha256Hasher.cpp \
-	$(SRC)/SurrogateModel.cpp \
-	$(SRC)/Tactics.cpp \
-	$(SRC)/TensorTiler.cpp \
-	$(SRC)/Tiling.cpp \
-	$(SRC)/TlbRepair.cpp \
-	$(SRC)/TuningConfig.cpp \
-	$(SRC)/VirtualNodes.cpp \
-	$(SRC)/WorkModel.cpp \
-	$(SRC)/WorkerPool.cpp \
-	$(SRC)/WorkerRequest.cpp
+	$(filter-out $(SRC)/worker_main.cpp, $(sort $(wildcard $(SRC)/*.cpp)))
 
+# The subset the worker needs (pgas_worker_core in CMakeLists.txt).
 PROFILE_GUIDED_WORKER_SRCS = \
 	$(COMMON_DIR)/ASLog.cpp \
 	$(SRC)/AlgebraUtils.cpp \

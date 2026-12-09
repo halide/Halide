@@ -1566,60 +1566,11 @@ $(BIN_DIR)/adams2019_test_function_dag: $(ROOT_DIR)/test/autoschedulers/adams201
 $(BIN_DIR)/adams2019_%: $(ROOT_DIR)/test/autoschedulers/adams2019/%.cpp $(TEST_DEPS)
 	$(CXX) $(TEST_CXX_FLAGS) $(OPTIMIZE_FOR_BUILD_TIME) $< -I$(INCLUDE_DIR) $(TEST_LD_FLAGS) -o $@
 
+# Every PGAS source except the plugin entry point and the worker's main().
 PGAS_INTERNAL_TEST_SRCS = \
 	$(SRC_DIR)/autoschedulers/common/ASLog.cpp \
-	$(SRC_DIR)/autoschedulers/profile_guided/AlgebraUtils.cpp \
-	$(SRC_DIR)/autoschedulers/profile_guided/Analyzer.cpp \
-	$(SRC_DIR)/autoschedulers/profile_guided/CandidateRanking.cpp \
-	$(SRC_DIR)/autoschedulers/profile_guided/CandidateRunner.cpp \
-	$(SRC_DIR)/autoschedulers/profile_guided/Candidates.cpp \
-	$(SRC_DIR)/autoschedulers/profile_guided/DecisionLog.cpp \
-	$(SRC_DIR)/autoschedulers/profile_guided/EquivalenceVerifier.cpp \
-	$(SRC_DIR)/autoschedulers/profile_guided/EvaluationDispatch.cpp \
-	$(SRC_DIR)/autoschedulers/profile_guided/Fusion.cpp \
-	$(SRC_DIR)/autoschedulers/profile_guided/GroupEval.cpp \
-	$(SRC_DIR)/autoschedulers/profile_guided/GroupExperiments.cpp \
-	$(SRC_DIR)/autoschedulers/profile_guided/GuardSynthesizer.cpp \
-	$(SRC_DIR)/autoschedulers/profile_guided/HardwareCalibration.cpp \
-	$(SRC_DIR)/autoschedulers/profile_guided/HardwareModel.cpp \
-	$(SRC_DIR)/autoschedulers/profile_guided/HardwareProfile.cpp \
-	$(SRC_DIR)/autoschedulers/profile_guided/Helpers.cpp \
-	$(SRC_DIR)/autoschedulers/profile_guided/IsoSearch.cpp \
-	$(SRC_DIR)/autoschedulers/profile_guided/JsonParser.cpp \
-	$(SRC_DIR)/autoschedulers/profile_guided/Legality.cpp \
-	$(SRC_DIR)/autoschedulers/profile_guided/Options.cpp \
-	$(SRC_DIR)/autoschedulers/profile_guided/PipelineIO.cpp \
-	$(SRC_DIR)/autoschedulers/profile_guided/Placement.cpp \
-	$(SRC_DIR)/autoschedulers/profile_guided/PrimitiveRewrites.cpp \
-	$(SRC_DIR)/autoschedulers/profile_guided/ProcessUtil.cpp \
-	$(SRC_DIR)/autoschedulers/profile_guided/ProgramAlgebra.cpp \
-	$(SRC_DIR)/autoschedulers/profile_guided/ProxyTrace.cpp \
-	$(SRC_DIR)/autoschedulers/profile_guided/Pruner.cpp \
-	$(SRC_DIR)/autoschedulers/profile_guided/PrunerCapacityRules.cpp \
-	$(SRC_DIR)/autoschedulers/profile_guided/PrunerFootprint.cpp \
-	$(SRC_DIR)/autoschedulers/profile_guided/PrunerRoofline.cpp \
-	$(SRC_DIR)/autoschedulers/profile_guided/RecomputeOrStore.cpp \
-	$(SRC_DIR)/autoschedulers/profile_guided/Reduction.cpp \
-	$(SRC_DIR)/autoschedulers/profile_guided/RemoteHook.cpp \
-	$(SRC_DIR)/autoschedulers/profile_guided/ScheduleCache.cpp \
-	$(SRC_DIR)/autoschedulers/profile_guided/ScheduleEmitter.cpp \
-	$(SRC_DIR)/autoschedulers/profile_guided/ScheduleExplainer.cpp \
-	$(SRC_DIR)/autoschedulers/profile_guided/ScheduleIRUtils.cpp \
-	$(SRC_DIR)/autoschedulers/profile_guided/ScheduleState.cpp \
-	$(SRC_DIR)/autoschedulers/profile_guided/ScheduleTree.cpp \
-	$(SRC_DIR)/autoschedulers/profile_guided/SearchDriver.cpp \
-	$(SRC_DIR)/autoschedulers/profile_guided/SearchPipeline.cpp \
-	$(SRC_DIR)/autoschedulers/profile_guided/Sha256Hasher.cpp \
-	$(SRC_DIR)/autoschedulers/profile_guided/SurrogateModel.cpp \
-	$(SRC_DIR)/autoschedulers/profile_guided/Tactics.cpp \
-	$(SRC_DIR)/autoschedulers/profile_guided/TensorTiler.cpp \
-	$(SRC_DIR)/autoschedulers/profile_guided/Tiling.cpp \
-	$(SRC_DIR)/autoschedulers/profile_guided/TlbRepair.cpp \
-	$(SRC_DIR)/autoschedulers/profile_guided/TuningConfig.cpp \
-	$(SRC_DIR)/autoschedulers/profile_guided/VirtualNodes.cpp \
-	$(SRC_DIR)/autoschedulers/profile_guided/WorkModel.cpp \
-	$(SRC_DIR)/autoschedulers/profile_guided/WorkerPool.cpp \
-	$(SRC_DIR)/autoschedulers/profile_guided/WorkerRequest.cpp
+	$(filter-out %/ProfileGuided.cpp %/worker_main.cpp, \
+	             $(sort $(wildcard $(SRC_DIR)/autoschedulers/profile_guided/*.cpp)))
 
 $(BIN_DIR)/profile_guided_test_units: $(ROOT_DIR)/test/autoschedulers/profile_guided/test_units.cpp $(PGAS_INTERNAL_TEST_SRCS) $(TEST_DEPS)
 	$(CXX) $(TEST_CXX_FLAGS) $(OPTIMIZE_FOR_BUILD_TIME) $< $(PGAS_INTERNAL_TEST_SRCS) -I$(INCLUDE_DIR) -I$(SRC_DIR)/autoschedulers/profile_guided -I$(SRC_DIR)/autoschedulers/common $(TEST_LD_FLAGS) -o $@

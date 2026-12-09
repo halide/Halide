@@ -59,72 +59,8 @@ add_halide_test(
 )
 
 # 3. Direct unit tests of PGAS subsystems
-# Every PGAS source except the plugin entry point and the worker main.
-set(PGAS_INTERNAL_SOURCES
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/AlgebraUtils.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Analyzer.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/CandidateRanking.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/CandidateRunner.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Candidates.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/DecisionLog.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/EquivalenceVerifier.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/EvaluationDispatch.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Fusion.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/GroupEval.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/GroupExperiments.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/GuardSynthesizer.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/HardwareCalibration.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/HardwareModel.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/HardwareProfile.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Helpers.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/IsoSearch.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/JsonParser.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Legality.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Options.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/PipelineIO.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Placement.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/PrimitiveRewrites.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/ProcessUtil.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/ProgramAlgebra.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/ProxyTrace.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Pruner.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/PrunerCapacityRules.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/PrunerFootprint.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/PrunerRoofline.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/RecomputeOrStore.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Reduction.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/RemoteHook.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/ScheduleCache.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/ScheduleEmitter.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/ScheduleExplainer.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/ScheduleIRUtils.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/ScheduleState.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/ScheduleTree.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/SearchDriver.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/SearchPipeline.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Sha256Hasher.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/SurrogateModel.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Tactics.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/TensorTiler.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Tiling.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/TlbRepair.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/TuningConfig.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/VirtualNodes.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/WorkModel.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/WorkerPool.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/WorkerRequest.cpp
-)
-
-add_library(profile_guided_internal OBJECT ${PGAS_INTERNAL_SOURCES})
-target_include_directories(
-    profile_guided_internal
-    PUBLIC ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided
-)
-target_link_libraries(profile_guided_internal PUBLIC Halide::Plugin Halide::Tools)
-set_halide_compiler_warnings(profile_guided_internal)
-
 add_executable(profile_guided_test_units test_units.cpp)
-target_link_libraries(profile_guided_test_units PRIVATE profile_guided_internal)
+target_link_libraries(profile_guided_test_units PRIVATE pgas_worker_core pgas_core)
 
 add_halide_test(profile_guided_test_units GROUPS profile_guided autoschedulers_cpu)
 
@@ -143,50 +79,8 @@ add_halide_test(
 )
 
 # 5. Property-based randomized 1D-5D FuncGraph fuzzer & metamorphic equivalence test
-add_executable(
-    profile_guided_test_fuzz
-    test_fuzz.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/AlgebraUtils.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Analyzer.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/CandidateRanking.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Candidates.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Fusion.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/GuardSynthesizer.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/HardwareModel.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/HardwareProfile.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Helpers.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/IsoSearch.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/JsonParser.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Legality.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Options.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/PipelineIO.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Placement.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/PrimitiveRewrites.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/ProgramAlgebra.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/ProxyTrace.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Pruner.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/PrunerCapacityRules.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/PrunerFootprint.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/PrunerRoofline.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/RecomputeOrStore.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Reduction.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/ScheduleIRUtils.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/ScheduleState.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/ScheduleTree.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Sha256Hasher.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Tactics.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/TensorTiler.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Tiling.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/TlbRepair.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/TuningConfig.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/VirtualNodes.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/WorkModel.cpp
-)
-target_include_directories(
-    profile_guided_test_fuzz
-    PRIVATE ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided
-)
-target_link_libraries(profile_guided_test_fuzz PRIVATE Halide::Plugin)
+add_executable(profile_guided_test_fuzz test_fuzz.cpp)
+target_link_libraries(profile_guided_test_fuzz PRIVATE pgas_worker_core pgas_core)
 
 add_halide_test(profile_guided_test_fuzz GROUPS profile_guided autoschedulers_cpu multithreaded)
 
@@ -237,7 +131,7 @@ target_compile_definitions(
     PGAS_GOLDEN_DIR="${CMAKE_CURRENT_SOURCE_DIR}/golden"
     PGAS_SOURCE_DIR="${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided"
 )
-target_link_libraries(profile_guided_test_golden PRIVATE profile_guided_internal)
+target_link_libraries(profile_guided_test_golden PRIVATE pgas_worker_core pgas_core)
 
 add_halide_test(profile_guided_test_golden GROUPS profile_guided golden autoschedulers_cpu)
 
@@ -245,7 +139,7 @@ add_halide_test(profile_guided_test_golden GROUPS profile_guided golden autosche
 #    schedule header per case (virtual nodes, rfactor, GPU, target directives, ...), and the test
 #    checks that each lowers identically to applying the same ScheduleTree in-process.
 add_executable(pgas_roundtrip_emit roundtrip_emit.cpp)
-target_link_libraries(pgas_roundtrip_emit PRIVATE profile_guided_internal)
+target_link_libraries(pgas_roundtrip_emit PRIVATE pgas_worker_core pgas_core)
 
 set(PGAS_RT_DIR "${CMAKE_CURRENT_BINARY_DIR}/schedule_roundtrip")
 set(PGAS_GOLDEN_HW_PROFILES
@@ -276,6 +170,6 @@ target_compile_definitions(
     PGAS_GOLDEN_DIR="${CMAKE_CURRENT_SOURCE_DIR}/golden"
     PGAS_SOURCE_DIR="${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided"
 )
-target_link_libraries(profile_guided_test_schedule_roundtrip PRIVATE profile_guided_internal)
+target_link_libraries(profile_guided_test_schedule_roundtrip PRIVATE pgas_worker_core pgas_core)
 
 add_halide_test(profile_guided_test_schedule_roundtrip GROUPS profile_guided autoschedulers_cpu)
