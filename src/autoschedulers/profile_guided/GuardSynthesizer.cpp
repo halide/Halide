@@ -28,14 +28,25 @@ std::string escape_cpp_str(const std::string &s) {
     return out;
 }
 
-// Scans all `Definition` expressions, predicates, and `RVar` bounds in `dag` to identify scalar
-// integer parameters and buffer `.extent.` / `.min.` symbols that govern loop trip counts,
-// coordinate divisions/moduli, or clamp ranges.
-void collect_structural_param_references(const FuncGraphInfo &dag,
-                                         std::set<std::string> &hot_scalar_params,
-                                         std::set<std::pair<std::string, int>> &hot_buffer_dims) {
-    hot_scalar_params = dag.structural_scalar_params;
-    hot_buffer_dims = dag.structural_buffer_dims;
+// Guards are applied (and emitted) only on non-extern outputs without `compute_with`.
+bool has_applicable_guards(const FuncScheduleSpec &spec, bool is_output, bool is_extern) {
+    return is_output && !is_extern && spec.compute_with_func.empty() &&
+           (!spec.specializations.empty() || !spec.param_guards.empty());
+}
+
+// Checks that do not depend on the live parameter: buffer guards need a dimension, and a
+// modulus guard needs a modulus of at least 2.
+bool is_well_formed(const ParamGuardSpec &pg) {
+    switch (pg.kind) {
+    case ParamGuardKind::ScalarEq:
+        return true;
+    case ParamGuardKind::BufferModulus:
+        return pg.dim_index >= 0 && pg.value >= 2;
+    case ParamGuardKind::BufferDimEq:
+    case ParamGuardKind::BufferStrideEq:
+        return pg.dim_index >= 0;
+    }
+    return false;
 }
 
 }  // namespace
@@ -55,9 +66,8 @@ void synthesize_fast_path_guards(ScheduleTree &tree,
         }
     }
 
-    std::set<std::string> hot_scalar_params;
-    std::set<std::pair<std::string, int>> hot_buffer_dims;
-    collect_structural_param_references(dag, hot_scalar_params, hot_buffer_dims);
+    const std::set<std::string> &hot_scalar_params = dag.structural_scalar_params;
+    const std::set<std::pair<std::string, int>> &hot_buffer_dims = dag.structural_buffer_dims;
 
     std::vector<ParamGuardSpec> shared_param_guards;
     constexpr size_t kMaxParamGuards = 6;
@@ -137,8 +147,7 @@ void apply_synthesized_guards_to_func(Pipeline &pipeline,
                                       Func &f,
                                       const FuncScheduleSpec &spec,
                                       bool is_output) {
-    if (!is_output || (spec.specializations.empty() && spec.param_guards.empty()) ||
-        !spec.compute_with_func.empty() || f.is_extern()) {
+    if (!has_applicable_guards(spec, is_output, f.is_extern())) {
         return;
     }
 
@@ -163,7 +172,7 @@ void apply_synthesized_guards_to_func(Pipeline &pipeline,
 
         for (const ParamGuardSpec &pg : spec.param_guards) {
             auto pit = param_by_name.find(pg.param_name);
-            if (pit == param_by_name.end()) {
+            if (!is_well_formed(pg) || pit == param_by_name.end()) {
                 continue;
             }
             const Parameter &p = pit->second;
@@ -179,7 +188,7 @@ void apply_synthesized_guards_to_func(Pipeline &pipeline,
                 break;
             }
             case ParamGuardKind::BufferDimEq: {
-                if (p.is_buffer() && pg.dim_index >= 0 && pg.dim_index < p.dimensions() &&
+                if (p.is_buffer() && pg.dim_index < p.dimensions() &&
                     !p.min_constraint(pg.dim_index).defined() &&
                     !p.extent_constraint(pg.dim_index).defined()) {
                     const std::string ds = std::to_string(pg.dim_index);
@@ -191,7 +200,7 @@ void apply_synthesized_guards_to_func(Pipeline &pipeline,
                 break;
             }
             case ParamGuardKind::BufferStrideEq: {
-                if (p.is_buffer() && pg.dim_index >= 0 && pg.dim_index < p.dimensions() &&
+                if (p.is_buffer() && pg.dim_index < p.dimensions() &&
                     !p.stride_constraint(pg.dim_index).defined()) {
                     const std::string ds = std::to_string(pg.dim_index);
                     Expr sv = Variable::make(Int(32), p.name() + ".stride." + ds, p);
@@ -200,8 +209,8 @@ void apply_synthesized_guards_to_func(Pipeline &pipeline,
                 break;
             }
             case ParamGuardKind::BufferModulus: {
-                if (p.is_buffer() && pg.dim_index >= 0 && pg.dim_index < p.dimensions() &&
-                    pg.value >= 2 && !p.extent_constraint(pg.dim_index).defined()) {
+                if (p.is_buffer() && pg.dim_index < p.dimensions() &&
+                    !p.extent_constraint(pg.dim_index).defined()) {
                     const std::string ds = std::to_string(pg.dim_index);
                     Expr ev = Variable::make(Int(32), p.name() + ".extent." + ds, p);
                     const int m = static_cast<int>(pg.value);
@@ -241,8 +250,7 @@ void emit_synthesized_guards_cpp(const FuncScheduleSpec &spec,
                                  bool is_output,
                                  bool is_extern,
                                  std::ostringstream &body_out) {
-    if (!is_output || is_extern || fc.empty() || !spec.compute_with_func.empty() ||
-        (spec.specializations.empty() && spec.param_guards.empty())) {
+    if (fc.empty() || !has_applicable_guards(spec, is_output, is_extern)) {
         return;
     }
 
@@ -266,6 +274,9 @@ void emit_synthesized_guards_cpp(const FuncScheduleSpec &spec,
                  << "    }\n";
 
         for (const ParamGuardSpec &pg : spec.param_guards) {
+            if (!is_well_formed(pg)) {
+                continue;
+            }
             const std::string p_esc = escape_cpp_str(pg.param_name);
             body_out << "    if (auto pg_it = pg_pmap.find(\"" << p_esc << "\"); pg_it != pg_pmap.end()) {\n"
                      << "        const auto &pg_p = pg_it->second;\n";

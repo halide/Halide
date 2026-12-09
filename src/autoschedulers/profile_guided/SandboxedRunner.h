@@ -50,6 +50,8 @@ struct CandidateRunResult {
     bool succeeded = false;
     bool timed_out = false;
     bool out_of_memory = false;
+    // Never run because the batch budget expired first (also sets `timed_out`); not an evaluation.
+    bool budget_skipped = false;
     std::string error_message;
 
     double wall_time_ns = 0.0;

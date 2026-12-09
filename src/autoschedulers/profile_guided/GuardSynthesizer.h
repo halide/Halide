@@ -15,32 +15,33 @@ namespace Internal {
 namespace Autoscheduler {
 namespace ProfileGuided {
 
-// Synthesizes a semantics-preserving conjunctive fast-path `.specialize(cond)` guard set on root
-// realized stages of `tree` from `dag.inferred_args` and `root_bounds` estimates:
-//   1. Scalar integer parameters bounding `RDom` extents, coordinate divisors, or clamps (`p == est`),
-//   2. Small constant-like input buffer extents (`buf.dim(d).min() == m && buf.dim(d).extent() == e`),
-//   3. Contiguous stride collapse across unit-extent leading dimensions (`buf.dim(1).stride() == 1`),
-//   4. Output small-channel equality and SIMD/warp inner-tile divisibility guards.
-// Objective: Enables Halide's `Simplify` (`scoped_truth`) and LLVM to constant-fold dynamic `RDom`
-// loops, eliminate integer-division/gather address math, and upgrade inner tails to `RoundUp` on
-// the hot path while keeping an exact unspecialized fallback for arbitrary runtime inputs.
-// Side effects: Populates `param_guards` and `specializations` on eligible root `FuncScheduleSpec`s.
+// Synthesizes up to 6 fast-path parameter guards from the estimates of `dag.inferred_args` that
+// the algorithm uses structurally (`dag.structural_scalar_params` / `structural_buffer_dims`):
+//   1. small scalar integer parameters (`p == est`, for estimates in [1, 128]),
+//   2. small input buffer dims (`buf.dim(d).min() == m && buf.dim(d).extent() == e`, extent <= 16;
+//      a 4-D buffer's dim 0 with extent <= 2 is guarded to extent 1),
+//   3. `buf.dim(1).stride() == 1` when dim 0 is guarded to extent 1,
+//   4. larger input dims that are multiples of 16 (`extent % 16 == 0`).
+// The guards are stored in `param_guards` of every non-extern output without `compute_with`, and
+// only when there are at most 2 subgraphs and no `.async()` producers. Applying them as one
+// `.specialize()` lets `Simplify` and LLVM constant-fold the guarded values on the hot path while
+// the unspecialized fallback still handles any input.
+// Side effects: Populates `param_guards` on eligible output `FuncScheduleSpec`s.
 void synthesize_fast_path_guards(ScheduleTree &tree,
                                  const FuncGraphInfo &dag,
                                  const GrammarTuningConfig &gtune);
 
-// Builds the conjunctive runtime `Expr` for `spec.param_guards` and `spec.specializations` against
-// live `pipeline` parameters and `f.output_buffers()`, and applies `.specialize(cond)` (upgrading
-// safe inner vector splits to `TailStrategy::RoundUp` inside the specialized branch).
-// Side effects: Mutates `f`'s stage schedule in `pipeline`.
+// Builds the conjunction of `spec.param_guards` (against `pipeline`'s parameters) and
+// `spec.specializations` (against `f.output_buffers()`), skipping guards that do not apply to the
+// live parameters, and calls `f.specialize(cond)` when anything remains.
+// Side effects: Adds a specialization to `f`.
 void apply_synthesized_guards_to_func(Pipeline &pipeline,
                                       Func &f,
                                       const FuncScheduleSpec &spec,
                                       bool is_output);
 
-// Emits standalone C++ `.schedule.h` code applying `spec.param_guards` and `spec.specializations`
-// onto `fc` using `Halide::Internal::infer_arguments` and `OutputImageParam` accessors.
-// Side effects: Appends C++ block to `body_out`.
+// Emits the `.schedule.h` equivalent of `apply_synthesized_guards_to_func` for Func `fc`.
+// Side effects: Appends a C++ block to `body_out`.
 void emit_synthesized_guards_cpp(const FuncScheduleSpec &spec,
                                  const std::string &fc,
                                  bool is_output,

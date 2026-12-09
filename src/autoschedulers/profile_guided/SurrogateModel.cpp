@@ -879,6 +879,20 @@ double evaluate_gp_expected_improvement(const std::vector<GPPoint> &pts,
     return (ei_ns > 1e-3) ? (best_obs_ns - ei_ns) : (std::max)(0.0, mu_post);
 }
 
+// Mode components: RooflineMax and Hybrid predict with the max-of-pipes model, PairwiseRank and
+// Hybrid refine weights with pairwise ranking, and only Hybrid uses the per-Func GP.
+bool uses_max_model(SurrogateMode mode) {
+    return mode == SurrogateMode::RooflineMax || mode == SurrogateMode::Hybrid;
+}
+
+bool uses_pairwise_rank(SurrogateMode mode) {
+    return mode == SurrogateMode::PairwiseRank || mode == SurrogateMode::Hybrid;
+}
+
+bool uses_gp(SurrogateMode mode) {
+    return mode == SurrogateMode::Hybrid;
+}
+
 }  // namespace
 
 SurrogateModel::SurrogateModel(const HardwareProfile &hw)
@@ -999,7 +1013,7 @@ void SurrogateModel::fit(double ridge_lambda, SurrogateMode mode) {
 
     const double base_lambda = std::isfinite(ridge_lambda) ? (std::max)(0.0, ridge_lambda) : 1.0;
     const double eff_lambda = base_lambda / (std::max)(1.0, static_cast<double>(valid_rows) / 8.0);
-    const bool use_max_model = (mode == SurrogateMode::RooflineMax || mode == SurrogateMode::Hybrid);
+    const bool use_max_model = uses_max_model(mode);
 
     Vec6 gamma{};
     gamma.fill(1.0);
@@ -1021,7 +1035,7 @@ void SurrogateModel::fit(double ridge_lambda, SurrogateMode mode) {
             observations_, prior_weights_, gamma, eff_lambda, y_floor, /*use_roofline_max=*/false);
     }
 
-    if (mode == SurrogateMode::PairwiseRank || mode == SurrogateMode::Hybrid) {
+    if (uses_pairwise_rank(mode)) {
         refine_weights_with_pairwise_rank(
             observations_, prior_weights_, eff_lambda, y_floor, use_max_model, gamma);
     }
@@ -1039,9 +1053,7 @@ void SurrogateModel::fit(double ridge_lambda, SurrogateMode mode) {
 }
 
 double SurrogateModel::predict_ns(const FeatureVec &x) const {
-    const bool use_max_model =
-        (active_mode_ == SurrogateMode::RooflineMax || active_mode_ == SurrogateMode::Hybrid);
-    if (use_max_model) {
+    if (uses_max_model(active_mode_)) {
         double max_pipe = 0.0;
         for (int m = 0; m < 4; ++m) {
             if (std::isfinite(x[m]) && std::isfinite(weights_[m])) {
@@ -1069,9 +1081,10 @@ double SurrogateModel::predict_ns(const FeatureVec &x) const {
 
 double SurrogateModel::predict_func_candidate_score_ns(const std::string &func_name,
                                                        const FuncScheduleSpec &spec,
-                                                       const FeatureVec &x) const {
+                                                       const FeatureVec &x,
+                                                       bool *used_gp) const {
     const double base_mean_ns = predict_ns(x);
-    if (active_mode_ != SurrogateMode::Hybrid || func_name.empty()) {
+    if (!uses_gp(active_mode_) || func_name.empty()) {
         return base_mean_ns;
     }
 
@@ -1087,6 +1100,9 @@ double SurrogateModel::predict_func_candidate_score_ns(const std::string &func_n
         return base_mean_ns;
     }
 
+    if (used_gp != nullptr) {
+        *used_gp = true;
+    }
     const NumericCoords4D z_cand = extract_numeric_coords(spec);
     return evaluate_gp_expected_improvement(pts, gp, z_cand, base_mean_ns, best_obs_ns);
 }

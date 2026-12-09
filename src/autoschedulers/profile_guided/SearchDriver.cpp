@@ -1,4 +1,4 @@
-#include "TournamentSearch.h"
+#include "SearchDriver.h"
 
 #include "ASLog.h"
 #include "Candidates.h"
@@ -6,6 +6,7 @@
 #include "Legality.h"
 #include "Pruner.h"
 #include "SandboxedRunner.h"
+#include "SearchHelpers.h"
 #include "SearchPipeline.h"
 #include "SurrogateModel.h"
 
@@ -27,10 +28,6 @@ namespace Internal {
 namespace Autoscheduler {
 namespace ProfileGuided {
 namespace {
-
-bool can_execute_target_locally(const Target &target) {
-    return can_host_jit_execute(target);
-}
 
 struct PreparedSeedState {
     std::optional<ScheduleTree> working_seed;
@@ -62,36 +59,6 @@ std::vector<Subgraph> build_effective_subgraphs(const FuncGraphInfo &dag) {
         }
     }
     return {sg};
-}
-
-ScheduleTree graft_or_single(const FuncGraphInfo &dag, const std::vector<ScheduleTree> &per_sg) {
-    if (per_sg.empty()) {
-        return ScheduleTree{};
-    }
-    if (dag.subgraphs.empty()) {
-        return per_sg[0];
-    }
-    return graft_subgraph_schedules(dag, per_sg);
-}
-
-void record_surrogate_observations(SurrogateModel &surrogate,
-                                   const ScheduleTree &candidate,
-                                   const FuncGraphInfo &dag,
-                                   const CandidateRunResult &res,
-                                   const HardwareProfile &hw) {
-    for (const FuncNode &node : dag.nodes) {
-        const FuncScheduleSpec *spec = candidate.find_func(node.name);
-        auto mit = res.func_metrics.find(node.name);
-        if (spec != nullptr && mit != res.func_metrics.end() && mit->second.time_ns > 0.0) {
-            const double y_ns = mit->second.time_ns + mit->second.device_copy_time_ns;
-            const auto coords = SurrogateModel::extract_numeric_coords(*spec);
-            surrogate.add_observation(
-                SurrogateModel::extract_features(*spec, node, &mit->second, hw),
-                y_ns,
-                node.name,
-                &coords);
-        }
-    }
 }
 
 // Resolves `ScheduleMode::Auto` into `Full`, `Partial`, or `Refine` based on how many
@@ -225,7 +192,7 @@ PreparedSeedState prepare_lifted_seed_and_freeze_cold_stages(const Pipeline &pip
                 *state.working_seed, dag, trace.trace_succeeded ? &trace : nullptr,
                 target, hw, options.tuning.grammar);
 
-            if (can_execute_target_locally(target) || !options.exec_hook.empty()) {
+            if (can_host_jit_execute(target) || !options.exec_hook.empty()) {
                 // Two evaluations follow, so neither may take more than half of what remains.
                 const double seed_timeout = (std::min)(timer.remaining_sec() * 0.5,
                                                        (std::min)(15.0, (std::max)(3.0, timer.remaining_sec() * 0.25)));
@@ -366,18 +333,18 @@ std::string format_summary_comment(double best_wall_ns,
 // Public API Implementation
 // -----------------------------------------------------------------------------
 
-ScheduleTree run_tournament_and_refinement(const Pipeline &pipeline,
-                                           const FuncGraphInfo &dag,
-                                           const TraceReport &trace,
-                                           const Target &target,
-                                           const HardwareProfile &hw,
-                                           const Options &options,
-                                           BudgetTimer &timer,
-                                           std::string *summary_comment_out,
-                                           const ScheduleTree *lifted_schedule,
-                                           int num_lifted_touched,
-                                           int num_nontrivial_funcs,
-                                           DecisionLog *decision_log) {
+ScheduleTree run_search(const Pipeline &pipeline,
+                        const FuncGraphInfo &dag,
+                        const TraceReport &trace,
+                        const Target &target,
+                        const HardwareProfile &hw,
+                        const Options &options,
+                        BudgetTimer &timer,
+                        std::string *summary_comment_out,
+                        const ScheduleTree *lifted_schedule,
+                        int num_lifted_touched,
+                        int num_nontrivial_funcs,
+                        DecisionLog *decision_log) {
     DecisionLog fallback_log;
     if (decision_log == nullptr) {
         decision_log = &fallback_log;
@@ -429,11 +396,11 @@ ScheduleTree run_tournament_and_refinement(const Pipeline &pipeline,
 
     // Phase 2: Candidate pool enumeration & analytical pruning.
     const double t_p2 = timer.elapsed_sec();
-    std::vector<std::vector<ScheduleTree>> subgraph_pools = build_subgraph_candidate_pools(
+    const std::vector<std::vector<ScheduleTree>> subgraph_pools = build_subgraph_candidate_pools(
         dag, trace, target, hw, options, seed_state.baseline, num_subgraphs, seed_ptr, decision_log);
     decision_log->record_phase("phase2_grammar_and_prune", timer.elapsed_sec() - t_p2, timer);
 
-    if (!can_execute_target_locally(target) && options.exec_hook.empty()) {
+    if (!can_host_jit_execute(target) && options.exec_hook.empty()) {
         std::vector<ScheduleTree> rank0_per_sg(static_cast<size_t>(num_subgraphs));
         for (int s = 0; s < num_subgraphs; ++s) {
             rank0_per_sg[static_cast<size_t>(s)] = subgraph_pools[static_cast<size_t>(s)][0];
@@ -456,53 +423,44 @@ ScheduleTree run_tournament_and_refinement(const Pipeline &pipeline,
         return roofline_winner;
     }
 
-    // Phases 3-5: Execute modular `SearchPipeline` (`SubgraphGroupScreen` -> `TacticalGroupMerge`
-    // -> `BottleneckCEGAR` -> `GuardAndConfirm`).
+    // Phases 3-5: the measured search stages (SearchPipeline.h).
     const HardwareModel hw_model = HardwareModel::from_profile(target, hw, options.tuning);
     const bool has_refined_seed_time =
         (eff_mode == ScheduleMode::Refine && std::isfinite(seed_state.seed_wall_ns));
 
-    SearchSession session{pipeline,
+    const SearchInputs in{pipeline,
                           dag,
                           &trace,
                           target,
                           hw_model,
                           options,
-                          timer,
                           seed_state.baseline,
-                          has_refined_seed_time ?
-                              seed_state.seed_wall_ns :
-                              std::numeric_limits<double>::infinity(),
-                          total_evals,
-                          seed_state.seed_metrics,
-                          decision_log};
-    session.baseline_tree = seed_state.baseline;
-    session.baseline_wall_ns = seed_state.seed_wall_ns;
-    session.seed_ptr = seed_ptr;
-    session.eff_mode = eff_mode;
-    session.subgraphs = subgraphs;
-    session.subgraph_pools = std::move(subgraph_pools);
-    session.surrogate = &surrogate;
+                          seed_ptr,
+                          subgraphs,
+                          subgraph_pools};
+    SearchState st{timer, *decision_log, surrogate};
+    st.best_tree = seed_state.baseline;
+    st.total_evaluations = total_evals;
+    st.best_metrics = seed_state.seed_metrics;
+    st.baseline_wall_ns = seed_state.seed_wall_ns;
     if (has_refined_seed_time) {
-        session.timed_candidates.push_back(
-            TimedCandidate{seed_state.baseline, seed_state.seed_wall_ns});
-        session.evaluated_hashes.insert(seed_state.baseline.structural_hash());
+        st.best_score_ns = seed_state.seed_wall_ns;
+        st.timed_candidates.push_back(TimedCandidate{seed_state.baseline, seed_state.seed_wall_ns});
+        st.evaluated_hashes.insert(seed_state.baseline.structural_hash());
     }
 
-    SearchPipeline search_pipeline;
-    search_pipeline.add_stage(make_subgraph_group_screen_stage());
-    search_pipeline.add_stage(make_tactical_group_merge_stage());
-    search_pipeline.add_stage(make_bottleneck_cegar_stage());
-    search_pipeline.add_stage(make_guard_and_confirm_stage());
-    search_pipeline.execute(session);
+    screen_subgraph_groups(in, st);
+    merge_tactical_groups(in, st);
+    run_bottleneck_cegar(in, st);
+    guard_and_confirm(in, st);
 
     if (summary_comment_out != nullptr) {
         *summary_comment_out = format_summary_comment(
-            session.best_score_ns, session.baseline_wall_ns, num_subgraphs,
-            session.total_evaluations, session.equivalence_result);
+            st.best_score_ns, st.baseline_wall_ns, num_subgraphs,
+            st.total_evaluations, st.equivalence_result);
     }
 
-    return session.best_tree;
+    return st.best_tree;
 }
 
 }  // namespace ProfileGuided

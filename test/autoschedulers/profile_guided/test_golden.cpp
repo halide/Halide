@@ -457,7 +457,7 @@ std::string snapshot_case(const Fixture &fx, Pipeline &pipeline, const GoldenTar
     o << "analytical_seed_score_ns=" << fmt_double(seed.score_ns, "%.4g") << "\n";
     dump_schedule(o, "analytical_seed", seed.tree, dag, target);
 
-    // Phase 2, mirroring TournamentSearch's `build_subgraph_candidate_pools`.
+    // Phase 2, mirroring SearchDriver's `build_subgraph_candidate_pools`.
     const int num_subgraphs = dag.subgraphs.empty() ? 1 : static_cast<int>(dag.subgraphs.size());
     const int raw_limit = std::max(options.num_candidates * 4, 64);
     std::vector<ScheduleTree> rank0_per_sg;
@@ -809,6 +809,7 @@ std::vector<std::string> check_worker_protocol_round_trip() {
     r.succeeded = true;
     r.timed_out = false;
     r.out_of_memory = true;
+    r.budget_skipped = true;
     r.error_message = "line one\nline two with spaces";
     r.wall_time_ns = 12345.5;
     r.profiled_total_ns = 9876.25;

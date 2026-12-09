@@ -92,13 +92,13 @@ set(PGAS_INTERNAL_SOURCES
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/ScheduleIRUtils.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/ScheduleState.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/ScheduleTree.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/SearchDriver.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/SearchPipeline.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Sha256Hasher.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/SurrogateModel.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Tactics.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/TensorTiler.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Tiling.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/TournamentSearch.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/TuningConfig.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/VirtualNodes.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/WorkModel.cpp

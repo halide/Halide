@@ -120,6 +120,16 @@ uint64_t compute_subgraph_iso_signature(const FuncGraphInfo &dag,
 
 }  // namespace
 
+int64_t subgraph_root_points(const FuncGraphInfo &dag, const Subgraph &sg) {
+    int64_t sum = 0;
+    for (int fi : sg.func_indices) {
+        if (fi >= 0 && static_cast<size_t>(fi) < dag.nodes.size()) {
+            sum += (std::max)(int64_t{0}, dag.nodes[fi].estimated_root_points);
+        }
+    }
+    return sum;
+}
+
 std::vector<SubgraphIsoGroup> build_subgraph_isomorphism_groups(
     const FuncGraphInfo &dag,
     const std::vector<Subgraph> &subgraphs,
@@ -136,18 +146,10 @@ std::vector<SubgraphIsoGroup> build_subgraph_isomorphism_groups(
         } else {
             SubgraphIsoGroup &g = groups[it->second];
             g.member_subgraphs.push_back(s);
-            // Choose the largest-domain subgraph in the class as canonical representative so
-            // profiler sample signal is maximized during empirical evaluation.
-            auto sg_pts = [&](int idx) -> int64_t {
-                int64_t sum = 0;
-                for (int fi : subgraphs[idx].func_indices) {
-                    if (fi >= 0 && static_cast<size_t>(fi) < dag.nodes.size()) {
-                        sum += (std::max)(int64_t{0}, dag.nodes[fi].estimated_root_points);
-                    }
-                }
-                return sum;
-            };
-            if (sg_pts(s) > sg_pts(g.representative_sg)) {
+            // The largest subgraph in the class is the representative, so its measurements
+            // have the most signal.
+            if (subgraph_root_points(dag, subgraphs[s]) >
+                subgraph_root_points(dag, subgraphs[g.representative_sg])) {
                 g.representative_sg = s;
             }
         }

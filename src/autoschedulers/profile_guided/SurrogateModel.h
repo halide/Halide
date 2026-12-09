@@ -65,16 +65,19 @@ public:
     }
     size_t num_func_observations(const std::string &func_name) const;
 
-    // Fits the selected surrogate mode (`LinearNNLS`, `RooflineMax`, `PairwiseRank`, or `Hybrid`).
-    void fit(double ridge_lambda = 1.0, SurrogateMode mode = SurrogateMode::LinearNNLS);
+    // Refits the weights to all observations in `mode`.
+    void fit(double ridge_lambda, SurrogateMode mode);
 
     double predict_ns(const FeatureVec &x) const;
 
-    // Per-stage 4D Matern-5/2 Gaussian Process posterior & Expected Improvement (in ns)
-    // for numeric tile/unroll candidates on `func_name` when `Hybrid` mode has >= 4 samples.
+    // Score for a candidate schedule of `func_name`: in `Hybrid` mode with at least 4 recent
+    // observations of that Func, the Expected Improvement of a per-Func 4D Matern-5/2 Gaussian
+    // Process over the numeric tile/unroll coordinates (`*used_gp` is set to true); otherwise
+    // `predict_ns(x)`.
     double predict_func_candidate_score_ns(const std::string &func_name,
                                            const FuncScheduleSpec &spec,
-                                           const FeatureVec &x) const;
+                                           const FeatureVec &x,
+                                           bool *used_gp = nullptr) const;
 
     const FeatureVec &weights() const {
         return weights_;

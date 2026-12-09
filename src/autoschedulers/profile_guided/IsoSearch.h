@@ -15,15 +15,17 @@ namespace Internal {
 namespace Autoscheduler {
 namespace ProfileGuided {
 
-// Equivalence class of structurally isomorphic subgraphs sharing identical AST op profiles,
-// stage ranks, incoming edge stencil/resampling footprints, and hardware cache-residency regime
-// (L1, L2, or DRAM), allowing PGAS to tune one representative micro-kernel and transfer the
-// winning schedule template to all isomorphic peers in O(1) time (Module 4).
+// Equivalence class of structurally isomorphic subgraphs sharing identical op profiles, stage
+// ranks, incoming edge stencil/resampling footprints, and cache-residency tier (L1, L2, or DRAM),
+// so the search times only the representative and transfers its winners to the other members.
 struct SubgraphIsoGroup {
     uint64_t signature_hash = 0;
     int representative_sg = 0;
     std::vector<int> member_subgraphs;
 };
+
+// Sum of `estimated_root_points` over the Funcs of `sg`.
+int64_t subgraph_root_points(const FuncGraphInfo &dag, const Subgraph &sg);
 
 // Partitions `subgraphs` into canonical structural isomorphism classes modulo spatial extent
 // (separating L1-resident, L2-resident, and DRAM-streaming working-set tiers so coarse apex

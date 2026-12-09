@@ -259,6 +259,36 @@ void record_mismatch(EquivalenceResult &res, const std::string &detail) {
     }
 }
 
+// Loads an 8/16/32/64-bit integer element widened to `Wide`; false for other widths.
+template<typename Wide, typename T8, typename T16, typename T32>
+bool load_widened(int bits, const uint8_t *ptr, Wide *out) {
+    switch (bits) {
+    case 8: {
+        T8 v = 0;
+        std::memcpy(&v, ptr, sizeof(v));
+        *out = v;
+        return true;
+    }
+    case 16: {
+        T16 v = 0;
+        std::memcpy(&v, ptr, sizeof(v));
+        *out = v;
+        return true;
+    }
+    case 32: {
+        T32 v = 0;
+        std::memcpy(&v, ptr, sizeof(v));
+        *out = v;
+        return true;
+    }
+    case 64:
+        std::memcpy(out, ptr, sizeof(Wide));
+        return true;
+    default:
+        return false;
+    }
+}
+
 void compare_signed_int_element(size_t output_idx,
                                 const halide_type_t &type,
                                 const uint8_t *ref_ptr,
@@ -268,36 +298,8 @@ void compare_signed_int_element(size_t output_idx,
                                 EquivalenceResult &res) {
     int64_t ref_v = 0;
     int64_t cand_v = 0;
-    switch (type.bits) {
-    case 8: {
-        int8_t r = 0, c = 0;
-        std::memcpy(&r, ref_ptr, sizeof(r));
-        std::memcpy(&c, cand_ptr, sizeof(c));
-        ref_v = r;
-        cand_v = c;
-        break;
-    }
-    case 16: {
-        int16_t r = 0, c = 0;
-        std::memcpy(&r, ref_ptr, sizeof(r));
-        std::memcpy(&c, cand_ptr, sizeof(c));
-        ref_v = r;
-        cand_v = c;
-        break;
-    }
-    case 32: {
-        int32_t r = 0, c = 0;
-        std::memcpy(&r, ref_ptr, sizeof(r));
-        std::memcpy(&c, cand_ptr, sizeof(c));
-        ref_v = r;
-        cand_v = c;
-        break;
-    }
-    case 64:
-        std::memcpy(&ref_v, ref_ptr, sizeof(ref_v));
-        std::memcpy(&cand_v, cand_ptr, sizeof(cand_v));
-        break;
-    default:
+    if (!load_widened<int64_t, int8_t, int16_t, int32_t>(type.bits, ref_ptr, &ref_v) ||
+        !load_widened<int64_t, int8_t, int16_t, int32_t>(type.bits, cand_ptr, &cand_v)) {
         if (std::memcmp(ref_ptr, cand_ptr, type.bytes()) != 0) {
             res.max_abs_err = std::max(res.max_abs_err, 1.0);
             record_mismatch(res, "output[" + std::to_string(output_idx) +
@@ -354,36 +356,8 @@ void compare_unsigned_int_element(size_t output_idx,
 
     uint64_t ref_v = 0;
     uint64_t cand_v = 0;
-    switch (type.bits) {
-    case 8: {
-        uint8_t r = 0, c = 0;
-        std::memcpy(&r, ref_ptr, sizeof(r));
-        std::memcpy(&c, cand_ptr, sizeof(c));
-        ref_v = r;
-        cand_v = c;
-        break;
-    }
-    case 16: {
-        uint16_t r = 0, c = 0;
-        std::memcpy(&r, ref_ptr, sizeof(r));
-        std::memcpy(&c, cand_ptr, sizeof(c));
-        ref_v = r;
-        cand_v = c;
-        break;
-    }
-    case 32: {
-        uint32_t r = 0, c = 0;
-        std::memcpy(&r, ref_ptr, sizeof(r));
-        std::memcpy(&c, cand_ptr, sizeof(c));
-        ref_v = r;
-        cand_v = c;
-        break;
-    }
-    case 64:
-        std::memcpy(&ref_v, ref_ptr, sizeof(ref_v));
-        std::memcpy(&cand_v, cand_ptr, sizeof(cand_v));
-        break;
-    default:
+    if (!load_widened<uint64_t, uint8_t, uint16_t, uint32_t>(type.bits, ref_ptr, &ref_v) ||
+        !load_widened<uint64_t, uint8_t, uint16_t, uint32_t>(type.bits, cand_ptr, &cand_v)) {
         if (std::memcmp(ref_ptr, cand_ptr, type.bytes()) != 0) {
             res.max_abs_err = std::max(res.max_abs_err, 1.0);
             record_mismatch(res, "output[" + std::to_string(output_idx) +

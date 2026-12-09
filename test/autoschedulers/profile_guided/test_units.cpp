@@ -25,13 +25,13 @@
 #include "ScheduleExplainer.h"
 #include "ScheduleState.h"
 #include "ScheduleTree.h"
+#include "SearchDriver.h"
 #include "SearchPipeline.h"
 #include "Sha256Hasher.h"
 #include "SurrogateModel.h"
 #include "Tactics.h"
 #include "TensorTiler.h"
 #include "Tiling.h"
-#include "TournamentSearch.h"
 #include "TuningConfig.h"
 #include "VirtualNodes.h"
 #include "WorkModel.h"
@@ -221,7 +221,7 @@ bool test_surrogate_model() {
         }
         surrogate.add_observation(x, y);
     }
-    surrogate.fit(1e-3);
+    surrogate.fit(1e-3, SurrogateMode::LinearNNLS);
 
     for (double w : surrogate.weights()) {
         PGAS_CHECK(w >= 0.0 && std::isfinite(w));
@@ -2630,7 +2630,7 @@ bool test_analyzer_cache_and_tournament() {
         PGAS_CHECK(effective_compile_workers(w_opt, hw16, cuda_t) == 8);
     }
 
-    // 3. `TournamentSearch`: `run_tournament_and_refinement` (in-process search + budget_sec=0
+    // 3. `SearchDriver`: `run_search` (in-process search + budget_sec=0
     //    fallback) and `verify_numerical_equivalence` pass/fail detection.
     {
         Func a("ts_a"), b("ts_b");
@@ -2649,7 +2649,7 @@ bool test_analyzer_cache_and_tournament() {
 
         BudgetTimer zero_timer(0.0);
         std::string summary;
-        ScheduleTree fallback_winner = run_tournament_and_refinement(
+        ScheduleTree fallback_winner = run_search(
             p, dag, TraceReport{}, host_t, cpu_hw, opts, zero_timer, &summary);
         PGAS_CHECK(!fallback_winner.funcs.empty());
 
@@ -3951,7 +3951,7 @@ bool test_group_search_and_gpu_additivity() {
         BudgetTimer timer(opts.budget_sec);
         DecisionLog dlog;
         std::string summary;
-        ScheduleTree win = run_tournament_and_refinement(
+        ScheduleTree win = run_search(
             p, fg, TraceReport{}, host_t, cpu_hw, opts, timer, &summary, nullptr, 0, 0, &dlog);
         PGAS_CHECK(dlog.equivalence_verified);
         bool saw_groups_phase = false;
