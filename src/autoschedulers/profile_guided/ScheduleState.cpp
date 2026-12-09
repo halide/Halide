@@ -1,5 +1,7 @@
 #include "ScheduleState.h"
 
+#include "SaturatingMath.h"
+
 #include <algorithm>
 #include <cmath>
 #include <set>
@@ -11,14 +13,6 @@ namespace Autoscheduler {
 namespace ProfileGuided {
 
 namespace {
-
-uint64_t sat_mul_u64(uint64_t a, uint64_t b) {
-    if (a == 0 || b == 0) {
-        return 0;
-    }
-    constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max() / 2;
-    return (a > kMax / b) ? kMax : (a * b);
-}
 
 int resolve_root_owner(const FuncGraphInfo &dag, const ScheduleTree &tree, int idx) {
     int cur = idx;
@@ -54,7 +48,7 @@ uint64_t estimate_parallel_task_trips(const FuncNode &node,
     for (const SimulatedLoop &sl : sim.inner_to_outer) {
         if (is_gpu ? (sl.annotation == LoopAnnotation::GPUBlock) :
                      (sl.annotation == LoopAnnotation::Parallel)) {
-            trips = sat_mul_u64(trips, static_cast<uint64_t>(std::max<int64_t>(1, sl.total_extent_est)));
+            trips = saturating_mul_u64_half_max(trips, static_cast<uint64_t>(std::max<int64_t>(1, sl.total_extent_est)));
         }
     }
     return std::max<uint64_t>(1, trips);
@@ -196,7 +190,7 @@ StageLoopMetadata compute_stage_loop_metadata(const FuncNode &node,
     for (const FuseDirective &fu : ss.fuses) {
         const uint64_t e1 = meta.est_extent.count(fu.var1) ? meta.est_extent[fu.var1] : 1ULL;
         const uint64_t e2 = meta.est_extent.count(fu.var2) ? meta.est_extent[fu.var2] : 1ULL;
-        meta.est_extent[fu.fused_var] = sat_mul_u64(e1, e2);
+        meta.est_extent[fu.fused_var] = saturating_mul_u64_half_max(e1, e2);
 
         const int64_t ka = meta.known_extent.count(fu.var1) ? meta.known_extent[fu.var1] : 0;
         const int64_t kb = meta.known_extent.count(fu.var2) ? meta.known_extent[fu.var2] : 0;
@@ -415,7 +409,7 @@ ScheduleDiagnosis analyze_schedule_state(const FuncGraphInfo &dag,
                 }
                 for (const auto &p : diag.funcs[static_cast<size_t>(anchor->topo_index)].scope_paths) {
                     for (const ScopeEntry &se : p) {
-                        site_trips = sat_mul_u64(site_trips, static_cast<uint64_t>(std::max<int64_t>(1, se.trip_count_est)));
+                        site_trips = saturating_mul_u64_half_max(site_trips, static_cast<uint64_t>(std::max<int64_t>(1, se.trip_count_est)));
                         if (se.func_name == anchor->name && se.var_name == spec.compute_at_var) {
                             break;
                         }

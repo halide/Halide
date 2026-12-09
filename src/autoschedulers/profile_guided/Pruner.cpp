@@ -4,6 +4,7 @@
 #include "Candidates.h"
 #include "HardwareModel.h"
 #include "Helpers.h"
+#include "SaturatingMath.h"
 #include "ScheduleState.h"
 
 #include <algorithm>
@@ -24,37 +25,6 @@ namespace Internal {
 namespace Autoscheduler {
 namespace ProfileGuided {
 namespace {
-
-uint64_t saturating_mul(uint64_t a, uint64_t b) {
-    if (a == 0 || b == 0) {
-        return 0;
-    }
-    if (a > std::numeric_limits<uint64_t>::max() / b) {
-        return std::numeric_limits<uint64_t>::max();
-    }
-    return a * b;
-}
-
-uint64_t saturating_add(uint64_t a, uint64_t b) {
-    if (a > std::numeric_limits<uint64_t>::max() - b) {
-        return std::numeric_limits<uint64_t>::max();
-    }
-    return a + b;
-}
-
-uint64_t ceil_div(uint64_t num, uint64_t den) {
-    if (den <= 1) {
-        return num;
-    }
-    return num / den + (num % den != 0 ? 1ULL : 0ULL);
-}
-
-uint64_t align_up(uint64_t val, uint64_t modulus) {
-    if (modulus <= 1) {
-        return val;
-    }
-    return saturating_mul(ceil_div(val, modulus), modulus);
-}
 
 bool is_root_sentinel(const std::string &var_name) {
     return var_name == "root" || var_name == "__root";
@@ -117,7 +87,7 @@ uint64_t dim_extent_u64(const FuncNode &node, size_t dim_idx) {
 uint64_t extra_dims_extent_u64(const FuncNode &node) {
     uint64_t prod = 1ULL;
     for (size_t d = 2; d < node.root_bounds.size(); ++d) {
-        prod = saturating_mul(prod, dim_extent_u64(node, d));
+        prod = saturating_mul_u64(prod, dim_extent_u64(node, d));
     }
     return prod;
 }
@@ -128,13 +98,13 @@ uint64_t estimated_root_points_u64(const FuncNode &node) {
     }
     uint64_t pts = 1ULL;
     for (const auto &b : node.root_bounds) {
-        pts = saturating_mul(pts, static_cast<uint64_t>((std::max)(int64_t{1}, b.extent_est)));
+        pts = saturating_mul_u64(pts, static_cast<uint64_t>((std::max)(int64_t{1}, b.extent_est)));
     }
     return (std::max)(uint64_t{1}, pts);
 }
 
 uint64_t estimated_root_bytes_u64(const FuncNode &node) {
-    const uint64_t computed = saturating_mul(estimated_root_points_u64(node), bytes_per_point_u64(node));
+    const uint64_t computed = saturating_mul_u64(estimated_root_points_u64(node), bytes_per_point_u64(node));
     if (node.estimated_root_bytes > 0) {
         return (std::max)(static_cast<uint64_t>(node.estimated_root_bytes), uint64_t{1});
     }
@@ -416,15 +386,15 @@ PropagatedTileBox propagate_tile_across_edge(const FuncGraphInfo &dag,
     uint64_t need_x = cons_tx;
     uint64_t need_y = cons_ty;
     if (edge.is_downsample && edge.decim > 1) {
-        need_x = saturating_mul(cons_tx, edge.decim);
-        need_y = saturating_mul(cons_ty, edge.decim);
+        need_x = saturating_mul_u64(cons_tx, edge.decim);
+        need_y = saturating_mul_u64(cons_ty, edge.decim);
     } else if (edge.is_upsample && edge.decim > 1) {
-        need_x = ceil_div(cons_tx, edge.decim);
-        need_y = ceil_div(cons_ty, edge.decim);
+        need_x = ceil_div_u64(cons_tx, edge.decim);
+        need_y = ceil_div_u64(cons_ty, edge.decim);
     }
 
-    need_x = (std::min)(w_p, saturating_add(need_x, edge.span_x - 1));
-    need_y = (std::min)(h_p, saturating_add(need_y, edge.span_y - 1));
+    need_x = (std::min)(w_p, saturating_add_u64(need_x, edge.span_x - 1));
+    need_y = (std::min)(h_p, saturating_add_u64(need_y, edge.span_y - 1));
     out.nx = (std::max)(uint64_t{1}, need_x);
     out.ny = (std::max)(uint64_t{1}, need_y);
     if (!out.full_box.empty()) {
@@ -513,7 +483,7 @@ double compute_outer_channel_recompute(const FuncNode &host_node,
             const uint64_t parent = it->second;
             c_factor_in_var.erase(it);
             c_factor_in_var[sp.inner_var] = (std::min)(parent, f);
-            c_factor_in_var[sp.outer_var] = ceil_div(parent, f);
+            c_factor_in_var[sp.outer_var] = ceil_div_u64(parent, f);
         }
     }
     for (const auto &fu : s0.fuses) {
@@ -521,7 +491,7 @@ double compute_outer_channel_recompute(const FuncNode &host_node,
         const uint64_t f2 = c_factor_in_var.count(fu.var2) ? c_factor_in_var[fu.var2] : 1ULL;
         if (f1 > 1 || f2 > 1) {
             // Preserve pre-fuse `var1`/`var2` entries because `s0.reorder_vars` uses pre-fuse names.
-            c_factor_in_var[fu.fused_var] = saturating_mul(f1, f2);
+            c_factor_in_var[fu.fused_var] = saturating_mul_u64(f1, f2);
         }
     }
 
@@ -541,7 +511,7 @@ double compute_outer_channel_recompute(const FuncNode &host_node,
     for (size_t i = static_cast<size_t>(anchor_pos); i < rv.size(); ++i) {
         const auto cit = c_factor_in_var.find(rv[i]);
         if (cit != c_factor_in_var.end() && cit->second > 1) {
-            prod = saturating_mul(prod, cit->second);
+            prod = saturating_mul_u64(prod, cit->second);
         }
     }
     return static_cast<double>((std::max)(uint64_t{1}, prod));
@@ -621,7 +591,7 @@ ConsumerTileDemand accumulate_consumer_tile_demands(const FuncNode &node,
         if (!edge.is_pointwise) {
             taps = edge.is_separable ?
                        static_cast<double>(edge.span_x + edge.span_y - 1) :
-                       static_cast<double>(saturating_mul(edge.span_x, edge.span_y));
+                       static_cast<double>(saturating_mul_u64(edge.span_x, edge.span_y));
         }
         const double pts_ratio =
             static_cast<double>(estimated_root_points_u64(cons_node)) /
@@ -710,7 +680,7 @@ uint64_t effective_unhoisted_extra_extent(const FuncNode &node,
     if (fp.req_box.size() >= 3) {
         uint64_t sliced_prod = 1ULL;
         for (size_t d = 2; d < fp.req_box.size(); ++d) {
-            sliced_prod = saturating_mul(
+            sliced_prod = saturating_mul_u64(
                 sliced_prod, static_cast<uint64_t>((std::max)(int64_t{1}, fp.req_box[d])));
         }
         eff_extra_ext = (std::min)(eff_extra_ext, sliced_prod);
@@ -770,7 +740,7 @@ void populate_sliding_window_footprint(const FuncNode &node,
         eff_overlap_x = 1.0;  // Full-scanline ring buffer incurs zero X tile-seam recompute.
     }
     if (spec.align_modulus > 1) {
-        alloc_x = align_up(alloc_x, static_cast<uint64_t>(spec.align_modulus));
+        alloc_x = align_up_u64(alloc_x, static_cast<uint64_t>(spec.align_modulus));
     }
 
     uint64_t alloc_y = fp.req_ty;
@@ -798,16 +768,16 @@ void populate_sliding_window_footprint(const FuncNode &node,
         channel_recompute = compute_outer_channel_recompute(*host.node, *host.spec, spec.compute_at_var);
     }
 
-    const uint64_t row_bytes = saturating_mul(saturating_mul(alloc_x, eff_extra_ext), bpp);
-    fp.alloc_bytes = saturating_mul(row_bytes, (std::max)(uint64_t{1}, alloc_y));
+    const uint64_t row_bytes = saturating_mul_u64(saturating_mul_u64(alloc_x, eff_extra_ext), bpp);
+    fp.alloc_bytes = saturating_mul_u64(row_bytes, (std::max)(uint64_t{1}, alloc_y));
 
     const uint64_t active_rows =
         (std::min)((std::max)(uint64_t{1}, alloc_y), (std::max)(uint64_t{1}, fp.max_cons_span_y));
     const uint64_t active_x = spec.align_modulus > 1 ?
-                                  align_up(fp.req_tx, static_cast<uint64_t>(spec.align_modulus)) :
+                                  align_up_u64(fp.req_tx, static_cast<uint64_t>(spec.align_modulus)) :
                                   fp.req_tx;
-    fp.active_l1_bytes = saturating_mul(
-        saturating_mul(saturating_mul(active_x, active_rows), eff_extra_ext), bpp);
+    fp.active_l1_bytes = saturating_mul_u64(
+        saturating_mul_u64(saturating_mul_u64(active_x, active_rows), eff_extra_ext), bpp);
     fp.recompute_rho = (std::max)(1.0, host.rho * eff_overlap_x * overlap_y * channel_recompute);
 }
 
@@ -857,7 +827,7 @@ void populate_compute_at_footprint(const FuncNode &node,
             } else if (d == 1) {
                 alloc_y = (std::min)(alloc_y, d_ext);
             } else {
-                bound_extra = saturating_mul(bound_extra, d_ext);
+                bound_extra = saturating_mul_u64(bound_extra, d_ext);
             }
         }
         if (has_bound_extra) {
@@ -865,17 +835,17 @@ void populate_compute_at_footprint(const FuncNode &node,
         }
     }
     if (spec.align_modulus > 1) {
-        alloc_x = align_up(alloc_x, static_cast<uint64_t>(spec.align_modulus));
+        alloc_x = align_up_u64(alloc_x, static_cast<uint64_t>(spec.align_modulus));
     }
     if (spec.fold_storage.has_value() && spec.fold_storage->factor > 0) {
         alloc_y = (std::min)(alloc_y, static_cast<uint64_t>(spec.fold_storage->factor));
     }
 
-    fp.alloc_bytes = saturating_mul(
-        saturating_mul(saturating_mul(alloc_x, alloc_y), eff_extra_ext), bpp);
+    fp.alloc_bytes = saturating_mul_u64(
+        saturating_mul_u64(saturating_mul_u64(alloc_x, alloc_y), eff_extra_ext), bpp);
     if (!node.is_output) {
         fp.alloc_bytes = (std::min)(fp.alloc_bytes,
-                                    saturating_mul(estimated_root_bytes_u64(node), 2ULL));
+                                    saturating_mul_u64(estimated_root_bytes_u64(node), 2ULL));
     }
 
     const bool inner_subtile_site =
@@ -887,8 +857,8 @@ void populate_compute_at_footprint(const FuncNode &node,
     } else {
         const uint64_t active_rows =
             (std::min)((std::max)(uint64_t{1}, alloc_y), (std::max)(uint64_t{1}, fp.max_cons_span_y));
-        fp.active_l1_bytes = saturating_mul(
-            saturating_mul(saturating_mul(alloc_x, active_rows), eff_extra_ext), bpp);
+        fp.active_l1_bytes = saturating_mul_u64(
+            saturating_mul_u64(saturating_mul_u64(alloc_x, active_rows), eff_extra_ext), bpp);
         // Model cold-start `SlidingWindow` ring warm-up rows (`~0.5 * (alloc_y - active_rows)`)
         // recomputed once per task height `host.ty` so taller tiles (`tile_y >= 256`) properly
         // beat short tiles (`tile_y <= 120`) on deep stencil chains and upsample pyramids.
@@ -1129,9 +1099,9 @@ void collect_active_read_leaves(int consumer_idx,
     if (in_bpp == 0) {
         in_bpp = bytes_per_point_u64(cnode);
     }
-    const uint64_t ext_bytes = saturating_mul(
-        saturating_mul(saturating_mul(curr_tx, curr_ty), extra_dims_extent_u64(cnode)), in_bpp);
-    *external_input_tile_bytes = saturating_add(*external_input_tile_bytes, ext_bytes);
+    const uint64_t ext_bytes = saturating_mul_u64(
+        saturating_mul_u64(saturating_mul_u64(curr_tx, curr_ty), extra_dims_extent_u64(cnode)), in_bpp);
+    *external_input_tile_bytes = saturating_add_u64(*external_input_tile_bytes, ext_bytes);
 }
 
 // Estimates the active inner-loop L1D working-set footprint (in bytes) of `ComputeRoot`
@@ -1144,8 +1114,8 @@ uint64_t compute_root_inner_l1_bytes(int root_idx,
                                      const Subgraph &sg,
                                      const SubgraphFootprintPlan &plan) {
     const FuncNode &rnode = dag.nodes[root_idx];
-    const uint64_t out_bytes = saturating_mul(
-        saturating_mul(saturating_mul(eval_tx, eval_ty), extra_dims_extent_u64(rnode)),
+    const uint64_t out_bytes = saturating_mul_u64(
+        saturating_mul_u64(saturating_mul_u64(eval_tx, eval_ty), extra_dims_extent_u64(rnode)),
         bytes_per_point_u64(rnode));
 
     std::map<int, std::pair<uint64_t, uint64_t>> leaf_boxes;
@@ -1154,7 +1124,7 @@ uint64_t compute_root_inner_l1_bytes(int root_idx,
     collect_active_read_leaves(root_idx, eval_tx, eval_ty, candidate, dag,
                                &leaf_boxes, &ext_in_bytes, &visited);
 
-    uint64_t total_l1 = saturating_add(out_bytes, ext_in_bytes);
+    uint64_t total_l1 = saturating_add_u64(out_bytes, ext_in_bytes);
     const std::unordered_set<int> sg_set(sg.func_indices.begin(), sg.func_indices.end());
     std::unordered_set<int> counted_producers;
 
@@ -1163,13 +1133,13 @@ uint64_t compute_root_inner_l1_bytes(int root_idx,
         const FuncScheduleSpec *pspec = find_spec(candidate, pnode);
         if (sg_set.count(p_idx) && pspec && pspec->placement == PlacementKind::StoreAtComputeAt &&
             plan.by_func.count(p_idx)) {
-            total_l1 = saturating_add(total_l1, plan.by_func.at(p_idx).active_l1_bytes);
+            total_l1 = saturating_add_u64(total_l1, plan.by_func.at(p_idx).active_l1_bytes);
         } else {
-            uint64_t p_bytes = saturating_mul(
-                saturating_mul(saturating_mul(box.first, box.second), extra_dims_extent_u64(pnode)),
+            uint64_t p_bytes = saturating_mul_u64(
+                saturating_mul_u64(saturating_mul_u64(box.first, box.second), extra_dims_extent_u64(pnode)),
                 bytes_per_point_u64(pnode));
             p_bytes = (std::min)(p_bytes, estimated_root_bytes_u64(pnode));
-            total_l1 = saturating_add(total_l1, p_bytes);
+            total_l1 = saturating_add_u64(total_l1, p_bytes);
         }
         counted_producers.insert(p_idx);
     }
@@ -1184,7 +1154,7 @@ uint64_t compute_root_inner_l1_bytes(int root_idx,
         }
         const FuncScheduleSpec *pspec = find_spec(candidate, dag.nodes[f_idx]);
         if (pspec && pspec->placement == PlacementKind::ComputeAt) {
-            total_l1 = saturating_add(total_l1, pfp.active_l1_bytes);
+            total_l1 = saturating_add_u64(total_l1, pfp.active_l1_bytes);
         }
     }
 
@@ -1221,7 +1191,7 @@ bool check_gpu_func_threadgroup_cap(const FuncNode &node,
             } else if (b.var.find('y') != std::string::npos) {
                 ext = fp.tile_y;
             }
-            threads_product = saturating_mul(threads_product, (std::max)(uint64_t{1}, ext));
+            threads_product = saturating_mul_u64(threads_product, (std::max)(uint64_t{1}, ext));
         }
         if (has_thread_binding && threads_product > max_threads) {
             std::ostringstream oss;
@@ -1303,8 +1273,8 @@ bool evaluate_gpu_shared_working_set(ScheduleTree &candidate,
             const uint64_t shmem =
                 fp.alloc_bytes > 0 ?
                     fp.alloc_bytes :
-                    saturating_mul(saturating_mul(fp.req_tx, fp.req_ty),
-                                   saturating_mul(extra_dims_extent_u64(node), bytes_per_point_u64(node)));
+                    saturating_mul_u64(saturating_mul_u64(fp.req_tx, fp.req_ty),
+                                       saturating_mul_u64(extra_dims_extent_u64(node), bytes_per_point_u64(node)));
             spec->est_l1_bytes = shmem;
             const auto read_sites = collect_effective_read_sites(dag, candidate, f_idx);
             const int death_step =
@@ -1418,7 +1388,7 @@ bool evaluate_cpu_l1_working_set(ScheduleTree &candidate,
             const uint64_t min_row_ws = compute_root_inner_l1_bytes(
                 f_idx, (std::max)(uint64_t{1}, min_tx), uint64_t{1}, candidate, dag, sg, plan);
             effective_l1_limit =
-                (std::max)(l1d_budget, saturating_add(min_row_ws, l1d_bytes / uint64_t{2}));
+                (std::max)(l1d_budget, saturating_add_u64(min_row_ws, l1d_bytes / uint64_t{2}));
         }
 
         if (ws_l1 > effective_l1_limit) {
@@ -1477,15 +1447,15 @@ uint64_t estimate_parallel_trips(const FuncNode &node,
             ext = it->second;
         } else if (b.var.find("tile") != std::string::npos ||
                    b.var.find("fused") != std::string::npos) {
-            ext = saturating_mul(ceil_div(w, tx), ceil_div(h, ty));
+            ext = saturating_mul_u64(ceil_div_u64(w, tx), ceil_div_u64(h, ty));
         } else if (!b.var.empty() && b.var[0] == 'y') {
-            ext = ceil_div(h, ty);
+            ext = ceil_div_u64(h, ty);
         } else if (!b.var.empty() && b.var[0] == 'x') {
-            ext = ceil_div(w, tx);
+            ext = ceil_div_u64(w, tx);
         } else {
-            ext = (std::max)(uint64_t{1}, ceil_div(h, ty));
+            ext = (std::max)(uint64_t{1}, ceil_div_u64(h, ty));
         }
-        trips = saturating_mul(trips, (std::max)(uint64_t{1}, ext));
+        trips = saturating_mul_u64(trips, (std::max)(uint64_t{1}, ext));
     }
     return found ? (std::max)(uint64_t{1}, trips) : 1ULL;
 }
@@ -1522,12 +1492,12 @@ SubgraphL2Accounting accumulate_subgraph_l2_footprints(ScheduleTree &candidate,
             spec->est_l2_bytes = fp.alloc_bytes;
             if (!is_gpu || spec->memory_type != MemoryType::GPUShared) {
                 acc.nested_l2_per_root[fp.root_host_idx] =
-                    saturating_add(acc.nested_l2_per_root[fp.root_host_idx], fp.alloc_bytes);
+                    saturating_add_u64(acc.nested_l2_per_root[fp.root_host_idx], fp.alloc_bytes);
                 if (spec->memory_type != MemoryType::Stack &&
                     spec->memory_type != MemoryType::Register &&
                     spec->memory_type != MemoryType::GPUShared) {
                     acc.nested_heap_per_root[fp.root_host_idx] =
-                        saturating_add(acc.nested_heap_per_root[fp.root_host_idx], fp.alloc_bytes);
+                        saturating_add_u64(acc.nested_heap_per_root[fp.root_host_idx], fp.alloc_bytes);
                 }
             }
             continue;
@@ -1535,14 +1505,14 @@ SubgraphL2Accounting accumulate_subgraph_l2_footprints(ScheduleTree &candidate,
 
         if (!node.is_output) {
             acc.total_root_alloc_bytes =
-                saturating_add(acc.total_root_alloc_bytes, estimated_root_bytes_u64(node));
+                saturating_add_u64(acc.total_root_alloc_bytes, estimated_root_bytes_u64(node));
         }
         for (const auto &st : spec->stages) {
             if (st.rfactor.enabled) {
                 const uint64_t rf_factor = static_cast<uint64_t>((std::max)(1, st.rfactor.factor));
-                acc.total_root_alloc_bytes = saturating_add(
+                acc.total_root_alloc_bytes = saturating_add_u64(
                     acc.total_root_alloc_bytes,
-                    saturating_mul(estimated_root_bytes_u64(node), rf_factor));
+                    saturating_mul_u64(estimated_root_bytes_u64(node), rf_factor));
             }
         }
     }
@@ -1588,10 +1558,10 @@ bool evaluate_l2_and_memory_limit(ScheduleTree &candidate,
         }
         const PerFuncFootprint &fp = plan.by_func.at(f_idx);
         const uint64_t nested_l2 = acc.nested_l2_per_root[f_idx];
-        const uint64_t own_tile_bytes = saturating_mul(
-            saturating_mul(saturating_mul(fp.tile_x, fp.tile_y), extra_dims_extent_u64(node)),
+        const uint64_t own_tile_bytes = saturating_mul_u64(
+            saturating_mul_u64(saturating_mul_u64(fp.tile_x, fp.tile_y), extra_dims_extent_u64(node)),
             bytes_per_point_u64(node));
-        spec->est_l2_bytes = saturating_add(nested_l2, own_tile_bytes);
+        spec->est_l2_bytes = saturating_add_u64(nested_l2, own_tile_bytes);
 
         if (!is_gpu && nested_l2 > l2_budget_per_thread) {
             std::ostringstream oss;
@@ -1604,7 +1574,7 @@ bool evaluate_l2_and_memory_limit(ScheduleTree &candidate,
 
         const uint64_t par_trips = estimate_parallel_trips(node, *spec, fp.tile_x, fp.tile_y, is_gpu);
         const uint64_t active_workers = is_gpu ? 1ULL : (std::min)(par_trips, eff_threads);
-        const uint64_t root_thread_heap = saturating_mul(active_workers, acc.nested_heap_per_root[f_idx]);
+        const uint64_t root_thread_heap = saturating_mul_u64(active_workers, acc.nested_heap_per_root[f_idx]);
         max_concurrent_thread_heap_bytes = (std::max)(max_concurrent_thread_heap_bytes, root_thread_heap);
     }
 
@@ -1623,7 +1593,7 @@ bool evaluate_l2_and_memory_limit(ScheduleTree &candidate,
 
     if (memory_limit_bytes > 0) {
         const uint64_t peak_bytes =
-            saturating_add(acc.total_root_alloc_bytes, max_concurrent_thread_heap_bytes);
+            saturating_add_u64(acc.total_root_alloc_bytes, max_concurrent_thread_heap_bytes);
         if (peak_bytes > memory_limit_bytes) {
             std::ostringstream oss;
             oss << "Rule 2 (Memory limit): peak subgraph allocation " << peak_bytes
@@ -1652,10 +1622,10 @@ uint64_t compute_plane_pages(const PlanePageSpec &ps, uint64_t page_size_bytes) 
     const uint64_t span_bytes = (std::max)(uint64_t{1}, ps.tile_span_bytes);
     const uint64_t stride_bytes = (std::max)(span_bytes, ps.row_stride_bytes);
 
-    const uint64_t contiguous_bound = ceil_div(saturating_mul(stride_bytes, rows), page_sz);
-    const uint64_t strided_bound = saturating_mul(rows, saturating_add(ceil_div(span_bytes, page_sz), 1ULL));
+    const uint64_t contiguous_bound = ceil_div_u64(saturating_mul_u64(stride_bytes, rows), page_sz);
+    const uint64_t strided_bound = saturating_mul_u64(rows, saturating_add_u64(ceil_div_u64(span_bytes, page_sz), 1ULL));
     const uint64_t pages_per_plane = (std::min)(contiguous_bound, strided_bound);
-    return saturating_mul((std::max)(uint64_t{1}, ps.active_planes), pages_per_plane);
+    return saturating_mul_u64((std::max)(uint64_t{1}, ps.active_planes), pages_per_plane);
 }
 
 // Builds the stride, tile-span, active-row, and active-plane descriptor for `buf_node`
@@ -1696,17 +1666,17 @@ PlanePageSpec build_buffer_plane_spec(const FuncNode &buf_node,
             }
         }
         for (size_t d = 3; d < buf_node.root_bounds.size(); ++d) {
-            planar_channels = saturating_mul(planar_channels, dim_extent_u64(buf_node, d));
+            planar_channels = saturating_mul_u64(planar_channels, dim_extent_u64(buf_node, d));
         }
     }
 
     const uint64_t pixel_stride_bytes =
-        interleaved ? saturating_mul(bpp_per_tuple, interleaved_channels) : bpp_per_tuple;
-    ps.row_stride_bytes = saturating_mul(w, pixel_stride_bytes);
-    ps.tile_span_bytes = saturating_mul((std::min)(w, (std::max)(uint64_t{1}, active_tx)),
-                                        pixel_stride_bytes);
+        interleaved ? saturating_mul_u64(bpp_per_tuple, interleaved_channels) : bpp_per_tuple;
+    ps.row_stride_bytes = saturating_mul_u64(w, pixel_stride_bytes);
+    ps.tile_span_bytes = saturating_mul_u64((std::min)(w, (std::max)(uint64_t{1}, active_tx)),
+                                            pixel_stride_bytes);
     ps.active_rows = (std::min)(h, (std::max)(uint64_t{1}, active_ty));
-    ps.active_planes = saturating_mul(num_tuple, planar_channels);
+    ps.active_planes = saturating_mul_u64(num_tuple, planar_channels);
     return ps;
 }
 
@@ -1745,7 +1715,7 @@ uint64_t compute_external_input_tlb_pages(const FuncNode &rnode,
             }
             for (size_t d = 2; d < be.size(); ++d) {
                 if (const auto ce = as_const_int(be[d].extent)) {
-                    arg_planes = saturating_mul(
+                    arg_planes = saturating_mul_u64(
                         arg_planes, static_cast<uint64_t>((std::max)(int64_t{1}, *ce)));
                 }
             }
@@ -1761,15 +1731,15 @@ uint64_t compute_external_input_tlb_pages(const FuncNode &rnode,
 
         const uint64_t elem_b = static_cast<uint64_t>((std::max)(1, arg.type.bytes()));
         PlanePageSpec arg_ps;
-        arg_ps.row_stride_bytes = saturating_mul(arg_w, elem_b);
-        arg_ps.tile_span_bytes = saturating_mul((std::min)(arg_w, eval_tx), elem_b);
+        arg_ps.row_stride_bytes = saturating_mul_u64(arg_w, elem_b);
+        arg_ps.tile_span_bytes = saturating_mul_u64((std::min)(arg_w, eval_tx), elem_b);
         arg_ps.active_rows = (std::min)(arg_h, eval_ty);
         arg_ps.active_planes = arg_planes;
-        ext_pages = saturating_add(ext_pages, compute_plane_pages(arg_ps, page_size_bytes));
+        ext_pages = saturating_add_u64(ext_pages, compute_plane_pages(arg_ps, page_size_bytes));
     }
 
     if (!added_inferred && ext_tile_bytes > 0) {
-        ext_pages = saturating_add(ext_pages, compute_plane_pages(out_ps, page_size_bytes));
+        ext_pages = saturating_add_u64(ext_pages, compute_plane_pages(out_ps, page_size_bytes));
     }
     return ext_pages;
 }
@@ -1818,17 +1788,17 @@ uint64_t compute_root_active_tlb_pages(int root_idx,
                                    pspec->placement == PlacementKind::StoreAtComputeAt);
         if (is_local_buf && plan.by_func.count(p_idx)) {
             const PerFuncFootprint &pfp = plan.by_func.at(p_idx);
-            active_pages = saturating_add(active_pages, ceil_div(pfp.alloc_bytes, page_size_bytes));
+            active_pages = saturating_add_u64(active_pages, ceil_div_u64(pfp.alloc_bytes, page_size_bytes));
         } else {
             const PlanePageSpec in_ps = build_buffer_plane_spec(
                 pnode, pspec, box.first, box.second, /*packed_stride_elems=*/0,
                 rnode, *rspec, host_has_reduction);
-            active_pages = saturating_add(active_pages, compute_plane_pages(in_ps, page_size_bytes));
+            active_pages = saturating_add_u64(active_pages, compute_plane_pages(in_ps, page_size_bytes));
         }
     }
 
     if (leaf_boxes.empty()) {
-        active_pages = saturating_add(
+        active_pages = saturating_add_u64(
             active_pages,
             compute_external_input_tlb_pages(
                 rnode, *rspec, dag, eval_tx, eval_ty, host_has_reduction,
@@ -1857,7 +1827,7 @@ void annotate_subgraph_tlb_pages(ScheduleTree &candidate,
             spec->est_tlb_pages = compute_root_active_tlb_pages(
                 f_idx, fp.tile_x, fp.tile_y, candidate, dag, sg, plan, page_size_bytes);
         } else {
-            spec->est_tlb_pages = (std::max)(uint64_t{1}, ceil_div(fp.alloc_bytes, page_size_bytes));
+            spec->est_tlb_pages = (std::max)(uint64_t{1}, ceil_div_u64(fp.alloc_bytes, page_size_bytes));
         }
     }
 }
@@ -2223,7 +2193,7 @@ bool evaluate_and_repair_tlb_pages(ScheduleTree &candidate,
             continue;
         }
         if (spec->placement != PlacementKind::ComputeRoot) {
-            spec->est_tlb_pages = (std::max)(uint64_t{1}, ceil_div(fp.alloc_bytes, page_size));
+            spec->est_tlb_pages = (std::max)(uint64_t{1}, ceil_div_u64(fp.alloc_bytes, page_size));
             continue;
         }
 
@@ -2498,7 +2468,7 @@ uint64_t total_func_base_alu_ops(const FuncNode &node) {
         uint64_t pure_pts = 1ULL;
         if (!st.pure_dims.empty()) {
             for (const auto &d : st.pure_dims) {
-                pure_pts = saturating_mul(
+                pure_pts = saturating_mul_u64(
                     pure_pts, static_cast<uint64_t>((std::max)(int64_t{1}, d.extent_est)));
             }
         } else {
@@ -2506,12 +2476,12 @@ uint64_t total_func_base_alu_ops(const FuncNode &node) {
         }
         uint64_t rdom_pts = 1ULL;
         for (const auto &r : st.rvars) {
-            rdom_pts = saturating_mul(
+            rdom_pts = saturating_mul_u64(
                 rdom_pts, static_cast<uint64_t>((std::max)(int64_t{1}, r.extent_est)));
         }
-        const uint64_t stage_pts = saturating_mul(pure_pts, rdom_pts);
+        const uint64_t stage_pts = saturating_mul_u64(pure_pts, rdom_pts);
         const uint64_t alu_per_pt = static_cast<uint64_t>((std::max)(int64_t{1}, st.ops.total_alu_ops()));
-        total = saturating_add(total, saturating_mul(stage_pts, alu_per_pt));
+        total = saturating_add_u64(total, saturating_mul_u64(stage_pts, alu_per_pt));
     }
     return (std::max)(uint64_t{1}, total);
 }
@@ -2625,16 +2595,16 @@ uint64_t estimate_external_input_root_bytes(const FuncNode &node, const FuncGrap
             pts = 1ULL;
             for (const auto &r : arg.argument_estimates.buffer_estimates) {
                 if (const auto ce = as_const_int(r.extent)) {
-                    pts = saturating_mul(pts, static_cast<uint64_t>((std::max)(int64_t{1}, *ce)));
+                    pts = saturating_mul_u64(pts, static_cast<uint64_t>((std::max)(int64_t{1}, *ce)));
                 }
             }
         }
-        ext_root_bytes = saturating_add(
+        ext_root_bytes = saturating_add_u64(
             ext_root_bytes,
-            saturating_mul(pts, static_cast<uint64_t>((std::max)(1, arg.type.bytes()))));
+            saturating_mul_u64(pts, static_cast<uint64_t>((std::max)(1, arg.type.bytes()))));
     }
     const uint64_t max_reasonable_in =
-        saturating_mul((std::max)(uint64_t{64}, estimated_root_bytes_u64(node)), 16ULL);
+        saturating_mul_u64((std::max)(uint64_t{64}, estimated_root_bytes_u64(node)), 16ULL);
     ext_root_bytes = (std::min)(ext_root_bytes, max_reasonable_in);
     return ext_root_bytes > 0 ? ext_root_bytes : estimated_root_bytes_u64(node);
 }
@@ -2757,10 +2727,10 @@ double estimate_root_imbalance_and_launch_ns(const FuncNode &node,
 
     double wave_imbalance_ns = 0.0;
     if (!tiny_serial_table) {
-        const uint64_t waves = ceil_div(trips, target_parallel_units);
+        const uint64_t waves = ceil_div_u64(trips, target_parallel_units);
         const double utilization =
             static_cast<double>(trips) /
-            static_cast<double>((std::max)(uint64_t{1}, saturating_mul(waves, target_parallel_units)));
+            static_cast<double>((std::max)(uint64_t{1}, saturating_mul_u64(waves, target_parallel_units)));
         wave_imbalance_ns = ideal_func_ns * ((1.0 / (std::max)(1e-4, utilization)) - 1.0);
     }
 

@@ -2,6 +2,7 @@
 
 #include "Fusion.h"
 #include "RecomputeOrStore.h"
+#include "SaturatingMath.h"
 
 #include "ASLog.h"
 
@@ -28,17 +29,6 @@ namespace {
 
 constexpr int64_t kMaxSaneDimExtent = (int64_t(1) << 24);
 constexpr int64_t kMaxScopeI32 = (int64_t(1) << 29);
-
-int64_t saturating_mul_i64(int64_t a, int64_t b) {
-    if (a <= 0 || b <= 0) {
-        return 0;
-    }
-    constexpr int64_t kMax = std::numeric_limits<int64_t>::max() / 2;
-    if (a > kMax / b) {
-        return kMax;
-    }
-    return a * b;
-}
 
 Expr clamp_i32_expr(int64_t v) {
     int64_t c = std::clamp(v, -kMaxScopeI32, kMaxScopeI32);
@@ -1031,11 +1021,11 @@ void propagate_root_bounds_backward(const std::vector<std::string> &order,
             node.root_bounds[d] = resolve_func_dim_bound(
                 fn, node.is_output, d, dims, dtune, param_scope,
                 req_box_ptr, update_provided_box, creq_box_ptr, const_update_box);
-            pts = saturating_mul_i64(pts, std::max<int64_t>(1, node.root_bounds[d].extent_est));
+            pts = saturating_mul_i64_half_max(pts, std::max<int64_t>(1, node.root_bounds[d].extent_est));
         }
         node.estimated_root_points = std::max<int64_t>(1, pts);
         node.estimated_root_bytes = std::max<int64_t>(
-            node.bytes_per_point, saturating_mul_i64(node.estimated_root_points, node.bytes_per_point));
+            node.bytes_per_point, saturating_mul_i64_half_max(node.estimated_root_points, node.bytes_per_point));
 
         Scope<Interval> pure_scope;
         Scope<Interval> const_pure_scope;
@@ -1905,7 +1895,7 @@ FuncGraphInfo analyze_program_graph(const Pipeline &pipeline,
                 // and IR live-range SSA vector count (distinct Let bindings + distinct load sites + outputs).
                 int64_t pure_par = 1;
                 for (const DimBound &pdb : sa.pure_dims) {
-                    pure_par = saturating_mul_i64(pure_par, std::max<int64_t>(1, pdb.extent_est));
+                    pure_par = saturating_mul_i64_half_max(pure_par, std::max<int64_t>(1, pdb.extent_est));
                 }
                 sa.pure_parallelism_est = std::max<int64_t>(1, pure_par);
 

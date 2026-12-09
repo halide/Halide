@@ -4,6 +4,7 @@
 #include "GuardSynthesizer.h"
 #include "HardwareModel.h"
 #include "Reduction.h"
+#include "SaturatingMath.h"
 #include "ScheduleState.h"
 #include "TensorTiler.h"
 #include "Tiling.h"
@@ -973,9 +974,7 @@ RVarFusionCandidate find_rvar_fusion_candidate(const PlacementState &state,
         }
         if (lcp[k].is_rvar && !lcp[k].origin_rvar.empty()) {
             const uint64_t tc = static_cast<uint64_t>((std::max)(int64_t{1}, lcp[k].trip_count_est));
-            rvar_trips = (rvar_trips > (std::numeric_limits<uint64_t>::max)() / tc) ?
-                             (std::numeric_limits<uint64_t>::max)() :
-                             (rvar_trips * tc);
+            rvar_trips = saturating_mul_u64(rvar_trips, tc);
             rvar_cands.push_back({k, rvar_trips});
         }
     }
@@ -2266,10 +2265,7 @@ void place_producer_on_cpu_lattice(PlacementState &state,
                                   work_conserving_multistage;
 
     const uint64_t root_bytes_u64 = static_cast<uint64_t>((std::max)(int64_t{1}, node.estimated_root_bytes));
-    const uint64_t total_tiled_bytes =
-        (n_host_tasks > (std::numeric_limits<uint64_t>::max)() / (std::max)(uint64_t{1}, outer_box_bytes)) ?
-            (std::numeric_limits<uint64_t>::max)() :
-            (n_host_tasks * outer_box_bytes);
+    const uint64_t total_tiled_bytes = saturating_mul_u64(n_host_tasks, outer_box_bytes);
     const double tiled_to_root_ratio =
         static_cast<double>(total_tiled_bytes) / static_cast<double>((std::max)(uint64_t{1}, root_bytes_u64));
     const bool coarse_recompute_excess =
@@ -3482,9 +3478,7 @@ void apply_placement_and_storage(ScheduleTree &tree,
                         seen_scan = true;
                     }
                     const int64_t ext = (std::max)(int64_t{1}, sl.total_extent_est);
-                    outer_pure_ext = (outer_pure_ext <= std::numeric_limits<int64_t>::max() / ext) ?
-                                         (outer_pure_ext * ext) :
-                                         std::numeric_limits<int64_t>::max();
+                    outer_pure_ext = saturating_mul_i64(outer_pure_ext, ext);
                 }
                 if (!scan_var.empty()) {
                     break;

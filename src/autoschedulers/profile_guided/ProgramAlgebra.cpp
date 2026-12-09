@@ -1,5 +1,7 @@
 #include "ProgramAlgebra.h"
 
+#include "SaturatingMath.h"
+
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -15,14 +17,6 @@ namespace Autoscheduler {
 namespace ProfileGuided {
 
 namespace {
-
-int64_t sat_mul_i64(int64_t a, int64_t b) {
-    if (a <= 0 || b <= 0) {
-        return 0;
-    }
-    constexpr int64_t kMax = std::numeric_limits<int64_t>::max() / 2;
-    return (a > kMax / b) ? kMax : (a * b);
-}
 
 int64_t floor_div_i64(int64_t num, int64_t den) {
     if (den <= 0) {
@@ -884,7 +878,7 @@ AccessRelation AccessRelation::compose(const AccessRelation &u_to_v,
     out.consumer_pure_dims = v_to_w.consumer_pure_dims;
     out.consumer_rvars = v_to_w.consumer_rvars;
     out.call_site_count = static_cast<int>(
-        std::min<int64_t>(1 << 20, sat_mul_i64(u_to_v.call_site_count, v_to_w.call_site_count)));
+        std::min<int64_t>(1 << 20, saturating_mul_i64_half_max(u_to_v.call_site_count, v_to_w.call_site_count)));
     out.dims.resize(static_cast<size_t>(out.producer_dims));
 
     for (int d = 0; d < out.producer_dims && d < static_cast<int>(u_to_v.dims.size()); ++d) {
@@ -923,7 +917,7 @@ AccessRelation AccessRelation::compose(const AccessRelation &u_to_v,
             dc.min_offset = du.min_offset;
             dc.max_offset = du.max_offset;
             dc.distinct_exprs = static_cast<int>(
-                std::min<int64_t>(1024, sat_mul_i64(du.distinct_exprs, v_to_w.call_site_count)));
+                std::min<int64_t>(1024, saturating_mul_i64_half_max(du.distinct_exprs, v_to_w.call_site_count)));
             continue;
         }
 
@@ -950,7 +944,7 @@ AccessRelation AccessRelation::compose(const AccessRelation &u_to_v,
                 dc.max_offset = dv.max_offset;
                 const int64_t span_u = std::max<int64_t>(1, du.stencil_span());
                 dc.distinct_exprs = static_cast<int>(
-                    std::min<int64_t>(1024, sat_mul_i64(span_u, dv.distinct_exprs)));
+                    std::min<int64_t>(1024, saturating_mul_i64_half_max(span_u, dv.distinct_exprs)));
                 continue;
             }
 
@@ -1068,7 +1062,7 @@ int64_t AccessRelation::evaluated_points_per_consumer_point(
             dim_pts = std::min<int64_t>(ext, std::max<int64_t>(1, dr.distinct_exprs));
             break;
         }
-        pts = sat_mul_i64(pts, dim_pts);
+        pts = saturating_mul_i64_half_max(pts, dim_pts);
     }
     return pts;
 }

@@ -1,6 +1,7 @@
 #include "Helpers.h"
 
 #include "HardwareModel.h"
+#include "SaturatingMath.h"
 
 #include <algorithm>
 #include <cmath>
@@ -1672,17 +1673,9 @@ std::vector<int64_t> compute_exact_producer_box_extents(
 uint64_t compute_box_bytes(const FuncNode &producer, const std::vector<int64_t> &box_extents) {
     uint64_t pts = 1ULL;
     for (int64_t e : box_extents) {
-        uint64_t u_ext = static_cast<uint64_t>((std::max)(int64_t{1}, e));
-        if (pts > std::numeric_limits<uint64_t>::max() / u_ext) {
-            return std::numeric_limits<uint64_t>::max();
-        }
-        pts *= u_ext;
+        pts = saturating_mul_u64(pts, static_cast<uint64_t>((std::max)(int64_t{1}, e)));
     }
-    uint64_t bpp = static_cast<uint64_t>((std::max)(1, producer.bytes_per_point));
-    if (pts > std::numeric_limits<uint64_t>::max() / bpp) {
-        return std::numeric_limits<uint64_t>::max();
-    }
-    return pts * bpp;
+    return saturating_mul_u64(pts, static_cast<uint64_t>((std::max)(1, producer.bytes_per_point)));
 }
 
 // Invariant 8 (Hardware-Parametric Warp-Lane Mapping) — Backend Capability Guard.

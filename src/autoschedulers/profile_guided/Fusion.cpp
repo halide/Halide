@@ -2,6 +2,7 @@
 
 #include "HardwareModel.h"
 #include "Helpers.h"
+#include "SaturatingMath.h"
 
 #include <algorithm>
 #include <cmath>
@@ -18,16 +19,6 @@ namespace ProfileGuided {
 
 namespace {
 
-int64_t sat_mul_i64(int64_t a, int64_t b) {
-    if (a <= 0 || b <= 0) {
-        return 0;
-    }
-    if (a > (std::numeric_limits<int64_t>::max)() / b) {
-        return (std::numeric_limits<int64_t>::max)();
-    }
-    return a * b;
-}
-
 // Checks whether a pyramid node (`pyramid_octave >= 1`) has outer independent slice dimensions
 // (`d >= 2`, e.g., `(z, c)` in a 4D cost volume) whose per-slice working set fits in per-core L2,
 // allowing all octaves to fuse inside an unsplit spatial `(x, y)` loop without `TrimNoOps` blowup.
@@ -40,7 +31,7 @@ bool is_slice_parallel_pyramid_node(const FuncGraphInfo &dag,
     }
     int64_t slice_vol = 1;
     for (size_t d = 2; d < node.root_bounds.size(); ++d) {
-        slice_vol = sat_mul_i64(slice_vol, (std::max)(int64_t{1}, node.root_bounds[d].extent_est));
+        slice_vol = saturating_mul_i64(slice_vol, (std::max)(int64_t{1}, node.root_bounds[d].extent_est));
     }
     if (slice_vol < (std::max)(4, eff_threads / 2)) {
         return false;
@@ -361,11 +352,11 @@ void solve_fusion_cuts(const Target &target,
                 const int64_t tile_h = (32 + max_upsample_decim - 1) / (std::max)(1, max_upsample_decim) + 4;
                 int64_t extra_planes = 1;
                 for (size_t d = 2; d < node.root_bounds.size(); ++d) {
-                    extra_planes = sat_mul_i64(extra_planes, (std::max)(int64_t{1}, node.root_bounds[d].extent_est));
+                    extra_planes = saturating_mul_i64(extra_planes, (std::max)(int64_t{1}, node.root_bounds[d].extent_est));
                 }
                 const uint64_t my_sh_bytes = static_cast<uint64_t>(
-                    sat_mul_i64(sat_mul_i64(tile_w, tile_h),
-                                sat_mul_i64(extra_planes, (std::max)(1, node.bytes_per_point))));
+                    saturating_mul_i64(saturating_mul_i64(tile_w, tile_h),
+                                       saturating_mul_i64(extra_planes, (std::max)(1, node.bytes_per_point))));
                 if ((node.pyramid_octave - downstream_min_oct) < 2 &&
                     downstream_sh + my_sh_bytes <= gpu_shared_cap &&
                     node.estimated_root_bytes >= tuning.func_graph.multiscale_min_cut_bytes) {
@@ -422,7 +413,7 @@ void solve_fusion_cuts(const Target &target,
                 if (!sa.is_pure && !sa.rvars.empty()) {
                     int64_t rtot = 1;
                     for (const DimBound &rv : sa.rvars) {
-                        rtot = sat_mul_i64(rtot, (std::max)(int64_t{1}, rv.extent_est));
+                        rtot = saturating_mul_i64(rtot, (std::max)(int64_t{1}, rv.extent_est));
                     }
                     max_rdom = (std::max)(max_rdom, rtot);
                 }
@@ -501,10 +492,10 @@ void solve_fusion_cuts(const Target &target,
                     }
                     int64_t extra = 1;
                     for (size_t d = 2; d < mn.root_bounds.size(); ++d) {
-                        extra = sat_mul_i64(extra, (std::max)(int64_t{1}, mn.root_bounds[d].extent_est));
+                        extra = saturating_mul_i64(extra, (std::max)(int64_t{1}, mn.root_bounds[d].extent_est));
                     }
                     const uint64_t est_tile_bytes = static_cast<uint64_t>(
-                        sat_mul_i64(36 * 20, sat_mul_i64(extra, (std::max)(1, mn.bytes_per_point))));
+                        saturating_mul_i64(36 * 20, saturating_mul_i64(extra, (std::max)(1, mn.bytes_per_point))));
                     for (int s = m_idx; s <= death && s < num_nodes; ++s) {
                         live_sh[static_cast<size_t>(s)] += est_tile_bytes;
                     }
