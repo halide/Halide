@@ -120,12 +120,7 @@ enum class SurrogateMode {
     Hybrid = 3,        // RooflineMax + PairwiseRank + per-stage 4D Matern-5/2 GP (Expected Improvement)
 };
 
-enum class SearchEngine {
-    Groups = 0,  // Measurement-driven Group-and-Measure (isolated group timing, tactical merges, CEGAR)
-};
-
 struct SearchTuningConfig {
-    SearchEngine engine = SearchEngine::Groups;
     int profiler_sleep_us = 200;
     double llc_scrub_multiplier = 1.5;
 

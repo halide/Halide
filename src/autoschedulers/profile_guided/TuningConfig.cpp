@@ -33,27 +33,6 @@ bool json_read_nonneg_double(const std::map<std::string, JsonValue> &obj,
     return true;
 }
 
-// Parses a `search.engine` JSON value into `SearchEngine`, raising `user_error` on unknown strings.
-SearchEngine parse_search_engine(const JsonValue &se) {
-    user_assert(se.type == JsonType::String) << kLabel << ": 'search.engine' must be a string\n";
-    const std::string &sv = se.str_val;
-    if (sv == "groups") {
-        return SearchEngine::Groups;
-    }
-    if (sv == "legacy") {
-        aslog(1) << "ProfileGuided: search.engine='legacy' has been retired; using 'groups'.\n";
-        return SearchEngine::Groups;
-    }
-    user_error << kLabel << ": unknown search.engine '" << sv
-               << "' (expected 'groups')\n";
-    return SearchEngine::Groups;
-}
-
-const char *search_engine_to_string(SearchEngine eng) {
-    (void)eng;
-    return "groups";
-}
-
 // Parses a `search.surrogate_mode` JSON value into `SurrogateMode`, raising `user_error` on unknown strings.
 SurrogateMode parse_surrogate_mode(const JsonValue &sm) {
     user_assert(sm.type == JsonType::String) << kLabel << ": 'search.surrogate_mode' must be a string\n";
@@ -90,16 +69,14 @@ const char *surrogate_mode_to_string(SurrogateMode mode) {
     return "hybrid";
 }
 
-// Applies optional `"func_graph"` (or legacy `"dag"`) JSON overrides into `*out`.
-void parse_func_graph_tuning(const std::map<std::string, JsonValue> &fg,
-                             const char *sec_name,
-                             FuncGraphTuningConfig *out) {
+// Applies optional `"func_graph"` JSON overrides into `*out`.
+void parse_func_graph_tuning(const std::map<std::string, JsonValue> &fg, FuncGraphTuningConfig *out) {
+    const char *sec_name = "func_graph";
     json_read_int(fg, sec_name, "default_spatial_extent", 1, &out->default_spatial_extent, kLabel);
     json_read_int(fg, sec_name, "default_channel_extent", 1, &out->default_channel_extent, kLabel);
     json_read_int(fg, sec_name, "default_batch_extent", 1, &out->default_batch_extent, kLabel);
     json_read_int(fg, sec_name, "default_high_dim_extent", 1, &out->default_high_dim_extent, kLabel);
     json_read_int(fg, sec_name, "small_let_unfold_max_nodes", 1, &out->small_let_unfold_max_nodes, kLabel);
-    json_read_int(fg, sec_name, "value_bounds_max_dag_nodes", 1, &out->value_bounds_max_func_graph_nodes, kLabel);
     json_read_int(fg, sec_name, "value_bounds_max_func_graph_nodes", 1, &out->value_bounds_max_func_graph_nodes, kLabel);
     json_read_int(fg, sec_name, "large_reduction_min_rdom_extent", 1, &out->large_reduction_min_rdom_extent, kLabel);
     json_read_int(fg, sec_name, "multiscale_min_pyramid_depth", 1, &out->multiscale_min_pyramid_depth, kLabel);
@@ -107,7 +84,6 @@ void parse_func_graph_tuning(const std::map<std::string, JsonValue> &fg,
     json_read_nonneg_double(fg, sec_name, "multiscale_l2_fit_fraction", &out->multiscale_l2_fit_fraction);
     json_read_int(fg, sec_name, "tiny_invariant_table_max_points", 0, &out->tiny_invariant_table_max_points, kLabel);
     json_read_int(fg, sec_name, "tiny_table_consumer_ratio", 1, &out->tiny_table_consumer_ratio, kLabel);
-    json_read_int(fg, sec_name, "large_dag_node_threshold", 1, &out->large_func_graph_node_threshold, kLabel);
     json_read_int(fg, sec_name, "large_func_graph_node_threshold", 1, &out->large_func_graph_node_threshold, kLabel);
     json_read_int(fg, sec_name, "shared_helper_inline_max_ops", 0, &out->shared_helper_inline_max_ops, kLabel);
     json_read_int(fg, sec_name, "max_phase_lcm_period", 1, &out->max_phase_lcm_period, kLabel);
@@ -205,9 +181,6 @@ void parse_pruner_tuning(const std::map<std::string, JsonValue> &pr, PrunerTunin
 
 // Applies optional `"search"` JSON overrides into `*out`.
 void parse_search_tuning(const std::map<std::string, JsonValue> &sr, SearchTuningConfig *out) {
-    if (auto it = sr.find("engine"); it != sr.end()) {
-        out->engine = parse_search_engine(it->second);
-    }
     json_read_int(sr, "search", "profiler_sleep_us", 10, &out->profiler_sleep_us, kLabel);
     json_read_nonneg_double(sr, "search", "llc_scrub_multiplier", &out->llc_scrub_multiplier);
 
@@ -232,8 +205,28 @@ void parse_search_tuning(const std::map<std::string, JsonValue> &sr, SearchTunin
     json_read_positive_double(sr, "search", "gpu_timing_min_sec", &out->gpu_timing_min_sec, kLabel);
     json_read_int(sr, "search", "parallel_compile_workers", 0, &out->parallel_compile_workers, kLabel);
     json_read_bool(sr, "search", "enable_isolated_subgraph_eval", &out->enable_isolated_subgraph_eval, kLabel);
-    json_read_int(sr, "search", "isolated_subgraph_min_dag_nodes", 1, &out->isolated_subgraph_min_func_graph_nodes, kLabel);
     json_read_int(sr, "search", "isolated_subgraph_min_func_graph_nodes", 1, &out->isolated_subgraph_min_func_graph_nodes, kLabel);
+}
+
+// Logs keys in `root` that `TuningConfig::to_json()` never emits; they are ignored.
+void log_unknown_keys(const std::map<std::string, JsonValue> &root) {
+    static const JsonValue schema = JsonParser(TuningConfig{}.to_json(), kLabel).parse_root_object();
+    for (const auto &[section, value] : root) {
+        auto known = schema.object_val.find(section);
+        if (known == schema.object_val.end()) {
+            aslog(1) << "ProfileGuided: ignoring unknown " << kLabel << " section '" << section << "'\n";
+            continue;
+        }
+        if (value.type != JsonType::Object) {
+            continue;
+        }
+        for (const auto &kv : value.object_val) {
+            if (known->second.object_val.count(kv.first) == 0) {
+                aslog(1) << "ProfileGuided: ignoring unknown " << kLabel << " key '" << section << "."
+                         << kv.first << "'\n";
+            }
+        }
+    }
 }
 
 }  // namespace
@@ -256,11 +249,9 @@ TuningConfig TuningConfig::parse_json(const std::string &json_str) {
     const auto &root = root_val.object_val;
 
     TuningConfig cfg;
-    if (const auto *dag = json_find_object(root, "dag", kLabel)) {
-        parse_func_graph_tuning(*dag, "dag", &cfg.func_graph);
-    }
+    log_unknown_keys(root);
     if (const auto *fg = json_find_object(root, "func_graph", kLabel)) {
-        parse_func_graph_tuning(*fg, "func_graph", &cfg.func_graph);
+        parse_func_graph_tuning(*fg, &cfg.func_graph);
     }
     if (const auto *gr = json_find_object(root, "grammar", kLabel)) {
         parse_grammar_tuning(*gr, &cfg.grammar);
@@ -369,7 +360,6 @@ std::string TuningConfig::to_json() const {
         << "    \"tiny_serial_table_max_points\": " << pruner.tiny_serial_table_max_points << "\n"
         << "  },\n"
         << "  \"search\": {\n"
-        << "    \"engine\": \"" << search_engine_to_string(search.engine) << "\",\n"
         << "    \"profiler_sleep_us\": " << search.profiler_sleep_us << ",\n"
         << "    \"llc_scrub_multiplier\": " << format_json_double(search.llc_scrub_multiplier) << ",\n"
         << "    \"cegar_low_utilization_ratio\": " << format_json_double(search.cegar_low_utilization_ratio) << ",\n"

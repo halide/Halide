@@ -87,7 +87,6 @@ add_halide_library(
 | Key                  | Default                                      | Description                                                                                                                |
 | :------------------- | :------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------- |
 | `mode`               | `auto`                                       | `auto`, `full` (from scratch), `partial` (lock user-scheduled anchors), `refine` (recursive monotonic tuning), `retarget`. |
-| `engine`             | `groups`                                     | Search engine (`groups`; `legacy` accepted as a deprecated alias; matches `search.engine` in JSON).                        |
 | `hw_profile`         | Auto-probed                                  | Path to explicit `HardwareProfile` JSON file.                                                                              |
 | `config`             | [`default_config.json`](default_config.json) | Optional `TuningConfig` JSON file overriding `func_graph`, `grammar`, `pruner`, and `search` thresholds.                   |
 | `schedule_in`        | *(empty)*                                    | Optional canonical `ScheduleTree` JSON file to replay directly (`<1 ms`) or seed `partial`/`refine`/`retarget` modes.      |

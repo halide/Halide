@@ -104,9 +104,8 @@ add_halide_library(
 | Parameter             | Default                          | Purpose                                                                                              |
 | :-------------------- | :------------------------------- | :--------------------------------------------------------------------------------------------------- |
 | `mode`                | `auto`                           | `auto`, `full`, `partial` (lock user anchors), `refine` (recursive tuning), or `retarget`.           |
-| `engine`              | `groups`                         | Search engine (`groups`; `legacy` accepted as a deprecated alias, matching `search.engine` in JSON). |
 | `hw_profile`          | Auto-probed host / target        | Path to JSON hardware specification (`HardwareProfile`).                                             |
-| `config`              | `default_config.json`            | Optional `TuningConfig` JSON file overriding `func_graph`, `grammar`, `pruner`, & `search` settings. |
+| `config`              | `default_config.json`            | Optional `TuningConfig` JSON file overriding `func_graph`, `grammar`, `pruner`, & `search` settings (unknown keys are logged and ignored). |
 | `schedule_in`         | Empty                            | Optional `ScheduleTree` JSON file to replay directly (`<1 ms`) or seed `partial`/`refine` modes.     |
 | `schedule_out`        | Empty                            | Optional output path to persist the winning canonical `ScheduleTree` JSON alongside `.schedule.h`.   |
 | `budget_sec`          | `60`                             | Hard wall-clock ceiling (seconds) for the entire autoscheduling pass.                                |
@@ -632,7 +631,7 @@ capabilities:
   never left idle clocks (Spearman rank correlation with ground truth -0.06;
   0.93 with the benchmark loop). A search can only be as good as its objective.
 
-### Decision 12: Group-and-Measure Search (`search.engine = "groups"`)
+### Decision 12: Group-and-Measure Search
 
 - **Problem**: the remaining gaps to handwritten schedules are structural. The
   candidate layer emits whole-subgraph templates (a dominance-lattice level ×
@@ -644,10 +643,8 @@ capabilities:
   stage). Measuring is also too expensive: 5–28 s whole-pipeline compiles leave
   5–40 measurements per 30 s on exactly the deep pipelines with the largest
   gaps.
-- **Choice**: drive production search exclusively through
-  `search.engine = "groups"` (`autoscheduler.engine=groups`; `"legacy"` is
-  retired and accepted as a backward-compatible alias). In `"groups"` mode, the
-  **fusion group** is the unit of search: one `Func` realized at root (its sink)
+- **Choice**: drive production search exclusively through Group-and-Measure:
+  the **fusion group** is the unit of search: one `Func` realized at root (its sink)
   plus everything computed inside its loop nest; inlined `Func`s join every
   group that reads them (`partition_into_groups`). Pipeline cost is the sum of
   isolated group times (`measure_grouping`, with $O(1)$ pre-lowering structural
@@ -1322,7 +1319,7 @@ ______________________________________________________________________
 
 | Module                                   | Source Files                                                                                                                                                                                                                                                                            | Responsibilities                                                                                                                                                                                                                                                                                                                                                                                 |
 | :--------------------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **1. Plugin & Options**                  | `ProfileGuided.cpp`, `Options.h/.cpp`, `DecisionLog.h/.cpp`, `TuningConfig.h/.cpp`, `default_config.json`                                                                                                                                                                               | Registers `ProfileGuided` via `REGISTER_AUTOSCHEDULER(ProfileGuided)`; parses `AutoschedulerParams::extra` (`mode`, `engine=groups`, `schedule_in`/`schedule_out`/`report_out`), externalized JSON tuning (`autoscheduler.config`), and emits tiered `ASLog(1\|2)` and structured JSON decision reports.                                                                                         |
+| **1. Plugin & Options**                  | `ProfileGuided.cpp`, `Options.h/.cpp`, `DecisionLog.h/.cpp`, `TuningConfig.h/.cpp`, `default_config.json`                                                                                                                                                                               | Registers `ProfileGuided` via `REGISTER_AUTOSCHEDULER(ProfileGuided)`; parses `AutoschedulerParams::extra` (`mode`, `schedule_in`/`schedule_out`/`report_out`), externalized JSON tuning (`autoscheduler.config`), and emits tiered `ASLog(1\|2)` and structured JSON decision reports.                                                                                         |
 | **2. Hardware Model & Prober**           | `HardwareProfile.h/.cpp`, `HardwareModel.h/.cpp`, `JsonParser.h/.cpp`                                                                                                                                                                                                                   | Host auto-prober + declarative `HardwareCapabilities` (`ComputeUnitSpec` for SIMD, `dotprod`, `SME2`, `CUDA WMMA`, `x86 AMX`, `Metal simdgroup_matrix`; `AsyncCopySpec`; atomics), N-tier `MemoryHierarchy` (`Reg -> TileReg -> Stack/L1D/GPUShared -> L2 -> SLC/LLC -> DRAM`), and `CostModelParams` (decoupling `measured_dram_bw_gbps` from priors).                                          |
 | **3. Program Algebra & Fusion**          | `ProgramAlgebra.h/.cpp`, `Analyzer.h/.cpp`, `Fusion.h/.cpp`, `RecomputeOrStore.h/.cpp`, `TraceAnalyzer.h/.cpp`                                                                                                                                                                          | Target-free `StageAlgebra` (`IRMatcher`, `find_intrinsics`, `is_monotonic`, `solve_expression`, `prove_associativity`) and composable `AccessRelation` (`compose`/`unify`), pure `analyze_program_graph` separated from `partition_for_hardware`, `BoundsOracle` AST firewall, `Fusion` Roofline partitioning, `RecomputeOrStore`, and proxy tracing.                                            |
 | **3b. Work & Group-and-Measure**         | `WorkModel.h/.cpp`, `GroupEval.h/.cpp`                                                                                                                                                                                                                                                  | Schedule-independent work, I/O and gather selectivity; fusion-group partitioning, startup `sustained_dram_bandwidth_gbps` / `sustained_stencil_gops` / `intermediate_alloc_ns_per_byte` / `gpu_kernel_launch_ns` probes, isolated group timing (`measure_group_profile_metrics`), and `work` / `time` / `group_additivity` experiments.                                                          |

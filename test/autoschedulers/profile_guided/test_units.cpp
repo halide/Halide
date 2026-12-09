@@ -147,7 +147,7 @@ bool test_sha256_and_json() {
     PGAS_CHECK(rt_cfg.grammar.max_inlined_ast_ops == 64);
 
     const std::string override_json = R"({
-        "dag": { "multiscale_min_pyramid_depth": 4 },
+        "func_graph": { "multiscale_min_pyramid_depth": 4 },
         "grammar": { "max_inlined_ast_ops": 80, "max_splits_per_axis": 8 },
         "pruner": { "l1d_utilization_cap": 0.80 },
         "search": { "nnls_ridge_lambda": 2.5, "cegar_low_utilization_ratio": 0.60 }
@@ -3510,7 +3510,7 @@ bool test_macos_metal_profile_and_memory_limit() {
     PGAS_CHECK(rt.gpu.unified_memory);
     PGAS_CHECK(rt.gpu.dynamic_caching);
 
-    // Verify new `"func_graph"` key and field names parse alongside legacy `"dag"`.
+    // Verify the `"func_graph"` section and its node-count field names parse.
     const TuningConfig fg_cfg = TuningConfig::parse_json(R"({
         "func_graph": {
             "value_bounds_max_func_graph_nodes": 60,
@@ -3867,24 +3867,12 @@ bool test_m5_cpu_contraction_scatter_and_sme2() {
     return true;
 }
 
-bool test_group_search_engine_and_gpu_additivity() {
-    // 1. Config & Options parsing for `search.engine` ("groups", with retired "legacy" alias) +
-    //    backward-compatible ignoring of retired skew/phase3 JSON keys.
+bool test_group_search_and_gpu_additivity() {
+    // 1. Unknown TuningConfig JSON keys (e.g. retired skew/phase3 knobs) are logged and ignored.
     {
-        PGAS_CHECK(TuningConfig{}.search.engine == SearchEngine::Groups);
         const TuningConfig gcfg = TuningConfig::parse_json(
-            R"({"search": {"engine": "legacy", "skew_max_subgraphs": 32, "phase3_reserve_fraction": 0.4}})");
-        PGAS_CHECK(gcfg.search.engine == SearchEngine::Groups);
-        const TuningConfig rt = TuningConfig::parse_json(gcfg.to_json());
-        PGAS_CHECK(rt.search.engine == SearchEngine::Groups);
-
-        AutoschedulerParams p_leg("ProfileGuided", {{"engine", "legacy"}});
-        AutoschedulerParams p_grp("ProfileGuided", {{"engine", "groups"}});
-        const Options o_leg = Options::parse(p_leg);
-        const Options o_grp = Options::parse(p_grp);
-        PGAS_CHECK(o_leg.tuning.search.engine == SearchEngine::Groups);
-        PGAS_CHECK(o_grp.tuning.search.engine == SearchEngine::Groups);
-        PGAS_CHECK(o_leg.canonical_cache_string() == o_grp.canonical_cache_string());
+            R"({"search": {"skew_max_subgraphs": 32, "phase3_reserve_fraction": 0.4}})");
+        PGAS_CHECK(gcfg.to_json() == TuningConfig{}.to_json());
     }
 
     const Target host_t = get_host_target();
@@ -3972,7 +3960,7 @@ bool test_group_search_engine_and_gpu_additivity() {
         PGAS_CHECK(saw_zc_hoist);
     }
 
-    // 3. End-to-end `SearchEngine::Groups` run + `measure_group_profile_metrics` attribution.
+    // 3. End-to-end group search run + `measure_group_profile_metrics` attribution.
     {
         Var x("x"), y("y");
         Func a("gs_a"), b("gs_b"), out("gs_out");
@@ -3987,7 +3975,6 @@ bool test_group_search_engine_and_gpu_additivity() {
         opts.sandbox_mode = SandboxMode::InProcess;
         opts.budget_sec = 8.0;
         opts.num_candidates = 6;
-        opts.tuning.search.engine = SearchEngine::Groups;
         opts.tuning.search.timing_min_sec = 0.01;
         BudgetTimer timer(opts.budget_sec);
         DecisionLog dlog;
@@ -4836,7 +4823,7 @@ int main() {
         if (!test_m5_cpu_contraction_scatter_and_sme2()) {
             return 1;
         }
-        if (!test_group_search_engine_and_gpu_additivity()) {
+        if (!test_group_search_and_gpu_additivity()) {
             return 1;
         }
         if (!test_program_algebra_and_composition()) {
