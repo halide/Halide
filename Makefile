@@ -1576,7 +1576,9 @@ PGAS_INTERNAL_TEST_SRCS = \
 	$(SRC_DIR)/autoschedulers/profile_guided/EquivalenceVerifier.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/Fusion.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/GroupEval.cpp \
+	$(SRC_DIR)/autoschedulers/profile_guided/GroupExperiments.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/GuardSynthesizer.cpp \
+	$(SRC_DIR)/autoschedulers/profile_guided/HardwareCalibration.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/HardwareModel.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/HardwareProfile.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/Helpers.cpp \

@@ -13,7 +13,9 @@ add_autoscheduler(
     EquivalenceVerifier.cpp
     Fusion.cpp
     GroupEval.cpp
+    GroupExperiments.cpp
     GuardSynthesizer.cpp
+    HardwareCalibration.cpp
     HardwareModel.cpp
     HardwareProfile.cpp
     Helpers.cpp

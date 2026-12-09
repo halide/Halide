@@ -22,15 +22,36 @@ namespace Internal {
 namespace Autoscheduler {
 namespace ProfileGuided {
 
+// Inputs shared by all tactics. Construct with `{dag, trace, target, hw_model, tuning}` and add
+// the optional profile-driven inputs with the `with_*` setters.
 struct TacticalContext {
     const FuncGraphInfo &dag;
     const TraceReport *trace = nullptr;
     const Target &target;
     const HardwareModel &hw_model;
     const TuningConfig &tuning;
+    // Measured per-Func metrics of `base_tree`; BottleneckRefinement ranks bottlenecks from it.
     const std::map<std::string, FuncProfileMetrics> *telemetry = nullptr;
+    // Fallback root schedule that outward-hoisting moves copy a Func's spec from.
     const ScheduleTree *baseline_tree = nullptr;
+    // Explicit bottleneck Func indices; overrides ranking `telemetry` when set.
     const std::vector<int> *bottleneck_indices = nullptr;
+
+    TacticalContext with_telemetry(const std::map<std::string, FuncProfileMetrics> *t) const {
+        TacticalContext c = *this;
+        c.telemetry = t;
+        return c;
+    }
+    TacticalContext with_baseline(const ScheduleTree *b) const {
+        TacticalContext c = *this;
+        c.baseline_tree = b;
+        return c;
+    }
+    TacticalContext with_bottlenecks(const std::vector<int> *b) const {
+        TacticalContext c = *this;
+        c.bottleneck_indices = b;
+        return c;
+    }
 };
 
 struct ScheduleMove {
@@ -65,7 +86,7 @@ public:
                                                 const ScheduleTree &base_tree) const;
 
     // Proposes deduplicated, legalized `ScheduleMove`s across all registered tactics,
-    // ranked ascending by `estimated_delta_ns` (most negative = largest estimated speedup first).
+    // ranked ascending by `estimated_delta_ns` (most negative = highest priority first).
     std::vector<ScheduleMove> propose_moves(const TacticalContext &ctx,
                                             const ScheduleTree &base_tree) const;
 
@@ -73,25 +94,19 @@ public:
     std::vector<ScheduleTree> propose_candidates(const TacticalContext &ctx,
                                                  const ScheduleTree &base_tree) const;
 
-    // Structural fusion-group & macro-tactic registry (used for group merging & seeding).
+    // GroupMerge, GatherSplitCone, SlicePyramidHoist, ContractionMicroKernel,
+    // ScatterPrivatization, and BottleneckRefinement. Seeds Phase 2 candidate pools
+    // (`enumerate_subgraph_candidates`) and drives the Phase 4 group-merge passes.
+    // BottleneckRefinement proposes nothing without telemetry or bottleneck indices.
     static const TacticRegistry &default_registry();
 
-    // Bottleneck-directed CEGAR & local neighborhood tactic registry (used for Phase 4 refinement).
+    // FuseSiblings, SynthesizeGuards, and BottleneckRefinement: the Phase 4 CEGAR neighborhood
+    // around the current best schedule.
     static const TacticRegistry &cegar_registry();
 
 private:
     std::vector<std::unique_ptr<ScheduleTactic>> tactics_;
 };
-
-// Built-in Level-B Macro-Tactic factories:
-std::unique_ptr<ScheduleTactic> make_group_merge_tactic();
-std::unique_ptr<ScheduleTactic> make_gather_split_cone_tactic();
-std::unique_ptr<ScheduleTactic> make_slice_pyramid_hoist_tactic();
-std::unique_ptr<ScheduleTactic> make_contraction_micro_kernel_tactic();
-std::unique_ptr<ScheduleTactic> make_scatter_privatization_tactic();
-std::unique_ptr<ScheduleTactic> make_bottleneck_refinement_tactic();
-std::unique_ptr<ScheduleTactic> make_sibling_fusion_tactic();
-std::unique_ptr<ScheduleTactic> make_guard_synthesis_tactic();
 
 }  // namespace ProfileGuided
 }  // namespace Autoscheduler

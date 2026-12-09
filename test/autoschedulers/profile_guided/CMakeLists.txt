@@ -69,7 +69,9 @@ set(PGAS_INTERNAL_SOURCES
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/EquivalenceVerifier.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Fusion.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/GroupEval.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/GroupExperiments.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/GuardSynthesizer.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/HardwareCalibration.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/HardwareModel.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/HardwareProfile.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Helpers.cpp

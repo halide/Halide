@@ -3,6 +3,8 @@
 #include "DecisionLog.h"
 #include "Fusion.h"
 #include "GroupEval.h"
+#include "GroupExperiments.h"
+#include "HardwareCalibration.h"
 #include "GuardSynthesizer.h"
 #include "HardwareModel.h"
 #include "HardwareProfile.h"
@@ -3853,7 +3855,7 @@ bool test_group_search_and_gpu_additivity() {
     const HardwareModel cpu_hm = HardwareModel::from_profile(host_t, cpu_hw, default_tuning);
     auto propose_group_candidates = [&](const FuncGraphInfo &fg, const ScheduleTree &base) {
         return TacticRegistry::default_registry().propose_candidates(
-            TacticalContext{fg, nullptr, host_t, cpu_hm, default_tuning, nullptr}, base);
+            TacticalContext{fg, nullptr, host_t, cpu_hm, default_tuning}, base);
     };
     {
         Var x("x"), y("y"), k("k");
@@ -4364,7 +4366,7 @@ bool test_tactics_and_wmma_tile_lowering() {
         FuncGraphInfo dag = analyze_func_graph(pipe, cuda_sm80, gpu_hw);
         ScheduleTree base = generate_baseline_schedule(dag, cuda_sm80, gpu_hw);
 
-        TacticalContext ctx{dag, nullptr, cuda_sm80, gpu_hm, TuningConfig{}, nullptr};
+        TacticalContext ctx{dag, nullptr, cuda_sm80, gpu_hm, TuningConfig{}};
         std::vector<ScheduleMove> moves = TacticRegistry::default_registry().propose_moves(ctx, base);
 
         const ScheduleMove *wmma_move = nullptr;
