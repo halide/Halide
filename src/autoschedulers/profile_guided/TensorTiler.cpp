@@ -1,9 +1,11 @@
 #include "TensorTiler.h"
 
+#include "LoopBuilders.h"
 #include "Placement.h"
 
 #include <algorithm>
 #include <cmath>
+#include <tuple>
 #include <utility>
 
 namespace Halide {
@@ -213,10 +215,7 @@ bool apply_gpu_multiwarp_tensor_tiling(FuncScheduleSpec &spec,
             std::string s0_in = make_unique_var("pg_s0f", used_vars);
             st.splits.push_back({dims.pure_dims[sp0].var, bx_var, s0_in, cta_s0, TailStrategy::GuardWithIf, false});
             if (wy > 1 && cx > 1) {
-                ty_var = make_unique_var("pg_ty", used_vars);
-                txi_var = make_unique_var("pg_txi", used_vars);
-                st.splits.push_back({s0_in, ty_var, txi_var, cx, TailStrategy::GuardWithIf, false});
-                st.bindings.push_back({txi_var, LoopAnnotation::Unroll, false});
+                std::tie(ty_var, txi_var) = split_and_unroll(st, s0_in, cx, "pg_ty", "pg_txi", used_vars);
             } else if (wy > 1) {
                 ty_var = s0_in;
             } else {
@@ -255,10 +254,7 @@ bool apply_gpu_multiwarp_tensor_tiling(FuncScheduleSpec &spec,
             std::string s1_in = make_unique_var("pg_s1f", used_vars);
             st.splits.push_back({dims.pure_dims[sp1].var, by_var, s1_in, cta_s1, TailStrategy::GuardWithIf, false});
             if (wz > 1 && cy > 1) {
-                tz_var = make_unique_var("pg_tz", used_vars);
-                tyi_var = make_unique_var("pg_tyi", used_vars);
-                st.splits.push_back({s1_in, tz_var, tyi_var, cy, TailStrategy::GuardWithIf, false});
-                st.bindings.push_back({tyi_var, LoopAnnotation::Unroll, false});
+                std::tie(tz_var, tyi_var) = split_and_unroll(st, s1_in, cy, "pg_tz", "pg_tyi", used_vars);
             } else if (wz > 1) {
                 tz_var = s1_in;
             } else {
@@ -312,10 +308,7 @@ bool apply_gpu_multiwarp_tensor_tiling(FuncScheduleSpec &spec,
                     st.bindings.push_back({ri, LoopAnnotation::Unroll, true});
                     unrolled_rv.push_back(ri);
                 } else if (eff_chunk >= sub_unroll * 2 && (eff_chunk % sub_unroll) == 0) {
-                    std::string rio = make_unique_var("pg_rio", used_vars);
-                    std::string rii = make_unique_var("pg_rii", used_vars);
-                    st.splits.push_back({ri, rio, rii, sub_unroll, TailStrategy::GuardWithIf, true});
-                    st.bindings.push_back({rii, LoopAnnotation::Unroll, true});
+                    const auto [rio, rii] = split_and_unroll(st, ri, sub_unroll, "pg_rio", "pg_rii", used_vars, /*is_rvar=*/true);
                     unrolled_rv.push_back(rii);
                     serial_in_rv.push_back(rio);
                 } else {
@@ -325,10 +318,7 @@ bool apply_gpu_multiwarp_tensor_tiling(FuncScheduleSpec &spec,
             } else if (rv.is_constant && rv.extent_est >= 2 &&
                        rv.extent_est <= gtune.small_rvar_unroll_max_extent) {
                 const int rf = static_cast<int>(rv.extent_est);
-                std::string ro = make_unique_var("pg_ro", used_vars);
-                std::string ri = make_unique_var("pg_ri", used_vars);
-                st.splits.push_back({rv.var, ro, ri, rf, TailStrategy::GuardWithIf, true});
-                st.bindings.push_back({ri, LoopAnnotation::Unroll, true});
+                const auto [ro, ri] = split_and_unroll(st, rv.var, rf, "pg_ro", "pg_ri", used_vars, /*is_rvar=*/true);
                 unrolled_rv.push_back(ri);
                 serial_in_rv.push_back(ro);
             } else {
@@ -622,10 +612,8 @@ bool apply_cpu_nd_channel_first_tiling(FuncScheduleSpec &spec,
                 st.splits.push_back({rv.var, ro, ri, chunk, TailStrategy::GuardWithIf, true});
                 if (!has_nonwrapper_rvar_prod && num_vec_regs >= 32 &&
                     ud * ux * uy >= 12 && ud * ux * uy <= 20 && chunk >= 4 && (chunk % 2) == 0) {
-                    std::string rio = make_unique_var("pg_rio", used_vars);
-                    unrolled_rxi = make_unique_var("pg_rii", used_vars);
-                    st.splits.push_back({ri, rio, unrolled_rxi, 2, TailStrategy::GuardWithIf, true});
-                    st.bindings.push_back({unrolled_rxi, LoopAnnotation::Unroll, true});
+                    std::string rio;
+                    std::tie(rio, unrolled_rxi) = split_and_unroll(st, ri, 2, "pg_rio", "pg_rii", used_vars, /*is_rvar=*/true);
                     in_rv.push_back(rio);
                 } else {
                     in_rv.push_back(ri);

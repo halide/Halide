@@ -1,12 +1,14 @@
 #include "Reduction.h"
 
 #include "HardwareModel.h"
+#include "LoopBuilders.h"
 #include "TensorTiler.h"
 
 #include <algorithm>
 #include <cstdint>
 #include <set>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -117,10 +119,7 @@ void partition_stage_rvars_for_staging(StageScheduleSpec &st,
                 } else if (unroll_small_inner && eff_chunk >= sub_unroll * 2 && (eff_chunk % sub_unroll) == 0) {
                     // Law 3: Unroll inner sub-chunk inside `pg_ri` (ordered inside all serial RVars!)
                     // so register contractions pipeline shared-memory loads without cloning `pg_rio`.
-                    std::string rio = make_unique_var("pg_rio", used_vars);
-                    std::string rii = make_unique_var("pg_rii", used_vars);
-                    st.splits.push_back({ri, rio, rii, sub_unroll, TailStrategy::GuardWithIf, true});
-                    st.bindings.push_back({rii, LoopAnnotation::Unroll, true});
+                    const auto [rio, rii] = split_and_unroll(st, ri, sub_unroll, "pg_rio", "pg_rii", used_vars, /*is_rvar=*/true);
                     unrolled_rv.push_back(rii);
                     serial_in_rv.push_back(rio);
                 } else {
@@ -156,9 +155,9 @@ void partition_stage_rvars_for_staging(StageScheduleSpec &st,
 
 // Schedules a GPU update stage (`ComputeRoot` block/thread tiling with optional register
 // coarsening, `ro` panel staging, and small-grid atomic scatter, or `GPUShared` cooperative tiling).
-// Mutates `st` and `used_vars`.
+// Mutates `st` and `used_vars`, and `spec`'s tile fields when a TensorTiler contraction plan applies.
 void apply_gpu_update_stage(StageScheduleSpec &st,
-                            const FuncScheduleSpec &spec,
+                            FuncScheduleSpec &spec,
                             const FuncNode &node,
                             const StageDimsInfo &dims,
                             const std::vector<int64_t> *compute_box_extents,
@@ -171,12 +170,8 @@ void apply_gpu_update_stage(StageScheduleSpec &st,
                             const GPUCandidateConfig &gpu_cfg,
                             const GrammarTuningConfig &gtune,
                             std::set<std::string> &used_vars) {
-    const int max_threads = (std::max)(32, hw.gpu.max_threads_per_threadgroup > 0 ?
-                                               hw.gpu.max_threads_per_threadgroup :
-                                               gtune.portable_gpu_max_workgroup);
-    const int warp = (std::max)(16, hw.gpu.warp_or_simdgroup_width > 0 ?
-                                        hw.gpu.warp_or_simdgroup_width :
-                                        32);
+    const int max_threads = gpu_max_threads(hw, gtune);
+    const int warp = gpu_warp(hw);
     const Type out_t = widest_output_type(node);
     const bool gpu_atomic_ok = assoc.associative && assoc.commutative && !assoc.lhs_self_referential &&
                                node.num_tuple_elements == 1 &&
@@ -212,13 +207,7 @@ void apply_gpu_update_stage(StageScheduleSpec &st,
                 st.bindings.push_back({ro, LoopAnnotation::GPUBlock, true});
             } else if (gpu_cfg.rdom_strategy == RDomStrategy::RFactorParallel &&
                        assoc.associative && assoc.all_binary_self_update && rv0.extent_est >= 32) {
-                st.rfactor.enabled = true;
-                st.rfactor.rvar_name = rv0.var;
-                st.rfactor.outer_rvar_name = make_unique_var("pg_rfo", used_vars);
-                st.rfactor.inner_rvar_name = make_unique_var("pg_rfi", used_vars);
-                st.rfactor.helper_var_name = make_unique_var("pg_rf_u", used_vars);
-                st.rfactor.factor = clamp_int(gpu_cfg.rfactor_split, 2, 32);
-                st.rfactor.vectorize_intermediate = false;
+                enable_rfactor(st, rv0.var, clamp_int(gpu_cfg.rfactor_split, 2, 32), /*vectorize_intermediate=*/false, used_vars);
             }
             return;
         }
@@ -324,10 +313,7 @@ void apply_gpu_update_stage(StageScheduleSpec &st,
                     dims.pure_dims.back().extent_est >= 2 &&
                     dims.pure_dims.back().extent_est <= gtune.small_rvar_unroll_product_cap * 2) {
                     const int c_ext = static_cast<int>(dims.pure_dims.back().extent_est);
-                    co_var = make_unique_var("pg_co", used_vars);
-                    ci_var = make_unique_var("pg_ci", used_vars);
-                    st.splits.push_back({dims.pure_dims.back().var, co_var, ci_var, c_ext, TailStrategy::GuardWithIf, false});
-                    st.bindings.push_back({ci_var, LoopAnnotation::Unroll, false});
+                    std::tie(co_var, ci_var) = split_and_unroll(st, dims.pure_dims.back().var, c_ext, "pg_co", "pg_ci", used_vars);
                 }
 
                 std::string r0_t = dims.rvars[0].var;
@@ -379,17 +365,7 @@ void apply_gpu_update_stage(StageScheduleSpec &st,
                     st.bindings.push_back({r1_t, LoopAnnotation::GPUThread, true});
                 }
                 st.bindings.push_back({bx_var, LoopAnnotation::GPUBlock, false});
-                if (extra_blk.size() == 1) {
-                    st.bindings.push_back({extra_blk[0], LoopAnnotation::GPUBlock, false});
-                } else if (extra_blk.size() >= 2) {
-                    std::string cur = extra_blk[0];
-                    for (size_t k = 1; k < extra_blk.size(); ++k) {
-                        std::string fz = make_unique_var("pg_bz", used_vars);
-                        st.fuses.push_back({cur, extra_blk[k], fz});
-                        cur = fz;
-                    }
-                    st.bindings.push_back({cur, LoopAnnotation::GPUBlock, false});
-                }
+                bind_extra_block_dims(st, extra_blk, used_vars);
                 return;
             }
             if (est_blocks_xy < min_sm_blocks &&
@@ -406,10 +382,7 @@ void apply_gpu_update_stage(StageScheduleSpec &st,
                     dims.pure_dims.back().extent_est >= 2 &&
                     dims.pure_dims.back().extent_est <= gtune.small_rvar_unroll_product_cap * 2) {
                     const int c_ext = static_cast<int>(dims.pure_dims.back().extent_est);
-                    co_var = make_unique_var("pg_co", used_vars);
-                    ci_var = make_unique_var("pg_ci", used_vars);
-                    st.splits.push_back({dims.pure_dims.back().var, co_var, ci_var, c_ext, TailStrategy::GuardWithIf, false});
-                    st.bindings.push_back({ci_var, LoopAnnotation::Unroll, false});
+                    std::tie(co_var, ci_var) = split_and_unroll(st, dims.pure_dims.back().var, c_ext, "pg_co", "pg_ci", used_vars);
                 }
 
                 if (!ci_var.empty()) {
@@ -450,25 +423,14 @@ void apply_gpu_update_stage(StageScheduleSpec &st,
                                1;
             std::string bx_var = make_unique_var("pg_bx", used_vars);
             std::string tx_var = make_unique_var("pg_tx", used_vars);
-            std::string txi_var;
-            if (cx > 1) {
-                std::string txf = make_unique_var("pg_txf", used_vars);
-                txi_var = make_unique_var("pg_txi", used_vars);
-                st.splits.push_back({dims.pure_dims[0].var, bx_var, txf, b1 * cx, TailStrategy::GuardWithIf, false});
-                st.splits.push_back({txf, tx_var, txi_var, cx, TailStrategy::GuardWithIf, false});
-                st.bindings.push_back({txi_var, LoopAnnotation::Unroll, false});
-            } else {
-                st.splits.push_back({dims.pure_dims[0].var, bx_var, tx_var, b1, TailStrategy::GuardWithIf, false});
-            }
+            const std::string txi_var = split_coarsened_thread_axis(
+                st, dims.pure_dims[0].var, bx_var, tx_var, b1, cx, "pg_txf", "pg_txi", used_vars);
 
             std::vector<std::string> rv_order;
             for (size_t ri = 0; ri < dims.rvars.size(); ++ri) {
                 const DimBound &rv = dims.rvars[ri];
                 if (ri == 0 && rv.extent_est >= 32) {
-                    std::string ro = make_unique_var("pg_ro", used_vars);
-                    std::string rii = make_unique_var("pg_ri", used_vars);
-                    st.splits.push_back({rv.var, ro, rii, 8, TailStrategy::GuardWithIf, true});
-                    st.bindings.push_back({rii, LoopAnnotation::Unroll, true});
+                    const auto [ro, rii] = split_and_unroll(st, rv.var, 8, "pg_ro", "pg_ri", used_vars, /*is_rvar=*/true);
                     rv_order.push_back(rii);
                     rv_order.push_back(ro);
                 } else {
@@ -491,24 +453,14 @@ void apply_gpu_update_stage(StageScheduleSpec &st,
             }
             st.bindings.push_back({tx_var, use_lanes ? LoopAnnotation::GPULane : LoopAnnotation::GPUThread, false});
             st.bindings.push_back({bx_var, LoopAnnotation::GPUBlock, false});
-            if (extra_blk.size() == 1) {
-                st.bindings.push_back({extra_blk[0], LoopAnnotation::GPUBlock, false});
-            } else if (extra_blk.size() >= 2) {
-                std::string cur = extra_blk[0];
-                for (size_t k = 1; k < extra_blk.size(); ++k) {
-                    std::string fz = make_unique_var("pg_bz", used_vars);
-                    st.fuses.push_back({cur, extra_blk[k], fz});
-                    cur = fz;
-                }
-                st.bindings.push_back({cur, LoopAnnotation::GPUBlock, false});
-            }
+            bind_extra_block_dims(st, extra_blk, used_vars);
             return;
         }
 
         // Module 3 (`TensorTiler` 4-Tier Multi-Warp Reuse-Matrix Tiling on GPU Update Stage):
         if (!is_seq_recurrence && !is_scatter && assoc.associative &&
             apply_gpu_multiwarp_tensor_tiling(
-                const_cast<FuncScheduleSpec &>(spec), st, node, dims,
+                spec, st, node, dims,
                 /*is_root_stage=*/true, /*is_update_stage=*/true,
                 nullptr, target, hw, gpu_cfg, gtune, used_vars)) {
             return;
@@ -519,17 +471,11 @@ void apply_gpu_update_stage(StageScheduleSpec &st,
         std::string co_var;
         if (s0 == 1) {
             const int c_ext = static_cast<int>((std::max)(int64_t{2}, dims.pure_dims[0].extent_est));
-            co_var = make_unique_var("pg_co", used_vars);
-            ci_var = make_unique_var("pg_ci", used_vars);
-            st.splits.push_back({dims.pure_dims[0].var, co_var, ci_var, c_ext, TailStrategy::GuardWithIf, false});
-            st.bindings.push_back({ci_var, LoopAnnotation::Unroll, false});
+            std::tie(co_var, ci_var) = split_and_unroll(st, dims.pure_dims[0].var, c_ext, "pg_co", "pg_ci", used_vars);
         } else if (dims.pure_dims.size() >= 3 &&
                    dims.pure_dims.back().extent_est >= 2 && dims.pure_dims.back().extent_est <= 4) {
             const int c_ext = static_cast<int>(dims.pure_dims.back().extent_est);
-            co_var = make_unique_var("pg_co", used_vars);
-            ci_var = make_unique_var("pg_ci", used_vars);
-            st.splits.push_back({dims.pure_dims.back().var, co_var, ci_var, c_ext, TailStrategy::GuardWithIf, false});
-            st.bindings.push_back({ci_var, LoopAnnotation::Unroll, false});
+            std::tie(co_var, ci_var) = split_and_unroll(st, dims.pure_dims.back().var, c_ext, "pg_co", "pg_ci", used_vars);
         }
 
         int bx = clamp_int(gpu_cfg.bx, 2, max_threads);
@@ -557,28 +503,10 @@ void apply_gpu_update_stage(StageScheduleSpec &st,
         std::string tx_var = make_unique_var("pg_tx", used_vars);
         std::string by_var = make_unique_var("pg_by", used_vars);
         std::string ty_var = make_unique_var("pg_ty", used_vars);
-        std::string txi_var;
-        std::string tyi_var;
-
-        if (cx > 1) {
-            std::string txf = make_unique_var("pg_txf", used_vars);
-            txi_var = make_unique_var("pg_txi", used_vars);
-            st.splits.push_back({dims.pure_dims[s0].var, bx_var, txf, bx * cx, TailStrategy::GuardWithIf, false});
-            st.splits.push_back({txf, tx_var, txi_var, cx, TailStrategy::GuardWithIf, false});
-            st.bindings.push_back({txi_var, LoopAnnotation::Unroll, false});
-        } else {
-            st.splits.push_back({dims.pure_dims[s0].var, bx_var, tx_var, bx, TailStrategy::GuardWithIf, false});
-        }
-
-        if (cy > 1) {
-            std::string tyf = make_unique_var("pg_tyf", used_vars);
-            tyi_var = make_unique_var("pg_tyi", used_vars);
-            st.splits.push_back({dims.pure_dims[s0 + 1].var, by_var, tyf, by * cy, TailStrategy::GuardWithIf, false});
-            st.splits.push_back({tyf, ty_var, tyi_var, cy, TailStrategy::GuardWithIf, false});
-            st.bindings.push_back({tyi_var, LoopAnnotation::Unroll, false});
-        } else {
-            st.splits.push_back({dims.pure_dims[s0 + 1].var, by_var, ty_var, by, TailStrategy::GuardWithIf, false});
-        }
+        const std::string txi_var = split_coarsened_thread_axis(
+            st, dims.pure_dims[s0].var, bx_var, tx_var, bx, cx, "pg_txf", "pg_txi", used_vars);
+        const std::string tyi_var = split_coarsened_thread_axis(
+            st, dims.pure_dims[s0 + 1].var, by_var, ty_var, by, cy, "pg_tyf", "pg_tyi", used_vars);
 
         std::vector<std::string> in_rv;
         std::vector<std::string> out_rv;
@@ -628,17 +556,7 @@ void apply_gpu_update_stage(StageScheduleSpec &st,
         st.bindings.push_back({ty_var, LoopAnnotation::GPUThread, false});
         st.bindings.push_back({bx_var, LoopAnnotation::GPUBlock, false});
         st.bindings.push_back({by_var, LoopAnnotation::GPUBlock, false});
-        if (extra.size() == 1) {
-            st.bindings.push_back({extra[0], LoopAnnotation::GPUBlock, false});
-        } else if (extra.size() >= 2) {
-            std::string cur = extra[0];
-            for (size_t i = 1; i < extra.size(); ++i) {
-                std::string fz = make_unique_var("pg_bz", used_vars);
-                st.fuses.push_back({cur, extra[i], fz});
-                cur = fz;
-            }
-            st.bindings.push_back({cur, LoopAnnotation::GPUBlock, false});
-        }
+        bind_extra_block_dims(st, extra, used_vars);
         return;
     }
 
@@ -649,7 +567,7 @@ void apply_gpu_update_stage(StageScheduleSpec &st,
     // Module 3 (`TensorTiler` Block-Level `MemoryType::Register` Multi-Warp Contraction):
     if (spec.memory_type == MemoryType::Register && compute_box_extents != nullptr &&
         apply_gpu_multiwarp_tensor_tiling(
-            const_cast<FuncScheduleSpec &>(spec), st, node, dims,
+            spec, st, node, dims,
             /*is_root_stage=*/false, /*is_update_stage=*/true,
             compute_box_extents, target, hw, gpu_cfg, gtune, used_vars)) {
         return;
@@ -678,16 +596,10 @@ void apply_gpu_update_stage(StageScheduleSpec &st,
         std::string pxi_var;
         std::string pyi_var;
         if (cx > 1) {
-            px_var = make_unique_var("pg_ux", used_vars);
-            pxi_var = make_unique_var("pg_uxi", used_vars);
-            st.splits.push_back({dims.pure_dims[0].var, px_var, pxi_var, cx, TailStrategy::GuardWithIf, false});
-            st.bindings.push_back({pxi_var, LoopAnnotation::Unroll, false});
+            std::tie(px_var, pxi_var) = split_and_unroll(st, dims.pure_dims[0].var, cx, "pg_ux", "pg_uxi", used_vars);
         }
         if (cy > 1) {
-            py_var = make_unique_var("pg_uy", used_vars);
-            pyi_var = make_unique_var("pg_uyi", used_vars);
-            st.splits.push_back({dims.pure_dims[1].var, py_var, pyi_var, cy, TailStrategy::GuardWithIf, false});
-            st.bindings.push_back({pyi_var, LoopAnnotation::Unroll, false});
+            std::tie(py_var, pyi_var) = split_and_unroll(st, dims.pure_dims[1].var, cy, "pg_uy", "pg_uyi", used_vars);
         }
 
         std::vector<std::string> in_rv;
@@ -704,10 +616,7 @@ void apply_gpu_update_stage(StageScheduleSpec &st,
         for (size_t d = 2; d < dims.pure_dims.size(); ++d) {
             const int64_t ext = dims.pure_dims[d].extent_est;
             if (ext >= 2 && ext <= 8) {
-                std::string uo = make_unique_var("pg_uo", used_vars);
-                std::string ui = make_unique_var("pg_ui", used_vars);
-                st.splits.push_back({dims.pure_dims[d].var, uo, ui, static_cast<int>(ext), TailStrategy::GuardWithIf, false});
-                st.bindings.push_back({ui, LoopAnnotation::Unroll, false});
+                const auto [uo, ui] = split_and_unroll(st, dims.pure_dims[d].var, static_cast<int>(ext), "pg_uo", "pg_ui", used_vars);
                 st.reorder_vars.push_back(ui);
                 st.reorder_vars.push_back(uo);
             } else {
@@ -745,10 +654,7 @@ void apply_gpu_update_stage(StageScheduleSpec &st,
         for (const DimBound &pd : dims.pure_dims) {
             if (pd.extent_est >= 2 && pd.extent_est <= cap && prod * pd.extent_est <= cap) {
                 const int f = static_cast<int>(pd.extent_est);
-                std::string uo = make_unique_var("pg_uo", used_vars);
-                std::string ui = make_unique_var("pg_ui", used_vars);
-                st.splits.push_back({pd.var, uo, ui, f, TailStrategy::GuardWithIf, false});
-                st.bindings.push_back({ui, LoopAnnotation::Unroll, false});
+                const auto [uo, ui] = split_and_unroll(st, pd.var, f, "pg_uo", "pg_ui", used_vars);
                 inner_pures.push_back(ui);
                 outer_pures.push_back(uo);
                 prod *= f;
@@ -769,10 +675,7 @@ void apply_gpu_update_stage(StageScheduleSpec &st,
                 rv_prod * rv.extent_est <= gtune.small_rvar_unroll_product_cap &&
                 static_cast<int64_t>(rv_prod) * rv.extent_est * st_alu <= gtune.max_unrolled_rvar_ast_ops) {
                 const int rf = static_cast<int>(rv.extent_est);
-                std::string ro = make_unique_var("pg_ro", used_vars);
-                std::string ri = make_unique_var("pg_ri", used_vars);
-                st.splits.push_back({rv.var, ro, ri, rf, TailStrategy::GuardWithIf, true});
-                st.bindings.push_back({ri, LoopAnnotation::Unroll, true});
+                const auto [ro, ri] = split_and_unroll(st, rv.var, rf, "pg_ro", "pg_ri", used_vars, /*is_rvar=*/true);
                 rv_loops.push_back(ri);
                 rv_loops.push_back(ro);
                 rv_prod *= rf;
@@ -783,10 +686,7 @@ void apply_gpu_update_stage(StageScheduleSpec &st,
                 // (`depthwise_convolved -> pointwise_convolved`) can stage 4-wide vectorized
                 // `GPUShared -> Register` chunks at `ro`.
                 const int rf = (rv.extent_est % 4 == 0 || rv.extent_est >= 16) ? 4 : 2;
-                std::string ro = make_unique_var("pg_ro", used_vars);
-                std::string ri = make_unique_var("pg_ri", used_vars);
-                st.splits.push_back({rv.var, ro, ri, rf, TailStrategy::GuardWithIf, true});
-                st.bindings.push_back({ri, LoopAnnotation::Unroll, true});
+                const auto [ro, ri] = split_and_unroll(st, rv.var, rf, "pg_ro", "pg_ri", used_vars, /*is_rvar=*/true);
                 rv_loops.push_back(ri);
                 rv_loops.push_back(ro);
                 split_rvar_for_vec_in = true;
@@ -855,10 +755,7 @@ void apply_gpu_update_stage(StageScheduleSpec &st,
                                 dims.pure_dims.back().extent_est <= 4);
     if (unroll_back_c) {
         const int c_ext = static_cast<int>(dims.pure_dims.back().extent_est);
-        co_var = make_unique_var("pg_co", used_vars);
-        ci_var = make_unique_var("pg_ci", used_vars);
-        st.splits.push_back({dims.pure_dims.back().var, co_var, ci_var, c_ext, TailStrategy::GuardWithIf, false});
-        st.bindings.push_back({ci_var, LoopAnnotation::Unroll, false});
+        std::tie(co_var, ci_var) = split_and_unroll(st, dims.pure_dims.back().var, c_ext, "pg_co", "pg_ci", used_vars);
     }
 
     std::string pxo = make_unique_var("pg_uxo", used_vars);
@@ -1031,10 +928,7 @@ void apply_cpu_sequential_recurrence_stage(StageScheduleSpec &st,
         if (ri_idx == 0 && rv.extent_est >= 32) {
             // Unroll 4 steps along the sequential scan axis so LLVM hoists 4 independent input
             // vector loads ahead of the loop-carried recurrence FMA chain.
-            std::string ro_scan = make_unique_var("pg_rscan_o", used_vars);
-            std::string ri_scan = make_unique_var("pg_rscan_i", used_vars);
-            st.splits.push_back({rv.var, ro_scan, ri_scan, 4, TailStrategy::GuardWithIf, true});
-            st.bindings.push_back({ri_scan, LoopAnnotation::Unroll, true});
+            const auto [ro_scan, ri_scan] = split_and_unroll(st, rv.var, 4, "pg_rscan_o", "pg_rscan_i", used_vars, /*is_rvar=*/true);
             st.reorder_vars.push_back(ri_scan);
             st.reorder_vars.push_back(ro_scan);
         } else {
@@ -1086,13 +980,7 @@ void apply_cpu_scatter_update_stage(StageScheduleSpec &st,
         const int chunk = clamp_int(
             static_cast<int>((outer_rv.extent_est + num_slices - 1) / num_slices),
             2, static_cast<int>(outer_rv.extent_est));
-        st.rfactor.enabled = true;
-        st.rfactor.rvar_name = outer_rv.var;
-        st.rfactor.outer_rvar_name = make_unique_var("pg_rfo", used_vars);
-        st.rfactor.inner_rvar_name = make_unique_var("pg_rfi", used_vars);
-        st.rfactor.helper_var_name = make_unique_var("pg_rf_u", used_vars);
-        st.rfactor.factor = chunk;
-        st.rfactor.vectorize_intermediate = false;
+        enable_rfactor(st, outer_rv.var, chunk, /*vectorize_intermediate=*/false, used_vars);
         if (!dims.pure_dims.empty() && eff_threads > 1 && dims.pure_dims.back().extent_est >= 4) {
             st.bindings.push_back({dims.pure_dims.back().var, LoopAnnotation::Parallel, false});
         }
@@ -1136,10 +1024,8 @@ void apply_cpu_scatter_update_stage(StageScheduleSpec &st,
     if (inner_p >= 0) {
         const int p_ext = static_cast<int>(dims.pure_dims[inner_p].extent_est);
         if (p_ext <= reg_unroll_cap) {
-            co_var = make_unique_var("pg_co", used_vars);
-            std::string ci_var = make_unique_var("pg_ci", used_vars);
-            st.splits.push_back({dims.pure_dims[inner_p].var, co_var, ci_var, p_ext, TailStrategy::GuardWithIf, false});
-            st.bindings.push_back({ci_var, LoopAnnotation::Unroll, false});
+            std::string ci_var;
+            std::tie(co_var, ci_var) = split_and_unroll(st, dims.pure_dims[inner_p].var, p_ext, "pg_co", "pg_ci", used_vars);
             st.reorder_vars.push_back(ci_var);
         } else {
             st.reorder_vars.push_back(dims.pure_dims[inner_p].var);
@@ -1188,9 +1074,9 @@ void apply_cpu_scatter_update_stage(StageScheduleSpec &st,
 // Schedules an associative CPU reduction stage via parallelism-deficit `.rfactor()`,
 // 2D/3D register-blocked SIMD accumulators (`(ux, uy, uc)` bounded by `register_accum_utilization_cap`),
 // and optional outer `RVar` / `ro` scoping for producer tile fusion.
-// Mutates `st` and `used_vars`.
+// Mutates `st` and `used_vars`, and `spec`'s tile fields when a TensorTiler micro-kernel applies.
 void apply_cpu_associative_reduction_stage(StageScheduleSpec &st,
-                                           const FuncScheduleSpec &spec,
+                                           FuncScheduleSpec &spec,
                                            const FuncNode &node,
                                            const StageDimsInfo &dims,
                                            const StageAnalysis *sa,
@@ -1238,13 +1124,7 @@ void apply_cpu_associative_reduction_stage(StageScheduleSpec &st,
                 2, static_cast<int>(target_rv.extent_est));
         }
 
-        st.rfactor.enabled = true;
-        st.rfactor.rvar_name = target_rv.var;
-        st.rfactor.outer_rvar_name = make_unique_var("pg_rfo", used_vars);
-        st.rfactor.inner_rvar_name = make_unique_var("pg_rfi", used_vars);
-        st.rfactor.helper_var_name = make_unique_var("pg_rf_u", used_vars);
-        st.rfactor.factor = chunk;
-        st.rfactor.vectorize_intermediate = vec_intm;
+        enable_rfactor(st, target_rv.var, chunk, /*vectorize_intermediate=*/vec_intm, used_vars);
 
         if (!dims.pure_dims.empty()) {
             const DimBound &dx = dims.pure_dims[0];
@@ -1273,15 +1153,13 @@ void apply_cpu_associative_reduction_stage(StageScheduleSpec &st,
     if (cpu_cfg.prefer_reuse_axis && gtune.enable_reuse_matrix_axis &&
         (!node.is_output || (sa && sa->reuse_lane_dim == 0)) &&
         apply_cpu_nd_channel_first_tiling(
-            const_cast<FuncScheduleSpec &>(spec), st, node, dims,
+            spec, st, node, dims,
             /*is_update_stage=*/true, target, hw, cpu_cfg, gtune, used_vars)) {
         return;
     }
 
     // Bound 2D/3D FMA register accumulator product `ux * uy * uc <= floor(register_accum_utilization_cap * R_vec)`.
-    const int num_vec_regs = (std::max)(8, hw.simd.num_vector_registers);
-    const int max_acc_regs = clamp_int(
-        static_cast<int>(std::floor(gtune.register_accum_utilization_cap * num_vec_regs)), 2, 24);
+    const int max_acc_regs = cpu_acc_reg_cap(hw, gtune);
     const int64_t rdom_total = compute_rdom_total_extent(dims);
     const bool expose_outer_rvar =
         ((sa && sa->has_rvar_bound_producer && rdom_total >= 8) || cpu_cfg.rvar_chunk > 0);
@@ -1388,10 +1266,7 @@ void apply_cpu_associative_reduction_stage(StageScheduleSpec &st,
         } else if (!is_root && cpu_cfg.unroll_y > 1 && dy.extent_est >= 2 && rem_acc_y >= 2) {
             const int uy = static_cast<int>((std::min)(static_cast<int64_t>((std::min)(cpu_cfg.unroll_y, rem_acc_y)), dy.extent_est));
             if (uy >= 2) {
-                yo_var = make_unique_var("pg_yo", used_vars);
-                yi_var = make_unique_var("pg_yi", used_vars);
-                st.splits.push_back({dy.var, yo_var, yi_var, uy, TailStrategy::GuardWithIf, false});
-                st.bindings.push_back({yi_var, LoopAnnotation::Unroll, false});
+                std::tie(yo_var, yi_var) = split_and_unroll(st, dy.var, uy, "pg_yo", "pg_yi", used_vars);
                 yi_is_unrolled = true;
                 uy_used = uy;
             } else {
@@ -1417,10 +1292,7 @@ void apply_cpu_associative_reduction_stage(StageScheduleSpec &st,
             uc = static_cast<int>((std::min)(static_cast<int64_t>((std::min)(cpu_cfg.unroll_c, rem_acc_c)), dc.extent_est));
         }
         if (uc >= 2) {
-            co_var = make_unique_var("pg_co", used_vars);
-            ci_var = make_unique_var("pg_ci", used_vars);
-            st.splits.push_back({dc.var, co_var, ci_var, uc, TailStrategy::GuardWithIf, false});
-            st.bindings.push_back({ci_var, LoopAnnotation::Unroll, false});
+            std::tie(co_var, ci_var) = split_and_unroll(st, dc.var, uc, "pg_co", "pg_ci", used_vars);
             has_split_dim2 = true;
         }
     }
@@ -1465,18 +1337,12 @@ void apply_cpu_associative_reduction_stage(StageScheduleSpec &st,
                 static_cast<int64_t>(unrolled_rvar_product) * rv.extent_est * stage_alu_ops <=
                     gtune.max_unrolled_rvar_ast_ops) {
                 const int rf = static_cast<int>(rv.extent_est);
-                std::string ro = make_unique_var("pg_ro", used_vars);
-                std::string ri = make_unique_var("pg_ri", used_vars);
-                st.splits.push_back({rv.var, ro, ri, rf, TailStrategy::GuardWithIf, true});
-                st.bindings.push_back({ri, LoopAnnotation::Unroll, true});
+                const auto [ro, ri] = split_and_unroll(st, rv.var, rf, "pg_ro", "pg_ri", used_vars, /*is_rvar=*/true);
                 inner_rvar_loops.push_back(ri);
                 inner_rvar_loops.push_back(ro);
                 unrolled_rvar_product *= rf;
             } else if (r == 0 && rv.extent_est >= 16 && cpu_cfg.unroll_x > 1 && unrolled_rvar_product == 1) {
-                std::string ro = make_unique_var("pg_ro", used_vars);
-                std::string ri = make_unique_var("pg_ri", used_vars);
-                st.splits.push_back({rv.var, ro, ri, 2, TailStrategy::GuardWithIf, true});
-                st.bindings.push_back({ri, LoopAnnotation::Unroll, true});
+                const auto [ro, ri] = split_and_unroll(st, rv.var, 2, "pg_ro", "pg_ri", used_vars, /*is_rvar=*/true);
                 inner_rvar_loops.push_back(ri);
                 inner_rvar_loops.push_back(ro);
                 unrolled_rvar_product *= 2;
