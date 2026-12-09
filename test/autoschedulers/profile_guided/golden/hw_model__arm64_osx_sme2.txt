@@ -1,0 +1,14 @@
+# target=arm-64-macos-arm_dot_prod-arm_fp16-sme2-sme_svl512 hw_profile=apple_m5_max.json
+caps is_gpu=0 gpu_lanes=0 cpu_threads=1 cuda_max_regs=0 tensor_cores=0 capacity_fusion=0 portable_wg_cap=0 sanitizer=0 max_shader_lanes=16 max_wg_threads=1024 warp=32
+atomic_types=[int32,uint32,int64,uint64,float32,float64]
+unit scalar kind=0 scope=0 mma=0 lhs=[] acc=[] tile=1x1x1 vbits=32 regs=16 tput=46.08 min_alu=0 profiler_ok=1 codegen=1
+unit neon_128 kind=1 scope=1 mma=0 lhs=[] acc=[] tile=4x1x1 vbits=128 regs=32 tput=921.6 min_alu=0 profiler_ok=1 codegen=1
+unit arm_dotprod_i8 kind=2 scope=1 mma=1 lhs=[int8,uint8] acc=[int32,uint32] tile=4x1x4 vbits=128 regs=32 tput=3686.4 min_alu=0 profiler_ok=1 codegen=1
+unit arm_sme2_streaming kind=3 scope=3 mma=0 lhs=[] acc=[] tile=16x1x1 vbits=512 regs=32 tput=1382.4 min_alu=12 profiler_ok=0 codegen=1
+tier register id=0 mem=Register scope=0 cap=512 util=0.75 budget=384 line=4 banks=1 packed=0 const_ext=1
+tier stack id=2 mem=Stack scope=0 cap=12288 util=1 budget=12288 line=128 banks=1 packed=0 const_ext=1
+tier l1d id=3 mem=Auto scope=4 cap=65536 util=0.75 budget=49152 line=128 banks=1 packed=0 const_ext=0
+tier l2 id=6 mem=Auto scope=5 cap=1398101 util=0.85 budget=1188385 line=128 banks=1 packed=0 const_ext=0
+tier slc_or_llc id=7 mem=Auto scope=6 cap=50331648 util=0.85 budget=42781900 line=128 banks=1 packed=0 const_ext=0
+tier dram id=8 mem=Heap scope=6 cap=0 util=1 budget=0 line=128 banks=1 packed=0 const_ext=0
+costs dram=152 slc=380 l2=912 l1=2128 alu=861.08 alloc=0 launch=25000 dispatch=150 inline_penalty=25 gather_miss=4 strided_simd=1.25 hist_simd=2

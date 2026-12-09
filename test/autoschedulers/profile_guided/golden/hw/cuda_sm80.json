@@ -1,0 +1,43 @@
+{
+  "arch_family": "x86_64",
+  "core_topology": {
+    "performance_cores": 4,
+    "efficiency_cores": 0,
+    "smt_threads_per_core": 2,
+    "thread_stack_bytes": 8388608,
+    "scheduler_policy": "p_cores_only"
+  },
+  "simd": {
+    "vector_bits": 128,
+    "fp16_native": false,
+    "dot_product_i8": false,
+    "num_vector_registers": 16
+  },
+  "cache_hierarchy": {
+    "l1d_bytes_per_core": 32768,
+    "l1d_set_stride_bytes": 4096,
+    "l2_bytes_per_core": 1048576,
+    "l2_shared_across_cluster": false,
+    "cores_per_l2_cluster": 1,
+    "slc_or_l3_bytes": 8388608,
+    "cache_line_bytes": 64,
+    "tlb_entries": 1024,
+    "page_size_bytes": 4096
+  },
+  "memory_system": {
+    "sustained_dram_bw_gbps": 600.0,
+    "peak_fp32_gflops": 14796.8,
+    "ridge_point_flops_per_byte": 24.6613333333333
+  },
+  "gpu": {
+    "present": true,
+    "compute_units": 68,
+    "warp_or_simdgroup_width": 32,
+    "max_threads_per_threadgroup": 1024,
+    "threadgroup_memory_bytes": 49152,
+    "max_registers_per_thread": 255,
+    "max_vector_load_bytes": 16,
+    "shared_memory_banks": 32,
+    "shared_bank_width_bytes": 4
+  }
+}

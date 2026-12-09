@@ -1321,7 +1321,7 @@ MULLAPUDI2016_TESTS = $(shell ls $(ROOT_DIR)/test/autoschedulers/mullapudi2016/*
 LI2018_TESTS = $(filter-out %_generator.cpp, $(shell ls $(ROOT_DIR)/test/autoschedulers/li2018/*.cpp))
 ADAMS2019_TESTS = $(filter-out %_generator.cpp, $(shell ls $(ROOT_DIR)/test/autoschedulers/adams2019/*.cpp))
 PROFILE_GUIDED_PLUGIN_TESTS = $(ROOT_DIR)/test/autoschedulers/profile_guided/test_end_to_end.cpp $(ROOT_DIR)/test/autoschedulers/profile_guided/test_gpu.cpp
-PROFILE_GUIDED_INTERNAL_TESTS = $(ROOT_DIR)/test/autoschedulers/profile_guided/test_units.cpp $(ROOT_DIR)/test/autoschedulers/profile_guided/test_fuzz.cpp
+PROFILE_GUIDED_INTERNAL_TESTS = $(ROOT_DIR)/test/autoschedulers/profile_guided/test_units.cpp $(ROOT_DIR)/test/autoschedulers/profile_guided/test_fuzz.cpp $(ROOT_DIR)/test/autoschedulers/profile_guided/test_golden.cpp
 COMMON_AUTOSCHEDULER_TESTS = $(shell ls $(ROOT_DIR)/test/autoschedulers/common/*.cpp)
 
 test_correctness: $(CORRECTNESS_TESTS:$(ROOT_DIR)/test/correctness/%.cpp=quiet_correctness_%) $(CORRECTNESS_TESTS:$(ROOT_DIR)/test/correctness/%.c=quiet_correctness_%)
@@ -1571,9 +1571,11 @@ PGAS_INTERNAL_TEST_SRCS = \
 	$(SRC_DIR)/autoschedulers/profile_guided/Analyzer.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/Candidates.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/DecisionLog.cpp \
+	$(SRC_DIR)/autoschedulers/profile_guided/EquivalenceVerifier.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/Fusion.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/GroupEval.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/GuardSynthesizer.cpp \
+	$(SRC_DIR)/autoschedulers/profile_guided/HardwareModel.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/HardwareProfile.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/Helpers.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/IsoSearch.cpp \
@@ -1581,6 +1583,8 @@ PGAS_INTERNAL_TEST_SRCS = \
 	$(SRC_DIR)/autoschedulers/profile_guided/Legality.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/Options.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/Placement.cpp \
+	$(SRC_DIR)/autoschedulers/profile_guided/PrimitiveRewrites.cpp \
+	$(SRC_DIR)/autoschedulers/profile_guided/ProgramAlgebra.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/Pruner.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/RecomputeOrStore.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/Reduction.cpp \
@@ -1590,9 +1594,12 @@ PGAS_INTERNAL_TEST_SRCS = \
 	$(SRC_DIR)/autoschedulers/profile_guided/ScheduleEmitter.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/ScheduleExplainer.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/ScheduleGraph.cpp \
+	$(SRC_DIR)/autoschedulers/profile_guided/ScheduleState.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/ScheduleTree.cpp \
+	$(SRC_DIR)/autoschedulers/profile_guided/SearchPipeline.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/Sha256Hasher.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/SurrogateModel.cpp \
+	$(SRC_DIR)/autoschedulers/profile_guided/Tactics.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/TensorTiler.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/Tiling.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/TournamentSearch.cpp \
@@ -1606,6 +1613,9 @@ $(BIN_DIR)/profile_guided_test_units: $(ROOT_DIR)/test/autoschedulers/profile_gu
 
 $(BIN_DIR)/profile_guided_test_fuzz: $(ROOT_DIR)/test/autoschedulers/profile_guided/test_fuzz.cpp $(PGAS_INTERNAL_TEST_SRCS) $(TEST_DEPS)
 	$(CXX) $(TEST_CXX_FLAGS) $(OPTIMIZE_FOR_BUILD_TIME) $< $(PGAS_INTERNAL_TEST_SRCS) -I$(INCLUDE_DIR) -I$(SRC_DIR)/autoschedulers/profile_guided -I$(SRC_DIR)/autoschedulers/common $(TEST_LD_FLAGS) -o $@
+
+$(BIN_DIR)/profile_guided_test_golden: $(ROOT_DIR)/test/autoschedulers/profile_guided/test_golden.cpp $(ROOT_DIR)/test/autoschedulers/profile_guided/golden_fixtures.h $(PGAS_INTERNAL_TEST_SRCS) $(TEST_DEPS)
+	$(CXX) $(TEST_CXX_FLAGS) $(OPTIMIZE_FOR_BUILD_TIME) $< $(PGAS_INTERNAL_TEST_SRCS) -I$(INCLUDE_DIR) -I$(SRC_DIR)/autoschedulers/profile_guided -I$(SRC_DIR)/autoschedulers/common -DPGAS_GOLDEN_DIR=\"$(ROOT_DIR)/test/autoschedulers/profile_guided/golden\" -DPGAS_SOURCE_DIR=\"$(SRC_DIR)/autoschedulers/profile_guided\" $(TEST_LD_FLAGS) -o $@
 
 $(BIN_DIR)/profile_guided_%: $(ROOT_DIR)/test/autoschedulers/profile_guided/%.cpp $(TEST_DEPS)
 	$(CXX) $(TEST_CXX_FLAGS) $(OPTIMIZE_FOR_BUILD_TIME) $< -I$(INCLUDE_DIR) $(TEST_LD_FLAGS) -o $@
@@ -2345,7 +2355,7 @@ adams2019_test_function_dag: $(BIN_DIR)/adams2019_test_function_dag
 	cd $(TMP_DIR) ; $(CURDIR)/$<
 	@-echo
 
-test_profile_guided: profile_guided_test_units profile_guided_test_fuzz profile_guided_test_end_to_end profile_guided_test_gpu
+test_profile_guided: profile_guided_test_units profile_guided_test_fuzz profile_guided_test_golden profile_guided_test_end_to_end profile_guided_test_gpu
 
 profile_guided_test_units: $(BIN_DIR)/profile_guided_test_units
 	@-mkdir -p $(TMP_DIR)
@@ -2353,6 +2363,11 @@ profile_guided_test_units: $(BIN_DIR)/profile_guided_test_units
 	@-echo
 
 profile_guided_test_fuzz: $(BIN_DIR)/profile_guided_test_fuzz
+	@-mkdir -p $(TMP_DIR)
+	cd $(TMP_DIR) ; $(CURDIR)/$<
+	@-echo
+
+profile_guided_test_golden: $(BIN_DIR)/profile_guided_test_golden
 	@-mkdir -p $(TMP_DIR)
 	cd $(TMP_DIR) ; $(CURDIR)/$<
 	@-echo

@@ -1,0 +1,12 @@
+# target=x86-64-linux-avx2-fma-f16c-sse41 hw_profile=x86_64_linux_avx2.json
+caps is_gpu=0 gpu_lanes=0 cpu_threads=1 cuda_max_regs=0 tensor_cores=0 capacity_fusion=0 portable_wg_cap=0 sanitizer=0 max_shader_lanes=16 max_wg_threads=1024 warp=32
+atomic_types=[int32,uint32,int64,uint64,float32,float64]
+unit scalar kind=0 scope=0 mma=0 lhs=[] acc=[] tile=1x1x1 vbits=32 regs=16 tput=19.2 min_alu=0 profiler_ok=1 codegen=1
+unit x86_simd_256 kind=1 scope=1 mma=0 lhs=[] acc=[] tile=8x1x1 vbits=256 regs=16 tput=384 min_alu=0 profiler_ok=1 codegen=1
+tier register id=0 mem=Register scope=0 cap=512 util=0.75 budget=384 line=4 banks=1 packed=0 const_ext=1
+tier stack id=2 mem=Stack scope=0 cap=12288 util=1 budget=12288 line=64 banks=1 packed=0 const_ext=1
+tier l1d id=3 mem=Auto scope=4 cap=32768 util=0.75 budget=24576 line=64 banks=1 packed=0 const_ext=0
+tier l2 id=6 mem=Auto scope=4 cap=838860 util=0.85 budget=713031 line=64 banks=1 packed=0 const_ext=0
+tier slc_or_llc id=7 mem=Auto scope=6 cap=8388608 util=0.85 budget=7130316 line=64 banks=1 packed=0 const_ext=0
+tier dram id=8 mem=Heap scope=6 cap=0 util=1 budget=0 line=64 banks=1 packed=0 const_ext=0
+costs dram=50 slc=125 l2=300 l1=700 alu=153.6 alloc=0 launch=25000 dispatch=150 inline_penalty=25 gather_miss=4 strided_simd=1.25 hist_simd=2

@@ -59,9 +59,8 @@ add_halide_test(
 )
 
 # 3. Direct unit tests of PGAS subsystems
-add_executable(
-    profile_guided_test_units
-    test_units.cpp
+# Every PGAS source except the plugin entry point and the worker main.
+set(PGAS_INTERNAL_SOURCES
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Analyzer.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Candidates.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/DecisionLog.cpp
@@ -102,11 +101,17 @@ add_executable(
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/WorkModel.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/WorkerPool.cpp
 )
+
+add_library(profile_guided_internal OBJECT ${PGAS_INTERNAL_SOURCES})
 target_include_directories(
-    profile_guided_test_units
-    PRIVATE ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided
+    profile_guided_internal
+    PUBLIC ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided
 )
-target_link_libraries(profile_guided_test_units PRIVATE Halide::Plugin Halide::Tools)
+target_link_libraries(profile_guided_internal PUBLIC Halide::Plugin Halide::Tools)
+set_halide_compiler_warnings(profile_guided_internal)
+
+add_executable(profile_guided_test_units test_units.cpp)
+target_link_libraries(profile_guided_test_units PRIVATE profile_guided_internal)
 
 add_halide_test(profile_guided_test_units GROUPS profile_guided autoschedulers_cpu)
 
@@ -201,3 +206,16 @@ if (WITH_PYTHON_BINDINGS)
         )
     endif ()
 endif ()
+
+# 8. Golden snapshots of the deterministic (timer-free) phases: analysis, candidate enumeration,
+#    pruning/ranking, analytical seeding, and tactic proposals. PGAS_UPDATE_GOLDEN=1 rewrites them.
+add_executable(profile_guided_test_golden test_golden.cpp)
+target_compile_definitions(
+    profile_guided_test_golden
+    PRIVATE
+    PGAS_GOLDEN_DIR="${CMAKE_CURRENT_SOURCE_DIR}/golden"
+    PGAS_SOURCE_DIR="${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided"
+)
+target_link_libraries(profile_guided_test_golden PRIVATE profile_guided_internal)
+
+add_halide_test(profile_guided_test_golden GROUPS profile_guided golden autoschedulers_cpu)

@@ -1,0 +1,15 @@
+# target=x86-64-linux-cuda-cuda_capability_80 hw_profile=cuda_sm80.json
+caps is_gpu=1 gpu_lanes=1 cpu_threads=1 cuda_max_regs=1 tensor_cores=1 capacity_fusion=0 portable_wg_cap=0 sanitizer=0 max_shader_lanes=16 max_wg_threads=1024 warp=32
+atomic_types=[int32,uint32,float32]
+unit scalar kind=0 scope=0 mma=0 lhs=[] acc=[] tile=1x1x1 vbits=32 regs=16 tput=739.84 min_alu=0 profiler_ok=1 codegen=1
+unit gpu_warp_simd kind=1 scope=2 mma=0 lhs=[] acc=[] tile=32x1x1 vbits=1024 regs=255 tput=14796.8 min_alu=0 profiler_ok=1 codegen=1
+unit cuda_wmma_16x16x16 kind=4 scope=2 mma=1 lhs=[float16,bfloat16,int8,uint8] acc=[float32,float16,int32] tile=16x16x16 vbits=1024 regs=255 tput=59187.2 min_alu=0 profiler_ok=1 codegen=1
+unit cuda_wmma_32x8x16 kind=4 scope=2 mma=1 lhs=[float16,bfloat16,int8,uint8] acc=[float32,float16,int32] tile=32x8x16 vbits=1024 regs=255 tput=59187.2 min_alu=0 profiler_ok=1 codegen=1
+unit cuda_wmma_8x32x16 kind=4 scope=2 mma=1 lhs=[float16,bfloat16,int8,uint8] acc=[float32,float16,int32] tile=8x32x16 vbits=1024 regs=255 tput=59187.2 min_alu=0 profiler_ok=1 codegen=1
+async cuda_cp_async mem=GPUSharedAsync bytes=[4,8,16] unpred=1 const_mod=1
+tier register id=0 mem=Register scope=0 cap=256 util=0.75 budget=192 line=4 banks=1 packed=0 const_ext=1
+tier tile_register id=1 mem=Tile scope=2 cap=8192 util=1 budget=8192 line=64 banks=1 packed=0 const_ext=1
+tier gpu_shared id=4 mem=GPUShared scope=4 cap=49152 util=0.75 budget=36864 line=4 banks=32 packed=1 const_ext=0
+tier gpu_shared_async id=5 mem=GPUSharedAsync scope=4 cap=49152 util=0.75 budget=36864 line=4 banks=32 packed=1 const_ext=0
+tier dram id=8 mem=GPUTexture scope=6 cap=0 util=1 budget=0 line=64 banks=1 packed=0 const_ext=0
+costs dram=600 slc=1500 l2=3600 l1=8400 alu=5178.88 alloc=0 launch=5000 dispatch=150 inline_penalty=25 gather_miss=4 strided_simd=1.25 hist_simd=2
