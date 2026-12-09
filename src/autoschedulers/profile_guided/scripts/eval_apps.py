@@ -8,12 +8,17 @@ process per launch, so slow drift (thermals, boost clocks, background load)
 cancels out of the per-app comparisons. Reports median latency per scheduler,
 paired speedups with their noise band, cold/warm tuning overhead, and corpus
 geometric mean speedups.
+
+For before/after comparisons of PGAS itself, pass several plugin builds as
+`--schedulers pgas@before=<old plugin>,pgas@after=<new plugin>`: both are tuned
+and launched in the same ABBA rounds and reported as paired ratios.
 """
 
 from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import json
 import math
 import os
@@ -150,6 +155,61 @@ def variant_params(app: AppSpec, facts: str | None) -> str:
     return " ".join(params)
 
 
+PLUGIN_VARIANT_PREFIX = "pgas@"
+
+
+@dataclass(frozen=True)
+class PluginVariant:
+    """A `pgas@[label=]<plugin path>` scheduler: PGAS loaded from a specific plugin binary."""
+
+    key: str  # `pgas@<label>`, used in reports and sample tables
+    ident: str  # CMake-safe identifier
+    plugin: pathlib.Path
+
+
+def parse_plugin_variant(spec: str) -> PluginVariant | None:
+    """Parses `pgas@<path>` or `pgas@<label>=<path>`; returns None for other schedulers.
+
+    Several variants (e.g. a before and an after build of the plugin) are compiled side by
+    side and launched in the same balanced ABBA rounds, so their comparison is paired. Each
+    plugin finds its own `halide_profile_guided_worker` next to it, and the schedule cache key
+    includes the plugin binary's hash, so variants never replay each other's schedules.
+    """
+    if not spec.startswith(PLUGIN_VARIANT_PREFIX):
+        return None
+    rest = spec[len(PLUGIN_VARIANT_PREFIX) :]
+    label, sep, path = rest.partition("=")
+    if not sep:
+        path = rest
+        label = hashlib.sha256(
+            str(pathlib.Path(path).resolve()).encode("utf-8")
+        ).hexdigest()[:8]
+    plugin = pathlib.Path(path).expanduser().resolve()
+    if not re.fullmatch(r"[A-Za-z0-9_]+", label):
+        raise ValueError(f"plugin variant label must match [A-Za-z0-9_]+: {spec!r}")
+    if not plugin.is_file():
+        raise ValueError(f"plugin variant {spec!r}: no such file {plugin}")
+    return PluginVariant(
+        key=f"{PLUGIN_VARIANT_PREFIX}{label}", ident=f"pgas_at_{label}", plugin=plugin
+    )
+
+
+def scheduler_ident(sched: str) -> str:
+    """CMake-safe identifier for a scheduler name (plugin variants contain `@`)."""
+    variant = parse_plugin_variant(sched)
+    return variant.ident if variant is not None else sched
+
+
+def scheduler_key(sched: str) -> str:
+    """Name a scheduler is reported under (`pgas@<label>` for plugin variants)."""
+    variant = parse_plugin_variant(sched)
+    return variant.key if variant is not None else sched
+
+
+def is_pgas_family(sched: str) -> bool:
+    return sched == "pgas" or sched.startswith(PLUGIN_VARIANT_PREFIX)
+
+
 @dataclass
 class AppEvalRow:
     app: str
@@ -173,6 +233,10 @@ class AppEvalRow:
     # (> 1 means the facts make that scheduler's code faster), and PGAS vs manual with facts on.
     facts_effect: dict[str, float] = field(default_factory=dict)
     speedup_vs_manual_facts: float | None = None
+    # PGAS A/B: per PGAS-family scheduler other than the first, the median paired time ratio
+    # (first / this; > 1 means this variant is faster) and its min/max over rounds.
+    pgas_ab: dict[str, tuple[float, float, float]] = field(default_factory=dict)
+    pgas_variant_cold_tune_s: dict[str, float] = field(default_factory=dict)
     samples_ms: dict[str, list[float]] = field(default_factory=dict)
     # `--quiet-max-busy`: whole-machine CPU busy % observed right before each launch.
     launch_busy_pct: dict[str, list[float]] = field(default_factory=dict)
@@ -240,6 +304,17 @@ def generate_eval_cmakelists(
         "",
     ]
 
+    for sched in schedulers:
+        variant = parse_plugin_variant(sched)
+        if variant is not None:
+            lines.extend(
+                [
+                    f"add_library({variant.ident}_plugin MODULE IMPORTED)",
+                    f'set_target_properties({variant.ident}_plugin PROPERTIES IMPORTED_LOCATION "{variant.plugin.as_posix()}")',
+                ]
+            )
+    lines.append("")
+
     for app in apps:
         src_posix = (REPO_ROOT / app.generator_source).as_posix()
         link_clause = "LINK_LIBRARIES Halide::Tools" if app.needs_tools_link else ""
@@ -247,7 +322,11 @@ def generate_eval_cmakelists(
             f'add_halide_generator({app.name}_gen.generator SOURCES "{src_posix}" {link_clause})'
         )
         builds = [
-            (sched, f"{app.name}_{sched}{suffix}", variant_params(app, facts))
+            (
+                sched,
+                f"{app.name}_{scheduler_ident(sched)}{suffix}",
+                variant_params(app, facts),
+            )
             for sched in schedulers
             for suffix, facts in facts_variants(app, facts_mode)
         ]
@@ -307,13 +386,19 @@ def generate_eval_cmakelists(
                         ")",
                     ]
                 )
-            elif sched == "pgas":
+            elif is_pgas_family(sched):
                 report_posix = f"{cache_posix}/{lib_name}.report.json"
+                variant = parse_plugin_variant(sched)
+                plugin_clause = (
+                    f"    AUTOSCHEDULER ProfileGuided PLUGINS {variant.ident}_plugin"
+                    if variant is not None
+                    else "    AUTOSCHEDULER Halide::ProfileGuided"
+                )
                 lines.extend(
                     [
                         f"add_halide_library({lib_name} FROM {app.name}_gen.generator",
                         f"    GENERATOR {app.generator_name}",
-                        "    AUTOSCHEDULER Halide::ProfileGuided",
+                        plugin_clause,
                         f"    SCHEDULE {lib_name}_SCHED",
                         (
                             f"    PARAMS autoscheduler.budget_sec={budget_sec} "
@@ -511,6 +596,39 @@ def format_markdown_report(rows: list[AppEvalRow], schedulers: list[str]) -> str
                 "",
             ]
         )
+    ab_rows = [r for r in rows if r.pgas_ab]
+    if ab_rows:
+        out.extend(
+            [
+                "## PGAS A/B",
+                "",
+                "Ratio = median paired time ratio baseline / variant over the same ABBA rounds "
+                "(> 1: the variant is faster); range = min-max over rounds.",
+                "",
+                "| App | Comparison | Baseline (ms) | Variant (ms) | Ratio | Range |",
+                "| :--- | :--- | ---: | ---: | ---: | ---: |",
+            ]
+        )
+        ab_ratios: dict[str, list[float]] = {}
+        for r in ab_rows:
+            for label, (ratio, lo, hi) in r.pgas_ab.items():
+                variant, _, baseline = label.partition(" vs ")
+                base_s = r.samples_ms.get(baseline)
+                var_s = r.samples_ms.get(variant)
+                out.append(
+                    f"| `{r.app}` | {label} | "
+                    f"{fmt(statistics.median(base_s) if base_s else None)} | "
+                    f"{fmt(statistics.median(var_s) if var_s else None)} | "
+                    f"{ratio:.3f}x | {lo:.3f}-{hi:.3f} |"
+                )
+                ab_ratios.setdefault(label, []).append(ratio)
+        out.append("")
+        for label, ratios in ab_ratios.items():
+            out.append(
+                f"- **GeoMean {label}**: {fmt(geomean(ratios), '.3f', 'x')} "
+                f"(variant faster on {sum(1 for x in ratios if x > 1.0)}/{len(ratios)})"
+            )
+        out.append("")
     facts_rows = [r for r in rows if r.facts_effect]
     if facts_rows:
         out.extend(
@@ -562,7 +680,11 @@ def main() -> int:
         "--schedulers",
         type=str,
         default="manual,mullapudi2016,li2018,adams2019,pgas",
-        help="Comma-separated schedulers to compare.",
+        help="Comma-separated schedulers to compare. `pgas@[label=]<plugin path>` adds PGAS "
+        "loaded from that plugin binary (e.g. `pgas@before=old/libautoschedule_profileguided.so,"
+        "pgas@after=new/libautoschedule_profileguided.so`); all variants run in the same "
+        "balanced rounds and are compared to the first PGAS-family scheduler. Plugins must be "
+        "built against the same Halide as --halide-install.",
     )
     parser.add_argument(
         "--target",
@@ -627,6 +749,19 @@ def main() -> int:
         return 1
 
     schedulers = [s.strip() for s in args.schedulers.split(",") if s.strip()]
+    try:
+        variants = [v for v in map(parse_plugin_variant, schedulers) if v is not None]
+    except ValueError as e:
+        print(str(e), file=sys.stderr)
+        return 1
+    if len({v.ident for v in variants}) != len(variants):
+        print("Plugin variant labels must be unique.", file=sys.stderr)
+        return 1
+    if variants and os.environ.get("HL_PROFILE_GUIDED_WORKER"):
+        print(
+            "warning: HL_PROFILE_GUIDED_WORKER overrides every plugin variant's own worker",
+            file=sys.stderr,
+        )
     work_dir = args.work_dir.resolve()
     src_dir = work_dir / "src"
     bld_dir = work_dir / "build"
@@ -699,8 +834,8 @@ def main() -> int:
             for suffix, facts in facts_variants(app, args.interface_facts)
         ]
         for sched, suffix, facts in builds:
-            key = f"{sched}{suffix}"
-            target_name = f"{app.name}_{key}_rungen"
+            key = f"{scheduler_key(sched)}{suffix}"
+            target_name = f"{app.name}_{scheduler_ident(sched)}{suffix}_rungen"
             log_file = bld_dir / f"{target_name}_build.log"
             t0 = time.perf_counter()
             timed_out_build = False
@@ -738,6 +873,8 @@ def main() -> int:
                 failed_scheds.append(f"build_fail:{key}")
                 continue
 
+            if sched.startswith(PLUGIN_VARIANT_PREFIX) and not suffix:
+                row.pgas_variant_cold_tune_s[key] = elapsed_build
             if sched == "pgas" and not suffix:
                 row.pgas_cold_tune_s = elapsed_build
                 gen_exe = bld_dir / f"{app.name}_gen.generator{exe_suffix}"
@@ -890,6 +1027,17 @@ def main() -> int:
                 facts_ratios = paired_ratios(samples[base], samples[key])
                 if facts_ratios:
                     row.facts_effect[base] = statistics.median(facts_ratios)
+        pgas_keys = [
+            k for k in run_cmds if is_pgas_family(k.removesuffix(FACTS_SUFFIX))
+        ]
+        for key in pgas_keys[1:]:
+            ab_ratios = paired_ratios(samples[pgas_keys[0]], samples[key])
+            if ab_ratios:
+                row.pgas_ab[f"{key} vs {pgas_keys[0]}"] = (
+                    statistics.median(ab_ratios),
+                    min(ab_ratios),
+                    max(ab_ratios),
+                )
         manual_f, pgas_f = f"manual{FACTS_SUFFIX}", f"pgas{FACTS_SUFFIX}"
         if manual_f in run_cmds and pgas_f in run_cmds:
             facts_ratios = paired_ratios(samples[manual_f], samples[pgas_f])

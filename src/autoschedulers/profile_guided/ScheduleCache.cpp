@@ -22,8 +22,16 @@
 #include <vector>
 
 #ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <process.h>
+#include <windows.h>
 #else
+#include <dlfcn.h>
 #include <unistd.h>
 #endif
 
@@ -362,6 +370,43 @@ std::string make_temp_suffix() {
     return oss.str();
 }
 
+// SHA-256 of the binary containing this code (normally the plugin), computed once per process, so
+// schedules cached by a different PGAS build are never replayed (e.g. in before/after A/B runs).
+const std::string &plugin_build_identity() {
+    static const std::string identity = []() -> std::string {
+        std::string path;
+#ifdef _WIN32
+        HMODULE hm = nullptr;
+        char buf[4096];
+        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               reinterpret_cast<LPCSTR>(&plugin_build_identity), &hm) &&
+            hm != nullptr) {
+            const DWORD len = GetModuleFileNameA(hm, buf, static_cast<DWORD>(sizeof(buf)));
+            if (len > 0 && len < sizeof(buf)) {
+                path.assign(buf, len);
+            }
+        }
+#else
+        Dl_info info{};
+        if (dladdr(reinterpret_cast<const void *>(&plugin_build_identity), &info) != 0 &&
+            info.dli_fname != nullptr) {
+            path = info.dli_fname;
+        }
+#endif
+        std::ifstream in(path, std::ios::in | std::ios::binary);
+        if (path.empty() || !in.is_open()) {
+            return "unknown";
+        }
+        Sha256Hasher hasher;
+        char chunk[1 << 16];
+        while (in.read(chunk, sizeof(chunk)) || in.gcount() > 0) {
+            hasher.update(chunk, static_cast<size_t>(in.gcount()));
+        }
+        return hasher.finalize_hex();
+    }();
+    return identity;
+}
+
 // Appends target, hardware topology/profile, options, and input_spec digest header.
 void append_cache_environment_header(std::ostringstream &oss,
                                      const Target &target,
@@ -377,6 +422,7 @@ void append_cache_environment_header(std::ostringstream &oss,
     oss << kCacheKeyFormatTag << "\n"
         << "halide_version=" << HALIDE_VERSION_MAJOR << "."
         << HALIDE_VERSION_MINOR << "." << HALIDE_VERSION_PATCH << "\n"
+        << "plugin_build=" << plugin_build_identity() << "\n"
         << "target=" << normalized_target.to_string() << "\n";
     if (!options.hw_profile_path.empty()) {
         oss << "hw_profile=" << hw.to_json() << "\n";

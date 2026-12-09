@@ -14,8 +14,8 @@ namespace Internal {
 namespace Autoscheduler {
 namespace ProfileGuided {
 
-// Computes deterministic content-addressed key over Halide version, Target,
-// HardwareProfile JSON, serialized pipeline IR (or structural fallback),
+// Computes deterministic content-addressed key over Halide version, the PGAS plugin binary's
+// SHA-256, Target, HardwareProfile JSON, serialized pipeline IR (or structural fallback),
 // ArgumentEstimates, and schedule-affecting Options.
 std::string compute_cache_key(const Pipeline &pipeline,
                               const Target &target,

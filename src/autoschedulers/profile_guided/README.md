@@ -99,7 +99,7 @@ add_halide_library(
 | `input_spec`         | Synthetic                                    | Optional representative input specification JSON.                                                                          |
 | `sandbox_mode`       | `worker`                                     | `worker` (`halide_profile_guided_worker`) or `in_process`.                                                                 |
 | `exec_hook`          | *(empty)*                                    | Cross-compilation remote execution wrapper script.                                                                         |
-| `cache_dir`          | *(disabled)*                                 | Content-addressed disk cache directory.                                                                                    |
+| `cache_dir`          | *(disabled)*                                 | Content-addressed disk cache directory (keyed by pipeline, target, options, and the plugin binary's hash).                 |
 | `strict_determinism` | `0`                                          | Enforce deterministic seed, tie-breaking, and profile.                                                                     |
 | `seed`               | `1337`                                       | Deterministic PRNG seed.                                                                                                   |
 | `memory_limit`       | `0`                                          | Optional per-candidate allocation cap in bytes.                                                                            |
@@ -122,3 +122,19 @@ cross-compiling to it or for `strict_determinism=1`:
 DRAM and cache bandwidth for [`scripts/ceilings.py`](scripts/ceilings.py), and
 [`scripts/eval_apps.py`](scripts/eval_apps.py) `--hw-profile` runs a sweep with
 a fixed profile.
+
+## Regression Testing
+
+- `profile_guided_test_golden` (CTest label `golden`) snapshots the
+  deterministic phases (analysis, candidate enumeration, pruning and ranking,
+  analytical seeding, tactic proposals) of named fixtures on fixed targets with
+  checked-in hardware profiles into
+  `test/autoschedulers/profile_guided/golden/`. After an intended change, rerun
+  it with `PGAS_UPDATE_GOLDEN=1` and review the snapshot diff.
+- `profile_guided_test_schedule_roundtrip` checks that each emitted
+  `.schedule.h` lowers to the same Stmt as applying its `ScheduleTree`
+  in-process.
+- `eval_apps.py --schedulers pgas@before=<old plugin>,pgas@after=<new plugin>`
+  tunes and times two plugin builds in the same interleaved rounds and reports
+  their paired speedup. The schedule cache key includes the plugin binary's
+  hash, so one build never replays another's cached schedules.
