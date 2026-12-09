@@ -6,10 +6,11 @@ autoscheduler for CPU and GPU Halide pipelines. Instead of relying on static IR
 featurization and offline neural network weights, it combines:
 
 1. **Target-Free Program Algebra & Bounds Firewall (`ProgramAlgebra`,
-   `Analyzer`, `Helpers` producer-box queries)**: Extracts stage traits (`StageAlgebra`:
-   contractions, scatters, scans, modular phase periods, branch-folding
-   predicates) and composable `AccessRelation`s (`compose` / `unify`) once in
-   Phase 1, isolating all downstream passes from raw Halide ASTs,
+   `Analyzer`, `Helpers` producer-box queries)**: Extracts stage traits
+   (`StageAlgebra`: contractions, scatters, scans, modular phase periods,
+   branch-folding predicates) and composable `AccessRelation`s (`compose` /
+   `unify`) once in Phase 1, isolating all downstream passes from raw Halide
+   ASTs,
 2. **Declarative Hardware Capabilities & Cost Model (`HardwareProfile`,
    `HardwareModel`, `TargetDirective`)**: Separates physical execution units
    (SIMD, narrow `dotprod`/`VNNI`, ARM `SME2`, `MemoryType::Tile` `CUDA WMMA` /
@@ -48,7 +49,7 @@ pruner, and coordinate-descent rules.
 
 | Layer                           | Key Modules                                                            | Responsibility                                                                                                                                                                                |
 | :------------------------------ | :--------------------------------------------------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **1. Program Algebra**          | `ProgramAlgebra`, `Analyzer`, `Helpers` producer-box queries          | Target-free `StageAlgebra` & `AccessRelation` extraction; AST firewall for downstream passes.                                                                                                 |
+| **1. Program Algebra**          | `ProgramAlgebra`, `Analyzer`, `Helpers` producer-box queries           | Target-free `StageAlgebra` & `AccessRelation` extraction; AST firewall for downstream passes.                                                                                                 |
 | **2. Hardware Model**           | `HardwareProfile`, `HardwareModel`, `ScheduleTree::TargetDirective`    | Declarative `HardwareCapabilities` (`SIMD`, `SME2`, `CUDA WMMA`, `x86 AMX`, `Metal simdgroup_matrix`, atomics), `MemoryHierarchy`, and `CostModelParams`.                                     |
 | **3. Schedule State & Tactics** | `ScheduleState`, `PrimitiveRewrites`, `Tactics`, `Placement`, `Pruner` | Unified loop/footprint/`GPUShared`-liveness oracle, lock-aware Level-A rewrites, and Level-B `TacticRegistry` (`default_registry` & `cegar_registry`).                                        |
 | **4. Search & Verification**    | `SearchPipeline`, `GroupEval`, `SurrogateModel`, `EquivalenceVerifier` | 4-stage Group-and-Measure pipeline (`SubgraphGroupScreen` → `TacticalGroupMerge` → `BottleneckCEGAR` → `GuardAndConfirm`), $O(1)$ `MemoizedGroupEvaluator`, and numerical equivalence checks. |
