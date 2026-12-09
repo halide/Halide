@@ -1358,6 +1358,34 @@ public:
 // 7. BottleneckRefinementTactic: CEGAR Repairs & Local Neighborhood Rewrites
 // -----------------------------------------------------------------------------
 
+// SIMD lanes for the first output type of `node` (4 when it has none). Phase 4 moves size vector
+// splits from this rather than `natural_vector_lanes`, which looks at the widest output type.
+int cegar_lanes(const FuncNode &node, const HardwareModel &hw_model) {
+    return !node.output_types.empty() ? hw_model.raw_profile.simd.natural_lanes(node.output_types[0]) : 4;
+}
+
+// Splits `var` of `st` by `factor` and puts `(inner, outer)` where `var` was in the loop order.
+void split_loop_in_place(StageScheduleSpec &st,
+                         const std::string &var,
+                         const std::string &outer,
+                         const std::string &inner,
+                         int factor,
+                         TailStrategy tail,
+                         bool is_rvar) {
+    st.splits.push_back(SplitDirective{var, outer, inner, factor, tail, is_rvar});
+    std::vector<std::string> order;
+    order.reserve(st.reorder_vars.size() + 1);
+    for (const std::string &v : st.reorder_vars) {
+        if (v == var) {
+            order.push_back(inner);
+            order.push_back(outer);
+        } else {
+            order.push_back(v);
+        }
+    }
+    st.reorder_vars = std::move(order);
+}
+
 void propose_gather_scatter_moves(const ScheduleTree &base_tree,
                                   const FuncNode &node,
                                   const FuncProfileMetrics &metrics,
@@ -1430,10 +1458,7 @@ void propose_gather_scatter_moves(const ScheduleTree &base_tree,
     if (a0 == LoopAnnotation::Vectorize && a1 == LoopAnnotation::Serial) {
         for (SplitDirective &sp : fs->stages[0].splits) {
             if (sp.inner_var == v1 && !sp.is_rvar) {
-                const int lanes = !node.output_types.empty() ?
-                                      hw_model.raw_profile.simd.natural_lanes(node.output_types[0]) :
-                                      4;
-                sp.factor = (std::max)(sp.factor, lanes);
+                sp.factor = (std::max)(sp.factor, cegar_lanes(node, hw_model));
                 set_loop_annotation(fs->stages[0], v0, LoopAnnotation::Serial);
                 set_loop_annotation(fs->stages[0], v1, LoopAnnotation::Vectorize);
                 emit_move(out, "Neighbor", node.name, std::move(cand), node.subgraph_id, {node.name});
@@ -1526,8 +1551,7 @@ void propose_cegar_utilization_moves(const ScheduleTree &base_tree,
     }
 
     const int elem_bytes = (std::max)(1, !node.output_types.empty() ? node.output_types[0].bytes() : 4);
-    const int natural_v =
-        (std::max)(2, !node.output_types.empty() ? hw.simd.natural_lanes(node.output_types[0]) : 4);
+    const int natural_v = (std::max)(2, cegar_lanes(node, hw_model));
     const int cache_line_elems =
         (std::max)(natural_v,
                    (hw.cache_hierarchy.cache_line_bytes > 0 ?
@@ -1600,9 +1624,7 @@ void propose_cegar_vector_register_moves(const ScheduleTree &base_tree,
         return;
     }
 
-    const int natural_v = (std::max)(2, !node.output_types.empty() ?
-                                            hw_model.raw_profile.simd.natural_lanes(node.output_types[0]) :
-                                            4);
+    const int natural_v = (std::max)(2, cegar_lanes(node, hw_model));
     const StageScheduleSpec &st0 = orig->stages[0];
     for (size_t sp_i = 0; sp_i < st0.splits.size(); ++sp_i) {
         const SplitDirective &sp = st0.splits[sp_i];
@@ -1642,9 +1664,7 @@ void propose_cegar_locality_moves(const ScheduleTree &base_tree,
         return;
     }
 
-    const int natural_v = (std::max)(2, !node.output_types.empty() ?
-                                            hw_model.raw_profile.simd.natural_lanes(node.output_types[0]) :
-                                            4);
+    const int natural_v = (std::max)(2, cegar_lanes(node, hw_model));
     if (node.root_bounds.empty() || node.root_bounds[0].extent_est < natural_v * 32) {
         return;
     }
@@ -1666,27 +1686,9 @@ void propose_cegar_locality_moves(const ScheduleTree &base_tree,
             if (FuncScheduleSpec *fs = cand.find_func(node.name)) {
                 StageScheduleSpec &mst = fs->stages[0];
                 const std::string x_out = sp.outer_var + "_l2o";
-                const std::string x_in = sp.outer_var + "_l2i";
-                SplitDirective l2_sp;
-                l2_sp.old_var = sp.outer_var;
-                l2_sp.outer_var = x_out;
-                l2_sp.inner_var = x_in;
-                l2_sp.factor = sub_factor;
-                l2_sp.tail =
-                    st0.stage_index == 0 ? TailStrategy::ShiftInwards : TailStrategy::GuardWithIf;
-                l2_sp.is_rvar = false;
-                mst.splits.push_back(l2_sp);
-
-                std::vector<std::string> nr;
-                for (const std::string &rv : mst.reorder_vars) {
-                    if (rv == sp.outer_var) {
-                        nr.push_back(x_in);
-                        nr.push_back(x_out);
-                    } else {
-                        nr.push_back(rv);
-                    }
-                }
-                mst.reorder_vars = std::move(nr);
+                split_loop_in_place(mst, sp.outer_var, x_out, sp.outer_var + "_l2i", sub_factor,
+                                    st0.stage_index == 0 ? TailStrategy::ShiftInwards : TailStrategy::GuardWithIf,
+                                    /*is_rvar=*/false);
                 for (LoopBinding &lb : mst.bindings) {
                     if (lb.var == sp.outer_var && lb.annotation == LoopAnnotation::Parallel) {
                         lb.var = x_out;
@@ -2405,117 +2407,88 @@ void propose_cross_cut_storage_order_moves(const ScheduleTree &base_tree,
     }
 }
 
-int propose_tile_x_moves(const ScheduleTree &base_tree,
-                         const FuncScheduleSpec &orig,
-                         const FuncNode &node,
-                         const std::string &dim_x,
-                         int natural_v,
-                         const HardwareModel &hw_model,
-                         std::vector<ScheduleMove> &out) {
+// One tiled pure axis of a Func's stage 0 that `propose_tile_axis_moves` halves and doubles.
+struct TileAxis {
+    std::string dim;
+    // `tile_x` or `tile_y`, and the other one (for the GPU threads-per-block check).
+    int FuncScheduleSpec::*tile;
+    int FuncScheduleSpec::*cross_tile;
+    // Split index the other axis already claimed (-1 for none).
+    int skip_split;
+    // Smallest factor when the split's inner loop is vectorized, and otherwise.
+    int min_vectorized_factor;
+    int min_factor;
+    int max_factor;
+    // Whether a new factor must stay a multiple of the splits nested inside this one.
+    bool keep_inner_splits_divisible;
+};
+
+constexpr int kMaxTileXFactor = 1024;
+constexpr int kMaxTileYFactor = 256;
+// Lower bound on the GPU threads-per-block limit the tile moves respect.
+constexpr int kMinGpuThreadsPerBlock = 64;
+
+// Proposes halving and doubling the stage-0 split of `axis`. Returns the split's index, or -1.
+int propose_tile_axis_moves(const ScheduleTree &base_tree,
+                            const FuncScheduleSpec &orig,
+                            const FuncNode &node,
+                            const TileAxis &axis,
+                            const HardwareModel &hw_model,
+                            std::vector<ScheduleMove> &out) {
     const StageScheduleSpec &st0 = orig.stages[0];
-    int tx_split_idx = -1;
+    const int cur_tile = orig.*axis.tile;
+    int split_idx = -1;
     for (size_t i = 0; i < st0.splits.size(); ++i) {
+        if (static_cast<int>(i) == axis.skip_split) {
+            continue;
+        }
         const SplitDirective &sp = st0.splits[i];
-        if (!sp.is_rvar && (sp.old_var == dim_x || (orig.tile_x > 1 && sp.factor == orig.tile_x))) {
-            tx_split_idx = static_cast<int>(i);
+        if (!sp.is_rvar && (sp.old_var == axis.dim || (cur_tile > 1 && sp.factor == cur_tile))) {
+            split_idx = static_cast<int>(i);
             break;
         }
     }
-    if (tx_split_idx < 0) {
+    if (split_idx < 0) {
         return -1;
     }
 
-    const SplitDirective &tx_sp = st0.splits[static_cast<size_t>(tx_split_idx)];
-    const int old_tx = tx_sp.factor;
-    const LoopAnnotation inner_ann = get_loop_annotation(st0, tx_sp.inner_var);
-    const int downstream_min = min_downstream_split_factor(st0, tx_sp.inner_var);
-    const int min_tx = (std::max)(downstream_min,
-                                  inner_ann == LoopAnnotation::Vectorize ? natural_v : 2);
+    const SplitDirective &tile_sp = st0.splits[static_cast<size_t>(split_idx)];
+    const int old_f = tile_sp.factor;
+    const LoopAnnotation inner_ann = get_loop_annotation(st0, tile_sp.inner_var);
+    const int inner_min = min_downstream_split_factor(st0, tile_sp.inner_var);
+    const int min_f = (std::max)(inner_min, inner_ann == LoopAnnotation::Vectorize ?
+                                                axis.min_vectorized_factor :
+                                                axis.min_factor);
 
-    for (int new_tx : {old_tx / 2, old_tx * 2}) {
-        if (new_tx < min_tx || new_tx > 1024 || new_tx == old_tx) {
+    for (int new_f : {(std::max)(1, old_f / 2), old_f * 2}) {
+        if (new_f < min_f || new_f > axis.max_factor || new_f == old_f) {
             continue;
         }
-        if (downstream_min > 1 && (new_tx % downstream_min) != 0) {
+        if (axis.keep_inner_splits_divisible && inner_min > 1 && (new_f % inner_min) != 0) {
             continue;
         }
         if (hw_model.caps.is_gpu && inner_ann == LoopAnnotation::GPUThread) {
-            const int cur_ty = (std::max)(1, orig.tile_y);
-            if (new_tx * cur_ty > (std::max)(64, hw_model.caps.max_gpu_workgroup_threads)) {
+            const int cross = (std::max)(1, orig.*axis.cross_tile);
+            if (new_f * cross > (std::max)(kMinGpuThreadsPerBlock, hw_model.caps.max_gpu_workgroup_threads)) {
                 continue;
             }
         }
         ScheduleTree cand = base_tree;
         clear_compute_with_links(cand, node.name);
         if (FuncScheduleSpec *fs = cand.find_func(node.name)) {
-            fs->stages[0].splits[static_cast<size_t>(tx_split_idx)].factor = new_tx;
-            fs->tile_x = new_tx;
-            if (new_tx > old_tx && fs->memory_type == MemoryType::Stack) {
+            fs->stages[0].splits[static_cast<size_t>(split_idx)].factor = new_f;
+            fs->*axis.tile = new_f;
+            if (new_f > old_f && fs->memory_type == MemoryType::Stack) {
                 fs->memory_type = MemoryType::Auto;
             }
-            if (fs->fold_storage.has_value() && fs->fold_storage->dim_var == dim_x &&
+            if (fs->fold_storage.has_value() && fs->fold_storage->dim_var == axis.dim &&
                 fs->fold_storage->factor > 0) {
-                fs->fold_storage->factor = (std::max)(fs->fold_storage->factor, new_tx * 2);
+                fs->fold_storage->factor = (std::max)(fs->fold_storage->factor, new_f * 2);
             }
             emit_move(out, "Neighbor", node.name, std::move(cand), node.subgraph_id, {node.name});
         }
     }
-    return tx_split_idx;
-}
-
-void propose_tile_y_moves(const ScheduleTree &base_tree,
-                          const FuncScheduleSpec &orig,
-                          const FuncNode &node,
-                          const std::string &dim_y,
-                          int tx_split_idx,
-                          const HardwareModel &hw_model,
-                          std::vector<ScheduleMove> &out) {
-    const StageScheduleSpec &st0 = orig.stages[0];
-    int ty_split_idx = -1;
-    for (size_t i = 0; i < st0.splits.size(); ++i) {
-        if (static_cast<int>(i) == tx_split_idx) {
-            continue;
-        }
-        const SplitDirective &sp = st0.splits[i];
-        if (!sp.is_rvar && (sp.old_var == dim_y || (orig.tile_y > 1 && sp.factor == orig.tile_y))) {
-            ty_split_idx = static_cast<int>(i);
-            break;
-        }
-    }
-    if (ty_split_idx < 0) {
-        return;
-    }
-
-    const SplitDirective &ty_sp = st0.splits[static_cast<size_t>(ty_split_idx)];
-    const int old_ty = ty_sp.factor;
-    const LoopAnnotation inner_ann = get_loop_annotation(st0, ty_sp.inner_var);
-    const int min_ty = (std::max)(1, min_downstream_split_factor(st0, ty_sp.inner_var));
-
-    for (int new_ty : {(std::max)(1, old_ty / 2), old_ty * 2}) {
-        if (new_ty < min_ty || new_ty > 256 || new_ty == old_ty) {
-            continue;
-        }
-        if (hw_model.caps.is_gpu && inner_ann == LoopAnnotation::GPUThread) {
-            const int cur_tx = (std::max)(1, orig.tile_x);
-            if (cur_tx * new_ty > (std::max)(64, hw_model.caps.max_gpu_workgroup_threads)) {
-                continue;
-            }
-        }
-        ScheduleTree cand = base_tree;
-        clear_compute_with_links(cand, node.name);
-        if (FuncScheduleSpec *fs = cand.find_func(node.name)) {
-            fs->stages[0].splits[static_cast<size_t>(ty_split_idx)].factor = new_ty;
-            fs->tile_y = new_ty;
-            if (new_ty > old_ty && fs->memory_type == MemoryType::Stack) {
-                fs->memory_type = MemoryType::Auto;
-            }
-            if (fs->fold_storage.has_value() && fs->fold_storage->dim_var == dim_y &&
-                fs->fold_storage->factor > 0) {
-                fs->fold_storage->factor = (std::max)(fs->fold_storage->factor, new_ty * 2);
-            }
-            emit_move(out, "Neighbor", node.name, std::move(cand), node.subgraph_id, {node.name});
-        }
-    }
+    return split_idx;
 }
 
 void propose_active_stage_unroll_moves(const ScheduleTree &base_tree,
@@ -2578,28 +2551,8 @@ void propose_active_stage_unroll_moves(const ScheduleTree &base_tree,
             ScheduleTree cand = base_tree;
             if (FuncScheduleSpec *fs = cand.find_func(node.name)) {
                 StageScheduleSpec &st = fs->stages[target_stage_pos];
-                const std::string u_outer = rv + "_cd_uo";
                 const std::string u_inner = rv + "_cd_ui";
-                SplitDirective sp;
-                sp.old_var = rv;
-                sp.outer_var = u_outer;
-                sp.inner_var = u_inner;
-                sp.factor = u;
-                sp.tail = TailStrategy::GuardWithIf;
-                sp.is_rvar = is_rvar;
-                st.splits.push_back(sp);
-
-                std::vector<std::string> new_reorder;
-                new_reorder.reserve(st.reorder_vars.size() + 1);
-                for (const std::string &v : st.reorder_vars) {
-                    if (v == rv) {
-                        new_reorder.push_back(u_inner);
-                        new_reorder.push_back(u_outer);
-                    } else {
-                        new_reorder.push_back(v);
-                    }
-                }
-                st.reorder_vars = std::move(new_reorder);
+                split_loop_in_place(st, rv, rv + "_cd_uo", u_inner, u, TailStrategy::GuardWithIf, is_rvar);
                 set_loop_annotation(st, u_inner, LoopAnnotation::Unroll, is_rvar);
                 fs->unroll_factor = u;
                 emit_move(out, "Neighbor", node.name, std::move(cand), node.subgraph_id, {node.name});
@@ -2621,9 +2574,7 @@ void propose_tile_and_unroll_moves(const ScheduleTree &base_tree,
         return;
     }
 
-    const int natural_v = !node.output_types.empty() ?
-                              hw_model.raw_profile.simd.natural_lanes(node.output_types[0]) :
-                              4;
+    const int natural_v = cegar_lanes(node, hw_model);
     const bool is_gpu = hw_model.caps.is_gpu;
     bool has_gpu_block_reg_link = is_gpu && orig->memory_type == MemoryType::Register;
     if (is_gpu && !has_gpu_block_reg_link) {
@@ -2637,12 +2588,17 @@ void propose_tile_and_unroll_moves(const ScheduleTree &base_tree,
         }
     }
     if (!has_gpu_block_reg_link) {
-        const std::string &dim_x = node.stages[0].pure_dims[0].var;
-        const int tx_split_idx =
-            propose_tile_x_moves(base_tree, *orig, node, dim_x, natural_v, hw_model, out);
+        const TileAxis x_axis{node.stages[0].pure_dims[0].var, &FuncScheduleSpec::tile_x,
+                              &FuncScheduleSpec::tile_y, /*skip_split=*/-1,
+                              /*min_vectorized_factor=*/natural_v, /*min_factor=*/2, kMaxTileXFactor,
+                              /*keep_inner_splits_divisible=*/true};
+        const int tx_split_idx = propose_tile_axis_moves(base_tree, *orig, node, x_axis, hw_model, out);
         if (node.stages[0].pure_dims.size() >= 2) {
-            const std::string &dim_y = node.stages[0].pure_dims[1].var;
-            propose_tile_y_moves(base_tree, *orig, node, dim_y, tx_split_idx, hw_model, out);
+            const TileAxis y_axis{node.stages[0].pure_dims[1].var, &FuncScheduleSpec::tile_y,
+                                  &FuncScheduleSpec::tile_x, tx_split_idx,
+                                  /*min_vectorized_factor=*/1, /*min_factor=*/1, kMaxTileYFactor,
+                                  /*keep_inner_splits_divisible=*/false};
+            propose_tile_axis_moves(base_tree, *orig, node, y_axis, hw_model, out);
         }
     }
     propose_active_stage_unroll_moves(base_tree, *orig, node, has_gpu_block_reg_link, out);
