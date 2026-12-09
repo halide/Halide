@@ -165,84 +165,79 @@ uint64_t default_thread_stack_bytes_for_target(const Target &t) {
     return 8388608ULL;  // 8 MiB Linux / BSD pthread default
 }
 
+// Typical core and cache figures for a target family, used when the host is not probed.
+struct CpuPreset {
+    int performance_cores;
+    int efficiency_cores;
+    int smt_threads_per_core;
+    uint64_t l1d_bytes_per_core;
+    uint64_t l1d_set_stride_bytes;
+    uint64_t l2_bytes_per_core;
+    bool l2_shared_across_cluster;
+    int cores_per_l2_cluster;
+    uint64_t slc_or_l3_bytes;
+    int cache_line_bytes;
+    int tlb_entries;
+    int page_size_bytes;
+};
+
+constexpr uint64_t KiB = 1024;
+constexpr uint64_t MiB = 1024 * KiB;
+
+// clang-format off
+//                                    P   E   SMT   L1D        stride    L2          shared   cl   SLC/L3     line   TLB    page
+constexpr CpuPreset kX86Preset       {4,  0,  2,    32 * KiB,  4 * KiB,  1 * MiB,    false,   1,   8 * MiB,   64,    1024,  4096};
+constexpr CpuPreset kX86Avx512Preset {8,  0,  2,    48 * KiB,  4 * KiB,  1 * MiB,    false,   1,   16 * MiB,  64,    1024,  4096};
+constexpr CpuPreset kAppleMacPreset  {6,  4,  1,    64 * KiB,  8 * KiB,  4 * MiB,    true,    6,   16 * MiB,  128,   1024,  16384};
+constexpr CpuPreset kAppleIOSPreset  {2,  4,  1,    64 * KiB,  8 * KiB,  4 * MiB,    true,    2,   16 * MiB,  128,   1024,  16384};
+constexpr CpuPreset kArmPreset       {4,  0,  1,    64 * KiB,  4 * KiB,  512 * KiB,  false,   1,   4 * MiB,   64,    1024,  4096};
+constexpr CpuPreset kWasmPreset      {1,  0,  1,    32 * KiB,  4 * KiB,  512 * KiB,  false,   1,   4 * MiB,   64,    1024,  4096};
+constexpr CpuPreset kHexagonPreset   {4,  0,  1,    32 * KiB,  4 * KiB,  1 * MiB,    true,    4,   2 * MiB,   64,    512,   4096};
+// clang-format on
+
+void apply_cpu_preset(const CpuPreset &p, HardwareProfile &hw) {
+    hw.core_topology.performance_cores = p.performance_cores;
+    hw.core_topology.efficiency_cores = p.efficiency_cores;
+    hw.core_topology.smt_threads_per_core = p.smt_threads_per_core;
+    hw.cache_hierarchy.l1d_bytes_per_core = p.l1d_bytes_per_core;
+    hw.cache_hierarchy.l1d_set_stride_bytes = p.l1d_set_stride_bytes;
+    hw.cache_hierarchy.l2_bytes_per_core = p.l2_bytes_per_core;
+    hw.cache_hierarchy.l2_shared_across_cluster = p.l2_shared_across_cluster;
+    hw.cache_hierarchy.cores_per_l2_cluster = p.cores_per_l2_cluster;
+    hw.cache_hierarchy.slc_or_l3_bytes = p.slc_or_l3_bytes;
+    hw.cache_hierarchy.cache_line_bytes = p.cache_line_bytes;
+    hw.cache_hierarchy.tlb_entries = p.tlb_entries;
+    hw.cache_hierarchy.page_size_bytes = p.page_size_bytes;
+}
+
+// Applies the CPU preset for `t` (RISC-V, POWERPC and unknown targets keep the struct defaults).
 void apply_target_cpu_defaults(const Target &t, HardwareProfile &hw) {
     hw.core_topology.thread_stack_bytes = default_thread_stack_bytes_for_target(t);
     switch (t.arch) {
-    case Target::X86: {
-        const bool is_avx512 = (hw.simd.vector_bits >= 512);
-        hw.core_topology.performance_cores = is_avx512 ? 8 : 4;
-        hw.core_topology.efficiency_cores = 0;
-        hw.core_topology.smt_threads_per_core = 2;
-        hw.cache_hierarchy.l1d_bytes_per_core = is_avx512 ? 49152ULL : 32768ULL;
-        hw.cache_hierarchy.l1d_set_stride_bytes = 4096ULL;
-        hw.cache_hierarchy.l2_bytes_per_core = 1048576ULL;
-        hw.cache_hierarchy.l2_shared_across_cluster = false;
-        hw.cache_hierarchy.cores_per_l2_cluster = 1;
-        hw.cache_hierarchy.slc_or_l3_bytes = is_avx512 ? 16777216ULL : 8388608ULL;
-        hw.cache_hierarchy.cache_line_bytes = 64;
-        hw.cache_hierarchy.tlb_entries = 1024;
-        hw.cache_hierarchy.page_size_bytes = 4096;
+    case Target::X86:
+        apply_cpu_preset(hw.simd.vector_bits >= 512 ? kX86Avx512Preset : kX86Preset, hw);
         break;
-    }
-    case Target::ARM: {
+    case Target::ARM:
         if (t.os == Target::MacOS || t.os == Target::IOS) {
-            hw.core_topology.performance_cores = (t.os == Target::MacOS) ? 6 : 2;
-            hw.core_topology.efficiency_cores = 4;
-            hw.core_topology.smt_threads_per_core = 1;
-            hw.cache_hierarchy.l1d_bytes_per_core = 65536ULL;
-            hw.cache_hierarchy.l1d_set_stride_bytes = 8192ULL;
-            hw.cache_hierarchy.l2_bytes_per_core = 4194304ULL;
-            hw.cache_hierarchy.l2_shared_across_cluster = true;
-            hw.cache_hierarchy.cores_per_l2_cluster = hw.core_topology.performance_cores;
-            hw.cache_hierarchy.slc_or_l3_bytes = 16777216ULL;
-            hw.cache_hierarchy.cache_line_bytes = 128;
-            hw.cache_hierarchy.tlb_entries = 1024;
-            hw.cache_hierarchy.page_size_bytes = 16384;
-            hw.gpu.threadgroup_memory_bytes = 32768ULL;
+            apply_cpu_preset(t.os == Target::MacOS ? kAppleMacPreset : kAppleIOSPreset, hw);
+            hw.gpu.threadgroup_memory_bytes = 32 * KiB;
             hw.gpu.max_registers_per_thread = 128;
         } else {
-            hw.core_topology.performance_cores = 4;
-            hw.core_topology.efficiency_cores = (t.os == Target::Android) ? 4 : 0;
-            hw.core_topology.smt_threads_per_core = 1;
-            hw.cache_hierarchy.l1d_bytes_per_core = 65536ULL;
-            hw.cache_hierarchy.l2_bytes_per_core = 524288ULL;
-            hw.cache_hierarchy.l2_shared_across_cluster = false;
-            hw.cache_hierarchy.cores_per_l2_cluster = 1;
-            hw.cache_hierarchy.slc_or_l3_bytes = 4194304ULL;
-            hw.cache_hierarchy.cache_line_bytes = 64;
-            hw.cache_hierarchy.tlb_entries = 1024;
-            hw.cache_hierarchy.page_size_bytes = 4096;
+            apply_cpu_preset(kArmPreset, hw);
+            if (t.os == Target::Android) {
+                hw.core_topology.efficiency_cores = 4;
+            }
         }
         break;
-    }
-    case Target::WebAssembly: {
-        hw.core_topology.performance_cores = t.has_feature(Target::WasmThreads) ? 4 : 1;
-        hw.core_topology.efficiency_cores = 0;
-        hw.core_topology.smt_threads_per_core = 1;
-        hw.cache_hierarchy.l1d_bytes_per_core = 32768ULL;
-        hw.cache_hierarchy.l2_bytes_per_core = 524288ULL;
-        hw.cache_hierarchy.l2_shared_across_cluster = false;
-        hw.cache_hierarchy.cores_per_l2_cluster = 1;
-        hw.cache_hierarchy.slc_or_l3_bytes = 4194304ULL;
-        hw.cache_hierarchy.cache_line_bytes = 64;
-        hw.cache_hierarchy.tlb_entries = 1024;
-        hw.cache_hierarchy.page_size_bytes = 4096;
+    case Target::WebAssembly:
+        apply_cpu_preset(kWasmPreset, hw);
+        if (t.has_feature(Target::WasmThreads)) {
+            hw.core_topology.performance_cores = 4;
+        }
         break;
-    }
-    case Target::Hexagon: {
-        hw.core_topology.performance_cores = 4;
-        hw.core_topology.efficiency_cores = 0;
-        hw.core_topology.smt_threads_per_core = 1;
-        hw.cache_hierarchy.l1d_bytes_per_core = 32768ULL;
-        hw.cache_hierarchy.l2_bytes_per_core = 1048576ULL;
-        hw.cache_hierarchy.l2_shared_across_cluster = true;
-        hw.cache_hierarchy.cores_per_l2_cluster = 4;
-        hw.cache_hierarchy.slc_or_l3_bytes = 2097152ULL;
-        hw.cache_hierarchy.cache_line_bytes = 64;
-        hw.cache_hierarchy.tlb_entries = 512;
-        hw.cache_hierarchy.page_size_bytes = 4096;
+    case Target::Hexagon:
+        apply_cpu_preset(kHexagonPreset, hw);
         break;
-    }
     case Target::RISCV:
     case Target::POWERPC:
     case Target::ArchUnknown:
@@ -930,22 +925,62 @@ int cuda_fp32_cores_per_sm(int major, int minor) {
     }
 }
 
-// Writes static GPU compute limits and memory roofline figures into `hw.gpu` and `hw.memory_system`.
-void apply_fixed_gpu_preset(HardwareProfile &hw,
-                            int compute_units,
-                            int warp_width,
-                            int max_threads_per_group,
-                            uint64_t shared_mem_bytes,
-                            int max_regs_per_thread,
-                            double dram_bw_gbps,
-                            double peak_fp32_gflops) {
-    hw.gpu.compute_units = compute_units;
-    hw.gpu.warp_or_simdgroup_width = warp_width;
-    hw.gpu.max_threads_per_threadgroup = max_threads_per_group;
-    hw.gpu.threadgroup_memory_bytes = shared_mem_bytes;
-    hw.gpu.max_registers_per_thread = max_regs_per_thread;
-    hw.memory_system.sustained_dram_bw_gbps = dram_bw_gbps;
-    hw.memory_system.peak_fp32_gflops = peak_fp32_gflops;
+// Static GPU limits and roofline figures for one GPU API, used before (or instead of) a
+// live driver probe. Every preset uses 32-wide SIMD groups, 16-byte vector loads, and
+// 4-byte shared-memory banks.
+struct GpuPreset {
+    int compute_units;
+    int max_threads_per_group;
+    uint64_t shared_mem_bytes;
+    int max_registers_per_thread;
+    double dram_bw_gbps;
+    double peak_fp32_gflops;
+    int shared_memory_banks = 32;
+};
+
+GpuPreset cuda_gpu_preset(const Target &t) {
+    const int cc = t.get_cuda_capability_lower_bound();
+    const int major = (cc >= 30) ? (cc / 10) : 7;
+    const int minor = (cc >= 30) ? (cc % 10) : 5;
+    const int cus = (cc >= 80) ? 68 : 40;
+    const int max_regs = (major == 3 && minor == 0) ? 63 : 255;
+    const double bw_gbps = (cc >= 80) ? 600.0 : 360.0;
+    const double gflops =
+        static_cast<double>(cus) * static_cast<double>(cuda_fp32_cores_per_sm(major, minor)) * 2.0 * 1.7;
+    return {cus, 1024, 49152, max_regs, bw_gbps, gflops};
+}
+
+GpuPreset metal_gpu_preset(const Target &t) {
+    const int cus = (t.os == Target::IOS) ? 6 : 16;
+    const double bw_gbps = (t.os == Target::IOS) ? 68.0 : 150.0;
+    const double gflops = static_cast<double>(cus) * 128.0 * 2.0 * 1.3;
+    return {cus, 1024, 32768, 128, bw_gbps, gflops};
+}
+
+struct PortableGpuPreset {
+    Target::Feature api;
+    GpuPreset preset;
+};
+
+// Checked in order after CUDA and Metal; the first API the target enables wins.
+const PortableGpuPreset kPortableGpuPresets[] = {
+    {Target::Vulkan, {32, 1024, 32768, 128, 320.0, 8192.0}},
+    {Target::D3D12Compute, {36, 1024, 32768, 128, 360.0, 9216.0}},
+    {Target::OpenCL, {24, 512, 32768, 128, 240.0, 4096.0}},
+    {Target::WebGPU, {16, 256, 16384, 128, 160.0, 2048.0, /*shared_memory_banks=*/16}},
+};
+
+void apply_gpu_preset(const GpuPreset &p, HardwareProfile &hw) {
+    hw.gpu.compute_units = p.compute_units;
+    hw.gpu.warp_or_simdgroup_width = 32;
+    hw.gpu.max_threads_per_threadgroup = p.max_threads_per_group;
+    hw.gpu.threadgroup_memory_bytes = p.shared_mem_bytes;
+    hw.gpu.max_registers_per_thread = p.max_registers_per_thread;
+    hw.gpu.max_vector_load_bytes = 16;
+    hw.gpu.shared_memory_banks = p.shared_memory_banks;
+    hw.gpu.shared_bank_width_bytes = 4;
+    hw.memory_system.sustained_dram_bw_gbps = p.dram_bw_gbps;
+    hw.memory_system.peak_fp32_gflops = p.peak_fp32_gflops;
 }
 
 // Populates deterministic GPU and memory roofline defaults from `Target` GPU API features before optional live driver probing.
@@ -953,47 +988,17 @@ void apply_gpu_api_defaults(const Target &t, HardwareProfile &hw) {
     hw.gpu.present = true;
 
     if (t.has_feature(Target::CUDA)) {
-        const int cc = t.get_cuda_capability_lower_bound();
-        const int major = (cc >= 30) ? (cc / 10) : 7;
-        const int minor = (cc >= 30) ? (cc % 10) : 5;
-        const int cus = (cc >= 80) ? 68 : 40;
-        const int max_regs = (major == 3 && minor == 0) ? 63 : 255;
-        const double bw_gbps = (cc >= 80) ? 600.0 : 360.0;
-        const double gflops =
-            static_cast<double>(cus) * static_cast<double>(cuda_fp32_cores_per_sm(major, minor)) * 2.0 * 1.7;
-        apply_fixed_gpu_preset(hw, cus, 32, 1024, 49152ULL, max_regs, bw_gbps, gflops);
-        hw.gpu.max_vector_load_bytes = 16;
-        hw.gpu.shared_memory_banks = 32;
-        hw.gpu.shared_bank_width_bytes = 4;
+        apply_gpu_preset(cuda_gpu_preset(t), hw);
     } else if (t.has_feature(Target::Metal)) {
-        const int cus = (t.os == Target::IOS) ? 6 : 16;
-        const double bw_gbps = (t.os == Target::IOS) ? 68.0 : 150.0;
-        const double gflops = static_cast<double>(cus) * 128.0 * 2.0 * 1.3;
-        apply_fixed_gpu_preset(hw, cus, 32, 1024, 32768ULL, 128, bw_gbps, gflops);
-        hw.gpu.max_vector_load_bytes = 16;
-        hw.gpu.shared_memory_banks = 32;
-        hw.gpu.shared_bank_width_bytes = 4;
+        apply_gpu_preset(metal_gpu_preset(t), hw);
         hw.gpu.unified_memory = (t.arch == Target::ARM);
-    } else if (t.has_feature(Target::Vulkan)) {
-        apply_fixed_gpu_preset(hw, 32, 32, 1024, 32768ULL, 128, 320.0, 8192.0);
-        hw.gpu.max_vector_load_bytes = 16;
-        hw.gpu.shared_memory_banks = 32;
-        hw.gpu.shared_bank_width_bytes = 4;
-    } else if (t.has_feature(Target::D3D12Compute)) {
-        apply_fixed_gpu_preset(hw, 36, 32, 1024, 32768ULL, 128, 360.0, 9216.0);
-        hw.gpu.max_vector_load_bytes = 16;
-        hw.gpu.shared_memory_banks = 32;
-        hw.gpu.shared_bank_width_bytes = 4;
-    } else if (t.has_feature(Target::OpenCL)) {
-        apply_fixed_gpu_preset(hw, 24, 32, 512, 32768ULL, 128, 240.0, 4096.0);
-        hw.gpu.max_vector_load_bytes = 16;
-        hw.gpu.shared_memory_banks = 32;
-        hw.gpu.shared_bank_width_bytes = 4;
-    } else if (t.has_feature(Target::WebGPU)) {
-        apply_fixed_gpu_preset(hw, 16, 32, 256, 16384ULL, 128, 160.0, 2048.0);
-        hw.gpu.max_vector_load_bytes = 16;
-        hw.gpu.shared_memory_banks = 16;
-        hw.gpu.shared_bank_width_bytes = 4;
+    } else {
+        for (const PortableGpuPreset &p : kPortableGpuPresets) {
+            if (t.has_feature(p.api)) {
+                apply_gpu_preset(p.preset, hw);
+                break;
+            }
+        }
     }
 
     hw.memory_system.ridge_point_flops_per_byte =
