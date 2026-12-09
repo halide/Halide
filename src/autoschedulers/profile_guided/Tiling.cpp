@@ -605,19 +605,9 @@ CPUVectorDims select_cpu_vector_and_secondary_dims(const FuncScheduleSpec &spec,
     return sel;
 }
 
-// Applies 1D strip, 2D L2 tile, or L1 cache-line transpose blocking, inner channel permutation,
-// and outer task parallelization to a `ComputeRoot` CPU pure stage.
-// Mutates `spec` (`tile_x`, `tile_y`, `unroll_factor`), `st`, and `used_vars`.
-void apply_cpu_root_tiling(FuncScheduleSpec &spec,
-                           StageScheduleSpec &st,
-                           const FuncNode &node,
-                           const StageDimsInfo &dims,
-                           const CPUVectorDims &sel,
-                           const Target &target,
-                           const HardwareProfile &hw,
-                           const CPUCandidateConfig &cpu_cfg,
-                           const GrammarTuningConfig &gtune,
-                           std::set<std::string> &used_vars) {
+// Picks the CPU tile row dimension: the first pure dim that is neither the SIMD dim nor the
+// secondary (channel) dim, else the first non-SIMD dim (-1 for 1D stages).
+int select_cpu_tile_y_dim(const StageDimsInfo &dims, const CPUVectorDims &sel) {
     int y_idx = -1;
     for (int i = 0; i < static_cast<int>(dims.pure_dims.size()); ++i) {
         if (i != sel.vec_idx && i != sel.sec_idx) {
@@ -633,6 +623,98 @@ void apply_cpu_root_tiling(FuncScheduleSpec &spec,
             }
         }
     }
+    return y_idx;
+}
+
+// Requested rows per CPU tile along `y_idx`: `cpu_cfg.tile_y`, widened to absorb a small boundary
+// sliver on large internal tiles and narrowed when too few outer tasks would remain to balance
+// work across cores.
+int choose_cpu_tile_rows(const FuncNode &node,
+                         const StageDimsInfo &dims,
+                         const CPUVectorDims &sel,
+                         int y_idx,
+                         int tx_outer_used,
+                         bool want_transpose_l1,
+                         bool do_inner_sec,
+                         const HardwareProfile &hw,
+                         const CPUCandidateConfig &cpu_cfg,
+                         const GrammarTuningConfig &gtune) {
+    const DimBound &dy = dims.pure_dims[y_idx];
+    const DimBound &vec_dim = dims.pure_dims[sel.vec_idx];
+    int req_ty = (std::max)(1, cpu_cfg.tile_y);
+    if (!node.is_output && req_ty >= 128 && dy.extent_est > req_ty * 2) {
+        const int64_t ny_fit = dy.extent_est / req_ty;
+        const int64_t rem_y = dy.extent_est - ny_fit * req_ty;
+        if (ny_fit >= 2 && rem_y > 0 && rem_y * 4 <= ny_fit * req_ty) {
+            req_ty = static_cast<int>((dy.extent_est + ny_fit - 1) / ny_fit);
+        }
+    }
+    // Ensure enough outer parallel tasks for work-stealing and multi-CCD L3 balance whenever
+    // splitting `dy` finer leaves >= `min_parallel_work_ops` per task; preserve exact 1-wave
+    // 2D sliding-window grids (`cur_tasks == eff_threads`) so warm-up recompute does not double.
+    const int eff_threads_y = (std::max)(1, hw.core_topology.effective_threads());
+    const int64_t x_tile_trips = (tx_outer_used > 0) ?
+                                     ((vec_dim.extent_est + tx_outer_used - 1) / tx_outer_used) :
+                                     int64_t{1};
+    if (req_ty >= 16 && eff_threads_y >= 4 && cpu_cfg.unroll_y <= 1 && !want_transpose_l1 &&
+        dims.pure_dims[y_idx].extent_est > req_ty) {
+        int64_t outer_extra_trips = x_tile_trips;
+        for (int i = 0; i < static_cast<int>(dims.pure_dims.size()); ++i) {
+            if (i == sel.vec_idx || i == y_idx || (do_inner_sec && i == sel.sec_idx)) {
+                continue;
+            }
+            outer_extra_trips = (std::min)(int64_t{1} << 20,
+                                           outer_extra_trips * (std::max)(int64_t{1}, dims.pure_dims[i].extent_est));
+        }
+        const int64_t cur_tasks = ((dy.extent_est + req_ty - 1) / req_ty) * outer_extra_trips;
+        const bool exact_2d_wave =
+            (cpu_cfg.lattice_level == DominanceLatticeLevel::SlidingRing ||
+             !hw.core_topology.heterogeneous_perf_cores) &&
+            (tx_outer_used > 0 && cur_tasks >= eff_threads_y && (cur_tasks % eff_threads_y) == 0);
+        const int64_t slack_mult = hw.core_topology.heterogeneous_perf_cores ? int64_t{4} : int64_t{2};
+        const int64_t target_tasks = exact_2d_wave ?
+                                         static_cast<int64_t>(eff_threads_y) :
+                                         static_cast<int64_t>(eff_threads_y) * slack_mult;
+        if (cur_tasks < target_tasks &&
+            total_node_work_ops(node) >= target_tasks * gtune.min_parallel_work_ops) {
+            const int64_t min_ty_floor = hw.core_topology.heterogeneous_perf_cores ? int64_t{8} : int64_t{16};
+            const int64_t max_ty_for_slack =
+                (std::max)(min_ty_floor,
+                           (dy.extent_est * outer_extra_trips) / (std::max)(int64_t{1}, target_tasks));
+            req_ty = (std::min)(req_ty, static_cast<int>(max_ty_for_slack));
+        }
+    }
+    return req_ty;
+}
+
+// Estimated ALU + memory ops of one evaluation of stage `stage_index` over its pure domain
+// (saturating at 2^40).
+int64_t estimate_stage_work_ops(const FuncNode &node, const StageDimsInfo &dims, int stage_index) {
+    int64_t stage0_pts = 1;
+    for (const DimBound &db : dims.pure_dims) {
+        stage0_pts = (std::min)(int64_t{1} << 40, stage0_pts * (std::max)(int64_t{1}, db.extent_est));
+    }
+    const StageAnalysis *sa_st0 = find_stage_analysis(node, stage_index);
+    const int64_t stage0_ops_per_pt =
+        sa_st0 ? (std::max)(int64_t{1}, sa_st0->ops.total_alu_ops() + sa_st0->ops.loads + sa_st0->ops.stores) :
+                 int64_t{1};
+    return (stage0_pts > (int64_t{1} << 40) / stage0_ops_per_pt) ? (int64_t{1} << 40) : (stage0_pts * stage0_ops_per_pt);
+}
+
+// Applies 1D strip, 2D L2 tile, or L1 cache-line transpose blocking, inner channel permutation,
+// and outer task parallelization to a `ComputeRoot` CPU pure stage.
+// Mutates `spec` (`tile_x`, `tile_y`, `unroll_factor`), `st`, and `used_vars`.
+void apply_cpu_root_tiling(FuncScheduleSpec &spec,
+                           StageScheduleSpec &st,
+                           const FuncNode &node,
+                           const StageDimsInfo &dims,
+                           const CPUVectorDims &sel,
+                           const Target &target,
+                           const HardwareProfile &hw,
+                           const CPUCandidateConfig &cpu_cfg,
+                           const GrammarTuningConfig &gtune,
+                           std::set<std::string> &used_vars) {
+    const int y_idx = select_cpu_tile_y_dim(dims, sel);
 
     const StageAnalysis *sa0 = find_stage_analysis(node, 0);
     const DimBound &vec_dim = dims.pure_dims[sel.vec_idx];
@@ -760,49 +842,8 @@ void apply_cpu_root_tiling(FuncScheduleSpec &spec,
     bool yi_unrolled = false;
     if (y_idx >= 0) {
         const DimBound &dy = dims.pure_dims[y_idx];
-        int req_ty = (std::max)(1, cpu_cfg.tile_y);
-        if (!node.is_output && req_ty >= 128 && dy.extent_est > req_ty * 2) {
-            const int64_t ny_fit = dy.extent_est / req_ty;
-            const int64_t rem_y = dy.extent_est - ny_fit * req_ty;
-            if (ny_fit >= 2 && rem_y > 0 && rem_y * 4 <= ny_fit * req_ty) {
-                req_ty = static_cast<int>((dy.extent_est + ny_fit - 1) / ny_fit);
-            }
-        }
-        // Ensure enough outer parallel tasks for work-stealing and multi-CCD L3 balance whenever
-        // splitting `dy` finer leaves >= `min_parallel_work_ops` per task; preserve exact 1-wave
-        // 2D sliding-window grids (`cur_tasks == eff_threads`) so warm-up recompute does not double.
-        const int eff_threads_y = (std::max)(1, hw.core_topology.effective_threads());
-        const int64_t x_tile_trips = (tx_outer_used > 0) ?
-                                         ((vec_dim.extent_est + tx_outer_used - 1) / tx_outer_used) :
-                                         int64_t{1};
-        if (req_ty >= 16 && eff_threads_y >= 4 && cpu_cfg.unroll_y <= 1 && !want_transpose_l1 &&
-            dims.pure_dims[y_idx].extent_est > req_ty) {
-            int64_t outer_extra_trips = x_tile_trips;
-            for (int i = 0; i < static_cast<int>(dims.pure_dims.size()); ++i) {
-                if (i == sel.vec_idx || i == y_idx || (do_inner_sec && i == sel.sec_idx)) {
-                    continue;
-                }
-                outer_extra_trips = (std::min)(int64_t{1} << 20,
-                                               outer_extra_trips * (std::max)(int64_t{1}, dims.pure_dims[i].extent_est));
-            }
-            const int64_t cur_tasks = ((dy.extent_est + req_ty - 1) / req_ty) * outer_extra_trips;
-            const bool exact_2d_wave =
-                (cpu_cfg.lattice_level == DominanceLatticeLevel::SlidingRing ||
-                 !hw.core_topology.heterogeneous_perf_cores) &&
-                (tx_outer_used > 0 && cur_tasks >= eff_threads_y && (cur_tasks % eff_threads_y) == 0);
-            const int64_t slack_mult = hw.core_topology.heterogeneous_perf_cores ? int64_t{4} : int64_t{2};
-            const int64_t target_tasks = exact_2d_wave ?
-                                             static_cast<int64_t>(eff_threads_y) :
-                                             static_cast<int64_t>(eff_threads_y) * slack_mult;
-            if (cur_tasks < target_tasks &&
-                total_node_work_ops(node) >= target_tasks * gtune.min_parallel_work_ops) {
-                const int64_t min_ty_floor = hw.core_topology.heterogeneous_perf_cores ? int64_t{8} : int64_t{16};
-                const int64_t max_ty_for_slack =
-                    (std::max)(min_ty_floor,
-                               (dy.extent_est * outer_extra_trips) / (std::max)(int64_t{1}, target_tasks));
-                req_ty = (std::min)(req_ty, static_cast<int>(max_ty_for_slack));
-            }
-        }
+        int req_ty = choose_cpu_tile_rows(node, dims, sel, y_idx, tx_outer_used, want_transpose_l1, do_inner_sec,
+                                          hw, cpu_cfg, gtune);
         if (qy > 1 && req_ty > 1) {
             req_ty = ((req_ty + qy - 1) / qy) * qy;
         }
@@ -962,17 +1003,8 @@ void apply_cpu_root_tiling(FuncScheduleSpec &spec,
     }
 
     const int eff_threads = (std::max)(1, hw.core_topology.effective_threads());
-    int64_t stage0_pts = 1;
-    for (const DimBound &db : dims.pure_dims) {
-        stage0_pts = (std::min)(int64_t{1} << 40, stage0_pts * (std::max)(int64_t{1}, db.extent_est));
-    }
-    const StageAnalysis *sa_st0 = find_stage_analysis(node, st.stage_index);
-    const int64_t stage0_ops_per_pt =
-        sa_st0 ? (std::max)(int64_t{1}, sa_st0->ops.total_alu_ops() + sa_st0->ops.loads + sa_st0->ops.stores) :
-                 int64_t{1};
-    const int64_t stage0_est_ops =
-        (stage0_pts > (int64_t{1} << 40) / stage0_ops_per_pt) ? (int64_t{1} << 40) : (stage0_pts * stage0_ops_per_pt);
-    const bool worthwhile_parallel = (eff_threads > 1) && (stage0_est_ops >= gtune.min_parallel_work_ops);
+    const bool worthwhile_parallel =
+        (eff_threads > 1) && (estimate_stage_work_ops(node, dims, st.stage_index) >= gtune.min_parallel_work_ops);
 
     if (worthwhile_parallel && !outer_dims.empty()) {
         int64_t outermost_tasks = 1;
