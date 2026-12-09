@@ -25,6 +25,9 @@ struct SubgraphIsoGroup {
     std::vector<int> member_subgraphs;
 };
 
+// Sum of `estimated_root_points` over the Funcs of `sg`.
+int64_t subgraph_root_points(const FuncGraphInfo &dag, const Subgraph &sg);
+
 // Partitions `subgraphs` into canonical structural isomorphism classes modulo spatial extent
 // (separating L1-resident, L2-resident, and DRAM-streaming working-set tiers so coarse apex
 // pyramid octaves never inherit streaming DRAM schedules from full-resolution octaves).
