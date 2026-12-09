@@ -254,6 +254,14 @@ struct ScheduleTree {
     FuncScheduleSpec *find_func(const std::string &name);
 };
 
+// Extent the full pipeline computes for each pure dim of `spec`'s pure stage when the required
+// extent is `required[d]`: `RoundUp` splits round it up to a multiple of their factor (nested
+// splits compound), other tails compute exactly the required extent. Fusing outer loops does not
+// change the computed region; a split of a fused loop is treated as exact.
+std::vector<int64_t> round_up_computed_extents(const FuncScheduleSpec &spec,
+                                               const std::vector<std::string> &pure_args,
+                                               const std::vector<int64_t> &required);
+
 }  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal

@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstdint>
 #include <fstream>
+#include <functional>
 #include <iomanip>
 #include <limits>
 #include <locale>
@@ -1493,6 +1494,46 @@ void ScheduleTree::save_to_json_file(const std::string &path) const {
     ofs.write(data.data(), static_cast<std::streamsize>(data.size()));
     user_assert(ofs.good())
         << "ProfileGuided: I/O error writing ScheduleTree JSON file '" << path << "'\n";
+}
+
+std::vector<int64_t> round_up_computed_extents(const FuncScheduleSpec &spec,
+                                               const std::vector<std::string> &pure_args,
+                                               const std::vector<int64_t> &required) {
+    std::vector<int64_t> computed = required;
+    const StageScheduleSpec *st = nullptr;
+    for (const StageScheduleSpec &s : spec.stages) {
+        if (s.stage_index == 0) {
+            st = &s;
+        }
+    }
+    if (st == nullptr) {
+        return computed;
+    }
+    std::map<std::string, const SplitDirective *> split_of;
+    for (const SplitDirective &sp : st->splits) {
+        split_of[sp.old_var] = &sp;
+    }
+    std::map<std::string, int64_t> extent;
+    for (size_t d = 0; d < pure_args.size() && d < required.size(); ++d) {
+        extent[pure_args[d]] = required[d];
+    }
+    for (const SplitDirective &sp : st->splits) {
+        const int64_t e = extent.count(sp.old_var) ? extent[sp.old_var] : 1;
+        const int64_t f = (std::max)(1, sp.factor);
+        extent[sp.outer_var] = (e + f - 1) / f;
+        extent[sp.inner_var] = f;
+    }
+    std::function<int64_t(const std::string &)> computed_extent = [&](const std::string &v) -> int64_t {
+        auto it = split_of.find(v);
+        if (it == split_of.end() || it->second->tail != TailStrategy::RoundUp) {
+            return extent[v];
+        }
+        return computed_extent(it->second->outer_var) * computed_extent(it->second->inner_var);
+    };
+    for (size_t d = 0; d < pure_args.size() && d < computed.size(); ++d) {
+        computed[d] = (std::max)(required[d], computed_extent(pure_args[d]));
+    }
+    return computed;
 }
 
 ScheduleTree ScheduleTree::lift_from_pipeline(const FuncGraphInfo &dag,
