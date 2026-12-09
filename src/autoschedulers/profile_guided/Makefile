@@ -37,6 +37,7 @@ PROFILE_GUIDED_PLUGIN_SRCS = \
 	$(SRC)/PipelineIO.cpp \
 	$(SRC)/Placement.cpp \
 	$(SRC)/PrimitiveRewrites.cpp \
+	$(SRC)/ProcessUtil.cpp \
 	$(SRC)/ProfileGuided.cpp \
 	$(SRC)/ProgramAlgebra.cpp \
 	$(SRC)/ProxyTrace.cpp \
@@ -75,6 +76,7 @@ PROFILE_GUIDED_WORKER_SRCS = \
 	$(SRC)/JsonParser.cpp \
 	$(SRC)/Options.cpp \
 	$(SRC)/PipelineIO.cpp \
+	$(SRC)/ProcessUtil.cpp \
 	$(SRC)/ProgramAlgebra.cpp \
 	$(SRC)/RecomputeOrStore.cpp \
 	$(SRC)/RemoteHook.cpp \

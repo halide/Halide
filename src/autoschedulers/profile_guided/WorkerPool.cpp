@@ -1,6 +1,7 @@
 #include "WorkerPool.h"
 
 #include "ASLog.h"
+#include "ProcessUtil.h"
 #include "WorkerProtocol.h"
 
 #include <algorithm>
@@ -8,7 +9,6 @@
 #include <condition_variable>
 #include <cstring>
 #include <deque>
-#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -50,6 +50,42 @@ using Clock = std::chrono::steady_clock;
 
 Clock::time_point after_sec(double sec) {
     return Clock::now() + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>((std::max)(0.0, sec)));
+}
+
+// A capped batch may run this far past its budget before compiles in flight are abandoned.
+constexpr std::chrono::milliseconds kBatchCapSlack{2000};
+// The cap applies only when it ends at least this long before the run deadline.
+constexpr std::chrono::milliseconds kRunDeadlineMargin{2000};
+// Batches shorter than this stop timing ready candidates `kShortBatchTimingGrace` after their budget.
+constexpr double kShortBatchSec = 6.0;
+constexpr std::chrono::milliseconds kShortBatchTimingGrace{2500};
+
+struct BatchDeadlines {
+    Clock::time_point start_by;  // no new compile starts after this
+    Clock::time_point hard;      // compiles still running are abandoned
+    Clock::time_point timing;    // ready candidates are skipped instead of timed
+};
+
+BatchDeadlines make_batch_deadlines(double budget_sec, std::optional<Clock::time_point> run_deadline,
+                                    bool enforce_batch_hard_cap) {
+    BatchDeadlines d;
+    d.start_by = after_sec(budget_sec);
+    // Only batches that explicitly reserve budget for downstream phases (Phase 3b protecting
+    // Phase 3c) enforce `batch_cap`; Phase 3a/3c/4 allow an in-flight compile to finish up to the
+    // run deadline so slow first waves are never aborted early.
+    const Clock::time_point batch_cap = d.start_by + kBatchCapSlack;
+    d.hard = run_deadline.has_value() ?
+                 ((enforce_batch_hard_cap && batch_cap + kRunDeadlineMargin < *run_deadline) ?
+                      batch_cap :
+                      (std::max)(*run_deadline, d.start_by)) :
+                 d.start_by;
+    // Short micro-batches give ready workers only a bounded grace window, so small Phase 3b GPU
+    // batches never overrun by 8-10 s, while full-pipeline Phase 3a/3c batches never discard an
+    // already-compiled candidate.
+    d.timing = (budget_sec < kShortBatchSec) ?
+                   (std::min)(d.hard, d.start_by + kShortBatchTimingGrace) :
+                   d.hard;
+    return d;
 }
 
 CandidateRunResult failed_result(const std::string &message, bool timed_out = false) {
@@ -136,19 +172,10 @@ public:
 
         // Kill-on-close job: the worker dies with this handle (or with the plugin's host process)
         // and is capped at the per-candidate memory limit plus JIT headroom.
-        job_ = CreateJobObjectA(nullptr, nullptr);
+        job_ = static_cast<HANDLE>(create_kill_on_close_job(
+            JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION,
+            memory_limit_bytes > 0 ? memory_limit_bytes + kJitHeadroomBytes : 0));
         if (job_ != nullptr) {
-            JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli{};
-            jeli.BasicLimitInformation.LimitFlags =
-                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
-            if (memory_limit_bytes > 0) {
-                constexpr uint64_t kJitHeadroomBytes = 512ULL << 20;
-                jeli.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_PROCESS_MEMORY;
-                jeli.ProcessMemoryLimit = static_cast<SIZE_T>(
-                    (std::min)(memory_limit_bytes + kJitHeadroomBytes,
-                               static_cast<uint64_t>((std::numeric_limits<SIZE_T>::max)())));
-            }
-            SetInformationJobObject(job_, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli));
             if (!AssignProcessToJobObject(job_, pi.hProcess)) {
                 aslog(1) << "ProfileGuided: AssignProcessToJobObject failed for worker (Win32 error "
                          << GetLastError() << "); its memory limit is not enforced.\n";
@@ -186,11 +213,7 @@ public:
         if (proc_ == nullptr || exited_) {
             return;
         }
-        if (job_ != nullptr) {
-            TerminateJobObject(job_, 1);
-        }
-        TerminateProcess(proc_, 1);
-        WaitForSingleObject(proc_, 2000);
+        terminate_and_reap(job_, proc_);
         exited_ = true;
     }
 
@@ -371,10 +394,8 @@ public:
         if (pid_ <= 0 || reaped_) {
             return;
         }
-        ::kill(-pid_, SIGKILL);
-        ::kill(pid_, SIGKILL);
-        ::kill(-pid_, SIGCONT);
-        reap();
+        terminate_and_reap(pid_, &status_);
+        reaped_ = true;
     }
 
     void set_suspended(bool suspended) {
@@ -392,9 +413,9 @@ public:
             r.error_message = "Worker terminated by signal " + std::to_string(sig);
         } else if (WIFEXITED(status_)) {
             const int code = WEXITSTATUS(status_);
-            r.out_of_memory = (code == 78);
+            r.out_of_memory = (code == kWorkerOomExitStatus);
             r.error_message = r.out_of_memory ?
-                                  "Worker exceeded memory_limit_bytes (exit status 78)" :
+                                  "Worker exceeded memory_limit_bytes (exit status " + std::to_string(code) + ")" :
                                   ("Worker exited with status " + std::to_string(code));
         } else {
             r.error_message = "Worker exited abnormally";
@@ -407,8 +428,7 @@ private:
         if (pid_ <= 0 || reaped_) {
             return;
         }
-        while (waitpid(pid_, &status_, 0) < 0 && errno == EINTR) {
-        }
+        waitpid_retry(pid_, &status_);
         reaped_ = true;
     }
 
@@ -473,37 +493,20 @@ public:
 
         Batch b{batch, std::vector<CandidateRunResult>(batch.requests.size()),
                 std::vector<bool>(batch.requests.size(), false), compile_sec_[batch.pipeline_key]};
-        const Clock::time_point batch_deadline = after_sec(budget_sec);
-        // Only batches that explicitly reserve budget for downstream phases (Phase 3b protecting
-        // Phase 3c) enforce `batch_cap` against `hard_deadline`; Phase 3a/3c/4 allow an in-flight
-        // compile to finish up to `run_deadline_` so slow first waves are never aborted early.
-        const Clock::time_point batch_cap = batch_deadline + std::chrono::milliseconds(2000);
-        const Clock::time_point hard_deadline =
-            run_deadline_.has_value() ?
-                ((enforce_batch_hard_cap && batch_cap + std::chrono::milliseconds(2000) < *run_deadline_) ?
-                     batch_cap :
-                     (std::max)(*run_deadline_, batch_deadline)) :
-                batch_deadline;
-        // Allow ready workers a bounded +2.5s grace window past `batch_deadline` only on short
-        // micro-batches (`budget_sec < 6.0`), so small Phase 3b GPU batches never overrun by 8-10s
-        // while full-pipeline Phase 3a/3c batches never discard an already-compiled candidate.
-        const Clock::time_point timing_deadline =
-            (budget_sec < 6.0) ?
-                (std::min)(hard_deadline, batch_deadline + std::chrono::milliseconds(2500)) :
-                hard_deadline;
+        const BatchDeadlines deadlines = make_batch_deadlines(budget_sec, run_deadline_, enforce_batch_hard_cap);
         active_.assign(workers_.size(), std::nullopt);
         size_t next = 0;
         auto may_start = [&]() {
             const Clock::time_point now = Clock::now();
-            if (now >= batch_deadline) {
+            if (now >= deadlines.start_by) {
                 return false;
             }
-            // Always allow the first candidate in a non-empty batch to launch when it fits inside
-            // the overall run deadline, so a slightly conservative batch_deadline never aborts in 0 ms.
+            // Always allow the first candidate in a non-empty batch to launch, so a slightly
+            // conservative `start_by` never aborts the batch in 0 ms.
             if (next == 0) {
                 return true;
             }
-            return b.compile_sec.empty() || now + to_duration(median(b.compile_sec)) <= batch_deadline;
+            return b.compile_sec.empty() || now + to_duration(median(b.compile_sec)) <= deadlines.start_by;
         };
 
         while (true) {
@@ -525,7 +528,7 @@ public:
                 break;
             }
             PoolEvent ev;
-            if (!next_event(hard_deadline, &ev)) {
+            if (!next_event(deadlines.hard, &ev)) {
                 for (size_t w = 0; w < active_.size(); ++w) {
                     if (active_[w].has_value()) {
                         // The elapsed time is a lower bound on this compile; recording it keeps later
@@ -539,7 +542,7 @@ public:
                 }
                 break;
             }
-            on_event(ev, b, config, timing_deadline);
+            on_event(ev, b, config, deadlines.timing);
         }
 
         for (size_t i = 0; i < b.results.size(); ++i) {
@@ -634,7 +637,7 @@ private:
         active_[w].reset();
     }
 
-    void on_event(const PoolEvent &ev, Batch &b, const WorkerPoolConfig &config, Clock::time_point hard_deadline) {
+    void on_event(const PoolEvent &ev, Batch &b, const WorkerPoolConfig &config, Clock::time_point timing_deadline) {
         const size_t w = ev.worker;
         const std::string &cmd = ev.frame.command;
         if (cmd == "LOADFAIL") {
@@ -656,13 +659,13 @@ private:
         } else if (cmd == "READY") {
             active_[w]->compile_sec = elapsed_compile_sec(*active_[w]);
             b.compile_sec.push_back(active_[w]->compile_sec);
-            time_ready_candidate(w, b, config, hard_deadline);
+            time_ready_candidate(w, b, config, timing_deadline);
         }
     }
 
     // Times worker `w`'s compiled candidate with every other worker suspended, so measurements
     // never compete with compilation for cores, caches or memory bandwidth.
-    void time_ready_candidate(size_t w, Batch &b, const WorkerPoolConfig &config, Clock::time_point hard_deadline) {
+    void time_ready_candidate(size_t w, Batch &b, const WorkerPoolConfig &config, Clock::time_point timing_deadline) {
         std::vector<size_t> frozen;
         const Clock::time_point freeze_started = Clock::now();
         for (size_t u = 0; u < workers_.size(); ++u) {
@@ -672,7 +675,7 @@ private:
             }
         }
         const uint64_t eval_id = active_[w]->eval_id;
-        const bool expired = Clock::now() >= hard_deadline;
+        const bool expired = Clock::now() >= timing_deadline;
         if (!workers_[w].proc->write(encode_worker_frame(expired ? "SKIP" : "GO", eval_id))) {
             finish(w, b, workers_[w].proc->exit_result());
             retire(w);

@@ -79,6 +79,7 @@ set(PGAS_INTERNAL_SOURCES
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/PipelineIO.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Placement.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/PrimitiveRewrites.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/ProcessUtil.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/ProgramAlgebra.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/ProxyTrace.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Pruner.cpp

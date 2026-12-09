@@ -2,6 +2,7 @@
 #include "HardwareProfile.h"
 #include "Options.h"
 #include "PipelineIO.h"
+#include "ProcessUtil.h"
 #include "SandboxedRunner.h"
 #include "ScheduleTree.h"
 #include "WorkerProtocol.h"
@@ -37,7 +38,6 @@
 #include <cerrno>
 #include <unistd.h>
 #ifdef __APPLE__
-#include <mach/mach.h>
 #include <sys/event.h>
 #include <sys/time.h>
 #endif
@@ -191,15 +191,6 @@ std::unique_ptr<LoadedPipeline> load_pipeline(const std::string &payload) {
 }
 
 #ifdef __APPLE__
-uint64_t query_darwin_phys_footprint_bytes() {
-    task_vm_info_data_t vm_info{};
-    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
-    if (task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&vm_info), &count) == KERN_SUCCESS) {
-        return static_cast<uint64_t>(vm_info.phys_footprint);
-    }
-    return 0;
-}
-
 struct ActiveMacOSMemoryLimit {
     std::atomic<uint64_t> limit_bytes{0};
     std::atomic<uint64_t> baseline_bytes{0};
@@ -246,7 +237,6 @@ void start_macos_parent_and_footprint_watchdog() {
             std::_Exit(0);
         }
 
-        constexpr uint64_t kJitHeadroomBytes = 512ULL << 20;
         while (true) {
             struct timespec ts{0, 250000000L};  // 250 ms
             struct kevent event{};
@@ -262,10 +252,10 @@ void start_macos_parent_and_footprint_watchdog() {
             const uint64_t lim = macos_memory_watchdog_state().limit_bytes.load(std::memory_order_relaxed);
             if (lim > 0) {
                 const uint64_t base = macos_memory_watchdog_state().baseline_bytes.load(std::memory_order_relaxed);
-                const uint64_t cur = query_darwin_phys_footprint_bytes();
+                const uint64_t cur = query_phys_footprint_bytes();
                 if (cur > base && (cur - base) > lim + kJitHeadroomBytes) {
                     close(kq);
-                    std::_Exit(78);  // Dedicated OOM status recognized by `ChildProcess::exit_result()`
+                    std::_Exit(kWorkerOomExitStatus);
                 }
             }
         }
@@ -292,7 +282,7 @@ CandidateRunResult evaluate_request(LoadedPipeline &lp, const std::string &paylo
         explicit ScopedMacOSFootprintLimit(uint64_t limit_bytes) {
             if (limit_bytes > 0) {
                 macos_memory_watchdog_state().baseline_bytes.store(
-                    query_darwin_phys_footprint_bytes(), std::memory_order_relaxed);
+                    query_phys_footprint_bytes(), std::memory_order_relaxed);
                 macos_memory_watchdog_state().limit_bytes.store(limit_bytes, std::memory_order_relaxed);
             }
         }

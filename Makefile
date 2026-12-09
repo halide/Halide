@@ -1586,6 +1586,7 @@ PGAS_INTERNAL_TEST_SRCS = \
 	$(SRC_DIR)/autoschedulers/profile_guided/PipelineIO.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/Placement.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/PrimitiveRewrites.cpp \
+	$(SRC_DIR)/autoschedulers/profile_guided/ProcessUtil.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/ProgramAlgebra.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/ProxyTrace.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/Pruner.cpp \

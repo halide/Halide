@@ -4,6 +4,7 @@
 #include "HardwareModel.h"
 #include "Helpers.h"
 #include "PipelineIO.h"
+#include "ProcessUtil.h"
 #include "RemoteHook.h"
 #include "WorkerPool.h"
 #include "WorkerRequest.h"
@@ -49,9 +50,6 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
-#ifdef __APPLE__
-#include <mach/mach.h>
-#endif
 #endif
 
 namespace Halide {
@@ -607,21 +605,10 @@ struct RunnerJITUserContext : public JITUserContext {
     }
 };
 
-#ifdef __APPLE__
-uint64_t query_runner_phys_footprint_bytes() {
-    task_vm_info_data_t vm_info{};
-    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
-    if (task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&vm_info), &count) == KERN_SUCCESS) {
-        return static_cast<uint64_t>(vm_info.phys_footprint);
-    }
-    return 0;
-}
-#endif
-
 void configure_runner_handlers(Pipeline &p, RunnerJITUserContext &ctx, uint64_t memory_limit_bytes) {
     ctx.limit_bytes = memory_limit_bytes;
 #ifdef __APPLE__
-    ctx.baseline_phys_footprint_bytes = query_runner_phys_footprint_bytes();
+    ctx.baseline_phys_footprint_bytes = query_phys_footprint_bytes();
 #endif
     JITHandlers h;
     h.custom_print = &RunnerJITUserContext::quiet_print_cb;
@@ -647,7 +634,7 @@ bool sync_output_buffers(std::vector<Buffer<>> &outputs, RunnerJITUserContext &c
     }
 #ifdef __APPLE__
     if (ctx.limit_bytes > 0) {
-        const uint64_t cur = query_runner_phys_footprint_bytes();
+        const uint64_t cur = query_phys_footprint_bytes();
         const uint64_t delta = cur > ctx.baseline_phys_footprint_bytes ?
                                    (cur - ctx.baseline_phys_footprint_bytes) :
                                    0ULL;

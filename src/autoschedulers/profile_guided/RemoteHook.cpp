@@ -3,6 +3,7 @@
 #include "ASLog.h"
 #include "JsonParser.h"
 #include "PipelineIO.h"
+#include "ProcessUtil.h"
 
 #include <algorithm>
 #include <chrono>
@@ -180,17 +181,6 @@ bool ends_with_ci(const std::string &s, const char *suffix) {
     return true;
 }
 
-// Creates a Win32 JobObject configured to terminate all child processes when closed.
-UniqueWinHandle create_kill_on_close_job() {
-    UniqueWinHandle job(CreateJobObjectA(nullptr, nullptr));
-    if (job.h != nullptr) {
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli{};
-        jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        SetInformationJobObject(job.h, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli));
-    }
-    return job;
-}
-
 // Builds the Win32 `CreateProcessA` command line, wrapping shell expressions and `.bat`/`.cmd` scripts in `cmd.exe`.
 std::string build_win32_hook_command_line(const std::string &exec_hook,
                                           const std::string &bundle_dir,
@@ -220,7 +210,7 @@ bool invoke_hook_with_timeout(const std::string &exec_hook,
     *timed_out_out = false;
     *exit_code_out = -1;
 
-    UniqueWinHandle job = create_kill_on_close_job();
+    UniqueWinHandle job(static_cast<HANDLE>(create_kill_on_close_job()));
     const std::string cmdline =
         build_win32_hook_command_line(exec_hook, bundle_dir, result_file, timeout_str);
     std::vector<char> cmd_buf(cmdline.begin(), cmdline.end());
@@ -263,11 +253,7 @@ bool invoke_hook_with_timeout(const std::string &exec_hook,
             INFINITE;
 
     if (WaitForSingleObject(proc_handle.h, timeout_ms) == WAIT_TIMEOUT) {
-        if (job.h != nullptr) {
-            TerminateJobObject(job.h, 1);
-        }
-        TerminateProcess(proc_handle.h, 1);
-        WaitForSingleObject(proc_handle.h, 2000);
+        terminate_and_reap(job.h, proc_handle.h);
         *timed_out_out = true;
         return false;
     }
@@ -362,10 +348,7 @@ bool invoke_hook_with_timeout(const std::string &exec_hook,
             const double elapsed =
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
             if (elapsed >= timeout_sec) {
-                kill(-pid, SIGKILL);
-                kill(pid, SIGKILL);
-                while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
-                }
+                terminate_and_reap(pid, &status);
                 *timed_out_out = true;
                 return false;
             }

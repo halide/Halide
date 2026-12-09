@@ -23,6 +23,7 @@ add_autoscheduler(
     PipelineIO.cpp
     Placement.cpp
     PrimitiveRewrites.cpp
+    ProcessUtil.cpp
     ProfileGuided.cpp
     ProgramAlgebra.cpp
     ProxyTrace.cpp
@@ -69,6 +70,7 @@ add_executable(
     JsonParser.cpp
     Options.cpp
     PipelineIO.cpp
+    ProcessUtil.cpp
     ProgramAlgebra.cpp
     RecomputeOrStore.cpp
     RemoteHook.cpp
