@@ -1,10 +1,9 @@
-#ifndef HALIDE_PROFILE_GUIDED_TRACE_ANALYZER_H
-#define HALIDE_PROFILE_GUIDED_TRACE_ANALYZER_H
+#ifndef HALIDE_PROFILE_GUIDED_PIPELINE_IO_H
+#define HALIDE_PROFILE_GUIDED_PIPELINE_IO_H
 
 #include "Analyzer.h"
 #include "Options.h"
 
-#include <cstdint>
 #include <map>
 #include <string>
 #include <vector>
@@ -14,19 +13,8 @@ namespace Internal {
 namespace Autoscheduler {
 namespace ProfileGuided {
 
-struct FuncTraceSummary {
-    std::vector<int64_t> observed_min;
-    std::vector<int64_t> observed_extent;
-    double empirical_reuse_per_store = 1.0;
-    int inner_load_stride_abs = 1;
-    bool has_non_monotonic_access = false;
-};
-
-struct TraceReport {
-    bool trace_succeeded = false;
-    std::vector<int32_t> proxy_output_extents;
-    std::map<std::string, FuncTraceSummary> func_summaries;
-};
+// Pipeline cloning, parameter binding, and input/output buffer preparation shared by proxy
+// tracing, candidate benchmarking (plugin and worker), equivalence checking, and the schedule cache.
 
 // RAII guard that temporarily binds input Buffers and scalar Params on a Pipeline's
 // inferred Parameter handles and restores their exact original state on destruction.
@@ -75,14 +63,9 @@ PreparedPipelineIO prepare_pipeline_io(Pipeline &pipeline,
                                        const Options &options,
                                        bool use_proxy_scale);
 
-// Runs Phase 1 single-pass proxy tracing and refines dynamic bounds/reuse in `dag`.
-TraceReport run_proxy_trace(const Pipeline &pipeline,
-                            const Options &options,
-                            FuncGraphInfo &dag);
-
 }  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal
 }  // namespace Halide
 
-#endif  // HALIDE_PROFILE_GUIDED_TRACE_ANALYZER_H
+#endif  // HALIDE_PROFILE_GUIDED_PIPELINE_IO_H

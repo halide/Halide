@@ -6,8 +6,8 @@
 #include "EquivalenceVerifier.h"
 #include "HardwareProfile.h"
 #include "Options.h"
+#include "ProxyTrace.h"
 #include "ScheduleTree.h"
-#include "TraceAnalyzer.h"
 
 #include <string>
 

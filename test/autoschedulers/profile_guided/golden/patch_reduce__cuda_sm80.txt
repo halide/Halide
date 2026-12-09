@@ -9,26 +9,26 @@ node[0] pr_in_im
   root_bounds=[_0{min=0,ext=512,const=0,rvar=0}, _1{min=0,ext=512,const=0,rvar=0}] points=262144 bytes=1048576
   producers=[] consumers=[pr_clamped]
   cut=0 cut_reason="" subgraph=0 octave=0 reuse_lane=-1 nonwrapper_rvar_producer=0
-  align_q=1x1 phase=[1,1] interleaved_ch=0 interleaved_stride=0 clamp_select=0 slice_indep_pyr=0
+  align_q=1x1 phase=[1,1] interleaved_stride=0 clamp_select=0 slice_indep_pyr=0
   recompute_ns=1265.45 materialize_ns=8545.87
   stage[0] pure=1 pure_dims=[_0{min=0,ext=512,const=0,rvar=0}, _1{min=0,ext=512,const=0,rvar=0}] rvars=[]
     ops int=0 float=0 narrow=0 transc=0 loads=1 stores=1
     scatter=0 seq_self_dep=0 transposed=0 rvar_bound_producer=0 pure_inv_rvar_ctrl=0 mux_branch=1 stride1_dim=0 reuse_lane=-1 partners=[] live_ssa=2 pure_par=262144 rvar_assoc=[]
     spectrum fp32=0 fp16=0 i32=0 narrow=0 wmacc=0 transc=0 select=0 loads=1 stores=1 min_elem_bytes=4
-    branch phases=[1,1] fanout=1 pure_inv_ctrl=0 clamp=0 id_wrapper=1 select_mux=0 select_mux_only=0
+    branch id_wrapper=1 select_mux=0 select_mux_only=0
 node[1] pr_clamped
   flags output=0 extern=0 wrapper=0 can_inline=1 explicit_bounds=0 pure_undef=0 round_up_safe=1 prefer_inline=1
   pure_args=[x,y] tuple=1 types=[float32] bytes_per_point=4 min_ast_elem_bytes=4
   root_bounds=[x{min=-2,ext=516,const=0,rvar=0}, y{min=-2,ext=516,const=0,rvar=0}] points=266256 bytes=1065024
   producers=[pr_in_im] consumers=[pr_box]
   cut=0 cut_reason="" subgraph=0 octave=0 reuse_lane=-1 nonwrapper_rvar_producer=0
-  align_q=1x1 phase=[1,1] interleaved_ch=0 interleaved_stride=0 clamp_select=1 slice_indep_pyr=0
+  align_q=1x1 phase=[1,1] interleaved_stride=0 clamp_select=1 slice_indep_pyr=0
   recompute_ns=6327.24 materialize_ns=8807.14
   stage[0] pure=1 pure_dims=[x{min=-2,ext=516,const=0,rvar=0}, y{min=-2,ext=516,const=0,rvar=0}] rvars=[]
     ops int=4 float=0 narrow=0 transc=0 loads=1 stores=1
     scatter=0 seq_self_dep=0 transposed=0 rvar_bound_producer=0 pure_inv_rvar_ctrl=0 mux_branch=1 stride1_dim=0 reuse_lane=-1 partners=[] live_ssa=2 pure_par=266256 rvar_assoc=[]
     spectrum fp32=0 fp16=0 i32=4 narrow=0 wmacc=0 transc=0 select=0 loads=1 stores=1 min_elem_bytes=4
-    branch phases=[1,1] fanout=1 pure_inv_ctrl=0 clamp=1 id_wrapper=0 select_mux=0 select_mux_only=0
+    branch id_wrapper=0 select_mux=0 select_mux_only=0
   edge pr_in_im -> pr_clamped[s0] pointwise=1 sep_x=0 sep_y=0 gather=0 down=0 up=0 rvar_to_pure=0 sites=1 decim=1 scale=1/1 span=[1,1] dd_dims=[0,0] distinct=[1,1]
     relation producer_dims=2 consumer_pure_dims=2 consumer_rvars=0 call_sites=1
       dim[0] kind=2 ord=0 dep_rvar=0 mask=1 scale=1/1 off=[0,0] phase=1 distinct=1
@@ -39,19 +39,19 @@ node[2] pr_box
   root_bounds=[x{min=0,ext=512,const=0,rvar=0}, y{min=0,ext=512,const=0,rvar=0}] points=262144 bytes=1048576
   producers=[pr_clamped] consumers=[pr_norm]
   cut=0 cut_reason="" subgraph=0 octave=0 reuse_lane=-1 nonwrapper_rvar_producer=0
-  align_q=1x1 phase=[1,1] interleaved_ch=0 interleaved_stride=0 clamp_select=0 slice_indep_pyr=0
+  align_q=1x1 phase=[1,1] interleaved_stride=0 clamp_select=0 slice_indep_pyr=0
   recompute_ns=0 materialize_ns=0
   stage[0] pure=1 pure_dims=[x{min=0,ext=512,const=0,rvar=0}, y{min=0,ext=512,const=0,rvar=0}] rvars=[]
     ops int=0 float=0 narrow=0 transc=0 loads=0 stores=1
     scatter=0 seq_self_dep=0 transposed=0 rvar_bound_producer=0 pure_inv_rvar_ctrl=0 mux_branch=1 stride1_dim=0 reuse_lane=-1 partners=[] live_ssa=2 pure_par=262144 rvar_assoc=[]
     spectrum fp32=0 fp16=0 i32=0 narrow=0 wmacc=0 transc=0 select=0 loads=0 stores=1 min_elem_bytes=4
-    branch phases=[1,1] fanout=1 pure_inv_ctrl=0 clamp=0 id_wrapper=0 select_mux=0 select_mux_only=0
+    branch id_wrapper=0 select_mux=0 select_mux_only=0
   stage[1] pure=0 pure_dims=[x{min=0,ext=512,const=0,rvar=0}, y{min=0,ext=512,const=0,rvar=0}] rvars=[pr_rp$x{min=-2,ext=5,const=1,rvar=1}, pr_rp$y{min=-2,ext=5,const=1,rvar=1}]
     ops int=2 float=1 narrow=0 transc=0 loads=2 stores=1
     scatter=0 seq_self_dep=0 transposed=0 rvar_bound_producer=0 pure_inv_rvar_ctrl=0 mux_branch=1 stride1_dim=0 reuse_lane=-1 partners=[] live_ssa=3 pure_par=262144 rvar_assoc=[1,1]
     spectrum fp32=1 fp16=0 i32=2 narrow=0 wmacc=0 transc=0 select=0 loads=2 stores=1 min_elem_bytes=4
-    contraction op=1 assoc=1 comm=1 mma=0 lhs=float32 rhs=float32 acc=float32 lane=-1 partners=[] roles=[[1,2]]
-    branch phases=[1,1] fanout=1 pure_inv_ctrl=0 clamp=0 id_wrapper=0 select_mux=0 select_mux_only=0
+    contraction op=1 assoc=1 comm=1 mma=0 lhs=float32 rhs=float32 acc=float32
+    branch id_wrapper=0 select_mux=0 select_mux_only=0
   edge pr_clamped -> pr_box[s1] pointwise=0 sep_x=0 sep_y=0 gather=0 down=0 up=0 rvar_to_pure=0 sites=1 decim=1 scale=1/1 span=[5,5] dd_dims=[0,0] distinct=[1,1]
     relation producer_dims=2 consumer_pure_dims=2 consumer_rvars=2 call_sites=1
       dim[0] kind=1 ord=0 dep_rvar=1 mask=5 scale=1/1 off=[0,0] phase=1 distinct=1
@@ -62,13 +62,13 @@ node[3] pr_norm
   root_bounds=[x{min=0,ext=512,const=0,rvar=0}, y{min=0,ext=512,const=0,rvar=0}] points=262144 bytes=1048576
   producers=[pr_box] consumers=[pr_total,pr_out]
   cut=0 cut_reason="" subgraph=0 octave=0 reuse_lane=-1 nonwrapper_rvar_producer=0
-  align_q=1x1 phase=[1,1] interleaved_ch=0 interleaved_stride=0 clamp_select=0 slice_indep_pyr=0
+  align_q=1x1 phase=[1,1] interleaved_stride=0 clamp_select=0 slice_indep_pyr=0
   recompute_ns=303.707 materialize_ns=8647.11
   stage[0] pure=1 pure_dims=[x{min=0,ext=512,const=0,rvar=0}, y{min=0,ext=512,const=0,rvar=0}] rvars=[]
     ops int=0 float=2 narrow=0 transc=0 loads=1 stores=1
     scatter=0 seq_self_dep=0 transposed=0 rvar_bound_producer=0 pure_inv_rvar_ctrl=0 mux_branch=1 stride1_dim=0 reuse_lane=-1 partners=[] live_ssa=2 pure_par=262144 rvar_assoc=[]
     spectrum fp32=1 fp16=0 i32=0 narrow=0 wmacc=0 transc=0 select=0 loads=1 stores=1 min_elem_bytes=4
-    branch phases=[1,1] fanout=1 pure_inv_ctrl=0 clamp=0 id_wrapper=0 select_mux=0 select_mux_only=0
+    branch id_wrapper=0 select_mux=0 select_mux_only=0
   edge pr_box -> pr_norm[s0] pointwise=1 sep_x=0 sep_y=0 gather=0 down=0 up=0 rvar_to_pure=0 sites=1 decim=1 scale=1/1 span=[1,1] dd_dims=[0,0] distinct=[1,1]
     relation producer_dims=2 consumer_pure_dims=2 consumer_rvars=0 call_sites=1
       dim[0] kind=1 ord=0 dep_rvar=0 mask=1 scale=1/1 off=[0,0] phase=1 distinct=1
@@ -79,19 +79,19 @@ node[4] pr_total
   root_bounds=[] points=1 bytes=4
   producers=[pr_norm] consumers=[pr_out]
   cut=0 cut_reason="" subgraph=0 octave=0 reuse_lane=-1 nonwrapper_rvar_producer=1
-  align_q=1x1 phase=[] interleaved_ch=0 interleaved_stride=0 clamp_select=0 slice_indep_pyr=0
+  align_q=1x1 phase=[] interleaved_stride=0 clamp_select=0 slice_indep_pyr=0
   recompute_ns=0 materialize_ns=0
   stage[0] pure=1 pure_dims=[] rvars=[]
     ops int=0 float=0 narrow=0 transc=0 loads=0 stores=1
     scatter=0 seq_self_dep=0 transposed=0 rvar_bound_producer=0 pure_inv_rvar_ctrl=0 mux_branch=1 stride1_dim=0 reuse_lane=-1 partners=[] live_ssa=2 pure_par=1 rvar_assoc=[]
     spectrum fp32=0 fp16=0 i32=0 narrow=0 wmacc=0 transc=0 select=0 loads=0 stores=1 min_elem_bytes=4
-    branch phases=[] fanout=1 pure_inv_ctrl=0 clamp=0 id_wrapper=0 select_mux=0 select_mux_only=0
+    branch id_wrapper=0 select_mux=0 select_mux_only=0
   stage[1] pure=0 pure_dims=[] rvars=[pr_ra$x{min=0,ext=512,const=1,rvar=1}, pr_ra$y{min=0,ext=512,const=1,rvar=1}]
     ops int=0 float=1 narrow=0 transc=0 loads=2 stores=1
     scatter=0 seq_self_dep=0 transposed=0 rvar_bound_producer=1 pure_inv_rvar_ctrl=0 mux_branch=1 stride1_dim=0 reuse_lane=-1 partners=[] live_ssa=3 pure_par=1 rvar_assoc=[1,1]
     spectrum fp32=1 fp16=0 i32=0 narrow=0 wmacc=0 transc=0 select=0 loads=2 stores=1 min_elem_bytes=4
-    contraction op=1 assoc=1 comm=1 mma=0 lhs=float32 rhs=float32 acc=float32 lane=-1 partners=[] roles=[[]]
-    branch phases=[] fanout=1 pure_inv_ctrl=0 clamp=0 id_wrapper=0 select_mux=0 select_mux_only=0
+    contraction op=1 assoc=1 comm=1 mma=0 lhs=float32 rhs=float32 acc=float32
+    branch id_wrapper=0 select_mux=0 select_mux_only=0
   edge pr_norm -> pr_total[s1] pointwise=0 sep_x=0 sep_y=0 gather=0 down=0 up=0 rvar_to_pure=1 sites=1 decim=1 scale=1/1 span=[512,512] dd_dims=[0,0] distinct=[1,1]
     relation producer_dims=2 consumer_pure_dims=0 consumer_rvars=2 call_sites=1
       dim[0] kind=1 ord=0 dep_rvar=1 mask=1 scale=1/1 off=[0,0] phase=1 distinct=1
@@ -102,13 +102,13 @@ node[5] pr_out
   root_bounds=[x{min=0,ext=512,const=0,rvar=0}, y{min=0,ext=512,const=0,rvar=0}] points=262144 bytes=1048576
   producers=[pr_norm,pr_total] consumers=[]
   cut=1 cut_reason="pipeline_output" subgraph=0 octave=0 reuse_lane=-1 nonwrapper_rvar_producer=0
-  align_q=1x1 phase=[1,1] interleaved_ch=0 interleaved_stride=0 clamp_select=0 slice_indep_pyr=0
+  align_q=1x1 phase=[1,1] interleaved_stride=0 clamp_select=0 slice_indep_pyr=0
   recompute_ns=0 materialize_ns=0
   stage[0] pure=1 pure_dims=[x{min=0,ext=512,const=0,rvar=0}, y{min=0,ext=512,const=0,rvar=0}] rvars=[]
     ops int=0 float=3 narrow=0 transc=0 loads=2 stores=1
     scatter=0 seq_self_dep=0 transposed=0 rvar_bound_producer=0 pure_inv_rvar_ctrl=0 mux_branch=1 stride1_dim=0 reuse_lane=-1 partners=[] live_ssa=3 pure_par=262144 rvar_assoc=[]
     spectrum fp32=2 fp16=0 i32=0 narrow=0 wmacc=0 transc=0 select=0 loads=2 stores=1 min_elem_bytes=4
-    branch phases=[1,1] fanout=1 pure_inv_ctrl=0 clamp=0 id_wrapper=0 select_mux=0 select_mux_only=0
+    branch id_wrapper=0 select_mux=0 select_mux_only=0
   edge pr_norm -> pr_out[s0] pointwise=1 sep_x=0 sep_y=0 gather=0 down=0 up=0 rvar_to_pure=0 sites=1 decim=1 scale=1/1 span=[1,1] dd_dims=[0,0] distinct=[1,1]
     relation producer_dims=2 consumer_pure_dims=2 consumer_rvars=0 call_sites=1
       dim[0] kind=1 ord=0 dep_rvar=0 mask=1 scale=1/1 off=[0,0] phase=1 distinct=1

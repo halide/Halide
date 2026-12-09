@@ -2,7 +2,7 @@
 
 #include "ASLog.h"
 #include "JsonParser.h"
-#include "TraceAnalyzer.h"
+#include "PipelineIO.h"
 
 #include <algorithm>
 #include <chrono>

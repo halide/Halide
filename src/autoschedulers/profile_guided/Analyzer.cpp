@@ -30,10 +30,43 @@ namespace {
 
 constexpr int64_t kMaxSaneDimExtent = (int64_t(1) << 24);
 constexpr int64_t kMaxScopeI32 = (int64_t(1) << 29);
+// Extent assumed for an RVar whose extent cannot be estimated.
+constexpr int64_t kDefaultRVarExtent = 16;
+// Largest stencil span recorded per producer dim.
+constexpr int64_t kMaxStencilSpan = 4096;
+// Producer extent assumed for Image inputs and dims without a root bound.
+constexpr int64_t kUnknownProducerExtent = 4096;
+// Alignment quanta (`align_quantum_x/y`) are capped at this many points.
+constexpr int kMaxAlignQuantum = 64;
+// RVar-controlled branch fanout is capped at this many branches.
+constexpr int kMaxRVarMuxFanout = 16;
+// A reuse lane must span at least this many points.
+constexpr int64_t kMinReuseLaneExtent = 8;
+
+// Interior probes of a stage's required boxes (see `compute_probe_boxes`): the shift applied to
+// the domain midpoint and the minimum extent to probe it, and the narrow / wide windows of the
+// sublinear probe with their minimum extent and the largest producer span it accepts.
+constexpr int64_t kShiftProbeOffset = 8;
+constexpr int64_t kMinShiftProbeExtent = 32;
+constexpr int64_t kNarrowProbeWindow = 32;
+constexpr int64_t kWideProbeWindow = 128;
+constexpr int64_t kMinWindowProbeExtent = 192;
+constexpr int64_t kSublinearMaxSpan = 96;
 
 Expr clamp_i32_expr(int64_t v) {
     int64_t c = std::clamp(v, -kMaxScopeI32, kMaxScopeI32);
     return Expr(static_cast<int32_t>(c));
+}
+
+// Binds `var` to `[min, min + extent - 1]` (clamped to the int32 scope range).
+void push_dim_interval(Scope<Interval> &scope, const std::string &var, int64_t min, int64_t extent) {
+    scope.push(var, Interval(clamp_i32_expr(min), clamp_i32_expr(min + extent - 1)));
+}
+
+void push_rvar_scope(Scope<Interval> &scope, const std::vector<DimBound> &rvars) {
+    for (const DimBound &rv : rvars) {
+        push_dim_interval(scope, rv.var, rv.min_est, rv.extent_est);
+    }
 }
 
 std::optional<int64_t> try_eval_const_i64(const Expr &e) {
@@ -523,12 +556,9 @@ void record_gather_dims(const std::vector<const CollectedCallSite *> &sites, int
     }
 }
 
-// Law 3 (Constant-Folding Unroll Law) — `RVar`-Controlled `Select` / `mux` Branch Factor Detector.
-// Approach: Counts the maximum branch fanout $M \ge 2$ of nested `Select` chains (`mux(r, {b_0, ..., b_{M-1}})`)
-//   or `RDom::where` predicates controlled solely by `rvar_set` (independent of `pure_var_set`).
-// Key Points:
-//   - Unrolling a constant `RVar` over an $M$-way `mux` or `RDom::where(r == k)` folds away $M - 1$
-//     inactive branches per iteration via Halide's `Simplify`, dividing effective unrolled AST size by $M$.
+// Maximum branch fanout (capped at `kMaxRVarMuxFanout`) of `Select` chains, `mux` calls, or an `RDom::where`
+// predicate controlled only by RVars (not pure vars). Unrolling a constant RVar over an M-way
+// branch lets `Simplify` fold away M - 1 inactive branches per iteration.
 int detect_rvar_mux_branch_factor(const Definition &def,
                                   const std::set<std::string> &rvar_set,
                                   const std::set<std::string> &pure_var_set,
@@ -580,7 +610,7 @@ int detect_rvar_mux_branch_factor(const Definition &def,
                 }
                 const int chain = count_chain(count_chain, Expr(op));
                 if (chain > max_branches) {
-                    max_branches = (std::min)(16, chain);
+                    max_branches = (std::min)(kMaxRVarMuxFanout, chain);
                 }
                 self->visit_base(op);
             },
@@ -593,7 +623,7 @@ int detect_rvar_mux_branch_factor(const Definition &def,
                     !expr_uses_any_var(op->args[0], pure_var_set)) {
                     const int m = static_cast<int>(op->args.size()) - 1;
                     if (m > max_branches) {
-                        max_branches = (std::min)(16, m);
+                        max_branches = (std::min)(kMaxRVarMuxFanout, m);
                     }
                 }
                 self->visit_base(op);
@@ -679,8 +709,188 @@ void initialize_topological_nodes(const std::vector<std::string> &order,
     }
 }
 
-// Resolves `DimBound` for dimension `d` of `node` by cascading explicit `Func::bound()`,
-// output buffer constraints, `set_estimate()`, downstream `boxes_required`, and update `boxes_provided`.
+// A dimension's min / extent as resolved so far by the `resolve_func_dim_bound` cascade, and
+// whether each came from a constant.
+struct PartialDimBound {
+    std::optional<int64_t> min;
+    std::optional<int64_t> extent;
+    bool min_is_const = false;
+    bool extent_is_const = false;
+
+    bool complete() const {
+        return min && extent;
+    }
+};
+
+// Explicit `Func::bound()` on `var`.
+void bound_from_schedule(const Function &fn,
+                         const std::string &var,
+                         const Scope<Interval> &param_scope,
+                         PartialDimBound &b) {
+    const auto &sched_bounds = fn.schedule().bounds();
+    auto sb_it = sched_bounds.find(var);
+    if (sb_it == sched_bounds.end()) {
+        return;
+    }
+    if (auto cm = try_eval_const_i64(sb_it->second.min)) {
+        b.min = *cm;
+        b.min_is_const = true;
+    } else if (auto em = try_eval_estimated_i64(sb_it->second.min, param_scope, false)) {
+        b.min = *em;
+    }
+    if (auto ce = try_eval_const_i64(sb_it->second.extent)) {
+        b.extent = std::max<int64_t>(1, *ce);
+        b.extent_is_const = true;
+    } else if (auto ee = try_eval_estimated_i64(sb_it->second.extent, param_scope, true)) {
+        b.extent = std::max<int64_t>(1, *ee);
+    }
+}
+
+// The output buffer's bound buffer (which overrides everything) or its min / extent constraints.
+void bound_from_output_buffer(const Function &fn,
+                              int d,
+                              const Scope<Interval> &param_scope,
+                              PartialDimBound &b) {
+    const auto &out_bufs = fn.output_buffers();
+    if (out_bufs.empty() || d >= out_bufs[0].dimensions()) {
+        return;
+    }
+    const Parameter &ob = out_bufs[0];
+    if (ob.buffer().defined()) {
+        b.min = ob.buffer().dim(d).min();
+        b.extent = std::max<int64_t>(1, ob.buffer().dim(d).extent());
+        b.min_is_const = true;
+        b.extent_is_const = true;
+        return;
+    }
+    if (!b.min) {
+        if (auto cm = try_eval_const_i64(ob.min_constraint(d))) {
+            b.min = *cm;
+            b.min_is_const = true;
+        } else {
+            b.min = try_eval_estimated_i64(ob.min_constraint(d), param_scope, false);
+        }
+    }
+    if (!b.extent) {
+        if (auto ce = try_eval_const_i64(ob.extent_constraint(d))) {
+            b.extent = std::max<int64_t>(1, *ce);
+            b.extent_is_const = true;
+        } else if (auto ee = try_eval_estimated_i64(ob.extent_constraint(d), param_scope, true)) {
+            b.extent = std::max<int64_t>(1, *ee);
+        }
+    }
+}
+
+// `Func::set_estimate()` on `var` (latest first), then the output buffer's estimate constraints.
+void bound_from_estimates(const Function &fn,
+                          const std::string &var,
+                          int d,
+                          const Scope<Interval> &param_scope,
+                          PartialDimBound &b) {
+    const auto &sched_estimates = fn.schedule().estimates();
+    for (int e_idx = static_cast<int>(sched_estimates.size()) - 1; e_idx >= 0; --e_idx) {
+        if (sched_estimates[e_idx].var != var) {
+            continue;
+        }
+        if (!b.min && sched_estimates[e_idx].min.defined()) {
+            b.min = try_eval_estimated_i64(sched_estimates[e_idx].min, param_scope, false);
+        }
+        if (!b.extent && sched_estimates[e_idx].extent.defined()) {
+            if (auto ee = try_eval_estimated_i64(sched_estimates[e_idx].extent, param_scope, true)) {
+                b.extent = std::max<int64_t>(1, *ee);
+            }
+        }
+        if (b.complete()) {
+            break;
+        }
+    }
+    const auto &out_bufs = fn.output_buffers();
+    if (!b.complete() && !out_bufs.empty() && d < out_bufs[0].dimensions()) {
+        const Parameter &ob = out_bufs[0];
+        if (!b.min) {
+            b.min = try_eval_estimated_i64(ob.min_constraint_estimate(d), param_scope, false);
+        }
+        if (!b.extent) {
+            if (auto ee = try_eval_estimated_i64(ob.extent_constraint_estimate(d), param_scope, true)) {
+                b.extent = std::max<int64_t>(1, *ee);
+            }
+        }
+    }
+}
+
+// The constant region consumers require (merged with constant update-stage writes when an update
+// does not keep dim `d` pure), when it is finite and sane.
+void bound_from_const_required_box(const Function &fn,
+                                   int d,
+                                   const Box &const_req_box,
+                                   const Box &const_update_box,
+                                   PartialDimBound &b) {
+    if (static_cast<size_t>(d) >= const_req_box.size()) {
+        return;
+    }
+    auto cmin = try_eval_const_i64(const_req_box[d].min);
+    auto cmax = try_eval_const_i64(const_req_box[d].max);
+    bool upd_ok = true;
+    if (!fn.updates().empty()) {
+        bool pure_lhs_on_all_updates = (static_cast<size_t>(d) < fn.args().size());
+        if (pure_lhs_on_all_updates) {
+            const std::string &pvar = fn.args()[static_cast<size_t>(d)];
+            for (const Definition &udef : fn.updates()) {
+                if (static_cast<size_t>(d) >= udef.args().size()) {
+                    pure_lhs_on_all_updates = false;
+                    break;
+                }
+                const Variable *uv = udef.args()[static_cast<size_t>(d)].as<Variable>();
+                if (!uv || uv->name != pvar || uv->reduction_domain.defined()) {
+                    pure_lhs_on_all_updates = false;
+                    break;
+                }
+            }
+        }
+        if (!pure_lhs_on_all_updates) {
+            if (static_cast<size_t>(d) >= const_update_box.size()) {
+                upd_ok = false;
+            } else {
+                auto umin = try_eval_const_i64(const_update_box[d].min);
+                auto umax = try_eval_const_i64(const_update_box[d].max);
+                if (!umin || !umax) {
+                    upd_ok = false;
+                } else if (cmin && cmax) {
+                    cmin = (std::min)(*cmin, *umin);
+                    cmax = (std::max)(*cmax, *umax);
+                }
+            }
+        }
+    }
+    if (upd_ok && cmin && cmax && *cmax >= *cmin && (*cmax - *cmin + 1) <= kMaxSaneDimExtent) {
+        if (!b.min) {
+            b.min = *cmin;
+            b.min_is_const = true;
+        }
+        if (!b.extent) {
+            b.extent = *cmax - *cmin + 1;
+            b.extent_is_const = true;
+        }
+    }
+}
+
+// A symbolic interval (propagated requirement or update write), when it evaluates to a sane range.
+void bound_from_interval(const Interval &iv, const Scope<Interval> &param_scope, PartialDimBound &b) {
+    auto bmin = try_eval_estimated_i64(iv.min, param_scope, false);
+    auto bmax = try_eval_estimated_i64(iv.max, param_scope, true);
+    if (bmin && bmax && *bmax >= *bmin && (*bmax - *bmin + 1) <= kMaxSaneDimExtent) {
+        if (!b.min) {
+            b.min = *bmin;
+        }
+        if (!b.extent) {
+            b.extent = *bmax - *bmin + 1;
+        }
+    }
+}
+
+// Resolves `DimBound` for dimension `d` of `fn` by cascading explicit `Func::bound()`, output
+// buffer constraints, `set_estimate()`, constant consumer requirements, downstream
+// `boxes_required`, and update `boxes_provided`, falling back to a name-based default extent.
 DimBound resolve_func_dim_bound(const Function &fn,
                                 bool is_output,
                                 int d,
@@ -692,163 +902,29 @@ DimBound resolve_func_dim_bound(const Function &fn,
                                 const Box *const_req_box,
                                 const Box &const_update_box) {
     const std::string &var = fn.args()[d];
-    const auto &sched_bounds = fn.schedule().bounds();
-    const auto &sched_estimates = fn.schedule().estimates();
-    const auto &out_bufs = fn.output_buffers();
-
-    std::optional<int64_t> resolved_min;
-    std::optional<int64_t> resolved_ext;
-    bool min_is_const = false;
-    bool ext_is_const = false;
-
-    if (auto sb_it = sched_bounds.find(var); sb_it != sched_bounds.end()) {
-        if (auto cm = try_eval_const_i64(sb_it->second.min)) {
-            resolved_min = *cm;
-            min_is_const = true;
-        } else if (auto em = try_eval_estimated_i64(sb_it->second.min, param_scope, false)) {
-            resolved_min = *em;
-        }
-        if (auto ce = try_eval_const_i64(sb_it->second.extent)) {
-            resolved_ext = std::max<int64_t>(1, *ce);
-            ext_is_const = true;
-        } else if (auto ee = try_eval_estimated_i64(sb_it->second.extent, param_scope, true)) {
-            resolved_ext = std::max<int64_t>(1, *ee);
-        }
+    PartialDimBound b;
+    bound_from_schedule(fn, var, param_scope, b);
+    bound_from_output_buffer(fn, d, param_scope, b);
+    if (!b.complete()) {
+        bound_from_estimates(fn, var, d, param_scope, b);
     }
-
-    if (!out_bufs.empty() && d < out_bufs[0].dimensions()) {
-        const Parameter &ob = out_bufs[0];
-        if (ob.buffer().defined()) {
-            resolved_min = ob.buffer().dim(d).min();
-            resolved_ext = std::max<int64_t>(1, ob.buffer().dim(d).extent());
-            min_is_const = true;
-            ext_is_const = true;
-        } else {
-            if (!resolved_min) {
-                if (auto cm = try_eval_const_i64(ob.min_constraint(d))) {
-                    resolved_min = *cm;
-                    min_is_const = true;
-                } else {
-                    resolved_min = try_eval_estimated_i64(ob.min_constraint(d), param_scope, false);
-                }
-            }
-            if (!resolved_ext) {
-                if (auto ce = try_eval_const_i64(ob.extent_constraint(d))) {
-                    resolved_ext = std::max<int64_t>(1, *ce);
-                    ext_is_const = true;
-                } else if (auto ee = try_eval_estimated_i64(ob.extent_constraint(d), param_scope, true)) {
-                    resolved_ext = std::max<int64_t>(1, *ee);
-                }
-            }
-        }
+    if (!is_output && !b.complete() && const_req_box != nullptr) {
+        bound_from_const_required_box(fn, d, *const_req_box, const_update_box, b);
     }
-
-    if (!resolved_min || !resolved_ext) {
-        for (int e_idx = static_cast<int>(sched_estimates.size()) - 1; e_idx >= 0; --e_idx) {
-            if (sched_estimates[e_idx].var != var) {
-                continue;
-            }
-            if (!resolved_min && sched_estimates[e_idx].min.defined()) {
-                resolved_min = try_eval_estimated_i64(sched_estimates[e_idx].min, param_scope, false);
-            }
-            if (!resolved_ext && sched_estimates[e_idx].extent.defined()) {
-                if (auto ee = try_eval_estimated_i64(sched_estimates[e_idx].extent, param_scope, true)) {
-                    resolved_ext = std::max<int64_t>(1, *ee);
-                }
-            }
-            if (resolved_min && resolved_ext) {
-                break;
-            }
-        }
-        if ((!resolved_min || !resolved_ext) && !out_bufs.empty() && d < out_bufs[0].dimensions()) {
-            const Parameter &ob = out_bufs[0];
-            if (!resolved_min) {
-                resolved_min = try_eval_estimated_i64(ob.min_constraint_estimate(d), param_scope, false);
-            }
-            if (!resolved_ext) {
-                if (auto ee = try_eval_estimated_i64(ob.extent_constraint_estimate(d), param_scope, true)) {
-                    resolved_ext = std::max<int64_t>(1, *ee);
-                }
-            }
-        }
+    if (!b.complete() && propagated_req_box != nullptr && static_cast<size_t>(d) < propagated_req_box->size()) {
+        bound_from_interval((*propagated_req_box)[d], param_scope, b);
     }
-
-    auto apply_interval_fallback = [&](const Interval &iv) {
-        auto bmin = try_eval_estimated_i64(iv.min, param_scope, false);
-        auto bmax = try_eval_estimated_i64(iv.max, param_scope, true);
-        if (bmin && bmax && *bmax >= *bmin && (*bmax - *bmin + 1) <= kMaxSaneDimExtent) {
-            if (!resolved_min) {
-                resolved_min = *bmin;
-            }
-            if (!resolved_ext) {
-                resolved_ext = *bmax - *bmin + 1;
-            }
-        }
-    };
-
-    if (!is_output && (!resolved_min || !resolved_ext) &&
-        const_req_box != nullptr && static_cast<size_t>(d) < const_req_box->size()) {
-        auto cmin = try_eval_const_i64((*const_req_box)[d].min);
-        auto cmax = try_eval_const_i64((*const_req_box)[d].max);
-        bool upd_ok = true;
-        if (!fn.updates().empty()) {
-            bool pure_lhs_on_all_updates = (static_cast<size_t>(d) < fn.args().size());
-            if (pure_lhs_on_all_updates) {
-                const std::string &pvar = fn.args()[static_cast<size_t>(d)];
-                for (const Definition &udef : fn.updates()) {
-                    if (static_cast<size_t>(d) >= udef.args().size()) {
-                        pure_lhs_on_all_updates = false;
-                        break;
-                    }
-                    const Variable *uv = udef.args()[static_cast<size_t>(d)].as<Variable>();
-                    if (!uv || uv->name != pvar || uv->reduction_domain.defined()) {
-                        pure_lhs_on_all_updates = false;
-                        break;
-                    }
-                }
-            }
-            if (!pure_lhs_on_all_updates) {
-                if (static_cast<size_t>(d) >= const_update_box.size()) {
-                    upd_ok = false;
-                } else {
-                    auto umin = try_eval_const_i64(const_update_box[d].min);
-                    auto umax = try_eval_const_i64(const_update_box[d].max);
-                    if (!umin || !umax) {
-                        upd_ok = false;
-                    } else if (cmin && cmax) {
-                        cmin = (std::min)(*cmin, *umin);
-                        cmax = (std::max)(*cmax, *umax);
-                    }
-                }
-            }
-        }
-        if (upd_ok && cmin && cmax && *cmax >= *cmin && (*cmax - *cmin + 1) <= kMaxSaneDimExtent) {
-            if (!resolved_min) {
-                resolved_min = *cmin;
-                min_is_const = true;
-            }
-            if (!resolved_ext) {
-                resolved_ext = *cmax - *cmin + 1;
-                ext_is_const = true;
-            }
-        }
-    }
-
-    if ((!resolved_min || !resolved_ext) && propagated_req_box != nullptr &&
-        static_cast<size_t>(d) < propagated_req_box->size()) {
-        apply_interval_fallback((*propagated_req_box)[d]);
-    }
-    if ((!resolved_min || !resolved_ext) && static_cast<size_t>(d) < update_provided_box.size()) {
-        apply_interval_fallback(update_provided_box[d]);
+    if (!b.complete() && static_cast<size_t>(d) < update_provided_box.size()) {
+        bound_from_interval(update_provided_box[d], param_scope, b);
     }
 
     DimBound db;
     db.var = var;
-    db.min_est = resolved_min.value_or(0);
+    db.min_est = b.min.value_or(0);
     db.extent_est = std::clamp<int64_t>(
-        resolved_ext.value_or(default_extent_for_dim(var, d, dims, dtune)),
+        b.extent.value_or(default_extent_for_dim(var, d, dims, dtune)),
         1, kMaxSaneDimExtent);
-    db.is_constant = (min_is_const && ext_is_const);
+    db.is_constant = (b.min_is_const && b.extent_is_const);
     db.is_rvar = false;
     return db;
 }
@@ -893,12 +969,11 @@ void propagate_root_bounds_backward(const std::vector<std::string> &order,
                     int64_t rext = std::max<int64_t>(
                         1, try_eval_estimated_i64(rv.extent, param_scope, true)
                                .value_or(dtune.default_high_dim_extent));
-                    upd_scope.push(rv.var, Interval(clamp_i32_expr(rmin), clamp_i32_expr(rmin + rext - 1)));
+                    push_dim_interval(upd_scope, rv.var, rmin, rext);
                     auto crmin = try_eval_const_i64(rv.min);
                     auto crext = try_eval_const_i64(rv.extent);
                     if (crmin && crext && *crext >= 1) {
-                        const_upd_scope.push(rv.var, Interval(clamp_i32_expr(*crmin),
-                                                              clamp_i32_expr(*crmin + *crext - 1)));
+                        push_dim_interval(const_upd_scope, rv.var, *crmin, *crext);
                     }
                 }
                 Box b(upd.args().size());
@@ -927,11 +1002,9 @@ void propagate_root_bounds_backward(const std::vector<std::string> &order,
         Scope<Interval> const_pure_scope;
         pure_scope.set_containing_scope(&param_scope);
         for (const DimBound &db : node.root_bounds) {
-            pure_scope.push(db.var, Interval(clamp_i32_expr(db.min_est),
-                                             clamp_i32_expr(db.min_est + db.extent_est - 1)));
+            push_dim_interval(pure_scope, db.var, db.min_est, db.extent_est);
             if (db.is_constant) {
-                const_pure_scope.push(db.var, Interval(clamp_i32_expr(db.min_est),
-                                                       clamp_i32_expr(db.min_est + db.extent_est - 1)));
+                push_dim_interval(const_pure_scope, db.var, db.min_est, db.extent_est);
             }
         }
 
@@ -974,13 +1047,13 @@ void propagate_root_bounds_backward(const std::vector<std::string> &order,
             const_stage_scope.set_containing_scope(&const_pure_scope);
             for (const ReductionVariable &rv : def.schedule().rvars()) {
                 int64_t rmin = try_eval_estimated_i64(rv.min, stage_scope, false).value_or(0);
-                int64_t rext = std::max<int64_t>(1, try_eval_estimated_i64(rv.extent, stage_scope, true).value_or(16));
-                stage_scope.push(rv.var, Interval(clamp_i32_expr(rmin), clamp_i32_expr(rmin + rext - 1)));
+                int64_t rext = std::max<int64_t>(
+                    1, try_eval_estimated_i64(rv.extent, stage_scope, true).value_or(kDefaultRVarExtent));
+                push_dim_interval(stage_scope, rv.var, rmin, rext);
                 auto crmin = try_eval_const_i64(rv.min);
                 auto crext = try_eval_const_i64(rv.extent);
                 if (crmin && crext && *crext >= 1) {
-                    const_stage_scope.push(rv.var, Interval(clamp_i32_expr(*crmin),
-                                                            clamp_i32_expr(*crmin + *crext - 1)));
+                    push_dim_interval(const_stage_scope, rv.var, *crmin, *crext);
                 }
             }
             for (const Expr &v : def.values()) {
@@ -1008,12 +1081,19 @@ void propagate_root_bounds_backward(const std::vector<std::string> &order,
     }
 }
 
+// Edge geometry per consumer axis (x = first pure arg, y = second), used to step pyramid octaves.
+struct EdgeAxisFlags {
+    bool decimates_x = false;
+    bool decimates_y = false;
+    bool upsamples_x = false;
+    bool upsamples_y = false;
+};
+
 // Populates `StageAnalysis` and incoming `EdgeFootprint`s for an extern `FuncNode`.
 void analyze_extern_func_node(int node_idx,
                               const std::unordered_map<std::string, int> &lookup_index,
                               FuncGraphInfo &dag,
-                              std::vector<std::vector<std::pair<bool, bool>>> &edge_decimates_xy,
-                              std::vector<std::vector<std::pair<bool, bool>>> &edge_upsamples_xy) {
+                              std::vector<EdgeAxisFlags> &edge_axes) {
     FuncNode &node = dag.nodes[node_idx];
     const Function &fn = node.func;
 
@@ -1055,8 +1135,7 @@ void analyze_extern_func_node(int node_idx,
         ef.is_pointwise = false;
         ef.stencil_span_per_dim.assign(prod_fn.dimensions(), 1);
         node.incoming_edges.push_back(std::move(ef));
-        edge_decimates_xy[node_idx].push_back({false, false});
-        edge_upsamples_xy[node_idx].push_back({false, false});
+        edge_axes.push_back(EdgeAxisFlags{});
     }
     node.stages.push_back(std::move(sa));
 }
@@ -1134,16 +1213,10 @@ void analyze_update_stage_hazards_and_associativity(
     }
 }
 
-// Invariant 4 (Variance-Guided Loop Commutation) — Static Variance Detector.
-// Approach: Inspects an update `Definition`'s `RDom::where` predicate and `Select` (`mux`) branch
-//   conditions to determine whether control flow or buffer selection depends on `RVar`s while
-//   remaining invariant with respect to the stage's stride-1 SIMD pure variable `stride1_var`.
-// Key Points:
-//   - When true (and `!has_sequential_self_dep && !has_scatter_store`), commuting the stride-1
-//     pure loop (`xi, xo`) *inside* the `RVar` loops hoists predicate/selector evaluation out of
-//     the inner SIMD loop while preserving exact per-pixel sequential `RVar` order.
-//   - Inputs: `def`, `rvar_set`, `stride1_var`, `max_let_nodes`. Outputs: true if pure-invariant
-//     `RVar` control/selection is present. Side effects: none.
+// True when an update stage's `RDom::where` predicate, `Select` conditions, or `mux` selectors
+// depend on RVars but not on the stride-1 pure var `stride1_var`. Moving the stride-1 loop inside
+// the RVar loops then hoists that control out of the inner SIMD loop while keeping the
+// per-point RVar order.
 bool detect_pure_invariant_rvar_control(const Definition &def,
                                         const std::set<std::string> &rvar_set,
                                         const std::string &stride1_var,
@@ -1206,15 +1279,9 @@ bool detect_pure_invariant_rvar_control(const Definition &def,
     return found;
 }
 
-// Invariant 9 (Boundary-Clamp Amortization in Edge Staging) — Clamp/Select Detector.
-// Approach: Identifies pure single-stage definitions whose RHS evaluates coordinate-dependent
-//   `Select`, `Min`, or `Max` expressions (such as `BoundaryConditions::repeat_edge`,
-//   `constant_exterior`, or `mirror_image` wrappers).
-// Key Points:
-//   - Inlining such a producer into a $K$-tap stencil duplicates clamp/select evaluation $K$ times
-//     per output point; staging it via `.in()` or tile buffers amortizes boundary logic to $1\times$.
-//   - Inputs: `def`, `pure_var_set`, `max_let_nodes`. Outputs: true if coordinate clamp/select
-//     is present. Side effects: none.
+// True when a pure definition evaluates coordinate-dependent `Select`, `Min`, or `Max` (as
+// `BoundaryConditions` wrappers do). Inlining such a producer into a K-tap stencil repeats the
+// clamp K times per point; staging it via `.in()` or a tile buffer evaluates it once.
 bool detect_boundary_clamp_select(const Definition &def,
                                   const std::set<std::string> &pure_var_set,
                                   int max_let_nodes) {
@@ -1255,14 +1322,10 @@ bool detect_boundary_clamp_select(const Definition &def,
     return found;
 }
 
-// Extension 2 (AST Modular Phase Period & Narrowest Element Width Discovery).
-// Approach: Scans unfolded stage values and predicates for `Mod(e, m)`, `Div(e, m)`, and
-//   `shift_right(e, k)` where `e` depends on a single pure dimension `f_args[d]` and
-//   `2 <= m <= max_phase_period`, accumulating `P_d = lcm(P_d, m)`, while tracking the
-//   minimum loaded/stored element byte width (`min_elem_bytes_inout`).
-// Key Points:
-//   - Aligning splits/unrolls to `P_d` folds interleaved/Bayer phase `Select`s via Halide's
-//     `Deinterleave` and `Simplify`, while `min_elem_bytes_inout` sizes full-register narrow SIMD loads.
+// Accumulates, per pure dim `d`, the LCM of the moduli `m` (2 <= m <= `max_phase_period`) of
+// `Mod(e, m)`, `Div(e, m)`, and `shift_right(e, k)` where `e` depends only on `f_args[d]`, and the
+// narrowest loaded/stored element width. Aligning splits/unrolls to the phase period lets
+// `Simplify` fold interleaved (e.g. Bayer) phase selects; the element width sizes narrow SIMD loads.
 void extract_ast_phase_periods_and_min_bytes(const Definition &def,
                                              const std::vector<std::string> &f_args,
                                              const std::vector<CollectedCallSite> &call_sites,
@@ -1355,14 +1418,11 @@ void extract_ast_phase_periods_and_min_bytes(const Definition &def,
     }
 }
 
-// Extension 1 (Operand Reuse-Matrix Axis Selection).
-// Approach: Builds the pure-dimension x RVar-operand incidence relation for associative update
-//   stages, counting per pure axis `d` how many `RVar`-indexed operands are stride-1 coalesced
-//   along `d` (`arg 0` unit-stride) vs. invariant/broadcast along `d` (independent of `v_d`).
-// Key Points:
-//   - Selects `sa.reuse_lane_dim` when an axis simultaneously coalesces >= 1 `RVar` operand and
-//     broadcasts >= 1 `RVar` operand (e.g., channel `c` in `conv_layer` / `d` in `pointwise_convolved`),
-//     and ranks orthogonal `broadcast_partner_dims` for outer-product register blocking.
+// For associative update stages, counts per pure axis how many RVar-indexed operands are
+// unit-stride along it (coalesced) and how many do not depend on it (broadcast). Sets
+// `sa.reuse_lane_dim` to the best axis that both coalesces and broadcasts at least one operand
+// (e.g. the output-channel axis of a convolution), and ranks the other broadcast axes as
+// `broadcast_partner_dims` for outer-product register blocking.
 void analyze_stage_operand_reuse_matrix(const std::vector<CollectedCallSite> &call_sites,
                                         const std::set<std::string> &pure_var_set,
                                         const std::set<std::string> &rvar_set,
@@ -1435,7 +1495,7 @@ void analyze_stage_operand_reuse_matrix(const std::vector<CollectedCallSite> &ca
     int best_lane = -1;
     int best_score = -1;
     for (int d = 0; d < n_pure; ++d) {
-        if (sa.pure_dims[static_cast<size_t>(d)].extent_est < 8) {
+        if (sa.pure_dims[static_cast<size_t>(d)].extent_est < kMinReuseLaneExtent) {
             continue;
         }
         if (coalesced[static_cast<size_t>(d)] >= 1 && broadcast[static_cast<size_t>(d)] >= 1) {
@@ -1495,10 +1555,7 @@ void mark_round_up_safe_funcs(const Scope<Interval> &param_scope,
                 for (const std::string &arg : fn.args()) {
                     scope.push(arg, Interval::everything());
                 }
-                for (const DimBound &rv : node.stages[s].rvars) {
-                    scope.push(rv.var, Interval(clamp_i32_expr(rv.min_est),
-                                                clamp_i32_expr(rv.min_est + rv.extent_est - 1)));
-                }
+                push_rvar_scope(scope, node.stages[s].rvars);
                 std::map<std::string, Box> boxes;
                 std::vector<Expr> exprs = def.values();
                 exprs.insert(exprs.end(), def.args().begin(), def.args().end());
@@ -1562,7 +1619,7 @@ void partition_func_graph_into_subgraphs(const TuningConfig &tuning, FuncGraphIn
             owner_cut[i] = *consumer_cuts.begin();
         } else if (consumer_cuts.empty()) {
             node.is_structural_cut = true;
-            node.cut_reason = "isolated_sink";
+            node.cut_reason = CutReason::IsolatedSink;
             owner_cut[i] = i;
         } else {
             int64_t ops = 0;
@@ -1574,7 +1631,7 @@ void partition_func_graph_into_subgraphs(const TuningConfig &tuning, FuncGraphIn
                 owner_cut[i] = *consumer_cuts.rbegin();
             } else {
                 node.is_structural_cut = true;
-                node.cut_reason = "shared_across_subgraphs";
+                node.cut_reason = CutReason::SharedAcrossSubgraphs;
                 owner_cut[i] = i;
             }
         }
@@ -1616,7 +1673,1006 @@ void partition_func_graph_into_subgraphs(const TuningConfig &tuning, FuncGraphIn
     }
 }
 
+// Inputs shared by every stage of `analyze_program_graph`.
+struct GraphAnalysisInputs {
+    const Scope<Interval> &param_scope;
+    const FuncValueBounds &func_val_bounds;
+    const FuncGraphTuningConfig &dtune;
+    const std::unordered_map<std::string, int> &lookup_index;
+};
+
+// Sets `has_interleaved_output_stride` when the output buffer gives a later dim stride 1.
+void detect_output_layout(FuncNode &node) {
+    const Function &fn = node.func;
+    if (fn.output_buffers().empty() || fn.output_buffers()[0].dimensions() < 2) {
+        return;
+    }
+    const Parameter &ob = fn.output_buffers()[0];
+    std::optional<int64_t> s0 = try_eval_const_i64(ob.stride_constraint(0));
+    for (int od = 1; od < ob.dimensions(); ++od) {
+        std::optional<int64_t> sd = try_eval_const_i64(ob.stride_constraint(od));
+        if (sd && *sd == 1 && (!s0 || *s0 > 1)) {
+            node.has_interleaved_output_stride = true;
+            break;
+        }
+    }
+}
+
+// Unsplit pure dims of a stage, read directly from `fn.args()` / `def.args()` (matching
+// Function.cpp) so pre-existing splits/reorders on partially-scheduled pipelines never pollute
+// StageAnalysis. Dims without a root bound get a default `DimBound`.
+std::vector<DimBound> build_stage_pure_dims(const std::vector<std::string> &f_args,
+                                            const Definition &def,
+                                            bool is_pure,
+                                            const std::unordered_map<std::string, DimBound> &pure_bound_by_name) {
+    auto bound_for = [&](const std::string &name) {
+        auto pb_it = pure_bound_by_name.find(name);
+        if (pb_it != pure_bound_by_name.end()) {
+            return pb_it->second;
+        }
+        DimBound db;
+        db.var = name;
+        return db;
+    };
+    std::vector<DimBound> dims;
+    if (is_pure) {
+        for (const std::string &arg_name : f_args) {
+            dims.push_back(bound_for(arg_name));
+        }
+    } else {
+        const auto &upd_args = def.args();
+        for (size_t ai = 0; ai < upd_args.size() && ai < f_args.size(); ++ai) {
+            const Variable *v = upd_args[ai].as<Variable>();
+            if (v && !v->param.defined() && !v->reduction_domain.defined() && v->name == f_args[ai]) {
+                dims.push_back(bound_for(v->name));
+            }
+        }
+    }
+    return dims;
+}
+
+// RVar bounds of a stage, estimated with the Func's root bounds in scope.
+std::vector<DimBound> build_stage_rvars(const Definition &def,
+                                        const std::vector<DimBound> &root_bounds,
+                                        const Scope<Interval> &param_scope) {
+    Scope<Interval> stage_scope;
+    stage_scope.set_containing_scope(&param_scope);
+    for (const DimBound &db : root_bounds) {
+        push_dim_interval(stage_scope, db.var, db.min_est, db.extent_est);
+    }
+    std::vector<DimBound> rvars;
+    for (const ReductionVariable &rv : def.schedule().rvars()) {
+        auto cmin = try_eval_const_i64(rv.min);
+        auto cext = try_eval_const_i64(rv.extent);
+        int64_t rmin = cmin ? *cmin : try_eval_estimated_i64(rv.min, stage_scope, false).value_or(0);
+        int64_t rext = cext ? *cext : try_eval_estimated_i64(rv.extent, stage_scope, true).value_or(kDefaultRVarExtent);
+        rext = std::clamp<int64_t>(rext, 1, kMaxSaneDimExtent);
+
+        DimBound rdb;
+        rdb.var = rv.var;
+        rdb.min_est = rmin;
+        rdb.extent_est = rext;
+        rdb.is_constant = (cmin.has_value() && cext.has_value());
+        rdb.is_rvar = true;
+        rvars.push_back(rdb);
+        push_dim_interval(stage_scope, rv.var, rmin, rext);
+    }
+    return rvars;
+}
+
+// Halide Func and Image calls in a stage's values, LHS args, and predicate.
+std::vector<CollectedCallSite> collect_definition_calls(const Definition &def, int max_let_nodes) {
+    std::vector<CollectedCallSite> call_sites;
+    for (const Expr &v : def.values()) {
+        collect_stage_calls(v, call_sites, max_let_nodes);
+    }
+    for (const Expr &a : def.args()) {
+        collect_stage_calls(a, call_sites, max_let_nodes);
+    }
+    if (def.predicate().defined()) {
+        collect_stage_calls(def.predicate(), call_sites, max_let_nodes);
+    }
+    return call_sites;
+}
+
+// IR live-range vector count: outputs + distinct load sites + distinct Let bindings (capped).
+int estimate_live_ssa_values(const Definition &def,
+                             const std::vector<CollectedCallSite> &call_sites,
+                             size_t num_visited_lets) {
+    std::set<std::string> distinct_loads;
+    for (const CollectedCallSite &cs : call_sites) {
+        std::string sig = cs.target_name + "(";
+        for (size_t ai = 0; ai < cs.unfolded_args.size(); ++ai) {
+            if (ai > 0) {
+                sig += ",";
+            }
+            if (const auto *vi = cs.unfolded_args[ai].as<Variable>()) {
+                sig += vi->name;
+            } else if (auto ci = as_const_int(cs.unfolded_args[ai])) {
+                sig += std::to_string(*ci);
+            } else {
+                sig += "expr" + std::to_string(ai);
+            }
+        }
+        sig += ")";
+        distinct_loads.insert(std::move(sig));
+    }
+    const int live_est = static_cast<int>(def.values().size()) +
+                         static_cast<int>(std::min<size_t>(distinct_loads.size(), 8)) +
+                         static_cast<int>(std::min<size_t>(num_visited_lets / 2, 4));
+    return std::clamp(live_est, 2, 14);
+}
+
+// Required boxes of a stage at interior probe points: the domain midpoint, the midpoint shifted by
+// `kShiftProbeOffset` along x / y, and narrow / wide windows along x / y (the finite-difference
+// sublinear probe, which catches real-valued resampling such as `cast<int>(floor(x / scale))`).
+struct ProbeBoxes {
+    bool can_probe_x = false;
+    bool can_probe_y = false;
+    bool can_probe_win_x = false;
+    bool can_probe_win_y = false;
+    std::map<std::string, Box> base;
+    std::map<std::string, Box> shift_x;
+    std::map<std::string, Box> shift_y;
+    std::map<std::string, Box> narrow_x;
+    std::map<std::string, Box> wide_x;
+    std::map<std::string, Box> narrow_y;
+    std::map<std::string, Box> wide_y;
+};
+
+ProbeBoxes compute_probe_boxes(const Definition &def,
+                               const std::vector<DimBound> &root_bounds,
+                               const std::vector<DimBound> &rvars,
+                               const GraphAnalysisInputs &in) {
+    auto make_point_scope = [&](int shift_dim, int64_t shift_amount) {
+        Scope<Interval> pt_scope;
+        pt_scope.set_containing_scope(&in.param_scope);
+        for (size_t d = 0; d < root_bounds.size(); ++d) {
+            const DimBound &db = root_bounds[d];
+            int64_t mid = db.min_est + std::max<int64_t>(0, db.extent_est / 2);
+            if (static_cast<int>(d) == shift_dim) {
+                mid += shift_amount;
+            }
+            Expr pe = clamp_i32_expr(mid);
+            pt_scope.push(db.var, Interval(pe, pe));
+        }
+        push_rvar_scope(pt_scope, rvars);
+        return pt_scope;
+    };
+
+    auto make_window_scope = [&](int win_dim, int64_t win_ext) {
+        Scope<Interval> w_scope;
+        w_scope.set_containing_scope(&in.param_scope);
+        for (size_t d = 0; d < root_bounds.size(); ++d) {
+            const DimBound &db = root_bounds[d];
+            int64_t lo = db.min_est + std::max<int64_t>(0, (db.extent_est - win_ext) / 2);
+            int64_t hi = (static_cast<int>(d) == win_dim) ? (lo + win_ext - 1) : lo;
+            w_scope.push(db.var, Interval(clamp_i32_expr(lo), clamp_i32_expr(hi)));
+        }
+        push_rvar_scope(w_scope, rvars);
+        return w_scope;
+    };
+
+    auto boxes_at = [&](const Scope<Interval> &pt_scope) {
+        std::map<std::string, Box> res;
+        for (const Expr &v : def.values()) {
+            if (v.defined()) {
+                merge_box_map(res, boxes_required(v, pt_scope, in.func_val_bounds));
+            }
+        }
+        for (const Expr &a : def.args()) {
+            if (a.defined()) {
+                merge_box_map(res, boxes_required(a, pt_scope, in.func_val_bounds));
+            }
+        }
+        return res;
+    };
+
+    ProbeBoxes p;
+    p.base = boxes_at(make_point_scope(-1, 0));
+    p.can_probe_x = (root_bounds.size() >= 1 && root_bounds[0].extent_est >= kMinShiftProbeExtent);
+    p.can_probe_y = (root_bounds.size() >= 2 && root_bounds[1].extent_est >= kMinShiftProbeExtent);
+    if (p.can_probe_x) {
+        p.shift_x = boxes_at(make_point_scope(0, kShiftProbeOffset));
+    }
+    if (p.can_probe_y) {
+        p.shift_y = boxes_at(make_point_scope(1, kShiftProbeOffset));
+    }
+    p.can_probe_win_x = (root_bounds.size() >= 1 && root_bounds[0].extent_est >= kMinWindowProbeExtent);
+    p.can_probe_win_y = (root_bounds.size() >= 2 && root_bounds[1].extent_est >= kMinWindowProbeExtent);
+    if (p.can_probe_win_x) {
+        p.narrow_x = boxes_at(make_window_scope(0, kNarrowProbeWindow));
+        p.wide_x = boxes_at(make_window_scope(0, kWideProbeWindow));
+    }
+    if (p.can_probe_win_y) {
+        p.narrow_y = boxes_at(make_window_scope(1, kNarrowProbeWindow));
+        p.wide_y = boxes_at(make_window_scope(1, kWideProbeWindow));
+    }
+    return p;
+}
+
+// Call sites of one stage grouped by target (Halide Funcs and Image inputs; self-calls skipped).
+struct TargetCallGroup {
+    std::string name;
+    Call::CallType call_type = Call::Halide;
+    int prod_idx = -1;
+    std::vector<const CollectedCallSite *> sites;
+};
+
+std::vector<TargetCallGroup> group_call_sites_by_target(const std::vector<CollectedCallSite> &call_sites,
+                                                        int node_idx,
+                                                        const std::unordered_map<std::string, int> &lookup_index,
+                                                        const FuncGraphInfo &dag) {
+    std::vector<TargetCallGroup> groups;
+    std::map<std::string, size_t> group_map;
+    for (const CollectedCallSite &cs : call_sites) {
+        int prod_idx = -1;
+        if (cs.call_type == Call::Halide) {
+            auto pit = lookup_index.find(cs.target_name);
+            if (pit == lookup_index.end() || pit->second == node_idx) {
+                continue;
+            }
+            prod_idx = pit->second;
+        }
+        std::string key = (cs.call_type == Call::Halide ? "F:" : "I:") +
+                          (prod_idx >= 0 ? dag.nodes[prod_idx].name : cs.target_name);
+        auto git = group_map.find(key);
+        if (git == group_map.end()) {
+            group_map[key] = groups.size();
+            TargetCallGroup g;
+            g.name = prod_idx >= 0 ? dag.nodes[prod_idx].name : cs.target_name;
+            g.call_type = cs.call_type;
+            g.prod_idx = prod_idx;
+            g.sites.push_back(&cs);
+            groups.push_back(std::move(g));
+        } else {
+            groups[git->second].sites.push_back(&cs);
+        }
+    }
+    return groups;
+}
+
+// Stride-1 votes per pure dim, seeded by the LHS var stored to the output buffer's stride-1 dim.
+std::vector<int> seed_stride1_votes(const Function &fn, const Definition &def, const StageAnalysis &sa) {
+    std::vector<int> stride1_votes(sa.pure_dims.size(), 0);
+    if (sa.pure_dims.empty() || def.args().empty()) {
+        return stride1_votes;
+    }
+    int store_stride1_arg = 0;
+    if (!fn.output_buffers().empty() && fn.output_buffers()[0].dimensions() >= 1) {
+        const Parameter &ob = fn.output_buffers()[0];
+        for (int od = 0; od < ob.dimensions(); ++od) {
+            auto sd = try_eval_const_i64(ob.stride_constraint(od));
+            if (sd && *sd == 1) {
+                store_stride1_arg = od;
+                break;
+            }
+        }
+    }
+    if (store_stride1_arg < static_cast<int>(def.args().size())) {
+        if (const auto *lhs_s1 = def.args()[store_stride1_arg].as<Variable>()) {
+            for (size_t di = 0; di < sa.pure_dims.size(); ++di) {
+                if (sa.pure_dims[di].var == lhs_s1->name && sa.pure_dims[di].extent_est > 4) {
+                    stride1_votes[di] += 2;
+                }
+            }
+        }
+    }
+    return stride1_votes;
+}
+
+// Per-stage inputs for analyzing the edges into one stage.
+struct StageEdgeInputs {
+    const GraphAnalysisInputs &in;
+    const std::vector<std::string> &f_args;
+    const std::set<std::string> &pure_var_set;
+    const std::set<std::string> &rvar_set;
+    const ProbeBoxes &probes;
+    int max_let_nodes = 1;
+};
+
+// Root extent of producer dim `pd`, or `fallback` for Image inputs and out-of-range dims.
+int64_t producer_extent(const FuncGraphInfo &dag, const TargetCallGroup &grp, int pd, int64_t fallback) {
+    return (grp.prod_idx >= 0 && pd < static_cast<int>(dag.nodes[grp.prod_idx].root_bounds.size())) ?
+               dag.nodes[grp.prod_idx].root_bounds[pd].extent_est :
+               fallback;
+}
+
+AccessRelation edge_access_relation(const FuncGraphInfo &dag,
+                                    const TargetCallGroup &grp,
+                                    const StageAnalysis &sa,
+                                    int max_let_nodes) {
+    std::vector<std::string> stage_pure_names;
+    stage_pure_names.reserve(sa.pure_dims.size());
+    for (const DimBound &pd_b : sa.pure_dims) {
+        stage_pure_names.push_back(pd_b.var);
+    }
+    std::vector<std::string> stage_rvar_names;
+    stage_rvar_names.reserve(sa.rvars.size());
+    for (const DimBound &rv_b : sa.rvars) {
+        stage_rvar_names.push_back(rv_b.var);
+    }
+    std::vector<std::vector<Expr>> site_arg_lists;
+    site_arg_lists.reserve(grp.sites.size());
+    for (const CollectedCallSite *cs : grp.sites) {
+        site_arg_lists.push_back(cs->unfolded_args);
+    }
+    std::vector<int64_t> prod_exts;
+    if (grp.prod_idx >= 0) {
+        for (const DimBound &pb : dag.nodes[grp.prod_idx].root_bounds) {
+            prod_exts.push_back(pb.extent_est);
+        }
+    }
+    return analyze_multi_site_access(stage_pure_names, stage_rvar_names, site_arg_lists, prod_exts, max_let_nodes);
+}
+
+// Syntactic offset/scale analysis across call sites: stencil spans, integer up/downsampling,
+// stride-1 votes and transposed access on the producer's contiguous axis.
+void apply_syntactic_coords(const StageEdgeInputs &se,
+                            const TargetCallGroup &grp,
+                            int pdims,
+                            FuncNode &node,
+                            StageAnalysis &sa,
+                            std::vector<int> &stride1_votes,
+                            EdgeFootprint &ef,
+                            EdgeAxisFlags &axes) {
+    const std::vector<std::string> &f_args = se.f_args;
+    int affine_spatial_dims = 0;
+    for (int pd = 0; pd < pdims; ++pd) {
+        int64_t min_off = std::numeric_limits<int64_t>::max();
+        int64_t max_off = std::numeric_limits<int64_t>::min();
+        std::string common_var;
+        bool all_matched_same_var = true;
+
+        for (const CollectedCallSite *cs : grp.sites) {
+            if (pd >= static_cast<int>(cs->unfolded_args.size())) {
+                all_matched_same_var = false;
+                continue;
+            }
+            LinearCoordPattern pat = match_linear_coord(cs->unfolded_args[pd], se.pure_var_set);
+            if (!pat.matched) {
+                all_matched_same_var = false;
+                continue;
+            }
+            if (common_var.empty()) {
+                common_var = pat.pure_var;
+            } else if (common_var != pat.pure_var) {
+                all_matched_same_var = false;
+            }
+            min_off = std::min(min_off, pat.const_offset);
+            max_off = std::max(max_off, pat.const_offset);
+
+            if (pat.mul_factor >= 2) {
+                ef.is_downsample = true;
+                ef.decimation_factor = std::max(ef.decimation_factor, pat.mul_factor);
+                ef.scale_num = std::max(ef.scale_num, pat.mul_factor);
+                if (!f_args.empty() && pat.pure_var == f_args[0]) {
+                    axes.decimates_x = true;
+                } else if (f_args.size() >= 2 && pat.pure_var == f_args[1]) {
+                    axes.decimates_y = true;
+                }
+            }
+            if (pat.div_factor >= 2) {
+                ef.is_upsample = true;
+                ef.decimation_factor = std::max(ef.decimation_factor, pat.div_factor);
+                ef.scale_den = std::max(ef.scale_den, pat.div_factor);
+                if (!f_args.empty() && pat.pure_var == f_args[0]) {
+                    axes.upsamples_x = true;
+                    if (pat.div_factor <= kMaxAlignQuantum) {
+                        node.align_quantum_x = std::min(kMaxAlignQuantum, std::lcm(node.align_quantum_x, pat.div_factor));
+                    }
+                } else if (f_args.size() >= 2 && pat.pure_var == f_args[1]) {
+                    axes.upsamples_y = true;
+                    if (pat.div_factor <= kMaxAlignQuantum) {
+                        node.align_quantum_y = std::min(kMaxAlignQuantum, std::lcm(node.align_quantum_y, pat.div_factor));
+                    }
+                }
+            }
+            // Stride-1 and transpose discovery on the producer's contiguous axis (pd == 0).
+            if (pd == 0 && pat.mul_factor == 1 && pat.div_factor == 1) {
+                for (size_t di = 0; di < sa.pure_dims.size(); ++di) {
+                    if (sa.pure_dims[di].var == pat.pure_var && sa.pure_dims[di].extent_est > 4) {
+                        stride1_votes[di] += 1;
+                    }
+                }
+                if (pdims >= 2 && f_args.size() >= 2 && pat.pure_var == f_args[1]) {
+                    sa.has_transposed_access = true;
+                }
+            }
+        }
+
+        if (all_matched_same_var && !common_var.empty() && max_off >= min_off) {
+            if (pd < 2) {
+                ++affine_spatial_dims;
+            }
+            int64_t span = max_off - min_off + 1;
+            if (span >= 1 && span <= kMaxStencilSpan) {
+                ef.stencil_span_per_dim[pd] = std::max(ef.stencil_span_per_dim[pd], span);
+            }
+        }
+    }
+
+    // A 3D+ producer read with 1:1 affine spatial `(x, y)` coordinates that only selects
+    // data-dependently along a level/channel axis `d >= 2` (e.g. a pyramid level lookup) keeps
+    // `(x, y)` strip/tile bounds local, so it is not a full-volume gather.
+    if (ef.has_data_dependent_gather && pdims >= 3 && affine_spatial_dims >= 2 &&
+        !ef.is_upsample && !ef.is_downsample) {
+        ef.has_data_dependent_gather = false;
+    }
+}
+
+// Interior-point `boxes_required` spans, and up/downsampling detected from how far the required
+// box moves when the consumer point shifts by `kShiftProbeOffset`.
+void apply_shift_probe(const StageEdgeInputs &se,
+                       const FuncGraphInfo &dag,
+                       const TargetCallGroup &grp,
+                       int pdims,
+                       EdgeFootprint &ef,
+                       EdgeAxisFlags &axes) {
+    const ProbeBoxes &probes = se.probes;
+    const Scope<Interval> &param_scope = se.in.param_scope;
+    auto b_it = probes.base.find(grp.name);
+    if (b_it == probes.base.end()) {
+        return;
+    }
+    const Box &b0 = b_it->second;
+    int bounded_shifting_spatial_dims = 0;
+    for (int pd = 0; pd < pdims && static_cast<size_t>(pd) < b0.size(); ++pd) {
+        auto mn0 = try_eval_estimated_i64(b0[pd].min, param_scope, false);
+        auto mx0 = try_eval_estimated_i64(b0[pd].max, param_scope, true);
+        if (!mn0 || !mx0 || *mx0 < *mn0) {
+            continue;
+        }
+        int64_t span = *mx0 - *mn0 + 1;
+        int64_t prod_ext = producer_extent(dag, grp, pd, kUnknownProducerExtent);
+        bool shifts_locally = false;
+        auto check_shift = [&](const std::map<std::string, Box> &sboxes, bool &dec_flag, bool &up_flag) {
+            auto sit = sboxes.find(grp.name);
+            if (sit == sboxes.end() || static_cast<size_t>(pd) >= sit->second.size()) {
+                return;
+            }
+            auto mns = try_eval_estimated_i64(sit->second[pd].min, param_scope, false);
+            if (!mns) {
+                return;
+            }
+            int64_t delta = std::abs(*mns - *mn0);
+            if (delta > 0) {
+                shifts_locally = true;
+            }
+            // A producer box that moves `k * offset` decimates by `k`; one that moves `offset / k`
+            // upsamples by `k`.
+            if (delta >= 2 * kShiftProbeOffset && delta <= 64 * kShiftProbeOffset && (delta % kShiftProbeOffset) == 0) {
+                ef.is_downsample = true;
+                ef.decimation_factor = std::max(ef.decimation_factor, static_cast<int>(delta / kShiftProbeOffset));
+                dec_flag = true;
+            } else if (delta >= 1 && delta <= kShiftProbeOffset / 2 && (kShiftProbeOffset % delta) == 0) {
+                ef.is_upsample = true;
+                ef.decimation_factor = std::max(ef.decimation_factor, static_cast<int>(kShiftProbeOffset / delta));
+                up_flag = true;
+            }
+        };
+        if (probes.can_probe_x) {
+            check_shift(probes.shift_x, axes.decimates_x, axes.upsamples_x);
+        }
+        if (probes.can_probe_y) {
+            check_shift(probes.shift_y, axes.decimates_y, axes.upsamples_y);
+        }
+        if (pd < 2 && shifts_locally && span >= 1 && span <= 256 && span * 2 <= prod_ext) {
+            ++bounded_shifting_spatial_dims;
+            ef.stencil_span_per_dim[pd] = std::max(ef.stencil_span_per_dim[pd], span);
+        } else if (span >= 1 && span <= kMaxStencilSpan && !ef.has_data_dependent_gather) {
+            ef.stencil_span_per_dim[pd] = std::max(ef.stencil_span_per_dim[pd], span);
+        }
+    }
+    if (ef.has_data_dependent_gather && pdims >= 3 && bounded_shifting_spatial_dims >= 2 &&
+        !ef.is_upsample && !ef.is_downsample) {
+        ef.has_data_dependent_gather = false;
+    }
+}
+
+// Finite-difference sublinear test: if the required producer span barely grows between the
+// narrow and wide consumer windows, the edge is an upsample by roughly the extent ratio.
+void apply_sublinear_probe(const StageEdgeInputs &se,
+                           const FuncGraphInfo &dag,
+                           const FuncNode &node,
+                           const TargetCallGroup &grp,
+                           int pdims,
+                           EdgeFootprint &ef,
+                           EdgeAxisFlags &axes) {
+    if (ef.has_data_dependent_gather || ef.is_downsample || ef.is_upsample) {
+        return;
+    }
+    const Scope<Interval> &param_scope = se.in.param_scope;
+    auto probe_sublinear_dim = [&](int cons_dim,
+                                   const std::map<std::string, Box> &narrow_map,
+                                   const std::map<std::string, Box> &wide_map,
+                                   bool &up_flag) {
+        if (cons_dim < 0 || static_cast<size_t>(cons_dim) >= se.f_args.size() ||
+            static_cast<size_t>(cons_dim) >= node.root_bounds.size()) {
+            return;
+        }
+        auto it_n = narrow_map.find(grp.name);
+        auto it_w = wide_map.find(grp.name);
+        if (it_n == narrow_map.end() || it_w == wide_map.end()) {
+            return;
+        }
+        const std::set<std::string> cvar_set{se.f_args[static_cast<size_t>(cons_dim)]};
+        const int64_t cons_ext = node.root_bounds[static_cast<size_t>(cons_dim)].extent_est;
+        for (int pd = 0; pd < pdims &&
+                         static_cast<size_t>(pd) < it_n->second.size() &&
+                         static_cast<size_t>(pd) < it_w->second.size();
+             ++pd) {
+            bool dep_on_cons = false;
+            for (const CollectedCallSite *cs : grp.sites) {
+                if (!cs->any_arg_has_load &&
+                    static_cast<size_t>(pd) < cs->unfolded_args.size() &&
+                    expr_uses_any_var(cs->unfolded_args[static_cast<size_t>(pd)], cvar_set)) {
+                    dep_on_cons = true;
+                    break;
+                }
+            }
+            if (!dep_on_cons) {
+                continue;
+            }
+            auto lo_n = try_eval_estimated_i64(it_n->second[pd].min, param_scope, false);
+            auto hi_n = try_eval_estimated_i64(it_n->second[pd].max, param_scope, true);
+            auto lo_w = try_eval_estimated_i64(it_w->second[pd].min, param_scope, false);
+            auto hi_w = try_eval_estimated_i64(it_w->second[pd].max, param_scope, true);
+            if (!lo_n || !hi_n || !lo_w || !hi_w || *hi_n < *lo_n || *hi_w < *lo_w) {
+                continue;
+            }
+            const int64_t s_n = *hi_n - *lo_n + 1;
+            const int64_t s_w = *hi_w - *lo_w + 1;
+            const int64_t delta_s = (std::max)(int64_t{0}, s_w - s_n);
+            const int64_t prod_ext = producer_extent(dag, grp, pd, cons_ext);
+            if (s_n >= 1 && s_w >= s_n && s_w < kSublinearMaxSpan &&
+                static_cast<double>(delta_s) * se.in.dtune.sublinear_probe_max_growth_ratio <= kSublinearMaxSpan &&
+                (grp.prod_idx < 0 || prod_ext * 2 <= cons_ext)) {
+                const int ratio_q = (grp.prod_idx >= 0 && prod_ext >= 1) ?
+                                        static_cast<int>(cons_ext / prod_ext) :
+                                        static_cast<int>(kSublinearMaxSpan / (std::max)(int64_t{1}, delta_s));
+                const int est_q = std::clamp(ratio_q, 2, 256);
+                ef.is_upsample = true;
+                ef.decimation_factor = std::max(ef.decimation_factor, est_q);
+                ef.scale_den = std::max(ef.scale_den, est_q);
+                up_flag = true;
+            }
+        }
+    };
+    if (se.probes.can_probe_win_x) {
+        probe_sublinear_dim(0, se.probes.narrow_x, se.probes.wide_x, axes.upsamples_x);
+    }
+    if (se.probes.can_probe_win_y) {
+        probe_sublinear_dim(1, se.probes.narrow_y, se.probes.wide_y, axes.upsamples_y);
+    }
+}
+
+// Sets `is_pointwise` / `is_separable_x` / `is_separable_y` from the stencil spans.
+void classify_edge_shape(EdgeFootprint &ef) {
+    int wide_dims = 0;
+    for (int64_t sp : ef.stencil_span_per_dim) {
+        if (sp > 1) {
+            ++wide_dims;
+        }
+    }
+    ef.is_pointwise = (wide_dims == 0 && !ef.has_data_dependent_gather &&
+                       !ef.is_downsample && !ef.is_upsample);
+    if (wide_dims == 1 && !ef.has_data_dependent_gather) {
+        if (ef.stencil_span_per_dim.size() >= 1 && ef.stencil_span_per_dim[0] > 1) {
+            ef.is_separable_x = true;
+        } else if (ef.stencil_span_per_dim.size() >= 2 && ef.stencil_span_per_dim[1] > 1) {
+            ef.is_separable_y = true;
+        }
+    }
+}
+
+// Analyzes the call sites of one target in stage `stage_index` of `node` and, for Halide Func
+// producers, links the edge into the graph (`producers` / `consumers` / `incoming_edges`).
+void analyze_edge(const StageEdgeInputs &se,
+                  const TargetCallGroup &grp,
+                  int stage_index,
+                  FuncGraphInfo &dag,
+                  FuncNode &node,
+                  StageAnalysis &sa,
+                  std::vector<int> &stride1_votes,
+                  std::vector<EdgeAxisFlags> &edge_axes) {
+    int pdims = grp.prod_idx >= 0 ?
+                    dag.nodes[grp.prod_idx].func.dimensions() :
+                    static_cast<int>(grp.sites.front()->unfolded_args.size());
+    EdgeFootprint ef;
+    ef.producer_name = grp.name;
+    ef.consumer_name = node.name;
+    ef.consumer_stage = stage_index;
+    ef.call_site_count = (std::max)(1, static_cast<int>(grp.sites.size()));
+    ef.stencil_span_per_dim.assign(std::max(0, pdims), 1);
+
+    for (const CollectedCallSite *cs : grp.sites) {
+        if (cs->any_arg_has_load) {
+            ef.has_data_dependent_gather = true;
+        }
+        if (!se.rvar_set.empty()) {
+            for (size_t pd_i = 0; pd_i < cs->unfolded_args.size(); ++pd_i) {
+                LinearCoordPattern rpat = match_linear_coord(cs->unfolded_args[pd_i], se.rvar_set);
+                if (rpat.matched && !expr_uses_any_var(cs->unfolded_args[pd_i], se.pure_var_set)) {
+                    ef.binds_rvar_to_pure_dim = true;
+                }
+            }
+        }
+    }
+    record_gather_dims(grp.sites, pdims, ef);
+    ef.relation = edge_access_relation(dag, grp, sa, se.max_let_nodes);
+
+    EdgeAxisFlags axes;
+    apply_syntactic_coords(se, grp, pdims, node, sa, stride1_votes, ef, axes);
+    apply_shift_probe(se, dag, grp, pdims, ef, axes);
+    apply_sublinear_probe(se, dag, node, grp, pdims, ef, axes);
+    classify_edge_shape(ef);
+
+    if (grp.call_type != Call::Halide || grp.prod_idx < 0) {
+        return;
+    }
+    FuncNode &prod_node = dag.nodes[grp.prod_idx];
+    if (ef.binds_rvar_to_pure_dim) {
+        sa.has_rvar_bound_producer = true;
+        bool only_raw_input_chain = prod_node.producers.empty();
+        if (!only_raw_input_chain && prod_node.producers.size() == 1) {
+            if (const FuncNode *gp = dag.find_node(prod_node.producers[0])) {
+                only_raw_input_chain = gp->is_wrapper && gp->producers.empty();
+            }
+        }
+        const bool is_leaf_input_wrap =
+            only_raw_input_chain && prod_node.stages.size() == 1 &&
+            prod_node.stages[0].ops.total_alu_ops() <= 4;
+        if (!is_leaf_input_wrap) {
+            node.has_nonwrapper_rvar_producer = true;
+        }
+    }
+    if (std::find(node.producers.begin(), node.producers.end(), prod_node.name) == node.producers.end()) {
+        node.producers.push_back(prod_node.name);
+    }
+    if (std::find(prod_node.consumers.begin(), prod_node.consumers.end(), node.name) == prod_node.consumers.end()) {
+        prod_node.consumers.push_back(node.name);
+    }
+    node.incoming_edges.push_back(std::move(ef));
+    edge_axes.push_back(axes);
+}
+
+// A single-stage pointwise Func with one producer inherits that producer's reuse lane (mapped
+// through a unit-stride coordinate) and its non-wrapper RVar-producer flag.
+void inherit_reuse_lane_from_sole_producer(const FuncGraphInfo &dag,
+                                           const TargetCallGroup &grp,
+                                           const std::set<std::string> &pure_var_set,
+                                           const StageAnalysis &sa,
+                                           FuncNode &node) {
+    const FuncNode &pnode = dag.nodes[grp.prod_idx];
+    if (pnode.has_nonwrapper_rvar_producer) {
+        node.has_nonwrapper_rvar_producer = true;
+    }
+    if (pnode.preferred_reuse_lane_dim < 0 ||
+        static_cast<size_t>(pnode.preferred_reuse_lane_dim) >= grp.sites.front()->unfolded_args.size()) {
+        return;
+    }
+    LinearCoordPattern lpat = match_linear_coord(
+        grp.sites.front()->unfolded_args[pnode.preferred_reuse_lane_dim], pure_var_set);
+    if (lpat.matched && lpat.mul_factor == 1 && lpat.div_factor == 1) {
+        for (size_t di = 0; di < sa.pure_dims.size(); ++di) {
+            if (sa.pure_dims[di].var == lpat.pure_var && sa.pure_dims[di].extent_est >= kMinReuseLaneExtent) {
+                node.preferred_reuse_lane_dim = static_cast<int>(di);
+                break;
+            }
+        }
+    }
+}
+
+// Analyzes stage `stage_index` of non-extern `dag.nodes[node_idx]`: pure dims, RVars, op counts,
+// algebra, hazards, incoming edges, and the preferred stride-1 / reuse-lane axes.
+void analyze_func_stage(const GraphAnalysisInputs &in,
+                        int node_idx,
+                        int stage_index,
+                        int num_stages,
+                        const std::set<std::string> &pure_var_set,
+                        const std::unordered_map<std::string, DimBound> &pure_bound_by_name,
+                        FuncGraphInfo &dag,
+                        std::vector<EdgeAxisFlags> &edge_axes) {
+    FuncNode &node = dag.nodes[node_idx];
+    const Function &fn = node.func;
+    const auto &f_args = fn.args();
+    const int s = stage_index;
+    const Definition &def = (s == 0) ? fn.definition() : fn.updates()[s - 1];
+    StageAnalysis sa;
+    sa.stage_index = s;
+    sa.is_pure = (s == 0);
+    sa.pure_dims = build_stage_pure_dims(f_args, def, sa.is_pure, pure_bound_by_name);
+    sa.rvars = build_stage_rvars(def, node.root_bounds, in.param_scope);
+    std::set<std::string> rvar_set;
+    for (const DimBound &rv : sa.rvars) {
+        rvar_set.insert(rv.var);
+    }
+
+    // Count OpCounts on RHS values, LHS args, and stage predicate.
+    sa.ops.stores = static_cast<int64_t>(def.values().size());
+    std::unordered_set<const IRNode *> visited_lets;
+    for (const Expr &v : def.values()) {
+        count_expr_ops(v, sa.ops, visited_lets);
+    }
+    for (const Expr &a : def.args()) {
+        count_expr_ops(a, sa.ops, visited_lets);
+    }
+    if (def.predicate().defined()) {
+        count_expr_ops(def.predicate(), sa.ops, visited_lets);
+    }
+
+    const int max_let_nodes = (std::max)(1, in.dtune.small_let_unfold_max_nodes);
+    sa.algebra = analyze_stage_definition(node.name, f_args, def, sa.is_pure, max_let_nodes);
+    const std::vector<CollectedCallSite> call_sites = collect_definition_calls(def, max_let_nodes);
+
+    // Pure spatial parallelism: product of the extents of dims outside the RDom.
+    int64_t pure_par = 1;
+    for (const DimBound &pdb : sa.pure_dims) {
+        pure_par = saturating_mul_i64_half_max(pure_par, std::max<int64_t>(1, pdb.extent_est));
+    }
+    sa.pure_parallelism_est = std::max<int64_t>(1, pure_par);
+    sa.live_ssa_values = estimate_live_ssa_values(def, call_sites, visited_lets.size());
+
+    if (!sa.is_pure) {
+        analyze_update_stage_hazards_and_associativity(
+            node_idx, def, f_args, rvar_set, call_sites, in.lookup_index, node, sa);
+    }
+
+    const ProbeBoxes probes = compute_probe_boxes(def, node.root_bounds, sa.rvars, in);
+    const std::vector<TargetCallGroup> groups =
+        group_call_sites_by_target(call_sites, node_idx, in.lookup_index, dag);
+    std::vector<int> stride1_votes = seed_stride1_votes(fn, def, sa);
+
+    const StageEdgeInputs se{in, f_args, pure_var_set, rvar_set, probes, max_let_nodes};
+    for (const TargetCallGroup &grp : groups) {
+        analyze_edge(se, grp, s, dag, node, sa, stride1_votes, edge_axes);
+    }
+
+    extract_ast_phase_periods_and_min_bytes(
+        def, f_args, call_sites, in.dtune.max_phase_lcm_period, max_let_nodes,
+        node.phase_period_per_dim, node.min_ast_elem_bytes);
+    analyze_stage_operand_reuse_matrix(
+        call_sites, pure_var_set, rvar_set, node_idx, in.lookup_index, sa);
+    if (sa.reuse_lane_dim >= 0 &&
+        static_cast<size_t>(sa.reuse_lane_dim) < stride1_votes.size()) {
+        stride1_votes[static_cast<size_t>(sa.reuse_lane_dim)] += 3;
+        node.preferred_reuse_lane_dim = sa.reuse_lane_dim;
+    } else if (s == 0 && num_stages == 1 && sa.rvars.empty() && groups.size() == 1 &&
+               groups[0].call_type == Call::Halide && groups[0].prod_idx >= 0) {
+        inherit_reuse_lane_from_sole_producer(dag, groups[0], pure_var_set, sa, node);
+    }
+
+    int best_s1_dim = 0;
+    int best_s1_votes = -1;
+    for (size_t di = 0; di < stride1_votes.size(); ++di) {
+        if (stride1_votes[di] > best_s1_votes) {
+            best_s1_votes = stride1_votes[di];
+            best_s1_dim = static_cast<int>(di);
+        }
+    }
+    sa.preferred_stride1_dim = best_s1_dim;
+    if (!sa.is_pure && !sa.rvars.empty() && !sa.pure_dims.empty()) {
+        const size_t s1_idx = (best_s1_dim >= 0 &&
+                               static_cast<size_t>(best_s1_dim) < sa.pure_dims.size()) ?
+                                  static_cast<size_t>(best_s1_dim) :
+                                  size_t{0};
+        sa.has_pure_invariant_rvar_control = detect_pure_invariant_rvar_control(
+            def, rvar_set, sa.pure_dims[s1_idx].var, max_let_nodes);
+        sa.rvar_mux_branch_factor = detect_rvar_mux_branch_factor(
+            def, rvar_set, pure_var_set, max_let_nodes);
+    }
+    if (s == 0 && num_stages == 1) {
+        node.has_boundary_clamp_select =
+            detect_boundary_clamp_select(def, pure_var_set, max_let_nodes);
+    }
+
+    node.stages.push_back(std::move(sa));
+}
+
+// Propagates a contraction's reuse-lane axis across 1-to-1 pointwise epilogues, even when the
+// epilogue also reads a broadcast scalar or bias.
+void propagate_reuse_lane_through_epilogue(const FuncGraphInfo &dag, FuncNode &node) {
+    if (node.preferred_reuse_lane_dim >= 0 || node.stages.size() != 1 || !node.stages[0].rvars.empty()) {
+        return;
+    }
+    for (const EdgeFootprint &ef : node.incoming_edges) {
+        if (!ef.is_pointwise) {
+            continue;
+        }
+        auto pit = dag.name_to_index.find(ef.producer_name);
+        if (pit != dag.name_to_index.end()) {
+            const FuncNode &pn = dag.nodes[pit->second];
+            if (pn.preferred_reuse_lane_dim >= 0 &&
+                pn.root_bounds.size() == node.root_bounds.size()) {
+                node.preferred_reuse_lane_dim = pn.preferred_reuse_lane_dim;
+                break;
+            }
+        }
+    }
+}
+
+// Steps each producer's (x, y) pyramid octave across the edge into node `i` (down for
+// decimation, up for upsampling), keeping the coarsest result as node `i`'s octave.
+void propagate_pyramid_octave(int i,
+                              const std::vector<EdgeAxisFlags> &edge_axes,
+                              std::vector<std::pair<int, int>> &node_octaves_xy,
+                              FuncGraphInfo &dag) {
+    FuncNode &node = dag.nodes[i];
+    int best_ox = 0;
+    int best_oy = 0;
+    bool has_spatial_edge = false;
+    for (size_t e_idx = 0; e_idx < node.incoming_edges.size(); ++e_idx) {
+        const EdgeFootprint &ef = node.incoming_edges[e_idx];
+        auto pit = dag.name_to_index.find(ef.producer_name);
+        if (pit == dag.name_to_index.end()) {
+            continue;
+        }
+        if (ef.has_data_dependent_gather && !ef.is_downsample && !ef.is_upsample) {
+            continue;
+        }
+        has_spatial_edge = true;
+        auto [pox, poy] = node_octaves_xy[pit->second];
+        int step = std::max(1, int_log2_floor(std::max(2, ef.decimation_factor)));
+        const EdgeAxisFlags &axes = edge_axes[e_idx];
+        const bool dec_x = axes.decimates_x;
+        const bool dec_y = axes.decimates_y;
+        const bool up_x = axes.upsamples_x;
+        const bool up_y = axes.upsamples_y;
+
+        int nox = pox;
+        int noy = poy;
+        if (ef.is_downsample) {
+            if (dec_x || (!dec_x && !dec_y)) {
+                nox += step;
+            }
+            if (dec_y || (!dec_x && !dec_y)) {
+                noy += step;
+            }
+        } else if (ef.is_upsample) {
+            if (up_x || (!up_x && !up_y)) {
+                nox = std::max(0, nox - step);
+            }
+            if (up_y || (!up_x && !up_y)) {
+                noy = std::max(0, noy - step);
+            }
+        }
+        if (std::max(nox, noy) > std::max(best_ox, best_oy) ||
+            (std::max(nox, noy) == std::max(best_ox, best_oy) && (nox + noy) > (best_ox + best_oy))) {
+            best_ox = nox;
+            best_oy = noy;
+        }
+    }
+    if (has_spatial_edge) {
+        node_octaves_xy[i] = {best_ox, best_oy};
+    }
+    node.pyramid_octave = std::max(node_octaves_xy[i].first, node_octaves_xy[i].second);
+    dag.max_pyramid_depth = std::max(dag.max_pyramid_depth, node.pyramid_octave);
+}
+
+// Widens the alignment quanta to each spatial dim's modular phase period.
+void fold_phase_periods_into_align_quanta(FuncNode &node) {
+    if (!node.phase_period_per_dim.empty() && node.phase_period_per_dim[0] > 1) {
+        node.align_quantum_x = std::min(kMaxAlignQuantum, std::lcm(node.align_quantum_x, node.phase_period_per_dim[0]));
+    }
+    if (node.phase_period_per_dim.size() >= 2 && node.phase_period_per_dim[1] > 1) {
+        node.align_quantum_y = std::min(kMaxAlignQuantum, std::lcm(node.align_quantum_y, node.phase_period_per_dim[1]));
+    }
+}
+
+// Records scalar parameters and buffer `.extent.` symbols that govern loop trip counts,
+// coordinate divisions/moduli, or predicates so `GuardSynthesizer` never traverses ASTs.
+void collect_structural_params(FuncGraphInfo &dag) {
+    auto record_var = [&](const Variable *v) {
+        if (!v || !v->param.defined()) {
+            return;
+        }
+        if (!v->param.is_buffer()) {
+            if (v->type.is_int() || v->type.is_uint()) {
+                dag.structural_scalar_params.insert(v->param.name());
+            }
+            return;
+        }
+        const std::string &pname = v->param.name();
+        const std::string ext_prefix = pname + ".extent.";
+        if (v->name.rfind(ext_prefix, 0) == 0) {
+            const int d = std::atoi(v->name.c_str() + ext_prefix.size());
+            if (d >= 0 && d < v->param.dimensions()) {
+                dag.structural_buffer_dims.emplace(pname, d);
+            }
+        }
+    };
+    auto scan_expr = [&](const Expr &root, bool in_rdom_or_div) {
+        if (!root.defined()) {
+            return;
+        }
+        std::unordered_set<const IRNode *> visited;
+        visit_with(
+            root,
+            [&](auto *, const Variable *op) {
+                if (in_rdom_or_div) {
+                    record_var(op);
+                }
+            },
+            [&](auto *self, const Div *op) {
+                if (!visited.insert(op).second) return;
+                visit_with(op->b, [&](auto *, const Variable *v) { record_var(v); });
+                self->visit_base(op);
+            },
+            [&](auto *self, const Mod *op) {
+                if (!visited.insert(op).second) return;
+                visit_with(op->b, [&](auto *, const Variable *v) { record_var(v); });
+                self->visit_base(op);
+            },
+            [&](auto *self, const Let *op) {
+                if (!visited.insert(op).second) return;
+                self->visit_base(op);
+            });
+    };
+    for (const FuncNode &fn : dag.nodes) {
+        if (!fn.func.get_contents().defined() || fn.is_extern) {
+            continue;
+        }
+        auto scan_def = [&](const Definition &def) {
+            if (!def.defined()) return;
+            for (const ReductionVariable &rv : def.schedule().rvars()) {
+                scan_expr(rv.min, true);
+                scan_expr(rv.extent, true);
+            }
+            for (const Expr &v : def.values()) {
+                scan_expr(v, false);
+            }
+            for (const Expr &a : def.args()) {
+                scan_expr(a, false);
+            }
+            if (def.predicate().defined()) {
+                scan_expr(def.predicate(), true);
+            }
+        };
+        scan_def(fn.func.definition());
+        for (const Definition &u : fn.func.updates()) {
+            scan_def(u);
+        }
+    }
+}
+
 }  // namespace
+
+const char *to_string(CutReason r) {
+    switch (r) {
+    case CutReason::None:
+        return "";
+    case CutReason::PipelineOutput:
+        return "pipeline_output";
+    case CutReason::ExternStage:
+        return "extern_stage";
+    case CutReason::HistogramScatter:
+        return "histogram_scatter";
+    case CutReason::ScatterConsumerRoot:
+        return "scatter_consumer_root";
+    case CutReason::SequentialRecurrence:
+        return "sequential_recurrence";
+    case CutReason::SlicePyramidSink:
+        return "slice_pyramid_sink";
+    case CutReason::MultiscaleBoundary:
+        return "multiscale_boundary";
+    case CutReason::DataDependentGather:
+        return "data_dependent_gather";
+    case CutReason::CoarseUpsampleSource:
+        return "coarse_upsample_source";
+    case CutReason::TinyInvariantTable:
+        return "tiny_invariant_table";
+    case CutReason::LargeFuncGraphPartition:
+        return "large_func_graph_partition";
+    case CutReason::GpuSubgraphPartition:
+        return "gpu_subgraph_partition";
+    case CutReason::IsolatedSink:
+        return "isolated_sink";
+    case CutReason::SharedAcrossSubgraphs:
+        return "shared_across_subgraphs";
+    }
+    return "";
+}
 
 FuncGraphInfo analyze_program_graph(const Pipeline &pipeline,
                                     const FuncGraphTuningConfig &dtune) {
@@ -1650,841 +2706,38 @@ FuncGraphInfo analyze_program_graph(const Pipeline &pipeline,
 
     propagate_root_bounds_backward(order, dtune, param_scope, func_val_bounds, dag);
 
+    const GraphAnalysisInputs in{param_scope, func_val_bounds, dtune, lookup_index};
     std::vector<std::pair<int, int>> node_octaves_xy(num_nodes, {0, 0});
-    std::vector<std::vector<std::pair<bool, bool>>> edge_decimates_xy(num_nodes);
-    std::vector<std::vector<std::pair<bool, bool>>> edge_upsamples_xy(num_nodes);
+    std::vector<std::vector<EdgeAxisFlags>> edge_axes(num_nodes);
 
     for (int i = 0; i < num_nodes; ++i) {
         FuncNode &node = dag.nodes[i];
         const Function &fn = node.func;
-        const auto &f_args = fn.args();
-        std::set<std::string> pure_var_set(f_args.begin(), f_args.end());
-        std::unordered_map<std::string, DimBound> pure_bound_by_name;
-        for (const DimBound &db : node.root_bounds) {
-            pure_bound_by_name[db.var] = db;
-        }
-
-        if (!fn.output_buffers().empty() && fn.output_buffers()[0].dimensions() >= 2) {
-            const Parameter &ob = fn.output_buffers()[0];
-            std::optional<int64_t> s0 = try_eval_const_i64(ob.stride_constraint(0));
-            for (int od = 1; od < ob.dimensions(); ++od) {
-                std::optional<int64_t> sd = try_eval_const_i64(ob.stride_constraint(od));
-                if (sd && *sd == 1 && (!s0 || *s0 > 1)) {
-                    node.has_interleaved_output_stride = true;
-                    node.prefers_interleaved_channels = true;
-                    break;
-                }
-            }
-        }
-        if (node.root_bounds.size() >= 3 && !node.prefers_interleaved_channels) {
-            int64_t ext0 = node.root_bounds[0].extent_est;
-            int64_t ext1 = node.root_bounds[1].extent_est;
-            int64_t ext2 = node.root_bounds[2].extent_est;
-            if (((ext2 >= 2 && ext2 <= 4) && ext0 > 4 && ext1 > 4) ||
-                ((ext0 >= 2 && ext0 <= 4) && ext1 > 4 && ext2 > 4)) {
-                node.prefers_interleaved_channels = true;
-            }
-        }
+        detect_output_layout(node);
 
         if (node.is_extern) {
-            analyze_extern_func_node(i, lookup_index, dag, edge_decimates_xy, edge_upsamples_xy);
+            analyze_extern_func_node(i, lookup_index, dag, edge_axes[i]);
         } else {
+            const auto &f_args = fn.args();
+            const std::set<std::string> pure_var_set(f_args.begin(), f_args.end());
+            std::unordered_map<std::string, DimBound> pure_bound_by_name;
+            for (const DimBound &db : node.root_bounds) {
+                pure_bound_by_name[db.var] = db;
+            }
             const int num_stages = 1 + static_cast<int>(fn.updates().size());
             node.stages.reserve(num_stages);
-
             for (int s = 0; s < num_stages; ++s) {
-                const Definition &def = (s == 0) ? fn.definition() : fn.updates()[s - 1];
-                StageAnalysis sa;
-                sa.stage_index = s;
-                sa.is_pure = (s == 0);
-
-                // Extract unsplit pure_dims directly from fn.args() / def.args() (matching
-                // Function.cpp) so pre-existing splits/reorders on partially-scheduled
-                // pipelines never pollute StageAnalysis.
-                if (s == 0) {
-                    for (const std::string &arg_name : f_args) {
-                        auto pb_it = pure_bound_by_name.find(arg_name);
-                        if (pb_it != pure_bound_by_name.end()) {
-                            sa.pure_dims.push_back(pb_it->second);
-                        } else {
-                            sa.pure_dims.push_back(DimBound{arg_name, 0, 64, false, false});
-                        }
-                    }
-                } else {
-                    const auto &upd_args = def.args();
-                    for (size_t ai = 0; ai < upd_args.size() && ai < f_args.size(); ++ai) {
-                        const Variable *v = upd_args[ai].as<Variable>();
-                        if (v && !v->param.defined() && !v->reduction_domain.defined() &&
-                            v->name == f_args[ai]) {
-                            auto pb_it = pure_bound_by_name.find(v->name);
-                            if (pb_it != pure_bound_by_name.end()) {
-                                sa.pure_dims.push_back(pb_it->second);
-                            } else {
-                                sa.pure_dims.push_back(DimBound{v->name, 0, 64, false, false});
-                            }
-                        }
-                    }
-                }
-
-                // Extract rvars from stage.schedule().rvars().
-                Scope<Interval> stage_scope;
-                stage_scope.set_containing_scope(&param_scope);
-                for (const DimBound &db : node.root_bounds) {
-                    stage_scope.push(db.var, Interval(clamp_i32_expr(db.min_est),
-                                                      clamp_i32_expr(db.min_est + db.extent_est - 1)));
-                }
-                std::set<std::string> rvar_set;
-                for (const ReductionVariable &rv : def.schedule().rvars()) {
-                    auto cmin = try_eval_const_i64(rv.min);
-                    auto cext = try_eval_const_i64(rv.extent);
-                    int64_t rmin = cmin ? *cmin : try_eval_estimated_i64(rv.min, stage_scope, false).value_or(0);
-                    int64_t rext = cext ? *cext : try_eval_estimated_i64(rv.extent, stage_scope, true).value_or(16);
-                    rext = std::clamp<int64_t>(rext, 1, kMaxSaneDimExtent);
-
-                    DimBound rdb;
-                    rdb.var = rv.var;
-                    rdb.min_est = rmin;
-                    rdb.extent_est = rext;
-                    rdb.is_constant = (cmin.has_value() && cext.has_value());
-                    rdb.is_rvar = true;
-                    sa.rvars.push_back(rdb);
-                    rvar_set.insert(rv.var);
-                    stage_scope.push(rv.var, Interval(clamp_i32_expr(rmin),
-                                                      clamp_i32_expr(rmin + rext - 1)));
-                }
-
-                // Count OpCounts on RHS values, LHS args, and stage predicate.
-                sa.ops.stores = static_cast<int64_t>(def.values().size());
-                std::unordered_set<const IRNode *> visited_lets;
-                for (const Expr &v : def.values()) {
-                    count_expr_ops(v, sa.ops, visited_lets);
-                }
-                for (const Expr &a : def.args()) {
-                    count_expr_ops(a, sa.ops, visited_lets);
-                }
-                if (def.predicate().defined()) {
-                    count_expr_ops(def.predicate(), sa.ops, visited_lets);
-                }
-
-                // Collect all Halide Func and Image calls in this stage.
-                const int max_let_nodes = (std::max)(1, dtune.small_let_unfold_max_nodes);
-                std::vector<int64_t> root_ext_ests;
-                root_ext_ests.reserve(node.root_bounds.size());
-                for (const DimBound &rb : node.root_bounds) {
-                    root_ext_ests.push_back(rb.extent_est);
-                }
-                sa.algebra = analyze_stage_definition(
-                    node.name, f_args, root_ext_ests, def, sa.is_pure,
-                    max_let_nodes, dtune.max_phase_lcm_period);
-                std::vector<CollectedCallSite> call_sites;
-                for (const Expr &v : def.values()) {
-                    collect_stage_calls(v, call_sites, max_let_nodes);
-                }
-                for (const Expr &a : def.args()) {
-                    collect_stage_calls(a, call_sites, max_let_nodes);
-                }
-                if (def.predicate().defined()) {
-                    collect_stage_calls(def.predicate(), call_sites, max_let_nodes);
-                }
-
-                // Compute pure spatial parallelism product P_pure = prod_{d not in RDom} Extent(d)
-                // and IR live-range SSA vector count (distinct Let bindings + distinct load sites + outputs).
-                int64_t pure_par = 1;
-                for (const DimBound &pdb : sa.pure_dims) {
-                    pure_par = saturating_mul_i64_half_max(pure_par, std::max<int64_t>(1, pdb.extent_est));
-                }
-                sa.pure_parallelism_est = std::max<int64_t>(1, pure_par);
-
-                std::set<std::string> distinct_loads;
-                for (const CollectedCallSite &cs : call_sites) {
-                    std::string sig = cs.target_name + "(";
-                    for (size_t ai = 0; ai < cs.unfolded_args.size(); ++ai) {
-                        if (ai > 0) {
-                            sig += ",";
-                        }
-                        if (const auto *vi = cs.unfolded_args[ai].as<Variable>()) {
-                            sig += vi->name;
-                        } else if (auto ci = as_const_int(cs.unfolded_args[ai])) {
-                            sig += std::to_string(*ci);
-                        } else {
-                            sig += "expr" + std::to_string(ai);
-                        }
-                    }
-                    sig += ")";
-                    distinct_loads.insert(std::move(sig));
-                }
-                const int live_est = static_cast<int>(def.values().size()) +
-                                     static_cast<int>(std::min<size_t>(distinct_loads.size(), 8)) +
-                                     static_cast<int>(std::min<size_t>(visited_lets.size() / 2, 4));
-                sa.live_ssa_values = std::clamp(live_est, 2, 14);
-
-                if (!sa.is_pure) {
-                    analyze_update_stage_hazards_and_associativity(
-                        i, def, f_args, rvar_set, call_sites, lookup_index, node, sa);
-                }
-
-                // Build interior point scope (for steady-state stencil span & decimation probing).
-                auto make_point_scope = [&](int shift_dim, int64_t shift_amount) {
-                    Scope<Interval> pt_scope;
-                    pt_scope.set_containing_scope(&param_scope);
-                    for (size_t d = 0; d < node.root_bounds.size(); ++d) {
-                        const DimBound &db = node.root_bounds[d];
-                        int64_t mid = db.min_est + std::max<int64_t>(0, db.extent_est / 2);
-                        if (static_cast<int>(d) == shift_dim) {
-                            mid += shift_amount;
-                        }
-                        Expr pe = clamp_i32_expr(mid);
-                        pt_scope.push(db.var, Interval(pe, pe));
-                    }
-                    for (const DimBound &rv : sa.rvars) {
-                        pt_scope.push(rv.var, Interval(clamp_i32_expr(rv.min_est),
-                                                       clamp_i32_expr(rv.min_est + rv.extent_est - 1)));
-                    }
-                    return pt_scope;
-                };
-
-                auto boxes_at_point = [&](const Scope<Interval> &pt_scope) {
-                    std::map<std::string, Box> res;
-                    for (const Expr &v : def.values()) {
-                        if (v.defined()) {
-                            merge_box_map(res, boxes_required(v, pt_scope, func_val_bounds));
-                        }
-                    }
-                    for (const Expr &a : def.args()) {
-                        if (a.defined()) {
-                            merge_box_map(res, boxes_required(a, pt_scope, func_val_bounds));
-                        }
-                    }
-                    return res;
-                };
-
-                std::map<std::string, Box> base_pt_boxes = boxes_at_point(make_point_scope(-1, 0));
-                const bool can_probe_x = (node.root_bounds.size() >= 1 && node.root_bounds[0].extent_est >= 32);
-                const bool can_probe_y = (node.root_bounds.size() >= 2 && node.root_bounds[1].extent_est >= 32);
-                std::map<std::string, Box> shift_x_boxes =
-                    can_probe_x ? boxes_at_point(make_point_scope(0, 8)) : std::map<std::string, Box>{};
-                std::map<std::string, Box> shift_y_boxes =
-                    can_probe_y ? boxes_at_point(make_point_scope(1, 8)) : std::map<std::string, Box>{};
-
-                // Extension 3 (Symbolic Finite-Difference Sublinear Probe): evaluate required boxes over
-                // interior windows `W1 = 32` and `W2 = 128` to detect sublinear real-valued resampling
-                // (e.g., `cast<int>(floor(x / scale))`) missed by integer division syntax matching.
-                auto make_window_scope = [&](int win_dim, int64_t win_ext) {
-                    Scope<Interval> w_scope;
-                    w_scope.set_containing_scope(&param_scope);
-                    for (size_t d = 0; d < node.root_bounds.size(); ++d) {
-                        const DimBound &db = node.root_bounds[d];
-                        int64_t lo = db.min_est + std::max<int64_t>(0, (db.extent_est - win_ext) / 2);
-                        int64_t hi = (static_cast<int>(d) == win_dim) ? (lo + win_ext - 1) : lo;
-                        w_scope.push(db.var, Interval(clamp_i32_expr(lo), clamp_i32_expr(hi)));
-                    }
-                    for (const DimBound &rv : sa.rvars) {
-                        w_scope.push(rv.var, Interval(clamp_i32_expr(rv.min_est),
-                                                      clamp_i32_expr(rv.min_est + rv.extent_est - 1)));
-                    }
-                    return w_scope;
-                };
-                const bool can_probe_win_x = (node.root_bounds.size() >= 1 && node.root_bounds[0].extent_est >= 192);
-                const bool can_probe_win_y = (node.root_bounds.size() >= 2 && node.root_bounds[1].extent_est >= 192);
-                std::map<std::string, Box> win32_x_boxes =
-                    can_probe_win_x ? boxes_at_point(make_window_scope(0, 32)) : std::map<std::string, Box>{};
-                std::map<std::string, Box> win128_x_boxes =
-                    can_probe_win_x ? boxes_at_point(make_window_scope(0, 128)) : std::map<std::string, Box>{};
-                std::map<std::string, Box> win32_y_boxes =
-                    can_probe_win_y ? boxes_at_point(make_window_scope(1, 32)) : std::map<std::string, Box>{};
-                std::map<std::string, Box> win128_y_boxes =
-                    can_probe_win_y ? boxes_at_point(make_window_scope(1, 128)) : std::map<std::string, Box>{};
-
-                // Group call sites by target (both Halide Funcs and Image inputs for motif detection).
-                struct TargetCallGroup {
-                    std::string name;
-                    Call::CallType call_type = Call::Halide;
-                    int prod_idx = -1;
-                    std::vector<const CollectedCallSite *> sites;
-                };
-                std::vector<TargetCallGroup> groups;
-                std::map<std::string, size_t> group_map;
-
-                for (const CollectedCallSite &cs : call_sites) {
-                    int prod_idx = -1;
-                    if (cs.call_type == Call::Halide) {
-                        auto pit = lookup_index.find(cs.target_name);
-                        if (pit == lookup_index.end() || pit->second == i) {
-                            continue;  // Ignore self-calls here.
-                        }
-                        prod_idx = pit->second;
-                    }
-                    std::string key = (cs.call_type == Call::Halide ? "F:" : "I:") +
-                                      (prod_idx >= 0 ? dag.nodes[prod_idx].name : cs.target_name);
-                    auto git = group_map.find(key);
-                    if (git == group_map.end()) {
-                        group_map[key] = groups.size();
-                        TargetCallGroup g;
-                        g.name = prod_idx >= 0 ? dag.nodes[prod_idx].name : cs.target_name;
-                        g.call_type = cs.call_type;
-                        g.prod_idx = prod_idx;
-                        g.sites.push_back(&cs);
-                        groups.push_back(std::move(g));
-                    } else {
-                        groups[git->second].sites.push_back(&cs);
-                    }
-                }
-
-                // Track stride-1 vote per pure dim for symbolic d* discovery.
-                std::vector<int> stride1_votes(sa.pure_dims.size(), 0);
-                if (!sa.pure_dims.empty() && !def.args().empty()) {
-                    int store_stride1_arg = 0;
-                    if (!fn.output_buffers().empty() && fn.output_buffers()[0].dimensions() >= 1) {
-                        const Parameter &ob = fn.output_buffers()[0];
-                        for (int od = 0; od < ob.dimensions(); ++od) {
-                            auto sd = try_eval_const_i64(ob.stride_constraint(od));
-                            if (sd && *sd == 1) {
-                                store_stride1_arg = od;
-                                break;
-                            }
-                        }
-                    }
-                    if (store_stride1_arg < static_cast<int>(def.args().size())) {
-                        if (const auto *lhs_s1 = def.args()[store_stride1_arg].as<Variable>()) {
-                            for (size_t di = 0; di < sa.pure_dims.size(); ++di) {
-                                if (sa.pure_dims[di].var == lhs_s1->name && sa.pure_dims[di].extent_est > 4) {
-                                    stride1_votes[di] += 2;
-                                }
-                            }
-                        }
-                    }
-                }
-
-                for (const TargetCallGroup &grp : groups) {
-                    int pdims = grp.prod_idx >= 0 ?
-                                    dag.nodes[grp.prod_idx].func.dimensions() :
-                                    static_cast<int>(grp.sites.front()->unfolded_args.size());
-                    EdgeFootprint ef;
-                    ef.producer_name = grp.name;
-                    ef.consumer_name = node.name;
-                    ef.consumer_stage = s;
-                    ef.call_site_count = (std::max)(1, static_cast<int>(grp.sites.size()));
-                    ef.stencil_span_per_dim.assign(std::max(0, pdims), 1);
-
-                    bool dec_x = false;
-                    bool dec_y = false;
-                    bool up_x = false;
-                    bool up_y = false;
-
-                    for (const CollectedCallSite *cs : grp.sites) {
-                        if (cs->any_arg_has_load) {
-                            ef.has_data_dependent_gather = true;
-                        }
-                        if (!rvar_set.empty()) {
-                            for (size_t pd_i = 0; pd_i < cs->unfolded_args.size(); ++pd_i) {
-                                LinearCoordPattern rpat = match_linear_coord(cs->unfolded_args[pd_i], rvar_set);
-                                if (rpat.matched && !expr_uses_any_var(cs->unfolded_args[pd_i], pure_var_set)) {
-                                    ef.binds_rvar_to_pure_dim = true;
-                                }
-                            }
-                        }
-                    }
-                    record_gather_dims(grp.sites, pdims, ef);
-                    {
-                        std::vector<std::string> stage_pure_names;
-                        stage_pure_names.reserve(sa.pure_dims.size());
-                        for (const DimBound &pd_b : sa.pure_dims) {
-                            stage_pure_names.push_back(pd_b.var);
-                        }
-                        std::vector<std::string> stage_rvar_names;
-                        stage_rvar_names.reserve(sa.rvars.size());
-                        for (const DimBound &rv_b : sa.rvars) {
-                            stage_rvar_names.push_back(rv_b.var);
-                        }
-                        std::vector<std::vector<Expr>> site_arg_lists;
-                        site_arg_lists.reserve(grp.sites.size());
-                        for (const CollectedCallSite *cs : grp.sites) {
-                            site_arg_lists.push_back(cs->unfolded_args);
-                        }
-                        std::vector<int64_t> prod_exts;
-                        if (grp.prod_idx >= 0) {
-                            for (const DimBound &pb : dag.nodes[grp.prod_idx].root_bounds) {
-                                prod_exts.push_back(pb.extent_est);
-                            }
-                        }
-                        ef.relation = analyze_multi_site_access(
-                            stage_pure_names, stage_rvar_names, site_arg_lists, prod_exts, max_let_nodes);
-                    }
-
-                    // Syntactic offset/scale analysis across call sites.
-                    int affine_spatial_dims = 0;
-                    for (int pd = 0; pd < pdims; ++pd) {
-                        int64_t min_off = std::numeric_limits<int64_t>::max();
-                        int64_t max_off = std::numeric_limits<int64_t>::min();
-                        std::string common_var;
-                        bool all_matched_same_var = true;
-
-                        for (const CollectedCallSite *cs : grp.sites) {
-                            if (pd >= static_cast<int>(cs->unfolded_args.size())) {
-                                all_matched_same_var = false;
-                                continue;
-                            }
-                            LinearCoordPattern pat = match_linear_coord(cs->unfolded_args[pd], pure_var_set);
-                            if (!pat.matched) {
-                                all_matched_same_var = false;
-                                continue;
-                            }
-                            if (common_var.empty()) {
-                                common_var = pat.pure_var;
-                            } else if (common_var != pat.pure_var) {
-                                all_matched_same_var = false;
-                            }
-                            min_off = std::min(min_off, pat.const_offset);
-                            max_off = std::max(max_off, pat.const_offset);
-
-                            if (pat.mul_factor >= 2) {
-                                ef.is_downsample = true;
-                                ef.decimation_factor = std::max(ef.decimation_factor, pat.mul_factor);
-                                ef.scale_num = std::max(ef.scale_num, pat.mul_factor);
-                                if (!f_args.empty() && pat.pure_var == f_args[0]) {
-                                    dec_x = true;
-                                } else if (f_args.size() >= 2 && pat.pure_var == f_args[1]) {
-                                    dec_y = true;
-                                }
-                            }
-                            if (pat.div_factor >= 2) {
-                                ef.is_upsample = true;
-                                ef.decimation_factor = std::max(ef.decimation_factor, pat.div_factor);
-                                ef.scale_den = std::max(ef.scale_den, pat.div_factor);
-                                if (!f_args.empty() && pat.pure_var == f_args[0]) {
-                                    up_x = true;
-                                    if (pat.div_factor <= 64) {
-                                        node.align_quantum_x = std::min(64, std::lcm(node.align_quantum_x, pat.div_factor));
-                                    }
-                                } else if (f_args.size() >= 2 && pat.pure_var == f_args[1]) {
-                                    up_y = true;
-                                    if (pat.div_factor <= 64) {
-                                        node.align_quantum_y = std::min(64, std::lcm(node.align_quantum_y, pat.div_factor));
-                                    }
-                                }
-                            }
-                            // Symbolic Stride-1 & Transpose Discovery on producer's contiguous axis (pd == 0).
-                            if (pd == 0 && pat.mul_factor == 1 && pat.div_factor == 1) {
-                                for (size_t di = 0; di < sa.pure_dims.size(); ++di) {
-                                    if (sa.pure_dims[di].var == pat.pure_var && sa.pure_dims[di].extent_est > 4) {
-                                        stride1_votes[di] += 1;
-                                    }
-                                }
-                                if (pdims >= 2 && f_args.size() >= 2 && pat.pure_var == f_args[1]) {
-                                    sa.has_transposed_access = true;
-                                }
-                            }
-                        }
-
-                        if (all_matched_same_var && !common_var.empty() && max_off >= min_off) {
-                            if (pd < 2) {
-                                ++affine_spatial_dims;
-                            }
-                            int64_t span = max_off - min_off + 1;
-                            if (span >= 1 && span <= 4096) {
-                                ef.stencil_span_per_dim[pd] = std::max(ef.stencil_span_per_dim[pd], span);
-                            }
-                        }
-                    }
-
-                    // If a 3D+ producer has 1:1 affine spatial `(x, y)` coordinates and only selects
-                    // sparsely along a level/channel axis `d >= 2` (e.g., `lPyramid(x, y, idx)` in
-                    // `local_laplacian`), `(x, y)` strip/tile bounds remain local — do not force a
-                    // full-volume `data_dependent_gather` root cut!
-                    if (ef.has_data_dependent_gather && pdims >= 3 && affine_spatial_dims >= 2 &&
-                        !ef.is_upsample && !ef.is_downsample) {
-                        ef.has_data_dependent_gather = false;
-                    }
-
-                    // Interior-point boxes_required span and shift-ratio analysis.
-                    auto b_it = base_pt_boxes.find(grp.name);
-                    if (b_it != base_pt_boxes.end()) {
-                        const Box &b0 = b_it->second;
-                        int bounded_shifting_spatial_dims = 0;
-                        for (int pd = 0; pd < pdims && static_cast<size_t>(pd) < b0.size(); ++pd) {
-                            auto mn0 = try_eval_estimated_i64(b0[pd].min, param_scope, false);
-                            auto mx0 = try_eval_estimated_i64(b0[pd].max, param_scope, true);
-                            if (mn0 && mx0 && *mx0 >= *mn0) {
-                                int64_t span = *mx0 - *mn0 + 1;
-                                int64_t prod_ext = (grp.prod_idx >= 0 &&
-                                                    pd < static_cast<int>(dag.nodes[grp.prod_idx].root_bounds.size())) ?
-                                                       dag.nodes[grp.prod_idx].root_bounds[pd].extent_est :
-                                                       4096;
-                                bool shifts_locally = false;
-                                auto check_shift = [&](const std::map<std::string, Box> &sboxes,
-                                                       bool &dec_flag,
-                                                       bool &up_flag) {
-                                    auto sit = sboxes.find(grp.name);
-                                    if (sit == sboxes.end() || static_cast<size_t>(pd) >= sit->second.size()) {
-                                        return;
-                                    }
-                                    auto mns = try_eval_estimated_i64(sit->second[pd].min, param_scope, false);
-                                    if (!mns) {
-                                        return;
-                                    }
-                                    int64_t delta = std::abs(*mns - *mn0);
-                                    if (delta > 0) {
-                                        shifts_locally = true;
-                                    }
-                                    if (delta >= 16 && delta <= 512 && (delta % 8) == 0) {
-                                        ef.is_downsample = true;
-                                        ef.decimation_factor = std::max(ef.decimation_factor, static_cast<int>(delta / 8));
-                                        dec_flag = true;
-                                    } else if (delta >= 1 && delta <= 4 && (8 % delta) == 0) {
-                                        ef.is_upsample = true;
-                                        ef.decimation_factor = std::max(ef.decimation_factor, static_cast<int>(8 / delta));
-                                        up_flag = true;
-                                    }
-                                };
-                                if (can_probe_x) {
-                                    check_shift(shift_x_boxes, dec_x, up_x);
-                                }
-                                if (can_probe_y) {
-                                    check_shift(shift_y_boxes, dec_y, up_y);
-                                }
-                                if (pd < 2 && shifts_locally && span >= 1 && span <= 256 && span * 2 <= prod_ext) {
-                                    ++bounded_shifting_spatial_dims;
-                                    ef.stencil_span_per_dim[pd] = std::max(ef.stencil_span_per_dim[pd], span);
-                                } else if (span >= 1 && span <= 4096 && !ef.has_data_dependent_gather) {
-                                    ef.stencil_span_per_dim[pd] = std::max(ef.stencil_span_per_dim[pd], span);
-                                }
-                            }
-                        }
-                        if (ef.has_data_dependent_gather && pdims >= 3 && bounded_shifting_spatial_dims >= 2 &&
-                            !ef.is_upsample && !ef.is_downsample) {
-                            ef.has_data_dependent_gather = false;
-                        }
-                    }
-
-                    // Extension 3: Finite-difference sublinear Jacobian test across `W1 = 32` and `W2 = 128`.
-                    if (!ef.has_data_dependent_gather && !ef.is_downsample && !ef.is_upsample) {
-                        auto probe_sublinear_dim = [&](int cons_dim,
-                                                       const std::map<std::string, Box> &w32_map,
-                                                       const std::map<std::string, Box> &w128_map,
-                                                       bool &up_flag) {
-                            if (cons_dim < 0 || static_cast<size_t>(cons_dim) >= f_args.size() ||
-                                static_cast<size_t>(cons_dim) >= node.root_bounds.size()) {
-                                return;
-                            }
-                            auto it32 = w32_map.find(grp.name);
-                            auto it128 = w128_map.find(grp.name);
-                            if (it32 == w32_map.end() || it128 == w128_map.end()) {
-                                return;
-                            }
-                            const std::set<std::string> cvar_set{f_args[static_cast<size_t>(cons_dim)]};
-                            const int64_t cons_ext = node.root_bounds[static_cast<size_t>(cons_dim)].extent_est;
-                            for (int pd = 0; pd < pdims &&
-                                             static_cast<size_t>(pd) < it32->second.size() &&
-                                             static_cast<size_t>(pd) < it128->second.size();
-                                 ++pd) {
-                                bool dep_on_cons = false;
-                                for (const CollectedCallSite *cs : grp.sites) {
-                                    if (!cs->any_arg_has_load &&
-                                        static_cast<size_t>(pd) < cs->unfolded_args.size() &&
-                                        expr_uses_any_var(cs->unfolded_args[static_cast<size_t>(pd)], cvar_set)) {
-                                        dep_on_cons = true;
-                                        break;
-                                    }
-                                }
-                                if (!dep_on_cons) {
-                                    continue;
-                                }
-                                auto lo32 = try_eval_estimated_i64(it32->second[pd].min, param_scope, false);
-                                auto hi32 = try_eval_estimated_i64(it32->second[pd].max, param_scope, true);
-                                auto lo128 = try_eval_estimated_i64(it128->second[pd].min, param_scope, false);
-                                auto hi128 = try_eval_estimated_i64(it128->second[pd].max, param_scope, true);
-                                if (!lo32 || !hi32 || !lo128 || !hi128 || *hi32 < *lo32 || *hi128 < *lo128) {
-                                    continue;
-                                }
-                                const int64_t s32 = *hi32 - *lo32 + 1;
-                                const int64_t s128 = *hi128 - *lo128 + 1;
-                                const int64_t delta_s = (std::max)(int64_t{0}, s128 - s32);
-                                const int64_t prod_ext =
-                                    (grp.prod_idx >= 0 &&
-                                     pd < static_cast<int>(dag.nodes[grp.prod_idx].root_bounds.size())) ?
-                                        dag.nodes[grp.prod_idx].root_bounds[pd].extent_est :
-                                        cons_ext;
-                                if (s32 >= 1 && s128 >= s32 && s128 < 96 &&
-                                    static_cast<double>(delta_s) * dtune.sublinear_probe_max_growth_ratio <= 96.0 &&
-                                    (grp.prod_idx < 0 || prod_ext * 2 <= cons_ext)) {
-                                    const int ratio_q = (grp.prod_idx >= 0 && prod_ext >= 1) ?
-                                                            static_cast<int>(cons_ext / prod_ext) :
-                                                            static_cast<int>(96 / (std::max)(int64_t{1}, delta_s));
-                                    const int est_q = std::clamp(ratio_q, 2, 256);
-                                    ef.is_upsample = true;
-                                    ef.decimation_factor = std::max(ef.decimation_factor, est_q);
-                                    ef.scale_den = std::max(ef.scale_den, est_q);
-                                    up_flag = true;
-                                }
-                            }
-                        };
-                        if (can_probe_win_x) {
-                            probe_sublinear_dim(0, win32_x_boxes, win128_x_boxes, up_x);
-                        }
-                        if (can_probe_win_y) {
-                            probe_sublinear_dim(1, win32_y_boxes, win128_y_boxes, up_y);
-                        }
-                    }
-
-                    int wide_dims = 0;
-                    for (int64_t sp : ef.stencil_span_per_dim) {
-                        if (sp > 1) {
-                            ++wide_dims;
-                        }
-                    }
-                    ef.is_pointwise = (wide_dims == 0 && !ef.has_data_dependent_gather &&
-                                       !ef.is_downsample && !ef.is_upsample);
-                    if (wide_dims == 1 && !ef.has_data_dependent_gather) {
-                        if (ef.stencil_span_per_dim.size() >= 1 && ef.stencil_span_per_dim[0] > 1) {
-                            ef.is_separable_x = true;
-                        } else if (ef.stencil_span_per_dim.size() >= 2 && ef.stencil_span_per_dim[1] > 1) {
-                            ef.is_separable_y = true;
-                        }
-                    }
-
-                    if (grp.call_type == Call::Halide && grp.prod_idx >= 0) {
-                        FuncNode &prod_node = dag.nodes[grp.prod_idx];
-                        if (ef.binds_rvar_to_pure_dim) {
-                            sa.has_rvar_bound_producer = true;
-                            bool only_raw_input_chain = prod_node.producers.empty();
-                            if (!only_raw_input_chain && prod_node.producers.size() == 1) {
-                                if (const FuncNode *gp = dag.find_node(prod_node.producers[0])) {
-                                    only_raw_input_chain = gp->is_wrapper && gp->producers.empty();
-                                }
-                            }
-                            const bool is_leaf_input_wrap =
-                                only_raw_input_chain && prod_node.stages.size() == 1 &&
-                                prod_node.stages[0].ops.total_alu_ops() <= 4;
-                            if (!is_leaf_input_wrap) {
-                                node.has_nonwrapper_rvar_producer = true;
-                            }
-                        }
-                        if (std::find(node.producers.begin(), node.producers.end(), prod_node.name) ==
-                            node.producers.end()) {
-                            node.producers.push_back(prod_node.name);
-                        }
-                        if (std::find(prod_node.consumers.begin(), prod_node.consumers.end(), node.name) ==
-                            prod_node.consumers.end()) {
-                            prod_node.consumers.push_back(node.name);
-                        }
-                        node.incoming_edges.push_back(std::move(ef));
-                        edge_decimates_xy[i].push_back({dec_x, dec_y});
-                        edge_upsamples_xy[i].push_back({up_x, up_y});
-                    }
-                }
-
-                extract_ast_phase_periods_and_min_bytes(
-                    def, f_args, call_sites, dtune.max_phase_lcm_period, max_let_nodes,
-                    node.phase_period_per_dim, node.min_ast_elem_bytes);
-                analyze_stage_operand_reuse_matrix(
-                    call_sites, pure_var_set, rvar_set, i, lookup_index, sa);
-                if (sa.reuse_lane_dim >= 0 &&
-                    static_cast<size_t>(sa.reuse_lane_dim) < stride1_votes.size()) {
-                    stride1_votes[static_cast<size_t>(sa.reuse_lane_dim)] += 3;
-                    node.preferred_reuse_lane_dim = sa.reuse_lane_dim;
-                } else if (s == 0 && num_stages == 1 && sa.rvars.empty() && groups.size() == 1 &&
-                           groups[0].call_type == Call::Halide && groups[0].prod_idx >= 0) {
-                    const FuncNode &pnode = dag.nodes[groups[0].prod_idx];
-                    if (pnode.has_nonwrapper_rvar_producer) {
-                        node.has_nonwrapper_rvar_producer = true;
-                    }
-                    if (pnode.preferred_reuse_lane_dim >= 0 &&
-                        static_cast<size_t>(pnode.preferred_reuse_lane_dim) <
-                            groups[0].sites.front()->unfolded_args.size()) {
-                        LinearCoordPattern lpat = match_linear_coord(
-                            groups[0].sites.front()->unfolded_args[pnode.preferred_reuse_lane_dim],
-                            pure_var_set);
-                        if (lpat.matched && lpat.mul_factor == 1 && lpat.div_factor == 1) {
-                            for (size_t di = 0; di < sa.pure_dims.size(); ++di) {
-                                if (sa.pure_dims[di].var == lpat.pure_var &&
-                                    sa.pure_dims[di].extent_est >= 8) {
-                                    node.preferred_reuse_lane_dim = static_cast<int>(di);
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-
-                int best_s1_dim = 0;
-                int best_s1_votes = -1;
-                for (size_t di = 0; di < stride1_votes.size(); ++di) {
-                    if (stride1_votes[di] > best_s1_votes) {
-                        best_s1_votes = stride1_votes[di];
-                        best_s1_dim = static_cast<int>(di);
-                    }
-                }
-                sa.preferred_stride1_dim = best_s1_dim;
-                if (!sa.is_pure && !sa.rvars.empty() && !sa.pure_dims.empty()) {
-                    const size_t s1_idx = (best_s1_dim >= 0 &&
-                                           static_cast<size_t>(best_s1_dim) < sa.pure_dims.size()) ?
-                                              static_cast<size_t>(best_s1_dim) :
-                                              size_t{0};
-                    sa.has_pure_invariant_rvar_control = detect_pure_invariant_rvar_control(
-                        def, rvar_set, sa.pure_dims[s1_idx].var, max_let_nodes);
-                    sa.rvar_mux_branch_factor = detect_rvar_mux_branch_factor(
-                        def, rvar_set, pure_var_set, max_let_nodes);
-                }
-                if (s == 0 && num_stages == 1) {
-                    node.has_boundary_clamp_select =
-                        detect_boundary_clamp_select(def, pure_var_set, max_let_nodes);
-                }
-
-                node.stages.push_back(std::move(sa));
+                analyze_func_stage(in, i, s, num_stages, pure_var_set, pure_bound_by_name, dag, edge_axes[i]);
             }
         }
 
-        // Propagate contraction reuse-lane axis across 1-to-1 pointwise epilogues (`relu`, `output`)
-        // even when the epilogue also references a broadcast scalar/bias (`incoming_edges.size() > 1`).
-        if (node.preferred_reuse_lane_dim < 0 && node.stages.size() == 1 &&
-            node.stages[0].rvars.empty()) {
-            for (const EdgeFootprint &ef : node.incoming_edges) {
-                if (!ef.is_pointwise) continue;
-                auto pit = dag.name_to_index.find(ef.producer_name);
-                if (pit != dag.name_to_index.end()) {
-                    const FuncNode &pn = dag.nodes[pit->second];
-                    if (pn.preferred_reuse_lane_dim >= 0 &&
-                        pn.root_bounds.size() == node.root_bounds.size()) {
-                        node.preferred_reuse_lane_dim = pn.preferred_reuse_lane_dim;
-                        break;
-                    }
-                }
-            }
-        }
-
-        // Propagate pyramid octave from producers in topological order.
-        int best_ox = 0;
-        int best_oy = 0;
-        bool has_spatial_edge = false;
-        for (size_t e_idx = 0; e_idx < node.incoming_edges.size(); ++e_idx) {
-            const EdgeFootprint &ef = node.incoming_edges[e_idx];
-            auto pit = dag.name_to_index.find(ef.producer_name);
-            if (pit == dag.name_to_index.end()) {
-                continue;
-            }
-            if (ef.has_data_dependent_gather && !ef.is_downsample && !ef.is_upsample) {
-                continue;
-            }
-            has_spatial_edge = true;
-            auto [pox, poy] = node_octaves_xy[pit->second];
-            int step = std::max(1, int_log2_floor(std::max(2, ef.decimation_factor)));
-            auto [dec_x, dec_y] = edge_decimates_xy[i][e_idx];
-            auto [up_x, up_y] = edge_upsamples_xy[i][e_idx];
-
-            int nox = pox;
-            int noy = poy;
-            if (ef.is_downsample) {
-                if (dec_x || (!dec_x && !dec_y)) {
-                    nox += step;
-                }
-                if (dec_y || (!dec_x && !dec_y)) {
-                    noy += step;
-                }
-            } else if (ef.is_upsample) {
-                if (up_x || (!up_x && !up_y)) {
-                    nox = std::max(0, nox - step);
-                }
-                if (up_y || (!up_x && !up_y)) {
-                    noy = std::max(0, noy - step);
-                }
-            }
-            if (std::max(nox, noy) > std::max(best_ox, best_oy) ||
-                (std::max(nox, noy) == std::max(best_ox, best_oy) && (nox + noy) > (best_ox + best_oy))) {
-                best_ox = nox;
-                best_oy = noy;
-            }
-        }
-        if (has_spatial_edge) {
-            node_octaves_xy[i] = {best_ox, best_oy};
-        }
-        if (!node.phase_period_per_dim.empty() && node.phase_period_per_dim[0] > 1) {
-            node.align_quantum_x = std::min(64, std::lcm(node.align_quantum_x, node.phase_period_per_dim[0]));
-        }
-        if (node.phase_period_per_dim.size() >= 2 && node.phase_period_per_dim[1] > 1) {
-            node.align_quantum_y = std::min(64, std::lcm(node.align_quantum_y, node.phase_period_per_dim[1]));
-        }
-        node.pyramid_octave = std::max(node_octaves_xy[i].first, node_octaves_xy[i].second);
-        dag.max_pyramid_depth = std::max(dag.max_pyramid_depth, node.pyramid_octave);
+        propagate_reuse_lane_through_epilogue(dag, node);
+        fold_phase_periods_into_align_quanta(node);
+        propagate_pyramid_octave(i, edge_axes[i], node_octaves_xy, dag);
     }
 
     mark_round_up_safe_funcs(param_scope, func_val_bounds, dag);
-
-    // Record scalar parameters and buffer `.extent.` symbols that govern loop trip counts,
-    // coordinate divisions/moduli, or predicates so `GuardSynthesizer` never traverses ASTs.
-    {
-        auto record_var = [&](const Variable *v) {
-            if (!v || !v->param.defined()) {
-                return;
-            }
-            if (!v->param.is_buffer()) {
-                if (v->type.is_int() || v->type.is_uint()) {
-                    dag.structural_scalar_params.insert(v->param.name());
-                }
-                return;
-            }
-            const std::string &pname = v->param.name();
-            const std::string ext_prefix = pname + ".extent.";
-            if (v->name.rfind(ext_prefix, 0) == 0) {
-                const int d = std::atoi(v->name.c_str() + ext_prefix.size());
-                if (d >= 0 && d < v->param.dimensions()) {
-                    dag.structural_buffer_dims.emplace(pname, d);
-                }
-            }
-        };
-        auto scan_expr = [&](const Expr &root, bool in_rdom_or_div) {
-            if (!root.defined()) {
-                return;
-            }
-            std::unordered_set<const IRNode *> visited;
-            visit_with(
-                root,
-                [&](auto *, const Variable *op) {
-                    if (in_rdom_or_div) {
-                        record_var(op);
-                    }
-                },
-                [&](auto *self, const Div *op) {
-                    if (!visited.insert(op).second) return;
-                    visit_with(op->b, [&](auto *, const Variable *v) { record_var(v); });
-                    self->visit_base(op);
-                },
-                [&](auto *self, const Mod *op) {
-                    if (!visited.insert(op).second) return;
-                    visit_with(op->b, [&](auto *, const Variable *v) { record_var(v); });
-                    self->visit_base(op);
-                },
-                [&](auto *self, const Let *op) {
-                    if (!visited.insert(op).second) return;
-                    self->visit_base(op);
-                });
-        };
-        for (const FuncNode &fn : dag.nodes) {
-            if (!fn.func.get_contents().defined() || fn.is_extern) {
-                continue;
-            }
-            auto scan_def = [&](const Definition &def) {
-                if (!def.defined()) return;
-                for (const ReductionVariable &rv : def.schedule().rvars()) {
-                    scan_expr(rv.min, true);
-                    scan_expr(rv.extent, true);
-                }
-                for (const Expr &v : def.values()) {
-                    scan_expr(v, false);
-                }
-                for (const Expr &a : def.args()) {
-                    scan_expr(a, false);
-                }
-                if (def.predicate().defined()) {
-                    scan_expr(def.predicate(), true);
-                }
-            };
-            scan_def(fn.func.definition());
-            for (const Definition &u : fn.func.updates()) {
-                scan_def(u);
-            }
-        }
-    }
-
+    collect_structural_params(dag);
     return dag;
 }
 
@@ -2495,7 +2748,7 @@ void partition_for_hardware(const Target &target,
     dag.subgraphs.clear();
     for (FuncNode &node : dag.nodes) {
         node.is_structural_cut = false;
-        node.cut_reason.clear();
+        node.cut_reason = CutReason::None;
         node.subgraph_id = 0;
         node.has_slice_independent_pyramid = false;
         node.prefer_inline = false;

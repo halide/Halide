@@ -2,8 +2,8 @@
 
 #include "Candidates.h"
 #include "HardwareProfile.h"
+#include "PipelineIO.h"
 #include "SandboxedRunner.h"
-#include "TraceAnalyzer.h"
 
 #include <algorithm>
 #include <cmath>

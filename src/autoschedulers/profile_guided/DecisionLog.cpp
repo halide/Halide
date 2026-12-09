@@ -59,7 +59,7 @@ void DecisionLog::record_func_graph_cuts(const FuncGraphInfo &dag) {
         cuts.push_back(CutDecisionEntry{
             node.name,
             node.subgraph_id,
-            node.cut_reason,
+            to_string(node.cut_reason),
             is_hard_semantic_cut_node(node),
             node.pyramid_octave,
             static_cast<int>(node.consumers.size()),

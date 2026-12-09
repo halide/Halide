@@ -34,10 +34,12 @@ PROFILE_GUIDED_PLUGIN_SRCS = \
 	$(SRC)/JsonParser.cpp \
 	$(SRC)/Legality.cpp \
 	$(SRC)/Options.cpp \
+	$(SRC)/PipelineIO.cpp \
 	$(SRC)/Placement.cpp \
 	$(SRC)/PrimitiveRewrites.cpp \
 	$(SRC)/ProfileGuided.cpp \
 	$(SRC)/ProgramAlgebra.cpp \
+	$(SRC)/ProxyTrace.cpp \
 	$(SRC)/Pruner.cpp \
 	$(SRC)/RecomputeOrStore.cpp \
 	$(SRC)/Reduction.cpp \
@@ -56,7 +58,6 @@ PROFILE_GUIDED_PLUGIN_SRCS = \
 	$(SRC)/TensorTiler.cpp \
 	$(SRC)/Tiling.cpp \
 	$(SRC)/TournamentSearch.cpp \
-	$(SRC)/TraceAnalyzer.cpp \
 	$(SRC)/TuningConfig.cpp \
 	$(SRC)/WorkModel.cpp \
 	$(SRC)/WorkerPool.cpp
@@ -72,6 +73,7 @@ PROFILE_GUIDED_WORKER_SRCS = \
 	$(SRC)/Helpers.cpp \
 	$(SRC)/JsonParser.cpp \
 	$(SRC)/Options.cpp \
+	$(SRC)/PipelineIO.cpp \
 	$(SRC)/ProgramAlgebra.cpp \
 	$(SRC)/RecomputeOrStore.cpp \
 	$(SRC)/RemoteHook.cpp \
@@ -79,7 +81,6 @@ PROFILE_GUIDED_WORKER_SRCS = \
 	$(SRC)/ScheduleGraph.cpp \
 	$(SRC)/ScheduleTree.cpp \
 	$(SRC)/Sha256Hasher.cpp \
-	$(SRC)/TraceAnalyzer.cpp \
 	$(SRC)/TuningConfig.cpp \
 	$(SRC)/WorkerPool.cpp \
 	$(SRC)/worker_main.cpp

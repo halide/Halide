@@ -1583,9 +1583,11 @@ PGAS_INTERNAL_TEST_SRCS = \
 	$(SRC_DIR)/autoschedulers/profile_guided/JsonParser.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/Legality.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/Options.cpp \
+	$(SRC_DIR)/autoschedulers/profile_guided/PipelineIO.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/Placement.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/PrimitiveRewrites.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/ProgramAlgebra.cpp \
+	$(SRC_DIR)/autoschedulers/profile_guided/ProxyTrace.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/Pruner.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/RecomputeOrStore.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/Reduction.cpp \
@@ -1604,7 +1606,6 @@ PGAS_INTERNAL_TEST_SRCS = \
 	$(SRC_DIR)/autoschedulers/profile_guided/TensorTiler.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/Tiling.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/TournamentSearch.cpp \
-	$(SRC_DIR)/autoschedulers/profile_guided/TraceAnalyzer.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/TuningConfig.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/WorkModel.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/WorkerPool.cpp

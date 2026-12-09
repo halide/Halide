@@ -3,8 +3,8 @@
 #include "ASLog.h"
 #include "HardwareModel.h"
 #include "Helpers.h"
+#include "PipelineIO.h"
 #include "RemoteHook.h"
-#include "TraceAnalyzer.h"
 #include "WorkerPool.h"
 #include "halide_benchmark.h"
 

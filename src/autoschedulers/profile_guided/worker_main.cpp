@@ -1,9 +1,9 @@
 #include "Analyzer.h"
 #include "HardwareProfile.h"
 #include "Options.h"
+#include "PipelineIO.h"
 #include "SandboxedRunner.h"
 #include "ScheduleTree.h"
-#include "TraceAnalyzer.h"
 #include "WorkerProtocol.h"
 
 #include <algorithm>

@@ -122,13 +122,6 @@ enum class AssocOpKind : uint8_t {
     Other = 5,
 };
 
-enum class OperandDimRole : uint8_t {
-    Broadcast = 0,        // Operand does not depend on this pure axis
-    Coalesced = 1,        // Operand's dim 0 is unit-stride along this pure axis
-    AffineOrStencil = 2,  // Operand depends affinely/monotonically on this pure axis (non-unit/dim>0)
-    Gathered = 3,         // Operand is indexed data-dependently along this pure axis
-};
-
 struct ContractionTrait {
     AssocOpKind op = AssocOpKind::None;
     bool associative = false;
@@ -137,29 +130,19 @@ struct ContractionTrait {
     Type lhs_type = Float(32);
     Type rhs_type = Float(32);
     Type acc_type = Float(32);
-    int preferred_lane_dim = -1;
-    std::vector<int> broadcast_partner_dims;
-    // [operand_idx][pure_dim_idx] -> role
-    std::vector<std::vector<OperandDimRole>> operand_roles;
 };
 
 struct ScatterTrait {
     std::vector<int> pure_tileable_dims;
-    std::vector<int> scattered_dims;
     bool associative = false;
     bool commutative = false;
 };
 
-struct ScanTrait {
-    std::vector<int> serial_rvar_indices;
-    std::vector<int> parallel_lane_pure_dims;
-};
+// Present when an update stage reads its own Func at a different RVar-dependent coordinate
+// (a sequential recurrence along its RVars).
+struct ScanTrait {};
 
 struct BranchFoldTrait {
-    std::vector<int> phase_periods_per_dim;
-    int rvar_mux_fanout = 1;
-    bool has_pure_invariant_rvar_control = false;
-    bool is_pure_boundary_clamp = false;
     bool is_identity_image_wrapper = false;
     bool has_select_or_mux = false;
     bool is_pure_select_mux_only = false;
@@ -176,13 +159,11 @@ struct StageAlgebra {
 StageAlgebra analyze_stage_definition(
     const std::string &func_name,
     const std::vector<std::string> &func_pure_args,
-    const std::vector<int64_t> &pure_extent_estimates,
     const Definition &def,
     bool is_pure_stage,
-    int max_let_nodes = 32,
-    int max_phase_period = 16);
+    int max_let_nodes = 32);
 
-// Convenience helpers for standalone `<1 ms` unit tests on raw `Expr`s without `Pipeline`:
+// Convenience helpers for unit tests on raw `Expr`s without a `Pipeline`:
 StageAlgebra analyze_pure_expr(const std::vector<Var> &pure_vars, const Expr &value);
 StageAlgebra analyze_reduction_expr(const std::vector<Var> &pure_vars,
                                     const Expr &rhs_update_term,

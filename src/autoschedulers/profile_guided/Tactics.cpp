@@ -564,7 +564,7 @@ public:
                 const FuncNode &un = ctx.dag.nodes[static_cast<size_t>(i)];
                 const bool is_octave0_multiscale_cut =
                     (un.is_structural_cut && un.pyramid_octave == 0 &&
-                     un.cut_reason == "multiscale_boundary");
+                     un.cut_reason == CutReason::MultiscaleBoundary);
                 if (un.is_output || is_extern_func(un) || is_octave0_multiscale_cut ||
                     un.root_bounds.size() != snode.root_bounds.size() ||
                     un.root_bounds[2].extent_est != z_ext || un.root_bounds[3].extent_est != c_ext ||
@@ -1787,10 +1787,10 @@ void propose_placement_and_lca_moves(const ScheduleTree &base_tree,
 
     // 3. Per-node LCA ancestor-chain steps.
     const bool hard_cut = node.is_output || node.is_extern || node.pyramid_octave >= 1 ||
-                          node.cut_reason == "multiscale_boundary" ||
-                          node.cut_reason == "histogram_scatter" ||
-                          node.cut_reason == "sequential_recurrence" ||
-                          node.cut_reason == "data_dependent_gather";
+                          node.cut_reason == CutReason::MultiscaleBoundary ||
+                          node.cut_reason == CutReason::HistogramScatter ||
+                          node.cut_reason == CutReason::SequentialRecurrence ||
+                          node.cut_reason == CutReason::DataDependentGather;
     if (hard_cut || orig->placement == PlacementKind::ComputeInline) {
         return;
     }

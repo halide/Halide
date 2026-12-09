@@ -15,6 +15,14 @@ namespace ProfileGuided {
 
 namespace {
 
+// Used when the profile has no measured sustained rate: GPUs sustain this fraction of peak FP32.
+constexpr double kGpuSustainedFractionOfPeak = 0.35;
+// GPU kernel launch latency when the profile has none.
+constexpr double kFallbackGpuLaunchNs = 5000.0;
+// SLC-resident GPU intermediates still round-trip through the GPU L2 / SLC at about this multiple
+// of DRAM bandwidth.
+constexpr double kSlcBandwidthOverDram = 2.5;
+
 double domain_points(const std::vector<DimBound> &dims) {
     double points = 1.0;
     for (const DimBound &d : dims) {
@@ -64,10 +72,10 @@ void mark_cheaper_to_recompute(const Target &target, const HardwareProfile &hw, 
     const bool is_gpu = target_caps.is_gpu;
     const double ops_per_ns = (std::max)(1.0, hw.memory_system.sustained_gops > 0.0 ?
                                                   hw.memory_system.sustained_gops :
-                                                  ((is_gpu ? 0.35 : 1.0) * hw.memory_system.peak_fp32_gflops));
+                                                  ((is_gpu ? kGpuSustainedFractionOfPeak : 1.0) * hw.memory_system.peak_fp32_gflops));
     const double dram_bytes_per_ns = (std::max)(1.0, hw.memory_system.sustained_dram_bw_gbps);
     const double launch_ns =
-        is_gpu ? (hw.memory_system.gpu_launch_ns > 0.0 ? hw.memory_system.gpu_launch_ns : 5000.0) : 0.0;
+        is_gpu ? (hw.memory_system.gpu_launch_ns > 0.0 ? hw.memory_system.gpu_launch_ns : kFallbackGpuLaunchNs) : 0.0;
     // Discrete GPUs lack a profiled LLC, so intermediates go through VRAM. On unified-memory GPUs
     // (Apple Silicon SLC) and CPUs, intermediates stay in SLC/LLC only if their total fits there.
     double intermediate_bytes = 0.0;
@@ -81,9 +89,9 @@ void mark_cheaper_to_recompute(const Target &target, const HardwareProfile &hw, 
         intermediate_bytes <= static_cast<double>(hw.cache_hierarchy.slc_or_l3_bytes);
     const bool spills_to_dram = !fits_in_slc;
     // Unified-memory GPU kernels still write and read back global buffers through the GPU L2 / SLC
-    // hierarchy (~2.5x DRAM bandwidth when SLC-resident) even when avoiding off-package DRAM.
+    // hierarchy even when avoiding off-package DRAM.
     const double mem_roundtrip_bw =
-        spills_to_dram ? dram_bytes_per_ns : (is_gpu ? (2.5 * dram_bytes_per_ns) : 0.0);
+        spills_to_dram ? dram_bytes_per_ns : (is_gpu ? (kSlcBandwidthOverDram * dram_bytes_per_ns) : 0.0);
     aslog(1) << "ProfileGuided [RecomputeOrStore]: " << ops_per_ns << " ops/ns, "
              << hw.memory_system.alloc_ns_per_byte << " ns/byte to allocate, "
              << (is_gpu ? std::to_string(launch_ns * 1e-3) + " us launch, " : "")

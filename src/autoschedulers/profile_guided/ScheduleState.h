@@ -7,8 +7,8 @@
 #include "Analyzer.h"
 #include "HardwareModel.h"
 #include "Helpers.h"
+#include "ProxyTrace.h"
 #include "ScheduleTree.h"
-#include "TraceAnalyzer.h"
 
 #include <cstdint>
 #include <map>

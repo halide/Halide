@@ -76,9 +76,11 @@ set(PGAS_INTERNAL_SOURCES
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/JsonParser.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Legality.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Options.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/PipelineIO.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Placement.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/PrimitiveRewrites.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/ProgramAlgebra.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/ProxyTrace.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Pruner.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/RecomputeOrStore.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Reduction.cpp
@@ -97,7 +99,6 @@ set(PGAS_INTERNAL_SOURCES
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/TensorTiler.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Tiling.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/TournamentSearch.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/TraceAnalyzer.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/TuningConfig.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/WorkModel.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/WorkerPool.cpp
@@ -146,9 +147,11 @@ add_executable(
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/JsonParser.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Legality.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Options.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/PipelineIO.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Placement.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/PrimitiveRewrites.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/ProgramAlgebra.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/ProxyTrace.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Pruner.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/RecomputeOrStore.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Reduction.cpp
@@ -159,7 +162,6 @@ add_executable(
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Tactics.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/TensorTiler.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Tiling.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/TraceAnalyzer.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/TuningConfig.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/WorkModel.cpp
 )

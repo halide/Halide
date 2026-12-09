@@ -19,6 +19,13 @@ namespace ProfileGuided {
 
 namespace {
 
+// Floors applied to profiled DRAM bandwidth (GB/s) and peak FP32 rate (GFLOP/s).
+constexpr double kMinDramGbps = 8.0;
+constexpr double kMinPeakGflops = 32.0;
+// Sustained fraction of peak FP32 issue rate assumed when costing halo recomputation.
+constexpr double kGpuSustainedComputeFraction = 0.35;
+constexpr double kCpuSustainedComputeFraction = 0.40;
+
 // Checks whether a pyramid node (`pyramid_octave >= 1`) has outer independent slice dimensions
 // (`d >= 2`, e.g., `(z, c)` in a 4D cost volume) whose per-slice working set fits in per-core L2,
 // allowing all octaves to fuse inside an unsplit spatial `(x, y)` loop without `TrimNoOps` blowup.
@@ -75,7 +82,7 @@ double estimate_saved_root_roundtrip_ns(const FuncNode &node,
                                         bool is_gpu,
                                         const HardwareProfile &hw,
                                         const PrunerTuningConfig &ptune) {
-    const double dram_gbps = (std::max)(8.0, hw.memory_system.sustained_dram_bw_gbps);
+    const double dram_gbps = (std::max)(kMinDramGbps, hw.memory_system.sustained_dram_bw_gbps);
     const double root_bytes = static_cast<double>((std::max)(int64_t{1}, node.estimated_root_bytes));
     const double sync_ns =
         is_gpu ? (hw.memory_system.gpu_launch_ns > 0.0 ? hw.memory_system.gpu_launch_ns : ptune.gpu_kernel_launch_ns) :
@@ -86,9 +93,531 @@ double estimate_saved_root_roundtrip_ns(const FuncNode &node,
 
 // Estimates single-device compute rate in GFLOP/s (10^9 ops/s = ops/ns) from `hw`.
 double effective_compute_ops_per_ns(bool is_gpu, const HardwareProfile &hw) {
-    const double peak = (std::max)(32.0, hw.memory_system.peak_fp32_gflops);
-    // Conservative 35% sustained scalar/vector FMA issue efficiency for halo overhead costing.
-    return (is_gpu ? 0.35 : 0.40) * peak;
+    const double peak = (std::max)(kMinPeakGflops, hw.memory_system.peak_fp32_gflops);
+    return (is_gpu ? kGpuSustainedComputeFraction : kCpuSustainedComputeFraction) * peak;
+}
+
+// Fallback capacities when the hardware profile leaves a field unset.
+constexpr uint64_t kFallbackL2BytesPerCore = 1048576ULL;
+constexpr uint64_t kFallbackL3Bytes = 32ULL << 20;
+constexpr uint64_t kFallbackGpuSharedCapBytes = 32768;
+constexpr uint64_t kFallbackScatterSharedBudgetBytes = 49152;
+
+// A spatially pure GPU histogram stays in `GPUShared` when one consumer can host this square tile.
+constexpr int64_t kScatterTileSide = 8;
+
+// Upsampling chains on GPU: per-octave `GPUShared` tile estimate (64x32 consumer tile divided by
+// the upsample factor, plus a 4-point halo) and the most octaves fused into one kernel.
+constexpr int64_t kUpsampleTileWidth = 64;
+constexpr int64_t kUpsampleTileHeight = 32;
+constexpr int64_t kUpsampleTileHalo = 4;
+constexpr int kMaxFusedGpuOctaves = 2;
+
+// CPU pyramid octaves at or above this level count as the coarse apex.
+constexpr int kCoarseApexOctave = 5;
+
+// The large-graph partition cut never applies to graphs with this many nodes or fewer.
+constexpr int kMinLargeGraphNodes = 64;
+
+// GPU subgraph splitting: a subgraph with at least `kMinGpuSplitMembers` non-trivial members is
+// split when it also overflows `GPUShared` on the canonical CTA, or unconditionally once it reaches
+// `kSlowCodegenSplitMembers` (slow shader compilers) or `kFastCodegenSplitMembers`. A split point
+// must leave at least `kMinSplitUpstream` members above and `kMinSplitDownstream` below.
+constexpr size_t kMinGpuSplitMembers = 18;
+constexpr size_t kSlowCodegenSplitMembers = 18;
+constexpr size_t kFastCodegenSplitMembers = 36;
+constexpr int kMinSplitUpstream = 6;
+constexpr int kMinSplitDownstream = 5;
+constexpr int kGpuSplitPasses = 2;
+// Canonical 32x16 CTA tile plus a 2-point halo on each side.
+constexpr int64_t kCanonicalCtaTilePoints = 36 * 20;
+
+void mark_cut(FuncNode &node, CutReason reason) {
+    if (!node.is_structural_cut) {
+        node.is_structural_cut = true;
+        node.cut_reason = reason;
+    }
+}
+
+// Target-derived inputs and per-node GPU upsampling-chain state shared by the cut rules.
+struct FusionCutContext {
+    const TuningConfig &tuning;
+    const HardwareProfile &hw;
+    bool is_gpu = false;
+    int num_nodes = 0;
+    int eff_threads = 1;
+    int64_t multiscale_l2_fit_bytes = 0;
+    int64_t l3_cap_bytes = 0;
+    uint64_t gpu_shared_cap = 0;
+    // Distinct non-zero pyramid octaves: genuine multi-octave pyramids have several, while
+    // single-scale decimated grids (e.g. bilateral grids) have one coarse octave.
+    int distinct_nonzero_octaves = 0;
+    // Cumulative `GPUShared` bytes and minimum octave along each node's non-cut upsampling chain.
+    std::vector<uint64_t> gpu_upsample_chain_shared_bytes;
+    std::vector<int> gpu_chain_min_octave;
+
+    FusionCutContext(const TuningConfig &tuning, const HardwareProfile &hw)
+        : tuning(tuning), hw(hw) {
+    }
+
+    bool is_multiscale_pyramid() const {
+        return distinct_nonzero_octaves >= tuning.func_graph.multiscale_min_pyramid_depth;
+    }
+};
+
+// Hard semantic boundaries required by Halide's execution model: outputs, extern stages, global
+// scatters, and recurrences without pure dims.
+void mark_semantic_cuts(FuncGraphInfo &dag, const FusionCutContext &ctx, FuncNode &node) {
+    const bool is_gpu = ctx.is_gpu;
+    if (node.is_output) {
+        mark_cut(node, CutReason::PipelineOutput);
+    }
+    if (node.is_extern) {
+        mark_cut(node, CutReason::ExternStage);
+    }
+    for (const StageAnalysis &sa : node.stages) {
+        if (sa.has_scatter_store) {
+            // If spatial dimensions 0 and 1 are pure un-scattered variables on all update stages
+            // (e.g. `histogram(x, y, clamp(...), c)` in bilateral grids), each `(x, y)` tile
+            // owns a disjoint sub-grid: on CPU it stays in L1/L2 without a DRAM cut; on GPU, if
+            // a single pointwise-(x, y) consumer can host a square tile inside `GPUShared`, cut
+            // that consumer instead (`scatter_consumer_root`) so the histogram stays in `GPUShared`.
+            bool spatially_pure_scatter =
+                node.root_bounds.size() >= 3 &&
+                (!is_gpu ? node.estimated_root_bytes <= ctx.l3_cap_bytes :
+                           (node.consumers.size() == 1 && node.root_bounds[0].extent_est >= kScatterTileSide &&
+                            node.root_bounds[1].extent_est >= kScatterTileSide)) &&
+                !node.stages.empty() && node.stages[0].is_pure;
+            if (spatially_pure_scatter) {
+                for (size_t si = 1; si < node.stages.size(); ++si) {
+                    const auto &sc = node.stages[si].algebra.scatter;
+                    if (!sc.has_value()) {
+                        continue;
+                    }
+                    const auto &pt = sc->pure_tileable_dims;
+                    if (std::find(pt.begin(), pt.end(), 0) == pt.end() ||
+                        std::find(pt.begin(), pt.end(), 1) == pt.end()) {
+                        spatially_pure_scatter = false;
+                        break;
+                    }
+                }
+            }
+            if (spatially_pure_scatter && is_gpu) {
+                FuncNode *cnode = dag.find_node(node.consumers[0]);
+                const int64_t b0 = (std::max)(int64_t{1}, node.root_bounds[0].extent_est);
+                const int64_t b1 = (std::max)(int64_t{1}, node.root_bounds[1].extent_est);
+                const uint64_t cell_bytes = static_cast<uint64_t>(
+                    (node.estimated_root_bytes + b0 * b1 - 1) / (b0 * b1));
+                const uint64_t shared_budget =
+                    ctx.hw.gpu.threadgroup_memory_bytes > 0 ?
+                        ctx.hw.gpu.threadgroup_memory_bytes :
+                        kFallbackScatterSharedBudgetBytes;
+                bool cons_ok =
+                    (cnode != nullptr && cnode->root_bounds.size() == node.root_bounds.size() &&
+                     cell_bytes > 0 &&
+                     cell_bytes * static_cast<uint64_t>(kScatterTileSide * kScatterTileSide) <= shared_budget);
+                if (cons_ok) {
+                    for (const EdgeFootprint &ef : cnode->incoming_edges) {
+                        if (ef.producer_name == node.name &&
+                            (ef.is_downsample || ef.is_upsample || ef.has_data_dependent_gather)) {
+                            cons_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if (cons_ok) {
+                    mark_cut(*cnode, CutReason::ScatterConsumerRoot);
+                } else {
+                    spatially_pure_scatter = false;
+                }
+            }
+            if (!spatially_pure_scatter) {
+                mark_cut(node, CutReason::HistogramScatter);
+            }
+        } else if (sa.has_sequential_self_dep && sa.pure_dims.empty()) {
+            mark_cut(node, CutReason::SequentialRecurrence);
+        }
+    }
+}
+
+// Geometry of the edges from `node` to its consumers (gathers, decimation, upsampling).
+struct ConsumerEdgeSummary {
+    bool has_gather_consumer = false;
+    bool has_downsample_octave_change = false;
+    bool has_upsample_octave_change = false;
+    bool has_coarse_upsample_consumer = false;
+    bool all_consumers_upsample = false;
+    int max_upsample_decim = 1;
+};
+
+ConsumerEdgeSummary summarize_consumer_edges(const FuncGraphInfo &dag, const FuncNode &node) {
+    ConsumerEdgeSummary out;
+    out.all_consumers_upsample = !node.consumers.empty();
+    for (const std::string &cname : node.consumers) {
+        const FuncNode *cnode = dag.find_node(cname);
+        if (!cnode) {
+            continue;
+        }
+        bool c_upsamples = false;
+        for (const EdgeFootprint &ef : cnode->incoming_edges) {
+            if (ef.producer_name != node.name) {
+                continue;
+            }
+            if (ef.has_data_dependent_gather) {
+                out.has_gather_consumer = true;
+            }
+            if (cnode->pyramid_octave != node.pyramid_octave && ef.is_downsample) {
+                out.has_downsample_octave_change = true;
+            }
+            if (ef.is_upsample) {
+                c_upsamples = true;
+                if (cnode->pyramid_octave != node.pyramid_octave) {
+                    out.has_upsample_octave_change = true;
+                }
+                out.max_upsample_decim = (std::max)(out.max_upsample_decim, ef.decimation_factor);
+                if (ef.decimation_factor >= 4) {
+                    out.has_coarse_upsample_consumer = true;
+                }
+            }
+        }
+        if (!c_upsamples) {
+            out.all_consumers_upsample = false;
+        }
+    }
+    return out;
+}
+
+// Slice-independent 4D+ pyramids (e.g. `(x, y, z, c)` cost volumes) fuse across octaves inside
+// unsplit outer `(z, c)` slice loops. The sink octave whose consumer collapses the slice dims
+// becomes a `ComputeRoot` cut so clamped octaves never inline into a spatially split reduction.
+// Large octave-0 sources of a downsampling fan-out become multiscale boundaries.
+void mark_slice_pyramid_cuts(const FuncGraphInfo &dag,
+                             const FusionCutContext &ctx,
+                             const ConsumerEdgeSummary &edges,
+                             FuncNode &node) {
+    const bool cpu_multiscale = !ctx.is_gpu && ctx.is_multiscale_pyramid();
+    bool slice_dims_collapsed_downstream = false;
+    if (cpu_multiscale && node.root_bounds.size() >= 4) {
+        for (const std::string &cname : node.consumers) {
+            if (const FuncNode *cn = dag.find_node(cname)) {
+                if (cn->root_bounds.size() < node.root_bounds.size()) {
+                    slice_dims_collapsed_downstream = true;
+                    break;
+                }
+            }
+        }
+    }
+    node.has_slice_independent_pyramid =
+        cpu_multiscale &&
+        is_slice_parallel_pyramid_node(dag, node, ctx.eff_threads, ctx.multiscale_l2_fit_bytes);
+    if (slice_dims_collapsed_downstream) {
+        node.has_slice_independent_pyramid = true;
+        mark_cut(node, CutReason::SlicePyramidSink);
+    } else if (cpu_multiscale && node.pyramid_octave == 0 && node.root_bounds.size() >= 4 &&
+               edges.has_downsample_octave_change && node.consumers.size() >= 2 &&
+               node.estimated_root_bytes > ctx.multiscale_l2_fit_bytes) {
+        mark_cut(node, CutReason::MultiscaleBoundary);
+    }
+}
+
+// Coarse sublinear brick sources (`decimation >= 4`, e.g. a bilateral-grid affine solver) are
+// materialized when they head a multi-stage cone, or on GPU when large.
+void mark_coarse_upsample_source(const FuncGraphInfo &dag,
+                                 const FusionCutContext &ctx,
+                                 const ConsumerEdgeSummary &edges,
+                                 FuncNode &node) {
+    if (!edges.has_coarse_upsample_consumer) {
+        return;
+    }
+    bool has_multistage_coarse_cone = (node.stages.size() >= 2);
+    if (!has_multistage_coarse_cone) {
+        for (const std::string &pname : node.producers) {
+            const FuncNode *pnode = dag.find_node(pname);
+            if (pnode && !pnode->is_structural_cut && pnode->stages.size() >= 2) {
+                has_multistage_coarse_cone = true;
+                break;
+            }
+        }
+    }
+    if (has_multistage_coarse_cone ||
+        (ctx.is_gpu && node.estimated_root_bytes >= ctx.tuning.func_graph.multiscale_min_cut_bytes)) {
+        mark_cut(node, CutReason::CoarseUpsampleSource);
+    }
+}
+
+// Multi-scale pyramid boundaries:
+//   - On CPU, single-consumer upsampling chains use folded strip buffers and stay fused; only tiny
+//     coarse octaves at a scale boundary or fan-out are cut, so parallel strips never redundantly
+//     recompute the apex. Multi-consumer downsampled levels are cut at root, while octave 0 stays
+//     open for `clone_in` so full-resolution buffers never hit DRAM.
+//   - On GPU, consecutive upsampling octaves fuse into `GPUShared` up to `kMaxFusedGpuOctaves`
+//     octaves and `gpu_shared_cap`, saving launches without building one huge kernel.
+void mark_multiscale_cuts(const FuncGraphInfo &dag,
+                          FusionCutContext &ctx,
+                          const ConsumerEdgeSummary &edges,
+                          int i,
+                          FuncNode &node) {
+    const FuncGraphTuningConfig &ftune = ctx.tuning.func_graph;
+    if (ctx.is_gpu && !node.is_structural_cut) {
+        int min_oct = node.pyramid_octave;
+        uint64_t max_sh = 0;
+        for (const std::string &cname : node.consumers) {
+            if (const FuncNode *cn = dag.find_node(cname)) {
+                if (!cn->is_structural_cut) {
+                    min_oct = (std::min)(min_oct, ctx.gpu_chain_min_octave[cn->topo_index]);
+                    max_sh = (std::max)(max_sh, ctx.gpu_upsample_chain_shared_bytes[cn->topo_index]);
+                }
+            }
+        }
+        ctx.gpu_chain_min_octave[i] = min_oct;
+        ctx.gpu_upsample_chain_shared_bytes[i] = max_sh;
+    }
+    if (node.is_structural_cut || dag.max_pyramid_depth < ftune.multiscale_min_pyramid_depth ||
+        node.has_slice_independent_pyramid) {
+        return;
+    }
+    const bool is_upsample_half_step_or_wrap =
+        (node.consumers.size() == 1 && node.stages.size() == 1 && !edges.has_gather_consumer &&
+         (node.is_wrapper ||
+          (node.incoming_edges.size() == 1 && node.incoming_edges[0].is_upsample)));
+    if (ctx.is_gpu && edges.has_upsample_octave_change && edges.all_consumers_upsample &&
+        node.consumers.size() <= 2 && !is_upsample_half_step_or_wrap) {
+        uint64_t downstream_sh = 0;
+        int downstream_min_oct = node.pyramid_octave;
+        for (const std::string &cname : node.consumers) {
+            if (const FuncNode *cn = dag.find_node(cname)) {
+                if (!cn->is_structural_cut) {
+                    downstream_sh = (std::max)(downstream_sh,
+                                               ctx.gpu_upsample_chain_shared_bytes[cn->topo_index]);
+                    downstream_min_oct = (std::min)(downstream_min_oct,
+                                                    ctx.gpu_chain_min_octave[cn->topo_index]);
+                }
+            }
+        }
+        const int64_t decim = (std::max)(1, edges.max_upsample_decim);
+        const int64_t tile_w = (kUpsampleTileWidth + edges.max_upsample_decim - 1) / decim + kUpsampleTileHalo;
+        const int64_t tile_h = (kUpsampleTileHeight + edges.max_upsample_decim - 1) / decim + kUpsampleTileHalo;
+        int64_t extra_planes = 1;
+        for (size_t d = 2; d < node.root_bounds.size(); ++d) {
+            extra_planes = saturating_mul_i64(extra_planes, (std::max)(int64_t{1}, node.root_bounds[d].extent_est));
+        }
+        const uint64_t my_sh_bytes = static_cast<uint64_t>(
+            saturating_mul_i64(saturating_mul_i64(tile_w, tile_h),
+                               saturating_mul_i64(extra_planes, (std::max)(1, node.bytes_per_point))));
+        if ((node.pyramid_octave - downstream_min_oct) < kMaxFusedGpuOctaves &&
+            downstream_sh + my_sh_bytes <= ctx.gpu_shared_cap &&
+            node.estimated_root_bytes >= ftune.multiscale_min_cut_bytes) {
+            ctx.gpu_upsample_chain_shared_bytes[i] = downstream_sh + my_sh_bytes;
+        } else {
+            mark_cut(node, CutReason::MultiscaleBoundary);
+            ctx.gpu_chain_min_octave[i] = node.pyramid_octave;
+        }
+    } else if (!ctx.is_gpu && node.pyramid_octave >= kCoarseApexOctave &&
+               node.estimated_root_bytes <= ftune.multiscale_min_cut_bytes &&
+               (edges.has_downsample_octave_change || edges.has_upsample_octave_change ||
+                node.consumers.size() >= 2)) {
+        // Small coarse pyramid apex at a scale boundary or fan-out: compute once at root rather
+        // than per parallel strip, while keeping single-consumer same-octave helpers fused.
+        mark_cut(node, CutReason::MultiscaleBoundary);
+    } else if (edges.has_downsample_octave_change &&
+               node.consumers.size() >= 2 &&
+               node.pyramid_octave >= 1 &&
+               node.estimated_root_bytes >= ftune.multiscale_min_cut_bytes &&
+               node.estimated_root_bytes <= ctx.l3_cap_bytes) {
+        // Multi-consumer downsampled pyramid level reused by both the finer level and the next
+        // decimation: cut at root, leaving octave 0 open for `clone_in`.
+        mark_cut(node, CutReason::MultiscaleBoundary);
+    }
+}
+
+// Zero-growth invariant small tables (lookup curves, small matrices) are hoisted to `ComputeRoot`
+// once when a consumer evaluates far more points than the table holds.
+void mark_tiny_table_cut(const FuncGraphInfo &dag, const FusionCutContext &ctx, FuncNode &node) {
+    const FuncGraphTuningConfig &ftune = ctx.tuning.func_graph;
+    if (node.is_output || node.is_extern || node.consumers.empty() ||
+        node.estimated_root_points > ftune.tiny_invariant_table_max_points ||
+        node.root_bounds.size() > 2 ||
+        node.stages.empty() || node.stages[0].ops.total_alu_ops() < 3) {
+        return;
+    }
+    const int64_t ratio_min = (std::max)(1, ftune.tiny_table_consumer_ratio);
+    for (const std::string &cname : node.consumers) {
+        if (const FuncNode *cnode = dag.find_node(cname)) {
+            if (cnode->estimated_root_points >=
+                ratio_min * (std::max)(int64_t{1}, node.estimated_root_points)) {
+                mark_cut(node, CutReason::TinyInvariantTable);
+                break;
+            }
+        }
+    }
+}
+
+// Compile-budget safety cut in very large graphs, only on heavy multi-consumer reductions.
+void mark_large_graph_cut(const FusionCutContext &ctx, FuncNode &node) {
+    const FuncGraphTuningConfig &ftune = ctx.tuning.func_graph;
+    if (node.is_structural_cut || node.has_slice_independent_pyramid ||
+        ctx.num_nodes <= (std::max)(kMinLargeGraphNodes, ftune.large_func_graph_node_threshold)) {
+        return;
+    }
+    int64_t max_rdom = 1;
+    for (const StageAnalysis &sa : node.stages) {
+        if (!sa.is_pure && !sa.rvars.empty()) {
+            int64_t rtot = 1;
+            for (const DimBound &rv : sa.rvars) {
+                rtot = saturating_mul_i64(rtot, (std::max)(int64_t{1}, rv.extent_est));
+            }
+            max_rdom = (std::max)(max_rdom, rtot);
+        }
+    }
+    if (max_rdom > ftune.large_reduction_min_rdom_extent * 2 && node.consumers.size() >= 2) {
+        mark_cut(node, CutReason::LargeFuncGraphPartition);
+    }
+}
+
+// Peak simultaneously-live `GPUShared` tile bytes across the topological steps of `members`
+// (non-trivially-inlined stages only) on the canonical CTA.
+uint64_t peak_live_gpu_shared_bytes(const FuncGraphInfo &dag,
+                                    const FusionCutContext &ctx,
+                                    const std::vector<int> &members,
+                                    const std::set<int> &member_set,
+                                    int cut_idx) {
+    std::vector<uint64_t> live_sh(static_cast<size_t>(ctx.num_nodes), 0);
+    for (int m_idx : members) {
+        const FuncNode &mn = dag.nodes[m_idx];
+        if (mn.is_structural_cut) {
+            continue;
+        }
+        // Single-consumer 1:1 pointwise pure helpers inline on GPU without shared memory.
+        if (mn.consumers.size() == 1 && mn.stages.size() == 1 &&
+            all_outgoing_edges_pointwise(dag, mn) &&
+            total_node_alu_ops(mn) <= ctx.tuning.grammar.max_inlined_ast_ops) {
+            continue;
+        }
+        int death = m_idx;
+        for (const std::string &cn_name : mn.consumers) {
+            if (const FuncNode *cn = dag.find_node(cn_name)) {
+                if (member_set.count(cn->topo_index) > 0 || cn->topo_index == cut_idx) {
+                    death = (std::max)(death, cn->topo_index);
+                }
+            }
+        }
+        int64_t extra = 1;
+        for (size_t d = 2; d < mn.root_bounds.size(); ++d) {
+            extra = saturating_mul_i64(extra, (std::max)(int64_t{1}, mn.root_bounds[d].extent_est));
+        }
+        const uint64_t est_tile_bytes = static_cast<uint64_t>(
+            saturating_mul_i64(kCanonicalCtaTilePoints, saturating_mul_i64(extra, (std::max)(1, mn.bytes_per_point))));
+        for (int s = m_idx; s <= death && s < ctx.num_nodes; ++s) {
+            live_sh[static_cast<size_t>(s)] += est_tile_bytes;
+        }
+    }
+    uint64_t peak_live_sh = 0;
+    for (uint64_t v : live_sh) {
+        peak_live_sh = (std::max)(peak_live_sh, v);
+    }
+    return peak_live_sh;
+}
+
+// The single-stage, single-consumer member whose upstream cone is closest to half of `members`
+// (with enough members on both sides), or -1.
+int find_balanced_split_point(const FuncGraphInfo &dag,
+                              const std::vector<int> &members,
+                              const std::set<int> &member_set) {
+    int best_mid = -1;
+    int best_dist = static_cast<int>(members.size());
+    const int target_up = static_cast<int>(members.size() / 2);
+    for (int cand_idx : members) {
+        const FuncNode &cand = dag.nodes[cand_idx];
+        if (cand.is_structural_cut || cand.stages.size() != 1 ||
+            cand.consumers.size() != 1 || cand.root_bounds.size() < 2) {
+            continue;
+        }
+        std::set<int> visited;
+        std::vector<int> stack = {cand_idx};
+        while (!stack.empty()) {
+            const int cur = stack.back();
+            stack.pop_back();
+            if (!visited.insert(cur).second) {
+                continue;
+            }
+            for (const std::string &pname : dag.nodes[cur].producers) {
+                if (const FuncNode *pn = dag.find_node(pname)) {
+                    if (member_set.count(pn->topo_index) > 0) {
+                        stack.push_back(pn->topo_index);
+                    }
+                }
+            }
+        }
+        const int up_cnt = static_cast<int>(visited.size());
+        const int down_cnt = static_cast<int>(members.size()) - up_cnt;
+        if (up_cnt < kMinSplitUpstream || down_cnt < kMinSplitDownstream) {
+            continue;
+        }
+        const int dist = std::abs(up_cnt - target_up);
+        if (dist < best_dist) {
+            best_dist = dist;
+            best_mid = cand_idx;
+        }
+    }
+    return best_mid;
+}
+
+// Splits giant non-pyramid GPU stencil subgraphs only when the peak live `GPUShared` working set
+// overflows `gpu_shared_cap`, or when slow shader compilation requires a size cap.
+void split_large_gpu_subgraphs(FuncGraphInfo &dag, const FusionCutContext &ctx, bool fast_shader_codegen) {
+    const int num_nodes = ctx.num_nodes;
+    const size_t min_split_members = fast_shader_codegen ? kFastCodegenSplitMembers : kSlowCodegenSplitMembers;
+    for (int pass = 0; pass < kGpuSplitPasses; ++pass) {
+        bool any_split = false;
+        std::vector<int> sg_of(static_cast<size_t>(num_nodes), -1);
+        std::vector<int> sg_nontrivial_count(static_cast<size_t>(num_nodes), 0);
+        for (int i = num_nodes - 1; i >= 0; --i) {
+            const FuncNode &fn = dag.nodes[i];
+            if (fn.is_structural_cut) {
+                sg_of[i] = i;
+            } else if (!fn.consumers.empty()) {
+                for (const std::string &cname : fn.consumers) {
+                    if (const FuncNode *cn = dag.find_node(cname)) {
+                        if (sg_of[cn->topo_index] >= 0) {
+                            sg_of[i] = sg_of[cn->topo_index];
+                            break;
+                        }
+                    }
+                }
+            }
+            if (sg_of[i] >= 0 && !fn.is_wrapper && !fn.producers.empty()) {
+                ++sg_nontrivial_count[sg_of[i]];
+            }
+        }
+        for (int cut_idx = 0; cut_idx < num_nodes; ++cut_idx) {
+            if (sg_nontrivial_count[cut_idx] < static_cast<int>(kMinGpuSplitMembers)) {
+                continue;
+            }
+            std::vector<int> members;
+            for (int i = 0; i < num_nodes; ++i) {
+                if (sg_of[i] == cut_idx && !dag.nodes[i].is_wrapper && !dag.nodes[i].producers.empty()) {
+                    members.push_back(i);
+                }
+            }
+            if (members.size() < kMinGpuSplitMembers) {
+                continue;
+            }
+            std::set<int> member_set(members.begin(), members.end());
+            const uint64_t peak_live_sh = peak_live_gpu_shared_bytes(dag, ctx, members, member_set, cut_idx);
+            if (members.size() < min_split_members && peak_live_sh <= ctx.gpu_shared_cap) {
+                continue;
+            }
+            const int best_mid = find_balanced_split_point(dag, members, member_set);
+            if (best_mid >= 0) {
+                dag.nodes[best_mid].is_structural_cut = true;
+                dag.nodes[best_mid].cut_reason = CutReason::GpuSubgraphPartition;
+                any_split = true;
+            }
+        }
+        if (!any_split) {
+            break;
+        }
+    }
 }
 
 }  // namespace
@@ -98,461 +627,52 @@ void solve_fusion_cuts(const Target &target,
                        const TuningConfig &tuning,
                        FuncGraphInfo &dag) {
     const HardwareModel hw_model = HardwareModel::from_profile(target, hw, tuning);
-    const int num_nodes = static_cast<int>(dag.nodes.size());
-    const bool is_gpu = hw_model.caps.is_gpu;
-    const int eff_threads = (std::max)(1, hw.core_topology.effective_threads());
+    FusionCutContext ctx(tuning, hw);
+    ctx.num_nodes = static_cast<int>(dag.nodes.size());
+    ctx.is_gpu = hw_model.caps.is_gpu;
+    ctx.eff_threads = (std::max)(1, hw.core_topology.effective_threads());
     const uint64_t l2_bytes = hw.cache_hierarchy.l2_bytes_per_core > 0 ?
                                   hw.cache_hierarchy.l2_bytes_per_core :
-                                  1048576ULL;
-    const int64_t multiscale_l2_fit_bytes = static_cast<int64_t>(
+                                  kFallbackL2BytesPerCore;
+    ctx.multiscale_l2_fit_bytes = static_cast<int64_t>(
         tuning.func_graph.multiscale_l2_fit_fraction * static_cast<double>(l2_bytes));
-    const int64_t l3_cap_bytes = static_cast<int64_t>(
-        hw.cache_hierarchy.slc_or_l3_bytes > 0 ? hw.cache_hierarchy.slc_or_l3_bytes : (32ULL << 20));
-    const uint64_t gpu_shared_cap = static_cast<uint64_t>(
+    ctx.l3_cap_bytes = static_cast<int64_t>(
+        hw.cache_hierarchy.slc_or_l3_bytes > 0 ? hw.cache_hierarchy.slc_or_l3_bytes : kFallbackL3Bytes);
+    ctx.gpu_shared_cap = static_cast<uint64_t>(
         tuning.grammar.gpu_shared_utilization_cap *
-        static_cast<double>(hw.gpu.threadgroup_memory_bytes > 0 ? hw.gpu.threadgroup_memory_bytes : 32768));
+        static_cast<double>(hw.gpu.threadgroup_memory_bytes > 0 ? hw.gpu.threadgroup_memory_bytes : kFallbackGpuSharedCapBytes));
 
-    // Count distinct non-zero pyramid octaves across `dag` to distinguish genuine multi-octave
-    // pyramids (`lens_blur`, `local_laplacian`, `interpolate` with >=3 octaves) from single-scale
-    // decimated bilateral grids (`bilateral_grid`, `bgu` with 1 coarse octave).
     std::set<int> nonzero_octaves;
     for (const FuncNode &fn : dag.nodes) {
         if (fn.pyramid_octave > 0) {
             nonzero_octaves.insert(fn.pyramid_octave);
         }
     }
-    const int distinct_nonzero_octaves = static_cast<int>(nonzero_octaves.size());
+    ctx.distinct_nonzero_octaves = static_cast<int>(nonzero_octaves.size());
 
-    // Track cumulative shared-memory bytes and minimum octave along non-cut upsampling chains on
-    // GPU so <= 2 octaves fuse per kernel rather than building a 48-node mega-kernel.
-    std::vector<uint64_t> gpu_upsample_chain_shared_bytes(static_cast<size_t>(num_nodes), 0);
-    std::vector<int> gpu_chain_min_octave(static_cast<size_t>(num_nodes), 0);
-    for (int i = 0; i < num_nodes; ++i) {
-        gpu_chain_min_octave[static_cast<size_t>(i)] = dag.nodes[static_cast<size_t>(i)].pyramid_octave;
+    ctx.gpu_upsample_chain_shared_bytes.assign(static_cast<size_t>(ctx.num_nodes), 0);
+    ctx.gpu_chain_min_octave.assign(static_cast<size_t>(ctx.num_nodes), 0);
+    for (int i = 0; i < ctx.num_nodes; ++i) {
+        ctx.gpu_chain_min_octave[static_cast<size_t>(i)] = dag.nodes[static_cast<size_t>(i)].pyramid_octave;
     }
 
-    for (int i = num_nodes - 1; i >= 0; --i) {
+    // Consumers before producers, so each rule sees its consumers' final cut state.
+    for (int i = ctx.num_nodes - 1; i >= 0; --i) {
         FuncNode &node = dag.nodes[i];
-        auto mark_cut = [&](const std::string &reason) {
-            if (!node.is_structural_cut) {
-                node.is_structural_cut = true;
-                node.cut_reason = reason;
-            }
-        };
-
-        // 1. Hard semantic boundaries required by Halide's execution model.
-        if (node.is_output) {
-            mark_cut("pipeline_output");
+        mark_semantic_cuts(dag, ctx, node);
+        const ConsumerEdgeSummary edges = summarize_consumer_edges(dag, node);
+        mark_slice_pyramid_cuts(dag, ctx, edges, node);
+        if (edges.has_gather_consumer) {
+            mark_cut(node, CutReason::DataDependentGather);
         }
-        if (node.is_extern) {
-            mark_cut("extern_stage");
-        }
-        for (const StageAnalysis &sa : node.stages) {
-            if (sa.has_scatter_store) {
-                // If spatial dimensions 0 and 1 are pure un-scattered variables on all update stages
-                // (e.g. `histogram(x, y, clamp(...), c)` in bilateral grids), each `(x, y)` tile
-                // owns a disjoint sub-grid: on CPU it stays in L1/L2 without a DRAM cut; on GPU, if
-                // a single pointwise-(x, y) consumer can host an `8x8` tile inside `GPUShared`, cut
-                // that consumer instead (`scatter_consumer_root`) so the histogram stays in `GPUShared`.
-                bool spatially_pure_scatter =
-                    node.root_bounds.size() >= 3 &&
-                    (!is_gpu ? node.estimated_root_bytes <= l3_cap_bytes :
-                               (node.consumers.size() == 1 && node.root_bounds[0].extent_est >= 8 &&
-                                node.root_bounds[1].extent_est >= 8)) &&
-                    !node.stages.empty() && node.stages[0].is_pure;
-                if (spatially_pure_scatter) {
-                    for (size_t si = 1; si < node.stages.size(); ++si) {
-                        const auto &sc = node.stages[si].algebra.scatter;
-                        if (!sc.has_value()) {
-                            continue;
-                        }
-                        const auto &pt = sc->pure_tileable_dims;
-                        if (std::find(pt.begin(), pt.end(), 0) == pt.end() ||
-                            std::find(pt.begin(), pt.end(), 1) == pt.end()) {
-                            spatially_pure_scatter = false;
-                            break;
-                        }
-                    }
-                }
-                if (spatially_pure_scatter && is_gpu) {
-                    FuncNode *cnode = dag.find_node(node.consumers[0]);
-                    const int64_t b0 = (std::max)(int64_t{1}, node.root_bounds[0].extent_est);
-                    const int64_t b1 = (std::max)(int64_t{1}, node.root_bounds[1].extent_est);
-                    const uint64_t cell_bytes = static_cast<uint64_t>(
-                        (node.estimated_root_bytes + b0 * b1 - 1) / (b0 * b1));
-                    const uint64_t shared_budget =
-                        hw.gpu.threadgroup_memory_bytes > 0 ?
-                            hw.gpu.threadgroup_memory_bytes :
-                            uint64_t{49152};
-                    bool cons_ok =
-                        (cnode != nullptr && cnode->root_bounds.size() == node.root_bounds.size() &&
-                         cell_bytes > 0 && cell_bytes * 64ULL <= shared_budget);
-                    if (cons_ok) {
-                        for (const EdgeFootprint &ef : cnode->incoming_edges) {
-                            if (ef.producer_name == node.name &&
-                                (ef.is_downsample || ef.is_upsample || ef.has_data_dependent_gather)) {
-                                cons_ok = false;
-                                break;
-                            }
-                        }
-                    }
-                    if (cons_ok) {
-                        if (!cnode->is_structural_cut) {
-                            cnode->is_structural_cut = true;
-                            cnode->cut_reason = "scatter_consumer_root";
-                        }
-                    } else {
-                        spatially_pure_scatter = false;
-                    }
-                }
-                if (!spatially_pure_scatter) {
-                    mark_cut("histogram_scatter");
-                }
-            } else if (sa.has_sequential_self_dep && sa.pure_dims.empty()) {
-                mark_cut("sequential_recurrence");
-            }
-        }
-
-        // 2. Inspect outgoing edge geometry (gathers, decimation, upsampling).
-        bool has_gather_consumer = false;
-        bool has_downsample_octave_change = false;
-        bool has_upsample_octave_change = false;
-        bool has_coarse_upsample_consumer = false;
-        bool all_consumers_upsample = !node.consumers.empty();
-        int max_upsample_decim = 1;
-
-        for (const std::string &cname : node.consumers) {
-            const FuncNode *cnode = dag.find_node(cname);
-            if (!cnode) {
-                continue;
-            }
-            bool c_upsamples = false;
-            for (const EdgeFootprint &ef : cnode->incoming_edges) {
-                if (ef.producer_name != node.name) {
-                    continue;
-                }
-                if (ef.has_data_dependent_gather) {
-                    has_gather_consumer = true;
-                }
-                if (cnode->pyramid_octave != node.pyramid_octave && ef.is_downsample) {
-                    has_downsample_octave_change = true;
-                }
-                if (ef.is_upsample) {
-                    c_upsamples = true;
-                    if (cnode->pyramid_octave != node.pyramid_octave) {
-                        has_upsample_octave_change = true;
-                    }
-                    max_upsample_decim = (std::max)(max_upsample_decim, ef.decimation_factor);
-                    if (ef.decimation_factor >= 4) {
-                        has_coarse_upsample_consumer = true;
-                    }
-                }
-            }
-            if (!c_upsamples) {
-                all_consumers_upsample = false;
-            }
-        }
-
-        // 3. Slice-independent 4D+ pyramids (e.g., `(x, y, z, c)` cost volumes where `max_pyramid_depth >= 3`)
-        //    fuse across octaves `1..J-1` inside unsplit outer `(z, c)` slice loops; mark the sink octave
-        //    whose consumer collapses slice dimensions (`cn->root_bounds.size() < node.root_bounds.size()`)
-        //    as a `ComputeRoot` cut so clamped octaves never inline into a spatially split reduction.
-        bool slice_dims_collapsed_downstream = false;
-        if (!is_gpu &&
-            distinct_nonzero_octaves >= tuning.func_graph.multiscale_min_pyramid_depth &&
-            node.root_bounds.size() >= 4) {
-            for (const std::string &cname : node.consumers) {
-                if (const FuncNode *cn = dag.find_node(cname)) {
-                    if (cn->root_bounds.size() < node.root_bounds.size()) {
-                        slice_dims_collapsed_downstream = true;
-                        break;
-                    }
-                }
-            }
-        }
-        node.has_slice_independent_pyramid =
-            (!is_gpu &&
-             distinct_nonzero_octaves >= tuning.func_graph.multiscale_min_pyramid_depth &&
-             is_slice_parallel_pyramid_node(dag, node, eff_threads, multiscale_l2_fit_bytes));
-        if (slice_dims_collapsed_downstream) {
-            node.has_slice_independent_pyramid = true;
-            mark_cut("slice_pyramid_sink");
-        } else if (!is_gpu &&
-                   distinct_nonzero_octaves >= tuning.func_graph.multiscale_min_pyramid_depth &&
-                   node.pyramid_octave == 0 && node.root_bounds.size() >= 4 &&
-                   has_downsample_octave_change && node.consumers.size() >= 2 &&
-                   node.estimated_root_bytes > multiscale_l2_fit_bytes) {
-            mark_cut("multiscale_boundary");
-        }
-
-        if (has_gather_consumer) {
-            mark_cut("data_dependent_gather");
-        }
-
-        // 4. Coarse sublinear brick sources (`decimation >= 4`, e.g., bilateral affine solver `line`).
-        if (has_coarse_upsample_consumer) {
-            bool has_multistage_coarse_cone = (node.stages.size() >= 2);
-            if (!has_multistage_coarse_cone) {
-                for (const std::string &pname : node.producers) {
-                    const FuncNode *pnode = dag.find_node(pname);
-                    if (pnode && !pnode->is_structural_cut && pnode->stages.size() >= 2) {
-                        has_multistage_coarse_cone = true;
-                        break;
-                    }
-                }
-            }
-            if (has_multistage_coarse_cone ||
-                (is_gpu && node.estimated_root_bytes >= tuning.func_graph.multiscale_min_cut_bytes)) {
-                mark_cut("coarse_upsample_source");
-            }
-        }
-
-        // 5. Roofline DP over multi-scale pyramid boundaries:
-        //    - Single-consumer upsampling chains on CPU (`interpolated[1..8]`, `outGPyramid[1..4]`)
-        //      use monotonically folded 4-row strip buffers (< 16 KB/octave in L1/L2) -> keep FUSED
-        //      for octaves whose full domain exceeds `tiny_coarse_octave_bytes` (8 KB), cutting only
-        //      tiny coarse tail octaves (`j >= 5`) so parallel strips never redundantly recompute the apex.
-        //    - On GPU, fuse consecutive upsampling octaves into `GPUShared` up to 2 octaves and
-        //      `gpu_shared_cap`, eliminating redundant launches without creating 48-node kernels.
-        if (is_gpu && !node.is_structural_cut) {
-            int min_oct = node.pyramid_octave;
-            uint64_t max_sh = 0;
-            for (const std::string &cname : node.consumers) {
-                if (const FuncNode *cn = dag.find_node(cname)) {
-                    if (!cn->is_structural_cut) {
-                        min_oct = (std::min)(min_oct, gpu_chain_min_octave[cn->topo_index]);
-                        max_sh = (std::max)(max_sh, gpu_upsample_chain_shared_bytes[cn->topo_index]);
-                    }
-                }
-            }
-            gpu_chain_min_octave[i] = min_oct;
-            gpu_upsample_chain_shared_bytes[i] = max_sh;
-        }
-        if (!node.is_structural_cut && dag.max_pyramid_depth >= tuning.func_graph.multiscale_min_pyramid_depth &&
-            !node.has_slice_independent_pyramid) {
-            const bool is_upsample_half_step_or_wrap =
-                (node.consumers.size() == 1 && node.stages.size() == 1 && !has_gather_consumer &&
-                 (node.is_wrapper ||
-                  (node.incoming_edges.size() == 1 && node.incoming_edges[0].is_upsample)));
-            if (is_gpu && has_upsample_octave_change && all_consumers_upsample &&
-                node.consumers.size() <= 2 && !is_upsample_half_step_or_wrap) {
-                uint64_t downstream_sh = 0;
-                int downstream_min_oct = node.pyramid_octave;
-                for (const std::string &cname : node.consumers) {
-                    if (const FuncNode *cn = dag.find_node(cname)) {
-                        if (!cn->is_structural_cut) {
-                            downstream_sh = (std::max)(downstream_sh,
-                                                       gpu_upsample_chain_shared_bytes[cn->topo_index]);
-                            downstream_min_oct = (std::min)(downstream_min_oct,
-                                                            gpu_chain_min_octave[cn->topo_index]);
-                        }
-                    }
-                }
-                const int64_t tile_w = (64 + max_upsample_decim - 1) / (std::max)(1, max_upsample_decim) + 4;
-                const int64_t tile_h = (32 + max_upsample_decim - 1) / (std::max)(1, max_upsample_decim) + 4;
-                int64_t extra_planes = 1;
-                for (size_t d = 2; d < node.root_bounds.size(); ++d) {
-                    extra_planes = saturating_mul_i64(extra_planes, (std::max)(int64_t{1}, node.root_bounds[d].extent_est));
-                }
-                const uint64_t my_sh_bytes = static_cast<uint64_t>(
-                    saturating_mul_i64(saturating_mul_i64(tile_w, tile_h),
-                                       saturating_mul_i64(extra_planes, (std::max)(1, node.bytes_per_point))));
-                if ((node.pyramid_octave - downstream_min_oct) < 2 &&
-                    downstream_sh + my_sh_bytes <= gpu_shared_cap &&
-                    node.estimated_root_bytes >= tuning.func_graph.multiscale_min_cut_bytes) {
-                    gpu_upsample_chain_shared_bytes[i] = downstream_sh + my_sh_bytes;
-                } else {
-                    mark_cut("multiscale_boundary");
-                    gpu_chain_min_octave[i] = node.pyramid_octave;
-                }
-            } else if (!is_gpu && node.pyramid_octave >= 5 &&
-                       node.estimated_root_bytes <= tuning.func_graph.multiscale_min_cut_bytes &&
-                       (has_downsample_octave_change || has_upsample_octave_change ||
-                        node.consumers.size() >= 2)) {
-                // Coarse pyramid apex (< 16 KB) at a scale boundary or fanout >= 2: compute once
-                // at root rather than per parallel strip, while keeping single-consumer same-octave
-                // helpers fused/inlined into their consumer's subgraph.
-                mark_cut("multiscale_boundary");
-            } else if (has_downsample_octave_change &&
-                       node.consumers.size() >= 2 &&
-                       node.pyramid_octave >= 1 &&
-                       node.estimated_root_bytes >= tuning.func_graph.multiscale_min_cut_bytes &&
-                       node.estimated_root_bytes <= l3_cap_bytes) {
-                // Multi-consumer downsampled pyramid level (`gPyramid[1..4]`, `downsampled[1..8]`):
-                // cut at root when reused by both finer Laplacian/alpha blend and coarser decimation,
-                // while leaving octave 0 (`gPyramid[0]`, `downsampled[0]`, `gray`) open for `clone_in`
-                // so 60-125 MB full-resolution buffers never hit DRAM.
-                mark_cut("multiscale_boundary");
-            }
-        }
-
-        // 6. Zero-growth invariant small tables (`remap`, `curve`, `matrix` <= 256 pts):
-        //    $\Delta\text{box} = 0$ hoists them to `ComputeRoot` once in < 5 us.
-        if (!node.is_output && !node.is_extern && !node.consumers.empty() &&
-            node.estimated_root_points <= tuning.func_graph.tiny_invariant_table_max_points &&
-            node.root_bounds.size() <= 2 &&
-            !node.stages.empty() && node.stages[0].ops.total_alu_ops() >= 3) {
-            const int64_t ratio_min = (std::max)(1, tuning.func_graph.tiny_table_consumer_ratio);
-            for (const std::string &cname : node.consumers) {
-                if (const FuncNode *cnode = dag.find_node(cname)) {
-                    if (cnode->estimated_root_points >=
-                        ratio_min * (std::max)(int64_t{1}, node.estimated_root_points)) {
-                        mark_cut("tiny_invariant_table");
-                        break;
-                    }
-                }
-            }
-        }
-
-        // 7. Large-DAG compile-budget safety cut ONLY on heavy multi-stage reductions (`rdom > 64`)
-        //    inside >60-node DAGs when Roofline shows low DRAM penalty relative to recomputation.
-        if (!node.is_structural_cut && !node.has_slice_independent_pyramid &&
-            num_nodes > (std::max)(64, tuning.func_graph.large_func_graph_node_threshold)) {
-            int64_t max_rdom = 1;
-            for (const StageAnalysis &sa : node.stages) {
-                if (!sa.is_pure && !sa.rvars.empty()) {
-                    int64_t rtot = 1;
-                    for (const DimBound &rv : sa.rvars) {
-                        rtot = saturating_mul_i64(rtot, (std::max)(int64_t{1}, rv.extent_est));
-                    }
-                    max_rdom = (std::max)(max_rdom, rtot);
-                }
-            }
-            if (max_rdom > tuning.func_graph.large_reduction_min_rdom_extent * 2 &&
-                node.consumers.size() >= 2) {
-                mark_cut("large_func_graph_partition");
-            }
-        }
+        mark_coarse_upsample_source(dag, ctx, edges, node);
+        mark_multiscale_cuts(dag, ctx, edges, i, node);
+        mark_tiny_table_cut(dag, ctx, node);
+        mark_large_graph_cut(ctx, node);
     }
 
-    // 8. Split giant non-pyramid GPU stencil subgraphs only when peak simultaneously-live
-    //    `GPUShared` tile working set (on a canonical 32x16 CTA) overflows `gpu_shared_cap` or
-    //    when slow PTX backend compilation (`!Metal && !dynamic_caching`) requires a size cap.
-    if (is_gpu) {
-        const bool fast_shader_codegen = hw_model.caps.prefers_capacity_driven_gpu_fusion;
-        const size_t min_split_members = fast_shader_codegen ? size_t{36} : size_t{18};
-        for (int pass = 0; pass < 2; ++pass) {
-            bool any_split = false;
-            std::vector<int> sg_of(static_cast<size_t>(num_nodes), -1);
-            std::vector<int> sg_nontrivial_count(static_cast<size_t>(num_nodes), 0);
-            for (int i = num_nodes - 1; i >= 0; --i) {
-                const FuncNode &fn = dag.nodes[i];
-                if (fn.is_structural_cut) {
-                    sg_of[i] = i;
-                } else if (!fn.consumers.empty()) {
-                    for (const std::string &cname : fn.consumers) {
-                        if (const FuncNode *cn = dag.find_node(cname)) {
-                            if (sg_of[cn->topo_index] >= 0) {
-                                sg_of[i] = sg_of[cn->topo_index];
-                                break;
-                            }
-                        }
-                    }
-                }
-                if (sg_of[i] >= 0 && !fn.is_wrapper && !fn.producers.empty()) {
-                    ++sg_nontrivial_count[sg_of[i]];
-                }
-            }
-            for (int cut_idx = 0; cut_idx < num_nodes; ++cut_idx) {
-                if (sg_nontrivial_count[cut_idx] < 18) {
-                    continue;
-                }
-                std::vector<int> members;
-                for (int i = 0; i < num_nodes; ++i) {
-                    if (sg_of[i] == cut_idx && !dag.nodes[i].is_wrapper && !dag.nodes[i].producers.empty()) {
-                        members.push_back(i);
-                    }
-                }
-                if (members.size() < 18) {
-                    continue;
-                }
-                std::set<int> member_set(members.begin(), members.end());
-
-                // Estimate peak simultaneously-live `GPUShared` tile bytes across topological steps
-                // `[m_idx, last_in_sg_consumer]` for non-trivially-inlined stages on a 32x16 CTA.
-                std::vector<uint64_t> live_sh(static_cast<size_t>(num_nodes), 0);
-                for (int m_idx : members) {
-                    const FuncNode &mn = dag.nodes[m_idx];
-                    if (mn.is_structural_cut || mn.prefer_inline) {
-                        continue;
-                    }
-                    // Single-consumer 1:1 pointwise pure helpers inline on GPU without shared memory.
-                    if (mn.consumers.size() == 1 && mn.stages.size() == 1 &&
-                        all_outgoing_edges_pointwise(dag, mn) &&
-                        total_node_alu_ops(mn) <= tuning.grammar.max_inlined_ast_ops) {
-                        continue;
-                    }
-                    int death = m_idx;
-                    for (const std::string &cn_name : mn.consumers) {
-                        if (const FuncNode *cn = dag.find_node(cn_name)) {
-                            if (member_set.count(cn->topo_index) > 0 || cn->topo_index == cut_idx) {
-                                death = (std::max)(death, cn->topo_index);
-                            }
-                        }
-                    }
-                    int64_t extra = 1;
-                    for (size_t d = 2; d < mn.root_bounds.size(); ++d) {
-                        extra = saturating_mul_i64(extra, (std::max)(int64_t{1}, mn.root_bounds[d].extent_est));
-                    }
-                    const uint64_t est_tile_bytes = static_cast<uint64_t>(
-                        saturating_mul_i64(36 * 20, saturating_mul_i64(extra, (std::max)(1, mn.bytes_per_point))));
-                    for (int s = m_idx; s <= death && s < num_nodes; ++s) {
-                        live_sh[static_cast<size_t>(s)] += est_tile_bytes;
-                    }
-                }
-                uint64_t peak_live_sh = 0;
-                for (uint64_t v : live_sh) {
-                    peak_live_sh = (std::max)(peak_live_sh, v);
-                }
-                if (members.size() < min_split_members && peak_live_sh <= gpu_shared_cap) {
-                    continue;
-                }
-                int best_mid = -1;
-                int best_dist = static_cast<int>(members.size());
-                const int target_up = static_cast<int>(members.size() / 2);
-                for (int cand_idx : members) {
-                    const FuncNode &cand = dag.nodes[cand_idx];
-                    if (cand.is_structural_cut || cand.stages.size() != 1 ||
-                        cand.consumers.size() != 1 || cand.root_bounds.size() < 2) {
-                        continue;
-                    }
-                    std::set<int> visited;
-                    std::vector<int> stack = {cand_idx};
-                    while (!stack.empty()) {
-                        const int cur = stack.back();
-                        stack.pop_back();
-                        if (!visited.insert(cur).second) {
-                            continue;
-                        }
-                        for (const std::string &pname : dag.nodes[cur].producers) {
-                            if (const FuncNode *pn = dag.find_node(pname)) {
-                                if (member_set.count(pn->topo_index) > 0) {
-                                    stack.push_back(pn->topo_index);
-                                }
-                            }
-                        }
-                    }
-                    const int up_cnt = static_cast<int>(visited.size());
-                    const int down_cnt = static_cast<int>(members.size()) - up_cnt;
-                    if (up_cnt < 6 || down_cnt < 5) {
-                        continue;
-                    }
-                    const int dist = std::abs(up_cnt - target_up);
-                    if (dist < best_dist) {
-                        best_dist = dist;
-                        best_mid = cand_idx;
-                    }
-                }
-                if (best_mid >= 0) {
-                    dag.nodes[best_mid].is_structural_cut = true;
-                    dag.nodes[best_mid].cut_reason = "gpu_subgraph_partition";
-                    any_split = true;
-                }
-            }
-            if (!any_split) {
-                break;
-            }
-        }
+    if (ctx.is_gpu) {
+        split_large_gpu_subgraphs(dag, ctx, hw_model.caps.prefers_capacity_driven_gpu_fusion);
     }
 }
 

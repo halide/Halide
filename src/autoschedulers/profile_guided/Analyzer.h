@@ -83,6 +83,29 @@ struct StageAnalysis {
     std::vector<bool> rvar_is_associative;
 };
 
+// Why a Func is a structural cut (`FuncNode::is_structural_cut`), set by `solve_fusion_cuts`
+// and subgraph partitioning.
+enum class CutReason : uint8_t {
+    None,
+    PipelineOutput,
+    ExternStage,
+    HistogramScatter,
+    ScatterConsumerRoot,
+    SequentialRecurrence,
+    SlicePyramidSink,
+    MultiscaleBoundary,
+    DataDependentGather,
+    CoarseUpsampleSource,
+    TinyInvariantTable,
+    LargeFuncGraphPartition,
+    GpuSubgraphPartition,
+    IsolatedSink,
+    SharedAcrossSubgraphs,
+};
+
+// Snake-case spelling of `r` used in decision logs and reports ("" for `None`).
+const char *to_string(CutReason r);
+
 struct FuncNode {
     int topo_index = 0;  // Exact index for Pipeline::get_func(topo_index)
     std::string name;
@@ -107,7 +130,7 @@ struct FuncNode {
     std::vector<EdgeFootprint> incoming_edges;
 
     bool is_structural_cut = false;
-    std::string cut_reason;
+    CutReason cut_reason = CutReason::None;
     int subgraph_id = 0;
     int pyramid_octave = 0;
     int preferred_reuse_lane_dim = -1;
@@ -115,7 +138,6 @@ struct FuncNode {
     int align_quantum_x = 1;
     int align_quantum_y = 1;
     std::vector<int> phase_period_per_dim;
-    bool prefers_interleaved_channels = false;
     bool has_interleaved_output_stride = false;
     bool has_boundary_clamp_select = false;
     bool has_slice_independent_pyramid = false;
