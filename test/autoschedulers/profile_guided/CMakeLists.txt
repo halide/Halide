@@ -64,9 +64,11 @@ set(PGAS_INTERNAL_SOURCES
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/AlgebraUtils.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Analyzer.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/CandidateRanking.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/CandidateRunner.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Candidates.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/DecisionLog.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/EquivalenceVerifier.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/EvaluationDispatch.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Fusion.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/GroupEval.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/GroupExperiments.cpp
@@ -82,6 +84,7 @@ set(PGAS_INTERNAL_SOURCES
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/PipelineIO.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Placement.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/PrimitiveRewrites.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/ProcessUtil.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/ProgramAlgebra.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/ProxyTrace.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Pruner.cpp
@@ -91,7 +94,6 @@ set(PGAS_INTERNAL_SOURCES
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/RecomputeOrStore.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/Reduction.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/RemoteHook.cpp
-    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/SandboxedRunner.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/ScheduleCache.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/ScheduleEmitter.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/ScheduleExplainer.cpp
@@ -110,6 +112,7 @@ set(PGAS_INTERNAL_SOURCES
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/VirtualNodes.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/WorkModel.cpp
     ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/WorkerPool.cpp
+    ${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided/WorkerRequest.cpp
 )
 
 add_library(profile_guided_internal OBJECT ${PGAS_INTERNAL_SOURCES})

@@ -8,9 +8,11 @@ add_autoscheduler(
     AlgebraUtils.cpp
     Analyzer.cpp
     CandidateRanking.cpp
+    CandidateRunner.cpp
     Candidates.cpp
     DecisionLog.cpp
     EquivalenceVerifier.cpp
+    EvaluationDispatch.cpp
     Fusion.cpp
     GroupEval.cpp
     GroupExperiments.cpp
@@ -26,6 +28,7 @@ add_autoscheduler(
     PipelineIO.cpp
     Placement.cpp
     PrimitiveRewrites.cpp
+    ProcessUtil.cpp
     ProfileGuided.cpp
     ProgramAlgebra.cpp
     ProxyTrace.cpp
@@ -36,7 +39,6 @@ add_autoscheduler(
     RecomputeOrStore.cpp
     Reduction.cpp
     RemoteHook.cpp
-    SandboxedRunner.cpp
     ScheduleCache.cpp
     ScheduleEmitter.cpp
     ScheduleExplainer.cpp
@@ -55,6 +57,7 @@ add_autoscheduler(
     VirtualNodes.cpp
     WorkModel.cpp
     WorkerPool.cpp
+    WorkerRequest.cpp
 )
 
 target_include_directories(
@@ -68,6 +71,7 @@ add_executable(
     halide_profile_guided_worker
     AlgebraUtils.cpp
     Analyzer.cpp
+    CandidateRunner.cpp
     Fusion.cpp
     GuardSynthesizer.cpp
     HardwareModel.cpp
@@ -76,16 +80,14 @@ add_executable(
     JsonParser.cpp
     Options.cpp
     PipelineIO.cpp
+    ProcessUtil.cpp
     ProgramAlgebra.cpp
     RecomputeOrStore.cpp
-    RemoteHook.cpp
-    SandboxedRunner.cpp
     ScheduleIRUtils.cpp
     ScheduleTree.cpp
-    Sha256Hasher.cpp
     TuningConfig.cpp
     VirtualNodes.cpp
-    WorkerPool.cpp
+    WorkerRequest.cpp
     worker_main.cpp
 )
 

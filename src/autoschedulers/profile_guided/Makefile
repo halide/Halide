@@ -22,9 +22,11 @@ PROFILE_GUIDED_PLUGIN_SRCS = \
 	$(SRC)/AlgebraUtils.cpp \
 	$(SRC)/Analyzer.cpp \
 	$(SRC)/CandidateRanking.cpp \
+	$(SRC)/CandidateRunner.cpp \
 	$(SRC)/Candidates.cpp \
 	$(SRC)/DecisionLog.cpp \
 	$(SRC)/EquivalenceVerifier.cpp \
+	$(SRC)/EvaluationDispatch.cpp \
 	$(SRC)/Fusion.cpp \
 	$(SRC)/GroupEval.cpp \
 	$(SRC)/GroupExperiments.cpp \
@@ -40,6 +42,7 @@ PROFILE_GUIDED_PLUGIN_SRCS = \
 	$(SRC)/PipelineIO.cpp \
 	$(SRC)/Placement.cpp \
 	$(SRC)/PrimitiveRewrites.cpp \
+	$(SRC)/ProcessUtil.cpp \
 	$(SRC)/ProfileGuided.cpp \
 	$(SRC)/ProgramAlgebra.cpp \
 	$(SRC)/ProxyTrace.cpp \
@@ -50,7 +53,6 @@ PROFILE_GUIDED_PLUGIN_SRCS = \
 	$(SRC)/RecomputeOrStore.cpp \
 	$(SRC)/Reduction.cpp \
 	$(SRC)/RemoteHook.cpp \
-	$(SRC)/SandboxedRunner.cpp \
 	$(SRC)/ScheduleCache.cpp \
 	$(SRC)/ScheduleEmitter.cpp \
 	$(SRC)/ScheduleExplainer.cpp \
@@ -68,12 +70,14 @@ PROFILE_GUIDED_PLUGIN_SRCS = \
 	$(SRC)/TuningConfig.cpp \
 	$(SRC)/VirtualNodes.cpp \
 	$(SRC)/WorkModel.cpp \
-	$(SRC)/WorkerPool.cpp
+	$(SRC)/WorkerPool.cpp \
+	$(SRC)/WorkerRequest.cpp
 
 PROFILE_GUIDED_WORKER_SRCS = \
 	$(COMMON_DIR)/ASLog.cpp \
 	$(SRC)/AlgebraUtils.cpp \
 	$(SRC)/Analyzer.cpp \
+	$(SRC)/CandidateRunner.cpp \
 	$(SRC)/Fusion.cpp \
 	$(SRC)/GuardSynthesizer.cpp \
 	$(SRC)/HardwareModel.cpp \
@@ -82,16 +86,14 @@ PROFILE_GUIDED_WORKER_SRCS = \
 	$(SRC)/JsonParser.cpp \
 	$(SRC)/Options.cpp \
 	$(SRC)/PipelineIO.cpp \
+	$(SRC)/ProcessUtil.cpp \
 	$(SRC)/ProgramAlgebra.cpp \
 	$(SRC)/RecomputeOrStore.cpp \
-	$(SRC)/RemoteHook.cpp \
-	$(SRC)/SandboxedRunner.cpp \
 	$(SRC)/ScheduleIRUtils.cpp \
 	$(SRC)/ScheduleTree.cpp \
-	$(SRC)/Sha256Hasher.cpp \
 	$(SRC)/TuningConfig.cpp \
 	$(SRC)/VirtualNodes.cpp \
-	$(SRC)/WorkerPool.cpp \
+	$(SRC)/WorkerRequest.cpp \
 	$(SRC)/worker_main.cpp
 
 $(BIN)/libautoschedule_profileguided.$(PLUGIN_EXT): $(PROFILE_GUIDED_PLUGIN_SRCS) | $(LIB_HALIDE)

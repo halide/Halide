@@ -1571,9 +1571,11 @@ PGAS_INTERNAL_TEST_SRCS = \
 	$(SRC_DIR)/autoschedulers/profile_guided/AlgebraUtils.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/Analyzer.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/CandidateRanking.cpp \
+	$(SRC_DIR)/autoschedulers/profile_guided/CandidateRunner.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/Candidates.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/DecisionLog.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/EquivalenceVerifier.cpp \
+	$(SRC_DIR)/autoschedulers/profile_guided/EvaluationDispatch.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/Fusion.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/GroupEval.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/GroupExperiments.cpp \
@@ -1589,6 +1591,7 @@ PGAS_INTERNAL_TEST_SRCS = \
 	$(SRC_DIR)/autoschedulers/profile_guided/PipelineIO.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/Placement.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/PrimitiveRewrites.cpp \
+	$(SRC_DIR)/autoschedulers/profile_guided/ProcessUtil.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/ProgramAlgebra.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/ProxyTrace.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/Pruner.cpp \
@@ -1598,7 +1601,6 @@ PGAS_INTERNAL_TEST_SRCS = \
 	$(SRC_DIR)/autoschedulers/profile_guided/RecomputeOrStore.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/Reduction.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/RemoteHook.cpp \
-	$(SRC_DIR)/autoschedulers/profile_guided/SandboxedRunner.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/ScheduleCache.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/ScheduleEmitter.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/ScheduleExplainer.cpp \
@@ -1616,7 +1618,8 @@ PGAS_INTERNAL_TEST_SRCS = \
 	$(SRC_DIR)/autoschedulers/profile_guided/TuningConfig.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/VirtualNodes.cpp \
 	$(SRC_DIR)/autoschedulers/profile_guided/WorkModel.cpp \
-	$(SRC_DIR)/autoschedulers/profile_guided/WorkerPool.cpp
+	$(SRC_DIR)/autoschedulers/profile_guided/WorkerPool.cpp \
+	$(SRC_DIR)/autoschedulers/profile_guided/WorkerRequest.cpp
 
 $(BIN_DIR)/profile_guided_test_units: $(ROOT_DIR)/test/autoschedulers/profile_guided/test_units.cpp $(PGAS_INTERNAL_TEST_SRCS) $(TEST_DEPS)
 	$(CXX) $(TEST_CXX_FLAGS) $(OPTIMIZE_FOR_BUILD_TIME) $< $(PGAS_INTERNAL_TEST_SRCS) -I$(INCLUDE_DIR) -I$(SRC_DIR)/autoschedulers/profile_guided -I$(SRC_DIR)/autoschedulers/common $(TEST_LD_FLAGS) -o $@

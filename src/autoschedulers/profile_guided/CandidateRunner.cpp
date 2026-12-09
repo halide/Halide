@@ -1,11 +1,14 @@
+// Worker side of candidate evaluation: compiles one candidate (optionally as an isolated
+// sub-pipeline) and times it in this process. Also linked into `halide_profile_guided_worker`.
+
 #include "SandboxedRunner.h"
 
 #include "ASLog.h"
 #include "HardwareModel.h"
 #include "Helpers.h"
 #include "PipelineIO.h"
-#include "RemoteHook.h"
-#include "WorkerPool.h"
+#include "ProcessUtil.h"
+#include "WorkerRequest.h"
 #include "halide_benchmark.h"
 
 #include <algorithm>
@@ -16,18 +19,16 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
-#include <filesystem>
-#include <fstream>
+#include <functional>
 #include <iomanip>
 #include <limits>
 #include <locale>
 #include <map>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <string>
-#include <system_error>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -41,16 +42,6 @@
 #include <windows.h>
 #else
 #include <dlfcn.h>
-#include <errno.h>
-#include <fcntl.h>
-#include <signal.h>
-#include <sys/resource.h>
-#include <sys/types.h>
-#include <sys/wait.h>
-#include <unistd.h>
-#ifdef __APPLE__
-#include <mach/mach.h>
-#endif
 #endif
 
 namespace Halide {
@@ -58,111 +49,6 @@ namespace Internal {
 namespace Autoscheduler {
 namespace ProfileGuided {
 namespace {
-
-namespace fs = std::filesystem;
-
-// -----------------------------------------------------------------------------
-// Text escaping & parsing helpers
-// -----------------------------------------------------------------------------
-
-std::string escape_line(const std::string &s) {
-    std::string out;
-    out.reserve(s.size() + 8);
-    for (unsigned char ch : s) {
-        switch (ch) {
-        case '\\':
-            out += "\\\\";
-            break;
-        case '\n':
-            out += "\\n";
-            break;
-        case '\r':
-            out += "\\r";
-            break;
-        case '\t':
-            out += "\\t";
-            break;
-        default:
-            out.push_back(static_cast<char>(ch));
-            break;
-        }
-    }
-    return out;
-}
-
-std::string unescape_line(const std::string &s) {
-    std::string out;
-    out.reserve(s.size());
-    for (size_t i = 0; i < s.size(); ++i) {
-        if (s[i] == '\\' && i + 1 < s.size()) {
-            ++i;
-            switch (s[i]) {
-            case '\\':
-                out.push_back('\\');
-                break;
-            case 'n':
-                out.push_back('\n');
-                break;
-            case 'r':
-                out.push_back('\r');
-                break;
-            case 't':
-                out.push_back('\t');
-                break;
-            default:
-                out.push_back(s[i]);
-                break;
-            }
-        } else {
-            out.push_back(s[i]);
-        }
-    }
-    return out;
-}
-
-std::string trim_ws(const std::string &s) {
-    size_t b = 0;
-    while (b < s.size() && std::isspace(static_cast<unsigned char>(s[b]))) {
-        ++b;
-    }
-    size_t e = s.size();
-    while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1]))) {
-        --e;
-    }
-    return s.substr(b, e - b);
-}
-
-bool parse_bool_val(const std::string &v) {
-    std::string t = trim_ws(v);
-    return t == "1" || t == "true" || t == "TRUE" || t == "True";
-}
-
-uint64_t parse_u64_val(const std::string &v, uint64_t fallback = 0) {
-    std::istringstream iss(trim_ws(v));
-    iss.imbue(std::locale::classic());
-    uint64_t out = fallback;
-    if (!(iss >> out)) {
-        return fallback;
-    }
-    return out;
-}
-
-double parse_double_val(const std::string &v, double fallback = 0.0) {
-    const std::string t = trim_ws(v);
-    if (t == "inf" || t == "+inf" || t == "Infinity") {
-        return (std::numeric_limits<double>::infinity)();
-    }
-    if (t == "-inf" || t == "-Infinity") {
-        return -(std::numeric_limits<double>::infinity)();
-    }
-    if (t == "nan" || t == "NaN") {
-        return std::numeric_limits<double>::quiet_NaN();
-    }
-    std::istringstream iss(t);
-    iss.imbue(std::locale::classic());
-    double out = fallback;
-    return (iss >> out) ? out : fallback;
-}
 
 // Extracts the raw string/scalar value of `"<key>": <val>` from a flat JSON object, or `std::nullopt` if absent.
 // Only a string token followed by `:` is treated as a key, so a string value that happens to equal `key`
@@ -252,20 +138,6 @@ CandidateRunResult parse_minimal_json_result(const std::string &json) {
     return res;
 }
 
-bool try_read_text_file(const std::string &path, std::string *out) {
-    std::ifstream in(path, std::ios::in | std::ios::binary);
-    if (!in.is_open()) {
-        return false;
-    }
-    std::ostringstream ss;
-    ss << in.rdbuf();
-    if (in.bad()) {
-        return false;
-    }
-    *out = ss.str();
-    return true;
-}
-
 // -----------------------------------------------------------------------------
 // Host target JIT capability check
 // -----------------------------------------------------------------------------
@@ -344,6 +216,12 @@ bool is_any_shared_lib_loadable(const char *env_override,
 }
 
 }  // namespace
+
+bool is_input_bounds_error_text(const std::string &error_message) {
+    return contains_case_insensitive(error_message, "before the min") ||
+           contains_case_insensitive(error_message, "beyond the min") ||
+           contains_case_insensitive(error_message, "beyond the max");
+}
 
 bool can_host_jit_execute(const Target &target, std::string *reason_out) {
     const Target host = get_host_target();
@@ -709,21 +587,10 @@ struct RunnerJITUserContext : public JITUserContext {
     }
 };
 
-#ifdef __APPLE__
-uint64_t query_runner_phys_footprint_bytes() {
-    task_vm_info_data_t vm_info{};
-    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
-    if (task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&vm_info), &count) == KERN_SUCCESS) {
-        return static_cast<uint64_t>(vm_info.phys_footprint);
-    }
-    return 0;
-}
-#endif
-
 void configure_runner_handlers(Pipeline &p, RunnerJITUserContext &ctx, uint64_t memory_limit_bytes) {
     ctx.limit_bytes = memory_limit_bytes;
 #ifdef __APPLE__
-    ctx.baseline_phys_footprint_bytes = query_runner_phys_footprint_bytes();
+    ctx.baseline_phys_footprint_bytes = query_phys_footprint_bytes();
 #endif
     JITHandlers h;
     h.custom_print = &RunnerJITUserContext::quiet_print_cb;
@@ -749,7 +616,7 @@ bool sync_output_buffers(std::vector<Buffer<>> &outputs, RunnerJITUserContext &c
     }
 #ifdef __APPLE__
     if (ctx.limit_bytes > 0) {
-        const uint64_t cur = query_runner_phys_footprint_bytes();
+        const uint64_t cur = query_phys_footprint_bytes();
         const uint64_t delta = cur > ctx.baseline_phys_footprint_bytes ?
                                    (cur - ctx.baseline_phys_footprint_bytes) :
                                    0ULL;
@@ -772,57 +639,139 @@ bool sync_output_buffers(std::vector<Buffer<>> &outputs, RunnerJITUserContext &c
            !ctx.out_of_memory.load(std::memory_order_relaxed);
 }
 
-// RAII helper restoring halide_profiler_state::sleep_time on scope exit.
-class ScopedProfilerSleepTime {
+// Profiler entry points of the JIT shared runtime for one target, looked up once.
+class JitProfilerRuntime {
+public:
+    explicit JitProfilerRuntime(const Target &target) {
+        using GetStateFn = halide_profiler_state *(*)();
+        auto get_state = reinterpret_cast<GetStateFn>(
+            JITSharedRuntime::find_symbol(target, "halide_profiler_get_state"));
+        lock_ = reinterpret_cast<LockFn>(JITSharedRuntime::find_symbol(target, "halide_profiler_lock"));
+        unlock_ = reinterpret_cast<LockFn>(JITSharedRuntime::find_symbol(target, "halide_profiler_unlock"));
+        reset_ = reinterpret_cast<ResetFn>(JITSharedRuntime::find_symbol(target, "halide_profiler_reset"));
+        state_ = get_state ? get_state() : nullptr;
+    }
+
+    halide_profiler_state *state() const {
+        return state_;
+    }
+
+    // Runs `fn(state)`, under the profiler lock when the runtime exports one.
+    template<typename Fn>
+    void with_lock(Fn fn) const {
+        if (!state_) {
+            return;
+        }
+        if (lock_ && unlock_) {
+            lock_(state_);
+            fn(*state_);
+            unlock_(state_);
+        } else {
+            fn(*state_);
+        }
+    }
+
+    // Detaches the pipeline instances registered so far, so the next report only covers later runs.
+    void clear_instances() const {
+        if (state_ && state_->instances != nullptr) {
+            with_lock([](halide_profiler_state &st) { st.instances = nullptr; });
+        }
+    }
+
+    void reset() const {
+        if (reset_) {
+            reset_();
+        }
+    }
+
+private:
     using LockFn = void (*)(halide_profiler_state *);
+    using ResetFn = void (*)();
+
     halide_profiler_state *state_ = nullptr;
-    LockFn lock_fn_ = nullptr;
-    LockFn unlock_fn_ = nullptr;
+    LockFn lock_ = nullptr;
+    LockFn unlock_ = nullptr;
+    ResetFn reset_ = nullptr;
+};
+
+// RAII helper setting halide_profiler_state::sleep_time and restoring it on scope exit.
+class ScopedProfilerSleepTime {
+    const JitProfilerRuntime &runtime_;
     int prev_sleep_us_ = 1000;
 
 public:
-    ScopedProfilerSleepTime(halide_profiler_state *state, LockFn lock_fn, LockFn unlock_fn, int sleep_us)
-        : state_(state), lock_fn_(lock_fn), unlock_fn_(unlock_fn) {
-        if (state_) {
-            if (lock_fn_ && unlock_fn_) {
-                lock_fn_(state_);
-                prev_sleep_us_ = state_->sleep_time;
-                state_->sleep_time = sleep_us;
-                unlock_fn_(state_);
-            } else {
-                prev_sleep_us_ = state_->sleep_time;
-                state_->sleep_time = sleep_us;
-            }
-        }
+    ScopedProfilerSleepTime(const JitProfilerRuntime &runtime, int sleep_us)
+        : runtime_(runtime) {
+        runtime_.with_lock([&](halide_profiler_state &st) {
+            prev_sleep_us_ = st.sleep_time;
+            st.sleep_time = sleep_us;
+        });
     }
 
     void enforce(int sleep_us) {
-        if (state_) {
-            if (lock_fn_ && unlock_fn_) {
-                lock_fn_(state_);
-                state_->sleep_time = sleep_us;
-                unlock_fn_(state_);
-            } else {
-                state_->sleep_time = sleep_us;
-            }
-        }
+        runtime_.with_lock([&](halide_profiler_state &st) { st.sleep_time = sleep_us; });
     }
 
     ~ScopedProfilerSleepTime() {
-        if (state_) {
-            if (lock_fn_ && unlock_fn_) {
-                lock_fn_(state_);
-                state_->sleep_time = prev_sleep_us_;
-                unlock_fn_(state_);
-            } else {
-                state_->sleep_time = prev_sleep_us_;
-            }
-        }
+        runtime_.with_lock([&](halide_profiler_state &st) { st.sleep_time = prev_sleep_us_; });
     }
 
     ScopedProfilerSleepTime(const ScopedProfilerSleepTime &) = delete;
     ScopedProfilerSleepTime &operator=(const ScopedProfilerSleepTime &) = delete;
 };
+
+// -----------------------------------------------------------------------------
+// FuncProfileMetrics fields
+// -----------------------------------------------------------------------------
+
+// One `FuncProfileMetrics` field: its `pgas_candidate_result_v1` key (after `func.`) and member
+// (`real` or `count`). `per_run` fields copy a `halide_profiler_func_stats` counter that is summed
+// over a Func's profiler slots and divided by the pipeline's `runs`.
+struct FuncMetricField {
+    const char *key;
+    double FuncProfileMetrics::*real;
+    uint64_t FuncProfileMetrics::*count;
+    uint64_t halide_profiler_func_stats::*per_run;
+    double parse_fallback;
+};
+
+#define PGAS_REAL_FIELD(name, fallback) {#name, &FuncProfileMetrics::name, nullptr, nullptr, fallback}
+#define PGAS_COUNT_FIELD(name) {#name, nullptr, &FuncProfileMetrics::name, nullptr, 0.0}
+#define PGAS_PER_RUN_FIELD(name) {#name, nullptr, &FuncProfileMetrics::name, &halide_profiler_func_stats::name, 0.0}
+
+// In serialization order.
+const FuncMetricField kFuncMetricFields[] = {
+    PGAS_REAL_FIELD(time_ns, 0.0),
+    PGAS_COUNT_FIELD(memory_peak),
+    PGAS_COUNT_FIELD(stack_peak),
+    PGAS_PER_RUN_FIELD(memory_total),
+    PGAS_PER_RUN_FIELD(num_allocs),
+    PGAS_REAL_FIELD(avg_active_threads, 1.0),
+    PGAS_PER_RUN_FIELD(parallel_loops),
+    PGAS_PER_RUN_FIELD(parallel_tasks),
+    PGAS_PER_RUN_FIELD(points_required_at_root),
+    PGAS_PER_RUN_FIELD(points_computed),
+    PGAS_PER_RUN_FIELD(scalar_loads),
+    PGAS_PER_RUN_FIELD(vector_loads),
+    PGAS_PER_RUN_FIELD(gathers),
+    PGAS_PER_RUN_FIELD(bytes_loaded),
+    PGAS_PER_RUN_FIELD(scalar_stores),
+    PGAS_PER_RUN_FIELD(vector_stores),
+    PGAS_PER_RUN_FIELD(scatters),
+    PGAS_PER_RUN_FIELD(bytes_stored),
+    PGAS_PER_RUN_FIELD(realizations),
+    PGAS_PER_RUN_FIELD(productions),
+    PGAS_PER_RUN_FIELD(points_required_at_realization),
+    PGAS_PER_RUN_FIELD(points_required_at_production),
+    PGAS_PER_RUN_FIELD(points_required_inwards),
+    PGAS_PER_RUN_FIELD(productions_if_inwards),
+    PGAS_REAL_FIELD(device_copy_time_ns, 0.0),
+    PGAS_COUNT_FIELD(device_copy_bytes),
+};
+
+#undef PGAS_REAL_FIELD
+#undef PGAS_COUNT_FIELD
+#undef PGAS_PER_RUN_FIELD
 
 // Raw accumulator for rolling up multiple profiler slots sharing the same Func IR name.
 struct RawFuncAccum {
@@ -830,30 +779,11 @@ struct RawFuncAccum {
     uint64_t time = 0;
     uint64_t memory_peak = 0;
     uint64_t stack_peak = 0;
-    uint64_t memory_total = 0;
-    uint64_t num_allocs = 0;
     uint64_t active_threads_num = 0;
     uint64_t active_threads_den = 0;
-    uint64_t parallel_loops = 0;
-    uint64_t parallel_tasks = 0;
-    uint64_t points_required_at_root = 0;
-    uint64_t points_computed = 0;
-    uint64_t scalar_loads = 0;
-    uint64_t vector_loads = 0;
-    uint64_t gathers = 0;
-    uint64_t bytes_loaded = 0;
-    uint64_t scalar_stores = 0;
-    uint64_t vector_stores = 0;
-    uint64_t scatters = 0;
-    uint64_t bytes_stored = 0;
-    uint64_t realizations = 0;
-    uint64_t productions = 0;
-    uint64_t points_required_at_realization = 0;
-    uint64_t points_required_at_production = 0;
-    uint64_t points_required_inwards = 0;
-    uint64_t productions_if_inwards = 0;
     uint64_t device_copy_time = 0;
     uint64_t device_copy_bytes = 0;
+    FuncProfileMetrics per_run_totals;  // sums of the `per_run` fields of kFuncMetricFields
 };
 
 // Resolves the canonical Func IR name for profiler slot `idx` in `p`, or returns empty if out of range/unnamed.
@@ -887,28 +817,13 @@ void accumulate_profiler_func_slot(const halide_profiler_pipeline_stats *p,
         a.time += f.time;
         a.memory_peak = (std::max)(a.memory_peak, f.memory_peak);
         a.stack_peak = (std::max)(a.stack_peak, f.stack_peak);
-        a.memory_total += f.memory_total;
-        a.num_allocs += f.num_allocs;
         a.active_threads_num += f.active_threads_numerator;
         a.active_threads_den += f.active_threads_denominator;
-        a.parallel_loops += f.parallel_loops;
-        a.parallel_tasks += f.parallel_tasks;
-        a.points_required_at_root += f.points_required_at_root;
-        a.points_computed += f.points_computed;
-        a.scalar_loads += f.scalar_loads;
-        a.vector_loads += f.vector_loads;
-        a.gathers += f.gathers;
-        a.bytes_loaded += f.bytes_loaded;
-        a.scalar_stores += f.scalar_stores;
-        a.vector_stores += f.vector_stores;
-        a.scatters += f.scatters;
-        a.bytes_stored += f.bytes_stored;
-        a.realizations += f.realizations;
-        a.productions += f.productions;
-        a.points_required_at_realization += f.points_required_at_realization;
-        a.points_required_at_production += f.points_required_at_production;
-        a.points_required_inwards += f.points_required_inwards;
-        a.productions_if_inwards += f.productions_if_inwards;
+        for (const FuncMetricField &field : kFuncMetricFields) {
+            if (field.per_run != nullptr) {
+                a.per_run_totals.*field.count += f.*field.per_run;
+            }
+        }
         return;
     }
 
@@ -936,30 +851,15 @@ FuncProfileMetrics build_func_profile_metrics(const RawFuncAccum &a,
     m.time_ns = static_cast<double>(a.time) / static_cast<double>(billed_runs);
     m.memory_peak = a.memory_peak;
     m.stack_peak = a.stack_peak;
-    m.memory_total = a.memory_total / runs;
-    m.num_allocs = a.num_allocs / runs;
     m.avg_active_threads = a.active_threads_den > 0 ?
                                static_cast<double>(a.active_threads_num) /
                                    static_cast<double>(a.active_threads_den) :
                                1.0;
-    m.parallel_loops = a.parallel_loops / runs;
-    m.parallel_tasks = a.parallel_tasks / runs;
-    m.points_required_at_root = a.points_required_at_root / runs;
-    m.points_computed = a.points_computed / runs;
-    m.scalar_loads = a.scalar_loads / runs;
-    m.vector_loads = a.vector_loads / runs;
-    m.gathers = a.gathers / runs;
-    m.bytes_loaded = a.bytes_loaded / runs;
-    m.scalar_stores = a.scalar_stores / runs;
-    m.vector_stores = a.vector_stores / runs;
-    m.scatters = a.scatters / runs;
-    m.bytes_stored = a.bytes_stored / runs;
-    m.realizations = a.realizations / runs;
-    m.productions = a.productions / runs;
-    m.points_required_at_realization = a.points_required_at_realization / runs;
-    m.points_required_at_production = a.points_required_at_production / runs;
-    m.points_required_inwards = a.points_required_inwards / runs;
-    m.productions_if_inwards = a.productions_if_inwards / runs;
+    for (const FuncMetricField &field : kFuncMetricFields) {
+        if (field.per_run != nullptr) {
+            m.*field.count = a.per_run_totals.*field.count / runs;
+        }
+    }
     m.device_copy_time_ns = static_cast<double>(a.device_copy_time) / static_cast<double>(billed_runs);
     m.device_copy_bytes = a.device_copy_bytes / runs;
     return m;
@@ -988,8 +888,142 @@ void populate_profiler_stage_metrics(const halide_profiler_pipeline_stats *p,
     }
 }
 
-// Remaps `candidate` onto `sub_dag` (treating synthetic `stand_in_names` as `ComputeInline`
-// while preserving any `.in(consumer)` shared-staging directives targeting consumers inside `sub_dag`).
+// -----------------------------------------------------------------------------
+// Isolated sub-pipelines
+// -----------------------------------------------------------------------------
+
+// Largest magnitude of a sub-pipeline bound estimate.
+constexpr int64_t kMaxIsolatedEstimate = 1 << 20;
+
+Expr clamp_estimate_i32(int64_t v) {
+    return Expr(static_cast<int32_t>(std::clamp<int64_t>(v, -kMaxIsolatedEstimate, kMaxIsolatedEstimate)));
+}
+
+// Schedule of boundary stand-in `sub_node` for full-DAG Func schedule `orig`: inlined, keeping the
+// `.in(consumer)` wrap edges of `orig` whose anchor and consumers are inside `sub_dag`.
+FuncScheduleSpec stand_in_spec(const FuncNode &sub_node,
+                               const FuncScheduleSpec *orig,
+                               const FuncGraphInfo &sub_dag) {
+    FuncScheduleSpec spec;
+    spec.func_index = sub_node.topo_index;
+    spec.func_name = sub_node.name;
+    spec.placement = PlacementKind::ComputeInline;
+    if (orig) {
+        for (const VirtualStageSpec &vn : orig->virtual_nodes) {
+            const std::string eff_anc = vn.effective_anchor_func();
+            if (vn.kind == VirtualNodeKind::WrapEdge &&
+                !eff_anc.empty() && sub_dag.find_node(eff_anc) != nullptr) {
+                VirtualStageSpec kept = vn;
+                std::vector<std::string> sub_cons;
+                for (const std::string &cn : vn.consumer_funcs) {
+                    if (sub_dag.find_node(cn) != nullptr) {
+                        sub_cons.push_back(cn);
+                    }
+                }
+                if (vn.consumer_funcs.empty() || !sub_cons.empty()) {
+                    kept.consumer_funcs = std::move(sub_cons);
+                    if (!kept.compute_with_peer_func.empty() &&
+                        !sub_dag.find_node(kept.compute_with_peer_func)) {
+                        kept.compute_with_peer_func.clear();
+                    }
+                    spec.virtual_nodes.push_back(std::move(kept));
+                }
+            }
+        }
+    }
+    return spec;
+}
+
+// Re-places `spec` when its compute/store anchor is outside `sub_dag`, and drops compute_with
+// peers outside `sub_dag`.
+void detach_from_missing_anchors(FuncScheduleSpec &spec, const FuncNode &sub_node, const FuncGraphInfo &sub_dag) {
+    if ((!spec.compute_at_func.empty() && !sub_dag.find_node(spec.compute_at_func)) ||
+        (!spec.store_at_func.empty() && !sub_dag.find_node(spec.store_at_func))) {
+        // A shared inlinable helper (`shared_helper_inline_max_ops`) anchored inside a peer
+        // subgraph is inlined into this sub-pipeline instead of falling back to compiling the
+        // whole pipeline.
+        if (sub_node.func.get_contents().defined() && sub_node.func.can_be_inlined()) {
+            spec.placement = PlacementKind::ComputeInline;
+            spec.stages.clear();
+        } else {
+            spec.placement = PlacementKind::ComputeRoot;
+        }
+        spec.compute_at_func.clear();
+        spec.compute_at_var.clear();
+        spec.store_at_func.clear();
+        spec.store_at_var.clear();
+        spec.hoist_storage = false;
+        spec.async_producer = false;
+        spec.fold_storage.reset();
+    }
+    if (!spec.compute_with_func.empty() && !sub_dag.find_node(spec.compute_with_func)) {
+        spec.compute_with_func.clear();
+        spec.compute_with_var.clear();
+    }
+    for (VirtualStageSpec &vn : spec.virtual_nodes) {
+        if (!vn.compute_with_peer_func.empty() &&
+            !sub_dag.find_node(vn.compute_with_peer_func)) {
+            vn.compute_with_peer_func.clear();
+        }
+    }
+}
+
+// A pure Func named like external producer `ext_node` (Function `ext_fn` of the full pipeline)
+// that reads one fresh ImageParam per tuple element, appended to `*boundary_params` with the full
+// DAG's root-bound estimates.
+Func make_boundary_stand_in(const FuncNode &ext_node,
+                            int ext_idx,
+                            const Function &ext_fn,
+                            std::vector<ImageParam> *boundary_params) {
+    const int ndims = ext_fn.dimensions();
+    std::vector<Var> p_vars;
+    p_vars.reserve(static_cast<size_t>(ndims));
+    for (const std::string &an : ext_fn.args()) {
+        p_vars.emplace_back(an);
+    }
+
+    std::vector<Expr> tuple_vals;
+    tuple_vals.reserve(ext_node.output_types.size());
+    for (size_t t = 0; t < ext_node.output_types.size(); ++t) {
+        ImageParam im(ext_node.output_types[t], ndims,
+                      "pg_ext_" + std::to_string(ext_idx) + "_" + std::to_string(t));
+        for (int d = 0; d < ndims && static_cast<size_t>(d) < ext_node.root_bounds.size(); ++d) {
+            im.dim(d).set_estimate(clamp_estimate_i32(ext_node.root_bounds[d].min_est),
+                                   clamp_estimate_i32((std::max)(int64_t{1}, ext_node.root_bounds[d].extent_est)));
+        }
+        tuple_vals.push_back(im(p_vars));
+        boundary_params->push_back(std::move(im));
+    }
+
+    Func stand_in(ext_node.name);
+    if (tuple_vals.size() == 1) {
+        stand_in(p_vars) = tuple_vals[0];
+    } else {
+        stand_in(p_vars) = Tuple(tuple_vals);
+    }
+    return stand_in;
+}
+
+// Gives the nodes of `sub_dag` (boundary stand-ins via `stand_in_to_orig`) the root bounds of their
+// full-DAG counterparts, which see the whole pipeline's demand.
+void copy_full_dag_root_bounds(const FuncGraphInfo &dag,
+                               const std::map<std::string, std::string> &stand_in_to_orig,
+                               FuncGraphInfo *sub_dag) {
+    for (FuncNode &sn : sub_dag->nodes) {
+        auto st_it = stand_in_to_orig.find(sn.name);
+        const std::string &lookup_n = (st_it != stand_in_to_orig.end()) ? st_it->second : sn.name;
+        if (const FuncNode *orig_n = dag.find_node(lookup_n)) {
+            if (orig_n->root_bounds.size() == sn.root_bounds.size()) {
+                sn.root_bounds = orig_n->root_bounds;
+                sn.estimated_root_points = orig_n->estimated_root_points;
+                sn.estimated_root_bytes = orig_n->estimated_root_bytes;
+            }
+        }
+    }
+}
+
+}  // namespace
+
 bool remap_candidate_to_isolated_subgraph(const FuncGraphInfo &sub_dag,
                                           const std::map<std::string, std::string> &stand_in_to_orig,
                                           const ScheduleTree &candidate,
@@ -999,35 +1033,7 @@ bool remap_candidate_to_isolated_subgraph(const FuncGraphInfo &sub_dag,
     for (const FuncNode &sub_node : sub_dag.nodes) {
         auto st_it = stand_in_to_orig.find(sub_node.name);
         if (st_it != stand_in_to_orig.end()) {
-            const FuncScheduleSpec *orig = candidate.find_func(st_it->second);
-            FuncScheduleSpec spec;
-            spec.func_index = sub_node.topo_index;
-            spec.func_name = sub_node.name;
-            spec.placement = PlacementKind::ComputeInline;
-            if (orig) {
-                for (const VirtualStageSpec &vn : orig->virtual_nodes) {
-                    const std::string eff_anc = vn.effective_anchor_func();
-                    if (vn.kind == VirtualNodeKind::WrapEdge &&
-                        !eff_anc.empty() && sub_dag.find_node(eff_anc) != nullptr) {
-                        VirtualStageSpec kept = vn;
-                        std::vector<std::string> sub_cons;
-                        for (const std::string &cn : vn.consumer_funcs) {
-                            if (sub_dag.find_node(cn) != nullptr) {
-                                sub_cons.push_back(cn);
-                            }
-                        }
-                        if (vn.consumer_funcs.empty() || !sub_cons.empty()) {
-                            kept.consumer_funcs = std::move(sub_cons);
-                            if (!kept.compute_with_peer_func.empty() &&
-                                !sub_dag.find_node(kept.compute_with_peer_func)) {
-                                kept.compute_with_peer_func.clear();
-                            }
-                            spec.virtual_nodes.push_back(std::move(kept));
-                        }
-                    }
-                }
-            }
-            sub_tree.funcs.push_back(std::move(spec));
+            sub_tree.funcs.push_back(stand_in_spec(sub_node, candidate.find_func(st_it->second), sub_dag));
             continue;
         }
         const FuncScheduleSpec *orig = candidate.find_func(sub_node.name);
@@ -1056,46 +1062,14 @@ bool remap_candidate_to_isolated_subgraph(const FuncGraphInfo &sub_dag,
             spec.compute_at_var.clear();
             spec.store_at_func.clear();
             spec.store_at_var.clear();
-        } else if ((!spec.compute_at_func.empty() && !sub_dag.find_node(spec.compute_at_func)) ||
-                   (!spec.store_at_func.empty() && !sub_dag.find_node(spec.store_at_func))) {
-            // Shared inlinable helper (`shared_helper_inline_max_ops`) whose full-DAG schedule
-            // anchored inside a peer subgraph: inline inside this isolated sub-pipeline instead of
-            // falling back to a 74-node whole-DAG compile.
-            if (sub_node.func.get_contents().defined() && sub_node.func.can_be_inlined()) {
-                spec.placement = PlacementKind::ComputeInline;
-                spec.stages.clear();
-            } else {
-                spec.placement = PlacementKind::ComputeRoot;
-            }
-            spec.compute_at_func.clear();
-            spec.compute_at_var.clear();
-            spec.store_at_func.clear();
-            spec.store_at_var.clear();
-            spec.hoist_storage = false;
-            spec.async_producer = false;
-            spec.fold_storage.reset();
         }
-        if (!spec.compute_with_func.empty() && !sub_dag.find_node(spec.compute_with_func)) {
-            spec.compute_with_func.clear();
-            spec.compute_with_var.clear();
-        }
-        for (VirtualStageSpec &vn : spec.virtual_nodes) {
-            if (!vn.compute_with_peer_func.empty() &&
-                !sub_dag.find_node(vn.compute_with_peer_func)) {
-                vn.compute_with_peer_func.clear();
-            }
-        }
+        detach_from_missing_anchors(spec, sub_node, sub_dag);
         sub_tree.funcs.push_back(std::move(spec));
     }
     *sub_tree_out = std::move(sub_tree);
     return true;
 }
 
-// Extension 5 (Synthetic-Boundary Isolated Subgraph Micro-Pipeline).
-// Approach: Severs upstream `sg.external_producer_indices` by synthesizing typed `ImageParam`s
-//   (supporting single and Tuple outputs) wrapped in pure `Func` stand-ins with identical names
-//   and estimated `root_bounds`, rewrites calls inside `sg` via `Function::substitute_calls`, and
-//   stamps exact full-DAG `root_bounds` onto `sub_outputs` and `sub_dag`.
 bool try_build_isolated_subpipeline(Pipeline &cloned_full,
                                     const FuncGraphInfo &dag,
                                     const ScheduleTree &candidate,
@@ -1107,7 +1081,7 @@ bool try_build_isolated_subpipeline(Pipeline &cloned_full,
                                     FuncGraphInfo *sub_dag_out,
                                     ScheduleTree *sub_tree_out,
                                     std::vector<ImageParam> *boundary_params_out,
-                                    std::map<std::string, std::string> *stand_in_to_orig_out = nullptr) {
+                                    std::map<std::string, std::string> *stand_in_to_orig_out) {
     if (isolated_subgraph_id < 0 ||
         isolated_subgraph_id >= static_cast<int>(dag.subgraphs.size())) {
         return false;
@@ -1126,10 +1100,6 @@ bool try_build_isolated_subpipeline(Pipeline &cloned_full,
             return false;
         }
     }
-
-    auto clamp_est_i32 = [](int64_t v) -> Expr {
-        return Expr(static_cast<int32_t>(std::clamp<int64_t>(v, -1048576, 1048576)));
-    };
 
     std::vector<Function> cloned_outs;
     for (const Func &of : cloned_full.outputs()) {
@@ -1155,32 +1125,7 @@ bool try_build_isolated_subpipeline(Pipeline &cloned_full,
             return false;
         }
         const Function &ext_fn = env_it->second;
-        const int ndims = ext_fn.dimensions();
-        std::vector<Var> p_vars;
-        p_vars.reserve(static_cast<size_t>(ndims));
-        for (const std::string &an : ext_fn.args()) {
-            p_vars.emplace_back(an);
-        }
-
-        std::vector<Expr> tuple_vals;
-        tuple_vals.reserve(ext_node.output_types.size());
-        for (size_t t = 0; t < ext_node.output_types.size(); ++t) {
-            ImageParam im(ext_node.output_types[t], ndims,
-                          "pg_ext_" + std::to_string(ext_idx) + "_" + std::to_string(t));
-            for (int d = 0; d < ndims && static_cast<size_t>(d) < ext_node.root_bounds.size(); ++d) {
-                im.dim(d).set_estimate(clamp_est_i32(ext_node.root_bounds[d].min_est),
-                                       clamp_est_i32((std::max)(int64_t{1}, ext_node.root_bounds[d].extent_est)));
-            }
-            tuple_vals.push_back(im(p_vars));
-            local_boundary_params.push_back(std::move(im));
-        }
-
-        Func stand_in(ext_node.name);
-        if (tuple_vals.size() == 1) {
-            stand_in(p_vars) = tuple_vals[0];
-        } else {
-            stand_in(p_vars) = Tuple(tuple_vals);
-        }
+        Func stand_in = make_boundary_stand_in(ext_node, ext_idx, ext_fn, &local_boundary_params);
         subst_map.emplace(ext_fn.get_contents(), stand_in.function().get_contents());
         stand_in_orig_names.insert(ext_node.name);
         stand_in_to_orig[stand_in.name()] = ext_node.name;
@@ -1209,25 +1154,15 @@ bool try_build_isolated_subpipeline(Pipeline &cloned_full,
         const auto &m_args = matched.args();
         for (size_t d = 0; d < m_args.size() && d < cut_node.root_bounds.size(); ++d) {
             matched.set_estimate(m_args[d],
-                                 clamp_est_i32(cut_node.root_bounds[d].min_est),
-                                 clamp_est_i32((std::max)(int64_t{1}, cut_node.root_bounds[d].extent_est)));
+                                 clamp_estimate_i32(cut_node.root_bounds[d].min_est),
+                                 clamp_estimate_i32((std::max)(int64_t{1}, cut_node.root_bounds[d].extent_est)));
         }
         sub_outputs.push_back(matched);
     }
 
     Pipeline sub_pipe(sub_outputs);
     FuncGraphInfo sub_dag = analyze_func_graph(sub_pipe, target, hw, tuning);
-    for (FuncNode &sn : sub_dag.nodes) {
-        auto st_it = stand_in_to_orig.find(sn.name);
-        const std::string &lookup_n = (st_it != stand_in_to_orig.end()) ? st_it->second : sn.name;
-        if (const FuncNode *orig_n = dag.find_node(lookup_n)) {
-            if (orig_n->root_bounds.size() == sn.root_bounds.size()) {
-                sn.root_bounds = orig_n->root_bounds;
-                sn.estimated_root_points = orig_n->estimated_root_points;
-                sn.estimated_root_bytes = orig_n->estimated_root_bytes;
-            }
-        }
-    }
+    copy_full_dag_root_bounds(dag, stand_in_to_orig, &sub_dag);
 
     ScheduleTree sub_tree;
     if (!remap_candidate_to_isolated_subgraph(sub_dag, stand_in_to_orig, candidate, &sub_tree)) {
@@ -1246,7 +1181,6 @@ bool try_build_isolated_subpipeline(Pipeline &cloned_full,
     return true;
 }
 
-}  // namespace
 
 bool can_isolate_subgraph(const Pipeline &pipeline,
                           const FuncGraphInfo &dag,
@@ -1265,299 +1199,27 @@ bool can_isolate_subgraph(const Pipeline &pipeline,
 
 namespace {
 
-// -----------------------------------------------------------------------------
-// Out-of-process worker location, request serialization, and process execution
-// -----------------------------------------------------------------------------
-
-std::string get_plugin_directory() {
-#ifdef _WIN32
-    HMODULE hm = nullptr;
-    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                               GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                           reinterpret_cast<LPCSTR>(&get_plugin_directory),
-                           &hm) &&
-        hm != nullptr) {
-        char buf[4096];
-        DWORD len = GetModuleFileNameA(hm, buf, static_cast<DWORD>(sizeof(buf)));
-        if (len > 0 && len < sizeof(buf)) {
-            fs::path p(std::string(buf, len));
-            return p.parent_path().string();
-        }
-    }
-#else
-    Dl_info info{};
-    if (dladdr(reinterpret_cast<const void *>(&get_plugin_directory), &info) != 0 &&
-        info.dli_fname != nullptr) {
-        fs::path p(info.dli_fname);
-        return p.parent_path().string();
-    }
-#endif
-    return "";
-}
-
-std::string get_host_executable_directory() {
-#ifdef _WIN32
-    char buf[4096];
-    DWORD len = GetModuleFileNameA(nullptr, buf, static_cast<DWORD>(sizeof(buf)));
-    if (len > 0 && len < sizeof(buf)) {
-        return fs::path(std::string(buf, len)).parent_path().string();
-    }
-#endif
-    std::string prog = running_program_name();
-    if (!prog.empty()) {
-        return fs::path(prog).parent_path().string();
-    }
-    return "";
-}
-
-std::string locate_worker_executable(const Options &options) {
-#ifdef _WIN32
-    constexpr const char *kWorkerExe = "halide_profile_guided_worker.exe";
-#else
-    constexpr const char *kWorkerExe = "halide_profile_guided_worker";
-#endif
-
-    auto check_candidate = [](const fs::path &p) -> std::string {
-        std::error_code ec;
-        if (!p.empty() && fs::exists(p, ec) && !fs::is_directory(p, ec)) {
-            return p.lexically_normal().string();
-        }
-        return "";
-    };
-
-    if (!options.worker_path.empty()) {
-        std::string found = check_candidate(fs::path(options.worker_path));
-        if (!found.empty()) {
-            return found;
-        }
-    }
-
-    std::string env_worker = get_env_variable("HL_PROFILE_GUIDED_WORKER");
-    if (!env_worker.empty()) {
-        std::string found = check_candidate(fs::path(env_worker));
-        if (!found.empty()) {
-            return found;
-        }
-    }
-
-    const std::string plugin_dir_str = get_plugin_directory();
-    if (!plugin_dir_str.empty()) {
-        const fs::path pdir(plugin_dir_str);
-        const std::string leaf = pdir.filename().string();
-
-        const std::vector<fs::path> search_paths = {
-            pdir / kWorkerExe,
-            pdir / ".." / "bin" / kWorkerExe,
-            pdir / ".." / ".." / "bin" / kWorkerExe,
-            pdir / ".." / ".." / ".." / "bin" / kWorkerExe,
-            pdir / ".." / ".." / ".." / ".." / "bin" / leaf / kWorkerExe,
-        };
-        for (const fs::path &cand : search_paths) {
-            std::string found = check_candidate(cand);
-            if (!found.empty()) {
-                return found;
-            }
-        }
-    }
-
-    const std::string exe_dir_str = get_host_executable_directory();
-    if (!exe_dir_str.empty()) {
-        const fs::path edir(exe_dir_str);
-        for (const fs::path &cand : {edir / kWorkerExe, edir / ".." / "bin" / kWorkerExe}) {
-            std::string found = check_candidate(cand);
-            if (!found.empty()) {
-                return found;
-            }
-        }
-    }
-
-    return check_candidate(fs::current_path() / kWorkerExe);
-}
-
-// Encodes a constant scalar `Expr` as `i:<int64>`, `u:<uint64>`, or `f:<double>` for the worker wire protocol.
-std::optional<std::string> encode_const_expr(const Expr &e) {
-    if (!e.defined()) {
-        return std::nullopt;
-    }
-    std::ostringstream oss;
-    oss.imbue(std::locale::classic());
-    oss << std::setprecision(17);
-    if (auto vi = as_const_int(e)) {
-        oss << "i:" << *vi;
-        return oss.str();
-    }
-    if (auto vu = as_const_uint(e)) {
-        oss << "u:" << *vu;
-        return oss.str();
-    }
-    if (auto vf = as_const_float(e)) {
-        oss << "f:" << *vf;
-        return oss.str();
-    }
-    return std::nullopt;
-}
-
-// Appends `param.*` constraints, estimates, and bound scalar values onto `oss` because `.hlpipe` omits external Parameter metadata.
-void serialize_parameter_records(const std::map<std::string, Parameter> &ext_params,
-                                 std::ostream &oss) {
-    for (const auto &[pname, param] : ext_params) {
-        if (!param.defined()) {
-            continue;
-        }
-        const std::string ep = escape_line(pname);
-        if (param.is_buffer()) {
-            if (param.host_alignment() > 0) {
-                oss << "param.buf_align." << ep << "=" << param.host_alignment() << "\n";
-            }
-            const Buffer<void> bound_buf = param.buffer();
-            for (int d = 0; d < param.dimensions(); ++d) {
-                auto mc = as_const_int(param.min_constraint(d));
-                auto ec = as_const_int(param.extent_constraint(d));
-                auto sc = as_const_int(param.stride_constraint(d));
-                auto me = as_const_int(param.min_constraint_estimate(d));
-                auto ee = as_const_int(param.extent_constraint_estimate(d));
-                if (!me && bound_buf.defined() && d < bound_buf.dimensions()) {
-                    me = bound_buf.dim(d).min();
-                }
-                if (!ee && bound_buf.defined() && d < bound_buf.dimensions()) {
-                    ee = bound_buf.dim(d).extent();
-                }
-                if (mc || ec || sc || me || ee) {
-                    oss << "param.buf_dim." << ep << "." << d << "="
-                        << (mc ? 1 : 0) << "," << (mc ? *mc : 0) << ","
-                        << (ec ? 1 : 0) << "," << (ec ? *ec : 0) << ","
-                        << (sc ? 1 : 0) << "," << (sc ? *sc : 0) << ","
-                        << (me ? 1 : 0) << "," << (me ? *me : 0) << ","
-                        << (ee ? 1 : 0) << "," << (ee ? *ee : 0) << "\n";
-                }
-            }
-            continue;
-        }
-
-        if (param.has_scalar_value()) {
-            if (auto enc = encode_const_expr(param.scalar_expr())) {
-                oss << "param.scalar_val." << ep << "=" << *enc << "\n";
-            }
-        }
-        if (auto enc = encode_const_expr(param.estimate())) {
-            oss << "param.scalar_est." << ep << "=" << *enc << "\n";
-        }
-        if (auto enc = encode_const_expr(param.min_value())) {
-            oss << "param.scalar_min." << ep << "=" << *enc << "\n";
-        }
-        if (auto enc = encode_const_expr(param.max_value())) {
-            oss << "param.scalar_max." << ep << "=" << *enc << "\n";
-        }
-    }
-}
-
-// Serializes a `pgas_worker_request_v1` payload for evaluating `candidate` inside `halide_profile_guided_worker`.
-std::string serialize_worker_request(const Target &target,
-                                     const HardwareProfile &hw,
-                                     const Options &options,
-                                     bool collect_profile_counters,
-                                     int isolated_subgraph_id,
-                                     const ScheduleTree &candidate,
-                                     const std::map<std::string, Parameter> &ext_params) {
-    std::ostringstream oss;
-    oss.imbue(std::locale::classic());
-    oss << std::setprecision(17);
-
-    const Target resolved_target = target.has_unknowns() ? get_host_target() : target;
-    oss << "pgas_worker_request_v1\n";
-    oss << "target=" << escape_line(resolved_target.to_string()) << "\n";
-    oss << "collect_profile_counters=" << (collect_profile_counters ? 1 : 0) << "\n";
-    oss << "isolated_subgraph_id=" << isolated_subgraph_id << "\n";
-
-    oss << "opt.tuning_json=" << escape_line(options.tuning.to_json()) << "\n";
-    oss << "opt.profile_runs=" << options.profile_runs << "\n";
-    oss << "opt.warmup_runs=" << options.warmup_runs << "\n";
-    oss << "opt.input_spec=" << escape_line(options.input_spec) << "\n";
-    oss << "opt.seed=" << options.seed << "\n";
-    oss << "opt.memory_limit_bytes=" << options.memory_limit_bytes << "\n";
-    oss << "opt.compile_specializations=" << (options.compile_specializations ? 1 : 0) << "\n";
-
-    oss << "hw_json=" << escape_line(hw.to_json()) << "\n";
-    oss << "candidate_tree=" << escape_line(candidate.to_json()) << "\n";
-    serialize_parameter_records(ext_params, oss);
-    return oss.str();
-}
-
-struct ScopedTempFile {
-    std::string path;
-
-    ScopedTempFile(const std::string &prefix, const std::string &suffix)
-        : path(file_make_temp(prefix, suffix)) {
-    }
-
-    ~ScopedTempFile() {
-        if (!path.empty()) {
-            std::error_code ec;
-            fs::remove(fs::path(path), ec);
-        }
-    }
-
-    ScopedTempFile(const ScopedTempFile &) = delete;
-    ScopedTempFile &operator=(const ScopedTempFile &) = delete;
-};
-
 void parse_func_metric_field(const std::string &key,
                              const std::string &val,
                              FuncProfileMetrics *func) {
     if (key == "func.func_name") {
         func->func_name = unescape_line(val);
-    } else if (key == "func.time_ns") {
-        func->time_ns = parse_double_val(val);
-    } else if (key == "func.memory_peak") {
-        func->memory_peak = parse_u64_val(val);
-    } else if (key == "func.stack_peak") {
-        func->stack_peak = parse_u64_val(val);
-    } else if (key == "func.memory_total") {
-        func->memory_total = parse_u64_val(val);
-    } else if (key == "func.num_allocs") {
-        func->num_allocs = parse_u64_val(val);
-    } else if (key == "func.avg_active_threads") {
-        func->avg_active_threads = parse_double_val(val, 1.0);
-    } else if (key == "func.parallel_loops") {
-        func->parallel_loops = parse_u64_val(val);
-    } else if (key == "func.parallel_tasks") {
-        func->parallel_tasks = parse_u64_val(val);
-    } else if (key == "func.points_required_at_root") {
-        func->points_required_at_root = parse_u64_val(val);
-    } else if (key == "func.points_computed") {
-        func->points_computed = parse_u64_val(val);
-    } else if (key == "func.scalar_loads") {
-        func->scalar_loads = parse_u64_val(val);
-    } else if (key == "func.vector_loads") {
-        func->vector_loads = parse_u64_val(val);
-    } else if (key == "func.gathers") {
-        func->gathers = parse_u64_val(val);
-    } else if (key == "func.bytes_loaded") {
-        func->bytes_loaded = parse_u64_val(val);
-    } else if (key == "func.scalar_stores") {
-        func->scalar_stores = parse_u64_val(val);
-    } else if (key == "func.vector_stores") {
-        func->vector_stores = parse_u64_val(val);
-    } else if (key == "func.scatters") {
-        func->scatters = parse_u64_val(val);
-    } else if (key == "func.bytes_stored") {
-        func->bytes_stored = parse_u64_val(val);
-    } else if (key == "func.realizations") {
-        func->realizations = parse_u64_val(val);
-    } else if (key == "func.productions") {
-        func->productions = parse_u64_val(val);
-    } else if (key == "func.points_required_at_realization") {
-        func->points_required_at_realization = parse_u64_val(val);
-    } else if (key == "func.points_required_at_production") {
-        func->points_required_at_production = parse_u64_val(val);
-    } else if (key == "func.points_required_inwards") {
-        func->points_required_inwards = parse_u64_val(val);
-    } else if (key == "func.productions_if_inwards") {
-        func->productions_if_inwards = parse_u64_val(val);
-    } else if (key == "func.device_copy_time_ns") {
-        func->device_copy_time_ns = parse_double_val(val);
-    } else if (key == "func.device_copy_bytes") {
-        func->device_copy_bytes = parse_u64_val(val);
+        return;
+    }
+    if (!starts_with(key, "func.")) {
+        return;
+    }
+    const std::string name = key.substr(5);
+    for (const FuncMetricField &field : kFuncMetricFields) {
+        if (name != field.key) {
+            continue;
+        }
+        if (field.real != nullptr) {
+            func->*field.real = parse_double_val(val, field.parse_fallback);
+        } else {
+            func->*field.count = parse_u64_val(val);
+        }
+        return;
     }
 }
 
@@ -1616,6 +1278,21 @@ bool finalize_runner_failure(RunnerJITUserContext &ctx, CandidateRunResult *resu
     return false;
 }
 
+// RunGen-style benchmarking samples for at most this multiple of its minimum time.
+constexpr double kCpuMaxTimeFactor = 2.0;
+constexpr double kGpuMaxTimeFactor = 4.0;
+// A GPU candidate faster than this launched no real work.
+constexpr double kMinGpuWallNs = 1000.0;
+// Profiled timing spans about `kProfiledTimingSec` in total, but each epoch at least
+// `kMinProfiledEpochSec` and at most `kMaxProfiledInnerIters` calls.
+constexpr double kProfiledTimingSec = 0.030;
+constexpr double kMinProfiledEpochSec = 0.006;
+constexpr int kMaxProfiledInnerIters = 150;
+constexpr int kMinProfilerSleepUs = 10;
+
+// Intermediate screening of CPU pipelines with at least this many Funcs skips specializations.
+constexpr size_t kMinFuncsToStripSpecializations = 10;
+
 // Clones or isolates `pipeline`, applies `candidate`, binds IO buffers, and JIT-compiles into `*exec_out`; returns false on bounds/OOM error.
 bool prepare_candidate_execution_pipeline(const Pipeline &pipeline,
                                           const ScheduleTree &candidate,
@@ -1672,9 +1349,10 @@ bool prepare_candidate_execution_pipeline(const Pipeline &pipeline,
     // Compile exactly what would be emitted: codegen-time tail canonicalization applies here.
     ScheduleTree run_tree = active_tree;
     promote_round_up_tails(run_tree, active_dag);
-    if (!options.compile_specializations && (base_target.has_gpu_feature() || active_dag.nodes.size() >= 10)) {
-        // Strip `.specialize()` branches during intermediate JIT tournament screening on GPU
-        // (`2x` `ptxas` savings) and >=10-node CPU pipelines; the final confirmation compiles them.
+    if (!options.compile_specializations &&
+        (base_target.has_gpu_feature() || active_dag.nodes.size() >= kMinFuncsToStripSpecializations)) {
+        // Strip `.specialize()` branches during intermediate screening on GPU (where they multiply
+        // `ptxas` time) and on large CPU pipelines; the final confirmation compiles them.
         for (FuncScheduleSpec &lfs : run_tree.funcs) {
             lfs.specializations.clear();
             lfs.param_guards.clear();
@@ -1787,97 +1465,77 @@ bool run_timed_epoch_loop(PreparedCandidateExecution &exec,
     return true;
 }
 
-// Runs warmup calibration and timed epochs (inside `ProfilerScope` when `collect_profile_counters` is true), populating `*result_out`.
-bool execute_calibrated_timing_epochs(PreparedCandidateExecution &exec,
-                                      const HardwareProfile &hw,
-                                      const Options &options,
-                                      bool collect_profile_counters,
-                                      CandidateRunResult *result_out) {
-    Realization output_realization(exec.io.output_buffers);
-    CacheScrubber scrubber(hw, options.tuning.search.llc_scrub_multiplier);
-
-    const int num_epochs = (std::max)(1, options.profile_runs);
-    const int num_warmups = (std::max)(0, options.warmup_runs);
-
-    if (!collect_profile_counters || !exec.run_target.has_feature(Target::Profile)) {
-        // Wall-clock ranking uses exactly the protocol of the ground truth (RunGen): Halide's
-        // adaptive benchmark loop over back-to-back calls, each followed by a device sync, sampled
-        // until the best and third-best samples agree within its accuracy bound. This also absorbs
-        // GPU clock ramp-up after idle compile gaps, which fixed-count epochs do not.
-        double t1_sec = 0.0;
-        if (!run_warmup_calibration(exec, output_realization, num_warmups, &t1_sec)) {
-            return finalize_runner_failure(exec.ctx, result_out);
-        }
-        Halide::Tools::BenchmarkConfig config;
-        const bool is_gpu = exec.run_target.has_gpu_feature();
-        config.min_time = is_gpu ? options.tuning.search.gpu_timing_min_sec :
-                                   options.tuning.search.timing_min_sec;
-        config.max_time = (is_gpu ? 4.0 : 2.0) * config.min_time;
-        bool run_ok = true;
-        const Halide::Tools::BenchmarkResult bench = Halide::Tools::benchmark(
-            [&]() {
-                if (!run_ok) {
-                    return;
-                }
-                exec.active_pipe.realize(&exec.ctx, output_realization, exec.run_target);
-                run_ok = !exec.ctx.had_error.load(std::memory_order_acquire) &&
-                         !exec.ctx.out_of_memory.load(std::memory_order_relaxed) &&
-                         sync_output_buffers(exec.io.output_buffers, exec.ctx);
-            },
-            config);
-        if (!run_ok) {
-            return finalize_runner_failure(exec.ctx, result_out);
-        }
-        const double min_wall_ns = bench.wall_time * 1e9;
-        if (exec.run_target.has_gpu_feature() && min_wall_ns < 1000.0) {
-            result_out->error_message = "Degenerate zero-launch GPU schedule";
-            return false;
-        }
-
-        result_out->wall_time_ns = min_wall_ns;
-        result_out->memory_peak_bytes = exec.ctx.peak_bytes.load(std::memory_order_relaxed);
-        result_out->succeeded = true;
-        return true;
+// Wall-clock timing without profiler counters.
+bool time_like_rungen(PreparedCandidateExecution &exec,
+                      Realization &output_realization,
+                      const Options &options,
+                      int num_warmups,
+                      CandidateRunResult *result_out) {
+    // Wall-clock ranking uses exactly the protocol of the ground truth (RunGen): Halide's
+    // adaptive benchmark loop over back-to-back calls, each followed by a device sync, sampled
+    // until the best and third-best samples agree within its accuracy bound. This also absorbs
+    // GPU clock ramp-up after idle compile gaps, which fixed-count epochs do not.
+    double t1_sec = 0.0;
+    if (!run_warmup_calibration(exec, output_realization, num_warmups, &t1_sec)) {
+        return finalize_runner_failure(exec.ctx, result_out);
+    }
+    Halide::Tools::BenchmarkConfig config;
+    const bool is_gpu = exec.run_target.has_gpu_feature();
+    config.min_time = is_gpu ? options.tuning.search.gpu_timing_min_sec :
+                               options.tuning.search.timing_min_sec;
+    config.max_time = (is_gpu ? kGpuMaxTimeFactor : kCpuMaxTimeFactor) * config.min_time;
+    bool run_ok = true;
+    const Halide::Tools::BenchmarkResult bench = Halide::Tools::benchmark(
+        [&]() {
+            if (!run_ok) {
+                return;
+            }
+            exec.active_pipe.realize(&exec.ctx, output_realization, exec.run_target);
+            run_ok = !exec.ctx.had_error.load(std::memory_order_acquire) &&
+                     !exec.ctx.out_of_memory.load(std::memory_order_relaxed) &&
+                     sync_output_buffers(exec.io.output_buffers, exec.ctx);
+        },
+        config);
+    if (!run_ok) {
+        return finalize_runner_failure(exec.ctx, result_out);
+    }
+    const double min_wall_ns = bench.wall_time * 1e9;
+    if (exec.run_target.has_gpu_feature() && min_wall_ns < kMinGpuWallNs) {
+        result_out->error_message = "Degenerate zero-launch GPU schedule";
+        return false;
     }
 
-    using GetStateFn = halide_profiler_state *(*)();
-    using LockFn = void (*)(halide_profiler_state *);
-    using ResetFn = void (*)();
+    result_out->wall_time_ns = min_wall_ns;
+    result_out->memory_peak_bytes = exec.ctx.peak_bytes.load(std::memory_order_relaxed);
+    result_out->succeeded = true;
+    return true;
+}
 
-    auto get_state = reinterpret_cast<GetStateFn>(
-        JITSharedRuntime::find_symbol(exec.run_target, "halide_profiler_get_state"));
-    auto lock_state = reinterpret_cast<LockFn>(
-        JITSharedRuntime::find_symbol(exec.run_target, "halide_profiler_lock"));
-    auto unlock_state = reinterpret_cast<LockFn>(
-        JITSharedRuntime::find_symbol(exec.run_target, "halide_profiler_unlock"));
-    auto reset_profiler = reinterpret_cast<ResetFn>(
-        JITSharedRuntime::find_symbol(exec.run_target, "halide_profiler_reset"));
-
-    const int sleep_us = (std::max)(10, options.tuning.search.profiler_sleep_us);
-    halide_profiler_state *prof_state = get_state ? get_state() : nullptr;
-    ScopedProfilerSleepTime sleep_guard(prof_state, lock_state, unlock_state, sleep_us);
+// Warmup, then `num_epochs` timed epochs inside a `ProfilerScope` that collects the per-Func
+// counters.
+bool time_with_profiler(PreparedCandidateExecution &exec,
+                        Realization &output_realization,
+                        CacheScrubber &scrubber,
+                        const Options &options,
+                        int num_epochs,
+                        int num_warmups,
+                        CandidateRunResult *result_out) {
+    const JitProfilerRuntime profiler(exec.run_target);
+    const int sleep_us = (std::max)(kMinProfilerSleepUs, options.tuning.search.profiler_sleep_us);
+    ScopedProfilerSleepTime sleep_guard(profiler, sleep_us);
 
     double t1_sec = 0.0;
     const bool warmup_ok = run_warmup_calibration(exec, output_realization, num_warmups, &t1_sec);
-    if (prof_state && prof_state->instances != nullptr) {
-        if (lock_state && unlock_state) {
-            lock_state(prof_state);
-            prof_state->instances = nullptr;
-            unlock_state(prof_state);
-        } else {
-            prof_state->instances = nullptr;
-        }
-    }
+    profiler.clear_instances();
     if (!warmup_ok) {
         return finalize_runner_failure(exec.ctx, result_out);
     }
 
-    const double per_epoch_prof_sec = (std::max)(0.006, 0.030 / static_cast<double>(num_epochs));
-    const int inner_iters = compute_calibrated_inner_iters(t1_sec, per_epoch_prof_sec, 150);
+    const double per_epoch_prof_sec =
+        (std::max)(kMinProfiledEpochSec, kProfiledTimingSec / static_cast<double>(num_epochs));
+    const int inner_iters = compute_calibrated_inner_iters(t1_sec, per_epoch_prof_sec, kMaxProfiledInnerIters);
 
-    if (reset_profiler) {
-        reset_profiler();
-    }
+    profiler.reset();
     sleep_guard.enforce(sleep_us);
     scrubber.scrub();
 
@@ -1904,78 +1562,25 @@ bool execute_calibrated_timing_epochs(PreparedCandidateExecution &exec,
     return true;
 }
 
-// Evaluates `candidates` sequentially in process, re-inferring shared input bounds if any candidate halo overflows.
-void evaluate_batch_in_process(const Pipeline &pipeline,
-                               const std::vector<ScheduleTree> &candidates,
-                               const FuncGraphInfo &dag,
-                               const Target &target,
-                               const HardwareProfile &hw,
-                               const Options &options,
-                               bool collect_profile_counters,
-                               int isolated_subgraph_id,
-                               BudgetTimer &batch_timer,
-                               std::vector<CandidateRunResult> *results) {
-    ScopedParameterBindings shared_guard(pipeline);
-    const bool share_full_inputs = (isolated_subgraph_id < 0);
+// Runs warmup calibration and timed epochs (inside `ProfilerScope` when `collect_profile_counters` is true), populating `*result_out`.
+bool execute_calibrated_timing_epochs(PreparedCandidateExecution &exec,
+                                      const HardwareProfile &hw,
+                                      const Options &options,
+                                      bool collect_profile_counters,
+                                      CandidateRunResult *result_out) {
+    Realization output_realization(exec.io.output_buffers);
+    CacheScrubber scrubber(hw, options.tuning.search.llc_scrub_multiplier);
 
-    for (size_t i = 0; i < candidates.size(); ++i) {
-        if (batch_timer.expired(0.15)) {
-            (*results)[i].succeeded = false;
-            (*results)[i].timed_out = true;
-            (*results)[i].budget_skipped = true;
-            (*results)[i].error_message = "Batch budget expired";
-            continue;
-        }
-        (*results)[i] = evaluate_candidate_in_process(
-            pipeline, candidates[i], dag, target, hw, options,
-            collect_profile_counters, isolated_subgraph_id,
-            /*reuse_bound_inputs=*/share_full_inputs);
-        if (!(*results)[i].succeeded && share_full_inputs &&
-            (contains_case_insensitive((*results)[i].error_message, "before the min") ||
-             contains_case_insensitive((*results)[i].error_message, "beyond the min") ||
-             contains_case_insensitive((*results)[i].error_message, "beyond the max"))) {
-            shared_guard.restore();
-            shared_guard = ScopedParameterBindings(pipeline);
-            (*results)[i] = evaluate_candidate_in_process(
-                pipeline, candidates[i], dag, target, hw, options,
-                collect_profile_counters, isolated_subgraph_id,
-                /*reuse_bound_inputs=*/true);
-        }
-    }
-}
+    const int num_epochs = (std::max)(1, options.profile_runs);
+    const int num_warmups = (std::max)(0, options.warmup_runs);
 
-// Evaluates `candidates` sequentially through `options.exec_hook` under `batch_timer`.
-void evaluate_batch_via_remote_hook(const Pipeline &pipeline,
-                                    const std::vector<ScheduleTree> &candidates,
-                                    const Target &target,
-                                    const Options &options,
-                                    bool collect_profile_counters,
-                                    BudgetTimer &batch_timer,
-                                    std::vector<CandidateRunResult> *results) {
-    for (size_t i = 0; i < candidates.size(); ++i) {
-        if (batch_timer.expired(0.2)) {
-            (*results)[i].timed_out = true;
-            (*results)[i].budget_skipped = true;
-            (*results)[i].error_message = "Batch budget expired";
-            continue;
-        }
-        (*results)[i] = evaluate_candidate_via_remote_hook(
-            pipeline, candidates[i], target, options,
-            collect_profile_counters, batch_timer.remaining_sec());
+    if (!collect_profile_counters || !exec.run_target.has_feature(Target::Profile)) {
+        return time_like_rungen(exec, output_realization, options, num_warmups, result_out);
     }
+    return time_with_profiler(exec, output_realization, scrubber, options, num_epochs, num_warmups, result_out);
 }
 
 }  // namespace
-
-int effective_compile_workers(const Options &options, const HardwareProfile &hw, const Target &target) {
-    const int phys_cores = hw.core_topology.performance_cores > 0 ? hw.core_topology.performance_cores : 4;
-    const int cap = (std::max)(1, phys_cores / 2);
-    const int requested = options.tuning.search.parallel_compile_workers;
-    if (requested <= 0) {
-        return target.has_gpu_feature() ? cap : (std::max)(1, phys_cores / 4);
-    }
-    return (std::min)(requested, cap);
-}
 
 // -----------------------------------------------------------------------------
 // CandidateRunResult serialization & deserialization
@@ -2003,32 +1608,15 @@ std::string CandidateRunResult::serialize_text() const {
         const std::string &fname = m.func_name.empty() ? key : m.func_name;
         oss << "func.begin=" << escape_line(key) << "\n";
         oss << "func.func_name=" << escape_line(fname) << "\n";
-        oss << "func.time_ns=" << m.time_ns << "\n";
-        oss << "func.memory_peak=" << m.memory_peak << "\n";
-        oss << "func.stack_peak=" << m.stack_peak << "\n";
-        oss << "func.memory_total=" << m.memory_total << "\n";
-        oss << "func.num_allocs=" << m.num_allocs << "\n";
-        oss << "func.avg_active_threads=" << m.avg_active_threads << "\n";
-        oss << "func.parallel_loops=" << m.parallel_loops << "\n";
-        oss << "func.parallel_tasks=" << m.parallel_tasks << "\n";
-        oss << "func.points_required_at_root=" << m.points_required_at_root << "\n";
-        oss << "func.points_computed=" << m.points_computed << "\n";
-        oss << "func.scalar_loads=" << m.scalar_loads << "\n";
-        oss << "func.vector_loads=" << m.vector_loads << "\n";
-        oss << "func.gathers=" << m.gathers << "\n";
-        oss << "func.bytes_loaded=" << m.bytes_loaded << "\n";
-        oss << "func.scalar_stores=" << m.scalar_stores << "\n";
-        oss << "func.vector_stores=" << m.vector_stores << "\n";
-        oss << "func.scatters=" << m.scatters << "\n";
-        oss << "func.bytes_stored=" << m.bytes_stored << "\n";
-        oss << "func.realizations=" << m.realizations << "\n";
-        oss << "func.productions=" << m.productions << "\n";
-        oss << "func.points_required_at_realization=" << m.points_required_at_realization << "\n";
-        oss << "func.points_required_at_production=" << m.points_required_at_production << "\n";
-        oss << "func.points_required_inwards=" << m.points_required_inwards << "\n";
-        oss << "func.productions_if_inwards=" << m.productions_if_inwards << "\n";
-        oss << "func.device_copy_time_ns=" << m.device_copy_time_ns << "\n";
-        oss << "func.device_copy_bytes=" << m.device_copy_bytes << "\n";
+        for (const FuncMetricField &field : kFuncMetricFields) {
+            oss << "func." << field.key << "=";
+            if (field.real != nullptr) {
+                oss << m.*field.real;
+            } else {
+                oss << m.*field.count;
+            }
+            oss << "\n";
+        }
         oss << "func.end\n";
     }
 
@@ -2136,18 +1724,11 @@ CandidateRunResult evaluate_candidate_in_process(
                 if (!active) {
                     return;
                 }
-                using GetStateFn = halide_profiler_state *(*)();
-                if (auto gs = reinterpret_cast<GetStateFn>(
-                        JITSharedRuntime::find_symbol(run_target, "halide_profiler_get_state"))) {
-                    if (halide_profiler_state *st = gs()) {
-                        st->instances = nullptr;
-                    }
+                const JitProfilerRuntime profiler(run_target);
+                if (halide_profiler_state *st = profiler.state()) {
+                    st->instances = nullptr;
                 }
-                using ResetFn = void (*)();
-                if (auto fn = reinterpret_cast<ResetFn>(
-                        JITSharedRuntime::find_symbol(run_target, "halide_profiler_reset"))) {
-                    fn();
-                }
+                profiler.reset();
             }
         } profiler_cleanup;
 
@@ -2186,165 +1767,6 @@ CandidateRunResult evaluate_candidate_in_process(
         result.out_of_memory = is_oom_error_text(result.error_message);
         return result;
     }
-}
-
-// -----------------------------------------------------------------------------
-// Top-level candidate evaluation dispatchers (RemoteHook / Worker / InProcess)
-// -----------------------------------------------------------------------------
-
-CandidateRunResult evaluate_candidate(const Pipeline &pipeline,
-                                      const ScheduleTree &candidate,
-                                      const FuncGraphInfo &dag,
-                                      const Target &target,
-                                      const HardwareProfile &hw,
-                                      const Options &options,
-                                      bool collect_profile_counters,
-                                      double timeout_sec,
-                                      int isolated_subgraph_id) {
-    return evaluate_candidates_batch(pipeline, {candidate}, dag, target, hw, options,
-                                     collect_profile_counters, timeout_sec, isolated_subgraph_id)[0];
-}
-
-std::vector<CandidateRunResult> evaluate_candidates_batch(
-    const Pipeline &pipeline,
-    const std::vector<ScheduleTree> &candidates,
-    const FuncGraphInfo &dag,
-    const Target &target,
-    const HardwareProfile &hw,
-    const Options &options,
-    bool collect_profile_counters,
-    double total_timeout_sec,
-    int isolated_subgraph_id,
-    bool enforce_batch_hard_cap) {
-    std::vector<CandidateRunResult> results(candidates.size());
-    if (candidates.empty()) {
-        return results;
-    }
-
-    BudgetTimer batch_timer((std::max)(0.5, total_timeout_sec));
-
-    if (!options.exec_hook.empty()) {
-        evaluate_batch_via_remote_hook(
-            pipeline, candidates, target, options,
-            collect_profile_counters, batch_timer, &results);
-        return results;
-    }
-
-    if (options.sandbox_mode == SandboxMode::InProcess) {
-        evaluate_batch_in_process(
-            pipeline, candidates, dag, target, hw, options,
-            collect_profile_counters, isolated_subgraph_id, batch_timer, &results);
-        return results;
-    }
-
-    std::string jit_reason;
-    if (!can_host_jit_execute(target, &jit_reason)) {
-        for (auto &r : results) {
-            r.error_message = jit_reason;
-        }
-        return results;
-    }
-
-    const std::string worker_bin = locate_worker_executable(options);
-    if (worker_bin.empty()) {
-        evaluate_batch_in_process(
-            pipeline, candidates, dag, target, hw, options,
-            collect_profile_counters, isolated_subgraph_id, batch_timer, &results);
-        return results;
-    }
-
-    try {
-        Pipeline iso_pipe;
-        FuncGraphInfo iso_dag;
-        std::vector<ImageParam> iso_boundary_params;
-        std::map<std::string, std::string> iso_stand_in_to_orig;
-        std::vector<ScheduleTree> iso_candidates;
-        int eff_iso_id = isolated_subgraph_id;
-
-        if (isolated_subgraph_id >= 0 && options.tuning.search.enable_isolated_subgraph_eval) {
-            Target clean_tgt = (target.has_unknowns() ? get_host_target() : target)
-                                   .without_feature(Target::NoRuntime)
-                                   .without_feature(Target::Profile);
-            Pipeline cloned_src = clone_unscheduled_pipeline(pipeline);
-            ScheduleTree dummy_sub_tree;
-            if (try_build_isolated_subpipeline(
-                    cloned_src, dag, candidates[0], isolated_subgraph_id, clean_tgt, hw, options.tuning,
-                    &iso_pipe, &iso_dag, &dummy_sub_tree, &iso_boundary_params, &iso_stand_in_to_orig)) {
-                iso_candidates.reserve(candidates.size());
-                bool all_remapped = true;
-                for (const ScheduleTree &c_tree : candidates) {
-                    ScheduleTree mapped;
-                    if (!remap_candidate_to_isolated_subgraph(iso_dag, iso_stand_in_to_orig, c_tree, &mapped)) {
-                        aslog(2) << "ProfileGuided [Iso]: remap failed for subgraph " << isolated_subgraph_id << "\n";
-                        all_remapped = false;
-                        break;
-                    }
-                    iso_candidates.push_back(std::move(mapped));
-                }
-                if (all_remapped) {
-                    eff_iso_id = -1;
-                } else {
-                    iso_candidates.clear();
-                }
-            } else {
-                aslog(2) << "ProfileGuided [Iso]: try_build_isolated_subpipeline failed for subgraph "
-                         << isolated_subgraph_id << "\n";
-            }
-        }
-
-        const Pipeline &serial_pipe = iso_candidates.empty() ? pipeline : iso_pipe;
-        const std::vector<ScheduleTree> &active_cands = iso_candidates.empty() ? candidates : iso_candidates;
-
-        ScopedTempFile hlpipe_file("pgas_bpipe_", ".hlpipe");
-        std::map<std::string, Parameter> ext_params;
-        Halide::serialize_pipeline(serial_pipe, hlpipe_file.path, ext_params);
-
-        WorkerPoolBatch batch;
-        batch.hlpipe_path = hlpipe_file.path;
-        batch.requests.reserve(active_cands.size());
-        for (const ScheduleTree &cand : active_cands) {
-            batch.requests.push_back(serialize_worker_request(
-                target, hw, options, collect_profile_counters, eff_iso_id, cand, ext_params));
-        }
-        {
-            std::string identity;
-            try_read_text_file(hlpipe_file.path, &identity);
-            std::ostringstream records;
-            serialize_parameter_records(ext_params, records);
-            identity += records.str() + target.to_string() + hw.to_json();
-            batch.pipeline_key = std::hash<std::string>{}(identity) | 1;  // 0 means "nothing loaded"
-        }
-
-        // Compile up to half the physical cores' worth of candidates at once; each worker is
-        // single-threaded while compiling, and timing never overlaps compilation.
-        WorkerPoolConfig pool_config;
-        pool_config.worker_bin = worker_bin;
-        pool_config.num_workers = effective_compile_workers(options, hw, target);
-        pool_config.memory_limit_bytes = options.memory_limit_bytes;
-        pool_config.exec_timeout_sec = options.tuning.search.worker_per_cand_max_sec;
-
-        std::optional<std::vector<CandidateRunResult>> pooled =
-            evaluate_on_worker_pool(pool_config, batch, batch_timer.remaining_sec(), enforce_batch_hard_cap);
-        if (pooled.has_value()) {
-            return std::move(*pooled);
-        }
-        aslog(1) << "ProfileGuided: could not start halide_profile_guided_worker; evaluating in process.\n";
-        evaluate_batch_in_process(
-            pipeline, candidates, dag, target, hw, options,
-            collect_profile_counters, isolated_subgraph_id, batch_timer, &results);
-        return results;
-    } catch (const Halide::Error &e) {
-        // Includes serialize_pipeline() failing in WITH_SERIALIZATION=OFF builds.
-        aslog(1) << "ProfileGuided: worker batch setup failed (" << e.what() << "); evaluating in process.\n";
-    } catch (const std::exception &e) {
-        aslog(1) << "ProfileGuided: worker batch setup failed (" << e.what() << "); evaluating in process.\n";
-    } catch (...) {
-        aslog(1) << "ProfileGuided: worker batch setup failed (unknown exception); evaluating in process.\n";
-    }
-    evaluate_batch_in_process(
-        pipeline, candidates, dag, target, hw, options,
-        collect_profile_counters, isolated_subgraph_id, batch_timer, &results);
-    return results;
 }
 
 }  // namespace ProfileGuided

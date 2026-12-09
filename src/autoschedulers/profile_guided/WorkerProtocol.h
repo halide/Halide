@@ -23,6 +23,12 @@ namespace ProfileGuided {
 //   worker -> pool   LOADED <key> / LOADFAIL <key> (payload: error)
 //                    READY <id>    compiled; blocked until GO or SKIP
 //                    RESULT <id>   payload: CandidateRunResult::serialize_text()
+// Exit status of a worker whose memory watchdog tripped; the pool reports it as out of memory.
+constexpr int kWorkerOomExitStatus = 78;
+
+// Memory a worker may use beyond `memory_limit_bytes` for JIT compilation and runtime state.
+constexpr uint64_t kJitHeadroomBytes = 512ULL << 20;
+
 struct WorkerFrame {
     std::string command;
     uint64_t id = 0;

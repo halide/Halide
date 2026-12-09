@@ -26,6 +26,7 @@
 #include "Tactics.h"
 #include "TuningConfig.h"
 #include "WorkerProtocol.h"
+#include "WorkerRequest.h"
 
 #include "analytical_seed.h"
 #include "golden_fixtures.h"
@@ -801,6 +802,60 @@ std::vector<std::string> check_schedule_tree_round_trip() {
     return failures;
 }
 
+std::vector<std::string> check_worker_request_round_trip() {
+    std::vector<std::string> failures;
+
+    // Parameter metadata travels as `param.*` records; applying them to fresh Parameters must
+    // reproduce the same records.
+    ImageParam input(UInt(16), 2, "in\tput");
+    input.dim(0).set_bounds(0, 640).set_stride(1);
+    input.dim(1).set_estimate(-2, 480);
+    input.set_host_alignment(64);
+    Param<float> gain("gain", 1.5f, 0.0f, 4.0f);
+    gain.set_estimate(2.25f);
+    Param<int16_t> offset("offset");
+    offset.set(-7);
+    Param<bool> flag("flag");
+    flag.set(true);
+    std::map<std::string, Parameter> params;
+    for (const Parameter &p : {input.parameter(), gain.parameter(), offset.parameter(), flag.parameter()}) {
+        params.emplace(p.name(), p);
+    }
+    const std::string records = encode_parameter_records(params);
+    std::map<std::string, Parameter> fresh;
+    for (const auto &[name, p] : params) {
+        fresh.emplace(name, Parameter(p.type(), p.is_buffer(), p.dimensions(), name));
+    }
+    apply_parameter_records(records, fresh);
+    if (encode_parameter_records(fresh) != records) {
+        failures.push_back("Worker parameter records do not round trip:\n" + records);
+    }
+
+    WorkerRequest req;
+    req.target = Target("x86-64-linux-avx2-sse41");
+    req.hw = HardwareProfile::parse_json(read_file(fs::path(PGAS_GOLDEN_DIR) / "hw" / "x86_64_linux_avx2.json"));
+    req.options.profile_runs = 7;
+    req.options.warmup_runs = 0;
+    req.options.input_spec = "random:42\nwith\\escapes";
+    req.options.seed = 99;
+    req.options.memory_limit_bytes = 1ULL << 34;
+    req.options.compile_specializations = true;
+    req.options.tuning.search.parallel_compile_workers = 3;
+    req.collect_profile_counters = true;
+    req.isolated_subgraph_id = 2;
+    req.candidate = TreeFuzzer(7).tree();
+    req.param_records = records;
+    const std::string text = encode_worker_request(req);
+    const WorkerRequest parsed = parse_worker_request(text);
+    if (encode_worker_request(parsed) != text) {
+        failures.push_back("WorkerRequest encode/parse round trip is lossy");
+    }
+    if (parsed.options.sandbox_mode != SandboxMode::InProcess) {
+        failures.push_back("Parsed WorkerRequest must run in process");
+    }
+    return failures;
+}
+
 std::vector<std::string> check_worker_protocol_round_trip() {
     std::vector<std::string> failures;
 
@@ -1098,6 +1153,7 @@ int main(int argc, char **argv) {
     run_invariant("default_config", check_default_config);
     run_invariant("schedule_tree_round_trip", check_schedule_tree_round_trip);
     run_invariant("worker_protocol_round_trip", check_worker_protocol_round_trip);
+    run_invariant("worker_request_round_trip", check_worker_request_round_trip);
 
     // 2. Per-target HardwareModel dumps.
     const auto &targets = pgas_golden::all_targets();
