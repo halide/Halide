@@ -1167,56 +1167,40 @@ void CodeGen_D3D12Compute_Dev::CodeGen_D3D12Compute_C::visit(const Store *op) {
                 return Expr();
             };
             Expr rhs;
+            const char *intrinsic = nullptr;
             if (const Min *mn = op->value.as<Min>()) {
-                if ((rhs = detect_rhs(mn->a, mn->b)).defined()) {
-                    stream << get_indent() << "InterlockedMin(" << dest << ", "
-                           << print_expr(rhs) << ");\n";
-                    cache.clear();
-                    return;
+                rhs = detect_rhs(mn->a, mn->b);
+                intrinsic = "InterlockedMin";
+            } else if (const Max *mx = op->value.as<Max>()) {
+                rhs = detect_rhs(mx->a, mx->b);
+                intrinsic = "InterlockedMax";
+            } else if (const Call *c = op->value.as<Call>(); c && c->args.size() == 2) {
+                if (c->is_intrinsic(Call::bitwise_and)) {
+                    intrinsic = "InterlockedAnd";
+                } else if (c->is_intrinsic(Call::bitwise_or)) {
+                    intrinsic = "InterlockedOr";
+                } else if (c->is_intrinsic(Call::bitwise_xor)) {
+                    intrinsic = "InterlockedXor";
+                }
+                if (intrinsic) {
+                    rhs = detect_rhs(c->args[0], c->args[1]);
                 }
             }
-            if (const Max *mx = op->value.as<Max>()) {
-                if ((rhs = detect_rhs(mx->a, mx->b)).defined()) {
-                    stream << get_indent() << "InterlockedMax(" << dest << ", "
-                           << print_expr(rhs) << ");\n";
-                    cache.clear();
-                    return;
-                }
-            }
-            if (const Call *c = op->value.as<Call>()) {
-                if (c->is_intrinsic(Call::bitwise_and) && c->args.size() == 2) {
-                    if ((rhs = detect_rhs(c->args[0], c->args[1])).defined()) {
-                        stream << get_indent() << "InterlockedAnd(" << dest << ", "
-                               << print_expr(rhs) << ");\n";
-                        cache.clear();
-                        return;
-                    }
-                }
-                if (c->is_intrinsic(Call::bitwise_or) && c->args.size() == 2) {
-                    if ((rhs = detect_rhs(c->args[0], c->args[1])).defined()) {
-                        stream << get_indent() << "InterlockedOr(" << dest << ", "
-                               << print_expr(rhs) << ");\n";
-                        cache.clear();
-                        return;
-                    }
-                }
-                if (c->is_intrinsic(Call::bitwise_xor) && c->args.size() == 2) {
-                    if ((rhs = detect_rhs(c->args[0], c->args[1])).defined()) {
-                        stream << get_indent() << "InterlockedXor(" << dest << ", "
-                               << print_expr(rhs) << ");\n";
-                        cache.clear();
-                        return;
-                    }
-                }
+            if (rhs.defined()) {
+                string rhs_str = print_expr(rhs);
+                stream << get_indent() << intrinsic << "(" << dest << ", " << rhs_str << ");\n";
+                cache.clear();
+                return;
             }
             // Generic integer atomic: use InterlockedExchange for plain assignment,
             // or fall back to a compare-and-swap loop for other patterns.
             if (!expr_uses_var(op->value, op->name)) {
                 // Value is independent of current buffer contents: plain atomic exchange.
+                string value_str = print_expr(op->value);
                 string old_var = unique_name("_halide_atom_old");
                 stream << get_indent() << print_type(t) << " " << old_var << ";\n";
                 stream << get_indent() << "InterlockedExchange(" << dest << ", "
-                       << print_expr(op->value) << ", " << old_var << ");\n";
+                       << value_str << ", " << old_var << ");\n";
             } else {
                 // CAS loop for unrecognised integer RMW.
                 string old_var = unique_name("_halide_atom_old");
@@ -1228,7 +1212,8 @@ void CodeGen_D3D12Compute_Dev::CodeGen_D3D12Compute_C::visit(const Store *op) {
                 indent += 2;
                 stream << get_indent() << old_var << " = " << dest << ";\n";
                 cache.clear();
-                stream << get_indent() << new_var << " = " << print_expr(op->value) << ";\n";
+                string value_str = print_expr(op->value);
+                stream << get_indent() << new_var << " = " << value_str << ";\n";
                 stream << get_indent() << "InterlockedCompareExchange("
                        << dest << ", " << old_var << ", " << new_var << ", " << old_var << ");\n";
                 indent -= 2;

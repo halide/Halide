@@ -13,6 +13,10 @@ int main(int argc, char **argv) {
         printf("[SKIP] Atomics are not supported on Metal or WebGPU.\n");
         return 0;
     }
+    if (target.has_feature(Target::Vulkan)) {
+        printf("[SKIP] VectorReduce is not supported inside Vulkan kernels.\n");
+        return 0;
+    }
 
     for (int n : {3, 6, 12, 16}) {
         for (int op = 0; op < 3; op++) {

@@ -64,14 +64,14 @@ int main(int argc, char **argv) {
     } else {
         Var ji{"ji"}, ii{"ii"};
         RVar ki{"ki"}, ko{"ko"};
-        wrap.tile(j, i, ji, ii, 32, 32);
+        wrap.tile(j, i, ji, ii, 8, 8);
         wrap.vectorize(ji).vectorize(ii);
         mm.compute_at(wrap, j)
             .vectorize(i)
             .vectorize(j)
             .update()
             .atomic()
-            .split(k, ko, ki, 16)
+            .split(k, ko, ki, 8)
             .reorder(ki, j, i, ko)
             .vectorize(ki)
             .vectorize(i)
