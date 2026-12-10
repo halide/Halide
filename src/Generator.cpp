@@ -1022,6 +1022,13 @@ void add_llvm_args_key_field(CacheKeyBuilder &b) {
     b.add(get_env_variable("HL_LLVM_ARGS"));
 }
 
+// Deployment target environment variables act as a fallback when min_os_version
+// is not explicitly set on an Apple Target, affecting the emitted Mach-O
+// LC_BUILD_VERSION load command.
+void add_target_env_key_fields(CacheKeyBuilder &b, const Target &target) {
+    b.add(resolve_requested_min_os_version(target).to_string());
+}
+
 // Mix the invocation-wide (target-independent) inputs that affect codegen
 // into a fresh key builder: the compiler identity plus names, build mode,
 // requested output types, and the canonical generator-param settings.
@@ -1190,6 +1197,7 @@ void execute_generator(const ExecuteGeneratorArgs &args_in) {
                 b.add(compiler_id);
                 add_llvm_args_key_field(b);
                 b.add(gcd_target.to_string());
+                add_target_env_key_fields(b, gcd_target);
                 for (OutputFileType t : args.output_types) {
                     b.add(std::to_string((int)t));
                 }
@@ -1262,6 +1270,7 @@ void execute_generator(const ExecuteGeneratorArgs &args_in) {
                     for (size_t i = 0; i < args.targets.size(); ++i) {
                         const Target &target = args.targets[i];
                         b.add(target.to_string());
+                        add_target_env_key_fields(b, target);
                         b.add(i < args.suffixes.size() ? args.suffixes[i] : std::string{});
                         std::vector<uint8_t> data;
                         if (!serialize_pipeline_for_key(generator_factory, target, data)) {
