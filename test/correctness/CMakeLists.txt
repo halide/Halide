@@ -500,6 +500,7 @@ tests(
     skip_stages_cse_bug.cpp
     skip_stages_external_array_functions.cpp
     skip_stages_memoize.cpp
+    slide_directive.cpp
     sliding_backwards.cpp
     sliding_over_guard_with_if.cpp
     sliding_reduction.cpp
@@ -811,6 +812,7 @@ set_target_properties(
     correctness_skip_stages
     correctness_skip_stages_cse_bug
     correctness_skip_stages_external_array_functions
+    correctness_slide_directive
     correctness_sliding_backwards
     correctness_sliding_over_guard_with_if
     correctness_sliding_reduction
