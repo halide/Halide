@@ -17,6 +17,13 @@ namespace {
 class FlattenRamps : public IRMutator {
     using IRMutator::visit;
 
+    Stmt visit(const For *op) override {
+        if (op->device_api == DeviceAPI::CUDATileIR) {
+            return op;
+        }
+        return IRMutator::visit(op);
+    }
+
     Expr visit(const Ramp *op) override {
         if (op->base.type().is_vector()) {
             if (MultiRamp mr;

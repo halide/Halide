@@ -12,6 +12,8 @@
 namespace Halide {
 namespace Internal {
 
+struct Allocate;
+
 /** An allocation in MemoryType::Register outside the loops over GPU threads
  * describes storage that is private to a thread, so what looks like one
  * allocation of many elements is really a handful of registers held by each
@@ -27,8 +29,18 @@ namespace Internal {
  * a user error.
  *
  * Must run after the loops over threads have been fused, so that there is one
- * loop nest for the allocation to move inside of. */
+ * loop nest for the allocation to move inside of.
+ *
+ * In a CUDA Tile IR kernel the loops over threads have already become vectors,
+ * so the accesses are checked and given their registers in the same way, but
+ * the allocation stays where it is. RemapCUDATileIRLoops leaves only the
+ * allocations for which holds_thread_registers was true in Register memory. */
 Stmt promote_gpu_registers(const Stmt &s);
+
+/** Whether an allocation, inside the loops over GPU threads or not according
+ * to in_threads, is one that promote_gpu_registers gives per-thread registers
+ * to. */
+bool holds_thread_registers(const Allocate *op, bool in_threads);
 
 }  // namespace Internal
 }  // namespace Halide

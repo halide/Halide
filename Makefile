@@ -481,6 +481,7 @@ SOURCE_FILES = \
   CodeGen_PTX_Dev.cpp \
   CodeGen_PyTorch.cpp \
   CodeGen_RISCV.cpp \
+  CodeGen_TileIR_Dev.cpp \
   CodeGen_Vulkan_Dev.cpp \
   CodeGen_WebAssembly.cpp \
   CodeGen_WebGPU_Dev.cpp \
@@ -577,6 +578,7 @@ SOURCE_FILES = \
   RebaseLoopsToZero.cpp \
   Reduction.cpp \
   RegionCosts.cpp \
+  RemapCUDATileIRLoops.cpp \
   RemoveDeadAllocations.cpp \
   RemoveExternLoops.cpp \
   RemoveUndef.cpp \
@@ -622,6 +624,7 @@ SOURCE_FILES = \
   Substitute.cpp \
   Target.cpp \
   TargetQueryOps.cpp \
+  TileIR.cpp \
   Tracing.cpp \
   TrimNoOps.cpp \
   Tuple.cpp \

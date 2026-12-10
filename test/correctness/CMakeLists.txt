@@ -260,6 +260,8 @@ tests(
     gpu_f16_intrinsics.cpp
     gpu_free_sync.cpp
     gpu_give_input_buffers_device_allocations.cpp
+    gpu_half_constants.cpp
+    gpu_integer_matmul.cpp
     gpu_jit_explicit_copy_to_device.cpp
     gpu_lanes_reduction.cpp
     gpu_lanes_reduction_codegen.cpp
@@ -267,6 +269,7 @@ tests(
     gpu_many_kernels.cpp
     gpu_max_registers.cpp
     gpu_metal_completion_handler_error_check.cpp
+    gpu_min_resident_blocks.cpp
     gpu_mixed_dimensionality.cpp
     gpu_mixed_shared_mem_types.cpp
     gpu_multi_kernel.cpp
@@ -295,7 +298,9 @@ tests(
     gpu_transpose.cpp
     gpu_vectorize.cpp
     gpu_vectorize_3_lanes.cpp
+    gpu_vectorized_atomics.cpp
     gpu_vectorized_shared_memory.cpp
+    gpu_vectorized_total_reduction.cpp
     growing_stack.cpp
     half_native_interleave.cpp
     halide_buffer.cpp
@@ -556,6 +561,7 @@ tests(
     target.cpp
     target_query.cpp
     thread_id_outside_block_id.cpp
+    tile_ir_matmul.cpp
     tiled_matmul_errors.cpp
     too_many_args.cpp
     tracing.cpp

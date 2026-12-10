@@ -20,15 +20,28 @@ using std::vector;
 namespace {
 
 // Is it safe to lift an Expr out of a loop (and potentially across a device boundary)
-class CanLift : public IRVisitor {
+class CanLift : public IRGraphVisitor {
 protected:
-    using IRVisitor::visit;
+    using IRGraphVisitor::include;
+    using IRGraphVisitor::visit;
+
+    // Never lift anything containing a vector, even a scalar Expr such as a
+    // total vector reduction. Lifted values may end up on the stack or as
+    // GPU kernel arguments, where we don't want vectors, and bool vectors
+    // are buggy enough in LLVM that lifting them is a bad idea anyway.
+    void include(const Expr &e) override {
+        if (e.type().is_vector()) {
+            result = false;
+        } else if (result) {
+            IRGraphVisitor::include(e);
+        }
+    }
 
     void visit(const Call *op) override {
         if (!op->is_pure()) {
             result = false;
         } else {
-            IRVisitor::visit(op);
+            IRGraphVisitor::visit(op);
         }
     }
 
@@ -62,7 +75,7 @@ protected:
 
     bool can_lift(const Expr &e) {
         CanLift check(varying);
-        e.accept(&check);
+        check(e);
         return check.result;
     }
 
@@ -77,12 +90,6 @@ protected:
             return false;
         }
         if (is_const(e)) {
-            return false;
-        }
-        // bool vectors are buggy enough in LLVM that lifting them is a bad idea.
-        // (We just skip all vectors on the principle that we don't want them
-        // on the stack anyway.)
-        if (e.type().is_vector()) {
             return false;
         }
         if (const Cast *cast = e.as<Cast>()) {

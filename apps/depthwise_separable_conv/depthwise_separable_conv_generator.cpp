@@ -97,6 +97,32 @@ public:
             output.dim(1).set_estimate(0, W);
             output.dim(2).set_estimate(0, H);
             output.dim(3).set_estimate(0, N);
+        } else if (get_target().has_feature(Target::CUDATileIR)) {
+            // Each convolution is a root-level kernel accumulating a tile in
+            // registers, with the reduction loops outside the tile.
+            Var xi, yi, di;
+            Func dw = depthwise_convolved.in();
+            dw.compute_root()
+                .tile({d, x, y}, {di, xi, yi}, {32, 8, 4})
+                .fuse(y, b, b)
+                .gpu_blocks(d, x, b)
+                .gpu_threads(di, xi, yi);
+            depthwise_convolved.compute_at(dw, d)
+                .gpu_threads(d, x, y)
+                .update()
+                .reorder(d, x, y, rd, rx, ry)
+                .gpu_threads(d, x, y);
+
+            Func(output)
+                .tile({d, x, y}, {di, xi, yi}, {16, 8, 4})
+                .fuse(y, b, b)
+                .gpu_blocks(d, x, b)
+                .gpu_threads(di, xi, yi);
+            pointwise_convolved.compute_at(output, d)
+                .gpu_threads(d, x, y)
+                .update()
+                .reorder(d, x, y, rc)
+                .gpu_threads(d, x, y);
         } else if (get_target().has_gpu_feature()) {
             // 0.032ms on an RTX 5060 Ti. This is about 2.5 TFlops, which is
             // not a very large fraction of peak. For comparison, pytorch 2.11

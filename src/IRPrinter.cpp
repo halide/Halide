@@ -142,6 +142,9 @@ ostream &operator<<(ostream &out, const DeviceAPI &api) {
     case DeviceAPI::SMEStreaming:
         out << "<SMEStreaming>";
         break;
+    case DeviceAPI::CUDATileIR:
+        out << "<CUDATileIR>";
+        break;
     }
     return out;
 }

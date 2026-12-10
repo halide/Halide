@@ -688,6 +688,7 @@ const std::map<std::string, Target::Feature> feature_name_map = {
     {"no_metadata", Target::NoMetadata},
     {"arm64e", Target::ARM64e},
     {"arm64e_x1", Target::ARM64eX1},
+    {"cuda_tile_ir", Target::CUDATileIR},
     // NOTE: When adding features to this map, be sure to update PyEnums.cpp as well.
 };
 
@@ -974,6 +975,11 @@ void validate_min_os_version(const Target &t) {
 }  // namespace
 
 void Target::validate_features() const {
+    // CUDATileIR requires CUDA to be set (for the runtime)
+    if (has_feature(CUDATileIR)) {
+        user_assert(has_feature(CUDA))
+            << "Target feature cuda_tile_ir requires cuda to also be set.\n";
+    }
     // Note that the features don't have to be exhaustive, but enough to avoid obvious mistakes is good.
     if (arch == X86) {
         do_check_bad(*this, {
@@ -1548,7 +1554,8 @@ bool Target::has_gpu_feature() const {
             has_feature(Metal) ||
             has_feature(D3D12Compute) ||
             has_feature(Vulkan) ||
-            has_feature(WebGPU));
+            has_feature(WebGPU) ||
+            has_feature(CUDATileIR));
 }
 
 int Target::get_cuda_capability_lower_bound() const {
@@ -1768,6 +1775,9 @@ bool Target::supports_device_api(DeviceAPI api) const {
 }
 
 DeviceAPI Target::get_required_device_api() const {
+    if (has_feature(Target::CUDATileIR)) {
+        return DeviceAPI::CUDATileIR;
+    }
     if (has_feature(Target::CUDA)) {
         return DeviceAPI::CUDA;
     }
@@ -1813,6 +1823,8 @@ Target::Feature target_feature_for_device_api(DeviceAPI api) {
         return Target::WebGPU;
     case DeviceAPI::SMEStreaming:
         return Target::SME2;
+    case DeviceAPI::CUDATileIR:
+        return Target::CUDATileIR;
     default:
         return Target::FeatureEnd;
     }

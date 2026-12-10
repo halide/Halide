@@ -37,7 +37,8 @@ void define_enums(py::module_ &m) {
         .value("OpenCL", DeviceAPI::OpenCL)
         .value("Metal", DeviceAPI::Metal)
         .value("Hexagon", DeviceAPI::Hexagon)
-        .value("SMEStreaming", DeviceAPI::SMEStreaming);
+        .value("SMEStreaming", DeviceAPI::SMEStreaming)
+        .value("CUDATileIR", DeviceAPI::CUDATileIR);
 
     py::enum_<LinkageType>(m, "LinkageType")
         .value("External", LinkageType::External)
@@ -275,6 +276,7 @@ void define_enums(py::module_ &m) {
         .value("NoMetadata", Target::Feature::NoMetadata)
         .value("ARM64e", Target::Feature::ARM64e)
         .value("ARM64eX1", Target::Feature::ARM64eX1)
+        .value("CUDATileIR", Target::Feature::CUDATileIR)
         .value("FeatureEnd", Target::Feature::FeatureEnd);
 
     py::enum_<halide_type_code_t>(m, "TypeCode")

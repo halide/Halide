@@ -526,8 +526,8 @@ bool test_operand_hoisted_out_of_loop() {
 
 int main(int argc, char **argv) {
     Target target = get_jit_target_from_environment();
-    if (!target.has_feature(Target::CUDA)) {
-        printf("[SKIP] WMMA matrix multiplies require CUDA.\n");
+    if (!target.has_feature(Target::CUDA) || target.has_feature(Target::CUDATileIR)) {
+        printf("[SKIP] WMMA matrix multiplies require CUDA (not CUDA Tile IR).\n");
         return 0;
     }
     if (target.get_cuda_capability_lower_bound() < 70) {

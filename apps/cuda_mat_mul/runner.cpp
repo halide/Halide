@@ -19,6 +19,7 @@
 #include "mat_mul_bf16.h"
 #include "mat_mul_f16.h"
 #include "mat_mul_f16_acc16.h"
+#include "mat_mul_tileir.h"
 #include "mat_mul_u8.h"
 
 using Halide::bfloat16_t;
@@ -193,6 +194,16 @@ int main(int argc, char **argv) {
                 return mat_mul_f16(A, B, C);
             },
             gemm_ex(CUDA_R_16F, CUDA_R_32F, CUBLAS_COMPUTE_32F, &alpha, &beta));
+
+        // The Tile IR schedule is compiled for compute capability 12.0.
+        if (ver >= 120) {
+            failures += !row<float16_t, float>(
+                "f16 -> f32 (tile IR)", size, 4,
+                [](halide_buffer_t *A, halide_buffer_t *B, halide_buffer_t *C) {
+                    return mat_mul_tileir(A, B, C);
+                },
+                gemm_ex(CUDA_R_16F, CUDA_R_32F, CUBLAS_COMPUTE_32F, &alpha, &beta));
+        }
 
         failures += !row<bfloat16_t, float>(
             "bf16 -> f32", size, 4,
