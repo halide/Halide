@@ -2685,6 +2685,69 @@ std::ostream &operator<<(std::ostream &s, const LinearDiffBound<A, CA, B, CB, is
     return s;
 }
 
+// Bounds on the Euclidean remainder (a % m) of a matched expression against a
+// constant modulus m != 0, derived from alignment and known bounds without
+// building or simplifying any IR. Allocation-free: a is read as a raw bound
+// node, m as a raw int. When m == 0 or no valid bound is known, the fold
+// reports overflow, which the rewriter treats as a failed predicate.
+template<typename A, typename M, bool is_min>
+struct ModBound {
+    struct pattern_tag {};
+    A a;
+    M m;
+
+    static_assert(has_bound_node<A>::value,
+                  "The first operand of min_mod/max_mod must be a wildcard, so "
+                  "that testing the predicate doesn't have to construct any IR.");
+    static_assert(has_bound_const_int<M>::value,
+                  "The modulus operand of min_mod/max_mod must be a WildConst "
+                  "or integer literal.");
+
+    constexpr static uint32_t binds = bindings<A>::mask | bindings<M>::mask;
+
+    // An integer-valued term of a comparison or arithmetic predicate.
+    constexpr static IRNodeType min_node_type = IRNodeType::IntImm;
+    constexpr static IRNodeType max_node_type = IRNodeType::IntImm;
+    constexpr static bool canonical = true;
+
+    constexpr static bool foldable = true;
+
+    template<typename State>
+    [[nodiscard]] HALIDE_ALWAYS_INLINE bool make_folded_const(halide_scalar_value_t &val, Type &ty, State &state) const noexcept {
+        int64_t result = 0;
+        bool known;
+        if constexpr (is_min) {
+            known = state.simplifier->known_min_mod(a.bound_node(state), m.bound_const_int(state), &result);
+        } else {
+            known = state.simplifier->known_max_mod(a.bound_node(state), m.bound_const_int(state), &result);
+        }
+        val.u.i64 = result;
+        ty = Int(64);
+        // An unknown bound reports as overflow, failing the predicate.
+        return !known;
+    }
+};
+
+template<typename A, typename M>
+HALIDE_ALWAYS_INLINE auto min_mod(A &&a, M &&m) noexcept
+    -> ModBound<decltype(pattern_arg(a)), decltype(pattern_arg(m)), true> {
+    assert_is_lvalue_if_expr<A>();
+    return {pattern_arg(a), pattern_arg(m)};
+}
+
+template<typename A, typename M>
+HALIDE_ALWAYS_INLINE auto max_mod(A &&a, M &&m) noexcept
+    -> ModBound<decltype(pattern_arg(a)), decltype(pattern_arg(m)), false> {
+    assert_is_lvalue_if_expr<A>();
+    return {pattern_arg(a), pattern_arg(m)};
+}
+
+template<typename A, typename M, bool is_min>
+std::ostream &operator<<(std::ostream &s, const ModBound<A, M, is_min> &op) {
+    s << (is_min ? "min_mod(" : "max_mod(") << op.a << ", " << op.m << ")";
+    return s;
+}
+
 template<typename A>
 struct IsFloat {
     struct pattern_tag {};

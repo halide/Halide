@@ -580,6 +580,7 @@ SOURCE_FILES = \
   RemoveDeadAllocations.cpp \
   RemoveExternLoops.cpp \
   RemoveUndef.cpp \
+  RotateRegisters.cpp \
   Schedule.cpp \
   ScheduleFunctions.cpp \
   SelectGPUAPI.cpp \
@@ -641,7 +642,6 @@ SOURCE_FILES = \
    CodeGen_C_vectors
 
 HTML_TEMPLATE_FILES = \
-   StmtToHTML_dependencies.html \
    StmtToHTML.js \
    StmtToHTML.css
 
@@ -793,6 +793,7 @@ HEADER_FILES = \
   RemoveDeadAllocations.h \
   RemoveExternLoops.h \
   RemoveUndef.h \
+  RotateRegisters.h \
   runtime/HalideBuffer.h \
   runtime/HalideRuntime.h \
   Schedule.h \

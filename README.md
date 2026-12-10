@@ -524,6 +524,12 @@ starting from the code in `util/HalideTraceDump.cpp`.
 generator's previously emitted artifacts instead of recompiling when its inputs
 are unchanged. See [Generator cache](doc/GeneratorCache.md).
 
+`IPHONEOS_DEPLOYMENT_TARGET=...` and `MACOSX_DEPLOYMENT_TARGET=...` configure
+the minimum iOS and macOS deployment target versions encoded into Mach-O object
+files when the target does not explicitly specify a version suffix on the OS
+name (e.g. `arm-64-ios14.0`, `arm-64-macos13.5`). An explicit OS version in the
+target string takes precedence over these environment variables.
+
 # Further references
 
 We have more documentation in `doc/`, the following links might be helpful:

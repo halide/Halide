@@ -523,6 +523,15 @@ public:
     bool known_min_diff(const BaseExprNode *a, int64_t ca, const BaseExprNode *b, int64_t cb, int64_t *result);
     bool known_max_diff(const BaseExprNode *a, int64_t ca, const BaseExprNode *b, int64_t cb, int64_t *result);
 
+    /** Bounds on the Euclidean remainder (a % modulus), without building or
+     * simplifying any IR. Uses modulus_remainder (with let_var_alignment) and
+     * known constant bounds. */
+    ConstantInterval known_mod_bounds(const BaseExprNode *a, int64_t modulus);
+
+    // Helpers over the above, for use as rewrite rule predicates (min_mod/max_mod).
+    bool known_min_mod(const BaseExprNode *a, int64_t modulus, int64_t *result);
+    bool known_max_mod(const BaseExprNode *a, int64_t modulus, int64_t *result);
+
     // How deeply are we nested inside the conditions of can_prove predicates?
     // Proving such a condition recursively invokes the simplifier on it, so a
     // rule whose left-hand side also matches something built while proving its
