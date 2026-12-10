@@ -40,10 +40,10 @@ ______________________________________________________________________
   `.schedule.h` headers: 160 pass, 16 known emitter mismatches, 6 candidates
   that fail to lower on both paths), `demo_rungen`, `roundtrip_rungen`, and the
   Python `test_py`.
-- **Benchmarks were not re-run after the code cleanup** (Section 2). Every
-  cleanup change was checked to leave the golden snapshots and all emitted
-  headers byte-identical, so the analytical phases are unchanged; an ABBA
-  confirmation sweep is on the backlog.
+- **Code cleanup** (Section 2): golden snapshots and all emitted headers are
+  byte-identical, and an A/B sweep against the pre-cleanup plugin shows
+  performance parity on the M5 Max CPU and Metal (Section 2.8), so the Section
+  1.1 numbers still apply.
 
 ### 1.1 Latest results by platform
 
@@ -283,6 +283,34 @@ Source size is roughly flat (50,945 → 51,347 lines of `.cpp`/`.h`): about 2K
 lines of dead and duplicated code were removed, and the splits added function
 signatures and doc comments. The gain is in structure, not line count.
 
+### 2.8 Performance parity
+
+`eval_apps.py --schedulers pgas@base=<dg/pgas plugin>,pgas@cleanup=<cleanup plugin>`
+on the Apple M5 Max, all 17 apps per target, 30 s budget, `--repeats 4`,
+interface facts off, `--quiet-max-busy 10`, two full sweeps per target. Ratio =
+paired cleanup / base time (> 1: cleanup slower):
+
+| Target | Sweep 1 GeoMean | Sweep 2 GeoMean | Both sweeps | Completed (base / cleanup) |
+| :----- | --------------: | --------------: | ----------: | -------------------------: |
+| CPU    |           1.013 |           0.989 |   **1.001** | 17/17 / 17/17, both sweeps |
+| Metal  |           1.025 |           1.005 |   **1.015** | 17/17 / 17/17, both sweeps |
+
+Per-app differences are search noise: re-tuning the same plugin moves per-app
+times by up to 7–20% (CPU) and 34–46% (Metal). Of the apps more than 3% slower
+in one sweep, re-tuning with 8 rounds brought `compositing`, `stencil_chain` and
+Metal `unsharp` back within noise, and two effects traced to non-code causes:
+
+- `eval_apps.py` tunes PGAS variants back to back in a fixed order, and the
+  second runs on a hot chip. On CPU `stencil_chain` it measured the same
+  candidates ~3.5% slower in-search, and the bias flipped when the order was
+  swapped.
+- Metal `bilateral_grid`: the in-search timer prefers a 32-wide `gpu_lanes` tile
+  family that standalone RunGen runs 10–35% slower than the 16×8 family.
+
+CPU `hist` leans ~4% slower over 12 tunings (not significant, p ≈ 0.14): its
+Phase 4 more often stalls after two non-improving rounds, and no Phase 4 code
+difference was found. A measurement record/replay harness would settle it.
+
 ______________________________________________________________________
 
 ## 3. Known issues & search-changing backlog
@@ -354,8 +382,8 @@ promotion or specialization stripping, target from the environment); in-process
 and worker input-bounds retries differ; on macOS the `memory_limit` footprint
 check runs inside timed loops. \[BP\]: profiler cleanup race, redundant
 isolation work, a unit test for the in-process `budget_skipped` path (the
-remote-hook path has one), Windows/Linux CI for the process code, and one ABBA
-confirmation sweep of the cleanup.
+remote-hook path has one), Windows/Linux CI for the process code, and
+alternating which PGAS variant `eval_apps.py` tunes first (Section 2.8).
 
 ______________________________________________________________________
 
