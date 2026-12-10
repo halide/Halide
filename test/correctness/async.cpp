@@ -301,6 +301,33 @@ int main(int argc, char **argv) {
         });
     }
 
+    // Nested asynchronous tasks inside a parallel loop with a
+    // GuardWithIf tail, so the two branches of the loop body need
+    // different numbers of threads.
+    {
+        Func f0, f1, f2, f3;
+        Var x, y, xo, xi;
+
+        f0(x, y) = x + y;
+        f1(x, y) = f0(x - 1, y - 1) + f0(x + 1, y);
+        f2(x, y) = f1(x + 1, y - 1);
+        f3(x, y) = f2(x + 1, y - 1);
+
+        f3.split(x, xo, xi, 2, TailStrategy::GuardWithIf).parallel(xo);
+        f2.compute_at(f3, xo).async();
+        f1.compute_at(f2, x).store_at(f2, y).async();
+
+        Buffer<int> out = f3.realize({5, 4});
+        out.for_each_element([&](int x, int y) {
+            int correct = 2 * (x + y) - 1;
+            if (out(x, y) != correct) {
+                printf("out(%d, %d) = %d instead of %d\n",
+                       x, y, out(x, y), correct);
+                exit(1);
+            }
+        });
+    }
+
     // Two async producer-consumer pairs over x in a producer-consumer
     // relationship over y.
     {
