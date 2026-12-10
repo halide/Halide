@@ -70,4 +70,9 @@ if (NOT MSVC)
 
     # to_string.cpp
     halide_define_runtime_internal_test(to_string)
+
+    # vulkan_context.cpp
+    find_package(VulkanHeaders 1.3.296 REQUIRED HINTS "${Halide_SOURCE_DIR}/dependencies/vulkan")
+    halide_define_runtime_internal_test(vulkan_context)
+    target_link_libraries(runtime_internal_vulkan_context PRIVATE Vulkan::Headers)
 endif ()
