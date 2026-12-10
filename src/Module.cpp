@@ -666,7 +666,7 @@ void Module::compile(const std::map<OutputFileType, std::string> &output_files) 
                 out->flush();  // create_static_library() is happier if we do this
             }
             debug(1) << "Module.compile(): static_library " << output_files.at(OutputFileType::static_library) << "\n";
-            Target base_target(target().os, target().arch, target().bits, target().processor_tune);
+            Target base_target(target().os, target().arch, target().bits, target().processor_tune, {}, 0, target().min_os_version);
             create_static_library(temp_object_dir.files(), base_target, output_files.at(OutputFileType::static_library));
         }
         // Don't use contains() here, we might need assembly output for stmt_html
@@ -924,6 +924,9 @@ void compile_multitarget(const std::string &fn_name,
             target.bits != base_target.bits) {
             user_error << "All Targets must have matching arch-bits-os for compile_multitarget.\n";
         }
+        if (target.min_os_version != base_target.min_os_version) {
+            user_error << "All Targets must have matching min_os_version for compile_multitarget.\n";
+        }
         // Some features must match across all targets. Compare after expanding
         // implied features (e.g. ARM64eX1 implies ARM64e) so unexpanded
         // targets match targets that already have implied features set.
@@ -1016,6 +1019,7 @@ void compile_multitarget(const std::string &fn_name,
     if (!base_target.has_feature(Target::NoRuntime)) {
         // Start with a bare Target, set only the features we know are common to all.
         Target runtime_target(base_target.os, base_target.arch, base_target.bits, base_target.processor_tune);
+        runtime_target.min_os_version = base_target.min_os_version;
         if (std::all_of(targets.begin(), targets.end(),
                         [&](const Target &t) { return t.vector_bits == base_target.vector_bits; })) {
             runtime_target.vector_bits = base_target.vector_bits;
