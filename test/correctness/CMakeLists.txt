@@ -267,6 +267,8 @@ tests(
     gpu_many_kernels.cpp
     gpu_max_registers.cpp
     gpu_metal_completion_handler_error_check.cpp
+    gpu_min_resident_blocks.cpp
+    gpu_metal_large_scalar_args.cpp
     gpu_mixed_dimensionality.cpp
     gpu_mixed_shared_mem_types.cpp
     gpu_multi_kernel.cpp
@@ -383,6 +385,7 @@ tests(
     memoize_cloned.cpp
     memoize_different_compute_store.cpp
     memoize_output_invalid.cpp
+    memoize_prune_in_use.cpp
     memoize_redefine_eviction_key.cpp
     metal_precompiled_shaders.cpp
     metal_threads_too_large.cpp
