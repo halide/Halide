@@ -1,4 +1,4 @@
-# Profile-Guided, Model-Free Autoscheduler (PGAS) for Halide
+# Profile-Guided Autoscheduler (PGAS) for Halide
 
 | Field                  | Value                                                                                |
 | :--------------------- | :----------------------------------------------------------------------------------- |
