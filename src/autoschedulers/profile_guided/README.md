@@ -1,4 +1,4 @@
-# Profile-Guided, Model-Free Autoscheduler (`ProfileGuided`)
+# Profile-Guided Autoscheduler (`PGAS`)
 
 `Halide::ProfileGuided` (`autoschedule_profileguided`), abbreviated PGAS in
 these docs, is a zero-training, hardware-parametric, profile-guided
