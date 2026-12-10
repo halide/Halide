@@ -3,6 +3,7 @@
 // of the same fixture, the compiled `.schedule.h` emitted for that tree. Both are lowered and their
 // conceptual Stmts must match, so the AOT `.schedule.h` path reproduces what PGAS benchmarked.
 
+#include "child_process.h"
 #include "roundtrip_cases.h"
 
 #include "pgas_rt_all.h"
@@ -15,12 +16,6 @@
 #include <set>
 #include <sstream>
 #include <thread>
-
-#include <spawn.h>
-#include <sys/wait.h>
-#include <unistd.h>
-
-extern char **environ;
 
 #ifndef PGAS_GOLDEN_DIR
 #error "PGAS_GOLDEN_DIR must point at test/autoschedulers/profile_guided/golden"
@@ -287,7 +282,7 @@ int main(int argc, char **argv) {
     // apply_to_pipeline (every case should then pass, validating the comparison itself).
     const char *filter = std::getenv("PGAS_RT_FILTER");
     const char *dump_dir = std::getenv("PGAS_RT_DUMP_DIR");
-    const std::string scratch = (std::filesystem::temp_directory_path() / ("pgas_rt_" + std::to_string(getpid()))).string();
+    const std::string scratch = (std::filesystem::temp_directory_path() / ("pgas_rt_" + std::to_string(pgas_test::current_process_id()))).string();
     std::filesystem::create_directories(scratch);
 
     std::vector<std::string> stale = write_case_trees(table, scratch);
@@ -301,28 +296,20 @@ int main(int argc, char **argv) {
     std::vector<std::string> spawn_failures;
     auto run_jobs = [&](const std::vector<Job> &jobs) {
         const size_t max_running = std::max(1u, std::thread::hardware_concurrency());
-        size_t next = 0, running = 0;
-        while (next < jobs.size() || running > 0) {
-            while (next < jobs.size() && running < max_running) {
+        size_t next = 0;
+        std::vector<pgas_test::ChildProcess> running;
+        while (next < jobs.size() || !running.empty()) {
+            while (next < jobs.size() && running.size() < max_running) {
                 const Job &j = jobs[next++];
-                std::vector<std::string> args = {argv[0], "--lower", j.entry->name, j.mode,
-                                                 scratch + "/" + j.entry->name + ".json", j.out};
-                std::vector<char *> cargs;
-                for (std::string &a : args) {
-                    cargs.push_back(a.data());
-                }
-                cargs.push_back(nullptr);
-                pid_t pid = -1;
-                if (posix_spawn(&pid, argv[0], nullptr, nullptr, cargs.data(), environ) != 0) {
+                const pgas_test::ChildProcess child = pgas_test::spawn_child(
+                    {argv[0], "--lower", j.entry->name, j.mode, scratch + "/" + j.entry->name + ".json", j.out});
+                if (child == -1) {
                     spawn_failures.push_back(j.entry->name);
                     continue;
                 }
-                ++running;
+                running.push_back(child);
             }
-            int status = 0;
-            if (running > 0 && waitpid(-1, &status, 0) > 0) {
-                --running;
-            }
+            pgas_test::wait_any_child(running);
         }
     };
 

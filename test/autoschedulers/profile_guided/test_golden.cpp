@@ -29,6 +29,7 @@
 #include "WorkerRequest.h"
 
 #include "analytical_seed.h"
+#include "child_process.h"
 #include "golden_fixtures.h"
 
 #include <algorithm>
@@ -46,12 +47,6 @@
 #include <string>
 #include <tuple>
 #include <vector>
-
-#include <spawn.h>
-#include <sys/wait.h>
-#include <unistd.h>
-
-extern char **environ;
 
 #ifndef PGAS_GOLDEN_DIR
 #error "PGAS_GOLDEN_DIR must point at test/autoschedulers/profile_guided/golden"
@@ -1097,20 +1092,6 @@ int run_fixture_child(const std::string &fixture_name, const fs::path &out_dir, 
     return 0;
 }
 
-pid_t spawn_self(const char *self, const std::vector<std::string> &args) {
-    std::vector<char *> argv;
-    argv.push_back(const_cast<char *>(self));
-    for (const std::string &a : args) {
-        argv.push_back(const_cast<char *>(a.c_str()));
-    }
-    argv.push_back(nullptr);
-    pid_t pid = -1;
-    if (posix_spawn(&pid, self, nullptr, nullptr, argv.data(), environ) != 0) {
-        return -1;
-    }
-    return pid;
-}
-
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -1165,21 +1146,21 @@ int main(int argc, char **argv) {
     }
 
     // 3. Per-(fixture, target) snapshots, one child process per fixture, all in parallel.
-    const fs::path scratch = fs::temp_directory_path() / ("pgas_golden_" + std::to_string(getpid()));
+    const fs::path scratch = fs::temp_directory_path() / ("pgas_golden_" + std::to_string(pgas_test::current_process_id()));
     fs::create_directories(scratch);
-    std::vector<std::pair<const Fixture *, pid_t>> children;
+    std::vector<std::pair<const Fixture *, pgas_test::ChildProcess>> children;
     for (const Fixture &fx : pgas_golden::all_fixtures()) {
         bool any = false;
         for (const GoldenTarget &gt : targets) {
             any = any || runner.selected(fx.name + "__" + gt.tag + ".txt");
         }
         if (any) {
-            children.emplace_back(&fx, spawn_self(argv[0], {"--fixture", fx.name, scratch.string()}));
+            children.emplace_back(&fx, pgas_test::spawn_child({argv[0], "--fixture", fx.name, scratch.string()}));
         }
     }
-    for (const auto &[fx, pid] : children) {
+    for (const auto &[fx, child] : children) {
         int status = 0;
-        if (pid < 0 || waitpid(pid, &status, 0) != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        if (!pgas_test::wait_child(child, &status)) {
             runner.failures.push_back(fx->name + ": snapshot child process failed (status " + std::to_string(status) + ")");
             continue;
         }
