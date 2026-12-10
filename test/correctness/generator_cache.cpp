@@ -70,6 +70,19 @@ int generate_one(const std::string &outdir, const std::string &offset, bool coff
     return 0;
 }
 
+// Generate a standalone runtime named "rt" into `outdir` with the given export
+// symbol prefix. Used by the --runtime child process.
+int generate_runtime(const std::string &outdir, const std::string &prefix) {
+    Internal::ExecuteGeneratorArgs args;
+    args.output_dir = outdir;
+    args.output_types = {OutputFileType::object};
+    args.targets = {get_host_target()};
+    args.runtime_name = "rt";
+    args.generator_params = {{"runtime_prefixes.export", prefix}};
+    Internal::execute_generator(args);
+    return 0;
+}
+
 }  // namespace
 
 HALIDE_REGISTER_GENERATOR(CacheAdd, cache_add)
@@ -131,6 +144,9 @@ int main(int argc, char **argv) {
     }
     if (argc == 5 && std::string(argv[1]) == "--gen" && std::string(argv[4]) == "--coff") {
         return generate_one(argv[2], argv[3], true);
+    }
+    if (argc == 4 && std::string(argv[1]) == "--runtime") {
+        return generate_runtime(argv[2], argv[3]);
     }
     if (argc == 6 && std::string(argv[1]) == "--gen" && std::string(argv[4]) == "--target") {
         return generate_one(argv[2], argv[3], false, argv[5]);
@@ -223,6 +239,34 @@ int main(int argc, char **argv) {
     }
     const fs::path obj_d = run("d", "1");
     check(read_all(obj_d) == real_obj);
+
+    // 5. The standalone runtime's symbol prefixes are part of its key: a
+    //    runtime with a different prefix misses instead of restoring the
+    //    tampered blob.
+    {
+        const fs::path rt_cache = tmp / "rt-cache";
+        fs::create_directories(rt_cache);
+        set_cache_dir(rt_cache.string());
+        const auto run_runtime = [&](const std::string &sub, const std::string &prefix) -> fs::path {
+            const fs::path outdir = tmp / sub;
+            fs::create_directories(outdir);
+            (void)Internal::run_process({self, "--runtime", outdir.string(), prefix});
+            return outdir / ("rt" + obj_ext);
+        };
+
+        check(fs::exists(run_runtime("rt-a", "rt_a_")));
+        const fs::path rt_blob = find_blob(rt_cache / "entries", OutputFileType::object);
+        check(!rt_blob.empty());
+        {
+            std::ofstream f(rt_blob, std::ios::binary | std::ios::trunc);
+            f.write((const char *)sentinel.data(), sentinel.size());
+        }
+        check(read_all(run_runtime("rt-a-again", "rt_a_")) == sentinel);
+
+        const fs::path rt_b = run_runtime("rt-b", "rt_b_");
+        check(fs::exists(rt_b));
+        check(read_all(rt_b) != sentinel);
+    }
 
     if (Target("x86-64-windows-no_runtime").supported()) {
         // A failed fresh COFF archive write must not publish a cache entry.

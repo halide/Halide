@@ -1184,8 +1184,8 @@ void execute_generator(const ExecuteGeneratorArgs &args_in) {
         auto output_files = compute_output_files(gcd_target, base_path, args.output_types);
 
         // The standalone runtime has no user pipeline to serialize; its output
-        // is fully determined by the (runtime-compatible) target and the Halide
-        // compiler, so those alone form the cache key.
+        // is fully determined by the (runtime-compatible) target, the symbol
+        // prefixes, and the Halide compiler, so those alone form the cache key.
         warn_if_cache_requested_without_serialization();
         std::string cache_key;
 #ifdef WITH_SERIALIZATION
@@ -1197,6 +1197,11 @@ void execute_generator(const ExecuteGeneratorArgs &args_in) {
                 b.add(compiler_id);
                 add_llvm_args_key_field(b);
                 b.add(gcd_target.to_string());
+                // runtime_prefixes_map is a std::map, so iteration order is deterministic.
+                for (const auto &[linkage, prefix] : runtime_prefixes_map) {
+                    b.add(std::to_string((int)linkage));
+                    b.add(prefix);
+                }
                 add_target_env_key_fields(b, gcd_target);
                 for (OutputFileType t : args.output_types) {
                     b.add(std::to_string((int)t));
