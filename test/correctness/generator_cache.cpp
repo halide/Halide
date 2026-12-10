@@ -44,12 +44,17 @@ public:
 
 // Run one generation into `outdir` with the given offset. Used by the --gen
 // child process. HL_CACHE_DIR is inherited from the parent's environment.
-int generate_one(const std::string &outdir, const std::string &offset, bool coff = false) {
+int generate_one(const std::string &outdir, const std::string &offset, bool coff = false,
+                 const std::string &target_override = "") {
     Internal::ExecuteGeneratorArgs args;
     args.output_dir = outdir;
     args.output_types = {coff ? OutputFileType::static_library : OutputFileType::object,
                          OutputFileType::c_header};
-    args.targets = {coff ? Target("x86-64-windows-no_runtime") : get_host_target()};
+    if (!target_override.empty()) {
+        args.targets = {Target(target_override)};
+    } else {
+        args.targets = {coff ? Target("x86-64-windows-no_runtime") : get_host_target()};
+    }
     args.generator_name = "cache_add";
     args.generator_params = {{"offset", offset}};
 #ifdef HALIDE_WITH_EXCEPTIONS
@@ -126,6 +131,9 @@ int main(int argc, char **argv) {
     }
     if (argc == 5 && std::string(argv[1]) == "--gen" && std::string(argv[4]) == "--coff") {
         return generate_one(argv[2], argv[3], true);
+    }
+    if (argc == 6 && std::string(argv[1]) == "--gen" && std::string(argv[4]) == "--target") {
+        return generate_one(argv[2], argv[3], false, argv[5]);
     }
 
     const std::string self = fs::absolute(argv[0]).string();
@@ -250,6 +258,50 @@ int main(int argc, char **argv) {
         check(read_all(archive) == sentinel);
         check(Internal::run_process({self, "--gen", coff_dir.string(), "2", "--coff"}) == 0);
         check(!read_all(archive).empty() && read_all(archive) != sentinel);
+    }
+
+    if (Target("arm-64-ios-no_runtime").supported()) {
+        // Deployment target env var is part of the cache key when no OS version
+        // is set on the Target, and ignored when one is explicitly set.
+        const auto run_ios = [&](const std::string &sub, const std::string &target_str, fs::path &out_obj) -> int {
+            const fs::path outdir = tmp / sub;
+            fs::create_directories(outdir);
+            out_obj = outdir / "cache_add.o";
+            return Internal::run_process({self, "--gen", outdir.string(), "1", "--target", target_str});
+        };
+        const auto populate_and_tamper = [&](const std::string &cache_name, const std::string &sub,
+                                             const std::string &target_str) -> bool {
+            const fs::path dir = tmp / cache_name;
+            fs::create_directories(dir);
+            set_cache_dir(dir.string());
+            fs::path obj;
+            if (run_ios(sub, target_str, obj) != 0 || !fs::exists(obj)) {
+                return false;
+            }
+            const fs::path b = find_blob(dir / "entries", OutputFileType::object);
+            if (b.empty()) {
+                return false;
+            }
+            std::ofstream f(b, std::ios::binary | std::ios::trunc);
+            f.write((const char *)sentinel.data(), sentinel.size());
+            return true;
+        };
+
+        set_env("IPHONEOS_DEPLOYMENT_TARGET", "14.0");
+        check(populate_and_tamper("ios-cache", "ios-a", "arm-64-ios-no_runtime"));
+        fs::path ios_out;
+        check(run_ios("ios-b", "arm-64-ios-no_runtime", ios_out) == 0);
+        check(read_all(ios_out) == sentinel);  // Same env var -> hit.
+        set_env("IPHONEOS_DEPLOYMENT_TARGET", "16.0");
+        check(run_ios("ios-c", "arm-64-ios-no_runtime", ios_out) == 0);
+        check(read_all(ios_out) != sentinel);  // Different env var -> miss.
+
+        set_env("IPHONEOS_DEPLOYMENT_TARGET", "15.0");
+        check(populate_and_tamper("ios-explicit-cache", "ios-exp-a", "arm-64-ios14.0-no_runtime"));
+        set_env("IPHONEOS_DEPLOYMENT_TARGET", "17.0");
+        check(run_ios("ios-exp-b", "arm-64-ios14.0-no_runtime", ios_out) == 0);
+        check(read_all(ios_out) == sentinel);  // Explicit OS version ignores env var -> hit.
+        set_env("IPHONEOS_DEPLOYMENT_TARGET", "");
     }
 
     fs::remove_all(tmp);
