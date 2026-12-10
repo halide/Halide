@@ -3,6 +3,16 @@
 
 using namespace Halide;
 
+bool check_output(const Buffer<int> &output, const std::vector<int> &expected) {
+    for (int i = 0; i < output.width(); i++) {
+        if (output(i) != expected[i]) {
+            printf("Mismatch at index %d: expected %d, got %d\n", i, expected[i], output(i));
+            return true;
+        }
+    }
+    return false;
+}
+
 int main(int argc, char **argv) {
 
     Var x{"x"};
@@ -96,6 +106,31 @@ int main(int argc, char **argv) {
                 printf("Mismatch at index %d: expected %d, got %d\n", i, expected[i], output(i));
                 return 1;
             }
+        }
+    }
+
+    {
+        // A conditionally-undef index only writes where it is defined
+        Func f{"f"};
+        RDom r(0, 10);
+        f(x) = 0;
+        f(clamp(select(r.x < 2, r.x, undef<int>()), 0, 9)) = 1;
+        Buffer<int> output = f.realize({10});
+        if (check_output(output, {1, 1, 0, 0, 0, 0, 0, 0, 0, 0})) {
+            return 1;
+        }
+    }
+
+    {
+        // The condition of a Tuple element that is entirely undef does not
+        // apply to the other elements
+        Func f{"f"};
+        f(x) = {0, 0};
+        f(x) = {f(x)[0] + 7, select(x < 5, undef<int>(), 1) + undef<int>()};
+        Realization r = f.realize({10});
+        Buffer<int> output = r[0];
+        if (check_output(output, {7, 7, 7, 7, 7, 7, 7, 7, 7, 7})) {
+            return 1;
         }
     }
 
