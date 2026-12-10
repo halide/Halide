@@ -2,6 +2,7 @@
 # Remove the NDEBUG flag for the directory scope.
 ##
 
+include(SetHalideCompilerWarnings)
 include(WipeStandardFlags)
 wipe_standard_flags("[/-]D *NDEBUG")
 wipe_standard_flags("[/-]O[^ ]+")
@@ -10,7 +11,7 @@ wipe_standard_flags("[/-]O[^ ]+")
 # Define helper targets for defining tests
 ##
 
-if (NOT TARGET Halide::Test)
+if (TARGET Halide::Halide AND NOT TARGET Halide::Test)
     # Capture common halide test features in a single target.
     add_library(Halide_test INTERFACE)
     add_library(Halide::Test ALIAS Halide_test)
@@ -37,7 +38,7 @@ if (NOT TARGET Halide::Test)
     )
 endif ()
 
-if (NOT TARGET Halide::ExpectAbort)
+if (TARGET Halide::Halide AND NOT TARGET Halide::ExpectAbort)
     # Add an OBJECT (not static) library to convert abort calls into exit(1).
     add_library(Halide_expect_abort OBJECT ${Halide_SOURCE_DIR}/test/common/expect_abort.cpp)
     add_library(Halide::ExpectAbort ALIAS Halide_expect_abort)
