@@ -22,7 +22,7 @@ $(BIN)/%/process: process.cpp $(BIN)/%/compositing.a $(BIN)/%/compositing_auto_s
 
 $(BIN)/%/out.png: $(BIN)/%/process
 	@mkdir -p $(@D)
-	$< $(IMAGES)/rgba.png 10 $@
+	$< $(IMAGES)/rgba.png $@
 
 clean:
 	rm -rf $(BIN)

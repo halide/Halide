@@ -47,10 +47,7 @@ target_link_libraries(
 # Test that the app actually works!
 set(IMAGE ${CMAKE_CURRENT_LIST_DIR}/../images/bayer_raw.png)
 if (EXISTS ${IMAGE})
-    add_test(
-        NAME camera_pipe_process
-        COMMAND camera_pipe_process ${IMAGE} 3700 2.0 50 1.0 5 out.png
-    )
+    add_test(NAME camera_pipe_process COMMAND camera_pipe_process ${IMAGE} 3700 2.0 50 1.0 out.png)
     set_tests_properties(
         camera_pipe_process
         PROPERTIES

@@ -520,6 +520,14 @@ default, the number of cores on the host is used.)
 output can be visualized with `tools/halidoscope`, or parsed programmatically by
 starting from the code in `util/HalideTraceDump.cpp`.
 
+`HL_BENCHMARK_MIN_TIME=...`, `HL_BENCHMARK_MAX_TIME=...`, and
+`HL_BENCHMARK_MIN_ITERS=...` override the defaults of the adaptive benchmarking
+loop in `tools/halide_benchmark.h`, used by the apps and RunGen. The loop runs
+for at least the min time (default 0.1 seconds) and stops at the max time
+(default four times the min time) unless it hasn't yet run the min number of
+iterations. Raise them to get more accurate timings, e.g. when looking for a
+small effect.
+
 `HL_CACHE_DIR=...` enables the opt-in generator compile cache, restoring a
 generator's previously emitted artifacts instead of recompiling when its inputs
 are unchanged. See [Generator cache](doc/GeneratorCache.md).

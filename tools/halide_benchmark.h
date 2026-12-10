@@ -5,6 +5,8 @@
 #include <cassert>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <limits>
 
@@ -114,14 +116,29 @@ inline double benchmark(uint64_t samples, uint64_t iterations, const std::functi
 
 constexpr uint64_t kBenchmarkMaxIterations = 1000000000;
 
+inline double benchmark_getenv(const char *name, double default_value) {
+    const char *value = std::getenv(name);
+    if (value && *value) {
+        return std::atof(value);
+    }
+    return default_value;
+}
+
+// The defaults below can be overridden with the environment variables
+// HL_BENCHMARK_MIN_TIME, HL_BENCHMARK_MAX_TIME, and HL_BENCHMARK_MIN_ITERS,
+// e.g. to get more accurate timings when looking for a small effect.
 struct BenchmarkConfig {
     // Attempt to use this much time (in seconds) for the meaningful samples
     // taken; initial iterations will be done to find an iterations-per-sample
     // count that puts the total runtime in this ballpark.
-    double min_time{0.1};
+    double min_time{benchmark_getenv("HL_BENCHMARK_MIN_TIME", 0.1)};
 
     // Set an absolute upper time limit. Defaults to min_time * 4.
-    double max_time{0.1 * 4};
+    double max_time{benchmark_getenv("HL_BENCHMARK_MAX_TIME", min_time * 4)};
+
+    // Run the operation at least this many times in total, even if that
+    // exceeds max_time.
+    uint64_t min_iters{(uint64_t)benchmark_getenv("HL_BENCHMARK_MIN_ITERS", 0)};
 
     // Maximum value for the computed iters-per-sample.
     // We need this for degenerate cases in which we have a
@@ -218,11 +235,12 @@ inline BenchmarkResult benchmark(const std::function<void()> &op, const Benchmar
 
     // - Keep taking samples until we are accurate enough (even if we run over min_time).
     // - If we are already accurate enough but have time remaining, keep taking samples.
-    // - No matter what, don't go over max_time; this is important, in case
-    // we happen to get faster results for the first samples, then happen to transition
-    // to throttled-down CPU state.
-    while ((times[0] * accuracy < times[kMinSamples - 1] || total_time < min_time) &&
-           total_time < max_time) {
+    // - Don't go over max_time, unless min_iters requires it; this is important,
+    // in case we happen to get faster results for the first samples, then happen
+    // to transition to throttled-down CPU state.
+    while (result.iterations < config.min_iters ||
+           ((times[0] * accuracy < times[kMinSamples - 1] || total_time < min_time) &&
+            total_time < max_time)) {
         times[kMinSamples] = benchmark(1, iters_per_sample, op);
         result.samples++;
         result.iterations += iters_per_sample;

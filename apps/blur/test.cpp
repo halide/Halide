@@ -19,7 +19,7 @@ Buffer<uint16_t, 2> blur(Buffer<uint16_t, 2> in) {
     Buffer<uint16_t, 2> tmp(in.width() - 8, in.height());
     Buffer<uint16_t, 2> out(in.width() - 8, in.height() - 2);
 
-    t = benchmark(10, 1, [&]() {
+    t = benchmark([&]() {
         for (int y = 0; y < tmp.height(); y++)
             for (int x = 0; x < tmp.width(); x++)
                 tmp(x, y) = (in(x, y) + in(x + 1, y) + in(x + 2, y)) / 3;
@@ -35,7 +35,7 @@ Buffer<uint16_t, 2> blur(Buffer<uint16_t, 2> in) {
 Buffer<uint16_t, 2> blur_fast(Buffer<uint16_t, 2> in) {
     Buffer<uint16_t, 2> out(in.width() - 8, in.height() - 2);
 
-    t = benchmark(10, 1, [&]() {
+    t = benchmark([&]() {
 #ifdef __SSE2__
         __m128i one_third = _mm_set1_epi16(21846);
 #pragma omp parallel for
@@ -141,7 +141,7 @@ Buffer<uint16_t, 2> blur_halide(Buffer<uint16_t, 2> in) {
     // Copy-out result if it's device buffer and dirty.
     out.copy_to_host();
 
-    t = benchmark(10, 1, [&]() {
+    t = benchmark([&]() {
         // Compute the same region of the output as blur_fast (i.e., we're
         // still being sloppy with boundary conditions)
         halide_blur(in, out);

@@ -40,7 +40,7 @@ target_link_libraries(
 # Test that the app actually works!
 set(IMAGE ${CMAKE_CURRENT_LIST_DIR}/../images/rgb.png)
 if (EXISTS ${IMAGE})
-    add_test(NAME nl_means_process COMMAND nl_means_process ${IMAGE} 7 7 0.12 10 out.png)
+    add_test(NAME nl_means_process COMMAND nl_means_process ${IMAGE} 7 7 0.12 out.png)
     set_tests_properties(
         nl_means_process
         PROPERTIES
