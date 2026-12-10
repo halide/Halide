@@ -56,6 +56,70 @@ struct Target {
      * fixed size is allowed. */
     int vector_bits = 0;
 
+    /** Represents a minimum OS deployment target version (major.minor.patch).
+     * An empty version (0.0.0) indicates that no explicit minimum OS version
+     * was specified on the Target. */
+    struct OSVersion {
+        int major_version = 0;
+        int minor_version = 0;
+        int patch_version = 0;
+
+        constexpr OSVersion(int maj = 0, int min = 0, int pat = 0)
+            : major_version(maj), minor_version(min), patch_version(pat) {
+        }
+
+        constexpr bool empty() const {
+            return major_version == 0 && minor_version == 0 && patch_version == 0;
+        }
+
+        explicit constexpr operator bool() const {
+            return !empty();
+        }
+
+        /** Format as "<major>.<minor>" (or "<major>.<minor>.<patch>" when
+         * patch_version != 0), or "" if empty. */
+        std::string to_string() const;
+
+        /** Parse a version string of the form "<major>[.<minor>[.<patch>]]".
+         * Returns true and populates result on success; leaves result unchanged
+         * and returns false otherwise. */
+        static bool parse(const std::string &s, OSVersion &result);
+
+        constexpr bool operator==(const OSVersion &other) const {
+            return major_version == other.major_version &&
+                   minor_version == other.minor_version &&
+                   patch_version == other.patch_version;
+        }
+
+        constexpr bool operator!=(const OSVersion &other) const {
+            return !(*this == other);
+        }
+
+        constexpr bool operator<(const OSVersion &other) const {
+            return major_version != other.major_version ? major_version < other.major_version :
+                   minor_version != other.minor_version ? minor_version < other.minor_version :
+                                                          patch_version < other.patch_version;
+        }
+
+        constexpr bool operator<=(const OSVersion &other) const {
+            return !(other < *this);
+        }
+
+        constexpr bool operator>(const OSVersion &other) const {
+            return other < *this;
+        }
+
+        constexpr bool operator>=(const OSVersion &other) const {
+            return !(*this < other);
+        }
+    };
+
+    /** Minimum OS deployment target version (currently supported on iOS and
+     * macOS). When empty, falls back to IPHONEOS_DEPLOYMENT_TARGET /
+     * MACOSX_DEPLOYMENT_TARGET if set, and otherwise to Halide's built-in
+     * platform default. */
+    OSVersion min_os_version;
+
     /** The specific processor to target or tune for. Mirrors
      * halide_target_processor_t in HalideRuntime.h and corresponds to
      * processor_name_map in Target.cpp.
@@ -216,8 +280,8 @@ struct Target {
     };
     Target() = default;
     Target(OS o, Arch a, int b, Processor pt, const std::vector<Feature> &initial_features = std::vector<Feature>(),
-           int vb = 0)
-        : os(o), arch(a), bits(b), vector_bits(vb), processor_tune(pt) {
+           int vb = 0, OSVersion min_os = OSVersion())
+        : os(o), arch(a), bits(b), vector_bits(vb), min_os_version(min_os), processor_tune(pt) {
         for (const auto &f : initial_features) {
             set_feature(f);
         }
@@ -299,6 +363,10 @@ struct Target {
      * a const reference. */
     Target without_feature(Feature f) const;
 
+    /** Return a copy of the target with the given minimum OS deployment target
+     * version set. */
+    Target with_min_os_version(OSVersion v) const;
+
     /** Is a fully feature GPU compute runtime enabled? I.e. is
      * Func::gpu_tile and similar going to work? Currently includes
      * CUDA, OpenCL, Metal and D3D12Compute. */
@@ -333,7 +401,8 @@ struct Target {
                bits == other.bits &&
                processor_tune == other.processor_tune &&
                features == other.features &&
-               vector_bits == other.vector_bits;
+               vector_bits == other.vector_bits &&
+               min_os_version == other.min_os_version;
     }
 
     bool operator!=(const Target &other) const {
@@ -465,6 +534,20 @@ Target get_jit_target_from_environment();
  * apis that do not correspond to any single target feature, returns
  * Target::FeatureEnd */
 Target::Feature target_feature_for_device_api(DeviceAPI api);
+
+namespace Internal {
+
+/** Return Halide's built-in default minimum OS deployment target version for
+ * the given OS, or an empty OSVersion if none applies. */
+Target::OSVersion default_min_os_version(Target::OS os);
+
+/** Resolve the requested minimum OS deployment target version for a Target:
+ * returns target.min_os_version if set, otherwise falls back to
+ * IPHONEOS_DEPLOYMENT_TARGET (iOS) or MACOSX_DEPLOYMENT_TARGET (macOS), or an
+ * empty OSVersion if neither is set. */
+Target::OSVersion resolve_requested_min_os_version(const Target &target);
+
+}  // namespace Internal
 
 }  // namespace Halide
 
