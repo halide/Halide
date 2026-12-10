@@ -2336,6 +2336,7 @@ vector<pair<string, string>> validate_slide_level(const Function &f, const LoopL
     }
 
     vector<pair<string, string>> result;
+    result.reserve(digits.size());
     for (size_t i = 0; i < digits.size(); i++) {
         result.emplace_back(digits[i], spanning[i]);
     }
