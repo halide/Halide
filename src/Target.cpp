@@ -257,7 +257,7 @@ Target calculate_host_target() {
     // recording what we're told. Which question to ask depends on the OS, not
     // the CPU, so there is one call per platform.
     ArmHostOps ops;
-    CpuDetect::ArmDetection detection{false, false};
+    CpuDetect::ArmDetection detection{false, false, 0};
 
 #ifdef __APPLE__
     detection = CpuDetect::detect_arm_features(ops, host_arm_arch);
@@ -280,21 +280,20 @@ Target calculate_host_target() {
     detection = CpuDetect::detect_arm_features(ops, host_arm_arch);
 #endif
 
-#if defined(__aarch64__)
-    // SME2 is a hardware capability, but without HAS_ATTR_TARGET_SME the local
-    // compiler can't emit the streaming-mode probe needed to determine the SME
-    // streaming vector length, so don't advertise SME2 support in that case.
-    if (!HAS_ATTR_TARGET_SME) {
+    constexpr bool can_probe_sme_svl = (HAS_ATTR_TARGET_SME != 0);
+
+    // SME2 requires a known streaming vector length. When the OS did not
+    // report it directly (e.g., via Apple sysctl), libHalide must probe it
+    // with rdsvl, which requires an aarch64 compiler with HAS_ATTR_TARGET_SME.
+    // Don't advertise SME2 if we cannot determine the streaming vector length.
+    if (detection.have_sme2 && detection.sme_streaming_vector_bits == 0 && !can_probe_sme_svl) {
         detection.have_sme2 = false;
     }
-#endif
 
     for (Target::Feature f : ops.features) {
-#if defined(__aarch64__)
         if (f == Target::SME2 && !detection.have_sme2) {
             continue;
         }
-#endif
         initial_features.push_back(f);
     }
 
@@ -303,15 +302,13 @@ Target calculate_host_target() {
         vector_bits = ops.get_sve_vector_length();
     }
 
-    if (detection.have_sme2) {
+    if (detection.have_sme2 && detection.sme_streaming_vector_bits == 0) {
         const int streaming_vector_bits = ops.get_sme_streaming_vector_length();
         Target::Feature sme_svl = Target::sme_svl_feature_from_bits(streaming_vector_bits);
         user_assert(sme_svl != Target::FeatureEnd)
             << "Detected unsupported SME streaming vector length " << streaming_vector_bits << " bits.\n";
         initial_features.push_back(sme_svl);
     }
-#else
-    (void)detection;
 #endif
 
 #else
@@ -1236,20 +1233,7 @@ Target::Feature Target::feature_from_name(const std::string &name) {
 }
 
 Target::Feature Target::sme_svl_feature_from_bits(int bits) {
-    switch (bits) {
-    case 128:
-        return Target::SME_SVL128;
-    case 256:
-        return Target::SME_SVL256;
-    case 512:
-        return Target::SME_SVL512;
-    case 1024:
-        return Target::SME_SVL1024;
-    case 2048:
-        return Target::SME_SVL2048;
-    default:
-        return Target::FeatureEnd;
-    }
+    return static_cast<Target::Feature>(CpuDetect::sme_svl_feature_from_bits(bits));
 }
 
 std::string Target::to_string() const {
