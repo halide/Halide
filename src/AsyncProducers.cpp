@@ -774,7 +774,7 @@ protected:
 
     Expr visit(const Call *op) override {
         if (op->call_type == Call::Halide && op->name == func_name) {
-            std::vector<Expr> args = op->args;
+            std::vector<Expr> args = mutate(op->args);
             args.push_back(ring_buffer_index);
             return op->with(args);
         }
