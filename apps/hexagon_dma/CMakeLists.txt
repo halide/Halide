@@ -16,13 +16,14 @@ find_package(Halide REQUIRED)
 # hexagon_dma target feature. They are exercised on the host by linking against
 # mock_dma_implementation.cpp, which stands in for the real Hexagon DMA driver.
 
-# These pipelines don't touch any GPU/device APIs, so always build them for a
-# plain "host-hexagon_dma" target rather than inheriting the ambient
-# Halide_TARGET. CI configures Halide_TARGET to things like host-cuda or
-# host-vulkan-... to exercise GPU apps, and combining hexagon_dma with an
-# unrelated device API breaks target auto-detection (e.g. querying the host's
-# CUDA compute capability JIT-compiles the whole combined runtime, which then
-# fails to link against hexagon_dma's driver-only symbols).
+# These pipelines don't touch any GPU/device APIs, so always build them for the
+# `cmake` target (the architecture being compiled for, without extra features)
+# plus hexagon_dma, rather than inheriting the ambient Halide_TARGET. CI
+# configures Halide_TARGET to things like host-cuda or host-vulkan-... to
+# exercise GPU apps, and combining hexagon_dma with an unrelated device API
+# breaks target auto-detection (e.g. querying the host's CUDA compute capability
+# JIT-compiles the whole combined runtime, which then fails to link against
+# hexagon_dma's driver-only symbols).
 
 # Build the full RO+RW schedule matrix when requested (mirrors the Makefile's
 # SCHEDULE_ALL). By default we build only the RW async/split/split_async
@@ -63,7 +64,7 @@ foreach (type_name IN ITEMS nv12 p010)
             pipeline_${type_name}_linear_rw_${label}
             FROM pipeline_yuv_linear_basic.generator
             GENERATOR pipeline_yuv_linear_basic
-            TARGETS host
+            TARGETS cmake
             FEATURES hexagon_dma
             PARAMS schedule=${sched} use_dma_for_output=true ${${type_name}_types}
         )
@@ -75,7 +76,7 @@ foreach (type_name IN ITEMS nv12 p010)
             pipeline_${type_name}_linear_ro_${label}
             FROM pipeline_yuv_linear_basic.generator
             GENERATOR pipeline_yuv_linear_basic
-            TARGETS host
+            TARGETS cmake
             FEATURES hexagon_dma
             PARAMS schedule=${sched} use_dma_for_output=false ${${type_name}_types}
         )
@@ -99,7 +100,7 @@ foreach (label IN LISTS rw_schedules)
         pipeline_raw_linear_interleaved_rw_${label}
         FROM pipeline_raw_linear_interleaved_basic.generator
         GENERATOR pipeline_raw_linear_interleaved_basic
-        TARGETS host
+        TARGETS cmake
         FEATURES hexagon_dma
         PARAMS schedule=${sched} use_dma_for_output=true
     )
@@ -111,7 +112,7 @@ foreach (label IN LISTS ro_schedules)
         pipeline_raw_linear_interleaved_ro_${label}
         FROM pipeline_raw_linear_interleaved_basic.generator
         GENERATOR pipeline_raw_linear_interleaved_basic
-        TARGETS host
+        TARGETS cmake
         FEATURES hexagon_dma
         PARAMS schedule=${sched} use_dma_for_output=false
     )
