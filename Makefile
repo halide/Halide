@@ -952,6 +952,7 @@ RUNTIME_LL_COMPONENTS = \
   posix_math \
   powerpc \
   ptx_dev \
+  riscv \
   wasm_math \
   win32_math \
   x86 \

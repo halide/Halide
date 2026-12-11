@@ -793,7 +793,7 @@ private:
     llvm::Value *codegen_vector_load(const Type &type, const std::string &name, const Expr &base,
                                      const Buffer<> &image, const Parameter &param, const ModulusRemainder &alignment,
                                      bool is_streaming, llvm::Value *vpred = nullptr,
-                                     bool slice_to_native = true, llvm::Value *stride = nullptr);
+                                     bool slice_to_native = true, const Expr &stride = Expr());
 
     virtual void codegen_predicated_load(const Load *op);
     virtual void codegen_predicated_store(const Store *op);
