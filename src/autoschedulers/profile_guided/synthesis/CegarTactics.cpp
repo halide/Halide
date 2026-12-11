@@ -1058,6 +1058,46 @@ void place_primary_clone(FuncScheduleSpec &fs,
     fs.est_roofline_ns *= 0.25;
 }
 
+// Returns true when soft-cut root `pnode` is legally eligible for `clone_in` dissolution and
+// recomputation across `m` consumers costs less than DRAM traffic at the machine's ridge point.
+bool is_soft_cut_eligible_for_cloning(const ScheduleTree &base_tree,
+                                      const FuncGraphInfo &dag,
+                                      const FuncNode &pnode,
+                                      const GrammarConfig &gtune,
+                                      double ridge,
+                                      int64_t &alu_ops_out,
+                                      double &rhs_dram_out) {
+    const FuncScheduleSpec *orig = base_tree.find_func(pnode.name);
+    if (!orig || orig->placement != PlacementKind::ComputeRoot ||
+        orig->has_lock(ScheduleLock::Placement) ||
+        has_staging(*orig, StagingKind::SplitCone) ||
+        is_hard_semantic_cut_node(pnode) ||
+        num_func_stages(pnode) != 1 ||
+        any_outgoing_edge_has_gather(dag, pnode)) {
+        return false;
+    }
+    for (size_t ui = 0; ui < base_tree.funcs.size(); ++ui) {
+        const FuncScheduleSpec &ufs = base_tree.funcs[ui];
+        if ((ufs.placement == PlacementKind::ComputeAt ||
+             ufs.placement == PlacementKind::StoreAtComputeAt) &&
+            (ufs.compute_at_func == pnode.name || ufs.store_at_func == pnode.name)) {
+            if (!can_inline_func(dag.nodes[ui]) || ufs.has_lock(ScheduleLock::Placement)) {
+                return false;
+            }
+        }
+    }
+    const size_t m = pnode.consumers.size();
+    if (m < 2 || static_cast<int>(m) > gtune.clone_in_max_consumers) {
+        return false;
+    }
+    alu_ops_out = total_node_alu_ops(pnode);
+    const double lhs_flops =
+        static_cast<double>(m - 1) * static_cast<double>((std::max)(int64_t{1}, alu_ops_out));
+    rhs_dram_out = ridge * static_cast<double>(m + 1) *
+                   static_cast<double>((std::max)(1, pnode.bytes_per_point));
+    return lhs_flops < rhs_dram_out;
+}
+
 void propose_soft_cut_clone_in_moves(const ScheduleTree &base_tree,
                                      const FuncGraphInfo &dag,
                                      const FuncNode &focus_node,
@@ -1070,7 +1110,6 @@ void propose_soft_cut_clone_in_moves(const ScheduleTree &base_tree,
     }
 
     const std::vector<int> candidate_indices = collect_clone_candidates(dag, focus_node);
-
     const bool is_gpu = hw_model.caps.is_gpu;
     const HardwareProfile &hw = hw_model.raw_profile;
     const double ridge = (std::max)(1.0, hw.memory_system.ridge_point_flops_per_byte);
@@ -1080,41 +1119,9 @@ void propose_soft_cut_clone_in_moves(const ScheduleTree &base_tree,
             continue;
         }
         const FuncNode &pnode = dag.nodes[p_idx];
-        const FuncScheduleSpec *orig = base_tree.find_func(pnode.name);
-        if (!orig || orig->placement != PlacementKind::ComputeRoot ||
-            orig->has_lock(ScheduleLock::Placement) ||
-            has_staging(*orig, StagingKind::SplitCone) ||
-            is_hard_semantic_cut_node(pnode) ||
-            num_func_stages(pnode) != 1 ||
-            any_outgoing_edge_has_gather(dag, pnode)) {
-            continue;
-        }
-        bool non_inlineable_upstream = false;
-        for (size_t ui = 0; ui < base_tree.funcs.size(); ++ui) {
-            const FuncScheduleSpec &ufs = base_tree.funcs[ui];
-            if ((ufs.placement == PlacementKind::ComputeAt ||
-                 ufs.placement == PlacementKind::StoreAtComputeAt) &&
-                (ufs.compute_at_func == pnode.name || ufs.store_at_func == pnode.name)) {
-                if (!can_inline_func(dag.nodes[ui]) || ufs.has_lock(ScheduleLock::Placement)) {
-                    non_inlineable_upstream = true;
-                    break;
-                }
-            }
-        }
-        if (non_inlineable_upstream) {
-            continue;
-        }
-
-        const size_t m = pnode.consumers.size();
-        if (m < 2 || static_cast<int>(m) > gtune.clone_in_max_consumers) {
-            continue;
-        }
-        const int64_t alu_ops = total_node_alu_ops(pnode);
-        const double lhs_flops =
-            static_cast<double>(m - 1) * static_cast<double>((std::max)(int64_t{1}, alu_ops));
-        const double rhs_dram = ridge * static_cast<double>(m + 1) *
-                                static_cast<double>((std::max)(1, pnode.bytes_per_point));
-        if (lhs_flops >= rhs_dram) {
+        int64_t alu_ops = 0;
+        double rhs_dram = 0.0;
+        if (!is_soft_cut_eligible_for_cloning(base_tree, dag, pnode, gtune, ridge, alu_ops, rhs_dram)) {
             continue;
         }
 
@@ -1142,7 +1149,7 @@ void propose_soft_cut_clone_in_moves(const ScheduleTree &base_tree,
                 }
             }
             const double inline_extra_flops =
-                static_cast<double>((std::max)(0, sites_in_dc + static_cast<int>(m) - 2)) *
+                static_cast<double>((std::max)(0, sites_in_dc + static_cast<int>(pnode.consumers.size()) - 2)) *
                 static_cast<double>((std::max)(int64_t{1}, alu_ops));
             if (inline_extra_flops < rhs_dram) {
                 ScheduleTree inline_cand = cand;

@@ -369,6 +369,51 @@ public:
         return "GatherSplitCone";
     }
 
+    // Returns direct consumers of `pnode` whose incoming edge is a sparse or data-dependent gather.
+    static std::vector<const FuncNode *> find_gather_consumers(
+        const FuncGraphInfo &dag,
+        const FuncNode &pnode,
+        const std::set<std::pair<std::string, std::string>> &sparse_gather_edges) {
+        std::vector<int64_t> prod_exts;
+        prod_exts.reserve(pnode.root_bounds.size());
+        for (const DimBound &db : pnode.root_bounds) {
+            prod_exts.push_back(db.extent_est);
+        }
+
+        std::vector<const FuncNode *> result;
+        for (const std::string &cname : pnode.consumers) {
+            const FuncNode *cn = dag.find_node(cname);
+            if (!cn) {
+                continue;
+            }
+            bool edge_gathers = sparse_gather_edges.count({pnode.name, cn->name}) > 0;
+            for (const EdgeFootprint &ef : cn->incoming_edges) {
+                if (ef.producer_name != pnode.name) {
+                    continue;
+                }
+                if (ef.has_data_dependent_gather) {
+                    edge_gathers = true;
+                    break;
+                }
+                for (size_t d = 0; d < ef.relation.dims.size() && d < prod_exts.size(); ++d) {
+                    if (ef.relation.dims[d].is_data_dependent() &&
+                        ef.relation.dims[d].distinct_exprs > 0 &&
+                        ef.relation.dims[d].distinct_exprs < prod_exts[d]) {
+                        edge_gathers = true;
+                        break;
+                    }
+                }
+                if (edge_gathers) {
+                    break;
+                }
+            }
+            if (edge_gathers) {
+                result.push_back(cn);
+            }
+        }
+        return result;
+    }
+
     void propose(const TacticalContext &ctx,
                  const ScheduleTree &base_tree,
                  std::vector<ScheduleMove> &out) const override {
@@ -388,49 +433,13 @@ public:
             }
             const FuncScheduleSpec *orig_ps = base_tree.find_func(pnode.name);
             if (!orig_ps || orig_ps->placement != PlacementKind::ComputeRoot ||
-                orig_ps->has_lock(ScheduleLock::Placement)) {
-                continue;
-            }
-            if (has_staging(*orig_ps, StagingKind::SplitCone)) {
+                orig_ps->has_lock(ScheduleLock::Placement) ||
+                has_staging(*orig_ps, StagingKind::SplitCone)) {
                 continue;
             }
 
-            std::vector<int64_t> prod_exts;
-            for (const DimBound &db : pnode.root_bounds) {
-                prod_exts.push_back(db.extent_est);
-            }
-
-            std::vector<const FuncNode *> gather_direct_consumers;
-            for (const std::string &cname : pnode.consumers) {
-                const FuncNode *cn = ctx.dag.find_node(cname);
-                if (!cn) {
-                    continue;
-                }
-                bool edge_gathers = sparse_gather_edges.count({pnode.name, cn->name}) > 0;
-                for (const EdgeFootprint &ef : cn->incoming_edges) {
-                    if (ef.producer_name != pnode.name) {
-                        continue;
-                    }
-                    if (ef.has_data_dependent_gather) {
-                        edge_gathers = true;
-                        break;
-                    }
-                    for (size_t d = 0; d < ef.relation.dims.size() && d < prod_exts.size(); ++d) {
-                        if (ef.relation.dims[d].is_data_dependent() &&
-                            ef.relation.dims[d].distinct_exprs > 0 &&
-                            ef.relation.dims[d].distinct_exprs < prod_exts[d]) {
-                            edge_gathers = true;
-                            break;
-                        }
-                    }
-                    if (edge_gathers) {
-                        break;
-                    }
-                }
-                if (edge_gathers) {
-                    gather_direct_consumers.push_back(cn);
-                }
-            }
+            const std::vector<const FuncNode *> gather_direct_consumers =
+                find_gather_consumers(ctx.dag, pnode, sparse_gather_edges);
             if (gather_direct_consumers.empty()) {
                 continue;
             }
@@ -632,34 +641,23 @@ private:
         }
     }
 
-    // Hoists a multi-octave 4D `(x, y, z, c)` slice-independent pyramid inside one outer fused
-    // `(z, c)` parallel loop on the pyramid sink `snode`, re-anchoring internal octaves and helpers
-    // so all 2D octave slices stay L1/L2-resident per thread.
-    void propose_zc_hoist(const TacticalContext &ctx,
-                          const ScheduleTree &base_tree,
-                          const FuncNode &snode,
-                          uint64_t llc_cap,
-                          std::vector<ScheduleMove> &out) const {
-        if (is_extern_func(snode) || snode.root_bounds.size() < 4 || snode.stages.size() != 1 ||
-            !snode.stages[0].is_pure) {
-            return;
-        }
-        const FuncScheduleSpec *ss = base_tree.find_func(snode.name);
-        if (!ss || ss->placement != PlacementKind::ComputeRoot ||
-            ss->has_lock(ScheduleLock::Stages)) {
-            return;
-        }
+    // Collects all upstream nodes exclusively feeding `snode` with matching `(z, c)` slice
+    // extents whose 2D slice fits within `llc_cap / 2`. Sets `saw_pyramid_octave` when at least
+    // one cone member sits at `pyramid_octave >= 1`.
+    static void collect_zc_pyramid_cone(const FuncGraphInfo &dag,
+                                        const ScheduleTree &base_tree,
+                                        const FuncNode &snode,
+                                        uint64_t llc_cap,
+                                        std::set<int> &cone,
+                                        std::vector<int> &cone_members,
+                                        bool &saw_pyramid_octave) {
         const int64_t z_ext = snode.root_bounds[2].extent_est;
         const int64_t c_ext = snode.root_bounds[3].extent_est;
-        if (z_ext * c_ext < 4) {
-            return;
-        }
+        cone.insert(snode.topo_index);
+        saw_pyramid_octave = (snode.pyramid_octave >= 1);
 
-        std::set<int> cone{snode.topo_index};
-        std::vector<int> cone_members;
-        bool saw_pyramid_octave = (snode.pyramid_octave >= 1);
         for (int i = snode.topo_index - 1; i >= 0; --i) {
-            const FuncNode &un = ctx.dag.nodes[static_cast<size_t>(i)];
+            const FuncNode &un = dag.nodes[static_cast<size_t>(i)];
             const bool is_octave0_multiscale_cut =
                 (un.is_structural_cut && un.pyramid_octave == 0 &&
                  un.cut_reason == CutReason::MultiscaleBoundary);
@@ -671,7 +669,7 @@ private:
             }
             const bool all_in_cone = std::all_of(
                 un.consumers.begin(), un.consumers.end(), [&](const std::string &cn) {
-                    const FuncNode *cnode = ctx.dag.find_node(cn);
+                    const FuncNode *cnode = dag.find_node(cn);
                     return cnode != nullptr && cone.count(cnode->topo_index) > 0;
                 });
             if (!all_in_cone) {
@@ -692,17 +690,39 @@ private:
                 saw_pyramid_octave = true;
             }
         }
-        if (cone_members.empty() || !saw_pyramid_octave) {
+    }
+
+    // Hoists a multi-octave 4D `(x, y, z, c)` slice-independent pyramid inside one outer fused
+    // `(z, c)` parallel loop on the pyramid sink `snode`, re-anchoring internal octaves and helpers
+    // so all 2D octave slices stay L1/L2-resident per thread.
+    void propose_zc_hoist(const TacticalContext &ctx,
+                          const ScheduleTree &base_tree,
+                          const FuncNode &snode,
+                          uint64_t llc_cap,
+                          std::vector<ScheduleMove> &out) const {
+        if (is_extern_func(snode) || snode.root_bounds.size() < 4 || snode.stages.size() != 1 ||
+            !snode.stages[0].is_pure) {
+            return;
+        }
+        const FuncScheduleSpec *ss = base_tree.find_func(snode.name);
+        if (!ss || ss->placement != PlacementKind::ComputeRoot ||
+            ss->has_lock(ScheduleLock::Stages) ||
+            snode.root_bounds[2].extent_est * snode.root_bounds[3].extent_est < 4) {
             return;
         }
 
-        if (cone_has_external_anchor(base_tree, ctx.dag, cone)) {
+        std::set<int> cone;
+        std::vector<int> cone_members;
+        bool saw_pyramid_octave = false;
+        collect_zc_pyramid_cone(ctx.dag, base_tree, snode, llc_cap, cone, cone_members, saw_pyramid_octave);
+        if (cone_members.empty() || !saw_pyramid_octave ||
+            cone_has_external_anchor(base_tree, ctx.dag, cone)) {
             return;
         }
 
         ScheduleTree zc_cand = base_tree;
-        // Clear internal placements for non-inlined members of `cone` before re-tiling `snode`
-        // so `tile_and_order_stage` and `attach_compute_at` see no stale loop anchors.
+        // Clear internal placements for non-inlined cone members before re-tiling `snode` so
+        // `tile_and_order_stage` and `attach_compute_at` see no stale loop anchors.
         std::vector<int> hoist_members;
         for (int u_idx : cone_members) {
             FuncScheduleSpec &us = zc_cand.funcs[static_cast<size_t>(u_idx)];
@@ -750,10 +770,9 @@ private:
             us.stages.clear();
             if (un.stages.size() == 1 && un.stages[0].is_pure && !un.root_bounds.empty()) {
                 const int u_vlanes = natural_vector_lanes(un, ctx.hw_model.raw_profile);
-                const int64_t u_ext0 = un.root_bounds[0].extent_est;
-                StageScheduleSpec ust0;
-                ust0.stage_index = 0;
-                if (u_vlanes >= 2 && u_ext0 >= 2) {
+                if (u_vlanes >= 2 && un.root_bounds[0].extent_est >= 2) {
+                    StageScheduleSpec ust0;
+                    ust0.stage_index = 0;
                     const TailStrategy u_tail =
                         un.round_up_safe ? TailStrategy::RoundUp : TailStrategy::GuardWithIf;
                     ust0.splits.push_back(

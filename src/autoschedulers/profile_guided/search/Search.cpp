@@ -1072,9 +1072,43 @@ void record_bottlenecks(const SearchInputs &in, SearchState &st, const std::vect
     }
 }
 
+// Legalizes, prunes, deduplicates, and ranks proposed CEGAR moves ascending by surrogate-predicted
+// pipeline time.
+std::vector<ScheduleMove> filter_and_rank_cegar_moves(const SearchInputs &in,
+                                                      SearchState &st,
+                                                      const TraceReport &trace_ref,
+                                                      std::vector<ScheduleMove> &raw_moves) {
+    const HardwareProfile &hw = in.hw_model.raw_profile;
+    const int num_subgraphs = (std::max)(1, static_cast<int>(in.dag.subgraphs.size()));
+    std::vector<ScheduleMove> feasible_neighbors;
+    std::set<uint64_t> neighbor_hashes = st.evaluated_hashes;
+    neighbor_hashes.insert(st.best_tree.structural_hash());
+
+    for (ScheduleMove &mv : raw_moves) {
+        const int sg_id = std::clamp(mv.subgraph_id, 0, num_subgraphs - 1);
+        apply_hardware_binding_and_legality(
+            mv.candidate, in.dag, &trace_ref, in.target, hw, in.options.tuning.grammar);
+        PruneDecision pd = evaluate_and_prune_subgraph(
+            mv.candidate, in.dag, trace_ref, sg_id, in.target, hw,
+            in.options.memory_limit_bytes, in.options.tuning);
+        if (!pd.feasible || !neighbor_hashes.insert(mv.candidate.structural_hash()).second) {
+            continue;
+        }
+        mv.estimated_delta_ns = predict_move_ns(
+            st.surrogate, mv, in.dag, in.trace, in.hw_model,
+            st.best_metrics, st.log.surrogate_rounds.back());
+        feasible_neighbors.push_back(std::move(mv));
+    }
+
+    std::stable_sort(feasible_neighbors.begin(), feasible_neighbors.end(),
+                     [](const ScheduleMove &a, const ScheduleMove &b) {
+                         return a.estimated_delta_ns < b.estimated_delta_ns;
+                     });
+    return feasible_neighbors;
+}
+
 int run_one_cegar_round(const SearchInputs &in, SearchState &st, int round, double reserve_sec) {
     const SearchConfig &stune = in.options.tuning.search;
-    const HardwareProfile &hw = in.hw_model.raw_profile;
     TraceReport empty_trace;
     const TraceReport &trace_ref = in.trace != nullptr ? *in.trace : empty_trace;
 
@@ -1101,35 +1135,8 @@ int run_one_cegar_round(const SearchInputs &in, SearchState &st, int round, doub
         TacticRegistry::cegar_registry().propose_raw_moves(tctx, st.best_tree);
     append_pareto_crossover(st.best_tree, in.dag, st.timed_candidates, raw_moves);
 
-    const int num_subgraphs = (std::max)(1, static_cast<int>(in.dag.subgraphs.size()));
-    std::vector<ScheduleMove> feasible_neighbors;
-    std::set<uint64_t> neighbor_hashes = st.evaluated_hashes;
-    neighbor_hashes.insert(st.best_tree.structural_hash());
-
-    for (ScheduleMove &mv : raw_moves) {
-        const int sg_id = std::clamp(mv.subgraph_id, 0, num_subgraphs - 1);
-        apply_hardware_binding_and_legality(
-            mv.candidate, in.dag, &trace_ref, in.target, hw,
-            in.options.tuning.grammar);
-        PruneDecision pd = evaluate_and_prune_subgraph(
-            mv.candidate, in.dag, trace_ref, sg_id, in.target, hw,
-            in.options.memory_limit_bytes, in.options.tuning);
-        if (!pd.feasible) {
-            continue;
-        }
-        if (!neighbor_hashes.insert(mv.candidate.structural_hash()).second) {
-            continue;
-        }
-        mv.estimated_delta_ns = predict_move_ns(
-            st.surrogate, mv, in.dag, in.trace, in.hw_model,
-            st.best_metrics, st.log.surrogate_rounds.back());
-        feasible_neighbors.push_back(std::move(mv));
-    }
-
-    std::stable_sort(feasible_neighbors.begin(), feasible_neighbors.end(),
-                     [](const ScheduleMove &a, const ScheduleMove &b) {
-                         return a.estimated_delta_ns < b.estimated_delta_ns;
-                     });
+    const std::vector<ScheduleMove> feasible_neighbors =
+        filter_and_rank_cegar_moves(in, st, trace_ref, raw_moves);
 
     aslog(1) << "ProfileGuided [Phase 4]: evaluating up to " << feasible_neighbors.size()
              << " counter-guided neighbors ranked by the surrogate ("
