@@ -401,11 +401,7 @@ ScheduleTree run_search(const Pipeline &pipeline,
     decision_log->record_phase("phase2_grammar_and_prune", timer.elapsed_sec() - t_p2, timer);
 
     if (!can_host_jit_execute(target) && options.exec_hook.empty()) {
-        std::vector<ScheduleTree> rank0_per_sg(static_cast<size_t>(num_subgraphs));
-        for (int s = 0; s < num_subgraphs; ++s) {
-            rank0_per_sg[static_cast<size_t>(s)] = subgraph_pools[static_cast<size_t>(s)][0];
-        }
-        ScheduleTree roofline_winner = graft_or_single(dag, rank0_per_sg);
+        ScheduleTree roofline_winner = rank0_composite(dag, subgraph_pools);
         const double est_ms = estimate_total_roofline_ns(roofline_winner) * 1e-6;
         decision_log->outcome_mode = "analytical_roofline";
         decision_log->equivalence_verified = true;
@@ -439,7 +435,8 @@ ScheduleTree run_search(const Pipeline &pipeline,
                           subgraphs,
                           subgraph_pools};
     SearchState st{timer, *decision_log, surrogate};
-    st.best_tree = seed_state.baseline;
+    // If no candidate is ever measured, this is the schedule PGAS emits.
+    st.best_tree = has_refined_seed_time ? seed_state.baseline : rank0_composite(dag, subgraph_pools);
     st.total_evaluations = total_evals;
     st.best_metrics = seed_state.seed_metrics;
     st.baseline_wall_ns = seed_state.seed_wall_ns;

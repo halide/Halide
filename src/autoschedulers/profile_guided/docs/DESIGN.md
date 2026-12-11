@@ -163,7 +163,9 @@ Phases 0–1 and the final application and emission; `run_search`
 `run_bottleneck_cegar`, `guard_and_confirm`), which read a read-only
 `SearchInputs` and update a mutable `SearchState`. When the target cannot run
 locally and there is no `exec_hook`, `run_search` returns the grafted rank-0
-Roofline candidates without measuring.
+Roofline candidates without measuring. If the budget runs out before any whole
+pipeline is timed, it emits the same graft, with each subgraph's isolated
+screening winner in place of its rank-0 candidate where one was measured.
 
 ```mermaid
 flowchart TD

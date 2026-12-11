@@ -355,6 +355,13 @@ formulas.
   costs should all read `CostModelParams` / `MemoryHierarchy`. The measured DRAM
   bandwidth stays out of the legacy thresholds until they are retired (it
   regressed `local_laplacian`; Section 5.12).
+- The Pruner's Roofline charges `alloc_ns_per_byte` for every non-output root
+  (Section 5.18). Where the host probe measures a nonzero allocation cost
+  (0.149 ns/byte on the Ryzen 5950X, ~0 on the M5 Max), this ranks `lens_blur`
+  pyramid levels inlined, which runs ~9 ms slower than keeping them at root;
+  dropping the term on CPU fixes that but regresses `stencil_chain` 0.62x.
+  Neither the Pruner nor `RecomputeOrStore` charges the compounding recompute of
+  inlining a chain of pyramid levels.
 
 **Footprint simulators**: Placement (`init_root_tile_box`,
 `compute_gpu_per_thread_consumer_box`) and Pruner
@@ -786,3 +793,29 @@ codegen, and `simdgroup_matrix` codegen. M5 Max (20 s, 10-app subset): **CPU
 ### 5.17 Code cleanup
 
 See Section 2.
+
+### 5.18 Windows regression hunt
+
+On the Ryzen 5950X, a 30 s CPU sweep after the cleanup gave **0.694x** against
+the **0.809x** of Section 5.12, with `bgu` 34 ms (8.7 ms at `47abe3d0e`) and
+`local_laplacian` 84 ms (28.6 ms). An A/B against the pre-cleanup plugin showed
+parity (1.014x), so the cleanup was not the cause. Windows full-pipeline
+compiles take up to 25 s, so whole-pipeline batches often all time out, and:
+
+- **Unmeasured fallback**: the tournament engine emitted the grafted rank-0
+  composite when nothing was measured, but the `groups` engine emitted the
+  conservative baseline. It now emits the rank-0 graft, using isolated
+  screening winners where measured (Section 2.2 of DESIGN.md). Searches that
+  measure a winner are unaffected. Paired with the plugin before the change
+  (fixed core Halide for both): `bgu` 3.96x, `local_laplacian` 3.69x,
+  `lens_blur` 0.74x; **CPU 0.678x → 0.822x** vs handwritten (4/17 → 9/17
+  wins).
+- **Pyramid ranking** (`be59f6255`): see the Roofline allocation item in Section
+  3; it is why `lens_blur`'s rank-0 fallback is slower than the baseline.
+- **Dropped assertion** (core Halide): a Phase 4 `Neighbor` move on
+  `conv_layer` gave `conv` a `bound_extent` smaller than its unrolled `RoundUp`
+  split. Its stores were then provably out of bounds, and the simplifier
+  removed the whole pipeline body along with the always-failing bounds assertion
+  before them, so the schedule "ran" in 0.4 µs and wrote nothing. It won Phase 4
+  and shipped when Phase 5 verification was skipped. The simplifier now keeps
+  an always-failing assertion and drops only the code after it.

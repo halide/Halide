@@ -30,6 +30,17 @@ inline ScheduleTree graft_or_single(const FuncGraphInfo &dag,
     return graft_subgraph_schedules(dag, per_sg);
 }
 
+// The analytical Roofline pick: each subgraph's Phase 2 rank-0 candidate, grafted together.
+inline ScheduleTree rank0_composite(const FuncGraphInfo &dag,
+                                    const std::vector<std::vector<ScheduleTree>> &subgraph_pools) {
+    std::vector<ScheduleTree> per_sg;
+    per_sg.reserve(subgraph_pools.size());
+    for (const std::vector<ScheduleTree> &pool : subgraph_pools) {
+        per_sg.push_back(pool[0]);
+    }
+    return graft_or_single(dag, per_sg);
+}
+
 // Adds one surrogate observation per Func with profiled time in `res`.
 inline void record_surrogate_observations(SurrogateModel &surrogate,
                                           const ScheduleTree &candidate,

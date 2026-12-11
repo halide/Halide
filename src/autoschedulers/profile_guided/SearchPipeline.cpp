@@ -72,6 +72,11 @@ bool is_valid_wall(const CandidateRunResult &r) {
     return r.succeeded && r.wall_time_ns > 0.0 && std::isfinite(r.wall_time_ns);
 }
 
+// True once some candidate has a measured whole-pipeline time.
+bool has_measured_best(const SearchState &st) {
+    return std::isfinite(st.best_score_ns) && st.best_score_ns > 0.0;
+}
+
 // Share of the remaining budget given to one measured batch.
 struct BudgetSlice {
     double frac;       // of the budget left after the caller's reserve
@@ -791,6 +796,10 @@ void screen_isolated_then_graft(const SearchInputs &in,
                                 double phase4_reserve) {
     SubgraphWinners winners(in);
     const std::vector<int> screened = screen_isolated_subgraphs(in, st, heavy, phase4_reserve, winners);
+    if (!has_measured_best(st)) {
+        // Until a whole pipeline is timed, the best guess grafts the isolated winners.
+        st.best_tree = graft_or_single(in.dag, winners.top1);
+    }
     const std::vector<ScheduleTree> seeds =
         build_grafted_seed_composites(in, st, winners, screened, all_root_recomp);
     if (!seeds.empty() && !st.timer.expired(1.5)) {
@@ -1306,8 +1315,7 @@ void guard_and_confirm(const SearchInputs &in, SearchState &st) {
     synthesize_fast_path_guards(
         emitted, in.dag, in.options.tuning.grammar);
 
-    const bool winner_measured =
-        std::isfinite(st.best_score_ns) && st.best_score_ns > 0.0;
+    const bool winner_measured = has_measured_best(st);
     if (!winner_measured) {
         st.best_tree = emitted;
     } else if (emitted.structural_hash() != st.best_tree.structural_hash() &&
@@ -1351,8 +1359,7 @@ void guard_and_confirm(const SearchInputs &in, SearchState &st) {
     st.log.record_phase(
         "phase5_equivalence_verify", st.timer.elapsed_sec() - t_p5, st.timer,
         eq.mismatch_detail);
-    const bool has_best =
-        std::isfinite(st.best_score_ns) && st.best_score_ns > 0.0;
+    const bool has_best = has_measured_best(st);
     const bool has_base =
         std::isfinite(st.baseline_wall_ns) && st.baseline_wall_ns > 0.0;
     st.log.outcome_mode = has_best ? "profile_guided" : "budget_fallback";
