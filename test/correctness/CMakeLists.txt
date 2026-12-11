@@ -682,6 +682,7 @@ tests(
     GROUPS correctness multithreaded
     SOURCES
     # keep-sorted start
+    assertion_failure_before_unreachable_code.cpp
     assertion_failure_in_parallel_for.cpp
     async.cpp
     async_copy_chain.cpp

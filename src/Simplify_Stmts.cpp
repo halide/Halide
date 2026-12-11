@@ -539,6 +539,15 @@ Stmt Simplify::visit(const Block *op) {
             }
         }
 
+        // Code after an assertion that always fails never runs, but the assertion itself does,
+        // so drop the rest instead of letting its unreachability escape this block.
+        if (std::any_of(result.begin(), result.end(), [](const Stmt &s) {
+                const AssertStmt *a = s.as<AssertStmt>();
+                return a && is_const_zero(a->condition);
+            })) {
+            return Block::make(result);
+        }
+
         Stmt new_rest = mutate(rest);
         Stmt learned_new_rest = knowledge.substitute_facts(new_rest);
         if (!learned_new_rest.same_as(new_rest)) {
