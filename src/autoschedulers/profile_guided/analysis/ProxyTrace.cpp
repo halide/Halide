@@ -23,7 +23,6 @@ namespace ProfileGuided {
 
 namespace {
 
-constexpr uint64_t kMaxProxyTraceEvents = 5000000;
 // The first trace attempt materializes Funcs up to this size at root: structural cuts, Funcs
 // with several consumers, and every `kTraceRootStride`-th Func.
 constexpr int64_t kMaxTraceRootBytes = int64_t(64) << 20;
@@ -53,6 +52,7 @@ struct FuncTraceAccumulator {
 
 struct ProxyTraceJITContext : JITUserContext {
     std::mutex mutex;
+    uint64_t max_events = 5000000ULL;
     std::atomic<uint64_t> event_count{0};
     std::atomic<int32_t> next_id{1};
     std::atomic<bool> hit_event_cap{false};
@@ -81,7 +81,7 @@ struct ProxyTraceJITContext : JITUserContext {
         }
         auto *self = static_cast<ProxyTraceJITContext *>(ucon);
         uint64_t cur = self->event_count.fetch_add(1, std::memory_order_relaxed) + 1;
-        if (cur > kMaxProxyTraceEvents) {
+        if (cur > self->max_events) {
             self->hit_event_cap.store(true, std::memory_order_relaxed);
             return halide_error_code_trace_failed;
         }
@@ -351,6 +351,7 @@ TraceReport run_proxy_trace(const Pipeline &pipeline,
     };
 
     ProxyTraceJITContext ctx;
+    ctx.max_events = options.tuning.func_graph.max_proxy_trace_events;
     bool ok = false;
     try {
         ok = execute_trace_attempt(/*materialize_all_safe_funcs=*/true, ctx);

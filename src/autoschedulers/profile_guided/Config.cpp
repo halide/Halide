@@ -83,6 +83,10 @@ void visit(FuncGraphConfig &c, V &&v) {
     v("shared_helper_inline_max_ops", c.shared_helper_inline_max_ops, 0);
     v("max_phase_lcm_period", c.max_phase_lcm_period, 1);
     v("sublinear_probe_max_growth_ratio", c.sublinear_probe_max_growth_ratio, Positive{});
+    v("max_proxy_trace_events", c.max_proxy_trace_events, uint64_t{1000});
+    v("max_fused_gpu_octaves", c.max_fused_gpu_octaves, 1);
+    v("gpu_split_min_members", c.gpu_split_min_members, 2);
+    v("gpu_split_passes", c.gpu_split_passes, 0);
 }
 
 template<typename V>
@@ -114,6 +118,9 @@ void visit(GrammarConfig &c, V &&v) {
     v("small_rvar_unroll_product_cap", c.small_rvar_unroll_product_cap, 1);
     v("max_unrolled_rvar_ast_ops", c.max_unrolled_rvar_ast_ops, 16);
     v("specialize_max_const_extent", c.specialize_max_const_extent, 0);
+    v("max_param_guards", c.max_param_guards, 0);
+    v("max_explicit_fold_rows", c.max_explicit_fold_rows, 2);
+    v("large_gpu_table_inline_bytes", c.large_gpu_table_inline_bytes, uint64_t{1024});
     v("clone_in_max_consumers", c.clone_in_max_consumers, 0);
     v("clone_in_max_recompute_ratio", c.clone_in_max_recompute_ratio, Positive{});
     v("coprime_pad_max_overhead_ratio", c.coprime_pad_max_overhead_ratio, NonNegative{});
@@ -157,6 +164,9 @@ void visit(PrunerConfig &c, V &&v) {
     v("unstaged_operand_reload_factor", c.unstaged_operand_reload_factor, Positive{});
     v("default_contraction_trips", c.default_contraction_trips, uint64_t{1});
     v("max_dispatched_tasks", c.max_dispatched_tasks, Positive{});
+    v("gpu_sustained_peak_fraction", c.gpu_sustained_peak_fraction, Positive{});
+    v("cpu_sustained_peak_fraction", c.cpu_sustained_peak_fraction, Positive{});
+    v("slc_over_dram_bw", c.slc_over_dram_bw, Positive{});
 }
 
 template<typename V>
@@ -178,6 +188,18 @@ void visit(SearchConfig &c, V &&v) {
     v("worker_per_cand_max_sec", c.worker_per_cand_max_sec, Positive{});
     v("timing_min_sec", c.timing_min_sec, Positive{});
     v("gpu_timing_min_sec", c.gpu_timing_min_sec, Positive{});
+    v("screen_timing_min_sec", c.screen_timing_min_sec, Positive{});
+    v("screen_gpu_timing_min_sec", c.screen_gpu_timing_min_sec, Positive{});
+    v("phase4_reserve_fraction", c.phase4_reserve_fraction, NonNegative{});
+    v("phase4_reserve_min_sec", c.phase4_reserve_min_sec, NonNegative{});
+    v("phase4_reserve_max_fraction", c.phase4_reserve_max_fraction, NonNegative{});
+    v("small_dag_screen_cap", c.small_dag_screen_cap, 1);
+    v("screen_cap", c.screen_cap, 1);
+    v("isolated_candidates_per_subgraph", c.isolated_candidates_per_subgraph, 1);
+    v("max_isolated_subgraphs", c.max_isolated_subgraphs, 1);
+    v("crossover_ranks", c.crossover_ranks, 1);
+    v("max_crossovers", c.max_crossovers, 0);
+    v("verification_compile_budget_mult", c.verification_compile_budget_mult, Positive{});
     v("parallel_compile_workers", c.parallel_compile_workers, 0);
     v("enable_isolated_subgraph_eval", c.enable_isolated_subgraph_eval);
     v("isolated_subgraph_min_func_graph_nodes", c.isolated_subgraph_min_func_graph_nodes, 1);
@@ -197,6 +219,26 @@ void visit(TacticsConfig &c, V &&v) {
     v("sibling_fusion_priority", c.sibling_fusion_priority, Finite{});
     v("guard_synthesis_priority", c.guard_synthesis_priority, Finite{});
     v("local_rewrite_priority", c.local_rewrite_priority, Finite{});
+    v("tactic_seed_count", c.tactic_seed_count, 0);
+    v("tactic_insert_pos", c.tactic_insert_pos, 0);
+    v("max_tactic_insertions", c.max_tactic_insertions, 0);
+    v("max_merge_producers", c.max_merge_producers, 1);
+    v("max_lca_outward_steps", c.max_lca_outward_steps, 0);
+    v("max_lca_inward_steps", c.max_lca_inward_steps, 0);
+    v("max_tile_x_factor", c.max_tile_x_factor, 16);
+    v("max_tile_y_factor", c.max_tile_y_factor, 4);
+    v("shared_merge_block_x", c.shared_merge_block_x, 2);
+    v("shared_merge_block_y", c.shared_merge_block_y, 1);
+    v("inline_savings_share", c.inline_savings_share, Positive{});
+    v("tile_savings_share", c.tile_savings_share, Positive{});
+    v("min_sliding_span_y", c.min_sliding_span_y, 1);
+    v("max_sliding_span_y", c.max_sliding_span_y, 1);
+    v("max_sliding_fold", c.max_sliding_fold, 2);
+    v("clone_block_x", c.clone_block_x, 2);
+    v("clone_block_y", c.clone_block_y, 1);
+    v("min_gpu_threads_per_block", c.min_gpu_threads_per_block, 16);
+    v("soft_cut_clone_roofline_scale", c.soft_cut_clone_roofline_scale, Positive{});
+    v("soft_cut_inline_roofline_scale", c.soft_cut_inline_roofline_scale, Positive{});
 }
 
 // Calls `f(name, section)` for each top-level section in canonical order.

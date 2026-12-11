@@ -40,8 +40,6 @@ constexpr uint64_t kDefaultGPUSharedBudgetBytes = 24576;
 constexpr int64_t kMaxBoundedRVarSliceExtent = 128;
 // Inlining evaluations above this multiple of the producer's points count as broadcasting.
 constexpr double kBroadcastEvalSlack = 1.1;
-// GPU gather tables / grids at least this large are inlined instead of materialized.
-constexpr uint64_t kLargeGpuTableBytes = uint64_t{64} << 20;
 
 // Computes per-thread/workgroup L1D, sliding-segment L1D, L2, and GPU shared-memory byte budgets
 // from `hw` and `gtune`. Pure function with no side effects.
@@ -452,7 +450,7 @@ InlineFacts collect_inline_facts(const PlacementState &state,
 bool is_large_gpu_table_inline(const PlacementContext &ctx, const FuncNode &node, const InlineFacts &f, int64_t alu_ops) {
     return ctx.caps.is_gpu && f.eff_fanout <= 2 && num_func_stages(node) == 1 &&
            (f.has_incoming_gather || f.gather_out || node.root_bounds.size() >= 3) && alu_ops <= 48 &&
-           static_cast<uint64_t>(node.estimated_root_bytes) >= kLargeGpuTableBytes &&
+           static_cast<uint64_t>(node.estimated_root_bytes) >= ctx.gtune.large_gpu_table_inline_bytes &&
            f.total_out_evals <= 4.0 * static_cast<double>((std::max)(int64_t{1}, node.estimated_root_points)) &&
            can_inline_func(node) &&
            f.max_host_ast_ops + f.added_ast_ops <= ctx.gtune.max_inlined_ast_ops * 2;

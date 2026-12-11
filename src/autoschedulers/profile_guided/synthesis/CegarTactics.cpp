@@ -485,10 +485,6 @@ void propose_cegar_locality_moves(const ScheduleTree &base_tree,
     }
 }
 
-// Loop levels the LCA ladder steps a ComputeAt Func outward / inward from its current anchor.
-constexpr int kMaxLcaOutwardSteps = 3;
-constexpr int kMaxLcaInwardSteps = 2;
-
 // When profiling shows `node` recomputes too much, hoists it outward: stores it one loop out
 // (`StoreAtComputeAt`, CPU) or moves it back to root using `baseline_tree`'s spec when possible.
 void propose_outward_hoist(const ScheduleTree &base_tree,
@@ -650,12 +646,13 @@ void propose_inward_fusion_step(const ScheduleTree &base_tree,
     }
 }
 
-// Steps a `compute_at` Func up to `kMaxLcaOutwardSteps` loops outward and `kMaxLcaInwardSteps`
-// loops inward along its host's loop nest.
+// Steps a `compute_at` Func up to `ttune.max_lca_outward_steps` loops outward and
+// `ttune.max_lca_inward_steps` loops inward along its host's loop nest.
 void propose_lca_ladder(const ScheduleTree &base_tree,
                         const FuncNode &node,
                         const FuncScheduleSpec &orig,
                         bool is_gpu,
+                        const TacticsConfig &ttune,
                         std::vector<ScheduleMove> &out) {
     const FuncScheduleSpec *cons = base_tree.find_func(orig.compute_at_func);
     if (cons == nullptr) {
@@ -669,7 +666,8 @@ void propose_lca_ladder(const ScheduleTree &base_tree,
         }
         const int cur_pos = static_cast<int>(std::distance(rvars.begin(), it));
         int outward_added = 0;
-        for (int k = cur_pos + 1; k < static_cast<int>(rvars.size()) && outward_added < kMaxLcaOutwardSteps; ++k) {
+        for (int k = cur_pos + 1;
+             k < static_cast<int>(rvars.size()) && outward_added < ttune.max_lca_outward_steps; ++k) {
             const std::string &outer_v = rvars[static_cast<size_t>(k)];
             if (is_fused_source_var(cst, outer_v)) {
                 continue;
@@ -708,7 +706,7 @@ void propose_lca_ladder(const ScheduleTree &base_tree,
             }
         }
         int inward_added = 0;
-        for (int k = cur_pos - 1; k >= 0 && inward_added < kMaxLcaInwardSteps; --k) {
+        for (int k = cur_pos - 1; k >= 0 && inward_added < ttune.max_lca_inward_steps; --k) {
             const std::string &inner_v = rvars[static_cast<size_t>(k)];
             if (is_fused_source_var(cst, inner_v)) {
                 continue;
@@ -792,6 +790,7 @@ void propose_placement_and_lca_moves(const ScheduleTree &base_tree,
                                      const FuncProfileMetrics &metrics,
                                      const HardwareModel &hw_model,
                                      const SearchConfig &stune,
+                                     const TacticsConfig &ttune,
                                      std::vector<ScheduleMove> &out) {
     const bool is_gpu = hw_model.caps.is_gpu;
     const FuncScheduleSpec *orig = base_tree.find_func(node.name);
@@ -814,15 +813,11 @@ void propose_placement_and_lca_moves(const ScheduleTree &base_tree,
     if ((orig->placement == PlacementKind::ComputeAt ||
          orig->placement == PlacementKind::StoreAtComputeAt) &&
         !orig->compute_at_func.empty() && !orig->compute_at_var.empty()) {
-        propose_lca_ladder(base_tree, node, *orig, is_gpu, out);
+        propose_lca_ladder(base_tree, node, *orig, is_gpu, ttune, out);
     } else if (orig->placement == PlacementKind::ComputeRoot) {
         propose_root_to_parallel_anchor(base_tree, dag, node, is_gpu, out);
     }
 }
-
-// GPU thread block of each `SplitCone` clone a soft-cut move adds.
-constexpr int kCloneBlockX = 16;
-constexpr int kCloneBlockY = 8;
 
 // `focus_node`, then its producers and their producers (first-seen order, no duplicates).
 std::vector<int> collect_clone_candidates(const FuncGraphInfo &dag, const FuncNode &focus_node) {
@@ -955,6 +950,7 @@ ScheduleTree build_clone_cone_tree(const ScheduleTree &base_tree,
                                    const std::vector<BranchTarget> &branches,
                                    bool is_gpu,
                                    int v_lanes,
+                                   const TacticsConfig &ttune,
                                    std::set<std::string> &mutated) {
     ScheduleTree cand = base_tree;
     clear_compute_with_links(cand, pnode.name);
@@ -988,8 +984,8 @@ ScheduleTree build_clone_cone_tree(const ScheduleTree &base_tree,
         }
         ci.memory_type = is_gpu ? MemoryType::GPUShared : MemoryType::Auto;
         ci.vec_lanes = v_lanes;
-        ci.bx = kCloneBlockX;
-        ci.by = kCloneBlockY;
+        ci.bx = ttune.clone_block_x;
+        ci.by = ttune.clone_block_y;
         fs->stagings.push_back(std::move(ci));
         mutated.insert(dag.nodes[br.host_idx].name);
     }
@@ -1005,7 +1001,8 @@ void place_primary_clone(FuncScheduleSpec &fs,
                          const FuncNode &pnode,
                          const BranchTarget &prim,
                          bool is_gpu,
-                         int v_lanes) {
+                         int v_lanes,
+                         const TacticsConfig &ttune) {
     const FuncScheduleSpec &prim_dc_spec = base_tree.funcs[dag.find_node(prim.direct_caller)->topo_index];
     const bool prim_dc_fused_in_host =
         ((prim_dc_spec.placement == PlacementKind::ComputeAt ||
@@ -1055,7 +1052,7 @@ void place_primary_clone(FuncScheduleSpec &fs,
         fs.tile_y = 1;
         fs.unroll_factor = 1;
     }
-    fs.est_roofline_ns *= 0.25;
+    fs.est_roofline_ns *= ttune.soft_cut_clone_roofline_scale;
 }
 
 // Returns true when soft-cut root `pnode` is legally eligible for `clone_in` dissolution and
@@ -1132,7 +1129,8 @@ void propose_soft_cut_clone_in_moves(const ScheduleTree &base_tree,
 
         std::set<std::string> mutated = {pnode.name};
         const int v_lanes = is_gpu ? 1 : natural_vector_lanes(pnode, hw);
-        ScheduleTree cand = build_clone_cone_tree(base_tree, dag, pnode, branches, is_gpu, v_lanes, mutated);
+        ScheduleTree cand =
+            build_clone_cone_tree(base_tree, dag, pnode, branches, is_gpu, v_lanes, ttune, mutated);
         FuncScheduleSpec *fs = cand.find_func(pnode.name);
         if (!fs) {
             continue;
@@ -1156,14 +1154,14 @@ void propose_soft_cut_clone_in_moves(const ScheduleTree &base_tree,
                 if (FuncScheduleSpec *ifs = inline_cand.find_func(pnode.name)) {
                     ifs->placement = PlacementKind::ComputeInline;
                     ifs->stages.clear();
-                    ifs->est_roofline_ns *= 0.1;
+                    ifs->est_roofline_ns *= ttune.soft_cut_inline_roofline_scale;
                     emit_move(out, "CloneSoftCutInline", pnode.name, std::move(inline_cand),
                               dag.nodes[prim.host_idx].subgraph_id, mutated, ttune.soft_cut_inline_priority);
                 }
             }
         }
 
-        place_primary_clone(*fs, base_tree, dag, pnode, prim, is_gpu, v_lanes);
+        place_primary_clone(*fs, base_tree, dag, pnode, prim, is_gpu, v_lanes, ttune);
         mutated.insert(dag.nodes[prim.host_idx].name);
         emit_move(out, "CloneSoftCut", pnode.name, std::move(cand),
                   dag.nodes[prim.host_idx].subgraph_id, std::move(mutated), ttune.soft_cut_clone_priority);
@@ -1293,17 +1291,13 @@ struct TileAxis {
     bool keep_inner_splits_divisible;
 };
 
-constexpr int kMaxTileXFactor = 1024;
-constexpr int kMaxTileYFactor = 256;
-// Lower bound on the GPU threads-per-block limit the tile moves respect.
-constexpr int kMinGpuThreadsPerBlock = 64;
-
 // Proposes halving and doubling the stage-0 split of `axis`. Returns the split's index, or -1.
 int propose_tile_axis_moves(const ScheduleTree &base_tree,
                             const FuncScheduleSpec &orig,
                             const FuncNode &node,
                             const TileAxis &axis,
                             const HardwareModel &hw_model,
+                            const TacticsConfig &ttune,
                             std::vector<ScheduleMove> &out) {
     const StageScheduleSpec &st0 = orig.stages[0];
     const int cur_tile = orig.*axis.tile;
@@ -1339,7 +1333,8 @@ int propose_tile_axis_moves(const ScheduleTree &base_tree,
         }
         if (hw_model.caps.is_gpu && inner_ann == LoopAnnotation::GPUThread) {
             const int cross = (std::max)(1, orig.*axis.cross_tile);
-            if (new_f * cross > (std::max)(kMinGpuThreadsPerBlock, hw_model.caps.max_gpu_workgroup_threads)) {
+            if (new_f * cross >
+                (std::max)(ttune.min_gpu_threads_per_block, hw_model.caps.max_gpu_workgroup_threads)) {
                 continue;
             }
         }
@@ -1435,6 +1430,7 @@ void propose_active_stage_unroll_moves(const ScheduleTree &base_tree,
 void propose_tile_and_unroll_moves(const ScheduleTree &base_tree,
                                    const FuncNode &node,
                                    const HardwareModel &hw_model,
+                                   const TacticsConfig &ttune,
                                    std::vector<ScheduleMove> &out) {
     const FuncScheduleSpec *orig = base_tree.find_func(node.name);
     if (orig == nullptr || orig->placement == PlacementKind::ComputeInline || orig->stages.empty()) {
@@ -1460,15 +1456,17 @@ void propose_tile_and_unroll_moves(const ScheduleTree &base_tree,
     if (!has_gpu_block_reg_link) {
         const TileAxis x_axis{node.stages[0].pure_dims[0].var, &FuncScheduleSpec::tile_x,
                               &FuncScheduleSpec::tile_y, /*skip_split=*/-1,
-                              /*min_vectorized_factor=*/natural_v, /*min_factor=*/2, kMaxTileXFactor,
+                              /*min_vectorized_factor=*/natural_v, /*min_factor=*/2,
+                              ttune.max_tile_x_factor,
                               /*keep_inner_splits_divisible=*/true};
-        const int tx_split_idx = propose_tile_axis_moves(base_tree, *orig, node, x_axis, hw_model, out);
+        const int tx_split_idx = propose_tile_axis_moves(base_tree, *orig, node, x_axis, hw_model, ttune, out);
         if (node.stages[0].pure_dims.size() >= 2) {
             const TileAxis y_axis{node.stages[0].pure_dims[1].var, &FuncScheduleSpec::tile_y,
                                   &FuncScheduleSpec::tile_x, tx_split_idx,
-                                  /*min_vectorized_factor=*/1, /*min_factor=*/1, kMaxTileYFactor,
+                                  /*min_vectorized_factor=*/1, /*min_factor=*/1,
+                                  ttune.max_tile_y_factor,
                                   /*keep_inner_splits_divisible=*/false};
-            propose_tile_axis_moves(base_tree, *orig, node, y_axis, hw_model, out);
+            propose_tile_axis_moves(base_tree, *orig, node, y_axis, hw_model, ttune, out);
         }
     }
     propose_active_stage_unroll_moves(base_tree, *orig, node, has_gpu_block_reg_link, out);
@@ -1544,7 +1542,8 @@ public:
             }
             if (!lock_placement) {
                 propose_placement_and_lca_moves(
-                    base_tree, ctx.baseline_tree, ctx.dag, node, metrics, ctx.hw_model, stune, out);
+                    base_tree, ctx.baseline_tree, ctx.dag, node, metrics, ctx.hw_model, stune,
+                    ctx.tuning.tactics, out);
                 propose_soft_cut_clone_in_moves(
                     base_tree, ctx.dag, node, ctx.hw_model, ctx.tuning.grammar, ctx.tuning.tactics, out);
             }
@@ -1552,7 +1551,7 @@ public:
                 base_tree, ctx.dag, ctx.trace, node, ctx.hw_model, out);
             propose_cross_cut_storage_order_moves(base_tree, ctx.dag, node, out);
             if (!lock_splits) {
-                propose_tile_and_unroll_moves(base_tree, node, ctx.hw_model, out);
+                propose_tile_and_unroll_moves(base_tree, node, ctx.hw_model, ctx.tuning.tactics, out);
             }
 
             if (bi == 0 && ctx.hw_model.caps.supports_cuda_max_registers &&

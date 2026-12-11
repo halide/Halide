@@ -192,12 +192,9 @@ constexpr double kAmxPeakMult = 8.0;
 constexpr double kWmmaPeakMult = 4.0;
 constexpr double kMetalSimdgroupMatrixPeakMult = 2.0;
 
-// On-chip bandwidth relative to DRAM, and sustained/peak ALU fraction when not measured.
-constexpr double kSlcOverDramBw = 2.5;
+// On-chip bandwidth relative to DRAM.
 constexpr double kL2OverDramBw = 6.0;
 constexpr double kL1OverDramBw = 14.0;
-constexpr double kGpuSustainedPeakFraction = 0.35;
-constexpr double kCpuSustainedPeakFraction = 0.40;
 
 double peak_gops_of(const HardwareProfile &hw) {
     return std::max(16.0, hw.memory_system.peak_fp32_gflops);
@@ -553,13 +550,15 @@ CostModelParams derive_costs(const HardwareProfile &hw, bool is_gpu, const Tunin
         std::max(1.0, hw.memory_system.measured_dram_bw_gbps > 0.0 ?
                           hw.memory_system.measured_dram_bw_gbps :
                           hw.memory_system.sustained_dram_bw_gbps);
-    c.slc_bw_bytes_per_ns = c.dram_bw_bytes_per_ns * kSlcOverDramBw;
+    c.slc_bw_bytes_per_ns = c.dram_bw_bytes_per_ns * tuning.pruner.slc_over_dram_bw;
     c.l2_bw_bytes_per_ns = c.dram_bw_bytes_per_ns * kL2OverDramBw;
     c.l1_bw_bytes_per_ns = c.dram_bw_bytes_per_ns * kL1OverDramBw;
     c.sustained_alu_ops_per_ns =
         std::max(1.0, hw.memory_system.sustained_gops > 0.0 ?
                           hw.memory_system.sustained_gops :
-                          ((is_gpu ? kGpuSustainedPeakFraction : kCpuSustainedPeakFraction) * peak_gops_of(hw)));
+                          ((is_gpu ? tuning.pruner.gpu_sustained_peak_fraction :
+                                     tuning.pruner.cpu_sustained_peak_fraction) *
+                           peak_gops_of(hw)));
     c.alloc_ns_per_byte = std::max(0.0, hw.memory_system.alloc_ns_per_byte);
     c.launch_or_barrier_ns =
         is_gpu ? (hw.memory_system.gpu_launch_ns > 0.0 ?

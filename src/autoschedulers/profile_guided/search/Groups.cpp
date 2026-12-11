@@ -256,15 +256,12 @@ uint64_t single_func_spec_hash(const FuncScheduleSpec &fs) {
     return one.structural_hash();
 }
 
-// Shorter timing windows for screening isolated groups and subgraphs.
-constexpr double kScreenTimingMinSec = 0.03;
-constexpr double kScreenGpuTimingMinSec = 0.08;
-
 Options with_screen_timing(const Options &options) {
     Options out = options;
-    out.tuning.search.timing_min_sec = (std::min)(kScreenTimingMinSec, options.tuning.search.timing_min_sec);
+    out.tuning.search.timing_min_sec =
+        (std::min)(options.tuning.search.screen_timing_min_sec, options.tuning.search.timing_min_sec);
     out.tuning.search.gpu_timing_min_sec =
-        (std::min)(kScreenGpuTimingMinSec, options.tuning.search.gpu_timing_min_sec);
+        (std::min)(options.tuning.search.screen_gpu_timing_min_sec, options.tuning.search.gpu_timing_min_sec);
     return out;
 }
 

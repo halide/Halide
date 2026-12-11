@@ -15,7 +15,11 @@
     "large_func_graph_node_threshold": 50,
     "shared_helper_inline_max_ops": 20,
     "max_phase_lcm_period": 16,
-    "sublinear_probe_max_growth_ratio": 1.5
+    "sublinear_probe_max_growth_ratio": 1.5,
+    "max_proxy_trace_events": 5000000,
+    "max_fused_gpu_octaves": 2,
+    "gpu_split_min_members": 18,
+    "gpu_split_passes": 2
   },
   "grammar": {
     "max_inlined_ast_ops": 64,
@@ -45,6 +49,9 @@
     "small_rvar_unroll_product_cap": 36,
     "max_unrolled_rvar_ast_ops": 4096,
     "specialize_max_const_extent": 4,
+    "max_param_guards": 6,
+    "max_explicit_fold_rows": 128,
+    "large_gpu_table_inline_bytes": 67108864,
     "clone_in_max_consumers": 4,
     "clone_in_max_recompute_ratio": 2,
     "coprime_pad_max_overhead_ratio": 0.25,
@@ -93,7 +100,10 @@
     "single_operand_staging_penalty": 1.35,
     "unstaged_operand_reload_factor": 4,
     "default_contraction_trips": 16,
-    "max_dispatched_tasks": 512
+    "max_dispatched_tasks": 512,
+    "gpu_sustained_peak_fraction": 0.35,
+    "cpu_sustained_peak_fraction": 0.4,
+    "slc_over_dram_bw": 2.5
   },
   "search": {
     "profiler_sleep_us": 200,
@@ -113,6 +123,18 @@
     "worker_per_cand_max_sec": 16,
     "timing_min_sec": 0.1,
     "gpu_timing_min_sec": 0.5,
+    "screen_timing_min_sec": 0.03,
+    "screen_gpu_timing_min_sec": 0.08,
+    "phase4_reserve_fraction": 0.25,
+    "phase4_reserve_min_sec": 3.5,
+    "phase4_reserve_max_fraction": 0.35,
+    "small_dag_screen_cap": 12,
+    "screen_cap": 8,
+    "isolated_candidates_per_subgraph": 6,
+    "max_isolated_subgraphs": 5,
+    "crossover_ranks": 4,
+    "max_crossovers": 6,
+    "verification_compile_budget_mult": 4,
     "parallel_compile_workers": 0,
     "enable_isolated_subgraph_eval": true,
     "isolated_subgraph_min_func_graph_nodes": 24
@@ -129,6 +151,26 @@
     "soft_cut_clone_priority": -80000,
     "sibling_fusion_priority": -20000,
     "guard_synthesis_priority": -15000,
-    "local_rewrite_priority": -10000
+    "local_rewrite_priority": -10000,
+    "tactic_seed_count": 4,
+    "tactic_insert_pos": 2,
+    "max_tactic_insertions": 8,
+    "max_merge_producers": 8,
+    "max_lca_outward_steps": 3,
+    "max_lca_inward_steps": 2,
+    "max_tile_x_factor": 1024,
+    "max_tile_y_factor": 256,
+    "shared_merge_block_x": 32,
+    "shared_merge_block_y": 8,
+    "inline_savings_share": 0.5,
+    "tile_savings_share": 0.8,
+    "min_sliding_span_y": 2,
+    "max_sliding_span_y": 16,
+    "max_sliding_fold": 64,
+    "clone_block_x": 16,
+    "clone_block_y": 8,
+    "min_gpu_threads_per_block": 64,
+    "soft_cut_clone_roofline_scale": 0.25,
+    "soft_cut_inline_roofline_scale": 0.1
   }
 }

@@ -15,7 +15,10 @@ namespace ProfileGuided {
 // materializing it at root. Partitioning then merges such a Func into a consumer's subgraph instead
 // of cutting it when it is shared across subgraphs. Nodes are visited consumers first, so a Func's
 // evaluation count accounts for consumers that are themselves inlined.
-void mark_cheaper_to_recompute(const Target &target, const HardwareProfile &hw, FuncGraphInfo &dag);
+void mark_cheaper_to_recompute(const Target &target,
+                               const HardwareProfile &hw,
+                               FuncGraphInfo &dag,
+                               const PrunerConfig &prune_cfg = PrunerConfig{});
 
 // Rewrites `ComputeRoot` placements of `prefer_inline` Funcs to `ComputeInline` when no other Func
 // is computed, stored, fused, or prefetched relative to them, and returns the number rewritten.

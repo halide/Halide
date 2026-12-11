@@ -22,9 +22,6 @@ namespace {
 // Floors applied to profiled DRAM bandwidth (GB/s) and peak FP32 rate (GFLOP/s).
 constexpr double kMinDramGbps = 8.0;
 constexpr double kMinPeakGflops = 32.0;
-// Sustained fraction of peak FP32 issue rate assumed when costing halo recomputation.
-constexpr double kGpuSustainedComputeFraction = 0.35;
-constexpr double kCpuSustainedComputeFraction = 0.40;
 
 // Checks whether a pyramid node (`pyramid_octave >= 1`) has outer independent slice dimensions
 // (`d >= 2`, e.g., `(z, c)` in a 4D cost volume) whose per-slice working set fits in per-core L2,
@@ -92,9 +89,11 @@ double estimate_saved_root_roundtrip_ns(const FuncNode &node,
 }
 
 // Estimates single-device compute rate in GFLOP/s (10^9 ops/s = ops/ns) from `hw`.
-double effective_compute_ops_per_ns(bool is_gpu, const HardwareProfile &hw) {
+double effective_compute_ops_per_ns(bool is_gpu,
+                                    const HardwareProfile &hw,
+                                    const PrunerConfig &ptune = PrunerConfig{}) {
     const double peak = (std::max)(kMinPeakGflops, hw.memory_system.peak_fp32_gflops);
-    return (is_gpu ? kGpuSustainedComputeFraction : kCpuSustainedComputeFraction) * peak;
+    return (is_gpu ? ptune.gpu_sustained_peak_fraction : ptune.cpu_sustained_peak_fraction) * peak;
 }
 
 // Fallback capacities when the hardware profile leaves a field unset.
@@ -111,7 +110,6 @@ constexpr int64_t kScatterTileSide = 8;
 constexpr int64_t kUpsampleTileWidth = 64;
 constexpr int64_t kUpsampleTileHeight = 32;
 constexpr int64_t kUpsampleTileHalo = 4;
-constexpr int kMaxFusedGpuOctaves = 2;
 
 // CPU pyramid octaves at or above this level count as the coarse apex.
 constexpr int kCoarseApexOctave = 5;
@@ -119,16 +117,12 @@ constexpr int kCoarseApexOctave = 5;
 // The large-graph partition cut never applies to graphs with this many nodes or fewer.
 constexpr int kMinLargeGraphNodes = 64;
 
-// GPU subgraph splitting: a subgraph with at least `kMinGpuSplitMembers` non-trivial members is
-// split when it also overflows `GPUShared` on the canonical CTA, or unconditionally once it reaches
-// `kSlowCodegenSplitMembers` (slow shader compilers) or `kFastCodegenSplitMembers`. A split point
-// must leave at least `kMinSplitUpstream` members above and `kMinSplitDownstream` below.
-constexpr size_t kMinGpuSplitMembers = 18;
+// GPU subgraph splitting thresholds (combined with `func_graph.gpu_split_min_members` and
+// `func_graph.gpu_split_passes`).
 constexpr size_t kSlowCodegenSplitMembers = 18;
 constexpr size_t kFastCodegenSplitMembers = 36;
 constexpr int kMinSplitUpstream = 6;
 constexpr int kMinSplitDownstream = 5;
-constexpr int kGpuSplitPasses = 2;
 // Canonical 32x16 CTA tile plus a 2-point halo on each side.
 constexpr int64_t kCanonicalCtaTilePoints = 36 * 20;
 
@@ -404,7 +398,7 @@ void mark_multiscale_cuts(const FuncGraphInfo &dag,
         const uint64_t my_sh_bytes = static_cast<uint64_t>(
             saturating_mul_i64(saturating_mul_i64(tile_w, tile_h),
                                saturating_mul_i64(extra_planes, (std::max)(1, node.bytes_per_point))));
-        if ((node.pyramid_octave - downstream_min_oct) < kMaxFusedGpuOctaves &&
+        if ((node.pyramid_octave - downstream_min_oct) < ftune.max_fused_gpu_octaves &&
             downstream_sh + my_sh_bytes <= ctx.gpu_shared_cap &&
             node.estimated_root_bytes >= ftune.multiscale_min_cut_bytes) {
             ctx.gpu_upsample_chain_shared_bytes[i] = downstream_sh + my_sh_bytes;
@@ -566,8 +560,10 @@ int find_balanced_split_point(const FuncGraphInfo &dag,
 // overflows `gpu_shared_cap`, or when slow shader compilation requires a size cap.
 void split_large_gpu_subgraphs(FuncGraphInfo &dag, const FusionCutContext &ctx, bool fast_shader_codegen) {
     const int num_nodes = ctx.num_nodes;
+    const size_t min_gpu_split_members = static_cast<size_t>((std::max)(2, ctx.tuning.func_graph.gpu_split_min_members));
+    const int gpu_split_passes = (std::max)(0, ctx.tuning.func_graph.gpu_split_passes);
     const size_t min_split_members = fast_shader_codegen ? kFastCodegenSplitMembers : kSlowCodegenSplitMembers;
-    for (int pass = 0; pass < kGpuSplitPasses; ++pass) {
+    for (int pass = 0; pass < gpu_split_passes; ++pass) {
         bool any_split = false;
         std::vector<int> sg_of(static_cast<size_t>(num_nodes), -1);
         std::vector<int> sg_nontrivial_count(static_cast<size_t>(num_nodes), 0);
@@ -590,7 +586,7 @@ void split_large_gpu_subgraphs(FuncGraphInfo &dag, const FusionCutContext &ctx, 
             }
         }
         for (int cut_idx = 0; cut_idx < num_nodes; ++cut_idx) {
-            if (sg_nontrivial_count[cut_idx] < static_cast<int>(kMinGpuSplitMembers)) {
+            if (sg_nontrivial_count[cut_idx] < static_cast<int>(min_gpu_split_members)) {
                 continue;
             }
             std::vector<int> members;
@@ -599,7 +595,7 @@ void split_large_gpu_subgraphs(FuncGraphInfo &dag, const FusionCutContext &ctx, 
                     members.push_back(i);
                 }
             }
-            if (members.size() < kMinGpuSplitMembers) {
+            if (members.size() < min_gpu_split_members) {
                 continue;
             }
             std::set<int> member_set(members.begin(), members.end());

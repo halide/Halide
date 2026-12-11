@@ -130,6 +130,10 @@ struct FuncGraphConfig {
     int shared_helper_inline_max_ops = 20;
     int max_phase_lcm_period = 16;
     double sublinear_probe_max_growth_ratio = 1.50;
+    uint64_t max_proxy_trace_events = 5000000ULL;
+    int max_fused_gpu_octaves = 2;
+    int gpu_split_min_members = 18;
+    int gpu_split_passes = 2;
 };
 
 struct GrammarConfig {
@@ -170,6 +174,9 @@ struct GrammarConfig {
 
     // Specialization, multi-consumer cone splitting, coprime padding & edge staging bounds
     int specialize_max_const_extent = 4;
+    int max_param_guards = 6;
+    int max_explicit_fold_rows = 128;
+    uint64_t large_gpu_table_inline_bytes = 67108864ULL;
     int clone_in_max_consumers = 4;
     double clone_in_max_recompute_ratio = 2.0;
     double coprime_pad_max_overhead_ratio = 0.25;
@@ -240,6 +247,11 @@ struct PrunerConfig {
     double unstaged_operand_reload_factor = 4.0;
     uint64_t default_contraction_trips = 16;
     double max_dispatched_tasks = 512.0;
+
+    // Sustained compute & cache bandwidth model ratios shared across HardwareModel/Fusion/Recompute
+    double gpu_sustained_peak_fraction = 0.35;
+    double cpu_sustained_peak_fraction = 0.40;
+    double slc_over_dram_bw = 2.5;
 };
 
 enum class SurrogateMode {
@@ -279,6 +291,20 @@ struct SearchConfig {
     // `timing_min_sec` to recover, so shorter windows can measure the same schedule up to 5x slow.
     double gpu_timing_min_sec = 0.5;
 
+    // Screening windows, Phase 4 budget reserves, and candidate batch caps
+    double screen_timing_min_sec = 0.03;
+    double screen_gpu_timing_min_sec = 0.08;
+    double phase4_reserve_fraction = 0.25;
+    double phase4_reserve_min_sec = 3.5;
+    double phase4_reserve_max_fraction = 0.35;
+    int small_dag_screen_cap = 12;
+    int screen_cap = 8;
+    int isolated_candidates_per_subgraph = 6;
+    int max_isolated_subgraphs = 5;
+    int crossover_ranks = 4;
+    int max_crossovers = 6;
+    double verification_compile_budget_mult = 4.0;
+
     // Extension 5: Parallel candidate compilation & isolated subgraph micro-evaluation
     // Concurrent candidate compiles; 0 = auto (GPU targets: half the physical cores, CPU targets:
     // a quarter). Never more than half the physical cores.
@@ -302,6 +328,28 @@ struct TacticsConfig {
     double sibling_fusion_priority = -2e4;
     double guard_synthesis_priority = -1.5e4;
     double local_rewrite_priority = -1e4;
+
+    // Phase 2 tactic seeding and Phase 4 group-merge / neighborhood bounds
+    int tactic_seed_count = 4;
+    int tactic_insert_pos = 2;
+    int max_tactic_insertions = 8;
+    int max_merge_producers = 8;
+    int max_lca_outward_steps = 3;
+    int max_lca_inward_steps = 2;
+    int max_tile_x_factor = 1024;
+    int max_tile_y_factor = 256;
+    int shared_merge_block_x = 32;
+    int shared_merge_block_y = 8;
+    double inline_savings_share = 0.5;
+    double tile_savings_share = 0.8;
+    int min_sliding_span_y = 2;
+    int max_sliding_span_y = 16;
+    int max_sliding_fold = 64;
+    int clone_block_x = 16;
+    int clone_block_y = 8;
+    int min_gpu_threads_per_block = 64;
+    double soft_cut_clone_roofline_scale = 0.25;
+    double soft_cut_inline_roofline_scale = 0.1;
 };
 
 struct TuningConfig {

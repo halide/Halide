@@ -107,11 +107,6 @@ void retile_attached(FuncScheduleSpec &spec,
                           GPUCandidateConfig{}, ctx.tuning.grammar);
 }
 
-// GPU thread block (and per-block producer box) of a GroupMerge producer staged in `GPUShared`
-// under a host block loop.
-constexpr int kSharedMergeBlockX = 32;
-constexpr int kSharedMergeBlockY = 8;
-
 // Rebuilds the loop nest of a Func attached in `GPUShared` under a GPU host block, computing the
 // per-block `compute_box` region.
 void retile_attached_gpu_shared(FuncScheduleSpec &spec,
@@ -119,8 +114,8 @@ void retile_attached_gpu_shared(FuncScheduleSpec &spec,
                                 const TacticalContext &ctx,
                                 const std::vector<int64_t> &compute_box) {
     GPUCandidateConfig gcfg;
-    gcfg.bx = kSharedMergeBlockX;
-    gcfg.by = kSharedMergeBlockY;
+    gcfg.bx = ctx.tuning.tactics.shared_merge_block_x;
+    gcfg.by = ctx.tuning.tactics.shared_merge_block_y;
     apply_stage_schedules(spec, node, ctx.trace, ctx.target, ctx.hw_model.raw_profile,
                           CPUCandidateConfig{}, gcfg, ctx.tuning.grammar, &compute_box);
 }
@@ -129,18 +124,8 @@ void retile_attached_gpu_shared(FuncScheduleSpec &spec,
 // 1. GroupMergeTactic: Inline, ComputeAt / GPUShared, & Folded Sliding Windows
 // -----------------------------------------------------------------------------
 
-// GroupMerge ranks each move by the share of the root producer's round-trip cost it removes.
-constexpr double kInlineSavingsShare = 0.5;
-constexpr double kTileSavingsShare = 0.8;
-// Largest root producers (by bytes) that get merge moves per call.
-constexpr int kMaxMergeProducers = 8;
 // GPUShared budget assumed when the hardware model does not know it.
 constexpr uint64_t kDefaultGpuSharedBytes = 24576;
-// Row-stencil spans for which a folded sliding window along y is proposed.
-constexpr int64_t kMinSlidingSpanY = 2;
-constexpr int64_t kMaxSlidingSpanY = 16;
-// Largest power-of-two storage fold a sliding window may use.
-constexpr int kMaxSlidingFold = 64;
 
 // A merged producer may use at most two thirds of the GPUShared budget.
 uint64_t shared_merge_budget(uint64_t shared_bytes) {
@@ -215,7 +200,7 @@ public:
 
         int merge_prods_tried = 0;
         for (const auto &[p_idx, sink_bytes] : rank_root_producers(ctx.dag, base_tree)) {
-            if (merge_prods_tried >= kMaxMergeProducers) {
+            if (merge_prods_tried >= ctx.tuning.tactics.max_merge_producers) {
                 break;
             }
             const FuncNode &pnode = ctx.dag.nodes[static_cast<size_t>(p_idx)];
@@ -225,7 +210,7 @@ public:
                 ScheduleTree inl = base_tree;
                 if (inline_func(inl, ctx.dag, p_idx)) {
                     emit_move(out, std::string(name()), pnode.name, std::move(inl), /*subgraph_id=*/0, {},
-                              -kInlineSavingsShare * saved_ns);
+                              -ctx.tuning.tactics.inline_savings_share * saved_ns);
                 }
             }
 
@@ -265,10 +250,12 @@ private:
                                   std::vector<ScheduleMove> &out) const {
         std::vector<int64_t> cbox(hnode.root_bounds.size(), 1);
         if (!cbox.empty()) {
-            cbox[0] = std::min<int64_t>(kSharedMergeBlockX, hnode.root_bounds[0].extent_est);
+            cbox[0] = std::min<int64_t>(ctx.tuning.tactics.shared_merge_block_x,
+                                        hnode.root_bounds[0].extent_est);
         }
         if (cbox.size() >= 2) {
-            cbox[1] = std::min<int64_t>(kSharedMergeBlockY, hnode.root_bounds[1].extent_est);
+            cbox[1] = std::min<int64_t>(ctx.tuning.tactics.shared_merge_block_y,
+                                        hnode.root_bounds[1].extent_est);
         }
         const std::vector<int64_t> pbox =
             compute_exact_producer_box_extents(ctx.dag, pnode, hnode, cbox);
@@ -301,7 +288,7 @@ private:
             retile_attached(tile_cand.funcs[static_cast<size_t>(pnode.topo_index)], pnode, ctx,
                             DominanceLatticeLevel::OuterTileComputeAt);
             emit_move(out, std::string(name()), pnode.name, std::move(tile_cand), /*subgraph_id=*/0, {},
-                      -kTileSavingsShare * saved_ns);
+                      -ctx.tuning.tactics.tile_savings_share * saved_ns);
         }
     }
 
@@ -318,7 +305,8 @@ private:
         const FuncScheduleSpec *hs = base_tree.find_func(hnode.name);
         if (!inner_var.empty() && pnode.root_bounds.size() >= 2 &&
             hnode.root_bounds.size() >= 2 && hs != nullptr && !hs->stages.empty() &&
-            span_y >= kMinSlidingSpanY && span_y <= kMaxSlidingSpanY) {
+            span_y >= ctx.tuning.tactics.min_sliding_span_y &&
+            span_y <= ctx.tuning.tactics.max_sliding_span_y) {
             const StageLoopMetadata hmd = compute_stage_loop_metadata(hnode, *hs, 0);
             auto root_it = hmd.origin_dim.find(inner_var);
             const auto inner_fp =
@@ -341,7 +329,7 @@ private:
                 const int64_t min_fold =
                     std::max<int64_t>(span_y, req_pbox.size() >= 2 ? req_pbox[1] : span_y) + 1;
                 int fold_f = 2;
-                while (fold_f < min_fold && fold_f < kMaxSlidingFold) {
+                while (fold_f < min_fold && fold_f < ctx.tuning.tactics.max_sliding_fold) {
                     fold_f *= 2;
                 }
                 if (fold_f >= min_fold &&

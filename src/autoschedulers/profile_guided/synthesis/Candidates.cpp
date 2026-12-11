@@ -29,13 +29,6 @@ namespace ProfileGuided {
 
 namespace {
 
-// Phase 2 tactic seeding: `default_registry` moves proposed on the first `kTacticSeedCount`
-// tier-1 candidates are inserted into tier 1 right after its first `kTacticInsertPos` entries,
-// at most `kMaxTacticInsertions` of them.
-constexpr size_t kTacticSeedCount = 4;
-constexpr size_t kTacticInsertPos = 2;
-constexpr int kMaxTacticInsertions = 8;
-
 // Summarizes structural, dimensional, alignment, and reduction traits across all Funcs
 // in `sg` to parameterize grammar enumeration.
 // Inputs: `dag`, `sg`. Outputs: `SubgraphCharacteristics`. Side effects: none.
@@ -341,20 +334,25 @@ std::vector<ScheduleTree> enumerate_subgraph_candidates(const FuncGraphInfo &dag
                 sg_func_names.insert(dag.nodes[f_idx].name);
             }
         }
-        const size_t seed_count = (std::min)(kTacticSeedCount, buckets.tier1.size());
+        const size_t seed_count =
+            (std::min)(static_cast<size_t>((std::max)(0, tuning.tactics.tactic_seed_count)),
+                       buckets.tier1.size());
+        const size_t insert_pos =
+            static_cast<size_t>((std::max)(0, tuning.tactics.tactic_insert_pos));
+        const int max_insertions = (std::max)(0, tuning.tactics.max_tactic_insertions);
         std::vector<ScheduleTree> tactic_seeds(
             buckets.tier1.begin(), buckets.tier1.begin() + static_cast<ptrdiff_t>(seed_count));
         const TacticalContext tctx =
             TacticalContext{dag, trace_ptr, target, hw_model, tuning}.with_baseline(&baseline);
         int tactic_inserted = 0;
         for (const ScheduleTree &seed_cand : tactic_seeds) {
-            if (tactic_inserted >= kMaxTacticInsertions) {
+            if (tactic_inserted >= max_insertions) {
                 break;
             }
             std::vector<ScheduleMove> moves =
                 TacticRegistry::default_registry().propose_moves(tctx, seed_cand);
             for (ScheduleMove &mv : moves) {
-                if (tactic_inserted >= kMaxTacticInsertions) {
+                if (tactic_inserted >= max_insertions) {
                     break;
                 }
                 const bool touches_sg =
@@ -371,7 +369,8 @@ std::vector<ScheduleTree> enumerate_subgraph_candidates(const FuncGraphInfo &dag
                 if (buckets.tier1.size() > before_t1) {
                     ScheduleTree inserted = std::move(buckets.tier1.back());
                     buckets.tier1.pop_back();
-                    const size_t ins_pos = (std::min)(buckets.tier1.size(), kTacticInsertPos + static_cast<size_t>(tactic_inserted));
+                    const size_t ins_pos =
+                        (std::min)(buckets.tier1.size(), insert_pos + static_cast<size_t>(tactic_inserted));
                     buckets.tier1.insert(buckets.tier1.begin() + static_cast<ptrdiff_t>(ins_pos),
                                          std::move(inserted));
                     ++tactic_inserted;

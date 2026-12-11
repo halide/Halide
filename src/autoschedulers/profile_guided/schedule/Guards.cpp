@@ -71,10 +71,10 @@ void synthesize_fast_path_guards(ScheduleTree &tree,
     const std::set<std::pair<std::string, int>> &hot_buffer_dims = dag.structural_buffer_dims;
 
     std::vector<ParamGuardSpec> shared_param_guards;
-    constexpr size_t kMaxParamGuards = 6;
+    const size_t max_param_guards = static_cast<size_t>((std::max)(0, gtune.max_param_guards));
 
     for (const Argument &arg : dag.inferred_args) {
-        if (shared_param_guards.size() >= kMaxParamGuards) {
+        if (shared_param_guards.size() >= max_param_guards) {
             break;
         }
         if (!arg.is_buffer()) {
@@ -96,7 +96,7 @@ void synthesize_fast_path_guards(ScheduleTree &tree,
         // or divisors, and collapse `dim(1).stride == 1` whenever `dim(0).extent == 1` (including
         // when `dim(0).extent` appears as a channel-multiplier divisor `d / dim(0).extent`).
         bool dim0_unit_guarded = false;
-        for (size_t d = 0; d < b_ests.size() && shared_param_guards.size() < kMaxParamGuards; ++d) {
+        for (size_t d = 0; d < b_ests.size() && shared_param_guards.size() < max_param_guards; ++d) {
             auto bm = b_ests[d].min.defined() ? as_const_int(simplify(b_ests[d].min)) : std::optional<int64_t>(0);
             auto be = b_ests[d].extent.defined() ? as_const_int(simplify(b_ests[d].extent)) : std::nullopt;
             if (!bm || !be || *be < 1) {
@@ -120,7 +120,7 @@ void synthesize_fast_path_guards(ScheduleTree &tree,
             }
         }
         if (dim0_unit_guarded && b_ests.size() >= 2 &&
-            shared_param_guards.size() < kMaxParamGuards) {
+            shared_param_guards.size() < max_param_guards) {
             shared_param_guards.push_back(
                 ParamGuardSpec{ParamGuardKind::BufferStrideEq, arg.name, 1, 0, 1});
         }

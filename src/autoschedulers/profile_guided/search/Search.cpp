@@ -213,15 +213,12 @@ int transfer_isomorphic_winner_variant(const Subgraph &rep_sg,
 
 namespace {
 
-// Shorter timing windows for screening isolated groups and subgraphs.
-constexpr double kScreenTimingMinSec = 0.03;
-constexpr double kScreenGpuTimingMinSec = 0.08;
-
 Options with_screen_timing(const Options &options) {
     Options out = options;
-    out.tuning.search.timing_min_sec = (std::min)(kScreenTimingMinSec, options.tuning.search.timing_min_sec);
+    out.tuning.search.timing_min_sec =
+        (std::min)(options.tuning.search.screen_timing_min_sec, options.tuning.search.timing_min_sec);
     out.tuning.search.gpu_timing_min_sec =
-        (std::min)(kScreenGpuTimingMinSec, options.tuning.search.gpu_timing_min_sec);
+        (std::min)(options.tuning.search.screen_gpu_timing_min_sec, options.tuning.search.gpu_timing_min_sec);
     return out;
 }
 
@@ -420,15 +417,11 @@ void profile_best(const SearchInputs &in, SearchState &st, double timeout_sec) {
     }
 }
 
-// Budget held back for Phase 4 while Phase 3 runs: a quarter of the total, at least 3.5 s, at
-// most 35%.
-constexpr double kPhase4ReserveFrac = 0.25;
-constexpr double kPhase4ReserveMinSec = 3.5;
-constexpr double kPhase4ReserveMaxFrac = 0.35;
-
 double phase4_reserve_sec_for(const Options &options) {
-    return (std::min)(options.budget_sec * kPhase4ReserveMaxFrac,
-                      (std::max)(kPhase4ReserveMinSec, options.budget_sec * kPhase4ReserveFrac));
+    const SearchConfig &stune = options.tuning.search;
+    return (std::min)(options.budget_sec * stune.phase4_reserve_max_fraction,
+                      (std::max)(stune.phase4_reserve_min_sec,
+                                 options.budget_sec * stune.phase4_reserve_fraction));
 }
 
 // Stage 1 helpers: subgraph screening.
@@ -440,16 +433,6 @@ constexpr int64_t kHeavySubgraphMinPoints = 8192;
 constexpr int kIsolatedScreenMinNodes = 16;
 // A DAG with at most one heavy subgraph and at most this many Funcs is screened whole.
 constexpr size_t kCompactScreenMaxNodes = 35;
-// Whole-pipeline screen size: at most `num_candidates` (at least 4), and at most 12 on small
-// DAGs or 8 otherwise.
-constexpr size_t kSmallDagScreenCap = 12;
-constexpr size_t kScreenCap = 8;
-// Crossover splices ranks 2..4 into the screen winner, one subgraph at a time, up to 6 trees.
-constexpr size_t kCrossoverRanks = 4;
-constexpr size_t kMaxCrossovers = 6;
-// Isolated screening times the top 6 candidates of at most 5 subgraphs on DAGs of 24+ Funcs.
-constexpr size_t kIsolatedCandidatesPerSubgraph = 6;
-constexpr size_t kMaxIsolatedSubgraphs = 5;
 constexpr size_t kIsolatedSubgraphCapMinNodes = 24;
 // On large DAGs only the top-1 graft variants are seeded.
 constexpr size_t kLargeDagMinNodes = 36;
@@ -523,11 +506,15 @@ void screen_crossover(const SearchInputs &in,
                       double phase4_reserve) {
     const int num_subgraphs = static_cast<int>(in.subgraphs.size());
     const std::vector<std::pair<double, size_t>> ranked = ranked_successes(results, batch.size());
+    const size_t crossover_ranks =
+        static_cast<size_t>((std::max)(1, in.options.tuning.search.crossover_ranks));
+    const size_t max_crossovers =
+        static_cast<size_t>((std::max)(0, in.options.tuning.search.max_crossovers));
     const ScheduleTree &best = ranked.empty() ? st.best_tree : batch[ranked[0].second];
     std::vector<ScheduleTree> cross_batch;
-    for (size_t rk = 1; rk < std::min(kCrossoverRanks, ranked.size()); ++rk) {
+    for (size_t rk = 1; rk < std::min(crossover_ranks, ranked.size()); ++rk) {
         const ScheduleTree &alt = batch[ranked[rk].second];
-        for (int s = 0; s < num_subgraphs && cross_batch.size() < kMaxCrossovers; ++s) {
+        for (int s = 0; s < num_subgraphs && cross_batch.size() < max_crossovers; ++s) {
             std::vector<ScheduleTree> per_sg(static_cast<size_t>(num_subgraphs), best);
             per_sg[s] = alt;
             ScheduleTree crossed = graft_or_single(in.dag, per_sg);
@@ -556,8 +543,12 @@ void screen_compact_whole_pipeline(const SearchInputs &in,
     for (const auto &p : in.subgraph_pools) {
         max_pool = (std::max)(max_pool, p.size());
     }
+    const size_t small_cap =
+        static_cast<size_t>((std::max)(1, in.options.tuning.search.small_dag_screen_cap));
+    const size_t std_cap =
+        static_cast<size_t>((std::max)(1, in.options.tuning.search.screen_cap));
     const size_t cap = (std::min)({static_cast<size_t>((std::max)(4, in.options.num_candidates)),
-                                   small_dag ? kSmallDagScreenCap : kScreenCap,
+                                   small_dag ? small_cap : std_cap,
                                    max_pool});
     for (size_t i = 0; i < cap; ++i) {
         if (num_subgraphs <= 1) {
@@ -681,8 +672,10 @@ std::vector<int> screen_isolated_subgraphs(const SearchInputs &in,
         }
         return subgraph_root_points(in.dag, in.subgraphs[a]) > subgraph_root_points(in.dag, in.subgraphs[b]);
     });
-    if (in.dag.nodes.size() >= kIsolatedSubgraphCapMinNodes && runnable.size() > kMaxIsolatedSubgraphs) {
-        runnable.resize(kMaxIsolatedSubgraphs);
+    const size_t max_iso_sgs =
+        static_cast<size_t>((std::max)(1, in.options.tuning.search.max_isolated_subgraphs));
+    if (in.dag.nodes.size() >= kIsolatedSubgraphCapMinNodes && runnable.size() > max_iso_sgs) {
+        runnable.resize(max_iso_sgs);
     }
 
     const Options iso_opts = with_screen_timing(in.options);
@@ -699,7 +692,9 @@ std::vector<int> screen_isolated_subgraphs(const SearchInputs &in,
                                   iso_opts.tuning)) {
             continue;
         }
-        const size_t k_cap = (std::min)(kIsolatedCandidatesPerSubgraph, pool.size());
+        const size_t iso_k_cap =
+            static_cast<size_t>((std::max)(1, in.options.tuning.search.isolated_candidates_per_subgraph));
+        const size_t k_cap = (std::min)(iso_k_cap, pool.size());
         const std::vector<ScheduleTree> sg_batch(pool.begin(), pool.begin() + static_cast<ptrdiff_t>(k_cap));
         // Split what is left of the isolated budget evenly over the remaining subgraphs.
         const double rem_iso = (std::max)(0.8, iso_deadline - st.timer.elapsed_sec());
@@ -1224,9 +1219,6 @@ void run_bottleneck_cegar(const SearchInputs &in, SearchState &st) {
 
 namespace {
 
-// Estimated cost of one equivalence verification, in full-pipeline compiles.
-constexpr double kVerificationCompiles = 4.0;
-
 ScheduleTree select_verified_winner(const SearchInputs &in, SearchState &st, EquivalenceResult &eq_out) {
     eq_out = verify_numerical_equivalence(
         in.pipeline, st.best_tree, in.dag, in.target, in.options);
@@ -1245,7 +1237,8 @@ ScheduleTree select_verified_winner(const SearchInputs &in, SearchState &st, Equ
                      });
 
     std::set<uint64_t> tried = {st.best_tree.structural_hash()};
-    const double verify_sec = kVerificationCompiles * observed_full_compile_sec(st.log);
+    const double verify_sec =
+        in.options.tuning.search.verification_compile_budget_mult * observed_full_compile_sec(st.log);
     int checked = 0;
     for (const TimedCandidate &cand : st.timed_candidates) {
         if (checked >= 5 || st.timer.expired(0.2 + verify_sec)) {
@@ -1316,12 +1309,13 @@ void guard_and_confirm(const SearchInputs &in, SearchState &st) {
     const double t_p5 = st.timer.elapsed_sec();
     EquivalenceResult eq;
     const double compile_sec = observed_full_compile_sec(st.log);
+    const double verify_mult = in.options.tuning.search.verification_compile_budget_mult;
     const bool affordable =
-        compile_sec > 0.0 && st.timer.remaining_sec() >= kVerificationCompiles * compile_sec;
+        compile_sec > 0.0 && st.timer.remaining_sec() >= verify_mult * compile_sec;
     if (!has_unsafe_race_directive(st.best_tree) && !affordable) {
         eq.equivalent = true;
         eq.mismatch_detail = "skipped_semantics_preserving";
-        aslog(1) << "ProfileGuided [Phase 5]: skipping verification (" << kVerificationCompiles
+        aslog(1) << "ProfileGuided [Phase 5]: skipping verification (" << verify_mult
                  << " x " << compile_sec << "s compiles do not fit in "
                  << st.timer.remaining_sec()
                  << "s); the winner uses only semantics-preserving directives.\n";

@@ -17,16 +17,9 @@ namespace Internal {
 namespace Autoscheduler {
 namespace ProfileGuided {
 
-namespace {
-
-// Largest scanline span folded into an explicit `fold_storage` ring.
-constexpr int64_t kMaxExplicitFoldRows = 128;
-
-}  // namespace
-
 // Folds monotonic sliding rings (including multi-octave upsampling pyramids and multi-stage
 // stencil chains) into an explicit power-of-two `fold_storage` whenever the scanline warm-up
-// span `yi_prod_box[1]` is at most `kMaxExplicitFoldRows`.
+// span `yi_prod_box[1]` is at most `ctx.gtune.max_explicit_fold_rows`.
 void try_fold_sliding_storage(FuncScheduleSpec &spec,
                               const PlacementContext &ctx,
                               const LatticeSite &site,
@@ -52,7 +45,7 @@ void try_fold_sliding_storage(FuncScheduleSpec &spec,
                                  0;
             const int explicit_fold_k = next_power_of_two_int(
                 (std::max)(yi_prod_box[1], max_span_y) + 1);
-            if (yi_prod_box[1] >= 2 && yi_prod_box[1] <= kMaxExplicitFoldRows &&
+            if (yi_prod_box[1] >= 2 && yi_prod_box[1] <= ctx.gtune.max_explicit_fold_rows &&
                 y_ext > explicit_fold_k * 2 &&
                 y_safe > explicit_fold_k) {
                 StorageFoldSpec fold;
