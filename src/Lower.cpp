@@ -497,6 +497,9 @@ void lower_impl(const vector<Function> &output_funcs,
     // divisions into shifts, which the simplifier reverses.
     s = simplify(s);
     log("Lowering after finding intrinsics (simplify):", s);
+    // The simplifier may have reintroduced nested vectors.
+    s = flatten_nested_ramps(s);
+    log("Lowering after finding intrinsics (flatten_nested_ramps):", s);
     s = find_intrinsics(s);
     log("Lowering after finding intrinsics:", s);
 
