@@ -2388,6 +2388,29 @@ void CodeGen_LLVM::visit(const Load *op) {
         return;
     }
 
+    // Inside a compare-and-swap loop, any load from the buffer being updated
+    // must reuse the compared value rather than reloading from memory.
+    //
+    // A single-address CAS loop cannot atomically synchronize a load from one
+    // site with a store to a different site (two racing threads updating each
+    // other's targets could both load before either stores). Halide's
+    // scheduling model and earlier lowering passes only produce lock-free
+    // atomic updates when self-loads read the same site being stored. However,
+    // we cannot statically assert op->index == active_cas.index because
+    // lowering (for example, ClampUnsafeAccesses or conditional self-loads
+    // like select(idx == 0, f(0), f(idx))) can leave syntactically distinct
+    // index Exprs that agree whenever the loaded value is actually used.
+    // Assert that the indices are not provably distinct as a sanity check,
+    // then use active_cas.cmp directly.
+    if (active_cas.cmp && op->name == active_cas.buffer) {
+        internal_assert(op->type.is_scalar());
+        internal_assert(active_cas.cmp->getType() == llvm_type_of(op->type));
+        internal_assert(op->index.type() == active_cas.index.type());
+        internal_assert(!is_const_zero(simplify(op->index == active_cas.index)));
+        value = active_cas.cmp;
+        return;
+    }
+
     // There are several cases. Different architectures may wish to override some.
     if (op->type.is_scalar()) {
         // Scalar loads
@@ -3155,6 +3178,11 @@ void CodeGen_LLVM::codegen_atomic_rmw(const Store *op) {
         //   %success = extractvalue %val_success, 1
         //   br %success, label %casloop.end, label %casloop.start
         // casloop.end:
+        //
+        // %val must be computed from %cmp, not from a fresh load of the
+        // location: the cmpxchg only checks that the memory still holds %cmp.
+        // Setting active_cas makes visit(const Load *) substitute %cmp for
+        // loads of op->name.
         Value *vec_index = nullptr;
         if (!value_type.is_scalar()) {
             // Precompute index for vector store.
@@ -3163,15 +3191,20 @@ void CodeGen_LLVM::codegen_atomic_rmw(const Store *op) {
         // Scalarize vector store.
         for (int lane_id = 0; lane_id < value_type.lanes(); lane_id++) {
             LLVMContext &ctx = builder->getContext();
-            BasicBlock *bb = builder->GetInsertBlock();
-            llvm::Function *f = bb->getParent();
+            llvm::Function *f = builder->GetInsertBlock()->getParent();
             BasicBlock *loop_bb =
                 BasicBlock::Create(ctx, "casloop.start", f);
             // Load the old value for compare and swap test.
             Value *ptr = nullptr;
+            Expr lane_index;
+            Expr lane_value;
             if (value_type.is_scalar()) {
+                lane_index = op->index;
+                lane_value = op->value;
                 ptr = codegen_buffer_pointer(op->name, value_type, op->index);
             } else {
+                lane_index = extract_lane(op->index, lane_id);
+                lane_value = extract_lane(op->value, lane_id);
                 Value *idx = builder->CreateExtractElement(vec_index, ConstantInt::get(i32_t, lane_id));
                 ptr = codegen_buffer_pointer(op->name, value_type.element_of(), idx);
             }
@@ -3180,18 +3213,18 @@ void CodeGen_LLVM::codegen_atomic_rmw(const Store *op) {
             orig->setOrdering(AtomicOrdering::Monotonic);
             add_tbaa_metadata(orig, op->name, op->index);
             // Explicit fall through from the current block to the cas loop body.
+            BasicBlock *entry_bb = builder->GetInsertBlock();
             builder->CreateBr(loop_bb);
 
             // CAS loop body:
             builder->SetInsertPoint(loop_bb);
             PHINode *cmp = builder->CreatePHI(load_type, 2, "loaded");
             Value *cmp_val = cmp;
-            cmp->addIncoming(orig, bb);
+            cmp->addIncoming(orig, entry_bb);
             Value *val = nullptr;
-            if (value_type.is_scalar()) {
-                val = codegen(op->value);
-            } else {
-                val = codegen(extract_lane(op->value, lane_id));
+            {
+                ScopedValue<ActiveCAS> old_cas(active_cas, {op->name, lane_index, cmp});
+                val = codegen(lane_value);
             }
             llvm::Type *val_type = val->getType();
             bool need_bit_cast = val_type->isFloatingPointTy();
@@ -3207,7 +3240,7 @@ void CodeGen_LLVM::codegen_atomic_rmw(const Store *op) {
             if (need_bit_cast) {
                 val_loaded = builder->CreateBitCast(val_loaded, val_type);
             }
-            cmp->addIncoming(val_loaded, loop_bb);
+            cmp->addIncoming(val_loaded, builder->GetInsertBlock());
             BasicBlock *exit_bb =
                 BasicBlock::Create(ctx, "casloop.end", f);
             builder->CreateCondBr(success, exit_bb, loop_bb);
