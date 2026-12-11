@@ -1338,8 +1338,7 @@ bool prepare_candidate_execution_pipeline(const Pipeline &pipeline,
         exec_out->isolated_param_guard = ScopedParameterBindings(exec_out->active_pipe);
     }
 
-    const HardwareCapabilities run_caps =
-        HardwareModel::from_profile(base_target, HardwareProfile{}, options.tuning).caps;
+    const HardwareCapabilities run_caps = HardwareCapabilities::from_target(base_target);
     const bool profiler_incompatible =
         schedule_uses_profiler_incompatible_feature(active_tree, run_caps);
     exec_out->run_target = (collect_profile_counters && !profiler_incompatible) ?

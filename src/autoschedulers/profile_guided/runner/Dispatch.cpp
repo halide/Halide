@@ -8,6 +8,7 @@
 #include "runner/Protocol.h"
 #include "runner/RemoteHook.h"
 #include "runner/WorkerPool.h"
+#include "util/BudgetTimer.h"
 
 #include <algorithm>
 #include <filesystem>

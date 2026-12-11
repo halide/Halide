@@ -14,6 +14,7 @@
 #include "schedule/Schedule.h"
 #include "search/Diagnostics.h"
 #include "search/Search.h"
+#include "util/BudgetTimer.h"
 
 #include "ASLog.h"
 #include "HalidePlugin.h"
@@ -236,7 +237,7 @@ void replay_input_schedule(const Pipeline &pipeline,
     }
     apply_schedule(pipeline, target, input_schedule);
     if (options.explain) {
-        explain_schedule(input_schedule, dag, target, hw);
+        explain_schedule(input_schedule, dag, target, hw, nullptr, options.tuning);
     }
     if (!options.schedule_out_path.empty()) {
         input_schedule.save_to_json_file(options.schedule_out_path);
@@ -335,7 +336,7 @@ struct ProfileGuided {
         // Emit the tails every candidate measurement was compiled with.
         promote_round_up_tails(winner, dag);
         if (options.explain) {
-            explain_schedule(winner, dag, target, hw, &dlog);
+            explain_schedule(winner, dag, target, hw, &dlog, options.tuning);
         }
 
         apply_schedule(pipeline, target, winner);

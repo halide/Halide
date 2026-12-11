@@ -17,6 +17,7 @@
 #include "search/Surrogate.h"
 #include "search/Verifier.h"
 #include "synthesis/Candidates.h"
+#include "util/BudgetTimer.h"
 
 #include <cstdint>
 #include <limits>

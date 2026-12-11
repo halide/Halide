@@ -527,8 +527,9 @@ void explain_schedule(ScheduleTree &tree,
                       const FuncGraphInfo &dag,
                       const Target &target,
                       const HardwareProfile &hw,
-                      const DecisionLog *log) {
-    const HardwareModel hw_model = HardwareModel::from_profile(target, hw);
+                      const DecisionLog *log,
+                      const TuningConfig &tuning) {
+    const HardwareModel hw_model = HardwareModel::from_profile(target, hw, tuning);
     for (FuncScheduleSpec &spec : tree.funcs) {
         const FuncNode *node = dag.find_node(spec.func_name);
         if (node == nullptr || node->is_extern || node->stages.empty() ||

@@ -48,6 +48,7 @@ add_library(
     search/Surrogate.cpp
     search/Verifier.cpp
     synthesis/Candidates.cpp
+    synthesis/CegarTactics.cpp
     synthesis/Legality.cpp
     synthesis/Placement.cpp
     synthesis/Reduction.cpp

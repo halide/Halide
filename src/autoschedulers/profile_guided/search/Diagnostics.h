@@ -9,6 +9,7 @@
 #include "analysis/Dataflow.h"
 #include "hardware/Profile.h"
 #include "schedule/Schedule.h"
+#include "util/BudgetTimer.h"
 
 #include <cstdint>
 #include <map>

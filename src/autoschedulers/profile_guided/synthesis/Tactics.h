@@ -108,6 +108,9 @@ private:
     std::vector<std::unique_ptr<ScheduleTactic>> tactics_;
 };
 
+// Phase 4 CEGAR bottleneck-refinement tactic (implemented in `synthesis/CegarTactics.cpp`).
+std::unique_ptr<ScheduleTactic> make_bottleneck_refinement_tactic();
+
 }  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal

@@ -1,13 +1,13 @@
 #ifndef HALIDE_PROFILE_GUIDED_SCHEDULE_STAGING_H
 #define HALIDE_PROFILE_GUIDED_SCHEDULE_STAGING_H
 
+// Lowers `StagingSpec` entries (`WrapEdge`, `SelfWrapRoot`, `SplitCone`, `FactorReduction`)
+// attached to a `FuncScheduleSpec` onto live Halide `Pipeline` `Func` handles.
+// `.schedule.h` C++ emission for staging specs lives in `schedule/Emitter.cpp`.
+
 #include "schedule/Schedule.h"
 
-#include <cstdint>
-#include <functional>
-#include <iosfwd>
 #include <map>
-#include <set>
 #include <string>
 #include <vector>
 
@@ -16,12 +16,22 @@ namespace Internal {
 namespace Autoscheduler {
 namespace ProfileGuided {
 
-// Applies all `StagingSpec` nodes (`WrapEdge`, `SplitCone`, `FactorReduction`) attached to
-// `spec` onto live `Pipeline` `Func` handles after base stage and placement directives are set.
-// Inputs: `f` (producer Func), `spec`, `clone_handles` (pre-split clone_in handles from Pass 0),
-//         `rfactor_handles` (intermediate Funcs returned by Stage::rfactor in Pass 1),
-//         `name_to_func`, `target`.
-// Side effects: mutates wrapper/clone/rfactor Func schedules in `pipeline`.
+// Minimum GPU threads per `SelfWrapRoot` wrapper block along `x`, and along the scatter dim of a
+// multi-D scatter.
+inline constexpr int kSelfWrapMinGpuThreads = 16;
+inline constexpr int kSelfWrapMinScatterThreads = 8;
+
+// Staging specs using GPU shared memory only apply on GPU targets, and `Stack` ones only on CPU.
+inline bool staging_applies_to_target(const StagingSpec &vn, const Target &target) {
+    const bool is_gpu_mem = (vn.memory_type == MemoryType::GPUShared ||
+                             vn.memory_type == MemoryType::GPUSharedAsync);
+    return !((is_gpu_mem && !target.has_gpu_feature()) ||
+             (vn.memory_type == MemoryType::Stack && target.has_gpu_feature()));
+}
+
+// Applies all `StagingSpec` entries (`WrapEdge`, `SelfWrapRoot`, `SplitCone`, `FactorReduction`)
+// attached to `spec` onto live `Pipeline` `Func` handles after base stage and placement directives
+// are set.
 void apply_staging_to_pipeline(
     Func &f,
     const FuncScheduleSpec &spec,
@@ -32,40 +42,10 @@ void apply_staging_to_pipeline(
 
 // Creates pre-split `Func::clone_in` handles for any `StagingKind::SplitCone` entries on `funcs`
 // before Pass 1 mutates producer stage splits.
-// Inputs: `funcs`, `idx_to_func`, `name_to_func`.
-// Outputs: per-func vector of cloned `Func` handles aligned with `SplitCone` virtual nodes.
 std::vector<std::vector<Func>> create_clone_handles(
     const std::vector<FuncScheduleSpec> &funcs,
     std::vector<Func> &idx_to_func,
     const std::map<std::string, Func> &name_to_func);
-
-// Emits standalone C++ `.schedule.h` statements for Pass 0 `SplitCone` declarations on `spec`.
-// Side effects: appends `Func cl = ...clone_in(...);` lines to `body_out` and records C++ names.
-std::vector<std::string> emit_clone_decls_cpp(
-    const FuncScheduleSpec &spec,
-    const std::string &fc,
-    bool is_extern,
-    const std::map<std::string, size_t> &name_to_pos,
-    const std::vector<std::string> &func_cnames,
-    std::set<std::string> &used_identifiers,
-    std::ostringstream &body_out);
-
-// Maps `(anchor Func name, anchor loop var)` to the loop where emitted wrapper storage is hoisted.
-using HoistVarResolver = std::function<std::string(const std::string &, const std::string &)>;
-
-// Emits standalone C++ `.schedule.h` statements for the `SelfWrapRoot`, `WrapEdge`, and `SplitCone`
-// virtual nodes on `spec`.
-// Side effects: appends C++ scheduling blocks to `body_out`.
-void emit_staging_cpp(
-    const FuncScheduleSpec &spec,
-    const std::string &fc,
-    bool is_extern,
-    const std::vector<std::string> &clone_cnames,
-    const std::map<std::string, size_t> &name_to_pos,
-    const std::vector<std::string> &func_cnames,
-    const Target &target,
-    std::ostringstream &body_out,
-    const HoistVarResolver &resolve_hoist_var = {});
 
 }  // namespace ProfileGuided
 }  // namespace Autoscheduler

@@ -1,6 +1,7 @@
 #ifndef HALIDE_PROFILE_GUIDED_SCHEDULE_EXPLAINER_H
 #define HALIDE_PROFILE_GUIDED_SCHEDULE_EXPLAINER_H
 
+#include "Config.h"
 #include "analysis/Analyzer.h"
 #include "hardware/Profile.h"
 #include "schedule/Schedule.h"
@@ -20,7 +21,8 @@ void explain_schedule(ScheduleTree &tree,
                       const FuncGraphInfo &dag,
                       const Target &target,
                       const HardwareProfile &hw,
-                      const DecisionLog *log = nullptr);
+                      const DecisionLog *log = nullptr,
+                      const TuningConfig &tuning = TuningConfig{});
 
 }  // namespace ProfileGuided
 }  // namespace Autoscheduler

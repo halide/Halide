@@ -1091,7 +1091,9 @@ void apply_hardware_binding_and_legality(ScheduleTree &tree,
     const int n_funcs = static_cast<int>(dag.nodes.size());
     tree.funcs.resize(n_funcs);
     inline_cheaper_to_recompute(tree, dag);
-    const HardwareModel hw_model = HardwareModel::from_profile(target, hw);
+    TuningConfig legal_tuning;
+    legal_tuning.grammar = gtune;
+    const HardwareModel hw_model = HardwareModel::from_profile(target, hw, legal_tuning);
 
     for (int i = 0; i < n_funcs; ++i) {
         normalize_func_placement_and_storage(
