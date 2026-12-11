@@ -466,22 +466,41 @@ struct FindAtomicStores : public IRVisitor {
     std::unordered_set<std::string> names;
 };
 
-// Replace the loads of a buffer at a given index by an expression (e.g. a
-// variable holding the value read atomically from that location).
-class ReplaceLoad : public IRMutator {
+// Replace every load of the atomically updated buffer by an expression (a
+// variable holding the value read atomically from the updated location).
+//
+// An atomic operation on a single address cannot also make a load from a
+// different address atomic: two threads updating each other's targets could
+// both load before either stores. Halide's scheduling model and earlier
+// lowering passes only remove the mutex from an atomic update when its
+// self-loads read the site being stored, so any load of the buffer here must
+// be of that site. The indices can't be required to be equal, though:
+// lowering (e.g. ClampUnsafeAccesses, or a conditional self-load like
+// select(idx == 0, f(0), f(idx))) can leave index expressions that differ
+// syntactically but agree whenever the loaded value is used. So, as a sanity
+// check, only assert that the indices are not provably distinct. See also
+// CodeGen_LLVM::visit(const Load *).
+class ReplaceSelfLoads : public IRMutator {
     using IRMutator::visit;
 
     Expr visit(const Load *op) override {
-        if (op->name == name && op->type == replacement.type() && equal(op->index, index)) {
-            return replacement;
+        if (op->name != name) {
+            return IRMutator::visit(op);
         }
-        return IRMutator::visit(op);
+        internal_assert(op->type == replacement.type())
+            << "Vulkan: load of " << op->name << " with type " << op->type
+            << " inside an atomic update of type " << replacement.type() << "\n";
+        internal_assert(op->index.type() == index.type());
+        internal_assert(!is_const_zero(simplify(op->index == index)))
+            << "Vulkan: atomic update of " << name << "[" << index
+            << "] loads from a provably different site " << name << "[" << op->index << "]\n";
+        return replacement;
     }
 
 public:
     using IRMutator::mutate;
 
-    ReplaceLoad(std::string name, Expr index, Expr replacement)
+    ReplaceSelfLoads(std::string name, Expr index, Expr replacement)
         : name(std::move(name)), index(std::move(index)), replacement(std::move(replacement)) {
     }
 
@@ -1937,19 +1956,15 @@ void CodeGen_Vulkan_Dev::SPIRV_Emitter::atomic_store_at_scalar_index(const Store
     };
 
     // Express the new value in terms of the current value at the location.
-    // Lets are substituted in first, so that loads of the location can be
-    // matched against the index, and the operator of the update is exposed.
+    // Every load of the buffer reads that value (see ReplaceSelfLoads), so no
+    // non-atomic load of the buffer is left in the new value. Lets are
+    // substituted in first, so that loads hidden behind them are replaced
+    // too, and the operator of the update is exposed.
     const std::string old_name = unique_name("atomic_old");
     Expr old_var = Variable::make(value_type, old_name);
-    Expr new_value = ReplaceLoad(op->name, substitute_in_all_lets(index), old_var).mutate(substitute_in_all_lets(value));
+    Expr new_value = ReplaceSelfLoads(op->name, substitute_in_all_lets(index), old_var).mutate(substitute_in_all_lets(value));
 
-    bool loads_buffer = false;
-    visit_with(new_value, [&](auto *self, const Load *load) {
-        loads_buffer |= (load->name == op->name);
-        self->visit_base(load);
-    });
-
-    if (!expr_uses_var(new_value, old_name) && !loads_buffer) {
+    if (!expr_uses_var(new_value, old_name)) {
         // The new value doesn't depend on the contents of the buffer
         common_subexpression_elimination(new_value).accept(this);
         SpvId value_id = to_storage(builder.current_id());
