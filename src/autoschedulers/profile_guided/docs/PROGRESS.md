@@ -41,38 +41,51 @@ ______________________________________________________________________
   that fail to lower on both paths), `demo_rungen`, `roundtrip_rungen`, and the
   Python `test_py`.
 - **Code cleanup** (Section 2): golden snapshots and all emitted headers are
-  byte-identical, and an A/B sweep against the pre-cleanup plugin shows
-  performance parity on the M5 Max CPU and Metal (Section 2.8), so the Section
-  1.1 numbers still apply.
+  byte-identical, and A/B sweeps against the pre-cleanup plugin show performance
+  parity on the M5 Max CPU and Metal (Section 2.8) and the Ryzen 5950X CPU
+  (Section 5.18).
+- **Windows** (Section 5.18): all `profile_guided` tests build and pass with
+  MSVC. Out-of-process workers need `WITH_SERIALIZATION=ON`; without it every
+  candidate runs in the generator process, where a crashing candidate takes the
+  generator down. Full-pipeline compiles take up to 25 s, so whole-pipeline
+  batches often time out within a 30 s budget.
 
 ### 1.1 Latest results by platform
 
-Paired speedup vs handwritten, full 17-app corpus, 30 s budget, generator
-interface facts off. Each column is the most recent full sweep on that platform;
-the columns are from different code revisions (named in the header) and
-different machines, so compare within a column.
+Speedup vs handwritten, full 17-app corpus, 30 s budget, generator interface
+facts off. Each column is the most recent full sweep on that platform; the
+columns are from different code revisions (named in the header) and different
+machines, so compare within a column. The Ryzen column is the ratio of median
+times; the others are medians of per-round paired speedups.
 
-| App                        | M5 Max CPU (§5.13) | M5 Max Metal (§5.13) | Ryzen 5950X CPU (§5.12) | RTX 3070 Ti CUDA (§5.11) |
+| App                        | M5 Max CPU (§5.13) | M5 Max Metal (§5.13) | Ryzen 5950X CPU (§5.18) | RTX 3070 Ti CUDA (§5.11) |
 | :------------------------- | -----------------: | -------------------: | ----------------------: | -----------------------: |
-| `bgu`                      |              1.10x |                1.54x |                   1.27x |                    1.03x |
-| `bilateral_grid`           |              1.02x |                1.52x |                   0.63x |                    1.25x |
-| `camera_pipe`              |              0.67x |                0.13x |                   0.50x |                    0.71x |
-| `compositing`              |              0.99x |                2.90x |                   1.08x |                    3.28x |
-| `conv_layer`               |              0.66x |                6.78x |                   1.37x |                    0.79x |
+| `bgu`                      |              1.10x |                1.54x |                   1.23x |                    1.03x |
+| `bilateral_grid`           |              1.02x |                1.52x |                   0.56x |                    1.25x |
+| `camera_pipe`              |              0.67x |                0.13x |                   0.36x |                    0.71x |
+| `compositing`              |              0.99x |                2.90x |                   1.03x |                    3.28x |
+| `conv_layer`               |              0.66x |                6.78x |                   0.83x |                    0.79x |
 | `cuda_mat_mul`             |                  — |                1.03x |                       — |                    0.82x |
-| `depthwise_separable_conv` |              0.88x |                0.65x |                   0.63x |                    0.37x |
-| `harris`                   |              0.73x |                0.90x |                   1.40x |                    0.91x |
-| `hist`                     |              0.39x |                0.90x |                   0.69x |                    0.97x |
-| `iir_blur`                 |              1.44x |                5.93x |                   0.94x |                    1.56x |
-| `interpolate`              |              0.76x |                0.71x |                   0.71x |                    0.41x |
-| `lens_blur`                |              0.56x |                1.51x |                   0.33x |                    0.53x |
-| `local_laplacian`          |              0.79x |                1.22x |                   0.99x |                    0.93x |
-| `max_filter`               |              7.53x |                1.06x |                   1.39x |                    0.84x |
-| `nl_means`                 |              0.93x |                0.72x |                   0.97x |                    0.49x |
-| `simple_blur`              |              1.69x |                    — |                   1.22x |                        — |
-| `stencil_chain`            |              1.03x |                1.78x |                   0.92x |                    0.94x |
-| `unsharp`                  |              1.08x |                1.05x |                   0.99x |                    0.85x |
-| **GeoMean**                |         **0.986x** |           **1.237x** |              **0.881x** |               **0.850x** |
+| `depthwise_separable_conv` |              0.88x |                0.65x |                   0.33x |                    0.37x |
+| `harris`                   |              0.73x |                0.90x |                   0.82x |                    0.91x |
+| `hist`                     |              0.39x |                0.90x |                   1.25x |                    0.97x |
+| `iir_blur`                 |              1.44x |                5.93x |                   1.11x |                    1.56x |
+| `interpolate`              |              0.76x |                0.71x |                   0.80x |                    0.41x |
+| `lens_blur`                |              0.56x |                1.51x |                   0.37x |                    0.53x |
+| `local_laplacian`          |              0.79x |                1.22x |                   1.04x |                    0.93x |
+| `max_filter`               |              7.53x |                1.06x |                   1.60x |                    0.84x |
+| `nl_means`                 |              0.93x |                0.72x |                   0.96x |                    0.49x |
+| `simple_blur`              |              1.69x |                    — |                   1.25x |                        — |
+| `stencil_chain`            |              1.03x |                1.78x |                   0.89x |                    0.94x |
+| `unsharp`                  |              1.08x |                1.05x |                   0.93x |                    0.85x |
+| **GeoMean**                |         **0.986x** |           **1.237x** |              **0.825x** |               **0.850x** |
+
+On the Ryzen at `57d0c93de`, PGAS is 2.05x faster than `Mullapudi2016` (15/17
+wins), 9.2x faster than `Li2018` (15/15) and 1.15x faster than `Adams2019`
+(8/15), from those schedulers' times in the same machine's 30 s sweep.
+Run-to-run tuning moves per-app Ryzen results by up to 1.6x (`conv_layer`,
+`harris`); a second sweep of the same code gave 0.803x. The RTX 3070 Ti column
+predates the Section 5.18 fixes: a sweep just before them gave 0.597x.
 
 The handwritten `max_filter` CPU schedule is slow on the M5 Max (74.8 ms vs 9.8
 ms for PGAS; GeoMean without it 0.869x), and the handwritten GPU schedules are
@@ -104,8 +117,10 @@ handwritten schedules already run at the DRAM roofline.
 
 - **Deep multi-octave pyramids** (`lens_blur`, `local_laplacian`,
   `interpolate`): 5–28 s compiles leave few measurements per 30 s, and
-  `lens_blur` searches are bimodal (2.05 vs 3.99 ms on identical runs). The
-  handwritten `lens_blur` computes its whole pyramid per `(z, c)` slice.
+  `lens_blur` searches are bimodal (2.05 vs 3.99 ms on identical runs). On the
+  Ryzen, `bgu`, `lens_blur` and `local_laplacian` time no whole pipeline within
+  30 s and ship the unmeasured rank-0 graft. The handwritten `lens_blur`
+  computes its whole pyramid per `(z, c)` slice.
 - **Fused CPU stencil pipelines** (`camera_pipe`, `harris` on M5): the
   handwritten schedules keep everything in short L1-resident scanline strips;
   PGAS materializes more intermediates.
@@ -386,8 +401,9 @@ promotion or specialization stripping, target from the environment); in-process
 and worker input-bounds retries differ; on macOS the `memory_limit` footprint
 check runs inside timed loops. \[BP\]: profiler cleanup race, redundant
 isolation work, a unit test for the in-process `budget_skipped` path (the
-remote-hook path has one), Windows/Linux CI for the process code, and
-alternating which PGAS variant `eval_apps.py` tunes first (Section 2.8).
+remote-hook path has one), Linux CI for the process code and Windows CI for the
+`profile_guided` tests, and alternating which PGAS variant `eval_apps.py` tunes
+first (Section 2.8).
 
 ______________________________________________________________________
 
@@ -794,19 +810,18 @@ See Section 2.
 ### 5.18 Windows regression hunt
 
 On the Ryzen 5950X, a 30 s CPU sweep after the cleanup gave **0.694x** against
-the **0.809x** of Section 5.12, with `bgu` 34 ms (8.7 ms at `47abe3d0e`) and
+the **0.881x** of Section 5.12, with `bgu` 34 ms (8.7 ms at `47abe3d0e`) and
 `local_laplacian` 84 ms (28.6 ms). An A/B against the pre-cleanup plugin showed
 parity (1.014x), so the cleanup was not the cause. Windows full-pipeline
 compiles take up to 25 s, so whole-pipeline batches often all time out, and:
 
 - **Unmeasured fallback**: the tournament engine emitted the grafted rank-0
   composite when nothing was measured, but the `groups` engine emitted the
-  conservative baseline. It now emits the rank-0 graft, using isolated
-  screening winners where measured (Section 2.2 of DESIGN.md). Searches that
-  measure a winner are unaffected. Paired with the plugin before the change
-  (fixed core Halide for both): `bgu` 3.96x, `local_laplacian` 3.69x,
-  `lens_blur` 0.74x; **CPU 0.678x → 0.822x** vs handwritten (4/17 → 9/17
-  wins).
+  conservative baseline. It now emits the rank-0 graft, using isolated screening
+  winners where measured (Section 2.2 of DESIGN.md). Searches that measure a
+  winner are unaffected. Paired with the plugin before the change (fixed core
+  Halide for both): `bgu` 3.96x, `local_laplacian` 3.69x, `lens_blur` 0.74x;
+  **CPU 0.678x → 0.822x** vs handwritten (4/17 → 9/17 wins).
 - **Pyramid ranking** (`be59f6255`): the Pruner's Roofline began charging
   `alloc_ns_per_byte` for every stored intermediate, while it charged inlined
   Funcs only their ALU ops at peak FP32. Where the host measures a nonzero
@@ -820,10 +835,21 @@ compiles take up to 25 s, so whole-pipeline batches often all time out, and:
   `bilateral_grid` differences flipped sign between sweeps (tuning noise). It
   changes ranking in 48 of 70 golden snapshots, and the round trip now emits 180
   headers (158 pass, 17 known mismatches, 5 invalid).
-- **Dropped assertion** (core Halide): a Phase 4 `Neighbor` move on
-  `conv_layer` gave `conv` a `bound_extent` smaller than its unrolled `RoundUp`
-  split. Its stores were then provably out of bounds, and the simplifier
-  removed the whole pipeline body along with the always-failing bounds assertion
-  before them, so the schedule "ran" in 0.4 µs and wrote nothing. It won Phase 4
-  and shipped when Phase 5 verification was skipped. The simplifier now keeps
-  an always-failing assertion and drops only the code after it.
+- **Dropped assertion** (core Halide): a Phase 4 `Neighbor` move on `conv_layer`
+  gave `conv` a `bound_extent` smaller than its unrolled `RoundUp` split. Its
+  stores were then provably out of bounds, and the simplifier removed the whole
+  pipeline body along with the always-failing bounds assertion before them, so
+  the schedule "ran" in 0.4 µs and wrote nothing. It won Phase 4 and shipped
+  when Phase 5 verification was skipped. The simplifier now keeps an
+  always-failing assertion and drops only the code after it (core Halide issue
+  [#9766](https://github.com/halide/Halide/issues/9766), regression test
+  `correctness_assertion_failure_before_unreachable_code`).
+
+Supporting changes: `test_golden` and `test_schedule_roundtrip` spawn their
+child processes through a portable `child_process.h` (they used `posix_spawn`),
+and golden snapshots are checked out with LF line endings (`.gitattributes`) so
+their byte comparison holds with `core.autocrlf`. All three fixes together bring
+the Ryzen CPU to **0.825x** vs handwritten (Section 1.1), still short of the
+0.881x of Section 5.12: `depthwise_separable_conv` (0.63x → 0.33x), `conv_layer`
+(1.37x → 0.83x) and `harris` (1.40x → 0.82x) lost the most since then, the last
+two within their run-to-run tuning noise.

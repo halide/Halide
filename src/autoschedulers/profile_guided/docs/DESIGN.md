@@ -231,6 +231,19 @@ ______________________________________________________________________
   guarantees well-conditioned predictions even when candidate counts are small,
   features are collinear, `budget_sec` expires early, or cross-compilation runs
   without a connected `exec_hook` device.
+- **Roofline ranking** (`PrunerRoofline.cpp`): each feasible Phase 2 candidate
+  is ranked by $\\max(\\text{FLOPs}/\\text{PeakFLOPs} + T\_{\\text{inline}},\\;
+  \\text{DRAM}/\\text{BW}\_{\\text{DRAM}}) + T\_{\\text{imbalance}}$, where a
+  realized Func's own reads are charged once on the DRAM side and
+  $T\_{\\text{imbalance}}$ adds parallel tail imbalance, barrier or kernel
+  launch overhead, and per-call allocation of stored intermediates
+  (`alloc_ns_per_byte`). $T\_{\\text{inline}}$ is the cost of inlined Funcs:
+  each is re-evaluated `recompute_rho` times per point (compounding through
+  chains of inlined Funcs), repeating its loads as well as its arithmetic, so it
+  is charged ALU ops plus loads at the measured stencil rate
+  (`sustained_alu_ops_per_ns`). Counting those loads keeps resampling chains
+  such as image pyramids from looking free to inline (`PROGRESS.md` Section
+  5.18).
 
 ### Decision 3: Explicit `HardwareProfile` Replacing 3-Scalar `MachineParams`
 
@@ -329,7 +342,8 @@ ______________________________________________________________________
      consecutive batches skip process start-up, the 150 MB `Halide` library
      load, GPU context creation and input-bounds inference. An in-process
      `ProfilerScope` + bounded `custom_malloc` backend remains for
-     `WITH_SERIALIZATION=OFF` or `sandbox_mode=in_process`.
+     `WITH_SERIALIZATION=OFF` or `sandbox_mode=in_process`; it has no crash
+     isolation, so a candidate that faults takes the generator down with it.
   2. Every idle worker compiles the next candidate concurrently. When one
      reports `READY`, all still-compiling workers are suspended
      (`NtSuspendProcess` on Windows, `SIGSTOP` to the process group on POSIX)
@@ -668,7 +682,10 @@ capabilities:
      Phase 5 equivalence verification always runs for race-condition directives;
      otherwise it runs only when four full-pipeline compiles at the observed
      compile time fit in the remaining budget, since Halide schedules preserve
-     semantics by construction.
+     semantics by construction. If no whole pipeline is ever timed (common when
+     full compiles take most of the budget), PGAS emits the grafted rank-0
+     Roofline candidates, with each subgraph's isolated screening winner in
+     place of its rank-0 candidate where one was measured.
 - **Justification**: Spikes S1 and S3 showed that the binding constraints were
   compile throughput and measurement fidelity, not search strategy: the harness
   under-sized inputs whose region depends on their own extent (bilateral-grid
