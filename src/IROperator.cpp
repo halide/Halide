@@ -1582,7 +1582,6 @@ Expr fast_sin_cos(const Expr &x_full, bool is_sin) {
     const Type u_t = UInt(32, t.lanes());
 
     const float inv_pi = 0x1.45f306p-2f;
-    // Use strict_fma so Halide's Simplifier does not reassociate the 3-part split.
     const float pi1 = -0x1.921fb6p+1f;
     const float pi2 = 0x1.777a5cp-24f;
     const float pi3 = 0x1.ee59dap-49f;
@@ -1591,6 +1590,7 @@ Expr fast_sin_cos(const Expr &x_full, bool is_sin) {
     Expr k_real = is_sin ? round(ax * inv_pi) : round(ax * inv_pi + 0.5f);
     Expr n = is_sin ? k_real : (k_real - 0.5f);
 
+    // Use fma() so Halide's Simplifier does not reassociate the 3-part split.
     Expr r = fma(n, pi1, ax);
     r = fma(n, pi2, r);
     r = fma(n, pi3, r);
