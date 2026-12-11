@@ -8,63 +8,55 @@
 add_library(
     pgas_worker_core
     OBJECT
-    AlgebraUtils.cpp
-    Analyzer.cpp
-    CandidateRunner.cpp
-    FuncQueries.cpp
-    Fusion.cpp
-    GuardSynthesizer.cpp
-    HardwareModel.cpp
-    HardwareProfile.cpp
-    JsonParser.cpp
-    Options.cpp
-    PipelineIO.cpp
-    ProcessUtil.cpp
-    ProgramAlgebra.cpp
-    RecomputeOrStore.cpp
-    ScheduleIRUtils.cpp
-    ScheduleTree.cpp
-    TuningConfig.cpp
-    VirtualNodes.cpp
-    WorkerRequest.cpp
+    Config.cpp
+    analysis/Algebra.cpp
+    analysis/Analyzer.cpp
+    analysis/Dataflow.cpp
+    analysis/Fusion.cpp
+    analysis/Recompute.cpp
+    hardware/Model.cpp
+    hardware/Profile.cpp
+    runner/Bindings.cpp
+    runner/Process.cpp
+    runner/Protocol.cpp
+    runner/Runner.cpp
+    schedule/Guards.cpp
+    schedule/Schedule.cpp
+    schedule/Staging.cpp
+    util/Json.cpp
 )
 
 add_library(
     pgas_core
     OBJECT
-    CandidateRanking.cpp
-    Candidates.cpp
-    DecisionLog.cpp
-    EquivalenceVerifier.cpp
-    EvaluationDispatch.cpp
-    GroupEval.cpp
-    GroupExperiments.cpp
-    HardwareCalibration.cpp
-    IsoSearch.cpp
-    Legality.cpp
-    Placement.cpp
-    PrimitiveRewrites.cpp
-    ProxyTrace.cpp
-    Pruner.cpp
-    PrunerCapacityRules.cpp
-    PrunerFootprint.cpp
-    PrunerRoofline.cpp
-    Reduction.cpp
-    RemoteHook.cpp
-    ScheduleCache.cpp
-    ScheduleEmitter.cpp
-    ScheduleExplainer.cpp
-    ScheduleState.cpp
-    SearchDriver.cpp
-    SearchPipeline.cpp
-    Sha256Hasher.cpp
-    SurrogateModel.cpp
-    Tactics.cpp
-    TensorTiler.cpp
-    Tiling.cpp
-    TlbRepair.cpp
-    WorkModel.cpp
-    WorkerPool.cpp
+    analysis/ProxyTrace.cpp
+    hardware/Calibration.cpp
+    pruner/Capacity.cpp
+    pruner/Footprint.cpp
+    pruner/Pruner.cpp
+    pruner/Roofline.cpp
+    runner/Dispatch.cpp
+    runner/RemoteHook.cpp
+    runner/WorkerPool.cpp
+    schedule/Cache.cpp
+    schedule/Emitter.cpp
+    schedule/Explainer.cpp
+    schedule/State.cpp
+    search/Diagnostics.cpp
+    search/Groups.cpp
+    search/Search.cpp
+    search/Surrogate.cpp
+    search/Verifier.cpp
+    synthesis/Candidates.cpp
+    synthesis/Legality.cpp
+    synthesis/Placement.cpp
+    synthesis/Reduction.cpp
+    synthesis/Rewrites.cpp
+    synthesis/Storage.cpp
+    synthesis/Tactics.cpp
+    synthesis/TensorTiler.cpp
+    synthesis/Tiling.cpp
+    util/Sha256.cpp
 )
 
 foreach (lib IN ITEMS pgas_worker_core pgas_core)
@@ -81,7 +73,7 @@ endforeach ()
 add_autoscheduler(NAME ProfileGuided SOURCES ProfileGuided.cpp)
 target_link_libraries(Halide_ProfileGuided PRIVATE pgas_worker_core pgas_core)
 
-add_executable(halide_profile_guided_worker worker_main.cpp)
+add_executable(halide_profile_guided_worker runner/worker_main.cpp)
 target_link_libraries(halide_profile_guided_worker PRIVATE pgas_worker_core)
 
 add_dependencies(Halide_ProfileGuided halide_profile_guided_worker)

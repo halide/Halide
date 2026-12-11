@@ -2,10 +2,10 @@
 
 #include "pgas_test_util.h"
 
-#include "HardwareCalibration.h"
-#include "HardwareModel.h"
-#include "ProgramAlgebra.h"
-#include "ScheduleEmitter.h"
+#include "analysis/Algebra.h"
+#include "hardware/Calibration.h"
+#include "hardware/Model.h"
+#include "schedule/Emitter.h"
 
 namespace {
 

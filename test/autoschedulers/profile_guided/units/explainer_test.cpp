@@ -2,9 +2,9 @@
 
 #include "pgas_test_util.h"
 
-#include "DecisionLog.h"
-#include "ScheduleEmitter.h"
-#include "ScheduleExplainer.h"
+#include "schedule/Emitter.h"
+#include "schedule/Explainer.h"
+#include "search/Diagnostics.h"
 
 namespace {
 

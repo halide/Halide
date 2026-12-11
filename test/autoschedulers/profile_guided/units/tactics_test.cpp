@@ -2,14 +2,14 @@
 
 #include "pgas_test_util.h"
 
-#include "Candidates.h"
-#include "HardwareModel.h"
-#include "Legality.h"
-#include "PrimitiveRewrites.h"
-#include "ProxyTrace.h"
-#include "SandboxedRunner.h"
-#include "Tactics.h"
-#include "TuningConfig.h"
+#include "Config.h"
+#include "analysis/ProxyTrace.h"
+#include "hardware/Model.h"
+#include "runner/Runner.h"
+#include "synthesis/Candidates.h"
+#include "synthesis/Legality.h"
+#include "synthesis/Rewrites.h"
+#include "synthesis/Tactics.h"
 
 namespace {
 
@@ -57,8 +57,8 @@ PGAS_TEST(group_tactics_split_cone_and_slice_pyramid_hoisting) {
     for (const ScheduleTree &mv : moves_ll) {
         const FuncScheduleSpec *gs = mv.find_func(g0.name());
         if (!gs) continue;
-        for (const VirtualStageSpec &vn : gs->virtual_nodes) {
-            if (vn.kind == VirtualNodeKind::SplitCone &&
+        for (const StagingSpec &vn : gs->stagings) {
+            if (vn.kind == StagingKind::SplitCone &&
                 !vn.consumer_funcs.empty() && vn.consumer_funcs[0] == out_ll.name()) {
                 saw_gather_split_cone = true;
                 break;

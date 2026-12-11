@@ -2,25 +2,22 @@
 
 #include "pgas_test_util.h"
 
-#include "Candidates.h"
-#include "DecisionLog.h"
-#include "EquivalenceVerifier.h"
-#include "FuncQueries.h"
-#include "GroupEval.h"
-#include "GroupExperiments.h"
-#include "HardwareModel.h"
-#include "Legality.h"
-#include "Options.h"
-#include "PrimitiveRewrites.h"
-#include "ProxyTrace.h"
-#include "Pruner.h"
-#include "SandboxedRunner.h"
-#include "ScheduleCache.h"
-#include "ScheduleEmitter.h"
-#include "SearchDriver.h"
-#include "SearchPipeline.h"
-#include "SurrogateModel.h"
-#include "TuningConfig.h"
+#include "Config.h"
+#include "analysis/Dataflow.h"
+#include "analysis/ProxyTrace.h"
+#include "hardware/Model.h"
+#include "pruner/Pruner.h"
+#include "runner/Dispatch.h"
+#include "schedule/Cache.h"
+#include "schedule/Emitter.h"
+#include "search/Diagnostics.h"
+#include "search/Groups.h"
+#include "search/Search.h"
+#include "search/Surrogate.h"
+#include "search/Verifier.h"
+#include "synthesis/Candidates.h"
+#include "synthesis/Legality.h"
+#include "synthesis/Rewrites.h"
 
 namespace {
 
@@ -443,7 +440,7 @@ PGAS_TEST(memoized_group_evaluator_reuses_untouched_groups) {
     FuncGraphInfo dag = analyze_func_graph(pipe, host_t, hw);
 
     // Build an all-root 4-group schedule, then mutate ONLY `g2 -> out` so groups `g0` and `g1`
-    // remain identical and hit `MemoizedGroupEvaluator`'s pre-lowering group cache in O(1)!
+    // remain identical and hit `GroupEvaluator`'s pre-lowering group cache in O(1)!
     ScheduleTree all_root = generate_baseline_schedule(dag, host_t, hw);
     for (FuncScheduleSpec &fs : all_root.funcs) {
         if (fs.placement == PlacementKind::ComputeInline) {
@@ -459,7 +456,7 @@ PGAS_TEST(memoized_group_evaluator_reuses_untouched_groups) {
     Options opts;
     opts.sandbox_mode = SandboxMode::InProcess;
     opts.budget_sec = 10.0;
-    MemoizedGroupEvaluator memo_eval(pipe, dag, host_t, hm, opts);
+    GroupEvaluator memo_eval(pipe, dag, host_t, hm, opts);
 
     BudgetTimer timer(10.0);
     int evals = 0;

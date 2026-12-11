@@ -3,7 +3,7 @@
 //
 // Usage: pgas_roundtrip_emit <output dir> <PGAS source dir> <golden dir>
 
-#include "ScheduleEmitter.h"
+#include "schedule/Emitter.h"
 
 #include "roundtrip_cases.h"
 

@@ -2,12 +2,12 @@
 
 #include "pgas_test_util.h"
 
-#include "Candidates.h"
-#include "Legality.h"
-#include "Options.h"
-#include "PipelineIO.h"
-#include "SandboxedRunner.h"
-#include "WorkerProtocol.h"
+#include "Config.h"
+#include "runner/Bindings.h"
+#include "runner/Dispatch.h"
+#include "runner/Protocol.h"
+#include "synthesis/Candidates.h"
+#include "synthesis/Legality.h"
 
 namespace {
 

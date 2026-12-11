@@ -9,14 +9,14 @@
 //   2. Bitwise / floating-point associativity equivalence against an unscheduled
 //      `compute_root()` reference pipeline.
 
-#include "Analyzer.h"
-#include "Candidates.h"
-#include "HardwareProfile.h"
-#include "Options.h"
-#include "PipelineIO.h"
-#include "ProxyTrace.h"
-#include "Pruner.h"
-#include "ScheduleTree.h"
+#include "Config.h"
+#include "analysis/Analyzer.h"
+#include "analysis/ProxyTrace.h"
+#include "hardware/Profile.h"
+#include "pruner/Pruner.h"
+#include "runner/Bindings.h"
+#include "schedule/Schedule.h"
+#include "synthesis/Candidates.h"
 
 #include <cmath>
 #include <cstdint>

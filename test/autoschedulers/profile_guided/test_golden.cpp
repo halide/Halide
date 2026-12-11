@@ -12,21 +12,19 @@
 // Set PGAS_UPDATE_GOLDEN=1 to rewrite the snapshots, and PGAS_GOLDEN_FILTER=<substring> to
 // restrict the run to matching snapshot names.
 
-#include "Analyzer.h"
-#include "Candidates.h"
-#include "HardwareModel.h"
-#include "HardwareProfile.h"
-#include "JsonParser.h"
-#include "Options.h"
-#include "ProxyTrace.h"
-#include "Pruner.h"
-#include "SandboxedRunner.h"
-#include "ScheduleEmitter.h"
-#include "ScheduleTree.h"
-#include "Tactics.h"
-#include "TuningConfig.h"
-#include "WorkerProtocol.h"
-#include "WorkerRequest.h"
+#include "Config.h"
+#include "analysis/Analyzer.h"
+#include "analysis/ProxyTrace.h"
+#include "hardware/Model.h"
+#include "hardware/Profile.h"
+#include "pruner/Pruner.h"
+#include "runner/Protocol.h"
+#include "runner/Runner.h"
+#include "schedule/Emitter.h"
+#include "schedule/Schedule.h"
+#include "synthesis/Candidates.h"
+#include "synthesis/Tactics.h"
+#include "util/Json.h"
 
 #include "analytical_seed.h"
 #include "child_process.h"
@@ -320,7 +318,7 @@ std::string tree_signature(const ScheduleTree &tree) {
     for (const FuncScheduleSpec &f : tree.funcs) {
         static const char *placements[] = {"inline", "root", "at", "store_at"};
         c[placements[static_cast<int>(f.placement)]]++;
-        for (const VirtualStageSpec &v : f.virtual_nodes) {
+        for (const StagingSpec &v : f.stagings) {
             static const char *kinds[] = {"wrap_edge", "self_wrap_root", "split_cone", "factor_reduction"};
             c[kinds[static_cast<int>(v.kind)]]++;
         }
@@ -581,7 +579,7 @@ std::string read_file(const fs::path &p) {
 
 // default_config.json documents TuningConfig's defaults; it must match TuningConfig{} exactly.
 std::vector<std::string> check_default_config() {
-    const fs::path path = fs::path(PGAS_SOURCE_DIR) / "default_config.json";
+    const fs::path path = fs::path(PGAS_SOURCE_DIR) / "configs" / "default_config.json";
     const std::string file_text = read_file(path);
     const std::string default_text = TuningConfig{}.to_json();
     std::vector<std::string> diffs;
@@ -687,9 +685,9 @@ private:
         }
         return s;
     }
-    VirtualStageSpec virtual_node() {
-        VirtualStageSpec v;
-        v.kind = static_cast<VirtualNodeKind>(range(0, 3));
+    StagingSpec virtual_node() {
+        StagingSpec v;
+        v.kind = static_cast<StagingKind>(range(0, 3));
         for (int i = range(0, 2); i > 0; --i) {
             v.consumer_funcs.push_back("f" + std::to_string(range(0, 3)));
         }
@@ -738,7 +736,7 @@ private:
             f.fold_storage = StorageFoldSpec{name(), range(2, 64), coin()};
         }
         for (int i = range(0, 2); i > 0; --i) {
-            f.virtual_nodes.push_back(virtual_node());
+            f.stagings.push_back(virtual_node());
         }
         for (int i = range(0, 2); i > 0; --i) {
             f.specializations.push_back({range(0, 3), range(-4, 4), range(1, 1024), range(0, 1) * range(2, 16)});

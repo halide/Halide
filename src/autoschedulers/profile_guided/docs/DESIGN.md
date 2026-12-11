@@ -134,11 +134,11 @@ intermediate bytes and estimated allocation time; and `group_additivity` times
 the tree whole and as isolated fusion groups (`GroupEval`). `time` and
 `group_additivity` require `schedule_in`.
 
-[`default_config.json`](../default_config.json) lists every `TuningConfig` key
-with its built-in default (a test keeps the two in sync), so it is a template
-for `config` files rather than a file that is loaded by default. Unknown
-sections and keys in a `config` file are logged at `aslog(1)` and ignored; the
-pre-merge
+[`configs/default_config.json`](../configs/default_config.json) lists every
+`TuningConfig` key with its built-in default (a test keeps the two in sync), so
+it is a template for `config` files rather than a file that is loaded by
+default. Unknown sections and keys in a `config` file are logged at `aslog(1)`
+and ignored; the pre-merge
 `pruner.{l1d_utilization_cap, l2_utilization_cap, l2_smt_contention_factor, register_unroll_utilization_cap}`
 keys are still accepted as deprecated aliases of
 `grammar.{l1d_budget_fraction, l2_budget_fraction, l2_smt_sharer_factor, register_accum_utilization_cap}`.
@@ -158,8 +158,8 @@ can switch to ProfileGuided unchanged.
 
 PGAS executes in six sequential phases (Phases 0–5). `ProfileGuided.cpp` runs
 Phases 0–1 and the final application and emission; `run_search`
-(`SearchDriver.cpp`) runs Phase 2 and then the four measured stage functions in
-`SearchPipeline.h` (`screen_subgraph_groups`, `merge_tactical_groups`,
+(`search/Search.cpp`) runs Phase 2 and then the four measured stage functions in
+`search/Search.h` (`screen_subgraph_groups`, `merge_tactical_groups`,
 `run_bottleneck_cegar`, `guard_and_confirm`), which read a read-only
 `SearchInputs` and update a mutable `SearchState`. When the target cannot run
 locally and there is no `exec_hook`, `run_search` returns the grafted rank-0
@@ -176,7 +176,7 @@ flowchart TD
     P1 --> P2
     P2["Phase 2 (run_search): Candidate Enumeration, Tactic Seeding &amp; Pruning<br/>1. Placement &amp; TensorTiler over L1/L2/SLC/GPUShared/Tile hierarchy<br/>2. TacticRegistry::default_registry() seeds (WMMA / AMX / simdgroup_matrix / SME2 / SplitCone)<br/>3. Pruner L1/L2/TLB/register caps + ScheduleState GPUShared liveness, Roofline ranking"]
     P2 --> P3
-    P3["Phase 3: SearchPipeline Group-and-Measure (screen_subgraph_groups -&gt; merge_tactical_groups)<br/>Isolated per-subgraph worker timing + IsoSearch peer transfer + multi-subgraph crossover<br/>O(1) MemoizedGroupEvaluator structural group-hash cache + Target::Profile attribution"]
+    P3["Phase 3: SearchPipeline Group-and-Measure (screen_subgraph_groups -&gt; merge_tactical_groups)<br/>Isolated per-subgraph worker timing + IsoSearch peer transfer + multi-subgraph crossover<br/>O(1) GroupEvaluator structural group-hash cache + Target::Profile attribution"]
     P3 --> P4
     P4["Phase 4: run_bottleneck_cegar (Online SurrogateModel + cegar_registry)<br/>Fit Roofline-regularized Hybrid surrogate over ScheduleState features<br/>Propose &amp; verify bottleneck repairs (LCA walk, split/unroll, rfactor, SplitCone)"]
     P4 --> P5
@@ -231,7 +231,7 @@ ______________________________________________________________________
   guarantees well-conditioned predictions even when candidate counts are small,
   features are collinear, `budget_sec` expires early, or cross-compilation runs
   without a connected `exec_hook` device.
-- **Roofline ranking** (`PrunerRoofline.cpp`): each feasible Phase 2 candidate
+- **Roofline ranking** (`pruner/Roofline.cpp`): each feasible Phase 2 candidate
   is ranked by $\\max(\\text{FLOPs}/\\text{PeakFLOPs} + T\_{\\text{inline}},\\;
   \\text{DRAM}/\\text{BW}\_{\\text{DRAM}}) + T\_{\\text{imbalance}}$, where a
   realized Func's own reads are charged once on the DRAM side and
@@ -316,12 +316,12 @@ ______________________________________________________________________
 
 - **Choice**:
   1. Execute untrusted candidates in `halide_profile_guided_worker --serve`
-     processes (`WorkerPool.h/.cpp`): a pool of `parallel_compile_workers`
-     (default 0 = auto: half the physical cores for GPU targets, a quarter for
-     CPU targets, capped at half the physical cores; the CPU quarter is
-     empirical, see `PROGRESS.md` "App-specific tuning notes") persistent
-     children per autoscheduling run. On Windows they are spawned with
-     `CreateProcess` into a kill-on-close Job Object
+     processes (`runner/WorkerPool.h/.cpp`): a pool of
+     `parallel_compile_workers` (default 0 = auto: half the physical cores for
+     GPU targets, a quarter for CPU targets, capped at half the physical cores;
+     the CPU quarter is empirical, see `PROGRESS.md` "App-specific tuning
+     notes") persistent children per autoscheduling run. On Windows they are
+     spawned with `CreateProcess` into a kill-on-close Job Object
      (`JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION`, plus
      `JOB_OBJECT_LIMIT_PROCESS_MEMORY` at `memory_limit` + JIT headroom when a
      limit is set). On POSIX they are spawned with `fork` + `execve`; the child
@@ -331,19 +331,19 @@ ______________________________________________________________________
      `kqueue(EVFILT_PROC, NOTE_EXIT)` so suspended or crashed runs never leave
      orphaned processes, and both `worker_main` and `CandidateRunner` enforce
      `memory_limit_bytes` via XNU `task_info(TASK_VM_INFO)` `phys_footprint`.
-     Termination (`terminate_and_reap` in `ProcessUtil.cpp`) sends `SIGKILL` to
-     the worker's process group and to its PID, then `SIGCONT` to the group so a
-     worker stopped by `SIGSTOP` actually dies, then reaps it with `waitpid`.
-     Workers talk to the plugin over stdin/stdout with length-prefixed frames
-     (`WorkerProtocol.h`: `LOAD`/`EVAL`/`GO`/`SKIP` ->
-     `LOADED`/`READY`/`RESULT`; the request body is encoded and parsed by
-     `WorkerRequest.cpp` on both sides). Workers keep deserialized pipelines,
-     `FuncGraph` analysis and bound inputs keyed by pipeline identity, so
-     consecutive batches skip process start-up, the 150 MB `Halide` library
-     load, GPU context creation and input-bounds inference. An in-process
-     `ProfilerScope` + bounded `custom_malloc` backend remains for
-     `WITH_SERIALIZATION=OFF` or `sandbox_mode=in_process`; it has no crash
-     isolation, so a candidate that faults takes the generator down with it.
+     Termination (`terminate_and_reap` in `runner/Process.cpp`) sends `SIGKILL`
+     to the worker's process group and to its PID, then `SIGCONT` to the group
+     so a worker stopped by `SIGSTOP` actually dies, then reaps it with
+     `waitpid`. Workers talk to the plugin over stdin/stdout with
+     length-prefixed frames (`runner/Protocol.h/.cpp`: `LOAD`/`EVAL`/`GO`/`SKIP`
+     -> `LOADED`/`READY`/`RESULT`, shared request encoding and parsing on both
+     sides). Workers keep deserialized pipelines, `FuncGraph` analysis and bound
+     inputs keyed by pipeline identity, so consecutive batches skip process
+     start-up, the 150 MB `Halide` library load, GPU context creation and
+     input-bounds inference. An in-process `ProfilerScope` + bounded
+     `custom_malloc` backend remains for `WITH_SERIALIZATION=OFF` or
+     `sandbox_mode=in_process`; it has no crash isolation, so a candidate that
+     faults takes the generator down with it.
   2. Every idle worker compiles the next candidate concurrently. When one
      reports `READY`, all still-compiling workers are suspended
      (`NtSuspendProcess` on Windows, `SIGSTOP` to the process group on POSIX)
@@ -579,24 +579,24 @@ capabilities:
 
 - **Choice**: Externalize the tunable `func_graph` partitioning, grammar,
   pruner, and search thresholds into `TuningConfig` (built-in defaults, mirrored
-  by `default_config.json`, overridable via `autoscheduler.config=<path.json>`).
-  One field list per section (`TuningConfig.cpp`) drives parsing, validation,
-  and `to_json`. Override files may be partial; unknown sections and keys are
-  logged at `aslog(1)` and ignored. Numeric policy that is not (yet) worth
-  exposing is a named `constexpr` next to the code that uses it rather than an
-  anonymous literal; moving a named constant into `TuningConfig` is a
-  schedule-changing decision for custom configs, so it is done deliberately, one
-  knob at a time.
+  by `configs/default_config.json`, overridable via
+  `autoscheduler.config=<path.json>`). One field list per section (`Config.cpp`)
+  drives parsing, validation, and `to_json`. Override files may be partial;
+  unknown sections and keys are logged at `aslog(1)` and ignored. Numeric policy
+  that is not (yet) worth exposing is a named `constexpr` next to the code that
+  uses it rather than an anonymous literal; moving a named constant into
+  `TuningConfig` is a schedule-changing decision for custom configs, so it is
+  done deliberately, one knob at a time.
 - **Justification**: Separating structural compiler mechanisms from numeric
   policy parameters keeps every scheduling pass transparent and testable, allows
   domain- or target-specific tuning without recompiling `Halide_ProfileGuided`,
   and automatically incorporates active configuration state into the SHA-256
   `ScheduleCache` key. Some passes still build a default `TuningConfig` or
-  `PrunerTuningConfig` internally instead of using the user's (see `PROGRESS.md`
+  `PrunerConfig` internally instead of using the user's (see `PROGRESS.md`
   "Known issues & search-changing backlog"), so not every knob is honored
   everywhere yet.
 
-### Decision 10: Five Orthogonal `>2x` Compiler Modules (`VirtualNodes`, `Fusion`, `TensorTiler`, `IsoSearch`, `GuardSynthesizer`)
+### Decision 10: Five Orthogonal `>2x` Compiler Modules (`Staging`, `Fusion`, `TensorTiler`, `IsoSearch`, `GuardSynthesizer`)
 
 - **Choice**: Eliminate remaining structural expressiveness, partitioning,
   dimensionality, search-throughput, and symbolic-boundary ceilings via five
@@ -607,11 +607,10 @@ capabilities:
      chains), `.clone_in(v)` (`SplitCone`, including vectorized L1 scanline
      clones for pure conversions shared with scalar scatter stages), and
      `.rfactor(rv, u)` (`FactorReduction`) into recursive first-class virtual
-     stage specifications (`VirtualStageSpec`) scheduled by the exact same
-     placement, storage, and loop grammar—unlocking privatized L1 `Stack` /
-     `GPUShared` `.rfactor()` and `f.in()` histograms (`hist`, `bilateral_grid`,
-     `bgu`) and multi-consumer shared tile staging (`lens_blur`, `harris`,
-     `nl_means`).
+     stage specifications (`StagingSpec`) scheduled by the exact same placement,
+     storage, and loop grammar—unlocking privatized L1 `Stack` / `GPUShared`
+     `.rfactor()` and `f.in()` histograms (`hist`, `bilateral_grid`, `bgu`) and
+     multi-consumer shared tile staging (`lens_blur`, `harris`, `nl_means`).
   2. **`Fusion` *(Rule-Based Structural Cuts)***: `solve_fusion_cuts` makes one
      reverse-topological pass of named cut rules over the DAG: semantic
      boundaries Halide requires (pipeline outputs, `extern` stages, global
@@ -710,7 +709,7 @@ capabilities:
   plus everything computed inside its loop nest; inlined `Func`s join every
   group that reads them (`partition_into_groups`). Pipeline cost is the sum of
   isolated group times (`measure_grouping`, with $O(1)$ pre-lowering structural
-  hash reuse in `MemoizedGroupEvaluator`) plus per-call intermediate allocation
+  hash reuse in `GroupEvaluator`) plus per-call intermediate allocation
   (`alloc_ns_per_byte`) and extra GPU kernel launches (`gpu_launch_ns`). Groups
   are formed by `screen_subgraph_groups` (isolated per-subgraph measurement,
   `IsoSearch` peer transfer, and multi-subgraph crossover) followed by
@@ -794,7 +793,7 @@ capabilities:
      `CUDA WMMA`, `Intel AMX`, and `Apple Silicon simdgroup_matrix`).
   4. **Layer 4 (`SearchDriver` + `SearchPipeline` + `EquivalenceVerifier`)**:
      `run_search` calls four stage functions in order, backed by the
-     pre-lowering group-hash `MemoizedGroupEvaluator` and standalone numerical
+     pre-lowering group-hash `GroupEvaluator` and standalone numerical
      equivalence verification.
 - **Status**: the layers exist, but consolidation is partial. `Placement` and
   `Pruner` still run their own loop-box/footprint simulators alongside
@@ -1372,7 +1371,7 @@ with an error. Abridged example:
       "align_modulus": 8,
       "bound_extents": [{ "dim_var": "c", "extent": 4 }],
       "fold_storage": { "dim_var": "y", "factor": 8, "fold_forward": true },
-      "virtual_nodes": [
+      "stagings": [
         {
           "kind": "SplitCone",
           "consumer_funcs": ["out"],
@@ -1413,18 +1412,18 @@ ______________________________________________________________________
 
 ## 5. Implementation Outline (`src/autoschedulers/profile_guided/`)
 
-| Module                                 | Source Files                                                                                                                                                                                                                                                                 | Responsibilities                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
-| :------------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **1. Plugin & Options**                | `ProfileGuided.cpp`, `Options.h/.cpp`, `TuningConfig.h/.cpp`, `default_config.json`, `DecisionLog.h/.cpp`                                                                                                                                                                    | Registers `ProfileGuided`; parses `AutoschedulerParams::extra` and the `TuningConfig` JSON (one field list per section drives parse, validation, and `to_json`); runs Phases 0–1, schedule replay, experiments, application and emission; writes the `report_out` decision report.                                                                                                                                                                                                                                                                       |
-| **2. Hardware Model & Prober**         | `HardwareProfile.h/.cpp`, `HardwareModel.h/.cpp`, `HardwareCalibration.h/.cpp`                                                                                                                                                                                               | Host/driver probing with CPU/GPU preset tables; `HardwareCapabilities` (`ComputeUnitSpec` for SIMD, `dotprod`, `SME2`, `CUDA WMMA`, `x86 AMX`, `Metal simdgroup_matrix`; `AsyncCopySpec`; atomics), N-tier `MemoryHierarchy`, and `CostModelParams`; startup DRAM bandwidth / stencil GOPS / allocation / launch probes.                                                                                                                                                                                                                                 |
-| **3. Program Algebra & Fusion**        | `ProgramAlgebra.h/.cpp`, `Analyzer.h/.cpp`, `AlgebraUtils.h/.cpp`, `Fusion.h/.cpp`, `RecomputeOrStore.h/.cpp`, `ProxyTrace.h/.cpp`                                                                                                                                           | Target-free `StageAlgebra` and `AccessRelation`; `analyze_program_graph` (per-stage and per-edge facts) and `partition_for_hardware`; rule-based `Fusion` cuts (`CutReason`); recompute-or-store marking; the downscaled proxy trace.                                                                                                                                                                                                                                                                                                                    |
-| **3b. Work & Group-and-Measure**       | `WorkModel.h/.cpp`, `GroupEval.h/.cpp`, `GroupExperiments.h/.cpp`                                                                                                                                                                                                            | Schedule-independent work, I/O and gather selectivity; fusion-group partitioning and per-group profile metrics; `work` / `time` / `group_additivity` experiments.                                                                                                                                                                                                                                                                                                                                                                                        |
-| **4. Schedule IR & Lowering**          | `ScheduleTree.h/.cpp`, `VirtualNodes.h/.cpp`, `ScheduleIRUtils.h/.cpp`, `ScheduleNames.h`, `ScheduleEmitter.h/.cpp`, `ScheduleExplainer.h/.cpp`, `GuardSynthesizer.h/.cpp`                                                                                                   | `ScheduleTree` data model, JSON (v3) and `structural_hash` driven by per-struct `visit_fields`; lifting from and applying to a `Pipeline`; virtual nodes (`WrapEdge`, `SelfWrapRoot`, `SplitCone`, `FactorReduction`); shared dim-name / compute-at / hoist resolution; enum⇄string tables; `.schedule.h` emission and per-Func explanations; estimate-driven `.specialize()` guards.                                                                                                                                                                    |
-| **5. Candidates, Placement & Tactics** | `Candidates.h/.cpp`, `Placement.h/.cpp`, `Tiling.h/.cpp`, `Reduction.h/.cpp`, `TensorTiler.h/.cpp`, `LoopBuilders.h`, `ScheduleState.h/.cpp`, `PrimitiveRewrites.h/.cpp`, `Tactics.h/.cpp`, `Legality.h/.cpp`, `FuncQueries.h/.cpp`, `CandidateConfig.h`, `SaturatingMath.h` | CPU/GPU candidate families per subgraph (config types in `CandidateConfig.h`, split-factor synthesis in `Candidates`), placement lattice and storage, canonical tiling and RDom decomposition (`apply_stage_schedules`), N-D tensor tiling, shared split/bind idioms; `ScheduleState` loop simulation and footprint/`GPUShared`-arena oracle; Level-A lock-aware primitives and Level-B tactics (`default_registry`, `cegar_registry`); `Legality` repair pass. `FuncQueries` holds the shared Func/graph, stage-dim, subgraph and producer-box queries. |
-| **6. Analytical Pruner**               | `Pruner.h/.cpp`, `PrunerInternal.h`, `PrunerFootprint.cpp`, `PrunerCapacityRules.cpp`, `TlbRepair.cpp`, `PrunerRoofline.cpp`, `CandidateRanking.cpp`                                                                                                                         | Subgraph footprints; L1D / L2 / `GPUShared` / register capacity rules (`RejectKind`); TLB page estimation and repair; Roofline lower bounds; diversity-aware ranking and the soft-bounded fallback.                                                                                                                                                                                                                                                                                                                                                      |
-| **7. Candidate Runner**                | `SandboxedRunner.h`, `EvaluationDispatch.cpp`, `CandidateRunner.cpp`, `WorkerPool.h/.cpp`, `WorkerProtocol.h`, `WorkerRequest.h/.cpp`, `ProcessUtil.h/.cpp`, `worker_main.cpp`, `RemoteHook.h/.cpp`, `PipelineIO.h/.cpp`                                                     | Plugin-side dispatch (worker pool, in-process, `exec_hook`) and batch isolation; worker-side compile, RunGen-equivalent `Halide::Tools::benchmark` timing and profiler roll-up; persistent `--serve` pool with suspend-while-timing; shared request encoding; process spawn/kill helpers; pipeline serialization, cloning, input synthesis and isolated sub-pipelines.                                                                                                                                                                                   |
-| **8. Search, Cache & Verification**    | `SearchDriver.h/.cpp`, `SearchPipeline.h/.cpp`, `SearchHelpers.h`, `IsoSearch.h/.cpp`, `SurrogateModel.h/.cpp`, `EquivalenceVerifier.h/.cpp`, `ScheduleCache.h/.cpp`, `Sha256Hasher.h/.cpp`, `JsonParser.h/.cpp`                                                             | `run_search` and the four stage functions over `SearchInputs` / `SearchState`; `MemoizedGroupEvaluator`; isomorphic-subgraph transfer; online surrogate; numerical equivalence; SHA-256 keyed disk cache; RFC 8259 JSON reader and `JsonWriter`.                                                                                                                                                                                                                                                                                                         |
-| **9. Tests & Evaluation**              | `scripts/eval_apps.py`, `scripts/ceilings.py`, `scripts/roofline_probe.cpp`, `targets/`, `test/autoschedulers/profile_guided/`                                                                                                                                               | Per-module unit tests (`units/`), golden-snapshot, emitted-schedule round-trip, end-to-end, multi-backend GPU codegen, Python bindings, 1D–5D DAG fuzzing, and interleaved (ABBA) `apps/` CPU/GPU benchmarking with plugin A/B variants.                                                                                                                                                                                                                                                                                                                 |
+| Module                          | Source Files                                                                                                                                                                                                                                                                                          | Responsibilities                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| :------------------------------ | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| **1. Plugin & Config**          | `ProfileGuided.cpp`, `Config.h/.cpp`, `configs/default_config.json`                                                                                                                                                                                                                                   | Registers `ProfileGuided`; parses `AutoschedulerParams::extra` and `TuningConfig` JSON (`FuncGraphConfig`, `GrammarConfig`, `PrunerConfig`, `SearchConfig` — one field list per section drives parse, validation, and `to_json`); runs Phases 0–1, schedule replay, experiments, application, and emission.                                                                                                                                                                                             |
+| **2. Utilities (`util/`)**      | `util/Json.h/.cpp`, `util/Sha256.h/.cpp`, `util/SaturatingMath.h`, `util/ScalarType.h`                                                                                                                                                                                                                | RFC 8259 `JsonParser` and `JsonWriter`; SHA-256 hasher; overflow-safe integer math; typed scalar load/store and `Parameter` binding helpers.                                                                                                                                                                                                                                                                                                                                                            |
+| **3. Hardware (`hardware/`)**   | `hardware/Profile.h/.cpp`, `hardware/Model.h/.cpp`, `hardware/Calibration.h/.cpp`                                                                                                                                                                                                                     | Host/driver probing with CPU/GPU preset tables; `HardwareCapabilities` (`ComputeUnitSpec` for SIMD, `dotprod`, `SME2`, `CUDA WMMA`, `x86 AMX`, `Metal simdgroup_matrix`; `AsyncCopySpec`; atomics), N-tier `MemoryHierarchy`, and `CostModelParams`; startup DRAM bandwidth / stencil GOPS / allocation / launch probes.                                                                                                                                                                                |
+| **4. Analysis (`analysis/`)**   | `analysis/Algebra.h/.cpp`, `analysis/Analyzer.h/.cpp`, `analysis/Dataflow.h/.cpp`, `analysis/Fusion.h/.cpp`, `analysis/Recompute.h/.cpp`, `analysis/ProxyTrace.h/.cpp`                                                                                                                                | Target-free `StageAlgebra`, `AccessRelation`, and Expr helpers; `analyze_program_graph` and `partition_for_hardware`; read-only Func/graph queries, producer-box propagation, and schedule-independent `PipelineWork` / `GatherWork` bounds; rule-based `Fusion` cuts (`CutReason`); recompute-or-store marking; downscaled proxy trace.                                                                                                                                                                |
+| **5. Schedule (`schedule/`)**   | `schedule/Schedule.h/.cpp`, `schedule/Staging.h/.cpp`, `schedule/Guards.h/.cpp`, `schedule/State.h/.cpp`, `schedule/Emitter.h/.cpp`, `schedule/Explainer.h/.cpp`, `schedule/Cache.h/.cpp`                                                                                                             | `ScheduleTree` data model, JSON v3, `structural_hash`, enum⇄string tables, `Pipeline` lift/apply, and dim/hoist IR helpers; virtual nodes (`WrapEdge`, `SelfWrapRoot`, `SplitCone`, `FactorReduction`); `.specialize()` guard synthesis; `ScheduleState` loop simulation and footprint/`GPUShared`-arena oracle; `.schedule.h` emission and per-Func explanations; SHA-256 disk cache.                                                                                                                  |
+| **6. Synthesis (`synthesis/`)** | `synthesis/CandidateConfig.h`, `synthesis/Candidates.h/.cpp`, `synthesis/Placement.h/.cpp`, `synthesis/Storage.h/.cpp`, `synthesis/Tiling.h/.cpp`, `synthesis/Reduction.h/.cpp`, `synthesis/TensorTiler.h/.cpp`, `synthesis/Rewrites.h/.cpp`, `synthesis/Tactics.h/.cpp`, `synthesis/Legality.h/.cpp` | CPU/GPU candidate knobs and loop builders; subgraph candidate enumeration; placement lattice (`Placement`) and storage layout, folding, GPU shared/register staging, async rings, prefetches, and `SelfWrapRoot` (`Storage`); canonical tiling (`apply_stage_schedules`), RDom decomposition, and N-D tensor/MMA tiling; Level-A lock-aware primitives (`Rewrites`), Level-B tactics (`default_registry`, `cegar_registry`), and `Legality` repair.                                                     |
+| **7. Pruner (`pruner/`)**       | `pruner/Pruner.h/.cpp`, `pruner/Footprint.h/.cpp`, `pruner/Capacity.h/.cpp`, `pruner/Roofline.h/.cpp`                                                                                                                                                                                                 | Subgraph footprint propagation; L1D / L2 / `GPUShared` / register capacity rules (`RejectKind`) and TLB estimation/repair; recompute- and fanout-aware Roofline lower bounds; diversity-aware ranking and soft-bounded fallback.                                                                                                                                                                                                                                                                        |
+| **8. Runner (`runner/`)**       | `runner/Runner.h/.cpp`, `runner/Dispatch.h/.cpp`, `runner/WorkerPool.h/.cpp`, `runner/Protocol.h/.cpp`, `runner/Process.h/.cpp`, `runner/Bindings.h/.cpp`, `runner/RemoteHook.h/.cpp`, `runner/worker_main.cpp`                                                                                       | Worker-side compile, RunGen-equivalent `Halide::Tools::benchmark` timing, profiler roll-up, and sub-pipeline isolation (`Runner`); plugin-side worker-pool / in-process / `exec_hook` dispatch (`Dispatch`); persistent `--serve` pool with suspend-while-timing; length-prefixed wire frames and request encoding (`Protocol`); OS process spawn/job/kill helpers (`Process`); pipeline cloning, schedule reset, parameter binding, and synthetic buffers (`Bindings`); remote cross-compilation hook. |
+| **9. Search (`search/`)**       | `search/Search.h/.cpp`, `search/Groups.h/.cpp`, `search/Surrogate.h/.cpp`, `search/Verifier.h/.cpp`, `search/Diagnostics.h/.cpp`                                                                                                                                                                      | `run_search`, isomorphic-subgraph transfer, and the four measured search stages; fusion-group partitioning, `GroupEvaluator`, and per-group profile metrics (`Groups`); online Roofline-regularized NNLS/Pairwise/GP surrogate; numerical equivalence verification (`Verifier`); structured `DecisionLog` reports and `work`/`time`/`group_additivity` experiments (`Diagnostics`).                                                                                                                     |
+| **10. Tests & Evaluation**      | `scripts/eval_apps.py`, `scripts/ceilings.py`, `scripts/roofline_probe.cpp`, `targets/`, `test/autoschedulers/profile_guided/`                                                                                                                                                                        | Per-module unit tests (`units/`), golden-snapshot, emitted-schedule round-trip, end-to-end, multi-backend GPU codegen, Python bindings, 1D–5D DAG fuzzing, and interleaved (ABBA) `apps/` CPU/GPU benchmarking with plugin A/B variants.                                                                                                                                                                                                                                                                |
 
 ### Code Simplicity, Clarity & Readability Principles
 

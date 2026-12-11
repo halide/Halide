@@ -18,33 +18,33 @@ endif
 CXXFLAGS += -I$(COMMON_DIR) -I$(SRC) -I$(HALIDE_ROOT)/tools
 
 # Every PGAS source except the worker's main().
+PROFILE_GUIDED_SUBDIRS = util hardware analysis schedule synthesis pruner runner search
 PROFILE_GUIDED_PLUGIN_SRCS = \
 	$(COMMON_DIR)/ASLog.cpp \
-	$(filter-out $(SRC)/worker_main.cpp, $(sort $(wildcard $(SRC)/*.cpp)))
+	$(filter-out $(SRC)/runner/worker_main.cpp, \
+		$(sort $(wildcard $(SRC)/*.cpp) \
+			$(foreach d,$(PROFILE_GUIDED_SUBDIRS),$(wildcard $(SRC)/$(d)/*.cpp))))
 
 # The subset the worker needs (pgas_worker_core in CMakeLists.txt).
 PROFILE_GUIDED_WORKER_SRCS = \
 	$(COMMON_DIR)/ASLog.cpp \
-	$(SRC)/AlgebraUtils.cpp \
-	$(SRC)/Analyzer.cpp \
-	$(SRC)/CandidateRunner.cpp \
-	$(SRC)/FuncQueries.cpp \
-	$(SRC)/Fusion.cpp \
-	$(SRC)/GuardSynthesizer.cpp \
-	$(SRC)/HardwareModel.cpp \
-	$(SRC)/HardwareProfile.cpp \
-	$(SRC)/JsonParser.cpp \
-	$(SRC)/Options.cpp \
-	$(SRC)/PipelineIO.cpp \
-	$(SRC)/ProcessUtil.cpp \
-	$(SRC)/ProgramAlgebra.cpp \
-	$(SRC)/RecomputeOrStore.cpp \
-	$(SRC)/ScheduleIRUtils.cpp \
-	$(SRC)/ScheduleTree.cpp \
-	$(SRC)/TuningConfig.cpp \
-	$(SRC)/VirtualNodes.cpp \
-	$(SRC)/WorkerRequest.cpp \
-	$(SRC)/worker_main.cpp
+	$(SRC)/Config.cpp \
+	$(SRC)/analysis/Algebra.cpp \
+	$(SRC)/analysis/Analyzer.cpp \
+	$(SRC)/analysis/Dataflow.cpp \
+	$(SRC)/analysis/Fusion.cpp \
+	$(SRC)/analysis/Recompute.cpp \
+	$(SRC)/hardware/Model.cpp \
+	$(SRC)/hardware/Profile.cpp \
+	$(SRC)/schedule/Guards.cpp \
+	$(SRC)/schedule/Schedule.cpp \
+	$(SRC)/schedule/Staging.cpp \
+	$(SRC)/runner/Bindings.cpp \
+	$(SRC)/runner/Process.cpp \
+	$(SRC)/runner/Protocol.cpp \
+	$(SRC)/runner/Runner.cpp \
+	$(SRC)/runner/worker_main.cpp \
+	$(SRC)/util/Json.cpp
 
 $(BIN)/libautoschedule_profileguided.$(PLUGIN_EXT): $(PROFILE_GUIDED_PLUGIN_SRCS) | $(LIB_HALIDE)
 	@mkdir -p $(@D)

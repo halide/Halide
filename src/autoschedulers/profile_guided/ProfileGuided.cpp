@@ -1,21 +1,19 @@
-#include "Analyzer.h"
-#include "DecisionLog.h"
-#include "FuncQueries.h"
-#include "GroupExperiments.h"
-#include "HardwareCalibration.h"
-#include "HardwareModel.h"
-#include "HardwareProfile.h"
-#include "Options.h"
-#include "PipelineIO.h"
-#include "ProxyTrace.h"
-#include "SandboxedRunner.h"
-#include "ScheduleCache.h"
-#include "ScheduleEmitter.h"
-#include "ScheduleExplainer.h"
-#include "ScheduleTree.h"
-#include "SearchDriver.h"
-#include "WorkModel.h"
-#include "WorkerPool.h"
+#include "Config.h"
+#include "analysis/Analyzer.h"
+#include "analysis/Dataflow.h"
+#include "analysis/ProxyTrace.h"
+#include "hardware/Calibration.h"
+#include "hardware/Model.h"
+#include "hardware/Profile.h"
+#include "runner/Bindings.h"
+#include "runner/Runner.h"
+#include "runner/WorkerPool.h"
+#include "schedule/Cache.h"
+#include "schedule/Emitter.h"
+#include "schedule/Explainer.h"
+#include "schedule/Schedule.h"
+#include "search/Diagnostics.h"
+#include "search/Search.h"
 
 #include "ASLog.h"
 #include "HalidePlugin.h"
@@ -166,7 +164,7 @@ void load_and_bind_input_schedule_json(const std::string &path,
 }
 
 // Returns true when `dag` contains a `histogram_scatter` stage without explicit bounds/estimates whose root extent fell back to `default_spatial_extent`.
-bool needs_dynamic_proxy_trace(const FuncGraphInfo &dag, const FuncGraphTuningConfig &dag_tuning) {
+bool needs_dynamic_proxy_trace(const FuncGraphInfo &dag, const FuncGraphConfig &dag_tuning) {
     for (const FuncNode &fn : dag.nodes) {
         if (fn.cut_reason != CutReason::HistogramScatter) {
             continue;

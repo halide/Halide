@@ -2,9 +2,8 @@
 
 #include "pgas_test_util.h"
 
-#include "Options.h"
-#include "Sha256Hasher.h"
-#include "TuningConfig.h"
+#include "Config.h"
+#include "util/Sha256.h"
 
 namespace {
 

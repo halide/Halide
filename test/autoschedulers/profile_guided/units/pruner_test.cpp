@@ -2,11 +2,11 @@
 
 #include "pgas_test_util.h"
 
-#include "Candidates.h"
-#include "HardwareModel.h"
-#include "ProxyTrace.h"
-#include "Pruner.h"
-#include "ScheduleState.h"
+#include "analysis/ProxyTrace.h"
+#include "hardware/Model.h"
+#include "pruner/Pruner.h"
+#include "schedule/State.h"
+#include "synthesis/Candidates.h"
 
 namespace {
 
@@ -98,12 +98,12 @@ PGAS_TEST(subgraph_pruning_rfactor_synthesis_and_loop_simulation) {
     mid_s->stages.clear();
     auto sites_before = collect_effective_read_sites(dag, tree, dag.find_node(p.name())->topo_index);
     PGAS_CHECK(sites_before.size() == 2);
-    VirtualStageSpec split_cone;
-    split_cone.kind = VirtualNodeKind::SplitCone;
+    StagingSpec split_cone;
+    split_cone.kind = StagingKind::SplitCone;
     split_cone.consumer_funcs = {c2.name()};
     split_cone.anchor_func = c2.name();
     split_cone.compute_at_var = c2_s->stages[0].reorder_vars.back();
-    p_s->virtual_nodes.push_back(split_cone);
+    p_s->stagings.push_back(split_cone);
     auto sites_after = collect_effective_read_sites(dag, tree, dag.find_node(p.name())->topo_index);
     PGAS_CHECK(sites_after.size() == 1);
 

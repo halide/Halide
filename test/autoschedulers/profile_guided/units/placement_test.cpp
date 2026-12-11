@@ -2,18 +2,18 @@
 
 #include "pgas_test_util.h"
 
-#include "CandidateConfig.h"
-#include "Candidates.h"
-#include "FuncQueries.h"
-#include "HardwareModel.h"
-#include "Legality.h"
-#include "Placement.h"
-#include "ProxyTrace.h"
-#include "RecomputeOrStore.h"
-#include "ScheduleEmitter.h"
-#include "ScheduleExplainer.h"
-#include "Tiling.h"
-#include "TuningConfig.h"
+#include "Config.h"
+#include "analysis/Dataflow.h"
+#include "analysis/ProxyTrace.h"
+#include "analysis/Recompute.h"
+#include "hardware/Model.h"
+#include "schedule/Emitter.h"
+#include "schedule/Explainer.h"
+#include "synthesis/CandidateConfig.h"
+#include "synthesis/Candidates.h"
+#include "synthesis/Legality.h"
+#include "synthesis/Placement.h"
+#include "synthesis/Tiling.h"
 
 namespace {
 
@@ -117,7 +117,7 @@ PGAS_TEST(coprime_stride_padding_avoids_bank_and_set_aliasing) {
 
     HardwareProfile gpu_hw = HardwareProfile::probe_for_target(
         Target("x86-64-linux-cuda-cuda_capability_80"), /*allow_host_probe=*/false);
-    GrammarTuningConfig gtune;
+    GrammarConfig gtune;
     const int gpu_pad = compute_coprime_stride_modulus(*fn, {64, 16}, /*is_gpu_shared=*/true, 4, gpu_hw, gtune);
     PGAS_CHECK(gpu_pad == 68);
 
@@ -308,12 +308,12 @@ PGAS_TEST(multi_consumer_cone_splitting_with_clone_in) {
     }
     ScheduleTree cand_m = baseline_m;
     apply_placement_and_storage(
-        cand_m, dag_m, nullptr, full_sg, cpu_t, cpu_hw, ccfg, gcfg, GrammarTuningConfig{});
+        cand_m, dag_m, nullptr, full_sg, cpu_t, cpu_hw, ccfg, gcfg, GrammarConfig{});
     const FuncScheduleSpec *sp_spec = cand_m.find_func(shared_pre.name());
     const bool has_split_cone =
         sp_spec != nullptr &&
-        std::any_of(sp_spec->virtual_nodes.begin(), sp_spec->virtual_nodes.end(),
-                    [](const VirtualStageSpec &vn) { return vn.kind == VirtualNodeKind::SplitCone; });
+        std::any_of(sp_spec->stagings.begin(), sp_spec->stagings.end(),
+                    [](const StagingSpec &vn) { return vn.kind == StagingKind::SplitCone; });
     PGAS_CHECK(has_split_cone);
     PGAS_CHECK(sp_spec->placement != PlacementKind::ComputeRoot);
 
@@ -543,7 +543,7 @@ PGAS_TEST(zero_halo_solver_fuses_inside_perm_in_consumer) {
     ccfg.fuse_outer_parallel = true;
     GPUCandidateConfig dummy_gpu;
     apply_placement_and_storage(
-        cand, dag, nullptr, dag.subgraphs[0], cpu_t, cpu_hw, ccfg, dummy_gpu, GrammarTuningConfig{});
+        cand, dag, nullptr, dag.subgraphs[0], cpu_t, cpu_hw, ccfg, dummy_gpu, GrammarConfig{});
     const FuncScheduleSpec *ss = cand.find_func(solver.name());
     PGAS_CHECK(ss && ss->placement != PlacementKind::ComputeRoot);
     return true;
@@ -675,7 +675,7 @@ PGAS_TEST(cheap_single_tap_conversion_inlines_across_subgraphs) {
     FuncScheduleSpec sr4 = build_safe_root_func_spec(*dr4.find_node(red4.name()), nullptr, cuda_t, gpu_hw);
     GPUCandidateConfig gcfg;
     apply_stage_schedules(
-        sr4, *dr4.find_node(red4.name()), nullptr, cuda_t, gpu_hw, CPUCandidateConfig{}, gcfg, GrammarTuningConfig{});
+        sr4, *dr4.find_node(red4.name()), nullptr, cuda_t, gpu_hw, CPUCandidateConfig{}, gcfg, GrammarConfig{});
     bool b_is_block = false;
     for (const LoopBinding &lb : sr4.stages[0].bindings) {
         if (lb.annotation == LoopAnnotation::GPUBlock && lb.var.find("pg_bz") == 0) {
@@ -781,7 +781,7 @@ PGAS_TEST(recompute_or_store_cost_model) {
 
     // Through the legality pass, the inlined Funcs lose their storage and loop directives.
     tree = all_root();
-    apply_hardware_binding_and_legality(tree, dag, nullptr, cpu_t, hw, GrammarTuningConfig{});
+    apply_hardware_binding_and_legality(tree, dag, nullptr, cpu_t, hw, GrammarConfig{});
     PGAS_CHECK(spec_of(tree, levels)->placement == PlacementKind::ComputeInline);
     PGAS_CHECK(spec_of(tree, levels)->stages.empty());
     PGAS_CHECK(spec_of(tree, lut)->placement == PlacementKind::ComputeRoot);
@@ -834,7 +834,7 @@ PGAS_TEST(m5_histogram_shared_luma_scatter) {
         ScheduleTree pick = sc.front();
         for (const ScheduleTree &cand : sc) {
             const FuncScheduleSpec *ys = cand.find_func(ylum.name());
-            if (ys && (ys->placement == PlacementKind::ComputeInline || !ys->virtual_nodes.empty())) {
+            if (ys && (ys->placement == PlacementKind::ComputeInline || !ys->stagings.empty())) {
                 pick = cand;
                 break;
             }
@@ -845,8 +845,8 @@ PGAS_TEST(m5_histogram_shared_luma_scatter) {
     const FuncScheduleSpec *ys = grafted.find_func(ylum.name());
     PGAS_CHECK(ys != nullptr && ys->placement == PlacementKind::ComputeInline);
     bool saw_split_cone = false;
-    for (const VirtualStageSpec &vn : ys->virtual_nodes) {
-        if (vn.kind == VirtualNodeKind::SplitCone &&
+    for (const StagingSpec &vn : ys->stagings) {
+        if (vn.kind == StagingKind::SplitCone &&
             vn.effective_anchor_func() == hrows.name() &&
             vn.memory_type == MemoryType::Stack &&
             vn.vec_lanes >= 8) {

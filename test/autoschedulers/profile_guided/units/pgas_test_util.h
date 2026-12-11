@@ -6,10 +6,10 @@
 // Halide makes Func names unique with counters shared between names, so a Func's name depends on
 // which other tests ran first. Look Funcs up by `f.name()`, not by the string passed to `Func(...)`.
 
-#include "Analyzer.h"
-#include "HardwareProfile.h"
-#include "Legality.h"
-#include "ScheduleTree.h"
+#include "analysis/Analyzer.h"
+#include "hardware/Profile.h"
+#include "schedule/Schedule.h"
+#include "synthesis/Legality.h"
 
 #include "Halide.h"
 

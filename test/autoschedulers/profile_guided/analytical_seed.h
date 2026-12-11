@@ -5,12 +5,12 @@
 // baseline schedule after recompute-vs-store inlining and hardware legalization, scored by the
 // static `ScheduleState` model.
 
-#include "Candidates.h"
-#include "HardwareModel.h"
-#include "Legality.h"
-#include "RecomputeOrStore.h"
-#include "ScheduleState.h"
-#include "TuningConfig.h"
+#include "Config.h"
+#include "analysis/Recompute.h"
+#include "hardware/Model.h"
+#include "schedule/State.h"
+#include "synthesis/Candidates.h"
+#include "synthesis/Legality.h"
 
 #include <limits>
 

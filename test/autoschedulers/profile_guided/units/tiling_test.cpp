@@ -2,16 +2,16 @@
 
 #include "pgas_test_util.h"
 
-#include "CandidateConfig.h"
-#include "Candidates.h"
-#include "IsoSearch.h"
-#include "Legality.h"
-#include "ProxyTrace.h"
-#include "Pruner.h"
-#include "ScheduleEmitter.h"
-#include "Tiling.h"
-#include "TuningConfig.h"
-#include "VirtualNodes.h"
+#include "Config.h"
+#include "analysis/ProxyTrace.h"
+#include "pruner/Pruner.h"
+#include "schedule/Emitter.h"
+#include "schedule/Staging.h"
+#include "search/Search.h"
+#include "synthesis/CandidateConfig.h"
+#include "synthesis/Candidates.h"
+#include "synthesis/Legality.h"
+#include "synthesis/Tiling.h"
 
 namespace {
 
@@ -122,8 +122,8 @@ PGAS_TEST(gpu_register_gemm_with_shared_staging) {
             }
             bool any_in_staged = false;
             for (const FuncScheduleSpec &fs : cand.funcs) {
-                for (const VirtualStageSpec &vn : fs.virtual_nodes) {
-                    if (vn.kind == VirtualNodeKind::WrapEdge &&
+                for (const StagingSpec &vn : fs.stagings) {
+                    if (vn.kind == StagingKind::WrapEdge &&
                         vn.memory_type == MemoryType::GPUShared &&
                         vn.vec_lanes >= 2) {
                         any_in_staged = true;
@@ -237,8 +237,8 @@ PGAS_TEST(gpu_register_gemm_contraction_with_costaged_in) {
             int async_in_cnt = 0;
             bool saw_peer_cw = false;
             for (const FuncScheduleSpec &fs : cand.funcs) {
-                for (const VirtualStageSpec &vn : fs.virtual_nodes) {
-                    if (vn.kind == VirtualNodeKind::WrapEdge &&
+                for (const StagingSpec &vn : fs.stagings) {
+                    if (vn.kind == StagingKind::WrapEdge &&
                         vn.memory_type == MemoryType::GPUSharedAsync) {
                         ++async_in_cnt;
                         if (!vn.compute_with_peer_func.empty()) {
@@ -714,13 +714,13 @@ PGAS_TEST(work_stealing_slack_refines_coarse_y_tiles) {
     ccfg.fuse_outer_parallel = true;
     GPUCandidateConfig dummy_gpu;
     apply_stage_schedules(
-        *os, *dag.find_node(out.name()), nullptr, cpu_t, big_cpu, ccfg, dummy_gpu, GrammarTuningConfig{});
+        *os, *dag.find_node(out.name()), nullptr, cpu_t, big_cpu, ccfg, dummy_gpu, GrammarConfig{});
     PGAS_CHECK(os->tile_y <= 64);
 
     const Target cuda_t = cpu_t.with_feature(Target::CUDA).with_feature(Target::CUDACapability80);
     if (cuda_t.supported()) {
-        VirtualStageSpec vn;
-        vn.kind = VirtualNodeKind::WrapEdge;
+        StagingSpec vn;
+        vn.kind = StagingKind::WrapEdge;
         vn.consumer_funcs = {"ws_out"};
         vn.anchor_func = "ws_out";
         vn.compute_at_var = "pg_ro";
@@ -739,13 +739,13 @@ PGAS_TEST(work_stealing_slack_refines_coarse_y_tiles) {
         spec.func_index = 0;
         spec.func_name = "ws_in";
         spec.placement = PlacementKind::ComputeInline;
-        spec.virtual_nodes.push_back(vn);
+        spec.stagings.push_back(vn);
 
         std::ostringstream cpp_out;
         std::set<std::string> used_ids;
         std::map<std::string, size_t> name_to_pos = {{"ws_in", 0}, {"ws_out", 1}};
         std::vector<std::string> func_cnames = {"f_in", "f_out"};
-        emit_virtual_stage_nodes_cpp(
+        emit_staging_cpp(
             spec, "f_in", /*is_extern=*/false, {}, name_to_pos, func_cnames, cuda_t, cpp_out);
         const std::string emitted = cpp_out.str();
         PGAS_CHECK(emitted.find("MemoryType::Register") != std::string::npos);
@@ -775,7 +775,7 @@ PGAS_TEST(tiling_and_reduction_rules) {
     GPUCandidateConfig gcfg;
     gcfg.coarsen_x = 1;
     apply_stage_schedules(
-        s3, *d3.find_node(out_3d.name()), nullptr, cuda_t, gpu_hw, CPUCandidateConfig{}, gcfg, GrammarTuningConfig{});
+        s3, *d3.find_node(out_3d.name()), nullptr, cuda_t, gpu_hw, CPUCandidateConfig{}, gcfg, GrammarConfig{});
     bool unrolled_c3 = false;
     for (const SplitDirective &sp : s3.stages[0].splits) {
         if (sp.old_var == "c" && sp.factor == 3) {
@@ -792,7 +792,7 @@ PGAS_TEST(tiling_and_reduction_rules) {
     FuncGraphInfo d4 = analyze_func_graph(Pipeline(out_4d), cuda_t, gpu_hw);
     FuncScheduleSpec s4 = build_safe_root_func_spec(*d4.find_node(out_4d.name()), nullptr, cuda_t, gpu_hw);
     apply_stage_schedules(
-        s4, *d4.find_node(out_4d.name()), nullptr, cuda_t, gpu_hw, CPUCandidateConfig{}, gcfg, GrammarTuningConfig{});
+        s4, *d4.find_node(out_4d.name()), nullptr, cuda_t, gpu_hw, CPUCandidateConfig{}, gcfg, GrammarConfig{});
     bool unrolled_b4 = false;
     for (const SplitDirective &sp : s4.stages[0].splits) {
         if (sp.old_var == "b" && sp.factor == 4) {
@@ -849,12 +849,12 @@ PGAS_TEST(cpu_checkpoint_sliver_absorption_and_one_wave_grid) {
 
     FuncScheduleSpec s_out = build_safe_root_func_spec(*dsc.find_node(out_sc.name()), nullptr, cpu_t, hw16);
     apply_stage_schedules(
-        s_out, *dsc.find_node(out_sc.name()), nullptr, cpu_t, hw16, ccfg, GPUCandidateConfig{}, GrammarTuningConfig{});
+        s_out, *dsc.find_node(out_sc.name()), nullptr, cpu_t, hw16, ccfg, GPUCandidateConfig{}, GrammarConfig{});
     PGAS_CHECK(s_out.tile_x == 384 && s_out.tile_y == 640);
 
     FuncScheduleSpec s_mid = build_safe_root_func_spec(*dsc.find_node(mid.name()), nullptr, cpu_t, hw16);
     apply_stage_schedules(
-        s_mid, *dsc.find_node(mid.name()), nullptr, cpu_t, hw16, ccfg, GPUCandidateConfig{}, GrammarTuningConfig{});
+        s_mid, *dsc.find_node(mid.name()), nullptr, cpu_t, hw16, ccfg, GPUCandidateConfig{}, GrammarConfig{});
     PGAS_CHECK(s_mid.tile_x > 384 && s_mid.tile_x * 4 >= 1656);
     PGAS_CHECK(s_mid.tile_y > 640 && s_mid.tile_y * 4 >= 2680);
     return true;

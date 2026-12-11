@@ -20,8 +20,8 @@ ______________________________________________________________________
 ## 1. Current status
 
 - **Search**: Group-and-Measure (DESIGN.md Decision 12) is the only search.
-  `run_search` (`SearchDriver.cpp`) runs Phase 2 candidate enumeration and
-  pruning, then the four stage functions in `SearchPipeline.h`
+  `run_search` (`search/Search.cpp`) runs Phase 2 candidate enumeration and
+  pruning, then the four stage functions in `search/Search.h`
   (`screen_subgraph_groups` → `merge_tactical_groups` → `run_bottleneck_cegar` →
   `guard_and_confirm`). The old tournament engine and its `engine` /
   `search.engine` switches are gone.
@@ -669,8 +669,8 @@ verification. Re-measured paired GeoMean (30 s): **CPU 0.699x, GPU 0.609x**.
 - **4**: `.prefetch()` only on `ComputeRoot` (`local_laplacian` CPU 1,831.79 →
   55.66 ms at 60 s); cross-subgraph helper remapping in isolated sub-pipelines
   (`lens_blur` GPU sg 5 compile 28.09 → 1.71 s); S2 prototype reverted;
-  `SharedStageInSpec` and `CloneInSpec` merged into `VirtualStageSpec` (JSON
-  v2); three unused config keys removed. **CPU 0.663x, GPU 0.679x** (`bgu` GPU
+  `SharedStageInSpec` and `CloneInSpec` merged into `StagingSpec` (JSON v2);
+  three unused config keys removed. **CPU 0.663x, GPU 0.679x** (`bgu` GPU
   1.03x).
 - **5**: direct-edge producer boxes for TLB footprints (`local_laplacian` sg 0
   from 0/219 to 176/203 feasible), work-conserving zero-halo fusion, trailing
@@ -783,10 +783,10 @@ Implemented the layers of [`ARCHITECTURE_REVIEW.md`](ARCHITECTURE_REVIEW.md) and
 `TargetDirective`s (with end-to-end CUDA sm_80 WMMA `MemoryType::Tile`), and
 measured DRAM bandwidth decoupled from structural priors via `CostModelParams`;
 `ScheduleState`, `PrimitiveRewrites`, and `Tactics`; `EquivalenceVerifier`,
-`MemoizedGroupEvaluator`, and `SearchPipeline`. Fixed duplicate `SplitCone`
-grafting. On the M5 Max (20 s) `groups` beat the tournament engine on CPU
-(**0.835x vs 0.785x**) and matched it on Metal (**1.270x vs 1.287x**), so it
-became the default.
+`GroupEvaluator`, and `SearchPipeline`. Fixed duplicate `SplitCone` grafting. On
+the M5 Max (20 s) `groups` beat the tournament engine on CPU (**0.835x vs
+0.785x**) and matched it on Metal (**1.270x vs 1.287x**), so it became the
+default.
 
 ### 5.16 Tournament retirement, AMX/simdgroup tiles, Metal runtime
 
@@ -853,3 +853,38 @@ the Ryzen CPU to **0.825x** vs handwritten (Section 1.1), still short of the
 0.881x of Section 5.12: `depthwise_separable_conv` (0.63x → 0.33x), `conv_layer`
 (1.37x → 0.83x) and `harris` (1.40x → 0.82x) lost the most since then, the last
 two within their run-to-run tuning noise.
+
+### 5.19 Layered directory layout & source consolidation
+
+Behavior-preserving reorganization of `src/autoschedulers/profile_guided/` from
+107 flat root files into 3 root code files (`ProfileGuided.cpp`,
+`Config.{h,cpp}`), `configs/default_config.json`, and 8 layered subdirectories
+(`util/`, `hardware/`, `analysis/`, `schedule/`, `synthesis/`, `pruner/`,
+`runner/`, `search/`, preserving the `pgas_worker_core` vs `pgas_core` split).
+Key structural cleanups in the same pass:
+
+- Consolidated fragmented pairs into concept modules: `Options`+`TuningConfig` →
+  `Config`, `ProgramAlgebra`+`AlgebraUtils` → `analysis/Algebra`,
+  `FuncQueries`+`WorkModel` → `analysis/Dataflow`,
+  `ScheduleTree`+`ScheduleNames`+`ScheduleIRUtils` → `schedule/Schedule`,
+  `CandidateConfig`+`LoopBuilders` → `synthesis/CandidateConfig`,
+  `Pruner`+`CandidateRanking` → `pruner/Pruner`,
+  `PrunerCapacityRules`+`TlbRepair` → `pruner/Capacity`,
+  `WorkerProtocol`+`WorkerRequest` → `runner/Protocol`,
+  `SearchDriver`+`SearchPipeline`+`SearchHelpers`+`IsoSearch` → `search/Search`,
+  `GroupEval`+`GroupEvaluator` → `search/Groups`,
+  `DecisionLog`+`GroupExperiments`+work JSON → `search/Diagnostics`.
+- Split `Placement.cpp` (3,691 LOC) into `synthesis/Placement.{h,cpp}` and
+  `synthesis/Storage.{h,cpp}`; split `SandboxedRunner.h` into `runner/Runner.h`
+  - `runner/Dispatch.h`; replaced `PrunerInternal.h` with matching
+    `pruner/Footprint.h`, `pruner/Capacity.h`, and `pruner/Roofline.h`.
+- Extracted `util/ScalarType.h` to unify `halide_type_t`/`halide_scalar_value_t`
+  `memcpy` and binding switches across `runner/Bindings`, `runner/Protocol`, and
+  `search/Verifier`, and removed dead hardcoded app-parameter name heuristics
+  from `runner/Bindings.cpp`.
+- Moved `pruner/Roofline.cpp`'s 7 model constants into `PrunerConfig` and
+  `configs/default_config.json`, and shortened config section struct names to
+  `FuncGraphConfig`, `GrammarConfig`, `PrunerConfig`, `SearchConfig`.
+- Renamed `units/schedule_tree_test.cpp` → `schedule_test.cpp` and
+  `units/schedule_state_test.cpp` → `state_test.cpp`. Golden snapshots and
+  emitted round-trip headers remain unchanged.

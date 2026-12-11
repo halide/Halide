@@ -2,15 +2,13 @@
 
 #include "pgas_test_util.h"
 
-#include "Candidates.h"
-#include "FuncQueries.h"
-#include "GroupEval.h"
-#include "GroupExperiments.h"
-#include "Options.h"
-#include "ProgramAlgebra.h"
-#include "ProxyTrace.h"
-#include "TuningConfig.h"
-#include "WorkModel.h"
+#include "Config.h"
+#include "analysis/Algebra.h"
+#include "analysis/Dataflow.h"
+#include "analysis/ProxyTrace.h"
+#include "search/Diagnostics.h"
+#include "search/Groups.h"
+#include "synthesis/Candidates.h"
 
 namespace {
 
@@ -86,8 +84,8 @@ PGAS_TEST(operand_reuse_axis_discovery_and_codegen) {
             }
             bool has_async_in = false;
             for (const FuncScheduleSpec &fs : cand.funcs) {
-                for (const VirtualStageSpec &vn : fs.virtual_nodes) {
-                    if (vn.kind == VirtualNodeKind::WrapEdge &&
+                for (const StagingSpec &vn : fs.stagings) {
+                    if (vn.kind == StagingKind::WrapEdge &&
                         vn.memory_type == MemoryType::GPUSharedAsync) {
                         has_async_in = true;
                         break;

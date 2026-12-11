@@ -2,11 +2,11 @@
 
 #include "pgas_test_util.h"
 
-#include "Candidates.h"
-#include "PipelineIO.h"
-#include "PrimitiveRewrites.h"
-#include "ProxyTrace.h"
-#include "TuningConfig.h"
+#include "Config.h"
+#include "analysis/ProxyTrace.h"
+#include "runner/Bindings.h"
+#include "synthesis/Candidates.h"
+#include "synthesis/Rewrites.h"
 
 namespace {
 
@@ -82,9 +82,9 @@ PGAS_TEST(partial_schedule_discovers_user_loop_names) {
     return true;
 }
 
-// Verify `graft_subgraph_schedules` is idempotent on cross-subgraph `SplitCone` `virtual_nodes`
+// Verify `graft_subgraph_schedules` is idempotent on cross-subgraph `SplitCone` `stagings`
 // (never duplicating `clone_in` entries when crossing two already-grafted composite trees).
-PGAS_TEST(graft_is_idempotent_on_split_cone_virtual_nodes) {
+PGAS_TEST(graft_is_idempotent_on_split_cone_stagings) {
     const Target cpu_t = fixed_cpu_target();
     const HardwareProfile hw = fixed_cpu_hw();
 
@@ -109,11 +109,11 @@ PGAS_TEST(graft_is_idempotent_on_split_cone_virtual_nodes) {
     PGAS_CHECK(prim_split_clone_cone(comp, fg_h, y_idx, {hrows.name()}, hrows.name(), hr_loop,
                                      /*store_var=*/"", MemoryType::Stack, 8,
                                      /*hoist_storage=*/false));
-    PGAS_CHECK(comp.funcs[y_idx].virtual_nodes.size() == 1);
+    PGAS_CHECK(comp.funcs[y_idx].stagings.size() == 1);
 
     std::vector<ScheduleTree> per_sg(fg_h.subgraphs.size(), comp);
     ScheduleTree regrafted = graft_subgraph_schedules(fg_h, per_sg);
-    PGAS_CHECK(regrafted.funcs[y_idx].virtual_nodes.size() == 1);
+    PGAS_CHECK(regrafted.funcs[y_idx].stagings.size() == 1);
     return true;
 }
 

@@ -70,9 +70,9 @@ add_executable(
     units/placement_test.cpp
     units/pruner_test.cpp
     units/runner_test.cpp
-    units/schedule_state_test.cpp
-    units/schedule_tree_test.cpp
+    units/schedule_test.cpp
     units/search_test.cpp
+    units/state_test.cpp
     units/tactics_test.cpp
     units/tiling_test.cpp
 )

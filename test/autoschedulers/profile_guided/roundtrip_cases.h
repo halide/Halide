@@ -5,16 +5,15 @@
 // bindings, target directives, ...) for the emitted-schedule round-trip test. Both the emitter
 // and the checker recompute the cases with this code, so it must stay deterministic.
 
-#include "Analyzer.h"
-#include "Candidates.h"
-#include "HardwareModel.h"
-#include "HardwareProfile.h"
-#include "Options.h"
-#include "ProxyTrace.h"
-#include "Pruner.h"
-#include "ScheduleTree.h"
-#include "Tactics.h"
-#include "TuningConfig.h"
+#include "Config.h"
+#include "analysis/Analyzer.h"
+#include "analysis/ProxyTrace.h"
+#include "hardware/Model.h"
+#include "hardware/Profile.h"
+#include "pruner/Pruner.h"
+#include "schedule/Schedule.h"
+#include "synthesis/Candidates.h"
+#include "synthesis/Tactics.h"
 
 #include "analytical_seed.h"
 #include "golden_fixtures.h"
@@ -71,10 +70,10 @@ bool any_stage(const ScheduleTree &t, Pred p) {
     return any_func(t, [&](const FuncScheduleSpec &f) { return std::any_of(f.stages.begin(), f.stages.end(), p); });
 }
 
-inline bool has_virtual(const ScheduleTree &t, VirtualNodeKind k) {
+inline bool has_virtual(const ScheduleTree &t, StagingKind k) {
     return any_func(t, [&](const FuncScheduleSpec &f) {
-        return std::any_of(f.virtual_nodes.begin(), f.virtual_nodes.end(),
-                           [&](const VirtualStageSpec &v) { return v.kind == k; });
+        return std::any_of(f.stagings.begin(), f.stagings.end(),
+                           [&](const StagingSpec &v) { return v.kind == k; });
     });
 }
 
@@ -91,10 +90,10 @@ inline bool has_directive(const ScheduleTree &t, TargetDirectiveKind k) {
 
 inline const std::vector<Feature> &features() {
     static const std::vector<Feature> f = {
-        {"self_wrap_root", [](const ScheduleTree &t, const Target &) { return has_virtual(t, VirtualNodeKind::SelfWrapRoot); }},
-        {"wrap_edge", [](const ScheduleTree &t, const Target &) { return has_virtual(t, VirtualNodeKind::WrapEdge); }},
-        {"split_cone", [](const ScheduleTree &t, const Target &) { return has_virtual(t, VirtualNodeKind::SplitCone); }},
-        {"factor_reduction", [](const ScheduleTree &t, const Target &) { return has_virtual(t, VirtualNodeKind::FactorReduction); }},
+        {"self_wrap_root", [](const ScheduleTree &t, const Target &) { return has_virtual(t, StagingKind::SelfWrapRoot); }},
+        {"wrap_edge", [](const ScheduleTree &t, const Target &) { return has_virtual(t, StagingKind::WrapEdge); }},
+        {"split_cone", [](const ScheduleTree &t, const Target &) { return has_virtual(t, StagingKind::SplitCone); }},
+        {"factor_reduction", [](const ScheduleTree &t, const Target &) { return has_virtual(t, StagingKind::FactorReduction); }},
         {"rfactor", [](const ScheduleTree &t, const Target &) { return any_stage(t, [](const StageScheduleSpec &s) { return s.rfactor.enabled; }); }},
         {"atomic", [](const ScheduleTree &t, const Target &) { return any_stage(t, [](const StageScheduleSpec &s) { return s.use_atomic; }); }},
         {"tile_memory", [](const ScheduleTree &t, const Target &) { return any_func(t, [](const FuncScheduleSpec &f) { return f.memory_type == MemoryType::Tile; }); }},
