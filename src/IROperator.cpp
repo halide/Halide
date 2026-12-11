@@ -1584,8 +1584,8 @@ Expr fast_sin_cos(const Expr &x_full, bool is_sin) {
     const float inv_pi = 0x1.45f306p-2f;
     // Use strict_fma so Halide's Simplifier does not reassociate the 3-part split.
     const float pi1 = -0x1.921fb6p+1f;
-    const float pi2 =  0x1.777a5cp-24f;
-    const float pi3 =  0x1.ee59dap-49f;
+    const float pi2 = 0x1.777a5cp-24f;
+    const float pi3 = 0x1.ee59dap-49f;
 
     Expr ax = is_sin ? x_full : abs(x_full);
     Expr k_real = is_sin ? round(ax * inv_pi) : round(ax * inv_pi + 0.5f);
@@ -1597,9 +1597,9 @@ Expr fast_sin_cos(const Expr &x_full, bool is_sin) {
     Expr z = r * r;
 
     const float c1 = -0x1.555548p-3f;
-    const float c2 =  0x1.110e6ap-7f;
+    const float c2 = 0x1.110e6ap-7f;
     const float c3 = -0x1.9f5ff4p-13f;
-    const float c4 =  0x1.5cf934p-19f;
+    const float c4 = 0x1.5cf934p-19f;
 
     Expr poly = ((c4 * z + c3) * z + c2) * z + c1;
     Expr y = r + (r * z) * poly;
