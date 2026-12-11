@@ -61,6 +61,7 @@ tests(
     bitwise_ops.cpp
     bool_compute_root_vectorize.cpp
     bool_predicate_cast.cpp
+    bool_vector_cast.cpp
     bound.cpp
     bound_merge_order.cpp
     bound_small_allocations.cpp
