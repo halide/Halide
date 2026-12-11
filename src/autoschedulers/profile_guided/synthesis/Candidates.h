@@ -25,8 +25,9 @@ ScheduleTree generate_baseline_schedule(const FuncGraphInfo &dag,
                                         const TuningConfig &tuning = TuningConfig{},
                                         const ScheduleTree *locked_seed = nullptr);
 
-// Enumerates deduplicated candidate ScheduleTrees for a single subgraph using the
-// Algebraic Spanning Grammar, respecting any `ScheduleLock` masks on `locked_seed`.
+// Enumerates deduplicated candidate ScheduleTrees for a single subgraph using canonical
+// hardware-parametric root seeds expanded via `expand_tactical_beam`, respecting any
+// `ScheduleLock` masks on `locked_seed`.
 std::vector<ScheduleTree> enumerate_subgraph_candidates(const FuncGraphInfo &dag,
                                                         const TraceReport &trace,
                                                         int subgraph_id,
@@ -38,8 +39,11 @@ std::vector<ScheduleTree> enumerate_subgraph_candidates(const FuncGraphInfo &dag
                                                         const ScheduleTree *locked_seed = nullptr,
                                                         const ScheduleTree *precomputed_baseline = nullptr);
 
-// Internal candidate-enumeration helpers shared across `Candidates.cpp`, `CandidatesCPU.cpp`,
-// and `CandidatesGPU.cpp`.
+// Grafts one ScheduleTree per subgraph into a single composite pipeline ScheduleTree.
+ScheduleTree graft_subgraph_schedules(const FuncGraphInfo &dag,
+                                      const std::vector<ScheduleTree> &per_subgraph_trees);
+
+// Internal candidate-enumeration helpers.
 struct SubgraphCharacteristics {
     bool has_stencil_edges = false;
     bool has_reductions = false;
@@ -75,26 +79,6 @@ void emit_unique_candidate(ScheduleTree &cand,
                            const HardwareProfile &hw,
                            const GrammarConfig &gtune,
                            CandidateBuckets &buckets);
-
-void enumerate_cpu_subgraph_candidates(const FuncGraphInfo &dag,
-                                       const TraceReport *trace_ptr,
-                                       const Subgraph &sg,
-                                       const SubgraphCharacteristics &ch,
-                                       const ScheduleTree &baseline,
-                                       const Target &target,
-                                       const HardwareModel &hw_model,
-                                       const GrammarConfig &gtune,
-                                       CandidateBuckets &buckets);
-
-void enumerate_gpu_subgraph_candidates(const FuncGraphInfo &dag,
-                                       const TraceReport *trace_ptr,
-                                       const Subgraph &sg,
-                                       const SubgraphCharacteristics &ch,
-                                       const ScheduleTree &baseline,
-                                       const Target &target,
-                                       const HardwareModel &hw_model,
-                                       const GrammarConfig &gtune,
-                                       CandidateBuckets &buckets);
 
 }  // namespace ProfileGuided
 }  // namespace Autoscheduler

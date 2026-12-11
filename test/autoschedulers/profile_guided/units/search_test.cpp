@@ -17,7 +17,6 @@
 #include "search/Verifier.h"
 #include "synthesis/Candidates.h"
 #include "synthesis/Legality.h"
-#include "synthesis/Placement.h"
 #include "synthesis/Rewrites.h"
 
 namespace {
@@ -157,7 +156,7 @@ PGAS_TEST(pyramid_lut_pipeline_trace_grammar_pruner_and_cache) {
 
     // Verify rational Jacobian denominator q == 16 and exact box_required on `up` -> `pyr4`.
     const FuncNode *up_node = dag.find_node(up.name());
-    const FuncNode *pyr4_node = dag.find_node("pyr4");
+    const FuncNode *pyr4_node = dag.find_node(pyr[4].name());
     PGAS_CHECK(up_node != nullptr && pyr4_node != nullptr);
     PGAS_CHECK(up_node->align_quantum_x == 16 && up_node->align_quantum_y == 16);
     auto exact_pyr4_box = compute_exact_producer_box_extents(dag, *pyr4_node, *up_node, {64, 32, 1});

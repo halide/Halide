@@ -2,6 +2,7 @@
 
 #include "analysis/Analyzer.h"
 #include "analysis/Dataflow.h"
+#include "schedule/Directives.h"
 #include "schedule/Guards.h"
 #include "schedule/Staging.h"
 #include "util/FnvHash.h"
@@ -365,10 +366,20 @@ void visit_fields(V &v, StagingSpec &vn) {
 }
 
 template<typename V>
+void visit_fields(V &v, TacticAttribution &a) {
+    v.field("tactic_name", a.tactic_name);
+    v.field("rationale", a.rationale);
+    v.field("domains_mask", a.domains_mask);
+    v.field("measured_before_ms", a.measured_before_ms);
+    v.field("measured_after_ms", a.measured_after_ms);
+}
+
+template<typename V>
 void visit_fields(V &v, FuncScheduleSpec &f) {
     v.field("func_index", f.func_index);
     v.field("func_name", f.func_name);
     v.annotation("reason", f.reason);
+    v.annotation("tactic_attributions", f.tactic_attributions);
     v.field("placement", f.placement);
     v.field("compute_at_func", f.compute_at_func);
     v.field("compute_at_var", f.compute_at_var);
@@ -666,10 +677,13 @@ public:
             // `null` stands for an infinite (unknown) estimate.
             expect(j.type == JsonType::Number || j.type == JsonType::Null, name, "a number or null");
             x = j.type == JsonType::Null ? std::numeric_limits<double>::infinity() : j.num_val;
-        } else if constexpr (std::is_same_v<T, uint64_t>) {
+        } else if constexpr (std::is_unsigned_v<T>) {
             expect(j.type == JsonType::Number && (j.has_uint || (j.has_int && j.int_val >= 0)), name,
                    "a non-negative integer");
-            x = j.has_uint ? j.uint_val : static_cast<uint64_t>(j.int_val);
+            const uint64_t uval = j.has_uint ? j.uint_val : static_cast<uint64_t>(j.int_val);
+            expect(uval <= static_cast<uint64_t>((std::numeric_limits<T>::max)()), name,
+                   "an integer in range");
+            x = static_cast<T>(uval);
         } else if constexpr (std::is_integral_v<T>) {
             expect(j.type == JsonType::Number && j.has_int &&
                        j.int_val >= std::numeric_limits<T>::min() && j.int_val <= std::numeric_limits<T>::max(),
@@ -756,22 +770,15 @@ void drop_incomplete_entries(FuncScheduleSpec &f) {
 void apply_func_storage_directives(Func &f,
                                    const FuncScheduleSpec &spec,
                                    bool is_output,
-                                   const Target &target) {
-    if (spec.gpu_max_registers > 0 && target.has_feature(Target::CUDA)) {
-        f.gpu_max_registers(DeviceAPI::CUDA, spec.gpu_max_registers);
-    }
-    for (const TargetDirective &td : spec.target_directives) {
-        if (td.kind == TargetDirectiveKind::CUDAMaxRegisters && td.int_value > 0 &&
-            target.has_feature(Target::CUDA)) {
-            f.gpu_max_registers(DeviceAPI::CUDA, td.int_value);
-        } else if (td.kind == TargetDirectiveKind::StoreInTile && !is_output) {
-            f.store_in(MemoryType::Tile);
-        } else if (td.kind == TargetDirectiveKind::VNNISplitStorage && !is_output &&
-                   !td.var_name.empty() && td.int_value >= 2 &&
-                   f.args().size() >= 2 && has_storage_dim(f, td.var_name)) {
-            Var pg_sko("pg_sko"), pg_ski("pg_ski");
-            f.split_storage(Var(td.var_name), pg_sko, pg_ski, td.int_value)
-                .reorder_storage(pg_ski, f.args()[0], pg_sko);
+                                   const Target &target,
+                                   ScheduleExecutionLog *exec_log) {
+    TargetDirectiveRegistry::instance().apply_func_directives(f, spec, is_output, target);
+    if (exec_log != nullptr) {
+        if (spec.gpu_max_registers > 0 && target.has_feature(Target::CUDA)) {
+            exec_log->record(spec.func_name, -1, "gpu_max_registers", std::to_string(spec.gpu_max_registers));
+        }
+        for (const TargetDirective &td : spec.target_directives) {
+            exec_log->record(spec.func_name, -1, target_directive_name(td.kind), td.var_name);
         }
     }
     if (spec.storage_order.size() >= 2) {
@@ -785,6 +792,9 @@ void apply_func_storage_directives(Func &f,
         }
         if (storage_vars.size() >= 2) {
             f.reorder_storage(storage_vars);
+            if (exec_log != nullptr) {
+                exec_log->record(spec.func_name, -1, "reorder_storage");
+            }
         }
     }
 
@@ -793,13 +803,24 @@ void apply_func_storage_directives(Func &f,
     }
     if (spec.memory_type != MemoryType::Auto) {
         f.store_in(spec.memory_type);
+        if (exec_log != nullptr) {
+            exec_log->record(spec.func_name, -1, "store_in", memory_type_name(spec.memory_type));
+        }
     }
     if (!spec.align_dim_var.empty() && spec.align_modulus > 0 && has_storage_dim(f, spec.align_dim_var)) {
         f.align_storage(Var(spec.align_dim_var), spec.align_modulus);
+        if (exec_log != nullptr) {
+            exec_log->record(spec.func_name, -1, "align_storage",
+                             spec.align_dim_var + "," + std::to_string(spec.align_modulus));
+        }
     }
     for (const BoundExtentSpec &be : spec.bound_extents) {
         if (!be.dim_var.empty() && be.extent > 0 && has_storage_dim(f, be.dim_var)) {
             f.bound_extent(Var(be.dim_var), be.extent);
+            if (exec_log != nullptr) {
+                exec_log->record(spec.func_name, -1, "bound_extent",
+                                 be.dim_var + "," + std::to_string(be.extent));
+            }
         }
     }
     if (spec.fold_storage.has_value() &&
@@ -809,6 +830,10 @@ void apply_func_storage_directives(Func &f,
         f.fold_storage(Var(spec.fold_storage->dim_var),
                        spec.fold_storage->factor,
                        spec.fold_storage->fold_forward);
+        if (exec_log != nullptr) {
+            exec_log->record(spec.func_name, -1, "fold_storage",
+                             spec.fold_storage->dim_var + "," + std::to_string(spec.fold_storage->factor));
+        }
     }
 }
 
@@ -1030,23 +1055,7 @@ void apply_stage_reshaping_and_bindings(Stage &stage,
         }
     }
 
-    std::string eff_sme_var = st.sme_streaming_var;
-    if (eff_sme_var.empty()) {
-        for (const TargetDirective &td : st.target_directives) {
-            if (td.kind == TargetDirectiveKind::SMEStreaming && !td.var_name.empty()) {
-                eff_sme_var = td.var_name;
-                break;
-            }
-        }
-    }
-    if (!eff_sme_var.empty() && !target.has_gpu_feature() &&
-        target.has_feature(Target::SME2) && target.sme_streaming_vector_bits() > 0) {
-        if (eff_sme_var == "__outermost") {
-            stage.sme_streaming(Var::outermost());
-        } else if (const Dim *sd = find_stage_dim(stage, eff_sme_var)) {
-            stage.sme_streaming(make_stage_var_or_rvar(stage, eff_sme_var, sd->is_rvar()));
-        }
-    }
+    TargetDirectiveRegistry::instance().apply_stage_directives(stage, st, target);
 
     if (!target.has_gpu_feature()) {
         for (const PrefetchSpec &pf : st.prefetches) {
@@ -1077,9 +1086,13 @@ void apply_func_placement_directives(Func &f,
                                      const FuncScheduleSpec &spec,
                                      bool is_output,
                                      const std::map<std::string, Func> &name_to_func,
-                                     const Target &target) {
+                                     const Target &target,
+                                     ScheduleExecutionLog *exec_log) {
     if (is_output) {
         f.compute_root();
+        if (exec_log != nullptr) {
+            exec_log->record(spec.func_name, -1, "compute_root");
+        }
         return;
     }
 
@@ -1087,25 +1100,47 @@ void apply_func_placement_directives(Func &f,
     case PlacementKind::ComputeInline:
         if (f.function().is_pure() && f.function().can_be_inlined()) {
             f.compute_inline();
+            if (exec_log != nullptr) {
+                exec_log->record(spec.func_name, -1, "compute_inline");
+            }
         }
         break;
 
     case PlacementKind::ComputeRoot:
         f.compute_root();
+        if (exec_log != nullptr) {
+            exec_log->record(spec.func_name, -1, "compute_root");
+        }
         break;
 
     case PlacementKind::ComputeAt: {
         auto cons_it = name_to_func.find(spec.compute_at_func);
         if (cons_it == name_to_func.end() || spec.compute_at_var.empty()) {
             f.compute_root();
+            if (exec_log != nullptr) {
+                exec_log->record(spec.func_name, -1, "compute_root");
+            }
             break;
         }
         const Func &cons = cons_it->second;
         compute_at_target(f, cons, spec.compute_at_var);
+        if (exec_log != nullptr) {
+            exec_log->resolved_rvar_vars[{spec.compute_at_func, spec.compute_at_var}] =
+                is_rvar_on_func(cons, spec.compute_at_var);
+            exec_log->record(spec.func_name, -1, "compute_at",
+                             spec.compute_at_func + "." + spec.compute_at_var);
+        }
         if (spec.hoist_storage && !f.is_extern()) {
             const std::string hoist_var = resolve_legal_hoist_var(cons, spec.compute_at_var);
+            if (exec_log != nullptr) {
+                exec_log->resolved_hoist_vars[{spec.compute_at_func, spec.compute_at_var}] = hoist_var;
+            }
             if (!hoist_var.empty() && hoist_var != spec.compute_at_var) {
                 hoist_storage_target(f, cons, hoist_var);
+                if (exec_log != nullptr) {
+                    exec_log->record(spec.func_name, -1, "hoist_storage",
+                                     spec.compute_at_func + "." + hoist_var);
+                }
             }
         }
         break;
@@ -1117,24 +1152,49 @@ void apply_func_placement_directives(Func &f,
         auto store_it = name_to_func.find(store_func_name);
         if (comp_it == name_to_func.end() || spec.compute_at_var.empty()) {
             f.compute_root();
+            if (exec_log != nullptr) {
+                exec_log->record(spec.func_name, -1, "compute_root");
+            }
             break;
         }
         const Func &comp_cons = comp_it->second;
         const bool has_distinct_store = (store_it != name_to_func.end() && !spec.store_at_var.empty());
         if (has_distinct_store) {
             store_at_target(f, store_it->second, spec.store_at_var);
+            if (exec_log != nullptr) {
+                exec_log->resolved_rvar_vars[{store_func_name, spec.store_at_var}] =
+                    is_rvar_on_func(store_it->second, spec.store_at_var);
+                exec_log->record(spec.func_name, -1, "store_at",
+                                 store_func_name + "." + spec.store_at_var);
+            }
         }
         compute_at_target(f, comp_cons, spec.compute_at_var);
+        if (exec_log != nullptr) {
+            exec_log->resolved_rvar_vars[{spec.compute_at_func, spec.compute_at_var}] =
+                is_rvar_on_func(comp_cons, spec.compute_at_var);
+            exec_log->record(spec.func_name, -1, "compute_at",
+                             spec.compute_at_func + "." + spec.compute_at_var);
+        }
         if (spec.hoist_storage && !f.is_extern() && spec.store_at_var != "__root") {
             const Func &anchor_cons = has_distinct_store ? store_it->second : comp_cons;
+            const std::string &anchor_name = has_distinct_store ? store_func_name : spec.compute_at_func;
             const std::string &anchor_var = has_distinct_store ? spec.store_at_var : spec.compute_at_var;
             const std::string hoist_var = resolve_legal_hoist_var(anchor_cons, anchor_var);
+            if (exec_log != nullptr) {
+                exec_log->resolved_hoist_vars[{anchor_name, anchor_var}] = hoist_var;
+            }
             if (!hoist_var.empty() && hoist_var != anchor_var) {
                 hoist_storage_target(f, anchor_cons, hoist_var);
+                if (exec_log != nullptr) {
+                    exec_log->record(spec.func_name, -1, "hoist_storage", anchor_name + "." + hoist_var);
+                }
             }
         } else if (spec.async_producer && !spec.hoist_storage && !target.has_gpu_feature() &&
                    has_distinct_store && spec.fold_storage.has_value() && !f.is_extern()) {
             f.async();
+            if (exec_log != nullptr) {
+                exec_log->record(spec.func_name, -1, "async");
+            }
         }
         break;
     }
@@ -1411,6 +1471,73 @@ void lift_stage_schedule_from_definition(int s_idx,
 
 }  // namespace
 
+void record_tactic_attribution(FuncScheduleSpec &spec, TacticAttribution attr) {
+    if (attr.tactic_name.empty()) {
+        return;
+    }
+    auto &list = spec.tactic_attributions;
+    // Update an existing identical attribution in place if one already exists.
+    for (TacticAttribution &existing : list) {
+        if (existing.tactic_name == attr.tactic_name && existing.rationale == attr.rationale) {
+            existing.domains_mask |= attr.domains_mask;
+            if (attr.measured_before_ms > 0.0 && attr.measured_after_ms > 0.0) {
+                existing.measured_before_ms = attr.measured_before_ms;
+                existing.measured_after_ms = attr.measured_after_ms;
+            }
+            return;
+        }
+    }
+    // Supersede prior attributions whose touched schedule domains overlap with `attr.domains_mask`
+    // so stale explanations from overwritten moves never survive into the final schedule.
+    if (attr.domains_mask != 0) {
+        for (TacticAttribution &existing : list) {
+            existing.domains_mask &= ~attr.domains_mask;
+        }
+        list.erase(std::remove_if(list.begin(), list.end(),
+                                  [](const TacticAttribution &a) { return a.domains_mask == 0; }),
+                   list.end());
+    } else {
+        list.erase(std::remove_if(list.begin(), list.end(),
+                                  [&](const TacticAttribution &a) {
+                                      return a.tactic_name == attr.tactic_name;
+                                  }),
+                   list.end());
+    }
+    list.push_back(std::move(attr));
+}
+
+void stamp_tactic_measurement(ScheduleTree &tree,
+                              const std::string &tactic_name,
+                              const std::set<std::string> &mutated_funcs,
+                              const std::string &target_func,
+                              double before_ms,
+                              double after_ms) {
+    if (tactic_name.empty() || before_ms <= 0.0 || after_ms <= 0.0) {
+        return;
+    }
+    auto stamp_one = [&](const std::string &fname) {
+        FuncScheduleSpec *fs = tree.find_func(fname);
+        if (fs == nullptr) {
+            return;
+        }
+        for (auto it = fs->tactic_attributions.rbegin(); it != fs->tactic_attributions.rend(); ++it) {
+            if (it->tactic_name == tactic_name) {
+                it->measured_before_ms = before_ms;
+                it->measured_after_ms = after_ms;
+                return;
+            }
+        }
+        record_tactic_attribution(*fs, TacticAttribution{tactic_name, "", 0, before_ms, after_ms});
+    };
+    if (!mutated_funcs.empty()) {
+        for (const std::string &fn : mutated_funcs) {
+            stamp_one(fn);
+        }
+    } else if (!target_func.empty()) {
+        stamp_one(target_func);
+    }
+}
+
 const FuncScheduleSpec *ScheduleTree::find_func(const std::string &name) const {
     for (const auto &f : funcs) {
         if (f.func_name == name) {
@@ -1449,7 +1576,9 @@ uint64_t ScheduleTree::structural_hash() const {
     return h.value();
 }
 
-void ScheduleTree::apply_to_pipeline(Pipeline &pipeline, const Target &target) const {
+void ScheduleTree::apply_to_pipeline(Pipeline &pipeline,
+                                     const Target &target,
+                                     ScheduleExecutionLog *exec_log) const {
     if (funcs.empty() || !pipeline.defined()) {
         return;
     }
@@ -1498,7 +1627,7 @@ void ScheduleTree::apply_to_pipeline(Pipeline &pipeline, const Target &target) c
             continue;
         }
 
-        apply_func_storage_directives(f, spec, is_output, target);
+        apply_func_storage_directives(f, spec, is_output, target, exec_log);
         if (f.function().has_extern_definition()) {
             continue;
         }
@@ -1511,7 +1640,22 @@ void ScheduleTree::apply_to_pipeline(Pipeline &pipeline, const Target &target) c
             }
             Stage stage = (st.stage_index == 0) ? Stage(f) : f.update(st.stage_index - 1);
             apply_stage_rfactor_directive(f, stage, spec, st, is_output, target, rfactor_handles[idx]);
+            if (exec_log != nullptr && st.rfactor.enabled && st.stage_index >= 1) {
+                exec_log->record(spec.func_name, st.stage_index, "rfactor",
+                                 st.rfactor.rvar_name + "," + std::to_string(st.rfactor.factor));
+            }
             apply_stage_reshaping_and_bindings(stage, spec, st, name_to_func, name_to_placement, target);
+            if (exec_log != nullptr) {
+                for (const SplitDirective &sp : st.splits) {
+                    exec_log->record(spec.func_name, st.stage_index, "split",
+                                     sp.old_var + "," + std::to_string(sp.factor));
+                }
+                for (const LoopBinding &lb : st.bindings) {
+                    if (lb.annotation != LoopAnnotation::Serial) {
+                        exec_log->record(spec.func_name, st.stage_index, loop_annotation_name(lb.annotation), lb.var);
+                    }
+                }
+            }
         }
 
         bool any_stage_touched = f.function().has_pure_definition() &&
@@ -1532,7 +1676,8 @@ void ScheduleTree::apply_to_pipeline(Pipeline &pipeline, const Target &target) c
     // Pass 2: Placement and sibling `compute_with` in reverse topological order.
     for (size_t idx : rev_order) {
         Func &f = idx_to_func[idx];
-        apply_func_placement_directives(f, funcs[idx], output_names.count(f.name()) > 0, name_to_func, target);
+        apply_func_placement_directives(
+            f, funcs[idx], output_names.count(f.name()) > 0, name_to_func, target, exec_log);
     }
 
     for (size_t idx : rev_order) {

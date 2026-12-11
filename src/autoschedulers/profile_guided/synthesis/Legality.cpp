@@ -3,6 +3,7 @@
 #include "analysis/Dataflow.h"
 #include "analysis/Recompute.h"
 #include "hardware/Model.h"
+#include "schedule/Directives.h"
 #include "schedule/State.h"
 #include "synthesis/Tiling.h"
 
@@ -284,6 +285,15 @@ void normalize_func_placement_and_storage(int func_index,
     if (!target_caps.supports_cuda_max_registers || spec.gpu_max_registers < 0) {
         spec.gpu_max_registers = 0;
     }
+    const TargetDirectiveRegistry &dir_reg = TargetDirectiveRegistry::instance();
+    spec.target_directives.erase(
+        std::remove_if(spec.target_directives.begin(), spec.target_directives.end(),
+                       [&](const TargetDirective &td) {
+                           const TargetDirectiveHandler *h = dir_reg.find(td.kind);
+                           return h != nullptr && h->validate_func &&
+                                  !h->validate_func(td, node.is_output, target_caps);
+                       }),
+        spec.target_directives.end());
     if (target_caps.is_gpu || !target_caps.supports_cpu_threads) {
         spec.async_producer = false;
     }
@@ -562,35 +572,40 @@ void validate_or_rebuild_func_stages(const FuncNode &node,
     const int n_st = num_func_stages(node);
     const bool allow_sme = !hw_model.caps.is_gpu &&
                            hw_model.caps.find_unit("arm_sme2_streaming") != nullptr;
-    for (StageScheduleSpec &st : spec.stages) {
-        if (st.sme_streaming_var.empty()) {
-            continue;
-        }
-        if (!allow_sme) {
-            st.sme_streaming_var.clear();
-            continue;
+    auto is_legal_sme_var = [&](const StageScheduleSpec &st, const std::string &sme_var) {
+        if (!allow_sme || sme_var.empty()) {
+            return false;
         }
         SimulatedStage sim = simulate_stage_loops(node, trace, st);
         if (!sim.valid) {
-            st.sme_streaming_var.clear();
-            continue;
+            return false;
         }
-        bool found_sme_var = (st.sme_streaming_var == "__outermost");
+        bool found_sme_var = (sme_var == "__outermost");
         bool illegal_inner_parallel = false;
         for (const SimulatedLoop &sl : sim.inner_to_outer) {
             if (sl.annotation == LoopAnnotation::Parallel && !found_sme_var) {
                 illegal_inner_parallel = true;
             }
-            if (sl.var == st.sme_streaming_var) {
+            if (sl.var == sme_var) {
                 if (sl.annotation == LoopAnnotation::Parallel) {
                     illegal_inner_parallel = true;
                 }
                 found_sme_var = true;
             }
         }
-        if (!found_sme_var || illegal_inner_parallel) {
+        return found_sme_var && !illegal_inner_parallel;
+    };
+    for (StageScheduleSpec &st : spec.stages) {
+        if (!st.sme_streaming_var.empty() && !is_legal_sme_var(st, st.sme_streaming_var)) {
             st.sme_streaming_var.clear();
         }
+        st.target_directives.erase(
+            std::remove_if(st.target_directives.begin(), st.target_directives.end(),
+                           [&](const TargetDirective &td) {
+                               return td.kind == TargetDirectiveKind::SMEStreaming &&
+                                      !is_legal_sme_var(st, td.var_name);
+                           }),
+            st.target_directives.end());
     }
     if (!are_func_stages_valid(node, trace, hw_model, spec, n_st)) {
         spec = build_safe_root_func_spec(node, trace, target, hw, gtune);
@@ -666,6 +681,107 @@ bool scope_paths_contain(const std::vector<std::vector<ScopeEntry>> &paths, Pred
         }
     }
     return false;
+}
+
+// Ensures `fold_storage` on a `StoreAtComputeAt` Func covers the exact transitive box required
+// per iteration of `(compute_at_func, compute_at_var)` across any inlined or nested consumers.
+void repair_fold_storage_factor(const DirectiveCheckContext &ctx, ScheduleTree &tree, int func_idx) {
+    FuncScheduleSpec &sa = tree.funcs[func_idx];
+    if (sa.placement != PlacementKind::StoreAtComputeAt || !sa.fold_storage.has_value()) {
+        return;
+    }
+    const FuncNode &node = ctx.dag.nodes[func_idx];
+    int fold_dim = -1;
+    for (int d = 0; d < static_cast<int>(node.root_bounds.size()); ++d) {
+        if (node.root_bounds[d].var == sa.fold_storage->dim_var) {
+            fold_dim = d;
+            break;
+        }
+    }
+    const FuncNode *hnode = ctx.dag.find_node(sa.compute_at_func);
+    if (fold_dim < 0 || hnode == nullptr || hnode->topo_index <= func_idx) {
+        sa.fold_storage.reset();
+        return;
+    }
+    const FuncScheduleSpec &hspec = tree.funcs[hnode->topo_index];
+    if (hspec.stages.empty()) {
+        sa.fold_storage.reset();
+        return;
+    }
+    const auto inner_fp =
+        compute_loop_footprint(*hnode, ctx.trace, hspec.stages[0], sa.compute_at_var);
+    if (!inner_fp.has_value()) {
+        sa.fold_storage.reset();
+        return;
+    }
+
+    // Halide's `StorageFolding` requires affine monotonic accesses along `fold_dim` (non-affine
+    // clamped/strided/gather accesses prevent sliding reuse and widen the required ring region).
+    for (int k = func_idx; k < hnode->topo_index; ++k) {
+        const FuncNode &kn = ctx.dag.nodes[k];
+        for (const std::string &cname : kn.consumers) {
+            const FuncNode *cn = ctx.dag.find_node(cname);
+            if (!cn || cn->topo_index > hnode->topo_index) {
+                continue;
+            }
+            for (const EdgeFootprint &ef : cn->incoming_edges) {
+                if (ef.producer_name != kn.name) {
+                    continue;
+                }
+                if (ef.is_downsample ||
+                    (static_cast<size_t>(fold_dim) < ef.relation.dims.size() &&
+                     ef.relation.dims[fold_dim].kind != CoordKind::Affine)) {
+                    sa.fold_storage.reset();
+                    return;
+                }
+            }
+        }
+    }
+
+    // Reverse-topological box propagation from `hnode` down to `func_idx`.
+    std::vector<std::vector<int64_t>> box_of(ctx.dag.nodes.size());
+    box_of[hnode->topo_index] = inner_fp->pure_box;
+    for (int k = hnode->topo_index - 1; k >= func_idx; --k) {
+        const FuncNode &kn = ctx.dag.nodes[k];
+        std::vector<int64_t> req;
+        for (const std::string &cname : kn.consumers) {
+            const FuncNode *cn = ctx.dag.find_node(cname);
+            if (!cn || cn->topo_index <= k || box_of[cn->topo_index].empty()) {
+                continue;
+            }
+            const std::vector<int64_t> c_req =
+                compute_exact_producer_box_extents(ctx.dag, kn, *cn, box_of[cn->topo_index]);
+            if (req.empty()) {
+                req = c_req;
+            } else {
+                for (size_t d = 0; d < req.size() && d < c_req.size(); ++d) {
+                    req[d] = (std::max)(req[d], c_req[d]);
+                }
+            }
+        }
+        if (!req.empty()) {
+            box_of[k] = std::move(req);
+        }
+    }
+    if (box_of[func_idx].size() <= static_cast<size_t>(fold_dim)) {
+        sa.fold_storage.reset();
+        return;
+    }
+    // Halide's `FoldStorage` requires `factor >= req_extent` (and `>= req_extent + 1` for async rings).
+    const int64_t min_factor =
+        box_of[func_idx][fold_dim] + (sa.async_producer ? int64_t{1} : int64_t{0});
+    if (sa.fold_storage->factor < min_factor) {
+        int new_f = (std::max)(2, sa.fold_storage->factor);
+        while (new_f < min_factor && new_f < 64) {
+            new_f *= 2;
+        }
+        if (new_f >= min_factor &&
+            node.root_bounds[fold_dim].extent_est > static_cast<int64_t>(new_f) * 2) {
+            sa.fold_storage->factor = new_f;
+        } else {
+            sa.fold_storage.reset();
+        }
+    }
 }
 
 // Returns true if `.async()` on Func `func_idx` meets Halide's `AsyncProducers` requirements: a
@@ -1182,12 +1298,9 @@ void strip_disallowed_stage_directives(StageScheduleSpec &st,
     }
 
     std::vector<TargetDirective> kept_td;
+    const TargetDirectiveRegistry &dir_reg = TargetDirectiveRegistry::instance();
     for (const TargetDirective &td : st.target_directives) {
-        if (!allow(directive_for(td.kind))) {
-            continue;
-        }
-        if (td.kind == TargetDirectiveKind::VNNISplitStorage &&
-            !allow(ScheduleDirective::ReorderStorage)) {
+        if (!dir_reg.is_allowed(td, mask)) {
             continue;
         }
         if (!td.var_name.empty() && removed.count(td.var_name) > 0) {
@@ -1323,12 +1436,11 @@ void strip_disallowed_func_directives(
     if (!allow(ScheduleDirective::GPUMaxRegisters)) {
         sa.gpu_max_registers = 0;
     }
+    const TargetDirectiveRegistry &dir_reg = TargetDirectiveRegistry::instance();
     sa.target_directives.erase(
         std::remove_if(sa.target_directives.begin(), sa.target_directives.end(),
                        [&](const TargetDirective &td) {
-                           return !allow(directive_for(td.kind)) ||
-                                  (td.kind == TargetDirectiveKind::VNNISplitStorage &&
-                                   !allow(ScheduleDirective::ReorderStorage));
+                           return !dir_reg.is_allowed(td, mask);
                        }),
         sa.target_directives.end());
 
@@ -1478,8 +1590,10 @@ void apply_hardware_binding_and_legality(ScheduleTree &tree,
     // Per-Func post-pass over directives that depend on other Funcs' final placements and loops.
     const HardwareCapabilities target_caps = HardwareCapabilities::from_target(target);
     const DirectiveCheckContext ctx{dag, trace, target_caps, stage_scopes};
-    // Validate every Func's `async_producer` flag before specialization checks scan `tree.funcs`.
+    // Repair transitive `fold_storage` factors and validate every Func's `async_producer` flag
+    // before specialization checks scan `tree.funcs`.
     for (int i = 0; i < n_funcs; ++i) {
+        repair_fold_storage_factor(ctx, tree, i);
         FuncScheduleSpec &sa = tree.funcs[i];
         if (sa.async_producer && !is_async_producer_legal(ctx, tree, i)) {
             sa.async_producer = false;

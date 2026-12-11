@@ -4,6 +4,7 @@
 
 #include "analysis/ProxyTrace.h"
 #include "hardware/Model.h"
+#include "pruner/Capacity.h"
 #include "pruner/Pruner.h"
 #include "schedule/State.h"
 #include "synthesis/Candidates.h"
@@ -118,6 +119,33 @@ PGAS_TEST(subgraph_pruning_rfactor_synthesis_and_loop_simulation) {
     PruneDecision oom_dec = evaluate_and_prune_subgraph(
         oom_tree, dag, TraceReport{}, 0, cpu_t, cpu_hw, /*memory_limit_bytes=*/64);
     PGAS_CHECK(!oom_dec.feasible && !oom_dec.reject_reason.empty());
+
+    // ConstraintRuleRegistry exposes the default ordered MemoryHierarchy rules.
+    PGAS_CHECK(ConstraintRuleRegistry::default_rules().rules().size() == 3);
+    return true;
+}
+
+// Rejected candidates after a failed TLB repair are never left mutated.
+PGAS_TEST(failed_tlb_repair_does_not_mutate_rejected_candidate) {
+    const Target cpu_t = fixed_cpu_target();
+    HardwareProfile tight_hw = fixed_cpu_hw();
+    tight_hw.cache_hierarchy.tlb_entries = 1;  // Impossible to satisfy for a multi-buffer 2D root.
+    Var x("x"), y("y");
+
+    ImageParam a(Float(32), 2, "tlb_nm_a"), b(Float(32), 2, "tlb_nm_b");
+    a.set_estimates({{0, 2048}, {0, 2048}});
+    b.set_estimates({{0, 2048}, {0, 2048}});
+    Func out("tlb_nm_out");
+    out(x, y) = a(x, y) + b(x, y);
+    out.set_estimates({{0, 2048}, {0, 2048}});
+    Pipeline p(out);
+    FuncGraphInfo dag = analyze_func_graph(p, cpu_t, tight_hw);
+    ScheduleTree cand = generate_baseline_schedule(dag, cpu_t, tight_hw);
+    const uint64_t hash_before = cand.structural_hash();
+
+    PruneDecision dec = evaluate_and_prune_subgraph(cand, dag, TraceReport{}, 0, cpu_t, tight_hw, 0);
+    PGAS_CHECK(!dec.feasible && dec.reject_kind == RejectKind::TlbThrashing);
+    PGAS_CHECK(cand.structural_hash() == hash_before);
     return true;
 }
 

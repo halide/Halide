@@ -20,6 +20,7 @@ add_library(
     runner/Process.cpp
     runner/Protocol.cpp
     runner/Runner.cpp
+    schedule/Directives.cpp
     schedule/Guards.cpp
     schedule/Schedule.cpp
     schedule/Staging.cpp
@@ -48,25 +49,52 @@ add_library(
     search/Surrogate.cpp
     search/Verifier.cpp
     synthesis/Candidates.cpp
-    synthesis/CandidatesCPU.cpp
-    synthesis/CandidatesGPU.cpp
-    synthesis/CegarTactics.cpp
     synthesis/Legality.cpp
-    synthesis/Placement.cpp
-    synthesis/PlacementCPU.cpp
-    synthesis/PlacementGPU.cpp
     synthesis/Reduction.cpp
     synthesis/ReductionCPU.cpp
     synthesis/ReductionGPU.cpp
     synthesis/Rewrites.cpp
-    synthesis/Storage.cpp
-    synthesis/StorageCPU.cpp
     synthesis/StorageGPU.cpp
-    synthesis/Tactics.cpp
     synthesis/TensorTiler.cpp
     synthesis/Tiling.cpp
     synthesis/TilingCPU.cpp
     synthesis/TilingGPU.cpp
+    tactics/AccumulatorBlocking.cpp
+    tactics/AsyncSharedCopy.cpp
+    tactics/AtomicReduction.cpp
+    tactics/BeamSearch.cpp
+    tactics/BlockRegisterAccumulator.cpp
+    tactics/CacheBlockTiling.cpp
+    tactics/ContractionMicroKernel.cpp
+    tactics/DoubleStageRegister.cpp
+    tactics/EdgeOperandStaging.cpp
+    tactics/ExecutionTuning.cpp
+    tactics/ExternalGatherStaging.cpp
+    tactics/GatherScatterLayout.cpp
+    tactics/GatherSplitCone.cpp
+    tactics/GpuThreadCoarsening.cpp
+    tactics/GroupMerge.cpp
+    tactics/GuardSynthesis.cpp
+    tactics/InwardFusion.cpp
+    tactics/LcaLadderStep.cpp
+    tactics/MemoryTierPromotion.cpp
+    tactics/OutwardHoist.cpp
+    tactics/RFactorReduction.cpp
+    tactics/RVarChunking.cpp
+    tactics/RVarSliceStaging.cpp
+    tactics/RecomputeOrStore.cpp
+    tactics/Registry.cpp
+    tactics/RootParallelFuse.cpp
+    tactics/ScatterPrivatization.cpp
+    tactics/SiblingFusion.cpp
+    tactics/SlicePyramidHoist.cpp
+    tactics/SlidingRingFold.cpp
+    tactics/SoftCutClone.cpp
+    tactics/SubgraphFusionLattice.cpp
+    tactics/TacticHelpers.cpp
+    tactics/TileAndUnroll.cpp
+    tactics/UtilizationAndTail.cpp
+    tactics/VectorAndLocality.cpp
     util/Sha256.cpp
 )
 

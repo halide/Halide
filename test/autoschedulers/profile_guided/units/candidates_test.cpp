@@ -6,7 +6,6 @@
 #include "analysis/ProxyTrace.h"
 #include "runner/Bindings.h"
 #include "synthesis/Candidates.h"
-#include "synthesis/Placement.h"
 #include "synthesis/Rewrites.h"
 #include "synthesis/Tiling.h"
 

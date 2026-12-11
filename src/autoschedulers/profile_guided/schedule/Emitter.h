@@ -17,11 +17,14 @@ namespace Autoscheduler {
 namespace ProfileGuided {
 
 // Emits the C++ body statements for Module::emit_schedule_file() (matching the
-// `pipeline` and `target` parameters in `apply_schedule_<name>`).
+// `pipeline` and `target` parameters in `apply_schedule_<name>`). When `exec_log` is provided
+// (captured during `ScheduleTree::apply_to_pipeline`), hoist-loop and RVar resolution uses the
+// live Pipeline's exact recorded decisions instead of re-simulating them.
 std::string emit_schedule_source(const ScheduleTree &tree,
                                  const FuncGraphInfo &dag,
                                  const Target &target,
-                                 const std::string &summary_comment = "");
+                                 const std::string &summary_comment = "",
+                                 const ScheduleExecutionLog *exec_log = nullptr);
 
 // Maps `(anchor Func name, anchor loop var)` to the loop where emitted wrapper storage is hoisted.
 using HoistVarResolver = std::function<std::string(const std::string &, const std::string &)>;

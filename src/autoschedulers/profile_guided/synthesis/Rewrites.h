@@ -99,17 +99,42 @@ bool bind_execution_unit(ScheduleTree &tree,
                          const std::vector<TargetDirective> &func_directives = {},
                          MemoryType mem_override = MemoryType::Auto);
 
-// 11. Permutes storage layout (`reorder_storage`) and applies coprime `align_storage`.
+// 11. Permutes storage layout (`reorder_storage`) and applies or clears `align_storage`.
 bool align_and_order_storage(ScheduleTree &tree,
                              int func_idx,
                              const std::vector<std::string> &storage_order,
                              const std::string &align_dim,
-                             int align_modulus);
+                             int align_modulus,
+                             bool reset_storage_order = false,
+                             bool clear_alignment = false);
 
 // 12. Attaches conjunctive fast-path `.specialize()` parameter and dimension guards.
 bool synthesize_guards(ScheduleTree &tree,
                        const FuncGraphInfo &dag,
                        const GrammarConfig &gtune);
+
+// 13. Updates one stage split's integer factor (honoring `ScheduleLock::Stages`, `SplitFactors`,
+//     and `Storage`), keeping `tile_x`/`tile_y` and `fold_storage` consistent.
+bool update_stage_split_factor(ScheduleTree &tree,
+                               int func_idx,
+                               int stage_idx,
+                               size_t split_idx,
+                               int new_factor,
+                               int FuncScheduleSpec::*tile_field = nullptr,
+                               const std::string &fold_dim = {});
+
+// 14. Sets `never_partition_all` on `func_idx` (honoring `ScheduleLock::Stages`).
+bool set_func_never_partition(ScheduleTree &tree, int func_idx, bool value = true);
+
+// 15. Appends a CPU `.prefetch(...)` directive on `stage_idx` (honoring `ScheduleLock::Stages`).
+bool add_stage_prefetch(ScheduleTree &tree, int func_idx, int stage_idx, PrefetchSpec prefetch);
+
+// 16. Hoists `func_idx` to `ComputeRoot` while keeping its existing stage loop nest intact
+//     (used when upstream producers are still anchored to its stage loops).
+bool hoist_to_root_preserving_stages(ScheduleTree &tree,
+                                     const FuncGraphInfo &dag,
+                                     int func_idx,
+                                     bool parallelize_outermost = false);
 
 }  // namespace ProfileGuided
 }  // namespace Autoscheduler

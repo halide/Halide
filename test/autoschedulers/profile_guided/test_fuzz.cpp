@@ -17,7 +17,6 @@
 #include "runner/Bindings.h"
 #include "schedule/Schedule.h"
 #include "synthesis/Candidates.h"
-#include "synthesis/Placement.h"
 
 #include <cmath>
 #include <cstdint>

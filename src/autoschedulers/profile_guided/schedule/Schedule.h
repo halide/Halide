@@ -6,8 +6,11 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <optional>
+#include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace Halide {
@@ -235,13 +238,54 @@ struct FuncScheduleSpec {
     // Plain-language explanation of this Func's directives (`ScheduleExplainer`), emitted as a
     // comment above them; not part of structural_hash.
     std::string reason;
+
+    // Provenance of tactics that shaped this Func (non-hashed JSON annotation). `domains_mask`
+    // holds the `ScheduleLock` bits touched so later tactics supersede overlapping domains.
+    struct TacticAttribution {
+        std::string tactic_name;
+        std::string rationale;
+        uint32_t domains_mask = 0;
+        double measured_before_ms = -1.0;
+        double measured_after_ms = -1.0;
+    };
+    std::vector<TacticAttribution> tactic_attributions;
+};
+
+using TacticAttribution = FuncScheduleSpec::TacticAttribution;
+
+// Records `attr` on `spec`, superseding any prior attribution whose `domains_mask` overlaps.
+void record_tactic_attribution(FuncScheduleSpec &spec, TacticAttribution attr);
+
+// A single Halide scheduling operation executed by `ScheduleTree::apply_to_pipeline`.
+struct RecordedScheduleOp {
+    std::string func_name;
+    int stage_index = -1;  // -1 for Func-level ops, >= 0 for Stage ops
+    std::string op;
+    std::string detail;
+};
+
+// Live-Pipeline execution log recorded during `ScheduleTree::apply_to_pipeline`, passed to
+// `emit_schedule_source` so emitted `.schedule.h` mirrors the exact resolved hoist loops, RVar
+// classifications, and executed operations without re-guessing them.
+struct ScheduleExecutionLog {
+    std::vector<RecordedScheduleOp> ops;
+    // Maps `(anchor_func_name, anchor_var)` -> exact legal hoist var resolved on the live Pipeline.
+    std::map<std::pair<std::string, std::string>, std::string> resolved_hoist_vars;
+    // Maps `(func_name, var_name)` -> whether `var_name` resolved as an `RVar` on the live Pipeline.
+    std::map<std::pair<std::string, std::string>, bool> resolved_rvar_vars;
+
+    void record(std::string func_name, int stage_index, std::string op, std::string detail = {}) {
+        ops.push_back(RecordedScheduleOp{std::move(func_name), stage_index, std::move(op), std::move(detail)});
+    }
 };
 
 struct ScheduleTree {
     std::vector<FuncScheduleSpec> funcs;
 
     uint64_t structural_hash() const;
-    void apply_to_pipeline(Pipeline &pipeline, const Target &target) const;
+    void apply_to_pipeline(Pipeline &pipeline,
+                           const Target &target,
+                           ScheduleExecutionLog *exec_log = nullptr) const;
 
     // Lifts any pre-existing Halide FuncSchedule and StageSchedule directives from `pipeline`
     // into a `ScheduleTree`, tagging user-touched functions with `ScheduleLock` bits.
@@ -257,6 +301,15 @@ struct ScheduleTree {
     const FuncScheduleSpec *find_func(const std::string &name) const;
     FuncScheduleSpec *find_func(const std::string &name);
 };
+
+// Stamps empirical `before_ms -> after_ms` measurements onto the matching `TacticAttribution`
+// entries of all `mutated_funcs` (or `target_func` when `mutated_funcs` is empty).
+void stamp_tactic_measurement(ScheduleTree &tree,
+                              const std::string &tactic_name,
+                              const std::set<std::string> &mutated_funcs,
+                              const std::string &target_func,
+                              double before_ms,
+                              double after_ms);
 
 // Extent the full pipeline computes for each pure dim of `spec`'s pure stage when the required
 // extent is `required[d]`: `RoundUp` splits round it up to a multiple of their factor (nested

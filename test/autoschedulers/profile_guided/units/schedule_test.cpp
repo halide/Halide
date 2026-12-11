@@ -465,4 +465,48 @@ PGAS_TEST(sme2_candidates_roundtrip_json_source_and_lift) {
     return true;
 }
 
+// `ScheduleTree::apply_to_pipeline(..., &exec_log)` records the live Pipeline's executed ops and
+// resolved hoist/RVar mappings, and `emit_schedule_source(..., &exec_log)` uses them verbatim.
+PGAS_TEST(schedule_execution_log_records_live_lowering_for_emitter) {
+    const Target host_t = get_host_target();
+    const HardwareProfile hw = HardwareProfile::probe_for_target(host_t, /*allow_host_probe=*/false);
+    Var x("x"), y("y");
+    ImageParam in(Float(32), 2, "elog_in");
+    in.set_estimates({{0, 128}, {0, 128}});
+    Func prod("elog_prod"), out("elog_out");
+    prod(x, y) = in(clamp(x, 0, 127), clamp(y, 0, 127)) + 1.0f;
+    out(x, y) = prod(x, y) * 2.0f;
+    out.set_estimates({{0, 128}, {0, 128}});
+    Pipeline pipe(out);
+    FuncGraphInfo dag = analyze_func_graph(pipe, host_t, hw);
+
+    ScheduleTree tree = safe_root_schedule(dag, host_t, hw);
+    FuncScheduleSpec *ps = tree.find_func(prod.name());
+    FuncScheduleSpec *os = tree.find_func(out.name());
+    PGAS_CHECK(ps && os);
+    StageScheduleSpec ost;
+    ost.stage_index = 0;
+    ost.splits.push_back({"y", "yo", "yi", 16, TailStrategy::GuardWithIf, false});
+    ost.splits.push_back({"x", "xo", "xi", 8, TailStrategy::GuardWithIf, false});
+    ost.reorder_vars = {"xi", "xo", "yi", "yo"};
+    ost.bindings = {{"xi", LoopAnnotation::Vectorize, false},
+                    {"yo", LoopAnnotation::Parallel, false}};
+    os->stages = {ost};
+    ps->placement = PlacementKind::ComputeAt;
+    ps->compute_at_func = out.name();
+    ps->compute_at_var = "yi";
+    ps->hoist_storage = true;
+
+    ScheduleExecutionLog exec_log;
+    tree.apply_to_pipeline(pipe, host_t, &exec_log);
+    PGAS_CHECK(!exec_log.ops.empty());
+    auto hit = exec_log.resolved_hoist_vars.find({out.name(), "yi"});
+    PGAS_CHECK(hit != exec_log.resolved_hoist_vars.end() && hit->second == "yo");
+
+    const std::string src = emit_schedule_source(tree, dag, host_t, "// exec_log", &exec_log);
+    PGAS_CHECK(contains(src, ".compute_at("));
+    PGAS_CHECK(contains(src, ".hoist_storage("));
+    return true;
+}
+
 }  // namespace

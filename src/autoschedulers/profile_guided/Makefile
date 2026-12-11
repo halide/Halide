@@ -18,7 +18,7 @@ endif
 CXXFLAGS += -I$(COMMON_DIR) -I$(SRC) -I$(HALIDE_ROOT)/tools
 
 # Every PGAS source except the worker's main().
-PROFILE_GUIDED_SUBDIRS = util hardware analysis schedule synthesis pruner runner search
+PROFILE_GUIDED_SUBDIRS = util hardware analysis schedule synthesis tactics pruner runner search
 PROFILE_GUIDED_PLUGIN_SRCS = \
 	$(COMMON_DIR)/ASLog.cpp \
 	$(filter-out $(SRC)/runner/worker_main.cpp, \
@@ -36,6 +36,7 @@ PROFILE_GUIDED_WORKER_SRCS = \
 	$(SRC)/analysis/Recompute.cpp \
 	$(SRC)/hardware/Model.cpp \
 	$(SRC)/hardware/Profile.cpp \
+	$(SRC)/schedule/Directives.cpp \
 	$(SRC)/schedule/Guards.cpp \
 	$(SRC)/schedule/Schedule.cpp \
 	$(SRC)/schedule/Staging.cpp \

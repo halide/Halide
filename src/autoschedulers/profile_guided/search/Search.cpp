@@ -8,7 +8,7 @@
 #include "schedule/Guards.h"
 #include "synthesis/Candidates.h"
 #include "synthesis/Legality.h"
-#include "synthesis/Tactics.h"
+#include "tactics/Tactics.h"
 #include "util/FnvHash.h"
 
 #include <algorithm>
@@ -820,21 +820,24 @@ void merge_tactical_groups(const SearchInputs &in, SearchState &st) {
         const TacticalContext tctx =
             TacticalContext{in.dag, in.trace, in.target, in.hw_model, in.options.tuning}
                 .with_telemetry(st.best_metrics.empty() ? nullptr : &st.best_metrics);
-        std::vector<ScheduleTree> raw_moves =
-            TacticRegistry::default_registry().propose_candidates(tctx, st.best_tree);
+        std::vector<ScheduleMove> raw_moves =
+            TacticRegistry::default_registry().propose_moves(tctx, st.best_tree);
+        std::vector<ScheduleMove> merge_moves;
         std::vector<ScheduleTree> merge_batch;
-        for (ScheduleTree &mv : raw_moves) {
+        for (ScheduleMove &mv : raw_moves) {
             if (merge_batch.size() >= 10) {
                 break;
             }
-            if (st.evaluated_hashes.insert(mv.structural_hash()).second) {
-                merge_batch.push_back(std::move(mv));
+            if (st.evaluated_hashes.insert(mv.candidate.structural_hash()).second) {
+                merge_batch.push_back(mv.candidate);
+                merge_moves.push_back(std::move(mv));
             }
         }
         if (merge_batch.empty()) {
             break;
         }
 
+        std::vector<ScheduleMove> finalist_moves = merge_moves;
         std::vector<ScheduleTree> finalists_to_confirm = merge_batch;
         if (num_subgraphs >= 3 && merge_batch.size() > 2) {
             const auto group_scores = memo_group_eval.evaluate_batch(
@@ -847,9 +850,11 @@ void merge_tactical_groups(const SearchInputs &in, SearchState &st) {
             }
             if (!ranked.empty()) {
                 std::sort(ranked.begin(), ranked.end());
+                finalist_moves.clear();
                 finalists_to_confirm.clear();
                 for (size_t k = 0; k < std::min<size_t>(2, ranked.size()); ++k) {
                     finalists_to_confirm.push_back(merge_batch[ranked[k].second]);
+                    finalist_moves.push_back(merge_moves[ranked[k].second]);
                 }
             }
         }
@@ -858,9 +863,23 @@ void merge_tactical_groups(const SearchInputs &in, SearchState &st) {
         }
         const double m_sec = slice_budget(st.timer, phase4_reserve, kMergeSlice);
         ++merge_rounds;
-        if (!measure_and_record(in, st, "groups_merge_round" + std::to_string(pass),
-                                finalists_to_confirm, m_sec)) {
+        const double before_ns = st.best_score_ns;
+        const std::vector<CandidateRunResult> merge_results =
+            measure_batch(in, st, "groups_merge_round" + std::to_string(pass),
+                          finalists_to_confirm, m_sec, in.options);
+        if (!record_whole_pipeline_batch(in, st, finalists_to_confirm, merge_results)) {
             break;
+        }
+        // Stamp empirical timing onto the accepted merge tactic's attribution.
+        const uint64_t best_h = st.best_tree.structural_hash();
+        for (size_t i = 0; i < finalist_moves.size(); ++i) {
+            if (finalists_to_confirm[i].structural_hash() == best_h) {
+                stamp_tactic_measurement(st.best_tree, finalist_moves[i].tactic_name,
+                                         finalist_moves[i].mutated_funcs, finalist_moves[i].target_func,
+                                         std::isfinite(before_ns) ? before_ns * 1e-6 : -1.0,
+                                         st.best_score_ns * 1e-6);
+                break;
+            }
         }
     }
     st.log.record_phase(
@@ -1181,11 +1200,15 @@ int run_one_cegar_round(const SearchInputs &in, SearchState &st, int round, doub
         st.timed_candidates.push_back(TimedCandidate{cd_batch[idx], res.wall_time_ns});
         const bool improved = (res.wall_time_ns < st.best_score_ns);
         if (improved) {
+            const double prev_ms = std::isfinite(st.best_score_ns) ? (st.best_score_ns * 1e-6) : -1.0;
+            const double next_ms = res.wall_time_ns * 1e-6;
             aslog(1) << "ProfileGuided [Phase 4]: neighbor (" << pn.tactic_name
                      << ") improved wall_time " << (st.best_score_ns * 1e-6) << " ms -> "
-                     << (res.wall_time_ns * 1e-6) << " ms.\n";
+                     << next_ms << " ms.\n";
             st.best_score_ns = res.wall_time_ns;
             st.best_tree = cd_batch[idx];
+            stamp_tactic_measurement(st.best_tree, pn.tactic_name, pn.mutated_funcs, pn.target_func,
+                                     prev_ms, next_ms);
         }
         log_rewrite(st.log, pn, /*evaluated=*/true, res.wall_time_ns * 1e-6, improved,
                     improved ? "accepted" : "slower");

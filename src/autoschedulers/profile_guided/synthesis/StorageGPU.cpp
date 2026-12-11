@@ -19,96 +19,32 @@ namespace Internal {
 namespace Autoscheduler {
 namespace ProfileGuided {
 
-// `(z, c)` cells in `GPUShared` via `SelfWrapRoot` so `atomic()` hits shared memory while keeping
-// `(x, y, z, c)` DRAM coalesced. `scatter_dim` is the data-dependent (non-tileable) pure dim.
-void self_wrap_gpu_spatial_scatter(const FuncNode &node, FuncScheduleSpec &spec, int scatter_dim, uint64_t cap_b) {
-    const int64_t b0 = (std::max)(int64_t{1}, node.root_bounds[0].extent_est);
-    const int64_t b1 = (std::max)(int64_t{1}, node.root_bounds[1].extent_est);
-    const uint64_t cell_bytes = static_cast<uint64_t>(
-        (node.estimated_root_bytes + b0 * b1 - 1) / (b0 * b1));
-    const int x_tile = (b0 >= 16 && (b0 % 4) == 0 && cell_bytes * 4 <= cap_b / 2) ? 4 : 1;
-    const uint64_t tile_bytes = cell_bytes * static_cast<uint64_t>(x_tile);
-    if (cell_bytes == 0 || tile_bytes > cap_b / 2 || b0 * b1 < 64) {
-        return;
-    }
-    StagingSpec vn;
-    vn.kind = StagingKind::SelfWrapRoot;
-    vn.consumer_funcs = node.consumers;
-    vn.memory_type = MemoryType::GPUShared;
-    vn.bx = 16;
-    vn.by = 1;
-    vn.vec_lanes = 1;
-    vn.reg_unroll_x = scatter_dim;
-    vn.reg_unroll_y = x_tile;
-    vn.est_bytes = tile_bytes;
+namespace {
 
-    if (!spec.stages.empty()) {
-        StageScheduleSpec &p_st = spec.stages[0];
-        p_st.splits.clear();
-        p_st.reorder_vars.clear();
-        p_st.bindings.clear();
-        p_st.fuses.clear();
-        std::set<std::string> sw_used;
-        for (const DimBound &db : node.root_bounds) {
-            sw_used.insert(db.var);
-        }
-        const std::string p_xo = make_unique_var("pg_sw_pxo", sw_used);
-        const std::string p_xi = make_unique_var("pg_sw_pxi", sw_used);
-        p_st.splits.push_back(SplitDirective{
-            node.root_bounds[0].var, p_xo, p_xi, x_tile, TailStrategy::GuardWithIf, false});
-        const std::string p_zo = make_unique_var("pg_sw_pzo", sw_used);
-        const std::string p_zi = make_unique_var("pg_sw_pzi", sw_used);
-        p_st.splits.push_back(SplitDirective{
-            node.root_bounds[scatter_dim].var, p_zo, p_zi, vn.bx, TailStrategy::GuardWithIf, false});
-        std::string p_co;
-        std::string p_ci;
-        if (node.root_bounds.size() >= 4 &&
-            node.root_bounds.back().extent_est >= 2 &&
-            node.root_bounds.back().extent_est <= 4 &&
-            scatter_dim != static_cast<int>(node.root_bounds.size()) - 1) {
-            const int c_ext = static_cast<int>(node.root_bounds.back().extent_est);
-            p_co = make_unique_var("pg_sw_pco", sw_used);
-            p_ci = make_unique_var("pg_sw_pci", sw_used);
-            p_st.splits.push_back(SplitDirective{
-                node.root_bounds.back().var, p_co, p_ci, c_ext, TailStrategy::GuardWithIf, false});
-            p_st.bindings.push_back(LoopBinding{p_ci, LoopAnnotation::Unroll, false});
-        }
-        if (!p_ci.empty()) {
-            p_st.reorder_vars.push_back(p_ci);
-        }
-        p_st.reorder_vars.push_back(p_xi);
-        p_st.reorder_vars.push_back(p_zi);
-        p_st.reorder_vars.push_back(p_zo);
-        if (!p_co.empty()) {
-            p_st.reorder_vars.push_back(p_co);
-        }
-        p_st.reorder_vars.push_back(p_xo);
-        for (size_t d = 1; d < node.root_bounds.size(); ++d) {
-            if (static_cast<int>(d) == scatter_dim ||
-                (!p_ci.empty() && d + 1 == node.root_bounds.size())) {
-                continue;
-            }
-            p_st.reorder_vars.push_back(node.root_bounds[d].var);
-        }
-        p_st.bindings.push_back(LoopBinding{p_xi, LoopAnnotation::GPUThread, false});
-        p_st.bindings.push_back(LoopBinding{p_zi, LoopAnnotation::GPUThread, false});
-    }
-    for (size_t si = 1; si < spec.stages.size(); ++si) {
-        StageScheduleSpec &u_st = spec.stages[si];
-        for (SplitDirective &sp : u_st.splits) {
-            if (!sp.is_rvar && sp.old_var == node.root_bounds[0].var) {
-                sp.factor = (std::min)(sp.factor, x_tile);
-            }
-        }
-        for (LoopBinding &lb : u_st.bindings) {
-            if (lb.annotation == LoopAnnotation::GPUBlock ||
-                lb.annotation == LoopAnnotation::Parallel) {
-                lb.annotation = LoopAnnotation::Serial;
-            }
+// True when `stage` binds `var` to `LoopAnnotation::Unroll`.
+bool is_unrolled(const StageScheduleSpec &stage, const std::string &var) {
+    for (const LoopBinding &lb : stage.bindings) {
+        if (lb.var == var && lb.annotation == LoopAnnotation::Unroll) {
+            return true;
         }
     }
-    spec.stagings.push_back(std::move(vn));
+    return false;
 }
+
+// Extends `vars` with the operands of every `stage` fuse whose fused loop is in `vars`
+// (three passes cover fuse chains up to three levels deep).
+void close_over_fuses(std::set<std::string> &vars, const StageScheduleSpec &stage) {
+    for (int pass = 0; pass < 3; ++pass) {
+        for (const FuseDirective &fd : stage.fuses) {
+            if (vars.count(fd.fused_var)) {
+                vars.insert(fd.var1);
+                vars.insert(fd.var2);
+            }
+        }
+    }
+}
+
+}  // namespace
 
 // Extracts the effective `(bx, by)` `GPUThread`/`GPULane` extents actually emitted on `cspec`'s
 // Stage 0 (accounting for small-grid occupancy shrinking in `apply_gpu_root_tiling`).
@@ -595,226 +531,6 @@ void try_attach_register_load_stage_in(const FuncGraphInfo &dag,
     if (is_gpu_sh && traits.has_2d_stencil_window) {
         try_attach_stencil_register_load_stage_in(
             dag, node, cnode, cspec, c_outer_box, gpu_cfg, gtune, eff_anchor_fn, ss);
-    }
-}
-
-namespace {
-
-struct ExternalGpuBlockAnchor {
-    int root_host = -1;
-    int consumer_idx = -1;
-    const FuncNode *anchor_node = nullptr;
-    std::string block_var;
-    std::vector<std::string> consumer_names;
-    size_t num_read_sites = 0;
-};
-
-// Finds the single enclosing `ComputeRoot` host and innermost `GPUBlock` scope shared by all
-// subgraph read sites of external producer `ext_idx`. Returns false when none exists.
-bool find_external_gpu_block_anchor(const PlacementState &state,
-                                    const ScheduleTree &tree,
-                                    const PlacementContext &ctx,
-                                    int ext_idx,
-                                    ExternalGpuBlockAnchor &out) {
-    std::vector<std::pair<int, int>> sg_sites;
-    for (const auto &rs : collect_effective_read_sites(ctx.dag, tree, ext_idx)) {
-        if (state.sg_set.count(rs.first) > 0) {
-            sg_sites.push_back(rs);
-        }
-    }
-    if (sg_sites.empty()) {
-        return false;
-    }
-
-    int common_rh = -1;
-    std::set<std::string> unique_consumers;
-    for (const auto &[sc_idx, _] : sg_sites) {
-        const int s_rh = state.root_host_of[sc_idx] >= 0 ? state.root_host_of[sc_idx] : sc_idx;
-        if (common_rh < 0) {
-            common_rh = s_rh;
-        } else if (common_rh != s_rh) {
-            return false;
-        }
-        unique_consumers.insert(ctx.dag.nodes[sc_idx].name);
-    }
-
-    const auto [c_idx, c_st] = sg_sites[0];
-    if (c_idx < 0 || c_idx >= static_cast<int>(state.stage_scopes.size()) ||
-        c_st < 0 || c_st >= static_cast<int>(state.stage_scopes[c_idx].size()) ||
-        state.outer_box_of[c_idx].empty()) {
-        return false;
-    }
-    const auto &cpath = state.stage_scopes[c_idx][c_st];
-    int blk_pos = -1;
-    for (int k = 0; k < static_cast<int>(cpath.size()); ++k) {
-        if (cpath[k].annotation == LoopAnnotation::GPUBlock) {
-            blk_pos = k;
-        }
-    }
-    const FuncNode *anchor_node = blk_pos >= 0 ? ctx.dag.find_node(cpath[blk_pos].func_name) : nullptr;
-    if (blk_pos < 0 || anchor_node == nullptr) {
-        return false;
-    }
-
-    out.root_host = common_rh;
-    out.consumer_idx = c_idx;
-    out.anchor_node = anchor_node;
-    out.block_var = cpath[blk_pos].var_name;
-    out.consumer_names.assign(unique_consumers.begin(), unique_consumers.end());
-    out.num_read_sites = sg_sites.size();
-    return true;
-}
-
-// Builds a `GPUShared` `WrapEdge` staging spec covering `box_extents` at `anchor`.
-StagingSpec make_gpu_shared_wrap_spec(const FuncNode &enode,
-                                      const ExternalGpuBlockAnchor &anchor,
-                                      const std::vector<std::string> &consumers,
-                                      const std::vector<int64_t> &box_extents,
-                                      uint64_t bytes,
-                                      const FuncScheduleSpec &root_spec,
-                                      const PlacementContext &ctx) {
-    const auto [eff_bx, eff_by] = extract_effective_gpu_threads(root_spec, ctx.gpu_cfg);
-    StagingSpec vn;
-    vn.kind = StagingKind::WrapEdge;
-    vn.consumer_funcs = consumers;
-    vn.anchor_func = anchor.anchor_node->name;
-    vn.compute_at_var = anchor.block_var;
-    vn.memory_type = MemoryType::GPUShared;
-    vn.bx = eff_bx;
-    vn.by = eff_by;
-    const int64_t p_e0 = !box_extents.empty() ? box_extents[0] : 1;
-    vn.vec_lanes = compute_gpu_vector_load_lanes(enode, ctx.target, ctx.hw, p_e0, eff_bx);
-    vn.align_modulus = compute_coprime_stride_modulus(
-        enode, box_extents, /*is_gpu_shared=*/true, vn.vec_lanes, ctx.hw, ctx.gtune);
-    vn.est_bytes = bytes;
-    return vn;
-}
-
-}  // namespace
-
-// Extension 3 & 4: post-pass cross-subgraph brick staging into `GPUShared` / `GPUSharedAsync`
-// for coarse sublinear external `ComputeRoot` producers (e.g. a low-resolution fitted grid),
-// including bounded data-dependent gather halos.
-void stage_external_producer_bricks(PlacementState &state,
-                                    ScheduleTree &tree,
-                                    const PlacementContext &ctx,
-                                    const Subgraph &sg) {
-    for (int ext_idx : sg.external_producer_indices) {
-        if (ext_idx < 0 || static_cast<size_t>(ext_idx) >= ctx.dag.nodes.size()) {
-            continue;
-        }
-        const FuncNode &enode = ctx.dag.nodes[ext_idx];
-        FuncScheduleSpec &espec = tree.funcs[ext_idx];
-        if (is_extern_func(enode) || espec.placement != PlacementKind::ComputeRoot ||
-            !espec.stagings.empty()) {
-            continue;
-        }
-        ExternalGpuBlockAnchor anchor;
-        if (!find_external_gpu_block_anchor(state, tree, ctx, ext_idx, anchor)) {
-            continue;
-        }
-
-        const FuncNode &cnode = ctx.dag.nodes[anchor.consumer_idx];
-        const std::vector<int64_t> &c_box = state.outer_box_of[anchor.consumer_idx];
-
-        if (any_outgoing_edge_has_gather(ctx.dag, enode)) {
-            // Bounded gather halo staging through a `WrapEdge` (see `Fusion.h`).
-            std::vector<int64_t> halo_box;
-            uint64_t halo_bytes = 0;
-            const uint64_t cur_peak =
-                state.peak_gpu_shared_in_span(anchor.root_host, anchor.anchor_node->topo_index, anchor.root_host);
-            const uint64_t rem_sh = state.budgets.gpu_shared_budget > cur_peak ?
-                                        (state.budgets.gpu_shared_budget - cur_peak) :
-                                        0ULL;
-            if (can_stage_bounded_gather_halo(
-                    ctx.dag, enode, cnode, c_box, rem_sh,
-                    ctx.gtune.gpu_shared_stage_min_reuse, &halo_box, &halo_bytes)) {
-                StagingSpec vn = make_gpu_shared_wrap_spec(
-                    enode, anchor, anchor.consumer_names, halo_box, halo_bytes,
-                    tree.funcs[anchor.root_host], ctx);
-                espec.stagings.push_back(std::move(vn));
-                state.reserve_gpu_shared(anchor.root_host, anchor.anchor_node->topo_index,
-                                         anchor.root_host, halo_bytes);
-            }
-            continue;
-        }
-
-        if (anchor.num_read_sites != 1) {
-            continue;
-        }
-        const std::vector<int64_t> brick_box =
-            compute_exact_producer_box_extents(ctx.dag, enode, cnode, c_box);
-        const uint64_t brick_bytes = compute_box_bytes(enode, brick_box);
-        if (brick_bytes == 0 ||
-            !state.can_fit_gpu_shared(anchor.root_host, anchor.anchor_node->topo_index,
-                                      anchor.root_host, brick_bytes)) {
-            continue;
-        }
-        uint64_t tile_evals = 1;
-        for (int64_t ce : c_box) {
-            tile_evals *= static_cast<uint64_t>((std::max)(int64_t{1}, ce));
-        }
-        const uint64_t brick_pts = (std::max)(uint64_t{1}, brick_bytes / (std::max)(1, enode.bytes_per_point));
-        if (static_cast<double>(tile_evals) <
-            ctx.gtune.gpu_shared_stage_min_reuse * static_cast<double>(brick_pts)) {
-            continue;
-        }
-        StagingSpec vn = make_gpu_shared_wrap_spec(
-            enode, anchor, {cnode.name}, brick_box, brick_bytes,
-            tree.funcs[anchor.root_host], ctx);
-        try_upgrade_to_gpu_shared_async(
-            enode, *anchor.anchor_node, PlacementKind::ComputeRoot, brick_box,
-            ctx.target, ctx.gpu_cfg, ctx.gtune, vn);
-        espec.stagings.push_back(std::move(vn));
-        state.reserve_gpu_shared(anchor.root_host, anchor.anchor_node->topo_index,
-                                 anchor.root_host, brick_bytes);
-    }
-}
-
-// Law 4 (Storage Layout & Ring Overlap Law — Co-Staged `.in()` Wrapper Sibling Fusion):
-// Merge cooperative `GPUShared` / `GPUSharedAsync` copy loops (`B.in(cons).compute_with(A.in(cons), pxi)`)
-// when two staged 2D+ operands attach to the same `(consumer, anchor_func, compute_at_var, bx, by)`,
-// halving shared-memory / `cp.async.wait_group` synchronization barriers per reduction step.
-void pair_cowrap_siblings(ScheduleTree &tree, const FuncGraphInfo &dag) {
-    auto find_first_wrap_edge = [](FuncScheduleSpec &fs) -> StagingSpec * {
-        for (StagingSpec &vn : fs.stagings) {
-            if (vn.kind == StagingKind::WrapEdge) {
-                return &vn;
-            }
-        }
-        return nullptr;
-    };
-    std::unordered_set<int> paired_in_wrappers;
-    for (size_t i = 0; i < tree.funcs.size(); ++i) {
-        StagingSpec *sia = find_first_wrap_edge(tree.funcs[i]);
-        if (!sia || !sia->compute_with_peer_func.empty() ||
-            sia->consumer_funcs.size() != 1 ||
-            paired_in_wrappers.count(static_cast<int>(i)) > 0 ||
-            dag.nodes[i].root_bounds.size() < 2) {
-            continue;
-        }
-        const std::string anc_a = sia->effective_anchor_func();
-        for (size_t j = i + 1; j < tree.funcs.size(); ++j) {
-            StagingSpec *sib = find_first_wrap_edge(tree.funcs[j]);
-            if (!sib || !sib->compute_with_peer_func.empty() ||
-                sib->consumer_funcs.size() != 1 ||
-                paired_in_wrappers.count(static_cast<int>(j)) > 0 ||
-                dag.nodes[j].root_bounds.size() != dag.nodes[i].root_bounds.size()) {
-                continue;
-            }
-            const std::string anc_b = sib->effective_anchor_func();
-            if (sia->consumer_funcs[0] == sib->consumer_funcs[0] &&
-                anc_a == anc_b &&
-                sia->compute_at_var == sib->compute_at_var &&
-                sia->bx == sib->bx && sia->by == sib->by &&
-                ((sia->vec_lanes >= 2) == (sib->vec_lanes >= 2)) &&
-                !sia->stage_loads_in_registers && !sib->stage_loads_in_registers) {
-                sib->compute_with_peer_func = dag.nodes[i].name;
-                paired_in_wrappers.insert(static_cast<int>(i));
-                paired_in_wrappers.insert(static_cast<int>(j));
-                break;
-            }
-        }
     }
 }
 

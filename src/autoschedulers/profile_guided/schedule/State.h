@@ -199,6 +199,14 @@ ScheduleDiagnosis analyze_schedule_state(const FuncGraphInfo &dag,
                                          const HardwareModel &hw_model,
                                          int subgraph_id = -1);
 
+// Convenience wrapper returning `diag.total_objective_ns` if legal and capacity-feasible, or
+// `+infinity` otherwise. Used by tactics and analytical multi-step tactical beam search.
+double estimate_schedule_objective_ns(const FuncGraphInfo &dag,
+                                      const TraceReport *trace,
+                                      const ScheduleTree &tree,
+                                      const HardwareModel &hw_model,
+                                      int subgraph_id = -1);
+
 }  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal

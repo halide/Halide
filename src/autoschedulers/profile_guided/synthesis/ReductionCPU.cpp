@@ -700,8 +700,10 @@ void order_and_parallelize_cpu_reduction(StageScheduleSpec &st,
         return;
     }
 
+    const bool xo_outside_ro = (!outer_rvar_loops.empty() && is_root &&
+                                (ps.use_outer_2d_tile_x || ps.yo_var.empty()));
     if (!outer_rvar_loops.empty() && is_root) {
-        if (!ps.use_outer_2d_tile_x && !commute_x_inside_rvars && !ps.xo_var.empty()) {
+        if (!xo_outside_ro && !commute_x_inside_rvars && !ps.xo_var.empty()) {
             st.reorder_vars.push_back(ps.xo_var);
         }
         if (!ps.co_var.empty()) {
@@ -720,7 +722,7 @@ void order_and_parallelize_cpu_reduction(StageScheduleSpec &st,
     }
 
     std::vector<std::string> outer_pures;
-    if (!outer_rvar_loops.empty() && ps.use_outer_2d_tile_x) {
+    if (xo_outside_ro && !commute_x_inside_rvars && !ps.xo_var.empty()) {
         outer_pures.push_back(ps.xo_var);
         st.reorder_vars.push_back(ps.xo_var);
     }

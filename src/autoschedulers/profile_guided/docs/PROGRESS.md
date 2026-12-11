@@ -337,21 +337,14 @@ formulas.
 **Correctness bugs**
 
 - Clone-cone splitting checks but never reserves `GPUShared`/L2 capacity.
-- TLB repair can change a split without reporting it, and repairs mutate
-  candidates that are later rejected and reused by the soft fallback.
 - `SelfWrapRoot` reuses `reg_unroll_x/y` for its scatter dim and x tile (hash
   collisions).
-- Phase 4 moves ignore `ScheduleLock::Storage`; SME streaming and CUDA
-  max-registers are stored twice, so a Legality veto of one copy is bypassed by
-  the other; some checks index stage specs by position, not `stage_index`.
+- Some stage checks index stage specs by position, not `stage_index`.
 - `inline_cheaper_to_recompute` runs inside the legality pass and undoes
   deliberate `ComputeRoot` proposals.
 
 **Cost model unification**
 
-- `ScheduleState` per-Func compute time ignores RDom extents (GEMM ~K× low), and
-  inlined chains undercount ops (consumers charged in reverse topological
-  order).
 - Several passes build a default `TuningConfig`, `PrunerTuningConfig`, or
   `HardwareProfile` instead of the user's (Legality, ScheduleExplainer,
   CandidateRunner, Fusion), so custom knobs are ignored there.
@@ -381,10 +374,8 @@ print them, deleting ~1.1K lines of emitter simulation.
 
 **Search & surrogate**: the surrogate sees 0–4 observations per CEGAR round and
 the GP never scores (feed per-group metrics or drop the GP); a memoized GPU
-group hit adds launch cost that a miss does not; Phase 4 CEGAR placement moves
-edit specs directly instead of using Level-A primitives; some moves leave
-`subgraph_id`/`mutated_funcs` empty; BottleneckRefinement runs in both
-registries; Phase 2 and Phase 4 pick vector lanes from different output types.
+group hit adds launch cost that a miss does not; Phase 2 and Phase 4 pick vector
+lanes from different output types.
 
 **Runner**: the `exec_hook` path compiles a different program (no RoundUp
 promotion or specialization stripping, target from the environment); in-process

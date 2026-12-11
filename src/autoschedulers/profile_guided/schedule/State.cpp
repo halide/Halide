@@ -908,13 +908,13 @@ void reserve_gpu_shared(const FuncGraphInfo &dag,
     diag.gpu_shared_arena.reserve(fs.root_host_index, func_idx, death, fs.store_box_bytes);
 }
 
-// Charges inlined Func `func_idx`'s AST ops to each distinct later consumer in `diag` and returns
-// its evaluation multiplier: the sum over consumer call sites of the consumer's multiplier (>= 1).
-double charge_inline_to_consumers(const FuncGraphInfo &dag,
-                                  const FuncNode &node,
-                                  int func_idx,
-                                  int64_t realized_ast_ops,
-                                  ScheduleDiagnosis &diag) {
+// Returns an inlined Func's evaluation multiplier: the sum over consumer call sites of the
+// consumer's multiplier (>= 1). Transitive AST op charging runs in forward topological order
+// after loop simulation so multi-hop inline chains accumulate every upstream producer's ops.
+double compute_inline_eval_multiplier(const FuncGraphInfo &dag,
+                                      const FuncNode &node,
+                                      int func_idx,
+                                      const ScheduleDiagnosis &diag) {
     const int n = static_cast<int>(diag.funcs.size());
     double inl_mult = 0.0;
     for (const std::string &cname : std::set<std::string>(node.consumers.begin(), node.consumers.end())) {
@@ -922,18 +922,18 @@ double charge_inline_to_consumers(const FuncGraphInfo &dag,
         if (cn == nullptr || cn->topo_index <= func_idx || cn->topo_index >= n) {
             continue;
         }
-        EvaluatedFuncState &cfs = diag.funcs[static_cast<size_t>(cn->topo_index)];
+        const EvaluatedFuncState &cfs = diag.funcs[static_cast<size_t>(cn->topo_index)];
         for (const EdgeFootprint &ef : cn->incoming_edges) {
             if (ef.producer_name == node.name) {
                 inl_mult += std::max(1, ef.call_site_count) * cfs.evaluation_multiplier;
             }
         }
-        cfs.realized_ast_ops += realized_ast_ops;
     }
     return std::max(1.0, inl_mult);
 }
 
 // Analytical Roofline + allocation + launch + AST-compile cost of one evaluated Func.
+// Accounts for every stage's pure domain and RDom extents (so reductions/GEMMs scale with K).
 AnalyticalFuncCost estimate_func_cost(const FuncNode &node,
                                       const FuncScheduleSpec &spec,
                                       const EvaluatedFuncState &fs,
@@ -942,9 +942,29 @@ AnalyticalFuncCost estimate_func_cost(const FuncNode &node,
                                       const TierBudgets &budgets) {
     const CostModelParams &costs = hw_model.costs;
     AnalyticalFuncCost fc;
-    const double base_pts = static_cast<double>(std::max<int64_t>(1, node.estimated_root_points));
-    const double ops_per_pt = static_cast<double>(std::max<int64_t>(1, total_node_alu_ops(node)));
-    fc.compute_ns = (base_pts * fs.evaluation_multiplier * ops_per_pt) /
+    double total_stage_ops = 0.0;
+    for (const StageAnalysis &sa : node.stages) {
+        double st_pts = 1.0;
+        if (sa.stage_index == 0 || sa.pure_dims.empty()) {
+            st_pts = static_cast<double>(std::max<int64_t>(1, node.estimated_root_points));
+        } else {
+            for (const DimBound &d : sa.pure_dims) {
+                st_pts *= static_cast<double>(std::max<int64_t>(1, d.extent_est));
+            }
+        }
+        for (const DimBound &r : sa.rvars) {
+            st_pts *= static_cast<double>(std::max<int64_t>(1, r.extent_est));
+        }
+        const double st_ops =
+            static_cast<double>(std::max<int64_t>(1, sa.ops.total_alu_ops() + sa.ops.loads));
+        total_stage_ops += st_pts * st_ops;
+    }
+    if (total_stage_ops <= 0.0) {
+        const double base_pts = static_cast<double>(std::max<int64_t>(1, node.estimated_root_points));
+        const double ops_per_pt = static_cast<double>(std::max<int64_t>(1, total_node_alu_ops(node)));
+        total_stage_ops = base_pts * ops_per_pt;
+    }
+    fc.compute_ns = (total_stage_ops * fs.evaluation_multiplier) /
                     std::max(1.0, costs.sustained_alu_ops_per_ns);
 
     if (spec.placement == PlacementKind::ComputeInline && !node.is_output) {
@@ -1061,7 +1081,48 @@ ScheduleDiagnosis analyze_schedule_state(const FuncGraphInfo &dag,
                 }
             }
         } else if (spec.placement == PlacementKind::ComputeInline) {
-            fs.evaluation_multiplier = charge_inline_to_consumers(dag, node, i, fs.realized_ast_ops, diag);
+            fs.evaluation_multiplier = compute_inline_eval_multiplier(dag, node, i, diag);
+        }
+
+        // Account for `WrapEdge` GPUShared / GPUSharedAsync staging allocations in the shared arena.
+        if (hw_model.caps.is_gpu) {
+            for (const StagingSpec &vn : spec.stagings) {
+                if (vn.kind == StagingKind::WrapEdge && vn.est_bytes > 0 &&
+                    (vn.memory_type == MemoryType::GPUShared ||
+                     vn.memory_type == MemoryType::GPUSharedAsync)) {
+                    const FuncNode *an = dag.find_node(vn.effective_anchor_func());
+                    const int host_idx = an != nullptr ? resolve_root_owner(dag, tree, an->topo_index) :
+                                                         fs.root_host_index;
+                    if (host_idx >= 0) {
+                        const int birth = an != nullptr ? an->topo_index : i;
+                        const int death = compute_gpu_shared_death_step(
+                            dag, tree, host_idx, birth, {{birth, 0}});
+                        if (!diag.gpu_shared_arena.can_fit(host_idx, birth, death, vn.est_bytes) && is_active) {
+                            diag.capacities_feasible = false;
+                            note_reject(diag, "gpu_shared_wrap_overflow:" + node.name);
+                        }
+                        diag.gpu_shared_arena.reserve(host_idx, birth, death, vn.est_bytes);
+                    }
+                }
+            }
+        }
+    }
+
+    // 1b. Propagate inlined AST ops in forward topological order so multi-hop inline chains
+    //     charge their full transitive op count onto every realized consumer.
+    for (size_t i = 0; i < n; ++i) {
+        const FuncNode &node = dag.nodes[i];
+        const FuncScheduleSpec &spec = tree.funcs[i];
+        if (spec.placement != PlacementKind::ComputeInline || node.is_output) {
+            continue;
+        }
+        const int64_t ops_i = diag.funcs[i].realized_ast_ops;
+        for (const std::string &cname : std::set<std::string>(node.consumers.begin(), node.consumers.end())) {
+            const FuncNode *cn = dag.find_node(cname);
+            if (cn != nullptr && cn->topo_index > static_cast<int>(i) &&
+                static_cast<size_t>(cn->topo_index) < n) {
+                diag.funcs[static_cast<size_t>(cn->topo_index)].realized_ast_ops += ops_i;
+            }
         }
     }
 
@@ -1082,6 +1143,18 @@ ScheduleDiagnosis analyze_schedule_state(const FuncGraphInfo &dag,
     }
 
     return diag;
+}
+
+double estimate_schedule_objective_ns(const FuncGraphInfo &dag,
+                                      const TraceReport *trace,
+                                      const ScheduleTree &tree,
+                                      const HardwareModel &hw_model,
+                                      int subgraph_id) {
+    const ScheduleDiagnosis diag = analyze_schedule_state(dag, trace, tree, hw_model, subgraph_id);
+    if (!diag.legal || !diag.capacities_feasible) {
+        return std::numeric_limits<double>::infinity();
+    }
+    return diag.total_objective_ns;
 }
 
 }  // namespace ProfileGuided

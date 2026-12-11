@@ -15,8 +15,7 @@ namespace ProfileGuided {
 
 namespace {
 
-// GPU kernel launch latency when the profile has none.
-constexpr double kFallbackGpuLaunchNs = 5000.0;
+// GPU kernel launch latency fallback is now owned by `HardwareModel::costs`.
 
 double domain_points(const std::vector<DimBound> &dims) {
     double points = 1.0;
@@ -66,16 +65,13 @@ void mark_cheaper_to_recompute(const Target &target,
                                const HardwareProfile &hw,
                                FuncGraphInfo &dag,
                                const PrunerConfig &prune_cfg) {
-    const HardwareCapabilities target_caps = HardwareCapabilities::from_target(target);
-    const bool is_gpu = target_caps.is_gpu;
-    const double ops_per_ns =
-        (std::max)(1.0, hw.memory_system.sustained_gops > 0.0 ?
-                            hw.memory_system.sustained_gops :
-                            ((is_gpu ? prune_cfg.gpu_sustained_peak_fraction : 1.0) *
-                             hw.memory_system.peak_fp32_gflops));
+    TuningConfig cfg;
+    cfg.pruner = prune_cfg;
+    const HardwareModel hw_model = HardwareModel::from_profile(target, hw, cfg);
+    const bool is_gpu = hw_model.caps.is_gpu;
+    const double ops_per_ns = (std::max)(1.0, hw_model.costs.sustained_alu_ops_per_ns);
     const double dram_bytes_per_ns = (std::max)(1.0, hw.memory_system.sustained_dram_bw_gbps);
-    const double launch_ns =
-        is_gpu ? (hw.memory_system.gpu_launch_ns > 0.0 ? hw.memory_system.gpu_launch_ns : kFallbackGpuLaunchNs) : 0.0;
+    const double launch_ns = is_gpu ? hw_model.costs.launch_or_barrier_ns : 0.0;
     // Discrete GPUs lack a profiled LLC, so intermediates go through VRAM. On unified-memory GPUs
     // (Apple Silicon SLC) and CPUs, intermediates stay in SLC/LLC only if their total fits there.
     double intermediate_bytes = 0.0;
@@ -84,9 +80,9 @@ void mark_cheaper_to_recompute(const Target &target,
             intermediate_bytes += static_cast<double>(node.estimated_root_bytes);
         }
     }
-    const bool fits_in_slc =
-        (!is_gpu || hw.gpu.unified_memory) &&
-        intermediate_bytes <= static_cast<double>(hw.cache_hierarchy.slc_or_l3_bytes);
+    const MemoryTierSpec *slc_tier = hw_model.memory.find_tier(MemoryTierId::SLCOrLLC);
+    const double slc_cap = slc_tier != nullptr ? static_cast<double>(slc_tier->capacity_bytes) : 0.0;
+    const bool fits_in_slc = slc_cap > 0.0 && intermediate_bytes <= slc_cap;
     const bool spills_to_dram = !fits_in_slc;
     // Unified-memory GPU kernels still write and read back global buffers through the GPU L2 / SLC
     // hierarchy even when avoiding off-package DRAM.
@@ -94,7 +90,7 @@ void mark_cheaper_to_recompute(const Target &target,
         spills_to_dram ? dram_bytes_per_ns :
                          (is_gpu ? (prune_cfg.slc_over_dram_bw * dram_bytes_per_ns) : 0.0);
     aslog(1) << "ProfileGuided [RecomputeOrStore]: " << ops_per_ns << " ops/ns, "
-             << hw.memory_system.alloc_ns_per_byte << " ns/byte to allocate, "
+             << hw_model.costs.alloc_ns_per_byte << " ns/byte to allocate, "
              << (is_gpu ? std::to_string(launch_ns * 1e-3) + " us launch, " : "")
              << dram_bytes_per_ns << " GB/s DRAM, intermediates " << intermediate_bytes / (1 << 20) << " MB"
              << (spills_to_dram ? " (spill to DRAM)" : " (SLC/LLC resident)") << "\n";

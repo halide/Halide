@@ -1,14 +1,15 @@
 #include "synthesis/Candidates.h"
 
 #include "analysis/Dataflow.h"
+#include "analysis/Recompute.h"
 #include "hardware/Model.h"
 #include "schedule/Guards.h"
 #include "schedule/State.h"
 #include "synthesis/Legality.h"
-#include "synthesis/Placement.h"
 #include "synthesis/Reduction.h"
-#include "synthesis/Tactics.h"
 #include "synthesis/Tiling.h"
+#include "tactics/BeamSearch.h"
+#include "tactics/Tactics.h"
 
 #include <algorithm>
 #include <array>
@@ -280,6 +281,159 @@ ScheduleTree generate_baseline_schedule(const FuncGraphInfo &dag,
     return tree;
 }
 
+namespace {
+
+// Builds a small set of canonical hardware-parametric root seeds for subgraph `sg` (using only
+// Level-A `apply_stage_schedules` on root cuts — no monolithic Placement/Candidate waterfalls),
+// which `expand_tactical_beam` then expands using `TacticRegistry::default_registry()`.
+std::vector<ScheduleTree> build_canonical_tactical_seeds(const FuncGraphInfo &dag,
+                                                         const TraceReport *trace_ptr,
+                                                         const Subgraph &sg,
+                                                         const SubgraphCharacteristics &ch,
+                                                         const ScheduleTree &baseline,
+                                                         const Target &target,
+                                                         const HardwareModel &hw_model,
+                                                         const GrammarConfig &gtune,
+                                                         CandidateBuckets &buckets) {
+    std::vector<ScheduleTree> seeds;
+    auto push_seed = [&](ScheduleTree cand) {
+        const size_t before = buckets.tier1.size();
+        emit_unique_candidate(cand, /*high_priority=*/true, dag, trace_ptr, target,
+                              hw_model.raw_profile, gtune, buckets);
+        if (buckets.tier1.size() > before) {
+            seeds.push_back(buckets.tier1.back());
+        }
+    };
+
+    push_seed(baseline);
+    {
+        ScheduleTree recomp = baseline;
+        inline_cheaper_to_recompute(recomp, dag);
+        push_seed(std::move(recomp));
+    }
+
+    std::vector<int> root_indices = sg.root_cut_func_indices;
+    if (root_indices.empty() && !sg.func_indices.empty()) {
+        root_indices.push_back(sg.func_indices.back());
+    }
+
+    const HardwareProfile &hw = hw_model.raw_profile;
+    const FuncNode &rep_node = dag.nodes[static_cast<size_t>(ch.rep_func_idx)];
+
+    if (!hw_model.caps.is_gpu) {
+        const int natural_v = (std::max)(2, natural_vector_lanes(rep_node, hw));
+        const int64_t row_stride_bytes = ch.rep_ext_x * (std::max)(1, rep_node.bytes_per_point);
+        std::vector<int> all_ty = synthesize_outer_tile_factors(
+            ch.rep_ext_y, ch.lcm_qy, row_stride_bytes, ch.active_buffers, hw, gtune);
+        // Sample up to 5 evenly-spaced strip heights across `all_ty` so both fine (L1) and coarse
+        // (~4 tasks/thread, e.g. 32/64/82) strip heights are represented in the canonical seed set.
+        std::vector<int> ty_factors;
+        if (all_ty.size() <= 5) {
+            ty_factors = std::move(all_ty);
+        } else {
+            for (int k = 0; k < 5; ++k) {
+                const size_t idx = (static_cast<size_t>(k) * (all_ty.size() - 1)) / 4;
+                if (ty_factors.empty() || ty_factors.back() != all_ty[idx]) {
+                    ty_factors.push_back(all_ty[idx]);
+                }
+            }
+        }
+        auto make_cpu_root = [&](int tx, int ty, bool perm) {
+            ScheduleTree cand = baseline;
+            CPUCandidateConfig ccfg;
+            ccfg.lattice_level = DominanceLatticeLevel::AllRoot;
+            ccfg.tile_x = tx;
+            ccfg.tile_y = ty;
+            ccfg.inner_permute_non_stride1 = perm;
+            ccfg.fuse_outer_parallel = true;
+            for (int ri : root_indices) {
+                if (ri < 0 || static_cast<size_t>(ri) >= dag.nodes.size()) {
+                    continue;
+                }
+                FuncScheduleSpec &fs = cand.funcs[static_cast<size_t>(ri)];
+                if (is_extern_func(dag.nodes[static_cast<size_t>(ri)]) ||
+                    fs.has_lock(ScheduleLock::Stages)) {
+                    continue;
+                }
+                apply_stage_schedules(fs, dag.nodes[static_cast<size_t>(ri)], trace_ptr, target, hw,
+                                      ccfg, GPUCandidateConfig{}, gtune);
+            }
+            push_seed(std::move(cand));
+        };
+
+        for (int ty : ty_factors) {
+            make_cpu_root(0, ty, false);
+        }
+        // Include a 4-wave per-core strip height for tall 3D+ outputs (e.g. `1968x3` -> `ty=82`).
+        if (ch.rep_ext_y >= 256 && rep_node.root_bounds.size() >= 3) {
+            const int eff_thr = (std::max)(1, hw.core_topology.effective_threads());
+            const int64_t outer_c = (std::max<int64_t>)(1, rep_node.root_bounds[2].extent_est);
+            const int64_t y_tasks = (std::max<int64_t>)(1, (eff_thr * 4 + outer_c - 1) / outer_c);
+            const int wave_ty = static_cast<int>(
+                std::clamp<int64_t>((ch.rep_ext_y + y_tasks - 1) / y_tasks, 8, 128));
+            if (std::find(ty_factors.begin(), ty_factors.end(), wave_ty) == ty_factors.end()) {
+                make_cpu_root(0, wave_ty, false);
+            }
+        }
+        const int l1_tx = natural_v * 8;
+        if (ch.rep_ext_x >= l1_tx * 2 && ch.rep_ext_y >= 16) {
+            make_cpu_root(l1_tx, 8, ch.has_multi_pure_dims);
+            make_cpu_root(l1_tx, 16, ch.has_multi_pure_dims);
+        }
+        if (ch.has_multi_pure_dims && !ty_factors.empty()) {
+            make_cpu_root(0, ty_factors.front(), true);
+        }
+    } else {
+        const int warp = (std::max)(16, hw_model.caps.warp_width);
+        const int max_wg = (std::max)(32, hw_model.caps.max_gpu_workgroup_threads);
+        struct GpuSeedShape {
+            int bx = 32;
+            int by = 4;
+            int cy = 1;
+            bool lanes = false;
+        };
+        const bool lanes_ok = hw_model.caps.supports_gpu_lanes;
+        const std::vector<GpuSeedShape> shapes = {
+            {warp, 8, 1, false},
+            {warp, 4, 1, lanes_ok},
+            {warp, 2, 2, lanes_ok},
+            {warp, 2, 8, lanes_ok},
+            {warp / 2, 16, 1, false},
+            {warp / 2, 8, 1, false},
+            {warp / 2, 4, 1, false},
+            {warp, 1, 1, lanes_ok},
+        };
+        for (const GpuSeedShape &sh : shapes) {
+            if (sh.bx < 8 || sh.bx * sh.by > max_wg) {
+                continue;
+            }
+            ScheduleTree cand = baseline;
+            GPUCandidateConfig gcfg;
+            gcfg.bx = sh.bx;
+            gcfg.by = sh.by;
+            gcfg.coarsen_y = sh.cy;
+            gcfg.use_gpu_lanes = sh.lanes;
+            gcfg.lattice_level = DominanceLatticeLevel::AllRoot;
+            for (int ri : root_indices) {
+                if (ri < 0 || static_cast<size_t>(ri) >= dag.nodes.size()) {
+                    continue;
+                }
+                FuncScheduleSpec &fs = cand.funcs[static_cast<size_t>(ri)];
+                if (is_extern_func(dag.nodes[static_cast<size_t>(ri)]) ||
+                    fs.has_lock(ScheduleLock::Stages)) {
+                    continue;
+                }
+                apply_stage_schedules(fs, dag.nodes[static_cast<size_t>(ri)], trace_ptr, target, hw,
+                                      CPUCandidateConfig{}, gcfg, gtune);
+            }
+            push_seed(std::move(cand));
+        }
+    }
+    return seeds;
+}
+
+}  // namespace
+
 std::vector<ScheduleTree> enumerate_subgraph_candidates(const FuncGraphInfo &dag,
                                                         const TraceReport &trace,
                                                         int subgraph_id,
@@ -309,77 +463,256 @@ std::vector<ScheduleTree> enumerate_subgraph_candidates(const FuncGraphInfo &dag
 
     const HardwareModel hw_model = HardwareModel::from_profile(target, hw, tuning);
     CandidateBuckets buckets;
-    {
-        ScheduleTree base_copy = baseline;
-        emit_unique_candidate(
-            base_copy, /*high_priority=*/true, dag, trace_ptr, target, hw, tuning.grammar, buckets);
-    }
+    const std::vector<ScheduleTree> seeds = build_canonical_tactical_seeds(
+        dag, trace_ptr, sg, ch, baseline, target, hw_model, tuning.grammar, buckets);
 
-    if (hw_model.caps.is_gpu) {
-        enumerate_gpu_subgraph_candidates(
-            dag, trace_ptr, sg, ch, baseline, target, hw_model, tuning.grammar, buckets);
-    } else {
-        enumerate_cpu_subgraph_candidates(
-            dag, trace_ptr, sg, ch, baseline, target, hw_model, tuning.grammar, buckets);
-    }
-
-    // Apply declarative `TacticRegistry::default_registry()` macro-tactics (including `SME2`
-    // streaming, `CUDA WMMA` & `x86 AMX` `MemoryType::Tile` contractions, `SlicePyramidHoist`,
-    // `ScatterPrivatization`, and `GatherSplitCone`) across the leading subgraph seeds so
-    // hardware-capability tactics enter Phase 2 pools directly without hardcoded target loops.
-    if (!buckets.tier1.empty()) {
-        std::unordered_set<std::string> sg_func_names;
-        for (int f_idx : sg.func_indices) {
-            if (f_idx >= 0 && f_idx < static_cast<int>(dag.nodes.size())) {
-                sg_func_names.insert(dag.nodes[f_idx].name);
-            }
+    std::unordered_set<std::string> sg_func_names;
+    for (int f_idx : sg.func_indices) {
+        if (f_idx >= 0 && f_idx < static_cast<int>(dag.nodes.size())) {
+            sg_func_names.insert(dag.nodes[static_cast<size_t>(f_idx)].name);
         }
-        const size_t seed_count =
-            (std::min)(static_cast<size_t>((std::max)(0, tuning.tactics.tactic_seed_count)),
-                       buckets.tier1.size());
-        const size_t insert_pos =
-            static_cast<size_t>((std::max)(0, tuning.tactics.tactic_insert_pos));
-        const int max_insertions = (std::max)(0, tuning.tactics.max_tactic_insertions);
-        std::vector<ScheduleTree> tactic_seeds(
-            buckets.tier1.begin(), buckets.tier1.begin() + static_cast<ptrdiff_t>(seed_count));
-        const TacticalContext tctx =
-            TacticalContext{dag, trace_ptr, target, hw_model, tuning}.with_baseline(&baseline);
-        int tactic_inserted = 0;
-        for (const ScheduleTree &seed_cand : tactic_seeds) {
-            if (tactic_inserted >= max_insertions) {
-                break;
-            }
-            std::vector<ScheduleMove> moves =
-                TacticRegistry::default_registry().propose_moves(tctx, seed_cand);
-            for (ScheduleMove &mv : moves) {
-                if (tactic_inserted >= max_insertions) {
-                    break;
-                }
-                const bool touches_sg =
-                    sg_func_names.count(mv.target_func) > 0 ||
-                    std::any_of(mv.mutated_funcs.begin(), mv.mutated_funcs.end(),
-                                [&](const std::string &fn) { return sg_func_names.count(fn) > 0; });
-                if (!touches_sg) {
-                    continue;
-                }
-                const size_t before_t1 = buckets.tier1.size();
+    }
+
+    const TacticalContext tctx =
+        TacticalContext{dag, trace_ptr, target, hw_model, tuning}
+            .with_baseline(&baseline)
+            .with_subgraph(subgraph_id);
+    TacticalBeamConfig beam_cfg;
+    beam_cfg.max_depth = 2;
+    beam_cfg.beam_width = (std::max)(6, std::min(12, pool_cap / 3));
+    beam_cfg.max_expansions = (std::min)(128, (std::max)(48, pool_cap * 2));
+    beam_cfg.subgraph_id = subgraph_id;
+    beam_cfg.trigger_mask = TacticTrigger::Seed | TacticTrigger::GroupMerge |
+                            TacticTrigger::MemoryBound | TacticTrigger::ComputeBound |
+                            TacticTrigger::GatherScatter | TacticTrigger::LowParallelism;
+    std::vector<ScheduleMove> moves = expand_tactical_beam(
+        tctx, seeds, TacticRegistry::default_registry(), beam_cfg);
+
+    const bool try_guards = (!hw_model.caps.is_gpu && dag.subgraphs.size() <= 2 && dag.nodes.size() < 10);
+    for (ScheduleMove &mv : moves) {
+        const bool touches_sg =
+            sg_func_names.count(mv.target_func) > 0 ||
+            std::any_of(mv.mutated_funcs.begin(), mv.mutated_funcs.end(),
+                        [&](const std::string &fn) { return sg_func_names.count(fn) > 0; });
+        if (!touches_sg) {
+            continue;
+        }
+        ScheduleTree guarded;
+        if (try_guards) {
+            guarded = mv.candidate;
+        }
+        const uint64_t orig_h = mv.candidate.structural_hash();
+        emit_unique_candidate(
+            mv.candidate, /*high_priority=*/true, dag, trace_ptr, target, hw,
+            tuning.grammar, buckets);
+        if (try_guards) {
+            synthesize_fast_path_guards(guarded, dag, tuning.grammar);
+            if (guarded.structural_hash() != orig_h) {
                 emit_unique_candidate(
-                    mv.candidate, /*high_priority=*/true, dag, trace_ptr, target, hw,
+                    guarded, /*high_priority=*/false, dag, trace_ptr, target, hw,
                     tuning.grammar, buckets);
-                if (buckets.tier1.size() > before_t1) {
-                    ScheduleTree inserted = std::move(buckets.tier1.back());
-                    buckets.tier1.pop_back();
-                    const size_t ins_pos =
-                        (std::min)(buckets.tier1.size(), insert_pos + static_cast<size_t>(tactic_inserted));
-                    buckets.tier1.insert(buckets.tier1.begin() + static_cast<ptrdiff_t>(ins_pos),
-                                         std::move(inserted));
-                    ++tactic_inserted;
-                }
             }
         }
     }
 
     return select_prioritized_candidates(buckets, baseline, pool_cap, subgraph_id, seed);
+}
+
+namespace {
+
+bool try_assign_func_from_tree(const ScheduleTree &src_tree,
+                               int f_idx,
+                               const std::string &func_name,
+                               bool prefer_direct_index,
+                               FuncScheduleSpec &dst_spec) {
+    if (prefer_direct_index &&
+        f_idx >= 0 && f_idx < static_cast<int>(src_tree.funcs.size()) &&
+        src_tree.funcs[f_idx].func_name == func_name) {
+        dst_spec = src_tree.funcs[f_idx];
+        dst_spec.func_index = f_idx;
+        return true;
+    }
+    if (const FuncScheduleSpec *found = src_tree.find_func(func_name)) {
+        dst_spec = *found;
+        dst_spec.func_index = f_idx;
+        return true;
+    }
+    return false;
+}
+
+bool has_valid_grafted_compute_at_target(const FuncGraphInfo &dag,
+                                         const ScheduleTree &grafted,
+                                         const FuncScheduleSpec &spec) {
+    const FuncNode *target_node = dag.find_node(spec.compute_at_func);
+    if (target_node == nullptr || is_extern_func(*target_node)) {
+        return false;
+    }
+    const FuncScheduleSpec &tspec = grafted.funcs[target_node->topo_index];
+    if (tspec.placement == PlacementKind::ComputeInline) {
+        return false;
+    }
+
+    bool found_comp = false;
+    bool found_store = (spec.placement != PlacementKind::StoreAtComputeAt);
+    const int n_st = num_func_stages(*target_node);
+    for (int s = 0; s < n_st; ++s) {
+        SimulatedStage sim = simulate_func_stage(*target_node, nullptr, tspec, s);
+        for (const SimulatedLoop &sl : sim.inner_to_outer) {
+            if (sl.var == spec.compute_at_var) {
+                found_comp = true;
+            }
+            if (spec.placement == PlacementKind::StoreAtComputeAt &&
+                spec.store_at_func == spec.compute_at_func &&
+                sl.var == spec.store_at_var) {
+                found_store = true;
+            }
+        }
+    }
+    return found_comp && found_store;
+}
+
+}  // namespace
+
+ScheduleTree graft_subgraph_schedules(const FuncGraphInfo &dag,
+                                      const std::vector<ScheduleTree> &per_subgraph_trees) {
+    const int n_funcs = static_cast<int>(dag.nodes.size());
+    ScheduleTree grafted;
+    grafted.funcs.resize(n_funcs);
+    if (n_funcs == 0) {
+        return grafted;
+    }
+
+    std::vector<uint8_t> assigned(n_funcs, 0);
+    const size_t num_sg = (std::min)(dag.subgraphs.size(), per_subgraph_trees.size());
+
+    for (size_t s = 0; s < num_sg; ++s) {
+        const Subgraph &sg = dag.subgraphs[s];
+        const ScheduleTree &src_tree = per_subgraph_trees[s];
+        for (int f_idx : sg.func_indices) {
+            if (f_idx < 0 || f_idx >= n_funcs) {
+                continue;
+            }
+            if (try_assign_func_from_tree(
+                    src_tree, f_idx, dag.nodes[f_idx].name, /*prefer_direct_index=*/true, grafted.funcs[f_idx])) {
+                assigned[f_idx] = 1;
+            }
+        }
+    }
+
+    for (int i = 0; i < n_funcs; ++i) {
+        if (assigned[i]) {
+            continue;
+        }
+        const FuncNode &node = dag.nodes[i];
+        const int sg_id = node.subgraph_id;
+        if (sg_id >= 0 && sg_id < static_cast<int>(per_subgraph_trees.size()) &&
+            try_assign_func_from_tree(
+                per_subgraph_trees[sg_id], i, node.name, /*prefer_direct_index=*/true, grafted.funcs[i])) {
+            assigned[i] = 1;
+            continue;
+        }
+        if (!per_subgraph_trees.empty() &&
+            try_assign_func_from_tree(
+                per_subgraph_trees[0], i, node.name, /*prefer_direct_index=*/false, grafted.funcs[i])) {
+            assigned[i] = 1;
+            continue;
+        }
+        grafted.funcs[i].func_index = i;
+        grafted.funcs[i].func_name = node.name;
+        grafted.funcs[i].placement = PlacementKind::ComputeRoot;
+        grafted.funcs[i].tile_x = 1;
+        grafted.funcs[i].tile_y = 1;
+        grafted.funcs[i].unroll_factor = 1;
+    }
+
+    // Preserve cross-subgraph `.in(consumer)` / `.clone_in(consumer)` staging specs attached by
+    // downstream consumer subgraphs.
+    for (size_t s = 0; s < num_sg; ++s) {
+        const Subgraph &sg = dag.subgraphs[s];
+        const ScheduleTree &src_tree = per_subgraph_trees[s];
+        std::unordered_set<std::string> sg_names;
+        for (int f_idx : sg.func_indices) {
+            if (f_idx >= 0 && f_idx < n_funcs) {
+                sg_names.insert(dag.nodes[f_idx].name);
+            }
+        }
+        for (int ext_idx : sg.external_producer_indices) {
+            if (ext_idx < 0 || ext_idx >= n_funcs) {
+                continue;
+            }
+            const FuncScheduleSpec *ext_src = src_tree.find_func(dag.nodes[ext_idx].name);
+            if (!ext_src) {
+                continue;
+            }
+            for (const StagingSpec &vn : ext_src->stagings) {
+                if (vn.kind == StagingKind::WrapEdge || vn.kind == StagingKind::SplitCone) {
+                    const std::string eff_anc = vn.effective_anchor_func();
+                    if (!eff_anc.empty() && sg_names.count(eff_anc) > 0) {
+                        auto &dst_vns = grafted.funcs[ext_idx].stagings;
+                        auto dup_it = std::find_if(
+                            dst_vns.begin(), dst_vns.end(), [&](const StagingSpec &cur) {
+                                return cur.kind == vn.kind &&
+                                       cur.effective_anchor_func() == eff_anc &&
+                                       cur.consumer_funcs == vn.consumer_funcs;
+                            });
+                        if (dup_it != dst_vns.end()) {
+                            *dup_it = vn;
+                        } else {
+                            dst_vns.push_back(vn);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Demote cross-subgraph `compute_at` / `store_at` placements whose consumer loop disappeared.
+    for (int i = 0; i < n_funcs; ++i) {
+        FuncScheduleSpec &spec = grafted.funcs[i];
+        spec.func_index = i;
+        spec.func_name = dag.nodes[i].name;
+        if (!spec.stagings.empty()) {
+            std::vector<StagingSpec> kept_vn;
+            for (const StagingSpec &vn : spec.stagings) {
+                if (vn.kind == StagingKind::WrapEdge || vn.kind == StagingKind::SplitCone) {
+                    FuncScheduleSpec probe = spec;
+                    probe.placement = PlacementKind::ComputeAt;
+                    probe.compute_at_func = vn.effective_anchor_func();
+                    probe.compute_at_var = vn.compute_at_var;
+                    if (!vn.store_at_var.empty()) {
+                        probe.placement = PlacementKind::StoreAtComputeAt;
+                        probe.store_at_func = vn.effective_anchor_func();
+                        probe.store_at_var = vn.store_at_var;
+                    }
+                    if (!has_valid_grafted_compute_at_target(dag, grafted, probe)) {
+                        continue;
+                    }
+                }
+                kept_vn.push_back(vn);
+            }
+            spec.stagings = std::move(kept_vn);
+        }
+        if (spec.placement != PlacementKind::ComputeAt &&
+            spec.placement != PlacementKind::StoreAtComputeAt) {
+            continue;
+        }
+        if (has_valid_grafted_compute_at_target(dag, grafted, spec)) {
+            continue;
+        }
+
+        spec.placement = PlacementKind::ComputeRoot;
+        spec.compute_at_func.clear();
+        spec.compute_at_var.clear();
+        spec.store_at_func.clear();
+        spec.store_at_var.clear();
+        spec.hoist_storage = false;
+        spec.fold_storage = std::nullopt;
+        if (spec.memory_type == MemoryType::GPUShared || spec.memory_type == MemoryType::Stack) {
+            spec.memory_type = MemoryType::Auto;
+        }
+    }
+
+    return grafted;
 }
 
 }  // namespace ProfileGuided

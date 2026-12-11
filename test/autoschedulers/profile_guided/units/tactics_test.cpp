@@ -9,7 +9,9 @@
 #include "synthesis/Candidates.h"
 #include "synthesis/Legality.h"
 #include "synthesis/Rewrites.h"
-#include "synthesis/Tactics.h"
+#include "synthesis/TensorTiler.h"
+#include "tactics/BeamSearch.h"
+#include "tactics/Tactics.h"
 
 namespace {
 
@@ -393,6 +395,209 @@ PGAS_TEST(custom_tactic_plugs_into_registry) {
     custom_reg.register_tactic(std::make_unique<CustomPrefetchTactic>());
     auto moves = custom_reg.propose_moves(TacticalContext{dag, nullptr, cpu_t, hm, TuningConfig{}}, base);
     PGAS_CHECK(moves.size() == 1 && moves[0].tactic_name == "CustomTestTactic");
+    return true;
+}
+
+// Verifies TacticTrigger filtering, TacticAttribution provenance superseding, ScheduleLock::Storage
+// enforcement in decomposed CEGAR tactics, and the dedicated reduction/placement/tiling tactics.
+PGAS_TEST(tactic_triggers_provenance_and_strategy_tactics) {
+    Var x("x"), y("y");
+    const Target cpu_t = fixed_cpu_target();
+    const HardwareProfile cpu_hw = fixed_cpu_hw();
+    const TuningConfig tuning;
+    const HardwareModel cpu_hm = HardwareModel::from_profile(cpu_t, cpu_hw, tuning);
+
+    // 1. Reduction tactics: associative 1D reduction triggers RFactorReduction; histogram scatter
+    //    triggers AtomicReduction.
+    {
+        ImageParam in(Float(32), 2, "red_in");
+        in.set_estimates({{0, 256}, {0, 4}});
+        RDom rx(0, 256, "rx");
+        Func red("red_sum");
+        red(y) = 0.0f;
+        red(y) += in(rx, y);
+        red.set_estimates({{0, 4}});
+        Pipeline pipe(red);
+        FuncGraphInfo dag = analyze_func_graph(pipe, cpu_t, cpu_hw);
+        ScheduleTree base = generate_baseline_schedule(dag, cpu_t, cpu_hw);
+
+        const TacticalContext ctx{dag, nullptr, cpu_t, cpu_hm, tuning};
+        const auto moves = TacticRegistry::default_registry().propose_moves(
+            ctx, base, TacticTrigger::LowParallelism);
+        bool saw_rfactor = false;
+        for (const ScheduleMove &mv : moves) {
+            if (mv.tactic_name == "RFactorReduction") {
+                saw_rfactor = true;
+                PGAS_CHECK(!mv.rationale.empty());
+                const FuncScheduleSpec *rs = mv.candidate.find_func(red.name());
+                PGAS_CHECK(rs != nullptr && !rs->tactic_attributions.empty());
+            }
+        }
+        PGAS_CHECK(saw_rfactor);
+
+        ImageParam img(Int(32), 2, "hist_in");
+        img.set_estimates({{0, 128}, {0, 128}});
+        RDom rxy(0, 128, 0, 128, "rxy");
+        Func hist("hist_out");
+        hist(x) = 0;
+        hist(clamp(img(rxy.x, rxy.y), 0, 15)) += 1;
+        hist.set_estimates({{0, 16}});
+        Pipeline hpipe(hist);
+        FuncGraphInfo hdag = analyze_func_graph(hpipe, cpu_t, cpu_hw);
+        ScheduleTree hbase = generate_baseline_schedule(hdag, cpu_t, cpu_hw);
+        const TacticalContext hctx{hdag, nullptr, cpu_t, cpu_hm, tuning};
+        const auto hmoves = TacticRegistry::default_registry().propose_moves(
+            hctx, hbase, TacticTrigger::GatherScatter);
+        bool saw_atomic = false;
+        for (const ScheduleMove &mv : hmoves) {
+            if (mv.tactic_name == "AtomicReduction") {
+                saw_atomic = true;
+                PGAS_CHECK(!mv.rationale.empty());
+            }
+        }
+        PGAS_CHECK(saw_atomic);
+    }
+
+    // 2. CacheBlockTiling tactic + TacticAttribution superseding + non-hashed provenance.
+    {
+        ImageParam in(Float(32), 2, "cb_in");
+        in.set_estimates({{0, 512}, {0, 256}});
+        Func out("cb_out");
+        out(x, y) = in(clamp(x, 0, 511), clamp(y, 0, 255)) * 2.0f + 1.0f;
+        out.set_estimates({{0, 512}, {0, 256}});
+        Pipeline pipe(out);
+        FuncGraphInfo dag = analyze_func_graph(pipe, cpu_t, cpu_hw);
+        ScheduleTree base = generate_baseline_schedule(dag, cpu_t, cpu_hw);
+
+        const TacticalContext ctx{dag, nullptr, cpu_t, cpu_hm, tuning};
+        const auto moves = TacticRegistry::default_registry().propose_moves(
+            ctx, base, TacticTrigger::MemoryBound);
+        bool saw_cache_block = false;
+        for (const ScheduleMove &mv : moves) {
+            if (mv.tactic_name == "CacheBlockTiling") {
+                saw_cache_block = true;
+                break;
+            }
+        }
+        PGAS_CHECK(saw_cache_block);
+
+        // Recording a newer attribution touching overlapping `ScheduleLock::Placement` supersedes
+        // the earlier one while preserving non-overlapping `ScheduleLock::Storage`, and never
+        // changes `structural_hash()`.
+        ScheduleTree prov = base;
+        const uint64_t hash_before = prov.structural_hash();
+        FuncScheduleSpec *fs = prov.find_func(out.name());
+        PGAS_CHECK(fs != nullptr);
+        record_tactic_attribution(*fs, {"OldPlacement", "old placement", ScheduleLock::Placement, -1.0, -1.0});
+        record_tactic_attribution(*fs, {"KeepStorage", "aligned storage", ScheduleLock::Storage, -1.0, -1.0});
+        record_tactic_attribution(*fs, {"NewPlacement", "new placement", ScheduleLock::Placement, 4.0, 2.0});
+        PGAS_CHECK(prov.structural_hash() == hash_before);
+        PGAS_CHECK(fs->tactic_attributions.size() == 2);
+        PGAS_CHECK(fs->tactic_attributions[0].tactic_name == "KeepStorage");
+        PGAS_CHECK(fs->tactic_attributions[1].tactic_name == "NewPlacement");
+
+        // Provenance round-trips through JSON cleanly.
+        const ScheduleTree rt = ScheduleTree::parse_json(prov.to_json());
+        const FuncScheduleSpec *rt_fs = rt.find_func(out.name());
+        PGAS_CHECK(rt_fs != nullptr && rt_fs->tactic_attributions.size() == 2 &&
+                   rt_fs->tactic_attributions[1].measured_after_ms == 2.0);
+    }
+
+    // 3. Decomposed CEGAR GatherScatterLayout honors `ScheduleLock::Storage`.
+    {
+        ImageParam in(Float(32), 2, "gs_lock_in");
+        in.set_estimates({{0, 128}, {0, 128}});
+        Func mid("gs_lock_mid"), out("gs_lock_out");
+        mid(x, y) = in(clamp(x, 0, 127), clamp(y, 0, 127)) + 1.0f;
+        out(x, y) = mid(x, y) * 2.0f;
+        out.set_estimates({{0, 128}, {0, 128}});
+        Pipeline pipe(out);
+        FuncGraphInfo dag = analyze_func_graph(pipe, cpu_t, cpu_hw);
+        ScheduleTree base = generate_baseline_schedule(dag, cpu_t, cpu_hw);
+        FuncScheduleSpec *ms = base.find_func(mid.name());
+        PGAS_CHECK(ms != nullptr);
+        ms->lock_mask = ScheduleLock::Storage | ScheduleLock::Stages;
+
+        std::map<std::string, FuncProfileMetrics> telem;
+        FuncProfileMetrics m;
+        m.func_name = mid.name();
+        m.time_ns = 1e6;
+        m.gathers = 1000;
+        telem[mid.name()] = m;
+        const std::vector<int> bidx = {dag.find_node(mid.name())->topo_index};
+
+        const uint32_t trig = classify_bottleneck_triggers(
+            *dag.find_node(mid.name()), m, cpu_hm, tuning.search);
+        PGAS_CHECK((trig & TacticTrigger::GatherScatter) != 0u);
+
+        const TacticalContext cctx = TacticalContext{dag, nullptr, cpu_t, cpu_hm, tuning}
+                                         .with_telemetry(&telem)
+                                         .with_bottlenecks(&bidx);
+        const auto cegar_moves = TacticRegistry::cegar_registry().propose_raw_moves(
+            cctx, base, TacticTrigger::GatherScatter);
+        for (const ScheduleMove &mv : cegar_moves) {
+            PGAS_CHECK(mv.target_func != mid.name());
+        }
+    }
+    return true;
+}
+
+// Closed-form register/tile blocking solvers scale parametrically with HardwareModel register
+// count, and `expand_tactical_beam` chains orthogonal tactics analytically (zero compiles).
+PGAS_TEST(parametric_blocking_solver_and_tactical_beam_chaining) {
+    const Target x86_t = fixed_cpu_target();
+    HardwareProfile hw16 = fixed_cpu_hw();
+    hw16.simd.num_vector_registers = 16;
+    HardwareProfile hw32 = fixed_cpu_hw();
+    hw32.simd.num_vector_registers = 32;
+    const TuningConfig tuning;
+    const HardwareModel hm16 = HardwareModel::from_profile(x86_t, hw16, tuning);
+    const HardwareModel hm32 = HardwareModel::from_profile(x86_t, hw32, tuning);
+
+    const auto tiles16 = synthesize_cpu_register_micro_tiles(hm16, tuning.grammar, 5);
+    const auto tiles32 = synthesize_cpu_register_micro_tiles(hm32, tuning.grammar, 5);
+    PGAS_CHECK(!tiles16.empty() && !tiles32.empty());
+    // 16-register files never exceed 12 accumulators; 32-register files unlock larger micro-tiles.
+    for (const CpuMicroTileShape &mt : tiles16) {
+        PGAS_CHECK(mt.uc * mt.ux * mt.uy + mt.uc + 2 <= 16);
+    }
+    PGAS_CHECK(tiles32[0].uc * tiles32[0].ux * tiles32[0].uy >
+               tiles16[0].uc * tiles16[0].ux * tiles16[0].uy);
+
+    const auto gpu_tiles = synthesize_gpu_register_tiles(/*max_dim=*/8, /*max_accumulators=*/64, 6);
+    PGAS_CHECK(!gpu_tiles.empty() && gpu_tiles[0].cx * gpu_tiles[0].cy == 64);
+
+    // Multi-step beam chaining on a 2-stage stencil: depth-2 beam produces composite chains
+    // (`GroupMerge+SlidingRingFold` or `CacheBlockTiling+...`) scored analytically via ScheduleState.
+    Var x("x"), y("y");
+    ImageParam in(Float(32), 2, "bm_in");
+    in.set_estimates({{0, 256}, {0, 256}});
+    Func blur_x("bm_bx"), out("bm_out");
+    blur_x(x, y) = 0.25f * (in(clamp(x - 1, 0, 255), y) + 2.0f * in(clamp(x, 0, 255), y) +
+                            in(clamp(x + 1, 0, 255), y));
+    out(x, y) = 0.25f * (blur_x(x, clamp(y - 1, 0, 255)) + 2.0f * blur_x(x, y) +
+                         blur_x(x, clamp(y + 1, 0, 255)));
+    out.set_estimates({{0, 256}, {0, 256}});
+    Pipeline pipe(out);
+    FuncGraphInfo dag = analyze_func_graph(pipe, x86_t, hw32);
+    ScheduleTree seed = safe_root_schedule(dag, x86_t, hw32);
+
+    const TacticalContext tctx = TacticalContext{dag, nullptr, x86_t, hm32, tuning}.with_baseline(&seed);
+    TacticalBeamConfig bcfg;
+    bcfg.max_depth = 2;
+    bcfg.beam_width = 4;
+    bcfg.max_expansions = 24;
+    bcfg.subgraph_id = 0;
+    const auto chained = expand_tactical_beam(tctx, {seed}, TacticRegistry::default_registry(), bcfg);
+    PGAS_CHECK(!chained.empty());
+    bool saw_multi_step = false;
+    for (const ScheduleMove &mv : chained) {
+        if (mv.tactic_name.find('+') != std::string::npos) {
+            saw_multi_step = true;
+            break;
+        }
+    }
+    PGAS_CHECK(saw_multi_step);
     return true;
 }
 

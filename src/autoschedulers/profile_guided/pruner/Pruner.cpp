@@ -118,26 +118,30 @@ PruneDecision evaluate_and_prune_subgraph(ScheduleTree &candidate,
         return reject(std::move(r2_rejection));
     }
 
-    if (!evaluate_and_repair_tlb_pages(candidate, dag, *sg, plan, trace, hw, is_gpu,
-                                       &decision.repaired_tlb, &rejection, ptune)) {
+    // Run TLB repair and post-repair verification on a working copy so a candidate that fails
+    // after repair is never left mutated when later reused by the soft-bound fallback.
+    ScheduleTree working = candidate;
+    SubgraphFootprintPlan working_plan = plan;
+    bool tlb_repaired = false;
+    if (!evaluate_and_repair_tlb_pages(working, dag, *sg, working_plan, trace, hw, is_gpu,
+                                       &tlb_repaired, &rejection, ptune)) {
         return reject(std::move(rejection));
     }
 
-    if (decision.repaired_tlb) {
-        if (!evaluate_l1_and_gpu_shared(candidate, dag, *sg, plan, hw, is_gpu, &rejection, tuning) ||
-            !evaluate_l2_and_memory_limit(candidate, dag, *sg, plan, hw, is_gpu,
-                                          memory_limit_bytes, &rejection, tuning)) {
-            return reject(std::move(rejection));
+    ConstraintContext cctx{working, dag, *sg, working_plan, hw_model, is_gpu, memory_limit_bytes, tuning};
+    if (tlb_repaired) {
+        for (const auto &rule : ConstraintRuleRegistry::default_rules().rules()) {
+            if (!rule->check(cctx, &rejection)) {
+                return reject(std::move(rejection));
+            }
         }
-    }
-
-    if (!evaluate_register_unroll_cap(candidate, dag, *sg, hw, is_gpu, &rejection, tuning)) {
-        return reject(std::move(rejection));
-    }
-
-    if (decision.repaired_tlb) {
         evaluate_roofline_lower_bound(
-            candidate, dag, trace, *sg, plan, hw, is_gpu, &decision.roofline_lower_bound_ns, hw_model.costs, ptune);
+            working, dag, trace, *sg, working_plan, hw, is_gpu, &decision.roofline_lower_bound_ns, hw_model.costs,
+            ptune);
+        candidate = std::move(working);
+        decision.repaired_tlb = true;
+    } else if (!evaluate_register_unroll_cap(working, dag, *sg, hw, is_gpu, &rejection, tuning)) {
+        return reject(std::move(rejection));
     }
 
     decision.feasible = true;

@@ -2,6 +2,7 @@
 
 #include "pgas_test_util.h"
 
+#include "analysis/Dataflow.h"
 #include "analysis/ProxyTrace.h"
 #include "hardware/Model.h"
 #include "pruner/Pruner.h"
@@ -123,6 +124,55 @@ PGAS_TEST(shared_memory_footprints_and_broken_anchor_detection) {
     ScheduleDiagnosis bad_diag = analyze_schedule_state(dag, nullptr, bad, gpu_hm);
     PGAS_CHECK(!bad_diag.legal);
 
+    return true;
+}
+
+// ScheduleState accounts for RDom extents in compute_ns and propagates inlined AST ops
+// transitively in forward topological order across multi-hop inline chains (`A -> B -> C`).
+PGAS_TEST(schedule_state_rdom_compute_and_transitive_inline_ops) {
+    const Target cpu_t = fixed_cpu_target();
+    const HardwareProfile cpu_hw = fixed_cpu_hw();
+    const HardwareModel cpu_hm = HardwareModel::from_profile(cpu_t, cpu_hw);
+    Var x("x"), y("y");
+
+    auto gemm_compute_ns = [&](int k_ext) {
+        Buffer<float> A(k_ext, 64, "st_A"), B(64, k_ext, "st_B");
+        RDom rk(0, k_ext, "rk");
+        Func C("st_C");
+        C(x, y) = 0.0f;
+        C(x, y) += A(rk, y) * B(x, rk);
+        C.set_estimates({{0, 64}, {0, 64}});
+        Pipeline p(C);
+        FuncGraphInfo dag = analyze_func_graph(p, cpu_t, cpu_hw);
+        ScheduleTree tree = generate_baseline_schedule(dag, cpu_t, cpu_hw);
+        ScheduleDiagnosis diag = analyze_schedule_state(dag, nullptr, tree, cpu_hm);
+        return diag.funcs[dag.find_node(C.name())->topo_index].cost.compute_ns;
+    };
+    const double ns_k8 = gemm_compute_ns(8);
+    const double ns_k64 = gemm_compute_ns(64);
+    PGAS_CHECK(ns_k64 > ns_k8 * 5.0);
+
+    // 3-stage chain A -> B -> C with both A and B ComputeInline into C.
+    Func a("inl_a"), b("inl_b"), c("inl_c");
+    a(x, y) = cast<float>(x + y) * 2.0f + 1.0f;
+    b(x, y) = a(x, y) * 3.0f + 2.0f;
+    c(x, y) = b(x, y) + 4.0f;
+    c.set_estimates({{0, 64}, {0, 64}});
+    Pipeline p(c);
+    FuncGraphInfo dag = analyze_func_graph(p, cpu_t, cpu_hw);
+    ScheduleTree tree = generate_baseline_schedule(dag, cpu_t, cpu_hw);
+    tree.find_func(a.name())->placement = PlacementKind::ComputeInline;
+    tree.find_func(a.name())->stages.clear();
+    tree.find_func(b.name())->placement = PlacementKind::ComputeInline;
+    tree.find_func(b.name())->stages.clear();
+    ScheduleDiagnosis diag = analyze_schedule_state(dag, nullptr, tree, cpu_hm);
+    const int ai = dag.find_node(a.name())->topo_index;
+    const int bi = dag.find_node(b.name())->topo_index;
+    const int ci = dag.find_node(c.name())->topo_index;
+    const int64_t expected_ops = total_node_alu_ops(dag.nodes[ai]) +
+                                 total_node_alu_ops(dag.nodes[bi]) +
+                                 total_node_alu_ops(dag.nodes[ci]);
+    PGAS_CHECK(diag.funcs[ci].realized_ast_ops == expected_ops);
     return true;
 }
 

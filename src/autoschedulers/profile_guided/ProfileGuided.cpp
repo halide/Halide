@@ -79,10 +79,13 @@ void measure_host_costs(const Target &target, const Options &options, HardwarePr
 
 // Clears any existing schedule on `pipeline` (keeping bounds, estimates and requirements, so
 // repeated `apply_autoscheduler` calls are idempotent) and applies `tree`.
-void apply_schedule(const Pipeline &pipeline, const Target &target, const ScheduleTree &tree) {
+void apply_schedule(const Pipeline &pipeline,
+                    const Target &target,
+                    const ScheduleTree &tree,
+                    ScheduleExecutionLog *exec_log = nullptr) {
     Pipeline mutable_pipe = pipeline;
     reset_pipeline_schedules_in_place(mutable_pipe);
-    tree.apply_to_pipeline(mutable_pipe, target);
+    tree.apply_to_pipeline(mutable_pipe, target, exec_log);
 }
 
 void fill_results(AutoSchedulerResults *results,
@@ -235,7 +238,8 @@ void replay_input_schedule(const Pipeline &pipeline,
         run_time_experiment(pipeline, dag, input_schedule, target, hw, options,
                             options.experiment_rounds, options.experiment_out);
     }
-    apply_schedule(pipeline, target, input_schedule);
+    ScheduleExecutionLog exec_log;
+    apply_schedule(pipeline, target, input_schedule, &exec_log);
     if (options.explain) {
         explain_schedule(input_schedule, dag, target, hw, nullptr, options.tuning);
     }
@@ -251,7 +255,7 @@ void replay_input_schedule(const Pipeline &pipeline,
     }
     fill_results(results, target, params,
                  emit_schedule_source(input_schedule, dag, target,
-                                      "// PGAS Summary: mode=schedule_in_json_replay"));
+                                      "// PGAS Summary: mode=schedule_in_json_replay", &exec_log));
 }
 
 struct ProfileGuided {
@@ -339,7 +343,8 @@ struct ProfileGuided {
             explain_schedule(winner, dag, target, hw, &dlog, options.tuning);
         }
 
-        apply_schedule(pipeline, target, winner);
+        ScheduleExecutionLog exec_log;
+        apply_schedule(pipeline, target, winner, &exec_log);
 
         dlog.total_elapsed_sec = timer.elapsed_sec();
         dlog.record_winner_tree(dag, winner);
@@ -348,7 +353,8 @@ struct ProfileGuided {
             dlog.save_to_json_file(options.report_out_path);
         }
 
-        std::string schedule_source = emit_schedule_source(winner, dag, target, summary_comment);
+        std::string schedule_source =
+            emit_schedule_source(winner, dag, target, summary_comment, &exec_log);
         if (!options.schedule_out_path.empty()) {
             winner.save_to_json_file(options.schedule_out_path);
         }

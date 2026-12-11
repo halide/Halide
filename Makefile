@@ -1568,7 +1568,7 @@ $(BIN_DIR)/adams2019_%: $(ROOT_DIR)/test/autoschedulers/adams2019/%.cpp $(TEST_D
 	$(CXX) $(TEST_CXX_FLAGS) $(OPTIMIZE_FOR_BUILD_TIME) $< -I$(INCLUDE_DIR) $(TEST_LD_FLAGS) -o $@
 
 # Every PGAS source except the plugin entry point and the worker's main().
-PGAS_SUBDIRS = util hardware analysis schedule synthesis pruner runner search
+PGAS_SUBDIRS = util hardware analysis schedule synthesis tactics pruner runner search
 PGAS_INTERNAL_TEST_SRCS = \
 	$(SRC_DIR)/autoschedulers/common/ASLog.cpp \
 	$(filter-out %/ProfileGuided.cpp %/worker_main.cpp, \

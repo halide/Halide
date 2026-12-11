@@ -12,8 +12,8 @@
 #include "synthesis/CandidateConfig.h"
 #include "synthesis/Candidates.h"
 #include "synthesis/Legality.h"
-#include "synthesis/Placement.h"
 #include "synthesis/Tiling.h"
+#include "tactics/Tactics.h"
 
 namespace {
 
@@ -295,27 +295,41 @@ PGAS_TEST(multi_consumer_cone_splitting_with_clone_in) {
     FuncGraphInfo dag_m = analyze_func_graph(p_multi, cpu_t, cpu_hw);
     ScheduleTree baseline_m = generate_baseline_schedule(dag_m, cpu_t, cpu_hw);
     CPUCandidateConfig ccfg;
-    ccfg.lattice_level = DominanceLatticeLevel::OuterTileComputeAt;
-    ccfg.allow_inline = false;
+    ccfg.lattice_level = DominanceLatticeLevel::AllRoot;
     ccfg.tile_y = 16;
-    GPUCandidateConfig gcfg;
-    Subgraph full_sg;
-    for (size_t i = 0; i < dag_m.nodes.size(); ++i) {
-        full_sg.func_indices.push_back(static_cast<int>(i));
-        if (dag_m.nodes[i].is_output) {
-            full_sg.root_cut_func_indices.push_back(static_cast<int>(i));
+    for (const FuncNode &n : dag_m.nodes) {
+        if (n.is_output) {
+            if (FuncScheduleSpec *fs = baseline_m.find_func(n.name)) {
+                apply_stage_schedules(*fs, n, nullptr, cpu_t, cpu_hw, ccfg, GPUCandidateConfig{}, GrammarConfig{});
+            }
         }
     }
-    ScheduleTree cand_m = baseline_m;
-    apply_placement_and_storage(
-        cand_m, dag_m, nullptr, full_sg, cpu_t, cpu_hw, ccfg, gcfg, GrammarConfig{});
-    const FuncScheduleSpec *sp_spec = cand_m.find_func(shared_pre.name());
-    const bool has_split_cone =
-        sp_spec != nullptr &&
-        std::any_of(sp_spec->stagings.begin(), sp_spec->stagings.end(),
-                    [](const StagingSpec &vn) { return vn.kind == StagingKind::SplitCone; });
+    if (FuncScheduleSpec *sp_init = baseline_m.find_func(shared_pre.name())) {
+        sp_init->placement = PlacementKind::ComputeRoot;
+    }
+    const TuningConfig tuning_m;
+    const HardwareModel hw_model_m = HardwareModel::from_profile(cpu_t, cpu_hw, tuning_m);
+    const FuncNode *sp_node = dag_m.find_node(shared_pre.name());
+    PGAS_CHECK(sp_node != nullptr);
+    const std::vector<int> bns = {sp_node->topo_index};
+    const TacticalContext tctx_m = TacticalContext{dag_m, nullptr, cpu_t, hw_model_m, tuning_m}
+                                       .with_baseline(&baseline_m)
+                                       .with_bottlenecks(&bns);
+    const std::vector<ScheduleTree> cands_m =
+        TacticRegistry::all_tactics().propose_candidates(tctx_m, baseline_m, TacticTrigger::All);
+    ScheduleTree cand_m;
+    bool has_split_cone = false;
+    for (const ScheduleTree &c : cands_m) {
+        const FuncScheduleSpec *sp_spec = c.find_func(shared_pre.name());
+        if (sp_spec != nullptr && sp_spec->placement != PlacementKind::ComputeRoot &&
+            std::any_of(sp_spec->stagings.begin(), sp_spec->stagings.end(),
+                        [](const StagingSpec &vn) { return vn.kind == StagingKind::SplitCone; })) {
+            cand_m = c;
+            has_split_cone = true;
+            break;
+        }
+    }
     PGAS_CHECK(has_split_cone);
-    PGAS_CHECK(sp_spec->placement != PlacementKind::ComputeRoot);
 
     ScheduleTree parsed_m = ScheduleTree::parse_json(cand_m.to_json());
     PGAS_CHECK(parsed_m.structural_hash() == cand_m.structural_hash());
@@ -535,17 +549,17 @@ PGAS_TEST(zero_halo_solver_fuses_inside_perm_in_consumer) {
 
     Pipeline p(line);
     FuncGraphInfo dag = analyze_func_graph(p, cpu_t, cpu_hw);
-    ScheduleTree cand = generate_baseline_schedule(dag, cpu_t, cpu_hw);
-    CPUCandidateConfig ccfg;
-    ccfg.lattice_level = DominanceLatticeLevel::OuterTileComputeAt;
-    ccfg.inner_permute_non_stride1 = true;
-    ccfg.tile_y = 8;
-    ccfg.fuse_outer_parallel = true;
-    GPUCandidateConfig dummy_gpu;
-    apply_placement_and_storage(
-        cand, dag, nullptr, dag.subgraphs[0], cpu_t, cpu_hw, ccfg, dummy_gpu, GrammarConfig{});
-    const FuncScheduleSpec *ss = cand.find_func(solver.name());
-    PGAS_CHECK(ss && ss->placement != PlacementKind::ComputeRoot);
+    std::vector<ScheduleTree> cands =
+        enumerate_subgraph_candidates(dag, TraceReport{}, 0, cpu_t, cpu_hw, 16, 42ULL);
+    bool solver_fused = false;
+    for (const ScheduleTree &cand : cands) {
+        const FuncScheduleSpec *ss = cand.find_func(solver.name());
+        if (ss && ss->placement != PlacementKind::ComputeRoot) {
+            solver_fused = true;
+            break;
+        }
+    }
+    PGAS_CHECK(solver_fused);
     return true;
 }
 

@@ -228,6 +228,15 @@ bool factor_reduction(ScheduleTree &tree,
         spec.stages.push_back(StageScheduleSpec{stage_idx});
         target_st = &spec.stages.back();
     }
+    target_st->splits.erase(
+        std::remove_if(target_st->splits.begin(), target_st->splits.end(),
+                       [](const SplitDirective &sp) { return sp.is_rvar; }),
+        target_st->splits.end());
+    target_st->reorder_vars.clear();
+    target_st->bindings.erase(
+        std::remove_if(target_st->bindings.begin(), target_st->bindings.end(),
+                       [](const LoopBinding &lb) { return lb.is_rvar; }),
+        target_st->bindings.end());
     target_st->rfactor.enabled = true;
     target_st->rfactor.rvar_name = rvar_name;
     target_st->rfactor.outer_rvar_name = "pg_rf_o";
@@ -270,10 +279,15 @@ bool bind_execution_unit(ScheduleTree &tree,
         return false;
     }
     FuncScheduleSpec &spec = tree.funcs[static_cast<size_t>(func_idx)];
-    if (spec.has_lock(ScheduleLock::Stages)) {
+    const bool touches_stages = !bindings.empty() || !stage_directives.empty();
+    const bool touches_storage = mem_override != MemoryType::Auto || !func_directives.empty();
+    if (touches_stages && spec.has_lock(ScheduleLock::Stages)) {
         return false;
     }
-    if (mem_override != MemoryType::Auto && !spec.has_lock(ScheduleLock::Storage)) {
+    if (touches_storage && spec.has_lock(ScheduleLock::Storage)) {
+        return false;
+    }
+    if (mem_override != MemoryType::Auto) {
         spec.memory_type = mem_override;
     }
     for (const TargetDirective &fd : func_directives) {
@@ -281,6 +295,9 @@ bool bind_execution_unit(ScheduleTree &tree,
         if (fd.kind == TargetDirectiveKind::CUDAMaxRegisters && fd.int_value > 0) {
             spec.gpu_max_registers = fd.int_value;
         }
+    }
+    if (!touches_stages) {
+        return touches_storage;
     }
     for (StageScheduleSpec &st : spec.stages) {
         if (st.stage_index == stage_idx) {
@@ -303,7 +320,9 @@ bool align_and_order_storage(ScheduleTree &tree,
                              int func_idx,
                              const std::vector<std::string> &storage_order,
                              const std::string &align_dim,
-                             int align_modulus) {
+                             int align_modulus,
+                             bool reset_storage_order,
+                             bool clear_alignment) {
     if (func_idx < 0 || static_cast<size_t>(func_idx) >= tree.funcs.size()) {
         return false;
     }
@@ -311,12 +330,19 @@ bool align_and_order_storage(ScheduleTree &tree,
     if (spec.has_lock(ScheduleLock::Storage)) {
         return false;
     }
-    if (!storage_order.empty()) {
+    if (reset_storage_order) {
+        spec.storage_order.clear();
+    } else if (!storage_order.empty()) {
         spec.storage_order = storage_order;
     }
-    if (!align_dim.empty() && align_modulus >= 2) {
+    if (clear_alignment) {
+        spec.align_dim_var.clear();
+        spec.align_modulus = 0;
+    } else if (!align_dim.empty()) {
         spec.align_dim_var = align_dim;
-        spec.align_modulus = align_modulus;
+        if (align_modulus >= 2) {
+            spec.align_modulus = align_modulus;
+        }
     }
     return true;
 }
@@ -327,6 +353,110 @@ bool synthesize_guards(ScheduleTree &tree,
     const uint64_t before = tree.structural_hash();
     synthesize_fast_path_guards(tree, dag, gtune);
     return tree.structural_hash() != before;
+}
+
+bool update_stage_split_factor(ScheduleTree &tree,
+                               int func_idx,
+                               int stage_idx,
+                               size_t split_idx,
+                               int new_factor,
+                               int FuncScheduleSpec::*tile_field,
+                               const std::string &fold_dim) {
+    if (func_idx < 0 || static_cast<size_t>(func_idx) >= tree.funcs.size() || new_factor < 1) {
+        return false;
+    }
+    FuncScheduleSpec &spec = tree.funcs[static_cast<size_t>(func_idx)];
+    if (spec.has_lock(ScheduleLock::Stages) || spec.has_lock(ScheduleLock::SplitFactors)) {
+        return false;
+    }
+    StageScheduleSpec *st = find_stage_spec(spec, stage_idx);
+    if (st == nullptr || split_idx >= st->splits.size()) {
+        return false;
+    }
+    const int old_factor = st->splits[split_idx].factor;
+    st->splits[split_idx].factor = new_factor;
+    if (tile_field != nullptr) {
+        spec.*tile_field = new_factor;
+    }
+    if (!spec.has_lock(ScheduleLock::Storage)) {
+        if (new_factor > old_factor && spec.memory_type == MemoryType::Stack) {
+            spec.memory_type = MemoryType::Auto;
+        }
+        if (!fold_dim.empty() && spec.fold_storage.has_value() &&
+            spec.fold_storage->dim_var == fold_dim && spec.fold_storage->factor > 0) {
+            spec.fold_storage->factor = (std::max)(spec.fold_storage->factor, new_factor * 2);
+        }
+    }
+    return true;
+}
+
+bool set_func_never_partition(ScheduleTree &tree, int func_idx, bool value) {
+    if (func_idx < 0 || static_cast<size_t>(func_idx) >= tree.funcs.size()) {
+        return false;
+    }
+    FuncScheduleSpec &spec = tree.funcs[static_cast<size_t>(func_idx)];
+    if (spec.has_lock(ScheduleLock::Stages)) {
+        return false;
+    }
+    spec.never_partition_all = value;
+    return true;
+}
+
+bool add_stage_prefetch(ScheduleTree &tree, int func_idx, int stage_idx, PrefetchSpec prefetch) {
+    if (func_idx < 0 || static_cast<size_t>(func_idx) >= tree.funcs.size()) {
+        return false;
+    }
+    FuncScheduleSpec &spec = tree.funcs[static_cast<size_t>(func_idx)];
+    if (spec.has_lock(ScheduleLock::Stages)) {
+        return false;
+    }
+    StageScheduleSpec *st = find_stage_spec(spec, stage_idx);
+    if (st == nullptr) {
+        return false;
+    }
+    st->prefetches.push_back(std::move(prefetch));
+    return true;
+}
+
+bool hoist_to_root_preserving_stages(ScheduleTree &tree,
+                                     const FuncGraphInfo &dag,
+                                     int func_idx,
+                                     bool parallelize_outermost) {
+    if (!valid_func_slot(tree, dag, func_idx)) {
+        return false;
+    }
+    FuncScheduleSpec &spec = tree.funcs[static_cast<size_t>(func_idx)];
+    if (spec.has_lock(ScheduleLock::Placement)) {
+        return false;
+    }
+    spec.placement = PlacementKind::ComputeRoot;
+    spec.compute_at_func.clear();
+    spec.compute_at_var.clear();
+    spec.store_at_func.clear();
+    spec.store_at_var.clear();
+    spec.hoist_storage = false;
+    if (!spec.has_lock(ScheduleLock::Storage)) {
+        spec.fold_storage.reset();
+        spec.memory_type = MemoryType::Auto;
+    }
+    if (parallelize_outermost && !spec.has_lock(ScheduleLock::Stages) && !spec.stages.empty() &&
+        !spec.stages[0].reorder_vars.empty()) {
+        const std::string &outermost = spec.stages[0].reorder_vars.back();
+        bool found = false;
+        for (LoopBinding &lb : spec.stages[0].bindings) {
+            if (lb.var == outermost) {
+                found = true;
+                if (lb.annotation == LoopAnnotation::Serial) {
+                    lb.annotation = LoopAnnotation::Parallel;
+                }
+                break;
+            }
+        }
+        if (!found) {
+            spec.stages[0].bindings.push_back(LoopBinding{outermost, LoopAnnotation::Parallel, false});
+        }
+    }
+    return true;
 }
 
 }  // namespace ProfileGuided

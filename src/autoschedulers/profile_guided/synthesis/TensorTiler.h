@@ -5,6 +5,7 @@
 #include "analysis/Analyzer.h"
 #include "analysis/Dataflow.h"
 #include "analysis/ProxyTrace.h"
+#include "hardware/Model.h"
 #include "hardware/Profile.h"
 #include "schedule/Schedule.h"
 #include "synthesis/CandidateConfig.h"
@@ -18,6 +19,30 @@ namespace Halide {
 namespace Internal {
 namespace Autoscheduler {
 namespace ProfileGuided {
+
+struct CpuMicroTileShape {
+    int uc = 1;  // Contiguous SIMD-vector channel unroll
+    int ux = 1;  // Primary spatial unroll
+    int uy = 1;  // Secondary spatial unroll
+};
+
+struct GpuRegisterTileShape {
+    int cx = 2;  // Per-thread X coarsening
+    int cy = 2;  // Per-thread Y coarsening
+};
+
+// Closed-form register-file solver for CPU outer-product micro-tiles `(uc, ux, uy)`: ranks
+// candidates maximizing register arithmetic intensity `(uc * ux * uy) / (uc + ux * uy)` subject
+// to `uc * ux * uy + uc + 2 <= register_count` and `uc * ux * uy <= cap * register_count`.
+std::vector<CpuMicroTileShape> synthesize_cpu_register_micro_tiles(const HardwareModel &hw_model,
+                                                                   const GrammarConfig &gtune,
+                                                                   int max_results = 7);
+
+// Closed-form register-file solver for GPU per-thread coarsening tiles `(cx, cy)`: ranks
+// power-of-two tiles maximizing `(cx * cy) / (cx + cy)` within `max_dim` and `max_accumulators`.
+std::vector<GpuRegisterTileShape> synthesize_gpu_register_tiles(int max_dim,
+                                                                int max_accumulators,
+                                                                int max_results = 6);
 
 // 4-Tier Rank-Agnostic N-D Tensor & Contraction Tiling Descriptor (Module 3).
 // Maps `PureVars x RVars` onto:

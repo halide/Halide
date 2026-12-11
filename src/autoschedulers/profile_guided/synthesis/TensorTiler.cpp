@@ -3,7 +3,6 @@
 #include "analysis/Dataflow.h"
 #include "hardware/Model.h"
 #include "synthesis/CandidateConfig.h"
-#include "synthesis/Placement.h"
 #include "synthesis/Tiling.h"
 
 #include <algorithm>
@@ -745,6 +744,97 @@ bool apply_cpu_nd_channel_first_tiling(FuncScheduleSpec &spec,
     spec.tile_y = ux;
     spec.unroll_factor = ud * ux * uy;
     return true;
+}
+
+std::vector<CpuMicroTileShape> synthesize_cpu_register_micro_tiles(const HardwareModel &hw_model,
+                                                                   const GrammarConfig &gtune,
+                                                                   int max_results) {
+    int num_regs = (std::max)(8, hw_model.raw_profile.simd.num_vector_registers);
+    for (const ComputeUnitSpec &u : hw_model.caps.compute_units) {
+        if (u.kind == ComputeUnitKind::NativeSIMD && u.register_count > 0) {
+            num_regs = (std::max)(num_regs, u.register_count);
+        }
+    }
+    const int acc_cap = clamp_int(
+        static_cast<int>(std::floor(gtune.register_accum_utilization_cap * static_cast<double>(num_regs))),
+        4, 24);
+
+    struct Scored {
+        CpuMicroTileShape shape;
+        double score = 0.0;
+    };
+    std::vector<Scored> all;
+    for (int uc = 1; uc <= 4; ++uc) {
+        for (int ux = 2; ux <= 6; ++ux) {
+            for (int uy = 1; uy <= 3; ++uy) {
+                const int acc = uc * ux * uy;
+                // Reserve `uc` registers for broadcast/filter vectors plus 2 scratch registers.
+                if (acc < 6 || acc > acc_cap || acc + uc + 2 > num_regs) {
+                    continue;
+                }
+                if (uy > 1 && ux < uy) {
+                    continue;
+                }
+                // Outer-product register arithmetic intensity: FMA updates per operand load.
+                const double ai = static_cast<double>(acc) / static_cast<double>(uc + ux * uy);
+                // Slight tie-breaker favoring higher register utilization and wider contiguous SIMD.
+                const double util = static_cast<double>(acc) / static_cast<double>(acc_cap);
+                const double score = ai + 0.18 * util + 0.02 * static_cast<double>(uc);
+                all.push_back(Scored{{uc, ux, uy}, score});
+            }
+        }
+    }
+    std::stable_sort(all.begin(), all.end(), [](const Scored &a, const Scored &b) {
+        return a.score > b.score;
+    });
+
+    std::vector<CpuMicroTileShape> out;
+    const size_t limit = static_cast<size_t>((std::max)(1, max_results));
+    for (const Scored &s : all) {
+        if (out.size() >= limit) {
+            break;
+        }
+        out.push_back(s.shape);
+    }
+    if (out.empty()) {
+        out.push_back({2, 3, 1});
+    }
+    return out;
+}
+
+std::vector<GpuRegisterTileShape> synthesize_gpu_register_tiles(int max_dim,
+                                                                int max_accumulators,
+                                                                int max_results) {
+    const int dim_cap = clamp_int(max_dim, 2, 16);
+    const int acc_cap = (std::max)(4, max_accumulators);
+    struct Scored {
+        GpuRegisterTileShape shape;
+        double score = 0.0;
+    };
+    std::vector<Scored> all;
+    for (int cx = 2; cx <= dim_cap; cx *= 2) {
+        for (int cy = 2; cy <= dim_cap; cy *= 2) {
+            const int acc = cx * cy;
+            if (acc > acc_cap) {
+                continue;
+            }
+            const double ai = static_cast<double>(acc) / static_cast<double>(cx + cy);
+            const double balance = 1.0 - 0.05 * std::abs(std::log2(static_cast<double>(cx) / cy));
+            all.push_back(Scored{{cx, cy}, ai * balance});
+        }
+    }
+    std::stable_sort(all.begin(), all.end(), [](const Scored &a, const Scored &b) {
+        return a.score > b.score;
+    });
+    std::vector<GpuRegisterTileShape> out;
+    const size_t limit = static_cast<size_t>((std::max)(1, max_results));
+    for (const Scored &s : all) {
+        if (out.size() >= limit) {
+            break;
+        }
+        out.push_back(s.shape);
+    }
+    return out;
 }
 
 }  // namespace ProfileGuided

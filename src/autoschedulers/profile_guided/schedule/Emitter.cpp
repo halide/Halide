@@ -1,5 +1,6 @@
 #include "schedule/Emitter.h"
 
+#include "schedule/Directives.h"
 #include "schedule/Guards.h"
 #include "schedule/Schedule.h"
 #include "schedule/Staging.h"
@@ -549,29 +550,14 @@ std::vector<std::string> build_func_storage_chain_cpp(const FuncScheduleSpec &sp
                                                       const Target &target,
                                                       VarSymbolTable &vars) {
     std::vector<std::string> chain;
-    if (spec.gpu_max_registers > 0 && target.has_feature(Target::CUDA)) {
-        chain.push_back(".gpu_max_registers(::Halide::DeviceAPI::CUDA, " +
-                        std::to_string(spec.gpu_max_registers) + ")");
-    }
-    for (const TargetDirective &td : spec.target_directives) {
-        if (td.kind == TargetDirectiveKind::CUDAMaxRegisters && td.int_value > 0 &&
-            target.has_feature(Target::CUDA)) {
-            chain.push_back(".gpu_max_registers(::Halide::DeviceAPI::CUDA, " +
-                            std::to_string(td.int_value) + ")");
-        } else if (td.kind == TargetDirectiveKind::StoreInTile && !sf.is_output) {
-            chain.emplace_back(".store_in(MemoryType::Tile)");
-        } else if (td.kind == TargetDirectiveKind::VNNISplitStorage && !sf.is_output &&
-                   !td.var_name.empty() && td.int_value >= 2 &&
-                   sf.pure_args.size() >= 2 && sf.has_storage_dim(td.var_name)) {
-            const std::string sko = vars.ref("pg_sko", false);
-            const std::string ski = vars.ref("pg_ski", false);
-            const std::string k_ref = vars.ref(td.var_name, false);
-            const std::string x_ref = vars.ref(sf.pure_args[0], false);
-            chain.push_back(".split_storage(" + k_ref + ", " + sko + ", " + ski + ", " +
-                            std::to_string(td.int_value) + ")");
-            chain.push_back(".reorder_storage(" + ski + ", " + x_ref + ", " + sko + ")");
-        }
-    }
+    const FuncDirectiveEmitContext emit_ctx{
+        sf.is_output,
+        sf.pure_args,
+        target,
+        [&](const std::string &v) { return sf.has_storage_dim(v); },
+        [&](const std::string &v, bool is_rv) { return vars.ref(v, is_rv); },
+    };
+    TargetDirectiveRegistry::instance().emit_func_directives_cpp(spec, emit_ctx, chain);
     if (spec.storage_order.size() >= 2) {
         std::vector<std::string> s_vars;
         std::set<std::string> seen;
@@ -906,24 +892,16 @@ void append_stage_reshaping_and_bindings_cpp(const FuncScheduleSpec &spec,
         }
     }
 
-    std::string eff_sme_var = st.sme_streaming_var;
-    if (eff_sme_var.empty()) {
-        for (const TargetDirective &td : st.target_directives) {
-            if (td.kind == TargetDirectiveKind::SMEStreaming && !td.var_name.empty()) {
-                eff_sme_var = td.var_name;
-                break;
-            }
-        }
-    }
-    if (!eff_sme_var.empty() && !target.has_gpu_feature() &&
-        target.has_feature(Target::SME2) && target.sme_streaming_vector_bits() > 0) {
-        if (eff_sme_var == "__outermost") {
-            sim_st.touched = true;
-            chain.push_back(".sme_streaming()");
-        } else if (const SimDim *sd = sim_st.find_dim(eff_sme_var)) {
-            sim_st.touched = true;
-            chain.push_back(".sme_streaming(" + vars.ref(eff_sme_var, sd->is_rvar) + ")");
-        }
+    const StageDirectiveEmitContext stage_emit_ctx{
+        target,
+        [&](const std::string &v) -> std::pair<bool, bool> {
+            const SimDim *sd = sim_st.find_dim(v);
+            return sd != nullptr ? std::make_pair(true, sd->is_rvar) : std::make_pair(false, false);
+        },
+        [&](const std::string &v, bool is_rv) { return vars.ref(v, is_rv); },
+    };
+    if (TargetDirectiveRegistry::instance().emit_stage_directives_cpp(st, stage_emit_ctx, chain)) {
+        sim_st.touched = true;
     }
 
     if (!target.has_gpu_feature()) {
@@ -968,7 +946,8 @@ EmittedHoist emitted_hoist(const FuncScheduleSpec &spec,
                            const SimFunc &sf,
                            const std::map<std::string, size_t> &name_to_pos,
                            const std::vector<std::string> &func_cnames,
-                           const std::vector<SimFunc> &sim_funcs) {
+                           const std::vector<SimFunc> &sim_funcs,
+                           const ScheduleExecutionLog *exec_log) {
     EmittedHoist h;
     if (sf.is_output || sf.is_extern || !spec.hoist_storage || spec.compute_at_var.empty()) {
         return h;
@@ -978,6 +957,7 @@ EmittedHoist emitted_hoist(const FuncScheduleSpec &spec,
         return h;
     }
     size_t anchor_pos = comp_it->second;
+    std::string anchor_name = spec.compute_at_func;
     std::string anchor_var = spec.compute_at_var;
     if (spec.placement == PlacementKind::StoreAtComputeAt) {
         if (spec.store_at_var == "__root") {
@@ -987,17 +967,35 @@ EmittedHoist emitted_hoist(const FuncScheduleSpec &spec,
         auto store_it = name_to_pos.find(store_fn);
         if (store_it != name_to_pos.end() && !spec.store_at_var.empty() && !func_cnames[store_it->second].empty()) {
             anchor_pos = store_it->second;
+            anchor_name = store_fn;
             anchor_var = spec.store_at_var;
         }
     } else if (spec.placement != PlacementKind::ComputeAt) {
         return h;
     }
-    const std::string hoist_v = sim_funcs[anchor_pos].resolve_legal_hoist_var(anchor_var);
+    const std::string hoist_v =
+        (exec_log != nullptr &&
+         exec_log->resolved_hoist_vars.count({anchor_name, anchor_var}) > 0) ?
+            exec_log->resolved_hoist_vars.at({anchor_name, anchor_var}) :
+            sim_funcs[anchor_pos].resolve_legal_hoist_var(anchor_var);
     if (!hoist_v.empty() && hoist_v != anchor_var) {
         h.func_pos = anchor_pos;
         h.var = hoist_v;
     }
     return h;
+}
+
+bool lookup_is_rvar(const std::string &func_name,
+                    const std::string &var_name,
+                    const SimFunc &sf,
+                    const ScheduleExecutionLog *exec_log) {
+    if (exec_log != nullptr) {
+        auto it = exec_log->resolved_rvar_vars.find({func_name, var_name});
+        if (it != exec_log->resolved_rvar_vars.end()) {
+            return it->second;
+        }
+    }
+    return sf.is_rvar_anywhere(var_name);
 }
 
 void emit_func_placement_cpp(const FuncScheduleSpec &spec,
@@ -1008,6 +1006,7 @@ void emit_func_placement_cpp(const FuncScheduleSpec &spec,
                              const std::vector<SimFunc> &sim_funcs,
                              const Target &target,
                              VarSymbolTable &vars,
+                             const ScheduleExecutionLog *exec_log,
                              std::ostringstream &body_out) {
     std::vector<std::string> pchain;
     if (sf.is_output) {
@@ -1032,11 +1031,15 @@ void emit_func_placement_cpp(const FuncScheduleSpec &spec,
             const std::string &cons_c = func_cnames[cons_idx];
             const SimFunc &cons_sf = sim_funcs[cons_idx];
             pchain.push_back(".compute_at(" + cons_c + ", " +
-                             vars.ref(spec.compute_at_var, cons_sf.is_rvar_anywhere(spec.compute_at_var)) + ")");
-            const EmittedHoist h = emitted_hoist(spec, sf, name_to_pos, func_cnames, sim_funcs);
+                             vars.ref(spec.compute_at_var,
+                                      lookup_is_rvar(spec.compute_at_func, spec.compute_at_var, cons_sf, exec_log)) +
+                             ")");
+            const EmittedHoist h = emitted_hoist(spec, sf, name_to_pos, func_cnames, sim_funcs, exec_log);
             if (!h.var.empty()) {
                 pchain.push_back(".hoist_storage(" + func_cnames[h.func_pos] + ", " +
-                                 vars.ref(h.var, sim_funcs[h.func_pos].is_rvar_anywhere(h.var)) + ")");
+                                 vars.ref(h.var,
+                                          lookup_is_rvar(spec.compute_at_func, h.var, sim_funcs[h.func_pos], exec_log)) +
+                                 ")");
             }
             break;
         }
@@ -1061,16 +1064,23 @@ void emit_func_placement_cpp(const FuncScheduleSpec &spec,
                 } else {
                     const size_t st_idx = store_it->second;
                     pchain.push_back(".store_at(" + func_cnames[st_idx] + ", " +
-                                     vars.ref(spec.store_at_var, sim_funcs[st_idx].is_rvar_anywhere(spec.store_at_var)) + ")");
+                                     vars.ref(spec.store_at_var,
+                                              lookup_is_rvar(store_fn, spec.store_at_var, sim_funcs[st_idx], exec_log)) +
+                                     ")");
                 }
             }
             pchain.push_back(".compute_at(" + comp_c + ", " +
-                             vars.ref(spec.compute_at_var, comp_sf.is_rvar_anywhere(spec.compute_at_var)) + ")");
+                             vars.ref(spec.compute_at_var,
+                                      lookup_is_rvar(spec.compute_at_func, spec.compute_at_var, comp_sf, exec_log)) +
+                             ")");
 
-            const EmittedHoist h = emitted_hoist(spec, sf, name_to_pos, func_cnames, sim_funcs);
+            const EmittedHoist h = emitted_hoist(spec, sf, name_to_pos, func_cnames, sim_funcs, exec_log);
             if (!h.var.empty()) {
+                const std::string &anc_name = has_distinct_store ? store_fn : spec.compute_at_func;
                 pchain.push_back(".hoist_storage(" + func_cnames[h.func_pos] + ", " +
-                                 vars.ref(h.var, sim_funcs[h.func_pos].is_rvar_anywhere(h.var)) + ")");
+                                 vars.ref(h.var,
+                                          lookup_is_rvar(anc_name, h.var, sim_funcs[h.func_pos], exec_log)) +
+                                 ")");
             } else if (spec.async_producer && !spec.hoist_storage && !target.has_gpu_feature() &&
                        has_distinct_store && spec.fold_storage.has_value() && !sf.is_extern) {
                 pchain.emplace_back(".async()");
@@ -1142,6 +1152,7 @@ void emit_var_and_rvar_declarations(std::ostringstream &out,
 struct EmitContext {
     const ScheduleTree &tree;
     const Target &target;
+    const ScheduleExecutionLog *exec_log = nullptr;
     std::vector<size_t> rev_order;  // Reverse topological order (descending `func_index`)
     std::vector<const FuncNode *> dag_nodes;
     std::map<std::string, size_t> name_to_pos;
@@ -1153,8 +1164,11 @@ struct EmitContext {
     std::map<std::string, std::string> rvar_accessors;
     VarSymbolTable vars;
 
-    EmitContext(const ScheduleTree &tree, const FuncGraphInfo &dag, const Target &target)
-        : tree(tree), target(target) {
+    EmitContext(const ScheduleTree &tree,
+                const FuncGraphInfo &dag,
+                const Target &target,
+                const ScheduleExecutionLog *exec_log)
+        : tree(tree), target(target), exec_log(exec_log) {
         const size_t n = tree.funcs.size();
         rev_order.resize(n);
         for (size_t i = 0; i < n; ++i) {
@@ -1353,8 +1367,8 @@ std::string emit_pass1_func(EmitContext &ctx, size_t idx) {
 // `spec.reason`, extended with where its buffer is hoisted when Pass 2 emits `.hoist_storage`.
 std::string reason_with_hoist(const EmitContext &ctx, size_t idx) {
     std::string reason = ctx.tree.funcs[idx].reason;
-    const EmittedHoist h =
-        emitted_hoist(ctx.tree.funcs[idx], ctx.sim_funcs[idx], ctx.name_to_pos, ctx.func_cnames, ctx.sim_funcs);
+    const EmittedHoist h = emitted_hoist(
+        ctx.tree.funcs[idx], ctx.sim_funcs[idx], ctx.name_to_pos, ctx.func_cnames, ctx.sim_funcs, ctx.exec_log);
     if (!reason.empty() && !h.var.empty()) {
         reason += " Its buffer is allocated once per " + ctx.func_cnames[h.func_pos] + "." + h.var +
                   " iteration and reused.";
@@ -1397,7 +1411,7 @@ void emit_pass2(EmitContext &ctx, std::vector<bool> &commented, std::ostringstre
         std::ostringstream func_out;
         emit_func_placement_cpp(
             ctx.tree.funcs[idx], ctx.sim_funcs[idx], ctx.func_cnames[idx],
-            ctx.name_to_pos, ctx.func_cnames, ctx.sim_funcs, ctx.target, ctx.vars, func_out);
+            ctx.name_to_pos, ctx.func_cnames, ctx.sim_funcs, ctx.target, ctx.vars, ctx.exec_log, func_out);
         if (!func_out.str().empty() && !commented[idx]) {
             commented[idx] = emit_reason_comment(ctx.func_cnames[idx], reason_with_hoist(ctx, idx), body_out);
         }
@@ -1442,6 +1456,12 @@ void emit_stagings(EmitContext &ctx,
                    const std::vector<std::vector<std::string>> &clone_cnames,
                    std::ostringstream &body_out) {
     auto resolve_hoist_var = [&](const std::string &anc_name, const std::string &anchor_var) -> std::string {
+        if (ctx.exec_log != nullptr) {
+            auto hit = ctx.exec_log->resolved_hoist_vars.find({anc_name, anchor_var});
+            if (hit != ctx.exec_log->resolved_hoist_vars.end()) {
+                return hit->second;
+            }
+        }
         auto it = ctx.name_to_pos.find(anc_name);
         if (it == ctx.name_to_pos.end()) {
             return anchor_var;
@@ -2033,7 +2053,8 @@ void emit_staging_cpp(
 std::string emit_schedule_source(const ScheduleTree &tree,
                                  const FuncGraphInfo &dag,
                                  const Target &target,
-                                 const std::string &summary_comment) {
+                                 const std::string &summary_comment,
+                                 const ScheduleExecutionLog *exec_log) {
     std::ostringstream header_out;
     emit_summary_header(header_out, summary_comment);
 
@@ -2042,7 +2063,7 @@ std::string emit_schedule_source(const ScheduleTree &tree,
         return header_out.str();
     }
 
-    EmitContext ctx(tree, dag, target);
+    EmitContext ctx(tree, dag, target, exec_log);
     collect_needed_funcs(ctx);
 
     std::ostringstream func_decls_out;

@@ -249,4 +249,79 @@ PGAS_TEST(schedule_explainer_states_schedule_facts) {
     return true;
 }
 
+// Generic Explainer support for Tactics: tactic provenance (with empirical timings), DecisionLog
+// accepted rewrites, post-hoc `explain_applied` on replayed schedules, and `diagnose_missed` checks.
+PGAS_TEST(schedule_explainer_supports_tactics_generically) {
+    const Target cpu_t("x86-64-linux-avx-avx2-fma");
+    const HardwareProfile hw = HardwareProfile::probe_for_target(cpu_t, /*allow_host_probe=*/false);
+    Var x("x"), y("y");
+
+    ImageParam in(Float(32), 2, "te_in");
+    in.set_estimates({{0, 256}, {0, 4}});
+    RDom rx(0, 256, "rx");
+    Func red("te_red");
+    red(y) = 0.0f;
+    red(y) += in(rx, y);
+    red.set_estimates({{0, 4}});
+    Pipeline pipe(red);
+    FuncGraphInfo dag = analyze_func_graph(pipe, cpu_t, hw);
+
+    // 1. Un-factored associative reduction with low pure parallelism triggers RFactorReduction's
+    //    `diagnose_missed` check generically through `TacticRegistry::all_tactics()`.
+    ScheduleTree base;
+    for (const FuncNode &n : dag.nodes) {
+        FuncScheduleSpec fs;
+        fs.func_index = n.topo_index;
+        fs.func_name = n.name;
+        base.funcs.push_back(fs);
+    }
+    explain_schedule(base, dag, cpu_t, hw);
+    PGAS_CHECK(contains(base.find_func(red.name())->reason, "Check: associative reduction over rx"));
+
+    // 2. Provenance attribution with empirical before/after timing is rendered by Explainer,
+    //    and accepted DecisionLog rewrites not already in provenance are also included.
+    ScheduleTree with_prov = base;
+    FuncScheduleSpec *rs = with_prov.find_func(red.name());
+    record_tactic_attribution(
+        *rs, TacticAttribution{"RFactorReduction", "factored associative reduction over rx by 8x",
+                               ScheduleLock::Stages, 4.0, 1.0});
+    DecisionLog log;
+    log.rewrites.push_back({"TileAndUnroll", {red.name()}, 0.9, true, 0.8, true, "accepted"});
+    explain_schedule(with_prov, dag, cpu_t, hw, &log);
+    const std::string prov_r = with_prov.find_func(red.name())->reason;
+    PGAS_CHECK(contains(prov_r, "Tactic RFactorReduction: factored associative reduction over rx by 8x (measured 4.0 ms -> 1.0 ms, 4.0x faster)."));
+    PGAS_CHECK(contains(prov_r, "Tactic TileAndUnroll accepted during search (measured 0.8 ms)."));
+
+    // 3. Replayed schedule with no provenance triggers `ContractionMicroKernel::explain_applied`
+    //    or `diagnose_missed` on a CUDA WMMA fp16 GEMM.
+    const Target cuda_sm80("x86-64-linux-cuda-cuda_capability_80");
+    const HardwareProfile gpu_hw = HardwareProfile::probe_for_target(cuda_sm80, /*allow_host_probe=*/false);
+    Buffer<float16_t> A(64, 64, "te_A"), B(64, 64, "te_B");
+    RDom rk(0, 64, "rk");
+    Func prod("te_prod"), out("te_out");
+    prod(x, y) = 0.0f;
+    prod(x, y) += cast<float>(A(rk, y)) * cast<float>(B(x, rk));
+    out(x, y) = prod(x, y);
+    out.bound(x, 0, 64).bound(y, 0, 64);
+    Pipeline gemm_pipe(out);
+    FuncGraphInfo gemm_dag = analyze_func_graph(gemm_pipe, cuda_sm80, gpu_hw);
+
+    ScheduleTree gemm_tree;
+    for (const FuncNode &n : gemm_dag.nodes) {
+        FuncScheduleSpec fs;
+        fs.func_index = n.topo_index;
+        fs.func_name = n.name;
+        gemm_tree.funcs.push_back(fs);
+    }
+    // Without MemoryType::Tile -> ContractionMicroKernel::diagnose_missed fires.
+    explain_schedule(gemm_tree, gemm_dag, cuda_sm80, gpu_hw);
+    PGAS_CHECK(contains(gemm_tree.find_func(prod.name())->reason, "Check: bilinear contraction matches hardware matrix unit"));
+
+    // With MemoryType::Tile and no provenance -> ContractionMicroKernel::explain_applied fires.
+    gemm_tree.find_func(prod.name())->memory_type = MemoryType::Tile;
+    explain_schedule(gemm_tree, gemm_dag, cuda_sm80, gpu_hw);
+    PGAS_CHECK(contains(gemm_tree.find_func(prod.name())->reason, "Mapped bilinear contraction onto hardware matrix tile unit"));
+    return true;
+}
+
 }  // namespace

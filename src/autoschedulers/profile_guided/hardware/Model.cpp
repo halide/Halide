@@ -1,6 +1,7 @@
 #include "hardware/Model.h"
 
 #include "analysis/Dataflow.h"
+#include "schedule/Directives.h"
 
 #include <algorithm>
 #include <cmath>
@@ -587,25 +588,20 @@ HardwareModel HardwareModel::from_profile(const Target &target,
 
 bool schedule_uses_profiler_incompatible_feature(const ScheduleTree &tree,
                                                  const HardwareCapabilities &caps) {
-    bool sme_incompatible = false;
-    for (const ComputeUnitSpec &u : caps.compute_units) {
-        if (u.kind == ComputeUnitKind::StreamingSIMD && !u.compatible_with_profiler) {
-            sme_incompatible = true;
-            break;
-        }
-    }
+    const TargetDirectiveRegistry &reg = TargetDirectiveRegistry::instance();
+    const TargetDirective sme_probe{TargetDirectiveKind::SMEStreaming, "", 0};
     for (const FuncScheduleSpec &fs : tree.funcs) {
         for (const TargetDirective &td : fs.target_directives) {
-            if (td.kind == TargetDirectiveKind::SMEStreaming) {
+            if (reg.is_profiler_incompatible(td, caps)) {
                 return true;
             }
         }
         for (const StageScheduleSpec &st : fs.stages) {
-            if (!st.sme_streaming_var.empty() && (sme_incompatible || !caps.is_gpu)) {
+            if (!st.sme_streaming_var.empty() && reg.is_profiler_incompatible(sme_probe, caps)) {
                 return true;
             }
             for (const TargetDirective &td : st.target_directives) {
-                if (td.kind == TargetDirectiveKind::SMEStreaming) {
+                if (reg.is_profiler_incompatible(td, caps)) {
                     return true;
                 }
             }

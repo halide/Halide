@@ -1,7 +1,9 @@
 #include "pruner/Capacity.h"
 
 #include "ASLog.h"
+#include "analysis/Dataflow.h"
 #include "schedule/State.h"
+#include "util/Format.h"
 #include "util/SaturatingMath.h"
 
 #include <algorithm>
@@ -1398,8 +1400,146 @@ bool evaluate_and_repair_tlb_pages(ScheduleTree &candidate,
             *repaired_tlb = true;
         }
     }
-
     return true;
+}
+
+namespace {
+
+class L1AndGpuSharedConstraintRule final : public ConstraintRule {
+public:
+    std::string_view name() const override {
+        return "L1AndGpuShared";
+    }
+    bool is_hard() const override {
+        return false;
+    }
+    bool check(ConstraintContext &ctx, Rejection *rejection) const override {
+        return evaluate_l1_and_gpu_shared(
+            ctx.candidate, ctx.dag, ctx.sg, ctx.plan, ctx.hw_model.raw_profile,
+            ctx.is_gpu, rejection, ctx.tuning);
+    }
+};
+
+class L2AndMemoryLimitConstraintRule final : public ConstraintRule {
+public:
+    std::string_view name() const override {
+        return "L2AndMemoryLimit";
+    }
+    bool is_hard() const override {
+        return false;
+    }
+    bool check(ConstraintContext &ctx, Rejection *rejection) const override {
+        return evaluate_l2_and_memory_limit(
+            ctx.candidate, ctx.dag, ctx.sg, ctx.plan, ctx.hw_model.raw_profile,
+            ctx.is_gpu, ctx.memory_limit_bytes, rejection, ctx.tuning);
+    }
+};
+
+class RegisterUnrollConstraintRule final : public ConstraintRule {
+public:
+    std::string_view name() const override {
+        return "RegisterUnroll";
+    }
+    bool is_hard() const override {
+        return false;
+    }
+    bool check(ConstraintContext &ctx, Rejection *rejection) const override {
+        return evaluate_register_unroll_cap(
+            ctx.candidate, ctx.dag, ctx.sg, ctx.hw_model.raw_profile,
+            ctx.is_gpu, rejection, ctx.tuning);
+    }
+};
+
+}  // namespace
+
+void ConstraintRuleRegistry::register_rule(std::unique_ptr<ConstraintRule> rule) {
+    if (rule != nullptr) {
+        rules_.push_back(std::move(rule));
+    }
+}
+
+const ConstraintRuleRegistry &ConstraintRuleRegistry::default_rules() {
+    static const ConstraintRuleRegistry reg = []() {
+        ConstraintRuleRegistry r;
+        r.register_rule(std::make_unique<L1AndGpuSharedConstraintRule>());
+        r.register_rule(std::make_unique<L2AndMemoryLimitConstraintRule>());
+        r.register_rule(std::make_unique<RegisterUnrollConstraintRule>());
+        return r;
+    }();
+    return reg;
+}
+
+void diagnose_stage_hardware_checks(const FuncNode &node,
+                                    const FuncScheduleSpec &spec,
+                                    size_t stage_pos,
+                                    bool at_root,
+                                    const HardwareModel &hw_model,
+                                    std::vector<std::string> &checks_out) {
+    if (stage_pos >= spec.stages.size()) {
+        return;
+    }
+    const StageScheduleSpec &st = spec.stages[stage_pos];
+    const HardwareProfile &hw = hw_model.raw_profile;
+    const bool is_gpu = hw_model.caps.is_gpu;
+    const StageLoopMetadata li = compute_stage_loop_metadata(node, spec, stage_pos, at_root);
+    const Type t = node.output_types.empty() ? Float(32) : node.output_types[0];
+    const int threads = (std::max)(1, hw.core_topology.effective_threads());
+
+    auto origin_of = [&](const std::string &var) {
+        auto it = li.origin_dim.find(var);
+        return it == li.origin_dim.end() ? var : it->second;
+    };
+    auto extent_of = [&](const std::string &var) -> int64_t {
+        auto it = li.known_extent.find(var);
+        return it == li.known_extent.end() ? 0 : it->second;
+    };
+
+    int64_t tasks = 1;
+    bool tasks_known = true;
+    bool any_par = false;
+    int64_t gpu_threads = 1;
+    bool any_gpu_thread = false;
+    for (const LoopBinding &b : st.bindings) {
+        const int64_t e = extent_of(b.var);
+        const std::string dim = origin_of(b.var);
+        switch (b.annotation) {
+        case LoopAnnotation::Parallel:
+            any_par = true;
+            tasks_known = tasks_known && e > 0;
+            tasks *= (std::max<int64_t>)(1, e);
+            break;
+        case LoopAnnotation::Vectorize: {
+            const int natural = is_gpu ? 1 : (std::max)(1, hw.simd.natural_lanes(t));
+            if (!is_gpu && e > 0 && e < natural) {
+                checks_out.push_back("vectors over " + dim + " are " + std::to_string(e) +
+                                     " lanes, narrower than the native " + std::to_string(natural) +
+                                     " for " + format_type_name(t) + ".");
+            }
+            break;
+        }
+        case LoopAnnotation::GPUThread:
+        case LoopAnnotation::GPULane:
+            any_gpu_thread = true;
+            gpu_threads *= (std::max<int64_t>)(1, e);
+            break;
+        default:
+            break;
+        }
+    }
+
+    if (is_gpu && any_gpu_thread) {
+        const int warp = (std::max)(1, hw_model.caps.warp_width);
+        if (gpu_threads < warp) {
+            checks_out.push_back("blocks have " + std::to_string(gpu_threads) +
+                                 " threads, fewer than one " + std::to_string(warp) + "-thread warp.");
+        } else if (gpu_threads % warp != 0) {
+            checks_out.push_back(std::to_string(gpu_threads) + " threads per block is not a multiple of the " +
+                                 std::to_string(warp) + "-thread warp.");
+        }
+    } else if (!is_gpu && any_par && at_root && st.stage_index == 0 && tasks_known && tasks < threads) {
+        checks_out.push_back("only " + std::to_string(tasks) + " parallel tasks for " +
+                             std::to_string(threads) + " hardware threads, so some cores sit idle.");
+    }
 }
 
 }  // namespace ProfileGuided
