@@ -167,8 +167,8 @@ Interval bounds_of_lanes(const Expr &e) {
             return {ia.max < ib.min, ia.min < ib.max};
         }
 
-    } else if (const Broadcast *b = as_scalar_broadcast(e)) {
-        return {b->value, b->value};
+    } else if (const Broadcast *b = e.as<Broadcast>()) {
+        return bounds_of_lanes(b->value);
     } else if (const Let *let = e.as<Let>()) {
         Interval ia = bounds_of_lanes(let->value);
         Interval ib = bounds_of_lanes(let->body);
@@ -255,115 +255,6 @@ class SerializeLoops : public IRMutator {
     }
 };
 
-// Wrap a vectorized predicate around a Load/Store node.
-class PredicateLoadStore : public IRMutator {
-protected:
-    string var;
-    Expr vector_predicate;
-    int lanes;
-    bool valid = true;
-    bool vectorized = false;
-
-    using IRMutator::visit;
-
-    Expr merge_predicate(Expr pred, const Expr &new_pred) {
-        if (pred.type().lanes() == new_pred.type().lanes()) {
-            Expr res = simplify(pred && new_pred);
-            return res;
-        }
-        valid = false;
-        return pred;
-    }
-
-    Stmt visit(const Atomic *op) override {
-        // We don't support codegen for vectorized predicated atomic stores, so
-        // just bail out.
-        valid = false;
-        return op;
-    }
-
-    Expr visit(const Load *op) override {
-        valid = valid && ((op->predicate.type().lanes() == lanes) || (op->predicate.type().is_scalar() && !expr_uses_var(op->index, var)));
-        if (!valid) {
-            return op;
-        }
-
-        Expr predicate, index;
-        if (!op->index.type().is_scalar()) {
-            internal_assert(op->predicate.type().lanes() == lanes);
-            internal_assert(op->index.type().lanes() == lanes);
-
-            predicate = mutate(op->predicate);
-            index = mutate(op->index);
-        } else if (expr_uses_var(op->index, var)) {
-            predicate = mutate(Broadcast::make(op->predicate, lanes));
-            index = mutate(Broadcast::make(op->index, lanes));
-        } else {
-            return IRMutator::visit(op);
-        }
-
-        predicate = merge_predicate(predicate, vector_predicate);
-        if (!valid) {
-            return op;
-        }
-        vectorized = true;
-        return op->with(index, predicate, op->alignment);
-    }
-
-    Stmt visit(const Store *op) override {
-        valid = valid && ((op->predicate.type().lanes() == lanes) || (op->predicate.type().is_scalar() && !expr_uses_var(op->index, var)));
-        if (!valid) {
-            return op;
-        }
-
-        Expr predicate, value, index;
-        if (!op->index.type().is_scalar()) {
-            internal_assert(op->predicate.type().lanes() == lanes);
-            internal_assert(op->index.type().lanes() == lanes);
-            internal_assert(op->value.type().lanes() == lanes);
-
-            predicate = mutate(op->predicate);
-            value = mutate(op->value);
-            index = mutate(op->index);
-        } else if (expr_uses_var(op->index, var)) {
-            predicate = mutate(Broadcast::make(op->predicate, lanes));
-            value = mutate(Broadcast::make(op->value, lanes));
-            index = mutate(Broadcast::make(op->index, lanes));
-        } else {
-            return IRMutator::visit(op);
-        }
-
-        predicate = merge_predicate(predicate, vector_predicate);
-        if (!valid) {
-            return op;
-        }
-        vectorized = true;
-        return op->with(value, index, predicate, op->alignment);
-    }
-
-    Expr visit(const Call *op) override {
-        // We should not vectorize calls with side-effects
-        valid = valid && op->is_pure();
-        return IRMutator::visit(op);
-    }
-
-    Expr visit(const VectorReduce *op) override {
-        // We can't predicate vector reductions.
-        valid = valid && is_const_one(vector_predicate);
-        return op;
-    }
-
-public:
-    PredicateLoadStore(string v, const Expr &vpred)
-        : var(std::move(v)), vector_predicate(vpred), lanes(vpred.type().lanes()) {
-        internal_assert(lanes > 1);
-    }
-
-    bool is_vectorized() const {
-        return valid && vectorized;
-    }
-};
-
 Stmt vectorize_statement(const Stmt &stmt);
 
 struct VectorizedVar {
@@ -396,6 +287,31 @@ protected:
     // A stack of all containing lets. We need to reinject the scalar
     // version of them if we scalarize inner code.
     vector<pair<string, Expr>> containing_lets;
+
+    // The scalar condition of the enclosing IfThenElses with vector
+    // conditions. It's vectorized afresh at each vector Load and Store and
+    // added to its predicate, so it has the lanes of the innermost
+    // vectorized loop around that Load or Store.
+    Expr pending_predicate;
+
+    // Set if something inside the pending predicate can't be predicated.
+    bool pending_predicate_failed = false;
+
+    Expr vectorized_pending_predicate() {
+        Expr p = pending_predicate;
+        ScopedValue<Expr> no_pending(pending_predicate, Expr());
+        return mutate(p);
+    }
+
+    Expr add_pending_predicate(const Expr &predicate) {
+        Expr p = vectorized_pending_predicate();
+        const int lanes = std::max(predicate.type().lanes(), p.type().lanes());
+        if (lanes % predicate.type().lanes() != 0 || lanes % p.type().lanes() != 0) {
+            pending_predicate_failed = true;
+            return predicate;
+        }
+        return simplify(widen(predicate, lanes) && widen(p, lanes));
+    }
 
     // Widen an expression to the given number of lanes.
     Expr widen(Expr e, int lanes) {
@@ -560,11 +476,32 @@ protected:
         } else {
             int w = index.type().lanes();
             predicate = widen(predicate, w);
+            // Loads at a scalar index are left unpredicated.
+            if (pending_predicate.defined() && w > 1) {
+                predicate = add_pending_predicate(predicate);
+                if (predicate.type().lanes() != w) {
+                    pending_predicate_failed = true;
+                    predicate = widen(mutate(op->predicate), w);
+                }
+            }
             return op->with(index, predicate, op->alignment);
         }
     }
 
+    Expr visit(const VectorReduce *op) override {
+        // The lanes of a reduction's input don't line up with the lanes of
+        // the pending predicate.
+        if (pending_predicate.defined()) {
+            pending_predicate_failed = true;
+        }
+        return IRMutator::visit(op);
+    }
+
     Expr visit(const Call *op) override {
+        if (pending_predicate.defined() && !op->is_pure()) {
+            pending_predicate_failed = true;
+        }
+
         // Widen the call by changing the lanes of all of its
         // arguments and its return type
 
@@ -743,15 +680,29 @@ protected:
         Expr value = mutate(op->value);
         Expr index = mutate(op->index);
 
-        if (predicate.same_as(op->predicate) && value.same_as(op->value) && index.same_as(op->index)) {
+        if (!pending_predicate.defined() &&
+            predicate.same_as(op->predicate) && value.same_as(op->value) && index.same_as(op->index)) {
             return op;
         } else {
             int lanes = std::max({predicate.type().lanes(),
                                   value.type().lanes(),
                                   index.type().lanes()});
+            predicate = widen(predicate, lanes);
+            if (pending_predicate.defined()) {
+                if (lanes == 1) {
+                    // A scalar store happens once if any lane is active.
+                    Expr any_active = vectorized_pending_predicate();
+                    if (any_active.type().is_vector()) {
+                        any_active = VectorReduce::make(VectorReduce::Or, any_active, 1);
+                    }
+                    return IfThenElse::make(any_active, op->with(value, index, predicate, op->alignment));
+                }
+                predicate = add_pending_predicate(predicate);
+                lanes = predicate.type().lanes();
+            }
             return op->with(widen(value, lanes),
                             widen(index, lanes),
-                            widen(predicate, lanes),
+                            predicate,
                             op->alignment);
         }
     }
@@ -768,26 +719,26 @@ protected:
                  << "Old: " << op->condition << "\n"
                  << "New: " << cond << "\n";
 
-        Stmt then_case = mutate(op->then_case);
-        Stmt else_case = mutate(op->else_case);
-
         if (lanes > 1) {
             // We have an if statement with a vector condition,
             // which would mean control flow divergence within the
-            // SIMD lanes.
-
-            bool vectorize_predicate = true;
-
+            // SIMD lanes. Predicate the loads and stores in each branch
+            // instead.
+            Expr scalar_cond = unwrap_tags(op->condition);
+            auto predicate = [&](const Stmt &s, const Expr &c) {
+                ScopedValue<Expr> pending(pending_predicate,
+                                          pending_predicate.defined() ? pending_predicate && c : c);
+                return mutate(s);
+            };
             Stmt predicated_stmt;
-            if (vectorize_predicate) {
-                PredicateLoadStore p(vectorized_vars.front().name, cond);
-                predicated_stmt = p(then_case);
-                vectorize_predicate = p.is_vectorized();
-            }
-            if (vectorize_predicate && else_case.defined()) {
-                PredicateLoadStore p(vectorized_vars.front().name, !cond);
-                predicated_stmt = Block::make(predicated_stmt, p(else_case));
-                vectorize_predicate = p.is_vectorized();
+            bool vectorize_predicate;
+            {
+                ScopedValue<bool> failed(pending_predicate_failed, false);
+                predicated_stmt = predicate(op->then_case, scalar_cond);
+                if (op->else_case.defined()) {
+                    predicated_stmt = Block::make(predicated_stmt, predicate(op->else_case, !scalar_cond));
+                }
+                vectorize_predicate = !pending_predicate_failed;
             }
 
             debug(4) << "IfThenElse should vectorize predicate "
@@ -804,6 +755,7 @@ protected:
                 // generating a scalar condition that checks if
                 // the least-true lane is true.
                 Expr all_true = bounds_of_lanes(likely->args[0]).min;
+                Stmt then_case = mutate(op->then_case);
                 internal_assert(all_true.type() == Bool());
                 // Wrap it in the same flavor of likely
                 all_true = Call::make(Bool(), likely->name,
@@ -855,6 +807,8 @@ protected:
         } else {
             // It's an if statement on a scalar, we're ok to vectorize the innards.
             debug(3) << "Not scalarizing if then else\n";
+            Stmt then_case = mutate(op->then_case);
+            Stmt else_case = mutate(op->else_case);
             if (cond.same_as(op->condition) &&
                 then_case.same_as(op->then_case) &&
                 else_case.same_as(op->else_case)) {
@@ -1012,6 +966,11 @@ protected:
     }
 
     Stmt visit(const Atomic *op) override {
+        // Predicated vector atomics aren't supported.
+        if (pending_predicate.defined()) {
+            pending_predicate_failed = true;
+        }
+
         // Recognize a few special cases that we can handle as within-vector
         // reduction trees.
 
@@ -1397,6 +1356,11 @@ protected:
     Stmt scalarize(Stmt s, bool serialize_inner_loops = true) {
         // Wrap a serial loop around it. Maybe LLVM will have
         // better luck vectorizing it.
+
+        // The scalarized code doesn't carry the pending predicate.
+        if (pending_predicate.defined()) {
+            pending_predicate_failed = true;
+        }
 
         if (serialize_inner_loops) {
             s = SerializeLoops()(s);
