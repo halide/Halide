@@ -36,8 +36,8 @@ ______________________________________________________________________
 - **Tests** (CTest label `profile_guided`): `test_units` (per-module files in
   `units/`), `test_units_host_perf`, `test_fuzz`, `test_end_to_end`, `test_gpu`,
   `test_golden` (analysis, candidates, ranking, seeding and tactic snapshots for
-  13 fixtures on 5 fixed targets), `test_schedule_roundtrip` (183 emitted
-  `.schedule.h` headers: 160 pass, 16 known emitter mismatches, 6 candidates
+  13 fixtures on 5 fixed targets), `test_schedule_roundtrip` (180 emitted
+  `.schedule.h` headers: 158 pass, 17 known emitter mismatches, 5 candidates
   that fail to lower on both paths), `demo_rungen`, `roundtrip_rungen`, and the
   Python `test_py`.
 - **Code cleanup** (Section 2): golden snapshots and all emitted headers are
@@ -355,13 +355,10 @@ formulas.
   costs should all read `CostModelParams` / `MemoryHierarchy`. The measured DRAM
   bandwidth stays out of the legacy thresholds until they are retired (it
   regressed `local_laplacian`; Section 5.12).
-- The Pruner's Roofline charges `alloc_ns_per_byte` for every non-output root
-  (Section 5.18). Where the host probe measures a nonzero allocation cost
-  (0.149 ns/byte on the Ryzen 5950X, ~0 on the M5 Max), this ranks `lens_blur`
-  pyramid levels inlined, which runs ~9 ms slower than keeping them at root;
-  dropping the term on CPU fixes that but regresses `stencil_chain` 0.62x.
-  Neither the Pruner nor `RecomputeOrStore` charges the compounding recompute of
-  inlining a chain of pyramid levels.
+- The Pruner charges an inlined Func's loads but not a realized Func's
+  L1-resident reads, and `RecomputeOrStore` still costs recompute in ALU ops
+  only (Section 5.18). One work unit (ALU ops plus loads at the stencil rate)
+  for every Func was tried and regressed `stencil_chain` 1.8x.
 
 **Footprint simulators**: Placement (`init_root_tile_box`,
 `compute_gpu_per_thread_consumer_box`) and Pruner
@@ -810,8 +807,19 @@ compiles take up to 25 s, so whole-pipeline batches often all time out, and:
   (fixed core Halide for both): `bgu` 3.96x, `local_laplacian` 3.69x,
   `lens_blur` 0.74x; **CPU 0.678x → 0.822x** vs handwritten (4/17 → 9/17
   wins).
-- **Pyramid ranking** (`be59f6255`): see the Roofline allocation item in Section
-  3; it is why `lens_blur`'s rank-0 fallback is slower than the baseline.
+- **Pyramid ranking** (`be59f6255`): the Pruner's Roofline began charging
+  `alloc_ns_per_byte` for every stored intermediate, while it charged inlined
+  Funcs only their ALU ops at peak FP32. Where the host measures a nonzero
+  allocation cost (0.149 ns/byte here, ~0 on the M5 Max), inlining `lens_blur`'s
+  pyramid levels then ranked first, though it runs ~9 ms slower: each inlined
+  bilinear level re-reads the one below it 16 times per point, and those reads
+  were free in the model. Inlined Funcs are now charged ALU ops plus loads at
+  the measured stencil rate (`accumulate_inlined_host_ns`). Two paired sweeps
+  against the fallback fix: `lens_blur` 1.27x and 1.58x, `interpolate` 1.96x and
+  1.33x, geomean 1.026x and 1.003x; the `harris`, `conv_layer` and
+  `bilateral_grid` differences flipped sign between sweeps (tuning noise). It
+  changes ranking in 48 of 70 golden snapshots, and the round trip now emits 180
+  headers (158 pass, 17 known mismatches, 5 invalid).
 - **Dropped assertion** (core Halide): a Phase 4 `Neighbor` move on
   `conv_layer` gave `conv` a `bound_extent` smaller than its unrolled `RoundUp`
   split. Its stores were then provably out of bounds, and the simplifier

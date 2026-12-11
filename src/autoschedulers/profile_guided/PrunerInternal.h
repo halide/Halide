@@ -203,7 +203,8 @@ bool evaluate_and_repair_tlb_pages(ScheduleTree &candidate,
 
 // Equation 5: Recompute- & Fanout-Aware Roofline Lower-Bound Latency Scorer.
 // Annotates `est_roofline_ns` on each Func in `sg` and writes total subgraph Roofline
-// lower-bound latency (`max(FLOPs / PeakFLOPs, DRAM / BW_DRAM) + T_imbalance`) to `*roofline_ns_out`.
+// lower-bound latency (`max(FLOPs / PeakFLOPs + T_inlined, DRAM / BW_DRAM) + T_imbalance`, where
+// `T_inlined` is the time to recompute inlined Funcs, loads included) to `*roofline_ns_out`.
 void evaluate_roofline_lower_bound(ScheduleTree &candidate,
                                    const FuncGraphInfo &dag,
                                    const TraceReport &trace,

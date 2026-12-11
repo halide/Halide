@@ -188,7 +188,7 @@ raw[8] hash=0xbd4753bf4957a8b3 {at=1 block=2 bound=2 inline=2 mem_Register=1 roo
 raw[9] hash=0x87fa554f1f64f342 {at=1 block=2 bound=2 inline=2 mem_Register=1 root=1 thread=6 unroll=4 wrap_edge=2} feasible=1 tlb_repair=0 roofline_ns=5178
 raw[10] hash=0xcf9d3fd3590dd744 {at=1 block=2 bound=2 inline=2 mem_Register=1 root=1 thread=6} feasible=1 tlb_repair=0 roofline_ns=7153
 raw[11] hash=0x8ffc912944366dea {block=6 inline=2 root=2 thread=6} feasible=1 tlb_repair=0 roofline_ns=1.225e+04
-raw[12] hash=0x272cec81c8b3bbd1 {at=1 block=2 bound=2 inline=2 mem_Register=1 root=1 thread=2 unroll=1} feasible=1 tlb_repair=0 roofline_ns=7906
+raw[12] hash=0x272cec81c8b3bbd1 {at=1 block=2 bound=2 inline=2 mem_Register=1 root=1 thread=2 unroll=1} feasible=1 tlb_repair=0 roofline_ns=7976
 raw[13] hash=0x48ae83a7da0e3e44 {at=1 block=2 bound=2 inline=2 mem_Register=1 root=1 thread=6 unroll=4} feasible=1 tlb_repair=0 roofline_ns=6100
 raw[14] hash=0x5853512d152bdf42 {at=1 block=2 bound=2 inline=2 mem_Register=1 root=1 thread=6 unroll=4} feasible=1 tlb_repair=0 roofline_ns=5573
 raw[15] hash=0xce967ce37e6eb384 {at=1 block=2 bound=2 inline=2 mem_Register=1 root=1 thread=6 unroll=4 wrap_edge=2} feasible=1 tlb_repair=0 roofline_ns=5310

@@ -53,7 +53,6 @@ const std::map<std::string, std::string> &known_failing() {
         {"gemm_f32__arm64_osx_metal__gpu_lanes", wrap_bounds},
         {"gemm_f32__arm64_osx_metal__bound_extents", wrap_bounds},
         {"gemm_f32__cuda_sm80__wrap_edge", wrap_bounds},
-        {"gemm_f32__cuda_sm80__gpu_lanes", wrap_bounds},
     };
     return cases;
 }

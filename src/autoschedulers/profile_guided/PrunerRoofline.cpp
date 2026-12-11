@@ -33,8 +33,9 @@ constexpr uint64_t kDefaultContractionTrips = 16;
 // Parallel tasks beyond this count are assumed to overlap their dispatch cost.
 constexpr double kMaxDispatchedTasks = 512.0;
 
-// Sums total baseline ALU operations across all stages and RDom domains of `node`. Pure function.
-uint64_t total_func_base_alu_ops(const FuncNode &node) {
+// Sums ALU operations, plus loads when `count_loads`, over every point of each stage's iteration
+// domain (pure dims times RDom) of `node`. Pure function.
+uint64_t total_func_ops(const FuncNode &node, bool count_loads) {
     if (node.stages.empty()) {
         return estimated_root_points_u64(node);
     }
@@ -55,8 +56,9 @@ uint64_t total_func_base_alu_ops(const FuncNode &node) {
                 rdom_pts, static_cast<uint64_t>((std::max)(int64_t{1}, r.extent_est)));
         }
         const uint64_t stage_pts = saturating_mul_u64(pure_pts, rdom_pts);
-        const uint64_t alu_per_pt = static_cast<uint64_t>((std::max)(int64_t{1}, st.ops.total_alu_ops()));
-        total = saturating_add_u64(total, saturating_mul_u64(stage_pts, alu_per_pt));
+        const int64_t ops = st.ops.total_alu_ops() + (count_loads ? st.ops.loads : 0);
+        const uint64_t ops_per_pt = static_cast<uint64_t>((std::max)(int64_t{1}, ops));
+        total = saturating_add_u64(total, saturating_mul_u64(stage_pts, ops_per_pt));
     }
     return (std::max)(uint64_t{1}, total);
 }
@@ -121,18 +123,27 @@ double compute_stage0_simd_penalty(const FuncNode &node,
     return vec_penalty;
 }
 
-// Zeroes `est_roofline_ns` on `ComputeInline` Funcs in `sg` and attributes their recomputed
-// FLOPs to their enclosing realized host in `*inlined_flops_into_host`; returns total inline FLOPs.
-double accumulate_inlined_host_flops(ScheduleTree &candidate,
-                                     const FuncGraphInfo &dag,
-                                     const TraceReport &trace,
-                                     const Subgraph &sg,
-                                     const SubgraphFootprintPlan &plan,
-                                     const HardwareProfile &hw,
-                                     bool is_gpu,
-                                     const CostModelParams &costs,
-                                     std::map<int, double> *inlined_flops_into_host) {
-    double total_inline_flops = 0.0;
+// Zeroes `est_roofline_ns` on `ComputeInline` Funcs in `sg` and adds the time to recompute each
+// one to its enclosing realized host in `*inlined_ns_into_host`; returns the total.
+//
+// An inlined Func is re-evaluated at every use: `recompute_rho` times per point, compounding
+// through chains of inlined Funcs. Each re-evaluation repeats its reads as well as its arithmetic,
+// so it is charged ALU ops plus loads at the measured stencil rate
+// (`sustained_alu_ops_per_ns`, calibrated in those units), not ALU ops at peak FP32. The reads
+// matter most for resampling chains such as image pyramids: a bilinear upsample is two loads and
+// three ops per point, re-evaluated 16 times per point of the level below for every inlined level.
+// (A realized Func's own reads are charged once, on the memory side of its Roofline.)
+double accumulate_inlined_host_ns(ScheduleTree &candidate,
+                                  const FuncGraphInfo &dag,
+                                  const TraceReport &trace,
+                                  const Subgraph &sg,
+                                  const SubgraphFootprintPlan &plan,
+                                  const HardwareProfile &hw,
+                                  bool is_gpu,
+                                  const CostModelParams &costs,
+                                  std::map<int, double> *inlined_ns_into_host) {
+    const double ops_per_ns = (std::max)(1.0, costs.sustained_alu_ops_per_ns);
+    double total_inline_ns = 0.0;
     for (int f_idx : sg.func_indices) {
         const FuncNode &node = dag.nodes[f_idx];
         FuncScheduleSpec *spec = find_spec(candidate, node);
@@ -147,14 +158,14 @@ double accumulate_inlined_host_flops(ScheduleTree &candidate,
                 exec_spec = hs;
             }
         }
-        const double base_ops = static_cast<double>(total_func_base_alu_ops(node));
+        const double work_ops = static_cast<double>(total_func_ops(node, /*count_loads=*/true));
         const double vec_penalty = compute_stage0_simd_penalty(
             node, *exec_spec, trace, hw, is_gpu, /*include_scatter_and_stride=*/false, costs);
-        const double inline_flops = base_ops * fp.recompute_rho * vec_penalty;
-        (*inlined_flops_into_host)[fp.root_host_idx] += inline_flops;
-        total_inline_flops += inline_flops;
+        const double inline_ns = work_ops * fp.recompute_rho * vec_penalty / ops_per_ns;
+        (*inlined_ns_into_host)[fp.root_host_idx] += inline_ns;
+        total_inline_ns += inline_ns;
     }
-    return total_inline_flops;
+    return total_inline_ns;
 }
 
 // Estimates external input buffer DRAM bytes read by a `ComputeRoot` stage `node` that has no
@@ -344,9 +355,10 @@ void evaluate_roofline_lower_bound(ScheduleTree &candidate,
         is_gpu ? static_cast<uint64_t>((std::max)(1, hw.gpu.compute_units)) :
                  static_cast<uint64_t>((std::max)(1, hw.core_topology.effective_threads()));
 
-    std::map<int, double> inlined_flops_into_host;
-    double total_effective_flops = accumulate_inlined_host_flops(
-        candidate, dag, trace, sg, plan, hw, is_gpu, costs, &inlined_flops_into_host);
+    std::map<int, double> inlined_ns_into_host;
+    const double total_inline_ns = accumulate_inlined_host_ns(
+        candidate, dag, trace, sg, plan, hw, is_gpu, costs, &inlined_ns_into_host);
+    double total_effective_flops = 0.0;
     double total_dram_bytes = 0.0;
     double total_imbalance_and_launch_ns = 0.0;
 
@@ -358,18 +370,18 @@ void evaluate_roofline_lower_bound(ScheduleTree &candidate,
         }
         const PerFuncFootprint &fp = plan.by_func.at(f_idx);
 
-        const double base_ops = static_cast<double>(total_func_base_alu_ops(node));
+        const double base_ops = static_cast<double>(total_func_ops(node, /*count_loads=*/false));
         const double vec_penalty = compute_stage0_simd_penalty(
             node, *spec, trace, hw, is_gpu, /*include_scatter_and_stride=*/true, costs);
         const double own_flops = base_ops * fp.recompute_rho * vec_penalty;
-        const double func_flops = own_flops + inlined_flops_into_host[f_idx];
+        // Funcs inlined into this one run inside its loops, on the compute side of its Roofline.
+        const double compute_ns = own_flops / peak_flops_per_ns + inlined_ns_into_host[f_idx];
 
         const double func_dram_bytes =
             (spec->placement == PlacementKind::ComputeRoot) ?
                 estimate_root_func_dram_bytes(f_idx, node, fp, candidate, dag, sg_set, is_gpu) :
                 0.0;
-        const double ideal_func_ns =
-            (std::max)(func_flops / peak_flops_per_ns, func_dram_bytes / dram_bytes_per_ns);
+        const double ideal_func_ns = (std::max)(compute_ns, func_dram_bytes / dram_bytes_per_ns);
         const double func_imbalance_ns =
             (spec->placement == PlacementKind::ComputeRoot) ?
                 estimate_root_imbalance_and_launch_ns(
@@ -383,7 +395,8 @@ void evaluate_roofline_lower_bound(ScheduleTree &candidate,
     }
 
     *roofline_ns_out =
-        (std::max)(total_effective_flops / peak_flops_per_ns, total_dram_bytes / dram_bytes_per_ns) +
+        (std::max)(total_effective_flops / peak_flops_per_ns + total_inline_ns,
+                   total_dram_bytes / dram_bytes_per_ns) +
         total_imbalance_and_launch_ns;
 }
 
