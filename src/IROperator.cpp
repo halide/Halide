@@ -1571,43 +1571,45 @@ Expr fast_log(const Expr &x) {
 
 namespace {
 
-// A vectorizable sine and cosine implementation. Based on syrah fast vector math
-// https://github.com/boulos/syrah/blob/master/src/include/syrah/FixedVectorMath.h#L55
+// A vectorizable sine and cosine implementation using 3-part pi reduction
+// and a degree-9 odd minimax polynomial in Horner form.
 Expr fast_sin_cos(const Expr &x_full, bool is_sin) {
-    const float two_over_pi = 0.636619746685028076171875f;
-    const float pi_over_two = 1.57079637050628662109375f;
-    Expr scaled = x_full * two_over_pi;
-    Expr k_real = floor(scaled);
-    Expr k = cast<int>(k_real);
-    Expr k_mod4 = k % 4;
-    Expr sin_usecos = is_sin ? ((k_mod4 == 1) || (k_mod4 == 3)) : ((k_mod4 == 0) || (k_mod4 == 2));
-    Expr flip_sign = is_sin ? (k_mod4 > 1) : ((k_mod4 == 1) || (k_mod4 == 2));
+    user_assert(x_full.type().element_of() == Float(32))
+        << "fast_sin and fast_cos only work for Float(32)";
 
-    // Reduce the angle modulo pi/2.
-    Expr x = x_full - k_real * pi_over_two;
+    const Type t = x_full.type();
+    const Type i_t = Int(32, t.lanes());
+    const Type u_t = UInt(32, t.lanes());
 
-    const float sin_c2 = -0.16666667163372039794921875f;
-    const float sin_c4 = 8.333347737789154052734375e-3;
-    const float sin_c6 = -1.9842604524455964565277099609375e-4;
-    const float sin_c8 = 2.760012648650445044040679931640625e-6;
-    const float sin_c10 = -2.50293279435709337121807038784027099609375e-8;
+    const float inv_pi = 0x1.45f306p-2f;
+    // Use strict_fma so Halide's Simplifier does not reassociate the 3-part split.
+    const float pi1 = -0x1.921fb6p+1f;
+    const float pi2 =  0x1.777a5cp-24f;
+    const float pi3 =  0x1.ee59dap-49f;
 
-    const float cos_c2 = -0.5f;
-    const float cos_c4 = 4.166664183139801025390625e-2;
-    const float cos_c6 = -1.388833043165504932403564453125e-3;
-    const float cos_c8 = 2.47562347794882953166961669921875e-5;
-    const float cos_c10 = -2.59630184018533327616751194000244140625e-7;
+    Expr ax = is_sin ? x_full : abs(x_full);
+    Expr k_real = is_sin ? round(ax * inv_pi) : round(ax * inv_pi + 0.5f);
+    Expr n = is_sin ? k_real : (k_real - 0.5f);
 
-    Expr outside = select(sin_usecos, 1, x);
-    Expr c2 = select(sin_usecos, cos_c2, sin_c2);
-    Expr c4 = select(sin_usecos, cos_c4, sin_c4);
-    Expr c6 = select(sin_usecos, cos_c6, sin_c6);
-    Expr c8 = select(sin_usecos, cos_c8, sin_c8);
-    Expr c10 = select(sin_usecos, cos_c10, sin_c10);
+    Expr r = fma(n, pi1, ax);
+    r = fma(n, pi2, r);
+    r = fma(n, pi3, r);
+    Expr z = r * r;
 
-    Expr x2 = x * x;
-    Expr tri_func = outside * (x2 * (x2 * (x2 * (x2 * (x2 * c10 + c8) + c6) + c4) + c2) + 1);
-    return select(flip_sign, -tri_func, tri_func);
+    const float c1 = -0x1.555548p-3f;
+    const float c2 =  0x1.110e6ap-7f;
+    const float c3 = -0x1.9f5ff4p-13f;
+    const float c4 =  0x1.5cf934p-19f;
+
+    Expr poly = ((c4 * z + c3) * z + c2) * z + c1;
+    Expr y = r + (r * z) * poly;
+
+    Expr parity = cast(u_t, cast(i_t, k_real)) << 31;
+    Expr res = reinterpret(t, reinterpret(u_t, y) ^ parity);
+    if (is_sin) {
+        res = select(x_full == 0.0f, x_full, res);
+    }
+    return common_subexpression_elimination(res);
 }
 
 }  // namespace
