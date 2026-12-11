@@ -103,6 +103,8 @@ PGAS_TEST(tactics_config_json_overrides) {
             "beam_min_width": 4,
             "beam_max_width": 10,
             "beam_max_expansions": 64,
+            "beam_depth0_share": 0.7,
+            "beam_large_dag_nodes": 48,
             "beam_depth1_rounds_per_tactic": 6,
             "beam_depth2_rounds_per_tactic": 3,
             "gpu_inline_small_alu_ops": 12,
@@ -121,6 +123,8 @@ PGAS_TEST(tactics_config_json_overrides) {
     PGAS_CHECK(tcfg.tactics.beam_min_width == 4);
     PGAS_CHECK(tcfg.tactics.beam_max_width == 10);
     PGAS_CHECK(tcfg.tactics.beam_max_expansions == 64);
+    PGAS_CHECK(std::abs(tcfg.tactics.beam_depth0_share - 0.7) < 1e-9);
+    PGAS_CHECK(tcfg.tactics.beam_large_dag_nodes == 48);
     PGAS_CHECK(tcfg.tactics.beam_depth1_rounds_per_tactic == 6);
     PGAS_CHECK(tcfg.tactics.beam_depth2_rounds_per_tactic == 3);
     PGAS_CHECK(tcfg.tactics.gpu_inline_small_alu_ops == 12);

@@ -307,11 +307,9 @@ std::vector<ScheduleTree> build_canonical_tactical_seeds(const FuncGraphInfo &da
     };
 
     push_seed(baseline);
-    {
-        ScheduleTree recomp = baseline;
-        inline_cheaper_to_recompute(recomp, dag);
-        push_seed(std::move(recomp));
-    }
+    ScheduleTree recomp = baseline;
+    inline_cheaper_to_recompute(recomp, dag);
+    push_seed(recomp);
 
     std::vector<int> root_indices = sg.root_cut_func_indices;
     if (root_indices.empty() && !sg.func_indices.empty()) {
@@ -363,6 +361,19 @@ std::vector<ScheduleTree> build_canonical_tactical_seeds(const FuncGraphInfo &da
             push_seed(std::move(cand));
         };
 
+        if (ch.has_multi_pure_dims && !ty_factors.empty()) {
+            const int64_t outer_c =
+                rep_node.root_bounds.size() >= 3 ? (std::max<int64_t>)(1, rep_node.root_bounds[2].extent_est) : 1;
+            int perm_ty = ty_factors.front();
+            if (outer_c <= 4) {
+                const int eff_thr = (std::max)(1, hw.core_topology.effective_threads());
+                const int waves = (std::max)(1, tuning.tactics.cpu_wave_tasks_per_thread);
+                perm_ty = static_cast<int>(
+                    std::clamp<int64_t>((ch.rep_ext_y + eff_thr * waves - 1) / (eff_thr * waves), 8,
+                                        (std::max)(8, tuning.tactics.max_tile_y_factor / 2)));
+            }
+            make_cpu_root(0, perm_ty, true);
+        }
         for (int ty : ty_factors) {
             make_cpu_root(0, ty, false);
         }
@@ -383,9 +394,6 @@ std::vector<ScheduleTree> build_canonical_tactical_seeds(const FuncGraphInfo &da
         if (ch.rep_ext_x >= l1_tx * 2 && ch.rep_ext_y >= 16) {
             make_cpu_root(l1_tx, 8, ch.has_multi_pure_dims);
             make_cpu_root(l1_tx, 16, ch.has_multi_pure_dims);
-        }
-        if (ch.has_multi_pure_dims && !ty_factors.empty()) {
-            make_cpu_root(0, ty_factors.front(), true);
         }
     } else {
         const int warp = (std::max)(16, hw_model.caps.warp_width);
@@ -482,10 +490,13 @@ std::vector<ScheduleTree> enumerate_subgraph_candidates(const FuncGraphInfo &dag
             .with_baseline(&baseline)
             .with_subgraph(subgraph_id);
     const TacticsConfig &ttune = tuning.tactics;
+    const bool large_dag = static_cast<int>(dag.nodes.size()) >= ttune.beam_large_dag_nodes;
     TacticalBeamConfig beam_cfg;
-    beam_cfg.max_depth = ttune.beam_max_depth;
+    beam_cfg.max_depth = large_dag ? 1 : ttune.beam_max_depth;
     beam_cfg.beam_width = (std::max)(ttune.beam_min_width, std::min(ttune.beam_max_width, pool_cap / 3));
-    beam_cfg.max_expansions = (std::min)(ttune.beam_max_expansions, (std::max)(ttune.beam_min_expansions, pool_cap * 2));
+    beam_cfg.max_expansions =
+        (std::min)(ttune.beam_max_expansions, (std::max)(ttune.beam_min_expansions, pool_cap * 2));
+    beam_cfg.depth0_share = ttune.beam_depth0_share;
     beam_cfg.depth1_rounds_per_tactic = ttune.beam_depth1_rounds_per_tactic;
     beam_cfg.depth2_rounds_per_tactic = ttune.beam_depth2_rounds_per_tactic;
     beam_cfg.subgraph_id = subgraph_id;

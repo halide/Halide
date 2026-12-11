@@ -157,7 +157,7 @@ gemm_out
 gemm_prod
     .compute_root();
 
-== phase2 subgraph 0 raw=79 ==
+== phase2 subgraph 0 raw=85 ==
 raw[0] hash=0xe53e87e5fb83947f {inline=2 par=3 root=2 vec=3} feasible=1 tlb_repair=0 roofline_ns=8.238e+05
 raw[1] hash=0xf1ff9dd2ca6a8023 {inline=2 par=3 root=2 vec=3} feasible=1 tlb_repair=0 roofline_ns=8.982e+05
 raw[2] hash=0x008a28356fe21a8b {inline=2 par=3 root=2 vec=3} feasible=1 tlb_repair=0 roofline_ns=8.406e+05
@@ -226,19 +226,25 @@ raw[64] hash=0xa6ab2a11f187135f {inline=2 par=3 root=2 vec=3 wrap_edge=1} feasib
 raw[65] hash=0xd1ea44b52bcf5e9e {fuse=2 inline=2 par=3 root=2 vec=3 wrap_edge=1} feasible=0 tlb_repair=0 roofline_ns=7.74e+05 reject=Rule 1 (CPU L1D cap): root loop 'gemm_prod' tile (64x48) working set 266496 B > L1D budget (159872 B)
 raw[66] hash=0xf037ef381f4e58bd {fuse=2 inline=2 par=3 root=2 vec=3} feasible=0 tlb_repair=0 roofline_ns=1.439e+06 reject=Rule 1 (CPU L1D cap): root loop 'gemm_prod' tile (64x48) working set 266496 B > L1D budget (159872 B)
 raw[67] hash=0x731705a72f3e047c {hoist=1 inline=2 par=1 root=1 store_at=1 unroll=1 vec=3} feasible=1 tlb_repair=0 roofline_ns=6.394e+05
-raw[68] hash=0xea15ff179fefa204 {hoist=1 inline=2 par=1 root=1 store_at=1 vec=3} feasible=1 tlb_repair=0 roofline_ns=9.783e+05
-raw[69] hash=0xc2d2eb0155cf8fec {inline=2 par=3 root=2 unroll=3 vec=3 wrap_edge=1} feasible=0 tlb_repair=0 roofline_ns=4.794e+05 reject=Rule 1 (CPU L1D cap): root loop 'gemm_prod' tile (48x32) working set 200896 B > L1D budget (159872 B)
-raw[70] hash=0x735ca4b32175be39 {fuse=1 inline=2 par=3 root=2 unroll=3 vec=3} feasible=0 tlb_repair=0 roofline_ns=6.744e+05 reject=Rule 1 (CPU L1D cap): root loop 'gemm_prod' tile (48x32) working set 200896 B > L1D budget (159872 B)
-raw[71] hash=0xc946eabe0ba435e2 {fuse=2 inline=2 par=3 root=2 vec=3 wrap_edge=1} feasible=0 tlb_repair=0 roofline_ns=7.74e+05 reject=Rule 1 (CPU L1D cap): root loop 'gemm_prod' tile (64x48) working set 266496 B > L1D budget (159872 B)
-raw[72] hash=0xbf2368d7c90579e2 {fuse=1 inline=2 par=3 root=2 vec=3 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=4.587e+05
-raw[73] hash=0xa961d48f5f772a24 {fuse=3 inline=2 par=3 root=2 vec=3} feasible=0 tlb_repair=0 roofline_ns=1.423e+06 reject=Rule 1 (CPU L1D cap): root loop 'gemm_prod' tile (64x48) working set 266496 B > L1D budget (159872 B)
-raw[74] hash=0xa1e20899e9b80668 {fuse=1 hoist=1 inline=2 par=1 root=1 store_at=1 vec=3} feasible=1 tlb_repair=0 roofline_ns=1.498e+06
-raw[75] hash=0xba916d4a05856c86 {at=1 inline=2 mem_Stack=1 par=1 root=1 vec=3} feasible=1 tlb_repair=0 roofline_ns=2.994e+06
-raw[76] hash=0x9169ff2a99d41270 {fuse=1 hoist=1 inline=2 par=1 root=1 store_at=1 vec=3} feasible=1 tlb_repair=0 roofline_ns=2.113e+06
-raw[77] hash=0xf8abd8a009c52235 {hoist=1 inline=2 par=1 root=1 store_at=1 vec=3} feasible=1 tlb_repair=0 roofline_ns=2.994e+06
-raw[78] hash=0xbbcb96460c5381ad {fuse=2 inline=2 par=3 root=2 vec=3 wrap_edge=1} feasible=0 tlb_repair=0 roofline_ns=5.843e+05 reject=Rule 1 (CPU L1D cap): root loop 'gemm_prod' tile (64x48) working set 266496 B > L1D budget (159872 B)
-ranked=24 unique=79 feasible=54 soft_fallback=0
-reject_histogram Rule 1 (CPU L1D cap)=25
+raw[68] hash=0xf7e830f1d53b66f8 {at=1 fuse=1 hoist=1 inline=2 par=1 root=1 vec=3} feasible=1 tlb_repair=0 roofline_ns=1.075e+06
+raw[69] hash=0xea15ff179fefa204 {hoist=1 inline=2 par=1 root=1 store_at=1 vec=3} feasible=1 tlb_repair=0 roofline_ns=9.783e+05
+raw[70] hash=0xc2d2eb0155cf8fec {inline=2 par=3 root=2 unroll=3 vec=3 wrap_edge=1} feasible=0 tlb_repair=0 roofline_ns=4.794e+05 reject=Rule 1 (CPU L1D cap): root loop 'gemm_prod' tile (48x32) working set 200896 B > L1D budget (159872 B)
+raw[71] hash=0x735ca4b32175be39 {fuse=1 inline=2 par=3 root=2 unroll=3 vec=3} feasible=0 tlb_repair=0 roofline_ns=6.744e+05 reject=Rule 1 (CPU L1D cap): root loop 'gemm_prod' tile (48x32) working set 200896 B > L1D budget (159872 B)
+raw[72] hash=0x49c61ae6331cb28f {inline=2 par=3 root=2 vec=3} feasible=1 tlb_repair=0 roofline_ns=8.544e+05
+raw[73] hash=0xc946eabe0ba435e2 {fuse=2 inline=2 par=3 root=2 vec=3 wrap_edge=1} feasible=0 tlb_repair=0 roofline_ns=7.74e+05 reject=Rule 1 (CPU L1D cap): root loop 'gemm_prod' tile (64x48) working set 266496 B > L1D budget (159872 B)
+raw[74] hash=0xbf2368d7c90579e2 {fuse=1 inline=2 par=3 root=2 vec=3 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=4.587e+05
+raw[75] hash=0xa961d48f5f772a24 {fuse=3 inline=2 par=3 root=2 vec=3} feasible=0 tlb_repair=0 roofline_ns=1.423e+06 reject=Rule 1 (CPU L1D cap): root loop 'gemm_prod' tile (64x48) working set 266496 B > L1D budget (159872 B)
+raw[76] hash=0xa1e20899e9b80668 {fuse=1 hoist=1 inline=2 par=1 root=1 store_at=1 vec=3} feasible=1 tlb_repair=0 roofline_ns=1.498e+06
+raw[77] hash=0xba916d4a05856c86 {at=1 inline=2 mem_Stack=1 par=1 root=1 vec=3} feasible=1 tlb_repair=0 roofline_ns=2.994e+06
+raw[78] hash=0x9169ff2a99d41270 {fuse=1 hoist=1 inline=2 par=1 root=1 store_at=1 vec=3} feasible=1 tlb_repair=0 roofline_ns=2.113e+06
+raw[79] hash=0xf8abd8a009c52235 {hoist=1 inline=2 par=1 root=1 store_at=1 vec=3} feasible=1 tlb_repair=0 roofline_ns=2.994e+06
+raw[80] hash=0xf5036f770a86a00c {inline=2 par=3 root=2 unroll=3 vec=3 wrap_edge=1} feasible=0 tlb_repair=0 roofline_ns=4.488e+05 reject=Rule 1 (CPU L1D cap): root loop 'gemm_prod' tile (48x32) working set 200896 B > L1D budget (159872 B)
+raw[81] hash=0xbbcb96460c5381ad {fuse=2 inline=2 par=3 root=2 vec=3 wrap_edge=1} feasible=0 tlb_repair=0 roofline_ns=5.843e+05 reject=Rule 1 (CPU L1D cap): root loop 'gemm_prod' tile (64x48) working set 266496 B > L1D budget (159872 B)
+raw[82] hash=0x6fa0fe984e68444d {fuse=2 inline=2 par=3 root=2 vec=3 wrap_edge=1} feasible=0 tlb_repair=0 roofline_ns=5.537e+05 reject=Rule 1 (CPU L1D cap): root loop 'gemm_prod' tile (64x48) working set 266496 B > L1D budget (159872 B)
+raw[83] hash=0xd5f18ffe356b90f3 {fuse=1 hoist=1 inline=2 par=1 root=1 store_at=1 vec=3} feasible=1 tlb_repair=0 roofline_ns=1.075e+06
+raw[84] hash=0x19fef38957cdc6ed {at=1 fuse=1 inline=2 par=1 root=1 vec=3} feasible=1 tlb_repair=0 roofline_ns=1.075e+06
+ranked=24 unique=85 feasible=58 soft_fallback=0
+reject_histogram Rule 1 (CPU L1D cap)=27
 archetypes=[cpu_tile_fused_2d,cpu_tile_fused_2d+reg2d,cpu_sliding_window+reg2d,cpu_sliding_window,cpu_conservative_root,cpu_conservative_root,cpu_conservative_root,cpu_conservative_root,cpu_conservative_root,cpu_conservative_root,cpu_conservative_root,cpu_conservative_root,cpu_conservative_root,cpu_tile_fused_2d,cpu_tile_fused_2d,cpu_tile_fused_2d+reg2d,cpu_tile_fused_2d+reg2d,cpu_tile_fused_2d+reg2d,cpu_conservative_root,cpu_tile_fused_2d,cpu_sliding_window,cpu_tile_fused_2d,cpu_conservative_root,cpu_conservative_root]
 ranked[0] hash=0x0a803be2e05c2fdd {at=1 inline=2 par=1 root=1 vec=3} roofline_ns=7.266e+05
 ranked[1] hash=0x11c93491d9b2fe3b {at=1 inline=2 par=1 root=1 unroll=1 vec=3} roofline_ns=6.394e+05

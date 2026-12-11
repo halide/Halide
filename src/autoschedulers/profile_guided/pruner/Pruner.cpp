@@ -164,6 +164,7 @@ struct SubgraphPlacementSummary {
     int num_gpu_shared = 0;
     int num_shared_in = 0;
     int num_async_in = 0;
+    bool has_reg_in = false;
     int max_reg_unroll = 1;
     bool has_rfactor = false;
     bool has_atomic = false;
@@ -180,11 +181,14 @@ struct SubgraphPlacementSummary {
 // Maps subgraph placement counts into a coarse strategy archetype name before RDom/fusion suffixes.
 std::string classify_base_coarse_archetype(const SubgraphPlacementSummary &s, bool is_gpu) {
     if (is_gpu) {
-        if (s.num_gpu_shared > 0) {
-            return "gpu_shared_fused";
-        }
         if (s.num_internal_root > 0) {
             return "gpu_multi_kernel";
+        }
+        if (s.num_gpu_shared == 1) {
+            return "gpu_shared_hub_fused";
+        }
+        if (s.num_gpu_shared > 1) {
+            return "gpu_shared_fused";
         }
         if (s.num_tile_2d + s.num_strip_1d + s.num_sliding_window > 0) {
             return "gpu_local_fused";
@@ -248,6 +252,9 @@ DiversitySignature compute_diversity_signature(const ScheduleTree &candidate,
                 ++summary.num_shared_in;
                 if (vn.memory_type == MemoryType::GPUSharedAsync) {
                     ++summary.num_async_in;
+                }
+                if (vn.stage_loads_in_registers) {
+                    summary.has_reg_in = true;
                 }
                 if (!vn.compute_with_peer_func.empty()) {
                     summary.has_compute_with = true;
@@ -340,6 +347,8 @@ DiversitySignature compute_diversity_signature(const ScheduleTree &candidate,
     if (!is_all_root) {
         if (summary.num_async_in > 0) {
             coarse += "+cp_async";
+        } else if (summary.has_reg_in) {
+            coarse += "+reg_in";
         } else if (summary.num_shared_in > 0) {
             coarse += "+sh_in";
         }

@@ -51,12 +51,18 @@ std::vector<ScheduleMove> expand_tactical_beam(const TacticalContext &ctx,
     int expansions = 0;
 
     for (int depth = 0; depth < cfg.max_depth && !frontier.empty() && expansions < cfg.max_expansions; ++depth) {
-        // Reserve a fair share of `max_expansions` for each depth so depth-1 fanout across
-        // canonical seeds cannot starve depth-2+ multi-step tactic chaining (e.g.
+        // Reserve a configurable share (`depth0_share`) for depth 0 so all canonical seeds get
+        // primary tactics while preserving budget for depth-2+ multi-step tactic chaining (e.g.
         // `SubgraphFusionLattice + DoubleStageRegister` or `BlockRegisterAccumulator + AsyncSharedCopy`).
         const int remaining_depths = cfg.max_depth - depth;
-        const int depth_limit =
-            expansions + (std::max)(1, (cfg.max_expansions - expansions) / remaining_depths);
+        const int remaining_budget = cfg.max_expansions - expansions;
+        const int depth_budget =
+            (remaining_depths <= 1) ?
+                remaining_budget :
+            (depth == 0) ?
+                (std::max)(1, static_cast<int>(std::lround(remaining_budget * std::clamp(cfg.depth0_share, 0.1, 1.0)))) :
+                (std::max)(1, remaining_budget / remaining_depths);
+        const int depth_limit = expansions + (std::min)(remaining_budget, depth_budget);
 
         // Propose moves for every parent in `frontier` and interleave round-robin across parents
         // so early seeds cannot starve later canonical seeds (e.g. smaller GPU blocks or 2D tiles)

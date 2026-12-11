@@ -363,10 +363,12 @@ struct TacticsConfig {
     int cpu_guard_max_subgraphs = 2;
     int cpu_guard_max_nodes = 10;
     int beam_max_depth = 2;
-    int beam_min_width = 6;
-    int beam_max_width = 12;
-    int beam_min_expansions = 48;
-    int beam_max_expansions = 128;
+    int beam_min_width = 12;
+    int beam_max_width = 16;
+    int beam_min_expansions = 64;
+    int beam_max_expansions = 160;
+    double beam_depth0_share = 0.65;
+    int beam_large_dag_nodes = 64;
     int beam_depth1_rounds_per_tactic = 12;
     int beam_depth2_rounds_per_tactic = 2;
 

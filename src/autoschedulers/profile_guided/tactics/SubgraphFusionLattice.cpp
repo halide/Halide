@@ -50,9 +50,33 @@ bool is_sparse_work_reducing_producer(const FuncGraphInfo &dag,
                               static_cast<double>((std::max<int64_t>)(1, node.estimated_root_points));
 }
 
+bool all_in_subgraph_edges_pointwise(const FuncGraphInfo &dag,
+                                     const FuncNode &producer,
+                                     const std::set<int> &sg_set) {
+    bool any = false;
+    for (const std::string &cname : producer.consumers) {
+        const FuncNode *cnode = dag.find_node(cname);
+        if (!cnode || sg_set.count(cnode->topo_index) == 0) {
+            continue;
+        }
+        for (const EdgeFootprint &ef : cnode->incoming_edges) {
+            if (ef.producer_name != producer.name) {
+                continue;
+            }
+            any = true;
+            if (!ef.is_pointwise) {
+                return false;
+            }
+        }
+    }
+    return any;
+}
+
 bool should_inline_in_lattice(const FuncGraphInfo &dag,
+                              const ScheduleTree &cand,
                               const FuncNode &node,
                               const std::vector<std::pair<int, int>> &read_sites,
+                              const std::set<int> &sg_set,
                               const HardwareModel &hw_model,
                               const TuningConfig &tuning,
                               bool allow_inline,
@@ -75,6 +99,20 @@ bool should_inline_in_lattice(const FuncGraphInfo &dag,
     if (any_outgoing_edge_has_gather(dag, node)) {
         return false;
     }
+    // Avoid inlining a stage that performs an incoming data-dependent gather (e.g. a LUT lookup
+    // like `equalize(x, y) = cdf(...)`) into a higher-rank broadcast consumer (`output(x, y, c)`),
+    // which would repeat the indirect gather across every broadcast slice.
+    const bool has_incoming_gather = std::any_of(
+        node.incoming_edges.begin(), node.incoming_edges.end(),
+        [](const EdgeFootprint &ef) { return ef.has_data_dependent_gather; });
+    if (has_incoming_gather) {
+        for (const std::string &cname : node.consumers) {
+            if (const FuncNode *cn = dag.find_node(cname);
+                cn != nullptr && cn->root_bounds.size() > node.root_bounds.size()) {
+                return false;
+            }
+        }
+    }
     if (!allow_inline) {
         if (hw_model.caps.is_gpu &&
             is_pure_input_boundary_wrapper(dag, node, alu, (std::max)(24, gtune.max_inlined_ast_ops / 2))) {
@@ -91,20 +129,44 @@ bool should_inline_in_lattice(const FuncGraphInfo &dag,
     const int64_t stencil_area =
         max_outgoing_stencil_span(dag, node, 0) * max_outgoing_stencil_span(dag, node, 1);
     if (preserve_gpu_hubs && hw_model.caps.is_gpu && node.consumers.size() >= 2 &&
-        (stencil_area > 1 || alu >= ttune.gpu_inline_small_alu_ops / 2)) {
+        (stencil_area > 1 ||
+         (read_sites.size() == 1 && alu >= ttune.gpu_inline_small_alu_ops / 2))) {
         return false;
     }
     const bool pw = all_outgoing_edges_pointwise(dag, node);
-    if (read_sites.size() == 1 && pw && alu <= gtune.max_inlined_ast_ops) {
+    const int pw_max_fanout = hw_model.caps.is_gpu ? gtune.inline_max_fanout : 1;
+    if (static_cast<int>(read_sites.size()) <= pw_max_fanout && pw &&
+        alu <= gtune.max_inlined_ast_ops) {
         return true;
     }
     const int64_t small_alu_cap = hw_model.caps.is_gpu ?
                                       (std::max<int64_t>)(ttune.gpu_inline_small_alu_ops,
                                                           gtune.inline_small_alu_ops) :
                                       gtune.inline_small_alu_ops;
-    if (alu <= small_alu_cap &&
-        static_cast<int>(read_sites.size()) <= gtune.inline_max_fanout) {
-        return true;
+    const bool in_sg_pw = all_in_subgraph_edges_pointwise(dag, node, sg_set);
+    const int64_t eff_alu_cap =
+        ((stencil_area <= 1 || in_sg_pw) && num_func_stages(node) == 1) ?
+            (std::max<int64_t>)(small_alu_cap, gtune.max_inlined_ast_ops / 3) :
+            small_alu_cap;
+    if (alu <= eff_alu_cap) {
+        int eff_fanout = static_cast<int>(read_sites.size());
+        if (eff_fanout > gtune.inline_max_fanout) {
+            // Multiple read sites attached to the same realized root host (e.g. `output` and
+            // `equalize` fused into `output`) do not add extra root-level evaluations.
+            const std::vector<int> sinks = resolve_group_sinks(dag, cand);
+            std::set<int> distinct_hosts;
+            for (const auto &[c_idx, _] : read_sites) {
+                const int h = (c_idx >= 0 && static_cast<size_t>(c_idx) < sinks.size() &&
+                               sinks[static_cast<size_t>(c_idx)] >= 0) ?
+                                  sinks[static_cast<size_t>(c_idx)] :
+                                  c_idx;
+                distinct_hosts.insert(h);
+            }
+            eff_fanout = static_cast<int>(distinct_hosts.size());
+        }
+        if (eff_fanout <= gtune.inline_max_fanout) {
+            return true;
+        }
     }
     if (node.prefer_inline) {
         return true;
@@ -210,7 +272,7 @@ bool sweep_subgraph_lattice(const TacticalContext &ctx,
         // `read_sites` separation for multi-branch hubs).
         const bool fuse_sink_tail_hub = (!is_gpu && keep_high_fanout_root && is_shared_hub && only_direct_sink);
         if (!fuse_sink_tail_hub &&
-            should_inline_in_lattice(ctx.dag, node, read_sites, ctx.hw_model, ctx.tuning,
+            should_inline_in_lattice(ctx.dag, cand, node, read_sites, sg_set, ctx.hw_model, ctx.tuning,
                                      allow_inline, preserve_gpu_hubs)) {
             if (spec.placement != PlacementKind::ComputeInline && inline_func(cand, ctx.dag, idx)) {
                 changed = true;
@@ -221,9 +283,12 @@ bool sweep_subgraph_lattice(const TacticalContext &ctx,
         // Under `keep_high_fanout_root`, multi-consumer hubs (`consumers >= 2`) act as root
         // firewalls, so single-consumer 1-stage helpers up to `max_inlined_ast_ops` can be safely
         // inlined between hubs without exponential blowup (keeping multi-tap tail stages fused).
+        const bool has_inc_gather = std::any_of(
+            node.incoming_edges.begin(), node.incoming_edges.end(),
+            [](const EdgeFootprint &ef) { return ef.has_data_dependent_gather; });
         if (!is_gpu && keep_high_fanout_root && allow_inline &&
             can_inline_func(node) && num_func_stages(node) == 1 && node.consumers.size() == 1 &&
-            !any_outgoing_edge_has_gather(ctx.dag, node) &&
+            !any_outgoing_edge_has_gather(ctx.dag, node) && !has_inc_gather &&
             total_node_alu_ops(node) <= ctx.tuning.grammar.max_inlined_ast_ops) {
             const int64_t sy = max_outgoing_stencil_span(ctx.dag, node, 1);
             if (sy <= 2 || node.consumers[0] != ctx.dag.nodes[static_cast<size_t>(sg.func_indices.back())].name) {
@@ -345,6 +410,7 @@ bool sweep_subgraph_lattice(const TacticalContext &ctx,
                         attach_compute_at(cand, ctx.dag, idx, hnode.name, inner_var, MemoryType::Register,
                                           /*hoist_storage=*/false)) {
                         FuncScheduleSpec &ps = cand.funcs[static_cast<size_t>(idx)];
+                        ps.bound_extents.clear();
                         const std::vector<std::string> pargs = get_pure_storage_args(node);
                         for (size_t d = 0; d < pargs.size() && d < tbox.size(); ++d) {
                             if (tbox[d] >= 1 && tbox[d] <= ttune.max_register_bound_extent) {
@@ -537,13 +603,27 @@ public:
             };
 
             if (is_gpu) {
-                try_variant(DominanceLatticeLevel::OuterTileComputeAt, /*allow_inl=*/false,
-                            "fused subgraph producers into liveness-packed GPUShared tiles without stencil inlining");
+                bool has_gpu_hubs = false;
+                for (int fi : sg.func_indices) {
+                    if (fi >= 0 && static_cast<size_t>(fi) < ctx.dag.nodes.size() &&
+                        ctx.dag.nodes[static_cast<size_t>(fi)].consumers.size() >= 2) {
+                        has_gpu_hubs = true;
+                        break;
+                    }
+                }
+                if (!has_gpu_hubs ||
+                    static_cast<int>(sg.func_indices.size()) <=
+                        ctx.tuning.tactics.non_inlined_lattice_max_nodes) {
+                    try_variant(DominanceLatticeLevel::OuterTileComputeAt, /*allow_inl=*/false,
+                                "fused subgraph producers into liveness-packed GPUShared tiles without stencil inlining");
+                }
                 try_variant(DominanceLatticeLevel::OuterTileComputeAt, /*allow_inl=*/true,
                             "fused subgraph producers into liveness-packed GPUShared tiles and inlined pointwise helpers");
-                try_variant(DominanceLatticeLevel::OuterTileComputeAt, /*allow_inl=*/true,
-                            "fused multi-consumer GPU stencil hubs into GPUShared/Register while inlining single-consumer helpers",
-                            /*keep_high_fanout=*/false, /*preserve_gpu_hubs=*/true);
+                if (has_gpu_hubs) {
+                    try_variant(DominanceLatticeLevel::OuterTileComputeAt, /*allow_inl=*/true,
+                                "fused multi-consumer GPU stencil hubs into GPUShared/Register while inlining single-consumer helpers",
+                                /*keep_high_fanout=*/false, /*preserve_gpu_hubs=*/true);
+                }
             } else {
                 try_variant(DominanceLatticeLevel::SlidingRing, /*allow_inl=*/true,
                             "fused subgraph producers into L1/L2 sliding-window rings and inlined cheap helpers");

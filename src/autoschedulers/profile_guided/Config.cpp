@@ -252,6 +252,8 @@ void visit(TacticsConfig &c, V &&v) {
     v("beam_max_width", c.beam_max_width, 1);
     v("beam_min_expansions", c.beam_min_expansions, 1);
     v("beam_max_expansions", c.beam_max_expansions, 1);
+    v("beam_depth0_share", c.beam_depth0_share, Positive{});
+    v("beam_large_dag_nodes", c.beam_large_dag_nodes, 1);
     v("beam_depth1_rounds_per_tactic", c.beam_depth1_rounds_per_tactic, 1);
     v("beam_depth2_rounds_per_tactic", c.beam_depth2_rounds_per_tactic, 1);
     v("gpu_inline_small_alu_ops", c.gpu_inline_small_alu_ops, 1);
