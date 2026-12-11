@@ -845,6 +845,7 @@ RUNTIME_CPP_COMPONENTS = \
   android_host_cpu_count \
   android_io \
   arm_cpu_features \
+  arm_spin_pause \
   cache \
   can_use_target \
   cuda \
@@ -917,6 +918,7 @@ RUNTIME_CPP_COMPONENTS = \
   qurt_yield \
   riscv_cpu_features \
   runtime_api \
+  spin_pause \
   timer_profiler \
   to_string \
   trace_helper \
@@ -941,6 +943,7 @@ RUNTIME_CPP_COMPONENTS = \
   windows_yield \
   write_debug_image \
   x86_cpu_features \
+  x86_spin_pause \
 # keep-sorted end
 
 # keep-sorted start skip_lines=1

@@ -223,6 +223,7 @@ WEAK_INLINE void *halide_internal_aligned_alloc(size_t alignment, size_t size);
 WEAK_INLINE void halide_internal_aligned_free(void *ptr);
 
 void halide_thread_yield();
+void halide_spin_pause();
 
 }  // extern "C"
 
