@@ -74,30 +74,36 @@ def test_simple(callable_factory):
         assert b_out[1, 0] == float_in + offset + 123
         assert b_out[1, 1] == float_in + offset + 123
 
+    def _call(fn, *args, **kwargs):
+        # Zero the output first, so that what the previous call left behind
+        # cannot pass for this call's result.
+        b_out.fill(0)
+        fn(*args, **kwargs)
+
     generator_params = {}
     simple = callable_factory(target, generator_params)
 
     # ----------- Positional arguments
-    simple(b_in, float_in, b_out)
+    _call(simple, b_in, float_in, b_out)
     _check()
 
     # ----------- Keyword arguments
     # Natural order
-    simple(buffer_input=b_in, float_arg=float_in, simple_output=b_out)
+    _call(simple, buffer_input=b_in, float_arg=float_in, simple_output=b_out)
     _check()
 
     # Weird order
-    simple(float_arg=float_in, simple_output=b_out, buffer_input=b_in)
+    _call(simple, float_arg=float_in, simple_output=b_out, buffer_input=b_in)
     _check()
 
     # ----------- Positional + Keywords
 
     # Natural order
-    simple(b_in, simple_output=b_out, float_arg=float_in)
+    _call(simple, b_in, simple_output=b_out, float_arg=float_in)
     _check()
 
     # Weird order
-    simple(b_in, float_in, simple_output=b_out)
+    _call(simple, b_in, float_in, simple_output=b_out)
     _check()
 
     # ----------- Above set again, w/ additional GeneratorParam mixed in
@@ -105,7 +111,7 @@ def test_simple(callable_factory):
 
     generator_params = {"offset": str(k)}
     simple_42 = callable_factory(target, generator_params)
-    simple_42(b_in, float_in, b_out)
+    _call(simple_42, b_in, float_in, b_out)
     _check(k)
 
     # ----------- Test various failure modes

@@ -207,9 +207,11 @@ public:
         // flush results back to host, otherwise the output buffer will contain
         // random garbage. (We need a better solution for this,
         // see https://github.com/halide/Halide/issues/6868)
-        for (size_t i = 0; i < args.size(); i++) {
-            const auto &c_arg = c_args[i + 1];  // c_args[0] is the JITUserContext
-            const size_t slot = i + 1;
+        //
+        // An output buffer can be named by keyword or passed positionally,
+        // so every argument slot is checked here.
+        for (size_t slot = 1; slot < argc; slot++) {
+            const auto &c_arg = c_args[slot];  // c_args[0] is the JITUserContext
             if (c_arg.kind == Argument::OutputBuffer) {
                 auto *buf = (halide_buffer_t *)argv[slot];
                 if (buf->device_dirty()) {
