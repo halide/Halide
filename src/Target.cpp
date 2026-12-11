@@ -347,9 +347,26 @@ Target calculate_host_target() {
         << ", " << detection.leaf1.edx
         << std::dec << "\n";
 
-    initial_features.insert(initial_features.end(), ops.features.begin(), ops.features.end());
     processor = static_cast<Target::Processor>(detection.processor);
     vector_bits = detection.vector_bits;
+
+    for (Target::Feature f : ops.features) {
+        // LLVM handles AVX-512 / AVX10 (EVEX and opmask registers) poorly in
+        // 32-bit mode, so don't use them for a 32-bit host.
+        const bool is_evex = (f == Target::AVX512 ||
+                              f == Target::AVX512_KNL ||
+                              f == Target::AVX512_Skylake ||
+                              f == Target::AVX512_Cannonlake ||
+                              f == Target::AVX512_Zen4 ||
+                              f == Target::AVX512_Zen5 ||
+                              f == Target::AVX512_SapphireRapids ||
+                              f == Target::AVX10_1);
+        if (is_evex && !use_64_bits) {
+            vector_bits = 0;
+            continue;
+        }
+        initial_features.push_back(f);
+    }
 
 #endif
 #endif
