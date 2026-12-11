@@ -293,8 +293,9 @@ std::vector<ScheduleTree> build_canonical_tactical_seeds(const FuncGraphInfo &da
                                                          const ScheduleTree &baseline,
                                                          const Target &target,
                                                          const HardwareModel &hw_model,
-                                                         const GrammarConfig &gtune,
+                                                         const TuningConfig &tuning,
                                                          CandidateBuckets &buckets) {
+    const GrammarConfig &gtune = tuning.grammar;
     std::vector<ScheduleTree> seeds;
     auto push_seed = [&](ScheduleTree cand) {
         const size_t before = buckets.tier1.size();
@@ -325,14 +326,15 @@ std::vector<ScheduleTree> build_canonical_tactical_seeds(const FuncGraphInfo &da
         const int64_t row_stride_bytes = ch.rep_ext_x * (std::max)(1, rep_node.bytes_per_point);
         std::vector<int> all_ty = synthesize_outer_tile_factors(
             ch.rep_ext_y, ch.lcm_qy, row_stride_bytes, ch.active_buffers, hw, gtune);
-        // Sample up to 5 evenly-spaced strip heights across `all_ty` so both fine (L1) and coarse
-        // (~4 tasks/thread, e.g. 32/64/82) strip heights are represented in the canonical seed set.
+        const int max_samples = (std::max)(1, tuning.tactics.cpu_seed_strip_samples);
         std::vector<int> ty_factors;
-        if (all_ty.size() <= 5) {
+        if (static_cast<int>(all_ty.size()) <= max_samples) {
             ty_factors = std::move(all_ty);
         } else {
-            for (int k = 0; k < 5; ++k) {
-                const size_t idx = (static_cast<size_t>(k) * (all_ty.size() - 1)) / 4;
+            for (int k = 0; k < max_samples; ++k) {
+                const size_t idx =
+                    (static_cast<size_t>(k) * (all_ty.size() - 1)) /
+                    static_cast<size_t>((std::max)(1, max_samples - 1));
                 if (ty_factors.empty() || ty_factors.back() != all_ty[idx]) {
                     ty_factors.push_back(all_ty[idx]);
                 }
@@ -364,13 +366,15 @@ std::vector<ScheduleTree> build_canonical_tactical_seeds(const FuncGraphInfo &da
         for (int ty : ty_factors) {
             make_cpu_root(0, ty, false);
         }
-        // Include a 4-wave per-core strip height for tall 3D+ outputs (e.g. `1968x3` -> `ty=82`).
+        // Include a wave-balanced strip height for tall 3D+ outputs based on `cpu_wave_tasks_per_thread`.
         if (ch.rep_ext_y >= 256 && rep_node.root_bounds.size() >= 3) {
             const int eff_thr = (std::max)(1, hw.core_topology.effective_threads());
+            const int waves = (std::max)(1, tuning.tactics.cpu_wave_tasks_per_thread);
             const int64_t outer_c = (std::max<int64_t>)(1, rep_node.root_bounds[2].extent_est);
-            const int64_t y_tasks = (std::max<int64_t>)(1, (eff_thr * 4 + outer_c - 1) / outer_c);
+            const int64_t y_tasks = (std::max<int64_t>)(1, (eff_thr * waves + outer_c - 1) / outer_c);
             const int wave_ty = static_cast<int>(
-                std::clamp<int64_t>((ch.rep_ext_y + y_tasks - 1) / y_tasks, 8, 128));
+                std::clamp<int64_t>((ch.rep_ext_y + y_tasks - 1) / y_tasks, 8,
+                                    (std::max)(8, tuning.tactics.max_tile_y_factor / 2)));
             if (std::find(ty_factors.begin(), ty_factors.end(), wave_ty) == ty_factors.end()) {
                 make_cpu_root(0, wave_ty, false);
             }
@@ -464,7 +468,7 @@ std::vector<ScheduleTree> enumerate_subgraph_candidates(const FuncGraphInfo &dag
     const HardwareModel hw_model = HardwareModel::from_profile(target, hw, tuning);
     CandidateBuckets buckets;
     const std::vector<ScheduleTree> seeds = build_canonical_tactical_seeds(
-        dag, trace_ptr, sg, ch, baseline, target, hw_model, tuning.grammar, buckets);
+        dag, trace_ptr, sg, ch, baseline, target, hw_model, tuning, buckets);
 
     std::unordered_set<std::string> sg_func_names;
     for (int f_idx : sg.func_indices) {
@@ -477,10 +481,13 @@ std::vector<ScheduleTree> enumerate_subgraph_candidates(const FuncGraphInfo &dag
         TacticalContext{dag, trace_ptr, target, hw_model, tuning}
             .with_baseline(&baseline)
             .with_subgraph(subgraph_id);
+    const TacticsConfig &ttune = tuning.tactics;
     TacticalBeamConfig beam_cfg;
-    beam_cfg.max_depth = 2;
-    beam_cfg.beam_width = (std::max)(6, std::min(12, pool_cap / 3));
-    beam_cfg.max_expansions = (std::min)(128, (std::max)(48, pool_cap * 2));
+    beam_cfg.max_depth = ttune.beam_max_depth;
+    beam_cfg.beam_width = (std::max)(ttune.beam_min_width, std::min(ttune.beam_max_width, pool_cap / 3));
+    beam_cfg.max_expansions = (std::min)(ttune.beam_max_expansions, (std::max)(ttune.beam_min_expansions, pool_cap * 2));
+    beam_cfg.depth1_rounds_per_tactic = ttune.beam_depth1_rounds_per_tactic;
+    beam_cfg.depth2_rounds_per_tactic = ttune.beam_depth2_rounds_per_tactic;
     beam_cfg.subgraph_id = subgraph_id;
     beam_cfg.trigger_mask = TacticTrigger::Seed | TacticTrigger::GroupMerge |
                             TacticTrigger::MemoryBound | TacticTrigger::ComputeBound |
@@ -488,7 +495,10 @@ std::vector<ScheduleTree> enumerate_subgraph_candidates(const FuncGraphInfo &dag
     std::vector<ScheduleMove> moves = expand_tactical_beam(
         tctx, seeds, TacticRegistry::default_registry(), beam_cfg);
 
-    const bool try_guards = (!hw_model.caps.is_gpu && dag.subgraphs.size() <= 2 && dag.nodes.size() < 10);
+    const bool try_guards =
+        (!hw_model.caps.is_gpu &&
+         static_cast<int>(dag.subgraphs.size()) <= ttune.cpu_guard_max_subgraphs &&
+         static_cast<int>(dag.nodes.size()) < ttune.cpu_guard_max_nodes);
     for (ScheduleMove &mv : moves) {
         const bool touches_sg =
             sg_func_names.count(mv.target_func) > 0 ||

@@ -340,7 +340,7 @@ RFactorReduction func=he_hist hash=0x9683b0d08d6d6d1d delta=-1e+04 {block=4 inli
 RFactorReduction func=he_hist hash=0xd9bdc43a79466269 delta=-1e+04 {block=4 inline=1 rfactor=1 root=3 thread=4}
 ScatterPrivatization func=he_hist hash=0x814a383806daa9df delta=-1.5e+05 {block=4 inline=1 root=3 self_wrap_root=1 thread=4}
 synthetic_bottlenecks=[3,1,2]
-== cegar_registry_raw(roofline_winner) moves=16 ==
+== cegar_registry_raw(roofline_winner) moves=15 ==
 GatherScatterLayout func=he_out hash=0x091b18da71d3fc7f delta=-1e+04 {atomic=1 block=5 inline=1 lane=1 root=3 thread=4}
 MaxRegisters func=he_out hash=0x0d11c96538fc4d25 delta=-1e+04 {atomic=1 block=5 fdir1=1 inline=1 lane=1 max_regs=1 root=3 thread=4}
 MaxRegisters func=he_out hash=0x6ecc19336b93ea25 delta=-1e+04 {atomic=1 block=5 fdir1=1 inline=1 lane=1 max_regs=1 root=3 thread=4}
@@ -355,5 +355,4 @@ TileAndUnroll func=he_hist hash=0x89169ee1816124eb delta=-1e+04 {atomic=1 block=
 TileAndUnroll func=he_hist hash=0xcb1bd2d209016fe5 delta=-1e+04 {atomic=1 block=5 inline=1 lane=1 root=3 thread=4}
 TileAndUnroll func=he_out hash=0x0ae5067a151a88c2 delta=-1e+04 {atomic=1 block=5 inline=1 lane=1 root=3 thread=4}
 TileAndUnroll func=he_out hash=0x6eb52eada0388855 delta=-1e+04 {atomic=1 block=5 inline=1 lane=1 root=3 thread=4}
-TileAndUnroll func=he_out hash=0xab1ead873fc9ca65 delta=-1e+04 {atomic=1 block=5 inline=1 lane=1 root=3 thread=4}
 TileAndUnroll func=he_out hash=0xe80f00be4e4c6c93 delta=-1e+04 {atomic=1 block=5 inline=1 lane=1 root=3 thread=4}

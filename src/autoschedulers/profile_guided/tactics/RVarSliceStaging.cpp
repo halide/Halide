@@ -16,11 +16,6 @@ namespace ProfileGuided {
 
 namespace {
 
-constexpr uint64_t kFallbackStackBudgetBytes = 16384;
-constexpr uint64_t kFallbackL2BudgetBytes = 524288;
-constexpr uint64_t kFallbackGpuSharedBudgetBytes = 24576;
-constexpr int64_t kMaxBoundedRVarExtent = 128;
-
 // Stages `RVar`-bound producers (or raw input wrappers) inside an update stage's outer `RVar`
 // loop (`Stack`/`Auto` on CPU, `GPUShared` on GPU) using `ScheduleState` loop footprints and
 // `MemoryHierarchy` capacity budgets.
@@ -37,18 +32,15 @@ public:
                  const ScheduleTree &base_tree,
                  std::vector<ScheduleMove> &out) const override {
         const bool is_gpu = ctx.hw_model.caps.is_gpu;
-        const uint64_t stack_budget = ctx.hw_model.memory.effective_budget(
-            MemoryTierId::CPUStack, kFallbackStackBudgetBytes);
-        const uint64_t l2_budget = ctx.hw_model.memory.effective_budget(
-            MemoryTierId::L2, kFallbackL2BudgetBytes);
-        const uint64_t shared_budget = ctx.hw_model.memory.effective_budget(
-            MemoryTierId::GPUShared, kFallbackGpuSharedBudgetBytes);
+        const uint64_t stack_budget = tier_budget_bytes(ctx, MemoryTierId::CPUStack);
+        const uint64_t l2_budget = tier_budget_bytes(ctx, MemoryTierId::L2);
+        const uint64_t shared_budget = tier_budget_bytes(ctx, MemoryTierId::GPUShared);
         const uint64_t tier_budget = is_gpu ? (shared_budget / 2) : l2_budget;
         const double prio = ctx.tuning.tactics.local_rewrite_priority;
 
         int emitted = 0;
         for (const FuncNode &pnode : ctx.dag.nodes) {
-            if (emitted >= 6) {
+            if (emitted >= ctx.tuning.tactics.rvar_slice_max_producers) {
                 break;
             }
             if (pnode.is_output || is_extern_func(pnode) || pnode.consumers.size() != 1) {
@@ -154,7 +146,8 @@ public:
                 if (fs != nullptr) {
                     const std::vector<std::string> p_args = get_pure_storage_args(pnode);
                     if (!p_args.empty() && !pbox.empty() && !pnode.root_bounds.empty() &&
-                        pbox[0] < pnode.root_bounds[0].extent_est && pbox[0] <= kMaxBoundedRVarExtent) {
+                        pbox[0] < pnode.root_bounds[0].extent_est &&
+                        pbox[0] <= ctx.tuning.tactics.rvar_slice_max_bound_extent) {
                         fs->bound_extents.push_back(BoundExtentSpec{p_args[0], static_cast<int>(pbox[0])});
                     }
                     if (is_gpu) {

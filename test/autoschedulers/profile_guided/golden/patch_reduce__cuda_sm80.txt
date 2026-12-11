@@ -277,7 +277,7 @@ raw[53] hash=0x19c5d4a983311d5c {block=6 inline=3 lane=1 root=3 thread=5 unroll=
 raw[54] hash=0xe7f0526fb64ee073 {block=6 inline=3 lane=1 rfactor=1 root=3 thread=5} feasible=1 tlb_repair=0 roofline_ns=7.241e+05
 raw[55] hash=0x3398526657208aaf {block=6 inline=3 lane=1 root=3 thread=5 unroll=5} feasible=1 tlb_repair=0 roofline_ns=7.241e+05
 raw[56] hash=0xe8091f20dde66a14 {block=6 inline=3 lane=1 rfactor=1 root=3 thread=5 unroll=1} feasible=1 tlb_repair=0 roofline_ns=7.241e+05
-raw[57] hash=0xcf98e7a0e73bb7c3 {at=2 block=2 inline=3 mem_GPUShared=2 root=1 thread=6} feasible=0 tlb_repair=0 roofline_ns=9.646e+06 reject=Rule 1 (GPU shared memory): kernel 'pr_out' uses 1048592 B > threadgroup_memory_bytes (49152 B)
+raw[57] hash=0x04f662ec61f7f0c3 {at=2 block=2 inline=3 mem_GPUShared=2 root=1 thread=6} feasible=0 tlb_repair=0 roofline_ns=9.646e+06 reject=Rule 1 (GPU shared memory): kernel 'pr_out' uses 1048592 B > threadgroup_memory_bytes (49152 B)
 raw[58] hash=0xa9f47eec102be42c {at=1 block=6 inline=3 mem_GPUShared=1 root=2 thread=6 unroll=4} feasible=1 tlb_repair=0 roofline_ns=2.064e+04
 raw[59] hash=0x3166ade8f9556446 {at=1 block=6 inline=3 mem_GPUShared=1 root=2 thread=6 unroll=4} feasible=1 tlb_repair=0 roofline_ns=2.064e+04
 raw[60] hash=0x484bbc9ab043eb7d {at=1 block=6 inline=3 lane=1 mem_GPUShared=1 root=2 thread=5 unroll=4} feasible=1 tlb_repair=0 roofline_ns=2.052e+04
@@ -307,7 +307,7 @@ raw[83] hash=0x56aa39716516368b {block=6 inline=3 root=3 thread=6 unroll=4} feas
 raw[84] hash=0xc89472f5d9eca064 {block=6 inline=3 rfactor=1 root=3 thread=6} feasible=1 tlb_repair=0 roofline_ns=7.24e+05
 raw[85] hash=0x5924117c3dd05772 {block=6 inline=3 lane=1 root=3 thread=5 unroll=4} feasible=1 tlb_repair=0 roofline_ns=7.24e+05
 raw[86] hash=0x58bedd5cc91f1765 {block=6 inline=3 lane=1 rfactor=1 root=3 thread=5} feasible=1 tlb_repair=0 roofline_ns=7.24e+05
-raw[87] hash=0xd698bc5260a7d3b8 {at=2 block=2 inline=3 lane=1 mem_GPUShared=2 root=1 thread=5} feasible=0 tlb_repair=0 roofline_ns=1.877e+07 reject=Rule 1 (GPU shared memory): kernel 'pr_out' uses 1048592 B > threadgroup_memory_bytes (49152 B)
+raw[87] hash=0xf2d3dc4c1ad6eaa8 {at=2 block=2 inline=3 lane=1 mem_GPUShared=2 root=1 thread=5} feasible=0 tlb_repair=0 roofline_ns=1.877e+07 reject=Rule 1 (GPU shared memory): kernel 'pr_out' uses 1048592 B > threadgroup_memory_bytes (49152 B)
 raw[88] hash=0x0a602c066ae27c6f {at=1 block=6 inline=3 lane=1 mem_GPUShared=1 root=2 thread=5 unroll=4} feasible=1 tlb_repair=0 roofline_ns=2.052e+04
 raw[89] hash=0x05bc9aea247dd50a {at=1 block=6 inline=3 mem_GPUShared=1 root=2 thread=6 unroll=4} feasible=1 tlb_repair=0 roofline_ns=2.064e+04
 raw[90] hash=0xdbed24a3a9b64152 {at=1 block=6 inline=3 mem_GPUShared=1 root=2 thread=6 unroll=4} feasible=1 tlb_repair=0 roofline_ns=2.064e+04
@@ -411,7 +411,7 @@ RFactorReduction func=pr_total hash=0x2123c86c5f831c7c delta=-1e+04 {block=6 inl
 RFactorReduction func=pr_total hash=0x64e23eef535cfcf8 delta=-1e+04 {block=6 inline=3 rfactor=1 root=3 thread=6}
 SubgraphFusionLattice func=pr_out hash=0x5a569e42bb243298 delta=-1e+04 {at=1 block=6 inline=3 mem_GPUShared=1 root=2 thread=6}
 synthetic_bottlenecks=[2,5,4]
-== cegar_registry_raw(roofline_winner) moves=15 ==
+== cegar_registry_raw(roofline_winner) moves=14 ==
 MaxRegisters func=pr_box hash=0x4946db1d1ee095a5 delta=-1e+04 {at=1 block=6 fdir1=1 inline=3 lane=1 max_regs=1 mem_GPUShared=1 root=2 thread=5}
 MaxRegisters func=pr_box hash=0x9c95b8ca2d20bfe5 delta=-1e+04 {at=1 block=6 fdir1=1 inline=3 lane=1 max_regs=1 mem_GPUShared=1 root=2 thread=5}
 MaxRegisters func=pr_box hash=0xb9cfce36dae80a65 delta=-1e+04 {at=1 block=6 fdir1=1 inline=3 lane=1 max_regs=1 mem_GPUShared=1 root=2 thread=5}
@@ -424,6 +424,5 @@ TileAndUnroll func=pr_box hash=0x88225bd68935403d delta=-1e+04 {at=1 block=6 inl
 TileAndUnroll func=pr_box hash=0x8891e27a4464051d delta=-1e+04 {at=1 block=6 inline=3 lane=1 mem_GPUShared=1 root=2 thread=5}
 TileAndUnroll func=pr_box hash=0xe8123976a2ec9d75 delta=-1e+04 {at=1 block=6 inline=3 lane=1 mem_GPUShared=1 root=2 thread=5}
 TileAndUnroll func=pr_out hash=0x1dfcffe34fd7a082 delta=-1e+04 {at=1 block=6 inline=3 lane=1 mem_GPUShared=1 root=2 thread=5}
-TileAndUnroll func=pr_out hash=0x43ee611455857ba5 delta=-1e+04 {at=1 block=6 inline=3 lane=1 mem_GPUShared=1 root=2 thread=5}
 TileAndUnroll func=pr_out hash=0x8ac7d0f87f68bd15 delta=-1e+04 {at=1 block=6 inline=3 lane=1 mem_GPUShared=1 root=2 thread=5}
 TileAndUnroll func=pr_out hash=0xe6a5eb34a839ea53 delta=-1e+04 {at=1 block=6 inline=3 lane=1 mem_GPUShared=1 root=2 thread=5}

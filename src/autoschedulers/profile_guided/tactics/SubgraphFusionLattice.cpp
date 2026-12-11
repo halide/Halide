@@ -19,11 +19,6 @@ namespace ProfileGuided {
 
 namespace {
 
-constexpr uint64_t kDefaultL1Bytes = 24576;
-constexpr uint64_t kDefaultL2Bytes = 524288;
-constexpr uint64_t kDefaultStackBytes = 16384;
-constexpr uint64_t kDefaultGpuSharedBytes = 24576;
-
 bool is_sparse_work_reducing_producer(const FuncGraphInfo &dag,
                                       const FuncNode &node,
                                       const GrammarConfig &gtune) {
@@ -59,8 +54,11 @@ bool should_inline_in_lattice(const FuncGraphInfo &dag,
                               const FuncNode &node,
                               const std::vector<std::pair<int, int>> &read_sites,
                               const HardwareModel &hw_model,
-                              const GrammarConfig &gtune,
-                              bool allow_inline) {
+                              const TuningConfig &tuning,
+                              bool allow_inline,
+                              bool preserve_gpu_hubs = false) {
+    const GrammarConfig &gtune = tuning.grammar;
+    const TacticsConfig &ttune = tuning.tactics;
     if (!can_inline_func(node)) {
         return false;
     }
@@ -69,7 +67,7 @@ bool should_inline_in_lattice(const FuncGraphInfo &dag,
         return true;
     }
     if (hw_model.caps.is_gpu && read_sites.size() <= 2 && num_func_stages(node) == 1 &&
-        alu <= 48 &&
+        alu <= gtune.max_inlined_ast_ops &&
         static_cast<uint64_t>((std::max<int64_t>)(0, node.estimated_root_bytes)) >=
             gtune.large_gpu_table_inline_bytes) {
         return true;
@@ -90,12 +88,19 @@ bool should_inline_in_lattice(const FuncGraphInfo &dag,
     if (is_pure_input_boundary_wrapper(dag, node, alu, (std::max)(24, gtune.max_inlined_ast_ops / 2))) {
         return true;
     }
+    const int64_t stencil_area =
+        max_outgoing_stencil_span(dag, node, 0) * max_outgoing_stencil_span(dag, node, 1);
+    if (preserve_gpu_hubs && hw_model.caps.is_gpu && node.consumers.size() >= 2 &&
+        (stencil_area > 1 || alu >= ttune.gpu_inline_small_alu_ops / 2)) {
+        return false;
+    }
     const bool pw = all_outgoing_edges_pointwise(dag, node);
     if (read_sites.size() == 1 && pw && alu <= gtune.max_inlined_ast_ops) {
         return true;
     }
     const int64_t small_alu_cap = hw_model.caps.is_gpu ?
-                                      (std::max<int64_t>)(16, gtune.inline_small_alu_ops) :
+                                      (std::max<int64_t>)(ttune.gpu_inline_small_alu_ops,
+                                                          gtune.inline_small_alu_ops) :
                                       gtune.inline_small_alu_ops;
     if (alu <= small_alu_cap &&
         static_cast<int>(read_sites.size()) <= gtune.inline_max_fanout) {
@@ -118,16 +123,14 @@ bool sweep_subgraph_lattice(const TacticalContext &ctx,
                             DominanceLatticeLevel target_level,
                             bool allow_inline,
                             ScheduleTree &cand,
-                            bool keep_high_fanout_root = false) {
+                            bool keep_high_fanout_root = false,
+                            bool preserve_gpu_hubs = false) {
     const bool is_gpu = ctx.hw_model.caps.is_gpu;
-    const uint64_t shared_budget = ctx.hw_model.memory.effective_budget(
-        MemoryTierId::GPUShared, kDefaultGpuSharedBytes);
-    const uint64_t stack_budget = ctx.hw_model.memory.effective_budget(
-        MemoryTierId::CPUStack, kDefaultStackBytes);
-    const uint64_t l2_budget = ctx.hw_model.memory.effective_budget(
-        MemoryTierId::L2, kDefaultL2Bytes);
-    const uint64_t l1_budget = ctx.hw_model.memory.effective_budget(
-        MemoryTierId::L1D, kDefaultL1Bytes);
+    const TacticsConfig &ttune = ctx.tuning.tactics;
+    const uint64_t shared_budget = tier_budget_bytes(ctx, MemoryTierId::GPUShared);
+    const uint64_t stack_budget = tier_budget_bytes(ctx, MemoryTierId::CPUStack);
+    const uint64_t l2_budget = tier_budget_bytes(ctx, MemoryTierId::L2);
+    const uint64_t l1_budget = tier_budget_bytes(ctx, MemoryTierId::L1D);
 
     const std::set<int> sg_set(sg.func_indices.begin(), sg.func_indices.end());
     const std::set<int> cut_set(sg.root_cut_func_indices.begin(), sg.root_cut_func_indices.end());
@@ -140,6 +143,7 @@ bool sweep_subgraph_lattice(const TacticalContext &ctx,
     // Reverse-topological propagated tile boxes so deep stencil chains accumulate exact halos
     // hop-by-hop rather than falling back to full root bounds on indirect producers.
     std::vector<std::vector<int64_t>> box_of(ctx.dag.nodes.size());
+    const int sink_idx = sg.func_indices.back();
     bool changed = false;
 
     for (int idx : order) {
@@ -167,20 +171,24 @@ bool sweep_subgraph_lattice(const TacticalContext &ctx,
             continue;
         }
 
-        if (!is_gpu && keep_high_fanout_root &&
-            (node.consumers.size() >= 3 ||
+        const bool only_direct_sink = (read_sites.size() == 1 && read_sites[0].first == sink_idx);
+        const bool is_shared_hub =
+            (static_cast<int>(node.consumers.size()) >= ttune.shared_hub_min_consumers ||
              (node.consumers.size() == 2 &&
-              total_node_alu_ops(node) > ctx.tuning.grammar.max_inlined_ast_ops / 2))) {
+              total_node_alu_ops(node) > ctx.tuning.grammar.max_inlined_ast_ops / 2));
+        if (!is_gpu && keep_high_fanout_root && is_shared_hub && !only_direct_sink) {
             if (spec.placement != PlacementKind::ComputeRoot) {
                 materialize_root(cand, ctx.dag, ctx.trace, ctx.target, ctx.hw_model.raw_profile,
                                  ctx.tuning.grammar, idx);
             }
             if (!spec.has_lock(ScheduleLock::Stages) && node.root_bounds.size() >= 2) {
                 const int eff_threads = (std::max)(1, ctx.hw_model.raw_profile.core_topology.effective_threads());
-                const int target_tasks = (std::max)(eff_threads * 4, 8);
+                const int waves = (std::max)(1, ttune.cpu_wave_tasks_per_thread);
+                const int target_tasks = (std::max)(eff_threads * waves, 8);
                 const int64_t ext_y = (std::max<int64_t>)(1, node.root_bounds[1].extent_est);
                 const int ty = static_cast<int>(
-                    std::clamp<int64_t>((ext_y + target_tasks - 1) / target_tasks, 4, 64));
+                    std::clamp<int64_t>((ext_y + target_tasks - 1) / target_tasks, 4,
+                                        (std::max)(4, ttune.max_tile_y_factor / 4)));
                 CPUCandidateConfig rcfg;
                 rcfg.lattice_level = DominanceLatticeLevel::AllRoot;
                 rcfg.tile_y = ty;
@@ -188,12 +196,22 @@ bool sweep_subgraph_lattice(const TacticalContext &ctx,
                 apply_stage_schedules(cand.funcs[static_cast<size_t>(idx)], node, ctx.trace,
                                       ctx.target, ctx.hw_model.raw_profile, rcfg,
                                       GPUCandidateConfig{}, ctx.tuning.grammar);
+                const int nat_v = natural_vector_lanes(node, ctx.hw_model.raw_profile);
+                if (nat_v >= 2 && !node.root_bounds.empty()) {
+                    align_and_order_storage(cand, idx, {}, node.root_bounds[0].var, nat_v);
+                }
                 changed = true;
             }
             continue;
         }
 
-        if (should_inline_in_lattice(ctx.dag, node, read_sites, ctx.hw_model, ctx.tuning.grammar, allow_inline)) {
+        // A shared hub whose only realized consumer is the final sink fuses into the sink's
+        // parallel tiles rather than being inlined across its consumers (preserving upstream
+        // `read_sites` separation for multi-branch hubs).
+        const bool fuse_sink_tail_hub = (!is_gpu && keep_high_fanout_root && is_shared_hub && only_direct_sink);
+        if (!fuse_sink_tail_hub &&
+            should_inline_in_lattice(ctx.dag, node, read_sites, ctx.hw_model, ctx.tuning,
+                                     allow_inline, preserve_gpu_hubs)) {
             if (spec.placement != PlacementKind::ComputeInline && inline_func(cand, ctx.dag, idx)) {
                 changed = true;
             }
@@ -329,10 +347,15 @@ bool sweep_subgraph_lattice(const TacticalContext &ctx,
                         FuncScheduleSpec &ps = cand.funcs[static_cast<size_t>(idx)];
                         const std::vector<std::string> pargs = get_pure_storage_args(node);
                         for (size_t d = 0; d < pargs.size() && d < tbox.size(); ++d) {
-                            if (tbox[d] >= 1 && tbox[d] <= 16) {
+                            if (tbox[d] >= 1 && tbox[d] <= ttune.max_register_bound_extent) {
                                 ps.bound_extents.push_back(BoundExtentSpec{pargs[d], static_cast<int>(tbox[d])});
                             }
                         }
+                        GPUCandidateConfig reg_gcfg;
+                        reg_gcfg.lattice_level = DominanceLatticeLevel::InnerSubtileComputeAt;
+                        apply_stage_schedules(ps, node, ctx.trace, ctx.target,
+                                              ctx.hw_model.raw_profile, CPUCandidateConfig{},
+                                              reg_gcfg, ctx.tuning.grammar, &tbox);
                         changed = true;
                         continue;
                     }
@@ -493,9 +516,9 @@ public:
             }
             const std::string &sink_name = ctx.dag.nodes[static_cast<size_t>(sg.func_indices.back())].name;
             auto try_variant = [&](DominanceLatticeLevel lvl, bool allow_inl, const std::string &desc,
-                                   bool keep_high_fanout = false) {
+                                   bool keep_high_fanout = false, bool preserve_gpu_hubs = false) {
                 ScheduleTree cand = base_tree;
-                if (sweep_subgraph_lattice(ctx, sg, lvl, allow_inl, cand, keep_high_fanout) &&
+                if (sweep_subgraph_lattice(ctx, sg, lvl, allow_inl, cand, keep_high_fanout, preserve_gpu_hubs) &&
                     cand.structural_hash() != base_tree.structural_hash()) {
                     std::set<std::string> mutated;
                     for (int fi : sg.func_indices) {
@@ -504,7 +527,9 @@ public:
                         }
                     }
                     const std::string tactic_label =
-                        keep_high_fanout ? (std::string(name()) + ":SharedCut") : std::string(name());
+                        keep_high_fanout  ? (std::string(name()) + ":SharedCut") :
+                        preserve_gpu_hubs ? (std::string(name()) + ":SharedHubs") :
+                                            std::string(name());
                     emit_move(out, tactic_label, sink_name, std::move(cand), sg.id,
                               std::move(mutated), prio, desc,
                               ScheduleLock::Placement | ScheduleLock::Storage | ScheduleLock::Stages);
@@ -516,6 +541,9 @@ public:
                             "fused subgraph producers into liveness-packed GPUShared tiles without stencil inlining");
                 try_variant(DominanceLatticeLevel::OuterTileComputeAt, /*allow_inl=*/true,
                             "fused subgraph producers into liveness-packed GPUShared tiles and inlined pointwise helpers");
+                try_variant(DominanceLatticeLevel::OuterTileComputeAt, /*allow_inl=*/true,
+                            "fused multi-consumer GPU stencil hubs into GPUShared/Register while inlining single-consumer helpers",
+                            /*keep_high_fanout=*/false, /*preserve_gpu_hubs=*/true);
             } else {
                 try_variant(DominanceLatticeLevel::SlidingRing, /*allow_inl=*/true,
                             "fused subgraph producers into L1/L2 sliding-window rings and inlined cheap helpers");
@@ -524,7 +552,8 @@ public:
                 bool has_high_fanout = false;
                 for (int fi : sg.func_indices) {
                     if (fi >= 0 && static_cast<size_t>(fi) < ctx.dag.nodes.size() &&
-                        ctx.dag.nodes[static_cast<size_t>(fi)].consumers.size() >= 3) {
+                        static_cast<int>(ctx.dag.nodes[static_cast<size_t>(fi)].consumers.size()) >=
+                            ctx.tuning.tactics.shared_hub_min_consumers) {
                         has_high_fanout = true;
                         break;
                     }
@@ -537,7 +566,8 @@ public:
                                 "kept shared intermediates at root with sibling compute_with and fused tails",
                                 /*keep_high_fanout=*/true);
                 }
-                if (sg.func_indices.size() <= 8) {
+                if (static_cast<int>(sg.func_indices.size()) <=
+                    ctx.tuning.tactics.non_inlined_lattice_max_nodes) {
                     try_variant(DominanceLatticeLevel::SlidingRing, /*allow_inl=*/false,
                                 "materialized stencil intermediates as folded sliding rings without inlining");
                     try_variant(DominanceLatticeLevel::OuterTileComputeAt, /*allow_inl=*/false,

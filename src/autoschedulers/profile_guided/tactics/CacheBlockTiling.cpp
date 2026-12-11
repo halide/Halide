@@ -15,8 +15,6 @@ namespace ProfileGuided {
 
 namespace {
 
-constexpr uint64_t kFallbackL1dBudgetBytes = 24576;
-
 // Switches CPU `ComputeRoot` stages between L1D-sized 2D cache blocks and 1D scanline strips,
 // deriving tile dimensions parametrically from `MemoryHierarchy` (`L1D`) and SIMD width.
 class CacheBlockTilingTactic final : public ScheduleTactic {
@@ -40,8 +38,7 @@ public:
             node.root_bounds.size() < 2 || spec.stages.empty()) {
             return {};
         }
-        const uint64_t l1_budget = ctx.hw_model.memory.effective_budget(
-            MemoryTierId::L1D, kFallbackL1dBudgetBytes);
+        const uint64_t l1_budget = tier_budget_bytes(ctx, MemoryTierId::L1D);
         const uint64_t row_bytes =
             static_cast<uint64_t>((std::max<int64_t>)(1, node.root_bounds[0].extent_est)) *
             static_cast<uint64_t>((std::max)(1, node.bytes_per_point));
@@ -60,8 +57,7 @@ public:
             return;
         }
         const HardwareProfile &hw = ctx.hw_model.raw_profile;
-        const uint64_t l1_budget = ctx.hw_model.memory.effective_budget(
-            MemoryTierId::L1D, kFallbackL1dBudgetBytes);
+        const uint64_t l1_budget = tier_budget_bytes(ctx, MemoryTierId::L1D);
         const double prio = ctx.tuning.tactics.local_rewrite_priority;
 
         int proposed_funcs = 0;

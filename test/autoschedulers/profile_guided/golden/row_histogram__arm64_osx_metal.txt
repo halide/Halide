@@ -315,14 +315,12 @@ GpuThreadCoarsening func=rh_hrows hash=0x36f0ac6704a2a76f delta=-1e+04 {block=5 
 GpuThreadCoarsening func=rh_out hash=0xd8dd6d209d2130c3 delta=-1e+04 {block=5 inline=2 root=2 thread=5 unroll=2}
 ScatterPrivatization func=rh_hrows hash=0xde9c71f853c66dab delta=-1.5e+05 {block=5 inline=2 root=2 self_wrap_root=1 thread=5}
 synthetic_bottlenecks=[2,3]
-== cegar_registry_raw(roofline_winner) moves=12 ==
+== cegar_registry_raw(roofline_winner) moves=10 ==
 TileAndUnroll func=rh_hrows hash=0x1371f14c676b24aa delta=-1e+04 {atomic=1 block=5 inline=2 lane=2 root=2 thread=3 unroll=1}
 TileAndUnroll func=rh_hrows hash=0x22079eec97f877bb delta=-1e+04 {atomic=1 block=5 inline=2 lane=2 root=2 thread=3 unroll=2}
-TileAndUnroll func=rh_hrows hash=0x9159bb21828858f5 delta=-1e+04 {atomic=1 block=5 inline=2 lane=2 root=2 thread=3 unroll=1}
 TileAndUnroll func=rh_hrows hash=0xc4db78535d35ed39 delta=-1e+04 {atomic=1 block=5 inline=2 lane=2 root=2 thread=3 unroll=2}
 TileAndUnroll func=rh_hrows hash=0xcb5f344e694cc2cf delta=-1e+04 {atomic=1 block=5 inline=2 lane=2 root=2 thread=3 unroll=1}
 TileAndUnroll func=rh_hrows hash=0xdfb9b7dad46eb0a5 delta=-1e+04 {atomic=1 block=5 inline=2 lane=2 root=2 thread=3 unroll=1}
-TileAndUnroll func=rh_out hash=0x1879530e3a197ff5 delta=-1e+04 {atomic=1 block=5 inline=2 lane=2 root=2 thread=3 unroll=1}
 TileAndUnroll func=rh_out hash=0x4ca2327745532dc5 delta=-1e+04 {atomic=1 block=5 inline=2 lane=2 root=2 thread=3 unroll=1}
 TileAndUnroll func=rh_out hash=0x6d087346054c1ad6 delta=-1e+04 {atomic=1 block=5 inline=2 lane=2 root=2 thread=3}
 TileAndUnroll func=rh_out hash=0x9a1ab64bcace26b9 delta=-1e+04 {atomic=1 block=5 inline=2 lane=2 root=2 thread=3 unroll=1}

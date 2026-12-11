@@ -14,9 +14,6 @@ namespace ProfileGuided {
 
 namespace {
 
-constexpr uint64_t kFallbackStackBudgetBytes = 16384;
-constexpr uint64_t kFallbackGpuSharedBudgetBytes = 24576;
-
 // Stages reused `ComputeRoot` operand tiles locally via `.in()` (`WrapEdge`) into `Stack` (CPU)
 // or `GPUShared` (GPU) when the per-tile box fits within the target memory tier budget.
 class EdgeOperandStagingTactic final : public ScheduleTactic {
@@ -32,15 +29,13 @@ public:
                  const ScheduleTree &base_tree,
                  std::vector<ScheduleMove> &out) const override {
         const bool is_gpu = ctx.hw_model.caps.is_gpu;
-        const uint64_t stack_budget = ctx.hw_model.memory.effective_budget(
-            MemoryTierId::CPUStack, kFallbackStackBudgetBytes);
-        const uint64_t shared_budget = ctx.hw_model.memory.effective_budget(
-            MemoryTierId::GPUShared, kFallbackGpuSharedBudgetBytes);
+        const uint64_t stack_budget = tier_budget_bytes(ctx, MemoryTierId::CPUStack);
+        const uint64_t shared_budget = tier_budget_bytes(ctx, MemoryTierId::GPUShared);
         const double prio = ctx.tuning.tactics.local_rewrite_priority;
 
         int staged_count = 0;
         for (const FuncNode &pnode : ctx.dag.nodes) {
-            if (staged_count >= 4) {
+            if (staged_count >= ctx.tuning.tactics.external_gather_max_producers) {
                 break;
             }
             if (pnode.is_output || is_extern_func(pnode) || pnode.consumers.size() != 1) {

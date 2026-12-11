@@ -59,7 +59,7 @@ public:
         const GrammarConfig &gtune = ctx.tuning.grammar;
         const int warp = (std::max)(16, ctx.hw_model.caps.warp_width);
         const uint64_t thread_reg_cap = static_cast<uint64_t>((std::max)(16, gtune.gpu_thread_local_max_bytes));
-        const uint64_t shared_budget = ctx.hw_model.memory.effective_budget(MemoryTierId::GPUShared, 24576);
+        const uint64_t shared_budget = tier_budget_bytes(ctx, MemoryTierId::GPUShared);
         const double prio = ctx.tuning.tactics.local_rewrite_priority;
 
         for (const FuncNode &node : ctx.dag.nodes) {

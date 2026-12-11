@@ -469,7 +469,40 @@ void try_attach_stencil_register_load_stage_in(const FuncGraphInfo &dag,
     std::vector<int64_t> c_tbox;
     std::vector<bool> c_dim_const;
     compute_gpu_per_thread_consumer_box(cnode, cspec, c_outer_box, gpu_cfg, c_tbox, c_dim_const);
-    const std::vector<int64_t> reg_box = compute_exact_producer_box_extents(dag, node, cnode, c_tbox);
+    // Propagate `c_tbox` backward across any inlined intermediate stages between `cnode` and `node`
+    // so multi-hop stencils (e.g. `gray -> Ix/Iy -> Sxx/Syy -> output`) get their exact halo box.
+    std::vector<int64_t> reg_box;
+    if (cnode.topo_index > node.topo_index && node.topo_index >= 0 &&
+        static_cast<size_t>(cnode.topo_index) < dag.nodes.size()) {
+        std::vector<std::vector<int64_t>> box_of(dag.nodes.size());
+        box_of[static_cast<size_t>(cnode.topo_index)] = c_tbox;
+        for (int k = cnode.topo_index - 1; k >= node.topo_index; --k) {
+            const FuncNode &kn = dag.nodes[static_cast<size_t>(k)];
+            std::vector<int64_t> req;
+            for (const std::string &cname : kn.consumers) {
+                const FuncNode *cn = dag.find_node(cname);
+                if (!cn || cn->topo_index <= k || box_of[static_cast<size_t>(cn->topo_index)].empty()) {
+                    continue;
+                }
+                const std::vector<int64_t> c_req = compute_exact_producer_box_extents(
+                    dag, kn, *cn, box_of[static_cast<size_t>(cn->topo_index)]);
+                if (req.empty()) {
+                    req = c_req;
+                } else {
+                    for (size_t d = 0; d < req.size() && d < c_req.size(); ++d) {
+                        req[d] = (std::max)(req[d], c_req[d]);
+                    }
+                }
+            }
+            if (!req.empty()) {
+                box_of[static_cast<size_t>(k)] = std::move(req);
+            }
+        }
+        reg_box = std::move(box_of[static_cast<size_t>(node.topo_index)]);
+    }
+    if (reg_box.empty()) {
+        reg_box = compute_exact_producer_box_extents(dag, node, cnode, c_tbox);
+    }
     const uint64_t reg_bytes = compute_box_bytes(node, reg_box);
     bool reg_dims_const = (reg_box.size() == node.root_bounds.size());
     if (reg_dims_const && c_dim_const.size() == node.root_bounds.size()) {
@@ -519,7 +552,9 @@ void try_attach_register_load_stage_in(const FuncGraphInfo &dag,
         return;
     }
     const bool is_gpu_sh =
-        (ss.memory_type == MemoryType::GPUShared || ss.memory_type == MemoryType::GPUSharedAsync);
+        (ss.memory_type == MemoryType::GPUShared ||
+         ss.memory_type == MemoryType::GPUSharedAsync ||
+         ss.memory_type == MemoryType::Register);
     const RegisterStagingEdgeTraits traits = classify_register_staging_edge(dag, node, cnode);
     const std::string eff_anchor_fn = ss.effective_anchor_func();
 
@@ -528,7 +563,12 @@ void try_attach_register_load_stage_in(const FuncGraphInfo &dag,
             dag, node, cnode, cspec, c_outer_box, gpu_cfg, gtune, is_gpu_sh, eff_anchor_fn, ss)) {
         return;
     }
-    if (is_gpu_sh && traits.has_2d_stencil_window) {
+    const bool has_stencil =
+        traits.has_2d_stencil_window ||
+        (ss.memory_type == MemoryType::Register &&
+         (max_outgoing_stencil_span(dag, node, 0) > 1 ||
+          max_outgoing_stencil_span(dag, node, 1) > 1));
+    if (is_gpu_sh && has_stencil) {
         try_attach_stencil_register_load_stage_in(
             dag, node, cnode, cspec, c_outer_box, gpu_cfg, gtune, eff_anchor_fn, ss);
     }

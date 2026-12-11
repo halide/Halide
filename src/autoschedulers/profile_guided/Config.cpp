@@ -239,6 +239,32 @@ void visit(TacticsConfig &c, V &&v) {
     v("min_gpu_threads_per_block", c.min_gpu_threads_per_block, 16);
     v("soft_cut_clone_roofline_scale", c.soft_cut_clone_roofline_scale, Positive{});
     v("soft_cut_inline_roofline_scale", c.soft_cut_inline_roofline_scale, Positive{});
+    v("fallback_l1d_budget_bytes", c.fallback_l1d_budget_bytes, uint64_t{1024});
+    v("fallback_l2_budget_bytes", c.fallback_l2_budget_bytes, uint64_t{4096});
+    v("fallback_stack_budget_bytes", c.fallback_stack_budget_bytes, uint64_t{1024});
+    v("fallback_gpu_shared_budget_bytes", c.fallback_gpu_shared_budget_bytes, uint64_t{1024});
+    v("cpu_seed_strip_samples", c.cpu_seed_strip_samples, 1);
+    v("cpu_wave_tasks_per_thread", c.cpu_wave_tasks_per_thread, 1);
+    v("cpu_guard_max_subgraphs", c.cpu_guard_max_subgraphs, 0);
+    v("cpu_guard_max_nodes", c.cpu_guard_max_nodes, 0);
+    v("beam_max_depth", c.beam_max_depth, 1);
+    v("beam_min_width", c.beam_min_width, 1);
+    v("beam_max_width", c.beam_max_width, 1);
+    v("beam_min_expansions", c.beam_min_expansions, 1);
+    v("beam_max_expansions", c.beam_max_expansions, 1);
+    v("beam_depth1_rounds_per_tactic", c.beam_depth1_rounds_per_tactic, 1);
+    v("beam_depth2_rounds_per_tactic", c.beam_depth2_rounds_per_tactic, 1);
+    v("gpu_inline_small_alu_ops", c.gpu_inline_small_alu_ops, 1);
+    v("shared_hub_min_consumers", c.shared_hub_min_consumers, 2);
+    v("non_inlined_lattice_max_nodes", c.non_inlined_lattice_max_nodes, 1);
+    v("max_register_bound_extent", c.max_register_bound_extent, 2);
+    v("rvar_slice_max_producers", c.rvar_slice_max_producers, 1);
+    v("rvar_slice_max_bound_extent", c.rvar_slice_max_bound_extent, 2);
+    v("external_gather_max_producers", c.external_gather_max_producers, 1);
+    v("external_gather_min_upsample_factor", c.external_gather_min_upsample_factor, 2);
+    v("accumulator_blocking_max_cpu_shapes", c.accumulator_blocking_max_cpu_shapes, 1);
+    v("accumulator_blocking_max_gpu_shapes", c.accumulator_blocking_max_gpu_shapes, 1);
+    v("contraction_min_rvar_extent", c.contraction_min_rvar_extent, 2);
 }
 
 // Calls `f(name, section)` for each top-level section in canonical order.

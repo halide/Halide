@@ -172,8 +172,7 @@ public:
                     }
                 }
                 if (consumer_sgs.size() >= 2 && !scatter_or_red.empty()) {
-                    const uint64_t stack_budget = ctx.hw_model.memory.effective_budget(
-                        MemoryTierId::CPUStack, 16384);
+                    const uint64_t stack_budget = tier_budget_bytes(ctx, MemoryTierId::CPUStack);
                     const int vlanes = (std::max)(8, natural_vector_lanes(pnode, ctx.hw_model.raw_profile));
                     ScheduleTree cone_cand = base_tree;
                     bool added = false;

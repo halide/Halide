@@ -94,13 +94,37 @@ PGAS_TEST(tactics_config_json_overrides) {
         "tactics": {
             "slice_pyramid_hoist_priority": -900000,
             "sibling_fusion_priority": -35000,
-            "local_rewrite_priority": -5000
+            "local_rewrite_priority": -5000,
+            "fallback_l1d_budget_bytes": 16384,
+            "fallback_l2_budget_bytes": 131072,
+            "fallback_stack_budget_bytes": 8192,
+            "fallback_gpu_shared_budget_bytes": 49152,
+            "beam_max_depth": 3,
+            "beam_min_width": 4,
+            "beam_max_width": 10,
+            "beam_max_expansions": 64,
+            "beam_depth1_rounds_per_tactic": 6,
+            "beam_depth2_rounds_per_tactic": 3,
+            "gpu_inline_small_alu_ops": 12,
+            "max_register_bound_extent": 32
         }
     })");
     PGAS_CHECK(std::abs(tcfg.tactics.slice_pyramid_hoist_priority - (-900000.0)) < 1e-9);
     PGAS_CHECK(std::abs(tcfg.tactics.sibling_fusion_priority - (-35000.0)) < 1e-9);
     PGAS_CHECK(std::abs(tcfg.tactics.local_rewrite_priority - (-5000.0)) < 1e-9);
     PGAS_CHECK(std::abs(tcfg.tactics.matrix_tile_priority - (-400000.0)) < 1e-9);
+    PGAS_CHECK(tcfg.tactics.fallback_l1d_budget_bytes == 16384);
+    PGAS_CHECK(tcfg.tactics.fallback_l2_budget_bytes == 131072);
+    PGAS_CHECK(tcfg.tactics.fallback_stack_budget_bytes == 8192);
+    PGAS_CHECK(tcfg.tactics.fallback_gpu_shared_budget_bytes == 49152);
+    PGAS_CHECK(tcfg.tactics.beam_max_depth == 3);
+    PGAS_CHECK(tcfg.tactics.beam_min_width == 4);
+    PGAS_CHECK(tcfg.tactics.beam_max_width == 10);
+    PGAS_CHECK(tcfg.tactics.beam_max_expansions == 64);
+    PGAS_CHECK(tcfg.tactics.beam_depth1_rounds_per_tactic == 6);
+    PGAS_CHECK(tcfg.tactics.beam_depth2_rounds_per_tactic == 3);
+    PGAS_CHECK(tcfg.tactics.gpu_inline_small_alu_ops == 12);
+    PGAS_CHECK(tcfg.tactics.max_register_bound_extent == 32);
     PGAS_CHECK(TuningConfig::parse_json(tcfg.to_json()).to_json() == tcfg.to_json());
     return true;
 }

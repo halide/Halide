@@ -51,9 +51,16 @@ std::vector<ScheduleMove> expand_tactical_beam(const TacticalContext &ctx,
     int expansions = 0;
 
     for (int depth = 0; depth < cfg.max_depth && !frontier.empty() && expansions < cfg.max_expansions; ++depth) {
+        // Reserve a fair share of `max_expansions` for each depth so depth-1 fanout across
+        // canonical seeds cannot starve depth-2+ multi-step tactic chaining (e.g.
+        // `SubgraphFusionLattice + DoubleStageRegister` or `BlockRegisterAccumulator + AsyncSharedCopy`).
+        const int remaining_depths = cfg.max_depth - depth;
+        const int depth_limit =
+            expansions + (std::max)(1, (cfg.max_expansions - expansions) / remaining_depths);
+
         // Propose moves for every parent in `frontier` and interleave round-robin across parents
         // so early seeds cannot starve later canonical seeds (e.g. smaller GPU blocks or 2D tiles)
-        // when `max_expansions` is reached.
+        // when `depth_limit` is reached.
         std::vector<std::vector<ScheduleMove>> per_parent_moves;
         per_parent_moves.reserve(frontier.size());
         size_t max_len = 0;
@@ -62,7 +69,7 @@ std::vector<ScheduleMove> expand_tactical_beam(const TacticalContext &ctx,
                 registry.propose_moves(ctx, parent.tree, cfg.trigger_mask);
             // Interleave moves round-robin by `tactic_name` within each parent so a single
             // high-fanout tactic (e.g. `GroupMerge` on a 22-stage graph) cannot exhaust
-            // `max_expansions` before other registered tactics are evaluated.
+            // `depth_limit` before other registered tactics are evaluated.
             std::vector<std::string> t_order;
             std::unordered_map<std::string, std::vector<size_t>> t_groups;
             for (size_t i = 0; i < moves.size(); ++i) {
@@ -89,8 +96,8 @@ std::vector<ScheduleMove> expand_tactical_beam(const TacticalContext &ctx,
         }
 
         std::vector<BeamNode> next_level;
-        for (size_t mi = 0; mi < max_len && expansions < cfg.max_expansions; ++mi) {
-            for (size_t pi = 0; pi < frontier.size() && expansions < cfg.max_expansions; ++pi) {
+        for (size_t mi = 0; mi < max_len && expansions < depth_limit; ++mi) {
+            for (size_t pi = 0; pi < frontier.size() && expansions < depth_limit; ++pi) {
                 if (mi >= per_parent_moves[pi].size()) {
                     continue;
                 }
@@ -217,8 +224,8 @@ std::vector<ScheduleMove> expand_tactical_beam(const TacticalContext &ctx,
                 }
             }
         };
-        drain_rounds(d1_order, d1_groups, 12);
-        drain_rounds(d2_order, d2_groups, 2);
+        drain_rounds(d1_order, d1_groups, static_cast<size_t>((std::max)(1, cfg.depth1_rounds_per_tactic)));
+        drain_rounds(d2_order, d2_groups, static_cast<size_t>((std::max)(1, cfg.depth2_rounds_per_tactic)));
         for (size_t i = 0; i < collected.size(); ++i) {
             if (!taken[i]) {
                 ordered.push_back(std::move(collected[i]));

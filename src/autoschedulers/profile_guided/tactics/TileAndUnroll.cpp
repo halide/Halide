@@ -60,7 +60,12 @@ int propose_tile_axis_moves(const ScheduleTree &base_tree,
         if (axis.keep_inner_splits_divisible && inner_min > 1 && (new_f % inner_min) != 0) {
             continue;
         }
-        if (hw_model.caps.is_gpu && inner_ann == LoopAnnotation::GPUThread) {
+        if (hw_model.caps.is_gpu && inner_ann == LoopAnnotation::GPULane &&
+            new_f > hw_model.caps.warp_width) {
+            continue;
+        }
+        if (hw_model.caps.is_gpu &&
+            (inner_ann == LoopAnnotation::GPUThread || inner_ann == LoopAnnotation::GPULane)) {
             const int cross = (std::max)(1, orig.*axis.cross_tile);
             if (new_f * cross >
                 (std::max)(ttune.min_gpu_threads_per_block, hw_model.caps.max_gpu_workgroup_threads)) {

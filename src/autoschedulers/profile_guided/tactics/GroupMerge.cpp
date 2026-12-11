@@ -17,7 +17,6 @@ namespace ProfileGuided {
 namespace {
 
 // GPUShared budget assumed when the hardware model does not know it.
-constexpr uint64_t kDefaultGpuSharedBytes = 24576;
 
 // A merged producer may use at most two thirds of the GPUShared budget.
 uint64_t shared_merge_budget(uint64_t shared_bytes) {
@@ -182,13 +181,13 @@ private:
         const std::vector<int64_t> pbox =
             compute_exact_producer_box_extents(ctx.dag, pnode, hnode, cbox);
         const uint64_t sh_bytes = compute_box_bytes(pnode, pbox);
-        const uint64_t sh_cap =
-            ctx.hw_model.memory.effective_budget(MemoryTierId::GPUShared, kDefaultGpuSharedBytes);
+        const uint64_t sh_cap = tier_budget_bytes(ctx, MemoryTierId::GPUShared);
         if (sh_bytes > 0 && sh_bytes <= shared_merge_budget(sh_cap)) {
             ScheduleTree sh_cand = base_tree;
             if (attach_compute_at(sh_cand, ctx.dag, pnode.topo_index, hnode.name, outer_var,
                                   MemoryType::GPUShared, /*hoist=*/false)) {
-                retile_attached_gpu_shared(sh_cand.funcs[static_cast<size_t>(pnode.topo_index)], pnode, ctx, pbox);
+                retile_attached_gpu_shared(sh_cand.funcs[static_cast<size_t>(pnode.topo_index)],
+                                           pnode, ctx, pbox, base_tree.find_func(hnode.name));
                 emit_move(out, std::string(name()), pnode.name, std::move(sh_cand), hnode.subgraph_id,
                           {pnode.name}, -saved_ns,
                           "staged " + format_bytes(static_cast<double>(sh_bytes)) +

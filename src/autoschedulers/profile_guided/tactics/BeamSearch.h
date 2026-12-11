@@ -19,6 +19,8 @@ struct TacticalBeamConfig {
     int max_depth = 2;
     int beam_width = 4;
     int max_expansions = 24;
+    int depth1_rounds_per_tactic = 12;
+    int depth2_rounds_per_tactic = 2;
     int subgraph_id = -1;
     uint32_t trigger_mask = TacticTrigger::Seed | TacticTrigger::GroupMerge;
 };

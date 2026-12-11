@@ -23,6 +23,11 @@ bool any_stage(const FuncNode &node, Pred pred) {
     return std::any_of(node.stages.begin(), node.stages.end(), pred);
 }
 
+// Returns the effective byte budget for `tier` from `ctx.hw_model.memory`, falling back to
+// `ctx.tuning.tactics.fallback_*_budget_bytes` when the hardware model omits that tier.
+uint64_t tier_budget_bytes(const TacticalContext &ctx, MemoryTierId tier);
+uint64_t tier_budget_bytes(const ExplainContext &ctx, MemoryTierId tier);
+
 // Structural & group-anchor helpers (used by GroupMerge, GatherSplitCone, SlicePyramidHoist, ...).
 std::vector<int> resolve_group_sinks(const FuncGraphInfo &dag, const ScheduleTree &tree);
 
@@ -41,7 +46,8 @@ void retile_attached(FuncScheduleSpec &spec,
 void retile_attached_gpu_shared(FuncScheduleSpec &spec,
                                 const FuncNode &node,
                                 const TacticalContext &ctx,
-                                const std::vector<int64_t> &compute_box);
+                                const std::vector<int64_t> &compute_box,
+                                const FuncScheduleSpec *host_spec = nullptr);
 
 double effective_root_buffer_bytes(const FuncNode &node, const FuncScheduleSpec &spec);
 

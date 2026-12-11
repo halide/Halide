@@ -99,8 +99,7 @@ public:
                         }
                     }
                     if (!row_var.empty()) {
-                        const uint64_t stack_cap =
-                            ctx.hw_model.memory.effective_budget(MemoryTierId::CPUStack, 16384);
+                        const uint64_t stack_cap = tier_budget_bytes(ctx, MemoryTierId::CPUStack);
                         ScheduleTree cone_cand = cand;
                         bool any_cone = false;
                         std::set<std::string> mutated = {node.name};

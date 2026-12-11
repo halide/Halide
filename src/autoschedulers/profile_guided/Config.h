@@ -350,6 +350,38 @@ struct TacticsConfig {
     int min_gpu_threads_per_block = 64;
     double soft_cut_clone_roofline_scale = 0.25;
     double soft_cut_inline_roofline_scale = 0.1;
+
+    // Fallback tier capacities (used only when HardwareModel has no explicit tier entry)
+    uint64_t fallback_l1d_budget_bytes = 24576;
+    uint64_t fallback_l2_budget_bytes = 524288;
+    uint64_t fallback_stack_budget_bytes = 16384;
+    uint64_t fallback_gpu_shared_budget_bytes = 24576;
+
+    // Phase 2 canonical seeding & tactical beam-search bounds
+    int cpu_seed_strip_samples = 5;
+    int cpu_wave_tasks_per_thread = 4;
+    int cpu_guard_max_subgraphs = 2;
+    int cpu_guard_max_nodes = 10;
+    int beam_max_depth = 2;
+    int beam_min_width = 6;
+    int beam_max_width = 12;
+    int beam_min_expansions = 48;
+    int beam_max_expansions = 128;
+    int beam_depth1_rounds_per_tactic = 12;
+    int beam_depth2_rounds_per_tactic = 2;
+
+    // Tactic-level caps & structural thresholds
+    int gpu_inline_small_alu_ops = 16;
+    int shared_hub_min_consumers = 3;
+    int non_inlined_lattice_max_nodes = 8;
+    int max_register_bound_extent = 16;
+    int rvar_slice_max_producers = 6;
+    int rvar_slice_max_bound_extent = 128;
+    int external_gather_max_producers = 4;
+    int external_gather_min_upsample_factor = 4;
+    int accumulator_blocking_max_cpu_shapes = 4;
+    int accumulator_blocking_max_gpu_shapes = 2;
+    int contraction_min_rvar_extent = 16;
 };
 
 struct TuningConfig {

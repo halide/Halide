@@ -157,7 +157,7 @@ tm_out
 == default_registry(analytical_seed) moves=1 ==
 GpuThreadCoarsening func=tm_out hash=0xe599bccd08732752 delta=-1e+04 {block=2 inline=3 root=1 thread=2 unroll=2}
 synthetic_bottlenecks=[3]
-== cegar_registry_raw(roofline_winner) moves=9 ==
+== cegar_registry_raw(roofline_winner) moves=8 ==
 MaxRegisters func=tm_out hash=0x20f5cf4e3e8fc20c delta=-1e+04 {block=2 fdir1=1 inline=3 lane=1 max_regs=1 root=1 thread=1}
 MaxRegisters func=tm_out hash=0x7018a7672543f38c delta=-1e+04 {block=2 fdir1=1 inline=3 lane=1 max_regs=1 root=1 thread=1}
 MaxRegisters func=tm_out hash=0x8537ffea185b0e0c delta=-1e+04 {block=2 fdir1=1 inline=3 lane=1 max_regs=1 root=1 thread=1}
@@ -165,5 +165,4 @@ MaxRegisters func=tm_out hash=0xa577d974f19b41ac delta=-1e+04 {block=2 fdir1=1 i
 MaxRegisters func=tm_out hash=0xf989c76d96d6168c delta=-1e+04 {block=2 fdir1=1 inline=3 lane=1 max_regs=1 root=1 thread=1}
 TileAndUnroll func=tm_out hash=0x7a8d6de16b218d13 delta=-1e+04 {block=2 inline=3 lane=1 root=1 thread=1}
 TileAndUnroll func=tm_out hash=0x9d63739d31efa942 delta=-1e+04 {block=2 inline=3 lane=1 root=1 thread=1}
-TileAndUnroll func=tm_out hash=0xa77f58e26f93f6cc delta=-1e+04 {block=2 inline=3 lane=1 root=1 thread=1}
 TileAndUnroll func=tm_out hash=0xdbb8ee7930de493c delta=-1e+04 {block=2 inline=3 lane=1 root=1 thread=1}

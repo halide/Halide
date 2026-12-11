@@ -12,9 +12,6 @@ namespace ProfileGuided {
 
 namespace {
 
-constexpr uint64_t kFallbackStackBudgetBytes = 16384;
-constexpr uint64_t kFallbackGpuSharedBudgetBytes = 24576;
-
 // Promotes nested `ComputeAt` buffers from `MemoryType::Auto` into fast on-chip tiers
 // (`MemoryType::Stack` on CPU, `MemoryType::GPUShared` on GPU) based on `MemoryHierarchy` budgets.
 class MemoryTierPromotionTactic final : public ScheduleTactic {
@@ -38,8 +35,7 @@ public:
             spec.memory_type != MemoryType::Auto || spec.est_l1_bytes == 0) {
             return {};
         }
-        const uint64_t sh_budget = ctx.hw_model.memory.effective_budget(
-            MemoryTierId::GPUShared, kFallbackGpuSharedBudgetBytes);
+        const uint64_t sh_budget = tier_budget_bytes(ctx, MemoryTierId::GPUShared);
         const bool has_stencil_reuse =
             max_outgoing_stencil_span(ctx.dag, node, 0) > 1 ||
             max_outgoing_stencil_span(ctx.dag, node, 1) > 1 ||
@@ -55,10 +51,8 @@ public:
                  const ScheduleTree &base_tree,
                  std::vector<ScheduleMove> &out) const override {
         const bool is_gpu = ctx.hw_model.caps.is_gpu;
-        const uint64_t stack_budget = ctx.hw_model.memory.effective_budget(
-            MemoryTierId::CPUStack, kFallbackStackBudgetBytes);
-        const uint64_t shared_budget = ctx.hw_model.memory.effective_budget(
-            MemoryTierId::GPUShared, kFallbackGpuSharedBudgetBytes);
+        const uint64_t stack_budget = tier_budget_bytes(ctx, MemoryTierId::CPUStack);
+        const uint64_t shared_budget = tier_budget_bytes(ctx, MemoryTierId::GPUShared);
         const double prio = ctx.tuning.tactics.local_rewrite_priority;
 
         for (const FuncNode &node : ctx.dag.nodes) {

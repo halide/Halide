@@ -2,6 +2,7 @@
 
 #include "analysis/Dataflow.h"
 #include "schedule/State.h"
+#include "synthesis/Storage.h"
 #include "synthesis/Tiling.h"
 #include "util/Format.h"
 
@@ -12,6 +13,35 @@ namespace Halide {
 namespace Internal {
 namespace Autoscheduler {
 namespace ProfileGuided {
+
+namespace {
+
+uint64_t fallback_tier_budget(const TacticsConfig &ttune, MemoryTierId tier) {
+    switch (tier) {
+    case MemoryTierId::L1D:
+        return ttune.fallback_l1d_budget_bytes;
+    case MemoryTierId::L2:
+        return ttune.fallback_l2_budget_bytes;
+    case MemoryTierId::CPUStack:
+        return ttune.fallback_stack_budget_bytes;
+    case MemoryTierId::GPUShared:
+        return ttune.fallback_gpu_shared_budget_bytes;
+    case MemoryTierId::Register:
+        return 256;
+    default:
+        return ttune.fallback_l2_budget_bytes;
+    }
+}
+
+}  // namespace
+
+uint64_t tier_budget_bytes(const TacticalContext &ctx, MemoryTierId tier) {
+    return ctx.hw_model.memory.effective_budget(tier, fallback_tier_budget(ctx.tuning.tactics, tier));
+}
+
+uint64_t tier_budget_bytes(const ExplainContext &ctx, MemoryTierId tier) {
+    return ctx.hw_model.memory.effective_budget(tier, fallback_tier_budget(ctx.tuning.tactics, tier));
+}
 
 std::vector<int> resolve_group_sinks(const FuncGraphInfo &dag, const ScheduleTree &tree) {
     const int n = static_cast<int>(dag.nodes.size());
@@ -112,10 +142,16 @@ void retile_attached(FuncScheduleSpec &spec,
 void retile_attached_gpu_shared(FuncScheduleSpec &spec,
                                 const FuncNode &node,
                                 const TacticalContext &ctx,
-                                const std::vector<int64_t> &compute_box) {
+                                const std::vector<int64_t> &compute_box,
+                                const FuncScheduleSpec *host_spec) {
     GPUCandidateConfig gcfg;
     gcfg.bx = ctx.tuning.tactics.shared_merge_block_x;
     gcfg.by = ctx.tuning.tactics.shared_merge_block_y;
+    if (host_spec != nullptr) {
+        const auto [hbx, hby] = extract_effective_gpu_threads(*host_spec, gcfg);
+        gcfg.bx = hbx;
+        gcfg.by = hby;
+    }
     apply_stage_schedules(spec, node, ctx.trace, ctx.target, ctx.hw_model.raw_profile,
                           CPUCandidateConfig{}, gcfg, ctx.tuning.grammar, &compute_box);
 }

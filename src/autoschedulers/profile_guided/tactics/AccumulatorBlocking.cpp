@@ -67,14 +67,15 @@ public:
                 has_upstream_attached_producers(base_tree, node.name)) {
                 continue;
             }
-            const bool has_contraction = any_stage(node, [](const StageAnalysis &sa) {
+            const int min_rvar = (std::max)(2, ctx.tuning.tactics.contraction_min_rvar_extent);
+            const bool has_contraction = any_stage(node, [&](const StageAnalysis &sa) {
                 if (!sa.algebra.contraction.has_value() || sa.rvars.empty()) {
                     return false;
                 }
                 int64_t total_rv = 1;
                 for (const auto &rv : sa.rvars) {
                     total_rv *= (std::max<int64_t>)(1, rv.extent_est);
-                    if (total_rv >= 16) {
+                    if (total_rv >= min_rvar) {
                         return true;
                     }
                 }
@@ -95,7 +96,8 @@ public:
                     !gtune.enable_reuse_matrix_axis) {
                     continue;
                 }
-                const auto shapes = synthesize_cpu_register_micro_tiles(ctx.hw_model, gtune, /*max_results=*/4);
+                const auto shapes = synthesize_cpu_register_micro_tiles(
+                    ctx.hw_model, gtune, ctx.tuning.tactics.accumulator_blocking_max_cpu_shapes);
                 const std::vector<std::string> pargs = get_pure_storage_args(node);
                 std::vector<std::string> reuse_order;
                 if (node.preferred_reuse_lane_dim > 0 &&
@@ -214,7 +216,8 @@ public:
                 const int reg_cap = max_live_ssa_unroll(
                     node, 1, hw, /*is_gpu=*/true, gtune.register_accum_utilization_cap);
                 const auto shapes = synthesize_gpu_register_tiles(
-                    max_rdim, (std::max)(4, reg_cap * 2), /*max_results=*/2);
+                    max_rdim, (std::max)(4, reg_cap * 2),
+                    ctx.tuning.tactics.accumulator_blocking_max_gpu_shapes);
                 const int bx = (std::min)(warp, 16);
                 const int by = (std::max)(4, (std::min)(8, ctx.hw_model.caps.max_gpu_workgroup_threads / bx));
                 for (const GpuRegisterTileShape &rt : shapes) {
