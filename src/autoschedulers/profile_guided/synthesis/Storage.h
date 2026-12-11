@@ -206,6 +206,12 @@ void try_attach_self_wrap_scatter(const PlacementState &state,
                                   const FuncNode &node,
                                   FuncScheduleSpec &spec);
 
+// Internal GPU spatial-scatter self-wrap helper (implemented in `synthesis/StorageGPU.cpp`).
+void self_wrap_gpu_spatial_scatter(const FuncNode &node,
+                                   FuncScheduleSpec &spec,
+                                   int scatter_dim,
+                                   uint64_t cap_b);
+
 // Shared lattice-placement helpers used by both `Placement.cpp` (CPU) and `PlacementGPU.cpp` (GPU).
 struct RVarFusionCandidate {
     bool valid = false;

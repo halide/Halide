@@ -60,6 +60,8 @@ add_library(
     synthesis/ReductionGPU.cpp
     synthesis/Rewrites.cpp
     synthesis/Storage.cpp
+    synthesis/StorageCPU.cpp
+    synthesis/StorageGPU.cpp
     synthesis/Tactics.cpp
     synthesis/TensorTiler.cpp
     synthesis/Tiling.cpp
