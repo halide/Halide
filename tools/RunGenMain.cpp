@@ -139,8 +139,10 @@ Flags:
         sample set.
 
     --benchmark_min_time=DURATION_SECONDS [default = 0.1]:
-        Override the default minimum desired benchmarking time; ignored if
-        --benchmarks is not also specified.
+        Override the default minimum desired benchmarking time, and set the
+        maximum to four times that; ignored if --benchmarks is not also
+        specified. The defaults can also be set with the HL_BENCHMARK_MIN_TIME,
+        HL_BENCHMARK_MAX_TIME, and HL_BENCHMARK_MIN_ITERS environment variables.
 
     --track_memory:
         Override Halide memory allocator to track high-water mark of memory
@@ -398,7 +400,7 @@ int main(int argc, char **argv) {
     bool benchmark = false;
     bool track_memory = false;
     bool describe = false;
-    double benchmark_min_time = BenchmarkConfig().min_time;
+    BenchmarkConfig benchmark_config;
     std::string default_input_buffers;
     std::string default_input_scalars;
     std::string benchmarks_flag_value;
@@ -461,9 +463,10 @@ int main(int argc, char **argv) {
                 benchmarks_flag_value = flag_value;
                 benchmark = true;
             } else if (flag_name == "benchmark_min_time") {
-                if (!parse_scalar(flag_value, &benchmark_min_time)) {
+                if (!parse_scalar(flag_value, &benchmark_config.min_time)) {
                     fail() << "Invalid value for flag: " << flag_name;
                 }
+                benchmark_config.max_time = benchmark_config.min_time * 4;
             } else if (flag_name == "default_input_buffers") {
                 default_input_buffers = flag_value;
                 if (default_input_buffers.empty()) {
@@ -616,7 +619,7 @@ int main(int argc, char **argv) {
         if (benchmarks_flag_value != "all") {
             fail() << "The only valid value for --benchmarks is 'all'";
         }
-        r.run_for_benchmark(benchmark_min_time);
+        r.run_for_benchmark(benchmark_config);
     } else {
         r.run_for_output();
     }

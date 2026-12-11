@@ -96,14 +96,13 @@ Buffer<float, 1> load_fc_bias(std::string shapefile, std::string datafile) {
 }
 
 int main(int argc, char **argv) {
-    if (argc < 3) {
-        printf("Usage: iterations weight_dir seed output_file");
+    if (argc < 4) {
+        printf("Usage: weight_dir seed output_file");
         return -1;
     }
-    int iterations = atoi(argv[1]);
-    std::string weight_dir = argv[2];
-    int seed = atoi(argv[3]);
-    std::string output_file = argv[4];
+    std::string weight_dir = argv[1];
+    int seed = atoi(argv[2]);
+    std::string output_file = argv[3];
 
     Buffer<float, 3> input(3, 224, 224);
     Buffer<float, 1> output(1000);
@@ -245,8 +244,8 @@ int main(int argc, char **argv) {
     input.for_each_value([&e2](float &v) {
         v = e2() / (float)e2.max();
     });
-    printf("Running Resnet50 for %d iterations....\n", iterations);
-    double best = benchmark(iterations, 1, [&]() {
+    printf("Running Resnet50...\n");
+    double best = benchmark([&]() {
         resnet50(input,
                  conv1_gamma,
                  unroll_array_of_4_buffers(br1_gamma),
