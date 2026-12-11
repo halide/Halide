@@ -552,6 +552,7 @@ table FuncSchedule {
     memoize_eviction_key: Expr;
     type_change_checks: [TypeChangeCheck];
     storage_splits: [StorageSplit];
+    storage_order_explicit: bool;
 }
 
 table Specialization {
@@ -667,6 +668,7 @@ table BufferConstraint {
     stride: Expr;
     min_estimate: Expr;
     extent_estimate: Expr;
+    stride_is_explicit: bool;
 }
 
 table Parameter {

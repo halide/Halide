@@ -324,7 +324,9 @@ void Parameter::set_extent_constraint(int dim, const Expr &e) {
 void Parameter::set_stride_constraint(int dim, const Expr &e) {
     check_is_buffer();
     check_dim_ok(dim);
-    contents->buffer_constraints[dim].stride = remove_self_references(*this, e);
+    auto &constraint = contents->buffer_constraints[dim];
+    constraint.stride = remove_self_references(*this, e);
+    constraint.stride_is_explicit = e.defined();
 }
 
 void Parameter::set_min_constraint_estimate(int dim, const Expr &min) {

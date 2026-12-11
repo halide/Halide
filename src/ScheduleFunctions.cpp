@@ -2545,8 +2545,46 @@ bool validate_schedule(Function f, const Stmt &s, const Target &target, bool is_
 
 void validate_output_schedules(const vector<Function> &outputs) {
     for (Function f : outputs) {
-        // Treat unscheduled as root
         FuncSchedule &sched = f.schedule();
+
+        auto reject_storage_directive = [&](const char *directive, const string &var = {}) {
+            user_error << directive << (var.empty() ? "" : " on dimension " + var)
+                       << " is only supported for internal allocations, but "
+                       << f.name() << " is a pipeline output. Use output_buffer() or "
+                       << "output_buffers() to constrain a caller-provided buffer.\n";
+        };
+        if (!sched.storage_splits().empty()) {
+            reject_storage_directive("split_storage");
+        }
+        if (sched.storage_order_explicit()) {
+            reject_storage_directive("reorder_storage");
+        }
+        if (sched.memory_type() != MemoryType::Auto) {
+            reject_storage_directive("store_in");
+        }
+        if (sched.ring_buffer().defined()) {
+            reject_storage_directive("ring_buffer");
+        }
+        const auto &dims = sched.storage_dims();
+        internal_assert(dims.size() == f.args().size());
+        for (size_t i = 0; i < dims.size(); ++i) {
+            const StorageDim &dim = dims[i];
+            // Older serialized schedules only record the final storage order.
+            if (dim.var != f.args()[i]) {
+                reject_storage_directive("reorder_storage");
+            }
+            if (dim.alignment.defined()) {
+                reject_storage_directive("align_storage", dim.var);
+            }
+            if (dim.bound.defined()) {
+                reject_storage_directive("bound_storage", dim.var);
+            }
+            if (dim.fold_factor.defined()) {
+                reject_storage_directive("fold_storage", dim.var);
+            }
+        }
+
+        // Treat unscheduled as root
         for (LoopLevel *l : {&sched.compute_level(), &sched.store_level(), &sched.hoist_storage_level()}) {
             if (l->is_inlined()) {
                 *l = LoopLevel::root();
@@ -2559,6 +2597,53 @@ void validate_output_schedules(const vector<Function> &outputs) {
                     << sched.compute_level() << ", "
                     << sched.store_level() << ", and "
                     << sched.hoist_storage_level() << " respectively.\n";
+            }
+        }
+    }
+}
+
+string find_output_buffer_constraint(const Parameter &buffer) {
+    if (buffer.host_alignment() != buffer.type().bytes()) {
+        return "host alignment";
+    }
+    if (buffer.memory_type() != MemoryType::Auto) {
+        return "memory type";
+    }
+
+    // Estimates are valid for intermediate Funcs and are also stored here.
+    const auto &dims = buffer.buffer_constraints();
+    for (size_t i = 0; i < dims.size(); ++i) {
+        const BufferConstraint &dim = dims[i];
+        if (dim.min.defined()) {
+            return concat_strings("min of dimension ", i);
+        }
+        if (dim.extent.defined()) {
+            return concat_strings("extent of dimension ", i);
+        }
+        // Older serialized pipelines don't record whether a stride was explicit.
+        // The only implicit stride constraint is unit stride in dimension zero.
+        if (dim.stride.defined() && (dim.stride_is_explicit || i != 0 || !is_const_one(dim.stride))) {
+            return concat_strings("stride of dimension ", i);
+        }
+    }
+    return {};
+}
+
+void validate_output_buffer_constraints(const vector<Function> &outputs, const map<string, Function> &env) {
+    // In older serialized pipelines, a clone can share its original's buffer
+    // Parameters. If a Parameter describes an actual output, its constraints apply.
+    set<Parameter> output_buffers;
+    for (const Function &f : outputs) {
+        const auto &buffers = f.output_buffers();
+        output_buffers.insert(buffers.begin(), buffers.end());
+    }
+    for (const auto &[name, f] : env) {
+        for (const Parameter &buffer : f.output_buffers()) {
+            if (!output_buffers.count(buffer)) {
+                const string constraint = find_output_buffer_constraint(buffer);
+                user_assert(constraint.empty())
+                    << "Cannot constrain the " << constraint << " of output buffer \"" << buffer.name()
+                    << "\" because Func \"" << name << "\" is not a pipeline output.\n";
             }
         }
     }
@@ -2759,6 +2844,7 @@ Stmt schedule_functions(const vector<Function> &outputs,
     any_memoized = false;
 
     validate_output_schedules(outputs);
+    validate_output_buffer_constraints(outputs, env);
 
     validate_fused_groups_schedule(fused_groups, env);
 
