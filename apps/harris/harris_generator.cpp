@@ -75,10 +75,7 @@ public:
         if (!using_autoscheduler()) {
             Var xi("xi"), yi("yi");
             if (get_target().has_feature(Target::CUDATileIR)) {
-                output.gpu_tile(x, y, xi, yi, 64, 8);
-                for (Func f : {gray, Ix, Iy}) {
-                    f.compute_root().gpu_tile(x, y, xi, yi, 64, 8);
-                }
+                output.gpu_tile(x, y, xi, yi, 128, 4);
             } else if (get_target().has_gpu_feature()) {
                 // 0.253ms on a 2060 RTX
                 output.gpu_tile(x, y, xi, yi, 62, 14)
