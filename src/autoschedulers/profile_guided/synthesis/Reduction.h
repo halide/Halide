@@ -3,10 +3,16 @@
 
 #include "Config.h"
 #include "analysis/Analyzer.h"
+#include "analysis/Dataflow.h"
 #include "analysis/ProxyTrace.h"
 #include "hardware/Profile.h"
 #include "schedule/Schedule.h"
 #include "synthesis/CandidateConfig.h"
+
+#include <cstdint>
+#include <set>
+#include <string>
+#include <vector>
 
 namespace Halide {
 namespace Internal {
@@ -32,6 +38,52 @@ std::vector<int> synthesize_rfactor_splits(int64_t rvar_extent,
                                            int64_t pure_parallelism,
                                            int64_t target_parallelism,
                                            int natural_v);
+
+// Internal helpers shared between `Reduction.cpp` (CPU) and `ReductionGPU.cpp` (GPU).
+int64_t compute_rdom_total_extent(const StageDimsInfo &dims);
+
+void partition_stage_rvars_for_staging(StageScheduleSpec &st,
+                                       const StageDimsInfo &dims,
+                                       bool expose_outer_rvar,
+                                       int chunk,
+                                       bool unroll_small_inner,
+                                       const GrammarConfig &gtune,
+                                       std::set<std::string> &used_vars,
+                                       std::vector<std::string> &inner_rvars,
+                                       std::vector<std::string> &outer_rvars,
+                                       bool is_gpu = false);
+
+void apply_cpu_update_stage(StageScheduleSpec &st,
+                            FuncScheduleSpec &spec,
+                            const FuncNode &node,
+                            int stage_index,
+                            const StageDimsInfo &dims,
+                            const StageAnalysis *sa,
+                            const AssocCheckInfo &assoc,
+                            bool is_seq_recurrence,
+                            bool is_scatter,
+                            const CPUCandidateConfig &cpu_cfg,
+                            const Target &target,
+                            const HardwareProfile &hw,
+                            const GrammarConfig &gtune,
+                            int natural_v,
+                            int eff_threads,
+                            std::set<std::string> &used_vars);
+
+void apply_gpu_update_stage(StageScheduleSpec &st,
+                            FuncScheduleSpec &spec,
+                            const FuncNode &node,
+                            const StageDimsInfo &dims,
+                            const std::vector<int64_t> *compute_box_extents,
+                            const StageAnalysis *sa,
+                            const AssocCheckInfo &assoc,
+                            bool is_seq_recurrence,
+                            bool is_scatter,
+                            const Target &target,
+                            const HardwareProfile &hw,
+                            const GPUCandidateConfig &gpu_cfg,
+                            const GrammarConfig &gtune,
+                            std::set<std::string> &used_vars);
 
 }  // namespace ProfileGuided
 }  // namespace Autoscheduler

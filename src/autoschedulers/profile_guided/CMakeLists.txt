@@ -48,15 +48,23 @@ add_library(
     search/Surrogate.cpp
     search/Verifier.cpp
     synthesis/Candidates.cpp
+    synthesis/CandidatesCPU.cpp
+    synthesis/CandidatesGPU.cpp
     synthesis/CegarTactics.cpp
     synthesis/Legality.cpp
     synthesis/Placement.cpp
+    synthesis/PlacementCPU.cpp
+    synthesis/PlacementGPU.cpp
     synthesis/Reduction.cpp
+    synthesis/ReductionCPU.cpp
+    synthesis/ReductionGPU.cpp
     synthesis/Rewrites.cpp
     synthesis/Storage.cpp
     synthesis/Tactics.cpp
     synthesis/TensorTiler.cpp
     synthesis/Tiling.cpp
+    synthesis/TilingCPU.cpp
+    synthesis/TilingGPU.cpp
     util/Sha256.cpp
 )
 

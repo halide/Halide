@@ -3,10 +3,16 @@
 
 #include "Config.h"
 #include "analysis/Analyzer.h"
+#include "analysis/Dataflow.h"
 #include "analysis/ProxyTrace.h"
+#include "hardware/Model.h"
 #include "hardware/Profile.h"
 #include "schedule/Schedule.h"
 #include "synthesis/CandidateConfig.h"
+
+#include <set>
+#include <string>
+#include <vector>
 
 namespace Halide {
 namespace Internal {
@@ -53,6 +59,32 @@ std::vector<int> synthesize_outer_tile_factors(int64_t extent,
                                                int active_buffers,
                                                const HardwareProfile &hw,
                                                const GrammarConfig &gtune);
+
+// Internal CPU pure-stage tiling dispatcher (implemented in `synthesis/TilingCPU.cpp`).
+void apply_cpu_canonical_tiling(FuncScheduleSpec &spec,
+                                StageScheduleSpec &st,
+                                const FuncNode &node,
+                                const StageDimsInfo &dims,
+                                const TraceReport *trace,
+                                const Target &target,
+                                const HardwareProfile &hw,
+                                const CPUCandidateConfig &cpu_cfg,
+                                const GrammarConfig &gtune,
+                                const std::vector<int64_t> *compute_box_extents,
+                                std::set<std::string> &used_vars);
+
+// Internal GPU pure-stage tiling dispatcher (implemented in `synthesis/TilingGPU.cpp`).
+void apply_gpu_canonical_tiling(FuncScheduleSpec &spec,
+                                StageScheduleSpec &st,
+                                const FuncNode &node,
+                                const StageDimsInfo &dims,
+                                const Target &target,
+                                const HardwareCapabilities &target_caps,
+                                const HardwareProfile &hw,
+                                const GPUCandidateConfig &gpu_cfg,
+                                const GrammarConfig &gtune,
+                                const std::vector<int64_t> *compute_box_extents,
+                                std::set<std::string> &used_vars);
 
 }  // namespace ProfileGuided
 }  // namespace Autoscheduler
