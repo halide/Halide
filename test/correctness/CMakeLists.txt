@@ -56,6 +56,7 @@ tests(
     bad_rvar_order.cpp
     bad_schedule.cpp
     bad_store_at.cpp
+    benchmark_environment.cpp
     bit_counting.cpp
     bits_known.cpp
     bitwise_ops.cpp

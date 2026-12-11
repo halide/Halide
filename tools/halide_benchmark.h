@@ -117,11 +117,22 @@ inline double benchmark(uint64_t samples, uint64_t iterations, const std::functi
 constexpr uint64_t kBenchmarkMaxIterations = 1000000000;
 
 inline double benchmark_getenv(const char *name, double default_value) {
+#ifdef _MSC_VER
+    char *value = nullptr;
+    size_t size = 0;
+    if (_dupenv_s(&value, &size, name) != 0 || !value) {
+        return default_value;
+    }
+    double result = *value ? std::atof(value) : default_value;
+    std::free(value);
+    return result;
+#else
     const char *value = std::getenv(name);
     if (value && *value) {
         return std::atof(value);
     }
     return default_value;
+#endif
 }
 
 // The defaults below can be overridden with the environment variables
