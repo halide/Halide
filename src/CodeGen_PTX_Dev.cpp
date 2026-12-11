@@ -51,6 +51,7 @@ public:
                     const std::vector<DeviceArgument> &args) override;
 
     void set_kernel_max_registers(int n) override;
+    void set_kernel_min_resident_blocks(int n) override;
 
     static void test();
 
@@ -70,6 +71,7 @@ protected:
 
     /** What the schedule asked for, if anything. Zero leaves it to ptxas. */
     int kernel_max_registers = 0;
+    int kernel_min_resident_blocks = 0;
 
     /** (Re)initialize the PTX module. This is separate from compile, since
      * a PTX device module will often have many kernels compiled into it for
@@ -99,6 +101,9 @@ protected:
     std::string mattrs() const override;
     bool use_soft_float_abi() const override;
     int native_vector_bits() const override;
+    int external_buffer_alignment(const Parameter &p) const override {
+        return p.device_alignment();
+    }
     bool promote_indices() const override {
         return false;
     }
@@ -235,6 +240,10 @@ void CodeGen_PTX_Dev::set_kernel_max_registers(int n) {
     kernel_max_registers = n;
 }
 
+void CodeGen_PTX_Dev::set_kernel_min_resident_blocks(int n) {
+    kernel_min_resident_blocks = n;
+}
+
 void CodeGen_PTX_Dev::add_kernel(Stmt stmt,
                                  const std::string &name,
                                  const std::vector<DeviceArgument> &args) {
@@ -334,6 +343,9 @@ void CodeGen_PTX_Dev::add_kernel(Stmt stmt,
         function->addFnAttr("nvvm.maxnreg", std::to_string(kernel_max_registers));
         debug(2) << "Kernel " << name << " is capped at "
                  << kernel_max_registers << " registers per thread\n";
+    }
+    if (kernel_min_resident_blocks > 0) {
+        function->addFnAttr("nvvm.minctasm", std::to_string(kernel_min_resident_blocks));
     }
 
     // Now verify the function is ok
@@ -853,7 +865,8 @@ void CodeGen_PTX_Dev::visit(const Load *op) {
     // TODO: lanes >= 4, not lanes == 4
     if (is_const_one(op->predicate) && r && is_const_one(r->stride) && r->lanes == 4 && op->type.bits() == 32) {
         ModulusRemainder align = op->alignment;
-        if (align.modulus % 4 == 0 && align.remainder % 4 == 0) {
+        bool base_aligned = op->param.defined() ? external_buffer_alignment(op->param) % 16 == 0 : !op->image.defined();
+        if (base_aligned && align.modulus % 4 == 0 && align.remainder % 4 == 0) {
             Expr index = simplify(r->base / 4);
             Expr equiv = Load::make(UInt(128), op->name, index,
                                     op->image, op->param, const_true(), align / 4, op->is_streaming);
@@ -1163,7 +1176,8 @@ void CodeGen_PTX_Dev::visit(const Store *op) {
     // TODO: lanes >= 4, not lanes == 4
     if (is_const_one(op->predicate) && r && is_const_one(r->stride) && r->lanes == 4 && op->value.type().bits() == 32) {
         ModulusRemainder align = op->alignment;
-        if (align.modulus % 4 == 0 && align.remainder % 4 == 0) {
+        bool base_aligned = !op->param.defined() || external_buffer_alignment(op->param) % 16 == 0;
+        if (base_aligned && align.modulus % 4 == 0 && align.remainder % 4 == 0) {
             Expr index = simplify(r->base / 4);
             Expr value = reinterpret(UInt(128), op->value);
             Stmt equiv = op->with(value, index, const_true(), align / 4);

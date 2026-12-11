@@ -633,9 +633,11 @@ void create_static_library(const std::vector<std::string> &src_files_in, const T
         new_members.push_back(std::move(*new_member));
     }
 
+    const llvm::Triple triple = Internal::get_triple_for_target(target);
+
     // LLVM can't write MS PE/COFF Lib format, which is almost-but-not-quite
     // the same as GNU ar format.
-    if (Internal::get_triple_for_target(target).isWindowsMSVCEnvironment()) {
+    if (triple.isWindowsMSVCEnvironment()) {
         std::ofstream f(dst_file, std::ios_base::trunc | std::ios_base::binary);
         user_assert(f.is_open()) << "Failed to open archive for writing: " << dst_file << "\n";
         Internal::Archive::write_coff_archive(f, new_members);
@@ -645,7 +647,7 @@ void create_static_library(const std::vector<std::string> &src_files_in, const T
         return;
     }
 
-    const auto kind = Internal::get_triple_for_target(target).isOSDarwin() ? llvm::object::Archive::K_BSD : llvm::object::Archive::K_GNU;
+    const auto kind = triple.isOSDarwin() ? llvm::object::Archive::K_BSD : llvm::object::Archive::K_GNU;
     const bool thin = false;
     auto result = llvm::writeArchive(dst_file, new_members,
                                      llvm::SymtabWritingMode::NormalSymtab, kind,

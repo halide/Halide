@@ -15,6 +15,7 @@ tests(
     aligned_split_reduction.cpp
     ambiguous_inline_reductions.cpp
     amx_matmul.cpp
+    apple_deployment_target.cpp
     argmax.cpp
     arm64e_codegen.cpp
     arm_cpu_detect.cpp
@@ -252,6 +253,7 @@ tests(
     gpu_condition_lifting.cpp
     gpu_cpu_simultaneous_read.cpp
     gpu_data_flows.cpp
+    gpu_device_alignment.cpp
     gpu_different_blocks_threads_dimensions.cpp
     gpu_dynamic_and_register_realization.cpp
     gpu_dynamic_shared.cpp
@@ -265,6 +267,8 @@ tests(
     gpu_many_kernels.cpp
     gpu_max_registers.cpp
     gpu_metal_completion_handler_error_check.cpp
+    gpu_min_resident_blocks.cpp
+    gpu_metal_large_scalar_args.cpp
     gpu_mixed_dimensionality.cpp
     gpu_mixed_shared_mem_types.cpp
     gpu_multi_kernel.cpp
@@ -380,6 +384,7 @@ tests(
     memoize_cloned.cpp
     memoize_different_compute_store.cpp
     memoize_output_invalid.cpp
+    memoize_prune_in_use.cpp
     memoize_redefine_eviction_key.cpp
     metal_precompiled_shaders.cpp
     metal_threads_too_large.cpp
@@ -400,6 +405,7 @@ tests(
     narrow_predicates.cpp
     negative_split_factors.cpp
     nested_tail_strategies.cpp
+    nested_vectors_after_flattening.cpp
     newtons_method.cpp
     no_default_device.cpp
     no_metadata.cpp
@@ -470,6 +476,7 @@ tests(
     rfactor_guarded_merge.cpp
     rfactor_inner_dim_non_commutative.cpp
     rfactor_specialize_rvar_bounds.cpp
+    rotate_registers.cpp
     round.cpp
     round_up_and_blend_race.cpp
     run_process.cpp
@@ -499,6 +506,7 @@ tests(
     sliding_reduction.cpp
     sliding_window.cpp
     sliding_window_cascade.cpp
+    sliding_window_in_registers.cpp
     sme_streaming.cpp
     sme_streaming_without_target_feature.cpp
     solve.cpp
@@ -808,6 +816,7 @@ set_target_properties(
     correctness_sliding_over_guard_with_if
     correctness_sliding_reduction
     correctness_sliding_window
+    correctness_sliding_window_in_registers
     correctness_stage_strided_loads
     correctness_storage_folding
     # keep-sorted end

@@ -218,6 +218,29 @@ def test_target():
         "Target feature arm64e_x1 cannot be combined with simulator.",
     )
 
+    # TargetOSVersion and min_os_version
+    v_empty = hl.TargetOSVersion()
+    assert v_empty.empty() and not bool(v_empty) and str(v_empty) == ""
+
+    v14 = hl.TargetOSVersion(14)
+    v15_2_1 = hl.TargetOSVersion(15, 2, 1)
+    assert not v14.empty() and bool(v14)
+    assert v14 == hl.TargetOSVersion(14, 0, 0)
+    assert v14 < v15_2_1 and v15_2_1 > v14
+    assert (v14.major_version, v14.minor_version, v14.patch_version) == (14, 0, 0)
+    assert str(v14) == "14.0" and str(v15_2_1) == "15.2.1"
+
+    t_min_os = hl.Target("arm-64-ios14")
+    assert t_min_os.min_os_version == v14
+    assert t_min_os.to_string() == "arm-64-ios14.0"
+    assert hl.Target("arm-64-macos").with_min_os_version(
+        hl.TargetOSVersion(13, 5)
+    ) == hl.Target("arm-64-macos13.5")
+    assert_invalid_target(
+        "arm-64-linux15.0",
+        "Target min_os_version is only supported on iOS and macOS.",
+    )
+
     # with_feature with non-convertible lists
     try:
         t1 = hl.Target(hl.TargetOS.Linux, hl.TargetArch.X86, 32, ["this is a string"])
