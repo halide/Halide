@@ -37,13 +37,6 @@ void schedule_wrapper_tiling(Func &wrap,
     if (!w_args.empty() && vn.align_modulus > 0) {
         wrap.align_storage(w_args[0], vn.align_modulus);
     }
-    for (const BoundExtentSpec &be : vn.bound_extents) {
-        for (const Var &wa : w_args) {
-            if (wa.name() == be.dim_var && be.extent > 0) {
-                wrap.bound_extent(wa, be.extent);
-            }
-        }
-    }
 
     const int vec_w = (std::max)(1, vn.vec_lanes);
     if (!target.has_gpu_feature()) {

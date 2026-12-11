@@ -870,10 +870,17 @@ void append_stage_reshaping_and_bindings_cpp(const FuncScheduleSpec &spec,
             sim_st.mark_parallel(b.var);
             chain.push_back(".vectorize(" + vars.ref(b.var, is_rv) + ")");
             break;
-        case LoopAnnotation::Parallel:
-            sim_st.mark_parallel(b.var);
-            chain.push_back(".parallel(" + vars.ref(b.var, is_rv) + ")");
+        case LoopAnnotation::Parallel: {
+            const bool cpu_self_wrap =
+                !target.has_gpu_feature() &&
+                std::any_of(spec.stagings.begin(), spec.stagings.end(),
+                            [](const StagingSpec &vn) { return vn.kind == StagingKind::SelfWrapRoot; });
+            if (!cpu_self_wrap) {
+                sim_st.mark_parallel(b.var);
+                chain.push_back(".parallel(" + vars.ref(b.var, is_rv) + ")");
+            }
             break;
+        }
         case LoopAnnotation::Unroll:
             sim_st.touched = true;
             chain.push_back(".unroll(" + vars.ref(b.var, is_rv) + ")");

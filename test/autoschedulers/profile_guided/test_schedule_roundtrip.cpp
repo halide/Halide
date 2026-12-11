@@ -41,19 +41,7 @@ struct TableEntry {
 // Cases where the emitted `.schedule.h` currently lowers differently from `apply_to_pipeline`.
 // Each is reported as KNOWN-FAILING instead of failing the test; remove entries once fixed.
 const std::map<std::string, std::string> &known_failing() {
-    static const std::string self_wrap_cpu =
-        "CPU SelfWrapRoot: apply_to_pipeline serializes the wrapped Func's outer loops, but the "
-        "emitted header keeps them parallel";
-    static const std::string wrap_bounds =
-        "WrapEdge bound_extents: apply_to_pipeline bounds the wrapper's dim _0 to the wrong extent "
-        "(explicit_bounds_too_small), while the emitted header omits the bound";
-    static const std::map<std::string, std::string> cases = {
-        {"row_histogram__arm64_osx_sme2__self_wrap_root", self_wrap_cpu},
-        {"row_histogram__x86_64_linux_spr__self_wrap_root", self_wrap_cpu},
-        {"gemm_f32__arm64_osx_metal__gpu_lanes", wrap_bounds},
-        {"gemm_f32__arm64_osx_metal__bound_extents", wrap_bounds},
-        {"gemm_f32__cuda_sm80__wrap_edge", wrap_bounds},
-    };
+    static const std::map<std::string, std::string> cases = {};
     return cases;
 }
 
