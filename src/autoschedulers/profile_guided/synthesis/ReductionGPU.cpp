@@ -682,7 +682,10 @@ void apply_gpu_update_stage(StageScheduleSpec &st,
                             const GPUCandidateConfig &gpu_cfg,
                             const GrammarConfig &gtune,
                             std::set<std::string> &used_vars) {
-    const int max_threads = gpu_max_threads(hw, gtune);
+    int max_threads = gpu_max_threads(hw, gtune);
+    if (HardwareCapabilities::from_target(target).portable_gpu_workgroup_cap) {
+        max_threads = (std::min)(max_threads, gtune.portable_gpu_max_workgroup);
+    }
     const int warp = gpu_warp(hw);
     const Type out_t = widest_output_type(node);
     const bool gpu_atomic_ok = assoc.associative && assoc.commutative && !assoc.lhs_self_referential &&

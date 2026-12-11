@@ -336,26 +336,16 @@ formulas.
 
 **Correctness bugs**
 
-- Phase 2 fast-path guards are built from a moved-from tree in
-  `CpuCandidateEnumerator::run_cpu_cfg`, so only duplicate candidates get a
-  guarded twin (`depthwise_separable_conv` CPU, compact DAGs).
-- Clone-cone splitting checks but never reserves `GPUShared`/L2 capacity;
-  CPU-only post-passes (async rings, prefetch, scanline `SplitCone`) run on GPU
-  targets when `stage_rvar_in_shared` is false; Reduction GPU update stages skip
-  the portable workgroup clamp.
-- TensorTiler passes dim indices 1/2 as `select_tail_strategy` stage indices.
+- Clone-cone splitting checks but never reserves `GPUShared`/L2 capacity.
 - TLB repair can change a split without reporting it, and repairs mutate
   candidates that are later rejected and reused by the soft fallback.
 - `SelfWrapRoot` reuses `reg_unroll_x/y` for its scatter dim and x tile (hash
-  collisions); the Pruner diversity signature uses a sticky `has_self_wrap`.
+  collisions).
 - Phase 4 moves ignore `ScheduleLock::Storage`; SME streaming and CUDA
   max-registers are stored twice, so a Legality veto of one copy is bypassed by
-  the other; specialization suppression reads async flags before they are
-  validated; some checks index stage specs by position, not `stage_index`;
-  `have_matching_split_specs` compares fuse counts, not fused vars.
+  the other; some checks index stage specs by position, not `stage_index`.
 - `inline_cheaper_to_recompute` runs inside the legality pass and undoes
   deliberate `ComputeRoot` proposals.
-- Proxy-trace refined bounds never reach `stages[*].pure_dims`.
 
 **Cost model unification**
 
@@ -888,3 +878,34 @@ Key structural cleanups in the same pass:
 - Renamed `units/schedule_tree_test.cpp` → `schedule_test.cpp` and
   `units/schedule_state_test.cpp` → `state_test.cpp`. Golden snapshots and
   emitted round-trip headers remain unchanged.
+
+### 5.20 Config completeness, CPU/GPU splits, round-trip & §3 fixes
+
+- Moved `BudgetTimer` to `util/BudgetTimer.h`, extracted shared 64-bit FNV-1a
+  hashing to `util/FnvHash.h`, moved `clamp_int`/`next_power_of_two_int` to
+  `util/SaturatingMath.h`, moved `has_unsafe_race_directive` to
+  `schedule/Schedule`, moved `graft_subgraph_schedules` and the three
+  `synthesize_*` helpers out of `synthesis/Candidates` into `Placement`,
+  `Tiling`, and `Reduction`, dropped the `prim_` prefix in `synthesis/Rewrites`,
+  and split `synthesis/{Candidates,Placement,Storage,Tiling,Reduction}` into
+  symmetric shared + `*CPU.cpp` + `*GPU.cpp` files alongside `CegarTactics.cpp`
+  and decomposed dense helpers across `synthesis/` and `search/`.
+- Added `TacticsConfig` (`"tactics"` section),
+  `GrammarConfig::allowed_directives` (default `"all"`, CLI
+  `allowed_directives=...`, exhaustive `ScheduleDirective` mappings,
+  `Legality`/`Guards` enforcement, and an Emitter/Guards auto-sync unit test),
+  and migrated remaining hardcoded policy/tactic thresholds into `TuningConfig`
+  and `configs/default_config.json`.
+- Cleared all 5 remaining `known_failing()` entries in
+  `test_schedule_roundtrip.cpp` (0 remaining): stopped applying per-thread
+  register `StagingSpec::bound_extents` to the block-level `GPUShared` wrapper
+  in `schedule/Staging.cpp`, and suppressed `.parallel()` emission on Funcs
+  whose outer loops are serialized by CPU `SelfWrapRoot` in
+  `schedule/Emitter.cpp`.
+- Fixed 7 Section 3 correctness bugs: moved-from tree guard bug in
+  `CandidatesCPU.cpp`, `ProxyTrace` bounds propagation to `stages[*].pure_dims`,
+  `TensorTiler` `select_tail_strategy` stage-index bug, CPU-only post-passes
+  running on GPU in `Placement.cpp`, portable workgroup clamp in
+  `ReductionGPU.cpp`, async validation before specialization suppression and
+  fuse-var matching in `Legality.cpp`, and per-Func `has_self_wrap` in
+  `Pruner.cpp` (5 golden snapshots updated).

@@ -270,6 +270,21 @@ void finalize_proxy_trace_summaries(const Pipeline &pipeline,
             }
         }
         if (updated) {
+            for (StageAnalysis &sa : node.stages) {
+                for (size_t pd = 0; pd < sa.pure_dims.size(); ++pd) {
+                    DimBound &sdb = sa.pure_dims[pd];
+                    if (sdb.is_constant) {
+                        continue;
+                    }
+                    for (const DimBound &rdb : node.root_bounds) {
+                        if (rdb.var == sdb.var) {
+                            sdb.min_est = rdb.min_est;
+                            sdb.extent_est = rdb.extent_est;
+                            break;
+                        }
+                    }
+                }
+            }
             int64_t pts = 1;
             for (const DimBound &db : node.root_bounds) {
                 pts *= std::max<int64_t>(1, db.extent_est);

@@ -1259,9 +1259,11 @@ void apply_placement_and_storage(ScheduleTree &tree,
         place_subgraph_func(state, tree, ctx, sg.func_indices[pos]);
     }
 
-    if (is_gpu && gpu_cfg.stage_rvar_in_shared) {
-        stage_external_producer_bricks(state, tree, ctx, sg);
-        pair_cowrap_siblings(tree, dag);
+    if (is_gpu) {
+        if (gpu_cfg.stage_rvar_in_shared) {
+            stage_external_producer_bricks(state, tree, ctx, sg);
+            pair_cowrap_siblings(tree, dag);
+        }
     } else {
         mark_async_ring_producers(state, tree, ctx, sg);
         attach_cpu_prefetches(state, tree, ctx, sg);

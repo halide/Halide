@@ -79,14 +79,19 @@ struct CpuCandidateEnumerator {
         if (ccfg.enable_compute_with) {
             try_apply_sibling_compute_with(cand, dag, trace_ptr, sg);
         }
+        const bool try_guarded = (priority && dag.subgraphs.size() <= 2 && dag.nodes.size() < 10);
+        ScheduleTree guarded;
+        if (try_guarded) {
+            guarded = cand;
+        }
+        const uint64_t orig_hash = cand.structural_hash();
         emit_unique_candidate(cand, priority, dag, trace_ptr, target, hw, gtune, buckets);
         // For compact <=2-subgraph CPU pipelines (<10 nodes), Phase 3a compiles `.specialize()`
         // fast paths directly; attach synthesized buffer/scalar guards onto priority candidates
         // so sub-ms CPU kernels do not depend on Phase 4 budget to discover them.
-        if (priority && dag.subgraphs.size() <= 2 && dag.nodes.size() < 10) {
-            ScheduleTree guarded = cand;
+        if (try_guarded) {
             synthesize_fast_path_guards(guarded, dag, gtune);
-            if (guarded.structural_hash() != cand.structural_hash()) {
+            if (guarded.structural_hash() != orig_hash) {
                 emit_unique_candidate(guarded, /*priority=*/true, dag, trace_ptr, target, hw, gtune, buckets);
             }
         }

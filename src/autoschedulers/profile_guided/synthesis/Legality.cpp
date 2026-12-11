@@ -166,6 +166,13 @@ bool have_matching_split_specs(const StageScheduleSpec &sta, const StageSchedule
             return false;
         }
     }
+    for (size_t k = 0; k < sta.fuses.size(); ++k) {
+        if (sta.fuses[k].var1 != stb.fuses[k].var1 ||
+            sta.fuses[k].var2 != stb.fuses[k].var2 ||
+            sta.fuses[k].fused_var != stb.fuses[k].fused_var) {
+            return false;
+        }
+    }
     return true;
 }
 
@@ -1471,11 +1478,15 @@ void apply_hardware_binding_and_legality(ScheduleTree &tree,
     // Per-Func post-pass over directives that depend on other Funcs' final placements and loops.
     const HardwareCapabilities target_caps = HardwareCapabilities::from_target(target);
     const DirectiveCheckContext ctx{dag, trace, target_caps, stage_scopes};
+    // Validate every Func's `async_producer` flag before specialization checks scan `tree.funcs`.
     for (int i = 0; i < n_funcs; ++i) {
         FuncScheduleSpec &sa = tree.funcs[i];
         if (sa.async_producer && !is_async_producer_legal(ctx, tree, i)) {
             sa.async_producer = false;
         }
+    }
+    for (int i = 0; i < n_funcs; ++i) {
+        FuncScheduleSpec &sa = tree.funcs[i];
         prune_illegal_prefetches(ctx, tree, i);
         suppress_unsafe_specializations(ctx, tree, i);
 

@@ -236,6 +236,7 @@ DiversitySignature compute_diversity_signature(const ScheduleTree &candidate,
         const bool is_sink = node.is_structural_cut || node.is_output ||
                              cut_sinks.count(f_idx) || node.consumers.empty();
 
+        bool func_has_self_wrap = false;
         int wrap_mem = -1;
         for (const StagingSpec &vn : spec->stagings) {
             if (vn.kind == StagingKind::WrapEdge) {
@@ -248,6 +249,7 @@ DiversitySignature compute_diversity_signature(const ScheduleTree &candidate,
                     summary.has_compute_with = true;
                 }
             } else if (vn.kind == StagingKind::SelfWrapRoot) {
+                func_has_self_wrap = true;
                 summary.has_self_wrap = true;
             }
         }
@@ -255,7 +257,7 @@ DiversitySignature compute_diversity_signature(const ScheduleTree &candidate,
              << static_cast<int>(spec->memory_type) << ':'
              << (spec->fold_storage.has_value() ? 1 : 0) << ':'
              << spec->unroll_factor << ':'
-             << (summary.has_self_wrap ? 1 : 0) << ':'
+             << (func_has_self_wrap ? 1 : 0) << ':'
              << wrap_mem << ';';
 
         summary.max_reg_unroll = (std::max)(summary.max_reg_unroll, spec->unroll_factor);
