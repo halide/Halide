@@ -1629,6 +1629,56 @@ void apply_rdom_decomposition(FuncScheduleSpec &spec,
     }
 }
 
+namespace {
+
+int nearest_rvar_divisor(int64_t extent, int target) {
+    if (extent <= 1 || target <= 0) {
+        return 0;
+    }
+    const int lo = (std::max)(1, target / 2);
+    const int hi = static_cast<int>((std::min)(extent, static_cast<int64_t>(target) * 2));
+    int best = 0;
+    int best_dist = std::numeric_limits<int>::max();
+    if (hi >= lo && (hi - lo) <= 256) {
+        for (int d = lo; d <= hi; ++d) {
+            if (extent % d == 0) {
+                const int dist = std::abs(d - target);
+                if (dist < best_dist) {
+                    best_dist = dist;
+                    best = d;
+                }
+            }
+        }
+    }
+    return best;
+}
+
+}  // namespace
+
+std::vector<int> synthesize_rfactor_splits(int64_t rvar_extent,
+                                           int64_t pure_parallelism,
+                                           int64_t target_parallelism,
+                                           int natural_v) {
+    const int max_rf = static_cast<int>((std::min)(int64_t{64}, (std::max)(int64_t{2}, rvar_extent)));
+    if (rvar_extent < 4) {
+        return {};
+    }
+    const int64_t deficit = (target_parallelism + (std::max)(int64_t{1}, pure_parallelism) - 1) /
+                            (std::max)(int64_t{1}, pure_parallelism);
+    const int target_rf = clamp_int(static_cast<int>(deficit), 2, max_rf);
+
+    std::set<int> cands;
+    int div = nearest_rvar_divisor(rvar_extent, target_rf);
+    if (div >= 2 && div <= max_rf) {
+        cands.insert(div);
+    }
+    cands.insert(clamp_int(next_power_of_two_int(target_rf), 2, max_rf));
+    if (natural_v >= 2 && natural_v <= max_rf) {
+        cands.insert(natural_v);
+    }
+    return std::vector<int>(cands.begin(), cands.end());
+}
+
 }  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal

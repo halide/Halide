@@ -4,6 +4,7 @@
 #include "analysis/Dataflow.h"
 #include "schedule/Guards.h"
 #include "schedule/Staging.h"
+#include "util/FnvHash.h"
 #include "util/Json.h"
 
 #include <algorithm>
@@ -176,40 +177,18 @@ TailStrategy sanitize_tail_strategy(TailStrategy tail, bool is_rvar, int stage_i
     return tail;
 }
 
+bool has_unsafe_race_directive(const ScheduleTree &tree) {
+    for (const FuncScheduleSpec &fs : tree.funcs) {
+        for (const StageScheduleSpec &st : fs.stages) {
+            if (st.allow_race_conditions) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 namespace {
-
-struct Fnv1a64 {
-    uint64_t state = 14695981039346656037ULL;
-
-    void mix_byte(uint8_t b) {
-        state ^= static_cast<uint64_t>(b);
-        state *= 1099511628211ULL;
-    }
-
-    void mix_u64(uint64_t v) {
-        for (int i = 0; i < 8; ++i) {
-            mix_byte(static_cast<uint8_t>((v >> (i * 8)) & 0xffU));
-        }
-    }
-
-    void mix_i32(int32_t v) {
-        uint32_t u = static_cast<uint32_t>(v);
-        for (int i = 0; i < 4; ++i) {
-            mix_byte(static_cast<uint8_t>((u >> (i * 8)) & 0xffU));
-        }
-    }
-
-    void mix_bool(bool v) {
-        mix_byte(v ? 1U : 0U);
-    }
-
-    void mix_str(const std::string &s) {
-        mix_u64(static_cast<uint64_t>(s.size()));
-        for (char c : s) {
-            mix_byte(static_cast<uint8_t>(static_cast<unsigned char>(c)));
-        }
-    }
-};
 
 const Dim *find_stage_dim(const Stage &stage, const std::string &var_name) {
     return find_dims_entry(stage.get_schedule().dims(), var_name);

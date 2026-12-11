@@ -7,6 +7,7 @@
 #include "analysis/Analyzer.h"
 #include "analysis/ProxyTrace.h"
 #include "hardware/Profile.h"
+#include "util/SaturatingMath.h"
 
 #include <cstdint>
 #include <map>
@@ -31,8 +32,6 @@ struct AssocCheckInfo {
     bool lhs_self_referential = false;
 };
 
-int next_power_of_two_int(int64_t v);
-int clamp_int(int v, int lo, int hi);
 Type widest_output_type(const FuncNode &node);
 int natural_vector_lanes(const FuncNode &node, const HardwareProfile &hw);
 int effective_vector_lanes(int natural_v, int64_t dim_extent);

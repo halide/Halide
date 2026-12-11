@@ -111,6 +111,37 @@ private:
 // Phase 4 CEGAR bottleneck-refinement tactic (implemented in `synthesis/CegarTactics.cpp`).
 std::unique_ptr<ScheduleTactic> make_bottleneck_refinement_tactic();
 
+// Small move-construction helpers shared between `Tactics.cpp` and `CegarTactics.cpp`.
+inline void emit_move(std::vector<ScheduleMove> &out,
+                      std::string tactic_name,
+                      const std::string &target_func,
+                      ScheduleTree cand,
+                      int subgraph_id,
+                      std::set<std::string> mutated_funcs,
+                      double delta_ns) {
+    out.push_back(ScheduleMove{std::move(tactic_name), target_func, std::move(cand), delta_ns,
+                               subgraph_id, std::move(mutated_funcs)});
+}
+
+inline bool has_staging(const FuncScheduleSpec &spec, StagingKind kind) {
+    for (const StagingSpec &vn : spec.stagings) {
+        if (vn.kind == kind) {
+            return true;
+        }
+    }
+    return false;
+}
+
+inline void clear_placement_anchors(FuncScheduleSpec &spec) {
+    spec.placement = PlacementKind::ComputeRoot;
+    spec.compute_at_func.clear();
+    spec.compute_at_var.clear();
+    spec.store_at_func.clear();
+    spec.store_at_var.clear();
+    spec.fold_storage.reset();
+    spec.hoist_storage = false;
+}
+
 }  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal

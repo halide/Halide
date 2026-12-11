@@ -13,6 +13,7 @@
 #include "pruner/Pruner.h"
 #include "schedule/Schedule.h"
 #include "synthesis/Candidates.h"
+#include "synthesis/Placement.h"
 #include "synthesis/Tactics.h"
 
 #include "analytical_seed.h"

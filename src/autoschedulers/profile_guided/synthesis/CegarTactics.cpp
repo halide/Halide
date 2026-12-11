@@ -16,37 +16,14 @@ namespace ProfileGuided {
 
 namespace {
 
-namespace MovePriority {
-constexpr double kSoftCutInline = -1e5;
-constexpr double kSoftCutClone = -8e4;
-constexpr double kLocalRewrite = -1e4;
-}  // namespace MovePriority
-
-void emit_move(std::vector<ScheduleMove> &out,
-               std::string tactic_name,
-               const std::string &target_func,
-               ScheduleTree cand,
-               int subgraph_id,
-               std::set<std::string> mutated_funcs,
-               double delta_ns = MovePriority::kLocalRewrite) {
-    out.push_back(ScheduleMove{std::move(tactic_name), target_func, std::move(cand), delta_ns,
-                               subgraph_id, std::move(mutated_funcs)});
-}
-
-bool has_staging(const FuncScheduleSpec &spec, StagingKind kind) {
-    return std::any_of(spec.stagings.begin(), spec.stagings.end(),
-                       [&](const StagingSpec &vn) { return vn.kind == kind; });
-}
-
-// Detaches `spec` from any host loop: computed and stored at root with no folding or hoisting.
-void clear_placement_anchors(FuncScheduleSpec &spec) {
-    spec.placement = PlacementKind::ComputeRoot;
-    spec.compute_at_func.clear();
-    spec.compute_at_var.clear();
-    spec.store_at_func.clear();
-    spec.store_at_var.clear();
-    spec.fold_storage.reset();
-    spec.hoist_storage = false;
+void emit_local_move(std::vector<ScheduleMove> &out,
+                     std::string tactic_name,
+                     const std::string &target_func,
+                     ScheduleTree cand,
+                     int subgraph_id,
+                     std::set<std::string> mutated_funcs) {
+    emit_move(out, std::move(tactic_name), target_func, std::move(cand),
+              subgraph_id, std::move(mutated_funcs), std::numeric_limits<double>::quiet_NaN());
 }
 
 void clear_compute_with_links(ScheduleTree &tree, const std::string &func_name) {
@@ -231,7 +208,7 @@ void propose_gather_scatter_moves(const ScheduleTree &base_tree,
                 fs->align_dim_var.clear();
                 fs->align_modulus = 0;
             }
-            emit_move(out, "Neighbor", node.name, std::move(cand), node.subgraph_id, {node.name});
+            emit_local_move(out, "Neighbor", node.name, std::move(cand), node.subgraph_id, {node.name});
         }
     }
 
@@ -267,12 +244,12 @@ void propose_gather_scatter_moves(const ScheduleTree &base_tree,
                 sp.factor = (std::max)(sp.factor, cegar_lanes(node, hw_model));
                 set_loop_annotation(fs->stages[0], v0, LoopAnnotation::Serial);
                 set_loop_annotation(fs->stages[0], v1, LoopAnnotation::Vectorize);
-                emit_move(out, "Neighbor", node.name, std::move(cand), node.subgraph_id, {node.name});
+                emit_local_move(out, "Neighbor", node.name, std::move(cand), node.subgraph_id, {node.name});
                 break;
             }
         }
     } else if (a0 != LoopAnnotation::Vectorize) {
-        emit_move(out, "Neighbor", node.name, std::move(cand), node.subgraph_id, {node.name});
+        emit_local_move(out, "Neighbor", node.name, std::move(cand), node.subgraph_id, {node.name});
     }
 }
 
@@ -326,7 +303,7 @@ void propose_cegar_utilization_moves(const ScheduleTree &base_tree,
                 mst.reorder_vars.pop_back();
                 mst.reorder_vars.back() = par_fused;
                 set_loop_annotation(mst, par_fused, LoopAnnotation::Parallel);
-                emit_move(out, "Neighbor", node.name, std::move(cand), node.subgraph_id, {node.name});
+                emit_local_move(out, "Neighbor", node.name, std::move(cand), node.subgraph_id, {node.name});
             }
         }
     }
@@ -351,7 +328,7 @@ void propose_cegar_utilization_moves(const ScheduleTree &base_tree,
             clear_compute_with_links(cand, node.name);
             if (FuncScheduleSpec *fs = cand.find_func(node.name)) {
                 fs->stages[0].splits[sp_i].tail = TailStrategy::ShiftInwards;
-                emit_move(out, "Neighbor", node.name, std::move(cand), node.subgraph_id, {node.name});
+                emit_local_move(out, "Neighbor", node.name, std::move(cand), node.subgraph_id, {node.name});
             }
         }
     }
@@ -370,7 +347,7 @@ void propose_cegar_utilization_moves(const ScheduleTree &base_tree,
             fs->align_dim_var =
                 !fs->storage_order.empty() ? fs->storage_order[0] : node.root_bounds[0].var;
             fs->align_modulus = cache_line_elems;
-            emit_move(out, "Neighbor", node.name, std::move(cand), node.subgraph_id, {node.name});
+            emit_local_move(out, "Neighbor", node.name, std::move(cand), node.subgraph_id, {node.name});
         }
     }
 }
@@ -418,8 +395,8 @@ void propose_cegar_vector_register_moves(const ScheduleTree &base_tree,
                         fs->compute_at_var = outer_var;
                         fs->hoist_storage = true;
                         fs->memory_type = MemoryType::Auto;
-                        emit_move(out, "Neighbor", node.name, std::move(cand), node.subgraph_id,
-                                  {node.name, orig->compute_at_func});
+                        emit_local_move(out, "Neighbor", node.name, std::move(cand), node.subgraph_id,
+                                        {node.name, orig->compute_at_func});
                     }
                 }
             }
@@ -445,7 +422,7 @@ void propose_cegar_vector_register_moves(const ScheduleTree &base_tree,
             if (fs->tile_x == sp.factor) {
                 fs->tile_x = natural_v;
             }
-            emit_move(out, "Neighbor", node.name, std::move(cand), node.subgraph_id, {node.name});
+            emit_local_move(out, "Neighbor", node.name, std::move(cand), node.subgraph_id, {node.name});
         }
         break;
     }
@@ -501,7 +478,7 @@ void propose_cegar_locality_moves(const ScheduleTree &base_tree,
                     }
                 }
                 fs->tile_x = sp.factor * sub_factor;
-                emit_move(out, "Neighbor", node.name, std::move(cand), node.subgraph_id, {node.name});
+                emit_local_move(out, "Neighbor", node.name, std::move(cand), node.subgraph_id, {node.name});
             }
         }
         break;
@@ -547,8 +524,8 @@ void propose_outward_hoist(const ScheduleTree &base_tree,
                             fs->memory_type == MemoryType::Register) {
                             fs->memory_type = MemoryType::Auto;
                         }
-                        emit_move(out, "Neighbor", node.name, std::move(cand), node.subgraph_id,
-                                  {node.name, orig.compute_at_func});
+                        emit_local_move(out, "Neighbor", node.name, std::move(cand), node.subgraph_id,
+                                        {node.name, orig.compute_at_func});
                     }
                 }
             }
@@ -565,8 +542,8 @@ void propose_outward_hoist(const ScheduleTree &base_tree,
             if (!has_upstream_attached_producers(cand, node.name)) {
                 if (FuncScheduleSpec *fs = cand.find_func(node.name)) {
                     *fs = *root_tmpl;
-                    emit_move(out, "Neighbor", node.name, std::move(cand), node.subgraph_id,
-                              std::move(mutated));
+                    emit_local_move(out, "Neighbor", node.name, std::move(cand), node.subgraph_id,
+                                    std::move(mutated));
                 }
             } else if (!is_gpu && !orig.stages.empty()) {
                 if (FuncScheduleSpec *fs = cand.find_func(node.name)) {
@@ -578,8 +555,8 @@ void propose_outward_hoist(const ScheduleTree &base_tree,
                             set_loop_annotation(fs->stages[0], outermost, LoopAnnotation::Parallel);
                         }
                     }
-                    emit_move(out, "Neighbor", node.name, std::move(cand), node.subgraph_id,
-                              std::move(mutated));
+                    emit_local_move(out, "Neighbor", node.name, std::move(cand), node.subgraph_id,
+                                    std::move(mutated));
                 }
             }
         }
@@ -625,8 +602,8 @@ void propose_inward_fusion_step(const ScheduleTree &base_tree,
                         clear_compute_with_links(cand, node.name);
                         if (FuncScheduleSpec *fs = cand.find_func(node.name)) {
                             fs->compute_at_var = deeper_var;
-                            emit_move(out, "Neighbor", node.name, std::move(cand), node.subgraph_id,
-                                      {node.name, orig.compute_at_func});
+                            emit_local_move(out, "Neighbor", node.name, std::move(cand), node.subgraph_id,
+                                            {node.name, orig.compute_at_func});
                             pushed_inward = true;
                         }
                         break;
@@ -665,8 +642,8 @@ void propose_inward_fusion_step(const ScheduleTree &base_tree,
                             }
                         }
                     }
-                    emit_move(out, "Neighbor", node.name, std::move(cand), node.subgraph_id,
-                              {node.name, cons_name});
+                    emit_local_move(out, "Neighbor", node.name, std::move(cand), node.subgraph_id,
+                                    {node.name, cons_name});
                 }
             }
         }
@@ -725,8 +702,8 @@ void propose_lca_ladder(const ScheduleTree &base_tree,
                 fs->bound_extents.clear();
                 fs->hoist_storage = !is_gpu;
                 fs->memory_type = is_gpu ? MemoryType::GPUShared : MemoryType::Auto;
-                emit_move(out, "Neighbor", node.name, std::move(cand), node.subgraph_id,
-                          {node.name, orig.compute_at_func});
+                emit_local_move(out, "Neighbor", node.name, std::move(cand), node.subgraph_id,
+                                {node.name, orig.compute_at_func});
                 ++outward_added;
             }
         }
@@ -756,8 +733,8 @@ void propose_lca_ladder(const ScheduleTree &base_tree,
                            fs->memory_type == MemoryType::Register) {
                     fs->memory_type = MemoryType::Auto;
                 }
-                emit_move(out, "Neighbor", node.name, std::move(cand), node.subgraph_id,
-                          {node.name, orig.compute_at_func});
+                emit_local_move(out, "Neighbor", node.name, std::move(cand), node.subgraph_id,
+                                {node.name, orig.compute_at_func});
                 ++inward_added;
             }
         }
@@ -800,8 +777,8 @@ void propose_root_to_parallel_anchor(const ScheduleTree &base_tree,
                 fs->compute_at_var = cand_v;
                 fs->hoist_storage = !is_gpu;
                 fs->memory_type = is_gpu ? MemoryType::GPUShared : MemoryType::Auto;
-                emit_move(out, "Neighbor", node.name, std::move(cand), node.subgraph_id,
-                          {node.name, cons_name});
+                emit_local_move(out, "Neighbor", node.name, std::move(cand), node.subgraph_id,
+                                {node.name, cons_name});
             }
             break;
         }
@@ -1086,6 +1063,7 @@ void propose_soft_cut_clone_in_moves(const ScheduleTree &base_tree,
                                      const FuncNode &focus_node,
                                      const HardwareModel &hw_model,
                                      const GrammarConfig &gtune,
+                                     const TacticsConfig &ttune,
                                      std::vector<ScheduleMove> &out) {
     if (gtune.clone_in_max_consumers < 2) {
         return;
@@ -1173,7 +1151,7 @@ void propose_soft_cut_clone_in_moves(const ScheduleTree &base_tree,
                     ifs->stages.clear();
                     ifs->est_roofline_ns *= 0.1;
                     emit_move(out, "CloneSoftCutInline", pnode.name, std::move(inline_cand),
-                              dag.nodes[prim.host_idx].subgraph_id, mutated, MovePriority::kSoftCutInline);
+                              dag.nodes[prim.host_idx].subgraph_id, mutated, ttune.soft_cut_inline_priority);
                 }
             }
         }
@@ -1181,7 +1159,7 @@ void propose_soft_cut_clone_in_moves(const ScheduleTree &base_tree,
         place_primary_clone(*fs, base_tree, dag, pnode, prim, is_gpu, v_lanes);
         mutated.insert(dag.nodes[prim.host_idx].name);
         emit_move(out, "CloneSoftCut", pnode.name, std::move(cand),
-                  dag.nodes[prim.host_idx].subgraph_id, std::move(mutated), MovePriority::kSoftCutClone);
+                  dag.nodes[prim.host_idx].subgraph_id, std::move(mutated), ttune.soft_cut_clone_priority);
     }
 }
 
@@ -1208,8 +1186,8 @@ void propose_never_partition_and_prefetch_moves(const ScheduleTree &base_tree,
             ScheduleTree cand = base_tree;
             if (FuncScheduleSpec *fs = cand.find_func(node.name)) {
                 fs->never_partition_all = true;
-                emit_move(out, "ToggleNeverPartition", node.name, std::move(cand),
-                          node.subgraph_id, {node.name});
+                emit_local_move(out, "ToggleNeverPartition", node.name, std::move(cand),
+                                node.subgraph_id, {node.name});
             }
         }
     }
@@ -1240,8 +1218,8 @@ void propose_never_partition_and_prefetch_moves(const ScheduleTree &base_tree,
                 ScheduleTree cand = base_tree;
                 if (FuncScheduleSpec *fs = cand.find_func(node.name)) {
                     fs->stages[0].prefetches.push_back(PrefetchSpec{pn->name, scan_var, scan_var, 2});
-                    emit_move(out, "InjectPrefetch", node.name, std::move(cand),
-                              node.subgraph_id, {node.name});
+                    emit_local_move(out, "InjectPrefetch", node.name, std::move(cand),
+                                    node.subgraph_id, {node.name});
                 }
                 break;
             }
@@ -1286,7 +1264,7 @@ void propose_cross_cut_storage_order_moves(const ScheduleTree &base_tree,
         if (FuncScheduleSpec *fs = cand.find_func(node.name)) {
             fs->storage_order = std::move(new_order);
             fs->align_dim_var = fs->storage_order[0];
-            emit_move(out, "AlignStorage", node.name, std::move(cand), node.subgraph_id, {node.name});
+            emit_local_move(out, "AlignStorage", node.name, std::move(cand), node.subgraph_id, {node.name});
         }
         break;
     }
@@ -1370,7 +1348,7 @@ int propose_tile_axis_moves(const ScheduleTree &base_tree,
                 fs->fold_storage->factor > 0) {
                 fs->fold_storage->factor = (std::max)(fs->fold_storage->factor, new_f * 2);
             }
-            emit_move(out, "Neighbor", node.name, std::move(cand), node.subgraph_id, {node.name});
+            emit_local_move(out, "Neighbor", node.name, std::move(cand), node.subgraph_id, {node.name});
         }
     }
     return split_idx;
@@ -1414,7 +1392,7 @@ void propose_active_stage_unroll_moves(const ScheduleTree &base_tree,
                     set_loop_annotation(st, existing_unroll_var, LoopAnnotation::Unroll);
                 }
                 fs->unroll_factor = u;
-                emit_move(out, "Neighbor", node.name, std::move(cand), node.subgraph_id, {node.name});
+                emit_local_move(out, "Neighbor", node.name, std::move(cand), node.subgraph_id, {node.name});
             }
             continue;
         }
@@ -1440,7 +1418,7 @@ void propose_active_stage_unroll_moves(const ScheduleTree &base_tree,
                 split_loop_in_place(st, rv, rv + "_cd_uo", u_inner, u, TailStrategy::GuardWithIf, is_rvar);
                 set_loop_annotation(st, u_inner, LoopAnnotation::Unroll, is_rvar);
                 fs->unroll_factor = u;
-                emit_move(out, "Neighbor", node.name, std::move(cand), node.subgraph_id, {node.name});
+                emit_local_move(out, "Neighbor", node.name, std::move(cand), node.subgraph_id, {node.name});
             }
             break;
         }
@@ -1524,6 +1502,7 @@ public:
         }
 
         const SearchConfig &stune = ctx.tuning.search;
+        const size_t start_count = out.size();
         for (size_t bi = 0; bi < b_indices->size(); ++bi) {
             const int b_idx = (*b_indices)[bi];
             if (b_idx < 0 || b_idx >= static_cast<int>(ctx.dag.nodes.size())) {
@@ -1560,7 +1539,7 @@ public:
                 propose_placement_and_lca_moves(
                     base_tree, ctx.baseline_tree, ctx.dag, node, metrics, ctx.hw_model, stune, out);
                 propose_soft_cut_clone_in_moves(
-                    base_tree, ctx.dag, node, ctx.hw_model, ctx.tuning.grammar, out);
+                    base_tree, ctx.dag, node, ctx.hw_model, ctx.tuning.grammar, ctx.tuning.tactics, out);
             }
             propose_never_partition_and_prefetch_moves(
                 base_tree, ctx.dag, ctx.trace, node, ctx.hw_model, out);
@@ -1586,15 +1565,20 @@ public:
                             continue;
                         }
                         ScheduleTree reg_cand = base_tree;
-                        if (prim_bind_execution_unit(
+                        if (bind_execution_unit(
                                 reg_cand, root_k_idx, 0, {}, {},
                                 {TargetDirective{TargetDirectiveKind::CUDAMaxRegisters, "", cap}})) {
-                            emit_move(out, "MaxRegisters", ctx.dag.nodes[root_k_idx].name,
-                                      std::move(reg_cand), ctx.dag.nodes[root_k_idx].subgraph_id,
-                                      {ctx.dag.nodes[root_k_idx].name});
+                            emit_local_move(out, "MaxRegisters", ctx.dag.nodes[root_k_idx].name,
+                                            std::move(reg_cand), ctx.dag.nodes[root_k_idx].subgraph_id,
+                                            {ctx.dag.nodes[root_k_idx].name});
                         }
                     }
                 }
+            }
+        }
+        for (size_t i = start_count; i < out.size(); ++i) {
+            if (std::isnan(out[i].estimated_delta_ns)) {
+                out[i].estimated_delta_ns = ctx.tuning.tactics.local_rewrite_priority;
             }
         }
     }

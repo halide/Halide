@@ -565,17 +565,6 @@ void compare_output_buffers(size_t output_idx,
 
 }  // namespace
 
-bool has_unsafe_race_directive(const ScheduleTree &tree) {
-    for (const FuncScheduleSpec &fs : tree.funcs) {
-        for (const StageScheduleSpec &st : fs.stages) {
-            if (st.allow_race_conditions) {
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
 EquivalenceResult verify_numerical_equivalence(const Pipeline &reference_pipeline,
                                                const ScheduleTree &candidate,
                                                const FuncGraphInfo &dag,

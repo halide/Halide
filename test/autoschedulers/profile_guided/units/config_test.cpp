@@ -3,7 +3,14 @@
 #include "pgas_test_util.h"
 
 #include "Config.h"
+#include "analysis/Analyzer.h"
+#include "hardware/Profile.h"
+#include "schedule/Emitter.h"
+#include "schedule/Schedule.h"
+#include "synthesis/Candidates.h"
 #include "util/Sha256.h"
+
+#include <set>
 
 namespace {
 
@@ -78,6 +85,168 @@ PGAS_TEST(unknown_tuning_config_keys_are_ignored) {
     const TuningConfig gcfg = TuningConfig::parse_json(
         R"({"search": {"skew_max_subgraphs": 32, "phase3_reserve_fraction": 0.4}})");
     PGAS_CHECK(gcfg.to_json() == TuningConfig{}.to_json());
+    return true;
+}
+
+// Verify TacticsConfig priorities parse, serialize, and round-trip.
+PGAS_TEST(tactics_config_json_overrides) {
+    const TuningConfig tcfg = TuningConfig::parse_json(R"({
+        "tactics": {
+            "slice_pyramid_hoist_priority": -900000,
+            "sibling_fusion_priority": -35000,
+            "local_rewrite_priority": -5000
+        }
+    })");
+    PGAS_CHECK(std::abs(tcfg.tactics.slice_pyramid_hoist_priority - (-900000.0)) < 1e-9);
+    PGAS_CHECK(std::abs(tcfg.tactics.sibling_fusion_priority - (-35000.0)) < 1e-9);
+    PGAS_CHECK(std::abs(tcfg.tactics.local_rewrite_priority - (-5000.0)) < 1e-9);
+    PGAS_CHECK(std::abs(tcfg.tactics.matrix_tile_priority - (-400000.0)) < 1e-9);
+    PGAS_CHECK(TuningConfig::parse_json(tcfg.to_json()).to_json() == tcfg.to_json());
+    return true;
+}
+
+// Verify ScheduleDirective registry completeness, JSON/CLI parsing, and schedule enforcement.
+PGAS_TEST(allowed_directives_config_cli_and_enforcement) {
+    // Every ScheduleDirective enum entry has a unique name that round-trips.
+    std::set<std::string> names;
+    uint64_t all_bits = 0;
+    for (const DirectiveNameEntry &e : kScheduleDirectiveNames) {
+        PGAS_CHECK(e.name != nullptr && e.name[0] != '\0');
+        PGAS_CHECK(names.insert(e.name).second);
+        const auto parsed = parse_schedule_directive_name(e.name);
+        PGAS_CHECK(parsed.has_value() && *parsed == e.value);
+        all_bits |= directive_bit(e.value);
+    }
+    PGAS_CHECK(all_bits == kAllDirectivesMask);
+    PGAS_CHECK(!parse_schedule_directive_name("not_a_halide_directive").has_value());
+
+    // Default config allows all directives.
+    TuningConfig def_cfg;
+    PGAS_CHECK(is_all_directives_allowed(def_cfg.grammar));
+    PGAS_CHECK(is_directive_allowed(def_cfg.grammar, ScheduleDirective::Parallel));
+    PGAS_CHECK(is_directive_allowed(def_cfg.grammar, ScheduleDirective::ComputeAt));
+
+    // JSON array and single string forms parse cleanly.
+    const TuningConfig restricted = TuningConfig::parse_json(
+        R"({"grammar": {"allowed_directives": ["compute_root", "split", "reorder", "vectorize"]}})");
+    PGAS_CHECK(!is_all_directives_allowed(restricted.grammar));
+    PGAS_CHECK(is_directive_allowed(restricted.grammar, ScheduleDirective::ComputeRoot));
+    PGAS_CHECK(is_directive_allowed(restricted.grammar, ScheduleDirective::Split));
+    PGAS_CHECK(is_directive_allowed(restricted.grammar, ScheduleDirective::Vectorize));
+    PGAS_CHECK(!is_directive_allowed(restricted.grammar, ScheduleDirective::Parallel));
+    PGAS_CHECK(!is_directive_allowed(restricted.grammar, ScheduleDirective::Unroll));
+    PGAS_CHECK(!is_directive_allowed(restricted.grammar, ScheduleDirective::ComputeAt));
+    PGAS_CHECK(!is_directive_allowed(restricted.grammar, ScheduleDirective::StoreAt));
+
+    const TuningConfig str_all = TuningConfig::parse_json(
+        R"({"grammar": {"allowed_directives": "all"}})");
+    PGAS_CHECK(is_all_directives_allowed(str_all.grammar));
+
+    // CLI override parses comma-separated directive names.
+    AutoschedulerParams params(
+        "ProfileGuided",
+        {{"allowed_directives", "compute_root, split, vectorize"}});
+    Options opts = Options::parse(params);
+    PGAS_CHECK(!is_all_directives_allowed(opts.tuning.grammar));
+    PGAS_CHECK(is_directive_allowed(opts.tuning.grammar, ScheduleDirective::ComputeRoot));
+    PGAS_CHECK(is_directive_allowed(opts.tuning.grammar, ScheduleDirective::Split));
+    PGAS_CHECK(is_directive_allowed(opts.tuning.grammar, ScheduleDirective::Vectorize));
+    PGAS_CHECK(!is_directive_allowed(opts.tuning.grammar, ScheduleDirective::Parallel));
+
+    // End-to-end enforcement: synthesize candidates on a 2-stage blur with a restricted allow-list
+    // and verify disallowed directives never appear in the resulting ScheduleTrees or `.schedule.h`.
+    ImageParam in(Float(32), 2, "in");
+    in.dim(0).set_estimate(0, 256);
+    in.dim(1).set_estimate(0, 256);
+    Var x("x"), y("y");
+    Func clamped = BoundaryConditions::repeat_edge(in);
+    Func blur_x("blur_x"), blur_y("blur_y");
+    blur_x(x, y) = (clamped(x - 1, y) + clamped(x, y) + clamped(x + 1, y)) / 3.0f;
+    blur_y(x, y) = (blur_x(x, y - 1) + blur_x(x, y) + blur_x(x, y + 1)) / 3.0f;
+    blur_y.set_estimates({{0, 256}, {0, 256}});
+    Pipeline pipe(blur_y);
+
+    const Target target("x86-64-linux-avx2-fma");
+    const HardwareProfile hw = HardwareProfile::probe_for_target(target, /*allow_host_probe=*/false);
+    const FuncGraphInfo dag = analyze_func_graph(pipe, target, hw, restricted);
+    const TraceReport empty_trace;
+    const auto cands = enumerate_subgraph_candidates(
+        dag, empty_trace, 0, target, hw, 8, /*seed=*/42, restricted);
+    PGAS_CHECK(!cands.empty());
+    for (const ScheduleTree &cand : cands) {
+        const std::string cpp = emit_schedule_source(cand, dag, target);
+        PGAS_CHECK(cpp.find(".parallel(") == std::string::npos);
+        PGAS_CHECK(cpp.find(".unroll(") == std::string::npos);
+        PGAS_CHECK(cpp.find(".compute_at(") == std::string::npos);
+        PGAS_CHECK(cpp.find(".store_at(") == std::string::npos);
+        PGAS_CHECK(cpp.find(".specialize(") == std::string::npos);
+        PGAS_CHECK(cpp.find(".prefetch(") == std::string::npos);
+    }
+    return true;
+}
+
+// Guardrail: every `.method(` Halide scheduling call emitted by `schedule/Emitter.cpp` or
+// `schedule/Guards.cpp` must be registered in `kScheduleDirectiveNames` (or listed below as a
+// non-scheduling Halide/STL introspection helper). Fails immediately when a new scheduling
+// directive is added to the emitter without updating `ScheduleDirective`.
+PGAS_TEST(emitter_directives_stay_in_sync_with_config) {
+    const std::set<std::string> non_scheduling_methods = {
+        "args", "back", "defined", "dim", "dimensions", "dims", "emplace", "emplace_back",
+        "empty", "end", "extent", "extent_constraint", "find", "function", "get_func",
+        "get_schedule", "is_buffer", "is_int", "is_rvar", "is_uint", "min", "min_constraint",
+        "name", "num_update_definitions", "output_buffers", "outputs", "push_back", "size",
+        "stride_constraint", "substr", "type", "unscheduled", "update"};
+
+    std::set<std::string> registered;
+    for (const DirectiveNameEntry &e : kScheduleDirectiveNames) {
+        registered.insert(e.name);
+    }
+
+    const std::filesystem::path src_root(PGAS_SOURCE_DIR);
+    for (const char *rel : {"schedule/Emitter.cpp", "schedule/Guards.cpp"}) {
+        std::ifstream ifs(src_root / rel, std::ios::binary);
+        PGAS_CHECK(ifs.good());
+        const std::string text((std::istreambuf_iterator<char>(ifs)),
+                               std::istreambuf_iterator<char>());
+        // Scan string literals for `.ident(` occurrences.
+        for (size_t i = 0; i < text.size(); ++i) {
+            if (text[i] != '"') {
+                continue;
+            }
+            ++i;
+            std::string lit;
+            while (i < text.size() && text[i] != '"') {
+                if (text[i] == '\\' && i + 1 < text.size()) {
+                    lit.push_back(text[i + 1]);
+                    i += 2;
+                } else {
+                    lit.push_back(text[i]);
+                    ++i;
+                }
+            }
+            for (size_t j = 0; j + 2 < lit.size(); ++j) {
+                if (lit[j] != '.' || !std::islower(static_cast<unsigned char>(lit[j + 1]))) {
+                    continue;
+                }
+                size_t k = j + 1;
+                while (k < lit.size() &&
+                       (std::islower(static_cast<unsigned char>(lit[k])) ||
+                        std::isdigit(static_cast<unsigned char>(lit[k])) || lit[k] == '_')) {
+                    ++k;
+                }
+                if (k < lit.size() && lit[k] == '(') {
+                    const std::string method = lit.substr(j + 1, k - (j + 1));
+                    const bool known = registered.count(method) > 0 ||
+                                       non_scheduling_methods.count(method) > 0;
+                    if (!known) {
+                        std::cerr << "Unregistered emitted directive '." << method
+                                  << "(' in " << rel << "; add it to ScheduleDirective in Config.h\n";
+                        return false;
+                    }
+                }
+            }
+        }
+    }
     return true;
 }
 

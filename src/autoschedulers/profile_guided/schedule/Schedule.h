@@ -1,6 +1,7 @@
 #ifndef HALIDE_PROFILE_GUIDED_SCHEDULE_SCHEDULE_H
 #define HALIDE_PROFILE_GUIDED_SCHEDULE_SCHEDULE_H
 
+#include "Config.h"
 #include "HalidePlugin.h"
 
 #include <cstddef>
@@ -430,6 +431,58 @@ constexpr int kMaxGpuLoopDims = 3;
 // vector width, and with fewer it is not vectorized.
 constexpr int64_t kRFactorMinVectorSlices = 2;
 constexpr int64_t kRFactorMaxWholeVectorSlices = 16;
+
+// Returns true if any stage in `tree` enables `allow_race_conditions`.
+bool has_unsafe_race_directive(const ScheduleTree &tree);
+
+// Exhaustive enum-to-ScheduleDirective mappings (compile-time checked with -Wswitch when
+// new enum variants are added).
+inline std::optional<ScheduleDirective> directive_for(LoopAnnotation a) {
+    switch (a) {
+    case LoopAnnotation::Serial:
+        return std::nullopt;
+    case LoopAnnotation::Vectorize:
+        return ScheduleDirective::Vectorize;
+    case LoopAnnotation::Parallel:
+        return ScheduleDirective::Parallel;
+    case LoopAnnotation::Unroll:
+        return ScheduleDirective::Unroll;
+    case LoopAnnotation::GPUBlock:
+        return ScheduleDirective::GPUBlocks;
+    case LoopAnnotation::GPUThread:
+        return ScheduleDirective::GPUThreads;
+    case LoopAnnotation::GPULane:
+        return ScheduleDirective::GPULanes;
+    }
+    return std::nullopt;
+}
+
+inline ScheduleDirective directive_for(TargetDirectiveKind k) {
+    switch (k) {
+    case TargetDirectiveKind::SMEStreaming:
+        return ScheduleDirective::SMEStreaming;
+    case TargetDirectiveKind::CUDAMaxRegisters:
+        return ScheduleDirective::GPUMaxRegisters;
+    case TargetDirectiveKind::StoreInTile:
+        return ScheduleDirective::StoreIn;
+    case TargetDirectiveKind::VNNISplitStorage:
+        return ScheduleDirective::SplitStorage;
+    }
+    return ScheduleDirective::SMEStreaming;
+}
+
+inline ScheduleDirective directive_for(StagingKind k) {
+    switch (k) {
+    case StagingKind::SplitCone:
+        return ScheduleDirective::CloneIn;
+    case StagingKind::FactorReduction:
+        return ScheduleDirective::RFactor;
+    case StagingKind::WrapEdge:
+    case StagingKind::SelfWrapRoot:
+        return ScheduleDirective::In;
+    }
+    return ScheduleDirective::In;
+}
 
 // Returns the loop name without its `func.sN.` qualifier (`"f.s0.x"` -> `"x"`).
 std::string short_dim_name(const std::string &qualified_dim);

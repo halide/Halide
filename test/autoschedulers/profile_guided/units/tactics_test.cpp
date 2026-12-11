@@ -123,10 +123,10 @@ PGAS_TEST(primitive_rewrites_honor_locks) {
     ScheduleTree base = generate_baseline_schedule(dag, cpu_t, hw);
     const int p0_idx = dag.find_node(p0.name())->topo_index;
     base.funcs[p0_idx].lock_mask = ScheduleLock::Placement;
-    PGAS_CHECK(!prim_inline_func(base, dag, p0_idx));  // Placement lock respected!
+    PGAS_CHECK(!inline_func(base, dag, p0_idx));  // Placement lock respected!
 
     base.funcs[p0_idx].lock_mask = ScheduleLock::None;
-    PGAS_CHECK(prim_inline_func(base, dag, p0_idx));
+    PGAS_CHECK(inline_func(base, dag, p0_idx));
     PGAS_CHECK(base.funcs[p0_idx].placement == PlacementKind::ComputeInline);
     return true;
 }
@@ -369,7 +369,7 @@ PGAS_TEST(custom_tactic_plugs_into_registry) {
                     st.reorder_vars = {"ct_xi", "ct_xo", fn.root_bounds[1].var};
                     st.bindings = {{"ct_xi", LoopAnnotation::Vectorize, false},
                                    {fn.root_bounds[1].var, LoopAnnotation::Parallel, false}};
-                    prim_tile_and_order_stage(c, ctx.dag, fn.topo_index, std::move(st));
+                    tile_and_order_stage(c, ctx.dag, fn.topo_index, std::move(st));
                     out.push_back({std::string(name()), fn.name, std::move(c), -100.0});
                 }
             }

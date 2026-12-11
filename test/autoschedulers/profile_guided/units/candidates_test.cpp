@@ -6,7 +6,9 @@
 #include "analysis/ProxyTrace.h"
 #include "runner/Bindings.h"
 #include "synthesis/Candidates.h"
+#include "synthesis/Placement.h"
 #include "synthesis/Rewrites.h"
+#include "synthesis/Tiling.h"
 
 namespace {
 
@@ -106,9 +108,9 @@ PGAS_TEST(graft_is_idempotent_on_split_cone_stagings) {
     const int y_idx = fg_h.find_node(Y_h.name())->topo_index;
     const int hr_idx = fg_h.find_node(hrows.name())->topo_index;
     const std::string hr_loop = comp.funcs[hr_idx].stages[0].reorder_vars.back();
-    PGAS_CHECK(prim_split_clone_cone(comp, fg_h, y_idx, {hrows.name()}, hrows.name(), hr_loop,
-                                     /*store_var=*/"", MemoryType::Stack, 8,
-                                     /*hoist_storage=*/false));
+    PGAS_CHECK(split_clone_cone(comp, fg_h, y_idx, {hrows.name()}, hrows.name(), hr_loop,
+                                /*store_var=*/"", MemoryType::Stack, 8,
+                                /*hoist_storage=*/false));
     PGAS_CHECK(comp.funcs[y_idx].stagings.size() == 1);
 
     std::vector<ScheduleTree> per_sg(fg_h.subgraphs.size(), comp);

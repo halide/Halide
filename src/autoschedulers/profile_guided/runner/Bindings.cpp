@@ -450,9 +450,6 @@ struct BoundsQueryJITContext : JITUserContext {
     bool had_error = false;
     std::string error_msg;
 
-    static void quiet_print_cb(JITUserContext *, const char *) {
-    }
-
     static void error_cb(JITUserContext *ucon, const char *msg) {
         if (ucon) {
             auto *self = static_cast<BoundsQueryJITContext *>(ucon);
@@ -805,7 +802,7 @@ PreparedPipelineIO prepare_pipeline_io(Pipeline &pipeline,
         if (!jit_target.has_unknowns() && jit_target.supported()) {
             // Pass per-call handlers via JITUserContext (`&bctx`) so `pipeline`'s compiled JIT cache stays warm.
             JITHandlers clean_handlers;
-            clean_handlers.custom_print = &BoundsQueryJITContext::quiet_print_cb;
+            clean_handlers.custom_print = &quiet_jit_print;
             clean_handlers.custom_error = &BoundsQueryJITContext::error_cb;
 
             BoundsQueryJITContext bctx;

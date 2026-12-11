@@ -1082,6 +1082,299 @@ FuncScheduleSpec build_safe_root_func_spec(const FuncNode &node,
     return spec;
 }
 
+void enforce_allowed_directives(ScheduleTree &tree,
+                                const FuncGraphInfo &dag,
+                                const GrammarConfig &gtune) {
+    if (is_all_directives_allowed(gtune)) {
+        return;
+    }
+    const uint64_t mask = resolve_allowed_directives_mask(gtune.allowed_directives);
+    const auto allow = [mask](ScheduleDirective d) {
+        return (mask & directive_bit(d)) != 0;
+    };
+
+    const int n_funcs = static_cast<int>(dag.nodes.size());
+    std::map<std::string, std::set<std::string>> removed_vars;
+
+    // Pass 1: Strip disallowed stage-level transforms and bindings, tracking deleted loop vars.
+    for (int i = 0; i < n_funcs; ++i) {
+        FuncScheduleSpec &sa = tree.funcs[i];
+        std::set<std::string> &removed = removed_vars[sa.func_name];
+
+        for (StageScheduleSpec &st : sa.stages) {
+            if (!allow(ScheduleDirective::Split)) {
+                for (const SplitDirective &sp : st.splits) {
+                    removed.insert(sp.outer_var);
+                    removed.insert(sp.inner_var);
+                }
+                st.splits.clear();
+            }
+
+            if (!allow(ScheduleDirective::Fuse)) {
+                for (const FuseDirective &fu : st.fuses) {
+                    removed.insert(fu.fused_var);
+                }
+                st.fuses.clear();
+            } else if (!removed.empty()) {
+                std::vector<FuseDirective> kept_fuses;
+                for (const FuseDirective &fu : st.fuses) {
+                    if (removed.count(fu.var1) > 0 || removed.count(fu.var2) > 0) {
+                        removed.insert(fu.fused_var);
+                    } else {
+                        kept_fuses.push_back(fu);
+                    }
+                }
+                st.fuses = std::move(kept_fuses);
+            }
+
+            if (!allow(ScheduleDirective::Reorder)) {
+                st.reorder_vars.clear();
+            } else if (!removed.empty()) {
+                st.reorder_vars.erase(
+                    std::remove_if(st.reorder_vars.begin(), st.reorder_vars.end(),
+                                   [&](const std::string &v) { return removed.count(v) > 0; }),
+                    st.reorder_vars.end());
+            }
+
+            std::vector<LoopBinding> kept_bindings;
+            for (const LoopBinding &b : st.bindings) {
+                if (removed.count(b.var) > 0) {
+                    continue;
+                }
+                const std::optional<ScheduleDirective> dir = directive_for(b.annotation);
+                if (dir.has_value() && !allow(*dir)) {
+                    continue;
+                }
+                kept_bindings.push_back(b);
+            }
+            st.bindings = std::move(kept_bindings);
+
+            if (!allow(ScheduleDirective::Prefetch)) {
+                st.prefetches.clear();
+            } else if (!removed.empty()) {
+                st.prefetches.erase(
+                    std::remove_if(st.prefetches.begin(), st.prefetches.end(),
+                                   [&](const PrefetchSpec &pf) {
+                                       return removed.count(pf.at_var) > 0 ||
+                                              removed.count(pf.from_var) > 0;
+                                   }),
+                    st.prefetches.end());
+            }
+
+            if (!allow(ScheduleDirective::Atomic)) {
+                st.use_atomic = false;
+            }
+            if (!allow(ScheduleDirective::AllowRaceConditions)) {
+                st.allow_race_conditions = false;
+            }
+            if (!allow(ScheduleDirective::RFactor)) {
+                st.rfactor = RFactorSpec{};
+            }
+            if (!allow(ScheduleDirective::SMEStreaming) ||
+                (!st.sme_streaming_var.empty() && removed.count(st.sme_streaming_var) > 0)) {
+                st.sme_streaming_var.clear();
+            }
+
+            std::vector<TargetDirective> kept_td;
+            for (const TargetDirective &td : st.target_directives) {
+                if (!allow(directive_for(td.kind))) {
+                    continue;
+                }
+                if (td.kind == TargetDirectiveKind::VNNISplitStorage &&
+                    !allow(ScheduleDirective::ReorderStorage)) {
+                    continue;
+                }
+                if (!td.var_name.empty() && removed.count(td.var_name) > 0) {
+                    continue;
+                }
+                kept_td.push_back(td);
+            }
+            st.target_directives = std::move(kept_td);
+        }
+    }
+
+    const auto var_removed = [&](const std::string &fn, const std::string &var) {
+        if (fn.empty() || var.empty()) {
+            return false;
+        }
+        auto it = removed_vars.find(fn);
+        return it != removed_vars.end() && it->second.count(var) > 0;
+    };
+
+    // Pass 2: Strip disallowed storage, staging, specialization, and placement directives.
+    for (int i = 0; i < n_funcs; ++i) {
+        const FuncNode &node = dag.nodes[i];
+        FuncScheduleSpec &sa = tree.funcs[i];
+
+        if (!allow(ScheduleDirective::StoreIn)) {
+            sa.memory_type = MemoryType::Auto;
+        }
+        if (!allow(ScheduleDirective::ReorderStorage)) {
+            sa.storage_order.clear();
+        }
+        if (!allow(ScheduleDirective::AlignStorage)) {
+            sa.align_dim_var.clear();
+            sa.align_modulus = 0;
+        }
+        if (!allow(ScheduleDirective::BoundExtent)) {
+            sa.bound_extents.clear();
+        }
+        if (!allow(ScheduleDirective::FoldStorage)) {
+            sa.fold_storage.reset();
+        }
+        if (!allow(ScheduleDirective::HoistStorage)) {
+            sa.hoist_storage = false;
+        }
+        if (!allow(ScheduleDirective::GPUMaxRegisters)) {
+            sa.gpu_max_registers = 0;
+        }
+        sa.target_directives.erase(
+            std::remove_if(sa.target_directives.begin(), sa.target_directives.end(),
+                           [&](const TargetDirective &td) {
+                               return !allow(directive_for(td.kind)) ||
+                                      (td.kind == TargetDirectiveKind::VNNISplitStorage &&
+                                       !allow(ScheduleDirective::ReorderStorage));
+                           }),
+            sa.target_directives.end());
+
+        if (!allow(ScheduleDirective::Async)) {
+            sa.async_producer = false;
+        }
+        if (!allow(ScheduleDirective::Specialize)) {
+            sa.specializations.clear();
+            sa.param_guards.clear();
+        }
+        if (!allow(ScheduleDirective::NeverPartitionAll)) {
+            sa.never_partition_all = false;
+        }
+        if (!allow(ScheduleDirective::ComputeWith) ||
+            var_removed(sa.compute_with_func, sa.compute_with_var)) {
+            sa.compute_with_func.clear();
+            sa.compute_with_var.clear();
+            sa.compute_with_align = LoopAlignStrategy::Auto;
+        }
+
+        if (!sa.stagings.empty()) {
+            std::vector<StagingSpec> kept_vn;
+            for (StagingSpec vn : sa.stagings) {
+                if (!allow(directive_for(vn.kind))) {
+                    continue;
+                }
+                const std::string eff_anc = vn.effective_anchor_func();
+                if (vn.kind != StagingKind::SelfWrapRoot &&
+                    (!allow(ScheduleDirective::ComputeAt) ||
+                     var_removed(eff_anc, vn.compute_at_var))) {
+                    continue;
+                }
+                if (vn.kind == StagingKind::SelfWrapRoot && !allow(ScheduleDirective::ComputeAt) &&
+                    !vn.compute_at_var.empty()) {
+                    continue;
+                }
+                if (!vn.store_at_var.empty() &&
+                    ((vn.store_at_var == "__root" && !allow(ScheduleDirective::StoreRoot)) ||
+                     (vn.store_at_var != "__root" && !allow(ScheduleDirective::StoreAt)) ||
+                     var_removed(eff_anc, vn.store_at_var))) {
+                    vn.store_at_var.clear();
+                }
+                if (!allow(ScheduleDirective::StoreIn)) {
+                    vn.memory_type = MemoryType::Auto;
+                }
+                if (!allow(ScheduleDirective::HoistStorage)) {
+                    vn.hoist_storage = false;
+                }
+                if (!allow(ScheduleDirective::AlignStorage)) {
+                    vn.align_modulus = 0;
+                }
+                if (!allow(ScheduleDirective::ComputeWith)) {
+                    vn.compute_with_peer_func.clear();
+                }
+                if (!allow(ScheduleDirective::Vectorize)) {
+                    vn.vec_lanes = 1;
+                    vn.reg_vec_lanes = 1;
+                }
+                if (!allow(ScheduleDirective::Split)) {
+                    vn.vec_lanes = 1;
+                    vn.reg_vec_lanes = 1;
+                    vn.bx = 0;
+                    vn.by = 0;
+                    vn.unroll_outer = 1;
+                    vn.reg_unroll_x = 1;
+                    vn.reg_unroll_y = 1;
+                }
+                if (!allow(ScheduleDirective::GPUThreads)) {
+                    vn.bx = 0;
+                    vn.by = 0;
+                }
+                if (!allow(ScheduleDirective::Unroll)) {
+                    vn.unroll_outer = 1;
+                    vn.reg_unroll_x = 1;
+                    vn.reg_unroll_y = 1;
+                }
+                if (!allow(ScheduleDirective::In)) {
+                    vn.stage_loads_in_registers = false;
+                }
+                if (!allow(ScheduleDirective::BoundExtent)) {
+                    vn.bound_extents.clear();
+                }
+                kept_vn.push_back(std::move(vn));
+            }
+            sa.stagings = std::move(kept_vn);
+        }
+
+        if (sa.placement == PlacementKind::StoreAtComputeAt) {
+            const bool store_disallowed =
+                (sa.store_at_var == "__root" && !allow(ScheduleDirective::StoreRoot)) ||
+                (sa.store_at_var != "__root" && !allow(ScheduleDirective::StoreAt)) ||
+                var_removed(sa.store_at_func, sa.store_at_var);
+            if (store_disallowed) {
+                sa.placement = PlacementKind::ComputeAt;
+                sa.store_at_func.clear();
+                sa.store_at_var.clear();
+                sa.fold_storage.reset();
+                sa.hoist_storage = false;
+            }
+        }
+        if (sa.placement == PlacementKind::ComputeAt ||
+            sa.placement == PlacementKind::StoreAtComputeAt) {
+            if (!allow(ScheduleDirective::ComputeAt) ||
+                var_removed(sa.compute_at_func, sa.compute_at_var)) {
+                sa.placement = PlacementKind::ComputeRoot;
+                sa.compute_at_func.clear();
+                sa.compute_at_var.clear();
+                sa.store_at_func.clear();
+                sa.store_at_var.clear();
+                sa.fold_storage.reset();
+                sa.hoist_storage = false;
+                if (sa.memory_type == MemoryType::GPUShared ||
+                    sa.memory_type == MemoryType::GPUSharedAsync ||
+                    sa.memory_type == MemoryType::Stack ||
+                    sa.memory_type == MemoryType::Register) {
+                    sa.memory_type = MemoryType::Auto;
+                }
+            }
+        }
+        if (sa.placement == PlacementKind::ComputeInline &&
+            !allow(ScheduleDirective::ComputeInline)) {
+            sa.placement = PlacementKind::ComputeRoot;
+        }
+        if (sa.placement == PlacementKind::ComputeRoot &&
+            !allow(ScheduleDirective::ComputeRoot) &&
+            !node.is_output && !is_extern_func(node) && can_inline_func(node) &&
+            allow(ScheduleDirective::ComputeInline) &&
+            nothing_anchored_to(tree, node.name)) {
+            sa.placement = PlacementKind::ComputeInline;
+            sa.stages.clear();
+            sa.storage_order.clear();
+            sa.align_dim_var.clear();
+            sa.align_modulus = 0;
+            sa.bound_extents.clear();
+            sa.fold_storage.reset();
+            sa.hoist_storage = false;
+            sa.memory_type = MemoryType::Auto;
+        }
+    }
+}
+
 void apply_hardware_binding_and_legality(ScheduleTree &tree,
                                          const FuncGraphInfo &dag,
                                          const TraceReport *trace,
@@ -1090,12 +1383,18 @@ void apply_hardware_binding_and_legality(ScheduleTree &tree,
                                          const GrammarConfig &gtune) {
     const int n_funcs = static_cast<int>(dag.nodes.size());
     tree.funcs.resize(n_funcs);
-    inline_cheaper_to_recompute(tree, dag);
+    if (is_directive_allowed(gtune, ScheduleDirective::ComputeInline)) {
+        inline_cheaper_to_recompute(tree, dag);
+    }
     TuningConfig legal_tuning;
     legal_tuning.grammar = gtune;
     const HardwareModel hw_model = HardwareModel::from_profile(target, hw, legal_tuning);
 
+    const bool allow_inline = is_directive_allowed(gtune, ScheduleDirective::ComputeInline);
     for (int i = 0; i < n_funcs; ++i) {
+        if (!allow_inline && tree.funcs[i].placement == PlacementKind::ComputeInline) {
+            tree.funcs[i].placement = PlacementKind::ComputeRoot;
+        }
         normalize_func_placement_and_storage(
             i, dag.nodes[i], trace, target, hw, gtune, tree.funcs[i]);
     }
@@ -1152,6 +1451,7 @@ void apply_hardware_binding_and_legality(ScheduleTree &tree,
         }
     }
 
+    enforce_allowed_directives(tree, dag, gtune);
     drop_bounds_not_covering_compute_site(tree, dag, trace);
 }
 

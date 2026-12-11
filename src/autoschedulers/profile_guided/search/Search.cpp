@@ -9,6 +9,7 @@
 #include "synthesis/Candidates.h"
 #include "synthesis/Legality.h"
 #include "synthesis/Tactics.h"
+#include "util/FnvHash.h"
 
 #include <algorithm>
 #include <cmath>
@@ -32,21 +33,6 @@ namespace Autoscheduler {
 namespace ProfileGuided {
 
 namespace {
-
-struct IsoHash64 {
-    uint64_t state = 14695981039346656037ULL;
-
-    void mix_u64(uint64_t v) {
-        for (int i = 0; i < 8; ++i) {
-            state ^= static_cast<uint64_t>((v >> (i * 8)) & 0xffU);
-            state *= 1099511628211ULL;
-        }
-    }
-
-    void mix_i64(int64_t v) {
-        mix_u64(static_cast<uint64_t>(v));
-    }
-};
 
 // Classifies a subgraph's total working-set bytes into hardware residency regime:
 // 0 = L1-resident, 1 = L2-resident, 2 = L3/DRAM-streaming.
@@ -80,7 +66,7 @@ int classify_cache_residency_tier(const FuncGraphInfo &dag,
 uint64_t compute_subgraph_iso_signature(const FuncGraphInfo &dag,
                                         const Subgraph &sg,
                                         const HardwareProfile &hw) {
-    IsoHash64 h;
+    Fnv1a64 h;
     h.mix_u64(static_cast<uint64_t>(sg.func_indices.size()));
     h.mix_u64(static_cast<uint64_t>(sg.root_cut_func_indices.size()));
     h.mix_i64(classify_cache_residency_tier(dag, sg, hw));

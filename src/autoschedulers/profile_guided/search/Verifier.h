@@ -19,9 +19,6 @@ struct EquivalenceResult {
     std::string mismatch_detail;
 };
 
-// Returns true if any stage in `tree` enables `allow_race_conditions`.
-bool has_unsafe_race_directive(const ScheduleTree &tree);
-
 // Verifies numerical equivalence of `candidate` against an unscheduled/conservative
 // reference execution on proxy or representative inputs: bit-exact for integer/boolean
 // outputs, and NaN/Inf parity + reduction-scaled IEEE-754 tolerances for floats.

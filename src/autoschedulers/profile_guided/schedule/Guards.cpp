@@ -54,7 +54,8 @@ bool is_well_formed(const ParamGuardSpec &pg) {
 void synthesize_fast_path_guards(ScheduleTree &tree,
                                  const FuncGraphInfo &dag,
                                  const GrammarConfig &gtune) {
-    if (tree.funcs.empty() || dag.nodes.empty() || gtune.specialize_max_const_extent <= 0) {
+    if (tree.funcs.empty() || dag.nodes.empty() || gtune.specialize_max_const_extent <= 0 ||
+        !is_directive_allowed(gtune, ScheduleDirective::Specialize)) {
         return;
     }
 

@@ -26,6 +26,10 @@ void apply_placement_and_storage(ScheduleTree &tree,
                                  const GPUCandidateConfig &gpu_cfg,
                                  const GrammarConfig &gtune = GrammarConfig{});
 
+// Grafts one ScheduleTree per subgraph into a single composite pipeline ScheduleTree.
+ScheduleTree graft_subgraph_schedules(const FuncGraphInfo &dag,
+                                      const std::vector<ScheduleTree> &per_subgraph_trees);
+
 }  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal

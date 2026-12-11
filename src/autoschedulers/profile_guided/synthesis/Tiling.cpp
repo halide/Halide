@@ -1300,6 +1300,187 @@ TailStrategy select_tail_strategy(int stage_index,
     return TailStrategy::GuardWithIf;
 }
 
+namespace {
+
+int snap_to_quantum(int val, int q, int max_val) {
+    q = (std::max)(1, q);
+    if (q >= max_val) {
+        return (std::max)(1, max_val);
+    }
+    int snapped = ((val + q / 2) / q) * q;
+    if (snapped < q) {
+        snapped = q;
+    }
+    if (snapped > max_val) {
+        snapped = (max_val / q) * q;
+        if (snapped < 1) {
+            snapped = (std::max)(1, max_val);
+        }
+    }
+    return snapped;
+}
+
+int nearest_aligned_divisor(int64_t extent, int target, int q) {
+    if (extent <= 1 || target <= 0) {
+        return 0;
+    }
+    q = (std::max)(1, q);
+    const int lo = (std::max)(q, target / 2);
+    const int hi = static_cast<int>((std::min)(extent, static_cast<int64_t>(target) * 2));
+    int best = 0;
+    int best_dist = std::numeric_limits<int>::max();
+    // Search multiples of q in [lo, hi] that divide `extent` exactly.
+    int start = ((lo + q - 1) / q) * q;
+    if (hi >= start && (hi - start) / q <= 256) {
+        for (int d = start; d <= hi; d += q) {
+            if (d >= 1 && extent % d == 0) {
+                int dist = std::abs(d - target);
+                if (dist < best_dist) {
+                    best_dist = dist;
+                    best = d;
+                }
+            }
+        }
+    }
+    return best;
+}
+
+}  // namespace
+
+std::vector<int> synthesize_inner_vector_factors(int64_t extent,
+                                                 int elem_bytes,
+                                                 int natural_v,
+                                                 int cache_line_bytes,
+                                                 int max_vec_mult) {
+    const int v = (std::max)(1, natural_v);
+    const int64_t ext = (std::max)(int64_t{1}, extent);
+    if (ext <= 1 || v <= 1) {
+        return {1};
+    }
+
+    std::set<int> cands;
+    cands.insert(effective_vector_lanes(v, ext));
+
+    const int max_m = clamp_int(max_vec_mult, 1, 8);
+    for (int m = 1; m <= max_m; m *= 2) {
+        int kv = v * m;
+        if (kv <= ext) {
+            cands.insert(kv);
+        }
+    }
+
+    const int cl_elems = (std::max)(v, cache_line_bytes / (std::max)(1, elem_bytes));
+    if (cl_elems <= ext && cl_elems <= v * max_m && (cl_elems % v) == 0) {
+        cands.insert(cl_elems);
+    }
+
+    // Exact divisor of `ext` that is a multiple of `v` up to `v * max_m`.
+    for (int m = 1; m <= max_m; ++m) {
+        int kv = v * m;
+        if (kv <= ext && (ext % kv) == 0) {
+            cands.insert(kv);
+        }
+    }
+
+    return std::vector<int>(cands.begin(), cands.end());
+}
+
+std::vector<int> synthesize_outer_tile_factors(int64_t extent,
+                                               int align_quantum,
+                                               int64_t row_stride_bytes,
+                                               int active_buffers,
+                                               const HardwareProfile &hw,
+                                               const GrammarConfig &gtune) {
+    const int max_ext = static_cast<int>((std::min)(int64_t{4096}, (std::max)(int64_t{1}, extent)));
+    if (max_ext <= 1) {
+        return {1};
+    }
+    const int q = clamp_int(align_quantum, 1, max_ext);
+    const int64_t stride_b = (std::max)(int64_t{64}, row_stride_bytes);
+    const int64_t n_buf = (std::max)(1, active_buffers);
+    const int64_t l1_b = hw.cache_hierarchy.l1d_bytes_per_core > 0 ?
+                             hw.cache_hierarchy.l1d_bytes_per_core :
+                             32768;
+    const int smt = (std::max)(1, hw.core_topology.smt_threads_per_core);
+    const int cluster = hw.cache_hierarchy.l2_shared_across_cluster ?
+                            (std::max)(1, hw.cache_hierarchy.cores_per_l2_cluster) :
+                            1;
+    const int64_t l2_per_thread = (hw.cache_hierarchy.l2_bytes_per_core > 0 ?
+                                       hw.cache_hierarchy.l2_bytes_per_core :
+                                       1048576) /
+                                  (std::max)(1, cluster * smt);
+    const int64_t page_b = hw.cache_hierarchy.page_size_bytes > 0 ?
+                               hw.cache_hierarchy.page_size_bytes :
+                               4096;
+    const int eff_threads = (std::max)(1, hw.core_topology.effective_threads());
+
+    // Collect principled hardware & partition boundary targets.
+    std::vector<int> anchors;
+    const double l1_frac = gtune.l1d_budget_fraction;
+    const double l2_frac = gtune.l2_budget_fraction;
+    const int b_l1 = clamp_int(
+        static_cast<int>((static_cast<double>(l1_b) * l1_frac) / static_cast<double>(n_buf * stride_b)),
+        1, max_ext);
+    const int b_l2 = clamp_int(
+        static_cast<int>((static_cast<double>(l2_per_thread) * l2_frac) / static_cast<double>(n_buf * stride_b)),
+        1, max_ext);
+    const int b_page = clamp_int(static_cast<int>(page_b / stride_b), 1, max_ext);
+    anchors.push_back(b_page);
+    anchors.push_back(b_l1);
+    anchors.push_back(b_l2);
+
+    const int p_cores = (std::max)(1, hw.core_topology.performance_cores);
+    const int sqrt_cores = (std::max)(2, static_cast<int>(std::llround(std::sqrt(static_cast<double>(p_cores)))));
+    const int sqrt_threads = (std::max)(2, static_cast<int>(std::llround(std::sqrt(static_cast<double>(eff_threads)))));
+    for (int g_div : {sqrt_cores, sqrt_threads, sqrt_cores * 2}) {
+        if (g_div >= 2) {
+            anchors.push_back(clamp_int(static_cast<int>((extent + g_div - 1) / g_div), 1, max_ext));
+        }
+    }
+
+    for (int wave : {1, 2, 4}) {
+        int denom = eff_threads * wave;
+        int b_wave = clamp_int(static_cast<int>((extent + denom - 1) / denom), 1, max_ext);
+        anchors.push_back(b_wave);
+    }
+
+    std::set<int> raw;
+    // Include minimal quantum strip (q or 1) for L1 single-strip fusion.
+    raw.insert(q);
+
+    for (int a : anchors) {
+        int sq = snap_to_quantum(a, q, max_ext);
+        raw.insert(sq);
+        int div = nearest_aligned_divisor(extent, a, q);
+        if (div >= q && div <= max_ext) {
+            raw.insert(div);
+        }
+        int p2_hi = next_power_of_two_int(a);
+        int p2_lo = (std::max)(1, p2_hi / 2);
+        raw.insert(snap_to_quantum(p2_lo, q, max_ext));
+        raw.insert(snap_to_quantum(p2_hi, q, max_ext));
+    }
+
+    std::vector<int> sorted(raw.begin(), raw.end());
+    const int cap = (std::max)(2, gtune.max_splits_per_axis);
+    if (static_cast<int>(sorted.size()) <= cap) {
+        return sorted;
+    }
+
+    // Evenly stratify across the log-spaced spanning set so every hardware regime is represented.
+    std::vector<int> stratified;
+    stratified.reserve(static_cast<size_t>(cap));
+    for (int i = 0; i < cap; ++i) {
+        size_t pos = static_cast<size_t>(
+            std::llround(static_cast<double>(i) * static_cast<double>(sorted.size() - 1) /
+                         static_cast<double>(cap - 1)));
+        if (stratified.empty() || stratified.back() != sorted[pos]) {
+            stratified.push_back(sorted[pos]);
+        }
+    }
+    return stratified;
+}
+
 }  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal

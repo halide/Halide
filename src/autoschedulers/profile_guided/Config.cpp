@@ -54,8 +54,10 @@ const char *surrogate_mode_to_string(SurrogateMode mode) {
 }
 
 // Validation rules attached to each field; they select the JSON reader in `FieldReader`.
-struct Positive {};     // finite number > 0
-struct NonNegative {};  // finite number >= 0
+struct Positive {};       // finite number > 0
+struct NonNegative {};    // finite number >= 0
+struct Finite {};         // any finite number (including negative priorities)
+struct DirectiveList {};  // "all" or array of valid ScheduleDirective names
 struct IntRange {
     int min_val;
     int max_val;
@@ -133,6 +135,7 @@ void visit(GrammarConfig &c, V &&v) {
     v("enable_gpu_shared_async", c.enable_gpu_shared_async);
     v("cpu_prefetch_offset", c.cpu_prefetch_offset, 0);
     v("gpu_max_registers_candidates", c.gpu_max_registers_candidates, IntRange{16, 255});
+    v("allowed_directives", c.allowed_directives, DirectiveList{});
 }
 
 template<typename V>
@@ -180,6 +183,22 @@ void visit(SearchConfig &c, V &&v) {
     v("isolated_subgraph_min_func_graph_nodes", c.isolated_subgraph_min_func_graph_nodes, 1);
 }
 
+template<typename V>
+void visit(TacticsConfig &c, V &&v) {
+    v("slice_pyramid_hoist_priority", c.slice_pyramid_hoist_priority, Finite{});
+    v("invert_broadcast_priority", c.invert_broadcast_priority, Finite{});
+    v("matrix_tile_priority", c.matrix_tile_priority, Finite{});
+    v("gather_split_cone_priority", c.gather_split_cone_priority, Finite{});
+    v("scatter_privatization_priority", c.scatter_privatization_priority, Finite{});
+    v("gather_inline_priority", c.gather_inline_priority, Finite{});
+    v("sme_streaming_priority", c.sme_streaming_priority, Finite{});
+    v("soft_cut_inline_priority", c.soft_cut_inline_priority, Finite{});
+    v("soft_cut_clone_priority", c.soft_cut_clone_priority, Finite{});
+    v("sibling_fusion_priority", c.sibling_fusion_priority, Finite{});
+    v("guard_synthesis_priority", c.guard_synthesis_priority, Finite{});
+    v("local_rewrite_priority", c.local_rewrite_priority, Finite{});
+}
+
 // Calls `f(name, section)` for each top-level section in canonical order.
 template<typename F>
 void for_each_section(TuningConfig &cfg, F &&f) {
@@ -187,6 +206,7 @@ void for_each_section(TuningConfig &cfg, F &&f) {
     f("grammar", cfg.grammar);
     f("pruner", cfg.pruner);
     f("search", cfg.search);
+    f("tactics", cfg.tactics);
 }
 
 // Applies the overrides present in one JSON section object; absent fields keep their values.
@@ -205,6 +225,39 @@ struct FieldReader {
     }
     void operator()(const char *key, double &f, NonNegative) const {
         json_read_nonneg_double(obj, section, key, &f, kLabel);
+    }
+    void operator()(const char *key, double &f, Finite) const {
+        auto it = obj.find(key);
+        if (it == obj.end()) {
+            return;
+        }
+        user_assert(it->second.type == JsonType::Number && std::isfinite(it->second.num_val))
+            << "ProfileGuided: expected finite number for '" << section << "." << key
+            << "' in " << kLabel << "\n";
+        f = it->second.num_val;
+    }
+    void operator()(const char *key, std::vector<std::string> &f, DirectiveList) const {
+        auto it = obj.find(key);
+        if (it == obj.end()) {
+            return;
+        }
+        std::vector<std::string> parsed;
+        if (it->second.type == JsonType::String) {
+            parsed.push_back(it->second.str_val);
+        } else {
+            user_assert(it->second.type == JsonType::Array)
+                << "ProfileGuided: expected string or string array for '" << section << "." << key
+                << "' in " << kLabel << "\n";
+            parsed.reserve(it->second.array_val.size());
+            for (const JsonValue &rv : it->second.array_val) {
+                user_assert(rv.type == JsonType::String)
+                    << "ProfileGuided: expected directive name string in '" << section << "." << key
+                    << "' in " << kLabel << "\n";
+                parsed.push_back(rv.str_val);
+            }
+        }
+        (void)resolve_allowed_directives_mask(parsed);
+        f = std::move(parsed);
     }
     void operator()(const char *key, bool &f) const {
         json_read_bool(obj, section, key, &f, kLabel);
@@ -252,6 +305,13 @@ struct FieldWriter {
         w.key(key).begin_array(JsonWriter::Layout::Inline);
         for (int v : f) {
             w.value(v);
+        }
+        w.end_array();
+    }
+    void operator()(const char *key, const std::vector<std::string> &f, DirectiveList) {
+        w.key(key).begin_array(JsonWriter::Layout::Inline);
+        for (const std::string &s : f) {
+            w.value(s);
         }
         w.end_array();
     }
@@ -323,6 +383,30 @@ void log_unknown_keys(const std::map<std::string, JsonValue> &root) {
 }
 
 }  // namespace
+
+std::optional<ScheduleDirective> parse_schedule_directive_name(const std::string &name) {
+    for (const DirectiveNameEntry &e : kScheduleDirectiveNames) {
+        if (name == e.name) {
+            return e.value;
+        }
+    }
+    return std::nullopt;
+}
+
+uint64_t resolve_allowed_directives_mask(const std::vector<std::string> &allowed) {
+    uint64_t mask = 0;
+    for (const std::string &entry : allowed) {
+        if (entry == "all") {
+            return kAllDirectivesMask;
+        }
+        const std::optional<ScheduleDirective> d = parse_schedule_directive_name(entry);
+        user_assert(d.has_value())
+            << "ProfileGuided: unknown directive '" << entry
+            << "' in grammar.allowed_directives (use 'all' or Halide scheduling directive names)\n";
+        mask |= directive_bit(*d);
+    }
+    return mask;
+}
 
 TuningConfig TuningConfig::load_from_json_file(const std::string &path) {
     user_assert(!path.empty()) << "ProfileGuided: tuning config path is empty\n";
@@ -420,7 +504,15 @@ void consume_legacy_machine_params(ParamParser &parser) {
 
 Options Options::parse(const AutoschedulerParams &params) {
     Options opts;
-    ParamParser parser(params.extra);
+    std::map<std::string, std::string> extra = params.extra;
+    std::string allowed_dirs_str;
+    bool has_allowed_dirs_override = false;
+    if (auto it = extra.find("allowed_directives"); it != extra.end()) {
+        allowed_dirs_str = it->second;
+        has_allowed_dirs_override = true;
+        extra.erase(it);
+    }
+    ParamParser parser(extra);
 
     parser.parse("hw_profile", &opts.hw_profile_path);
     parser.parse("config", &opts.config_path);
@@ -459,6 +551,22 @@ Options Options::parse(const AutoschedulerParams &params) {
 
     if (!opts.config_path.empty()) {
         opts.tuning = TuningConfig::load_from_json_file(opts.config_path);
+    }
+
+    if (has_allowed_dirs_override) {
+        std::vector<std::string> parsed;
+        std::istringstream iss(allowed_dirs_str);
+        std::string item;
+        while (std::getline(iss, item, ',')) {
+            const size_t b = item.find_first_not_of(" \t\r\n");
+            if (b == std::string::npos) {
+                continue;
+            }
+            const size_t e = item.find_last_not_of(" \t\r\n");
+            parsed.push_back(item.substr(b, e - b + 1));
+        }
+        (void)resolve_allowed_directives_mask(parsed);
+        opts.tuning.grammar.allowed_directives = std::move(parsed);
     }
 
     user_assert(opts.budget_sec > 0.0) << "ProfileGuided: budget_sec must be > 0\n";

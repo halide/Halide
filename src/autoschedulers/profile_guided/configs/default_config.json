@@ -71,6 +71,9 @@
       64,
       96,
       128
+    ],
+    "allowed_directives": [
+      "all"
     ]
   },
   "pruner": {
@@ -113,5 +116,19 @@
     "parallel_compile_workers": 0,
     "enable_isolated_subgraph_eval": true,
     "isolated_subgraph_min_func_graph_nodes": 24
+  },
+  "tactics": {
+    "slice_pyramid_hoist_priority": -500000,
+    "invert_broadcast_priority": -400000,
+    "matrix_tile_priority": -400000,
+    "gather_split_cone_priority": -200000,
+    "scatter_privatization_priority": -150000,
+    "gather_inline_priority": -100000,
+    "sme_streaming_priority": -100000,
+    "soft_cut_inline_priority": -100000,
+    "soft_cut_clone_priority": -80000,
+    "sibling_fusion_priority": -20000,
+    "guard_synthesis_priority": -15000,
+    "local_rewrite_priority": -10000
   }
 }

@@ -4,6 +4,7 @@
 #include "hardware/Calibration.h"
 #include "hardware/Model.h"
 #include "runner/Dispatch.h"
+#include "util/FnvHash.h"
 
 #include <algorithm>
 #include <cmath>
@@ -249,30 +250,6 @@ bool measure_group_profile_metrics(const Pipeline &pipeline,
 
 namespace {
 
-struct Fnv64 {
-    uint64_t h = 14695981039346656037ULL;
-
-    void mix_u64(uint64_t v) {
-        for (int i = 0; i < 8; ++i) {
-            h ^= (v & 0xffULL);
-            h *= 1099511628211ULL;
-            v >>= 8;
-        }
-    }
-
-    void mix_i64(int64_t v) {
-        mix_u64(static_cast<uint64_t>(v));
-    }
-
-    void mix_str(const std::string &s) {
-        mix_u64(static_cast<uint64_t>(s.size()));
-        for (unsigned char c : s) {
-            h ^= c;
-            h *= 1099511628211ULL;
-        }
-    }
-};
-
 uint64_t single_func_spec_hash(const FuncScheduleSpec &fs) {
     ScheduleTree one;
     one.funcs.push_back(fs);
@@ -322,7 +299,7 @@ double slice_budget(const BudgetTimer &timer, double reserve_sec, BudgetSlice sl
 uint64_t compute_fusion_group_hash(const FuncGraphInfo &dag,
                                    const ScheduleTree &tree,
                                    const Subgraph &group) {
-    Fnv64 hasher;
+    Fnv1a64 hasher;
     std::unordered_set<std::string> group_names;
     hasher.mix_u64(static_cast<uint64_t>(group.func_indices.size()));
     for (int f_idx : group.func_indices) {
@@ -371,7 +348,7 @@ uint64_t compute_fusion_group_hash(const FuncGraphInfo &dag,
         }
     }
 
-    return hasher.h;
+    return hasher.state;
 }
 
 // -----------------------------------------------------------------------------

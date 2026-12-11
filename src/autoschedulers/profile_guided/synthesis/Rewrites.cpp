@@ -22,7 +22,7 @@ bool valid_func_slot(const ScheduleTree &tree, const FuncGraphInfo &dag, int fun
 
 }  // namespace
 
-bool prim_inline_func(ScheduleTree &tree, const FuncGraphInfo &dag, int func_idx) {
+bool inline_func(ScheduleTree &tree, const FuncGraphInfo &dag, int func_idx) {
     if (!valid_func_slot(tree, dag, func_idx)) {
         return false;
     }
@@ -43,13 +43,13 @@ bool prim_inline_func(ScheduleTree &tree, const FuncGraphInfo &dag, int func_idx
     return true;
 }
 
-bool prim_materialize_root(ScheduleTree &tree,
-                           const FuncGraphInfo &dag,
-                           const TraceReport *trace,
-                           const Target &target,
-                           const HardwareProfile &hw,
-                           const GrammarConfig &gtune,
-                           int func_idx) {
+bool materialize_root(ScheduleTree &tree,
+                      const FuncGraphInfo &dag,
+                      const TraceReport *trace,
+                      const Target &target,
+                      const HardwareProfile &hw,
+                      const GrammarConfig &gtune,
+                      int func_idx) {
     if (!valid_func_slot(tree, dag, func_idx)) {
         return false;
     }
@@ -64,13 +64,13 @@ bool prim_materialize_root(ScheduleTree &tree,
     return true;
 }
 
-bool prim_attach_compute_at(ScheduleTree &tree,
-                            const FuncGraphInfo &dag,
-                            int func_idx,
-                            const std::string &host_func,
-                            const std::string &at_var,
-                            MemoryType mem_type,
-                            bool hoist_storage) {
+bool attach_compute_at(ScheduleTree &tree,
+                       const FuncGraphInfo &dag,
+                       int func_idx,
+                       const std::string &host_func,
+                       const std::string &at_var,
+                       MemoryType mem_type,
+                       bool hoist_storage) {
     if (!valid_func_slot(tree, dag, func_idx) || host_func.empty() || at_var.empty()) {
         return false;
     }
@@ -93,14 +93,14 @@ bool prim_attach_compute_at(ScheduleTree &tree,
     return true;
 }
 
-bool prim_attach_sliding_ring(ScheduleTree &tree,
-                              const FuncGraphInfo &dag,
-                              int func_idx,
-                              const std::string &host_func,
-                              const std::string &store_var,
-                              const std::string &compute_var,
-                              const std::string &fold_dim,
-                              int fold_factor) {
+bool attach_sliding_ring(ScheduleTree &tree,
+                         const FuncGraphInfo &dag,
+                         int func_idx,
+                         const std::string &host_func,
+                         const std::string &store_var,
+                         const std::string &compute_var,
+                         const std::string &fold_dim,
+                         int fold_factor) {
     if (!valid_func_slot(tree, dag, func_idx) || host_func.empty() ||
         store_var.empty() || compute_var.empty() || store_var == compute_var) {
         return false;
@@ -126,16 +126,16 @@ bool prim_attach_sliding_ring(ScheduleTree &tree,
     return true;
 }
 
-bool prim_split_clone_cone(ScheduleTree &tree,
-                           const FuncGraphInfo &dag,
-                           int func_idx,
-                           const std::vector<std::string> &consumers,
-                           const std::string &anchor_func,
-                           const std::string &compute_var,
-                           const std::string &store_var,
-                           MemoryType mem_type,
-                           int vec_lanes,
-                           bool hoist_storage) {
+bool split_clone_cone(ScheduleTree &tree,
+                      const FuncGraphInfo &dag,
+                      int func_idx,
+                      const std::vector<std::string> &consumers,
+                      const std::string &anchor_func,
+                      const std::string &compute_var,
+                      const std::string &store_var,
+                      MemoryType mem_type,
+                      int vec_lanes,
+                      bool hoist_storage) {
     if (!valid_func_slot(tree, dag, func_idx) || consumers.empty() ||
         anchor_func.empty() || compute_var.empty()) {
         return false;
@@ -161,10 +161,10 @@ bool prim_split_clone_cone(ScheduleTree &tree,
     return true;
 }
 
-bool prim_wrap_stage_edge(ScheduleTree &tree,
-                          const FuncGraphInfo &dag,
-                          int func_idx,
-                          StagingSpec wrap_spec) {
+bool wrap_stage_edge(ScheduleTree &tree,
+                     const FuncGraphInfo &dag,
+                     int func_idx,
+                     StagingSpec wrap_spec) {
     if (!valid_func_slot(tree, dag, func_idx)) {
         return false;
     }
@@ -178,12 +178,12 @@ bool prim_wrap_stage_edge(ScheduleTree &tree,
     return true;
 }
 
-bool prim_self_wrap_scatter(ScheduleTree &tree,
-                            const FuncGraphInfo &dag,
-                            int func_idx,
-                            const std::string &outer_var,
-                            MemoryType mem_type,
-                            int vec_lanes) {
+bool self_wrap_scatter(ScheduleTree &tree,
+                       const FuncGraphInfo &dag,
+                       int func_idx,
+                       const std::string &outer_var,
+                       MemoryType mem_type,
+                       int vec_lanes) {
     if (!valid_func_slot(tree, dag, func_idx) || outer_var.empty()) {
         return false;
     }
@@ -203,13 +203,13 @@ bool prim_self_wrap_scatter(ScheduleTree &tree,
     return true;
 }
 
-bool prim_factor_reduction(ScheduleTree &tree,
-                           const FuncGraphInfo &dag,
-                           int func_idx,
-                           int stage_idx,
-                           const std::string &rvar_name,
-                           int factor,
-                           bool vectorize_intermediate) {
+bool factor_reduction(ScheduleTree &tree,
+                      const FuncGraphInfo &dag,
+                      int func_idx,
+                      int stage_idx,
+                      const std::string &rvar_name,
+                      int factor,
+                      bool vectorize_intermediate) {
     if (!valid_func_slot(tree, dag, func_idx) || stage_idx < 1 ||
         rvar_name.empty() || factor < 2) {
         return false;
@@ -238,10 +238,10 @@ bool prim_factor_reduction(ScheduleTree &tree,
     return true;
 }
 
-bool prim_tile_and_order_stage(ScheduleTree &tree,
-                               const FuncGraphInfo &dag,
-                               int func_idx,
-                               StageScheduleSpec stage_plan) {
+bool tile_and_order_stage(ScheduleTree &tree,
+                          const FuncGraphInfo &dag,
+                          int func_idx,
+                          StageScheduleSpec stage_plan) {
     if (!valid_func_slot(tree, dag, func_idx)) {
         return false;
     }
@@ -259,13 +259,13 @@ bool prim_tile_and_order_stage(ScheduleTree &tree,
     return true;
 }
 
-bool prim_bind_execution_unit(ScheduleTree &tree,
-                              int func_idx,
-                              int stage_idx,
-                              const std::vector<LoopBinding> &bindings,
-                              const std::vector<TargetDirective> &stage_directives,
-                              const std::vector<TargetDirective> &func_directives,
-                              MemoryType mem_override) {
+bool bind_execution_unit(ScheduleTree &tree,
+                         int func_idx,
+                         int stage_idx,
+                         const std::vector<LoopBinding> &bindings,
+                         const std::vector<TargetDirective> &stage_directives,
+                         const std::vector<TargetDirective> &func_directives,
+                         MemoryType mem_override) {
     if (func_idx < 0 || static_cast<size_t>(func_idx) >= tree.funcs.size()) {
         return false;
     }
@@ -299,11 +299,11 @@ bool prim_bind_execution_unit(ScheduleTree &tree,
     return false;
 }
 
-bool prim_align_and_order_storage(ScheduleTree &tree,
-                                  int func_idx,
-                                  const std::vector<std::string> &storage_order,
-                                  const std::string &align_dim,
-                                  int align_modulus) {
+bool align_and_order_storage(ScheduleTree &tree,
+                             int func_idx,
+                             const std::vector<std::string> &storage_order,
+                             const std::string &align_dim,
+                             int align_modulus) {
     if (func_idx < 0 || static_cast<size_t>(func_idx) >= tree.funcs.size()) {
         return false;
     }
@@ -321,9 +321,9 @@ bool prim_align_and_order_storage(ScheduleTree &tree,
     return true;
 }
 
-bool prim_synthesize_guards(ScheduleTree &tree,
-                            const FuncGraphInfo &dag,
-                            const GrammarConfig &gtune) {
+bool synthesize_guards(ScheduleTree &tree,
+                       const FuncGraphInfo &dag,
+                       const GrammarConfig &gtune) {
     const uint64_t before = tree.structural_hash();
     synthesize_fast_path_guards(tree, dag, gtune);
     return tree.structural_hash() != before;

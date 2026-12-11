@@ -2253,6 +2253,210 @@ void apply_placement_and_storage(ScheduleTree &tree,
     propagate_never_partition_all(tree, dag, sg);
 }
 
+namespace {
+
+// Copies the `FuncScheduleSpec` for `(f_idx, func_name)` from `src_tree` into `dst_spec`,
+// checking direct index `f_idx` first when `prefer_direct_index` is true before `find_func`.
+// Inputs: `src_tree`, `f_idx`, `func_name`, `prefer_direct_index`.
+// Side effects: overwrites `dst_spec` and sets `dst_spec.func_index = f_idx` on match.
+bool try_assign_func_from_tree(const ScheduleTree &src_tree,
+                               int f_idx,
+                               const std::string &func_name,
+                               bool prefer_direct_index,
+                               FuncScheduleSpec &dst_spec) {
+    if (prefer_direct_index &&
+        f_idx >= 0 && f_idx < static_cast<int>(src_tree.funcs.size()) &&
+        src_tree.funcs[f_idx].func_name == func_name) {
+        dst_spec = src_tree.funcs[f_idx];
+        dst_spec.func_index = f_idx;
+        return true;
+    }
+    if (const FuncScheduleSpec *found = src_tree.find_func(func_name)) {
+        dst_spec = *found;
+        dst_spec.func_index = f_idx;
+        return true;
+    }
+    return false;
+}
+
+// Verifies that `spec`'s `compute_at` (and optional `store_at`) target Func is non-extern,
+// non-inlined, and still exposes the referenced loop variables in `grafted`.
+// Inputs: `dag`, `grafted`, `spec`. Outputs: true if target loops exist. Side effects: none.
+bool has_valid_grafted_compute_at_target(const FuncGraphInfo &dag,
+                                         const ScheduleTree &grafted,
+                                         const FuncScheduleSpec &spec) {
+    const FuncNode *target_node = dag.find_node(spec.compute_at_func);
+    if (target_node == nullptr || is_extern_func(*target_node)) {
+        return false;
+    }
+    const FuncScheduleSpec &tspec = grafted.funcs[target_node->topo_index];
+    if (tspec.placement == PlacementKind::ComputeInline) {
+        return false;
+    }
+
+    bool found_comp = false;
+    bool found_store = (spec.placement != PlacementKind::StoreAtComputeAt);
+    const int n_st = num_func_stages(*target_node);
+    for (int s = 0; s < n_st; ++s) {
+        SimulatedStage sim = simulate_func_stage(*target_node, nullptr, tspec, s);
+        for (const SimulatedLoop &sl : sim.inner_to_outer) {
+            if (sl.var == spec.compute_at_var) {
+                found_comp = true;
+            }
+            if (spec.placement == PlacementKind::StoreAtComputeAt &&
+                spec.store_at_func == spec.compute_at_func &&
+                sl.var == spec.store_at_var) {
+                found_store = true;
+            }
+        }
+    }
+    return found_comp && found_store;
+}
+
+}  // namespace
+
+ScheduleTree graft_subgraph_schedules(const FuncGraphInfo &dag,
+                                      const std::vector<ScheduleTree> &per_subgraph_trees) {
+    const int n_funcs = static_cast<int>(dag.nodes.size());
+    ScheduleTree grafted;
+    grafted.funcs.resize(n_funcs);
+    if (n_funcs == 0) {
+        return grafted;
+    }
+
+    std::vector<uint8_t> assigned(n_funcs, 0);
+    const size_t num_sg = (std::min)(dag.subgraphs.size(), per_subgraph_trees.size());
+
+    for (size_t s = 0; s < num_sg; ++s) {
+        const Subgraph &sg = dag.subgraphs[s];
+        const ScheduleTree &src_tree = per_subgraph_trees[s];
+        for (int f_idx : sg.func_indices) {
+            if (f_idx < 0 || f_idx >= n_funcs) {
+                continue;
+            }
+            if (try_assign_func_from_tree(
+                    src_tree, f_idx, dag.nodes[f_idx].name, /*prefer_direct_index=*/true, grafted.funcs[f_idx])) {
+                assigned[f_idx] = 1;
+            }
+        }
+    }
+
+    // Populate any Funcs not explicitly listed in `dag.subgraphs[s].func_indices`.
+    for (int i = 0; i < n_funcs; ++i) {
+        if (assigned[i]) {
+            continue;
+        }
+        const FuncNode &node = dag.nodes[i];
+        const int sg_id = node.subgraph_id;
+        if (sg_id >= 0 && sg_id < static_cast<int>(per_subgraph_trees.size()) &&
+            try_assign_func_from_tree(
+                per_subgraph_trees[sg_id], i, node.name, /*prefer_direct_index=*/true, grafted.funcs[i])) {
+            assigned[i] = 1;
+            continue;
+        }
+        if (!per_subgraph_trees.empty() &&
+            try_assign_func_from_tree(
+                per_subgraph_trees[0], i, node.name, /*prefer_direct_index=*/false, grafted.funcs[i])) {
+            assigned[i] = 1;
+            continue;
+        }
+        grafted.funcs[i].func_index = i;
+        grafted.funcs[i].func_name = node.name;
+        grafted.funcs[i].placement = PlacementKind::ComputeRoot;
+        grafted.funcs[i].tile_x = 1;
+        grafted.funcs[i].tile_y = 1;
+        grafted.funcs[i].unroll_factor = 1;
+    }
+
+    // Preserve cross-subgraph `.in(consumer)` staging specs attached by downstream consumer subgraphs.
+    for (size_t s = 0; s < num_sg; ++s) {
+        const Subgraph &sg = dag.subgraphs[s];
+        const ScheduleTree &src_tree = per_subgraph_trees[s];
+        std::unordered_set<std::string> sg_names;
+        for (int f_idx : sg.func_indices) {
+            if (f_idx >= 0 && f_idx < n_funcs) {
+                sg_names.insert(dag.nodes[f_idx].name);
+            }
+        }
+        for (int ext_idx : sg.external_producer_indices) {
+            if (ext_idx < 0 || ext_idx >= n_funcs) {
+                continue;
+            }
+            const FuncScheduleSpec *ext_src = src_tree.find_func(dag.nodes[ext_idx].name);
+            if (!ext_src) {
+                continue;
+            }
+            for (const StagingSpec &vn : ext_src->stagings) {
+                if (vn.kind == StagingKind::WrapEdge || vn.kind == StagingKind::SplitCone) {
+                    const std::string eff_anc = vn.effective_anchor_func();
+                    if (!eff_anc.empty() && sg_names.count(eff_anc) > 0) {
+                        auto &dst_vns = grafted.funcs[ext_idx].stagings;
+                        auto dup_it = std::find_if(
+                            dst_vns.begin(), dst_vns.end(), [&](const StagingSpec &cur) {
+                                return cur.kind == vn.kind &&
+                                       cur.effective_anchor_func() == eff_anc &&
+                                       cur.consumer_funcs == vn.consumer_funcs;
+                            });
+                        if (dup_it != dst_vns.end()) {
+                            *dup_it = vn;
+                        } else {
+                            dst_vns.push_back(vn);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Demote cross-subgraph `compute_at` / `store_at` placements whose consumer loop disappeared.
+    for (int i = 0; i < n_funcs; ++i) {
+        FuncScheduleSpec &spec = grafted.funcs[i];
+        spec.func_index = i;
+        spec.func_name = dag.nodes[i].name;
+        if (!spec.stagings.empty()) {
+            std::vector<StagingSpec> kept_vn;
+            for (const StagingSpec &vn : spec.stagings) {
+                if (vn.kind == StagingKind::WrapEdge || vn.kind == StagingKind::SplitCone) {
+                    FuncScheduleSpec probe = spec;
+                    probe.placement = PlacementKind::ComputeAt;
+                    probe.compute_at_func = vn.effective_anchor_func();
+                    probe.compute_at_var = vn.compute_at_var;
+                    if (!vn.store_at_var.empty()) {
+                        probe.placement = PlacementKind::StoreAtComputeAt;
+                        probe.store_at_func = vn.effective_anchor_func();
+                        probe.store_at_var = vn.store_at_var;
+                    }
+                    if (!has_valid_grafted_compute_at_target(dag, grafted, probe)) {
+                        continue;
+                    }
+                }
+                kept_vn.push_back(vn);
+            }
+            spec.stagings = std::move(kept_vn);
+        }
+        if (spec.placement != PlacementKind::ComputeAt &&
+            spec.placement != PlacementKind::StoreAtComputeAt) {
+            continue;
+        }
+        if (has_valid_grafted_compute_at_target(dag, grafted, spec)) {
+            continue;
+        }
+
+        spec.placement = PlacementKind::ComputeRoot;
+        spec.compute_at_func.clear();
+        spec.compute_at_var.clear();
+        spec.store_at_func.clear();
+        spec.store_at_var.clear();
+        spec.hoist_storage = false;
+        spec.fold_storage = std::nullopt;
+        if (spec.memory_type == MemoryType::GPUShared || spec.memory_type == MemoryType::Stack) {
+            spec.memory_type = MemoryType::Auto;
+        }
+    }
+
+    return grafted;
+}
+
 }  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal

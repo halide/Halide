@@ -18,21 +18,6 @@ namespace Internal {
 namespace Autoscheduler {
 namespace ProfileGuided {
 
-int next_power_of_two_int(int64_t v) {
-    if (v <= 1) {
-        return 1;
-    }
-    int64_t p = 1;
-    while (p < v && p < (1LL << 30)) {
-        p <<= 1;
-    }
-    return static_cast<int>(p);
-}
-
-int clamp_int(int v, int lo, int hi) {
-    return (std::max)(lo, (std::min)(hi, v));
-}
-
 Type widest_output_type(const FuncNode &node) {
     if (node.output_types.empty()) {
         return Float(32);

@@ -17,6 +17,7 @@
 #include "search/Verifier.h"
 #include "synthesis/Candidates.h"
 #include "synthesis/Legality.h"
+#include "synthesis/Placement.h"
 #include "synthesis/Rewrites.h"
 
 namespace {
@@ -466,7 +467,7 @@ PGAS_TEST(memoized_group_evaluator_reuses_untouched_groups) {
 
     ScheduleTree merged_last = all_root;
     const int g2_idx = dag.find_node(g2.name())->topo_index;
-    PGAS_CHECK(prim_inline_func(merged_last, dag, g2_idx));
+    PGAS_CHECK(inline_func(merged_last, dag, g2_idx));
     apply_hardware_binding_and_legality(merged_last, dag, nullptr, host_t, hw);
 
     const auto res_b = memo_eval.evaluate_batch({merged_last}, timer, 0.0, evals);

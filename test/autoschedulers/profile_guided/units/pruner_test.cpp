@@ -7,6 +7,7 @@
 #include "pruner/Pruner.h"
 #include "schedule/State.h"
 #include "synthesis/Candidates.h"
+#include "synthesis/Reduction.h"
 
 namespace {
 

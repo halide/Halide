@@ -91,67 +91,9 @@ bool find_root_host_anchors(const FuncNode &host_node,
     return !outer_anchor->empty();
 }
 
-// Fixed `ScheduleMove::estimated_delta_ns` priorities. `propose_moves` sorts moves ascending by
-// delta, so more negative moves are tried first (Phase 2 seeding inserts them in that order, and
-// the Phase 4 group-merge passes evaluate them in that order). The values only rank moves; they
-// are not time estimates. Phase 4 CEGAR replaces them with surrogate predictions before ranking.
-namespace MovePriority {
-// Re-anchors a whole slice-independent pyramid cone inside one fused `(z, c)` parallel loop.
-constexpr double kSlicePyramidHoist = -5e5;
-// Stops re-evaluating a lower-dimensional producer for every `(z, c)` slice of its consumer.
-constexpr double kInvertBroadcast = -4e5;
-// Maps a bilinear contraction onto AMX / WMMA `MemoryType::Tile` units.
-constexpr double kMatrixTile = -4e5;
-// Clones a sparse-gather producer into each gathering consumer's host loop.
-constexpr double kGatherSplitCone = -2e5;
-// Privatizes a scatter into a per-task `SelfWrapRoot` buffer.
-constexpr double kScatterPrivatization = -1.5e5;
-// Inlines a producer that every consumer reads only through sparse gathers.
-constexpr double kGatherInline = -1e5;
-// Runs a stage in SME streaming mode.
-constexpr double kSmeStreaming = -1e5;
-// Inlines a cheap multi-consumer producer instead of materializing it across a soft cut.
-constexpr double kSoftCutInline = -1e5;
-// Splits a cheap multi-consumer producer into per-host `SplitCone` clones.
-constexpr double kSoftCutClone = -8e4;
-// Sibling `compute_with` fusion.
-constexpr double kSiblingFusion = -2e4;
-// Synthesized `.specialize()` parameter guards.
-constexpr double kGuardSynthesis = -1.5e4;
-// Single-Func Phase 4 neighborhood rewrites (loop order, tiles, placement steps, ...).
-constexpr double kLocalRewrite = -1e4;
-}  // namespace MovePriority
-
-void emit_move(std::vector<ScheduleMove> &out,
-               std::string tactic_name,
-               const std::string &target_func,
-               ScheduleTree cand,
-               int subgraph_id,
-               std::set<std::string> mutated_funcs,
-               double delta_ns = MovePriority::kLocalRewrite) {
-    out.push_back(ScheduleMove{std::move(tactic_name), target_func, std::move(cand), delta_ns,
-                               subgraph_id, std::move(mutated_funcs)});
-}
-
 template<typename Pred>
 bool any_stage(const FuncNode &node, Pred pred) {
     return std::any_of(node.stages.begin(), node.stages.end(), pred);
-}
-
-bool has_staging(const FuncScheduleSpec &spec, StagingKind kind) {
-    return std::any_of(spec.stagings.begin(), spec.stagings.end(),
-                       [&](const StagingSpec &vn) { return vn.kind == kind; });
-}
-
-// Detaches `spec` from any host loop: computed and stored at root with no folding or hoisting.
-void clear_placement_anchors(FuncScheduleSpec &spec) {
-    spec.placement = PlacementKind::ComputeRoot;
-    spec.compute_at_func.clear();
-    spec.compute_at_var.clear();
-    spec.store_at_func.clear();
-    spec.store_at_var.clear();
-    spec.fold_storage.reset();
-    spec.hoist_storage = false;
 }
 
 // Rebuilds the loop nest of a Func a tactic just attached inside a CPU host at lattice `level`.
@@ -281,7 +223,7 @@ public:
 
             if (total_node_alu_ops(pnode) <= ctx.tuning.grammar.max_inlined_ast_ops * 2) {
                 ScheduleTree inl = base_tree;
-                if (prim_inline_func(inl, ctx.dag, p_idx)) {
+                if (inline_func(inl, ctx.dag, p_idx)) {
                     emit_move(out, std::string(name()), pnode.name, std::move(inl), /*subgraph_id=*/0, {},
                               -kInlineSavingsShare * saved_ns);
                 }
@@ -335,8 +277,8 @@ private:
             ctx.hw_model.memory.effective_budget(MemoryTierId::GPUShared, kDefaultGpuSharedBytes);
         if (sh_bytes > 0 && sh_bytes <= shared_merge_budget(sh_cap)) {
             ScheduleTree sh_cand = base_tree;
-            if (prim_attach_compute_at(sh_cand, ctx.dag, pnode.topo_index, hnode.name, outer_var,
-                                       MemoryType::GPUShared, /*hoist=*/false)) {
+            if (attach_compute_at(sh_cand, ctx.dag, pnode.topo_index, hnode.name, outer_var,
+                                  MemoryType::GPUShared, /*hoist=*/false)) {
                 retile_attached_gpu_shared(sh_cand.funcs[static_cast<size_t>(pnode.topo_index)], pnode, ctx, pbox);
                 emit_move(out, std::string(name()), pnode.name, std::move(sh_cand), /*subgraph_id=*/0, {}, -saved_ns);
             }
@@ -354,8 +296,8 @@ private:
                                 std::vector<ScheduleMove> &out) const {
         ScheduleTree tile_cand = base_tree;
         const std::string &at_v = !inner_var.empty() ? inner_var : outer_var;
-        if (prim_attach_compute_at(tile_cand, ctx.dag, pnode.topo_index, hnode.name, at_v,
-                                   MemoryType::Auto, /*hoist=*/!inner_var.empty())) {
+        if (attach_compute_at(tile_cand, ctx.dag, pnode.topo_index, hnode.name, at_v,
+                              MemoryType::Auto, /*hoist=*/!inner_var.empty())) {
             retile_attached(tile_cand.funcs[static_cast<size_t>(pnode.topo_index)], pnode, ctx,
                             DominanceLatticeLevel::OuterTileComputeAt);
             emit_move(out, std::string(name()), pnode.name, std::move(tile_cand), /*subgraph_id=*/0, {},
@@ -405,8 +347,8 @@ private:
                 if (fold_f >= min_fold &&
                     pnode.root_bounds[1].extent_est > fold_f * 2) {
                     ScheduleTree slide_cand = base_tree;
-                    if (prim_attach_sliding_ring(slide_cand, ctx.dag, pnode.topo_index, hnode.name, outer_var,
-                                                 inner_var, pnode.root_bounds[1].var, fold_f)) {
+                    if (attach_sliding_ring(slide_cand, ctx.dag, pnode.topo_index, hnode.name, outer_var,
+                                            inner_var, pnode.root_bounds[1].var, fold_f)) {
                         retile_attached(slide_cand.funcs[static_cast<size_t>(pnode.topo_index)], pnode, ctx,
                                         DominanceLatticeLevel::SlidingRing);
                         emit_move(out, std::string(name()), pnode.name, std::move(slide_cand), /*subgraph_id=*/0, {},
@@ -495,9 +437,9 @@ public:
 
             if (gather_direct_consumers.size() == pnode.consumers.size()) {
                 ScheduleTree inl_g = base_tree;
-                if (prim_inline_func(inl_g, ctx.dag, pnode.topo_index)) {
+                if (inline_func(inl_g, ctx.dag, pnode.topo_index)) {
                     emit_move(out, std::string(name()), pnode.name, std::move(inl_g), /*subgraph_id=*/0, {},
-                              MovePriority::kGatherInline);
+                              ctx.tuning.tactics.gather_inline_priority);
                 }
                 continue;
             }
@@ -523,15 +465,15 @@ public:
                     const std::string comp_v = (!is_gpu && !inner_var.empty()) ? inner_var : outer_var;
                     const std::string store_v = (!is_gpu && !inner_var.empty()) ? outer_var : std::string{};
                     const MemoryType mem = is_gpu ? MemoryType::GPUShared : MemoryType::Auto;
-                    if (prim_split_clone_cone(clone_cand, ctx.dag, pnode.topo_index,
-                                              {gcons->name}, hnode.name, comp_v, store_v,
-                                              mem, vlanes, /*hoist=*/!is_gpu)) {
+                    if (split_clone_cone(clone_cand, ctx.dag, pnode.topo_index,
+                                         {gcons->name}, hnode.name, comp_v, store_v,
+                                         mem, vlanes, /*hoist=*/!is_gpu)) {
                         added_clone = true;
                     }
                 }
                 if (added_clone) {
                     emit_move(out, std::string(name()), pnode.name, std::move(clone_cand), /*subgraph_id=*/0, {},
-                              MovePriority::kGatherSplitCone);
+                              ctx.tuning.tactics.gather_split_cone_priority);
                 }
             }
         }
@@ -674,19 +616,19 @@ private:
         }
         st0.bindings.push_back({"pg_inv_yo", LoopAnnotation::Parallel, false});
 
-        if (prim_tile_and_order_stage(inv_cand, ctx.dag, rnode.topo_index, std::move(st0))) {
+        if (tile_and_order_stage(inv_cand, ctx.dag, rnode.topo_index, std::move(st0))) {
             std::set<std::string> mutated{rnode.name};
             for (int pi : nested_subspace_prods) {
                 const FuncNode &pn = ctx.dag.nodes[static_cast<size_t>(pi)];
-                if (prim_attach_compute_at(inv_cand, ctx.dag, pi, rnode.name, "pg_inv_yi",
-                                           MemoryType::Auto, /*hoist=*/true)) {
+                if (attach_compute_at(inv_cand, ctx.dag, pi, rnode.name, "pg_inv_yi",
+                                      MemoryType::Auto, /*hoist=*/true)) {
                     retile_attached(inv_cand.funcs[static_cast<size_t>(pi)], pn, ctx,
                                     DominanceLatticeLevel::OuterTileComputeAt);
                     mutated.insert(pn.name);
                 }
             }
             emit_move(out, std::string(name()) + ":InvertBroadcastOuter", rnode.name, std::move(inv_cand),
-                      rnode.subgraph_id, std::move(mutated), MovePriority::kInvertBroadcast);
+                      rnode.subgraph_id, std::move(mutated), ctx.tuning.tactics.invert_broadcast_priority);
         }
     }
 
@@ -760,7 +702,7 @@ private:
 
         ScheduleTree zc_cand = base_tree;
         // Clear internal placements for non-inlined members of `cone` before re-tiling `snode`
-        // so `prim_tile_and_order_stage` and `prim_attach_compute_at` see no stale loop anchors.
+        // so `tile_and_order_stage` and `attach_compute_at` see no stale loop anchors.
         std::vector<int> hoist_members;
         for (int u_idx : cone_members) {
             FuncScheduleSpec &us = zc_cand.funcs[static_cast<size_t>(u_idx)];
@@ -793,15 +735,15 @@ private:
         }
         st0.fuses.push_back({snode.root_bounds[2].var, snode.root_bounds[3].var, "pg_zc_par"});
         st0.bindings.push_back({"pg_zc_par", LoopAnnotation::Parallel, false});
-        if (!prim_tile_and_order_stage(zc_cand, ctx.dag, snode.topo_index, std::move(st0))) {
+        if (!tile_and_order_stage(zc_cand, ctx.dag, snode.topo_index, std::move(st0))) {
             return;
         }
 
         std::set<std::string> mutated{snode.name};
         for (int u_idx : hoist_members) {
             const FuncNode &un = ctx.dag.nodes[static_cast<size_t>(u_idx)];
-            if (!prim_attach_compute_at(zc_cand, ctx.dag, u_idx, snode.name, "pg_zc_par",
-                                        MemoryType::Auto, /*hoist=*/true)) {
+            if (!attach_compute_at(zc_cand, ctx.dag, u_idx, snode.name, "pg_zc_par",
+                                   MemoryType::Auto, /*hoist=*/true)) {
                 continue;
             }
             FuncScheduleSpec &us = zc_cand.funcs[static_cast<size_t>(u_idx)];
@@ -830,7 +772,7 @@ private:
             mutated.insert(un.name);
         }
         emit_move(out, std::string(name()), snode.name, std::move(zc_cand), snode.subgraph_id,
-                  std::move(mutated), MovePriority::kSlicePyramidHoist);
+                  std::move(mutated), ctx.tuning.tactics.slice_pyramid_hoist_priority);
     }
 };
 
@@ -934,14 +876,14 @@ bool attach_mma_accumulator(ScheduleTree &cand,
                             const std::string &anchor_var,
                             const ComputeUnitSpec &unit,
                             int tile_k) {
-    if (!prim_attach_compute_at(cand, ctx.dag, prod_node.topo_index, epilogue.name, anchor_var,
-                                MemoryType::Tile, /*hoist=*/false)) {
+    if (!attach_compute_at(cand, ctx.dag, prod_node.topo_index, epilogue.name, anchor_var,
+                           MemoryType::Tile, /*hoist=*/false)) {
         return false;
     }
     auto [pst0, pst1] = make_mma_stages(prod_node.root_bounds[0].var, prod_node.root_bounds[1].var,
                                         upd_sa.rvars[0].var, unit.tile_n, unit.tile_m, tile_k);
-    return prim_tile_and_order_stage(cand, ctx.dag, prod_node.topo_index, std::move(pst0)) &&
-           prim_tile_and_order_stage(cand, ctx.dag, prod_node.topo_index, std::move(pst1));
+    return tile_and_order_stage(cand, ctx.dag, prod_node.topo_index, std::move(pst0)) &&
+           tile_and_order_stage(cand, ctx.dag, prod_node.topo_index, std::move(pst1));
 }
 
 class ContractionMicroKernelTactic final : public ScheduleTactic {
@@ -1028,12 +970,12 @@ private:
         if (orig->placement == PlacementKind::ComputeRoot) {
             new_st.sme_streaming_var = stream_var;
         }
-        if (prim_tile_and_order_stage(cand, ctx.dag, node.topo_index, std::move(new_st)) &&
-            prim_bind_execution_unit(
+        if (tile_and_order_stage(cand, ctx.dag, node.topo_index, std::move(new_st)) &&
+            bind_execution_unit(
                 cand, node.topo_index, sa.stage_index, {},
                 {TargetDirective{TargetDirectiveKind::SMEStreaming, stream_var, unit.vector_bits}})) {
             emit_move(out, std::string(name()) + ":" + unit.id, node.name, std::move(cand), node.subgraph_id,
-                      {node.name}, MovePriority::kSmeStreaming);
+                      {node.name}, ctx.tuning.tactics.sme_streaming_priority);
         }
     }
 
@@ -1099,15 +1041,15 @@ private:
             if (ctx.hw_model.caps.supports_cpu_threads && ext_x >= static_cast<int64_t>(unit.tile_n) * 2) {
                 ost.bindings.push_back({"pg_bx", LoopAnnotation::Parallel, false});
             }
-            if (!prim_tile_and_order_stage(cand, ctx.dag, epilogue.topo_index, std::move(ost))) {
+            if (!tile_and_order_stage(cand, ctx.dag, epilogue.topo_index, std::move(ost))) {
                 return;
             }
         }
 
         // 2. Stage VNNI-packed `rhs_node` at `(epilogue, pg_bx)` across each column panel.
         {
-            if (!prim_attach_compute_at(cand, ctx.dag, rhs_node->topo_index, epilogue.name,
-                                        "pg_bx", MemoryType::Auto, /*hoist=*/false)) {
+            if (!attach_compute_at(cand, ctx.dag, rhs_node->topo_index, epilogue.name,
+                                   "pg_bx", MemoryType::Auto, /*hoist=*/false)) {
                 return;
             }
             const std::string &bx_var = rhs_node->root_bounds[0].var;
@@ -1119,8 +1061,8 @@ private:
             bst.reorder_vars = {"pg_lki", "pg_bxi", "pg_bxo", "pg_lko"};
             bst.bindings = {{"pg_lki", LoopAnnotation::Vectorize, false},
                             {"pg_bxi", LoopAnnotation::Vectorize, false}};
-            if (!prim_tile_and_order_stage(cand, ctx.dag, rhs_node->topo_index, std::move(bst)) ||
-                !prim_bind_execution_unit(
+            if (!tile_and_order_stage(cand, ctx.dag, rhs_node->topo_index, std::move(bst)) ||
+                !bind_execution_unit(
                     cand, rhs_node->topo_index, 0, {}, {},
                     {TargetDirective{TargetDirectiveKind::VNNISplitStorage, bk_var, vnni_group}})) {
                 return;
@@ -1131,7 +1073,7 @@ private:
         if (attach_mma_accumulator(cand, ctx, prod_node, upd_sa, epilogue, "pg_by", unit, eff_tile_k)) {
             emit_move(out, std::string(name()) + ":" + unit.id, prod_node.name, std::move(cand),
                       epilogue.subgraph_id, {prod_node.name, epilogue.name, rhs_node->name},
-                      MovePriority::kMatrixTile);
+                      ctx.tuning.tactics.matrix_tile_priority);
         }
     }
 
@@ -1169,7 +1111,7 @@ private:
             }
             ost.bindings.push_back({"pg_bx", LoopAnnotation::GPUBlock, false});
             ost.bindings.push_back({"pg_by", LoopAnnotation::GPUBlock, false});
-            if (!prim_tile_and_order_stage(cand, ctx.dag, epilogue.topo_index, std::move(ost))) {
+            if (!tile_and_order_stage(cand, ctx.dag, epilogue.topo_index, std::move(ost))) {
                 return;
             }
         }
@@ -1177,7 +1119,7 @@ private:
         // 2. Attach `prod` at `(epilogue, pg_xt)` in `MemoryType::Tile` and vectorize `(M, N, K)` fragment dims.
         if (attach_mma_accumulator(cand, ctx, prod_node, upd_sa, epilogue, "pg_xt", unit, unit.tile_k)) {
             emit_move(out, std::string(name()) + ":" + unit.id, prod_node.name, std::move(cand),
-                      epilogue.subgraph_id, {prod_node.name, epilogue.name}, MovePriority::kMatrixTile);
+                      epilogue.subgraph_id, {prod_node.name, epilogue.name}, ctx.tuning.tactics.matrix_tile_priority);
         }
     }
 };
@@ -1227,9 +1169,9 @@ public:
             const MemoryType mem = ctx.hw_model.caps.is_gpu ? MemoryType::GPUShared : MemoryType::Stack;
             const int vlanes = natural_vector_lanes(node, ctx.hw_model.raw_profile);
             ScheduleTree cand = base_tree;
-            if (prim_self_wrap_scatter(cand, ctx.dag, node.topo_index, outer_var, mem, vlanes)) {
+            if (self_wrap_scatter(cand, ctx.dag, node.topo_index, outer_var, mem, vlanes)) {
                 emit_move(out, std::string(name()), node.name, std::move(cand), /*subgraph_id=*/0, {},
-                          MovePriority::kScatterPrivatization);
+                          ctx.tuning.tactics.scatter_privatization_priority);
             }
         }
     }
@@ -1266,7 +1208,7 @@ public:
             }
             if (!mutated.empty()) {
                 emit_move(out, "FuseSiblings", first_fn, std::move(cand), sg.id, std::move(mutated),
-                          MovePriority::kSiblingFusion);
+                          ctx.tuning.tactics.sibling_fusion_priority);
             }
         }
     }
@@ -1282,7 +1224,7 @@ public:
                  const ScheduleTree &base_tree,
                  std::vector<ScheduleMove> &out) const override {
         ScheduleTree guarded = base_tree;
-        if (!prim_synthesize_guards(
+        if (!synthesize_guards(
                 guarded, ctx.dag, ctx.tuning.grammar)) {
             return;
         }
@@ -1300,7 +1242,7 @@ public:
         }
         if (!g_mut.empty()) {
             emit_move(out, "SynthesizeGuards", first_fn, std::move(guarded), g_sg, std::move(g_mut),
-                      MovePriority::kGuardSynthesis);
+                      ctx.tuning.tactics.guard_synthesis_priority);
         }
     }
 };

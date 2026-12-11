@@ -60,9 +60,6 @@ struct ProxyTraceJITContext : JITUserContext {
     std::string error_message;
     std::unordered_map<std::string, FuncTraceAccumulator> accumulators;
 
-    static void quiet_print_cb(JITUserContext *, const char *) {
-    }
-
     static void error_cb(JITUserContext *ucon, const char *msg) {
         if (!ucon) {
             return;
@@ -343,7 +340,7 @@ TraceReport run_proxy_trace(const Pipeline &pipeline,
         cloned.trace_pipeline();
 
         JITHandlers handlers;
-        handlers.custom_print = &ProxyTraceJITContext::quiet_print_cb;
+        handlers.custom_print = &quiet_jit_print;
         handlers.custom_error = &ProxyTraceJITContext::error_cb;
         handlers.custom_trace = &ProxyTraceJITContext::trace_cb;
         cloned.jit_handlers() = handlers;

@@ -4,6 +4,7 @@
 #include "HalidePlugin.h"
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -11,6 +12,106 @@ namespace Halide {
 namespace Internal {
 namespace Autoscheduler {
 namespace ProfileGuided {
+
+// Halide scheduling directives that PGAS may emit. Each name matches the exact `Func` / `Stage`
+// C++ method emitted in `.schedule.h` so tests can verify completeness against `Emitter`.
+enum class ScheduleDirective : uint8_t {
+    // Placement
+    ComputeRoot = 0,
+    ComputeInline = 1,
+    ComputeAt = 2,
+    StoreAt = 3,
+    StoreRoot = 4,
+    // Loop transforms & bindings
+    Split = 5,
+    Fuse = 6,
+    Reorder = 7,
+    Vectorize = 8,
+    Parallel = 9,
+    Unroll = 10,
+    GPUBlocks = 11,
+    GPUThreads = 12,
+    GPULanes = 13,
+    // Storage & memory
+    StoreIn = 14,
+    ReorderStorage = 15,
+    AlignStorage = 16,
+    BoundExtent = 17,
+    FoldStorage = 18,
+    HoistStorage = 19,
+    // Staging & reductions
+    In = 20,
+    CloneIn = 21,
+    RFactor = 22,
+    Atomic = 23,
+    AllowRaceConditions = 24,
+    ComputeWith = 25,
+    // Latency hiding & codegen
+    Async = 26,
+    Prefetch = 27,
+    Specialize = 28,
+    NeverPartitionAll = 29,
+    // Target-specific
+    SMEStreaming = 30,
+    GPUMaxRegisters = 31,
+    SplitStorage = 32,
+    Count = 33,
+};
+
+struct DirectiveNameEntry {
+    ScheduleDirective value;
+    const char *name;
+};
+
+inline constexpr DirectiveNameEntry kScheduleDirectiveNames[] = {
+    {ScheduleDirective::ComputeRoot, "compute_root"},
+    {ScheduleDirective::ComputeInline, "compute_inline"},
+    {ScheduleDirective::ComputeAt, "compute_at"},
+    {ScheduleDirective::StoreAt, "store_at"},
+    {ScheduleDirective::StoreRoot, "store_root"},
+    {ScheduleDirective::Split, "split"},
+    {ScheduleDirective::Fuse, "fuse"},
+    {ScheduleDirective::Reorder, "reorder"},
+    {ScheduleDirective::Vectorize, "vectorize"},
+    {ScheduleDirective::Parallel, "parallel"},
+    {ScheduleDirective::Unroll, "unroll"},
+    {ScheduleDirective::GPUBlocks, "gpu_blocks"},
+    {ScheduleDirective::GPUThreads, "gpu_threads"},
+    {ScheduleDirective::GPULanes, "gpu_lanes"},
+    {ScheduleDirective::StoreIn, "store_in"},
+    {ScheduleDirective::ReorderStorage, "reorder_storage"},
+    {ScheduleDirective::AlignStorage, "align_storage"},
+    {ScheduleDirective::BoundExtent, "bound_extent"},
+    {ScheduleDirective::FoldStorage, "fold_storage"},
+    {ScheduleDirective::HoistStorage, "hoist_storage"},
+    {ScheduleDirective::In, "in"},
+    {ScheduleDirective::CloneIn, "clone_in"},
+    {ScheduleDirective::RFactor, "rfactor"},
+    {ScheduleDirective::Atomic, "atomic"},
+    {ScheduleDirective::AllowRaceConditions, "allow_race_conditions"},
+    {ScheduleDirective::ComputeWith, "compute_with"},
+    {ScheduleDirective::Async, "async"},
+    {ScheduleDirective::Prefetch, "prefetch"},
+    {ScheduleDirective::Specialize, "specialize"},
+    {ScheduleDirective::NeverPartitionAll, "never_partition_all"},
+    {ScheduleDirective::SMEStreaming, "sme_streaming"},
+    {ScheduleDirective::GPUMaxRegisters, "gpu_max_registers"},
+    {ScheduleDirective::SplitStorage, "split_storage"},
+};
+
+static_assert(sizeof(kScheduleDirectiveNames) / sizeof(kScheduleDirectiveNames[0]) ==
+                  static_cast<size_t>(ScheduleDirective::Count),
+              "kScheduleDirectiveNames must list every ScheduleDirective");
+
+inline constexpr uint64_t directive_bit(ScheduleDirective d) {
+    return uint64_t{1} << static_cast<unsigned>(d);
+}
+
+inline constexpr uint64_t kAllDirectivesMask =
+    (uint64_t{1} << static_cast<unsigned>(ScheduleDirective::Count)) - 1ULL;
+
+std::optional<ScheduleDirective> parse_schedule_directive_name(const std::string &name);
+uint64_t resolve_allowed_directives_mask(const std::vector<std::string> &allowed);
 
 struct FuncGraphConfig {
     int default_spatial_extent = 1024;
@@ -94,7 +195,26 @@ struct GrammarConfig {
     bool enable_gpu_shared_async = true;
     int cpu_prefetch_offset = 2;
     std::vector<int> gpu_max_registers_candidates = {32, 48, 64, 96, 128};
+    // Allowed Halide scheduling directives: `{"all"}` permits every directive; otherwise
+    // restricts synthesized and emitted schedules to the listed directive names.
+    std::vector<std::string> allowed_directives = {"all"};
 };
+
+// Returns true when all directives are permitted (fast path for default config).
+inline bool is_all_directives_allowed(const GrammarConfig &gtune) {
+    if (gtune.allowed_directives.size() == 1 && gtune.allowed_directives[0] == "all") {
+        return true;
+    }
+    return resolve_allowed_directives_mask(gtune.allowed_directives) == kAllDirectivesMask;
+}
+
+// Returns true when `d` is permitted by `gtune.allowed_directives`.
+inline bool is_directive_allowed(const GrammarConfig &gtune, ScheduleDirective d) {
+    if (gtune.allowed_directives.size() == 1 && gtune.allowed_directives[0] == "all") {
+        return true;
+    }
+    return (resolve_allowed_directives_mask(gtune.allowed_directives) & directive_bit(d)) != 0;
+}
 
 struct PrunerConfig {
     // Hard physical hardware capacity & live-SSA register feasibility bounds
@@ -167,11 +287,29 @@ struct SearchConfig {
     int isolated_subgraph_min_func_graph_nodes = 24;
 };
 
+// Move-ordering priorities for Phase 2 seeding and Phase 4 group-merge passes.
+// `propose_moves` sorts ascending by priority, so more negative values are tried first.
+struct TacticsConfig {
+    double slice_pyramid_hoist_priority = -5e5;
+    double invert_broadcast_priority = -4e5;
+    double matrix_tile_priority = -4e5;
+    double gather_split_cone_priority = -2e5;
+    double scatter_privatization_priority = -1.5e5;
+    double gather_inline_priority = -1e5;
+    double sme_streaming_priority = -1e5;
+    double soft_cut_inline_priority = -1e5;
+    double soft_cut_clone_priority = -8e4;
+    double sibling_fusion_priority = -2e4;
+    double guard_synthesis_priority = -1.5e4;
+    double local_rewrite_priority = -1e4;
+};
+
 struct TuningConfig {
     FuncGraphConfig func_graph;
     GrammarConfig grammar;
     PrunerConfig pruner;
     SearchConfig search;
+    TacticsConfig tactics;
 
     // Loads tuning overrides from a JSON file (partial overrides supported; unspecified
     // fields keep their defaults).

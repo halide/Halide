@@ -45,6 +45,10 @@ struct PreparedPipelineIO {
     std::vector<Buffer<>> output_buffers;  // Flattened across Pipeline::outputs() and Tuple elements
 };
 
+// No-op Halide JIT print handler to silence noisy bounds-query / proxy-trace stdout output.
+inline void quiet_jit_print(JITUserContext *, const char *) {
+}
+
 // Deep-copies all Functions in src and resets all FuncSchedule/StageSchedule state to clean defaults.
 Pipeline clone_unscheduled_pipeline(const Pipeline &src);
 

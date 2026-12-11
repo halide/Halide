@@ -4,6 +4,7 @@
 // Overflow-safe integer helpers for byte/point/trip-count estimates. The `_half_max` variants
 // saturate at max() / 2 so that adding two saturated results still cannot overflow.
 
+#include <algorithm>
 #include <cstdint>
 #include <limits>
 
@@ -11,6 +12,23 @@ namespace Halide {
 namespace Internal {
 namespace Autoscheduler {
 namespace ProfileGuided {
+
+// Clamps `v` into `[lo, hi]`.
+inline int clamp_int(int v, int lo, int hi) {
+    return (std::max)(lo, (std::min)(hi, v));
+}
+
+// Smallest power of two >= `v` (clamped to `[1, 2^30]`).
+inline int next_power_of_two_int(int64_t v) {
+    if (v <= 1) {
+        return 1;
+    }
+    int64_t p = 1;
+    while (p < v && p < (1LL << 30)) {
+        p <<= 1;
+    }
+    return static_cast<int>(p);
+}
 
 // `a * b`, saturating at UINT64_MAX.
 inline uint64_t saturating_mul_u64(uint64_t a, uint64_t b) {

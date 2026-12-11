@@ -38,6 +38,22 @@ TailStrategy select_tail_strategy(int stage_index,
                                   const Target &target,
                                   bool outer_is_parallel);
 
+// Inner vector/cache-line split synthesis: {k * V} U {cache_line_bytes / sizeof(T)} U exact divisors.
+std::vector<int> synthesize_inner_vector_factors(int64_t extent,
+                                                 int elem_bytes,
+                                                 int natural_v,
+                                                 int cache_line_bytes,
+                                                 int max_vec_mult);
+
+// Outer tile/strip split synthesis from hardware cache/page/thread boundaries, IR divisors,
+// bracketing powers of two, and rational Jacobian denominator q-alignment.
+std::vector<int> synthesize_outer_tile_factors(int64_t extent,
+                                               int align_quantum,
+                                               int64_t row_stride_bytes,
+                                               int active_buffers,
+                                               const HardwareProfile &hw,
+                                               const GrammarConfig &gtune);
+
 }  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal
