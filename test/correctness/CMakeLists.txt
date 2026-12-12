@@ -387,6 +387,7 @@ tests(
     memoize_prune_in_use.cpp
     memoize_redefine_eviction_key.cpp
     metal_precompiled_shaders.cpp
+    metal_simdgroup_matmul.cpp
     metal_threads_too_large.cpp
     metal_vector_too_large.cpp
     min_extent.cpp
