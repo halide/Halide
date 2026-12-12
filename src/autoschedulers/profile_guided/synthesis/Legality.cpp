@@ -1059,6 +1059,38 @@ bool validate_compute_with_peer(const DirectiveCheckContext &ctx,
     return false;
 }
 
+// Returns true if the producer `func_idx` is scheduled at or outside the `WrapEdge` wrapper's
+// `(eff_anchor, vn.compute_at_var)` loop so the wrapper's reads of `func_idx` are in scope.
+bool producer_encloses_wrapper(const DirectiveCheckContext &ctx,
+                               const ScheduleTree &tree,
+                               int func_idx,
+                               const StagingSpec &vn,
+                               const std::string &eff_anchor) {
+    const FuncScheduleSpec &ps = tree.funcs[func_idx];
+    if (ps.placement == PlacementKind::ComputeRoot || ps.placement == PlacementKind::ComputeInline) {
+        return true;
+    }
+    const FuncNode *anc_n = ctx.dag.find_node(eff_anchor);
+    if (!anc_n) {
+        return false;
+    }
+    for (const auto &spath : ctx.stage_scopes[anc_n->topo_index]) {
+        bool saw_prod_site = false;
+        for (const ScopeEntry &se : spath) {
+            if (se.func_name == ps.compute_at_func && se.var_name == ps.compute_at_var) {
+                saw_prod_site = true;
+            }
+            if (se.func_name == eff_anchor && se.var_name == vn.compute_at_var) {
+                if (saw_prod_site) {
+                    return true;
+                }
+                break;
+            }
+        }
+    }
+    return false;
+}
+
 // Validates `WrapEdge` `vn` on Func `func_idx` anchored at `eff_anchor`. Returns false if it must be
 // dropped; otherwise repairs register staging, async copy, and `compute_with` peer fields in place.
 bool sanitize_wrap_edge(const DirectiveCheckContext &ctx,
@@ -1067,6 +1099,9 @@ bool sanitize_wrap_edge(const DirectiveCheckContext &ctx,
                         const std::string &eff_anchor,
                         StagingSpec &vn) {
     if (is_extern_func(ctx.dag.nodes[func_idx])) {
+        return false;
+    }
+    if (!producer_encloses_wrapper(ctx, tree, func_idx, vn, eff_anchor)) {
         return false;
     }
     const FuncNode *single_cons = nullptr;

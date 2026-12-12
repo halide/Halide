@@ -691,10 +691,10 @@ bool has_outer_x_tile_split(const FuncNode &node, const FuncScheduleSpec *spec) 
 
 // Whole-subgraph producer-consumer lattice fusion tactic parameterized purely over `ScheduleState`
 // and `MemoryHierarchy` budgets, bridging multi-stage subgraphs in a single tactical step.
-class SubgraphFusionLatticeTactic final : public ScheduleTactic {
+class FuseSubgraphTactic final : public ScheduleTactic {
 public:
     std::string_view name() const override {
-        return "SubgraphFusionLattice";
+        return "FuseSubgraph";
     }
     uint32_t triggers() const override {
         return TacticTrigger::Seed | TacticTrigger::GroupMerge;
@@ -876,8 +876,8 @@ public:
 
 }  // namespace
 
-std::unique_ptr<ScheduleTactic> make_subgraph_fusion_lattice_tactic() {
-    return std::make_unique<SubgraphFusionLatticeTactic>();
+std::unique_ptr<ScheduleTactic> make_fuse_subgraph_tactic() {
+    return std::make_unique<FuseSubgraphTactic>();
 }
 
 }  // namespace ProfileGuided

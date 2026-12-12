@@ -118,10 +118,10 @@ bool attach_mma_accumulator(ScheduleTree &cand,
            tile_and_order_stage(cand, ctx.dag, prod_node.topo_index, std::move(pst1));
 }
 
-class ContractionMicroKernelTactic final : public ScheduleTactic {
+class TileReductionTactic final : public ScheduleTactic {
 public:
     std::string_view name() const override {
-        return "ContractionMicroKernel";
+        return "TileReduction";
     }
     uint32_t triggers() const override {
         return TacticTrigger::Seed | TacticTrigger::ComputeBound | TacticTrigger::MemoryBound;
@@ -1055,8 +1055,8 @@ private:
 
 }  // namespace
 
-std::unique_ptr<ScheduleTactic> make_contraction_micro_kernel_tactic() {
-    return std::make_unique<ContractionMicroKernelTactic>();
+std::unique_ptr<ScheduleTactic> make_tile_reduction_tactic() {
+    return std::make_unique<TileReductionTactic>();
 }
 
 }  // namespace ProfileGuided

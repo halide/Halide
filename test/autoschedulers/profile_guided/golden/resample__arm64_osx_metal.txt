@@ -284,11 +284,11 @@ rs_down
     .compute_at(rs_out, pg_bx);
 
 == default_registry(analytical_seed) moves=5 ==
+FuseSubgraph func=rs_out hash=0x4c431320d5cb7eed delta=-1e+04 {at=1 block=2 inline=4 mem_GPUShared=1 root=1 thread=4}
+FuseSubgraph func=rs_out hash=0xf523bb059ba20951 delta=-1e+04 {align=1 at=2 block=2 inline=3 mem_GPUShared=2 root=1 thread=6}
 GpuThreadCoarsening func=rs_down hash=0x438a5d02fa7719df delta=-1e+04 {block=4 inline=4 root=2 thread=4 unroll=2}
 GpuThreadCoarsening func=rs_out hash=0x20431a0202c594d5 delta=-1e+04 {block=4 inline=4 root=2 thread=4 unroll=2}
 GroupMerge func=rs_down hash=0x334b5dfa87fa04e1 delta=-4892 {block=2 inline=5 root=1 thread=2}
-SubgraphFusionLattice func=rs_out hash=0x4c431320d5cb7eed delta=-1e+04 {at=1 block=2 inline=4 mem_GPUShared=1 root=1 thread=4}
-SubgraphFusionLattice func=rs_out hash=0xf523bb059ba20951 delta=-1e+04 {align=1 at=2 block=2 inline=3 mem_GPUShared=2 root=1 thread=6}
 synthetic_bottlenecks=[5,2]
 == cegar_registry_raw(roofline_winner) moves=9 ==
 TileAndUnroll func=rs_down hash=0x0d1e831bb511ad8b delta=-1e+04 {at=1 block=2 inline=4 lane=1 mem_GPUShared=1 root=1 thread=3 unroll=1}

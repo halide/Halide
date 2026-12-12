@@ -82,20 +82,78 @@ void propose_never_partition_and_prefetch_moves(const TacticalContext &ctx,
     }
 }
 
-class ExecutionTuningTactic final : public ScheduleTactic {
+class TuneExecutionTactic final : public ScheduleTactic {
 public:
+    explicit TuneExecutionTactic(TacticMode mode)
+        : mode_(mode) {
+    }
+
     std::string_view name() const override {
-        return "ExecutionTuning";
+        return "TuneExecution";
     }
     uint32_t triggers() const override {
-        return TacticTrigger::ComputeBound | TacticTrigger::MemoryBound;
+        switch (mode_) {
+        case TacticMode::Seed:
+            return TacticTrigger::Seed;
+        case TacticMode::Cegar:
+            return TacticTrigger::ComputeBound | TacticTrigger::MemoryBound;
+        case TacticMode::All:
+        default:
+            return TacticTrigger::Seed | TacticTrigger::ComputeBound | TacticTrigger::MemoryBound;
+        }
     }
 
     void propose(const TacticalContext &ctx,
                  const ScheduleTree &base_tree,
                  std::vector<ScheduleMove> &out) const override {
-        const std::vector<int> b_indices = resolve_cegar_bottlenecks(ctx);
         const double prio = ctx.tuning.tactics.local_rewrite_priority;
+        if (mode_ != TacticMode::Cegar && ctx.hw_model.caps.supports_cuda_max_registers &&
+            !ctx.tuning.grammar.gpu_max_registers_candidates.empty()) {
+            // In Seed mode, emit a single occupancy-raising `gpu_max_registers` cap (64) on
+            // high-register-pressure GPU root kernels (coarsened/unrolled or heavy ALU) so
+            // occupancy tradeoffs are screened without waiting for Phase 4 CEGAR.
+            const int seed_cap = ctx.tuning.grammar.gpu_max_registers_candidates[0];
+            int emitted = 0;
+            for (const FuncNode &node : ctx.dag.nodes) {
+                if (emitted >= 2) {
+                    break;
+                }
+                if (ctx.target_subgraph_id >= 0 && node.subgraph_id != ctx.target_subgraph_id) {
+                    continue;
+                }
+                if (is_extern_func(node) || node.stages.empty()) {
+                    continue;
+                }
+                const FuncScheduleSpec *spec = base_tree.find_func(node.name);
+                if (!spec || spec->placement != PlacementKind::ComputeRoot ||
+                    spec->has_lock(ScheduleLock::Storage) || spec->gpu_max_registers == seed_cap) {
+                    continue;
+                }
+                const bool high_reg_pressure =
+                    spec->unroll_factor >= 4 || total_node_alu_ops(node) >= 24 ||
+                    any_stage(node, [](const StageAnalysis &sa) {
+                        return sa.algebra.contraction.has_value();
+                    });
+                if (!high_reg_pressure) {
+                    continue;
+                }
+                ScheduleTree reg_cand = base_tree;
+                if (bind_execution_unit(
+                        reg_cand, node.topo_index, 0, {}, {},
+                        {TargetDirective{TargetDirectiveKind::CUDAMaxRegisters, "", seed_cap}})) {
+                    emit_local_move(out, "MaxRegisters", node.name, std::move(reg_cand),
+                                    node.subgraph_id, {node.name}, prio,
+                                    "capped CUDA registers per thread to " + std::to_string(seed_cap) +
+                                        " on high-register-pressure root kernel to raise SM occupancy",
+                                    ScheduleLock::Storage);
+                    ++emitted;
+                }
+            }
+        }
+        if (mode_ == TacticMode::Seed) {
+            return;
+        }
+        const std::vector<int> b_indices = resolve_cegar_bottlenecks(ctx);
         for (size_t bi = 0; bi < b_indices.size(); ++bi) {
             const int b_idx = b_indices[bi];
             if (b_idx < 0 || b_idx >= static_cast<int>(ctx.dag.nodes.size())) {
@@ -137,12 +195,15 @@ public:
             }
         }
     }
+
+private:
+    TacticMode mode_;
 };
 
 }  // namespace
 
-std::unique_ptr<ScheduleTactic> make_execution_tuning_tactic() {
-    return std::make_unique<ExecutionTuningTactic>();
+std::unique_ptr<ScheduleTactic> make_tune_execution_tactic(TacticMode mode) {
+    return std::make_unique<TuneExecutionTactic>(mode);
 }
 
 }  // namespace ProfileGuided

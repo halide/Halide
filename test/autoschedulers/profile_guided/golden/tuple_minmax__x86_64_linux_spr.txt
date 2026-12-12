@@ -273,10 +273,10 @@ tm_clamped
 CacheBlockTiling func=tm_out hash=0xbec5499faba09f65 delta=-1e+04 {fuse=1 inline=2 par=2 root=2 vec=2}
 CacheBlockTiling func=tm_stats hash=0xcf834f52ab2ff7a3 delta=-1e+04 {fuse=1 inline=2 par=2 root=2 vec=2}
 EdgeOperandStaging func=tm_stats hash=0xe363e08d1553e004 delta=-1e+04 {inline=2 par=2 root=2 vec=2 wrap_edge=1}
+FuseSubgraph func=tm_out hash=0x7cddd6c860d3cae0 delta=-1e+04 {inline=3 par=1 root=1 vec=1}
+FuseSubgraph func=tm_out hash=0xab8594249316b850 delta=-1e+04 {fold=1 hoist=2 inline=1 par=1 root=1 store_at=2 vec=3}
+FuseSubgraph func=tm_out hash=0xfd1932436ef36dd0 delta=-1e+04 {at=2 inline=1 par=1 root=1 vec=3}
 GroupMerge func=tm_stats hash=0x137d693ff294611f delta=-7.084e+04 {at=1 hoist=1 inline=2 par=1 root=1 vec=2}
-SubgraphFusionLattice func=tm_out hash=0x7cddd6c860d3cae0 delta=-1e+04 {inline=3 par=1 root=1 vec=1}
-SubgraphFusionLattice func=tm_out hash=0xab8594249316b850 delta=-1e+04 {fold=1 hoist=2 inline=1 par=1 root=1 store_at=2 vec=3}
-SubgraphFusionLattice func=tm_out hash=0xfd1932436ef36dd0 delta=-1e+04 {at=2 inline=1 par=1 root=1 vec=3}
 synthetic_bottlenecks=[1,2,3]
 == cegar_registry_raw(roofline_winner) moves=19 ==
 LcaLadderStep func=tm_clamped hash=0x1ac2b9a2049d2c8e delta=-1e+04 {at=1 hoist=2 inline=1 par=1 root=1 store_at=1 vec=3 wrap_edge=1}

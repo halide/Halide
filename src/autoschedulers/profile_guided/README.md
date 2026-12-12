@@ -34,16 +34,11 @@ featurization and offline neural network weights, it combines:
    `RunGen`-equivalent wall-clock speedups, caches canonical `ScheduleTree` JSON
    by SHA-256, and checks numerical equivalence.
 
-See [`docs/DESIGN.md`](docs/DESIGN.md) for the complete architecture, pruning
-equations, schedule grammar, and evaluation criteria;
-[`docs/PROGRESS.md`](docs/PROGRESS.md) for current status, benchmark results,
-the backlog, and iteration history;
-[`docs/ARCHITECTURE_REVIEW.md`](docs/ARCHITECTURE_REVIEW.md) and
-[`docs/APPROACH_4_DESIGN.md`](docs/APPROACH_4_DESIGN.md) for the historical
-design records behind the four-layer architecture (each with a current-status
-section); and [`HalideSchedulingGuide.md`](HalideSchedulingGuide.md) for the
-production CPU, GPU, and profiler-triage scheduling guide integrated into PGAS's
-grammar, pruner, and coordinate-descent rules.
+See [`docs/HOW_IT_WORKS.md`](docs/HOW_IT_WORKS.md) for a concise step-by-step
+walkthrough of how PGAS schedules a pipeline; [`docs/DESIGN.md`](docs/DESIGN.md)
+for the complete architecture, pruning equations, schedule grammar, and
+evaluation criteria; and [`docs/PROGRESS.md`](docs/PROGRESS.md) for current
+status, benchmark results, the backlog, and iteration history.
 
 ## Architecture Layers
 
@@ -53,7 +48,7 @@ grammar, pruner, and coordinate-descent rules.
 | **1. Analysis & Algebra**      | `analysis/`: `Algebra`, `Analyzer`, `Dataflow`, `Fusion`, `Recompute`, `ProxyTrace`                                                                                                                                                                                | Target-free `StageAlgebra` & `AccessRelation` extraction, Func-graph queries & schedule-independent work bounds, rule-based structural cuts, recompute-or-store marking, and the downscaled proxy trace.                                                        |
 | **2. Hardware Model**          | `hardware/`: `Profile`, `Model`, `Calibration`                                                                                                                                                                                                                     | Probed or loaded `HardwareProfile`; `HardwareCapabilities` (`SIMD`, `SME2`, `CUDA WMMA`, `x86 AMX`, `Metal simdgroup_matrix`, atomics), `MemoryHierarchy`, `CostModelParams`, and startup JIT micro-benchmarks.                                                 |
 | **3. Schedule Representation** | `schedule/`: `Schedule`, `Directives`, `Staging`, `Guards`, `State`, `Emitter`, `Explainer`, `Cache`                                                                                                                                                               | `ScheduleTree` data model, JSON v3, `TacticAttribution` provenance, and `Pipeline` lowering; `TargetDirectiveRegistry`; staging specs; `.specialize()` guards; `ScheduleState` oracle; `.schedule.h` emission and generic tactic-aware explanations; SHA-256 disk cache. |
-| **4. Synthesis, Tactics & Pruning** | `synthesis/`: `CandidateConfig`, `Candidates{,CPU,GPU}`, `Placement{,CPU,GPU}`, `Storage{,CPU,GPU}`, `Tiling{,CPU,GPU}`, `Reduction{,CPU,GPU}`, `TensorTiler`, `Rewrites`, `Legality`; `tactics/`: `Tactics`, `Registry`, `TacticHelpers`, and one file per tactic; `pruner/`: `Pruner`, `Footprint`, `Capacity`, `Roofline` | Candidate families, placement/storage/tiling/RDom/MMA builders, Level-A lock-aware rewrites, trigger-filtered Level-B tactics (`default_registry`, `cegar_registry`, `all_tactics`), legality & `allowed_directives` enforcement, `ConstraintRuleRegistry`, non-mutating TLB repair, and Roofline ranking. |
+| **4. Synthesis, Tactics & Pruning** | `synthesis/`: `CandidateConfig`, `Candidates`, `StorageGPU`, `Tiling{,CPU,GPU}`, `Reduction{,CPU,GPU}`, `TensorTiler`, `Rewrites`, `Legality`; `tactics/`: `Tactics`, `Registry`, `TacticHelpers`, `BeamSearch`, and 12 verb-noun tactics; `pruner/`: `Pruner`, `Footprint`, `Capacity`, `Roofline` | Canonical seeds, loop/RDom/MMA/GPU-staging builders, Level-A lock-aware rewrites, 12 trigger-filtered Level-B tactics (`default_registry`, `cegar_registry`, `all_tactics`) + analytical `BeamSearch`, legality & `allowed_directives` enforcement, `ConstraintRuleRegistry`, non-mutating TLB repair, and Roofline ranking. |
 | **5. Runner & IPC**            | `runner/`: `Runner`, `Dispatch`, `WorkerPool`, `Protocol`, `Process`, `Bindings`, `RemoteHook`, `worker_main.cpp`                                                                                                                                                  | Persistent `halide_profile_guided_worker --serve` pool, in-process and `exec_hook` dispatch, parameter/buffer bindings, RunGen-equivalent timing and profiler counters.                                                                                         |
 | **6. Search & Verification**   | `search/`: `Search`, `Groups`, `Surrogate`, `Verifier`, `Diagnostics`                                                                                                                                                                                              | `run_search` and the 4-stage Group-and-Measure search (`screen_subgraph_groups` → `merge_tactical_groups` → `run_bottleneck_cegar` → `guard_and_confirm`), `GroupEvaluator`, online surrogate, numerical equivalence checks, decision reports, and experiments. |
 | **Utilities**                  | `util/`: `BudgetTimer`, `FnvHash`, `Format`, `Json`, `Sha256`, `SaturatingMath`, `ScalarType`                                                                                                                                                                      | Monotonic search budget timer, 64-bit FNV-1a hasher, shared unit/list formatting helpers, RFC 8259 JSON parser/writer, SHA-256 hasher, saturating integer math, and typed scalar load/store/binding helpers.                                                    |

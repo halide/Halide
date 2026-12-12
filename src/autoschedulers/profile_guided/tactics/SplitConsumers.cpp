@@ -557,14 +557,14 @@ void propose_soft_cut_clones(const TacticalContext &ctx,
 
 // Unified `clone_in` consumer-cone splitter covering Phase 2/3 sparse-gather & disjoint-consumer
 // cone splits and Phase 4 CEGAR multi-consumer soft-cut cloning.
-class SplitConsumerConesTactic final : public ScheduleTactic {
+class SplitConsumersTactic final : public ScheduleTactic {
 public:
-    explicit SplitConsumerConesTactic(TacticMode mode)
+    explicit SplitConsumersTactic(TacticMode mode)
         : mode_(mode) {
     }
 
     std::string_view name() const override {
-        return "SplitConsumerCones";
+        return "SplitConsumers";
     }
     uint32_t triggers() const override {
         switch (mode_) {
@@ -601,8 +601,8 @@ private:
 
 }  // namespace
 
-std::unique_ptr<ScheduleTactic> make_split_consumer_cones_tactic(TacticMode mode) {
-    return std::make_unique<SplitConsumerConesTactic>(mode);
+std::unique_ptr<ScheduleTactic> make_split_consumers_tactic(TacticMode mode) {
+    return std::make_unique<SplitConsumersTactic>(mode);
 }
 
 }  // namespace ProfileGuided

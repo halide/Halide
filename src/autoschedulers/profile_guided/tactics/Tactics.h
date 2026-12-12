@@ -150,13 +150,13 @@ public:
                                                  const ScheduleTree &base_tree,
                                                  uint32_t trigger_mask = TacticTrigger::All) const;
 
-    // Phase 2 seeding & Phase 3 group-merge tactics: SubgraphFusionLattice, NavigatePlacement(Seed),
-    // SplitConsumerCones(Seed), SlicePyramidHoist, ContractionMicroKernel, ParallelizeReduction,
-    // StageOperand, TuneLoopNest(Seed), and SiblingFusion.
+    // Phase 2 seeding & Phase 3 group-merge tactics: FuseSubgraph, PlaceFunc(Seed),
+    // SplitConsumers(Seed), SchedulePyramid, TileReduction, ParallelizeReduction,
+    // StageOperand, TuneLoops(Seed), FuseSiblings, and TuneExecution(Seed).
     static const TacticRegistry &default_registry();
 
-    // Phase 4 CEGAR tactics: SiblingFusion, GuardSynthesis, GatherScatterLayout,
-    // TuneLoopNest(Cegar), NavigatePlacement(Cegar), SplitConsumerCones(Cegar), and ExecutionTuning.
+    // Phase 4 CEGAR tactics: FuseSiblings, SpecializeGuards, ReorderStorage,
+    // TuneLoops(Cegar), PlaceFunc(Cegar), SplitConsumers(Cegar), and TuneExecution(Cegar).
     static const TacticRegistry &cegar_registry();
 
     // Unified registry containing all 12 orthogonal tactics across all phases, used by

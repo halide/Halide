@@ -51,7 +51,7 @@ void propose_gather_scatter_moves(const TacticalContext &ctx,
             }
             const std::string align_dim = order[0];
             if (align_and_order_storage(cand, node.topo_index, order, align_dim, 0)) {
-                emit_local_move(out, "GatherScatterLayout", node.name, std::move(cand), node.subgraph_id,
+                emit_local_move(out, "ReorderStorage", node.name, std::move(cand), node.subgraph_id,
                                 {node.name}, prio,
                                 "transposed storage order to put " + align_dim +
                                     " innermost to reduce gather/scatter strides",
@@ -60,7 +60,7 @@ void propose_gather_scatter_moves(const TacticalContext &ctx,
         } else {
             if (align_and_order_storage(cand, node.topo_index, {}, "", 0,
                                         /*reset_storage_order=*/true, /*clear_alignment=*/true)) {
-                emit_local_move(out, "GatherScatterLayout", node.name, std::move(cand), node.subgraph_id,
+                emit_local_move(out, "ReorderStorage", node.name, std::move(cand), node.subgraph_id,
                                 {node.name}, prio,
                                 "restored planar storage order to improve contiguous gather/scatter access",
                                 ScheduleLock::Storage);
@@ -101,7 +101,7 @@ void propose_gather_scatter_moves(const TacticalContext &ctx,
                 set_loop_annotation(new_st, v0, LoopAnnotation::Serial);
                 set_loop_annotation(new_st, v1, LoopAnnotation::Vectorize);
                 if (tile_and_order_stage(cand, ctx.dag, node.topo_index, std::move(new_st))) {
-                    emit_local_move(out, "GatherScatterLayout", node.name, std::move(cand), node.subgraph_id,
+                    emit_local_move(out, "ReorderStorage", node.name, std::move(cand), node.subgraph_id,
                                     {node.name}, prio,
                                     "swapped inner loops (" + v0 + ", " + v1 + ") and re-vectorized " + v1 +
                                         " to avoid gather/scatter SIMD penalty",
@@ -112,7 +112,7 @@ void propose_gather_scatter_moves(const TacticalContext &ctx,
         }
     } else if (a0 != LoopAnnotation::Vectorize) {
         if (tile_and_order_stage(cand, ctx.dag, node.topo_index, std::move(new_st))) {
-            emit_local_move(out, "GatherScatterLayout", node.name, std::move(cand), node.subgraph_id,
+            emit_local_move(out, "ReorderStorage", node.name, std::move(cand), node.subgraph_id,
                             {node.name}, prio,
                             "swapped inner loops (" + v0 + ", " + v1 + ") to improve gather/scatter locality",
                             ScheduleLock::Stages);
@@ -166,10 +166,10 @@ void propose_cross_cut_storage_order_moves(const TacticalContext &ctx,
     }
 }
 
-class GatherScatterLayoutTactic final : public ScheduleTactic {
+class ReorderStorageTactic final : public ScheduleTactic {
 public:
     std::string_view name() const override {
-        return "GatherScatterLayout";
+        return "ReorderStorage";
     }
     uint32_t triggers() const override {
         return TacticTrigger::GatherScatter | TacticTrigger::MemoryBound;
@@ -192,8 +192,8 @@ public:
 
 }  // namespace
 
-std::unique_ptr<ScheduleTactic> make_gather_scatter_layout_tactic() {
-    return std::make_unique<GatherScatterLayoutTactic>();
+std::unique_ptr<ScheduleTactic> make_reorder_storage_tactic() {
+    return std::make_unique<ReorderStorageTactic>();
 }
 
 }  // namespace ProfileGuided

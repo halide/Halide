@@ -402,12 +402,12 @@ AccumulatorBlocking func=igemm_prod hash=0x98d825ea6fbc2a84 delta=-1e+04 {block=
 BlockRegisterAccumulator func=igemm_prod hash=0x71299c18443efc9a delta=-1e+04 {at=1 block=2 bound=2 inline=3 mem_Register=1 root=1 thread=6 unroll=4 wrap_edge=1}
 BlockRegisterAccumulator func=igemm_prod hash=0xc89cb851497c5cf5 delta=-1e+04 {at=1 block=2 bound=2 inline=3 mem_Register=1 root=1 thread=6 unroll=4 wrap_edge=1}
 EdgeOperandStaging func=igemm_A_im hash=0x26646169723fdebd delta=-1e+04 {block=6 inline=3 root=2 thread=6 wrap_edge=1}
+FuseSubgraph func=igemm_out hash=0x892d5984a0677d79 delta=-1e+04 {at=1 block=2 bound=2 inline=3 mem_Register=1 root=1 thread=2 unroll=1}
 GpuThreadCoarsening func=igemm_out hash=0xe1cbb978f72125f0 delta=-1e+04 {block=6 inline=3 root=2 thread=6 unroll=1}
 GpuThreadCoarsening func=igemm_prod hash=0x750bcbb2e73d54a8 delta=-1e+04 {block=6 inline=3 root=2 thread=6 unroll=3}
 GroupMerge func=igemm_prod hash=0x355b93803d10ee18 delta=-5074 {at=1 block=2 inline=3 mem_GPUShared=1 root=1 thread=6}
 RVarSliceStaging func=igemm_A_im hash=0x16c7852e640121fa delta=-1e+04 {block=6 inline=3 root=2 thread=6 wrap_edge=1}
 RVarSliceStaging func=igemm_B_im hash=0xe8ebc943a85d6eac delta=-1e+04 {block=6 inline=3 root=2 thread=6 wrap_edge=1}
-SubgraphFusionLattice func=igemm_out hash=0x892d5984a0677d79 delta=-1e+04 {at=1 block=2 bound=2 inline=3 mem_Register=1 root=1 thread=2 unroll=1}
 synthetic_bottlenecks=[3,4]
 == cegar_registry_raw(roofline_winner) moves=2 ==
 TileAndUnroll func=igemm_prod hash=0x0ae44cd1d782c03f delta=-1e+04 {at=1 block=2 bound=2 inline=3 mem_Register=1 root=1 thread=6 unroll=4 wrap_edge=2}

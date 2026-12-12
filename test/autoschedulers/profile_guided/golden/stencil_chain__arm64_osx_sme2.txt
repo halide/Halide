@@ -393,11 +393,11 @@ sc_clamped
 == default_registry(analytical_seed) moves=7 ==
 CacheBlockTiling func=sc_blur_x hash=0x1c8cf6c802c3fa44 delta=-1e+04 {fuse=1 inline=4 par=2 root=2 specialize=1 vec=2}
 CacheBlockTiling func=sc_out hash=0xb07fe88293749d15 delta=-1e+04 {fuse=1 inline=4 par=2 root=2 specialize=1 vec=2}
+FuseSubgraph func=sc_out hash=0x99c0b56cdd187ad5 delta=-1e+04 {hoist=1 inline=4 par=1 root=1 specialize=1 store_at=1 vec=2}
+FuseSubgraph func=sc_out hash=0xeb8ed723f406fbc5 delta=-1e+04 {at=1 inline=4 par=1 root=1 specialize=1 vec=2}
 GroupMerge func=sc_blur_x hash=0x8acddaeb4e4febaa delta=-3.328e+04 {inline=5 par=1 root=1 specialize=1 vec=1}
 GroupMerge func=sc_blur_x hash=0xaa027692ea739dfd delta=-6.655e+04 {fold=1 hoist=1 inline=4 par=1 root=1 specialize=1 store_at=1 vec=2}
 GroupMerge func=sc_blur_x hash=0xd06d8d0ed2157c1b delta=-5.324e+04 {at=1 hoist=1 inline=4 par=1 root=1 specialize=1 vec=2}
-SubgraphFusionLattice func=sc_out hash=0x99c0b56cdd187ad5 delta=-1e+04 {hoist=1 inline=4 par=1 root=1 specialize=1 store_at=1 vec=2}
-SubgraphFusionLattice func=sc_out hash=0xeb8ed723f406fbc5 delta=-1e+04 {at=1 inline=4 par=1 root=1 specialize=1 vec=2}
 synthetic_bottlenecks=[1,2,5]
 == cegar_registry_raw(roofline_winner) moves=17 ==
 LcaLadderStep func=sc_blur_x hash=0xa0279f80f4b209e1 delta=-1e+04 {at=1 fold=1 fuse=1 hoist=2 inline=3 par=1 root=1 specialize=1 store_at=1 vec=3}

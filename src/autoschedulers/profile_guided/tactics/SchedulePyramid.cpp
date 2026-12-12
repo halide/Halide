@@ -33,10 +33,10 @@ bool cone_has_external_anchor(const ScheduleTree &base_tree, const FuncGraphInfo
     return false;
 }
 
-class SlicePyramidHoistTactic final : public ScheduleTactic {
+class SchedulePyramidTactic final : public ScheduleTactic {
 public:
     std::string_view name() const override {
-        return "SlicePyramidHoist";
+        return "SchedulePyramid";
     }
     uint32_t triggers() const override {
         return TacticTrigger::Seed | TacticTrigger::GroupMerge;
@@ -492,8 +492,8 @@ private:
 
 }  // namespace
 
-std::unique_ptr<ScheduleTactic> make_slice_pyramid_hoist_tactic() {
-    return std::make_unique<SlicePyramidHoistTactic>();
+std::unique_ptr<ScheduleTactic> make_schedule_pyramid_tactic() {
+    return std::make_unique<SchedulePyramidTactic>();
 }
 
 }  // namespace ProfileGuided

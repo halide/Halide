@@ -361,15 +361,15 @@ gemm_prod
 == default_registry(analytical_seed) moves=11 ==
 AccumulatorBlocking func=gemm_prod hash=0x6562f17e6c2f0d88 delta=-1e+04 {block=6 inline=2 root=2 thread=6 unroll=5}
 AccumulatorBlocking func=gemm_prod hash=0xed2414227447f1ec delta=-1e+04 {block=6 inline=2 root=2 thread=6 unroll=5}
-ContractionMicroKernel:metal_simdgroup_8x8 func=gemm_prod hash=0x528913a4ca4425df delta=-4e+05 {at=1 atomic=1 block=2 inline=2 mem_Tile=1 root=1 thread=1 vec=7}
 EdgeOperandStaging func=gemm_A_im hash=0x08a622741ea3d89d delta=-1e+04 {block=6 inline=2 root=2 thread=6 wrap_edge=1}
 EdgeOperandStaging func=gemm_B_im hash=0xa3beeca50bf32c81 delta=-1e+04 {block=6 inline=2 root=2 thread=6 wrap_edge=1}
+FuseSubgraph func=gemm_out hash=0x45fbf45dfa155715 delta=-1e+04 {at=1 block=2 bound=2 inline=2 mem_Register=1 root=1 thread=2 unroll=1}
 GpuThreadCoarsening func=gemm_out hash=0x79d5a4af75e12166 delta=-1e+04 {block=6 inline=2 root=2 thread=6 unroll=2}
 GpuThreadCoarsening func=gemm_prod hash=0x3b3c5856d1034a14 delta=-1e+04 {block=6 inline=2 root=2 thread=6 unroll=5}
 GroupMerge func=gemm_prod hash=0xf50d7c24e2bc345e delta=-9766 {at=1 block=2 inline=2 mem_GPUShared=1 root=1 thread=6}
 RVarSliceStaging func=gemm_A_im hash=0xe8c74f6520243b12 delta=-1e+04 {block=6 inline=2 root=2 thread=6 wrap_edge=1}
 RVarSliceStaging func=gemm_B_im hash=0x249e041a146e36ea delta=-1e+04 {block=6 inline=2 root=2 thread=6 wrap_edge=1}
-SubgraphFusionLattice func=gemm_out hash=0x45fbf45dfa155715 delta=-1e+04 {at=1 block=2 bound=2 inline=2 mem_Register=1 root=1 thread=2 unroll=1}
+TileReduction:metal_simdgroup_8x8 func=gemm_prod hash=0x528913a4ca4425df delta=-4e+05 {at=1 atomic=1 block=2 inline=2 mem_Tile=1 root=1 thread=1 vec=7}
 synthetic_bottlenecks=[2,3]
 == cegar_registry_raw(roofline_winner) moves=12 ==
 TileAndUnroll func=gemm_out hash=0x0a07823aed568184 delta=-1e+04 {at=1 block=2 inline=2 lane=1 mem_GPUShared=1 root=1 thread=5 unroll=1}

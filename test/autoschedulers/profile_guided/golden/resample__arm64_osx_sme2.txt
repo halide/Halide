@@ -447,22 +447,22 @@ CacheBlockTiling func=rs_down hash=0xef8d6a829ff03c04 delta=-1e+04 {fuse=1 inlin
 CacheBlockTiling func=rs_out hash=0xd5d59e825f9e29f9 delta=-1e+04 {fuse=1 inline=2 par=4 root=4 unroll=1 vec=4}
 CacheBlockTiling func=rs_up_x hash=0xfe67bae721ff11c1 delta=-1e+04 {fuse=1 inline=2 par=4 root=4 unroll=1 vec=4}
 CacheBlockTiling func=rs_up_y hash=0xcd83433a3075ebeb delta=-1e+04 {fuse=1 inline=2 par=4 root=4 unroll=1 vec=4}
-ContractionMicroKernel:arm_sme2_streaming func=rs_down hash=0xca1b5c85b806bff4 delta=-1e+05 {inline=2 par=4 root=4 sdir0=1 sme_streaming=1 unroll=1 vec=4}
-ContractionMicroKernel:arm_sme2_streaming func=rs_up_x hash=0x07c354434a317b70 delta=-1e+05 {inline=2 par=4 root=4 sdir0=1 sme_streaming=1 unroll=1 vec=4}
-ContractionMicroKernel:arm_sme2_streaming func=rs_up_y hash=0xd2788833a05b0344 delta=-1e+05 {inline=2 par=4 root=4 sdir0=1 sme_streaming=1 unroll=1 vec=4}
 EdgeOperandStaging func=rs_down hash=0x74588537d5879b88 delta=-1e+04 {inline=2 par=4 root=4 unroll=1 vec=4 wrap_edge=1}
 EdgeOperandStaging func=rs_up_x hash=0x8a89cf00ab3aa47a delta=-1e+04 {inline=2 par=4 root=4 unroll=1 vec=4 wrap_edge=1}
+FuseSubgraph func=rs_out hash=0x582494861403cd41 delta=-1e+04 {fold=2 hoist=3 inline=2 par=1 root=1 store_at=3 vec=4}
+FuseSubgraph func=rs_out hash=0xb60d309fa2a9d54e delta=-1e+04 {fold=2 hoist=2 inline=3 par=1 root=1 store_at=2 vec=3}
+FuseSubgraph func=rs_out hash=0xe68136bd5dc21afc delta=-1e+04 {at=3 inline=2 par=1 root=1 vec=4}
+FuseSubgraph func=rs_out hash=0xf440e89be70c7066 delta=-1e+04 {at=2 inline=3 par=1 root=1 vec=3}
+FuseSubgraph:CascadedChain func=rs_out hash=0x29df81296a67db63 delta=-1e+04 {at=1 fold=1 hoist=1 inline=3 mem_Stack=1 par=1 root=1 store_at=1 vec=3}
 GroupMerge func=rs_down hash=0x2673184b8174c13a delta=-1.943e+04 {inline=3 par=3 root=3 unroll=1 vec=3}
 GroupMerge func=rs_down hash=0xb6845d1f40e85fa2 delta=-3.108e+04 {at=1 hoist=1 inline=2 par=3 root=3 unroll=1 vec=4}
 GroupMerge func=rs_up_x hash=0x5604b7085dd94698 delta=-2.632e+04 {inline=3 par=3 root=3 unroll=1 vec=3}
 GroupMerge func=rs_up_x hash=0xebfad17f68bcc2d7 delta=-4.212e+04 {at=1 hoist=1 inline=2 par=3 root=3 unroll=1 vec=4}
 GroupMerge func=rs_up_y hash=0x81c7c162f6f5f10a delta=-4.009e+04 {inline=3 par=3 root=3 vec=3}
 GroupMerge func=rs_up_y hash=0xe47a4d150752bc25 delta=-6.415e+04 {at=1 hoist=1 inline=2 par=3 root=3 vec=4}
-SubgraphFusionLattice func=rs_out hash=0x582494861403cd41 delta=-1e+04 {fold=2 hoist=3 inline=2 par=1 root=1 store_at=3 vec=4}
-SubgraphFusionLattice func=rs_out hash=0xb60d309fa2a9d54e delta=-1e+04 {fold=2 hoist=2 inline=3 par=1 root=1 store_at=2 vec=3}
-SubgraphFusionLattice func=rs_out hash=0xe68136bd5dc21afc delta=-1e+04 {at=3 inline=2 par=1 root=1 vec=4}
-SubgraphFusionLattice func=rs_out hash=0xf440e89be70c7066 delta=-1e+04 {at=2 inline=3 par=1 root=1 vec=3}
-SubgraphFusionLattice:CascadedChain func=rs_out hash=0x29df81296a67db63 delta=-1e+04 {at=1 fold=1 hoist=1 inline=3 mem_Stack=1 par=1 root=1 store_at=1 vec=3}
+TileReduction:arm_sme2_streaming func=rs_down hash=0xca1b5c85b806bff4 delta=-1e+05 {inline=2 par=4 root=4 sdir0=1 sme_streaming=1 unroll=1 vec=4}
+TileReduction:arm_sme2_streaming func=rs_up_x hash=0x07c354434a317b70 delta=-1e+05 {inline=2 par=4 root=4 sdir0=1 sme_streaming=1 unroll=1 vec=4}
+TileReduction:arm_sme2_streaming func=rs_up_y hash=0xd2788833a05b0344 delta=-1e+05 {inline=2 par=4 root=4 sdir0=1 sme_streaming=1 unroll=1 vec=4}
 synthetic_bottlenecks=[1,5,3]
 == cegar_registry_raw(roofline_winner) moves=17 ==
 LcaLadderStep func=rs_clamped hash=0x027563a431e13cfd delta=-1e+04 {at=1 fold=2 hoist=3 inline=2 par=1 root=1 store_at=2 vec=4}

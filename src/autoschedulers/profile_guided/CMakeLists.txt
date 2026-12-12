@@ -60,20 +60,20 @@ add_library(
     synthesis/TilingCPU.cpp
     synthesis/TilingGPU.cpp
     tactics/BeamSearch.cpp
-    tactics/ContractionMicroKernel.cpp
-    tactics/ExecutionTuning.cpp
-    tactics/GatherScatterLayout.cpp
-    tactics/GuardSynthesis.cpp
-    tactics/NavigatePlacement.cpp
+    tactics/FuseSiblings.cpp
+    tactics/FuseSubgraph.cpp
     tactics/ParallelizeReduction.cpp
+    tactics/PlaceFunc.cpp
     tactics/Registry.cpp
-    tactics/SiblingFusion.cpp
-    tactics/SlicePyramidHoist.cpp
-    tactics/SplitConsumerCones.cpp
+    tactics/ReorderStorage.cpp
+    tactics/SchedulePyramid.cpp
+    tactics/SpecializeGuards.cpp
+    tactics/SplitConsumers.cpp
     tactics/StageOperand.cpp
-    tactics/SubgraphFusionLattice.cpp
     tactics/TacticHelpers.cpp
-    tactics/TuneLoopNest.cpp
+    tactics/TileReduction.cpp
+    tactics/TuneExecution.cpp
+    tactics/TuneLoops.cpp
     util/Sha256.cpp
 )
 

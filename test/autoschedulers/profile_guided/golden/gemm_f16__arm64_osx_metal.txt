@@ -410,15 +410,15 @@ AccumulatorBlocking func=hgemm_prod hash=0x70661aeabc7a320b delta=-1e+04 {block=
 BlockRegisterAccumulator func=hgemm_prod hash=0x2568fcc2a073aee5 delta=-1e+04 {at=1 block=2 bound=2 inline=2 mem_Register=1 root=1 thread=6 unroll=4 wrap_edge=2}
 BlockRegisterAccumulator func=hgemm_prod hash=0xc0fdb17010b48099 delta=-1e+04 {at=1 block=2 bound=2 inline=2 mem_Register=1 root=1 thread=6 unroll=4 wrap_edge=2}
 BlockRegisterAccumulator func=hgemm_prod hash=0xe159177b71bca54e delta=-1e+04 {at=1 block=2 bound=2 inline=2 mem_Register=1 root=1 thread=6 unroll=4 wrap_edge=2}
-ContractionMicroKernel:metal_simdgroup_8x8 func=hgemm_prod hash=0x81b6585af61bb617 delta=-4e+05 {at=1 atomic=1 block=2 inline=2 mem_Tile=1 root=1 thread=1 vec=7}
 EdgeOperandStaging func=hgemm_A_im hash=0x12de2e3ca64a52e8 delta=-1e+04 {block=6 inline=2 root=2 thread=6 wrap_edge=1}
 EdgeOperandStaging func=hgemm_B_im hash=0xfbd6953097ea8dfa delta=-1e+04 {block=6 inline=2 root=2 thread=6 wrap_edge=1}
+FuseSubgraph func=hgemm_out hash=0x272cec81c8b3bbd1 delta=-1e+04 {at=1 block=2 bound=2 inline=2 mem_Register=1 root=1 thread=2 unroll=1}
 GpuThreadCoarsening func=hgemm_out hash=0x9a12eb75cb602e89 delta=-1e+04 {block=6 inline=2 root=2 thread=6 unroll=1}
 GpuThreadCoarsening func=hgemm_prod hash=0x462673aad0abf337 delta=-1e+04 {block=6 inline=2 root=2 thread=6 unroll=3}
 GroupMerge func=hgemm_prod hash=0xe3b9ddcbddc682b6 delta=-5074 {at=1 block=2 inline=2 mem_GPUShared=1 root=1 thread=6}
 RVarSliceStaging func=hgemm_A_im hash=0xbff1e2565684f2fb delta=-1e+04 {block=6 inline=2 root=2 thread=6 wrap_edge=1}
 RVarSliceStaging func=hgemm_B_im hash=0xe803cc767819a087 delta=-1e+04 {block=6 inline=2 root=2 thread=6 wrap_edge=1}
-SubgraphFusionLattice func=hgemm_out hash=0x272cec81c8b3bbd1 delta=-1e+04 {at=1 block=2 bound=2 inline=2 mem_Register=1 root=1 thread=2 unroll=1}
+TileReduction:metal_simdgroup_8x8 func=hgemm_prod hash=0x81b6585af61bb617 delta=-4e+05 {at=1 atomic=1 block=2 inline=2 mem_Tile=1 root=1 thread=1 vec=7}
 synthetic_bottlenecks=[2,3]
 == cegar_registry_raw(roofline_winner) moves=2 ==
 TileAndUnroll func=hgemm_prod hash=0x82d5cea710f5cee6 delta=-1e+04 {at=1 block=2 bound=2 inline=2 mem_Register=1 root=1 thread=6 unroll=3 wrap_edge=2}

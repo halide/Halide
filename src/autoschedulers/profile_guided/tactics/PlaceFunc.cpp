@@ -657,14 +657,14 @@ void propose_root_parallel_fuse(const TacticalContext &ctx,
 // Unified 1D placement-lattice navigator (`Inline <-> InnerLoop <-> StoreAt+ComputeAt <->
 // OuterTile <-> ComputeRoot`) combining Phase 2/3 `GroupMerge`, analytical `RecomputeOrStore`,
 // and Phase 4 CEGAR `OutwardHoist`, `InwardFusion`, `LcaLadderStep`, and `RootParallelFuse`.
-class NavigatePlacementTactic final : public ScheduleTactic {
+class PlaceFuncTactic final : public ScheduleTactic {
 public:
-    explicit NavigatePlacementTactic(TacticMode mode)
+    explicit PlaceFuncTactic(TacticMode mode)
         : mode_(mode) {
     }
 
     std::string_view name() const override {
-        return "NavigatePlacement";
+        return "PlaceFunc";
     }
     uint32_t triggers() const override {
         switch (mode_) {
@@ -730,8 +730,8 @@ private:
 
 }  // namespace
 
-std::unique_ptr<ScheduleTactic> make_navigate_placement_tactic(TacticMode mode) {
-    return std::make_unique<NavigatePlacementTactic>(mode);
+std::unique_ptr<ScheduleTactic> make_place_func_tactic(TacticMode mode) {
+    return std::make_unique<PlaceFuncTactic>(mode);
 }
 
 }  // namespace ProfileGuided

@@ -175,6 +175,311 @@ void propose_gpu_thread_coarsening(const TacticalContext &ctx,
     }
 }
 
+// Co-tiles a sequential recurrence producer `P` (`blur`) with its transposed single consumer `C`
+// (`transpose`): on CPU, fuses `P` into `C`'s parallel strips with double-vectorized `(vec x vec)`
+// transpose micro-kernels; on GPU with `gpu_lanes`, tiles `C` `(warp x warp)` with `GPULane`,
+// keeps `P` in `MemoryType::Heap` per block with unrolled scan steps, and stages `P.in(C)` in
+// bank-conflict-free `GPUShared` (`align_modulus = warp + 1`).
+void propose_transpose_scan_tiling(const TacticalContext &ctx,
+                                   const ScheduleTree &base_tree,
+                                   std::vector<ScheduleMove> &out) {
+    const bool is_gpu = ctx.hw_model.caps.is_gpu;
+    if (is_gpu && !ctx.hw_model.caps.supports_gpu_lanes) {
+        return;
+    }
+    const HardwareProfile &hw = ctx.hw_model.raw_profile;
+    const double prio = ctx.tuning.tactics.local_rewrite_priority;
+
+    // Collect all eligible `(recurrence producer P, transposed consumer C)` pairs in the active
+    // subgraph so multi-pass pipelines like `iir_blur` (`blur -> transpose -> blur$1 -> transpose$1`)
+    // co-tile every pass together instead of leaving one recurrence at ComputeRoot.
+    std::vector<std::pair<const FuncNode *, const FuncNode *>> pairs;
+    for (const FuncNode &pnode : ctx.dag.nodes) {
+        if (ctx.target_subgraph_id >= 0 && pnode.subgraph_id != ctx.target_subgraph_id) {
+            continue;
+        }
+        if (pnode.is_output || is_extern_func(pnode) || pnode.consumers.size() != 1 ||
+            pnode.root_bounds.size() < 2 || pnode.stages.size() < 2 ||
+            !any_stage(pnode, [](const StageAnalysis &sa) { return sa.has_sequential_self_dep; })) {
+            continue;
+        }
+        const FuncNode *cnode = ctx.dag.find_node(pnode.consumers[0]);
+        if (!cnode || is_extern_func(*cnode) || cnode->stages.size() != 1 ||
+            !cnode->stages[0].has_transposed_access || cnode->root_bounds.size() < 2) {
+            continue;
+        }
+        const FuncScheduleSpec *pspec = base_tree.find_func(pnode.name);
+        const FuncScheduleSpec *cspec = base_tree.find_func(cnode->name);
+        if (!pspec || !cspec || pspec->placement != PlacementKind::ComputeRoot ||
+            (cspec->placement != PlacementKind::ComputeRoot &&
+             cspec->placement != PlacementKind::ComputeInline) ||
+            pspec->has_lock(ScheduleLock::Placement) || pspec->has_lock(ScheduleLock::Stages) ||
+            (cspec->placement == PlacementKind::ComputeInline &&
+             cspec->has_lock(ScheduleLock::Placement)) ||
+            cspec->has_lock(ScheduleLock::Stages) || cspec->has_lock(ScheduleLock::SplitFactors) ||
+            has_upstream_attached_producers(base_tree, pnode.name) ||
+            has_upstream_attached_producers(base_tree, cnode->name)) {
+            continue;
+        }
+        pairs.emplace_back(&pnode, cnode);
+    }
+    if (pairs.empty()) {
+        return;
+    }
+
+    if (!is_gpu) {
+        for (int mult : {4, 2, 1}) {
+            ScheduleTree cand = base_tree;
+            std::set<std::string> mutated;
+            std::string last_c;
+            int last_sg = pairs.back().second->subgraph_id;
+            int last_strip_y = 0;
+            for (const auto &[p_ptr, cnode] : pairs) {
+                const FuncNode &pnode = *p_ptr;
+                const std::string &cx = cnode->root_bounds[0].var;
+                const std::string &cy = cnode->root_bounds[1].var;
+                const std::string &px = pnode.root_bounds[0].var;
+                const int vec = std::clamp(natural_vector_lanes(*cnode, hw), 4, 16);
+                const int p_vec = std::clamp(natural_vector_lanes(pnode, hw), 4, 16);
+                const int strip_y = vec * mult;
+                if (cnode->root_bounds[0].extent_est < static_cast<int64_t>(vec) * 2 ||
+                    cnode->root_bounds[1].extent_est < static_cast<int64_t>(strip_y) * 2) {
+                    continue;
+                }
+                if (FuncScheduleSpec *cfs_pre = cand.find_func(cnode->name);
+                    cfs_pre && cfs_pre->placement == PlacementKind::ComputeInline) {
+                    clear_placement_anchors(*cfs_pre);
+                }
+                StageScheduleSpec st_c;
+                st_c.stage_index = 0;
+                const TailStrategy cx_tail =
+                    cnode->round_up_safe ? TailStrategy::RoundUp : TailStrategy::GuardWithIf;
+                st_c.splits.push_back({cx, "pg_ts_xo", "pg_ts_xi", vec, cx_tail, false});
+                st_c.bindings.push_back({"pg_ts_xi", LoopAnnotation::Vectorize, false});
+                if (mult > 1) {
+                    st_c.splits.push_back({cy, "pg_ts_yo", "pg_ts_ym", strip_y, TailStrategy::GuardWithIf, false});
+                    st_c.splits.push_back({"pg_ts_ym", "pg_ts_ymo", "pg_ts_yi", vec, TailStrategy::GuardWithIf, false});
+                    st_c.bindings.push_back({"pg_ts_yi", LoopAnnotation::Vectorize, false});
+                    st_c.reorder_vars = {"pg_ts_xi", "pg_ts_yi", "pg_ts_ymo", "pg_ts_xo"};
+                } else {
+                    st_c.splits.push_back({cy, "pg_ts_yo", "pg_ts_yi", vec, TailStrategy::GuardWithIf, false});
+                    st_c.bindings.push_back({"pg_ts_yi", LoopAnnotation::Vectorize, false});
+                    st_c.reorder_vars = {"pg_ts_xi", "pg_ts_yi", "pg_ts_xo"};
+                }
+                std::string par_var = "pg_ts_yo";
+                if (cnode->root_bounds.size() >= 3) {
+                    const std::string &cz = cnode->root_bounds[2].var;
+                    st_c.fuses.push_back({"pg_ts_yo", cz, "pg_ts_par"});
+                    st_c.reorder_vars.push_back("pg_ts_par");
+                    for (size_t d = 3; d < cnode->root_bounds.size(); ++d) {
+                        st_c.reorder_vars.push_back(cnode->root_bounds[d].var);
+                    }
+                    par_var = "pg_ts_par";
+                } else {
+                    st_c.reorder_vars.push_back("pg_ts_yo");
+                }
+                st_c.bindings.push_back({par_var, LoopAnnotation::Parallel, false});
+
+                if (!tile_and_order_stage(cand, ctx.dag, cnode->topo_index, std::move(st_c))) {
+                    continue;
+                }
+                if (FuncScheduleSpec *cfs = cand.find_func(cnode->name)) {
+                    cfs->tile_x = vec;
+                    cfs->tile_y = strip_y;
+                }
+                if (!attach_compute_at(cand, ctx.dag, pnode.topo_index, cnode->name, par_var,
+                                       MemoryType::Auto, /*hoist=*/false)) {
+                    continue;
+                }
+                bool p_ok = true;
+                if (FuncScheduleSpec *pfs = cand.find_func(pnode.name)) {
+                    pfs->stages.clear();
+                }
+                for (const StageAnalysis &sa : pnode.stages) {
+                    StageScheduleSpec pst;
+                    pst.stage_index = sa.stage_index;
+                    bool has_px = false;
+                    for (const DimBound &db : sa.pure_dims) {
+                        if (db.var == px) {
+                            has_px = true;
+                            break;
+                        }
+                    }
+                    if (sa.is_pure) {
+                        if (has_px && (sa.ops.total_alu_ops() > 0 || sa.ops.loads > 0) &&
+                            strip_y >= p_vec) {
+                            pst.splits.push_back({px, "pg_tsp_xo", "pg_tsp_xi", p_vec,
+                                                  TailStrategy::GuardWithIf, false});
+                            pst.bindings.push_back({"pg_tsp_xi", LoopAnnotation::Vectorize, false});
+                            pst.reorder_vars = {"pg_tsp_xi", "pg_tsp_xo"};
+                            for (const DimBound &db : sa.pure_dims) {
+                                if (db.var != px) {
+                                    pst.reorder_vars.push_back(db.var);
+                                }
+                            }
+                        }
+                    } else if (has_px && strip_y >= p_vec) {
+                        pst.splits.push_back({px, "pg_tsu_xo", "pg_tsu_xi", p_vec,
+                                              TailStrategy::GuardWithIf, false});
+                        pst.bindings.push_back({"pg_tsu_xi", LoopAnnotation::Vectorize, false});
+                        if (sa.has_sequential_self_dep && mult >= 2 && mult <= 4) {
+                            pst.bindings.push_back({"pg_tsu_xo", LoopAnnotation::Unroll, false});
+                        }
+                        pst.reorder_vars = {"pg_tsu_xi", "pg_tsu_xo"};
+                        for (const DimBound &rv : sa.rvars) {
+                            pst.reorder_vars.push_back(rv.var);
+                        }
+                        for (const DimBound &db : sa.pure_dims) {
+                            if (db.var != px) {
+                                pst.reorder_vars.push_back(db.var);
+                            }
+                        }
+                    }
+                    if (!tile_and_order_stage(cand, ctx.dag, pnode.topo_index, std::move(pst))) {
+                        p_ok = false;
+                        break;
+                    }
+                }
+                if (p_ok) {
+                    mutated.insert(pnode.name);
+                    mutated.insert(cnode->name);
+                    last_c = cnode->name;
+                    last_sg = cnode->subgraph_id;
+                    last_strip_y = strip_y;
+                }
+            }
+            if (!mutated.empty() && cand.structural_hash() != base_tree.structural_hash()) {
+                emit_move(out, "TuneLoops:TransposeScanTiling", last_c, std::move(cand),
+                          last_sg, std::move(mutated), prio,
+                          "co-tiled sequential scan(s) inside " + std::to_string(last_strip_y) +
+                              "-row double-vectorized transpose strips",
+                          ScheduleLock::Placement | ScheduleLock::Stages | ScheduleLock::SplitFactors);
+            }
+        }
+        return;
+    }
+
+    const int warp = ctx.hw_model.caps.warp_width;
+    if (warp < 16) {
+        return;
+    }
+    ScheduleTree cand = base_tree;
+    std::set<std::string> mutated;
+    std::string last_c;
+    int last_sg = pairs.back().second->subgraph_id;
+    const uint64_t shared_cap = tier_budget_bytes(ctx, MemoryTierId::GPUShared);
+    for (const auto &[p_ptr, cnode] : pairs) {
+        const FuncNode &pnode = *p_ptr;
+        const std::string &cx = cnode->root_bounds[0].var;
+        const std::string &cy = cnode->root_bounds[1].var;
+        const std::string &px = pnode.root_bounds[0].var;
+        if (cnode->root_bounds[0].extent_est < static_cast<int64_t>(warp) * 2 ||
+            cnode->root_bounds[1].extent_est < static_cast<int64_t>(warp) * 2) {
+            continue;
+        }
+        if (FuncScheduleSpec *cfs_pre = cand.find_func(cnode->name);
+            cfs_pre && cfs_pre->placement == PlacementKind::ComputeInline) {
+            clear_placement_anchors(*cfs_pre);
+        }
+        StageScheduleSpec st_c;
+        st_c.stage_index = 0;
+        st_c.splits.push_back({cx, "pg_ts_xo", "pg_ts_xi", warp, TailStrategy::GuardWithIf, false});
+        st_c.splits.push_back({cy, "pg_ts_yo", "pg_ts_yi", warp, TailStrategy::GuardWithIf, false});
+        st_c.reorder_vars = {"pg_ts_xi", "pg_ts_yi", "pg_ts_xo", "pg_ts_yo"};
+        st_c.bindings.push_back({"pg_ts_xi", LoopAnnotation::GPULane, false});
+        st_c.bindings.push_back({"pg_ts_yo", LoopAnnotation::GPUBlock, false});
+        for (size_t d = 2; d < cnode->root_bounds.size(); ++d) {
+            st_c.reorder_vars.push_back(cnode->root_bounds[d].var);
+            if (d == 2) {
+                st_c.bindings.push_back({cnode->root_bounds[d].var, LoopAnnotation::GPUBlock, false});
+            }
+        }
+        if (!tile_and_order_stage(cand, ctx.dag, cnode->topo_index, std::move(st_c))) {
+            continue;
+        }
+        if (FuncScheduleSpec *cfs = cand.find_func(cnode->name)) {
+            cfs->tile_x = warp;
+            cfs->tile_y = warp;
+        }
+        if (!attach_compute_at(cand, ctx.dag, pnode.topo_index, cnode->name, "pg_ts_yo",
+                               MemoryType::Heap, /*hoist=*/false)) {
+            continue;
+        }
+        bool p_ok = true;
+        if (FuncScheduleSpec *pfs = cand.find_func(pnode.name)) {
+            pfs->stages.clear();
+        }
+        for (const StageAnalysis &sa : pnode.stages) {
+            StageScheduleSpec pst;
+            pst.stage_index = sa.stage_index;
+            bool has_px = false;
+            for (const DimBound &db : sa.pure_dims) {
+                if (db.var == px) {
+                    has_px = true;
+                    break;
+                }
+            }
+            if (has_px) {
+                pst.splits.push_back({px, "pg_tsp_xo", "pg_tsp_xi", warp, TailStrategy::GuardWithIf, false});
+                pst.bindings.push_back({"pg_tsp_xi", LoopAnnotation::GPULane, false});
+                pst.reorder_vars = {"pg_tsp_xi", "pg_tsp_xo"};
+                for (const DimBound &rv : sa.rvars) {
+                    if (sa.has_sequential_self_dep && rv.extent_est >= 16) {
+                        pst.splits.push_back({rv.var, "pg_ts_ryo", "pg_ts_ryi", 8,
+                                              TailStrategy::GuardWithIf, true});
+                        pst.bindings.push_back({"pg_ts_ryi", LoopAnnotation::Unroll, true});
+                        pst.reorder_vars.push_back("pg_ts_ryi");
+                        pst.reorder_vars.push_back("pg_ts_ryo");
+                    } else {
+                        pst.reorder_vars.push_back(rv.var);
+                    }
+                }
+                for (const DimBound &db : sa.pure_dims) {
+                    if (db.var != px) {
+                        pst.reorder_vars.push_back(db.var);
+                    }
+                }
+            }
+            if (!tile_and_order_stage(cand, ctx.dag, pnode.topo_index, std::move(pst))) {
+                p_ok = false;
+                break;
+            }
+        }
+        if (!p_ok) {
+            continue;
+        }
+        const uint64_t warp_tile_bytes =
+            static_cast<uint64_t>(warp) * static_cast<uint64_t>(warp) *
+            static_cast<uint64_t>((std::max)(1, pnode.bytes_per_point));
+        if (warp_tile_bytes > 0 && warp_tile_bytes <= shared_cap &&
+            !has_staging(cand.funcs[static_cast<size_t>(pnode.topo_index)], StagingKind::WrapEdge)) {
+            StagingSpec wrap;
+            wrap.kind = StagingKind::WrapEdge;
+            wrap.consumer_funcs = {cnode->name};
+            wrap.anchor_func = cnode->name;
+            wrap.compute_at_var = "pg_ts_xo";
+            wrap.memory_type = MemoryType::GPUShared;
+            wrap.bx = warp;
+            wrap.by = 1;
+            wrap.vec_lanes = 1;
+            wrap.align_modulus = warp + 1;
+            wrap.est_bytes = warp_tile_bytes;
+            wrap_stage_edge(cand, ctx.dag, pnode.topo_index, std::move(wrap));
+        }
+        mutated.insert(pnode.name);
+        mutated.insert(cnode->name);
+        last_c = cnode->name;
+        last_sg = cnode->subgraph_id;
+    }
+    if (!mutated.empty() && cand.structural_hash() != base_tree.structural_hash()) {
+        emit_move(out, "TuneLoops:TransposeScanTiling", last_c, std::move(cand),
+                  last_sg, std::move(mutated), prio,
+                  "co-tiled GPU warp-lane scan(s) in Heap with " + std::to_string(warp) + "x" +
+                      std::to_string(warp) + " bank-conflict-free GPUShared transpose",
+                  ScheduleLock::Placement | ScheduleLock::Storage | ScheduleLock::Stages);
+    }
+}
+
 void propose_sliding_ring_fold(const TacticalContext &ctx,
                                const ScheduleTree &base_tree,
                                std::vector<ScheduleMove> &out) {
@@ -693,14 +998,14 @@ void propose_cegar_vector_and_locality(const TacticalContext &ctx,
 // Unified loop-nest tiling, folding, coarsening, vectorization, and tail-strategy tactic
 // combining Phase 2 `CacheBlockTiling`, `GpuThreadCoarsening`, and `SlidingRingFold` with
 // Phase 4 CEGAR `TileAndUnroll`, `UtilizationAndTail`, and `VectorAndLocality`.
-class TuneLoopNestTactic final : public ScheduleTactic {
+class TuneLoopsTactic final : public ScheduleTactic {
 public:
-    explicit TuneLoopNestTactic(TacticMode mode)
+    explicit TuneLoopsTactic(TacticMode mode)
         : mode_(mode) {
     }
 
     std::string_view name() const override {
-        return "TuneLoopNest";
+        return "TuneLoops";
     }
     uint32_t triggers() const override {
         switch (mode_) {
@@ -756,6 +1061,7 @@ public:
             propose_sliding_ring_fold(ctx, base_tree, out);
             propose_cache_block_tiling(ctx, base_tree, out);
             propose_gpu_thread_coarsening(ctx, base_tree, out);
+            propose_transpose_scan_tiling(ctx, base_tree, out);
         }
         if (mode_ != TacticMode::Seed) {
             for (int b_idx : resolve_cegar_bottlenecks(ctx)) {
@@ -777,8 +1083,8 @@ private:
 
 }  // namespace
 
-std::unique_ptr<ScheduleTactic> make_tune_loop_nest_tactic(TacticMode mode) {
-    return std::make_unique<TuneLoopNestTactic>(mode);
+std::unique_ptr<ScheduleTactic> make_tune_loops_tactic(TacticMode mode) {
+    return std::make_unique<TuneLoopsTactic>(mode);
 }
 
 }  // namespace ProfileGuided

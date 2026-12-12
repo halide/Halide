@@ -437,17 +437,17 @@ CacheBlockTiling func=rs_up_x hash=0xa1c22b114d51b250 delta=-1e+04 {fuse=1 inlin
 CacheBlockTiling func=rs_up_y hash=0x8311d4567a674627 delta=-1e+04 {fuse=1 inline=2 par=4 root=4 unroll=1 vec=4}
 EdgeOperandStaging func=rs_down hash=0x1469c41279ea23a0 delta=-1e+04 {inline=2 par=4 root=4 unroll=1 vec=4 wrap_edge=1}
 EdgeOperandStaging func=rs_up_x hash=0x32e42cdc2209699a delta=-1e+04 {inline=2 par=4 root=4 unroll=1 vec=4 wrap_edge=1}
+FuseSubgraph func=rs_out hash=0x2d8749fcaf9bed20 delta=-1e+04 {at=2 inline=3 par=1 root=1 vec=3}
+FuseSubgraph func=rs_out hash=0x80233b4e76c2210e delta=-1e+04 {at=3 inline=2 par=1 root=1 vec=4}
+FuseSubgraph func=rs_out hash=0x8c92d929a6033ec3 delta=-1e+04 {fold=2 hoist=3 inline=2 par=1 root=1 store_at=3 vec=4}
+FuseSubgraph func=rs_out hash=0x98b0d944aa796c50 delta=-1e+04 {fold=2 hoist=2 inline=3 par=1 root=1 store_at=2 vec=3}
+FuseSubgraph:CascadedChain func=rs_out hash=0xb4d232bcac93d6dd delta=-1e+04 {at=1 fold=1 hoist=1 inline=3 mem_Stack=1 par=1 root=1 store_at=1 vec=3}
 GroupMerge func=rs_down hash=0x2ef8d5958b2b2c36 delta=-4.552e+04 {at=1 hoist=1 inline=2 par=3 root=3 unroll=1 vec=4}
 GroupMerge func=rs_down hash=0xfc3a5dd55fe8a20a delta=-2.845e+04 {inline=3 par=3 root=3 unroll=1 vec=3}
 GroupMerge func=rs_up_x hash=0x27ed74ea180d71a7 delta=-7.094e+04 {at=1 hoist=1 inline=2 par=3 root=3 unroll=1 vec=4}
 GroupMerge func=rs_up_x hash=0xb0aa3fbdadb46bb8 delta=-4.434e+04 {inline=3 par=3 root=3 unroll=1 vec=3}
 GroupMerge func=rs_up_y hash=0x7e20492824198e6f delta=-1.217e+05 {at=1 hoist=1 inline=2 par=3 root=3 vec=4}
 GroupMerge func=rs_up_y hash=0xa5978aa44665a484 delta=-7.605e+04 {inline=3 par=3 root=3 vec=3}
-SubgraphFusionLattice func=rs_out hash=0x2d8749fcaf9bed20 delta=-1e+04 {at=2 inline=3 par=1 root=1 vec=3}
-SubgraphFusionLattice func=rs_out hash=0x80233b4e76c2210e delta=-1e+04 {at=3 inline=2 par=1 root=1 vec=4}
-SubgraphFusionLattice func=rs_out hash=0x8c92d929a6033ec3 delta=-1e+04 {fold=2 hoist=3 inline=2 par=1 root=1 store_at=3 vec=4}
-SubgraphFusionLattice func=rs_out hash=0x98b0d944aa796c50 delta=-1e+04 {fold=2 hoist=2 inline=3 par=1 root=1 store_at=2 vec=3}
-SubgraphFusionLattice:CascadedChain func=rs_out hash=0xb4d232bcac93d6dd delta=-1e+04 {at=1 fold=1 hoist=1 inline=3 mem_Stack=1 par=1 root=1 store_at=1 vec=3}
 synthetic_bottlenecks=[5,3,2]
 == cegar_registry_raw(roofline_winner) moves=15 ==
 TileAndUnroll func=rs_down hash=0x91b8e00f45c8fab2 delta=-1e+04 {at=2 inline=3 par=1 root=1 unroll=1 vec=3}

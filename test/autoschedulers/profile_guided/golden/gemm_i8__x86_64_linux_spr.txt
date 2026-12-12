@@ -367,14 +367,14 @@ AccumulatorBlocking func=igemm_prod hash=0x5a85ca10c5514283 delta=-1e+04 {at=1 i
 AccumulatorBlocking func=igemm_prod hash=0xa775136116384819 delta=-1e+04 {at=1 inline=3 mem_Stack=1 root=1 unroll=3 vec=3}
 CacheBlockTiling func=igemm_out hash=0xa5ce1326bf9d4d71 delta=-1e+04 {inline=3 par=1 root=2 vec=3}
 CacheBlockTiling func=igemm_prod hash=0x4cffdd34d3848c9b delta=-1e+04 {fuse=1 inline=3 par=1 root=2 vec=3}
-ContractionMicroKernel:x86_amx_tile func=igemm_prod hash=0xbce2a6f4408c74d2 delta=-4e+05 {at=2 atomic=1 fdir3=1 inline=2 mem_Tile=1 par=1 root=1 vec=9}
+FuseSubgraph func=igemm_out hash=0x0c233ef1b68189f3 delta=-1e+04 {at=1 inline=3 mem_Stack=1 root=1 vec=3}
+FuseSubgraph func=igemm_out hash=0x430b1e52a5b87240 delta=-1e+04 {at=1 inline=3 mem_Stack=1 root=1 vec=3}
+FuseSubgraph func=igemm_out hash=0x9a54d54d9b46e687 delta=-1e+04 {at=1 hoist=1 inline=2 mem_Stack=1 root=1 store_at=1 vec=4}
+FuseSubgraph func=igemm_out hash=0xc9d24ad0d1eb559a delta=-1e+04 {at=2 inline=2 mem_Stack=2 root=1 vec=4}
 GroupMerge func=igemm_prod hash=0xd746df19688f8820 delta=-2.04e+04 {at=1 hoist=1 inline=3 root=1 vec=3}
 RVarSliceStaging func=igemm_A_im hash=0x1f2bbfa167e43246 delta=-1e+04 {inline=3 par=1 root=2 vec=3 wrap_edge=1}
 RVarSliceStaging func=igemm_B_im hash=0x36c389767828a4c4 delta=-1e+04 {inline=3 par=1 root=2 vec=3 wrap_edge=1}
-SubgraphFusionLattice func=igemm_out hash=0x0c233ef1b68189f3 delta=-1e+04 {at=1 inline=3 mem_Stack=1 root=1 vec=3}
-SubgraphFusionLattice func=igemm_out hash=0x430b1e52a5b87240 delta=-1e+04 {at=1 inline=3 mem_Stack=1 root=1 vec=3}
-SubgraphFusionLattice func=igemm_out hash=0x9a54d54d9b46e687 delta=-1e+04 {at=1 hoist=1 inline=2 mem_Stack=1 root=1 store_at=1 vec=4}
-SubgraphFusionLattice func=igemm_out hash=0xc9d24ad0d1eb559a delta=-1e+04 {at=2 inline=2 mem_Stack=2 root=1 vec=4}
+TileReduction:x86_amx_tile func=igemm_prod hash=0xbce2a6f4408c74d2 delta=-4e+05 {at=2 atomic=1 fdir3=1 inline=2 mem_Tile=1 par=1 root=1 vec=9}
 synthetic_bottlenecks=[3,4]
 == cegar_registry_raw(roofline_winner) moves=9 ==
 TileAndUnroll func=igemm_out hash=0x2bd46328f55167e3 delta=-1e+04 {at=1 inline=3 mem_Stack=1 root=1 unroll=3 vec=3 wrap_edge=1}

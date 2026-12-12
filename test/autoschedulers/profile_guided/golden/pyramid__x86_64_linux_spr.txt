@@ -1045,6 +1045,13 @@ EdgeOperandStaging func=pyr_dx_1 hash=0x1975de8a9fb736f0 delta=-1e+04 {inline=6 
 EdgeOperandStaging func=pyr_dx_2 hash=0x19e85253e5d4697c delta=-1e+04 {inline=6 par=12 root=12 vec=12 wrap_edge=1}
 EdgeOperandStaging func=pyr_dx_3 hash=0x34523dfd253165cc delta=-1e+04 {inline=6 par=12 root=12 vec=12 wrap_edge=1}
 EdgeOperandStaging func=pyr_level_3 hash=0x63aa98bd5b7a5cd4 delta=-1e+04 {inline=6 par=12 root=12 vec=12 wrap_edge=1}
+FuseSubgraph func=pyr_level_1 hash=0xac44cf1ff375ed47 delta=-1e+04 {hoist=1 inline=6 par=11 root=11 store_at=1 vec=12}
+FuseSubgraph func=pyr_level_1 hash=0xbc633fe11d5ae6f5 delta=-1e+04 {at=1 inline=6 par=11 root=11 vec=12}
+FuseSubgraph func=pyr_level_2 hash=0x8f314366b5ea6b37 delta=-1e+04 {hoist=1 inline=6 par=11 root=11 store_at=1 vec=12}
+FuseSubgraph func=pyr_level_2 hash=0xcc50273fe570f7f0 delta=-1e+04 {at=1 inline=6 par=11 root=11 vec=12}
+FuseSubgraph func=pyr_out hash=0x588adad501d92d7a delta=-1e+04 {at=4 inline=9 mem_Stack=3 par=5 root=5 vec=9}
+FuseSubgraph func=pyr_out hash=0xde8da93a40c265f0 delta=-1e+04 {fold=3 hoist=4 inline=9 par=5 root=5 store_at=4 vec=9}
+FuseSubgraph:CascadedChain func=pyr_out hash=0x6173e6634c674c31 delta=-1e+04 {at=2 fold=2 hoist=2 inline=9 mem_Stack=2 par=5 root=5 store_at=2 vec=9}
 GroupMerge func=pyr_dx_1 hash=0x3aa5f695995f6d0e delta=-7.295e+04 {at=1 hoist=1 inline=6 par=11 root=11 vec=12}
 GroupMerge func=pyr_dx_1 hash=0xce5038d1ad0387c6 delta=-4.559e+04 {inline=7 par=11 root=11 vec=11}
 GroupMerge func=pyr_dx_2 hash=0x0d5642bca357dfe5 delta=-3.316e+04 {at=1 hoist=1 inline=6 par=11 root=11 vec=12}
@@ -1061,14 +1068,7 @@ GroupMerge func=pyr_ux_1 hash=0x1ed2f7914667a301 delta=-3.278e+04 {at=1 hoist=1 
 GroupMerge func=pyr_ux_1 hash=0x9f1db4ac0ae29166 delta=-2.049e+04 {inline=7 par=11 root=11 vec=11}
 GroupMerge func=pyr_ux_2 hash=0x804c09abd73aeb02 delta=-2.321e+04 {at=1 hoist=1 inline=6 par=11 root=11 vec=12}
 GroupMerge func=pyr_ux_2 hash=0xd9df6e81a0d804b2 delta=-1.451e+04 {inline=7 par=11 root=11 vec=11}
-SlicePyramidHoist:CpuOctaveLayout func=pyr_dx_1 hash=0xd7965154a934cabd delta=-1e+04 {inline=6 par=12 root=12 vec=12}
-SubgraphFusionLattice func=pyr_level_1 hash=0xac44cf1ff375ed47 delta=-1e+04 {hoist=1 inline=6 par=11 root=11 store_at=1 vec=12}
-SubgraphFusionLattice func=pyr_level_1 hash=0xbc633fe11d5ae6f5 delta=-1e+04 {at=1 inline=6 par=11 root=11 vec=12}
-SubgraphFusionLattice func=pyr_level_2 hash=0x8f314366b5ea6b37 delta=-1e+04 {hoist=1 inline=6 par=11 root=11 store_at=1 vec=12}
-SubgraphFusionLattice func=pyr_level_2 hash=0xcc50273fe570f7f0 delta=-1e+04 {at=1 inline=6 par=11 root=11 vec=12}
-SubgraphFusionLattice func=pyr_out hash=0x588adad501d92d7a delta=-1e+04 {at=4 inline=9 mem_Stack=3 par=5 root=5 vec=9}
-SubgraphFusionLattice func=pyr_out hash=0xde8da93a40c265f0 delta=-1e+04 {fold=3 hoist=4 inline=9 par=5 root=5 store_at=4 vec=9}
-SubgraphFusionLattice:CascadedChain func=pyr_out hash=0x6173e6634c674c31 delta=-1e+04 {at=2 fold=2 hoist=2 inline=9 mem_Stack=2 par=5 root=5 store_at=2 vec=9}
+SchedulePyramid:CpuOctaveLayout func=pyr_dx_1 hash=0xd7965154a934cabd delta=-1e+04 {inline=6 par=12 root=12 vec=12}
 synthetic_bottlenecks=[17,2,3]
 == cegar_registry_raw(roofline_winner) moves=19 ==
 TileAndUnroll func=pyr_dx_1 hash=0x302a84ab7a0d257c delta=-1e+04 {at=5 hoist=2 inline=9 mem_Stack=3 par=3 root=3 store_at=1 vec=9 wrap_edge=1}

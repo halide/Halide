@@ -294,10 +294,10 @@ AccumulatorBlocking func=gemm_prod hash=0xb1a5e0fe10a7ad48 delta=-1e+04 {at=1 in
 AccumulatorBlocking func=gemm_prod hash=0xdcf20accc5f55a18 delta=-1e+04 {at=1 inline=2 mem_Stack=1 par=1 root=1 unroll=3 vec=3}
 CacheBlockTiling func=gemm_out hash=0xfbbe1fc4a97d9586 delta=-1e+04 {fuse=1 inline=2 par=3 root=2 vec=3}
 CacheBlockTiling func=gemm_prod hash=0x0336aa6429e8a41c delta=-1e+04 {fuse=2 inline=2 par=3 root=2 vec=3}
+FuseSubgraph func=gemm_out hash=0x7d8acf7d3e55c8e4 delta=-1e+04 {at=1 inline=2 mem_Stack=1 par=1 root=1 vec=3}
+FuseSubgraph func=gemm_out hash=0x817fcfe06bd42225 delta=-1e+04 {at=1 inline=2 par=1 root=1 vec=3}
 GroupMerge func=gemm_prod hash=0x3d79ff759468b024 delta=-5.355e+04 {at=1 hoist=1 inline=2 par=1 root=1 vec=3}
 RVarSliceStaging func=gemm_A_im hash=0x4a20470b3195e0d2 delta=-1e+04 {inline=2 par=3 root=2 vec=3 wrap_edge=1}
-SubgraphFusionLattice func=gemm_out hash=0x7d8acf7d3e55c8e4 delta=-1e+04 {at=1 inline=2 mem_Stack=1 par=1 root=1 vec=3}
-SubgraphFusionLattice func=gemm_out hash=0x817fcfe06bd42225 delta=-1e+04 {at=1 inline=2 par=1 root=1 vec=3}
 synthetic_bottlenecks=[2,3]
 == cegar_registry_raw(roofline_winner) moves=12 ==
 LcaLadderStep func=gemm_prod hash=0x3af300fb4cec983e delta=-1e+04 {at=1 hoist=1 inline=2 par=1 root=1 vec=3}

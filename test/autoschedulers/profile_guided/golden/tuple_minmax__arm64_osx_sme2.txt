@@ -314,12 +314,12 @@ tm_clamped
 == default_registry(analytical_seed) moves=8 ==
 CacheBlockTiling func=tm_out hash=0x4e947ea7b83b16e3 delta=-1e+04 {fuse=1 inline=2 par=2 root=2 vec=2}
 CacheBlockTiling func=tm_stats hash=0x52e01b41b5f33f71 delta=-1e+04 {fuse=1 inline=2 par=2 root=2 vec=2}
-ContractionMicroKernel:arm_sme2_streaming func=tm_stats hash=0x01ba1dfe7b14487a delta=-1e+05 {inline=2 par=2 root=2 sdir0=1 sme_streaming=1 vec=2}
 EdgeOperandStaging func=tm_stats hash=0x297c60b0e65afaa0 delta=-1e+04 {inline=2 par=2 root=2 vec=2 wrap_edge=1}
+FuseSubgraph func=tm_out hash=0x2d0a715455f13594 delta=-1e+04 {at=2 inline=1 par=1 root=1 vec=3}
+FuseSubgraph func=tm_out hash=0x684736d10f60f2f4 delta=-1e+04 {inline=3 par=1 root=1 vec=1}
+FuseSubgraph func=tm_out hash=0xadbbbe070d4d8d04 delta=-1e+04 {fold=1 hoist=2 inline=1 par=1 root=1 store_at=2 vec=3}
 GroupMerge func=tm_stats hash=0xfe4acfc0969329df delta=-4.208e+04 {at=1 hoist=1 inline=2 par=1 root=1 vec=2}
-SubgraphFusionLattice func=tm_out hash=0x2d0a715455f13594 delta=-1e+04 {at=2 inline=1 par=1 root=1 vec=3}
-SubgraphFusionLattice func=tm_out hash=0x684736d10f60f2f4 delta=-1e+04 {inline=3 par=1 root=1 vec=1}
-SubgraphFusionLattice func=tm_out hash=0xadbbbe070d4d8d04 delta=-1e+04 {fold=1 hoist=2 inline=1 par=1 root=1 store_at=2 vec=3}
+TileReduction:arm_sme2_streaming func=tm_stats hash=0x01ba1dfe7b14487a delta=-1e+05 {inline=2 par=2 root=2 sdir0=1 sme_streaming=1 vec=2}
 synthetic_bottlenecks=[1,2,3]
 == cegar_registry_raw(roofline_winner) moves=19 ==
 LcaLadderStep func=tm_clamped hash=0xb5bc564ab0ee3112 delta=-1e+04 {at=1 hoist=2 inline=1 par=1 root=1 store_at=1 vec=3 wrap_edge=1}

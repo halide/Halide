@@ -115,18 +115,18 @@ enum class TacticMode {
 };
 
 // Orthogonal tactic factories registered in `tactics/Registry.cpp`.
-std::unique_ptr<ScheduleTactic> make_contraction_micro_kernel_tactic();
-std::unique_ptr<ScheduleTactic> make_execution_tuning_tactic();
-std::unique_ptr<ScheduleTactic> make_gather_scatter_layout_tactic();
-std::unique_ptr<ScheduleTactic> make_guard_synthesis_tactic();
-std::unique_ptr<ScheduleTactic> make_navigate_placement_tactic(TacticMode mode = TacticMode::All);
+std::unique_ptr<ScheduleTactic> make_fuse_siblings_tactic();
+std::unique_ptr<ScheduleTactic> make_fuse_subgraph_tactic();
 std::unique_ptr<ScheduleTactic> make_parallelize_reduction_tactic();
-std::unique_ptr<ScheduleTactic> make_sibling_fusion_tactic();
-std::unique_ptr<ScheduleTactic> make_slice_pyramid_hoist_tactic();
-std::unique_ptr<ScheduleTactic> make_split_consumer_cones_tactic(TacticMode mode = TacticMode::All);
+std::unique_ptr<ScheduleTactic> make_place_func_tactic(TacticMode mode = TacticMode::All);
+std::unique_ptr<ScheduleTactic> make_reorder_storage_tactic();
+std::unique_ptr<ScheduleTactic> make_schedule_pyramid_tactic();
+std::unique_ptr<ScheduleTactic> make_specialize_guards_tactic();
+std::unique_ptr<ScheduleTactic> make_split_consumers_tactic(TacticMode mode = TacticMode::All);
 std::unique_ptr<ScheduleTactic> make_stage_operand_tactic();
-std::unique_ptr<ScheduleTactic> make_subgraph_fusion_lattice_tactic();
-std::unique_ptr<ScheduleTactic> make_tune_loop_nest_tactic(TacticMode mode = TacticMode::All);
+std::unique_ptr<ScheduleTactic> make_tile_reduction_tactic();
+std::unique_ptr<ScheduleTactic> make_tune_execution_tactic(TacticMode mode = TacticMode::All);
+std::unique_ptr<ScheduleTactic> make_tune_loops_tactic(TacticMode mode = TacticMode::All);
 
 }  // namespace ProfileGuided
 }  // namespace Autoscheduler

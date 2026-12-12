@@ -133,7 +133,7 @@ PGAS_TEST(primitive_rewrites_honor_locks) {
     return true;
 }
 
-// End-to-end future-hardware proof point: ContractionMicroKernelTactic synthesizes a
+// End-to-end future-hardware proof point: TileReductionTactic synthesizes a
 // `MemoryType::Tile` CUDA WMMA (`16x16x16` / `32x8x16` / `8x32x16`) schedule on an
 // `fp16 -> fp32` GEMM, and `libHalide` `ExtractWMMAOperations` lowers it to `wmma_mma`!
 PGAS_TEST(contraction_tactic_cuda_wmma) {
@@ -165,7 +165,7 @@ PGAS_TEST(contraction_tactic_cuda_wmma) {
 
     const ScheduleMove *wmma_move = nullptr;
     for (const ScheduleMove &mv : moves) {
-        if (mv.tactic_name.find("ContractionMicroKernel:cuda_wmma_16x16x16") == 0) {
+        if (mv.tactic_name.find("TileReduction:cuda_wmma_16x16x16") == 0) {
             wmma_move = &mv;
             break;
         }
@@ -217,7 +217,7 @@ PGAS_TEST(contraction_tactic_cuda_wmma) {
     return true;
 }
 
-// Second future-hardware proof point: ContractionMicroKernelTactic synthesizes a CPU
+// Second future-hardware proof point: TileReductionTactic synthesizes a CPU
 // `MemoryType::Tile` + `VNNISplitStorage` Intel AMX (`16x16x64` int8 -> int32) schedule on
 // `x86-64-linux-avx512_sapphirerapids`, and `libHalide` `ExtractTileOperations` lowers it to
 // `tile_zero`, `tile_load`, `tile_matmul`, and `tile_store` intrinsics!
@@ -282,7 +282,7 @@ PGAS_TEST(contraction_tactic_cpu_amx) {
     return true;
 }
 
-// Third future-hardware proof point: ContractionMicroKernelTactic synthesizes a GPU
+// Third future-hardware proof point: TileReductionTactic synthesizes a GPU
 // `MemoryType::Tile` Apple Silicon `simdgroup_matrix` (`8x8x8` fp16 -> fp32) schedule on
 // `arm-64-macos-metal`, lowers through `ExtractWMMAOperations` + `CodeGen_Metal_Dev`, and
 // executes live on Apple Silicon Metal matching exact CPU reference GEMM!
@@ -503,7 +503,7 @@ PGAS_TEST(tactic_triggers_provenance_and_strategy_tactics) {
                    rt_fs->tactic_attributions[1].measured_after_ms == 2.0);
     }
 
-    // 3. Decomposed CEGAR GatherScatterLayout honors `ScheduleLock::Storage`.
+    // 3. Decomposed CEGAR ReorderStorage honors `ScheduleLock::Storage`.
     {
         ImageParam in(Float(32), 2, "gs_lock_in");
         in.set_estimates({{0, 128}, {0, 128}});
@@ -636,7 +636,7 @@ PGAS_TEST(phase2_pyramid_octave_rvar_cone_and_cascaded_chain) {
                 TacticalContext{dag, nullptr, x86_t, cpu_hm, tuning}.with_baseline(&seed), seed);
             bool saw_cpu_octave = false;
             for (const ScheduleMove &mv : moves) {
-                if (mv.tactic_name == "SlicePyramidHoist:CpuOctaveLayout") {
+                if (mv.tactic_name == "SchedulePyramid:CpuOctaveLayout") {
                     const FuncScheduleSpec *d1s = mv.candidate.find_func(d1.name());
                     const FuncScheduleSpec *d2s = mv.candidate.find_func(d2.name());
                     if ((d1s && d1s->never_partition_all && !d1s->storage_order.empty() &&
@@ -656,7 +656,7 @@ PGAS_TEST(phase2_pyramid_octave_rvar_cone_and_cascaded_chain) {
                 TacticalContext{dag, nullptr, cuda_t, gpu_hm, tuning}.with_baseline(&seed), seed);
             bool saw_gpu_octave = false;
             for (const ScheduleMove &mv : moves) {
-                if (mv.tactic_name == "SlicePyramidHoist:GpuOctaveSchedule") {
+                if (mv.tactic_name == "SchedulePyramid:GpuOctaveSchedule") {
                     const FuncScheduleSpec *d1s = mv.candidate.find_func(d1.name());
                     const FuncScheduleSpec *d2s = mv.candidate.find_func(d2.name());
                     if ((d1s && d1s->never_partition_all) || (d2s && d2s->never_partition_all)) {
@@ -722,7 +722,7 @@ PGAS_TEST(phase2_pyramid_octave_rvar_cone_and_cascaded_chain) {
             TacticalContext{dag, nullptr, x86_t, cpu_hm, tuning}.with_baseline(&seed), seed);
         bool saw_cascaded_chain = false;
         for (const ScheduleMove &mv : moves) {
-            if (mv.tactic_name == "SubgraphFusionLattice:CascadedChain") {
+            if (mv.tactic_name == "FuseSubgraph:CascadedChain") {
                 const FuncScheduleSpec *s0s = mv.candidate.find_func(s0.name());
                 if (s0s && s0s->placement == PlacementKind::ComputeAt &&
                     s0s->compute_at_func == s1.name() && s0s->memory_type == MemoryType::Stack) {
@@ -731,6 +731,135 @@ PGAS_TEST(phase2_pyramid_octave_rvar_cone_and_cascaded_chain) {
             }
         }
         PGAS_CHECK(saw_cascaded_chain);
+    }
+    return true;
+}
+
+PGAS_TEST(phase3_transpose_scan_sibling_staging_and_warp_scatter) {
+    const Target x86_t = fixed_cpu_target();
+    const Target cuda_t("x86-64-linux-cuda-cuda_capability_80");
+    const HardwareProfile cpu_hw = fixed_cpu_hw();
+    const HardwareProfile gpu_hw = HardwareProfile::probe_for_target(cuda_t, false);
+    const TuningConfig tuning;
+    const HardwareModel cpu_hm = HardwareModel::from_profile(x86_t, cpu_hw, tuning);
+    const HardwareModel gpu_hm = HardwareModel::from_profile(cuda_t, gpu_hw, tuning);
+    const TacticRegistry &reg = TacticRegistry::default_registry();
+
+    // 1. Sequential recurrence -> transpose: CPU double-vectorized strip co-tiling and GPU warp-lane Heap + shared transpose.
+    {
+        Var x("x"), y("y"), c("c");
+        ImageParam in(Float(32), 3, "ts_in");
+        in.set_estimates({{0, 256}, {0, 256}, {0, 3}});
+        Func blur("ts_blur"), tr("ts_tr");
+        blur(x, y, c) = undef<float>();
+        blur(x, 0, c) = in(x, 0, c);
+        RDom ry(1, 255, "ts_ry");
+        blur(x, ry, c) = 0.9f * blur(x, ry - 1, c) + 0.1f * in(x, ry, c);
+        tr(x, y, c) = blur(y, x, c);
+        tr.set_estimates({{0, 256}, {0, 256}, {0, 3}});
+        Pipeline pipe(tr);
+
+        {
+            FuncGraphInfo dag = analyze_func_graph(pipe, x86_t, cpu_hw);
+            ScheduleTree seed = safe_root_schedule(dag, x86_t, cpu_hw);
+            const std::vector<ScheduleMove> moves = reg.propose_moves(
+                TacticalContext{dag, nullptr, x86_t, cpu_hm, tuning}.with_baseline(&seed), seed);
+            bool saw_cpu_ts = false;
+            for (const ScheduleMove &mv : moves) {
+                if (mv.tactic_name == "TuneLoops:TransposeScanTiling") {
+                    const FuncScheduleSpec *bs = mv.candidate.find_func(blur.name());
+                    const FuncScheduleSpec *ts = mv.candidate.find_func(tr.name());
+                    if (bs && ts && bs->placement == PlacementKind::ComputeAt &&
+                        bs->compute_at_func == tr.name() && !ts->stages.empty()) {
+                        int vec_count = 0;
+                        for (const LoopBinding &lb : ts->stages[0].bindings) {
+                            if (lb.annotation == LoopAnnotation::Vectorize) {
+                                ++vec_count;
+                            }
+                        }
+                        if (vec_count >= 2) {
+                            saw_cpu_ts = true;
+                        }
+                    }
+                }
+            }
+            PGAS_CHECK(saw_cpu_ts);
+        }
+        {
+            FuncGraphInfo dag = analyze_func_graph(pipe, cuda_t, gpu_hw);
+            ScheduleTree seed = safe_root_schedule(dag, cuda_t, gpu_hw);
+            const std::vector<ScheduleMove> moves = reg.propose_moves(
+                TacticalContext{dag, nullptr, cuda_t, gpu_hm, tuning}.with_baseline(&seed), seed);
+            bool saw_gpu_ts = false;
+            for (const ScheduleMove &mv : moves) {
+                if (mv.tactic_name == "TuneLoops:TransposeScanTiling") {
+                    const FuncScheduleSpec *bs = mv.candidate.find_func(blur.name());
+                    if (bs && bs->placement == PlacementKind::ComputeAt &&
+                        bs->compute_at_func == tr.name() && bs->memory_type == MemoryType::Heap &&
+                        has_staging(*bs, StagingKind::WrapEdge)) {
+                        saw_gpu_ts = true;
+                    }
+                }
+            }
+            PGAS_CHECK(saw_gpu_ts);
+        }
+    }
+
+    // 2. Compact GPU scatter histogram triggers ParallelizeReduction:WarpLaneScatter.
+    {
+        Var x("x"), b("b");
+        ImageParam img(Int(32), 2, "wl_img");
+        img.set_estimates({{0, 256}, {0, 256}});
+        RDom r(0, 256, 0, 256, "wl_r");
+        Func hist("wl_hist");
+        hist(b) = 0;
+        hist(clamp(img(r.x, r.y), 0, 255)) += 1;
+        hist.set_estimates({{0, 256}});
+        Pipeline pipe(hist);
+
+        FuncGraphInfo dag = analyze_func_graph(pipe, cuda_t, gpu_hw);
+        ScheduleTree seed = safe_root_schedule(dag, cuda_t, gpu_hw);
+        const std::vector<ScheduleMove> moves = reg.propose_moves(
+            TacticalContext{dag, nullptr, cuda_t, gpu_hm, tuning}.with_baseline(&seed), seed);
+        bool saw_warp_scatter = false;
+        for (const ScheduleMove &mv : moves) {
+            if (mv.tactic_name == "ParallelizeReduction:WarpLaneScatter") {
+                const FuncScheduleSpec *hs = mv.candidate.find_func(hist.name());
+                if (hs && hs->stages.size() >= 2 && hs->stages[1].use_atomic) {
+                    saw_warp_scatter = true;
+                }
+            }
+        }
+        PGAS_CHECK(saw_warp_scatter);
+    }
+
+    // 3. Seed-mode MaxRegisters fires on high-register-pressure CUDA root kernels.
+    {
+        Var x("x"), y("y");
+        ImageParam a(Float(32), 2, "mr_a"), b(Float(32), 2, "mr_b");
+        a.set_estimates({{0, 128}, {0, 128}});
+        b.set_estimates({{0, 128}, {0, 128}});
+        RDom k(0, 128, "mr_k");
+        Func c("mr_c");
+        c(x, y) = 0.0f;
+        c(x, y) += a(k, y) * b(x, k);
+        c.set_estimates({{0, 128}, {0, 128}});
+        Pipeline pipe(c);
+
+        FuncGraphInfo dag = analyze_func_graph(pipe, cuda_t, gpu_hw);
+        ScheduleTree seed = safe_root_schedule(dag, cuda_t, gpu_hw);
+        const std::vector<ScheduleMove> moves = reg.propose_moves(
+            TacticalContext{dag, nullptr, cuda_t, gpu_hm, tuning}.with_baseline(&seed), seed);
+        bool saw_max_regs = false;
+        for (const ScheduleMove &mv : moves) {
+            if (mv.tactic_name == "MaxRegisters") {
+                const FuncScheduleSpec *cs = mv.candidate.find_func(c.name());
+                if (cs && cs->gpu_max_registers > 0) {
+                    saw_max_regs = true;
+                }
+            }
+        }
+        PGAS_CHECK(saw_max_regs);
     }
     return true;
 }

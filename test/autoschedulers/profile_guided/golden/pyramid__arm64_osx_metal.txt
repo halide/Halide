@@ -1119,6 +1119,9 @@ EdgeOperandStaging func=pyr_dx_1 hash=0x79cad219c7da41c8 delta=-1e+04 {block=24 
 EdgeOperandStaging func=pyr_dx_2 hash=0xc4193a44c2b419e4 delta=-1e+04 {block=24 inline=6 root=12 thread=24 wrap_edge=1}
 EdgeOperandStaging func=pyr_dx_3 hash=0x48a889a1b86d7ee8 delta=-1e+04 {block=24 inline=6 root=12 thread=24 wrap_edge=1}
 EdgeOperandStaging func=pyr_level_3 hash=0xa4157dbb049814d6 delta=-1e+04 {block=24 inline=6 root=12 thread=24 wrap_edge=1}
+FuseSubgraph func=pyr_level_1 hash=0x36e658303c908c30 delta=-1e+04 {align=1 at=1 block=22 inline=6 mem_GPUShared=1 root=11 thread=24}
+FuseSubgraph func=pyr_level_2 hash=0x7e8a783b6ea57fe3 delta=-1e+04 {align=1 at=1 block=22 inline=6 mem_GPUShared=1 root=11 thread=24}
+FuseSubgraph func=pyr_out hash=0xe1b9d10415e6747f delta=-1e+04 {at=4 block=10 inline=9 mem_GPUShared=4 root=5 thread=18}
 GpuThreadCoarsening func=pyr_dx_1 hash=0xe69d4fc80929df63 delta=-1e+04 {block=24 inline=6 root=12 thread=24 unroll=2}
 GpuThreadCoarsening func=pyr_dx_2 hash=0x6b84d1e6a60ad8ad delta=-1e+04 {block=24 inline=6 root=12 thread=24 unroll=2}
 GpuThreadCoarsening func=pyr_level_1 hash=0xd316ab9796bd26d7 delta=-1e+04 {block=24 inline=6 root=12 thread=24 unroll=2}
@@ -1139,10 +1142,7 @@ GroupMerge func=pyr_ux_1 hash=0x6f8f2ff58fc4f2b3 delta=-7397 {at=1 block=22 inli
 GroupMerge func=pyr_ux_1 hash=0xbe8d50860886c6cd delta=-3699 {block=22 inline=7 root=11 thread=22}
 GroupMerge func=pyr_ux_2 hash=0x19f6e793889943d7 delta=-2801 {block=22 inline=7 root=11 thread=22}
 GroupMerge func=pyr_ux_2 hash=0x30e101b79b94cd36 delta=-5603 {at=1 block=22 inline=6 mem_GPUShared=1 root=11 thread=24}
-SlicePyramidHoist:GpuOctaveSchedule func=pyr_dx_1 hash=0x1e346be8b500c770 delta=-1e+04 {block=24 inline=6 root=12 thread=24 unroll=16}
-SubgraphFusionLattice func=pyr_level_1 hash=0x36e658303c908c30 delta=-1e+04 {align=1 at=1 block=22 inline=6 mem_GPUShared=1 root=11 thread=24}
-SubgraphFusionLattice func=pyr_level_2 hash=0x7e8a783b6ea57fe3 delta=-1e+04 {align=1 at=1 block=22 inline=6 mem_GPUShared=1 root=11 thread=24}
-SubgraphFusionLattice func=pyr_out hash=0xe1b9d10415e6747f delta=-1e+04 {at=4 block=10 inline=9 mem_GPUShared=4 root=5 thread=18}
+SchedulePyramid:GpuOctaveSchedule func=pyr_dx_1 hash=0x1e346be8b500c770 delta=-1e+04 {block=24 inline=6 root=12 thread=24 unroll=16}
 synthetic_bottlenecks=[17,2,3]
 == cegar_registry_raw(roofline_winner) moves=13 ==
 TileAndUnroll func=pyr_dx_1 hash=0x3f9750c3a80886a6 delta=-1e+04 {at=6 block=6 inline=9 lane=1 mem_GPUShared=6 root=3 thread=17}

@@ -68,15 +68,16 @@ std::vector<ScheduleTree> TacticRegistry::propose_candidates(const TacticalConte
 const TacticRegistry &TacticRegistry::default_registry() {
     static const TacticRegistry reg = []() {
         TacticRegistry r;
-        r.register_tactic(make_subgraph_fusion_lattice_tactic());
-        r.register_tactic(make_navigate_placement_tactic(TacticMode::Seed));
-        r.register_tactic(make_split_consumer_cones_tactic(TacticMode::Seed));
-        r.register_tactic(make_slice_pyramid_hoist_tactic());
-        r.register_tactic(make_contraction_micro_kernel_tactic());
+        r.register_tactic(make_fuse_subgraph_tactic());
+        r.register_tactic(make_place_func_tactic(TacticMode::Seed));
+        r.register_tactic(make_split_consumers_tactic(TacticMode::Seed));
+        r.register_tactic(make_schedule_pyramid_tactic());
+        r.register_tactic(make_tile_reduction_tactic());
         r.register_tactic(make_parallelize_reduction_tactic());
         r.register_tactic(make_stage_operand_tactic());
-        r.register_tactic(make_tune_loop_nest_tactic(TacticMode::Seed));
-        r.register_tactic(make_sibling_fusion_tactic());
+        r.register_tactic(make_tune_loops_tactic(TacticMode::Seed));
+        r.register_tactic(make_fuse_siblings_tactic());
+        r.register_tactic(make_tune_execution_tactic(TacticMode::Seed));
         return r;
     }();
     return reg;
@@ -85,13 +86,13 @@ const TacticRegistry &TacticRegistry::default_registry() {
 const TacticRegistry &TacticRegistry::cegar_registry() {
     static const TacticRegistry reg = []() {
         TacticRegistry r;
-        r.register_tactic(make_sibling_fusion_tactic());
-        r.register_tactic(make_guard_synthesis_tactic());
-        r.register_tactic(make_gather_scatter_layout_tactic());
-        r.register_tactic(make_tune_loop_nest_tactic(TacticMode::Cegar));
-        r.register_tactic(make_navigate_placement_tactic(TacticMode::Cegar));
-        r.register_tactic(make_split_consumer_cones_tactic(TacticMode::Cegar));
-        r.register_tactic(make_execution_tuning_tactic());
+        r.register_tactic(make_fuse_siblings_tactic());
+        r.register_tactic(make_specialize_guards_tactic());
+        r.register_tactic(make_reorder_storage_tactic());
+        r.register_tactic(make_tune_loops_tactic(TacticMode::Cegar));
+        r.register_tactic(make_place_func_tactic(TacticMode::Cegar));
+        r.register_tactic(make_split_consumers_tactic(TacticMode::Cegar));
+        r.register_tactic(make_tune_execution_tactic(TacticMode::Cegar));
         return r;
     }();
     return reg;
@@ -100,18 +101,18 @@ const TacticRegistry &TacticRegistry::cegar_registry() {
 const TacticRegistry &TacticRegistry::all_tactics() {
     static const TacticRegistry reg = []() {
         TacticRegistry r;
-        r.register_tactic(make_subgraph_fusion_lattice_tactic());
-        r.register_tactic(make_navigate_placement_tactic(TacticMode::All));
-        r.register_tactic(make_split_consumer_cones_tactic(TacticMode::All));
-        r.register_tactic(make_slice_pyramid_hoist_tactic());
-        r.register_tactic(make_contraction_micro_kernel_tactic());
+        r.register_tactic(make_fuse_subgraph_tactic());
+        r.register_tactic(make_place_func_tactic(TacticMode::All));
+        r.register_tactic(make_split_consumers_tactic(TacticMode::All));
+        r.register_tactic(make_schedule_pyramid_tactic());
+        r.register_tactic(make_tile_reduction_tactic());
         r.register_tactic(make_parallelize_reduction_tactic());
         r.register_tactic(make_stage_operand_tactic());
-        r.register_tactic(make_tune_loop_nest_tactic(TacticMode::All));
-        r.register_tactic(make_sibling_fusion_tactic());
-        r.register_tactic(make_guard_synthesis_tactic());
-        r.register_tactic(make_gather_scatter_layout_tactic());
-        r.register_tactic(make_execution_tuning_tactic());
+        r.register_tactic(make_tune_loops_tactic(TacticMode::All));
+        r.register_tactic(make_fuse_siblings_tactic());
+        r.register_tactic(make_specialize_guards_tactic());
+        r.register_tactic(make_reorder_storage_tactic());
+        r.register_tactic(make_tune_execution_tactic(TacticMode::All));
         return r;
     }();
     return reg;

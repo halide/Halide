@@ -425,12 +425,12 @@ pr_clamped
 CacheBlockTiling func=pr_box hash=0x72d369e0f91332d6 delta=-1e+04 {fuse=1 inline=2 par=4 root=4 unroll=2 vec=4}
 CacheBlockTiling func=pr_norm hash=0xaf40748b7a9684cd delta=-1e+04 {fuse=1 inline=2 par=4 root=4 unroll=2 vec=4}
 CacheBlockTiling func=pr_out hash=0xa00439f3d10f31aa delta=-1e+04 {fuse=1 inline=2 par=4 root=4 unroll=2 vec=4}
+FuseSubgraph func=pr_out hash=0x10e6ea88948541e6 delta=-1e+04 {at=1 inline=2 mem_Stack=1 par=4 root=3 unroll=2 vec=4}
+FuseSubgraph func=pr_out hash=0x46c2df7c5e2605ca delta=-1e+04 {at=1 inline=3 mem_Stack=1 par=3 root=2 unroll=2 vec=3}
 GroupMerge func=pr_box hash=0x1e8b4cede077eefd delta=-4.542e+04 {at=1 hoist=1 inline=2 par=2 root=3 unroll=2 vec=4}
 GroupMerge func=pr_norm hash=0x0b6992ef8ee9dbd5 delta=-2.839e+04 {inline=3 par=3 root=3 unroll=2 vec=3}
 GroupMerge func=pr_total hash=0x931a0e9c368a4e69 delta=-2e+04 {at=1 hoist=1 inline=2 par=4 root=3 unroll=2 vec=4}
 RFactorReduction func=pr_total hash=0xa716e802945db075 delta=-1e+04 {inline=2 par=4 rfactor=1 root=4 unroll=2 vec=4}
-SubgraphFusionLattice func=pr_out hash=0x10e6ea88948541e6 delta=-1e+04 {at=1 inline=2 mem_Stack=1 par=4 root=3 unroll=2 vec=4}
-SubgraphFusionLattice func=pr_out hash=0x46c2df7c5e2605ca delta=-1e+04 {at=1 inline=3 mem_Stack=1 par=3 root=2 unroll=2 vec=3}
 synthetic_bottlenecks=[2,1,3]
 == cegar_registry_raw(roofline_winner) moves=20 ==
 LcaLadderStep func=pr_box hash=0xbe5e107b2aa1092a delta=-1e+04 {at=3 inline=1 mem_Stack=1 par=2 root=2 unroll=2 vec=5}

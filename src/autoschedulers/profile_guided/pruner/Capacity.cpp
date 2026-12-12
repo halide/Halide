@@ -918,7 +918,18 @@ uint64_t compute_root_active_tlb_pages(int root_idx,
                                    pspec->placement == PlacementKind::StoreAtComputeAt);
         if (is_local_buf && plan.by_func.count(p_idx)) {
             const PerFuncFootprint &pfp = plan.by_func.at(p_idx);
-            active_pages = saturating_add_u64(active_pages, ceil_div_u64(pfp.alloc_bytes, page_size_bytes));
+            const bool is_seq_scan = std::any_of(
+                pnode.stages.begin(), pnode.stages.end(),
+                [](const StageAnalysis &sa) { return sa.has_sequential_self_dep; });
+            if (is_seq_scan) {
+                const uint64_t tile_bytes = saturating_mul_u64(
+                    saturating_mul_u64(box.first, box.second), bytes_per_point_u64(pnode));
+                active_pages = saturating_add_u64(
+                    active_pages,
+                    saturating_add_u64(ceil_div_u64(tile_bytes, page_size_bytes), uint64_t{2}));
+            } else {
+                active_pages = saturating_add_u64(active_pages, ceil_div_u64(pfp.alloc_bytes, page_size_bytes));
+            }
         } else {
             const PlanePageSpec in_ps = build_buffer_plane_spec(
                 pnode, pspec, box.first, box.second, /*packed_stride_elems=*/0,

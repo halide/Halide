@@ -295,8 +295,8 @@ sc_blur_x
     .compute_at(sc_out, pg_bx);
 
 == default_registry(analytical_seed) moves=2 ==
+FuseSubgraph func=sc_out hash=0x73fb027ae578f2a9 delta=-1e+04 {align=1 at=1 block=3 inline=4 mem_GPUShared=1 root=1 specialize=1 thread=4 unroll=1}
 GpuThreadCoarsening func=sc_out hash=0x0a9dcf86a20eb8a5 delta=-1e+04 {block=3 inline=5 root=1 specialize=1 thread=2 unroll=2}
-SubgraphFusionLattice func=sc_out hash=0x73fb027ae578f2a9 delta=-1e+04 {align=1 at=1 block=3 inline=4 mem_GPUShared=1 root=1 specialize=1 thread=4 unroll=1}
 synthetic_bottlenecks=[2,5]
 == cegar_registry_raw(roofline_winner) moves=19 ==
 LcaLadderStep func=sc_blur_x hash=0x68cb09f3e63c7aaa delta=-1e+04 {align=1 at=1 block=3 inline=4 root=1 specialize=1 thread=4 unroll=1}

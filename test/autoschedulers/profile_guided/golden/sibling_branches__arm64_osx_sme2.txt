@@ -208,8 +208,8 @@ sib_src
 
 == default_registry(analytical_seed) moves=3 ==
 CacheBlockTiling func=sib_mag hash=0xdf376baeb4ae53ec delta=-1e+04 {fuse=1 inline=4 par=1 root=1 vec=1}
-SubgraphFusionLattice func=sib_mag hash=0x1fc7f23f0a8f1d6e delta=-1e+04 {fold=1 hoist=1 inline=3 par=1 root=1 store_at=1 vec=2}
-SubgraphFusionLattice func=sib_mag hash=0xcf4b28a9c9930268 delta=-1e+04 {at=1 inline=3 par=1 root=1 vec=2}
+FuseSubgraph func=sib_mag hash=0x1fc7f23f0a8f1d6e delta=-1e+04 {fold=1 hoist=1 inline=3 par=1 root=1 store_at=1 vec=2}
+FuseSubgraph func=sib_mag hash=0xcf4b28a9c9930268 delta=-1e+04 {at=1 inline=3 par=1 root=1 vec=2}
 synthetic_bottlenecks=[1,4]
 == cegar_registry_raw(roofline_winner) moves=12 ==
 LcaLadderStep func=sib_src hash=0x20276dc2c3095372 delta=-1e+04 {at=1 inline=3 par=1 root=1 vec=2}

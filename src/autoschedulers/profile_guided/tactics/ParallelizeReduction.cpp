@@ -268,6 +268,95 @@ void propose_atomic_reduction(const TacticalContext &ctx,
     }
 }
 
+// On GPU targets with warp/simdgroup lanes (`supports_gpu_lanes`) and hardware atomics,
+// maps compact scatter histograms (<= 1024 bins, associative/commutative RDom >= 4 * warp)
+// onto warp-lane atomic blocks (`GPUBlock` outer, `GPULane` inner) to avoid block-wide
+// barrier overhead.
+void propose_warp_lane_scatter(const TacticalContext &ctx,
+                               const ScheduleTree &base_tree,
+                               std::vector<ScheduleMove> &out) {
+    if (!ctx.hw_model.caps.is_gpu || !ctx.hw_model.caps.supports_gpu_lanes) {
+        return;
+    }
+    const int warp = ctx.hw_model.caps.warp_width;
+    if (warp < 16) {
+        return;
+    }
+    const double prio = ctx.tuning.tactics.local_rewrite_priority;
+
+    for (const FuncNode &node : ctx.dag.nodes) {
+        if (ctx.target_subgraph_id >= 0 && node.subgraph_id != ctx.target_subgraph_id) {
+            continue;
+        }
+        if (is_extern_func(node) || node.stages.size() < 2 || node.root_bounds.size() > 2) {
+            continue;
+        }
+        int64_t total_bins = 1;
+        for (const DimBound &db : node.root_bounds) {
+            total_bins *= (std::max<int64_t>)(1, db.extent_est);
+        }
+        if (total_bins > 1024) {
+            continue;
+        }
+        const FuncScheduleSpec *orig = base_tree.find_func(node.name);
+        if (!orig || orig->placement != PlacementKind::ComputeRoot ||
+            orig->has_lock(ScheduleLock::Stages) || orig->has_lock(ScheduleLock::SplitFactors)) {
+            continue;
+        }
+        const Type out_t = widest_output_type(node);
+        if (!ctx.hw_model.caps.supports_atomic(out_t)) {
+            continue;
+        }
+        for (const StageAnalysis &sa : node.stages) {
+            if (sa.is_pure || !sa.algebra.scatter.has_value() || sa.rvars.empty() ||
+                sa.has_sequential_self_dep) {
+                continue;
+            }
+            const AssocCheckInfo assoc = check_update_associativity(node, sa.stage_index);
+            if (!assoc.associative || !assoc.commutative || assoc.lhs_self_referential) {
+                continue;
+            }
+            size_t best_ri = sa.rvars.size();
+            int64_t best_ext = 0;
+            for (size_t ri = 0; ri < sa.rvars.size(); ++ri) {
+                if (sa.rvars[ri].extent_est > best_ext) {
+                    best_ext = sa.rvars[ri].extent_est;
+                    best_ri = ri;
+                }
+            }
+            if (best_ri >= sa.rvars.size() || best_ext < static_cast<int64_t>(warp) * 4) {
+                continue;
+            }
+            ScheduleTree cand = base_tree;
+            StageScheduleSpec ust;
+            ust.stage_index = sa.stage_index;
+            ust.use_atomic = true;
+            const std::string &rv = sa.rvars[best_ri].var;
+            ust.splits.push_back({rv, "pg_wl_ro", "pg_wl_ri", warp, TailStrategy::GuardWithIf, true});
+            ust.bindings.push_back({"pg_wl_ri", LoopAnnotation::GPULane, true});
+            ust.bindings.push_back({"pg_wl_ro", LoopAnnotation::GPUBlock, true});
+            ust.reorder_vars = {"pg_wl_ri"};
+            for (size_t ri = 0; ri < sa.rvars.size(); ++ri) {
+                if (ri != best_ri) {
+                    ust.reorder_vars.push_back(sa.rvars[ri].var);
+                }
+            }
+            ust.reorder_vars.push_back("pg_wl_ro");
+            for (const DimBound &db : sa.pure_dims) {
+                ust.reorder_vars.push_back(db.var);
+            }
+            if (tile_and_order_stage(cand, ctx.dag, node.topo_index, std::move(ust)) &&
+                cand.structural_hash() != base_tree.structural_hash()) {
+                emit_move(out, "ParallelizeReduction:WarpLaneScatter", node.name, std::move(cand),
+                          node.subgraph_id, {node.name}, prio,
+                          "mapped compact scatter update stage " + std::to_string(sa.stage_index) +
+                              " onto " + std::to_string(warp) + "-wide warp-lane atomics over " + rv,
+                          ScheduleLock::Stages | ScheduleLock::SplitFactors);
+            }
+        }
+    }
+}
+
 // Unified associative-reduction & scatter parallelizer combining privatization (`SelfWrapRoot`),
 // associative `.rfactor()`, and hardware `.atomic()` decomposition.
 class ParallelizeReductionTactic final : public ScheduleTactic {
@@ -345,6 +434,7 @@ public:
         propose_scatter_privatization(ctx, base_tree, out);
         propose_rfactor_reduction(ctx, base_tree, out);
         propose_atomic_reduction(ctx, base_tree, out);
+        propose_warp_lane_scatter(ctx, base_tree, out);
     }
 };
 

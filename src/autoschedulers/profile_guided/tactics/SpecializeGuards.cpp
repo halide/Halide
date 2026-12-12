@@ -10,10 +10,10 @@ namespace ProfileGuided {
 
 namespace {
 
-class GuardSynthesisTactic final : public ScheduleTactic {
+class SpecializeGuardsTactic final : public ScheduleTactic {
 public:
     std::string_view name() const override {
-        return "SynthesizeGuards";
+        return "SpecializeGuards";
     }
     uint32_t triggers() const override {
         return TacticTrigger::ComputeBound | TacticTrigger::LaunchBound;
@@ -39,7 +39,7 @@ public:
             }
         }
         if (!g_mut.empty()) {
-            emit_move(out, "SynthesizeGuards", first_fn, std::move(guarded), g_sg, std::move(g_mut),
+            emit_move(out, "SpecializeGuards", first_fn, std::move(guarded), g_sg, std::move(g_mut),
                       ctx.tuning.tactics.guard_synthesis_priority,
                       "attached fast-path .specialize() guards for expected runtime extents and strides",
                       ScheduleLock::Stages);
@@ -49,8 +49,8 @@ public:
 
 }  // namespace
 
-std::unique_ptr<ScheduleTactic> make_guard_synthesis_tactic() {
-    return std::make_unique<GuardSynthesisTactic>();
+std::unique_ptr<ScheduleTactic> make_specialize_guards_tactic() {
+    return std::make_unique<SpecializeGuardsTactic>();
 }
 
 }  // namespace ProfileGuided

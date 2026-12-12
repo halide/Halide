@@ -323,11 +323,11 @@ AccumulatorBlocking func=hgemm_prod hash=0xb8f2f45457115ee8 delta=-1e+04 {at=1 i
 AccumulatorBlocking func=hgemm_prod hash=0xbead21f14f324539 delta=-1e+04 {at=1 inline=2 mem_Stack=1 root=1 unroll=4 vec=3}
 CacheBlockTiling func=hgemm_out hash=0x5b884a1225e3f3ae delta=-1e+04 {inline=2 par=1 root=2 vec=3}
 CacheBlockTiling func=hgemm_prod hash=0xf9c42227242942d4 delta=-1e+04 {fuse=1 inline=2 par=1 root=2 vec=3}
+FuseSubgraph func=hgemm_out hash=0x8f4f31f57b26807c delta=-1e+04 {at=1 inline=2 mem_Stack=1 root=1 vec=3}
+FuseSubgraph func=hgemm_out hash=0xfaea92b69091927b delta=-1e+04 {at=1 inline=2 mem_Stack=1 root=1 vec=3}
 GroupMerge func=hgemm_prod hash=0x587906c5b575946c delta=-2.052e+04 {at=1 hoist=1 inline=2 root=1 vec=3}
 RVarSliceStaging func=hgemm_A_im hash=0xaf619ade8ac2e23b delta=-1e+04 {inline=2 par=1 root=2 vec=3 wrap_edge=1}
 RVarSliceStaging func=hgemm_B_im hash=0x45a73792e8125733 delta=-1e+04 {inline=2 par=1 root=2 vec=3 wrap_edge=1}
-SubgraphFusionLattice func=hgemm_out hash=0x8f4f31f57b26807c delta=-1e+04 {at=1 inline=2 mem_Stack=1 root=1 vec=3}
-SubgraphFusionLattice func=hgemm_out hash=0xfaea92b69091927b delta=-1e+04 {at=1 inline=2 mem_Stack=1 root=1 vec=3}
 synthetic_bottlenecks=[2,3]
 == cegar_registry_raw(roofline_winner) moves=9 ==
 TileAndUnroll func=hgemm_out hash=0x1a9fecbab2a5f6af delta=-1e+04 {at=1 hoist=1 inline=2 root=1 vec=3 wrap_edge=1}

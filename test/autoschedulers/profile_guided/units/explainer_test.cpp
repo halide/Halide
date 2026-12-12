@@ -292,7 +292,7 @@ PGAS_TEST(schedule_explainer_supports_tactics_generically) {
     PGAS_CHECK(contains(prov_r, "Tactic RFactorReduction: factored associative reduction over rx by 8x (measured 4.0 ms -> 1.0 ms, 4.0x faster)."));
     PGAS_CHECK(contains(prov_r, "Tactic TileAndUnroll accepted during search (measured 0.8 ms)."));
 
-    // 3. Replayed schedule with no provenance triggers `ContractionMicroKernel::explain_applied`
+    // 3. Replayed schedule with no provenance triggers `TileReduction::explain_applied`
     //    or `diagnose_missed` on a CUDA WMMA fp16 GEMM.
     const Target cuda_sm80("x86-64-linux-cuda-cuda_capability_80");
     const HardwareProfile gpu_hw = HardwareProfile::probe_for_target(cuda_sm80, /*allow_host_probe=*/false);
@@ -313,11 +313,11 @@ PGAS_TEST(schedule_explainer_supports_tactics_generically) {
         fs.func_name = n.name;
         gemm_tree.funcs.push_back(fs);
     }
-    // Without MemoryType::Tile -> ContractionMicroKernel::diagnose_missed fires.
+    // Without MemoryType::Tile -> TileReduction::diagnose_missed fires.
     explain_schedule(gemm_tree, gemm_dag, cuda_sm80, gpu_hw);
     PGAS_CHECK(contains(gemm_tree.find_func(prod.name())->reason, "Check: bilinear contraction matches hardware matrix unit"));
 
-    // With MemoryType::Tile and no provenance -> ContractionMicroKernel::explain_applied fires.
+    // With MemoryType::Tile and no provenance -> TileReduction::explain_applied fires.
     gemm_tree.find_func(prod.name())->memory_type = MemoryType::Tile;
     explain_schedule(gemm_tree, gemm_dag, cuda_sm80, gpu_hw);
     PGAS_CHECK(contains(gemm_tree.find_func(prod.name())->reason, "Mapped bilinear contraction onto hardware matrix tile unit"));

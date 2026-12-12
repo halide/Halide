@@ -345,13 +345,13 @@ AccumulatorBlocking func=igemm_prod hash=0x1ef0e4453bba484e delta=-1e+04 {inline
 AccumulatorBlocking func=igemm_prod hash=0x75332e2dc119d403 delta=-1e+04 {at=1 inline=3 mem_Stack=1 root=1 unroll=4 vec=3}
 AccumulatorBlocking func=igemm_prod hash=0xfbfb7bc7ac5ee9a2 delta=-1e+04 {at=1 inline=3 mem_Stack=1 root=1 unroll=3 vec=3}
 CacheBlockTiling func=igemm_out hash=0x166db28aae808471 delta=-1e+04 {inline=3 par=1 root=2 vec=3}
+FuseSubgraph func=igemm_out hash=0x056e30ff2a29d112 delta=-1e+04 {at=2 inline=2 mem_Stack=2 root=1 vec=4}
+FuseSubgraph func=igemm_out hash=0x0b699321315d402f delta=-1e+04 {at=1 hoist=1 inline=2 mem_Stack=1 root=1 store_at=1 vec=4}
+FuseSubgraph func=igemm_out hash=0x27ba8bc64c7ebfd8 delta=-1e+04 {at=1 inline=3 mem_Stack=1 root=1 vec=3}
+FuseSubgraph func=igemm_out hash=0xd4af46ab08282dbb delta=-1e+04 {at=1 inline=3 mem_Stack=1 root=1 vec=3}
 GroupMerge func=igemm_prod hash=0xf451ef4dba946038 delta=-2.052e+04 {at=1 hoist=1 inline=3 root=1 vec=3}
 RVarSliceStaging func=igemm_A_im hash=0xce06986346a4e8c6 delta=-1e+04 {inline=3 par=1 root=2 vec=3 wrap_edge=1}
 RVarSliceStaging func=igemm_B_im hash=0x4b714797def6f7b4 delta=-1e+04 {inline=3 par=1 root=2 vec=3 wrap_edge=1}
-SubgraphFusionLattice func=igemm_out hash=0x056e30ff2a29d112 delta=-1e+04 {at=2 inline=2 mem_Stack=2 root=1 vec=4}
-SubgraphFusionLattice func=igemm_out hash=0x0b699321315d402f delta=-1e+04 {at=1 hoist=1 inline=2 mem_Stack=1 root=1 store_at=1 vec=4}
-SubgraphFusionLattice func=igemm_out hash=0x27ba8bc64c7ebfd8 delta=-1e+04 {at=1 inline=3 mem_Stack=1 root=1 vec=3}
-SubgraphFusionLattice func=igemm_out hash=0xd4af46ab08282dbb delta=-1e+04 {at=1 inline=3 mem_Stack=1 root=1 vec=3}
 synthetic_bottlenecks=[3,2,4]
 == cegar_registry_raw(roofline_winner) moves=16 ==
 LcaLadderStep func=igemm_Bf hash=0x22dcdffd5ae79c3e delta=-1e+04 {at=2 inline=2 mem_Stack=1 root=1 unroll=1 vec=4}

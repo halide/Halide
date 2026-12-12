@@ -426,11 +426,11 @@ pr_box
 AccumulatorBlocking func=pr_box hash=0x2efd3ea09ee933cf delta=-1e+04 {block=6 inline=3 root=3 thread=6 unroll=4}
 AccumulatorBlocking func=pr_box hash=0xfe3ce22aa89ce5ad delta=-1e+04 {block=6 inline=3 root=3 thread=6 unroll=4}
 AtomicReduction func=pr_total hash=0x4e66d4f815b53e0a delta=-1e+04 {atomic=1 block=7 inline=3 root=3 thread=7}
+FuseSubgraph func=pr_out hash=0x5a569e42bb243298 delta=-1e+04 {at=1 block=6 inline=3 mem_GPUShared=1 root=2 thread=6}
 GpuThreadCoarsening func=pr_box hash=0xf7b6bcc237d680db delta=-1e+04 {block=6 inline=3 root=3 thread=6 unroll=4}
 GpuThreadCoarsening func=pr_out hash=0xb7a563c4827402aa delta=-1e+04 {block=6 inline=3 root=3 thread=6 unroll=2}
 RFactorReduction func=pr_total hash=0x2123c86c5f831c7c delta=-1e+04 {block=6 inline=3 rfactor=1 root=3 thread=6}
 RFactorReduction func=pr_total hash=0x64e23eef535cfcf8 delta=-1e+04 {block=6 inline=3 rfactor=1 root=3 thread=6}
-SubgraphFusionLattice func=pr_out hash=0x5a569e42bb243298 delta=-1e+04 {at=1 block=6 inline=3 mem_GPUShared=1 root=2 thread=6}
 synthetic_bottlenecks=[2,5,4]
 == cegar_registry_raw(roofline_winner) moves=10 ==
 RootParallelFuse func=pr_total hash=0x075efbce73a4a496 delta=-1e+04 {at=1 atomic=1 block=7 inline=3 lane=1 mem_GPUShared=1 root=2 thread=6}
