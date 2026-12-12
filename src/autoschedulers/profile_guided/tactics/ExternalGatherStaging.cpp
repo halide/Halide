@@ -84,12 +84,21 @@ public:
                     continue;
                 }
                 std::string anchor_var;
-                for (int k = static_cast<int>(sim.inner_to_outer.size()) - 1; k >= 0; --k) {
-                    const auto a = sim.inner_to_outer[static_cast<size_t>(k)].annotation;
-                    if ((is_gpu && a == LoopAnnotation::GPUBlock) ||
-                        (!is_gpu && a == LoopAnnotation::Parallel)) {
-                        anchor_var = sim.inner_to_outer[static_cast<size_t>(k)].var;
-                        break;
+                if (is_gpu) {
+                    // Pick the innermost `GPUBlock` loop so the staged buffer is never scheduled
+                    // in between GPU block loops (forbidden by Halide).
+                    for (const SimulatedLoop &sl : sim.inner_to_outer) {
+                        if (sl.annotation == LoopAnnotation::GPUBlock) {
+                            anchor_var = sl.var;
+                            break;
+                        }
+                    }
+                } else {
+                    for (int k = static_cast<int>(sim.inner_to_outer.size()) - 1; k >= 0; --k) {
+                        if (sim.inner_to_outer[static_cast<size_t>(k)].annotation == LoopAnnotation::Parallel) {
+                            anchor_var = sim.inner_to_outer[static_cast<size_t>(k)].var;
+                            break;
+                        }
                     }
                 }
                 if (anchor_var.empty()) {

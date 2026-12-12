@@ -2,6 +2,7 @@
 
 #include "analysis/Dataflow.h"
 #include "schedule/State.h"
+#include "synthesis/Storage.h"
 #include "util/Format.h"
 
 #include <algorithm>
@@ -35,7 +36,7 @@ public:
         const uint64_t stack_budget = tier_budget_bytes(ctx, MemoryTierId::CPUStack);
         const uint64_t l2_budget = tier_budget_bytes(ctx, MemoryTierId::L2);
         const uint64_t shared_budget = tier_budget_bytes(ctx, MemoryTierId::GPUShared);
-        const uint64_t tier_budget = is_gpu ? (shared_budget / 2) : l2_budget;
+        const uint64_t tier_budget = is_gpu ? shared_budget : l2_budget;
         const double prio = ctx.tuning.tactics.local_rewrite_priority;
 
         int emitted = 0;
@@ -43,7 +44,7 @@ public:
             if (emitted >= ctx.tuning.tactics.rvar_slice_max_producers) {
                 break;
             }
-            if (pnode.is_output || is_extern_func(pnode) || pnode.consumers.size() != 1) {
+            if (pnode.is_output || is_extern_func(pnode) || pnode.consumers.empty()) {
                 continue;
             }
             const FuncScheduleSpec *pspec = base_tree.find_func(pnode.name);
@@ -58,23 +59,52 @@ public:
                 continue;
             }
 
-            const FuncNode *cnode = ctx.dag.find_node(pnode.consumers[0]);
-            const FuncScheduleSpec *cspec = cnode ? base_tree.find_func(cnode->name) : nullptr;
-            if (!cnode || !cspec || cspec->placement == PlacementKind::ComputeInline) {
+            // Follow through inlined intermediates (e.g. `sum_2 -> blur_d -> w -> nlm_sum`)
+            // to find a single realized consumer stage.
+            const auto read_sites = collect_effective_read_sites(ctx.dag, base_tree, pnode.topo_index);
+            int target_cidx = -1;
+            int target_stage = -1;
+            for (const auto &[c_idx, c_st] : read_sites) {
+                if (target_cidx < 0) {
+                    target_cidx = c_idx;
+                } else if (target_cidx != c_idx) {
+                    target_cidx = -1;
+                    break;
+                }
+                if (c_st >= 1 && target_stage < 0) {
+                    target_stage = c_st;
+                }
+            }
+            if (target_cidx < 0 || static_cast<size_t>(target_cidx) >= ctx.dag.nodes.size()) {
+                continue;
+            }
+            const FuncNode *cnode = &ctx.dag.nodes[static_cast<size_t>(target_cidx)];
+            const FuncScheduleSpec *cspec = base_tree.find_func(cnode->name);
+            if (!cspec || cspec->placement == PlacementKind::ComputeInline) {
                 continue;
             }
 
-            // Require an update stage on `cnode` that binds an RVar to one of `pnode`'s dims.
-            int target_stage = -1;
+            // Confirm an update stage on `cnode` has an RVar indexing `pnode` (directly or
+            // transitively through inlined helpers).
+            bool direct_rvar_edge = false;
             for (const EdgeFootprint &ef : cnode->incoming_edges) {
                 if (ef.producer_name == pnode.name && ef.consumer_stage >= 1 &&
                     ef.binds_rvar_to_pure_dim) {
                     target_stage = ef.consumer_stage;
+                    direct_rvar_edge = true;
                     break;
                 }
             }
             if (target_stage < 1) {
                 continue;
+            }
+            if (!direct_rvar_edge) {
+                // Only accept indirect edges when `cnode`'s update stage actually reduces over an RVar
+                // that shrinks `pnode`'s footprint.
+                const StageAnalysis *csa = find_stage_analysis(*cnode, target_stage);
+                if (!csa || csa->rvars.empty()) {
+                    continue;
+                }
             }
             const StageScheduleSpec *cst = find_stage_spec(*cspec, target_stage);
             if (cst == nullptr) {
@@ -106,11 +136,32 @@ public:
             if (!lfp.has_value()) {
                 continue;
             }
+            // When `cnode` itself is nested (`ComputeAt` with `bound_extents`, e.g. block-register
+            // `pw_conv` inside `output.pg_bx`), clamp `c_box` to its active tile extents so the
+            // producer slice size reflects the per-block tile rather than the full image.
+            std::vector<int64_t> c_box = lfp->pure_box;
+            if (cspec->placement == PlacementKind::ComputeAt && !cspec->bound_extents.empty()) {
+                for (size_t d = 0; d < cnode->root_bounds.size() && d < c_box.size(); ++d) {
+                    for (const BoundExtentSpec &be : cspec->bound_extents) {
+                        if (be.dim_var == cnode->root_bounds[d].var && be.extent >= 1) {
+                            c_box[d] = (std::min)(c_box[d], static_cast<int64_t>(be.extent));
+                            break;
+                        }
+                    }
+                }
+            }
             const std::vector<int64_t> pbox = compute_exact_producer_box_extents(
-                ctx.dag, pnode, *cnode, lfp->pure_box, &lfp->rvar_slices);
+                ctx.dag, pnode, *cnode, c_box, &lfp->rvar_slices);
             const uint64_t slice_bytes = compute_box_bytes(pnode, pbox);
             if (slice_bytes == 0 || slice_bytes > tier_budget) {
                 continue;
+            }
+            if (!direct_rvar_edge) {
+                const uint64_t full_bytes = compute_box_bytes(
+                    pnode, compute_exact_producer_box_extents(ctx.dag, pnode, *cnode, c_box));
+                if (slice_bytes >= full_bytes) {
+                    continue;
+                }
             }
 
             const MemoryType mem = is_gpu ?
@@ -128,14 +179,40 @@ public:
                 wrap.compute_at_var = rvar_loop;
                 wrap.memory_type = mem;
                 wrap.vec_lanes = is_gpu ? 1 : natural_vector_lanes(pnode, ctx.hw_model.raw_profile);
-                wrap.bx = ctx.tuning.tactics.shared_merge_block_x;
-                wrap.by = ctx.tuning.tactics.shared_merge_block_y;
+                if (is_gpu) {
+                    GPUCandidateConfig fb;
+                    fb.bx = ctx.tuning.tactics.shared_merge_block_x;
+                    fb.by = ctx.tuning.tactics.shared_merge_block_y;
+                    const auto [hbx, hby] = extract_effective_gpu_threads(*cspec, fb);
+                    const int64_t e0 = !pbox.empty() ? pbox[0] : 1;
+                    adapt_gpu_shared_in_threads(
+                        pnode, ctx.target, ctx.hw_model.raw_profile, e0, hbx, hby,
+                        wrap.bx, wrap.by, wrap.vec_lanes);
+                    wrap.align_modulus = compute_coprime_stride_modulus(
+                        pnode, pbox, /*is_gpu_shared=*/true, wrap.vec_lanes,
+                        ctx.hw_model.raw_profile, ctx.tuning.grammar);
+                    if (ctx.tuning.grammar.enable_gpu_shared_async &&
+                        !ctx.hw_model.caps.async_copy_units.empty()) {
+                        GPUCandidateConfig ag;
+                        ag.use_async_shared_copy = true;
+                        try_upgrade_to_gpu_shared_async(
+                            pnode, *cnode, pspec->placement, pbox, ctx.target, ag,
+                            ctx.tuning.grammar, wrap);
+                    }
+                } else {
+                    wrap.bx = ctx.tuning.tactics.shared_merge_block_x;
+                    wrap.by = ctx.tuning.tactics.shared_merge_block_y;
+                }
                 wrap.est_bytes = slice_bytes;
+                const bool is_async = (wrap.memory_type == MemoryType::GPUSharedAsync);
                 if (wrap_stage_edge(cand, ctx.dag, pnode.topo_index, std::move(wrap))) {
                     emit_move(out, std::string(name()), pnode.name, std::move(cand),
                               cnode->subgraph_id, {pnode.name, cnode->name}, prio,
                               "staged " + format_bytes(static_cast<double>(slice_bytes)) +
-                                  " RVar input panel in " + (is_gpu ? std::string("GPUShared") : std::string("Stack")) +
+                                  " RVar input panel in " +
+                                  (is_async ? std::string("GPUSharedAsync") :
+                                   is_gpu   ? std::string("GPUShared") :
+                                              std::string("Stack")) +
                                   " at " + cnode->name + "." + rvar_loop,
                               ScheduleLock::Placement | ScheduleLock::Storage);
                     ++emitted;
@@ -144,14 +221,16 @@ public:
                                          mem, /*hoist_storage=*/false)) {
                 FuncScheduleSpec *fs = cand.find_func(pnode.name);
                 if (fs != nullptr) {
+                    fs->bound_extents.clear();
                     const std::vector<std::string> p_args = get_pure_storage_args(pnode);
-                    if (!p_args.empty() && !pbox.empty() && !pnode.root_bounds.empty() &&
-                        pbox[0] < pnode.root_bounds[0].extent_est &&
-                        pbox[0] <= ctx.tuning.tactics.rvar_slice_max_bound_extent) {
-                        fs->bound_extents.push_back(BoundExtentSpec{p_args[0], static_cast<int>(pbox[0])});
+                    for (size_t d = 0; d < p_args.size() && d < pbox.size() && d < pnode.root_bounds.size(); ++d) {
+                        if (pbox[d] >= 1 && pbox[d] < pnode.root_bounds[d].extent_est &&
+                            pbox[d] <= ctx.tuning.tactics.rvar_slice_max_bound_extent) {
+                            fs->bound_extents.push_back(BoundExtentSpec{p_args[d], static_cast<int>(pbox[d])});
+                        }
                     }
                     if (is_gpu) {
-                        retile_attached_gpu_shared(*fs, pnode, ctx, pbox);
+                        retile_attached_gpu_shared(*fs, pnode, ctx, pbox, cspec);
                     } else {
                         retile_attached(*fs, pnode, ctx, DominanceLatticeLevel::OuterTileComputeAt);
                     }

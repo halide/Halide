@@ -2,6 +2,7 @@
 
 #include "analysis/Dataflow.h"
 #include "schedule/State.h"
+#include "synthesis/Storage.h"
 #include "util/Format.h"
 
 #include <string>
@@ -14,8 +15,9 @@ namespace ProfileGuided {
 
 namespace {
 
-// Stages reused `ComputeRoot` operand tiles locally via `.in()` (`WrapEdge`) into `Stack` (CPU)
-// or `GPUShared` (GPU) when the per-tile box fits within the target memory tier budget.
+// Stages reused `ComputeRoot` (or GPU raw-input wrapper) operand tiles locally via `.in()`
+// (`WrapEdge`) into `Stack` (CPU) or `GPUShared`/`GPUSharedAsync` (GPU) when the per-tile box
+// fits within the target memory tier budget.
 class EdgeOperandStagingTactic final : public ScheduleTactic {
 public:
     std::string_view name() const override {
@@ -42,7 +44,9 @@ public:
                 continue;
             }
             const FuncScheduleSpec *pspec = base_tree.find_func(pnode.name);
-            if (!pspec || pspec->placement != PlacementKind::ComputeRoot ||
+            const bool is_gpu_raw_wrap = is_gpu && pnode.is_wrapper && pnode.producers.empty();
+            if (!pspec ||
+                (pspec->placement != PlacementKind::ComputeRoot && !is_gpu_raw_wrap) ||
                 pspec->has_lock(ScheduleLock::Placement) || has_staging(*pspec, StagingKind::WrapEdge)) {
                 continue;
             }
@@ -51,8 +55,26 @@ public:
                 continue;
             }
             const FuncScheduleSpec *cspec = base_tree.find_func(cnode->name);
-            if (cspec == nullptr || cspec->placement != PlacementKind::ComputeRoot || cspec->stages.empty()) {
+            if (cspec == nullptr || cspec->stages.empty()) {
                 continue;
+            }
+            // On GPU, a raw-input operand read by a `ComputeAt(..., Register)` stage (e.g.
+            // `filt`/`in_act` read by `conv` nested in `relu.pg_tx`) stages at the enclosing
+            // `ComputeRoot` host's `GPUBlock` loop.
+            const FuncNode *anchor_node = cnode;
+            const FuncScheduleSpec *anchor_spec = cspec;
+            if (cspec->placement != PlacementKind::ComputeRoot) {
+                if (!is_gpu_raw_wrap || cspec->placement != PlacementKind::ComputeAt ||
+                    cspec->compute_at_func.empty()) {
+                    continue;
+                }
+                anchor_node = ctx.dag.find_node(cspec->compute_at_func);
+                anchor_spec = anchor_node ? base_tree.find_func(anchor_node->name) : nullptr;
+                if (!anchor_node || !anchor_spec ||
+                    anchor_spec->placement != PlacementKind::ComputeRoot ||
+                    anchor_spec->stages.empty()) {
+                    continue;
+                }
             }
 
             bool has_reuse = false;
@@ -74,12 +96,12 @@ public:
             if (!has_reuse || reading_stages.size() != 1) {
                 continue;
             }
-            const int read_stage = *reading_stages.begin();
-            const StageScheduleSpec *read_st = find_stage_spec(*cspec, read_stage);
+            const int read_stage = (anchor_node == cnode) ? *reading_stages.begin() : 0;
+            const StageScheduleSpec *read_st = find_stage_spec(*anchor_spec, read_stage);
             if (read_st == nullptr) {
                 continue;
             }
-            const SimulatedStage sim = simulate_stage_loops(*cnode, ctx.trace, *read_st);
+            const SimulatedStage sim = simulate_stage_loops(*anchor_node, ctx.trace, *read_st);
             if (!sim.valid || sim.inner_to_outer.empty()) {
                 continue;
             }
@@ -117,14 +139,18 @@ public:
                 continue;
             }
             const std::string at_var = (!is_gpu && !inner_var.empty()) ? inner_var : outer_var;
-            const auto loop_fp = compute_loop_footprint(*cnode, ctx.trace, *read_st, at_var);
+            const auto loop_fp = compute_loop_footprint(*anchor_node, ctx.trace, *read_st, at_var);
             if (!loop_fp.has_value()) {
                 continue;
             }
             const std::vector<int64_t> pbox =
-                compute_exact_producer_box_extents(ctx.dag, pnode, *cnode, loop_fp->pure_box);
+                compute_exact_producer_box_extents(ctx.dag, pnode, *anchor_node, loop_fp->pure_box);
             const uint64_t box_bytes = compute_box_bytes(pnode, pbox);
-            const uint64_t cap = is_gpu ? (shared_budget / 2) : stack_budget;
+            const uint64_t hw_shared =
+                ctx.hw_model.raw_profile.gpu.threadgroup_memory_bytes > 0 ?
+                    ctx.hw_model.raw_profile.gpu.threadgroup_memory_bytes :
+                    shared_budget;
+            const uint64_t cap = is_gpu ? hw_shared : stack_budget;
             if (box_bytes == 0 || box_bytes > cap) {
                 continue;
             }
@@ -132,22 +158,48 @@ public:
             StagingSpec wrap;
             wrap.kind = StagingKind::WrapEdge;
             wrap.consumer_funcs = {cnode->name};
-            wrap.anchor_func = cnode->name;
+            wrap.anchor_func = anchor_node->name;
             wrap.compute_at_var = at_var;
             wrap.memory_type = is_gpu ? MemoryType::GPUShared : MemoryType::Stack;
             wrap.hoist_storage = false;
             wrap.vec_lanes = is_gpu ? 1 : natural_vector_lanes(pnode, ctx.hw_model.raw_profile);
-            wrap.bx = ctx.tuning.tactics.shared_merge_block_x;
-            wrap.by = ctx.tuning.tactics.shared_merge_block_y;
+            if (is_gpu) {
+                GPUCandidateConfig fb;
+                fb.bx = ctx.tuning.tactics.shared_merge_block_x;
+                fb.by = ctx.tuning.tactics.shared_merge_block_y;
+                const auto [hbx, hby] = extract_effective_gpu_threads(*anchor_spec, fb);
+                const int64_t e0 = !pbox.empty() ? pbox[0] : 1;
+                adapt_gpu_shared_in_threads(
+                    pnode, ctx.target, ctx.hw_model.raw_profile, e0, hbx, hby,
+                    wrap.bx, wrap.by, wrap.vec_lanes);
+                wrap.align_modulus = compute_coprime_stride_modulus(
+                    pnode, pbox, /*is_gpu_shared=*/true, wrap.vec_lanes,
+                    ctx.hw_model.raw_profile, ctx.tuning.grammar);
+                if (ctx.tuning.grammar.enable_gpu_shared_async &&
+                    !ctx.hw_model.caps.async_copy_units.empty()) {
+                    GPUCandidateConfig ag;
+                    ag.use_async_shared_copy = true;
+                    try_upgrade_to_gpu_shared_async(
+                        pnode, *anchor_node, pspec->placement, pbox, ctx.target, ag,
+                        ctx.tuning.grammar, wrap);
+                }
+            } else {
+                wrap.bx = ctx.tuning.tactics.shared_merge_block_x;
+                wrap.by = ctx.tuning.tactics.shared_merge_block_y;
+            }
             wrap.est_bytes = box_bytes;
+            const bool is_async = (wrap.memory_type == MemoryType::GPUSharedAsync);
 
             ScheduleTree cand = base_tree;
             if (wrap_stage_edge(cand, ctx.dag, pnode.topo_index, std::move(wrap))) {
                 emit_move(out, std::string(name()), pnode.name, std::move(cand),
                           cnode->subgraph_id, {pnode.name, cnode->name}, prio,
                           "staged reused " + format_bytes(static_cast<double>(box_bytes)) +
-                              " operand tile in " + (is_gpu ? std::string("GPUShared") : std::string("Stack")) +
-                              " via .in(" + cnode->name + ") at " + cnode->name + "." + at_var,
+                              " operand tile in " +
+                              (is_async ? std::string("GPUSharedAsync") :
+                               is_gpu   ? std::string("GPUShared") :
+                                          std::string("Stack")) +
+                              " via .in(" + cnode->name + ") at " + anchor_node->name + "." + at_var,
                           ScheduleLock::Placement | ScheduleLock::Storage);
                 ++staged_count;
             }

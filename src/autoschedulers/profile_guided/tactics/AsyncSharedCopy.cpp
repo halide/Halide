@@ -1,9 +1,14 @@
 #include "tactics/TacticHelpers.h"
 
 #include "analysis/Dataflow.h"
+#include "synthesis/Storage.h"
 
 #include <algorithm>
+#include <map>
+#include <set>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace Halide {
 namespace Internal {
@@ -18,7 +23,8 @@ bool wrap_edge_supports_async_copy(const FuncNode &node,
                                    const StagingSpec &vn,
                                    const HardwareCapabilities &caps) {
     if (vn.kind != StagingKind::WrapEdge || vn.memory_type != MemoryType::GPUShared ||
-        caps.async_copy_units.empty()) {
+        caps.async_copy_units.empty() || node.num_tuple_elements != 1 ||
+        node.has_boundary_clamp_select || is_extern_func(node)) {
         return false;
     }
     const bool is_identity_img =
@@ -29,9 +35,11 @@ bool wrap_edge_supports_async_copy(const FuncNode &node,
     const int elem_bytes = (std::max)(1, widest_output_type(node).bytes());
     const int64_t ext0 = !node.root_bounds.empty() ? node.root_bounds[0].extent_est : 0;
     const bool anchor_const =
-        anchor != nullptr && !anchor->root_bounds.empty() && anchor->root_bounds[0].is_constant;
+        (anchor != nullptr && !anchor->root_bounds.empty() && anchor->root_bounds[0].is_constant) ||
+        (!node.root_bounds.empty() && node.root_bounds[0].is_constant);
     for (const AsyncCopySpec &spec : caps.async_copy_units) {
-        if (spec.can_transfer_vector(elem_bytes, (std::max)(1, vn.vec_lanes), ext0, vn.bx, anchor_const)) {
+        if (spec.can_transfer_vector(elem_bytes, (std::max)(1, vn.vec_lanes), ext0, vn.bx, anchor_const) ||
+            spec.can_transfer_scalar(elem_bytes)) {
             return true;
         }
     }
@@ -87,6 +95,12 @@ public:
             return;
         }
         const double prio = ctx.tuning.tactics.local_rewrite_priority;
+        GPUCandidateConfig async_gcfg;
+        async_gcfg.use_async_shared_copy = true;
+
+        // Group eligible `GPUShared` `WrapEdge` panels by `(anchor_func, compute_at_var)` so
+        // multi-operand contractions (e.g. A.in() + B.in() in GEMM) upgrade together in one step.
+        std::map<std::pair<std::string, std::string>, std::vector<std::pair<int, size_t>>> by_anchor;
         for (const FuncNode &node : ctx.dag.nodes) {
             const FuncScheduleSpec *orig = base_tree.find_func(node.name);
             if (!orig || orig->stagings.empty() || orig->has_lock(ScheduleLock::Storage)) {
@@ -95,19 +109,41 @@ public:
             for (size_t si = 0; si < orig->stagings.size(); ++si) {
                 const StagingSpec &vn = orig->stagings[si];
                 const FuncNode *anchor = ctx.dag.find_node(vn.effective_anchor_func());
-                if (!wrap_edge_supports_async_copy(node, anchor, vn, ctx.hw_model.caps)) {
+                if (!anchor || !wrap_edge_supports_async_copy(node, anchor, vn, ctx.hw_model.caps)) {
                     continue;
                 }
-                ScheduleTree cand = base_tree;
+                by_anchor[{anchor->name, vn.compute_at_var}].emplace_back(node.topo_index, si);
+            }
+        }
+        for (const auto &[key, items] : by_anchor) {
+            const FuncNode *anchor = ctx.dag.find_node(key.first);
+            if (!anchor || items.empty()) {
+                continue;
+            }
+            ScheduleTree cand = base_tree;
+            std::set<std::string> mutated;
+            for (const auto &[idx, si] : items) {
+                const FuncNode &node = ctx.dag.nodes[static_cast<size_t>(idx)];
                 FuncScheduleSpec *fs = cand.find_func(node.name);
                 if (fs == nullptr || si >= fs->stagings.size()) {
                     continue;
                 }
-                fs->stagings[si].memory_type = MemoryType::GPUSharedAsync;
-                emit_move(out, std::string(name()), node.name, std::move(cand),
-                          node.subgraph_id, {node.name}, prio,
-                          "upgraded GPUShared .in() panel at " + vn.effective_anchor_func() + "." +
-                              vn.compute_at_var + " to GPUSharedAsync (cp.async)",
+                std::vector<int64_t> box_est;
+                for (const DimBound &db : node.root_bounds) {
+                    box_est.push_back(db.extent_est);
+                }
+                try_upgrade_to_gpu_shared_async(
+                    node, *anchor, fs->placement, box_est, ctx.target, async_gcfg,
+                    ctx.tuning.grammar, fs->stagings[si]);
+                if (fs->stagings[si].memory_type == MemoryType::GPUSharedAsync) {
+                    mutated.insert(node.name);
+                }
+            }
+            if (!mutated.empty()) {
+                emit_move(out, std::string(name()), anchor->name, std::move(cand),
+                          anchor->subgraph_id, std::move(mutated), prio,
+                          "upgraded GPUShared .in() panel(s) at " + key.first + "." + key.second +
+                              " to GPUSharedAsync (cp.async)",
                           ScheduleLock::Storage);
             }
         }

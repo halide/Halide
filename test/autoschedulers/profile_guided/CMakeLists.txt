@@ -203,5 +203,8 @@ target_compile_definitions(
     PGAS_SOURCE_DIR="${Halide_SOURCE_DIR}/src/autoschedulers/profile_guided"
 )
 target_link_libraries(profile_guided_test_schedule_roundtrip PRIVATE pgas_worker_core pgas_core)
+if (MSVC)
+    target_compile_options(profile_guided_test_schedule_roundtrip PRIVATE /bigobj)
+endif ()
 
 add_halide_test(profile_guided_test_schedule_roundtrip GROUPS profile_guided autoschedulers_cpu)

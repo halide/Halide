@@ -99,6 +99,19 @@ bool should_inline_in_lattice(const FuncGraphInfo &dag,
     if (any_outgoing_edge_has_gather(dag, node)) {
         return false;
     }
+    // Preserve transpose stages that read from a sequential recurrence (e.g. `blur -> transpose`
+    // in `iir_blur`) so the recurrence can fuse into the transpose's parallel strips instead of
+    // leaving a full-image strided root buffer.
+    if (!hw_model.caps.is_gpu &&
+        any_stage(node, [](const StageAnalysis &sa) { return sa.has_transposed_access; })) {
+        for (const std::string &pname : node.producers) {
+            if (const FuncNode *pnode = dag.find_node(pname);
+                pnode != nullptr &&
+                any_stage(*pnode, [](const StageAnalysis &sa) { return sa.has_sequential_self_dep; })) {
+                return false;
+            }
+        }
+    }
     // Avoid inlining a stage that performs an incoming data-dependent gather (e.g. a LUT lookup
     // like `equalize(x, y) = cdf(...)`) into a higher-rank broadcast consumer (`output(x, y, c)`),
     // which would repeat the indirect gather across every broadcast slice.
@@ -128,6 +141,55 @@ bool should_inline_in_lattice(const FuncGraphInfo &dag,
     }
     const int64_t stencil_area =
         max_outgoing_stencil_span(dag, node, 0) * max_outgoing_stencil_span(dag, node, 1);
+    // Avoid transitive multi-tap stencil or upsample inlining (`s1 -> s2 -> s3`, e.g. separable
+    // `unsharp_y -> unsharp` in `camera_pipe` or multi-octave `upsampled_k` in `interpolate`),
+    // which multiplies work and explodes IR/NVPTX compile time exponentially.
+    const bool is_multi_tap_or_resample =
+        (stencil_area >= 3) ||
+        std::any_of(node.consumers.begin(), node.consumers.end(), [&](const std::string &cname) {
+            const FuncNode *cn = dag.find_node(cname);
+            if (!cn) return false;
+            for (const EdgeFootprint &ef : cn->incoming_edges) {
+                if (ef.producer_name == node.name && (ef.is_upsample || ef.is_downsample)) {
+                    return true;
+                }
+            }
+            return false;
+        });
+    if (is_multi_tap_or_resample) {
+        for (const std::string &cname : node.consumers) {
+            const FuncNode *cn = dag.find_node(cname);
+            if (!cn) continue;
+            const FuncScheduleSpec *cs = cand.find_func(cname);
+            const bool cons_inlined = (cs != nullptr && cs->placement == PlacementKind::ComputeInline);
+            const int64_t cons_area =
+                max_outgoing_stencil_span(dag, *cn, 0) * max_outgoing_stencil_span(dag, *cn, 1);
+            bool cons_resamples = false;
+            for (const std::string &gcname : cn->consumers) {
+                if (const FuncNode *gcn = dag.find_node(gcname)) {
+                    for (const EdgeFootprint &ef : gcn->incoming_edges) {
+                        if (ef.producer_name == cn->name && (ef.is_upsample || ef.is_downsample)) {
+                            cons_resamples = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (cons_area >= 2 || cons_resamples) {
+                return false;
+            }
+        }
+    }
+    // Inline pure single-consumer helpers feeding an unrolled mux-RVar update stage (e.g.
+    // `layer_muxed -> blended` in `compositing`) so Halide constant-folds the `mux()` away.
+    if (num_func_stages(node) == 1 && node.consumers.size() == 1 &&
+        alu <= gtune.max_inlined_ast_ops) {
+        if (const FuncNode *cn = dag.find_node(node.consumers[0]);
+            cn != nullptr &&
+            any_stage(*cn, [](const StageAnalysis &sa) { return sa.rvar_mux_branch_factor >= 2; })) {
+            return true;
+        }
+    }
     if (preserve_gpu_hubs && hw_model.caps.is_gpu && node.consumers.size() >= 2 &&
         (stencil_area > 1 ||
          (read_sites.size() == 1 && alu >= ttune.gpu_inline_small_alu_ops / 2))) {
@@ -233,6 +295,25 @@ bool sweep_subgraph_lattice(const TacticalContext &ctx,
             continue;
         }
 
+        // Keep transpose stages reading a sequential recurrence at `ComputeRoot` on CPU so the
+        // recurrence (`blur`) can fuse into the transpose's parallel L2-resident strips instead
+        // of writing a full-image root buffer with cache-aliasing row stride.
+        if (!is_gpu &&
+            any_stage(node, [](const StageAnalysis &sa) { return sa.has_transposed_access; })) {
+            bool has_seq_producer = false;
+            for (const std::string &pname : node.producers) {
+                if (const FuncNode *pnode = ctx.dag.find_node(pname);
+                    pnode != nullptr &&
+                    any_stage(*pnode, [](const StageAnalysis &sa) { return sa.has_sequential_self_dep; })) {
+                    has_seq_producer = true;
+                    break;
+                }
+            }
+            if (has_seq_producer) {
+                continue;
+            }
+        }
+
         const bool only_direct_sink = (read_sites.size() == 1 && read_sites[0].first == sink_idx);
         const bool is_shared_hub =
             (static_cast<int>(node.consumers.size()) >= ttune.shared_hub_min_consumers ||
@@ -290,8 +371,9 @@ bool sweep_subgraph_lattice(const TacticalContext &ctx,
             can_inline_func(node) && num_func_stages(node) == 1 && node.consumers.size() == 1 &&
             !any_outgoing_edge_has_gather(ctx.dag, node) && !has_inc_gather &&
             total_node_alu_ops(node) <= ctx.tuning.grammar.max_inlined_ast_ops) {
+            const int64_t sx = max_outgoing_stencil_span(ctx.dag, node, 0);
             const int64_t sy = max_outgoing_stencil_span(ctx.dag, node, 1);
-            if (sy <= 2 || node.consumers[0] != ctx.dag.nodes[static_cast<size_t>(sg.func_indices.back())].name) {
+            if (sx <= 1 && sy <= 1) {
                 if (spec.placement != PlacementKind::ComputeInline && inline_func(cand, ctx.dag, idx)) {
                     changed = true;
                 }
@@ -475,7 +557,8 @@ bool sweep_subgraph_lattice(const TacticalContext &ctx,
                             req_span_y = (std::max)(req_span_y, ybox[1]);
                         }
                     }
-                    // Also check direct transitive footprint through inlined consumers to host.
+                    // Also check direct transitive footprint to host so long chains cut before
+                    // warm-up halo rows overwhelm narrow parallel strips.
                     const std::vector<int64_t> hybox =
                         compute_exact_producer_box_extents(ctx.dag, node, hnode, inner_fp->pure_box);
                     if (hybox.size() >= 2) {
@@ -492,12 +575,62 @@ bool sweep_subgraph_lattice(const TacticalContext &ctx,
                         fold_f = 0;
                     }
                 }
-                if (active_l2[static_cast<size_t>(common_host)] + pbox_bytes <= l2_budget &&
+                // For folded sliding rings, charge the resident ring buffer (`fold_f` rows) rather
+                // than the full unfolded parallel strip so small-L2 CPUs can fuse deep stencil chains.
+                uint64_t eff_ring_bytes = pbox_bytes;
+                if (fold_f > 0 && pbox.size() >= 2 && pbox[1] > fold_f) {
+                    eff_ring_bytes = (pbox_bytes * static_cast<uint64_t>(fold_f) +
+                                      static_cast<uint64_t>(pbox[1]) - 1) /
+                                     static_cast<uint64_t>(pbox[1]);
+                } else if (fold_f == 0 && !inner_var.empty() && num_func_stages(node) >= 2) {
+                    // For zero-halo multi-stage accumulators (`sx == 1, sy == 1`, e.g. `blended`
+                    // in `compositing`), attach at the inner vector-tile loop `pg_xo` in `Stack`
+                    // so reduction sweeps stay in L1/registers instead of full scanlines.
+                    const int64_t sx = max_outgoing_stencil_span(ctx.dag, node, 0);
+                    const int64_t sy = max_outgoing_stencil_span(ctx.dag, node, 1);
+                    if (sx <= 1 && sy <= 1 && read_sites.size() == 1 &&
+                        !any_outgoing_edge_has_gather(ctx.dag, node)) {
+                        const SimulatedStage hsim = simulate_stage_loops(hnode, ctx.trace, hspec.stages[0]);
+                        std::string xo_var;
+                        if (hsim.valid) {
+                            bool below_inner = false;
+                            for (int k = static_cast<int>(hsim.inner_to_outer.size()) - 1; k >= 0; --k) {
+                                const SimulatedLoop &sl = hsim.inner_to_outer[static_cast<size_t>(k)];
+                                if (sl.var == inner_var) {
+                                    below_inner = true;
+                                    continue;
+                                }
+                                if (below_inner && !sl.is_rvar && sl.annotation == LoopAnnotation::Serial &&
+                                    sl.var.find("pg_xo") == 0) {
+                                    xo_var = sl.var;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!xo_var.empty()) {
+                            if (const auto xfp = compute_loop_footprint(hnode, ctx.trace, hspec.stages[0], xo_var)) {
+                                const std::vector<int64_t> xbox =
+                                    compute_exact_producer_box_extents(ctx.dag, node, hnode, xfp->pure_box);
+                                const uint64_t xbytes = compute_box_bytes(node, xbox);
+                                if (xbytes > 0 && xbytes <= stack_budget &&
+                                    attach_compute_at(cand, ctx.dag, idx, hnode.name, xo_var,
+                                                      MemoryType::Stack, /*hoist_storage=*/false)) {
+                                    retile_attached(cand.funcs[static_cast<size_t>(idx)], node, ctx,
+                                                    DominanceLatticeLevel::InnerSubtileComputeAt);
+                                    active_l2[static_cast<size_t>(common_host)] += xbytes;
+                                    changed = true;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (active_l2[static_cast<size_t>(common_host)] + eff_ring_bytes <= l2_budget &&
                     attach_sliding_ring(cand, ctx.dag, idx, hnode.name, outer_var, inner_var,
                                         fold_f > 0 ? node.root_bounds[1].var : std::string{}, fold_f)) {
                     retile_attached(cand.funcs[static_cast<size_t>(idx)], node, ctx,
                                     DominanceLatticeLevel::SlidingRing);
-                    active_l2[static_cast<size_t>(common_host)] += pbox_bytes;
+                    active_l2[static_cast<size_t>(common_host)] += eff_ring_bytes;
                     changed = true;
                     continue;
                 }

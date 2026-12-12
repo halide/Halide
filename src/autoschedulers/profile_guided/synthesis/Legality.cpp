@@ -95,10 +95,15 @@ void drop_bounds_not_covering_compute_site(ScheduleTree &tree,
         }
         for (StagingSpec &vn : spec.stagings) {
             if (vn.kind == StagingKind::WrapEdge && vn.stage_loads_in_registers &&
-                !vn.bound_extents.empty() && vn.consumer_funcs.size() == 1 &&
-                !vn.reg_compute_at_var.empty()) {
-                drop_bounds_not_covering_site(vn.bound_extents, tree, dag, trace, node,
-                                              vn.consumer_funcs[0], vn.reg_compute_at_var);
+                !vn.bound_extents.empty()) {
+                const std::string site_fn =
+                    vn.consumer_funcs.size() == 1 ? vn.consumer_funcs[0] : vn.effective_anchor_func();
+                const std::string site_var =
+                    !vn.reg_compute_at_var.empty() ? vn.reg_compute_at_var : vn.compute_at_var;
+                if (!site_fn.empty() && !site_var.empty()) {
+                    drop_bounds_not_covering_site(vn.bound_extents, tree, dag, trace, node,
+                                                  site_fn, site_var);
+                }
             }
         }
     }
@@ -901,7 +906,8 @@ bool is_valid_anchor_scope(const DirectiveCheckContext &ctx,
     for (const auto &spath : ctx.stage_scopes[anc_n->topo_index]) {
         bool seen_outer = !is_gpu;
         bool seen_inner_vec_or_thread = false;
-        for (const ScopeEntry &se : spath) {
+        for (size_t k = 0; k < spath.size(); ++k) {
+            const ScopeEntry &se = spath[k];
             if (is_gpu && se.annotation == LoopAnnotation::GPUBlock) {
                 seen_outer = true;
             }
@@ -913,7 +919,19 @@ bool is_valid_anchor_scope(const DirectiveCheckContext &ctx,
             }
             if (se.func_name == anc_n->name && se.var_name == at_var &&
                 seen_outer && !seen_inner_vec_or_thread) {
-                return true;
+                // Halide forbids scheduling a Func in between GPU block loops.
+                bool has_inner_gpu_block = false;
+                if (is_gpu) {
+                    for (size_t j = k + 1; j < spath.size(); ++j) {
+                        if (spath[j].annotation == LoopAnnotation::GPUBlock) {
+                            has_inner_gpu_block = true;
+                            break;
+                        }
+                    }
+                }
+                if (!has_inner_gpu_block) {
+                    return true;
+                }
             }
         }
     }
@@ -973,7 +991,21 @@ void downgrade_misaligned_async_copy(const DirectiveCheckContext &ctx,
                                      int func_idx,
                                      const std::string &eff_anchor,
                                      StagingSpec &vn) {
-    if (vn.memory_type != MemoryType::GPUSharedAsync || vn.vec_lanes < 2) {
+    if (vn.memory_type != MemoryType::GPUSharedAsync) {
+        return;
+    }
+    const FuncNode &node = ctx.dag.nodes[func_idx];
+    const PlacementKind pl = tree.funcs[func_idx].placement;
+    const bool valid_global_source =
+        (pl == PlacementKind::ComputeRoot) ||
+        (node.is_wrapper && node.producers.empty() && node.stages.size() == 1 &&
+         node.stages[0].algebra.branch_folding.is_identity_image_wrapper);
+    if (!valid_global_source || node.num_tuple_elements != 1 ||
+        node.has_boundary_clamp_select || is_extern_func(node)) {
+        vn.memory_type = MemoryType::GPUShared;
+        return;
+    }
+    if (vn.vec_lanes < 2) {
         return;
     }
     const FuncNode *anc_n = ctx.dag.find_node(eff_anchor);

@@ -331,16 +331,22 @@ void apply_register_wrapper(Func &f,
         return;
     }
     reg_w.store_in(MemoryType::Register);
+    int dim0_bound = 0;
     for (const BoundExtentSpec &be : vn.bound_extents) {
-        for (const Var &rwa : rw_args) {
-            if (rwa.name() == be.dim_var && be.extent >= 1) {
-                reg_w.bound_extent(rwa, be.extent);
+        for (size_t d = 0; d < rw_args.size(); ++d) {
+            if (rw_args[d].name() == be.dim_var && be.extent >= 1) {
+                reg_w.bound_extent(rw_args[d], be.extent);
+                if (d == 0) {
+                    dim0_bound = be.extent;
+                }
             }
         }
     }
-    if (rvec >= 2) {
+    if (rvec >= 2 && (dim0_bound == 0 || dim0_bound >= rvec)) {
+        const TailStrategy tail =
+            (dim0_bound > 0 && (dim0_bound % rvec) != 0) ? TailStrategy::ShiftInwards : TailStrategy::RoundUp;
         Var rxo("pg_vgr_xo"), rxi("pg_vgr_xi");
-        reg_w.split(rw_args[0], rxo, rxi, rvec, TailStrategy::RoundUp)
+        reg_w.split(rw_args[0], rxo, rxi, rvec, tail)
             .vectorize(rxi)
             .unroll(rxo);
     } else if (!vn.bound_extents.empty() && vn.bound_extents[0].extent >= 2) {
@@ -402,12 +408,15 @@ void apply_wrap_edge_register_stage(Func &wrap,
             reg_w.bound_extent(rw_args[d], ext);
         }
     }
-    if (rvec >= 2) {
+    const int dim0_bound = reg_bound_for_dim(0);
+    if (rvec >= 2 && dim0_bound >= rvec) {
+        const TailStrategy tail =
+            (dim0_bound % rvec != 0) ? TailStrategy::ShiftInwards : TailStrategy::RoundUp;
         Var rxo("pg_vgr_xo"), rxi("pg_vgr_xi");
-        reg_w.split(rw_args[0], rxo, rxi, rvec, TailStrategy::RoundUp)
+        reg_w.split(rw_args[0], rxo, rxi, rvec, tail)
             .vectorize(rxi)
             .unroll(rxo);
-    } else if (reg_bound_for_dim(0) >= 2) {
+    } else if (dim0_bound >= 2) {
         reg_w.unroll(rw_args[0]);
     }
     for (size_t d = 1; d < rw_args.size(); ++d) {

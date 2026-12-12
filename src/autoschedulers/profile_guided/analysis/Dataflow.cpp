@@ -745,42 +745,106 @@ bool try_compute_exact_box_required(const FuncGraphInfo &dag,
         return false;
     }
     const size_t p_dims = producer.root_bounds.size();
-    Scope<Interval> scope = build_consumer_box_scope(dag, consumer, consumer_box_extents);
-
-    Box merged;
-    accumulate_definition_box_required(
-        consumer.func.definition(), producer.name, scope, fixed_rvar_extents, merged);
-    for (const Definition &upd : consumer.func.updates()) {
+    auto eval_with_scope = [&](const Scope<Interval> &scope, std::vector<int64_t> &ext_out) -> bool {
+        Box merged;
         accumulate_definition_box_required(
-            upd, producer.name, scope, fixed_rvar_extents, merged);
-    }
-    if (merged.size() != p_dims) {
+            consumer.func.definition(), producer.name, scope, fixed_rvar_extents, merged);
+        for (const Definition &upd : consumer.func.updates()) {
+            accumulate_definition_box_required(
+                upd, producer.name, scope, fixed_rvar_extents, merged);
+        }
+        if (merged.size() != p_dims) {
+            return false;
+        }
+        ext_out.assign(p_dims, 1);
+        bool any_dim_bounded = false;
+        for (size_t d = 0; d < p_dims; ++d) {
+            if (pinned_by_update_lhs[d]) {
+                ext_out[d] = (std::max)(int64_t{1}, producer.root_bounds[d].extent_est);
+                continue;
+            }
+            auto bmin = eval_box_expr_i64(merged[d].min, scope, false);
+            auto bmax = eval_box_expr_i64(merged[d].max, scope, true);
+            if (!bmin || !bmax || *bmax < *bmin) {
+                // Partial data-dependent gather (e.g., `blury(x/8, y/8, zi, c)`): clamp only the
+                // unbounded gather axis `d` to its full extent while preserving exact affine/decimated
+                // bounds on the remaining axes!
+                ext_out[d] = (std::max)(int64_t{1}, producer.root_bounds[d].extent_est);
+                continue;
+            }
+            any_dim_bounded = true;
+            const int64_t span = *bmax - *bmin + 1;
+            ext_out[d] = std::clamp<int64_t>(
+                span, 1, (std::max)(int64_t{1}, producer.root_bounds[d].extent_est));
+        }
+        return any_dim_bounded;
+    };
+
+    Scope<Interval> scope = build_consumer_box_scope(dag, consumer, consumer_box_extents);
+    std::vector<int64_t> exact_ext;
+    if (!eval_with_scope(scope, exact_ext)) {
         return false;
     }
 
-    std::vector<int64_t> exact_ext(p_dims, 1);
-    bool any_dim_bounded = false;
-    for (size_t d = 0; d < p_dims; ++d) {
-        if (pinned_by_update_lhs[d]) {
-            exact_ext[d] = (std::max)(int64_t{1}, producer.root_bounds[d].extent_est);
-            continue;
+    // When a consumer has boundary clamps (e.g. `repeat_edge`) with an overestimated symbolic
+    // extent, centering at `consumer.min_est + slack/2` can land past the clamp upper bound and
+    // collapse the required span to 1. Also probe starting from the origin `[0, ext-1]` and keep
+    // the maximum required span per dimension.
+    if (consumer.has_boundary_clamp_select) {
+        Scope<Interval> origin_scope;
+        origin_scope.set_containing_scope(&scope);
+        for (size_t cd = 0; cd < consumer.root_bounds.size(); ++cd) {
+            const DimBound &cdb = consumer.root_bounds[cd];
+            int64_t ext = (cd < consumer_box_extents.size() && consumer_box_extents[cd] > 0) ?
+                              (std::min)(cdb.extent_est, consumer_box_extents[cd]) :
+                              cdb.extent_est;
+            ext = (std::max)(int64_t{1}, ext);
+            const int64_t lo = (std::max)(int64_t{0}, cdb.min_est);
+            const int64_t hi = std::clamp<int64_t>(lo + ext - 1, lo, 100000000);
+            origin_scope.push(cdb.var, Interval(Expr(static_cast<int32_t>(lo)),
+                                                Expr(static_cast<int32_t>(hi))));
         }
-        auto bmin = eval_box_expr_i64(merged[d].min, scope, false);
-        auto bmax = eval_box_expr_i64(merged[d].max, scope, true);
-        if (!bmin || !bmax || *bmax < *bmin) {
-            // Partial data-dependent gather (e.g., `blury(x/8, y/8, zi, c)`): clamp only the
-            // unbounded gather axis `d` to its full extent while preserving exact affine/decimated
-            // bounds on the remaining axes!
-            exact_ext[d] = (std::max)(int64_t{1}, producer.root_bounds[d].extent_est);
-            continue;
+        std::vector<int64_t> origin_ext;
+        if (eval_with_scope(origin_scope, origin_ext) && origin_ext.size() == exact_ext.size()) {
+            for (size_t d = 0; d < exact_ext.size(); ++d) {
+                exact_ext[d] = (std::max)(exact_ext[d], origin_ext[d]);
+            }
         }
-        any_dim_bounded = true;
-        const int64_t span = *bmax - *bmin + 1;
-        exact_ext[d] = std::clamp<int64_t>(
-            span, 1, (std::max)(int64_t{1}, producer.root_bounds[d].extent_est));
     }
-    if (!any_dim_bounded) {
-        return false;
+
+    // Also probe odd-phase shifted coordinates (`lo + 1`) on single-point (`ext == 1`) spatial
+    // dimensions when the consumer upsamples or decimates, because evaluating a 1-point box at an
+    // even coordinate collapses `{x/2, (x+1)/2}` to span 1 while odd coordinates need span 2.
+    bool has_unit_spatial_dim = false;
+    for (size_t cd = 0; cd < (std::min)(size_t{2}, consumer_box_extents.size()); ++cd) {
+        if (consumer_box_extents[cd] == 1) {
+            has_unit_spatial_dim = true;
+            break;
+        }
+    }
+    if (has_unit_spatial_dim) {
+        Scope<Interval> shifted_scope;
+        shifted_scope.set_containing_scope(&scope);
+        for (size_t cd = 0; cd < consumer.root_bounds.size(); ++cd) {
+            const DimBound &cdb = consumer.root_bounds[cd];
+            int64_t ext = (cd < consumer_box_extents.size() && consumer_box_extents[cd] > 0) ?
+                              (std::min)(cdb.extent_est, consumer_box_extents[cd]) :
+                              cdb.extent_est;
+            ext = (std::max)(int64_t{1}, ext);
+            const int64_t slack = (std::max)(int64_t{0}, cdb.extent_est - ext);
+            const int64_t base_lo = cdb.min_est + slack / 2;
+            const int64_t shift = (cd < 2 && ext == 1) ? 1 : 0;
+            const int64_t lo = std::clamp<int64_t>(base_lo + shift, -100000000, 100000000);
+            const int64_t hi = std::clamp<int64_t>(lo + ext - 1, lo, 100000000);
+            shifted_scope.push(cdb.var, Interval(Expr(static_cast<int32_t>(lo)),
+                                                 Expr(static_cast<int32_t>(hi))));
+        }
+        std::vector<int64_t> shifted_ext;
+        if (eval_with_scope(shifted_scope, shifted_ext) && shifted_ext.size() == exact_ext.size()) {
+            for (size_t d = 0; d < exact_ext.size(); ++d) {
+                exact_ext[d] = (std::max)(exact_ext[d], shifted_ext[d]);
+            }
+        }
     }
 
     exact_ext_out = std::move(exact_ext);

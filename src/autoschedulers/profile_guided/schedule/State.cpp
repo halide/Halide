@@ -612,6 +612,22 @@ std::vector<int64_t> required_producer_box_at(const FuncGraphInfo &dag,
         if (!fp.has_value()) {
             continue;
         }
+        // When `anchor` is itself nested (`ComputeAt`) with `bound_extents` (e.g. a block-level
+        // `MemoryType::Register` accumulator like `pw_conv` or `prod`), clamp its pure box to its
+        // tile extents so downstream `bound_extent` checks and `cp.async` alignment reflect the
+        // per-block slice rather than the full image.
+        if ((anchor_spec.placement == PlacementKind::ComputeAt ||
+             anchor_spec.placement == PlacementKind::StoreAtComputeAt) &&
+            !anchor_spec.bound_extents.empty()) {
+            for (size_t d = 0; d < anchor.root_bounds.size() && d < fp->pure_box.size(); ++d) {
+                for (const BoundExtentSpec &be : anchor_spec.bound_extents) {
+                    if (be.dim_var == anchor.root_bounds[d].var && be.extent >= 1) {
+                        fp->pure_box[d] = (std::min)(fp->pure_box[d], static_cast<int64_t>(be.extent));
+                        break;
+                    }
+                }
+            }
+        }
         std::vector<int64_t> box = compute_exact_producer_box_extents(
             dag, producer, anchor, fp->pure_box, &fp->rvar_slices);
         required.resize((std::max)(required.size(), box.size()), 0);

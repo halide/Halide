@@ -1804,17 +1804,23 @@ void emit_register_wrapper_cpp(const std::string &fc,
     body_out << "    const auto pg_rva = pg_vgr.args();\n";
     if (target.has_gpu_feature()) {
         body_out << "    pg_vgr.store_in(MemoryType::Register);\n";
+        int dim0_bound = 0;
         for (size_t d = 0; d < vn.bound_extents.size(); ++d) {
             if (vn.bound_extents[d].extent >= 1) {
                 body_out << "    if (pg_rva.size() > " << d << ") { pg_vgr.bound_extent(pg_rva[" << d << "], "
                          << vn.bound_extents[d].extent << "); }\n";
+                if (d == 0) {
+                    dim0_bound = vn.bound_extents[d].extent;
+                }
             }
         }
-        if (rvec >= 2) {
+        if (rvec >= 2 && (dim0_bound == 0 || dim0_bound >= rvec)) {
+            const char *tail_str =
+                (dim0_bound > 0 && (dim0_bound % rvec) != 0) ? "TailStrategy::ShiftInwards" : "TailStrategy::RoundUp";
             body_out << "    if (!pg_rva.empty()) {\n"
                      << "        Var pg_vgr_xo(\"pg_vgr_xo\"), pg_vgr_xi(\"pg_vgr_xi\");\n"
                      << "        pg_vgr.split(pg_rva[0], pg_vgr_xo, pg_vgr_xi, " << rvec
-                     << ", TailStrategy::RoundUp).vectorize(pg_vgr_xi).unroll(pg_vgr_xo);\n"
+                     << ", " << tail_str << ").vectorize(pg_vgr_xi).unroll(pg_vgr_xo);\n"
                      << "    }\n";
         } else if (!vn.bound_extents.empty() && vn.bound_extents[0].extent >= 2) {
             body_out << "    if (!pg_rva.empty()) { pg_vgr.unroll(pg_rva[0]); }\n";
@@ -1870,13 +1876,16 @@ void emit_wrap_edge_register_stage_cpp(const StagingSpec &vn,
                 body_out << "        if (pg_rva.size() > " << d << ") { pg_vgr.bound_extent(pg_rva[" << d << "], " << ext << "); }\n";
             }
         }
-        if (rvec >= 2) {
+        const int dim0_bound = reg_bound_for_dim(0);
+        if (rvec >= 2 && dim0_bound >= rvec) {
+            const char *tail_str =
+                (dim0_bound % rvec != 0) ? "TailStrategy::ShiftInwards" : "TailStrategy::RoundUp";
             body_out << "        if (!pg_rva.empty()) {\n"
                      << "            Var pg_vgr_xo(\"pg_vgr_xo\"), pg_vgr_xi(\"pg_vgr_xi\");\n"
                      << "            pg_vgr.split(pg_rva[0], pg_vgr_xo, pg_vgr_xi, " << rvec
-                     << ", TailStrategy::RoundUp).vectorize(pg_vgr_xi).unroll(pg_vgr_xo);\n"
+                     << ", " << tail_str << ").vectorize(pg_vgr_xi).unroll(pg_vgr_xo);\n"
                      << "        }\n";
-        } else if (reg_bound_for_dim(0) >= 2) {
+        } else if (dim0_bound >= 2) {
             body_out << "        if (!pg_rva.empty()) { pg_vgr.unroll(pg_rva[0]); }\n";
         }
         const size_t max_d = (std::max)(size_t{2}, vn.bound_extents.size());
