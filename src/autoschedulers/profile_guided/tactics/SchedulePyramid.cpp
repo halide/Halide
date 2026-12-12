@@ -93,6 +93,9 @@ public:
             return;
         }
         for (const FuncNode &rnode : ctx.dag.nodes) {
+            if (ctx.target_subgraph_id >= 0 && rnode.subgraph_id != ctx.target_subgraph_id) {
+                continue;
+            }
             propose_invert_broadcast(ctx, base_tree, rnode, out);
         }
         if (ctx.dag.max_pyramid_depth < 2) {
@@ -101,6 +104,9 @@ public:
         const uint64_t llc_cap = ctx.hw_model.memory.effective_budget(
             MemoryTierId::SLCOrLLC, ctx.hw_model.raw_profile.cache_hierarchy.l2_bytes_per_core * 2);
         for (const FuncNode &snode : ctx.dag.nodes) {
+            if (ctx.target_subgraph_id >= 0 && snode.subgraph_id != ctx.target_subgraph_id) {
+                continue;
+            }
             propose_zc_hoist(ctx, base_tree, snode, llc_cap, out);
         }
         propose_cpu_pyramid_octave_layout(ctx, base_tree, out);

@@ -642,6 +642,16 @@ bool evaluate_l2_and_memory_limit(ScheduleTree &candidate,
     uint64_t max_concurrent_thread_heap_bytes = 0;
     const uint64_t eff_threads = static_cast<uint64_t>((std::max)(1, hw.core_topology.effective_threads()));
 
+    const uint64_t p_cores = static_cast<uint64_t>((std::max)(
+        1, hw.core_topology.performance_cores > 0 ?
+               hw.core_topology.performance_cores :
+               hw.core_topology.effective_threads()));
+    const uint64_t l2_budget_per_core = (std::max)(
+        uint64_t{1},
+        static_cast<uint64_t>((tuning.grammar.l2_budget_fraction * static_cast<double>(l2_capacity)) /
+                              static_cast<double>(cluster_cores)));
+    std::map<int, uint64_t> budget_by_root;
+
     for (int f_idx : sg.func_indices) {
         const FuncNode &node = dag.nodes[f_idx];
         FuncScheduleSpec *spec = find_spec(candidate, node);
@@ -655,16 +665,20 @@ bool evaluate_l2_and_memory_limit(ScheduleTree &candidate,
             bytes_per_point_u64(node));
         spec->est_l2_bytes = saturating_add_u64(nested_l2, own_tile_bytes);
 
-        if (!is_gpu && nested_l2 > l2_budget_per_thread) {
+        const uint64_t par_trips = estimate_parallel_trips(node, *spec, fp.tile_x, fp.tile_y, is_gpu);
+        const uint64_t root_l2_budget =
+            (!is_gpu && par_trips <= p_cores) ? l2_budget_per_core : l2_budget_per_thread;
+        budget_by_root[f_idx] = root_l2_budget;
+
+        if (!is_gpu && nested_l2 > root_l2_budget) {
             std::ostringstream oss;
             oss << "Rule 2 (Cluster L2 cap): per-thread tile/line buffers in '" << node.name
                 << "' require " << nested_l2 << " B > L2 budget/thread ("
-                << l2_budget_per_thread << " B across " << n_shared_threads << " shared threads)";
+                << root_l2_budget << " B across " << n_shared_threads << " shared threads)";
             *rejection = {RejectKind::L2Cap, oss.str()};
             return false;
         }
 
-        const uint64_t par_trips = estimate_parallel_trips(node, *spec, fp.tile_x, fp.tile_y, is_gpu);
         const uint64_t active_workers = is_gpu ? 1ULL : (std::min)(par_trips, eff_threads);
         const uint64_t root_thread_heap = saturating_mul_u64(active_workers, acc.nested_heap_per_root[f_idx]);
         max_concurrent_thread_heap_bytes = (std::max)(max_concurrent_thread_heap_bytes, root_thread_heap);
@@ -672,11 +686,12 @@ bool evaluate_l2_and_memory_limit(ScheduleTree &candidate,
 
     if (!is_gpu) {
         for (const auto &[host_idx, nested_l2] : acc.nested_l2_per_root) {
-            (void)host_idx;
-            if (nested_l2 > l2_budget_per_thread) {
+            const auto bit = budget_by_root.find(host_idx);
+            const uint64_t host_budget = (bit != budget_by_root.end()) ? bit->second : l2_budget_per_thread;
+            if (nested_l2 > host_budget) {
                 std::ostringstream oss;
                 oss << "Rule 2 (Cluster L2 cap): nested tile/line buffers require "
-                    << nested_l2 << " B > L2 budget/thread (" << l2_budget_per_thread << " B)";
+                    << nested_l2 << " B > L2 budget/thread (" << host_budget << " B)";
                 *rejection = {RejectKind::L2Cap, oss.str()};
                 return false;
             }

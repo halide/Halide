@@ -296,9 +296,24 @@ ConsumerTileDemand accumulate_consumer_tile_demands(const FuncNode &node,
 
         double taps = 1.0;
         if (!edge.is_pointwise) {
-            taps = edge.is_separable ?
-                       static_cast<double>(edge.span_x + edge.span_y - 1) :
-                       static_cast<double>(saturating_mul_u64(edge.span_x, edge.span_y));
+            const double span_taps = edge.is_separable ?
+                                         static_cast<double>(edge.span_x + edge.span_y - 1) :
+                                         static_cast<double>(saturating_mul_u64(edge.span_x, edge.span_y));
+            uint64_t max_rdom_pts = 1ULL;
+            for (const EdgeFootprint &ef : cons_node.incoming_edges) {
+                if (ef.producer_name != node.name || ef.consumer_stage < 0 ||
+                    static_cast<size_t>(ef.consumer_stage) >= cons_node.stages.size()) {
+                    continue;
+                }
+                uint64_t rpts = 1ULL;
+                for (const DimBound &rv : cons_node.stages[static_cast<size_t>(ef.consumer_stage)].rvars) {
+                    rpts = saturating_mul_u64(rpts, static_cast<uint64_t>((std::max<int64_t>)(1, rv.extent_est)));
+                }
+                max_rdom_pts = (std::max)(max_rdom_pts, rpts);
+            }
+            const double max_eval_taps = static_cast<double>(
+                saturating_mul_u64((std::max)(uint64_t{1}, edge.call_site_count), max_rdom_pts));
+            taps = (std::min)(span_taps, max_eval_taps);
         }
         const double pts_ratio =
             static_cast<double>(estimated_root_points_u64(cons_node)) /
@@ -344,6 +359,7 @@ ConsumerTileDemand accumulate_consumer_tile_demands(const FuncNode &node,
 struct HostTileAnchor {
     const FuncNode *node = nullptr;
     const FuncScheduleSpec *spec = nullptr;
+    const PerFuncFootprint *fp = nullptr;
     double rho = 1.0;
     uint64_t tx = 1;
     uint64_t ty = 1;
@@ -365,6 +381,7 @@ HostTileAnchor resolve_host_tile_anchor(const PerFuncFootprint &fp,
     anchor.spec = find_spec(candidate, *anchor.node);
     const auto hit = plan.by_func.find(fp.root_host_idx);
     if (hit != plan.by_func.end()) {
+        anchor.fp = &hit->second;
         anchor.rho = hit->second.recompute_rho;
         anchor.tx = hit->second.tile_x;
         anchor.ty = hit->second.tile_y;
@@ -376,12 +393,59 @@ HostTileAnchor resolve_host_tile_anchor(const PerFuncFootprint &fp,
     return anchor;
 }
 
+bool host_extra_dim_at_or_outside_anchor(const FuncNode &host_node,
+                                         const FuncScheduleSpec &host_spec,
+                                         size_t d,
+                                         const std::string &anchor_var) {
+    if (d >= host_node.root_bounds.size()) {
+        return false;
+    }
+    const std::string &hd_var = host_node.root_bounds[d].var;
+    if (hd_var == anchor_var || is_channel_hoisted_outside_spatial_tile(host_node, host_spec, hd_var)) {
+        return true;
+    }
+    if (!host_spec.stages.empty()) {
+        for (const auto &fu : host_spec.stages[0].fuses) {
+            if (fu.fused_var == anchor_var && (fu.var1 == hd_var || fu.var2 == hd_var)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Recompute multiplier when a producer must compute multiple slices along an extra dim `d >= 2`
+// (e.g. a downstream reduction over all `z` disparities) inside a host loop that iterates over `d`
+// one slice at a time (`host.req_box[d] == 1 && fp.req_box[d] > 1`).
+double compute_reduction_over_outer_extra_dim_recompute(const FuncNode &node,
+                                                        const PerFuncFootprint &fp,
+                                                        const HostTileAnchor &host,
+                                                        const std::string &anchor_var) {
+    if (!host.node || !host.spec || !host.fp || anchor_var.empty() || is_root_sentinel(anchor_var)) {
+        return 1.0;
+    }
+    const size_t n_extra = (std::min)(
+        (std::min)(node.root_bounds.size(), host.node->root_bounds.size()),
+        (std::min)(fp.req_box.size(), host.fp->req_box.size()));
+    double factor = 1.0;
+    for (size_t d = 2; d < n_extra; ++d) {
+        const bool host_sliced_d =
+            (host.fp->req_box[d] == 1 || host.node->root_bounds[d].var == anchor_var);
+        if (host_sliced_d && fp.req_box[d] > 1 &&
+            host_extra_dim_at_or_outside_anchor(*host.node, *host.spec, d, anchor_var)) {
+            const uint64_t h_ext = dim_extent_u64(*host.node, d);
+            const uint64_t req_d = static_cast<uint64_t>(fp.req_box[d]);
+            factor *= static_cast<double>((std::max)(uint64_t{1}, (std::min)(h_ext, req_d)));
+        }
+    }
+    return factor;
+}
+
 // Computes the non-spatial extra-dimension extent (`d >= 2`) simultaneously live inside
 // `alloc_anchor_var`, dividing out channel extent when hoisted outside the spatial tile.
 uint64_t effective_unhoisted_extra_extent(const FuncNode &node,
                                           const PerFuncFootprint &fp,
-                                          const FuncNode *host_node,
-                                          const FuncScheduleSpec *host_spec,
+                                          const HostTileAnchor &host,
                                           const std::string &alloc_anchor_var) {
     uint64_t eff_extra_ext = extra_dims_extent_u64(node);
     if (fp.req_box.size() >= 3) {
@@ -392,24 +456,23 @@ uint64_t effective_unhoisted_extra_extent(const FuncNode &node,
         }
         eff_extra_ext = (std::min)(eff_extra_ext, sliced_prod);
     }
-    if (!host_node || !host_spec || node.root_bounds.size() < 3 ||
-        host_node->root_bounds.size() < 3 || alloc_anchor_var.empty() ||
+    if (!host.node || !host.spec || node.root_bounds.size() < 3 ||
+        host.node->root_bounds.size() < 3 || alloc_anchor_var.empty() ||
         is_root_sentinel(alloc_anchor_var)) {
         return eff_extra_ext;
     }
-    for (size_t d = 2; d < (std::min)(node.root_bounds.size(), host_node->root_bounds.size()); ++d) {
-        const std::string &hd_var = host_node->root_bounds[d].var;
-        bool hd_at_or_outside_anchor =
-            is_channel_hoisted_outside_spatial_tile(*host_node, *host_spec, hd_var);
-        if (!hd_at_or_outside_anchor && !host_spec->stages.empty()) {
-            for (const auto &fu : host_spec->stages[0].fuses) {
-                if (fu.fused_var == alloc_anchor_var && (fu.var1 == hd_var || fu.var2 == hd_var)) {
-                    hd_at_or_outside_anchor = true;
-                    break;
-                }
-            }
+    for (size_t d = 2; d < (std::min)(node.root_bounds.size(), host.node->root_bounds.size()); ++d) {
+        const bool host_sliced_d =
+            (host.fp && d < host.fp->req_box.size() && host.fp->req_box[d] == 1) ||
+            host.node->root_bounds[d].var == alloc_anchor_var;
+        if (host_sliced_d && d < fp.req_box.size() && fp.req_box[d] > 1) {
+            // Consumer reduces across `d` inside a single-slice outer loop: all `req_box[d]` slices
+            // remain live inside `alloc_anchor_var`.
+            continue;
         }
-        if (hd_at_or_outside_anchor && dim_extent_u64(node, d) == dim_extent_u64(*host_node, d)) {
+        const bool hd_at_or_outside_anchor =
+            host_extra_dim_at_or_outside_anchor(*host.node, *host.spec, d, alloc_anchor_var);
+        if (hd_at_or_outside_anchor && dim_extent_u64(node, d) == dim_extent_u64(*host.node, d)) {
             eff_extra_ext = (std::max)(uint64_t{1},
                                        eff_extra_ext / (std::max)(uint64_t{1}, dim_extent_u64(node, d)));
         }
@@ -474,6 +537,8 @@ void populate_sliding_window_footprint(const FuncNode &node,
         node.root_bounds.size() < host.node->root_bounds.size()) {
         channel_recompute = compute_outer_channel_recompute(*host.node, *host.spec, spec.compute_at_var);
     }
+    channel_recompute *=
+        compute_reduction_over_outer_extra_dim_recompute(node, fp, host, spec.compute_at_var);
 
     const uint64_t row_bytes = saturating_mul_u64(saturating_mul_u64(alloc_x, eff_extra_ext), bpp);
     fp.alloc_bytes = saturating_mul_u64(row_bytes, (std::max)(uint64_t{1}, alloc_y));
@@ -511,6 +576,8 @@ void populate_compute_at_footprint(const FuncNode &node,
         node.root_bounds.size() < host.node->root_bounds.size()) {
         channel_recompute = compute_outer_channel_recompute(*host.node, *host.spec, spec.compute_at_var);
     }
+    channel_recompute *=
+        compute_reduction_over_outer_extra_dim_recompute(node, fp, host, spec.compute_at_var);
 
     uint64_t alloc_x = fp.req_tx;
     uint64_t alloc_y = fp.req_ty;
@@ -767,6 +834,7 @@ EdgeSpanInfo summarize_edge(const FuncNode &producer, const FuncNode &consumer) 
             info.span_x = sx;
             info.span_y = sy;
             info.decim = static_cast<uint64_t>((std::max)(1, e.decimation_factor));
+            info.call_site_count = static_cast<uint64_t>((std::max)(1, e.call_site_count));
             info.is_downsample = e.is_downsample;
             info.is_upsample = e.is_upsample;
             info.has_gather = e.has_data_dependent_gather;
@@ -777,6 +845,8 @@ EdgeSpanInfo summarize_edge(const FuncNode &producer, const FuncNode &consumer) 
         }
         info.span_x = (std::max)(info.span_x, sx);
         info.span_y = (std::max)(info.span_y, sy);
+        info.call_site_count = saturating_add_u64(
+            info.call_site_count, static_cast<uint64_t>((std::max)(1, e.call_site_count)));
         info.decim = (std::max)(info.decim, static_cast<uint64_t>((std::max)(1, e.decimation_factor)));
         info.is_downsample = info.is_downsample || e.is_downsample;
         info.is_upsample = info.is_upsample || e.is_upsample;
@@ -965,7 +1035,7 @@ SubgraphFootprintPlan compute_subgraph_footprints(const ScheduleTree &candidate,
         const std::string &alloc_anchor_var =
             (spec->placement == PlacementKind::StoreAtComputeAt) ? spec->store_at_var : spec->compute_at_var;
         const uint64_t eff_extra_ext =
-            effective_unhoisted_extra_extent(node, fp, host.node, host.spec, alloc_anchor_var);
+            effective_unhoisted_extra_extent(node, fp, host, alloc_anchor_var);
 
         bool non_monotonic = false;
         if (trace.trace_succeeded) {

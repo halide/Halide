@@ -488,6 +488,9 @@ void propose_sliding_ring_fold(const TacticalContext &ctx,
     }
     const double prio = ctx.tuning.tactics.local_rewrite_priority;
     for (const FuncNode &node : ctx.dag.nodes) {
+        if (ctx.target_subgraph_id >= 0 && node.subgraph_id != ctx.target_subgraph_id) {
+            continue;
+        }
         if (node.is_output || is_extern_func(node) || node.root_bounds.size() < 2) {
             continue;
         }

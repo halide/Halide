@@ -1350,10 +1350,17 @@ bool prepare_candidate_execution_pipeline(const Pipeline &pipeline,
     if (!options.compile_specializations &&
         (base_target.has_gpu_feature() || active_dag.nodes.size() >= kMinFuncsToStripSpecializations)) {
         // Strip `.specialize()` branches during intermediate screening on GPU (where they multiply
-        // `ptxas` time) and on large CPU pipelines; the final confirmation compiles them.
+        // `ptxas` time) and on large CPU pipelines; also disable CPU `PartitionLoops` splitting
+        // on deep pipelines during screening so boundary-case IR blowup does not stall search.
+        // Final confirmation (`compile_specializations = true`) compiles the real emitted schedule.
+        const bool strip_cpu_partition =
+            !base_target.has_gpu_feature() && active_dag.nodes.size() >= kMinFuncsToStripSpecializations;
         for (FuncScheduleSpec &lfs : run_tree.funcs) {
             lfs.specializations.clear();
             lfs.param_guards.clear();
+            if (strip_cpu_partition && lfs.placement != PlacementKind::ComputeInline) {
+                lfs.never_partition_all = true;
+            }
         }
     }
     run_tree.apply_to_pipeline(exec_out->active_pipe, exec_out->run_target);

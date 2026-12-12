@@ -39,6 +39,20 @@ std::vector<ScheduleMove> TacticRegistry::propose_moves(const TacticalContext &c
     std::vector<ScheduleMove> legal_moves;
     legal_moves.reserve(raw_moves.size());
     for (ScheduleMove &mv : raw_moves) {
+        if (ctx.target_subgraph_id >= 0 && mv.subgraph_id >= 0 &&
+            mv.subgraph_id != ctx.target_subgraph_id) {
+            bool touches_target = false;
+            for (const std::string &fn : mv.mutated_funcs) {
+                if (const FuncNode *mn = ctx.dag.find_node(fn);
+                    mn != nullptr && mn->subgraph_id == ctx.target_subgraph_id) {
+                    touches_target = true;
+                    break;
+                }
+            }
+            if (!touches_target) {
+                continue;
+            }
+        }
         apply_hardware_binding_and_legality(
             mv.candidate, ctx.dag, ctx.trace, ctx.target, ctx.hw_model.raw_profile, ctx.tuning.grammar);
         if (seen.insert(mv.candidate.structural_hash()).second) {

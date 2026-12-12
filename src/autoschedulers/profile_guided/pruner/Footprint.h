@@ -76,6 +76,7 @@ struct EdgeSpanInfo {
     uint64_t span_x = 1;
     uint64_t span_y = 1;
     uint64_t decim = 1;
+    uint64_t call_site_count = 1;
     bool is_downsample = false;
     bool is_upsample = false;
     bool has_gather = false;

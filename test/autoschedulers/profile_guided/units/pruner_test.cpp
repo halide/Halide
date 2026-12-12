@@ -5,10 +5,12 @@
 #include "analysis/ProxyTrace.h"
 #include "hardware/Model.h"
 #include "pruner/Capacity.h"
+#include "pruner/Footprint.h"
 #include "pruner/Pruner.h"
 #include "schedule/State.h"
 #include "synthesis/Candidates.h"
 #include "synthesis/Reduction.h"
+#include "tactics/Tactics.h"
 
 namespace {
 
@@ -146,6 +148,128 @@ PGAS_TEST(failed_tlb_repair_does_not_mutate_rejected_candidate) {
     PruneDecision dec = evaluate_and_prune_subgraph(cand, dag, TraceReport{}, 0, cpu_t, tight_hw, 0);
     PGAS_CHECK(!dec.feasible && dec.reject_kind == RejectKind::TlbThrashing);
     PGAS_CHECK(cand.structural_hash() == hash_before);
+    return true;
+}
+
+PGAS_TEST(transpose_roofline_taps_and_chunked_chain_l2_budget) {
+    const Target cpu_t = fixed_cpu_target();
+    HardwareProfile cpu_hw = fixed_cpu_hw();
+    cpu_hw.core_topology.performance_cores = 16;
+    cpu_hw.core_topology.smt_threads_per_core = 2;
+    cpu_hw.cache_hierarchy.l2_bytes_per_core = 512 * 1024;
+    cpu_hw.cache_hierarchy.l2_shared_across_cluster = false;
+
+    // 1. Transposed 1-tap read (`transpose(x, y) = src(y, x)`) must not inflate Roofline recompute
+    //    by `W * H` when `src` is inlined.
+    {
+        Var x("x"), y("y");
+        ImageParam in(Float(32), 2, "tr_rf_in");
+        in.set_estimates({{0, 512}, {0, 512}});
+        Func src("tr_rf_src"), tr("tr_rf_out");
+        src(x, y) = in(x, y) * 2.0f + 1.0f;
+        tr(x, y) = src(y, x);
+        tr.set_estimates({{0, 512}, {0, 512}});
+        Pipeline p(tr);
+        FuncGraphInfo dag = analyze_func_graph(p, cpu_t, cpu_hw);
+        ScheduleTree cand = safe_root_schedule(dag, cpu_t, cpu_hw);
+        FuncScheduleSpec *ss = cand.find_func(src.name());
+        PGAS_CHECK(ss != nullptr);
+        ss->placement = PlacementKind::ComputeInline;
+        ss->stages.clear();
+
+        const SubgraphFootprintPlan plan =
+            compute_subgraph_footprints(cand, dag, TraceReport{}, dag.subgraphs[0], cpu_hw);
+        const FuncNode *sn = dag.find_node(src.name());
+        PGAS_CHECK(sn != nullptr && plan.by_func.count(sn->topo_index) > 0);
+        PGAS_CHECK(plan.by_func.at(sn->topo_index).recompute_rho <= 2.0);
+    }
+
+    // 2. Deep 12-stage 2D stencil chain with a pointwise output wrapper triggers
+    //    `FuseSubgraph:ChunkedChain` and passes the physical-core L2 capacity check.
+    {
+        Var x("x"), y("y");
+        ImageParam in(UInt(16), 2, "sc_in");
+        in.set_estimates({{0, 512}, {0, 512}});
+        Func clamped("sc_clamped");
+        clamped(x, y) = in(clamp(x, 0, 511), clamp(y, 0, 511));
+        std::vector<Func> stages;
+        Func prev = clamped;
+        for (int s = 0; s < 12; ++s) {
+            Func st("sc_s" + std::to_string(s));
+            st(x, y) = (prev(x - 1, y - 1) + prev(x, y) + prev(x + 1, y + 1)) / 3;
+            stages.push_back(st);
+            prev = st;
+        }
+        Func out("sc_out");
+        out(x, y) = prev(x, y);
+        out.set_estimates({{0, 512}, {0, 512}});
+        Pipeline p(out);
+
+        const TuningConfig tuning;
+        const HardwareModel hm = HardwareModel::from_profile(cpu_t, cpu_hw, tuning);
+        FuncGraphInfo dag = analyze_func_graph(p, cpu_t, cpu_hw);
+        ScheduleTree seed = safe_root_schedule(dag, cpu_t, cpu_hw);
+        const auto moves = TacticRegistry::default_registry().propose_moves(
+            TacticalContext{dag, nullptr, cpu_t, hm, tuning}.with_baseline(&seed).with_subgraph(0),
+            seed);
+        bool saw_chunked = false;
+        for (const ScheduleMove &mv : moves) {
+            if (mv.tactic_name == "FuseSubgraph:ChunkedChain") {
+                ScheduleTree c = mv.candidate;
+                PruneDecision dec =
+                    evaluate_and_prune_subgraph(c, dag, TraceReport{}, 0, cpu_t, cpu_hw, 0, tuning);
+                if (dec.feasible) {
+                    saw_chunked = true;
+                    break;
+                }
+            }
+        }
+        PGAS_CHECK(saw_chunked);
+    }
+
+    // 3. A 3D producer reduced over its extra dim `z` by an intermediate consumer and computed
+    //    inside a host loop that slices `z` (`fuse(y, z)`) must retain all `z` slices in its
+    //    allocation and charge the `z` recomputation multiplier.
+    {
+        Var x("x"), y("y"), z("z");
+        ImageParam in(Float(32), 3, "zr_in");
+        in.set_estimates({{0, 256}, {0, 256}, {0, 16}});
+        Func cost("zr_cost"), sum("zr_sum"), out("zr_out");
+        cost(x, y, z) = in(x, y, z) * 2.0f;
+        RDom r(0, 16, "zr_r");
+        sum(x, y) = 0.0f;
+        sum(x, y) += cost(x, y, r);
+        out(x, y, z) = cost(x, y, z) / (sum(x, y) + 1.0f);
+        out.set_estimates({{0, 256}, {0, 256}, {0, 16}});
+        Pipeline p(out);
+
+        FuncGraphInfo dag = analyze_func_graph(p, cpu_t, cpu_hw);
+        ScheduleTree cand = safe_root_schedule(dag, cpu_t, cpu_hw);
+        FuncScheduleSpec *os = cand.find_func(out.name());
+        FuncScheduleSpec *ss = cand.find_func(sum.name());
+        FuncScheduleSpec *cs = cand.find_func(cost.name());
+        PGAS_CHECK(os != nullptr && ss != nullptr && cs != nullptr);
+        StageScheduleSpec ost;
+        ost.stage_index = 0;
+        ost.fuses.push_back({"y", "z", "pg_par"});
+        ost.reorder_vars = {"x", "y", "z"};
+        ost.bindings.push_back({"pg_par", LoopAnnotation::Parallel, false});
+        os->stages = {ost};
+        ss->placement = PlacementKind::ComputeAt;
+        ss->compute_at_func = out.name();
+        ss->compute_at_var = "pg_par";
+        cs->placement = PlacementKind::ComputeAt;
+        cs->compute_at_func = out.name();
+        cs->compute_at_var = "pg_par";
+
+        const SubgraphFootprintPlan plan =
+            compute_subgraph_footprints(cand, dag, TraceReport{}, dag.subgraphs[0], cpu_hw);
+        const FuncNode *cn = dag.find_node(cost.name());
+        PGAS_CHECK(cn != nullptr && plan.by_func.count(cn->topo_index) > 0);
+        const PerFuncFootprint &cfp = plan.by_func.at(cn->topo_index);
+        PGAS_CHECK(cfp.recompute_rho >= 16.0);
+        PGAS_CHECK(cfp.alloc_bytes >= cfp.req_tx * 16ULL * 4ULL);
+    }
     return true;
 }
 

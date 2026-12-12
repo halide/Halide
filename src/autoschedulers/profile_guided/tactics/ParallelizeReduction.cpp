@@ -20,6 +20,9 @@ void propose_scatter_privatization(const TacticalContext &ctx,
                                    const ScheduleTree &base_tree,
                                    std::vector<ScheduleMove> &out) {
     for (const FuncNode &node : ctx.dag.nodes) {
+        if (ctx.target_subgraph_id >= 0 && node.subgraph_id != ctx.target_subgraph_id) {
+            continue;
+        }
         if (node.is_output || is_extern_func(node)) {
             continue;
         }

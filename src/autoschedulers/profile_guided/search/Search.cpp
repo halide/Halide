@@ -679,14 +679,37 @@ std::vector<int> screen_isolated_subgraphs(const SearchInputs &in,
     }
 
     const Options iso_opts = with_screen_timing(in.options);
-    const double iso_total_budget = slice_budget(st.timer, phase4_reserve, kIsolatedScreenSlice);
+    const bool large_dag =
+        (in.dag.nodes.size() >= kLargeDagMinNodes && in.subgraphs.size() >= kLargeDagMinSubgraphs);
+    const double post_iso_reserve =
+        large_dag ? (std::max)(phase4_reserve, in.options.budget_sec * 0.55) : phase4_reserve;
+    const double iso_total_budget =
+        (std::max)(1.5, (st.timer.remaining_sec() - post_iso_reserve) *
+                            (large_dag ? 0.70 : kIsolatedScreenSlice.frac));
     const double iso_deadline = st.timer.elapsed_sec() + iso_total_budget;
 
     for (size_t oi = 0; oi < runnable.size(); ++oi) {
         const int s = runnable[oi];
         const auto &pool = in.subgraph_pools[s];
-        if (pool.size() <= 1 || st.timer.elapsed_sec() >= iso_deadline - 0.3) {
+        if (pool.size() <= 1 || st.timer.elapsed_sec() >= iso_deadline - 0.3 ||
+            st.timer.remaining_sec() <= post_iso_reserve + 0.5) {
             continue;
+        }
+        // Split what is left of the isolated budget across remaining subgraphs, ensuring large-DAG
+        // isolated batches have enough compile headroom to finish while preserving full-pipeline time.
+        const double rem_iso = (std::max)(0.8, iso_deadline - st.timer.elapsed_sec());
+        if (large_dag && iso_deadline - st.timer.elapsed_sec() < 2.0) {
+            break;
+        }
+        double slice_sec = (std::max)(0.8, rem_iso / static_cast<double>(runnable.size() - oi));
+        if (large_dag) {
+            slice_sec = (std::min)(rem_iso, (std::max)(slice_sec, 2.5));
+            slice_sec = (std::min)(slice_sec, 3.5);
+            // Very large subgraphs (e.g. 40+ Func pyramid octaves) cannot compile in <=3.5 s;
+            // skip isolated screening before `can_isolate_subgraph` so the budget goes to grafted seeds.
+            if (in.subgraphs[static_cast<size_t>(s)].func_indices.size() >= 25 && slice_sec < 4.5) {
+                continue;
+            }
         }
         if (!can_isolate_subgraph(in.pipeline, in.dag, pool[0], s, in.target, in.hw_model.raw_profile,
                                   iso_opts.tuning)) {
@@ -694,11 +717,11 @@ std::vector<int> screen_isolated_subgraphs(const SearchInputs &in,
         }
         const size_t iso_k_cap =
             static_cast<size_t>((std::max)(1, in.options.tuning.search.isolated_candidates_per_subgraph));
-        const size_t k_cap = (std::min)(iso_k_cap, pool.size());
+        size_t k_cap = (std::min)(iso_k_cap, pool.size());
+        if (large_dag) {
+            k_cap = (std::min)(k_cap, size_t{4});
+        }
         const std::vector<ScheduleTree> sg_batch(pool.begin(), pool.begin() + static_cast<ptrdiff_t>(k_cap));
-        // Split what is left of the isolated budget evenly over the remaining subgraphs.
-        const double rem_iso = (std::max)(0.8, iso_deadline - st.timer.elapsed_sec());
-        const double slice_sec = (std::max)(0.8, rem_iso / static_cast<double>(runnable.size() - oi));
         const std::vector<CandidateRunResult> sg_res =
             measure_batch(in, st, "groups_iso_sg_" + std::to_string(s), sg_batch, slice_sec, iso_opts,
                           /*isolated_subgraph_id=*/s);
@@ -727,10 +750,31 @@ std::vector<ScheduleTree> build_grafted_seed_composites(const SearchInputs &in,
                                                         const std::vector<int> &screened,
                                                         const ScheduleTree &all_root_recomp) {
     DedupBatch seeds{st.evaluated_hashes, {}};
-    seeds.push(graft_or_single(in.dag, winners.top1));
-    seeds.push(with_recompute_inlining(in, graft_or_single(in.dag, winners.top1)));
     const bool large_dag =
         (in.dag.nodes.size() >= kLargeDagMinNodes && in.subgraphs.size() >= kLargeDagMinSubgraphs);
+    const ScheduleTree top1_graft = graft_or_single(in.dag, winners.top1);
+    seeds.push(top1_graft);
+    if (!large_dag) {
+        seeds.push(with_recompute_inlining(in, top1_graft));
+    }
+    if (in.dag.max_pyramid_depth >= 2 && !in.hw_model.caps.is_gpu) {
+        // Proactively include top cross-subgraph pyramid hoisting / octave move (e.g. 4D `(z, c)`
+        // hoisting in `lens_blur`) in grafted seeds so tight budgets always time it without
+        // overloading parallel LLVM compilation on large DAGs.
+        const TacticalContext pctx{in.dag, in.trace, in.target, in.hw_model, in.options.tuning};
+        const std::vector<ScheduleMove> pmoves =
+            TacticRegistry::default_registry().propose_moves(pctx, top1_graft, TacticTrigger::GroupMerge);
+        const int max_pyr_seeds = large_dag ? 1 : 2;
+        int added_pyr = 0;
+        for (const ScheduleMove &mv : pmoves) {
+            if (mv.tactic_name.rfind("SchedulePyramid", 0) == 0) {
+                seeds.push(mv.candidate);
+                if (++added_pyr >= max_pyr_seeds) {
+                    break;
+                }
+            }
+        }
+    }
     if (!large_dag) {
         for (size_t k = 0; k < std::min<size_t>(2, screened.size()); ++k) {
             std::vector<ScheduleTree> alt = winners.top1;
@@ -765,9 +809,17 @@ void screen_isolated_then_graft(const SearchInputs &in,
     const std::vector<ScheduleTree> seeds =
         build_grafted_seed_composites(in, st, winners, screened, all_root_recomp);
     if (!seeds.empty() && !st.timer.expired(1.5)) {
-        measure_and_record(
-            in, st, "groups_grafted_seeds", seeds,
-            slice_budget(st.timer, (std::min)(phase4_reserve, st.timer.remaining_sec() * 0.5), kGraftedSeedsSlice));
+        const bool large_dag =
+            (in.dag.nodes.size() >= kLargeDagMinNodes && in.subgraphs.size() >= kLargeDagMinSubgraphs);
+        // On large DAGs where no full-pipeline candidate has been measured yet, let the parallel
+        // grafted-seed batch use the remaining wall-clock budget (minus a small tail) so 70-100+
+        // Func LLVM compiles can actually complete instead of timing out mid-compile.
+        const double graft_budget =
+            (large_dag && !has_measured_best(st)) ?
+                (std::max)(2.0, st.timer.remaining_sec() - 0.5) :
+                slice_budget(st.timer, (std::min)(phase4_reserve, st.timer.remaining_sec() * 0.5),
+                             kGraftedSeedsSlice);
+        measure_and_record(in, st, "groups_grafted_seeds", seeds, graft_budget);
     }
 }
 
