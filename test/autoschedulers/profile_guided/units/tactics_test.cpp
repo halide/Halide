@@ -601,4 +601,138 @@ PGAS_TEST(parametric_blocking_solver_and_tactical_beam_chaining) {
     return true;
 }
 
+PGAS_TEST(phase2_pyramid_octave_rvar_cone_and_cascaded_chain) {
+    const Target x86_t = fixed_cpu_target();
+    const Target cuda_t("x86-64-linux-cuda-cuda_capability_80");
+    const HardwareProfile cpu_hw = fixed_cpu_hw();
+    const HardwareProfile gpu_hw = HardwareProfile::probe_for_target(cuda_t, false);
+    const TuningConfig tuning;
+    const HardwareModel cpu_hm = HardwareModel::from_profile(x86_t, cpu_hw, tuning);
+    const HardwareModel gpu_hm = HardwareModel::from_profile(cuda_t, gpu_hw, tuning);
+    const TacticRegistry &reg = TacticRegistry::default_registry();
+
+    // 1. Multi-octave 3D pyramid exercises CpuOctaveLayout and GpuOctaveSchedule.
+    {
+        Var x("x"), y("y"), c("c");
+        ImageParam in(Float(32), 3, "p2_in");
+        in.set_estimates({{0, 512}, {0, 512}, {0, 4}});
+        Func d1("p2_d1"), d2("p2_d2"), out("p2_out");
+        d1(x, y, c) = 0.25f * (in(clamp(2 * x, 0, 511), clamp(2 * y, 0, 511), c) +
+                               in(clamp(2 * x + 1, 0, 511), clamp(2 * y, 0, 511), c) +
+                               in(clamp(2 * x, 0, 511), clamp(2 * y + 1, 0, 511), c) +
+                               in(clamp(2 * x + 1, 0, 511), clamp(2 * y + 1, 0, 511), c));
+        d2(x, y, c) = 0.25f * (d1(clamp(2 * x, 0, 255), clamp(2 * y, 0, 255), c) +
+                               d1(clamp(2 * x + 1, 0, 255), clamp(2 * y, 0, 255), c) +
+                               d1(clamp(2 * x, 0, 255), clamp(2 * y + 1, 0, 255), c) +
+                               d1(clamp(2 * x + 1, 0, 255), clamp(2 * y + 1, 0, 255), c));
+        out(x, y, c) = d2(x / 4, y / 4, c) + d1(x / 2, y / 2, c);
+        out.set_estimates({{0, 512}, {0, 512}, {0, 4}});
+        Pipeline pipe(out);
+
+        {
+            FuncGraphInfo dag = analyze_func_graph(pipe, x86_t, cpu_hw);
+            ScheduleTree seed = safe_root_schedule(dag, x86_t, cpu_hw);
+            const std::vector<ScheduleMove> moves = reg.propose_moves(
+                TacticalContext{dag, nullptr, x86_t, cpu_hm, tuning}.with_baseline(&seed), seed);
+            bool saw_cpu_octave = false;
+            for (const ScheduleMove &mv : moves) {
+                if (mv.tactic_name == "SlicePyramidHoist:CpuOctaveLayout") {
+                    const FuncScheduleSpec *d1s = mv.candidate.find_func(d1.name());
+                    const FuncScheduleSpec *d2s = mv.candidate.find_func(d2.name());
+                    if ((d1s && d1s->never_partition_all && !d1s->storage_order.empty() &&
+                         d1s->storage_order[0] == "c") ||
+                        (d2s && d2s->never_partition_all && !d2s->storage_order.empty() &&
+                         d2s->storage_order[0] == "c")) {
+                        saw_cpu_octave = true;
+                    }
+                }
+            }
+            PGAS_CHECK(saw_cpu_octave);
+        }
+        {
+            FuncGraphInfo dag = analyze_func_graph(pipe, cuda_t, gpu_hw);
+            ScheduleTree seed = safe_root_schedule(dag, cuda_t, gpu_hw);
+            const std::vector<ScheduleMove> moves = reg.propose_moves(
+                TacticalContext{dag, nullptr, cuda_t, gpu_hm, tuning}.with_baseline(&seed), seed);
+            bool saw_gpu_octave = false;
+            for (const ScheduleMove &mv : moves) {
+                if (mv.tactic_name == "SlicePyramidHoist:GpuOctaveSchedule") {
+                    const FuncScheduleSpec *d1s = mv.candidate.find_func(d1.name());
+                    const FuncScheduleSpec *d2s = mv.candidate.find_func(d2.name());
+                    if ((d1s && d1s->never_partition_all) || (d2s && d2s->never_partition_all)) {
+                        saw_gpu_octave = true;
+                    }
+                }
+            }
+            PGAS_CHECK(saw_gpu_octave);
+        }
+    }
+
+    // 2. Coupled RVar producer cone: prep -> filt -> red (RDom over 64).
+    {
+        Var x("x"), y("y"), c("c");
+        ImageParam in(Float(32), 3, "rc_in");
+        in.set_estimates({{0, 128}, {0, 128}, {0, 64}});
+        Func prep("rc_prep"), filt("rc_filt"), red("rc_red");
+        prep(x, y, c) = in(x, y, c) * 2.0f + 1.0f;
+        filt(x, y, c) = 0.5f * (prep(clamp(x - 1, 0, 127), y, c) + prep(clamp(x + 1, 0, 127), y, c));
+        RDom r(0, 64, "rk");
+        red(x, y) = 0.0f;
+        red(x, y) += filt(x, y, r) * 0.125f;
+        red.set_estimates({{0, 128}, {0, 128}});
+        Pipeline pipe(red);
+
+        FuncGraphInfo dag = analyze_func_graph(pipe, x86_t, cpu_hw);
+        ScheduleTree seed = safe_root_schedule(dag, x86_t, cpu_hw);
+        const std::vector<ScheduleMove> moves = reg.propose_moves(
+            TacticalContext{dag, nullptr, x86_t, cpu_hm, tuning}.with_baseline(&seed), seed);
+        bool saw_coupled_cone = false;
+        for (const ScheduleMove &mv : moves) {
+            if (mv.tactic_name == "StageOperand:CoupledRVarCone") {
+                const FuncScheduleSpec *fs = mv.candidate.find_func(filt.name());
+                const FuncScheduleSpec *ps = mv.candidate.find_func(prep.name());
+                if (fs && ps && fs->placement == PlacementKind::ComputeAt &&
+                    ps->placement == PlacementKind::ComputeAt &&
+                    fs->compute_at_func == red.name() && ps->compute_at_func == red.name() &&
+                    fs->compute_at_var == ps->compute_at_var) {
+                    saw_coupled_cone = true;
+                }
+            }
+        }
+        PGAS_CHECK(saw_coupled_cone);
+    }
+
+    // 3. Cascaded chain anchor: small single-consumer producer attached inside realized intermediate.
+    {
+        Var x("x"), y("y");
+        ImageParam in(Float(32), 2, "cc_in");
+        in.set_estimates({{0, 256}, {0, 256}});
+        Func s0("cc_s0"), s1("cc_s1"), out("cc_out");
+        s0(x, y) = 0.25f * (in(clamp(x - 1, 0, 255), y) + 2.0f * in(clamp(x, 0, 255), y) +
+                            in(clamp(x + 1, 0, 255), y));
+        s1(x, y) = 0.25f * (s0(x, clamp(y - 1, 0, 255)) + 2.0f * s0(x, clamp(y, 0, 255)) +
+                            s0(x, clamp(y + 1, 0, 255)));
+        out(x, y) = 0.5f * (s1(clamp(x - 1, 0, 255), y) + s1(clamp(x + 1, 0, 255), y));
+        out.set_estimates({{0, 256}, {0, 256}});
+        Pipeline pipe(out);
+
+        FuncGraphInfo dag = analyze_func_graph(pipe, x86_t, cpu_hw);
+        ScheduleTree seed = safe_root_schedule(dag, x86_t, cpu_hw);
+        const std::vector<ScheduleMove> moves = reg.propose_moves(
+            TacticalContext{dag, nullptr, x86_t, cpu_hm, tuning}.with_baseline(&seed), seed);
+        bool saw_cascaded_chain = false;
+        for (const ScheduleMove &mv : moves) {
+            if (mv.tactic_name == "SubgraphFusionLattice:CascadedChain") {
+                const FuncScheduleSpec *s0s = mv.candidate.find_func(s0.name());
+                if (s0s && s0s->placement == PlacementKind::ComputeAt &&
+                    s0s->compute_at_func == s1.name() && s0s->memory_type == MemoryType::Stack) {
+                    saw_cascaded_chain = true;
+                }
+            }
+        }
+        PGAS_CHECK(saw_cascaded_chain);
+    }
+    return true;
+}
+
 }  // namespace

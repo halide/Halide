@@ -1,6 +1,7 @@
 #include "tactics/TacticHelpers.h"
 
 #include "analysis/Dataflow.h"
+#include "synthesis/Tiling.h"
 
 #include <algorithm>
 #include <set>
@@ -86,6 +87,9 @@ public:
                  const ScheduleTree &base_tree,
                  std::vector<ScheduleMove> &out) const override {
         if (ctx.hw_model.caps.is_gpu) {
+            if (ctx.dag.max_pyramid_depth >= 2) {
+                propose_gpu_pyramid_octaves(ctx, base_tree, out);
+            }
             return;
         }
         for (const FuncNode &rnode : ctx.dag.nodes) {
@@ -99,9 +103,142 @@ public:
         for (const FuncNode &snode : ctx.dag.nodes) {
             propose_zc_hoist(ctx, base_tree, snode, llc_cap, out);
         }
+        propose_cpu_pyramid_octave_layout(ctx, base_tree, out);
     }
 
 private:
+    // Coordinates GPU multi-octave pyramid roots with resolution-adaptive `(bx, by)` block
+    // shapes (shrinking blocks on coarse octaves, 2x2 thread coarsening on fine octaves) and
+    // proactive `never_partition_all()` to prevent `PartitionLoops` IR/PTX compile blowup.
+    void propose_gpu_pyramid_octaves(const TacticalContext &ctx,
+                                     const ScheduleTree &base_tree,
+                                     std::vector<ScheduleMove> &out) const {
+        const HardwareProfile &hw = ctx.hw_model.raw_profile;
+        const int max_wg = (std::max)(32, ctx.hw_model.caps.max_gpu_workgroup_threads);
+        ScheduleTree cand = base_tree;
+        std::set<std::string> mutated;
+        std::string first_target;
+        int first_sg = 0;
+
+        for (const FuncNode &node : ctx.dag.nodes) {
+            if (ctx.target_subgraph_id >= 0 && node.subgraph_id != ctx.target_subgraph_id) {
+                continue;
+            }
+            if (node.is_output || is_extern_func(node) || node.pyramid_octave < 1 ||
+                node.stages.size() != 1 || !node.stages[0].is_pure ||
+                node.root_bounds.size() < 2) {
+                continue;
+            }
+            const FuncScheduleSpec *orig = base_tree.find_func(node.name);
+            if (!orig || orig->placement != PlacementKind::ComputeRoot ||
+                orig->has_lock(ScheduleLock::Stages) || orig->has_lock(ScheduleLock::SplitFactors) ||
+                has_upstream_attached_producers(base_tree, node.name)) {
+                continue;
+            }
+            const int64_t ext_x = node.root_bounds[0].extent_est;
+            const int64_t ext_y = node.root_bounds[1].extent_est;
+            GPUCandidateConfig gcfg;
+            gcfg.lattice_level = DominanceLatticeLevel::AllRoot;
+            if (ext_x <= 64 || ext_y <= 64) {
+                gcfg.bx = 8;
+                gcfg.by = 8;
+            } else if (ext_x <= 256 || ext_y <= 256) {
+                gcfg.bx = 16;
+                gcfg.by = 8;
+            } else {
+                gcfg.bx = 16;
+                gcfg.by = 16;
+                gcfg.coarsen_x = 2;
+                gcfg.coarsen_y = 2;
+            }
+            if (gcfg.bx * gcfg.by > max_wg) {
+                gcfg.by = (std::max)(1, max_wg / gcfg.bx);
+            }
+            FuncScheduleSpec scratch = *orig;
+            apply_stage_schedules(scratch, node, ctx.trace, ctx.target, hw,
+                                  CPUCandidateConfig{}, gcfg, ctx.tuning.grammar);
+            bool applied = true;
+            for (const StageScheduleSpec &st : scratch.stages) {
+                if (!tile_and_order_stage(cand, ctx.dag, node.topo_index, st)) {
+                    applied = false;
+                    break;
+                }
+            }
+            if (applied) {
+                set_func_never_partition(cand, node.topo_index, true);
+                if (FuncScheduleSpec *fs = cand.find_func(node.name)) {
+                    fs->tile_x = scratch.tile_x;
+                    fs->tile_y = scratch.tile_y;
+                    fs->unroll_factor = scratch.unroll_factor;
+                }
+                if (first_target.empty()) {
+                    first_target = node.name;
+                    first_sg = node.subgraph_id;
+                }
+                mutated.insert(node.name);
+            }
+        }
+        if (!mutated.empty() && cand.structural_hash() != base_tree.structural_hash()) {
+            emit_move(out, std::string(name()) + ":GpuOctaveSchedule", first_target, std::move(cand),
+                      first_sg, std::move(mutated), ctx.tuning.tactics.local_rewrite_priority,
+                      "coordinated multi-octave GPU pyramid roots with resolution-adaptive blocks and never_partition_all",
+                      ScheduleLock::Stages | ScheduleLock::SplitFactors);
+        }
+    }
+
+    // Reorders small inner slice axes (`k` in 3D pyramid octaves like `local_laplacian`) innermost
+    // in storage and disables boundary loop partitioning on multi-octave CPU pyramid roots.
+    void propose_cpu_pyramid_octave_layout(const TacticalContext &ctx,
+                                           const ScheduleTree &base_tree,
+                                           std::vector<ScheduleMove> &out) const {
+        ScheduleTree cand = base_tree;
+        std::set<std::string> mutated;
+        std::string first_target;
+        int first_sg = 0;
+
+        for (const FuncNode &node : ctx.dag.nodes) {
+            if (ctx.target_subgraph_id >= 0 && node.subgraph_id != ctx.target_subgraph_id) {
+                continue;
+            }
+            if (node.is_output || is_extern_func(node) || node.pyramid_octave < 1) {
+                continue;
+            }
+            const FuncScheduleSpec *orig = base_tree.find_func(node.name);
+            if (!orig || orig->placement != PlacementKind::ComputeRoot ||
+                orig->has_lock(ScheduleLock::Storage)) {
+                continue;
+            }
+            bool touched = false;
+            if (!orig->never_partition_all && set_func_never_partition(cand, node.topo_index, true)) {
+                touched = true;
+            }
+            if (node.root_bounds.size() == 3 && orig->storage_order.empty()) {
+                const int64_t ext_k = node.root_bounds[2].extent_est;
+                if (ext_k >= 2 && ext_k <= 16) {
+                    const std::vector<std::string> pargs = get_pure_storage_args(node);
+                    if (pargs.size() == 3) {
+                        std::vector<std::string> order = {pargs[2], pargs[0], pargs[1]};
+                        if (align_and_order_storage(cand, node.topo_index, order, {}, 0)) {
+                            touched = true;
+                        }
+                    }
+                }
+            }
+            if (touched) {
+                if (first_target.empty()) {
+                    first_target = node.name;
+                    first_sg = node.subgraph_id;
+                }
+                mutated.insert(node.name);
+            }
+        }
+        if (!mutated.empty() && cand.structural_hash() != base_tree.structural_hash()) {
+            emit_move(out, std::string(name()) + ":CpuOctaveLayout", first_target, std::move(cand),
+                      first_sg, std::move(mutated), ctx.tuning.tactics.local_rewrite_priority,
+                      "reordered small slice axis innermost and set never_partition_all on CPU pyramid octaves",
+                      ScheduleLock::Storage | ScheduleLock::Stages);
+        }
+    }
     void propose_invert_broadcast(const TacticalContext &ctx,
                                   const ScheduleTree &base_tree,
                                   const FuncNode &rnode,

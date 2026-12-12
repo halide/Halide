@@ -786,6 +786,89 @@ public:
                     try_variant(DominanceLatticeLevel::OuterTileComputeAt, /*allow_inl=*/false,
                                 "staged boundary/stencil intermediates into per-tile L1/Stack buffers without inlining");
                 }
+                // Cascaded chain anchor (`P -> M -> C`): for multi-stage CPU subgraphs, attach
+                // small single-consumer producers directly at their realized intermediate consumer's
+                // inner loop (`M.pg_xo` / `M.y`) in L1/Stack rather than flattening everything onto
+                // the single root sink (e.g. `camera_pipe` `corrected@curved.x`, `bilateral_grid`
+                // `histogram@blurz.y`).
+                if (sg.func_indices.size() >= 3) {
+                    ScheduleTree chain_cand = base_tree;
+                    if (sweep_subgraph_lattice(ctx, sg, DominanceLatticeLevel::SlidingRing,
+                                               /*allow_inline=*/true, chain_cand)) {
+                        const uint64_t l1_half = tier_budget_bytes(ctx, MemoryTierId::L1D) / 2;
+                        const uint64_t stack_cap = tier_budget_bytes(ctx, MemoryTierId::CPUStack);
+                        const uint64_t cascade_cap = (std::min)(l1_half, stack_cap);
+                        std::set<std::string> cascaded;
+                        for (int fi : sg.func_indices) {
+                            if (fi < 0 || static_cast<size_t>(fi) >= ctx.dag.nodes.size()) {
+                                continue;
+                            }
+                            const FuncNode &pnode = ctx.dag.nodes[static_cast<size_t>(fi)];
+                            FuncScheduleSpec &ps = chain_cand.funcs[static_cast<size_t>(fi)];
+                            if (pnode.is_output || is_extern_func(pnode) ||
+                                (ps.placement != PlacementKind::ComputeAt &&
+                                 ps.placement != PlacementKind::StoreAtComputeAt) ||
+                                ps.has_lock(ScheduleLock::Placement) ||
+                                !ps.stagings.empty() ||
+                                !nothing_anchored_to(chain_cand, pnode.name) ||
+                                any_outgoing_edge_has_gather(ctx.dag, pnode)) {
+                                continue;
+                            }
+                            const auto rs = collect_effective_read_sites(ctx.dag, chain_cand, fi);
+                            if (rs.size() != 1) {
+                                continue;
+                            }
+                            const int m_idx = rs[0].first;
+                            if (m_idx < 0 || m_idx == fi ||
+                                static_cast<size_t>(m_idx) >= ctx.dag.nodes.size()) {
+                                continue;
+                            }
+                            const FuncNode &mnode = ctx.dag.nodes[static_cast<size_t>(m_idx)];
+                            const FuncScheduleSpec &ms = chain_cand.funcs[static_cast<size_t>(m_idx)];
+                            if (mnode.stages.size() != 1 || !ms.stagings.empty() ||
+                                (ms.placement != PlacementKind::ComputeAt &&
+                                 ms.placement != PlacementKind::StoreAtComputeAt) ||
+                                ms.stages.empty() || ms.compute_at_func == pnode.name) {
+                                continue;
+                            }
+                            const SimulatedStage msim = simulate_stage_loops(mnode, ctx.trace, ms.stages[0]);
+                            std::string m_inner;
+                            if (msim.valid) {
+                                for (const SimulatedLoop &sl : msim.inner_to_outer) {
+                                    if (!sl.is_rvar && sl.annotation == LoopAnnotation::Serial) {
+                                        m_inner = sl.var;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (m_inner.empty()) {
+                                continue;
+                            }
+                            const auto mfp = compute_loop_footprint(mnode, ctx.trace, ms.stages[0], m_inner);
+                            if (!mfp.has_value()) {
+                                continue;
+                            }
+                            const std::vector<int64_t> pbox =
+                                compute_exact_producer_box_extents(ctx.dag, pnode, mnode, mfp->pure_box);
+                            const uint64_t pbytes = compute_box_bytes(pnode, pbox);
+                            if (pbytes > 0 && pbytes <= cascade_cap &&
+                                attach_compute_at(chain_cand, ctx.dag, fi, mnode.name, m_inner,
+                                                  MemoryType::Stack, /*hoist_storage=*/false)) {
+                                chain_cand.funcs[static_cast<size_t>(fi)].async_producer = false;
+                                retile_attached(chain_cand.funcs[static_cast<size_t>(fi)], pnode, ctx,
+                                                DominanceLatticeLevel::InnerSubtileComputeAt);
+                                cascaded.insert(pnode.name);
+                                cascaded.insert(mnode.name);
+                            }
+                        }
+                        if (!cascaded.empty() && chain_cand.structural_hash() != base_tree.structural_hash()) {
+                            emit_move(out, std::string(name()) + ":CascadedChain", sink_name,
+                                      std::move(chain_cand), sg.id, std::move(cascaded), prio,
+                                      "cascaded single-consumer producers into intermediate inner loops in L1/Stack",
+                                      ScheduleLock::Placement | ScheduleLock::Storage | ScheduleLock::Stages);
+                        }
+                    }
+                }
             }
         }
     }
