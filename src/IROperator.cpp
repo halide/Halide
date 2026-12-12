@@ -1571,8 +1571,9 @@ Expr fast_log(const Expr &x) {
 
 namespace {
 
-// A vectorizable sine and cosine implementation using 3-part pi reduction
-// and a degree-9 odd minimax polynomial in Horner form.
+// A vectorizable sine and cosine implementation using 3-part Cody-Waite pi
+// reduction (12+12+24 bit split for exact non-FMA products) and a degree-9
+// odd minimax polynomial in Horner form.
 Expr fast_sin_cos(const Expr &x_full, bool is_sin) {
     user_assert(x_full.type().element_of() == Float(32))
         << "fast_sin and fast_cos only work for Float(32)";
@@ -1582,18 +1583,22 @@ Expr fast_sin_cos(const Expr &x_full, bool is_sin) {
     const Type u_t = UInt(32, t.lanes());
 
     const float inv_pi = 0x1.45f306p-2f;
-    const float pi1 = -0x1.921fb6p+1f;
-    const float pi2 = 0x1.777a5cp-24f;
-    const float pi3 = 0x1.ee59dap-49f;
+    // 12+12+24 bit split of -pi so n * pi1 and n * pi2 are exact in FP32
+    // without hardware FMA (up to |n| <= 4096 for sin, |n| <= 2048 for cos).
+    const float pi1 = -0x1.922p+1f;
+    const float pi2 = 0x1.2aep-17f;
+    const float pi3 = 0x1.de973ep-30f;
 
     Expr ax = is_sin ? x_full : abs(x_full);
     Expr k_real = is_sin ? round(ax * inv_pi) : round(ax * inv_pi + 0.5f);
     Expr n = is_sin ? k_real : (k_real - 0.5f);
 
-    // Use fma() so Halide's Simplifier does not reassociate the 3-part split.
-    Expr r = fma(n, pi1, ax);
-    r = fma(n, pi2, r);
-    r = fma(n, pi3, r);
+    // Wrap each step in strict_float() so Halide's Simplifier does not
+    // reassociate the 3-part split, without emitting strict_fma libm calls
+    // on targets that lack hardware FMA.
+    Expr r = strict_float(ax + n * pi1);
+    r = strict_float(r + n * pi2);
+    r = strict_float(r + n * pi3);
     Expr z = r * r;
 
     const float c1 = -0x1.555548p-3f;
