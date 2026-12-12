@@ -1593,12 +1593,19 @@ Expr fast_sin_cos(const Expr &x_full, bool is_sin) {
     Expr k_real = is_sin ? round(ax * inv_pi) : round(ax * inv_pi + 0.5f);
     Expr n = is_sin ? k_real : (k_real - 0.5f);
 
-    // Wrap each step in strict_float() so Halide's Simplifier does not
-    // reassociate the 3-part split, without emitting strict_fma libm calls
-    // on targets that lack hardware FMA.
-    Expr r = strict_float(ax + n * pi1);
-    r = strict_float(r + n * pi2);
-    r = strict_float(r + n * pi3);
+    // Emit Call::strict_add / Call::strict_mul directly (instead of recursive
+    // strict_float()) so Halide's Simplifier does not reassociate the 3-part
+    // split, while keeping ax and k_real shared with parity and avoiding
+    // strict_fma libm calls on targets that lack hardware FMA.
+    auto strict_add = [&](const Expr &a, const Expr &b) {
+        return Call::make(t, Call::strict_add, {a, b}, Call::PureIntrinsic);
+    };
+    auto strict_mul = [&](const Expr &a, const Expr &b) {
+        return Call::make(t, Call::strict_mul, {a, b}, Call::PureIntrinsic);
+    };
+    Expr r = strict_add(ax, strict_mul(n, make_const(t, pi1)));
+    r = strict_add(r, strict_mul(n, make_const(t, pi2)));
+    r = strict_add(r, strict_mul(n, make_const(t, pi3)));
     Expr z = r * r;
 
     const float c1 = -0x1.555548p-3f;
