@@ -99,7 +99,7 @@ void propose_gpu_shared_merge(const TacticalContext &ctx,
                               MemoryType::GPUShared, /*hoist=*/false)) {
             retile_attached_gpu_shared(sh_cand.funcs[static_cast<size_t>(pnode.topo_index)],
                                        pnode, ctx, pbox, base_tree.find_func(hnode.name));
-            emit_move(out, "GroupMerge", pnode.name, std::move(sh_cand), hnode.subgraph_id,
+            emit_move(out, "PlaceFunc:GroupMerge", pnode.name, std::move(sh_cand), hnode.subgraph_id,
                       {pnode.name}, -saved_ns,
                       "staged " + format_bytes(static_cast<double>(sh_bytes)) +
                           " block tile in GPUShared at " + hnode.name + "." + outer_var +
@@ -123,7 +123,7 @@ void propose_cpu_tile_merge(const TacticalContext &ctx,
                           MemoryType::Auto, /*hoist=*/!inner_var.empty())) {
         retile_attached(tile_cand.funcs[static_cast<size_t>(pnode.topo_index)], pnode, ctx,
                         DominanceLatticeLevel::OuterTileComputeAt);
-        emit_move(out, "GroupMerge", pnode.name, std::move(tile_cand), hnode.subgraph_id,
+        emit_move(out, "PlaceFunc:GroupMerge", pnode.name, std::move(tile_cand), hnode.subgraph_id,
                   {pnode.name}, -ctx.tuning.tactics.tile_savings_share * saved_ns,
                   "fused per-tile into " + hnode.name + "." + at_v + " to eliminate root round-trip",
                   ScheduleLock::Placement | ScheduleLock::Stages);
@@ -176,7 +176,7 @@ void propose_cpu_sliding_merge(const TacticalContext &ctx,
                                         inner_var, pnode.root_bounds[1].var, fold_f)) {
                     retile_attached(slide_cand.funcs[static_cast<size_t>(pnode.topo_index)], pnode, ctx,
                                     DominanceLatticeLevel::SlidingRing);
-                    emit_move(out, "GroupMerge", pnode.name, std::move(slide_cand), hnode.subgraph_id,
+                    emit_move(out, "PlaceFunc:GroupMerge", pnode.name, std::move(slide_cand), hnode.subgraph_id,
                               {pnode.name}, -saved_ns,
                               "fused as " + std::to_string(fold_f) + "-row sliding window inside " +
                                   hnode.name + "." + inner_var + " to reuse stencil rows in cache",
@@ -204,7 +204,7 @@ void propose_group_merge(const TacticalContext &ctx,
         if (total_node_alu_ops(pnode) <= ctx.tuning.grammar.max_inlined_ast_ops * 2) {
             ScheduleTree inl = base_tree;
             if (inline_func(inl, ctx.dag, p_idx)) {
-                emit_move(out, "GroupMerge", pnode.name, std::move(inl), pnode.subgraph_id,
+                emit_move(out, "PlaceFunc:GroupMerge", pnode.name, std::move(inl), pnode.subgraph_id,
                           {pnode.name}, -ctx.tuning.tactics.inline_savings_share * saved_ns,
                           "inlined cheap producer into consumers to avoid " +
                               format_bytes(static_cast<double>(sink_bytes)) + " root buffer",
@@ -252,7 +252,7 @@ void propose_recompute_or_store(const TacticalContext &ctx,
         ScheduleTree cand = base_tree;
         if (inline_func(cand, ctx.dag, node.topo_index)) {
             const double delta_ns = node.recompute_ns - node.materialize_ns;
-            emit_move(out, "RecomputeOrStore", node.name, std::move(cand), node.subgraph_id,
+            emit_move(out, "PlaceFunc:RecomputeOrStore", node.name, std::move(cand), node.subgraph_id,
                       {node.name}, delta_ns,
                       "inlined producer because recomputing is analytically cheaper than root materialization",
                       ScheduleLock::Placement | ScheduleLock::Stages);
@@ -306,7 +306,7 @@ void propose_outward_hoist(const TacticalContext &ctx,
                         clear_compute_with_links(cand, node.name);
                         if (attach_sliding_ring(cand, ctx.dag, node.topo_index, orig->compute_at_func,
                                                 outer_store_var, orig->compute_at_var, "", 0)) {
-                            emit_local_move(out, "OutwardHoist", node.name, std::move(cand),
+                            emit_local_move(out, "PlaceFunc:OutwardHoist", node.name, std::move(cand),
                                             node.subgraph_id, {node.name, orig->compute_at_func}, prio,
                                             "hoisted storage to " + orig->compute_at_func + "." +
                                                 outer_store_var + " (StoreAtComputeAt) to cut redundant recomputation",
@@ -331,7 +331,7 @@ void propose_outward_hoist(const TacticalContext &ctx,
                         const uint32_t saved_lock = fs->lock_mask;
                         *fs = *root_tmpl;
                         fs->lock_mask = saved_lock;
-                        emit_local_move(out, "OutwardHoist", node.name, std::move(cand),
+                        emit_local_move(out, "PlaceFunc:OutwardHoist", node.name, std::move(cand),
                                         node.subgraph_id, std::move(mutated), prio,
                                         "hoisted over-recomputed producer to ComputeRoot",
                                         ScheduleLock::Placement | ScheduleLock::Storage | ScheduleLock::Stages);
@@ -339,7 +339,7 @@ void propose_outward_hoist(const TacticalContext &ctx,
                 } else if (!is_gpu && !orig->stages.empty()) {
                     if (hoist_to_root_preserving_stages(cand, ctx.dag, node.topo_index,
                                                         /*parallelize_outermost=*/true)) {
-                        emit_local_move(out, "OutwardHoist", node.name, std::move(cand),
+                        emit_local_move(out, "PlaceFunc:OutwardHoist", node.name, std::move(cand),
                                         node.subgraph_id, std::move(mutated), prio,
                                         "hoisted over-recomputed producer to ComputeRoot while preserving nested producers",
                                         ScheduleLock::Placement);
@@ -412,7 +412,7 @@ void propose_inward_fusion(const TacticalContext &ctx,
                                                             orig->memory_type, orig->hoist_storage);
                             }
                             if (applied) {
-                                emit_local_move(out, "InwardFusion", node.name, std::move(cand),
+                                emit_local_move(out, "PlaceFunc:InwardFusion", node.name, std::move(cand),
                                                 node.subgraph_id, {node.name, orig->compute_at_func}, prio,
                                                 "pushed compute_at inward to " + orig->compute_at_func + "." +
                                                     deeper_var + " to shrink working set with low recompute growth",
@@ -454,7 +454,7 @@ void propose_inward_fusion(const TacticalContext &ctx,
                                 }
                             }
                         }
-                        emit_local_move(out, "InwardFusion", node.name, std::move(cand),
+                        emit_local_move(out, "PlaceFunc:InwardFusion", node.name, std::move(cand),
                                         node.subgraph_id, {node.name, cons_name}, prio,
                                         "fused single-consumer root Func into " + cons_name + "." + outer_var +
                                             " to avoid full-buffer round-trip",
@@ -532,7 +532,7 @@ void propose_lca_ladder_step(const TacticalContext &ctx,
                     if (FuncScheduleSpec *fs = cand.find_func(node.name)) {
                         fs->bound_extents.clear();
                     }
-                    emit_local_move(out, "LcaLadderStep", node.name, std::move(cand), node.subgraph_id,
+                    emit_local_move(out, "PlaceFunc:LcaLadderStep", node.name, std::move(cand), node.subgraph_id,
                                     {node.name, orig->compute_at_func}, prio,
                                     "stepped compute_at outward along host ladder to " +
                                         orig->compute_at_func + "." + outer_v,
@@ -569,7 +569,7 @@ void propose_lca_ladder_step(const TacticalContext &ctx,
                     if (FuncScheduleSpec *fs = cand.find_func(node.name)) {
                         fs->bound_extents.clear();
                     }
-                    emit_local_move(out, "LcaLadderStep", node.name, std::move(cand), node.subgraph_id,
+                    emit_local_move(out, "PlaceFunc:LcaLadderStep", node.name, std::move(cand), node.subgraph_id,
                                     {node.name, orig->compute_at_func}, prio,
                                     "stepped compute_at inward along host ladder to " +
                                         orig->compute_at_func + "." + inner_v,
@@ -644,7 +644,7 @@ void propose_root_parallel_fuse(const TacticalContext &ctx,
             const MemoryType mem = is_gpu ? MemoryType::GPUShared : MemoryType::Auto;
             if (attach_compute_at(cand, ctx.dag, node.topo_index, cons_name, cand_v,
                                   mem, /*hoist_storage=*/!is_gpu)) {
-                emit_local_move(out, "RootParallelFuse", node.name, std::move(cand),
+                emit_local_move(out, "PlaceFunc:RootParallelFuse", node.name, std::move(cand),
                                 node.subgraph_id, {node.name, cons_name}, prio,
                                 "fused root Func at " + cons_name + "." + cand_v +
                                     (is_gpu ? " in GPUShared" : " per parallel strip"),
@@ -659,30 +659,16 @@ void propose_root_parallel_fuse(const TacticalContext &ctx,
 // and Phase 4 CEGAR `OutwardHoist`, `InwardFusion`, `LcaLadderStep`, and `RootParallelFuse`.
 class PlaceFuncTactic final : public ScheduleTactic {
 public:
-    explicit PlaceFuncTactic(TacticMode mode)
-        : mode_(mode) {
-    }
-
     std::string_view name() const override {
         return "PlaceFunc";
     }
     uint32_t triggers() const override {
-        switch (mode_) {
-        case TacticMode::Seed:
-            return TacticTrigger::Seed | TacticTrigger::GroupMerge;
-        case TacticMode::Cegar:
-            return TacticTrigger::MemoryBound | TacticTrigger::ComputeBound | TacticTrigger::LaunchBound;
-        case TacticMode::All:
-        default:
-            return TacticTrigger::Seed | TacticTrigger::GroupMerge |
-                   TacticTrigger::MemoryBound | TacticTrigger::ComputeBound |
-                   TacticTrigger::LaunchBound;
-        }
+        return TacticTrigger::Seed | TacticTrigger::GroupMerge | TacticTrigger::CegarPhase |
+               TacticTrigger::MemoryBound | TacticTrigger::ComputeBound | TacticTrigger::LaunchBound;
     }
 
     std::string diagnose_missed(const ExplainContext &ctx, int func_idx) const override {
-        if (mode_ == TacticMode::Cegar || func_idx < 0 ||
-            static_cast<size_t>(func_idx) >= ctx.dag.nodes.size() ||
+        if (func_idx < 0 || static_cast<size_t>(func_idx) >= ctx.dag.nodes.size() ||
             static_cast<size_t>(func_idx) >= ctx.tree.funcs.size()) {
             return {};
         }
@@ -710,28 +696,27 @@ public:
     void propose(const TacticalContext &ctx,
                  const ScheduleTree &base_tree,
                  std::vector<ScheduleMove> &out) const override {
-        if (mode_ != TacticMode::Cegar) {
+        const bool want_seed = ctx.wants_seed();
+        const bool want_cegar = ctx.wants_cegar();
+        if (want_seed) {
             propose_group_merge(ctx, base_tree, out);
         }
-        if (mode_ == TacticMode::All) {
+        if (want_seed && want_cegar) {
             propose_recompute_or_store(ctx, base_tree, out);
         }
-        if (mode_ != TacticMode::Seed) {
+        if (want_cegar) {
             propose_outward_hoist(ctx, base_tree, out);
             propose_inward_fusion(ctx, base_tree, out);
             propose_lca_ladder_step(ctx, base_tree, out);
             propose_root_parallel_fuse(ctx, base_tree, out);
         }
     }
-
-private:
-    TacticMode mode_;
 };
 
 }  // namespace
 
-std::unique_ptr<ScheduleTactic> make_place_func_tactic(TacticMode mode) {
-    return std::make_unique<PlaceFuncTactic>(mode);
+std::unique_ptr<ScheduleTactic> make_place_func_tactic() {
+    return std::make_unique<PlaceFuncTactic>();
 }
 
 }  // namespace ProfileGuided

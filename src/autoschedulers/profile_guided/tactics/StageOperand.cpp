@@ -71,7 +71,7 @@ void propose_memory_tier_promotion(const TacticalContext &ctx,
         if (!is_gpu && bytes <= stack_budget && !orig->hoist_storage) {
             ScheduleTree cand = base_tree;
             if (bind_execution_unit(cand, node.topo_index, 0, {}, {}, {}, MemoryType::Stack)) {
-                emit_move(out, "MemoryTierPromotion", node.name, std::move(cand),
+                emit_move(out, "StageOperand:MemoryTierPromotion", node.name, std::move(cand),
                           node.subgraph_id, {node.name}, prio,
                           "promoted nested tile buffer (" + format_bytes(static_cast<double>(bytes)) +
                               " <= " + format_bytes(static_cast<double>(stack_budget)) +
@@ -81,7 +81,7 @@ void propose_memory_tier_promotion(const TacticalContext &ctx,
         } else if (is_gpu && bytes <= shared_budget / 2) {
             ScheduleTree cand = base_tree;
             if (bind_execution_unit(cand, node.topo_index, 0, {}, {}, {}, MemoryType::GPUShared)) {
-                emit_move(out, "MemoryTierPromotion", node.name, std::move(cand),
+                emit_move(out, "StageOperand:MemoryTierPromotion", node.name, std::move(cand),
                           node.subgraph_id, {node.name}, prio,
                           "promoted nested GPU tile (" + format_bytes(static_cast<double>(bytes)) +
                               ") to GPUShared memory for cross-thread reuse",
@@ -216,44 +216,14 @@ void propose_edge_operand_staging(const TacticalContext &ctx,
             continue;
         }
 
-        StagingSpec wrap;
-        wrap.kind = StagingKind::WrapEdge;
-        wrap.consumer_funcs = {cnode->name};
-        wrap.anchor_func = anchor_node->name;
-        wrap.compute_at_var = at_var;
-        wrap.memory_type = is_gpu ? MemoryType::GPUShared : MemoryType::Stack;
-        wrap.hoist_storage = false;
-        wrap.vec_lanes = is_gpu ? 1 : natural_vector_lanes(pnode, ctx.hw_model.raw_profile);
-        if (is_gpu) {
-            GPUCandidateConfig fb;
-            fb.bx = ctx.tuning.tactics.shared_merge_block_x;
-            fb.by = ctx.tuning.tactics.shared_merge_block_y;
-            const auto [hbx, hby] = extract_effective_gpu_threads(*anchor_spec, fb);
-            const int64_t e0 = !pbox.empty() ? pbox[0] : 1;
-            adapt_gpu_shared_in_threads(
-                pnode, ctx.target, ctx.hw_model.raw_profile, e0, hbx, hby,
-                wrap.bx, wrap.by, wrap.vec_lanes);
-            wrap.align_modulus = compute_coprime_stride_modulus(
-                pnode, pbox, /*is_gpu_shared=*/true, wrap.vec_lanes,
-                ctx.hw_model.raw_profile, ctx.tuning.grammar);
-            if (ctx.tuning.grammar.enable_gpu_shared_async &&
-                !ctx.hw_model.caps.async_copy_units.empty()) {
-                GPUCandidateConfig ag;
-                ag.use_async_shared_copy = true;
-                try_upgrade_to_gpu_shared_async(
-                    pnode, *anchor_node, pspec->placement, pbox, ctx.target, ag,
-                    ctx.tuning.grammar, wrap);
-            }
-        } else {
-            wrap.bx = ctx.tuning.tactics.shared_merge_block_x;
-            wrap.by = ctx.tuning.tactics.shared_merge_block_y;
-        }
-        wrap.est_bytes = box_bytes;
+        StagingSpec wrap = build_edge_staging_spec(
+            ctx, pnode, pspec->placement, *anchor_node, *anchor_spec, {cnode->name}, at_var,
+            pbox, box_bytes, is_gpu ? MemoryType::GPUShared : MemoryType::Stack);
         const bool is_async = (wrap.memory_type == MemoryType::GPUSharedAsync);
 
         ScheduleTree cand = base_tree;
         if (wrap_stage_edge(cand, ctx.dag, pnode.topo_index, std::move(wrap))) {
-            emit_move(out, "EdgeOperandStaging", pnode.name, std::move(cand),
+            emit_move(out, "StageOperand:EdgeOperand", pnode.name, std::move(cand),
                       cnode->subgraph_id, {pnode.name, cnode->name}, prio,
                       "staged reused " + format_bytes(static_cast<double>(box_bytes)) +
                           " operand tile in " +
@@ -400,41 +370,12 @@ void propose_rvar_slice_staging(const TacticalContext &ctx,
             if (!is_gpu && slice_bytes > stack_budget) {
                 continue;
             }
-            StagingSpec wrap;
-            wrap.kind = StagingKind::WrapEdge;
-            wrap.consumer_funcs = {cnode->name};
-            wrap.anchor_func = cnode->name;
-            wrap.compute_at_var = rvar_loop;
-            wrap.memory_type = mem;
-            wrap.vec_lanes = is_gpu ? 1 : natural_vector_lanes(pnode, ctx.hw_model.raw_profile);
-            if (is_gpu) {
-                GPUCandidateConfig fb;
-                fb.bx = ctx.tuning.tactics.shared_merge_block_x;
-                fb.by = ctx.tuning.tactics.shared_merge_block_y;
-                const auto [hbx, hby] = extract_effective_gpu_threads(*cspec, fb);
-                const int64_t e0 = !pbox.empty() ? pbox[0] : 1;
-                adapt_gpu_shared_in_threads(
-                    pnode, ctx.target, ctx.hw_model.raw_profile, e0, hbx, hby,
-                    wrap.bx, wrap.by, wrap.vec_lanes);
-                wrap.align_modulus = compute_coprime_stride_modulus(
-                    pnode, pbox, /*is_gpu_shared=*/true, wrap.vec_lanes,
-                    ctx.hw_model.raw_profile, ctx.tuning.grammar);
-                if (ctx.tuning.grammar.enable_gpu_shared_async &&
-                    !ctx.hw_model.caps.async_copy_units.empty()) {
-                    GPUCandidateConfig ag;
-                    ag.use_async_shared_copy = true;
-                    try_upgrade_to_gpu_shared_async(
-                        pnode, *cnode, pspec->placement, pbox, ctx.target, ag,
-                        ctx.tuning.grammar, wrap);
-                }
-            } else {
-                wrap.bx = ctx.tuning.tactics.shared_merge_block_x;
-                wrap.by = ctx.tuning.tactics.shared_merge_block_y;
-            }
-            wrap.est_bytes = slice_bytes;
+            StagingSpec wrap = build_edge_staging_spec(
+                ctx, pnode, pspec->placement, *cnode, *cspec, {cnode->name}, rvar_loop,
+                pbox, slice_bytes, mem);
             const bool is_async = (wrap.memory_type == MemoryType::GPUSharedAsync);
             if (wrap_stage_edge(cand, ctx.dag, pnode.topo_index, std::move(wrap))) {
-                emit_move(out, "RVarSliceStaging", pnode.name, std::move(cand),
+                emit_move(out, "StageOperand:RVarSlice", pnode.name, std::move(cand),
                           cnode->subgraph_id, {pnode.name, cnode->name}, prio,
                           "staged " + format_bytes(static_cast<double>(slice_bytes)) +
                               " RVar input panel in " +
@@ -463,7 +404,7 @@ void propose_rvar_slice_staging(const TacticalContext &ctx,
                     retile_attached(*fs, pnode, ctx, DominanceLatticeLevel::OuterTileComputeAt);
                 }
             }
-            emit_move(out, "RVarSliceStaging", pnode.name, cand,
+            emit_move(out, "StageOperand:RVarSlice", pnode.name, cand,
                       cnode->subgraph_id, {pnode.name, cnode->name}, prio,
                       "fused RVar-bound producer (" + format_bytes(static_cast<double>(slice_bytes)) +
                           " slice) at " + cnode->name + "." + rvar_loop + " in " +
@@ -621,20 +562,14 @@ void propose_external_gather_staging(const TacticalContext &ctx,
                 continue;
             }
 
-            StagingSpec wrap;
-            wrap.kind = StagingKind::WrapEdge;
-            wrap.consumer_funcs = {cnode->name};
-            wrap.anchor_func = cnode->name;
-            wrap.compute_at_var = anchor_var;
-            wrap.memory_type = is_gpu ? MemoryType::GPUShared : MemoryType::Stack;
-            wrap.vec_lanes = is_gpu ? 1 : natural_vector_lanes(pnode, ctx.hw_model.raw_profile);
-            wrap.bx = ctx.tuning.tactics.shared_merge_block_x;
-            wrap.by = ctx.tuning.tactics.shared_merge_block_y;
-            wrap.est_bytes = box_bytes;
+            StagingSpec wrap = build_edge_staging_spec(
+                ctx, pnode, pspec->placement, *cnode, *cspec, {cnode->name}, anchor_var,
+                pbox, box_bytes, is_gpu ? MemoryType::GPUShared : MemoryType::Stack,
+                /*adapt_gpu_threads=*/false);
 
             ScheduleTree cand = base_tree;
             if (wrap_stage_edge(cand, ctx.dag, pnode.topo_index, std::move(wrap))) {
-                emit_move(out, "ExternalGatherStaging", pnode.name, std::move(cand),
+                emit_move(out, "StageOperand:ExternalGather", pnode.name, std::move(cand),
                           cnode->subgraph_id, {pnode.name, cnode->name}, prio,
                           "staged coarse/gathered " + format_bytes(static_cast<double>(box_bytes)) +
                               " external brick in " +
@@ -699,7 +634,7 @@ void propose_async_shared_copy(const TacticalContext &ctx,
             }
         }
         if (!mutated.empty()) {
-            emit_move(out, "AsyncSharedCopy", anchor->name, std::move(cand),
+            emit_move(out, "StageOperand:AsyncSharedCopy", anchor->name, std::move(cand),
                       anchor->subgraph_id, std::move(mutated), prio,
                       "upgraded GPUShared .in() panel(s) at " + key.first + "." + key.second +
                           " to GPUSharedAsync (cp.async)",
@@ -765,7 +700,7 @@ void propose_double_stage_register(const TacticalContext &ctx,
                 continue;
             }
             fs->stagings[si] = std::move(upgraded);
-            emit_move(out, "DoubleStageRegister", node.name, std::move(cand),
+            emit_move(out, "StageOperand:DoubleStageRegister", node.name, std::move(cand),
                       cnode->subgraph_id, {node.name, cnode->name}, prio,
                       "added register double-staging (.in().in()) at " + cnode->name + "." +
                           fs->stagings[si].reg_compute_at_var +
@@ -812,7 +747,7 @@ void propose_double_stage_register(const TacticalContext &ctx,
             const std::string reg_at_var = reg_in.compute_at_var;
             ScheduleTree cand = base_tree;
             if (wrap_stage_edge(cand, ctx.dag, node.topo_index, std::move(reg_in))) {
-                emit_move(out, "DoubleStageRegister", node.name, std::move(cand),
+                emit_move(out, "StageOperand:DoubleStageRegister", node.name, std::move(cand),
                           hnode->subgraph_id, {node.name, hnode->name}, prio,
                           "added per-thread register load staging (.in()) on GPUShared tile at " +
                               hnode->name + "." + reg_at_var,

@@ -33,7 +33,12 @@ constexpr uint32_t ComputeBound = 1u << 3;    // High ALU/byte, register pressur
 constexpr uint32_t GatherScatter = 1u << 4;   // Gathers/scatters, layout transposes
 constexpr uint32_t LowParallelism = 1u << 5;  // Underutilized threads or small task count
 constexpr uint32_t LaunchBound = 1u << 6;     // Launch/fusion/sibling overhead
-constexpr uint32_t Cegar = MemoryBound | ComputeBound | GatherScatter | LowParallelism | LaunchBound;
+constexpr uint32_t CegarPhase = 1u << 7;      // Phase 4 CEGAR bottleneck refinement
+constexpr uint32_t PhaseMask = Seed | GroupMerge | CegarPhase;
+constexpr uint32_t SeedAll =
+    Seed | GroupMerge | MemoryBound | ComputeBound | GatherScatter | LowParallelism | LaunchBound;
+constexpr uint32_t Cegar =
+    CegarPhase | MemoryBound | ComputeBound | GatherScatter | LowParallelism | LaunchBound;
 constexpr uint32_t All = Seed | GroupMerge | Cegar;
 }  // namespace TacticTrigger
 
@@ -65,6 +70,17 @@ struct TacticalContext {
     const std::vector<int> *bottleneck_indices = nullptr;
     // Optional subgraph scope; when >= 0, whole-subgraph tactics target only this subgraph.
     int target_subgraph_id = -1;
+    // Trigger mask active for the current `TacticRegistry::propose_*` dispatch.
+    uint32_t active_triggers = TacticTrigger::SeedAll;
+
+    bool wants_seed() const {
+        const bool has_phase = (active_triggers & TacticTrigger::PhaseMask) != 0u;
+        return !has_phase ||
+               (active_triggers & (TacticTrigger::Seed | TacticTrigger::GroupMerge)) != 0u;
+    }
+    bool wants_cegar() const {
+        return (active_triggers & TacticTrigger::CegarPhase) != 0u;
+    }
 
     TacticalContext with_telemetry(const std::map<std::string, FuncProfileMetrics> *t) const {
         TacticalContext c = *this;
@@ -137,31 +153,24 @@ public:
     // Proposes raw un-legalized `ScheduleMove`s across registered tactics matching `trigger_mask`.
     std::vector<ScheduleMove> propose_raw_moves(const TacticalContext &ctx,
                                                 const ScheduleTree &base_tree,
-                                                uint32_t trigger_mask = TacticTrigger::All) const;
+                                                uint32_t trigger_mask = TacticTrigger::SeedAll) const;
 
     // Proposes deduplicated, legalized `ScheduleMove`s across matching registered tactics,
     // ranked ascending by `estimated_delta_ns` (most negative = highest priority first).
     std::vector<ScheduleMove> propose_moves(const TacticalContext &ctx,
                                             const ScheduleTree &base_tree,
-                                            uint32_t trigger_mask = TacticTrigger::All) const;
+                                            uint32_t trigger_mask = TacticTrigger::SeedAll) const;
 
     // Convenience wrapper returning deduplicated `ScheduleTree` candidates in priority order.
     std::vector<ScheduleTree> propose_candidates(const TacticalContext &ctx,
                                                  const ScheduleTree &base_tree,
-                                                 uint32_t trigger_mask = TacticTrigger::All) const;
+                                                 uint32_t trigger_mask = TacticTrigger::SeedAll) const;
 
-    // Phase 2 seeding & Phase 3 group-merge tactics: FuseSubgraph, PlaceFunc(Seed),
-    // SplitConsumers(Seed), SchedulePyramid, TileReduction, ParallelizeReduction,
-    // StageOperand, TuneLoops(Seed), FuseSiblings, and TuneExecution(Seed).
+    // Unified registry containing all 10 orthogonal verb-noun tactics across all search phases
+    // (`FuseSubgraph`, `PlaceFunc`, `SplitConsumers`, `SchedulePyramid`, `TileReduction`,
+    // `ParallelizeReduction`, `StageOperand`, `TuneLoops`, `ReorderStorage`, `TuneExecution`),
+    // routed purely by `trigger_mask` and inspected by `ScheduleExplainer`.
     static const TacticRegistry &default_registry();
-
-    // Phase 4 CEGAR tactics: FuseSiblings, SpecializeGuards, ReorderStorage,
-    // TuneLoops(Cegar), PlaceFunc(Cegar), SplitConsumers(Cegar), and TuneExecution(Cegar).
-    static const TacticRegistry &cegar_registry();
-
-    // Unified registry containing all 12 orthogonal tactics across all phases, used by
-    // trigger-filtered search and `ScheduleExplainer`.
-    static const TacticRegistry &all_tactics();
 
 private:
     std::vector<std::unique_ptr<ScheduleTactic>> tactics_;

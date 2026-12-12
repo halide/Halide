@@ -34,7 +34,7 @@ void propose_never_partition_and_prefetch_moves(const TacticalContext &ctx,
         if (has_clamp_or_stencil) {
             ScheduleTree cand = base_tree;
             if (set_func_never_partition(cand, node.topo_index, true)) {
-                emit_local_move(out, "ToggleNeverPartition", node.name, std::move(cand),
+                emit_local_move(out, "TuneExecution:NeverPartition", node.name, std::move(cand),
                                 node.subgraph_id, {node.name}, prio,
                                 "disabled boundary loop partitioning (never_partition_all) to shrink code size",
                                 ScheduleLock::Stages);
@@ -70,7 +70,7 @@ void propose_never_partition_and_prefetch_moves(const TacticalContext &ctx,
                 ScheduleTree cand = base_tree;
                 if (add_stage_prefetch(cand, node.topo_index, orig->stages[0].stage_index,
                                        PrefetchSpec{pn->name, scan_var, scan_var, 2})) {
-                    emit_local_move(out, "InjectPrefetch", node.name, std::move(cand),
+                    emit_local_move(out, "TuneExecution:InjectPrefetch", node.name, std::move(cand),
                                     node.subgraph_id, {node.name}, prio,
                                     "injected CPU prefetch of " + pn->name + " along " + scan_var +
                                         " to hide memory latency",
@@ -82,32 +82,48 @@ void propose_never_partition_and_prefetch_moves(const TacticalContext &ctx,
     }
 }
 
+void propose_specialize_guards(const TacticalContext &ctx,
+                               const ScheduleTree &base_tree,
+                               std::vector<ScheduleMove> &out) {
+    ScheduleTree guarded = base_tree;
+    if (!synthesize_guards(guarded, ctx.dag, ctx.tuning.grammar)) {
+        return;
+    }
+    std::set<std::string> g_mut;
+    int g_sg = 0;
+    std::string first_fn;
+    for (size_t i = 0; i < ctx.dag.nodes.size() && i < guarded.funcs.size(); ++i) {
+        if (guarded.funcs[i].param_guards.size() != base_tree.funcs[i].param_guards.size()) {
+            g_mut.insert(ctx.dag.nodes[i].name);
+            g_sg = ctx.dag.nodes[i].subgraph_id;
+            if (first_fn.empty()) {
+                first_fn = ctx.dag.nodes[i].name;
+            }
+        }
+    }
+    if (!g_mut.empty()) {
+        emit_move(out, "TuneExecution:SpecializeGuards", first_fn, std::move(guarded), g_sg,
+                  std::move(g_mut), ctx.tuning.tactics.guard_synthesis_priority,
+                  "attached fast-path .specialize() guards for expected runtime extents and strides",
+                  ScheduleLock::Stages);
+    }
+}
+
 class TuneExecutionTactic final : public ScheduleTactic {
 public:
-    explicit TuneExecutionTactic(TacticMode mode)
-        : mode_(mode) {
-    }
-
     std::string_view name() const override {
         return "TuneExecution";
     }
     uint32_t triggers() const override {
-        switch (mode_) {
-        case TacticMode::Seed:
-            return TacticTrigger::Seed;
-        case TacticMode::Cegar:
-            return TacticTrigger::ComputeBound | TacticTrigger::MemoryBound;
-        case TacticMode::All:
-        default:
-            return TacticTrigger::Seed | TacticTrigger::ComputeBound | TacticTrigger::MemoryBound;
-        }
+        return TacticTrigger::Seed | TacticTrigger::CegarPhase |
+               TacticTrigger::ComputeBound | TacticTrigger::MemoryBound | TacticTrigger::LaunchBound;
     }
 
     void propose(const TacticalContext &ctx,
                  const ScheduleTree &base_tree,
                  std::vector<ScheduleMove> &out) const override {
         const double prio = ctx.tuning.tactics.local_rewrite_priority;
-        if (mode_ != TacticMode::Cegar && ctx.hw_model.caps.supports_cuda_max_registers &&
+        if (ctx.wants_seed() && ctx.hw_model.caps.supports_cuda_max_registers &&
             !ctx.tuning.grammar.gpu_max_registers_candidates.empty()) {
             // In Seed mode, emit a single occupancy-raising `gpu_max_registers` cap (64) on
             // high-register-pressure GPU root kernels (coarsened/unrolled or heavy ALU) so
@@ -141,7 +157,7 @@ public:
                 if (bind_execution_unit(
                         reg_cand, node.topo_index, 0, {}, {},
                         {TargetDirective{TargetDirectiveKind::CUDAMaxRegisters, "", seed_cap}})) {
-                    emit_local_move(out, "MaxRegisters", node.name, std::move(reg_cand),
+                    emit_local_move(out, "TuneExecution:MaxRegisters", node.name, std::move(reg_cand),
                                     node.subgraph_id, {node.name}, prio,
                                     "capped CUDA registers per thread to " + std::to_string(seed_cap) +
                                         " on high-register-pressure root kernel to raise SM occupancy",
@@ -150,9 +166,10 @@ public:
                 }
             }
         }
-        if (mode_ == TacticMode::Seed) {
+        if (!ctx.wants_cegar()) {
             return;
         }
+        propose_specialize_guards(ctx, base_tree, out);
         const std::vector<int> b_indices = resolve_cegar_bottlenecks(ctx);
         for (size_t bi = 0; bi < b_indices.size(); ++bi) {
             const int b_idx = b_indices[bi];
@@ -183,7 +200,7 @@ public:
                         if (bind_execution_unit(
                                 reg_cand, root_k_idx, 0, {}, {},
                                 {TargetDirective{TargetDirectiveKind::CUDAMaxRegisters, "", cap}})) {
-                            emit_local_move(out, "MaxRegisters", ctx.dag.nodes[root_k_idx].name,
+                            emit_local_move(out, "TuneExecution:MaxRegisters", ctx.dag.nodes[root_k_idx].name,
                                             std::move(reg_cand), ctx.dag.nodes[root_k_idx].subgraph_id,
                                             {ctx.dag.nodes[root_k_idx].name}, prio,
                                             "capped CUDA registers per thread to " + std::to_string(cap) +
@@ -195,15 +212,12 @@ public:
             }
         }
     }
-
-private:
-    TacticMode mode_;
 };
 
 }  // namespace
 
-std::unique_ptr<ScheduleTactic> make_tune_execution_tactic(TacticMode mode) {
-    return std::make_unique<TuneExecutionTactic>(mode);
+std::unique_ptr<ScheduleTactic> make_tune_execution_tactic() {
+    return std::make_unique<TuneExecutionTactic>();
 }
 
 }  // namespace ProfileGuided

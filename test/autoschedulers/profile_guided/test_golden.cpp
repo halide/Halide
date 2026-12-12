@@ -510,7 +510,7 @@ std::string snapshot_case(const Fixture &fx, Pipeline &pipeline, const GoldenTar
     o << "synthetic_bottlenecks=" << join(bottlenecks) << "\n";
     const TacticalContext cegar_ctx = ctx.with_telemetry(&telemetry).with_bottlenecks(&bottlenecks);
     dump_moves(o, "cegar_registry_raw(roofline_winner)",
-               TacticRegistry::cegar_registry().propose_raw_moves(cegar_ctx, winner));
+               TacticRegistry::default_registry().propose_raw_moves(cegar_ctx, winner, TacticTrigger::Cegar));
     return o.str();
 }
 

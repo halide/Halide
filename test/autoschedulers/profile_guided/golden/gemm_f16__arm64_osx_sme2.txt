@@ -350,27 +350,27 @@ hgemm_prod
 }
 
 == default_registry(analytical_seed) moves=12 ==
-AccumulatorBlocking func=hgemm_prod hash=0x03399c9eecd6d3f0 delta=-1e+04 {inline=2 par=1 root=2 unroll=3 vec=3}
-AccumulatorBlocking func=hgemm_prod hash=0x526afc794f5919b0 delta=-1e+04 {at=1 inline=2 mem_Stack=1 root=1 unroll=3 vec=3}
-AccumulatorBlocking func=hgemm_prod hash=0xa0939a0540761725 delta=-1e+04 {at=1 inline=2 mem_Stack=1 root=1 unroll=4 vec=3}
-AccumulatorBlocking func=hgemm_prod hash=0xaf4eaf0a2c93a258 delta=-1e+04 {at=1 inline=2 mem_Stack=1 root=1 unroll=3 vec=3}
-AccumulatorBlocking func=hgemm_prod hash=0xc9a6166e8faf50f1 delta=-1e+04 {at=1 inline=2 mem_Stack=1 root=1 unroll=4 vec=3}
-CacheBlockTiling func=hgemm_out hash=0x9ba47eee63f95f96 delta=-1e+04 {inline=2 par=1 root=2 vec=3}
-CacheBlockTiling func=hgemm_prod hash=0xc7805a5f1cc19b8c delta=-1e+04 {fuse=1 inline=2 par=1 root=2 vec=3}
 FuseSubgraph func=hgemm_out hash=0x362a42bf3bb3aff0 delta=-1e+04 {at=1 inline=2 mem_Stack=1 root=1 vec=3}
 FuseSubgraph func=hgemm_out hash=0xa3da7e8aae265517 delta=-1e+04 {at=1 inline=2 mem_Stack=1 root=1 vec=3}
-GroupMerge func=hgemm_prod hash=0x601e828775a4aaa0 delta=-2.017e+04 {at=1 hoist=1 inline=2 root=1 vec=3}
-RVarSliceStaging func=hgemm_A_im hash=0x540189cb057343d3 delta=-1e+04 {inline=2 par=1 root=2 vec=3 wrap_edge=1}
-RVarSliceStaging func=hgemm_B_im hash=0x6859f236658a0d1b delta=-1e+04 {inline=2 par=1 root=2 vec=3 wrap_edge=1}
+PlaceFunc:GroupMerge func=hgemm_prod hash=0x601e828775a4aaa0 delta=-2.017e+04 {at=1 hoist=1 inline=2 root=1 vec=3}
+StageOperand:RVarSlice func=hgemm_A_im hash=0x540189cb057343d3 delta=-1e+04 {inline=2 par=1 root=2 vec=3 wrap_edge=1}
+StageOperand:RVarSlice func=hgemm_B_im hash=0x6859f236658a0d1b delta=-1e+04 {inline=2 par=1 root=2 vec=3 wrap_edge=1}
+TileReduction:AccumulatorBlocking func=hgemm_prod hash=0x03399c9eecd6d3f0 delta=-1e+04 {inline=2 par=1 root=2 unroll=3 vec=3}
+TileReduction:AccumulatorBlocking func=hgemm_prod hash=0x526afc794f5919b0 delta=-1e+04 {at=1 inline=2 mem_Stack=1 root=1 unroll=3 vec=3}
+TileReduction:AccumulatorBlocking func=hgemm_prod hash=0xa0939a0540761725 delta=-1e+04 {at=1 inline=2 mem_Stack=1 root=1 unroll=4 vec=3}
+TileReduction:AccumulatorBlocking func=hgemm_prod hash=0xaf4eaf0a2c93a258 delta=-1e+04 {at=1 inline=2 mem_Stack=1 root=1 unroll=3 vec=3}
+TileReduction:AccumulatorBlocking func=hgemm_prod hash=0xc9a6166e8faf50f1 delta=-1e+04 {at=1 inline=2 mem_Stack=1 root=1 unroll=4 vec=3}
+TuneLoops:CacheBlockTiling func=hgemm_out hash=0x9ba47eee63f95f96 delta=-1e+04 {inline=2 par=1 root=2 vec=3}
+TuneLoops:CacheBlockTiling func=hgemm_prod hash=0xc7805a5f1cc19b8c delta=-1e+04 {fuse=1 inline=2 par=1 root=2 vec=3}
 synthetic_bottlenecks=[2,3]
 == cegar_registry_raw(roofline_winner) moves=10 ==
-TileAndUnroll func=hgemm_out hash=0x54e8fa423adfa6b6 delta=-1e+04 {at=1 inline=2 mem_Stack=1 root=1 unroll=4 vec=3 wrap_edge=1}
-TileAndUnroll func=hgemm_out hash=0x69819d74184862ce delta=-1e+04 {at=1 inline=2 mem_Stack=1 root=1 unroll=4 vec=3 wrap_edge=1}
-TileAndUnroll func=hgemm_out hash=0xa466d8ebc8cc6946 delta=-1e+04 {at=1 inline=2 mem_Stack=1 root=1 unroll=4 vec=3 wrap_edge=1}
-TileAndUnroll func=hgemm_out hash=0xa4727b67c360a215 delta=-1e+04 {at=1 inline=2 mem_Stack=1 root=1 unroll=5 vec=3 wrap_edge=1}
-TileAndUnroll func=hgemm_out hash=0xb4b37fb80b9726a6 delta=-1e+04 {at=1 inline=2 mem_Stack=1 root=1 unroll=4 vec=3 wrap_edge=1}
-TileAndUnroll func=hgemm_prod hash=0x2c5c1cacd16ea672 delta=-1e+04 {at=1 inline=2 mem_Stack=1 root=1 unroll=4 vec=3 wrap_edge=1}
-TileAndUnroll func=hgemm_prod hash=0x5328f60694a80b56 delta=-1e+04 {at=1 inline=2 mem_Stack=1 root=1 unroll=4 vec=3 wrap_edge=1}
-TileAndUnroll func=hgemm_prod hash=0x634596ea5f00106c delta=-1e+04 {at=1 inline=2 mem_Stack=1 root=1 unroll=4 vec=3 wrap_edge=1}
-TileAndUnroll func=hgemm_prod hash=0xae6ff478e99aa31c delta=-1e+04 {at=1 inline=2 root=1 unroll=4 vec=3 wrap_edge=1}
-ToggleNeverPartition func=hgemm_prod hash=0x1e529ef7751171ff delta=-1e+04 {at=1 inline=2 mem_Stack=1 root=1 unroll=4 vec=3 wrap_edge=1}
+TuneExecution:NeverPartition func=hgemm_prod hash=0x1e529ef7751171ff delta=-1e+04 {at=1 inline=2 mem_Stack=1 root=1 unroll=4 vec=3 wrap_edge=1}
+TuneLoops:TileAndUnroll func=hgemm_out hash=0x54e8fa423adfa6b6 delta=-1e+04 {at=1 inline=2 mem_Stack=1 root=1 unroll=4 vec=3 wrap_edge=1}
+TuneLoops:TileAndUnroll func=hgemm_out hash=0x69819d74184862ce delta=-1e+04 {at=1 inline=2 mem_Stack=1 root=1 unroll=4 vec=3 wrap_edge=1}
+TuneLoops:TileAndUnroll func=hgemm_out hash=0xa466d8ebc8cc6946 delta=-1e+04 {at=1 inline=2 mem_Stack=1 root=1 unroll=4 vec=3 wrap_edge=1}
+TuneLoops:TileAndUnroll func=hgemm_out hash=0xa4727b67c360a215 delta=-1e+04 {at=1 inline=2 mem_Stack=1 root=1 unroll=5 vec=3 wrap_edge=1}
+TuneLoops:TileAndUnroll func=hgemm_out hash=0xb4b37fb80b9726a6 delta=-1e+04 {at=1 inline=2 mem_Stack=1 root=1 unroll=4 vec=3 wrap_edge=1}
+TuneLoops:TileAndUnroll func=hgemm_prod hash=0x2c5c1cacd16ea672 delta=-1e+04 {at=1 inline=2 mem_Stack=1 root=1 unroll=4 vec=3 wrap_edge=1}
+TuneLoops:TileAndUnroll func=hgemm_prod hash=0x5328f60694a80b56 delta=-1e+04 {at=1 inline=2 mem_Stack=1 root=1 unroll=4 vec=3 wrap_edge=1}
+TuneLoops:TileAndUnroll func=hgemm_prod hash=0x634596ea5f00106c delta=-1e+04 {at=1 inline=2 mem_Stack=1 root=1 unroll=4 vec=3 wrap_edge=1}
+TuneLoops:TileAndUnroll func=hgemm_prod hash=0xae6ff478e99aa31c delta=-1e+04 {at=1 inline=2 root=1 unroll=4 vec=3 wrap_edge=1}

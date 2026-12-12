@@ -49,6 +49,21 @@ void retile_attached_gpu_shared(FuncScheduleSpec &spec,
                                 const std::vector<int64_t> &compute_box,
                                 const FuncScheduleSpec *host_spec = nullptr);
 
+// Builds a `StagingKind::WrapEdge` staging spec for `pnode` anchored at `anchor_node.at_var`,
+// configuring GPU cooperative load thread shapes, bank-conflict coprime alignment, and `cp.async`
+// upgrades when `adapt_gpu_threads` is true.
+StagingSpec build_edge_staging_spec(const TacticalContext &ctx,
+                                    const FuncNode &pnode,
+                                    PlacementKind prod_placement,
+                                    const FuncNode &anchor_node,
+                                    const FuncScheduleSpec &anchor_spec,
+                                    std::vector<std::string> consumer_funcs,
+                                    const std::string &at_var,
+                                    const std::vector<int64_t> &pbox,
+                                    uint64_t est_bytes,
+                                    MemoryType mem_type,
+                                    bool adapt_gpu_threads = true);
+
 double effective_root_buffer_bytes(const FuncNode &node, const FuncScheduleSpec &spec);
 
 std::string sparse_gather_diagnostic(const ExplainContext &ctx, int func_idx);
@@ -107,26 +122,17 @@ inline void emit_local_move(std::vector<ScheduleMove> &out,
               std::move(rationale), domains_mask);
 }
 
-// Selects which phase(s) a dual-phase unified tactic runs when registered.
-enum class TacticMode {
-    Seed,   // Phase 2 seeding & Phase 3 group-merge moves
-    Cegar,  // Phase 4 bottleneck-directed CEGAR refinement moves
-    All,    // Both Seed and Cegar moves (used by `all_tactics()` and explainer)
-};
-
 // Orthogonal tactic factories registered in `tactics/Registry.cpp`.
-std::unique_ptr<ScheduleTactic> make_fuse_siblings_tactic();
 std::unique_ptr<ScheduleTactic> make_fuse_subgraph_tactic();
 std::unique_ptr<ScheduleTactic> make_parallelize_reduction_tactic();
-std::unique_ptr<ScheduleTactic> make_place_func_tactic(TacticMode mode = TacticMode::All);
+std::unique_ptr<ScheduleTactic> make_place_func_tactic();
 std::unique_ptr<ScheduleTactic> make_reorder_storage_tactic();
 std::unique_ptr<ScheduleTactic> make_schedule_pyramid_tactic();
-std::unique_ptr<ScheduleTactic> make_specialize_guards_tactic();
-std::unique_ptr<ScheduleTactic> make_split_consumers_tactic(TacticMode mode = TacticMode::All);
+std::unique_ptr<ScheduleTactic> make_split_consumers_tactic();
 std::unique_ptr<ScheduleTactic> make_stage_operand_tactic();
 std::unique_ptr<ScheduleTactic> make_tile_reduction_tactic();
-std::unique_ptr<ScheduleTactic> make_tune_execution_tactic(TacticMode mode = TacticMode::All);
-std::unique_ptr<ScheduleTactic> make_tune_loops_tactic(TacticMode mode = TacticMode::All);
+std::unique_ptr<ScheduleTactic> make_tune_execution_tactic();
+std::unique_ptr<ScheduleTactic> make_tune_loops_tactic();
 
 }  // namespace ProfileGuided
 }  // namespace Autoscheduler

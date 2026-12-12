@@ -316,7 +316,7 @@ PGAS_TEST(multi_consumer_cone_splitting_with_clone_in) {
                                        .with_baseline(&baseline_m)
                                        .with_bottlenecks(&bns);
     const std::vector<ScheduleTree> cands_m =
-        TacticRegistry::all_tactics().propose_candidates(tctx_m, baseline_m, TacticTrigger::All);
+        TacticRegistry::default_registry().propose_candidates(tctx_m, baseline_m, TacticTrigger::All);
     ScheduleTree cand_m;
     bool has_split_cone = false;
     for (const ScheduleTree &c : cands_m) {

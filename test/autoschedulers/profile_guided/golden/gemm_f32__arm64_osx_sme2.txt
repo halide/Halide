@@ -301,29 +301,29 @@ gemm_prod
     .compute_at(gemm_out, pg_yo);
 
 == default_registry(analytical_seed) moves=11 ==
-AccumulatorBlocking func=gemm_prod hash=0x115b36f27dc31f7c delta=-1e+04 {at=1 inline=2 mem_Stack=1 par=1 root=1 unroll=3 vec=3}
-AccumulatorBlocking func=gemm_prod hash=0x1ee08ce7665c65e1 delta=-1e+04 {inline=2 par=3 root=2 unroll=3 vec=3}
-AccumulatorBlocking func=gemm_prod hash=0x55599d82c9269897 delta=-1e+04 {at=1 inline=2 mem_Stack=1 par=1 root=1 unroll=4 vec=3}
-AccumulatorBlocking func=gemm_prod hash=0x734fb7a8010f4534 delta=-1e+04 {at=1 inline=2 mem_Stack=1 par=1 root=1 unroll=3 vec=3}
-AccumulatorBlocking func=gemm_prod hash=0xb932e5340ecdd0bf delta=-1e+04 {at=1 inline=2 mem_Stack=1 par=1 root=1 unroll=4 vec=3}
-CacheBlockTiling func=gemm_out hash=0x7d5457a458727fc0 delta=-1e+04 {fuse=1 inline=2 par=3 root=2 vec=3}
-CacheBlockTiling func=gemm_prod hash=0xa93503583db434fc delta=-1e+04 {fuse=2 inline=2 par=3 root=2 vec=3}
 FuseSubgraph func=gemm_out hash=0x2f29569e1d3c05c0 delta=-1e+04 {at=1 inline=2 mem_Stack=1 par=1 root=1 vec=3}
 FuseSubgraph func=gemm_out hash=0xfc982786976fb3d1 delta=-1e+04 {at=1 inline=2 par=1 root=1 vec=3}
-GroupMerge func=gemm_prod hash=0xc32649ba61c82f00 delta=-3.104e+04 {at=1 hoist=1 inline=2 par=1 root=1 vec=3}
-RVarSliceStaging func=gemm_A_im hash=0x26424a17a7c98982 delta=-1e+04 {inline=2 par=3 root=2 vec=3 wrap_edge=1}
+PlaceFunc:GroupMerge func=gemm_prod hash=0xc32649ba61c82f00 delta=-3.104e+04 {at=1 hoist=1 inline=2 par=1 root=1 vec=3}
+StageOperand:RVarSlice func=gemm_A_im hash=0x26424a17a7c98982 delta=-1e+04 {inline=2 par=3 root=2 vec=3 wrap_edge=1}
+TileReduction:AccumulatorBlocking func=gemm_prod hash=0x115b36f27dc31f7c delta=-1e+04 {at=1 inline=2 mem_Stack=1 par=1 root=1 unroll=3 vec=3}
+TileReduction:AccumulatorBlocking func=gemm_prod hash=0x1ee08ce7665c65e1 delta=-1e+04 {inline=2 par=3 root=2 unroll=3 vec=3}
+TileReduction:AccumulatorBlocking func=gemm_prod hash=0x55599d82c9269897 delta=-1e+04 {at=1 inline=2 mem_Stack=1 par=1 root=1 unroll=4 vec=3}
+TileReduction:AccumulatorBlocking func=gemm_prod hash=0x734fb7a8010f4534 delta=-1e+04 {at=1 inline=2 mem_Stack=1 par=1 root=1 unroll=3 vec=3}
+TileReduction:AccumulatorBlocking func=gemm_prod hash=0xb932e5340ecdd0bf delta=-1e+04 {at=1 inline=2 mem_Stack=1 par=1 root=1 unroll=4 vec=3}
+TuneLoops:CacheBlockTiling func=gemm_out hash=0x7d5457a458727fc0 delta=-1e+04 {fuse=1 inline=2 par=3 root=2 vec=3}
+TuneLoops:CacheBlockTiling func=gemm_prod hash=0xa93503583db434fc delta=-1e+04 {fuse=2 inline=2 par=3 root=2 vec=3}
 synthetic_bottlenecks=[2,3]
 == cegar_registry_raw(roofline_winner) moves=13 ==
-LcaLadderStep func=gemm_prod hash=0xbc22441b58199098 delta=-1e+04 {at=1 inline=2 par=1 root=1 vec=3}
-LcaLadderStep func=gemm_prod hash=0xfb0248cffb512d35 delta=-1e+04 {at=1 inline=2 par=1 root=1 vec=3}
-TileAndUnroll func=gemm_out hash=0x29e584411f7e1ac6 delta=-1e+04 {at=1 inline=2 par=1 root=1 vec=3}
-TileAndUnroll func=gemm_out hash=0x50a6e0494c1b096c delta=-1e+04 {at=1 inline=2 par=1 root=1 unroll=1 vec=3}
-TileAndUnroll func=gemm_out hash=0x63e19909957207ce delta=-1e+04 {at=1 inline=2 par=1 root=1 unroll=1 vec=3}
-TileAndUnroll func=gemm_out hash=0x9f164e93d8e88a12 delta=-1e+04 {at=1 inline=2 par=1 root=1 vec=3}
-TileAndUnroll func=gemm_out hash=0xc27671d245eced53 delta=-1e+04 {at=1 inline=2 par=1 root=1 vec=3}
-TileAndUnroll func=gemm_prod hash=0x28e15005c00b5846 delta=-1e+04 {at=1 inline=2 par=1 root=1 unroll=1 vec=3}
-TileAndUnroll func=gemm_prod hash=0x62dd1c7ff466dd00 delta=-1e+04 {at=1 inline=2 par=1 root=1 unroll=1 vec=3}
-TileAndUnroll func=gemm_prod hash=0xf5415ec66be1b32a delta=-1e+04 {at=1 inline=2 par=1 root=1 vec=3}
-ToggleNeverPartition func=gemm_prod hash=0xb9203c6b13a978a5 delta=-1e+04 {at=1 inline=2 par=1 root=1 vec=3}
-UtilizationAndTail func=gemm_out hash=0xc4b119aa202ba227 delta=-1e+04 {at=1 inline=2 par=1 root=1 vec=3}
-VectorAndLocality func=gemm_out hash=0x67a098e04b078e06 delta=-1e+04 {at=1 inline=2 par=1 root=1 vec=3}
+PlaceFunc:LcaLadderStep func=gemm_prod hash=0xbc22441b58199098 delta=-1e+04 {at=1 inline=2 par=1 root=1 vec=3}
+PlaceFunc:LcaLadderStep func=gemm_prod hash=0xfb0248cffb512d35 delta=-1e+04 {at=1 inline=2 par=1 root=1 vec=3}
+TuneExecution:NeverPartition func=gemm_prod hash=0xb9203c6b13a978a5 delta=-1e+04 {at=1 inline=2 par=1 root=1 vec=3}
+TuneLoops:TileAndUnroll func=gemm_out hash=0x29e584411f7e1ac6 delta=-1e+04 {at=1 inline=2 par=1 root=1 vec=3}
+TuneLoops:TileAndUnroll func=gemm_out hash=0x50a6e0494c1b096c delta=-1e+04 {at=1 inline=2 par=1 root=1 unroll=1 vec=3}
+TuneLoops:TileAndUnroll func=gemm_out hash=0x63e19909957207ce delta=-1e+04 {at=1 inline=2 par=1 root=1 unroll=1 vec=3}
+TuneLoops:TileAndUnroll func=gemm_out hash=0x9f164e93d8e88a12 delta=-1e+04 {at=1 inline=2 par=1 root=1 vec=3}
+TuneLoops:TileAndUnroll func=gemm_out hash=0xc27671d245eced53 delta=-1e+04 {at=1 inline=2 par=1 root=1 vec=3}
+TuneLoops:TileAndUnroll func=gemm_prod hash=0x28e15005c00b5846 delta=-1e+04 {at=1 inline=2 par=1 root=1 unroll=1 vec=3}
+TuneLoops:TileAndUnroll func=gemm_prod hash=0x62dd1c7ff466dd00 delta=-1e+04 {at=1 inline=2 par=1 root=1 unroll=1 vec=3}
+TuneLoops:TileAndUnroll func=gemm_prod hash=0xf5415ec66be1b32a delta=-1e+04 {at=1 inline=2 par=1 root=1 vec=3}
+TuneLoops:UtilizationAndTail func=gemm_out hash=0xc4b119aa202ba227 delta=-1e+04 {at=1 inline=2 par=1 root=1 vec=3}
+TuneLoops:VectorAndLocality func=gemm_out hash=0x67a098e04b078e06 delta=-1e+04 {at=1 inline=2 par=1 root=1 vec=3}

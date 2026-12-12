@@ -16,7 +16,7 @@ flowchart TD
     P2["Step 2: Seed Generation &amp; Tactical Beam Expansion<br/>synthesis/Candidates, tactics/BeamSearch (default_registry)"]
     PR["Step 3: Analytical Pruning &amp; Diversity Selection<br/>pruner/filter_and_rank_candidates (Footprint, Capacity, Roofline)"]
     P3["Step 4: Subgraph Group Screening &amp; Cross-Cut Merges<br/>search/Search, Groups, runner/WorkerPool"]
-    P4["Step 5: Bottleneck-Directed CEGAR Refinement<br/>search/Search, Surrogate, tactics/ (cegar_registry)"]
+    P4["Step 5: Bottleneck-Directed CEGAR Refinement<br/>search/Search, Surrogate, tactics/ (TacticTrigger::Cegar)"]
     P5["Step 6: Fast-Path Guard Confirmation, Verification &amp; Emission<br/>schedule/Guards, search/Verifier, schedule/Explainer, Emitter"]
 
     IN --> P0
@@ -79,22 +79,22 @@ For each subgraph, `synthesis/Candidates::enumerate_subgraph_candidates`:
    `synthesis/Reduction{CPU,GPU}` (respecting any locked Funcs in `partial` /
    `refine` / `retarget` modes).
 2. **Expands via `tactics/BeamSearch`**: Applies `TacticRegistry::default_registry()`
-   (`TacticMode::Seed`) in bounded analytical beam rounds. Each tactic composes
+   (`TacticTrigger::Seed | TacticTrigger::GroupMerge`) in bounded analytical beam rounds. Each tactic composes
    lock-safe Level-A primitives in `synthesis/Rewrites` (`inline_func`,
    `attach_compute_at`, `attach_sliding_ring`, `wrap_stage_edge`,
    `split_clone_cone`, `factor_reduction`, `tile_and_order_stage`,
    `align_and_order_storage`, `bind_execution_unit`, etc.) and stamps a
-   human-readable `TacticAttribution` rationale:
-   - `FuseSubgraph` — L1/L2 sliding rings, `GPUShared` liveness packing, cascaded chains
+   human-readable `TacticAttribution` rationale (`<Tactic>:<Variant>`):
+   - `FuseSubgraph` — L1/L2 sliding rings, chunked deep stencil chains, `GPUShared` liveness packing, cascaded chains, `compute_with` sibling fusion & co-staging
    - `PlaceFunc` — `ComputeRoot` ↔ `ComputeAt` ↔ `ComputeInline` / LCA / hoisting
    - `SplitConsumers` — `.clone_in()` cone splitting for multi-consumer gather/recompute
-   - `SchedulePyramid` — 4D `(z, c)` hoisting, broadcast inversion, CPU/GPU octave layout & blocks
+   - `SchedulePyramid` — 4D `(z, c)` hoisting and CPU/GPU octave layout & blocks
    - `TileReduction` — GEMM/conv register tiles, `WMMA`/`AMX`/`SME2`/`simdgroup_matrix`, K-chunking
    - `ParallelizeReduction` — `.rfactor()`, `.atomic()`, `SelfWrapRoot` privatization, warp-lane atomics
    - `StageOperand` — `.in()`, `GPUShared`/`GPUSharedAsync`, register double-staging, coupled RVar cones
-   - `TuneLoops` — cache blocking, GPU coarsening, sliding-ring folding, transpose-scan co-tiling
-   - `FuseSiblings` — `compute_with` sibling fusion + co-scheduled operand staging
-   - `TuneExecution` — occupancy-raising `CUDAMaxRegisters` on high-pressure GPU kernels
+   - `TuneLoops` — cache blocking, GPU coarsening, sliding-ring folding, transpose-scan co-tiling, broadcast loop inversion
+   - `ReorderStorage` — storage-order permutation and alignment for gather/scatter and cross-cut reuse
+   - `TuneExecution` — `CUDAMaxRegisters`, `never_partition_all`, CPU prefetch, and `.specialize()` guards
 3. **Legalizes every move (`synthesis/Legality`)**: Enforces Halide's loop,
    anchor, wrapper-enclosure, GPU block/thread, and `allowed_directives`
    invariants before any candidate leaves Phase 2.
@@ -150,8 +150,8 @@ While budget remains, `run_bottleneck_cegar` runs iterative refinement:
    `TacticTrigger` bits (`MemoryBound`, `ComputeBound`, `GatherScatter`,
    `LowParallelism`, `LaunchBound`).
 3. **Propose & surrogate-rank CEGAR moves**: Queries
-   `TacticRegistry::cegar_registry()` (`TacticMode::Cegar`: `FuseSiblings`,
-   `SpecializeGuards`, `ReorderStorage`, `TuneLoops`, `PlaceFunc`,
+   `TacticRegistry::default_registry()` with `TacticTrigger::Cegar`
+   (`FuseSubgraph` sibling fusion, `ReorderStorage`, `TuneLoops`, `PlaceFunc`,
    `SplitConsumers`, `TuneExecution`), ranks the legalized moves with the online
    Roofline-regularized `SurrogateModel` (fitted to real measurements collected
    so far), compiles/benchmarks the top batch, and accepts only measured wins.

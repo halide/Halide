@@ -432,29 +432,29 @@ pr_clamped
     .compute_at(pr_norm, pg_yi);
 
 == default_registry(analytical_seed) moves=9 ==
-CacheBlockTiling func=pr_box hash=0x5ce33a82416fc53e delta=-1e+04 {fuse=1 inline=2 par=4 root=4 unroll=2 vec=4}
-CacheBlockTiling func=pr_norm hash=0xfe494b9369c541a6 delta=-1e+04 {fuse=1 inline=2 par=4 root=4 unroll=2 vec=4}
-CacheBlockTiling func=pr_out hash=0xe39a6a769aebd624 delta=-1e+04 {fuse=1 inline=2 par=4 root=4 unroll=2 vec=4}
 FuseSubgraph func=pr_out hash=0x3f5b8190705e2032 delta=-1e+04 {at=1 inline=3 mem_Stack=1 par=3 root=2 unroll=2 vec=3}
 FuseSubgraph func=pr_out hash=0x87e88f20fc003e46 delta=-1e+04 {at=1 inline=2 mem_Stack=1 par=4 root=3 unroll=2 vec=4}
-GroupMerge func=pr_box hash=0x3abb8d832521f33d delta=-5.355e+04 {at=1 hoist=1 inline=2 par=2 root=3 unroll=2 vec=4}
-GroupMerge func=pr_norm hash=0x8be99827695a788d delta=-3.347e+04 {inline=3 par=3 root=3 unroll=2 vec=3}
-GroupMerge func=pr_total hash=0x2630e9b9f727c039 delta=-2e+04 {at=1 hoist=1 inline=2 par=4 root=3 unroll=2 vec=4}
-RFactorReduction func=pr_total hash=0x9933ebf04382128d delta=-1e+04 {inline=2 par=4 rfactor=1 root=4 unroll=2 vec=4}
+ParallelizeReduction:RFactor func=pr_total hash=0x9933ebf04382128d delta=-1e+04 {inline=2 par=4 rfactor=1 root=4 unroll=2 vec=4}
+PlaceFunc:GroupMerge func=pr_box hash=0x3abb8d832521f33d delta=-5.355e+04 {at=1 hoist=1 inline=2 par=2 root=3 unroll=2 vec=4}
+PlaceFunc:GroupMerge func=pr_norm hash=0x8be99827695a788d delta=-3.347e+04 {inline=3 par=3 root=3 unroll=2 vec=3}
+PlaceFunc:GroupMerge func=pr_total hash=0x2630e9b9f727c039 delta=-2e+04 {at=1 hoist=1 inline=2 par=4 root=3 unroll=2 vec=4}
+TuneLoops:CacheBlockTiling func=pr_box hash=0x5ce33a82416fc53e delta=-1e+04 {fuse=1 inline=2 par=4 root=4 unroll=2 vec=4}
+TuneLoops:CacheBlockTiling func=pr_norm hash=0xfe494b9369c541a6 delta=-1e+04 {fuse=1 inline=2 par=4 root=4 unroll=2 vec=4}
+TuneLoops:CacheBlockTiling func=pr_out hash=0xe39a6a769aebd624 delta=-1e+04 {fuse=1 inline=2 par=4 root=4 unroll=2 vec=4}
 synthetic_bottlenecks=[2,1,3]
 == cegar_registry_raw(roofline_winner) moves=15 ==
-LcaLadderStep func=pr_box hash=0x0269488397bd940d delta=-1e+04 {at=2 fold=1 hoist=2 inline=1 mem_Stack=1 par=2 root=2 store_at=1 unroll=2 vec=5}
-LcaLadderStep func=pr_box hash=0x66a8e8bda9de9b2b delta=-1e+04 {at=2 fold=1 hoist=2 inline=1 mem_Stack=1 par=2 root=2 store_at=1 unroll=2 vec=5}
-LcaLadderStep func=pr_clamped hash=0x1ee04019136bf2f8 delta=-1e+04 {at=3 hoist=1 inline=1 mem_Stack=2 par=2 root=2 unroll=2 vec=5}
-LcaLadderStep func=pr_clamped hash=0x298c6ab68a5028fd delta=-1e+04 {at=3 hoist=1 inline=1 mem_Stack=2 par=2 root=2 unroll=2 vec=5}
-TileAndUnroll func=pr_box hash=0x175dd38c2e6ad9bc delta=-1e+04 {at=2 fold=1 hoist=1 inline=1 mem_Stack=2 par=2 root=2 store_at=1 unroll=2 vec=5}
-TileAndUnroll func=pr_box hash=0x74cb8a70ec61407e delta=-1e+04 {at=2 fold=1 hoist=1 inline=1 mem_Stack=2 par=2 root=2 store_at=1 unroll=2 vec=5}
-TileAndUnroll func=pr_box hash=0xfffce8d108175a4d delta=-1e+04 {at=2 fold=1 hoist=1 inline=1 mem_Stack=1 par=2 root=2 store_at=1 unroll=2 vec=5}
-TileAndUnroll func=pr_clamped hash=0x11692aa556e16f09 delta=-1e+04 {at=2 fold=1 hoist=1 inline=1 mem_Stack=2 par=2 root=2 store_at=1 unroll=3 vec=5}
-TileAndUnroll func=pr_clamped hash=0xc46f11dbfcdf6643 delta=-1e+04 {at=2 fold=1 hoist=1 inline=1 mem_Stack=2 par=2 root=2 store_at=1 unroll=2 vec=5}
-TileAndUnroll func=pr_clamped hash=0xfcf884feeee9b66b delta=-1e+04 {at=2 fold=1 hoist=1 inline=1 mem_Stack=2 par=2 root=2 store_at=1 unroll=3 vec=5}
-TileAndUnroll func=pr_norm hash=0x083b46b66f164d03 delta=-1e+04 {at=2 fold=1 hoist=1 inline=1 mem_Stack=2 par=2 root=2 store_at=1 unroll=2 vec=5}
-TileAndUnroll func=pr_norm hash=0x9831d557bd94f33b delta=-1e+04 {at=2 fold=1 hoist=1 inline=1 mem_Stack=2 par=2 root=2 store_at=1 unroll=2 vec=5}
-TileAndUnroll func=pr_norm hash=0xdb84ad61daf9e30b delta=-1e+04 {at=2 fold=1 hoist=1 inline=1 mem_Stack=2 par=2 root=2 store_at=1 unroll=2 vec=5}
-ToggleNeverPartition func=pr_box hash=0x1fead31ebe773b7e delta=-1e+04 {at=2 fold=1 hoist=1 inline=1 mem_Stack=2 par=2 root=2 store_at=1 unroll=2 vec=5}
-ToggleNeverPartition func=pr_clamped hash=0x4ae9b723ad754186 delta=-1e+04 {at=2 fold=1 hoist=1 inline=1 mem_Stack=2 par=2 root=2 store_at=1 unroll=2 vec=5}
+PlaceFunc:LcaLadderStep func=pr_box hash=0x0269488397bd940d delta=-1e+04 {at=2 fold=1 hoist=2 inline=1 mem_Stack=1 par=2 root=2 store_at=1 unroll=2 vec=5}
+PlaceFunc:LcaLadderStep func=pr_box hash=0x66a8e8bda9de9b2b delta=-1e+04 {at=2 fold=1 hoist=2 inline=1 mem_Stack=1 par=2 root=2 store_at=1 unroll=2 vec=5}
+PlaceFunc:LcaLadderStep func=pr_clamped hash=0x1ee04019136bf2f8 delta=-1e+04 {at=3 hoist=1 inline=1 mem_Stack=2 par=2 root=2 unroll=2 vec=5}
+PlaceFunc:LcaLadderStep func=pr_clamped hash=0x298c6ab68a5028fd delta=-1e+04 {at=3 hoist=1 inline=1 mem_Stack=2 par=2 root=2 unroll=2 vec=5}
+TuneExecution:NeverPartition func=pr_box hash=0x1fead31ebe773b7e delta=-1e+04 {at=2 fold=1 hoist=1 inline=1 mem_Stack=2 par=2 root=2 store_at=1 unroll=2 vec=5}
+TuneExecution:NeverPartition func=pr_clamped hash=0x4ae9b723ad754186 delta=-1e+04 {at=2 fold=1 hoist=1 inline=1 mem_Stack=2 par=2 root=2 store_at=1 unroll=2 vec=5}
+TuneLoops:TileAndUnroll func=pr_box hash=0x175dd38c2e6ad9bc delta=-1e+04 {at=2 fold=1 hoist=1 inline=1 mem_Stack=2 par=2 root=2 store_at=1 unroll=2 vec=5}
+TuneLoops:TileAndUnroll func=pr_box hash=0x74cb8a70ec61407e delta=-1e+04 {at=2 fold=1 hoist=1 inline=1 mem_Stack=2 par=2 root=2 store_at=1 unroll=2 vec=5}
+TuneLoops:TileAndUnroll func=pr_box hash=0xfffce8d108175a4d delta=-1e+04 {at=2 fold=1 hoist=1 inline=1 mem_Stack=1 par=2 root=2 store_at=1 unroll=2 vec=5}
+TuneLoops:TileAndUnroll func=pr_clamped hash=0x11692aa556e16f09 delta=-1e+04 {at=2 fold=1 hoist=1 inline=1 mem_Stack=2 par=2 root=2 store_at=1 unroll=3 vec=5}
+TuneLoops:TileAndUnroll func=pr_clamped hash=0xc46f11dbfcdf6643 delta=-1e+04 {at=2 fold=1 hoist=1 inline=1 mem_Stack=2 par=2 root=2 store_at=1 unroll=2 vec=5}
+TuneLoops:TileAndUnroll func=pr_clamped hash=0xfcf884feeee9b66b delta=-1e+04 {at=2 fold=1 hoist=1 inline=1 mem_Stack=2 par=2 root=2 store_at=1 unroll=3 vec=5}
+TuneLoops:TileAndUnroll func=pr_norm hash=0x083b46b66f164d03 delta=-1e+04 {at=2 fold=1 hoist=1 inline=1 mem_Stack=2 par=2 root=2 store_at=1 unroll=2 vec=5}
+TuneLoops:TileAndUnroll func=pr_norm hash=0x9831d557bd94f33b delta=-1e+04 {at=2 fold=1 hoist=1 inline=1 mem_Stack=2 par=2 root=2 store_at=1 unroll=2 vec=5}
+TuneLoops:TileAndUnroll func=pr_norm hash=0xdb84ad61daf9e30b delta=-1e+04 {at=2 fold=1 hoist=1 inline=1 mem_Stack=2 par=2 root=2 store_at=1 unroll=2 vec=5}

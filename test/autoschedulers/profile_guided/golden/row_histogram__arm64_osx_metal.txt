@@ -325,19 +325,19 @@ rh_hrows
 }
 
 == default_registry(analytical_seed) moves=4 ==
-AtomicReduction func=rh_hrows hash=0x2bb3968234a96698 delta=-1e+04 {atomic=1 block=5 inline=2 root=2 thread=5}
-GpuThreadCoarsening func=rh_hrows hash=0x36f0ac6704a2a76f delta=-1e+04 {block=5 inline=2 root=2 thread=5 unroll=2}
-GpuThreadCoarsening func=rh_out hash=0xd8dd6d209d2130c3 delta=-1e+04 {block=5 inline=2 root=2 thread=5 unroll=2}
-ScatterPrivatization func=rh_hrows hash=0xde9c71f853c66dab delta=-1.5e+05 {block=5 inline=2 root=2 self_wrap_root=1 thread=5}
+ParallelizeReduction:Atomic func=rh_hrows hash=0x2bb3968234a96698 delta=-1e+04 {atomic=1 block=5 inline=2 root=2 thread=5}
+ParallelizeReduction:ScatterPrivatization func=rh_hrows hash=0xde9c71f853c66dab delta=-1.5e+05 {block=5 inline=2 root=2 self_wrap_root=1 thread=5}
+TuneLoops:GpuThreadCoarsening func=rh_hrows hash=0x36f0ac6704a2a76f delta=-1e+04 {block=5 inline=2 root=2 thread=5 unroll=2}
+TuneLoops:GpuThreadCoarsening func=rh_out hash=0xd8dd6d209d2130c3 delta=-1e+04 {block=5 inline=2 root=2 thread=5 unroll=2}
 synthetic_bottlenecks=[2,3]
 == cegar_registry_raw(roofline_winner) moves=10 ==
-TileAndUnroll func=rh_hrows hash=0x06adf6d600635582 delta=-1e+04 {atomic=1 block=5 inline=2 lane=2 root=2 self_wrap_root=1 thread=3 unroll=2}
-TileAndUnroll func=rh_hrows hash=0x246e871487eedd8a delta=-1e+04 {atomic=1 block=5 inline=2 lane=2 root=2 self_wrap_root=1 thread=3 unroll=1}
-TileAndUnroll func=rh_hrows hash=0xecc1800cf62767e0 delta=-1e+04 {atomic=1 block=5 inline=2 lane=2 root=2 self_wrap_root=1 thread=3 unroll=1}
-TileAndUnroll func=rh_hrows hash=0xed2fc902095b0445 delta=-1e+04 {atomic=1 block=5 inline=2 lane=2 root=2 self_wrap_root=1 thread=3 unroll=1}
-TileAndUnroll func=rh_hrows hash=0xf04788ec1dccabb4 delta=-1e+04 {atomic=1 block=5 inline=2 lane=2 root=2 self_wrap_root=1 thread=3 unroll=2}
-TileAndUnroll func=rh_out hash=0x0fe0f59c20dc9fae delta=-1e+04 {atomic=1 block=5 inline=2 lane=2 root=2 self_wrap_root=1 thread=3 unroll=1}
-TileAndUnroll func=rh_out hash=0x664e627c87c9acca delta=-1e+04 {atomic=1 block=5 inline=2 lane=2 root=2 self_wrap_root=1 thread=3 unroll=1}
-TileAndUnroll func=rh_out hash=0x6c6b7223fdd8e7e4 delta=-1e+04 {atomic=1 block=5 inline=2 lane=2 root=2 self_wrap_root=1 thread=3 unroll=1}
-TileAndUnroll func=rh_out hash=0x88d6b214038e2169 delta=-1e+04 {atomic=1 block=5 inline=2 lane=2 root=2 self_wrap_root=1 thread=3}
-TileAndUnroll func=rh_out hash=0xa0a6eb0c1d933bd0 delta=-1e+04 {atomic=1 block=5 inline=2 lane=2 root=2 self_wrap_root=1 thread=3 unroll=1}
+TuneLoops:TileAndUnroll func=rh_hrows hash=0x06adf6d600635582 delta=-1e+04 {atomic=1 block=5 inline=2 lane=2 root=2 self_wrap_root=1 thread=3 unroll=2}
+TuneLoops:TileAndUnroll func=rh_hrows hash=0x246e871487eedd8a delta=-1e+04 {atomic=1 block=5 inline=2 lane=2 root=2 self_wrap_root=1 thread=3 unroll=1}
+TuneLoops:TileAndUnroll func=rh_hrows hash=0xecc1800cf62767e0 delta=-1e+04 {atomic=1 block=5 inline=2 lane=2 root=2 self_wrap_root=1 thread=3 unroll=1}
+TuneLoops:TileAndUnroll func=rh_hrows hash=0xed2fc902095b0445 delta=-1e+04 {atomic=1 block=5 inline=2 lane=2 root=2 self_wrap_root=1 thread=3 unroll=1}
+TuneLoops:TileAndUnroll func=rh_hrows hash=0xf04788ec1dccabb4 delta=-1e+04 {atomic=1 block=5 inline=2 lane=2 root=2 self_wrap_root=1 thread=3 unroll=2}
+TuneLoops:TileAndUnroll func=rh_out hash=0x0fe0f59c20dc9fae delta=-1e+04 {atomic=1 block=5 inline=2 lane=2 root=2 self_wrap_root=1 thread=3 unroll=1}
+TuneLoops:TileAndUnroll func=rh_out hash=0x664e627c87c9acca delta=-1e+04 {atomic=1 block=5 inline=2 lane=2 root=2 self_wrap_root=1 thread=3 unroll=1}
+TuneLoops:TileAndUnroll func=rh_out hash=0x6c6b7223fdd8e7e4 delta=-1e+04 {atomic=1 block=5 inline=2 lane=2 root=2 self_wrap_root=1 thread=3 unroll=1}
+TuneLoops:TileAndUnroll func=rh_out hash=0x88d6b214038e2169 delta=-1e+04 {atomic=1 block=5 inline=2 lane=2 root=2 self_wrap_root=1 thread=3}
+TuneLoops:TileAndUnroll func=rh_out hash=0xa0a6eb0c1d933bd0 delta=-1e+04 {atomic=1 block=5 inline=2 lane=2 root=2 self_wrap_root=1 thread=3 unroll=1}

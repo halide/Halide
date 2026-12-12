@@ -59,11 +59,6 @@ public:
                            ") for parallel per-slice pyramid execution.";
                 }
             }
-            for (const SplitDirective &sp : spec.stages[0].splits) {
-                if (sp.outer_var == "pg_inv_yo") {
-                    return "Inverts outer broadcast slice loops inside spatial strip parallelism to avoid redundant lower-dimensional producer work.";
-                }
-            }
         }
         return {};
     }
@@ -86,19 +81,11 @@ public:
     void propose(const TacticalContext &ctx,
                  const ScheduleTree &base_tree,
                  std::vector<ScheduleMove> &out) const override {
-        if (ctx.hw_model.caps.is_gpu) {
-            if (ctx.dag.max_pyramid_depth >= 2) {
-                propose_gpu_pyramid_octaves(ctx, base_tree, out);
-            }
+        if (ctx.dag.max_pyramid_depth < 2) {
             return;
         }
-        for (const FuncNode &rnode : ctx.dag.nodes) {
-            if (ctx.target_subgraph_id >= 0 && rnode.subgraph_id != ctx.target_subgraph_id) {
-                continue;
-            }
-            propose_invert_broadcast(ctx, base_tree, rnode, out);
-        }
-        if (ctx.dag.max_pyramid_depth < 2) {
+        if (ctx.hw_model.caps.is_gpu) {
+            propose_gpu_pyramid_octaves(ctx, base_tree, out);
             return;
         }
         const uint64_t llc_cap = ctx.hw_model.memory.effective_budget(
@@ -245,106 +232,6 @@ private:
                       ScheduleLock::Storage | ScheduleLock::Stages);
         }
     }
-    void propose_invert_broadcast(const TacticalContext &ctx,
-                                  const ScheduleTree &base_tree,
-                                  const FuncNode &rnode,
-                                  std::vector<ScheduleMove> &out) const {
-        if (is_extern_func(rnode) || rnode.root_bounds.size() < 4 || rnode.stages.size() != 1 ||
-            !rnode.stages[0].is_pure) {
-            return;
-        }
-        const FuncScheduleSpec *rs = base_tree.find_func(rnode.name);
-        if (!rs || rs->placement != PlacementKind::ComputeRoot ||
-            rs->has_lock(ScheduleLock::Stages) || rs->stages.empty()) {
-            return;
-        }
-        const int64_t y_ext = rnode.root_bounds[1].extent_est;
-        const int64_t z_ext = rnode.root_bounds[2].extent_est;
-        const int64_t c_ext = rnode.root_bounds[3].extent_est;
-        if (y_ext < 32 || z_ext * c_ext < 4) {
-            return;
-        }
-
-        std::vector<int> nested_subspace_prods;
-        bool has_2d_reduction_prod = false;
-        std::set<int> r_cone{rnode.topo_index};
-        for (int pi = rnode.topo_index - 1; pi >= 0; --pi) {
-            const FuncNode &pn = ctx.dag.nodes[static_cast<size_t>(pi)];
-            if (pn.is_output || is_extern_func(pn) || pn.is_structural_cut ||
-                pn.subgraph_id != rnode.subgraph_id || pn.consumers.empty()) {
-                continue;
-            }
-            const bool all_in_rcone = std::all_of(
-                pn.consumers.begin(), pn.consumers.end(), [&](const std::string &cn) {
-                    const FuncNode *cnode = ctx.dag.find_node(cn);
-                    return cnode != nullptr && r_cone.count(cnode->topo_index) > 0;
-                });
-            if (!all_in_rcone) {
-                continue;
-            }
-            const FuncScheduleSpec &ps = base_tree.funcs[static_cast<size_t>(pi)];
-            if (ps.has_lock(ScheduleLock::Placement)) {
-                continue;
-            }
-            r_cone.insert(pi);
-            if (ps.placement != PlacementKind::ComputeInline) {
-                nested_subspace_prods.push_back(pi);
-            }
-            if (pn.root_bounds.size() < rnode.root_bounds.size() && pn.stages.size() >= 2) {
-                has_2d_reduction_prod = true;
-            }
-        }
-        if (!has_2d_reduction_prod) {
-            return;
-        }
-
-        ScheduleTree inv_cand = base_tree;
-        for (int pi : nested_subspace_prods) {
-            clear_placement_anchors(inv_cand.funcs[static_cast<size_t>(pi)]);
-        }
-
-        StageScheduleSpec st0;
-        st0.stage_index = 0;
-        const int vlanes = natural_vector_lanes(rnode, ctx.hw_model.raw_profile);
-        const TailStrategy x_tail = rnode.round_up_safe ? TailStrategy::RoundUp : TailStrategy::GuardWithIf;
-        const std::string &vx = rnode.root_bounds[0].var;
-        const std::string &vy = rnode.root_bounds[1].var;
-        const std::string &vz = rnode.root_bounds[2].var;
-        const std::string &vc = rnode.root_bounds[3].var;
-        st0.splits.push_back({vy, "pg_inv_yo", "pg_inv_yi", 4, TailStrategy::GuardWithIf, false});
-        if (vlanes >= 2 && rnode.root_bounds[0].extent_est >= vlanes) {
-            st0.splits.push_back({vx, "pg_inv_xo", "pg_inv_xi", vlanes, x_tail, false});
-            st0.bindings.push_back({"pg_inv_xi", LoopAnnotation::Vectorize, false});
-            st0.reorder_vars = {"pg_inv_xi", vc, "pg_inv_xo", vz, "pg_inv_yi", "pg_inv_yo"};
-        } else {
-            st0.reorder_vars = {vx, vc, vz, "pg_inv_yi", "pg_inv_yo"};
-        }
-        for (size_t d = 4; d < rnode.root_bounds.size(); ++d) {
-            st0.reorder_vars.insert(st0.reorder_vars.end() - 1, rnode.root_bounds[d].var);
-        }
-        if (c_ext >= 2 && c_ext <= 4 && rnode.root_bounds[3].is_constant) {
-            st0.bindings.push_back({vc, LoopAnnotation::Unroll, false});
-        }
-        st0.bindings.push_back({"pg_inv_yo", LoopAnnotation::Parallel, false});
-
-        if (tile_and_order_stage(inv_cand, ctx.dag, rnode.topo_index, std::move(st0))) {
-            std::set<std::string> mutated{rnode.name};
-            for (int pi : nested_subspace_prods) {
-                const FuncNode &pn = ctx.dag.nodes[static_cast<size_t>(pi)];
-                if (attach_compute_at(inv_cand, ctx.dag, pi, rnode.name, "pg_inv_yi",
-                                      MemoryType::Auto, /*hoist=*/true)) {
-                    retile_attached(inv_cand.funcs[static_cast<size_t>(pi)], pn, ctx,
-                                    DominanceLatticeLevel::OuterTileComputeAt);
-                    mutated.insert(pn.name);
-                }
-            }
-            emit_move(out, std::string(name()) + ":InvertBroadcastOuter", rnode.name, std::move(inv_cand),
-                      rnode.subgraph_id, std::move(mutated), ctx.tuning.tactics.invert_broadcast_priority,
-                      "inverted outer broadcast dims (" + vz + ", " + vc +
-                          ") inside spatial parallel strips to avoid redundant 2D producer evaluation",
-                      ScheduleLock::Placement | ScheduleLock::Stages);
-        }
-    }
 
     static void collect_zc_pyramid_cone(const FuncGraphInfo &dag,
                                         const ScheduleTree &base_tree,
@@ -487,7 +374,7 @@ private:
             }
             mutated.insert(un.name);
         }
-        emit_move(out, std::string(name()), snode.name, std::move(zc_cand), snode.subgraph_id,
+        emit_move(out, "SchedulePyramid:SliceHoist", snode.name, std::move(zc_cand), snode.subgraph_id,
                   std::move(mutated), ctx.tuning.tactics.slice_pyramid_hoist_priority,
                   "hoisted multi-octave 4D pyramid inside fused parallel (" +
                       snode.root_bounds[2].var + ", " + snode.root_bounds[3].var +

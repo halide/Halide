@@ -367,23 +367,23 @@ conv_conv
     .compute_at(conv_relu, y);
 
 == default_registry(analytical_seed) moves=9 ==
-AccumulatorBlocking func=conv_conv hash=0x19a2359d258a382f delta=-1e+04 {at=1 bound=3 fuse=2 inline=3 mem_Stack=1 par=1 root=1 specialize=1 unroll=6 vec=3}
-AccumulatorBlocking func=conv_conv hash=0x43ca6f9302c5b145 delta=-1e+04 {at=1 bound=3 fuse=2 inline=3 mem_Stack=1 par=1 root=1 specialize=1 unroll=9 vec=3}
-AccumulatorBlocking func=conv_conv hash=0x65d29ad33dadfe0d delta=-1e+04 {fuse=4 inline=3 par=3 root=2 specialize=1 unroll=6 vec=3}
-AccumulatorBlocking func=conv_conv hash=0x678312339e76ca44 delta=-1e+04 {at=1 bound=3 fuse=2 inline=3 mem_Stack=1 par=1 root=1 specialize=1 unroll=6 vec=3}
-AccumulatorBlocking func=conv_conv hash=0x7ee7f1740f5de109 delta=-1e+04 {at=1 bound=3 fuse=2 inline=3 mem_Stack=1 par=1 root=1 specialize=1 unroll=6 vec=3}
 FuseSubgraph func=conv_relu hash=0xaa16f024d45b3c30 delta=-1e+04 {at=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 vec=3}
 FuseSubgraph func=conv_relu hash=0xb6ea7523276765ff delta=-1e+04 {at=1 inline=3 par=1 root=1 specialize=1 vec=3}
-GroupMerge func=conv_conv hash=0x6e8da3304cf4be2f delta=-8.711e+04 {at=1 hoist=1 inline=3 par=1 root=1 specialize=1 vec=3}
-RVarSliceStaging func=conv_input_im hash=0x1b1063fe07dc24b1 delta=-1e+04 {inline=3 par=3 root=2 specialize=1 vec=3 wrap_edge=1}
+PlaceFunc:GroupMerge func=conv_conv hash=0x6e8da3304cf4be2f delta=-8.711e+04 {at=1 hoist=1 inline=3 par=1 root=1 specialize=1 vec=3}
+StageOperand:RVarSlice func=conv_input_im hash=0x1b1063fe07dc24b1 delta=-1e+04 {inline=3 par=3 root=2 specialize=1 vec=3 wrap_edge=1}
+TileReduction:AccumulatorBlocking func=conv_conv hash=0x19a2359d258a382f delta=-1e+04 {at=1 bound=3 fuse=2 inline=3 mem_Stack=1 par=1 root=1 specialize=1 unroll=6 vec=3}
+TileReduction:AccumulatorBlocking func=conv_conv hash=0x43ca6f9302c5b145 delta=-1e+04 {at=1 bound=3 fuse=2 inline=3 mem_Stack=1 par=1 root=1 specialize=1 unroll=9 vec=3}
+TileReduction:AccumulatorBlocking func=conv_conv hash=0x65d29ad33dadfe0d delta=-1e+04 {fuse=4 inline=3 par=3 root=2 specialize=1 unroll=6 vec=3}
+TileReduction:AccumulatorBlocking func=conv_conv hash=0x678312339e76ca44 delta=-1e+04 {at=1 bound=3 fuse=2 inline=3 mem_Stack=1 par=1 root=1 specialize=1 unroll=6 vec=3}
+TileReduction:AccumulatorBlocking func=conv_conv hash=0x7ee7f1740f5de109 delta=-1e+04 {at=1 bound=3 fuse=2 inline=3 mem_Stack=1 par=1 root=1 specialize=1 unroll=6 vec=3}
 synthetic_bottlenecks=[3,4]
 == cegar_registry_raw(roofline_winner) moves=9 ==
-LcaLadderStep func=conv_conv hash=0x2157ded2791463bf delta=-1e+04 {at=1 inline=3 par=1 root=1 specialize=1 vec=3}
-LcaLadderStep func=conv_conv hash=0xad5f0f07c51c7ced delta=-1e+04 {at=1 inline=3 par=1 root=1 specialize=1 vec=3}
-TileAndUnroll func=conv_conv hash=0x8297feae176b57fa delta=-1e+04 {at=1 inline=3 par=1 root=1 specialize=1 vec=3}
-TileAndUnroll func=conv_conv hash=0xa87bf2a32fc6ef6a delta=-1e+04 {at=1 inline=3 par=1 root=1 specialize=1 unroll=1 vec=3}
-TileAndUnroll func=conv_conv hash=0xbf4be7f5b5b3f4b8 delta=-1e+04 {at=1 inline=3 par=1 root=1 specialize=1 unroll=1 vec=3}
-TileAndUnroll func=conv_relu hash=0x143d21bf53081d36 delta=-1e+04 {at=1 inline=3 par=1 root=1 specialize=1 unroll=1 vec=3}
-TileAndUnroll func=conv_relu hash=0x8dd6949b2f4f637a delta=-1e+04 {at=1 inline=3 par=1 root=1 specialize=1 vec=3}
-TileAndUnroll func=conv_relu hash=0xe0dd77da0534213c delta=-1e+04 {at=1 inline=3 par=1 root=1 specialize=1 unroll=1 vec=3}
-ToggleNeverPartition func=conv_conv hash=0xfb99dc9f87d2e2c5 delta=-1e+04 {at=1 inline=3 par=1 root=1 specialize=1 vec=3}
+PlaceFunc:LcaLadderStep func=conv_conv hash=0x2157ded2791463bf delta=-1e+04 {at=1 inline=3 par=1 root=1 specialize=1 vec=3}
+PlaceFunc:LcaLadderStep func=conv_conv hash=0xad5f0f07c51c7ced delta=-1e+04 {at=1 inline=3 par=1 root=1 specialize=1 vec=3}
+TuneExecution:NeverPartition func=conv_conv hash=0xfb99dc9f87d2e2c5 delta=-1e+04 {at=1 inline=3 par=1 root=1 specialize=1 vec=3}
+TuneLoops:TileAndUnroll func=conv_conv hash=0x8297feae176b57fa delta=-1e+04 {at=1 inline=3 par=1 root=1 specialize=1 vec=3}
+TuneLoops:TileAndUnroll func=conv_conv hash=0xa87bf2a32fc6ef6a delta=-1e+04 {at=1 inline=3 par=1 root=1 specialize=1 unroll=1 vec=3}
+TuneLoops:TileAndUnroll func=conv_conv hash=0xbf4be7f5b5b3f4b8 delta=-1e+04 {at=1 inline=3 par=1 root=1 specialize=1 unroll=1 vec=3}
+TuneLoops:TileAndUnroll func=conv_relu hash=0x143d21bf53081d36 delta=-1e+04 {at=1 inline=3 par=1 root=1 specialize=1 unroll=1 vec=3}
+TuneLoops:TileAndUnroll func=conv_relu hash=0x8dd6949b2f4f637a delta=-1e+04 {at=1 inline=3 par=1 root=1 specialize=1 vec=3}
+TuneLoops:TileAndUnroll func=conv_relu hash=0xe0dd77da0534213c delta=-1e+04 {at=1 inline=3 par=1 root=1 specialize=1 unroll=1 vec=3}

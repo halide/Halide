@@ -91,7 +91,7 @@ void propose_gather_split_cones(const TacticalContext &ctx,
             if (gather_direct_consumers.size() == pnode.consumers.size()) {
                 ScheduleTree inl_g = base_tree;
                 if (inline_func(inl_g, ctx.dag, pnode.topo_index)) {
-                    emit_move(out, "GatherSplitCone", pnode.name, std::move(inl_g), pnode.subgraph_id,
+                    emit_move(out, "SplitConsumers:GatherSplitCone", pnode.name, std::move(inl_g), pnode.subgraph_id,
                               {pnode.name}, ctx.tuning.tactics.gather_inline_priority,
                               "inlined sparsely gathered producer so only indexed points are evaluated",
                               ScheduleLock::Placement | ScheduleLock::Stages);
@@ -129,7 +129,7 @@ void propose_gather_split_cones(const TacticalContext &ctx,
                     }
                 }
                 if (added_clone) {
-                    emit_move(out, "GatherSplitCone", pnode.name, std::move(clone_cand), pnode.subgraph_id,
+                    emit_move(out, "SplitConsumers:GatherSplitCone", pnode.name, std::move(clone_cand), pnode.subgraph_id,
                               {pnode.name}, ctx.tuning.tactics.gather_split_cone_priority,
                               "cloned sparse-gather consumer path (" + join_strings(cloned_for, ", ") +
                                   ") via clone_in to avoid evaluating unused producer points",
@@ -221,7 +221,7 @@ void propose_gather_split_cones(const TacticalContext &ctx,
                     }
                 }
                 if (added && inline_func(cone_cand, ctx.dag, pnode.topo_index)) {
-                    emit_move(out, "GatherSplitCone", pnode.name, std::move(cone_cand), pnode.subgraph_id,
+                    emit_move(out, "SplitConsumers:GatherSplitCone", pnode.name, std::move(cone_cand), pnode.subgraph_id,
                               std::move(mutated), ctx.tuning.tactics.gather_split_cone_priority,
                               "split disjoint consumer cones via clone_in into local Stack buffers and inlined base producer",
                               ScheduleLock::Placement | ScheduleLock::Storage);
@@ -535,7 +535,7 @@ void propose_soft_cut_clones(const TacticalContext &ctx,
                         if (FuncScheduleSpec *ifs = inline_cand.find_func(pnode.name)) {
                             ifs->est_roofline_ns *= ttune.soft_cut_inline_roofline_scale;
                         }
-                        emit_move(out, "CloneSoftCutInline", pnode.name, std::move(inline_cand),
+                        emit_move(out, "SplitConsumers:CloneSoftCutInline", pnode.name, std::move(inline_cand),
                                   ctx.dag.nodes[prim.host_idx].subgraph_id, mutated,
                                   ttune.soft_cut_inline_priority,
                                   "cloned secondary consumer branches and inlined primary branch to eliminate root buffer",
@@ -546,7 +546,7 @@ void propose_soft_cut_clones(const TacticalContext &ctx,
 
             place_primary_clone(cand, base_tree, ctx.dag, pnode, prim, is_gpu, v_lanes, ttune);
             mutated.insert(ctx.dag.nodes[prim.host_idx].name);
-            emit_move(out, "CloneSoftCut", pnode.name, std::move(cand),
+            emit_move(out, "SplitConsumers:CloneSoftCut", pnode.name, std::move(cand),
                       ctx.dag.nodes[prim.host_idx].subgraph_id, std::move(mutated),
                       ttune.soft_cut_clone_priority,
                       "dissolved multi-consumer soft cut via clone_in so each branch computes locally",
@@ -559,50 +559,34 @@ void propose_soft_cut_clones(const TacticalContext &ctx,
 // cone splits and Phase 4 CEGAR multi-consumer soft-cut cloning.
 class SplitConsumersTactic final : public ScheduleTactic {
 public:
-    explicit SplitConsumersTactic(TacticMode mode)
-        : mode_(mode) {
-    }
-
     std::string_view name() const override {
         return "SplitConsumers";
     }
     uint32_t triggers() const override {
-        switch (mode_) {
-        case TacticMode::Seed:
-            return TacticTrigger::Seed | TacticTrigger::GroupMerge | TacticTrigger::GatherScatter;
-        case TacticMode::Cegar:
-            return TacticTrigger::MemoryBound | TacticTrigger::LaunchBound;
-        case TacticMode::All:
-        default:
-            return TacticTrigger::Seed | TacticTrigger::GroupMerge |
-                   TacticTrigger::GatherScatter | TacticTrigger::MemoryBound |
-                   TacticTrigger::LaunchBound;
-        }
+        return TacticTrigger::Seed | TacticTrigger::GroupMerge | TacticTrigger::CegarPhase |
+               TacticTrigger::GatherScatter | TacticTrigger::MemoryBound | TacticTrigger::LaunchBound;
     }
 
     std::string diagnose_missed(const ExplainContext &ctx, int func_idx) const override {
-        return mode_ != TacticMode::Cegar ? sparse_gather_diagnostic(ctx, func_idx) : std::string{};
+        return sparse_gather_diagnostic(ctx, func_idx);
     }
 
     void propose(const TacticalContext &ctx,
                  const ScheduleTree &base_tree,
                  std::vector<ScheduleMove> &out) const override {
-        if (mode_ != TacticMode::Cegar) {
+        if (ctx.wants_seed()) {
             propose_gather_split_cones(ctx, base_tree, out);
         }
-        if (mode_ != TacticMode::Seed) {
+        if (ctx.wants_cegar()) {
             propose_soft_cut_clones(ctx, base_tree, out);
         }
     }
-
-private:
-    TacticMode mode_;
 };
 
 }  // namespace
 
-std::unique_ptr<ScheduleTactic> make_split_consumers_tactic(TacticMode mode) {
-    return std::make_unique<SplitConsumersTactic>(mode);
+std::unique_ptr<ScheduleTactic> make_split_consumers_tactic() {
+    return std::make_unique<SplitConsumersTactic>();
 }
 
 }  // namespace ProfileGuided

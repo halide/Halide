@@ -533,29 +533,29 @@ iir_src
     .compute_at(iir_transpose_1, pg_ts_par);
 
 == default_registry(analytical_seed) moves=7 ==
-CacheBlockTiling func=iir_out hash=0xd64dca0523a4b589 delta=-1e+04 {fuse=3 inline=3 par=5 root=3 specialize=1 unroll=4 vec=6}
-CacheBlockTiling func=iir_p1_blur hash=0x4b1d0c73d5a65bb9 delta=-1e+04 {fuse=3 inline=3 par=5 root=3 specialize=1 unroll=4 vec=6}
-CacheBlockTiling func=iir_p2_blur hash=0xe875ec67f3cf3861 delta=-1e+04 {fuse=3 inline=3 par=5 root=3 specialize=1 unroll=4 vec=6}
-GroupMerge func=iir_p2_blur hash=0x4a6d0128b2a39ebf delta=-1.207e+05 {at=1 fuse=1 hoist=1 inline=3 par=3 root=2 specialize=1 unroll=4 vec=6}
+PlaceFunc:GroupMerge func=iir_p2_blur hash=0x4a6d0128b2a39ebf delta=-1.207e+05 {at=1 fuse=1 hoist=1 inline=3 par=3 root=2 specialize=1 unroll=4 vec=6}
+TuneLoops:CacheBlockTiling func=iir_out hash=0xd64dca0523a4b589 delta=-1e+04 {fuse=3 inline=3 par=5 root=3 specialize=1 unroll=4 vec=6}
+TuneLoops:CacheBlockTiling func=iir_p1_blur hash=0x4b1d0c73d5a65bb9 delta=-1e+04 {fuse=3 inline=3 par=5 root=3 specialize=1 unroll=4 vec=6}
+TuneLoops:CacheBlockTiling func=iir_p2_blur hash=0xe875ec67f3cf3861 delta=-1e+04 {fuse=3 inline=3 par=5 root=3 specialize=1 unroll=4 vec=6}
 TuneLoops:TransposeScanTiling func=iir_out hash=0x2c2d61745308a1c5 delta=-1e+04 {fuse=4 inline=2 par=6 root=4 specialize=1 unroll=4 vec=8}
 TuneLoops:TransposeScanTiling func=iir_out hash=0x7e07c0a736cf7e85 delta=-1e+04 {fuse=4 inline=2 par=6 root=4 specialize=1 unroll=4 vec=8}
 TuneLoops:TransposeScanTiling func=iir_out hash=0x82eab6c450b90fb0 delta=-1e+04 {at=2 fuse=2 inline=2 par=2 root=2 specialize=1 vec=8}
 synthetic_bottlenecks=[2,4,1]
 == cegar_registry_raw(roofline_winner) moves=17 ==
-LcaLadderStep func=iir_p1_blur hash=0xa205e4300afa1bae delta=-1e+04 {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=4 vec=9}
-LcaLadderStep func=iir_p1_blur hash=0xd89de724cb299efb delta=-1e+04 {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=4 vec=9}
-LcaLadderStep func=iir_p2_blur hash=0x7441703b25725266 delta=-1e+04 {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=4 vec=9}
-LcaLadderStep func=iir_p2_blur hash=0x98ae84e68f138d73 delta=-1e+04 {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=4 vec=9}
-LcaLadderStep func=iir_src hash=0x92d82ad0189d3f78 delta=-1e+04 {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=4 vec=9}
-LcaLadderStep func=iir_src hash=0x9e254a809a98d98b delta=-1e+04 {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=4 vec=9}
-TileAndUnroll func=iir_p1_blur hash=0x2010bdfde9335de7 delta=-1e+04 {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=4 vec=9}
-TileAndUnroll func=iir_p1_blur hash=0x90b4ac174882179f delta=-1e+04 {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=4 vec=9}
-TileAndUnroll func=iir_p1_blur hash=0xfc0d176dd3ec7f1d delta=-1e+04 {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=4 vec=9}
-TileAndUnroll func=iir_p2_blur hash=0x75569f90b5d15e67 delta=-1e+04 {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=4 vec=9}
-TileAndUnroll func=iir_p2_blur hash=0x90b4ac174882179f delta=-1e+04 {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=4 vec=9}
-TileAndUnroll func=iir_p2_blur hash=0xd3c0892a185a0e1d delta=-1e+04 {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=4 vec=9}
-TileAndUnroll func=iir_src hash=0x0bd140a8ad535df9 delta=-1e+04 {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=5 vec=9}
-TileAndUnroll func=iir_src hash=0x736efe3083d2b1b3 delta=-1e+04 {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=5 vec=9}
-TileAndUnroll func=iir_src hash=0xc41653df896d5167 delta=-1e+04 {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=4 vec=9}
-ToggleNeverPartition func=iir_p1_blur hash=0xe055f545e67bacf4 delta=-1e+04 {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=4 vec=9}
-ToggleNeverPartition func=iir_p2_blur hash=0xbc4013c73f24bd66 delta=-1e+04 {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=4 vec=9}
+PlaceFunc:LcaLadderStep func=iir_p1_blur hash=0xa205e4300afa1bae delta=-1e+04 {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=4 vec=9}
+PlaceFunc:LcaLadderStep func=iir_p1_blur hash=0xd89de724cb299efb delta=-1e+04 {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=4 vec=9}
+PlaceFunc:LcaLadderStep func=iir_p2_blur hash=0x7441703b25725266 delta=-1e+04 {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=4 vec=9}
+PlaceFunc:LcaLadderStep func=iir_p2_blur hash=0x98ae84e68f138d73 delta=-1e+04 {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=4 vec=9}
+PlaceFunc:LcaLadderStep func=iir_src hash=0x92d82ad0189d3f78 delta=-1e+04 {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=4 vec=9}
+PlaceFunc:LcaLadderStep func=iir_src hash=0x9e254a809a98d98b delta=-1e+04 {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=4 vec=9}
+TuneExecution:NeverPartition func=iir_p1_blur hash=0xe055f545e67bacf4 delta=-1e+04 {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=4 vec=9}
+TuneExecution:NeverPartition func=iir_p2_blur hash=0xbc4013c73f24bd66 delta=-1e+04 {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=4 vec=9}
+TuneLoops:TileAndUnroll func=iir_p1_blur hash=0x2010bdfde9335de7 delta=-1e+04 {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=4 vec=9}
+TuneLoops:TileAndUnroll func=iir_p1_blur hash=0x90b4ac174882179f delta=-1e+04 {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=4 vec=9}
+TuneLoops:TileAndUnroll func=iir_p1_blur hash=0xfc0d176dd3ec7f1d delta=-1e+04 {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=4 vec=9}
+TuneLoops:TileAndUnroll func=iir_p2_blur hash=0x75569f90b5d15e67 delta=-1e+04 {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=4 vec=9}
+TuneLoops:TileAndUnroll func=iir_p2_blur hash=0x90b4ac174882179f delta=-1e+04 {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=4 vec=9}
+TuneLoops:TileAndUnroll func=iir_p2_blur hash=0xd3c0892a185a0e1d delta=-1e+04 {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=4 vec=9}
+TuneLoops:TileAndUnroll func=iir_src hash=0x0bd140a8ad535df9 delta=-1e+04 {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=5 vec=9}
+TuneLoops:TileAndUnroll func=iir_src hash=0x736efe3083d2b1b3 delta=-1e+04 {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=5 vec=9}
+TuneLoops:TileAndUnroll func=iir_src hash=0xc41653df896d5167 delta=-1e+04 {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=4 vec=9}

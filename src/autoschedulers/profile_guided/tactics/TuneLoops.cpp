@@ -36,6 +36,30 @@ bool apply_synthesized_stages_via_rewrite(ScheduleTree &cand,
     return true;
 }
 
+bool emit_synthesized_root_retile(const TacticalContext &ctx,
+                                  const ScheduleTree &base_tree,
+                                  const FuncNode &node,
+                                  const FuncScheduleSpec &orig,
+                                  const CPUCandidateConfig &ccfg,
+                                  const GPUCandidateConfig &gcfg,
+                                  const std::string &move_label,
+                                  double prio,
+                                  std::string rationale,
+                                  std::vector<ScheduleMove> &out) {
+    FuncScheduleSpec scratch = orig;
+    apply_stage_schedules(scratch, node, ctx.trace, ctx.target, ctx.hw_model.raw_profile,
+                          ccfg, gcfg, ctx.tuning.grammar);
+    ScheduleTree cand = base_tree;
+    if (apply_synthesized_stages_via_rewrite(cand, ctx.dag, node.topo_index, scratch) &&
+        cand.structural_hash() != base_tree.structural_hash()) {
+        emit_move(out, move_label, node.name, std::move(cand),
+                  node.subgraph_id, {node.name}, prio, std::move(rationale),
+                  ScheduleLock::Stages | ScheduleLock::SplitFactors);
+        return true;
+    }
+    return false;
+}
+
 void propose_cache_block_tiling(const TacticalContext &ctx,
                                 const ScheduleTree &base_tree,
                                 std::vector<ScheduleMove> &out) {
@@ -50,6 +74,9 @@ void propose_cache_block_tiling(const TacticalContext &ctx,
     for (const FuncNode &node : ctx.dag.nodes) {
         if (proposed_funcs >= 4) {
             break;
+        }
+        if (ctx.target_subgraph_id >= 0 && node.subgraph_id != ctx.target_subgraph_id) {
+            continue;
         }
         if (is_extern_func(node) || node.root_bounds.size() < 2 || node.stages.empty()) {
             continue;
@@ -97,15 +124,8 @@ void propose_cache_block_tiling(const TacticalContext &ctx,
         } else {
             continue;
         }
-        FuncScheduleSpec scratch = *orig;
-        apply_stage_schedules(scratch, node, ctx.trace, ctx.target, hw, ccfg,
-                              GPUCandidateConfig{}, ctx.tuning.grammar);
-        ScheduleTree cand = base_tree;
-        if (apply_synthesized_stages_via_rewrite(cand, ctx.dag, node.topo_index, scratch) &&
-            cand.structural_hash() != base_tree.structural_hash()) {
-            emit_move(out, "CacheBlockTiling", node.name, std::move(cand),
-                      node.subgraph_id, {node.name}, prio, std::move(rationale),
-                      ScheduleLock::Stages | ScheduleLock::SplitFactors);
+        if (emit_synthesized_root_retile(ctx, base_tree, node, *orig, ccfg, GPUCandidateConfig{},
+                                         "TuneLoops:CacheBlockTiling", prio, std::move(rationale), out)) {
             ++proposed_funcs;
         }
     }
@@ -126,6 +146,9 @@ void propose_gpu_thread_coarsening(const TacticalContext &ctx,
     for (const FuncNode &node : ctx.dag.nodes) {
         if (proposed_funcs >= 4) {
             break;
+        }
+        if (ctx.target_subgraph_id >= 0 && node.subgraph_id != ctx.target_subgraph_id) {
+            continue;
         }
         if (is_extern_func(node) || node.root_bounds.size() < 2 || node.stages.empty()) {
             continue;
@@ -158,20 +181,116 @@ void propose_gpu_thread_coarsening(const TacticalContext &ctx,
         gcfg.coarsen_x = cxy;
         gcfg.coarsen_y = cxy;
         gcfg.lattice_level = DominanceLatticeLevel::OuterTileComputeAt;
-        FuncScheduleSpec scratch = *orig;
-        apply_stage_schedules(scratch, node, ctx.trace, ctx.target, hw,
-                              CPUCandidateConfig{}, gcfg, ctx.tuning.grammar);
-        ScheduleTree cand = base_tree;
-        if (apply_synthesized_stages_via_rewrite(cand, ctx.dag, node.topo_index, scratch) &&
-            cand.structural_hash() != base_tree.structural_hash()) {
-            emit_move(out, "GpuThreadCoarsening", node.name, std::move(cand),
-                      node.subgraph_id, {node.name}, prio,
-                      "applied " + std::to_string(cxy) + "x" + std::to_string(cxy) +
-                          " per-thread coarsening over " + std::to_string(bx) + "x" +
-                          std::to_string(by) + " blocks to amortize memory loads",
-                      ScheduleLock::Stages | ScheduleLock::SplitFactors);
+        if (emit_synthesized_root_retile(
+                ctx, base_tree, node, *orig, CPUCandidateConfig{}, gcfg,
+                "TuneLoops:GpuThreadCoarsening", prio,
+                "applied " + std::to_string(cxy) + "x" + std::to_string(cxy) +
+                    " per-thread coarsening over " + std::to_string(bx) + "x" +
+                    std::to_string(by) + " blocks to amortize memory loads",
+                out)) {
             ++proposed_funcs;
         }
+    }
+}
+
+void propose_invert_broadcast(const TacticalContext &ctx,
+                              const ScheduleTree &base_tree,
+                              const FuncNode &rnode,
+                              std::vector<ScheduleMove> &out) {
+    if (is_extern_func(rnode) || rnode.root_bounds.size() < 4 || rnode.stages.size() != 1 ||
+        !rnode.stages[0].is_pure) {
+        return;
+    }
+    const FuncScheduleSpec *rs = base_tree.find_func(rnode.name);
+    if (!rs || rs->placement != PlacementKind::ComputeRoot ||
+        rs->has_lock(ScheduleLock::Stages) || rs->stages.empty()) {
+        return;
+    }
+    const int64_t y_ext = rnode.root_bounds[1].extent_est;
+    const int64_t z_ext = rnode.root_bounds[2].extent_est;
+    const int64_t c_ext = rnode.root_bounds[3].extent_est;
+    if (y_ext < 32 || z_ext * c_ext < 4) {
+        return;
+    }
+
+    std::vector<int> nested_subspace_prods;
+    bool has_2d_reduction_prod = false;
+    std::set<int> r_cone{rnode.topo_index};
+    for (int pi = rnode.topo_index - 1; pi >= 0; --pi) {
+        const FuncNode &pn = ctx.dag.nodes[static_cast<size_t>(pi)];
+        if (pn.is_output || is_extern_func(pn) || pn.is_structural_cut ||
+            pn.subgraph_id != rnode.subgraph_id || pn.consumers.empty()) {
+            continue;
+        }
+        const bool all_in_rcone = std::all_of(
+            pn.consumers.begin(), pn.consumers.end(), [&](const std::string &cn) {
+                const FuncNode *cnode = ctx.dag.find_node(cn);
+                return cnode != nullptr && r_cone.count(cnode->topo_index) > 0;
+            });
+        if (!all_in_rcone) {
+            continue;
+        }
+        const FuncScheduleSpec &ps = base_tree.funcs[static_cast<size_t>(pi)];
+        if (ps.has_lock(ScheduleLock::Placement)) {
+            continue;
+        }
+        r_cone.insert(pi);
+        if (ps.placement != PlacementKind::ComputeInline) {
+            nested_subspace_prods.push_back(pi);
+        }
+        if (pn.root_bounds.size() < rnode.root_bounds.size() && pn.stages.size() >= 2) {
+            has_2d_reduction_prod = true;
+        }
+    }
+    if (!has_2d_reduction_prod) {
+        return;
+    }
+
+    ScheduleTree inv_cand = base_tree;
+    for (int pi : nested_subspace_prods) {
+        clear_placement_anchors(inv_cand.funcs[static_cast<size_t>(pi)]);
+    }
+
+    StageScheduleSpec st0;
+    st0.stage_index = 0;
+    const int vlanes = natural_vector_lanes(rnode, ctx.hw_model.raw_profile);
+    const TailStrategy x_tail = rnode.round_up_safe ? TailStrategy::RoundUp : TailStrategy::GuardWithIf;
+    const std::string &vx = rnode.root_bounds[0].var;
+    const std::string &vy = rnode.root_bounds[1].var;
+    const std::string &vz = rnode.root_bounds[2].var;
+    const std::string &vc = rnode.root_bounds[3].var;
+    st0.splits.push_back({vy, "pg_inv_yo", "pg_inv_yi", 4, TailStrategy::GuardWithIf, false});
+    if (vlanes >= 2 && rnode.root_bounds[0].extent_est >= vlanes) {
+        st0.splits.push_back({vx, "pg_inv_xo", "pg_inv_xi", vlanes, x_tail, false});
+        st0.bindings.push_back({"pg_inv_xi", LoopAnnotation::Vectorize, false});
+        st0.reorder_vars = {"pg_inv_xi", vc, "pg_inv_xo", vz, "pg_inv_yi", "pg_inv_yo"};
+    } else {
+        st0.reorder_vars = {vx, vc, vz, "pg_inv_yi", "pg_inv_yo"};
+    }
+    for (size_t d = 4; d < rnode.root_bounds.size(); ++d) {
+        st0.reorder_vars.insert(st0.reorder_vars.end() - 1, rnode.root_bounds[d].var);
+    }
+    if (c_ext >= 2 && c_ext <= 4 && rnode.root_bounds[3].is_constant) {
+        st0.bindings.push_back({vc, LoopAnnotation::Unroll, false});
+    }
+    st0.bindings.push_back({"pg_inv_yo", LoopAnnotation::Parallel, false});
+
+    if (tile_and_order_stage(inv_cand, ctx.dag, rnode.topo_index, std::move(st0))) {
+        std::set<std::string> mutated{rnode.name};
+        for (int pi : nested_subspace_prods) {
+            const FuncNode &pn = ctx.dag.nodes[static_cast<size_t>(pi)];
+            if (attach_compute_at(inv_cand, ctx.dag, pi, rnode.name, "pg_inv_yi",
+                                  MemoryType::Auto, /*hoist=*/true)) {
+                retile_attached(inv_cand.funcs[static_cast<size_t>(pi)], pn, ctx,
+                                DominanceLatticeLevel::OuterTileComputeAt);
+                mutated.insert(pn.name);
+            }
+        }
+        emit_move(out, "TuneLoops:InvertBroadcast", rnode.name, std::move(inv_cand),
+                  rnode.subgraph_id, std::move(mutated), ctx.tuning.tactics.invert_broadcast_priority,
+                  "inverted outer broadcast dims (" + vz + ", " + vc +
+                      ") inside spatial parallel strips to avoid redundant 2D producer evaluation",
+                  ScheduleLock::Placement | ScheduleLock::Stages);
     }
 }
 
@@ -530,7 +649,7 @@ void propose_sliding_ring_fold(const TacticalContext &ctx,
                                     orig->store_at_func.empty() ? orig->compute_at_func : orig->store_at_func,
                                     orig->store_at_var, orig->compute_at_var,
                                     node.root_bounds[1].var, fold_f)) {
-                emit_move(out, "SlidingRingFold", node.name, cand,
+                emit_move(out, "TuneLoops:SlidingRingFold", node.name, cand,
                           node.subgraph_id, {node.name}, prio,
                           "folded sliding ring along " + node.root_bounds[1].var + " to " +
                               std::to_string(fold_f) + " rows to cap L1/L2 working set",
@@ -540,7 +659,7 @@ void propose_sliding_ring_fold(const TacticalContext &ctx,
                     if (FuncScheduleSpec *fs = cand.find_func(node.name)) {
                         fs->hoist_storage = false;
                         fs->async_producer = true;
-                        emit_move(out, "SlidingRingFold", node.name, std::move(cand),
+                        emit_move(out, "TuneLoops:SlidingRingFold", node.name, std::move(cand),
                                   node.subgraph_id, {node.name}, prio,
                                   "folded sliding ring along " + node.root_bounds[1].var +
                                       " with async() producer-consumer overlap",
@@ -554,7 +673,7 @@ void propose_sliding_ring_fold(const TacticalContext &ctx,
             if (FuncScheduleSpec *fs = cand.find_func(node.name)) {
                 fs->hoist_storage = false;
                 fs->async_producer = true;
-                emit_move(out, "SlidingRingFold", node.name, std::move(cand),
+                emit_move(out, "TuneLoops:SlidingRingFold", node.name, std::move(cand),
                           node.subgraph_id, {node.name}, prio,
                           "enabled async() producer-consumer overlap on folded sliding ring",
                           ScheduleLock::Placement);
@@ -629,7 +748,7 @@ int propose_tile_axis_moves(const ScheduleTree &base_tree,
         clear_compute_with_links(cand, node.name);
         if (update_stage_split_factor(cand, node.topo_index, st0.stage_index,
                                       static_cast<size_t>(split_idx), new_f, axis.tile, axis.dim)) {
-            emit_local_move(out, "TileAndUnroll", node.name, std::move(cand), node.subgraph_id,
+            emit_local_move(out, "TuneLoops:TileAndUnroll", node.name, std::move(cand), node.subgraph_id,
                             {node.name}, ttune.local_rewrite_priority,
                             "resized " + axis.dim + " tile split from " + std::to_string(old_f) +
                                 " to " + std::to_string(new_f),
@@ -684,7 +803,7 @@ void propose_active_stage_unroll_moves(const TacticalContext &ctx,
                 if (FuncScheduleSpec *fs = cand.find_func(node.name)) {
                     fs->unroll_factor = u;
                 }
-                emit_local_move(out, "TileAndUnroll", node.name, std::move(cand), node.subgraph_id,
+                emit_local_move(out, "TuneLoops:TileAndUnroll", node.name, std::move(cand), node.subgraph_id,
                                 {node.name}, prio,
                                 u == 1 ? ("removed unroll on " + existing_unroll_var + " to reduce register pressure") :
                                          ("adjusted unroll factor on " + existing_unroll_var + " to " + std::to_string(u)),
@@ -716,7 +835,7 @@ void propose_active_stage_unroll_moves(const TacticalContext &ctx,
                 if (FuncScheduleSpec *fs = cand.find_func(node.name)) {
                     fs->unroll_factor = u;
                 }
-                emit_local_move(out, "TileAndUnroll", node.name, std::move(cand), node.subgraph_id,
+                emit_local_move(out, "TuneLoops:TileAndUnroll", node.name, std::move(cand), node.subgraph_id,
                                 {node.name}, prio,
                                 "unrolled " + rv + " by " + std::to_string(u) + "x for instruction-level parallelism",
                                 ScheduleLock::Stages | ScheduleLock::SplitFactors);
@@ -821,7 +940,7 @@ void propose_cegar_utilization_moves(const TacticalContext &ctx,
             mst.reorder_vars.back() = par_fused;
             set_loop_annotation(mst, par_fused, LoopAnnotation::Parallel);
             if (tile_and_order_stage(cand, ctx.dag, node.topo_index, std::move(mst))) {
-                emit_local_move(out, "UtilizationAndTail", node.name, std::move(cand), node.subgraph_id,
+                emit_local_move(out, "TuneLoops:UtilizationAndTail", node.name, std::move(cand), node.subgraph_id,
                                 {node.name}, prio,
                                 "fused outer loops (" + v_inner + ", " + v_outer +
                                     ") into parallel work to raise thread utilization",
@@ -851,7 +970,7 @@ void propose_cegar_utilization_moves(const TacticalContext &ctx,
             StageScheduleSpec mst = st0;
             mst.splits[sp_i].tail = TailStrategy::ShiftInwards;
             if (tile_and_order_stage(cand, ctx.dag, node.topo_index, std::move(mst))) {
-                emit_local_move(out, "UtilizationAndTail", node.name, std::move(cand), node.subgraph_id,
+                emit_local_move(out, "TuneLoops:UtilizationAndTail", node.name, std::move(cand), node.subgraph_id,
                                 {node.name}, prio,
                                 "switched " + sp.old_var + " split tail from GuardWithIf to ShiftInwards to remove boundary branches",
                                 ScheduleLock::Stages);
@@ -873,7 +992,7 @@ void propose_cegar_utilization_moves(const TacticalContext &ctx,
         const std::string align_dim =
             !orig->storage_order.empty() ? orig->storage_order[0] : node.root_bounds[0].var;
         if (align_and_order_storage(cand, node.topo_index, {}, align_dim, cache_line_elems)) {
-            emit_local_move(out, "UtilizationAndTail", node.name, std::move(cand), node.subgraph_id,
+            emit_local_move(out, "TuneLoops:UtilizationAndTail", node.name, std::move(cand), node.subgraph_id,
                             {node.name}, prio,
                             "aligned storage along " + align_dim + " to " +
                                 std::to_string(cache_line_elems) + "-element cache lines to prevent false sharing",
@@ -919,7 +1038,7 @@ void propose_cegar_vector_and_locality(const TacticalContext &ctx,
                         clear_compute_with_links(cand, node.name);
                         if (attach_sliding_ring(cand, ctx.dag, node.topo_index, orig->compute_at_func,
                                                 rvars.back(), outer_var, "", 0)) {
-                            emit_local_move(out, "VectorAndLocality", node.name, std::move(cand), node.subgraph_id,
+                            emit_local_move(out, "TuneLoops:VectorAndLocality", node.name, std::move(cand), node.subgraph_id,
                                             {node.name, orig->compute_at_func}, prio,
                                             "hoisted scalarized producer to StoreAtComputeAt at " +
                                                 orig->compute_at_func + "." + outer_var + " to restore SIMD width",
@@ -942,7 +1061,7 @@ void propose_cegar_vector_and_locality(const TacticalContext &ctx,
                 clear_compute_with_links(cand, node.name);
                 int FuncScheduleSpec::*tile_ptr = (orig->tile_x == sp.factor) ? &FuncScheduleSpec::tile_x : nullptr;
                 if (update_stage_split_factor(cand, node.topo_index, st0.stage_index, sp_i, natural_v, tile_ptr)) {
-                    emit_local_move(out, "VectorAndLocality", node.name, std::move(cand), node.subgraph_id,
+                    emit_local_move(out, "TuneLoops:VectorAndLocality", node.name, std::move(cand), node.subgraph_id,
                                     {node.name}, prio,
                                     "trimmed vector split on " + sp.old_var + " from " + std::to_string(sp.factor) +
                                         " to native " + std::to_string(natural_v) + " lanes to cut register spills",
@@ -985,7 +1104,7 @@ void propose_cegar_vector_and_locality(const TacticalContext &ctx,
                         if (FuncScheduleSpec *fs = cand.find_func(node.name)) {
                             fs->tile_x = sp.factor * sub_factor;
                         }
-                        emit_local_move(out, "VectorAndLocality", node.name, std::move(cand), node.subgraph_id,
+                        emit_local_move(out, "TuneLoops:VectorAndLocality", node.name, std::move(cand), node.subgraph_id,
                                         {node.name}, prio,
                                         "sub-tiled " + x_var + " into " + std::to_string(sp.factor * sub_factor) +
                                             "-element L2 chunks to improve cache locality",
@@ -1003,28 +1122,32 @@ void propose_cegar_vector_and_locality(const TacticalContext &ctx,
 // Phase 4 CEGAR `TileAndUnroll`, `UtilizationAndTail`, and `VectorAndLocality`.
 class TuneLoopsTactic final : public ScheduleTactic {
 public:
-    explicit TuneLoopsTactic(TacticMode mode)
-        : mode_(mode) {
-    }
-
     std::string_view name() const override {
         return "TuneLoops";
     }
     uint32_t triggers() const override {
-        switch (mode_) {
-        case TacticMode::Seed:
-            return TacticTrigger::Seed | TacticTrigger::MemoryBound | TacticTrigger::ComputeBound;
-        case TacticMode::Cegar:
-            return TacticTrigger::MemoryBound | TacticTrigger::ComputeBound | TacticTrigger::LowParallelism;
-        case TacticMode::All:
-        default:
-            return TacticTrigger::Seed | TacticTrigger::MemoryBound |
-                   TacticTrigger::ComputeBound | TacticTrigger::LowParallelism;
+        return TacticTrigger::Seed | TacticTrigger::GroupMerge | TacticTrigger::CegarPhase |
+               TacticTrigger::MemoryBound | TacticTrigger::ComputeBound |
+               TacticTrigger::LowParallelism;
+    }
+
+    std::string explain_applied(const ExplainContext &ctx, int func_idx) const override {
+        if (func_idx < 0 || static_cast<size_t>(func_idx) >= ctx.tree.funcs.size()) {
+            return {};
         }
+        const FuncScheduleSpec &spec = ctx.tree.funcs[static_cast<size_t>(func_idx)];
+        if (spec.placement == PlacementKind::ComputeRoot && !spec.stages.empty()) {
+            for (const SplitDirective &sp : spec.stages[0].splits) {
+                if (sp.outer_var == "pg_inv_yo") {
+                    return "Inverts outer broadcast slice loops inside spatial strip parallelism to avoid redundant lower-dimensional producer work.";
+                }
+            }
+        }
+        return {};
     }
 
     std::string diagnose_missed(const ExplainContext &ctx, int func_idx) const override {
-        if (mode_ == TacticMode::Cegar || ctx.hw_model.caps.is_gpu || func_idx < 0 ||
+        if (ctx.hw_model.caps.is_gpu || func_idx < 0 ||
             static_cast<size_t>(func_idx) >= ctx.dag.nodes.size() ||
             static_cast<size_t>(func_idx) >= ctx.tree.funcs.size()) {
             return {};
@@ -1060,13 +1183,21 @@ public:
     void propose(const TacticalContext &ctx,
                  const ScheduleTree &base_tree,
                  std::vector<ScheduleMove> &out) const override {
-        if (mode_ != TacticMode::Cegar) {
+        if (ctx.wants_seed()) {
             propose_sliding_ring_fold(ctx, base_tree, out);
             propose_cache_block_tiling(ctx, base_tree, out);
             propose_gpu_thread_coarsening(ctx, base_tree, out);
             propose_transpose_scan_tiling(ctx, base_tree, out);
+            if (!ctx.hw_model.caps.is_gpu) {
+                for (const FuncNode &rnode : ctx.dag.nodes) {
+                    if (ctx.target_subgraph_id >= 0 && rnode.subgraph_id != ctx.target_subgraph_id) {
+                        continue;
+                    }
+                    propose_invert_broadcast(ctx, base_tree, rnode, out);
+                }
+            }
         }
-        if (mode_ != TacticMode::Seed) {
+        if (ctx.wants_cegar()) {
             for (int b_idx : resolve_cegar_bottlenecks(ctx)) {
                 if (b_idx < 0 || b_idx >= static_cast<int>(ctx.dag.nodes.size())) {
                     continue;
@@ -1079,15 +1210,12 @@ public:
             }
         }
     }
-
-private:
-    TacticMode mode_;
 };
 
 }  // namespace
 
-std::unique_ptr<ScheduleTactic> make_tune_loops_tactic(TacticMode mode) {
-    return std::make_unique<TuneLoopsTactic>(mode);
+std::unique_ptr<ScheduleTactic> make_tune_loops_tactic() {
+    return std::make_unique<TuneLoopsTactic>();
 }
 
 }  // namespace ProfileGuided

@@ -195,15 +195,15 @@ sib_mag
     .compute_root();
 
 == default_registry(analytical_seed) moves=3 ==
-CacheBlockTiling func=sib_mag hash=0x617aa1f89fa0c3a8 delta=-1e+04 {fuse=1 inline=4 par=1 root=1 vec=1}
 FuseSubgraph func=sib_mag hash=0x855da8f43e059e90 delta=-1e+04 {at=1 inline=3 par=1 root=1 vec=2}
 FuseSubgraph func=sib_mag hash=0xfae8c57c9b770146 delta=-1e+04 {fold=1 hoist=1 inline=3 par=1 root=1 store_at=1 vec=2}
+TuneLoops:CacheBlockTiling func=sib_mag hash=0x617aa1f89fa0c3a8 delta=-1e+04 {fuse=1 inline=4 par=1 root=1 vec=1}
 synthetic_bottlenecks=[4]
 == cegar_registry_raw(roofline_winner) moves=7 ==
-TileAndUnroll func=sib_mag hash=0x5e16eaf561395fbb delta=-1e+04 {inline=4 par=1 root=1 vec=1}
-TileAndUnroll func=sib_mag hash=0x65c6555ba57d6c3b delta=-1e+04 {inline=4 par=1 root=1 vec=1}
-TileAndUnroll func=sib_mag hash=0x747d1a32048568b3 delta=-1e+04 {inline=4 par=1 root=1 vec=1}
-TileAndUnroll func=sib_mag hash=0xe4b0e8baf863b64f delta=-1e+04 {inline=4 par=1 root=1 unroll=1 vec=1}
-TileAndUnroll func=sib_mag hash=0xf7b33dcf52db8509 delta=-1e+04 {inline=4 par=1 root=1 unroll=1 vec=1}
-UtilizationAndTail func=sib_mag hash=0x9fe094b61845b1ea delta=-1e+04 {fuse=1 inline=4 par=1 root=1 vec=1}
-UtilizationAndTail func=sib_mag hash=0xca1f4a5c0653d52a delta=-1e+04 {inline=4 par=1 root=1 vec=1}
+TuneLoops:TileAndUnroll func=sib_mag hash=0x5e16eaf561395fbb delta=-1e+04 {inline=4 par=1 root=1 vec=1}
+TuneLoops:TileAndUnroll func=sib_mag hash=0x65c6555ba57d6c3b delta=-1e+04 {inline=4 par=1 root=1 vec=1}
+TuneLoops:TileAndUnroll func=sib_mag hash=0x747d1a32048568b3 delta=-1e+04 {inline=4 par=1 root=1 vec=1}
+TuneLoops:TileAndUnroll func=sib_mag hash=0xe4b0e8baf863b64f delta=-1e+04 {inline=4 par=1 root=1 unroll=1 vec=1}
+TuneLoops:TileAndUnroll func=sib_mag hash=0xf7b33dcf52db8509 delta=-1e+04 {inline=4 par=1 root=1 unroll=1 vec=1}
+TuneLoops:UtilizationAndTail func=sib_mag hash=0x9fe094b61845b1ea delta=-1e+04 {fuse=1 inline=4 par=1 root=1 vec=1}
+TuneLoops:UtilizationAndTail func=sib_mag hash=0xca1f4a5c0653d52a delta=-1e+04 {inline=4 par=1 root=1 vec=1}

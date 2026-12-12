@@ -60,14 +60,12 @@ add_library(
     synthesis/TilingCPU.cpp
     synthesis/TilingGPU.cpp
     tactics/BeamSearch.cpp
-    tactics/FuseSiblings.cpp
     tactics/FuseSubgraph.cpp
     tactics/ParallelizeReduction.cpp
     tactics/PlaceFunc.cpp
     tactics/Registry.cpp
     tactics/ReorderStorage.cpp
     tactics/SchedulePyramid.cpp
-    tactics/SpecializeGuards.cpp
     tactics/SplitConsumers.cpp
     tactics/StageOperand.cpp
     tactics/TacticHelpers.cpp

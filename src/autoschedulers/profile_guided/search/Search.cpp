@@ -1198,7 +1198,7 @@ int run_one_cegar_round(const SearchInputs &in, SearchState &st, int round, doub
             .with_baseline(&in.baseline_tree)
             .with_bottlenecks(&bottleneck_indices);
     std::vector<ScheduleMove> raw_moves =
-        TacticRegistry::cegar_registry().propose_raw_moves(tctx, st.best_tree);
+        TacticRegistry::default_registry().propose_raw_moves(tctx, st.best_tree, TacticTrigger::Cegar);
     append_pareto_crossover(st.best_tree, in.dag, st.timed_candidates, raw_moves);
 
     const std::vector<ScheduleMove> feasible_neighbors =
@@ -1270,8 +1270,8 @@ int run_one_cegar_round(const SearchInputs &in, SearchState &st, int round, doub
 
 }  // namespace
 
-// Stage 3: Bottleneck-directed CEGAR coordinate descent (`TacticRegistry::cegar_registry()` +
-// `SurrogateModel` ranking + Pareto runner-up crossover).
+// Stage 3: Bottleneck-directed CEGAR coordinate descent (`TacticRegistry::default_registry()` with
+// `TacticTrigger::Cegar` + `SurrogateModel` ranking + Pareto runner-up crossover).
 void run_bottleneck_cegar(const SearchInputs &in, SearchState &st) {
     const double t_p4 = st.timer.elapsed_sec();
     int p4_rounds = 0;

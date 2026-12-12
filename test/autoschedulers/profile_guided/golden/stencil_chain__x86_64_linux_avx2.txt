@@ -313,24 +313,24 @@ sc_clamped
     .compute_at(sc_out, pg_yo);
 
 == default_registry(analytical_seed) moves=1 ==
-CacheBlockTiling func=sc_out hash=0x08216d8af021e444 delta=-1e+04 {fuse=1 inline=5 par=1 root=1 specialize=1 vec=1}
+TuneLoops:CacheBlockTiling func=sc_out hash=0x08216d8af021e444 delta=-1e+04 {fuse=1 inline=5 par=1 root=1 specialize=1 vec=1}
 synthetic_bottlenecks=[1,2,5]
 == cegar_registry_raw(roofline_winner) moves=18 ==
-LcaLadderStep func=sc_blur_x hash=0x31a38e57c6f2a0e1 delta=-1e+04 {at=2 inline=3 par=1 root=1 specialize=1 unroll=1 vec=3}
-LcaLadderStep func=sc_blur_x hash=0x88c17c8b9350721c delta=-1e+04 {at=2 inline=3 par=1 root=1 specialize=1 unroll=1 vec=3}
-LcaLadderStep func=sc_clamped hash=0x2fb5ab178d48ceb4 delta=-1e+04 {at=2 inline=3 par=1 root=1 specialize=1 unroll=1 vec=3}
-LcaLadderStep func=sc_clamped hash=0x8f6aef038f4387df delta=-1e+04 {at=2 inline=3 par=1 root=1 specialize=1 unroll=1 vec=3}
-TileAndUnroll func=sc_blur_x hash=0x0abf81d324ae6cb6 delta=-1e+04 {at=2 inline=3 par=1 root=1 specialize=1 unroll=1 vec=3}
-TileAndUnroll func=sc_blur_x hash=0xb79ccccbfc9c74e4 delta=-1e+04 {at=2 inline=3 par=1 root=1 specialize=1 unroll=2 vec=3}
-TileAndUnroll func=sc_blur_x hash=0xcaa271cea46779a2 delta=-1e+04 {at=2 inline=3 par=1 root=1 specialize=1 unroll=2 vec=3}
-TileAndUnroll func=sc_clamped hash=0x798b0d9f25010e7e delta=-1e+04 {at=2 inline=3 par=1 root=1 specialize=1 unroll=2 vec=3}
-TileAndUnroll func=sc_clamped hash=0xd3eaee5e61ceadfc delta=-1e+04 {at=2 inline=3 par=1 root=1 specialize=1 unroll=2 vec=3}
-TileAndUnroll func=sc_clamped hash=0xed66f0467e362546 delta=-1e+04 {at=2 inline=3 par=1 root=1 specialize=1 unroll=1 vec=3}
-TileAndUnroll func=sc_out hash=0x212812a4aadcf0e6 delta=-1e+04 {at=2 inline=3 par=1 root=1 specialize=1 unroll=1 vec=3}
-TileAndUnroll func=sc_out hash=0x304091109946b0c9 delta=-1e+04 {at=2 inline=3 par=1 root=1 specialize=1 unroll=1 vec=3}
-TileAndUnroll func=sc_out hash=0x33d9c0147f74ee4e delta=-1e+04 {at=2 inline=3 par=1 root=1 specialize=1 unroll=1 vec=3}
-TileAndUnroll func=sc_out hash=0x97a9e795be0b6306 delta=-1e+04 {at=2 inline=3 par=1 root=1 specialize=1 unroll=1 vec=3}
-TileAndUnroll func=sc_out hash=0xcd7e5da9751d1b5b delta=-1e+04 {at=2 inline=3 par=1 root=1 specialize=1 unroll=1 vec=3}
-ToggleNeverPartition func=sc_blur_x hash=0x0af149942ea82a71 delta=-1e+04 {at=2 inline=3 par=1 root=1 specialize=1 unroll=1 vec=3}
-ToggleNeverPartition func=sc_clamped hash=0x5eab7cdfa756b3cf delta=-1e+04 {at=2 inline=3 par=1 root=1 specialize=1 unroll=1 vec=3}
-VectorAndLocality func=sc_out hash=0xb15aa9f6b94646ea delta=-1e+04 {at=2 inline=3 par=1 root=1 specialize=1 unroll=1 vec=3}
+PlaceFunc:LcaLadderStep func=sc_blur_x hash=0x31a38e57c6f2a0e1 delta=-1e+04 {at=2 inline=3 par=1 root=1 specialize=1 unroll=1 vec=3}
+PlaceFunc:LcaLadderStep func=sc_blur_x hash=0x88c17c8b9350721c delta=-1e+04 {at=2 inline=3 par=1 root=1 specialize=1 unroll=1 vec=3}
+PlaceFunc:LcaLadderStep func=sc_clamped hash=0x2fb5ab178d48ceb4 delta=-1e+04 {at=2 inline=3 par=1 root=1 specialize=1 unroll=1 vec=3}
+PlaceFunc:LcaLadderStep func=sc_clamped hash=0x8f6aef038f4387df delta=-1e+04 {at=2 inline=3 par=1 root=1 specialize=1 unroll=1 vec=3}
+TuneExecution:NeverPartition func=sc_blur_x hash=0x0af149942ea82a71 delta=-1e+04 {at=2 inline=3 par=1 root=1 specialize=1 unroll=1 vec=3}
+TuneExecution:NeverPartition func=sc_clamped hash=0x5eab7cdfa756b3cf delta=-1e+04 {at=2 inline=3 par=1 root=1 specialize=1 unroll=1 vec=3}
+TuneLoops:TileAndUnroll func=sc_blur_x hash=0x0abf81d324ae6cb6 delta=-1e+04 {at=2 inline=3 par=1 root=1 specialize=1 unroll=1 vec=3}
+TuneLoops:TileAndUnroll func=sc_blur_x hash=0xb79ccccbfc9c74e4 delta=-1e+04 {at=2 inline=3 par=1 root=1 specialize=1 unroll=2 vec=3}
+TuneLoops:TileAndUnroll func=sc_blur_x hash=0xcaa271cea46779a2 delta=-1e+04 {at=2 inline=3 par=1 root=1 specialize=1 unroll=2 vec=3}
+TuneLoops:TileAndUnroll func=sc_clamped hash=0x798b0d9f25010e7e delta=-1e+04 {at=2 inline=3 par=1 root=1 specialize=1 unroll=2 vec=3}
+TuneLoops:TileAndUnroll func=sc_clamped hash=0xd3eaee5e61ceadfc delta=-1e+04 {at=2 inline=3 par=1 root=1 specialize=1 unroll=2 vec=3}
+TuneLoops:TileAndUnroll func=sc_clamped hash=0xed66f0467e362546 delta=-1e+04 {at=2 inline=3 par=1 root=1 specialize=1 unroll=1 vec=3}
+TuneLoops:TileAndUnroll func=sc_out hash=0x212812a4aadcf0e6 delta=-1e+04 {at=2 inline=3 par=1 root=1 specialize=1 unroll=1 vec=3}
+TuneLoops:TileAndUnroll func=sc_out hash=0x304091109946b0c9 delta=-1e+04 {at=2 inline=3 par=1 root=1 specialize=1 unroll=1 vec=3}
+TuneLoops:TileAndUnroll func=sc_out hash=0x33d9c0147f74ee4e delta=-1e+04 {at=2 inline=3 par=1 root=1 specialize=1 unroll=1 vec=3}
+TuneLoops:TileAndUnroll func=sc_out hash=0x97a9e795be0b6306 delta=-1e+04 {at=2 inline=3 par=1 root=1 specialize=1 unroll=1 vec=3}
+TuneLoops:TileAndUnroll func=sc_out hash=0xcd7e5da9751d1b5b delta=-1e+04 {at=2 inline=3 par=1 root=1 specialize=1 unroll=1 vec=3}
+TuneLoops:VectorAndLocality func=sc_out hash=0xb15aa9f6b94646ea delta=-1e+04 {at=2 inline=3 par=1 root=1 specialize=1 unroll=1 vec=3}

@@ -180,15 +180,15 @@ sib_mag
     .compute_root();
 
 == default_registry(analytical_seed) moves=1 ==
-GpuThreadCoarsening func=sib_mag hash=0xf56a5607c9051dee delta=-1e+04 {block=2 inline=4 root=1 thread=2 unroll=2}
+TuneLoops:GpuThreadCoarsening func=sib_mag hash=0xf56a5607c9051dee delta=-1e+04 {block=2 inline=4 root=1 thread=2 unroll=2}
 synthetic_bottlenecks=[4]
 == cegar_registry_raw(roofline_winner) moves=9 ==
-MaxRegisters func=sib_mag hash=0x463d8c454e3fbf21 delta=-1e+04 {block=2 fdir1=1 inline=4 max_regs=1 root=1 thread=2}
-MaxRegisters func=sib_mag hash=0xba448b713579ed21 delta=-1e+04 {block=2 fdir1=1 inline=4 max_regs=1 root=1 thread=2}
-MaxRegisters func=sib_mag hash=0xce1ff38d54f73021 delta=-1e+04 {block=2 fdir1=1 inline=4 max_regs=1 root=1 thread=2}
-MaxRegisters func=sib_mag hash=0xe4d356ac8ee88ee1 delta=-1e+04 {block=2 fdir1=1 inline=4 max_regs=1 root=1 thread=2}
-MaxRegisters func=sib_mag hash=0xf9f2af2f81ffa961 delta=-1e+04 {block=2 fdir1=1 inline=4 max_regs=1 root=1 thread=2}
-TileAndUnroll func=sib_mag hash=0x0c13ca4b00cc5771 delta=-1e+04 {block=2 inline=4 root=1 thread=2}
-TileAndUnroll func=sib_mag hash=0x2b4b894ec254ae4d delta=-1e+04 {block=2 inline=4 root=1 thread=2}
-TileAndUnroll func=sib_mag hash=0x853964e469b6bccf delta=-1e+04 {block=2 inline=4 root=1 thread=2}
-TileAndUnroll func=sib_mag hash=0xedff0087a0f2e9c9 delta=-1e+04 {block=2 inline=4 root=1 thread=2}
+TuneExecution:MaxRegisters func=sib_mag hash=0x463d8c454e3fbf21 delta=-1e+04 {block=2 fdir1=1 inline=4 max_regs=1 root=1 thread=2}
+TuneExecution:MaxRegisters func=sib_mag hash=0xba448b713579ed21 delta=-1e+04 {block=2 fdir1=1 inline=4 max_regs=1 root=1 thread=2}
+TuneExecution:MaxRegisters func=sib_mag hash=0xce1ff38d54f73021 delta=-1e+04 {block=2 fdir1=1 inline=4 max_regs=1 root=1 thread=2}
+TuneExecution:MaxRegisters func=sib_mag hash=0xe4d356ac8ee88ee1 delta=-1e+04 {block=2 fdir1=1 inline=4 max_regs=1 root=1 thread=2}
+TuneExecution:MaxRegisters func=sib_mag hash=0xf9f2af2f81ffa961 delta=-1e+04 {block=2 fdir1=1 inline=4 max_regs=1 root=1 thread=2}
+TuneLoops:TileAndUnroll func=sib_mag hash=0x0c13ca4b00cc5771 delta=-1e+04 {block=2 inline=4 root=1 thread=2}
+TuneLoops:TileAndUnroll func=sib_mag hash=0x2b4b894ec254ae4d delta=-1e+04 {block=2 inline=4 root=1 thread=2}
+TuneLoops:TileAndUnroll func=sib_mag hash=0x853964e469b6bccf delta=-1e+04 {block=2 inline=4 root=1 thread=2}
+TuneLoops:TileAndUnroll func=sib_mag hash=0xedff0087a0f2e9c9 delta=-1e+04 {block=2 inline=4 root=1 thread=2}

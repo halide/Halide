@@ -411,6 +411,54 @@ void split_loop_in_place(StageScheduleSpec &st,
     st.reorder_vars = std::move(order);
 }
 
+StagingSpec build_edge_staging_spec(const TacticalContext &ctx,
+                                    const FuncNode &pnode,
+                                    PlacementKind prod_placement,
+                                    const FuncNode &anchor_node,
+                                    const FuncScheduleSpec &anchor_spec,
+                                    std::vector<std::string> consumer_funcs,
+                                    const std::string &at_var,
+                                    const std::vector<int64_t> &pbox,
+                                    uint64_t est_bytes,
+                                    MemoryType mem_type,
+                                    bool adapt_gpu_threads) {
+    const bool is_gpu = ctx.hw_model.caps.is_gpu;
+    StagingSpec wrap;
+    wrap.kind = StagingKind::WrapEdge;
+    wrap.consumer_funcs = std::move(consumer_funcs);
+    wrap.anchor_func = anchor_node.name;
+    wrap.compute_at_var = at_var;
+    wrap.memory_type = mem_type;
+    wrap.hoist_storage = false;
+    wrap.vec_lanes = is_gpu ? 1 : natural_vector_lanes(pnode, ctx.hw_model.raw_profile);
+    if (is_gpu && adapt_gpu_threads) {
+        GPUCandidateConfig fb;
+        fb.bx = ctx.tuning.tactics.shared_merge_block_x;
+        fb.by = ctx.tuning.tactics.shared_merge_block_y;
+        const auto [hbx, hby] = extract_effective_gpu_threads(anchor_spec, fb);
+        const int64_t e0 = !pbox.empty() ? pbox[0] : 1;
+        adapt_gpu_shared_in_threads(
+            pnode, ctx.target, ctx.hw_model.raw_profile, e0, hbx, hby,
+            wrap.bx, wrap.by, wrap.vec_lanes);
+        wrap.align_modulus = compute_coprime_stride_modulus(
+            pnode, pbox, /*is_gpu_shared=*/true, wrap.vec_lanes,
+            ctx.hw_model.raw_profile, ctx.tuning.grammar);
+        if (ctx.tuning.grammar.enable_gpu_shared_async &&
+            !ctx.hw_model.caps.async_copy_units.empty()) {
+            GPUCandidateConfig ag;
+            ag.use_async_shared_copy = true;
+            try_upgrade_to_gpu_shared_async(
+                pnode, anchor_node, prod_placement, pbox, ctx.target, ag,
+                ctx.tuning.grammar, wrap);
+        }
+    } else {
+        wrap.bx = ctx.tuning.tactics.shared_merge_block_x;
+        wrap.by = ctx.tuning.tactics.shared_merge_block_y;
+    }
+    wrap.est_bytes = est_bytes;
+    return wrap;
+}
+
 }  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal

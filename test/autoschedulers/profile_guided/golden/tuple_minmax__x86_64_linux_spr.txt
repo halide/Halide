@@ -270,31 +270,31 @@ tm_clamped
 }
 
 == default_registry(analytical_seed) moves=7 ==
-CacheBlockTiling func=tm_out hash=0xbec5499faba09f65 delta=-1e+04 {fuse=1 inline=2 par=2 root=2 vec=2}
-CacheBlockTiling func=tm_stats hash=0xcf834f52ab2ff7a3 delta=-1e+04 {fuse=1 inline=2 par=2 root=2 vec=2}
-EdgeOperandStaging func=tm_stats hash=0xe363e08d1553e004 delta=-1e+04 {inline=2 par=2 root=2 vec=2 wrap_edge=1}
 FuseSubgraph func=tm_out hash=0x7cddd6c860d3cae0 delta=-1e+04 {inline=3 par=1 root=1 vec=1}
 FuseSubgraph func=tm_out hash=0xab8594249316b850 delta=-1e+04 {fold=1 hoist=2 inline=1 par=1 root=1 store_at=2 vec=3}
 FuseSubgraph func=tm_out hash=0xfd1932436ef36dd0 delta=-1e+04 {at=2 inline=1 par=1 root=1 vec=3}
-GroupMerge func=tm_stats hash=0x137d693ff294611f delta=-7.084e+04 {at=1 hoist=1 inline=2 par=1 root=1 vec=2}
+PlaceFunc:GroupMerge func=tm_stats hash=0x137d693ff294611f delta=-7.084e+04 {at=1 hoist=1 inline=2 par=1 root=1 vec=2}
+StageOperand:EdgeOperand func=tm_stats hash=0xe363e08d1553e004 delta=-1e+04 {inline=2 par=2 root=2 vec=2 wrap_edge=1}
+TuneLoops:CacheBlockTiling func=tm_out hash=0xbec5499faba09f65 delta=-1e+04 {fuse=1 inline=2 par=2 root=2 vec=2}
+TuneLoops:CacheBlockTiling func=tm_stats hash=0xcf834f52ab2ff7a3 delta=-1e+04 {fuse=1 inline=2 par=2 root=2 vec=2}
 synthetic_bottlenecks=[1,2,3]
 == cegar_registry_raw(roofline_winner) moves=19 ==
-LcaLadderStep func=tm_clamped hash=0x1ac2b9a2049d2c8e delta=-1e+04 {at=1 hoist=2 inline=1 par=1 root=1 store_at=1 vec=3 wrap_edge=1}
-LcaLadderStep func=tm_clamped hash=0xe3faf242eeac0003 delta=-1e+04 {at=1 hoist=2 inline=1 par=1 root=1 store_at=1 vec=3 wrap_edge=1}
-LcaLadderStep func=tm_stats hash=0x2716c85068aec059 delta=-1e+04 {at=1 fold=1 hoist=2 inline=1 par=1 root=1 store_at=1 vec=3 wrap_edge=1}
-LcaLadderStep func=tm_stats hash=0xd6815f4b942f3c78 delta=-1e+04 {at=1 fold=1 hoist=2 inline=1 par=1 root=1 store_at=1 vec=3 wrap_edge=1}
-TileAndUnroll func=tm_clamped hash=0x82e91bf2a44fed4c delta=-1e+04 {fold=1 hoist=2 inline=1 par=1 root=1 store_at=2 unroll=1 vec=3 wrap_edge=1}
-TileAndUnroll func=tm_clamped hash=0x99fb03545336b45a delta=-1e+04 {fold=1 hoist=2 inline=1 par=1 root=1 store_at=2 vec=3 wrap_edge=1}
-TileAndUnroll func=tm_clamped hash=0xeda2c369bab509fa delta=-1e+04 {fold=1 hoist=2 inline=1 par=1 root=1 store_at=2 unroll=1 vec=3 wrap_edge=1}
-TileAndUnroll func=tm_out hash=0x1014f0219085b39a delta=-1e+04 {fold=1 hoist=2 inline=1 par=1 root=1 store_at=2 vec=3 wrap_edge=1}
-TileAndUnroll func=tm_out hash=0x125e2341d4ade9e0 delta=-1e+04 {fold=1 hoist=2 inline=1 par=1 root=1 store_at=2 unroll=1 vec=3 wrap_edge=1}
-TileAndUnroll func=tm_out hash=0x85b50694be434eb2 delta=-1e+04 {fold=1 hoist=2 inline=1 par=1 root=1 store_at=2 vec=3 wrap_edge=1}
-TileAndUnroll func=tm_out hash=0xf8d8d61b7b3b028a delta=-1e+04 {fold=1 hoist=2 inline=1 par=1 root=1 store_at=2 unroll=1 vec=3 wrap_edge=1}
-TileAndUnroll func=tm_out hash=0xfadf61537677393a delta=-1e+04 {fold=1 hoist=2 inline=1 par=1 root=1 store_at=2 vec=3 wrap_edge=1}
-TileAndUnroll func=tm_stats hash=0x2563e2d5ee5e7fb8 delta=-1e+04 {fold=1 hoist=2 inline=1 par=1 root=1 store_at=2 unroll=1 vec=3 wrap_edge=1}
-TileAndUnroll func=tm_stats hash=0xed30bf0071cc655a delta=-1e+04 {fold=1 hoist=2 inline=1 par=1 root=1 store_at=2 vec=3 wrap_edge=1}
-TileAndUnroll func=tm_stats hash=0xef7563c63b7cdca2 delta=-1e+04 {fold=1 hoist=2 inline=1 par=1 root=1 store_at=2 unroll=1 vec=3 wrap_edge=1}
-ToggleNeverPartition func=tm_clamped hash=0xc4731094140aaaaf delta=-1e+04 {fold=1 hoist=2 inline=1 par=1 root=1 store_at=2 vec=3 wrap_edge=1}
-ToggleNeverPartition func=tm_stats hash=0x101dfd033b5f812b delta=-1e+04 {fold=1 hoist=2 inline=1 par=1 root=1 store_at=2 vec=3 wrap_edge=1}
-UtilizationAndTail func=tm_out hash=0x10eb7aa6040d22cb delta=-1e+04 {fold=1 hoist=2 inline=1 par=1 root=1 store_at=2 vec=3 wrap_edge=1}
-VectorAndLocality func=tm_out hash=0xd11b2a7773c0e2ca delta=-1e+04 {fold=1 hoist=2 inline=1 par=1 root=1 store_at=2 vec=3 wrap_edge=1}
+PlaceFunc:LcaLadderStep func=tm_clamped hash=0x1ac2b9a2049d2c8e delta=-1e+04 {at=1 hoist=2 inline=1 par=1 root=1 store_at=1 vec=3 wrap_edge=1}
+PlaceFunc:LcaLadderStep func=tm_clamped hash=0xe3faf242eeac0003 delta=-1e+04 {at=1 hoist=2 inline=1 par=1 root=1 store_at=1 vec=3 wrap_edge=1}
+PlaceFunc:LcaLadderStep func=tm_stats hash=0x2716c85068aec059 delta=-1e+04 {at=1 fold=1 hoist=2 inline=1 par=1 root=1 store_at=1 vec=3 wrap_edge=1}
+PlaceFunc:LcaLadderStep func=tm_stats hash=0xd6815f4b942f3c78 delta=-1e+04 {at=1 fold=1 hoist=2 inline=1 par=1 root=1 store_at=1 vec=3 wrap_edge=1}
+TuneExecution:NeverPartition func=tm_clamped hash=0xc4731094140aaaaf delta=-1e+04 {fold=1 hoist=2 inline=1 par=1 root=1 store_at=2 vec=3 wrap_edge=1}
+TuneExecution:NeverPartition func=tm_stats hash=0x101dfd033b5f812b delta=-1e+04 {fold=1 hoist=2 inline=1 par=1 root=1 store_at=2 vec=3 wrap_edge=1}
+TuneLoops:TileAndUnroll func=tm_clamped hash=0x82e91bf2a44fed4c delta=-1e+04 {fold=1 hoist=2 inline=1 par=1 root=1 store_at=2 unroll=1 vec=3 wrap_edge=1}
+TuneLoops:TileAndUnroll func=tm_clamped hash=0x99fb03545336b45a delta=-1e+04 {fold=1 hoist=2 inline=1 par=1 root=1 store_at=2 vec=3 wrap_edge=1}
+TuneLoops:TileAndUnroll func=tm_clamped hash=0xeda2c369bab509fa delta=-1e+04 {fold=1 hoist=2 inline=1 par=1 root=1 store_at=2 unroll=1 vec=3 wrap_edge=1}
+TuneLoops:TileAndUnroll func=tm_out hash=0x1014f0219085b39a delta=-1e+04 {fold=1 hoist=2 inline=1 par=1 root=1 store_at=2 vec=3 wrap_edge=1}
+TuneLoops:TileAndUnroll func=tm_out hash=0x125e2341d4ade9e0 delta=-1e+04 {fold=1 hoist=2 inline=1 par=1 root=1 store_at=2 unroll=1 vec=3 wrap_edge=1}
+TuneLoops:TileAndUnroll func=tm_out hash=0x85b50694be434eb2 delta=-1e+04 {fold=1 hoist=2 inline=1 par=1 root=1 store_at=2 vec=3 wrap_edge=1}
+TuneLoops:TileAndUnroll func=tm_out hash=0xf8d8d61b7b3b028a delta=-1e+04 {fold=1 hoist=2 inline=1 par=1 root=1 store_at=2 unroll=1 vec=3 wrap_edge=1}
+TuneLoops:TileAndUnroll func=tm_out hash=0xfadf61537677393a delta=-1e+04 {fold=1 hoist=2 inline=1 par=1 root=1 store_at=2 vec=3 wrap_edge=1}
+TuneLoops:TileAndUnroll func=tm_stats hash=0x2563e2d5ee5e7fb8 delta=-1e+04 {fold=1 hoist=2 inline=1 par=1 root=1 store_at=2 unroll=1 vec=3 wrap_edge=1}
+TuneLoops:TileAndUnroll func=tm_stats hash=0xed30bf0071cc655a delta=-1e+04 {fold=1 hoist=2 inline=1 par=1 root=1 store_at=2 vec=3 wrap_edge=1}
+TuneLoops:TileAndUnroll func=tm_stats hash=0xef7563c63b7cdca2 delta=-1e+04 {fold=1 hoist=2 inline=1 par=1 root=1 store_at=2 unroll=1 vec=3 wrap_edge=1}
+TuneLoops:UtilizationAndTail func=tm_out hash=0x10eb7aa6040d22cb delta=-1e+04 {fold=1 hoist=2 inline=1 par=1 root=1 store_at=2 vec=3 wrap_edge=1}
+TuneLoops:VectorAndLocality func=tm_out hash=0xd11b2a7773c0e2ca delta=-1e+04 {fold=1 hoist=2 inline=1 par=1 root=1 store_at=2 vec=3 wrap_edge=1}

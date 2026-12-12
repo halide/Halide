@@ -428,29 +428,29 @@ hgemm_prod
 }
 
 == default_registry(analytical_seed) moves=17 ==
-AccumulatorBlocking func=hgemm_prod hash=0x3d6fdc1dd71aac77 delta=-1e+04 {block=6 inline=2 root=2 thread=6 unroll=3}
-AccumulatorBlocking func=hgemm_prod hash=0x70661aeabc7a320b delta=-1e+04 {block=6 inline=2 root=2 thread=6 unroll=3}
-BlockRegisterAccumulator func=hgemm_prod hash=0x2568fcc2a073aee5 delta=-1e+04 {at=1 block=2 bound=2 inline=2 mem_Register=1 root=1 thread=6 unroll=4 wrap_edge=2}
-BlockRegisterAccumulator func=hgemm_prod hash=0x8d55f36c9b6fa153 delta=-1e+04 {at=1 block=2 bound=2 inline=2 mem_Register=1 root=1 thread=6 unroll=4 wrap_edge=2}
-BlockRegisterAccumulator func=hgemm_prod hash=0xe159177b71bca54e delta=-1e+04 {at=1 block=2 bound=2 inline=2 mem_Register=1 root=1 thread=6 unroll=4 wrap_edge=2}
-EdgeOperandStaging func=hgemm_A_im hash=0x0016f908475f9127 delta=-1e+04 {block=6 inline=2 root=2 thread=6 wrap_edge=1}
-EdgeOperandStaging func=hgemm_B_im hash=0x04b67183c5134d3d delta=-1e+04 {block=6 inline=2 root=2 thread=6 wrap_edge=1}
 FuseSubgraph func=hgemm_out hash=0x272cec81c8b3bbd1 delta=-1e+04 {at=1 block=2 bound=2 inline=2 mem_Register=1 root=1 thread=2 unroll=1}
-GpuThreadCoarsening func=hgemm_out hash=0x9a12eb75cb602e89 delta=-1e+04 {block=6 inline=2 root=2 thread=6 unroll=1}
-GpuThreadCoarsening func=hgemm_prod hash=0x462673aad0abf337 delta=-1e+04 {block=6 inline=2 root=2 thread=6 unroll=3}
-GroupMerge func=hgemm_prod hash=0xe3b9ddcbddc682b6 delta=-5055 {at=1 block=2 inline=2 mem_GPUShared=1 root=1 thread=6}
-MaxRegisters func=hgemm_prod hash=0x68f57e83cb69cea0 delta=-1e+04 {block=6 fdir1=1 inline=2 max_regs=1 root=2 thread=6}
-RVarSliceStaging func=hgemm_A_im hash=0x9fcff8d2589e32b8 delta=-1e+04 {block=6 inline=2 root=2 thread=6 wrap_edge=1}
-RVarSliceStaging func=hgemm_B_im hash=0xa47431351cee65bc delta=-1e+04 {block=6 inline=2 root=2 thread=6 wrap_edge=1}
+PlaceFunc:GroupMerge func=hgemm_prod hash=0xe3b9ddcbddc682b6 delta=-5055 {at=1 block=2 inline=2 mem_GPUShared=1 root=1 thread=6}
+StageOperand:EdgeOperand func=hgemm_A_im hash=0x0016f908475f9127 delta=-1e+04 {block=6 inline=2 root=2 thread=6 wrap_edge=1}
+StageOperand:EdgeOperand func=hgemm_B_im hash=0x04b67183c5134d3d delta=-1e+04 {block=6 inline=2 root=2 thread=6 wrap_edge=1}
+StageOperand:RVarSlice func=hgemm_A_im hash=0x9fcff8d2589e32b8 delta=-1e+04 {block=6 inline=2 root=2 thread=6 wrap_edge=1}
+StageOperand:RVarSlice func=hgemm_B_im hash=0xa47431351cee65bc delta=-1e+04 {block=6 inline=2 root=2 thread=6 wrap_edge=1}
+TileReduction:AccumulatorBlocking func=hgemm_prod hash=0x3d6fdc1dd71aac77 delta=-1e+04 {block=6 inline=2 root=2 thread=6 unroll=3}
+TileReduction:AccumulatorBlocking func=hgemm_prod hash=0x70661aeabc7a320b delta=-1e+04 {block=6 inline=2 root=2 thread=6 unroll=3}
+TileReduction:BlockRegisterAccumulator func=hgemm_prod hash=0x2568fcc2a073aee5 delta=-1e+04 {at=1 block=2 bound=2 inline=2 mem_Register=1 root=1 thread=6 unroll=4 wrap_edge=2}
+TileReduction:BlockRegisterAccumulator func=hgemm_prod hash=0x8d55f36c9b6fa153 delta=-1e+04 {at=1 block=2 bound=2 inline=2 mem_Register=1 root=1 thread=6 unroll=4 wrap_edge=2}
+TileReduction:BlockRegisterAccumulator func=hgemm_prod hash=0xe159177b71bca54e delta=-1e+04 {at=1 block=2 bound=2 inline=2 mem_Register=1 root=1 thread=6 unroll=4 wrap_edge=2}
 TileReduction:cuda_wmma_16x16x16 func=hgemm_prod hash=0xa4e0b4f1d29308bf delta=-4e+05 {at=1 atomic=1 block=2 inline=2 mem_Tile=1 root=1 thread=1 vec=7}
 TileReduction:cuda_wmma_32x8x16 func=hgemm_prod hash=0xbd0494ee233bcfd7 delta=-4e+05 {at=1 atomic=1 block=2 inline=2 mem_Tile=1 root=1 thread=1 vec=7}
 TileReduction:cuda_wmma_8x32x16 func=hgemm_prod hash=0x23c730ffbd96aa77 delta=-4e+05 {at=1 atomic=1 block=2 inline=2 mem_Tile=1 root=1 thread=1 vec=7}
+TuneExecution:MaxRegisters func=hgemm_prod hash=0x68f57e83cb69cea0 delta=-1e+04 {block=6 fdir1=1 inline=2 max_regs=1 root=2 thread=6}
+TuneLoops:GpuThreadCoarsening func=hgemm_out hash=0x9a12eb75cb602e89 delta=-1e+04 {block=6 inline=2 root=2 thread=6 unroll=1}
+TuneLoops:GpuThreadCoarsening func=hgemm_prod hash=0x462673aad0abf337 delta=-1e+04 {block=6 inline=2 root=2 thread=6 unroll=3}
 synthetic_bottlenecks=[2,3]
 == cegar_registry_raw(roofline_winner) moves=7 ==
-MaxRegisters func=hgemm_out hash=0x3f024faf0c89c293 delta=-1e+04 {at=1 block=2 bound=2 fdir1=2 inline=2 max_regs=2 mem_Register=1 root=1 thread=6 unroll=4 wrap_edge=2}
-MaxRegisters func=hgemm_out hash=0x8e0be33a801de3b3 delta=-1e+04 {at=1 block=2 bound=2 fdir1=2 inline=2 max_regs=2 mem_Register=1 root=1 thread=6 unroll=4 wrap_edge=2}
-MaxRegisters func=hgemm_out hash=0x8fd7fecdc0e3ac13 delta=-1e+04 {at=1 block=2 bound=2 fdir1=2 inline=2 max_regs=2 mem_Register=1 root=1 thread=6 unroll=4 wrap_edge=2}
-MaxRegisters func=hgemm_out hash=0xdf1fbf06d1013a13 delta=-1e+04 {at=1 block=2 bound=2 fdir1=2 inline=2 max_regs=2 mem_Register=1 root=1 thread=6 unroll=4 wrap_edge=2}
-MaxRegisters func=hgemm_out hash=0xe0adadec753d9593 delta=-1e+04 {at=1 block=2 bound=2 fdir1=2 inline=2 max_regs=2 mem_Register=1 root=1 thread=6 unroll=4 wrap_edge=2}
-TileAndUnroll func=hgemm_prod hash=0x352c3bb4837bcb97 delta=-1e+04 {at=1 block=2 bound=2 fdir1=1 inline=2 max_regs=1 mem_Register=1 root=1 thread=6 unroll=4 wrap_edge=2}
-TileAndUnroll func=hgemm_prod hash=0x672bbe90714f2e6c delta=-1e+04 {at=1 block=2 bound=2 fdir1=1 inline=2 max_regs=1 mem_Register=1 root=1 thread=6 unroll=3 wrap_edge=2}
+TuneExecution:MaxRegisters func=hgemm_out hash=0x3f024faf0c89c293 delta=-1e+04 {at=1 block=2 bound=2 fdir1=2 inline=2 max_regs=2 mem_Register=1 root=1 thread=6 unroll=4 wrap_edge=2}
+TuneExecution:MaxRegisters func=hgemm_out hash=0x8e0be33a801de3b3 delta=-1e+04 {at=1 block=2 bound=2 fdir1=2 inline=2 max_regs=2 mem_Register=1 root=1 thread=6 unroll=4 wrap_edge=2}
+TuneExecution:MaxRegisters func=hgemm_out hash=0x8fd7fecdc0e3ac13 delta=-1e+04 {at=1 block=2 bound=2 fdir1=2 inline=2 max_regs=2 mem_Register=1 root=1 thread=6 unroll=4 wrap_edge=2}
+TuneExecution:MaxRegisters func=hgemm_out hash=0xdf1fbf06d1013a13 delta=-1e+04 {at=1 block=2 bound=2 fdir1=2 inline=2 max_regs=2 mem_Register=1 root=1 thread=6 unroll=4 wrap_edge=2}
+TuneExecution:MaxRegisters func=hgemm_out hash=0xe0adadec753d9593 delta=-1e+04 {at=1 block=2 bound=2 fdir1=2 inline=2 max_regs=2 mem_Register=1 root=1 thread=6 unroll=4 wrap_edge=2}
+TuneLoops:TileAndUnroll func=hgemm_prod hash=0x352c3bb4837bcb97 delta=-1e+04 {at=1 block=2 bound=2 fdir1=1 inline=2 max_regs=1 mem_Register=1 root=1 thread=6 unroll=4 wrap_edge=2}
+TuneLoops:TileAndUnroll func=hgemm_prod hash=0x672bbe90714f2e6c delta=-1e+04 {at=1 block=2 bound=2 fdir1=1 inline=2 max_regs=1 mem_Register=1 root=1 thread=6 unroll=3 wrap_edge=2}

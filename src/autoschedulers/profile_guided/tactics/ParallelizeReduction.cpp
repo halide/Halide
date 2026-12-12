@@ -62,7 +62,7 @@ void propose_scatter_privatization(const TacticalContext &ctx,
         const int vlanes = natural_vector_lanes(node, ctx.hw_model.raw_profile);
         ScheduleTree cand = base_tree;
         if (self_wrap_scatter(cand, ctx.dag, node.topo_index, outer_var, mem, vlanes)) {
-            emit_move(out, "ScatterPrivatization", node.name, cand, node.subgraph_id,
+            emit_move(out, "ParallelizeReduction:ScatterPrivatization", node.name, cand, node.subgraph_id,
                       {node.name}, ctx.tuning.tactics.scatter_privatization_priority,
                       "privatized scatter updates per " + outer_var + " in " +
                           (ctx.hw_model.caps.is_gpu ? std::string("GPUShared") : std::string("Stack")) +
@@ -121,7 +121,7 @@ void propose_scatter_privatization(const TacticalContext &ctx,
                         }
                     }
                     if (any_cone) {
-                        emit_move(out, "ScatterPrivatization", node.name, std::move(cone_cand),
+                        emit_move(out, "ParallelizeReduction:ScatterPrivatization", node.name, std::move(cone_cand),
                                   node.subgraph_id, std::move(mutated),
                                   ctx.tuning.tactics.scatter_privatization_priority,
                                   "privatized scatter updates in Stack via SelfWrapRoot with per-row Stack SplitCone producer clone",
@@ -183,7 +183,7 @@ void propose_rfactor_reduction(const TacticalContext &ctx,
                 ScheduleTree cand = base_tree;
                 if (factor_reduction(cand, ctx.dag, node.topo_index, sa.stage_index,
                                      sa.rvars[best_ri].var, f, /*vectorize_intermediate=*/!is_gpu)) {
-                    emit_move(out, "RFactorReduction", node.name, std::move(cand),
+                    emit_move(out, "ParallelizeReduction:RFactor", node.name, std::move(cand),
                               node.subgraph_id, {node.name}, prio,
                               "factored associative reduction over " + sa.rvars[best_ri].var +
                                   " by " + std::to_string(f) + "x (.rfactor) to expose parallelism (" +
@@ -261,7 +261,7 @@ void propose_atomic_reduction(const TacticalContext &ctx,
                 }
             }
             if (ok) {
-                emit_move(out, "AtomicReduction", node.name, std::move(cand),
+                emit_move(out, "ParallelizeReduction:Atomic", node.name, std::move(cand),
                           node.subgraph_id, {node.name}, prio,
                           "parallelized associative update stage " + std::to_string(sa.stage_index) +
                               " with hardware atomics over " + sa.rvars[0].var,

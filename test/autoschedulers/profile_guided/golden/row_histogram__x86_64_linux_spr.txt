@@ -248,26 +248,26 @@ rh_hrows
 }
 
 == default_registry(analytical_seed) moves=3 ==
-CacheBlockTiling func=rh_hrows hash=0x1ab7f3a4d1b77df3 delta=-1e+04 {fuse=1 inline=2 par=3 root=2 vec=2}
-CacheBlockTiling func=rh_out hash=0x54da436540b50fd1 delta=-1e+04 {fuse=1 inline=2 par=3 root=2 vec=2}
-ScatterPrivatization func=rh_hrows hash=0xe3d13c2219951992 delta=-1.5e+05 {inline=2 par=3 root=2 self_wrap_root=1 vec=2}
+ParallelizeReduction:ScatterPrivatization func=rh_hrows hash=0xe3d13c2219951992 delta=-1.5e+05 {inline=2 par=3 root=2 self_wrap_root=1 vec=2}
+TuneLoops:CacheBlockTiling func=rh_hrows hash=0x1ab7f3a4d1b77df3 delta=-1e+04 {fuse=1 inline=2 par=3 root=2 vec=2}
+TuneLoops:CacheBlockTiling func=rh_out hash=0x54da436540b50fd1 delta=-1e+04 {fuse=1 inline=2 par=3 root=2 vec=2}
 synthetic_bottlenecks=[2,3]
 == cegar_registry_raw(roofline_winner) moves=18 ==
-InjectPrefetch func=rh_out hash=0x51e0b8366601a917 delta=-1e+04 {inline=2 par=3 prefetch=1 root=2 self_wrap_root=1 vec=2}
-TileAndUnroll func=rh_hrows hash=0x08612aec1a56a106 delta=-1e+04 {inline=2 par=3 root=2 self_wrap_root=1 vec=2}
-TileAndUnroll func=rh_hrows hash=0x5d10cb0101d7f126 delta=-1e+04 {inline=2 par=3 root=2 self_wrap_root=1 vec=2}
-TileAndUnroll func=rh_hrows hash=0x77dd1382eda9334e delta=-1e+04 {inline=2 par=3 root=2 self_wrap_root=1 vec=2}
-TileAndUnroll func=rh_hrows hash=0x94d4d09b60f4d4eb delta=-1e+04 {inline=2 par=3 root=2 self_wrap_root=1 unroll=1 vec=2}
-TileAndUnroll func=rh_hrows hash=0xebdb684a6f2b5e6d delta=-1e+04 {inline=2 par=3 root=2 self_wrap_root=1 unroll=1 vec=2}
-TileAndUnroll func=rh_out hash=0x9294ff0981be9826 delta=-1e+04 {inline=2 par=3 root=2 self_wrap_root=1 vec=2}
-TileAndUnroll func=rh_out hash=0xb5af6de7c61411de delta=-1e+04 {inline=2 par=3 root=2 self_wrap_root=1 unroll=1 vec=2}
-TileAndUnroll func=rh_out hash=0xb8158b543ffb1d9e delta=-1e+04 {inline=2 par=3 root=2 self_wrap_root=1 vec=2}
-TileAndUnroll func=rh_out hash=0xe8fb5d897aa994bc delta=-1e+04 {inline=2 par=3 root=2 self_wrap_root=1 unroll=1 vec=2}
-TileAndUnroll func=rh_out hash=0xee2a6d0874432ee6 delta=-1e+04 {inline=2 par=3 root=2 self_wrap_root=1 vec=2}
-ToggleNeverPartition func=rh_hrows hash=0x33a7e1b8f68d3b1f delta=-1e+04 {inline=2 par=3 root=2 self_wrap_root=1 vec=2}
-ToggleNeverPartition func=rh_out hash=0xdca34b4115b377b9 delta=-1e+04 {inline=2 par=3 root=2 self_wrap_root=1 vec=2}
-UtilizationAndTail func=rh_hrows hash=0xa49feeb045513f6d delta=-1e+04 {fuse=1 inline=2 par=3 root=2 self_wrap_root=1 vec=2}
-UtilizationAndTail func=rh_hrows hash=0xcd98aa5f34665111 delta=-1e+04 {inline=2 par=3 root=2 self_wrap_root=1 vec=2}
-UtilizationAndTail func=rh_hrows hash=0xf3e9105487dc6f91 delta=-1e+04 {align=1 inline=2 par=3 root=2 self_wrap_root=1 vec=2}
-UtilizationAndTail func=rh_out hash=0x185029d157ab831f delta=-1e+04 {inline=2 par=3 root=2 self_wrap_root=1 vec=2}
-UtilizationAndTail func=rh_out hash=0x3cfa191026ea3627 delta=-1e+04 {fuse=1 inline=2 par=3 root=2 self_wrap_root=1 vec=2}
+TuneExecution:InjectPrefetch func=rh_out hash=0x51e0b8366601a917 delta=-1e+04 {inline=2 par=3 prefetch=1 root=2 self_wrap_root=1 vec=2}
+TuneExecution:NeverPartition func=rh_hrows hash=0x33a7e1b8f68d3b1f delta=-1e+04 {inline=2 par=3 root=2 self_wrap_root=1 vec=2}
+TuneExecution:NeverPartition func=rh_out hash=0xdca34b4115b377b9 delta=-1e+04 {inline=2 par=3 root=2 self_wrap_root=1 vec=2}
+TuneLoops:TileAndUnroll func=rh_hrows hash=0x08612aec1a56a106 delta=-1e+04 {inline=2 par=3 root=2 self_wrap_root=1 vec=2}
+TuneLoops:TileAndUnroll func=rh_hrows hash=0x5d10cb0101d7f126 delta=-1e+04 {inline=2 par=3 root=2 self_wrap_root=1 vec=2}
+TuneLoops:TileAndUnroll func=rh_hrows hash=0x77dd1382eda9334e delta=-1e+04 {inline=2 par=3 root=2 self_wrap_root=1 vec=2}
+TuneLoops:TileAndUnroll func=rh_hrows hash=0x94d4d09b60f4d4eb delta=-1e+04 {inline=2 par=3 root=2 self_wrap_root=1 unroll=1 vec=2}
+TuneLoops:TileAndUnroll func=rh_hrows hash=0xebdb684a6f2b5e6d delta=-1e+04 {inline=2 par=3 root=2 self_wrap_root=1 unroll=1 vec=2}
+TuneLoops:TileAndUnroll func=rh_out hash=0x9294ff0981be9826 delta=-1e+04 {inline=2 par=3 root=2 self_wrap_root=1 vec=2}
+TuneLoops:TileAndUnroll func=rh_out hash=0xb5af6de7c61411de delta=-1e+04 {inline=2 par=3 root=2 self_wrap_root=1 unroll=1 vec=2}
+TuneLoops:TileAndUnroll func=rh_out hash=0xb8158b543ffb1d9e delta=-1e+04 {inline=2 par=3 root=2 self_wrap_root=1 vec=2}
+TuneLoops:TileAndUnroll func=rh_out hash=0xe8fb5d897aa994bc delta=-1e+04 {inline=2 par=3 root=2 self_wrap_root=1 unroll=1 vec=2}
+TuneLoops:TileAndUnroll func=rh_out hash=0xee2a6d0874432ee6 delta=-1e+04 {inline=2 par=3 root=2 self_wrap_root=1 vec=2}
+TuneLoops:UtilizationAndTail func=rh_hrows hash=0xa49feeb045513f6d delta=-1e+04 {fuse=1 inline=2 par=3 root=2 self_wrap_root=1 vec=2}
+TuneLoops:UtilizationAndTail func=rh_hrows hash=0xcd98aa5f34665111 delta=-1e+04 {inline=2 par=3 root=2 self_wrap_root=1 vec=2}
+TuneLoops:UtilizationAndTail func=rh_hrows hash=0xf3e9105487dc6f91 delta=-1e+04 {align=1 inline=2 par=3 root=2 self_wrap_root=1 vec=2}
+TuneLoops:UtilizationAndTail func=rh_out hash=0x185029d157ab831f delta=-1e+04 {inline=2 par=3 root=2 self_wrap_root=1 vec=2}
+TuneLoops:UtilizationAndTail func=rh_out hash=0x3cfa191026ea3627 delta=-1e+04 {fuse=1 inline=2 par=3 root=2 self_wrap_root=1 vec=2}

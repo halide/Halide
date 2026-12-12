@@ -251,22 +251,22 @@ he_hist
     .compute_root();
 
 == default_registry(analytical_seed) moves=3 ==
-AtomicReduction func=he_hist hash=0x9b447fc45e5d7f4b delta=-1e+04 {atomic=1 inline=1 par=2 root=3 vec=3}
-CacheBlockTiling func=he_out hash=0x92d0c3c68e66f09d delta=-1e+04 {fuse=1 inline=1 par=1 root=3 vec=3}
-RFactorReduction func=he_hist hash=0x2599b04fd6eb5090 delta=-1e+04 {inline=1 par=1 rfactor=1 root=3 vec=3}
+ParallelizeReduction:Atomic func=he_hist hash=0x9b447fc45e5d7f4b delta=-1e+04 {atomic=1 inline=1 par=2 root=3 vec=3}
+ParallelizeReduction:RFactor func=he_hist hash=0x2599b04fd6eb5090 delta=-1e+04 {inline=1 par=1 rfactor=1 root=3 vec=3}
+TuneLoops:CacheBlockTiling func=he_out hash=0x92d0c3c68e66f09d delta=-1e+04 {fuse=1 inline=1 par=1 root=3 vec=3}
 synthetic_bottlenecks=[3,1,2]
 == cegar_registry_raw(roofline_winner) moves=14 ==
-TileAndUnroll func=he_cdf hash=0x65d6455a03a7e938 delta=-1e+04 {inline=1 par=1 rfactor=1 root=3 vec=3}
-TileAndUnroll func=he_cdf hash=0xa288d0a078b5c4c4 delta=-1e+04 {inline=1 par=1 rfactor=1 root=3 unroll=1 vec=3}
-TileAndUnroll func=he_cdf hash=0xe0dd18a0bc46409a delta=-1e+04 {inline=1 par=1 rfactor=1 root=3 unroll=1 vec=3}
-TileAndUnroll func=he_hist hash=0x0bb1cb568051d8b0 delta=-1e+04 {inline=1 par=1 rfactor=1 root=3 vec=3}
-TileAndUnroll func=he_hist hash=0xbacac28199762820 delta=-1e+04 {inline=1 par=1 rfactor=1 root=3 vec=3}
-TileAndUnroll func=he_out hash=0x0c92f8b390baaa70 delta=-1e+04 {inline=1 par=1 rfactor=1 root=3 vec=3}
-TileAndUnroll func=he_out hash=0x102fe59fba2506a0 delta=-1e+04 {inline=1 par=1 rfactor=1 root=3 vec=3}
-TileAndUnroll func=he_out hash=0x126fbb0709d251f0 delta=-1e+04 {inline=1 par=1 rfactor=1 root=3 vec=3}
-TileAndUnroll func=he_out hash=0x1514a1b11f693a3c delta=-1e+04 {inline=1 par=1 rfactor=1 root=3 unroll=1 vec=3}
-TileAndUnroll func=he_out hash=0xe1c8b20f6ad3b75e delta=-1e+04 {inline=1 par=1 rfactor=1 root=3 unroll=1 vec=3}
-ToggleNeverPartition func=he_cdf hash=0x2c3265987b6a0ffd delta=-1e+04 {inline=1 par=1 rfactor=1 root=3 vec=3}
-ToggleNeverPartition func=he_hist hash=0x8a17d8424befbf3d delta=-1e+04 {inline=1 par=1 rfactor=1 root=3 vec=3}
-ToggleNeverPartition func=he_out hash=0x40fb23981432f853 delta=-1e+04 {inline=1 par=1 rfactor=1 root=3 vec=3}
-VectorAndLocality func=he_cdf hash=0xa35907d5d3bd3cea delta=-1e+04 {inline=1 par=1 rfactor=1 root=3 vec=3}
+TuneExecution:NeverPartition func=he_cdf hash=0x2c3265987b6a0ffd delta=-1e+04 {inline=1 par=1 rfactor=1 root=3 vec=3}
+TuneExecution:NeverPartition func=he_hist hash=0x8a17d8424befbf3d delta=-1e+04 {inline=1 par=1 rfactor=1 root=3 vec=3}
+TuneExecution:NeverPartition func=he_out hash=0x40fb23981432f853 delta=-1e+04 {inline=1 par=1 rfactor=1 root=3 vec=3}
+TuneLoops:TileAndUnroll func=he_cdf hash=0x65d6455a03a7e938 delta=-1e+04 {inline=1 par=1 rfactor=1 root=3 vec=3}
+TuneLoops:TileAndUnroll func=he_cdf hash=0xa288d0a078b5c4c4 delta=-1e+04 {inline=1 par=1 rfactor=1 root=3 unroll=1 vec=3}
+TuneLoops:TileAndUnroll func=he_cdf hash=0xe0dd18a0bc46409a delta=-1e+04 {inline=1 par=1 rfactor=1 root=3 unroll=1 vec=3}
+TuneLoops:TileAndUnroll func=he_hist hash=0x0bb1cb568051d8b0 delta=-1e+04 {inline=1 par=1 rfactor=1 root=3 vec=3}
+TuneLoops:TileAndUnroll func=he_hist hash=0xbacac28199762820 delta=-1e+04 {inline=1 par=1 rfactor=1 root=3 vec=3}
+TuneLoops:TileAndUnroll func=he_out hash=0x0c92f8b390baaa70 delta=-1e+04 {inline=1 par=1 rfactor=1 root=3 vec=3}
+TuneLoops:TileAndUnroll func=he_out hash=0x102fe59fba2506a0 delta=-1e+04 {inline=1 par=1 rfactor=1 root=3 vec=3}
+TuneLoops:TileAndUnroll func=he_out hash=0x126fbb0709d251f0 delta=-1e+04 {inline=1 par=1 rfactor=1 root=3 vec=3}
+TuneLoops:TileAndUnroll func=he_out hash=0x1514a1b11f693a3c delta=-1e+04 {inline=1 par=1 rfactor=1 root=3 unroll=1 vec=3}
+TuneLoops:TileAndUnroll func=he_out hash=0xe1c8b20f6ad3b75e delta=-1e+04 {inline=1 par=1 rfactor=1 root=3 unroll=1 vec=3}
+TuneLoops:VectorAndLocality func=he_cdf hash=0xa35907d5d3bd3cea delta=-1e+04 {inline=1 par=1 rfactor=1 root=3 vec=3}

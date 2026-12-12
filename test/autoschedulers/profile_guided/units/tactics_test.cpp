@@ -426,7 +426,7 @@ PGAS_TEST(tactic_triggers_provenance_and_strategy_tactics) {
             ctx, base, TacticTrigger::LowParallelism);
         bool saw_rfactor = false;
         for (const ScheduleMove &mv : moves) {
-            if (mv.tactic_name == "RFactorReduction") {
+            if (mv.tactic_name == "ParallelizeReduction:RFactor") {
                 saw_rfactor = true;
                 PGAS_CHECK(!mv.rationale.empty());
                 const FuncScheduleSpec *rs = mv.candidate.find_func(red.name());
@@ -450,7 +450,7 @@ PGAS_TEST(tactic_triggers_provenance_and_strategy_tactics) {
             hctx, hbase, TacticTrigger::GatherScatter);
         bool saw_atomic = false;
         for (const ScheduleMove &mv : hmoves) {
-            if (mv.tactic_name == "AtomicReduction") {
+            if (mv.tactic_name == "ParallelizeReduction:Atomic") {
                 saw_atomic = true;
                 PGAS_CHECK(!mv.rationale.empty());
             }
@@ -474,7 +474,7 @@ PGAS_TEST(tactic_triggers_provenance_and_strategy_tactics) {
             ctx, base, TacticTrigger::MemoryBound);
         bool saw_cache_block = false;
         for (const ScheduleMove &mv : moves) {
-            if (mv.tactic_name == "CacheBlockTiling") {
+            if (mv.tactic_name == "TuneLoops:CacheBlockTiling") {
                 saw_cache_block = true;
                 break;
             }
@@ -533,8 +533,8 @@ PGAS_TEST(tactic_triggers_provenance_and_strategy_tactics) {
         const TacticalContext cctx = TacticalContext{dag, nullptr, cpu_t, cpu_hm, tuning}
                                          .with_telemetry(&telem)
                                          .with_bottlenecks(&bidx);
-        const auto cegar_moves = TacticRegistry::cegar_registry().propose_raw_moves(
-            cctx, base, TacticTrigger::GatherScatter);
+        const auto cegar_moves = TacticRegistry::default_registry().propose_raw_moves(
+            cctx, base, TacticTrigger::CegarPhase | TacticTrigger::GatherScatter);
         for (const ScheduleMove &mv : cegar_moves) {
             PGAS_CHECK(mv.target_func != mid.name());
         }
@@ -852,7 +852,7 @@ PGAS_TEST(phase3_transpose_scan_sibling_staging_and_warp_scatter) {
             TacticalContext{dag, nullptr, cuda_t, gpu_hm, tuning}.with_baseline(&seed), seed);
         bool saw_max_regs = false;
         for (const ScheduleMove &mv : moves) {
-            if (mv.tactic_name == "MaxRegisters") {
+            if (mv.tactic_name == "TuneExecution:MaxRegisters") {
                 const FuncScheduleSpec *cs = mv.candidate.find_func(c.name());
                 if (cs && cs->gpu_max_registers > 0) {
                     saw_max_regs = true;

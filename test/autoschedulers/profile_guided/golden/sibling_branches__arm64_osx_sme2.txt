@@ -207,20 +207,20 @@ sib_src
     .compute_at(sib_mag, pg_yo);
 
 == default_registry(analytical_seed) moves=3 ==
-CacheBlockTiling func=sib_mag hash=0xdf376baeb4ae53ec delta=-1e+04 {fuse=1 inline=4 par=1 root=1 vec=1}
 FuseSubgraph func=sib_mag hash=0x1fc7f23f0a8f1d6e delta=-1e+04 {fold=1 hoist=1 inline=3 par=1 root=1 store_at=1 vec=2}
 FuseSubgraph func=sib_mag hash=0xcf4b28a9c9930268 delta=-1e+04 {at=1 inline=3 par=1 root=1 vec=2}
+TuneLoops:CacheBlockTiling func=sib_mag hash=0xdf376baeb4ae53ec delta=-1e+04 {fuse=1 inline=4 par=1 root=1 vec=1}
 synthetic_bottlenecks=[1,4]
 == cegar_registry_raw(roofline_winner) moves=12 ==
-LcaLadderStep func=sib_src hash=0x20276dc2c3095372 delta=-1e+04 {at=1 inline=3 par=1 root=1 vec=2}
-LcaLadderStep func=sib_src hash=0x53a752d846ba22e9 delta=-1e+04 {at=1 inline=3 par=1 root=1 vec=2}
-TileAndUnroll func=sib_mag hash=0x074fda9111049065 delta=-1e+04 {at=1 inline=3 par=1 root=1 unroll=1 vec=2}
-TileAndUnroll func=sib_mag hash=0x084d5fafb07986a3 delta=-1e+04 {at=1 inline=3 par=1 root=1 vec=2}
-TileAndUnroll func=sib_mag hash=0x1d6675b509a732c7 delta=-1e+04 {at=1 inline=3 par=1 root=1 vec=2}
-TileAndUnroll func=sib_mag hash=0x6bf593d152bb8c9a delta=-1e+04 {at=1 inline=3 par=1 root=1 vec=2}
-TileAndUnroll func=sib_mag hash=0xbe8009c76c31dff3 delta=-1e+04 {at=1 inline=3 par=1 root=1 unroll=1 vec=2}
-TileAndUnroll func=sib_src hash=0x3296eefed9fc40f7 delta=-1e+04 {at=1 inline=3 par=1 root=1 unroll=1 vec=2}
-TileAndUnroll func=sib_src hash=0x879c2acd7717575d delta=-1e+04 {at=1 inline=3 par=1 root=1 unroll=1 vec=2}
-TileAndUnroll func=sib_src hash=0xa66f0eaddb86c9c3 delta=-1e+04 {at=1 inline=3 par=1 root=1 vec=2}
-ToggleNeverPartition func=sib_src hash=0x18401fb6243b52a2 delta=-1e+04 {at=1 inline=3 par=1 root=1 vec=2}
-UtilizationAndTail func=sib_mag hash=0x8e185c8dc5142e66 delta=-1e+04 {at=1 inline=3 par=1 root=1 vec=2}
+PlaceFunc:LcaLadderStep func=sib_src hash=0x20276dc2c3095372 delta=-1e+04 {at=1 inline=3 par=1 root=1 vec=2}
+PlaceFunc:LcaLadderStep func=sib_src hash=0x53a752d846ba22e9 delta=-1e+04 {at=1 inline=3 par=1 root=1 vec=2}
+TuneExecution:NeverPartition func=sib_src hash=0x18401fb6243b52a2 delta=-1e+04 {at=1 inline=3 par=1 root=1 vec=2}
+TuneLoops:TileAndUnroll func=sib_mag hash=0x074fda9111049065 delta=-1e+04 {at=1 inline=3 par=1 root=1 unroll=1 vec=2}
+TuneLoops:TileAndUnroll func=sib_mag hash=0x084d5fafb07986a3 delta=-1e+04 {at=1 inline=3 par=1 root=1 vec=2}
+TuneLoops:TileAndUnroll func=sib_mag hash=0x1d6675b509a732c7 delta=-1e+04 {at=1 inline=3 par=1 root=1 vec=2}
+TuneLoops:TileAndUnroll func=sib_mag hash=0x6bf593d152bb8c9a delta=-1e+04 {at=1 inline=3 par=1 root=1 vec=2}
+TuneLoops:TileAndUnroll func=sib_mag hash=0xbe8009c76c31dff3 delta=-1e+04 {at=1 inline=3 par=1 root=1 unroll=1 vec=2}
+TuneLoops:TileAndUnroll func=sib_src hash=0x3296eefed9fc40f7 delta=-1e+04 {at=1 inline=3 par=1 root=1 unroll=1 vec=2}
+TuneLoops:TileAndUnroll func=sib_src hash=0x879c2acd7717575d delta=-1e+04 {at=1 inline=3 par=1 root=1 unroll=1 vec=2}
+TuneLoops:TileAndUnroll func=sib_src hash=0xa66f0eaddb86c9c3 delta=-1e+04 {at=1 inline=3 par=1 root=1 vec=2}
+TuneLoops:UtilizationAndTail func=sib_mag hash=0x8e185c8dc5142e66 delta=-1e+04 {at=1 inline=3 par=1 root=1 vec=2}
