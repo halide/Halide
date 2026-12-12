@@ -59,42 +59,21 @@ add_library(
     synthesis/Tiling.cpp
     synthesis/TilingCPU.cpp
     synthesis/TilingGPU.cpp
-    tactics/AccumulatorBlocking.cpp
-    tactics/AsyncSharedCopy.cpp
-    tactics/AtomicReduction.cpp
     tactics/BeamSearch.cpp
-    tactics/BlockRegisterAccumulator.cpp
-    tactics/CacheBlockTiling.cpp
     tactics/ContractionMicroKernel.cpp
-    tactics/DoubleStageRegister.cpp
-    tactics/EdgeOperandStaging.cpp
     tactics/ExecutionTuning.cpp
-    tactics/ExternalGatherStaging.cpp
     tactics/GatherScatterLayout.cpp
-    tactics/GatherSplitCone.cpp
-    tactics/GpuThreadCoarsening.cpp
-    tactics/GroupMerge.cpp
     tactics/GuardSynthesis.cpp
-    tactics/InwardFusion.cpp
-    tactics/LcaLadderStep.cpp
-    tactics/MemoryTierPromotion.cpp
-    tactics/OutwardHoist.cpp
-    tactics/RFactorReduction.cpp
-    tactics/RVarChunking.cpp
-    tactics/RVarSliceStaging.cpp
-    tactics/RecomputeOrStore.cpp
+    tactics/NavigatePlacement.cpp
+    tactics/ParallelizeReduction.cpp
     tactics/Registry.cpp
-    tactics/RootParallelFuse.cpp
-    tactics/ScatterPrivatization.cpp
     tactics/SiblingFusion.cpp
     tactics/SlicePyramidHoist.cpp
-    tactics/SlidingRingFold.cpp
-    tactics/SoftCutClone.cpp
+    tactics/SplitConsumerCones.cpp
+    tactics/StageOperand.cpp
     tactics/SubgraphFusionLattice.cpp
     tactics/TacticHelpers.cpp
-    tactics/TileAndUnroll.cpp
-    tactics/UtilizationAndTail.cpp
-    tactics/VectorAndLocality.cpp
+    tactics/TuneLoopNest.cpp
     util/Sha256.cpp
 )
 

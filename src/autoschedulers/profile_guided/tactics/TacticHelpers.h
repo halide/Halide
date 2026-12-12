@@ -107,40 +107,26 @@ inline void emit_local_move(std::vector<ScheduleMove> &out,
               std::move(rationale), domains_mask);
 }
 
-// Individual tactic factories registered in `tactics/Registry.cpp`.
-std::unique_ptr<ScheduleTactic> make_accumulator_blocking_tactic();
-std::unique_ptr<ScheduleTactic> make_async_shared_copy_tactic();
-std::unique_ptr<ScheduleTactic> make_atomic_reduction_tactic();
-std::unique_ptr<ScheduleTactic> make_block_register_accumulator_tactic();
-std::unique_ptr<ScheduleTactic> make_cache_block_tiling_tactic();
+// Selects which phase(s) a dual-phase unified tactic runs when registered.
+enum class TacticMode {
+    Seed,   // Phase 2 seeding & Phase 3 group-merge moves
+    Cegar,  // Phase 4 bottleneck-directed CEGAR refinement moves
+    All,    // Both Seed and Cegar moves (used by `all_tactics()` and explainer)
+};
+
+// Orthogonal tactic factories registered in `tactics/Registry.cpp`.
 std::unique_ptr<ScheduleTactic> make_contraction_micro_kernel_tactic();
-std::unique_ptr<ScheduleTactic> make_double_stage_register_tactic();
-std::unique_ptr<ScheduleTactic> make_edge_operand_staging_tactic();
 std::unique_ptr<ScheduleTactic> make_execution_tuning_tactic();
-std::unique_ptr<ScheduleTactic> make_external_gather_staging_tactic();
 std::unique_ptr<ScheduleTactic> make_gather_scatter_layout_tactic();
-std::unique_ptr<ScheduleTactic> make_gather_split_cone_tactic();
-std::unique_ptr<ScheduleTactic> make_gpu_thread_coarsening_tactic();
-std::unique_ptr<ScheduleTactic> make_group_merge_tactic();
 std::unique_ptr<ScheduleTactic> make_guard_synthesis_tactic();
-std::unique_ptr<ScheduleTactic> make_inward_fusion_tactic();
-std::unique_ptr<ScheduleTactic> make_lca_ladder_step_tactic();
-std::unique_ptr<ScheduleTactic> make_memory_tier_promotion_tactic();
-std::unique_ptr<ScheduleTactic> make_outward_hoist_tactic();
-std::unique_ptr<ScheduleTactic> make_recompute_or_store_tactic();
-std::unique_ptr<ScheduleTactic> make_rfactor_reduction_tactic();
-std::unique_ptr<ScheduleTactic> make_root_parallel_fuse_tactic();
-std::unique_ptr<ScheduleTactic> make_rvar_chunking_tactic();
-std::unique_ptr<ScheduleTactic> make_rvar_slice_staging_tactic();
-std::unique_ptr<ScheduleTactic> make_scatter_privatization_tactic();
+std::unique_ptr<ScheduleTactic> make_navigate_placement_tactic(TacticMode mode = TacticMode::All);
+std::unique_ptr<ScheduleTactic> make_parallelize_reduction_tactic();
 std::unique_ptr<ScheduleTactic> make_sibling_fusion_tactic();
 std::unique_ptr<ScheduleTactic> make_slice_pyramid_hoist_tactic();
-std::unique_ptr<ScheduleTactic> make_sliding_ring_fold_tactic();
-std::unique_ptr<ScheduleTactic> make_soft_cut_clone_tactic();
+std::unique_ptr<ScheduleTactic> make_split_consumer_cones_tactic(TacticMode mode = TacticMode::All);
+std::unique_ptr<ScheduleTactic> make_stage_operand_tactic();
 std::unique_ptr<ScheduleTactic> make_subgraph_fusion_lattice_tactic();
-std::unique_ptr<ScheduleTactic> make_tile_and_unroll_tactic();
-std::unique_ptr<ScheduleTactic> make_utilization_and_tail_tactic();
-std::unique_ptr<ScheduleTactic> make_vector_and_locality_tactic();
+std::unique_ptr<ScheduleTactic> make_tune_loop_nest_tactic(TacticMode mode = TacticMode::All);
 
 }  // namespace ProfileGuided
 }  // namespace Autoscheduler

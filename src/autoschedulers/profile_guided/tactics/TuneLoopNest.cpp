@@ -1,0 +1,787 @@
+#include "tactics/TacticHelpers.h"
+
+#include "analysis/Dataflow.h"
+#include "schedule/State.h"
+#include "synthesis/Tiling.h"
+#include "util/Format.h"
+
+#include <algorithm>
+#include <cmath>
+#include <string>
+#include <vector>
+
+namespace Halide {
+namespace Internal {
+namespace Autoscheduler {
+namespace ProfileGuided {
+
+namespace {
+
+// Applies a freshly synthesized `FuncScheduleSpec` stage list onto `cand` via Level-A
+// `tile_and_order_stage` so `ScheduleLock` invariants are uniformly enforced.
+bool apply_synthesized_stages_via_rewrite(ScheduleTree &cand,
+                                          const FuncGraphInfo &dag,
+                                          int func_idx,
+                                          const FuncScheduleSpec &synthesized) {
+    for (const StageScheduleSpec &st : synthesized.stages) {
+        if (!tile_and_order_stage(cand, dag, func_idx, st)) {
+            return false;
+        }
+    }
+    if (FuncScheduleSpec *fs = cand.find_func(dag.nodes[static_cast<size_t>(func_idx)].name)) {
+        fs->tile_x = synthesized.tile_x;
+        fs->tile_y = synthesized.tile_y;
+        fs->unroll_factor = synthesized.unroll_factor;
+    }
+    return true;
+}
+
+void propose_cache_block_tiling(const TacticalContext &ctx,
+                                const ScheduleTree &base_tree,
+                                std::vector<ScheduleMove> &out) {
+    if (ctx.hw_model.caps.is_gpu) {
+        return;
+    }
+    const HardwareProfile &hw = ctx.hw_model.raw_profile;
+    const uint64_t l1_budget = tier_budget_bytes(ctx, MemoryTierId::L1D);
+    const double prio = ctx.tuning.tactics.local_rewrite_priority;
+
+    int proposed_funcs = 0;
+    for (const FuncNode &node : ctx.dag.nodes) {
+        if (proposed_funcs >= 4) {
+            break;
+        }
+        if (is_extern_func(node) || node.root_bounds.size() < 2 || node.stages.empty()) {
+            continue;
+        }
+        const FuncScheduleSpec *orig = base_tree.find_func(node.name);
+        if (!orig || orig->placement != PlacementKind::ComputeRoot ||
+            orig->has_lock(ScheduleLock::Stages) || orig->has_lock(ScheduleLock::SplitFactors) ||
+            has_upstream_attached_producers(base_tree, node.name)) {
+            continue;
+        }
+        const int64_t ext_x = node.root_bounds[0].extent_est;
+        const int64_t ext_y = node.root_bounds[1].extent_est;
+        if (ext_x < 64 || ext_y < 32) {
+            continue;
+        }
+
+        const int nat_v = (std::max)(2, natural_vector_lanes(node, hw));
+        const int bpp = (std::max)(1, node.bytes_per_point);
+        const int active_bufs = (std::max)(2, static_cast<int>(node.producers.size()) + 1);
+        const double tile_pts =
+            static_cast<double>(l1_budget) / static_cast<double>(bpp * active_bufs);
+        const int raw_side = (std::max)(nat_v * 2, static_cast<int>(std::sqrt(std::max(16.0, tile_pts))));
+        const int tx_l1 = std::min<int>(
+            static_cast<int>(ext_x / 2),
+            ((raw_side + nat_v - 1) / nat_v) * nat_v);
+        const int ty_l1 = std::clamp<int>(
+            static_cast<int>(tile_pts / std::max(1, tx_l1)), 8,
+            static_cast<int>(std::min<int64_t>(64, ext_y / 2)));
+
+        const bool currently_2d = (orig->tile_x > nat_v * 2 && orig->tile_y > 1);
+        CPUCandidateConfig ccfg;
+        ccfg.lattice_level = DominanceLatticeLevel::OuterTileComputeAt;
+        ccfg.fuse_outer_parallel = true;
+        std::string rationale;
+        if (!currently_2d && tx_l1 >= nat_v * 2 && ty_l1 >= 8) {
+            ccfg.tile_x = tx_l1;
+            ccfg.tile_y = ty_l1;
+            rationale = "switched to " + std::to_string(tx_l1) + "x" + std::to_string(ty_l1) +
+                        " 2D L1D-sized tile (" + format_bytes(static_cast<double>(l1_budget)) + " budget)";
+        } else if (currently_2d) {
+            ccfg.tile_x = 0;
+            ccfg.tile_y = (std::max)(8, ty_l1);
+            rationale = "switched to 1D " + std::to_string(ccfg.tile_y) +
+                        "-row scanline strips for contiguous spatial streaming";
+        } else {
+            continue;
+        }
+        FuncScheduleSpec scratch = *orig;
+        apply_stage_schedules(scratch, node, ctx.trace, ctx.target, hw, ccfg,
+                              GPUCandidateConfig{}, ctx.tuning.grammar);
+        ScheduleTree cand = base_tree;
+        if (apply_synthesized_stages_via_rewrite(cand, ctx.dag, node.topo_index, scratch) &&
+            cand.structural_hash() != base_tree.structural_hash()) {
+            emit_move(out, "CacheBlockTiling", node.name, std::move(cand),
+                      node.subgraph_id, {node.name}, prio, std::move(rationale),
+                      ScheduleLock::Stages | ScheduleLock::SplitFactors);
+            ++proposed_funcs;
+        }
+    }
+}
+
+void propose_gpu_thread_coarsening(const TacticalContext &ctx,
+                                   const ScheduleTree &base_tree,
+                                   std::vector<ScheduleMove> &out) {
+    if (!ctx.hw_model.caps.is_gpu) {
+        return;
+    }
+    const HardwareProfile &hw = ctx.hw_model.raw_profile;
+    const int warp = (std::max)(16, ctx.hw_model.caps.warp_width);
+    const int max_rdim = (std::max)(1, ctx.tuning.grammar.max_register_tile_dim);
+    const double prio = ctx.tuning.tactics.local_rewrite_priority;
+
+    int proposed_funcs = 0;
+    for (const FuncNode &node : ctx.dag.nodes) {
+        if (proposed_funcs >= 4) {
+            break;
+        }
+        if (is_extern_func(node) || node.root_bounds.size() < 2 || node.stages.empty()) {
+            continue;
+        }
+        const FuncScheduleSpec *orig = base_tree.find_func(node.name);
+        if (!orig || orig->placement != PlacementKind::ComputeRoot || orig->unroll_factor > 1 ||
+            orig->has_lock(ScheduleLock::Stages) || orig->has_lock(ScheduleLock::SplitFactors) ||
+            has_upstream_attached_producers(base_tree, node.name)) {
+            continue;
+        }
+        const int64_t ext_x = node.root_bounds[0].extent_est;
+        const int64_t ext_y = node.root_bounds[1].extent_est;
+        if (ext_x < 64 || ext_y < 32) {
+            continue;
+        }
+        const int reg_cap = max_live_ssa_unroll(
+            node, 0, hw, /*is_gpu=*/true, ctx.tuning.grammar.register_accum_utilization_cap);
+        const int cxy = (std::min)({4, max_rdim, reg_cap >= 4 ? 2 : 1});
+        if (cxy < 2) {
+            continue;
+        }
+        const int bx = (std::min)(warp, 32);
+        const int by = (std::max)(1, (std::min)(8, ctx.hw_model.caps.max_gpu_workgroup_threads / bx));
+        if (ext_x < static_cast<int64_t>(bx) * cxy || ext_y < static_cast<int64_t>(by) * cxy) {
+            continue;
+        }
+        GPUCandidateConfig gcfg;
+        gcfg.bx = bx;
+        gcfg.by = by;
+        gcfg.coarsen_x = cxy;
+        gcfg.coarsen_y = cxy;
+        gcfg.lattice_level = DominanceLatticeLevel::OuterTileComputeAt;
+        FuncScheduleSpec scratch = *orig;
+        apply_stage_schedules(scratch, node, ctx.trace, ctx.target, hw,
+                              CPUCandidateConfig{}, gcfg, ctx.tuning.grammar);
+        ScheduleTree cand = base_tree;
+        if (apply_synthesized_stages_via_rewrite(cand, ctx.dag, node.topo_index, scratch) &&
+            cand.structural_hash() != base_tree.structural_hash()) {
+            emit_move(out, "GpuThreadCoarsening", node.name, std::move(cand),
+                      node.subgraph_id, {node.name}, prio,
+                      "applied " + std::to_string(cxy) + "x" + std::to_string(cxy) +
+                          " per-thread coarsening over " + std::to_string(bx) + "x" +
+                          std::to_string(by) + " blocks to amortize memory loads",
+                      ScheduleLock::Stages | ScheduleLock::SplitFactors);
+            ++proposed_funcs;
+        }
+    }
+}
+
+void propose_sliding_ring_fold(const TacticalContext &ctx,
+                               const ScheduleTree &base_tree,
+                               std::vector<ScheduleMove> &out) {
+    if (ctx.hw_model.caps.is_gpu) {
+        return;
+    }
+    const double prio = ctx.tuning.tactics.local_rewrite_priority;
+    for (const FuncNode &node : ctx.dag.nodes) {
+        if (node.is_output || is_extern_func(node) || node.root_bounds.size() < 2) {
+            continue;
+        }
+        const FuncScheduleSpec *orig = base_tree.find_func(node.name);
+        if (!orig || orig->placement != PlacementKind::StoreAtComputeAt ||
+            orig->has_lock(ScheduleLock::Storage)) {
+            continue;
+        }
+        int64_t span_y = max_outgoing_stencil_span(ctx.dag, node, 1);
+        if (const FuncNode *hnode = ctx.dag.find_node(orig->compute_at_func)) {
+            const FuncScheduleSpec *hspec = base_tree.find_func(hnode->name);
+            if (hspec && !hspec->stages.empty()) {
+                if (const auto inner_fp = compute_loop_footprint(
+                        *hnode, ctx.trace, hspec->stages[0], orig->compute_at_var)) {
+                    const std::vector<int64_t> hybox =
+                        compute_exact_producer_box_extents(ctx.dag, node, *hnode, inner_fp->pure_box);
+                    if (hybox.size() >= 2) {
+                        span_y = (std::max)(span_y, hybox[1]);
+                    }
+                }
+            }
+        }
+        if (span_y < ctx.tuning.tactics.min_sliding_span_y ||
+            span_y > ctx.tuning.tactics.max_sliding_span_y) {
+            continue;
+        }
+        int fold_f = 2;
+        while (fold_f < span_y + 1 && fold_f < ctx.tuning.tactics.max_sliding_fold) {
+            fold_f *= 2;
+        }
+        if (fold_f < span_y + 1 || node.root_bounds[1].extent_est <= fold_f * 2) {
+            continue;
+        }
+        if (!orig->fold_storage.has_value()) {
+            ScheduleTree cand = base_tree;
+            if (attach_sliding_ring(cand, ctx.dag, node.topo_index,
+                                    orig->store_at_func.empty() ? orig->compute_at_func : orig->store_at_func,
+                                    orig->store_at_var, orig->compute_at_var,
+                                    node.root_bounds[1].var, fold_f)) {
+                emit_move(out, "SlidingRingFold", node.name, cand,
+                          node.subgraph_id, {node.name}, prio,
+                          "folded sliding ring along " + node.root_bounds[1].var + " to " +
+                              std::to_string(fold_f) + " rows to cap L1/L2 working set",
+                          ScheduleLock::Storage);
+                if (ctx.tuning.grammar.enable_cpu_async &&
+                    ctx.hw_model.caps.supports_cpu_threads && node.stages.size() == 1) {
+                    if (FuncScheduleSpec *fs = cand.find_func(node.name)) {
+                        fs->hoist_storage = false;
+                        fs->async_producer = true;
+                        emit_move(out, "SlidingRingFold", node.name, std::move(cand),
+                                  node.subgraph_id, {node.name}, prio,
+                                  "folded sliding ring along " + node.root_bounds[1].var +
+                                      " with async() producer-consumer overlap",
+                                  ScheduleLock::Placement | ScheduleLock::Storage);
+                    }
+                }
+            }
+        } else if (!orig->async_producer && ctx.tuning.grammar.enable_cpu_async &&
+                   ctx.hw_model.caps.supports_cpu_threads && node.stages.size() == 1) {
+            ScheduleTree cand = base_tree;
+            if (FuncScheduleSpec *fs = cand.find_func(node.name)) {
+                fs->hoist_storage = false;
+                fs->async_producer = true;
+                emit_move(out, "SlidingRingFold", node.name, std::move(cand),
+                          node.subgraph_id, {node.name}, prio,
+                          "enabled async() producer-consumer overlap on folded sliding ring",
+                          ScheduleLock::Placement);
+            }
+        }
+    }
+}
+
+struct TileAxis {
+    std::string dim;
+    int FuncScheduleSpec::*tile;
+    int FuncScheduleSpec::*cross_tile;
+    int skip_split;
+    int min_vectorized_factor;
+    int min_factor;
+    int max_factor;
+    bool keep_inner_splits_divisible;
+};
+
+int propose_tile_axis_moves(const ScheduleTree &base_tree,
+                            const FuncScheduleSpec &orig,
+                            const FuncNode &node,
+                            const TileAxis &axis,
+                            const HardwareModel &hw_model,
+                            const TacticsConfig &ttune,
+                            std::vector<ScheduleMove> &out) {
+    const StageScheduleSpec &st0 = orig.stages[0];
+    const int cur_tile = orig.*axis.tile;
+    int split_idx = -1;
+    for (size_t i = 0; i < st0.splits.size(); ++i) {
+        if (static_cast<int>(i) == axis.skip_split) {
+            continue;
+        }
+        const SplitDirective &sp = st0.splits[i];
+        if (!sp.is_rvar && (sp.old_var == axis.dim || (cur_tile > 1 && sp.factor == cur_tile))) {
+            split_idx = static_cast<int>(i);
+            break;
+        }
+    }
+    if (split_idx < 0) {
+        return -1;
+    }
+
+    const SplitDirective &tile_sp = st0.splits[static_cast<size_t>(split_idx)];
+    const int old_f = tile_sp.factor;
+    const LoopAnnotation inner_ann = get_loop_annotation(st0, tile_sp.inner_var);
+    const int inner_min = min_downstream_split_factor(st0, tile_sp.inner_var);
+    const int min_f = (std::max)(inner_min, inner_ann == LoopAnnotation::Vectorize ?
+                                                axis.min_vectorized_factor :
+                                                axis.min_factor);
+
+    for (int new_f : {(std::max)(1, old_f / 2), old_f * 2}) {
+        if (new_f < min_f || new_f > axis.max_factor || new_f == old_f) {
+            continue;
+        }
+        if (axis.keep_inner_splits_divisible && inner_min > 1 && (new_f % inner_min) != 0) {
+            continue;
+        }
+        if (hw_model.caps.is_gpu && inner_ann == LoopAnnotation::GPULane &&
+            new_f > hw_model.caps.warp_width) {
+            continue;
+        }
+        if (hw_model.caps.is_gpu &&
+            (inner_ann == LoopAnnotation::GPUThread || inner_ann == LoopAnnotation::GPULane)) {
+            const int cross = (std::max)(1, orig.*axis.cross_tile);
+            if (new_f * cross >
+                (std::max)(ttune.min_gpu_threads_per_block, hw_model.caps.max_gpu_workgroup_threads)) {
+                continue;
+            }
+        }
+        ScheduleTree cand = base_tree;
+        clear_compute_with_links(cand, node.name);
+        if (update_stage_split_factor(cand, node.topo_index, st0.stage_index,
+                                      static_cast<size_t>(split_idx), new_f, axis.tile, axis.dim)) {
+            emit_local_move(out, "TileAndUnroll", node.name, std::move(cand), node.subgraph_id,
+                            {node.name}, ttune.local_rewrite_priority,
+                            "resized " + axis.dim + " tile split from " + std::to_string(old_f) +
+                                " to " + std::to_string(new_f),
+                            ScheduleLock::Stages | ScheduleLock::SplitFactors);
+        }
+    }
+    return split_idx;
+}
+
+void propose_active_stage_unroll_moves(const TacticalContext &ctx,
+                                       const ScheduleTree &base_tree,
+                                       const FuncScheduleSpec &orig,
+                                       const FuncNode &node,
+                                       bool only_rvar_splits,
+                                       std::vector<ScheduleMove> &out) {
+    if (orig.has_lock(ScheduleLock::Stages) || orig.has_lock(ScheduleLock::SplitFactors)) {
+        return;
+    }
+    const double prio = ctx.tuning.tactics.local_rewrite_priority;
+    const size_t target_stage_pos = orig.stages.size() > 1 ? (orig.stages.size() - 1) : 0;
+    const StageScheduleSpec &active_st = orig.stages[target_stage_pos];
+
+    int existing_unroll_split = -1;
+    std::string existing_unroll_var;
+    for (size_t i = 0; i < active_st.splits.size(); ++i) {
+        const SplitDirective &sp = active_st.splits[i];
+        if (only_rvar_splits && !sp.is_rvar) {
+            continue;
+        }
+        if (get_loop_annotation(active_st, sp.inner_var) == LoopAnnotation::Unroll &&
+            min_downstream_split_factor(active_st, sp.inner_var) == 1) {
+            existing_unroll_split = static_cast<int>(i);
+            existing_unroll_var = sp.inner_var;
+            break;
+        }
+    }
+
+    for (int u : {1, 2, 4}) {
+        if (u == orig.unroll_factor) {
+            continue;
+        }
+        if (existing_unroll_split >= 0) {
+            ScheduleTree cand = base_tree;
+            StageScheduleSpec new_st = active_st;
+            if (u == 1) {
+                set_loop_annotation(new_st, existing_unroll_var, LoopAnnotation::Serial);
+            } else {
+                new_st.splits[static_cast<size_t>(existing_unroll_split)].factor = u;
+                set_loop_annotation(new_st, existing_unroll_var, LoopAnnotation::Unroll);
+            }
+            if (tile_and_order_stage(cand, ctx.dag, node.topo_index, std::move(new_st))) {
+                if (FuncScheduleSpec *fs = cand.find_func(node.name)) {
+                    fs->unroll_factor = u;
+                }
+                emit_local_move(out, "TileAndUnroll", node.name, std::move(cand), node.subgraph_id,
+                                {node.name}, prio,
+                                u == 1 ? ("removed unroll on " + existing_unroll_var + " to reduce register pressure") :
+                                         ("adjusted unroll factor on " + existing_unroll_var + " to " + std::to_string(u)),
+                                ScheduleLock::Stages | ScheduleLock::SplitFactors);
+            }
+            continue;
+        }
+        if (u <= 1) {
+            continue;
+        }
+        for (const std::string &rv : active_st.reorder_vars) {
+            if (get_loop_annotation(active_st, rv) != LoopAnnotation::Serial ||
+                is_fused_source_var(active_st, rv) ||
+                is_var_referenced_externally(base_tree, node.name, rv)) {
+                continue;
+            }
+            bool is_rvar = false;
+            bool is_seq_rvar = false;
+            classify_stage_loop_rvar(node, active_st.stage_index, rv, is_rvar, is_seq_rvar);
+            if (is_seq_rvar || (only_rvar_splits && !is_rvar)) {
+                continue;
+            }
+            ScheduleTree cand = base_tree;
+            StageScheduleSpec new_st = active_st;
+            const std::string u_inner = rv + "_cd_ui";
+            split_loop_in_place(new_st, rv, rv + "_cd_uo", u_inner, u, TailStrategy::GuardWithIf, is_rvar);
+            set_loop_annotation(new_st, u_inner, LoopAnnotation::Unroll, is_rvar);
+            if (tile_and_order_stage(cand, ctx.dag, node.topo_index, std::move(new_st))) {
+                if (FuncScheduleSpec *fs = cand.find_func(node.name)) {
+                    fs->unroll_factor = u;
+                }
+                emit_local_move(out, "TileAndUnroll", node.name, std::move(cand), node.subgraph_id,
+                                {node.name}, prio,
+                                "unrolled " + rv + " by " + std::to_string(u) + "x for instruction-level parallelism",
+                                ScheduleLock::Stages | ScheduleLock::SplitFactors);
+            }
+            break;
+        }
+    }
+}
+
+void propose_cegar_tile_and_unroll(const TacticalContext &ctx,
+                                   const ScheduleTree &base_tree,
+                                   const FuncNode &node,
+                                   std::vector<ScheduleMove> &out) {
+    const HardwareModel &hw_model = ctx.hw_model;
+    const TacticsConfig &ttune = ctx.tuning.tactics;
+    const bool is_gpu = hw_model.caps.is_gpu;
+    const FuncScheduleSpec *orig = base_tree.find_func(node.name);
+    if (orig == nullptr || orig->placement == PlacementKind::ComputeInline || orig->stages.empty() ||
+        orig->has_lock(ScheduleLock::SplitFactors) || orig->has_lock(ScheduleLock::Stages) ||
+        node.stages.empty() || node.stages[0].pure_dims.empty()) {
+        return;
+    }
+
+    const int natural_v = cegar_lanes(node, hw_model);
+    bool has_gpu_block_reg_link = is_gpu && orig->memory_type == MemoryType::Register;
+    if (is_gpu && !has_gpu_block_reg_link) {
+        for (const FuncScheduleSpec &fs : base_tree.funcs) {
+            if (fs.placement == PlacementKind::ComputeAt &&
+                fs.compute_at_func == node.name &&
+                fs.memory_type == MemoryType::Register) {
+                has_gpu_block_reg_link = true;
+                break;
+            }
+        }
+    }
+    if (!has_gpu_block_reg_link) {
+        const TileAxis x_axis{node.stages[0].pure_dims[0].var, &FuncScheduleSpec::tile_x,
+                              &FuncScheduleSpec::tile_y, /*skip_split=*/-1,
+                              /*min_vectorized_factor=*/natural_v, /*min_factor=*/2,
+                              ttune.max_tile_x_factor,
+                              /*keep_inner_splits_divisible=*/true};
+        const int tx_split_idx =
+            propose_tile_axis_moves(base_tree, *orig, node, x_axis, hw_model, ttune, out);
+        if (node.stages[0].pure_dims.size() >= 2) {
+            const TileAxis y_axis{node.stages[0].pure_dims[1].var, &FuncScheduleSpec::tile_y,
+                                  &FuncScheduleSpec::tile_x, tx_split_idx,
+                                  /*min_vectorized_factor=*/1, /*min_factor=*/1,
+                                  ttune.max_tile_y_factor,
+                                  /*keep_inner_splits_divisible=*/false};
+            propose_tile_axis_moves(base_tree, *orig, node, y_axis, hw_model, ttune, out);
+        }
+    }
+    propose_active_stage_unroll_moves(ctx, base_tree, *orig, node, has_gpu_block_reg_link, out);
+}
+
+void propose_cegar_utilization_moves(const TacticalContext &ctx,
+                                     const ScheduleTree &base_tree,
+                                     const FuncNode &node,
+                                     const FuncProfileMetrics &metrics,
+                                     std::vector<ScheduleMove> &out) {
+    if (node.is_extern || ctx.hw_model.caps.is_gpu) {
+        return;
+    }
+    const FuncScheduleSpec *orig = base_tree.find_func(node.name);
+    if (orig == nullptr || orig->placement != PlacementKind::ComputeRoot || orig->stages.empty()) {
+        return;
+    }
+    const HardwareProfile &hw = ctx.hw_model.raw_profile;
+    const int eff_threads = (std::max)(1, hw.core_topology.effective_threads());
+    if (eff_threads <= 1) {
+        return;
+    }
+    const SearchConfig &stune = ctx.tuning.search;
+    const double eta = metrics.avg_active_threads > 0.0 ?
+                           (metrics.avg_active_threads / static_cast<double>(eff_threads)) :
+                           1.0;
+    const bool underutilized = (eta < stune.cegar_low_utilization_ratio) ||
+                               (metrics.parallel_tasks > 0 &&
+                                static_cast<int>(metrics.parallel_tasks) < 2 * eff_threads);
+    if (!underutilized) {
+        return;
+    }
+
+    const double prio = ctx.tuning.tactics.local_rewrite_priority;
+    const StageScheduleSpec &st0 = orig->stages[0];
+    if (!orig->has_lock(ScheduleLock::Stages) && st0.fuses.empty() && st0.reorder_vars.size() >= 3) {
+        const std::string &v_inner = st0.reorder_vars[st0.reorder_vars.size() - 2];
+        const std::string &v_outer = st0.reorder_vars.back();
+        const LoopAnnotation a_inner = get_loop_annotation(st0, v_inner);
+        const LoopAnnotation a_outer = get_loop_annotation(st0, v_outer);
+        if (a_inner == LoopAnnotation::Serial &&
+            (a_outer == LoopAnnotation::Parallel || a_outer == LoopAnnotation::Serial) &&
+            !is_var_referenced_externally(base_tree, node.name, v_inner) &&
+            !is_var_referenced_externally(base_tree, node.name, v_outer)) {
+            ScheduleTree cand = base_tree;
+            clear_compute_with_links(cand, node.name);
+            StageScheduleSpec mst = st0;
+            const std::string par_fused = v_outer + "_cegar_par";
+            set_loop_annotation(mst, v_outer, LoopAnnotation::Serial);
+            mst.fuses.push_back(FuseDirective{v_inner, v_outer, par_fused});
+            mst.reorder_vars.pop_back();
+            mst.reorder_vars.back() = par_fused;
+            set_loop_annotation(mst, par_fused, LoopAnnotation::Parallel);
+            if (tile_and_order_stage(cand, ctx.dag, node.topo_index, std::move(mst))) {
+                emit_local_move(out, "UtilizationAndTail", node.name, std::move(cand), node.subgraph_id,
+                                {node.name}, prio,
+                                "fused outer loops (" + v_inner + ", " + v_outer +
+                                    ") into parallel work to raise thread utilization",
+                                ScheduleLock::Stages);
+            }
+        }
+    }
+
+    if (!orig->has_lock(ScheduleLock::Stages) && st0.stage_index == 0 && !ctx.hw_model.caps.sanitizer_active) {
+        for (size_t sp_i = 0; sp_i < st0.splits.size(); ++sp_i) {
+            const SplitDirective &sp = st0.splits[sp_i];
+            if (sp.is_rvar || sp.tail != TailStrategy::GuardWithIf) {
+                continue;
+            }
+            int64_t dim_ext = 0;
+            for (const DimBound &db : node.root_bounds) {
+                if (db.var == sp.old_var) {
+                    dim_ext = db.extent_est;
+                    break;
+                }
+            }
+            if (dim_ext < 2 * static_cast<int64_t>(sp.factor)) {
+                continue;
+            }
+            ScheduleTree cand = base_tree;
+            clear_compute_with_links(cand, node.name);
+            StageScheduleSpec mst = st0;
+            mst.splits[sp_i].tail = TailStrategy::ShiftInwards;
+            if (tile_and_order_stage(cand, ctx.dag, node.topo_index, std::move(mst))) {
+                emit_local_move(out, "UtilizationAndTail", node.name, std::move(cand), node.subgraph_id,
+                                {node.name}, prio,
+                                "switched " + sp.old_var + " split tail from GuardWithIf to ShiftInwards to remove boundary branches",
+                                ScheduleLock::Stages);
+            }
+        }
+    }
+
+    const int elem_bytes = (std::max)(1, !node.output_types.empty() ? node.output_types[0].bytes() : 4);
+    const int natural_v = (std::max)(2, cegar_lanes(node, ctx.hw_model));
+    const int cache_line_elems =
+        (std::max)(natural_v,
+                   (hw.cache_hierarchy.cache_line_bytes > 0 ?
+                        hw.cache_hierarchy.cache_line_bytes :
+                        64) /
+                       elem_bytes);
+    if (!node.is_output && !node.root_bounds.empty() && orig->align_modulus < cache_line_elems &&
+        !orig->has_lock(ScheduleLock::Storage)) {
+        ScheduleTree cand = base_tree;
+        const std::string align_dim =
+            !orig->storage_order.empty() ? orig->storage_order[0] : node.root_bounds[0].var;
+        if (align_and_order_storage(cand, node.topo_index, {}, align_dim, cache_line_elems)) {
+            emit_local_move(out, "UtilizationAndTail", node.name, std::move(cand), node.subgraph_id,
+                            {node.name}, prio,
+                            "aligned storage along " + align_dim + " to " +
+                                std::to_string(cache_line_elems) + "-element cache lines to prevent false sharing",
+                            ScheduleLock::Storage);
+        }
+    }
+}
+
+void propose_cegar_vector_and_locality(const TacticalContext &ctx,
+                                       const ScheduleTree &base_tree,
+                                       const FuncNode &node,
+                                       const FuncProfileMetrics &metrics,
+                                       std::vector<ScheduleMove> &out) {
+    if (node.is_extern) {
+        return;
+    }
+    const FuncScheduleSpec *orig = base_tree.find_func(node.name);
+    if (orig == nullptr || orig->placement == PlacementKind::ComputeInline || orig->stages.empty()) {
+        return;
+    }
+    const double alu_per_byte = estimate_func_alu_per_byte(node, metrics);
+    const bool is_gpu = ctx.hw_model.caps.is_gpu;
+    const SearchConfig &stune = ctx.tuning.search;
+    const double prio = ctx.tuning.tactics.local_rewrite_priority;
+
+    const bool is_scalarized =
+        !is_gpu && (metrics.vector_loads == 0 && metrics.vector_stores == 0 && metrics.scalar_stores > 0);
+    const bool high_alu = (metrics.bytes_loaded + metrics.bytes_stored > 0) &&
+                          (alu_per_byte > stune.cegar_high_alu_per_byte);
+    if (is_scalarized || high_alu) {
+        if (is_scalarized && !node.is_output &&
+            orig->placement == PlacementKind::ComputeAt &&
+            !orig->compute_at_func.empty() && !orig->compute_at_var.empty()) {
+            const FuncScheduleSpec *cons = base_tree.find_func(orig->compute_at_func);
+            if (cons != nullptr && !cons->stages.empty()) {
+                const auto &rvars = cons->stages[0].reorder_vars;
+                auto it = std::find(rvars.begin(), rvars.end(), orig->compute_at_var);
+                if (it != rvars.end() && (it + 1) != rvars.end()) {
+                    const std::string outer_var = *(it + 1);
+                    if (!is_fused_source_var(cons->stages[0], outer_var) &&
+                        rvars.back() != outer_var) {
+                        ScheduleTree cand = base_tree;
+                        clear_compute_with_links(cand, node.name);
+                        if (attach_sliding_ring(cand, ctx.dag, node.topo_index, orig->compute_at_func,
+                                                rvars.back(), outer_var, "", 0)) {
+                            emit_local_move(out, "VectorAndLocality", node.name, std::move(cand), node.subgraph_id,
+                                            {node.name, orig->compute_at_func}, prio,
+                                            "hoisted scalarized producer to StoreAtComputeAt at " +
+                                                orig->compute_at_func + "." + outer_var + " to restore SIMD width",
+                                            ScheduleLock::Placement | ScheduleLock::Storage);
+                        }
+                    }
+                }
+            }
+        }
+        if (!is_gpu) {
+            const int natural_v = (std::max)(2, cegar_lanes(node, ctx.hw_model));
+            const StageScheduleSpec &st0 = orig->stages[0];
+            for (size_t sp_i = 0; sp_i < st0.splits.size(); ++sp_i) {
+                const SplitDirective &sp = st0.splits[sp_i];
+                if (sp.is_rvar || get_loop_annotation(st0, sp.inner_var) != LoopAnnotation::Vectorize ||
+                    sp.factor <= natural_v || min_downstream_split_factor(st0, sp.inner_var) != 1) {
+                    continue;
+                }
+                ScheduleTree cand = base_tree;
+                clear_compute_with_links(cand, node.name);
+                int FuncScheduleSpec::*tile_ptr = (orig->tile_x == sp.factor) ? &FuncScheduleSpec::tile_x : nullptr;
+                if (update_stage_split_factor(cand, node.topo_index, st0.stage_index, sp_i, natural_v, tile_ptr)) {
+                    emit_local_move(out, "VectorAndLocality", node.name, std::move(cand), node.subgraph_id,
+                                    {node.name}, prio,
+                                    "trimmed vector split on " + sp.old_var + " from " + std::to_string(sp.factor) +
+                                        " to native " + std::to_string(natural_v) + " lanes to cut register spills",
+                                    ScheduleLock::Stages | ScheduleLock::SplitFactors);
+                }
+                break;
+            }
+        }
+    }
+
+    if (!is_gpu && orig->placement == PlacementKind::ComputeRoot && !orig->has_lock(ScheduleLock::Stages) &&
+        metrics.bytes_loaded + metrics.bytes_stored > 0 && alu_per_byte < stune.cegar_low_alu_per_byte) {
+        const int natural_v = (std::max)(2, cegar_lanes(node, ctx.hw_model));
+        if (!node.root_bounds.empty() && node.root_bounds[0].extent_est >= natural_v * 32) {
+            const StageScheduleSpec &st0 = orig->stages[0];
+            const std::string &x_var = node.root_bounds[0].var;
+            for (size_t sp_i = 0; sp_i < st0.splits.size(); ++sp_i) {
+                const SplitDirective &sp = st0.splits[sp_i];
+                if (sp.is_rvar || sp.old_var != x_var ||
+                    get_loop_annotation(st0, sp.inner_var) != LoopAnnotation::Vectorize ||
+                    is_fused_source_var(st0, sp.outer_var) ||
+                    is_var_referenced_externally(base_tree, node.name, sp.outer_var)) {
+                    continue;
+                }
+                const int sub_factor = (std::max)(2, stune.cegar_l2_subtile_factor);
+                if (node.root_bounds[0].extent_est >= static_cast<int64_t>(sp.factor * sub_factor * 2)) {
+                    ScheduleTree cand = base_tree;
+                    clear_compute_with_links(cand, node.name);
+                    StageScheduleSpec mst = st0;
+                    const std::string x_out = sp.outer_var + "_l2o";
+                    split_loop_in_place(mst, sp.outer_var, x_out, sp.outer_var + "_l2i", sub_factor,
+                                        st0.stage_index == 0 ? TailStrategy::ShiftInwards : TailStrategy::GuardWithIf,
+                                        /*is_rvar=*/false);
+                    for (LoopBinding &lb : mst.bindings) {
+                        if (lb.var == sp.outer_var && lb.annotation == LoopAnnotation::Parallel) {
+                            lb.var = x_out;
+                        }
+                    }
+                    if (tile_and_order_stage(cand, ctx.dag, node.topo_index, std::move(mst))) {
+                        if (FuncScheduleSpec *fs = cand.find_func(node.name)) {
+                            fs->tile_x = sp.factor * sub_factor;
+                        }
+                        emit_local_move(out, "VectorAndLocality", node.name, std::move(cand), node.subgraph_id,
+                                        {node.name}, prio,
+                                        "sub-tiled " + x_var + " into " + std::to_string(sp.factor * sub_factor) +
+                                            "-element L2 chunks to improve cache locality",
+                                        ScheduleLock::Stages);
+                    }
+                }
+                break;
+            }
+        }
+    }
+}
+
+// Unified loop-nest tiling, folding, coarsening, vectorization, and tail-strategy tactic
+// combining Phase 2 `CacheBlockTiling`, `GpuThreadCoarsening`, and `SlidingRingFold` with
+// Phase 4 CEGAR `TileAndUnroll`, `UtilizationAndTail`, and `VectorAndLocality`.
+class TuneLoopNestTactic final : public ScheduleTactic {
+public:
+    explicit TuneLoopNestTactic(TacticMode mode)
+        : mode_(mode) {
+    }
+
+    std::string_view name() const override {
+        return "TuneLoopNest";
+    }
+    uint32_t triggers() const override {
+        switch (mode_) {
+        case TacticMode::Seed:
+            return TacticTrigger::Seed | TacticTrigger::MemoryBound | TacticTrigger::ComputeBound;
+        case TacticMode::Cegar:
+            return TacticTrigger::MemoryBound | TacticTrigger::ComputeBound | TacticTrigger::LowParallelism;
+        case TacticMode::All:
+        default:
+            return TacticTrigger::Seed | TacticTrigger::MemoryBound |
+                   TacticTrigger::ComputeBound | TacticTrigger::LowParallelism;
+        }
+    }
+
+    std::string diagnose_missed(const ExplainContext &ctx, int func_idx) const override {
+        if (mode_ == TacticMode::Cegar || ctx.hw_model.caps.is_gpu || func_idx < 0 ||
+            static_cast<size_t>(func_idx) >= ctx.dag.nodes.size() ||
+            static_cast<size_t>(func_idx) >= ctx.tree.funcs.size()) {
+            return {};
+        }
+        const FuncNode &node = ctx.dag.nodes[static_cast<size_t>(func_idx)];
+        const FuncScheduleSpec &spec = ctx.tree.funcs[static_cast<size_t>(func_idx)];
+        if (is_extern_func(node) || node.root_bounds.size() < 2) {
+            return {};
+        }
+        if (!node.is_output && spec.placement == PlacementKind::StoreAtComputeAt &&
+            !spec.fold_storage.has_value()) {
+            const int64_t span_y = max_outgoing_stencil_span(ctx.dag, node, 1);
+            if (span_y >= 2 && span_y <= ctx.tuning.tactics.max_sliding_span_y &&
+                node.root_bounds[1].extent_est >= 32) {
+                return "sliding window along " + node.root_bounds[1].var +
+                       " has no explicit fold_storage; a power-of-two ring buffer bounds its L1/L2 footprint.";
+            }
+        }
+        if (spec.placement == PlacementKind::ComputeRoot && !spec.stages.empty() &&
+            spec.stages[0].splits.empty() && node.root_bounds[1].extent_est >= 64) {
+            const uint64_t l1_budget = tier_budget_bytes(ctx, MemoryTierId::L1D);
+            const uint64_t row_bytes =
+                static_cast<uint64_t>((std::max<int64_t>)(1, node.root_bounds[0].extent_est)) *
+                static_cast<uint64_t>((std::max)(1, node.bytes_per_point));
+            if (row_bytes > l1_budget * 2) {
+                return "large 2D root stage (row " + format_bytes(static_cast<double>(row_bytes)) +
+                       " > L1D budget) has no spatial tiling splits.";
+            }
+        }
+        return {};
+    }
+
+    void propose(const TacticalContext &ctx,
+                 const ScheduleTree &base_tree,
+                 std::vector<ScheduleMove> &out) const override {
+        if (mode_ != TacticMode::Cegar) {
+            propose_sliding_ring_fold(ctx, base_tree, out);
+            propose_cache_block_tiling(ctx, base_tree, out);
+            propose_gpu_thread_coarsening(ctx, base_tree, out);
+        }
+        if (mode_ != TacticMode::Seed) {
+            for (int b_idx : resolve_cegar_bottlenecks(ctx)) {
+                if (b_idx < 0 || b_idx >= static_cast<int>(ctx.dag.nodes.size())) {
+                    continue;
+                }
+                const FuncNode &node = ctx.dag.nodes[static_cast<size_t>(b_idx)];
+                const FuncProfileMetrics metrics = lookup_func_metrics(ctx, node.name);
+                propose_cegar_utilization_moves(ctx, base_tree, node, metrics, out);
+                propose_cegar_vector_and_locality(ctx, base_tree, node, metrics, out);
+                propose_cegar_tile_and_unroll(ctx, base_tree, node, out);
+            }
+        }
+    }
+
+private:
+    TacticMode mode_;
+};
+
+}  // namespace
+
+std::unique_ptr<ScheduleTactic> make_tune_loop_nest_tactic(TacticMode mode) {
+    return std::make_unique<TuneLoopNestTactic>(mode);
+}
+
+}  // namespace ProfileGuided
+}  // namespace Autoscheduler
+}  // namespace Internal
+}  // namespace Halide

@@ -433,7 +433,7 @@ RFactorReduction func=pr_total hash=0x64e23eef535cfcf8 delta=-1e+04 {block=6 inl
 SubgraphFusionLattice func=pr_out hash=0x5a569e42bb243298 delta=-1e+04 {at=1 block=6 inline=3 mem_GPUShared=1 root=2 thread=6}
 synthetic_bottlenecks=[2,5,4]
 == cegar_registry_raw(roofline_winner) moves=10 ==
-RootParallelFuse func=pr_total hash=0x3ad6a99f81845c5b delta=-1e+04 {at=1 atomic=1 block=7 inline=3 lane=1 mem_GPUShared=1 root=2 thread=6}
+RootParallelFuse func=pr_total hash=0x075efbce73a4a496 delta=-1e+04 {at=1 atomic=1 block=7 inline=3 lane=1 mem_GPUShared=1 root=2 thread=6}
 TileAndUnroll func=pr_box hash=0x11f15c9b0e856067 delta=-1e+04 {atomic=1 block=7 inline=3 lane=1 root=3 thread=6}
 TileAndUnroll func=pr_box hash=0x19bc92db83836b87 delta=-1e+04 {atomic=1 block=7 inline=3 lane=1 root=3 thread=6}
 TileAndUnroll func=pr_box hash=0x3346bcab8eb22d2d delta=-1e+04 {atomic=1 block=7 inline=3 lane=1 root=3 thread=6 unroll=1}

@@ -503,8 +503,8 @@ GpuThreadCoarsening func=iir_p2_blur hash=0xe6b55a554ae3e2b8 delta=-1e+04 {block
 GroupMerge func=iir_p2_blur hash=0x86e65bfd434af6b0 delta=-1.93e+04 {at=1 block=8 inline=3 mem_GPUShared=1 root=2 specialize=1 thread=7 unroll=3}
 synthetic_bottlenecks=[2,4,5]
 == cegar_registry_raw(roofline_winner) moves=20 ==
-RootParallelFuse func=iir_p1_blur hash=0x0c4328ca98ad63e8 delta=-1e+04 {at=1 block=13 inline=3 mem_GPUShared=1 root=2 specialize=1 thread=8 unroll=7}
-RootParallelFuse func=iir_p2_blur hash=0x036aa6c4820562ea delta=-1e+04 {at=1 block=13 inline=3 mem_GPUShared=1 root=2 specialize=1 thread=8 unroll=7}
+RootParallelFuse func=iir_p1_blur hash=0xefe099cbb7a4197c delta=-1e+04 {at=1 block=13 inline=3 mem_GPUShared=1 root=2 specialize=1 thread=8 unroll=7}
+RootParallelFuse func=iir_p2_blur hash=0x2050336189253a1e delta=-1e+04 {at=1 block=13 inline=3 mem_GPUShared=1 root=2 specialize=1 thread=8 unroll=7}
 TileAndUnroll func=iir_out hash=0x3375e403e4261fd4 delta=-1e+04 {block=13 inline=3 root=3 specialize=1 thread=8 unroll=7}
 TileAndUnroll func=iir_out hash=0x35ebff044bffb39d delta=-1e+04 {block=13 inline=3 root=3 specialize=1 thread=8 unroll=7}
 TileAndUnroll func=iir_out hash=0x629fc54c6ac84d60 delta=-1e+04 {block=13 inline=3 root=3 specialize=1 thread=8 unroll=7}
