@@ -34,6 +34,12 @@ Tensor::Tensor(std::string name, HalideBuffer<void> buffer, QuantizationInfo qua
     : name_(std::move(name)),
       buffer_(std::move(buffer)),
       quantization_(std::move(quantization)) {
+    // The rank comes from the model, while bounds(), BoundsMap, TensorOffset
+    // and TensorDimensions all hold at most max_rank entries, so reject a
+    // deeper tensor here instead of overrunning them later.
+    HCHECK(buffer_.dimensions() <= max_rank)
+        << "Tensor " << name_ << " has rank " << buffer_.dimensions()
+        << ", but at most " << max_rank << " dimensions are supported\n";
 }
 
 Tensor::Tensor(std::string name, halide_type_t type, const Box &bounds, QuantizationInfo quantization)

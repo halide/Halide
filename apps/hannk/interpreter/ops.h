@@ -395,6 +395,10 @@ class ReshapeOp : public Op {
 public:
     ReshapeOp(const TensorPtr &input, const TensorPtr &shape_tensor, const TensorPtr &output)
         : Op({input, shape_tensor}, {output}) {
+        if (shape_tensor) {
+            HCHECK(shape_tensor->rank() == 1 && shape_tensor->extent(0) <= max_rank)
+                << "Reshape requires a rank-1 new-shape tensor with at most " << max_rank << " entries\n";
+        }
         if (shape_tensor && !shape_tensor->is_constant()) {
             output->set_dynamic();
         }
