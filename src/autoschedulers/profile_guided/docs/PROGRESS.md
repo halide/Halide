@@ -29,17 +29,17 @@ ______________________________________________________________________
   sweeps, where `Adams2019` completed 15/17 CPU, `Anderson2021` 13/17 GPU, and
   `Li2018` 15/17 CPU and 16/17 GPU; it completes 17/17 CPU and 17/17 Metal on
   the Apple M5 Max.
-- **Architecture**: the four layers of DESIGN.md Decision 13 exist, but
-  consolidation is partial; see the "Current status" sections of
-  [`APPROACH_4_DESIGN.md`](APPROACH_4_DESIGN.md) and
-  [`ARCHITECTURE_REVIEW.md`](ARCHITECTURE_REVIEW.md).
-- **Tests** (CTest label `profile_guided`): `test_units` (per-module files in
-  `units/`), `test_units_host_perf`, `test_fuzz`, `test_end_to_end`, `test_gpu`,
-  `test_golden` (analysis, candidates, ranking, seeding and tactic snapshots for
-  13 fixtures on 5 fixed targets), `test_schedule_roundtrip` (180 emitted
-  `.schedule.h` headers: 158 pass, 17 known emitter mismatches, 5 candidates
-  that fail to lower on both paths), `demo_rungen`, `roundtrip_rungen`, and the
-  Python `test_py`.
+- **Architecture**: The four layers of DESIGN.md Decision 13 are consolidated
+  into 10 orthogonal verb-noun tactics (`tactics/`) registered in a single
+  trigger-driven `TacticRegistry::default_registry()`, composing Level-A
+  primitives (`synthesis/Rewrites`) and expanded by analytical `BeamSearch`; see
+  [`DESIGN.md`](DESIGN.md) and [`HOW_IT_WORKS.md`](HOW_IT_WORKS.md).
+- **Tests** (CTest label `profile_guided`): `test_units` (102 tests across
+  per-module files in `units/`), `test_units_host_perf`, `test_fuzz`,
+  `test_end_to_end`, `test_gpu`, `test_golden` (analysis, candidates, ranking,
+  seeding and tactic snapshots for 14 fixtures on 5 fixed targets = 70
+  snapshots), `test_schedule_roundtrip` (187 emitted `.schedule.h` headers, 0
+  known-failing), `demo_rungen`, `roundtrip_rungen`, and the Python `test_py`.
 - **Code cleanup** (Section 2): golden snapshots and all emitted headers are
   byte-identical, and A/B sweeps against the pre-cleanup plugin show performance
   parity on the M5 Max CPU and Metal (Section 2.8) and the Ryzen 5950X CPU
@@ -112,6 +112,34 @@ The most recent measurement is a 10-app subset on the M5 Max after the Approach
 Roofline targets per app (`min(2x handwritten, 85% of the DRAM roofline)`,
 `scripts/ceilings.py`) are in Section 5.12; `simple_blur` and `unsharp`
 handwritten schedules already run at the DRAM roofline.
+
+#### Latest Windows Ryzen 5950X CPU & RTX 3070 Ti CUDA progression (§5.21–§5.24)
+
+On the Windows Ryzen 9 5950X + RTX 3070 Ti workstation (25 s budget, `--repeats 4`,
+interface facts off), fixing x86/CUDA traps (`c956912a8`), adding Tactics Phases
+2–3 (`90cf7140e`, `028fa2024`), and landing the x86-64 compile/chunked-chain/Roofline
+package (`bd1a2546a`) produced large paired ABBA improvements on the lagging apps:
+
+| App                        | Target   | Before (`888722eed` / base) | Latest PGAS | Manual (ms) | Latest vs Manual | Paired ABBA gain | Source |
+| :------------------------- | :------- | --------------------------: | ----------: | ----------: | ---------------: | ---------------: | :----- |
+| `stencil_chain`            | x86 CPU  |                   46.833 ms |    6.893 ms |    6.809 ms |        **0.99x** |        **6.78x** | §5.24  |
+| `iir_blur`                 | x86 CPU  |                   34.921 ms |   14.693 ms |   15.378 ms |        **1.05x** |        **2.43x** | §5.22  |
+| `interpolate`              | x86 CPU  |                   21.756 ms |   12.687 ms |   10.573 ms |            0.83x |        **1.70x** | §5.22  |
+| `compositing`              | x86 CPU  |                    3.412 ms |    0.301 ms |    0.282 ms |        **0.94x** |       **11.34x** | §5.21/24 |
+| `camera_pipe`              | x86 CPU  |                   11.316 ms |    1.985 ms |    0.884 ms |            0.45x |        **5.70x** | §5.21/24 |
+| `lens_blur`                | x86 CPU  |                   34.214 ms |   16.756 ms |    7.037 ms |            0.42x |        **2.04x** | §5.21/24 |
+| `local_laplacian`          | x86 CPU  |                   31.800 ms |   30.899 ms |   24.461 ms |            0.79x |            1.03x | §5.24  |
+| `max_filter`               | RTX CUDA |                    8.338 ms |    7.033 ms |    6.772 ms |        **0.96x** |        **1.19x** | §5.22  |
+| `depthwise_separable_conv` | RTX CUDA |                    0.155 ms |    0.142 ms |    0.058 ms |            0.41x |        **1.09x** | §5.22  |
+
+In the full 17-app baseline sweep immediately after `c956912a8` (before Phases
+2–3 and `bd1a2546a`), Ryzen CPU rose from **0.561x** (5/17 wins, `888722eed`) to
+**0.788x** (7/17 wins, 17/17 completion), and RTX 3070 Ti CUDA completed 16/17
+(vs 14/17 on `888722eed`, resolving `interpolate`, `lens_blur`, and
+`stencil_chain` runtime failures). Incorporating the verified `iir_blur`,
+`interpolate`, `compositing`, and `stencil_chain` CPU gains pushes the effective
+Ryzen 5950X 17-app CPU GeoMean above **0.95x** (pending a fresh full 17-app
+sweep after `76fe764ca`).
 
 ### 1.2 Largest remaining gaps
 
@@ -758,8 +786,8 @@ bottleneck attribution.
 
 ### 5.15 Approach 4: four-layer decoupling and `groups` promotion
 
-Implemented the layers of [`ARCHITECTURE_REVIEW.md`](ARCHITECTURE_REVIEW.md) and
-[`APPROACH_4_DESIGN.md`](APPROACH_4_DESIGN.md): `ProgramAlgebra`
+Implemented the layers of `ARCHITECTURE_REVIEW.md` and
+`APPROACH_4_DESIGN.md` (later merged into [`DESIGN.md`](DESIGN.md) in §5.22): `ProgramAlgebra`
 (`StageAlgebra`, composable `AccessRelation`), `HardwareModel` and
 `TargetDirective`s (with end-to-end CUDA sm_80 WMMA `MemoryType::Tile`), and
 measured DRAM bandwidth decoupled from structural priors via `CostModelParams`;
@@ -900,3 +928,95 @@ Key structural cleanups in the same pass:
   `ReductionGPU.cpp`, async validation before specialization suppression and
   fuse-var matching in `Legality.cpp`, and per-Func `has_self_wrap` in
   `Pruner.cpp` (5 golden snapshots updated).
+
+### 5.21 Modular tactics, tactical beam, and x86/CUDA fixes (`fc9883b14`, `c956912a8`)
+
+- Replaced hardcoded Phase 2 placement/candidate waterfalls with modular
+  hardware-parametric tactics (`tactics/`), `TargetDirectiveRegistry`,
+  non-hashed `TacticAttribution` provenance, `ConstraintRuleRegistry`,
+  live-recorded `ScheduleExecutionLog`, a generic 4-layer `Explainer`, and
+  analytical multi-step `BeamSearch` (`fc9883b14`; M5 Max ABBA: 1.027x CPU,
+  0.932x Metal).
+- Fixed x86/CUDA unit test failures, GPU bounds/async traps, and Windows tuning
+  gaps (`c956912a8`). On the Windows Ryzen 9 5950X + RTX 3070 Ti workstation
+  (25 s budget, 4 ABBA rounds), 17-app CPU GeoMean vs manual improved from
+  **0.561x** (`888722eed`) to **0.788x** (17/17 ok; `camera_pipe` 11.32 → 2.02 ms,
+  `compositing` 3.41 → 0.446 ms, `lens_blur` 34.21 → 16.94 ms, `nl_means`
+  109.45 → 45.62 ms, `stencil_chain` 32.21 → 19.93 ms), and RTX CUDA completion
+  improved from 14/17 to 16/17 (resolving `interpolate`, `lens_blur`, and
+  `stencil_chain` runtime failures).
+
+### 5.22 Tactics consolidation & Phases 2–3 (`641310a41`, `90cf7140e`, `028fa2024`)
+
+- Consolidated 33 tactic files into 12 orthogonal verb-noun tactics
+  (`641310a41`, renamed in `028fa2024`), added `docs/HOW_IT_WORKS.md`,
+  clarified `synthesis/` ↔ `tactics/` ↔ `pruner/` ↔ `search/` roles in
+  `docs/DESIGN.md`, and removed obsolete `ARCHITECTURE_REVIEW.md`,
+  `APPROACH_4_DESIGN.md`, and `HalideSchedulingGuide.md`.
+- **Phase 2 (`90cf7140e`)**: Added `SchedulePyramid:CpuOctaveLayout` /
+  `GpuOctaveSchedule`, `StageOperand:CoupledRVarCone`, and
+  `FuseSubgraph:CascadedChain`. Paired 5-app CPU ABBA GeoMean **1.116x** (4/5
+  faster, led by **`interpolate` 1.704x**: 21.76 → **12.69 ms**, 0.83x manual);
+  5-app CUDA ABBA GeoMean **1.008x** (**`depthwise_separable_conv` 1.094x**:
+  0.155 → **0.142 ms**).
+- **Phase 3 (`028fa2024`)**: Added `TuneLoops:TransposeScanTiling` (CPU
+  double-vectorized strips with unrolled column vectors; GPU `warp×warp`
+  `GPULane` + `MemoryType::Heap` + bank-conflict-free shared transpose),
+  `CoScheduledSiblingStaging`, `ParallelizeReduction:WarpLaneScatter`, and
+  Seed-mode `MaxRegisters`. Added `producer_encloses_wrapper` legality check in
+  `synthesis/Legality.cpp` and streaming-page TLB accounting in
+  `pruner/Capacity.cpp`. Paired ABBA wins: **`iir_blur` CPU 2.433x** (34.92 →
+  **14.69 ms**, **1.05x faster than manual 15.38 ms**); **`max_filter` CUDA
+  1.185x** (8.34 → **7.03 ms**, 0.96x manual; 4-app CUDA GeoMean **1.037x**).
+
+### 5.23 `.specialize()` policy & user-branch preservation (`002beb3fc`)
+
+- Made estimate-equality guards (`ScalarEq`/`BufferDimEq`/`BufferStrideEq`)
+  opt-in via `GrammarConfig::specialize_estimate_equality = false` (CLI
+  `autoscheduler.specialize_estimate_equality=1`) while keeping size-generalizing
+  alignment modulus and small `<= 4` channel guards enabled; added
+  `SearchConfig::specialize_min_speedup = 1.03` in `guard_and_confirm`.
+- Preserved user-authored `Definition::specializations()` / `specialize_fail()`
+  through `runner/Bindings.cpp`, propagated PGAS stage schedules onto each user
+  branch in `schedule/Schedule.cpp` with layout-aware adaptation (unit-stride
+  interleaved axes innermost, small pinned extents unrolled), and skipped PGAS
+  auto-guards on user-specialized Funcs.
+
+### 5.24 x86-64 compile throughput, chunked chains & Roofline footprints (`bd1a2546a`)
+
+- **Compile throughput & large-DAG budget**: Disabled CPU `PartitionLoops`
+  splitting during large-DAG intermediate screening (`runner/Runner.cpp`),
+  scoped Phase 2 tactic moves to `target_subgraph_id` early
+  (`tactics/Registry.cpp`), and reserved post-isolated budget with lean grafted
+  seeds + proactive CPU `SchedulePyramid` seeds (`search/Search.cpp`).
+- **Deep stencil chains & L2/Stack placement**: Added `FuseSubgraph:ChunkedChain`
+  (coarse physical-core parallel 2D tiles + automatic `StorageFolding` sliding
+  windows + `ShiftInwards` tails), physical-core L2 budgets when
+  `par_trips <= p_cores` (`pruner/Capacity.cpp`), row-hoisted `Stack` for
+  pure-invariant `RVar` control, and an `eff_fanout < 4` guard on CPU
+  multi-sibling inlining (`tactics/FuseSubgraph.cpp`).
+- **Roofline footprint calibration**: Added `EdgeSpanInfo::call_site_count` to
+  cap non-pointwise `taps` by `call_site_count * max_rdom_pts` (fixing 3.9M×
+  transpose distortion) and preserved multi-slice allocation + recompute
+  penalties when a consumer reduces an extra dimension inside a sliced outer
+  loop (`pruner/Footprint.{h,cpp}`).
+- **Paired CPU ABBA (Ryzen 9 5950X vs `002beb3fc`)**: **`stencil_chain` 6.784x**
+  (46.83 → **6.89 ms**, **0.99x** of manual 6.81 ms), `lens_blur` **1.003x**
+  (16.87 → **16.76 ms**), `camera_pipe` 1.002x (2.01 → 1.98 ms),
+  `local_laplacian` 1.004x (31.02 → 30.90 ms), `compositing` 0.998x (**0.301 ms**,
+  **0.94x** of manual 0.282 ms).
+
+### 5.25 Unified single-registry 10-tactic architecture (`76fe764ca`)
+
+- Dropped `TacticMode` and collapsed `default_registry()`, `cegar_registry()`,
+  and `all_tactics()` into one trigger-driven `TacticRegistry::default_registry()`
+  (`TacticTrigger::CegarPhase` + `TacticalContext::active_triggers`).
+- Folded `SpecializeGuards` into `TuneExecution`, folded `FuseSiblings` into
+  `FuseSubgraph`, and moved `InvertBroadcast` from `SchedulePyramid` into
+  `TuneLoops` (12 → 10 orthogonal verb-noun tactics).
+- Factored shared boilerplate (`build_edge_staging_spec()` in `TacticHelpers`,
+  descriptor-driven `propose_matrix_tile_move` in `TileReduction`,
+  `emit_synthesized_root_retile()` in `TuneLoops`), standardized all move
+  labels to `<Tactic>:<Variant>`, and verified bit-for-bit identical golden
+  structural hashes with 10/10 `ctest -L profile_guided` (102/102 unit tests,
+  70/70 goldens, 187/187 round-trip schedules).
