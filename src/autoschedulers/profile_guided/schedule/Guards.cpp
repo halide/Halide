@@ -78,7 +78,7 @@ void synthesize_fast_path_guards(ScheduleTree &tree,
             break;
         }
         if (!arg.is_buffer()) {
-            if (!hot_scalar_params.count(arg.name) ||
+            if (!gtune.specialize_estimate_equality || !hot_scalar_params.count(arg.name) ||
                 !arg.argument_estimates.scalar_estimate.defined()) {
                 continue;
             }
@@ -92,9 +92,9 @@ void synthesize_fast_path_guards(ScheduleTree &tree,
         }
 
         const auto &b_ests = arg.argument_estimates.buffer_estimates;
-        // Guard small filter/stencil/channel input dimensions (`extent <= 16`) referenced by RDoms
-        // or divisors, and collapse `dim(1).stride == 1` whenever `dim(0).extent == 1` (including
-        // when `dim(0).extent` appears as a channel-multiplier divisor `d / dim(0).extent`).
+        // Size-generalizing divisibility guards (`extent % 16 == 0`) are always eligible for
+        // structural buffer dims. Exact estimate-equality guards (`extent <= 16`) and their
+        // coupled `stride_1 == 1` guard are opt-in via `specialize_estimate_equality`.
         bool dim0_unit_guarded = false;
         for (size_t d = 0; d < b_ests.size() && shared_param_guards.size() < max_param_guards; ++d) {
             auto bm = b_ests[d].min.defined() ? as_const_int(simplify(b_ests[d].min)) : std::optional<int64_t>(0);
@@ -103,7 +103,8 @@ void synthesize_fast_path_guards(ScheduleTree &tree,
                 continue;
             }
             const bool is_hot_small =
-                (*be <= 16 && hot_buffer_dims.count({arg.name, static_cast<int>(d)}) > 0);
+                (gtune.specialize_estimate_equality && *be <= 16 &&
+                 hot_buffer_dims.count({arg.name, static_cast<int>(d)}) > 0);
             if (is_hot_small) {
                 // When `dim(0).extent` is a small channel-multiplier divisor (`<= 2`), guard the
                 // unit-multiplier fast path (`extent == 1`) that collapses `d / CM -> d` and `stride_1 == 1`.
@@ -136,7 +137,8 @@ void synthesize_fast_path_guards(ScheduleTree &tree,
         for (size_t i = 0; i < tree.funcs.size() && i < dag.nodes.size(); ++i) {
             FuncScheduleSpec &fs = tree.funcs[i];
             const FuncNode &fn = dag.nodes[i];
-            if (!fn.is_output || fn.is_extern || !fs.compute_with_func.empty()) {
+            if (!fn.is_output || fn.is_extern || fn.has_user_specializations ||
+                !fs.compute_with_func.empty()) {
                 continue;
             }
             fs.param_guards = shared_param_guards;
@@ -148,7 +150,8 @@ void apply_synthesized_guards_to_func(Pipeline &pipeline,
                                       Func &f,
                                       const FuncScheduleSpec &spec,
                                       bool is_output) {
-    if (!has_applicable_guards(spec, is_output, f.is_extern())) {
+    if (!has_applicable_guards(spec, is_output, f.is_extern()) ||
+        (f.function().has_pure_definition() && !f.function().definition().specializations().empty())) {
         return;
     }
 

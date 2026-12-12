@@ -4,6 +4,7 @@
 
 #include "Config.h"
 #include "analysis/ProxyTrace.h"
+#include "runner/Bindings.h"
 #include "schedule/Emitter.h"
 #include "schedule/Explainer.h"
 #include "schedule/Guards.h"
@@ -178,7 +179,9 @@ PGAS_TEST(self_wrap_scatter_histogram_virtual_node_roundtrip) {
     Pipeline p = build_guard_pipe();
     FuncGraphInfo dag = analyze_func_graph(p, host_t, cpu_hw);
     ScheduleTree tree = generate_baseline_schedule(dag, host_t, cpu_hw);
-    synthesize_fast_path_guards(tree, dag, GrammarConfig{});
+    GrammarConfig guard_cfg;
+    guard_cfg.specialize_estimate_equality = true;
+    synthesize_fast_path_guards(tree, dag, guard_cfg);
     const FuncScheduleSpec *out_sp = tree.find_func(p.outputs()[0].name());
     PGAS_CHECK(out_sp != nullptr && !out_sp->param_guards.empty());
 
@@ -506,6 +509,147 @@ PGAS_TEST(schedule_execution_log_records_live_lowering_for_emitter) {
     const std::string src = emit_schedule_source(tree, dag, host_t, "// exec_log", &exec_log);
     PGAS_CHECK(contains(src, ".compute_at("));
     PGAS_CHECK(contains(src, ".hoist_storage("));
+    return true;
+}
+
+PGAS_TEST(specialize_policy_opt_in_and_user_branches_preserved) {
+    const Target host_t = get_host_target();
+    const HardwareProfile hw = HardwareProfile::probe_for_target(host_t, /*allow_host_probe=*/false);
+
+    // 1. Default policy emits size-generalizing modulus guards (`% 16 == 0`) without exact
+    //    estimate-equality guards (`ScalarEq` / `BufferDimEq`); opt-in enables both.
+    {
+        Var x("x"), y("y");
+        Param<int> radius("sp_radius");
+        radius.set_estimate(5);
+        ImageParam in(Float(32), 3, "sp_in");
+        in.set_estimates({{0, 64}, {0, 64}, {0, 64}});
+        ImageParam filt(Float(32), 1, "sp_filt");
+        filt.set_estimates({{0, 7}});
+        RDom r(0, in.dim(2).extent(), 0, filt.dim(0).extent(), "sp_r");
+        Func out("sp_out");
+        out(x, y) = 0.0f;
+        out(x, y) += in(x, y, r.x) * filt(r.y) * cast<float>(x / max(1, radius));
+        out.set_estimates({{0, 64}, {0, 64}});
+        Pipeline pipe(out);
+
+        FuncGraphInfo dag = analyze_func_graph(pipe, host_t, hw);
+        ScheduleTree base = safe_root_schedule(dag, host_t, hw);
+
+        GrammarConfig def_cfg;
+        PGAS_CHECK(!def_cfg.specialize_estimate_equality);
+        ScheduleTree guarded_def = base;
+        synthesize_fast_path_guards(guarded_def, dag, def_cfg);
+        const FuncScheduleSpec *os_def = guarded_def.find_func(out.name());
+        PGAS_CHECK(os_def != nullptr);
+        bool def_has_mod = false;
+        bool def_has_eq = false;
+        for (const ParamGuardSpec &pg : os_def->param_guards) {
+            if (pg.kind == ParamGuardKind::BufferModulus) {
+                def_has_mod = true;
+            }
+            if (pg.kind == ParamGuardKind::ScalarEq || pg.kind == ParamGuardKind::BufferDimEq) {
+                def_has_eq = true;
+            }
+        }
+        PGAS_CHECK(def_has_mod);
+        PGAS_CHECK(!def_has_eq);
+
+        AutoschedulerParams ap("ProfileGuided", {{"specialize_estimate_equality", "1"}});
+        Options opt = Options::parse(ap);
+        PGAS_CHECK(opt.tuning.grammar.specialize_estimate_equality);
+        ScheduleTree guarded_opt = base;
+        synthesize_fast_path_guards(guarded_opt, dag, opt.tuning.grammar);
+        const FuncScheduleSpec *os_opt = guarded_opt.find_func(out.name());
+        PGAS_CHECK(os_opt != nullptr);
+        bool opt_has_scalar_eq = false;
+        bool opt_has_buf_dim_eq = false;
+        for (const ParamGuardSpec &pg : os_opt->param_guards) {
+            if (pg.kind == ParamGuardKind::ScalarEq) {
+                opt_has_scalar_eq = true;
+            }
+            if (pg.kind == ParamGuardKind::BufferDimEq) {
+                opt_has_buf_dim_eq = true;
+            }
+        }
+        PGAS_CHECK(opt_has_scalar_eq && opt_has_buf_dim_eq);
+    }
+
+    // 2. User-authored `.specialize(cond)` and `.specialize_fail(msg)` survive reset/clone,
+    //    prevent PGAS from stacking auto guards on top, adapt interleaved strides, and execute cleanly.
+    {
+        Var x("x"), y("y"), c("c");
+        ImageParam in(Float(32), 3, "usp_in");
+        in.dim(0).set_stride(Expr());
+        in.set_estimates({{0, 64}, {0, 32}, {0, 4}});
+        Func mid("usp_mid"), out("usp_out");
+        mid(x, y, c) = in(x, y, c) * 2.0f;
+        out(x, y, c) = mid(x, y, c) + 1.0f;
+        out.output_buffer().dim(0).set_stride(Expr());
+        out.set_estimates({{0, 64}, {0, 32}, {0, 4}});
+
+        out.specialize(in.dim(2).stride() == 1 && out.output_buffer().dim(2).stride() == 1 &&
+                       out.output_buffer().dim(2).extent() == 4);
+        out.specialize(in.dim(0).stride() == 1 && out.output_buffer().dim(0).stride() == 1);
+        out.specialize_fail("unsupported layout");
+
+        Pipeline orig_pipe(out);
+        FuncGraphInfo dag = analyze_func_graph(orig_pipe, host_t, hw);
+        const FuncNode *on = dag.find_node(out.name());
+        PGAS_CHECK(on != nullptr && on->has_user_specializations);
+
+        Pipeline cloned = clone_unscheduled_pipeline(orig_pipe);
+        Func cloned_out = cloned.outputs()[0];
+        PGAS_CHECK(cloned_out.function().definition().specializations().size() == 3);
+        PGAS_CHECK(cloned_out.function().definition().specializations()[2].failure_message ==
+                   "unsupported layout");
+
+        ScheduleTree tree = safe_root_schedule(dag, host_t, hw);
+        FuncScheduleSpec *os = tree.find_func(out.name());
+        PGAS_CHECK(os != nullptr && os->specializations.empty());
+        GrammarConfig opt_cfg;
+        opt_cfg.specialize_estimate_equality = true;
+        synthesize_fast_path_guards(tree, dag, opt_cfg);
+        PGAS_CHECK(os->param_guards.empty());
+
+        StageScheduleSpec planar_st;
+        planar_st.stage_index = 0;
+        planar_st.splits.push_back({"x", "pg_xo", "pg_xi", 8, TailStrategy::GuardWithIf, false});
+        planar_st.reorder_vars = {"pg_xi", "pg_xo", "y", "c"};
+        planar_st.bindings = {{"pg_xi", LoopAnnotation::Vectorize, false},
+                              {"y", LoopAnnotation::Parallel, false}};
+        os->stages = {planar_st};
+
+        tree.apply_to_pipeline(cloned, host_t);
+        const auto &specs = cloned_out.function().definition().specializations();
+        PGAS_CHECK(specs.size() == 3);
+        PGAS_CHECK(specs[0].definition.schedule().touched());
+        PGAS_CHECK(specs[1].definition.schedule().touched());
+        PGAS_CHECK(specs[2].failure_message == "unsupported layout");
+        // Interleaved branch (`stride.2 == 1 && extent.2 == 4`) puts `c` innermost and unrolled,
+        // while the planar branch keeps `pg_xi` innermost and vectorized.
+        const auto &interleaved_dims = specs[0].definition.schedule().dims();
+        PGAS_CHECK(!interleaved_dims.empty() && interleaved_dims[0].var == "c" &&
+                   interleaved_dims[0].for_type == Halide::Internal::ForType::Unrolled);
+        const auto &planar_dims = specs[1].definition.schedule().dims();
+        PGAS_CHECK(!planar_dims.empty() && planar_dims[0].var.find("pg_xi") != std::string::npos &&
+                   planar_dims[0].for_type == Halide::Internal::ForType::Vectorized);
+
+        // Execute both interleaved and planar buffers through the scheduled pipeline.
+        Buffer<float> in_planar(64, 32, 4);
+        in_planar.fill(3.0f);
+        Buffer<float> out_planar(64, 32, 4);
+        in.set(in_planar);
+        cloned.realize(out_planar, host_t);
+        PGAS_CHECK(std::abs(out_planar(10, 5, 2) - 7.0f) < 1e-5f);
+
+        Buffer<float> in_interleaved = Buffer<float>::make_interleaved(64, 32, 4);
+        in_interleaved.fill(4.0f);
+        Buffer<float> out_interleaved = Buffer<float>::make_interleaved(64, 32, 4);
+        in.set(in_interleaved);
+        cloned.realize(out_interleaved, host_t);
+        PGAS_CHECK(std::abs(out_interleaved(10, 5, 2) - 9.0f) < 1e-5f);
+    }
     return true;
 }
 

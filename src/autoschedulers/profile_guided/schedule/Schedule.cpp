@@ -1082,6 +1082,118 @@ void apply_stage_reshaping_and_bindings(Stage &stage,
 }
 
 // Applies Pass 2 placement (`compute_inline`, `compute_root`, `compute_at`, `store_at`, `hoist_storage`).
+// Adapts a stage schedule for a user-authored `.specialize(cond)` branch: when `cond` asserts a
+// unit-stride non-0 axis (e.g. interleaved channels `stride.2 == 1`) on CPU and that pure `Var`
+// is unsplit, unfused, unanchored, and serial, moves it innermost (and unrolls it if `cond` also
+// pins a small constant extent `<= 8`).
+StageScheduleSpec adapt_stage_for_user_specialization(const Func &f,
+                                                      const StageScheduleSpec &base_st,
+                                                      const Expr &condition,
+                                                      const std::set<std::string> &anchored_vars,
+                                                      const Target &target) {
+    StageScheduleSpec out = base_st;
+    if (target.has_gpu_feature() || !condition.defined() || base_st.stage_index != 0) {
+        return out;
+    }
+    int unit_stride_dim = -1;
+    std::map<int, int64_t> pinned_extents;
+    auto check_eq = [&](const Expr &lhs, const Expr &rhs) {
+        const Variable *v = lhs.as<Variable>();
+        const auto val = as_const_int(rhs);
+        if (!v || !val) {
+            return;
+        }
+        const size_t s_pos = v->name.rfind(".stride.");
+        if (s_pos != std::string::npos && *val == 1) {
+            const int d = std::atoi(v->name.c_str() + s_pos + 8);
+            if (d >= 1) {
+                unit_stride_dim = d;
+            }
+        }
+        const size_t e_pos = v->name.rfind(".extent.");
+        if (e_pos != std::string::npos && *val >= 1) {
+            const int d = std::atoi(v->name.c_str() + e_pos + 8);
+            if (d >= 0) {
+                pinned_extents[d] = *val;
+            }
+        }
+    };
+    visit_with(condition, [&](auto *self, const EQ *op) {
+        check_eq(op->a, op->b);
+        check_eq(op->b, op->a);
+        self->visit_base(op);
+    });
+
+    const std::vector<std::string> &pure_args = f.function().args();
+    if (unit_stride_dim < 1 || static_cast<size_t>(unit_stride_dim) >= pure_args.size()) {
+        return out;
+    }
+    const std::string &dim_var = pure_args[static_cast<size_t>(unit_stride_dim)];
+    if (anchored_vars.count(dim_var) > 0) {
+        return out;
+    }
+    for (const SplitDirective &sp : out.splits) {
+        if (sp.old_var == dim_var || sp.outer_var == dim_var || sp.inner_var == dim_var) {
+            return out;
+        }
+    }
+    for (const FuseDirective &fu : out.fuses) {
+        if (fu.var1 == dim_var || fu.var2 == dim_var || fu.fused_var == dim_var) {
+            return out;
+        }
+    }
+    bool already_unrolled = false;
+    for (const LoopBinding &lb : out.bindings) {
+        if (lb.var == dim_var) {
+            if (lb.annotation == LoopAnnotation::Unroll) {
+                already_unrolled = true;
+            } else if (lb.annotation != LoopAnnotation::Serial) {
+                return out;
+            }
+        }
+    }
+    auto it = std::find(out.reorder_vars.begin(), out.reorder_vars.end(), dim_var);
+    if (it != out.reorder_vars.end() && it != out.reorder_vars.begin()) {
+        out.reorder_vars.erase(it);
+        out.reorder_vars.insert(out.reorder_vars.begin(), dim_var);
+        auto eit = pinned_extents.find(unit_stride_dim);
+        if (!already_unrolled && eit != pinned_extents.end() && eit->second >= 2 && eit->second <= 8) {
+            out.bindings.push_back(LoopBinding{dim_var, LoopAnnotation::Unroll, false});
+        }
+    }
+    return out;
+}
+
+// Recursively propagates `st` onto any pre-existing user-authored `.specialize(cond)` branches
+// attached to `def` (preserving `.specialize_fail()` branches untouched).
+void apply_stage_to_user_specializations(Func &f,
+                                         Stage &parent_stage,
+                                         const Definition &def,
+                                         const FuncScheduleSpec &spec,
+                                         const StageScheduleSpec &st,
+                                         const std::set<std::string> &anchored_vars,
+                                         const std::map<std::string, Func> &name_to_func,
+                                         const std::map<std::string, PlacementKind> &name_to_placement,
+                                         const Target &target) {
+    if (!def.defined() || def.specializations().empty()) {
+        return;
+    }
+    const std::vector<Specialization> specs = def.specializations();
+    for (const Specialization &sp : specs) {
+        if (!sp.failure_message.empty() || !sp.condition.defined()) {
+            continue;
+        }
+        Stage branch = parent_stage.specialize(sp.condition);
+        const StageScheduleSpec branch_st =
+            adapt_stage_for_user_specialization(f, st, sp.condition, anchored_vars, target);
+        apply_stage_reshaping_and_bindings(
+            branch, spec, branch_st, name_to_func, name_to_placement, target);
+        apply_stage_to_user_specializations(
+            f, branch, sp.definition, spec, branch_st, anchored_vars,
+            name_to_func, name_to_placement, target);
+    }
+}
+
 void apply_func_placement_directives(Func &f,
                                      const FuncScheduleSpec &spec,
                                      bool is_output,
@@ -1639,12 +1751,29 @@ void ScheduleTree::apply_to_pipeline(Pipeline &pipeline,
                 continue;
             }
             Stage stage = (st.stage_index == 0) ? Stage(f) : f.update(st.stage_index - 1);
+            const Definition &stage_def =
+                (st.stage_index == 0) ? f.function().definition() : f.function().update(st.stage_index - 1);
+            const bool has_user_specs = stage_def.defined() && !stage_def.specializations().empty();
             apply_stage_rfactor_directive(f, stage, spec, st, is_output, target, rfactor_handles[idx]);
             if (exec_log != nullptr && st.rfactor.enabled && st.stage_index >= 1) {
                 exec_log->record(spec.func_name, st.stage_index, "rfactor",
                                  st.rfactor.rvar_name + "," + std::to_string(st.rfactor.factor));
             }
             apply_stage_reshaping_and_bindings(stage, spec, st, name_to_func, name_to_placement, target);
+            if (has_user_specs) {
+                std::set<std::string> anchored_vars;
+                for (const FuncScheduleSpec &other : funcs) {
+                    if (other.compute_at_func == spec.func_name && !other.compute_at_var.empty()) {
+                        anchored_vars.insert(other.compute_at_var);
+                    }
+                    if (other.store_at_func == spec.func_name && !other.store_at_var.empty()) {
+                        anchored_vars.insert(other.store_at_var);
+                    }
+                }
+                apply_stage_to_user_specializations(
+                    f, stage, stage_def, spec, st, anchored_vars,
+                    name_to_func, name_to_placement, target);
+            }
             if (exec_log != nullptr) {
                 for (const SplitDirective &sp : st.splits) {
                     exec_log->record(spec.func_name, st.stage_index, "split",

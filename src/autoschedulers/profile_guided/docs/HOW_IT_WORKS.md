@@ -163,7 +163,14 @@ While budget remains, `run_bottleneck_cegar` runs iterative refinement:
 1. **Fast-path guard confirmation (`guard_and_confirm`)**: Synthesizes runtime
    `.specialize(cond)` fast paths (keeping the general fallback intact) via
    `schedule/Guards`, times the guarded vs. unguarded winner head-to-head, and
-   keeps the faster one.
+   keeps the guarded tree only when it clears `specialize_min_speedup` (default
+   ≥ 3%). By default PGAS emits only size-generalizing guards (alignment
+   modulus `% 16 == 0` and small `<= 4` output channels); exact estimate
+   equality guards (`ScalarEq`/`BufferDimEq`) are opt-in via
+   `specialize_estimate_equality=1`. Any user-authored `.specialize()` /
+   `.specialize_fail()` branches declared on a `Func` are preserved and
+   scheduled automatically (with layout-aware loop ordering for unit-stride
+   interleaved branches).
 2. **Equivalence check (`Verifier`)**: Optionally compares the winning schedule
    against a reference schedule on synthetic inputs to verify numerical
    equivalence.

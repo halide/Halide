@@ -115,6 +115,7 @@ struct FuncNode {
     bool is_wrapper = false;
     bool can_be_inlined = false;
     bool has_explicit_bounds_or_estimates = false;
+    bool has_user_specializations = false;
     bool is_pure_undef = false;
     std::vector<std::string> pure_args;
     int num_tuple_elements = 1;

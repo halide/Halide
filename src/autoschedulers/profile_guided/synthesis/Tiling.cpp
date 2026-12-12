@@ -36,8 +36,8 @@ void populate_output_specializations(FuncScheduleSpec &spec,
                                      const FuncNode &node,
                                      const GrammarConfig &gtune) {
     spec.specializations.clear();
-    if (!node.is_output || is_extern_func(node) || !spec.compute_with_func.empty() ||
-        gtune.specialize_max_const_extent <= 0) {
+    if (!node.is_output || is_extern_func(node) || node.has_user_specializations ||
+        !spec.compute_with_func.empty() || gtune.specialize_max_const_extent <= 0) {
         return;
     }
     for (size_t d = 0; d < node.root_bounds.size(); ++d) {

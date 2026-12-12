@@ -678,6 +678,11 @@ void initialize_topological_nodes(const std::vector<std::string> &order,
         node.can_be_inlined = !node.is_output && !node.is_extern && fn.can_be_inlined();
         node.has_explicit_bounds_or_estimates =
             !fn.schedule().estimates().empty() || !fn.schedule().bounds().empty();
+        bool has_user_specs = fn.has_pure_definition() && !fn.definition().specializations().empty();
+        for (int u = 0; !has_user_specs && u < static_cast<int>(fn.updates().size()); ++u) {
+            has_user_specs = !fn.update(u).specializations().empty();
+        }
+        node.has_user_specializations = has_user_specs;
         node.pure_args = fn.args();
         if (fn.has_pure_definition() && !fn.values().empty()) {
             bool all_undef = true;

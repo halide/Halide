@@ -1317,7 +1317,8 @@ void guard_and_confirm(const SearchInputs &in, SearchState &st) {
                           st.timer.remaining_sec(), confirm_opts);
         const bool emitted_ok = confirm[0].succeeded && confirm[0].wall_time_ns > 0.0;
         const bool measured_ok = confirm[1].succeeded && confirm[1].wall_time_ns > 0.0;
-        if (emitted_ok && (!measured_ok || confirm[0].wall_time_ns <= confirm[1].wall_time_ns)) {
+        const double min_speedup = (std::max)(1.0, in.options.tuning.search.specialize_min_speedup);
+        if (emitted_ok && (!measured_ok || confirm[0].wall_time_ns * min_speedup <= confirm[1].wall_time_ns)) {
             st.best_tree = emitted;
             st.best_score_ns = confirm[0].wall_time_ns;
         } else if (measured_ok) {

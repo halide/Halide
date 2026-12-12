@@ -174,6 +174,7 @@ struct GrammarConfig {
 
     // Specialization, multi-consumer cone splitting, coprime padding & edge staging bounds
     int specialize_max_const_extent = 4;
+    bool specialize_estimate_equality = false;
     int max_param_guards = 6;
     int max_explicit_fold_rows = 128;
     uint64_t large_gpu_table_inline_bytes = 67108864ULL;
@@ -297,6 +298,7 @@ struct SearchConfig {
     double phase4_reserve_fraction = 0.25;
     double phase4_reserve_min_sec = 3.5;
     double phase4_reserve_max_fraction = 0.35;
+    double specialize_min_speedup = 1.03;
     int small_dag_screen_cap = 12;
     int screen_cap = 8;
     int isolated_candidates_per_subgraph = 6;

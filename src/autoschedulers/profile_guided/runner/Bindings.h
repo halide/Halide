@@ -53,9 +53,9 @@ inline void quiet_jit_print(JITUserContext *, const char *) {
 Pipeline clone_unscheduled_pipeline(const Pipeline &src);
 
 // Resets mutable FuncSchedule/StageSchedule state in-place on `pipeline` while preserving
-// `bounds()`, `estimates()`, `requirements()`, and `jit_externs()`. Used before re-applying
-// a refined/partial winning `ScheduleTree` to an already-scheduled `Pipeline`.
-void reset_pipeline_schedules_in_place(Pipeline &pipeline);
+// `bounds()`, `estimates()`, `requirements()`, `jit_externs()`, and (by default) any
+// user-declared `Definition::specializations()` / `specialize_fail()` branches.
+void reset_pipeline_schedules_in_place(Pipeline &pipeline, bool preserve_specializations = true);
 
 // Allocates output buffers for the pipeline (either downscaled pyramid-safe proxy extents or
 // full estimated/input_spec extents), binds scalar parameters, runs infer_input_bounds to size

@@ -362,11 +362,22 @@ Buffer<> allocate_shaped_buffer(Type t,
     return buf;
 }
 
-void reset_stage_schedule_to_default(const Function &fn, Definition &def, bool is_update) {
+void reset_stage_schedule_to_default(const Function &fn,
+                                     Definition &def,
+                                     bool is_update,
+                                     bool preserve_specializations) {
     if (!def.defined()) {
         return;
     }
-    def.specializations().clear();
+    if (!preserve_specializations) {
+        def.specializations().clear();
+    } else {
+        for (Specialization &sp : def.specializations()) {
+            if (sp.failure_message.empty() && sp.definition.defined()) {
+                reset_stage_schedule_to_default(fn, sp.definition, is_update, true);
+            }
+        }
+    }
     StageSchedule &ss = def.schedule();
     ss.splits().clear();
     ss.prefetches().clear();
@@ -408,7 +419,7 @@ void reset_stage_schedule_to_default(const Function &fn, Definition &def, bool i
 
 // Resets `fn`'s FuncSchedule and stage schedules to Halide defaults, computed and stored inline
 // or (`at_root`) at root.
-void reset_function_schedule(Function &fn, bool at_root) {
+void reset_function_schedule(Function &fn, bool at_root, bool preserve_specializations = true) {
     FuncSchedule &fs = fn.schedule();
     fs.store_level() = at_root ? LoopLevel::root() : LoopLevel::inlined();
     fs.compute_level() = at_root ? LoopLevel::root() : LoopLevel::inlined();
@@ -427,11 +438,13 @@ void reset_function_schedule(Function &fn, bool at_root) {
     fs.ring_buffer() = Expr();
 
     if (fn.has_pure_definition() || fn.has_extern_definition()) {
-        reset_stage_schedule_to_default(fn, fn.definition(), /*is_update=*/false);
+        reset_stage_schedule_to_default(fn, fn.definition(), /*is_update=*/false,
+                                        preserve_specializations);
     }
     const int num_updates = static_cast<int>(fn.updates().size());
     for (int u = 0; u < num_updates; ++u) {
-        reset_stage_schedule_to_default(fn, fn.update(u), /*is_update=*/true);
+        reset_stage_schedule_to_default(fn, fn.update(u), /*is_update=*/true,
+                                        preserve_specializations);
     }
 }
 
@@ -555,7 +568,7 @@ Pipeline clone_unscheduled_pipeline(const Pipeline &src) {
     return cloned;
 }
 
-void reset_pipeline_schedules_in_place(Pipeline &pipeline) {
+void reset_pipeline_schedules_in_place(Pipeline &pipeline, bool preserve_specializations) {
     if (!pipeline.defined()) {
         return;
     }
@@ -570,7 +583,8 @@ void reset_pipeline_schedules_in_place(Pipeline &pipeline) {
     std::map<std::string, Function> env = build_environment(out_funcs);
     for (auto &kv : env) {
         Function &fn = kv.second;
-        reset_function_schedule(fn, /*at_root=*/out_names.count(fn.name()) > 0);
+        reset_function_schedule(fn, /*at_root=*/out_names.count(fn.name()) > 0,
+                                preserve_specializations);
     }
 }
 

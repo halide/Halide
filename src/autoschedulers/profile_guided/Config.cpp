@@ -118,6 +118,7 @@ void visit(GrammarConfig &c, V &&v) {
     v("small_rvar_unroll_product_cap", c.small_rvar_unroll_product_cap, 1);
     v("max_unrolled_rvar_ast_ops", c.max_unrolled_rvar_ast_ops, 16);
     v("specialize_max_const_extent", c.specialize_max_const_extent, 0);
+    v("specialize_estimate_equality", c.specialize_estimate_equality);
     v("max_param_guards", c.max_param_guards, 0);
     v("max_explicit_fold_rows", c.max_explicit_fold_rows, 2);
     v("large_gpu_table_inline_bytes", c.large_gpu_table_inline_bytes, uint64_t{1024});
@@ -193,6 +194,7 @@ void visit(SearchConfig &c, V &&v) {
     v("phase4_reserve_fraction", c.phase4_reserve_fraction, NonNegative{});
     v("phase4_reserve_min_sec", c.phase4_reserve_min_sec, NonNegative{});
     v("phase4_reserve_max_fraction", c.phase4_reserve_max_fraction, NonNegative{});
+    v("specialize_min_speedup", c.specialize_min_speedup, Positive{});
     v("small_dag_screen_cap", c.small_dag_screen_cap, 1);
     v("screen_cap", c.screen_cap, 1);
     v("isolated_candidates_per_subgraph", c.isolated_candidates_per_subgraph, 1);
@@ -616,11 +618,18 @@ Options Options::parse(const AutoschedulerParams &params) {
         opts.schedule_mode = parse_schedule_mode(sched_mode_str);
     }
 
+    bool specialize_eq_override = false;
+    const bool has_specialize_eq_override =
+        parser.parse("specialize_estimate_equality", &specialize_eq_override);
+
     consume_legacy_machine_params(parser);
     parser.finish();
 
     if (!opts.config_path.empty()) {
         opts.tuning = TuningConfig::load_from_json_file(opts.config_path);
+    }
+    if (has_specialize_eq_override) {
+        opts.tuning.grammar.specialize_estimate_equality = specialize_eq_override;
     }
 
     if (has_allowed_dirs_override) {
