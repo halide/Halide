@@ -140,12 +140,10 @@ bool should_inline_in_lattice(const FuncGraphInfo &dag,
     if (is_pure_input_boundary_wrapper(dag, node, alu, (std::max)(24, gtune.max_inlined_ast_ops / 2))) {
         return true;
     }
-    // Always inline zero-ALU single-producer identity alias wrappers (e.g. Halide's `sum(...)`
-    // pure wrapper Funcs `d$1`, `blur_d_y`, `blur_d` in `nl_means`): inlining does zero
-    // recomputation and eliminates redundant full-volume copy buffers.
-    if (node.stages.size() == 1 && node.stages[0].is_pure &&
-        node.stages[0].ops.total_alu_ops() == 0 && node.producers.size() == 1 &&
-        node.incoming_edges.size() == 1 && node.incoming_edges[0].relation.is_pointwise_identity()) {
+    // Always inline zero-ALU single-load identity or constant-slice aliases (e.g. Halide's
+    // `sum(...)` wrappers in `nl_means` or `deinterleaved(x, y, k)` in `camera_pipe`): inlining
+    // does zero recomputation and eliminates redundant buffers and GPU barriers.
+    if (is_zero_alu_alias(dag, node, /*allow_gpu_shared_hub_producer=*/preserve_gpu_hubs && hw_model.caps.is_gpu)) {
         return true;
     }
     int64_t stencil_area =
@@ -172,40 +170,64 @@ bool should_inline_in_lattice(const FuncGraphInfo &dag,
         }
         stencil_area = eff_stencil_area;
     }
+    auto is_blocking_resample = [&](const EdgeFootprint &ef) {
+        if (ef.is_downsample) {
+            return true;
+        }
+        if (!ef.is_upsample) {
+            return false;
+        }
+        // On GPU, 1-tap coordinate interleaves (`select(x % 2 == 0, a(x/2, y), b(x/2, y))`)
+        // evaluate only one branch per pixel and do not cause multi-tap bilinear blowup when
+        // inlined into a shared-memory consumer (`demosaiced->output`).
+        if (!hw_model.caps.is_gpu) {
+            return true;
+        }
+        if (ef.call_site_count >= 2) {
+            return true;
+        }
+        for (int64_t sp : ef.stencil_span_per_dim) {
+            if (sp >= 2) {
+                return true;
+            }
+        }
+        return false;
+    };
+    auto has_resample_out = [&](const FuncNode &n) {
+        for (const std::string &cname : n.consumers) {
+            if (const FuncNode *cn = dag.find_node(cname)) {
+                for (const EdgeFootprint &ef : cn->incoming_edges) {
+                    if (ef.producer_name == n.name && is_blocking_resample(ef)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    };
     // Avoid transitive multi-tap stencil or upsample inlining (`s1 -> s2 -> s3`, e.g. separable
     // `unsharp_y -> unsharp` in `camera_pipe` or multi-octave `upsampled_k` in `interpolate`),
     // which multiplies work and explodes IR/NVPTX compile time exponentially.
     const bool is_multi_tap_or_resample =
-        (stencil_area >= 3) ||
-        std::any_of(node.consumers.begin(), node.consumers.end(), [&](const std::string &cname) {
-            const FuncNode *cn = dag.find_node(cname);
-            if (!cn) return false;
-            for (const EdgeFootprint &ef : cn->incoming_edges) {
-                if (ef.producer_name == node.name && (ef.is_upsample || ef.is_downsample)) {
-                    return true;
-                }
-            }
-            return false;
-        });
+        (stencil_area >= ttune.multi_consumer_stencil_min_area) || has_resample_out(node);
     if (is_multi_tap_or_resample) {
         for (const std::string &cname : node.consumers) {
             const FuncNode *cn = dag.find_node(cname);
             if (!cn) continue;
             const int64_t cons_area =
                 max_outgoing_stencil_span(dag, *cn, 0) * max_outgoing_stencil_span(dag, *cn, 1);
-            bool cons_resamples = false;
-            for (const std::string &gcname : cn->consumers) {
-                if (const FuncNode *gcn = dag.find_node(gcname)) {
-                    for (const EdgeFootprint &ef : gcn->incoming_edges) {
-                        if (ef.producer_name == cn->name && (ef.is_upsample || ef.is_downsample)) {
-                            cons_resamples = true;
-                            break;
-                        }
-                    }
-                }
-            }
-            if (cons_area >= 2 || cons_resamples) {
+            if (cons_area >= 2 || has_resample_out(*cn)) {
                 return false;
+            }
+        }
+    }
+    int total_call_sites = 0;
+    for (const std::string &cname : node.consumers) {
+        if (const FuncNode *cn = dag.find_node(cname)) {
+            for (const EdgeFootprint &ef : cn->incoming_edges) {
+                if (ef.producer_name == node.name) {
+                    total_call_sites += (std::max)(1, ef.call_site_count);
+                }
             }
         }
     }
@@ -219,12 +241,18 @@ bool should_inline_in_lattice(const FuncGraphInfo &dag,
             return true;
         }
     }
-    if (preserve_gpu_hubs && hw_model.caps.is_gpu && node.consumers.size() >= 2 &&
-        (stencil_area > 1 ||
+    const bool multi_call_hub =
+        (total_call_sites >= ttune.shared_hub_min_consumers &&
+         alu >= ttune.gpu_inline_small_alu_ops / 2);
+    if (preserve_gpu_hubs && hw_model.caps.is_gpu &&
+        (node.consumers.size() >= 2 || read_sites.size() >= 2 || multi_call_hub) &&
+        (stencil_area > 1 || multi_call_hub ||
          (read_sites.size() == 1 && alu >= ttune.gpu_inline_small_alu_ops / 2))) {
         return false;
     }
-    const bool pw = all_outgoing_edges_pointwise(dag, node) && (stencil_area <= 1);
+    const bool pw = (all_outgoing_edges_pointwise(dag, node) ||
+                     (hw_model.caps.is_gpu && !has_resample_out(node) && total_call_sites == 1)) &&
+                    (stencil_area <= 1);
     const int pw_max_fanout = hw_model.caps.is_gpu ? gtune.inline_max_fanout : 1;
     if (static_cast<int>(read_sites.size()) <= pw_max_fanout && pw &&
         alu <= gtune.max_inlined_ast_ops) {
@@ -563,6 +591,12 @@ bool sweep_subgraph_lattice(const TacticalContext &ctx,
                 const auto [hbx, hby] = extract_effective_gpu_threads(hspec, sh_gcfg);
                 sh_gcfg.bx = hbx;
                 sh_gcfg.by = hby;
+                if (hspec.tile_x >= hbx * 2 && hbx > 0 && !pbox.empty() && pbox[0] >= hbx * 2) {
+                    const int hcx = hspec.tile_x / hbx;
+                    if (hcx >= 2 && hcx <= ctx.tuning.grammar.max_register_tile_dim) {
+                        sh_gcfg.coarsen_x = hcx;
+                    }
+                }
                 apply_stage_schedules(cand.funcs[static_cast<size_t>(idx)], node, ctx.trace,
                                       ctx.target, ctx.hw_model.raw_profile, CPUCandidateConfig{},
                                       sh_gcfg, ctx.tuning.grammar, &pbox);

@@ -454,8 +454,8 @@ std::vector<ScheduleTree> build_canonical_tactical_seeds(const FuncGraphInfo &da
             }
         }
         if (phase_x >= 2) {
-            const int pbx = (std::max)(8, warp / phase_x);
-            const int pby = (std::min)(12, (std::max)(4, max_wg / pbx));
+            const int pbx = (std::min)(warp, max_wg);
+            const int pby = (std::min)(tuning.tactics.shared_merge_block_y, (std::max)(2, max_wg / pbx));
             if (pbx * pby <= max_wg) {
                 ScheduleTree cand = baseline;
                 GPUCandidateConfig gcfg;

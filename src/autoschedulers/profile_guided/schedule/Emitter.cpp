@@ -1555,7 +1555,7 @@ void emit_wrapper_tiling_cpp(const std::string &wname,
                  << "        Var pg_vg_xo(\"pg_vg_xo\"), pg_vg_xvec(\"pg_vg_xvec\"), pg_vg_xi(\"pg_vg_xi\"), pg_vg_xv(\"pg_vg_xv\");\n"
                  << "        " << wname << ".split(pg_va[0], pg_vg_xo, pg_vg_xvec, " << (bx * vec_w)
                  << ", TailStrategy::GuardWithIf).split(pg_vg_xvec, pg_vg_xi, pg_vg_xv, " << vec_w
-                 << ", TailStrategy::GuardWithIf);\n";
+                 << ", TailStrategy::ShiftInwards);\n";
         if (by >= 2) {
             body_out << "        Var pg_vg_yo(\"pg_vg_yo\"), pg_vg_yi(\"pg_vg_yi\");\n"
                      << "        " << wname << ".split(pg_va[1], pg_vg_yo, pg_vg_yi, " << by
@@ -1568,6 +1568,9 @@ void emit_wrapper_tiling_cpp(const std::string &wname,
             body_out << "        pg_vo.emplace_back(pg_vg_yo);\n"
                      << "        pg_vo.emplace_back(pg_vg_xi); pg_vo.emplace_back(pg_vg_yi);\n"
                      << "        " << wname << ".reorder(pg_vo).vectorize(pg_vg_xv).gpu_threads(pg_vg_xi).gpu_threads(pg_vg_yi);\n";
+            if (vn.unroll_outer >= 2) {
+                body_out << "        " << wname << ".unroll(pg_vg_yo, " << vn.unroll_outer << ", TailStrategy::GuardWithIf);\n";
+            }
         } else {
             body_out << "        pg_vo.emplace_back(pg_vg_xi); pg_vo.emplace_back(pg_va[1]);\n"
                      << "        " << wname << ".reorder(pg_vo).vectorize(pg_vg_xv).gpu_threads(pg_vg_xi).gpu_threads(pg_va[1]);\n";

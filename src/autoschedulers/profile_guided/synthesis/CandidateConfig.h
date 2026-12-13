@@ -67,6 +67,7 @@ struct GPUCandidateConfig {
     bool use_gpu_lanes = false;
     bool enable_compute_with = false;
     bool self_wrap_scatter = false;
+    bool allow_round_up_outer = false;
     DominanceLatticeLevel lattice_level = DominanceLatticeLevel::OuterTileComputeAt;
     bool allow_inline = true;
     RDomStrategy rdom_strategy = RDomStrategy::RegisterAccum;
@@ -129,15 +130,18 @@ inline std::string split_coarsened_thread_axis(StageScheduleSpec &st,
                                                const char *full_prefix,
                                                const char *inner_prefix,
                                                std::set<std::string> &used_vars,
-                                               LoopAnnotation inner_ann = LoopAnnotation::Unroll) {
+                                               LoopAnnotation inner_ann = LoopAnnotation::Unroll,
+                                               TailStrategy outer_tail = TailStrategy::GuardWithIf) {
     if (coarsen <= 1) {
-        st.splits.push_back({var, block_var, thread_var, threads, TailStrategy::GuardWithIf, false});
+        st.splits.push_back({var, block_var, thread_var, threads, outer_tail, false});
         return std::string();
     }
     std::string full = make_unique_var(full_prefix, used_vars);
     std::string inner = make_unique_var(inner_prefix, used_vars);
-    st.splits.push_back({var, block_var, full, threads * coarsen, TailStrategy::GuardWithIf, false});
-    st.splits.push_back({full, thread_var, inner, coarsen, TailStrategy::GuardWithIf, false});
+    st.splits.push_back({var, block_var, full, threads * coarsen, outer_tail, false});
+    const TailStrategy inner_tail =
+        (st.stage_index == 0) ? TailStrategy::ShiftInwards : TailStrategy::GuardWithIf;
+    st.splits.push_back({full, thread_var, inner, coarsen, inner_tail, false});
     st.bindings.push_back({inner, inner_ann, false});
     return inner;
 }

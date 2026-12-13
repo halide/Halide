@@ -452,8 +452,18 @@ bool is_pure_input_boundary_wrapper(const FuncGraphInfo &dag,
                                     const FuncNode &node,
                                     int64_t alu_ops,
                                     int max_ops) {
-    if (!can_inline_func(node) || alu_ops > max_ops) {
+    if (!can_inline_func(node) || alu_ops > max_ops || node.stages.size() != 1) {
         return false;
+    }
+    for (const EdgeFootprint &ef : node.incoming_edges) {
+        if (ef.is_downsample || ef.is_upsample) {
+            return false;
+        }
+        for (size_t d = 0; d < ef.stencil_span_per_dim.size() && d < 2; ++d) {
+            if (ef.stencil_span_per_dim[d] > 1) {
+                return false;
+            }
+        }
     }
     if (node.producers.empty() && node.estimated_root_points > 256) {
         return true;

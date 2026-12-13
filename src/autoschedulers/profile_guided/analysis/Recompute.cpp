@@ -50,10 +50,27 @@ bool is_recompute_candidate(const FuncNode &node, const FuncGraphInfo &dag, bool
     if (!can_inline_func(node)) {
         return false;
     }
+    bool has_reduction_consumer = false;
     for (const std::string &c : node.consumers) {
         const FuncNode *cn = dag.find_node(c);
         if (cn == nullptr || is_extern_func(*cn)) {
             return false;
+        }
+        if (cn->stages.size() >= 2) {
+            has_reduction_consumer = true;
+        }
+    }
+    // A multi-consumer pure Func feeding at least one multi-stage reduction and reading a
+    // non-extern, non-boundary-wrapper computed producer (e.g. `cost` reading `diff` and feeding
+    // variance reductions plus the cost pyramid in `lens_blur`) should stay eligible for L1/L2
+    // nested fusion rather than being unconditionally inlined.
+    if (has_reduction_consumer && node.consumers.size() >= 2) {
+        for (const std::string &p : node.producers) {
+            if (const FuncNode *pn = dag.find_node(p);
+                pn != nullptr && !is_extern_func(*pn) && !pn->is_structural_cut &&
+                !is_pure_input_boundary_wrapper(dag, *pn, total_node_alu_ops(*pn))) {
+                return false;
+            }
         }
     }
     return true;
@@ -125,8 +142,36 @@ void mark_cheaper_to_recompute(const Target &target,
         const double ops_per_point = static_cast<double>((std::max)(int64_t{1}, ops.total_alu_ops() + ops.loads));
         const double points = static_cast<double>((std::max)(int64_t{1}, node.estimated_root_points));
         const double bytes = static_cast<double>((std::max)(int64_t{1}, node.estimated_root_bytes));
-        node.recompute_ns = inline_evals * ops_per_point / ops_per_ns;
-        node.materialize_ns = points * ops_per_point / ops_per_ns +
+        // On GPU, a DRAM-spilling Func (`bytes > slc_cap`) with no incoming spatial stencil halo
+        // (e.g. a pointwise LUT-remapped volume broadcast across a channel axis) recomputes out of
+        // registers/L1 rather than at the DRAM-bound 2D-stencil probe rate.
+        double eff_ops_per_ns = ops_per_ns;
+        if (is_gpu && spills_to_dram && slc_cap > 0.0 && bytes > slc_cap &&
+            hw.memory_system.peak_fp32_gflops > 0.0) {
+            bool has_spatial_halo_in = false;
+            for (const EdgeFootprint &ef : node.incoming_edges) {
+                if (ef.is_downsample || ef.is_upsample) {
+                    has_spatial_halo_in = true;
+                    break;
+                }
+                for (int64_t sp : ef.stencil_span_per_dim) {
+                    if (sp > 1) {
+                        has_spatial_halo_in = true;
+                        break;
+                    }
+                }
+                if (has_spatial_halo_in) {
+                    break;
+                }
+            }
+            if (!has_spatial_halo_in) {
+                eff_ops_per_ns = (std::max)(
+                    eff_ops_per_ns,
+                    prune_cfg.gpu_sustained_peak_fraction * hw.memory_system.peak_fp32_gflops);
+            }
+        }
+        node.recompute_ns = inline_evals * ops_per_point / eff_ops_per_ns;
+        node.materialize_ns = points * ops_per_point / eff_ops_per_ns +
                               launch_ns +
                               bytes * hw.memory_system.alloc_ns_per_byte +
                               (mem_roundtrip_bw > 0.0 ? 2.0 * bytes / mem_roundtrip_bw : 0.0);

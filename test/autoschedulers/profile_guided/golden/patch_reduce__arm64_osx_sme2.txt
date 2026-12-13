@@ -63,7 +63,7 @@ node[3] pr_norm
   producers=[pr_box] consumers=[pr_total,pr_out]
   cut=0 cut_reason="" subgraph=0 octave=0 reuse_lane=-1 nonwrapper_rvar_producer=0
   align_q=1x1 phase=[1,1] interleaved_stride=0 clamp_select=0 slice_indep_pyr=0
-  recompute_ns=1826.62 materialize_ns=913.309
+  recompute_ns=0 materialize_ns=0
   stage[0] pure=1 pure_dims=[x{min=0,ext=512,const=0,rvar=0}, y{min=0,ext=512,const=0,rvar=0}] rvars=[]
     ops int=0 float=2 narrow=0 transc=0 loads=1 stores=1
     scatter=0 seq_self_dep=0 transposed=0 rvar_bound_producer=0 pure_inv_rvar_ctrl=0 mux_branch=1 stride1_dim=0 reuse_lane=-1 partners=[] live_ssa=2 pure_par=262144 rvar_assoc=[]

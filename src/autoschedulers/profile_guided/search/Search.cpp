@@ -722,6 +722,23 @@ std::vector<int> screen_isolated_subgraphs(const SearchInputs &in,
         const std::vector<CandidateRunResult> sg_res =
             measure_batch(in, st, "groups_iso_sg_" + std::to_string(s), sg_batch, slice_sec, iso_opts,
                           /*isolated_subgraph_id=*/s);
+        for (size_t ci = 0; ci < sg_res.size() && ci < sg_batch.size(); ++ci) {
+            int n_root = 0, n_sh = 0, n_inl = 0;
+            for (const FuncScheduleSpec &fs : sg_batch[ci].funcs) {
+                if (fs.placement == PlacementKind::ComputeRoot) ++n_root;
+                else if (fs.placement == PlacementKind::ComputeInline) ++n_inl;
+                else if (fs.memory_type == MemoryType::GPUShared) ++n_sh;
+            }
+            const FuncScheduleSpec *sink_s = sg_batch[ci].find_func(
+                in.dag.nodes[static_cast<size_t>(in.subgraphs[static_cast<size_t>(s)].func_indices.back())].name);
+            aslog(2) << "ProfileGuided [IsoSg " << s << "] cand #" << ci
+                     << " wall_ms=" << (sg_res[ci].wall_time_ns * 1e-6)
+                     << " ok=" << sg_res[ci].succeeded
+                     << " root=" << n_root << " sh=" << n_sh << " inl=" << n_inl
+                     << " tile=" << (sink_s ? sink_s->tile_x : 0) << "x" << (sink_s ? sink_s->tile_y : 0)
+                     << (sg_res[ci].error_message.empty() ? "" : (" err=" + sg_res[ci].error_message))
+                     << "\n";
+        }
         st.total_evaluations += count_evaluated(sg_res);
         const std::vector<std::pair<double, size_t>> ranked = ranked_successes(sg_res, sg_res.size());
         if (ranked.empty()) {

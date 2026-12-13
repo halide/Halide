@@ -23,6 +23,13 @@ bool any_stage(const FuncNode &node, Pred pred) {
     return std::any_of(node.stages.begin(), node.stages.end(), pred);
 }
 
+// True when `node` is a single-stage, zero-ALU, single-load identity or constant-slice alias of
+// one producer that is guaranteed to stay materialized (either multi-stage / structural-cut /
+// non-inlinable, or a multi-consumer GPU hub when `allow_gpu_shared_hub_producer` is true).
+bool is_zero_alu_alias(const FuncGraphInfo &dag,
+                       const FuncNode &node,
+                       bool allow_gpu_shared_hub_producer = false);
+
 // Returns the effective byte budget for `tier` from `ctx.hw_model.memory`, falling back to
 // `ctx.tuning.tactics.fallback_*_budget_bytes` when the hardware model omits that tier.
 uint64_t tier_budget_bytes(const TacticalContext &ctx, MemoryTierId tier);
@@ -52,7 +59,8 @@ void retile_attached_gpu_shared(FuncScheduleSpec &spec,
 
 // Builds a `StagingKind::WrapEdge` staging spec for `pnode` anchored at `anchor_node.at_var`,
 // configuring GPU cooperative load thread shapes, bank-conflict coprime alignment, and `cp.async`
-// upgrades when `adapt_gpu_threads` is true.
+// upgrades when `adapt_gpu_threads` is true. Optional `override_gpu_bx`/`override_gpu_by` let
+// halo-shrunk consumers keep warp-aligned cooperative loader threads.
 StagingSpec build_edge_staging_spec(const TacticalContext &ctx,
                                     const FuncNode &pnode,
                                     PlacementKind prod_placement,
@@ -63,7 +71,9 @@ StagingSpec build_edge_staging_spec(const TacticalContext &ctx,
                                     const std::vector<int64_t> &pbox,
                                     uint64_t est_bytes,
                                     MemoryType mem_type,
-                                    bool adapt_gpu_threads = true);
+                                    bool adapt_gpu_threads = true,
+                                    int override_gpu_bx = 0,
+                                    int override_gpu_by = 0);
 
 double effective_root_buffer_bytes(const FuncNode &node, const FuncScheduleSpec &spec);
 

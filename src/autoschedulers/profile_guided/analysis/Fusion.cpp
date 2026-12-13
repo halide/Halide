@@ -288,10 +288,15 @@ ConsumerEdgeSummary summarize_consumer_edges(const FuncGraphInfo &dag, const Fun
 void mark_slice_pyramid_cuts(const FuncGraphInfo &dag,
                              const FusionCutContext &ctx,
                              const ConsumerEdgeSummary &edges,
+                             const std::vector<bool> &has_pyramid_ancestor,
                              FuncNode &node) {
     const bool cpu_multiscale = !ctx.is_gpu && ctx.is_multiscale_pyramid();
+    const bool from_pyramid =
+        (node.topo_index >= 0 &&
+         static_cast<size_t>(node.topo_index) < has_pyramid_ancestor.size() &&
+         has_pyramid_ancestor[static_cast<size_t>(node.topo_index)]);
     bool slice_dims_collapsed_downstream = false;
-    if (cpu_multiscale && node.root_bounds.size() >= 4) {
+    if (cpu_multiscale && from_pyramid && node.root_bounds.size() >= 4) {
         for (const std::string &cname : node.consumers) {
             if (const FuncNode *cn = dag.find_node(cname)) {
                 if (cn->root_bounds.size() < node.root_bounds.size()) {
@@ -648,8 +653,22 @@ void solve_fusion_cuts(const Target &target,
 
     ctx.gpu_upsample_chain_shared_bytes.assign(static_cast<size_t>(ctx.num_nodes), 0);
     ctx.gpu_chain_min_octave.assign(static_cast<size_t>(ctx.num_nodes), 0);
+    std::vector<bool> has_pyramid_ancestor(static_cast<size_t>(ctx.num_nodes), false);
     for (int i = 0; i < ctx.num_nodes; ++i) {
-        ctx.gpu_chain_min_octave[static_cast<size_t>(i)] = dag.nodes[static_cast<size_t>(i)].pyramid_octave;
+        const FuncNode &fn = dag.nodes[static_cast<size_t>(i)];
+        ctx.gpu_chain_min_octave[static_cast<size_t>(i)] = fn.pyramid_octave;
+        bool from_pyr = (fn.pyramid_octave >= 1);
+        if (!from_pyr) {
+            for (const EdgeFootprint &ef : fn.incoming_edges) {
+                if (const FuncNode *pn = dag.find_node(ef.producer_name);
+                    pn != nullptr && pn->topo_index >= 0 && pn->topo_index < i &&
+                    has_pyramid_ancestor[static_cast<size_t>(pn->topo_index)]) {
+                    from_pyr = true;
+                    break;
+                }
+            }
+        }
+        has_pyramid_ancestor[static_cast<size_t>(i)] = from_pyr;
     }
 
     // Consumers before producers, so each rule sees its consumers' final cut state.
@@ -657,7 +676,7 @@ void solve_fusion_cuts(const Target &target,
         FuncNode &node = dag.nodes[i];
         mark_semantic_cuts(dag, ctx, node);
         const ConsumerEdgeSummary edges = summarize_consumer_edges(dag, node);
-        mark_slice_pyramid_cuts(dag, ctx, edges, node);
+        mark_slice_pyramid_cuts(dag, ctx, edges, has_pyramid_ancestor, node);
         if (edges.has_gather_consumer) {
             mark_cut(node, CutReason::DataDependentGather);
         }

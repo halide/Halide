@@ -530,7 +530,8 @@ private:
                                 if (esim.valid) {
                                     for (const SimulatedLoop &sl : esim.inner_to_outer) {
                                         if (sl.annotation == LoopAnnotation::Serial &&
-                                            sl.var.find(kVecTileOuterPrefix) == 0) {
+                                            (sl.var.find(kVecTileOuterPrefix) == 0 ||
+                                             sl.var.find(kChannelTileOuterPrefix) == 0)) {
                                             xo_var = sl.var;
                                             break;
                                         }
@@ -553,6 +554,10 @@ private:
                                 if (!reuse_order.empty()) {
                                     align_and_order_storage(epi_cand, node.topo_index, reuse_order, {}, 0);
                                 }
+                                ps->lock_mask |= ScheduleLock::Placement | ScheduleLock::Stages |
+                                                 ScheduleLock::SplitFactors | ScheduleLock::Storage;
+                                es->lock_mask |= ScheduleLock::Placement | ScheduleLock::Stages |
+                                                 ScheduleLock::SplitFactors;
                                 emit_move(out, "TileReduction:AccumulatorBlocking", node.name, epi_cand,
                                           epi_node->subgraph_id, {node.name, epi_node->name}, prio,
                                           "fused " + std::to_string(mt.uc) + "x" + std::to_string(mt.ux) + "x" +
@@ -637,8 +642,12 @@ private:
                                                             BoundExtentSpec{rargs[d], static_cast<int>(rbox[d])});
                                                     }
                                                 }
-                                                retile_attached(*rfs, *rn, ctx,
-                                                                DominanceLatticeLevel::OuterTileComputeAt, &rbox);
+                                                CPUCandidateConfig rcfg = ecfg;
+                                                rcfg.rvar_chunk = 0;
+                                                apply_stage_schedules(*rfs, *rn, ctx.trace, ctx.target, hw, rcfg,
+                                                                      GPUCandidateConfig{}, gtune, &rbox);
+                                                rfs->lock_mask |= ScheduleLock::Placement | ScheduleLock::Stages |
+                                                                  ScheduleLock::SplitFactors | ScheduleLock::Storage;
                                             }
                                             used_stack += rbytes;
                                             coupled_mut.insert(rn->name);

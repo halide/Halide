@@ -77,7 +77,7 @@ void schedule_wrapper_tiling(Func &wrap,
         if (vec_w >= 2) {
             Var pvec("pg_vg_xvec"), pv("pg_vg_xv");
             wrap.split(w_args[0], pxo, pvec, bx * vec_w, TailStrategy::GuardWithIf)
-                .split(pvec, pxi, pv, vec_w, TailStrategy::GuardWithIf);
+                .split(pvec, pxi, pv, vec_w, TailStrategy::ShiftInwards);
             if (by >= 2) {
                 wrap.split(w_args[1], pyo, pyi, by, TailStrategy::GuardWithIf);
             }
@@ -92,6 +92,9 @@ void schedule_wrapper_tiling(Func &wrap,
             order.emplace_back(pxi);
             order.emplace_back(by >= 2 ? pyi : w_args[1]);
             wrap.reorder(order).vectorize(pv).gpu_threads(pxi).gpu_threads(by >= 2 ? pyi : w_args[1]);
+            if (by >= 2 && vn.unroll_outer >= 2) {
+                wrap.unroll(pyo, vn.unroll_outer, TailStrategy::GuardWithIf);
+            }
         } else {
             wrap.split(w_args[0], pxo, pxi, bx, TailStrategy::GuardWithIf);
             if (by >= 2) {

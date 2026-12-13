@@ -159,10 +159,12 @@ void apply_cpu_sequential_recurrence_stage(StageScheduleSpec &st,
         // and unroll `xti_var` when `ux <= 4` so 4 independent SIMD chains overlap 4-cycle FMA latency!
         const int req_ux = cpu_cfg.unroll_x > 1 ? clamp_int(cpu_cfg.unroll_x, 2, 4) : 4;
         const int safe_cl_strip = (std::max)({v_lanes * req_ux, cache_line_elems * 2});
-        if (safe_cl_strip > v_lanes && dx.extent_est >= safe_cl_strip) {
-            strip_elems = safe_cl_strip;
-            // With 128 B cache lines (Apple) a 128-bit strip holds 16 native vectors, too many to
-            // unroll; widen each vector instead so the strip is still at most 4 unrolled chains.
+        const int64_t avail_aligned = (dx.extent_est / v_lanes) * v_lanes;
+        const int eff_strip = static_cast<int>((std::min<int64_t>)(safe_cl_strip, avail_aligned));
+        if (eff_strip >= v_lanes * 2) {
+            strip_elems = eff_strip;
+            // Keep at most 4 unrolled chains per strip; widen vector lanes when the strip holds
+            // more than 4 native vectors (e.g. 128 B cache lines on Apple Silicon).
             const int chain_lanes = v_lanes * ((strip_elems / v_lanes + 3) / 4);
             std::string xblk = make_unique_var("pg_xblk", used_vars);
             xti_var = make_unique_var("pg_xti", used_vars);

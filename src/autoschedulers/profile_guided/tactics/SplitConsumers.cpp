@@ -135,6 +135,21 @@ void propose_gather_split_cones(const TacticalContext &ctx,
                                   ") via clone_in to avoid evaluating unused producer points",
                               ScheduleLock::Placement);
                 }
+                // On GPU, when a sparsely gathered multi-consumer hub spills out of SLC/LLC into
+                // DRAM (e.g. a 200 MB LUT-remapped pyramid level `gPyramid0`), also propose full
+                // inlining so hardware timing can compare zero-DRAM recomputation against root storage.
+                const uint64_t slc_cap = tier_budget_bytes(ctx, MemoryTierId::SLCOrLLC);
+                if (is_gpu && can_inline_func(pnode) && slc_cap > 0 &&
+                    static_cast<uint64_t>((std::max<int64_t>)(0, pnode.estimated_root_bytes)) > slc_cap) {
+                    ScheduleTree inl_all = base_tree;
+                    if (inline_func(inl_all, ctx.dag, pnode.topo_index)) {
+                        emit_move(out, "SplitConsumers:GatherInlineLargeHub", pnode.name, std::move(inl_all),
+                                  pnode.subgraph_id, {pnode.name},
+                                  ctx.tuning.tactics.gather_split_cone_priority - 1.0,
+                                  "inlined DRAM-spilling sparse-gather hub to eliminate full-volume root traffic",
+                                  ScheduleLock::Placement | ScheduleLock::Stages);
+                    }
+                }
             }
             continue;
         }

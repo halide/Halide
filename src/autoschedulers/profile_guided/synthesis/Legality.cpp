@@ -947,8 +947,7 @@ bool consumers_nested_in_anchor(const DirectiveCheckContext &ctx,
                                 const StagingSpec &vn,
                                 const std::string &eff_anchor,
                                 const FuncNode **single_cons) {
-    for (const std::string &cn : vn.consumer_funcs) {
-        const FuncNode *cn_node = ctx.dag.find_node(cn);
+    auto check_consumer = [&](const FuncNode *cn_node) -> bool {
         if (!cn_node || cn_node->topo_index == func_idx || is_extern_func(*cn_node) ||
             tree.funcs[cn_node->topo_index].placement == PlacementKind::ComputeInline) {
             return false;
@@ -960,6 +959,22 @@ bool consumers_nested_in_anchor(const DirectiveCheckContext &ctx,
             return false;
         }
         *single_cons = cn_node;
+        return true;
+    };
+    if (!vn.consumer_funcs.empty()) {
+        for (const std::string &cn : vn.consumer_funcs) {
+            if (!check_consumer(ctx.dag.find_node(cn))) {
+                return false;
+            }
+        }
+        return true;
+    }
+    const auto read_sites = collect_effective_read_sites(ctx.dag, tree, func_idx);
+    for (const auto &[c_idx, _] : read_sites) {
+        if (c_idx < 0 || static_cast<size_t>(c_idx) >= ctx.dag.nodes.size() ||
+            !check_consumer(&ctx.dag.nodes[static_cast<size_t>(c_idx)])) {
+            return false;
+        }
     }
     return true;
 }

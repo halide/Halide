@@ -14,6 +14,142 @@ namespace ProfileGuided {
 
 namespace {
 
+StageScheduleSpec build_zc_slice_stage(const FuncNode &n,
+                                       const TacticalContext &ctx,
+                                       const std::string &pfx,
+                                       bool add_zc_par) {
+    StageScheduleSpec st;
+    st.stage_index = 0;
+    const int vec_mult = (std::max)(1, ctx.tuning.tactics.pyramid_hoist_vec_mult);
+    const int unroll_y = (std::max)(1, ctx.tuning.tactics.pyramid_hoist_unroll_y);
+    const int nat_v = natural_vector_lanes(n, ctx.hw_model.raw_profile);
+    const int target_v = (n.root_bounds[0].extent_est >= static_cast<int64_t>(nat_v) * vec_mult * 2) ?
+                             (nat_v * vec_mult) :
+                             nat_v;
+    const int vlanes = effective_vector_lanes(target_v, n.root_bounds[0].extent_est);
+    const TailStrategy tail = n.round_up_safe ? TailStrategy::RoundUp : TailStrategy::GuardWithIf;
+    const bool do_uy = (unroll_y >= 2 && n.root_bounds.size() >= 2 &&
+                        n.root_bounds[1].extent_est >= static_cast<int64_t>(unroll_y) * 2);
+    const std::string xo = pfx + "_xo";
+    const std::string xi = pfx + "_xi";
+    const std::string yo = pfx + "_yo";
+    const std::string yi = pfx + "_yi";
+
+    if (vlanes >= 2 && n.root_bounds[0].extent_est >= vlanes) {
+        st.splits.push_back({n.root_bounds[0].var, xo, xi, vlanes, tail, false});
+        st.bindings.push_back({xi, LoopAnnotation::Vectorize, false});
+        st.reorder_vars.push_back(xi);
+    } else {
+        st.reorder_vars.push_back(n.root_bounds[0].var);
+    }
+    if (do_uy) {
+        st.splits.push_back({n.root_bounds[1].var, yo, yi, unroll_y, TailStrategy::GuardWithIf, false});
+        st.bindings.push_back({yi, LoopAnnotation::Unroll, false});
+        st.reorder_vars.push_back(yi);
+    }
+    if (vlanes >= 2 && n.root_bounds[0].extent_est >= vlanes) {
+        st.reorder_vars.push_back(xo);
+    }
+    st.reorder_vars.push_back(do_uy ? yo : n.root_bounds[1].var);
+    for (size_t d = 2; d < n.root_bounds.size(); ++d) {
+        st.reorder_vars.push_back(n.root_bounds[d].var);
+    }
+    if (add_zc_par) {
+        st.fuses.push_back({n.root_bounds[2].var, n.root_bounds[3].var, "pg_zc_par"});
+        st.bindings.push_back({"pg_zc_par", LoopAnnotation::Parallel, false});
+    }
+    return st;
+}
+
+bool has_resample_or_stencil_out(const FuncGraphInfo &dag, const FuncNode &un) {
+    for (const std::string &cn : un.consumers) {
+        if (const FuncNode *cnode = dag.find_node(cn)) {
+            for (const EdgeFootprint &ef : cnode->incoming_edges) {
+                if (ef.producer_name == un.name &&
+                    (ef.is_downsample || ef.is_upsample || !ef.is_pointwise)) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+void emit_zc_hoist_for_host(const TacticalContext &ctx,
+                            const ScheduleTree &base_tree,
+                            const FuncNode &host_node,
+                            const std::vector<int> &members_to_consider,
+                            const std::vector<int> &inline_above_host,
+                            const std::string &variant_suffix,
+                            double priority_delta,
+                            std::vector<ScheduleMove> &out) {
+    ScheduleTree zc_cand = base_tree;
+    std::set<std::string> mutated{host_node.name};
+    for (int inl_idx : inline_above_host) {
+        const FuncNode &in_n = ctx.dag.nodes[static_cast<size_t>(inl_idx)];
+        FuncScheduleSpec &ispec = zc_cand.funcs[static_cast<size_t>(inl_idx)];
+        if (!can_inline_func(in_n) || ispec.has_lock(ScheduleLock::Placement)) {
+            return;
+        }
+        clear_placement_anchors(ispec);
+        ispec.placement = PlacementKind::ComputeInline;
+        ispec.stages.clear();
+        mutated.insert(in_n.name);
+    }
+
+    {
+        FuncScheduleSpec &hs = zc_cand.funcs[static_cast<size_t>(host_node.topo_index)];
+        clear_placement_anchors(hs);
+        hs.placement = PlacementKind::ComputeRoot;
+    }
+
+    std::vector<int> hoist_members;
+    for (int u_idx : members_to_consider) {
+        const FuncNode &un = ctx.dag.nodes[static_cast<size_t>(u_idx)];
+        FuncScheduleSpec &us = zc_cand.funcs[static_cast<size_t>(u_idx)];
+        const bool materialize_inlined_octave =
+            (us.placement == PlacementKind::ComputeInline && un.pyramid_octave >= 1 &&
+             has_resample_or_stencil_out(ctx.dag, un));
+        if (us.placement == PlacementKind::ComputeInline && !materialize_inlined_octave) {
+            continue;
+        }
+        clear_placement_anchors(us);
+        hoist_members.push_back(u_idx);
+    }
+    if (hoist_members.empty()) {
+        return;
+    }
+
+    if (!tile_and_order_stage(zc_cand, ctx.dag, host_node.topo_index,
+                              build_zc_slice_stage(host_node, ctx, "pg_zc", /*add_zc_par=*/true))) {
+        return;
+    }
+    for (int u_idx : hoist_members) {
+        const FuncNode &un = ctx.dag.nodes[static_cast<size_t>(u_idx)];
+        if (!attach_compute_at(zc_cand, ctx.dag, u_idx, host_node.name, "pg_zc_par",
+                               MemoryType::Auto, /*hoist=*/true)) {
+            continue;
+        }
+        FuncScheduleSpec &us = zc_cand.funcs[static_cast<size_t>(u_idx)];
+        us.stages.clear();
+        if (un.stages.size() == 1 && un.stages[0].is_pure && un.root_bounds.size() >= 2) {
+            us.stages.push_back(build_zc_slice_stage(un, ctx, "pg_zcu", /*add_zc_par=*/false));
+        } else {
+            retile_attached(us, un, ctx, DominanceLatticeLevel::OuterTileComputeAt);
+        }
+        mutated.insert(un.name);
+    }
+    // Prefer larger hoisted cones so full-pyramid sinks outrank inner octave sub-cones.
+    const double cone_bonus = -static_cast<double>(hoist_members.size());
+    emit_move(out, "SchedulePyramid:SliceHoist" + variant_suffix, host_node.name,
+              std::move(zc_cand), host_node.subgraph_id, std::move(mutated),
+              ctx.tuning.tactics.slice_pyramid_hoist_priority + priority_delta + cone_bonus,
+              "hoisted multi-octave 4D pyramid inside fused parallel (" +
+                  host_node.root_bounds[2].var + ", " + host_node.root_bounds[3].var +
+                  ") slices of " + host_node.name + " so 2D octave slices stay cache-resident per thread",
+              ScheduleLock::Placement | ScheduleLock::Stages);
+}
+
 bool cone_has_external_anchor(const ScheduleTree &base_tree, const FuncGraphInfo &dag, const std::set<int> &cone) {
     for (size_t fi = 0; fi < base_tree.funcs.size(); ++fi) {
         if (cone.count(static_cast<int>(fi)) > 0) {
@@ -90,7 +226,10 @@ public:
         }
         const uint64_t llc_cap = ctx.hw_model.memory.effective_budget(
             MemoryTierId::SLCOrLLC, ctx.hw_model.raw_profile.cache_hierarchy.l2_bytes_per_core * 2);
-        for (const FuncNode &snode : ctx.dag.nodes) {
+        // Walk sinks in reverse topological order so the outermost pyramid sink (e.g.
+        // `cost_pyramid_pull0`) is proposed ahead of inner octave helpers.
+        for (int i = static_cast<int>(ctx.dag.nodes.size()) - 1; i >= 0; --i) {
+            const FuncNode &snode = ctx.dag.nodes[static_cast<size_t>(i)];
             if (ctx.target_subgraph_id >= 0 && snode.subgraph_id != ctx.target_subgraph_id) {
                 continue;
             }
@@ -306,138 +445,6 @@ private:
             return;
         }
 
-        auto has_resample_or_stencil_out = [&](const FuncNode &un) -> bool {
-            for (const std::string &cn : un.consumers) {
-                if (const FuncNode *cnode = ctx.dag.find_node(cn)) {
-                    for (const EdgeFootprint &ef : cnode->incoming_edges) {
-                        if (ef.producer_name == un.name &&
-                            (ef.is_upsample || ef.is_downsample || !ef.is_pointwise)) {
-                            return true;
-                        }
-                    }
-                }
-            }
-            return false;
-        };
-
-        auto build_zc_hoist_for_host = [&](const FuncNode &host_node,
-                                           const std::vector<int> &members_to_consider,
-                                           const std::vector<int> &inline_above_host,
-                                           const std::string &variant_suffix,
-                                           double priority_delta) {
-            ScheduleTree zc_cand = base_tree;
-            std::set<std::string> mutated{host_node.name};
-            for (int inl_idx : inline_above_host) {
-                const FuncNode &in_n = ctx.dag.nodes[static_cast<size_t>(inl_idx)];
-                if (!can_inline_func(in_n)) {
-                    return;
-                }
-                FuncScheduleSpec &ispec = zc_cand.funcs[static_cast<size_t>(inl_idx)];
-                if (ispec.has_lock(ScheduleLock::Placement)) {
-                    return;
-                }
-                clear_placement_anchors(ispec);
-                ispec.placement = PlacementKind::ComputeInline;
-                ispec.stages.clear();
-                mutated.insert(in_n.name);
-            }
-
-            // Ensure `host_node` itself is `ComputeRoot` (e.g. when lifting an inlined octave-1
-            // pyramid node into the `pg_zc_par` host).
-            {
-                FuncScheduleSpec &hs = zc_cand.funcs[static_cast<size_t>(host_node.topo_index)];
-                clear_placement_anchors(hs);
-                hs.placement = PlacementKind::ComputeRoot;
-            }
-
-            std::vector<int> hoist_members;
-            for (int u_idx : members_to_consider) {
-                const FuncNode &un = ctx.dag.nodes[static_cast<size_t>(u_idx)];
-                FuncScheduleSpec &us = zc_cand.funcs[static_cast<size_t>(u_idx)];
-                const bool materialize_inlined_octave =
-                    (us.placement == PlacementKind::ComputeInline && un.pyramid_octave >= 1 &&
-                     has_resample_or_stencil_out(un));
-                if (us.placement == PlacementKind::ComputeInline && !materialize_inlined_octave) {
-                    continue;
-                }
-                clear_placement_anchors(us);
-                hoist_members.push_back(u_idx);
-            }
-            if (hoist_members.empty()) {
-                return;
-            }
-
-            const int vec_mult = (std::max)(1, ctx.tuning.tactics.pyramid_hoist_vec_mult);
-            const int unroll_y = (std::max)(1, ctx.tuning.tactics.pyramid_hoist_unroll_y);
-            auto make_slice_stage = [&](const FuncNode &n, const std::string &pfx, bool add_zc_par) {
-                StageScheduleSpec st;
-                st.stage_index = 0;
-                const int nat_v = natural_vector_lanes(n, ctx.hw_model.raw_profile);
-                const int target_v = (n.root_bounds[0].extent_est >= static_cast<int64_t>(nat_v) * vec_mult * 2) ?
-                                         (nat_v * vec_mult) :
-                                         nat_v;
-                const int vlanes = effective_vector_lanes(target_v, n.root_bounds[0].extent_est);
-                const TailStrategy tail = n.round_up_safe ? TailStrategy::RoundUp : TailStrategy::GuardWithIf;
-                const bool do_uy = (unroll_y >= 2 && n.root_bounds.size() >= 2 &&
-                                    n.root_bounds[1].extent_est >= static_cast<int64_t>(unroll_y) * 2);
-                const std::string xo = pfx + "_xo";
-                const std::string xi = pfx + "_xi";
-                const std::string yo = pfx + "_yo";
-                const std::string yi = pfx + "_yi";
-                if (vlanes >= 2 && n.root_bounds[0].extent_est >= vlanes) {
-                    st.splits.push_back({n.root_bounds[0].var, xo, xi, vlanes, tail, false});
-                    st.bindings.push_back({xi, LoopAnnotation::Vectorize, false});
-                    st.reorder_vars.push_back(xi);
-                } else {
-                    st.reorder_vars.push_back(n.root_bounds[0].var);
-                }
-                if (do_uy) {
-                    st.splits.push_back({n.root_bounds[1].var, yo, yi, unroll_y, TailStrategy::GuardWithIf, false});
-                    st.bindings.push_back({yi, LoopAnnotation::Unroll, false});
-                    st.reorder_vars.push_back(yi);
-                }
-                if (vlanes >= 2 && n.root_bounds[0].extent_est >= vlanes) {
-                    st.reorder_vars.push_back(xo);
-                }
-                st.reorder_vars.push_back(do_uy ? yo : n.root_bounds[1].var);
-                for (size_t d = 2; d < n.root_bounds.size(); ++d) {
-                    st.reorder_vars.push_back(n.root_bounds[d].var);
-                }
-                if (add_zc_par) {
-                    st.fuses.push_back({n.root_bounds[2].var, n.root_bounds[3].var, "pg_zc_par"});
-                    st.bindings.push_back({"pg_zc_par", LoopAnnotation::Parallel, false});
-                }
-                return st;
-            };
-
-            if (!tile_and_order_stage(zc_cand, ctx.dag, host_node.topo_index,
-                                      make_slice_stage(host_node, "pg_zc", /*add_zc_par=*/true))) {
-                return;
-            }
-            for (int u_idx : hoist_members) {
-                const FuncNode &un = ctx.dag.nodes[static_cast<size_t>(u_idx)];
-                if (!attach_compute_at(zc_cand, ctx.dag, u_idx, host_node.name, "pg_zc_par",
-                                       MemoryType::Auto, /*hoist=*/true)) {
-                    continue;
-                }
-                FuncScheduleSpec &us = zc_cand.funcs[static_cast<size_t>(u_idx)];
-                us.stages.clear();
-                if (un.stages.size() == 1 && un.stages[0].is_pure && un.root_bounds.size() >= 2) {
-                    us.stages.push_back(make_slice_stage(un, "pg_zcu", /*add_zc_par=*/false));
-                } else {
-                    retile_attached(us, un, ctx, DominanceLatticeLevel::OuterTileComputeAt);
-                }
-                mutated.insert(un.name);
-            }
-            emit_move(out, "SchedulePyramid:SliceHoist" + variant_suffix, host_node.name,
-                      std::move(zc_cand), host_node.subgraph_id, std::move(mutated),
-                      ctx.tuning.tactics.slice_pyramid_hoist_priority + priority_delta,
-                      "hoisted multi-octave 4D pyramid inside fused parallel (" +
-                          host_node.root_bounds[2].var + ", " + host_node.root_bounds[3].var +
-                          ") slices of " + host_node.name + " so 2D octave slices stay cache-resident per thread",
-                      ScheduleLock::Placement | ScheduleLock::Stages);
-        };
-
         // Variant 1: If `snode` is an octave-0 sink that can be inlined into its single consumer
         // (e.g. `cost_pyramid_pull0 -> filtered_cost -> argmin`), lift its octave-1 pyramid
         // producer (`cost_pyramid_pull1`, 4x smaller) to be the `pg_zc_par` host so the full-res
@@ -448,10 +455,8 @@ private:
             for (int u_idx : cone_members) {
                 const FuncNode &un = ctx.dag.nodes[static_cast<size_t>(u_idx)];
                 if (un.pyramid_octave == 1 && un.stages.size() == 1 && un.stages[0].is_pure &&
-                    un.root_bounds.size() >= 4) {
-                    if (oct1_host < 0 || u_idx > oct1_host) {
-                        oct1_host = u_idx;
-                    }
+                    un.root_bounds.size() >= 4 && (oct1_host < 0 || u_idx > oct1_host)) {
+                    oct1_host = u_idx;
                 }
             }
             if (oct1_host >= 0) {
@@ -461,22 +466,18 @@ private:
                     if (u_idx == oct1_host) {
                         continue;
                     }
-                    if (u_idx > oct1_host) {
-                        above_oct1.push_back(u_idx);
-                    } else {
-                        below_oct1.push_back(u_idx);
-                    }
+                    (u_idx > oct1_host ? above_oct1 : below_oct1).push_back(u_idx);
                 }
                 if (!below_oct1.empty()) {
-                    build_zc_hoist_for_host(ctx.dag.nodes[static_cast<size_t>(oct1_host)],
-                                            below_oct1, above_oct1, "Octave1",
-                                            ctx.tuning.tactics.local_rewrite_priority);
+                    emit_zc_hoist_for_host(ctx, base_tree, ctx.dag.nodes[static_cast<size_t>(oct1_host)],
+                                           below_oct1, above_oct1, "Octave1",
+                                           ctx.tuning.tactics.local_rewrite_priority, out);
                 }
             }
         }
 
         // Variant 2: Direct hoist into `snode` itself.
-        build_zc_hoist_for_host(snode, cone_members, {}, "", 0.0);
+        emit_zc_hoist_for_host(ctx, base_tree, snode, cone_members, {}, "", 0.0, out);
     }
 };
 

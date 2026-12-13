@@ -535,7 +535,11 @@ void reorder_and_parallelize_cpu_root(StageScheduleSpec &st,
     if (!ss.serial_inner_c.empty()) {
         st.reorder_vars.push_back(ss.serial_inner_c);
     }
-    if (!ys.yi_var.empty() && (!want_transpose_l1 || !ys.yii_var.empty())) {
+    const bool yi_outside_extra_4d =
+        (fuse_xo_yo && !node.is_output && dims.pure_dims.size() >= 4 &&
+         !node.has_slice_independent_pyramid && !ys.yi_unrolled && !want_transpose_l1 &&
+         !ys.yi_var.empty());
+    if (!ys.yi_var.empty() && !yi_outside_extra_4d && (!want_transpose_l1 || !ys.yii_var.empty())) {
         st.reorder_vars.push_back(ys.yi_var);
     }
     if (!zs.zi_var.empty()) {
@@ -559,12 +563,16 @@ void reorder_and_parallelize_cpu_root(StageScheduleSpec &st,
     if (fuse_xo_yo && !node.is_output && dims.pure_dims.size() >= 4 &&
         !node.has_slice_independent_pyramid) {
         // On 2D spatial tiles (`tx_outer_used > 0`), place extra channel/grid axes (`z, c`)
-        // INSIDE `(xo_var, yo_var)` so `fuse(xo_var, yo_var, pg_par)` parallelizes the 2D spatial
-        // tile grid and lets scatter-pinned 3D/4D producers fuse per `(xo, yo)` tile in L1/L2.
+        // INSIDE `pg_yi` and `(xo_var, yo_var)` so `fuse(xo_var, yo_var, pg_par)` parallelizes the
+        // 2D spatial tile grid and per-row 3D/4D producers (`cost`, `sum`, `histogram`) fuse at
+        // `pg_yi` in `Stack`/L1 without per-tile heap allocations.
         if (!zs.zo_var.empty()) {
             outer_dims.push_back(zs.zo_var);
         }
         push_remaining_pure_dims();
+        if (yi_outside_extra_4d) {
+            outer_dims.push_back(ys.yi_var);
+        }
         outer_dims.push_back(vs.xo_var);
         outer_dims.push_back(ys.yo_var);
     } else {
@@ -682,6 +690,7 @@ void apply_cpu_nested_tiling(FuncScheduleSpec &spec,
                              const CPUVectorDims &sel,
                              const Target &target,
                              const CPUCandidateConfig &cpu_cfg,
+                             const GrammarConfig &gtune,
                              const std::vector<int64_t> *compute_box_extents,
                              std::set<std::string> &used_vars) {
     // When the exact `box_required` extent `W` at `compute_at` satisfies `W >= 2 * V`
@@ -704,11 +713,24 @@ void apply_cpu_nested_tiling(FuncScheduleSpec &spec,
 
     std::string co_var;
     std::string ci_var;
-    if (sel.sec_idx >= 0 &&
-        (sel.sec_idx == 0 || (cpu_cfg.inner_permute_non_stride1 && dims.pure_dims[sel.sec_idx].is_constant)) &&
-        dims.pure_dims[sel.sec_idx].extent_est <= sel.reg_unroll_cap) {
-        const int c_ext = static_cast<int>(dims.pure_dims[sel.sec_idx].extent_est);
-        std::tie(co_var, ci_var) = split_and_unroll(st, dims.pure_dims[sel.sec_idx].var, c_ext, "pg_co", "pg_ci", used_vars);
+    if (sel.sec_idx >= 0) {
+        const DimBound &sec_dim = dims.pure_dims[sel.sec_idx];
+        const int64_t comp_sec_ext =
+            (compute_box_extents && static_cast<size_t>(sel.sec_idx) < compute_box_extents->size() &&
+             (*compute_box_extents)[static_cast<size_t>(sel.sec_idx)] > 0) ?
+                (*compute_box_extents)[static_cast<size_t>(sel.sec_idx)] :
+                sec_dim.extent_est;
+        const bool small_channel_unroll =
+            (dims.pure_dims.size() == 3 && gtune.specialize_max_const_extent > 0 &&
+             comp_sec_ext >= 2 && comp_sec_ext == sec_dim.extent_est &&
+             sec_dim.extent_est <= gtune.specialize_max_const_extent);
+        if ((sel.sec_idx == 0 || small_channel_unroll ||
+             (cpu_cfg.inner_permute_non_stride1 && sec_dim.is_constant && comp_sec_ext >= 2)) &&
+            sec_dim.extent_est <= sel.reg_unroll_cap) {
+            const int c_ext = static_cast<int>(sec_dim.extent_est);
+            std::tie(co_var, ci_var) =
+                split_and_unroll(st, sec_dim.var, c_ext, "pg_co", "pg_ci", used_vars);
+        }
     }
 
     int phase_y_idx = -1;
@@ -806,7 +828,7 @@ void apply_cpu_canonical_tiling(FuncScheduleSpec &spec,
         apply_cpu_root_tiling(spec, st, node, dims, sel, target, hw, eff_cpu_cfg, gtune, used_vars);
     } else {
         apply_cpu_nested_tiling(
-            spec, st, node, dims, sel, target, eff_cpu_cfg, compute_box_extents, used_vars);
+            spec, st, node, dims, sel, target, eff_cpu_cfg, gtune, compute_box_extents, used_vars);
     }
 }
 

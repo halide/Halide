@@ -43,6 +43,37 @@ uint64_t tier_budget_bytes(const ExplainContext &ctx, MemoryTierId tier) {
     return ctx.hw_model.memory.effective_budget(tier, fallback_tier_budget(ctx.tuning.tactics, tier));
 }
 
+bool is_zero_alu_alias(const FuncGraphInfo &dag,
+                       const FuncNode &node,
+                       bool allow_gpu_shared_hub_producer) {
+    if (node.stages.size() != 1 || !node.stages[0].is_pure ||
+        node.stages[0].ops.total_alu_ops() != 0 || node.stages[0].ops.loads != 1 ||
+        node.producers.size() != 1 || node.incoming_edges.size() != 1) {
+        return false;
+    }
+    const FuncNode *pnode = dag.find_node(node.producers[0]);
+    if (!pnode) {
+        return false;
+    }
+    const bool materialized_producer =
+        (pnode->stages.size() >= 2 || pnode->is_structural_cut || !can_inline_func(*pnode) ||
+         (allow_gpu_shared_hub_producer && pnode->consumers.size() >= 2));
+    if (!materialized_producer) {
+        return false;
+    }
+    const AccessRelation &rel = node.incoming_edges[0].relation;
+    if (rel.call_site_count != 1 || rel.dims.empty()) {
+        return false;
+    }
+    for (size_t d = 0; d < rel.dims.size(); ++d) {
+        const DimRelation &dr = rel.dims[d];
+        if (!dr.is_identity_on(static_cast<int>(d)) && dr.kind != CoordKind::Invariant) {
+            return false;
+        }
+    }
+    return true;
+}
+
 std::vector<int> resolve_group_sinks(const FuncGraphInfo &dag, const ScheduleTree &tree) {
     const int n = static_cast<int>(dag.nodes.size());
     std::vector<int> sink(static_cast<size_t>(n), -1);
@@ -422,7 +453,9 @@ StagingSpec build_edge_staging_spec(const TacticalContext &ctx,
                                     const std::vector<int64_t> &pbox,
                                     uint64_t est_bytes,
                                     MemoryType mem_type,
-                                    bool adapt_gpu_threads) {
+                                    bool adapt_gpu_threads,
+                                    int override_gpu_bx,
+                                    int override_gpu_by) {
     const bool is_gpu = ctx.hw_model.caps.is_gpu;
     StagingSpec wrap;
     wrap.kind = StagingKind::WrapEdge;
@@ -436,7 +469,9 @@ StagingSpec build_edge_staging_spec(const TacticalContext &ctx,
         GPUCandidateConfig fb;
         fb.bx = ctx.tuning.tactics.shared_merge_block_x;
         fb.by = ctx.tuning.tactics.shared_merge_block_y;
-        const auto [hbx, hby] = extract_effective_gpu_threads(anchor_spec, fb);
+        const auto [raw_hbx, raw_hby] = extract_effective_gpu_threads(anchor_spec, fb);
+        const int hbx = (override_gpu_bx > 0) ? override_gpu_bx : raw_hbx;
+        const int hby = (override_gpu_by > 0) ? override_gpu_by : raw_hby;
         const int64_t e0 = !pbox.empty() ? pbox[0] : 1;
         adapt_gpu_shared_in_threads(
             pnode, ctx.target, ctx.hw_model.raw_profile, e0, hbx, hby,

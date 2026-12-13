@@ -749,7 +749,12 @@ capabilities:
   DRAM/VRAM round trip on discrete GPUs or when intermediates exceed CPU
   LLC/Apple Silicon SLC). Host/device probes (`intermediate_alloc_ns_per_byte`,
   `gpu_kernel_launch_ns`, `sustained_stencil_gops`) populate
-  `HardwareProfile::memory_system` at startup. Funcs where recomputing wins
+  `HardwareProfile::memory_system` at startup; on GPU, DRAM-spilling
+  (`bytes > SLC`) zero-spatial-halo LUT volumes use the sustained GPU ALU rate
+  (`gpu_sustained_peak_fraction * peak_fp32_gflops`) rather than the
+  memory-bound stencil probe rate, while multi-consumer pure Funcs reading
+  computed (non-boundary-wrapper) producers and feeding multi-stage reductions
+  remain eligible for nested L1/L2 fusion. Funcs where recomputing wins
   (`FuncNode::prefer_inline`) are not cut when shared across subgraphs, and
   `Legality` rewrites unanchored `compute_root` placements of them (without
   `SplitCone`) to `ComputeInline`.
