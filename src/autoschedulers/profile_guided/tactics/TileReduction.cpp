@@ -553,13 +553,147 @@ private:
                                 if (!reuse_order.empty()) {
                                     align_and_order_storage(epi_cand, node.topo_index, reuse_order, {}, 0);
                                 }
-                                emit_move(out, "TileReduction:AccumulatorBlocking", node.name, std::move(epi_cand),
+                                emit_move(out, "TileReduction:AccumulatorBlocking", node.name, epi_cand,
                                           epi_node->subgraph_id, {node.name, epi_node->name}, prio,
                                           "fused " + std::to_string(mt.uc) + "x" + std::to_string(mt.ux) + "x" +
                                               std::to_string(mt.uy) + " register-blocked contraction into " +
                                               epi_node->name + "." + xo_var,
                                           ScheduleLock::Placement | ScheduleLock::Stages |
                                               ScheduleLock::SplitFactors | ScheduleLock::Storage);
+                                // Coupled RVar-slice producer fusion: if `node`'s reduction loop
+                                // (`pg_ro`) reads a private computed upstream producer (e.g.
+                                // `depthwise_convolved` + `input_bounded` feeding
+                                // `pointwise_convolved`), fuse that producer cone into
+                                // `(node, pg_ro)` in `Stack` so the micro-kernel reaches full
+                                // cross-stage locality in one step.
+                                std::string rvar_outer;
+                                if (ps->stages.size() >= 2) {
+                                    const SimulatedStage psim =
+                                        simulate_stage_loops(node, ctx.trace, ps->stages[1]);
+                                    if (psim.valid) {
+                                        for (int k = static_cast<int>(psim.inner_to_outer.size()) - 1; k >= 0; --k) {
+                                            const SimulatedLoop &sl = psim.inner_to_outer[static_cast<size_t>(k)];
+                                            if (sl.is_rvar && sl.annotation == LoopAnnotation::Serial) {
+                                                rvar_outer = sl.var;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                if (!rvar_outer.empty()) {
+                                    const uint64_t stack_cap = tier_budget_bytes(ctx, MemoryTierId::CPUStack);
+                                    const auto rfp = compute_loop_footprint(node, ctx.trace, ps->stages[1], rvar_outer);
+                                    if (rfp.has_value()) {
+                                        std::vector<int64_t> c_rbox = rfp->pure_box;
+                                        for (size_t d = 0; d < pbox.size() && d < c_rbox.size(); ++d) {
+                                            if (pbox[d] >= 1) {
+                                                c_rbox[d] = (std::min)(c_rbox[d], pbox[d]);
+                                            }
+                                        }
+                                        ScheduleTree coupled = std::move(epi_cand);
+                                        std::set<std::string> coupled_mut = {node.name, epi_node->name};
+                                        uint64_t used_stack = 0;
+                                        bool any_coupled = false;
+                                        for (const EdgeFootprint &ef : node.incoming_edges) {
+                                            if (ef.consumer_stage < 1 || !ef.binds_rvar_to_pure_dim) {
+                                                continue;
+                                            }
+                                            const FuncNode *rn = ctx.dag.find_node(ef.producer_name);
+                                            if (!rn || rn->is_output || is_extern_func(*rn) ||
+                                                rn->is_wrapper || rn->consumers.size() != 1) {
+                                                continue;
+                                            }
+                                            const bool is_real_compute =
+                                                (rn->stages.size() >= 2) ||
+                                                (!rn->stages.empty() && rn->stages[0].ops.total_alu_ops() > 0);
+                                            if (!is_real_compute) {
+                                                continue;
+                                            }
+                                            const FuncScheduleSpec *rs = coupled.find_func(rn->name);
+                                            if (!rs || rs->placement == PlacementKind::ComputeInline ||
+                                                rs->has_lock(ScheduleLock::Placement)) {
+                                                continue;
+                                            }
+                                            const std::vector<int64_t> rbox = compute_exact_producer_box_extents(
+                                                ctx.dag, *rn, node, c_rbox, &rfp->rvar_slices);
+                                            const uint64_t rbytes = compute_box_bytes(*rn, rbox);
+                                            if (rbytes == 0 || used_stack + rbytes > stack_cap) {
+                                                continue;
+                                            }
+                                            if (!attach_compute_at(coupled, ctx.dag, rn->topo_index, node.name,
+                                                                   rvar_outer, MemoryType::Stack,
+                                                                   /*hoist_storage=*/false)) {
+                                                continue;
+                                            }
+                                            if (FuncScheduleSpec *rfs = coupled.find_func(rn->name)) {
+                                                rfs->bound_extents.clear();
+                                                const std::vector<std::string> rargs = get_pure_storage_args(*rn);
+                                                for (size_t d = 0; d < rargs.size() && d < rbox.size() &&
+                                                                   d < rn->root_bounds.size();
+                                                     ++d) {
+                                                    if (rbox[d] >= 1 && rbox[d] < rn->root_bounds[d].extent_est &&
+                                                        rbox[d] <= ctx.tuning.tactics.rvar_slice_max_bound_extent) {
+                                                        rfs->bound_extents.push_back(
+                                                            BoundExtentSpec{rargs[d], static_cast<int>(rbox[d])});
+                                                    }
+                                                }
+                                                retile_attached(*rfs, *rn, ctx,
+                                                                DominanceLatticeLevel::OuterTileComputeAt, &rbox);
+                                            }
+                                            used_stack += rbytes;
+                                            coupled_mut.insert(rn->name);
+                                            any_coupled = true;
+                                            // Also stage any private stencil-reused boundary/input
+                                            // wrapper feeding `rn` in `Stack` at `(node, rvar_outer)`
+                                            // to amortize boundary clamping and index division.
+                                            for (const std::string &up_name : rn->producers) {
+                                                const FuncNode *up_n = ctx.dag.find_node(up_name);
+                                                if (!up_n || up_n->is_output || is_extern_func(*up_n) ||
+                                                    (up_n->is_wrapper && up_n->producers.empty()) ||
+                                                    up_n->consumers.size() != 1) {
+                                                    continue;
+                                                }
+                                                const int64_t up_area =
+                                                    max_outgoing_stencil_span(ctx.dag, *up_n, 0) *
+                                                    max_outgoing_stencil_span(ctx.dag, *up_n, 1) *
+                                                    max_outgoing_stencil_span(ctx.dag, *up_n, 2);
+                                                if (up_area < ctx.tuning.tactics.multi_consumer_stencil_min_area &&
+                                                    !up_n->has_boundary_clamp_select) {
+                                                    continue;
+                                                }
+                                                const std::vector<int64_t> up_box =
+                                                    compute_exact_producer_box_extents(ctx.dag, *up_n, *rn, rbox);
+                                                const uint64_t up_bytes = compute_box_bytes(*up_n, up_box);
+                                                if (up_bytes == 0 || used_stack + up_bytes > stack_cap) {
+                                                    continue;
+                                                }
+                                                if (attach_compute_at(coupled, ctx.dag, up_n->topo_index,
+                                                                      node.name, rvar_outer,
+                                                                      MemoryType::Stack,
+                                                                      /*hoist_storage=*/false)) {
+                                                    if (FuncScheduleSpec *ufs = coupled.find_func(up_name)) {
+                                                        retile_attached(*ufs, *up_n, ctx,
+                                                                        DominanceLatticeLevel::OuterTileComputeAt, &up_box);
+                                                    }
+                                                    used_stack += up_bytes;
+                                                    coupled_mut.insert(up_name);
+                                                }
+                                            }
+                                        }
+                                        if (any_coupled) {
+                                            emit_move(out, "TileReduction:AccumulatorBlocking", node.name,
+                                                      std::move(coupled), epi_node->subgraph_id,
+                                                      std::move(coupled_mut), prio,
+                                                      "fused " + std::to_string(mt.uc) + "x" +
+                                                          std::to_string(mt.ux) + "x" + std::to_string(mt.uy) +
+                                                          " register-blocked contraction into " + epi_node->name +
+                                                          "." + xo_var + " with coupled RVar producer cone at " +
+                                                          node.name + "." + rvar_outer,
+                                                      ScheduleLock::Placement | ScheduleLock::Stages |
+                                                          ScheduleLock::SplitFactors | ScheduleLock::Storage);
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -934,8 +1068,6 @@ private:
                     }
                 }
 
-                ScheduleTree unpaired_cand = cand;
-                bool shrunk_for_pair = false;
                 if (staged_wraps.size() >= 2) {
                     std::sort(staged_wraps.begin(), staged_wraps.end(),
                               [](const auto &a, const auto &b) { return a.first < b.first; });
@@ -949,66 +1081,13 @@ private:
                     };
                     StagingSpec *w0 = find_wrap(cand.funcs[static_cast<size_t>(i0)]);
                     StagingSpec *w1 = find_wrap(cand.funcs[static_cast<size_t>(i1)]);
-                    if (w0 && w1 && w0->by == w1->by &&
+                    if (w0 && w1 && w0->bx == w1->bx && w0->by == w1->by &&
                         ((w0->vec_lanes >= 2) == (w1->vec_lanes >= 2)) &&
                         ctx.dag.nodes[static_cast<size_t>(i0)].root_bounds.size() >= 2 &&
                         ctx.dag.nodes[static_cast<size_t>(i0)].root_bounds.size() ==
                             ctx.dag.nodes[static_cast<size_t>(i1)].root_bounds.size()) {
-                        if (w0->bx != w1->bx) {
-                            const int common_bx = (std::min)(w0->bx, w1->bx);
-                            const int64_t e0 = !staged_wraps[0].second.empty() ? staged_wraps[0].second[0] : 0;
-                            const int64_t e1 = !staged_wraps[1].second.empty() ? staged_wraps[1].second[0] : 0;
-                            const int64_t w0_need = static_cast<int64_t>(common_bx) * (std::max)(1, w0->vec_lanes);
-                            const int64_t w1_need = static_cast<int64_t>(common_bx) * (std::max)(1, w1->vec_lanes);
-                            if (common_bx >= 2 && (e0 == 0 || (e0 % w0_need) == 0) &&
-                                (e1 == 0 || (e1 % w1_need) == 0)) {
-                                w0->bx = common_bx;
-                                w1->bx = common_bx;
-                                shrunk_for_pair = true;
-                            }
-                        }
-                        if (w0->bx == w1->bx) {
-                            w1->compute_with_peer_func = ctx.dag.nodes[static_cast<size_t>(i0)].name;
-                        }
+                        w1->compute_with_peer_func = ctx.dag.nodes[static_cast<size_t>(i0)].name;
                     }
-                }
-
-                auto upgrade_async = [&](ScheduleTree &t) -> bool {
-                    if (staged_wraps.empty() || !gtune.enable_gpu_shared_async ||
-                        ctx.hw_model.caps.async_copy_units.empty()) {
-                        return false;
-                    }
-                    GPUCandidateConfig async_gcfg = eff_gcfg;
-                    async_gcfg.use_async_shared_copy = true;
-                    bool any_async = false;
-                    for (const auto &[widx, ibox] : staged_wraps) {
-                        FuncScheduleSpec &wfs = t.funcs[static_cast<size_t>(widx)];
-                        for (StagingSpec &vn : wfs.stagings) {
-                            if (vn.kind == StagingKind::WrapEdge &&
-                                vn.memory_type == MemoryType::GPUShared) {
-                                try_upgrade_to_gpu_shared_async(
-                                    ctx.dag.nodes[static_cast<size_t>(widx)], node, wfs.placement,
-                                    ibox, ctx.target, async_gcfg, gtune, vn);
-                                if (vn.memory_type == MemoryType::GPUSharedAsync) {
-                                    any_async = true;
-                                }
-                            }
-                        }
-                    }
-                    return any_async;
-                };
-
-                if (shrunk_for_pair) {
-                    const bool unp_async = upgrade_async(unpaired_cand);
-                    emit_move(out, "TileReduction:BlockRegisterAccumulator", node.name, std::move(unpaired_cand),
-                              node.subgraph_id, mutated, prio,
-                              "promoted GPU contraction accumulator to block-level MemoryType::Register (" +
-                                  std::to_string(eff_bx) + "x" + std::to_string(eff_by) + " threads, " +
-                                  std::to_string(cx) + "x" + std::to_string(cy) +
-                                  " register tile) with full-width " +
-                                  (unp_async ? std::string("GPUSharedAsync (cp.async)") : std::string("GPUShared")) +
-                                  " operand staging",
-                              ScheduleLock::Placement | ScheduleLock::Storage | ScheduleLock::Stages);
                 }
 
                 emit_move(out, "TileReduction:BlockRegisterAccumulator", node.name, std::move(cand),

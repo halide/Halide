@@ -42,7 +42,6 @@ PGAS_TEST(extension_fields_roundtrip_through_json_and_emitter) {
     cfg.grammar.enable_two_level_in_staging = false;
     cfg.grammar.enable_narrow_simd_widening = false;
     cfg.grammar.enable_cpu_async = false;
-    cfg.grammar.max_async_producers_per_subgraph = 2;
     cfg.grammar.enable_gpu_shared_async = false;
     cfg.grammar.cpu_prefetch_offset = 3;
     cfg.grammar.gpu_max_registers_candidates = {48, 64, 96};
@@ -57,7 +56,6 @@ PGAS_TEST(extension_fields_roundtrip_through_json_and_emitter) {
     PGAS_CHECK(!rt.grammar.enable_two_level_in_staging);
     PGAS_CHECK(!rt.grammar.enable_narrow_simd_widening);
     PGAS_CHECK(!rt.grammar.enable_cpu_async);
-    PGAS_CHECK(rt.grammar.max_async_producers_per_subgraph == 2);
     PGAS_CHECK(!rt.grammar.enable_gpu_shared_async);
     PGAS_CHECK(rt.grammar.cpu_prefetch_offset == 3);
     PGAS_CHECK(rt.grammar.gpu_max_registers_candidates.size() == 3 &&

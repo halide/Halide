@@ -179,9 +179,17 @@ struct SubgraphPlacementSummary {
 };
 
 // Maps subgraph placement counts into a coarse strategy archetype name before RDom/fusion suffixes.
-std::string classify_base_coarse_archetype(const SubgraphPlacementSummary &s, bool is_gpu) {
+std::string classify_base_coarse_archetype(const SubgraphPlacementSummary &s,
+                                           bool is_gpu,
+                                           const PrunerConfig &ptune) {
     if (is_gpu) {
         if (s.num_internal_root > 0) {
+            if (s.num_gpu_shared >= ptune.multi_kernel_shared_min_buffers) {
+                return "gpu_multi_kernel_shared";
+            }
+            if (s.num_shared_in >= ptune.multi_kernel_shared_min_buffers) {
+                return s.has_reg_in ? "gpu_multi_kernel_reg_in" : "gpu_multi_kernel_sh_in";
+            }
             return "gpu_multi_kernel";
         }
         if (s.num_gpu_shared == 1) {
@@ -225,7 +233,8 @@ std::string classify_base_coarse_archetype(const SubgraphPlacementSummary &s, bo
 DiversitySignature compute_diversity_signature(const ScheduleTree &candidate,
                                                const FuncGraphInfo &dag,
                                                const Subgraph &sg,
-                                               bool is_gpu) {
+                                               bool is_gpu,
+                                               const PrunerConfig &ptune) {
     const std::unordered_set<int> cut_sinks(sg.root_cut_func_indices.begin(),
                                             sg.root_cut_func_indices.end());
     SubgraphPlacementSummary summary;
@@ -337,7 +346,7 @@ DiversitySignature compute_diversity_signature(const ScheduleTree &candidate,
         }
     }
 
-    std::string coarse = classify_base_coarse_archetype(summary, is_gpu);
+    std::string coarse = classify_base_coarse_archetype(summary, is_gpu, ptune);
     const bool is_all_root = (coarse == "cpu_conservative_root" || coarse == "gpu_multi_kernel");
     if (summary.has_rfactor) {
         coarse += "+rfactor";
@@ -352,7 +361,9 @@ DiversitySignature compute_diversity_signature(const ScheduleTree &candidate,
         } else if (summary.num_shared_in > 0) {
             coarse += "+sh_in";
         }
-        if (summary.max_reg_unroll >= 4) {
+        if (summary.max_reg_unroll >= ptune.reg_unroll_archetype_large) {
+            coarse += "+reg8";
+        } else if (summary.max_reg_unroll >= ptune.reg_unroll_archetype_small) {
             coarse += "+reg2d";
         }
         if (summary.has_tensor_tile) {
@@ -554,7 +565,7 @@ std::vector<ScheduleTree> filter_and_rank_candidates(std::vector<ScheduleTree> c
         const uint64_t post_hash = cand.structural_hash();
         const bool is_gpu = sg ? candidate_uses_gpu(cand, *sg, dag, hw_model) : hw_model.caps.is_gpu;
         DiversitySignature sig = sg ?
-                                     compute_diversity_signature(cand, dag, *sg, is_gpu) :
+                                     compute_diversity_signature(cand, dag, *sg, is_gpu, tuning.pruner) :
                                      DiversitySignature{"default", "default"};
 
         const auto existing_it = feasible_by_hash.find(post_hash);

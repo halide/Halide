@@ -80,12 +80,17 @@ bool attach_compute_at(ScheduleTree &tree,
         !nothing_anchored_to(tree, node.name)) {
         return false;
     }
+    const bool moved = (spec.placement != PlacementKind::ComputeAt ||
+                        spec.compute_at_func != host_func || spec.compute_at_var != at_var);
     spec.placement = PlacementKind::ComputeAt;
     spec.compute_at_func = host_func;
     spec.compute_at_var = at_var;
     spec.store_at_func.clear();
     spec.store_at_var.clear();
     spec.fold_storage.reset();
+    if (moved) {
+        spec.bound_extents.clear();
+    }
     spec.hoist_storage = hoist_storage;
     if (!spec.has_lock(ScheduleLock::Storage)) {
         spec.memory_type = mem_type;
@@ -116,6 +121,7 @@ bool attach_sliding_ring(ScheduleTree &tree,
     spec.store_at_var = store_var;
     spec.compute_at_func = host_func;
     spec.compute_at_var = compute_var;
+    spec.bound_extents.clear();
     spec.hoist_storage = true;
     if (!spec.has_lock(ScheduleLock::Storage)) {
         spec.memory_type = MemoryType::Auto;

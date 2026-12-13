@@ -151,18 +151,10 @@ struct GrammarConfig {
     double l1d_budget_fraction = 0.75;
     double l2_budget_fraction = 0.85;
     double l2_smt_sharer_factor = 1.25;
-    double sliding_l1_segment_mult = 4.00;
     double apron_checkpoint_max_ratio = 2.5;
     int apron_checkpoint_min_points = 4096;
-    int coarse_recompute_min_points = 1024;
-    double coarse_recompute_multistage_ratio = 1.50;
-    int coarse_recompute_heavy_alu_ops = 16;
-    double coarse_recompute_heavy_ratio = 2.0;
-    double coarse_recompute_max_ratio = 4.0;
-    int gather_reorder_max_small_extent = 32;
 
     // Reduction RVar fusion, variance commutation & 2D/3D register-blocked micro-kernel bounds
-    double rvar_fusion_max_recompute_ratio = 1.50;
     int rvar_stage_chunk_size = 16;
     // Fraction of vector registers available to accumulators and unrolled live values (also
     // the Pruner's register unroll cap).
@@ -175,13 +167,11 @@ struct GrammarConfig {
     // Specialization, multi-consumer cone splitting, coprime padding & edge staging bounds
     int specialize_max_const_extent = 4;
     bool specialize_estimate_equality = false;
+    bool specialize_unit_dim0_divisor = true;
     int max_param_guards = 6;
-    int max_explicit_fold_rows = 128;
     uint64_t large_gpu_table_inline_bytes = 67108864ULL;
     int clone_in_max_consumers = 4;
-    double clone_in_max_recompute_ratio = 2.0;
     double coprime_pad_max_overhead_ratio = 0.25;
-    double clamp_stage_min_saved_ops_per_byte = 1.0;
 
     // Physical dispatch/stack/workgroup & GPU occupancy/staging boundaries
     int stack_alloc_max_bytes = 12288;
@@ -190,16 +180,13 @@ struct GrammarConfig {
     double gpu_shared_utilization_cap = 0.75;
     int portable_gpu_max_workgroup = 256;
     int gpu_thread_local_max_bytes = 256;
-    double gpu_thread_local_max_recompute = 1.25;
     double gpu_min_blocks_per_sm = 2.0;
-    double gpu_shared_stage_min_reuse = 2.0;
 
     // Extensions 1-4: Reuse-matrix axis, two-level staging, narrow SIMD, software pipelining & occupancy
     bool enable_reuse_matrix_axis = true;
     bool enable_two_level_in_staging = true;
     bool enable_narrow_simd_widening = true;
     bool enable_cpu_async = true;
-    int max_async_producers_per_subgraph = 1;
     bool enable_gpu_shared_async = true;
     int cpu_prefetch_offset = 2;
     std::vector<int> gpu_max_registers_candidates = {32, 48, 64, 96, 128};
@@ -253,6 +240,29 @@ struct PrunerConfig {
     double gpu_sustained_peak_fraction = 0.35;
     double cpu_sustained_peak_fraction = 0.40;
     double slc_over_dram_bw = 2.5;
+    double l2_over_dram_bw = 6.0;
+    double l1_over_dram_bw = 14.0;
+    double slc_utilization_cap = 0.85;
+
+    // HardwareModel compute-unit throughput multipliers (relative to profile peak FP32 rate)
+    double scalar_peak_fraction = 0.05;
+    double dot_product_peak_mult = 4.0;
+    double sme_streaming_peak_mult = 1.5;
+    double amx_peak_mult = 8.0;
+    double wmma_peak_mult = 4.0;
+    double metal_simdgroup_matrix_peak_mult = 2.0;
+
+    // HardwareModel fallback tier capacities when a hardware profile leaves a field at 0
+    uint64_t default_l1d_bytes = 32768;
+    uint64_t default_l2_bytes = 1048576;
+    uint64_t default_thread_stack_bytes = 1048576;
+    uint64_t default_gpu_shared_bytes = 32768;
+    uint64_t tile_register_bytes = 8192;
+
+    // Archetype classification thresholds for diversity-preserving candidate selection
+    int multi_kernel_shared_min_buffers = 2;
+    int reg_unroll_archetype_small = 4;
+    int reg_unroll_archetype_large = 8;
 };
 
 enum class SurrogateMode {
@@ -331,10 +341,7 @@ struct TacticsConfig {
     double guard_synthesis_priority = -1.5e4;
     double local_rewrite_priority = -1e4;
 
-    // Phase 2 tactic seeding and Phase 4 group-merge / neighborhood bounds
-    int tactic_seed_count = 4;
-    int tactic_insert_pos = 2;
-    int max_tactic_insertions = 8;
+    // Phase 4 group-merge / neighborhood bounds
     int max_merge_producers = 8;
     int max_lca_outward_steps = 3;
     int max_lca_inward_steps = 2;
@@ -386,6 +393,15 @@ struct TacticsConfig {
     int accumulator_blocking_max_cpu_shapes = 4;
     int accumulator_blocking_max_gpu_shapes = 2;
     int contraction_min_rvar_extent = 16;
+    int multi_consumer_stencil_min_area = 3;
+    int multi_consumer_stencil_inline_max_alu = 3;
+    int chain_staging_min_edges = 4;
+    int chain_staging_min_stencil_area = 9;
+    int chain_staging_coarsen_factor = 2;
+    int inline_max_realized_siblings = 4;
+    int pyramid_hoist_vec_mult = 2;
+    int pyramid_hoist_unroll_y = 2;
+    int pyramid_graft_max_seeds = 2;
 };
 
 struct TuningConfig {

@@ -3,6 +3,7 @@
 #include "analysis/Dataflow.h"
 #include "schedule/State.h"
 #include "synthesis/Storage.h"
+#include "synthesis/Tiling.h"
 #include "util/Format.h"
 
 #include <algorithm>
@@ -401,7 +402,7 @@ void propose_rvar_slice_staging(const TacticalContext &ctx,
                 if (is_gpu) {
                     retile_attached_gpu_shared(*fs, pnode, ctx, pbox, cspec);
                 } else {
-                    retile_attached(*fs, pnode, ctx, DominanceLatticeLevel::OuterTileComputeAt);
+                    retile_attached(*fs, pnode, ctx, DominanceLatticeLevel::OuterTileComputeAt, &pbox);
                 }
             }
             emit_move(out, "StageOperand:RVarSlice", pnode.name, cand,
@@ -414,17 +415,25 @@ void propose_rvar_slice_staging(const TacticalContext &ctx,
             // Coupled RVar Cone Fusion: recursively pull private single-consumer upstream
             // producers of `pnode` (e.g. `input_bounded -> depthwise_convolved`, or
             // `d -> blur_d_y -> blur_d` in `nl_means`) into `(cnode, rvar_loop)` when the
-            // combined slice fits `tier_budget`.
+            // live slice fits `tier_budget`. Zero-ALU identity aliases (e.g. Halide's `sum(...)`
+            // pure wrappers `blur_d_y`, `d$1`) are inlined at zero shared-memory cost so the
+            // entire linear chain shares sequential liveness slots inside `GPUShared`.
             ScheduleTree cone_cand = cand;
             uint64_t cone_bytes = slice_bytes;
             std::set<std::string> cone_mutated = {pnode.name, cnode->name};
-            std::vector<std::pair<int, std::vector<int64_t>>> worklist = {{pnode.topo_index, pbox}};
+            struct ConeWorkItem {
+                int idx;
+                std::vector<int64_t> box;
+                uint64_t materialized_bytes;
+            };
+            std::vector<ConeWorkItem> worklist = {{pnode.topo_index, pbox, slice_bytes}};
             std::set<int> visited = {pnode.topo_index};
             bool added_upstream = false;
+            int materialized_upstream_count = 0;
             while (!worklist.empty()) {
-                const auto [cur_idx, cur_box] = worklist.back();
+                const ConeWorkItem cur = worklist.back();
                 worklist.pop_back();
-                const FuncNode &cur_n = ctx.dag.nodes[static_cast<size_t>(cur_idx)];
+                const FuncNode &cur_n = ctx.dag.nodes[static_cast<size_t>(cur.idx)];
                 for (const std::string &up_name : cur_n.producers) {
                     const FuncNode *up_n = ctx.dag.find_node(up_name);
                     if (!up_n || up_n->is_output || is_extern_func(*up_n) ||
@@ -433,14 +442,54 @@ void propose_rvar_slice_staging(const TacticalContext &ctx,
                         continue;
                     }
                     const FuncScheduleSpec *up_spec = cone_cand.find_func(up_name);
-                    if (!up_spec || up_spec->placement != PlacementKind::ComputeRoot ||
-                        up_spec->has_lock(ScheduleLock::Placement)) {
+                    if (!up_spec || up_spec->has_lock(ScheduleLock::Placement)) {
                         continue;
                     }
                     const std::vector<int64_t> up_box =
-                        compute_exact_producer_box_extents(ctx.dag, *up_n, cur_n, cur_box);
+                        compute_exact_producer_box_extents(ctx.dag, *up_n, cur_n, cur.box);
+                    const bool is_identity_alias =
+                        (up_n->stages.size() == 1 && up_n->stages[0].is_pure &&
+                         up_n->stages[0].ops.total_alu_ops() == 0 && up_n->producers.size() == 1 &&
+                         up_n->incoming_edges.size() == 1 &&
+                         up_n->incoming_edges[0].relation.is_pointwise_identity());
+                    if (is_identity_alias && can_inline_func(*up_n)) {
+                        if (up_spec->placement != PlacementKind::ComputeInline) {
+                            if (inline_func(cone_cand, ctx.dag, up_n->topo_index)) {
+                                cone_mutated.insert(up_name);
+                                added_upstream = true;
+                            }
+                        }
+                        worklist.push_back({up_n->topo_index, up_box, cur.materialized_bytes});
+                        continue;
+                    }
+                    if (up_spec->placement == PlacementKind::ComputeInline) {
+                        const int64_t up_area =
+                            max_outgoing_stencil_span(ctx.dag, *up_n, 0) *
+                            max_outgoing_stencil_span(ctx.dag, *up_n, 1) *
+                            max_outgoing_stencil_span(ctx.dag, *up_n, 2);
+                        const bool stage_inlined_boundary =
+                            !is_gpu &&
+                            (up_n->has_boundary_clamp_select ||
+                             up_area >= ctx.tuning.tactics.multi_consumer_stencil_min_area) &&
+                            !up_n->producers.empty();
+                        if (!stage_inlined_boundary) {
+                            // Keep cheap inlined intermediates (e.g. `blur_d` in `nl_means`)
+                            // inlined while continuing traversal to their materialized producers.
+                            worklist.push_back({up_n->topo_index, up_box, cur.materialized_bytes});
+                            continue;
+                        }
+                    } else if (up_spec->placement != PlacementKind::ComputeRoot) {
+                        continue;
+                    }
                     const uint64_t up_bytes = compute_box_bytes(*up_n, up_box);
-                    if (up_bytes == 0 || cone_bytes + up_bytes > tier_budget) {
+                    // On a linear single-consumer GPUShared chain, only the producer and its
+                    // immediate materialized consumer are simultaneously live (`StorageFolding` /
+                    // shared-memory overlay reuses dead buffers).
+                    const bool fits_tier =
+                        (up_bytes > 0) &&
+                        (is_gpu ? (cur.materialized_bytes + up_bytes <= tier_budget) :
+                                  (cone_bytes + up_bytes <= tier_budget));
+                    if (!fits_tier) {
                         continue;
                     }
                     const MemoryType up_mem =
@@ -452,13 +501,23 @@ void propose_rvar_slice_staging(const TacticalContext &ctx,
                             if (is_gpu) {
                                 retile_attached_gpu_shared(*ufs, *up_n, ctx, up_box, cspec);
                             } else {
-                                retile_attached(*ufs, *up_n, ctx, DominanceLatticeLevel::OuterTileComputeAt);
+                                retile_attached(*ufs, *up_n, ctx, DominanceLatticeLevel::OuterTileComputeAt, &up_box);
                             }
                         }
-                        cone_bytes += up_bytes;
+                        cone_bytes = is_gpu ? (std::max)(cone_bytes, cur.materialized_bytes + up_bytes) :
+                                              (cone_bytes + up_bytes);
                         cone_mutated.insert(up_name);
                         added_upstream = true;
-                        worklist.emplace_back(up_n->topo_index, up_box);
+                        ++materialized_upstream_count;
+                        if (is_gpu && materialized_upstream_count == 1) {
+                            emit_move(out, "StageOperand:CoupledRVarCone", pnode.name, cone_cand,
+                                      cnode->subgraph_id, cone_mutated, prio,
+                                      "fused immediate coupled RVar producer (" +
+                                          format_bytes(static_cast<double>(cone_bytes)) + " slice) at " +
+                                          cnode->name + "." + rvar_loop + " in GPUShared",
+                                      ScheduleLock::Placement | ScheduleLock::Storage | ScheduleLock::Stages);
+                        }
+                        worklist.push_back({up_n->topo_index, up_box, up_bytes});
                     }
                 }
             }
@@ -816,11 +875,195 @@ public:
         return {};
     }
 
+// Uniformly stages every root-to-root stencil edge in a deep 2D GPU stencil chain (e.g. 32-stage
+// 5x5 stencil chains) into `GPUShared` (`.in()`) and optionally double-stages loads into `Register`
+// (`.in().in()`) with 2x2 thread coarsening so all stages share global loads in one move.
+static void propose_gpu_chain_shared_staging(const TacticalContext &ctx,
+                                             const ScheduleTree &base_tree,
+                                             std::vector<ScheduleMove> &out) {
+    if (!ctx.hw_model.caps.is_gpu) {
+        return;
+    }
+    const TacticsConfig &ttune = ctx.tuning.tactics;
+    const uint64_t shared_budget = tier_budget_bytes(ctx, MemoryTierId::GPUShared);
+    const uint64_t hw_shared =
+        ctx.hw_model.raw_profile.gpu.threadgroup_memory_bytes > 0 ?
+            ctx.hw_model.raw_profile.gpu.threadgroup_memory_bytes :
+            shared_budget;
+    const uint64_t cap = (std::min)(hw_shared, shared_budget);
+    const double prio = ttune.local_rewrite_priority;
+    const int max_wg = (std::max)(ttune.min_gpu_threads_per_block, ctx.hw_model.caps.max_gpu_workgroup_threads);
+    const size_t min_edges = static_cast<size_t>((std::max)(2, ttune.chain_staging_min_edges));
+    const int64_t min_stencil_area = static_cast<int64_t>((std::max)(2, ttune.chain_staging_min_stencil_area));
+    const int coarsen = (std::max)(1, ttune.chain_staging_coarsen_factor);
+
+    for (const Subgraph &sg : ctx.dag.subgraphs) {
+        if (ctx.target_subgraph_id >= 0 && sg.id != ctx.target_subgraph_id) {
+            continue;
+        }
+        if (sg.func_indices.size() <= min_edges) {
+            continue;
+        }
+        // Collect root-to-root 2D multi-tap stencil edges (`stencil_area >= min_stencil_area`).
+        std::vector<std::pair<int, int>> chain_edges;
+        for (int ci : sg.func_indices) {
+            if (ci < 0 || static_cast<size_t>(ci) >= ctx.dag.nodes.size()) {
+                continue;
+            }
+            const FuncNode &cnode = ctx.dag.nodes[static_cast<size_t>(ci)];
+            if (is_extern_func(cnode) || cnode.stages.size() != 1 || !cnode.stages[0].is_pure ||
+                cnode.root_bounds.size() != 2) {
+                continue;
+            }
+            const FuncScheduleSpec *cspec = base_tree.find_func(cnode.name);
+            if (!cspec || cspec->placement != PlacementKind::ComputeRoot ||
+                cspec->has_lock(ScheduleLock::Stages)) {
+                continue;
+            }
+            // Find the single direct (or through 1 inlined copy) materialized root producer.
+            const FuncNode *pnode = nullptr;
+            int64_t area = 1;
+            for (const EdgeFootprint &ef : cnode.incoming_edges) {
+                const FuncNode *cand_p = ctx.dag.find_node(ef.producer_name);
+                if (!cand_p) continue;
+                const FuncScheduleSpec *ps = base_tree.find_func(cand_p->name);
+                if (ps && ps->placement == PlacementKind::ComputeInline && cand_p->producers.size() == 1) {
+                    cand_p = ctx.dag.find_node(cand_p->producers[0]);
+                    ps = cand_p ? base_tree.find_func(cand_p->name) : nullptr;
+                }
+                if (!cand_p || !ps || ps->placement != PlacementKind::ComputeRoot ||
+                    ps->has_lock(ScheduleLock::Storage) || has_staging(*ps, StagingKind::WrapEdge) ||
+                    cand_p->root_bounds.size() != 2 || cand_p->consumers.size() != 1) {
+                    continue;
+                }
+                const std::vector<int64_t> unit_box(2, 1);
+                const std::vector<int64_t> ebox =
+                    compute_exact_producer_box_extents(ctx.dag, *cand_p, cnode, unit_box);
+                const int64_t earea =
+                    (ebox.size() >= 2) ? ((std::max<int64_t>)(1, ebox[0]) * (std::max<int64_t>)(1, ebox[1])) : 1;
+                if (earea >= min_stencil_area) {
+                    pnode = cand_p;
+                    area = earea;
+                    break;
+                }
+            }
+            if (pnode != nullptr && area >= min_stencil_area) {
+                chain_edges.emplace_back(pnode->topo_index, cnode.topo_index);
+            }
+        }
+        if (chain_edges.size() < min_edges) {
+            continue;
+        }
+
+        const std::vector<std::pair<int, int>> block_shapes = {
+            {ttune.shared_merge_block_x, ttune.shared_merge_block_y},
+            {ttune.clone_block_x, ttune.clone_block_y},
+        };
+        for (const auto &[bx, by] : block_shapes) {
+            if (bx <= 0 || by <= 0 || bx * by > max_wg) {
+                continue;
+            }
+            ScheduleTree sh_cand = base_tree;
+            ScheduleTree reg_cand = base_tree;
+            std::set<std::string> mutated;
+            size_t sh_count = 0;
+            size_t reg_count = 0;
+
+            GPUCandidateConfig gcfg;
+            gcfg.bx = bx;
+            gcfg.by = by;
+            gcfg.coarsen_x = coarsen;
+            gcfg.coarsen_y = coarsen;
+            gcfg.stage_rvar_in_shared = true;
+            gcfg.lattice_level = DominanceLatticeLevel::AllRoot;
+
+            for (const auto &[pidx, cidx] : chain_edges) {
+                const FuncNode &pnode = ctx.dag.nodes[static_cast<size_t>(pidx)];
+                const FuncNode &cnode = ctx.dag.nodes[static_cast<size_t>(cidx)];
+                FuncScheduleSpec *cs_sh = sh_cand.find_func(cnode.name);
+                FuncScheduleSpec *cs_reg = reg_cand.find_func(cnode.name);
+                if (!cs_sh || !cs_reg) {
+                    continue;
+                }
+                apply_stage_schedules(*cs_sh, cnode, ctx.trace, ctx.target, ctx.hw_model.raw_profile,
+                                      CPUCandidateConfig{}, gcfg, ctx.tuning.grammar);
+                cs_sh->never_partition_all = true;
+                *cs_reg = *cs_sh;
+
+                if (cs_sh->stages.empty()) {
+                    continue;
+                }
+                std::string outer_var;
+                const SimulatedStage sim = simulate_stage_loops(cnode, ctx.trace, cs_sh->stages[0]);
+                if (!sim.valid) {
+                    continue;
+                }
+                for (const SimulatedLoop &sl : sim.inner_to_outer) {
+                    if (sl.annotation == LoopAnnotation::GPUBlock) {
+                        outer_var = sl.var;
+                        break;
+                    }
+                }
+                if (outer_var.empty()) {
+                    continue;
+                }
+                const auto loop_fp = compute_loop_footprint(cnode, ctx.trace, cs_sh->stages[0], outer_var);
+                if (!loop_fp.has_value()) {
+                    continue;
+                }
+                const std::vector<int64_t> pbox =
+                    compute_exact_producer_box_extents(ctx.dag, pnode, cnode, loop_fp->pure_box);
+                const uint64_t box_bytes = compute_box_bytes(pnode, pbox);
+                if (box_bytes == 0 || box_bytes > cap) {
+                    continue;
+                }
+                StagingSpec wrap = build_edge_staging_spec(
+                    ctx, pnode, PlacementKind::ComputeRoot, cnode, *cs_sh, {cnode.name}, outer_var,
+                    pbox, box_bytes, MemoryType::GPUShared);
+                StagingSpec wrap_reg = wrap;
+                try_attach_register_load_stage_in(
+                    ctx.dag, pnode, cnode, *cs_reg, loop_fp->pure_box, gcfg, ctx.tuning.grammar, wrap_reg);
+
+                if (wrap_stage_edge(sh_cand, ctx.dag, pidx, std::move(wrap))) {
+                    mutated.insert(pnode.name);
+                    mutated.insert(cnode.name);
+                    ++sh_count;
+                }
+                if (wrap_reg.stage_loads_in_registers &&
+                    wrap_stage_edge(reg_cand, ctx.dag, pidx, std::move(wrap_reg))) {
+                    ++reg_count;
+                }
+            }
+
+            if (sh_count >= min_edges) {
+                emit_move(out, "StageOperand:ChainSharedStaging",
+                          ctx.dag.nodes[static_cast<size_t>(chain_edges.back().second)].name,
+                          std::move(sh_cand), sg.id, mutated, prio,
+                          "staged " + std::to_string(sh_count) + " stencil chain edges in GPUShared with " +
+                              std::to_string(bx) + "x" + std::to_string(by) + " blocks (" +
+                              std::to_string(coarsen) + "x" + std::to_string(coarsen) + " coarsened)",
+                          ScheduleLock::Storage | ScheduleLock::Stages);
+            }
+            if (reg_count >= min_edges) {
+                emit_move(out, "StageOperand:ChainDoubleStageRegister",
+                          ctx.dag.nodes[static_cast<size_t>(chain_edges.back().second)].name,
+                          std::move(reg_cand), sg.id, std::move(mutated), prio,
+                          "double-staged " + std::to_string(reg_count) +
+                              " stencil chain edges via GPUShared->Register (.in().in()) with " +
+                              std::to_string(bx) + "x" + std::to_string(by) + " blocks (" +
+                              std::to_string(coarsen) + "x" + std::to_string(coarsen) + " coarsened)",
+                          ScheduleLock::Storage | ScheduleLock::Stages);
+            }
+        }
+    }
+}
+
     void propose(const TacticalContext &ctx,
                  const ScheduleTree &base_tree,
                  std::vector<ScheduleMove> &out) const override {
         propose_memory_tier_promotion(ctx, base_tree, out);
         propose_edge_operand_staging(ctx, base_tree, out);
+        propose_gpu_chain_shared_staging(ctx, base_tree, out);
         propose_rvar_slice_staging(ctx, base_tree, out);
         propose_external_gather_staging(ctx, base_tree, out);
         propose_async_shared_copy(ctx, base_tree, out);

@@ -627,7 +627,7 @@ pyr_level_1
 pyr_dx_1
     .compute_root();
 
-== phase2 subgraph 0 raw=168 ==
+== phase2 subgraph 0 raw=169 ==
 raw[0] hash=0xb2deed45eee31340 {block=24 inline=6 root=12 thread=24} feasible=1 tlb_repair=0 roofline_ns=6.541e+04
 raw[1] hash=0xc2e661cfeab514a8 {block=24 inline=6 root=12 thread=24} feasible=1 tlb_repair=0 roofline_ns=6.541e+04
 raw[2] hash=0xe48288c231c7349b {block=24 inline=6 lane=1 root=12 thread=23} feasible=1 tlb_repair=0 roofline_ns=6.533e+04
@@ -636,192 +636,193 @@ raw[4] hash=0x38bfac3ee35711a6 {block=24 inline=6 lane=1 root=12 thread=23 unrol
 raw[5] hash=0x021805c70c123458 {block=24 inline=6 root=12 thread=24} feasible=1 tlb_repair=0 roofline_ns=6.533e+04
 raw[6] hash=0xd5d373c7312e300c {block=24 inline=6 root=12 thread=24} feasible=1 tlb_repair=0 roofline_ns=6.528e+04
 raw[7] hash=0x9f3fc67da56b378d {block=24 inline=6 lane=1 root=12 thread=23} feasible=1 tlb_repair=0 roofline_ns=6.528e+04
-raw[8] hash=0x6cdcd8e35f67f17d {at=4 block=10 inline=9 lane=1 mem_GPUShared=4 root=5 thread=17 unroll=1} feasible=1 tlb_repair=0 roofline_ns=1.939e+04
-raw[9] hash=0xaa64a0102d7faa48 {at=1 block=22 inline=6 mem_GPUShared=1 root=11 thread=24} feasible=1 tlb_repair=0 roofline_ns=5.853e+04
-raw[10] hash=0x14ea5531a1c50600 {block=24 inline=6 root=12 thread=24 unroll=8} feasible=1 tlb_repair=0 roofline_ns=6.608e+04
-raw[11] hash=0xfff2b4aaebbcab0a {block=24 inline=6 root=12 thread=24 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=6.541e+04
-raw[12] hash=0x332f0693e9d78d9b {block=24 inline=6 root=12 thread=24 unroll=2} feasible=1 tlb_repair=0 roofline_ns=6.522e+04
-raw[13] hash=0x991770eba2239d06 {block=24 fdir1=1 inline=6 lane=1 max_regs=1 root=12 thread=23 unroll=1} feasible=1 tlb_repair=0 roofline_ns=6.559e+04
-raw[14] hash=0xe1b9d10415e6747f {at=4 block=10 inline=9 mem_GPUShared=4 root=5 thread=18} feasible=1 tlb_repair=0 roofline_ns=1.916e+04
-raw[15] hash=0xd0a4c6c9e742f704 {at=1 block=22 inline=6 lane=1 mem_GPUShared=1 root=11 thread=23 unroll=1} feasible=1 tlb_repair=0 roofline_ns=5.876e+04
-raw[16] hash=0x68930e985c26fe68 {block=24 inline=6 root=12 thread=24 unroll=8} feasible=1 tlb_repair=0 roofline_ns=6.608e+04
-raw[17] hash=0xd6233e6470f51752 {block=24 inline=6 root=12 thread=24 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=6.541e+04
-raw[18] hash=0x87bdde57a4d264b3 {block=24 inline=6 root=12 thread=24 unroll=2} feasible=1 tlb_repair=0 roofline_ns=6.522e+04
-raw[19] hash=0xe40293467405c077 {at=4 block=10 inline=9 mem_GPUShared=4 root=5 thread=18} feasible=1 tlb_repair=0 roofline_ns=1.916e+04
-raw[20] hash=0x17e61a481a1ec4e8 {at=1 block=22 inline=6 mem_GPUShared=1 root=11 thread=24} feasible=1 tlb_repair=0 roofline_ns=5.853e+04
-raw[21] hash=0xc8978749e42e065b {block=24 inline=6 lane=1 root=12 thread=23 unroll=8} feasible=1 tlb_repair=0 roofline_ns=6.599e+04
-raw[22] hash=0x332b952535704f59 {block=24 inline=6 lane=1 root=12 thread=23 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=6.533e+04
-raw[23] hash=0x8a254286811c1b30 {block=24 inline=6 lane=1 root=12 thread=23 unroll=2} feasible=1 tlb_repair=0 roofline_ns=6.513e+04
-raw[24] hash=0xcb49921b37fa6807 {at=4 block=10 inline=9 mem_GPUShared=4 root=5 thread=18} feasible=1 tlb_repair=0 roofline_ns=1.904e+04
-raw[25] hash=0x243c53be0eba9768 {at=1 block=22 inline=6 mem_GPUShared=1 root=11 thread=24} feasible=1 tlb_repair=0 roofline_ns=5.841e+04
-raw[26] hash=0x7d9629adeb58366c {block=24 inline=6 lane=1 root=12 thread=23 unroll=9} feasible=1 tlb_repair=0 roofline_ns=6.599e+04
-raw[27] hash=0x586812402624b6c6 {block=24 inline=6 lane=1 root=12 thread=23 unroll=1 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=6.533e+04
-raw[28] hash=0x1f2fd059c25c68c3 {block=24 inline=6 lane=1 root=12 thread=23 unroll=3} feasible=1 tlb_repair=0 roofline_ns=6.513e+04
-raw[29] hash=0xce5687d1ea99cc04 {at=4 block=10 inline=9 lane=1 mem_GPUShared=4 root=5 thread=17} feasible=1 tlb_repair=0 roofline_ns=1.904e+04
-raw[30] hash=0xfa44134345d586a7 {at=1 block=22 inline=6 lane=1 mem_GPUShared=1 root=11 thread=23} feasible=1 tlb_repair=0 roofline_ns=5.841e+04
-raw[31] hash=0xdde8b4e53c73c166 {block=24 inline=6 lane=1 root=12 thread=23 unroll=9} feasible=1 tlb_repair=0 roofline_ns=6.625e+04
-raw[32] hash=0x7dd9cacd1121a774 {block=24 inline=6 lane=1 root=12 thread=23 unroll=1 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=6.559e+04
-raw[33] hash=0x43d79a5e87387e65 {block=24 inline=6 lane=1 root=12 thread=23 unroll=3} feasible=1 tlb_repair=0 roofline_ns=6.539e+04
-raw[34] hash=0xce68efc51e6061eb {at=4 block=10 inline=9 lane=1 mem_GPUShared=4 root=5 thread=17 unroll=1} feasible=1 tlb_repair=0 roofline_ns=1.904e+04
-raw[35] hash=0xa15b62a00a7c36b6 {at=1 block=22 inline=6 lane=1 mem_GPUShared=1 root=11 thread=23 unroll=1} feasible=1 tlb_repair=0 roofline_ns=5.841e+04
-raw[36] hash=0x11320eb052419b18 {block=24 inline=6 root=12 thread=24 unroll=8} feasible=1 tlb_repair=0 roofline_ns=6.599e+04
-raw[37] hash=0x5b8bb7b63025a1c2 {block=24 inline=6 root=12 thread=24 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=6.533e+04
-raw[38] hash=0x9428ccf96a2ae223 {block=24 inline=6 root=12 thread=24 unroll=2} feasible=1 tlb_repair=0 roofline_ns=6.513e+04
-raw[39] hash=0xb40e40817d7faa33 {at=4 block=10 inline=9 mem_GPUShared=4 root=5 thread=18} feasible=1 tlb_repair=0 roofline_ns=1.898e+04
-raw[40] hash=0x6b593d32b8b6bea8 {at=1 block=22 inline=6 mem_GPUShared=1 root=11 thread=24} feasible=1 tlb_repair=0 roofline_ns=5.836e+04
-raw[41] hash=0xd7f1e596aecab0cc {block=24 inline=6 root=12 thread=24 unroll=8} feasible=1 tlb_repair=0 roofline_ns=6.595e+04
-raw[42] hash=0xa2a83d3b70c87d06 {block=24 inline=6 root=12 thread=24 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=6.528e+04
-raw[43] hash=0x1f60d62b30b8183f {block=24 inline=6 root=12 thread=24 unroll=2} feasible=1 tlb_repair=0 roofline_ns=6.509e+04
-raw[44] hash=0x22aae64e1a09c116 {at=4 block=10 inline=9 lane=1 mem_GPUShared=4 root=5 thread=17} feasible=1 tlb_repair=0 roofline_ns=1.898e+04
-raw[45] hash=0x2f46bfce4211abcf {at=1 block=22 inline=6 lane=1 mem_GPUShared=1 root=11 thread=23} feasible=1 tlb_repair=0 roofline_ns=5.836e+04
-raw[46] hash=0x5e20428111d3414d {block=24 inline=6 lane=1 root=12 thread=23 unroll=8} feasible=1 tlb_repair=0 roofline_ns=6.595e+04
-raw[47] hash=0x70195b2f18db975f {block=24 inline=6 lane=1 root=12 thread=23 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=6.528e+04
-raw[48] hash=0x26de5ee93881745e {block=24 inline=6 lane=1 root=12 thread=23 unroll=2} feasible=1 tlb_repair=0 roofline_ns=6.509e+04
-raw[49] hash=0x7f6609e1b359fc0b {block=22 inline=7 root=11 thread=22} feasible=1 tlb_repair=0 roofline_ns=5.323e+04
-raw[50] hash=0xfdc8e6848a6c78ac {block=24 inline=6 root=12 thread=24 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=6.541e+04
-raw[51] hash=0x414c4de99c926b97 {block=24 inline=6 root=12 thread=24 unroll=2} feasible=1 tlb_repair=0 roofline_ns=6.548e+04
-raw[52] hash=0x274ae3455bb7e163 {block=22 inline=7 root=11 thread=22} feasible=1 tlb_repair=0 roofline_ns=5.323e+04
-raw[53] hash=0x90e730164e058714 {block=24 inline=6 root=12 thread=24 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=6.541e+04
-raw[54] hash=0x4fe95ea0aa1d425f {block=24 inline=6 root=12 thread=24 unroll=2} feasible=1 tlb_repair=0 roofline_ns=6.548e+04
-raw[55] hash=0xb87cddec53b85ca0 {block=22 inline=7 lane=1 root=11 thread=21} feasible=1 tlb_repair=0 roofline_ns=5.315e+04
-raw[56] hash=0x5e34939ee52310ef {block=24 inline=6 lane=1 root=12 thread=23 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=6.533e+04
-raw[57] hash=0xce16555c7585dae4 {block=24 inline=6 lane=1 root=12 thread=23 unroll=2} feasible=1 tlb_repair=0 roofline_ns=6.539e+04
-raw[58] hash=0x2737a5995921fef3 {block=22 inline=7 lane=1 root=11 thread=21 unroll=1} feasible=1 tlb_repair=0 roofline_ns=5.315e+04
-raw[59] hash=0xf69138a7da915070 {block=24 inline=6 lane=1 root=12 thread=23 unroll=1 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=6.533e+04
-raw[60] hash=0x28199340c2ad80a7 {block=24 inline=6 lane=1 root=12 thread=23 unroll=3} feasible=1 tlb_repair=0 roofline_ns=6.539e+04
-raw[61] hash=0x69e22529b4c155f8 {at=4 block=10 inline=9 lane=1 mem_GPUShared=4 root=5 thread=17 unroll=1 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=1.939e+04
-raw[62] hash=0xe13083decf6ab21d {at=4 block=10 fdir1=1 inline=9 lane=1 max_regs=1 mem_GPUShared=4 root=5 thread=17 unroll=1} feasible=1 tlb_repair=0 roofline_ns=1.939e+04
-raw[63] hash=0x2779219f0140c528 {align=1 at=3 block=12 inline=9 mem_GPUShared=3 root=6 thread=18 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=2.431e+04
-raw[64] hash=0xbfea29fd6141626e {at=2 block=20 inline=6 lane=1 mem_GPUShared=2 root=10 thread=23 unroll=1} feasible=1 tlb_repair=0 roofline_ns=4.904e+04
-raw[65] hash=0x636d0fd32573f909 {at=1 block=22 inline=6 mem_GPUShared=1 root=11 thread=24 unroll=6} feasible=1 tlb_repair=0 roofline_ns=5.936e+04
-raw[66] hash=0xc8e0cd0794c9d286 {at=1 block=22 inline=6 mem_GPUShared=1 root=11 thread=24 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=5.853e+04
-raw[67] hash=0x19efc4ca5c2e011b {at=1 block=22 inline=6 mem_GPUShared=1 root=11 thread=24 unroll=2} feasible=1 tlb_repair=0 roofline_ns=5.834e+04
-raw[68] hash=0x8b02d677476a7524 {at=1 block=22 fdir1=1 inline=6 lane=1 max_regs=1 mem_GPUShared=1 root=11 thread=23 unroll=1} feasible=1 tlb_repair=0 roofline_ns=5.876e+04
-raw[69] hash=0x0f810cc14bf8ded9 {at=1 block=22 inline=6 lane=1 mem_GPUShared=1 root=11 thread=23 unroll=7} feasible=1 tlb_repair=0 roofline_ns=5.959e+04
-raw[70] hash=0x8a225b4c262b6dda {at=1 block=22 inline=6 lane=1 mem_GPUShared=1 root=11 thread=23 unroll=1 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=5.876e+04
-raw[71] hash=0x90d2be47b0f2f543 {at=1 block=22 inline=6 lane=1 mem_GPUShared=1 root=11 thread=23 unroll=3} feasible=1 tlb_repair=0 roofline_ns=5.857e+04
-raw[72] hash=0x11ab1ba781ea65da {block=24 inline=6 root=12 thread=24 unroll=8 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=6.608e+04
-raw[73] hash=0x2076678604984ac6 {block=24 fdir1=1 inline=6 lane=1 max_regs=1 root=12 thread=23 unroll=9} feasible=1 tlb_repair=0 roofline_ns=6.625e+04
-raw[74] hash=0x4febfbb72f98766b {block=24 inline=6 root=12 thread=24 unroll=10} feasible=1 tlb_repair=0 roofline_ns=6.601e+04
-raw[75] hash=0xb1c0bb43c9fb8d72 {block=24 inline=6 root=12 thread=24 wrap_edge=2} feasible=1 tlb_repair=0 roofline_ns=6.541e+04
-raw[76] hash=0x978f06bb8db9b409 {block=24 inline=6 root=12 thread=24 unroll=2 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=6.522e+04
-raw[77] hash=0x04f63b676c3ce054 {block=24 fdir1=1 inline=6 lane=1 max_regs=1 root=12 thread=23 unroll=1 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=6.559e+04
-raw[78] hash=0xdc6d9ddda44f3020 {block=24 fdir1=1 inline=6 max_regs=1 root=12 thread=24 unroll=8} feasible=1 tlb_repair=0 roofline_ns=6.608e+04
-raw[79] hash=0x47bb315f88139f7c {block=24 inline=6 root=12 thread=24 unroll=4} feasible=1 tlb_repair=0 roofline_ns=6.528e+04
-raw[80] hash=0xdd5cdefa3e67ab45 {block=24 fdir1=1 inline=6 lane=1 max_regs=1 root=12 thread=23 unroll=3} feasible=1 tlb_repair=0 roofline_ns=6.539e+04
-raw[81] hash=0x540ef9ffb8f8a13b {block=24 fdir1=1 inline=6 max_regs=1 root=12 thread=24 unroll=2} feasible=1 tlb_repair=0 roofline_ns=6.522e+04
-raw[82] hash=0x4bf40330fa4d0640 {align=1 at=3 block=12 inline=9 mem_GPUShared=3 root=6 thread=18 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=2.431e+04
-raw[83] hash=0x95306343f39ded0c {at=2 block=20 inline=6 mem_GPUShared=2 root=10 thread=24} feasible=1 tlb_repair=0 roofline_ns=4.881e+04
-raw[84] hash=0xafcf29cacc0a2149 {at=1 block=22 inline=6 mem_GPUShared=1 root=11 thread=24 unroll=6} feasible=1 tlb_repair=0 roofline_ns=5.936e+04
-raw[85] hash=0x8c4874d0ab8df656 {at=1 block=22 inline=6 mem_GPUShared=1 root=11 thread=24 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=5.853e+04
-raw[86] hash=0xdb936a52dc16373b {at=1 block=22 inline=6 mem_GPUShared=1 root=11 thread=24 unroll=2} feasible=1 tlb_repair=0 roofline_ns=5.834e+04
-raw[87] hash=0x2d3e8b944d7619bd {at=1 block=22 fdir1=1 inline=6 lane=1 max_regs=1 mem_GPUShared=1 root=11 thread=23 unroll=1} feasible=1 tlb_repair=0 roofline_ns=5.406e+04
-raw[88] hash=0x234663d32853a114 {at=1 block=22 inline=6 mem_GPUShared=1 root=11 thread=24 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=5.853e+04
-raw[89] hash=0x8b6172ef8f369cd7 {at=1 block=22 inline=6 mem_GPUShared=1 root=11 thread=24 unroll=2} feasible=1 tlb_repair=0 roofline_ns=5.859e+04
-raw[90] hash=0xfca4fb67b2b0d222 {block=24 inline=6 root=12 thread=24 unroll=8 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=6.608e+04
-raw[91] hash=0x1c68e506737afc83 {block=24 inline=6 root=12 thread=24 unroll=10} feasible=1 tlb_repair=0 roofline_ns=6.601e+04
-raw[92] hash=0x4db7ec5887c5fcaa {block=24 inline=6 root=12 thread=24 wrap_edge=2} feasible=1 tlb_repair=0 roofline_ns=6.541e+04
-raw[93] hash=0xa995c68e24b7d891 {block=24 inline=6 root=12 thread=24 unroll=2 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=6.522e+04
-raw[94] hash=0xc48856e14562d7c8 {block=24 fdir1=1 inline=6 max_regs=1 root=12 thread=24 unroll=8} feasible=1 tlb_repair=0 roofline_ns=6.608e+04
-raw[95] hash=0x3645e4bbbd5a5b24 {block=24 inline=6 root=12 thread=24 unroll=4} feasible=1 tlb_repair=0 roofline_ns=6.528e+04
-raw[96] hash=0x0afaea2e0f85aa93 {block=24 fdir1=1 inline=6 max_regs=1 root=12 thread=24 unroll=2} feasible=1 tlb_repair=0 roofline_ns=6.522e+04
-raw[97] hash=0x63212d8b8915d8f3 {block=22 inline=7 root=11 thread=22} feasible=1 tlb_repair=0 roofline_ns=5.315e+04
-raw[98] hash=0x57b90f10ed2cf94f {block=22 inline=7 root=11 thread=22} feasible=1 tlb_repair=0 roofline_ns=5.312e+04
-raw[99] hash=0x1947900bd37f0f0e {block=22 inline=7 lane=1 root=11 thread=21} feasible=1 tlb_repair=0 roofline_ns=5.312e+04
-raw[100] hash=0x1c8e4ac2f9a972b5 {block=22 inline=7 lane=1 root=11 thread=21 unroll=1} feasible=1 tlb_repair=0 roofline_ns=5.337e+04
-raw[101] hash=0x559aa4d821ffd833 {at=1 block=22 inline=6 mem_GPUShared=1 root=11 thread=24} feasible=1 tlb_repair=0 roofline_ns=5.388e+04
-raw[102] hash=0x2135473a280c2ebb {at=1 block=22 inline=6 mem_GPUShared=1 root=11 thread=24} feasible=1 tlb_repair=0 roofline_ns=5.388e+04
-raw[103] hash=0x45c519e3aeb62828 {at=1 block=22 inline=6 lane=1 mem_GPUShared=1 root=11 thread=23} feasible=1 tlb_repair=0 roofline_ns=5.379e+04
-raw[104] hash=0xb7f038353dc4a10b {at=1 block=22 inline=6 lane=1 mem_GPUShared=1 root=11 thread=23 unroll=1} feasible=1 tlb_repair=0 roofline_ns=5.379e+04
-raw[105] hash=0xcef3596b0fb94a4b {at=1 block=22 inline=6 mem_GPUShared=1 root=11 thread=24} feasible=1 tlb_repair=0 roofline_ns=5.379e+04
-raw[106] hash=0x9822baa292b69ab7 {at=1 block=22 inline=6 mem_GPUShared=1 root=11 thread=24} feasible=1 tlb_repair=0 roofline_ns=5.375e+04
-raw[107] hash=0x7773cdcb4314e676 {at=1 block=22 inline=6 lane=1 mem_GPUShared=1 root=11 thread=23} feasible=1 tlb_repair=0 roofline_ns=5.375e+04
-raw[108] hash=0xd335b9c430cbf09d {at=1 block=22 inline=6 lane=1 mem_GPUShared=1 root=11 thread=23 unroll=1} feasible=1 tlb_repair=0 roofline_ns=5.406e+04
-raw[109] hash=0x1f8748d38d811d3b {at=1 block=22 inline=6 mem_GPUShared=1 root=11 thread=24} feasible=1 tlb_repair=0 roofline_ns=5.804e+04
-raw[110] hash=0xd6733901e40e2693 {at=1 block=22 inline=6 mem_GPUShared=1 root=11 thread=24} feasible=1 tlb_repair=0 roofline_ns=5.804e+04
-raw[111] hash=0x63855d52ccfde910 {at=1 block=22 inline=6 lane=1 mem_GPUShared=1 root=11 thread=23} feasible=1 tlb_repair=0 roofline_ns=5.795e+04
-raw[112] hash=0x2bf0f53f7064dc63 {at=1 block=22 inline=6 lane=1 mem_GPUShared=1 root=11 thread=23 unroll=1} feasible=1 tlb_repair=0 roofline_ns=5.795e+04
-raw[113] hash=0xf1d60e32b84112c3 {at=1 block=22 inline=6 mem_GPUShared=1 root=11 thread=24} feasible=1 tlb_repair=0 roofline_ns=5.795e+04
-raw[114] hash=0x4fab89fa4f3698df {at=1 block=22 inline=6 mem_GPUShared=1 root=11 thread=24} feasible=1 tlb_repair=0 roofline_ns=5.791e+04
-raw[115] hash=0xa506aa1649f95bbe {at=1 block=22 inline=6 lane=1 mem_GPUShared=1 root=11 thread=23} feasible=1 tlb_repair=0 roofline_ns=5.791e+04
-raw[116] hash=0x3550da949c8b5c05 {at=1 block=22 inline=6 lane=1 mem_GPUShared=1 root=11 thread=23 unroll=1} feasible=1 tlb_repair=0 roofline_ns=5.821e+04
-raw[117] hash=0xb30c59484ae62830 {at=1 block=22 inline=6 mem_GPUShared=1 root=11 thread=24} feasible=1 tlb_repair=0 roofline_ns=5.862e+04
-raw[118] hash=0x437b6881db600a18 {at=1 block=22 inline=6 mem_GPUShared=1 root=11 thread=24} feasible=1 tlb_repair=0 roofline_ns=5.862e+04
-raw[119] hash=0xed856bf844dbb58b {at=1 block=22 inline=6 lane=1 mem_GPUShared=1 root=11 thread=23} feasible=1 tlb_repair=0 roofline_ns=5.854e+04
-raw[120] hash=0xe3d8108efd0aeadc {at=1 block=22 inline=6 lane=1 mem_GPUShared=1 root=11 thread=23 unroll=1} feasible=1 tlb_repair=0 roofline_ns=5.854e+04
-raw[121] hash=0x9adc6869e5456d68 {at=1 block=22 inline=6 mem_GPUShared=1 root=11 thread=24} feasible=1 tlb_repair=0 roofline_ns=5.854e+04
-raw[122] hash=0xe94c5aabc40813dc {at=1 block=22 inline=6 mem_GPUShared=1 root=11 thread=24} feasible=1 tlb_repair=0 roofline_ns=5.849e+04
-raw[123] hash=0xb11da7443c63cbbd {at=1 block=22 inline=6 lane=1 mem_GPUShared=1 root=11 thread=23} feasible=1 tlb_repair=0 roofline_ns=5.849e+04
-raw[124] hash=0x49f3d86785254e64 {block=24 inline=6 root=12 thread=24 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=6.533e+04
-raw[125] hash=0xa7b6cb556bfa46ef {block=24 inline=6 root=12 thread=24 unroll=2} feasible=1 tlb_repair=0 roofline_ns=6.539e+04
-raw[126] hash=0x2fca176dfe88b860 {block=24 inline=6 root=12 thread=24 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=6.528e+04
-raw[127] hash=0xec6e42f5833bfb13 {block=24 inline=6 root=12 thread=24 unroll=2} feasible=1 tlb_repair=0 roofline_ns=6.534e+04
-raw[128] hash=0x1701565349e8b3e9 {block=24 inline=6 lane=1 root=12 thread=23 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=6.528e+04
-raw[129] hash=0x967196433955b51a {block=24 inline=6 lane=1 root=12 thread=23 unroll=2} feasible=1 tlb_repair=0 roofline_ns=6.534e+04
-raw[130] hash=0x11ebd07bc9a69232 {block=24 inline=6 lane=1 root=12 thread=23 unroll=1 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=6.559e+04
-raw[131] hash=0x34b17eee8dc20db1 {block=24 inline=6 lane=1 root=12 thread=23 unroll=3} feasible=1 tlb_repair=0 roofline_ns=6.565e+04
-raw[132] hash=0x90066883bf6d255d {block=24 inline=6 root=12 thread=24 unroll=2} feasible=1 tlb_repair=0 roofline_ns=6.538e+04
-raw[133] hash=0xe8f2a6ce0a5cd545 {block=24 inline=6 root=12 thread=24 unroll=2} feasible=1 tlb_repair=0 roofline_ns=6.538e+04
-raw[134] hash=0xa1dc26c7fe6b4a66 {block=24 inline=6 lane=1 root=12 thread=23 unroll=2} feasible=1 tlb_repair=0 roofline_ns=6.529e+04
-raw[135] hash=0x8ebd2c291b86b755 {block=24 inline=6 lane=1 root=12 thread=23 unroll=3} feasible=1 tlb_repair=0 roofline_ns=6.529e+04
-raw[136] hash=0xc5a72733a1f7c855 {block=24 inline=6 root=12 thread=24 unroll=2} feasible=1 tlb_repair=0 roofline_ns=6.529e+04
-raw[137] hash=0xab82093dae51bf39 {block=24 inline=6 root=12 thread=24 unroll=2} feasible=1 tlb_repair=0 roofline_ns=6.525e+04
-raw[138] hash=0x7ae69f203eb8d698 {block=24 inline=6 lane=1 root=12 thread=23 unroll=2} feasible=1 tlb_repair=0 roofline_ns=6.525e+04
-raw[139] hash=0xf70c71833a49cd4b {block=24 inline=6 lane=1 root=12 thread=23 unroll=3} feasible=1 tlb_repair=0 roofline_ns=6.555e+04
-raw[140] hash=0x849d780d6eef7339 {block=24 inline=6 root=12 thread=24 unroll=2} feasible=1 tlb_repair=0 roofline_ns=6.548e+04
-raw[141] hash=0xf0681f9906cff141 {block=24 inline=6 root=12 thread=24 unroll=2} feasible=1 tlb_repair=0 roofline_ns=6.548e+04
-raw[142] hash=0x070ae4eba985c10a {block=24 inline=6 lane=1 root=12 thread=23 unroll=2} feasible=1 tlb_repair=0 roofline_ns=6.539e+04
-raw[143] hash=0xbe4d0128f7fbdd29 {block=24 inline=6 lane=1 root=12 thread=23 unroll=3} feasible=1 tlb_repair=0 roofline_ns=6.539e+04
-raw[144] hash=0x2251c8f06ce7fbd1 {block=24 inline=6 root=12 thread=24 unroll=2} feasible=1 tlb_repair=0 roofline_ns=6.539e+04
-raw[145] hash=0x6921d753800ad95d {block=24 inline=6 root=12 thread=24 unroll=2} feasible=1 tlb_repair=0 roofline_ns=6.535e+04
-raw[146] hash=0x84b2681fd3dd42d4 {block=24 inline=6 lane=1 root=12 thread=23 unroll=2} feasible=1 tlb_repair=0 roofline_ns=6.535e+04
-raw[147] hash=0xc4d3c671f5466997 {block=24 inline=6 lane=1 root=12 thread=23 unroll=3} feasible=1 tlb_repair=0 roofline_ns=6.565e+04
-raw[148] hash=0x733a305cd3a9163b {align=1 at=3 block=12 inline=9 lane=1 mem_GPUShared=3 root=6 thread=17 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=2.419e+04
-raw[149] hash=0xd759c8dc2a01a554 {at=2 block=20 inline=6 mem_GPUShared=2 root=10 thread=24} feasible=1 tlb_repair=0 roofline_ns=4.881e+04
-raw[150] hash=0x0cf5f8be58751414 {at=1 block=22 inline=6 mem_GPUShared=1 root=11 thread=24 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=5.853e+04
-raw[151] hash=0xe0453a931acd2b66 {at=1 block=22 inline=6 lane=1 mem_GPUShared=1 root=11 thread=23 unroll=6} feasible=1 tlb_repair=0 roofline_ns=5.924e+04
-raw[152] hash=0x74813262fa13a999 {at=1 block=22 inline=6 lane=1 mem_GPUShared=1 root=11 thread=23 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=5.841e+04
-raw[153] hash=0x83f4c32ee0923c24 {at=1 block=22 inline=6 lane=1 mem_GPUShared=1 root=11 thread=23 unroll=2} feasible=1 tlb_repair=0 roofline_ns=5.822e+04
-raw[154] hash=0xfccccc3006d0da7c {at=1 block=22 inline=6 mem_GPUShared=1 root=11 thread=24 unroll=6} feasible=1 tlb_repair=0 roofline_ns=5.409e+04
-raw[155] hash=0xeb577f8c3c179624 {at=1 block=22 inline=6 mem_GPUShared=1 root=11 thread=24 unroll=6} feasible=1 tlb_repair=0 roofline_ns=5.409e+04
-raw[156] hash=0xbe2fe53e3a2dfcff {at=1 block=22 inline=6 lane=1 mem_GPUShared=1 root=11 thread=23 unroll=6} feasible=1 tlb_repair=0 roofline_ns=5.4e+04
-raw[157] hash=0x410af419efe5cb41 {at=1 block=22 inline=6 mem_GPUShared=1 root=11 thread=24 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=5.388e+04
-raw[158] hash=0x393efa59c6b02d99 {at=1 block=22 inline=6 mem_GPUShared=1 root=11 thread=24 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=5.388e+04
-raw[159] hash=0xc12c3cba3ea965f2 {at=1 block=22 inline=6 lane=1 mem_GPUShared=1 root=11 thread=23 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=5.379e+04
-raw[160] hash=0x91c58dede2b9d369 {block=24 inline=6 lane=1 root=12 thread=23 unroll=8 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=6.599e+04
-raw[161] hash=0x34f8db19e0598c40 {block=24 inline=6 lane=1 root=12 thread=23 unroll=10} feasible=1 tlb_repair=0 roofline_ns=6.593e+04
-raw[162] hash=0xee1dbefe8741aa21 {block=24 inline=6 lane=1 root=12 thread=23 wrap_edge=2} feasible=1 tlb_repair=0 roofline_ns=6.533e+04
-raw[163] hash=0x8fa7232c7dcd9f9a {block=24 inline=6 lane=1 root=12 thread=23 unroll=2 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=6.513e+04
-raw[164] hash=0xadea1e6f8ba0fb3b {block=24 fdir1=1 inline=6 lane=1 max_regs=1 root=12 thread=23 unroll=8} feasible=1 tlb_repair=0 roofline_ns=6.599e+04
-raw[165] hash=0x091e4a6dbb70c1ff {block=24 inline=6 lane=1 root=12 thread=23 unroll=4} feasible=1 tlb_repair=0 roofline_ns=6.519e+04
-raw[166] hash=0x980d0e7ef8756d10 {block=24 fdir1=1 inline=6 lane=1 max_regs=1 root=12 thread=23 unroll=2} feasible=1 tlb_repair=0 roofline_ns=6.513e+04
-raw[167] hash=0x959f59db3490eb54 {block=24 inline=6 root=12 thread=24 unroll=8 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=6.608e+04
-ranked=24 unique=168 feasible=168 soft_fallback=0
-archetypes=[gpu_shared_fused+lanes,gpu_shared_fused,gpu_shared_fused+reg_in+reg2d+lanes,gpu_shared_fused+reg2d+lanes,gpu_multi_kernel,gpu_shared_fused,gpu_shared_fused+lanes,gpu_shared_fused+lanes,gpu_shared_fused,gpu_shared_fused,gpu_shared_fused+reg2d+lanes,gpu_multi_kernel,gpu_multi_kernel,gpu_multi_kernel,gpu_multi_kernel,gpu_multi_kernel,gpu_multi_kernel,gpu_multi_kernel,gpu_multi_kernel,gpu_multi_kernel,gpu_multi_kernel,gpu_multi_kernel,gpu_multi_kernel,gpu_multi_kernel]
+raw[8] hash=0xe279ffc3fd3716d0 {block=24 inline=6 root=12 thread=24 vec=1} feasible=1 tlb_repair=0 roofline_ns=6.542e+04
+raw[9] hash=0x6cdcd8e35f67f17d {at=4 block=10 inline=9 lane=1 mem_GPUShared=4 root=5 thread=17 unroll=1} feasible=1 tlb_repair=0 roofline_ns=1.939e+04
+raw[10] hash=0xaa64a0102d7faa48 {at=1 block=22 inline=6 mem_GPUShared=1 root=11 thread=24} feasible=1 tlb_repair=0 roofline_ns=5.853e+04
+raw[11] hash=0x14ea5531a1c50600 {block=24 inline=6 root=12 thread=24 unroll=8} feasible=1 tlb_repair=0 roofline_ns=6.608e+04
+raw[12] hash=0xfff2b4aaebbcab0a {block=24 inline=6 root=12 thread=24 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=6.541e+04
+raw[13] hash=0x332f0693e9d78d9b {block=24 inline=6 root=12 thread=24 unroll=2} feasible=1 tlb_repair=0 roofline_ns=6.522e+04
+raw[14] hash=0x991770eba2239d06 {block=24 fdir1=1 inline=6 lane=1 max_regs=1 root=12 thread=23 unroll=1} feasible=1 tlb_repair=0 roofline_ns=6.559e+04
+raw[15] hash=0xe1b9d10415e6747f {at=4 block=10 inline=9 mem_GPUShared=4 root=5 thread=18} feasible=1 tlb_repair=0 roofline_ns=1.916e+04
+raw[16] hash=0xd0a4c6c9e742f704 {at=1 block=22 inline=6 lane=1 mem_GPUShared=1 root=11 thread=23 unroll=1} feasible=1 tlb_repair=0 roofline_ns=5.876e+04
+raw[17] hash=0x68930e985c26fe68 {block=24 inline=6 root=12 thread=24 unroll=8} feasible=1 tlb_repair=0 roofline_ns=6.608e+04
+raw[18] hash=0xd6233e6470f51752 {block=24 inline=6 root=12 thread=24 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=6.541e+04
+raw[19] hash=0x87bdde57a4d264b3 {block=24 inline=6 root=12 thread=24 unroll=2} feasible=1 tlb_repair=0 roofline_ns=6.522e+04
+raw[20] hash=0xc687db8bf71df187 {at=4 block=10 inline=9 mem_GPUShared=4 root=5 thread=18 vec=1} feasible=1 tlb_repair=0 roofline_ns=1.916e+04
+raw[21] hash=0x9bc56744c70213d4 {at=1 block=22 inline=6 mem_GPUShared=1 root=11 thread=24 vec=1} feasible=1 tlb_repair=0 roofline_ns=5.853e+04
+raw[22] hash=0xc8978749e42e065b {block=24 inline=6 lane=1 root=12 thread=23 unroll=8} feasible=1 tlb_repair=0 roofline_ns=6.599e+04
+raw[23] hash=0x332b952535704f59 {block=24 inline=6 lane=1 root=12 thread=23 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=6.533e+04
+raw[24] hash=0x8a254286811c1b30 {block=24 inline=6 lane=1 root=12 thread=23 unroll=2} feasible=1 tlb_repair=0 roofline_ns=6.513e+04
+raw[25] hash=0xe40293467405c077 {at=4 block=10 inline=9 mem_GPUShared=4 root=5 thread=18} feasible=1 tlb_repair=0 roofline_ns=1.916e+04
+raw[26] hash=0x17e61a481a1ec4e8 {at=1 block=22 inline=6 mem_GPUShared=1 root=11 thread=24} feasible=1 tlb_repair=0 roofline_ns=5.853e+04
+raw[27] hash=0x7d9629adeb58366c {block=24 inline=6 lane=1 root=12 thread=23 unroll=9} feasible=1 tlb_repair=0 roofline_ns=6.599e+04
+raw[28] hash=0x586812402624b6c6 {block=24 inline=6 lane=1 root=12 thread=23 unroll=1 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=6.533e+04
+raw[29] hash=0x1f2fd059c25c68c3 {block=24 inline=6 lane=1 root=12 thread=23 unroll=3} feasible=1 tlb_repair=0 roofline_ns=6.513e+04
+raw[30] hash=0xcb49921b37fa6807 {at=4 block=10 inline=9 mem_GPUShared=4 root=5 thread=18} feasible=1 tlb_repair=0 roofline_ns=1.904e+04
+raw[31] hash=0x243c53be0eba9768 {at=1 block=22 inline=6 mem_GPUShared=1 root=11 thread=24} feasible=1 tlb_repair=0 roofline_ns=5.841e+04
+raw[32] hash=0xdde8b4e53c73c166 {block=24 inline=6 lane=1 root=12 thread=23 unroll=9} feasible=1 tlb_repair=0 roofline_ns=6.625e+04
+raw[33] hash=0x7dd9cacd1121a774 {block=24 inline=6 lane=1 root=12 thread=23 unroll=1 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=6.559e+04
+raw[34] hash=0x43d79a5e87387e65 {block=24 inline=6 lane=1 root=12 thread=23 unroll=3} feasible=1 tlb_repair=0 roofline_ns=6.539e+04
+raw[35] hash=0xce5687d1ea99cc04 {at=4 block=10 inline=9 lane=1 mem_GPUShared=4 root=5 thread=17} feasible=1 tlb_repair=0 roofline_ns=1.904e+04
+raw[36] hash=0xfa44134345d586a7 {at=1 block=22 inline=6 lane=1 mem_GPUShared=1 root=11 thread=23} feasible=1 tlb_repair=0 roofline_ns=5.841e+04
+raw[37] hash=0x11320eb052419b18 {block=24 inline=6 root=12 thread=24 unroll=8} feasible=1 tlb_repair=0 roofline_ns=6.599e+04
+raw[38] hash=0x5b8bb7b63025a1c2 {block=24 inline=6 root=12 thread=24 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=6.533e+04
+raw[39] hash=0x9428ccf96a2ae223 {block=24 inline=6 root=12 thread=24 unroll=2} feasible=1 tlb_repair=0 roofline_ns=6.513e+04
+raw[40] hash=0xce68efc51e6061eb {at=4 block=10 inline=9 lane=1 mem_GPUShared=4 root=5 thread=17 unroll=1} feasible=1 tlb_repair=0 roofline_ns=1.904e+04
+raw[41] hash=0xa15b62a00a7c36b6 {at=1 block=22 inline=6 lane=1 mem_GPUShared=1 root=11 thread=23 unroll=1} feasible=1 tlb_repair=0 roofline_ns=5.841e+04
+raw[42] hash=0xd7f1e596aecab0cc {block=24 inline=6 root=12 thread=24 unroll=8} feasible=1 tlb_repair=0 roofline_ns=6.595e+04
+raw[43] hash=0xa2a83d3b70c87d06 {block=24 inline=6 root=12 thread=24 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=6.528e+04
+raw[44] hash=0x1f60d62b30b8183f {block=24 inline=6 root=12 thread=24 unroll=2} feasible=1 tlb_repair=0 roofline_ns=6.509e+04
+raw[45] hash=0xb40e40817d7faa33 {at=4 block=10 inline=9 mem_GPUShared=4 root=5 thread=18} feasible=1 tlb_repair=0 roofline_ns=1.898e+04
+raw[46] hash=0x6b593d32b8b6bea8 {at=1 block=22 inline=6 mem_GPUShared=1 root=11 thread=24} feasible=1 tlb_repair=0 roofline_ns=5.836e+04
+raw[47] hash=0x5e20428111d3414d {block=24 inline=6 lane=1 root=12 thread=23 unroll=8} feasible=1 tlb_repair=0 roofline_ns=6.595e+04
+raw[48] hash=0x70195b2f18db975f {block=24 inline=6 lane=1 root=12 thread=23 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=6.528e+04
+raw[49] hash=0x26de5ee93881745e {block=24 inline=6 lane=1 root=12 thread=23 unroll=2} feasible=1 tlb_repair=0 roofline_ns=6.509e+04
+raw[50] hash=0x22aae64e1a09c116 {at=4 block=10 inline=9 lane=1 mem_GPUShared=4 root=5 thread=17} feasible=1 tlb_repair=0 roofline_ns=1.898e+04
+raw[51] hash=0x2f46bfce4211abcf {at=1 block=22 inline=6 lane=1 mem_GPUShared=1 root=11 thread=23} feasible=1 tlb_repair=0 roofline_ns=5.836e+04
+raw[52] hash=0x73300ad6e3034b90 {block=24 inline=6 root=12 thread=24 unroll=8 vec=1} feasible=1 tlb_repair=0 roofline_ns=6.608e+04
+raw[53] hash=0xad95b43fd11ec662 {block=24 inline=6 root=12 thread=24 vec=1 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=6.542e+04
+raw[54] hash=0xfbcba1b94f509ad3 {block=24 inline=6 root=12 thread=24 unroll=2 vec=1} feasible=1 tlb_repair=0 roofline_ns=6.522e+04
+raw[55] hash=0x7f6609e1b359fc0b {block=22 inline=7 root=11 thread=22} feasible=1 tlb_repair=0 roofline_ns=5.323e+04
+raw[56] hash=0xfdc8e6848a6c78ac {block=24 inline=6 root=12 thread=24 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=6.541e+04
+raw[57] hash=0x414c4de99c926b97 {block=24 inline=6 root=12 thread=24 unroll=2} feasible=1 tlb_repair=0 roofline_ns=6.548e+04
+raw[58] hash=0x274ae3455bb7e163 {block=22 inline=7 root=11 thread=22} feasible=1 tlb_repair=0 roofline_ns=5.323e+04
+raw[59] hash=0x90e730164e058714 {block=24 inline=6 root=12 thread=24 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=6.541e+04
+raw[60] hash=0x4fe95ea0aa1d425f {block=24 inline=6 root=12 thread=24 unroll=2} feasible=1 tlb_repair=0 roofline_ns=6.548e+04
+raw[61] hash=0xb87cddec53b85ca0 {block=22 inline=7 lane=1 root=11 thread=21} feasible=1 tlb_repair=0 roofline_ns=5.315e+04
+raw[62] hash=0x5e34939ee52310ef {block=24 inline=6 lane=1 root=12 thread=23 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=6.533e+04
+raw[63] hash=0xce16555c7585dae4 {block=24 inline=6 lane=1 root=12 thread=23 unroll=2} feasible=1 tlb_repair=0 roofline_ns=6.539e+04
+raw[64] hash=0x69e22529b4c155f8 {at=4 block=10 inline=9 lane=1 mem_GPUShared=4 root=5 thread=17 unroll=1 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=1.939e+04
+raw[65] hash=0xe13083decf6ab21d {at=4 block=10 fdir1=1 inline=9 lane=1 max_regs=1 mem_GPUShared=4 root=5 thread=17 unroll=1} feasible=1 tlb_repair=0 roofline_ns=1.939e+04
+raw[66] hash=0x2779219f0140c528 {align=1 at=3 block=12 inline=9 mem_GPUShared=3 root=6 thread=18 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=2.431e+04
+raw[67] hash=0xbfea29fd6141626e {at=2 block=20 inline=6 lane=1 mem_GPUShared=2 root=10 thread=23 unroll=1} feasible=1 tlb_repair=0 roofline_ns=4.904e+04
+raw[68] hash=0x636d0fd32573f909 {at=1 block=22 inline=6 mem_GPUShared=1 root=11 thread=24 unroll=6} feasible=1 tlb_repair=0 roofline_ns=5.936e+04
+raw[69] hash=0xc8e0cd0794c9d286 {at=1 block=22 inline=6 mem_GPUShared=1 root=11 thread=24 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=5.853e+04
+raw[70] hash=0x19efc4ca5c2e011b {at=1 block=22 inline=6 mem_GPUShared=1 root=11 thread=24 unroll=2} feasible=1 tlb_repair=0 roofline_ns=5.834e+04
+raw[71] hash=0x8b02d677476a7524 {at=1 block=22 fdir1=1 inline=6 lane=1 max_regs=1 mem_GPUShared=1 root=11 thread=23 unroll=1} feasible=1 tlb_repair=0 roofline_ns=5.876e+04
+raw[72] hash=0x0f810cc14bf8ded9 {at=1 block=22 inline=6 lane=1 mem_GPUShared=1 root=11 thread=23 unroll=7} feasible=1 tlb_repair=0 roofline_ns=5.959e+04
+raw[73] hash=0x8a225b4c262b6dda {at=1 block=22 inline=6 lane=1 mem_GPUShared=1 root=11 thread=23 unroll=1 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=5.876e+04
+raw[74] hash=0x90d2be47b0f2f543 {at=1 block=22 inline=6 lane=1 mem_GPUShared=1 root=11 thread=23 unroll=3} feasible=1 tlb_repair=0 roofline_ns=5.857e+04
+raw[75] hash=0x11ab1ba781ea65da {block=24 inline=6 root=12 thread=24 unroll=8 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=6.608e+04
+raw[76] hash=0x2076678604984ac6 {block=24 fdir1=1 inline=6 lane=1 max_regs=1 root=12 thread=23 unroll=9} feasible=1 tlb_repair=0 roofline_ns=6.625e+04
+raw[77] hash=0x4febfbb72f98766b {block=24 inline=6 root=12 thread=24 unroll=10} feasible=1 tlb_repair=0 roofline_ns=6.601e+04
+raw[78] hash=0xb1c0bb43c9fb8d72 {block=24 inline=6 root=12 thread=24 wrap_edge=2} feasible=1 tlb_repair=0 roofline_ns=6.541e+04
+raw[79] hash=0x978f06bb8db9b409 {block=24 inline=6 root=12 thread=24 unroll=2 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=6.522e+04
+raw[80] hash=0x04f63b676c3ce054 {block=24 fdir1=1 inline=6 lane=1 max_regs=1 root=12 thread=23 unroll=1 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=6.559e+04
+raw[81] hash=0xdc6d9ddda44f3020 {block=24 fdir1=1 inline=6 max_regs=1 root=12 thread=24 unroll=8} feasible=1 tlb_repair=0 roofline_ns=6.608e+04
+raw[82] hash=0x47bb315f88139f7c {block=24 inline=6 root=12 thread=24 unroll=4} feasible=1 tlb_repair=0 roofline_ns=6.528e+04
+raw[83] hash=0xdd5cdefa3e67ab45 {block=24 fdir1=1 inline=6 lane=1 max_regs=1 root=12 thread=23 unroll=3} feasible=1 tlb_repair=0 roofline_ns=6.539e+04
+raw[84] hash=0x540ef9ffb8f8a13b {block=24 fdir1=1 inline=6 max_regs=1 root=12 thread=24 unroll=2} feasible=1 tlb_repair=0 roofline_ns=6.522e+04
+raw[85] hash=0x4bf40330fa4d0640 {align=1 at=3 block=12 inline=9 mem_GPUShared=3 root=6 thread=18 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=2.431e+04
+raw[86] hash=0x95306343f39ded0c {at=2 block=20 inline=6 mem_GPUShared=2 root=10 thread=24} feasible=1 tlb_repair=0 roofline_ns=4.881e+04
+raw[87] hash=0xafcf29cacc0a2149 {at=1 block=22 inline=6 mem_GPUShared=1 root=11 thread=24 unroll=6} feasible=1 tlb_repair=0 roofline_ns=5.936e+04
+raw[88] hash=0x8c4874d0ab8df656 {at=1 block=22 inline=6 mem_GPUShared=1 root=11 thread=24 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=5.853e+04
+raw[89] hash=0xdb936a52dc16373b {at=1 block=22 inline=6 mem_GPUShared=1 root=11 thread=24 unroll=2} feasible=1 tlb_repair=0 roofline_ns=5.834e+04
+raw[90] hash=0x2d3e8b944d7619bd {at=1 block=22 fdir1=1 inline=6 lane=1 max_regs=1 mem_GPUShared=1 root=11 thread=23 unroll=1} feasible=1 tlb_repair=0 roofline_ns=5.406e+04
+raw[91] hash=0x550eaadabc7bb4c5 {at=1 block=22 inline=6 mem_GPUShared=1 root=11 thread=24 unroll=6 vec=1} feasible=1 tlb_repair=0 roofline_ns=5.936e+04
+raw[92] hash=0x234663d32853a114 {at=1 block=22 inline=6 mem_GPUShared=1 root=11 thread=24 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=5.853e+04
+raw[93] hash=0xfb4353e27d2f595f {at=1 block=22 inline=6 mem_GPUShared=1 root=11 thread=24 unroll=2 vec=1} feasible=1 tlb_repair=0 roofline_ns=5.834e+04
+raw[94] hash=0xfca4fb67b2b0d222 {block=24 inline=6 root=12 thread=24 unroll=8 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=6.608e+04
+raw[95] hash=0x1c68e506737afc83 {block=24 inline=6 root=12 thread=24 unroll=10} feasible=1 tlb_repair=0 roofline_ns=6.601e+04
+raw[96] hash=0x4db7ec5887c5fcaa {block=24 inline=6 root=12 thread=24 wrap_edge=2} feasible=1 tlb_repair=0 roofline_ns=6.541e+04
+raw[97] hash=0xa995c68e24b7d891 {block=24 inline=6 root=12 thread=24 unroll=2 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=6.522e+04
+raw[98] hash=0xc48856e14562d7c8 {block=24 fdir1=1 inline=6 max_regs=1 root=12 thread=24 unroll=8} feasible=1 tlb_repair=0 roofline_ns=6.608e+04
+raw[99] hash=0x3645e4bbbd5a5b24 {block=24 inline=6 root=12 thread=24 unroll=4} feasible=1 tlb_repair=0 roofline_ns=6.528e+04
+raw[100] hash=0x0afaea2e0f85aa93 {block=24 fdir1=1 inline=6 max_regs=1 root=12 thread=24 unroll=2} feasible=1 tlb_repair=0 roofline_ns=6.522e+04
+raw[101] hash=0x2737a5995921fef3 {block=22 inline=7 lane=1 root=11 thread=21 unroll=1} feasible=1 tlb_repair=0 roofline_ns=5.315e+04
+raw[102] hash=0x63212d8b8915d8f3 {block=22 inline=7 root=11 thread=22} feasible=1 tlb_repair=0 roofline_ns=5.315e+04
+raw[103] hash=0x57b90f10ed2cf94f {block=22 inline=7 root=11 thread=22} feasible=1 tlb_repair=0 roofline_ns=5.312e+04
+raw[104] hash=0x1947900bd37f0f0e {block=22 inline=7 lane=1 root=11 thread=21} feasible=1 tlb_repair=0 roofline_ns=5.312e+04
+raw[105] hash=0x16a89126570551c3 {block=22 inline=7 root=11 thread=22 vec=1} feasible=1 tlb_repair=0 roofline_ns=5.323e+04
+raw[106] hash=0x1c8e4ac2f9a972b5 {block=22 inline=7 lane=1 root=11 thread=21 unroll=1} feasible=1 tlb_repair=0 roofline_ns=5.337e+04
+raw[107] hash=0x559aa4d821ffd833 {at=1 block=22 inline=6 mem_GPUShared=1 root=11 thread=24} feasible=1 tlb_repair=0 roofline_ns=5.388e+04
+raw[108] hash=0x2135473a280c2ebb {at=1 block=22 inline=6 mem_GPUShared=1 root=11 thread=24} feasible=1 tlb_repair=0 roofline_ns=5.388e+04
+raw[109] hash=0x45c519e3aeb62828 {at=1 block=22 inline=6 lane=1 mem_GPUShared=1 root=11 thread=23} feasible=1 tlb_repair=0 roofline_ns=5.379e+04
+raw[110] hash=0xb7f038353dc4a10b {at=1 block=22 inline=6 lane=1 mem_GPUShared=1 root=11 thread=23 unroll=1} feasible=1 tlb_repair=0 roofline_ns=5.379e+04
+raw[111] hash=0xcef3596b0fb94a4b {at=1 block=22 inline=6 mem_GPUShared=1 root=11 thread=24} feasible=1 tlb_repair=0 roofline_ns=5.379e+04
+raw[112] hash=0x9822baa292b69ab7 {at=1 block=22 inline=6 mem_GPUShared=1 root=11 thread=24} feasible=1 tlb_repair=0 roofline_ns=5.375e+04
+raw[113] hash=0x7773cdcb4314e676 {at=1 block=22 inline=6 lane=1 mem_GPUShared=1 root=11 thread=23} feasible=1 tlb_repair=0 roofline_ns=5.375e+04
+raw[114] hash=0x57c3ca1ea202e68b {at=1 block=22 inline=6 mem_GPUShared=1 root=11 thread=24 vec=1} feasible=1 tlb_repair=0 roofline_ns=5.388e+04
+raw[115] hash=0xd335b9c430cbf09d {at=1 block=22 inline=6 lane=1 mem_GPUShared=1 root=11 thread=23 unroll=1} feasible=1 tlb_repair=0 roofline_ns=5.406e+04
+raw[116] hash=0x1f8748d38d811d3b {at=1 block=22 inline=6 mem_GPUShared=1 root=11 thread=24} feasible=1 tlb_repair=0 roofline_ns=5.804e+04
+raw[117] hash=0xd6733901e40e2693 {at=1 block=22 inline=6 mem_GPUShared=1 root=11 thread=24} feasible=1 tlb_repair=0 roofline_ns=5.804e+04
+raw[118] hash=0x63855d52ccfde910 {at=1 block=22 inline=6 lane=1 mem_GPUShared=1 root=11 thread=23} feasible=1 tlb_repair=0 roofline_ns=5.795e+04
+raw[119] hash=0x2bf0f53f7064dc63 {at=1 block=22 inline=6 lane=1 mem_GPUShared=1 root=11 thread=23 unroll=1} feasible=1 tlb_repair=0 roofline_ns=5.795e+04
+raw[120] hash=0xf1d60e32b84112c3 {at=1 block=22 inline=6 mem_GPUShared=1 root=11 thread=24} feasible=1 tlb_repair=0 roofline_ns=5.795e+04
+raw[121] hash=0x4fab89fa4f3698df {at=1 block=22 inline=6 mem_GPUShared=1 root=11 thread=24} feasible=1 tlb_repair=0 roofline_ns=5.791e+04
+raw[122] hash=0xa506aa1649f95bbe {at=1 block=22 inline=6 lane=1 mem_GPUShared=1 root=11 thread=23} feasible=1 tlb_repair=0 roofline_ns=5.791e+04
+raw[123] hash=0x0d073debf5031af3 {at=1 block=22 inline=6 mem_GPUShared=1 root=11 thread=24 vec=1} feasible=1 tlb_repair=0 roofline_ns=5.804e+04
+raw[124] hash=0x3550da949c8b5c05 {at=1 block=22 inline=6 lane=1 mem_GPUShared=1 root=11 thread=23 unroll=1} feasible=1 tlb_repair=0 roofline_ns=5.821e+04
+raw[125] hash=0xf69138a7da915070 {block=24 inline=6 lane=1 root=12 thread=23 unroll=1 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=6.533e+04
+raw[126] hash=0x28199340c2ad80a7 {block=24 inline=6 lane=1 root=12 thread=23 unroll=3} feasible=1 tlb_repair=0 roofline_ns=6.539e+04
+raw[127] hash=0x49f3d86785254e64 {block=24 inline=6 root=12 thread=24 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=6.533e+04
+raw[128] hash=0xa7b6cb556bfa46ef {block=24 inline=6 root=12 thread=24 unroll=2} feasible=1 tlb_repair=0 roofline_ns=6.539e+04
+raw[129] hash=0x2fca176dfe88b860 {block=24 inline=6 root=12 thread=24 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=6.528e+04
+raw[130] hash=0xec6e42f5833bfb13 {block=24 inline=6 root=12 thread=24 unroll=2} feasible=1 tlb_repair=0 roofline_ns=6.534e+04
+raw[131] hash=0x1701565349e8b3e9 {block=24 inline=6 lane=1 root=12 thread=23 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=6.528e+04
+raw[132] hash=0x967196433955b51a {block=24 inline=6 lane=1 root=12 thread=23 unroll=2} feasible=1 tlb_repair=0 roofline_ns=6.534e+04
+raw[133] hash=0xb531dff506df8034 {block=24 inline=6 root=12 thread=24 vec=1 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=6.542e+04
+raw[134] hash=0x51769853b132e257 {block=24 inline=6 root=12 thread=24 unroll=2 vec=1} feasible=1 tlb_repair=0 roofline_ns=6.548e+04
+raw[135] hash=0x11ebd07bc9a69232 {block=24 inline=6 lane=1 root=12 thread=23 unroll=1 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=6.559e+04
+raw[136] hash=0x34b17eee8dc20db1 {block=24 inline=6 lane=1 root=12 thread=23 unroll=3} feasible=1 tlb_repair=0 roofline_ns=6.565e+04
+raw[137] hash=0x90066883bf6d255d {block=24 inline=6 root=12 thread=24 unroll=2} feasible=1 tlb_repair=0 roofline_ns=6.538e+04
+raw[138] hash=0xe8f2a6ce0a5cd545 {block=24 inline=6 root=12 thread=24 unroll=2} feasible=1 tlb_repair=0 roofline_ns=6.538e+04
+raw[139] hash=0xa1dc26c7fe6b4a66 {block=24 inline=6 lane=1 root=12 thread=23 unroll=2} feasible=1 tlb_repair=0 roofline_ns=6.529e+04
+raw[140] hash=0x8ebd2c291b86b755 {block=24 inline=6 lane=1 root=12 thread=23 unroll=3} feasible=1 tlb_repair=0 roofline_ns=6.529e+04
+raw[141] hash=0xc5a72733a1f7c855 {block=24 inline=6 root=12 thread=24 unroll=2} feasible=1 tlb_repair=0 roofline_ns=6.529e+04
+raw[142] hash=0xab82093dae51bf39 {block=24 inline=6 root=12 thread=24 unroll=2} feasible=1 tlb_repair=0 roofline_ns=6.525e+04
+raw[143] hash=0x7ae69f203eb8d698 {block=24 inline=6 lane=1 root=12 thread=23 unroll=2} feasible=1 tlb_repair=0 roofline_ns=6.525e+04
+raw[144] hash=0x24d1ab5796004f4d {block=24 inline=6 root=12 thread=24 unroll=2 vec=1} feasible=1 tlb_repair=0 roofline_ns=6.538e+04
+raw[145] hash=0xf70c71833a49cd4b {block=24 inline=6 lane=1 root=12 thread=23 unroll=3} feasible=1 tlb_repair=0 roofline_ns=6.555e+04
+raw[146] hash=0x849d780d6eef7339 {block=24 inline=6 root=12 thread=24 unroll=2} feasible=1 tlb_repair=0 roofline_ns=6.548e+04
+raw[147] hash=0xf0681f9906cff141 {block=24 inline=6 root=12 thread=24 unroll=2} feasible=1 tlb_repair=0 roofline_ns=6.548e+04
+raw[148] hash=0x070ae4eba985c10a {block=24 inline=6 lane=1 root=12 thread=23 unroll=2} feasible=1 tlb_repair=0 roofline_ns=6.539e+04
+raw[149] hash=0xbe4d0128f7fbdd29 {block=24 inline=6 lane=1 root=12 thread=23 unroll=3} feasible=1 tlb_repair=0 roofline_ns=6.539e+04
+raw[150] hash=0x733a305cd3a9163b {align=1 at=3 block=12 inline=9 lane=1 mem_GPUShared=3 root=6 thread=17 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=2.419e+04
+raw[151] hash=0xd744447918096a14 {at=2 block=20 inline=6 mem_GPUShared=2 root=10 thread=24 vec=1} feasible=1 tlb_repair=0 roofline_ns=4.881e+04
+raw[152] hash=0xd6190bfd38e4d7ca {at=1 block=22 inline=6 mem_GPUShared=1 root=11 thread=24 vec=1 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=5.853e+04
+raw[153] hash=0xafc5ea0c59b3ae90 {at=1 block=22 inline=6 mem_GPUShared=1 root=11 thread=24 vec=1 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=5.853e+04
+raw[154] hash=0xe0453a931acd2b66 {at=1 block=22 inline=6 lane=1 mem_GPUShared=1 root=11 thread=23 unroll=6} feasible=1 tlb_repair=0 roofline_ns=5.924e+04
+raw[155] hash=0x74813262fa13a999 {at=1 block=22 inline=6 lane=1 mem_GPUShared=1 root=11 thread=23 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=5.841e+04
+raw[156] hash=0x83f4c32ee0923c24 {at=1 block=22 inline=6 lane=1 mem_GPUShared=1 root=11 thread=23 unroll=2} feasible=1 tlb_repair=0 roofline_ns=5.822e+04
+raw[157] hash=0xfccccc3006d0da7c {at=1 block=22 inline=6 mem_GPUShared=1 root=11 thread=24 unroll=6} feasible=1 tlb_repair=0 roofline_ns=5.409e+04
+raw[158] hash=0xeb577f8c3c179624 {at=1 block=22 inline=6 mem_GPUShared=1 root=11 thread=24 unroll=6} feasible=1 tlb_repair=0 roofline_ns=5.409e+04
+raw[159] hash=0xbe2fe53e3a2dfcff {at=1 block=22 inline=6 lane=1 mem_GPUShared=1 root=11 thread=23 unroll=6} feasible=1 tlb_repair=0 roofline_ns=5.4e+04
+raw[160] hash=0x410af419efe5cb41 {at=1 block=22 inline=6 mem_GPUShared=1 root=11 thread=24 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=5.388e+04
+raw[161] hash=0x393efa59c6b02d99 {at=1 block=22 inline=6 mem_GPUShared=1 root=11 thread=24 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=5.388e+04
+raw[162] hash=0xc12c3cba3ea965f2 {at=1 block=22 inline=6 lane=1 mem_GPUShared=1 root=11 thread=23 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=5.379e+04
+raw[163] hash=0x91c58dede2b9d369 {block=24 inline=6 lane=1 root=12 thread=23 unroll=8 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=6.599e+04
+raw[164] hash=0x34f8db19e0598c40 {block=24 inline=6 lane=1 root=12 thread=23 unroll=10} feasible=1 tlb_repair=0 roofline_ns=6.593e+04
+raw[165] hash=0xee1dbefe8741aa21 {block=24 inline=6 lane=1 root=12 thread=23 wrap_edge=2} feasible=1 tlb_repair=0 roofline_ns=6.533e+04
+raw[166] hash=0x8fa7232c7dcd9f9a {block=24 inline=6 lane=1 root=12 thread=23 unroll=2 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=6.513e+04
+raw[167] hash=0xadea1e6f8ba0fb3b {block=24 fdir1=1 inline=6 lane=1 max_regs=1 root=12 thread=23 unroll=8} feasible=1 tlb_repair=0 roofline_ns=6.599e+04
+raw[168] hash=0x091e4a6dbb70c1ff {block=24 inline=6 lane=1 root=12 thread=23 unroll=4} feasible=1 tlb_repair=0 roofline_ns=6.519e+04
+ranked=24 unique=169 feasible=169 soft_fallback=0
+archetypes=[gpu_shared_fused+lanes,gpu_shared_fused,gpu_shared_fused+reg_in+reg8+lanes,gpu_shared_fused+reg8+lanes,gpu_multi_kernel_shared+sh_in+lanes,gpu_multi_kernel_shared+sh_in,gpu_multi_kernel_shared,gpu_multi_kernel_shared+reg8+lanes,gpu_multi_kernel_sh_in+cp_async+lanes,gpu_multi_kernel_sh_in+cp_async,gpu_multi_kernel,gpu_shared_fused,gpu_shared_fused+lanes,gpu_shared_fused+lanes,gpu_shared_fused,gpu_shared_fused,gpu_shared_fused,gpu_shared_fused+reg8+lanes,gpu_multi_kernel_shared+sh_in,gpu_multi_kernel_shared,gpu_multi_kernel,gpu_multi_kernel,gpu_multi_kernel,gpu_multi_kernel]
 ranked[0] hash=0x22aae64e1a09c116 {at=4 block=10 inline=9 lane=1 mem_GPUShared=4 root=5 thread=17} roofline_ns=1.916e+04
 ranked[1] hash=0xb40e40817d7faa33 {at=4 block=10 inline=9 mem_GPUShared=4 root=5 thread=18} roofline_ns=1.913e+04
 ranked[2] hash=0x69e22529b4c155f8 {at=4 block=10 inline=9 lane=1 mem_GPUShared=4 root=5 thread=17 unroll=1 wrap_edge=1} roofline_ns=1.95e+04
 ranked[3] hash=0x6cdcd8e35f67f17d {at=4 block=10 inline=9 lane=1 mem_GPUShared=4 root=5 thread=17 unroll=1} roofline_ns=1.95e+04
 ranked[4] hash=0x733a305cd3a9163b {align=1 at=3 block=12 inline=9 lane=1 mem_GPUShared=3 root=6 thread=17 wrap_edge=1} roofline_ns=2.433e+04
-ranked[5] hash=0xcb49921b37fa6807 {at=4 block=10 inline=9 mem_GPUShared=4 root=5 thread=18} roofline_ns=1.916e+04
-ranked[6] hash=0xce5687d1ea99cc04 {at=4 block=10 inline=9 lane=1 mem_GPUShared=4 root=5 thread=17} roofline_ns=1.919e+04
-ranked[7] hash=0xce68efc51e6061eb {at=4 block=10 inline=9 lane=1 mem_GPUShared=4 root=5 thread=17 unroll=1} roofline_ns=1.919e+04
-ranked[8] hash=0xe1b9d10415e6747f {at=4 block=10 inline=9 mem_GPUShared=4 root=5 thread=18} roofline_ns=1.927e+04
-ranked[9] hash=0xe40293467405c077 {at=4 block=10 inline=9 mem_GPUShared=4 root=5 thread=18} roofline_ns=1.927e+04
-ranked[10] hash=0xe13083decf6ab21d {at=4 block=10 fdir1=1 inline=9 lane=1 max_regs=1 mem_GPUShared=4 root=5 thread=17 unroll=1} roofline_ns=1.95e+04
-ranked[11] hash=0x2779219f0140c528 {align=1 at=3 block=12 inline=9 mem_GPUShared=3 root=6 thread=18 wrap_edge=1} roofline_ns=2.444e+04
-ranked[12] hash=0x4bf40330fa4d0640 {align=1 at=3 block=12 inline=9 mem_GPUShared=3 root=6 thread=18 wrap_edge=1} roofline_ns=2.444e+04
-ranked[13] hash=0x95306343f39ded0c {at=2 block=20 inline=6 mem_GPUShared=2 root=10 thread=24} roofline_ns=4.911e+04
-ranked[14] hash=0xd759c8dc2a01a554 {at=2 block=20 inline=6 mem_GPUShared=2 root=10 thread=24} roofline_ns=4.911e+04
-ranked[15] hash=0xbfea29fd6141626e {at=2 block=20 inline=6 lane=1 mem_GPUShared=2 root=10 thread=23 unroll=1} roofline_ns=4.934e+04
-ranked[16] hash=0x1947900bd37f0f0e {block=22 inline=7 lane=1 root=11 thread=21} roofline_ns=5.312e+04
-ranked[17] hash=0x57b90f10ed2cf94f {block=22 inline=7 root=11 thread=22} roofline_ns=5.312e+04
-ranked[18] hash=0x2737a5995921fef3 {block=22 inline=7 lane=1 root=11 thread=21 unroll=1} roofline_ns=5.315e+04
-ranked[19] hash=0x63212d8b8915d8f3 {block=22 inline=7 root=11 thread=22} roofline_ns=5.315e+04
-ranked[20] hash=0xb87cddec53b85ca0 {block=22 inline=7 lane=1 root=11 thread=21} roofline_ns=5.315e+04
-ranked[21] hash=0x274ae3455bb7e163 {block=22 inline=7 root=11 thread=22} roofline_ns=5.323e+04
-ranked[22] hash=0x1c8e4ac2f9a972b5 {block=22 inline=7 lane=1 root=11 thread=21 unroll=1} roofline_ns=5.337e+04
-ranked[23] hash=0x7773cdcb4314e676 {at=1 block=22 inline=6 lane=1 mem_GPUShared=1 root=11 thread=23} roofline_ns=5.38e+04
+ranked[5] hash=0x2779219f0140c528 {align=1 at=3 block=12 inline=9 mem_GPUShared=3 root=6 thread=18 wrap_edge=1} roofline_ns=2.444e+04
+ranked[6] hash=0x95306343f39ded0c {at=2 block=20 inline=6 mem_GPUShared=2 root=10 thread=24} roofline_ns=4.911e+04
+ranked[7] hash=0xbfea29fd6141626e {at=2 block=20 inline=6 lane=1 mem_GPUShared=2 root=10 thread=23 unroll=1} roofline_ns=4.934e+04
+ranked[8] hash=0xee1dbefe8741aa21 {block=24 inline=6 lane=1 root=12 thread=23 wrap_edge=2} roofline_ns=6.533e+04
+ranked[9] hash=0x4db7ec5887c5fcaa {block=24 inline=6 root=12 thread=24 wrap_edge=2} roofline_ns=6.541e+04
+ranked[10] hash=0x1947900bd37f0f0e {block=22 inline=7 lane=1 root=11 thread=21} roofline_ns=5.312e+04
+ranked[11] hash=0xcb49921b37fa6807 {at=4 block=10 inline=9 mem_GPUShared=4 root=5 thread=18} roofline_ns=1.916e+04
+ranked[12] hash=0xce5687d1ea99cc04 {at=4 block=10 inline=9 lane=1 mem_GPUShared=4 root=5 thread=17} roofline_ns=1.919e+04
+ranked[13] hash=0xce68efc51e6061eb {at=4 block=10 inline=9 lane=1 mem_GPUShared=4 root=5 thread=17 unroll=1} roofline_ns=1.919e+04
+ranked[14] hash=0xe1b9d10415e6747f {at=4 block=10 inline=9 mem_GPUShared=4 root=5 thread=18} roofline_ns=1.927e+04
+ranked[15] hash=0xe40293467405c077 {at=4 block=10 inline=9 mem_GPUShared=4 root=5 thread=18} roofline_ns=1.927e+04
+ranked[16] hash=0xc687db8bf71df187 {at=4 block=10 inline=9 mem_GPUShared=4 root=5 thread=18 vec=1} roofline_ns=1.928e+04
+ranked[17] hash=0xe13083decf6ab21d {at=4 block=10 fdir1=1 inline=9 lane=1 max_regs=1 mem_GPUShared=4 root=5 thread=17 unroll=1} roofline_ns=1.95e+04
+ranked[18] hash=0x4bf40330fa4d0640 {align=1 at=3 block=12 inline=9 mem_GPUShared=3 root=6 thread=18 wrap_edge=1} roofline_ns=2.444e+04
+ranked[19] hash=0xd744447918096a14 {at=2 block=20 inline=6 mem_GPUShared=2 root=10 thread=24 vec=1} roofline_ns=4.911e+04
+ranked[20] hash=0x57b90f10ed2cf94f {block=22 inline=7 root=11 thread=22} roofline_ns=5.312e+04
+ranked[21] hash=0x2737a5995921fef3 {block=22 inline=7 lane=1 root=11 thread=21 unroll=1} roofline_ns=5.315e+04
+ranked[22] hash=0x63212d8b8915d8f3 {block=22 inline=7 root=11 thread=22} roofline_ns=5.315e+04
+ranked[23] hash=0xb87cddec53b85ca0 {block=22 inline=7 lane=1 root=11 thread=21} roofline_ns=5.315e+04
 == phase2 subgraph 1 raw=86 ==
 raw[0] hash=0xb2deed45eee31340 {block=24 inline=6 root=12 thread=24} feasible=1 tlb_repair=0 roofline_ns=2.747e+04
 raw[1] hash=0xd3b697874e1dace8 {block=24 inline=6 root=12 thread=24} feasible=1 tlb_repair=0 roofline_ns=2.798e+04
@@ -910,7 +911,7 @@ raw[83] hash=0x2e35c6d6ebf5f9f1 {block=24 inline=6 root=12 thread=24 unroll=2 wr
 raw[84] hash=0x6d2220f049750fad {block=24 inline=6 root=12 thread=24 unroll=2 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=2.798e+04
 raw[85] hash=0xfca258db085caf99 {block=24 inline=6 root=12 thread=24 unroll=2 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=2.798e+04
 ranked=24 unique=86 feasible=86 soft_fallback=0
-archetypes=[gpu_shared_hub_fused,gpu_shared_hub_fused+lanes,gpu_shared_hub_fused+sh_in+lanes,gpu_shared_hub_fused+sh_in,gpu_shared_hub_fused+reg2d+lanes,gpu_shared_hub_fused+reg_in+reg2d+lanes,gpu_shared_hub_fused+reg2d,gpu_inline_fused,gpu_inline_fused+sh_in+lanes,gpu_inline_fused+lanes,gpu_inline_fused+sh_in,gpu_inline_fused+reg2d+lanes,gpu_inline_fused+reg2d,gpu_multi_kernel,gpu_shared_hub_fused,gpu_shared_hub_fused+sh_in+lanes,gpu_shared_hub_fused+lanes,gpu_shared_hub_fused+lanes,gpu_shared_hub_fused+lanes,gpu_shared_hub_fused+lanes,gpu_shared_hub_fused+lanes,gpu_shared_hub_fused,gpu_shared_hub_fused,gpu_shared_hub_fused]
+archetypes=[gpu_shared_hub_fused,gpu_shared_hub_fused+lanes,gpu_shared_hub_fused+sh_in+lanes,gpu_shared_hub_fused+sh_in,gpu_shared_hub_fused+reg8+lanes,gpu_shared_hub_fused+reg_in+reg8+lanes,gpu_shared_hub_fused+reg2d,gpu_inline_fused,gpu_inline_fused+sh_in+lanes,gpu_inline_fused+lanes,gpu_inline_fused+sh_in,gpu_inline_fused+reg8+lanes,gpu_inline_fused+reg2d,gpu_multi_kernel,gpu_shared_hub_fused,gpu_shared_hub_fused+sh_in+lanes,gpu_shared_hub_fused+lanes,gpu_shared_hub_fused+lanes,gpu_shared_hub_fused+lanes,gpu_shared_hub_fused+lanes,gpu_shared_hub_fused+lanes,gpu_shared_hub_fused,gpu_shared_hub_fused,gpu_shared_hub_fused]
 ranked[0] hash=0x697c52bf88fa45d8 {align=1 at=1 block=22 inline=6 mem_GPUShared=1 root=11 thread=24} roofline_ns=8120
 ranked[1] hash=0x13028d5d125f239e {align=1 at=1 block=22 inline=6 lane=1 mem_GPUShared=1 root=11 thread=23 unroll=1} roofline_ns=8122
 ranked[2] hash=0x2ce4a2aa434ab61e {at=1 block=22 inline=6 lane=1 mem_GPUShared=1 root=11 thread=23 wrap_edge=1} roofline_ns=8122
@@ -1023,7 +1024,7 @@ raw[83] hash=0xef647414550adf8f {block=24 inline=6 root=12 thread=24 unroll=2 wr
 raw[84] hash=0xf68d6c16c7a83b9b {block=24 inline=6 root=12 thread=24 unroll=2 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=1.506e+04
 raw[85] hash=0xfc4602ca759b3187 {block=24 inline=6 root=12 thread=24 unroll=2 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=1.506e+04
 ranked=24 unique=86 feasible=86 soft_fallback=0
-archetypes=[gpu_shared_hub_fused,gpu_shared_hub_fused+sh_in+lanes,gpu_shared_hub_fused+lanes,gpu_shared_hub_fused+sh_in,gpu_shared_hub_fused+reg_in+reg2d+lanes,gpu_shared_hub_fused+reg2d+lanes,gpu_shared_hub_fused+reg2d,gpu_inline_fused+lanes,gpu_inline_fused+sh_in+lanes,gpu_inline_fused,gpu_inline_fused+sh_in,gpu_inline_fused+reg2d,gpu_inline_fused+reg2d+lanes,gpu_multi_kernel,gpu_shared_hub_fused+sh_in+lanes,gpu_shared_hub_fused+lanes,gpu_shared_hub_fused+lanes,gpu_shared_hub_fused+lanes,gpu_shared_hub_fused+lanes,gpu_shared_hub_fused+lanes,gpu_shared_hub_fused,gpu_shared_hub_fused,gpu_shared_hub_fused,gpu_shared_hub_fused+sh_in]
+archetypes=[gpu_shared_hub_fused,gpu_shared_hub_fused+sh_in+lanes,gpu_shared_hub_fused+lanes,gpu_shared_hub_fused+sh_in,gpu_shared_hub_fused+reg_in+reg8+lanes,gpu_shared_hub_fused+reg8+lanes,gpu_shared_hub_fused+reg2d,gpu_inline_fused+lanes,gpu_inline_fused+sh_in+lanes,gpu_inline_fused,gpu_inline_fused+sh_in,gpu_inline_fused+reg2d,gpu_inline_fused+reg8+lanes,gpu_multi_kernel,gpu_shared_hub_fused+sh_in+lanes,gpu_shared_hub_fused+lanes,gpu_shared_hub_fused+lanes,gpu_shared_hub_fused+lanes,gpu_shared_hub_fused+lanes,gpu_shared_hub_fused+lanes,gpu_shared_hub_fused,gpu_shared_hub_fused,gpu_shared_hub_fused,gpu_shared_hub_fused+sh_in]
 ranked[0] hash=0x00d395ee37822915 {at=1 block=22 inline=6 mem_GPUShared=1 root=11 thread=24} roofline_ns=5792
 ranked[1] hash=0x3a32ae5f39b49853 {at=1 block=22 inline=6 lane=1 mem_GPUShared=1 root=11 thread=23 wrap_edge=1} roofline_ns=5792
 ranked[2] hash=0x56fd05dbcf5cfde8 {at=1 block=22 inline=6 lane=1 mem_GPUShared=1 root=11 thread=23} roofline_ns=5792

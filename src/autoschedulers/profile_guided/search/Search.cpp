@@ -238,9 +238,6 @@ struct BudgetSlice {
     double floor_sec;  // lower bound, even when little or nothing is left
 };
 
-constexpr BudgetSlice kGroupWholePipelineSlice{1.0, 0.5};
-constexpr BudgetSlice kGroupNotIsolatableSlice{1.0, 0.8};
-constexpr BudgetSlice kGroupIsolatedSlice{1.0, 0.6};
 constexpr BudgetSlice kScreenSlice{0.65, 1.5};
 constexpr BudgetSlice kCrossoverSlice{0.55, 1.0};
 constexpr BudgetSlice kIsolatedScreenSlice{0.45, 1.5};
@@ -754,17 +751,22 @@ std::vector<ScheduleTree> build_grafted_seed_composites(const SearchInputs &in,
         (in.dag.nodes.size() >= kLargeDagMinNodes && in.subgraphs.size() >= kLargeDagMinSubgraphs);
     const ScheduleTree top1_graft = graft_or_single(in.dag, winners.top1);
     seeds.push(top1_graft);
-    if (!large_dag) {
+    if (!large_dag || in.hw_model.caps.is_gpu) {
         seeds.push(with_recompute_inlining(in, top1_graft));
     }
     if (in.dag.max_pyramid_depth >= 2 && !in.hw_model.caps.is_gpu) {
         // Proactively include top cross-subgraph pyramid hoisting / octave move (e.g. 4D `(z, c)`
         // hoisting in `lens_blur`) in grafted seeds so tight budgets always time it without
-        // overloading parallel LLVM compilation on large DAGs.
+        // overloading parallel LLVM compilation on large DAGs. Restore baseline locks so temporary
+        // Phase 2 tactic locks on individual subgraph winners do not block cross-subgraph hoisting.
+        ScheduleTree pyr_base = top1_graft;
+        for (size_t i = 0; i < pyr_base.funcs.size() && i < in.baseline_tree.funcs.size(); ++i) {
+            pyr_base.funcs[i].lock_mask = in.baseline_tree.funcs[i].lock_mask;
+        }
         const TacticalContext pctx{in.dag, in.trace, in.target, in.hw_model, in.options.tuning};
         const std::vector<ScheduleMove> pmoves =
-            TacticRegistry::default_registry().propose_moves(pctx, top1_graft, TacticTrigger::GroupMerge);
-        const int max_pyr_seeds = large_dag ? 1 : 2;
+            TacticRegistry::default_registry().propose_moves(pctx, pyr_base, TacticTrigger::GroupMerge);
+        const int max_pyr_seeds = (std::max)(1, in.options.tuning.tactics.pyramid_graft_max_seeds);
         int added_pyr = 0;
         for (const ScheduleMove &mv : pmoves) {
             if (mv.tactic_name.rfind("SchedulePyramid", 0) == 0) {

@@ -140,8 +140,38 @@ bool should_inline_in_lattice(const FuncGraphInfo &dag,
     if (is_pure_input_boundary_wrapper(dag, node, alu, (std::max)(24, gtune.max_inlined_ast_ops / 2))) {
         return true;
     }
-    const int64_t stencil_area =
+    // Always inline zero-ALU single-producer identity alias wrappers (e.g. Halide's `sum(...)`
+    // pure wrapper Funcs `d$1`, `blur_d_y`, `blur_d` in `nl_means`): inlining does zero
+    // recomputation and eliminates redundant full-volume copy buffers.
+    if (node.stages.size() == 1 && node.stages[0].is_pure &&
+        node.stages[0].ops.total_alu_ops() == 0 && node.producers.size() == 1 &&
+        node.incoming_edges.size() == 1 && node.incoming_edges[0].relation.is_pointwise_identity()) {
+        return true;
+    }
+    int64_t stencil_area =
         max_outgoing_stencil_span(dag, node, 0) * max_outgoing_stencil_span(dag, node, 1);
+    // On CPU (where barriers are free and recomputing a 6-tap Sobel across a 3x3 consumer window
+    // is expensive), account for transitive stencil footprints through already-inlined pointwise
+    // helpers (e.g. `Ix -> Ixx -> Sxx -> output` in `harris`). On GPU, preserve direct-hop
+    // `SharedHubs` behavior so single-hub shared + register double-staging stays available.
+    if (!hw_model.caps.is_gpu || !preserve_gpu_hubs) {
+        int64_t eff_stencil_area = stencil_area;
+        for (const auto &[c_idx, _] : read_sites) {
+            if (c_idx < 0 || static_cast<size_t>(c_idx) >= dag.nodes.size() || sg_set.count(c_idx) == 0) {
+                continue;
+            }
+            const FuncNode &cnode = dag.nodes[static_cast<size_t>(c_idx)];
+            const std::vector<int64_t> unit_box(cnode.root_bounds.size(), 1);
+            const std::vector<int64_t> ebox =
+                compute_exact_producer_box_extents(dag, node, cnode, unit_box);
+            int64_t area = 1;
+            for (size_t d = 0; d < ebox.size() && d < 2; ++d) {
+                area *= (std::max<int64_t>)(1, ebox[d]);
+            }
+            eff_stencil_area = (std::max)(eff_stencil_area, area);
+        }
+        stencil_area = eff_stencil_area;
+    }
     // Avoid transitive multi-tap stencil or upsample inlining (`s1 -> s2 -> s3`, e.g. separable
     // `unsharp_y -> unsharp` in `camera_pipe` or multi-octave `upsampled_k` in `interpolate`),
     // which multiplies work and explodes IR/NVPTX compile time exponentially.
@@ -161,8 +191,6 @@ bool should_inline_in_lattice(const FuncGraphInfo &dag,
         for (const std::string &cname : node.consumers) {
             const FuncNode *cn = dag.find_node(cname);
             if (!cn) continue;
-            const FuncScheduleSpec *cs = cand.find_func(cname);
-            const bool cons_inlined = (cs != nullptr && cs->placement == PlacementKind::ComputeInline);
             const int64_t cons_area =
                 max_outgoing_stencil_span(dag, *cn, 0) * max_outgoing_stencil_span(dag, *cn, 1);
             bool cons_resamples = false;
@@ -196,7 +224,7 @@ bool should_inline_in_lattice(const FuncGraphInfo &dag,
          (read_sites.size() == 1 && alu >= ttune.gpu_inline_small_alu_ops / 2))) {
         return false;
     }
-    const bool pw = all_outgoing_edges_pointwise(dag, node);
+    const bool pw = all_outgoing_edges_pointwise(dag, node) && (stencil_area <= 1);
     const int pw_max_fanout = hw_model.caps.is_gpu ? gtune.inline_max_fanout : 1;
     if (static_cast<int>(read_sites.size()) <= pw_max_fanout && pw &&
         alu <= gtune.max_inlined_ast_ops) {
@@ -206,15 +234,19 @@ bool should_inline_in_lattice(const FuncGraphInfo &dag,
                                       (std::max<int64_t>)(ttune.gpu_inline_small_alu_ops,
                                                           gtune.inline_small_alu_ops) :
                                       gtune.inline_small_alu_ops;
-    const bool in_sg_pw = all_in_subgraph_edges_pointwise(dag, node, sg_set);
+    const bool in_sg_pw = all_in_subgraph_edges_pointwise(dag, node, sg_set) && (stencil_area <= 1);
     const int64_t eff_alu_cap =
         ((stencil_area <= 1 || in_sg_pw) && num_func_stages(node) == 1) ?
             (std::max<int64_t>)(small_alu_cap, gtune.max_inlined_ast_ops / 3) :
             small_alu_cap;
+    if (!hw_model.caps.is_gpu && stencil_area >= ttune.multi_consumer_stencil_min_area &&
+        read_sites.size() >= 2 && alu > ttune.multi_consumer_stencil_inline_max_alu) {
+        return false;
+    }
     if (alu <= eff_alu_cap) {
         int eff_fanout = static_cast<int>(read_sites.size());
-        if (eff_fanout > gtune.inline_max_fanout &&
-            (hw_model.caps.is_gpu || eff_fanout < 4)) {
+        if (eff_fanout > gtune.inline_max_fanout && stencil_area <= 1 &&
+            eff_fanout < ttune.inline_max_realized_siblings) {
             // Two or three read sites attached to the same realized root host (e.g. `output` and
             // `equalize` fused into `output`) rarely hurt; 4+ realized sibling ComputeAt loops
             // (e.g. `deinterleaved` feeding 12 demosaic buffers in `camera_pipe`) each execute
@@ -570,7 +602,8 @@ bool sweep_subgraph_lattice(const TacticalContext &ctx,
                     }
                 }
                 int fold_f = 0;
-                if (req_span_y >= 2 && req_span_y <= ctx.tuning.tactics.max_sliding_span_y) {
+                if (num_func_stages(node) == 1 && req_span_y >= 2 &&
+                    req_span_y <= ctx.tuning.tactics.max_sliding_span_y) {
                     fold_f = 2;
                     while (fold_f < req_span_y + 1 && fold_f < ctx.tuning.tactics.max_sliding_fold) {
                         fold_f *= 2;
@@ -608,7 +641,7 @@ bool sweep_subgraph_lattice(const TacticalContext &ctx,
                                     attach_compute_at(cand, ctx.dag, idx, hnode.name, inner_var,
                                                       MemoryType::Stack, /*hoist_storage=*/false)) {
                                     retile_attached(cand.funcs[static_cast<size_t>(idx)], node, ctx,
-                                                    DominanceLatticeLevel::SlidingRing);
+                                                    DominanceLatticeLevel::SlidingRing, &rbox);
                                     active_l2[static_cast<size_t>(common_host)] += rbytes;
                                     changed = true;
                                     continue;
@@ -641,7 +674,7 @@ bool sweep_subgraph_lattice(const TacticalContext &ctx,
                                     attach_compute_at(cand, ctx.dag, idx, hnode.name, xo_var,
                                                       MemoryType::Stack, /*hoist_storage=*/false)) {
                                     retile_attached(cand.funcs[static_cast<size_t>(idx)], node, ctx,
-                                                    DominanceLatticeLevel::InnerSubtileComputeAt);
+                                                    DominanceLatticeLevel::InnerSubtileComputeAt, &xbox);
                                     active_l2[static_cast<size_t>(common_host)] += xbytes;
                                     changed = true;
                                     continue;
@@ -653,8 +686,12 @@ bool sweep_subgraph_lattice(const TacticalContext &ctx,
                 if (active_l2[static_cast<size_t>(common_host)] + eff_ring_bytes <= l2_budget &&
                     attach_sliding_ring(cand, ctx.dag, idx, hnode.name, outer_var, inner_var,
                                         fold_f > 0 ? node.root_bounds[1].var : std::string{}, fold_f)) {
+                    std::vector<int64_t> slide_box = pbox;
+                    if (slide_box.size() >= 2) {
+                        slide_box[1] = 1;
+                    }
                     retile_attached(cand.funcs[static_cast<size_t>(idx)], node, ctx,
-                                    DominanceLatticeLevel::SlidingRing);
+                                    DominanceLatticeLevel::SlidingRing, &slide_box);
                     active_l2[static_cast<size_t>(common_host)] += eff_ring_bytes;
                     changed = true;
                     continue;
@@ -668,7 +705,7 @@ bool sweep_subgraph_lattice(const TacticalContext &ctx,
                 attach_compute_at(cand, ctx.dag, idx, hnode.name, at_v, mem,
                                   /*hoist_storage=*/false)) {
                 retile_attached(cand.funcs[static_cast<size_t>(idx)], node, ctx,
-                                DominanceLatticeLevel::OuterTileComputeAt);
+                                DominanceLatticeLevel::OuterTileComputeAt, &pbox);
                 active_l2[static_cast<size_t>(common_host)] += pbox_bytes;
                 changed = true;
             }
@@ -868,8 +905,6 @@ void propose_chunked_stencil_chain(const TacticalContext &ctx,
             const int ty = (std::max)(64, static_cast<int>((h + gy - 1) / gy));
             const std::string &hx = hnode.root_bounds[0].var;
             const std::string &hy = hnode.root_bounds[1].var;
-            const TailStrategy x_tail =
-                hnode.round_up_safe ? TailStrategy::RoundUp : TailStrategy::GuardWithIf;
 
             StageScheduleSpec hst;
             hst.stage_index = 0;

@@ -54,11 +54,8 @@ void propose_never_partition_and_prefetch_moves(const TacticalContext &ctx,
                 }
             }
         }
-        const uint64_t l1_bytes = ctx.hw_model.memory.effective_budget(
-            MemoryTierId::L1D,
-            ctx.hw_model.raw_profile.cache_hierarchy.l1d_bytes_per_core > 0 ?
-                ctx.hw_model.raw_profile.cache_hierarchy.l1d_bytes_per_core :
-                32768ULL);
+        const uint64_t l1_bytes = tier_budget_bytes(ctx, MemoryTierId::L1D);
+        const int prefetch_offset = (std::max)(1, ctx.tuning.grammar.cpu_prefetch_offset);
         if (!scan_var.empty()) {
             for (const std::string &pname : node.producers) {
                 const FuncNode *pn = ctx.dag.find_node(pname);
@@ -69,7 +66,7 @@ void propose_never_partition_and_prefetch_moves(const TacticalContext &ctx,
                 }
                 ScheduleTree cand = base_tree;
                 if (add_stage_prefetch(cand, node.topo_index, orig->stages[0].stage_index,
-                                       PrefetchSpec{pn->name, scan_var, scan_var, 2})) {
+                                       PrefetchSpec{pn->name, scan_var, scan_var, prefetch_offset})) {
                     emit_local_move(out, "TuneExecution:InjectPrefetch", node.name, std::move(cand),
                                     node.subgraph_id, {node.name}, prio,
                                     "injected CPU prefetch of " + pn->name + " along " + scan_var +

@@ -135,7 +135,8 @@ HardwareCapabilities HardwareCapabilities::from_target(const Target &target) {
                                       target.has_feature(Target::WebGPU);
     caps.sanitizer_active =
         target.features_any_of({Target::TSAN, Target::ASAN, Target::MSAN});
-    const bool shader_vec4_cap = target.has_feature(Target::Vulkan) ||
+    const bool shader_vec4_cap = target.has_feature(Target::Metal) ||
+                                 target.has_feature(Target::Vulkan) ||
                                  target.has_feature(Target::D3D12Compute) ||
                                  target.has_feature(Target::WebGPU);
     caps.max_shader_vector_lanes = shader_vec4_cap ? 4 : 16;
@@ -177,26 +178,6 @@ bool HardwareCapabilities::gpu_lanes_supported(const Target &target, const Hardw
 
 namespace {
 
-// Fallback capacities when the profile leaves a field at 0.
-constexpr uint64_t kDefaultL1dBytes = 32768;
-constexpr uint64_t kDefaultL2Bytes = 1048576;
-constexpr uint64_t kDefaultThreadStackBytes = 1048576;
-constexpr uint64_t kDefaultGpuSharedBytes = 32768;
-constexpr uint64_t kTileRegisterBytes = 8192;
-constexpr double kSlcUtilizationCap = 0.85;
-
-// Compute-unit throughput relative to the profile's peak FP32 rate.
-constexpr double kScalarPeakFraction = 0.05;
-constexpr double kDotProductPeakMult = 4.0;
-constexpr double kSmeStreamingPeakMult = 1.5;
-constexpr double kAmxPeakMult = 8.0;
-constexpr double kWmmaPeakMult = 4.0;
-constexpr double kMetalSimdgroupMatrixPeakMult = 2.0;
-
-// On-chip bandwidth relative to DRAM.
-constexpr double kL2OverDramBw = 6.0;
-constexpr double kL1OverDramBw = 14.0;
-
 double peak_gops_of(const HardwareProfile &hw) {
     return std::max(16.0, hw.memory_system.peak_fp32_gflops);
 }
@@ -220,6 +201,9 @@ HardwareCapabilities derive_capabilities(const Target &target,
                          hw.gpu.max_threads_per_threadgroup :
                          tuning.grammar.portable_gpu_max_workgroup);
     caps.supports_gpu_lanes = HardwareCapabilities::gpu_lanes_supported(target, hw);
+    if (hw.gpu.present && hw.gpu.max_vector_lanes > 0) {
+        caps.max_shader_vector_lanes = (std::min)(caps.max_shader_vector_lanes, hw.gpu.max_vector_lanes);
+    }
 
     // Async DMA copy engines (`MemoryType::GPUSharedAsync` / `cp.async`).
     caps.async_copy_units =
@@ -230,6 +214,7 @@ HardwareCapabilities derive_capabilities(const Target &target,
 // CPU compute units: native SIMD, narrow dot product, SME2 streaming, and AMX tiles.
 void add_cpu_compute_units(const Target &target,
                            const HardwareProfile &hw,
+                           const PrunerConfig &ptune,
                            double peak_gops,
                            std::vector<ComputeUnitSpec> *units) {
     const int vbits = std::max(64, hw.simd.vector_bits);
@@ -261,7 +246,7 @@ void add_cpu_compute_units(const Target &target,
         dp.tile_k = 4;
         dp.vector_bits = vbits;
         dp.register_count = vregs;
-        dp.throughput_ops_per_ns = peak_gops * kDotProductPeakMult;
+        dp.throughput_ops_per_ns = peak_gops * ptune.dot_product_peak_mult;
         units->push_back(std::move(dp));
     }
 
@@ -277,7 +262,7 @@ void add_cpu_compute_units(const Target &target,
             sme_unit.tile_m = svl / 32;
             sme_unit.vector_bits = svl;
             sme_unit.register_count = 32;
-            sme_unit.throughput_ops_per_ns = peak_gops * kSmeStreamingPeakMult;
+            sme_unit.throughput_ops_per_ns = peak_gops * ptune.sme_streaming_peak_mult;
             sme_unit.min_stage_alu_ops = 12;
             sme_unit.compatible_with_profiler = false;
             units->push_back(std::move(sme_unit));
@@ -297,7 +282,7 @@ void add_cpu_compute_units(const Target &target,
         amx.tile_k = 32;
         amx.vector_bits = 512;
         amx.register_count = 8;
-        amx.throughput_ops_per_ns = peak_gops * kAmxPeakMult;
+        amx.throughput_ops_per_ns = peak_gops * ptune.amx_peak_mult;
         amx.enabled_in_halide_codegen = true;
         units->push_back(std::move(amx));
     }
@@ -306,6 +291,7 @@ void add_cpu_compute_units(const Target &target,
 // GPU compute units: warp SIMD, CUDA tensor-core WMMA shapes, and Metal `simdgroup_matrix`.
 void add_gpu_compute_units(const Target &target,
                            const HardwareProfile &hw,
+                           const PrunerConfig &ptune,
                            int warp_width,
                            double peak_gops,
                            std::vector<ComputeUnitSpec> *units) {
@@ -345,7 +331,7 @@ void add_gpu_compute_units(const Target &target,
             wmma.tile_k = sh.k;
             wmma.vector_bits = warp_width * 32;
             wmma.register_count = std::max(64, hw.gpu.max_registers_per_thread);
-            wmma.throughput_ops_per_ns = peak_gops * kWmmaPeakMult;
+            wmma.throughput_ops_per_ns = peak_gops * ptune.wmma_peak_mult;
             wmma.enabled_in_halide_codegen = true;
             units->push_back(std::move(wmma));
         }
@@ -365,7 +351,7 @@ void add_gpu_compute_units(const Target &target,
         mtl_mma.tile_k = 8;
         mtl_mma.vector_bits = warp_width * 32;
         mtl_mma.register_count = std::max(64, hw.gpu.max_registers_per_thread);
-        mtl_mma.throughput_ops_per_ns = peak_gops * kMetalSimdgroupMatrixPeakMult;
+        mtl_mma.throughput_ops_per_ns = peak_gops * ptune.metal_simdgroup_matrix_peak_mult;
         mtl_mma.enabled_in_halide_codegen = true;
         units->push_back(std::move(mtl_mma));
     }
@@ -374,7 +360,8 @@ void add_gpu_compute_units(const Target &target,
 // Scalar unit first, then the CPU or GPU units.
 std::vector<ComputeUnitSpec> derive_compute_units(const Target &target,
                                                   const HardwareProfile &hw,
-                                                  const HardwareCapabilities &caps) {
+                                                  const HardwareCapabilities &caps,
+                                                  const PrunerConfig &ptune) {
     const double peak_gops = peak_gops_of(hw);
     std::vector<ComputeUnitSpec> units;
     ComputeUnitSpec scalar;
@@ -383,13 +370,13 @@ std::vector<ComputeUnitSpec> derive_compute_units(const Target &target,
     scalar.scope = ExecutionScope::Thread;
     scalar.vector_bits = 32;
     scalar.register_count = 16;
-    scalar.throughput_ops_per_ns = std::max(1.0, peak_gops * kScalarPeakFraction);
+    scalar.throughput_ops_per_ns = std::max(1.0, peak_gops * ptune.scalar_peak_fraction);
     units.push_back(std::move(scalar));
 
     if (caps.is_gpu) {
-        add_gpu_compute_units(target, hw, caps.warp_width, peak_gops, &units);
+        add_gpu_compute_units(target, hw, ptune, caps.warp_width, peak_gops, &units);
     } else {
-        add_cpu_compute_units(target, hw, peak_gops, &units);
+        add_cpu_compute_units(target, hw, ptune, peak_gops, &units);
     }
     return units;
 }
@@ -400,7 +387,7 @@ void add_cpu_cache_tiers(const HardwareProfile &hw,
                          std::vector<MemoryTierSpec> *tiers) {
     const uint64_t thread_stack = hw.core_topology.thread_stack_bytes > 0 ?
                                       hw.core_topology.thread_stack_bytes :
-                                      kDefaultThreadStackBytes;
+                                      tuning.pruner.default_thread_stack_bytes;
     const uint64_t os_stack = static_cast<uint64_t>(
         tuning.grammar.stack_thread_fraction * static_cast<double>(thread_stack));
     MemoryTierSpec stk;
@@ -422,7 +409,7 @@ void add_cpu_cache_tiers(const HardwareProfile &hw,
     l1.scope = ExecutionScope::BlockOrCore;
     l1.capacity_bytes = hw.cache_hierarchy.l1d_bytes_per_core > 0 ?
                             hw.cache_hierarchy.l1d_bytes_per_core :
-                            kDefaultL1dBytes;
+                            tuning.pruner.default_l1d_bytes;
     l1.utilization_cap = tuning.grammar.l1d_budget_fraction;
     l1.line_or_bank_bytes = cache_line_bytes_of(hw);
     tiers->push_back(std::move(l1));
@@ -435,7 +422,7 @@ void add_cpu_cache_tiers(const HardwareProfile &hw,
         static_cast<double>(cluster_cores) * (smt > 1 ? tuning.grammar.l2_smt_sharer_factor : 1.0);
     const uint64_t raw_l2 = hw.cache_hierarchy.l2_bytes_per_core > 0 ?
                                 hw.cache_hierarchy.l2_bytes_per_core :
-                                kDefaultL2Bytes;
+                                tuning.pruner.default_l2_bytes;
     MemoryTierSpec l2;
     l2.tier = MemoryTierId::L2;
     l2.name = "l2";
@@ -461,7 +448,7 @@ void add_gpu_shared_tiers(const HardwareProfile &hw,
     sh.scope = ExecutionScope::BlockOrCore;
     sh.capacity_bytes = hw.gpu.threadgroup_memory_bytes > 0 ?
                             hw.gpu.threadgroup_memory_bytes :
-                            kDefaultGpuSharedBytes;
+                            tuning.pruner.default_gpu_shared_bytes;
     sh.utilization_cap = tuning.grammar.gpu_shared_utilization_cap;
     sh.line_or_bank_bytes = std::max(4, hw.gpu.shared_bank_width_bytes);
     sh.num_banks_or_sets = std::max(1, hw.gpu.shared_memory_banks);
@@ -508,7 +495,7 @@ MemoryHierarchy derive_memory_tiers(const HardwareProfile &hw,
         tile_reg.name = "tile_register";
         tile_reg.halide_mem_type = MemoryType::Tile;
         tile_reg.scope = caps.is_gpu ? ExecutionScope::WarpCooperative : ExecutionScope::Thread;
-        tile_reg.capacity_bytes = kTileRegisterBytes;
+        tile_reg.capacity_bytes = tuning.pruner.tile_register_bytes;
         tile_reg.utilization_cap = 1.0;
         tile_reg.requires_constant_extents = true;
         tiers.push_back(std::move(tile_reg));
@@ -527,7 +514,7 @@ MemoryHierarchy derive_memory_tiers(const HardwareProfile &hw,
         slc.halide_mem_type = MemoryType::Auto;
         slc.scope = ExecutionScope::Device;
         slc.capacity_bytes = hw.cache_hierarchy.slc_or_l3_bytes;
-        slc.utilization_cap = kSlcUtilizationCap;
+        slc.utilization_cap = tuning.pruner.slc_utilization_cap;
         slc.line_or_bank_bytes = cache_line_bytes_of(hw);
         tiers.push_back(std::move(slc));
     }
@@ -552,8 +539,8 @@ CostModelParams derive_costs(const HardwareProfile &hw, bool is_gpu, const Tunin
                           hw.memory_system.measured_dram_bw_gbps :
                           hw.memory_system.sustained_dram_bw_gbps);
     c.slc_bw_bytes_per_ns = c.dram_bw_bytes_per_ns * tuning.pruner.slc_over_dram_bw;
-    c.l2_bw_bytes_per_ns = c.dram_bw_bytes_per_ns * kL2OverDramBw;
-    c.l1_bw_bytes_per_ns = c.dram_bw_bytes_per_ns * kL1OverDramBw;
+    c.l2_bw_bytes_per_ns = c.dram_bw_bytes_per_ns * tuning.pruner.l2_over_dram_bw;
+    c.l1_bw_bytes_per_ns = c.dram_bw_bytes_per_ns * tuning.pruner.l1_over_dram_bw;
     c.sustained_alu_ops_per_ns =
         std::max(1.0, hw.memory_system.sustained_gops > 0.0 ?
                           hw.memory_system.sustained_gops :
@@ -580,7 +567,7 @@ HardwareModel HardwareModel::from_profile(const Target &target,
     HardwareModel model;
     model.raw_profile = hw;
     model.caps = derive_capabilities(target, hw, tuning);
-    model.caps.compute_units = derive_compute_units(target, hw, model.caps);
+    model.caps.compute_units = derive_compute_units(target, hw, model.caps, tuning.pruner);
     model.memory = derive_memory_tiers(hw, model.caps, tuning);
     model.costs = derive_costs(hw, model.caps.is_gpu, tuning);
     return model;
@@ -633,10 +620,15 @@ int compute_gpu_vector_load_lanes(const FuncNode &node,
                                   const HardwareProfile &hw,
                                   int64_t dim0_extent,
                                   int threads_x) {
-    const HardwareCapabilities caps = HardwareCapabilities::from_target(target);
     const int elem_bytes = (std::max)(1, widest_output_type(node).bytes());
-    const int max_load_bytes = hw.gpu.max_vector_load_bytes > 0 ? hw.gpu.max_vector_load_bytes : 16;
-    int raw_lanes = max_load_bytes / elem_bytes;
+    if (hw.gpu.max_vector_load_bytes <= 0) {
+        return 1;
+    }
+    int raw_lanes = hw.gpu.max_vector_load_bytes / elem_bytes;
+    if (hw.gpu.max_vector_lanes > 0) {
+        raw_lanes = (std::min)(raw_lanes, hw.gpu.max_vector_lanes);
+    }
+    const HardwareCapabilities caps = HardwareCapabilities::from_target(target);
     raw_lanes = (std::min)(raw_lanes, caps.max_shader_vector_lanes);
     int pow2_lanes = 1;
     while (pow2_lanes * 2 <= raw_lanes) {

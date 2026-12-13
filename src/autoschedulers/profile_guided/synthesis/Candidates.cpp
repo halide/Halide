@@ -249,7 +249,7 @@ ScheduleTree generate_baseline_schedule(const FuncGraphInfo &dag,
                 cpu_base.lattice_level = DominanceLatticeLevel::AllRoot;
                 cpu_base.allow_inline = false;
                 cpu_base.tile_y = 32;
-                cpu_base.fuse_outer_parallel = false;
+                cpu_base.fuse_outer_parallel = true;
                 GPUCandidateConfig gpu_base;
                 gpu_base.lattice_level = DominanceLatticeLevel::AllRoot;
                 gpu_base.allow_inline = false;
@@ -440,6 +440,44 @@ std::vector<ScheduleTree> build_canonical_tactical_seeds(const FuncGraphInfo &da
             }
             push_seed(std::move(cand));
         }
+        // Seed a phase-coarsened GPU block when the subgraph exhibits a modular phase period
+        // along dim 0 (e.g. Bayer `x % 2` demosaicing in `camera_pipe`), so `coarsen_x = px`
+        // constant-folds phase branches across the entire fused GPU kernel.
+        int phase_x = 1;
+        for (int fi : sg.func_indices) {
+            if (fi >= 0 && static_cast<size_t>(fi) < dag.nodes.size()) {
+                const FuncNode &fn = dag.nodes[static_cast<size_t>(fi)];
+                if (!fn.phase_period_per_dim.empty() && fn.phase_period_per_dim[0] >= 2 &&
+                    fn.phase_period_per_dim[0] <= gtune.max_register_tile_dim) {
+                    phase_x = (std::max)(phase_x, fn.phase_period_per_dim[0]);
+                }
+            }
+        }
+        if (phase_x >= 2) {
+            const int pbx = (std::max)(8, warp / phase_x);
+            const int pby = (std::min)(12, (std::max)(4, max_wg / pbx));
+            if (pbx * pby <= max_wg) {
+                ScheduleTree cand = baseline;
+                GPUCandidateConfig gcfg;
+                gcfg.bx = pbx;
+                gcfg.by = pby;
+                gcfg.coarsen_x = phase_x;
+                gcfg.lattice_level = DominanceLatticeLevel::AllRoot;
+                for (int ri : root_indices) {
+                    if (ri < 0 || static_cast<size_t>(ri) >= dag.nodes.size()) {
+                        continue;
+                    }
+                    FuncScheduleSpec &fs = cand.funcs[static_cast<size_t>(ri)];
+                    if (is_extern_func(dag.nodes[static_cast<size_t>(ri)]) ||
+                        fs.has_lock(ScheduleLock::Stages)) {
+                        continue;
+                    }
+                    apply_stage_schedules(fs, dag.nodes[static_cast<size_t>(ri)], trace_ptr, target, hw,
+                                          CPUCandidateConfig{}, gcfg, gtune);
+                }
+                push_seed(std::move(cand));
+            }
+        }
         // Seed a warp-lane reuse-axis root when the subgraph has a 3D+ contraction with a
         // discovered operand reuse lane dimension (e.g. channel `c` in `conv -> relu`), so
         // thread-register accumulators + `GPUSharedAsync` operand staging fire on symbolic bounds.
@@ -541,7 +579,7 @@ std::vector<ScheduleTree> enumerate_subgraph_candidates(const FuncGraphInfo &dag
         (std::min)(ttune.beam_max_expansions, (std::max)(ttune.beam_min_expansions, pool_cap * 2));
     if (large_dag && dag.subgraphs.size() >= 6) {
         const int sg_div = (std::max)(1, static_cast<int>(dag.subgraphs.size()) / 3);
-        beam_cfg.max_expansions = (std::max)(24, beam_cfg.max_expansions / sg_div);
+        beam_cfg.max_expansions = (std::max)(ttune.beam_min_expansions, beam_cfg.max_expansions / sg_div);
     }
     beam_cfg.depth0_share = ttune.beam_depth0_share;
     beam_cfg.depth1_rounds_per_tactic = ttune.beam_depth1_rounds_per_tactic;

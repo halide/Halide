@@ -176,7 +176,7 @@ raw[6] hash=0x8b92660bf5afa2fc {block=5 inline=2 root=2 thread=5} feasible=1 tlb
 raw[7] hash=0x59074050a28e559d {block=5 inline=2 lane=1 root=2 thread=4} feasible=1 tlb_repair=0 roofline_ns=6210
 raw[8] hash=0xd8dd6d209d2130c3 {block=5 inline=2 root=2 thread=5 unroll=2} feasible=1 tlb_repair=0 roofline_ns=6489
 ranked=9 unique=9 feasible=9 soft_fallback=0
-archetypes=[gpu_inline_fused+lanes,gpu_inline_fused+lanes,gpu_inline_fused+lanes,gpu_inline_fused,gpu_inline_fused,gpu_inline_fused,gpu_inline_fused,gpu_inline_fused+reg2d+lanes,gpu_inline_fused+reg2d]
+archetypes=[gpu_inline_fused+lanes,gpu_inline_fused+lanes,gpu_inline_fused+lanes,gpu_inline_fused,gpu_inline_fused,gpu_inline_fused,gpu_inline_fused,gpu_inline_fused+reg8+lanes,gpu_inline_fused+reg2d]
 ranked[0] hash=0x152c2190f6ccbbfc {block=5 inline=2 lane=1 root=2 thread=4 unroll=1} roofline_ns=6210
 ranked[1] hash=0x59074050a28e559d {block=5 inline=2 lane=1 root=2 thread=4} roofline_ns=6210
 ranked[2] hash=0x7a3bcc85a213a26b {block=5 inline=2 lane=1 root=2 thread=4} roofline_ns=6210
@@ -223,7 +223,7 @@ raw[32] hash=0x79764d9f50781973 {atomic=1 block=5 inline=2 root=2 self_wrap_root
 raw[33] hash=0x0e5afd22998ddf6f {atomic=1 block=5 inline=2 root=2 self_wrap_root=1 thread=5} feasible=1 tlb_repair=0 roofline_ns=6059
 raw[34] hash=0x02263fe61fcbf316 {atomic=1 block=5 inline=2 lane=1 root=2 self_wrap_root=1 thread=4} feasible=1 tlb_repair=0 roofline_ns=6059
 ranked=24 unique=35 feasible=35 soft_fallback=0
-archetypes=[gpu_single_base+atomic+lanes+selfwrap,gpu_single_base+atomic+selfwrap,gpu_single_base+atomic+lanes,gpu_single_base+atomic,gpu_single_unrolled+lanes,gpu_single_base+lanes,gpu_single_base+lanes+selfwrap,gpu_single_base+selfwrap,gpu_single_base,gpu_single_unrolled+lanes+selfwrap,gpu_single_unrolled+atomic+lanes,gpu_single_unrolled+atomic+lanes+selfwrap,gpu_single_unrolled+atomic+reg2d,gpu_single_unrolled+reg2d+selfwrap,gpu_single_unrolled+reg2d,gpu_single_unrolled+reg2d+lanes+selfwrap,gpu_single_unrolled+reg2d+lanes,gpu_single_unrolled+atomic+reg2d+lanes,gpu_single_unrolled+atomic+reg2d+lanes+selfwrap,gpu_single_base+atomic,gpu_single_base+atomic+selfwrap,gpu_single_base+selfwrap,gpu_single_base,gpu_single_base+lanes]
+archetypes=[gpu_single_base+atomic+lanes+selfwrap,gpu_single_base+atomic+selfwrap,gpu_single_base+atomic+lanes,gpu_single_base+atomic,gpu_single_unrolled+lanes,gpu_single_base+lanes,gpu_single_base+lanes+selfwrap,gpu_single_base+selfwrap,gpu_single_base,gpu_single_unrolled+lanes+selfwrap,gpu_single_unrolled+atomic+lanes,gpu_single_unrolled+atomic+lanes+selfwrap,gpu_single_unrolled+atomic+reg2d,gpu_single_unrolled+reg2d+selfwrap,gpu_single_unrolled+reg2d,gpu_single_unrolled+reg8+lanes+selfwrap,gpu_single_unrolled+reg8+lanes,gpu_single_unrolled+atomic+reg8+lanes,gpu_single_unrolled+atomic+reg8+lanes+selfwrap,gpu_single_base+atomic,gpu_single_base+atomic+selfwrap,gpu_single_base+selfwrap,gpu_single_base,gpu_single_base+lanes]
 ranked[0] hash=0x02263fe61fcbf316 {atomic=1 block=5 inline=2 lane=1 root=2 self_wrap_root=1 thread=4} roofline_ns=6059
 ranked[1] hash=0x0e5afd22998ddf6f {atomic=1 block=5 inline=2 root=2 self_wrap_root=1 thread=5} roofline_ns=6059
 ranked[2] hash=0x131f0fa8243a835d {atomic=1 block=5 inline=2 lane=1 root=2 thread=4} roofline_ns=6059

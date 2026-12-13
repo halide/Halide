@@ -37,6 +37,7 @@
     "threadgroup_memory_bytes": 49152,
     "max_registers_per_thread": 255,
     "max_vector_load_bytes": 16,
+    "max_vector_lanes": 16,
     "shared_memory_banks": 32,
     "shared_bank_width_bytes": 4
   }

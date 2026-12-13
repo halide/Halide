@@ -279,13 +279,6 @@ struct BudgetSlice {
 constexpr BudgetSlice kGroupWholePipelineSlice{1.0, 0.5};
 constexpr BudgetSlice kGroupNotIsolatableSlice{1.0, 0.8};
 constexpr BudgetSlice kGroupIsolatedSlice{1.0, 0.6};
-constexpr BudgetSlice kScreenSlice{0.65, 1.5};
-constexpr BudgetSlice kCrossoverSlice{0.55, 1.0};
-constexpr BudgetSlice kIsolatedScreenSlice{0.45, 1.5};
-constexpr BudgetSlice kGraftedSeedsSlice{0.6, 2.0};
-constexpr BudgetSlice kMergeSlice{0.7, 1.5};
-constexpr BudgetSlice kProfileBestSlice{1.0, 1.5};
-constexpr BudgetSlice kCegarSlice{1.0, 1.5};
 
 double slice_budget(const BudgetTimer &timer, double reserve_sec, BudgetSlice slice) {
     return (std::max)(slice.floor_sec, (timer.remaining_sec() - reserve_sec) * slice.frac);

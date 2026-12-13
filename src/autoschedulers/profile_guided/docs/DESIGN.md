@@ -577,16 +577,18 @@ capabilities:
 
 ### Decision 9: Externalized JSON Rule Configuration (`TuningConfig`) and Named Constants
 
-- **Choice**: Externalize the tunable `func_graph` partitioning, grammar,
-  pruner, and search thresholds into `TuningConfig` (built-in defaults, mirrored
-  by `configs/default_config.json`, overridable via
-  `autoscheduler.config=<path.json>`). One field list per section (`Config.cpp`)
+- **Choice**: Externalize the tunable `func_graph` partitioning, `grammar`,
+  `pruner` (including `HardwareModel` bandwidth ratios, compute-unit throughput
+  multipliers, fallback tier capacities, and archetype thresholds), `search`,
+  and `tactics` thresholds into `TuningConfig` (built-in defaults, mirrored by
+  `configs/default_config.json`, overridable via
+  `autoscheduler.config=<path.json>`), and place physical target/device limits
+  (such as `max_vector_load_bytes` and `max_vector_lanes`) in
+  `HardwareProfile` (`targets/*.json`). One field list per section (`Config.cpp`)
   drives parsing, validation, and `to_json`. Override files may be partial;
-  unknown sections and keys are logged at `aslog(1)` and ignored. Numeric policy
-  that is not (yet) worth exposing is a named `constexpr` next to the code that
-  uses it rather than an anonymous literal; moving a named constant into
-  `TuningConfig` is a schedule-changing decision for custom configs, so it is
-  done deliberately, one knob at a time.
+  unknown sections and keys are logged at `aslog(1)` and ignored. Avoid
+  hardcoded numeric thresholds or `constexpr` policy literals in tactics,
+  pruning, or hardware modeling code.
 - **Justification**: Separating structural compiler mechanisms from numeric
   policy parameters keeps every scheduling pass transparent and testable, allows
   domain- or target-specific tuning without recompiling `Halide_ProfileGuided`,
@@ -851,6 +853,7 @@ ______________________________________________________________________
     "threadgroup_memory_bytes": 32768,
     "max_registers_per_thread": 255,
     "max_vector_load_bytes": 16,
+    "max_vector_lanes": 4,
     "shared_memory_banks": 32,
     "shared_bank_width_bytes": 4,
     "unified_memory": true,

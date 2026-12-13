@@ -132,11 +132,12 @@ bool find_root_host_anchors(const FuncNode &host_node,
 void retile_attached(FuncScheduleSpec &spec,
                      const FuncNode &node,
                      const TacticalContext &ctx,
-                     DominanceLatticeLevel level) {
+                     DominanceLatticeLevel level,
+                     const std::vector<int64_t> *compute_box) {
     CPUCandidateConfig ccfg;
     ccfg.lattice_level = level;
     apply_stage_schedules(spec, node, ctx.trace, ctx.target, ctx.hw_model.raw_profile, ccfg,
-                          GPUCandidateConfig{}, ctx.tuning.grammar);
+                          GPUCandidateConfig{}, ctx.tuning.grammar, compute_box);
 }
 
 void retile_attached_gpu_shared(FuncScheduleSpec &spec,

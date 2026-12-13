@@ -948,6 +948,7 @@ struct GpuPreset {
     double dram_bw_gbps;
     double peak_fp32_gflops;
     int shared_memory_banks = 32;
+    int max_vector_lanes = 16;
 };
 
 GpuPreset cuda_gpu_preset(const Target &t) {
@@ -960,14 +961,14 @@ GpuPreset cuda_gpu_preset(const Target &t) {
     const double gflops =
         static_cast<double>(cus) * static_cast<double>(cuda_fp32_cores_per_sm(major, minor)) * kFlopsPerFma *
         kCudaPresetBoostGhz;
-    return {cus, 1024, 49152, max_regs, bw_gbps, gflops};
+    return {cus, 1024, 49152, max_regs, bw_gbps, gflops, /*shared_memory_banks=*/32, /*max_vector_lanes=*/16};
 }
 
 GpuPreset metal_gpu_preset(const Target &t) {
     const int cus = (t.os == Target::IOS) ? 6 : 16;
     const double bw_gbps = (t.os == Target::IOS) ? 68.0 : 150.0;
     const double gflops = static_cast<double>(cus) * kAppleFp32LanesPerGpuCore * kFlopsPerFma * kMetalPresetGhz;
-    return {cus, 1024, 32768, 128, bw_gbps, gflops};
+    return {cus, 1024, 32768, 128, bw_gbps, gflops, /*shared_memory_banks=*/32, /*max_vector_lanes=*/4};
 }
 
 struct PortableGpuPreset {
@@ -977,10 +978,10 @@ struct PortableGpuPreset {
 
 // Checked in order after CUDA and Metal; the first API the target enables wins.
 const PortableGpuPreset kPortableGpuPresets[] = {
-    {Target::Vulkan, {32, 1024, 32768, 128, 320.0, 8192.0}},
-    {Target::D3D12Compute, {36, 1024, 32768, 128, 360.0, 9216.0}},
-    {Target::OpenCL, {24, 512, 32768, 128, 240.0, 4096.0}},
-    {Target::WebGPU, {16, 256, 16384, 128, 160.0, 2048.0, /*shared_memory_banks=*/16}},
+    {Target::Vulkan, {32, 1024, 32768, 128, 320.0, 8192.0, /*shared_memory_banks=*/32, /*max_vector_lanes=*/4}},
+    {Target::D3D12Compute, {36, 1024, 32768, 128, 360.0, 9216.0, /*shared_memory_banks=*/32, /*max_vector_lanes=*/4}},
+    {Target::OpenCL, {24, 512, 32768, 128, 240.0, 4096.0, /*shared_memory_banks=*/32, /*max_vector_lanes=*/16}},
+    {Target::WebGPU, {16, 256, 16384, 128, 160.0, 2048.0, /*shared_memory_banks=*/16, /*max_vector_lanes=*/4}},
 };
 
 void apply_gpu_preset(const GpuPreset &p, HardwareProfile &hw) {
@@ -990,6 +991,7 @@ void apply_gpu_preset(const GpuPreset &p, HardwareProfile &hw) {
     hw.gpu.threadgroup_memory_bytes = p.shared_mem_bytes;
     hw.gpu.max_registers_per_thread = p.max_registers_per_thread;
     hw.gpu.max_vector_load_bytes = 16;
+    hw.gpu.max_vector_lanes = p.max_vector_lanes;
     hw.gpu.shared_memory_banks = p.shared_memory_banks;
     hw.gpu.shared_bank_width_bytes = 4;
     hw.memory_system.sustained_dram_bw_gbps = p.dram_bw_gbps;
@@ -1622,6 +1624,7 @@ void parse_gpu_info_json(const std::map<std::string, JsonValue> &gpu, GPUInfo *o
     json_read_uint64(gpu, "gpu", "threadgroup_memory_bytes", 0, &out->threadgroup_memory_bytes, kLabel);
     json_read_int(gpu, "gpu", "max_registers_per_thread", 1, &out->max_registers_per_thread, kLabel);
     json_read_int(gpu, "gpu", "max_vector_load_bytes", 1, &out->max_vector_load_bytes, kLabel);
+    json_read_int(gpu, "gpu", "max_vector_lanes", 1, &out->max_vector_lanes, kLabel);
     json_read_int(gpu, "gpu", "shared_memory_banks", 1, &out->shared_memory_banks, kLabel);
     json_read_int(gpu, "gpu", "shared_bank_width_bytes", 1, &out->shared_bank_width_bytes, kLabel);
     json_read_bool(gpu, "gpu", "unified_memory", &out->unified_memory, kLabel);
@@ -1775,6 +1778,7 @@ std::string HardwareProfile::to_json() const {
         .field("threadgroup_memory_bytes", gpu.threadgroup_memory_bytes)
         .field("max_registers_per_thread", gpu.max_registers_per_thread)
         .field("max_vector_load_bytes", gpu.max_vector_load_bytes)
+        .field("max_vector_lanes", gpu.max_vector_lanes)
         .field("shared_memory_banks", gpu.shared_memory_banks)
         .field("shared_bank_width_bytes", gpu.shared_bank_width_bytes);
     if (gpu.unified_memory) {

@@ -1265,7 +1265,7 @@ FuncScheduleSpec build_safe_root_func_spec(const FuncNode &node,
     cpu_base.lattice_level = DominanceLatticeLevel::AllRoot;
     cpu_base.allow_inline = false;
     cpu_base.tile_y = 32;
-    cpu_base.fuse_outer_parallel = false;
+    cpu_base.fuse_outer_parallel = true;
     cpu_base.rdom_strategy = RDomStrategy::RegisterAccum;
 
     GPUCandidateConfig gpu_base;

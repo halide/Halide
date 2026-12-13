@@ -102,7 +102,15 @@ void synthesize_fast_path_guards(ScheduleTree &tree,
             if (!bm || !be || *be < 1) {
                 continue;
             }
+            // Guard the size-generalizing unit-multiplier fast path (`dim(0).extent == 1` +
+            // `stride_1 == 1`) whenever `dim(0).extent` is a hot divisor/channel-multiplier,
+            // collapsing `d / CM -> d` for all input shapes; general small-extent equality guards
+            // remain opt-in via `specialize_estimate_equality`.
+            const bool is_unit_dim0_divisor =
+                (gtune.specialize_unit_dim0_divisor && d == 0 && *be == 1 && b_ests.size() >= 2 &&
+                 hot_buffer_dims.count({arg.name, 0}) > 0);
             const bool is_hot_small =
+                is_unit_dim0_divisor ||
                 (gtune.specialize_estimate_equality && *be <= 16 &&
                  hot_buffer_dims.count({arg.name, static_cast<int>(d)}) > 0);
             if (is_hot_small) {

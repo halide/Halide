@@ -85,6 +85,7 @@ struct GPUInfo {
     uint64_t threadgroup_memory_bytes = 49152;
     int max_registers_per_thread = 255;
     int max_vector_load_bytes = 16;
+    int max_vector_lanes = 16;
     int shared_memory_banks = 32;
     int shared_bank_width_bytes = 4;
     bool unified_memory = false;

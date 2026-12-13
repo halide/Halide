@@ -101,16 +101,8 @@ void visit(GrammarConfig &c, V &&v) {
     v("l1d_budget_fraction", c.l1d_budget_fraction, Positive{});
     v("l2_budget_fraction", c.l2_budget_fraction, Positive{});
     v("l2_smt_sharer_factor", c.l2_smt_sharer_factor, Positive{});
-    v("sliding_l1_segment_mult", c.sliding_l1_segment_mult, Positive{});
     v("apron_checkpoint_max_ratio", c.apron_checkpoint_max_ratio, Positive{});
     v("apron_checkpoint_min_points", c.apron_checkpoint_min_points, 1);
-    v("coarse_recompute_min_points", c.coarse_recompute_min_points, 1);
-    v("coarse_recompute_multistage_ratio", c.coarse_recompute_multistage_ratio, Positive{});
-    v("coarse_recompute_heavy_alu_ops", c.coarse_recompute_heavy_alu_ops, 1);
-    v("coarse_recompute_heavy_ratio", c.coarse_recompute_heavy_ratio, Positive{});
-    v("coarse_recompute_max_ratio", c.coarse_recompute_max_ratio, Positive{});
-    v("gather_reorder_max_small_extent", c.gather_reorder_max_small_extent, 1);
-    v("rvar_fusion_max_recompute_ratio", c.rvar_fusion_max_recompute_ratio, Positive{});
     v("rvar_stage_chunk_size", c.rvar_stage_chunk_size, 2);
     v("register_accum_utilization_cap", c.register_accum_utilization_cap, Positive{});
     v("max_register_tile_dim", c.max_register_tile_dim, 1);
@@ -119,27 +111,22 @@ void visit(GrammarConfig &c, V &&v) {
     v("max_unrolled_rvar_ast_ops", c.max_unrolled_rvar_ast_ops, 16);
     v("specialize_max_const_extent", c.specialize_max_const_extent, 0);
     v("specialize_estimate_equality", c.specialize_estimate_equality);
+    v("specialize_unit_dim0_divisor", c.specialize_unit_dim0_divisor);
     v("max_param_guards", c.max_param_guards, 0);
-    v("max_explicit_fold_rows", c.max_explicit_fold_rows, 2);
     v("large_gpu_table_inline_bytes", c.large_gpu_table_inline_bytes, uint64_t{1024});
     v("clone_in_max_consumers", c.clone_in_max_consumers, 0);
-    v("clone_in_max_recompute_ratio", c.clone_in_max_recompute_ratio, Positive{});
     v("coprime_pad_max_overhead_ratio", c.coprime_pad_max_overhead_ratio, NonNegative{});
-    v("clamp_stage_min_saved_ops_per_byte", c.clamp_stage_min_saved_ops_per_byte, NonNegative{});
     v("stack_alloc_max_bytes", c.stack_alloc_max_bytes, 0);
     v("stack_thread_fraction", c.stack_thread_fraction, Positive{});
     v("min_parallel_work_ops", c.min_parallel_work_ops, 1);
     v("gpu_shared_utilization_cap", c.gpu_shared_utilization_cap, Positive{});
     v("portable_gpu_max_workgroup", c.portable_gpu_max_workgroup, 32);
     v("gpu_thread_local_max_bytes", c.gpu_thread_local_max_bytes, 16);
-    v("gpu_thread_local_max_recompute", c.gpu_thread_local_max_recompute, Positive{});
     v("gpu_min_blocks_per_sm", c.gpu_min_blocks_per_sm, Positive{});
-    v("gpu_shared_stage_min_reuse", c.gpu_shared_stage_min_reuse, Positive{});
     v("enable_reuse_matrix_axis", c.enable_reuse_matrix_axis);
     v("enable_two_level_in_staging", c.enable_two_level_in_staging);
     v("enable_narrow_simd_widening", c.enable_narrow_simd_widening);
     v("enable_cpu_async", c.enable_cpu_async);
-    v("max_async_producers_per_subgraph", c.max_async_producers_per_subgraph, 0);
     v("enable_gpu_shared_async", c.enable_gpu_shared_async);
     v("cpu_prefetch_offset", c.cpu_prefetch_offset, 0);
     v("gpu_max_registers_candidates", c.gpu_max_registers_candidates, IntRange{16, 255});
@@ -168,6 +155,23 @@ void visit(PrunerConfig &c, V &&v) {
     v("gpu_sustained_peak_fraction", c.gpu_sustained_peak_fraction, Positive{});
     v("cpu_sustained_peak_fraction", c.cpu_sustained_peak_fraction, Positive{});
     v("slc_over_dram_bw", c.slc_over_dram_bw, Positive{});
+    v("l2_over_dram_bw", c.l2_over_dram_bw, Positive{});
+    v("l1_over_dram_bw", c.l1_over_dram_bw, Positive{});
+    v("slc_utilization_cap", c.slc_utilization_cap, Positive{});
+    v("scalar_peak_fraction", c.scalar_peak_fraction, Positive{});
+    v("dot_product_peak_mult", c.dot_product_peak_mult, Positive{});
+    v("sme_streaming_peak_mult", c.sme_streaming_peak_mult, Positive{});
+    v("amx_peak_mult", c.amx_peak_mult, Positive{});
+    v("wmma_peak_mult", c.wmma_peak_mult, Positive{});
+    v("metal_simdgroup_matrix_peak_mult", c.metal_simdgroup_matrix_peak_mult, Positive{});
+    v("default_l1d_bytes", c.default_l1d_bytes, uint64_t{1024});
+    v("default_l2_bytes", c.default_l2_bytes, uint64_t{4096});
+    v("default_thread_stack_bytes", c.default_thread_stack_bytes, uint64_t{4096});
+    v("default_gpu_shared_bytes", c.default_gpu_shared_bytes, uint64_t{1024});
+    v("tile_register_bytes", c.tile_register_bytes, uint64_t{256});
+    v("multi_kernel_shared_min_buffers", c.multi_kernel_shared_min_buffers, 1);
+    v("reg_unroll_archetype_small", c.reg_unroll_archetype_small, 2);
+    v("reg_unroll_archetype_large", c.reg_unroll_archetype_large, 2);
 }
 
 template<typename V>
@@ -221,9 +225,6 @@ void visit(TacticsConfig &c, V &&v) {
     v("sibling_fusion_priority", c.sibling_fusion_priority, Finite{});
     v("guard_synthesis_priority", c.guard_synthesis_priority, Finite{});
     v("local_rewrite_priority", c.local_rewrite_priority, Finite{});
-    v("tactic_seed_count", c.tactic_seed_count, 0);
-    v("tactic_insert_pos", c.tactic_insert_pos, 0);
-    v("max_tactic_insertions", c.max_tactic_insertions, 0);
     v("max_merge_producers", c.max_merge_producers, 1);
     v("max_lca_outward_steps", c.max_lca_outward_steps, 0);
     v("max_lca_inward_steps", c.max_lca_inward_steps, 0);
@@ -269,6 +270,15 @@ void visit(TacticsConfig &c, V &&v) {
     v("accumulator_blocking_max_cpu_shapes", c.accumulator_blocking_max_cpu_shapes, 1);
     v("accumulator_blocking_max_gpu_shapes", c.accumulator_blocking_max_gpu_shapes, 1);
     v("contraction_min_rvar_extent", c.contraction_min_rvar_extent, 2);
+    v("multi_consumer_stencil_min_area", c.multi_consumer_stencil_min_area, 2);
+    v("multi_consumer_stencil_inline_max_alu", c.multi_consumer_stencil_inline_max_alu, 0);
+    v("chain_staging_min_edges", c.chain_staging_min_edges, 2);
+    v("chain_staging_min_stencil_area", c.chain_staging_min_stencil_area, 2);
+    v("chain_staging_coarsen_factor", c.chain_staging_coarsen_factor, 1);
+    v("inline_max_realized_siblings", c.inline_max_realized_siblings, 2);
+    v("pyramid_hoist_vec_mult", c.pyramid_hoist_vec_mult, 1);
+    v("pyramid_hoist_unroll_y", c.pyramid_hoist_unroll_y, 1);
+    v("pyramid_graft_max_seeds", c.pyramid_graft_max_seeds, 1);
 }
 
 // Calls `f(name, section)` for each top-level section in canonical order.

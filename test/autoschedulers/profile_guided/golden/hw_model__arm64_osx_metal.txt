@@ -1,5 +1,5 @@
 # target=arm-64-macos-arm_dot_prod-arm_fp16-metal hw_profile=apple_m5_max_metal.json
-caps is_gpu=1 gpu_lanes=1 cpu_threads=1 cuda_max_regs=0 tensor_cores=0 capacity_fusion=1 portable_wg_cap=0 sanitizer=0 max_shader_lanes=16 max_wg_threads=1024 warp=32
+caps is_gpu=1 gpu_lanes=1 cpu_threads=1 cuda_max_regs=0 tensor_cores=0 capacity_fusion=1 portable_wg_cap=0 sanitizer=0 max_shader_lanes=4 max_wg_threads=1024 warp=32
 atomic_types=[int32,uint32,float32]
 unit scalar kind=0 scope=0 mma=0 lhs=[] acc=[] tile=1x1x1 vbits=32 regs=16 tput=691.2 min_alu=0 profiler_ok=1 codegen=1
 unit gpu_warp_simd kind=1 scope=2 mma=0 lhs=[] acc=[] tile=32x1x1 vbits=1024 regs=128 tput=13824 min_alu=0 profiler_ok=1 codegen=1
