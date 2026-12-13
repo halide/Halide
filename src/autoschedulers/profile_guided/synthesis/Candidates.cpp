@@ -467,7 +467,7 @@ std::vector<ScheduleTree> build_canonical_tactical_seeds(const FuncGraphInfo &da
                 }
             }
             const int halo_threads_x = static_cast<int>(
-                (std::min<int64_t>)(warp / 4, (cum_halo_x + phase_x - 1) / phase_x));
+                (std::min<int64_t>)((std::max)(1, warp / 8), (cum_halo_x + phase_x - 1) / phase_x));
             const int pbx = (std::min)(warp - halo_threads_x, max_wg);
             const int target_by =
                 tuning.tactics.shared_merge_block_y + tuning.tactics.shared_merge_block_y / 2;

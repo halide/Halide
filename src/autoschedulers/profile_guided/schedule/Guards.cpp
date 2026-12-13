@@ -51,6 +51,53 @@ bool is_well_formed(const ParamGuardSpec &pg) {
 
 }  // namespace
 
+// Attaches semantics-preserving parity specializations (`min % P == 0 && extent % P == 0`)
+// onto output Funcs whose subgraph contains modular phase branching (e.g. Bayer `x % 2, y % 2`
+// demosaicing), enabling `SimplifySpecializations` to fold phase predicates on the fast path
+// while preserving the general fallback for odd or arbitrary runtime dimensions.
+void synthesize_phase_parity_specializations(ScheduleTree &tree,
+                                             const FuncGraphInfo &dag,
+                                             const GrammarConfig &gtune) {
+    for (size_t i = 0; i < tree.funcs.size() && i < dag.nodes.size(); ++i) {
+        FuncScheduleSpec &fs = tree.funcs[i];
+        const FuncNode &fn = dag.nodes[i];
+        if (!fn.is_output || fn.is_extern || fn.has_user_specializations ||
+            !fs.compute_with_func.empty()) {
+            continue;
+        }
+        std::vector<int> sg_phase(fn.root_bounds.size(), 1);
+        for (const FuncNode &n : dag.nodes) {
+            if (n.subgraph_id != fn.subgraph_id) {
+                continue;
+            }
+            for (size_t d = 0; d < n.phase_period_per_dim.size() && d < sg_phase.size() && d < 2; ++d) {
+                const int p = n.phase_period_per_dim[d];
+                if (p >= 2 && p <= gtune.max_register_tile_dim) {
+                    sg_phase[d] = (std::max)(sg_phase[d], p);
+                }
+            }
+        }
+        for (size_t d = 0; d < fn.root_bounds.size() && d < 2; ++d) {
+            const int p = sg_phase[d];
+            const DimBound &db = fn.root_bounds[d];
+            if (p < 2 || db.is_constant || db.extent_est < p ||
+                (db.extent_est % p) != 0 || (db.min_est % p) != 0) {
+                continue;
+            }
+            bool already = false;
+            for (const DimSpecializationSpec &ds : fs.specializations) {
+                if (ds.dim_index == static_cast<int>(d)) {
+                    already = true;
+                    break;
+                }
+            }
+            if (!already) {
+                fs.specializations.push_back(DimSpecializationSpec{static_cast<int>(d), 0, 0, p});
+            }
+        }
+    }
+}
+
 void synthesize_fast_path_guards(ScheduleTree &tree,
                                  const FuncGraphInfo &dag,
                                  const GrammarConfig &gtune) {
@@ -66,6 +113,8 @@ void synthesize_fast_path_guards(ScheduleTree &tree,
             return;
         }
     }
+
+    synthesize_phase_parity_specializations(tree, dag, gtune);
 
     const std::set<std::string> &hot_scalar_params = dag.structural_scalar_params;
     const std::set<std::pair<std::string, int>> &hot_buffer_dims = dag.structural_buffer_dims;
@@ -242,8 +291,10 @@ void apply_synthesized_guards_to_func(Pipeline &pipeline,
                 continue;
             }
             if (ds.modulus_val >= 2) {
+                Expr mn = out_bufs[0].dim(ds.dim_index).min();
                 Expr ext = out_bufs[0].dim(ds.dim_index).extent();
-                append_cond((ext >= ds.modulus_val) &&
+                append_cond(((mn / ds.modulus_val) * ds.modulus_val == mn) &&
+                            (ext >= ds.modulus_val) &&
                             ((ext / ds.modulus_val) * ds.modulus_val == ext));
             } else if (ds.extent_val > 0) {
                 append_cond(out_bufs[0].dim(ds.dim_index).min() == static_cast<int>(ds.min_val));
@@ -337,9 +388,12 @@ void emit_synthesized_guards_cpp(const FuncScheduleSpec &spec,
         for (const DimSpecializationSpec &ds : spec.specializations) {
             if (ds.dim_index < 0) continue;
             if (ds.modulus_val >= 2) {
+                const std::string d_min = "pg_obufs[0].dim(" + std::to_string(ds.dim_index) + ").min()";
                 const std::string d_ext = "pg_obufs[0].dim(" + std::to_string(ds.dim_index) + ").extent()";
-                body_out << "        pg_add_cond((" << d_ext << " >= " << ds.modulus_val << ") && (("
-                         << d_ext << " / " << ds.modulus_val << ") * " << ds.modulus_val << " == " << d_ext << "));\n";
+                body_out << "        pg_add_cond(((" << d_min << " / " << ds.modulus_val << ") * "
+                         << ds.modulus_val << " == " << d_min << ") && (" << d_ext << " >= "
+                         << ds.modulus_val << ") && ((" << d_ext << " / " << ds.modulus_val
+                         << ") * " << ds.modulus_val << " == " << d_ext << "));\n";
             } else if (ds.extent_val > 0) {
                 body_out << "        pg_add_cond(pg_obufs[0].dim(" << ds.dim_index << ").min() == " << ds.min_val << ");\n"
                          << "        pg_add_cond(pg_obufs[0].dim(" << ds.dim_index << ").extent() == " << ds.extent_val << ");\n";

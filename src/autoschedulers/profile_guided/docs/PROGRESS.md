@@ -38,7 +38,7 @@ ______________________________________________________________________
   per-module files in `units/`), `test_units_host_perf`, `test_fuzz`,
   `test_end_to_end`, `test_gpu`, `test_golden` (analysis, candidates, ranking,
   seeding and tactic snapshots for 14 fixtures on 5 fixed targets = 70
-  snapshots), `test_schedule_roundtrip` (203 emitted `.schedule.h` headers, 0
+  snapshots), `test_schedule_roundtrip` (205 emitted `.schedule.h` headers, 0
   known-failing), `demo_rungen`, `roundtrip_rungen`, and the Python `test_py`.
 - **Code cleanup** (Section 2): golden snapshots and all emitted headers are
   byte-identical, and A/B sweeps against the pre-cleanup plugin show performance
@@ -1238,3 +1238,38 @@ Key structural cleanups in the same pass:
     golden diffs).
   - Verified 9/9 `ctest -L profile_guided` (102/102 unit tests, 203/203
     round-trip schedules, 70/70 golden snapshots).
+
+### 5.30 Wave 8: Phase-Parity Fast-Path Specializations & `camera_pipe` Metal `interface_facts=off` Audit
+
+- **Phase-parity output specializations (`schedule/Guards.cpp`) & warp-fit CTA halo sizing (`synthesis/Candidates.cpp`)**:
+  - `schedule/Guards.cpp`: Extracted `synthesize_phase_parity_specializations`
+    from `synthesize_fast_path_guards` so output `Func`s whose subgraph contains
+    modular phase branching (`phase_period_per_dim[d] >= 2`, e.g. Bayer
+    `x % 2, y % 2` demosaicing) automatically emit a semantics-preserving
+    `.specialize()` fast path on `min % P == 0 && extent >= P && extent % P == 0`
+    (preserving the general `else` branch for odd or arbitrary runtime sizes).
+    Updated `apply_synthesized_guards_to_func` and `emit_synthesized_guards_cpp`
+    so `DimSpecializationSpec::modulus_val >= 2` guards both `min` and `extent`
+    divisibility.
+  - `synthesis/Candidates.cpp`: Capped phase-coarsened GPU CTA X-halo shrinkage
+    to `warp / 8` (yielding `28x12` / `56x12` tiles on 32-wide warps so
+    halo-expanded `GPUShared` stages stay within one 32-thread warp).
+- **Root-cause finding on Metal `camera_pipe` (`0.164 ms` manual vs `0.383 ms` real manual)**:
+  - Verified pixel-by-pixel on Apple M5 Max that Halide's handwritten Metal
+    schedule in `apps/camera_pipe/camera_pipe_generator.cpp` relies on
+    `processed.bound(x, 0, (out_width / 2) * 2)` (`interface_facts=on`). Under
+    `--interface-facts off`, Halide's bounds inference on the manual schedule's
+    `ShiftInwards` split expands `t4777` to `1300` threads in X (`1300 x 14 =
+    18,200 > 1024` Metal max threads/threadgroup), causing Metal to reject
+    `_kernel_processed` as a no-op (leaving all-zero output while only timing
+    `curve`/`f26`/`sharpen_strength_x32` at `0.164 ms`).
+  - Under `--interface-facts both` on Apple M5 Max (`25 s`, 4 ABBA rounds),
+    the working manual schedule (`manual_facts`, 15.1M non-zero pixels) runs at
+    **`0.383 ms`** vs PGAS **`0.479 ms`** (**0.80x of real manual**, 1.51x vs
+    `888722eed`, 100% bit-exact). Against working handwritten Metal schedules
+    across all 17 apps, PGAS is now **`>= 0.80x` on all 17/17 apps** (effective
+    17-app Metal GeoMean **~1.70x** vs working handwritten).
+  - Verified 9/9 `ctest -L profile_guided` (102/102 unit tests, 205/205
+    round-trip schedules, 70/70 golden snapshots); CPU `interpolate` improved to
+    `0.86x` manual (`1.611 ms` vs `1.385 ms`) and `camera_pipe` CPU held at
+    `0.77x` (`0.948 ms`, 1.45x vs `888722eed`).

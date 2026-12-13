@@ -948,9 +948,13 @@ Laws** (Decision 7) constrained by exact interval/box feasibility
    inside.
 3. **Law 3 — Constant-Folding Unrolling & Specialization**: Emits
    `.specialize(dim.min() == M).specialize(dim.extent() == E)` on small symbolic
-   axes and unrolls inner `Var`s, `RVar`s, or specialized channel/phase loops
-   whenever constant folding collapses `Mod`/`Select`/`mux`/`RDom::where`
-   branches or raises FMA-to-load reuse within live-SSA and I-cache budgets.
+   axes, semantics-preserving phase-parity `.specialize()` guards
+   (`min % P == 0 && extent >= P && extent % P == 0` via
+   `Guards::synthesize_phase_parity_specializations`) when a subgraph has
+   modular phase period `P >= 2`, and unrolls inner `Var`s, `RVar`s, or
+   specialized channel/phase loops whenever constant folding collapses
+   `Mod`/`Select`/`mux`/`RDom::where` branches or raises FMA-to-load reuse
+   within live-SSA and I-cache budgets.
 4. **Law 4 — Storage Layout, Coprime Padding, & Ring Overlap**: Aligns producer
    `reorder_storage` stride-1 axes with consumer lanes (including `(x, c, y)`
    layout on internal 3D CPU roots whose trailing channel/level axis runs inside
