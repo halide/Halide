@@ -244,7 +244,8 @@ ParallelizeReduction:ScatterPrivatization func=rh_hrows hash=0xd709c19e5f830ade 
 TuneLoops:CacheBlockTiling func=rh_hrows hash=0xc3fa16274df467bb delta=-1e+04 {fuse=1 inline=2 par=3 root=2 vec=2}
 TuneLoops:CacheBlockTiling func=rh_out hash=0x33b19e9d65317531 delta=-1e+04 {fuse=1 inline=2 par=3 root=2 vec=2}
 synthetic_bottlenecks=[2,3]
-== cegar_registry_raw(roofline_winner) moves=20 ==
+== cegar_registry_raw(roofline_winner) moves=21 ==
+SplitConsumers:CloneInlinedStencil func=rh_luma hash=0xe1d8a702e4d9a444 delta=-8e+04 {inline=2 par=3 root=2 split_cone=1 vec=2}
 TuneExecution:InjectPrefetch func=rh_out hash=0x30469960f681ba71 delta=-1e+04 {inline=2 par=3 prefetch=1 root=2 vec=2}
 TuneExecution:NeverPartition func=rh_hrows hash=0xf48434fde20eb6d5 delta=-1e+04 {inline=2 par=3 root=2 vec=2}
 TuneExecution:NeverPartition func=rh_out hash=0xcd1edeb46ec13d87 delta=-1e+04 {inline=2 par=3 root=2 vec=2}

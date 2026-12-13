@@ -38,7 +38,7 @@ ______________________________________________________________________
   per-module files in `units/`), `test_units_host_perf`, `test_fuzz`,
   `test_end_to_end`, `test_gpu`, `test_golden` (analysis, candidates, ranking,
   seeding and tactic snapshots for 14 fixtures on 5 fixed targets = 70
-  snapshots), `test_schedule_roundtrip` (187 emitted `.schedule.h` headers, 0
+  snapshots), `test_schedule_roundtrip` (197 emitted `.schedule.h` headers, 0
   known-failing), `demo_rungen`, `roundtrip_rungen`, and the Python `test_py`.
 - **Code cleanup** (Section 2): golden snapshots and all emitted headers are
   byte-identical, and A/B sweeps against the pre-cleanup plugin show performance
@@ -58,27 +58,27 @@ columns are from different code revisions (named in the header) and different
 machines, so compare within a column. The Ryzen column is the ratio of median
 times; the others are medians of per-round paired speedups.
 
-| App                        | M5 Max CPU (§5.27) | M5 Max Metal (§5.27) | Ryzen 5950X CPU (§5.18) | RTX 3070 Ti CUDA (§5.11) |
+| App                        | M5 Max CPU (§5.28) | M5 Max Metal (§5.28) | Ryzen 5950X CPU (§5.18) | RTX 3070 Ti CUDA (§5.11) |
 | :------------------------- | -----------------: | -------------------: | ----------------------: | -----------------------: |
-| `bgu`                      |              1.13x |                1.80x |                   1.23x |                    1.03x |
-| `bilateral_grid`           |              1.04x |                1.10x |                   0.56x |                    1.25x |
-| `camera_pipe`              |              0.77x |                0.27x |                   0.36x |                    0.71x |
-| `compositing`              |              0.88x |                2.75x |                   1.03x |                    3.28x |
-| `conv_layer`               |              0.97x |                6.66x |                   0.83x |                    0.79x |
-| `cuda_mat_mul`             |                  — |                0.98x |                       — |                    0.82x |
-| `depthwise_separable_conv` |              0.95x |                8.88x |                   0.33x |                    0.37x |
-| `harris`                   |              0.91x |                1.02x |                   0.82x |                    0.91x |
-| `hist`                     |              1.06x |                2.02x |                   1.25x |                    0.97x |
-| `iir_blur`                 |              1.63x |                7.30x |                   1.11x |                    1.56x |
-| `interpolate`              |              0.82x |                0.75x |                   0.80x |                    0.41x |
-| `lens_blur`                |              0.97x |                1.14x |                   0.37x |                    0.53x |
-| `local_laplacian`          |              0.83x |                0.77x |                   1.04x |                    0.93x |
-| `max_filter`               |              4.48x |                1.38x |                   1.60x |                    0.84x |
-| `nl_means`                 |              1.06x |                0.94x |                   0.96x |                    0.49x |
-| `simple_blur`              |              1.58x |                    — |                   1.25x |                        — |
-| `stencil_chain`            |              0.91x |                0.99x |                   0.89x |                    0.94x |
-| `unsharp`                  |              0.99x |                1.07x |                   0.93x |                    0.85x |
-| **GeoMean**                |         **1.101x** |           **1.514x** |              **0.825x** |               **0.850x** |
+| `bgu`                      |              1.16x |                1.91x |                   1.23x |                    1.03x |
+| `bilateral_grid`           |              1.04x |                1.03x |                   0.56x |                    1.25x |
+| `camera_pipe`              |              0.78x |                0.36x |                   0.36x |                    0.71x |
+| `compositing`              |              0.88x |                3.07x |                   1.03x |                    3.28x |
+| `conv_layer`               |              0.97x |                6.22x |                   0.83x |                    0.79x |
+| `cuda_mat_mul`             |                  — |                0.93x |                       — |                    0.82x |
+| `depthwise_separable_conv` |              0.97x |                9.31x |                   0.33x |                    0.37x |
+| `harris`                   |              1.02x |                0.95x |                   0.82x |                    0.91x |
+| `hist`                     |              1.07x |                2.08x |                   1.25x |                    0.97x |
+| `iir_blur`                 |              1.61x |                7.33x |                   1.11x |                    1.56x |
+| `interpolate`              |              0.84x |                1.63x |                   0.80x |                    0.41x |
+| `lens_blur`                |              0.91x |                1.12x |                   0.37x |                    0.53x |
+| `local_laplacian`          |              1.04x |                0.79x |                   1.04x |                    0.93x |
+| `max_filter`               |              5.63x |                1.38x |                   1.60x |                    0.84x |
+| `nl_means`                 |              0.97x |                0.61x |                   0.96x |                    0.49x |
+| `simple_blur`              |              1.51x |                    — |                   1.25x |                        — |
+| `stencil_chain`            |              0.94x |                0.99x |                   0.89x |                    0.94x |
+| `unsharp`                  |              0.97x |                1.08x |                   0.93x |                    0.85x |
+| **GeoMean**                |         **1.132x** |           **1.572x** |              **0.825x** |               **0.850x** |
 
 On the Ryzen at `57d0c93de`, PGAS is 2.05x faster than `Mullapudi2016` (15/17
 wins), 9.2x faster than `Li2018` (15/15) and 1.15x faster than `Adams2019`
@@ -1131,4 +1131,77 @@ Key structural cleanups in the same pass:
     `local_laplacian` `1.636 ms` (1.64x), `lens_blur` `0.521 ms` (1.14x manual),
     `harris` `0.321 ms` (1.02x manual), `camera_pipe` `0.609 ms` (1.19x).
   - Verified 9/9 `ctest -L profile_guided` (102/102 unit tests, 186/186
+    round-trip schedules, 70/70 golden snapshots).
+
+### 5.28 Wave 6: 1-Wave GPUShared Direct Threads, Accurate Interleave/Mux Roofline, Power-of-Two Shared Stride Guard, and CPU Dual-Path `SplitCone` + `(x, c, y)` Storage (CPU 1.132x, Metal 1.572x)
+
+- **Modularity & cleanup**:
+  - Decomposed `TilingGPU::apply_gpu_shared_tiling` into
+    `choose_gpu_shared_wave_shape`, `split_gpu_shared_axis`, and
+    `stage_needs_channel_unroll`, eliminating duplicated X/Y split logic.
+  - Shared `propose_inlined_stencil_clone` between Phase 2
+    `propose_gather_split_cones` and Phase 4 CEGAR `propose_soft_cut_clones` in
+    `tactics/SplitConsumers.cpp`.
+- **CPU locality & multi-consumer stencil cloning (`local_laplacian` 1.04x manual, `interpolate` 0.84x)**:
+  - `synthesis/TilingCPU.cpp` + `synthesis/Candidates.cpp`: Aligned internal 3D
+    `ComputeRoot` storage layout (`reorder_storage(x, c, y)`) whenever
+    `do_inner_sec` places the trailing channel/level axis inside `y`, and lifted
+    the wave-balanced `perm_in` seed cap from `outer_c <= 4` to
+    `gtune.small_rvar_unroll_product_cap` (covering 8-level pyramid stages such
+    as `gPyramid1..7` and `downsampled_1..8`).
+  - `tactics/SplitConsumers.cpp` + `pruner/Pruner.cpp`: Added
+    `propose_inlined_stencil_clone` so an inlined multi-consumer producer
+    spilling L2/SLC (`gPyramid0`, 192 MB) stays inlined for sparse-gather
+    consumers while staging a local sliding-window `SplitCone`
+    (`gPyramid0.clone_in(f4)`) for dense stencil/downsampling consumers.
+    Added `+clone` diversity tracking (including upstream `SplitCone` clones
+    targeting subgraph consumers) and distinguished X-tiled (`pg_xtile`)
+    `cpu_tile_2d_sliding` from full-scanline `cpu_sliding_window` in
+    `Pruner.cpp` — cutting `local_laplacian` CPU from `4.885 → 3.898 ms`
+    (**1.04x manual**, **2.16x vs `888722eed`**).
+- **GPU shared-memory codegen, Roofline accuracy & diversity (`interpolate` Metal 1.63x manual, `camera_pipe` Metal 1-kernel 0.467 ms)**:
+  - `tactics/FuseSubgraph.cpp`: Skipped non-power-of-two `align_storage(dim0, m)`
+    on `GPUShared` stencil tiles (eliminating runtime 32-bit `/ m` integer
+    divisions and `2*m` doubled shared-memory strides in lowered Metal shaders),
+    allowed 1-hop GPU inlining into realized `ComputeRoot` boundaries
+    (`downx_k -> downsampled_k`), preserved high-fanout/cascaded-stencil/cross-channel
+    GPU hubs under `SharedHubs`, and propagated host `GPULane` flags into
+    `GPUShared` configs — cutting `interpolate` Metal from `0.885 → 0.409 ms`
+    (**1.63x manual**, **3.24x vs `888722eed`**).
+  - `pruner/Footprint.cpp`: Fixed `recompute_rho` `pts_ratio` for 1-tap
+    coordinate interleaves (`select(x % 2 == 0, a(x/2, y), b(x/2, y))`) and
+    2D→3D channel `mux(c, ...)` selections (`eff_pts_ratio = 1.0`), eliminating
+    the 500× Roofline overestimate that previously excluded 1-kernel
+    `gpu_shared_compact_fused` schedules on `camera_pipe`.
+  - `synthesis/TilingGPU.cpp` + `synthesis/Candidates.cpp` +
+    `pruner/Capacity.cpp` + `synthesis/Legality.cpp` + `pruner/Pruner.cpp`:
+    Shrank phase-coarsened GPU CTA widths by cumulative stencil X-halo to keep
+    halo-expanded tiles inside one warp; added direct 1-wave `gpu_threads(x, y)`
+    binding (no outer `pg_pxo`/`pg_pyo` `GuardWithIf` loops) gated to avoid
+    crossing warp boundaries or breaking power-of-two CTA occupancy; kept
+    uniform per-channel `c` serial on spatially coarsened (`cx * cy >= 2`) GPU
+    stages; bounded `ComputeAt` stage-0 thread extents in
+    `check_gpu_func_threadgroup_cap` by `fp.req_box`; added
+    `sanitize_gpu_lane_extents` in `Legality.cpp`; and freed single-kernel GPU
+    diversity slots (`gpu_shared_compact_fused`, restricting `+cwith`/`+lanes`
+    on GPU) — cutting `camera_pipe` Metal to **`0.467 ms`** (**1.64x vs
+    `888722eed`**, 1-kernel 6-`GPUShared` Metal shader with 0 divisions and 5
+    barriers) while holding `harris` Metal at `0.320 ms` (0.95x manual) and
+    `stencil_chain` Metal at `1.304 ms` (0.99x manual).
+- **Full 17-app Apple M5 Max results (25 s budget, 4 ABBA rounds, interface facts off)**:
+  - **CPU**: **1.132x** vs manual (up from **1.101x** in §5.27; 8/17 wins,
+    worst-case tail **0.781x**), **1.319x** paired vs `888722eed` (faster on
+    16/17). Highlights: `local_laplacian` `3.898 ms` (**1.04x manual**, 2.16x vs
+    `888722eed`), `max_filter` `13.060 ms` (5.63x manual), `bgu` `4.719 ms`
+    (1.16x manual), `harris` `0.425 ms` (1.02x manual), `hist` `0.486 ms` (1.07x
+    manual), `iir_blur` `1.341 ms` (1.61x manual), `depthwise_separable_conv`
+    `0.152 ms` (0.97x manual, 1.96x), `interpolate` `1.579 ms` (1.03x).
+  - **Metal**: **1.572x** vs manual (up from **1.514x** in §5.27; 11/17 wins),
+    **1.409x** paired vs `888722eed` (faster on 12/17). Highlights:
+    `interpolate` `0.409 ms` (**1.63x manual**, 3.24x vs `888722eed`),
+    `camera_pipe` `0.467 ms` (1.64x vs `888722eed`, 1-kernel), `depthwise_separable_conv`
+    `0.020 ms` (9.31x manual), `iir_blur` `2.193 ms` (7.33x manual),
+    `conv_layer` `1.459 ms` (6.22x manual), `stencil_chain` `1.304 ms` (0.99x
+    manual), `harris` `0.320 ms` (0.95x manual).
+  - Verified 9/9 `ctest -L profile_guided` (102/102 unit tests, 197/197
     round-trip schedules, 70/70 golden snapshots).

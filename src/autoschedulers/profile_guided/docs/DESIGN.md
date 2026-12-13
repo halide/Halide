@@ -952,11 +952,17 @@ Laws** (Decision 7) constrained by exact interval/box feasibility
    whenever constant folding collapses `Mod`/`Select`/`mux`/`RDom::where`
    branches or raises FMA-to-load reuse within live-SSA and I-cache budgets.
 4. **Law 4 — Storage Layout, Coprime Padding, & Ring Overlap**: Aligns producer
-   `reorder_storage` stride-1 axes with consumer lanes, pads multi-row strides
-   so $\\gcd(\\text{RowStride}, N\_{\\text{banks/sets}}) = 1$, folds sliding
-   rings by $K = \\text{span} + 1$ and software-pipelined rings by $K = 2$
-   (`GPUSharedAsync` `cp.async`, guarded CPU `.async()`, streaming
-   `.prefetch()`), and merges co-staged sibling loops via `Func::compute_with`.
+   `reorder_storage` stride-1 axes with consumer lanes (including `(x, c, y)`
+   layout on internal 3D CPU roots whose trailing channel/level axis runs inside
+   `y`), pads CPU and constant-extent GPU panel strides so
+   $\\gcd(\\text{RowStride}, N\_{\\text{banks/sets}}) = 1$ while restricting
+   symbolic `GPUShared` stencil tiles to power-of-two `align_storage` moduli
+   (avoiding lowered 32-bit `/ m` divisions and `2*m` padded strides), folds
+   sliding rings by $K = \\text{span} + 1$ and software-pipelined rings by
+   $K = 2$ (`GPUSharedAsync` `cp.async`, guarded CPU `.async()`, streaming
+   `.prefetch()`), clones inlined multi-consumer producers into local CPU
+   sliding windows for dense stencil consumers (`SplitCone` / `.clone_in()`),
+   and merges co-staged sibling loops via `Func::compute_with`.
 5. **Law 5 — Composable `ScheduleTree` Rewrites & Single Legality Oracle**:
    Applies orthogonal rewrites (`StepLCA`, `StageEdge`, `FuseSiblings`,
    `AlignStorage`, `TuneOccupancy`) filtered by one shared `Legality` + `Pruner`
@@ -1005,10 +1011,18 @@ construction:
   multiples.
 - **GPU Unified Dispatch & Portable Workgroup Legality**: GPU `compute_root()`
   kernels emit `.never_partition_all()`, bind `d^\*` and constant-extent inner
-  loops inside `(tx, ty)` `GPUThread` loops (avoiding hidden threadgroup
-  barriers), clamp workgroup products to $\\le T\_{\\max}$ ($256$ on portable
-  OpenCL/Vulkan/WebGPU), and stage block-level producers in
-  `MemoryType::GPUShared` without nested `gpu_blocks`.
+  loops inside `(tx, ty)` `GPUThread` loops (keeping uniform per-channel loops
+  serial on spatially coarsened `cx * cy >= 2` stages unless `mux` or
+  cross-channel reads benefit from unrolling), clamp workgroup products to
+  $\\le T\_{\\max}$ ($256$ on portable OpenCL/Vulkan/WebGPU), and stage
+  block-level producers in `MemoryType::GPUShared` without nested `gpu_blocks`.
+  When a `GPUShared` tile fits cleanly in one warp-aligned wave (such as on a
+  halo-shrunk phase-coarsened CTA), `TilingGPU` binds `gpu_threads(x, y)`
+  directly without outer `GuardWithIf` tile loops while `Capacity` bounds
+  `ComputeAt` thread counts by `fp.req_box` and `Legality` downgrades `GPULane`
+  to `GPUThread` whenever any nested producer widens `__thread_id_x` past
+  `warp_width`. `Footprint` evaluates 1-tap coordinate interleaves and 2D→3D
+  channel `mux` selections at unit recompute ratio (`eff_pts_ratio = 1.0`).
 - **Tuple, Wrapper & Sequential Recurrence Handling**: Multi-output Tuple
   `Func`s share unified loop/storage schedules; sibling stages with matching
   domains fuse via `compute_with`; non-associative sequential `RDom`

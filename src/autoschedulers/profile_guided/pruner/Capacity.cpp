@@ -118,7 +118,40 @@ bool check_gpu_func_threadgroup_cap(const FuncNode &node,
                                     uint64_t max_threads,
                                     Rejection *rejection) {
     for (size_t s = 0; s < spec.stages.size(); ++s) {
-        const auto var_extents = compute_stage_var_extents(node, spec, s);
+        auto var_extents = compute_stage_var_extents(node, spec, s);
+        // For nested `ComputeAt` stages, pure loop domains are bounded by the per-block box
+        // `fp.req_box` (not full `root_bounds`), so direct 1-wave `gpu_threads(x, y)` bindings
+        // reflect the actual tile thread count.
+        if (spec.placement == PlacementKind::ComputeAt && s == 0 && !fp.req_box.empty()) {
+            std::unordered_map<std::string, uint64_t> box_extents;
+            for (size_t d = 0; d < node.root_bounds.size() && d < fp.req_box.size(); ++d) {
+                box_extents[node.root_bounds[d].var] =
+                    static_cast<uint64_t>((std::max<int64_t>)(1, fp.req_box[d]));
+            }
+            for (const auto &sp : spec.stages[0].splits) {
+                if (sp.is_rvar || sp.factor <= 0) {
+                    continue;
+                }
+                const auto it = box_extents.find(sp.old_var);
+                if (it == box_extents.end()) {
+                    continue;
+                }
+                const uint64_t parent = it->second;
+                const uint64_t f = static_cast<uint64_t>(sp.factor);
+                box_extents[sp.inner_var] = (std::min)(parent, f);
+                box_extents[sp.outer_var] = ceil_div_u64(parent, f);
+            }
+            for (const auto &fu : spec.stages[0].fuses) {
+                const auto i1 = box_extents.find(fu.var1);
+                const auto i2 = box_extents.find(fu.var2);
+                if (i1 != box_extents.end() && i2 != box_extents.end()) {
+                    box_extents[fu.fused_var] = saturating_mul_u64(i1->second, i2->second);
+                }
+            }
+            for (const auto &[v, e] : box_extents) {
+                var_extents[v] = e;
+            }
+        }
         uint64_t threads_product = 1ULL;
         bool has_thread_binding = false;
         for (const auto &b : spec.stages[s].bindings) {

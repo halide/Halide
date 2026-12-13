@@ -155,17 +155,17 @@ raw[24] hash=0x56bc811d6f1e36e1 {async=1 fold=1 inline=3 par=1 root=1 store_at=1
 raw[25] hash=0x7da87fdd8a392c56 {async=1 fold=1 fuse=1 inline=3 par=1 root=1 store_at=1 vec=2} feasible=1 tlb_repair=0 roofline_ns=1.159e+05
 raw[26] hash=0xbd0f210fc7ae9d1e {async=1 fold=1 fuse=1 inline=3 par=1 root=1 store_at=1 vec=2} feasible=1 tlb_repair=0 roofline_ns=1.156e+05
 ranked=24 unique=27 feasible=27 soft_fallback=0
-archetypes=[cpu_sliding_window,cpu_tile_fused_2d,cpu_all_inline,cpu_sliding_window,cpu_sliding_window,cpu_tile_fused_2d,cpu_all_inline,cpu_sliding_window,cpu_tile_fused_2d,cpu_sliding_window,cpu_all_inline,cpu_sliding_window,cpu_tile_fused_2d,cpu_sliding_window,cpu_all_inline,cpu_all_inline,cpu_sliding_window,cpu_tile_fused_2d,cpu_sliding_window,cpu_sliding_window,cpu_all_inline,cpu_sliding_window,cpu_sliding_window,cpu_tile_fused_2d]
+archetypes=[cpu_sliding_window,cpu_tile_fused_2d,cpu_all_inline,cpu_tile_2d_sliding,cpu_sliding_window,cpu_sliding_window,cpu_tile_fused_2d,cpu_all_inline,cpu_sliding_window,cpu_tile_fused_2d,cpu_all_inline,cpu_sliding_window,cpu_tile_fused_2d,cpu_sliding_window,cpu_all_inline,cpu_all_inline,cpu_tile_2d_sliding,cpu_tile_fused_2d,cpu_tile_2d_sliding,cpu_sliding_window,cpu_all_inline,cpu_sliding_window,cpu_tile_2d_sliding,cpu_tile_fused_2d]
 ranked[0] hash=0x43b49b5fd8a40eb2 {fold=1 hoist=1 inline=3 par=1 root=1 store_at=1 vec=2} roofline_ns=4.574e+04
 ranked[1] hash=0x88ae7894618a2128 {at=1 inline=3 par=1 root=1 vec=2} roofline_ns=4.574e+04
 ranked[2] hash=0xd4730ee1acee4e90 {inline=4 par=1 root=1 vec=1} roofline_ns=4.444e+04
-ranked[3] hash=0x75f301c0b7aabbec {async=1 fold=1 inline=3 par=1 root=1 store_at=1 vec=2} roofline_ns=4.574e+04
-ranked[4] hash=0x3a95b8facbfa633b {async=1 fold=1 inline=3 par=1 root=1 store_at=1 vec=2} roofline_ns=5.156e+04
-ranked[5] hash=0xd0fbb6ca24efedcf {at=1 inline=3 par=1 root=1 vec=2} roofline_ns=5.156e+04
-ranked[6] hash=0xdb65eccc10d49ef7 {inline=4 par=1 root=1 vec=1} roofline_ns=5.012e+04
-ranked[7] hash=0xeed4b3c75503c4e5 {fold=1 hoist=1 inline=3 par=1 root=1 store_at=1 vec=2} roofline_ns=5.156e+04
-ranked[8] hash=0x80a7a1d077c9b650 {at=1 fuse=1 inline=3 par=1 root=1 vec=2} roofline_ns=5.375e+04
-ranked[9] hash=0xaa0b98a802e42b94 {fold=1 fuse=1 hoist=1 inline=3 par=1 root=1 store_at=1 vec=2} roofline_ns=5.375e+04
+ranked[3] hash=0xaa0b98a802e42b94 {fold=1 fuse=1 hoist=1 inline=3 par=1 root=1 store_at=1 vec=2} roofline_ns=5.375e+04
+ranked[4] hash=0x75f301c0b7aabbec {async=1 fold=1 inline=3 par=1 root=1 store_at=1 vec=2} roofline_ns=4.574e+04
+ranked[5] hash=0x3a95b8facbfa633b {async=1 fold=1 inline=3 par=1 root=1 store_at=1 vec=2} roofline_ns=5.156e+04
+ranked[6] hash=0xd0fbb6ca24efedcf {at=1 inline=3 par=1 root=1 vec=2} roofline_ns=5.156e+04
+ranked[7] hash=0xdb65eccc10d49ef7 {inline=4 par=1 root=1 vec=1} roofline_ns=5.012e+04
+ranked[8] hash=0xeed4b3c75503c4e5 {fold=1 hoist=1 inline=3 par=1 root=1 store_at=1 vec=2} roofline_ns=5.156e+04
+ranked[9] hash=0x80a7a1d077c9b650 {at=1 fuse=1 inline=3 par=1 root=1 vec=2} roofline_ns=5.375e+04
 ranked[10] hash=0xdf376baeb4ae53ec {fuse=1 inline=4 par=1 root=1 vec=1} roofline_ns=5.252e+04
 ranked[11] hash=0x6796685e15f20247 {async=1 fold=1 inline=3 par=1 root=1 store_at=1 vec=2} roofline_ns=6.144e+04
 ranked[12] hash=0x84e3928037826893 {at=1 inline=3 par=1 root=1 vec=2} roofline_ns=6.144e+04

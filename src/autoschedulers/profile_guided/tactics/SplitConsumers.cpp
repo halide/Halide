@@ -61,6 +61,74 @@ std::vector<const FuncNode *> find_gather_consumers(
     return result;
 }
 
+// Stages a local sliding-window `SplitCone` (`clone_in(focus_node)`) for a CPU multi-consumer
+// producer (`gPyramid0`) that feeds a dense stencil/downsampling consumer (`f4`), while keeping
+// `pnode` inlined for its remaining (e.g. sparse gather) consumers.
+void propose_inlined_stencil_clone(const TacticalContext &ctx,
+                                   const ScheduleTree &base_tree,
+                                   const FuncNode &focus_node,
+                                   const FuncNode &pnode,
+                                   const std::vector<int> &sink,
+                                   double priority,
+                                   std::vector<ScheduleMove> &out) {
+    const FuncScheduleSpec *orig = base_tree.find_func(pnode.name);
+    if (!orig ||
+        (orig->placement != PlacementKind::ComputeInline && orig->placement != PlacementKind::ComputeRoot) ||
+        orig->has_lock(ScheduleLock::Placement) ||
+        has_staging(*orig, StagingKind::SplitCone) ||
+        pnode.is_output || is_extern_func(pnode) || num_func_stages(pnode) != 1 ||
+        pnode.consumers.size() < 2) {
+        return;
+    }
+    bool stencil_or_downsample_edge = false;
+    for (const EdgeFootprint &ef : focus_node.incoming_edges) {
+        if (ef.producer_name != pnode.name) {
+            continue;
+        }
+        const int64_t sx = ef.stencil_span_per_dim.size() >= 1 ? ef.stencil_span_per_dim[0] : 1;
+        const int64_t sy = ef.stencil_span_per_dim.size() >= 2 ? ef.stencil_span_per_dim[1] : 1;
+        if (ef.is_downsample || sx * sy >= ctx.tuning.tactics.multi_consumer_stencil_min_area) {
+            stencil_or_downsample_edge = true;
+            break;
+        }
+    }
+    if (!stencil_or_downsample_edge) {
+        return;
+    }
+    const int h_idx =
+        (focus_node.topo_index >= 0 && focus_node.topo_index < static_cast<int>(sink.size())) ?
+            sink[static_cast<size_t>(focus_node.topo_index)] :
+            -1;
+    if (h_idx < 0 || h_idx == pnode.topo_index) {
+        return;
+    }
+    const FuncNode &hnode = ctx.dag.nodes[static_cast<size_t>(h_idx)];
+    std::string outer_var;
+    std::string inner_var;
+    if (!find_root_host_anchors(hnode, ctx.trace, base_tree, /*is_gpu=*/false, &outer_var, &inner_var)) {
+        return;
+    }
+    const std::string comp_v = !inner_var.empty() ? inner_var : outer_var;
+    const std::string store_v = !inner_var.empty() ? outer_var : std::string{};
+    const int nat_v = natural_vector_lanes(pnode, ctx.hw_model.raw_profile);
+    const int v_lanes = (std::min)(nat_v * ctx.tuning.grammar.max_vector_multiple, nat_v * 2);
+    ScheduleTree cand = base_tree;
+    if (orig->placement != PlacementKind::ComputeInline &&
+        !inline_func(cand, ctx.dag, pnode.topo_index)) {
+        return;
+    }
+    if (split_clone_cone(cand, ctx.dag, pnode.topo_index, {focus_node.name},
+                         hnode.name, comp_v, store_v, MemoryType::Auto, v_lanes,
+                         /*hoist=*/true)) {
+        emit_move(out, "SplitConsumers:CloneInlinedStencil", pnode.name, std::move(cand),
+                  hnode.subgraph_id, {pnode.name, focus_node.name, hnode.name},
+                  priority,
+                  "cloned multi-consumer producer into a local sliding window for stencil consumer " +
+                      focus_node.name + " while keeping sparse consumers inlined",
+                  ScheduleLock::Placement | ScheduleLock::Stages);
+    }
+}
+
 void propose_gather_split_cones(const TacticalContext &ctx,
                                 const ScheduleTree &base_tree,
                                 std::vector<ScheduleMove> &out) {
@@ -79,14 +147,50 @@ void propose_gather_split_cones(const TacticalContext &ctx,
             continue;
         }
         const FuncScheduleSpec *orig_ps = base_tree.find_func(pnode.name);
-        if (!orig_ps || orig_ps->placement != PlacementKind::ComputeRoot ||
-            orig_ps->has_lock(ScheduleLock::Placement) ||
+        if (!orig_ps || orig_ps->has_lock(ScheduleLock::Placement) ||
             has_staging(*orig_ps, StagingKind::SplitCone)) {
             continue;
         }
 
         const std::vector<const FuncNode *> gather_direct_consumers =
             find_gather_consumers(ctx.dag, pnode, sparse_gather_edges);
+        // On CPU, when a multi-consumer producer is already inlined (e.g. 192 MB `gPyramid0`
+        // feeding both `f4` downsample and `lPyramid0 -> outLPyramid0` sparse gather) or spills
+        // out of SLC/LLC with a direct sparse-gather consumer, propose keeping it inlined for its
+        // other consumers while cloning a local sliding window for any dense stencil/downsampling
+        // consumer in the active subgraph.
+        const uint64_t slc_cap = tier_budget_bytes(ctx, MemoryTierId::SLCOrLLC);
+        const bool spills_slc =
+            (slc_cap > 0 && static_cast<uint64_t>((std::max<int64_t>)(0, pnode.estimated_root_bytes)) > slc_cap);
+        const bool inline_multi_hub =
+            (orig_ps->placement == PlacementKind::ComputeInline && pnode.consumers.size() >= 2 &&
+             (spills_slc || pnode.estimated_root_bytes > static_cast<int64_t>(tier_budget_bytes(ctx, MemoryTierId::L2))));
+        const bool root_gather_hub =
+            (!gather_direct_consumers.empty() &&
+             gather_direct_consumers.size() < pnode.consumers.size() && spills_slc);
+        if (!is_gpu && (inline_multi_hub || root_gather_hub)) {
+            std::set<std::string> gather_names;
+            for (const FuncNode *gc : gather_direct_consumers) {
+                gather_names.insert(gc->name);
+            }
+            for (const std::string &cname : pnode.consumers) {
+                if (gather_names.count(cname) > 0) {
+                    continue;
+                }
+                const FuncNode *cn = ctx.dag.find_node(cname);
+                if (!cn) {
+                    continue;
+                }
+                if (ctx.target_subgraph_id >= 0 && cn->subgraph_id != ctx.target_subgraph_id) {
+                    continue;
+                }
+                propose_inlined_stencil_clone(ctx, base_tree, *cn, pnode, sink,
+                                              ctx.tuning.tactics.gather_split_cone_priority, out);
+            }
+        }
+        if (orig_ps->placement != PlacementKind::ComputeRoot) {
+            continue;
+        }
         if (!gather_direct_consumers.empty()) {
             if (gather_direct_consumers.size() == pnode.consumers.size()) {
                 ScheduleTree inl_g = base_tree;
@@ -501,6 +605,7 @@ void propose_soft_cut_clones(const TacticalContext &ctx,
     const bool is_gpu = ctx.hw_model.caps.is_gpu;
     const HardwareProfile &hw = ctx.hw_model.raw_profile;
     const double ridge = (std::max)(1.0, hw.memory_system.ridge_point_flops_per_byte);
+    const std::vector<int> sink = resolve_group_sinks(ctx.dag, base_tree);
 
     for (int b_idx : resolve_cegar_bottlenecks(ctx)) {
         if (b_idx < 0 || b_idx >= static_cast<int>(ctx.dag.nodes.size())) {
@@ -517,6 +622,10 @@ void propose_soft_cut_clones(const TacticalContext &ctx,
                 continue;
             }
             const FuncNode &pnode = ctx.dag.nodes[p_idx];
+            if (!is_gpu && p_idx != focus_node.topo_index) {
+                propose_inlined_stencil_clone(ctx, base_tree, focus_node, pnode, sink,
+                                              ttune.soft_cut_clone_priority, out);
+            }
             int64_t alu_ops = 0;
             double rhs_dram = 0.0;
             if (!is_soft_cut_eligible_for_cloning(base_tree, ctx.dag, pnode, gtune, ridge, alu_ops, rhs_dram)) {

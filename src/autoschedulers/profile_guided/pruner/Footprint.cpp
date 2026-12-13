@@ -318,7 +318,25 @@ ConsumerTileDemand accumulate_consumer_tile_demands(const FuncNode &node,
         const double pts_ratio =
             static_cast<double>(estimated_root_points_u64(cons_node)) /
             static_cast<double>((std::max)(uint64_t{1}, estimated_root_points_u64(node)));
-        inline_rho_sum += cons_fp.recompute_rho * taps * pts_ratio;
+        // A 1-tap coordinate interleave (`select(x % 2 == 0, a(x/2, y), b(x/2, y))`) or a 2D->3D
+        // channel `mux(c, {r, g, b})` evaluates each branch on only a partition of the consumer's
+        // domain, so each producer point is evaluated once rather than `pts_ratio` times.
+        bool is_1tap_interleave = false;
+        if (edge.call_site_count == 1 && edge.span_x <= 1 && edge.span_y <= 1) {
+            for (const EdgeFootprint &ef : cons_node.incoming_edges) {
+                if (ef.producer_name == node.name && ef.is_upsample) {
+                    is_1tap_interleave = true;
+                    break;
+                }
+            }
+        }
+        const bool is_channel_mux_branch =
+            (edge.call_site_count == 1 && edge.span_x <= 1 && edge.span_y <= 1 &&
+             node.root_bounds.size() == 2 && cons_node.root_bounds.size() == 3 &&
+             cons_node.producers.size() >= 2 &&
+             dim_extent_u64(cons_node, 0) == w && dim_extent_u64(cons_node, 1) == h);
+        const double eff_pts_ratio = (is_1tap_interleave || is_channel_mux_branch) ? 1.0 : pts_ratio;
+        inline_rho_sum += cons_fp.recompute_rho * taps * eff_pts_ratio;
         ++matched_consumers;
     }
 

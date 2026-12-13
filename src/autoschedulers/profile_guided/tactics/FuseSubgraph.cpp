@@ -214,6 +214,15 @@ bool should_inline_in_lattice(const FuncGraphInfo &dag,
         for (const std::string &cname : node.consumers) {
             const FuncNode *cn = dag.find_node(cname);
             if (!cn) continue;
+            // On GPU, a realized `ComputeRoot` kernel boundary stops transitive
+            // multi-tap/resample chains in 1 hop (e.g. `downx_k -> downsampled_k` or
+            // `downy -> gPyramid_k`), so only block when the consumer is not a separate root.
+            if (hw_model.caps.is_gpu) {
+                const FuncScheduleSpec *cs = cand.find_func(cname);
+                if (cs != nullptr && cs->placement == PlacementKind::ComputeRoot) {
+                    continue;
+                }
+            }
             const int64_t cons_area =
                 max_outgoing_stencil_span(dag, *cn, 0) * max_outgoing_stencil_span(dag, *cn, 1);
             if (cons_area >= 2 || has_resample_out(*cn)) {
@@ -241,12 +250,40 @@ bool should_inline_in_lattice(const FuncGraphInfo &dag,
             return true;
         }
     }
+    bool has_incoming_stencil = false;
+    for (const EdgeFootprint &ef : node.incoming_edges) {
+        const int64_t sx = ef.stencil_span_per_dim.size() >= 1 ? ef.stencil_span_per_dim[0] : 1;
+        const int64_t sy = ef.stencil_span_per_dim.size() >= 2 ? ef.stencil_span_per_dim[1] : 1;
+        if (sx > 1 || sy > 1 || ef.is_downsample) {
+            has_incoming_stencil = true;
+            break;
+        }
+    }
+    bool has_cross_channel_out = false;
+    for (const std::string &cname : node.consumers) {
+        if (const FuncNode *cn = dag.find_node(cname)) {
+            for (const EdgeFootprint &ef : cn->incoming_edges) {
+                if (ef.producer_name != node.name) {
+                    continue;
+                }
+                for (size_t d = 2; d < ef.stencil_span_per_dim.size(); ++d) {
+                    if (ef.stencil_span_per_dim[d] > 1) {
+                        has_cross_channel_out = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    const bool high_fanout_hub =
+        (static_cast<int>(node.consumers.size()) >= ttune.shared_hub_min_consumers);
     const bool multi_call_hub =
         (total_call_sites >= ttune.shared_hub_min_consumers &&
-         alu >= ttune.gpu_inline_small_alu_ops / 2);
+         ((stencil_area > 1 && has_incoming_stencil) || has_cross_channel_out ||
+          alu >= ttune.gpu_inline_small_alu_ops));
     if (preserve_gpu_hubs && hw_model.caps.is_gpu &&
         (node.consumers.size() >= 2 || read_sites.size() >= 2 || multi_call_hub) &&
-        (stencil_area > 1 || multi_call_hub ||
+        (stencil_area > 1 || high_fanout_hub || multi_call_hub ||
          (read_sites.size() == 1 && alu >= ttune.gpu_inline_small_alu_ops / 2))) {
         return false;
     }
@@ -575,8 +612,12 @@ bool sweep_subgraph_lattice(const TacticalContext &ctx,
             }
 
             const int death = compute_gpu_shared_death_step(ctx.dag, cand, common_host, idx, read_sites);
-            const int align_m = compute_coprime_stride_modulus(
+            const int raw_align_m = compute_coprime_stride_modulus(
                 node, pbox, /*is_gpu_shared=*/true, 1, ctx.hw_model.raw_profile, ctx.tuning.grammar);
+            // Only emit power-of-two `align_storage` on `GPUShared` stencil buffers: Halide lowers
+            // non-power-of-two `align_storage(x, m)` with symbolic block offsets into runtime 32-bit
+            // integer divisions (`/ m`) and `2*m` padded strides inside the GPU shader.
+            const int align_m = (raw_align_m > 1 && (raw_align_m & (raw_align_m - 1)) == 0) ? raw_align_m : 0;
             std::vector<int64_t> aligned_pbox = pbox;
             if (align_m > 1 && !aligned_pbox.empty() && aligned_pbox[0] > 0) {
                 aligned_pbox[0] = ((aligned_pbox[0] + align_m - 1) / align_m) * align_m;
@@ -591,6 +632,17 @@ bool sweep_subgraph_lattice(const TacticalContext &ctx,
                 const auto [hbx, hby] = extract_effective_gpu_threads(hspec, sh_gcfg);
                 sh_gcfg.bx = hbx;
                 sh_gcfg.by = hby;
+                for (const StageScheduleSpec &hst : hspec.stages) {
+                    for (const LoopBinding &lb : hst.bindings) {
+                        if (lb.annotation == LoopAnnotation::GPULane) {
+                            sh_gcfg.use_gpu_lanes = true;
+                            break;
+                        }
+                    }
+                    if (sh_gcfg.use_gpu_lanes) {
+                        break;
+                    }
+                }
                 if (hspec.tile_x >= hbx * 2 && hbx > 0 && !pbox.empty() && pbox[0] >= hbx * 2) {
                     const int hcx = hspec.tile_x / hbx;
                     if (hcx >= 2 && hcx <= ctx.tuning.grammar.max_register_tile_dim) {

@@ -81,6 +81,72 @@ void drop_bounds_not_covering_site(std::vector<BoundExtentSpec> &bounds,
 // bound never invalidates a schedule; it only removes a constant-extent hint. `WrapEdge`
 // register-staging bounds are checked the same way against their single consumer's loop
 // `reg_compute_at_var`, since stale ones fail `AllocationBoundsInference` inside GPU kernels.
+// Halide requires `gpu_lanes` (`__thread_id_x`) to have extent <= warp_width across the entire
+// kernel, including any nested `GPUShared` producers sharing that block. Downgrade `GPULane` to
+// `GPUThread` on any root host whose nested producers widen the first `GPUThread` axis past warp.
+void sanitize_gpu_lane_extents(ScheduleTree &tree,
+                               const FuncGraphInfo &dag,
+                               const HardwareModel &hw_model) {
+    if (!hw_model.caps.is_gpu) {
+        return;
+    }
+    const int warp = (std::max)(1, hw_model.caps.warp_width);
+    std::set<std::string> hosts_over_warp;
+    for (const FuncScheduleSpec &fs : tree.funcs) {
+        if ((fs.placement != PlacementKind::ComputeAt && fs.placement != PlacementKind::StoreAtComputeAt) ||
+            fs.compute_at_func.empty() || fs.stages.empty()) {
+            continue;
+        }
+        const StageScheduleSpec &st0 = fs.stages[0];
+        for (const LoopBinding &lb : st0.bindings) {
+            if (lb.annotation != LoopAnnotation::GPUThread && lb.annotation != LoopAnnotation::GPULane) {
+                continue;
+            }
+            int ext = 0;
+            for (const SplitDirective &sp : st0.splits) {
+                if (sp.inner_var == lb.var) {
+                    ext = sp.factor;
+                    break;
+                }
+            }
+            if (ext == 0) {
+                for (const SplitDirective &sp_in : st0.splits) {
+                    if (sp_in.outer_var == lb.var && sp_in.factor >= 1) {
+                        for (const SplitDirective &sp_out : st0.splits) {
+                            if (sp_out.inner_var == sp_in.old_var) {
+                                ext = sp_out.factor / sp_in.factor;
+                                break;
+                            }
+                        }
+                        if (ext > 0) break;
+                    }
+                }
+            }
+            if (ext == 0 || ext > warp) {
+                hosts_over_warp.insert(fs.compute_at_func);
+                break;
+            }
+            break;  // Only the first `GPUThread` axis maps to `__thread_id_x` (`gpu_lanes`).
+        }
+    }
+    if (hosts_over_warp.empty()) {
+        return;
+    }
+    for (size_t i = 0; i < tree.funcs.size() && i < dag.nodes.size(); ++i) {
+        FuncScheduleSpec &fs = tree.funcs[i];
+        if (hosts_over_warp.count(fs.func_name) == 0) {
+            continue;
+        }
+        for (StageScheduleSpec &st : fs.stages) {
+            for (LoopBinding &lb : st.bindings) {
+                if (lb.annotation == LoopAnnotation::GPULane) {
+                    lb.annotation = LoopAnnotation::GPUThread;
+                }
+            }
+        }
+    }
+}
+
 void drop_bounds_not_covering_compute_site(ScheduleTree &tree,
                                            const FuncGraphInfo &dag,
                                            const TraceReport *trace) {
@@ -1703,6 +1769,7 @@ void apply_hardware_binding_and_legality(ScheduleTree &tree,
         }
     }
 
+    sanitize_gpu_lane_extents(tree, dag, hw_model);
     enforce_allowed_directives(tree, dag, gtune);
     drop_bounds_not_covering_compute_site(tree, dag, trace);
 }

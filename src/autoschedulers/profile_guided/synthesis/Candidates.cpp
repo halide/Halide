@@ -365,7 +365,7 @@ std::vector<ScheduleTree> build_canonical_tactical_seeds(const FuncGraphInfo &da
             const int64_t outer_c =
                 rep_node.root_bounds.size() >= 3 ? (std::max<int64_t>)(1, rep_node.root_bounds[2].extent_est) : 1;
             int perm_ty = ty_factors.front();
-            if (outer_c <= 4) {
+            if (outer_c <= gtune.small_rvar_unroll_product_cap) {
                 const int eff_thr = (std::max)(1, hw.core_topology.effective_threads());
                 const int waves = (std::max)(1, tuning.tactics.cpu_wave_tasks_per_thread);
                 perm_ty = static_cast<int>(
@@ -454,9 +454,25 @@ std::vector<ScheduleTree> build_canonical_tactical_seeds(const FuncGraphInfo &da
             }
         }
         if (phase_x >= 2) {
-            const int pbx = (std::min)(warp, max_wg);
-            const int pby = (std::min)(tuning.tactics.shared_merge_block_y, (std::max)(2, max_wg / pbx));
-            if (pbx * pby <= max_wg) {
+            // Shrink the phase-coarsened CTA width by the subgraph's stencil X-halo (in
+            // coarsened thread units) so halo-expanded `GPUShared` tiles stay within one warp
+            // instead of spilling a few threads into a mostly-idle second warp.
+            int64_t cum_halo_x = 0;
+            for (int fi : sg.func_indices) {
+                if (fi >= 0 && static_cast<size_t>(fi) < dag.nodes.size()) {
+                    const int64_t sp_x = max_outgoing_stencil_span(dag, dag.nodes[static_cast<size_t>(fi)], 0);
+                    if (sp_x > 1) {
+                        cum_halo_x += (sp_x - 1);
+                    }
+                }
+            }
+            const int halo_threads_x = static_cast<int>(
+                (std::min<int64_t>)(warp / 4, (cum_halo_x + phase_x - 1) / phase_x));
+            const int pbx = (std::min)(warp - halo_threads_x, max_wg);
+            const int target_by =
+                tuning.tactics.shared_merge_block_y + tuning.tactics.shared_merge_block_y / 2;
+            const int pby = (std::min)(target_by, (std::max)(2, max_wg / pbx));
+            if (pbx >= 8 && pbx * pby <= max_wg) {
                 ScheduleTree cand = baseline;
                 GPUCandidateConfig gcfg;
                 gcfg.bx = pbx;

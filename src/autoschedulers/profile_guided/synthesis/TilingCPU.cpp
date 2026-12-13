@@ -675,6 +675,15 @@ void apply_cpu_root_tiling(FuncScheduleSpec &spec,
     reorder_and_parallelize_cpu_root(
         st, node, dims, sel, y_idx, want_transpose_l1, ux, vs, ss, ys, zs, hw, cpu_cfg, gtune, used_vars);
 
+    // Match internal 3D storage layout `(x, c, y)` to the inner-channel loop order `(x, c, y)` so
+    // each row's channels are contiguous instead of striding across full image planes (avoiding
+    // C-way TLB thrashing on `gPyramid` / `downsampled` pyramid levels).
+    if (!node.is_output && !is_extern_func(node) && spec.storage_order.empty() &&
+        ss.do_inner_sec && dims.pure_dims.size() == 3 &&
+        sel.vec_idx == 0 && y_idx == 1 && sel.sec_idx == 2) {
+        spec.storage_order = {dims.pure_dims[0].var, dims.pure_dims[2].var, dims.pure_dims[1].var};
+    }
+
     spec.tile_x = vs.tx_outer_used > 0 ? vs.tx_outer_used : (sel.v_lanes * ux);
     spec.tile_y = ys.ty_used;
     spec.unroll_factor = ux * (ys.yi_unrolled ? ys.ty_used : 1) * zs.uz_used;

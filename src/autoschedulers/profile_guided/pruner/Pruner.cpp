@@ -172,8 +172,10 @@ struct SubgraphPlacementSummary {
     bool has_tensor_tile = false;
     bool has_gpu_lanes = false;
     bool has_self_wrap = false;
+    bool has_split_cone = false;
     bool has_sme_streaming = false;
     bool sink_has_2d_tile = false;
+    bool sink_has_x_tile = false;
     bool sink_has_unroll = false;
     bool sink_has_inner_perm = false;
 };
@@ -196,7 +198,9 @@ std::string classify_base_coarse_archetype(const SubgraphPlacementSummary &s,
             return "gpu_shared_hub_fused";
         }
         if (s.num_gpu_shared > 1) {
-            return "gpu_shared_fused";
+            return (s.num_inline >= s.num_gpu_shared * 2) ?
+                       "gpu_shared_compact_fused" :
+                       "gpu_shared_fused";
         }
         if (s.num_tile_2d + s.num_strip_1d + s.num_sliding_window > 0) {
             return "gpu_local_fused";
@@ -208,7 +212,7 @@ std::string classify_base_coarse_archetype(const SubgraphPlacementSummary &s,
     }
 
     if (s.num_sliding_window > 0) {
-        return "cpu_sliding_window";
+        return s.sink_has_x_tile ? "cpu_tile_2d_sliding" : "cpu_sliding_window";
     }
     if (s.num_tile_2d > 0) {
         return "cpu_tile_fused_2d";
@@ -271,6 +275,22 @@ DiversitySignature compute_diversity_signature(const ScheduleTree &candidate,
             } else if (vn.kind == StagingKind::SelfWrapRoot) {
                 func_has_self_wrap = true;
                 summary.has_self_wrap = true;
+            } else if (vn.kind == StagingKind::SplitCone) {
+                summary.has_split_cone = true;
+            }
+        }
+        // Also detect upstream `SplitCone` clones targeting a consumer inside this subgraph
+        // (e.g. `gPyramid0.clone_in(f4)` anchored inside `gPyramid1`).
+        for (const std::string &pname : node.producers) {
+            if (const FuncScheduleSpec *ps = candidate.find_func(pname)) {
+                for (const StagingSpec &vn : ps->stagings) {
+                    if (vn.kind == StagingKind::SplitCone &&
+                        std::find(vn.consumer_funcs.begin(), vn.consumer_funcs.end(), node.name) !=
+                            vn.consumer_funcs.end()) {
+                        summary.has_split_cone = true;
+                        break;
+                    }
+                }
             }
         }
         fine << static_cast<int>(spec->placement) << ':'
@@ -312,6 +332,14 @@ DiversitySignature compute_diversity_signature(const ScheduleTree &candidate,
             (void)tx;
             if (ty > 1) {
                 summary.sink_has_2d_tile = true;
+            }
+            if (!spec->stages.empty()) {
+                for (const SplitDirective &sp : spec->stages[0].splits) {
+                    if (!sp.is_rvar && sp.inner_var == "pg_xtile") {
+                        summary.sink_has_x_tile = true;
+                        break;
+                    }
+                }
             }
             if (spec->unroll_factor > 1) {
                 summary.sink_has_unroll = true;
@@ -368,10 +396,10 @@ DiversitySignature compute_diversity_signature(const ScheduleTree &candidate,
         }
         if (summary.has_tensor_tile) {
             coarse += summary.has_gpu_lanes ? "+tensor1w" : "+tensor";
-        } else if (summary.has_gpu_lanes) {
+        } else if (summary.has_gpu_lanes && (!is_gpu || summary.num_internal_root == 0)) {
             coarse += "+lanes";
         }
-        if (summary.has_compute_with) {
+        if (summary.has_compute_with && (!is_gpu || summary.num_internal_root > 0)) {
             coarse += "+cwith";
         }
         if (summary.sink_has_inner_perm) {
@@ -382,6 +410,9 @@ DiversitySignature compute_diversity_signature(const ScheduleTree &candidate,
     if (summary.has_self_wrap) {
         coarse += "+selfwrap";
     }
+    if (summary.has_split_cone) {
+        coarse += "+clone";
+    }
     if (summary.has_sme_streaming) {
         coarse += "+sme2";
     }
@@ -389,9 +420,11 @@ DiversitySignature compute_diversity_signature(const ScheduleTree &candidate,
     fine << "|rf=" << (summary.has_rfactor ? 1 : 0)
          << "|at=" << (summary.has_atomic ? 1 : 0)
          << "|sw=" << (summary.has_self_wrap ? 1 : 0)
+         << "|cl=" << (summary.has_split_cone ? 1 : 0)
          << "|sme2=" << (summary.has_sme_streaming ? 1 : 0)
          << "|cw=" << (summary.has_compute_with ? 1 : 0)
-         << "|2d=" << (summary.sink_has_2d_tile ? 1 : 0);
+         << "|2d=" << (summary.sink_has_2d_tile ? 1 : 0)
+         << "|xt=" << (summary.sink_has_x_tile ? 1 : 0);
 
     return {coarse, fine.str()};
 }

@@ -347,7 +347,7 @@ raw[99] hash=0x4baf2d40f154a441 {block=8 inline=2 root=4 thread=8 unroll=6} feas
 raw[100] hash=0x7b853a5555b58323 {block=8 inline=2 rfactor=1 root=4 thread=8 unroll=4} feasible=1 tlb_repair=0 roofline_ns=2.26e+05
 raw[101] hash=0x48846c6338f2a68a {block=8 inline=2 root=4 thread=8 unroll=4 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=2.259e+05
 raw[102] hash=0xab083472a428ddcb {at=2 block=2 inline=3 mem_GPUShared=2 root=1 thread=6} feasible=0 tlb_repair=0 roofline_ns=9.934e+06 reject=Rule 1 (GPU shared memory): kernel 'pr_out' uses 1048592 B > threadgroup_memory_bytes (32768 B)
-raw[103] hash=0x3d78a44be3257f59 {at=2 block=6 inline=2 mem_GPUShared=2 root=2 thread=8} feasible=0 tlb_repair=0 roofline_ns=5.929e+04 reject=Rule 1 (GPU shared memory): kernel 'pr_out' uses 1048592 B > threadgroup_memory_bytes (32768 B)
+raw[103] hash=0xe0fa6463b2a1085b {at=2 block=6 inline=2 mem_GPUShared=2 root=2 thread=8} feasible=0 tlb_repair=0 roofline_ns=5.929e+04 reject=Rule 1 (GPU threads): Func 'pr_norm' stage 0 requires 262144 threads/block > max_threads_per_threadgroup (1024)
 raw[104] hash=0x6d28bdea5fb74d42 {at=1 block=6 inline=3 mem_GPUShared=1 root=2 thread=6 unroll=4} feasible=1 tlb_repair=0 roofline_ns=2.153e+04
 raw[105] hash=0xad87d21dda8b2584 {at=1 block=6 inline=3 mem_GPUShared=1 root=2 thread=6 unroll=4} feasible=1 tlb_repair=0 roofline_ns=2.153e+04
 raw[106] hash=0x8014d2562d40e597 {block=6 inline=3 root=3 thread=6 unroll=4} feasible=1 tlb_repair=0 roofline_ns=4.66e+05
@@ -383,7 +383,7 @@ raw[135] hash=0x989310bd6595e881 {block=8 inline=2 lane=1 root=4 thread=7 unroll
 raw[136] hash=0x92a28ad7c8158d04 {block=8 inline=2 lane=1 rfactor=1 root=4 thread=7} feasible=1 tlb_repair=0 roofline_ns=2.252e+05
 raw[137] hash=0xa8343eb063d8d612 {block=8 inline=2 lane=1 root=4 thread=7 unroll=2} feasible=1 tlb_repair=0 roofline_ns=2.256e+05
 raw[138] hash=0xd88434a546fbbe29 {block=8 inline=2 root=4 thread=8 unroll=2} feasible=1 tlb_repair=0 roofline_ns=2.256e+05
-raw[139] hash=0xf2d3dc4c1ad6eaa8 {at=2 block=2 inline=3 lane=1 mem_GPUShared=2 root=1 thread=5} feasible=0 tlb_repair=0 roofline_ns=1.986e+07 reject=Rule 1 (GPU shared memory): kernel 'pr_out' uses 1048592 B > threadgroup_memory_bytes (32768 B)
+raw[139] hash=0x2a3077c4468701a2 {at=2 block=2 inline=3 lane=1 mem_GPUShared=2 root=1 thread=5 unroll=1} feasible=0 tlb_repair=0 roofline_ns=1.986e+07 reject=Rule 1 (GPU shared memory): kernel 'pr_out' uses 1048592 B > threadgroup_memory_bytes (32768 B)
 raw[140] hash=0xdd5abe8d86af14e3 {at=2 block=4 inline=2 mem_GPUShared=2 root=2 thread=8} feasible=1 tlb_repair=0 roofline_ns=2.047e+04
 raw[141] hash=0x03a160a9be144fab {at=2 block=4 inline=2 mem_GPUShared=2 root=2 thread=8} feasible=1 tlb_repair=0 roofline_ns=2.047e+04
 raw[142] hash=0xb9df49626ee61589 {at=1 block=6 inline=3 lane=1 mem_GPUShared=1 root=2 thread=5 unroll=4} feasible=1 tlb_repair=0 roofline_ns=2.153e+04
@@ -413,7 +413,8 @@ raw[165] hash=0x38cff126db2979fe {block=8 inline=2 rfactor=1 root=4 thread=8 unr
 raw[166] hash=0x7aabd25bcffbfb7c {atomic=1 block=9 inline=2 root=4 thread=9 unroll=2} feasible=1 tlb_repair=0 roofline_ns=2.256e+05
 raw[167] hash=0x45362e0faf18f5fc {block=8 inline=2 rfactor=1 root=4 thread=8 unroll=2} feasible=1 tlb_repair=0 roofline_ns=2.256e+05
 ranked=24 unique=168 feasible=163 soft_fallback=0
-reject_histogram Rule 1 (GPU shared memory)=5
+reject_histogram Rule 1 (GPU shared memory)=4
+reject_histogram Rule 1 (GPU threads)=1
 archetypes=[gpu_multi_kernel_shared,gpu_multi_kernel+atomic,gpu_multi_kernel+rfactor,gpu_multi_kernel,gpu_multi_kernel_shared,gpu_multi_kernel,gpu_multi_kernel,gpu_multi_kernel,gpu_multi_kernel,gpu_multi_kernel,gpu_multi_kernel,gpu_multi_kernel,gpu_multi_kernel,gpu_multi_kernel,gpu_multi_kernel,gpu_multi_kernel,gpu_multi_kernel,gpu_multi_kernel,gpu_multi_kernel,gpu_multi_kernel,gpu_multi_kernel,gpu_multi_kernel,gpu_multi_kernel,gpu_multi_kernel]
 ranked[0] hash=0x03a160a9be144fab {at=2 block=4 inline=2 mem_GPUShared=2 root=2 thread=8} roofline_ns=2.518e+04
 ranked[1] hash=0x24975eb19aedaa52 {atomic=1 block=7 inline=3 root=3 thread=7} roofline_ns=1.249e+05

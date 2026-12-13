@@ -407,7 +407,7 @@ raw[88] hash=0xb0340dee6bc483ba {at=2 fuse=1 hoist=2 inline=3 par=1 root=1 speci
 raw[89] hash=0xc2c08fa19bca8b4d {at=2 fuse=1 hoist=2 inline=3 par=1 root=1 specialize=1 unroll=6 vec=6} feasible=0 tlb_repair=0 roofline_ns=5.269e+09 reject=Rule 1 (CPU L1D cap): inner ComputeAt tile for 'iir_p1_blur' requires 1048576 B > 0.75 * L1D (24576 B)
 ranked=24 unique=90 feasible=50 soft_fallback=0
 reject_histogram Rule 1 (CPU L1D cap)=40
-archetypes=[cpu_tile_fused_2d+perm_in,cpu_tile_fused_2d,cpu_conservative_root,cpu_tile_fused_2d+perm_in,cpu_tile_fused_2d+perm_in,cpu_conservative_root,cpu_conservative_root,cpu_conservative_root,cpu_conservative_root,cpu_conservative_root,cpu_conservative_root,cpu_conservative_root,cpu_conservative_root,cpu_conservative_root,cpu_conservative_root,cpu_conservative_root,cpu_conservative_root,cpu_conservative_root,cpu_conservative_root,cpu_conservative_root,cpu_conservative_root,cpu_tile_fused_2d+perm_in,cpu_tile_fused_2d,cpu_tile_fused_2d]
+archetypes=[cpu_tile_fused_2d+perm_in,cpu_tile_fused_2d,cpu_conservative_root,cpu_tile_fused_2d+perm_in,cpu_tile_fused_2d+perm_in,cpu_conservative_root,cpu_conservative_root,cpu_conservative_root,cpu_conservative_root,cpu_conservative_root,cpu_conservative_root,cpu_conservative_root,cpu_conservative_root,cpu_conservative_root,cpu_conservative_root,cpu_conservative_root,cpu_conservative_root,cpu_conservative_root,cpu_conservative_root,cpu_conservative_root,cpu_tile_fused_2d+perm_in,cpu_tile_fused_2d,cpu_tile_fused_2d,cpu_tile_fused_2d]
 ranked[0] hash=0xfa21747e4093b084 {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=4 vec=9} roofline_ns=6.341e+05
 ranked[1] hash=0x81b2f37ae671cab0 {at=1 fuse=3 inline=3 par=3 root=2 specialize=1 unroll=4 vec=6} roofline_ns=1.23e+07
 ranked[2] hash=0x1b9b455a8afb6dbb {fuse=4 inline=3 par=5 root=3 specialize=1 unroll=5 vec=6} roofline_ns=8.089e+06
@@ -428,8 +428,8 @@ ranked[16] hash=0x6a394ec9ebe83087 {fuse=5 inline=3 par=5 root=3 specialize=1 un
 ranked[17] hash=0x43170c0f160851d5 {fuse=4 inline=3 par=5 root=3 specialize=1 unroll=5 vec=6} roofline_ns=8.262e+06
 ranked[18] hash=0xf6b3386e1decb46b {fuse=4 inline=3 par=5 root=3 specialize=1 unroll=5 vec=6} roofline_ns=8.262e+06
 ranked[19] hash=0x54a30a2f29af5c24 {fuse=5 inline=3 par=5 root=3 specialize=1 unroll=4 vec=6} roofline_ns=8.264e+06
-ranked[20] hash=0x56fa343435c8c74b {fuse=5 inline=3 par=5 root=3 specialize=1 unroll=4 vec=6} roofline_ns=8.264e+06
-ranked[21] hash=0x18366a7f397a6126 {at=2 fuse=2 inline=2 par=2 root=2 specialize=1 unroll=4 vec=8} roofline_ns=8.424e+07
+ranked[20] hash=0x18366a7f397a6126 {at=2 fuse=2 inline=2 par=2 root=2 specialize=1 unroll=4 vec=8} roofline_ns=8.424e+07
+ranked[21] hash=0x210a7192b2b395d2 {at=2 fuse=2 inline=2 par=2 root=2 specialize=1 unroll=2 vec=8} roofline_ns=3.358e+08
 ranked[22] hash=0xabf4c48a2e9e0de7 {at=1 fuse=3 hoist=1 inline=3 par=3 root=2 specialize=1 unroll=5 vec=5} roofline_ns=1.35e+09
 ranked[23] hash=0xae3572b9bfe26c71 {at=1 fuse=3 inline=3 mem_Stack=1 par=3 root=2 specialize=1 unroll=3 vec=4} roofline_ns=1.35e+09
 roofline_winner_ns=6.341e+05

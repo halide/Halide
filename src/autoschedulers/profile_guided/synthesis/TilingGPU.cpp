@@ -28,6 +28,28 @@ struct GPURootInnerChannel {
     std::string unrolled_tiny_outer;
 };
 
+// Returns true when unrolling channel dim `c_idx` unlocks constant-folding (interleaved output
+// stride, non-gather 2D->3D channel `mux(c, ...)`, or cross-channel stencils like a 3x3 color
+// matrix). Uniform per-channel stages (e.g. tone-curve LUT or per-channel sharpen) do not need
+// channel unrolling on top of spatial thread coarsening (`cx * cy >= 2`), avoiding register spills.
+bool stage_needs_channel_unroll(const FuncNode &node, int c_idx) {
+    if (node.has_interleaved_output_stride) {
+        return true;
+    }
+    const size_t n_dims = node.root_bounds.size();
+    for (const EdgeFootprint &ef : node.incoming_edges) {
+        if (!ef.has_data_dependent_gather && !ef.relation.dims.empty() &&
+            ef.relation.dims.size() < n_dims) {
+            return true;
+        }
+        if (c_idx >= 0 && static_cast<size_t>(c_idx) < ef.stencil_span_per_dim.size() &&
+            ef.stencil_span_per_dim[static_cast<size_t>(c_idx)] > 1) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // Selects an optional small channel axis on 3D+ GPU root stages to unroll or serialize inside
 // each thread so all pixel channels are evaluated together instead of launching redundant grids.
 GPURootInnerChannel select_gpu_root_inner_channel(StageScheduleSpec &st,
@@ -55,6 +77,8 @@ GPURootInnerChannel select_gpu_root_inner_channel(StageScheduleSpec &st,
         const int64_t min_sm_blocks = static_cast<int64_t>(
             std::ceil(gtune.gpu_min_blocks_per_sm * (std::max)(1, hw.gpu.compute_units)));
         const bool enough_2d_blocks = (bkx * bky >= min_sm_blocks);
+        const int coarsen_prod = (std::max)(1, gpu_cfg.coarsen_x) * (std::max)(1, gpu_cfg.coarsen_y);
+        const int back_idx = static_cast<int>(dims.pure_dims.size()) - 1;
 
         if (dims.pure_dims[0].extent_est >= 2 &&
             dims.pure_dims[0].extent_est <= reg_unroll_cap &&
@@ -65,8 +89,12 @@ GPURootInnerChannel select_gpu_root_inner_channel(StageScheduleSpec &st,
                     back_ext >= 2 && back_ext <= reg_unroll_cap &&
                     (dims.pure_dims.size() == 3 || back_ext <= 2 || node.has_interleaved_output_stride) &&
                     (node.has_interleaved_output_stride || specialized_back_c || gpu_cfg.coarsen_x > 1))) {
-            res.inner_unroll_idx = static_cast<int>(dims.pure_dims.size()) - 1;
             res.spatial0 = 0;
+            if (coarsen_prod >= 2 && !stage_needs_channel_unroll(node, back_idx)) {
+                res.inner_serial_idx = back_idx;
+            } else {
+                res.inner_unroll_idx = back_idx;
+            }
         } else if ((dims.pure_dims.size() >= 4 || enough_2d_blocks) &&
                    !node.producers.empty() && !node.is_output &&
                    num_func_stages(node) == 1 &&
@@ -389,6 +417,122 @@ void apply_gpu_root_tiling(FuncScheduleSpec &spec,
         spec, st, node, target, dims, ch, shape, hw, gpu_cfg, warp, used_vars);
 }
 
+struct GPUSharedWaveShape {
+    int eff_bx = 16;
+    int eff_by = 8;
+    int cx = 1;
+    int cy = 1;
+    bool direct_1wave = false;
+};
+
+// Selects `(eff_bx, eff_by, cx, cy)` and whether the tile fits cleanly in 1 direct `gpu_threads`
+// wave without crossing a warp boundary or breaking power-of-two CTA occupancy.
+GPUSharedWaveShape choose_gpu_shared_wave_shape(const FuncNode &node,
+                                                int spatial0,
+                                                int64_t box_x,
+                                                int64_t box_y,
+                                                bool has_box,
+                                                int bx,
+                                                int by,
+                                                const GPUCandidateConfig &gpu_cfg,
+                                                const GrammarConfig &gtune,
+                                                int max_threads,
+                                                int warp) {
+    GPUSharedWaveShape sh;
+    sh.eff_bx = bx;
+    sh.eff_by = by;
+    const int req_cx = (std::max)(gpu_cfg.coarsen_x, (spatial0 == 0 ? node.align_quantum_x : 1));
+    sh.cx = (req_cx >= 2 && req_cx <= gtune.max_register_tile_dim &&
+             box_x >= static_cast<int64_t>(bx) * req_cx) ?
+                req_cx :
+                1;
+    if (!has_box || box_x <= 0 || box_y <= 0) {
+        return sh;
+    }
+
+    const int64_t need_tx = (box_x + sh.cx - 1) / sh.cx;
+    int64_t need_ty = box_y;
+    int cy = 1;
+    if (need_ty > by + by / 2 && need_ty <= static_cast<int64_t>(by) * 3 &&
+        gtune.max_register_tile_dim >= 2) {
+        cy = 2;
+        need_ty = (box_y + cy - 1) / cy;
+    }
+    const int safe_warp = (std::max)(1, warp);
+    const bool is_halo_shrunk_cta = (safe_warp >= 16 && (bx % safe_warp) != 0 && bx != safe_warp / 2);
+    const int64_t warp_ceil_bx = static_cast<int64_t>(((bx + safe_warp - 1) / safe_warp) * safe_warp);
+    const int64_t max_tx = gpu_cfg.use_gpu_lanes ?
+                               static_cast<int64_t>(bx) :
+                               (is_halo_shrunk_cta ? warp_ceil_bx : static_cast<int64_t>(bx));
+    const int64_t max_ty = is_halo_shrunk_cta ?
+                               static_cast<int64_t>(by + (std::max)(2, by / 2)) :
+                               static_cast<int64_t>(by);
+    const int64_t wg_cap = (std::max)(bx * by, max_threads / 2);
+    if (need_tx < 2 || need_ty < 2 || need_tx > max_tx || need_ty > max_ty || need_tx * need_ty > wg_cap) {
+        return sh;
+    }
+
+    sh.eff_bx = static_cast<int>(need_tx);
+    sh.eff_by = static_cast<int>(need_ty);
+    sh.cy = cy;
+    bool has_spatial_gather = false;
+    for (const EdgeFootprint &ef : node.incoming_edges) {
+        if (ef.has_data_dependent_gather && ef.relation.dims.size() >= 2) {
+            has_spatial_gather = true;
+            break;
+        }
+    }
+    if (!gpu_cfg.use_gpu_lanes && node.stages.size() == 1 && !has_spatial_gather &&
+        (need_tx + 2) * (need_ty + 2) <= max_threads) {
+        sh.direct_1wave = true;
+    }
+    return sh;
+}
+
+struct GPUSharedAxisVars {
+    std::string outer;
+    std::string thread;
+    std::string unroll;
+};
+
+// Splits one spatial axis of a `GPUShared` producer into `(outer, thread, unroll)` variables;
+// `direct_1wave` omits `outer` so Halide binds `gpu_threads` directly with no outer tail loop.
+GPUSharedAxisVars split_gpu_shared_axis(StageScheduleSpec &st,
+                                        const std::string &var,
+                                        int eff_b,
+                                        int coarsen,
+                                        bool direct_1wave,
+                                        const char *p_out,
+                                        const char *p_full,
+                                        const char *p_in,
+                                        const char *p_unroll,
+                                        std::set<std::string> &used_vars) {
+    GPUSharedAxisVars v;
+    if (direct_1wave) {
+        if (coarsen >= 2) {
+            v.thread = make_unique_var(p_in, used_vars);
+            v.unroll = make_unique_var(p_unroll, used_vars);
+            st.splits.push_back({var, v.thread, v.unroll, coarsen, TailStrategy::GuardWithIf, false});
+            st.bindings.push_back({v.unroll, LoopAnnotation::Unroll, false});
+        } else {
+            v.thread = var;
+        }
+        return v;
+    }
+    v.outer = make_unique_var(p_out, used_vars);
+    v.thread = make_unique_var(p_in, used_vars);
+    if (coarsen >= 2) {
+        const std::string full = make_unique_var(p_full, used_vars);
+        v.unroll = make_unique_var(p_unroll, used_vars);
+        st.splits.push_back({var, v.outer, full, eff_b * coarsen, TailStrategy::GuardWithIf, false});
+        st.splits.push_back({full, v.thread, v.unroll, coarsen, TailStrategy::ShiftInwards, false});
+        st.bindings.push_back({v.unroll, LoopAnnotation::Unroll, false});
+    } else {
+        st.splits.push_back({var, v.outer, v.thread, eff_b, TailStrategy::GuardWithIf, false});
+    }
+    return v;
+}
+
 // Cooperatively tiles a `GPUShared` producer stage across bounded `GPUThread` loops so
 // `blockDim` stays within hardware workgroup limits while halo excess loops remain serial inside.
 // Mutates `spec` (`tile_x`, `tile_y`, `unroll_factor`), `st`, and `used_vars`.
@@ -400,6 +544,7 @@ void apply_gpu_shared_tiling(FuncScheduleSpec &spec,
                              const GPUCandidateConfig &gpu_cfg,
                              const GrammarConfig &gtune,
                              int max_threads,
+                             int warp,
                              std::set<std::string> &used_vars) {
     int bx = clamp_int(gpu_cfg.bx, 2, max_threads);
     int by = clamp_int(gpu_cfg.by, 2, (std::max)(2, max_threads / bx));
@@ -410,7 +555,7 @@ void apply_gpu_shared_tiling(FuncScheduleSpec &spec,
     if (dims.pure_dims.size() == 1) {
         // Bound `thread_id_x` by `bx` (never `bx * by`) so a 1D `GPUShared` producer inside a 2D
         // `(bx, by)` CTA never inflates `(max_tid_x * max_tid_y)` past `max_threads_per_threadgroup`.
-        const int b1 = clamp_int(bx, 2, (std::min)(max_threads, 256));
+        const int b1 = clamp_int(bx, 2, (std::min)(max_threads, gtune.portable_gpu_max_workgroup));
         std::string pxo = make_unique_var("pg_pxo", used_vars);
         std::string pxi = make_unique_var("pg_pxi", used_vars);
         st.splits.push_back({dims.pure_dims[0].var, pxo, pxi, b1, TailStrategy::GuardWithIf, false});
@@ -426,29 +571,21 @@ void apply_gpu_shared_tiling(FuncScheduleSpec &spec,
     const int64_t box_x = (compute_box_extents && static_cast<size_t>(spatial0) < compute_box_extents->size()) ?
                               (*compute_box_extents)[static_cast<size_t>(spatial0)] :
                               dims.pure_dims[spatial0].extent_est;
-    const int req_cx = (std::max)(gpu_cfg.coarsen_x, (spatial0 == 0 ? node.align_quantum_x : 1));
-    const int cx = (req_cx >= 2 && req_cx <= gtune.max_register_tile_dim &&
-                    box_x >= static_cast<int64_t>(bx) * req_cx) ?
-                       req_cx :
-                       1;
-    std::string pxo = make_unique_var("pg_pxo", used_vars);
-    std::string pxi = make_unique_var("pg_pxi", used_vars);
-    std::string pxu;
-    if (cx >= 2) {
-        std::string pxf = make_unique_var("pg_pxf", used_vars);
-        pxu = make_unique_var("pg_pxu", used_vars);
-        st.splits.push_back({dims.pure_dims[spatial0].var, pxo, pxf, bx * cx, TailStrategy::GuardWithIf, false});
-        st.splits.push_back({pxf, pxi, pxu, cx, TailStrategy::ShiftInwards, false});
-        st.bindings.push_back({pxu, LoopAnnotation::Unroll, false});
-    } else {
-        st.splits.push_back({dims.pure_dims[spatial0].var, pxo, pxi, bx, TailStrategy::GuardWithIf, false});
-    }
-    std::string pyo = make_unique_var("pg_pyo", used_vars);
-    std::string pyi = make_unique_var("pg_pyi", used_vars);
-    st.splits.push_back({dims.pure_dims[spatial0 + 1].var, pyo, pyi, by, TailStrategy::GuardWithIf, false});
+    const int64_t box_y = (compute_box_extents && static_cast<size_t>(spatial0 + 1) < compute_box_extents->size()) ?
+                              (*compute_box_extents)[static_cast<size_t>(spatial0 + 1)] :
+                              dims.pure_dims[spatial0 + 1].extent_est;
+    const GPUSharedWaveShape sh = choose_gpu_shared_wave_shape(
+        node, spatial0, box_x, box_y, compute_box_extents != nullptr,
+        bx, by, gpu_cfg, gtune, max_threads, warp);
+    const GPUSharedAxisVars vx = split_gpu_shared_axis(
+        st, dims.pure_dims[spatial0].var, sh.eff_bx, sh.cx, sh.direct_1wave,
+        "pg_pxo", "pg_pxf", "pg_pxi", "pg_pxu", used_vars);
+    const GPUSharedAxisVars vy = split_gpu_shared_axis(
+        st, dims.pure_dims[spatial0 + 1].var, sh.eff_by, sh.cy, sh.direct_1wave,
+        "pg_pyo", "pg_pyf", "pg_pyi", "pg_pyu", used_vars);
 
-    // Unroll a small channel axis (e.g. RGB `c = 3` or Bayer `c = 4`) inside `GPUThread` so
-    // `mux(c, ...)` and color-matrix taps constant-fold without redundant channel recomputation.
+    // Unroll a small channel axis (e.g. RGB `c = 3` or Bayer `c = 4`) inside `GPUThread` when
+    // uncoarsened or when channel unrolling unlocks `mux`/cross-channel constant-folding.
     int unroll_c_idx = -1;
     std::string co_var;
     std::string ci_var;
@@ -460,7 +597,8 @@ void apply_gpu_shared_tiling(FuncScheduleSpec &spec,
              (*compute_box_extents)[static_cast<size_t>(c_idx)] > 0) ?
                 (*compute_box_extents)[static_cast<size_t>(c_idx)] :
                 c_ext;
-        if (comp_c_ext >= 2 && comp_c_ext == c_ext && c_ext <= gtune.specialize_max_const_extent) {
+        if (comp_c_ext >= 2 && comp_c_ext == c_ext && c_ext <= gtune.specialize_max_const_extent &&
+            (sh.cx * sh.cy <= 1 || stage_needs_channel_unroll(node, c_idx))) {
             unroll_c_idx = c_idx;
             std::tie(co_var, ci_var) = split_and_unroll(
                 st, dims.pure_dims[c_idx].var, static_cast<int>(c_ext), "pg_co", "pg_ci", used_vars);
@@ -472,8 +610,11 @@ void apply_gpu_shared_tiling(FuncScheduleSpec &spec,
         st.reorder_vars.push_back(ci_var);
         st.reorder_vars.push_back(co_var);
     }
-    if (!pxu.empty()) {
-        st.reorder_vars.push_back(pxu);
+    if (!vx.unroll.empty()) {
+        st.reorder_vars.push_back(vx.unroll);
+    }
+    if (!vy.unroll.empty()) {
+        st.reorder_vars.push_back(vy.unroll);
     }
     for (size_t i = 0; i < dims.pure_dims.size(); ++i) {
         if (static_cast<int>(i) != spatial0 && static_cast<int>(i) != spatial0 + 1 &&
@@ -481,16 +622,21 @@ void apply_gpu_shared_tiling(FuncScheduleSpec &spec,
             st.reorder_vars.push_back(dims.pure_dims[i].var);
         }
     }
-    st.reorder_vars.push_back(pxo);
-    st.reorder_vars.push_back(pyo);
-    st.reorder_vars.push_back(pxi);
-    st.reorder_vars.push_back(pyi);
+    if (!vx.outer.empty()) {
+        st.reorder_vars.push_back(vx.outer);
+    }
+    if (!vy.outer.empty()) {
+        st.reorder_vars.push_back(vy.outer);
+    }
+    st.reorder_vars.push_back(vx.thread);
+    st.reorder_vars.push_back(vy.thread);
 
-    st.bindings.push_back({pxi, LoopAnnotation::GPUThread, false});
-    st.bindings.push_back({pyi, LoopAnnotation::GPUThread, false});
-    spec.tile_x = bx * cx;
-    spec.tile_y = by;
-    spec.unroll_factor = cx * (!ci_var.empty() ? static_cast<int>(dims.pure_dims[unroll_c_idx].extent_est) : 1);
+    st.bindings.push_back({vx.thread, LoopAnnotation::GPUThread, false});
+    st.bindings.push_back({vy.thread, LoopAnnotation::GPUThread, false});
+    spec.tile_x = sh.eff_bx * sh.cx;
+    spec.tile_y = sh.eff_by * sh.cy;
+    spec.unroll_factor =
+        sh.cx * sh.cy * (!ci_var.empty() ? static_cast<int>(dims.pure_dims[unroll_c_idx].extent_est) : 1);
 }
 
 // Invariant 2 (`MemoryType::Register` Block-Level Promotion) — Pure Stage 0 Subtile Mapper.
@@ -649,7 +795,7 @@ void apply_gpu_canonical_tiling(FuncScheduleSpec &spec,
     if (spec.placement == PlacementKind::ComputeRoot) {
         apply_gpu_root_tiling(spec, st, node, target, dims, hw, gpu_cfg, gtune, max_threads, warp, used_vars);
     } else if (spec.memory_type == MemoryType::GPUShared) {
-        apply_gpu_shared_tiling(spec, st, node, dims, compute_box_extents, gpu_cfg, gtune, max_threads, used_vars);
+        apply_gpu_shared_tiling(spec, st, node, dims, compute_box_extents, gpu_cfg, gtune, max_threads, warp, used_vars);
     } else if (is_reuse_block_reg || is_spatial_block_reg) {
         apply_gpu_block_register_tiling(
             spec, st, node, dims, compute_box_extents, gpu_cfg, gtune, target, hw, warp, used_vars);
