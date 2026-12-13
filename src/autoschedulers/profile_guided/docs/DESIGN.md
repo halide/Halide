@@ -945,11 +945,14 @@ Laws** (Decision 7) constrained by exact interval/box feasibility
    reuse at narrowest AST element width across both pure and associative
    reduction update stages (commuting inside control-invariant `RVar`s,
    weighting CPU micro-tile selection by exact spatial overlap efficiency
-   `ext / ceil_mult(ext, u)`, and gating SME2 streaming transitions on
-   `vec_extent >= sme_lanes` and `min_parallel_work_ops`); and places outer
-   reduction tiles `ro` (`rvar_stage_chunk_size` and `2x`) in the `Tile/Shared`
-   tier above `gpu_threads` with hardware-budgeted 2D `(rx × ry)` per-thread
-   register micro-tiles (`gpu_thread_local_max_bytes / elem_bytes`) inside.
+   `ext / ceil_mult(ext, u)`, keeping standalone CPU contractions without
+   staged `RVar` producers contiguous with `2×` inner `RVar` unrolling when
+   `ud * ux * uy + ud + 2 <= num_vec_regs`, and gating SME2 streaming
+   transitions on `vec_extent >= sme_lanes` and `min_parallel_work_ops`); and
+   places outer reduction tiles `ro` (`rvar_stage_chunk_size` and `2x`) in the
+   `Tile/Shared` tier above `gpu_threads` with hardware-budgeted 2D `(rx × ry)`
+   per-thread register micro-tiles (`gpu_thread_local_max_bytes / elem_bytes`)
+   inside.
 3. **Law 3 — Constant-Folding Unrolling & Specialization**: Emits
    `.specialize(dim.min() == M).specialize(dim.extent() == E)` on small symbolic
    axes, semantics-preserving phase-parity `.specialize()` guards

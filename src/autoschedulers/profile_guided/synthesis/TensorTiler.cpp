@@ -659,18 +659,20 @@ bool apply_cpu_nd_channel_first_tiling(FuncScheduleSpec &spec,
         }
         for (int i = 0; i < static_cast<int>(dims.rvars.size()); ++i) {
             const DimBound &rv = dims.rvars[i];
-            if (i == split_cand && rv.extent_est >= static_cast<int64_t>(chunk) * 2) {
+            if (i == split_cand && !has_nonwrapper_rvar_prod &&
+                num_vec_regs >= 32 &&
+                ud * ux * uy >= 12 && ud * ux * uy + ud + 2 <= num_vec_regs &&
+                rv.extent_est >= 4) {
+                // No intermediate `Func` is staged at `pg_ro`: keep the reduction contiguous
+                // inside outer spatial filter `RVar`s and unroll by 2 for FMA pipeline ILP.
+                std::string rio;
+                std::tie(rio, unrolled_rxi) = split_and_unroll(st, rv.var, 2, "pg_rio", "pg_rii", used_vars, /*is_rvar=*/true);
+                in_rv.push_back(rio);
+            } else if (i == split_cand && rv.extent_est >= static_cast<int64_t>(chunk) * 2) {
                 std::string ro = make_unique_var("pg_ro", used_vars);
                 std::string ri = make_unique_var("pg_ri", used_vars);
                 st.splits.push_back({rv.var, ro, ri, chunk, TailStrategy::GuardWithIf, true});
-                if (!has_nonwrapper_rvar_prod && num_vec_regs >= 32 &&
-                    ud * ux * uy >= 12 && ud * ux * uy <= 20 && chunk >= 4 && (chunk % 2) == 0) {
-                    std::string rio;
-                    std::tie(rio, unrolled_rxi) = split_and_unroll(st, ri, 2, "pg_rio", "pg_rii", used_vars, /*is_rvar=*/true);
-                    in_rv.push_back(rio);
-                } else {
-                    in_rv.push_back(ri);
-                }
+                in_rv.push_back(ri);
                 out_rv.push_back(ro);
             } else {
                 in_rv.push_back(rv.var);

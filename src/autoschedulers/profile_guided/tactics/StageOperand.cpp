@@ -1167,6 +1167,19 @@ static void propose_gpu_chain_shared_staging(const TacticalContext &ctx,
         if (sg.func_indices.size() <= min_edges) {
             continue;
         }
+        // Only apply uniform root-to-root chain double-staging on clean AllRoot chains without
+        // partially fused GPUShared stages (which would leave edges unstaged and evict the full chain).
+        bool has_partial_shared = false;
+        for (int fi : sg.func_indices) {
+            if (fi >= 0 && static_cast<size_t>(fi) < base_tree.funcs.size() &&
+                base_tree.funcs[static_cast<size_t>(fi)].memory_type == MemoryType::GPUShared) {
+                has_partial_shared = true;
+                break;
+            }
+        }
+        if (has_partial_shared) {
+            continue;
+        }
         const std::vector<StencilChainEdge> chain_edges =
             collect_gpu_stencil_chain_edges(ctx, base_tree, sg, min_stencil_area);
         if (chain_edges.size() < min_edges) {
