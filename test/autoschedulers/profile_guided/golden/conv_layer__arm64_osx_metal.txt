@@ -559,13 +559,11 @@ StageOperand:RVarSlice func=conv_input_im hash=0xfa777d089503ffbe delta=-1e+04 {
 TileReduction:AccumulatorBlocking func=conv_conv hash=0x1caaccfd3b0fbf07 delta=-1e+04 {block=9 fuse=3 inline=3 root=2 specialize=1 thread=6 unroll=1}
 TileReduction:AccumulatorBlocking func=conv_conv hash=0xfd125e2ce7f1cb68 delta=-1e+04 {block=9 fuse=3 inline=3 root=2 specialize=1 thread=6 unroll=6}
 synthetic_bottlenecks=[3,4]
-== cegar_registry_raw(roofline_winner) moves=9 ==
+== cegar_registry_raw(roofline_winner) moves=7 ==
 TuneLoops:TileAndUnroll func=conv_conv hash=0x21ff53289ce60564 delta=-1e+04 {block=9 fuse=3 inline=3 lane=1 root=2 specialize=1 thread=5 unroll=6 wrap_edge=1}
 TuneLoops:TileAndUnroll func=conv_conv hash=0x47ef7b7a96467a34 delta=-1e+04 {block=9 fuse=3 inline=3 lane=1 root=2 specialize=1 thread=5 unroll=6 wrap_edge=1}
 TuneLoops:TileAndUnroll func=conv_conv hash=0x93314086346c47a4 delta=-1e+04 {block=9 fuse=3 inline=3 lane=1 root=2 specialize=1 thread=5 unroll=6 wrap_edge=1}
-TuneLoops:TileAndUnroll func=conv_conv hash=0xb640d790d71d46df delta=-1e+04 {block=9 fuse=3 inline=3 lane=1 root=2 specialize=1 thread=5 unroll=5 wrap_edge=1}
 TuneLoops:TileAndUnroll func=conv_conv hash=0xdbd10781d673ab4c delta=-1e+04 {block=9 fuse=3 inline=3 lane=1 root=2 specialize=1 thread=5 unroll=6 wrap_edge=1}
-TuneLoops:TileAndUnroll func=conv_conv hash=0xe50494995877dec6 delta=-1e+04 {block=9 fuse=3 inline=3 lane=1 root=2 specialize=1 thread=5 unroll=6 wrap_edge=1}
 TuneLoops:TileAndUnroll func=conv_relu hash=0x0af6e3043a5435aa delta=-1e+04 {block=9 fuse=3 inline=3 lane=1 root=2 specialize=1 thread=5 unroll=6 wrap_edge=1}
 TuneLoops:TileAndUnroll func=conv_relu hash=0xc5a754e0935d9928 delta=-1e+04 {block=9 fuse=3 inline=3 lane=1 root=2 specialize=1 thread=5 unroll=6 wrap_edge=1}
 TuneLoops:TileAndUnroll func=conv_relu hash=0xd9a7ad149bf47ea4 delta=-1e+04 {block=9 fuse=3 inline=3 lane=1 root=2 specialize=1 thread=5 unroll=6 wrap_edge=1}

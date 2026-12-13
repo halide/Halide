@@ -201,6 +201,13 @@ void propose_edge_operand_staging(const TacticalContext &ctx,
             continue;
         }
         const std::string at_var = (!is_gpu && !inner_var.empty()) ? inner_var : outer_var;
+        // Skip redundant CPU `.in()` copies when the producer is already `ComputeAt` at the
+        // exact same consumer loop anchor (copying a local buffer into an identical buffer).
+        if (!is_gpu && pspec->placement == PlacementKind::ComputeAt &&
+            pspec->compute_at_func == anchor_node->name &&
+            pspec->compute_at_var == at_var) {
+            continue;
+        }
         const auto loop_fp = compute_loop_footprint(*anchor_node, ctx.trace, *read_st, at_var);
         if (!loop_fp.has_value()) {
             continue;

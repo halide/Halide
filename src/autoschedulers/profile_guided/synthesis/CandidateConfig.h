@@ -41,6 +41,7 @@ struct CPUCandidateConfig {
     int unroll_x = 1;        // Bounded by Live-SSA / accumulator register cap
     int unroll_y = 1;        // Bounded by Live-SSA / accumulator register cap
     int unroll_c = 1;        // Third-axis register accumulator tile factor
+    int phase_y = 1;         // Subgraph modular Y phase period (e.g. Bayer/interleave `y % 2`)
     int rvar_chunk = 0;      // >0 splits dominant RVar into (ro, ri, rvar_chunk) for tile staging
     bool inner_permute_non_stride1 = false;
     bool transpose_tile_l1 = false;

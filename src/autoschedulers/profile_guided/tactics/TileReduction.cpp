@@ -260,6 +260,36 @@ private:
 
         const int elem_bits = std::max(8, node.bytes_per_point * 8);
         const int sme_lanes = std::max(2, unit.vector_bits / elem_bits);
+        // Entering SME2 streaming mode incurs coprocessor transition latency (`smstart`/`smstop`);
+        // skip tiny stages whose vector axis is narrower than one SME vector or whose total work
+        // falls below the parallelization work threshold (`min_parallel_work_ops`).
+        const auto &pdims = !sa.pure_dims.empty() ? sa.pure_dims : node.root_bounds;
+        int64_t total_points = 1;
+        for (const DimBound &db : pdims) {
+            total_points *= (std::max<int64_t>)(1, db.extent_est);
+        }
+        for (const DimBound &rv : sa.rvars) {
+            total_points *= (std::max<int64_t>)(1, rv.extent_est);
+        }
+        const int64_t stage_ops = (std::max<int64_t>)(1, sa.ops.total_alu_ops() + sa.ops.loads);
+        if (total_points < ctx.tuning.grammar.min_parallel_work_ops / stage_ops) {
+            return;
+        }
+        int64_t vec_dim_ext = 0;
+        for (const SplitDirective &sp : orig_st->splits) {
+            if (sp.inner_var == vec_var && !sp.is_rvar) {
+                for (const DimBound &db : pdims) {
+                    if (db.var == sp.old_var) {
+                        vec_dim_ext = db.extent_est;
+                        break;
+                    }
+                }
+                break;
+            }
+        }
+        if (vec_dim_ext < sme_lanes) {
+            return;
+        }
         ScheduleTree cand = base_tree;
         StageScheduleSpec new_st = *orig_st;
         for (SplitDirective &sp : new_st.splits) {

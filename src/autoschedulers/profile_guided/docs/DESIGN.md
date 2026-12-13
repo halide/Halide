@@ -942,17 +942,21 @@ Laws** (Decision 7) constrained by exact interval/box feasibility
    (`Grid ⊃ Tile/ro ⊃ Register/ri`)**: Partitions `PureVars × RVars` across
    hardware tiers using IR-divisor, cache/page-boundary, and 2D core-grid
    splits; picks the `SIMD`/`GPULane` axis maximizing `coalesced × broadcast`
-   reuse at narrowest AST element width (commuting inside control-invariant
-   `RVar`s); and places outer reduction tiles `ro` in the `Tile/Shared` tier
-   above `gpu_threads` with 2D `(rx × ry)` per-thread register micro-tiles
-   inside.
+   reuse at narrowest AST element width across both pure and associative
+   reduction update stages (commuting inside control-invariant `RVar`s, and
+   gating SME2 streaming transitions on `vec_extent >= sme_lanes` and
+   `min_parallel_work_ops`); and places outer reduction tiles `ro` in the
+   `Tile/Shared` tier above `gpu_threads` with 2D `(rx × ry)` per-thread
+   register micro-tiles inside.
 3. **Law 3 — Constant-Folding Unrolling & Specialization**: Emits
    `.specialize(dim.min() == M).specialize(dim.extent() == E)` on small symbolic
    axes, semantics-preserving phase-parity `.specialize()` guards
    (`min % P == 0 && extent >= P && extent % P == 0` via
    `Guards::synthesize_phase_parity_specializations`) when a subgraph has
    modular phase period `P >= 2`, and unrolls inner `Var`s, `RVar`s, or
-   specialized channel/phase loops whenever constant folding collapses
+   specialized channel/phase loops (including subgraph 2D 1-tap `phase_y`
+   scanline unrolling tagged `+py` on CPU while preserving exact full-extent
+   small-channel unrolls) whenever constant folding collapses
    `Mod`/`Select`/`mux`/`RDom::where` branches or raises FMA-to-load reuse
    within live-SSA and I-cache budgets.
 4. **Law 4 — Storage Layout, Coprime Padding, & Ring Overlap**: Aligns producer
@@ -970,7 +974,10 @@ Laws** (Decision 7) constrained by exact interval/box feasibility
 5. **Law 5 — Composable `ScheduleTree` Rewrites & Single Legality Oracle**:
    Applies orthogonal rewrites (`StepLCA`, `StageEdge`, `FuseSiblings`,
    `AlignStorage`, `TuneOccupancy`) filtered by one shared `Legality` + `Pruner`
-   pass.
+   pass (pruning redundant same-anchor CPU `WrapEdge` copies and resynchronizing
+   nested `GPUShared` children's cooperative thread shapes via
+   `resync_gpu_shared_children` whenever `TuneLoops` mutates a GPU host tile or
+   unroll factor).
 
 | Brittle Heuristic (Avoided)                    | Unified Law Mechanism                                                                                                                                      |
 | :--------------------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------- |

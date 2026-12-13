@@ -528,10 +528,10 @@ TuneLoops:TileAndUnroll func=pr_box hash=0xb835684bc3286203 delta=-1e+04 {at=2 b
 TuneLoops:TileAndUnroll func=pr_box hash=0xc25e02429f10de3b delta=-1e+04 {at=2 block=4 inline=2 mem_GPUShared=2 root=2 thread=8}
 TuneLoops:TileAndUnroll func=pr_box hash=0xf639340f9564087b delta=-1e+04 {at=2 block=4 inline=2 mem_GPUShared=2 root=2 thread=8}
 TuneLoops:TileAndUnroll func=pr_box hash=0xff50b228896f1f61 delta=-1e+04 {at=2 block=4 inline=2 mem_GPUShared=2 root=2 thread=8 unroll=1}
-TuneLoops:TileAndUnroll func=pr_norm hash=0x729d6e6a8d1a6c3b delta=-1e+04 {at=2 block=4 inline=2 mem_GPUShared=2 root=2 thread=8}
-TuneLoops:TileAndUnroll func=pr_norm hash=0xa8bcab116eb70873 delta=-1e+04 {at=2 block=4 inline=2 mem_GPUShared=2 root=2 thread=8}
-TuneLoops:TileAndUnroll func=pr_norm hash=0xb63e99fa20e5fb73 delta=-1e+04 {at=2 block=4 inline=2 mem_GPUShared=2 root=2 thread=8}
-TuneLoops:TileAndUnroll func=pr_norm hash=0xe580ae6365339bdb delta=-1e+04 {at=2 block=4 inline=2 mem_GPUShared=2 root=2 thread=8}
+TuneLoops:TileAndUnroll func=pr_norm hash=0x5ed7b2b69bfe04db delta=-1e+04 {at=2 block=4 inline=2 mem_GPUShared=2 root=2 thread=8}
+TuneLoops:TileAndUnroll func=pr_norm hash=0x61eed66628b7d35b delta=-1e+04 {at=2 block=4 inline=2 mem_GPUShared=2 root=2 thread=8}
+TuneLoops:TileAndUnroll func=pr_norm hash=0x7d1ff9d2b31ad393 delta=-1e+04 {at=2 block=4 inline=2 mem_GPUShared=2 root=2 thread=8}
+TuneLoops:TileAndUnroll func=pr_norm hash=0xd7b8bdc22ec8b8c3 delta=-1e+04 {at=2 block=4 inline=2 mem_GPUShared=2 root=2 thread=8}
 TuneLoops:TileAndUnroll func=pr_out hash=0x30a6a5d0824e51cb delta=-1e+04 {at=2 block=4 inline=2 mem_GPUShared=2 root=2 thread=8}
 TuneLoops:TileAndUnroll func=pr_out hash=0x364139fba4cf0c5b delta=-1e+04 {at=2 block=4 inline=2 mem_GPUShared=2 root=2 thread=8}
 TuneLoops:TileAndUnroll func=pr_out hash=0x371ef9e272683c17 delta=-1e+04 {at=2 block=4 inline=2 mem_GPUShared=2 root=2 thread=8}

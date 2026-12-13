@@ -338,12 +338,45 @@ std::vector<ScheduleTree> build_canonical_tactical_seeds(const FuncGraphInfo &da
                 }
             }
         }
-        auto make_cpu_root = [&](int tx, int ty, bool perm) {
+        int sg_phase_x = 1;
+        int sg_phase_y = 1;
+        for (int idx : sg.func_indices) {
+            if (idx >= 0 && static_cast<size_t>(idx) < dag.nodes.size()) {
+                const FuncNode &fn = dag.nodes[static_cast<size_t>(idx)];
+                // Multi-tap bilinear upsamplers (`is_upsample && span_y >= 2`, e.g. `interpolate`)
+                // do not benefit from unrolled `pg_yio`/`pg_yii` phase splitting and conflict with
+                // Halide's `StorageFolding`; keep phase splitting for 1-tap interleaves (e.g. Bayer).
+                bool is_multitap_upsample = false;
+                for (const EdgeFootprint &ef : fn.incoming_edges) {
+                    if (ef.is_upsample &&
+                        (ef.call_site_count >= 2 ||
+                         (ef.stencil_span_per_dim.size() >= 2 && ef.stencil_span_per_dim[1] >= 2))) {
+                        is_multitap_upsample = true;
+                        break;
+                    }
+                }
+                if (is_multitap_upsample) {
+                    continue;
+                }
+                if (!fn.phase_period_per_dim.empty() &&
+                    fn.phase_period_per_dim[0] >= 2 &&
+                    fn.phase_period_per_dim[0] <= gtune.max_register_tile_dim) {
+                    sg_phase_x = (std::max)(sg_phase_x, fn.phase_period_per_dim[0]);
+                }
+                if (fn.phase_period_per_dim.size() >= 2 &&
+                    fn.phase_period_per_dim[1] >= 2 &&
+                    fn.phase_period_per_dim[1] <= gtune.max_register_tile_dim) {
+                    sg_phase_y = (std::max)(sg_phase_y, fn.phase_period_per_dim[1]);
+                }
+            }
+        }
+        auto make_cpu_root = [&](int tx, int ty, bool perm, int phase_y = 1) {
             ScheduleTree cand = baseline;
             CPUCandidateConfig ccfg;
             ccfg.lattice_level = DominanceLatticeLevel::AllRoot;
             ccfg.tile_x = tx;
             ccfg.tile_y = ty;
+            ccfg.phase_y = phase_y;
             ccfg.inner_permute_non_stride1 = perm;
             ccfg.fuse_outer_parallel = true;
             for (int ri : root_indices) {
@@ -373,6 +406,10 @@ std::vector<ScheduleTree> build_canonical_tactical_seeds(const FuncGraphInfo &da
                                         (std::max)(8, tuning.tactics.max_tile_y_factor / 2)));
             }
             make_cpu_root(0, perm_ty, true);
+            if (sg_phase_x >= 2 && sg_phase_y >= 2 &&
+                ch.rep_ext_y >= static_cast<int64_t>(tuning.tactics.max_tile_y_factor) * 2) {
+                make_cpu_root(0, perm_ty, true, sg_phase_y);
+            }
         }
         for (int ty : ty_factors) {
             make_cpu_root(0, ty, false);

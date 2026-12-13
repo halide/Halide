@@ -1185,6 +1185,16 @@ bool sanitize_wrap_edge(const DirectiveCheckContext &ctx,
     if (!producer_encloses_wrapper(ctx, tree, func_idx, vn, eff_anchor)) {
         return false;
     }
+    // Drop redundant CPU Stack/Auto `.in()` copies when the producer is already `ComputeAt`
+    // at the exact same `(eff_anchor, vn.compute_at_var)` loop.
+    const FuncScheduleSpec &ps = tree.funcs[func_idx];
+    if (!ctx.caps.is_gpu &&
+        ps.placement == PlacementKind::ComputeAt &&
+        ps.compute_at_func == eff_anchor &&
+        ps.compute_at_var == vn.compute_at_var &&
+        vn.memory_type != MemoryType::Register) {
+        return false;
+    }
     const FuncNode *single_cons = nullptr;
     if (!consumers_nested_in_anchor(ctx, tree, func_idx, vn, eff_anchor, &single_cons)) {
         return false;

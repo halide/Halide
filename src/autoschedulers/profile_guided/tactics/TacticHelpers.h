@@ -57,6 +57,12 @@ void retile_attached_gpu_shared(FuncScheduleSpec &spec,
                                 const std::vector<int64_t> &compute_box,
                                 const FuncScheduleSpec *host_spec = nullptr);
 
+// Re-tiles `GPUShared` `ComputeAt` children anchored to a mutated GPU `ComputeRoot` host so
+// their cooperative `(bx, by)` thread counts stay matched to the host's updated block shape.
+void resync_gpu_shared_children(ScheduleTree &tree,
+                                const FuncNode &host_node,
+                                const TacticalContext &ctx);
+
 // Builds a `StagingKind::WrapEdge` staging spec for `pnode` anchored at `anchor_node.at_var`,
 // configuring GPU cooperative load thread shapes, bank-conflict coprime alignment, and `cp.async`
 // upgrades when `adapt_gpu_threads` is true. Optional `override_gpu_bx`/`override_gpu_by` let

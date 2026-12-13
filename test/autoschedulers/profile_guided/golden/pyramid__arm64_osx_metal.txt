@@ -1168,9 +1168,9 @@ TuneLoops:TileAndUnroll func=pyr_dx_1 hash=0x58dd7db13b319566 delta=-1e+04 {at=6
 TuneLoops:TileAndUnroll func=pyr_dx_1 hash=0x7069d89ef5ba30cf delta=-1e+04 {at=6 block=6 inline=9 lane=2 mem_GPUShared=6 root=3 thread=16 unroll=1}
 TuneLoops:TileAndUnroll func=pyr_dx_1 hash=0x988206b80d007a99 delta=-1e+04 {at=6 block=6 inline=9 lane=2 mem_GPUShared=6 root=3 thread=16 unroll=1}
 TuneLoops:TileAndUnroll func=pyr_dx_1 hash=0xe095a4358e7d687f delta=-1e+04 {at=6 block=6 inline=9 lane=2 mem_GPUShared=6 root=3 thread=16 unroll=1}
+TuneLoops:TileAndUnroll func=pyr_level_1 hash=0x06a16a9b9d755a3f delta=-1e+04 {at=6 block=6 inline=9 lane=2 mem_GPUShared=6 root=3 thread=16 unroll=1}
+TuneLoops:TileAndUnroll func=pyr_level_1 hash=0x48a6b07ea6cb30d3 delta=-1e+04 {at=6 block=6 inline=9 lane=2 mem_GPUShared=6 root=3 thread=16 unroll=1}
 TuneLoops:TileAndUnroll func=pyr_level_1 hash=0xa5cec4ee2f9b8e6e delta=-1e+04 {at=6 block=6 inline=9 lane=2 mem_GPUShared=6 root=3 thread=16 unroll=1}
-TuneLoops:TileAndUnroll func=pyr_level_1 hash=0xc3680f6a806243dd delta=-1e+04 {at=6 block=6 inline=9 lane=2 mem_GPUShared=6 root=3 thread=16 unroll=1}
-TuneLoops:TileAndUnroll func=pyr_level_1 hash=0xc8c326ae95e79faf delta=-1e+04 {at=6 block=6 inline=9 lane=2 mem_GPUShared=6 root=3 thread=16 unroll=1}
-TuneLoops:TileAndUnroll func=pyr_out hash=0x2d7b8e6c5e1ffdd9 delta=-1e+04 {at=6 block=6 inline=9 lane=2 mem_GPUShared=6 root=3 thread=16 unroll=1}
-TuneLoops:TileAndUnroll func=pyr_out hash=0xca2443958514eccf delta=-1e+04 {at=6 block=6 inline=9 lane=2 mem_GPUShared=6 root=3 thread=16 unroll=1}
-TuneLoops:TileAndUnroll func=pyr_out hash=0xeeee795e7553f663 delta=-1e+04 {at=6 block=6 inline=9 lane=2 mem_GPUShared=6 root=3 thread=16 unroll=1}
+TuneLoops:TileAndUnroll func=pyr_out hash=0x0ea6c77ac267fddf delta=-1e+04 {at=6 block=6 inline=9 lane=2 mem_GPUShared=6 root=3 thread=16 unroll=1}
+TuneLoops:TileAndUnroll func=pyr_out hash=0x3182a17918ff624f delta=-1e+04 {at=6 block=6 inline=9 lane=2 mem_GPUShared=6 root=3 thread=16}
+TuneLoops:TileAndUnroll func=pyr_out hash=0x6602370ebe6fb419 delta=-1e+04 {at=6 block=6 inline=9 lane=2 mem_GPUShared=6 root=3 thread=16}

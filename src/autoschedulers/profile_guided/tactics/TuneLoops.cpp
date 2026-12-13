@@ -693,7 +693,8 @@ struct TileAxis {
     bool keep_inner_splits_divisible;
 };
 
-int propose_tile_axis_moves(const ScheduleTree &base_tree,
+int propose_tile_axis_moves(const TacticalContext &ctx,
+                            const ScheduleTree &base_tree,
                             const FuncScheduleSpec &orig,
                             const FuncNode &node,
                             const TileAxis &axis,
@@ -748,6 +749,7 @@ int propose_tile_axis_moves(const ScheduleTree &base_tree,
         clear_compute_with_links(cand, node.name);
         if (update_stage_split_factor(cand, node.topo_index, st0.stage_index,
                                       static_cast<size_t>(split_idx), new_f, axis.tile, axis.dim)) {
+            resync_gpu_shared_children(cand, node, ctx);
             emit_local_move(out, "TuneLoops:TileAndUnroll", node.name, std::move(cand), node.subgraph_id,
                             {node.name}, ttune.local_rewrite_priority,
                             "resized " + axis.dim + " tile split from " + std::to_string(old_f) +
@@ -786,8 +788,27 @@ void propose_active_stage_unroll_moves(const TacticalContext &ctx,
         }
     }
 
+    if (existing_unroll_split >= 0) {
+        const SplitDirective &usp = active_st.splits[static_cast<size_t>(existing_unroll_split)];
+        if (!usp.is_rvar) {
+            for (const DimBound &db : node.root_bounds) {
+                if (db.var == usp.old_var &&
+                    db.extent_est == usp.factor &&
+                    db.extent_est <= ctx.tuning.grammar.specialize_max_const_extent) {
+                    // Preserve exact full-extent small-channel unrolls against partial splits
+                    // (e.g. splitting a 3- or 4-channel axis by 2 with GuardWithIf).
+                    existing_unroll_split = -2;
+                    break;
+                }
+            }
+        }
+    }
+
     for (int u : {1, 2, 4}) {
         if (u == orig.unroll_factor) {
+            continue;
+        }
+        if (existing_unroll_split == -2) {
             continue;
         }
         if (existing_unroll_split >= 0) {
@@ -803,6 +824,7 @@ void propose_active_stage_unroll_moves(const TacticalContext &ctx,
                 if (FuncScheduleSpec *fs = cand.find_func(node.name)) {
                     fs->unroll_factor = u;
                 }
+                resync_gpu_shared_children(cand, node, ctx);
                 emit_local_move(out, "TuneLoops:TileAndUnroll", node.name, std::move(cand), node.subgraph_id,
                                 {node.name}, prio,
                                 u == 1 ? ("removed unroll on " + existing_unroll_var + " to reduce register pressure") :
@@ -878,14 +900,14 @@ void propose_cegar_tile_and_unroll(const TacticalContext &ctx,
                               ttune.max_tile_x_factor,
                               /*keep_inner_splits_divisible=*/true};
         const int tx_split_idx =
-            propose_tile_axis_moves(base_tree, *orig, node, x_axis, hw_model, ttune, out);
+            propose_tile_axis_moves(ctx, base_tree, *orig, node, x_axis, hw_model, ttune, out);
         if (node.stages[0].pure_dims.size() >= 2) {
             const TileAxis y_axis{node.stages[0].pure_dims[1].var, &FuncScheduleSpec::tile_y,
                                   &FuncScheduleSpec::tile_x, tx_split_idx,
                                   /*min_vectorized_factor=*/1, /*min_factor=*/1,
                                   ttune.max_tile_y_factor,
                                   /*keep_inner_splits_divisible=*/false};
-            propose_tile_axis_moves(base_tree, *orig, node, y_axis, hw_model, ttune, out);
+            propose_tile_axis_moves(ctx, base_tree, *orig, node, y_axis, hw_model, ttune, out);
         }
     }
     propose_active_stage_unroll_moves(ctx, base_tree, *orig, node, has_gpu_block_reg_link, out);

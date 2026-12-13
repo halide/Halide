@@ -532,7 +532,7 @@ TuneLoops:GpuThreadCoarsening func=iir_p1_blur hash=0x5d16450351dae260 delta=-1e
 TuneLoops:GpuThreadCoarsening func=iir_p2_blur hash=0x53ee0611a2704552 delta=-1e+04 {block=12 inline=3 root=3 specialize=1 thread=8 unroll=7}
 TuneLoops:TransposeScanTiling func=iir_out hash=0x6e20e7137948d1c8 delta=-1e+04 {at=2 block=4 inline=2 lane=6 mem_Heap=2 root=2 specialize=1 unroll=2 wrap_edge=2}
 synthetic_bottlenecks=[2,4,5]
-== cegar_registry_raw(roofline_winner) moves=25 ==
+== cegar_registry_raw(roofline_winner) moves=23 ==
 PlaceFunc:RootParallelFuse func=iir_p1_blur hash=0x1bc52bc972ab9d5e delta=-1e+04 {at=1 block=12 inline=3 mem_GPUShared=1 root=2 specialize=1 thread=8 unroll=7}
 PlaceFunc:RootParallelFuse func=iir_p2_blur hash=0x78bb40140d6afa2c delta=-1e+04 {at=1 block=12 inline=3 mem_GPUShared=1 root=2 specialize=1 thread=8 unroll=7}
 TuneExecution:MaxRegisters func=iir_p1_blur hash=0x0276110a35887bce delta=-1e+04 {block=12 fdir1=1 inline=3 max_regs=1 root=3 specialize=1 thread=8 unroll=7}
@@ -541,11 +541,9 @@ TuneExecution:MaxRegisters func=iir_p1_blur hash=0x87405469312b278e delta=-1e+04
 TuneExecution:MaxRegisters func=iir_p1_blur hash=0xaa0329c7518f2c8e delta=-1e+04 {block=12 fdir1=1 inline=3 max_regs=1 root=3 specialize=1 thread=8 unroll=7}
 TuneExecution:MaxRegisters func=iir_p1_blur hash=0xbb880be89706c34e delta=-1e+04 {block=12 fdir1=1 inline=3 max_regs=1 root=3 specialize=1 thread=8 unroll=7}
 TuneLoops:TileAndUnroll func=iir_out hash=0x63df659e3004d81a delta=-1e+04 {block=12 inline=3 root=3 specialize=1 thread=8 unroll=7}
-TuneLoops:TileAndUnroll func=iir_out hash=0x7438fddec73fc65d delta=-1e+04 {block=12 inline=3 root=3 specialize=1 thread=8 unroll=7}
 TuneLoops:TileAndUnroll func=iir_out hash=0x8b3f14bbaa591326 delta=-1e+04 {block=12 inline=3 root=3 specialize=1 thread=8 unroll=7}
 TuneLoops:TileAndUnroll func=iir_out hash=0x99f8f2be29f8501e delta=-1e+04 {block=12 inline=3 root=3 specialize=1 thread=8 unroll=7}
 TuneLoops:TileAndUnroll func=iir_out hash=0xb7608dce729aa23c delta=-1e+04 {block=12 inline=3 root=3 specialize=1 thread=8 unroll=7}
-TuneLoops:TileAndUnroll func=iir_out hash=0xfdec6fd6851b560f delta=-1e+04 {block=12 inline=3 root=3 specialize=1 thread=8 unroll=7}
 TuneLoops:TileAndUnroll func=iir_p1_blur hash=0x0dcee1a4c7e434aa delta=-1e+04 {block=12 inline=3 root=3 specialize=1 thread=8 unroll=7}
 TuneLoops:TileAndUnroll func=iir_p1_blur hash=0x20c3e5011fdc06fe delta=-1e+04 {block=12 inline=3 root=3 specialize=1 thread=8 unroll=7}
 TuneLoops:TileAndUnroll func=iir_p1_blur hash=0x3628714a8bf1ef24 delta=-1e+04 {block=12 inline=3 root=3 specialize=1 thread=8 unroll=7}

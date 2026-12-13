@@ -309,7 +309,7 @@ sc_blur_x
 FuseSubgraph func=sc_out hash=0x477bdf349b1d63a6 delta=-1e+04 {at=1 block=3 inline=4 mem_GPUShared=1 root=1 specialize=1 thread=4 unroll=2}
 TuneLoops:GpuThreadCoarsening func=sc_out hash=0xb5de7da847b09847 delta=-1e+04 {block=2 inline=5 root=1 specialize=1 thread=2 unroll=2}
 synthetic_bottlenecks=[2,5]
-== cegar_registry_raw(roofline_winner) moves=20 ==
+== cegar_registry_raw(roofline_winner) moves=15 ==
 PlaceFunc:LcaLadderStep func=sc_blur_x hash=0x18407ccc7d242b48 delta=-1e+04 {at=1 block=3 inline=4 root=1 specialize=1 thread=4 unroll=2}
 PlaceFunc:LcaLadderStep func=sc_blur_x hash=0xe2dd0bba323822e1 delta=-1e+04 {at=1 block=3 inline=4 root=1 specialize=1 thread=4 unroll=2}
 TuneExecution:MaxRegisters func=sc_out hash=0x21a781434d407d6e delta=-1e+04 {at=1 block=3 fdir1=1 inline=4 max_regs=1 mem_GPUShared=1 root=1 specialize=1 thread=4 unroll=2}
@@ -321,12 +321,7 @@ TuneLoops:TileAndUnroll func=sc_blur_x hash=0x1413bcde0f7d32a6 delta=-1e+04 {at=
 TuneLoops:TileAndUnroll func=sc_blur_x hash=0x14278d8b05a2c23e delta=-1e+04 {at=1 block=3 inline=4 mem_GPUShared=1 root=1 specialize=1 thread=4 unroll=2}
 TuneLoops:TileAndUnroll func=sc_blur_x hash=0x4148ca3faefabce2 delta=-1e+04 {at=1 block=3 inline=4 mem_GPUShared=1 root=1 specialize=1 thread=4 unroll=2}
 TuneLoops:TileAndUnroll func=sc_blur_x hash=0x97148d4e5a221df4 delta=-1e+04 {at=1 block=3 inline=4 mem_GPUShared=1 root=1 specialize=1 thread=4 unroll=2}
-TuneLoops:TileAndUnroll func=sc_blur_x hash=0xb04f0296b1119421 delta=-1e+04 {at=1 block=3 inline=4 mem_GPUShared=1 root=1 specialize=1 thread=4 unroll=2}
-TuneLoops:TileAndUnroll func=sc_blur_x hash=0xb9c222f34d3042ed delta=-1e+04 {at=1 block=3 inline=4 mem_GPUShared=1 root=1 specialize=1 thread=4 unroll=1}
-TuneLoops:TileAndUnroll func=sc_blur_x hash=0xe094b9586059bc87 delta=-1e+04 {at=1 block=3 inline=4 mem_GPUShared=1 root=1 specialize=1 thread=4 unroll=2}
-TuneLoops:TileAndUnroll func=sc_out hash=0x05706bc8feaa7e3d delta=-1e+04 {at=1 block=3 inline=4 mem_GPUShared=1 root=1 specialize=1 thread=4 unroll=2}
-TuneLoops:TileAndUnroll func=sc_out hash=0x7101b3e4ee459506 delta=-1e+04 {at=1 block=3 inline=4 mem_GPUShared=1 root=1 specialize=1 thread=4 unroll=2}
-TuneLoops:TileAndUnroll func=sc_out hash=0x83cb5d13765909be delta=-1e+04 {at=1 block=3 inline=4 mem_GPUShared=1 root=1 specialize=1 thread=4 unroll=2}
-TuneLoops:TileAndUnroll func=sc_out hash=0xbcf16904252c73fa delta=-1e+04 {at=1 block=3 inline=4 mem_GPUShared=1 root=1 specialize=1 thread=4 unroll=2}
-TuneLoops:TileAndUnroll func=sc_out hash=0xd5b0127a750217ef delta=-1e+04 {at=1 block=3 inline=4 mem_GPUShared=1 root=1 specialize=1 thread=4 unroll=2}
-TuneLoops:TileAndUnroll func=sc_out hash=0xe8875b9a92637d9c delta=-1e+04 {at=1 block=3 inline=4 mem_GPUShared=1 root=1 specialize=1 thread=4 unroll=2}
+TuneLoops:TileAndUnroll func=sc_out hash=0x0a6a004581d31ece delta=-1e+04 {at=1 block=3 inline=4 mem_GPUShared=1 root=1 specialize=1 thread=4 unroll=2}
+TuneLoops:TileAndUnroll func=sc_out hash=0x13f4c388873bd3a6 delta=-1e+04 {at=1 block=3 inline=4 mem_GPUShared=1 root=1 specialize=1 thread=4 unroll=2}
+TuneLoops:TileAndUnroll func=sc_out hash=0x540004a4ba9d6986 delta=-1e+04 {at=1 block=3 inline=4 mem_GPUShared=1 root=1 specialize=1 thread=4 unroll=2}
+TuneLoops:TileAndUnroll func=sc_out hash=0xcd7d2d532ddecb0c delta=-1e+04 {at=1 block=3 inline=4 mem_GPUShared=1 root=1 specialize=1 thread=4 unroll=2}

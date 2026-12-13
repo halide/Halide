@@ -514,15 +514,13 @@ TuneLoops:GpuThreadCoarsening func=iir_p1_blur hash=0x5d16450351dae260 delta=-1e
 TuneLoops:GpuThreadCoarsening func=iir_p2_blur hash=0x53ee0611a2704552 delta=-1e+04 {block=12 inline=3 root=3 specialize=1 thread=8 unroll=7}
 TuneLoops:TransposeScanTiling func=iir_out hash=0x6e20e7137948d1c8 delta=-1e+04 {at=2 block=4 inline=2 lane=6 mem_Heap=2 root=2 specialize=1 unroll=2 wrap_edge=2}
 synthetic_bottlenecks=[2,4,5]
-== cegar_registry_raw(roofline_winner) moves=20 ==
+== cegar_registry_raw(roofline_winner) moves=18 ==
 PlaceFunc:RootParallelFuse func=iir_p1_blur hash=0xbd56947358e111b6 delta=-1e+04 {at=1 block=13 inline=3 mem_GPUShared=1 root=2 specialize=1 thread=8 unroll=5}
 PlaceFunc:RootParallelFuse func=iir_p2_blur hash=0x2a1207f8cf777410 delta=-1e+04 {at=1 block=13 inline=3 mem_GPUShared=1 root=2 specialize=1 thread=8 unroll=5}
-TuneLoops:TileAndUnroll func=iir_out hash=0x1d141e1ca50db275 delta=-1e+04 {block=13 inline=3 root=3 specialize=1 thread=8 unroll=5}
 TuneLoops:TileAndUnroll func=iir_out hash=0x1e1a21468da11f8e delta=-1e+04 {block=13 inline=3 root=3 specialize=1 thread=8 unroll=5}
 TuneLoops:TileAndUnroll func=iir_out hash=0x2893aeb5c9045402 delta=-1e+04 {block=13 inline=3 root=3 specialize=1 thread=8 unroll=5}
 TuneLoops:TileAndUnroll func=iir_out hash=0x2d9a16a6392f2a14 delta=-1e+04 {block=13 inline=3 root=3 specialize=1 thread=8 unroll=5}
 TuneLoops:TileAndUnroll func=iir_out hash=0x33860a4c78496c16 delta=-1e+04 {block=13 inline=3 root=3 specialize=1 thread=8 unroll=5}
-TuneLoops:TileAndUnroll func=iir_out hash=0xcaad0615630c2c27 delta=-1e+04 {block=13 inline=3 root=3 specialize=1 thread=8 unroll=5}
 TuneLoops:TileAndUnroll func=iir_p1_blur hash=0x1842ee94cf5e807e delta=-1e+04 {block=13 inline=3 root=3 specialize=1 thread=8 unroll=5}
 TuneLoops:TileAndUnroll func=iir_p1_blur hash=0x4518071ce12dd8b6 delta=-1e+04 {block=13 inline=3 root=3 specialize=1 thread=8 unroll=5}
 TuneLoops:TileAndUnroll func=iir_p1_blur hash=0x636c3583cbc98d5e delta=-1e+04 {block=13 inline=3 root=3 specialize=1 thread=8 unroll=5}

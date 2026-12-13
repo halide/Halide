@@ -178,6 +178,7 @@ struct SubgraphPlacementSummary {
     bool sink_has_x_tile = false;
     bool sink_has_unroll = false;
     bool sink_has_inner_perm = false;
+    bool sink_has_phase_y = false;
 };
 
 // Maps subgraph placement counts into a coarse strategy archetype name before RDom/fusion suffixes.
@@ -342,7 +343,8 @@ DiversitySignature compute_diversity_signature(const ScheduleTree &candidate,
                 for (const SplitDirective &sp : spec->stages[0].splits) {
                     if (!sp.is_rvar && sp.inner_var == "pg_xtile") {
                         summary.sink_has_x_tile = true;
-                        break;
+                    } else if (!sp.is_rvar && sp.outer_var == "pg_yio") {
+                        summary.sink_has_phase_y = true;
                     }
                 }
             }
@@ -409,6 +411,9 @@ DiversitySignature compute_diversity_signature(const ScheduleTree &candidate,
         }
         if (summary.sink_has_inner_perm) {
             coarse += "+perm_in";
+        }
+        if (!is_gpu && summary.sink_has_phase_y) {
+            coarse += "+py";
         }
     }
 

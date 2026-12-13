@@ -384,10 +384,17 @@ CPURootYSplit split_cpu_root_y_axis(StageScheduleSpec &st,
     }
 
     const DimBound &dy = dims.pure_dims[y_idx];
+    const int node_py = (y_idx < static_cast<int>(node.phase_period_per_dim.size())) ?
+                            node.phase_period_per_dim[y_idx] :
+                            1;
+    const int eff_py = (std::max)(node_py, cpu_cfg.phase_y);
     int req_ty = choose_cpu_tile_rows(node, dims, sel, y_idx, tx_outer_used, want_transpose_l1, do_inner_sec,
                                       hw, cpu_cfg, gtune);
     if (qy > 1 && req_ty > 1) {
         req_ty = ((req_ty + qy - 1) / qy) * qy;
+    }
+    if (eff_py >= 2 && eff_py <= gtune.max_register_tile_dim && req_ty > 1 && (req_ty % eff_py) != 0) {
+        req_ty = ((req_ty + eff_py - 1) / eff_py) * eff_py;
     }
     if (req_ty < 2 || dy.extent_est <= req_ty) {
         res.yo_var = dy.var;
@@ -418,17 +425,16 @@ CPURootYSplit split_cpu_root_y_axis(StageScheduleSpec &st,
                res.ty_used <= (std::max)(1, eff_unroll_cap / ux)) {
         st.bindings.push_back({res.yi_var, LoopAnnotation::Unroll, false});
         res.yi_unrolled = true;
-    } else if (!want_transpose_l1 &&
-               y_idx < static_cast<int>(node.phase_period_per_dim.size())) {
-        // Extension 2: Unroll modular AST phase period `py` (e.g. Bayer/deinterleave `y % 2`)
-        // inside the scanline strip so Halide's `Simplify`/`Deinterleave` folds phase branches.
-        const int py = node.phase_period_per_dim[y_idx];
-        if (py >= 2 && py <= 4 && res.ty_used >= py * 2 && (res.ty_used % py) == 0 &&
-            py <= (std::max)(1, eff_unroll_cap / ux)) {
-            std::string yio;
-            std::tie(yio, res.yii_var) = split_and_unroll(st, res.yi_var, py, "pg_yio", "pg_yii", used_vars);
-            res.yi_var = yio;
-        }
+    } else if (!want_transpose_l1 && eff_py >= 2 && eff_py <= gtune.max_register_tile_dim &&
+               dy.extent_est >= static_cast<int64_t>(res.ty_used) * 2 &&
+               res.ty_used >= eff_py * 2 && (res.ty_used % eff_py) == 0 &&
+               eff_py <= (std::max)(1, eff_unroll_cap / ux)) {
+        // Extension 2: Unroll modular AST phase period `eff_py` (e.g. Bayer/deinterleave `y % 2`)
+        // inside the scanline strip so Halide's `Simplify`/`Deinterleave` folds phase branches
+        // and half-resolution sliding-window producers step cleanly by `eff_py` rows.
+        std::string yio;
+        std::tie(yio, res.yii_var) = split_and_unroll(st, res.yi_var, eff_py, "pg_yio", "pg_yii", used_vars);
+        res.yi_var = yio;
     }
     return res;
 }
