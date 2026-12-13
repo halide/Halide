@@ -829,7 +829,11 @@ PlanePageSpec build_buffer_plane_spec(const FuncNode &buf_node,
     if (buf_node.root_bounds.size() >= 3) {
         const std::string &c_var = buf_node.root_bounds[2].var;
         const uint64_t c_ext = dim_extent_u64(buf_node, 2);
-        if (buf_spec && !buf_spec->storage_order.empty() && buf_spec->storage_order[0] == c_var) {
+        if (buf_spec && !buf_spec->storage_order.empty() &&
+            (buf_spec->storage_order[0] == c_var ||
+             (buf_spec->storage_order.size() >= 2 && buf_spec->storage_order[1] == c_var))) {
+            // Both pixel-interleaved `(c, x, y)` and row-interleaved `(x, c, y)` layouts keep
+            // all `c_ext` channels of each row contiguous in one active plane (`y` stride = `w * c_ext`).
             interleaved = true;
             interleaved_channels = c_ext;
         } else {

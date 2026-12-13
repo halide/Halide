@@ -357,7 +357,8 @@ TileReduction:AccumulatorBlocking func=igemm_prod hash=0x75332e2dc119d403 delta=
 TileReduction:AccumulatorBlocking func=igemm_prod hash=0xfbfb7bc7ac5ee9a2 delta=-1e+04 {at=1 inline=3 mem_Stack=1 root=1 unroll=3 vec=3}
 TuneLoops:CacheBlockTiling func=igemm_out hash=0xc01851a9d3af74c9 delta=-1e+04 {inline=3 par=1 root=2 vec=3}
 synthetic_bottlenecks=[3,2,4]
-== cegar_registry_raw(roofline_winner) moves=5 ==
+== cegar_registry_raw(roofline_winner) moves=6 ==
+PlaceFunc:BottleneckInline func=igemm_Bf hash=0x67af4bd39221cbd5 delta=-1e+04 {at=1 inline=3 mem_Stack=2 root=1 unroll=4 vec=3}
 PlaceFunc:LcaLadderStep func=igemm_Bf hash=0x747e1648b5464e2b delta=-1e+04 {at=2 inline=2 mem_Stack=1 root=1 unroll=4 vec=4}
 PlaceFunc:LcaLadderStep func=igemm_Bf hash=0xb46ce8171cfba41c delta=-1e+04 {at=2 inline=2 mem_Stack=1 root=1 unroll=4 vec=4}
 TuneLoops:TileAndUnroll func=igemm_Bf hash=0x71c147311f13f2fd delta=-1e+04 {at=2 inline=2 mem_Stack=2 root=1 unroll=5 vec=4}

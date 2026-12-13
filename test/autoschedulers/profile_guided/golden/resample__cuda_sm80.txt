@@ -321,7 +321,9 @@ PlaceFunc:GroupMerge func=rs_down hash=0x4c431320d5cb7eed delta=-8509 {at=1 bloc
 TuneLoops:GpuThreadCoarsening func=rs_down hash=0x191e3cec10040585 delta=-1e+04 {block=4 inline=4 root=2 thread=4 unroll=2}
 TuneLoops:GpuThreadCoarsening func=rs_out hash=0x7295e9195e682d87 delta=-1e+04 {block=4 inline=4 root=2 thread=4 unroll=2}
 synthetic_bottlenecks=[5,3,2]
-== cegar_registry_raw(roofline_winner) moves=20 ==
+== cegar_registry_raw(roofline_winner) moves=22 ==
+PlaceFunc:BottleneckInline func=rs_down hash=0x39a3aef06032607a delta=-1e+04 {at=1 block=2 inline=4 lane=1 mem_GPUShared=2 root=1 thread=3}
+PlaceFunc:BottleneckInline func=rs_up_x hash=0x4d8054e6f8429b3a delta=-1e+04 {at=1 block=2 inline=4 lane=1 mem_GPUShared=2 root=1 thread=3}
 TuneExecution:MaxRegisters func=rs_out hash=0x1e0f691e745bfcd0 delta=-1e+04 {at=2 block=2 fdir1=1 inline=3 lane=1 max_regs=1 mem_GPUShared=2 root=1 thread=5}
 TuneExecution:MaxRegisters func=rs_out hash=0x87312ed0e8a30390 delta=-1e+04 {at=2 block=2 fdir1=1 inline=3 lane=1 max_regs=1 mem_GPUShared=2 root=1 thread=5}
 TuneExecution:MaxRegisters func=rs_out hash=0xd030816c6141a2d0 delta=-1e+04 {at=2 block=2 fdir1=1 inline=3 lane=1 max_regs=1 mem_GPUShared=2 root=1 thread=5}

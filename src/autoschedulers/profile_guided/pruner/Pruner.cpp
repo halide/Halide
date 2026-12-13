@@ -162,6 +162,7 @@ struct SubgraphPlacementSummary {
     int num_strip_1d = 0;
     int num_internal_root = 0;
     int num_gpu_shared = 0;
+    int num_gpu_reg = 0;
     int num_shared_in = 0;
     int num_async_in = 0;
     bool has_reg_in = false;
@@ -188,9 +189,12 @@ std::string classify_base_coarse_archetype(const SubgraphPlacementSummary &s,
     if (is_gpu) {
         if (s.num_internal_root > 0) {
             if (s.num_gpu_shared >= ptune.multi_kernel_shared_min_buffers) {
-                return (s.num_gpu_shared > s.num_internal_root) ?
-                           "gpu_multi_kernel_deep_shared" :
-                           "gpu_multi_kernel_shared";
+                if (s.num_gpu_shared > s.num_internal_root) {
+                    return s.num_gpu_reg > 0 ?
+                               "gpu_multi_kernel_deep_shared_reg" :
+                               "gpu_multi_kernel_deep_shared";
+                }
+                return "gpu_multi_kernel_shared";
             }
             if (s.num_shared_in >= ptune.multi_kernel_shared_min_buffers) {
                 return s.has_reg_in ? "gpu_multi_kernel_reg_in" : "gpu_multi_kernel_sh_in";
@@ -331,6 +335,9 @@ DiversitySignature compute_diversity_signature(const ScheduleTree &candidate,
         }
         if (spec->memory_type == MemoryType::GPUShared) {
             ++summary.num_gpu_shared;
+        } else if (is_gpu && spec->placement == PlacementKind::ComputeAt &&
+                   spec->memory_type == MemoryType::Register) {
+            ++summary.num_gpu_reg;
         }
 
         if (is_sink) {

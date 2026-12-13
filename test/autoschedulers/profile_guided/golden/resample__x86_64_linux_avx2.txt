@@ -591,7 +591,9 @@ TuneLoops:CacheBlockTiling func=rs_down hash=0xca30f2f84a019ddd delta=-1e+04 {fu
 TuneLoops:CacheBlockTiling func=rs_out hash=0xb9e0d2d20191bf61 delta=-1e+04 {fuse=1 inline=3 par=3 root=3 vec=3}
 TuneLoops:CacheBlockTiling func=rs_up_x hash=0x6224608cf8d9bd81 delta=-1e+04 {fuse=1 inline=3 par=3 root=3 vec=3}
 synthetic_bottlenecks=[1,5,3]
-== cegar_registry_raw(roofline_winner) moves=16 ==
+== cegar_registry_raw(roofline_winner) moves=18 ==
+PlaceFunc:BottleneckInline func=rs_clamped hash=0x130e53750d4e4ecb delta=-1e+04 {fold=2 hoist=1 inline=3 par=1 root=1 store_at=2 vec=3}
+PlaceFunc:BottleneckInline func=rs_up_x hash=0xb86619b62933327e delta=-1e+04 {fold=1 hoist=2 inline=3 par=1 root=1 store_at=2 vec=3}
 PlaceFunc:LcaLadderStep func=rs_clamped hash=0x0dc89d39030375ef delta=-1e+04 {at=1 fold=2 hoist=2 inline=2 par=1 root=1 store_at=2 vec=4}
 PlaceFunc:LcaLadderStep func=rs_clamped hash=0x9f343319cf9891fe delta=-1e+04 {at=1 fold=2 hoist=2 inline=2 par=1 root=1 store_at=2 vec=4}
 TuneExecution:NeverPartition func=rs_clamped hash=0x3318049750067872 delta=-1e+04 {fold=2 hoist=2 inline=2 par=1 root=1 store_at=3 vec=4}

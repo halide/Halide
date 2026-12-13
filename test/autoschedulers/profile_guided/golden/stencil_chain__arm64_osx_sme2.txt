@@ -435,7 +435,9 @@ SplitConsumers:CloneInlinedStencil func=sc_clamped hash=0xd298df0e167f16f9 delta
 TuneLoops:CacheBlockTiling func=sc_blur_x hash=0x084853a7d0a8eba6 delta=-1e+04 {fuse=2 inline=4 par=2 root=2 specialize=1 vec=2}
 TuneLoops:CacheBlockTiling func=sc_out hash=0xd6314e5ffcbde1cf delta=-1e+04 {fuse=2 inline=4 par=2 root=2 specialize=1 vec=2}
 synthetic_bottlenecks=[1,2,5]
-== cegar_registry_raw(roofline_winner) moves=17 ==
+== cegar_registry_raw(roofline_winner) moves=19 ==
+PlaceFunc:BottleneckInline func=sc_blur_x hash=0x199989512aebb13e delta=-1e+04 {fold=1 fuse=1 hoist=1 inline=4 par=1 root=1 specialize=1 store_at=1 vec=2}
+PlaceFunc:BottleneckInline func=sc_clamped hash=0x1fe9a205d05dc790 delta=-1e+04 {fold=1 fuse=1 hoist=1 inline=4 par=1 root=1 specialize=1 store_at=1 vec=2}
 PlaceFunc:LcaLadderStep func=sc_blur_x hash=0x522cebbe20f082f3 delta=-1e+04 {at=1 fold=1 fuse=1 hoist=2 inline=3 par=1 root=1 specialize=1 store_at=1 vec=3}
 PlaceFunc:LcaLadderStep func=sc_clamped hash=0xd9a8fa04b86bd663 delta=-1e+04 {at=1 fold=1 fuse=1 hoist=2 inline=3 par=1 root=1 specialize=1 store_at=1 vec=3}
 TuneExecution:NeverPartition func=sc_blur_x hash=0x8c1fd859d56bd7f8 delta=-1e+04 {fold=2 fuse=1 hoist=2 inline=3 par=1 root=1 specialize=1 store_at=2 vec=3}

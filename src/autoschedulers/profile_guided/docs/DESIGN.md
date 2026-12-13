@@ -961,8 +961,9 @@ Laws** (Decision 7) constrained by exact interval/box feasibility
    within live-SSA and I-cache budgets.
 4. **Law 4 — Storage Layout, Coprime Padding, & Ring Overlap**: Aligns producer
    `reorder_storage` stride-1 axes with consumer lanes (including `(x, c, y)`
-   layout on internal 3D CPU roots whose trailing channel/level axis runs inside
-   `y`), pads CPU and constant-extent GPU panel strides so
+   row-interleaved layout on internal 3D CPU roots whose trailing channel/level
+   axis runs inside `y`, accounted as a single contiguous active TLB plane in
+   `Capacity`), pads CPU and constant-extent GPU panel strides so
    $\\gcd(\\text{RowStride}, N\_{\\text{banks/sets}}) = 1$ while restricting
    symbolic `GPUShared` stencil tiles to power-of-two `align_storage` moduli
    (avoiding lowered 32-bit `/ m` divisions and `2*m` padded strides), folds
@@ -973,7 +974,8 @@ Laws** (Decision 7) constrained by exact interval/box feasibility
    and merges co-staged sibling loops via `Func::compute_with`.
 5. **Law 5 — Composable `ScheduleTree` Rewrites & Single Legality Oracle**:
    Applies orthogonal rewrites (`StepLCA`, `StageEdge`, `FuseSiblings`,
-   `AlignStorage`, `TuneOccupancy`) filtered by one shared `Legality` + `Pruner`
+   `AlignStorage`, `TuneOccupancy`, and AST-bounded Phase 4
+   `PlaceFunc:BottleneckInline`) filtered by one shared `Legality` + `Pruner`
    pass (pruning redundant same-anchor CPU `WrapEdge` copies and resynchronizing
    nested `GPUShared` children's cooperative thread shapes via
    `resync_gpu_shared_children` whenever `TuneLoops` mutates a GPU host tile or
@@ -1033,9 +1035,9 @@ construction:
   `ComputeAt` thread counts by `fp.req_box` and `Legality` downgrades `GPULane`
   to `GPUThread` whenever any nested producer widens `__thread_id_x` past
   `warp_width`.   `Pruner` diversity preserves distinct multi-kernel GPU strategies
-  (`gpu_multi_kernel_deep_shared`, `gpu_multi_kernel_shared`,
-  `gpu_multi_kernel_inline`, `gpu_multi_kernel`) alongside single-kernel
-  archetypes, while `StageOperand` enumerates both outermost and innermost
+  (`gpu_multi_kernel_deep_shared_reg`, `gpu_multi_kernel_deep_shared`,
+  `gpu_multi_kernel_shared`, `gpu_multi_kernel_inline`, `gpu_multi_kernel`)
+  alongside single-kernel archetypes, while `StageOperand` enumerates both outermost and innermost
   serial `RVar` slice anchors on GPU so multi-dimensional patch-reduction cones
   fit in `GPUShared`. `Footprint` evaluates 1-tap coordinate interleaves and
   2D→3D channel `mux` selections at unit recompute ratio (`eff_pts_ratio = 1.0`).

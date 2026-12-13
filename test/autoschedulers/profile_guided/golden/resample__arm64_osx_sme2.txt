@@ -613,7 +613,9 @@ TuneLoops:CacheBlockTiling func=rs_out hash=0xd5d59e825f9e29f9 delta=-1e+04 {fus
 TuneLoops:CacheBlockTiling func=rs_up_x hash=0xfe67bae721ff11c1 delta=-1e+04 {fuse=1 inline=2 par=4 root=4 unroll=1 vec=4}
 TuneLoops:CacheBlockTiling func=rs_up_y hash=0xcd83433a3075ebeb delta=-1e+04 {fuse=1 inline=2 par=4 root=4 unroll=1 vec=4}
 synthetic_bottlenecks=[5,3,2]
-== cegar_registry_raw(roofline_winner) moves=16 ==
+== cegar_registry_raw(roofline_winner) moves=18 ==
+PlaceFunc:BottleneckInline func=rs_down hash=0xd8f8f0fd16ec4f73 delta=-1e+04 {at=1 inline=4 par=1 root=1 vec=2}
+PlaceFunc:BottleneckInline func=rs_up_x hash=0x788cd679dca85f63 delta=-1e+04 {at=1 inline=4 par=1 root=1 vec=2}
 SplitConsumers:CloneInlinedStencil func=rs_clamped hash=0x602331bc8adc8d07 delta=-8e+04 {at=2 inline=3 par=1 root=1 split_cone=1 vec=3}
 TuneExecution:NeverPartition func=rs_down hash=0x624b0c1432366c33 delta=-1e+04 {at=2 inline=3 par=1 root=1 vec=3}
 TuneExecution:NeverPartition func=rs_up_x hash=0xa45d15a3a9c0df1f delta=-1e+04 {at=2 inline=3 par=1 root=1 vec=3}

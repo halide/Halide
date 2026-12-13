@@ -1148,7 +1148,9 @@ TuneLoops:CacheBlockTiling func=pyr_dx_2 hash=0xebc3fa3a03d70cb4 delta=-1e+04 {f
 TuneLoops:CacheBlockTiling func=pyr_level_1 hash=0x8e465c23ebdee928 delta=-1e+04 {fuse=1 inline=6 par=12 root=12 vec=12}
 TuneLoops:CacheBlockTiling func=pyr_level_2 hash=0x28d9bbd601ba8c65 delta=-1e+04 {fuse=1 inline=6 par=12 root=12 vec=12}
 synthetic_bottlenecks=[17,2,14]
-== cegar_registry_raw(roofline_winner) moves=16 ==
+== cegar_registry_raw(roofline_winner) moves=18 ==
+PlaceFunc:BottleneckInline func=pyr_dx_1 hash=0x6fa3c262595d5000 delta=-1e+04 {at=8 inline=7 mem_Stack=4 par=3 root=3 vec=11 wrap_edge=1}
+PlaceFunc:BottleneckInline func=pyr_ux_0 hash=0xbfdd7d843612600c delta=-1e+04 {at=7 hoist=1 inline=7 mem_Stack=4 par=3 root=3 store_at=1 vec=11 wrap_edge=1}
 SplitConsumers:CloneInlinedStencil func=pyr_level_0 hash=0xdc94034ba125af53 delta=-8e+04 {at=8 hoist=1 inline=6 mem_Stack=4 par=3 root=3 split_cone=1 store_at=1 vec=12 wrap_edge=1}
 TuneExecution:NeverPartition func=pyr_dx_1 hash=0x8a5f875f399b290d delta=-1e+04 {at=8 hoist=1 inline=6 mem_Stack=4 par=3 root=3 store_at=1 vec=12 wrap_edge=1}
 TuneExecution:NeverPartition func=pyr_ux_0 hash=0xba387981becbeb89 delta=-1e+04 {at=8 hoist=1 inline=6 mem_Stack=4 par=3 root=3 store_at=1 vec=12 wrap_edge=1}

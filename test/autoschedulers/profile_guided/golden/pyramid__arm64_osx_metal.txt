@@ -1161,7 +1161,8 @@ TuneLoops:GpuThreadCoarsening func=pyr_dx_2 hash=0xcc218645169b4923 delta=-1e+04
 TuneLoops:GpuThreadCoarsening func=pyr_level_1 hash=0x14ded806947c1641 delta=-1e+04 {block=24 inline=6 root=12 thread=24 unroll=2}
 TuneLoops:GpuThreadCoarsening func=pyr_level_2 hash=0xc2e1d0dcc5131817 delta=-1e+04 {block=24 inline=6 root=12 thread=24 unroll=2}
 synthetic_bottlenecks=[17,2,3]
-== cegar_registry_raw(roofline_winner) moves=12 ==
+== cegar_registry_raw(roofline_winner) moves=13 ==
+PlaceFunc:BottleneckInline func=pyr_dx_1 hash=0x15ca1eb8142b73a0 delta=-1e+04 {at=5 block=6 inline=10 lane=2 mem_GPUShared=6 root=3 thread=14 unroll=1}
 TuneLoops:TileAndUnroll func=pyr_dx_1 hash=0x2ff4fdb6d852702e delta=-1e+04 {at=6 block=6 inline=9 lane=2 mem_GPUShared=6 root=3 thread=16 unroll=2}
 TuneLoops:TileAndUnroll func=pyr_dx_1 hash=0x50352bc94e85b238 delta=-1e+04 {at=6 block=6 inline=9 lane=2 mem_GPUShared=6 root=3 thread=16 unroll=2}
 TuneLoops:TileAndUnroll func=pyr_dx_1 hash=0x58dd7db13b319566 delta=-1e+04 {at=6 block=6 inline=9 lane=2 mem_GPUShared=6 root=3 thread=16 unroll=1}

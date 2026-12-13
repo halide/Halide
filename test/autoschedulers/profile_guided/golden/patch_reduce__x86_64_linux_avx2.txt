@@ -443,7 +443,8 @@ TuneLoops:CacheBlockTiling func=pr_box hash=0x5ce33a82416fc53e delta=-1e+04 {fus
 TuneLoops:CacheBlockTiling func=pr_norm hash=0xfe494b9369c541a6 delta=-1e+04 {fuse=1 inline=2 par=4 root=4 unroll=2 vec=4}
 TuneLoops:CacheBlockTiling func=pr_out hash=0xe39a6a769aebd624 delta=-1e+04 {fuse=1 inline=2 par=4 root=4 unroll=2 vec=4}
 synthetic_bottlenecks=[2,1,3]
-== cegar_registry_raw(roofline_winner) moves=15 ==
+== cegar_registry_raw(roofline_winner) moves=16 ==
+PlaceFunc:BottleneckInline func=pr_clamped hash=0xe19ce4b186f301aa delta=-1e+04 {at=2 inline=2 mem_Stack=2 par=2 root=2 unroll=2 vec=4}
 PlaceFunc:LcaLadderStep func=pr_box hash=0x298514938175c7a8 delta=-1e+04 {at=2 fold=1 hoist=2 inline=1 mem_Stack=1 par=2 root=2 store_at=1 unroll=2 vec=5}
 PlaceFunc:LcaLadderStep func=pr_box hash=0x9338d987b0eddbaa delta=-1e+04 {at=2 fold=1 hoist=2 inline=1 mem_Stack=1 par=2 root=2 store_at=1 unroll=2 vec=5}
 PlaceFunc:LcaLadderStep func=pr_clamped hash=0xa020e5de67e5ba13 delta=-1e+04 {at=3 hoist=1 inline=1 mem_Stack=2 par=2 root=2 unroll=2 vec=5}

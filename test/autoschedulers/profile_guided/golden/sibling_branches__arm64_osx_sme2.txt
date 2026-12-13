@@ -213,7 +213,8 @@ FuseSubgraph func=sib_mag hash=0xd0fbb6ca24efedcf delta=-1e+04 {at=1 inline=3 pa
 FuseSubgraph func=sib_mag hash=0xeed4b3c75503c4e5 delta=-1e+04 {fold=1 hoist=1 inline=3 par=1 root=1 store_at=1 vec=2}
 TuneLoops:CacheBlockTiling func=sib_mag hash=0xdf376baeb4ae53ec delta=-1e+04 {fuse=1 inline=4 par=1 root=1 vec=1}
 synthetic_bottlenecks=[1,4]
-== cegar_registry_raw(roofline_winner) moves=12 ==
+== cegar_registry_raw(roofline_winner) moves=13 ==
+PlaceFunc:BottleneckInline func=sib_src hash=0xd4730ee1acee4e90 delta=-1e+04 {inline=4 par=1 root=1 vec=1}
 PlaceFunc:LcaLadderStep func=sib_src hash=0x6d0d4bafe2a29100 delta=-1e+04 {at=1 hoist=1 inline=3 par=1 root=1 vec=2}
 PlaceFunc:LcaLadderStep func=sib_src hash=0xef3827d54b2a8981 delta=-1e+04 {at=1 hoist=1 inline=3 par=1 root=1 vec=2}
 TuneExecution:NeverPartition func=sib_src hash=0xa44ef15172cb8253 delta=-1e+04 {fold=1 hoist=1 inline=3 par=1 root=1 store_at=1 vec=2}

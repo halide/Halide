@@ -313,7 +313,9 @@ TileReduction:arm_sme2_streaming func=tm_stats hash=0x01ba1dfe7b14487a delta=-1e
 TuneLoops:CacheBlockTiling func=tm_out hash=0x4e947ea7b83b16e3 delta=-1e+04 {fuse=1 inline=2 par=2 root=2 vec=2}
 TuneLoops:CacheBlockTiling func=tm_stats hash=0x52e01b41b5f33f71 delta=-1e+04 {fuse=1 inline=2 par=2 root=2 vec=2}
 synthetic_bottlenecks=[1,2,3]
-== cegar_registry_raw(roofline_winner) moves=19 ==
+== cegar_registry_raw(roofline_winner) moves=21 ==
+PlaceFunc:BottleneckInline func=tm_clamped hash=0xc17be52f949a28f4 delta=-1e+04 {at=1 inline=2 par=1 root=1 vec=2 wrap_edge=1}
+PlaceFunc:BottleneckInline func=tm_stats hash=0xc62aeb490ce1c92c delta=-1e+04 {at=1 inline=2 par=1 root=1 vec=2 wrap_edge=1}
 PlaceFunc:LcaLadderStep func=tm_clamped hash=0x2c7a1e384384c5e0 delta=-1e+04 {at=2 inline=1 par=1 root=1 vec=3 wrap_edge=1}
 PlaceFunc:LcaLadderStep func=tm_clamped hash=0xd6c7eea8bbab86bd delta=-1e+04 {at=2 inline=1 par=1 root=1 vec=3 wrap_edge=1}
 PlaceFunc:LcaLadderStep func=tm_stats hash=0x7101b8a0993676fe delta=-1e+04 {at=2 inline=1 par=1 root=1 vec=3 wrap_edge=1}

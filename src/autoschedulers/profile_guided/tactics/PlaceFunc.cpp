@@ -268,6 +268,42 @@ bool is_cegar_hard_cut(const FuncNode &node) {
            node.cut_reason == CutReason::DataDependentGather;
 }
 
+void propose_bottleneck_inline(const TacticalContext &ctx,
+                               const ScheduleTree &base_tree,
+                               std::vector<ScheduleMove> &out) {
+    const GrammarConfig &gtune = ctx.tuning.grammar;
+    const double prio = ctx.tuning.tactics.local_rewrite_priority;
+    for (int b_idx : resolve_cegar_bottlenecks(ctx)) {
+        if (b_idx < 0 || b_idx >= static_cast<int>(ctx.dag.nodes.size())) {
+            continue;
+        }
+        const FuncNode &node = ctx.dag.nodes[static_cast<size_t>(b_idx)];
+        const FuncScheduleSpec *orig = base_tree.find_func(node.name);
+        if (orig == nullptr || orig->placement == PlacementKind::ComputeInline ||
+            orig->has_lock(ScheduleLock::Placement) || !can_inline_func(node) ||
+            !nothing_anchored_to(base_tree, node.name)) {
+            continue;
+        }
+        const int64_t alu = total_node_alu_ops(node);
+        const int64_t stencil_area =
+            (std::max<int64_t>)(1, max_outgoing_stencil_span(ctx.dag, node, 0) *
+                                       max_outgoing_stencil_span(ctx.dag, node, 1));
+        if (static_cast<int>(node.consumers.size()) > gtune.inline_max_fanout ||
+            alu > gtune.max_inlined_ast_ops ||
+            alu * stencil_area > gtune.max_inlined_ast_ops * 2) {
+            continue;
+        }
+        ScheduleTree cand = base_tree;
+        clear_compute_with_links(cand, node.name);
+        if (inline_func(cand, ctx.dag, node.topo_index)) {
+            emit_local_move(out, "PlaceFunc:BottleneckInline", node.name, std::move(cand),
+                            node.subgraph_id, {node.name}, prio,
+                            "inlined profiled bottleneck producer into consumer(s) to eliminate buffer traffic",
+                            ScheduleLock::Placement | ScheduleLock::Stages);
+        }
+    }
+}
+
 void propose_outward_hoist(const TacticalContext &ctx,
                            const ScheduleTree &base_tree,
                            std::vector<ScheduleMove> &out) {
@@ -705,6 +741,7 @@ public:
             propose_recompute_or_store(ctx, base_tree, out);
         }
         if (want_cegar) {
+            propose_bottleneck_inline(ctx, base_tree, out);
             propose_outward_hoist(ctx, base_tree, out);
             propose_inward_fusion(ctx, base_tree, out);
             propose_lca_ladder_step(ctx, base_tree, out);

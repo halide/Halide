@@ -271,7 +271,9 @@ StageOperand:EdgeOperand func=tm_stats hash=0xe363e08d1553e004 delta=-1e+04 {inl
 TuneLoops:CacheBlockTiling func=tm_out hash=0xbec5499faba09f65 delta=-1e+04 {fuse=1 inline=2 par=2 root=2 vec=2}
 TuneLoops:CacheBlockTiling func=tm_stats hash=0xcf834f52ab2ff7a3 delta=-1e+04 {fuse=1 inline=2 par=2 root=2 vec=2}
 synthetic_bottlenecks=[1,2,3]
-== cegar_registry_raw(roofline_winner) moves=19 ==
+== cegar_registry_raw(roofline_winner) moves=21 ==
+PlaceFunc:BottleneckInline func=tm_clamped hash=0x6fda5690a0d9a739 delta=-1e+04 {at=1 inline=2 par=1 root=1 vec=2 wrap_edge=1}
+PlaceFunc:BottleneckInline func=tm_stats hash=0x6a662515bd8c4ef9 delta=-1e+04 {at=1 inline=2 par=1 root=1 vec=2 wrap_edge=1}
 PlaceFunc:LcaLadderStep func=tm_clamped hash=0x1f059c2a280bded4 delta=-1e+04 {at=2 inline=1 par=1 root=1 vec=3 wrap_edge=1}
 PlaceFunc:LcaLadderStep func=tm_clamped hash=0xc04857d945ff3fc9 delta=-1e+04 {at=2 inline=1 par=1 root=1 vec=3 wrap_edge=1}
 PlaceFunc:LcaLadderStep func=tm_stats hash=0xd876d57b9e0d72ff delta=-1e+04 {at=2 inline=1 par=1 root=1 vec=3 wrap_edge=1}
