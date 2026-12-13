@@ -118,6 +118,158 @@ bool attach_mma_accumulator(ScheduleTree &cand,
            tile_and_order_stage(cand, ctx.dag, prod_node.topo_index, std::move(pst1));
 }
 
+// Stages raw input wrappers (via `WrapEdge` with peer `compute_with` linking) and
+// single-consumer `RVar`-bound `Func` producers into `MemoryType::GPUShared` at the outermost
+// serial `RVar` loop of a block-register GPU contraction `node`.
+void stage_gpu_contraction_operands_in_shared(const TacticalContext &ctx,
+                                              ScheduleTree &cand,
+                                              const FuncNode &node,
+                                              const FuncScheduleSpec *ps,
+                                              const std::vector<int64_t> &pbox,
+                                              int eff_bx,
+                                              int eff_by,
+                                              uint64_t shared_budget,
+                                              std::set<std::string> &mutated) {
+    if (!ps || ps->stages.size() < 2) {
+        return;
+    }
+    std::string rvar_loop;
+    const SimulatedStage sim = simulate_stage_loops(node, ctx.trace, ps->stages[1]);
+    if (sim.valid) {
+        for (int k = static_cast<int>(sim.inner_to_outer.size()) - 1; k >= 0; --k) {
+            if (sim.inner_to_outer[static_cast<size_t>(k)].is_rvar &&
+                sim.inner_to_outer[static_cast<size_t>(k)].annotation == LoopAnnotation::Serial) {
+                rvar_loop = sim.inner_to_outer[static_cast<size_t>(k)].var;
+                break;
+            }
+        }
+    }
+    if (rvar_loop.empty()) {
+        return;
+    }
+    const auto rfp = compute_loop_footprint(node, ctx.trace, ps->stages[1], rvar_loop);
+    if (!rfp.has_value()) {
+        return;
+    }
+
+    const HardwareProfile &hw = ctx.hw_model.raw_profile;
+    const GrammarConfig &gtune = ctx.tuning.grammar;
+    uint64_t sh_used = 0;
+    std::vector<std::pair<int, std::vector<int64_t>>> staged_wraps;
+
+    for (const std::string &in_name : node.producers) {
+        const FuncNode *in_node = ctx.dag.find_node(in_name);
+        if (!in_node || !in_node->is_wrapper || !in_node->producers.empty()) {
+            continue;
+        }
+        bool read_in_s0 = false;
+        bool read_in_s1 = false;
+        for (const EdgeFootprint &ef : node.incoming_edges) {
+            if (ef.producer_name != in_name) {
+                continue;
+            }
+            if (ef.consumer_stage == 0) read_in_s0 = true;
+            if (ef.consumer_stage == 1) read_in_s1 = true;
+        }
+        if (!read_in_s1 || read_in_s0) {
+            continue;
+        }
+        const std::vector<int64_t> ibox =
+            compute_exact_producer_box_extents(ctx.dag, *in_node, node, pbox, &rfp->rvar_slices);
+        const uint64_t ibytes = compute_box_bytes(*in_node, ibox);
+        if (ibytes == 0 || sh_used + ibytes > shared_budget) {
+            continue;
+        }
+        StagingSpec vn;
+        vn.kind = StagingKind::WrapEdge;
+        vn.consumer_funcs = {node.name};
+        vn.anchor_func = node.name;
+        vn.compute_at_var = rvar_loop;
+        vn.memory_type = MemoryType::GPUShared;
+        const int64_t e0 = !ibox.empty() ? ibox[0] : 1;
+        adapt_gpu_shared_in_threads(*in_node, ctx.target, hw, e0, eff_bx, eff_by,
+                                    vn.bx, vn.by, vn.vec_lanes);
+        vn.align_modulus = compute_coprime_stride_modulus(
+            *in_node, ibox, /*is_gpu_shared=*/true, vn.vec_lanes, hw, gtune);
+        vn.est_bytes = ibytes;
+        if (wrap_stage_edge(cand, ctx.dag, in_node->topo_index, std::move(vn))) {
+            sh_used += ibytes;
+            mutated.insert(in_node->name);
+            staged_wraps.emplace_back(in_node->topo_index, ibox);
+        }
+    }
+
+    for (const std::string &in_name : node.producers) {
+        const FuncNode *in_node = ctx.dag.find_node(in_name);
+        if (!in_node || in_node->is_output || is_extern_func(*in_node) ||
+            (in_node->is_wrapper && in_node->producers.empty()) ||
+            in_node->consumers.size() != 1) {
+            continue;
+        }
+        const FuncScheduleSpec *in_spec = cand.find_func(in_name);
+        if (!in_spec || in_spec->placement != PlacementKind::ComputeRoot ||
+            in_spec->has_lock(ScheduleLock::Placement)) {
+            continue;
+        }
+        bool binds_rvar = false;
+        for (const EdgeFootprint &ef : node.incoming_edges) {
+            if (ef.producer_name == in_name && ef.consumer_stage == 1 && ef.binds_rvar_to_pure_dim) {
+                binds_rvar = true;
+                break;
+            }
+        }
+        if (!binds_rvar) {
+            continue;
+        }
+        const std::vector<int64_t> ibox =
+            compute_exact_producer_box_extents(ctx.dag, *in_node, node, pbox, &rfp->rvar_slices);
+        const uint64_t ibytes = compute_box_bytes(*in_node, ibox);
+        if (ibytes == 0 || sh_used + ibytes > shared_budget) {
+            continue;
+        }
+        if (attach_compute_at(cand, ctx.dag, in_node->topo_index, node.name,
+                              rvar_loop, MemoryType::GPUShared, /*hoist_storage=*/false)) {
+            if (FuncScheduleSpec *ifs = cand.find_func(in_name)) {
+                ifs->bound_extents.clear();
+                const std::vector<std::string> i_args = get_pure_storage_args(*in_node);
+                for (size_t d = 0;
+                     d < i_args.size() && d < ibox.size() && d < in_node->root_bounds.size(); ++d) {
+                    if (ibox[d] >= 1 && ibox[d] < in_node->root_bounds[d].extent_est &&
+                        ibox[d] <= ctx.tuning.tactics.rvar_slice_max_bound_extent) {
+                        ifs->bound_extents.push_back(
+                            BoundExtentSpec{i_args[d], static_cast<int>(ibox[d])});
+                    }
+                }
+                retile_attached_gpu_shared(*ifs, *in_node, ctx, ibox, ps);
+            }
+            sh_used += ibytes;
+            mutated.insert(in_name);
+        }
+    }
+
+    if (staged_wraps.size() >= 2) {
+        std::sort(staged_wraps.begin(), staged_wraps.end(),
+                  [](const auto &a, const auto &b) { return a.first < b.first; });
+        const int i0 = staged_wraps[0].first;
+        const int i1 = staged_wraps[1].first;
+        auto find_wrap = [](FuncScheduleSpec &fs) -> StagingSpec * {
+            for (StagingSpec &s : fs.stagings) {
+                if (s.kind == StagingKind::WrapEdge) return &s;
+            }
+            return nullptr;
+        };
+        StagingSpec *w0 = find_wrap(cand.funcs[static_cast<size_t>(i0)]);
+        StagingSpec *w1 = find_wrap(cand.funcs[static_cast<size_t>(i1)]);
+        if (w0 && w1 && w0->bx == w1->bx && w0->by == w1->by &&
+            ((w0->vec_lanes >= 2) == (w1->vec_lanes >= 2)) &&
+            ctx.dag.nodes[static_cast<size_t>(i0)].root_bounds.size() >= 2 &&
+            ctx.dag.nodes[static_cast<size_t>(i0)].root_bounds.size() ==
+                ctx.dag.nodes[static_cast<size_t>(i1)].root_bounds.size()) {
+            w1->compute_with_peer_func = ctx.dag.nodes[static_cast<size_t>(i0)].name;
+        }
+    }
+}
+
 class TileReductionTactic final : public ScheduleTactic {
 public:
     std::string_view name() const override {
@@ -271,8 +423,7 @@ private:
         for (const DimBound &rv : sa.rvars) {
             total_points *= (std::max<int64_t>)(1, rv.extent_est);
         }
-        const int64_t stage_ops = (std::max<int64_t>)(1, sa.ops.total_alu_ops() + sa.ops.loads);
-        if (total_points < ctx.tuning.grammar.min_parallel_work_ops / stage_ops) {
+        if (total_points < ctx.tuning.grammar.min_parallel_work_ops) {
             return;
         }
         int64_t vec_dim_ext = 0;
@@ -999,141 +1150,9 @@ private:
                 apply_stage_schedules(*ps, node, ctx.trace, ctx.target, hw, CPUCandidateConfig{},
                                       eff_gcfg, gtune, &pbox);
 
-                std::string rvar_loop;
-                if (ps->stages.size() >= 2) {
-                    const SimulatedStage sim = simulate_stage_loops(node, ctx.trace, ps->stages[1]);
-                    if (sim.valid) {
-                        for (int k = static_cast<int>(sim.inner_to_outer.size()) - 1; k >= 0; --k) {
-                            if (sim.inner_to_outer[static_cast<size_t>(k)].is_rvar &&
-                                sim.inner_to_outer[static_cast<size_t>(k)].annotation == LoopAnnotation::Serial) {
-                                rvar_loop = sim.inner_to_outer[static_cast<size_t>(k)].var;
-                                break;
-                            }
-                        }
-                    }
-                }
-                uint64_t sh_used = 0;
                 std::set<std::string> mutated = {node.name, cnode->name};
-                std::vector<std::pair<int, std::vector<int64_t>>> staged_wraps;
-                if (!rvar_loop.empty()) {
-                    const auto rfp = compute_loop_footprint(node, ctx.trace, ps->stages[1], rvar_loop);
-                    if (rfp.has_value()) {
-                        for (const std::string &in_name : node.producers) {
-                            const FuncNode *in_node = ctx.dag.find_node(in_name);
-                            if (!in_node || !in_node->is_wrapper || !in_node->producers.empty()) {
-                                continue;
-                            }
-                            bool read_in_s0 = false;
-                            bool read_in_s1 = false;
-                            for (const EdgeFootprint &ef : node.incoming_edges) {
-                                if (ef.producer_name != in_name) {
-                                    continue;
-                                }
-                                if (ef.consumer_stage == 0) read_in_s0 = true;
-                                if (ef.consumer_stage == 1) read_in_s1 = true;
-                            }
-                            if (!read_in_s1 || read_in_s0) {
-                                continue;
-                            }
-                            const std::vector<int64_t> ibox = compute_exact_producer_box_extents(
-                                ctx.dag, *in_node, node, pbox, &rfp->rvar_slices);
-                            const uint64_t ibytes = compute_box_bytes(*in_node, ibox);
-                            if (ibytes == 0 || sh_used + ibytes > shared_budget) {
-                                continue;
-                            }
-                            StagingSpec vn;
-                            vn.kind = StagingKind::WrapEdge;
-                            vn.consumer_funcs = {node.name};
-                            vn.anchor_func = node.name;
-                            vn.compute_at_var = rvar_loop;
-                            vn.memory_type = MemoryType::GPUShared;
-                            const int64_t e0 = !ibox.empty() ? ibox[0] : 1;
-                            adapt_gpu_shared_in_threads(*in_node, ctx.target, hw, e0, eff_bx, eff_by,
-                                                        vn.bx, vn.by, vn.vec_lanes);
-                            vn.align_modulus = compute_coprime_stride_modulus(
-                                *in_node, ibox, /*is_gpu_shared=*/true, vn.vec_lanes, hw, gtune);
-                            vn.est_bytes = ibytes;
-                            if (wrap_stage_edge(cand, ctx.dag, in_node->topo_index, std::move(vn))) {
-                                sh_used += ibytes;
-                                mutated.insert(in_node->name);
-                                staged_wraps.emplace_back(in_node->topo_index, ibox);
-                            }
-                        }
-                        for (const std::string &in_name : node.producers) {
-                            const FuncNode *in_node = ctx.dag.find_node(in_name);
-                            if (!in_node || in_node->is_output || is_extern_func(*in_node) ||
-                                (in_node->is_wrapper && in_node->producers.empty()) ||
-                                in_node->consumers.size() != 1) {
-                                continue;
-                            }
-                            const FuncScheduleSpec *in_spec = cand.find_func(in_name);
-                            if (!in_spec || in_spec->placement != PlacementKind::ComputeRoot ||
-                                in_spec->has_lock(ScheduleLock::Placement)) {
-                                continue;
-                            }
-                            bool binds_rvar = false;
-                            for (const EdgeFootprint &ef : node.incoming_edges) {
-                                if (ef.producer_name == in_name && ef.consumer_stage == 1 &&
-                                    ef.binds_rvar_to_pure_dim) {
-                                    binds_rvar = true;
-                                    break;
-                                }
-                            }
-                            if (!binds_rvar) {
-                                continue;
-                            }
-                            const std::vector<int64_t> ibox = compute_exact_producer_box_extents(
-                                ctx.dag, *in_node, node, pbox, &rfp->rvar_slices);
-                            const uint64_t ibytes = compute_box_bytes(*in_node, ibox);
-                            if (ibytes == 0 || sh_used + ibytes > shared_budget) {
-                                continue;
-                            }
-                            if (attach_compute_at(cand, ctx.dag, in_node->topo_index, node.name,
-                                                  rvar_loop, MemoryType::GPUShared,
-                                                  /*hoist_storage=*/false)) {
-                                FuncScheduleSpec *ifs = cand.find_func(in_name);
-                                if (ifs != nullptr) {
-                                    ifs->bound_extents.clear();
-                                    const std::vector<std::string> i_args = get_pure_storage_args(*in_node);
-                                    for (size_t d = 0;
-                                         d < i_args.size() && d < ibox.size() && d < in_node->root_bounds.size();
-                                         ++d) {
-                                        if (ibox[d] >= 1 && ibox[d] < in_node->root_bounds[d].extent_est &&
-                                            ibox[d] <= ctx.tuning.tactics.rvar_slice_max_bound_extent) {
-                                            ifs->bound_extents.push_back(
-                                                BoundExtentSpec{i_args[d], static_cast<int>(ibox[d])});
-                                        }
-                                    }
-                                    retile_attached_gpu_shared(*ifs, *in_node, ctx, ibox, ps);
-                                }
-                                sh_used += ibytes;
-                                mutated.insert(in_name);
-                            }
-                        }
-                    }
-                }
-
-                if (staged_wraps.size() >= 2) {
-                    std::sort(staged_wraps.begin(), staged_wraps.end(),
-                              [](const auto &a, const auto &b) { return a.first < b.first; });
-                    const int i0 = staged_wraps[0].first;
-                    const int i1 = staged_wraps[1].first;
-                    auto find_wrap = [](FuncScheduleSpec &fs) -> StagingSpec * {
-                        for (StagingSpec &s : fs.stagings) {
-                            if (s.kind == StagingKind::WrapEdge) return &s;
-                        }
-                        return nullptr;
-                    };
-                    StagingSpec *w0 = find_wrap(cand.funcs[static_cast<size_t>(i0)]);
-                    StagingSpec *w1 = find_wrap(cand.funcs[static_cast<size_t>(i1)]);
-                    if (w0 && w1 && w0->bx == w1->bx && w0->by == w1->by &&
-                        ((w0->vec_lanes >= 2) == (w1->vec_lanes >= 2)) &&
-                        ctx.dag.nodes[static_cast<size_t>(i0)].root_bounds.size() >= 2 &&
-                        ctx.dag.nodes[static_cast<size_t>(i0)].root_bounds.size() ==
-                            ctx.dag.nodes[static_cast<size_t>(i1)].root_bounds.size()) {
-                        w1->compute_with_peer_func = ctx.dag.nodes[static_cast<size_t>(i0)].name;
-                    }
-                }
+                stage_gpu_contraction_operands_in_shared(
+                    ctx, cand, node, ps, pbox, eff_bx, eff_by, shared_budget, mutated);
 
                 emit_move(out, "TileReduction:BlockRegisterAccumulator", node.name, std::move(cand),
                           node.subgraph_id, std::move(mutated), prio,

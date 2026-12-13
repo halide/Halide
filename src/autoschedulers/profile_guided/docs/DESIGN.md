@@ -948,8 +948,8 @@ Laws** (Decision 7) constrained by exact interval/box feasibility
    `ext / ceil_mult(ext, u)`, keeping standalone CPU contractions without
    staged `RVar` producers contiguous with `2×` inner `RVar` unrolling when
    `ud * ux * uy + ud + 2 <= num_vec_regs`, and gating SME2 streaming
-   transitions on `vec_extent >= sme_lanes` and `min_parallel_work_ops`); and
-   places outer reduction tiles `ro` (`rvar_stage_chunk_size` and `2x`) in the
+   transitions on `vec_extent >= sme_lanes` and `total_points >=
+   min_parallel_work_ops`); and places outer reduction tiles `ro` (`rvar_stage_chunk_size` and `2x`) in the
    `Tile/Shared` tier above `gpu_threads` with hardware-budgeted 2D `(rx × ry)`
    per-thread register micro-tiles (`gpu_thread_local_max_bytes / elem_bytes`)
    inside.
