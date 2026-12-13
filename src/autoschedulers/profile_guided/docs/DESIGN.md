@@ -943,11 +943,13 @@ Laws** (Decision 7) constrained by exact interval/box feasibility
    hardware tiers using IR-divisor, cache/page-boundary, and 2D core-grid
    splits; picks the `SIMD`/`GPULane` axis maximizing `coalesced × broadcast`
    reuse at narrowest AST element width across both pure and associative
-   reduction update stages (commuting inside control-invariant `RVar`s, and
-   gating SME2 streaming transitions on `vec_extent >= sme_lanes` and
-   `min_parallel_work_ops`); and places outer reduction tiles `ro` in the
-   `Tile/Shared` tier above `gpu_threads` with 2D `(rx × ry)` per-thread
-   register micro-tiles inside.
+   reduction update stages (commuting inside control-invariant `RVar`s,
+   weighting CPU micro-tile selection by exact spatial overlap efficiency
+   `ext / ceil_mult(ext, u)`, and gating SME2 streaming transitions on
+   `vec_extent >= sme_lanes` and `min_parallel_work_ops`); and places outer
+   reduction tiles `ro` (`rvar_stage_chunk_size` and `2x`) in the `Tile/Shared`
+   tier above `gpu_threads` with hardware-budgeted 2D `(rx × ry)` per-thread
+   register micro-tiles (`gpu_thread_local_max_bytes / elem_bytes`) inside.
 3. **Law 3 — Constant-Folding Unrolling & Specialization**: Emits
    `.specialize(dim.min() == M).specialize(dim.extent() == E)` on small symbolic
    axes, semantics-preserving phase-parity `.specialize()` guards

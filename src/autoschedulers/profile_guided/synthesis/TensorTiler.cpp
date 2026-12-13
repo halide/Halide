@@ -748,7 +748,9 @@ bool apply_cpu_nd_channel_first_tiling(FuncScheduleSpec &spec,
 
 std::vector<CpuMicroTileShape> synthesize_cpu_register_micro_tiles(const HardwareModel &hw_model,
                                                                    const GrammarConfig &gtune,
-                                                                   int max_results) {
+                                                                   int max_results,
+                                                                   int64_t ext_x,
+                                                                   int64_t ext_y) {
     int num_regs = (std::max)(8, hw_model.raw_profile.simd.num_vector_registers);
     for (const ComputeUnitSpec &u : hw_model.caps.compute_units) {
         if (u.kind == ComputeUnitKind::NativeSIMD && u.register_count > 0) {
@@ -775,11 +777,21 @@ std::vector<CpuMicroTileShape> synthesize_cpu_register_micro_tiles(const Hardwar
                 if (uy > 1 && ux < uy) {
                     continue;
                 }
-                // Outer-product register arithmetic intensity: FMA updates per operand load.
+                // Outer-product register arithmetic intensity: FMA updates per operand load,
+                // weighted by exact spatial tile-overlap efficiency (`ext / ceil_mult(ext, u)`).
                 const double ai = static_cast<double>(acc) / static_cast<double>(uc + ux * uy);
-                // Slight tie-breaker favoring higher register utilization and wider contiguous SIMD.
                 const double util = static_cast<double>(acc) / static_cast<double>(acc_cap);
-                const double score = ai + 0.18 * util + 0.02 * static_cast<double>(uc);
+                const double eff_x =
+                    (ext_x > 0) ?
+                        static_cast<double>(ext_x) /
+                            static_cast<double>(((ext_x + ux - 1) / ux) * ux) :
+                        1.0;
+                const double eff_y =
+                    (ext_y > 0 && uy > 1) ?
+                        static_cast<double>(ext_y) /
+                            static_cast<double>(((ext_y + uy - 1) / uy) * uy) :
+                        1.0;
+                const double score = (ai + 0.18 * util + 0.02 * static_cast<double>(uc)) * eff_x * eff_y;
                 all.push_back(Scored{{uc, ux, uy}, score});
             }
         }

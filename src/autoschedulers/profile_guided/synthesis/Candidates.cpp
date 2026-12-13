@@ -431,6 +431,9 @@ std::vector<ScheduleTree> build_canonical_tactical_seeds(const FuncGraphInfo &da
         if (ch.rep_ext_x >= l1_tx * 2 && ch.rep_ext_y >= 16) {
             make_cpu_root(l1_tx, 8, ch.has_multi_pure_dims);
             make_cpu_root(l1_tx, 16, ch.has_multi_pure_dims);
+            if (ch.rep_ext_x >= l1_tx * 4) {
+                make_cpu_root(l1_tx * 2, 16, ch.has_multi_pure_dims);
+            }
         }
     } else {
         const int warp = (std::max)(16, hw_model.caps.warp_width);

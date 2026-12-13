@@ -36,7 +36,9 @@ struct GpuRegisterTileShape {
 // to `uc * ux * uy + uc + 2 <= register_count` and `uc * ux * uy <= cap * register_count`.
 std::vector<CpuMicroTileShape> synthesize_cpu_register_micro_tiles(const HardwareModel &hw_model,
                                                                    const GrammarConfig &gtune,
-                                                                   int max_results = 7);
+                                                                   int max_results = 7,
+                                                                   int64_t ext_x = 0,
+                                                                   int64_t ext_y = 0);
 
 // Closed-form register-file solver for GPU per-thread coarsening tiles `(cx, cy)`: ranks
 // power-of-two tiles maximizing `(cx * cy) / (cx + cy)` within `max_dim` and `max_accumulators`.

@@ -507,8 +507,13 @@ private:
                     !gtune.enable_reuse_matrix_axis) {
                     continue;
                 }
+                const int64_t ext_x =
+                    node.root_bounds.size() >= 2 ? node.root_bounds[1].extent_est : 0;
+                const int64_t ext_y =
+                    node.root_bounds.size() >= 3 ? node.root_bounds[2].extent_est : 0;
                 const auto shapes = synthesize_cpu_register_micro_tiles(
-                    ctx.hw_model, gtune, ctx.tuning.tactics.accumulator_blocking_max_cpu_shapes);
+                    ctx.hw_model, gtune, ctx.tuning.tactics.accumulator_blocking_max_cpu_shapes,
+                    ext_x, ext_y);
                 const std::vector<std::string> pargs = get_pure_storage_args(node);
                 std::vector<std::string> reuse_order;
                 if (node.preferred_reuse_lane_dim > 0 &&
@@ -921,7 +926,8 @@ private:
                 continue;
             }
 
-            const auto try_config = [&](int bx, int by, int cx, int cy, bool prefer_reuse) {
+            const auto try_config = [&](int bx, int by, int cx, int cy, bool prefer_reuse,
+                                        int rchunk_override = 0) {
                 ScheduleTree cand = base_tree;
                 GPUCandidateConfig gcfg;
                 gcfg.bx = bx;
@@ -930,7 +936,7 @@ private:
                 gcfg.coarsen_y = cy;
                 gcfg.prefer_reuse_axis = prefer_reuse;
                 gcfg.stage_rvar_in_shared = true;
-                gcfg.rvar_chunk = gtune.rvar_stage_chunk_size;
+                gcfg.rvar_chunk = rchunk_override > 0 ? rchunk_override : gtune.rvar_stage_chunk_size;
                 gcfg.lattice_level = DominanceLatticeLevel::OuterTileComputeAt;
 
                 FuncScheduleSpec *cs = cand.find_func(cnode->name);
@@ -1142,8 +1148,11 @@ private:
             const int max_rdim = (std::max)(2, gtune.max_register_tile_dim);
             const int reg_cap = max_live_ssa_unroll(
                 node, 1, hw, /*is_gpu=*/true, gtune.register_accum_utilization_cap);
+            const int elem_bytes = (std::max)(1, node.bytes_per_point);
+            const int reg_budget_acc = static_cast<int>(thread_reg_cap / static_cast<uint64_t>(elem_bytes));
+            const int max_acc = (std::max)(4, (std::max)(reg_cap * 2, reg_budget_acc));
             const auto shapes = synthesize_gpu_register_tiles(
-                max_rdim, (std::max)(4, reg_cap * 2), /*max_results=*/2);
+                max_rdim, max_acc, /*max_results=*/4);
 
             if (node.root_bounds.size() >= 3 && node.preferred_reuse_lane_dim >= 0 &&
                 gtune.enable_reuse_matrix_axis) {
@@ -1153,8 +1162,12 @@ private:
             }
             const int bx = (std::min)(warp, 16);
             const int by = (std::max)(4, (std::min)(8, ctx.hw_model.caps.max_gpu_workgroup_threads / bx));
+            const int base_rchunk = (std::max)(4, gtune.rvar_stage_chunk_size);
             for (const GpuRegisterTileShape &rt : shapes) {
-                try_config(bx, by, rt.cx, rt.cy, /*prefer_reuse=*/false);
+                try_config(bx, by, rt.cx, rt.cy, /*prefer_reuse=*/false, base_rchunk);
+                if (rt.cx * rt.cy >= 16 && rt.cx * rt.cy <= 32) {
+                    try_config(bx, by, rt.cx, rt.cy, /*prefer_reuse=*/false, base_rchunk * 2);
+                }
             }
         }
     }
