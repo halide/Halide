@@ -136,7 +136,7 @@
     "specialize_min_speedup": 1.03,
     "small_dag_screen_cap": 12,
     "screen_cap": 8,
-    "isolated_candidates_per_subgraph": 6,
+    "isolated_candidates_per_subgraph": 8,
     "max_isolated_subgraphs": 5,
     "crossover_ranks": 4,
     "max_crossovers": 6,

@@ -311,7 +311,7 @@ struct SearchConfig {
     double specialize_min_speedup = 1.03;
     int small_dag_screen_cap = 12;
     int screen_cap = 8;
-    int isolated_candidates_per_subgraph = 6;
+    int isolated_candidates_per_subgraph = 8;
     int max_isolated_subgraphs = 5;
     int crossover_ranks = 4;
     int max_crossovers = 6;

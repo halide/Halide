@@ -58,27 +58,27 @@ columns are from different code revisions (named in the header) and different
 machines, so compare within a column. The Ryzen column is the ratio of median
 times; the others are medians of per-round paired speedups.
 
-| App                        | M5 Max CPU (§5.32) | M5 Max Metal (§5.32) | Ryzen 5950X CPU (§5.18) | RTX 3070 Ti CUDA (§5.11) |
+| App                        | M5 Max CPU (§5.33) | M5 Max Metal (§5.32) | Ryzen 5950X CPU (§5.18) | RTX 3070 Ti CUDA (§5.11) |
 | :------------------------- | -----------------: | -------------------: | ----------------------: | -----------------------: |
-| `bgu`                      |              1.13x |                1.86x |                   1.23x |                    1.03x |
+| `bgu`                      |              1.23x |                1.86x |                   1.23x |                    1.03x |
 | `bilateral_grid`           |              1.06x |                1.15x |                   0.56x |                    1.25x |
-| `camera_pipe`              |              0.84x |                0.34x |                   0.36x |                    0.71x |
-| `compositing`              |              0.98x |                2.73x |                   1.03x |                    3.28x |
-| `conv_layer`               |              0.96x |                6.64x |                   0.83x |                    0.79x |
+| `camera_pipe`              |              0.83x |                0.34x |                   0.36x |                    0.71x |
+| `compositing`              |              0.96x |                2.73x |                   1.03x |                    3.28x |
+| `conv_layer`               |              0.95x |                6.64x |                   0.83x |                    0.79x |
 | `cuda_mat_mul`             |                  — |                0.96x |                       — |                    0.82x |
-| `depthwise_separable_conv` |              0.88x |                8.98x |                   0.33x |                    0.37x |
-| `harris`                   |              0.98x |                0.97x |                   0.82x |                    0.91x |
-| `hist`                     |              1.10x |                1.73x |                   1.25x |                    0.97x |
-| `iir_blur`                 |              1.63x |                7.04x |                   1.11x |                    1.56x |
-| `interpolate`              |              0.84x |                1.62x |                   0.80x |                    0.41x |
-| `lens_blur`                |              0.92x |                0.99x |                   0.37x |                    0.53x |
-| `local_laplacian`          |              1.01x |                1.26x |                   1.04x |                    0.93x |
-| `max_filter`               |              5.64x |                1.45x |                   1.60x |                    0.84x |
-| `nl_means`                 |              0.92x |                0.97x |                   0.96x |                    0.49x |
-| `simple_blur`              |              1.72x |                    — |                   1.25x |                        — |
-| `stencil_chain`            |              0.90x |                0.96x |                   0.89x |                    0.94x |
-| `unsharp`                  |              0.98x |                1.03x |                   0.93x |                    0.85x |
-| **GeoMean**                |         **1.138x** |           **1.626x** |              **0.825x** |               **0.850x** |
+| `depthwise_separable_conv` |              0.93x |                8.98x |                   0.33x |                    0.37x |
+| `harris`                   |              1.03x |                0.97x |                   0.82x |                    0.91x |
+| `hist`                     |              1.14x |                1.73x |                   1.25x |                    0.97x |
+| `iir_blur`                 |              1.62x |                7.04x |                   1.11x |                    1.56x |
+| `interpolate`              |              0.83x |                1.62x |                   0.80x |                    0.41x |
+| `lens_blur`                |              0.99x |                0.99x |                   0.37x |                    0.53x |
+| `local_laplacian`          |              1.00x |                1.26x |                   1.04x |                    0.93x |
+| `max_filter`               |              5.72x |                1.45x |                   1.60x |                    0.84x |
+| `nl_means`                 |              0.90x |                0.97x |                   0.96x |                    0.49x |
+| `simple_blur`              |              1.64x |                    — |                   1.25x |                        — |
+| `stencil_chain`            |              1.09x |                0.96x |                   0.89x |                    0.94x |
+| `unsharp`                  |              0.97x |                1.03x |                   0.93x |                    0.85x |
+| **GeoMean**                |         **1.162x** |           **1.626x** |              **0.825x** |               **0.850x** |
 
 On the Ryzen at `57d0c93de`, PGAS is 2.05x faster than `Mullapudi2016` (15/17
 wins), 9.2x faster than `Li2018` (15/15) and 1.15x faster than `Adams2019`
@@ -1379,5 +1379,42 @@ Key structural cleanups in the same pass:
     `13.048 ms` (**5.64x**).
   - Verified 9/9 `ctest -L profile_guided` (102/102 unit tests, 206/206
     round-trip schedules, 70/70 golden snapshots).
+
+### 5.33 Wave 11: Exact Core-Grid Chunked Chains, `InwardFusion` Stack Promotion & Size-Aware Isolated Screening
+
+- **Modular CPU & search improvements**:
+  - `tactics/FuseSubgraph.cpp`: Extracted `choose_balanced_tile_grid(target_tasks, w, h, min_tile_x)`
+    to factor `p_cores` and `2 * p_cores` into exact 2D task grids minimizing
+    perimeter halo (`gx / w + gy / h`) inside `propose_chunked_stencil_chain`
+    (e.g. `3x6 = 18` tasks on 18-core M5 Max instead of `5x4 = 20`, eliminating
+    the 16-core idle tail wave). Flipped `stencil_chain` CPU from `0.90x`
+    (`5.195 ms`) to **`1.09x` win (`4.401 ms` vs `4.824 ms`, +18% faster)**.
+  - `tactics/PlaceFunc.cpp`: Promoted `PlaceFunc:InwardFusion` targets whose
+    shrunk footprint fits `MemoryTierId::CPUStack` directly to
+    `MemoryType::Stack` (`hoist_storage = false`) instead of leaving small
+    nested buffers heap-allocated (`depthwise_separable_conv` CPU `0.88x →
+    0.93x`, `0.173 → 0.161 ms`).
+  - `Config.h`, `configs/default_config.json`, `search/Search.cpp`: Raised
+    `isolated_candidates_per_subgraph` from `6` to `8` for small subgraphs
+    (`func_indices.size() <= iso_k_cap`) while keeping larger subgraphs capped
+    at `6` (or `4` on `large_dag`) so fast-compiling subgraphs screen more
+    diverse archetypes in parallel without stealing Phase 4 budget from large
+    subgraphs (`lens_blur` CPU `0.92x → 0.99x`, `1.279 → 1.191 ms`).
+- **Full 17-app Apple M5 Max CPU results (25 s budget, 4 ABBA rounds, interface facts off)**:
+  - **CPU (new all-time high)**: **1.162x** vs manual (up from **1.150x** in
+    Wave 9 / **1.138x** in Wave 10; **8/17 wins**, **15/17 `>= 0.90x`**, worst-case
+    tail **`0.826x`**). Highlights: `stencil_chain` `4.401 ms` (**1.09x**, up
+    from `0.90x`), `lens_blur` `1.191 ms` (`0.99x`, up from `0.92x`), `hist`
+    `0.451 ms` (**1.14x**), `harris` `0.435 ms` (**1.03x**),
+    `depthwise_separable_conv` `0.161 ms` (`0.93x`, up from `0.88x`), `bgu`
+    `4.300 ms` (**1.23x**), `bilateral_grid` `1.456 ms` (**1.06x**),
+    `local_laplacian` `4.025 ms` (**1.00x**), `iir_blur` `1.345 ms` (**1.62x**),
+    `simple_blur` `0.395 ms` (**1.64x**), `max_filter` `13.049 ms` (**5.72x**).
+  - **Metal spot-check** (`bgu`, `interpolate`, `lens_blur`, `local_laplacian`):
+    zero regressions (`local_laplacian` improved to **1.29x**, `1.031 ms`;
+    `bgu 1.83x`, `interpolate 1.61x`, `lens_blur 0.550 ms`).
+  - Verified 9/9 `ctest -L profile_guided` (102/102 unit tests, 206/206
+    round-trip schedules, 70/70 golden snapshots, 0 golden diffs).
+
 
 

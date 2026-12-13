@@ -1018,10 +1018,12 @@ construction:
   constrained dimensions use `GuardWithIf`.
 - **Zero Per-Tile Heap Allocations**: Any `compute_at` / `store_at` producer
   nested inside a `parallel` loop either fits constant bounds in
-  `MemoryType::Stack` ($\\le 12;\\text{KB}$) or emits `.hoist_storage()` to
-  hoist allocation outside the parallel task loop, paired with `.fold_storage()`
-  for monotonic sliding windows and `.align_storage()` to vector/cache-line
-  multiples.
+  `MemoryType::Stack` ($\\le 12;\\text{KB}$, including `PlaceFunc:InwardFusion`
+  moves whose shrunk inner-loop footprint fits `CPUStack`) or emits
+  `.hoist_storage()` to hoist allocation outside the parallel task loop, paired
+  with `.fold_storage()` for monotonic sliding windows, exact core-count
+  factorized 2D chunk grids (`choose_balanced_tile_grid`) on deep CPU stencil
+  chains, and `.align_storage()` to vector/cache-line multiples.
 - **GPU Unified Dispatch & Portable Workgroup Legality**: GPU `compute_root()`
   kernels emit `.never_partition_all()`, bind `d^\*` and constant-extent inner
   loops inside `(tx, ty)` `GPUThread` loops (keeping uniform per-channel loops

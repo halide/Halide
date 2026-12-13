@@ -715,8 +715,10 @@ std::vector<int> screen_isolated_subgraphs(const SearchInputs &in,
         const size_t iso_k_cap =
             static_cast<size_t>((std::max)(1, in.options.tuning.search.isolated_candidates_per_subgraph));
         size_t k_cap = (std::min)(iso_k_cap, pool.size());
-        if (large_dag) {
-            k_cap = (std::min)(k_cap, size_t{4});
+        if (in.subgraphs[static_cast<size_t>(s)].func_indices.size() > iso_k_cap) {
+            const size_t large_sg_cap =
+                large_dag ? (std::max)(size_t{4}, iso_k_cap / 2) : (std::max)(size_t{4}, (iso_k_cap * 3) / 4);
+            k_cap = (std::min)(k_cap, large_sg_cap);
         }
         const std::vector<ScheduleTree> sg_batch(pool.begin(), pool.begin() + static_cast<ptrdiff_t>(k_cap));
         const std::vector<CandidateRunResult> sg_res =

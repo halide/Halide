@@ -443,9 +443,25 @@ void propose_inward_fusion(const TacticalContext &ctx,
                                                               orig->compute_at_func, orig->store_at_var,
                                                               deeper_var, fold_d, fold_f);
                             } else {
+                                MemoryType target_mem = orig->memory_type;
+                                bool target_hoist = orig->hoist_storage;
+                                if (!is_gpu && target_mem != MemoryType::Stack &&
+                                    target_mem != MemoryType::Register) {
+                                    if (const FuncNode *cnode = ctx.dag.find_node(orig->compute_at_func)) {
+                                        if (const auto dfp = compute_loop_footprint(*cnode, ctx.trace, cst, deeper_var)) {
+                                            const std::vector<int64_t> dbox =
+                                                compute_exact_producer_box_extents(ctx.dag, node, *cnode, dfp->pure_box);
+                                            const uint64_t dbytes = compute_box_bytes(node, dbox);
+                                            if (dbytes > 0 && dbytes <= tier_budget_bytes(ctx, MemoryTierId::CPUStack)) {
+                                                target_mem = MemoryType::Stack;
+                                                target_hoist = false;
+                                            }
+                                        }
+                                    }
+                                }
                                 applied = attach_compute_at(cand, ctx.dag, node.topo_index,
                                                             orig->compute_at_func, deeper_var,
-                                                            orig->memory_type, orig->hoist_storage);
+                                                            target_mem, target_hoist);
                             }
                             if (applied) {
                                 emit_local_move(out, "PlaceFunc:InwardFusion", node.name, std::move(cand),

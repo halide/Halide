@@ -837,6 +837,35 @@ bool has_outer_x_tile_split(const FuncNode &node, const FuncScheduleSpec *spec) 
     return x_splits >= 2;
 }
 
+// Factors `target_tasks` into a `(gx, gy)` 2D tile grid minimizing perimeter-to-area halo
+// `(gx / w + gy / h)` while matching `target_tasks` exactly when composite so all cores stay busy.
+std::pair<int, int> choose_balanced_tile_grid(int target_tasks, int64_t w, int64_t h, int64_t min_tile_x) {
+    const int n = (std::max)(1, target_tasks);
+    int best_gx = 1;
+    int best_gy = n;
+    double best_score = 1e30;
+    const double dw = static_cast<double>((std::max<int64_t>)(1, w));
+    const double dh = static_cast<double>((std::max<int64_t>)(1, h));
+    for (int gx = 1; gx * gx <= n; ++gx) {
+        if ((n % gx) != 0) {
+            continue;
+        }
+        const int gy = n / gx;
+        for (const auto &[cx, cy] : std::array<std::pair<int, int>, 2>{{{gx, gy}, {gy, gx}}}) {
+            if (cx > 1 && w / cx < min_tile_x) {
+                continue;
+            }
+            const double score = static_cast<double>(cx) / dw + static_cast<double>(cy) / dh;
+            if (score < best_score) {
+                best_score = score;
+                best_gx = cx;
+                best_gy = cy;
+            }
+        }
+    }
+    return {best_gx, best_gy};
+}
+
 // Detects deep linear 2D stencil chains (length >= 8, e.g. `stencil_chain`) on CPU and
 // partitions them into L2-resident sliding-window chunks of `K` stages separated by `ComputeRoot`
 // checkpoints tiled into coarse 2D tiles matching the physical core count so halo warm-up
@@ -944,123 +973,130 @@ void propose_chunked_stencil_chain(const TacticalContext &ctx,
     const int p_cores = (std::max)(4, hw.core_topology.performance_cores > 0 ?
                                           hw.core_topology.performance_cores :
                                           hw.core_topology.effective_threads());
-    int gx = 2;
-    while (gx * gx < p_cores && gx < 8) {
-        ++gx;
+    const FuncNode &sink_node = ctx.dag.nodes[static_cast<size_t>(chain.back())];
+    const int64_t sink_w = sink_node.root_bounds[0].extent_est;
+    const int64_t sink_h = sink_node.root_bounds[1].extent_est;
+    const int64_t min_tile_x = static_cast<int64_t>((std::max)(4, natural_vector_lanes(sink_node, hw))) * 8;
+    std::vector<std::pair<int, int>> grid_shapes;
+    grid_shapes.push_back(choose_balanced_tile_grid(p_cores, sink_w, sink_h, min_tile_x));
+    const auto double_grid = choose_balanced_tile_grid(p_cores * 2, sink_w, sink_h, min_tile_x);
+    if (double_grid != grid_shapes.front()) {
+        grid_shapes.push_back(double_grid);
     }
-    const int gy = (std::max)(2, (p_cores + gx - 1) / gx);
     const uint64_t l2_budget = tier_budget_bytes(ctx, MemoryTierId::L2);
     const double prio = ctx.tuning.tactics.local_rewrite_priority;
-    const std::string &sink_name = ctx.dag.nodes[static_cast<size_t>(chain.back())].name;
+    const std::string &sink_name = sink_node.name;
 
-    for (int chunk_size : {11, 8, 6}) {
-        if (chunk_size >= static_cast<int>(chain.size())) {
-            continue;
-        }
-        ScheduleTree cand = base_tree;
-        std::set<std::string> mutated;
-        if (inline_tail_idx >= 0) {
-            const FuncNode &tn = ctx.dag.nodes[static_cast<size_t>(inline_tail_idx)];
-            if (inline_func(cand, ctx.dag, inline_tail_idx)) {
-                mutated.insert(tn.name);
+    for (const auto &[gx, gy] : grid_shapes) {
+        for (int chunk_size : {11, 8, 6}) {
+            if (chunk_size >= static_cast<int>(chain.size())) {
+                continue;
             }
-        }
-        if (boundary_wrap_idx >= 0) {
-            const FuncNode &bn = ctx.dag.nodes[static_cast<size_t>(boundary_wrap_idx)];
-            if (inline_func(cand, ctx.dag, boundary_wrap_idx)) {
-                mutated.insert(bn.name);
-            }
-        }
-
-        bool valid_plan = true;
-        for (int j = static_cast<int>(chain.size()) - 1; j >= 0 && valid_plan; j -= chunk_size) {
-            const int head_idx = chain[static_cast<size_t>(j)];
-            const FuncNode &hnode = ctx.dag.nodes[static_cast<size_t>(head_idx)];
-            FuncScheduleSpec *hspec = cand.find_func(hnode.name);
-            if (!hspec || hspec->has_lock(ScheduleLock::Placement) ||
-                hspec->has_lock(ScheduleLock::Stages)) {
-                valid_plan = false;
-                break;
-            }
-            clear_placement_anchors(*hspec);
-            const int vec = (std::max)(4, natural_vector_lanes(hnode, hw));
-            const int64_t w = hnode.root_bounds[0].extent_est;
-            const int64_t h = hnode.root_bounds[1].extent_est;
-            const int raw_tx = static_cast<int>((w + gx - 1) / gx);
-            const int tx = (std::max)(vec * 2, ((raw_tx + vec - 1) / vec) * vec);
-            const int ty = (std::max)(64, static_cast<int>((h + gy - 1) / gy));
-            const std::string &hx = hnode.root_bounds[0].var;
-            const std::string &hy = hnode.root_bounds[1].var;
-
-            StageScheduleSpec hst;
-            hst.stage_index = 0;
-            hst.splits.push_back({hx, "pg_ch_xo", "pg_ch_xt", tx, TailStrategy::ShiftInwards, false});
-            hst.splits.push_back({"pg_ch_xt", "pg_ch_xti", "pg_ch_xi", vec,
-                                  hnode.round_up_safe ? TailStrategy::RoundUp : TailStrategy::ShiftInwards,
-                                  false});
-            hst.splits.push_back({hy, "pg_ch_yo", "pg_ch_yi", ty, TailStrategy::ShiftInwards, false});
-            hst.fuses.push_back({"pg_ch_xo", "pg_ch_yo", "pg_ch_par"});
-            hst.reorder_vars = {"pg_ch_xi", "pg_ch_xti", "pg_ch_yi", "pg_ch_par"};
-            hst.bindings.push_back({"pg_ch_xi", LoopAnnotation::Vectorize, false});
-            hst.bindings.push_back({"pg_ch_par", LoopAnnotation::Parallel, false});
-            if (!tile_and_order_stage(cand, ctx.dag, head_idx, std::move(hst))) {
-                valid_plan = false;
-                break;
-            }
-            set_func_never_partition(cand, head_idx, true);
-            if (FuncScheduleSpec *hfs = cand.find_func(hnode.name)) {
-                hfs->tile_x = tx;
-                hfs->tile_y = ty;
-            }
-            mutated.insert(hnode.name);
-
-            const int lo = (std::max)(0, j - chunk_size + 1);
-            uint64_t chunk_l2_bytes = 0;
-            for (int i = j - 1; i >= lo; --i) {
-                const int p_idx = chain[static_cast<size_t>(i)];
-                const FuncNode &pnode = ctx.dag.nodes[static_cast<size_t>(p_idx)];
-                const int64_t span_y = (std::max<int64_t>)(2, max_outgoing_stencil_span(ctx.dag, pnode, 1));
-                int fold_f = 2;
-                while (fold_f < span_y + 1 && fold_f < ctx.tuning.tactics.max_sliding_fold) {
-                    fold_f *= 2;
+            ScheduleTree cand = base_tree;
+            std::set<std::string> mutated;
+            if (inline_tail_idx >= 0) {
+                const FuncNode &tn = ctx.dag.nodes[static_cast<size_t>(inline_tail_idx)];
+                if (inline_func(cand, ctx.dag, inline_tail_idx)) {
+                    mutated.insert(tn.name);
                 }
-                const uint64_t est_ring =
-                    static_cast<uint64_t>(tx + static_cast<int>(span_y) * (j - i)) *
-                    static_cast<uint64_t>(fold_f) *
-                    static_cast<uint64_t>((std::max)(1, pnode.bytes_per_point));
-                if (chunk_l2_bytes + est_ring > l2_budget * 2) {
+            }
+            if (boundary_wrap_idx >= 0) {
+                const FuncNode &bn = ctx.dag.nodes[static_cast<size_t>(boundary_wrap_idx)];
+                if (inline_func(cand, ctx.dag, boundary_wrap_idx)) {
+                    mutated.insert(bn.name);
+                }
+            }
+
+            bool valid_plan = true;
+            for (int j = static_cast<int>(chain.size()) - 1; j >= 0 && valid_plan; j -= chunk_size) {
+                const int head_idx = chain[static_cast<size_t>(j)];
+                const FuncNode &hnode = ctx.dag.nodes[static_cast<size_t>(head_idx)];
+                FuncScheduleSpec *hspec = cand.find_func(hnode.name);
+                if (!hspec || hspec->has_lock(ScheduleLock::Placement) ||
+                    hspec->has_lock(ScheduleLock::Stages)) {
                     valid_plan = false;
                     break;
                 }
-                if (!attach_sliding_ring(cand, ctx.dag, p_idx, hnode.name, "pg_ch_par", "pg_ch_yi",
-                                         std::string{}, /*fold_factor=*/0)) {
+                clear_placement_anchors(*hspec);
+                const int vec = (std::max)(4, natural_vector_lanes(hnode, hw));
+                const int64_t w = hnode.root_bounds[0].extent_est;
+                const int64_t h = hnode.root_bounds[1].extent_est;
+                const int raw_tx = static_cast<int>((w + gx - 1) / gx);
+                const int tx = (std::max)(vec * 2, ((raw_tx + vec - 1) / vec) * vec);
+                const int ty = (std::max)(64, static_cast<int>((h + gy - 1) / gy));
+                const std::string &hx = hnode.root_bounds[0].var;
+                const std::string &hy = hnode.root_bounds[1].var;
+
+                StageScheduleSpec hst;
+                hst.stage_index = 0;
+                hst.splits.push_back({hx, "pg_ch_xo", "pg_ch_xt", tx, TailStrategy::ShiftInwards, false});
+                hst.splits.push_back({"pg_ch_xt", "pg_ch_xti", "pg_ch_xi", vec,
+                                      hnode.round_up_safe ? TailStrategy::RoundUp : TailStrategy::ShiftInwards,
+                                      false});
+                hst.splits.push_back({hy, "pg_ch_yo", "pg_ch_yi", ty, TailStrategy::ShiftInwards, false});
+                hst.fuses.push_back({"pg_ch_xo", "pg_ch_yo", "pg_ch_par"});
+                hst.reorder_vars = {"pg_ch_xi", "pg_ch_xti", "pg_ch_yi", "pg_ch_par"};
+                hst.bindings.push_back({"pg_ch_xi", LoopAnnotation::Vectorize, false});
+                hst.bindings.push_back({"pg_ch_par", LoopAnnotation::Parallel, false});
+                if (!tile_and_order_stage(cand, ctx.dag, head_idx, std::move(hst))) {
                     valid_plan = false;
                     break;
                 }
-                const int p_vec = (std::max)(4, natural_vector_lanes(pnode, hw));
-                StageScheduleSpec pst;
-                pst.stage_index = 0;
-                pst.splits.push_back({pnode.root_bounds[0].var, "pg_chp_xo", "pg_chp_xi", p_vec,
-                                      TailStrategy::ShiftInwards, false});
-                pst.reorder_vars = {"pg_chp_xi", "pg_chp_xo", pnode.root_bounds[1].var};
-                pst.bindings.push_back({"pg_chp_xi", LoopAnnotation::Vectorize, false});
-                if (!tile_and_order_stage(cand, ctx.dag, p_idx, std::move(pst))) {
-                    valid_plan = false;
-                    break;
+                set_func_never_partition(cand, head_idx, true);
+                if (FuncScheduleSpec *hfs = cand.find_func(hnode.name)) {
+                    hfs->tile_x = tx;
+                    hfs->tile_y = ty;
                 }
-                set_func_never_partition(cand, p_idx, true);
-                chunk_l2_bytes += est_ring;
-                mutated.insert(pnode.name);
+                mutated.insert(hnode.name);
+
+                const int lo = (std::max)(0, j - chunk_size + 1);
+                uint64_t chunk_l2_bytes = 0;
+                for (int i = j - 1; i >= lo; --i) {
+                    const int p_idx = chain[static_cast<size_t>(i)];
+                    const FuncNode &pnode = ctx.dag.nodes[static_cast<size_t>(p_idx)];
+                    const int64_t span_y = (std::max<int64_t>)(2, max_outgoing_stencil_span(ctx.dag, pnode, 1));
+                    int fold_f = 2;
+                    while (fold_f < span_y + 1 && fold_f < ctx.tuning.tactics.max_sliding_fold) {
+                        fold_f *= 2;
+                    }
+                    const uint64_t est_ring =
+                        static_cast<uint64_t>(tx + static_cast<int>(span_y) * (j - i)) *
+                        static_cast<uint64_t>(fold_f) *
+                        static_cast<uint64_t>((std::max)(1, pnode.bytes_per_point));
+                    if (chunk_l2_bytes + est_ring > l2_budget * 2) {
+                        valid_plan = false;
+                        break;
+                    }
+                    if (!attach_sliding_ring(cand, ctx.dag, p_idx, hnode.name, "pg_ch_par", "pg_ch_yi",
+                                             std::string{}, /*fold_factor=*/0)) {
+                        valid_plan = false;
+                        break;
+                    }
+                    const int p_vec = (std::max)(4, natural_vector_lanes(pnode, hw));
+                    StageScheduleSpec pst;
+                    pst.stage_index = 0;
+                    pst.splits.push_back({pnode.root_bounds[0].var, "pg_chp_xo", "pg_chp_xi", p_vec,
+                                          TailStrategy::ShiftInwards, false});
+                    pst.reorder_vars = {"pg_chp_xi", "pg_chp_xo", pnode.root_bounds[1].var};
+                    pst.bindings.push_back({"pg_chp_xi", LoopAnnotation::Vectorize, false});
+                    if (!tile_and_order_stage(cand, ctx.dag, p_idx, std::move(pst))) {
+                        valid_plan = false;
+                        break;
+                    }
+                    set_func_never_partition(cand, p_idx, true);
+                    chunk_l2_bytes += est_ring;
+                    mutated.insert(pnode.name);
+                }
             }
-        }
-        if (valid_plan && !mutated.empty() && cand.structural_hash() != base_tree.structural_hash()) {
-            emit_move(out, "FuseSubgraph:ChunkedChain", sink_name, std::move(cand), sg.id,
-                      std::move(mutated), prio,
-                      "partitioned " + std::to_string(chain.size()) +
-                          "-stage 2D stencil chain into " + std::to_string(chunk_size) +
-                          "-stage L2 sliding-window chunks over " + std::to_string(gx) + "x" +
-                          std::to_string(gy) + " coarse parallel tiles",
-                      ScheduleLock::Placement | ScheduleLock::Storage | ScheduleLock::Stages);
+            if (valid_plan && !mutated.empty() && cand.structural_hash() != base_tree.structural_hash()) {
+                emit_move(out, "FuseSubgraph:ChunkedChain", sink_name, std::move(cand), sg.id,
+                          std::move(mutated), prio,
+                          "partitioned " + std::to_string(chain.size()) +
+                              "-stage 2D stencil chain into " + std::to_string(chunk_size) +
+                              "-stage L2 sliding-window chunks over " + std::to_string(gx) + "x" +
+                              std::to_string(gy) + " coarse parallel tiles",
+                          ScheduleLock::Placement | ScheduleLock::Storage | ScheduleLock::Stages);
+            }
         }
     }
 }
