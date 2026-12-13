@@ -238,6 +238,219 @@ void propose_edge_operand_staging(const TacticalContext &ctx,
     }
 }
 
+// Stages `pnode` (and recursively its private single-consumer upstream cone) inside the serial
+// `rvar_loop` of consumer `cnode` when the sliced footprint fits `tier_budget`.
+bool emit_rvar_slice_for_loop(const TacticalContext &ctx,
+                              const ScheduleTree &base_tree,
+                              const FuncNode &pnode,
+                              const FuncScheduleSpec &pspec,
+                              const FuncNode &cnode,
+                              const FuncScheduleSpec &cspec,
+                              const StageScheduleSpec &cst,
+                              const std::string &rvar_loop,
+                              bool is_raw_wrapper,
+                              bool direct_rvar_edge,
+                              uint64_t stack_budget,
+                              uint64_t tier_budget,
+                              double prio,
+                              std::vector<ScheduleMove> &out) {
+    const bool is_gpu = ctx.hw_model.caps.is_gpu;
+    if (!is_raw_wrapper && pspec.placement == PlacementKind::ComputeAt &&
+        pspec.compute_at_func == cnode.name && pspec.compute_at_var == rvar_loop) {
+        return false;
+    }
+
+    const auto lfp = compute_loop_footprint(cnode, ctx.trace, cst, rvar_loop);
+    if (!lfp.has_value()) {
+        return false;
+    }
+    std::vector<int64_t> c_box = lfp->pure_box;
+    if (cspec.placement == PlacementKind::ComputeAt && !cspec.bound_extents.empty()) {
+        for (size_t d = 0; d < cnode.root_bounds.size() && d < c_box.size(); ++d) {
+            for (const BoundExtentSpec &be : cspec.bound_extents) {
+                if (be.dim_var == cnode.root_bounds[d].var && be.extent >= 1) {
+                    c_box[d] = (std::min)(c_box[d], static_cast<int64_t>(be.extent));
+                    break;
+                }
+            }
+        }
+    }
+    const std::vector<int64_t> pbox = compute_exact_producer_box_extents(
+        ctx.dag, pnode, cnode, c_box, &lfp->rvar_slices);
+    const uint64_t slice_bytes = compute_box_bytes(pnode, pbox);
+    if (slice_bytes == 0 || slice_bytes > tier_budget) {
+        return false;
+    }
+    if (!direct_rvar_edge) {
+        const uint64_t full_bytes = compute_box_bytes(
+            pnode, compute_exact_producer_box_extents(ctx.dag, pnode, cnode, c_box));
+        if (slice_bytes >= full_bytes) {
+            return false;
+        }
+    }
+
+    const MemoryType mem = is_gpu ?
+                               MemoryType::GPUShared :
+                               (slice_bytes <= stack_budget ? MemoryType::Stack : MemoryType::Auto);
+    ScheduleTree cand = base_tree;
+    if (is_raw_wrapper) {
+        if (!is_gpu && slice_bytes > stack_budget) {
+            return false;
+        }
+        StagingSpec wrap = build_edge_staging_spec(
+            ctx, pnode, pspec.placement, cnode, cspec, {cnode.name}, rvar_loop,
+            pbox, slice_bytes, mem);
+        const bool is_async = (wrap.memory_type == MemoryType::GPUSharedAsync);
+        if (wrap_stage_edge(cand, ctx.dag, pnode.topo_index, std::move(wrap))) {
+            emit_move(out, "StageOperand:RVarSlice", pnode.name, std::move(cand),
+                      cnode.subgraph_id, {pnode.name, cnode.name}, prio,
+                      "staged " + format_bytes(static_cast<double>(slice_bytes)) +
+                          " RVar input panel in " +
+                          (is_async ? std::string("GPUSharedAsync") :
+                           is_gpu   ? std::string("GPUShared") :
+                                      std::string("Stack")) +
+                          " at " + cnode.name + "." + rvar_loop,
+                      ScheduleLock::Placement | ScheduleLock::Storage);
+            return true;
+        }
+        return false;
+    }
+
+    if (!attach_compute_at(cand, ctx.dag, pnode.topo_index, cnode.name, rvar_loop,
+                           mem, /*hoist_storage=*/false)) {
+        return false;
+    }
+    FuncScheduleSpec *fs = cand.find_func(pnode.name);
+    if (fs != nullptr) {
+        fs->bound_extents.clear();
+        const std::vector<std::string> p_args = get_pure_storage_args(pnode);
+        for (size_t d = 0; d < p_args.size() && d < pbox.size() && d < pnode.root_bounds.size(); ++d) {
+            if (pbox[d] >= 1 && pbox[d] < pnode.root_bounds[d].extent_est &&
+                pbox[d] <= ctx.tuning.tactics.rvar_slice_max_bound_extent) {
+                fs->bound_extents.push_back(BoundExtentSpec{p_args[d], static_cast<int>(pbox[d])});
+            }
+        }
+        if (is_gpu) {
+            retile_attached_gpu_shared(*fs, pnode, ctx, pbox, &cspec);
+        } else {
+            retile_attached(*fs, pnode, ctx, DominanceLatticeLevel::OuterTileComputeAt, &pbox);
+        }
+    }
+    emit_move(out, "StageOperand:RVarSlice", pnode.name, cand,
+              cnode.subgraph_id, {pnode.name, cnode.name}, prio,
+              "fused RVar-bound producer (" + format_bytes(static_cast<double>(slice_bytes)) +
+                  " slice) at " + cnode.name + "." + rvar_loop + " in " +
+                  (is_gpu ? std::string("GPUShared") : std::string("Stack")),
+              ScheduleLock::Placement | ScheduleLock::Storage | ScheduleLock::Stages);
+
+    // Coupled RVar Cone Fusion: recursively pull private single-consumer upstream producers
+    // of `pnode` (e.g. `input_bounded -> depthwise_convolved`, or `d -> blur_d_y -> blur_d` in
+    // `nl_means`) into `(cnode, rvar_loop)` when the live slice fits `tier_budget`.
+    ScheduleTree cone_cand = cand;
+    uint64_t cone_bytes = slice_bytes;
+    std::set<std::string> cone_mutated = {pnode.name, cnode.name};
+    struct ConeWorkItem {
+        int idx;
+        std::vector<int64_t> box;
+        uint64_t materialized_bytes;
+    };
+    std::vector<ConeWorkItem> worklist = {{pnode.topo_index, pbox, slice_bytes}};
+    std::set<int> visited = {pnode.topo_index};
+    bool added_upstream = false;
+    int materialized_upstream_count = 0;
+    while (!worklist.empty()) {
+        const ConeWorkItem cur = worklist.back();
+        worklist.pop_back();
+        const FuncNode &cur_n = ctx.dag.nodes[static_cast<size_t>(cur.idx)];
+        for (const std::string &up_name : cur_n.producers) {
+            const FuncNode *up_n = ctx.dag.find_node(up_name);
+            if (!up_n || up_n->is_output || is_extern_func(*up_n) ||
+                (up_n->is_wrapper && up_n->producers.empty()) ||
+                up_n->consumers.size() != 1 || !visited.insert(up_n->topo_index).second) {
+                continue;
+            }
+            const FuncScheduleSpec *up_spec = cone_cand.find_func(up_name);
+            if (!up_spec || up_spec->has_lock(ScheduleLock::Placement)) {
+                continue;
+            }
+            const std::vector<int64_t> up_box =
+                compute_exact_producer_box_extents(ctx.dag, *up_n, cur_n, cur.box);
+            if (is_zero_alu_alias(ctx.dag, *up_n) && can_inline_func(*up_n)) {
+                if (up_spec->placement != PlacementKind::ComputeInline) {
+                    if (inline_func(cone_cand, ctx.dag, up_n->topo_index)) {
+                        cone_mutated.insert(up_name);
+                        added_upstream = true;
+                    }
+                }
+                worklist.push_back({up_n->topo_index, up_box, cur.materialized_bytes});
+                continue;
+            }
+            if (up_spec->placement == PlacementKind::ComputeInline) {
+                const int64_t up_area =
+                    max_outgoing_stencil_span(ctx.dag, *up_n, 0) *
+                    max_outgoing_stencil_span(ctx.dag, *up_n, 1) *
+                    max_outgoing_stencil_span(ctx.dag, *up_n, 2);
+                const bool stage_inlined_boundary =
+                    !is_gpu &&
+                    (up_n->has_boundary_clamp_select ||
+                     up_area >= ctx.tuning.tactics.multi_consumer_stencil_min_area) &&
+                    !up_n->producers.empty();
+                if (!stage_inlined_boundary) {
+                    worklist.push_back({up_n->topo_index, up_box, cur.materialized_bytes});
+                    continue;
+                }
+            } else if (up_spec->placement != PlacementKind::ComputeRoot) {
+                continue;
+            }
+            const uint64_t up_bytes = compute_box_bytes(*up_n, up_box);
+            const bool fits_tier =
+                (up_bytes > 0) &&
+                (is_gpu ? (cur.materialized_bytes + up_bytes <= tier_budget) :
+                          (cone_bytes + up_bytes <= tier_budget));
+            if (!fits_tier) {
+                continue;
+            }
+            const MemoryType up_mem =
+                is_gpu ? MemoryType::GPUShared :
+                         (up_bytes <= stack_budget ? MemoryType::Stack : MemoryType::Auto);
+            if (attach_compute_at(cone_cand, ctx.dag, up_n->topo_index, cnode.name, rvar_loop,
+                                  up_mem, /*hoist_storage=*/false)) {
+                if (FuncScheduleSpec *ufs = cone_cand.find_func(up_name)) {
+                    if (is_gpu) {
+                        retile_attached_gpu_shared(*ufs, *up_n, ctx, up_box, &cspec);
+                    } else {
+                        retile_attached(*ufs, *up_n, ctx, DominanceLatticeLevel::OuterTileComputeAt, &up_box);
+                    }
+                }
+                cone_bytes = is_gpu ? (std::max)(cone_bytes, cur.materialized_bytes + up_bytes) :
+                                      (cone_bytes + up_bytes);
+                cone_mutated.insert(up_name);
+                added_upstream = true;
+                ++materialized_upstream_count;
+                if (is_gpu && materialized_upstream_count == 1) {
+                    emit_move(out, "StageOperand:CoupledRVarCone", pnode.name, cone_cand,
+                              cnode.subgraph_id, cone_mutated, prio,
+                              "fused immediate coupled RVar producer (" +
+                                  format_bytes(static_cast<double>(cone_bytes)) + " slice) at " +
+                                  cnode.name + "." + rvar_loop + " in GPUShared",
+                              ScheduleLock::Placement | ScheduleLock::Storage | ScheduleLock::Stages);
+                }
+                worklist.push_back({up_n->topo_index, up_box, up_bytes});
+            }
+        }
+    }
+    if (added_upstream) {
+        emit_move(out, "StageOperand:CoupledRVarCone", pnode.name, std::move(cone_cand),
+                  cnode.subgraph_id, std::move(cone_mutated), prio,
+                  "fused coupled RVar producer cone (" +
+                      format_bytes(static_cast<double>(cone_bytes)) + " total slice) at " +
+                      cnode.name + "." + rvar_loop + " in " +
+                      (is_gpu ? std::string("GPUShared") : std::string("Stack")),
+                  ScheduleLock::Placement | ScheduleLock::Storage | ScheduleLock::Stages);
+    }
+    return true;
+}
+
 void propose_rvar_slice_staging(const TacticalContext &ctx,
                                 const ScheduleTree &base_tree,
                                 std::vector<ScheduleMove> &out) {
@@ -318,213 +531,37 @@ void propose_rvar_slice_staging(const TacticalContext &ctx,
             continue;
         }
 
-        std::string rvar_loop;
+        // Try both outermost and innermost distinct serial `RVar` loops: attaching at an inner
+        // `RVar` (e.g. `s_dom.x` inside `s_dom.y` on 2D patch reductions like `nl_means`) slices
+        // both `(dx, dy)` to extent 1 so the entire multi-stage upstream cone fits in `GPUShared`.
+        std::vector<std::string> candidate_rvars;
         for (int k = static_cast<int>(sim.inner_to_outer.size()) - 1; k >= 0; --k) {
             const SimulatedLoop &sl = sim.inner_to_outer[static_cast<size_t>(k)];
             if (sl.is_rvar && sl.annotation == LoopAnnotation::Serial) {
-                rvar_loop = sl.var;
+                candidate_rvars.push_back(sl.var);
                 break;
             }
         }
-        if (rvar_loop.empty()) {
-            continue;
-        }
-        if (!is_raw_wrapper && pspec->placement == PlacementKind::ComputeAt &&
-            pspec->compute_at_func == cnode->name && pspec->compute_at_var == rvar_loop) {
-            continue;
-        }
-
-        const auto lfp = compute_loop_footprint(*cnode, ctx.trace, *cst, rvar_loop);
-        if (!lfp.has_value()) {
-            continue;
-        }
-        std::vector<int64_t> c_box = lfp->pure_box;
-        if (cspec->placement == PlacementKind::ComputeAt && !cspec->bound_extents.empty()) {
-            for (size_t d = 0; d < cnode->root_bounds.size() && d < c_box.size(); ++d) {
-                for (const BoundExtentSpec &be : cspec->bound_extents) {
-                    if (be.dim_var == cnode->root_bounds[d].var && be.extent >= 1) {
-                        c_box[d] = (std::min)(c_box[d], static_cast<int64_t>(be.extent));
-                        break;
+        if (is_gpu) {
+            for (size_t k = 0; k < sim.inner_to_outer.size(); ++k) {
+                const SimulatedLoop &sl = sim.inner_to_outer[k];
+                if (sl.is_rvar && sl.annotation == LoopAnnotation::Serial) {
+                    if (candidate_rvars.empty() || candidate_rvars.front() != sl.var) {
+                        candidate_rvars.push_back(sl.var);
                     }
+                    break;
                 }
             }
         }
-        const std::vector<int64_t> pbox = compute_exact_producer_box_extents(
-            ctx.dag, pnode, *cnode, c_box, &lfp->rvar_slices);
-        const uint64_t slice_bytes = compute_box_bytes(pnode, pbox);
-        if (slice_bytes == 0 || slice_bytes > tier_budget) {
-            continue;
-        }
-        if (!direct_rvar_edge) {
-            const uint64_t full_bytes = compute_box_bytes(
-                pnode, compute_exact_producer_box_extents(ctx.dag, pnode, *cnode, c_box));
-            if (slice_bytes >= full_bytes) {
-                continue;
+        bool any_emitted = false;
+        for (const std::string &rvar_loop : candidate_rvars) {
+            if (emit_rvar_slice_for_loop(ctx, base_tree, pnode, *pspec, *cnode, *cspec, *cst,
+                                         rvar_loop, is_raw_wrapper, direct_rvar_edge,
+                                         stack_budget, tier_budget, prio, out)) {
+                any_emitted = true;
             }
         }
-
-        const MemoryType mem = is_gpu ?
-                                   MemoryType::GPUShared :
-                                   (slice_bytes <= stack_budget ? MemoryType::Stack : MemoryType::Auto);
-        ScheduleTree cand = base_tree;
-        if (is_raw_wrapper) {
-            if (!is_gpu && slice_bytes > stack_budget) {
-                continue;
-            }
-            StagingSpec wrap = build_edge_staging_spec(
-                ctx, pnode, pspec->placement, *cnode, *cspec, {cnode->name}, rvar_loop,
-                pbox, slice_bytes, mem);
-            const bool is_async = (wrap.memory_type == MemoryType::GPUSharedAsync);
-            if (wrap_stage_edge(cand, ctx.dag, pnode.topo_index, std::move(wrap))) {
-                emit_move(out, "StageOperand:RVarSlice", pnode.name, std::move(cand),
-                          cnode->subgraph_id, {pnode.name, cnode->name}, prio,
-                          "staged " + format_bytes(static_cast<double>(slice_bytes)) +
-                              " RVar input panel in " +
-                              (is_async ? std::string("GPUSharedAsync") :
-                               is_gpu   ? std::string("GPUShared") :
-                                          std::string("Stack")) +
-                              " at " + cnode->name + "." + rvar_loop,
-                          ScheduleLock::Placement | ScheduleLock::Storage);
-                ++emitted;
-            }
-        } else if (attach_compute_at(cand, ctx.dag, pnode.topo_index, cnode->name, rvar_loop,
-                                     mem, /*hoist_storage=*/false)) {
-            FuncScheduleSpec *fs = cand.find_func(pnode.name);
-            if (fs != nullptr) {
-                fs->bound_extents.clear();
-                const std::vector<std::string> p_args = get_pure_storage_args(pnode);
-                for (size_t d = 0; d < p_args.size() && d < pbox.size() && d < pnode.root_bounds.size(); ++d) {
-                    if (pbox[d] >= 1 && pbox[d] < pnode.root_bounds[d].extent_est &&
-                        pbox[d] <= ctx.tuning.tactics.rvar_slice_max_bound_extent) {
-                        fs->bound_extents.push_back(BoundExtentSpec{p_args[d], static_cast<int>(pbox[d])});
-                    }
-                }
-                if (is_gpu) {
-                    retile_attached_gpu_shared(*fs, pnode, ctx, pbox, cspec);
-                } else {
-                    retile_attached(*fs, pnode, ctx, DominanceLatticeLevel::OuterTileComputeAt, &pbox);
-                }
-            }
-            emit_move(out, "StageOperand:RVarSlice", pnode.name, cand,
-                      cnode->subgraph_id, {pnode.name, cnode->name}, prio,
-                      "fused RVar-bound producer (" + format_bytes(static_cast<double>(slice_bytes)) +
-                          " slice) at " + cnode->name + "." + rvar_loop + " in " +
-                          (is_gpu ? std::string("GPUShared") : std::string("Stack")),
-                      ScheduleLock::Placement | ScheduleLock::Storage | ScheduleLock::Stages);
-
-            // Coupled RVar Cone Fusion: recursively pull private single-consumer upstream
-            // producers of `pnode` (e.g. `input_bounded -> depthwise_convolved`, or
-            // `d -> blur_d_y -> blur_d` in `nl_means`) into `(cnode, rvar_loop)` when the
-            // live slice fits `tier_budget`. Zero-ALU identity aliases (e.g. Halide's `sum(...)`
-            // pure wrappers `blur_d_y`, `d$1`) are inlined at zero shared-memory cost so the
-            // entire linear chain shares sequential liveness slots inside `GPUShared`.
-            ScheduleTree cone_cand = cand;
-            uint64_t cone_bytes = slice_bytes;
-            std::set<std::string> cone_mutated = {pnode.name, cnode->name};
-            struct ConeWorkItem {
-                int idx;
-                std::vector<int64_t> box;
-                uint64_t materialized_bytes;
-            };
-            std::vector<ConeWorkItem> worklist = {{pnode.topo_index, pbox, slice_bytes}};
-            std::set<int> visited = {pnode.topo_index};
-            bool added_upstream = false;
-            int materialized_upstream_count = 0;
-            while (!worklist.empty()) {
-                const ConeWorkItem cur = worklist.back();
-                worklist.pop_back();
-                const FuncNode &cur_n = ctx.dag.nodes[static_cast<size_t>(cur.idx)];
-                for (const std::string &up_name : cur_n.producers) {
-                    const FuncNode *up_n = ctx.dag.find_node(up_name);
-                    if (!up_n || up_n->is_output || is_extern_func(*up_n) ||
-                        (up_n->is_wrapper && up_n->producers.empty()) ||
-                        up_n->consumers.size() != 1 || !visited.insert(up_n->topo_index).second) {
-                        continue;
-                    }
-                    const FuncScheduleSpec *up_spec = cone_cand.find_func(up_name);
-                    if (!up_spec || up_spec->has_lock(ScheduleLock::Placement)) {
-                        continue;
-                    }
-                    const std::vector<int64_t> up_box =
-                        compute_exact_producer_box_extents(ctx.dag, *up_n, cur_n, cur.box);
-                    if (is_zero_alu_alias(ctx.dag, *up_n) && can_inline_func(*up_n)) {
-                        if (up_spec->placement != PlacementKind::ComputeInline) {
-                            if (inline_func(cone_cand, ctx.dag, up_n->topo_index)) {
-                                cone_mutated.insert(up_name);
-                                added_upstream = true;
-                            }
-                        }
-                        worklist.push_back({up_n->topo_index, up_box, cur.materialized_bytes});
-                        continue;
-                    }
-                    if (up_spec->placement == PlacementKind::ComputeInline) {
-                        const int64_t up_area =
-                            max_outgoing_stencil_span(ctx.dag, *up_n, 0) *
-                            max_outgoing_stencil_span(ctx.dag, *up_n, 1) *
-                            max_outgoing_stencil_span(ctx.dag, *up_n, 2);
-                        const bool stage_inlined_boundary =
-                            !is_gpu &&
-                            (up_n->has_boundary_clamp_select ||
-                             up_area >= ctx.tuning.tactics.multi_consumer_stencil_min_area) &&
-                            !up_n->producers.empty();
-                        if (!stage_inlined_boundary) {
-                            // Keep cheap inlined intermediates (e.g. `blur_d` in `nl_means`)
-                            // inlined while continuing traversal to their materialized producers.
-                            worklist.push_back({up_n->topo_index, up_box, cur.materialized_bytes});
-                            continue;
-                        }
-                    } else if (up_spec->placement != PlacementKind::ComputeRoot) {
-                        continue;
-                    }
-                    const uint64_t up_bytes = compute_box_bytes(*up_n, up_box);
-                    // On a linear single-consumer GPUShared chain, only the producer and its
-                    // immediate materialized consumer are simultaneously live (`StorageFolding` /
-                    // shared-memory overlay reuses dead buffers).
-                    const bool fits_tier =
-                        (up_bytes > 0) &&
-                        (is_gpu ? (cur.materialized_bytes + up_bytes <= tier_budget) :
-                                  (cone_bytes + up_bytes <= tier_budget));
-                    if (!fits_tier) {
-                        continue;
-                    }
-                    const MemoryType up_mem =
-                        is_gpu ? MemoryType::GPUShared :
-                                 (up_bytes <= stack_budget ? MemoryType::Stack : MemoryType::Auto);
-                    if (attach_compute_at(cone_cand, ctx.dag, up_n->topo_index, cnode->name, rvar_loop,
-                                          up_mem, /*hoist_storage=*/false)) {
-                        if (FuncScheduleSpec *ufs = cone_cand.find_func(up_name)) {
-                            if (is_gpu) {
-                                retile_attached_gpu_shared(*ufs, *up_n, ctx, up_box, cspec);
-                            } else {
-                                retile_attached(*ufs, *up_n, ctx, DominanceLatticeLevel::OuterTileComputeAt, &up_box);
-                            }
-                        }
-                        cone_bytes = is_gpu ? (std::max)(cone_bytes, cur.materialized_bytes + up_bytes) :
-                                              (cone_bytes + up_bytes);
-                        cone_mutated.insert(up_name);
-                        added_upstream = true;
-                        ++materialized_upstream_count;
-                        if (is_gpu && materialized_upstream_count == 1) {
-                            emit_move(out, "StageOperand:CoupledRVarCone", pnode.name, cone_cand,
-                                      cnode->subgraph_id, cone_mutated, prio,
-                                      "fused immediate coupled RVar producer (" +
-                                          format_bytes(static_cast<double>(cone_bytes)) + " slice) at " +
-                                          cnode->name + "." + rvar_loop + " in GPUShared",
-                                      ScheduleLock::Placement | ScheduleLock::Storage | ScheduleLock::Stages);
-                        }
-                        worklist.push_back({up_n->topo_index, up_box, up_bytes});
-                    }
-                }
-            }
-            if (added_upstream) {
-                emit_move(out, "StageOperand:CoupledRVarCone", pnode.name, std::move(cone_cand),
-                          cnode->subgraph_id, std::move(cone_mutated), prio,
-                          "fused coupled RVar producer cone (" +
-                              format_bytes(static_cast<double>(cone_bytes)) + " total slice) at " +
-                              cnode->name + "." + rvar_loop + " in " +
-                              (is_gpu ? std::string("GPUShared") : std::string("Stack")),
-                          ScheduleLock::Placement | ScheduleLock::Storage | ScheduleLock::Stages);
-            }
+        if (any_emitted) {
             ++emitted;
         }
     }

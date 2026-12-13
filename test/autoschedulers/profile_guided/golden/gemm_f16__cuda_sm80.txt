@@ -281,7 +281,7 @@ raw[101] hash=0xaf7adb9aa90c80f3 {block=6 inline=2 root=2 thread=6 unroll=3 wrap
 raw[102] hash=0x19d24ebb39913430 {block=6 inline=2 root=2 thread=6 unroll=3 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=1.032e+04
 raw[103] hash=0xfa29a844dcdc4d5a {block=6 inline=2 root=2 thread=6 unroll=3 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=1.029e+04
 ranked=24 unique=104 feasible=104 soft_fallback=0
-archetypes=[gpu_local_fused+cp_async,gpu_local_fused+sh_in,gpu_local_fused+cp_async+reg2d,gpu_local_fused+sh_in+reg2d,gpu_shared_hub_fused+cp_async,gpu_shared_hub_fused,gpu_shared_hub_fused+reg8,gpu_local_fused+atomic+cp_async,gpu_local_fused,gpu_local_fused+atomic,gpu_local_fused+reg8,gpu_multi_kernel_sh_in+cp_async,gpu_multi_kernel,gpu_local_fused+sh_in,gpu_local_fused+sh_in+reg2d,gpu_local_fused+sh_in+reg2d,gpu_shared_hub_fused+cp_async,gpu_shared_hub_fused+cp_async,gpu_shared_hub_fused+cp_async,gpu_shared_hub_fused+cp_async,gpu_shared_hub_fused+cp_async,gpu_shared_hub_fused+cp_async,gpu_shared_hub_fused+cp_async,gpu_local_fused+atomic+cp_async]
+archetypes=[gpu_local_fused+cp_async,gpu_local_fused+sh_in,gpu_local_fused+cp_async+reg2d,gpu_local_fused+sh_in+reg2d,gpu_shared_hub_fused+cp_async,gpu_shared_hub_fused,gpu_shared_hub_fused+reg8,gpu_local_fused+atomic+cp_async,gpu_local_fused,gpu_local_fused+atomic,gpu_local_fused+reg8,gpu_multi_kernel_inline+cp_async,gpu_multi_kernel_inline+cp_async+reg2d,gpu_multi_kernel_sh_in+cp_async,gpu_multi_kernel_inline+cp_async+reg8,gpu_multi_kernel_inline+reg8,gpu_multi_kernel_inline,gpu_multi_kernel_inline+reg2d,gpu_local_fused+sh_in,gpu_local_fused+sh_in+reg2d,gpu_local_fused+sh_in+reg2d,gpu_shared_hub_fused+cp_async,gpu_shared_hub_fused+cp_async,gpu_shared_hub_fused+cp_async]
 ranked[0] hash=0xcf25c6c2f45a3e34 {at=1 block=2 bound=2 inline=2 mem_Register=1 root=1 thread=6 unroll=4 wrap_edge=2} roofline_ns=5248
 ranked[1] hash=0x6519d3f9987aa7ea {at=1 block=2 bound=2 fdir1=1 inline=2 max_regs=1 mem_Register=1 root=1 thread=6 unroll=4 wrap_edge=2} roofline_ns=5264
 ranked[2] hash=0xe681557b08acdcf4 {at=1 block=2 bound=2 inline=2 mem_Register=1 root=1 thread=6 unroll=4 wrap_edge=2} roofline_ns=5277
@@ -293,19 +293,19 @@ ranked[7] hash=0x7157c5e383713c8d {at=1 atomic=1 block=2 inline=2 mem_Tile=1 roo
 ranked[8] hash=0x18d6efd67d0b3b62 {at=1 block=2 bound=2 inline=2 mem_Register=1 root=1 thread=2 unroll=4} roofline_ns=7962
 ranked[9] hash=0x119501e82fb883df {at=1 atomic=1 block=2 fdir1=1 inline=2 max_regs=1 mem_Tile=1 root=1 thread=1 vec=7} roofline_ns=7929
 ranked[10] hash=0x3fffb25e3ae3d562 {at=1 block=2 bound=2 inline=2 mem_Register=1 root=1 thread=2 unroll=4} roofline_ns=8049
-ranked[11] hash=0x0cd1e5192a9c9c64 {block=6 inline=2 root=2 thread=6 wrap_edge=2} roofline_ns=1.038e+04
-ranked[12] hash=0x04b7558f538659d7 {block=6 inline=2 root=2 thread=6 unroll=3 wrap_edge=1} roofline_ns=1.029e+04
-ranked[13] hash=0x72cfe7465ffa8b8a {at=1 block=2 bound=2 inline=2 mem_Register=1 root=1 thread=6 unroll=4 wrap_edge=2} roofline_ns=5264
-ranked[14] hash=0x7025e3366ad9479a {at=1 block=2 bound=2 fdir1=1 inline=2 max_regs=1 mem_Register=1 root=1 thread=6 unroll=4 wrap_edge=2} roofline_ns=5293
-ranked[15] hash=0xbb9e73f0b6e4885a {at=1 block=2 bound=2 fdir1=1 inline=2 max_regs=1 mem_Register=1 root=1 thread=6 unroll=4 wrap_edge=2} roofline_ns=5293
-ranked[16] hash=0x7d6668df3bd8dd37 {at=1 block=2 inline=2 mem_GPUShared=1 root=1 thread=6 unroll=1 wrap_edge=1} roofline_ns=5300
-ranked[17] hash=0x86e695e1cb05146e {at=1 block=2 inline=2 mem_GPUShared=1 root=1 thread=6 unroll=1 wrap_edge=1} roofline_ns=5300
-ranked[18] hash=0xab212005f7659279 {at=1 block=2 inline=2 mem_GPUShared=1 root=1 thread=6 unroll=1 wrap_edge=1} roofline_ns=5300
-ranked[19] hash=0x22161223bb0bf218 {at=1 block=2 inline=2 mem_GPUShared=1 root=1 thread=6 wrap_edge=1} roofline_ns=5499
-ranked[20] hash=0x9414d6d9472e4099 {at=1 block=2 inline=2 mem_GPUShared=1 root=1 thread=6 wrap_edge=1} roofline_ns=5499
-ranked[21] hash=0xde56635b3edfdb4e {at=1 block=2 inline=2 mem_GPUShared=1 root=1 thread=6 wrap_edge=1} roofline_ns=5499
-ranked[22] hash=0xf750e2a78ba1c603 {at=1 block=2 inline=2 mem_GPUShared=1 root=1 thread=6 wrap_edge=1} roofline_ns=5499
-ranked[23] hash=0x9b181f85b6519c55 {at=1 atomic=1 block=2 inline=2 mem_Tile=1 root=1 thread=1 vec=7 wrap_edge=1} roofline_ns=6101
+ranked[11] hash=0x04b7558f538659d7 {block=6 inline=2 root=2 thread=6 unroll=3 wrap_edge=1} roofline_ns=1.029e+04
+ranked[12] hash=0x19d24ebb39913430 {block=6 inline=2 root=2 thread=6 unroll=3 wrap_edge=1} roofline_ns=1.032e+04
+ranked[13] hash=0x0cd1e5192a9c9c64 {block=6 inline=2 root=2 thread=6 wrap_edge=2} roofline_ns=1.038e+04
+ranked[14] hash=0x01a38821ffd1c571 {block=6 inline=2 root=2 thread=6 unroll=1 wrap_edge=1} roofline_ns=1.04e+04
+ranked[15] hash=0x1a42f3a489c1bca4 {block=6 inline=2 root=2 thread=6 unroll=4} roofline_ns=1.059e+04
+ranked[16] hash=0x0cb2818c9e1ace8c {block=6 fdir1=1 inline=2 max_regs=1 root=2 thread=6 unroll=3} roofline_ns=1.074e+04
+ranked[17] hash=0x06d6938644f8eea2 {block=6 fdir1=1 inline=2 max_regs=1 root=2 thread=6 unroll=4} roofline_ns=1.077e+04
+ranked[18] hash=0x72cfe7465ffa8b8a {at=1 block=2 bound=2 inline=2 mem_Register=1 root=1 thread=6 unroll=4 wrap_edge=2} roofline_ns=5264
+ranked[19] hash=0x7025e3366ad9479a {at=1 block=2 bound=2 fdir1=1 inline=2 max_regs=1 mem_Register=1 root=1 thread=6 unroll=4 wrap_edge=2} roofline_ns=5293
+ranked[20] hash=0xbb9e73f0b6e4885a {at=1 block=2 bound=2 fdir1=1 inline=2 max_regs=1 mem_Register=1 root=1 thread=6 unroll=4 wrap_edge=2} roofline_ns=5293
+ranked[21] hash=0x7d6668df3bd8dd37 {at=1 block=2 inline=2 mem_GPUShared=1 root=1 thread=6 unroll=1 wrap_edge=1} roofline_ns=5300
+ranked[22] hash=0x86e695e1cb05146e {at=1 block=2 inline=2 mem_GPUShared=1 root=1 thread=6 unroll=1 wrap_edge=1} roofline_ns=5300
+ranked[23] hash=0xab212005f7659279 {at=1 block=2 inline=2 mem_GPUShared=1 root=1 thread=6 unroll=1 wrap_edge=1} roofline_ns=5300
 roofline_winner_ns=5248
 == roofline_winner hash=0xcf25c6c2f45a3e34 {at=1 block=2 bound=2 inline=2 mem_Register=1 root=1 thread=6 unroll=4 wrap_edge=2} ==
 (void)target;

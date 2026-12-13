@@ -187,10 +187,15 @@ std::string classify_base_coarse_archetype(const SubgraphPlacementSummary &s,
     if (is_gpu) {
         if (s.num_internal_root > 0) {
             if (s.num_gpu_shared >= ptune.multi_kernel_shared_min_buffers) {
-                return "gpu_multi_kernel_shared";
+                return (s.num_gpu_shared > s.num_internal_root) ?
+                           "gpu_multi_kernel_deep_shared" :
+                           "gpu_multi_kernel_shared";
             }
             if (s.num_shared_in >= ptune.multi_kernel_shared_min_buffers) {
                 return s.has_reg_in ? "gpu_multi_kernel_reg_in" : "gpu_multi_kernel_sh_in";
+            }
+            if (s.num_inline > s.num_internal_root) {
+                return "gpu_multi_kernel_inline";
             }
             return "gpu_multi_kernel";
         }

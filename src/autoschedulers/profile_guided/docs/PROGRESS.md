@@ -38,7 +38,7 @@ ______________________________________________________________________
   per-module files in `units/`), `test_units_host_perf`, `test_fuzz`,
   `test_end_to_end`, `test_gpu`, `test_golden` (analysis, candidates, ranking,
   seeding and tactic snapshots for 14 fixtures on 5 fixed targets = 70
-  snapshots), `test_schedule_roundtrip` (197 emitted `.schedule.h` headers, 0
+  snapshots), `test_schedule_roundtrip` (203 emitted `.schedule.h` headers, 0
   known-failing), `demo_rungen`, `roundtrip_rungen`, and the Python `test_py`.
 - **Code cleanup** (Section 2): golden snapshots and all emitted headers are
   byte-identical, and A/B sweeps against the pre-cleanup plugin show performance
@@ -58,27 +58,27 @@ columns are from different code revisions (named in the header) and different
 machines, so compare within a column. The Ryzen column is the ratio of median
 times; the others are medians of per-round paired speedups.
 
-| App                        | M5 Max CPU (§5.28) | M5 Max Metal (§5.28) | Ryzen 5950X CPU (§5.18) | RTX 3070 Ti CUDA (§5.11) |
+| App                        | M5 Max CPU (§5.28) | M5 Max Metal (§5.29) | Ryzen 5950X CPU (§5.18) | RTX 3070 Ti CUDA (§5.11) |
 | :------------------------- | -----------------: | -------------------: | ----------------------: | -----------------------: |
-| `bgu`                      |              1.16x |                1.91x |                   1.23x |                    1.03x |
-| `bilateral_grid`           |              1.04x |                1.03x |                   0.56x |                    1.25x |
-| `camera_pipe`              |              0.78x |                0.36x |                   0.36x |                    0.71x |
-| `compositing`              |              0.88x |                3.07x |                   1.03x |                    3.28x |
-| `conv_layer`               |              0.97x |                6.22x |                   0.83x |                    0.79x |
-| `cuda_mat_mul`             |                  — |                0.93x |                       — |                    0.82x |
-| `depthwise_separable_conv` |              0.97x |                9.31x |                   0.33x |                    0.37x |
-| `harris`                   |              1.02x |                0.95x |                   0.82x |                    0.91x |
-| `hist`                     |              1.07x |                2.08x |                   1.25x |                    0.97x |
-| `iir_blur`                 |              1.61x |                7.33x |                   1.11x |                    1.56x |
-| `interpolate`              |              0.84x |                1.63x |                   0.80x |                    0.41x |
-| `lens_blur`                |              0.91x |                1.12x |                   0.37x |                    0.53x |
-| `local_laplacian`          |              1.04x |                0.79x |                   1.04x |                    0.93x |
-| `max_filter`               |              5.63x |                1.38x |                   1.60x |                    0.84x |
-| `nl_means`                 |              0.97x |                0.61x |                   0.96x |                    0.49x |
+| `bgu`                      |              1.16x |                1.88x |                   1.23x |                    1.03x |
+| `bilateral_grid`           |              1.04x |                1.12x |                   0.56x |                    1.25x |
+| `camera_pipe`              |              0.78x |                0.32x |                   0.36x |                    0.71x |
+| `compositing`              |              0.88x |                2.78x |                   1.03x |                    3.28x |
+| `conv_layer`               |              0.97x |                6.17x |                   0.83x |                    0.79x |
+| `cuda_mat_mul`             |                  — |                0.96x |                       — |                    0.82x |
+| `depthwise_separable_conv` |              0.97x |                8.84x |                   0.33x |                    0.37x |
+| `harris`                   |              1.02x |                0.81x |                   0.82x |                    0.91x |
+| `hist`                     |              1.07x |                2.21x |                   1.25x |                    0.97x |
+| `iir_blur`                 |              1.61x |                7.12x |                   1.11x |                    1.56x |
+| `interpolate`              |              0.84x |                1.59x |                   0.80x |                    0.41x |
+| `lens_blur`                |              0.91x |                0.93x |                   0.37x |                    0.53x |
+| `local_laplacian`          |              1.04x |                1.29x |                   1.04x |                    0.93x |
+| `max_filter`               |              5.63x |                1.49x |                   1.60x |                    0.84x |
+| `nl_means`                 |              0.97x |                0.97x |                   0.96x |                    0.49x |
 | `simple_blur`              |              1.51x |                    — |                   1.25x |                        — |
-| `stencil_chain`            |              0.94x |                0.99x |                   0.89x |                    0.94x |
-| `unsharp`                  |              0.97x |                1.08x |                   0.93x |                    0.85x |
-| **GeoMean**                |         **1.132x** |           **1.572x** |              **0.825x** |               **0.850x** |
+| `stencil_chain`            |              0.94x |                0.98x |                   0.89x |                    0.94x |
+| `unsharp`                  |              0.97x |                1.06x |                   0.93x |                    0.85x |
+| **GeoMean**                |         **1.132x** |           **1.617x** |              **0.825x** |               **0.850x** |
 
 On the Ryzen at `57d0c93de`, PGAS is 2.05x faster than `Mullapudi2016` (15/17
 wins), 9.2x faster than `Li2018` (15/15) and 1.15x faster than `Adams2019`
@@ -1204,4 +1204,37 @@ Key structural cleanups in the same pass:
     `conv_layer` `1.459 ms` (6.22x manual), `stencil_chain` `1.304 ms` (0.99x
     manual), `harris` `0.320 ms` (0.95x manual).
   - Verified 9/9 `ctest -L profile_guided` (102/102 unit tests, 197/197
+    round-trip schedules, 70/70 golden snapshots).
+
+### 5.29 Wave 7: Inner-`RVar` GPU Cone Fusion & Multi-Kernel GPU Diversity Archetypes (CPU 1.132x, Metal 1.617x)
+
+- **Modularity & GPU coupled-`RVar` cone fusion (`nl_means` Metal 0.97x manual, 1.81x vs `888722eed`)**:
+  - `tactics/StageOperand.cpp`: Extracted `emit_rvar_slice_for_loop` from
+    `propose_rvar_slice_staging` and, on GPU, enumerated both the outermost and
+    innermost distinct serial `RVar` loops on the consumer update stage (e.g.
+    both `s_dom.y` and `s_dom.x` on 2D patch reductions like `nl_means`).
+    Slicing at the inner `RVar` shrinks multi-dimensional `GPUShared` cones by
+    the outer `RVar` extent so deep reduction chains fit inside threadgroup
+    memory without DRAM spills.
+- **Multi-kernel GPU archetype diversity (`local_laplacian` Metal 1.29x manual, `max_filter` Metal 1.49x manual)**:
+  - `pruner/Pruner.cpp`: Split GPU multi-kernel diversity classification
+    (`num_internal_root > 0`) into `"gpu_multi_kernel_deep_shared"`
+    (`num_gpu_shared > num_internal_root`), `"gpu_multi_kernel_shared"`,
+    `"gpu_multi_kernel_inline"` (`num_inline > num_internal_root`), and
+    `"gpu_multi_kernel"`. Prevents unfused `AllRoot` candidates from evicting
+    fused-inline schedules (`local_laplacian` subgraph 0, eliminating `f29`
+    60 MB + `f58` 15 MB + `f57` 7.5 MB DRAM traffic) and deep `GPUShared` cones
+    (`nl_means` `sum`/`sum_1` in `GPUShared`, eliminating `1.48 GB` DRAM
+    traffic).
+- **Full 17-app Apple M5 Max Metal results (25 s budget, 4 ABBA rounds, interface facts off)**:
+  - **Metal**: **1.617x** vs manual (up from **1.572x** in §5.28; 11/17 wins;
+    16/17 apps `>= 0.81x` manual), **1.436x** paired vs `888722eed`.
+    Highlights: `local_laplacian` `1.034 ms` (**1.29x manual**, 2.65x vs
+    `888722eed`), `nl_means` `14.130 ms` (**0.97x manual**, 1.81x vs
+    `888722eed`), `max_filter` `4.991 ms` (**1.49x manual**, 1.55x),
+    `interpolate` `0.423 ms` (**1.59x manual**, 2.52x), `stencil_chain`
+    `1.369 ms` (0.98x manual, 1.63x), `cuda_mat_mul` `0.497 ms` (0.96x manual).
+  - **CPU**: Unchanged (**1.132x** vs manual, **1.319x** vs `888722eed`, 0 CPU
+    golden diffs).
+  - Verified 9/9 `ctest -L profile_guided` (102/102 unit tests, 203/203
     round-trip schedules, 70/70 golden snapshots).

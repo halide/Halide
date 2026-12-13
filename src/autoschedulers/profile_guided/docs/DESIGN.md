@@ -1021,8 +1021,13 @@ construction:
   directly without outer `GuardWithIf` tile loops while `Capacity` bounds
   `ComputeAt` thread counts by `fp.req_box` and `Legality` downgrades `GPULane`
   to `GPUThread` whenever any nested producer widens `__thread_id_x` past
-  `warp_width`. `Footprint` evaluates 1-tap coordinate interleaves and 2D→3D
-  channel `mux` selections at unit recompute ratio (`eff_pts_ratio = 1.0`).
+  `warp_width`.   `Pruner` diversity preserves distinct multi-kernel GPU strategies
+  (`gpu_multi_kernel_deep_shared`, `gpu_multi_kernel_shared`,
+  `gpu_multi_kernel_inline`, `gpu_multi_kernel`) alongside single-kernel
+  archetypes, while `StageOperand` enumerates both outermost and innermost
+  serial `RVar` slice anchors on GPU so multi-dimensional patch-reduction cones
+  fit in `GPUShared`. `Footprint` evaluates 1-tap coordinate interleaves and
+  2D→3D channel `mux` selections at unit recompute ratio (`eff_pts_ratio = 1.0`).
 - **Tuple, Wrapper & Sequential Recurrence Handling**: Multi-output Tuple
   `Func`s share unified loop/storage schedules; sibling stages with matching
   domains fuse via `compute_with`; non-associative sequential `RDom`
