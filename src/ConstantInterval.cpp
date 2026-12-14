@@ -312,9 +312,17 @@ ConstantInterval operator/(const ConstantInterval &a, const ConstantInterval &b)
 
     result.min = INT64_MAX;
     result.max = INT64_MIN;
+    bool max_overflows = false;
 
     auto consider_case = [&](int64_t a, int64_t b) {
-        int64_t v = div_imp(a, b);
+        int64_t v;
+        if (a == INT64_MIN && b == -1) {
+            // The quotient is 2^63, which isn't representable
+            v = INT64_MAX;
+            max_overflows = true;
+        } else {
+            v = div_imp(a, b);
+        }
         result.min = std::min(result.min, v);
         result.max = std::max(result.max, v);
     };
@@ -351,7 +359,8 @@ ConstantInterval operator/(const ConstantInterval &a, const ConstantInterval &b)
     result.min_defined = ((a.min_defined && b_positive) ||
                           (a.max_defined && b_negative));
     result.max_defined = ((a.max_defined && b_positive) ||
-                          (a.min_defined && b_negative));
+                          (a.min_defined && b_negative)) &&
+                         !max_overflows;
 
     // That's as far as we can get knowing the sign of the
     // denominator. For bounded numerators, we additionally know

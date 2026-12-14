@@ -2876,6 +2876,69 @@ void check_facts() {
     check_with_assumptions(x * 64 + 4 <= y, x * 64 + 4 <= y, {x * 64 - 60 <= y, y % 64 == 3});
 }
 
+void check_not_folded(const Expr &e, const Scope<Interval> &bi = Scope<Interval>()) {
+    Expr simpler = simplify(e, bi);
+    if (is_const(simpler)) {
+        std::cerr
+            << "\nSimplification failure:\n"
+            << "Input: " << e << "\n"
+            << "Output: " << simpler << "\n"
+            << "Expected a non-constant output\n";
+        abort();
+    }
+}
+
+void check_expr_info() {
+    Expr x = Var("x"), y = Var("y"), z = Var("z");
+
+    // Float rounding doesn't preserve integer alignment. These are equal
+    // for x = 2, z = 0.
+    {
+        Scope<Interval> bi;
+        bi.push("x", Interval(0, 3));
+        bi.push("z", Interval(0, 1));
+        check_not_folded(cast<float>(x * 3 + ((1 << 24) - 1)) == cast<float>(z * 6 + ((1 << 24) + 4)), bi);
+    }
+
+    // Float addition rounds. This is true for x = y = 0.
+    {
+        Scope<Interval> bi;
+        bi.push("x", Interval(0, 1));
+        bi.push("y", Interval(0, 1));
+        check_not_folded(cast<int>(cast<float>(x * 2 + (1 << 24)) + cast<float>(y * 2 + 1)) == (1 << 24), bi);
+    }
+
+    Expr x64 = Variable::make(Int(64), "x64");
+    Expr y64 = Variable::make(Int(64), "y64");
+    Expr int64_min = make_const(Int(64), INT64_MIN);
+
+    // Dividing a negative number by INT64_MIN gives one.
+    {
+        Scope<Interval> bi;
+        bi.push("x64", Interval(make_const(Int(64), -5), make_const(Int(64), -1)));
+        check_in_bounds(x64 / int64_min, make_const(Int(64), 1), bi);
+        check(make_const(Int(64), -1) / int64_min, make_const(Int(64), 1));
+    }
+
+    // INT64_MIN + 1 divided by -1 is INT64_MAX.
+    {
+        Scope<Interval> bi;
+        bi.push("x64", Interval(int64_min, make_const(Int(64), -((int64_t)1 << 62))));
+        bi.push("y64", Interval(make_const(Int(64), -2), make_const(Int(64), -1)));
+        check_not_folded(x64 / y64 <= make_const(Int(64), (int64_t)1 << 62), bi);
+    }
+
+    // u is zero or 2^43, so u * s isn't necessarily a multiple of three
+    // when the multiplication wraps.
+    {
+        Expr u = cast<uint64_t>(x64 & int64_min) / make_const(UInt(64), 1 << 20);
+        Expr s = select(x > 0,
+                        cast<uint64_t>(cast<uint32_t>(y)) * make_const(UInt(64), 3),
+                        cast<uint64_t>(cast<uint32_t>(z)) * make_const(UInt(64), 6));
+        check_not_folded((u * s) % make_const(UInt(64), 3));
+    }
+}
+
 int main(int argc, char **argv) {
     check_invariant();
     check_casts();
@@ -2889,6 +2952,7 @@ int main(int argc, char **argv) {
     check_lets();
     check_unreachable();
     check_facts();
+    check_expr_info();
 
     // Miscellaneous cases that don't fit into one of the categories above.
     Expr x = Var("x"), y = Var("y");

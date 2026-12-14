@@ -549,11 +549,10 @@ void Simplify::ScopedFact::learn_true(const Expr &fact) {
             }
             simplify->bounds_and_alignment_info.push(vb->name, expr_info);
             bounds_pop_list.push_back(vb);
-        } else if (modulus && remainder && (v = m->a.as<Variable>())) {
+        } else if (modulus && *modulus != 0 && remainder && (v = m->a.as<Variable>())) {
             // Learn from expressions of the form x % 8 == 3
             Simplify::ExprInfo expr_info;
-            expr_info.alignment.modulus = *modulus;
-            expr_info.alignment.remainder = *remainder;
+            expr_info.alignment = ModulusRemainder(*modulus, *remainder);
             if (const auto *info = simplify->find_bounds_and_alignment_info(v->name)) {
                 // We already know something about this variable and don't want to suppress it.
                 expr_info.intersect(*info);
@@ -1271,8 +1270,8 @@ void Simplify::ExprInfo::from_bits_known(Simplify::ExprInfo::BitsKnown known, co
     // power of two factor. Note that this works out correctly when we know all
     // the bits - the modulus comes out as zero, and the remainder is the entire
     // number, which is how we represent constants in ModulusRemainder.
-    alignment.modulus = largest_power_of_two_factor(known.mask + 1);
-    alignment.remainder = known.value & (alignment.modulus - 1);
+    uint64_t modulus = largest_power_of_two_factor(known.mask + 1);
+    alignment = ModulusRemainder((int64_t)modulus, (int64_t)(known.value & (modulus - 1)));
 
     if ((int64_t)known.mask < 0) {
         // We know some leading bits
