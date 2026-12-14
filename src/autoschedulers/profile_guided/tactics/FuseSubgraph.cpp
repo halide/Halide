@@ -337,6 +337,125 @@ bool should_inline_in_lattice(const FuncGraphInfo &dag,
     return false;
 }
 
+// Attempts to fuse GPU producer `node` (`idx`) into root host `hnode` (`common_host`): first via
+// thread-private `MemoryType::Register` at `inner_var` when zero cross-thread halo exists, and
+// otherwise into liveness-packed `MemoryType::GPUShared` at `outer_var`.
+bool try_fuse_gpu_producer_in_lattice(const TacticalContext &ctx,
+                                      ScheduleTree &cand,
+                                      int idx,
+                                      const FuncNode &node,
+                                      int common_host,
+                                      const FuncNode &hnode,
+                                      const FuncScheduleSpec &hspec,
+                                      const std::vector<std::pair<int, int>> &read_sites,
+                                      const std::string &outer_var,
+                                      const std::string &inner_var,
+                                      const std::vector<int64_t> &pbox,
+                                      SharedMemoryLivenessArena &shared_arena) {
+    const TacticsConfig &ttune = ctx.tuning.tactics;
+    const uint64_t reg_cap = static_cast<uint64_t>((std::max)(16, ctx.tuning.grammar.gpu_thread_local_max_bytes));
+    const bool direct_to_host = (read_sites.size() == 1 && read_sites[0].first == common_host);
+    const bool is_boundary_wrap = is_pure_input_boundary_wrapper(
+        ctx.dag, node, total_node_alu_ops(node), (std::max)(24, ctx.tuning.grammar.max_inlined_ast_ops / 2));
+    if (direct_to_host && !inner_var.empty() && !is_boundary_wrap &&
+        !any_outgoing_edge_has_gather(ctx.dag, node)) {
+        const auto inner_fp = compute_loop_footprint(hnode, ctx.trace, hspec.stages[0], inner_var);
+        if (inner_fp.has_value()) {
+            const std::vector<int64_t> tbox =
+                compute_exact_producer_box_extents(ctx.dag, node, hnode, inner_fp->pure_box);
+            const uint64_t tbox_bytes = compute_box_bytes(node, tbox);
+            bool thread_private = !tbox.empty();
+            for (size_t d = 0; d < (std::min)(size_t{2}, tbox.size()); ++d) {
+                const int64_t host_ext = d < inner_fp->pure_box.size() ? inner_fp->pure_box[d] : 1;
+                if (tbox[d] > host_ext) {
+                    thread_private = false;
+                    break;
+                }
+            }
+            const bool is_scatter = any_stage(node, [](const StageAnalysis &sa) {
+                return sa.has_scatter_store;
+            });
+            if (thread_private && is_scatter) {
+                for (size_t d = 2; d < tbox.size() && d < inner_fp->pure_box.size(); ++d) {
+                    if (tbox[d] > inner_fp->pure_box[d] &&
+                        max_outgoing_stencil_span(ctx.dag, node, static_cast<int>(d)) > 1) {
+                        thread_private = false;
+                        break;
+                    }
+                }
+            }
+            if (thread_private && tbox_bytes > 0 && tbox_bytes <= reg_cap &&
+                attach_compute_at(cand, ctx.dag, idx, hnode.name, inner_var, MemoryType::Register,
+                                  /*hoist_storage=*/false)) {
+                FuncScheduleSpec &ps = cand.funcs[static_cast<size_t>(idx)];
+                ps.bound_extents.clear();
+                const std::vector<std::string> pargs = get_pure_storage_args(node);
+                for (size_t d = 0; d < pargs.size() && d < tbox.size(); ++d) {
+                    if (tbox[d] >= 1 && tbox[d] <= ttune.max_register_bound_extent) {
+                        ps.bound_extents.push_back(BoundExtentSpec{pargs[d], static_cast<int>(tbox[d])});
+                    }
+                }
+                GPUCandidateConfig reg_gcfg;
+                reg_gcfg.lattice_level = DominanceLatticeLevel::InnerSubtileComputeAt;
+                apply_stage_schedules(ps, node, ctx.trace, ctx.target,
+                                      ctx.hw_model.raw_profile, CPUCandidateConfig{},
+                                      reg_gcfg, ctx.tuning.grammar, &tbox);
+                return true;
+            }
+        }
+    }
+
+    const int death = compute_gpu_shared_death_step(ctx.dag, cand, common_host, idx, read_sites);
+    const int raw_align_m = compute_coprime_stride_modulus(
+        node, pbox, /*is_gpu_shared=*/true, 1, ctx.hw_model.raw_profile, ctx.tuning.grammar);
+    // Only emit power-of-two `align_storage` on `GPUShared` stencil buffers: Halide lowers
+    // non-power-of-two `align_storage(x, m)` with symbolic block offsets into runtime 32-bit
+    // integer divisions (`/ m`) and `2*m` padded strides inside the GPU shader.
+    const int align_m = (raw_align_m > 1 && (raw_align_m & (raw_align_m - 1)) == 0) ? raw_align_m : 0;
+    std::vector<int64_t> aligned_pbox = pbox;
+    if (align_m > 1 && !aligned_pbox.empty() && aligned_pbox[0] > 0) {
+        aligned_pbox[0] = ((aligned_pbox[0] + align_m - 1) / align_m) * align_m;
+    }
+    const uint64_t aligned_bytes = compute_box_bytes(node, aligned_pbox);
+    if (aligned_bytes == 0 || !shared_arena.can_fit(common_host, idx, death, aligned_bytes) ||
+        !attach_compute_at(cand, ctx.dag, idx, hnode.name, outer_var, MemoryType::GPUShared,
+                           /*hoist_storage=*/false)) {
+        return false;
+    }
+
+    GPUCandidateConfig sh_gcfg;
+    sh_gcfg.bx = ttune.shared_merge_block_x;
+    sh_gcfg.by = ttune.shared_merge_block_y;
+    const auto [hbx, hby] = extract_effective_gpu_threads(hspec, sh_gcfg);
+    sh_gcfg.bx = hbx;
+    sh_gcfg.by = hby;
+    for (const StageScheduleSpec &hst : hspec.stages) {
+        for (const LoopBinding &lb : hst.bindings) {
+            if (lb.annotation == LoopAnnotation::GPULane) {
+                sh_gcfg.use_gpu_lanes = true;
+                break;
+            }
+        }
+        if (sh_gcfg.use_gpu_lanes) {
+            break;
+        }
+    }
+    if (hspec.tile_x >= hbx * 2 && hbx > 0 && !pbox.empty() && pbox[0] >= hbx * 2) {
+        const int hcx = hspec.tile_x / hbx;
+        if (hcx >= 2 && hcx <= ctx.tuning.grammar.max_register_tile_dim) {
+            sh_gcfg.coarsen_x = hcx;
+        }
+    }
+    apply_stage_schedules(cand.funcs[static_cast<size_t>(idx)], node, ctx.trace,
+                          ctx.target, ctx.hw_model.raw_profile, CPUCandidateConfig{},
+                          sh_gcfg, ctx.tuning.grammar, &pbox);
+    if (align_m > 1 && !node.root_bounds.empty()) {
+        align_and_order_storage(cand, idx, {}, node.root_bounds[0].var, align_m);
+    }
+    shared_arena.reserve(common_host, idx, death, aligned_bytes);
+    return true;
+}
+
 // Sweeps a subgraph in reverse topological order and attaches every unlocked producer to its
 // consumer LCA at `target_level` (`OuterTileComputeAt` or `SlidingRing`), tracking `GPUShared`
 // liveness via `SharedMemoryLivenessArena` and CPU L1/L2/Stack budgets via `MemoryHierarchy`.
@@ -551,111 +670,9 @@ bool sweep_subgraph_lattice(const TacticalContext &ctx,
         }
 
         if (is_gpu) {
-            // Check thread-private per-thread `MemoryType::Register` fusion first when an inner
-            // `GPUThread` anchor exists, the producer feeds the root host directly, and the
-            // per-thread footprint fits `gpu_thread_local_max_bytes`.
-            const uint64_t reg_cap = static_cast<uint64_t>((std::max)(16, ctx.tuning.grammar.gpu_thread_local_max_bytes));
-            const bool direct_to_host = (read_sites.size() == 1 && read_sites[0].first == common_host);
-            const bool is_boundary_wrap = is_pure_input_boundary_wrapper(
-                ctx.dag, node, total_node_alu_ops(node), (std::max)(24, ctx.tuning.grammar.max_inlined_ast_ops / 2));
-            if (direct_to_host && !inner_var.empty() && !is_boundary_wrap &&
-                !any_outgoing_edge_has_gather(ctx.dag, node)) {
-                const auto inner_fp = compute_loop_footprint(hnode, ctx.trace, hspec.stages[0], inner_var);
-                if (inner_fp.has_value()) {
-                    const std::vector<int64_t> tbox =
-                        compute_exact_producer_box_extents(ctx.dag, node, hnode, inner_fp->pure_box);
-                    const uint64_t tbox_bytes = compute_box_bytes(node, tbox);
-                    // Thread-private register promotion requires zero cross-thread halo along
-                    // spatial dims (`tbox[d] <= inner_fp->pure_box[d]`) and, for multi-stage
-                    // RDom producers (e.g. `bilateral_grid` histogram), zero stencil expansion
-                    // along any dimension so shared-memory reuse wins instead of per-thread recompute.
-                    bool thread_private = !tbox.empty();
-                    for (size_t d = 0; d < (std::min)(size_t{2}, tbox.size()); ++d) {
-                        const int64_t host_ext = d < inner_fp->pure_box.size() ? inner_fp->pure_box[d] : 1;
-                        if (tbox[d] > host_ext) {
-                            thread_private = false;
-                            break;
-                        }
-                    }
-                    const bool is_scatter = any_stage(node, [](const StageAnalysis &sa) {
-                        return sa.has_scatter_store;
-                    });
-                    if (thread_private && is_scatter) {
-                        for (size_t d = 2; d < tbox.size() && d < inner_fp->pure_box.size(); ++d) {
-                            if (tbox[d] > inner_fp->pure_box[d] &&
-                                max_outgoing_stencil_span(ctx.dag, node, static_cast<int>(d)) > 1) {
-                                thread_private = false;
-                                break;
-                            }
-                        }
-                    }
-                    if (thread_private && tbox_bytes > 0 && tbox_bytes <= reg_cap &&
-                        attach_compute_at(cand, ctx.dag, idx, hnode.name, inner_var, MemoryType::Register,
-                                          /*hoist_storage=*/false)) {
-                        FuncScheduleSpec &ps = cand.funcs[static_cast<size_t>(idx)];
-                        ps.bound_extents.clear();
-                        const std::vector<std::string> pargs = get_pure_storage_args(node);
-                        for (size_t d = 0; d < pargs.size() && d < tbox.size(); ++d) {
-                            if (tbox[d] >= 1 && tbox[d] <= ttune.max_register_bound_extent) {
-                                ps.bound_extents.push_back(BoundExtentSpec{pargs[d], static_cast<int>(tbox[d])});
-                            }
-                        }
-                        GPUCandidateConfig reg_gcfg;
-                        reg_gcfg.lattice_level = DominanceLatticeLevel::InnerSubtileComputeAt;
-                        apply_stage_schedules(ps, node, ctx.trace, ctx.target,
-                                              ctx.hw_model.raw_profile, CPUCandidateConfig{},
-                                              reg_gcfg, ctx.tuning.grammar, &tbox);
-                        changed = true;
-                        continue;
-                    }
-                }
-            }
-
-            const int death = compute_gpu_shared_death_step(ctx.dag, cand, common_host, idx, read_sites);
-            const int raw_align_m = compute_coprime_stride_modulus(
-                node, pbox, /*is_gpu_shared=*/true, 1, ctx.hw_model.raw_profile, ctx.tuning.grammar);
-            // Only emit power-of-two `align_storage` on `GPUShared` stencil buffers: Halide lowers
-            // non-power-of-two `align_storage(x, m)` with symbolic block offsets into runtime 32-bit
-            // integer divisions (`/ m`) and `2*m` padded strides inside the GPU shader.
-            const int align_m = (raw_align_m > 1 && (raw_align_m & (raw_align_m - 1)) == 0) ? raw_align_m : 0;
-            std::vector<int64_t> aligned_pbox = pbox;
-            if (align_m > 1 && !aligned_pbox.empty() && aligned_pbox[0] > 0) {
-                aligned_pbox[0] = ((aligned_pbox[0] + align_m - 1) / align_m) * align_m;
-            }
-            const uint64_t aligned_bytes = compute_box_bytes(node, aligned_pbox);
-            if (aligned_bytes > 0 && shared_arena.can_fit(common_host, idx, death, aligned_bytes) &&
-                attach_compute_at(cand, ctx.dag, idx, hnode.name, outer_var, MemoryType::GPUShared,
-                                  /*hoist_storage=*/false)) {
-                GPUCandidateConfig sh_gcfg;
-                sh_gcfg.bx = ctx.tuning.tactics.shared_merge_block_x;
-                sh_gcfg.by = ctx.tuning.tactics.shared_merge_block_y;
-                const auto [hbx, hby] = extract_effective_gpu_threads(hspec, sh_gcfg);
-                sh_gcfg.bx = hbx;
-                sh_gcfg.by = hby;
-                for (const StageScheduleSpec &hst : hspec.stages) {
-                    for (const LoopBinding &lb : hst.bindings) {
-                        if (lb.annotation == LoopAnnotation::GPULane) {
-                            sh_gcfg.use_gpu_lanes = true;
-                            break;
-                        }
-                    }
-                    if (sh_gcfg.use_gpu_lanes) {
-                        break;
-                    }
-                }
-                if (hspec.tile_x >= hbx * 2 && hbx > 0 && !pbox.empty() && pbox[0] >= hbx * 2) {
-                    const int hcx = hspec.tile_x / hbx;
-                    if (hcx >= 2 && hcx <= ctx.tuning.grammar.max_register_tile_dim) {
-                        sh_gcfg.coarsen_x = hcx;
-                    }
-                }
-                apply_stage_schedules(cand.funcs[static_cast<size_t>(idx)], node, ctx.trace,
-                                      ctx.target, ctx.hw_model.raw_profile, CPUCandidateConfig{},
-                                      sh_gcfg, ctx.tuning.grammar, &pbox);
-                if (align_m > 1 && !node.root_bounds.empty()) {
-                    align_and_order_storage(cand, idx, {}, node.root_bounds[0].var, align_m);
-                }
-                shared_arena.reserve(common_host, idx, death, aligned_bytes);
+            if (try_fuse_gpu_producer_in_lattice(
+                    ctx, cand, idx, node, common_host, hnode, hspec, read_sites,
+                    outer_var, inner_var, pbox, shared_arena)) {
                 changed = true;
             }
         } else {

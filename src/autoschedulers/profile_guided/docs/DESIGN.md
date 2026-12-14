@@ -967,8 +967,10 @@ Laws** (Decision 7) constrained by exact interval/box feasibility
 4. **Law 4 — Storage Layout, Coprime Padding, & Ring Overlap**: Aligns producer
    `reorder_storage` stride-1 axes with consumer lanes (including `(x, c, y)`
    row-interleaved layout on internal 3D CPU roots whose trailing channel/level
-   axis runs inside `y`, accounted as a single contiguous active TLB plane in
-   `Capacity`), pads CPU and constant-extent GPU panel strides so
+   axis runs inside `y` — with `SchedulePyramid:CpuOctaveLayout` jointly moving
+   outer-parallel channel axes inside `y` and re-anchoring attached children so
+   `(x, c, y)` storage never pairs with outer-`c` false sharing — accounted as
+   a single contiguous active TLB plane in `Capacity`), pads CPU and constant-extent GPU panel strides so
    $\\gcd(\\text{RowStride}, N\_{\\text{banks/sets}}) = 1$ while restricting
    symbolic `GPUShared` stencil tiles to power-of-two `align_storage` moduli
    (avoiding lowered 32-bit `/ m` divisions and `2*m` padded strides), folds

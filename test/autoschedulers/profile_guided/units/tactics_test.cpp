@@ -639,10 +639,10 @@ PGAS_TEST(phase2_pyramid_octave_rvar_cone_and_cascaded_chain) {
                 if (mv.tactic_name == "SchedulePyramid:CpuOctaveLayout") {
                     const FuncScheduleSpec *d1s = mv.candidate.find_func(d1.name());
                     const FuncScheduleSpec *d2s = mv.candidate.find_func(d2.name());
-                    if ((d1s && d1s->never_partition_all && !d1s->storage_order.empty() &&
-                         d1s->storage_order[0] == "c") ||
-                        (d2s && d2s->never_partition_all && !d2s->storage_order.empty() &&
-                         d2s->storage_order[0] == "c")) {
+                    if ((d1s && d1s->never_partition_all && d1s->storage_order.size() == 3 &&
+                         d1s->storage_order[0] == "x" && d1s->storage_order[1] == "c") ||
+                        (d2s && d2s->never_partition_all && d2s->storage_order.size() == 3 &&
+                         d2s->storage_order[0] == "x" && d2s->storage_order[1] == "c")) {
                         saw_cpu_octave = true;
                     }
                 }

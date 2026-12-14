@@ -61,6 +61,98 @@ StageScheduleSpec build_zc_slice_stage(const FuncNode &n,
     return st;
 }
 
+// Returns true when `c_var` is fused into an outer parallel loop or ordered outside `y_var` /
+// `pg_yo` in `st`, where row-interleaved `(x, c, y)` storage would cause strided writes and
+// cross-thread false sharing.
+bool is_channel_outer_in_cpu_stage(const StageScheduleSpec &st,
+                                   const std::string &c_var,
+                                   const std::string &y_var) {
+    for (const FuseDirective &f : st.fuses) {
+        if (f.var1 == c_var || f.var2 == c_var) {
+            return true;
+        }
+    }
+    for (const SplitDirective &sp : st.splits) {
+        if (sp.old_var == c_var) {
+            return false;
+        }
+    }
+    int c_pos = -1;
+    int y_pos = -1;
+    for (int i = 0; i < static_cast<int>(st.reorder_vars.size()); ++i) {
+        const std::string &v = st.reorder_vars[static_cast<size_t>(i)];
+        if (v == c_var) {
+            c_pos = i;
+        } else if (v == y_var || v.rfind("pg_yo", 0) == 0) {
+            y_pos = i;
+        }
+    }
+    return c_pos >= 0 && (y_pos < 0 || c_pos > y_pos);
+}
+
+// Re-anchors producers attached to `host_name` (and any `stagings` entries) from old
+// parallel/inner loop names onto the host's updated outer/inner loop vars after loop reorder.
+void reanchor_attached_cpu_children(ScheduleTree &cand,
+                                    const TacticalContext &ctx,
+                                    const std::string &host_name,
+                                    const std::string &old_outer,
+                                    const std::string &old_inner,
+                                    const std::string &new_outer,
+                                    const std::string &new_inner,
+                                    std::set<std::string> &mutated) {
+    for (FuncScheduleSpec &fs : cand.funcs) {
+        const bool match_compute = (fs.compute_at_func == host_name);
+        const bool match_store = (fs.store_at_func == host_name);
+        bool updated = false;
+        if (match_store && !old_outer.empty() && !new_outer.empty() && fs.store_at_var == old_outer) {
+            fs.store_at_var = new_outer;
+            updated = true;
+        }
+        if (match_compute && !old_outer.empty() && !new_outer.empty() && fs.compute_at_var == old_outer) {
+            fs.compute_at_var = new_outer;
+            updated = true;
+        }
+        if (match_compute && !old_inner.empty() && !new_inner.empty() && fs.compute_at_var == old_inner) {
+            fs.compute_at_var = new_inner;
+            updated = true;
+        }
+        if (updated) {
+            // Explicit `fold_storage` was sized for the host's prior loop nest; clear it so
+            // Halide's automatic storage folding handles the re-anchored sliding window safely.
+            fs.fold_storage.reset();
+            if (fs.placement == PlacementKind::StoreAtComputeAt &&
+                (fs.store_at_var.empty() || fs.compute_at_var.empty() ||
+                 fs.store_at_var == fs.compute_at_var)) {
+                fs.placement = PlacementKind::ComputeAt;
+                fs.store_at_func.clear();
+                fs.store_at_var.clear();
+            }
+            if (const FuncNode *pnode = ctx.dag.find_node(fs.func_name)) {
+                CPUCandidateConfig pcfg;
+                pcfg.lattice_level = DominanceLatticeLevel::SlidingRing;
+                pcfg.inner_permute_non_stride1 = true;
+                apply_stage_schedules(fs, *pnode, ctx.trace, ctx.target, ctx.hw_model.raw_profile,
+                                      pcfg, GPUCandidateConfig{}, ctx.tuning.grammar);
+            }
+            mutated.insert(fs.func_name);
+        }
+        for (StagingSpec &vn : fs.stagings) {
+            if (vn.effective_anchor_func() != host_name) {
+                continue;
+            }
+            if (!old_outer.empty() && !new_outer.empty() && vn.store_at_var == old_outer) {
+                vn.store_at_var = new_outer;
+            }
+            if (!old_outer.empty() && !new_outer.empty() && vn.compute_at_var == old_outer) {
+                vn.compute_at_var = new_outer;
+            }
+            if (!old_inner.empty() && !new_inner.empty() && vn.compute_at_var == old_inner) {
+                vn.compute_at_var = new_inner;
+            }
+        }
+    }
+}
+
 bool has_resample_or_stencil_out(const FuncGraphInfo &dag, const FuncNode &un) {
     for (const std::string &cn : un.consumers) {
         if (const FuncNode *cnode = dag.find_node(cn)) {
@@ -318,8 +410,9 @@ private:
         }
     }
 
-    // Reorders small inner slice axes (`k` in 3D pyramid octaves like `local_laplacian`) innermost
-    // in storage and disables boundary loop partitioning on multi-octave CPU pyramid roots.
+    // Aligns 3D CPU pyramid root storage to row-interleaved `(x, c, y)` (preserving unit-stride
+    // SIMD on `x` while keeping all `c` channels in one TLB plane) and disables boundary loop
+    // partitioning (`never_partition_all`) across multi-octave CPU pyramid stages.
     void propose_cpu_pyramid_octave_layout(const TacticalContext &ctx,
                                            const ScheduleTree &base_tree,
                                            std::vector<ScheduleMove> &out) const {
@@ -327,6 +420,20 @@ private:
         std::set<std::string> mutated;
         std::string first_target;
         int first_sg = 0;
+
+        bool has_pyramid_in_scope = false;
+        for (const FuncNode &node : ctx.dag.nodes) {
+            if (ctx.target_subgraph_id >= 0 && node.subgraph_id != ctx.target_subgraph_id) {
+                continue;
+            }
+            if (node.pyramid_octave >= 1) {
+                has_pyramid_in_scope = true;
+                break;
+            }
+        }
+        if (!has_pyramid_in_scope) {
+            return;
+        }
 
         for (const FuncNode &node : ctx.dag.nodes) {
             if (ctx.target_subgraph_id >= 0 && node.subgraph_id != ctx.target_subgraph_id) {
@@ -346,12 +453,55 @@ private:
             }
             if (node.root_bounds.size() == 3 && orig->storage_order.empty()) {
                 const int64_t ext_k = node.root_bounds[2].extent_est;
-                if (ext_k >= 2 && ext_k <= 16) {
+                if (ext_k >= 2 && ext_k <= ctx.tuning.grammar.small_rvar_unroll_product_cap) {
                     const std::vector<std::string> pargs = get_pure_storage_args(node);
                     if (pargs.size() == 3) {
-                        std::vector<std::string> order = {pargs[2], pargs[0], pargs[1]};
-                        if (align_and_order_storage(cand, node.topo_index, order, {}, 0)) {
-                            touched = true;
+                        const bool c_outer =
+                            !orig->stages.empty() &&
+                            is_channel_outer_in_cpu_stage(orig->stages[0], pargs[2], pargs[1]);
+                        if (!c_outer) {
+                            std::vector<std::string> order = {pargs[0], pargs[2], pargs[1]};
+                            if (align_and_order_storage(cand, node.topo_index, order, {}, 0)) {
+                                touched = true;
+                            }
+                        } else if (node.stages.size() == 1 && node.stages[0].is_pure &&
+                                   !orig->has_lock(ScheduleLock::Stages) &&
+                                   !orig->has_lock(ScheduleLock::SplitFactors)) {
+                            std::string old_outer, old_inner;
+                            find_root_host_anchors(node, ctx.trace, base_tree, /*is_gpu=*/false,
+                                                   &old_outer, &old_inner);
+                            FuncScheduleSpec scratch = *orig;
+                            scratch.storage_order.clear();
+                            CPUCandidateConfig ccfg;
+                            ccfg.lattice_level = DominanceLatticeLevel::SlidingRing;
+                            ccfg.inner_permute_non_stride1 = true;
+                            apply_stage_schedules(scratch, node, ctx.trace, ctx.target,
+                                                  ctx.hw_model.raw_profile, ccfg, GPUCandidateConfig{},
+                                                  ctx.tuning.grammar);
+                            if (!scratch.stages.empty()) {
+                                ScheduleTree probe = cand;
+                                if (tile_and_order_stage(probe, ctx.dag, node.topo_index, scratch.stages[0])) {
+                                    std::string new_outer, new_inner;
+                                    find_root_host_anchors(node, ctx.trace, probe, /*is_gpu=*/false,
+                                                           &new_outer, &new_inner);
+                                    if (!new_outer.empty() &&
+                                        (!has_upstream_attached_producers(base_tree, node.name) ||
+                                         (!old_outer.empty() && !new_inner.empty()))) {
+                                        cand = std::move(probe);
+                                        std::vector<std::string> order = {pargs[0], pargs[2], pargs[1]};
+                                        align_and_order_storage(cand, node.topo_index, order, {}, 0);
+                                        if (FuncScheduleSpec *fs = cand.find_func(node.name)) {
+                                            fs->tile_x = scratch.tile_x;
+                                            fs->tile_y = scratch.tile_y;
+                                            fs->unroll_factor = scratch.unroll_factor;
+                                            reanchor_attached_cpu_children(cand, ctx, node.name, old_outer,
+                                                                           old_inner, new_outer, new_inner,
+                                                                           mutated);
+                                        }
+                                        touched = true;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -367,7 +517,7 @@ private:
         if (!mutated.empty() && cand.structural_hash() != base_tree.structural_hash()) {
             emit_move(out, std::string(name()) + ":CpuOctaveLayout", first_target, std::move(cand),
                       first_sg, std::move(mutated), ctx.tuning.tactics.local_rewrite_priority,
-                      "reordered small slice axis innermost and set never_partition_all on CPU pyramid octaves",
+                      "aligned 3D CPU pyramid storage to (x, c, y) and set never_partition_all on pyramid octaves",
                       ScheduleLock::Storage | ScheduleLock::Stages);
         }
     }
