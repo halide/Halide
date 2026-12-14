@@ -138,7 +138,7 @@ Flags:
         runs "samples" sets of "iterations" each, and chooses the fastest
         sample set.
 
-    --benchmark_min_time=DURATION_SECONDS [default = 0.1]:
+    --benchmark_min_time=DURATION_SECONDS [default = 0.125]:
         Override the default minimum desired benchmarking time, and set the
         maximum to four times that; ignored if --benchmarks is not also
         specified. The defaults can also be set with the HL_BENCHMARK_MIN_TIME,

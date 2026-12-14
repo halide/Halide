@@ -26,7 +26,7 @@ int main() {
     }
 
     BenchmarkConfig defaults;
-    if (defaults.min_time != 0.1 || defaults.max_time != 0.4 || defaults.min_iters != 0) {
+    if (defaults.min_time != 0.125 || defaults.max_time != 0.5 || defaults.min_iters != 0) {
         return 1;
     }
 

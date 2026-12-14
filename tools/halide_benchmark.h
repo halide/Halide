@@ -142,7 +142,7 @@ struct BenchmarkConfig {
     // Attempt to use this much time (in seconds) for the meaningful samples
     // taken; initial iterations will be done to find an iterations-per-sample
     // count that puts the total runtime in this ballpark.
-    double min_time{benchmark_getenv("HL_BENCHMARK_MIN_TIME", 0.1)};
+    double min_time{benchmark_getenv("HL_BENCHMARK_MIN_TIME", 0.125)};
 
     // Set an absolute upper time limit. Defaults to min_time * 4.
     double max_time{benchmark_getenv("HL_BENCHMARK_MAX_TIME", min_time * 4)};
