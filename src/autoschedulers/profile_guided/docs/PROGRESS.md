@@ -38,7 +38,7 @@ ______________________________________________________________________
   per-module files in `units/`), `test_units_host_perf`, `test_fuzz`,
   `test_end_to_end`, `test_gpu`, `test_golden` (analysis, candidates, ranking,
   seeding and tactic snapshots for 14 fixtures on 5 fixed targets = 70
-  snapshots), `test_schedule_roundtrip` (205 emitted `.schedule.h` headers, 0
+  snapshots), `test_schedule_roundtrip` (206 emitted `.schedule.h` headers, 0
   known-failing), `demo_rungen`, `roundtrip_rungen`, and the Python `test_py`.
 - **Code cleanup** (Section 2): golden snapshots and all emitted headers are
   byte-identical, and A/B sweeps against the pre-cleanup plugin show performance

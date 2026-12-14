@@ -529,9 +529,9 @@ capabilities:
 
 - **Bottleneck-Focused Boundary Rewrites *(Law 5)***: Uses per-`Func`
   `Target::Profile` attribution in Phase 4 to focus rewrite operators—soft-cut
-  `CloneCut` (`clone_in`), `DissolveSoftCut`, `ConsolidateUpdates`,
-  `ToggleNeverPartition`, and `InjectPrefetch`—directly on the 1–2 stages
-  dominating end-to-end latency.
+  `CloneCut` (`clone_in`), `BottleneckInline`, `DissolveSoftCut`,
+  `ConsolidateUpdates`, `ToggleNeverPartition`, and `InjectPrefetch`—directly on
+  the 1–2 stages dominating end-to-end latency.
 
 - **Justification**: A bag of `if/else` motif rules fails on novel DAG
   topologies and duplicates legality checks across passes. Reducing the entire
