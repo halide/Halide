@@ -683,6 +683,13 @@ set(metadata_tester_params
     array_outputs9.size=2
 )
 
+# RISC-V targets need an explicit vector width, which the cmake meta-triple lacks.
+if (Halide_TARGET MATCHES "riscv")
+    set(_MULTITARGET_BASE ${Halide_TARGET})
+else ()
+    set(_MULTITARGET_BASE cmake)
+endif ()
+
 # Note that metadata_tester (but not metadata_tester_ucon) is built as "multitarget" to verify that
 # the metadata names are correctly emitted.
 if (${_USING_WASM})
@@ -691,9 +698,9 @@ if (${_USING_WASM})
     set(MDT_TARGETS ${Halide_TARGET})
 elseif (Halide_CMAKE_TARGET MATCHES ";")
     # multiarch doesn't support multitargets
-    set(MDT_TARGETS cmake)
+    set(MDT_TARGETS ${_MULTITARGET_BASE})
 else ()
-    set(MDT_TARGETS cmake-no_bounds_query cmake)
+    set(MDT_TARGETS ${_MULTITARGET_BASE}-no_bounds_query ${_MULTITARGET_BASE})
 endif ()
 
 _add_halide_libraries(metadata_tester PARAMS ${metadata_tester_params} TARGETS ${MDT_TARGETS})
@@ -750,7 +757,7 @@ if (NOT _USING_WASM AND NOT Halide_CMAKE_TARGET MATCHES ";")
         multitarget
         # ... or to the C backend
         OMIT_C_BACKEND
-        TARGETS cmake-no_bounds_query cmake
+        TARGETS ${_MULTITARGET_BASE}-no_bounds_query ${_MULTITARGET_BASE}
         FEATURES c_plus_plus_name_mangling
         FUNCTION_NAME HalideTest::multitarget
     )
