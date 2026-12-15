@@ -1344,213 +1344,204 @@ void propose_sibling_fusion(const TacticalContext &ctx,
 
 // Whole-subgraph vertical producer-consumer lattice fusion and horizontal sibling `compute_with`
 // fusion tactic parameterized purely over `ScheduleState` and `MemoryHierarchy` budgets.
-class FuseSubgraphTactic final : public ScheduleTactic {
-public:
-    std::string_view name() const override {
-        return "FuseSubgraph";
+void propose(const TacticalContext &ctx,
+             const ScheduleTree &base_tree,
+             std::vector<ScheduleMove> &out) {
+    const bool want_vertical =
+        ctx.wants_seed() &&
+        ((ctx.active_triggers & (TacticTrigger::Seed | TacticTrigger::GroupMerge)) != 0u ||
+         (ctx.active_triggers & TacticTrigger::PhaseMask) == 0u);
+    const bool want_siblings =
+        (ctx.active_triggers & (TacticTrigger::Seed | TacticTrigger::LaunchBound |
+                                TacticTrigger::MemoryBound | TacticTrigger::CegarPhase)) != 0u;
+    if (want_siblings && !want_vertical) {
+        propose_sibling_fusion(ctx, base_tree, out);
+        return;
     }
-    uint32_t triggers() const override {
-        return TacticTrigger::Seed | TacticTrigger::GroupMerge | TacticTrigger::CegarPhase |
-               TacticTrigger::LaunchBound | TacticTrigger::MemoryBound;
+    if (!want_vertical) {
+        return;
     }
+    const bool is_gpu = ctx.hw_model.caps.is_gpu;
+    const double prio = ctx.tuning.tactics.local_rewrite_priority;
 
-    void propose(const TacticalContext &ctx,
-                 const ScheduleTree &base_tree,
-                 std::vector<ScheduleMove> &out) const override {
-        const bool want_vertical =
-            ctx.wants_seed() &&
-            ((ctx.active_triggers & (TacticTrigger::Seed | TacticTrigger::GroupMerge)) != 0u ||
-             (ctx.active_triggers & TacticTrigger::PhaseMask) == 0u);
-        const bool want_siblings =
-            (ctx.active_triggers & (TacticTrigger::Seed | TacticTrigger::LaunchBound |
-                                    TacticTrigger::MemoryBound | TacticTrigger::CegarPhase)) != 0u;
-        if (want_siblings && !want_vertical) {
-            propose_sibling_fusion(ctx, base_tree, out);
-            return;
+    for (const Subgraph &sg : ctx.dag.subgraphs) {
+        if (ctx.target_subgraph_id >= 0 && sg.id != ctx.target_subgraph_id) {
+            continue;
         }
-        if (!want_vertical) {
-            return;
+        if (sg.func_indices.size() < 2) {
+            continue;
         }
-        const bool is_gpu = ctx.hw_model.caps.is_gpu;
-        const double prio = ctx.tuning.tactics.local_rewrite_priority;
-
-        for (const Subgraph &sg : ctx.dag.subgraphs) {
-            if (ctx.target_subgraph_id >= 0 && sg.id != ctx.target_subgraph_id) {
-                continue;
-            }
-            if (sg.func_indices.size() < 2) {
-                continue;
-            }
-            const std::string &sink_name = ctx.dag.nodes[static_cast<size_t>(sg.func_indices.back())].name;
-            auto try_variant = [&](DominanceLatticeLevel lvl, bool allow_inl, const std::string &desc,
-                                   bool keep_high_fanout = false, bool preserve_gpu_hubs = false) {
-                ScheduleTree cand = base_tree;
-                if (sweep_subgraph_lattice(ctx, sg, lvl, allow_inl, cand, keep_high_fanout, preserve_gpu_hubs) &&
-                    cand.structural_hash() != base_tree.structural_hash()) {
-                    std::set<std::string> mutated;
-                    for (int fi : sg.func_indices) {
-                        if (fi >= 0 && static_cast<size_t>(fi) < ctx.dag.nodes.size()) {
-                            mutated.insert(ctx.dag.nodes[static_cast<size_t>(fi)].name);
-                        }
-                    }
-                    const std::string tactic_label =
-                        keep_high_fanout  ? (std::string(name()) + ":SharedCut") :
-                        preserve_gpu_hubs ? (std::string(name()) + ":SharedHubs") :
-                                            std::string(name());
-                    emit_move(out, tactic_label, sink_name, std::move(cand), sg.id,
-                              std::move(mutated), prio, desc,
-                              ScheduleLock::Placement | ScheduleLock::Storage | ScheduleLock::Stages);
-                }
-            };
-
-            if (is_gpu) {
-                bool has_gpu_hubs = false;
+        const std::string &sink_name = ctx.dag.nodes[static_cast<size_t>(sg.func_indices.back())].name;
+        auto try_variant = [&](DominanceLatticeLevel lvl, bool allow_inl, const std::string &desc,
+                               bool keep_high_fanout = false, bool preserve_gpu_hubs = false) {
+            ScheduleTree cand = base_tree;
+            if (sweep_subgraph_lattice(ctx, sg, lvl, allow_inl, cand, keep_high_fanout, preserve_gpu_hubs) &&
+                cand.structural_hash() != base_tree.structural_hash()) {
+                std::set<std::string> mutated;
                 for (int fi : sg.func_indices) {
-                    if (fi >= 0 && static_cast<size_t>(fi) < ctx.dag.nodes.size() &&
-                        ctx.dag.nodes[static_cast<size_t>(fi)].consumers.size() >= 2) {
-                        has_gpu_hubs = true;
-                        break;
+                    if (fi >= 0 && static_cast<size_t>(fi) < ctx.dag.nodes.size()) {
+                        mutated.insert(ctx.dag.nodes[static_cast<size_t>(fi)].name);
                     }
                 }
-                if (!has_gpu_hubs ||
-                    static_cast<int>(sg.func_indices.size()) <=
-                        ctx.tuning.tactics.non_inlined_lattice_max_nodes) {
-                    try_variant(DominanceLatticeLevel::OuterTileComputeAt, /*allow_inl=*/false,
-                                "fused subgraph producers into liveness-packed GPUShared tiles without stencil inlining");
+                const std::string tactic_label =
+                    keep_high_fanout  ? (std::string("FuseSubgraph") + ":SharedCut") :
+                    preserve_gpu_hubs ? (std::string("FuseSubgraph") + ":SharedHubs") :
+                                        std::string("FuseSubgraph");
+                emit_move(out, tactic_label, sink_name, std::move(cand), sg.id,
+                          std::move(mutated), prio, desc,
+                          ScheduleLock::Placement | ScheduleLock::Storage | ScheduleLock::Stages);
+            }
+        };
+
+        if (is_gpu) {
+            bool has_gpu_hubs = false;
+            for (int fi : sg.func_indices) {
+                if (fi >= 0 && static_cast<size_t>(fi) < ctx.dag.nodes.size() &&
+                    ctx.dag.nodes[static_cast<size_t>(fi)].consumers.size() >= 2) {
+                    has_gpu_hubs = true;
+                    break;
                 }
-                try_variant(DominanceLatticeLevel::OuterTileComputeAt, /*allow_inl=*/true,
-                            "fused subgraph producers into liveness-packed GPUShared tiles and inlined pointwise helpers");
-                if (has_gpu_hubs) {
-                    try_variant(DominanceLatticeLevel::OuterTileComputeAt, /*allow_inl=*/true,
-                                "fused multi-consumer GPU stencil hubs into GPUShared/Register while inlining single-consumer helpers",
-                                /*keep_high_fanout=*/false, /*preserve_gpu_hubs=*/true);
-                }
-            } else {
-                try_variant(DominanceLatticeLevel::SlidingRing, /*allow_inl=*/true,
-                            "fused subgraph producers into L1/L2 sliding-window rings and inlined cheap helpers");
-                try_variant(DominanceLatticeLevel::OuterTileComputeAt, /*allow_inl=*/true,
-                            "fused subgraph producers into per-tile L1/L2 buffers");
-                propose_chunked_stencil_chain(ctx, base_tree, sg, out);
-                bool has_high_fanout = false;
-                for (int fi : sg.func_indices) {
-                    if (fi >= 0 && static_cast<size_t>(fi) < ctx.dag.nodes.size() &&
-                        static_cast<int>(ctx.dag.nodes[static_cast<size_t>(fi)].consumers.size()) >=
-                            ctx.tuning.tactics.shared_hub_min_consumers) {
-                        has_high_fanout = true;
-                        break;
-                    }
-                }
-                const FuncNode &sink_node = ctx.dag.nodes[static_cast<size_t>(sg.func_indices.back())];
-                const FuncScheduleSpec *sink_spec = base_tree.find_func(sink_name);
-                const bool sink_is_1d_strip = !has_outer_x_tile_split(sink_node, sink_spec);
-                if (has_high_fanout && sink_is_1d_strip) {
-                    try_variant(DominanceLatticeLevel::OuterTileComputeAt, /*allow_inl=*/true,
-                                "kept shared intermediates at root with sibling compute_with and fused tails",
-                                /*keep_high_fanout=*/true);
-                }
-                if (static_cast<int>(sg.func_indices.size()) <=
+            }
+            if (!has_gpu_hubs ||
+                static_cast<int>(sg.func_indices.size()) <=
                     ctx.tuning.tactics.non_inlined_lattice_max_nodes) {
-                    try_variant(DominanceLatticeLevel::SlidingRing, /*allow_inl=*/false,
-                                "materialized stencil intermediates as folded sliding rings without inlining");
-                    try_variant(DominanceLatticeLevel::OuterTileComputeAt, /*allow_inl=*/false,
-                                "staged boundary/stencil intermediates into per-tile L1/Stack buffers without inlining");
+                try_variant(DominanceLatticeLevel::OuterTileComputeAt, /*allow_inl=*/false,
+                            "fused subgraph producers into liveness-packed GPUShared tiles without stencil inlining");
+            }
+            try_variant(DominanceLatticeLevel::OuterTileComputeAt, /*allow_inl=*/true,
+                        "fused subgraph producers into liveness-packed GPUShared tiles and inlined pointwise helpers");
+            if (has_gpu_hubs) {
+                try_variant(DominanceLatticeLevel::OuterTileComputeAt, /*allow_inl=*/true,
+                            "fused multi-consumer GPU stencil hubs into GPUShared/Register while inlining single-consumer helpers",
+                            /*keep_high_fanout=*/false, /*preserve_gpu_hubs=*/true);
+            }
+        } else {
+            try_variant(DominanceLatticeLevel::SlidingRing, /*allow_inl=*/true,
+                        "fused subgraph producers into L1/L2 sliding-window rings and inlined cheap helpers");
+            try_variant(DominanceLatticeLevel::OuterTileComputeAt, /*allow_inl=*/true,
+                        "fused subgraph producers into per-tile L1/L2 buffers");
+            propose_chunked_stencil_chain(ctx, base_tree, sg, out);
+            bool has_high_fanout = false;
+            for (int fi : sg.func_indices) {
+                if (fi >= 0 && static_cast<size_t>(fi) < ctx.dag.nodes.size() &&
+                    static_cast<int>(ctx.dag.nodes[static_cast<size_t>(fi)].consumers.size()) >=
+                        ctx.tuning.tactics.shared_hub_min_consumers) {
+                    has_high_fanout = true;
+                    break;
                 }
-                // Cascaded chain anchor (`P -> M -> C`): for multi-stage CPU subgraphs, attach
-                // small single-consumer producers directly at their realized intermediate consumer's
-                // inner loop (`M.pg_xo` / `M.y`) in L1/Stack rather than flattening everything onto
-                // the single root sink (e.g. `camera_pipe` `corrected@curved.x`, `bilateral_grid`
-                // `histogram@blurz.y`).
-                if (sg.func_indices.size() >= 3) {
-                    ScheduleTree chain_cand = base_tree;
-                    if (sweep_subgraph_lattice(ctx, sg, DominanceLatticeLevel::SlidingRing,
-                                               /*allow_inline=*/true, chain_cand)) {
-                        const uint64_t l1_half = tier_budget_bytes(ctx, MemoryTierId::L1D) / 2;
-                        const uint64_t stack_cap = tier_budget_bytes(ctx, MemoryTierId::CPUStack);
-                        const uint64_t cascade_cap = (std::min)(l1_half, stack_cap);
-                        std::set<std::string> cascaded;
-                        for (int fi : sg.func_indices) {
-                            if (fi < 0 || static_cast<size_t>(fi) >= ctx.dag.nodes.size()) {
-                                continue;
-                            }
-                            const FuncNode &pnode = ctx.dag.nodes[static_cast<size_t>(fi)];
-                            FuncScheduleSpec &ps = chain_cand.funcs[static_cast<size_t>(fi)];
-                            if (pnode.is_output || is_extern_func(pnode) ||
-                                (ps.placement != PlacementKind::ComputeAt &&
-                                 ps.placement != PlacementKind::StoreAtComputeAt) ||
-                                ps.has_lock(ScheduleLock::Placement) ||
-                                !ps.stagings.empty() ||
-                                !nothing_anchored_to(chain_cand, pnode.name) ||
-                                any_outgoing_edge_has_gather(ctx.dag, pnode)) {
-                                continue;
-                            }
-                            const auto rs = collect_effective_read_sites(ctx.dag, chain_cand, fi);
-                            if (rs.size() != 1) {
-                                continue;
-                            }
-                            const int m_idx = rs[0].first;
-                            if (m_idx < 0 || m_idx == fi ||
-                                static_cast<size_t>(m_idx) >= ctx.dag.nodes.size()) {
-                                continue;
-                            }
-                            const FuncNode &mnode = ctx.dag.nodes[static_cast<size_t>(m_idx)];
-                            const FuncScheduleSpec &ms = chain_cand.funcs[static_cast<size_t>(m_idx)];
-                            if (mnode.stages.size() != 1 || !ms.stagings.empty() ||
-                                (ms.placement != PlacementKind::ComputeAt &&
-                                 ms.placement != PlacementKind::StoreAtComputeAt) ||
-                                ms.stages.empty() || ms.compute_at_func == pnode.name) {
-                                continue;
-                            }
-                            const SimulatedStage msim = simulate_stage_loops(mnode, ctx.trace, ms.stages[0]);
-                            std::string m_inner;
-                            if (msim.valid) {
-                                for (const SimulatedLoop &sl : msim.inner_to_outer) {
-                                    if (!sl.is_rvar && sl.annotation == LoopAnnotation::Serial) {
-                                        m_inner = sl.var;
-                                        break;
-                                    }
+            }
+            const FuncNode &sink_node = ctx.dag.nodes[static_cast<size_t>(sg.func_indices.back())];
+            const FuncScheduleSpec *sink_spec = base_tree.find_func(sink_name);
+            const bool sink_is_1d_strip = !has_outer_x_tile_split(sink_node, sink_spec);
+            if (has_high_fanout && sink_is_1d_strip) {
+                try_variant(DominanceLatticeLevel::OuterTileComputeAt, /*allow_inl=*/true,
+                            "kept shared intermediates at root with sibling compute_with and fused tails",
+                            /*keep_high_fanout=*/true);
+            }
+            if (static_cast<int>(sg.func_indices.size()) <=
+                ctx.tuning.tactics.non_inlined_lattice_max_nodes) {
+                try_variant(DominanceLatticeLevel::SlidingRing, /*allow_inl=*/false,
+                            "materialized stencil intermediates as folded sliding rings without inlining");
+                try_variant(DominanceLatticeLevel::OuterTileComputeAt, /*allow_inl=*/false,
+                            "staged boundary/stencil intermediates into per-tile L1/Stack buffers without inlining");
+            }
+            // Cascaded chain anchor (`P -> M -> C`): for multi-stage CPU subgraphs, attach
+            // small single-consumer producers directly at their realized intermediate consumer's
+            // inner loop (`M.pg_xo` / `M.y`) in L1/Stack rather than flattening everything onto
+            // the single root sink (e.g. `camera_pipe` `corrected@curved.x`, `bilateral_grid`
+            // `histogram@blurz.y`).
+            if (sg.func_indices.size() >= 3) {
+                ScheduleTree chain_cand = base_tree;
+                if (sweep_subgraph_lattice(ctx, sg, DominanceLatticeLevel::SlidingRing,
+                                           /*allow_inline=*/true, chain_cand)) {
+                    const uint64_t l1_half = tier_budget_bytes(ctx, MemoryTierId::L1D) / 2;
+                    const uint64_t stack_cap = tier_budget_bytes(ctx, MemoryTierId::CPUStack);
+                    const uint64_t cascade_cap = (std::min)(l1_half, stack_cap);
+                    std::set<std::string> cascaded;
+                    for (int fi : sg.func_indices) {
+                        if (fi < 0 || static_cast<size_t>(fi) >= ctx.dag.nodes.size()) {
+                            continue;
+                        }
+                        const FuncNode &pnode = ctx.dag.nodes[static_cast<size_t>(fi)];
+                        FuncScheduleSpec &ps = chain_cand.funcs[static_cast<size_t>(fi)];
+                        if (pnode.is_output || is_extern_func(pnode) ||
+                            (ps.placement != PlacementKind::ComputeAt &&
+                             ps.placement != PlacementKind::StoreAtComputeAt) ||
+                            ps.has_lock(ScheduleLock::Placement) ||
+                            !ps.stagings.empty() ||
+                            !nothing_anchored_to(chain_cand, pnode.name) ||
+                            any_outgoing_edge_has_gather(ctx.dag, pnode)) {
+                            continue;
+                        }
+                        const auto rs = collect_effective_read_sites(ctx.dag, chain_cand, fi);
+                        if (rs.size() != 1) {
+                            continue;
+                        }
+                        const int m_idx = rs[0].first;
+                        if (m_idx < 0 || m_idx == fi ||
+                            static_cast<size_t>(m_idx) >= ctx.dag.nodes.size()) {
+                            continue;
+                        }
+                        const FuncNode &mnode = ctx.dag.nodes[static_cast<size_t>(m_idx)];
+                        const FuncScheduleSpec &ms = chain_cand.funcs[static_cast<size_t>(m_idx)];
+                        if (mnode.stages.size() != 1 || !ms.stagings.empty() ||
+                            (ms.placement != PlacementKind::ComputeAt &&
+                             ms.placement != PlacementKind::StoreAtComputeAt) ||
+                            ms.stages.empty() || ms.compute_at_func == pnode.name) {
+                            continue;
+                        }
+                        const SimulatedStage msim = simulate_stage_loops(mnode, ctx.trace, ms.stages[0]);
+                        std::string m_inner;
+                        if (msim.valid) {
+                            for (const SimulatedLoop &sl : msim.inner_to_outer) {
+                                if (!sl.is_rvar && sl.annotation == LoopAnnotation::Serial) {
+                                    m_inner = sl.var;
+                                    break;
                                 }
                             }
-                            if (m_inner.empty()) {
-                                continue;
-                            }
-                            const auto mfp = compute_loop_footprint(mnode, ctx.trace, ms.stages[0], m_inner);
-                            if (!mfp.has_value()) {
-                                continue;
-                            }
-                            const std::vector<int64_t> pbox =
-                                compute_exact_producer_box_extents(ctx.dag, pnode, mnode, mfp->pure_box);
-                            const uint64_t pbytes = compute_box_bytes(pnode, pbox);
-                            if (pbytes > 0 && pbytes <= cascade_cap &&
-                                attach_compute_at(chain_cand, ctx.dag, fi, mnode.name, m_inner,
-                                                  MemoryType::Stack, /*hoist_storage=*/false)) {
-                                chain_cand.funcs[static_cast<size_t>(fi)].async_producer = false;
-                                retile_attached(chain_cand.funcs[static_cast<size_t>(fi)], pnode, ctx,
-                                                DominanceLatticeLevel::InnerSubtileComputeAt);
-                                cascaded.insert(pnode.name);
-                                cascaded.insert(mnode.name);
-                            }
                         }
-                        if (!cascaded.empty() && chain_cand.structural_hash() != base_tree.structural_hash()) {
-                            emit_move(out, std::string(name()) + ":CascadedChain", sink_name,
-                                      std::move(chain_cand), sg.id, std::move(cascaded), prio,
-                                      "cascaded single-consumer producers into intermediate inner loops in L1/Stack",
-                                      ScheduleLock::Placement | ScheduleLock::Storage | ScheduleLock::Stages);
+                        if (m_inner.empty()) {
+                            continue;
                         }
+                        const auto mfp = compute_loop_footprint(mnode, ctx.trace, ms.stages[0], m_inner);
+                        if (!mfp.has_value()) {
+                            continue;
+                        }
+                        const std::vector<int64_t> pbox =
+                            compute_exact_producer_box_extents(ctx.dag, pnode, mnode, mfp->pure_box);
+                        const uint64_t pbytes = compute_box_bytes(pnode, pbox);
+                        if (pbytes > 0 && pbytes <= cascade_cap &&
+                            attach_compute_at(chain_cand, ctx.dag, fi, mnode.name, m_inner,
+                                              MemoryType::Stack, /*hoist_storage=*/false)) {
+                            chain_cand.funcs[static_cast<size_t>(fi)].async_producer = false;
+                            retile_attached(chain_cand.funcs[static_cast<size_t>(fi)], pnode, ctx,
+                                            DominanceLatticeLevel::InnerSubtileComputeAt);
+                            cascaded.insert(pnode.name);
+                            cascaded.insert(mnode.name);
+                        }
+                    }
+                    if (!cascaded.empty() && chain_cand.structural_hash() != base_tree.structural_hash()) {
+                        emit_move(out, std::string("FuseSubgraph") + ":CascadedChain", sink_name,
+                                  std::move(chain_cand), sg.id, std::move(cascaded), prio,
+                                  "cascaded single-consumer producers into intermediate inner loops in L1/Stack",
+                                  ScheduleLock::Placement | ScheduleLock::Storage | ScheduleLock::Stages);
                     }
                 }
             }
         }
-        if (want_siblings) {
-            propose_sibling_fusion(ctx, base_tree, out);
-        }
     }
-};
+    if (want_siblings) {
+        propose_sibling_fusion(ctx, base_tree, out);
+    }
+}
 
 }  // namespace
 
-std::unique_ptr<ScheduleTactic> make_fuse_subgraph_tactic() {
-    return std::make_unique<FuseSubgraphTactic>();
-}
+const TacticDef fuse_subgraph_tactic{"FuseSubgraph",
+                                     TacticTrigger::Seed | TacticTrigger::GroupMerge | TacticTrigger::CegarPhase | TacticTrigger::LaunchBound | TacticTrigger::MemoryBound,
+                                     propose,
+                                     nullptr,
+                                     nullptr};
 
 }  // namespace ProfileGuided
 }  // namespace Autoscheduler

@@ -709,68 +709,59 @@ void propose_root_parallel_fuse(const TacticalContext &ctx,
 // Unified 1D placement-lattice navigator (`Inline <-> InnerLoop <-> StoreAt+ComputeAt <->
 // OuterTile <-> ComputeRoot`) combining Phase 2/3 `GroupMerge`, analytical `RecomputeOrStore`,
 // and Phase 4 CEGAR `OutwardHoist`, `InwardFusion`, `LcaLadderStep`, and `RootParallelFuse`.
-class PlaceFuncTactic final : public ScheduleTactic {
-public:
-    std::string_view name() const override {
-        return "PlaceFunc";
-    }
-    uint32_t triggers() const override {
-        return TacticTrigger::Seed | TacticTrigger::GroupMerge | TacticTrigger::CegarPhase |
-               TacticTrigger::MemoryBound | TacticTrigger::ComputeBound | TacticTrigger::LaunchBound;
-    }
-
-    std::string diagnose_missed(const ExplainContext &ctx, int func_idx) const override {
-        if (func_idx < 0 || static_cast<size_t>(func_idx) >= ctx.dag.nodes.size() ||
-            static_cast<size_t>(func_idx) >= ctx.tree.funcs.size()) {
-            return {};
-        }
-        const FuncNode &node = ctx.dag.nodes[static_cast<size_t>(func_idx)];
-        const FuncScheduleSpec &spec = ctx.tree.funcs[static_cast<size_t>(func_idx)];
-        if (ctx.hw_model.caps.is_gpu || node.is_output || spec.placement != PlacementKind::ComputeRoot ||
-            node.consumers.size() != 1 || node.stages.size() != 1) {
-            return {};
-        }
-        if (!sparse_gather_diagnostic(ctx, func_idx).empty()) {
-            return {};
-        }
-        const MemoryTierSpec *llc = ctx.hw_model.memory.find_tier(MemoryTierId::SLCOrLLC);
-        const double llc_cap = llc != nullptr && llc->capacity_bytes > 0 ?
-                                   static_cast<double>(llc->capacity_bytes) :
-                                   static_cast<double>(ctx.hw_model.raw_profile.cache_hierarchy.slc_or_l3_bytes);
-        const double buffer_bytes = effective_root_buffer_bytes(node, spec);
-        if (llc_cap > 0.0 && buffer_bytes > llc_cap) {
-            return "single-consumer intermediate larger than the last-level cache; fusing it into " +
-                   node.consumers[0] + " would avoid the DRAM round trip.";
-        }
+std::string diagnose_missed(const ExplainContext &ctx, int func_idx) {
+    if (func_idx < 0 || static_cast<size_t>(func_idx) >= ctx.dag.nodes.size() ||
+        static_cast<size_t>(func_idx) >= ctx.tree.funcs.size()) {
         return {};
     }
-
-    void propose(const TacticalContext &ctx,
-                 const ScheduleTree &base_tree,
-                 std::vector<ScheduleMove> &out) const override {
-        const bool want_seed = ctx.wants_seed();
-        const bool want_cegar = ctx.wants_cegar();
-        if (want_seed) {
-            propose_group_merge(ctx, base_tree, out);
-        }
-        if (want_seed && want_cegar) {
-            propose_recompute_or_store(ctx, base_tree, out);
-        }
-        if (want_cegar) {
-            propose_bottleneck_inline(ctx, base_tree, out);
-            propose_outward_hoist(ctx, base_tree, out);
-            propose_inward_fusion(ctx, base_tree, out);
-            propose_lca_ladder_step(ctx, base_tree, out);
-            propose_root_parallel_fuse(ctx, base_tree, out);
-        }
+    const FuncNode &node = ctx.dag.nodes[static_cast<size_t>(func_idx)];
+    const FuncScheduleSpec &spec = ctx.tree.funcs[static_cast<size_t>(func_idx)];
+    if (ctx.hw_model.caps.is_gpu || node.is_output || spec.placement != PlacementKind::ComputeRoot ||
+        node.consumers.size() != 1 || node.stages.size() != 1) {
+        return {};
     }
-};
+    if (!sparse_gather_diagnostic(ctx, func_idx).empty()) {
+        return {};
+    }
+    const MemoryTierSpec *llc = ctx.hw_model.memory.find_tier(MemoryTierId::SLCOrLLC);
+    const double llc_cap = llc != nullptr && llc->capacity_bytes > 0 ?
+                               static_cast<double>(llc->capacity_bytes) :
+                               static_cast<double>(ctx.hw_model.raw_profile.cache_hierarchy.slc_or_l3_bytes);
+    const double buffer_bytes = effective_root_buffer_bytes(node, spec);
+    if (llc_cap > 0.0 && buffer_bytes > llc_cap) {
+        return "single-consumer intermediate larger than the last-level cache; fusing it into " +
+               node.consumers[0] + " would avoid the DRAM round trip.";
+    }
+    return {};
+}
+
+void propose(const TacticalContext &ctx,
+             const ScheduleTree &base_tree,
+             std::vector<ScheduleMove> &out) {
+    const bool want_seed = ctx.wants_seed();
+    const bool want_cegar = ctx.wants_cegar();
+    if (want_seed) {
+        propose_group_merge(ctx, base_tree, out);
+    }
+    if (want_seed && want_cegar) {
+        propose_recompute_or_store(ctx, base_tree, out);
+    }
+    if (want_cegar) {
+        propose_bottleneck_inline(ctx, base_tree, out);
+        propose_outward_hoist(ctx, base_tree, out);
+        propose_inward_fusion(ctx, base_tree, out);
+        propose_lca_ladder_step(ctx, base_tree, out);
+        propose_root_parallel_fuse(ctx, base_tree, out);
+    }
+}
 
 }  // namespace
 
-std::unique_ptr<ScheduleTactic> make_place_func_tactic() {
-    return std::make_unique<PlaceFuncTactic>();
-}
+const TacticDef place_func_tactic{"PlaceFunc",
+                                  TacticTrigger::Seed | TacticTrigger::GroupMerge | TacticTrigger::CegarPhase | TacticTrigger::MemoryBound | TacticTrigger::ComputeBound | TacticTrigger::LaunchBound,
+                                  propose,
+                                  nullptr,
+                                  diagnose_missed};
 
 }  // namespace ProfileGuided
 }  // namespace Autoscheduler

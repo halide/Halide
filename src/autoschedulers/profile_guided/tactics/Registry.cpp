@@ -11,12 +11,6 @@ namespace Internal {
 namespace Autoscheduler {
 namespace ProfileGuided {
 
-void TacticRegistry::register_tactic(std::unique_ptr<ScheduleTactic> tactic) {
-    if (tactic != nullptr) {
-        tactics_.push_back(std::move(tactic));
-    }
-}
-
 std::vector<ScheduleMove> TacticRegistry::propose_raw_moves(const TacticalContext &ctx,
                                                             const ScheduleTree &base_tree,
                                                             uint32_t trigger_mask) const {
@@ -24,8 +18,8 @@ std::vector<ScheduleMove> TacticRegistry::propose_raw_moves(const TacticalContex
     eff_ctx.active_triggers = trigger_mask;
     const uint32_t req_phase = trigger_mask & TacticTrigger::PhaseMask;
     std::vector<ScheduleMove> raw_moves;
-    for (const auto &tactic : tactics_) {
-        const uint32_t t_trig = tactic->triggers();
+    for (const TacticDef *tactic : tactics_) {
+        const uint32_t t_trig = tactic->triggers;
         if ((t_trig & trigger_mask) == 0u) {
             continue;
         }
@@ -78,16 +72,16 @@ std::vector<ScheduleMove> TacticRegistry::propose_moves(const TacticalContext &c
 const TacticRegistry &TacticRegistry::default_registry() {
     static const TacticRegistry reg = []() {
         TacticRegistry r;
-        r.register_tactic(make_fuse_subgraph_tactic());
-        r.register_tactic(make_place_func_tactic());
-        r.register_tactic(make_split_consumers_tactic());
-        r.register_tactic(make_schedule_pyramid_tactic());
-        r.register_tactic(make_tile_reduction_tactic());
-        r.register_tactic(make_parallelize_reduction_tactic());
-        r.register_tactic(make_stage_operand_tactic());
-        r.register_tactic(make_tune_loops_tactic());
-        r.register_tactic(make_reorder_storage_tactic());
-        r.register_tactic(make_tune_execution_tactic());
+        r.register_tactic(fuse_subgraph_tactic);
+        r.register_tactic(place_func_tactic);
+        r.register_tactic(split_consumers_tactic);
+        r.register_tactic(schedule_pyramid_tactic);
+        r.register_tactic(tile_reduction_tactic);
+        r.register_tactic(parallelize_reduction_tactic);
+        r.register_tactic(stage_operand_tactic);
+        r.register_tactic(tune_loops_tactic);
+        r.register_tactic(reorder_storage_tactic);
+        r.register_tactic(tune_execution_tactic);
         return r;
     }();
     return reg;

@@ -252,7 +252,10 @@ void append_tactic_explanations(const ExplainContext &ectx,
     }
 
     if (spec.tactic_attributions.empty()) {
-        for (const auto &tactic : TacticRegistry::default_registry().tactics()) {
+        for (const TacticDef *tactic : TacticRegistry::default_registry().tactics()) {
+            if (tactic->explain_applied == nullptr) {
+                continue;
+            }
             std::string note = tactic->explain_applied(ectx, func_idx);
             if (!note.empty()) {
                 parts.push_back(std::move(note));
@@ -427,7 +430,10 @@ std::string explain_func(const ExplainContext &ectx,
 
     // Layer 4: Counterfactual checks from all registered tactics (deduplicated).
     std::set<std::string> seen_checks(checks.begin(), checks.end());
-    for (const auto &tactic : TacticRegistry::default_registry().tactics()) {
+    for (const TacticDef *tactic : TacticRegistry::default_registry().tactics()) {
+        if (tactic->diagnose_missed == nullptr) {
+            continue;
+        }
         std::string note = tactic->diagnose_missed(ectx, func_idx);
         if (!note.empty() && seen_checks.insert(note).second) {
             checks.push_back(std::move(note));

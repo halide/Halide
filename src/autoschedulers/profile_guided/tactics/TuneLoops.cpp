@@ -1142,103 +1142,93 @@ void propose_cegar_vector_and_locality(const TacticalContext &ctx,
 // Unified loop-nest tiling, folding, coarsening, vectorization, and tail-strategy tactic
 // combining Phase 2 `CacheBlockTiling`, `GpuThreadCoarsening`, and `SlidingRingFold` with
 // Phase 4 CEGAR `TileAndUnroll`, `UtilizationAndTail`, and `VectorAndLocality`.
-class TuneLoopsTactic final : public ScheduleTactic {
-public:
-    std::string_view name() const override {
-        return "TuneLoops";
-    }
-    uint32_t triggers() const override {
-        return TacticTrigger::Seed | TacticTrigger::GroupMerge | TacticTrigger::CegarPhase |
-               TacticTrigger::MemoryBound | TacticTrigger::ComputeBound |
-               TacticTrigger::LowParallelism;
-    }
-
-    std::string explain_applied(const ExplainContext &ctx, int func_idx) const override {
-        if (func_idx < 0 || static_cast<size_t>(func_idx) >= ctx.tree.funcs.size()) {
-            return {};
-        }
-        const FuncScheduleSpec &spec = ctx.tree.funcs[static_cast<size_t>(func_idx)];
-        if (spec.placement == PlacementKind::ComputeRoot && !spec.stages.empty()) {
-            for (const SplitDirective &sp : spec.stages[0].splits) {
-                if (sp.outer_var == "pg_inv_yo") {
-                    return "Inverts outer broadcast slice loops inside spatial strip parallelism to avoid redundant lower-dimensional producer work.";
-                }
-            }
-        }
+std::string explain_applied(const ExplainContext &ctx, int func_idx) {
+    if (func_idx < 0 || static_cast<size_t>(func_idx) >= ctx.tree.funcs.size()) {
         return {};
     }
+    const FuncScheduleSpec &spec = ctx.tree.funcs[static_cast<size_t>(func_idx)];
+    if (spec.placement == PlacementKind::ComputeRoot && !spec.stages.empty()) {
+        for (const SplitDirective &sp : spec.stages[0].splits) {
+            if (sp.outer_var == "pg_inv_yo") {
+                return "Inverts outer broadcast slice loops inside spatial strip parallelism to avoid redundant lower-dimensional producer work.";
+            }
+        }
+    }
+    return {};
+}
 
-    std::string diagnose_missed(const ExplainContext &ctx, int func_idx) const override {
-        if (ctx.hw_model.caps.is_gpu || func_idx < 0 ||
-            static_cast<size_t>(func_idx) >= ctx.dag.nodes.size() ||
-            static_cast<size_t>(func_idx) >= ctx.tree.funcs.size()) {
-            return {};
-        }
-        const FuncNode &node = ctx.dag.nodes[static_cast<size_t>(func_idx)];
-        const FuncScheduleSpec &spec = ctx.tree.funcs[static_cast<size_t>(func_idx)];
-        if (is_extern_func(node) || node.root_bounds.size() < 2) {
-            return {};
-        }
-        if (!node.is_output && spec.placement == PlacementKind::StoreAtComputeAt &&
-            !spec.fold_storage.has_value()) {
-            const int64_t span_y = max_outgoing_stencil_span(ctx.dag, node, 1);
-            if (span_y >= 2 && span_y <= ctx.tuning.tactics.max_sliding_span_y &&
-                node.root_bounds[1].extent_est >= 32) {
-                return "sliding window along " + node.root_bounds[1].var +
-                       " has no explicit fold_storage; a power-of-two ring buffer bounds its L1/L2 footprint.";
-            }
-        }
-        if (spec.placement == PlacementKind::ComputeRoot && !spec.stages.empty() &&
-            spec.stages[0].splits.empty() && node.root_bounds[1].extent_est >= 64) {
-            const uint64_t l1_budget = tier_budget_bytes(ctx, MemoryTierId::L1D);
-            const uint64_t row_bytes =
-                static_cast<uint64_t>((std::max<int64_t>)(1, node.root_bounds[0].extent_est)) *
-                static_cast<uint64_t>((std::max)(1, node.bytes_per_point));
-            if (row_bytes > l1_budget * 2) {
-                return "large 2D root stage (row " + format_bytes(static_cast<double>(row_bytes)) +
-                       " > L1D budget) has no spatial tiling splits.";
-            }
-        }
+std::string diagnose_missed(const ExplainContext &ctx, int func_idx) {
+    if (ctx.hw_model.caps.is_gpu || func_idx < 0 ||
+        static_cast<size_t>(func_idx) >= ctx.dag.nodes.size() ||
+        static_cast<size_t>(func_idx) >= ctx.tree.funcs.size()) {
         return {};
     }
-
-    void propose(const TacticalContext &ctx,
-                 const ScheduleTree &base_tree,
-                 std::vector<ScheduleMove> &out) const override {
-        if (ctx.wants_seed()) {
-            propose_sliding_ring_fold(ctx, base_tree, out);
-            propose_cache_block_tiling(ctx, base_tree, out);
-            propose_gpu_thread_coarsening(ctx, base_tree, out);
-            propose_transpose_scan_tiling(ctx, base_tree, out);
-            if (!ctx.hw_model.caps.is_gpu) {
-                for (const FuncNode &rnode : ctx.dag.nodes) {
-                    if (ctx.target_subgraph_id >= 0 && rnode.subgraph_id != ctx.target_subgraph_id) {
-                        continue;
-                    }
-                    propose_invert_broadcast(ctx, base_tree, rnode, out);
-                }
-            }
+    const FuncNode &node = ctx.dag.nodes[static_cast<size_t>(func_idx)];
+    const FuncScheduleSpec &spec = ctx.tree.funcs[static_cast<size_t>(func_idx)];
+    if (is_extern_func(node) || node.root_bounds.size() < 2) {
+        return {};
+    }
+    if (!node.is_output && spec.placement == PlacementKind::StoreAtComputeAt &&
+        !spec.fold_storage.has_value()) {
+        const int64_t span_y = max_outgoing_stencil_span(ctx.dag, node, 1);
+        if (span_y >= 2 && span_y <= ctx.tuning.tactics.max_sliding_span_y &&
+            node.root_bounds[1].extent_est >= 32) {
+            return "sliding window along " + node.root_bounds[1].var +
+                   " has no explicit fold_storage; a power-of-two ring buffer bounds its L1/L2 footprint.";
         }
-        if (ctx.wants_cegar()) {
-            for (int b_idx : resolve_cegar_bottlenecks(ctx)) {
-                if (b_idx < 0 || b_idx >= static_cast<int>(ctx.dag.nodes.size())) {
+    }
+    if (spec.placement == PlacementKind::ComputeRoot && !spec.stages.empty() &&
+        spec.stages[0].splits.empty() && node.root_bounds[1].extent_est >= 64) {
+        const uint64_t l1_budget = tier_budget_bytes(ctx, MemoryTierId::L1D);
+        const uint64_t row_bytes =
+            static_cast<uint64_t>((std::max<int64_t>)(1, node.root_bounds[0].extent_est)) *
+            static_cast<uint64_t>((std::max)(1, node.bytes_per_point));
+        if (row_bytes > l1_budget * 2) {
+            return "large 2D root stage (row " + format_bytes(static_cast<double>(row_bytes)) +
+                   " > L1D budget) has no spatial tiling splits.";
+        }
+    }
+    return {};
+}
+
+void propose(const TacticalContext &ctx,
+             const ScheduleTree &base_tree,
+             std::vector<ScheduleMove> &out) {
+    if (ctx.wants_seed()) {
+        propose_sliding_ring_fold(ctx, base_tree, out);
+        propose_cache_block_tiling(ctx, base_tree, out);
+        propose_gpu_thread_coarsening(ctx, base_tree, out);
+        propose_transpose_scan_tiling(ctx, base_tree, out);
+        if (!ctx.hw_model.caps.is_gpu) {
+            for (const FuncNode &rnode : ctx.dag.nodes) {
+                if (ctx.target_subgraph_id >= 0 && rnode.subgraph_id != ctx.target_subgraph_id) {
                     continue;
                 }
-                const FuncNode &node = ctx.dag.nodes[static_cast<size_t>(b_idx)];
-                const FuncProfileMetrics metrics = lookup_func_metrics(ctx, node.name);
-                propose_cegar_utilization_moves(ctx, base_tree, node, metrics, out);
-                propose_cegar_vector_and_locality(ctx, base_tree, node, metrics, out);
-                propose_cegar_tile_and_unroll(ctx, base_tree, node, out);
+                propose_invert_broadcast(ctx, base_tree, rnode, out);
             }
         }
     }
-};
+    if (ctx.wants_cegar()) {
+        for (int b_idx : resolve_cegar_bottlenecks(ctx)) {
+            if (b_idx < 0 || b_idx >= static_cast<int>(ctx.dag.nodes.size())) {
+                continue;
+            }
+            const FuncNode &node = ctx.dag.nodes[static_cast<size_t>(b_idx)];
+            const FuncProfileMetrics metrics = lookup_func_metrics(ctx, node.name);
+            propose_cegar_utilization_moves(ctx, base_tree, node, metrics, out);
+            propose_cegar_vector_and_locality(ctx, base_tree, node, metrics, out);
+            propose_cegar_tile_and_unroll(ctx, base_tree, node, out);
+        }
+    }
+}
 
 }  // namespace
 
-std::unique_ptr<ScheduleTactic> make_tune_loops_tactic() {
-    return std::make_unique<TuneLoopsTactic>();
-}
+const TacticDef tune_loops_tactic{"TuneLoops",
+                                  TacticTrigger::Seed | TacticTrigger::GroupMerge | TacticTrigger::CegarPhase | TacticTrigger::MemoryBound | TacticTrigger::ComputeBound | TacticTrigger::LowParallelism,
+                                  propose,
+                                  explain_applied,
+                                  diagnose_missed};
 
 }  // namespace ProfileGuided
 }  // namespace Autoscheduler

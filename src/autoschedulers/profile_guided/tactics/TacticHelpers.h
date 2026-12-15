@@ -8,7 +8,6 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <memory>
 #include <set>
 #include <string>
 #include <vector>
@@ -125,17 +124,17 @@ void split_loop_in_place(StageScheduleSpec &st,
                          TailStrategy tail,
                          bool is_rvar);
 
-// Orthogonal tactic factories registered in `tactics/Registry.cpp`.
-std::unique_ptr<ScheduleTactic> make_fuse_subgraph_tactic();
-std::unique_ptr<ScheduleTactic> make_parallelize_reduction_tactic();
-std::unique_ptr<ScheduleTactic> make_place_func_tactic();
-std::unique_ptr<ScheduleTactic> make_reorder_storage_tactic();
-std::unique_ptr<ScheduleTactic> make_schedule_pyramid_tactic();
-std::unique_ptr<ScheduleTactic> make_split_consumers_tactic();
-std::unique_ptr<ScheduleTactic> make_stage_operand_tactic();
-std::unique_ptr<ScheduleTactic> make_tile_reduction_tactic();
-std::unique_ptr<ScheduleTactic> make_tune_execution_tactic();
-std::unique_ptr<ScheduleTactic> make_tune_loops_tactic();
+// The tactics registered in `TacticRegistry::default_registry()`, defined one per `tactics/*.cpp`.
+extern const TacticDef fuse_subgraph_tactic;
+extern const TacticDef parallelize_reduction_tactic;
+extern const TacticDef place_func_tactic;
+extern const TacticDef reorder_storage_tactic;
+extern const TacticDef schedule_pyramid_tactic;
+extern const TacticDef split_consumers_tactic;
+extern const TacticDef stage_operand_tactic;
+extern const TacticDef tile_reduction_tactic;
+extern const TacticDef tune_execution_tactic;
+extern const TacticDef tune_loops_tactic;
 
 }  // namespace ProfileGuided
 }  // namespace Autoscheduler

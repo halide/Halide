@@ -12,7 +12,6 @@
 
 #include <cstdint>
 #include <map>
-#include <memory>
 #include <set>
 #include <string>
 #include <string_view>
@@ -44,7 +43,7 @@ constexpr uint32_t All = Seed | GroupMerge | Cegar;
 
 struct DecisionLog;
 
-// Read-only context passed to `ScheduleTactic::explain_applied` and `diagnose_missed`.
+// Read-only context passed to `TacticDef::explain_applied` and `diagnose_missed`.
 struct ExplainContext {
     const FuncGraphInfo &dag;
     const ScheduleTree &tree;
@@ -115,38 +114,31 @@ struct ScheduleMove {
     uint32_t domains_mask = 0;
 };
 
-class ScheduleTactic {
-public:
-    virtual ~ScheduleTactic() = default;
-    virtual std::string_view name() const = 0;
-    virtual uint32_t triggers() const {
-        return TacticTrigger::All;
-    }
-    virtual void propose(const TacticalContext &ctx,
-                         const ScheduleTree &base_tree,
-                         std::vector<ScheduleMove> &out) const = 0;
-
-    // Post-hoc recognition: if this tactic's pattern is active on `func_idx` in `ctx.tree`
-    // (used when explaining schedules without attached search provenance), return a short
-    // plain-language sentence describing it; otherwise return empty.
-    virtual std::string explain_applied(const ExplainContext &, int) const {
-        return {};
-    }
-
-    // Counterfactual diagnostic: if this tactic did NOT fire on `func_idx` in `ctx.tree` but its
-    // algebra/cost trigger looks compelling, return a short check note (without the "Check: "
-    // prefix); otherwise return empty.
-    virtual std::string diagnose_missed(const ExplainContext &, int) const {
-        return {};
-    }
+// A scheduling tactic: a named, stateless set of functions dispatched by `TacticRegistry`.
+struct TacticDef {
+    std::string_view name;
+    // Search phases and bottleneck symptoms (`TacticTrigger` bits) this tactic responds to.
+    uint32_t triggers = TacticTrigger::All;
+    // Appends this tactic's candidate moves on `base_tree` to `out`.
+    void (*propose)(const TacticalContext &ctx, const ScheduleTree &base_tree, std::vector<ScheduleMove> &out) =
+        nullptr;
+    // Optional post-hoc recognition: if this tactic's pattern is active on `func_idx` in `ctx.tree`
+    // (used when explaining schedules without attached search provenance), returns a short
+    // plain-language sentence describing it; otherwise empty.
+    std::string (*explain_applied)(const ExplainContext &ctx, int func_idx) = nullptr;
+    // Optional counterfactual diagnostic: if this tactic did NOT fire on `func_idx` in `ctx.tree`
+    // but its algebra/cost trigger looks compelling, returns a short check note (without the
+    // "Check: " prefix); otherwise empty.
+    std::string (*diagnose_missed)(const ExplainContext &ctx, int func_idx) = nullptr;
 };
 
 class TacticRegistry {
 public:
-    TacticRegistry() = default;
-
-    void register_tactic(std::unique_ptr<ScheduleTactic> tactic);
-    const std::vector<std::unique_ptr<ScheduleTactic>> &tactics() const {
+    // Registers `tactic`, which must outlive the registry.
+    void register_tactic(const TacticDef &tactic) {
+        tactics_.push_back(&tactic);
+    }
+    const std::vector<const TacticDef *> &tactics() const {
         return tactics_;
     }
 
@@ -168,7 +160,7 @@ public:
     static const TacticRegistry &default_registry();
 
 private:
-    std::vector<std::unique_ptr<ScheduleTactic>> tactics_;
+    std::vector<const TacticDef *> tactics_;
 };
 
 // Classifies measured bottleneck counters on `node` into active `TacticTrigger` bits.

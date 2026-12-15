@@ -870,62 +870,6 @@ void propose_double_stage_register(const TacticalContext &ctx,
 // Unified memory-hierarchy operand staging and tier-promotion tactic covering `MemoryTierPromotion`,
 // `EdgeOperandStaging`, `RVarSliceStaging`, `ExternalGatherStaging`, `AsyncSharedCopy`, and
 // `DoubleStageRegister`.
-class StageOperandTactic final : public ScheduleTactic {
-public:
-    std::string_view name() const override {
-        return "StageOperand";
-    }
-    uint32_t triggers() const override {
-        return TacticTrigger::Seed | TacticTrigger::GroupMerge |
-               TacticTrigger::MemoryBound | TacticTrigger::ComputeBound |
-               TacticTrigger::GatherScatter;
-    }
-
-    std::string explain_applied(const ExplainContext &ctx, int func_idx) const override {
-        if (func_idx < 0 || static_cast<size_t>(func_idx) >= ctx.tree.funcs.size()) {
-            return {};
-        }
-        const FuncScheduleSpec &spec = ctx.tree.funcs[static_cast<size_t>(func_idx)];
-        for (const StagingSpec &vn : spec.stagings) {
-            if (vn.kind == StagingKind::WrapEdge && vn.memory_type == MemoryType::GPUSharedAsync) {
-                return "Uses hardware asynchronous global-to-shared copies (cp.async) to overlap operand staging with compute.";
-            }
-        }
-        return {};
-    }
-
-    std::string diagnose_missed(const ExplainContext &ctx, int func_idx) const override {
-        if (!ctx.hw_model.caps.is_gpu || func_idx < 0 ||
-            static_cast<size_t>(func_idx) >= ctx.dag.nodes.size() ||
-            static_cast<size_t>(func_idx) >= ctx.tree.funcs.size()) {
-            return {};
-        }
-        const FuncNode &node = ctx.dag.nodes[static_cast<size_t>(func_idx)];
-        const FuncScheduleSpec &spec = ctx.tree.funcs[static_cast<size_t>(func_idx)];
-        if (!ctx.hw_model.caps.async_copy_units.empty()) {
-            for (const StagingSpec &vn : spec.stagings) {
-                const FuncNode *anchor = ctx.dag.find_node(vn.effective_anchor_func());
-                if (wrap_edge_supports_async_copy(node, anchor, vn, ctx.hw_model.caps)) {
-                    return "shared-memory .in() panel qualifies for hardware cp.async (GPUSharedAsync) to hide global load latency.";
-                }
-            }
-        }
-        if (!node.is_output && !is_extern_func(node) &&
-            spec.placement == PlacementKind::ComputeAt &&
-            spec.memory_type == MemoryType::Auto && spec.est_l1_bytes > 0) {
-            const uint64_t sh_budget = tier_budget_bytes(ctx, MemoryTierId::GPUShared);
-            const bool has_stencil_reuse =
-                max_outgoing_stencil_span(ctx.dag, node, 0) > 1 ||
-                max_outgoing_stencil_span(ctx.dag, node, 1) > 1 ||
-                node.consumers.size() >= 2;
-            if (has_stencil_reuse && spec.est_l1_bytes <= sh_budget / 2) {
-                return "nested GPU producer (" + format_bytes(static_cast<double>(spec.est_l1_bytes)) +
-                       ") fits comfortably in GPU shared memory but uses default memory.";
-            }
-        }
-        return {};
-    }
-
 struct StencilChainEdge {
     int prod_idx = -1;
     int cons_idx = -1;
@@ -933,7 +877,7 @@ struct StencilChainEdge {
     int64_t halo_y = 0;
 };
 
-static std::vector<StencilChainEdge> collect_gpu_stencil_chain_edges(
+std::vector<StencilChainEdge> collect_gpu_stencil_chain_edges(
     const TacticalContext &ctx,
     const ScheduleTree &base_tree,
     const Subgraph &sg,
@@ -980,18 +924,18 @@ static std::vector<StencilChainEdge> collect_gpu_stencil_chain_edges(
     return edges;
 }
 
-static void emit_gpu_chain_staging_for_shape(const TacticalContext &ctx,
-                                             const ScheduleTree &base_tree,
-                                             const Subgraph &sg,
-                                             const std::vector<StencilChainEdge> &chain_edges,
-                                             int load_bx,
-                                             int load_by,
-                                             int coarsen,
-                                             uint64_t cap,
-                                             size_t min_edges,
-                                             double prio,
-                                             bool shrink_halo_x,
-                                             std::vector<ScheduleMove> &out) {
+void emit_gpu_chain_staging_for_shape(const TacticalContext &ctx,
+                                      const ScheduleTree &base_tree,
+                                      const Subgraph &sg,
+                                      const std::vector<StencilChainEdge> &chain_edges,
+                                      int load_bx,
+                                      int load_by,
+                                      int coarsen,
+                                      uint64_t cap,
+                                      size_t min_edges,
+                                      double prio,
+                                      bool shrink_halo_x,
+                                      std::vector<ScheduleMove> &out) {
     // Shrink consumer output threads by the stencil halo when it lands on exact warp-aligned
     // shared tile dimensions (`eff_bx * coarsen + halo_x == load_bx * coarsen`), eliminating
     // remainder `GuardWithIf` iterations in the cooperative shared-memory loader.
@@ -1144,9 +1088,9 @@ static void emit_gpu_chain_staging_for_shape(const TacticalContext &ctx,
 // Uniformly stages every root-to-root stencil edge in a deep 2D GPU stencil chain (e.g. 32-stage
 // 5x5 stencil chains) into `GPUShared` (`.in()`) and optionally double-stages loads into `Register`
 // (`.in().in()`) with thread coarsening and halo-aligned shared tiles.
-static void propose_gpu_chain_shared_staging(const TacticalContext &ctx,
-                                             const ScheduleTree &base_tree,
-                                             std::vector<ScheduleMove> &out) {
+void propose_gpu_chain_shared_staging(const TacticalContext &ctx,
+                                      const ScheduleTree &base_tree,
+                                      std::vector<ScheduleMove> &out) {
     if (!ctx.hw_model.caps.is_gpu) {
         return;
     }
@@ -1231,24 +1175,70 @@ static void propose_gpu_chain_shared_staging(const TacticalContext &ctx,
     }
 }
 
-    void propose(const TacticalContext &ctx,
-                 const ScheduleTree &base_tree,
-                 std::vector<ScheduleMove> &out) const override {
-        propose_memory_tier_promotion(ctx, base_tree, out);
-        propose_edge_operand_staging(ctx, base_tree, out);
-        propose_gpu_chain_shared_staging(ctx, base_tree, out);
-        propose_rvar_slice_staging(ctx, base_tree, out);
-        propose_external_gather_staging(ctx, base_tree, out);
-        propose_async_shared_copy(ctx, base_tree, out);
-        propose_double_stage_register(ctx, base_tree, out);
+std::string explain_applied(const ExplainContext &ctx, int func_idx) {
+    if (func_idx < 0 || static_cast<size_t>(func_idx) >= ctx.tree.funcs.size()) {
+        return {};
     }
-};
+    const FuncScheduleSpec &spec = ctx.tree.funcs[static_cast<size_t>(func_idx)];
+    for (const StagingSpec &vn : spec.stagings) {
+        if (vn.kind == StagingKind::WrapEdge && vn.memory_type == MemoryType::GPUSharedAsync) {
+            return "Uses hardware asynchronous global-to-shared copies (cp.async) to overlap operand staging with compute.";
+        }
+    }
+    return {};
+}
+
+std::string diagnose_missed(const ExplainContext &ctx, int func_idx) {
+    if (!ctx.hw_model.caps.is_gpu || func_idx < 0 ||
+        static_cast<size_t>(func_idx) >= ctx.dag.nodes.size() ||
+        static_cast<size_t>(func_idx) >= ctx.tree.funcs.size()) {
+        return {};
+    }
+    const FuncNode &node = ctx.dag.nodes[static_cast<size_t>(func_idx)];
+    const FuncScheduleSpec &spec = ctx.tree.funcs[static_cast<size_t>(func_idx)];
+    if (!ctx.hw_model.caps.async_copy_units.empty()) {
+        for (const StagingSpec &vn : spec.stagings) {
+            const FuncNode *anchor = ctx.dag.find_node(vn.effective_anchor_func());
+            if (wrap_edge_supports_async_copy(node, anchor, vn, ctx.hw_model.caps)) {
+                return "shared-memory .in() panel qualifies for hardware cp.async (GPUSharedAsync) to hide global load latency.";
+            }
+        }
+    }
+    if (!node.is_output && !is_extern_func(node) &&
+        spec.placement == PlacementKind::ComputeAt &&
+        spec.memory_type == MemoryType::Auto && spec.est_l1_bytes > 0) {
+        const uint64_t sh_budget = tier_budget_bytes(ctx, MemoryTierId::GPUShared);
+        const bool has_stencil_reuse =
+            max_outgoing_stencil_span(ctx.dag, node, 0) > 1 ||
+            max_outgoing_stencil_span(ctx.dag, node, 1) > 1 ||
+            node.consumers.size() >= 2;
+        if (has_stencil_reuse && spec.est_l1_bytes <= sh_budget / 2) {
+            return "nested GPU producer (" + format_bytes(static_cast<double>(spec.est_l1_bytes)) +
+                   ") fits comfortably in GPU shared memory but uses default memory.";
+        }
+    }
+    return {};
+}
+
+void propose(const TacticalContext &ctx,
+             const ScheduleTree &base_tree,
+             std::vector<ScheduleMove> &out) {
+    propose_memory_tier_promotion(ctx, base_tree, out);
+    propose_edge_operand_staging(ctx, base_tree, out);
+    propose_gpu_chain_shared_staging(ctx, base_tree, out);
+    propose_rvar_slice_staging(ctx, base_tree, out);
+    propose_external_gather_staging(ctx, base_tree, out);
+    propose_async_shared_copy(ctx, base_tree, out);
+    propose_double_stage_register(ctx, base_tree, out);
+}
 
 }  // namespace
 
-std::unique_ptr<ScheduleTactic> make_stage_operand_tactic() {
-    return std::make_unique<StageOperandTactic>();
-}
+const TacticDef stage_operand_tactic{"StageOperand",
+                                     TacticTrigger::Seed | TacticTrigger::GroupMerge | TacticTrigger::MemoryBound | TacticTrigger::ComputeBound | TacticTrigger::GatherScatter,
+                                     propose,
+                                     explain_applied,
+                                     diagnose_missed};
 
 }  // namespace ProfileGuided
 }  // namespace Autoscheduler

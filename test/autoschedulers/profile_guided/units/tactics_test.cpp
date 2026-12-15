@@ -354,18 +354,13 @@ PGAS_TEST(contraction_tactic_metal_simdgroup_matrix) {
     return true;
 }
 
-// Custom user/research ScheduleTactic plugs into TacticRegistry without touching core passes.
+// A custom user/research TacticDef plugs into TacticRegistry without touching core passes.
 PGAS_TEST(custom_tactic_plugs_into_registry) {
     Var x("x"), y("y");
 
-    class CustomPrefetchTactic final : public ScheduleTactic {
-    public:
-        std::string_view name() const override {
-            return "CustomTestTactic";
-        }
-        void propose(const TacticalContext &ctx,
-                     const ScheduleTree &base_tree,
-                     std::vector<ScheduleMove> &out) const override {
+    const TacticDef custom_tactic{
+        "CustomTestTactic", TacticTrigger::All,
+        [](const TacticalContext &ctx, const ScheduleTree &base_tree, std::vector<ScheduleMove> &out) {
             for (const FuncNode &fn : ctx.dag.nodes) {
                 if (fn.is_output && !fn.root_bounds.empty()) {
                     ScheduleTree c = base_tree;
@@ -376,11 +371,10 @@ PGAS_TEST(custom_tactic_plugs_into_registry) {
                     st.bindings = {{"ct_xi", LoopAnnotation::Vectorize, false},
                                    {fn.root_bounds[1].var, LoopAnnotation::Parallel, false}};
                     tile_and_order_stage(c, ctx.dag, fn.topo_index, std::move(st));
-                    out.push_back({std::string(name()), fn.name, std::move(c), -100.0});
+                    out.push_back({"CustomTestTactic", fn.name, std::move(c), -100.0});
                 }
             }
-        }
-    };
+        }};
 
     ImageParam in(Float(32), 2, "ct_in");
     in.set_estimates({{0, 64}, {0, 64}});
@@ -396,7 +390,7 @@ PGAS_TEST(custom_tactic_plugs_into_registry) {
     ScheduleTree base = generate_baseline_schedule(dag, cpu_t, hw);
 
     TacticRegistry custom_reg;
-    custom_reg.register_tactic(std::make_unique<CustomPrefetchTactic>());
+    custom_reg.register_tactic(custom_tactic);
     auto moves = custom_reg.propose_moves(TacticalContext{dag, nullptr, cpu_t, hm, TuningConfig{}}, base);
     PGAS_CHECK(moves.size() == 1 && moves[0].tactic_name == "CustomTestTactic");
     return true;

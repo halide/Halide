@@ -681,37 +681,28 @@ void propose_soft_cut_clones(const TacticalContext &ctx,
 
 // Unified `clone_in` consumer-cone splitter covering Phase 2/3 sparse-gather & disjoint-consumer
 // cone splits and Phase 4 CEGAR multi-consumer soft-cut cloning.
-class SplitConsumersTactic final : public ScheduleTactic {
-public:
-    std::string_view name() const override {
-        return "SplitConsumers";
-    }
-    uint32_t triggers() const override {
-        return TacticTrigger::Seed | TacticTrigger::GroupMerge | TacticTrigger::CegarPhase |
-               TacticTrigger::GatherScatter | TacticTrigger::MemoryBound | TacticTrigger::LaunchBound;
-    }
+std::string diagnose_missed(const ExplainContext &ctx, int func_idx) {
+    return sparse_gather_diagnostic(ctx, func_idx);
+}
 
-    std::string diagnose_missed(const ExplainContext &ctx, int func_idx) const override {
-        return sparse_gather_diagnostic(ctx, func_idx);
+void propose(const TacticalContext &ctx,
+             const ScheduleTree &base_tree,
+             std::vector<ScheduleMove> &out) {
+    if (ctx.wants_seed()) {
+        propose_gather_split_cones(ctx, base_tree, out);
     }
-
-    void propose(const TacticalContext &ctx,
-                 const ScheduleTree &base_tree,
-                 std::vector<ScheduleMove> &out) const override {
-        if (ctx.wants_seed()) {
-            propose_gather_split_cones(ctx, base_tree, out);
-        }
-        if (ctx.wants_cegar()) {
-            propose_soft_cut_clones(ctx, base_tree, out);
-        }
+    if (ctx.wants_cegar()) {
+        propose_soft_cut_clones(ctx, base_tree, out);
     }
-};
+}
 
 }  // namespace
 
-std::unique_ptr<ScheduleTactic> make_split_consumers_tactic() {
-    return std::make_unique<SplitConsumersTactic>();
-}
+const TacticDef split_consumers_tactic{"SplitConsumers",
+                                       TacticTrigger::Seed | TacticTrigger::GroupMerge | TacticTrigger::CegarPhase | TacticTrigger::GatherScatter | TacticTrigger::MemoryBound | TacticTrigger::LaunchBound,
+                                       propose,
+                                       nullptr,
+                                       diagnose_missed};
 
 }  // namespace ProfileGuided
 }  // namespace Autoscheduler

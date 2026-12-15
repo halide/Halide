@@ -166,35 +166,27 @@ void propose_cross_cut_storage_order_moves(const TacticalContext &ctx,
     }
 }
 
-class ReorderStorageTactic final : public ScheduleTactic {
-public:
-    std::string_view name() const override {
-        return "ReorderStorage";
-    }
-    uint32_t triggers() const override {
-        return TacticTrigger::CegarPhase | TacticTrigger::GatherScatter | TacticTrigger::MemoryBound;
-    }
-
-    void propose(const TacticalContext &ctx,
-                 const ScheduleTree &base_tree,
-                 std::vector<ScheduleMove> &out) const override {
-        for (int b_idx : resolve_cegar_bottlenecks(ctx)) {
-            if (b_idx < 0 || b_idx >= static_cast<int>(ctx.dag.nodes.size())) {
-                continue;
-            }
-            const FuncNode &node = ctx.dag.nodes[static_cast<size_t>(b_idx)];
-            const FuncProfileMetrics metrics = lookup_func_metrics(ctx, node.name);
-            propose_gather_scatter_moves(ctx, base_tree, node, metrics, out);
-            propose_cross_cut_storage_order_moves(ctx, base_tree, node, out);
+void propose(const TacticalContext &ctx,
+             const ScheduleTree &base_tree,
+             std::vector<ScheduleMove> &out) {
+    for (int b_idx : resolve_cegar_bottlenecks(ctx)) {
+        if (b_idx < 0 || b_idx >= static_cast<int>(ctx.dag.nodes.size())) {
+            continue;
         }
+        const FuncNode &node = ctx.dag.nodes[static_cast<size_t>(b_idx)];
+        const FuncProfileMetrics metrics = lookup_func_metrics(ctx, node.name);
+        propose_gather_scatter_moves(ctx, base_tree, node, metrics, out);
+        propose_cross_cut_storage_order_moves(ctx, base_tree, node, out);
     }
-};
+}
 
 }  // namespace
 
-std::unique_ptr<ScheduleTactic> make_reorder_storage_tactic() {
-    return std::make_unique<ReorderStorageTactic>();
-}
+const TacticDef reorder_storage_tactic{"ReorderStorage",
+                                       TacticTrigger::CegarPhase | TacticTrigger::GatherScatter | TacticTrigger::MemoryBound,
+                                       propose,
+                                       nullptr,
+                                       nullptr};
 
 }  // namespace ProfileGuided
 }  // namespace Autoscheduler
