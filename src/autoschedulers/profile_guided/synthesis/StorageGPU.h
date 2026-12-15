@@ -1,5 +1,5 @@
-#ifndef HALIDE_PROFILE_GUIDED_SYNTHESIS_STORAGE_H
-#define HALIDE_PROFILE_GUIDED_SYNTHESIS_STORAGE_H
+#ifndef HALIDE_PROFILE_GUIDED_SYNTHESIS_STORAGE_G_P_U_H
+#define HALIDE_PROFILE_GUIDED_SYNTHESIS_STORAGE_G_P_U_H
 
 // Stateless GPU shared-memory and two-level register staging helpers shared by tactics.
 
@@ -7,7 +7,7 @@
 #include "analysis/Analyzer.h"
 #include "hardware/Profile.h"
 #include "schedule/Schedule.h"
-#include "synthesis/CandidateConfig.h"
+#include "synthesis/Synthesis.h"
 
 #include <cstdint>
 #include <utility>
@@ -61,4 +61,4 @@ void try_attach_register_load_stage_in(const FuncGraphInfo &dag,
 }  // namespace Internal
 }  // namespace Halide
 
-#endif  // HALIDE_PROFILE_GUIDED_SYNTHESIS_STORAGE_H
+#endif  // HALIDE_PROFILE_GUIDED_SYNTHESIS_STORAGE_G_P_U_H

@@ -6,7 +6,7 @@
 #include "analysis/ProxyTrace.h"
 #include "hardware/Model.h"
 #include "pruner/Pruner.h"
-#include "schedule/State.h"
+#include "schedule/Simulation.h"
 #include "synthesis/Candidates.h"
 
 namespace {

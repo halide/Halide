@@ -7,7 +7,7 @@
 #include "analysis/Analyzer.h"
 #include "hardware/Model.h"
 #include "runner/Runner.h"
-#include "schedule/State.h"
+#include "schedule/Simulation.h"
 #include "synthesis/Rewrites.h"
 
 #include <cstdint>

@@ -1,5 +1,5 @@
-#ifndef HALIDE_PROFILE_GUIDED_SYNTHESIS_CANDIDATE_CONFIG_H
-#define HALIDE_PROFILE_GUIDED_SYNTHESIS_CANDIDATE_CONFIG_H
+#ifndef HALIDE_PROFILE_GUIDED_SYNTHESIS_SYNTHESIS_H
+#define HALIDE_PROFILE_GUIDED_SYNTHESIS_SYNTHESIS_H
 
 // Per-stage candidate configuration knobs and shared split/bind/fuse loop-builder helpers
 // used across Placement, Storage, Tiling, Reduction, and TensorTiler.
@@ -189,4 +189,4 @@ inline void enable_rfactor(StageScheduleSpec &st,
 }  // namespace Internal
 }  // namespace Halide
 
-#endif  // HALIDE_PROFILE_GUIDED_SYNTHESIS_CANDIDATE_CONFIG_H
+#endif  // HALIDE_PROFILE_GUIDED_SYNTHESIS_SYNTHESIS_H

@@ -1,10 +1,10 @@
-#include "tactics/TacticHelpers.h"
+#include "tactics/TacticSupport.h"
 
 #include "analysis/Dataflow.h"
 #include "analysis/Recompute.h"
-#include "schedule/State.h"
-#include "synthesis/Legality.h"
-#include "synthesis/Storage.h"
+#include "schedule/Simulation.h"
+#include "synthesis/Legalize.h"
+#include "synthesis/StorageGPU.h"
 #include "synthesis/Tiling.h"
 
 #include <algorithm>

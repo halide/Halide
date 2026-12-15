@@ -1,9 +1,9 @@
-#include "tactics/TacticHelpers.h"
+#include "tactics/TacticSupport.h"
 
 #include "analysis/Dataflow.h"
-#include "schedule/State.h"
+#include "schedule/Simulation.h"
 #include "synthesis/Reduction.h"
-#include "synthesis/Storage.h"
+#include "synthesis/StorageGPU.h"
 #include "synthesis/TensorTiler.h"
 #include "synthesis/Tiling.h"
 

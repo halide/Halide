@@ -7,7 +7,7 @@
 #include "analysis/Dataflow.h"
 #include "analysis/ProxyTrace.h"
 #include "search/Diagnostics.h"
-#include "search/Groups.h"
+#include "search/FusionGroups.h"
 #include "synthesis/Candidates.h"
 
 namespace {

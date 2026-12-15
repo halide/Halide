@@ -6,7 +6,7 @@
 #include "hardware/Profile.h"
 #include "runner/Runner.h"
 #include "schedule/Schedule.h"
-#include "schedule/State.h"
+#include "schedule/Simulation.h"
 
 #include <array>
 #include <string>

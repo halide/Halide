@@ -1,5 +1,5 @@
-#ifndef HALIDE_PROFILE_GUIDED_SEARCH_GROUPS_H
-#define HALIDE_PROFILE_GUIDED_SEARCH_GROUPS_H
+#ifndef HALIDE_PROFILE_GUIDED_SEARCH_FUSION_GROUPS_H
+#define HALIDE_PROFILE_GUIDED_SEARCH_FUSION_GROUPS_H
 
 // Fusion-group partitioning, isolated per-group profile metrics, and memoized group-level
 // candidate evaluation (`GroupEvaluator`).
@@ -116,4 +116,4 @@ private:
 }  // namespace Internal
 }  // namespace Halide
 
-#endif  // HALIDE_PROFILE_GUIDED_SEARCH_GROUPS_H
+#endif  // HALIDE_PROFILE_GUIDED_SEARCH_FUSION_GROUPS_H

@@ -1,4 +1,4 @@
-#include "search/Groups.h"
+#include "search/FusionGroups.h"
 
 #include "analysis/Dataflow.h"
 #include "hardware/Calibration.h"

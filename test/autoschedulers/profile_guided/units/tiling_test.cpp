@@ -8,9 +8,9 @@
 #include "schedule/Emitter.h"
 #include "schedule/Staging.h"
 #include "search/Search.h"
-#include "synthesis/CandidateConfig.h"
 #include "synthesis/Candidates.h"
-#include "synthesis/Legality.h"
+#include "synthesis/Legalize.h"
+#include "synthesis/Synthesis.h"
 #include "synthesis/Tiling.h"
 
 namespace {

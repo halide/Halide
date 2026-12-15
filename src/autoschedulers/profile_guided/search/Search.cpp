@@ -7,7 +7,7 @@
 #include "runner/Dispatch.h"
 #include "schedule/Guards.h"
 #include "synthesis/Candidates.h"
-#include "synthesis/Legality.h"
+#include "synthesis/Legalize.h"
 #include "tactics/Tactics.h"
 #include "util/FnvHash.h"
 
@@ -744,8 +744,10 @@ std::vector<int> screen_isolated_subgraphs(const SearchInputs &in,
             int n_root = 0, n_sh = 0, n_inl = 0;
             for (const FuncScheduleSpec &fs : sg_batch[ci].funcs) {
                 if (fs.placement == PlacementKind::ComputeRoot) ++n_root;
-                else if (fs.placement == PlacementKind::ComputeInline) ++n_inl;
-                else if (fs.memory_type == MemoryType::GPUShared) ++n_sh;
+                else if (fs.placement == PlacementKind::ComputeInline)
+                    ++n_inl;
+                else if (fs.memory_type == MemoryType::GPUShared)
+                    ++n_sh;
             }
             const FuncScheduleSpec *sink_s = sg_batch[ci].find_func(
                 in.dag.nodes[static_cast<size_t>(in.subgraphs[static_cast<size_t>(s)].func_indices.back())].name);

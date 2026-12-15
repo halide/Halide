@@ -1,10 +1,10 @@
-#include "synthesis/Legality.h"
+#include "synthesis/Legalize.h"
 
 #include "analysis/Dataflow.h"
 #include "analysis/Recompute.h"
 #include "hardware/Model.h"
 #include "schedule/Directives.h"
-#include "schedule/State.h"
+#include "schedule/Simulation.h"
 #include "synthesis/Tiling.h"
 
 #include <algorithm>

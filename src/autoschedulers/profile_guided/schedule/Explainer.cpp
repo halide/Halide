@@ -5,7 +5,7 @@
 #include "pruner/Capacity.h"
 #include "schedule/Directives.h"
 #include "schedule/Schedule.h"
-#include "schedule/State.h"
+#include "schedule/Simulation.h"
 #include "tactics/Tactics.h"
 #include "util/Format.h"
 

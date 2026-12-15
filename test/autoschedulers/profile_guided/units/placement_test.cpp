@@ -9,9 +9,9 @@
 #include "hardware/Model.h"
 #include "schedule/Emitter.h"
 #include "schedule/Explainer.h"
-#include "synthesis/CandidateConfig.h"
 #include "synthesis/Candidates.h"
-#include "synthesis/Legality.h"
+#include "synthesis/Legalize.h"
+#include "synthesis/Synthesis.h"
 #include "synthesis/Tiling.h"
 #include "tactics/Tactics.h"
 

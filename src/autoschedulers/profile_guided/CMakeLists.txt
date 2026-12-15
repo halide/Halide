@@ -6,8 +6,7 @@
 # out-of-process worker, and the tests. `pgas_worker_core` is the subset the worker needs to load
 # a pipeline, apply a ScheduleTree, and run it; `pgas_core` is the rest of the search.
 add_library(
-    pgas_worker_core
-    OBJECT
+    pgas_worker_core OBJECT
     Config.cpp
     analysis/Algebra.cpp
     analysis/Analyzer.cpp
@@ -28,8 +27,7 @@ add_library(
 )
 
 add_library(
-    pgas_core
-    OBJECT
+    pgas_core OBJECT
     analysis/ProxyTrace.cpp
     hardware/Calibration.cpp
     pruner/Capacity.cpp
@@ -42,14 +40,14 @@ add_library(
     schedule/Cache.cpp
     schedule/Emitter.cpp
     schedule/Explainer.cpp
-    schedule/State.cpp
+    schedule/Simulation.cpp
     search/Diagnostics.cpp
-    search/Groups.cpp
+    search/FusionGroups.cpp
     search/Search.cpp
     search/Surrogate.cpp
     search/Verifier.cpp
     synthesis/Candidates.cpp
-    synthesis/Legality.cpp
+    synthesis/Legalize.cpp
     synthesis/Reduction.cpp
     synthesis/ReductionCPU.cpp
     synthesis/ReductionGPU.cpp
@@ -63,12 +61,12 @@ add_library(
     tactics/FuseSubgraph.cpp
     tactics/ParallelizeReduction.cpp
     tactics/PlaceFunc.cpp
-    tactics/Registry.cpp
     tactics/ReorderStorage.cpp
     tactics/SchedulePyramid.cpp
     tactics/SplitConsumers.cpp
     tactics/StageOperand.cpp
-    tactics/TacticHelpers.cpp
+    tactics/TacticSupport.cpp
+    tactics/Tactics.cpp
     tactics/TileReduction.cpp
     tactics/TuneExecution.cpp
     tactics/TuneLoops.cpp

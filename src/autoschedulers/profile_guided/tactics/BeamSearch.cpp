@@ -1,6 +1,6 @@
 #include "tactics/BeamSearch.h"
 
-#include "schedule/State.h"
+#include "schedule/Simulation.h"
 
 #include <algorithm>
 #include <cmath>

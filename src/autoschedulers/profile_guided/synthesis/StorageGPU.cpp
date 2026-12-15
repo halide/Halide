@@ -1,4 +1,4 @@
-#include "synthesis/Storage.h"
+#include "synthesis/StorageGPU.h"
 
 #include "analysis/Dataflow.h"
 #include "analysis/Fusion.h"

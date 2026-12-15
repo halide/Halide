@@ -1,7 +1,7 @@
-#include "tactics/TacticHelpers.h"
+#include "tactics/TacticSupport.h"
 
 #include "analysis/Dataflow.h"
-#include "schedule/State.h"
+#include "schedule/Simulation.h"
 #include "util/Format.h"
 
 #include <algorithm>

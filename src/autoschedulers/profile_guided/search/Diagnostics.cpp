@@ -4,8 +4,8 @@
 #include "analysis/Dataflow.h"
 #include "hardware/Calibration.h"
 #include "runner/Dispatch.h"
-#include "search/Groups.h"
-#include "synthesis/Legality.h"
+#include "search/FusionGroups.h"
+#include "synthesis/Legalize.h"
 #include "util/Json.h"
 
 #include <algorithm>

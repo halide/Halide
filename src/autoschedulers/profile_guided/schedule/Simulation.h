@@ -1,5 +1,5 @@
-#ifndef HALIDE_PROFILE_GUIDED_SCHEDULE_STATE_H
-#define HALIDE_PROFILE_GUIDED_SCHEDULE_STATE_H
+#ifndef HALIDE_PROFILE_GUIDED_SCHEDULE_SIMULATION_H
+#define HALIDE_PROFILE_GUIDED_SCHEDULE_SIMULATION_H
 
 // Unified loop simulation, box footprint, shared-memory liveness, legality, and analytical
 // Roofline cost oracle (Layer 3).
@@ -212,4 +212,4 @@ double estimate_schedule_objective_ns(const FuncGraphInfo &dag,
 }  // namespace Internal
 }  // namespace Halide
 
-#endif  // HALIDE_PROFILE_GUIDED_SCHEDULE_STATE_H
+#endif  // HALIDE_PROFILE_GUIDED_SCHEDULE_SIMULATION_H

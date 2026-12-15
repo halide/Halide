@@ -8,7 +8,7 @@
 #include "hardware/Model.h"
 #include "hardware/Profile.h"
 #include "schedule/Schedule.h"
-#include "synthesis/CandidateConfig.h"
+#include "synthesis/Synthesis.h"
 
 #include <set>
 #include <string>

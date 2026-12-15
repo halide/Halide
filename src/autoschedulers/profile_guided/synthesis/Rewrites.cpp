@@ -2,7 +2,7 @@
 
 #include "analysis/Dataflow.h"
 #include "analysis/Recompute.h"
-#include "schedule/State.h"
+#include "schedule/Simulation.h"
 
 #include <algorithm>
 

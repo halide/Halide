@@ -1,5 +1,5 @@
-#ifndef HALIDE_PROFILE_GUIDED_SYNTHESIS_LEGALITY_H
-#define HALIDE_PROFILE_GUIDED_SYNTHESIS_LEGALITY_H
+#ifndef HALIDE_PROFILE_GUIDED_SYNTHESIS_LEGALIZE_H
+#define HALIDE_PROFILE_GUIDED_SYNTHESIS_LEGALIZE_H
 
 #include "Config.h"
 #include "analysis/Analyzer.h"
@@ -41,4 +41,4 @@ void apply_hardware_binding_and_legality(ScheduleTree &tree,
 }  // namespace Internal
 }  // namespace Halide
 
-#endif  // HALIDE_PROFILE_GUIDED_SYNTHESIS_LEGALITY_H
+#endif  // HALIDE_PROFILE_GUIDED_SYNTHESIS_LEGALIZE_H

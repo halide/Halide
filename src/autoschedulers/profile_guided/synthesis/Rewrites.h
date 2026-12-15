@@ -8,7 +8,7 @@
 #include "analysis/ProxyTrace.h"
 #include "hardware/Model.h"
 #include "schedule/Schedule.h"
-#include "synthesis/Legality.h"
+#include "synthesis/Legalize.h"
 
 #include <string>
 #include <vector>

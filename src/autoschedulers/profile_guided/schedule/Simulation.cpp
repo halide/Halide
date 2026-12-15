@@ -1,4 +1,4 @@
-#include "schedule/State.h"
+#include "schedule/Simulation.h"
 
 #include "analysis/Dataflow.h"
 #include "util/SaturatingMath.h"

@@ -9,7 +9,7 @@
 #include "analysis/Analyzer.h"
 #include "hardware/Profile.h"
 #include "schedule/Schedule.h"
-#include "synthesis/Legality.h"
+#include "synthesis/Legalize.h"
 
 #include "Halide.h"
 

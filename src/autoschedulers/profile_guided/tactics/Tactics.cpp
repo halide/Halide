@@ -1,7 +1,7 @@
-#include "tactics/TacticHelpers.h"
 #include "tactics/Tactics.h"
 
-#include "synthesis/Legality.h"
+#include "synthesis/Legalize.h"
+#include "tactics/TacticSupport.h"
 
 #include <algorithm>
 #include <unordered_set>

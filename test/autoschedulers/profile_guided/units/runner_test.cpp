@@ -7,7 +7,7 @@
 #include "runner/Dispatch.h"
 #include "runner/Protocol.h"
 #include "synthesis/Candidates.h"
-#include "synthesis/Legality.h"
+#include "synthesis/Legalize.h"
 
 namespace {
 

@@ -8,9 +8,9 @@
 #include "Config.h"
 #include "analysis/Recompute.h"
 #include "hardware/Model.h"
-#include "schedule/State.h"
+#include "schedule/Simulation.h"
 #include "synthesis/Candidates.h"
-#include "synthesis/Legality.h"
+#include "synthesis/Legalize.h"
 
 #include <limits>
 

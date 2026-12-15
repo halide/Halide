@@ -2,7 +2,7 @@
 
 #include "ASLog.h"
 #include "analysis/Dataflow.h"
-#include "schedule/State.h"
+#include "schedule/Simulation.h"
 #include "util/Format.h"
 #include "util/SaturatingMath.h"
 

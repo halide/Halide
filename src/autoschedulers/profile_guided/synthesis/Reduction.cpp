@@ -2,7 +2,7 @@
 
 #include "analysis/Dataflow.h"
 #include "hardware/Model.h"
-#include "synthesis/CandidateConfig.h"
+#include "synthesis/Synthesis.h"
 #include "synthesis/TensorTiler.h"
 
 #include <algorithm>

@@ -7,11 +7,11 @@
 #include "hardware/Model.h"
 #include "runner/Runner.h"
 #include "synthesis/Candidates.h"
-#include "synthesis/Legality.h"
+#include "synthesis/Legalize.h"
 #include "synthesis/Rewrites.h"
 #include "synthesis/TensorTiler.h"
 #include "tactics/BeamSearch.h"
-#include "tactics/TacticHelpers.h"
+#include "tactics/TacticSupport.h"
 #include "tactics/Tactics.h"
 
 namespace {

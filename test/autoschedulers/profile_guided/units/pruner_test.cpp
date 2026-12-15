@@ -7,7 +7,7 @@
 #include "pruner/Capacity.h"
 #include "pruner/Footprint.h"
 #include "pruner/Pruner.h"
-#include "schedule/State.h"
+#include "schedule/Simulation.h"
 #include "synthesis/Candidates.h"
 #include "synthesis/Reduction.h"
 #include "tactics/Tactics.h"

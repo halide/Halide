@@ -10,7 +10,7 @@
 #include "schedule/Guards.h"
 #include "search/Diagnostics.h"
 #include "synthesis/Candidates.h"
-#include "synthesis/Legality.h"
+#include "synthesis/Legalize.h"
 #include "util/BudgetTimer.h"
 #include "util/Json.h"
 

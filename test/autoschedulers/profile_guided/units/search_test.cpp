@@ -11,12 +11,12 @@
 #include "schedule/Cache.h"
 #include "schedule/Emitter.h"
 #include "search/Diagnostics.h"
-#include "search/Groups.h"
+#include "search/FusionGroups.h"
 #include "search/Search.h"
 #include "search/Surrogate.h"
 #include "search/Verifier.h"
 #include "synthesis/Candidates.h"
-#include "synthesis/Legality.h"
+#include "synthesis/Legalize.h"
 #include "synthesis/Rewrites.h"
 
 namespace {

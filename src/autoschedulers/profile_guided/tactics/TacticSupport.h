@@ -1,9 +1,9 @@
-#ifndef HALIDE_PROFILE_GUIDED_TACTICS_TACTIC_HELPERS_H
-#define HALIDE_PROFILE_GUIDED_TACTICS_TACTIC_HELPERS_H
+#ifndef HALIDE_PROFILE_GUIDED_TACTICS_TACTIC_SUPPORT_H
+#define HALIDE_PROFILE_GUIDED_TACTICS_TACTIC_SUPPORT_H
 
 // Internal helpers and tactic factory functions shared across `tactics/*.cpp`.
 
-#include "synthesis/CandidateConfig.h"
+#include "synthesis/Synthesis.h"
 #include "tactics/Tactics.h"
 
 #include <algorithm>
@@ -154,4 +154,4 @@ extern const TacticDef tune_loops_tactic;
 }  // namespace Internal
 }  // namespace Halide
 
-#endif  // HALIDE_PROFILE_GUIDED_TACTICS_TACTIC_HELPERS_H
+#endif  // HALIDE_PROFILE_GUIDED_TACTICS_TACTIC_SUPPORT_H

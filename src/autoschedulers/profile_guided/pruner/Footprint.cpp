@@ -4,7 +4,7 @@
 #include "pruner/Footprint.h"
 
 #include "analysis/Dataflow.h"
-#include "schedule/State.h"
+#include "schedule/Simulation.h"
 #include "util/SaturatingMath.h"
 
 #include <algorithm>
@@ -442,9 +442,8 @@ double compute_reduction_over_outer_extra_dim_recompute(const FuncNode &node,
     if (!host.node || !host.spec || !host.fp || anchor_var.empty() || is_root_sentinel(anchor_var)) {
         return 1.0;
     }
-    const size_t n_extra = (std::min)(
-        (std::min)(node.root_bounds.size(), host.node->root_bounds.size()),
-        (std::min)(fp.req_box.size(), host.fp->req_box.size()));
+    const size_t n_extra = (std::min)((std::min)(node.root_bounds.size(), host.node->root_bounds.size()),
+                                      (std::min)(fp.req_box.size(), host.fp->req_box.size()));
     double factor = 1.0;
     for (size_t d = 2; d < n_extra; ++d) {
         const bool host_sliced_d =
