@@ -34,7 +34,7 @@ void legalize_schedule(ScheduleTree &tree,
                        const TraceReport *trace,
                        const Target &target,
                        const HardwareProfile &hw,
-                       const GrammarConfig &gtune = GrammarConfig{});
+                       const TuningConfig &tuning = TuningConfig{});
 
 }  // namespace ProfileGuided
 }  // namespace Autoscheduler

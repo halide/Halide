@@ -81,10 +81,8 @@ bool is_recompute_candidate(const FuncNode &node, const FuncGraphInfo &dag, bool
 void mark_cheaper_to_recompute(const Target &target,
                                const HardwareProfile &hw,
                                FuncGraphInfo &dag,
-                               const PrunerConfig &prune_cfg) {
-    TuningConfig cfg;
-    cfg.pruner = prune_cfg;
-    const HardwareModel hw_model = HardwareModel::from_profile(target, hw, cfg);
+                               const TuningConfig &tuning) {
+    const HardwareModel hw_model = HardwareModel::from_profile(target, hw, tuning);
     const bool is_gpu = hw_model.caps.is_gpu;
     const double ops_per_ns = (std::max)(1.0, hw_model.costs.sustained_alu_ops_per_ns);
     const double dram_bytes_per_ns = (std::max)(1.0, hw.memory_system.sustained_dram_bw_gbps);
@@ -105,7 +103,7 @@ void mark_cheaper_to_recompute(const Target &target,
     // hierarchy even when avoiding off-package DRAM.
     const double mem_roundtrip_bw =
         spills_to_dram ? dram_bytes_per_ns :
-                         (is_gpu ? (prune_cfg.slc_over_dram_bw * dram_bytes_per_ns) : 0.0);
+                         (is_gpu ? (tuning.pruner.slc_over_dram_bw * dram_bytes_per_ns) : 0.0);
     aslog(1) << "ProfileGuided [RecomputeOrStore]: " << ops_per_ns << " ops/ns, "
              << hw_model.costs.alloc_ns_per_byte << " ns/byte to allocate, "
              << (is_gpu ? std::to_string(launch_ns * 1e-3) + " us launch, " : "")
@@ -165,9 +163,8 @@ void mark_cheaper_to_recompute(const Target &target,
                 }
             }
             if (!has_spatial_halo_in) {
-                eff_ops_per_ns = (std::max)(
-                    eff_ops_per_ns,
-                    prune_cfg.gpu_sustained_peak_fraction * hw.memory_system.peak_fp32_gflops);
+                eff_ops_per_ns = (std::max)(eff_ops_per_ns,
+                                            tuning.pruner.gpu_sustained_peak_fraction * hw.memory_system.peak_fp32_gflops);
             }
         }
         node.recompute_ns = inline_evals * ops_per_point / eff_ops_per_ns;

@@ -221,7 +221,7 @@ std::vector<ScheduleTree> select_prioritized_candidates(CandidateBuckets &bucket
 
 // Legalizes `cand` (`legalize_schedule`) and appends it to `buckets.tier1` (if `high_priority`) or
 // `buckets.tier2` when its `structural_hash()` has not been seen yet.
-// Inputs: `high_priority`, `dag`, `trace_ptr`, `target`, `hw`, `gtune`.
+// Inputs: `high_priority`, `dag`, `trace_ptr`, `target`, `hw`, `tuning`.
 // Side effects: mutates/moves `cand` and inserts into `buckets`.
 void emit_unique_candidate(ScheduleTree &cand,
                            bool high_priority,
@@ -229,9 +229,9 @@ void emit_unique_candidate(ScheduleTree &cand,
                            const TraceReport *trace_ptr,
                            const Target &target,
                            const HardwareProfile &hw,
-                           const GrammarConfig &gtune,
+                           const TuningConfig &tuning,
                            CandidateBuckets &buckets) {
-    legalize_schedule(cand, dag, trace_ptr, target, hw, gtune);
+    legalize_schedule(cand, dag, trace_ptr, target, hw, tuning);
     const uint64_t h = cand.structural_hash();
     if (!buckets.seen_hashes.insert(h).second) {
         return;
@@ -304,7 +304,7 @@ ScheduleTree generate_baseline_schedule(const FuncGraphInfo &dag,
         }
     }
 
-    legalize_schedule(tree, dag, nullptr, target, hw, tuning.grammar);
+    legalize_schedule(tree, dag, nullptr, target, hw, tuning);
     return tree;
 }
 
@@ -327,7 +327,7 @@ std::vector<ScheduleTree> build_canonical_tactical_seeds(const FuncGraphInfo &da
     auto push_seed = [&](ScheduleTree cand) {
         const size_t before = buckets.tier1.size();
         emit_unique_candidate(cand, /*high_priority=*/true, dag, trace_ptr, target,
-                              hw_model.raw_profile, gtune, buckets);
+                              hw_model.raw_profile, tuning, buckets);
         if (buckets.tier1.size() > before) {
             seeds.push_back(buckets.tier1.back());
         }
@@ -693,13 +693,13 @@ std::vector<ScheduleTree> enumerate_subgraph_candidates(const FuncGraphInfo &dag
         const uint64_t orig_h = mv.candidate.structural_hash();
         emit_unique_candidate(
             mv.candidate, /*high_priority=*/true, dag, trace_ptr, target, hw,
-            tuning.grammar, buckets);
+            tuning, buckets);
         if (try_guards) {
             synthesize_fast_path_guards(guarded, dag, tuning.grammar);
             if (guarded.structural_hash() != orig_h) {
                 emit_unique_candidate(
                     guarded, /*high_priority=*/false, dag, trace_ptr, target, hw,
-                    tuning.grammar, buckets);
+                    tuning, buckets);
             }
         }
     }

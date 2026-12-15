@@ -139,9 +139,6 @@ formulas.
 
 **Cost model unification**
 
-- Several passes build a default `TuningConfig`, `PrunerTuningConfig`, or
-  `HardwareProfile` instead of the user's (Legalize, ScheduleExplainer,
-  CandidateRunner, Fusion), so custom knobs are ignored there.
 - Five Roofline/compute-rate formulas (Fusion, RecomputeOrStore, Pruner,
   SurrogateModel, FusionGroups) and inconsistent fallback capacities and launch
   costs should all read `CostModelParams` / `MemoryHierarchy`. Measured DRAM

@@ -413,10 +413,11 @@ namespace {
 void promote_to_root(FuncScheduleSpec &spec,
                      const FuncNode &node,
                      const Target &target,
-                     const HardwareProfile &hw) {
+                     const HardwareProfile &hw,
+                     const GrammarConfig &gtune) {
     const int orig_idx = spec.func_index;
     const std::string orig_name = spec.func_name;
-    spec = build_safe_root_func_spec(node, nullptr, target, hw);
+    spec = build_safe_root_func_spec(node, nullptr, target, hw, gtune);
     spec.func_index = orig_idx;
     if (!orig_name.empty()) {
         spec.func_name = orig_name;
@@ -605,10 +606,10 @@ void run_group_additivity_experiment(const Pipeline &pipeline,
             std::string label = "promote";
             for (int j = 0; j < k; ++j) {
                 const FuncNode &node = dag.nodes[promotable[rng() % promotable.size()]];
-                promote_to_root(*variant.find_func(node.name), node, target, hw);
+                promote_to_root(*variant.find_func(node.name), node, target, hw, options.tuning.grammar);
                 label += ":" + node.name;
             }
-            legalize_schedule(variant, dag, nullptr, target, hw, options.tuning.grammar);
+            legalize_schedule(variant, dag, nullptr, target, hw, options.tuning);
             if (seen.insert(variant.structural_hash()).second) {
                 groupings.emplace_back(label, std::move(variant));
             }

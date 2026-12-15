@@ -2762,7 +2762,7 @@ void partition_for_hardware(const Target &target,
     }
 
     solve_fusion_cuts(target, hw, tuning, dag);
-    mark_cheaper_to_recompute(target, hw, dag, tuning.pruner);
+    mark_cheaper_to_recompute(target, hw, dag, tuning);
     partition_func_graph_into_subgraphs(tuning, dag);
 
     aslog(1) << "ProfileGuided: DAG analyzed (" << dag.nodes.size() << " funcs, "

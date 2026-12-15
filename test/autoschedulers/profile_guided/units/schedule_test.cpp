@@ -461,7 +461,7 @@ PGAS_TEST(sme2_candidates_roundtrip_json_source_and_lift) {
 
     // Verify `Legality` strips `sme_streaming_var` when target lacks `Target::SME2`.
     ScheduleTree non_sme = parsed;
-    legalize_schedule(non_sme, fg, nullptr, arm_neon, m5_hw, GrammarConfig{});
+    legalize_schedule(non_sme, fg, nullptr, arm_neon, m5_hw, TuningConfig{});
     PGAS_CHECK(non_sme.find_func(out_s.name())->stages[0].sme_streaming_var.empty());
     return true;
 }

@@ -18,7 +18,7 @@ namespace ProfileGuided {
 void mark_cheaper_to_recompute(const Target &target,
                                const HardwareProfile &hw,
                                FuncGraphInfo &dag,
-                               const PrunerConfig &prune_cfg = PrunerConfig{});
+                               const TuningConfig &tuning = TuningConfig{});
 
 // Rewrites `ComputeRoot` placements of `prefer_inline` Funcs to `ComputeInline` when no other Func
 // is computed, stored, fused, or prefetched relative to them, and returns the number rewritten.

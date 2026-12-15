@@ -463,7 +463,7 @@ std::vector<int> heavy_subgraphs(const SearchInputs &in) {
 ScheduleTree with_recompute_inlining(const SearchInputs &in, ScheduleTree tree) {
     inline_cheaper_to_recompute(tree, in.dag);
     legalize_schedule(tree, in.dag, in.trace, in.target, in.hw_model.raw_profile,
-                      in.options.tuning.grammar);
+                      in.options.tuning);
     return tree;
 }
 
@@ -1229,7 +1229,7 @@ std::vector<ScheduleMove> filter_and_rank_cegar_moves(const SearchInputs &in,
     for (ScheduleMove &mv : raw_moves) {
         const int sg_id = std::clamp(mv.subgraph_id, 0, num_subgraphs - 1);
         legalize_schedule(
-            mv.candidate, in.dag, &trace_ref, in.target, hw, in.options.tuning.grammar);
+            mv.candidate, in.dag, &trace_ref, in.target, hw, in.options.tuning);
         PruneDecision pd = evaluate_and_prune_subgraph(
             mv.candidate, in.dag, trace_ref, sg_id, in.target, hw,
             in.options.memory_limit_bytes, in.options.tuning);
@@ -1429,7 +1429,7 @@ void guard_and_confirm(const SearchInputs &in, SearchState &st) {
     ScheduleTree emitted = st.best_tree;
     legalize_schedule(
         emitted, in.dag, in.trace, in.target, hw,
-        in.options.tuning.grammar);
+        in.options.tuning);
     synthesize_fast_path_guards(
         emitted, in.dag, in.options.tuning.grammar);
 
@@ -1656,7 +1656,7 @@ PreparedSeedState prepare_lifted_seed_and_freeze_cold_stages(const Pipeline &pip
         } else if (eff_mode == ScheduleMode::Refine) {
             legalize_schedule(
                 *state.working_seed, dag, trace.trace_succeeded ? &trace : nullptr,
-                target, hw, options.tuning.grammar);
+                target, hw, options.tuning);
 
             if (can_host_jit_execute(target) || !options.exec_hook.empty()) {
                 // Two evaluations follow, so neither may take more than half of what remains.
@@ -1700,7 +1700,7 @@ PreparedSeedState prepare_lifted_seed_and_freeze_cold_stages(const Pipeline &pip
     if (eff_mode == ScheduleMode::Refine) {
         legalize_schedule(
             state.baseline, dag, trace.trace_succeeded ? &trace : nullptr,
-            target, hw, options.tuning.grammar);
+            target, hw, options.tuning);
     }
     return state;
 }

@@ -1740,15 +1740,14 @@ void legalize_schedule(ScheduleTree &tree,
                        const TraceReport *trace,
                        const Target &target,
                        const HardwareProfile &hw,
-                       const GrammarConfig &gtune) {
+                       const TuningConfig &tuning) {
+    const GrammarConfig &gtune = tuning.grammar;
     const int n_funcs = static_cast<int>(dag.nodes.size());
     tree.funcs.resize(n_funcs);
     if (is_directive_allowed(gtune, ScheduleDirective::ComputeInline)) {
         inline_cheaper_to_recompute(tree, dag);
     }
-    TuningConfig legal_tuning;
-    legal_tuning.grammar = gtune;
-    const HardwareModel hw_model = HardwareModel::from_profile(target, hw, legal_tuning);
+    const HardwareModel hw_model = HardwareModel::from_profile(target, hw, tuning);
 
     const bool allow_inline = is_directive_allowed(gtune, ScheduleDirective::ComputeInline);
     for (int i = 0; i < n_funcs; ++i) {

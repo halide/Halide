@@ -56,7 +56,7 @@ std::vector<ScheduleMove> TacticRegistry::propose_legal_moves(const TacticContex
             }
         }
         legalize_schedule(
-            mv.candidate, ctx.dag, ctx.trace, ctx.target, ctx.hw_model.raw_profile, ctx.tuning.grammar);
+            mv.candidate, ctx.dag, ctx.trace, ctx.target, ctx.hw_model.raw_profile, ctx.tuning);
         if (seen.insert(mv.candidate.structural_hash()).second) {
             legal_moves.push_back(std::move(mv));
         }

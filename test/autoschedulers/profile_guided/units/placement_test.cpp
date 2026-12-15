@@ -415,7 +415,7 @@ PGAS_TEST(async_prefetch_register_and_in_in_legality) {
         bx->hoist_storage = true;
         bx->async_producer = true;
         legalize_schedule(
-            bad_hoist, dag_a, nullptr, host_t, cpu_hw, TuningConfig{}.grammar);
+            bad_hoist, dag_a, nullptr, host_t, cpu_hw, TuningConfig{});
         PGAS_CHECK(!pgas_test::find_func_named(bad_hoist, "async_blur_x")->async_producer);
     }
     // (b) Downstream `async_blur_y` marked `async_producer` while upstream `async_blur_x` is non-async
@@ -437,7 +437,7 @@ PGAS_TEST(async_prefetch_register_and_in_in_legality) {
         by->fold_storage = StorageFoldSpec{"y", 4, true};
         by->async_producer = true;
         legalize_schedule(
-            bad_nest, dag_a, nullptr, host_t, cpu_hw, TuningConfig{}.grammar);
+            bad_nest, dag_a, nullptr, host_t, cpu_hw, TuningConfig{});
         PGAS_CHECK(!pgas_test::find_func_named(bad_nest, "async_blur_y")->async_producer);
     }
     // (c) `.async()` and `.prefetch()` on GPU target -> cleared; `.gpu_max_registers` preserved on CUDA!
@@ -454,7 +454,7 @@ PGAS_TEST(async_prefetch_register_and_in_in_legality) {
         }
         out_s->gpu_max_registers = 64;
         legalize_schedule(
-            gpu_check, dag_a, nullptr, cuda_t, gpu_hw, TuningConfig{}.grammar);
+            gpu_check, dag_a, nullptr, cuda_t, gpu_hw, TuningConfig{});
         PGAS_CHECK(!pgas_test::find_func_named(gpu_check, "async_blur_x")->async_producer);
         PGAS_CHECK(pgas_test::find_func_named(gpu_check, "async_out")->stages[0].prefetches.empty());
         PGAS_CHECK(pgas_test::find_func_named(gpu_check, "async_out")->gpu_max_registers == 64);
@@ -796,7 +796,7 @@ PGAS_TEST(recompute_or_store_cost_model) {
 
     // Through the legality pass, the inlined Funcs lose their storage and loop directives.
     tree = all_root();
-    legalize_schedule(tree, dag, nullptr, cpu_t, hw, GrammarConfig{});
+    legalize_schedule(tree, dag, nullptr, cpu_t, hw, TuningConfig{});
     PGAS_CHECK(spec_of(tree, levels)->placement == PlacementKind::ComputeInline);
     PGAS_CHECK(spec_of(tree, levels)->stages.empty());
     PGAS_CHECK(spec_of(tree, lut)->placement == PlacementKind::ComputeRoot);
