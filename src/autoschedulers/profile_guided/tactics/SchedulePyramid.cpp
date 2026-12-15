@@ -189,11 +189,7 @@ void emit_zc_hoist_for_host(const TacticalContext &ctx,
         mutated.insert(in_n.name);
     }
 
-    {
-        FuncScheduleSpec &hs = zc_cand.funcs[static_cast<size_t>(host_node.topo_index)];
-        clear_placement_anchors(hs);
-        hs.placement = PlacementKind::ComputeRoot;
-    }
+    clear_placement_anchors(zc_cand.funcs[static_cast<size_t>(host_node.topo_index)]);
 
     std::vector<int> hoist_members;
     for (int u_idx : members_to_consider) {

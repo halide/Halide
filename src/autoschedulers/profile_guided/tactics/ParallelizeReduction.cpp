@@ -133,23 +133,38 @@ void propose_scatter_privatization(const TacticalContext &ctx,
     }
 }
 
+// Number of parallel workers a reduction's pure parallelism should reach: two warps on GPU, or
+// the effective CPU thread count.
+int reduction_target_parallelism(const TacticalContext &ctx) {
+    return ctx.hw_model.caps.is_gpu ? (std::max)(32, ctx.hw_model.caps.warp_width * 2) :
+                                      (std::max)(2, ctx.hw_model.raw_profile.core_topology.effective_threads());
+}
+
+// The spec of `node` if it is a multi-stage, non-extern `ComputeRoot` Func whose stages and split
+// factors are unlocked; otherwise nullptr.
+const FuncScheduleSpec *unlocked_root_reduction(const FuncNode &node, const ScheduleTree &base_tree) {
+    if (is_extern_func(node) || node.stages.size() < 2) {
+        return nullptr;
+    }
+    const FuncScheduleSpec *spec = base_tree.find_func(node.name);
+    if (!spec || spec->placement != PlacementKind::ComputeRoot || spec->has_lock(ScheduleLock::Stages) ||
+        spec->has_lock(ScheduleLock::SplitFactors)) {
+        return nullptr;
+    }
+    return spec;
+}
+
 void propose_rfactor_reduction(const TacticalContext &ctx,
                                const ScheduleTree &base_tree,
                                std::vector<ScheduleMove> &out) {
     const bool is_gpu = ctx.hw_model.caps.is_gpu;
     const HardwareProfile &hw = ctx.hw_model.raw_profile;
-    const int target_par = is_gpu ?
-                               (std::max)(32, ctx.hw_model.caps.warp_width * 2) :
-                               (std::max)(2, hw.core_topology.effective_threads());
+    const int target_par = reduction_target_parallelism(ctx);
     const double prio = ctx.tuning.tactics.local_rewrite_priority;
 
     for (const FuncNode &node : ctx.dag.nodes) {
-        if (is_extern_func(node) || node.stages.size() < 2) {
-            continue;
-        }
-        const FuncScheduleSpec *orig = base_tree.find_func(node.name);
-        if (!orig || orig->placement != PlacementKind::ComputeRoot ||
-            orig->has_lock(ScheduleLock::Stages) || orig->has_lock(ScheduleLock::SplitFactors)) {
+        const FuncScheduleSpec *orig = unlocked_root_reduction(node, base_tree);
+        if (orig == nullptr) {
             continue;
         }
         const int natural_v = natural_vector_lanes(node, hw);
@@ -202,18 +217,12 @@ void propose_atomic_reduction(const TacticalContext &ctx,
                               std::vector<ScheduleMove> &out) {
     const bool is_gpu = ctx.hw_model.caps.is_gpu;
     const HardwareProfile &hw = ctx.hw_model.raw_profile;
-    const int target_par = is_gpu ?
-                               (std::max)(32, ctx.hw_model.caps.warp_width * 2) :
-                               (std::max)(2, hw.core_topology.effective_threads());
+    const int target_par = reduction_target_parallelism(ctx);
     const double prio = ctx.tuning.tactics.local_rewrite_priority;
 
     for (const FuncNode &node : ctx.dag.nodes) {
-        if (is_extern_func(node) || node.stages.size() < 2) {
-            continue;
-        }
-        const FuncScheduleSpec *orig = base_tree.find_func(node.name);
-        if (!orig || orig->placement != PlacementKind::ComputeRoot ||
-            orig->has_lock(ScheduleLock::Stages) || orig->has_lock(ScheduleLock::SplitFactors)) {
+        const FuncScheduleSpec *orig = unlocked_root_reduction(node, base_tree);
+        if (orig == nullptr) {
             continue;
         }
         const Type out_t = widest_output_type(node);
@@ -234,8 +243,8 @@ void propose_atomic_reduction(const TacticalContext &ctx,
             if (!assoc.associative || !assoc.commutative || assoc.lhs_self_referential) {
                 continue;
             }
-            // Synthesize atomic update stages into a scratch spec, then apply via Level-A
-            // `tile_and_order_stage` so `ScheduleLock` invariants are uniformly enforced.
+            // Synthesize atomic update stages into a scratch spec, then apply via the
+            // `tile_and_order_stage` primitive so `ScheduleLock`s are enforced.
             FuncScheduleSpec scratch = *orig;
             scratch.stages.erase(
                 std::remove_if(scratch.stages.begin(), scratch.stages.end(),
