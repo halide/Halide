@@ -835,6 +835,11 @@ void append_stage_reshaping_and_bindings_cpp(const FuncScheduleSpec &spec,
         chain.emplace_back(".never_partition_all()");
     }
 
+    // A `SelfWrapRoot` computes this Func inside its wrapper's parallel (CPU) or block (GPU) loop,
+    // so those loops of its own become serial (`make_loops_serial` on the apply path).
+    const bool self_wrapped =
+        std::any_of(spec.stagings.begin(), spec.stagings.end(),
+                    [](const StagingSpec &vn) { return vn.kind == StagingKind::SelfWrapRoot; });
     int gpu_block_count = 0;
     int gpu_thread_count = 0;
     for (const auto &b : st.bindings) {
@@ -857,11 +862,7 @@ void append_stage_reshaping_and_bindings_cpp(const FuncScheduleSpec &spec,
             chain.push_back(".vectorize(" + vars.ref(b.var, is_rv) + ")");
             break;
         case LoopAnnotation::Parallel: {
-            const bool cpu_self_wrap =
-                !target.has_gpu_feature() &&
-                std::any_of(spec.stagings.begin(), spec.stagings.end(),
-                            [](const StagingSpec &vn) { return vn.kind == StagingKind::SelfWrapRoot; });
-            if (!cpu_self_wrap) {
+            if (!(self_wrapped && !target.has_gpu_feature())) {
                 sim_st.mark_parallel(b.var);
                 chain.push_back(".parallel(" + vars.ref(b.var, is_rv) + ")");
             }
@@ -872,7 +873,7 @@ void append_stage_reshaping_and_bindings_cpp(const FuncScheduleSpec &spec,
             chain.push_back(".unroll(" + vars.ref(b.var, is_rv) + ")");
             break;
         case LoopAnnotation::GPUBlock:
-            if (gpu_block_count < kMaxGpuLoopDims) {
+            if (!self_wrapped && gpu_block_count < kMaxGpuLoopDims) {
                 sim_st.mark_parallel(b.var);
                 chain.push_back(".gpu_blocks(" + vars.ref(b.var, is_rv) + ")");
                 ++gpu_block_count;
@@ -1699,6 +1700,7 @@ void emit_self_wrap_root_gpu_cpp(const std::string &fc, const StagingSpec &vn, s
                  << ", TailStrategy::GuardWithIf).split(pg_sw_xvec, pg_sw_xi, pg_sw_xv, " << vec_w
                  << ", TailStrategy::GuardWithIf);\n"
                  << "        std::vector<::Halide::VarOrRVar> pg_swo = {pg_sw_xv, pg_sw_xo, pg_sw_xi};\n"
+                 << "        if (pg_swa.size() == 1) { pg_swo = {pg_sw_xv, pg_sw_xi, pg_sw_xo}; }\n"
                  << "        for (size_t pg_d = 1; pg_d < pg_swa.size(); ++pg_d) { pg_swo.emplace_back(pg_swa[pg_d]); }\n"
                  << "        pg_sw.reorder(pg_swo).vectorize(pg_sw_xv).gpu_threads(pg_sw_xi);\n";
     } else {
@@ -1706,6 +1708,7 @@ void emit_self_wrap_root_gpu_cpp(const std::string &fc, const StagingSpec &vn, s
                  << "        pg_sw.split(pg_swa[0], pg_sw_xo, pg_sw_xi, " << threads
                  << ", TailStrategy::GuardWithIf);\n"
                  << "        std::vector<::Halide::VarOrRVar> pg_swo = {pg_sw_xo, pg_sw_xi};\n"
+                 << "        if (pg_swa.size() == 1) { pg_swo = {pg_sw_xi, pg_sw_xo}; }\n"
                  << "        for (size_t pg_d = 1; pg_d < pg_swa.size(); ++pg_d) { pg_swo.emplace_back(pg_swa[pg_d]); }\n"
                  << "        pg_sw.reorder(pg_swo).gpu_threads(pg_sw_xi);\n";
     }

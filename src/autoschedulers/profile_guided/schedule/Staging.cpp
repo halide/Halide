@@ -114,6 +114,25 @@ void schedule_wrapper_tiling(Func &wrap,
     }
 }
 
+// Turns every `from` loop of `f`'s stages into a serial loop. A `SelfWrapRoot` computes `f`
+// inside its wrapper's parallel (CPU) or block (GPU) loop, where `f`'s own loops of that kind
+// cannot nest.
+void make_loops_serial(Func &f, ForType from) {
+    auto demote = [&](std::vector<Dim> &dims) {
+        for (Dim &d : dims) {
+            if (d.for_type == from) {
+                d.for_type = ForType::Serial;
+                d.device_api = DeviceAPI::None;
+            }
+        }
+    };
+    if (f.function().has_pure_definition()) {
+        demote(f.function().definition().schedule().dims());
+    }
+    for (int u = 0; u < static_cast<int>(f.function().updates().size()); ++u) {
+        demote(f.function().update(u).schedule().dims());
+    }
+}
 // Consumers that a `SelfWrapRoot` wrapper of `f` substitutes into: `vn.consumer_funcs`, or else
 // every Func that calls `f`. Explicit handles make `f.in(targets)` eagerly substitute `Call`
 // nodes even on `deep_copy`-cloned pipelines (where `follow_global_wrappers` is false).
@@ -171,6 +190,7 @@ void apply_self_wrap_root_gpu_scatter(Func &f, Func &wrap, const StagingSpec &vn
     wrap.reorder(word).gpu_threads(wxi).gpu_threads(wzi).gpu_blocks(cur_b);
     f.store_in(vn.memory_type != MemoryType::Auto ? vn.memory_type : MemoryType::GPUShared)
         .compute_at(wrap, cur_b);
+    make_loops_serial(f, ForType::GPUBlock);
 }
 
 // GPU `SelfWrapRoot`: `wrap` runs `x` across a block's threads and the remaining dims across
@@ -180,18 +200,22 @@ void apply_self_wrap_root_gpu(Func &f, Func &wrap, const StagingSpec &vn) {
     const int vec_w = (std::max)(1, vn.vec_lanes);
     const int threads = (std::max)(kSelfWrapMinGpuThreads, vn.bx);
     Var wxo("pg_sw_xo"), wxi("pg_sw_xi");
+    // With one dim `wxo` is the block loop, so it must enclose the thread loop `wxi`.
+    const bool one_dim = w_args.size() == 1;
     if (vec_w >= 2) {
         Var wxvec("pg_sw_xvec"), wxv("pg_sw_xv");
         wrap.split(w_args[0], wxo, wxvec, threads * vec_w, TailStrategy::GuardWithIf)
             .split(wxvec, wxi, wxv, vec_w, TailStrategy::GuardWithIf);
-        std::vector<VarOrRVar> word = {wxv, wxo, wxi};
+        std::vector<VarOrRVar> word = one_dim ? std::vector<VarOrRVar>{wxv, wxi, wxo} :
+                                                std::vector<VarOrRVar>{wxv, wxo, wxi};
         for (size_t d = 1; d < w_args.size(); ++d) {
             word.emplace_back(w_args[d]);
         }
         wrap.reorder(word).vectorize(wxv).gpu_threads(wxi);
     } else {
         wrap.split(w_args[0], wxo, wxi, threads, TailStrategy::GuardWithIf);
-        std::vector<VarOrRVar> word = {wxo, wxi};
+        std::vector<VarOrRVar> word = one_dim ? std::vector<VarOrRVar>{wxi, wxo} :
+                                                std::vector<VarOrRVar>{wxo, wxi};
         for (size_t d = 1; d < w_args.size(); ++d) {
             word.emplace_back(w_args[d]);
         }
@@ -222,6 +246,7 @@ void apply_self_wrap_root_gpu(Func &f, Func &wrap, const StagingSpec &vn) {
         f.store_in(MemoryType::GPUShared);
     }
     f.compute_at(wrap, Var(blk_anchor_var));
+    make_loops_serial(f, ForType::GPUBlock);
 }
 
 // CPU `SelfWrapRoot`: `wrap` is vectorized along `x` and parallel over its outermost dim; `f` is
@@ -252,22 +277,9 @@ void apply_self_wrap_root_cpu(Func &f, Func &wrap, const StagingSpec &vn) {
     }
     f.store_in(vn.memory_type != MemoryType::Auto ? vn.memory_type : MemoryType::Stack);
     f.compute_at(wrap, Var(par_anchor));
-    // Clear any outer `.parallel()` bindings placed on `f` when `f` was initially tiled as a root stage
-    // so `MemoryType::Stack` inside `wrap`'s parallel loop executes thread-locally without nested fork races.
-    if (f.function().has_pure_definition()) {
-        for (Dim &d : f.function().definition().schedule().dims()) {
-            if (d.for_type == ForType::Parallel) {
-                d.for_type = ForType::Serial;
-            }
-        }
-    }
-    for (int u_idx = 0; u_idx < static_cast<int>(f.function().updates().size()); ++u_idx) {
-        for (Dim &d : f.function().update(u_idx).schedule().dims()) {
-            if (d.for_type == ForType::Parallel) {
-                d.for_type = ForType::Serial;
-            }
-        }
-    }
+    // 's root-stage .parallel() loops would fork inside wrap's parallel loop and race on
+    // the thread-local Stack buffer.
+    make_loops_serial(f, ForType::Parallel);
 }
 
 // Applies a `SelfWrapRoot` privatized staging wrapper (`Func w = f.in(); w.compute_root();
