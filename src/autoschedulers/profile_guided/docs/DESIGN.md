@@ -48,8 +48,8 @@ driven directly by:
    deterministic content-addressed caching with in-memory schedule replay,
    strict compile/run timeouts, and numerical equivalence verification.
 4. **Scalability to 100+ Stage DAGs**: Two-tier structural subgraph
-   decomposition with skew-aware standalone micro-benchmarking reduces
-   tournament evaluation from $O(V^M)$ to $O(V)$ runs.
+   decomposition with skew-aware standalone micro-benchmarking reduces candidate
+   evaluation from $O(V^M)$ to $O(V)$ runs.
 5. **Simplicity, Clarity, and Readability**: Favor plain value types, small
    single-responsibility functions, explicit dataflow between phases, and
    existing Halide compiler primitives over intricate template metaprogramming,
@@ -59,100 +59,16 @@ ______________________________________________________________________
 
 ## 2. System Architecture & `GenGen` Interface
 
-### 2.1 CLI, CMake, & `AutoschedulerParams` Contract
+### 2.1 Plugin, CLI & `AutoschedulerParams`
 
 PGAS compiles as a standalone Halide plugin module
 (`libautoschedule_profileguided.so` on Linux and macOS,
 `autoschedule_profileguided.dll` on Windows) exported as CMake target
 `Halide::ProfileGuided`, alongside a lightweight sandbox runner executable
 (`halide_profile_guided_worker`). Configuration flows through
-`AutoschedulerParams::extra`:
-
-```shell
-./isp_pipeline.generator \
-    -g isp_pipeline \
-    -o ./build \
-    -f isp_pipeline \
-    -p ./libautoschedule_profileguided.so \
-    -e static_library,c_header,schedule \
-    target=arm-64-macos \
-    autoscheduler=ProfileGuided \
-    autoscheduler.hw_profile=targets/apple_m5_max.json \
-    autoscheduler.budget_sec=45 \
-    autoscheduler.profile_runs=5 \
-    autoscheduler.warmup_runs=2 \
-    autoscheduler.input_spec=fixtures/raw_bayer_4k.json \
-    autoscheduler.cache_dir=/var/cache/halide_pgas \
-    autoscheduler.sandbox_mode=worker \
-    autoscheduler.strict_determinism=1
-```
-
-In CMake consumer projects:
-
-```cmake
-add_halide_library(
-    isp_pipeline
-    FROM isp_pipeline.generator
-    GENERATOR isp_pipeline
-    AUTOSCHEDULER Halide::ProfileGuided
-    PARAMS
-        autoscheduler.budget_sec=45
-        autoscheduler.cache_dir=${CMAKE_BINARY_DIR}/pgas_cache
-)
-```
-
-| Parameter             | Default                          | Purpose                                                                                              |
-| :-------------------- | :------------------------------- | :--------------------------------------------------------------------------------------------------- |
-| `mode`                | `auto`                           | `auto`, `full`, `partial` (lock user anchors), `refine` (recursive tuning), or `retarget`.           |
-| `hw_profile`          | Auto-probed host / target        | Path to JSON hardware specification (`HardwareProfile`).                                             |
-| `config`              | Built-in `TuningConfig` defaults | Optional `TuningConfig` JSON file overriding `func_graph`, `grammar`, `pruner`, & `search` settings. |
-| `schedule_in`         | Empty                            | Optional `ScheduleTree` JSON file to replay directly (`<1 ms`) or seed `partial`/`refine` modes.     |
-| `schedule_out`        | Empty                            | Optional output path to persist the winning canonical `ScheduleTree` JSON alongside `.schedule.h`.   |
-| `report_out`          | Empty                            | Optional output path for the JSON decision report (`DecisionLog`: phases, cuts, batches, winner).    |
-| `budget_sec`          | `60`                             | Hard wall-clock ceiling (seconds) for the entire autoscheduling pass.                                |
-| `profile_runs`        | `5`                              | Timed outer repetitions per candidate in tournament and verification rounds.                         |
-| `warmup_runs`         | `2`                              | Unmeasured warm-up iterations prior to profiler/timer measurement.                                   |
-| `num_candidates`      | `24`                             | Seed tournament population size ($K$) per subgraph after analytical pruning.                         |
-| `input_spec`          | Synthetic multi-regime           | Representative input tensors (`.raw` / `.npy` / JSON) or generator estimates.                        |
-| `sandbox_mode`        | `worker` (`in_process` fallback) | `worker` for isolated `halide_profile_guided_worker` subprocesses; `in_process` for `ProfilerScope`. |
-| `exec_hook`           | Empty (local execution)          | Cross-compilation deployment command/script for remote target execution.                             |
-| `cache_dir`           | Disabled                         | Content-addressed disk cache directory for canonical JSON `ScheduleTree` + `.schedule.h` bodies.     |
-| `strict_determinism`  | `0`                              | Skip host hardware and startup cost probes (use `hw_profile` or a target-derived profile).           |
-| `seed`                | `1337`                           | Deterministic PRNG seed for synthetic inputs and tie-breaking.                                       |
-| `memory_limit`        | `0` (no limit)                   | Per-candidate allocation cap in bytes; also prunes candidates whose estimated peak exceeds it.       |
-| `worker_path`         | Searched                         | `halide_profile_guided_worker` path; else `HL_PROFILE_GUIDED_WORKER`, then near the plugin/host exe. |
-| `explain`             | `1`                              | Comment each `Func`'s directives in `.schedule.h` with their reasons (Decision 6).                   |
-| `experiment`          | Empty (search)                   | Diagnostic run instead of a search: `work`, `time`, or `group_additivity` (Decision 12).             |
-| `experiment_rounds`   | `3`                              | Interleaved timing rounds for `time` / `group_additivity`; the fastest round is kept.                |
-| `experiment_variants` | `0`                              | Extra regroupings of the `schedule_in` tree measured by `group_additivity`.                          |
-| `experiment_out`      | Empty                            | JSON output path for the experiment's results.                                                       |
-
-The experiments are measurement tools for developing the cost model: `work`
-writes schedule-independent work and compulsory I/O bytes (`WorkModel`); `time`
-times the `schedule_in` tree on the whole pipeline and reports its root
-intermediate bytes and estimated allocation time; and `group_additivity` times
-the tree whole and as isolated fusion groups (`GroupEval`). `time` and
-`group_additivity` require `schedule_in`.
-
-[`configs/default_config.json`](../configs/default_config.json) lists every
-`TuningConfig` key with its built-in default (a test keeps the two in sync), so
-it is a template for `config` files rather than a file that is loaded by
-default. Unknown sections and keys in a `config` file are logged at `aslog(1)`
-and ignored; the pre-merge
-`pruner.{l1d_utilization_cap, l2_utilization_cap, l2_smt_contention_factor, register_unroll_utilization_cap}`
-keys are still accepted as deprecated aliases of
-`grammar.{l1d_budget_fraction, l2_budget_fraction, l2_smt_sharer_factor, register_accum_utilization_cap}`.
-
-`strict_determinism=1` fixes the inputs to the search, not its outcome: it
-disables host probing (so the profile comes from `hw_profile` or from the target
-alone) and the startup cost probes, and `seed` already fixes synthetic inputs
-and tie-breaking. Winners are still chosen by measurement, so two cold searches
-on a noisy machine can pick different schedules; a `cache_dir` or `schedule_in`
-replay is what makes builds reproducible.
-
-The Mullapudi2016 machine params (`parallelism`, `last_level_cache_size`,
-`balance`) are accepted and ignored so scripts written for that autoscheduler
-can switch to ProfileGuided unchanged.
+`AutoschedulerParams::extra` (`autoscheduler.<key>=<value>`);
+[`README.md`](../README.md) lists every parameter with its default, CMake and
+generator usage, and the diagnostic experiments.
 
 ### 2.2 End-to-End Execution Pipeline
 
@@ -167,21 +83,7 @@ Roofline candidates without measuring. If the budget runs out before any whole
 pipeline is timed, it emits the same graft, with each subgraph's isolated
 screening winner in place of its rank-0 candidate where one was measured.
 
-```mermaid
-flowchart TD
-    A["GenGen / Pipeline::apply_autoscheduler(target, params)"] --> P0
-    P0["Phase 0: Schedule Input, Cache Lookup &amp; HardwareModel Resolution<br/>Optional schedule_in JSON replay OR SHA-256(Halide version, plugin binary, Target, profile, Options, IR)<br/>Probe startup DRAM BW / GOPS / alloc / launch &amp; build HardwareModel"]
-    P0 -- Cache Miss --> P1
-    P1["Phase 1: ProgramAlgebra Extraction, Hardware Partitioning &amp; Proxy Trace<br/>analyze_program_graph (StageAlgebra + AccessRelation) -&gt; partition_for_hardware<br/>producer-box queries, RecomputeOrStore &amp; single downscaled proxy trace"]
-    P1 --> P2
-    P2["Phase 2 (run_search): Candidate Enumeration, Tactic Seeding &amp; Pruning<br/>1. Placement &amp; TensorTiler over L1/L2/SLC/GPUShared/Tile hierarchy<br/>2. TacticRegistry::default_registry() seeds (WMMA / AMX / simdgroup_matrix / SME2 / SplitCone)<br/>3. Pruner L1/L2/TLB/register caps + ScheduleState GPUShared liveness, Roofline ranking"]
-    P2 --> P3
-    P3["Phase 3: SearchPipeline Group-and-Measure (screen_subgraph_groups -&gt; merge_tactical_groups)<br/>Isolated per-subgraph worker timing + IsoSearch peer transfer + multi-subgraph crossover<br/>O(1) GroupEvaluator structural group-hash cache + Target::Profile attribution"]
-    P3 --> P4
-    P4["Phase 4: run_bottleneck_cegar (Online SurrogateModel + TacticTrigger::Cegar)<br/>Fit Roofline-regularized Hybrid surrogate over ScheduleState features<br/>Propose &amp; verify bottleneck repairs (LCA walk, split/unroll, rfactor, SplitCone)"]
-    P4 --> P5
-    P5["Phase 5: guard_and_confirm, EquivalenceVerifier, Cache &amp; Emission<br/>Synthesize Estimate fast-path .specialize() + RoundUp tail promotion<br/>Verify numerical equivalence, persist ScheduleTree JSON &amp; emit explained .schedule.h"]
-```
+[`HOW_IT_WORKS.md`](HOW_IT_WORKS.md) walks through each phase step by step.
 
 ______________________________________________________________________
 
@@ -193,7 +95,7 @@ ______________________________________________________________________
   1. Run `TraceLoads`/`TraceStores`/`TraceRealizations`/`TraceBoundsRequired`
      **once** on minimum-legal downscaled proxy inputs in Phase 1.
   2. Use `Target::Profile` (`ProfilerScope` + `halide_profiler_func_stats`)
-     during Phase 3 subgraph tournaments to collect per-`Func` sampled times
+     during Phase 3 subgraph screening to collect per-`Func` sampled times
      **and** exact symbolically hoisted counters (`bytes_loaded`,
      `bytes_stored`, `vector_loads`, `scalar_loads`, `gathers`, `vector_stores`,
      `scatters`, `points_computed`, `points_required_at_root`,
@@ -242,8 +144,7 @@ ______________________________________________________________________
   chains of inlined Funcs), repeating its loads as well as its arithmetic, so it
   is charged ALU ops plus loads at the measured stencil rate
   (`sustained_alu_ops_per_ns`). Counting those loads keeps resampling chains
-  such as image pyramids from looking free to inline (`PROGRESS.md` Section
-  5.18).
+  such as image pyramids from looking free to inline (`PROGRESS.md`).
 
 ### Decision 3: Explicit `HardwareProfile` Replacing 3-Scalar `MachineParams`
 
@@ -257,12 +158,12 @@ ______________________________________________________________________
   require concrete physical boundaries to prevent register-spilling unroll
   factors, L1-thrashing tile heights, per-tile heap allocations, and
   TLB-thrashing planar channel loops.
-- **Probing rules** (from the macOS port, `PROGRESS.md` Sections 5.13 and 5.14):
-  every field describes what Halide's generated code uses, not the most capable
-  unit the chip has. `performance_cores` counts every core class Halide's thread
-  pool runs at full speed (Apple `hw.perflevel<N>` levels are classified by
-  name, so M5 Max's "Super" and "Performance" levels are both performance cores,
-  setting `heterogeneous_perf_cores = true` so 1D/non-`SlidingRing` stages emit
+- **Probing rules** (from the macOS port, `PROGRESS.md`): every field describes
+  what Halide's generated code uses, not the most capable unit the chip has.
+  `performance_cores` counts every core class Halide's thread pool runs at full
+  speed (Apple `hw.perflevel<N>` levels are classified by name, so M5 Max's
+  "Super" and "Performance" levels are both performance cores, setting
+  `heterogeneous_perf_cores = true` so 1D/non-`SlidingRing` stages emit
   $4\\times$ task slack for dynamic work-stealing while 1-wave 2D `SlidingRing`
   grids stay intact); cache sizes come from the performance class with the least
   cache per core, and Apple Silicon System-Level Cache (`slc_or_l3_bytes`, e.g.,
@@ -299,17 +200,16 @@ ______________________________________________________________________
      `Pipeline(subgraph_outputs)` directly) whenever runtime skew across
      subgraphs exceeds $10\\times$ or when isolating a failing composite batch.
   4. For large multi-subgraph DAGs (`isolated_subgraph_min_func_graph_nodes`),
-     compile and time Phase 3 tournament batches on **Synthetic-Boundary
-     Isolated Sub-Pipelines** (`try_build_isolated_subpipeline`): upstream
-     external `ComputeRoot` producers are replaced by synthetic `ImageParam` +
-     pure `Func` stand-ins (supporting `Tuple` outputs and `.in(consumer)`
-     staging) while preserving exact full-DAG `root_bounds` on subgraph outputs
-     so LLVM / device codegen compiles only the local $2\\text{--}6$ `Func`s of
-     $G_m$. `screen_isolated_subgraphs` also tracks an online compile-rate
-     estimate (`observed_sec_per_func`) from completed/timed-out batches so
-     slow-compile hosts abort doomed isolated batches early and reserve enough
-     wall-clock headroom (and lean top-2 graft batches) for whole-pipeline
-     measurement.
+     compile and time Phase 3 screening batches on **Synthetic-Boundary Isolated
+     Sub-Pipelines** (`try_build_isolated_subpipeline`): upstream external
+     `ComputeRoot` producers are replaced by synthetic `ImageParam` + pure
+     `Func` stand-ins (supporting `Tuple` outputs and `.in(consumer)` staging)
+     while preserving exact full-DAG `root_bounds` on subgraph outputs so LLVM /
+     device codegen compiles only the local $2\\text{--}6$ `Func`s of $G_m$.
+     `screen_isolated_subgraphs` also tracks an online compile-rate estimate
+     (`observed_sec_per_func`) from completed/timed-out batches so slow-compile
+     hosts abort doomed isolated batches early and reserve enough wall-clock
+     headroom (and lean top-2 graft batches) for whole-pipeline measurement.
 - **Justification**: Structural cuts decouple independent sub-pipelines from
   $O(V^M)$ to $O(V)$ runs, standalone fallback prevents heavy stages from
   starving lightweight downstream stages of profiler ticks, and synthetic
@@ -483,7 +383,7 @@ ______________________________________________________________________
      `ScheduleTree -> ScheduleTree` rewrite operators—`StepLCA(u, ±1)`,
      `StageEdge(e, tier)`, `FuseSiblings(u, w, L)` (`compute_with`),
      `AlignStorage(u)` (`reorder_storage`), and `TuneOccupancy(u, R)`
-     (`.gpu_max_registers`)—all validated by **one** shared `Legality` +
+     (`.gpu_max_registers`)—all validated by **one** shared `Legalize` +
      `Pruner` oracle.
 
 | Universal Law                            | Subsumed Legacy Rules & New $>2\\times$ Capabilities                                                                                                           |
@@ -587,12 +487,11 @@ capabilities:
   and `tactics` thresholds into `TuningConfig` (built-in defaults, mirrored by
   `configs/default_config.json`, overridable via
   `autoscheduler.config=<path.json>`), and place physical target/device limits
-  (such as `max_vector_load_bytes` and `max_vector_lanes`) in
-  `HardwareProfile` (`targets/*.json`). One field list per section (`Config.cpp`)
-  drives parsing, validation, and `to_json`. Override files may be partial;
-  unknown sections and keys are logged at `aslog(1)` and ignored. Avoid
-  hardcoded numeric thresholds or `constexpr` policy literals in tactics,
-  pruning, or hardware modeling code.
+  (such as `max_vector_load_bytes` and `max_vector_lanes`) in `HardwareProfile`
+  (`targets/*.json`). One field list per section (`Config.cpp`) drives parsing,
+  validation, and `to_json`. Override files may be partial; unknown sections and
+  keys are logged at `aslog(1)` and ignored. Avoid hardcoded numeric thresholds
+  or `constexpr` policy literals in tactics, pruning, or hardware modeling code.
 - **Justification**: Separating structural compiler mechanisms from numeric
   policy parameters keeps every scheduling pass transparent and testable, allows
   domain- or target-specific tuning without recompiling `Halide_ProfileGuided`,
@@ -663,7 +562,7 @@ capabilities:
   algebraic invariant, allowing PGAS to surpass handwritten `apps/` schedules by
   $>2\\times$ without domain-specific heuristics.
 
-### Decision 11: Measure What Ships, Within the Budget (`PROGRESS.md` Section 5.8)
+### Decision 11: Measure What Ships, Within the Budget
 
 - **Choice**:
   1. **Fidelity**: candidates are timed with the same protocol and problem
@@ -721,13 +620,12 @@ capabilities:
   `IsoSearch` peer transfer, and multi-subgraph crossover) followed by
   `merge_tactical_groups` (`TacticRegistry::default_registry()`: `Inline`, tile
   `ComputeAt` / `GPUShared`, CPU `StoreAtComputeAt` sliding windows, per-edge
-  gather `SplitConsumers`, 4D `(z, c)` `SchedulePyramid`, `ParallelizeReduction`,
-  and `TileReduction`), with per-group bottleneck attribution
-  (`measure_group_profile_metrics`) feeding `run_bottleneck_cegar` when
-  whole-pipeline `Target::Profile` is disabled (GPU, `SME2`, or `>= 22`-node CPU
-  graphs).
-- **Measurement facts the model must include** (spike G1, `PROGRESS.md` Sections
-  5.12 and 5.14):
+  gather `SplitConsumers`, 4D `(z, c)` `SchedulePyramid`,
+  `ParallelizeReduction`, and `TileReduction`), with per-group bottleneck
+  attribution (`measure_group_profile_metrics`) feeding `run_bottleneck_cegar`
+  when whole-pipeline `Target::Profile` is disabled (GPU, `SME2`, or
+  `>= 22`-node CPU graphs).
+- **Measurement facts the model must include** (spike G1, `PROGRESS.md`):
   1. A sink that is an intermediate of the full pipeline is realized there in a
      padded allocation: `RoundUp` tails compute past the required region, so an
      isolated group's output buffer is sized by `round_up_computed_extents`.
@@ -760,7 +658,7 @@ capabilities:
   computed (non-boundary-wrapper) producers and feeding multi-stage reductions
   remain eligible for nested L1/L2 fusion. Funcs where recomputing wins
   (`FuncNode::prefer_inline`) are not cut when shared across subgraphs, and
-  `Legality` rewrites unanchored `compute_root` placements of them (without
+  `Legalize` rewrites unanchored `compute_root` placements of them (without
   `SplitCone`) to `ComputeInline`.
 - **Targets**: per app, at least
   `min(2x handwritten, 85% of the bandwidth roofline)` (`scripts/ceilings.py`;
@@ -780,9 +678,9 @@ capabilities:
   1. **Layer 1 (`ProgramAlgebra` + producer-box queries)**: extracts
      `StageAlgebra` and `AccessRelation` once in
      `Analyzer::analyze_program_graph`; scheduling passes (`Tiling`,
-     `Reduction`, `TensorTiler`, `Candidates`, `Tactics`, `Pruner`,
-     `Legality`, `Fusion`) do not traverse `Func` ASTs themselves and query
-     interval bounds through the shared producer-box query functions
+     `Reduction`, `TensorTiler`, `Candidates`, `Tactics`, `Pruner`, `Legalize`,
+     `Fusion`) do not traverse `Func` ASTs themselves and query interval bounds
+     through the shared producer-box query functions
      (`compute_direct_producer_box_extents` /
      `compute_exact_producer_box_extents`).
   2. **Layer 2 (`HardwareModel` + `TargetDirective`)**: maps `Target` and
@@ -795,23 +693,25 @@ capabilities:
      Target-specific schedule intrinsics travel as `TargetDirective` records
      (`SMEStreaming`, `CUDAMaxRegisters`, `StoreInTile`, `VNNISplitStorage`) on
      `ScheduleTree`.
-  3. **Layer 3 (`ScheduleState` + `PrimitiveRewrites` + `TacticRegistry`)**:
-     `ScheduleState` provides loop simulation, `StageLoopMetadata`,
-     `RVar`-sliced footprints, `SharedMemoryLivenessArena`, and per-Func
-     Roofline costs to `Legality`, `SurrogateModel`, `ScheduleExplainer`, and
-     parts of `Pruner`; Level-B tactics compose lock-respecting Level-A
-     primitives (including multi-backend `MemoryType::Tile` contractions for
-     `CUDA WMMA`, `Intel AMX`, and `Apple Silicon simdgroup_matrix`).
-  4. **Layer 4 (`SearchDriver` + `SearchPipeline` + `EquivalenceVerifier`)**:
-     `run_search` calls four stage functions in order, backed by the
-     pre-lowering group-hash `GroupEvaluator` and standalone numerical
-     equivalence verification.
-- **Status**: all 12 tactics now compose lock-respecting Level-A `Rewrites`
-  (including Phase 4 CEGAR placement, reduction, and tiling moves). Consolidation
-  of remaining duplicated helpers is incremental: `Pruner` still runs parts of
-  its footprint simulator alongside `ScheduleState`, and some Roofline cost
-  formulas remain shared across `Fusion`, `RecomputeOrStore`, `Pruner`, and
-  `SurrogateModel`.
+  3. **Layer 3 (`schedule/Simulation` + `synthesis/Rewrites` +
+     `TacticRegistry`)**: `schedule/Simulation` provides loop simulation,
+     `StageLoopMetadata`, `RVar`-sliced footprints, `SharedMemoryLivenessArena`,
+     and per-Func Roofline costs to `Legalize`, `SurrogateModel`,
+     `ScheduleExplainer`, and parts of `Pruner`; tactics compose the
+     lock-respecting rewrite primitives (including multi-backend
+     `MemoryType::Tile` contractions for `CUDA WMMA`, `Intel AMX`, and
+     `Apple Silicon simdgroup_matrix`).
+  4. **Layer 4 (`search/Search` + `search/FusionGroups` +
+     `EquivalenceVerifier`)**: `run_search` calls four stage functions in order,
+     backed by the pre-lowering group-hash `GroupEvaluator` and standalone
+     numerical equivalence verification.
+- **Status**: the 10 tactics compose the lock-respecting `synthesis/Rewrites`
+  primitives for placement, staging, reduction, tiling, and layout changes; a
+  few still edit placement fields directly where no primitive has matching
+  preconditions. Consolidation of remaining duplicated helpers is incremental:
+  `Pruner` still runs parts of its footprint simulator alongside
+  `schedule/Simulation`, and some Roofline cost formulas remain shared across
+  `Fusion`, `RecomputeOrStore`, `Pruner`, and `SurrogateModel`.
 
 ______________________________________________________________________
 
@@ -950,14 +850,14 @@ Laws** (Decision 7) constrained by exact interval/box feasibility
    reuse at narrowest AST element width across both pure and associative
    reduction update stages (commuting inside control-invariant `RVar`s,
    weighting CPU micro-tile selection by exact spatial overlap efficiency
-   `ext / ceil_mult(ext, u)`, keeping standalone CPU contractions without
-   staged `RVar` producers contiguous with `2×` inner `RVar` unrolling when
+   `ext / ceil_mult(ext, u)`, keeping standalone CPU contractions without staged
+   `RVar` producers contiguous with `2×` inner `RVar` unrolling when
    `ud * ux * uy + ud + 2 <= num_vec_regs`, and gating SME2 streaming
-   transitions on `vec_extent >= sme_lanes` and `total_points >=
-   min_parallel_work_ops`); and places outer reduction tiles `ro` (`rvar_stage_chunk_size` and `2x`) in the
-   `Tile/Shared` tier above `gpu_threads` with hardware-budgeted 2D `(rx × ry)`
-   per-thread register micro-tiles (`gpu_thread_local_max_bytes / elem_bytes`)
-   inside.
+   transitions on `vec_extent >= sme_lanes` and
+   `total_points >= min_parallel_work_ops`); and places outer reduction tiles
+   `ro` (`rvar_stage_chunk_size` and `2x`) in the `Tile/Shared` tier above
+   `gpu_threads` with hardware-budgeted 2D `(rx × ry)` per-thread register
+   micro-tiles (`gpu_thread_local_max_bytes / elem_bytes`) inside.
 3. **Law 3 — Constant-Folding Unrolling & Specialization**: Emits
    `.specialize(dim.min() == M).specialize(dim.extent() == E)` on small symbolic
    axes, semantics-preserving phase-parity `.specialize()` guards
@@ -974,20 +874,21 @@ Laws** (Decision 7) constrained by exact interval/box feasibility
    row-interleaved layout on internal 3D CPU roots whose trailing channel/level
    axis runs inside `y` — with `SchedulePyramid:CpuOctaveLayout` jointly moving
    outer-parallel channel axes inside `y` and re-anchoring attached children so
-   `(x, c, y)` storage never pairs with outer-`c` false sharing — accounted as
-   a single contiguous active TLB plane in `Capacity`), pads CPU and constant-extent GPU panel strides so
-   $\\gcd(\\text{RowStride}, N\_{\\text{banks/sets}}) = 1$ while restricting
-   symbolic `GPUShared` stencil tiles to power-of-two `align_storage` moduli
-   (avoiding lowered 32-bit `/ m` divisions and `2*m` padded strides), folds
-   sliding rings by $K = \\text{span} + 1$ and software-pipelined rings by
-   $K = 2$ (`GPUSharedAsync` `cp.async`, guarded CPU `.async()`, streaming
-   `.prefetch()`), clones inlined multi-consumer producers into local CPU
-   sliding windows for dense stencil consumers (`SplitCone` / `.clone_in()`),
-   and merges co-staged sibling loops via `Func::compute_with`.
+   `(x, c, y)` storage never pairs with outer-`c` false sharing — accounted as a
+   single contiguous active TLB plane in `Capacity`), pads CPU and
+   constant-extent GPU panel strides so $\\gcd(\\text{RowStride},
+   N\_{\\text{banks/sets}}) = 1$ while restricting symbolic `GPUShared` stencil
+   tiles to power-of-two `align_storage` moduli (avoiding lowered 32-bit `/ m`
+   divisions and `2*m` padded strides), folds sliding rings by $K = \\text{span}
+   \+ 1$ and software-pipelined rings by $K = 2$ (`GPUSharedAsync` `cp.async`,
+   guarded CPU `.async()`, streaming `.prefetch()`), clones inlined
+   multi-consumer producers into local CPU sliding windows for dense stencil
+   consumers (`SplitCone` / `.clone_in()`), and merges co-staged sibling loops
+   via `Func::compute_with`.
 5. **Law 5 — Composable `ScheduleTree` Rewrites & Single Legality Oracle**:
    Applies orthogonal rewrites (`StepLCA`, `StageEdge`, `FuseSiblings`,
    `AlignStorage`, `TuneOccupancy`, and AST-bounded Phase 4
-   `PlaceFunc:BottleneckInline`) filtered by one shared `Legality` + `Pruner`
+   `PlaceFunc:BottleneckInline`) filtered by one shared `Legalize` + `Pruner`
    pass (pruning redundant same-anchor CPU `WrapEdge` copies and resynchronizing
    nested `GPUShared` children's cooperative thread shapes via
    `resync_gpu_shared_children` whenever `TuneLoops` mutates a GPU host tile or
@@ -1040,21 +941,23 @@ construction:
   kernels emit `.never_partition_all()`, bind `d^\*` and constant-extent inner
   loops inside `(tx, ty)` `GPUThread` loops (keeping uniform per-channel loops
   serial on spatially coarsened `cx * cy >= 2` stages unless `mux` or
-  cross-channel reads benefit from unrolling), clamp workgroup products to
-  $\\le T\_{\\max}$ ($256$ on portable OpenCL/Vulkan/WebGPU), and stage
-  block-level producers in `MemoryType::GPUShared` without nested `gpu_blocks`.
-  When a `GPUShared` tile fits cleanly in one warp-aligned wave (such as on a
+  cross-channel reads benefit from unrolling), clamp workgroup products to $\\le
+  T\_{\\max}$ ($256$ on portable OpenCL/Vulkan/WebGPU), and stage block-level
+  producers in `MemoryType::GPUShared` without nested `gpu_blocks`. When a
+  `GPUShared` tile fits cleanly in one warp-aligned wave (such as on a
   halo-shrunk phase-coarsened CTA), `TilingGPU` binds `gpu_threads(x, y)`
   directly without outer `GuardWithIf` tile loops while `Capacity` bounds
-  `ComputeAt` thread counts by `fp.req_box` and `Legality` downgrades `GPULane`
+  `ComputeAt` thread counts by `fp.req_box` and `Legalize` downgrades `GPULane`
   to `GPUThread` whenever any nested producer widens `__thread_id_x` past
-  `warp_width`.   `Pruner` diversity preserves distinct multi-kernel GPU strategies
-  (`gpu_multi_kernel_deep_shared_reg`, `gpu_multi_kernel_deep_shared`,
-  `gpu_multi_kernel_shared`, `gpu_multi_kernel_inline`, `gpu_multi_kernel`)
-  alongside single-kernel archetypes, while `StageOperand` enumerates both outermost and innermost
+  `warp_width`. `Pruner` diversity preserves distinct multi-kernel GPU
+  strategies (`gpu_multi_kernel_deep_shared_reg`,
+  `gpu_multi_kernel_deep_shared`, `gpu_multi_kernel_shared`,
+  `gpu_multi_kernel_inline`, `gpu_multi_kernel`) alongside single-kernel
+  archetypes, while `StageOperand` enumerates both outermost and innermost
   serial `RVar` slice anchors on GPU so multi-dimensional patch-reduction cones
   fit in `GPUShared`. `Footprint` evaluates 1-tap coordinate interleaves and
-  2D→3D channel `mux` selections at unit recompute ratio (`eff_pts_ratio = 1.0`).
+  2D→3D channel `mux` selections at unit recompute ratio
+  (`eff_pts_ratio = 1.0`).
 - **Tuple, Wrapper & Sequential Recurrence Handling**: Multi-output Tuple
   `Func`s share unified loop/storage schedules; sibling stages with matching
   domains fuse via `compute_with`; non-associative sequential `RDom`
@@ -1141,8 +1044,8 @@ where:
 Inside Phase 4, the surrogate drives a three-step **Fit $\\rightarrow$ Screen
 $\\rightarrow$ Rank & Verify** loop:
 
-1. **Fit**: After Phase 3 profiles $K$ tournament candidates, extract $(x_i,
-   y_i)$ across all measured stages and solve for $\\hat{\\beta}$.
+1. **Fit**: After Phase 3 profiles $K$ screened candidates, extract $(x_i, y_i)$
+   across all measured stages and solve for $\\hat{\\beta}$.
 2. **Screen**: Generate $60\\text{--}100$ candidate mutations on the top
    bottleneck `Func`s (tile splits, unroll factors, `compute_at` / `store_at`
    lattice moves, CEGAR repairs) and compute their analytical feature vectors
@@ -1224,7 +1127,7 @@ whereas structured low-parameter models offer complementary strengths:
 first four mechanisms without external dependencies—fitting the **Roofline
 Max-Bottleneck** model (with $w_i = 1/y_i^2$ and $D =
 \\text{diag}(\\beta_0^{-1})$), refining $\\beta$ via **Pairwise Rank** loss over
-same-`Func` tournament pairs, and activating the **4D Matérn-5/2 GP
+same-`Func` screening pairs, and activating the **4D Matérn-5/2 GP
 ($\\text{EI}$)** on the dominant bottleneck stage's numeric $(T_x, T_y,
 U\_{\\text{inner}}, \\text{depth})$ candidates when sufficient local
 observations exist.
@@ -1235,7 +1138,7 @@ observations. `report_out`'s `surrogate_rounds` records, per CEGAR round, the
 observation count and how many predictions the GP scored; on the test pipelines
 it sees 0–4 observations per round and the GP (which needs at least 4 recent
 observations of the same `Func`) scores none. Feeding it per-group metrics or
-dropping the GP is on the backlog in `PROGRESS.md` Section 3.
+dropping the GP is on the backlog in `PROGRESS.md`
 
 #### 4.3.3 Counterexample-Guided Schedule Repair (CEGAR)
 
@@ -1301,7 +1204,7 @@ flowchart LR
    - *Allocation footprints*: Calls `Internal::box_required()` (`Bounds.cpp`)
      and unions update `boxes_provided` along non-pure LHS axes, matching
      `BoundsInference` allocation sizing directly.
-2. **Layer 2 — Structural Grammar Preconditions (`Legality`)**:
+2. **Layer 2 — Structural Grammar Preconditions (`Legalize`)**:
    - Simulates exact pre- and post-fuse loop nests (`simulate_stage_loops`) to
      verify Lowest Common Ancestor (`LCA`) scope dominance (`store_at` strictly
      dominates `compute_at` with no unordered parallel loop in between),
@@ -1461,77 +1364,66 @@ ______________________________________________________________________
 
 ## 5. Implementation Outline (`src/autoschedulers/profile_guided/`)
 
-| Module                          | Source Files                                                                                                                                                                                                                                                                                                                                                                                                                                                  | Responsibilities                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
-| :------------------------------ | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| **1. Plugin & Config**          | `ProfileGuided.cpp`, `Config.h/.cpp`, `configs/default_config.json`                                                                                                                                                                                                                                                                                                                                                                                           | Registers `ProfileGuided`; parses `AutoschedulerParams::extra` (including `allowed_directives`) and `TuningConfig` JSON (`FuncGraphConfig`, `GrammarConfig`, `PrunerConfig`, `SearchConfig`, `TacticsConfig` — one field list per section drives parse, validation, and `to_json`); runs Phases 0–1, schedule replay, experiments, application, and emission.                                                                                                                                           |
-| **2. Utilities (`util/`)**      | `util/BudgetTimer.h`, `util/FnvHash.h`, `util/Format.h`, `util/Json.h/.cpp`, `util/Sha256.h/.cpp`, `util/SaturatingMath.h`, `util/ScalarType.h`                                                                                                                                                                                                                                                                                                                | Monotonic search budget timer; 64-bit FNV-1a hasher; shared human-readable unit/list formatting helpers; RFC 8259 `JsonParser` and `JsonWriter`; SHA-256 hasher; overflow-safe integer math (`clamp_int`, `next_power_of_two_int`); typed scalar load/store and `Parameter` binding helpers.                                                                                                                                                                           |
-| **3. Hardware (`hardware/`)**   | `hardware/Profile.h/.cpp`, `hardware/Model.h/.cpp`, `hardware/Calibration.h/.cpp`                                                                                                                                                                                                                                                                                                                                                                             | Host/driver probing with CPU/GPU preset tables; `HardwareCapabilities` (`ComputeUnitSpec` for SIMD, `dotprod`, `SME2`, `CUDA WMMA`, `x86 AMX`, `Metal simdgroup_matrix`; `AsyncCopySpec`; atomics), N-tier `MemoryHierarchy`, and `CostModelParams`; startup DRAM bandwidth / stencil GOPS / allocation / launch probes.                                                                                                                                                                                |
-| **4. Analysis (`analysis/`)**   | `analysis/Algebra.h/.cpp`, `analysis/Analyzer.h/.cpp`, `analysis/Dataflow.h/.cpp`, `analysis/Fusion.h/.cpp`, `analysis/Recompute.h/.cpp`, `analysis/ProxyTrace.h/.cpp`                                                                                                                                                                                                                                                                                        | Target-free `StageAlgebra`, `AccessRelation`, and Expr helpers; `analyze_program_graph` and `partition_for_hardware`; read-only Func/graph queries, producer-box propagation, and schedule-independent `PipelineWork` / `GatherWork` bounds; rule-based `Fusion` cuts (`CutReason`); recompute-or-store marking; downscaled proxy trace.                                                                                                                                                                |
-| **5. Schedule (`schedule/`)**   | `schedule/Schedule.h/.cpp`, `schedule/Directives.h/.cpp`, `schedule/Staging.h/.cpp`, `schedule/Guards.h/.cpp`, `schedule/State.h/.cpp`, `schedule/Emitter.h/.cpp`, `schedule/Explainer.h/.cpp`, `schedule/Cache.h/.cpp`                                                                                                                                                                                                                                       | `ScheduleTree` data model, JSON v3, `structural_hash`, `TacticAttribution` provenance, enum⇄string tables, `Pipeline` lift/apply, and dim/hoist IR helpers; central `TargetDirectiveRegistry` (validate/apply/emit/explain); virtual nodes (`WrapEdge`, `SelfWrapRoot`, `SplitCone`, `FactorReduction`); `.specialize()` guard synthesis; `ScheduleState` oracle; `.schedule.h` emission and generic tactic-aware explanations; SHA-256 disk cache.                                                        |
-| **6. Synthesis (`synthesis/`)** | `synthesis/CandidateConfig.h`, `synthesis/Candidates.h/.cpp`, `synthesis/Storage.h` + `StorageGPU.cpp`, `synthesis/Tiling.h/.cpp` + `Tiling{CPU,GPU}.cpp`, `synthesis/Reduction.h/.cpp` + `Reduction{CPU,GPU}.cpp`, `synthesis/TensorTiler.h/.cpp`, `synthesis/Rewrites.h/.cpp`, `synthesis/Legality.h/.cpp`                                                     | Canonical hardware-parametric root seeds + tactical beam driver (`Candidates`, `graft_subgraph_schedules`), stateless Level-A builders for tiling (`Tiling`), RDom decomposition (`Reduction`), GPU shared/register staging (`StorageGPU`), closed-form N-D tensor/MMA tiling (`TensorTiler`), lock-aware primitive rewrites (`Rewrites`), and `Legality` + `allowed_directives` enforcement.                                                                                                                             |
-| **7. Tactics (`tactics/`)**     | `tactics/Tactics.h`, `tactics/TacticHelpers.h/.cpp`, `tactics/Registry.cpp`, `tactics/BeamSearch.h/.cpp`, and 10 orthogonal verb-noun tactics (`FuseSubgraph`, `ParallelizeReduction`, `PlaceFunc`, `ReorderStorage`, `SchedulePyramid`, `SplitConsumers`, `StageOperand`, `TileReduction`, `TuneExecution`, `TuneLoops`) | Unified trigger-filtered Level-B tactics (`TacticRegistry::default_registry()`) and analytical multi-step tactical beam chaining (`expand_tactical_beam`) over `Rewrites`, `TensorTiler`, and `Tiling`/`Reduction` builders, with standardized `<Tactic>:<Variant>` provenance rationales, post-hoc `explain_applied`, and counterfactual `diagnose_missed` checks. |
-| **8. Pruner (`pruner/`)**       | `pruner/Pruner.h/.cpp`, `pruner/Footprint.h/.cpp`, `pruner/Capacity.h/.cpp`, `pruner/Roofline.h/.cpp`                                                                                                                                                                                                                                                                                                                                                         | Subgraph footprint propagation; `ConstraintRuleRegistry` over `MemoryHierarchy` (`RejectKind`), non-mutating TLB estimation/repair, and shared hardware stage diagnostics; recompute- and fanout-aware Roofline lower bounds; diversity-aware ranking and soft-bounded fallback.                                                                                                                                                                                                                       |
-| **9. Runner (`runner/`)**       | `runner/Runner.h/.cpp`, `runner/Dispatch.h/.cpp`, `runner/WorkerPool.h/.cpp`, `runner/Protocol.h/.cpp`, `runner/Process.h/.cpp`, `runner/Bindings.h/.cpp`, `runner/RemoteHook.h/.cpp`, `runner/worker_main.cpp`                                                                                                                                                                                                                                               | Worker-side compile, RunGen-equivalent `Halide::Tools::benchmark` timing, profiler roll-up, and sub-pipeline isolation (`Runner`); plugin-side worker-pool / in-process / `exec_hook` dispatch (`Dispatch`); persistent `--serve` pool with suspend-while-timing; length-prefixed wire frames and request encoding (`Protocol`); OS process spawn/job/kill helpers (`Process`); pipeline cloning, schedule reset, parameter binding, and synthetic buffers (`Bindings`); remote cross-compilation hook. |
-| **10. Search (`search/`)**      | `search/Search.h/.cpp`, `search/Groups.h/.cpp`, `search/Surrogate.h/.cpp`, `search/Verifier.h/.cpp`, `search/Diagnostics.h/.cpp`                                                                                                                                                                                                                                                                                                                              | `run_search`, isomorphic-subgraph transfer, and the four measured search stages; fusion-group partitioning, `GroupEvaluator`, and per-group profile metrics (`Groups`); online Roofline-regularized NNLS/Pairwise/GP surrogate; numerical equivalence verification (`Verifier`); structured `DecisionLog` reports and `work`/`time`/`group_additivity` experiments (`Diagnostics`).                                                                                                                     |
-| **11. Tests & Evaluation**      | `scripts/eval_apps.py`, `scripts/ceilings.py`, `scripts/roofline_probe.cpp`, `targets/`, `test/autoschedulers/profile_guided/`                                                                                                                                                                                                                                                                                                                                | Per-module unit tests (`units/`), golden-snapshot, emitted-schedule round-trip, end-to-end, multi-backend GPU codegen, Python bindings, 1D–5D DAG fuzzing, and interleaved (ABBA) `apps/` CPU/GPU benchmarking with plugin A/B variants.                                                                                                                                                                                                                                                                |
+[`README.md`](../README.md) maps every directory and module.
 
 ### How `synthesis/`, `tactics/`, `pruner/`, and `search/` Work Together
 
-These four directories enforce a clean **mechanism vs. strategy vs. filter vs. policy**
-boundary so adding a new scheduling transformation, hardware unit, resource
-rule, or search algorithm stays localized to one layer:
+These four directories enforce a clean **mechanism vs. strategy vs. filter vs.
+policy** boundary so adding a new scheduling transformation, hardware unit,
+resource rule, or search algorithm stays localized to one layer:
 
 ```mermaid
 flowchart LR
-    S["search/<br/>(Orchestration &amp; Policy)<br/>Search, Groups, Surrogate, Verifier"]
-    T["tactics/<br/>(Level-B Strategy &amp; Beam)<br/>10 verb-noun Tactics, Registry, BeamSearch"]
-    Y["synthesis/<br/>(Level-A Mechanics &amp; Legality)<br/>Rewrites, Tiling, Reduction, TensorTiler, StorageGPU, Legality, Candidates"]
+    S["search/<br/>(Orchestration &amp; Policy)<br/>Search, FusionGroups, Surrogate, Verifier"]
+    T["tactics/<br/>(Strategy &amp; Beam)<br/>10 tactics, TacticRegistry, BeamSearch"]
+    Y["synthesis/<br/>(Mechanics &amp; Legalization)<br/>Rewrites, Tiling, Reduction, TensorTiler, StorageGPU, Legalize, Candidates"]
     PR["pruner/<br/>(Phase 2 Analytical Gate)<br/>Footprint, Capacity, Roofline, Diversity Top-K"]
     RN["runner/<br/>(Compile &amp; Hardware Timing)"]
 
-    S -- "1. Request moves<br/>(TacticalContext + TacticTrigger)" --> T
+    S -- "1. Request moves<br/>(TacticContext + TacticTrigger)" --> T
     T -- "2. Compose lock-safe<br/>primitive edits" --> Y
     Y -- "3. Legalized ScheduleTree<br/>+ TacticAttribution" --> T
     T -- "4. Raw subgraph candidates<br/>(Phase 2) or CEGAR moves (Phase 4)" --> S
     S -- "5a. Phase 2: filter_and_rank_candidates()<br/>(hard capacity rules + Roofline + diversity)" --> PR
-    PR -- "5b. Top-K feasible seeds<br/>(default 12 / subgraph)" --> S
+    PR -- "5b. Top-K feasible seeds<br/>(default 24 / subgraph)" --> S
     S -- "6. Surrogate-rank, compile &amp; benchmark" --> RN
     RN -- "7. Measured wall time<br/>&amp; bottleneck telemetry" --> S
 ```
 
-| Layer | Question Answered | Owns | Does **Not** Own |
-| :--- | :--- | :--- | :--- |
-| **`synthesis/`** *(Level-A Mechanics)* | *How do we construct and legalize a valid schedule transformation?* | Lock-aware atomic rewrites (`Rewrites`), canonical root seed builders (`Candidates`), stateless loop/reduction/tensor/GPU-staging builders (`Tiling*`, `Reduction*`, `TensorTiler`, `StorageGPU`), and `Legality` + `allowed_directives` repair. | Search budgets, hardware benchmarking, telemetry, or choosing *which* high-level strategy to apply. |
-| **`tactics/`** *(Level-B Strategy)* | *What structural or hardware strategies should we propose from a schedule?* | The 10 orthogonal verb-noun tactics (`FuseSubgraph`, `ParallelizeReduction`, `PlaceFunc`, `ReorderStorage`, `SchedulePyramid`, `SplitConsumers`, `StageOperand`, `TileReduction`, `TuneExecution`, `TuneLoops`), unified trigger-filtered `TacticRegistry::default_registry()`, analytical multi-step chaining (`BeamSearch`), `<Tactic>:<Variant>` provenance rationales, and `explain_applied` / `diagnose_missed`. | Compiling, timing, budget management, or direct IR/lowering mutation outside `synthesis/` primitives. |
-| **`pruner/`** *(Analytical Gate)* | *Which raw Phase 2 candidates are hardware-feasible and worth compiling?* | Subgraph `Footprint` propagation, `ConstraintRuleRegistry` (`Capacity`: GPU shared mem, workgroup threads, registers, `memory_limit_bytes`, TLB estimation/repair), recompute-aware `Roofline` lower bounds, and archetype-diverse top-$K$ selection (`filter_and_rank_candidates`). | Mutating schedules for search (only non-mutating TLB repair), compiling/timing, or online surrogate fitting. |
-| **`search/`** *(Closed-Loop Policy)* | *Which candidates do we measure, accept, and iterate on within the budget?* | End-to-end phase orchestration (`screen_subgraph_groups` → `merge_tactical_groups` → `run_bottleneck_cegar` → `guard_and_confirm`), isomorphic subgraph transfer, fusion-group caching (`Groups`), online `SurrogateModel` ranking, telemetry-to-`TacticTrigger` classification, and `EquivalenceVerifier`. | Low-level loop splitting rules, hardware MMA layouts, or ad-hoc schedule mutations. |
+| Layer                                | Question Answered                                                           | Owns                                                                                                                                                                                                                                                                                                                                                                                                                  | Does **Not** Own                                                                                             |
+| :----------------------------------- | :-------------------------------------------------------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :----------------------------------------------------------------------------------------------------------- |
+| **`synthesis/`** *(Mechanics)*       | *How do we construct and legalize a valid schedule transformation?*         | Lock-aware atomic rewrites (`Rewrites`), canonical root seed builders (`Candidates`), stateless loop/reduction/tensor/GPU-staging builders (`Tiling*`, `Reduction*`, `TensorTiler`, `StorageGPU`), and `Legalize` + `allowed_directives` repair.                                                                                                                                                                      | Search budgets, hardware benchmarking, telemetry, or choosing *which* high-level strategy to apply.          |
+| **`tactics/`** *(Strategy)*          | *What structural or hardware strategies should we propose from a schedule?* | The 10 orthogonal verb-noun tactics (`FuseSubgraph`, `ParallelizeReduction`, `PlaceFunc`, `ReorderStorage`, `SchedulePyramid`, `SplitConsumers`, `StageOperand`, `TileReduction`, `TuneExecution`, `TuneLoops`), unified trigger-filtered `TacticRegistry::default_registry()`, analytical multi-step chaining (`BeamSearch`), `<Tactic>:<Variant>` provenance rationales, and `explain_applied` / `diagnose_missed`. | Compiling, timing, budget management, or direct IR/lowering mutation outside `synthesis/` primitives.        |
+| **`pruner/`** *(Analytical Gate)*    | *Which raw Phase 2 candidates are hardware-feasible and worth compiling?*   | Subgraph `Footprint` propagation, `Capacity` checks (GPU shared mem, workgroup threads, registers, `memory_limit_bytes`, TLB estimation/repair), recompute-aware `Roofline` lower bounds, and archetype-diverse top-$K$ selection (`filter_and_rank_candidates`).                                                                                                                                                     | Mutating schedules for search (only non-mutating TLB repair), compiling/timing, or online surrogate fitting. |
+| **`search/`** *(Closed-Loop Policy)* | *Which candidates do we measure, accept, and iterate on within the budget?* | End-to-end phase orchestration (`screen_subgraph_groups` → `merge_tactical_groups` → `run_bottleneck_cegar` → `guard_and_confirm`), isomorphic subgraph transfer, fusion-group caching (`FusionGroups`), online `SurrogateModel` ranking, bottleneck ranking, and `EquivalenceVerifier`.                                                                                                                              | Low-level loop splitting rules, hardware MMA layouts, or ad-hoc schedule mutations.                          |
 
 **Concrete lifecycle of a schedule (and exactly where `pruner/` runs):**
-1. **Seeding (`search/` → `synthesis/Candidates` → `tactics/BeamSearch`)**:
-   In Phase 2, `search/Search` calls `enumerate_subgraph_candidates` for each
+
+1. **Seeding (`search/` → `synthesis/Candidates` → `tactics/BeamSearch`)**: In
+   Phase 2, `search/Search` calls `enumerate_subgraph_candidates` for each
    subgraph. `synthesis/Candidates` builds canonical root seeds using
    `Tiling*`/`Reduction*`, then calls `tactics/BeamSearch` over
-   `TacticRegistry::default_registry()` (`TacticTrigger::Seed | TacticTrigger::GroupMerge`) to expand
-   multi-step tactic chains, legalizing every move via `synthesis/Legality`.
+   `TacticRegistry::default_registry()`
+   (`TacticTrigger::Seed | TacticTrigger::GroupMerge`) to expand multi-step
+   tactic chains, legalizing every move via `synthesis/Legalize`.
 2. **Analytical pruning (`search/` → `pruner/filter_and_rank_candidates`)**:
    Still in Phase 2 — *before* any Halide lowering or worker compilation —
    `search/Search` passes each subgraph's raw pool into
    `filter_and_rank_candidates()`. `pruner/` deduplicates by `structural_hash`,
-   evaluates `Footprint` + `ConstraintRuleRegistry` (`Capacity`, dropping
-   infeasible schedules with soft-bounded fallback if all fail), scores
-   survivors with `Roofline`, and retains at most `options.num_candidates`
-   (default 12) archetype-diverse winners per subgraph. (Outside search,
-   `schedule/Explainer` also queries `pruner/Capacity` to emit human-readable
-   hardware-check notes in `.schedule.h`.)
-3. **Group screening & cross-cut merges (`search/` → `runner/`)**: `search/Search`
-   screens the pruned subgraph top-$K$ in parallel workers, grafts winners
-   together, and runs `default_registry()` at `TacticTrigger::GroupMerge` to
-   fuse across soft cuts.
+   evaluates `Footprint` and the `Capacity` checks (dropping infeasible
+   schedules with soft-bounded fallback if all fail), scores survivors with
+   `Roofline`, and retains at most `options.num_candidates` (default 24)
+   archetype-diverse winners per subgraph. (Outside search, `schedule/Explainer`
+   also queries `pruner/Capacity` to emit human-readable hardware-check notes in
+   `.schedule.h`.)
+3. **Group screening & cross-cut merges (`search/` → `runner/`)**:
+   `search/Search` screens the pruned subgraph top-$K$ in parallel workers,
+   grafts winners together, and runs `default_registry()` at
+   `TacticTrigger::GroupMerge` to fuse across soft cuts.
 4. **Bottleneck-directed CEGAR (`search/` → `tactics/` → `synthesis/`)**:
-   `search/Search` reads per-Func telemetry from `runner/`, maps bottlenecks to
-   `TacticTrigger` bits (`MemoryBound`, `ComputeBound`, `GatherScatter`,
-   `LowParallelism`, `LaunchBound`), queries `TacticRegistry::default_registry()`
-   with `TacticTrigger::Cegar`, ranks proposed moves directly with `SurrogateModel`
+   `search/Search` reads per-Func telemetry from `runner/`, ranks the hottest
+   Funcs as bottlenecks, queries `TacticRegistry::default_registry()` with
+   `TacticTrigger::Cegar`, ranks proposed moves directly with `SurrogateModel`
    (no `pruner/` re-invocation needed — Phase 4 moves are already legalized and
    scored with Roofline + online hardware observations), benchmarks the top
    batch, and accepts only measured improvements.
@@ -1574,7 +1466,8 @@ expense of another:
    capabilities and limits (such as `GPUInfo::max_vector_lanes`,
    `GPUInfo::max_threadgroup_dim_z`, and probed bandwidth/launch rates) belong
    on `HardwareProfile` and checked-in `targets/*.json` profiles
-   (`apple_m5_max*.json`, `amd_ryzen9_5950x.json`, `nvidia_rtx3070ti_cuda.json`).
+   (`apple_m5_max*.json`, `amd_ryzen9_5950x.json`,
+   `nvidia_rtx3070ti_cuda.json`).
 3. **Adapt Search Budgets from Live Compile Rates**: Use online
    `observed_sec_per_func` measurements (`search/Search.cpp`) to abort doomed
    isolated batches and protect whole-pipeline grafts on slow-compile hosts
@@ -1585,38 +1478,6 @@ expense of another:
    in place, and verify all 5 fixed-target golden suites (`arm64_osx_sme2`,
    `arm64_osx_metal`, `x86_64_linux_avx2`, `x86_64_linux_spr`, `cuda_sm80`) for
    zero unintended cross-target diffs before benchmarking.
-
-### Implementation Milestones
-
-The original milestone plan, kept for context; file and stage names are those of
-the time (for example, `TraceAnalyzer` is now `PipelineIO` + `ProxyTrace`, and
-timing uses Halide's adaptive benchmark loop rather than a fixed-interval
-harness). `PROGRESS.md` records what was actually built.
-
-1. **Milestone 1 (Design Spec, Skeleton, HardwareProfile, DAG/Tracer &
-   Emitter)**: Land `DESIGN.md` and `README.md`, wire `Halide::ProfileGuided`
-   into CMake/`Makefile`/packaging, and implement `HardwareProfile`, `Analyzer`,
-   `TraceAnalyzer`, `ScheduleTree`, and `ScheduleEmitter` generating valid
-   vectorized CPU/GPU baselines.
-2. **Milestone 2 (Canonical Grammar & Analytical Pruner)**: Implement full
-   4-rule `Candidates` (including `hoist_storage`, `MemoryType::Stack`,
-   `fold_storage`, `.rfactor()`, sequential recurrence tiling, `compute_with`,
-   interleaved/pyramid recognizers, GPU shared/thread tiling) and `Pruner`.
-3. **Milestone 3 (Cross-Platform Worker, Profiler Counter Harness & Subgraph
-   Tournament)**: Implement `halide_profile_guided_worker` + `ProfilerScope`
-   runner, $200;\\mu\\text{s}$ calibrated loop harness with LLC scrubbing, exact
-   `halide_profiler_func_stats` counter extraction, simultaneous subgraph
-   tournament, standalone skew fallback, and un-profiled wall-clock grafting.
-4. **Milestone 4 (NNLS Coordinate Descent, Cache, Remote Hook & Test Suite)**:
-   Implement Roofline-regularized NNLS solver, counter-guided coordinate
-   descent, SHA-256 `ScheduleCache`, `RemoteHook`, FP-aware
-   `EquivalenceVerifier`, and unit/generator/integration tests under
-   `test/autoschedulers/profile_guided/`.
-5. **Milestone 5 (`apps/` Production Benchmarking & Schedule Tuning)**: Build
-   the sequential `apps/` evaluation harness, benchmark PGAS head-to-head
-   against every handwritten schedule and existing autoscheduler across CPU and
-   GPU targets, close grammar/pruner gaps revealed by profiler counters, and
-   verify production reliability and speedup targets.
 
 ______________________________________________________________________
 
@@ -1698,33 +1559,10 @@ topology, and LLVM/driver codegen of the active target machine.
 | **Memory Footprint**                      | Peak heap + device memory $\\le \\mathbf{1.5\\times}$ handwritten schedule (and strictly $\\le$ `memory_limit` when specified); zero per-tile `halide_malloc`s inside parallel loops.                  | Peak memory $\\le \\mathbf{1.0\\times}$ handwritten schedule via `store_at` + `hoist_storage` + `fold_storage` and `MemoryType::Stack`.                                                                                                                                                                                  |
 | **Tuning & Cache Latency**                | Cold-cache tuning adheres to `budget_sec` ($\\le 60;\\text{s}$ default, valid schedule guaranteed at `budget_sec=5`); warm-cache hit $< \\mathbf{5;\\text{ms}}$.                                       | Cold-cache convergence in $\\le \\mathbf{20;\\text{s}}$ for 10–30 stage pipelines and $\\le \\mathbf{60;\\text{s}}$ for 100+ stage DAGs (`resnet_50`); warm-cache hit $< \\mathbf{2;\\text{ms}}$.                                                                                                                        |
 
-### 6.4 Verified Platform Benchmark Snapshot
+### 6.4 Results
 
-Current full 17-app corpus results (`scripts/eval_apps.py`, `interface_facts=off`,
-4 balanced ABBA rounds; full per-app scorecards and diagnostics live in
-[`PROGRESS.md`](PROGRESS.md) §1.1 and §5.35–§5.39):
-
-| Platform                          | Budget | PGAS Completion | GeoMean vs. Handwritten | Win / Tie | Worst-Case Tail | Wave 15 → Wave 16 | Source |
-| :-------------------------------- | -----: | --------------: | ----------------------: | --------: | --------------: | ----------------: | :----- |
-| **Apple M5 Max CPU** (ARM64/SME2) |   25 s |           17/17 |              **1.186x** |      9/17 |          0.914x |         unchanged | §5.37  |
-| **Apple M5 Max Metal**            |   25 s |           17/17 |              **1.636x** |     12/17 | 0.930x (16 ok)  |         unchanged | §5.35  |
-| **AMD Ryzen 9 5950X CPU** (Win)   |   30 s |           17/17 |              **0.926x** |     10/17 |          0.162x |  `0.849x → 0.926x` | §5.39  |
-| **NVIDIA RTX 3070 Ti CUDA** (Win) |   30 s |           17/17 |              **0.902x** |      5/16 |          0.370x |  `0.882x → 0.902x` | §5.39  |
-
-On Apple Silicon (M5 Max CPU + Metal), PGAS clears the mandatory `>= 1.15x`
-GeoMean and `>= 0.85x` worst-case tail gates across all 33 working-manual
-pipelines (`100%` completion). On Windows x86-64 + CUDA (Wave 16, checked-in
-profiles `targets/amd_ryzen9_5950x.json` and `targets/nvidia_rtx3070ti_cuda.json`),
-PGAS maintains `100%` completion (`34/34`, including CUDA `camera_pipe` where
-handwritten fails with `CUDA_ERROR_INVALID_VALUE`) and reaches **0.926x** CPU
-(**13/17 `>= 0.94x`**, **1.035x** across the 16 non-`nl_means` apps) and
-**0.902x** CUDA after hardware-parametric narrow-SIMD register budgeting
-(`compute_cpu_narrow_simd_mult`), per-kernel-stage combined GPU `blockDim`
-pruning (`max_threadgroup_dim_z`), cross-thread GPU operand reuse gating, and
-online compile-rate budgeting. Closing the remaining Windows gap centers on
-ranking `CoupledRVarCone` for `nl_means` CPU, reducing 30 s `ptxas` compile
-variance on `interpolate`/`stencil_chain` CUDA, and coarsened register
-accumulators on `depthwise_separable_conv` CUDA.
+Current results per platform are in [`PROGRESS.md`](PROGRESS.md) Section 1.1,
+and the largest remaining gaps in Section 1.2.
 
 ______________________________________________________________________
 
@@ -1762,7 +1600,7 @@ ______________________________________________________________________
 
 | Trade-off Dimension                       | Chosen Approach                                                                                                      | Alternative Rejected                                     | Rationale                                                                                                                                           |
 | :---------------------------------------- | :------------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Evaluation Fidelity vs. Build Speed**   | Multi-fidelity tournament + SHA-256 disk cache with in-memory replay                                                 | Pure static cost model or exhaustive autotuning          | Cache amortizes tuning cost across incremental builds while preserving true hardware fidelity.                                                      |
+| **Evaluation Fidelity vs. Build Speed**   | Multi-fidelity screening + SHA-256 disk cache with in-memory replay                                                  | Pure static cost model or exhaustive autotuning          | Cache amortizes tuning cost across incremental builds while preserving true hardware fidelity.                                                      |
 | **Search Completeness vs. Combinatorics** | Structural AST hashing + two-tier `compute_root` cuts + standalone skew fallback                                     | Unconstrained random mutations or full Cartesian product | Subgraph factoring reduces $O(V^M)$ to $O(V)$ while preventing heavy subgraphs from starving small stages.                                          |
 | **Process Safety vs. Portability**        | `halide_profile_guided_worker` (`CreateProcess` / `fork`+`execve` + `serialize_pipeline`) + `ProfilerScope` fallback | Forking the plugin process without `exec`                | The child `exec`s a fresh worker immediately, so it works on Windows, macOS (Metal/GCD), and Linux (CUDA/LLVM threads) without fork-safety crashes. |
 | **Hardware & Surrogate Modeling**         | Explicit `HardwareProfile` JSON + Roofline-regularized online NNLS                                                   | Offline black-box neural weights                         | Physical bounds remain invariant across compiler updates and regularize small-sample online fits.                                                   |
