@@ -487,8 +487,11 @@ void Simplify::ScopedFact::learn_true(const Expr &fact) {
     } else if (const EQ *eq = fact.as<EQ>()) {
         const Variable *v = eq->a.as<Variable>();
         const Mod *m = eq->a.as<Mod>();
-        auto modulus = m ? as_const_int(m->b) : std::nullopt;
-        auto remainder = m ? as_const_int(eq->b) : std::nullopt;
+        std::optional<int64_t> modulus, remainder;
+        if (m) {
+            modulus = as_const_int(m->b);
+            remainder = as_const_int(eq->b);
+        }
         // TODO(mcourteaux): A lot of the logic below is hard-coded to let information
         // propagate either from the LHS to the RHS or the other way. There is also
         // special case for when varA == varB is given, to let the info cross-propagate.
