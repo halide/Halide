@@ -181,6 +181,8 @@ int snap_to_quantum(int val, int q, int max_val) {
     return snapped;
 }
 
+}  // namespace
+
 int nearest_aligned_divisor(int64_t extent, int target, int q) {
     if (extent <= 1 || target <= 0) {
         return 0;
@@ -205,8 +207,6 @@ int nearest_aligned_divisor(int64_t extent, int target, int q) {
     }
     return best;
 }
-
-}  // namespace
 
 std::vector<int> synthesize_inner_vector_factors(int64_t extent,
                                                  int elem_bytes,

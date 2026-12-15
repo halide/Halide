@@ -132,9 +132,7 @@ void schedule_gpu_1d_root_update(StageScheduleSpec &st,
         st.bindings.push_back({bx_var, LoopAnnotation::GPUBlock, false});
         return;
     }
-    std::vector<std::string> in_rv;
-    std::vector<std::string> out_rv;
-    partition_stage_rvars_for_staging(st, dims, u.expose_outer_rvar, u.rvar_chunk, false, u.gtune, used_vars, in_rv, out_rv);
+    const auto [in_rv, out_rv] = partition_stage_rvars_for_staging(st, dims, u.expose_outer_rvar, u.rvar_chunk, false, u.gtune, used_vars);
     for (const std::string &rv : in_rv) {
         st.reorder_vars.push_back(rv);
     }
@@ -377,10 +375,7 @@ void schedule_gpu_root_update_tiles(StageScheduleSpec &st,
     const std::string tyi_var = split_coarsened_thread_axis(
         st, dims.pure_dims[s0 + 1].var, by_var, ty_var, by, cy, "pg_tyf", "pg_tyi", used_vars);
 
-    std::vector<std::string> in_rv;
-    std::vector<std::string> out_rv;
-    partition_stage_rvars_for_staging(
-        st, dims, u.expose_outer_rvar, u.rvar_chunk, cx * cy > 1, u.gtune, used_vars, in_rv, out_rv, /*is_gpu=*/true);
+    const auto [in_rv, out_rv] = partition_stage_rvars_for_staging(st, dims, u.expose_outer_rvar, u.rvar_chunk, cx * cy > 1, u.gtune, used_vars, /*is_gpu=*/true);
 
     if (!ci_var.empty()) {
         st.reorder_vars.push_back(ci_var);
@@ -465,10 +460,7 @@ bool try_schedule_gpu_block_register_update(StageScheduleSpec &st,
             std::tie(py_var, pyi_var) = split_and_unroll(st, dims.pure_dims[1].var, cy, "pg_uy", "pg_uyi", used_vars);
         }
 
-        std::vector<std::string> in_rv;
-        std::vector<std::string> out_rv;
-        partition_stage_rvars_for_staging(
-            st, dims, u.expose_outer_rvar, u.rvar_chunk, cx * cy > 1, u.gtune, used_vars, in_rv, out_rv, /*is_gpu=*/true);
+        const auto [in_rv, out_rv] = partition_stage_rvars_for_staging(st, dims, u.expose_outer_rvar, u.rvar_chunk, cx * cy > 1, u.gtune, used_vars, /*is_gpu=*/true);
 
         if (!pxi_var.empty()) {
             st.reorder_vars.push_back(pxi_var);
@@ -597,10 +589,7 @@ void schedule_gpu_shared_update(StageScheduleSpec &st,
         by /= 2;
     }
 
-    std::vector<std::string> in_rv;
-    std::vector<std::string> out_rv;
-    partition_stage_rvars_for_staging(
-        st, dims, u.expose_outer_rvar, u.rvar_chunk, false, u.gtune, used_vars, in_rv, out_rv);
+    const auto [in_rv, out_rv] = partition_stage_rvars_for_staging(st, dims, u.expose_outer_rvar, u.rvar_chunk, false, u.gtune, used_vars);
 
     if (dims.pure_dims.size() == 1) {
         const int b1 = clamp_int(bx * by, u.warp, (std::min)(u.max_threads, u.gtune.portable_gpu_max_workgroup));

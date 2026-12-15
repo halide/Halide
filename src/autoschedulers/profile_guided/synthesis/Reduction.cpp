@@ -36,28 +36,23 @@ int64_t compute_rdom_total_extent(const StageDimsInfo &dims) {
     return prod;
 }
 
-// Partitions stage `RVar`s into `inner_rvars` (inside GPUThread / CPU micro-tile) and
-// `outer_rvars` (outside GPUThread / CPU micro-tile for producer tile staging), splitting
-// the dominant `RVar` by `chunk` when its extent is `>= 2 * chunk`.
-// Inputs: `dims`, `expose_outer_rvar`, `chunk`, `unroll_small_inner`.
-// Side effects: appends any split/unroll directives to `st` and populates `inner_rvars`/`outer_rvars`.
-void partition_stage_rvars_for_staging(StageScheduleSpec &st,
-                                       const StageDimsInfo &dims,
-                                       bool expose_outer_rvar,
-                                       int chunk,
-                                       bool unroll_small_inner,
-                                       const GrammarConfig &gtune,
-                                       std::set<std::string> &used_vars,
-                                       std::vector<std::string> &inner_rvars,
-                                       std::vector<std::string> &outer_rvars,
-                                       bool is_gpu) {
-    inner_rvars.clear();
-    outer_rvars.clear();
+// Partitions stage `RVar`s into inner and outer loops (see `RVarPartition`), splitting the
+// dominant `RVar` by `chunk` when its extent is `>= 2 * chunk`. Appends any split/unroll
+// directives to `st`.
+RVarPartition partition_stage_rvars_for_staging(StageScheduleSpec &st,
+                                                const StageDimsInfo &dims,
+                                                bool expose_outer_rvar,
+                                                int chunk,
+                                                bool unroll_small_inner,
+                                                const GrammarConfig &gtune,
+                                                std::set<std::string> &used_vars,
+                                                bool is_gpu) {
+    RVarPartition p;
     if (!expose_outer_rvar || dims.rvars.empty()) {
         for (const DimBound &rv : dims.rvars) {
-            inner_rvars.push_back(rv.var);
+            p.inner.push_back(rv.var);
         }
-        return;
+        return p;
     }
 
     int split_cand = -1;
@@ -93,7 +88,7 @@ void partition_stage_rvars_for_staging(StageScheduleSpec &st,
                 } else {
                     serial_in_rv.push_back(ri);
                 }
-                outer_rvars.push_back(ro);
+                p.outer.push_back(ro);
             } else if (rv.is_constant && rv.extent_est >= 2 &&
                        rv.extent_est <= gtune.small_rvar_unroll_max_extent) {
                 const int rf = static_cast<int>(rv.extent_est);
@@ -111,14 +106,15 @@ void partition_stage_rvars_for_staging(StageScheduleSpec &st,
                 serial_in_rv.push_back(rv.var);
             }
         }
-        inner_rvars.insert(inner_rvars.end(), unrolled_rv.begin(), unrolled_rv.end());
-        inner_rvars.insert(inner_rvars.end(), serial_in_rv.begin(), serial_in_rv.end());
-        return;
+        p.inner.insert(p.inner.end(), unrolled_rv.begin(), unrolled_rv.end());
+        p.inner.insert(p.inner.end(), serial_in_rv.begin(), serial_in_rv.end());
+        return p;
     }
 
     for (const DimBound &rv : dims.rvars) {
-        outer_rvars.push_back(rv.var);
+        p.outer.push_back(rv.var);
     }
+    return p;
 }
 
 // Per-stage inputs shared by the GPU update-stage schedulers below.
@@ -198,32 +194,6 @@ void apply_rdom_decomposition(FuncScheduleSpec &spec,
     }
 }
 
-namespace {
-
-int nearest_rvar_divisor(int64_t extent, int target) {
-    if (extent <= 1 || target <= 0) {
-        return 0;
-    }
-    const int lo = (std::max)(1, target / 2);
-    const int hi = static_cast<int>((std::min)(extent, static_cast<int64_t>(target) * 2));
-    int best = 0;
-    int best_dist = std::numeric_limits<int>::max();
-    if (hi >= lo && (hi - lo) <= 256) {
-        for (int d = lo; d <= hi; ++d) {
-            if (extent % d == 0) {
-                const int dist = std::abs(d - target);
-                if (dist < best_dist) {
-                    best_dist = dist;
-                    best = d;
-                }
-            }
-        }
-    }
-    return best;
-}
-
-}  // namespace
-
 std::vector<int> synthesize_rfactor_splits(int64_t rvar_extent,
                                            int64_t pure_parallelism,
                                            int64_t target_parallelism,
@@ -237,7 +207,7 @@ std::vector<int> synthesize_rfactor_splits(int64_t rvar_extent,
     const int target_rf = clamp_int(static_cast<int>(deficit), 2, max_rf);
 
     std::set<int> cands;
-    int div = nearest_rvar_divisor(rvar_extent, target_rf);
+    int div = nearest_aligned_divisor(rvar_extent, target_rf, 1);
     if (div >= 2 && div <= max_rf) {
         cands.insert(div);
     }

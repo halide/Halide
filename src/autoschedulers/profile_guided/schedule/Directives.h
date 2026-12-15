@@ -51,42 +51,31 @@ struct TargetDirectiveHandler {
     const char *name = "";
 
     // Whether `allowed_mask` permits this directive (may require more than one directive bit).
-    std::function<bool(uint64_t allowed_mask)> is_allowed;
+    bool (*is_allowed)(uint64_t allowed_mask) = nullptr;
 
     // Whether using this directive prevents running with `Target::Profile`.
-    std::function<bool(const HardwareCapabilities &caps)> is_profiler_incompatible;
+    bool (*is_profiler_incompatible)(const HardwareCapabilities &caps) = nullptr;
 
     // Validates a Func-level directive against target capabilities. Returns true to keep it.
-    std::function<bool(const TargetDirective &td, bool is_output, const HardwareCapabilities &caps)>
-        validate_func;
+    bool (*validate_func)(const TargetDirective &td, bool is_output, const HardwareCapabilities &caps) = nullptr;
 
     // Applies a Func-level directive to `f`.
-    std::function<void(Func &f, const TargetDirective &td, bool is_output, const Target &target)>
-        apply_func;
+    void (*apply_func)(Func &f, const TargetDirective &td, bool is_output, const Target &target) = nullptr;
 
     // Applies a Stage-level directive to `stage`.
-    std::function<void(Stage &stage, const TargetDirective &td, const Target &target)>
-        apply_stage;
+    void (*apply_stage)(Stage &stage, const TargetDirective &td, const Target &target) = nullptr;
 
     // Appends `.schedule.h` method-chain calls for a Func-level directive.
-    std::function<void(const TargetDirective &td,
-                       const FuncDirectiveEmitContext &ctx,
-                       std::vector<std::string> &chain_out)>
-        emit_func_cpp;
+    void (*emit_func_cpp)(const TargetDirective &td, const FuncDirectiveEmitContext &ctx, std::vector<std::string> &chain_out) = nullptr;
 
     // Appends `.schedule.h` method-chain calls for a Stage-level directive. Returns true if emitted.
-    std::function<bool(const TargetDirective &td,
-                       const StageDirectiveEmitContext &ctx,
-                       std::vector<std::string> &chain_out)>
-        emit_stage_cpp;
+    bool (*emit_stage_cpp)(const TargetDirective &td, const StageDirectiveEmitContext &ctx, std::vector<std::string> &chain_out) = nullptr;
 
     // Returns a plain-language explanation sentence for a Func-level directive, or empty if unused.
-    std::function<std::string(const TargetDirective &td, const DirectiveExplainContext &ctx)>
-        explain_func;
+    std::string (*explain_func)(const TargetDirective &td, const DirectiveExplainContext &ctx) = nullptr;
 
     // Returns a plain-language stage fact phrase for a Stage-level directive, or empty if unused.
-    std::function<std::string(const TargetDirective &td, const DirectiveExplainContext &ctx)>
-        explain_stage;
+    std::string (*explain_stage)(const TargetDirective &td, const DirectiveExplainContext &ctx) = nullptr;
 };
 
 class TargetDirectiveRegistry {
@@ -94,20 +83,17 @@ public:
     static const TargetDirectiveRegistry &instance();
 
     const TargetDirectiveHandler *find(TargetDirectiveKind kind) const;
-    const std::vector<TargetDirectiveHandler> &handlers() const {
-        return handlers_;
-    }
 
     bool is_allowed(const TargetDirective &td, uint64_t allowed_mask) const;
     bool is_profiler_incompatible(const TargetDirective &td, const HardwareCapabilities &caps) const;
 
-    // Applies all Func-level target directives (plus the `gpu_max_registers` / `sme_streaming_var` mirror fields) to `f`.
+    // Applies all Func-level target directives (plus the `gpu_max_registers` mirror field) to `f`.
     void apply_func_directives(Func &f,
                                const FuncScheduleSpec &spec,
                                bool is_output,
                                const Target &target) const;
 
-    // Applies all Stage-level target directives (plus the `gpu_max_registers` / `sme_streaming_var` mirror fields) to `stage`.
+    // Applies all Stage-level target directives (plus the `sme_streaming_var` mirror field) to `stage`.
     void apply_stage_directives(Stage &stage,
                                 const StageScheduleSpec &st,
                                 const Target &target) const;

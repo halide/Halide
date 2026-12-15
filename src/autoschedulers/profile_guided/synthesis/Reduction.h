@@ -42,16 +42,21 @@ std::vector<int> synthesize_rfactor_splits(int64_t rvar_extent,
 // Internal helpers shared between `Reduction.cpp` (CPU) and `ReductionGPU.cpp` (GPU).
 int64_t compute_rdom_total_extent(const StageDimsInfo &dims);
 
-void partition_stage_rvars_for_staging(StageScheduleSpec &st,
-                                       const StageDimsInfo &dims,
-                                       bool expose_outer_rvar,
-                                       int chunk,
-                                       bool unroll_small_inner,
-                                       const GrammarConfig &gtune,
-                                       std::set<std::string> &used_vars,
-                                       std::vector<std::string> &inner_rvars,
-                                       std::vector<std::string> &outer_rvars,
-                                       bool is_gpu = false);
+// Stage `RVar` loops after `partition_stage_rvars_for_staging`: `inner` run inside the GPU thread /
+// CPU micro-tile and `outer` outside it (for producer tile staging), each innermost first.
+struct RVarPartition {
+    std::vector<std::string> inner;
+    std::vector<std::string> outer;
+};
+
+RVarPartition partition_stage_rvars_for_staging(StageScheduleSpec &st,
+                                                const StageDimsInfo &dims,
+                                                bool expose_outer_rvar,
+                                                int chunk,
+                                                bool unroll_small_inner,
+                                                const GrammarConfig &gtune,
+                                                std::set<std::string> &used_vars,
+                                                bool is_gpu = false);
 
 void apply_cpu_update_stage(StageScheduleSpec &st,
                             FuncScheduleSpec &spec,

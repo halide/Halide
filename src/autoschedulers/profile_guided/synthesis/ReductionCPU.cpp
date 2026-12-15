@@ -604,9 +604,10 @@ void partition_cpu_reduction_rvars(StageScheduleSpec &st,
          static_cast<uint64_t>((std::max)(int64_t{1}, dx.extent_est)) * 8ULL <= l1_budget);
 
     if (expose_outer_rvar && !commute_x_inside_rvars) {
-        partition_stage_rvars_for_staging(
-            st, dims, /*expose_outer_rvar=*/true, rvar_chunk, ps.ux * ps.uy_used > 1,
-            gtune, used_vars, inner_rvar_loops, outer_rvar_loops);
+        RVarPartition p = partition_stage_rvars_for_staging(
+            st, dims, /*expose_outer_rvar=*/true, rvar_chunk, ps.ux * ps.uy_used > 1, gtune, used_vars);
+        inner_rvar_loops = std::move(p.inner);
+        outer_rvar_loops = std::move(p.outer);
         return;
     }
 

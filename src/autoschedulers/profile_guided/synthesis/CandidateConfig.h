@@ -103,6 +103,10 @@ inline int cpu_acc_reg_cap(const HardwareProfile &hw, const GrammarConfig &gtune
         2, 24);
 }
 
+// The multiple of `q` in `[max(q, target / 2), min(extent, 2 * target)]` that divides `extent` and is
+// closest to `target` (the smallest on ties), or 0 if none exists or the range spans over 256 steps.
+int nearest_aligned_divisor(int64_t extent, int target, int q);
+
 // Splits `var` by `factor` (`GuardWithIf`) into fresh `outer_prefix` / `inner_prefix` loops and
 // unrolls the inner one. Returns `{outer, inner}`.
 inline std::pair<std::string, std::string> split_and_unroll(StageScheduleSpec &st,
