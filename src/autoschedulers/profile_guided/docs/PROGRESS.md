@@ -88,11 +88,15 @@ already run at the DRAM roofline.
 ### 1.2 Largest remaining gaps
 
 - **Windows x86-64 / CUDA**:
-  - `nl_means` CPU (`0.16x–0.26x` across runs): single-row L2 fusion pulls `sum`
-    off DRAM, but the search is compile-bound: with 4 CPU compile workers only 4
-    of 13 screening candidates finish in a 25 s budget (median compile 5.7 s),
-    so Phase 4 never runs, and the `CoupledRVarCone` candidate fusing
-    `sum`/`sum_1`/`sum_2` inside `non_local_means_sum.r92_x` is not measured.
+  - `nl_means` CPU (`0.16x–0.26x` in the table) is closed: the L2 budget divided
+    each core's L2 by 1.25 for SMT sharing, so the fused `sum`/`sum_1`/`sum_2`
+    cone did not fit a 64x8 output tile and `sum` (all 49 search offsets) went
+    to DRAM. With `grammar.l2_smt_sharer_factor = 1.0` PGAS fuses the cone per
+    tile: 44.2 ms vs 45.2 ms handwritten on the Ryzen 5950X (5.8x faster). The
+    same change sped up `conv_layer` 1.30x, `interpolate` 1.21x, and `hist`
+    1.07x, cost `depthwise_separable_conv` 4%, and left the other CPU apps
+    within noise (corpus GeoMean 1.142x). More compile budget alone (90 s) did
+    not help.
   - `stencil_chain` (`0.53x–0.76x`) and `interpolate` (`0.37x–0.57x`) CUDA: slow
     `ptxas` compiles (~17 s whole-DAG) make 30 s CUDA sweeps sensitive to which
     grafted seeds finish first.

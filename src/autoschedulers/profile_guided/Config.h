@@ -150,7 +150,7 @@ struct GrammarConfig {
     // Cache capacity fractions shared by tiling/placement and the Pruner's capacity checks.
     double l1d_budget_fraction = 0.75;
     double l2_budget_fraction = 0.85;
-    double l2_smt_sharer_factor = 1.25;
+    double l2_smt_sharer_factor = 1.0;
 
     // Reduction RVar fusion, variance commutation & 2D/3D register-blocked micro-kernel bounds
     int rvar_stage_chunk_size = 16;
