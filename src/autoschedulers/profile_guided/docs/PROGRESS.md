@@ -97,11 +97,19 @@ already run at the DRAM roofline.
     1.07x, cost `depthwise_separable_conv` 4%, and left the other CPU apps
     within noise (corpus GeoMean 1.142x). More compile budget alone (90 s) did
     not help.
-  - `stencil_chain` (`0.53x–0.76x`) and `interpolate` (`0.37x–0.57x`) CUDA: slow
-    `ptxas` compiles (~17 s whole-DAG) make 30 s CUDA sweeps sensitive to which
-    grafted seeds finish first.
-  - `depthwise_separable_conv` CUDA (`0.52x`): needs a coarsened
-    `BlockRegisterAccumulator` (`coarsen_x = 2/4`) on `pointwise_convolved`.
+  - `stencil_chain` (`0.53x–0.76x`), `interpolate` (`0.37x–0.57x`), and
+    `depthwise_separable_conv` (`0.52x`) CUDA are not budget-limited: at 90 s
+    instead of 25 s they still run 2.4 vs 1.4 ms, 0.95 vs 0.54 ms, and 0.13 vs
+    0.04 ms handwritten, so the grammar lacks their handwritten schedules
+    (`depthwise_separable_conv` needs a coarsened `BlockRegisterAccumulator`,
+    `coarsen_x = 2/4`, on `pointwise_convolved`).
+  - Grafted seeds can replace the unmeasured Roofline fallback with a slower
+    measured schedule: one 90 s `stencil_chain` CUDA run returned 10.8 ms (vs
+    3.3 ms unmeasured at 25 s): two of subgraph 1's six isolated candidates
+    timed out, its best measured one ran 9.9 ms, and the trimmed seed batch
+    never timed the rank-0 graft. Grafting rank 0 back in for subgraphs whose
+    rank-0 candidate went unmeasured would make the result monotonic in budget;
+    it needs a reproducible race to verify.
 - **Deep multi-octave pyramids** (`lens_blur`, `local_laplacian`,
   `interpolate`): 5–28 s compiles leave few measurements per 30 s, and
   `lens_blur` searches are bimodal (2.05 vs 3.99 ms on identical runs), and
