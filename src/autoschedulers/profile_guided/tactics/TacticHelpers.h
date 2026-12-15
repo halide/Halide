@@ -125,20 +125,6 @@ void split_loop_in_place(StageScheduleSpec &st,
                          TailStrategy tail,
                          bool is_rvar);
 
-inline void emit_local_move(std::vector<ScheduleMove> &out,
-                            std::string tactic_name,
-                            const std::string &target_func,
-                            ScheduleTree cand,
-                            int subgraph_id,
-                            std::set<std::string> mutated_funcs,
-                            double priority,
-                            std::string rationale,
-                            uint32_t domains_mask) {
-    emit_move(out, std::move(tactic_name), target_func, std::move(cand),
-              subgraph_id, std::move(mutated_funcs), priority,
-              std::move(rationale), domains_mask);
-}
-
 // Orthogonal tactic factories registered in `tactics/Registry.cpp`.
 std::unique_ptr<ScheduleTactic> make_fuse_subgraph_tactic();
 std::unique_ptr<ScheduleTactic> make_parallelize_reduction_tactic();

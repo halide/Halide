@@ -296,10 +296,10 @@ void propose_bottleneck_inline(const TacticalContext &ctx,
         ScheduleTree cand = base_tree;
         clear_compute_with_links(cand, node.name);
         if (inline_func(cand, ctx.dag, node.topo_index)) {
-            emit_local_move(out, "PlaceFunc:BottleneckInline", node.name, std::move(cand),
-                            node.subgraph_id, {node.name}, prio,
-                            "inlined profiled bottleneck producer into consumer(s) to eliminate buffer traffic",
-                            ScheduleLock::Placement | ScheduleLock::Stages);
+            emit_move(out, "PlaceFunc:BottleneckInline", node.name, std::move(cand),
+                      node.subgraph_id, {node.name}, prio,
+                      "inlined profiled bottleneck producer into consumer(s) to eliminate buffer traffic",
+                      ScheduleLock::Placement | ScheduleLock::Stages);
         }
     }
 }
@@ -342,11 +342,11 @@ void propose_outward_hoist(const TacticalContext &ctx,
                         clear_compute_with_links(cand, node.name);
                         if (attach_sliding_ring(cand, ctx.dag, node.topo_index, orig->compute_at_func,
                                                 outer_store_var, orig->compute_at_var, "", 0)) {
-                            emit_local_move(out, "PlaceFunc:OutwardHoist", node.name, std::move(cand),
-                                            node.subgraph_id, {node.name, orig->compute_at_func}, prio,
-                                            "hoisted storage to " + orig->compute_at_func + "." +
-                                                outer_store_var + " (StoreAtComputeAt) to cut redundant recomputation",
-                                            ScheduleLock::Placement | ScheduleLock::Storage);
+                            emit_move(out, "PlaceFunc:OutwardHoist", node.name, std::move(cand),
+                                      node.subgraph_id, {node.name, orig->compute_at_func}, prio,
+                                      "hoisted storage to " + orig->compute_at_func + "." +
+                                          outer_store_var + " (StoreAtComputeAt) to cut redundant recomputation",
+                                      ScheduleLock::Placement | ScheduleLock::Storage);
                         }
                     }
                 }
@@ -367,18 +367,18 @@ void propose_outward_hoist(const TacticalContext &ctx,
                         const uint32_t saved_lock = fs->lock_mask;
                         *fs = *root_tmpl;
                         fs->lock_mask = saved_lock;
-                        emit_local_move(out, "PlaceFunc:OutwardHoist", node.name, std::move(cand),
-                                        node.subgraph_id, std::move(mutated), prio,
-                                        "hoisted over-recomputed producer to ComputeRoot",
-                                        ScheduleLock::Placement | ScheduleLock::Storage | ScheduleLock::Stages);
+                        emit_move(out, "PlaceFunc:OutwardHoist", node.name, std::move(cand),
+                                  node.subgraph_id, std::move(mutated), prio,
+                                  "hoisted over-recomputed producer to ComputeRoot",
+                                  ScheduleLock::Placement | ScheduleLock::Storage | ScheduleLock::Stages);
                     }
                 } else if (!is_gpu && !orig->stages.empty()) {
                     if (hoist_to_root_preserving_stages(cand, ctx.dag, node.topo_index,
                                                         /*parallelize_outermost=*/true)) {
-                        emit_local_move(out, "PlaceFunc:OutwardHoist", node.name, std::move(cand),
-                                        node.subgraph_id, std::move(mutated), prio,
-                                        "hoisted over-recomputed producer to ComputeRoot while preserving nested producers",
-                                        ScheduleLock::Placement);
+                        emit_move(out, "PlaceFunc:OutwardHoist", node.name, std::move(cand),
+                                  node.subgraph_id, std::move(mutated), prio,
+                                  "hoisted over-recomputed producer to ComputeRoot while preserving nested producers",
+                                  ScheduleLock::Placement);
                     }
                 }
             }
@@ -464,11 +464,11 @@ void propose_inward_fusion(const TacticalContext &ctx,
                                                             target_mem, target_hoist);
                             }
                             if (applied) {
-                                emit_local_move(out, "PlaceFunc:InwardFusion", node.name, std::move(cand),
-                                                node.subgraph_id, {node.name, orig->compute_at_func}, prio,
-                                                "pushed compute_at inward to " + orig->compute_at_func + "." +
-                                                    deeper_var + " to shrink working set with low recompute growth",
-                                                ScheduleLock::Placement);
+                                emit_move(out, "PlaceFunc:InwardFusion", node.name, std::move(cand),
+                                          node.subgraph_id, {node.name, orig->compute_at_func}, prio,
+                                          "pushed compute_at inward to " + orig->compute_at_func + "." +
+                                              deeper_var + " to shrink working set with low recompute growth",
+                                          ScheduleLock::Placement);
                                 pushed_inward = true;
                             }
                             break;
@@ -506,11 +506,11 @@ void propose_inward_fusion(const TacticalContext &ctx,
                                 }
                             }
                         }
-                        emit_local_move(out, "PlaceFunc:InwardFusion", node.name, std::move(cand),
-                                        node.subgraph_id, {node.name, cons_name}, prio,
-                                        "fused single-consumer root Func into " + cons_name + "." + outer_var +
-                                            " to avoid full-buffer round-trip",
-                                        ScheduleLock::Placement);
+                        emit_move(out, "PlaceFunc:InwardFusion", node.name, std::move(cand),
+                                  node.subgraph_id, {node.name, cons_name}, prio,
+                                  "fused single-consumer root Func into " + cons_name + "." + outer_var +
+                                      " to avoid full-buffer round-trip",
+                                  ScheduleLock::Placement);
                     }
                 }
             }
@@ -584,11 +584,11 @@ void propose_lca_ladder_step(const TacticalContext &ctx,
                     if (FuncScheduleSpec *fs = cand.find_func(node.name)) {
                         fs->bound_extents.clear();
                     }
-                    emit_local_move(out, "PlaceFunc:LcaLadderStep", node.name, std::move(cand), node.subgraph_id,
-                                    {node.name, orig->compute_at_func}, prio,
-                                    "stepped compute_at outward along host ladder to " +
-                                        orig->compute_at_func + "." + outer_v,
-                                    ScheduleLock::Placement);
+                    emit_move(out, "PlaceFunc:LcaLadderStep", node.name, std::move(cand), node.subgraph_id,
+                              {node.name, orig->compute_at_func}, prio,
+                              "stepped compute_at outward along host ladder to " +
+                                  orig->compute_at_func + "." + outer_v,
+                              ScheduleLock::Placement);
                     ++outward_added;
                 }
             }
@@ -621,11 +621,11 @@ void propose_lca_ladder_step(const TacticalContext &ctx,
                     if (FuncScheduleSpec *fs = cand.find_func(node.name)) {
                         fs->bound_extents.clear();
                     }
-                    emit_local_move(out, "PlaceFunc:LcaLadderStep", node.name, std::move(cand), node.subgraph_id,
-                                    {node.name, orig->compute_at_func}, prio,
-                                    "stepped compute_at inward along host ladder to " +
-                                        orig->compute_at_func + "." + inner_v,
-                                    ScheduleLock::Placement);
+                    emit_move(out, "PlaceFunc:LcaLadderStep", node.name, std::move(cand), node.subgraph_id,
+                              {node.name, orig->compute_at_func}, prio,
+                              "stepped compute_at inward along host ladder to " +
+                                  orig->compute_at_func + "." + inner_v,
+                              ScheduleLock::Placement);
                     ++inward_added;
                 }
             }
@@ -696,11 +696,11 @@ void propose_root_parallel_fuse(const TacticalContext &ctx,
             const MemoryType mem = is_gpu ? MemoryType::GPUShared : MemoryType::Auto;
             if (attach_compute_at(cand, ctx.dag, node.topo_index, cons_name, cand_v,
                                   mem, /*hoist_storage=*/!is_gpu)) {
-                emit_local_move(out, "PlaceFunc:RootParallelFuse", node.name, std::move(cand),
-                                node.subgraph_id, {node.name, cons_name}, prio,
-                                "fused root Func at " + cons_name + "." + cand_v +
-                                    (is_gpu ? " in GPUShared" : " per parallel strip"),
-                                ScheduleLock::Placement);
+                emit_move(out, "PlaceFunc:RootParallelFuse", node.name, std::move(cand),
+                          node.subgraph_id, {node.name, cons_name}, prio,
+                          "fused root Func at " + cons_name + "." + cand_v +
+                              (is_gpu ? " in GPUShared" : " per parallel strip"),
+                          ScheduleLock::Placement);
             }
         }
     }

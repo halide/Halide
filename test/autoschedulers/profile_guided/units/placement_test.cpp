@@ -315,11 +315,12 @@ PGAS_TEST(multi_consumer_cone_splitting_with_clone_in) {
     const TacticalContext tctx_m = TacticalContext{dag_m, nullptr, cpu_t, hw_model_m, tuning_m}
                                        .with_baseline(&baseline_m)
                                        .with_bottlenecks(&bns);
-    const std::vector<ScheduleTree> cands_m =
-        TacticRegistry::default_registry().propose_candidates(tctx_m, baseline_m, TacticTrigger::All);
+    const std::vector<ScheduleMove> moves_m =
+        TacticRegistry::default_registry().propose_moves(tctx_m, baseline_m, TacticTrigger::All);
     ScheduleTree cand_m;
     bool has_split_cone = false;
-    for (const ScheduleTree &c : cands_m) {
+    for (const ScheduleMove &mv : moves_m) {
+        const ScheduleTree &c = mv.candidate;
         const FuncScheduleSpec *sp_spec = c.find_func(shared_pre.name());
         if (sp_spec != nullptr && sp_spec->placement != PlacementKind::ComputeRoot &&
             std::any_of(sp_spec->stagings.begin(), sp_spec->stagings.end(),

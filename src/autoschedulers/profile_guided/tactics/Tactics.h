@@ -161,11 +161,6 @@ public:
                                             const ScheduleTree &base_tree,
                                             uint32_t trigger_mask = TacticTrigger::SeedAll) const;
 
-    // Convenience wrapper returning deduplicated `ScheduleTree` candidates in priority order.
-    std::vector<ScheduleTree> propose_candidates(const TacticalContext &ctx,
-                                                 const ScheduleTree &base_tree,
-                                                 uint32_t trigger_mask = TacticTrigger::SeedAll) const;
-
     // Unified registry containing all 10 orthogonal verb-noun tactics across all search phases
     // (`FuseSubgraph`, `PlaceFunc`, `SplitConsumers`, `SchedulePyramid`, `TileReduction`,
     // `ParallelizeReduction`, `StageOperand`, `TuneLoops`, `ReorderStorage`, `TuneExecution`),

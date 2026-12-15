@@ -2,7 +2,6 @@
 
 #include "analysis/Dataflow.h"
 #include "analysis/Recompute.h"
-#include "schedule/Guards.h"
 #include "schedule/State.h"
 
 #include <algorithm>
@@ -351,14 +350,6 @@ bool align_and_order_storage(ScheduleTree &tree,
         }
     }
     return true;
-}
-
-bool synthesize_guards(ScheduleTree &tree,
-                       const FuncGraphInfo &dag,
-                       const GrammarConfig &gtune) {
-    const uint64_t before = tree.structural_hash();
-    synthesize_fast_path_guards(tree, dag, gtune);
-    return tree.structural_hash() != before;
 }
 
 bool update_stage_split_factor(ScheduleTree &tree,

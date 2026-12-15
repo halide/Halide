@@ -750,11 +750,11 @@ int propose_tile_axis_moves(const TacticalContext &ctx,
         if (update_stage_split_factor(cand, node.topo_index, st0.stage_index,
                                       static_cast<size_t>(split_idx), new_f, axis.tile, axis.dim)) {
             resync_gpu_shared_children(cand, node, ctx);
-            emit_local_move(out, "TuneLoops:TileAndUnroll", node.name, std::move(cand), node.subgraph_id,
-                            {node.name}, ttune.local_rewrite_priority,
-                            "resized " + axis.dim + " tile split from " + std::to_string(old_f) +
-                                " to " + std::to_string(new_f),
-                            ScheduleLock::Stages | ScheduleLock::SplitFactors);
+            emit_move(out, "TuneLoops:TileAndUnroll", node.name, std::move(cand), node.subgraph_id,
+                      {node.name}, ttune.local_rewrite_priority,
+                      "resized " + axis.dim + " tile split from " + std::to_string(old_f) +
+                          " to " + std::to_string(new_f),
+                      ScheduleLock::Stages | ScheduleLock::SplitFactors);
         }
     }
     return split_idx;
@@ -825,11 +825,11 @@ void propose_active_stage_unroll_moves(const TacticalContext &ctx,
                     fs->unroll_factor = u;
                 }
                 resync_gpu_shared_children(cand, node, ctx);
-                emit_local_move(out, "TuneLoops:TileAndUnroll", node.name, std::move(cand), node.subgraph_id,
-                                {node.name}, prio,
-                                u == 1 ? ("removed unroll on " + existing_unroll_var + " to reduce register pressure") :
-                                         ("adjusted unroll factor on " + existing_unroll_var + " to " + std::to_string(u)),
-                                ScheduleLock::Stages | ScheduleLock::SplitFactors);
+                emit_move(out, "TuneLoops:TileAndUnroll", node.name, std::move(cand), node.subgraph_id,
+                          {node.name}, prio,
+                          u == 1 ? ("removed unroll on " + existing_unroll_var + " to reduce register pressure") :
+                                   ("adjusted unroll factor on " + existing_unroll_var + " to " + std::to_string(u)),
+                          ScheduleLock::Stages | ScheduleLock::SplitFactors);
             }
             continue;
         }
@@ -857,10 +857,10 @@ void propose_active_stage_unroll_moves(const TacticalContext &ctx,
                 if (FuncScheduleSpec *fs = cand.find_func(node.name)) {
                     fs->unroll_factor = u;
                 }
-                emit_local_move(out, "TuneLoops:TileAndUnroll", node.name, std::move(cand), node.subgraph_id,
-                                {node.name}, prio,
-                                "unrolled " + rv + " by " + std::to_string(u) + "x for instruction-level parallelism",
-                                ScheduleLock::Stages | ScheduleLock::SplitFactors);
+                emit_move(out, "TuneLoops:TileAndUnroll", node.name, std::move(cand), node.subgraph_id,
+                          {node.name}, prio,
+                          "unrolled " + rv + " by " + std::to_string(u) + "x for instruction-level parallelism",
+                          ScheduleLock::Stages | ScheduleLock::SplitFactors);
             }
             break;
         }
@@ -962,11 +962,11 @@ void propose_cegar_utilization_moves(const TacticalContext &ctx,
             mst.reorder_vars.back() = par_fused;
             set_loop_annotation(mst, par_fused, LoopAnnotation::Parallel);
             if (tile_and_order_stage(cand, ctx.dag, node.topo_index, std::move(mst))) {
-                emit_local_move(out, "TuneLoops:UtilizationAndTail", node.name, std::move(cand), node.subgraph_id,
-                                {node.name}, prio,
-                                "fused outer loops (" + v_inner + ", " + v_outer +
-                                    ") into parallel work to raise thread utilization",
-                                ScheduleLock::Stages);
+                emit_move(out, "TuneLoops:UtilizationAndTail", node.name, std::move(cand), node.subgraph_id,
+                          {node.name}, prio,
+                          "fused outer loops (" + v_inner + ", " + v_outer +
+                              ") into parallel work to raise thread utilization",
+                          ScheduleLock::Stages);
             }
         }
     }
@@ -992,10 +992,10 @@ void propose_cegar_utilization_moves(const TacticalContext &ctx,
             StageScheduleSpec mst = st0;
             mst.splits[sp_i].tail = TailStrategy::ShiftInwards;
             if (tile_and_order_stage(cand, ctx.dag, node.topo_index, std::move(mst))) {
-                emit_local_move(out, "TuneLoops:UtilizationAndTail", node.name, std::move(cand), node.subgraph_id,
-                                {node.name}, prio,
-                                "switched " + sp.old_var + " split tail from GuardWithIf to ShiftInwards to remove boundary branches",
-                                ScheduleLock::Stages);
+                emit_move(out, "TuneLoops:UtilizationAndTail", node.name, std::move(cand), node.subgraph_id,
+                          {node.name}, prio,
+                          "switched " + sp.old_var + " split tail from GuardWithIf to ShiftInwards to remove boundary branches",
+                          ScheduleLock::Stages);
             }
         }
     }
@@ -1014,11 +1014,11 @@ void propose_cegar_utilization_moves(const TacticalContext &ctx,
         const std::string align_dim =
             !orig->storage_order.empty() ? orig->storage_order[0] : node.root_bounds[0].var;
         if (align_and_order_storage(cand, node.topo_index, {}, align_dim, cache_line_elems)) {
-            emit_local_move(out, "TuneLoops:UtilizationAndTail", node.name, std::move(cand), node.subgraph_id,
-                            {node.name}, prio,
-                            "aligned storage along " + align_dim + " to " +
-                                std::to_string(cache_line_elems) + "-element cache lines to prevent false sharing",
-                            ScheduleLock::Storage);
+            emit_move(out, "TuneLoops:UtilizationAndTail", node.name, std::move(cand), node.subgraph_id,
+                      {node.name}, prio,
+                      "aligned storage along " + align_dim + " to " +
+                          std::to_string(cache_line_elems) + "-element cache lines to prevent false sharing",
+                      ScheduleLock::Storage);
         }
     }
 }
@@ -1060,11 +1060,11 @@ void propose_cegar_vector_and_locality(const TacticalContext &ctx,
                         clear_compute_with_links(cand, node.name);
                         if (attach_sliding_ring(cand, ctx.dag, node.topo_index, orig->compute_at_func,
                                                 rvars.back(), outer_var, "", 0)) {
-                            emit_local_move(out, "TuneLoops:VectorAndLocality", node.name, std::move(cand), node.subgraph_id,
-                                            {node.name, orig->compute_at_func}, prio,
-                                            "hoisted scalarized producer to StoreAtComputeAt at " +
-                                                orig->compute_at_func + "." + outer_var + " to restore SIMD width",
-                                            ScheduleLock::Placement | ScheduleLock::Storage);
+                            emit_move(out, "TuneLoops:VectorAndLocality", node.name, std::move(cand), node.subgraph_id,
+                                      {node.name, orig->compute_at_func}, prio,
+                                      "hoisted scalarized producer to StoreAtComputeAt at " +
+                                          orig->compute_at_func + "." + outer_var + " to restore SIMD width",
+                                      ScheduleLock::Placement | ScheduleLock::Storage);
                         }
                     }
                 }
@@ -1083,11 +1083,11 @@ void propose_cegar_vector_and_locality(const TacticalContext &ctx,
                 clear_compute_with_links(cand, node.name);
                 int FuncScheduleSpec::*tile_ptr = (orig->tile_x == sp.factor) ? &FuncScheduleSpec::tile_x : nullptr;
                 if (update_stage_split_factor(cand, node.topo_index, st0.stage_index, sp_i, natural_v, tile_ptr)) {
-                    emit_local_move(out, "TuneLoops:VectorAndLocality", node.name, std::move(cand), node.subgraph_id,
-                                    {node.name}, prio,
-                                    "trimmed vector split on " + sp.old_var + " from " + std::to_string(sp.factor) +
-                                        " to native " + std::to_string(natural_v) + " lanes to cut register spills",
-                                    ScheduleLock::Stages | ScheduleLock::SplitFactors);
+                    emit_move(out, "TuneLoops:VectorAndLocality", node.name, std::move(cand), node.subgraph_id,
+                              {node.name}, prio,
+                              "trimmed vector split on " + sp.old_var + " from " + std::to_string(sp.factor) +
+                                  " to native " + std::to_string(natural_v) + " lanes to cut register spills",
+                              ScheduleLock::Stages | ScheduleLock::SplitFactors);
                 }
                 break;
             }
@@ -1126,11 +1126,11 @@ void propose_cegar_vector_and_locality(const TacticalContext &ctx,
                         if (FuncScheduleSpec *fs = cand.find_func(node.name)) {
                             fs->tile_x = sp.factor * sub_factor;
                         }
-                        emit_local_move(out, "TuneLoops:VectorAndLocality", node.name, std::move(cand), node.subgraph_id,
-                                        {node.name}, prio,
-                                        "sub-tiled " + x_var + " into " + std::to_string(sp.factor * sub_factor) +
-                                            "-element L2 chunks to improve cache locality",
-                                        ScheduleLock::Stages);
+                        emit_move(out, "TuneLoops:VectorAndLocality", node.name, std::move(cand), node.subgraph_id,
+                                  {node.name}, prio,
+                                  "sub-tiled " + x_var + " into " + std::to_string(sp.factor * sub_factor) +
+                                      "-element L2 chunks to improve cache locality",
+                                  ScheduleLock::Stages);
                     }
                 }
                 break;

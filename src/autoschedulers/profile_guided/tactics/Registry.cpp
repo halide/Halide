@@ -75,18 +75,6 @@ std::vector<ScheduleMove> TacticRegistry::propose_moves(const TacticalContext &c
     return legal_moves;
 }
 
-std::vector<ScheduleTree> TacticRegistry::propose_candidates(const TacticalContext &ctx,
-                                                             const ScheduleTree &base_tree,
-                                                             uint32_t trigger_mask) const {
-    std::vector<ScheduleMove> moves = propose_moves(ctx, base_tree, trigger_mask);
-    std::vector<ScheduleTree> out;
-    out.reserve(moves.size());
-    for (ScheduleMove &mv : moves) {
-        out.push_back(std::move(mv.candidate));
-    }
-    return out;
-}
-
 const TacticRegistry &TacticRegistry::default_registry() {
     static const TacticRegistry reg = []() {
         TacticRegistry r;

@@ -23,8 +23,12 @@ PGAS_TEST(group_tactics_split_cone_and_slice_pyramid_hoisting) {
     const TuningConfig default_tuning;
     const HardwareModel cpu_hm = HardwareModel::from_profile(cpu_t, cpu_hw, default_tuning);
     auto propose_group_candidates = [&](const FuncGraphInfo &fg, const ScheduleTree &base) {
-        return TacticRegistry::default_registry().propose_candidates(
-            TacticalContext{fg, nullptr, cpu_t, cpu_hm, default_tuning}, base);
+        std::vector<ScheduleTree> cands;
+        for (ScheduleMove &mv : TacticRegistry::default_registry().propose_moves(
+                 TacticalContext{fg, nullptr, cpu_t, cpu_hm, default_tuning}, base)) {
+            cands.push_back(std::move(mv.candidate));
+        }
+        return cands;
     };
 
     Var x("x"), y("y"), k("k");

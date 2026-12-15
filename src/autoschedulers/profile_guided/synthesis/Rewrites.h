@@ -108,12 +108,7 @@ bool align_and_order_storage(ScheduleTree &tree,
                              bool reset_storage_order = false,
                              bool clear_alignment = false);
 
-// 12. Attaches conjunctive fast-path `.specialize()` parameter and dimension guards.
-bool synthesize_guards(ScheduleTree &tree,
-                       const FuncGraphInfo &dag,
-                       const GrammarConfig &gtune);
-
-// 13. Updates one stage split's integer factor (honoring `ScheduleLock::Stages`, `SplitFactors`,
+// 12. Updates one stage split's integer factor (honoring `ScheduleLock::Stages`, `SplitFactors`,
 //     and `Storage`), keeping `tile_x`/`tile_y` and `fold_storage` consistent.
 bool update_stage_split_factor(ScheduleTree &tree,
                                int func_idx,

@@ -1,6 +1,7 @@
 #include "tactics/TacticHelpers.h"
 
 #include "analysis/Dataflow.h"
+#include "schedule/Guards.h"
 #include "schedule/State.h"
 
 #include <algorithm>
@@ -34,10 +35,10 @@ void propose_never_partition_and_prefetch_moves(const TacticalContext &ctx,
         if (has_clamp_or_stencil) {
             ScheduleTree cand = base_tree;
             if (set_func_never_partition(cand, node.topo_index, true)) {
-                emit_local_move(out, "TuneExecution:NeverPartition", node.name, std::move(cand),
-                                node.subgraph_id, {node.name}, prio,
-                                "disabled boundary loop partitioning (never_partition_all) to shrink code size",
-                                ScheduleLock::Stages);
+                emit_move(out, "TuneExecution:NeverPartition", node.name, std::move(cand),
+                          node.subgraph_id, {node.name}, prio,
+                          "disabled boundary loop partitioning (never_partition_all) to shrink code size",
+                          ScheduleLock::Stages);
             }
         }
     }
@@ -67,11 +68,11 @@ void propose_never_partition_and_prefetch_moves(const TacticalContext &ctx,
                 ScheduleTree cand = base_tree;
                 if (add_stage_prefetch(cand, node.topo_index, orig->stages[0].stage_index,
                                        PrefetchSpec{pn->name, scan_var, scan_var, prefetch_offset})) {
-                    emit_local_move(out, "TuneExecution:InjectPrefetch", node.name, std::move(cand),
-                                    node.subgraph_id, {node.name}, prio,
-                                    "injected CPU prefetch of " + pn->name + " along " + scan_var +
-                                        " to hide memory latency",
-                                    ScheduleLock::Stages);
+                    emit_move(out, "TuneExecution:InjectPrefetch", node.name, std::move(cand),
+                              node.subgraph_id, {node.name}, prio,
+                              "injected CPU prefetch of " + pn->name + " along " + scan_var +
+                                  " to hide memory latency",
+                              ScheduleLock::Stages);
                 }
                 break;
             }
@@ -83,7 +84,9 @@ void propose_specialize_guards(const TacticalContext &ctx,
                                const ScheduleTree &base_tree,
                                std::vector<ScheduleMove> &out) {
     ScheduleTree guarded = base_tree;
-    if (!synthesize_guards(guarded, ctx.dag, ctx.tuning.grammar)) {
+    const uint64_t unguarded_hash = guarded.structural_hash();
+    synthesize_fast_path_guards(guarded, ctx.dag, ctx.tuning.grammar);
+    if (guarded.structural_hash() == unguarded_hash) {
         return;
     }
     std::set<std::string> g_mut;
@@ -154,11 +157,11 @@ public:
                 if (bind_execution_unit(
                         reg_cand, node.topo_index, 0, {}, {},
                         {TargetDirective{TargetDirectiveKind::CUDAMaxRegisters, "", seed_cap}})) {
-                    emit_local_move(out, "TuneExecution:MaxRegisters", node.name, std::move(reg_cand),
-                                    node.subgraph_id, {node.name}, prio,
-                                    "capped CUDA registers per thread to " + std::to_string(seed_cap) +
-                                        " on high-register-pressure root kernel to raise SM occupancy",
-                                    ScheduleLock::Storage);
+                    emit_move(out, "TuneExecution:MaxRegisters", node.name, std::move(reg_cand),
+                              node.subgraph_id, {node.name}, prio,
+                              "capped CUDA registers per thread to " + std::to_string(seed_cap) +
+                                  " on high-register-pressure root kernel to raise SM occupancy",
+                              ScheduleLock::Storage);
                     ++emitted;
                 }
             }
@@ -197,12 +200,12 @@ public:
                         if (bind_execution_unit(
                                 reg_cand, root_k_idx, 0, {}, {},
                                 {TargetDirective{TargetDirectiveKind::CUDAMaxRegisters, "", cap}})) {
-                            emit_local_move(out, "TuneExecution:MaxRegisters", ctx.dag.nodes[root_k_idx].name,
-                                            std::move(reg_cand), ctx.dag.nodes[root_k_idx].subgraph_id,
-                                            {ctx.dag.nodes[root_k_idx].name}, prio,
-                                            "capped CUDA registers per thread to " + std::to_string(cap) +
-                                                " to raise SM occupancy",
-                                            ScheduleLock::Storage);
+                            emit_move(out, "TuneExecution:MaxRegisters", ctx.dag.nodes[root_k_idx].name,
+                                      std::move(reg_cand), ctx.dag.nodes[root_k_idx].subgraph_id,
+                                      {ctx.dag.nodes[root_k_idx].name}, prio,
+                                      "capped CUDA registers per thread to " + std::to_string(cap) +
+                                          " to raise SM occupancy",
+                                      ScheduleLock::Storage);
                         }
                     }
                 }
