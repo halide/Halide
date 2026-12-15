@@ -30,6 +30,33 @@ namespace ProfileGuided {
 
 namespace {
 
+struct SubgraphCharacteristics {
+    bool has_stencil_edges = false;
+    bool has_reductions = false;
+    bool has_associative_rdom = false;
+    bool has_rvar_bound_producer = false;
+    bool has_scatter = false;
+    bool has_multi_pure_dims = false;
+    bool has_transposed_access = false;
+    bool has_reuse_axis = false;
+    bool has_external_producers = false;
+    bool has_sibling_candidates = false;
+    int rep_func_idx = 0;
+    int64_t rep_ext_x = 256;
+    int64_t rep_ext_y = 256;
+    int lcm_qx = 1;
+    int lcm_qy = 1;
+    int active_buffers = 2;
+    int64_t max_assoc_rvar_ext = 1;
+    int64_t min_assoc_pure_par = 1;
+};
+
+struct CandidateBuckets {
+    std::vector<ScheduleTree> tier1;
+    std::vector<ScheduleTree> tier2;
+    std::unordered_set<uint64_t> seen_hashes;
+};
+
 // Summarizes structural, dimensional, alignment, and reduction traits across all Funcs
 // in `sg` to parameterize grammar enumeration.
 // Inputs: `dag`, `sg`. Outputs: `SubgraphCharacteristics`. Side effects: none.
@@ -192,8 +219,6 @@ std::vector<ScheduleTree> select_prioritized_candidates(CandidateBuckets &bucket
     return pool;
 }
 
-}  // namespace
-
 // Legalizes `cand` (`apply_hardware_binding_and_legality`) and appends it to `buckets.tier1` (if `high_priority`) or
 // `buckets.tier2` when its `structural_hash()` has not been seen yet.
 // Inputs: `high_priority`, `dag`, `trace_ptr`, `target`, `hw`, `gtune`.
@@ -217,6 +242,8 @@ void emit_unique_candidate(ScheduleTree &cand,
         buckets.tier2.push_back(std::move(cand));
     }
 }
+
+}  // namespace
 
 ScheduleTree generate_baseline_schedule(const FuncGraphInfo &dag,
                                         const Target &target,

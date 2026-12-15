@@ -19,10 +19,6 @@ namespace ProfileGuided {
 
 namespace {
 
-// Floors applied to profiled DRAM bandwidth (GB/s) and peak FP32 rate (GFLOP/s).
-constexpr double kMinDramGbps = 8.0;
-constexpr double kMinPeakGflops = 32.0;
-
 // Checks whether a pyramid node (`pyramid_octave >= 1`) has outer independent slice dimensions
 // (`d >= 2`, e.g., `(z, c)` in a 4D cost volume) whose per-slice working set fits in per-core L2,
 // allowing all octaves to fuse inside an unsplit spatial `(x, y)` loop without `TrimNoOps` blowup.
@@ -71,29 +67,6 @@ bool is_slice_parallel_pyramid_node(const FuncGraphInfo &dag,
     }
     const int64_t per_slice_bytes = (node.estimated_root_bytes + slice_vol - 1) / slice_vol;
     return per_slice_bytes * 2 <= multiscale_l2_fit_bytes;
-}
-
-// Estimates the DRAM round-trip + barrier/launch cost (in nanoseconds) saved by fusing `node`
-// instead of materializing its full root domain to DRAM.
-double estimate_saved_root_roundtrip_ns(const FuncNode &node,
-                                        bool is_gpu,
-                                        const HardwareProfile &hw,
-                                        const PrunerConfig &ptune) {
-    const double dram_gbps = (std::max)(kMinDramGbps, hw.memory_system.sustained_dram_bw_gbps);
-    const double root_bytes = static_cast<double>((std::max)(int64_t{1}, node.estimated_root_bytes));
-    const double sync_ns =
-        is_gpu ? (hw.memory_system.gpu_launch_ns > 0.0 ? hw.memory_system.gpu_launch_ns : ptune.gpu_kernel_launch_ns) :
-                 ptune.cpu_parallel_barrier_ns;
-    const double alloc_ns = root_bytes * hw.memory_system.alloc_ns_per_byte;
-    return (2.0 * root_bytes / dram_gbps) + alloc_ns + sync_ns;
-}
-
-// Estimates single-device compute rate in GFLOP/s (10^9 ops/s = ops/ns) from `hw`.
-double effective_compute_ops_per_ns(bool is_gpu,
-                                    const HardwareProfile &hw,
-                                    const PrunerConfig &ptune = PrunerConfig{}) {
-    const double peak = (std::max)(kMinPeakGflops, hw.memory_system.peak_fp32_gflops);
-    return (is_gpu ? ptune.gpu_sustained_peak_fraction : ptune.cpu_sustained_peak_fraction) * peak;
 }
 
 // Fallback capacities when the hardware profile leaves a field unset.
@@ -689,121 +662,6 @@ void solve_fusion_cuts(const Target &target,
     if (ctx.is_gpu) {
         split_large_gpu_subgraphs(dag, ctx, hw_model.caps.prefers_capacity_driven_gpu_fusion);
     }
-}
-
-bool should_checkpoint_trapezoid_by_roofline(const FuncNode &node,
-                                             uint64_t outer_box_bytes,
-                                             uint64_t base_box_bytes,
-                                             uint64_t n_host_tasks,
-                                             const Target &target,
-                                             const HardwareProfile &hw,
-                                             const GrammarConfig &gtune) {
-    if (node.estimated_root_points < gtune.apron_checkpoint_min_points ||
-        outer_box_bytes <= base_box_bytes) {
-        return false;
-    }
-
-    const double apron_ratio =
-        static_cast<double>(outer_box_bytes) /
-        static_cast<double>((std::max)(uint64_t{1}, base_box_bytes));
-
-    // Hard safety cap against degenerate exponential expansion (e.g. >6x tile bloat).
-    const double hard_cap = (std::max)(4.5, gtune.apron_checkpoint_max_ratio * 2.5);
-    if (apron_ratio > hard_cap) {
-        return true;
-    }
-
-    // Physical Roofline test: compare extra halo ALU nanoseconds against saved DRAM read+write
-    // plus kernel/barrier launch overhead.
-    const HardwareCapabilities target_caps = HardwareCapabilities::from_target(target);
-    const bool is_gpu = target_caps.is_gpu;
-    const uint64_t bpp = static_cast<uint64_t>((std::max)(1, node.bytes_per_point));
-    const uint64_t box_pts = (std::max)(uint64_t{1}, outer_box_bytes / bpp);
-    const uint64_t root_pts = static_cast<uint64_t>((std::max)(int64_t{1}, node.estimated_root_points));
-    const double total_tiled_pts =
-        static_cast<double>((std::max)(uint64_t{1}, n_host_tasks)) * static_cast<double>(box_pts);
-    const double extra_pts = (std::max)(0.0, total_tiled_pts - static_cast<double>(root_pts));
-
-    const double alu_ops = static_cast<double>((std::max)(int64_t{2}, total_node_alu_ops(node)));
-    const double ops_per_ns = effective_compute_ops_per_ns(is_gpu, hw);
-    const double extra_compute_ns = (extra_pts * alu_ops) / ops_per_ns;
-
-    PrunerConfig default_ptune;
-    const double saved_dram_ns = estimate_saved_root_roundtrip_ns(node, is_gpu, hw, default_ptune);
-
-    // Keep fused inside L2 / GPUShared trapezoid whenever saved DRAM + launch exceeds extra halo compute!
-    return extra_compute_ns > saved_dram_ns;
-}
-
-bool can_stage_bounded_gather_halo(const FuncGraphInfo &dag,
-                                   const FuncNode &producer,
-                                   const FuncNode &consumer,
-                                   const std::vector<int64_t> &consumer_tile_box,
-                                   uint64_t shared_or_l1_budget,
-                                   double min_reuse,
-                                   std::vector<int64_t> *halo_box_out,
-                                   uint64_t *halo_bytes_out) {
-    if (is_extern_func(producer) || is_extern_func(consumer) ||
-        producer.num_tuple_elements != 1 || producer.root_bounds.empty() ||
-        shared_or_l1_budget == 0) {
-        return false;
-    }
-
-    const std::vector<int64_t> p_box =
-        compute_exact_producer_box_extents(dag, producer, consumer, consumer_tile_box);
-    if (p_box.empty()) {
-        return false;
-    }
-
-    // Verify that `box_required` actually shrank at least one spatial dimension relative to root
-    // (confirming the gather offset is clamped/bounded to a local halo, e.g. `[-R, R]`).
-    bool shrank_spatial = false;
-    for (size_t d = 0; d < p_box.size() && d < producer.root_bounds.size(); ++d) {
-        if (p_box[d] < producer.root_bounds[d].extent_est) {
-            shrank_spatial = true;
-            break;
-        }
-    }
-    if (!shrank_spatial) {
-        return false;
-    }
-
-    const uint64_t h_bytes = compute_box_bytes(producer, p_box);
-    if (h_bytes == 0 || h_bytes > shared_or_l1_budget) {
-        return false;
-    }
-
-    // Estimate gather load demand across all stages of `consumer` over `consumer_tile_box`.
-    uint64_t cons_pts = 1;
-    for (int64_t ce : consumer_tile_box) {
-        cons_pts *= static_cast<uint64_t>((std::max)(int64_t{1}, ce));
-    }
-    uint64_t gather_reads = 0;
-    for (const EdgeFootprint &ef : consumer.incoming_edges) {
-        if (ef.producer_name != producer.name) {
-            continue;
-        }
-        uint64_t rvar_mult = 1;
-        if (const StageAnalysis *sa = find_stage_analysis(consumer, ef.consumer_stage)) {
-            for (const DimBound &rv : sa->rvars) {
-                rvar_mult *= static_cast<uint64_t>((std::max)(int64_t{1}, rv.extent_est));
-            }
-        }
-        gather_reads += cons_pts * rvar_mult * static_cast<uint64_t>((std::max)(1, ef.call_site_count));
-    }
-
-    const uint64_t halo_pts = (std::max)(uint64_t{1}, h_bytes / (std::max)(1, producer.bytes_per_point));
-    if (static_cast<double>(gather_reads) < min_reuse * static_cast<double>(halo_pts)) {
-        return false;
-    }
-
-    if (halo_box_out != nullptr) {
-        *halo_box_out = p_box;
-    }
-    if (halo_bytes_out != nullptr) {
-        *halo_bytes_out = h_bytes;
-    }
-    return true;
 }
 
 }  // namespace ProfileGuided

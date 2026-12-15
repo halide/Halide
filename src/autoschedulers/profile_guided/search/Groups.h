@@ -93,9 +93,6 @@ public:
     int cache_misses() const {
         return cache_misses_;
     }
-    size_t cache_size() const {
-        return cache_.size();
-    }
 
 private:
     struct CachedGroupEntry {

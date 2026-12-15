@@ -9,7 +9,6 @@
 #include "schedule/Schedule.h"
 
 #include <cstdint>
-#include <unordered_set>
 #include <vector>
 
 namespace Halide {
@@ -42,43 +41,6 @@ std::vector<ScheduleTree> enumerate_subgraph_candidates(const FuncGraphInfo &dag
 // Grafts one ScheduleTree per subgraph into a single composite pipeline ScheduleTree.
 ScheduleTree graft_subgraph_schedules(const FuncGraphInfo &dag,
                                       const std::vector<ScheduleTree> &per_subgraph_trees);
-
-// Internal candidate-enumeration helpers.
-struct SubgraphCharacteristics {
-    bool has_stencil_edges = false;
-    bool has_reductions = false;
-    bool has_associative_rdom = false;
-    bool has_rvar_bound_producer = false;
-    bool has_scatter = false;
-    bool has_multi_pure_dims = false;
-    bool has_transposed_access = false;
-    bool has_reuse_axis = false;
-    bool has_external_producers = false;
-    bool has_sibling_candidates = false;
-    int rep_func_idx = 0;
-    int64_t rep_ext_x = 256;
-    int64_t rep_ext_y = 256;
-    int lcm_qx = 1;
-    int lcm_qy = 1;
-    int active_buffers = 2;
-    int64_t max_assoc_rvar_ext = 1;
-    int64_t min_assoc_pure_par = 1;
-};
-
-struct CandidateBuckets {
-    std::vector<ScheduleTree> tier1;
-    std::vector<ScheduleTree> tier2;
-    std::unordered_set<uint64_t> seen_hashes;
-};
-
-void emit_unique_candidate(ScheduleTree &cand,
-                           bool high_priority,
-                           const FuncGraphInfo &dag,
-                           const TraceReport *trace_ptr,
-                           const Target &target,
-                           const HardwareProfile &hw,
-                           const GrammarConfig &gtune,
-                           CandidateBuckets &buckets);
 
 }  // namespace ProfileGuided
 }  // namespace Autoscheduler

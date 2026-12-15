@@ -85,9 +85,6 @@ public:
     const FeatureVec &prior_weights() const {
         return prior_weights_;
     }
-    SurrogateMode active_mode() const {
-        return active_mode_;
-    }
 };
 
 }  // namespace ProfileGuided
