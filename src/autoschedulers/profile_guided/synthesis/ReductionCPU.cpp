@@ -778,7 +778,7 @@ void apply_cpu_associative_reduction_stage(StageScheduleSpec &st,
         return;
     }
 
-    // Module 3 (`TensorTiler` 3D Channel-First CPU Micro-Kernel on Associative Reduction):
+    // `TensorTiler` 3D channel-first CPU micro-kernel on an associative reduction:
     if (cpu_cfg.prefer_reuse_axis && gtune.enable_reuse_matrix_axis &&
         (!node.is_output || (sa && sa->reuse_lane_dim == 0)) &&
         apply_cpu_nd_channel_first_tiling(

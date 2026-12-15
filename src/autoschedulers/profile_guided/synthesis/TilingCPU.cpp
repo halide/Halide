@@ -839,7 +839,7 @@ void apply_cpu_canonical_tiling(FuncScheduleSpec &spec,
                                 const GrammarConfig &gtune,
                                 const std::vector<int64_t> *compute_box_extents,
                                 std::set<std::string> &used_vars) {
-    // Module 3 (`TensorTiler` 3D Channel-First CPU Micro-Kernel):
+    // `TensorTiler` 3D channel-first CPU micro-kernel:
     if (cpu_cfg.prefer_reuse_axis && gtune.enable_reuse_matrix_axis &&
         apply_cpu_nd_channel_first_tiling(
             spec, st, node, dims, /*is_update_stage=*/false,

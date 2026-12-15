@@ -101,23 +101,23 @@ public:
     bool is_allowed(const TargetDirective &td, uint64_t allowed_mask) const;
     bool is_profiler_incompatible(const TargetDirective &td, const HardwareCapabilities &caps) const;
 
-    // Applies all Func-level target directives (plus legacy mirror fields) to `f`.
+    // Applies all Func-level target directives (plus the `gpu_max_registers` / `sme_streaming_var` mirror fields) to `f`.
     void apply_func_directives(Func &f,
                                const FuncScheduleSpec &spec,
                                bool is_output,
                                const Target &target) const;
 
-    // Applies all Stage-level target directives (plus legacy mirror fields) to `stage`.
+    // Applies all Stage-level target directives (plus the `gpu_max_registers` / `sme_streaming_var` mirror fields) to `stage`.
     void apply_stage_directives(Stage &stage,
                                 const StageScheduleSpec &st,
                                 const Target &target) const;
 
-    // Emits `.schedule.h` method calls for all Func-level target directives (plus legacy mirrors).
+    // Emits `.schedule.h` method calls for all Func-level target directives (plus the mirror fields).
     void emit_func_directives_cpp(const FuncScheduleSpec &spec,
                                   const FuncDirectiveEmitContext &ctx,
                                   std::vector<std::string> &chain_out) const;
 
-    // Emits `.schedule.h` method calls for all Stage-level target directives (plus legacy mirrors).
+    // Emits `.schedule.h` method calls for all Stage-level target directives (plus the mirror fields).
     // Returns true if any directive was emitted.
     bool emit_stage_directives_cpp(const StageScheduleSpec &st,
                                    const StageDirectiveEmitContext &ctx,

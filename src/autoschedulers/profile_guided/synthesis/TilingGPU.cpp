@@ -391,7 +391,7 @@ void apply_gpu_root_tiling(FuncScheduleSpec &spec,
     const int reg_unroll_cap = max_live_ssa_unroll(
         node, 0, hw, /*is_gpu=*/true, gtune.register_accum_utilization_cap);
 
-    // Module 3 (`TensorTiler` 4-Tier Multi-Warp Reuse-Matrix Tiling on GPU):
+    // `TensorTiler` 4-tier multi-warp reuse-matrix tiling on GPU:
     // Maps `preferred_reuse_lane_dim >= 0` (`extent >= 8`) plus spatial broadcast axes onto a
     // multi-warp CTA (`4-8` warps) with `(cx, cy)` per-thread register tiles.
     if (apply_gpu_multiwarp_tensor_tiling(
@@ -664,7 +664,7 @@ void apply_gpu_block_register_tiling(FuncScheduleSpec &spec,
         return;
     }
 
-    // Module 3 (`TensorTiler` Block-Register Multi-Warp Initialization):
+    // `TensorTiler` block-register multi-warp initialization:
     if (compute_box_extents != nullptr &&
         apply_gpu_multiwarp_tensor_tiling(
             spec, st, node, dims, /*is_root_stage=*/false, /*is_update_stage=*/false,

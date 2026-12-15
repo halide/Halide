@@ -87,8 +87,8 @@ void classify_stage_loop_rvar(const FuncNode &node,
     }
 }
 
-// Applies a freshly synthesized `FuncScheduleSpec` stage list onto `cand` via Level-A
-// `tile_and_order_stage` so `ScheduleLock` invariants are uniformly enforced.
+// Applies a freshly synthesized `FuncScheduleSpec` stage list onto `cand` via the
+// `tile_and_order_stage` primitive so `ScheduleLock`s are enforced.
 bool apply_synthesized_stages_via_rewrite(ScheduleTree &cand,
                                           const FuncGraphInfo &dag,
                                           int func_idx,

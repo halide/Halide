@@ -721,7 +721,7 @@ void apply_gpu_update_stage(StageScheduleSpec &st,
             return;
         }
 
-        // Module 3 (`TensorTiler` 4-Tier Multi-Warp Reuse-Matrix Tiling on GPU Update Stage):
+        // `TensorTiler` 4-tier multi-warp reuse-matrix tiling of a GPU update stage:
         if (!is_scatter && assoc.associative &&
             apply_gpu_multiwarp_tensor_tiling(
                 spec, st, node, dims,
@@ -737,7 +737,7 @@ void apply_gpu_update_stage(StageScheduleSpec &st,
         return;
     }
 
-    // Module 3 (`TensorTiler` Block-Level `MemoryType::Register` Multi-Warp Contraction):
+    // `TensorTiler` block-level `MemoryType::Register` multi-warp contraction:
     if (spec.memory_type == MemoryType::Register && compute_box_extents != nullptr &&
         apply_gpu_multiwarp_tensor_tiling(
             spec, st, node, dims,

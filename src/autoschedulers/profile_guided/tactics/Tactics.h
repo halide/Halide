@@ -1,8 +1,8 @@
 #ifndef HALIDE_PROFILE_GUIDED_TACTICS_TACTICS_H
 #define HALIDE_PROFILE_GUIDED_TACTICS_TACTICS_H
 
-// Level-B hardware-parametric macro-tactics composed from Level-A `PrimitiveRewrites`
-// over `ProgramAlgebra`, `HardwareModel`, and `ScheduleState` (zero raw `Halide::Function` ASTs).
+// Scheduling tactics: hardware-parametric proposals composed from the `synthesis/Rewrites`
+// primitives over the analyzed `FuncGraphInfo` and `HardwareModel` (never raw `Halide::Function`s).
 
 #include "analysis/Analyzer.h"
 #include "hardware/Model.h"

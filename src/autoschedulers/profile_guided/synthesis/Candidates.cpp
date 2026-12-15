@@ -311,7 +311,7 @@ ScheduleTree generate_baseline_schedule(const FuncGraphInfo &dag,
 namespace {
 
 // Builds a small set of canonical hardware-parametric root seeds for subgraph `sg` (using only
-// Level-A `apply_stage_schedules` on root cuts — no monolithic Placement/Candidate waterfalls),
+// `apply_stage_schedules` on root cuts),
 // which `expand_tactical_beam` then expands using `TacticRegistry::default_registry()`.
 std::vector<ScheduleTree> build_canonical_tactical_seeds(const FuncGraphInfo &dag,
                                                          const TraceReport *trace_ptr,

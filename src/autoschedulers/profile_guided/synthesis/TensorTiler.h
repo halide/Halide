@@ -46,7 +46,7 @@ std::vector<GpuRegisterTileShape> synthesize_gpu_register_tiles(int max_dim,
                                                                 int max_accumulators,
                                                                 int max_results = 6);
 
-// 4-Tier Rank-Agnostic N-D Tensor & Contraction Tiling Descriptor (Module 3).
+// 4-Tier Rank-Agnostic N-D Tensor & Contraction Tiling Descriptor.
 // Maps `PureVars x RVars` onto:
 //   Tier 0 (Grid):       CPU `.parallel()` / GPU `.gpu_blocks()`
 //   Tier 1 (CTA / L2):   Multi-warp CTA `(wx * wy)` or L2 cache tile + outer reduction `ro`
