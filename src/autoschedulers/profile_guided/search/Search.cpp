@@ -333,6 +333,29 @@ std::vector<std::pair<double, size_t>> ranked_successes(const std::vector<Candid
 
 // Times `batch` (whole pipeline, or subgraph `isolated_subgraph_id` alone) within `budget_sec`
 // and logs the batch as `stage`.
+// `HL_PROFILE_GUIDED_DEBUG_TIMEOUT=<stage>:<index>[,...]` reports those candidates of the named
+// measurement batches as timed out, so compile-budget races reproduce deterministically.
+void inject_debug_timeouts(const std::string &stage, std::vector<CandidateRunResult> &results) {
+    static const std::string spec = get_env_variable("HL_PROFILE_GUIDED_DEBUG_TIMEOUT");
+    if (spec.empty()) {
+        return;
+    }
+    std::istringstream items(spec);
+    std::string item;
+    while (std::getline(items, item, ',')) {
+        const size_t colon = item.rfind(':');
+        if (colon == std::string::npos || item.compare(0, colon, stage) != 0) {
+            continue;
+        }
+        const size_t idx = std::strtoul(item.c_str() + colon + 1, nullptr, 10);
+        if (idx < results.size()) {
+            results[idx] = CandidateRunResult{};
+            results[idx].timed_out = true;
+            results[idx].error_message = "HL_PROFILE_GUIDED_DEBUG_TIMEOUT";
+        }
+    }
+}
+
 std::vector<CandidateRunResult> measure_batch(const SearchInputs &in,
                                               SearchState &st,
                                               const std::string &stage,
@@ -348,6 +371,7 @@ std::vector<CandidateRunResult> measure_batch(const SearchInputs &in,
             evaluate_candidates_batch(in.pipeline, batch, in.dag, in.target, in.hw_model.raw_profile,
                                       options, /*collect_profile_counters=*/false, budget_sec,
                                       isolated_subgraph_id, /*enforce_batch_hard_cap=*/true);
+    inject_debug_timeouts(stage, results);
     record_batch_summary(st.log, stage, static_cast<int>(batch.size()), budget_sec,
                          st.timer.elapsed_sec() - t0, results);
     return results;
@@ -591,11 +615,15 @@ void screen_compact_whole_pipeline(const SearchInputs &in,
 struct SubgraphWinners {
     std::vector<ScheduleTree> top1;
     std::vector<ScheduleTree> top2;
+    // True when isolated screening picked another candidate because rank 0 timed out, so the
+    // Roofline's choice for that subgraph was never measured.
+    std::vector<bool> rank0_unmeasured;
 
     explicit SubgraphWinners(const SearchInputs &in) {
         for (const auto &p : in.subgraph_pools) {
             top1.push_back(p[0]);
             top2.push_back(p.size() > 1 ? p[1] : p[0]);
+            rank0_unmeasured.push_back(false);
         }
     }
 };
@@ -615,6 +643,7 @@ void propagate_iso_winners(const SearchInputs &in,
         winners.top1[peer] = peer_pool[v1];
         const int v2 = transfer_isomorphic_winner_variant(in.subgraphs[s], winners.top2[s], in.subgraphs[peer], peer_pool);
         winners.top2[peer] = peer_pool[v2];
+        winners.rank0_unmeasured[peer] = winners.rank0_unmeasured[s];
     }
 }
 
@@ -787,6 +816,7 @@ std::vector<int> screen_isolated_subgraphs(const SearchInputs &in,
         }
         winners.top1[s] = sg_batch[ranked[0].second];
         winners.top2[s] = sg_batch[ranked.size() > 1 ? ranked[1].second : ranked[0].second];
+        winners.rank0_unmeasured[s] = ranked[0].second != 0 && sg_res[0].timed_out;
         auto git = rep_to_iso_group.find(s);
         if (git != rep_to_iso_group.end() && git->second->member_subgraphs.size() > 1) {
             propagate_iso_winners(in, *git->second, s, winners);
@@ -798,10 +828,12 @@ std::vector<int> screen_isolated_subgraphs(const SearchInputs &in,
     return runnable;
 }
 
-// Whole-pipeline candidates grafted from the per-subgraph winners: the top-1 graft and its
-// recompute-inlined variant, (unless the DAG is large) single-subgraph top-2 swaps for the first
-// two screened subgraphs and the all-top-2 graft, the all-root schedule, (unless large) the
-// baseline, and the self-wrap composite.
+// Whole-pipeline candidates grafted from the per-subgraph winners: the top-1 graft, the top-1
+// graft with rank 0 restored where isolated screening never measured it (so a slow-compiling
+// rank 0 is not silently replaced by a slower measured schedule), the top-1 recompute-inlined
+// variant, (unless the DAG is large) single-subgraph top-2 swaps for the first two screened
+// subgraphs and the all-top-2 graft, the all-root schedule, (unless large) the baseline, and the
+// self-wrap composite.
 std::vector<ScheduleTree> build_grafted_seed_composites(const SearchInputs &in,
                                                         SearchState &st,
                                                         const SubgraphWinners &winners,
@@ -812,6 +844,17 @@ std::vector<ScheduleTree> build_grafted_seed_composites(const SearchInputs &in,
         (in.dag.nodes.size() >= kLargeDagMinNodes && in.subgraphs.size() >= kLargeDagMinSubgraphs);
     const ScheduleTree top1_graft = graft_or_single(in.dag, winners.top1);
     seeds.push(top1_graft);
+    std::vector<ScheduleTree> rank0_restored = winners.top1;
+    bool any_restored = false;
+    for (size_t s = 0; s < rank0_restored.size(); ++s) {
+        if (winners.rank0_unmeasured[s]) {
+            rank0_restored[s] = in.subgraph_pools[s][0];
+            any_restored = true;
+        }
+    }
+    if (any_restored) {
+        seeds.push(graft_or_single(in.dag, rank0_restored));
+    }
     if (!large_dag || in.hw_model.caps.is_gpu) {
         seeds.push(with_recompute_inlining(in, top1_graft));
     }

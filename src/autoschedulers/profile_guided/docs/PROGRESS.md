@@ -103,13 +103,12 @@ already run at the DRAM roofline.
     0.04 ms handwritten, so the grammar lacks their handwritten schedules
     (`depthwise_separable_conv` needs a coarsened `BlockRegisterAccumulator`,
     `coarsen_x = 2/4`, on `pointwise_convolved`).
-  - Grafted seeds can replace the unmeasured Roofline fallback with a slower
-    measured schedule: one 90 s `stencil_chain` CUDA run returned 10.8 ms (vs
-    3.3 ms unmeasured at 25 s): two of subgraph 1's six isolated candidates
-    timed out, its best measured one ran 9.9 ms, and the trimmed seed batch
-    never timed the rank-0 graft. Grafting rank 0 back in for subgraphs whose
-    rank-0 candidate went unmeasured would make the result monotonic in budget;
-    it needs a reproducible race to verify.
+  - Grafted seeds no longer replace an unmeasured rank-0 schedule with a slower
+    measured one: when a subgraph's rank-0 candidate times out in isolated
+    screening and another wins, the seeds also time the graft with rank 0
+    restored. Forcing `stencil_chain` CUDA's top two subgraph-1 candidates to
+    time out (`HL_PROFILE_GUIDED_DEBUG_TIMEOUT`) gave 10.6 ms before and 2.4 ms
+    after.
 - **Deep multi-octave pyramids** (`lens_blur`, `local_laplacian`,
   `interpolate`): 5–28 s compiles leave few measurements per 30 s, and
   `lens_blur` searches are bimodal (2.05 vs 3.99 ms on identical runs), and

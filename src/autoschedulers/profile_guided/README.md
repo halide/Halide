@@ -155,3 +155,6 @@ a fixed profile.
   (`interpolate` CPU varies by up to 1.25x); `--tune-repeats N` tunes each build
   N times with separate caches and reports the median ratio with its range over
   tunings.
+- `HL_PROFILE_GUIDED_DEBUG_TIMEOUT=<batch>:<index>[,...]` reports the given
+  candidates of a measurement batch (a stage name from the report's `batches`,
+  e.g. `groups_iso_sg_1:0`) as timed out, to reproduce compile-budget races.
