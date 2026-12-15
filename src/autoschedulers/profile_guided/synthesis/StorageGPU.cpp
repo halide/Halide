@@ -351,13 +351,14 @@ RegisterStagingEdgeTraits classify_register_staging_edge(const FuncGraphInfo &da
 void populate_register_stage_bound_extents(StagingSpec &ss,
                                            const FuncNode &node,
                                            const std::vector<int64_t> &reg_box,
-                                           const std::vector<int64_t> &c_tbox,
                                            const std::vector<bool> &c_dim_const,
                                            bool always_bound_dim0) {
     ss.bound_extents.clear();
+    // Register storage needs a fixed size in every dim, so any dim whose per-thread consumer box
+    // is constant gets its producer footprint as a bound.
     for (size_t d = 0; d < reg_box.size() && d < node.root_bounds.size(); ++d) {
         if ((always_bound_dim0 && d == 0) || node.root_bounds[d].is_constant ||
-            (d < c_dim_const.size() && c_dim_const[d] && c_tbox[d] <= 1)) {
+            (d < c_dim_const.size() && c_dim_const[d])) {
             ss.bound_extents.push_back(BoundExtentSpec{
                 node.root_bounds[d].var,
                 static_cast<int>((std::max)(int64_t{1}, reg_box[d]))});
@@ -405,7 +406,7 @@ bool try_attach_rvar_register_load_stage_in(const FuncGraphInfo &dag,
                     return true;
                 }
                 populate_register_stage_bound_extents(
-                    ss, node, reg_box, c_tbox, c_dim_const, /*always_bound_dim0=*/true);
+                    ss, node, reg_box, c_dim_const, /*always_bound_dim0=*/true);
                 ss.reg_unroll_x = static_cast<int>((std::max)(int64_t{1}, reg_box[0] / sp.factor));
                 ss.reg_unroll_y = reg_box.size() >= 2 ? static_cast<int>((std::max)(int64_t{1}, reg_box[1])) : 1;
             } else {
@@ -529,7 +530,7 @@ void try_attach_stencil_register_load_stage_in(const FuncGraphInfo &dag,
     ss.reg_unroll_x = static_cast<int>((std::max)(int64_t{1}, reg_box[0] / ss.reg_vec_lanes));
     ss.reg_unroll_y = reg_box.size() >= 2 ? static_cast<int>((std::max)(int64_t{1}, reg_box[1])) : 1;
     populate_register_stage_bound_extents(
-        ss, node, reg_box, c_tbox, c_dim_const, /*always_bound_dim0=*/false);
+        ss, node, reg_box, c_dim_const, /*always_bound_dim0=*/false);
 }
 
 }  // namespace

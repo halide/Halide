@@ -226,7 +226,7 @@ raw[48] hash=0x5a8fe4d1af24b924 {block=4 inline=4 root=2 thread=4 unroll=4} feas
 raw[49] hash=0xe7093fde6e34b380 {block=4 fdir1=1 inline=4 lane=1 max_regs=1 root=2 thread=3 unroll=3} feasible=1 tlb_repair=0 roofline_ns=2.901e+04
 raw[50] hash=0x49f473061b709072 {block=4 fdir1=1 inline=4 lane=1 max_regs=1 root=2 thread=3 unroll=3} feasible=1 tlb_repair=0 roofline_ns=2.879e+04
 raw[51] hash=0x3ae08c6b65cb5084 {block=2 fdir1=1 inline=5 lane=1 max_regs=1 root=1 thread=1 unroll=1} feasible=1 tlb_repair=0 roofline_ns=5.113e+04
-raw[52] hash=0x5dd699e040a4c0e5 {at=1 block=2 inline=4 lane=1 mem_GPUShared=1 root=1 thread=3 unroll=1 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=1.939e+04
+raw[52] hash=0x2b99b76d5e55932b {at=1 block=2 inline=4 lane=1 mem_GPUShared=1 root=1 thread=3 unroll=1 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=1.939e+04
 raw[53] hash=0x7a71da91633ca8c0 {block=4 fdir1=1 inline=4 lane=1 max_regs=1 root=2 thread=3 unroll=3} feasible=1 tlb_repair=0 roofline_ns=2.901e+04
 raw[54] hash=0x438ceafe64e70c29 {at=2 block=2 inline=3 mem_GPUShared=2 root=1 thread=6} feasible=1 tlb_repair=0 roofline_ns=1.898e+04
 raw[55] hash=0xc405d5fa13b135dc {at=1 block=2 inline=4 lane=1 mem_GPUShared=1 root=1 thread=3} feasible=1 tlb_repair=0 roofline_ns=1.904e+04
@@ -240,13 +240,13 @@ raw[62] hash=0xb673bb19ddb53465 {block=4 fdir1=1 inline=4 max_regs=1 root=2 thre
 raw[63] hash=0x6b1af6208296f1bd {block=4 fdir1=1 inline=4 max_regs=1 root=2 thread=4 unroll=2} feasible=1 tlb_repair=0 roofline_ns=2.887e+04
 raw[64] hash=0x5895942200d4760e {block=4 fdir1=1 inline=4 lane=1 max_regs=1 root=2 thread=3 unroll=2} feasible=1 tlb_repair=0 roofline_ns=2.879e+04
 ranked=24 unique=65 feasible=65 soft_fallback=0
-archetypes=[gpu_shared_fused+lanes,gpu_shared_fused,gpu_shared_hub_fused+lanes,gpu_shared_hub_fused,gpu_shared_hub_fused+reg8+lanes,gpu_shared_hub_fused+reg_in+reg8+lanes,gpu_multi_kernel_inline,gpu_multi_kernel_inline+reg8,gpu_multi_kernel_inline+reg2d,gpu_inline_fused+lanes,gpu_inline_fused,gpu_inline_fused+reg8+lanes,gpu_shared_hub_fused,gpu_shared_hub_fused+lanes,gpu_shared_hub_fused,gpu_shared_fused+lanes,gpu_shared_fused+lanes,gpu_shared_fused,gpu_shared_hub_fused,gpu_shared_hub_fused+lanes,gpu_shared_hub_fused+lanes,gpu_shared_hub_fused,gpu_shared_hub_fused,gpu_shared_hub_fused]
+archetypes=[gpu_shared_fused+lanes,gpu_shared_fused,gpu_shared_hub_fused+lanes,gpu_shared_hub_fused,gpu_shared_hub_fused+reg_in+reg8+lanes,gpu_shared_hub_fused+reg8+lanes,gpu_multi_kernel_inline,gpu_multi_kernel_inline+reg8,gpu_multi_kernel_inline+reg2d,gpu_inline_fused+lanes,gpu_inline_fused,gpu_inline_fused+reg8+lanes,gpu_shared_hub_fused,gpu_shared_hub_fused+lanes,gpu_shared_hub_fused,gpu_shared_fused+lanes,gpu_shared_fused+lanes,gpu_shared_fused,gpu_shared_hub_fused,gpu_shared_hub_fused+lanes,gpu_shared_hub_fused+lanes,gpu_shared_hub_fused,gpu_shared_hub_fused,gpu_shared_hub_fused]
 ranked[0] hash=0x1365c58d3a2a17b0 {at=2 block=2 inline=3 lane=1 mem_GPUShared=2 root=1 thread=5} roofline_ns=2e+04
 ranked[1] hash=0x438ceafe64e70c29 {at=2 block=2 inline=3 mem_GPUShared=2 root=1 thread=6} roofline_ns=1.966e+04
 ranked[2] hash=0x4dca145df34f3a36 {at=1 block=2 inline=4 lane=1 mem_GPUShared=1 root=1 thread=3} roofline_ns=1.941e+04
 ranked[3] hash=0xca992edc6a639a67 {at=1 block=2 inline=4 mem_GPUShared=1 root=1 thread=4} roofline_ns=1.927e+04
-ranked[4] hash=0x3342383a4c973dc1 {at=1 block=2 bound=2 inline=4 lane=1 mem_GPUShared=1 root=1 thread=3 unroll=1} roofline_ns=1.968e+04
-ranked[5] hash=0x5dd699e040a4c0e5 {at=1 block=2 inline=4 lane=1 mem_GPUShared=1 root=1 thread=3 unroll=1 wrap_edge=1} roofline_ns=1.968e+04
+ranked[4] hash=0x2b99b76d5e55932b {at=1 block=2 inline=4 lane=1 mem_GPUShared=1 root=1 thread=3 unroll=1 wrap_edge=1} roofline_ns=1.968e+04
+ranked[5] hash=0x3342383a4c973dc1 {at=1 block=2 bound=2 inline=4 lane=1 mem_GPUShared=1 root=1 thread=3 unroll=1} roofline_ns=1.968e+04
 ranked[6] hash=0x19429e52b4a12e4b {block=4 inline=4 lane=1 root=2 thread=3} roofline_ns=2.803e+04
 ranked[7] hash=0x69e9eb6205641da3 {block=4 inline=4 lane=1 root=2 thread=3 unroll=1} roofline_ns=2.828e+04
 ranked[8] hash=0x7295e9195e682d87 {block=4 inline=4 root=2 thread=4 unroll=2} roofline_ns=2.857e+04
