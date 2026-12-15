@@ -101,31 +101,10 @@ public:
         void cast_to(Type t) {
             if (t.is_float()) {
                 // Rounding is monotonic, so representable bounds survive it.
-                constexpr int64_t limit = (int64_t)1 << 62;
-                if (bounds.min_defined &&
-                    !(bounds.min > -limit && t.can_represent(bounds.min))) {
-                    bounds.min_defined = false;
-                    bounds.min = 0;
-                }
-                if (bounds.max_defined &&
-                    !(bounds.max < limit && t.can_represent(bounds.max))) {
-                    bounds.max_defined = false;
-                    bounds.max = 0;
-                }
-                // Alignment survives only if the value is an integer that
-                // can't have been rounded.
-                int significand_bits = 53;
-                if (t.is_bfloat()) {
-                    significand_bits = 8;
-                } else if (t.bits() == 16) {
-                    significand_bits = 11;
-                } else if (t.bits() == 32) {
-                    significand_bits = 24;
-                }
-                int64_t exact = (int64_t)1 << significand_bits;
-                if (!(bounds >= -exact && bounds <= exact)) {
-                    alignment = ModulusRemainder();
-                }
+                // Alignment is not tracked for floats.
+                bounds.min_defined &= t.can_represent(bounds.min);
+                bounds.max_defined &= t.can_represent(bounds.max);
+                alignment = ModulusRemainder();
                 return;
             }
 

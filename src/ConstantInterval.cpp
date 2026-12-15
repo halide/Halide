@@ -315,14 +315,12 @@ ConstantInterval operator/(const ConstantInterval &a, const ConstantInterval &b)
     bool max_overflows = false;
 
     auto consider_case = [&](int64_t a, int64_t b) {
-        int64_t v;
         if (a == INT64_MIN && b == -1) {
             // The quotient is 2^63, which isn't representable
-            v = INT64_MAX;
             max_overflows = true;
-        } else {
-            v = div_imp(a, b);
+            return;
         }
+        int64_t v = div_imp(a, b);
         result.min = std::min(result.min, v);
         result.max = std::max(result.max, v);
     };

@@ -1270,8 +1270,8 @@ void Simplify::ExprInfo::from_bits_known(Simplify::ExprInfo::BitsKnown known, co
     // power of two factor. Note that this works out correctly when we know all
     // the bits - the modulus comes out as zero, and the remainder is the entire
     // number, which is how we represent constants in ModulusRemainder.
-    uint64_t modulus = largest_power_of_two_factor(known.mask + 1);
-    alignment = ModulusRemainder((int64_t)modulus, (int64_t)(known.value & (modulus - 1)));
+    int64_t modulus = largest_power_of_two_factor(known.mask + 1);
+    alignment = ModulusRemainder(modulus, known.value);
 
     if ((int64_t)known.mask < 0) {
         // We know some leading bits
