@@ -138,11 +138,18 @@ formulas.
 - Some stage checks index stage specs by position, not `stage_index`.
 - `inline_cheaper_to_recompute` runs inside the legalization pass and undoes
   deliberate `ComputeRoot` proposals.
-- Legalize passes schedules that fail to lower (8 round-trip cases): a
-  `SelfWrapRoot` GPU thread loop outside any block loop (`histogram_equalize`),
-  a WrapEdge unroll over a non-constant extent (`resample`), a `store_at`
-  between GPU block loops (`row_histogram`), and a Metal `Tile` store that is
-  not a recognized matrix multiply (`gemm_f32`).
+- Legalize passes schedules that fail to lower (8 round-trip cases):
+  - GPU `SelfWrapRoot` (`histogram_equalize`, `row_histogram`): the wrapped Func
+    keeps its own `gpu_blocks` while computed inside the wrapper's block loop,
+    and a 1-D wrapper orders its thread loop outside its block loop. Both must
+    be fixed together; demoting the Func's blocks in its spec also needs the
+    stage validator to accept it and a fallback when lowering skips the wrapper
+    (the Func is an isolated sub-pipeline's output).
+  - A register-staged WrapEdge unrolls dim 1 by `reg_unroll_y` without bounding
+    it (`resample` on GPU); `apply_register_wrapper` should bound it as
+    `apply_wrap_edge_register_stage` does, once `reg_unroll_y` is known to cover
+    the per-thread footprint.
+  - A Metal `Tile` store that is not a recognized matrix multiply (`gemm_f32`).
 
 **Cost model unification**
 
