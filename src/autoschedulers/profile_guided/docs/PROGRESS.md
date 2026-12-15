@@ -89,9 +89,10 @@ already run at the DRAM roofline.
 
 - **Windows x86-64 / CUDA**:
   - `nl_means` CPU (`0.16x–0.26x` across runs): single-row L2 fusion pulls `sum`
-    off DRAM, but `CoupledRVarCone` fusing `sum`/`sum_1`/`sum_2` inside
-    `non_local_means_sum.r92_x` still ranks past the first 4 candidates that
-    finish compiling in 30 s.
+    off DRAM, but the search is compile-bound: with 4 CPU compile workers only 4
+    of 13 screening candidates finish in a 25 s budget (median compile 5.7 s),
+    so Phase 4 never runs, and the `CoupledRVarCone` candidate fusing
+    `sum`/`sum_1`/`sum_2` inside `non_local_means_sum.r92_x` is not measured.
   - `stencil_chain` (`0.53x–0.76x`) and `interpolate` (`0.37x–0.57x`) CUDA: slow
     `ptxas` compiles (~17 s whole-DAG) make 30 s CUDA sweeps sensitive to which
     grafted seeds finish first.
@@ -99,7 +100,8 @@ already run at the DRAM roofline.
     `BlockRegisterAccumulator` (`coarsen_x = 2/4`) on `pointwise_convolved`.
 - **Deep multi-octave pyramids** (`lens_blur`, `local_laplacian`,
   `interpolate`): 5–28 s compiles leave few measurements per 30 s, and
-  `lens_blur` searches are bimodal (2.05 vs 3.99 ms on identical runs). The
+  `lens_blur` searches are bimodal (2.05 vs 3.99 ms on identical runs), and
+  `interpolate` CPU lands at 10.3, 11.2, or 12.7 ms from the same plugin. The
   handwritten `lens_blur` computes its whole pyramid per `(z, c)` slice.
 - **Fused CPU stencil pipelines** (`camera_pipe`, `harris` on M5): the
   handwritten schedules keep everything in short L1-resident scanline strips;
@@ -168,6 +170,14 @@ print them, deleting ~1.1K lines of emitter simulation.
 the GP never scores (feed per-group metrics or drop the GP); a memoized GPU
 group hit adds launch cost that a miss does not; Phase 2 and Phase 4 pick vector
 lanes from different output types.
+
+**Roofline ties**: the Pruner breaks roofline ties by `structural_hash`, which
+mixes Func names, so uniquified names (`f$1`) make the tie order depend on what
+else the process created. Equal-roofline candidates can differ several-fold in
+measured time: breaking ties by generation order instead regressed
+`depthwise_separable_conv` CPU 3.3x (reproduced across runs). A name-free tie
+order needs a cost signal that separates those candidates first (e.g. recompute
+of overlapping stencil windows at finer `compute_at` levels).
 
 **Runner**: the `exec_hook` path compiles a different program (no RoundUp
 promotion or specialization stripping, target from the environment); in-process
