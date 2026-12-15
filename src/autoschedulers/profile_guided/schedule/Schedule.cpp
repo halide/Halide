@@ -229,8 +229,9 @@ constexpr int kMaxLiftedUnrollFactor = 64;
 
 constexpr const char *kScheduleJsonLabel = "ScheduleTree JSON";
 constexpr const char *kScheduleJsonFormat = "halide_pgas_schedule_tree";
-// Version 3 adds `tile_extents`; version 2 files (without it) still load.
-constexpr int kScheduleJsonVersion = 3;
+// Version 3 adds `tile_extents`; version 4 drops the `sme_streaming_var` / `gpu_max_registers`
+// fields in favor of `target_directives`. Versions 2 and 3 still load.
+constexpr int kScheduleJsonVersion = 4;
 
 // Field lists. `visit_fields(v, s)` names every serialized field of `s` once, and the JSON
 // writer, JSON reader, and `structural_hash` all walk these lists. `v.field(name, x)` is a
@@ -300,8 +301,21 @@ void visit_fields(V &v, StageScheduleSpec &st) {
     v.field("fuses", st.fuses);
     v.field("bindings", st.bindings);
     v.field("prefetches", st.prefetches);
-    v.field("sme_streaming_var", st.sme_streaming_var);
+    if constexpr (V::kIsHasher) {
+        // `structural_hash` breaks Pruner roofline ties, so it keeps mixing the streaming var where
+        // the version 3 `sme_streaming_var` field stood; moving it would reorder tied candidates.
+        v.field("sme_streaming_var", st.sme_streaming_var());
+    }
     v.field("target_directives", st.target_directives);
+    if constexpr (V::kIsReader) {
+        // Version <= 3 files also kept the streaming var in its own field, which took precedence.
+        std::string legacy_sme_var;
+        v.field("sme_streaming_var", legacy_sme_var);
+        if (!legacy_sme_var.empty()) {
+            add_target_directive(st.target_directives,
+                                 TargetDirective{TargetDirectiveKind::SMEStreaming, legacy_sme_var, 0});
+        }
+    }
     v.field("use_atomic", st.use_atomic);
     v.field("allow_race_conditions", st.allow_race_conditions);
     v.field("rfactor", st.rfactor);
@@ -388,7 +402,10 @@ void visit_fields(V &v, FuncScheduleSpec &f) {
     v.field("hoist_storage", f.hoist_storage);
     v.field("async_producer", f.async_producer);
     v.field("never_partition_all", f.never_partition_all);
-    v.field("gpu_max_registers", f.gpu_max_registers);
+    if constexpr (V::kIsHasher) {
+        // Mixed where the version 3 `gpu_max_registers` field stood, as for `sme_streaming_var`.
+        v.field("gpu_max_registers", f.max_registers());
+    }
     v.field("memory_type", f.memory_type);
     v.field("storage_order", f.storage_order);
     v.field("align_dim_var", f.align_dim_var);
@@ -402,6 +419,16 @@ void visit_fields(V &v, FuncScheduleSpec &f) {
     v.field("compute_with_var", f.compute_with_var);
     v.field("compute_with_align", f.compute_with_align);
     v.field("target_directives", f.target_directives);
+    if constexpr (V::kIsReader) {
+        // Version <= 3 files also kept the register cap in its own field, used when no
+        // `CUDAMaxRegisters` directive set a positive cap.
+        int legacy_max_registers = 0;
+        v.field("gpu_max_registers", legacy_max_registers);
+        if (legacy_max_registers > 0 && f.max_registers() == 0) {
+            add_target_directive(f.target_directives,
+                                 TargetDirective{TargetDirectiveKind::CUDAMaxRegisters, "", legacy_max_registers});
+        }
+    }
     v.annotation("tile_x", f.tile_x);
     v.annotation("tile_y", f.tile_y);
     v.annotation("tile_extents", f.tile_extents);
@@ -483,6 +510,7 @@ std::optional<LoopAlignStrategy> enum_from_name(const std::string &s, LoopAlignS
 class StructuralHasher {
 public:
     static constexpr bool kIsHasher = true;
+    static constexpr bool kIsReader = false;
 
     template<typename T>
     void field(const char *, const T &x) {
@@ -547,6 +575,7 @@ constexpr bool kJsonMultiline<StagingSpec> = true;
 class JsonFieldWriter {
 public:
     static constexpr bool kIsHasher = false;
+    static constexpr bool kIsReader = false;
 
     JsonFieldWriter(std::ostream &out, int depth)
         : out_(out), depth_(depth) {
@@ -651,6 +680,7 @@ private:
 class JsonFieldReader {
 public:
     static constexpr bool kIsHasher = false;
+    static constexpr bool kIsReader = true;
 
     explicit JsonFieldReader(const std::map<std::string, JsonValue> &obj)
         : obj_(obj) {
@@ -774,9 +804,6 @@ void apply_func_storage_directives(Func &f,
                                    ScheduleExecutionLog *exec_log) {
     TargetDirectiveRegistry::instance().apply_func_directives(f, spec, is_output, target);
     if (exec_log != nullptr) {
-        if (spec.gpu_max_registers > 0 && target.has_feature(Target::CUDA)) {
-            exec_log->record(spec.func_name, -1, "gpu_max_registers", std::to_string(spec.gpu_max_registers));
-        }
         for (const TargetDirective &td : spec.target_directives) {
             exec_log->record(spec.func_name, -1, target_directive_name(td.kind), td.var_name);
         }
@@ -1394,7 +1421,7 @@ bool lift_func_placement_from_schedule(const FuncNode &node,
     return explicit_placement;
 }
 
-// Lifts storage ordering, alignment, folding, memory type, `gpu_max_registers`, and `compute_with` into `spec`.
+// Lifts storage ordering, alignment, folding, memory type, the register cap, and `compute_with` into `spec`.
 // Returns true if any explicit storage/fusion directive was present.
 bool lift_func_storage_from_schedule(const Function &fn,
                                      const FuncSchedule &fs,
@@ -1405,7 +1432,8 @@ bool lift_func_storage_from_schedule(const Function &fn,
         explicit_storage = true;
     }
     if (fs.gpu_max_registers() > 0) {
-        spec.gpu_max_registers = fs.gpu_max_registers();
+        add_target_directive(spec.target_directives,
+                             TargetDirective{TargetDirectiveKind::CUDAMaxRegisters, "", fs.gpu_max_registers()});
         explicit_storage = true;
     }
 
@@ -1525,14 +1553,16 @@ void lift_stage_schedule_from_definition(int s_idx,
 
     for (const Dim &d : ss.dims()) {
         if (d.var == Var::outermost().name()) {
-            if (d.device_api == DeviceAPI::SMEStreaming && st.sme_streaming_var.empty()) {
-                st.sme_streaming_var = "__outermost";
+            if (d.device_api == DeviceAPI::SMEStreaming && st.sme_streaming_var().empty()) {
+                add_target_directive(st.target_directives,
+                                     TargetDirective{TargetDirectiveKind::SMEStreaming, "__outermost", 0});
             }
             continue;
         }
         const std::string short_v = short_dim_name(d.var);
         if (d.device_api == DeviceAPI::SMEStreaming) {
-            st.sme_streaming_var = short_v;
+            add_target_directive(st.target_directives,
+                                 TargetDirective{TargetDirectiveKind::SMEStreaming, short_v, 0});
         }
         st.reorder_vars.push_back(short_v);
         if (!d.is_rvar()) {
@@ -1648,6 +1678,25 @@ void stamp_tactic_measurement(ScheduleTree &tree,
     } else if (!target_func.empty()) {
         stamp_one(target_func);
     }
+}
+
+const TargetDirective *find_target_directive(const std::vector<TargetDirective> &ds,
+                                             TargetDirectiveKind kind) {
+    for (auto it = ds.rbegin(); it != ds.rend(); ++it) {
+        if (it->kind == kind) {
+            return &*it;
+        }
+    }
+    return nullptr;
+}
+
+void add_target_directive(std::vector<TargetDirective> &ds, const TargetDirective &d) {
+    if (d.kind == TargetDirectiveKind::SMEStreaming || d.kind == TargetDirectiveKind::CUDAMaxRegisters) {
+        ds.erase(std::remove_if(ds.begin(), ds.end(),
+                                [&](const TargetDirective &e) { return e.kind == d.kind; }),
+                 ds.end());
+    }
+    ds.push_back(d);
 }
 
 const FuncScheduleSpec *ScheduleTree::find_func(const std::string &name) const {
@@ -1864,7 +1913,7 @@ ScheduleTree ScheduleTree::parse_json(const std::string &json_text) {
     user_assert(version != 1)
         << "ProfileGuided: ScheduleTree JSON version 1 (`shared_stage_in` / `clone_in`) is no longer "
            "supported; regenerate the schedule with this version of PGAS\n";
-    user_assert(version == 2 || version == kScheduleJsonVersion)
+    user_assert(version >= 2 && version <= kScheduleJsonVersion)
         << "ProfileGuided: unsupported ScheduleTree JSON version " << version << "\n";
 
     ScheduleTree tree;

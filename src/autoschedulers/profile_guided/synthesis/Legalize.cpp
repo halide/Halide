@@ -291,7 +291,10 @@ void clear_storage_directives(FuncScheduleSpec &spec) {
 void clear_materialization_fields(FuncScheduleSpec &spec) {
     spec.stages.clear();
     spec.clear_anchors();
-    spec.gpu_max_registers = 0;
+    spec.target_directives.erase(
+        std::remove_if(spec.target_directives.begin(), spec.target_directives.end(),
+                       [](const TargetDirective &td) { return td.kind == TargetDirectiveKind::CUDAMaxRegisters; }),
+        spec.target_directives.end());
     clear_storage_directives(spec);
     spec.compute_with_func.clear();
     spec.compute_with_var.clear();
@@ -359,9 +362,6 @@ void normalize_func_placement_and_storage(int func_index,
     }
 
     const HardwareCapabilities target_caps = HardwareCapabilities::from_target(target);
-    if (!target_caps.supports_cuda_max_registers || spec.gpu_max_registers < 0) {
-        spec.gpu_max_registers = 0;
-    }
     const TargetDirectiveRegistry &dir_reg = TargetDirectiveRegistry::instance();
     spec.target_directives.erase(
         std::remove_if(spec.target_directives.begin(), spec.target_directives.end(),
@@ -670,9 +670,6 @@ void validate_or_rebuild_func_stages(const FuncNode &node,
         return found_sme_var && !illegal_inner_parallel;
     };
     for (StageScheduleSpec &st : spec.stages) {
-        if (!st.sme_streaming_var.empty() && !is_legal_sme_var(st, st.sme_streaming_var)) {
-            st.sme_streaming_var.clear();
-        }
         st.target_directives.erase(
             std::remove_if(st.target_directives.begin(), st.target_directives.end(),
                            [&](const TargetDirective &td) {
@@ -713,7 +710,7 @@ bool is_valid_compute_with_pair(const FuncGraphInfo &dag,
         return false;
     }
 
-    if (sa.stages[0].sme_streaming_var != sb.stages[0].sme_streaming_var) {
+    if (sa.stages[0].sme_streaming_var() != sb.stages[0].sme_streaming_var()) {
         return false;
     }
     SimulatedStage sim_a = simulate_stage_loops(dag.nodes[func_idx], trace, sa.stages[0]);
@@ -1491,10 +1488,6 @@ void strip_disallowed_stage_directives(StageScheduleSpec &st,
     if (!allow(ScheduleDirective::RFactor)) {
         st.rfactor = RFactorSpec{};
     }
-    if (!allow(ScheduleDirective::SMEStreaming) ||
-        (!st.sme_streaming_var.empty() && removed.count(st.sme_streaming_var) > 0)) {
-        st.sme_streaming_var.clear();
-    }
 
     std::vector<TargetDirective> kept_td;
     const TargetDirectiveRegistry &dir_reg = TargetDirectiveRegistry::instance();
@@ -1631,9 +1624,6 @@ void strip_disallowed_func_directives(
     }
     if (!allow(ScheduleDirective::HoistStorage)) {
         sa.hoist_storage = false;
-    }
-    if (!allow(ScheduleDirective::GPUMaxRegisters)) {
-        sa.gpu_max_registers = 0;
     }
     const TargetDirectiveRegistry &dir_reg = TargetDirectiveRegistry::instance();
     sa.target_directives.erase(

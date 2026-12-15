@@ -335,14 +335,14 @@ std::string tree_signature(const ScheduleTree &tree) {
         c["compute_with"] += !f.compute_with_func.empty();
         c["hoist"] += f.hoist_storage;
         c["async"] += f.async_producer;
-        c["max_regs"] += f.gpu_max_registers > 0;
+        c["max_regs"] += f.max_registers() > 0;
         c["bound"] += static_cast<int>(f.bound_extents.size());
         c["storage_order"] += !f.storage_order.empty();
         c["align"] += f.align_modulus > 0;
         for (const StageScheduleSpec &st : f.stages) {
             c["rfactor"] += st.rfactor.enabled;
             c["atomic"] += st.use_atomic;
-            c["sme_streaming"] += !st.sme_streaming_var.empty();
+            c["sme_streaming"] += !st.sme_streaming_var().empty();
             c["prefetch"] += static_cast<int>(st.prefetches.size());
             c["fuse"] += static_cast<int>(st.fuses.size());
             for (const TargetDirective &d : st.target_directives) {
@@ -671,7 +671,6 @@ private:
             s.prefetches.push_back({"f" + std::to_string(range(0, 3)), name(), name(), range(1, 4)});
         }
         s.target_directives = directives();
-        s.sme_streaming_var = maybe_name();
         s.use_atomic = coin();
         s.allow_race_conditions = coin();
         if (coin()) {
@@ -724,7 +723,6 @@ private:
         f.hoist_storage = coin();
         f.async_producer = coin();
         f.never_partition_all = coin();
-        f.gpu_max_registers = range(0, 1) * range(32, 255);
         f.memory_type = mem();
         for (int i = range(0, 3); i > 0; --i) {
             f.storage_order.push_back(name());

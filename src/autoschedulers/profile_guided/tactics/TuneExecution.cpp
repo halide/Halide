@@ -132,7 +132,7 @@ void propose(const TacticContext &ctx,
             }
             const FuncScheduleSpec *spec = base_tree.find_func(node.name);
             if (!spec || spec->placement != PlacementKind::ComputeRoot ||
-                spec->has_lock(ScheduleLock::Storage) || spec->gpu_max_registers == seed_cap) {
+                spec->has_lock(ScheduleLock::Storage) || spec->max_registers() == seed_cap) {
                 continue;
             }
             const bool high_reg_pressure =
@@ -183,7 +183,7 @@ void propose(const TacticContext &ctx,
                 base_tree.funcs[root_k_idx].placement == PlacementKind::ComputeRoot &&
                 !base_tree.funcs[root_k_idx].has_lock(ScheduleLock::Storage)) {
                 for (int cap : ctx.tuning.grammar.gpu_max_registers_candidates) {
-                    if (cap <= 0 || base_tree.funcs[root_k_idx].gpu_max_registers == cap) {
+                    if (cap <= 0 || base_tree.funcs[root_k_idx].max_registers() == cap) {
                         continue;
                     }
                     ScheduleTree reg_cand = base_tree;

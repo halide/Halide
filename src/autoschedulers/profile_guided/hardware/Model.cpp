@@ -584,7 +584,7 @@ bool schedule_uses_profiler_incompatible_feature(const ScheduleTree &tree,
             }
         }
         for (const StageScheduleSpec &st : fs.stages) {
-            if (!st.sme_streaming_var.empty() && reg.is_profiler_incompatible(sme_probe, caps)) {
+            if (!st.sme_streaming_var().empty() && reg.is_profiler_incompatible(sme_probe, caps)) {
                 return true;
             }
             for (const TargetDirective &td : st.target_directives) {
@@ -630,9 +630,8 @@ int compute_cpu_narrow_simd_mult(const FuncNode &node,
         for (const DimBound &rv : sa->rvars) {
             if (rv.is_constant && rv.extent_est >= 2 &&
                 rv.extent_est <= gtune.small_rvar_unroll_product_cap) {
-                const_rvar_prod = (std::min<int64_t>)(
-                    gtune.small_rvar_unroll_product_cap + 1,
-                    const_rvar_prod * rv.extent_est);
+                const_rvar_prod = (std::min<int64_t>)(gtune.small_rvar_unroll_product_cap + 1,
+                                                      const_rvar_prod * rv.extent_est);
             }
         }
         const bool heavy_unrolled_rvar =

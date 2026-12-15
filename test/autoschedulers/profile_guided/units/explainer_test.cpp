@@ -239,7 +239,7 @@ PGAS_TEST(schedule_explainer_states_schedule_facts) {
     ScheduleTree storage_tree = make_tree(64, 8);
     FuncScheduleSpec *storage_out = pgas_test::find_func_named(storage_tree, "ex_out");
     storage_out->memory_type = MemoryType::Stack;
-    storage_out->gpu_max_registers = 64;
+    add_target_directive(storage_out->target_directives, TargetDirective{TargetDirectiveKind::CUDAMaxRegisters, "", 64});
     FuncScheduleSpec *storage_table = pgas_test::find_func_named(storage_tree, "ex_table");
     storage_table->target_directives.push_back({TargetDirectiveKind::StoreInTile, "", 0});
     explain_schedule(storage_tree, dag, cpu_t, hw);

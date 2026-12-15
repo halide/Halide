@@ -452,17 +452,30 @@ PGAS_TEST(async_prefetch_register_and_in_in_legality) {
         if (!out_s->stages.empty()) {
             out_s->stages[0].prefetches.push_back(PrefetchSpec{"async_blur_x", "y", "y", 2});
         }
-        out_s->gpu_max_registers = 64;
+        add_target_directive(out_s->target_directives, TargetDirective{TargetDirectiveKind::CUDAMaxRegisters, "", 64});
         legalize_schedule(
             gpu_check, dag_a, nullptr, cuda_t, gpu_hw, TuningConfig{});
         PGAS_CHECK(!pgas_test::find_func_named(gpu_check, "async_blur_x")->async_producer);
         PGAS_CHECK(pgas_test::find_func_named(gpu_check, "async_out")->stages[0].prefetches.empty());
-        PGAS_CHECK(pgas_test::find_func_named(gpu_check, "async_out")->gpu_max_registers == 64);
+        PGAS_CHECK(pgas_test::find_func_named(gpu_check, "async_out")->max_registers() == 64);
 
         ScheduleTree rt_gpu = ScheduleTree::parse_json(gpu_check.to_json());
-        PGAS_CHECK(pgas_test::find_func_named(rt_gpu, "async_out")->gpu_max_registers == 64);
+        PGAS_CHECK(pgas_test::find_func_named(rt_gpu, "async_out")->max_registers() == 64);
         std::string gpu_cpp = emit_schedule_source(rt_gpu, dag_a, cuda_t, "maxreg_test");
         PGAS_CHECK(gpu_cpp.find(".gpu_max_registers(::Halide::DeviceAPI::CUDA, 64)") != std::string::npos);
+
+        // (d) A register cap on a Func that is inlined is dropped with its other storage directives.
+        ScheduleTree inl = generate_baseline_schedule(dag_a, cuda_t, gpu_hw);
+        FuncScheduleSpec *ibx = pgas_test::find_func_named(inl, "async_blur_x");
+        PGAS_CHECK(ibx != nullptr);
+        ibx->placement = PlacementKind::ComputeInline;
+        ibx->clear_anchors();
+        add_target_directive(ibx->target_directives, TargetDirective{TargetDirectiveKind::CUDAMaxRegisters, "", 64});
+        legalize_schedule(inl, dag_a, nullptr, cuda_t, gpu_hw, TuningConfig{});
+        const FuncScheduleSpec *ibx_after = pgas_test::find_func_named(inl, "async_blur_x");
+        PGAS_CHECK(ibx_after->placement == PlacementKind::ComputeInline);
+        PGAS_CHECK(ibx_after->max_registers() == 0);
+        PGAS_CHECK(emit_schedule_source(inl, dag_a, cuda_t, "inl_test").find(".gpu_max_registers") == std::string::npos);
     }
     return true;
 }

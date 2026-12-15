@@ -4,6 +4,7 @@
 #include "Config.h"
 #include "HalidePlugin.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -63,6 +64,14 @@ struct TargetDirective {
     int int_value = 0;
 };
 
+// The last `kind` directive in `ds`, or nullptr.
+const TargetDirective *find_target_directive(const std::vector<TargetDirective> &ds,
+                                             TargetDirectiveKind kind);
+
+// Appends `d` to `ds`. A stage streams over at most one var and a Func has at most one register
+// cap, so `SMEStreaming` and `CUDAMaxRegisters` replace any earlier directive of the same kind.
+void add_target_directive(std::vector<TargetDirective> &ds, const TargetDirective &d);
+
 struct SplitDirective {
     std::string old_var;
     std::string outer_var;
@@ -109,10 +118,15 @@ struct StageScheduleSpec {
     std::vector<LoopBinding> bindings;
     std::vector<PrefetchSpec> prefetches;
     std::vector<TargetDirective> target_directives;
-    std::string sme_streaming_var;  // Loop var marked `.sme_streaming(...)` on ARM SME2 targets
     bool use_atomic = false;
     bool allow_race_conditions = false;
     RFactorSpec rfactor;
+
+    // Loop var marked `.sme_streaming(...)` on ARM SME2 targets; empty when not streaming.
+    std::string sme_streaming_var() const {
+        const TargetDirective *d = find_target_directive(target_directives, TargetDirectiveKind::SMEStreaming);
+        return d ? d->var_name : std::string{};
+    }
 };
 
 struct StorageFoldSpec {
@@ -199,7 +213,6 @@ struct FuncScheduleSpec {
     bool hoist_storage = false;
     bool async_producer = false;
     bool never_partition_all = false;
-    int gpu_max_registers = 0;
     MemoryType memory_type = MemoryType::Auto;
     std::vector<std::string> storage_order;
     std::string align_dim_var;
@@ -241,6 +254,12 @@ struct FuncScheduleSpec {
         compute_at_var.clear();
         store_at_func.clear();
         store_at_var.clear();
+    }
+
+    // CUDA registers-per-thread cap (`.gpu_max_registers`); 0 when uncapped.
+    int max_registers() const {
+        const TargetDirective *d = find_target_directive(target_directives, TargetDirectiveKind::CUDAMaxRegisters);
+        return d ? (std::max)(0, d->int_value) : 0;
     }
 
     // Plain-language explanation of this Func's directives (`ScheduleExplainer`), emitted as a

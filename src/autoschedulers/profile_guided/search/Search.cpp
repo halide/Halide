@@ -1119,7 +1119,7 @@ void append_pareto_crossover(const ScheduleTree &best_tree,
         }
         if (fa.tile_x != fb.tile_x || fa.tile_y != fb.tile_y ||
             fa.unroll_factor != fb.unroll_factor ||
-            fa.gpu_max_registers != fb.gpu_max_registers) {
+            fa.max_registers() != fb.max_registers()) {
             crossed.funcs[i] = fb;
             mutated.insert(dag.nodes[i].name);
             target_sg = dag.nodes[i].subgraph_id;

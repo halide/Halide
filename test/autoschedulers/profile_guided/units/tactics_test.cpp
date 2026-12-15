@@ -853,7 +853,7 @@ PGAS_TEST(phase3_transpose_scan_sibling_staging_and_warp_scatter) {
         for (const ScheduleMove &mv : moves) {
             if (mv.tactic_name == "TuneExecution:MaxRegisters") {
                 const FuncScheduleSpec *cs = mv.candidate.find_func(c.name());
-                if (cs && cs->gpu_max_registers > 0) {
+                if (cs && cs->max_registers() > 0) {
                     saw_max_regs = true;
                 }
             }

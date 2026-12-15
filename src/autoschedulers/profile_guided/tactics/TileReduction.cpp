@@ -282,7 +282,7 @@ void propose_sme_streaming_move(const TacticContext &ctx,
     }
     const StageScheduleSpec *orig_st = find_stage_spec(*orig, sa.stage_index);
     if (!orig_st || orig_st->rfactor.enabled || orig_st->use_atomic ||
-        !orig_st->sme_streaming_var.empty()) {
+        !orig_st->sme_streaming_var().empty()) {
         return;
     }
 
@@ -343,9 +343,6 @@ void propose_sme_streaming_move(const TacticContext &ctx,
             sp.factor = sme_lanes;
             sp.tail = TailStrategy::GuardWithIf;
         }
-    }
-    if (orig->placement == PlacementKind::ComputeRoot) {
-        new_st.sme_streaming_var = stream_var;
     }
     if (set_stage_loops(cand, ctx.dag, node.topo_index, std::move(new_st)) &&
         set_loop_bindings(

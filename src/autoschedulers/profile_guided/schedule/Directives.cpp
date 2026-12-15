@@ -254,24 +254,10 @@ void TargetDirectiveRegistry::apply_func_directives(Func &f,
                                                     const FuncScheduleSpec &spec,
                                                     bool is_output,
                                                     const Target &target) const {
-    int eff_max_regs = spec.gpu_max_registers;
     for (const TargetDirective &td : spec.target_directives) {
-        if (td.kind == TargetDirectiveKind::CUDAMaxRegisters && td.int_value > 0) {
-            eff_max_regs = td.int_value;
-            continue;
-        }
-        if (const TargetDirectiveHandler *h = find(td.kind)) {
-            if (h->apply_func) {
-                h->apply_func(f, td, is_output, target);
-            }
-        }
-    }
-    if (eff_max_regs > 0) {
-        if (const TargetDirectiveHandler *h = find(TargetDirectiveKind::CUDAMaxRegisters)) {
-            if (h->apply_func) {
-                h->apply_func(f, TargetDirective{TargetDirectiveKind::CUDAMaxRegisters, "", eff_max_regs},
-                              is_output, target);
-            }
+        const TargetDirectiveHandler *h = find(td.kind);
+        if (h != nullptr && h->apply_func) {
+            h->apply_func(f, td, is_output, target);
         }
     }
 }
@@ -279,27 +265,10 @@ void TargetDirectiveRegistry::apply_func_directives(Func &f,
 void TargetDirectiveRegistry::apply_stage_directives(Stage &stage,
                                                      const StageScheduleSpec &st,
                                                      const Target &target) const {
-    bool applied_sme = false;
-    if (!st.sme_streaming_var.empty()) {
-        if (const TargetDirectiveHandler *h = find(TargetDirectiveKind::SMEStreaming)) {
-            if (h->apply_stage) {
-                h->apply_stage(stage, TargetDirective{TargetDirectiveKind::SMEStreaming, st.sme_streaming_var, 0},
-                               target);
-                applied_sme = true;
-            }
-        }
-    }
     for (const TargetDirective &td : st.target_directives) {
-        if (td.kind == TargetDirectiveKind::SMEStreaming && applied_sme) {
-            continue;
-        }
-        if (const TargetDirectiveHandler *h = find(td.kind)) {
-            if (h->apply_stage) {
-                h->apply_stage(stage, td, target);
-                if (td.kind == TargetDirectiveKind::SMEStreaming && !td.var_name.empty()) {
-                    applied_sme = true;
-                }
-            }
+        const TargetDirectiveHandler *h = find(td.kind);
+        if (h != nullptr && h->apply_stage) {
+            h->apply_stage(stage, td, target);
         }
     }
 }
@@ -307,24 +276,10 @@ void TargetDirectiveRegistry::apply_stage_directives(Stage &stage,
 void TargetDirectiveRegistry::emit_func_directives_cpp(const FuncScheduleSpec &spec,
                                                        const FuncDirectiveEmitContext &ctx,
                                                        std::vector<std::string> &chain_out) const {
-    int eff_max_regs = spec.gpu_max_registers;
     for (const TargetDirective &td : spec.target_directives) {
-        if (td.kind == TargetDirectiveKind::CUDAMaxRegisters && td.int_value > 0) {
-            eff_max_regs = td.int_value;
-            continue;
-        }
-        if (const TargetDirectiveHandler *h = find(td.kind)) {
-            if (h->emit_func_cpp) {
-                h->emit_func_cpp(td, ctx, chain_out);
-            }
-        }
-    }
-    if (eff_max_regs > 0) {
-        if (const TargetDirectiveHandler *h = find(TargetDirectiveKind::CUDAMaxRegisters)) {
-            if (h->emit_func_cpp) {
-                h->emit_func_cpp(TargetDirective{TargetDirectiveKind::CUDAMaxRegisters, "", eff_max_regs},
-                                 ctx, chain_out);
-            }
+        const TargetDirectiveHandler *h = find(td.kind);
+        if (h != nullptr && h->emit_func_cpp) {
+            h->emit_func_cpp(td, ctx, chain_out);
         }
     }
 }
@@ -333,28 +288,10 @@ bool TargetDirectiveRegistry::emit_stage_directives_cpp(const StageScheduleSpec 
                                                         const StageDirectiveEmitContext &ctx,
                                                         std::vector<std::string> &chain_out) const {
     bool emitted_any = false;
-    bool emitted_sme = false;
-    if (!st.sme_streaming_var.empty()) {
-        if (const TargetDirectiveHandler *h = find(TargetDirectiveKind::SMEStreaming)) {
-            if (h->emit_stage_cpp &&
-                h->emit_stage_cpp(TargetDirective{TargetDirectiveKind::SMEStreaming, st.sme_streaming_var, 0},
-                                  ctx, chain_out)) {
-                emitted_any = true;
-                emitted_sme = true;
-            }
-        }
-    }
     for (const TargetDirective &td : st.target_directives) {
-        if (td.kind == TargetDirectiveKind::SMEStreaming && emitted_sme) {
-            continue;
-        }
-        if (const TargetDirectiveHandler *h = find(td.kind)) {
-            if (h->emit_stage_cpp && h->emit_stage_cpp(td, ctx, chain_out)) {
-                emitted_any = true;
-                if (td.kind == TargetDirectiveKind::SMEStreaming) {
-                    emitted_sme = true;
-                }
-            }
+        const TargetDirectiveHandler *h = find(td.kind);
+        if (h != nullptr && h->emit_stage_cpp && h->emit_stage_cpp(td, ctx, chain_out)) {
+            emitted_any = true;
         }
     }
     return emitted_any;
@@ -362,29 +299,12 @@ bool TargetDirectiveRegistry::emit_stage_directives_cpp(const StageScheduleSpec 
 
 void TargetDirectiveRegistry::explain_func_directives(const DirectiveExplainContext &ctx,
                                                       std::vector<std::string> &parts_out) const {
-    int eff_max_regs = ctx.spec.gpu_max_registers;
     for (const TargetDirective &td : ctx.spec.target_directives) {
-        if (td.kind == TargetDirectiveKind::CUDAMaxRegisters && td.int_value > 0) {
-            eff_max_regs = td.int_value;
-            continue;
-        }
-        if (const TargetDirectiveHandler *h = find(td.kind)) {
-            if (h->explain_func) {
-                std::string s = h->explain_func(td, ctx);
-                if (!s.empty()) {
-                    parts_out.push_back(std::move(s));
-                }
-            }
-        }
-    }
-    if (eff_max_regs > 0) {
-        if (const TargetDirectiveHandler *h = find(TargetDirectiveKind::CUDAMaxRegisters)) {
-            if (h->explain_func) {
-                std::string s = h->explain_func(
-                    TargetDirective{TargetDirectiveKind::CUDAMaxRegisters, "", eff_max_regs}, ctx);
-                if (!s.empty()) {
-                    parts_out.push_back(std::move(s));
-                }
+        const TargetDirectiveHandler *h = find(td.kind);
+        if (h != nullptr && h->explain_func) {
+            std::string s = h->explain_func(td, ctx);
+            if (!s.empty()) {
+                parts_out.push_back(std::move(s));
             }
         }
     }
@@ -393,35 +313,12 @@ void TargetDirectiveRegistry::explain_func_directives(const DirectiveExplainCont
 void TargetDirectiveRegistry::explain_stage_directives(const StageScheduleSpec &st,
                                                        const DirectiveExplainContext &ctx,
                                                        std::vector<std::string> &facts_out) const {
-    std::string eff_sme_var = st.sme_streaming_var;
-    int eff_sme_bits = 0;
     for (const TargetDirective &td : st.target_directives) {
-        if (td.kind == TargetDirectiveKind::SMEStreaming) {
-            if (eff_sme_var.empty() && !td.var_name.empty()) {
-                eff_sme_var = td.var_name;
-            }
-            if (eff_sme_bits <= 0 && td.int_value > 0) {
-                eff_sme_bits = td.int_value;
-            }
-            continue;
-        }
-        if (const TargetDirectiveHandler *h = find(td.kind)) {
-            if (h->explain_stage) {
-                std::string s = h->explain_stage(td, ctx);
-                if (!s.empty()) {
-                    facts_out.push_back(std::move(s));
-                }
-            }
-        }
-    }
-    if (!eff_sme_var.empty()) {
-        if (const TargetDirectiveHandler *h = find(TargetDirectiveKind::SMEStreaming)) {
-            if (h->explain_stage) {
-                std::string s = h->explain_stage(
-                    TargetDirective{TargetDirectiveKind::SMEStreaming, eff_sme_var, eff_sme_bits}, ctx);
-                if (!s.empty()) {
-                    facts_out.push_back(std::move(s));
-                }
+        const TargetDirectiveHandler *h = find(td.kind);
+        if (h != nullptr && h->explain_stage) {
+            std::string s = h->explain_stage(td, ctx);
+            if (!s.empty()) {
+                facts_out.push_back(std::move(s));
             }
         }
     }

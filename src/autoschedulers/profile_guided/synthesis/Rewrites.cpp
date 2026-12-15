@@ -270,10 +270,7 @@ bool set_loop_bindings(ScheduleTree &tree,
         spec->memory_type = mem_override;
     }
     for (const TargetDirective &fd : func_directives) {
-        spec->target_directives.push_back(fd);
-        if (fd.kind == TargetDirectiveKind::CUDAMaxRegisters && fd.int_value > 0) {
-            spec->gpu_max_registers = fd.int_value;
-        }
+        add_target_directive(spec->target_directives, fd);
     }
     if (!touches_stages) {
         return touches_storage;
@@ -286,10 +283,7 @@ bool set_loop_bindings(ScheduleTree &tree,
         st->bindings = bindings;
     }
     for (const TargetDirective &sd : stage_directives) {
-        st->target_directives.push_back(sd);
-        if (sd.kind == TargetDirectiveKind::SMEStreaming && !sd.var_name.empty()) {
-            st->sme_streaming_var = sd.var_name;
-        }
+        add_target_directive(st->target_directives, sd);
     }
     return true;
 }

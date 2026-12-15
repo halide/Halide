@@ -73,7 +73,7 @@ void DecisionLog::record_winner_tree(const FuncGraphInfo &dag, const ScheduleTre
         e.fold_factor = fs.fold_storage.has_value() ? fs.fold_storage->factor : 0;
         e.async_producer = fs.async_producer;
         e.never_partition_all = fs.never_partition_all;
-        e.gpu_max_registers = fs.gpu_max_registers;
+        e.gpu_max_registers = fs.max_registers();
         for (const StagingSpec &vn : fs.stagings) {
             if (vn.kind == StagingKind::WrapEdge && e.shared_stage_in.empty()) {
                 const std::string anchor_name = vn.effective_anchor_func();

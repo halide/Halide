@@ -386,6 +386,32 @@ PGAS_TEST(v1_schedule_json_is_rejected) {
     return true;
 }
 
+// v3 JSON kept the SME var and register cap in their own fields; loading moves them into
+// `target_directives` with the precedence the v3 reader gave them.
+PGAS_TEST(v3_schedule_json_moves_legacy_fields_into_directives) {
+    const std::string v3_json = R"({
+  "format": "halide_pgas_schedule_tree",
+  "version": 3,
+  "funcs": [
+    { "func_index": 0, "func_name": "a", "gpu_max_registers": 96,
+      "stages": [ { "stage_index": 0, "sme_streaming_var": "y",
+                    "target_directives": [ { "kind": "SMEStreaming", "var_name": "x", "int_value": 512 } ] } ] },
+    { "func_index": 1, "func_name": "b", "gpu_max_registers": 96,
+      "target_directives": [ { "kind": "CUDAMaxRegisters", "var_name": "", "int_value": 48 } ] }
+  ]
+})";
+    const ScheduleTree tree = ScheduleTree::parse_json(v3_json);
+    PGAS_CHECK(tree.funcs.size() == 2);
+    PGAS_CHECK(tree.funcs[0].max_registers() == 96);
+    PGAS_CHECK(tree.funcs[0].stages.size() == 1 && tree.funcs[0].stages[0].sme_streaming_var() == "y");
+    PGAS_CHECK(tree.funcs[0].stages[0].target_directives.size() == 1);
+    PGAS_CHECK(tree.funcs[1].max_registers() == 48 && tree.funcs[1].target_directives.size() == 1);
+
+    const ScheduleTree rt = ScheduleTree::parse_json(tree.to_json());
+    PGAS_CHECK(rt.structural_hash() == tree.structural_hash());
+    return true;
+}
+
 // ARM `SME2` (`arm-64-macos-sme2-sme_svl512`): candidate generation, JSON/source/lift round-trip,
 // explainer note, and legality stripping on non-SME2 or inner-parallel stages.
 PGAS_TEST(sme2_candidates_roundtrip_json_source_and_lift) {
@@ -426,7 +452,7 @@ PGAS_TEST(sme2_candidates_roundtrip_json_source_and_lift) {
     const ScheduleTree *sme_cand = nullptr;
     for (const ScheduleTree &cand : cands) {
         const FuncScheduleSpec *os = cand.find_func(out_s.name());
-        if (os && !os->stages.empty() && !os->stages[0].sme_streaming_var.empty()) {
+        if (os && !os->stages.empty() && !os->stages[0].sme_streaming_var().empty()) {
             sme_cand = &cand;
             break;
         }
@@ -437,7 +463,7 @@ PGAS_TEST(sme2_candidates_roundtrip_json_source_and_lift) {
     ScheduleTree parsed = ScheduleTree::parse_json(sme_cand->to_json());
     PGAS_CHECK(parsed.structural_hash() == sme_cand->structural_hash());
     const FuncScheduleSpec *pos = parsed.find_func(out_s.name());
-    PGAS_CHECK(pos != nullptr && !pos->stages.empty() && !pos->stages[0].sme_streaming_var.empty());
+    PGAS_CHECK(pos != nullptr && !pos->stages.empty() && !pos->stages[0].sme_streaming_var().empty());
     bool saw_16_lanes = false;
     for (const SplitDirective &sp : pos->stages[0].splits) {
         if (sp.factor == 16) {
@@ -457,12 +483,12 @@ PGAS_TEST(sme2_candidates_roundtrip_json_source_and_lift) {
     const ScheduleTree lifted = ScheduleTree::lift_from_pipeline(fg);
     const FuncScheduleSpec *los = lifted.find_func(out_s.name());
     PGAS_CHECK(los != nullptr && !los->stages.empty() &&
-               los->stages[0].sme_streaming_var == pos->stages[0].sme_streaming_var);
+               los->stages[0].sme_streaming_var() == pos->stages[0].sme_streaming_var());
 
     // Verify `Legality` strips `sme_streaming_var` when target lacks `Target::SME2`.
     ScheduleTree non_sme = parsed;
     legalize_schedule(non_sme, fg, nullptr, arm_neon, m5_hw, TuningConfig{});
-    PGAS_CHECK(non_sme.find_func(out_s.name())->stages[0].sme_streaming_var.empty());
+    PGAS_CHECK(non_sme.find_func(out_s.name())->stages[0].sme_streaming_var().empty());
     return true;
 }
 

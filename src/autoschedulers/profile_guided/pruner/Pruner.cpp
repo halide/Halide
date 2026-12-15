@@ -324,7 +324,7 @@ DiversitySignature compute_diversity_signature(const ScheduleTree &candidate,
             if (st.use_atomic) {
                 summary.has_atomic = true;
             }
-            if (!st.sme_streaming_var.empty()) {
+            if (!st.sme_streaming_var().empty()) {
                 summary.has_sme_streaming = true;
             }
             for (const auto &lb : st.bindings) {
