@@ -273,4 +273,55 @@ PGAS_TEST(transpose_roofline_taps_and_chunked_chain_l2_budget) {
     return true;
 }
 
+PGAS_TEST(gpu_combined_kernel_blockdim_and_separate_root_stages) {
+    const Target cuda_t("x86-64-linux-cuda-cuda_capability_80");
+    const HardwareProfile gpu_hw = HardwareProfile::probe_for_target(cuda_t, false);
+    const TuningConfig tuning;
+
+    Var x("x"), y("y");
+    ImageParam in(Float(32), 2, "kb_in");
+    in.set_estimates({{0, 256}, {0, 256}});
+    Func prod("kb_prod"), out("kb_out");
+    prod(x, y) = in(clamp(x, 0, 255), clamp(y, 0, 255)) * 2.0f;
+    out(x, y) = prod(x, y) + prod(x, clamp(y + 40, 0, 255));
+    out.set_estimates({{0, 256}, {0, 256}});
+    Pipeline pipe(out);
+    FuncGraphInfo dag = analyze_func_graph(pipe, cuda_t, gpu_hw);
+
+    ScheduleTree cand = safe_root_schedule(dag, cuda_t, gpu_hw);
+    FuncScheduleSpec *os = cand.find_func(out.name());
+    FuncScheduleSpec *ps = cand.find_func(prod.name());
+    PGAS_CHECK(os != nullptr && ps != nullptr);
+
+    // Host (32x8 = 256 threads) + nested GPUShared (16x48 = 768 threads): each stage individually
+    // <= 1024, but Halide's combined kernel blockDim is (max(32,16) x max(8,48) = 32x48 = 1536 > 1024).
+    StageScheduleSpec ost;
+    ost.stage_index = 0;
+    ost.splits = {{"x", "pg_bx", "pg_tx", 32, TailStrategy::GuardWithIf, false},
+                  {"y", "pg_by", "pg_ty", 8, TailStrategy::GuardWithIf, false}};
+    ost.reorder_vars = {"pg_tx", "pg_ty", "pg_bx", "pg_by"};
+    ost.bindings = {{"pg_tx", LoopAnnotation::GPUThread, false},
+                    {"pg_ty", LoopAnnotation::GPUThread, false},
+                    {"pg_bx", LoopAnnotation::GPUBlock, false},
+                    {"pg_by", LoopAnnotation::GPUBlock, false}};
+    os->stages = {ost};
+
+    ps->placement = PlacementKind::ComputeAt;
+    ps->compute_at_func = out.name();
+    ps->compute_at_var = "pg_bx";
+    ps->memory_type = MemoryType::GPUShared;
+    StageScheduleSpec pst;
+    pst.stage_index = 0;
+    pst.splits = {{"x", "pg_pxo", "pg_pxi", 16, TailStrategy::GuardWithIf, false},
+                  {"y", "pg_pyo", "pg_pyi", 48, TailStrategy::GuardWithIf, false}};
+    pst.reorder_vars = {"pg_pxo", "pg_pyo", "pg_pxi", "pg_pyi"};
+    pst.bindings = {{"pg_pxi", LoopAnnotation::GPUThread, false},
+                    {"pg_pyi", LoopAnnotation::GPUThread, false}};
+    ps->stages = {pst};
+
+    PruneDecision dec = evaluate_and_prune_subgraph(cand, dag, TraceReport{}, 0, cuda_t, gpu_hw, 0, tuning);
+    PGAS_CHECK(!dec.feasible && dec.reject_kind == RejectKind::GpuThreads);
+    return true;
+}
+
 }  // namespace

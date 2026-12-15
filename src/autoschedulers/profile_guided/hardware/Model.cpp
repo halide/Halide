@@ -615,6 +615,45 @@ int max_live_ssa_unroll(const FuncNode &node,
     return clamp_int(cap, 1, 8);
 }
 
+int compute_cpu_narrow_simd_mult(const FuncNode &node,
+                                 const StageAnalysis *sa,
+                                 int max_acc_regs,
+                                 const GrammarConfig &gtune) {
+    const int elem_bytes = (std::max)(1, widest_output_type(node).bytes());
+    if (!gtune.enable_narrow_simd_widening || node.min_ast_elem_bytes < 1 ||
+        node.min_ast_elem_bytes >= elem_bytes) {
+        return 1;
+    }
+    int cap = (std::min)(gtune.max_vector_multiple, (std::max)(1, max_acc_regs));
+    if (sa != nullptr) {
+        int64_t const_rvar_prod = 1;
+        for (const DimBound &rv : sa->rvars) {
+            if (rv.is_constant && rv.extent_est >= 2 &&
+                rv.extent_est <= gtune.small_rvar_unroll_product_cap) {
+                const_rvar_prod = (std::min<int64_t>)(
+                    gtune.small_rvar_unroll_product_cap + 1,
+                    const_rvar_prod * rv.extent_est);
+            }
+        }
+        const bool heavy_unrolled_rvar =
+            sa->has_pure_invariant_rvar_control || sa->rvar_mux_branch_factor >= 2 ||
+            (const_rvar_prod > gtune.max_register_tile_dim &&
+             const_rvar_prod <= gtune.small_rvar_unroll_product_cap);
+        if (heavy_unrolled_rvar) {
+            // Each widened vector promoted to 32-bit intermediate arithmetic consumes
+            // `promo_regs = max(1, 4 / elem_bytes)` vector registers per live SSA value.
+            // Keep at least `tuple_elems + 3` promoted SSA values (accumulator, inputs, and
+            // blend/predicate) within `max_acc_regs` so 16-reg AVX2 avoids spilling while
+            // 32-reg NEON/AVX-512 retains full widening.
+            const int promo_regs = (std::max)(1, 4 / elem_bytes);
+            const int min_live_values = (std::max)(4, node.num_tuple_elements + 3);
+            const int reg_budget_mult = (std::max)(1, max_acc_regs / (min_live_values * promo_regs));
+            cap = (std::min)(cap, reg_budget_mult);
+        }
+    }
+    return clamp_int(elem_bytes / node.min_ast_elem_bytes, 1, cap);
+}
+
 int compute_gpu_vector_load_lanes(const FuncNode &node,
                                   const Target &target,
                                   const HardwareProfile &hw,

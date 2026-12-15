@@ -475,6 +475,7 @@ struct CPUReductionPureSplits {
 CPUReductionPureSplits split_cpu_reduction_pure_axes(StageScheduleSpec &st,
                                                      const FuncNode &node,
                                                      const StageDimsInfo &dims,
+                                                     const StageAnalysis *sa,
                                                      const CPUReductionAxes &ax,
                                                      bool is_root,
                                                      bool expose_outer_rvar,
@@ -485,12 +486,7 @@ CPUReductionPureSplits split_cpu_reduction_pure_axes(StageScheduleSpec &st,
                                                      std::set<std::string> &used_vars) {
     CPUReductionPureSplits ps;
     const DimBound &dx = dims.pure_dims[ax.vec_dim_idx];
-    const int elem_bytes = (std::max)(1, widest_output_type(node).bytes());
-    const int narrow_mult =
-        (gtune.enable_narrow_simd_widening && node.min_ast_elem_bytes >= 1 &&
-         node.min_ast_elem_bytes < elem_bytes) ?
-            clamp_int(elem_bytes / node.min_ast_elem_bytes, 1, (std::min)(gtune.max_vector_multiple, max_acc_regs)) :
-            1;
+    const int narrow_mult = compute_cpu_narrow_simd_mult(node, sa, max_acc_regs, gtune);
     const int req_v_mult = clamp_int((std::max)(cpu_cfg.vec_width_mult, narrow_mult), 1, gtune.max_vector_multiple);
     const int base_v = (dx.extent_est >= static_cast<int64_t>(natural_v) * req_v_mult) ?
                            (natural_v * req_v_mult) :
@@ -799,7 +795,7 @@ void apply_cpu_associative_reduction_stage(StageScheduleSpec &st,
 
     const CPUReductionAxes ax = select_cpu_reduction_pure_axes(node, dims, sa, cpu_cfg, gtune, natural_v);
     const CPUReductionPureSplits ps = split_cpu_reduction_pure_axes(
-        st, node, dims, ax, is_root, expose_outer_rvar, natural_v, max_acc_regs, cpu_cfg, gtune, used_vars);
+        st, node, dims, sa, ax, is_root, expose_outer_rvar, natural_v, max_acc_regs, cpu_cfg, gtune, used_vars);
 
     bool commute_x_inside_rvars = false;
     std::vector<std::string> inner_rvar_loops;

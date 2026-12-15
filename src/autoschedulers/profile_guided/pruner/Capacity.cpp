@@ -110,25 +110,68 @@ uint64_t compute_root_inner_l1_bytes(int root_idx,
     return total_l1;
 }
 
+struct KernelThreadDimMax {
+    uint64_t dim[3] = {1ULL, 1ULL, 1ULL};
+    bool has_threads = false;
+    void observe(uint64_t tx, uint64_t ty, uint64_t tz) {
+        has_threads = true;
+        dim[0] = (std::max)(dim[0], (std::max)(uint64_t{1}, tx));
+        dim[1] = (std::max)(dim[1], (std::max)(uint64_t{1}, ty));
+        dim[2] = (std::max)(dim[2], (std::max)(uint64_t{1}, tz));
+    }
+};
+
 // Verifies that every stage of non-inlined GPU Func `node` binds at most `max_threads`
-// threads per threadgroup across `GPUThread` and `GPULane` loops. Writes `*rejection` on failure.
+// threads per threadgroup across `GPUThread` and `GPULane` loops, and updates per-kernel
+// component-wise `(tx, ty, tz)` maximums for Halide's kernel launch `blockDim`.
+// Each stage of a `ComputeRoot` Func launches its own GPU kernel `(host_idx, s)`, whereas nested
+// `ComputeAt` stages share the kernel of the host stage that owns their `compute_at_var`.
+int resolve_host_stage_for_var(const FuncScheduleSpec *host_spec, const std::string &at_var) {
+    if (!host_spec || at_var.empty()) {
+        return 0;
+    }
+    for (size_t s = 0; s < host_spec->stages.size(); ++s) {
+        const StageScheduleSpec &st = host_spec->stages[s];
+        for (const auto &b : st.bindings) {
+            if (b.var == at_var) {
+                return static_cast<int>(s);
+            }
+        }
+        for (const auto &sp : st.splits) {
+            if (sp.outer_var == at_var || sp.inner_var == at_var || sp.old_var == at_var) {
+                return static_cast<int>(s);
+            }
+        }
+        for (const auto &fu : st.fuses) {
+            if (fu.fused_var == at_var || fu.var1 == at_var || fu.var2 == at_var) {
+                return static_cast<int>(s);
+            }
+        }
+    }
+    return 0;
+}
+
 bool check_gpu_func_threadgroup_cap(const FuncNode &node,
                                     const FuncScheduleSpec &spec,
                                     const PerFuncFootprint &fp,
                                     uint64_t max_threads,
+                                    uint64_t max_threads_z,
+                                    int host_kernel,
+                                    int nested_host_stage,
+                                    std::map<std::pair<int, int>, KernelThreadDimMax> &kernel_threads,
                                     Rejection *rejection) {
     for (size_t s = 0; s < spec.stages.size(); ++s) {
         auto var_extents = compute_stage_var_extents(node, spec, s);
         // For nested `ComputeAt` stages, pure loop domains are bounded by the per-block box
         // `fp.req_box` (not full `root_bounds`), so direct 1-wave `gpu_threads(x, y)` bindings
         // reflect the actual tile thread count.
-        if (spec.placement == PlacementKind::ComputeAt && s == 0 && !fp.req_box.empty()) {
+        if (spec.placement == PlacementKind::ComputeAt && !fp.req_box.empty()) {
             std::unordered_map<std::string, uint64_t> box_extents;
             for (size_t d = 0; d < node.root_bounds.size() && d < fp.req_box.size(); ++d) {
                 box_extents[node.root_bounds[d].var] =
                     static_cast<uint64_t>((std::max<int64_t>)(1, fp.req_box[d]));
             }
-            for (const auto &sp : spec.stages[0].splits) {
+            for (const auto &sp : spec.stages[s].splits) {
                 if (sp.is_rvar || sp.factor <= 0) {
                     continue;
                 }
@@ -141,7 +184,7 @@ bool check_gpu_func_threadgroup_cap(const FuncNode &node,
                 box_extents[sp.inner_var] = (std::min)(parent, f);
                 box_extents[sp.outer_var] = ceil_div_u64(parent, f);
             }
-            for (const auto &fu : spec.stages[0].fuses) {
+            for (const auto &fu : spec.stages[s].fuses) {
                 const auto i1 = box_extents.find(fu.var1);
                 const auto i2 = box_extents.find(fu.var2);
                 if (i1 != box_extents.end() && i2 != box_extents.end()) {
@@ -153,6 +196,8 @@ bool check_gpu_func_threadgroup_cap(const FuncNode &node,
             }
         }
         uint64_t threads_product = 1ULL;
+        uint64_t axis_exts[3] = {1ULL, 1ULL, 1ULL};
+        size_t axis_idx = 0;
         bool has_thread_binding = false;
         for (const auto &b : spec.stages[s].bindings) {
             if (b.annotation != LoopAnnotation::GPUThread &&
@@ -169,9 +214,18 @@ bool check_gpu_func_threadgroup_cap(const FuncNode &node,
             } else if (b.var.find('y') != std::string::npos) {
                 ext = fp.tile_y;
             }
-            threads_product = saturating_mul_u64(threads_product, (std::max)(uint64_t{1}, ext));
+            const uint64_t safe_ext = (std::max)(uint64_t{1}, ext);
+            if (axis_idx < 3) {
+                axis_exts[axis_idx++] = safe_ext;
+            }
+            threads_product = saturating_mul_u64(threads_product, safe_ext);
         }
-        if (has_thread_binding && threads_product > max_threads) {
+        if (has_thread_binding) {
+            const int kstage =
+                (spec.placement == PlacementKind::ComputeRoot) ? static_cast<int>(s) : nested_host_stage;
+            kernel_threads[{host_kernel, kstage}].observe(axis_exts[0], axis_exts[1], axis_exts[2]);
+        }
+        if (has_thread_binding && (threads_product > max_threads || axis_exts[2] > max_threads_z)) {
             std::ostringstream oss;
             oss << "Rule 1 (GPU threads): Func '" << node.name
                 << "' stage " << s << " requires " << threads_product
@@ -196,11 +250,14 @@ bool evaluate_gpu_shared_working_set(ScheduleTree &candidate,
                                       kDefaultGpuSharedBytes;
     const uint64_t max_threads = static_cast<uint64_t>(
         hw.gpu.max_threads_per_threadgroup > 0 ? hw.gpu.max_threads_per_threadgroup : kDefaultMaxThreadsPerThreadgroup);
+    const uint64_t max_threads_z = static_cast<uint64_t>(
+        hw.gpu.max_threadgroup_dim_z > 0 ? hw.gpu.max_threadgroup_dim_z : 64);
 
     const int total_nodes = static_cast<int>(dag.nodes.size());
     SharedMemoryLivenessArena shared_arena;
     shared_arena.reset(static_cast<size_t>((std::max)(1, total_nodes)), shared_limit);
     std::set<int> touched_kernels;
+    std::map<std::pair<int, int>, KernelThreadDimMax> kernel_threads;
 
     auto block_step_in_kernel = [&](int c_idx, int kernel_idx) -> int {
         return compute_gpu_shared_death_step(dag, candidate, kernel_idx, c_idx, {{c_idx, 0}});
@@ -213,9 +270,20 @@ bool evaluate_gpu_shared_working_set(ScheduleTree &candidate,
             continue;
         }
         const PerFuncFootprint &fp = plan.by_func.at(f_idx);
+        const int host_kernel = std::clamp(fp.root_host_idx, 0, (std::max)(0, total_nodes - 1));
+        const FuncScheduleSpec *host_spec =
+            (host_kernel >= 0 && static_cast<size_t>(host_kernel) < dag.nodes.size()) ?
+                find_spec(candidate, dag.nodes[static_cast<size_t>(host_kernel)]) :
+                nullptr;
+        const int nested_host_stage =
+            (spec->placement == PlacementKind::ComputeRoot) ?
+                0 :
+                resolve_host_stage_for_var(host_spec, spec->compute_at_var);
 
         if (spec->placement != PlacementKind::ComputeInline &&
-            !check_gpu_func_threadgroup_cap(node, *spec, fp, max_threads, rejection)) {
+            !check_gpu_func_threadgroup_cap(node, *spec, fp, max_threads, max_threads_z,
+                                            host_kernel, nested_host_stage,
+                                            kernel_threads, rejection)) {
             return false;
         }
 
@@ -243,6 +311,17 @@ bool evaluate_gpu_shared_working_set(ScheduleTree &candidate,
                 const int eff_kernel = std::clamp(cons_kernel, 0, (std::max)(0, total_nodes - 1));
                 shared_arena.reserve(eff_kernel, birth, death, vn.est_bytes);
                 touched_kernels.insert(eff_kernel);
+                if (vn.bx > 0) {
+                    const FuncScheduleSpec *k_spec =
+                        (eff_kernel >= 0 && static_cast<size_t>(eff_kernel) < dag.nodes.size()) ?
+                            find_spec(candidate, dag.nodes[static_cast<size_t>(eff_kernel)]) :
+                            nullptr;
+                    const int wstage = resolve_host_stage_for_var(k_spec, vn.compute_at_var);
+                    const uint64_t wy = (node.root_bounds.size() >= 2 && vn.by > 0) ?
+                                            static_cast<uint64_t>(vn.by) :
+                                            1ULL;
+                    kernel_threads[{eff_kernel, wstage}].observe(static_cast<uint64_t>(vn.bx), wy, 1ULL);
+                }
             }
         }
 
@@ -265,6 +344,29 @@ bool evaluate_gpu_shared_working_set(ScheduleTree &candidate,
                 compute_root_inner_l1_bytes(f_idx, fp.tile_x, fp.tile_y, candidate, dag, sg, plan);
         } else {
             spec->est_l1_bytes = fp.active_l1_bytes;
+        }
+    }
+
+    for (const auto &[kernel_key, kmax] : kernel_threads) {
+        if (!kmax.has_threads) {
+            continue;
+        }
+        const int kernel_idx = kernel_key.first;
+        const uint64_t launch_threads =
+            saturating_mul_u64(saturating_mul_u64(kmax.dim[0], kmax.dim[1]), kmax.dim[2]);
+        if (launch_threads > max_threads || kmax.dim[2] > max_threads_z) {
+            const std::string kname =
+                (kernel_idx >= 0 && static_cast<size_t>(kernel_idx) < dag.nodes.size()) ?
+                    dag.nodes[kernel_idx].name :
+                    "subgraph";
+            std::ostringstream oss;
+            oss << "Rule 1 (GPU threads): kernel '" << kname
+                << "' stage " << kernel_key.second << " combined blockDim ("
+                << kmax.dim[0] << "x" << kmax.dim[1] << "x" << kmax.dim[2]
+                << " = " << launch_threads << ") > max_threads_per_threadgroup ("
+                << max_threads << ")";
+            *rejection = {RejectKind::GpuThreads, oss.str()};
+            return false;
         }
     }
 

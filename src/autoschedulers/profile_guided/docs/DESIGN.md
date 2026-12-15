@@ -305,7 +305,11 @@ ______________________________________________________________________
      pure `Func` stand-ins (supporting `Tuple` outputs and `.in(consumer)`
      staging) while preserving exact full-DAG `root_bounds` on subgraph outputs
      so LLVM / device codegen compiles only the local $2\\text{--}6$ `Func`s of
-     $G_m$.
+     $G_m$. `screen_isolated_subgraphs` also tracks an online compile-rate
+     estimate (`observed_sec_per_func`) from completed/timed-out batches so
+     slow-compile hosts abort doomed isolated batches early and reserve enough
+     wall-clock headroom (and lean top-2 graft batches) for whole-pipeline
+     measurement.
 - **Justification**: Structural cuts decouple independent sub-pipelines from
   $O(V^M)$ to $O(V)$ runs, standalone fallback prevents heavy stages from
   starving lightweight downstream stages of profiler ticks, and synthetic
@@ -855,6 +859,7 @@ ______________________________________________________________________
     "compute_units": 16,
     "warp_or_simdgroup_width": 32,
     "max_threads_per_threadgroup": 1024,
+    "max_threadgroup_dim_z": 64,
     "threadgroup_memory_bytes": 32768,
     "max_registers_per_thread": 255,
     "max_vector_load_bytes": 16,
@@ -1553,6 +1558,34 @@ simplicity and readability rules:
   JSON reader, SHA-256 hasher, and ~80-line Lawson–Hanson NNLS solver) compact,
   dependency-free, and unit-tested in isolation.
 
+### Cross-Architecture Non-Regression Principles
+
+Because PGAS targets heterogeneous CPUs (16-reg 256-bit AVX2, 32-reg 128-bit
+NEON + SME2, 32-reg 512-bit AVX-512) and GPUs (CUDA, Metal, Vulkan, D3D12,
+OpenCL, WebGPU) simultaneously, optimizations must avoid tuning one chip at the
+expense of another:
+
+1. **Derive Limits from Shared `HardwareModel` Physics**: Express register
+   widening (`compute_cpu_narrow_simd_mult`), cross-thread staging reuse, and
+   L2-vs.-DRAM placement invariants as physical equations over
+   `HardwareProfile`/`MemoryHierarchy` rather than ad-hoc target thresholds.
+2. **Keep `TuningConfig` Algorithm-Only; Put Chip Limits in `HardwareProfile`**:
+   Never tune `configs/default_config.json` for a single machine. Hardware
+   capabilities and limits (such as `GPUInfo::max_vector_lanes`,
+   `GPUInfo::max_threadgroup_dim_z`, and probed bandwidth/launch rates) belong
+   on `HardwareProfile` and checked-in `targets/*.json` profiles
+   (`apple_m5_max*.json`, `amd_ryzen9_5950x.json`, `nvidia_rtx3070ti_cuda.json`).
+3. **Adapt Search Budgets from Live Compile Rates**: Use online
+   `observed_sec_per_func` measurements (`search/Search.cpp`) to abort doomed
+   isolated batches and protect whole-pipeline grafts on slow-compile hosts
+   (Windows LLVM / CUDA `ptxas`) without altering fast-compiling hosts.
+4. **Additive-Only Variants + 5-Target Golden Gate**: Propose new schedule
+   strategies as additive sibling candidates (e.g. warp-aligned alongside
+   halo-shrunk GPU chain staging) rather than mutating an existing winning seed
+   in place, and verify all 5 fixed-target golden suites (`arm64_osx_sme2`,
+   `arm64_osx_metal`, `x86_64_linux_avx2`, `x86_64_linux_spr`, `cuda_sm80`) for
+   zero unintended cross-target diffs before benchmarking.
+
 ### Implementation Milestones
 
 The original milestone plan, kept for context; file and stage names are those of
@@ -1664,6 +1697,34 @@ topology, and LLVM/driver codegen of the active target machine.
 | **Throughput vs. Learned Autoschedulers** | $\\text{GeoMean} \\ge \\mathbf{1.10\\times}$ over `Adams2019` (CPU) and `Anderson2021` (GPU) out-of-the-box weights, with zero training data.                                                          | $\\text{GeoMean} \\ge \\mathbf{1.25\\times}$ over `Adams2019` / `Anderson2021`, eliminating catastrophic outlier regressions on unseen motifs (`hist`, `iir_blur`, `bgu`).                                                                                                                                               |
 | **Memory Footprint**                      | Peak heap + device memory $\\le \\mathbf{1.5\\times}$ handwritten schedule (and strictly $\\le$ `memory_limit` when specified); zero per-tile `halide_malloc`s inside parallel loops.                  | Peak memory $\\le \\mathbf{1.0\\times}$ handwritten schedule via `store_at` + `hoist_storage` + `fold_storage` and `MemoryType::Stack`.                                                                                                                                                                                  |
 | **Tuning & Cache Latency**                | Cold-cache tuning adheres to `budget_sec` ($\\le 60;\\text{s}$ default, valid schedule guaranteed at `budget_sec=5`); warm-cache hit $< \\mathbf{5;\\text{ms}}$.                                       | Cold-cache convergence in $\\le \\mathbf{20;\\text{s}}$ for 10–30 stage pipelines and $\\le \\mathbf{60;\\text{s}}$ for 100+ stage DAGs (`resnet_50`); warm-cache hit $< \\mathbf{2;\\text{ms}}$.                                                                                                                        |
+
+### 6.4 Verified Platform Benchmark Snapshot
+
+Current full 17-app corpus results (`scripts/eval_apps.py`, `interface_facts=off`,
+4 balanced ABBA rounds; full per-app scorecards and diagnostics live in
+[`PROGRESS.md`](PROGRESS.md) §1.1 and §5.35–§5.39):
+
+| Platform                          | Budget | PGAS Completion | GeoMean vs. Handwritten | Win / Tie | Worst-Case Tail | Wave 15 → Wave 16 | Source |
+| :-------------------------------- | -----: | --------------: | ----------------------: | --------: | --------------: | ----------------: | :----- |
+| **Apple M5 Max CPU** (ARM64/SME2) |   25 s |           17/17 |              **1.186x** |      9/17 |          0.914x |         unchanged | §5.37  |
+| **Apple M5 Max Metal**            |   25 s |           17/17 |              **1.636x** |     12/17 | 0.930x (16 ok)  |         unchanged | §5.35  |
+| **AMD Ryzen 9 5950X CPU** (Win)   |   30 s |           17/17 |              **0.926x** |     10/17 |          0.162x |  `0.849x → 0.926x` | §5.39  |
+| **NVIDIA RTX 3070 Ti CUDA** (Win) |   30 s |           17/17 |              **0.902x** |      5/16 |          0.370x |  `0.882x → 0.902x` | §5.39  |
+
+On Apple Silicon (M5 Max CPU + Metal), PGAS clears the mandatory `>= 1.15x`
+GeoMean and `>= 0.85x` worst-case tail gates across all 33 working-manual
+pipelines (`100%` completion). On Windows x86-64 + CUDA (Wave 16, checked-in
+profiles `targets/amd_ryzen9_5950x.json` and `targets/nvidia_rtx3070ti_cuda.json`),
+PGAS maintains `100%` completion (`34/34`, including CUDA `camera_pipe` where
+handwritten fails with `CUDA_ERROR_INVALID_VALUE`) and reaches **0.926x** CPU
+(**13/17 `>= 0.94x`**, **1.035x** across the 16 non-`nl_means` apps) and
+**0.902x** CUDA after hardware-parametric narrow-SIMD register budgeting
+(`compute_cpu_narrow_simd_mult`), per-kernel-stage combined GPU `blockDim`
+pruning (`max_threadgroup_dim_z`), cross-thread GPU operand reuse gating, and
+online compile-rate budgeting. Closing the remaining Windows gap centers on
+ranking `CoupledRVarCone` for `nl_means` CPU, reducing 30 s `ptxas` compile
+variance on `interpolate`/`stencil_chain` CUDA, and coarsened register
+accumulators on `depthwise_separable_conv` CUDA.
 
 ______________________________________________________________________
 

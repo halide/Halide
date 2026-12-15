@@ -204,6 +204,37 @@ PGAS_TEST(hardware_profile_dram_fields_drive_cost_model) {
     return true;
 }
 
+PGAS_TEST(checked_in_target_profiles_and_narrow_simd_reg_budget) {
+    const std::string tdir = std::string(PGAS_SOURCE_DIR) + "/targets/";
+    const HardwareProfile ryzen = HardwareProfile::load_from_json_file(tdir + "amd_ryzen9_5950x.json");
+    const HardwareProfile rtx = HardwareProfile::load_from_json_file(tdir + "nvidia_rtx3070ti_cuda.json");
+    PGAS_CHECK(ryzen.arch_family == "x86_64" && ryzen.core_topology.effective_threads() == 32);
+    PGAS_CHECK(ryzen.simd.vector_bits == 256 && ryzen.simd.num_vector_registers == 16);
+    PGAS_CHECK(rtx.gpu.present && rtx.gpu.compute_units == 48 && rtx.gpu.max_threadgroup_dim_z == 64);
+
+    // Custom `max_threadgroup_dim_z` round-trips through JSON.
+    HardwareProfile rtx_custom = rtx;
+    rtx_custom.gpu.max_threadgroup_dim_z = 32;
+    PGAS_CHECK(HardwareProfile::parse_json(rtx_custom.to_json()).gpu.max_threadgroup_dim_z == 32);
+
+    // Physical register-budget narrow-SIMD widening: 32-reg NEON widens uint16 mux-RVar
+    // reductions 2x (`max_acc_regs = 24`), whereas 16-reg AVX2 stays 1x (`max_acc_regs = 12`).
+    // Non-unrolled narrow contractions still widen on 16-reg AVX2.
+    FuncNode fn;
+    fn.output_types = {UInt(16)};
+    fn.min_ast_elem_bytes = 1;
+    fn.num_tuple_elements = 1;
+    StageAnalysis mux_sa;
+    mux_sa.has_pure_invariant_rvar_control = true;
+    mux_sa.rvar_mux_branch_factor = 4;
+    StageAnalysis plain_sa;
+    const GrammarConfig gtune;
+    PGAS_CHECK(compute_cpu_narrow_simd_mult(fn, &mux_sa, /*max_acc_regs=*/24, gtune) == 2);
+    PGAS_CHECK(compute_cpu_narrow_simd_mult(fn, &mux_sa, /*max_acc_regs=*/12, gtune) == 1);
+    PGAS_CHECK(compute_cpu_narrow_simd_mult(fn, &plain_sa, /*max_acc_regs=*/12, gtune) == 2);
+    return true;
+}
+
 // Measures the host, so it runs separately from the other tests (see main.cpp).
 PGAS_HOST_PERF_TEST(host_dram_bandwidth_probe) {
     const Target host_t = get_host_target();

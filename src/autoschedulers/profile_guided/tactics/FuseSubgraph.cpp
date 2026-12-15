@@ -785,6 +785,30 @@ bool sweep_subgraph_lattice(const TacticalContext &ctx,
                             }
                         }
                     }
+                    // When a multi-stage producer has no vertical stencil overlap (`sy <= 1`, e.g.
+                    // 1D horizontal blur or per-row accumulator `sum`/`sum$2` in `nl_means`) and
+                    // its full tile height exceeds L2, compute directly at `inner_var` (1 row) so
+                    // it stays on-chip instead of falling back to an SLC-spilling `ComputeRoot`.
+                    if (sy <= 1 && read_sites.size() == 1 && !any_outgoing_edge_has_gather(ctx.dag, node) &&
+                        active_l2[static_cast<size_t>(common_host)] + eff_ring_bytes > l2_budget) {
+                        if (const auto rfp = compute_loop_footprint(hnode, ctx.trace, hspec.stages[0], inner_var)) {
+                            const std::vector<int64_t> rbox =
+                                compute_exact_producer_box_extents(ctx.dag, node, hnode, rfp->pure_box);
+                            const uint64_t rbytes = compute_box_bytes(node, rbox);
+                            if (rbytes > 0 && rbytes < eff_ring_bytes &&
+                                active_l2[static_cast<size_t>(common_host)] + rbytes <= l2_budget) {
+                                const MemoryType rmem = (rbytes <= stack_budget) ? MemoryType::Stack : MemoryType::Auto;
+                                if (attach_compute_at(cand, ctx.dag, idx, hnode.name, inner_var,
+                                                      rmem, /*hoist_storage=*/false)) {
+                                    retile_attached(cand.funcs[static_cast<size_t>(idx)], node, ctx,
+                                                    DominanceLatticeLevel::SlidingRing, &rbox);
+                                    active_l2[static_cast<size_t>(common_host)] += rbytes;
+                                    changed = true;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
                 }
                 if (active_l2[static_cast<size_t>(common_host)] + eff_ring_bytes <= l2_budget &&
                     attach_sliding_ring(cand, ctx.dag, idx, hnode.name, outer_var, inner_var,
@@ -811,6 +835,74 @@ bool sweep_subgraph_lattice(const TacticalContext &ctx,
                                 DominanceLatticeLevel::OuterTileComputeAt, &pbox);
                 active_l2[static_cast<size_t>(common_host)] += pbox_bytes;
                 changed = true;
+            } else if (read_sites.size() == 1 &&
+                       !any_outgoing_edge_has_gather(ctx.dag, node) &&
+                       max_outgoing_stencil_span(ctx.dag, node, 1) <= 1 &&
+                       !any_stage(node, [](const StageAnalysis &sa) {
+                           return sa.has_scatter_store || sa.has_sequential_self_dep;
+                       })) {
+                // Full tile height exceeds per-core L2, but this producer has no vertical halo:
+                // attach per-row inside its sole realized consumer's `y` loop (or at `hnode.inner_var`
+                // when consumed directly by the host) so small-L2 CPUs keep it on-chip rather than
+                // spilling a full-image `ComputeRoot` buffer to DRAM.
+                const int sole_cidx = read_sites[0].first;
+                const FuncNode *target_anc = &hnode;
+                const FuncScheduleSpec *target_spec = &hspec;
+                std::string target_var = inner_var;
+                if (sole_cidx >= 0 && sole_cidx != common_host &&
+                    static_cast<size_t>(sole_cidx) < ctx.dag.nodes.size()) {
+                    const FuncNode &cn = ctx.dag.nodes[static_cast<size_t>(sole_cidx)];
+                    const FuncScheduleSpec &cs = cand.funcs[static_cast<size_t>(sole_cidx)];
+                    if ((cs.placement == PlacementKind::ComputeAt ||
+                         cs.placement == PlacementKind::StoreAtComputeAt) &&
+                        !cs.stages.empty() && cn.root_bounds.size() >= 2) {
+                        const std::string &cy_var = cn.root_bounds[1].var;
+                        const SimulatedStage csim = simulate_stage_loops(cn, ctx.trace, cs.stages[0]);
+                        bool has_cy = false;
+                        if (csim.valid) {
+                            for (const SimulatedLoop &sl : csim.inner_to_outer) {
+                                if (!sl.is_rvar && sl.var == cy_var &&
+                                    sl.annotation == LoopAnnotation::Serial) {
+                                    has_cy = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (has_cy) {
+                            target_anc = &cn;
+                            target_spec = &cs;
+                            target_var = cy_var;
+                        }
+                    }
+                }
+                if (!target_var.empty()) {
+                    if (const auto rfp = compute_loop_footprint(*target_anc, ctx.trace, target_spec->stages[0], target_var)) {
+                        std::vector<int64_t> anc_box = rfp->pure_box;
+                        // Constrain `anc_box` by the consumer's tile box on outer dims (e.g. `x`).
+                        if (target_anc != &hnode && !box_of[static_cast<size_t>(target_anc->topo_index)].empty()) {
+                            const auto &cb = box_of[static_cast<size_t>(target_anc->topo_index)];
+                            for (size_t d = 0; d < anc_box.size() && d < cb.size(); ++d) {
+                                anc_box[d] = (std::min)(anc_box[d], cb[d]);
+                            }
+                        }
+                        const std::vector<int64_t> rbox =
+                            compute_exact_producer_box_extents(ctx.dag, node, *target_anc, anc_box);
+                        const uint64_t rbytes = compute_box_bytes(node, rbox);
+                        const bool truly_single_row = (rbox.size() < 2 || rbox[1] <= 1);
+                        if (truly_single_row && rbytes > 0 && rbytes < pbox_bytes &&
+                            active_l2[static_cast<size_t>(common_host)] + rbytes <= l2_budget) {
+                            const MemoryType rmem = (rbytes <= stack_budget) ? MemoryType::Stack : MemoryType::Auto;
+                            if (attach_compute_at(cand, ctx.dag, idx, target_anc->name, target_var,
+                                                  rmem, /*hoist_storage=*/false)) {
+                                retile_attached(cand.funcs[static_cast<size_t>(idx)], node, ctx,
+                                                DominanceLatticeLevel::OuterTileComputeAt, &rbox);
+                                box_of[static_cast<size_t>(idx)] = rbox;
+                                active_l2[static_cast<size_t>(common_host)] += rbytes;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
             }
         }
     }

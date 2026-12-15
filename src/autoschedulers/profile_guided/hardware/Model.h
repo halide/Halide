@@ -18,6 +18,7 @@ namespace Autoscheduler {
 namespace ProfileGuided {
 
 struct FuncNode;
+struct StageAnalysis;
 
 enum class ExecutionScope : uint8_t {
     Thread = 0,
@@ -193,6 +194,14 @@ int max_live_ssa_unroll(const FuncNode &node,
                         const HardwareProfile &hw,
                         bool is_gpu,
                         double reg_utilization_cap = 0.75);
+
+// Physical register-budget narrow-SIMD widening multiplier for CPU stages: widens narrow
+// intermediate types (`min_ast_elem_bytes < elem_bytes`) up to `max_vector_multiple` while
+// keeping promoted live SSA values within `max_acc_regs` on heavily unrolled RVar updates.
+int compute_cpu_narrow_simd_mult(const FuncNode &node,
+                                 const StageAnalysis *sa,
+                                 int max_acc_regs,
+                                 const GrammarConfig &gtune);
 
 // Hardware-parametric coalesced GPU vector-load lanes.
 int compute_gpu_vector_load_lanes(const FuncNode &node,

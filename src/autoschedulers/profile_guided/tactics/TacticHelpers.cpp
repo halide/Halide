@@ -520,9 +520,16 @@ StagingSpec build_edge_staging_spec(const TacticalContext &ctx,
         adapt_gpu_shared_in_threads(
             pnode, ctx.target, ctx.hw_model.raw_profile, e0, hbx, hby,
             wrap.bx, wrap.by, wrap.vec_lanes);
-        wrap.align_modulus = compute_coprime_stride_modulus(
+        const int raw_align = compute_coprime_stride_modulus(
             pnode, pbox, /*is_gpu_shared=*/true, wrap.vec_lanes,
             ctx.hw_model.raw_profile, ctx.tuning.grammar);
+        // Preserve coprime bank-conflict padding on vectorized matrix/async operand panels, but
+        // avoid non-power-of-two `align_storage` on scalar stencil wrappers (which lowers to
+        // runtime 32-bit integer divisions on symbolic GPU block offsets).
+        wrap.align_modulus =
+            (wrap.vec_lanes >= 2 || (raw_align > 1 && (raw_align & (raw_align - 1)) == 0)) ?
+                raw_align :
+                0;
         if (ctx.tuning.grammar.enable_gpu_shared_async &&
             !ctx.hw_model.caps.async_copy_units.empty()) {
             GPUCandidateConfig ag;

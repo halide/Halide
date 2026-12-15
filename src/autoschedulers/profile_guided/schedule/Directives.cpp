@@ -254,18 +254,23 @@ void TargetDirectiveRegistry::apply_func_directives(Func &f,
                                                     const FuncScheduleSpec &spec,
                                                     bool is_output,
                                                     const Target &target) const {
-    if (spec.gpu_max_registers > 0) {
-        if (const TargetDirectiveHandler *h = find(TargetDirectiveKind::CUDAMaxRegisters)) {
-            if (h->apply_func) {
-                h->apply_func(f, TargetDirective{TargetDirectiveKind::CUDAMaxRegisters, "", spec.gpu_max_registers},
-                              is_output, target);
-            }
-        }
-    }
+    int eff_max_regs = spec.gpu_max_registers;
     for (const TargetDirective &td : spec.target_directives) {
+        if (td.kind == TargetDirectiveKind::CUDAMaxRegisters && td.int_value > 0) {
+            eff_max_regs = td.int_value;
+            continue;
+        }
         if (const TargetDirectiveHandler *h = find(td.kind)) {
             if (h->apply_func) {
                 h->apply_func(f, td, is_output, target);
+            }
+        }
+    }
+    if (eff_max_regs > 0) {
+        if (const TargetDirectiveHandler *h = find(TargetDirectiveKind::CUDAMaxRegisters)) {
+            if (h->apply_func) {
+                h->apply_func(f, TargetDirective{TargetDirectiveKind::CUDAMaxRegisters, "", eff_max_regs},
+                              is_output, target);
             }
         }
     }
@@ -302,18 +307,23 @@ void TargetDirectiveRegistry::apply_stage_directives(Stage &stage,
 void TargetDirectiveRegistry::emit_func_directives_cpp(const FuncScheduleSpec &spec,
                                                        const FuncDirectiveEmitContext &ctx,
                                                        std::vector<std::string> &chain_out) const {
-    if (spec.gpu_max_registers > 0) {
-        if (const TargetDirectiveHandler *h = find(TargetDirectiveKind::CUDAMaxRegisters)) {
-            if (h->emit_func_cpp) {
-                h->emit_func_cpp(TargetDirective{TargetDirectiveKind::CUDAMaxRegisters, "", spec.gpu_max_registers},
-                                 ctx, chain_out);
-            }
-        }
-    }
+    int eff_max_regs = spec.gpu_max_registers;
     for (const TargetDirective &td : spec.target_directives) {
+        if (td.kind == TargetDirectiveKind::CUDAMaxRegisters && td.int_value > 0) {
+            eff_max_regs = td.int_value;
+            continue;
+        }
         if (const TargetDirectiveHandler *h = find(td.kind)) {
             if (h->emit_func_cpp) {
                 h->emit_func_cpp(td, ctx, chain_out);
+            }
+        }
+    }
+    if (eff_max_regs > 0) {
+        if (const TargetDirectiveHandler *h = find(TargetDirectiveKind::CUDAMaxRegisters)) {
+            if (h->emit_func_cpp) {
+                h->emit_func_cpp(TargetDirective{TargetDirectiveKind::CUDAMaxRegisters, "", eff_max_regs},
+                                 ctx, chain_out);
             }
         }
     }

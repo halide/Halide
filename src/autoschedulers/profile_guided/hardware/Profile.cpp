@@ -1621,6 +1621,7 @@ void parse_gpu_info_json(const std::map<std::string, JsonValue> &gpu, GPUInfo *o
     json_read_int(gpu, "gpu", "compute_units", 0, &out->compute_units, kLabel);
     json_read_int(gpu, "gpu", "warp_or_simdgroup_width", 1, &out->warp_or_simdgroup_width, kLabel);
     json_read_int(gpu, "gpu", "max_threads_per_threadgroup", 1, &out->max_threads_per_threadgroup, kLabel);
+    json_read_int(gpu, "gpu", "max_threadgroup_dim_z", 1, &out->max_threadgroup_dim_z, kLabel);
     json_read_uint64(gpu, "gpu", "threadgroup_memory_bytes", 0, &out->threadgroup_memory_bytes, kLabel);
     json_read_int(gpu, "gpu", "max_registers_per_thread", 1, &out->max_registers_per_thread, kLabel);
     json_read_int(gpu, "gpu", "max_vector_load_bytes", 1, &out->max_vector_load_bytes, kLabel);
@@ -1781,6 +1782,9 @@ std::string HardwareProfile::to_json() const {
         .field("max_vector_lanes", gpu.max_vector_lanes)
         .field("shared_memory_banks", gpu.shared_memory_banks)
         .field("shared_bank_width_bytes", gpu.shared_bank_width_bytes);
+    if (gpu.max_threadgroup_dim_z > 0 && gpu.max_threadgroup_dim_z != 64) {
+        w.field("max_threadgroup_dim_z", gpu.max_threadgroup_dim_z);
+    }
     if (gpu.unified_memory) {
         w.field("unified_memory", true);
     }

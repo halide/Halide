@@ -125,6 +125,8 @@ cross-compiling to it or for `strict_determinism=1`:
 | :------------------------------------------------------------------- | :----------------------------------------------------------------------------------------------------------- |
 | [`targets/apple_m5_max.json`](targets/apple_m5_max.json)             | Apple M5 Max CPU (6 Super + 12 Performance cores, 128-bit NEON + `arm_dot_prod` + 512-bit `SME2`, 48 MB SLC) |
 | [`targets/apple_m5_max_metal.json`](targets/apple_m5_max_metal.json) | Apple M5 Max GPU (`target=...-metal`, 40 GPU cores, 32 KB threadgroup memory, `simdgroup_matrix` + atomics)  |
+| [`targets/amd_ryzen9_5950x.json`](targets/amd_ryzen9_5950x.json)     | AMD Ryzen 9 5950X CPU (16C/32T Zen 3, 256-bit AVX2/FMA/F16C, 32 KB L1D, 512 KB L2/core, 64 MB L3)            |
+| [`targets/nvidia_rtx3070ti_cuda.json`](targets/nvidia_rtx3070ti_cuda.json) | NVIDIA GeForce RTX 3070 Ti GPU (`target=...-cuda-cuda_capability_80`, 48 SMs, 48 KB shared, `cp.async` + WMMA) |
 
 [`scripts/roofline_probe.cpp`](scripts/roofline_probe.cpp) measures a machine's
 DRAM and cache bandwidth for [`scripts/ceilings.py`](scripts/ceilings.py), and

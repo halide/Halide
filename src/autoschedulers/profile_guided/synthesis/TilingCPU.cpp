@@ -606,19 +606,21 @@ void reorder_and_parallelize_cpu_root(StageScheduleSpec &st,
         return;
     }
 
-    int64_t outermost_tasks = 1;
-    if (y_idx >= 0 && outer_dims.back() == ys.yo_var) {
-        outermost_tasks = (dims.pure_dims[y_idx].extent_est + ys.ty_used - 1) / ys.ty_used;
-    } else if (outer_dims.back() == vs.xo_var && vs.tx_outer_used > 0) {
-        outermost_tasks = (vec_dim.extent_est + vs.tx_outer_used - 1) / vs.tx_outer_used;
-    } else {
+    auto estimate_outer_var_tasks = [&](const std::string &v) -> int64_t {
+        if (y_idx >= 0 && v == ys.yo_var) {
+            return (dims.pure_dims[y_idx].extent_est + ys.ty_used - 1) / ys.ty_used;
+        }
+        if (v == vs.xo_var && vs.tx_outer_used > 0) {
+            return (vec_dim.extent_est + vs.tx_outer_used - 1) / vs.tx_outer_used;
+        }
         for (const DimBound &db : dims.pure_dims) {
-            if (db.var == outer_dims.back()) {
-                outermost_tasks = db.extent_est;
-                break;
+            if (db.var == v) {
+                return (std::max<int64_t>)(1, db.extent_est);
             }
         }
-    }
+        return 1;
+    };
+    const int64_t outermost_tasks = estimate_outer_var_tasks(outer_dims.back());
 
     if ((fuse_xo_yo ||
          (cpu_cfg.fuse_outer_parallel &&
@@ -626,9 +628,24 @@ void reorder_and_parallelize_cpu_root(StageScheduleSpec &st,
         outer_dims.size() >= 2) {
         const std::string &v_inner_par = outer_dims[outer_dims.size() - 2];
         const std::string &v_outer_par = outer_dims[outer_dims.size() - 1];
-        std::string par_var = make_unique_var("pg_par", used_vars);
-        st.fuses.push_back({v_inner_par, v_outer_par, par_var});
-        st.bindings.push_back({par_var, LoopAnnotation::Parallel, false});
+        const int64_t two_dim_tasks = outermost_tasks * estimate_outer_var_tasks(v_inner_par);
+        // When fusing the outermost two dims still leaves fewer tasks than hardware threads
+        // (e.g. `z*c = 24 < 32` SMT threads on `bilateral_grid` `blury`), fuse a third outer
+        // tiled axis (`pg_yo`) so all hardware threads stay busy.
+        if (!fuse_xo_yo && outer_dims.size() >= 3 &&
+            two_dim_tasks < static_cast<int64_t>(eff_threads) &&
+            estimate_outer_var_tasks(outer_dims[outer_dims.size() - 3]) >= 2) {
+            const std::string &v_third_par = outer_dims[outer_dims.size() - 3];
+            std::string par0 = make_unique_var("pg_par", used_vars);
+            std::string par_var = make_unique_var("pg_par", used_vars);
+            st.fuses.push_back({v_inner_par, v_outer_par, par0});
+            st.fuses.push_back({v_third_par, par0, par_var});
+            st.bindings.push_back({par_var, LoopAnnotation::Parallel, false});
+        } else {
+            std::string par_var = make_unique_var("pg_par", used_vars);
+            st.fuses.push_back({v_inner_par, v_outer_par, par_var});
+            st.bindings.push_back({par_var, LoopAnnotation::Parallel, false});
+        }
     } else if (outermost_tasks >= 2) {
         st.bindings.push_back({outer_dims.back(), LoopAnnotation::Parallel, false});
     }

@@ -53,8 +53,10 @@ bool has_transitive_path(const FuncGraphInfo &dag, int src_idx, int dst_idx) {
 }
 
 // Drops every bound in `bounds` on `node` smaller than the region Halide requires for `node`
-// at loop `at_var` of `site` (the union over every `site` stage that owns the loop). Read sites
-// in other Funcs nested inside `site` are not modeled, so their bounds are kept.
+// at loop `at_var` of `site` (the union over every `site` stage that owns the loop). When `node`
+// also has realized read sites in other Funcs nested inside `site`, `required_producer_box_at`
+// cannot bound those indirect reads safely, so drop all `bound_extents` hints rather than risking
+// an under-bounded `AllocationBoundsInference` failure.
 void drop_bounds_not_covering_site(std::vector<BoundExtentSpec> &bounds,
                                    const ScheduleTree &tree,
                                    const FuncGraphInfo &dag,
@@ -66,6 +68,13 @@ void drop_bounds_not_covering_site(std::vector<BoundExtentSpec> &bounds,
     if (site == nullptr || site->topo_index < 0 ||
         site->topo_index >= static_cast<int>(tree.funcs.size())) {
         return;
+    }
+    const auto read_sites = collect_effective_read_sites(dag, tree, node.topo_index);
+    for (const auto &[c_idx, _] : read_sites) {
+        if (c_idx != site->topo_index) {
+            bounds.clear();
+            return;
+        }
     }
     const std::vector<int64_t> required =
         required_producer_box_at(dag, trace, node, *site, tree.funcs[site->topo_index], at_var);
@@ -1234,6 +1243,44 @@ bool sanitize_virtual_node(const DirectiveCheckContext &ctx,
     }
     if (vn.kind == StagingKind::WrapEdge) {
         return sanitize_wrap_edge(ctx, tree, func_idx, eff_anchor, vn);
+    }
+    if (vn.kind == StagingKind::SplitCone) {
+        auto consumer_in_anchor = [&](const FuncNode *cn_node) -> bool {
+            if (!cn_node || cn_node->topo_index == func_idx || is_extern_func(*cn_node)) {
+                return false;
+            }
+            if (tree.funcs[cn_node->topo_index].placement == PlacementKind::ComputeInline) {
+                const auto sites = collect_effective_read_sites(ctx.dag, tree, cn_node->topo_index);
+                if (sites.empty()) {
+                    return false;
+                }
+                for (const auto &[c_idx, _] : sites) {
+                    if (c_idx < 0 || static_cast<size_t>(c_idx) >= ctx.dag.nodes.size()) {
+                        return false;
+                    }
+                    const FuncNode &rn = ctx.dag.nodes[static_cast<size_t>(c_idx)];
+                    if (rn.name != eff_anchor &&
+                        !scope_paths_contain(ctx.stage_scopes[c_idx], [&](const ScopeEntry &se) {
+                            return se.func_name == eff_anchor && se.var_name == vn.compute_at_var;
+                        })) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+            return eff_anchor == cn_node->name ||
+                   scope_paths_contain(ctx.stage_scopes[cn_node->topo_index], [&](const ScopeEntry &se) {
+                       return se.func_name == eff_anchor && se.var_name == vn.compute_at_var;
+                   });
+        };
+        if (vn.consumer_funcs.empty()) {
+            return false;
+        }
+        for (const std::string &cn : vn.consumer_funcs) {
+            if (!consumer_in_anchor(ctx.dag.find_node(cn))) {
+                return false;
+            }
+        }
     }
     return true;
 }

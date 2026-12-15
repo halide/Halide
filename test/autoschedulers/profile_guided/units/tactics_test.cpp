@@ -864,4 +864,72 @@ PGAS_TEST(phase3_transpose_scan_sibling_staging_and_warp_scatter) {
     return true;
 }
 
+PGAS_TEST(gpu_edge_operand_skips_zero_spatial_reuse_and_split_cone_legality) {
+    const Target cuda_t("x86-64-linux-cuda-cuda_capability_80");
+    const HardwareProfile gpu_hw = HardwareProfile::probe_for_target(cuda_t, false);
+    const TuningConfig tuning;
+    const HardwareModel gpu_hm = HardwareModel::from_profile(cuda_t, gpu_hw, tuning);
+    const TacticRegistry &reg = TacticRegistry::default_registry();
+
+    // 1. RGB->luma `in(x, y, 0..2) -> gray` has 1x1 spatial span (zero cross-thread reuse):
+    //    `StageOperand:EdgeOperand` must not stage `in` into `GPUShared`/`GPUSharedAsync`.
+    {
+        Var x("x"), y("y");
+        ImageParam in(Float(32), 3, "rgb_in");
+        in.set_estimates({{0, 256}, {0, 256}, {0, 3}});
+        Func gray("rgb_gray"), out("rgb_out");
+        gray(x, y) = 0.299f * in(x, y, 0) + 0.587f * in(x, y, 1) + 0.114f * in(x, y, 2);
+        out(x, y) = gray(clamp(x - 1, 0, 255), y) + gray(clamp(x + 1, 0, 255), y);
+        out.set_estimates({{0, 256}, {0, 256}});
+        Pipeline pipe(out);
+
+        FuncGraphInfo dag = analyze_func_graph(pipe, cuda_t, gpu_hw);
+        ScheduleTree seed = safe_root_schedule(dag, cuda_t, gpu_hw);
+        const std::vector<ScheduleMove> moves = reg.propose_moves(
+            TacticalContext{dag, nullptr, cuda_t, gpu_hm, tuning}.with_baseline(&seed), seed);
+        for (const ScheduleMove &mv : moves) {
+            if (mv.tactic_name == "StageOperand:EdgeOperand") {
+                PGAS_CHECK(mv.target_func != "rgb_in_im" && mv.target_func != in.name());
+            }
+        }
+    }
+
+    // 2. A `SplitCone` whose consumer is computed outside the clone's `compute_at_var` loop
+    //    must be dropped by `apply_hardware_binding_and_legality`.
+    {
+        const Target cpu_t = fixed_cpu_target();
+        const HardwareProfile cpu_hw = fixed_cpu_hw();
+        Var x("x"), y("y");
+        ImageParam in(Float(32), 2, "sc_leg_in");
+        in.set_estimates({{0, 128}, {0, 128}});
+        Func g("sc_leg_g"), by("sc_leg_by"), out("sc_leg_out");
+        g(x, y) = in(clamp(x, 0, 127), clamp(y, 0, 127)) * 2.0f;
+        by(x, y) = g(x, clamp(y - 1, 0, 127)) + g(x, clamp(y + 1, 0, 127));
+        out(x, y) = g(x, y) - by(x, y);
+        out.set_estimates({{0, 128}, {0, 128}});
+        Pipeline pipe(out);
+
+        FuncGraphInfo dag = analyze_func_graph(pipe, cpu_t, cpu_hw);
+        ScheduleTree tree = safe_root_schedule(dag, cpu_t, cpu_hw);
+        FuncScheduleSpec *gs = tree.find_func(g.name());
+        FuncScheduleSpec *bys = tree.find_func(by.name());
+        FuncScheduleSpec *os = tree.find_func(out.name());
+        PGAS_CHECK(gs && bys && os && !os->stages.empty());
+        // `by` stays at ComputeRoot (outside `out`'s inner loop), while `SplitCone` anchors at `out`.
+        bys->placement = PlacementKind::ComputeRoot;
+        gs->placement = PlacementKind::ComputeInline;
+        gs->stages.clear();
+        StagingSpec bad_clone;
+        bad_clone.kind = StagingKind::SplitCone;
+        bad_clone.consumer_funcs = {by.name()};
+        bad_clone.anchor_func = out.name();
+        bad_clone.compute_at_var = os->stages[0].reorder_vars.back();
+        gs->stagings.push_back(std::move(bad_clone));
+
+        apply_hardware_binding_and_legality(tree, dag, nullptr, cpu_t, cpu_hw);
+        PGAS_CHECK(!has_staging(*gs, StagingKind::SplitCone));
+    }
+    return true;
+}
+
 }  // namespace

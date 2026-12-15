@@ -141,17 +141,27 @@ void propose_edge_operand_staging(const TacticalContext &ctx,
 
         bool has_reuse = false;
         std::set<int> reading_stages;
+        const int64_t min_stencil_span = (std::max<int64_t>)(2, ctx.tuning.tactics.multi_consumer_stencil_min_area);
         for (const EdgeFootprint &ef : cnode->incoming_edges) {
             if (ef.producer_name != pnode.name) {
                 continue;
             }
             reading_stages.insert(ef.consumer_stage);
-            if (ef.call_site_count >= 2 || ef.binds_rvar_to_pure_dim) {
+            const int64_t sx = ef.stencil_span_per_dim.size() >= 1 ? ef.stencil_span_per_dim[0] : 1;
+            const int64_t sy = ef.stencil_span_per_dim.size() >= 2 ? ef.stencil_span_per_dim[1] : 1;
+            const bool has_spatial_reuse = (sx >= 2 || sy >= 2 || ef.is_upsample || ef.is_downsample);
+            if (ef.binds_rvar_to_pure_dim || sx >= min_stencil_span || sy >= min_stencil_span) {
                 has_reuse = true;
-            }
-            for (int64_t sp : ef.stencil_span_per_dim) {
-                if (sp >= 3) {
-                    has_reuse = true;
+            } else if (ef.call_site_count >= 2 && (!is_gpu || has_spatial_reuse)) {
+                // On GPU, disjoint per-pixel channel reads (e.g. `in(x, y, 0..2) -> gray` with
+                // spatial span 1x1) have zero cross-thread reuse; staging them in GPUShared wastes
+                // shared memory + barriers and pins the consumer at ComputeRoot.
+                has_reuse = true;
+            } else if (!is_gpu) {
+                for (int64_t sp : ef.stencil_span_per_dim) {
+                    if (sp >= min_stencil_span) {
+                        has_reuse = true;
+                    }
                 }
             }
         }
@@ -330,11 +340,13 @@ bool emit_rvar_slice_for_loop(const TacticalContext &ctx,
     FuncScheduleSpec *fs = cand.find_func(pnode.name);
     if (fs != nullptr) {
         fs->bound_extents.clear();
-        const std::vector<std::string> p_args = get_pure_storage_args(pnode);
-        for (size_t d = 0; d < p_args.size() && d < pbox.size() && d < pnode.root_bounds.size(); ++d) {
-            if (pbox[d] >= 1 && pbox[d] < pnode.root_bounds[d].extent_est &&
-                pbox[d] <= ctx.tuning.tactics.rvar_slice_max_bound_extent) {
-                fs->bound_extents.push_back(BoundExtentSpec{p_args[d], static_cast<int>(pbox[d])});
+        if (direct_rvar_edge) {
+            const std::vector<std::string> p_args = get_pure_storage_args(pnode);
+            for (size_t d = 0; d < p_args.size() && d < pbox.size() && d < pnode.root_bounds.size(); ++d) {
+                if (pbox[d] >= 1 && pbox[d] < pnode.root_bounds[d].extent_est &&
+                    pbox[d] <= ctx.tuning.tactics.rvar_slice_max_bound_extent) {
+                    fs->bound_extents.push_back(BoundExtentSpec{p_args[d], static_cast<int>(pbox[d])});
+                }
             }
         }
         if (is_gpu) {
@@ -978,6 +990,7 @@ static void emit_gpu_chain_staging_for_shape(const TacticalContext &ctx,
                                              uint64_t cap,
                                              size_t min_edges,
                                              double prio,
+                                             bool shrink_halo_x,
                                              std::vector<ScheduleMove> &out) {
     // Shrink consumer output threads by the stencil halo when it lands on exact warp-aligned
     // shared tile dimensions (`eff_bx * coarsen + halo_x == load_bx * coarsen`), eliminating
@@ -990,7 +1003,7 @@ static void emit_gpu_chain_staging_for_shape(const TacticalContext &ctx,
     }
     int eff_bx = load_bx;
     int eff_by = load_by;
-    if (max_hx > 0 && (max_hx % coarsen) == 0 && (load_bx * coarsen - max_hx) >= coarsen * 2) {
+    if (shrink_halo_x && max_hx > 0 && (max_hx % coarsen) == 0 && (load_bx * coarsen - max_hx) >= coarsen * 2) {
         eff_bx = static_cast<int>((load_bx * coarsen - max_hx) / coarsen);
     }
     if (max_hy > 0 && (max_hy % coarsen) == 0 && (load_by * coarsen - max_hy) >= coarsen * 2) {
@@ -1190,7 +1203,30 @@ static void propose_gpu_chain_shared_staging(const TacticalContext &ctx,
                 continue;
             }
             emit_gpu_chain_staging_for_shape(
-                ctx, base_tree, sg, chain_edges, load_bx, load_by, coarsen, cap, min_edges, prio, out);
+                ctx, base_tree, sg, chain_edges, load_bx, load_by, coarsen, cap, min_edges, prio,
+                /*shrink_halo_x=*/true, out);
+            // When halo-shrunk X threads break full-warp alignment (e.g. 30x6 = 180 threads),
+            // also emit the warp-aligned `(load_bx, eff_by)` sibling so CUDA can choose coalesced
+            // 32-wide warp stores without disturbing Metal's exact power-of-two shared tile.
+            int64_t max_hx = 0;
+            int64_t max_hy = 0;
+            for (const StencilChainEdge &e : chain_edges) {
+                max_hx = (std::max)(max_hx, e.halo_x);
+                max_hy = (std::max)(max_hy, e.halo_y);
+            }
+            const int shrunk_bx =
+                (max_hx > 0 && (max_hx % coarsen) == 0 && (load_bx * coarsen - max_hx) >= coarsen * 2) ?
+                    static_cast<int>((load_bx * coarsen - max_hx) / coarsen) :
+                    load_bx;
+            const int shrunk_by =
+                (max_hy > 0 && (max_hy % coarsen) == 0 && (load_by * coarsen - max_hy) >= coarsen * 2) ?
+                    static_cast<int>((load_by * coarsen - max_hy) / coarsen) :
+                    load_by;
+            if (shrunk_bx != load_bx && ((shrunk_bx * shrunk_by) % warp) != 0) {
+                emit_gpu_chain_staging_for_shape(
+                    ctx, base_tree, sg, chain_edges, load_bx, load_by, coarsen, cap, min_edges, prio,
+                    /*shrink_halo_x=*/false, out);
+            }
         }
     }
 }
