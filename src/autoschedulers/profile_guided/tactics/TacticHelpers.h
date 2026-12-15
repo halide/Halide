@@ -17,6 +17,32 @@ namespace Internal {
 namespace Autoscheduler {
 namespace ProfileGuided {
 
+// Appends a move to `out`. When `rationale` is set, also records a `TacticAttribution` in `cand`
+// on each of `mutated_funcs` (or on `target_func` when there are none).
+void emit_move(std::vector<ScheduleMove> &out,
+               std::string tactic_name,
+               const std::string &target_func,
+               ScheduleTree cand,
+               int subgraph_id,
+               std::set<std::string> mutated_funcs,
+               double delta_ns,
+               std::string rationale = {},
+               uint32_t domains_mask = 0);
+
+// Whether `spec` has a staging node of `kind`.
+inline bool has_staging(const FuncScheduleSpec &spec, StagingKind kind) {
+    return std::any_of(spec.stagings.begin(), spec.stagings.end(),
+                       [&](const StagingSpec &vn) { return vn.kind == kind; });
+}
+
+// Resets `spec` to `ComputeRoot` with no anchors, storage folding, or hoisting.
+inline void clear_placement_anchors(FuncScheduleSpec &spec) {
+    spec.placement = PlacementKind::ComputeRoot;
+    spec.clear_anchors();
+    spec.fold_storage.reset();
+    spec.hoist_storage = false;
+}
+
 template<typename Pred>
 bool any_stage(const FuncNode &node, Pred pred) {
     return std::any_of(node.stages.begin(), node.stages.end(), pred);
@@ -55,12 +81,6 @@ void retile_attached_gpu_shared(FuncScheduleSpec &spec,
                                 const TacticalContext &ctx,
                                 const std::vector<int64_t> &compute_box,
                                 const FuncScheduleSpec *host_spec = nullptr);
-
-// Re-tiles `GPUShared` `ComputeAt` children anchored to a mutated GPU `ComputeRoot` host so
-// their cooperative `(bx, by)` thread counts stay matched to the host's updated block shape.
-void resync_gpu_shared_children(ScheduleTree &tree,
-                                const FuncNode &host_node,
-                                const TacticalContext &ctx);
 
 // Builds a `StagingKind::WrapEdge` staging spec for `pnode` anchored at `anchor_node.at_var`,
 // configuring GPU cooperative load thread shapes, bank-conflict coprime alignment, and `cp.async`
@@ -104,13 +124,6 @@ void set_loop_annotation(StageScheduleSpec &st,
                          bool is_rvar = false);
 
 bool is_fused_source_var(const StageScheduleSpec &st, const std::string &var);
-int min_downstream_split_factor(const StageScheduleSpec &st, const std::string &split_inner_var);
-
-void classify_stage_loop_rvar(const FuncNode &node,
-                              int stage_index,
-                              const std::string &loop_var,
-                              bool &is_rvar_out,
-                              bool &is_sequential_rvar_out);
 
 double estimate_func_alu_per_byte(const FuncNode &node, const FuncProfileMetrics &metrics);
 

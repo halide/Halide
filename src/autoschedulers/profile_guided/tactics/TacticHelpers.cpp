@@ -35,6 +35,35 @@ uint64_t fallback_tier_budget(const TacticsConfig &ttune, MemoryTierId tier) {
 
 }  // namespace
 
+void emit_move(std::vector<ScheduleMove> &out,
+               std::string tactic_name,
+               const std::string &target_func,
+               ScheduleTree cand,
+               int subgraph_id,
+               std::set<std::string> mutated_funcs,
+               double delta_ns,
+               std::string rationale,
+               uint32_t domains_mask) {
+    if (!rationale.empty()) {
+        auto stamp = [&](const std::string &fname) {
+            if (FuncScheduleSpec *fs = cand.find_func(fname)) {
+                record_tactic_attribution(
+                    *fs, TacticAttribution{tactic_name, rationale, domains_mask, -1.0, -1.0});
+            }
+        };
+        if (!mutated_funcs.empty()) {
+            for (const std::string &fn : mutated_funcs) {
+                stamp(fn);
+            }
+        } else if (!target_func.empty()) {
+            stamp(target_func);
+        }
+    }
+    out.push_back(ScheduleMove{std::move(tactic_name), target_func, std::move(cand), delta_ns,
+                               subgraph_id, std::move(mutated_funcs), std::move(rationale),
+                               domains_mask});
+}
+
 uint64_t tier_budget_bytes(const TacticalContext &ctx, MemoryTierId tier) {
     return ctx.hw_model.memory.effective_budget(tier, fallback_tier_budget(ctx.tuning.tactics, tier));
 }
@@ -197,39 +226,6 @@ void retile_attached_gpu_shared(FuncScheduleSpec &spec,
     }
     apply_stage_schedules(spec, node, ctx.trace, ctx.target, ctx.hw_model.raw_profile,
                           CPUCandidateConfig{}, gcfg, ctx.tuning.grammar, &compute_box);
-}
-
-void resync_gpu_shared_children(ScheduleTree &tree,
-                                const FuncNode &host_node,
-                                const TacticalContext &ctx) {
-    if (!ctx.hw_model.caps.is_gpu) {
-        return;
-    }
-    const FuncScheduleSpec *hspec = tree.find_func(host_node.name);
-    if (!hspec || hspec->placement != PlacementKind::ComputeRoot || hspec->stages.empty()) {
-        return;
-    }
-    std::string outer_var;
-    if (!find_root_host_anchors(host_node, ctx.trace, tree, /*is_gpu=*/true, &outer_var, nullptr)) {
-        return;
-    }
-    const auto hfp = compute_loop_footprint(host_node, ctx.trace, hspec->stages[0], outer_var);
-    if (!hfp.has_value()) {
-        return;
-    }
-    for (size_t fi = 0; fi < tree.funcs.size() && fi < ctx.dag.nodes.size(); ++fi) {
-        FuncScheduleSpec &ps = tree.funcs[fi];
-        if (ps.placement != PlacementKind::ComputeAt ||
-            ps.memory_type != MemoryType::GPUShared ||
-            ps.compute_at_func != host_node.name ||
-            ps.has_lock(ScheduleLock::Stages)) {
-            continue;
-        }
-        const FuncNode &pnode = ctx.dag.nodes[fi];
-        const std::vector<int64_t> pbox =
-            compute_exact_producer_box_extents(ctx.dag, pnode, host_node, hfp->pure_box);
-        retile_attached_gpu_shared(ps, pnode, ctx, pbox, hspec);
-    }
 }
 
 double effective_root_buffer_bytes(const FuncNode &node, const FuncScheduleSpec &spec) {
@@ -412,41 +408,6 @@ bool is_fused_source_var(const StageScheduleSpec &st, const std::string &var) {
         }
     }
     return false;
-}
-
-int min_downstream_split_factor(const StageScheduleSpec &st, const std::string &split_inner_var) {
-    int min_f = 1;
-    for (const SplitDirective &sp : st.splits) {
-        if (sp.old_var == split_inner_var) {
-            min_f = (std::max)(min_f, sp.factor);
-        }
-    }
-    return min_f;
-}
-
-void classify_stage_loop_rvar(const FuncNode &node,
-                              int stage_index,
-                              const std::string &loop_var,
-                              bool &is_rvar_out,
-                              bool &is_sequential_rvar_out) {
-    is_rvar_out = false;
-    is_sequential_rvar_out = false;
-    if (stage_index < 0 || stage_index >= static_cast<int>(node.stages.size())) {
-        return;
-    }
-    const StageAnalysis &sa = node.stages[stage_index];
-    for (size_t ri = 0; ri < sa.rvars.size(); ++ri) {
-        const std::string &rname = sa.rvars[ri].var;
-        if (loop_var == rname ||
-            loop_var.rfind(rname + ".", 0) == 0 ||
-            loop_var.rfind(rname + "_", 0) == 0) {
-            is_rvar_out = true;
-            if (sa.has_sequential_self_dep ||
-                (ri < sa.rvar_is_associative.size() && !sa.rvar_is_associative[ri])) {
-                is_sequential_rvar_out = true;
-            }
-        }
-    }
 }
 
 double estimate_func_alu_per_byte(const FuncNode &node, const FuncProfileMetrics &metrics) {

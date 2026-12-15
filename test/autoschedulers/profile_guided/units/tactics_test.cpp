@@ -11,6 +11,7 @@
 #include "synthesis/Rewrites.h"
 #include "synthesis/TensorTiler.h"
 #include "tactics/BeamSearch.h"
+#include "tactics/TacticHelpers.h"
 #include "tactics/Tactics.h"
 
 namespace {

@@ -169,52 +169,6 @@ uint32_t classify_bottleneck_triggers(const FuncNode &node,
                                       const HardwareModel &hw_model,
                                       const SearchConfig &stune);
 
-// Small move-construction helpers shared across tactic implementations.
-inline void emit_move(std::vector<ScheduleMove> &out,
-                      std::string tactic_name,
-                      const std::string &target_func,
-                      ScheduleTree cand,
-                      int subgraph_id,
-                      std::set<std::string> mutated_funcs,
-                      double delta_ns,
-                      std::string rationale = {},
-                      uint32_t domains_mask = 0) {
-    if (!rationale.empty()) {
-        auto stamp = [&](const std::string &fname) {
-            if (FuncScheduleSpec *fs = cand.find_func(fname)) {
-                record_tactic_attribution(
-                    *fs, TacticAttribution{tactic_name, rationale, domains_mask, -1.0, -1.0});
-            }
-        };
-        if (!mutated_funcs.empty()) {
-            for (const std::string &fn : mutated_funcs) {
-                stamp(fn);
-            }
-        } else if (!target_func.empty()) {
-            stamp(target_func);
-        }
-    }
-    out.push_back(ScheduleMove{std::move(tactic_name), target_func, std::move(cand), delta_ns,
-                               subgraph_id, std::move(mutated_funcs), std::move(rationale),
-                               domains_mask});
-}
-
-inline bool has_staging(const FuncScheduleSpec &spec, StagingKind kind) {
-    for (const StagingSpec &vn : spec.stagings) {
-        if (vn.kind == kind) {
-            return true;
-        }
-    }
-    return false;
-}
-
-inline void clear_placement_anchors(FuncScheduleSpec &spec) {
-    spec.placement = PlacementKind::ComputeRoot;
-    spec.clear_anchors();
-    spec.fold_storage.reset();
-    spec.hoist_storage = false;
-}
-
 }  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal

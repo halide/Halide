@@ -17,6 +17,76 @@ namespace ProfileGuided {
 
 namespace {
 
+// Re-tiles `GPUShared` `ComputeAt` children anchored to a mutated GPU `ComputeRoot` host so
+// their cooperative `(bx, by)` thread counts stay matched to the host's updated block shape.
+void resync_gpu_shared_children(ScheduleTree &tree,
+                                const FuncNode &host_node,
+                                const TacticalContext &ctx) {
+    if (!ctx.hw_model.caps.is_gpu) {
+        return;
+    }
+    const FuncScheduleSpec *hspec = tree.find_func(host_node.name);
+    if (!hspec || hspec->placement != PlacementKind::ComputeRoot || hspec->stages.empty()) {
+        return;
+    }
+    std::string outer_var;
+    if (!find_root_host_anchors(host_node, ctx.trace, tree, /*is_gpu=*/true, &outer_var, nullptr)) {
+        return;
+    }
+    const auto hfp = compute_loop_footprint(host_node, ctx.trace, hspec->stages[0], outer_var);
+    if (!hfp.has_value()) {
+        return;
+    }
+    for (size_t fi = 0; fi < tree.funcs.size() && fi < ctx.dag.nodes.size(); ++fi) {
+        FuncScheduleSpec &ps = tree.funcs[fi];
+        if (ps.placement != PlacementKind::ComputeAt ||
+            ps.memory_type != MemoryType::GPUShared ||
+            ps.compute_at_func != host_node.name ||
+            ps.has_lock(ScheduleLock::Stages)) {
+            continue;
+        }
+        const FuncNode &pnode = ctx.dag.nodes[fi];
+        const std::vector<int64_t> pbox =
+            compute_exact_producer_box_extents(ctx.dag, pnode, host_node, hfp->pure_box);
+        retile_attached_gpu_shared(ps, pnode, ctx, pbox, hspec);
+    }
+}
+
+int min_downstream_split_factor(const StageScheduleSpec &st, const std::string &split_inner_var) {
+    int min_f = 1;
+    for (const SplitDirective &sp : st.splits) {
+        if (sp.old_var == split_inner_var) {
+            min_f = (std::max)(min_f, sp.factor);
+        }
+    }
+    return min_f;
+}
+
+void classify_stage_loop_rvar(const FuncNode &node,
+                              int stage_index,
+                              const std::string &loop_var,
+                              bool &is_rvar_out,
+                              bool &is_sequential_rvar_out) {
+    is_rvar_out = false;
+    is_sequential_rvar_out = false;
+    if (stage_index < 0 || stage_index >= static_cast<int>(node.stages.size())) {
+        return;
+    }
+    const StageAnalysis &sa = node.stages[stage_index];
+    for (size_t ri = 0; ri < sa.rvars.size(); ++ri) {
+        const std::string &rname = sa.rvars[ri].var;
+        if (loop_var == rname ||
+            loop_var.rfind(rname + ".", 0) == 0 ||
+            loop_var.rfind(rname + "_", 0) == 0) {
+            is_rvar_out = true;
+            if (sa.has_sequential_self_dep ||
+                (ri < sa.rvar_is_associative.size() && !sa.rvar_is_associative[ri])) {
+                is_sequential_rvar_out = true;
+            }
+        }
+    }
+}
+
 // Applies a freshly synthesized `FuncScheduleSpec` stage list onto `cand` via Level-A
 // `tile_and_order_stage` so `ScheduleLock` invariants are uniformly enforced.
 bool apply_synthesized_stages_via_rewrite(ScheduleTree &cand,
