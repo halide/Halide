@@ -73,7 +73,7 @@ double root_materialization_ns(const HardwareModel &hw_model, int64_t bytes) {
            hw_model.costs.launch_or_barrier_ns;
 }
 
-void propose_gpu_shared_merge(const TacticalContext &ctx,
+void propose_gpu_shared_merge(const TacticContext &ctx,
                               const ScheduleTree &base_tree,
                               const FuncNode &pnode,
                               const FuncNode &hnode,
@@ -109,7 +109,7 @@ void propose_gpu_shared_merge(const TacticalContext &ctx,
     }
 }
 
-void propose_cpu_tile_merge(const TacticalContext &ctx,
+void propose_cpu_tile_merge(const TacticContext &ctx,
                             const ScheduleTree &base_tree,
                             const FuncNode &pnode,
                             const FuncNode &hnode,
@@ -122,7 +122,7 @@ void propose_cpu_tile_merge(const TacticalContext &ctx,
     if (place_compute_at(tile_cand, ctx.dag, pnode.topo_index, hnode.name, at_v,
                          MemoryType::Auto, /*hoist=*/!inner_var.empty())) {
         retile_attached(tile_cand.funcs[static_cast<size_t>(pnode.topo_index)], pnode, ctx,
-                        DominanceLatticeLevel::OuterTileComputeAt);
+                        FusionDepth::OuterTileComputeAt);
         emit_move(out, "PlaceFunc:GroupMerge", pnode.name, std::move(tile_cand), hnode.subgraph_id,
                   {pnode.name}, -ctx.tuning.tactics.tile_savings_share * saved_ns,
                   "fused per-tile into " + hnode.name + "." + at_v + " to eliminate root round-trip",
@@ -130,7 +130,7 @@ void propose_cpu_tile_merge(const TacticalContext &ctx,
     }
 }
 
-void propose_cpu_sliding_merge(const TacticalContext &ctx,
+void propose_cpu_sliding_merge(const TacticContext &ctx,
                                const ScheduleTree &base_tree,
                                const FuncNode &pnode,
                                const FuncNode &hnode,
@@ -175,7 +175,7 @@ void propose_cpu_sliding_merge(const TacticalContext &ctx,
                 if (place_sliding_window(slide_cand, ctx.dag, pnode.topo_index, hnode.name, outer_var,
                                          inner_var, pnode.root_bounds[1].var, fold_f)) {
                     retile_attached(slide_cand.funcs[static_cast<size_t>(pnode.topo_index)], pnode, ctx,
-                                    DominanceLatticeLevel::SlidingRing);
+                                    FusionDepth::SlidingRing);
                     emit_move(out, "PlaceFunc:GroupMerge", pnode.name, std::move(slide_cand), hnode.subgraph_id,
                               {pnode.name}, -saved_ns,
                               "fused as " + std::to_string(fold_f) + "-row sliding window inside " +
@@ -187,11 +187,11 @@ void propose_cpu_sliding_merge(const TacticalContext &ctx,
     }
 }
 
-void propose_group_merge(const TacticalContext &ctx,
+void propose_group_merge(const TacticContext &ctx,
                          const ScheduleTree &base_tree,
                          std::vector<ScheduleMove> &out) {
     const bool is_gpu = ctx.hw_model.caps.is_gpu;
-    const std::vector<int> sink = resolve_group_sinks(ctx.dag, base_tree);
+    const std::vector<int> sink = root_host_indices(ctx.dag, base_tree);
 
     int merge_prods_tried = 0;
     for (const auto &[p_idx, sink_bytes] : rank_root_producers(ctx.dag, base_tree)) {
@@ -237,7 +237,7 @@ void propose_group_merge(const TacticalContext &ctx,
     }
 }
 
-void propose_recompute_or_store(const TacticalContext &ctx,
+void propose_recompute_or_store(const TacticContext &ctx,
                                 const ScheduleTree &base_tree,
                                 std::vector<ScheduleMove> &out) {
     for (const FuncNode &node : ctx.dag.nodes) {
@@ -268,7 +268,7 @@ bool is_cegar_hard_cut(const FuncNode &node) {
            node.cut_reason == CutReason::DataDependentGather;
 }
 
-void propose_bottleneck_inline(const TacticalContext &ctx,
+void propose_bottleneck_inline(const TacticContext &ctx,
                                const ScheduleTree &base_tree,
                                std::vector<ScheduleMove> &out) {
     const GrammarConfig &gtune = ctx.tuning.grammar;
@@ -304,7 +304,7 @@ void propose_bottleneck_inline(const TacticalContext &ctx,
     }
 }
 
-void propose_outward_hoist(const TacticalContext &ctx,
+void propose_outward_hoist(const TacticContext &ctx,
                            const ScheduleTree &base_tree,
                            std::vector<ScheduleMove> &out) {
     const bool is_gpu = ctx.hw_model.caps.is_gpu;
@@ -386,7 +386,7 @@ void propose_outward_hoist(const TacticalContext &ctx,
     }
 }
 
-void propose_inward_fusion(const TacticalContext &ctx,
+void propose_inward_fusion(const TacticContext &ctx,
                            const ScheduleTree &base_tree,
                            std::vector<ScheduleMove> &out) {
     const bool is_gpu = ctx.hw_model.caps.is_gpu;
@@ -518,7 +518,7 @@ void propose_inward_fusion(const TacticalContext &ctx,
     }
 }
 
-void propose_lca_ladder_step(const TacticalContext &ctx,
+void propose_lca_ladder_step(const TacticContext &ctx,
                              const ScheduleTree &base_tree,
                              std::vector<ScheduleMove> &out) {
     const bool is_gpu = ctx.hw_model.caps.is_gpu;
@@ -634,7 +634,7 @@ void propose_lca_ladder_step(const TacticalContext &ctx,
     }
 }
 
-void propose_root_parallel_fuse(const TacticalContext &ctx,
+void propose_root_parallel_fuse(const TacticContext &ctx,
                                 const ScheduleTree &base_tree,
                                 std::vector<ScheduleMove> &out) {
     const bool is_gpu = ctx.hw_model.caps.is_gpu;
@@ -735,7 +735,7 @@ std::string diagnose_missed(const ExplainContext &ctx, int func_idx) {
     return {};
 }
 
-void propose(const TacticalContext &ctx,
+void propose(const TacticContext &ctx,
              const ScheduleTree &base_tree,
              std::vector<ScheduleMove> &out) {
     const bool want_seed = ctx.wants_seed();

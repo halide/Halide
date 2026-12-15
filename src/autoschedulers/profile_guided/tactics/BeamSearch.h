@@ -27,10 +27,10 @@ struct TacticalBeamConfig {
 };
 
 // Expands `seeds` by chaining tactics from `registry` up to `cfg.max_depth` steps. Each legal,
-// capacity-feasible intermediate state is scored via `estimate_schedule_objective_ns`. Returns
+// capacity-feasible intermediate state is scored via `simulated_objective_ns`. Returns
 // deduplicated composite `ScheduleMove`s sorted ascending by analytical objective (excluding the
 // input seeds themselves).
-std::vector<ScheduleMove> expand_tactical_beam(const TacticalContext &ctx,
+std::vector<ScheduleMove> expand_tactical_beam(const TacticContext &ctx,
                                                const std::vector<ScheduleTree> &seeds,
                                                const TacticRegistry &registry,
                                                const TacticalBeamConfig &cfg = TacticalBeamConfig{});

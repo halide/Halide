@@ -25,8 +25,8 @@ PGAS_TEST(group_tactics_split_cone_and_slice_pyramid_hoisting) {
     const HardwareModel cpu_hm = HardwareModel::from_profile(cpu_t, cpu_hw, default_tuning);
     auto propose_group_candidates = [&](const FuncGraphInfo &fg, const ScheduleTree &base) {
         std::vector<ScheduleTree> cands;
-        for (ScheduleMove &mv : TacticRegistry::default_registry().propose_moves(
-                 TacticalContext{fg, nullptr, cpu_t, cpu_hm, default_tuning}, base)) {
+        for (ScheduleMove &mv : TacticRegistry::default_registry().propose_legal_moves(
+                 TacticContext{fg, nullptr, cpu_t, cpu_hm, default_tuning}, base)) {
             cands.push_back(std::move(mv.candidate));
         }
         return cands;
@@ -165,8 +165,8 @@ PGAS_TEST(contraction_tactic_cuda_wmma) {
     FuncGraphInfo dag = analyze_func_graph(pipe, cuda_sm80, gpu_hw);
     ScheduleTree base = generate_baseline_schedule(dag, cuda_sm80, gpu_hw);
 
-    TacticalContext ctx{dag, nullptr, cuda_sm80, gpu_hm, TuningConfig{}};
-    std::vector<ScheduleMove> moves = TacticRegistry::default_registry().propose_moves(ctx, base);
+    TacticContext ctx{dag, nullptr, cuda_sm80, gpu_hm, TuningConfig{}};
+    std::vector<ScheduleMove> moves = TacticRegistry::default_registry().propose_legal_moves(ctx, base);
 
     const ScheduleMove *wmma_move = nullptr;
     for (const ScheduleMove &mv : moves) {
@@ -361,7 +361,7 @@ PGAS_TEST(custom_tactic_plugs_into_registry) {
 
     const TacticDef custom_tactic{
         "CustomTestTactic", TacticTrigger::All,
-        [](const TacticalContext &ctx, const ScheduleTree &base_tree, std::vector<ScheduleMove> &out) {
+        [](const TacticContext &ctx, const ScheduleTree &base_tree, std::vector<ScheduleMove> &out) {
             for (const FuncNode &fn : ctx.dag.nodes) {
                 if (fn.is_output && !fn.root_bounds.empty()) {
                     ScheduleTree c = base_tree;
@@ -392,7 +392,7 @@ PGAS_TEST(custom_tactic_plugs_into_registry) {
 
     TacticRegistry custom_reg;
     custom_reg.register_tactic(custom_tactic);
-    auto moves = custom_reg.propose_moves(TacticalContext{dag, nullptr, cpu_t, hm, TuningConfig{}}, base);
+    auto moves = custom_reg.propose_legal_moves(TacticContext{dag, nullptr, cpu_t, hm, TuningConfig{}}, base);
     PGAS_CHECK(moves.size() == 1 && moves[0].tactic_name == "CustomTestTactic");
     return true;
 }
@@ -420,8 +420,8 @@ PGAS_TEST(tactic_triggers_provenance_and_strategy_tactics) {
         FuncGraphInfo dag = analyze_func_graph(pipe, cpu_t, cpu_hw);
         ScheduleTree base = generate_baseline_schedule(dag, cpu_t, cpu_hw);
 
-        const TacticalContext ctx{dag, nullptr, cpu_t, cpu_hm, tuning};
-        const auto moves = TacticRegistry::default_registry().propose_moves(
+        const TacticContext ctx{dag, nullptr, cpu_t, cpu_hm, tuning};
+        const auto moves = TacticRegistry::default_registry().propose_legal_moves(
             ctx, base, TacticTrigger::LowParallelism);
         bool saw_rfactor = false;
         for (const ScheduleMove &mv : moves) {
@@ -444,8 +444,8 @@ PGAS_TEST(tactic_triggers_provenance_and_strategy_tactics) {
         Pipeline hpipe(hist);
         FuncGraphInfo hdag = analyze_func_graph(hpipe, cpu_t, cpu_hw);
         ScheduleTree hbase = generate_baseline_schedule(hdag, cpu_t, cpu_hw);
-        const TacticalContext hctx{hdag, nullptr, cpu_t, cpu_hm, tuning};
-        const auto hmoves = TacticRegistry::default_registry().propose_moves(
+        const TacticContext hctx{hdag, nullptr, cpu_t, cpu_hm, tuning};
+        const auto hmoves = TacticRegistry::default_registry().propose_legal_moves(
             hctx, hbase, TacticTrigger::GatherScatter);
         bool saw_atomic = false;
         for (const ScheduleMove &mv : hmoves) {
@@ -468,8 +468,8 @@ PGAS_TEST(tactic_triggers_provenance_and_strategy_tactics) {
         FuncGraphInfo dag = analyze_func_graph(pipe, cpu_t, cpu_hw);
         ScheduleTree base = generate_baseline_schedule(dag, cpu_t, cpu_hw);
 
-        const TacticalContext ctx{dag, nullptr, cpu_t, cpu_hm, tuning};
-        const auto moves = TacticRegistry::default_registry().propose_moves(
+        const TacticContext ctx{dag, nullptr, cpu_t, cpu_hm, tuning};
+        const auto moves = TacticRegistry::default_registry().propose_legal_moves(
             ctx, base, TacticTrigger::MemoryBound);
         bool saw_cache_block = false;
         for (const ScheduleMove &mv : moves) {
@@ -529,9 +529,9 @@ PGAS_TEST(tactic_triggers_provenance_and_strategy_tactics) {
             *dag.find_node(mid.name()), m, cpu_hm, tuning.search);
         PGAS_CHECK((trig & TacticTrigger::GatherScatter) != 0u);
 
-        const TacticalContext cctx = TacticalContext{dag, nullptr, cpu_t, cpu_hm, tuning}
-                                         .with_telemetry(&telem)
-                                         .with_bottlenecks(&bidx);
+        const TacticContext cctx = TacticContext{dag, nullptr, cpu_t, cpu_hm, tuning}
+                                       .with_telemetry(&telem)
+                                       .with_bottlenecks(&bidx);
         const auto cegar_moves = TacticRegistry::default_registry().propose_raw_moves(
             cctx, base, TacticTrigger::CegarPhase | TacticTrigger::GatherScatter);
         for (const ScheduleMove &mv : cegar_moves) {
@@ -581,7 +581,7 @@ PGAS_TEST(parametric_blocking_solver_and_tactical_beam_chaining) {
     FuncGraphInfo dag = analyze_func_graph(pipe, x86_t, hw32);
     ScheduleTree seed = safe_root_schedule(dag, x86_t, hw32);
 
-    const TacticalContext tctx = TacticalContext{dag, nullptr, x86_t, hm32, tuning}.with_baseline(&seed);
+    const TacticContext tctx = TacticContext{dag, nullptr, x86_t, hm32, tuning}.with_baseline(&seed);
     TacticalBeamConfig bcfg;
     bcfg.max_depth = 2;
     bcfg.beam_width = 4;
@@ -631,8 +631,8 @@ PGAS_TEST(phase2_pyramid_octave_rvar_cone_and_cascaded_chain) {
         {
             FuncGraphInfo dag = analyze_func_graph(pipe, x86_t, cpu_hw);
             ScheduleTree seed = safe_root_schedule(dag, x86_t, cpu_hw);
-            const std::vector<ScheduleMove> moves = reg.propose_moves(
-                TacticalContext{dag, nullptr, x86_t, cpu_hm, tuning}.with_baseline(&seed), seed);
+            const std::vector<ScheduleMove> moves = reg.propose_legal_moves(
+                TacticContext{dag, nullptr, x86_t, cpu_hm, tuning}.with_baseline(&seed), seed);
             bool saw_cpu_octave = false;
             for (const ScheduleMove &mv : moves) {
                 if (mv.tactic_name == "SchedulePyramid:CpuOctaveLayout") {
@@ -651,8 +651,8 @@ PGAS_TEST(phase2_pyramid_octave_rvar_cone_and_cascaded_chain) {
         {
             FuncGraphInfo dag = analyze_func_graph(pipe, cuda_t, gpu_hw);
             ScheduleTree seed = safe_root_schedule(dag, cuda_t, gpu_hw);
-            const std::vector<ScheduleMove> moves = reg.propose_moves(
-                TacticalContext{dag, nullptr, cuda_t, gpu_hm, tuning}.with_baseline(&seed), seed);
+            const std::vector<ScheduleMove> moves = reg.propose_legal_moves(
+                TacticContext{dag, nullptr, cuda_t, gpu_hm, tuning}.with_baseline(&seed), seed);
             bool saw_gpu_octave = false;
             for (const ScheduleMove &mv : moves) {
                 if (mv.tactic_name == "SchedulePyramid:GpuOctaveSchedule") {
@@ -683,8 +683,8 @@ PGAS_TEST(phase2_pyramid_octave_rvar_cone_and_cascaded_chain) {
 
         FuncGraphInfo dag = analyze_func_graph(pipe, x86_t, cpu_hw);
         ScheduleTree seed = safe_root_schedule(dag, x86_t, cpu_hw);
-        const std::vector<ScheduleMove> moves = reg.propose_moves(
-            TacticalContext{dag, nullptr, x86_t, cpu_hm, tuning}.with_baseline(&seed), seed);
+        const std::vector<ScheduleMove> moves = reg.propose_legal_moves(
+            TacticContext{dag, nullptr, x86_t, cpu_hm, tuning}.with_baseline(&seed), seed);
         bool saw_coupled_cone = false;
         for (const ScheduleMove &mv : moves) {
             if (mv.tactic_name == "StageOperand:CoupledRVarCone") {
@@ -717,8 +717,8 @@ PGAS_TEST(phase2_pyramid_octave_rvar_cone_and_cascaded_chain) {
 
         FuncGraphInfo dag = analyze_func_graph(pipe, x86_t, cpu_hw);
         ScheduleTree seed = safe_root_schedule(dag, x86_t, cpu_hw);
-        const std::vector<ScheduleMove> moves = reg.propose_moves(
-            TacticalContext{dag, nullptr, x86_t, cpu_hm, tuning}.with_baseline(&seed), seed);
+        const std::vector<ScheduleMove> moves = reg.propose_legal_moves(
+            TacticContext{dag, nullptr, x86_t, cpu_hm, tuning}.with_baseline(&seed), seed);
         bool saw_cascaded_chain = false;
         for (const ScheduleMove &mv : moves) {
             if (mv.tactic_name == "FuseSubgraph:CascadedChain") {
@@ -761,8 +761,8 @@ PGAS_TEST(phase3_transpose_scan_sibling_staging_and_warp_scatter) {
         {
             FuncGraphInfo dag = analyze_func_graph(pipe, x86_t, cpu_hw);
             ScheduleTree seed = safe_root_schedule(dag, x86_t, cpu_hw);
-            const std::vector<ScheduleMove> moves = reg.propose_moves(
-                TacticalContext{dag, nullptr, x86_t, cpu_hm, tuning}.with_baseline(&seed), seed);
+            const std::vector<ScheduleMove> moves = reg.propose_legal_moves(
+                TacticContext{dag, nullptr, x86_t, cpu_hm, tuning}.with_baseline(&seed), seed);
             bool saw_cpu_ts = false;
             for (const ScheduleMove &mv : moves) {
                 if (mv.tactic_name == "TuneLoops:TransposeScanTiling") {
@@ -787,8 +787,8 @@ PGAS_TEST(phase3_transpose_scan_sibling_staging_and_warp_scatter) {
         {
             FuncGraphInfo dag = analyze_func_graph(pipe, cuda_t, gpu_hw);
             ScheduleTree seed = safe_root_schedule(dag, cuda_t, gpu_hw);
-            const std::vector<ScheduleMove> moves = reg.propose_moves(
-                TacticalContext{dag, nullptr, cuda_t, gpu_hm, tuning}.with_baseline(&seed), seed);
+            const std::vector<ScheduleMove> moves = reg.propose_legal_moves(
+                TacticContext{dag, nullptr, cuda_t, gpu_hm, tuning}.with_baseline(&seed), seed);
             bool saw_gpu_ts = false;
             for (const ScheduleMove &mv : moves) {
                 if (mv.tactic_name == "TuneLoops:TransposeScanTiling") {
@@ -818,8 +818,8 @@ PGAS_TEST(phase3_transpose_scan_sibling_staging_and_warp_scatter) {
 
         FuncGraphInfo dag = analyze_func_graph(pipe, cuda_t, gpu_hw);
         ScheduleTree seed = safe_root_schedule(dag, cuda_t, gpu_hw);
-        const std::vector<ScheduleMove> moves = reg.propose_moves(
-            TacticalContext{dag, nullptr, cuda_t, gpu_hm, tuning}.with_baseline(&seed), seed);
+        const std::vector<ScheduleMove> moves = reg.propose_legal_moves(
+            TacticContext{dag, nullptr, cuda_t, gpu_hm, tuning}.with_baseline(&seed), seed);
         bool saw_warp_scatter = false;
         for (const ScheduleMove &mv : moves) {
             if (mv.tactic_name == "ParallelizeReduction:WarpLaneScatter") {
@@ -847,8 +847,8 @@ PGAS_TEST(phase3_transpose_scan_sibling_staging_and_warp_scatter) {
 
         FuncGraphInfo dag = analyze_func_graph(pipe, cuda_t, gpu_hw);
         ScheduleTree seed = safe_root_schedule(dag, cuda_t, gpu_hw);
-        const std::vector<ScheduleMove> moves = reg.propose_moves(
-            TacticalContext{dag, nullptr, cuda_t, gpu_hm, tuning}.with_baseline(&seed), seed);
+        const std::vector<ScheduleMove> moves = reg.propose_legal_moves(
+            TacticContext{dag, nullptr, cuda_t, gpu_hm, tuning}.with_baseline(&seed), seed);
         bool saw_max_regs = false;
         for (const ScheduleMove &mv : moves) {
             if (mv.tactic_name == "TuneExecution:MaxRegisters") {
@@ -884,8 +884,8 @@ PGAS_TEST(gpu_edge_operand_skips_zero_spatial_reuse_and_split_cone_legality) {
 
         FuncGraphInfo dag = analyze_func_graph(pipe, cuda_t, gpu_hw);
         ScheduleTree seed = safe_root_schedule(dag, cuda_t, gpu_hw);
-        const std::vector<ScheduleMove> moves = reg.propose_moves(
-            TacticalContext{dag, nullptr, cuda_t, gpu_hm, tuning}.with_baseline(&seed), seed);
+        const std::vector<ScheduleMove> moves = reg.propose_legal_moves(
+            TacticContext{dag, nullptr, cuda_t, gpu_hm, tuning}.with_baseline(&seed), seed);
         for (const ScheduleMove &mv : moves) {
             if (mv.tactic_name == "StageOperand:EdgeOperand") {
                 PGAS_CHECK(mv.target_func != "rgb_in_im" && mv.target_func != in.name());
@@ -894,7 +894,7 @@ PGAS_TEST(gpu_edge_operand_skips_zero_spatial_reuse_and_split_cone_legality) {
     }
 
     // 2. A `SplitCone` whose consumer is computed outside the clone's `compute_at_var` loop
-    //    must be dropped by `apply_hardware_binding_and_legality`.
+    //    must be dropped by `legalize_schedule`.
     {
         const Target cpu_t = fixed_cpu_target();
         const HardwareProfile cpu_hw = fixed_cpu_hw();
@@ -925,7 +925,7 @@ PGAS_TEST(gpu_edge_operand_skips_zero_spatial_reuse_and_split_cone_legality) {
         bad_clone.compute_at_var = os->stages[0].reorder_vars.back();
         gs->stagings.push_back(std::move(bad_clone));
 
-        apply_hardware_binding_and_legality(tree, dag, nullptr, cpu_t, cpu_hw);
+        legalize_schedule(tree, dag, nullptr, cpu_t, cpu_hw);
         PGAS_CHECK(!has_staging(*gs, StagingKind::SplitCone));
     }
     return true;

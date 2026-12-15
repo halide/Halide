@@ -11,10 +11,10 @@ namespace Internal {
 namespace Autoscheduler {
 namespace ProfileGuided {
 
-std::vector<ScheduleMove> TacticRegistry::propose_raw_moves(const TacticalContext &ctx,
+std::vector<ScheduleMove> TacticRegistry::propose_raw_moves(const TacticContext &ctx,
                                                             const ScheduleTree &base_tree,
                                                             uint32_t trigger_mask) const {
-    TacticalContext eff_ctx = ctx;
+    TacticContext eff_ctx = ctx;
     eff_ctx.active_triggers = trigger_mask;
     const uint32_t req_phase = trigger_mask & TacticTrigger::PhaseMask;
     std::vector<ScheduleMove> raw_moves;
@@ -32,9 +32,9 @@ std::vector<ScheduleMove> TacticRegistry::propose_raw_moves(const TacticalContex
     return raw_moves;
 }
 
-std::vector<ScheduleMove> TacticRegistry::propose_moves(const TacticalContext &ctx,
-                                                        const ScheduleTree &base_tree,
-                                                        uint32_t trigger_mask) const {
+std::vector<ScheduleMove> TacticRegistry::propose_legal_moves(const TacticContext &ctx,
+                                                              const ScheduleTree &base_tree,
+                                                              uint32_t trigger_mask) const {
     std::vector<ScheduleMove> raw_moves = propose_raw_moves(ctx, base_tree, trigger_mask);
 
     std::unordered_set<uint64_t> seen{base_tree.structural_hash()};
@@ -55,7 +55,7 @@ std::vector<ScheduleMove> TacticRegistry::propose_moves(const TacticalContext &c
                 continue;
             }
         }
-        apply_hardware_binding_and_legality(
+        legalize_schedule(
             mv.candidate, ctx.dag, ctx.trace, ctx.target, ctx.hw_model.raw_profile, ctx.tuning.grammar);
         if (seen.insert(mv.candidate.structural_hash()).second) {
             legal_moves.push_back(std::move(mv));

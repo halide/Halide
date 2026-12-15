@@ -293,7 +293,7 @@ void apply_gpu_2d_root_tiling(FuncScheduleSpec &spec,
     std::string ty_var = make_unique_var("pg_ty", used_vars);
     const bool can_vec_gpu_store =
         ((s.cx == 2 || s.cx == 4) &&
-         ((!s.is_contraction_epilogue && s.cy == 1 && gpu_cfg.lattice_level == DominanceLatticeLevel::AllRoot) ||
+         ((!s.is_contraction_epilogue && s.cy == 1 && gpu_cfg.lattice_level == FusionDepth::AllRoot) ||
           (s.is_contraction_epilogue && node.is_output && dx.is_constant)) &&
          ch.spatial0 == 0 && ch.inner_unroll_idx < 0 && ch.inner_serial_idx < 0 &&
          node.stages.size() == 1 && !node.has_interleaved_output_stride &&

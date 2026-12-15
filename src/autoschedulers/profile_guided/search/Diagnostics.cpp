@@ -608,7 +608,7 @@ void run_group_additivity_experiment(const Pipeline &pipeline,
                 promote_to_root(*variant.find_func(node.name), node, target, hw);
                 label += ":" + node.name;
             }
-            apply_hardware_binding_and_legality(variant, dag, nullptr, target, hw, options.tuning.grammar);
+            legalize_schedule(variant, dag, nullptr, target, hw, options.tuning.grammar);
             if (seen.insert(variant.structural_hash()).second) {
                 groupings.emplace_back(label, std::move(variant));
             }

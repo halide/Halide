@@ -55,7 +55,7 @@ struct ExplainContext {
 
 // Inputs shared by all tactics. Construct with `{dag, trace, target, hw_model, tuning}` and add
 // the optional profile-driven inputs with the `with_*` setters.
-struct TacticalContext {
+struct TacticContext {
     const FuncGraphInfo &dag;
     const TraceReport *trace = nullptr;
     const Target &target;
@@ -81,23 +81,23 @@ struct TacticalContext {
         return (active_triggers & TacticTrigger::CegarPhase) != 0u;
     }
 
-    TacticalContext with_telemetry(const std::map<std::string, FuncProfileMetrics> *t) const {
-        TacticalContext c = *this;
+    TacticContext with_telemetry(const std::map<std::string, FuncProfileMetrics> *t) const {
+        TacticContext c = *this;
         c.telemetry = t;
         return c;
     }
-    TacticalContext with_baseline(const ScheduleTree *b) const {
-        TacticalContext c = *this;
+    TacticContext with_baseline(const ScheduleTree *b) const {
+        TacticContext c = *this;
         c.baseline_tree = b;
         return c;
     }
-    TacticalContext with_bottlenecks(const std::vector<int> *b) const {
-        TacticalContext c = *this;
+    TacticContext with_bottlenecks(const std::vector<int> *b) const {
+        TacticContext c = *this;
         c.bottleneck_indices = b;
         return c;
     }
-    TacticalContext with_subgraph(int sg_id) const {
-        TacticalContext c = *this;
+    TacticContext with_subgraph(int sg_id) const {
+        TacticContext c = *this;
         c.target_subgraph_id = sg_id;
         return c;
     }
@@ -120,7 +120,7 @@ struct TacticDef {
     // Search phases and bottleneck symptoms (`TacticTrigger` bits) this tactic responds to.
     uint32_t triggers = TacticTrigger::All;
     // Appends this tactic's candidate moves on `base_tree` to `out`.
-    void (*propose)(const TacticalContext &ctx, const ScheduleTree &base_tree, std::vector<ScheduleMove> &out) =
+    void (*propose)(const TacticContext &ctx, const ScheduleTree &base_tree, std::vector<ScheduleMove> &out) =
         nullptr;
     // Optional post-hoc recognition: if this tactic's pattern is active on `func_idx` in `ctx.tree`
     // (used when explaining schedules without attached search provenance), returns a short
@@ -143,15 +143,15 @@ public:
     }
 
     // Proposes raw un-legalized `ScheduleMove`s across registered tactics matching `trigger_mask`.
-    std::vector<ScheduleMove> propose_raw_moves(const TacticalContext &ctx,
+    std::vector<ScheduleMove> propose_raw_moves(const TacticContext &ctx,
                                                 const ScheduleTree &base_tree,
                                                 uint32_t trigger_mask = TacticTrigger::SeedAll) const;
 
     // Proposes deduplicated, legalized `ScheduleMove`s across matching registered tactics,
     // ranked ascending by `estimated_delta_ns` (most negative = highest priority first).
-    std::vector<ScheduleMove> propose_moves(const TacticalContext &ctx,
-                                            const ScheduleTree &base_tree,
-                                            uint32_t trigger_mask = TacticTrigger::SeedAll) const;
+    std::vector<ScheduleMove> propose_legal_moves(const TacticContext &ctx,
+                                                  const ScheduleTree &base_tree,
+                                                  uint32_t trigger_mask = TacticTrigger::SeedAll) const;
 
     // Unified registry containing all 10 orthogonal verb-noun tactics across all search phases
     // (`FuseSubgraph`, `PlaceFunc`, `SplitConsumers`, `SchedulePyramid`, `TileReduction`,

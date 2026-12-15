@@ -219,7 +219,7 @@ std::vector<ScheduleTree> select_prioritized_candidates(CandidateBuckets &bucket
     return pool;
 }
 
-// Legalizes `cand` (`apply_hardware_binding_and_legality`) and appends it to `buckets.tier1` (if `high_priority`) or
+// Legalizes `cand` (`legalize_schedule`) and appends it to `buckets.tier1` (if `high_priority`) or
 // `buckets.tier2` when its `structural_hash()` has not been seen yet.
 // Inputs: `high_priority`, `dag`, `trace_ptr`, `target`, `hw`, `gtune`.
 // Side effects: mutates/moves `cand` and inserts into `buckets`.
@@ -231,7 +231,7 @@ void emit_unique_candidate(ScheduleTree &cand,
                            const HardwareProfile &hw,
                            const GrammarConfig &gtune,
                            CandidateBuckets &buckets) {
-    apply_hardware_binding_and_legality(cand, dag, trace_ptr, target, hw, gtune);
+    legalize_schedule(cand, dag, trace_ptr, target, hw, gtune);
     const uint64_t h = cand.structural_hash();
     if (!buckets.seen_hashes.insert(h).second) {
         return;
@@ -273,12 +273,12 @@ ScheduleTree generate_baseline_schedule(const FuncGraphInfo &dag,
             spec.func_name = node.name;
             if (!spec.has_lock(ScheduleLock::Stages) && spec.placement != PlacementKind::ComputeInline) {
                 CPUCandidateConfig cpu_base;
-                cpu_base.lattice_level = DominanceLatticeLevel::AllRoot;
+                cpu_base.lattice_level = FusionDepth::AllRoot;
                 cpu_base.allow_inline = false;
                 cpu_base.tile_y = 32;
                 cpu_base.fuse_outer_parallel = true;
                 GPUCandidateConfig gpu_base;
-                gpu_base.lattice_level = DominanceLatticeLevel::AllRoot;
+                gpu_base.lattice_level = FusionDepth::AllRoot;
                 gpu_base.allow_inline = false;
                 apply_stage_schedules(spec, node, nullptr, target, hw, cpu_base, gpu_base, tuning.grammar);
             }
@@ -304,7 +304,7 @@ ScheduleTree generate_baseline_schedule(const FuncGraphInfo &dag,
         }
     }
 
-    apply_hardware_binding_and_legality(tree, dag, nullptr, target, hw, tuning.grammar);
+    legalize_schedule(tree, dag, nullptr, target, hw, tuning.grammar);
     return tree;
 }
 
@@ -400,7 +400,7 @@ std::vector<ScheduleTree> build_canonical_tactical_seeds(const FuncGraphInfo &da
         auto make_cpu_root = [&](int tx, int ty, bool perm, int phase_y = 1) {
             ScheduleTree cand = baseline;
             CPUCandidateConfig ccfg;
-            ccfg.lattice_level = DominanceLatticeLevel::AllRoot;
+            ccfg.lattice_level = FusionDepth::AllRoot;
             ccfg.tile_x = tx;
             ccfg.tile_y = ty;
             ccfg.phase_y = phase_y;
@@ -492,7 +492,7 @@ std::vector<ScheduleTree> build_canonical_tactical_seeds(const FuncGraphInfo &da
             gcfg.by = sh.by;
             gcfg.coarsen_y = sh.cy;
             gcfg.use_gpu_lanes = sh.lanes;
-            gcfg.lattice_level = DominanceLatticeLevel::AllRoot;
+            gcfg.lattice_level = FusionDepth::AllRoot;
             for (int ri : root_indices) {
                 if (ri < 0 || static_cast<size_t>(ri) >= dag.nodes.size()) {
                     continue;
@@ -545,7 +545,7 @@ std::vector<ScheduleTree> build_canonical_tactical_seeds(const FuncGraphInfo &da
                 gcfg.bx = pbx;
                 gcfg.by = pby;
                 gcfg.coarsen_x = phase_x;
-                gcfg.lattice_level = DominanceLatticeLevel::AllRoot;
+                gcfg.lattice_level = FusionDepth::AllRoot;
                 for (int ri : root_indices) {
                     if (ri < 0 || static_cast<size_t>(ri) >= dag.nodes.size()) {
                         continue;
@@ -588,7 +588,7 @@ std::vector<ScheduleTree> build_canonical_tactical_seeds(const FuncGraphInfo &da
                 gcfg.coarsen_y = 2;
                 gcfg.use_gpu_lanes = lanes_ok;
                 gcfg.prefer_reuse_axis = true;
-                gcfg.lattice_level = DominanceLatticeLevel::AllRoot;
+                gcfg.lattice_level = FusionDepth::AllRoot;
                 for (int ri : root_indices) {
                     if (ri < 0 || static_cast<size_t>(ri) >= dag.nodes.size()) {
                         continue;
@@ -649,8 +649,8 @@ std::vector<ScheduleTree> enumerate_subgraph_candidates(const FuncGraphInfo &dag
         }
     }
 
-    const TacticalContext tctx =
-        TacticalContext{dag, trace_ptr, target, hw_model, tuning}
+    const TacticContext tctx =
+        TacticContext{dag, trace_ptr, target, hw_model, tuning}
             .with_baseline(&baseline)
             .with_subgraph(subgraph_id);
     const TacticsConfig &ttune = tuning.tactics;

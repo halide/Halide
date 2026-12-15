@@ -57,11 +57,11 @@ bool is_zero_alu_alias(const FuncGraphInfo &dag,
 
 // Returns the effective byte budget for `tier` from `ctx.hw_model.memory`, falling back to
 // `ctx.tuning.tactics.fallback_*_budget_bytes` when the hardware model omits that tier.
-uint64_t tier_budget_bytes(const TacticalContext &ctx, MemoryTierId tier);
+uint64_t tier_budget_bytes(const TacticContext &ctx, MemoryTierId tier);
 uint64_t tier_budget_bytes(const ExplainContext &ctx, MemoryTierId tier);
 
 // Structural & group-anchor helpers (used by GroupMerge, GatherSplitCone, SlicePyramidHoist, ...).
-std::vector<int> resolve_group_sinks(const FuncGraphInfo &dag, const ScheduleTree &tree);
+std::vector<int> root_host_indices(const FuncGraphInfo &dag, const ScheduleTree &tree);
 
 bool find_root_host_anchors(const FuncNode &host_node,
                             const TraceReport *trace,
@@ -72,13 +72,13 @@ bool find_root_host_anchors(const FuncNode &host_node,
 
 void retile_attached(FuncScheduleSpec &spec,
                      const FuncNode &node,
-                     const TacticalContext &ctx,
-                     DominanceLatticeLevel level,
+                     const TacticContext &ctx,
+                     FusionDepth level,
                      const std::vector<int64_t> *compute_box = nullptr);
 
 void retile_attached_gpu_shared(FuncScheduleSpec &spec,
                                 const FuncNode &node,
-                                const TacticalContext &ctx,
+                                const TacticContext &ctx,
                                 const std::vector<int64_t> &compute_box,
                                 const FuncScheduleSpec *host_spec = nullptr);
 
@@ -86,7 +86,7 @@ void retile_attached_gpu_shared(FuncScheduleSpec &spec,
 // configuring GPU cooperative load thread shapes, bank-conflict coprime alignment, and `cp.async`
 // upgrades when `adapt_gpu_threads` is true. Optional `override_gpu_bx`/`override_gpu_by` let
 // halo-shrunk consumers keep warp-aligned cooperative loader threads.
-StagingSpec build_edge_staging_spec(const TacticalContext &ctx,
+StagingSpec build_edge_staging_spec(const TacticContext &ctx,
                                     const FuncNode &pnode,
                                     PlacementKind prod_placement,
                                     const FuncNode &anchor_node,
@@ -105,8 +105,8 @@ double effective_root_buffer_bytes(const FuncNode &node, const FuncScheduleSpec 
 std::string sparse_gather_diagnostic(const ExplainContext &ctx, int func_idx);
 
 // CEGAR bottleneck & loop-manipulation helpers.
-std::vector<int> resolve_cegar_bottlenecks(const TacticalContext &ctx);
-FuncProfileMetrics lookup_func_metrics(const TacticalContext &ctx, const std::string &name);
+std::vector<int> resolve_cegar_bottlenecks(const TacticContext &ctx);
+FuncProfileMetrics lookup_func_metrics(const TacticContext &ctx, const std::string &name);
 
 void clear_compute_with_links(ScheduleTree &tree, const std::string &func_name);
 
@@ -127,7 +127,7 @@ bool is_fused_source_var(const StageScheduleSpec &st, const std::string &var);
 
 double estimate_func_alu_per_byte(const FuncNode &node, const FuncProfileMetrics &metrics);
 
-int cegar_lanes(const FuncNode &node, const HardwareModel &hw_model);
+int natural_output_lanes(const FuncNode &node, const HardwareModel &hw_model);
 
 void split_loop_in_place(StageScheduleSpec &st,
                          const std::string &var,

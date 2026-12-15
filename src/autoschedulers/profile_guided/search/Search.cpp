@@ -462,8 +462,8 @@ std::vector<int> heavy_subgraphs(const SearchInputs &in) {
 // `tree` with cheap-to-recompute producers inlined and bindings/legality re-applied.
 ScheduleTree with_recompute_inlining(const SearchInputs &in, ScheduleTree tree) {
     inline_cheaper_to_recompute(tree, in.dag);
-    apply_hardware_binding_and_legality(tree, in.dag, in.trace, in.target, in.hw_model.raw_profile,
-                                        in.options.tuning.grammar);
+    legalize_schedule(tree, in.dag, in.trace, in.target, in.hw_model.raw_profile,
+                      in.options.tuning.grammar);
     return tree;
 }
 
@@ -824,9 +824,9 @@ std::vector<ScheduleTree> build_grafted_seed_composites(const SearchInputs &in,
         for (size_t i = 0; i < pyr_base.funcs.size() && i < in.baseline_tree.funcs.size(); ++i) {
             pyr_base.funcs[i].lock_mask = in.baseline_tree.funcs[i].lock_mask;
         }
-        const TacticalContext pctx{in.dag, in.trace, in.target, in.hw_model, in.options.tuning};
+        const TacticContext pctx{in.dag, in.trace, in.target, in.hw_model, in.options.tuning};
         const std::vector<ScheduleMove> pmoves =
-            TacticRegistry::default_registry().propose_moves(pctx, pyr_base, TacticTrigger::GroupMerge);
+            TacticRegistry::default_registry().propose_legal_moves(pctx, pyr_base, TacticTrigger::GroupMerge);
         const int max_pyr_seeds = (std::max)(1, in.options.tuning.tactics.pyramid_graft_max_seeds);
         int added_pyr = 0;
         for (const ScheduleMove &mv : pmoves) {
@@ -945,11 +945,11 @@ void merge_tactical_groups(const SearchInputs &in, SearchState &st) {
     }
 
     for (int pass = 0; pass < 2 && !st.timer.expired(phase4_reserve + 1.0); ++pass) {
-        const TacticalContext tctx =
-            TacticalContext{in.dag, in.trace, in.target, in.hw_model, in.options.tuning}
+        const TacticContext tctx =
+            TacticContext{in.dag, in.trace, in.target, in.hw_model, in.options.tuning}
                 .with_telemetry(st.best_metrics.empty() ? nullptr : &st.best_metrics);
         std::vector<ScheduleMove> raw_moves =
-            TacticRegistry::default_registry().propose_moves(tctx, st.best_tree);
+            TacticRegistry::default_registry().propose_legal_moves(tctx, st.best_tree);
         std::vector<ScheduleMove> merge_moves;
         std::vector<ScheduleTree> merge_batch;
         for (ScheduleMove &mv : raw_moves) {
@@ -1143,7 +1143,7 @@ double predict_move_ns(const SurrogateModel &surrogate,
                        const HardwareModel &hw_model,
                        const std::map<std::string, FuncProfileMetrics> &best_metrics,
                        SurrogateRoundEntry &round_log) {
-    const ScheduleDiagnosis diag = analyze_schedule_state(dag, trace, mv.candidate, hw_model);
+    const ScheduleSimulation diag = simulate_schedule(dag, trace, mv.candidate, hw_model);
     const HardwareProfile &hw = hw_model.raw_profile;
     double total_ns = 0.0;
     for (size_t i = 0; i < dag.nodes.size(); ++i) {
@@ -1228,7 +1228,7 @@ std::vector<ScheduleMove> filter_and_rank_cegar_moves(const SearchInputs &in,
 
     for (ScheduleMove &mv : raw_moves) {
         const int sg_id = std::clamp(mv.subgraph_id, 0, num_subgraphs - 1);
-        apply_hardware_binding_and_legality(
+        legalize_schedule(
             mv.candidate, in.dag, &trace_ref, in.target, hw, in.options.tuning.grammar);
         PruneDecision pd = evaluate_and_prune_subgraph(
             mv.candidate, in.dag, trace_ref, sg_id, in.target, hw,
@@ -1268,8 +1268,8 @@ int run_one_cegar_round(const SearchInputs &in, SearchState &st, int round, doub
         return 0;
     }
 
-    const TacticalContext tctx =
-        TacticalContext{in.dag, in.trace, in.target, in.hw_model, in.options.tuning}
+    const TacticContext tctx =
+        TacticContext{in.dag, in.trace, in.target, in.hw_model, in.options.tuning}
             .with_telemetry(&st.best_metrics)
             .with_baseline(&in.baseline_tree)
             .with_bottlenecks(&bottleneck_indices);
@@ -1427,7 +1427,7 @@ ScheduleTree select_verified_winner(const SearchInputs &in, SearchState &st, Equ
 void guard_and_confirm(const SearchInputs &in, SearchState &st) {
     const HardwareProfile &hw = in.hw_model.raw_profile;
     ScheduleTree emitted = st.best_tree;
-    apply_hardware_binding_and_legality(
+    legalize_schedule(
         emitted, in.dag, in.trace, in.target, hw,
         in.options.tuning.grammar);
     synthesize_fast_path_guards(
@@ -1654,7 +1654,7 @@ PreparedSeedState prepare_lifted_seed_and_freeze_cold_stages(const Pipeline &pip
             aslog(1) << "ProfileGuided: mode=retarget (preserving placement skeleton across "
                      << num_lifted_touched << " funcs).\n";
         } else if (eff_mode == ScheduleMode::Refine) {
-            apply_hardware_binding_and_legality(
+            legalize_schedule(
                 *state.working_seed, dag, trace.trace_succeeded ? &trace : nullptr,
                 target, hw, options.tuning.grammar);
 
@@ -1698,7 +1698,7 @@ PreparedSeedState prepare_lifted_seed_and_freeze_cold_stages(const Pipeline &pip
                          *lifted_schedule :
                          generate_baseline_schedule(dag, target, hw, options.tuning, seed_ptr);
     if (eff_mode == ScheduleMode::Refine) {
-        apply_hardware_binding_and_legality(
+        legalize_schedule(
             state.baseline, dag, trace.trace_succeeded ? &trace : nullptr,
             target, hw, options.tuning.grammar);
     }

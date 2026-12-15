@@ -316,7 +316,7 @@ bool should_inline_in_lattice(const FuncGraphInfo &dag,
             // `equalize` fused into `output`) rarely hurt; 4+ realized sibling ComputeAt loops
             // (e.g. `deinterleaved` feeding 12 demosaic buffers in `camera_pipe`) each execute
             // their own loop nest and would duplicate upstream work + explode LLVM compile time.
-            const std::vector<int> sinks = resolve_group_sinks(dag, cand);
+            const std::vector<int> sinks = root_host_indices(dag, cand);
             std::set<int> distinct_hosts;
             for (const auto &[c_idx, _] : read_sites) {
                 const int h = (c_idx >= 0 && static_cast<size_t>(c_idx) < sinks.size() &&
@@ -340,7 +340,7 @@ bool should_inline_in_lattice(const FuncGraphInfo &dag,
 // Attempts to fuse GPU producer `node` (`idx`) into root host `hnode` (`common_host`): first via
 // thread-private `MemoryType::Register` at `inner_var` when zero cross-thread halo exists, and
 // otherwise into liveness-packed `MemoryType::GPUShared` at `outer_var`.
-bool try_fuse_gpu_producer_in_lattice(const TacticalContext &ctx,
+bool try_fuse_gpu_producer_in_lattice(const TacticContext &ctx,
                                       ScheduleTree &cand,
                                       int idx,
                                       const FuncNode &node,
@@ -396,7 +396,7 @@ bool try_fuse_gpu_producer_in_lattice(const TacticalContext &ctx,
                     }
                 }
                 GPUCandidateConfig reg_gcfg;
-                reg_gcfg.lattice_level = DominanceLatticeLevel::InnerSubtileComputeAt;
+                reg_gcfg.lattice_level = FusionDepth::InnerSubtileComputeAt;
                 apply_stage_schedules(ps, node, ctx.trace, ctx.target,
                                       ctx.hw_model.raw_profile, CPUCandidateConfig{},
                                       reg_gcfg, ctx.tuning.grammar, &tbox);
@@ -462,9 +462,9 @@ bool try_fuse_gpu_producer_in_lattice(const TacticalContext &ctx,
 // When `keep_high_fanout_root` is true (CPU), producers with >= 3 consumers stay at `ComputeRoot`
 // with balanced per-core `tile_y` and sibling `compute_with` fusion to avoid redundant halo work
 // on wide multi-branch diamond DAGs.
-bool sweep_subgraph_lattice(const TacticalContext &ctx,
+bool sweep_subgraph_lattice(const TacticContext &ctx,
                             const Subgraph &sg,
-                            DominanceLatticeLevel target_level,
+                            FusionDepth target_level,
                             bool allow_inline,
                             ScheduleTree &cand,
                             bool keep_high_fanout_root = false,
@@ -553,7 +553,7 @@ bool sweep_subgraph_lattice(const TacticalContext &ctx,
                     std::clamp<int64_t>((ext_y + target_tasks - 1) / target_tasks, 4,
                                         (std::max)(4, ttune.max_tile_y_factor / 4)));
                 CPUCandidateConfig rcfg;
-                rcfg.lattice_level = DominanceLatticeLevel::AllRoot;
+                rcfg.lattice_level = FusionDepth::AllRoot;
                 rcfg.tile_y = ty;
                 rcfg.fuse_outer_parallel = true;
                 apply_stage_schedules(cand.funcs[static_cast<size_t>(idx)], node, ctx.trace,
@@ -602,7 +602,7 @@ bool sweep_subgraph_lattice(const TacticalContext &ctx,
         }
 
         // Resolve single common root host among all effective read sites.
-        const std::vector<int> sinks = resolve_group_sinks(ctx.dag, cand);
+        const std::vector<int> sinks = root_host_indices(ctx.dag, cand);
         int common_host = -1;
         for (const auto &[c_idx, _] : read_sites) {
             if (c_idx < 0 || static_cast<size_t>(c_idx) >= sinks.size() || sinks[static_cast<size_t>(c_idx)] < 0) {
@@ -677,7 +677,7 @@ bool sweep_subgraph_lattice(const TacticalContext &ctx,
             }
         } else {
             const bool want_slide =
-                (target_level == DominanceLatticeLevel::SlidingRing) &&
+                (target_level == FusionDepth::SlidingRing) &&
                 !inner_var.empty() && node.root_bounds.size() >= 2 &&
                 !any_stage(node, [](const StageAnalysis &sa) {
                     return sa.has_scatter_store || sa.has_sequential_self_dep;
@@ -744,7 +744,7 @@ bool sweep_subgraph_lattice(const TacticalContext &ctx,
                                     place_compute_at(cand, ctx.dag, idx, hnode.name, inner_var,
                                                      MemoryType::Stack, /*hoist_storage=*/false)) {
                                     retile_attached(cand.funcs[static_cast<size_t>(idx)], node, ctx,
-                                                    DominanceLatticeLevel::SlidingRing, &rbox);
+                                                    FusionDepth::SlidingRing, &rbox);
                                     active_l2[static_cast<size_t>(common_host)] += rbytes;
                                     changed = true;
                                     continue;
@@ -777,7 +777,7 @@ bool sweep_subgraph_lattice(const TacticalContext &ctx,
                                     place_compute_at(cand, ctx.dag, idx, hnode.name, xo_var,
                                                      MemoryType::Stack, /*hoist_storage=*/false)) {
                                     retile_attached(cand.funcs[static_cast<size_t>(idx)], node, ctx,
-                                                    DominanceLatticeLevel::InnerSubtileComputeAt, &xbox);
+                                                    FusionDepth::InnerSubtileComputeAt, &xbox);
                                     active_l2[static_cast<size_t>(common_host)] += xbytes;
                                     changed = true;
                                     continue;
@@ -801,7 +801,7 @@ bool sweep_subgraph_lattice(const TacticalContext &ctx,
                                 if (place_compute_at(cand, ctx.dag, idx, hnode.name, inner_var,
                                                      rmem, /*hoist_storage=*/false)) {
                                     retile_attached(cand.funcs[static_cast<size_t>(idx)], node, ctx,
-                                                    DominanceLatticeLevel::SlidingRing, &rbox);
+                                                    FusionDepth::SlidingRing, &rbox);
                                     active_l2[static_cast<size_t>(common_host)] += rbytes;
                                     changed = true;
                                     continue;
@@ -818,7 +818,7 @@ bool sweep_subgraph_lattice(const TacticalContext &ctx,
                         slide_box[1] = 1;
                     }
                     retile_attached(cand.funcs[static_cast<size_t>(idx)], node, ctx,
-                                    DominanceLatticeLevel::SlidingRing, &slide_box);
+                                    FusionDepth::SlidingRing, &slide_box);
                     active_l2[static_cast<size_t>(common_host)] += eff_ring_bytes;
                     changed = true;
                     continue;
@@ -832,7 +832,7 @@ bool sweep_subgraph_lattice(const TacticalContext &ctx,
                 place_compute_at(cand, ctx.dag, idx, hnode.name, at_v, mem,
                                  /*hoist_storage=*/false)) {
                 retile_attached(cand.funcs[static_cast<size_t>(idx)], node, ctx,
-                                DominanceLatticeLevel::OuterTileComputeAt, &pbox);
+                                FusionDepth::OuterTileComputeAt, &pbox);
                 active_l2[static_cast<size_t>(common_host)] += pbox_bytes;
                 changed = true;
             } else if (read_sites.size() == 1 &&
@@ -895,7 +895,7 @@ bool sweep_subgraph_lattice(const TacticalContext &ctx,
                             if (place_compute_at(cand, ctx.dag, idx, target_anc->name, target_var,
                                                  rmem, /*hoist_storage=*/false)) {
                                 retile_attached(cand.funcs[static_cast<size_t>(idx)], node, ctx,
-                                                DominanceLatticeLevel::OuterTileComputeAt, &rbox);
+                                                FusionDepth::OuterTileComputeAt, &rbox);
                                 box_of[static_cast<size_t>(idx)] = rbox;
                                 active_l2[static_cast<size_t>(common_host)] += rbytes;
                                 changed = true;
@@ -979,7 +979,7 @@ std::pair<int, int> choose_balanced_tile_grid(int target_tasks, int64_t w, int64
 // partitions them into L2-resident sliding-window chunks of `K` stages separated by `ComputeRoot`
 // checkpoints tiled into coarse 2D tiles matching the physical core count so halo warm-up
 // overhead stays small (< 10%) while eliminating most DRAM round-trips.
-void propose_chunked_stencil_chain(const TacticalContext &ctx,
+void propose_chunked_stencil_chain(const TacticContext &ctx,
                                    const ScheduleTree &base_tree,
                                    const Subgraph &sg,
                                    std::vector<ScheduleMove> &out) {
@@ -1214,7 +1214,7 @@ void propose_chunked_stencil_chain(const TacticalContext &ctx,
 // stages any common `ComputeRoot` operand `P` read by >= 2 members of the sibling group through
 // a single `.in(...)` tile in `GPUShared`/`GPUSharedAsync` (GPU) or `Stack` (CPU) so both
 // co-scheduled siblings share one on-chip load instead of duplicating DRAM traffic.
-void propose_coscheduled_sibling_staging(const TacticalContext &ctx,
+void propose_coscheduled_sibling_staging(const TacticContext &ctx,
                                          const ScheduleTree &fused_tree,
                                          const Subgraph &sg,
                                          std::vector<ScheduleMove> &out) {
@@ -1310,7 +1310,7 @@ void propose_coscheduled_sibling_staging(const TacticalContext &ctx,
     }
 }
 
-void propose_sibling_fusion(const TacticalContext &ctx,
+void propose_sibling_fusion(const TacticContext &ctx,
                             const ScheduleTree &base_tree,
                             std::vector<ScheduleMove> &out) {
     for (const Subgraph &sg : ctx.dag.subgraphs) {
@@ -1344,7 +1344,7 @@ void propose_sibling_fusion(const TacticalContext &ctx,
 
 // Whole-subgraph vertical producer-consumer lattice fusion and horizontal sibling `compute_with`
 // fusion tactic parameterized purely over `ScheduleState` and `MemoryHierarchy` budgets.
-void propose(const TacticalContext &ctx,
+void propose(const TacticContext &ctx,
              const ScheduleTree &base_tree,
              std::vector<ScheduleMove> &out) {
     const bool want_vertical =
@@ -1372,7 +1372,7 @@ void propose(const TacticalContext &ctx,
             continue;
         }
         const std::string &sink_name = ctx.dag.nodes[static_cast<size_t>(sg.func_indices.back())].name;
-        auto try_variant = [&](DominanceLatticeLevel lvl, bool allow_inl, const std::string &desc,
+        auto try_variant = [&](FusionDepth lvl, bool allow_inl, const std::string &desc,
                                bool keep_high_fanout = false, bool preserve_gpu_hubs = false) {
             ScheduleTree cand = base_tree;
             if (sweep_subgraph_lattice(ctx, sg, lvl, allow_inl, cand, keep_high_fanout, preserve_gpu_hubs) &&
@@ -1405,20 +1405,20 @@ void propose(const TacticalContext &ctx,
             if (!has_gpu_hubs ||
                 static_cast<int>(sg.func_indices.size()) <=
                     ctx.tuning.tactics.non_inlined_lattice_max_nodes) {
-                try_variant(DominanceLatticeLevel::OuterTileComputeAt, /*allow_inl=*/false,
+                try_variant(FusionDepth::OuterTileComputeAt, /*allow_inl=*/false,
                             "fused subgraph producers into liveness-packed GPUShared tiles without stencil inlining");
             }
-            try_variant(DominanceLatticeLevel::OuterTileComputeAt, /*allow_inl=*/true,
+            try_variant(FusionDepth::OuterTileComputeAt, /*allow_inl=*/true,
                         "fused subgraph producers into liveness-packed GPUShared tiles and inlined pointwise helpers");
             if (has_gpu_hubs) {
-                try_variant(DominanceLatticeLevel::OuterTileComputeAt, /*allow_inl=*/true,
+                try_variant(FusionDepth::OuterTileComputeAt, /*allow_inl=*/true,
                             "fused multi-consumer GPU stencil hubs into GPUShared/Register while inlining single-consumer helpers",
                             /*keep_high_fanout=*/false, /*preserve_gpu_hubs=*/true);
             }
         } else {
-            try_variant(DominanceLatticeLevel::SlidingRing, /*allow_inl=*/true,
+            try_variant(FusionDepth::SlidingRing, /*allow_inl=*/true,
                         "fused subgraph producers into L1/L2 sliding-window rings and inlined cheap helpers");
-            try_variant(DominanceLatticeLevel::OuterTileComputeAt, /*allow_inl=*/true,
+            try_variant(FusionDepth::OuterTileComputeAt, /*allow_inl=*/true,
                         "fused subgraph producers into per-tile L1/L2 buffers");
             propose_chunked_stencil_chain(ctx, base_tree, sg, out);
             bool has_high_fanout = false;
@@ -1434,15 +1434,15 @@ void propose(const TacticalContext &ctx,
             const FuncScheduleSpec *sink_spec = base_tree.find_func(sink_name);
             const bool sink_is_1d_strip = !has_outer_x_tile_split(sink_node, sink_spec);
             if (has_high_fanout && sink_is_1d_strip) {
-                try_variant(DominanceLatticeLevel::OuterTileComputeAt, /*allow_inl=*/true,
+                try_variant(FusionDepth::OuterTileComputeAt, /*allow_inl=*/true,
                             "kept shared intermediates at root with sibling compute_with and fused tails",
                             /*keep_high_fanout=*/true);
             }
             if (static_cast<int>(sg.func_indices.size()) <=
                 ctx.tuning.tactics.non_inlined_lattice_max_nodes) {
-                try_variant(DominanceLatticeLevel::SlidingRing, /*allow_inl=*/false,
+                try_variant(FusionDepth::SlidingRing, /*allow_inl=*/false,
                             "materialized stencil intermediates as folded sliding rings without inlining");
-                try_variant(DominanceLatticeLevel::OuterTileComputeAt, /*allow_inl=*/false,
+                try_variant(FusionDepth::OuterTileComputeAt, /*allow_inl=*/false,
                             "staged boundary/stencil intermediates into per-tile L1/Stack buffers without inlining");
             }
             // Cascaded chain anchor (`P -> M -> C`): for multi-stage CPU subgraphs, attach
@@ -1452,7 +1452,7 @@ void propose(const TacticalContext &ctx,
             // `histogram@blurz.y`).
             if (sg.func_indices.size() >= 3) {
                 ScheduleTree chain_cand = base_tree;
-                if (sweep_subgraph_lattice(ctx, sg, DominanceLatticeLevel::SlidingRing,
+                if (sweep_subgraph_lattice(ctx, sg, FusionDepth::SlidingRing,
                                            /*allow_inline=*/true, chain_cand)) {
                     const uint64_t l1_half = tier_budget_bytes(ctx, MemoryTierId::L1D) / 2;
                     const uint64_t stack_cap = tier_budget_bytes(ctx, MemoryTierId::CPUStack);
@@ -1515,7 +1515,7 @@ void propose(const TacticalContext &ctx,
                                              MemoryType::Stack, /*hoist_storage=*/false)) {
                             chain_cand.funcs[static_cast<size_t>(fi)].async_producer = false;
                             retile_attached(chain_cand.funcs[static_cast<size_t>(fi)], pnode, ctx,
-                                            DominanceLatticeLevel::InnerSubtileComputeAt);
+                                            FusionDepth::InnerSubtileComputeAt);
                             cascaded.insert(pnode.name);
                             cascaded.insert(mnode.name);
                         }

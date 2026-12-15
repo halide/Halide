@@ -15,7 +15,7 @@ namespace ProfileGuided {
 namespace {
 
 StageScheduleSpec build_zc_slice_stage(const FuncNode &n,
-                                       const TacticalContext &ctx,
+                                       const TacticContext &ctx,
                                        const std::string &pfx,
                                        bool add_zc_par) {
     StageScheduleSpec st;
@@ -93,7 +93,7 @@ bool is_channel_outer_in_cpu_stage(const StageScheduleSpec &st,
 // Re-anchors producers attached to `host_name` (and any `stagings` entries) from old
 // parallel/inner loop names onto the host's updated outer/inner loop vars after loop reorder.
 void reanchor_attached_cpu_children(ScheduleTree &cand,
-                                    const TacticalContext &ctx,
+                                    const TacticContext &ctx,
                                     const std::string &host_name,
                                     const std::string &old_outer,
                                     const std::string &old_inner,
@@ -129,7 +129,7 @@ void reanchor_attached_cpu_children(ScheduleTree &cand,
             }
             if (const FuncNode *pnode = ctx.dag.find_node(fs.func_name)) {
                 CPUCandidateConfig pcfg;
-                pcfg.lattice_level = DominanceLatticeLevel::SlidingRing;
+                pcfg.lattice_level = FusionDepth::SlidingRing;
                 pcfg.inner_permute_non_stride1 = true;
                 apply_stage_schedules(fs, *pnode, ctx.trace, ctx.target, ctx.hw_model.raw_profile,
                                       pcfg, GPUCandidateConfig{}, ctx.tuning.grammar);
@@ -167,7 +167,7 @@ bool has_resample_or_stencil_out(const FuncGraphInfo &dag, const FuncNode &un) {
     return false;
 }
 
-void emit_zc_hoist_for_host(const TacticalContext &ctx,
+void emit_zc_hoist_for_host(const TacticContext &ctx,
                             const ScheduleTree &base_tree,
                             const FuncNode &host_node,
                             const std::vector<int> &members_to_consider,
@@ -223,7 +223,7 @@ void emit_zc_hoist_for_host(const TacticalContext &ctx,
         if (un.stages.size() == 1 && un.stages[0].is_pure && un.root_bounds.size() >= 2) {
             us.stages.push_back(build_zc_slice_stage(un, ctx, "pg_zcu", /*add_zc_par=*/false));
         } else {
-            retile_attached(us, un, ctx, DominanceLatticeLevel::OuterTileComputeAt);
+            retile_attached(us, un, ctx, FusionDepth::OuterTileComputeAt);
         }
         mutated.insert(un.name);
     }
@@ -260,7 +260,7 @@ bool cone_has_external_anchor(const ScheduleTree &base_tree, const FuncGraphInfo
 // Coordinates GPU multi-octave pyramid roots with resolution-adaptive `(bx, by)` block
 // shapes (shrinking blocks on coarse octaves, 2x2 thread coarsening on fine octaves) and
 // proactive `never_partition_all()` to prevent `PartitionLoops` IR/PTX compile blowup.
-void propose_gpu_pyramid_octaves(const TacticalContext &ctx,
+void propose_gpu_pyramid_octaves(const TacticContext &ctx,
                                  const ScheduleTree &base_tree,
                                  std::vector<ScheduleMove> &out) {
     const HardwareProfile &hw = ctx.hw_model.raw_profile;
@@ -288,7 +288,7 @@ void propose_gpu_pyramid_octaves(const TacticalContext &ctx,
         const int64_t ext_x = node.root_bounds[0].extent_est;
         const int64_t ext_y = node.root_bounds[1].extent_est;
         GPUCandidateConfig gcfg;
-        gcfg.lattice_level = DominanceLatticeLevel::AllRoot;
+        gcfg.lattice_level = FusionDepth::AllRoot;
         if (ext_x <= 64 || ext_y <= 64) {
             gcfg.bx = 8;
             gcfg.by = 8;
@@ -339,7 +339,7 @@ void propose_gpu_pyramid_octaves(const TacticalContext &ctx,
 // Aligns 3D CPU pyramid root storage to row-interleaved `(x, c, y)` (preserving unit-stride
 // SIMD on `x` while keeping all `c` channels in one TLB plane) and disables boundary loop
 // partitioning (`never_partition_all`) across multi-octave CPU pyramid stages.
-void propose_cpu_pyramid_octave_layout(const TacticalContext &ctx,
+void propose_cpu_pyramid_octave_layout(const TacticContext &ctx,
                                        const ScheduleTree &base_tree,
                                        std::vector<ScheduleMove> &out) {
     ScheduleTree cand = base_tree;
@@ -399,7 +399,7 @@ void propose_cpu_pyramid_octave_layout(const TacticalContext &ctx,
                         FuncScheduleSpec scratch = *orig;
                         scratch.storage_order.clear();
                         CPUCandidateConfig ccfg;
-                        ccfg.lattice_level = DominanceLatticeLevel::SlidingRing;
+                        ccfg.lattice_level = FusionDepth::SlidingRing;
                         ccfg.inner_permute_non_stride1 = true;
                         apply_stage_schedules(scratch, node, ctx.trace, ctx.target,
                                               ctx.hw_model.raw_profile, ccfg, GPUCandidateConfig{},
@@ -496,7 +496,7 @@ void collect_zc_pyramid_cone(const FuncGraphInfo &dag,
     }
 }
 
-void propose_zc_hoist(const TacticalContext &ctx,
+void propose_zc_hoist(const TacticContext &ctx,
                       const ScheduleTree &base_tree,
                       const FuncNode &snode,
                       uint64_t llc_cap,
@@ -592,7 +592,7 @@ std::string diagnose_missed(const ExplainContext &ctx, int func_idx) {
     return {};
 }
 
-void propose(const TacticalContext &ctx,
+void propose(const TacticContext &ctx,
              const ScheduleTree &base_tree,
              std::vector<ScheduleMove> &out) {
     if (ctx.dag.max_pyramid_depth < 2) {

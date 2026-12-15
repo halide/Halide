@@ -29,12 +29,12 @@ FuncScheduleSpec build_safe_root_func_spec(const FuncNode &node,
 // demotes illegal loop bindings, rebuilds illegal Funcs as safe roots, and drops or repairs
 // directives (async, prefetch, specialize, virtual nodes, compute_with, bound_extent) that the
 // final loop nests cannot support.
-void apply_hardware_binding_and_legality(ScheduleTree &tree,
-                                         const FuncGraphInfo &dag,
-                                         const TraceReport *trace,
-                                         const Target &target,
-                                         const HardwareProfile &hw,
-                                         const GrammarConfig &gtune = GrammarConfig{});
+void legalize_schedule(ScheduleTree &tree,
+                       const FuncGraphInfo &dag,
+                       const TraceReport *trace,
+                       const Target &target,
+                       const HardwareProfile &hw,
+                       const GrammarConfig &gtune = GrammarConfig{});
 
 }  // namespace ProfileGuided
 }  // namespace Autoscheduler

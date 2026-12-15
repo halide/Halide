@@ -180,7 +180,7 @@ struct EvaluatedFuncState {
     AnalyticalFuncCost cost;
 };
 
-struct ScheduleDiagnosis {
+struct ScheduleSimulation {
     bool legal = true;
     bool capacities_feasible = true;
     std::string reject_reason;
@@ -193,19 +193,19 @@ struct ScheduleDiagnosis {
 // Evaluates `tree` (optionally scoped to `subgraph_id`, or `-1` for the whole pipeline) against
 // `dag` and `hw_model`, populating simulated loops, exact `box_required` footprints, liveness
 // intervals, static legality/capacity status, and analytical Roofline costs.
-ScheduleDiagnosis analyze_schedule_state(const FuncGraphInfo &dag,
-                                         const TraceReport *trace,
-                                         const ScheduleTree &tree,
-                                         const HardwareModel &hw_model,
-                                         int subgraph_id = -1);
+ScheduleSimulation simulate_schedule(const FuncGraphInfo &dag,
+                                     const TraceReport *trace,
+                                     const ScheduleTree &tree,
+                                     const HardwareModel &hw_model,
+                                     int subgraph_id = -1);
 
 // Convenience wrapper returning `diag.total_objective_ns` if legal and capacity-feasible, or
 // `+infinity` otherwise. Used by tactics and analytical multi-step tactical beam search.
-double estimate_schedule_objective_ns(const FuncGraphInfo &dag,
-                                      const TraceReport *trace,
-                                      const ScheduleTree &tree,
-                                      const HardwareModel &hw_model,
-                                      int subgraph_id = -1);
+double simulated_objective_ns(const FuncGraphInfo &dag,
+                              const TraceReport *trace,
+                              const ScheduleTree &tree,
+                              const HardwareModel &hw_model,
+                              int subgraph_id = -1);
 
 }  // namespace ProfileGuided
 }  // namespace Autoscheduler

@@ -499,16 +499,16 @@ std::string snapshot_case(const Fixture &fx, Pipeline &pipeline, const GoldenTar
     o << "roofline_winner_ns=" << fmt_double(total_roofline_ns(winner), "%.4g") << "\n";
     dump_schedule(o, "roofline_winner", winner, dag, target);
 
-    const TacticalContext ctx = TacticalContext{dag, nullptr, target, hm, tuning}.with_baseline(&baseline);
+    const TacticContext ctx = TacticContext{dag, nullptr, target, hm, tuning}.with_baseline(&baseline);
     dump_moves(o, "default_registry(analytical_seed)",
-               TacticRegistry::default_registry().propose_moves(ctx, seed.tree));
+               TacticRegistry::default_registry().propose_legal_moves(ctx, seed.tree));
 
     // The CEGAR registry is driven by profiler telemetry; feed it synthetic, deterministic
     // counters so its proposal logic is still pinned.
     std::vector<int> bottlenecks;
     const std::map<std::string, FuncProfileMetrics> telemetry = synthetic_telemetry(dag, winner, &bottlenecks);
     o << "synthetic_bottlenecks=" << join(bottlenecks) << "\n";
-    const TacticalContext cegar_ctx = ctx.with_telemetry(&telemetry).with_bottlenecks(&bottlenecks);
+    const TacticContext cegar_ctx = ctx.with_telemetry(&telemetry).with_bottlenecks(&bottlenecks);
     dump_moves(o, "cegar_registry_raw(roofline_winner)",
                TacticRegistry::default_registry().propose_raw_moves(cegar_ctx, winner, TacticTrigger::Cegar));
     return o.str();

@@ -64,7 +64,7 @@ void emit_move(std::vector<ScheduleMove> &out,
                                domains_mask});
 }
 
-uint64_t tier_budget_bytes(const TacticalContext &ctx, MemoryTierId tier) {
+uint64_t tier_budget_bytes(const TacticContext &ctx, MemoryTierId tier) {
     return ctx.hw_model.memory.effective_budget(tier, fallback_tier_budget(ctx.tuning.tactics, tier));
 }
 
@@ -103,7 +103,7 @@ bool is_zero_alu_alias(const FuncGraphInfo &dag,
     return true;
 }
 
-std::vector<int> resolve_group_sinks(const FuncGraphInfo &dag, const ScheduleTree &tree) {
+std::vector<int> root_host_indices(const FuncGraphInfo &dag, const ScheduleTree &tree) {
     const int n = static_cast<int>(dag.nodes.size());
     std::vector<int> sink(static_cast<size_t>(n), -1);
     for (int i = n - 1; i >= 0; --i) {
@@ -191,8 +191,8 @@ bool find_root_host_anchors(const FuncNode &host_node,
 
 void retile_attached(FuncScheduleSpec &spec,
                      const FuncNode &node,
-                     const TacticalContext &ctx,
-                     DominanceLatticeLevel level,
+                     const TacticContext &ctx,
+                     FusionDepth level,
                      const std::vector<int64_t> *compute_box) {
     CPUCandidateConfig ccfg;
     ccfg.lattice_level = level;
@@ -202,7 +202,7 @@ void retile_attached(FuncScheduleSpec &spec,
 
 void retile_attached_gpu_shared(FuncScheduleSpec &spec,
                                 const FuncNode &node,
-                                const TacticalContext &ctx,
+                                const TacticContext &ctx,
                                 const std::vector<int64_t> &compute_box,
                                 const FuncScheduleSpec *host_spec) {
     GPUCandidateConfig gcfg;
@@ -310,7 +310,7 @@ std::string sparse_gather_diagnostic(const ExplainContext &ctx, int func_idx) {
     return {};
 }
 
-std::vector<int> resolve_cegar_bottlenecks(const TacticalContext &ctx) {
+std::vector<int> resolve_cegar_bottlenecks(const TacticContext &ctx) {
     if (ctx.bottleneck_indices != nullptr) {
         return *ctx.bottleneck_indices;
     }
@@ -338,7 +338,7 @@ std::vector<int> resolve_cegar_bottlenecks(const TacticalContext &ctx) {
     return out;
 }
 
-FuncProfileMetrics lookup_func_metrics(const TacticalContext &ctx, const std::string &name) {
+FuncProfileMetrics lookup_func_metrics(const TacticContext &ctx, const std::string &name) {
     if (ctx.telemetry != nullptr) {
         if (auto it = ctx.telemetry->find(name); it != ctx.telemetry->end()) {
             return it->second;
@@ -423,7 +423,7 @@ double estimate_func_alu_per_byte(const FuncNode &node, const FuncProfileMetrics
     return total_alu_est / total_bytes_obs;
 }
 
-int cegar_lanes(const FuncNode &node, const HardwareModel &hw_model) {
+int natural_output_lanes(const FuncNode &node, const HardwareModel &hw_model) {
     return !node.output_types.empty() ? hw_model.raw_profile.simd.natural_lanes(node.output_types[0]) : 4;
 }
 
@@ -448,7 +448,7 @@ void split_loop_in_place(StageScheduleSpec &st,
     st.reorder_vars = std::move(order);
 }
 
-StagingSpec build_edge_staging_spec(const TacticalContext &ctx,
+StagingSpec build_edge_staging_spec(const TacticContext &ctx,
                                     const FuncNode &pnode,
                                     PlacementKind prod_placement,
                                     const FuncNode &anchor_node,

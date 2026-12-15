@@ -14,7 +14,7 @@ namespace ProfileGuided {
 
 namespace {
 
-void propose_gather_scatter_moves(const TacticalContext &ctx,
+void propose_gather_scatter_moves(const TacticContext &ctx,
                                   const ScheduleTree &base_tree,
                                   const FuncNode &node,
                                   const FuncProfileMetrics &metrics,
@@ -97,7 +97,7 @@ void propose_gather_scatter_moves(const TacticalContext &ctx,
                 if (orig->has_lock(ScheduleLock::SplitFactors)) {
                     break;
                 }
-                sp.factor = (std::max)(sp.factor, cegar_lanes(node, ctx.hw_model));
+                sp.factor = (std::max)(sp.factor, natural_output_lanes(node, ctx.hw_model));
                 set_loop_annotation(new_st, v0, LoopAnnotation::Serial);
                 set_loop_annotation(new_st, v1, LoopAnnotation::Vectorize);
                 if (set_stage_loops(cand, ctx.dag, node.topo_index, std::move(new_st))) {
@@ -120,7 +120,7 @@ void propose_gather_scatter_moves(const TacticalContext &ctx,
     }
 }
 
-void propose_cross_cut_storage_order_moves(const TacticalContext &ctx,
+void propose_cross_cut_storage_order_moves(const TacticContext &ctx,
                                            const ScheduleTree &base_tree,
                                            const FuncNode &node,
                                            std::vector<ScheduleMove> &out) {
@@ -166,7 +166,7 @@ void propose_cross_cut_storage_order_moves(const TacticalContext &ctx,
     }
 }
 
-void propose(const TacticalContext &ctx,
+void propose(const TacticContext &ctx,
              const ScheduleTree &base_tree,
              std::vector<ScheduleMove> &out) {
     for (int b_idx : resolve_cegar_bottlenecks(ctx)) {

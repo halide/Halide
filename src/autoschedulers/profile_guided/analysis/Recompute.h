@@ -23,7 +23,7 @@ void mark_cheaper_to_recompute(const Target &target,
 // Rewrites `ComputeRoot` placements of `prefer_inline` Funcs to `ComputeInline` when no other Func
 // is computed, stored, fused, or prefetched relative to them, and returns the number rewritten.
 // Placements locked by the caller are kept. `tree.funcs` must be index-aligned with `dag.nodes`;
-// the caller normalizes the rewritten specs (`apply_hardware_binding_and_legality`).
+// the caller normalizes the rewritten specs (`legalize_schedule`).
 int inline_cheaper_to_recompute(ScheduleTree &tree, const FuncGraphInfo &dag);
 
 // True when no Func in `tree` is computed, stored, fused, or prefetched relative to `func_name`.

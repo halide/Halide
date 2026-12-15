@@ -110,7 +110,7 @@ PGAS_TEST(shared_memory_footprints_and_broken_anchor_detection) {
         fs->memory_type = MemoryType::GPUShared;
     }
 
-    ScheduleDiagnosis diag = analyze_schedule_state(dag, nullptr, tree, gpu_hm);
+    ScheduleSimulation diag = simulate_schedule(dag, nullptr, tree, gpu_hm);
     PGAS_CHECK(diag.legal);
     // Single stage is ~(34x18)*4 = 2448 B; two simultaneous stages = ~4900 B > 4608 B budget,
     // while three summed naively would be ~7300 B. Verify exact footprint & broken-anchor detection.
@@ -118,10 +118,10 @@ PGAS_TEST(shared_memory_footprints_and_broken_anchor_detection) {
     PGAS_CHECK(s2_st.compute_box.size() == 2 && s2_st.compute_box[0] == 34 && s2_st.compute_box[1] == 16);
     PGAS_CHECK(diag.total_runtime_ns > 0.0);
 
-    // Invalid compute_at_var is caught cleanly by ScheduleState::analyze_schedule_state.
+    // Invalid compute_at_var is caught cleanly by ScheduleState::simulate_schedule.
     ScheduleTree bad = tree;
     bad.find_func(s1.name())->compute_at_var = "nonexistent_loop_var";
-    ScheduleDiagnosis bad_diag = analyze_schedule_state(dag, nullptr, bad, gpu_hm);
+    ScheduleSimulation bad_diag = simulate_schedule(dag, nullptr, bad, gpu_hm);
     PGAS_CHECK(!bad_diag.legal);
 
     return true;
@@ -145,7 +145,7 @@ PGAS_TEST(schedule_state_rdom_compute_and_transitive_inline_ops) {
         Pipeline p(C);
         FuncGraphInfo dag = analyze_func_graph(p, cpu_t, cpu_hw);
         ScheduleTree tree = generate_baseline_schedule(dag, cpu_t, cpu_hw);
-        ScheduleDiagnosis diag = analyze_schedule_state(dag, nullptr, tree, cpu_hm);
+        ScheduleSimulation diag = simulate_schedule(dag, nullptr, tree, cpu_hm);
         return diag.funcs[dag.find_node(C.name())->topo_index].cost.compute_ns;
     };
     const double ns_k8 = gemm_compute_ns(8);
@@ -165,7 +165,7 @@ PGAS_TEST(schedule_state_rdom_compute_and_transitive_inline_ops) {
     tree.find_func(a.name())->stages.clear();
     tree.find_func(b.name())->placement = PlacementKind::ComputeInline;
     tree.find_func(b.name())->stages.clear();
-    ScheduleDiagnosis diag = analyze_schedule_state(dag, nullptr, tree, cpu_hm);
+    ScheduleSimulation diag = simulate_schedule(dag, nullptr, tree, cpu_hm);
     const int ai = dag.find_node(a.name())->topo_index;
     const int bi = dag.find_node(b.name())->topo_index;
     const int ci = dag.find_node(c.name())->topo_index;

@@ -19,7 +19,7 @@ namespace Internal {
 namespace Autoscheduler {
 namespace ProfileGuided {
 
-enum class DominanceLatticeLevel {
+enum class FusionDepth {
     AllRoot = 0,                // Top of lattice: materialize non-inline producers at ComputeRoot
     OuterTileComputeAt = 1,     // ComputeAt(l_outer): per-task tile/block buffer within L2 / GPUShared
     SlidingRing = 2,            // StoreAt(l_outer) + ComputeAt(l_inner): folded ring buffer within L2
@@ -33,7 +33,7 @@ enum class RDomStrategy {
 };
 
 struct CPUCandidateConfig {
-    DominanceLatticeLevel lattice_level = DominanceLatticeLevel::OuterTileComputeAt;
+    FusionDepth lattice_level = FusionDepth::OuterTileComputeAt;
     bool allow_inline = true;
     int vec_width_mult = 1;  // Multiplier k in k * natural_vector_size(T_stage)
     int tile_x = 0;          // 0 = 1D scanline; >0 = outer X-tile synthesized from F_outer(x)
@@ -69,7 +69,7 @@ struct GPUCandidateConfig {
     bool enable_compute_with = false;
     bool self_wrap_scatter = false;
     bool allow_round_up_outer = false;
-    DominanceLatticeLevel lattice_level = DominanceLatticeLevel::OuterTileComputeAt;
+    FusionDepth lattice_level = FusionDepth::OuterTileComputeAt;
     bool allow_inline = true;
     RDomStrategy rdom_strategy = RDomStrategy::RegisterAccum;
     int rfactor_split = 8;

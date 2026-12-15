@@ -16,7 +16,7 @@ namespace ProfileGuided {
 
 namespace {
 
-void propose_scatter_privatization(const TacticalContext &ctx,
+void propose_scatter_privatization(const TacticContext &ctx,
                                    const ScheduleTree &base_tree,
                                    std::vector<ScheduleMove> &out) {
     for (const FuncNode &node : ctx.dag.nodes) {
@@ -135,7 +135,7 @@ void propose_scatter_privatization(const TacticalContext &ctx,
 
 // Number of parallel workers a reduction's pure parallelism should reach: two warps on GPU, or
 // the effective CPU thread count.
-int reduction_target_parallelism(const TacticalContext &ctx) {
+int reduction_target_parallelism(const TacticContext &ctx) {
     return ctx.hw_model.caps.is_gpu ? (std::max)(32, ctx.hw_model.caps.warp_width * 2) :
                                       (std::max)(2, ctx.hw_model.raw_profile.core_topology.effective_threads());
 }
@@ -154,7 +154,7 @@ const FuncScheduleSpec *unlocked_root_reduction(const FuncNode &node, const Sche
     return spec;
 }
 
-void propose_rfactor_reduction(const TacticalContext &ctx,
+void propose_rfactor_reduction(const TacticContext &ctx,
                                const ScheduleTree &base_tree,
                                std::vector<ScheduleMove> &out) {
     const bool is_gpu = ctx.hw_model.caps.is_gpu;
@@ -212,7 +212,7 @@ void propose_rfactor_reduction(const TacticalContext &ctx,
     }
 }
 
-void propose_atomic_reduction(const TacticalContext &ctx,
+void propose_atomic_reduction(const TacticContext &ctx,
                               const ScheduleTree &base_tree,
                               std::vector<ScheduleMove> &out) {
     const bool is_gpu = ctx.hw_model.caps.is_gpu;
@@ -284,7 +284,7 @@ void propose_atomic_reduction(const TacticalContext &ctx,
 // maps compact scatter histograms (<= 1024 bins, associative/commutative RDom >= 4 * warp)
 // onto warp-lane atomic blocks (`GPUBlock` outer, `GPULane` inner) to avoid block-wide
 // barrier overhead.
-void propose_warp_lane_scatter(const TacticalContext &ctx,
+void propose_warp_lane_scatter(const TacticContext &ctx,
                                const ScheduleTree &base_tree,
                                std::vector<ScheduleMove> &out) {
     if (!ctx.hw_model.caps.is_gpu || !ctx.hw_model.caps.supports_gpu_lanes) {
@@ -430,7 +430,7 @@ std::string diagnose_missed(const ExplainContext &ctx, int func_idx) {
     return {};
 }
 
-void propose(const TacticalContext &ctx,
+void propose(const TacticContext &ctx,
              const ScheduleTree &base_tree,
              std::vector<ScheduleMove> &out) {
     propose_scatter_privatization(ctx, base_tree, out);

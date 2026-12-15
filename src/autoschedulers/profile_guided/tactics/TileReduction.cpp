@@ -20,7 +20,7 @@ namespace ProfileGuided {
 
 namespace {
 
-const FuncNode *find_mma_epilogue(const TacticalContext &ctx,
+const FuncNode *find_mma_epilogue(const TacticContext &ctx,
                                   const ScheduleTree &base_tree,
                                   const FuncNode &prod_node,
                                   const ComputeUnitSpec &unit) {
@@ -53,7 +53,7 @@ const FuncNode *find_mma_epilogue(const TacticalContext &ctx,
     return epilogue;
 }
 
-const FuncNode *find_amx_rhs_operand(const TacticalContext &ctx, const FuncNode &prod_node) {
+const FuncNode *find_amx_rhs_operand(const TacticContext &ctx, const FuncNode &prod_node) {
     for (const EdgeFootprint &ef : prod_node.incoming_edges) {
         if (ef.consumer_stage != 1 || ef.relation.dims.size() != 2) {
             continue;
@@ -101,7 +101,7 @@ std::pair<StageScheduleSpec, StageScheduleSpec> make_mma_stages(const std::strin
 }
 
 bool attach_mma_accumulator(ScheduleTree &cand,
-                            const TacticalContext &ctx,
+                            const TacticContext &ctx,
                             const FuncNode &prod_node,
                             const StageAnalysis &upd_sa,
                             const FuncNode &epilogue,
@@ -121,7 +121,7 @@ bool attach_mma_accumulator(ScheduleTree &cand,
 // Stages raw input wrappers (via `WrapEdge` with peer `compute_with` linking) and
 // single-consumer `RVar`-bound `Func` producers into `MemoryType::GPUShared` at the outermost
 // serial `RVar` loop of a block-register GPU contraction `node`.
-void stage_gpu_contraction_operands_in_shared(const TacticalContext &ctx,
+void stage_gpu_contraction_operands_in_shared(const TacticContext &ctx,
                                               ScheduleTree &cand,
                                               const FuncNode &node,
                                               const FuncScheduleSpec *ps,
@@ -270,7 +270,7 @@ void stage_gpu_contraction_operands_in_shared(const TacticalContext &ctx,
     }
 }
 
-void propose_sme_streaming_move(const TacticalContext &ctx,
+void propose_sme_streaming_move(const TacticContext &ctx,
                                 const ScheduleTree &base_tree,
                                 const FuncNode &node,
                                 const StageAnalysis &sa,
@@ -358,7 +358,7 @@ void propose_sme_streaming_move(const TacticalContext &ctx,
     }
 }
 
-void propose_matrix_tile_move(const TacticalContext &ctx,
+void propose_matrix_tile_move(const TacticContext &ctx,
                               const ScheduleTree &base_tree,
                               const FuncNode &prod_node,
                               const StageAnalysis &upd_sa,
@@ -505,7 +505,7 @@ bool is_spatially_thread_private(const FuncGraphInfo &dag, const FuncNode &node)
     return true;
 }
 
-void propose_accumulator_blocking(const TacticalContext &ctx,
+void propose_accumulator_blocking(const TacticContext &ctx,
                                   const ScheduleTree &base_tree,
                                   std::vector<ScheduleMove> &out) {
     const bool is_gpu = ctx.hw_model.caps.is_gpu;
@@ -587,7 +587,7 @@ void propose_accumulator_blocking(const TacticalContext &ctx,
             for (size_t mt_idx = 0; mt_idx < shapes.size(); ++mt_idx) {
                 const CpuMicroTileShape &mt = shapes[mt_idx];
                 CPUCandidateConfig ccfg;
-                ccfg.lattice_level = DominanceLatticeLevel::OuterTileComputeAt;
+                ccfg.lattice_level = FusionDepth::OuterTileComputeAt;
                 ccfg.unroll_c = mt.uc;
                 ccfg.unroll_x = mt.ux;
                 ccfg.unroll_y = mt.uy;
@@ -601,7 +601,7 @@ void propose_accumulator_blocking(const TacticalContext &ctx,
                     FuncScheduleSpec *ps = epi_cand.find_func(node.name);
                     if (es && ps) {
                         CPUCandidateConfig ecfg = ccfg;
-                        ecfg.lattice_level = DominanceLatticeLevel::InnerSubtileComputeAt;
+                        ecfg.lattice_level = FusionDepth::InnerSubtileComputeAt;
                         apply_stage_schedules(*es, *epi_node, ctx.trace, ctx.target, hw, ecfg,
                                               GPUCandidateConfig{}, gtune);
                         std::string xo_var;
@@ -763,7 +763,7 @@ void propose_accumulator_blocking(const TacticalContext &ctx,
                                                                  /*hoist_storage=*/false)) {
                                                 if (FuncScheduleSpec *ufs = coupled.find_func(up_name)) {
                                                     retile_attached(*ufs, *up_n, ctx,
-                                                                    DominanceLatticeLevel::OuterTileComputeAt, &up_box);
+                                                                    FusionDepth::OuterTileComputeAt, &up_box);
                                                 }
                                                 used_stack += up_bytes;
                                                 coupled_mut.insert(up_name);
@@ -830,7 +830,7 @@ void propose_accumulator_blocking(const TacticalContext &ctx,
                 gcfg.by = by;
                 gcfg.coarsen_x = rt.cx;
                 gcfg.coarsen_y = rt.cy;
-                gcfg.lattice_level = DominanceLatticeLevel::OuterTileComputeAt;
+                gcfg.lattice_level = FusionDepth::OuterTileComputeAt;
                 gcfg.stage_rvar_in_shared = true;
                 gcfg.rvar_chunk = gtune.rvar_stage_chunk_size;
                 apply_stage_schedules(*fs, node, ctx.trace, ctx.target, hw,
@@ -847,7 +847,7 @@ void propose_accumulator_blocking(const TacticalContext &ctx,
     }
 }
 
-void propose_rvar_chunking(const TacticalContext &ctx,
+void propose_rvar_chunking(const TacticContext &ctx,
                            const ScheduleTree &base_tree,
                            std::vector<ScheduleMove> &out) {
     const int chunk = ctx.tuning.grammar.rvar_stage_chunk_size;
@@ -918,7 +918,7 @@ void propose_rvar_chunking(const TacticalContext &ctx,
     }
 }
 
-void propose_block_register_accumulator(const TacticalContext &ctx,
+void propose_block_register_accumulator(const TacticContext &ctx,
                                         const ScheduleTree &base_tree,
                                         std::vector<ScheduleMove> &out) {
     if (!ctx.hw_model.caps.is_gpu) {
@@ -983,7 +983,7 @@ void propose_block_register_accumulator(const TacticalContext &ctx,
             gcfg.prefer_reuse_axis = prefer_reuse;
             gcfg.stage_rvar_in_shared = true;
             gcfg.rvar_chunk = rchunk_override > 0 ? rchunk_override : gtune.rvar_stage_chunk_size;
-            gcfg.lattice_level = DominanceLatticeLevel::OuterTileComputeAt;
+            gcfg.lattice_level = FusionDepth::OuterTileComputeAt;
 
             FuncScheduleSpec *cs = cand.find_func(cnode->name);
             FuncScheduleSpec *ps = cand.find_func(node.name);
@@ -1149,7 +1149,7 @@ std::string diagnose_missed(const ExplainContext &ctx, int func_idx) {
     return {};
 }
 
-void propose(const TacticalContext &ctx,
+void propose(const TacticContext &ctx,
              const ScheduleTree &base_tree,
              std::vector<ScheduleMove> &out) {
     for (const FuncNode &node : ctx.dag.nodes) {

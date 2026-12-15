@@ -64,7 +64,7 @@ std::vector<const FuncNode *> find_gather_consumers(
 // Stages a local sliding-window `SplitCone` (`clone_in(focus_node)`) for a CPU multi-consumer
 // producer (`gPyramid0`) that feeds a dense stencil/downsampling consumer (`f4`), while keeping
 // `pnode` inlined for its remaining (e.g. sparse gather) consumers.
-void propose_inlined_stencil_clone(const TacticalContext &ctx,
+void propose_inlined_stencil_clone(const TacticContext &ctx,
                                    const ScheduleTree &base_tree,
                                    const FuncNode &focus_node,
                                    const FuncNode &pnode,
@@ -129,11 +129,11 @@ void propose_inlined_stencil_clone(const TacticalContext &ctx,
     }
 }
 
-void propose_gather_split_cones(const TacticalContext &ctx,
+void propose_gather_split_cones(const TacticContext &ctx,
                                 const ScheduleTree &base_tree,
                                 std::vector<ScheduleMove> &out) {
     const bool is_gpu = ctx.hw_model.caps.is_gpu;
-    const std::vector<int> sink = resolve_group_sinks(ctx.dag, base_tree);
+    const std::vector<int> sink = root_host_indices(ctx.dag, base_tree);
     const PipelineWork pwork = compute_pipeline_work(ctx.dag);
     std::set<std::pair<std::string, std::string>> sparse_gather_edges;
     for (const GatherWork &gw : pwork.gathers) {
@@ -594,7 +594,7 @@ bool is_soft_cut_eligible_for_cloning(const ScheduleTree &base_tree,
     return lhs_flops < rhs_dram_out;
 }
 
-void propose_soft_cut_clones(const TacticalContext &ctx,
+void propose_soft_cut_clones(const TacticContext &ctx,
                              const ScheduleTree &base_tree,
                              std::vector<ScheduleMove> &out) {
     const GrammarConfig &gtune = ctx.tuning.grammar;
@@ -605,7 +605,7 @@ void propose_soft_cut_clones(const TacticalContext &ctx,
     const bool is_gpu = ctx.hw_model.caps.is_gpu;
     const HardwareProfile &hw = ctx.hw_model.raw_profile;
     const double ridge = (std::max)(1.0, hw.memory_system.ridge_point_flops_per_byte);
-    const std::vector<int> sink = resolve_group_sinks(ctx.dag, base_tree);
+    const std::vector<int> sink = root_host_indices(ctx.dag, base_tree);
 
     for (int b_idx : resolve_cegar_bottlenecks(ctx)) {
         if (b_idx < 0 || b_idx >= static_cast<int>(ctx.dag.nodes.size())) {
@@ -685,7 +685,7 @@ std::string diagnose_missed(const ExplainContext &ctx, int func_idx) {
     return sparse_gather_diagnostic(ctx, func_idx);
 }
 
-void propose(const TacticalContext &ctx,
+void propose(const TacticContext &ctx,
              const ScheduleTree &base_tree,
              std::vector<ScheduleMove> &out) {
     if (ctx.wants_seed()) {

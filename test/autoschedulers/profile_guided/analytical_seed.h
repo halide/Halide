@@ -29,8 +29,8 @@ inline AnalyticalSeed analytical_seed(const Halide::Internal::Autoscheduler::Pro
     AnalyticalSeed seed;
     seed.tree = generate_baseline_schedule(dag, target, hm.raw_profile, tuning);
     inline_cheaper_to_recompute(seed.tree, dag);
-    apply_hardware_binding_and_legality(seed.tree, dag, nullptr, target, hm.raw_profile, tuning.grammar);
-    const ScheduleDiagnosis diag = analyze_schedule_state(dag, nullptr, seed.tree, hm);
+    legalize_schedule(seed.tree, dag, nullptr, target, hm.raw_profile, tuning.grammar);
+    const ScheduleSimulation diag = simulate_schedule(dag, nullptr, seed.tree, hm);
     if (diag.legal && diag.capacities_feasible) {
         seed.score_ns = diag.total_objective_ns;
     }

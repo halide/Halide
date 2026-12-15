@@ -467,7 +467,7 @@ PGAS_TEST(memoized_group_evaluator_reuses_untouched_groups) {
     ScheduleTree merged_last = all_root;
     const int g2_idx = dag.find_node(g2.name())->topo_index;
     PGAS_CHECK(place_inline(merged_last, dag, g2_idx));
-    apply_hardware_binding_and_legality(merged_last, dag, nullptr, host_t, hw);
+    legalize_schedule(merged_last, dag, nullptr, host_t, hw);
 
     const auto res_b = memo_eval.evaluate_batch({merged_last}, timer, 0.0, evals);
     PGAS_CHECK(res_b.size() == 1 && res_b[0].succeeded && res_b[0].estimated_ns > 0.0);

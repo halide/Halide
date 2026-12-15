@@ -14,7 +14,7 @@ namespace Internal {
 namespace Autoscheduler {
 namespace ProfileGuided {
 
-std::vector<ScheduleMove> expand_tactical_beam(const TacticalContext &ctx,
+std::vector<ScheduleMove> expand_tactical_beam(const TacticContext &ctx,
                                                const std::vector<ScheduleTree> &seeds,
                                                const TacticRegistry &registry,
                                                const TacticalBeamConfig &cfg) {
@@ -42,7 +42,7 @@ std::vector<ScheduleMove> expand_tactical_beam(const TacticalContext &ctx,
         seen.insert(seed.structural_hash());
         BeamNode n;
         n.tree = seed;
-        n.objective_ns = estimate_schedule_objective_ns(
+        n.objective_ns = simulated_objective_ns(
             ctx.dag, ctx.trace, seed, ctx.hw_model, cfg.subgraph_id);
         frontier.push_back(std::move(n));
     }
@@ -72,7 +72,7 @@ std::vector<ScheduleMove> expand_tactical_beam(const TacticalContext &ctx,
         size_t max_len = 0;
         for (const BeamNode &parent : frontier) {
             std::vector<ScheduleMove> moves =
-                registry.propose_moves(ctx, parent.tree, cfg.trigger_mask);
+                registry.propose_legal_moves(ctx, parent.tree, cfg.trigger_mask);
             // Interleave moves round-robin by `tactic_name` within each parent so a single
             // high-fanout tactic (e.g. `GroupMerge` on a 22-stage graph) cannot exhaust
             // `depth_limit` before other registered tactics are evaluated.
@@ -114,7 +114,7 @@ std::vector<ScheduleMove> expand_tactical_beam(const TacticalContext &ctx,
                     continue;
                 }
                 ++expansions;
-                const double obj_ns = estimate_schedule_objective_ns(
+                const double obj_ns = simulated_objective_ns(
                     ctx.dag, ctx.trace, mv.candidate, ctx.hw_model, cfg.subgraph_id);
                 if (!std::isfinite(obj_ns)) {
                     continue;

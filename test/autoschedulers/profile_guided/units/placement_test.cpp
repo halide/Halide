@@ -295,7 +295,7 @@ PGAS_TEST(multi_consumer_cone_splitting_with_clone_in) {
     FuncGraphInfo dag_m = analyze_func_graph(p_multi, cpu_t, cpu_hw);
     ScheduleTree baseline_m = generate_baseline_schedule(dag_m, cpu_t, cpu_hw);
     CPUCandidateConfig ccfg;
-    ccfg.lattice_level = DominanceLatticeLevel::AllRoot;
+    ccfg.lattice_level = FusionDepth::AllRoot;
     ccfg.tile_y = 16;
     for (const FuncNode &n : dag_m.nodes) {
         if (n.is_output) {
@@ -312,11 +312,11 @@ PGAS_TEST(multi_consumer_cone_splitting_with_clone_in) {
     const FuncNode *sp_node = dag_m.find_node(shared_pre.name());
     PGAS_CHECK(sp_node != nullptr);
     const std::vector<int> bns = {sp_node->topo_index};
-    const TacticalContext tctx_m = TacticalContext{dag_m, nullptr, cpu_t, hw_model_m, tuning_m}
-                                       .with_baseline(&baseline_m)
-                                       .with_bottlenecks(&bns);
+    const TacticContext tctx_m = TacticContext{dag_m, nullptr, cpu_t, hw_model_m, tuning_m}
+                                     .with_baseline(&baseline_m)
+                                     .with_bottlenecks(&bns);
     const std::vector<ScheduleMove> moves_m =
-        TacticRegistry::default_registry().propose_moves(tctx_m, baseline_m, TacticTrigger::All);
+        TacticRegistry::default_registry().propose_legal_moves(tctx_m, baseline_m, TacticTrigger::All);
     ScheduleTree cand_m;
     bool has_split_cone = false;
     for (const ScheduleMove &mv : moves_m) {
@@ -414,7 +414,7 @@ PGAS_TEST(async_prefetch_register_and_in_in_legality) {
         PGAS_CHECK(bx != nullptr);
         bx->hoist_storage = true;
         bx->async_producer = true;
-        apply_hardware_binding_and_legality(
+        legalize_schedule(
             bad_hoist, dag_a, nullptr, host_t, cpu_hw, TuningConfig{}.grammar);
         PGAS_CHECK(!bad_hoist.find_func("async_blur_x")->async_producer);
     }
@@ -436,7 +436,7 @@ PGAS_TEST(async_prefetch_register_and_in_in_legality) {
         by->hoist_storage = false;
         by->fold_storage = StorageFoldSpec{"y", 4, true};
         by->async_producer = true;
-        apply_hardware_binding_and_legality(
+        legalize_schedule(
             bad_nest, dag_a, nullptr, host_t, cpu_hw, TuningConfig{}.grammar);
         PGAS_CHECK(!bad_nest.find_func("async_blur_y")->async_producer);
     }
@@ -453,7 +453,7 @@ PGAS_TEST(async_prefetch_register_and_in_in_legality) {
             out_s->stages[0].prefetches.push_back(PrefetchSpec{"async_blur_x", "y", "y", 2});
         }
         out_s->gpu_max_registers = 64;
-        apply_hardware_binding_and_legality(
+        legalize_schedule(
             gpu_check, dag_a, nullptr, cuda_t, gpu_hw, TuningConfig{}.grammar);
         PGAS_CHECK(!gpu_check.find_func("async_blur_x")->async_producer);
         PGAS_CHECK(gpu_check.find_func("async_out")->stages[0].prefetches.empty());
@@ -498,7 +498,7 @@ PGAS_TEST(prefetch_into_compute_at_producer_is_dropped) {
     bad_pf.offset = 2;
     cs->stages[0].prefetches.push_back(bad_pf);
 
-    apply_hardware_binding_and_legality(tree, dag, nullptr, cpu_t, cpu_hw);
+    legalize_schedule(tree, dag, nullptr, cpu_t, cpu_hw);
     PGAS_CHECK(cs->stages[0].prefetches.empty());
     PGAS_CHECK(ps->placement == PlacementKind::ComputeAt);
     return true;
@@ -796,7 +796,7 @@ PGAS_TEST(recompute_or_store_cost_model) {
 
     // Through the legality pass, the inlined Funcs lose their storage and loop directives.
     tree = all_root();
-    apply_hardware_binding_and_legality(tree, dag, nullptr, cpu_t, hw, GrammarConfig{});
+    legalize_schedule(tree, dag, nullptr, cpu_t, hw, GrammarConfig{});
     PGAS_CHECK(spec_of(tree, levels)->placement == PlacementKind::ComputeInline);
     PGAS_CHECK(spec_of(tree, levels)->stages.empty());
     PGAS_CHECK(spec_of(tree, lut)->placement == PlacementKind::ComputeRoot);

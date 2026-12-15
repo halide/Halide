@@ -21,7 +21,7 @@ namespace {
 // their cooperative `(bx, by)` thread counts stay matched to the host's updated block shape.
 void resync_gpu_shared_children(ScheduleTree &tree,
                                 const FuncNode &host_node,
-                                const TacticalContext &ctx) {
+                                const TacticContext &ctx) {
     if (!ctx.hw_model.caps.is_gpu) {
         return;
     }
@@ -106,7 +106,7 @@ bool apply_synthesized_stages_via_rewrite(ScheduleTree &cand,
     return true;
 }
 
-bool emit_synthesized_root_retile(const TacticalContext &ctx,
+bool emit_synthesized_root_retile(const TacticContext &ctx,
                                   const ScheduleTree &base_tree,
                                   const FuncNode &node,
                                   const FuncScheduleSpec &orig,
@@ -130,7 +130,7 @@ bool emit_synthesized_root_retile(const TacticalContext &ctx,
     return false;
 }
 
-void propose_cache_block_tiling(const TacticalContext &ctx,
+void propose_cache_block_tiling(const TacticContext &ctx,
                                 const ScheduleTree &base_tree,
                                 std::vector<ScheduleMove> &out) {
     if (ctx.hw_model.caps.is_gpu) {
@@ -178,7 +178,7 @@ void propose_cache_block_tiling(const TacticalContext &ctx,
 
         const bool currently_2d = (orig->tile_x > nat_v * 2 && orig->tile_y > 1);
         CPUCandidateConfig ccfg;
-        ccfg.lattice_level = DominanceLatticeLevel::OuterTileComputeAt;
+        ccfg.lattice_level = FusionDepth::OuterTileComputeAt;
         ccfg.fuse_outer_parallel = true;
         std::string rationale;
         if (!currently_2d && tx_l1 >= nat_v * 2 && ty_l1 >= 8) {
@@ -201,7 +201,7 @@ void propose_cache_block_tiling(const TacticalContext &ctx,
     }
 }
 
-void propose_gpu_thread_coarsening(const TacticalContext &ctx,
+void propose_gpu_thread_coarsening(const TacticContext &ctx,
                                    const ScheduleTree &base_tree,
                                    std::vector<ScheduleMove> &out) {
     if (!ctx.hw_model.caps.is_gpu) {
@@ -250,7 +250,7 @@ void propose_gpu_thread_coarsening(const TacticalContext &ctx,
         gcfg.by = by;
         gcfg.coarsen_x = cxy;
         gcfg.coarsen_y = cxy;
-        gcfg.lattice_level = DominanceLatticeLevel::OuterTileComputeAt;
+        gcfg.lattice_level = FusionDepth::OuterTileComputeAt;
         if (emit_synthesized_root_retile(
                 ctx, base_tree, node, *orig, CPUCandidateConfig{}, gcfg,
                 "TuneLoops:GpuThreadCoarsening", prio,
@@ -263,7 +263,7 @@ void propose_gpu_thread_coarsening(const TacticalContext &ctx,
     }
 }
 
-void propose_invert_broadcast(const TacticalContext &ctx,
+void propose_invert_broadcast(const TacticContext &ctx,
                               const ScheduleTree &base_tree,
                               const FuncNode &rnode,
                               std::vector<ScheduleMove> &out) {
@@ -352,7 +352,7 @@ void propose_invert_broadcast(const TacticalContext &ctx,
             if (place_compute_at(inv_cand, ctx.dag, pi, rnode.name, "pg_inv_yi",
                                  MemoryType::Auto, /*hoist=*/true)) {
                 retile_attached(inv_cand.funcs[static_cast<size_t>(pi)], pn, ctx,
-                                DominanceLatticeLevel::OuterTileComputeAt);
+                                FusionDepth::OuterTileComputeAt);
                 mutated.insert(pn.name);
             }
         }
@@ -369,7 +369,7 @@ void propose_invert_broadcast(const TacticalContext &ctx,
 // transpose micro-kernels; on GPU with `gpu_lanes`, tiles `C` `(warp x warp)` with `GPULane`,
 // keeps `P` in `MemoryType::Heap` per block with unrolled scan steps, and stages `P.in(C)` in
 // bank-conflict-free `GPUShared` (`align_modulus = warp + 1`).
-void propose_transpose_scan_tiling(const TacticalContext &ctx,
+void propose_transpose_scan_tiling(const TacticContext &ctx,
                                    const ScheduleTree &base_tree,
                                    std::vector<ScheduleMove> &out) {
     const bool is_gpu = ctx.hw_model.caps.is_gpu;
@@ -669,7 +669,7 @@ void propose_transpose_scan_tiling(const TacticalContext &ctx,
     }
 }
 
-void propose_sliding_ring_fold(const TacticalContext &ctx,
+void propose_sliding_ring_fold(const TacticContext &ctx,
                                const ScheduleTree &base_tree,
                                std::vector<ScheduleMove> &out) {
     if (ctx.hw_model.caps.is_gpu) {
@@ -763,7 +763,7 @@ struct TileAxis {
     bool keep_inner_splits_divisible;
 };
 
-int propose_tile_axis_moves(const TacticalContext &ctx,
+int propose_tile_axis_moves(const TacticContext &ctx,
                             const ScheduleTree &base_tree,
                             const FuncScheduleSpec &orig,
                             const FuncNode &node,
@@ -830,7 +830,7 @@ int propose_tile_axis_moves(const TacticalContext &ctx,
     return split_idx;
 }
 
-void propose_active_stage_unroll_moves(const TacticalContext &ctx,
+void propose_active_stage_unroll_moves(const TacticContext &ctx,
                                        const ScheduleTree &base_tree,
                                        const FuncScheduleSpec &orig,
                                        const FuncNode &node,
@@ -937,7 +937,7 @@ void propose_active_stage_unroll_moves(const TacticalContext &ctx,
     }
 }
 
-void propose_cegar_tile_and_unroll(const TacticalContext &ctx,
+void propose_cegar_tile_and_unroll(const TacticContext &ctx,
                                    const ScheduleTree &base_tree,
                                    const FuncNode &node,
                                    std::vector<ScheduleMove> &out) {
@@ -951,7 +951,7 @@ void propose_cegar_tile_and_unroll(const TacticalContext &ctx,
         return;
     }
 
-    const int natural_v = cegar_lanes(node, hw_model);
+    const int natural_v = natural_output_lanes(node, hw_model);
     bool has_gpu_block_reg_link = is_gpu && orig->memory_type == MemoryType::Register;
     if (is_gpu && !has_gpu_block_reg_link) {
         for (const FuncScheduleSpec &fs : base_tree.funcs) {
@@ -983,7 +983,7 @@ void propose_cegar_tile_and_unroll(const TacticalContext &ctx,
     propose_active_stage_unroll_moves(ctx, base_tree, *orig, node, has_gpu_block_reg_link, out);
 }
 
-void propose_cegar_utilization_moves(const TacticalContext &ctx,
+void propose_cegar_utilization_moves(const TacticContext &ctx,
                                      const ScheduleTree &base_tree,
                                      const FuncNode &node,
                                      const FuncProfileMetrics &metrics,
@@ -1071,7 +1071,7 @@ void propose_cegar_utilization_moves(const TacticalContext &ctx,
     }
 
     const int elem_bytes = (std::max)(1, !node.output_types.empty() ? node.output_types[0].bytes() : 4);
-    const int natural_v = (std::max)(2, cegar_lanes(node, ctx.hw_model));
+    const int natural_v = (std::max)(2, natural_output_lanes(node, ctx.hw_model));
     const int cache_line_elems =
         (std::max)(natural_v,
                    (hw.cache_hierarchy.cache_line_bytes > 0 ?
@@ -1093,7 +1093,7 @@ void propose_cegar_utilization_moves(const TacticalContext &ctx,
     }
 }
 
-void propose_cegar_vector_and_locality(const TacticalContext &ctx,
+void propose_cegar_vector_and_locality(const TacticContext &ctx,
                                        const ScheduleTree &base_tree,
                                        const FuncNode &node,
                                        const FuncProfileMetrics &metrics,
@@ -1141,7 +1141,7 @@ void propose_cegar_vector_and_locality(const TacticalContext &ctx,
             }
         }
         if (!is_gpu) {
-            const int natural_v = (std::max)(2, cegar_lanes(node, ctx.hw_model));
+            const int natural_v = (std::max)(2, natural_output_lanes(node, ctx.hw_model));
             const StageScheduleSpec &st0 = orig->stages[0];
             for (size_t sp_i = 0; sp_i < st0.splits.size(); ++sp_i) {
                 const SplitDirective &sp = st0.splits[sp_i];
@@ -1166,7 +1166,7 @@ void propose_cegar_vector_and_locality(const TacticalContext &ctx,
 
     if (!is_gpu && orig->placement == PlacementKind::ComputeRoot && !orig->has_lock(ScheduleLock::Stages) &&
         metrics.bytes_loaded + metrics.bytes_stored > 0 && alu_per_byte < stune.cegar_low_alu_per_byte) {
-        const int natural_v = (std::max)(2, cegar_lanes(node, ctx.hw_model));
+        const int natural_v = (std::max)(2, natural_output_lanes(node, ctx.hw_model));
         if (!node.root_bounds.empty() && node.root_bounds[0].extent_est >= natural_v * 32) {
             const StageScheduleSpec &st0 = orig->stages[0];
             const std::string &x_var = node.root_bounds[0].var;
@@ -1261,7 +1261,7 @@ std::string diagnose_missed(const ExplainContext &ctx, int func_idx) {
     return {};
 }
 
-void propose(const TacticalContext &ctx,
+void propose(const TacticContext &ctx,
              const ScheduleTree &base_tree,
              std::vector<ScheduleMove> &out) {
     if (ctx.wants_seed()) {

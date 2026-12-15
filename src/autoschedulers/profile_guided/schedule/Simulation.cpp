@@ -821,7 +821,7 @@ struct TierBudgets {
 };
 
 // Records the first legality/capacity rejection reason in `diag`.
-void note_reject(ScheduleDiagnosis &diag, const std::string &reason) {
+void note_reject(ScheduleSimulation &diag, const std::string &reason) {
     if (diag.reject_reason.empty()) {
         diag.reject_reason = reason;
     }
@@ -831,7 +831,7 @@ void note_reject(ScheduleDiagnosis &diag, const std::string &reason) {
 // already-simulated anchor stage containing it. Returns false only if the anchor is a later Func
 // in `diag` but none of its stages has that loop.
 bool resolve_enclosing_prefix(const FuncGraphInfo &dag,
-                              const ScheduleDiagnosis &diag,
+                              const ScheduleSimulation &diag,
                               const FuncScheduleSpec &spec,
                               int func_idx,
                               std::vector<ScopeEntry> *prefix) {
@@ -863,7 +863,7 @@ bool resolve_enclosing_prefix(const FuncGraphInfo &dag,
 void nested_box_and_multiplier(const FuncGraphInfo &dag,
                                const TraceReport *trace,
                                const ScheduleTree &tree,
-                               const ScheduleDiagnosis &diag,
+                               const ScheduleSimulation &diag,
                                const FuncNode &node,
                                const FuncScheduleSpec &spec,
                                const FuncNode &anchor,
@@ -914,7 +914,7 @@ void reserve_gpu_shared(const FuncGraphInfo &dag,
                         int func_idx,
                         const EvaluatedFuncState &fs,
                         bool active,
-                        ScheduleDiagnosis &diag) {
+                        ScheduleSimulation &diag) {
     const auto sites = collect_effective_read_sites(dag, tree, func_idx);
     const int death = compute_gpu_shared_death_step(dag, tree, fs.root_host_index, func_idx, sites);
     if (!diag.gpu_shared_arena.can_fit(fs.root_host_index, func_idx, death, fs.store_box_bytes) && active) {
@@ -930,7 +930,7 @@ void reserve_gpu_shared(const FuncGraphInfo &dag,
 double compute_inline_eval_multiplier(const FuncGraphInfo &dag,
                                       const FuncNode &node,
                                       int func_idx,
-                                      const ScheduleDiagnosis &diag) {
+                                      const ScheduleSimulation &diag) {
     const int n = static_cast<int>(diag.funcs.size());
     double inl_mult = 0.0;
     for (const std::string &cname : std::set<std::string>(node.consumers.begin(), node.consumers.end())) {
@@ -1017,12 +1017,12 @@ AnalyticalFuncCost estimate_func_cost(const FuncNode &node,
 
 }  // namespace
 
-ScheduleDiagnosis analyze_schedule_state(const FuncGraphInfo &dag,
-                                         const TraceReport *trace,
-                                         const ScheduleTree &tree,
-                                         const HardwareModel &hw_model,
-                                         int subgraph_id) {
-    ScheduleDiagnosis diag;
+ScheduleSimulation simulate_schedule(const FuncGraphInfo &dag,
+                                     const TraceReport *trace,
+                                     const ScheduleTree &tree,
+                                     const HardwareModel &hw_model,
+                                     int subgraph_id) {
+    ScheduleSimulation diag;
     const size_t n = std::min(dag.nodes.size(), tree.funcs.size());
     diag.funcs.resize(n);
 
@@ -1161,12 +1161,12 @@ ScheduleDiagnosis analyze_schedule_state(const FuncGraphInfo &dag,
     return diag;
 }
 
-double estimate_schedule_objective_ns(const FuncGraphInfo &dag,
-                                      const TraceReport *trace,
-                                      const ScheduleTree &tree,
-                                      const HardwareModel &hw_model,
-                                      int subgraph_id) {
-    const ScheduleDiagnosis diag = analyze_schedule_state(dag, trace, tree, hw_model, subgraph_id);
+double simulated_objective_ns(const FuncGraphInfo &dag,
+                              const TraceReport *trace,
+                              const ScheduleTree &tree,
+                              const HardwareModel &hw_model,
+                              int subgraph_id) {
+    const ScheduleSimulation diag = simulate_schedule(dag, trace, tree, hw_model, subgraph_id);
     if (!diag.legal || !diag.capacities_feasible) {
         return std::numeric_limits<double>::infinity();
     }

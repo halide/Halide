@@ -48,7 +48,7 @@ bool wrap_edge_supports_async_copy(const FuncNode &node,
     return false;
 }
 
-void propose_memory_tier_promotion(const TacticalContext &ctx,
+void propose_memory_tier_promotion(const TacticContext &ctx,
                                    const ScheduleTree &base_tree,
                                    std::vector<ScheduleMove> &out) {
     const bool is_gpu = ctx.hw_model.caps.is_gpu;
@@ -92,7 +92,7 @@ void propose_memory_tier_promotion(const TacticalContext &ctx,
     }
 }
 
-void propose_edge_operand_staging(const TacticalContext &ctx,
+void propose_edge_operand_staging(const TacticContext &ctx,
                                   const ScheduleTree &base_tree,
                                   std::vector<ScheduleMove> &out) {
     const bool is_gpu = ctx.hw_model.caps.is_gpu;
@@ -257,7 +257,7 @@ void propose_edge_operand_staging(const TacticalContext &ctx,
 
 // Stages `pnode` (and recursively its private single-consumer upstream cone) inside the serial
 // `rvar_loop` of consumer `cnode` when the sliced footprint fits `tier_budget`.
-bool emit_rvar_slice_for_loop(const TacticalContext &ctx,
+bool emit_rvar_slice_for_loop(const TacticContext &ctx,
                               const ScheduleTree &base_tree,
                               const FuncNode &pnode,
                               const FuncScheduleSpec &pspec,
@@ -352,7 +352,7 @@ bool emit_rvar_slice_for_loop(const TacticalContext &ctx,
         if (is_gpu) {
             retile_attached_gpu_shared(*fs, pnode, ctx, pbox, &cspec);
         } else {
-            retile_attached(*fs, pnode, ctx, DominanceLatticeLevel::OuterTileComputeAt, &pbox);
+            retile_attached(*fs, pnode, ctx, FusionDepth::OuterTileComputeAt, &pbox);
         }
     }
     emit_move(out, "StageOperand:RVarSlice", pnode.name, cand,
@@ -438,7 +438,7 @@ bool emit_rvar_slice_for_loop(const TacticalContext &ctx,
                     if (is_gpu) {
                         retile_attached_gpu_shared(*ufs, *up_n, ctx, up_box, &cspec);
                     } else {
-                        retile_attached(*ufs, *up_n, ctx, DominanceLatticeLevel::OuterTileComputeAt, &up_box);
+                        retile_attached(*ufs, *up_n, ctx, FusionDepth::OuterTileComputeAt, &up_box);
                     }
                 }
                 cone_bytes = is_gpu ? (std::max)(cone_bytes, cur.materialized_bytes + up_bytes) :
@@ -470,7 +470,7 @@ bool emit_rvar_slice_for_loop(const TacticalContext &ctx,
     return true;
 }
 
-void propose_rvar_slice_staging(const TacticalContext &ctx,
+void propose_rvar_slice_staging(const TacticContext &ctx,
                                 const ScheduleTree &base_tree,
                                 std::vector<ScheduleMove> &out) {
     const bool is_gpu = ctx.hw_model.caps.is_gpu;
@@ -586,7 +586,7 @@ void propose_rvar_slice_staging(const TacticalContext &ctx,
     }
 }
 
-void propose_external_gather_staging(const TacticalContext &ctx,
+void propose_external_gather_staging(const TacticContext &ctx,
                                      const ScheduleTree &base_tree,
                                      std::vector<ScheduleMove> &out) {
     const bool is_gpu = ctx.hw_model.caps.is_gpu;
@@ -693,7 +693,7 @@ void propose_external_gather_staging(const TacticalContext &ctx,
     }
 }
 
-void propose_async_shared_copy(const TacticalContext &ctx,
+void propose_async_shared_copy(const TacticContext &ctx,
                                const ScheduleTree &base_tree,
                                std::vector<ScheduleMove> &out) {
     if (!ctx.hw_model.caps.is_gpu || !ctx.tuning.grammar.enable_gpu_shared_async ||
@@ -753,7 +753,7 @@ void propose_async_shared_copy(const TacticalContext &ctx,
     }
 }
 
-void propose_double_stage_register(const TacticalContext &ctx,
+void propose_double_stage_register(const TacticContext &ctx,
                                    const ScheduleTree &base_tree,
                                    std::vector<ScheduleMove> &out) {
     if (!ctx.hw_model.caps.is_gpu) {
@@ -878,7 +878,7 @@ struct StencilChainEdge {
 };
 
 std::vector<StencilChainEdge> collect_gpu_stencil_chain_edges(
-    const TacticalContext &ctx,
+    const TacticContext &ctx,
     const ScheduleTree &base_tree,
     const Subgraph &sg,
     int64_t min_stencil_area) {
@@ -924,7 +924,7 @@ std::vector<StencilChainEdge> collect_gpu_stencil_chain_edges(
     return edges;
 }
 
-void emit_gpu_chain_staging_for_shape(const TacticalContext &ctx,
+void emit_gpu_chain_staging_for_shape(const TacticContext &ctx,
                                       const ScheduleTree &base_tree,
                                       const Subgraph &sg,
                                       const std::vector<StencilChainEdge> &chain_edges,
@@ -967,7 +967,7 @@ void emit_gpu_chain_staging_for_shape(const TacticalContext &ctx,
     gcfg.coarsen_y = coarsen;
     gcfg.stage_rvar_in_shared = true;
     gcfg.allow_round_up_outer = (ctx.dag.subgraphs.size() == 1);
-    gcfg.lattice_level = DominanceLatticeLevel::AllRoot;
+    gcfg.lattice_level = FusionDepth::AllRoot;
 
     // Also coarsen the chain's entry producer stage (e.g. `stage_1` reading `repeat_edge`) when
     // unlocked so it matches the chain's warp-aligned CTA shape.
@@ -1088,7 +1088,7 @@ void emit_gpu_chain_staging_for_shape(const TacticalContext &ctx,
 // Uniformly stages every root-to-root stencil edge in a deep 2D GPU stencil chain (e.g. 32-stage
 // 5x5 stencil chains) into `GPUShared` (`.in()`) and optionally double-stages loads into `Register`
 // (`.in().in()`) with thread coarsening and halo-aligned shared tiles.
-void propose_gpu_chain_shared_staging(const TacticalContext &ctx,
+void propose_gpu_chain_shared_staging(const TacticContext &ctx,
                                       const ScheduleTree &base_tree,
                                       std::vector<ScheduleMove> &out) {
     if (!ctx.hw_model.caps.is_gpu) {
@@ -1220,7 +1220,7 @@ std::string diagnose_missed(const ExplainContext &ctx, int func_idx) {
     return {};
 }
 
-void propose(const TacticalContext &ctx,
+void propose(const TacticContext &ctx,
              const ScheduleTree &base_tree,
              std::vector<ScheduleMove> &out) {
     propose_memory_tier_promotion(ctx, base_tree, out);

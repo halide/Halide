@@ -103,7 +103,7 @@ PGAS_TEST(clone_in_anchor_lowers_across_inlined_caller) {
     sp_s->placement = PlacementKind::ComputeInline;
     sp_s->stages.clear();
 
-    apply_hardware_binding_and_legality(tree, dag, nullptr, host_t, cpu_hw);
+    legalize_schedule(tree, dag, nullptr, host_t, cpu_hw);
     PGAS_CHECK(sp_s->placement == PlacementKind::ComputeInline && sp_s->stagings.size() == 1);
     std::string cpp_src = emit_schedule_source(tree, dag, host_t, "clone_anchor_test");
     PGAS_CHECK(cpp_src.find(".clone_in(") != std::string::npos);
@@ -345,7 +345,7 @@ PGAS_TEST(bound_extents_cover_compute_site) {
         ps->compute_at_var = at_var;
         ps->bound_extents = {{"x", 9}, {"y", 1}};
 
-        apply_hardware_binding_and_legality(tree, dag, nullptr, host_t, cpu_hw);
+        legalize_schedule(tree, dag, nullptr, host_t, cpu_hw);
         PGAS_CHECK(ps->placement == PlacementKind::ComputeAt && ps->compute_at_var == at_var);
         std::set<std::string> bounded;
         for (const BoundExtentSpec &be : ps->bound_extents) {
@@ -461,7 +461,7 @@ PGAS_TEST(sme2_candidates_roundtrip_json_source_and_lift) {
 
     // Verify `Legality` strips `sme_streaming_var` when target lacks `Target::SME2`.
     ScheduleTree non_sme = parsed;
-    apply_hardware_binding_and_legality(non_sme, fg, nullptr, arm_neon, m5_hw, GrammarConfig{});
+    legalize_schedule(non_sme, fg, nullptr, arm_neon, m5_hw, GrammarConfig{});
     PGAS_CHECK(non_sme.find_func(out_s.name())->stages[0].sme_streaming_var.empty());
     return true;
 }

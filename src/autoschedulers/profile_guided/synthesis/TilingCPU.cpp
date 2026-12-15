@@ -178,7 +178,7 @@ int choose_cpu_tile_rows(const FuncNode &node,
         }
         const int64_t cur_tasks = ((dy.extent_est + req_ty - 1) / req_ty) * outer_extra_trips;
         const bool exact_2d_wave =
-            (cpu_cfg.lattice_level == DominanceLatticeLevel::SlidingRing ||
+            (cpu_cfg.lattice_level == FusionDepth::SlidingRing ||
              !hw.core_topology.heterogeneous_perf_cores) &&
             (tx_outer_used > 0 && cur_tasks >= eff_threads_y && (cur_tasks % eff_threads_y) == 0);
         const int64_t slack_mult = hw.core_topology.heterogeneous_perf_cores ? int64_t{4} : int64_t{2};
@@ -670,7 +670,7 @@ void apply_cpu_root_tiling(FuncScheduleSpec &spec,
     const bool want_transpose_l1 = (cpu_cfg.transpose_tile_l1 || (sa0 && sa0->has_transposed_access)) &&
                                    y_idx >= 0 && sel.v_lanes >= 2;
     const int acc_reg_cap = cpu_acc_reg_cap(hw, gtune);
-    const int eff_unroll_cap = (cpu_cfg.lattice_level == DominanceLatticeLevel::InnerSubtileComputeAt &&
+    const int eff_unroll_cap = (cpu_cfg.lattice_level == FusionDepth::InnerSubtileComputeAt &&
                                 !node.producers.empty()) ?
                                    acc_reg_cap :
                                    sel.reg_unroll_cap;

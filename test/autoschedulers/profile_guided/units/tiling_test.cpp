@@ -709,7 +709,7 @@ PGAS_TEST(work_stealing_slack_refines_coarse_y_tiles) {
     FuncScheduleSpec *os = tree.find_func(out.name());
     PGAS_CHECK(os);
     CPUCandidateConfig ccfg;
-    ccfg.lattice_level = DominanceLatticeLevel::SlidingRing;
+    ccfg.lattice_level = FusionDepth::SlidingRing;
     ccfg.tile_y = 128;
     ccfg.fuse_outer_parallel = true;
     GPUCandidateConfig dummy_gpu;
@@ -842,7 +842,7 @@ PGAS_TEST(cpu_checkpoint_sliver_absorption_and_one_wave_grid) {
 
     FuncGraphInfo dsc = analyze_func_graph(Pipeline(out_sc), cpu_t, hw16);
     CPUCandidateConfig ccfg;
-    ccfg.lattice_level = DominanceLatticeLevel::SlidingRing;
+    ccfg.lattice_level = FusionDepth::SlidingRing;
     ccfg.tile_x = 384;
     ccfg.tile_y = 640;
     ccfg.fuse_outer_parallel = true;

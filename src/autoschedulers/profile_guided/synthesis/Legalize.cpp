@@ -735,7 +735,7 @@ bool is_valid_compute_with_pair(const FuncGraphInfo &dag,
     return match_pos >= 0;
 }
 
-// Read-only inputs shared by the per-Func directive checks of `apply_hardware_binding_and_legality`.
+// Read-only inputs shared by the per-Func directive checks of `legalize_schedule`.
 struct DirectiveCheckContext {
     const FuncGraphInfo &dag;
     const TraceReport *trace;
@@ -1394,7 +1394,7 @@ FuncScheduleSpec build_safe_root_func_spec(const FuncNode &node,
     }
 
     CPUCandidateConfig cpu_base;
-    cpu_base.lattice_level = DominanceLatticeLevel::AllRoot;
+    cpu_base.lattice_level = FusionDepth::AllRoot;
     cpu_base.allow_inline = false;
     cpu_base.tile_y = 32;
     cpu_base.fuse_outer_parallel = true;
@@ -1405,7 +1405,7 @@ FuncScheduleSpec build_safe_root_func_spec(const FuncNode &node,
     gpu_base.by = 16;
     gpu_base.coarsen_x = 1;
     gpu_base.coarsen_y = 1;
-    gpu_base.lattice_level = DominanceLatticeLevel::AllRoot;
+    gpu_base.lattice_level = FusionDepth::AllRoot;
     gpu_base.allow_inline = false;
     gpu_base.rdom_strategy = RDomStrategy::RegisterAccum;
 
@@ -1735,12 +1735,12 @@ void enforce_allowed_directives(ScheduleTree &tree,
     }
 }
 
-void apply_hardware_binding_and_legality(ScheduleTree &tree,
-                                         const FuncGraphInfo &dag,
-                                         const TraceReport *trace,
-                                         const Target &target,
-                                         const HardwareProfile &hw,
-                                         const GrammarConfig &gtune) {
+void legalize_schedule(ScheduleTree &tree,
+                       const FuncGraphInfo &dag,
+                       const TraceReport *trace,
+                       const Target &target,
+                       const HardwareProfile &hw,
+                       const GrammarConfig &gtune) {
     const int n_funcs = static_cast<int>(dag.nodes.size());
     tree.funcs.resize(n_funcs);
     if (is_directive_allowed(gtune, ScheduleDirective::ComputeInline)) {

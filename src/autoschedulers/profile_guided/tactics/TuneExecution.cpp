@@ -14,7 +14,7 @@ namespace ProfileGuided {
 
 namespace {
 
-void propose_never_partition_and_prefetch_moves(const TacticalContext &ctx,
+void propose_never_partition_and_prefetch_moves(const TacticContext &ctx,
                                                 const ScheduleTree &base_tree,
                                                 const FuncNode &node,
                                                 std::vector<ScheduleMove> &out) {
@@ -80,7 +80,7 @@ void propose_never_partition_and_prefetch_moves(const TacticalContext &ctx,
     }
 }
 
-void propose_specialize_guards(const TacticalContext &ctx,
+void propose_specialize_guards(const TacticContext &ctx,
                                const ScheduleTree &base_tree,
                                std::vector<ScheduleMove> &out) {
     ScheduleTree guarded = base_tree;
@@ -109,7 +109,7 @@ void propose_specialize_guards(const TacticalContext &ctx,
     }
 }
 
-void propose(const TacticalContext &ctx,
+void propose(const TacticContext &ctx,
              const ScheduleTree &base_tree,
              std::vector<ScheduleMove> &out) {
     const double prio = ctx.tuning.tactics.local_rewrite_priority;

@@ -206,8 +206,8 @@ PGAS_TEST(transpose_roofline_taps_and_chunked_chain_l2_budget) {
         const HardwareModel hm = HardwareModel::from_profile(cpu_t, cpu_hw, tuning);
         FuncGraphInfo dag = analyze_func_graph(p, cpu_t, cpu_hw);
         ScheduleTree seed = safe_root_schedule(dag, cpu_t, cpu_hw);
-        const auto moves = TacticRegistry::default_registry().propose_moves(
-            TacticalContext{dag, nullptr, cpu_t, hm, tuning}.with_baseline(&seed).with_subgraph(0),
+        const auto moves = TacticRegistry::default_registry().propose_legal_moves(
+            TacticContext{dag, nullptr, cpu_t, hm, tuning}.with_baseline(&seed).with_subgraph(0),
             seed);
         bool saw_chunked = false;
         for (const ScheduleMove &mv : moves) {

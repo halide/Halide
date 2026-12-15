@@ -326,7 +326,7 @@ struct SearchConfig {
 };
 
 // Move-ordering priorities for Phase 2 seeding and Phase 4 group-merge passes.
-// `propose_moves` sorts ascending by priority, so more negative values are tried first.
+// `propose_legal_moves` sorts ascending by priority, so more negative values are tried first.
 struct TacticsConfig {
     double slice_pyramid_hoist_priority = -5e5;
     double invert_broadcast_priority = -4e5;
