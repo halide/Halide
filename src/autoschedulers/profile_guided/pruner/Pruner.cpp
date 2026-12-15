@@ -128,12 +128,12 @@ PruneDecision evaluate_and_prune_subgraph(ScheduleTree &candidate,
         return reject(std::move(rejection));
     }
 
-    ConstraintContext cctx{working, dag, *sg, working_plan, hw_model, is_gpu, memory_limit_bytes, tuning};
     if (tlb_repaired) {
-        for (const auto &rule : ConstraintRuleRegistry::default_rules().rules()) {
-            if (!rule->check(cctx, &rejection)) {
-                return reject(std::move(rejection));
-            }
+        if (!evaluate_l1_and_gpu_shared(working, dag, *sg, working_plan, hw, is_gpu, &rejection, tuning) ||
+            !evaluate_l2_and_memory_limit(working, dag, *sg, working_plan, hw, is_gpu, memory_limit_bytes,
+                                          &rejection, tuning) ||
+            !evaluate_register_unroll_cap(working, dag, *sg, hw, is_gpu, &rejection, tuning)) {
+            return reject(std::move(rejection));
         }
         evaluate_roofline_lower_bound(
             working, dag, trace, *sg, working_plan, hw, is_gpu, &decision.roofline_lower_bound_ns, hw_model.costs,

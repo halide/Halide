@@ -8,50 +8,13 @@
 #include "pruner/Footprint.h"
 
 #include <cstdint>
-#include <memory>
 #include <string>
-#include <string_view>
 #include <vector>
 
 namespace Halide {
 namespace Internal {
 namespace Autoscheduler {
 namespace ProfileGuided {
-
-// Context passed to each `ConstraintRule` in `ConstraintRuleRegistry`.
-struct ConstraintContext {
-    ScheduleTree &candidate;
-    const FuncGraphInfo &dag;
-    const Subgraph &sg;
-    const SubgraphFootprintPlan &plan;
-    const HardwareModel &hw_model;
-    bool is_gpu = false;
-    uint64_t memory_limit_bytes = 0;
-    const TuningConfig &tuning;
-};
-
-// Pluggable analytical capacity/legality rule evaluated over `MemoryHierarchy` & `HardwareModel`.
-class ConstraintRule {
-public:
-    virtual ~ConstraintRule() = default;
-    virtual std::string_view name() const = 0;
-    virtual bool is_hard() const = 0;
-    virtual bool check(ConstraintContext &ctx, Rejection *rejection) const = 0;
-};
-
-class ConstraintRuleRegistry {
-public:
-    void register_rule(std::unique_ptr<ConstraintRule> rule);
-    const std::vector<std::unique_ptr<ConstraintRule>> &rules() const {
-        return rules_;
-    }
-
-    // Default ordered rules over `MemoryHierarchy`: L1D/GPUShared, L2/MemoryLimit, RegisterUnroll.
-    static const ConstraintRuleRegistry &default_rules();
-
-private:
-    std::vector<std::unique_ptr<ConstraintRule>> rules_;
-};
 
 // Appends hardware-level stage diagnostic notes (narrow SIMD width, partial warp threadgroups,
 // under-parallelized CPU root tasks) for `Explainer` from `HardwareModel` capabilities.

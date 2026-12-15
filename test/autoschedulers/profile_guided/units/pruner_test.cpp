@@ -121,9 +121,6 @@ PGAS_TEST(subgraph_pruning_rfactor_synthesis_and_loop_simulation) {
     PruneDecision oom_dec = evaluate_and_prune_subgraph(
         oom_tree, dag, TraceReport{}, 0, cpu_t, cpu_hw, /*memory_limit_bytes=*/64);
     PGAS_CHECK(!oom_dec.feasible && !oom_dec.reject_reason.empty());
-
-    // ConstraintRuleRegistry exposes the default ordered MemoryHierarchy rules.
-    PGAS_CHECK(ConstraintRuleRegistry::default_rules().rules().size() == 3);
     return true;
 }
 

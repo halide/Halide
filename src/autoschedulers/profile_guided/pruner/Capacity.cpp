@@ -777,14 +777,12 @@ bool evaluate_l2_and_memory_limit(ScheduleTree &candidate,
     uint64_t max_concurrent_thread_heap_bytes = 0;
     const uint64_t eff_threads = static_cast<uint64_t>((std::max)(1, hw.core_topology.effective_threads()));
 
-    const uint64_t p_cores = static_cast<uint64_t>((std::max)(
-        1, hw.core_topology.performance_cores > 0 ?
-               hw.core_topology.performance_cores :
-               hw.core_topology.effective_threads()));
-    const uint64_t l2_budget_per_core = (std::max)(
-        uint64_t{1},
-        static_cast<uint64_t>((tuning.grammar.l2_budget_fraction * static_cast<double>(l2_capacity)) /
-                              static_cast<double>(cluster_cores)));
+    const uint64_t p_cores = static_cast<uint64_t>((std::max)(1, hw.core_topology.performance_cores > 0 ?
+                                                                     hw.core_topology.performance_cores :
+                                                                     hw.core_topology.effective_threads()));
+    const uint64_t l2_budget_per_core = (std::max)(uint64_t{1},
+                                                   static_cast<uint64_t>((tuning.grammar.l2_budget_fraction * static_cast<double>(l2_capacity)) /
+                                                                         static_cast<double>(cluster_cores)));
     std::map<int, uint64_t> budget_by_root;
 
     for (int f_idx : sg.func_indices) {
@@ -1566,72 +1564,6 @@ bool evaluate_and_repair_tlb_pages(ScheduleTree &candidate,
         }
     }
     return true;
-}
-
-namespace {
-
-class L1AndGpuSharedConstraintRule final : public ConstraintRule {
-public:
-    std::string_view name() const override {
-        return "L1AndGpuShared";
-    }
-    bool is_hard() const override {
-        return false;
-    }
-    bool check(ConstraintContext &ctx, Rejection *rejection) const override {
-        return evaluate_l1_and_gpu_shared(
-            ctx.candidate, ctx.dag, ctx.sg, ctx.plan, ctx.hw_model.raw_profile,
-            ctx.is_gpu, rejection, ctx.tuning);
-    }
-};
-
-class L2AndMemoryLimitConstraintRule final : public ConstraintRule {
-public:
-    std::string_view name() const override {
-        return "L2AndMemoryLimit";
-    }
-    bool is_hard() const override {
-        return false;
-    }
-    bool check(ConstraintContext &ctx, Rejection *rejection) const override {
-        return evaluate_l2_and_memory_limit(
-            ctx.candidate, ctx.dag, ctx.sg, ctx.plan, ctx.hw_model.raw_profile,
-            ctx.is_gpu, ctx.memory_limit_bytes, rejection, ctx.tuning);
-    }
-};
-
-class RegisterUnrollConstraintRule final : public ConstraintRule {
-public:
-    std::string_view name() const override {
-        return "RegisterUnroll";
-    }
-    bool is_hard() const override {
-        return false;
-    }
-    bool check(ConstraintContext &ctx, Rejection *rejection) const override {
-        return evaluate_register_unroll_cap(
-            ctx.candidate, ctx.dag, ctx.sg, ctx.hw_model.raw_profile,
-            ctx.is_gpu, rejection, ctx.tuning);
-    }
-};
-
-}  // namespace
-
-void ConstraintRuleRegistry::register_rule(std::unique_ptr<ConstraintRule> rule) {
-    if (rule != nullptr) {
-        rules_.push_back(std::move(rule));
-    }
-}
-
-const ConstraintRuleRegistry &ConstraintRuleRegistry::default_rules() {
-    static const ConstraintRuleRegistry reg = []() {
-        ConstraintRuleRegistry r;
-        r.register_rule(std::make_unique<L1AndGpuSharedConstraintRule>());
-        r.register_rule(std::make_unique<L2AndMemoryLimitConstraintRule>());
-        r.register_rule(std::make_unique<RegisterUnrollConstraintRule>());
-        return r;
-    }();
-    return reg;
 }
 
 void diagnose_stage_hardware_checks(const FuncNode &node,
