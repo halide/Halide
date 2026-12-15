@@ -151,8 +151,6 @@ struct GrammarConfig {
     double l1d_budget_fraction = 0.75;
     double l2_budget_fraction = 0.85;
     double l2_smt_sharer_factor = 1.25;
-    double apron_checkpoint_max_ratio = 2.5;
-    int apron_checkpoint_min_points = 4096;
 
     // Reduction RVar fusion, variance commutation & 2D/3D register-blocked micro-kernel bounds
     int rvar_stage_chunk_size = 16;

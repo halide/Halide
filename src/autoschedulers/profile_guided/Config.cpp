@@ -101,8 +101,6 @@ void visit(GrammarConfig &c, V &&v) {
     v("l1d_budget_fraction", c.l1d_budget_fraction, Positive{});
     v("l2_budget_fraction", c.l2_budget_fraction, Positive{});
     v("l2_smt_sharer_factor", c.l2_smt_sharer_factor, Positive{});
-    v("apron_checkpoint_max_ratio", c.apron_checkpoint_max_ratio, Positive{});
-    v("apron_checkpoint_min_points", c.apron_checkpoint_min_points, 1);
     v("rvar_stage_chunk_size", c.rvar_stage_chunk_size, 2);
     v("register_accum_utilization_cap", c.register_accum_utilization_cap, Positive{});
     v("max_register_tile_dim", c.max_register_tile_dim, 1);

@@ -137,16 +137,6 @@ formulas.
 - `inline_cheaper_to_recompute` runs inside the legalization pass and undoes
   deliberate `ComputeRoot` proposals.
 
-**Tests**
-
-- Three unit tests that enumerate candidates on host-probed profiles
-  (`bounded_depthwise_pointwise_gpu_contraction`,
-  `clone_in_anchor_lowers_across_inlined_caller`,
-  `gpu_row_histogram_lane_atomics`) fail intermittently when run after other
-  tests in the same `profile_guided_test_units` process, and pass in isolation.
-  Measured host timings cached for the whole process
-  (`hardware/Calibration.cpp`) are the likely source. [BP]
-
 **Cost model unification**
 
 - Several passes build a default `TuningConfig`, `PrunerTuningConfig`, or
@@ -161,8 +151,6 @@ formulas.
   L1-resident reads, and `RecomputeOrStore` still costs recompute in ALU ops
   only. One work unit (ALU ops plus loads at the stencil rate) for every Func
   was tried and regressed `stencil_chain` 1.8x.
-- `GrammarConfig::apron_checkpoint_min_points` and `apron_checkpoint_max_ratio`
-  are parsed but no longer read by any rule. [BP]
 
 **Footprint simulators**: Placement (`init_root_tile_box`,
 `compute_gpu_per_thread_consumer_box`) and Pruner
