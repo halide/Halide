@@ -385,8 +385,8 @@ bool try_fuse_gpu_producer_in_lattice(const TacticalContext &ctx,
                 }
             }
             if (thread_private && tbox_bytes > 0 && tbox_bytes <= reg_cap &&
-                attach_compute_at(cand, ctx.dag, idx, hnode.name, inner_var, MemoryType::Register,
-                                  /*hoist_storage=*/false)) {
+                place_compute_at(cand, ctx.dag, idx, hnode.name, inner_var, MemoryType::Register,
+                                 /*hoist_storage=*/false)) {
                 FuncScheduleSpec &ps = cand.funcs[static_cast<size_t>(idx)];
                 ps.bound_extents.clear();
                 const std::vector<std::string> pargs = get_pure_storage_args(node);
@@ -418,8 +418,8 @@ bool try_fuse_gpu_producer_in_lattice(const TacticalContext &ctx,
     }
     const uint64_t aligned_bytes = compute_box_bytes(node, aligned_pbox);
     if (aligned_bytes == 0 || !shared_arena.can_fit(common_host, idx, death, aligned_bytes) ||
-        !attach_compute_at(cand, ctx.dag, idx, hnode.name, outer_var, MemoryType::GPUShared,
-                           /*hoist_storage=*/false)) {
+        !place_compute_at(cand, ctx.dag, idx, hnode.name, outer_var, MemoryType::GPUShared,
+                          /*hoist_storage=*/false)) {
         return false;
     }
 
@@ -450,7 +450,7 @@ bool try_fuse_gpu_producer_in_lattice(const TacticalContext &ctx,
                           ctx.target, ctx.hw_model.raw_profile, CPUCandidateConfig{},
                           sh_gcfg, ctx.tuning.grammar, &pbox);
     if (align_m > 1 && !node.root_bounds.empty()) {
-        align_and_order_storage(cand, idx, {}, node.root_bounds[0].var, align_m);
+        set_storage_layout(cand, idx, {}, node.root_bounds[0].var, align_m);
     }
     shared_arena.reserve(common_host, idx, death, aligned_bytes);
     return true;
@@ -541,8 +541,8 @@ bool sweep_subgraph_lattice(const TacticalContext &ctx,
               total_node_alu_ops(node) > ctx.tuning.grammar.max_inlined_ast_ops / 2));
         if (!is_gpu && keep_high_fanout_root && is_shared_hub && !only_direct_sink) {
             if (spec.placement != PlacementKind::ComputeRoot) {
-                materialize_root(cand, ctx.dag, ctx.trace, ctx.target, ctx.hw_model.raw_profile,
-                                 ctx.tuning.grammar, idx);
+                place_root(cand, ctx.dag, ctx.trace, ctx.target, ctx.hw_model.raw_profile,
+                           ctx.tuning.grammar, idx);
             }
             if (!spec.has_lock(ScheduleLock::Stages) && node.root_bounds.size() >= 2) {
                 const int eff_threads = (std::max)(1, ctx.hw_model.raw_profile.core_topology.effective_threads());
@@ -561,7 +561,7 @@ bool sweep_subgraph_lattice(const TacticalContext &ctx,
                                       GPUCandidateConfig{}, ctx.tuning.grammar);
                 const int nat_v = natural_vector_lanes(node, ctx.hw_model.raw_profile);
                 if (nat_v >= 2 && !node.root_bounds.empty()) {
-                    align_and_order_storage(cand, idx, {}, node.root_bounds[0].var, nat_v);
+                    set_storage_layout(cand, idx, {}, node.root_bounds[0].var, nat_v);
                 }
                 changed = true;
             }
@@ -575,7 +575,7 @@ bool sweep_subgraph_lattice(const TacticalContext &ctx,
         if (!fuse_sink_tail_hub &&
             should_inline_in_lattice(ctx.dag, cand, node, read_sites, sg_set, ctx.hw_model, ctx.tuning,
                                      allow_inline, preserve_gpu_hubs)) {
-            if (spec.placement != PlacementKind::ComputeInline && inline_func(cand, ctx.dag, idx)) {
+            if (spec.placement != PlacementKind::ComputeInline && place_inline(cand, ctx.dag, idx)) {
                 changed = true;
             }
             continue;
@@ -594,7 +594,7 @@ bool sweep_subgraph_lattice(const TacticalContext &ctx,
             const int64_t sx = max_outgoing_stencil_span(ctx.dag, node, 0);
             const int64_t sy = max_outgoing_stencil_span(ctx.dag, node, 1);
             if (sx <= 1 && sy <= 1) {
-                if (spec.placement != PlacementKind::ComputeInline && inline_func(cand, ctx.dag, idx)) {
+                if (spec.placement != PlacementKind::ComputeInline && place_inline(cand, ctx.dag, idx)) {
                     changed = true;
                 }
                 continue;
@@ -741,8 +741,8 @@ bool sweep_subgraph_lattice(const TacticalContext &ctx,
                                     compute_exact_producer_box_extents(ctx.dag, node, hnode, rfp->pure_box);
                                 const uint64_t rbytes = compute_box_bytes(node, rbox);
                                 if (rbytes > 0 && rbytes <= stack_budget &&
-                                    attach_compute_at(cand, ctx.dag, idx, hnode.name, inner_var,
-                                                      MemoryType::Stack, /*hoist_storage=*/false)) {
+                                    place_compute_at(cand, ctx.dag, idx, hnode.name, inner_var,
+                                                     MemoryType::Stack, /*hoist_storage=*/false)) {
                                     retile_attached(cand.funcs[static_cast<size_t>(idx)], node, ctx,
                                                     DominanceLatticeLevel::SlidingRing, &rbox);
                                     active_l2[static_cast<size_t>(common_host)] += rbytes;
@@ -774,8 +774,8 @@ bool sweep_subgraph_lattice(const TacticalContext &ctx,
                                     compute_exact_producer_box_extents(ctx.dag, node, hnode, xfp->pure_box);
                                 const uint64_t xbytes = compute_box_bytes(node, xbox);
                                 if (xbytes > 0 && xbytes <= stack_budget &&
-                                    attach_compute_at(cand, ctx.dag, idx, hnode.name, xo_var,
-                                                      MemoryType::Stack, /*hoist_storage=*/false)) {
+                                    place_compute_at(cand, ctx.dag, idx, hnode.name, xo_var,
+                                                     MemoryType::Stack, /*hoist_storage=*/false)) {
                                     retile_attached(cand.funcs[static_cast<size_t>(idx)], node, ctx,
                                                     DominanceLatticeLevel::InnerSubtileComputeAt, &xbox);
                                     active_l2[static_cast<size_t>(common_host)] += xbytes;
@@ -798,8 +798,8 @@ bool sweep_subgraph_lattice(const TacticalContext &ctx,
                             if (rbytes > 0 && rbytes < eff_ring_bytes &&
                                 active_l2[static_cast<size_t>(common_host)] + rbytes <= l2_budget) {
                                 const MemoryType rmem = (rbytes <= stack_budget) ? MemoryType::Stack : MemoryType::Auto;
-                                if (attach_compute_at(cand, ctx.dag, idx, hnode.name, inner_var,
-                                                      rmem, /*hoist_storage=*/false)) {
+                                if (place_compute_at(cand, ctx.dag, idx, hnode.name, inner_var,
+                                                     rmem, /*hoist_storage=*/false)) {
                                     retile_attached(cand.funcs[static_cast<size_t>(idx)], node, ctx,
                                                     DominanceLatticeLevel::SlidingRing, &rbox);
                                     active_l2[static_cast<size_t>(common_host)] += rbytes;
@@ -811,8 +811,8 @@ bool sweep_subgraph_lattice(const TacticalContext &ctx,
                     }
                 }
                 if (active_l2[static_cast<size_t>(common_host)] + eff_ring_bytes <= l2_budget &&
-                    attach_sliding_ring(cand, ctx.dag, idx, hnode.name, outer_var, inner_var,
-                                        fold_f > 0 ? node.root_bounds[1].var : std::string{}, fold_f)) {
+                    place_sliding_window(cand, ctx.dag, idx, hnode.name, outer_var, inner_var,
+                                         fold_f > 0 ? node.root_bounds[1].var : std::string{}, fold_f)) {
                     std::vector<int64_t> slide_box = pbox;
                     if (slide_box.size() >= 2) {
                         slide_box[1] = 1;
@@ -829,8 +829,8 @@ bool sweep_subgraph_lattice(const TacticalContext &ctx,
             const std::string &at_v = outer_var;
             const MemoryType mem = (pbox_bytes <= stack_budget) ? MemoryType::Stack : MemoryType::Auto;
             if (active_l2[static_cast<size_t>(common_host)] + pbox_bytes <= l2_budget &&
-                attach_compute_at(cand, ctx.dag, idx, hnode.name, at_v, mem,
-                                  /*hoist_storage=*/false)) {
+                place_compute_at(cand, ctx.dag, idx, hnode.name, at_v, mem,
+                                 /*hoist_storage=*/false)) {
                 retile_attached(cand.funcs[static_cast<size_t>(idx)], node, ctx,
                                 DominanceLatticeLevel::OuterTileComputeAt, &pbox);
                 active_l2[static_cast<size_t>(common_host)] += pbox_bytes;
@@ -892,8 +892,8 @@ bool sweep_subgraph_lattice(const TacticalContext &ctx,
                         if (truly_single_row && rbytes > 0 && rbytes < pbox_bytes &&
                             active_l2[static_cast<size_t>(common_host)] + rbytes <= l2_budget) {
                             const MemoryType rmem = (rbytes <= stack_budget) ? MemoryType::Stack : MemoryType::Auto;
-                            if (attach_compute_at(cand, ctx.dag, idx, target_anc->name, target_var,
-                                                  rmem, /*hoist_storage=*/false)) {
+                            if (place_compute_at(cand, ctx.dag, idx, target_anc->name, target_var,
+                                                 rmem, /*hoist_storage=*/false)) {
                                 retile_attached(cand.funcs[static_cast<size_t>(idx)], node, ctx,
                                                 DominanceLatticeLevel::OuterTileComputeAt, &rbox);
                                 box_of[static_cast<size_t>(idx)] = rbox;
@@ -1105,13 +1105,13 @@ void propose_chunked_stencil_chain(const TacticalContext &ctx,
             std::set<std::string> mutated;
             if (inline_tail_idx >= 0) {
                 const FuncNode &tn = ctx.dag.nodes[static_cast<size_t>(inline_tail_idx)];
-                if (inline_func(cand, ctx.dag, inline_tail_idx)) {
+                if (place_inline(cand, ctx.dag, inline_tail_idx)) {
                     mutated.insert(tn.name);
                 }
             }
             if (boundary_wrap_idx >= 0) {
                 const FuncNode &bn = ctx.dag.nodes[static_cast<size_t>(boundary_wrap_idx)];
-                if (inline_func(cand, ctx.dag, boundary_wrap_idx)) {
+                if (place_inline(cand, ctx.dag, boundary_wrap_idx)) {
                     mutated.insert(bn.name);
                 }
             }
@@ -1147,11 +1147,11 @@ void propose_chunked_stencil_chain(const TacticalContext &ctx,
                 hst.reorder_vars = {"pg_ch_xi", "pg_ch_xti", "pg_ch_yi", "pg_ch_par"};
                 hst.bindings.push_back({"pg_ch_xi", LoopAnnotation::Vectorize, false});
                 hst.bindings.push_back({"pg_ch_par", LoopAnnotation::Parallel, false});
-                if (!tile_and_order_stage(cand, ctx.dag, head_idx, std::move(hst))) {
+                if (!set_stage_loops(cand, ctx.dag, head_idx, std::move(hst))) {
                     valid_plan = false;
                     break;
                 }
-                set_func_never_partition(cand, head_idx, true);
+                set_never_partition(cand, head_idx, true);
                 if (FuncScheduleSpec *hfs = cand.find_func(hnode.name)) {
                     hfs->tile_x = tx;
                     hfs->tile_y = ty;
@@ -1176,8 +1176,8 @@ void propose_chunked_stencil_chain(const TacticalContext &ctx,
                         valid_plan = false;
                         break;
                     }
-                    if (!attach_sliding_ring(cand, ctx.dag, p_idx, hnode.name, "pg_ch_par", "pg_ch_yi",
-                                             std::string{}, /*fold_factor=*/0)) {
+                    if (!place_sliding_window(cand, ctx.dag, p_idx, hnode.name, "pg_ch_par", "pg_ch_yi",
+                                              std::string{}, /*fold_factor=*/0)) {
                         valid_plan = false;
                         break;
                     }
@@ -1188,11 +1188,11 @@ void propose_chunked_stencil_chain(const TacticalContext &ctx,
                                           TailStrategy::ShiftInwards, false});
                     pst.reorder_vars = {"pg_chp_xi", "pg_chp_xo", pnode.root_bounds[1].var};
                     pst.bindings.push_back({"pg_chp_xi", LoopAnnotation::Vectorize, false});
-                    if (!tile_and_order_stage(cand, ctx.dag, p_idx, std::move(pst))) {
+                    if (!set_stage_loops(cand, ctx.dag, p_idx, std::move(pst))) {
                         valid_plan = false;
                         break;
                     }
-                    set_func_never_partition(cand, p_idx, true);
+                    set_never_partition(cand, p_idx, true);
                     chunk_l2_bytes += est_ring;
                     mutated.insert(pnode.name);
                 }
@@ -1294,7 +1294,7 @@ void propose_coscheduled_sibling_staging(const TacticalContext &ctx,
             StagingSpec wrap = build_edge_staging_spec(
                 ctx, pnode, pspec->placement, *hnode, *hspec, std::move(shared_consumers), at_var,
                 pbox, pbytes, is_gpu ? MemoryType::GPUShared : MemoryType::Stack);
-            if (wrap_stage_edge(staged, ctx.dag, pnode.topo_index, std::move(wrap))) {
+            if (add_wrapper_in(staged, ctx.dag, pnode.topo_index, std::move(wrap))) {
                 mutated.insert(pnode.name);
                 ++wrapped;
             }
@@ -1511,8 +1511,8 @@ void propose(const TacticalContext &ctx,
                             compute_exact_producer_box_extents(ctx.dag, pnode, mnode, mfp->pure_box);
                         const uint64_t pbytes = compute_box_bytes(pnode, pbox);
                         if (pbytes > 0 && pbytes <= cascade_cap &&
-                            attach_compute_at(chain_cand, ctx.dag, fi, mnode.name, m_inner,
-                                              MemoryType::Stack, /*hoist_storage=*/false)) {
+                            place_compute_at(chain_cand, ctx.dag, fi, mnode.name, m_inner,
+                                             MemoryType::Stack, /*hoist_storage=*/false)) {
                             chain_cand.funcs[static_cast<size_t>(fi)].async_producer = false;
                             retile_attached(chain_cand.funcs[static_cast<size_t>(fi)], pnode, ctx,
                                             DominanceLatticeLevel::InnerSubtileComputeAt);

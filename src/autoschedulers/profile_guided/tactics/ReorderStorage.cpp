@@ -50,7 +50,7 @@ void propose_gather_scatter_moves(const TacticalContext &ctx,
                 order.push_back(node.root_bounds[0].var);
             }
             const std::string align_dim = order[0];
-            if (align_and_order_storage(cand, node.topo_index, order, align_dim, 0)) {
+            if (set_storage_layout(cand, node.topo_index, order, align_dim, 0)) {
                 emit_move(out, "ReorderStorage:GatherScatterLayout", node.name, std::move(cand), node.subgraph_id,
                           {node.name}, prio,
                           "transposed storage order to put " + align_dim +
@@ -58,8 +58,8 @@ void propose_gather_scatter_moves(const TacticalContext &ctx,
                           ScheduleLock::Storage);
             }
         } else {
-            if (align_and_order_storage(cand, node.topo_index, {}, "", 0,
-                                        /*reset_storage_order=*/true, /*clear_alignment=*/true)) {
+            if (set_storage_layout(cand, node.topo_index, {}, "", 0,
+                                   /*reset_storage_order=*/true, /*clear_alignment=*/true)) {
                 emit_move(out, "ReorderStorage:GatherScatterLayout", node.name, std::move(cand), node.subgraph_id,
                           {node.name}, prio,
                           "restored planar storage order to improve contiguous gather/scatter access",
@@ -100,7 +100,7 @@ void propose_gather_scatter_moves(const TacticalContext &ctx,
                 sp.factor = (std::max)(sp.factor, cegar_lanes(node, ctx.hw_model));
                 set_loop_annotation(new_st, v0, LoopAnnotation::Serial);
                 set_loop_annotation(new_st, v1, LoopAnnotation::Vectorize);
-                if (tile_and_order_stage(cand, ctx.dag, node.topo_index, std::move(new_st))) {
+                if (set_stage_loops(cand, ctx.dag, node.topo_index, std::move(new_st))) {
                     emit_move(out, "ReorderStorage:GatherScatterLayout", node.name, std::move(cand), node.subgraph_id,
                               {node.name}, prio,
                               "swapped inner loops (" + v0 + ", " + v1 + ") and re-vectorized " + v1 +
@@ -111,7 +111,7 @@ void propose_gather_scatter_moves(const TacticalContext &ctx,
             }
         }
     } else if (a0 != LoopAnnotation::Vectorize) {
-        if (tile_and_order_stage(cand, ctx.dag, node.topo_index, std::move(new_st))) {
+        if (set_stage_loops(cand, ctx.dag, node.topo_index, std::move(new_st))) {
             emit_move(out, "ReorderStorage:GatherScatterLayout", node.name, std::move(cand), node.subgraph_id,
                       {node.name}, prio,
                       "swapped inner loops (" + v0 + ", " + v1 + ") to improve gather/scatter locality",
@@ -156,7 +156,7 @@ void propose_cross_cut_storage_order_moves(const TacticalContext &ctx,
         }
         ScheduleTree cand = base_tree;
         const std::string inner_dim = new_order[0];
-        if (align_and_order_storage(cand, node.topo_index, new_order, inner_dim, 0)) {
+        if (set_storage_layout(cand, node.topo_index, new_order, inner_dim, 0)) {
             emit_move(out, "ReorderStorage:AlignStorage", node.name, std::move(cand), node.subgraph_id,
                       {node.name}, prio,
                       "reordered storage so consumer reuse dimension " + inner_dim + " is unit-stride",

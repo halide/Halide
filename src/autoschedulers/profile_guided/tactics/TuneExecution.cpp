@@ -34,7 +34,7 @@ void propose_never_partition_and_prefetch_moves(const TacticalContext &ctx,
         }
         if (has_clamp_or_stencil) {
             ScheduleTree cand = base_tree;
-            if (set_func_never_partition(cand, node.topo_index, true)) {
+            if (set_never_partition(cand, node.topo_index, true)) {
                 emit_move(out, "TuneExecution:NeverPartition", node.name, std::move(cand),
                           node.subgraph_id, {node.name}, prio,
                           "disabled boundary loop partitioning (never_partition_all) to shrink code size",
@@ -66,8 +66,8 @@ void propose_never_partition_and_prefetch_moves(const TacticalContext &ctx,
                     continue;
                 }
                 ScheduleTree cand = base_tree;
-                if (add_stage_prefetch(cand, node.topo_index, orig->stages[0].stage_index,
-                                       PrefetchSpec{pn->name, scan_var, scan_var, prefetch_offset})) {
+                if (add_prefetch(cand, node.topo_index, orig->stages[0].stage_index,
+                                 PrefetchSpec{pn->name, scan_var, scan_var, prefetch_offset})) {
                     emit_move(out, "TuneExecution:InjectPrefetch", node.name, std::move(cand),
                               node.subgraph_id, {node.name}, prio,
                               "injected CPU prefetch of " + pn->name + " along " + scan_var +
@@ -144,7 +144,7 @@ void propose(const TacticalContext &ctx,
                 continue;
             }
             ScheduleTree reg_cand = base_tree;
-            if (bind_execution_unit(
+            if (set_loop_bindings(
                     reg_cand, node.topo_index, 0, {}, {},
                     {TargetDirective{TargetDirectiveKind::CUDAMaxRegisters, "", seed_cap}})) {
                 emit_move(out, "TuneExecution:MaxRegisters", node.name, std::move(reg_cand),
@@ -187,7 +187,7 @@ void propose(const TacticalContext &ctx,
                         continue;
                     }
                     ScheduleTree reg_cand = base_tree;
-                    if (bind_execution_unit(
+                    if (set_loop_bindings(
                             reg_cand, root_k_idx, 0, {}, {},
                             {TargetDirective{TargetDirectiveKind::CUDAMaxRegisters, "", cap}})) {
                         emit_move(out, "TuneExecution:MaxRegisters", ctx.dag.nodes[root_k_idx].name,

@@ -71,7 +71,7 @@ void propose_memory_tier_promotion(const TacticalContext &ctx,
         }
         if (!is_gpu && bytes <= stack_budget && !orig->hoist_storage) {
             ScheduleTree cand = base_tree;
-            if (bind_execution_unit(cand, node.topo_index, 0, {}, {}, {}, MemoryType::Stack)) {
+            if (set_loop_bindings(cand, node.topo_index, 0, {}, {}, {}, MemoryType::Stack)) {
                 emit_move(out, "StageOperand:MemoryTierPromotion", node.name, std::move(cand),
                           node.subgraph_id, {node.name}, prio,
                           "promoted nested tile buffer (" + format_bytes(static_cast<double>(bytes)) +
@@ -81,7 +81,7 @@ void propose_memory_tier_promotion(const TacticalContext &ctx,
             }
         } else if (is_gpu && bytes <= shared_budget / 2) {
             ScheduleTree cand = base_tree;
-            if (bind_execution_unit(cand, node.topo_index, 0, {}, {}, {}, MemoryType::GPUShared)) {
+            if (set_loop_bindings(cand, node.topo_index, 0, {}, {}, {}, MemoryType::GPUShared)) {
                 emit_move(out, "StageOperand:MemoryTierPromotion", node.name, std::move(cand),
                           node.subgraph_id, {node.name}, prio,
                           "promoted nested GPU tile (" + format_bytes(static_cast<double>(bytes)) +
@@ -240,7 +240,7 @@ void propose_edge_operand_staging(const TacticalContext &ctx,
         const bool is_async = (wrap.memory_type == MemoryType::GPUSharedAsync);
 
         ScheduleTree cand = base_tree;
-        if (wrap_stage_edge(cand, ctx.dag, pnode.topo_index, std::move(wrap))) {
+        if (add_wrapper_in(cand, ctx.dag, pnode.topo_index, std::move(wrap))) {
             emit_move(out, "StageOperand:EdgeOperand", pnode.name, std::move(cand),
                       cnode->subgraph_id, {pnode.name, cnode->name}, prio,
                       "staged reused " + format_bytes(static_cast<double>(box_bytes)) +
@@ -318,7 +318,7 @@ bool emit_rvar_slice_for_loop(const TacticalContext &ctx,
             ctx, pnode, pspec.placement, cnode, cspec, {cnode.name}, rvar_loop,
             pbox, slice_bytes, mem);
         const bool is_async = (wrap.memory_type == MemoryType::GPUSharedAsync);
-        if (wrap_stage_edge(cand, ctx.dag, pnode.topo_index, std::move(wrap))) {
+        if (add_wrapper_in(cand, ctx.dag, pnode.topo_index, std::move(wrap))) {
             emit_move(out, "StageOperand:RVarSlice", pnode.name, std::move(cand),
                       cnode.subgraph_id, {pnode.name, cnode.name}, prio,
                       "staged " + format_bytes(static_cast<double>(slice_bytes)) +
@@ -333,8 +333,8 @@ bool emit_rvar_slice_for_loop(const TacticalContext &ctx,
         return false;
     }
 
-    if (!attach_compute_at(cand, ctx.dag, pnode.topo_index, cnode.name, rvar_loop,
-                           mem, /*hoist_storage=*/false)) {
+    if (!place_compute_at(cand, ctx.dag, pnode.topo_index, cnode.name, rvar_loop,
+                          mem, /*hoist_storage=*/false)) {
         return false;
     }
     FuncScheduleSpec *fs = cand.find_func(pnode.name);
@@ -396,7 +396,7 @@ bool emit_rvar_slice_for_loop(const TacticalContext &ctx,
                 compute_exact_producer_box_extents(ctx.dag, *up_n, cur_n, cur.box);
             if (is_zero_alu_alias(ctx.dag, *up_n) && can_inline_func(*up_n)) {
                 if (up_spec->placement != PlacementKind::ComputeInline) {
-                    if (inline_func(cone_cand, ctx.dag, up_n->topo_index)) {
+                    if (place_inline(cone_cand, ctx.dag, up_n->topo_index)) {
                         cone_mutated.insert(up_name);
                         added_upstream = true;
                     }
@@ -432,8 +432,8 @@ bool emit_rvar_slice_for_loop(const TacticalContext &ctx,
             const MemoryType up_mem =
                 is_gpu ? MemoryType::GPUShared :
                          (up_bytes <= stack_budget ? MemoryType::Stack : MemoryType::Auto);
-            if (attach_compute_at(cone_cand, ctx.dag, up_n->topo_index, cnode.name, rvar_loop,
-                                  up_mem, /*hoist_storage=*/false)) {
+            if (place_compute_at(cone_cand, ctx.dag, up_n->topo_index, cnode.name, rvar_loop,
+                                 up_mem, /*hoist_storage=*/false)) {
                 if (FuncScheduleSpec *ufs = cone_cand.find_func(up_name)) {
                     if (is_gpu) {
                         retile_attached_gpu_shared(*ufs, *up_n, ctx, up_box, &cspec);
@@ -678,7 +678,7 @@ void propose_external_gather_staging(const TacticalContext &ctx,
                 /*adapt_gpu_threads=*/false);
 
             ScheduleTree cand = base_tree;
-            if (wrap_stage_edge(cand, ctx.dag, pnode.topo_index, std::move(wrap))) {
+            if (add_wrapper_in(cand, ctx.dag, pnode.topo_index, std::move(wrap))) {
                 emit_move(out, "StageOperand:ExternalGather", pnode.name, std::move(cand),
                           cnode->subgraph_id, {pnode.name, cnode->name}, prio,
                           "staged coarse/gathered " + format_bytes(static_cast<double>(box_bytes)) +
@@ -856,7 +856,7 @@ void propose_double_stage_register(const TacticalContext &ctx,
             }
             const std::string reg_at_var = reg_in.compute_at_var;
             ScheduleTree cand = base_tree;
-            if (wrap_stage_edge(cand, ctx.dag, node.topo_index, std::move(reg_in))) {
+            if (add_wrapper_in(cand, ctx.dag, node.topo_index, std::move(reg_in))) {
                 emit_move(out, "StageOperand:DoubleStageRegister", node.name, std::move(cand),
                           hnode->subgraph_id, {node.name, hnode->name}, prio,
                           "added per-thread register load staging (.in()) on GPUShared tile at " +
@@ -1052,13 +1052,13 @@ void emit_gpu_chain_staging_for_shape(const TacticalContext &ctx,
         try_attach_register_load_stage_in(
             ctx.dag, pnode, cnode, *cs_reg, loop_fp->pure_box, gcfg, ctx.tuning.grammar, wrap_reg);
 
-        if (wrap_stage_edge(sh_cand, ctx.dag, edge.prod_idx, std::move(wrap))) {
+        if (add_wrapper_in(sh_cand, ctx.dag, edge.prod_idx, std::move(wrap))) {
             mutated.insert(pnode.name);
             mutated.insert(cnode.name);
             ++sh_count;
         }
         if (wrap_reg.stage_loads_in_registers &&
-            wrap_stage_edge(reg_cand, ctx.dag, edge.prod_idx, std::move(wrap_reg))) {
+            add_wrapper_in(reg_cand, ctx.dag, edge.prod_idx, std::move(wrap_reg))) {
             ++reg_count;
         }
     }

@@ -61,7 +61,7 @@ void propose_scatter_privatization(const TacticalContext &ctx,
         const MemoryType mem = ctx.hw_model.caps.is_gpu ? MemoryType::GPUShared : MemoryType::Stack;
         const int vlanes = natural_vector_lanes(node, ctx.hw_model.raw_profile);
         ScheduleTree cand = base_tree;
-        if (self_wrap_scatter(cand, ctx.dag, node.topo_index, outer_var, mem, vlanes)) {
+        if (add_self_wrapper(cand, ctx.dag, node.topo_index, outer_var, mem, vlanes)) {
             emit_move(out, "ParallelizeReduction:ScatterPrivatization", node.name, cand, node.subgraph_id,
                       {node.name}, ctx.tuning.tactics.scatter_privatization_priority,
                       "privatized scatter updates per " + outer_var + " in " +
@@ -112,10 +112,10 @@ void propose_scatter_privatization(const TacticalContext &ctx,
                             continue;
                         }
                         const int p_vl = (std::max)(8, natural_vector_lanes(*pnode, ctx.hw_model.raw_profile));
-                        if (split_clone_cone(cone_cand, ctx.dag, pnode->topo_index, {node.name},
-                                             node.name, row_var, /*store_var=*/{}, MemoryType::Stack,
-                                             p_vl, /*hoist=*/false) &&
-                            inline_func(cone_cand, ctx.dag, pnode->topo_index)) {
+                        if (add_clone_in(cone_cand, ctx.dag, pnode->topo_index, {node.name},
+                                         node.name, row_var, /*store_var=*/{}, MemoryType::Stack,
+                                         p_vl, /*hoist=*/false) &&
+                            place_inline(cone_cand, ctx.dag, pnode->topo_index)) {
                             any_cone = true;
                             mutated.insert(pnode->name);
                         }
@@ -196,8 +196,8 @@ void propose_rfactor_reduction(const TacticalContext &ctx,
                     break;
                 }
                 ScheduleTree cand = base_tree;
-                if (factor_reduction(cand, ctx.dag, node.topo_index, sa.stage_index,
-                                     sa.rvars[best_ri].var, f, /*vectorize_intermediate=*/!is_gpu)) {
+                if (set_rfactor(cand, ctx.dag, node.topo_index, sa.stage_index,
+                                sa.rvars[best_ri].var, f, /*vectorize_intermediate=*/!is_gpu)) {
                     emit_move(out, "ParallelizeReduction:RFactor", node.name, std::move(cand),
                               node.subgraph_id, {node.name}, prio,
                               "factored associative reduction over " + sa.rvars[best_ri].var +
@@ -244,7 +244,7 @@ void propose_atomic_reduction(const TacticalContext &ctx,
                 continue;
             }
             // Synthesize atomic update stages into a scratch spec, then apply via the
-            // `tile_and_order_stage` primitive so `ScheduleLock`s are enforced.
+            // `set_stage_loops` primitive so `ScheduleLock`s are enforced.
             FuncScheduleSpec scratch = *orig;
             scratch.stages.erase(
                 std::remove_if(scratch.stages.begin(), scratch.stages.end(),
@@ -264,7 +264,7 @@ void propose_atomic_reduction(const TacticalContext &ctx,
             bool ok = true;
             for (const StageScheduleSpec &st : scratch.stages) {
                 if (st.stage_index >= 1 &&
-                    !tile_and_order_stage(cand, ctx.dag, node.topo_index, st)) {
+                    !set_stage_loops(cand, ctx.dag, node.topo_index, st)) {
                     ok = false;
                     break;
                 }
@@ -357,7 +357,7 @@ void propose_warp_lane_scatter(const TacticalContext &ctx,
             for (const DimBound &db : sa.pure_dims) {
                 ust.reorder_vars.push_back(db.var);
             }
-            if (tile_and_order_stage(cand, ctx.dag, node.topo_index, std::move(ust)) &&
+            if (set_stage_loops(cand, ctx.dag, node.topo_index, std::move(ust)) &&
                 cand.structural_hash() != base_tree.structural_hash()) {
                 emit_move(out, "ParallelizeReduction:WarpLaneScatter", node.name, std::move(cand),
                           node.subgraph_id, {node.name}, prio,

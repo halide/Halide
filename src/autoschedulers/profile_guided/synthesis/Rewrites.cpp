@@ -42,7 +42,7 @@ bool relocatable(const ScheduleTree &tree, const FuncNode &node) {
 
 }  // namespace
 
-bool inline_func(ScheduleTree &tree, const FuncGraphInfo &dag, int func_idx) {
+bool place_inline(ScheduleTree &tree, const FuncGraphInfo &dag, int func_idx) {
     FuncScheduleSpec *spec = unlocked_spec(tree, dag, func_idx, ScheduleLock::Placement);
     if (spec == nullptr) {
         return false;
@@ -59,13 +59,13 @@ bool inline_func(ScheduleTree &tree, const FuncGraphInfo &dag, int func_idx) {
     return true;
 }
 
-bool materialize_root(ScheduleTree &tree,
-                      const FuncGraphInfo &dag,
-                      const TraceReport *trace,
-                      const Target &target,
-                      const HardwareProfile &hw,
-                      const GrammarConfig &gtune,
-                      int func_idx) {
+bool place_root(ScheduleTree &tree,
+                const FuncGraphInfo &dag,
+                const TraceReport *trace,
+                const Target &target,
+                const HardwareProfile &hw,
+                const GrammarConfig &gtune,
+                int func_idx) {
     FuncScheduleSpec *spec = unlocked_spec(tree, dag, func_idx, ScheduleLock::Placement);
     if (spec == nullptr) {
         return false;
@@ -76,13 +76,13 @@ bool materialize_root(ScheduleTree &tree,
     return true;
 }
 
-bool attach_compute_at(ScheduleTree &tree,
-                       const FuncGraphInfo &dag,
-                       int func_idx,
-                       const std::string &host_func,
-                       const std::string &at_var,
-                       MemoryType mem_type,
-                       bool hoist_storage) {
+bool place_compute_at(ScheduleTree &tree,
+                      const FuncGraphInfo &dag,
+                      int func_idx,
+                      const std::string &host_func,
+                      const std::string &at_var,
+                      MemoryType mem_type,
+                      bool hoist_storage) {
     FuncScheduleSpec *spec = unlocked_spec(tree, dag, func_idx, ScheduleLock::Placement);
     if (spec == nullptr || host_func.empty() || at_var.empty() ||
         !relocatable(tree, dag.nodes[static_cast<size_t>(func_idx)])) {
@@ -106,14 +106,14 @@ bool attach_compute_at(ScheduleTree &tree,
     return true;
 }
 
-bool attach_sliding_ring(ScheduleTree &tree,
-                         const FuncGraphInfo &dag,
-                         int func_idx,
-                         const std::string &host_func,
-                         const std::string &store_var,
-                         const std::string &compute_var,
-                         const std::string &fold_dim,
-                         int fold_factor) {
+bool place_sliding_window(ScheduleTree &tree,
+                          const FuncGraphInfo &dag,
+                          int func_idx,
+                          const std::string &host_func,
+                          const std::string &store_var,
+                          const std::string &compute_var,
+                          const std::string &fold_dim,
+                          int fold_factor) {
     FuncScheduleSpec *spec = unlocked_spec(tree, dag, func_idx, ScheduleLock::Placement);
     if (spec == nullptr || host_func.empty() || store_var.empty() || compute_var.empty() ||
         store_var == compute_var || !relocatable(tree, dag.nodes[static_cast<size_t>(func_idx)])) {
@@ -135,16 +135,16 @@ bool attach_sliding_ring(ScheduleTree &tree,
     return true;
 }
 
-bool split_clone_cone(ScheduleTree &tree,
-                      const FuncGraphInfo &dag,
-                      int func_idx,
-                      const std::vector<std::string> &consumers,
-                      const std::string &anchor_func,
-                      const std::string &compute_var,
-                      const std::string &store_var,
-                      MemoryType mem_type,
-                      int vec_lanes,
-                      bool hoist_storage) {
+bool add_clone_in(ScheduleTree &tree,
+                  const FuncGraphInfo &dag,
+                  int func_idx,
+                  const std::vector<std::string> &consumers,
+                  const std::string &anchor_func,
+                  const std::string &compute_var,
+                  const std::string &store_var,
+                  MemoryType mem_type,
+                  int vec_lanes,
+                  bool hoist_storage) {
     FuncScheduleSpec *spec = unlocked_spec(tree, dag, func_idx, ScheduleLock::Placement);
     if (spec == nullptr || consumers.empty() || anchor_func.empty() || compute_var.empty()) {
         return false;
@@ -168,10 +168,10 @@ bool split_clone_cone(ScheduleTree &tree,
     return true;
 }
 
-bool wrap_stage_edge(ScheduleTree &tree,
-                     const FuncGraphInfo &dag,
-                     int func_idx,
-                     StagingSpec wrap_spec) {
+bool add_wrapper_in(ScheduleTree &tree,
+                    const FuncGraphInfo &dag,
+                    int func_idx,
+                    StagingSpec wrap_spec) {
     FuncScheduleSpec *spec = unlocked_spec(tree, dag, func_idx, ScheduleLock::Placement);
     if (spec == nullptr || is_extern_func(dag.nodes[static_cast<size_t>(func_idx)])) {
         return false;
@@ -181,12 +181,12 @@ bool wrap_stage_edge(ScheduleTree &tree,
     return true;
 }
 
-bool self_wrap_scatter(ScheduleTree &tree,
-                       const FuncGraphInfo &dag,
-                       int func_idx,
-                       const std::string &outer_var,
-                       MemoryType mem_type,
-                       int vec_lanes) {
+bool add_self_wrapper(ScheduleTree &tree,
+                      const FuncGraphInfo &dag,
+                      int func_idx,
+                      const std::string &outer_var,
+                      MemoryType mem_type,
+                      int vec_lanes) {
     FuncScheduleSpec *spec = unlocked_spec(tree, dag, func_idx, ScheduleLock::Placement);
     if (spec == nullptr || outer_var.empty() || spec->placement != PlacementKind::ComputeRoot) {
         return false;
@@ -205,13 +205,13 @@ bool self_wrap_scatter(ScheduleTree &tree,
     return true;
 }
 
-bool factor_reduction(ScheduleTree &tree,
-                      const FuncGraphInfo &dag,
-                      int func_idx,
-                      int stage_idx,
-                      const std::string &rvar_name,
-                      int factor,
-                      bool vectorize_intermediate) {
+bool set_rfactor(ScheduleTree &tree,
+                 const FuncGraphInfo &dag,
+                 int func_idx,
+                 int stage_idx,
+                 const std::string &rvar_name,
+                 int factor,
+                 bool vectorize_intermediate) {
     FuncScheduleSpec *spec = unlocked_spec(tree, dag, func_idx, ScheduleLock::Stages);
     if (spec == nullptr || stage_idx < 1 || rvar_name.empty() || factor < 2 ||
         !check_update_associativity(dag.nodes[static_cast<size_t>(func_idx)], stage_idx).associative) {
@@ -233,10 +233,10 @@ bool factor_reduction(ScheduleTree &tree,
     return true;
 }
 
-bool tile_and_order_stage(ScheduleTree &tree,
-                          const FuncGraphInfo &dag,
-                          int func_idx,
-                          StageScheduleSpec stage_plan) {
+bool set_stage_loops(ScheduleTree &tree,
+                     const FuncGraphInfo &dag,
+                     int func_idx,
+                     StageScheduleSpec stage_plan) {
     FuncScheduleSpec *spec = unlocked_spec(tree, dag, func_idx, ScheduleLock::Stages);
     if (spec == nullptr) {
         return false;
@@ -249,13 +249,13 @@ bool tile_and_order_stage(ScheduleTree &tree,
     return true;
 }
 
-bool bind_execution_unit(ScheduleTree &tree,
-                         int func_idx,
-                         int stage_idx,
-                         const std::vector<LoopBinding> &bindings,
-                         const std::vector<TargetDirective> &stage_directives,
-                         const std::vector<TargetDirective> &func_directives,
-                         MemoryType mem_override) {
+bool set_loop_bindings(ScheduleTree &tree,
+                       int func_idx,
+                       int stage_idx,
+                       const std::vector<LoopBinding> &bindings,
+                       const std::vector<TargetDirective> &stage_directives,
+                       const std::vector<TargetDirective> &func_directives,
+                       MemoryType mem_override) {
     FuncScheduleSpec *spec = unlocked_spec(tree, func_idx, ScheduleLock::None);
     if (spec == nullptr) {
         return false;
@@ -294,13 +294,13 @@ bool bind_execution_unit(ScheduleTree &tree,
     return true;
 }
 
-bool align_and_order_storage(ScheduleTree &tree,
-                             int func_idx,
-                             const std::vector<std::string> &storage_order,
-                             const std::string &align_dim,
-                             int align_modulus,
-                             bool reset_storage_order,
-                             bool clear_alignment) {
+bool set_storage_layout(ScheduleTree &tree,
+                        int func_idx,
+                        const std::vector<std::string> &storage_order,
+                        const std::string &align_dim,
+                        int align_modulus,
+                        bool reset_storage_order,
+                        bool clear_alignment) {
     FuncScheduleSpec *spec = unlocked_spec(tree, func_idx, ScheduleLock::Storage);
     if (spec == nullptr) {
         return false;
@@ -322,13 +322,13 @@ bool align_and_order_storage(ScheduleTree &tree,
     return true;
 }
 
-bool update_stage_split_factor(ScheduleTree &tree,
-                               int func_idx,
-                               int stage_idx,
-                               size_t split_idx,
-                               int new_factor,
-                               int FuncScheduleSpec::*tile_field,
-                               const std::string &fold_dim) {
+bool set_split_factor(ScheduleTree &tree,
+                      int func_idx,
+                      int stage_idx,
+                      size_t split_idx,
+                      int new_factor,
+                      int FuncScheduleSpec::*tile_field,
+                      const std::string &fold_dim) {
     FuncScheduleSpec *spec = unlocked_spec(tree, func_idx, ScheduleLock::Stages);
     if (spec == nullptr || new_factor < 1 || spec->has_lock(ScheduleLock::SplitFactors)) {
         return false;
@@ -354,7 +354,7 @@ bool update_stage_split_factor(ScheduleTree &tree,
     return true;
 }
 
-bool set_func_never_partition(ScheduleTree &tree, int func_idx, bool value) {
+bool set_never_partition(ScheduleTree &tree, int func_idx, bool value) {
     FuncScheduleSpec *spec = unlocked_spec(tree, func_idx, ScheduleLock::Stages);
     if (spec == nullptr) {
         return false;
@@ -363,7 +363,7 @@ bool set_func_never_partition(ScheduleTree &tree, int func_idx, bool value) {
     return true;
 }
 
-bool add_stage_prefetch(ScheduleTree &tree, int func_idx, int stage_idx, PrefetchSpec prefetch) {
+bool add_prefetch(ScheduleTree &tree, int func_idx, int stage_idx, PrefetchSpec prefetch) {
     FuncScheduleSpec *spec = unlocked_spec(tree, func_idx, ScheduleLock::Stages);
     StageScheduleSpec *st = spec != nullptr ? find_stage_spec(*spec, stage_idx) : nullptr;
     if (st == nullptr) {
@@ -373,10 +373,10 @@ bool add_stage_prefetch(ScheduleTree &tree, int func_idx, int stage_idx, Prefetc
     return true;
 }
 
-bool hoist_to_root_preserving_stages(ScheduleTree &tree,
-                                     const FuncGraphInfo &dag,
-                                     int func_idx,
-                                     bool parallelize_outermost) {
+bool place_root_keep_loops(ScheduleTree &tree,
+                           const FuncGraphInfo &dag,
+                           int func_idx,
+                           bool parallelize_outermost) {
     FuncScheduleSpec *spec = unlocked_spec(tree, dag, func_idx, ScheduleLock::Placement);
     if (spec == nullptr) {
         return false;

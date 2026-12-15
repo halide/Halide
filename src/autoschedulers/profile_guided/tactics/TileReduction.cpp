@@ -108,14 +108,14 @@ bool attach_mma_accumulator(ScheduleTree &cand,
                             const std::string &anchor_var,
                             const ComputeUnitSpec &unit,
                             int tile_k) {
-    if (!attach_compute_at(cand, ctx.dag, prod_node.topo_index, epilogue.name, anchor_var,
-                           MemoryType::Tile, /*hoist=*/false)) {
+    if (!place_compute_at(cand, ctx.dag, prod_node.topo_index, epilogue.name, anchor_var,
+                          MemoryType::Tile, /*hoist=*/false)) {
         return false;
     }
     auto [pst0, pst1] = make_mma_stages(prod_node.root_bounds[0].var, prod_node.root_bounds[1].var,
                                         upd_sa.rvars[0].var, unit.tile_n, unit.tile_m, tile_k);
-    return tile_and_order_stage(cand, ctx.dag, prod_node.topo_index, std::move(pst0)) &&
-           tile_and_order_stage(cand, ctx.dag, prod_node.topo_index, std::move(pst1));
+    return set_stage_loops(cand, ctx.dag, prod_node.topo_index, std::move(pst0)) &&
+           set_stage_loops(cand, ctx.dag, prod_node.topo_index, std::move(pst1));
 }
 
 // Stages raw input wrappers (via `WrapEdge` with peer `compute_with` linking) and
@@ -192,7 +192,7 @@ void stage_gpu_contraction_operands_in_shared(const TacticalContext &ctx,
         vn.align_modulus = compute_coprime_stride_modulus(
             *in_node, ibox, /*is_gpu_shared=*/true, vn.vec_lanes, hw, gtune);
         vn.est_bytes = ibytes;
-        if (wrap_stage_edge(cand, ctx.dag, in_node->topo_index, std::move(vn))) {
+        if (add_wrapper_in(cand, ctx.dag, in_node->topo_index, std::move(vn))) {
             sh_used += ibytes;
             mutated.insert(in_node->name);
             staged_wraps.emplace_back(in_node->topo_index, ibox);
@@ -227,8 +227,8 @@ void stage_gpu_contraction_operands_in_shared(const TacticalContext &ctx,
         if (ibytes == 0 || sh_used + ibytes > shared_budget) {
             continue;
         }
-        if (attach_compute_at(cand, ctx.dag, in_node->topo_index, node.name,
-                              rvar_loop, MemoryType::GPUShared, /*hoist_storage=*/false)) {
+        if (place_compute_at(cand, ctx.dag, in_node->topo_index, node.name,
+                             rvar_loop, MemoryType::GPUShared, /*hoist_storage=*/false)) {
             if (FuncScheduleSpec *ifs = cand.find_func(in_name)) {
                 ifs->bound_extents.clear();
                 const std::vector<std::string> i_args = get_pure_storage_args(*in_node);
@@ -347,8 +347,8 @@ void propose_sme_streaming_move(const TacticalContext &ctx,
     if (orig->placement == PlacementKind::ComputeRoot) {
         new_st.sme_streaming_var = stream_var;
     }
-    if (tile_and_order_stage(cand, ctx.dag, node.topo_index, std::move(new_st)) &&
-        bind_execution_unit(
+    if (set_stage_loops(cand, ctx.dag, node.topo_index, std::move(new_st)) &&
+        set_loop_bindings(
             cand, node.topo_index, sa.stage_index, {},
             {TargetDirective{TargetDirectiveKind::SMEStreaming, stream_var, unit.vector_bits}})) {
         emit_move(out, std::string("TileReduction") + ":" + unit.id, node.name, std::move(cand), node.subgraph_id,
@@ -443,15 +443,15 @@ void propose_matrix_tile_move(const TacticalContext &ctx,
                 ost.bindings.push_back({"pg_bx", LoopAnnotation::Parallel, false});
             }
         }
-        if (!tile_and_order_stage(cand, ctx.dag, epilogue->topo_index, std::move(ost))) {
+        if (!set_stage_loops(cand, ctx.dag, epilogue->topo_index, std::move(ost))) {
             return;
         }
     }
 
     std::set<std::string> mutated{prod_node.name, epilogue->name};
     if (plan.rhs_node != nullptr && plan.vnni_group > 0) {
-        if (!attach_compute_at(cand, ctx.dag, plan.rhs_node->topo_index, epilogue->name,
-                               "pg_bx", MemoryType::Auto, /*hoist=*/false)) {
+        if (!place_compute_at(cand, ctx.dag, plan.rhs_node->topo_index, epilogue->name,
+                              "pg_bx", MemoryType::Auto, /*hoist=*/false)) {
             return;
         }
         const std::string &bx_var = plan.rhs_node->root_bounds[0].var;
@@ -465,8 +465,8 @@ void propose_matrix_tile_move(const TacticalContext &ctx,
         bst.reorder_vars = {"pg_lki", "pg_bxi", "pg_bxo", "pg_lko"};
         bst.bindings = {{"pg_lki", LoopAnnotation::Vectorize, false},
                         {"pg_bxi", LoopAnnotation::Vectorize, false}};
-        if (!tile_and_order_stage(cand, ctx.dag, plan.rhs_node->topo_index, std::move(bst)) ||
-            !bind_execution_unit(
+        if (!set_stage_loops(cand, ctx.dag, plan.rhs_node->topo_index, std::move(bst)) ||
+            !set_loop_bindings(
                 cand, plan.rhs_node->topo_index, 0, {}, {},
                 {TargetDirective{TargetDirectiveKind::VNNISplitStorage, bk_var, plan.vnni_group}})) {
             return;
@@ -620,8 +620,8 @@ void propose_accumulator_blocking(const TacticalContext &ctx,
                             }
                         }
                         if (!xo_var.empty() &&
-                            attach_compute_at(epi_cand, ctx.dag, node.topo_index, epi_node->name,
-                                              xo_var, MemoryType::Stack, /*hoist_storage=*/false)) {
+                            place_compute_at(epi_cand, ctx.dag, node.topo_index, epi_node->name,
+                                             xo_var, MemoryType::Stack, /*hoist_storage=*/false)) {
                             ps = epi_cand.find_func(node.name);
                             const auto xfp = compute_loop_footprint(*epi_node, ctx.trace, es->stages[0], xo_var);
                             std::vector<int64_t> pbox;
@@ -633,7 +633,7 @@ void propose_accumulator_blocking(const TacticalContext &ctx,
                                                   GPUCandidateConfig{}, gtune,
                                                   pbox.empty() ? nullptr : &pbox);
                             if (!reuse_order.empty()) {
-                                align_and_order_storage(epi_cand, node.topo_index, reuse_order, {}, 0);
+                                set_storage_layout(epi_cand, node.topo_index, reuse_order, {}, 0);
                             }
                             ps->lock_mask |= ScheduleLock::Placement | ScheduleLock::Stages |
                                              ScheduleLock::SplitFactors | ScheduleLock::Storage;
@@ -706,9 +706,9 @@ void propose_accumulator_blocking(const TacticalContext &ctx,
                                         if (rbytes == 0 || used_stack + rbytes > stack_cap) {
                                             continue;
                                         }
-                                        if (!attach_compute_at(coupled, ctx.dag, rn->topo_index, node.name,
-                                                               rvar_outer, MemoryType::Stack,
-                                                               /*hoist_storage=*/false)) {
+                                        if (!place_compute_at(coupled, ctx.dag, rn->topo_index, node.name,
+                                                              rvar_outer, MemoryType::Stack,
+                                                              /*hoist_storage=*/false)) {
                                             continue;
                                         }
                                         if (FuncScheduleSpec *rfs = coupled.find_func(rn->name)) {
@@ -757,10 +757,10 @@ void propose_accumulator_blocking(const TacticalContext &ctx,
                                             if (up_bytes == 0 || used_stack + up_bytes > stack_cap) {
                                                 continue;
                                             }
-                                            if (attach_compute_at(coupled, ctx.dag, up_n->topo_index,
-                                                                  node.name, rvar_outer,
-                                                                  MemoryType::Stack,
-                                                                  /*hoist_storage=*/false)) {
+                                            if (place_compute_at(coupled, ctx.dag, up_n->topo_index,
+                                                                 node.name, rvar_outer,
+                                                                 MemoryType::Stack,
+                                                                 /*hoist_storage=*/false)) {
                                                 if (FuncScheduleSpec *ufs = coupled.find_func(up_name)) {
                                                     retile_attached(*ufs, *up_n, ctx,
                                                                     DominanceLatticeLevel::OuterTileComputeAt, &up_box);
@@ -797,7 +797,7 @@ void propose_accumulator_blocking(const TacticalContext &ctx,
                     apply_stage_schedules(*fs, node, ctx.trace, ctx.target, hw, ccfg,
                                           GPUCandidateConfig{}, gtune);
                     if (!reuse_order.empty()) {
-                        align_and_order_storage(cand, node.topo_index, reuse_order, {}, 0);
+                        set_storage_layout(cand, node.topo_index, reuse_order, {}, 0);
                     }
                     if (cand.structural_hash() != base_tree.structural_hash()) {
                         emit_move(out, "TileReduction:AccumulatorBlocking", node.name, std::move(cand),
@@ -902,7 +902,7 @@ void propose_rvar_chunking(const TacticalContext &ctx,
             bool ok = true;
             for (const StageScheduleSpec &st : scratch.stages) {
                 if (st.stage_index >= 1 &&
-                    !tile_and_order_stage(cand, ctx.dag, node.topo_index, st)) {
+                    !set_stage_loops(cand, ctx.dag, node.topo_index, st)) {
                     ok = false;
                     break;
                 }
@@ -1025,8 +1025,8 @@ void propose_block_register_accumulator(const TacticalContext &ctx,
                 return false;
             }
 
-            if (!attach_compute_at(cand, ctx.dag, node.topo_index, cnode->name, block_var,
-                                   MemoryType::Register, /*hoist_storage=*/false)) {
+            if (!place_compute_at(cand, ctx.dag, node.topo_index, cnode->name, block_var,
+                                  MemoryType::Register, /*hoist_storage=*/false)) {
                 return false;
             }
             ps = cand.find_func(node.name);

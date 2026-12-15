@@ -114,12 +114,12 @@ void propose_inlined_stencil_clone(const TacticalContext &ctx,
     const int v_lanes = (std::min)(nat_v * ctx.tuning.grammar.max_vector_multiple, nat_v * 2);
     ScheduleTree cand = base_tree;
     if (orig->placement != PlacementKind::ComputeInline &&
-        !inline_func(cand, ctx.dag, pnode.topo_index)) {
+        !place_inline(cand, ctx.dag, pnode.topo_index)) {
         return;
     }
-    if (split_clone_cone(cand, ctx.dag, pnode.topo_index, {focus_node.name},
-                         hnode.name, comp_v, store_v, MemoryType::Auto, v_lanes,
-                         /*hoist=*/true)) {
+    if (add_clone_in(cand, ctx.dag, pnode.topo_index, {focus_node.name},
+                     hnode.name, comp_v, store_v, MemoryType::Auto, v_lanes,
+                     /*hoist=*/true)) {
         emit_move(out, "SplitConsumers:CloneInlinedStencil", pnode.name, std::move(cand),
                   hnode.subgraph_id, {pnode.name, focus_node.name, hnode.name},
                   priority,
@@ -194,7 +194,7 @@ void propose_gather_split_cones(const TacticalContext &ctx,
         if (!gather_direct_consumers.empty()) {
             if (gather_direct_consumers.size() == pnode.consumers.size()) {
                 ScheduleTree inl_g = base_tree;
-                if (inline_func(inl_g, ctx.dag, pnode.topo_index)) {
+                if (place_inline(inl_g, ctx.dag, pnode.topo_index)) {
                     emit_move(out, "SplitConsumers:GatherSplitCone", pnode.name, std::move(inl_g), pnode.subgraph_id,
                               {pnode.name}, ctx.tuning.tactics.gather_inline_priority,
                               "inlined sparsely gathered producer so only indexed points are evaluated",
@@ -225,9 +225,9 @@ void propose_gather_split_cones(const TacticalContext &ctx,
                     const std::string comp_v = (!is_gpu && !inner_var.empty()) ? inner_var : outer_var;
                     const std::string store_v = (!is_gpu && !inner_var.empty()) ? outer_var : std::string{};
                     const MemoryType mem = is_gpu ? MemoryType::GPUShared : MemoryType::Auto;
-                    if (split_clone_cone(clone_cand, ctx.dag, pnode.topo_index,
-                                         {gcons->name}, hnode.name, comp_v, store_v,
-                                         mem, vlanes, /*hoist=*/!is_gpu)) {
+                    if (add_clone_in(clone_cand, ctx.dag, pnode.topo_index,
+                                     {gcons->name}, hnode.name, comp_v, store_v,
+                                     mem, vlanes, /*hoist=*/!is_gpu)) {
                         added_clone = true;
                         cloned_for.push_back(gcons->name);
                     }
@@ -246,7 +246,7 @@ void propose_gather_split_cones(const TacticalContext &ctx,
                 if (is_gpu && can_inline_func(pnode) && slc_cap > 0 &&
                     static_cast<uint64_t>((std::max<int64_t>)(0, pnode.estimated_root_bytes)) > slc_cap) {
                     ScheduleTree inl_all = base_tree;
-                    if (inline_func(inl_all, ctx.dag, pnode.topo_index)) {
+                    if (place_inline(inl_all, ctx.dag, pnode.topo_index)) {
                         emit_move(out, "SplitConsumers:GatherInlineLargeHub", pnode.name, std::move(inl_all),
                                   pnode.subgraph_id, {pnode.name},
                                   ctx.tuning.tactics.gather_split_cone_priority - 1.0,
@@ -332,14 +332,14 @@ void propose_gather_split_cones(const TacticalContext &ctx,
                         compute_exact_producer_box_extents(ctx.dag, pnode, hnode, fp->pure_box);
                     const uint64_t b = compute_box_bytes(pnode, pbox);
                     const MemoryType mem = (b > 0 && b <= stack_budget) ? MemoryType::Stack : MemoryType::Auto;
-                    if (split_clone_cone(cone_cand, ctx.dag, pnode.topo_index, {sc->name},
-                                         hnode.name, comp_v, /*store_var=*/{}, mem, vlanes,
-                                         /*hoist=*/mem != MemoryType::Stack)) {
+                    if (add_clone_in(cone_cand, ctx.dag, pnode.topo_index, {sc->name},
+                                     hnode.name, comp_v, /*store_var=*/{}, mem, vlanes,
+                                     /*hoist=*/mem != MemoryType::Stack)) {
                         added = true;
                         mutated.insert(hnode.name);
                     }
                 }
-                if (added && inline_func(cone_cand, ctx.dag, pnode.topo_index)) {
+                if (added && place_inline(cone_cand, ctx.dag, pnode.topo_index)) {
                     emit_move(out, "SplitConsumers:GatherSplitCone", pnode.name, std::move(cone_cand), pnode.subgraph_id,
                               std::move(mutated), ctx.tuning.tactics.gather_split_cone_priority,
                               "split disjoint consumer cones via clone_in into local Stack buffers and inlined base producer",
@@ -482,7 +482,7 @@ ScheduleTree build_clone_cone_tree(const ScheduleTree &base_tree,
              ufs.placement == PlacementKind::StoreAtComputeAt) &&
             (ufs.compute_at_func == pnode.name || ufs.store_at_func == pnode.name)) {
             clear_compute_with_links(cand, dag.nodes[ui].name);
-            inline_func(cand, dag, static_cast<int>(ui));
+            place_inline(cand, dag, static_cast<int>(ui));
         }
     }
     for (size_t bi = 1; bi < branches.size(); ++bi) {
@@ -490,9 +490,9 @@ ScheduleTree build_clone_cone_tree(const ScheduleTree &base_tree,
         const std::string comp_v = (!is_gpu && !br.inner_var.empty()) ? br.inner_var : br.outer_var;
         const std::string store_v = (!is_gpu && !br.inner_var.empty()) ? br.outer_var : std::string{};
         const MemoryType mem = is_gpu ? MemoryType::GPUShared : MemoryType::Auto;
-        if (split_clone_cone(cand, dag, pnode.topo_index, {br.direct_caller},
-                             dag.nodes[br.host_idx].name, comp_v, store_v,
-                             mem, v_lanes, /*hoist=*/!is_gpu || !br.inner_var.empty())) {
+        if (add_clone_in(cand, dag, pnode.topo_index, {br.direct_caller},
+                         dag.nodes[br.host_idx].name, comp_v, store_v,
+                         mem, v_lanes, /*hoist=*/!is_gpu || !br.inner_var.empty())) {
             if (FuncScheduleSpec *fs = cand.find_func(pnode.name); fs != nullptr && !fs->stagings.empty()) {
                 fs->stagings.back().bx = ttune.clone_block_x;
                 fs->stagings.back().by = ttune.clone_block_y;
@@ -519,14 +519,14 @@ void place_primary_clone(ScheduleTree &cand,
          !prim_dc_spec.compute_at_var.empty());
     const MemoryType mem = is_gpu ? MemoryType::GPUShared : MemoryType::Auto;
     if (prim_dc_fused_in_host) {
-        attach_compute_at(cand, dag, pnode.topo_index, dag.nodes[prim.host_idx].name,
-                          prim_dc_spec.compute_at_var, mem, /*hoist=*/!is_gpu);
+        place_compute_at(cand, dag, pnode.topo_index, dag.nodes[prim.host_idx].name,
+                         prim_dc_spec.compute_at_var, mem, /*hoist=*/!is_gpu);
     } else if (!is_gpu && !prim.inner_var.empty()) {
-        attach_sliding_ring(cand, dag, pnode.topo_index, dag.nodes[prim.host_idx].name,
-                            prim.outer_var, prim.inner_var, "", 0);
+        place_sliding_window(cand, dag, pnode.topo_index, dag.nodes[prim.host_idx].name,
+                             prim.outer_var, prim.inner_var, "", 0);
     } else {
-        attach_compute_at(cand, dag, pnode.topo_index, dag.nodes[prim.host_idx].name,
-                          prim.outer_var, mem, /*hoist=*/!is_gpu);
+        place_compute_at(cand, dag, pnode.topo_index, dag.nodes[prim.host_idx].name,
+                         prim.outer_var, mem, /*hoist=*/!is_gpu);
     }
 
     const std::vector<std::string> p_vars = get_pure_storage_args(pnode);
@@ -543,7 +543,7 @@ void place_primary_clone(ScheduleTree &cand,
                 set_loop_annotation(clean_st, p_vars[d], LoopAnnotation::GPUThread);
             }
         }
-        if (tile_and_order_stage(cand, dag, pnode.topo_index, std::move(clean_st))) {
+        if (set_stage_loops(cand, dag, pnode.topo_index, std::move(clean_st))) {
             if (FuncScheduleSpec *fs = cand.find_func(pnode.name)) {
                 fs->tile_x = v_lanes;
                 fs->tile_y = 1;
@@ -655,7 +655,7 @@ void propose_soft_cut_clones(const TacticalContext &ctx,
                     static_cast<double>((std::max)(int64_t{1}, alu_ops));
                 if (inline_extra_flops < rhs_dram) {
                     ScheduleTree inline_cand = cand;
-                    if (inline_func(inline_cand, ctx.dag, pnode.topo_index)) {
+                    if (place_inline(inline_cand, ctx.dag, pnode.topo_index)) {
                         if (FuncScheduleSpec *ifs = inline_cand.find_func(pnode.name)) {
                             ifs->est_roofline_ns *= ttune.soft_cut_inline_roofline_scale;
                         }

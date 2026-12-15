@@ -95,8 +95,8 @@ void propose_gpu_shared_merge(const TacticalContext &ctx,
     const uint64_t sh_cap = tier_budget_bytes(ctx, MemoryTierId::GPUShared);
     if (sh_bytes > 0 && sh_bytes <= shared_merge_budget(sh_cap)) {
         ScheduleTree sh_cand = base_tree;
-        if (attach_compute_at(sh_cand, ctx.dag, pnode.topo_index, hnode.name, outer_var,
-                              MemoryType::GPUShared, /*hoist=*/false)) {
+        if (place_compute_at(sh_cand, ctx.dag, pnode.topo_index, hnode.name, outer_var,
+                             MemoryType::GPUShared, /*hoist=*/false)) {
             retile_attached_gpu_shared(sh_cand.funcs[static_cast<size_t>(pnode.topo_index)],
                                        pnode, ctx, pbox, base_tree.find_func(hnode.name));
             emit_move(out, "PlaceFunc:GroupMerge", pnode.name, std::move(sh_cand), hnode.subgraph_id,
@@ -119,8 +119,8 @@ void propose_cpu_tile_merge(const TacticalContext &ctx,
                             std::vector<ScheduleMove> &out) {
     ScheduleTree tile_cand = base_tree;
     const std::string &at_v = !inner_var.empty() ? inner_var : outer_var;
-    if (attach_compute_at(tile_cand, ctx.dag, pnode.topo_index, hnode.name, at_v,
-                          MemoryType::Auto, /*hoist=*/!inner_var.empty())) {
+    if (place_compute_at(tile_cand, ctx.dag, pnode.topo_index, hnode.name, at_v,
+                         MemoryType::Auto, /*hoist=*/!inner_var.empty())) {
         retile_attached(tile_cand.funcs[static_cast<size_t>(pnode.topo_index)], pnode, ctx,
                         DominanceLatticeLevel::OuterTileComputeAt);
         emit_move(out, "PlaceFunc:GroupMerge", pnode.name, std::move(tile_cand), hnode.subgraph_id,
@@ -172,8 +172,8 @@ void propose_cpu_sliding_merge(const TacticalContext &ctx,
             if (fold_f >= min_fold &&
                 pnode.root_bounds[1].extent_est > fold_f * 2) {
                 ScheduleTree slide_cand = base_tree;
-                if (attach_sliding_ring(slide_cand, ctx.dag, pnode.topo_index, hnode.name, outer_var,
-                                        inner_var, pnode.root_bounds[1].var, fold_f)) {
+                if (place_sliding_window(slide_cand, ctx.dag, pnode.topo_index, hnode.name, outer_var,
+                                         inner_var, pnode.root_bounds[1].var, fold_f)) {
                     retile_attached(slide_cand.funcs[static_cast<size_t>(pnode.topo_index)], pnode, ctx,
                                     DominanceLatticeLevel::SlidingRing);
                     emit_move(out, "PlaceFunc:GroupMerge", pnode.name, std::move(slide_cand), hnode.subgraph_id,
@@ -203,7 +203,7 @@ void propose_group_merge(const TacticalContext &ctx,
 
         if (total_node_alu_ops(pnode) <= ctx.tuning.grammar.max_inlined_ast_ops * 2) {
             ScheduleTree inl = base_tree;
-            if (inline_func(inl, ctx.dag, p_idx)) {
+            if (place_inline(inl, ctx.dag, p_idx)) {
                 emit_move(out, "PlaceFunc:GroupMerge", pnode.name, std::move(inl), pnode.subgraph_id,
                           {pnode.name}, -ctx.tuning.tactics.inline_savings_share * saved_ns,
                           "inlined cheap producer into consumers to avoid " +
@@ -250,7 +250,7 @@ void propose_recompute_or_store(const TacticalContext &ctx,
             continue;
         }
         ScheduleTree cand = base_tree;
-        if (inline_func(cand, ctx.dag, node.topo_index)) {
+        if (place_inline(cand, ctx.dag, node.topo_index)) {
             const double delta_ns = node.recompute_ns - node.materialize_ns;
             emit_move(out, "PlaceFunc:RecomputeOrStore", node.name, std::move(cand), node.subgraph_id,
                       {node.name}, delta_ns,
@@ -295,7 +295,7 @@ void propose_bottleneck_inline(const TacticalContext &ctx,
         }
         ScheduleTree cand = base_tree;
         clear_compute_with_links(cand, node.name);
-        if (inline_func(cand, ctx.dag, node.topo_index)) {
+        if (place_inline(cand, ctx.dag, node.topo_index)) {
             emit_move(out, "PlaceFunc:BottleneckInline", node.name, std::move(cand),
                       node.subgraph_id, {node.name}, prio,
                       "inlined profiled bottleneck producer into consumer(s) to eliminate buffer traffic",
@@ -340,8 +340,8 @@ void propose_outward_hoist(const TacticalContext &ctx,
                         outer_store_var != orig->compute_at_var) {
                         ScheduleTree cand = base_tree;
                         clear_compute_with_links(cand, node.name);
-                        if (attach_sliding_ring(cand, ctx.dag, node.topo_index, orig->compute_at_func,
-                                                outer_store_var, orig->compute_at_var, "", 0)) {
+                        if (place_sliding_window(cand, ctx.dag, node.topo_index, orig->compute_at_func,
+                                                 outer_store_var, orig->compute_at_var, "", 0)) {
                             emit_move(out, "PlaceFunc:OutwardHoist", node.name, std::move(cand),
                                       node.subgraph_id, {node.name, orig->compute_at_func}, prio,
                                       "hoisted storage to " + orig->compute_at_func + "." +
@@ -373,8 +373,8 @@ void propose_outward_hoist(const TacticalContext &ctx,
                                   ScheduleLock::Placement | ScheduleLock::Storage | ScheduleLock::Stages);
                     }
                 } else if (!is_gpu && !orig->stages.empty()) {
-                    if (hoist_to_root_preserving_stages(cand, ctx.dag, node.topo_index,
-                                                        /*parallelize_outermost=*/true)) {
+                    if (place_root_keep_loops(cand, ctx.dag, node.topo_index,
+                                              /*parallelize_outermost=*/true)) {
                         emit_move(out, "PlaceFunc:OutwardHoist", node.name, std::move(cand),
                                   node.subgraph_id, std::move(mutated), prio,
                                   "hoisted over-recomputed producer to ComputeRoot while preserving nested producers",
@@ -439,9 +439,9 @@ void propose_inward_fusion(const TacticalContext &ctx,
                                 const std::string fold_d =
                                     orig->fold_storage ? orig->fold_storage->dim_var : std::string{};
                                 const int fold_f = orig->fold_storage ? orig->fold_storage->factor : 0;
-                                applied = attach_sliding_ring(cand, ctx.dag, node.topo_index,
-                                                              orig->compute_at_func, orig->store_at_var,
-                                                              deeper_var, fold_d, fold_f);
+                                applied = place_sliding_window(cand, ctx.dag, node.topo_index,
+                                                               orig->compute_at_func, orig->store_at_var,
+                                                               deeper_var, fold_d, fold_f);
                             } else {
                                 MemoryType target_mem = orig->memory_type;
                                 bool target_hoist = orig->hoist_storage;
@@ -459,9 +459,9 @@ void propose_inward_fusion(const TacticalContext &ctx,
                                         }
                                     }
                                 }
-                                applied = attach_compute_at(cand, ctx.dag, node.topo_index,
-                                                            orig->compute_at_func, deeper_var,
-                                                            target_mem, target_hoist);
+                                applied = place_compute_at(cand, ctx.dag, node.topo_index,
+                                                           orig->compute_at_func, deeper_var,
+                                                           target_mem, target_hoist);
                             }
                             if (applied) {
                                 emit_move(out, "PlaceFunc:InwardFusion", node.name, std::move(cand),
@@ -493,8 +493,8 @@ void propose_inward_fusion(const TacticalContext &ctx,
                 if (ann != LoopAnnotation::Vectorize && !is_fused_source_var(cons->stages[0], outer_var)) {
                     ScheduleTree cand = base_tree;
                     clear_compute_with_links(cand, node.name);
-                    if (attach_compute_at(cand, ctx.dag, node.topo_index, cons_name, outer_var,
-                                          orig->memory_type, /*hoist_storage=*/true)) {
+                    if (place_compute_at(cand, ctx.dag, node.topo_index, cons_name, outer_var,
+                                         orig->memory_type, /*hoist_storage=*/true)) {
                         if (ann == LoopAnnotation::Parallel && !orig->has_lock(ScheduleLock::Stages)) {
                             if (FuncScheduleSpec *fs = cand.find_func(node.name)) {
                                 for (StageScheduleSpec &st : fs->stages) {
@@ -579,8 +579,8 @@ void propose_lca_ladder_step(const TacticalContext &ctx,
                 ScheduleTree cand = base_tree;
                 clear_compute_with_links(cand, node.name);
                 const MemoryType mem = is_gpu ? MemoryType::GPUShared : MemoryType::Auto;
-                if (attach_compute_at(cand, ctx.dag, node.topo_index, orig->compute_at_func, outer_v,
-                                      mem, /*hoist_storage=*/!is_gpu)) {
+                if (place_compute_at(cand, ctx.dag, node.topo_index, orig->compute_at_func, outer_v,
+                                     mem, /*hoist_storage=*/!is_gpu)) {
                     if (FuncScheduleSpec *fs = cand.find_func(node.name)) {
                         fs->bound_extents.clear();
                     }
@@ -616,8 +616,8 @@ void propose_lca_ladder_step(const TacticalContext &ctx,
                     orig->memory_type == MemoryType::Register) {
                     target_mem = MemoryType::Auto;
                 }
-                if (attach_compute_at(cand, ctx.dag, node.topo_index, orig->compute_at_func, inner_v,
-                                      target_mem, orig->hoist_storage)) {
+                if (place_compute_at(cand, ctx.dag, node.topo_index, orig->compute_at_func, inner_v,
+                                     target_mem, orig->hoist_storage)) {
                     if (FuncScheduleSpec *fs = cand.find_func(node.name)) {
                         fs->bound_extents.clear();
                     }
@@ -694,8 +694,8 @@ void propose_root_parallel_fuse(const TacticalContext &ctx,
             ScheduleTree cand = base_tree;
             clear_compute_with_links(cand, node.name);
             const MemoryType mem = is_gpu ? MemoryType::GPUShared : MemoryType::Auto;
-            if (attach_compute_at(cand, ctx.dag, node.topo_index, cons_name, cand_v,
-                                  mem, /*hoist_storage=*/!is_gpu)) {
+            if (place_compute_at(cand, ctx.dag, node.topo_index, cons_name, cand_v,
+                                 mem, /*hoist_storage=*/!is_gpu)) {
                 emit_move(out, "PlaceFunc:RootParallelFuse", node.name, std::move(cand),
                           node.subgraph_id, {node.name, cons_name}, prio,
                           "fused root Func at " + cons_name + "." + cand_v +

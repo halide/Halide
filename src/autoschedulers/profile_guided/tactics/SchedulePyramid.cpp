@@ -208,14 +208,14 @@ void emit_zc_hoist_for_host(const TacticalContext &ctx,
         return;
     }
 
-    if (!tile_and_order_stage(zc_cand, ctx.dag, host_node.topo_index,
-                              build_zc_slice_stage(host_node, ctx, "pg_zc", /*add_zc_par=*/true))) {
+    if (!set_stage_loops(zc_cand, ctx.dag, host_node.topo_index,
+                         build_zc_slice_stage(host_node, ctx, "pg_zc", /*add_zc_par=*/true))) {
         return;
     }
     for (int u_idx : hoist_members) {
         const FuncNode &un = ctx.dag.nodes[static_cast<size_t>(u_idx)];
-        if (!attach_compute_at(zc_cand, ctx.dag, u_idx, host_node.name, "pg_zc_par",
-                               MemoryType::Auto, /*hoist=*/true)) {
+        if (!place_compute_at(zc_cand, ctx.dag, u_idx, host_node.name, "pg_zc_par",
+                              MemoryType::Auto, /*hoist=*/true)) {
             continue;
         }
         FuncScheduleSpec &us = zc_cand.funcs[static_cast<size_t>(u_idx)];
@@ -309,13 +309,13 @@ void propose_gpu_pyramid_octaves(const TacticalContext &ctx,
                               CPUCandidateConfig{}, gcfg, ctx.tuning.grammar);
         bool applied = true;
         for (const StageScheduleSpec &st : scratch.stages) {
-            if (!tile_and_order_stage(cand, ctx.dag, node.topo_index, st)) {
+            if (!set_stage_loops(cand, ctx.dag, node.topo_index, st)) {
                 applied = false;
                 break;
             }
         }
         if (applied) {
-            set_func_never_partition(cand, node.topo_index, true);
+            set_never_partition(cand, node.topo_index, true);
             if (FuncScheduleSpec *fs = cand.find_func(node.name)) {
                 fs->tile_x = scratch.tile_x;
                 fs->tile_y = scratch.tile_y;
@@ -374,7 +374,7 @@ void propose_cpu_pyramid_octave_layout(const TacticalContext &ctx,
             continue;
         }
         bool touched = false;
-        if (!orig->never_partition_all && set_func_never_partition(cand, node.topo_index, true)) {
+        if (!orig->never_partition_all && set_never_partition(cand, node.topo_index, true)) {
             touched = true;
         }
         if (node.root_bounds.size() == 3 && orig->storage_order.empty()) {
@@ -387,7 +387,7 @@ void propose_cpu_pyramid_octave_layout(const TacticalContext &ctx,
                         is_channel_outer_in_cpu_stage(orig->stages[0], pargs[2], pargs[1]);
                     if (!c_outer) {
                         std::vector<std::string> order = {pargs[0], pargs[2], pargs[1]};
-                        if (align_and_order_storage(cand, node.topo_index, order, {}, 0)) {
+                        if (set_storage_layout(cand, node.topo_index, order, {}, 0)) {
                             touched = true;
                         }
                     } else if (node.stages.size() == 1 && node.stages[0].is_pure &&
@@ -406,7 +406,7 @@ void propose_cpu_pyramid_octave_layout(const TacticalContext &ctx,
                                               ctx.tuning.grammar);
                         if (!scratch.stages.empty()) {
                             ScheduleTree probe = cand;
-                            if (tile_and_order_stage(probe, ctx.dag, node.topo_index, scratch.stages[0])) {
+                            if (set_stage_loops(probe, ctx.dag, node.topo_index, scratch.stages[0])) {
                                 std::string new_outer, new_inner;
                                 find_root_host_anchors(node, ctx.trace, probe, /*is_gpu=*/false,
                                                        &new_outer, &new_inner);
@@ -415,7 +415,7 @@ void propose_cpu_pyramid_octave_layout(const TacticalContext &ctx,
                                      (!old_outer.empty() && !new_inner.empty()))) {
                                     cand = std::move(probe);
                                     std::vector<std::string> order = {pargs[0], pargs[2], pargs[1]};
-                                    align_and_order_storage(cand, node.topo_index, order, {}, 0);
+                                    set_storage_layout(cand, node.topo_index, order, {}, 0);
                                     if (FuncScheduleSpec *fs = cand.find_func(node.name)) {
                                         fs->tile_x = scratch.tile_x;
                                         fs->tile_y = scratch.tile_y;

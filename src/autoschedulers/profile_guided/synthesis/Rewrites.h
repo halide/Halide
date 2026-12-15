@@ -19,118 +19,118 @@ namespace Autoscheduler {
 namespace ProfileGuided {
 
 // Inlines pure single-stage `func_idx` into all consumers when unlocked and unanchored.
-bool inline_func(ScheduleTree &tree, const FuncGraphInfo &dag, int func_idx);
+bool place_inline(ScheduleTree &tree, const FuncGraphInfo &dag, int func_idx);
 
 // Materializes `func_idx` at `ComputeRoot` with a safe hardware-bound loop schedule.
-bool materialize_root(ScheduleTree &tree,
-                      const FuncGraphInfo &dag,
-                      const TraceReport *trace,
-                      const Target &target,
-                      const HardwareProfile &hw,
-                      const GrammarConfig &gtune,
-                      int func_idx);
+bool place_root(ScheduleTree &tree,
+                const FuncGraphInfo &dag,
+                const TraceReport *trace,
+                const Target &target,
+                const HardwareProfile &hw,
+                const GrammarConfig &gtune,
+                int func_idx);
 
 // Attaches `func_idx` via `ComputeAt(host_func, at_var)` in `mem_type` with optional hoisting.
-bool attach_compute_at(ScheduleTree &tree,
-                       const FuncGraphInfo &dag,
-                       int func_idx,
-                       const std::string &host_func,
-                       const std::string &at_var,
-                       MemoryType mem_type = MemoryType::Auto,
-                       bool hoist_storage = false);
+bool place_compute_at(ScheduleTree &tree,
+                      const FuncGraphInfo &dag,
+                      int func_idx,
+                      const std::string &host_func,
+                      const std::string &at_var,
+                      MemoryType mem_type = MemoryType::Auto,
+                      bool hoist_storage = false);
 
 // Attaches `func_idx` as a folded sliding-window ring `StoreAt(host_func, store_var)` +
 // `ComputeAt(host_func, compute_var)` + `fold_storage(fold_dim, fold_factor)`.
-bool attach_sliding_ring(ScheduleTree &tree,
-                         const FuncGraphInfo &dag,
-                         int func_idx,
-                         const std::string &host_func,
-                         const std::string &store_var,
-                         const std::string &compute_var,
-                         const std::string &fold_dim,
-                         int fold_factor);
-
-// Splits a subset of `func_idx`'s consumers into an independent `clone_in` (`SplitCone`) node.
-bool split_clone_cone(ScheduleTree &tree,
-                      const FuncGraphInfo &dag,
-                      int func_idx,
-                      const std::vector<std::string> &consumers,
-                      const std::string &anchor_func,
-                      const std::string &compute_var,
-                      const std::string &store_var,
-                      MemoryType mem_type,
-                      int vec_lanes,
-                      bool hoist_storage);
-
-// Attaches a `WrapEdge` (`.in()` / `.in().in()`) staging node onto `func_idx`.
-bool wrap_stage_edge(ScheduleTree &tree,
-                     const FuncGraphInfo &dag,
-                     int func_idx,
-                     StagingSpec wrap_spec);
-
-// Wraps a root scatter/reduction `func_idx` in `SelfWrapRoot` (`f.in()` outer wrapper).
-bool self_wrap_scatter(ScheduleTree &tree,
-                       const FuncGraphInfo &dag,
-                       int func_idx,
-                       const std::string &outer_var,
-                       MemoryType mem_type,
-                       int vec_lanes);
-
-// Enables associative `.rfactor(rvar, u)` decomposition on `stage_idx` of `func_idx`.
-bool factor_reduction(ScheduleTree &tree,
-                      const FuncGraphInfo &dag,
-                      int func_idx,
-                      int stage_idx,
-                      const std::string &rvar_name,
-                      int factor,
-                      bool vectorize_intermediate = true);
-
-// Replaces `stage_plan.stage_index` on `func_idx` with a complete loop tile/order plan.
-bool tile_and_order_stage(ScheduleTree &tree,
+bool place_sliding_window(ScheduleTree &tree,
                           const FuncGraphInfo &dag,
                           int func_idx,
-                          StageScheduleSpec stage_plan);
+                          const std::string &host_func,
+                          const std::string &store_var,
+                          const std::string &compute_var,
+                          const std::string &fold_dim,
+                          int fold_factor);
+
+// Splits a subset of `func_idx`'s consumers into an independent `clone_in` (`SplitCone`) node.
+bool add_clone_in(ScheduleTree &tree,
+                  const FuncGraphInfo &dag,
+                  int func_idx,
+                  const std::vector<std::string> &consumers,
+                  const std::string &anchor_func,
+                  const std::string &compute_var,
+                  const std::string &store_var,
+                  MemoryType mem_type,
+                  int vec_lanes,
+                  bool hoist_storage);
+
+// Attaches a `WrapEdge` (`.in()` / `.in().in()`) staging node onto `func_idx`.
+bool add_wrapper_in(ScheduleTree &tree,
+                    const FuncGraphInfo &dag,
+                    int func_idx,
+                    StagingSpec wrap_spec);
+
+// Wraps a root scatter/reduction `func_idx` in `SelfWrapRoot` (`f.in()` outer wrapper).
+bool add_self_wrapper(ScheduleTree &tree,
+                      const FuncGraphInfo &dag,
+                      int func_idx,
+                      const std::string &outer_var,
+                      MemoryType mem_type,
+                      int vec_lanes);
+
+// Enables associative `.rfactor(rvar, u)` decomposition on `stage_idx` of `func_idx`.
+bool set_rfactor(ScheduleTree &tree,
+                 const FuncGraphInfo &dag,
+                 int func_idx,
+                 int stage_idx,
+                 const std::string &rvar_name,
+                 int factor,
+                 bool vectorize_intermediate = true);
+
+// Replaces `stage_plan.stage_index` on `func_idx` with a complete loop tile/order plan.
+bool set_stage_loops(ScheduleTree &tree,
+                     const FuncGraphInfo &dag,
+                     int func_idx,
+                     StageScheduleSpec stage_plan);
 
 // Binds loop execution annotations and target-specific directives onto `func_idx` / `stage_idx`.
-bool bind_execution_unit(ScheduleTree &tree,
-                         int func_idx,
-                         int stage_idx,
-                         const std::vector<LoopBinding> &bindings,
-                         const std::vector<TargetDirective> &stage_directives = {},
-                         const std::vector<TargetDirective> &func_directives = {},
-                         MemoryType mem_override = MemoryType::Auto);
+bool set_loop_bindings(ScheduleTree &tree,
+                       int func_idx,
+                       int stage_idx,
+                       const std::vector<LoopBinding> &bindings,
+                       const std::vector<TargetDirective> &stage_directives = {},
+                       const std::vector<TargetDirective> &func_directives = {},
+                       MemoryType mem_override = MemoryType::Auto);
 
 // Permutes storage layout (`reorder_storage`) and applies or clears `align_storage`.
-bool align_and_order_storage(ScheduleTree &tree,
-                             int func_idx,
-                             const std::vector<std::string> &storage_order,
-                             const std::string &align_dim,
-                             int align_modulus,
-                             bool reset_storage_order = false,
-                             bool clear_alignment = false);
+bool set_storage_layout(ScheduleTree &tree,
+                        int func_idx,
+                        const std::vector<std::string> &storage_order,
+                        const std::string &align_dim,
+                        int align_modulus,
+                        bool reset_storage_order = false,
+                        bool clear_alignment = false);
 
 // Updates one stage split's integer factor (honoring `ScheduleLock::Stages`, `SplitFactors`,
 //  and `Storage`), keeping `tile_x`/`tile_y` and `fold_storage` consistent.
-bool update_stage_split_factor(ScheduleTree &tree,
-                               int func_idx,
-                               int stage_idx,
-                               size_t split_idx,
-                               int new_factor,
-                               int FuncScheduleSpec::*tile_field = nullptr,
-                               const std::string &fold_dim = {});
+bool set_split_factor(ScheduleTree &tree,
+                      int func_idx,
+                      int stage_idx,
+                      size_t split_idx,
+                      int new_factor,
+                      int FuncScheduleSpec::*tile_field = nullptr,
+                      const std::string &fold_dim = {});
 
 // Sets `never_partition_all` on `func_idx` (honoring `ScheduleLock::Stages`).
-bool set_func_never_partition(ScheduleTree &tree, int func_idx, bool value = true);
+bool set_never_partition(ScheduleTree &tree, int func_idx, bool value = true);
 
 // Appends a CPU `.prefetch(...)` directive on `stage_idx` (honoring `ScheduleLock::Stages`).
-bool add_stage_prefetch(ScheduleTree &tree, int func_idx, int stage_idx, PrefetchSpec prefetch);
+bool add_prefetch(ScheduleTree &tree, int func_idx, int stage_idx, PrefetchSpec prefetch);
 
 // Hoists `func_idx` to `ComputeRoot` while keeping its existing stage loop nest intact
 //  (used when upstream producers are still anchored to its stage loops).
-bool hoist_to_root_preserving_stages(ScheduleTree &tree,
-                                     const FuncGraphInfo &dag,
-                                     int func_idx,
-                                     bool parallelize_outermost = false);
+bool place_root_keep_loops(ScheduleTree &tree,
+                           const FuncGraphInfo &dag,
+                           int func_idx,
+                           bool parallelize_outermost = false);
 
 }  // namespace ProfileGuided
 }  // namespace Autoscheduler
