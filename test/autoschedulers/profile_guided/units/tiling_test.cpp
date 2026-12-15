@@ -176,7 +176,7 @@ PGAS_TEST(gpu_register_gemm_with_shared_staging) {
         auto mat_cands = enumerate_subgraph_candidates(dag_mat, TraceReport{}, 0, gpu_t, gpu_hw, 12, 11);
         bool saw_thread_reg_solver = false;
         for (const ScheduleTree &cand : mat_cands) {
-            const FuncScheduleSpec *ms = cand.find_func("mat");
+            const FuncScheduleSpec *ms = pgas_test::find_func_named(cand, "mat");
             if (ms && ms->placement == PlacementKind::ComputeAt &&
                 ms->memory_type == MemoryType::Register &&
                 ms->bound_extents.size() == 4) {
@@ -229,7 +229,7 @@ PGAS_TEST(gpu_register_gemm_contraction_with_costaged_in) {
 
         bool saw_2d_block_reg_with_fused_async_in = false;
         for (const ScheduleTree &cand : mm_cands) {
-            const FuncScheduleSpec *ps = cand.find_func("law2_prod");
+            const FuncScheduleSpec *ps = pgas_test::find_func_named(cand, "law2_prod");
             if (!ps || ps->placement != PlacementKind::ComputeAt ||
                 ps->memory_type != MemoryType::Register || ps->stages.size() < 2) {
                 continue;
@@ -367,8 +367,8 @@ PGAS_TEST(bounded_depthwise_pointwise_gpu_contraction) {
         auto cands = enumerate_subgraph_candidates(dag, TraceReport{}, 0, cuda_sm80, gpu_hw, 64, 31);
         bool saw_bounded_reg_and_ro_slice = false;
         for (const ScheduleTree &cand : cands) {
-            const FuncScheduleSpec *pws = cand.find_func("pw_conv");
-            const FuncScheduleSpec *dws = cand.find_func("dw_conv");
+            const FuncScheduleSpec *pws = pgas_test::find_func_named(cand, "pw_conv");
+            const FuncScheduleSpec *dws = pgas_test::find_func_named(cand, "dw_conv");
             if (pws && dws &&
                 pws->placement == PlacementKind::ComputeAt &&
                 pws->memory_type == MemoryType::Register &&
@@ -501,7 +501,7 @@ PGAS_TEST(gpu_row_histogram_lane_atomics) {
         auto cands = enumerate_subgraph_candidates(dag, TraceReport{}, 0, cuda_sm80, gpu_hw, 48, 41);
         bool saw_coalesced_row_atomic = false;
         for (const ScheduleTree &cand : cands) {
-            const FuncScheduleSpec *hs = cand.find_func("hist_rows");
+            const FuncScheduleSpec *hs = pgas_test::find_func_named(cand, "hist_rows");
             if (hs && hs->stages.size() >= 2 && hs->stages[1].use_atomic) {
                 for (const LoopBinding &lb : hs->stages[1].bindings) {
                     if (lb.is_rvar && (lb.annotation == LoopAnnotation::GPULane ||

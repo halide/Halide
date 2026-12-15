@@ -13,6 +13,8 @@
 
 #include "Halide.h"
 
+#include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -54,6 +56,42 @@ inline bool contains(const std::string &haystack, const std::string &needle) {
     }
     std::cerr << "  expected to find: \"" << needle << "\"\n  in: \"" << haystack << "\"\n";
     return false;
+}
+
+// Whether `actual` is the name Halide gave a `Func(base)`. `unique_name` keeps `base` only while
+// its hash bucket's counter is zero; once any earlier name in the process has landed in the same
+// bucket, the Func is named `base$N` instead.
+inline bool is_func_named(const std::string &actual, const std::string &base) {
+    if (actual == base) {
+        return true;
+    }
+    if (actual.size() <= base.size() + 1 || actual.compare(0, base.size(), base) != 0 ||
+        actual[base.size()] != '$') {
+        return false;
+    }
+    return std::all_of(actual.begin() + base.size() + 1, actual.end(),
+                       [](char c) { return std::isdigit(static_cast<unsigned char>(c)) != 0; });
+}
+
+// `tree.find_func` / `dag.find_node` by the name a test passed to `Func(base)`.
+inline FuncScheduleSpec *find_func_named(ScheduleTree &tree, const std::string &base) {
+    for (FuncScheduleSpec &f : tree.funcs) {
+        if (is_func_named(f.func_name, base)) {
+            return &f;
+        }
+    }
+    return nullptr;
+}
+inline const FuncScheduleSpec *find_func_named(const ScheduleTree &tree, const std::string &base) {
+    return find_func_named(const_cast<ScheduleTree &>(tree), base);
+}
+inline const FuncNode *find_node_named(const FuncGraphInfo &dag, const std::string &base) {
+    for (const FuncNode &n : dag.nodes) {
+        if (is_func_named(n.name, base)) {
+            return &n;
+        }
+    }
+    return nullptr;
 }
 
 // Loads a HardwareProfile JSON from src/autoschedulers/profile_guided/targets or golden/hw.

@@ -53,16 +53,16 @@ PGAS_TEST(schedule_explainer_states_schedule_facts) {
             FuncScheduleSpec spec;
             spec.func_index = node.topo_index;
             spec.func_name = node.name;
-            if (node.name == "ex_blur" || node.name == "ex_lev") {
+            if (pgas_test::is_func_named(node.name, "ex_blur") || pgas_test::is_func_named(node.name, "ex_lev")) {
                 spec.placement = PlacementKind::ComputeInline;
-            } else if (node.name == "ex_small") {
+            } else if (pgas_test::is_func_named(node.name, "ex_small")) {
                 spec.placement = PlacementKind::StoreAtComputeAt;
-                spec.compute_at_func = "ex_out";
+                spec.compute_at_func = pgas_test::find_node_named(dag, "ex_out")->name;
                 spec.compute_at_var = "yi";
-                spec.store_at_func = "ex_out";
+                spec.store_at_func = pgas_test::find_node_named(dag, "ex_out")->name;
                 spec.store_at_var = "yo";
                 spec.fold_storage = StorageFoldSpec{"y", 4, true};
-            } else if (node.name == "ex_out") {
+            } else if (pgas_test::is_func_named(node.name, "ex_out")) {
                 StageScheduleSpec st;
                 st.splits.push_back({"y", "yo", "yi", strip_rows, TailStrategy::GuardWithIf, false});
                 st.splits.push_back({"x", "xo", "xi", lanes, TailStrategy::GuardWithIf, false});
@@ -78,11 +78,11 @@ PGAS_TEST(schedule_explainer_states_schedule_facts) {
 
     ScheduleTree good = make_tree(64, 8);
     explain_schedule(good, dag, cpu_t, hw);
-    const std::string out_r = good.find_func("ex_out")->reason;
-    const std::string table_r = good.find_func("ex_table")->reason;
-    const std::string gray_r = good.find_func("ex_gray")->reason;
-    const std::string small_r = good.find_func("ex_small")->reason;
-    const std::string blur_r = good.find_func("ex_blur")->reason;
+    const std::string out_r = pgas_test::find_func_named(good, "ex_out")->reason;
+    const std::string table_r = pgas_test::find_func_named(good, "ex_table")->reason;
+    const std::string gray_r = pgas_test::find_func_named(good, "ex_gray")->reason;
+    const std::string small_r = pgas_test::find_func_named(good, "ex_small")->reason;
+    const std::string blur_r = pgas_test::find_func_named(good, "ex_blur")->reason;
 
     PGAS_CHECK(contains(out_r, "Pipeline output (1024x512 float32, 2.0 MB)."));
     PGAS_CHECK(contains(out_r, "8 parallel tasks over y (~1.0 per hardware thread)"));
@@ -92,7 +92,7 @@ PGAS_TEST(schedule_explainer_states_schedule_facts) {
     // 1024 x 512 x 8 floats = 16 MB, above the 4 MB last-level cache. ex_out gathers 2 of its 8
     // levels per point through the inlined pointwise ex_lev, so computing them per point evaluates
     // 1024 x 512 x 2 points instead of 1024 x 512 x 8.
-    const std::string lut_r = good.find_func("ex_lut")->reason;
+    const std::string lut_r = pgas_test::find_func_named(good, "ex_lut")->reason;
     PGAS_CHECK(contains(table_r, "At root: 1024x512x8 float32 (16.0 MB, exceeds the 4.0 MB last-level cache, "
                                  "so it goes through DRAM)."));
     PGAS_CHECK(contains(table_r, "Check: ex_out reads it (via inlined ex_lev) with a data-dependent index, "
@@ -134,28 +134,28 @@ PGAS_TEST(schedule_explainer_states_schedule_facts) {
     // 128-row strips leave 4 tasks for 8 threads; 4 float lanes are half the native AVX2 width.
     ScheduleTree poor = make_tree(128, 4);
     explain_schedule(poor, dag, cpu_t, hw);
-    const std::string poor_r = poor.find_func("ex_out")->reason;
+    const std::string poor_r = pgas_test::find_func_named(poor, "ex_out")->reason;
     PGAS_CHECK(contains(poor_r, "4 parallel tasks over y (~0.5 per hardware thread)"));
     PGAS_CHECK(contains(poor_r, "Check: only 4 parallel tasks for 8 hardware threads, so some cores sit idle."));
     PGAS_CHECK(contains(poor_r, "Check: vectors over x are 4 lanes, narrower than the native 8 for float32."));
 
     // Measured runtime shares come from the decision log, and the log keeps every reason.
     DecisionLog log;
-    log.bottlenecks.push_back({"ex_table", 0, "root", 3.0, 42.0, 0.0});
+    log.bottlenecks.push_back({pgas_test::find_node_named(dag, "ex_table")->name, 0, "root", 3.0, 42.0, 0.0});
     ScheduleTree measured = make_tree(64, 8);
     explain_schedule(measured, dag, cpu_t, hw, &log);
-    PGAS_CHECK(contains(measured.find_func("ex_table")->reason, "Measured: 42% of profiled runtime."));
+    PGAS_CHECK(contains(pgas_test::find_func_named(measured, "ex_table")->reason, "Measured: 42% of profiled runtime."));
     log.record_winner_tree(dag, measured);
     bool logged = false;
     for (const WinnerFuncEntry &w : log.winner_funcs) {
-        logged = logged || (w.func_name == "ex_table" && w.reason == measured.find_func("ex_table")->reason);
+        logged = logged || (pgas_test::is_func_named(w.func_name, "ex_table") && w.reason == pgas_test::find_func_named(measured, "ex_table")->reason);
     }
     PGAS_CHECK(logged);
     PGAS_CHECK(contains(log.to_json(), "\"reason\": \"At root: 1024x512x8 float32"));
 
     // Reasons round-trip through JSON and do not change the schedule's identity.
     const ScheduleTree parsed = ScheduleTree::parse_json(good.to_json());
-    PGAS_CHECK(parsed.find_func("ex_table")->reason == table_r);
+    PGAS_CHECK(pgas_test::find_func_named(parsed, "ex_table")->reason == table_r);
     ScheduleTree unexplained = make_tree(64, 8);
     PGAS_CHECK(unexplained.structural_hash() == good.structural_hash());
 
@@ -164,7 +164,7 @@ PGAS_TEST(schedule_explainer_states_schedule_facts) {
     const std::string src = emit_schedule_source(good, dag, cpu_t, "// summary");
     // Inlined Funcs the recompute-or-store model chose get their own cost comparison; the plain
     // inlined summary is left out when every inlined Func has one.
-    PGAS_CHECK(dag.find_node("ex_lev")->prefer_inline && dag.find_node("ex_blur")->prefer_inline);
+    PGAS_CHECK(pgas_test::find_node_named(dag, "ex_lev")->prefer_inline && pgas_test::find_node_named(dag, "ex_blur")->prefer_inline);
     PGAS_CHECK(contains(src, "// ex_lev: Inlined into ex_out: recomputing it where it is used (~"));
     PGAS_CHECK(contains(src, "// ex_blur: Inlined into ex_out: recomputing it where it is used (~"));
     PGAS_CHECK(src.find("// Inlined: recomputed inside their consumers") == std::string::npos);
@@ -188,7 +188,7 @@ PGAS_TEST(schedule_explainer_states_schedule_facts) {
     }
     PGAS_CHECK(out_comment_precedes_code);
     ScheduleTree hoisted = make_tree(64, 8);
-    FuncScheduleSpec *hs = hoisted.find_func("ex_small");
+    FuncScheduleSpec *hs = pgas_test::find_func_named(hoisted, "ex_small");
     hs->placement = PlacementKind::ComputeAt;
     hs->store_at_func.clear();
     hs->store_at_var.clear();
@@ -214,7 +214,7 @@ PGAS_TEST(schedule_explainer_states_schedule_facts) {
         FuncScheduleSpec spec;
         spec.func_index = node.topo_index;
         spec.func_name = node.name;
-        if (node.name == "ex_out") {
+        if (pgas_test::is_func_named(node.name, "ex_out")) {
             StageScheduleSpec st;
             st.splits.push_back({"x", "xo", "xi", 16, TailStrategy::GuardWithIf, false});
             st.splits.push_back({"y", "yo", "yi", 3, TailStrategy::GuardWithIf, false});
@@ -228,19 +228,19 @@ PGAS_TEST(schedule_explainer_states_schedule_facts) {
         gpu_tree.funcs.push_back(spec);
     }
     explain_schedule(gpu_tree, gpu_dag, cuda_t, gpu_hw);
-    const std::string gpu_r = gpu_tree.find_func("ex_out")->reason;
+    const std::string gpu_r = pgas_test::find_func_named(gpu_tree, "ex_out")->reason;
     PGAS_CHECK(contains(gpu_r, "GPU blocks of 48 threads"));
     PGAS_CHECK(contains(gpu_r, "Check: 48 threads per block is not a multiple of the 32-thread warp."));
-    PGAS_CHECK(contains(gpu_tree.find_func("ex_table")->reason, "At root: 1024x512x8 float32 (16.0 MB, in GPU memory)"));
-    PGAS_CHECK(gpu_tree.find_func("ex_table")->reason.find("last-level cache") == std::string::npos);
+    PGAS_CHECK(contains(pgas_test::find_func_named(gpu_tree, "ex_table")->reason, "At root: 1024x512x8 float32 (16.0 MB, in GPU memory)"));
+    PGAS_CHECK(pgas_test::find_func_named(gpu_tree, "ex_table")->reason.find("last-level cache") == std::string::npos);
 
     // Storage explanations follow what lowering applies: outputs keep their memory type, register
     // caps apply only on CUDA, and `StoreInTile` places a buffer in tile registers.
     ScheduleTree storage_tree = make_tree(64, 8);
-    FuncScheduleSpec *storage_out = storage_tree.find_func("ex_out");
+    FuncScheduleSpec *storage_out = pgas_test::find_func_named(storage_tree, "ex_out");
     storage_out->memory_type = MemoryType::Stack;
     storage_out->gpu_max_registers = 64;
-    FuncScheduleSpec *storage_table = storage_tree.find_func("ex_table");
+    FuncScheduleSpec *storage_table = pgas_test::find_func_named(storage_tree, "ex_table");
     storage_table->target_directives.push_back({TargetDirectiveKind::StoreInTile, "", 0});
     explain_schedule(storage_tree, dag, cpu_t, hw);
     PGAS_CHECK(storage_out->reason.find("Kept on the stack") == std::string::npos);

@@ -213,7 +213,7 @@ PGAS_TEST(footprint_invariant_hoisting_and_boundary_clamp_amortization) {
     size_t spec_cand_idx = 0;
     for (size_t ci = 0; ci < cands.size(); ++ci) {
         const ScheduleTree &cand = cands[ci];
-        const FuncScheduleSpec *lut_s = cand.find_func("inv_lut");
+        const FuncScheduleSpec *lut_s = pgas_test::find_func_named(cand, "inv_lut");
         if (lut_s && lut_s->placement == PlacementKind::ComputeRoot) {
             saw_hoisted_lut = true;
         }
@@ -221,7 +221,7 @@ PGAS_TEST(footprint_invariant_hoisting_and_boundary_clamp_amortization) {
         if (cl_s && cl_s->placement != PlacementKind::ComputeInline) {
             saw_staged_clamp = true;
         }
-        const FuncScheduleSpec *out_s = cand.find_func("out_isp");
+        const FuncScheduleSpec *out_s = pgas_test::find_func_named(cand, "out_isp");
         if (out_s && !out_s->specializations.empty() &&
             out_s->specializations[0].dim_index == 2 &&
             out_s->specializations[0].extent_val == 3) {
@@ -377,7 +377,7 @@ PGAS_TEST(async_prefetch_register_and_in_in_legality) {
     auto a_cands = enumerate_subgraph_candidates(dag_a, TraceReport{}, 0, host_t, cpu_hw, 24, 9);
     const ScheduleTree *valid_async_cand = nullptr;
     for (const ScheduleTree &cand : a_cands) {
-        const FuncScheduleSpec *bx = cand.find_func("async_blur_x");
+        const FuncScheduleSpec *bx = pgas_test::find_func_named(cand, "async_blur_x");
         if (bx && bx->async_producer) {
             PGAS_CHECK(!bx->hoist_storage);
             PGAS_CHECK(bx->placement == PlacementKind::StoreAtComputeAt);
@@ -410,20 +410,20 @@ PGAS_TEST(async_prefetch_register_and_in_in_legality) {
     // (a) `hoist_storage == true` + `async_producer == true` -> cleared!
     {
         ScheduleTree bad_hoist = *valid_async_cand;
-        FuncScheduleSpec *bx = bad_hoist.find_func("async_blur_x");
+        FuncScheduleSpec *bx = pgas_test::find_func_named(bad_hoist, "async_blur_x");
         PGAS_CHECK(bx != nullptr);
         bx->hoist_storage = true;
         bx->async_producer = true;
         legalize_schedule(
             bad_hoist, dag_a, nullptr, host_t, cpu_hw, TuningConfig{}.grammar);
-        PGAS_CHECK(!bad_hoist.find_func("async_blur_x")->async_producer);
+        PGAS_CHECK(!pgas_test::find_func_named(bad_hoist, "async_blur_x")->async_producer);
     }
     // (b) Downstream `async_blur_y` marked `async_producer` while upstream `async_blur_x` is non-async
     //     `ComputeAt` inside `store_at` (`bad_producer_nesting_error` hazard) -> cleared!
     {
         ScheduleTree bad_nest = *valid_async_cand;
-        FuncScheduleSpec *bx = bad_nest.find_func("async_blur_x");
-        FuncScheduleSpec *by = bad_nest.find_func("async_blur_y");
+        FuncScheduleSpec *bx = pgas_test::find_func_named(bad_nest, "async_blur_x");
+        FuncScheduleSpec *by = pgas_test::find_func_named(bad_nest, "async_blur_y");
         PGAS_CHECK(bx != nullptr && by != nullptr);
         bx->async_producer = false;
         bx->placement = PlacementKind::ComputeAt;
@@ -431,22 +431,22 @@ PGAS_TEST(async_prefetch_register_and_in_in_legality) {
         bx->store_at_var.clear();
         bx->fold_storage.reset();
         by->placement = PlacementKind::StoreAtComputeAt;
-        by->store_at_func = "async_out";
+        by->store_at_func = pgas_test::find_func_named(bad_nest, "async_out")->func_name;
         by->store_at_var = bx->compute_at_var;
         by->hoist_storage = false;
         by->fold_storage = StorageFoldSpec{"y", 4, true};
         by->async_producer = true;
         legalize_schedule(
             bad_nest, dag_a, nullptr, host_t, cpu_hw, TuningConfig{}.grammar);
-        PGAS_CHECK(!bad_nest.find_func("async_blur_y")->async_producer);
+        PGAS_CHECK(!pgas_test::find_func_named(bad_nest, "async_blur_y")->async_producer);
     }
     // (c) `.async()` and `.prefetch()` on GPU target -> cleared; `.gpu_max_registers` preserved on CUDA!
     if (host_t.arch == Target::X86) {
         Target cuda_t = host_t.with_feature(Target::CUDA).with_feature(Target::CUDACapability80);
         HardwareProfile gpu_hw = HardwareProfile::probe_for_target(cuda_t, /*allow_host_probe=*/false);
         ScheduleTree gpu_check = generate_baseline_schedule(dag_a, cuda_t, gpu_hw);
-        FuncScheduleSpec *bx = gpu_check.find_func("async_blur_x");
-        FuncScheduleSpec *out_s = gpu_check.find_func("async_out");
+        FuncScheduleSpec *bx = pgas_test::find_func_named(gpu_check, "async_blur_x");
+        FuncScheduleSpec *out_s = pgas_test::find_func_named(gpu_check, "async_out");
         PGAS_CHECK(bx != nullptr && out_s != nullptr);
         bx->async_producer = true;
         if (!out_s->stages.empty()) {
@@ -455,12 +455,12 @@ PGAS_TEST(async_prefetch_register_and_in_in_legality) {
         out_s->gpu_max_registers = 64;
         legalize_schedule(
             gpu_check, dag_a, nullptr, cuda_t, gpu_hw, TuningConfig{}.grammar);
-        PGAS_CHECK(!gpu_check.find_func("async_blur_x")->async_producer);
-        PGAS_CHECK(gpu_check.find_func("async_out")->stages[0].prefetches.empty());
-        PGAS_CHECK(gpu_check.find_func("async_out")->gpu_max_registers == 64);
+        PGAS_CHECK(!pgas_test::find_func_named(gpu_check, "async_blur_x")->async_producer);
+        PGAS_CHECK(pgas_test::find_func_named(gpu_check, "async_out")->stages[0].prefetches.empty());
+        PGAS_CHECK(pgas_test::find_func_named(gpu_check, "async_out")->gpu_max_registers == 64);
 
         ScheduleTree rt_gpu = ScheduleTree::parse_json(gpu_check.to_json());
-        PGAS_CHECK(rt_gpu.find_func("async_out")->gpu_max_registers == 64);
+        PGAS_CHECK(pgas_test::find_func_named(rt_gpu, "async_out")->gpu_max_registers == 64);
         std::string gpu_cpp = emit_schedule_source(rt_gpu, dag_a, cuda_t, "maxreg_test");
         PGAS_CHECK(gpu_cpp.find(".gpu_max_registers(::Halide::DeviceAPI::CUDA, 64)") != std::string::npos);
     }

@@ -46,8 +46,8 @@ PGAS_TEST(operand_reuse_axis_discovery_and_codegen) {
 
     Pipeline p_conv(relu);
     FuncGraphInfo dag_cpu = analyze_func_graph(p_conv, host_t, cpu_hw);
-    const FuncNode *conv_n = dag_cpu.find_node("conv");
-    const FuncNode *relu_n = dag_cpu.find_node("relu");
+    const FuncNode *conv_n = pgas_test::find_node_named(dag_cpu, "conv");
+    const FuncNode *relu_n = pgas_test::find_node_named(dag_cpu, "relu");
     PGAS_CHECK(conv_n != nullptr && relu_n != nullptr);
     PGAS_CHECK(conv_n->stages.size() == 2 && conv_n->stages[1].reuse_lane_dim == 2);
     PGAS_CHECK(!conv_n->stages[1].broadcast_partner_dims.empty());
@@ -56,7 +56,7 @@ PGAS_TEST(operand_reuse_axis_discovery_and_codegen) {
     auto cpu_cands = enumerate_subgraph_candidates(dag_cpu, TraceReport{}, 0, host_t, cpu_hw, 24, 1);
     bool saw_cpu_reuse_axis = false;
     for (const ScheduleTree &cand : cpu_cands) {
-        const FuncScheduleSpec *cs = cand.find_func("conv");
+        const FuncScheduleSpec *cs = pgas_test::find_func_named(cand, "conv");
         if (cs && !cs->storage_order.empty() && cs->storage_order[0] == "c") {
             saw_cpu_reuse_axis = true;
             break;
@@ -77,7 +77,7 @@ PGAS_TEST(operand_reuse_axis_discovery_and_codegen) {
         auto gpu_cands = enumerate_subgraph_candidates(dag_gpu, TraceReport{}, 0, gpu_t, gpu_hw, 20, 3);
         bool saw_gpu_reuse_and_async_shared = false;
         for (const ScheduleTree &cand : gpu_cands) {
-            const FuncScheduleSpec *cs = cand.find_func("conv");
+            const FuncScheduleSpec *cs = pgas_test::find_func_named(cand, "conv");
             if (!cs || cs->placement != PlacementKind::ComputeAt ||
                 cs->memory_type != MemoryType::Register) {
                 continue;
