@@ -100,9 +100,18 @@ already run at the DRAM roofline.
   - `stencil_chain` (`0.53x–0.76x`), `interpolate` (`0.37x–0.57x`), and
     `depthwise_separable_conv` (`0.52x`) CUDA are not budget-limited: at 90 s
     instead of 25 s they still run 2.4 vs 1.4 ms, 0.95 vs 0.54 ms, and 0.13 vs
-    0.04 ms handwritten, so the grammar lacks their handwritten schedules
-    (`depthwise_separable_conv` needs a coarsened `BlockRegisterAccumulator`,
-    `coarsen_x = 2/4`, on `pointwise_convolved`).
+    0.04 ms handwritten, so the grammar lacks their handwritten schedules:
+    - `depthwise_separable_conv` tiles `{d, x, y}` channel-innermost (16x4x2
+      threads, 1x2x2 per thread) and stages the depthwise result through `.in()`
+      in shared and `.in().in()` in registers; the 2-D
+      `BlockRegisterAccumulator` cannot express that, and raising register or
+      accumulator-shape limits only reaches 0.120 ms.
+    - `stencil_chain` handwritten double-stages every one of its 31 edges (60x12
+      blocks, 2x2 per thread, `.in()` shared plus `.in().in()` registers). Phase
+      2 generates that shape (isolated subgraph 0 runs in 0.80 ms), but only 14
+      of 31 edges get register staging in the winner, and subgraph 1 is never
+      screened within budget; preferring the measured subgraph's archetype on
+      subgraph 1's Roofline tie gained only 3%.
   - Grafted seeds no longer replace an unmeasured rank-0 schedule with a slower
     measured one: when a subgraph's rank-0 candidate times out in isolated
     screening and another wins, the seeds also time the graft with rank 0
