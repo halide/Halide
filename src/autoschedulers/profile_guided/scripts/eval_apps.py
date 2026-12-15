@@ -156,15 +156,27 @@ def variant_params(app: AppSpec, facts: str | None) -> str:
 
 
 PLUGIN_VARIANT_PREFIX = "pgas@"
+REPLICA_SEP = "~"
+
+
+def split_replica(sched: str) -> tuple[str, int]:
+    """Splits `<scheduler>~<k>`, the k-th independent tuning of `<scheduler>`
+    (`--tune-repeats`), into `(<scheduler>, k)`; other names are replica 1."""
+    base, sep, k = sched.rpartition(REPLICA_SEP)
+    if sep and k.isdigit() and int(k) >= 2:
+        return base, int(k)
+    return sched, 1
 
 
 @dataclass(frozen=True)
 class PluginVariant:
     """A `pgas@[label=]<plugin path>` scheduler: PGAS loaded from a specific plugin binary."""
 
-    key: str  # `pgas@<label>`, used in reports and sample tables
+    key: str  # `pgas@<label>` (plus `~<k>` for a tuning replica), used in reports
     ident: str  # CMake-safe identifier
     plugin: pathlib.Path
+    plugin_ident: str  # CMake identifier of the imported plugin, shared by replicas
+    replica: int = 1
 
 
 def parse_plugin_variant(spec: str) -> PluginVariant | None:
@@ -177,6 +189,7 @@ def parse_plugin_variant(spec: str) -> PluginVariant | None:
     """
     if not spec.startswith(PLUGIN_VARIANT_PREFIX):
         return None
+    spec, replica = split_replica(spec)
     rest = spec[len(PLUGIN_VARIANT_PREFIX) :]
     label, sep, path = rest.partition("=")
     if not sep:
@@ -189,15 +202,24 @@ def parse_plugin_variant(spec: str) -> PluginVariant | None:
         raise ValueError(f"plugin variant label must match [A-Za-z0-9_]+: {spec!r}")
     if not plugin.is_file():
         raise ValueError(f"plugin variant {spec!r}: no such file {plugin}")
+    rep_key = f"{REPLICA_SEP}{replica}" if replica > 1 else ""
+    rep_ident = f"_r{replica}" if replica > 1 else ""
     return PluginVariant(
-        key=f"{PLUGIN_VARIANT_PREFIX}{label}", ident=f"pgas_at_{label}", plugin=plugin
+        key=f"{PLUGIN_VARIANT_PREFIX}{label}{rep_key}",
+        ident=f"pgas_at_{label}{rep_ident}",
+        plugin=plugin,
+        plugin_ident=f"pgas_at_{label}",
+        replica=replica,
     )
 
 
 def scheduler_ident(sched: str) -> str:
     """CMake-safe identifier for a scheduler name (plugin variants contain `@`)."""
     variant = parse_plugin_variant(sched)
-    return variant.ident if variant is not None else sched
+    if variant is not None:
+        return variant.ident
+    base, replica = split_replica(sched)
+    return f"{base}_r{replica}" if replica > 1 else base
 
 
 def scheduler_key(sched: str) -> str:
@@ -207,7 +229,16 @@ def scheduler_key(sched: str) -> str:
 
 
 def is_pgas_family(sched: str) -> bool:
-    return sched == "pgas" or sched.startswith(PLUGIN_VARIANT_PREFIX)
+    base, _ = split_replica(sched)
+    return base == "pgas" or base.startswith(PLUGIN_VARIANT_PREFIX)
+
+
+def ab_group(key: str) -> tuple[str, int]:
+    """The PGAS A/B group a measured scheduler key belongs to (tuning replicas of one
+    scheduler share a group), and its replica index."""
+    core = key.removesuffix(FACTS_SUFFIX)
+    base, replica = split_replica(core)
+    return base + key[len(core) :], replica
 
 
 @dataclass
@@ -236,6 +267,8 @@ class AppEvalRow:
     # PGAS A/B: per PGAS-family scheduler other than the first, the median paired time ratio
     # (first / this; > 1 means this variant is faster) and its min/max over rounds.
     pgas_ab: dict[str, tuple[float, float, float]] = field(default_factory=dict)
+    # Median time per PGAS A/B group: the median over its tuning replicas of each replica's median.
+    pgas_tuned_ms: dict[str, float] = field(default_factory=dict)
     pgas_variant_cold_tune_s: dict[str, float] = field(default_factory=dict)
     samples_ms: dict[str, list[float]] = field(default_factory=dict)
     # `--quiet-max-busy`: whole-machine CPU busy % observed right before each launch.
@@ -306,11 +339,11 @@ def generate_eval_cmakelists(
 
     for sched in schedulers:
         variant = parse_plugin_variant(sched)
-        if variant is not None:
+        if variant is not None and variant.replica == 1:
             lines.extend(
                 [
-                    f"add_library({variant.ident}_plugin MODULE IMPORTED)",
-                    f'set_target_properties({variant.ident}_plugin PROPERTIES IMPORTED_LOCATION "{variant.plugin.as_posix()}")',
+                    f"add_library({variant.plugin_ident}_plugin MODULE IMPORTED)",
+                    f'set_target_properties({variant.plugin_ident}_plugin PROPERTIES IMPORTED_LOCATION "{variant.plugin.as_posix()}")',
                 ]
             )
     lines.append("")
@@ -390,9 +423,14 @@ def generate_eval_cmakelists(
                 report_posix = f"{cache_posix}/{lib_name}.report.json"
                 variant = parse_plugin_variant(sched)
                 plugin_clause = (
-                    f"    AUTOSCHEDULER ProfileGuided PLUGINS {variant.ident}_plugin"
+                    f"    AUTOSCHEDULER ProfileGuided PLUGINS {variant.plugin_ident}_plugin"
                     if variant is not None
                     else "    AUTOSCHEDULER Halide::ProfileGuided"
+                )
+                # Each tuning replica gets its own cache so it does not replay another's schedule.
+                _, replica = split_replica(sched)
+                sched_cache = (
+                    f"{cache_posix}/r{replica}" if replica > 1 else cache_posix
                 )
                 lines.extend(
                     [
@@ -404,7 +442,7 @@ def generate_eval_cmakelists(
                             f"    PARAMS autoscheduler.budget_sec={budget_sec} "
                             f"autoscheduler.num_candidates={num_candidates} "
                             f"{cfg_clause}"
-                            f'"autoscheduler.cache_dir={cache_posix}" '
+                            f'"autoscheduler.cache_dir={sched_cache}" '
                             f'"autoscheduler.report_out={report_posix}" {extra_str}'
                         ),
                         f"    REGISTRATION {reg_var}",
@@ -478,7 +516,9 @@ def paired_ratios(num: dict[int, float], den: dict[int, float]) -> list[float]:
     return [num[r] / den[r] for r in sorted(num) if r in den and den[r] > 0.0]
 
 
-def format_markdown_report(rows: list[AppEvalRow], schedulers: list[str]) -> str:
+def format_markdown_report(
+    rows: list[AppEvalRow], schedulers: list[str], tune_repeats: int = 1
+) -> str:
     has_anderson = "anderson2021" in schedulers
     if has_anderson:
         out = [
@@ -598,12 +638,18 @@ def format_markdown_report(rows: list[AppEvalRow], schedulers: list[str]) -> str
         )
     ab_rows = [r for r in rows if r.pgas_ab]
     if ab_rows:
+        range_note = (
+            f"range = min-max of the per-tuning ratios over {tune_repeats} independent tunings "
+            "of each variant (search variance)"
+            if tune_repeats > 1
+            else "range = min-max over rounds"
+        )
         out.extend(
             [
                 "## PGAS A/B",
                 "",
                 "Ratio = median paired time ratio baseline / variant over the same ABBA rounds "
-                "(> 1: the variant is faster); range = min-max over rounds.",
+                f"(> 1: the variant is faster); {range_note}.",
                 "",
                 "| App | Comparison | Baseline (ms) | Variant (ms) | Ratio | Range |",
                 "| :--- | :--- | ---: | ---: | ---: | ---: |",
@@ -613,12 +659,10 @@ def format_markdown_report(rows: list[AppEvalRow], schedulers: list[str]) -> str
         for r in ab_rows:
             for label, (ratio, lo, hi) in r.pgas_ab.items():
                 variant, _, baseline = label.partition(" vs ")
-                base_s = r.samples_ms.get(baseline)
-                var_s = r.samples_ms.get(variant)
                 out.append(
                     f"| `{r.app}` | {label} | "
-                    f"{fmt(statistics.median(base_s) if base_s else None)} | "
-                    f"{fmt(statistics.median(var_s) if var_s else None)} | "
+                    f"{fmt(r.pgas_tuned_ms.get(baseline))} | "
+                    f"{fmt(r.pgas_tuned_ms.get(variant))} | "
                     f"{ratio:.3f}x | {lo:.3f}-{hi:.3f} |"
                 )
                 ab_ratios.setdefault(label, []).append(ratio)
@@ -709,6 +753,15 @@ def main() -> int:
         help="RunGen launches per scheduler, interleaved in balanced ABBA order "
         "(use an even count; 1 reproduces a single sequential launch).",
     )
+    parser.add_argument(
+        "--tune-repeats",
+        type=int,
+        default=1,
+        help="Independent PGAS tunings per PGAS-family scheduler, each with its own schedule "
+        "cache. A single tuning is one sample of a search whose result can vary between runs; "
+        "with several, the PGAS A/B ratio is the median over tunings and its range shows the "
+        "search variance.",
+    )
     parser.add_argument("--output-json", type=pathlib.Path, default=None)
     parser.add_argument("--output-md", type=pathlib.Path, default=None)
     parser.add_argument(
@@ -762,6 +815,19 @@ def main() -> int:
             "warning: HL_PROFILE_GUIDED_WORKER overrides every plugin variant's own worker",
             file=sys.stderr,
         )
+    if args.tune_repeats < 1:
+        print("--tune-repeats must be at least 1.", file=sys.stderr)
+        return 1
+    schedulers = [
+        name
+        for sched in schedulers
+        for name in [sched]
+        + (
+            [f"{sched}{REPLICA_SEP}{k}" for k in range(2, args.tune_repeats + 1)]
+            if is_pgas_family(sched)
+            else []
+        )
+    ]
     work_dir = args.work_dir.resolve()
     src_dir = work_dir / "src"
     bld_dir = work_dir / "build"
@@ -771,6 +837,8 @@ def main() -> int:
         shutil.rmtree(cache_dir)
     src_dir.mkdir(parents=True, exist_ok=True)
     cache_dir.mkdir(parents=True, exist_ok=True)
+    for k in range(2, args.tune_repeats + 1):
+        (cache_dir / f"r{k}").mkdir(exist_ok=True)
 
     rungen_local = src_dir / "RunGenMain.cpp"
     shutil.copy2(REPO_ROOT / "tools/RunGenMain.cpp", rungen_local)
@@ -1027,16 +1095,40 @@ def main() -> int:
                 facts_ratios = paired_ratios(samples[base], samples[key])
                 if facts_ratios:
                     row.facts_effect[base] = statistics.median(facts_ratios)
-        pgas_keys = [
-            k for k in run_cmds if is_pgas_family(k.removesuffix(FACTS_SUFFIX))
-        ]
-        for key in pgas_keys[1:]:
-            ab_ratios = paired_ratios(samples[pgas_keys[0]], samples[key])
-            if ab_ratios:
-                row.pgas_ab[f"{key} vs {pgas_keys[0]}"] = (
-                    statistics.median(ab_ratios),
-                    min(ab_ratios),
-                    max(ab_ratios),
+        # Group tuning replicas of each PGAS-family scheduler; compare replica k of every later
+        # group with replica k of the first (paired, same rounds).
+        groups: dict[str, dict[int, str]] = {}
+        for key in run_cmds:
+            if is_pgas_family(key.removesuffix(FACTS_SUFFIX)):
+                group, replica = ab_group(key)
+                groups.setdefault(group, {})[replica] = key
+        for group, reps in groups.items():
+            row.pgas_tuned_ms[group] = statistics.median(
+                statistics.median(samples[k].values()) for k in reps.values()
+            )
+        group_names = list(groups)
+        for group in group_names[1:]:
+            base_reps, var_reps = groups[group_names[0]], groups[group]
+            per_replica = []
+            for replica in sorted(set(base_reps) & set(var_reps)):
+                ab_ratios = paired_ratios(
+                    samples[base_reps[replica]], samples[var_reps[replica]]
+                )
+                if ab_ratios:
+                    per_replica.append(ab_ratios)
+            if len(per_replica) == 1:
+                ratios = per_replica[0]
+                row.pgas_ab[f"{group} vs {group_names[0]}"] = (
+                    statistics.median(ratios),
+                    min(ratios),
+                    max(ratios),
+                )
+            elif per_replica:
+                medians = [statistics.median(ratios) for ratios in per_replica]
+                row.pgas_ab[f"{group} vs {group_names[0]}"] = (
+                    statistics.median(medians),
+                    min(medians),
+                    max(medians),
                 )
         manual_f, pgas_f = f"manual{FACTS_SUFFIX}", f"pgas{FACTS_SUFFIX}"
         if manual_f in run_cmds and pgas_f in run_cmds:
@@ -1045,7 +1137,7 @@ def main() -> int:
                 row.speedup_vs_manual_facts = statistics.median(facts_ratios)
         rows.append(row)
 
-    md_report = format_markdown_report(rows, schedulers)
+    md_report = format_markdown_report(rows, schedulers, args.tune_repeats)
     print("\n" + md_report)
 
     if args.output_md:

@@ -150,4 +150,8 @@ a fixed profile.
 - `eval_apps.py --schedulers pgas@before=<old plugin>,pgas@after=<new plugin>`
   tunes and times two plugin builds in the same interleaved rounds and reports
   their paired speedup. The schedule cache key includes the plugin binary's
-  hash, so one build never replays another's cached schedules.
+  hash, so one build never replays another's cached schedules. A single tuning
+  is one sample of a search that can land on different schedules from run to run
+  (`interpolate` CPU varies by up to 1.25x); `--tune-repeats N` tunes each build
+  N times with separate caches and reports the median ratio with its range over
+  tunings.
