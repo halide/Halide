@@ -171,13 +171,13 @@ inline void enable_rfactor(StageScheduleSpec &st,
                            int factor,
                            bool vectorize_intermediate,
                            std::set<std::string> &used_vars) {
-    st.rfactor.enabled = true;
-    st.rfactor.rvar_name = rvar;
-    st.rfactor.outer_rvar_name = make_unique_var("pg_rfo", used_vars);
-    st.rfactor.inner_rvar_name = make_unique_var("pg_rfi", used_vars);
-    st.rfactor.helper_var_name = make_unique_var("pg_rf_u", used_vars);
-    st.rfactor.factor = factor;
-    st.rfactor.vectorize_intermediate = vectorize_intermediate;
+    st.rfactor = RFactorSpec{true,
+                             rvar,
+                             make_unique_var("pg_rfo", used_vars),
+                             make_unique_var("pg_rfi", used_vars),
+                             make_unique_var("pg_rf_u", used_vars),
+                             factor,
+                             vectorize_intermediate};
 }
 
 }  // namespace ProfileGuided

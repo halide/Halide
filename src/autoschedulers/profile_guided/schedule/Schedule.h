@@ -235,6 +235,14 @@ struct FuncScheduleSpec {
         return (lock_mask & mask) == mask;
     }
 
+    // Clears the `compute_at` / `store_at` host Func and loop names.
+    void clear_anchors() {
+        compute_at_func.clear();
+        compute_at_var.clear();
+        store_at_func.clear();
+        store_at_var.clear();
+    }
+
     // Plain-language explanation of this Func's directives (`ScheduleExplainer`), emitted as a
     // comment above them; not part of structural_hash.
     std::string reason;

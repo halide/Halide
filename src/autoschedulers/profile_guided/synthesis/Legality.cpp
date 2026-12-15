@@ -290,10 +290,7 @@ void clear_storage_directives(FuncScheduleSpec &spec) {
 // Func can carry. Locks, guards, specializations, virtual nodes, and `est_*` annotations are kept.
 void clear_materialization_fields(FuncScheduleSpec &spec) {
     spec.stages.clear();
-    spec.compute_at_func.clear();
-    spec.compute_at_var.clear();
-    spec.store_at_func.clear();
-    spec.store_at_var.clear();
+    spec.clear_anchors();
     spec.gpu_max_registers = 0;
     clear_storage_directives(spec);
     spec.compute_with_func.clear();
@@ -379,10 +376,7 @@ void normalize_func_placement_and_storage(int func_index,
     }
 
     if (spec.placement == PlacementKind::ComputeRoot) {
-        spec.compute_at_func.clear();
-        spec.compute_at_var.clear();
-        spec.store_at_func.clear();
-        spec.store_at_var.clear();
+        spec.clear_anchors();
         spec.hoist_storage = false;
         spec.async_producer = false;
         spec.fold_storage = std::nullopt;
@@ -1686,10 +1680,7 @@ void strip_disallowed_func_directives(
         if (!allow(ScheduleDirective::ComputeAt) ||
             var_removed(sa.compute_at_func, sa.compute_at_var)) {
             sa.placement = PlacementKind::ComputeRoot;
-            sa.compute_at_func.clear();
-            sa.compute_at_var.clear();
-            sa.store_at_func.clear();
-            sa.store_at_var.clear();
+            sa.clear_anchors();
             sa.fold_storage.reset();
             sa.hoist_storage = false;
             if (sa.memory_type == MemoryType::GPUShared ||

@@ -890,10 +890,7 @@ ScheduleTree graft_subgraph_schedules(const FuncGraphInfo &dag,
         }
 
         spec.placement = PlacementKind::ComputeRoot;
-        spec.compute_at_func.clear();
-        spec.compute_at_var.clear();
-        spec.store_at_func.clear();
-        spec.store_at_var.clear();
+        spec.clear_anchors();
         spec.hoist_storage = false;
         spec.fold_storage = std::nullopt;
         if (spec.memory_type == MemoryType::GPUShared || spec.memory_type == MemoryType::Stack) {

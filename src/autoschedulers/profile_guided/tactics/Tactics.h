@@ -218,10 +218,7 @@ inline bool has_staging(const FuncScheduleSpec &spec, StagingKind kind) {
 
 inline void clear_placement_anchors(FuncScheduleSpec &spec) {
     spec.placement = PlacementKind::ComputeRoot;
-    spec.compute_at_func.clear();
-    spec.compute_at_var.clear();
-    spec.store_at_func.clear();
-    spec.store_at_var.clear();
+    spec.clear_anchors();
     spec.fold_storage.reset();
     spec.hoist_storage = false;
 }

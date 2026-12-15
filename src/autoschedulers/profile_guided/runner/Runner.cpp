@@ -948,10 +948,7 @@ void detach_from_missing_anchors(FuncScheduleSpec &spec, const FuncNode &sub_nod
         } else {
             spec.placement = PlacementKind::ComputeRoot;
         }
-        spec.compute_at_func.clear();
-        spec.compute_at_var.clear();
-        spec.store_at_func.clear();
-        spec.store_at_var.clear();
+        spec.clear_anchors();
         spec.hoist_storage = false;
         spec.async_producer = false;
         spec.fold_storage.reset();
@@ -1058,10 +1055,7 @@ bool remap_candidate_to_isolated_subgraph(const FuncGraphInfo &sub_dag,
                 spec.async_producer = false;
                 spec.fold_storage.reset();
             }
-            spec.compute_at_func.clear();
-            spec.compute_at_var.clear();
-            spec.store_at_func.clear();
-            spec.store_at_var.clear();
+            spec.clear_anchors();
         }
         detach_from_missing_anchors(spec, sub_node, sub_dag);
         sub_tree.funcs.push_back(std::move(spec));
