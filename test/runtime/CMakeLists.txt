@@ -41,6 +41,9 @@ if (NOT MSVC)
     )
     _set_target_options(runtime_internal_common)
 
+    # async_timeline.cpp
+    halide_define_runtime_internal_test(async_timeline)
+
     # block_allocator.cpp
     halide_define_runtime_internal_test(block_allocator)
 

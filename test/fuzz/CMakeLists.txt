@@ -9,6 +9,7 @@ set(LIB_FUZZING_ENGINE "${LIB_FUZZING_ENGINE}"
 tests(
     GROUPS fuzz
     SOURCES
+        async_runtime.cpp
         bounds.cpp
         cse.cpp
         in_clone.cpp

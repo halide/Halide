@@ -11,6 +11,7 @@ set(RUNTIME_CPP
     android_host_cpu_count
     android_io
     arm_cpu_features
+    async_runtime
     cache
     can_use_target
     cuda

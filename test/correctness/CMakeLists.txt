@@ -21,6 +21,7 @@ tests(
     arm_cpu_detect.cpp
     arm_dot_product_by_element.cpp
     associativity.cpp
+    async_cpu_runtime.cpp
     async_device_copy.cpp
     async_require_fail.cpp
     atomics_gpu_8_bit.cpp
