@@ -373,7 +373,7 @@ igemm_prod
     } else if (pg_va.size() >= 2) {
         Var pg_vg_xo("pg_vg_xo"), pg_vg_xvec("pg_vg_xvec"), pg_vg_xi("pg_vg_xi"), pg_vg_xv("pg_vg_xv");
         pg_vw.split(pg_va[0], pg_vg_xo, pg_vg_xvec, 16, TailStrategy::GuardWithIf).split(pg_vg_xvec, pg_vg_xi, pg_vg_xv, 8, TailStrategy::ShiftInwards);
-        std::vector<VarOrRVar> pg_vo = {pg_vg_xv};
+        std::vector<::Halide::VarOrRVar> pg_vo = {pg_vg_xv};
         for (size_t pg_d = 2; pg_d < pg_va.size(); ++pg_d) { pg_vo.emplace_back(pg_va[pg_d]); }
         pg_vo.emplace_back(pg_vg_xo);
         pg_vo.emplace_back(pg_vg_xi); pg_vo.emplace_back(pg_va[1]);
@@ -403,7 +403,7 @@ igemm_prod
         pg_vw.split(pg_va[0], pg_vg_xo, pg_vg_xvec, 32, TailStrategy::GuardWithIf).split(pg_vg_xvec, pg_vg_xi, pg_vg_xv, 2, TailStrategy::ShiftInwards);
         Var pg_vg_yo("pg_vg_yo"), pg_vg_yi("pg_vg_yi");
         pg_vw.split(pg_va[1], pg_vg_yo, pg_vg_yi, 2, TailStrategy::GuardWithIf);
-        std::vector<VarOrRVar> pg_vo = {pg_vg_xv};
+        std::vector<::Halide::VarOrRVar> pg_vo = {pg_vg_xv};
         for (size_t pg_d = 2; pg_d < pg_va.size(); ++pg_d) { pg_vo.emplace_back(pg_va[pg_d]); }
         pg_vo.emplace_back(pg_vg_xo);
         pg_vo.emplace_back(pg_vg_yo);

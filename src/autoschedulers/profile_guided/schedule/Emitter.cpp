@@ -697,10 +697,10 @@ void emit_stage_rfactor_cpp(const FuncScheduleSpec &spec,
         }
         body_out << "\n    .parallel(" << u_c << ");\n"
                  << "{\n"
-                 << "    std::vector<VarOrRVar> pg_rf_order;\n"
+                 << "    std::vector<::Halide::VarOrRVar> pg_rf_order;\n"
                  << "    for (const auto &pg_d : " << inter_c << ".update(0).get_schedule().dims()) {\n"
                  << "        if (pg_d.var != Var::outermost().name() && pg_d.var != " << u_c << ".name()) {\n"
-                 << "            pg_rf_order.push_back(pg_d.is_rvar() ? VarOrRVar(RVar(pg_d.var)) : VarOrRVar(Var(pg_d.var)));\n"
+                 << "            pg_rf_order.push_back(pg_d.is_rvar() ? ::Halide::VarOrRVar(RVar(pg_d.var)) : ::Halide::VarOrRVar(Var(pg_d.var)));\n"
                  << "        }\n"
                  << "    }\n"
                  << "    pg_rf_order.push_back(" << u_c << ");\n"
@@ -1561,7 +1561,7 @@ void emit_wrapper_tiling_cpp(const std::string &wname,
                      << "        " << wname << ".split(pg_va[1], pg_vg_yo, pg_vg_yi, " << by
                      << ", TailStrategy::GuardWithIf);\n";
         }
-        body_out << "        std::vector<VarOrRVar> pg_vo = {pg_vg_xv};\n"
+        body_out << "        std::vector<::Halide::VarOrRVar> pg_vo = {pg_vg_xv};\n"
                  << "        for (size_t pg_d = 2; pg_d < pg_va.size(); ++pg_d) { pg_vo.emplace_back(pg_va[pg_d]); }\n"
                  << "        pg_vo.emplace_back(pg_vg_xo);\n";
         if (by >= 2) {
@@ -1590,7 +1590,7 @@ void emit_wrapper_tiling_cpp(const std::string &wname,
                      << "        " << wname << ".split(pg_va[1], pg_vg_yo, pg_vg_yi, " << by
                      << ", TailStrategy::GuardWithIf);\n";
         }
-        body_out << "        std::vector<VarOrRVar> pg_vo;\n"
+        body_out << "        std::vector<::Halide::VarOrRVar> pg_vo;\n"
                  << "        for (size_t pg_d = 2; pg_d < pg_va.size(); ++pg_d) { pg_vo.emplace_back(pg_va[pg_d]); }\n"
                  << "        pg_vo.emplace_back(pg_vg_xo);\n";
         if (by >= 2) {
@@ -1679,7 +1679,7 @@ void emit_self_wrap_root_gpu_scatter_cpp(const std::string &fc, const StagingSpe
              << "                pg_sw.fuse(pg_cur, pg_swa[pg_d], pg_nxt);\n"
              << "                pg_cur = pg_nxt;\n"
              << "            }\n"
-             << "            std::vector<VarOrRVar> pg_swo = {pg_sw_xi, pg_sw_zi, pg_sw_zo};\n"
+             << "            std::vector<::Halide::VarOrRVar> pg_swo = {pg_sw_xi, pg_sw_zi, pg_sw_zo};\n"
              << "            if (pg_swa.size() >= 4 && " << s_dim << " != static_cast<int>(pg_swa.size()) - 1) { pg_swo.emplace_back(pg_swa.back()); }\n"
              << "            pg_swo.push_back(pg_cur);\n"
              << "            pg_sw.reorder(pg_swo).gpu_threads(pg_sw_xi).gpu_threads(pg_sw_zi).gpu_blocks(pg_cur);\n"
@@ -1698,14 +1698,14 @@ void emit_self_wrap_root_gpu_cpp(const std::string &fc, const StagingSpec &vn, s
                  << "        pg_sw.split(pg_swa[0], pg_sw_xo, pg_sw_xvec, " << (threads * vec_w)
                  << ", TailStrategy::GuardWithIf).split(pg_sw_xvec, pg_sw_xi, pg_sw_xv, " << vec_w
                  << ", TailStrategy::GuardWithIf);\n"
-                 << "        std::vector<VarOrRVar> pg_swo = {pg_sw_xv, pg_sw_xo, pg_sw_xi};\n"
+                 << "        std::vector<::Halide::VarOrRVar> pg_swo = {pg_sw_xv, pg_sw_xo, pg_sw_xi};\n"
                  << "        for (size_t pg_d = 1; pg_d < pg_swa.size(); ++pg_d) { pg_swo.emplace_back(pg_swa[pg_d]); }\n"
                  << "        pg_sw.reorder(pg_swo).vectorize(pg_sw_xv).gpu_threads(pg_sw_xi);\n";
     } else {
         body_out << "        Var pg_sw_xo(\"pg_sw_xo\"), pg_sw_xi(\"pg_sw_xi\");\n"
                  << "        pg_sw.split(pg_swa[0], pg_sw_xo, pg_sw_xi, " << threads
                  << ", TailStrategy::GuardWithIf);\n"
-                 << "        std::vector<VarOrRVar> pg_swo = {pg_sw_xo, pg_sw_xi};\n"
+                 << "        std::vector<::Halide::VarOrRVar> pg_swo = {pg_sw_xo, pg_sw_xi};\n"
                  << "        for (size_t pg_d = 1; pg_d < pg_swa.size(); ++pg_d) { pg_swo.emplace_back(pg_swa[pg_d]); }\n"
                  << "        pg_sw.reorder(pg_swo).gpu_threads(pg_sw_xi);\n";
     }

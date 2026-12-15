@@ -138,6 +138,11 @@ formulas.
 - Some stage checks index stage specs by position, not `stage_index`.
 - `inline_cheaper_to_recompute` runs inside the legalization pass and undoes
   deliberate `ComputeRoot` proposals.
+- Legalize passes schedules that fail to lower (8 round-trip cases): a
+  `SelfWrapRoot` GPU thread loop outside any block loop (`histogram_equalize`),
+  a WrapEdge unroll over a non-constant extent (`resample`), a `store_at`
+  between GPU block loops (`row_histogram`), and a Metal `Tile` store that is
+  not a recognized matrix multiply (`gemm_f32`).
 
 **Cost model unification**
 
@@ -161,10 +166,9 @@ and log mismatches before switching.
 
 **Emitter / lowering single path**: `apply_to_pipeline` and
 `emit_schedule_source` (with its own simulated loop nest) are two
-implementations that disagree on 16 round-trip cases (unqualified `VarOrRVar`,
-WrapEdge `bound_extents`, SelfWrapRoot loop types and consumers, `__root` hoist,
-Var-vs-RVar resolution). Plan: record the Halide calls that lowering makes and
-print them, deleting ~1.1K lines of emitter simulation.
+implementations of the same lowering. They agree on all 197 round-trip cases,
+but every new directive needs both. Plan: record the Halide calls that lowering
+makes and print them, deleting ~1.1K lines of emitter simulation.
 
 **Search & surrogate**: the surrogate sees 0–4 observations per CEGAR round and
 the GP never scores (feed per-group metrics or drop the GP); a memoized GPU

@@ -388,7 +388,7 @@ int main(int argc, char **argv) {
                       (problem.empty() ? "" : "; " + problem);
         }
         const auto kf = known_failing().find(e.name);
-        const bool expected_failure = kf != known_failing().end() || !e.compile_issue.empty();
+        const bool expected_failure = kf != known_failing().end();
         if (problem.empty() && kf == known_failing().end()) {
             ++passed;
             std::istringstream feats(e.features);
