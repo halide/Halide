@@ -163,7 +163,7 @@ extern "C" int should_be_skipped_task(void * /*user_context*/, int /*idx*/, uint
 
 // Helper that intentionally puts the closure AND halide_buffer_t descriptors on a
 // short-lived stack frame and returns BEFORE the gated worker task can run!
-__attribute__((noinline)) void enqueue_from_ephemeral_stack_frame(
+HALIDE_NEVER_INLINE void enqueue_from_ephemeral_stack_frame(
     const AsyncRuntimeSyms &s,
     const halide_async_interface_t *host,
     int32_t *raw_in,
@@ -202,7 +202,7 @@ __attribute__((noinline)) void enqueue_from_ephemeral_stack_frame(
                       1, id) == halide_error_code_success);
 }
 
-__attribute__((noinline)) void clobber_caller_stack() {
+HALIDE_NEVER_INLINE void clobber_caller_stack() {
     volatile uint64_t trash[128];
     for (int i = 0; i < 128; i++) {
         trash[i] = 0xDEADBEEFCAFEBABEULL ^ uint64_t(i);
