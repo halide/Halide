@@ -183,15 +183,10 @@ protected:
      * nor in the Halide::Runtime::Internal namespace. */
     std::set<std::string> runtime_symbols;
 
-    /** Embedded buffers that the pipeline loads from (e.g. lookup tables),
-     * if their placement in memory matters for the target, and placeholder
-     * globals for the data of those that are laid out by
-     * place_lookup_tables(). */
-    // @{
-    std::set<std::string> lookup_table_buffers;
-    std::vector<llvm::GlobalVariable *> lookup_table_blobs;
-    void place_lookup_tables();
-    // @}
+    /** Embedded lookup-table buffer data laid out in a page-aligned region
+     * by place_lookup_tables(), keyed by buffer name. */
+    std::map<std::string, llvm::Constant *> placed_lookup_tables;
+    void place_lookup_tables(const Module &input);
 
     llvm::Function *function = nullptr;
     llvm::LLVMContext *context = nullptr;

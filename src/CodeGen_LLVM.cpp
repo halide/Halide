@@ -773,20 +773,11 @@ std::unique_ptr<llvm::Module> CodeGen_LLVM::compile(const Module &input) {
 
     // Generate the code for this module.
     debug(1) << "Generating llvm bitcode...\n";
-    lookup_table_buffers.clear();
-    if (places_lookup_tables(target) && !input.buffers().empty()) {
-        for (const auto &f : input.functions()) {
-            visit_with(f.body, [&](auto *self, const Load *op) {
-                if (op->image.defined()) {
-                    lookup_table_buffers.insert(op->image.name());
-                }
-                self->visit_base(op);
-            });
-        }
-    }
+    place_lookup_tables(input);
     for (const auto &b : input.buffers()) {
         compile_buffer(b);
     }
+    placed_lookup_tables.clear();
 
     vector<MangledNames> function_names;
     auto export_from_windows_dll = [&](llvm::Function *f) {
@@ -922,8 +913,6 @@ std::unique_ptr<llvm::Module> CodeGen_LLVM::compile(const Module &input) {
         pipeline_functions.insert(names.metadata_name);
     }
     apply_runtime_prefixes_prefixes(*module, input.get_runtime_prefixes_map(), pipeline_functions, runtime_symbols);
-
-    place_lookup_tables();
 
     return finish_codegen();
 }
@@ -1173,18 +1162,11 @@ void CodeGen_LLVM::compile_buffer(const Buffer<> &buf) {
     // used to store stateful module information in offloading runtimes.
     bool constant = buf.dimensions() != 0;
 
-    vector<char> data_blob((const char *)buf.data(), (const char *)buf.data() + buf.size_in_bytes());
-
     Constant *host = nullptr;
-    if (constant && data_blob.size() > lookup_table_min_size && lookup_table_buffers.count(buf.name())) {
-        // A placeholder, until place_lookup_tables() puts the data in place.
-        ArrayRef<unsigned char> data_array((const unsigned char *)data_blob.data(), data_blob.size());
-        auto *placeholder = new GlobalVariable(*module, ArrayType::get(i8_t, data_blob.size()),
-                                               true, GlobalValue::PrivateLinkage,
-                                               ConstantDataArray::get(*context, data_array), buf.name() + ".data");
-        lookup_table_blobs.push_back(placeholder);
-        host = placeholder;
+    if (auto it = placed_lookup_tables.find(buf.name()); it != placed_lookup_tables.end()) {
+        host = it->second;
     } else {
+        vector<char> data_blob((const char *)buf.data(), (const char *)buf.data() + buf.size_in_bytes());
         host = create_binary_blob(data_blob, buf.name() + ".data", constant);
     }
 
@@ -4388,7 +4370,7 @@ Constant *CodeGen_LLVM::create_binary_blob(const vector<char> &data, const strin
     return global;
 }
 
-void CodeGen_LLVM::place_lookup_tables() {
+void CodeGen_LLVM::place_lookup_tables(const Module &input) {
     // Lay out the lookup tables in one page-aligned region, such that each
     // table either keeps the margin from a page boundary or crosses it. This
     // holds even for boundaries next to other tables in the region, as those
@@ -4398,21 +4380,40 @@ void CodeGen_LLVM::place_lookup_tables() {
     // linkers keep every atom of a section at its address modulo the
     // section's alignment, so a page-aligned atom in __TEXT,__const would
     // also scatter the module's other constants.
-    if (lookup_table_blobs.empty()) {
+    placed_lookup_tables.clear();
+    if (!places_lookup_tables(target) || input.buffers().empty()) {
         return;
     }
+    std::set<std::string> loaded_buffers;
+    for (const auto &f : input.functions()) {
+        visit_with(f.body, [&](auto *self, const Load *op) {
+            if (op->image.defined()) {
+                loaded_buffers.insert(op->image.name());
+            }
+            self->visit_base(op);
+        });
+    }
+    vector<const Buffer<> *> tables;
+    for (const auto &b : input.buffers()) {
+        if (b.dimensions() != 0 && b.size_in_bytes() > lookup_table_min_size && loaded_buffers.count(b.name())) {
+            tables.push_back(&b);
+        }
+    }
+    if (tables.empty()) {
+        return;
+    }
+
     const size_t page = lookup_table_page_size, margin = lookup_table_margin;
     const size_t align = std::max<size_t>(32, native_vector_bits() / 8);
     auto round_up = [](size_t x, size_t m) { return (x + m - 1) / m * m; };
-    auto size_of = [](GlobalVariable *g) { return (size_t)g->getValueType()->getArrayNumElements(); };
 
     // First-fit, largest first.
-    std::stable_sort(lookup_table_blobs.begin(), lookup_table_blobs.end(),
-                     [&](GlobalVariable *a, GlobalVariable *b) { return size_of(a) > size_of(b); });
+    std::stable_sort(tables.begin(), tables.end(),
+                     [](const Buffer<> *a, const Buffer<> *b) { return a->size_in_bytes() > b->size_in_bytes(); });
     vector<std::pair<size_t, size_t>> extents;
     size_t region_size = 0;
-    for (GlobalVariable *g : lookup_table_blobs) {
-        const size_t size = size_of(g);
+    for (const Buffer<> *b : tables) {
+        const size_t size = b->size_in_bytes();
         vector<size_t> candidates;
         for (size_t p = 0; p <= round_up(region_size, page); p += page) {
             candidates.push_back(p + margin);
@@ -4445,8 +4446,10 @@ void CodeGen_LLVM::place_lookup_tables() {
             inits.push_back(ConstantAggregateZero::get(types.back()));
         }
         field[i] = types.size();
-        types.push_back(lookup_table_blobs[i]->getValueType());
-        inits.push_back(lookup_table_blobs[i]->getInitializer());
+        const size_t size = tables[i]->size_in_bytes();
+        ArrayRef<unsigned char> data_array((const unsigned char *)tables[i]->data(), size);
+        types.push_back(ArrayType::get(i8_t, size));
+        inits.push_back(ConstantDataArray::get(*context, data_array));
         pos = extents[i].second;
     }
 
@@ -4457,10 +4460,8 @@ void CodeGen_LLVM::place_lookup_tables() {
     region->setSection("__TEXT,__halide_const");
     for (size_t i = 0; i < extents.size(); i++) {
         Constant *indices[] = {ConstantInt::get(i32_t, 0), ConstantInt::get(i32_t, field[i])};
-        lookup_table_blobs[i]->replaceAllUsesWith(ConstantExpr::getInBoundsGetElementPtr(type, region, indices));
-        lookup_table_blobs[i]->eraseFromParent();
+        placed_lookup_tables[tables[i]->name()] = ConstantExpr::getInBoundsGetElementPtr(type, region, indices);
     }
-    lookup_table_blobs.clear();
 }
 
 void CodeGen_LLVM::create_assertion(Value *cond, const Expr &message, llvm::Value *error_code) {
