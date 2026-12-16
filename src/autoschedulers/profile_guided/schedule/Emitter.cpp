@@ -1831,9 +1831,11 @@ void emit_register_wrapper_cpp(const std::string &fc,
         } else if (!vn.bound_extents.empty() && vn.bound_extents[0].extent >= 2) {
             body_out << "    if (!pg_rva.empty()) { pg_vgr.unroll(pg_rva[0]); }\n";
         }
-        // Only bounded dims have a constant extent to unroll.
-        for (size_t d = 1; d < vn.bound_extents.size(); ++d) {
-            if (vn.bound_extents[d].extent >= 2) {
+        for (size_t d = 1; d < vn.bound_extents.size() || (d == 1 && vn.reg_unroll_y >= 2); ++d) {
+            const bool has_be_unroll =
+                (d < vn.bound_extents.size() && vn.bound_extents[d].extent >= 2);
+            const bool has_y_unroll = (d == 1 && vn.reg_unroll_y >= 2);
+            if (has_be_unroll || has_y_unroll) {
                 body_out << "    if (pg_rva.size() > " << d << ") { pg_vgr.unroll(pg_rva[" << d << "]); }\n";
             }
         }

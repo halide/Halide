@@ -367,9 +367,11 @@ void apply_register_wrapper(Func &f,
     } else if (!vn.bound_extents.empty() && vn.bound_extents[0].extent >= 2) {
         reg_w.unroll(rw_args[0]);
     }
-    // Only bounded dims have a constant extent to unroll.
-    for (size_t d = 1; d < rw_args.size() && d < vn.bound_extents.size(); ++d) {
-        if (vn.bound_extents[d].extent >= 2) {
+    for (size_t d = 1; d < rw_args.size(); ++d) {
+        const bool has_be_unroll =
+            (d < vn.bound_extents.size() && vn.bound_extents[d].extent >= 2);
+        const bool has_y_unroll = (d == 1 && vn.reg_unroll_y >= 2);
+        if (has_be_unroll || has_y_unroll) {
             reg_w.unroll(rw_args[d]);
         }
     }
