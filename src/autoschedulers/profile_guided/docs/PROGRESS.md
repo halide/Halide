@@ -31,13 +31,13 @@ ______________________________________________________________________
   `TacticTrigger`, compose the rewrite primitives in `synthesis/Rewrites` and
   are expanded by the analytical `BeamSearch`; see
   [`HOW_IT_WORKS.md`](HOW_IT_WORKS.md).
-- **Tests** (CTest label `profile_guided`): `test_units` (105 tests across
+- **Tests** (CTest label `profile_guided`): `test_units` (108 tests across
   per-module files in `units/`), `test_units_host_perf`, `test_fuzz`,
   `test_end_to_end`, `test_gpu`, `test_golden` (analysis, candidates, ranking,
   seeding and tactic snapshots: 70 snapshots on 5 fixed targets),
-  `test_schedule_roundtrip` (emitted `.schedule.h` headers lower identically to
-  the in-process schedule), `demo_rungen`, `roundtrip_rungen`, and the Python
-  `test_py`.
+  `test_schedule_roundtrip` (210 emitted `.schedule.h` headers, 0 invalid
+  candidates, lowering identically to the in-process schedule), `demo_rungen`,
+  `roundtrip_rungen`, and the Python `test_py`.
 - **Windows**: all `profile_guided` tests build and pass with MSVC.
   Out-of-process workers need `WITH_SERIALIZATION=ON`; without it every
   candidate runs in the generator process, where a crashing candidate takes the
@@ -150,21 +150,7 @@ ______________________________________________________________________
 ## 2. Known issues & search-changing backlog
 
 Grouped by theme; each item changes candidates or schedules unless marked [BP].
-Fix correctness bugs first, then make cost inputs consistent before unifying
-formulas.
-
-**Correctness bugs**
-
-- Clone-cone splitting checks but never reserves `GPUShared`/L2 capacity.
-- `SelfWrapRoot` reuses `reg_unroll_x/y` for its scatter dim and x tile (hash
-  collisions).
-- Some stage checks index stage specs by position, not `stage_index`.
-- `inline_cheaper_to_recompute` runs inside the legalization pass and undoes
-  deliberate `ComputeRoot` proposals.
-- Legalize passes schedules that fail to lower (2 round-trip cases, both Metal):
-  a `SelfWrapRoot` candidate whose lowering reports a `gpu_lanes` loop of extent
-  64 (Metal allows at most 32; `row_histogram`), and a `Tile` store that is not
-  a recognized matrix multiply (`gemm_f32`).
+Make cost inputs consistent before unifying formulas.
 
 **Cost model unification**
 

@@ -1664,8 +1664,8 @@ void emit_wrapper_hoist_cpp(const std::string &wname,
 
 // `.schedule.h` text of `apply_self_wrap_root_gpu_scatter`, inside `if (!pg_swa.empty()) {`.
 void emit_self_wrap_root_gpu_scatter_cpp(const std::string &fc, const StagingSpec &vn, std::ostringstream &body_out) {
-    const int x_tile = (std::max)(1, vn.reg_unroll_y);
-    const int s_dim = vn.reg_unroll_x;
+    const int x_tile = (std::max)(1, vn.scatter_x_tile);
+    const int s_dim = vn.scatter_dim;
     const int z_thr = (std::max)(kSelfWrapMinScatterThreads, vn.bx);
     const std::string mt = memory_type_cpp(
         vn.memory_type != MemoryType::Auto ? vn.memory_type : MemoryType::GPUShared);
@@ -1785,7 +1785,7 @@ void emit_self_wrap_root_cpp(const FuncScheduleSpec &spec,
              << "    if (!pg_swa.empty()) {\n";
     if (!target.has_gpu_feature()) {
         emit_self_wrap_root_cpu_cpp(fc, vn, body_out);
-    } else if (vn.reg_unroll_x >= 2) {
+    } else if (vn.scatter_dim >= 2) {
         emit_self_wrap_root_gpu_scatter_cpp(fc, vn, body_out);
     } else {
         emit_self_wrap_root_gpu_cpp(fc, vn, body_out);

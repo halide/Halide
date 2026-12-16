@@ -61,6 +61,83 @@ std::vector<const FuncNode *> find_gather_consumers(
     return result;
 }
 
+// Computes the buffer byte footprint of a `SplitCone` clone of `pnode` stored at `hnode.store_var`
+// (or `comp_var` when `store_var` is empty). Returns 0 when the anchor footprint cannot be resolved.
+uint64_t estimate_clone_footprint_bytes(const TacticContext &ctx,
+                                        const FuncNode &pnode,
+                                        const FuncNode &hnode,
+                                        const FuncScheduleSpec &hspec,
+                                        const std::string &store_var,
+                                        const std::string &comp_var) {
+    const StageScheduleSpec *hst0 = find_stage_spec(hspec, 0);
+    if (hst0 == nullptr) {
+        return 0;
+    }
+    const std::string &at_var = !store_var.empty() ? store_var : comp_var;
+    const auto fp = compute_loop_footprint(hnode, ctx.trace, *hst0, at_var);
+    if (!fp.has_value()) {
+        return 0;
+    }
+    const std::vector<int64_t> pbox =
+        compute_exact_producer_box_extents(ctx.dag, pnode, hnode, fp->pure_box);
+    return compute_box_bytes(pnode, pbox);
+}
+
+// Tracks per-host `GPUShared` (GPU) or L2 (CPU) capacity across multiple `SplitCone` clones
+// anchored to the same host so cone splitting both checks and reserves capacity.
+struct SplitConeCapacityTracker {
+    bool is_gpu = false;
+    uint64_t host_budget = 0;
+    std::map<int, uint64_t> used_bytes;
+
+    SplitConeCapacityTracker(const TacticContext &ctx, const ScheduleTree &tree)
+        : is_gpu(ctx.hw_model.caps.is_gpu),
+          host_budget(tier_budget_bytes(ctx, is_gpu ? MemoryTierId::GPUShared : MemoryTierId::L2)) {
+        for (size_t i = 0; i < tree.funcs.size() && i < ctx.dag.nodes.size(); ++i) {
+            const FuncScheduleSpec &fs = tree.funcs[i];
+            if ((fs.placement == PlacementKind::ComputeAt ||
+                 fs.placement == PlacementKind::StoreAtComputeAt) &&
+                !fs.compute_at_func.empty()) {
+                if (const FuncNode *hn = ctx.dag.find_node(fs.compute_at_func)) {
+                    const bool counts = is_gpu ? (fs.memory_type == MemoryType::GPUShared) :
+                                                 (fs.memory_type != MemoryType::Register);
+                    if (counts) {
+                        used_bytes[hn->topo_index] += is_gpu ? fs.est_l1_bytes : fs.est_l2_bytes;
+                    }
+                }
+            }
+            for (const StagingSpec &vn : fs.stagings) {
+                if ((vn.kind != StagingKind::WrapEdge && vn.kind != StagingKind::SplitCone) ||
+                    vn.est_bytes == 0) {
+                    continue;
+                }
+                const bool counts = is_gpu ?
+                                        (vn.memory_type == MemoryType::GPUShared ||
+                                         vn.memory_type == MemoryType::GPUSharedAsync) :
+                                        (vn.memory_type != MemoryType::Register);
+                if (!counts) {
+                    continue;
+                }
+                if (const FuncNode *an = ctx.dag.find_node(vn.effective_anchor_func())) {
+                    used_bytes[an->topo_index] += vn.est_bytes;
+                }
+            }
+        }
+    }
+
+    bool try_reserve(int host_idx, uint64_t add_bytes) {
+        if (host_budget == 0 || add_bytes == 0) {
+            return true;
+        }
+        uint64_t &cur = used_bytes[host_idx];
+        if (cur + add_bytes > host_budget) {
+            return false;
+        }
+        cur += add_bytes;
+        return true;
+    }
+};
+
 // Stages a local sliding-window `SplitCone` (`clone_in(focus_node)`) for a CPU multi-consumer
 // producer (`gPyramid0`) that feeds a dense stencil/downsampling consumer (`f4`), while keeping
 // `pnode` inlined for its remaining (e.g. sparse gather) consumers.
@@ -110,6 +187,12 @@ void propose_inlined_stencil_clone(const TacticContext &ctx,
     }
     const std::string comp_v = !inner_var.empty() ? inner_var : outer_var;
     const std::string store_v = !inner_var.empty() ? outer_var : std::string{};
+    const uint64_t clone_bytes = estimate_clone_footprint_bytes(
+        ctx, pnode, hnode, base_tree.funcs[static_cast<size_t>(h_idx)], store_v, comp_v);
+    SplitConeCapacityTracker cap(ctx, base_tree);
+    if (!cap.try_reserve(h_idx, clone_bytes)) {
+        return;
+    }
     const int nat_v = natural_vector_lanes(pnode, ctx.hw_model.raw_profile);
     const int v_lanes = (std::min)(nat_v * ctx.tuning.grammar.max_vector_multiple, nat_v * 2);
     ScheduleTree cand = base_tree;
@@ -119,7 +202,7 @@ void propose_inlined_stencil_clone(const TacticContext &ctx,
     }
     if (add_clone_in(cand, ctx.dag, pnode.topo_index, {focus_node.name},
                      hnode.name, comp_v, store_v, MemoryType::Auto, v_lanes,
-                     /*hoist=*/true)) {
+                     /*hoist=*/true, clone_bytes)) {
         emit_move(out, "SplitConsumers:CloneInlinedStencil", pnode.name, std::move(cand),
                   hnode.subgraph_id, {pnode.name, focus_node.name, hnode.name},
                   priority,
@@ -205,6 +288,7 @@ void propose_gather_split_cones(const TacticContext &ctx,
 
             if (pnode.consumers.size() >= 2) {
                 ScheduleTree clone_cand = base_tree;
+                SplitConeCapacityTracker cap(ctx, base_tree);
                 bool added_clone = false;
                 std::vector<std::string> cloned_for;
                 const int vlanes = is_gpu ? 1 : natural_vector_lanes(pnode, ctx.hw_model.raw_profile);
@@ -225,9 +309,14 @@ void propose_gather_split_cones(const TacticContext &ctx,
                     const std::string comp_v = (!is_gpu && !inner_var.empty()) ? inner_var : outer_var;
                     const std::string store_v = (!is_gpu && !inner_var.empty()) ? outer_var : std::string{};
                     const MemoryType mem = is_gpu ? MemoryType::GPUShared : MemoryType::Auto;
+                    const uint64_t clone_bytes = estimate_clone_footprint_bytes(
+                        ctx, pnode, hnode, base_tree.funcs[static_cast<size_t>(h_idx)], store_v, comp_v);
+                    if (!cap.try_reserve(h_idx, clone_bytes)) {
+                        continue;
+                    }
                     if (add_clone_in(clone_cand, ctx.dag, pnode.topo_index,
                                      {gcons->name}, hnode.name, comp_v, store_v,
-                                     mem, vlanes, /*hoist=*/!is_gpu)) {
+                                     mem, vlanes, /*hoist=*/!is_gpu, clone_bytes)) {
                         added_clone = true;
                         cloned_for.push_back(gcons->name);
                     }
@@ -305,9 +394,9 @@ void propose_gather_split_cones(const TacticContext &ctx,
                     });
                     if (host_is_scatter && hnode.root_bounds.size() >= 2) {
                         const FuncScheduleSpec &hspec = base_tree.funcs[static_cast<size_t>(h_idx)];
-                        if (hspec.stages.size() >= 2) {
+                        if (const StageScheduleSpec *st1 = find_stage_spec(hspec, 1)) {
                             const SimulatedStage usim =
-                                simulate_stage_loops(hnode, ctx.trace, hspec.stages[1]);
+                                simulate_stage_loops(hnode, ctx.trace, *st1);
                             if (usim.valid && !usim.inner_to_outer.empty()) {
                                 for (int k = static_cast<int>(usim.inner_to_outer.size()) - 1; k >= 0; --k) {
                                     if (!usim.inner_to_outer[static_cast<size_t>(k)].is_rvar) {
@@ -319,12 +408,15 @@ void propose_gather_split_cones(const TacticContext &ctx,
                         }
                     }
                     const FuncScheduleSpec &hspec = base_tree.funcs[static_cast<size_t>(h_idx)];
-                    if (hspec.stages.empty()) {
+                    const StageScheduleSpec *anchor_stage =
+                        host_is_scatter ? find_stage_spec(hspec, 1) : nullptr;
+                    if (anchor_stage == nullptr) {
+                        anchor_stage = find_stage_spec(hspec, 0);
+                    }
+                    if (anchor_stage == nullptr) {
                         continue;
                     }
-                    const StageScheduleSpec &anchor_stage =
-                        (host_is_scatter && hspec.stages.size() >= 2) ? hspec.stages[1] : hspec.stages[0];
-                    const auto fp = compute_loop_footprint(hnode, ctx.trace, anchor_stage, comp_v);
+                    const auto fp = compute_loop_footprint(hnode, ctx.trace, *anchor_stage, comp_v);
                     if (!fp.has_value()) {
                         continue;
                     }
@@ -334,7 +426,7 @@ void propose_gather_split_cones(const TacticContext &ctx,
                     const MemoryType mem = (b > 0 && b <= stack_budget) ? MemoryType::Stack : MemoryType::Auto;
                     if (add_clone_in(cone_cand, ctx.dag, pnode.topo_index, {sc->name},
                                      hnode.name, comp_v, /*store_var=*/{}, mem, vlanes,
-                                     /*hoist=*/mem != MemoryType::Stack)) {
+                                     /*hoist=*/mem != MemoryType::Stack, b)) {
                         added = true;
                         mutated.insert(hnode.name);
                     }
@@ -425,17 +517,21 @@ bool resolve_branch_targets(const ScheduleTree &base_tree,
         }
         std::string outer_v;
         std::string inner_v;
-        size_t host_stage_idx = 0;
+        int host_stage_idx = 0;
         if (dc_name == dag.nodes[h_idx].name) {
             for (const EdgeFootprint &ef : dag.nodes[h_idx].incoming_edges) {
                 if (ef.producer_name == pnode.name && ef.consumer_stage >= 0 &&
-                    static_cast<size_t>(ef.consumer_stage) < h_spec.stages.size()) {
-                    host_stage_idx = static_cast<size_t>(ef.consumer_stage);
+                    find_stage_spec(h_spec, ef.consumer_stage) != nullptr) {
+                    host_stage_idx = ef.consumer_stage;
                     break;
                 }
             }
         }
-        const StageScheduleSpec &hst0 = h_spec.stages[host_stage_idx];
+        const StageScheduleSpec *hst0_ptr = find_stage_spec(h_spec, host_stage_idx);
+        if (hst0_ptr == nullptr) {
+            return false;
+        }
+        const StageScheduleSpec &hst0 = *hst0_ptr;
         for (int k = static_cast<int>(hst0.reorder_vars.size()) - 1; k >= 0; --k) {
             const std::string &vn = hst0.reorder_vars[static_cast<size_t>(k)];
             const LoopAnnotation ann = get_loop_annotation(hst0, vn);
@@ -466,7 +562,8 @@ bool resolve_branch_targets(const ScheduleTree &base_tree,
     return true;
 }
 
-ScheduleTree build_clone_cone_tree(const ScheduleTree &base_tree,
+ScheduleTree build_clone_cone_tree(const TacticContext &ctx,
+                                   const ScheduleTree &base_tree,
                                    const FuncGraphInfo &dag,
                                    const FuncNode &pnode,
                                    const std::vector<BranchTarget> &branches,
@@ -475,6 +572,7 @@ ScheduleTree build_clone_cone_tree(const ScheduleTree &base_tree,
                                    const TacticsConfig &ttune,
                                    std::set<std::string> &mutated) {
     ScheduleTree cand = base_tree;
+    SplitConeCapacityTracker cap(ctx, base_tree);
     clear_compute_with_links(cand, pnode.name);
     for (size_t ui = 0; ui < cand.funcs.size(); ++ui) {
         FuncScheduleSpec &ufs = cand.funcs[ui];
@@ -490,9 +588,14 @@ ScheduleTree build_clone_cone_tree(const ScheduleTree &base_tree,
         const std::string comp_v = (!is_gpu && !br.inner_var.empty()) ? br.inner_var : br.outer_var;
         const std::string store_v = (!is_gpu && !br.inner_var.empty()) ? br.outer_var : std::string{};
         const MemoryType mem = is_gpu ? MemoryType::GPUShared : MemoryType::Auto;
+        const uint64_t clone_bytes = estimate_clone_footprint_bytes(
+            ctx, pnode, dag.nodes[br.host_idx], base_tree.funcs[br.host_idx], store_v, comp_v);
+        if (!cap.try_reserve(br.host_idx, clone_bytes)) {
+            continue;
+        }
         if (add_clone_in(cand, dag, pnode.topo_index, {br.direct_caller},
                          dag.nodes[br.host_idx].name, comp_v, store_v,
-                         mem, v_lanes, /*hoist=*/!is_gpu || !br.inner_var.empty())) {
+                         mem, v_lanes, /*hoist=*/!is_gpu || !br.inner_var.empty(), clone_bytes)) {
             if (FuncScheduleSpec *fs = cand.find_func(pnode.name); fs != nullptr && !fs->stagings.empty()) {
                 fs->stagings.back().bx = ttune.clone_block_x;
                 fs->stagings.back().by = ttune.clone_block_y;
@@ -639,7 +742,7 @@ void propose_soft_cut_clones(const TacticContext &ctx,
             std::set<std::string> mutated = {pnode.name};
             const int v_lanes = is_gpu ? 1 : natural_vector_lanes(pnode, hw);
             ScheduleTree cand =
-                build_clone_cone_tree(base_tree, ctx.dag, pnode, branches, is_gpu, v_lanes, ttune, mutated);
+                build_clone_cone_tree(ctx, base_tree, ctx.dag, pnode, branches, is_gpu, v_lanes, ttune, mutated);
             const BranchTarget &prim = branches[0];
             const FuncNode &prim_dc = *ctx.dag.find_node(prim.direct_caller);
             const bool can_inline_prim = can_inline_func(pnode) && alu_ops <= gtune.max_inlined_ast_ops / 2;

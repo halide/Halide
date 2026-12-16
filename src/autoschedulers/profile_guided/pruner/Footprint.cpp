@@ -301,12 +301,15 @@ ConsumerTileDemand accumulate_consumer_tile_demands(const FuncNode &node,
                                          static_cast<double>(saturating_mul_u64(edge.span_x, edge.span_y));
             uint64_t max_rdom_pts = 1ULL;
             for (const EdgeFootprint &ef : cons_node.incoming_edges) {
-                if (ef.producer_name != node.name || ef.consumer_stage < 0 ||
-                    static_cast<size_t>(ef.consumer_stage) >= cons_node.stages.size()) {
+                if (ef.producer_name != node.name || ef.consumer_stage < 0) {
+                    continue;
+                }
+                const StageAnalysis *cons_sa = find_stage_analysis(cons_node, ef.consumer_stage);
+                if (cons_sa == nullptr) {
                     continue;
                 }
                 uint64_t rpts = 1ULL;
-                for (const DimBound &rv : cons_node.stages[static_cast<size_t>(ef.consumer_stage)].rvars) {
+                for (const DimBound &rv : cons_sa->rvars) {
                     rpts = saturating_mul_u64(rpts, static_cast<uint64_t>((std::max<int64_t>)(1, rv.extent_est)));
                 }
                 max_rdom_pts = (std::max)(max_rdom_pts, rpts);

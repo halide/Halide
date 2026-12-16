@@ -807,8 +807,15 @@ PGAS_TEST(recompute_or_store_cost_model) {
     PGAS_CHECK(spec_of(tree, levels)->placement == PlacementKind::ComputeRoot);
     PGAS_CHECK(spec_of(tree, small)->placement == PlacementKind::ComputeRoot);
 
-    // Through the legality pass, the inlined Funcs lose their storage and loop directives.
+    // Legalize must preserve deliberate `ComputeRoot` proposals rather than silently re-inlining.
     tree = all_root();
+    legalize_schedule(tree, dag, nullptr, cpu_t, hw, TuningConfig{});
+    PGAS_CHECK(spec_of(tree, levels)->placement == PlacementKind::ComputeRoot);
+
+    // Explicit `inline_cheaper_to_recompute` followed by legalize inlines `levels` and strips its
+    // storage and loop directives.
+    tree = all_root();
+    PGAS_CHECK(inline_cheaper_to_recompute(tree, dag) == 4);
     legalize_schedule(tree, dag, nullptr, cpu_t, hw, TuningConfig{});
     PGAS_CHECK(spec_of(tree, levels)->placement == PlacementKind::ComputeInline);
     PGAS_CHECK(spec_of(tree, levels)->stages.empty());

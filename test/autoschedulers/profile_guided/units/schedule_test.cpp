@@ -412,6 +412,39 @@ PGAS_TEST(v3_schedule_json_moves_legacy_fields_into_directives) {
     return true;
 }
 
+// `SelfWrapRoot` scatter parameters live in dedicated `scatter_dim` / `scatter_x_tile` fields
+// so distinct scatter layouts hash distinctly and survive JSON round-tripping.
+PGAS_TEST(self_wrap_root_scatter_fields_hash_and_roundtrip) {
+    auto make_tree = [](int scatter_dim, int scatter_x_tile) {
+        ScheduleTree t;
+        FuncScheduleSpec f;
+        f.func_index = 0;
+        f.func_name = "hist";
+        f.placement = PlacementKind::ComputeRoot;
+        StagingSpec vn;
+        vn.kind = StagingKind::SelfWrapRoot;
+        vn.memory_type = MemoryType::GPUShared;
+        vn.bx = 16;
+        vn.scatter_dim = scatter_dim;
+        vn.scatter_x_tile = scatter_x_tile;
+        f.stagings.push_back(vn);
+        t.funcs.push_back(f);
+        return t;
+    };
+    const ScheduleTree a = make_tree(2, 8);
+    const ScheduleTree b = make_tree(2, 16);
+    const ScheduleTree c = make_tree(3, 8);
+    PGAS_CHECK(a.structural_hash() != b.structural_hash());
+    PGAS_CHECK(a.structural_hash() != c.structural_hash());
+
+    const ScheduleTree rt = ScheduleTree::parse_json(b.to_json());
+    PGAS_CHECK(rt.structural_hash() == b.structural_hash());
+    PGAS_CHECK(rt.funcs.size() == 1 && rt.funcs[0].stagings.size() == 1);
+    PGAS_CHECK(rt.funcs[0].stagings[0].scatter_dim == 2);
+    PGAS_CHECK(rt.funcs[0].stagings[0].scatter_x_tile == 16);
+    return true;
+}
+
 // ARM `SME2` (`arm-64-macos-sme2-sme_svl512`): candidate generation, JSON/source/lift round-trip,
 // explainer note, and legality stripping on non-SME2 or inner-parallel stages.
 PGAS_TEST(sme2_candidates_roundtrip_json_source_and_lift) {

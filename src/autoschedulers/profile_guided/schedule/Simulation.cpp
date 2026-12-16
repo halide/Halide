@@ -662,14 +662,14 @@ StageLoopMetadata compute_stage_loop_metadata(const FuncNode &node,
                                               size_t stage_idx,
                                               bool root_extents_known) {
     StageLoopMetadata meta;
-    if (stage_idx < node.stages.size()) {
-        const StageAnalysis &sa = node.stages[stage_idx];
-        for (const auto &d : sa.pure_dims) {
+    const int stage_i = static_cast<int>(stage_idx);
+    if (const StageAnalysis *sa = find_stage_analysis(node, stage_i)) {
+        for (const auto &d : sa->pure_dims) {
             meta.est_extent[d.var] = static_cast<uint64_t>((std::max)(int64_t{1}, d.extent_est));
             meta.known_extent[d.var] = (stage_idx == 0 && root_extents_known) ? d.extent_est : 0;
             meta.origin_dim[d.var] = d.var;
         }
-        for (const auto &r : sa.rvars) {
+        for (const auto &r : sa->rvars) {
             meta.est_extent[r.var] = static_cast<uint64_t>((std::max)(int64_t{1}, r.extent_est));
             meta.known_extent[r.var] = 0;
             meta.origin_dim[r.var] = r.var;
@@ -690,11 +690,11 @@ StageLoopMetadata compute_stage_loop_metadata(const FuncNode &node,
             }
         }
     }
-    if (stage_idx >= spec.stages.size()) {
+    const StageScheduleSpec *ss_ptr = find_stage_spec(spec, stage_i);
+    if (ss_ptr == nullptr) {
         return meta;
     }
-
-    const StageScheduleSpec &ss = spec.stages[stage_idx];
+    const StageScheduleSpec &ss = *ss_ptr;
     for (const SplitDirective &sp : ss.splits) {
         const uint64_t factor = static_cast<uint64_t>((std::max)(1, sp.factor));
         const auto eit = meta.est_extent.find(sp.old_var);

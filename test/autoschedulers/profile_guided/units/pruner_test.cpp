@@ -321,4 +321,55 @@ PGAS_TEST(gpu_combined_kernel_blockdim_and_separate_root_stages) {
     return true;
 }
 
+// `SplitCone` `GPUShared` clones must reserve shared memory in `Pruner`, and stage-spec lookups
+// must match by `stage_index` even when `spec.stages` is sparse or out of order.
+PGAS_TEST(split_cone_shared_cap_and_stage_index_lookup) {
+    const Target cuda_t("x86-64-linux-cuda-cuda_capability_80");
+    HardwareProfile gpu_hw = HardwareProfile::probe_for_target(cuda_t, false);
+    gpu_hw.gpu.threadgroup_memory_bytes = 32768;
+
+    Var x("x"), y("y");
+    ImageParam in(Float(32), 2, "sc_in");
+    in.set_estimates({{0, 128}, {0, 128}});
+    Func p("sc_p"), c1("sc_c1"), out("sc_out");
+    p(x, y) = in(x, y) * 2.0f;
+    c1(x, y) = p(x, y) + 1.0f;
+    out(x, y) = c1(x, y) + p(x, y);
+    out.set_estimates({{0, 128}, {0, 128}});
+    Pipeline pipe(out);
+    FuncGraphInfo dag = analyze_func_graph(pipe, cuda_t, gpu_hw);
+
+    ScheduleTree cand = safe_root_schedule(dag, cuda_t, gpu_hw);
+    FuncScheduleSpec *ps = cand.find_func(p.name());
+    PGAS_CHECK(ps != nullptr);
+    StagingSpec vn;
+    vn.kind = StagingKind::SplitCone;
+    vn.consumer_funcs = {c1.name()};
+    vn.anchor_func = out.name();
+    vn.compute_at_var = "pg_bx";
+    vn.memory_type = MemoryType::GPUShared;
+    vn.est_bytes = 65536;  // Exceeds 32 KB threadgroup shared cap
+    ps->stagings.push_back(vn);
+
+    PruneDecision dec = evaluate_and_prune_subgraph(cand, dag, TraceReport{}, 0, cuda_t, gpu_hw, 0, TuningConfig{});
+    PGAS_CHECK(!dec.feasible && dec.reject_kind == RejectKind::GpuSharedMemory);
+
+    // Sparse stage list: only stage_index=1 present at index 0.
+    FuncNode fake_node;
+    fake_node.name = "red";
+    StageAnalysis sa1;
+    sa1.stage_index = 1;
+    sa1.pure_dims.push_back(DimBound{"x", 0, 64, true, false});
+    fake_node.stages = {sa1};
+    FuncScheduleSpec fake_spec;
+    StageScheduleSpec st1;
+    st1.stage_index = 1;
+    st1.splits.push_back({"x", "xo", "xi", 8, TailStrategy::GuardWithIf, false});
+    fake_spec.stages = {st1};
+    const StageLoopMetadata meta = compute_stage_loop_metadata(fake_node, fake_spec, /*stage_idx=*/1, true);
+    PGAS_CHECK(meta.est_extent.count("xi") == 1 && meta.est_extent.at("xi") == 8);
+    PGAS_CHECK(meta.est_extent.count("xo") == 1 && meta.est_extent.at("xo") == 8);
+    return true;
+}
+
 }  // namespace

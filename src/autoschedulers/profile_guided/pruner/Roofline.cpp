@@ -4,6 +4,7 @@
 #include "pruner/Roofline.h"
 
 #include "pruner/Capacity.h"
+#include "schedule/Simulation.h"
 #include "util/SaturatingMath.h"
 
 #include <algorithm>
@@ -51,10 +52,11 @@ uint64_t total_func_ops(const FuncNode &node, bool count_loads) {
 }
 
 bool stage_is_vectorized_or_threaded(const FuncScheduleSpec &spec, size_t stage_idx, bool is_gpu) {
-    if (stage_idx >= spec.stages.size()) {
+    const StageScheduleSpec *st = find_stage_spec(spec, static_cast<int>(stage_idx));
+    if (st == nullptr) {
         return false;
     }
-    for (const auto &b : spec.stages[stage_idx].bindings) {
+    for (const auto &b : st->bindings) {
         if (b.annotation == LoopAnnotation::Vectorize) {
             return true;
         }

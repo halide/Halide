@@ -60,7 +60,8 @@ bool add_clone_in(ScheduleTree &tree,
                   const std::string &store_var,
                   MemoryType mem_type,
                   int vec_lanes,
-                  bool hoist_storage);
+                  bool hoist_storage,
+                  uint64_t est_bytes = 0);
 
 // Attaches a `WrapEdge` (`.in()` / `.in().in()`) staging node onto `func_idx`.
 bool add_wrapper_in(ScheduleTree &tree,

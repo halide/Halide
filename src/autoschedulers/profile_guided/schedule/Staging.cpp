@@ -154,14 +154,14 @@ std::vector<Func> self_wrap_targets(const Func &f,
     return targets;
 }
 
-// Spatially-pure multi-D scatter (`histogram(x, y, zi, c)`); `vn.reg_unroll_x` holds the scatter
-// dim and `vn.reg_unroll_y` the `x` tile. `x` and the scatter dim (by `vn.bx`) are split into
+// Spatially-pure multi-D scatter (`histogram(x, y, zi, c)`); `vn.scatter_dim` holds the scatter
+// dim and `vn.scatter_x_tile` the `x` tile. `x` and the scatter dim (by `vn.bx`) are split into
 // `GPUThread`s so `wrap` flushes contiguous `x` vectors while `f` executes shared-memory atomics
 // at `wrap`'s fused block loop `pg_sw_bz`.
 void apply_self_wrap_root_gpu_scatter(Func &f, Func &wrap, const StagingSpec &vn) {
     const std::vector<Var> w_args = wrap.args();
-    const int x_tile = (std::max)(1, vn.reg_unroll_y);
-    const int s_dim = vn.reg_unroll_x;
+    const int x_tile = (std::max)(1, vn.scatter_x_tile);
+    const int s_dim = vn.scatter_dim;
     const int z_thr = (std::max)(kSelfWrapMinScatterThreads, vn.bx);
     Var wxo("pg_sw_xo"), wxi("pg_sw_xi"), wzo("pg_sw_zo"), wzi("pg_sw_zi");
     wrap.split(w_args[0], wxo, wxi, x_tile, TailStrategy::GuardWithIf)
@@ -303,7 +303,7 @@ void apply_self_wrap_root(Func &f,
     const size_t n_args = wrap.args().size();
     if (!target.has_gpu_feature()) {
         apply_self_wrap_root_cpu(f, wrap, vn);
-    } else if (vn.reg_unroll_x >= 2 && static_cast<size_t>(vn.reg_unroll_x) < n_args && n_args >= 3) {
+    } else if (vn.scatter_dim >= 2 && static_cast<size_t>(vn.scatter_dim) < n_args && n_args >= 3) {
         apply_self_wrap_root_gpu_scatter(f, wrap, vn);
     } else {
         apply_self_wrap_root_gpu(f, wrap, vn);

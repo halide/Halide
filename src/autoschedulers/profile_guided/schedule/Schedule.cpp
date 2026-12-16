@@ -376,6 +376,10 @@ void visit_fields(V &v, StagingSpec &vn) {
         v.field("reg_unroll_x", vn.reg_unroll_x);
         v.field("reg_unroll_y", vn.reg_unroll_y);
     }
+    if (!V::kIsHasher || (vn.kind == StagingKind::SelfWrapRoot && vn.scatter_dim >= 2)) {
+        v.field("scatter_dim", vn.scatter_dim);
+        v.field("scatter_x_tile", vn.scatter_x_tile);
+    }
     v.field("bound_extents", vn.bound_extents);
 }
 

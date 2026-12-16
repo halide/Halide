@@ -190,6 +190,10 @@ struct StagingSpec {
     int reg_vec_lanes = 1;
     int reg_unroll_x = 1;
     int reg_unroll_y = 1;
+    // `SelfWrapRoot` GPU multi-D scatter wrapper parameters (`scatter_dim >= 2` activates scatter
+    // thread splitting along that pure dim with `scatter_x_tile` threads along dim 0).
+    int scatter_dim = -1;
+    int scatter_x_tile = 1;
     std::vector<BoundExtentSpec> bound_extents;
 
     std::string effective_anchor_func() const {

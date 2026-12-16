@@ -130,21 +130,20 @@ int resolve_host_stage_for_var(const FuncScheduleSpec *host_spec, const std::str
     if (!host_spec || at_var.empty()) {
         return 0;
     }
-    for (size_t s = 0; s < host_spec->stages.size(); ++s) {
-        const StageScheduleSpec &st = host_spec->stages[s];
+    for (const StageScheduleSpec &st : host_spec->stages) {
         for (const auto &b : st.bindings) {
             if (b.var == at_var) {
-                return static_cast<int>(s);
+                return st.stage_index;
             }
         }
         for (const auto &sp : st.splits) {
             if (sp.outer_var == at_var || sp.inner_var == at_var || sp.old_var == at_var) {
-                return static_cast<int>(s);
+                return st.stage_index;
             }
         }
         for (const auto &fu : st.fuses) {
             if (fu.fused_var == at_var || fu.var1 == at_var || fu.var2 == at_var) {
-                return static_cast<int>(s);
+                return st.stage_index;
             }
         }
     }
@@ -160,7 +159,8 @@ bool check_gpu_func_threadgroup_cap(const FuncNode &node,
                                     int nested_host_stage,
                                     std::map<std::pair<int, int>, KernelThreadDimMax> &kernel_threads,
                                     Rejection *rejection) {
-    for (size_t s = 0; s < spec.stages.size(); ++s) {
+    for (const StageScheduleSpec &st : spec.stages) {
+        const size_t s = static_cast<size_t>((std::max)(0, st.stage_index));
         auto var_extents = compute_stage_var_extents(node, spec, s);
         // For nested `ComputeAt` stages, pure loop domains are bounded by the per-block box
         // `fp.req_box` (not full `root_bounds`), so direct 1-wave `gpu_threads(x, y)` bindings
@@ -171,7 +171,7 @@ bool check_gpu_func_threadgroup_cap(const FuncNode &node,
                 box_extents[node.root_bounds[d].var] =
                     static_cast<uint64_t>((std::max<int64_t>)(1, fp.req_box[d]));
             }
-            for (const auto &sp : spec.stages[s].splits) {
+            for (const auto &sp : st.splits) {
                 if (sp.is_rvar || sp.factor <= 0) {
                     continue;
                 }
@@ -184,7 +184,7 @@ bool check_gpu_func_threadgroup_cap(const FuncNode &node,
                 box_extents[sp.inner_var] = (std::min)(parent, f);
                 box_extents[sp.outer_var] = ceil_div_u64(parent, f);
             }
-            for (const auto &fu : spec.stages[s].fuses) {
+            for (const auto &fu : st.fuses) {
                 const auto i1 = box_extents.find(fu.var1);
                 const auto i2 = box_extents.find(fu.var2);
                 if (i1 != box_extents.end() && i2 != box_extents.end()) {
@@ -199,7 +199,7 @@ bool check_gpu_func_threadgroup_cap(const FuncNode &node,
         uint64_t axis_exts[3] = {1ULL, 1ULL, 1ULL};
         size_t axis_idx = 0;
         bool has_thread_binding = false;
-        for (const auto &b : spec.stages[s].bindings) {
+        for (const auto &b : st.bindings) {
             if (b.annotation != LoopAnnotation::GPUThread &&
                 b.annotation != LoopAnnotation::GPULane) {
                 continue;
@@ -222,13 +222,13 @@ bool check_gpu_func_threadgroup_cap(const FuncNode &node,
         }
         if (has_thread_binding) {
             const int kstage =
-                (spec.placement == PlacementKind::ComputeRoot) ? static_cast<int>(s) : nested_host_stage;
+                (spec.placement == PlacementKind::ComputeRoot) ? st.stage_index : nested_host_stage;
             kernel_threads[{host_kernel, kstage}].observe(axis_exts[0], axis_exts[1], axis_exts[2]);
         }
         if (has_thread_binding && (threads_product > max_threads || axis_exts[2] > max_threads_z)) {
             std::ostringstream oss;
             oss << "Rule 1 (GPU threads): Func '" << node.name
-                << "' stage " << s << " requires " << threads_product
+                << "' stage " << st.stage_index << " requires " << threads_product
                 << " threads/block > max_threads_per_threadgroup (" << max_threads << ")";
             *rejection = {RejectKind::GpuThreads, oss.str()};
             return false;
@@ -288,7 +288,8 @@ bool evaluate_gpu_shared_working_set(ScheduleTree &candidate,
         }
 
         for (const StagingSpec &vn : spec->stagings) {
-            if (vn.kind == StagingKind::WrapEdge && vn.est_bytes > 0 &&
+            if ((vn.kind == StagingKind::WrapEdge || vn.kind == StagingKind::SplitCone) &&
+                vn.est_bytes > 0 &&
                 (vn.memory_type == MemoryType::GPUShared ||
                  vn.memory_type == MemoryType::GPUSharedAsync)) {
                 int cons_kernel = fp.root_host_idx;
@@ -506,6 +507,27 @@ SubgraphL2Accounting accumulate_subgraph_l2_footprints(ScheduleTree &candidate,
         }
         const PerFuncFootprint &fp = plan.by_func.at(f_idx);
 
+        if (!is_gpu) {
+            for (const StagingSpec &vn : spec->stagings) {
+                if ((vn.kind == StagingKind::SplitCone || vn.kind == StagingKind::WrapEdge) &&
+                    vn.est_bytes > 0 && vn.memory_type != MemoryType::Register) {
+                    int cons_host = fp.root_host_idx;
+                    if (const FuncNode *an = dag.find_node(vn.effective_anchor_func())) {
+                        cons_host = resolve_root_host_index(an->topo_index, candidate, dag);
+                    }
+                    if (cons_host >= 0) {
+                        acc.nested_l2_per_root[cons_host] =
+                            saturating_add_u64(acc.nested_l2_per_root[cons_host], vn.est_bytes);
+                        if (vn.memory_type != MemoryType::Stack &&
+                            vn.memory_type != MemoryType::GPUShared) {
+                            acc.nested_heap_per_root[cons_host] =
+                                saturating_add_u64(acc.nested_heap_per_root[cons_host], vn.est_bytes);
+                        }
+                    }
+                }
+            }
+        }
+
         if (spec->placement == PlacementKind::ComputeInline) {
             spec->est_l2_bytes = 0;
             continue;
@@ -582,13 +604,14 @@ StageUnrollFactors compute_stage_unroll_factors(const FuncNode &node,
                                                 size_t s) {
     StageUnrollFactors uf;
     uf.spatial_unroll = (s == 0) ? (std::max)(1, spec.unroll_factor) : 1;
-    if (s >= spec.stages.size()) {
+    const StageScheduleSpec *st = find_stage_spec(spec, static_cast<int>(s));
+    if (st == nullptr) {
         return uf;
     }
 
     const auto var_extents = compute_stage_var_extents(node, spec, s);
     int binding_spatial_prod = 1;
-    for (const auto &b : spec.stages[s].bindings) {
+    for (const auto &b : st->bindings) {
         if (b.annotation != LoopAnnotation::Unroll) {
             continue;
         }
@@ -621,9 +644,10 @@ bool check_stage_register_unroll_cap(const FuncGraphInfo &dag,
                                      int available_regs,
                                      const TuningConfig &tuning,
                                      Rejection *rejection) {
+    const StageAnalysis *sa = find_stage_analysis(node, static_cast<int>(s));
     const bool is_assoc_fma_reduction =
-        (s < node.stages.size() && !node.stages[s].rvars.empty() &&
-         !node.stages[s].has_scatter_store && !node.stages[s].has_sequential_self_dep);
+        (sa != nullptr && !sa->rvars.empty() &&
+         !sa->has_scatter_store && !sa->has_sequential_self_dep);
     const bool feeds_contraction_consumer = [&]() {
         if (s != 0 || (!node.is_output && node.consumers.size() != 1)) {
             return false;
@@ -643,8 +667,8 @@ bool check_stage_register_unroll_cap(const FuncGraphInfo &dag,
         return node.stages.size() >= 2 && !node.stages.back().rvars.empty();
     }();
 
-    int base_live_ssa = (s < node.stages.size() && node.stages[s].live_ssa_values > 0) ?
-                            node.stages[s].live_ssa_values :
+    int base_live_ssa = (sa != nullptr && sa->live_ssa_values > 0) ?
+                            sa->live_ssa_values :
                             (tuple_elems + 2);
     if (s == 0 && inlined_loads > 0) {
         base_live_ssa += static_cast<int>((std::min)(inlined_loads, int64_t{4}));
@@ -715,7 +739,8 @@ uint64_t estimate_parallel_trips(const FuncNode &node,
                                  uint64_t tx,
                                  uint64_t ty,
                                  bool is_gpu) {
-    if (spec.stages.empty()) {
+    const StageScheduleSpec *st0 = find_stage_spec(spec, 0);
+    if (st0 == nullptr) {
         return 1ULL;
     }
     const auto var_extents = compute_stage_var_extents(node, spec, 0);
@@ -725,7 +750,7 @@ uint64_t estimate_parallel_trips(const FuncNode &node,
 
     uint64_t trips = 1ULL;
     bool found = false;
-    for (const auto &b : spec.stages[0].bindings) {
+    for (const auto &b : st0->bindings) {
         if (b.annotation != target_ann) {
             continue;
         }

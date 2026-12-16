@@ -386,6 +386,16 @@ void propose_matrix_tile_move(const TacticContext &ctx,
         }
         plan.warps = (ext_x >= static_cast<int64_t>(unit.tile_n) * 2) ? 2 : 1;
         plan.eff_tile_k = unit.tile_k;
+        // Halide's `ExtractWMMAOperations` requires unguarded tile stores: the epilogue's
+        // spatial bounds and the contraction's reduction extent must be compile-time constants
+        // divisible by the tile dimensions so `GuardWithIf` injects no tail predicates.
+        if (!epilogue->root_bounds[0].is_constant || !epilogue->root_bounds[1].is_constant ||
+            !upd_sa.rvars[0].is_constant ||
+            (ext_x % (unit.tile_n * plan.warps)) != 0 ||
+            (epilogue->root_bounds[1].extent_est % unit.tile_m) != 0 ||
+            (ext_k % plan.eff_tile_k) != 0) {
+            return;
+        }
         plan.accum_anchor = "pg_xt";
         plan.desc_suffix = ") MemoryType::Tile cooperative matrix unit";
     } else {
@@ -400,6 +410,13 @@ void propose_matrix_tile_move(const TacticContext &ctx,
         plan.vnni_group = 4 / elem_bytes;
         plan.eff_tile_k = (elem_bytes == 2) ? std::min(unit.tile_k, 32) : unit.tile_k;
         if (ext_k < plan.eff_tile_k || (plan.eff_tile_k % plan.vnni_group) != 0) {
+            return;
+        }
+        if (!epilogue->root_bounds[0].is_constant || !epilogue->root_bounds[1].is_constant ||
+            !upd_sa.rvars[0].is_constant ||
+            (ext_x % unit.tile_n) != 0 ||
+            (epilogue->root_bounds[1].extent_est % unit.tile_m) != 0 ||
+            (ext_k % plan.eff_tile_k) != 0) {
             return;
         }
         plan.accum_anchor = "pg_by";

@@ -144,7 +144,8 @@ bool add_clone_in(ScheduleTree &tree,
                   const std::string &store_var,
                   MemoryType mem_type,
                   int vec_lanes,
-                  bool hoist_storage) {
+                  bool hoist_storage,
+                  uint64_t est_bytes) {
     FuncScheduleSpec *spec = unlocked_spec(tree, dag, func_idx, ScheduleLock::Placement);
     if (spec == nullptr || consumers.empty() || anchor_func.empty() || compute_var.empty()) {
         return false;
@@ -162,6 +163,7 @@ bool add_clone_in(ScheduleTree &tree,
     vn.memory_type = mem_type;
     vn.vec_lanes = std::max(1, vec_lanes);
     vn.hoist_storage = hoist_storage;
+    vn.est_bytes = est_bytes;
     vn.bx = kSplitConeGpuBlockX;
     vn.by = kSplitConeGpuBlockY;
     spec->stagings.push_back(std::move(vn));

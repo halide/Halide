@@ -114,7 +114,7 @@ void propose_scatter_privatization(const TacticContext &ctx,
                         const int p_vl = (std::max)(8, natural_vector_lanes(*pnode, ctx.hw_model.raw_profile));
                         if (add_clone_in(cone_cand, ctx.dag, pnode->topo_index, {node.name},
                                          node.name, row_var, /*store_var=*/{}, MemoryType::Stack,
-                                         p_vl, /*hoist=*/false) &&
+                                         p_vl, /*hoist=*/false, pbytes) &&
                             place_inline(cone_cand, ctx.dag, pnode->topo_index)) {
                             any_cone = true;
                             mutated.insert(pnode->name);

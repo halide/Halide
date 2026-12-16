@@ -335,8 +335,11 @@ std::vector<ScheduleTree> build_canonical_tactical_seeds(const FuncGraphInfo &da
 
     push_seed(baseline);
     ScheduleTree recomp = baseline;
-    inline_cheaper_to_recompute(recomp, dag);
+    if (is_directive_allowed(gtune, ScheduleDirective::ComputeInline)) {
+        inline_cheaper_to_recompute(recomp, dag);
+    }
     push_seed(recomp);
+    const ScheduleTree &tiled_seed_base = recomp;
 
     std::vector<int> root_indices = sg.root_cut_func_indices;
     if (root_indices.empty() && !sg.func_indices.empty()) {
@@ -398,7 +401,7 @@ std::vector<ScheduleTree> build_canonical_tactical_seeds(const FuncGraphInfo &da
             }
         }
         auto make_cpu_root = [&](int tx, int ty, bool perm, int phase_y = 1) {
-            ScheduleTree cand = baseline;
+            ScheduleTree cand = tiled_seed_base;
             CPUCandidateConfig ccfg;
             ccfg.lattice_level = FusionDepth::AllRoot;
             ccfg.tile_x = tx;
@@ -486,7 +489,7 @@ std::vector<ScheduleTree> build_canonical_tactical_seeds(const FuncGraphInfo &da
             if (sh.bx < 8 || sh.bx * sh.by > max_wg) {
                 continue;
             }
-            ScheduleTree cand = baseline;
+            ScheduleTree cand = tiled_seed_base;
             GPUCandidateConfig gcfg;
             gcfg.bx = sh.bx;
             gcfg.by = sh.by;
@@ -540,7 +543,7 @@ std::vector<ScheduleTree> build_canonical_tactical_seeds(const FuncGraphInfo &da
                 tuning.tactics.shared_merge_block_y + tuning.tactics.shared_merge_block_y / 2;
             const int pby = (std::min)(target_by, (std::max)(2, max_wg / pbx));
             if (pbx >= 8 && pbx * pby <= max_wg) {
-                ScheduleTree cand = baseline;
+                ScheduleTree cand = tiled_seed_base;
                 GPUCandidateConfig gcfg;
                 gcfg.bx = pbx;
                 gcfg.by = pby;
@@ -580,7 +583,7 @@ std::vector<ScheduleTree> build_canonical_tactical_seeds(const FuncGraphInfo &da
                 if (rbx * rby > max_wg) {
                     continue;
                 }
-                ScheduleTree cand = baseline;
+                ScheduleTree cand = tiled_seed_base;
                 GPUCandidateConfig gcfg;
                 gcfg.bx = rbx;
                 gcfg.by = rby;
