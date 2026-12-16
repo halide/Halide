@@ -3853,6 +3853,8 @@ optional<ConstantInterval> float_conversion_bounds(Type t, const ConstantInterva
 // else (a division, a float Func, a product that may round, ...).
 // constant_integer_bounds() can't be used directly, as it bounds float nodes
 // with integer arithmetic, e.g. 1.0f / 3.0f as integer division, giving [0, 0].
+ConstantInterval integer_bounds(const Expr &e, const FuncValueBounds &fvb);
+
 optional<ConstantInterval> float_integer_bounds(const Expr &e, const FuncValueBounds &fvb) {
     internal_assert(e.type().is_float());
     if (optional<double> fv = as_const_float(e)) {
@@ -3865,7 +3867,7 @@ optional<ConstantInterval> float_integer_bounds(const Expr &e, const FuncValueBo
     if (const Cast *c = e.as<Cast>()) {
         optional<ConstantInterval> b =
             c->value.type().is_int_or_uint() ?
-                constant_integer_bounds(c->value, Scope<ConstantInterval>::empty_scope(), nullptr, &fvb) :
+                integer_bounds(c->value, fvb) :
                 float_integer_bounds(c->value, fvb);
         return b ? float_conversion_bounds(e.type(), *b) : std::nullopt;
     } else if (const Select *s = e.as<Select>()) {
@@ -3902,6 +3904,26 @@ optional<ConstantInterval> float_integer_bounds(const Expr &e, const FuncValueBo
         return std::nullopt;
     }
     return result;
+}
+
+// constant_integer_bounds() of an integer expression, except that each
+// conversion of a float to an integer is bounded by float_integer_bounds() if
+// the float provably computes an integer, and by the integer type otherwise.
+// constant_integer_bounds() would bound the float operand with integer
+// arithmetic, e.g. int32(float32(-1) / float32(3)) as -1 by integer division,
+// where the conversion truncates -0.33 to 0.
+ConstantInterval integer_bounds(const Expr &e, const FuncValueBounds &fvb) {
+    Scope<ConstantInterval> conversions;
+    Expr hidden = mutate_with(e, [&](auto *self, const Cast *op) -> Expr {
+        if (!op->value.type().is_float()) {
+            return self->visit_base(op);
+        }
+        optional<ConstantInterval> b = float_integer_bounds(op->value, fvb);
+        const string name = unique_name('t');
+        conversions.push(name, b ? cast(op->type, *b) : ConstantInterval::bounds_of_type(op->type));
+        return Variable::make(op->type, name);
+    });
+    return constant_integer_bounds(hidden, conversions, nullptr, &fvb);
 }
 
 // Rewrite a factor-free leaf expression `e` to type `t`
@@ -3956,7 +3978,7 @@ Expr retype_leaf(const Expr &e, Type t, const FuncValueBounds &fvb) {
         if (const Cast *c = folded.as<Cast>()) {
             if (folded.type().is_float() && c->value.type().is_int_or_uint() &&
                 float_exact_integer_bounds(folded.type())
-                    .contains(constant_integer_bounds(c->value, Scope<ConstantInterval>::empty_scope(), nullptr, &fvb))) {
+                    .contains(integer_bounds(c->value, fvb))) {
                 folded = c->value;
             }
         }
@@ -4208,7 +4230,7 @@ std::optional<std::string> change_type_prove_safe(
         if (v.type().is_float()) {
             return float_integer_bounds(v, fvb).value_or(ConstantInterval::everything());
         }
-        return constant_integer_bounds(v, Scope<ConstantInterval>::empty_scope(), nullptr, &fvb);
+        return integer_bounds(v, fvb);
     };
 
     // The initial accumulator value must be representable at the new type. Carry
