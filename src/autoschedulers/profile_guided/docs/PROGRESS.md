@@ -49,33 +49,34 @@ ______________________________________________________________________
 Speedup vs handwritten, full 17-app corpus, 25–30 s budget, generator interface
 facts off. Each column is the most recent full sweep on that platform; the
 columns come from different code revisions and machines, so compare within a
-column.
+column. The Ryzen and RTX columns are `dg/pgas` at `c9e494f6e`, 25 s budget, the
+median over two independent tunings per app (`--tune-repeats 2`).
 
 | App                        | M5 Max CPU | M5 Max Metal | Ryzen 5950X CPU | RTX 3070 Ti CUDA |
 | :------------------------- | ---------: | -----------: | --------------: | ---------------: |
-| `bgu`                      |      1.32x |        1.84x |           1.27x |            1.01x |
-| `bilateral_grid`           |      1.05x |        1.12x |           0.77x |            1.37x |
+| `bgu`                      |      1.32x |        1.84x |           1.30x |            0.99x |
+| `bilateral_grid`           |      1.05x |        1.12x |           0.75x |            1.36x |
 | `camera_pipe`              |      0.91x |        0.35x |           0.65x |              —\* |
-| `compositing`              |      0.94x |        2.73x |           0.94x |            5.02x |
-| `conv_layer`               |      0.99x |        6.03x |           1.37x |            0.75x |
-| `cuda_mat_mul`             |          — |        1.03x |               — |            0.83x |
-| `depthwise_separable_conv` |      0.94x |        9.25x |           1.06x |            0.52x |
-| `harris`                   |      0.95x |        0.93x |           1.78x |            0.76x |
-| `hist`                     |      1.16x |        1.99x |           1.22x |            1.04x |
-| `iir_blur`                 |      1.56x |        7.04x |           1.07x |            1.60x |
-| `interpolate`              |      0.96x |        1.58x |           1.00x |            0.37x |
-| `lens_blur`                |      0.97x |        0.97x |           0.45x |            0.87x |
-| `local_laplacian`          |      0.94x |        1.29x |           1.13x |            0.71x |
-| `max_filter`               |      5.25x |        1.49x |           1.41x |            0.80x |
-| `nl_means`                 |      1.27x |        0.94x |           0.16x |            0.84x |
-| `simple_blur`              |      1.49x |            — |           1.18x |                — |
-| `stencil_chain`            |      1.06x |        1.00x |           0.98x |            0.53x |
-| `unsharp`                  |      1.05x |        1.09x |           0.99x |            0.83x |
-| **GeoMean**                | **1.186x** |   **1.636x** |      **0.926x** |       **0.902x** |
+| `compositing`              |      0.94x |        2.73x |           0.55x |            4.90x |
+| `conv_layer`               |      0.99x |        6.03x |           1.21x |            0.75x |
+| `cuda_mat_mul`             |          — |        1.03x |               — |            0.80x |
+| `depthwise_separable_conv` |      0.94x |        9.25x |           0.98x |            0.27x |
+| `harris`                   |      0.95x |        0.93x |           1.27x |            0.73x |
+| `hist`                     |      1.16x |        1.99x |           1.22x |            1.19x |
+| `iir_blur`                 |      1.56x |        7.04x |           1.10x |            1.54x |
+| `interpolate`              |      0.96x |        1.58x |           1.02x |            0.47x |
+| `lens_blur`                |      0.97x |        0.97x |           0.45x |            0.93x |
+| `local_laplacian`          |      0.94x |        1.29x |           1.06x |            0.72x |
+| `max_filter`               |      5.25x |        1.49x |           1.34x |            0.81x |
+| `nl_means`                 |      1.27x |        0.94x |           1.03x |            0.84x |
+| `simple_blur`              |      1.49x |            — |           1.19x |                — |
+| `stencil_chain`            |      1.06x |        1.00x |           1.04x |            0.43x |
+| `unsharp`                  |      1.05x |        1.09x |           0.98x |            0.87x |
+| **GeoMean**                | **1.186x** |   **1.636x** |      **0.968x** |       **0.873x** |
 
 \*On RTX 3070 Ti CUDA with `interface_facts=off`, handwritten `camera_pipe`
 fails at runtime (`CUDA_ERROR_INVALID_VALUE` in `cuLaunchKernel`), while PGAS
-completes cleanly in `0.706 ms` (**17/17** PGAS completion vs 16/17 manual).
+completes cleanly in `0.722 ms` (**17/17** PGAS completion vs 16/17 manual).
 
 The handwritten `max_filter` CPU schedule is slow on the M5 Max (74.8 ms vs 9.8
 ms for PGAS; GeoMean without it 0.869x), and the handwritten GPU schedules are
@@ -97,10 +98,10 @@ already run at the DRAM roofline.
     1.07x, cost `depthwise_separable_conv` 4%, and left the other CPU apps
     within noise (corpus GeoMean 1.142x). More compile budget alone (90 s) did
     not help.
-  - `stencil_chain` (`0.53x–0.76x`), `interpolate` (`0.37x–0.57x`), and
-    `depthwise_separable_conv` (`0.52x`) CUDA are not budget-limited: at 90 s
-    instead of 25 s they still run 2.4 vs 1.4 ms, 0.95 vs 0.54 ms, and 0.13 vs
-    0.04 ms handwritten, so the grammar lacks their handwritten schedules:
+  - `stencil_chain` (`0.43x`), `interpolate` (`0.37x–0.57x` across tunings), and
+    `depthwise_separable_conv` (`0.20x–0.34x`) CUDA are not budget-limited: at
+    90 s instead of 25 s they still run 2.4 vs 1.4 ms, 0.95 vs 0.54 ms, and 0.13
+    vs 0.04 ms handwritten, so the grammar lacks their handwritten schedules:
     - `depthwise_separable_conv` tiles `{d, x, y}` channel-innermost (16x4x2
       threads, 1x2x2 per thread) and stages the depthwise result through `.in()`
       in shared and `.in().in()` in registers; the 2-D
