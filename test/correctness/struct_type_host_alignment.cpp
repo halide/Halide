@@ -25,6 +25,11 @@ int main(int argc, char **argv) {
                  {Type::Struct({{"tag", UInt(8)}, {"v", Float(32), 31}}), 1},
                  {Type::Struct({{"s", Float(32)}, {"q", Int(8), 60}}), 4}};
     for (const auto &c : cases) {
+        if (c.type.alignment() != c.alignment) {
+            printf("type.alignment() is %d, expected %d\n",
+                   c.type.alignment(), c.alignment);
+            return 1;
+        }
         ImageParam p(c.type, 1);
         if (p.host_alignment() != c.alignment) {
             printf("%s: host_alignment() is %d, expected %d\n",
@@ -36,6 +41,11 @@ int main(int argc, char **argv) {
                    p.name().c_str(), p.device_alignment(), c.alignment);
             return 1;
         }
+    }
+    if (Int(32).alignment() != 4 || Int(32, 8).alignment() != 4 ||
+        Float(16).alignment() != 2 || UInt(8).alignment() != 1) {
+        printf("Unexpected scalar Type::alignment()\n");
+        return 1;
     }
 
     // A 64-byte vector of each record's bytes starting at byte 64 of the

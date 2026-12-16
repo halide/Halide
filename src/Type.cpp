@@ -62,8 +62,7 @@ bool StructTypeInfo::field_is_aligned(int field_index) const {
 int StructTypeInfo::alignment() const {
     int a = 1;
     for (int i = 0; i < (int)fields.size(); i++) {
-        const Type &t = fields[i].type;
-        int f = t.is_struct() ? t.struct_type()->alignment() : t.bytes();
+        int f = fields[i].type.alignment();
         if (offsets[i] % f == 0 && total_bytes % f == 0) {
             a = std::max(a, f);
         }
@@ -77,6 +76,14 @@ int Type::bytes() const {
         return info ? info->total_bytes : 0;
     }
     return (bits() + 7) / 8;
+}
+
+int Type::alignment() const {
+    if (is_struct()) {
+        const StructTypeInfo *info = struct_type();
+        return info ? info->alignment() : 1;
+    }
+    return bytes();
 }
 
 Type Type::Struct(const std::vector<StructField> &fields) {

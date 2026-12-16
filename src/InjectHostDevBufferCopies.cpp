@@ -763,8 +763,7 @@ protected:
             if (p.defined()) {
                 result.insert(p.name());
                 result_storage[p.name()] = p.memory_type();
-                const int default_align = p.type().is_struct() ? p.type().struct_type()->alignment() : p.type().bytes();
-                if (p.is_buffer() && p.device_alignment() != default_align) {
+                if (p.is_buffer() && p.device_alignment() != p.type().alignment()) {
                     result_device_alignment[p.name()] = p.device_alignment();
                 }
             }
