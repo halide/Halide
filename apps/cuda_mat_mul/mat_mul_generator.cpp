@@ -6,9 +6,13 @@ using namespace Halide;
 
 namespace {
 
-void set_alignment_and_bounds(OutputImageParam p, int size) {
-    p.set_device_alignment(16)
-        .dim(0)
+// The Metal runtime can't report the alignment of a device pointer, so the
+// alignment is only promised elsewhere.
+void set_alignment_and_bounds(OutputImageParam p, int size, bool metal) {
+    if (!metal) {
+        p.set_device_alignment(16);
+    }
+    p.dim(0)
         .set_bounds(0, size)
         .dim(1)
         .set_stride(size);
@@ -141,13 +145,16 @@ public:
             return;
         }
 
-        set_alignment_and_bounds(A, size);
-        set_alignment_and_bounds(B, size);
-        set_alignment_and_bounds(out, size);
+        const bool metal = get_target().has_feature(Target::Metal);
+        set_alignment_and_bounds(A, size, metal);
+        set_alignment_and_bounds(B, size, metal);
+        set_alignment_and_bounds(out, size, metal);
 
         out.bound(x, 0, size).bound(y, 0, size);
 
-        if (use_tensor_cores()) {
+        if (metal) {
+            schedule_metal();
+        } else if (use_tensor_cores()) {
             schedule_tensor_cores();
         } else {
             schedule_cuda();
@@ -354,6 +361,76 @@ private:
             .gpu_threads(xw, yw)
             .reorder(to, ti, xw, yw)
             .vectorize(xv);
+    }
+
+    // TFLOP/s on an Apple M5 Max, with halves for operands, against Metal
+    // Performance Shaders (MPSMatrixMultiplication). Each is the best of three
+    // runs with the GPU already busy; from idle, both are slower at 1024.
+    //
+    //                                     1024      2048      4096
+    //     Halide f16 -> f32 (metal_v4)    10.9      39.5      57.6
+    //     MPS    f16 -> f32               10.6      38.6      58.1
+    //
+    //     Halide f16 -> f16 (metal_v4)    11.1      37.5      57.1
+    //     MPS    f16 -> f16               10.2      38.3      58.0
+    //
+    //     Halide f16 -> f32 (metal)                           15.2
+    //
+    // With metal_v4 each simdgroup multiplies 32x32 tiles 32 deep using the
+    // Metal 4 tensor ops, which reach the matrix units. Without it, Metal has
+    // only the 8x8x8 simdgroup_matrix multiply. Either way the operands are
+    // read straight from device memory: the tensor ops do their own staging,
+    // and staging them through threadgroup memory here only slows them down.
+    void schedule_metal() {
+        _halide_user_assert(A.type() == Float(16))
+            << "The Metal schedule multiplies float16 operands, not "
+            << A.type() << ".\n";
+        const bool v4 = get_target().has_feature(Target::MetalV4);
+        const int tile = v4 ? 32 : 8;
+        const int tx = v4 ? 1 : 4, ty = v4 ? 1 : 4;
+        const int wx = 2, wy = 2;
+        const int br = 32;
+        const int block_w = tile * tx * wx;
+        const int block_h = tile * ty * wy;
+
+        Var xi("xi"), yi("yi"), xw("xw"), yw("yw");
+        Var mmx("mmx"), mmy("mmy");
+        RVar ro("ro"), ri("ri"), mmr("mmr");
+
+        out.tile(x, y, xi, yi, block_w, block_h)
+            .tile(xi, yi, xw, yw, xi, yi, tile * tx, tile * ty)
+            .tile(xi, yi, mmx, mmy, tile, tile)
+            .gpu_blocks(x, y)
+            .gpu_threads(xw, yw)
+            .unroll(xi)
+            .unroll(yi)
+            .vectorize(mmx)
+            .vectorize(mmy);
+
+        prod.compute_at(out, x)
+            .store_in(MemoryType::Tile)
+            .tile(x, y, xw, yw, xi, yi, tile * tx, tile * ty)
+            .tile(xi, yi, mmx, mmy, tile, tile)
+            .gpu_threads(xw, yw)
+            .unroll(xi)
+            .unroll(yi)
+            .vectorize(mmx)
+            .vectorize(mmy);
+
+        prod.update()
+            .split(r, ro, ri, br)
+            .split(ri, ri, mmr, tile)
+            .tile(x, y, xw, yw, xi, yi, tile * tx, tile * ty)
+            .tile(xi, yi, mmx, mmy, tile, tile)
+            .reorder(mmr, mmx, mmy, xi, yi, ri, xw, yw, ro)
+            .gpu_threads(xw, yw)
+            .unroll(xi)
+            .unroll(yi)
+            .unroll(ri)
+            .atomic()
+            .vectorize(mmr)
+            .vectorize(mmx)
+            .vectorize(mmy);
     }
 
     Var x{"x"}, y{"y"};

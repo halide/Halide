@@ -225,8 +225,9 @@ bool test(const Params &p) {
 
 // The accumulators can also live outside the loop over warps, which is what
 // lets the reduction loop sit above it, so that the operand panels can be
-// staged into shared memory once per block and reused by every warp.
-bool test_block_level_accumulator(int tile) {
+// staged into shared memory once per block and reused by every warp. The
+// copies into shared memory are vectorized by vector_width.
+bool test_block_level_accumulator(int tile, int vector_width) {
     const int M = 128, N = 128, K = 128;
     const int tiles_x = 2, tiles_y = 2, warps = 2, bk = 32;
     const int block_x = tile * tiles_x * warps, block_y = tile * tiles_y;
@@ -293,7 +294,7 @@ bool test_block_level_accumulator(int tile) {
 
     As.compute_at(prod, ko)
         .store_in(MemoryType::GPUShared)
-        .split(kk, kko, kki, tile / 2)
+        .split(kk, kko, kki, vector_width)
         .fuse(kko, yy, t)
         .split(t, t, ti, 32)
         .split(t, to, tw, warps)
@@ -302,7 +303,7 @@ bool test_block_level_accumulator(int tile) {
         .vectorize(kki);
     Bs.compute_at(prod, ko)
         .store_in(MemoryType::GPUShared)
-        .split(xx, xxo, xxi, tile / 2)
+        .split(xx, xxo, xxi, vector_width)
         .fuse(xxo, kk, t)
         .split(t, t, ti, 32)
         .split(t, to, tw, warps)
@@ -528,8 +529,10 @@ bool test_operand_hoisted_out_of_loop(int tile) {
 int main(int argc, char **argv) {
     Target target = get_jit_target_from_environment();
     // On Metal the same schedules use simdgroup matrices, which are 8x8x8 and
-    // multiply floats or halves.
+    // multiply floats or halves. With metal_v4 they use tensor ops instead,
+    // which support the same shapes as CUDA and many more.
     const bool metal = target.has_feature(Target::Metal);
+    const bool simdgroup = metal && !target.has_feature(Target::MetalV4);
     if (!target.has_feature(Target::CUDA) && !metal) {
         printf("[SKIP] WMMA matrix multiplies require CUDA or Metal.\n");
         return 0;
@@ -628,8 +631,24 @@ int main(int argc, char **argv) {
     // matrices that aren't square.
     params.push_back(make_params([&](Params &p) { p.M = 32; p.N = 128; p.K = 256; }));
 
+    if (metal && !simdgroup) {
+        // The larger tile shapes Metal tensor ops support.
+        auto big = [](Params &p) {
+            p.M = p.N = p.K = 128;
+            p.tile_m = 32;
+            p.tile_n = 64;
+            p.tile_k = 32;
+        };
+        params.push_back(make_params([&](Params &p) { big(p); }));
+        params.push_back(make_params([&](Params &p) { big(p); std::swap(p.tile_m, p.tile_n); p.warps = 2; }));
+        params.push_back(make_params([&](Params &p) { big(p); p.a_transposed = true; p.b_transposed = true; }));
+        params.push_back(make_params([&](Params &p) { big(p); p.tiles_m = 2; p.half_accumulator = true; }));
+        params.push_back(make_params([&](Params &p) { big(p); p.operand = Float(32); p.out_transposed = true; }));
+        params.push_back(make_params([&](Params &p) { big(p); p.stage_in_shared = true; p.init_from_memory = true; }));
+    }
+
     for (Params p : params) {
-        if (metal) {
+        if (simdgroup) {
             if (p.tile_m != p.tile_n) {
                 continue;
             }
@@ -642,18 +661,24 @@ int main(int argc, char **argv) {
     }
 
     auto staged_operands = [&](Type operand, int tile_m, int tile_n) {
-        if (metal) {
+        if (simdgroup) {
             if (tile_m != tile_n) {
                 return true;
             }
             tile_m = tile_n = 8;
+        } else if (metal && tile_m == 16 && tile_n == 16) {
+            // Metal tensor ops with both operands staged need one of M, N, or
+            // K to be 32.
+            tile_m = 32;
         }
         return !supported(operand) ||
-               test_staged_operands(operand, tile_m, tile_n, metal ? 8 : 16);
+               test_staged_operands(operand, tile_m, tile_n, simdgroup ? 8 : 16);
     };
 
-    const int tile = metal ? 8 : 16;
-    if (!test_block_level_accumulator(tile) ||
+    const int tile = simdgroup ? 8 : 16;
+    // Metal vectors are at most four wide.
+    const int vector_width = metal ? 4 : tile / 2;
+    if (!test_block_level_accumulator(tile, vector_width) ||
         !staged_operands(Float(16), 16, 16) ||
         !staged_operands(Float(32), 16, 16) ||
         // Fragments of packed bytes, including one that is a single register.

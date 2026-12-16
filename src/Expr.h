@@ -440,12 +440,15 @@ enum class MemoryType {
     /** Storage for a matrix tile, in whatever form the target's matrix unit
      * keeps one: an AMX tile register on x86, an NVIDIA tensor core
      * fragment striped across the registers of the 32 lanes of a warp, or a
-     * Metal simdgroup_matrix held by the 32 lanes of a SIMD-group. In every
-     * case the layout is not architecturally specified, so the only legal
-     * accesses are the whole-tile ones a matrix unit provides - filling a
-     * tile, loading one from memory, storing one back, and multiplying a pair
-     * of them into a third. Which of those a given tile takes part in, and so
-     * which role it plays in the multiply, follows from how it is used. */
+     * Metal simdgroup_matrix held by the 32 lanes of a SIMD-group. With the
+     * metal_v4 target feature, larger tiles on Metal are instead Metal 4
+     * cooperative tensors, which reach the matrix units of GPUs that have
+     * them. In every case the layout is not architecturally specified, so the
+     * only legal accesses are the whole-tile ones a matrix unit provides -
+     * filling a tile, loading one from memory, storing one back, and
+     * multiplying a pair of them into a third. Which of those a given tile
+     * takes part in, and so which role it plays in the multiply, follows from
+     * how it is used. */
     Tile,
 
     /** GPU shared memory, written by an asynchronous copy instruction that

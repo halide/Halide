@@ -10,6 +10,7 @@
 #include "Debug.h"
 #include "ExtractWMMAOperations.h"
 #include "IROperator.h"
+#include "IRVisitor.h"
 #include "Util.h"
 
 namespace Halide {
@@ -127,7 +128,20 @@ protected:
         std::string get_memory_space(const std::string &);
 
         std::string shared_name;
-        Scope<> tile_allocations;
+        // The fragments held in Tile memory, and whether each is a Metal 4
+        // cooperative tensor rather than a simdgroup_matrix.
+        Scope<bool> tile_allocations;
+
+        bool is_tensor_op_tile(const std::string &name) const {
+            const bool *t = tile_allocations.find(name);
+            return t && *t;
+        }
+        std::string matrix_pointer(const std::string &name, Type t, const Expr &base);
+        std::string element_access_args(const std::string &name, Type t,
+                                        const WMMAMatrixLayout &mem);
+        const Load *tensor_op_matrix(const Call *c, int *rows, int *cols, WMMAMatrixLayout *mem);
+        std::string tensor_op_operand(const Expr &e, bool *transpose);
+        void visit_tensor_op_mma(const std::string &dest, const Call *mma);
 
         const std::string simd_lane_id_name = "_simd_lane_id";
 
@@ -154,10 +168,11 @@ protected:
     std::ostringstream src_stream;
     std::string cur_kernel_name;
     CodeGen_Metal_C metal_c;
+    bool metal_v4 = false;
 };
 
 CodeGen_Metal_Dev::CodeGen_Metal_Dev(const Target &t)
-    : metal_c(src_stream, t) {
+    : metal_c(src_stream, t), metal_v4(t.has_feature(Target::MetalV4)) {
 }
 
 string CodeGen_Metal_Dev::CodeGen_Metal_C::print_type_maybe_storage(Type type, bool storage, AppendSpaceIfNeeded space) {
@@ -343,6 +358,12 @@ void CodeGen_Metal_Dev::CodeGen_Metal_C::visit(const Broadcast *op) {
 }
 
 void CodeGen_Metal_Dev::CodeGen_Metal_C::visit(const Call *op) {
+    if (is_wmma_intrinsic(op)) {
+        internal_assert(!is_metal_tensor_op_shape(*as_const_int(op->args[0]),
+                                                  *as_const_int(op->args[1]),
+                                                  *as_const_int(op->args[2])))
+            << "Metal tensor ops should have been handled at the store: " << Expr(op) << "\n";
+    }
     if (op->is_intrinsic(Call::wmma_mma)) {
         string id_a = print_expr(op->args[5]);
         string id_b = print_expr(op->args[6]);
@@ -531,6 +552,29 @@ void CodeGen_Metal_Dev::CodeGen_Metal_C::visit(const Load *op) {
 }
 
 void CodeGen_Metal_Dev::CodeGen_Metal_C::visit(const Store *op) {
+    if (is_tensor_op_tile(op->name)) {
+        string name = print_name(op->name);
+        const Call *c = op->value.as<Call>();
+        if (is_const_zero(op->value)) {
+            stream << get_indent() << "_halide_ct_zero(" << name << ");\n";
+        } else if (c && c->is_intrinsic(Call::wmma_mma)) {
+            visit_tensor_op_mma(op->name, c);
+        } else {
+            internal_assert(c && is_wmma_intrinsic(c))
+                << "Unexpected store to a Metal cooperative tensor: " << Stmt(op) << "\n";
+            // A fill from memory. The cooperative tensor's elements are spread
+            // over the lanes in a layout only it knows, so each lane loads its
+            // own elements.
+            int rows, cols;
+            WMMAMatrixLayout mem;
+            const Load *matrix = tensor_op_matrix(c, &rows, &cols, &mem);
+            string args = element_access_args(matrix->name, matrix->type.element_of(), mem);
+            stream << get_indent() << "_halide_ct_load(" << name << ", " << args << ");\n";
+        }
+        cache.clear();
+        return;
+    }
+
     if (tile_allocations.contains(op->name)) {
         if (is_const_zero(op->value)) {
             stream << get_indent() << print_name(op->name)
@@ -547,14 +591,23 @@ void CodeGen_Metal_Dev::CodeGen_Metal_C::visit(const Store *op) {
     if (is_wmma_matrix_store(op)) {
         Expr index;
         const Call *to_matrix = peel_store_permutations(op, &index).as<Call>();
+        internal_assert(to_matrix);
+        const int M = *as_const_int(to_matrix->args[0]);
+        const int N = *as_const_int(to_matrix->args[1]);
+        const int K = *as_const_int(to_matrix->args[2]);
         MultiRamp mr;
         WMMAMatrixLayout mem;
-        internal_assert(to_matrix &&
-                        is_multiramp(index, Scope<Expr>::empty_scope(), &mr) &&
-                        wmma_matrix_layout(mr, 8, 8, &mem));
+        internal_assert(is_multiramp(index, Scope<Expr>::empty_scope(), &mr) &&
+                        wmma_matrix_layout(mr, M, N, &mem));
         string id_frag = print_expr(to_matrix->args[3]);
-        string id_base = print_expr(mem.base);
+        if (is_metal_tensor_op_shape(M, N, K)) {
+            string args = element_access_args(op->name, op->value.type().element_of(), mem);
+            stream << get_indent() << "_halide_ct_store(" << id_frag << ", " << args << ");\n";
+            cache.clear();
+            return;
+        }
         string id_stride = print_expr(mem.stride);
+        string id_base = print_expr(mem.base);
         stream << get_indent() << "simdgroup_store(" << id_frag << ", ("
                << get_memory_space(op->name) << " " << print_type(op->value.type().element_of()) << " *)"
                << print_name(op->name) << " + " << id_base << ", " << id_stride
@@ -616,6 +669,92 @@ void CodeGen_Metal_Dev::CodeGen_Metal_C::visit(const Store *op) {
     cache.clear();
 }
 
+string CodeGen_Metal_Dev::CodeGen_Metal_C::matrix_pointer(const string &name, Type t,
+                                                          const Expr &base) {
+    string id_base = print_expr(base);
+    return "((" + get_memory_space(name) + " " + print_type(t) + " *)" +
+           print_name(name) + " + " + id_base + ")";
+}
+
+// The arguments _halide_ct_load and _halide_ct_store take to address a matrix:
+// a pointer to its first element, then the strides of its columns and rows.
+string CodeGen_Metal_Dev::CodeGen_Metal_C::element_access_args(const string &name, Type t,
+                                                               const WMMAMatrixLayout &mem) {
+    string stride = print_expr(mem.stride);
+    return matrix_pointer(name, t, mem.base) + ", " +
+           (mem.row_major ? "1, " + stride : stride + ", 1");
+}
+
+// The matrix in memory a wmma_matrix_to_fragment call reads, its shape, and
+// how it's laid out.
+const Load *CodeGen_Metal_Dev::CodeGen_Metal_C::tensor_op_matrix(const Call *c, int *rows,
+                                                                 int *cols,
+                                                                 WMMAMatrixLayout *mem) {
+    const int M = *as_const_int(c->args[0]);
+    const int N = *as_const_int(c->args[1]);
+    const int K = *as_const_int(c->args[2]);
+    *rows = c->is_intrinsic(Call::wmma_matrix_to_fragment_b) ? K : M;
+    *cols = c->is_intrinsic(Call::wmma_matrix_to_fragment_a) ? K : N;
+    MultiRamp mr;
+    const Load *matrix = is_load_of_multiramp(c->args[wmma_matrix_arg(c)],
+                                              Scope<Expr>::empty_scope(), &mr);
+    internal_assert(matrix && wmma_matrix_layout(mr, *rows, *cols, mem))
+        << "Unexpected matrix operand: " << Expr(c) << "\n";
+    return matrix;
+}
+
+// An operand of a Metal 4 tensor op: either a cooperative tensor it was staged
+// in, or a view of the matrix in memory, which may be transposed.
+string CodeGen_Metal_Dev::CodeGen_Metal_C::tensor_op_operand(const Expr &e, bool *transpose) {
+    *transpose = false;
+    if (const Load *l = e.as<Load>()) {
+        internal_assert(is_tensor_op_tile(l->name));
+        return print_name(l->name);
+    }
+    const Call *c = e.as<Call>();
+    internal_assert(c && is_wmma_intrinsic(c));
+    int rows, cols;
+    WMMAMatrixLayout mem;
+    const Load *matrix = tensor_op_matrix(c, &rows, &cols, &mem);
+    // The innermost dimension of a tensor view must be the dense one. A
+    // column-major matrix is viewed as its transpose.
+    *transpose = !mem.row_major;
+    int d0 = mem.row_major ? cols : rows;
+    int d1 = mem.row_major ? rows : cols;
+    string ptr = matrix_pointer(matrix->name, matrix->type.element_of(), mem.base);
+    string stride = print_expr(mem.stride);
+    string extents = "extents<int32_t, " + std::to_string(d0) + ", " + std::to_string(d1) + ">";
+    string id = unique_name('_');
+    stream << get_indent() << "tensor<" << get_memory_space(matrix->name) << " "
+           << print_type(matrix->type.element_of()) << ", " << extents << ", tensor_inline> "
+           << id << "(" << ptr << ", " << extents << "(), array<int32_t, 2>{1, (int32_t)"
+           << stride << "});\n";
+    return id;
+}
+
+void CodeGen_Metal_Dev::CodeGen_Metal_C::visit_tensor_op_mma(const string &dest, const Call *mma) {
+    int M = *as_const_int(mma->args[0]);
+    int N = *as_const_int(mma->args[1]);
+    int K = *as_const_int(mma->args[2]);
+    const Load *c = mma->args[7].as<Load>();
+    internal_assert(c && c->name == dest)
+        << "A Metal tensor op must accumulate in place: " << Expr(mma) << "\n";
+    user_assert(!(mma->args[5].as<Load>() && mma->args[6].as<Load>()) ||
+                ((M == 16 || M == 32) && (N == 16 || N == 32) && (K == 16 || K == 32) &&
+                 (M == 32 || N == 32 || K == 32)))
+        << "A " << M << "x" << N << "x" << K << " Metal tensor op can't take both of its "
+        << "operands from Tile memory. That requires M, N, and K to each be 16 or 32, "
+        << "and at least one of them to be 32.\n";
+    bool transpose_a, transpose_b;
+    string a = tensor_op_operand(mma->args[5], &transpose_a);
+    string b = tensor_op_operand(mma->args[6], &transpose_b);
+    string op = unique_name('_');
+    stream << get_indent() << "_halide_matmul<" << M << ", " << N << ", " << K << ", "
+           << (transpose_a ? "true" : "false") << ", " << (transpose_b ? "true" : "false")
+           << "> " << op << ";\n"
+           << get_indent() << op << ".run(" << a << ", " << b << ", " << print_name(dest) << ");\n";
+}
+
 void CodeGen_Metal_Dev::CodeGen_Metal_C::visit(const Select *op) {
     ostringstream rhs;
     string true_val = print_expr(op->true_value);
@@ -636,9 +775,63 @@ void CodeGen_Metal_Dev::CodeGen_Metal_C::visit(const Allocate *op) {
         op->body.accept(this);
     } else if (op->memory_type == MemoryType::Tile) {
         open_scope();
-        stream << get_indent() << "simdgroup_matrix<" << print_type(op->type) << ", 8, 8> "
-               << print_name(op->name) << ";\n";
-        tile_allocations.push(op->name);
+        // Find a matrix multiply this fragment takes part in, to find its role
+        // and shape.
+        const Call *mma = nullptr;
+        bool is_acc = false, is_a = false, mixed_accumulators = false;
+        visit_with(
+            op->body,
+            [&](auto *self, const Store *s) {
+                const Call *c = s->value.as<Call>();
+                if (!mma && s->name == op->name && c && c->is_intrinsic(Call::wmma_mma)) {
+                    mma = c;
+                    is_acc = true;
+                }
+                self->visit_base(s);
+            },
+            [&](auto *self, const Call *c) {
+                if (c->is_intrinsic(Call::wmma_mma)) {
+                    for (int i : {5, 6}) {
+                        const Load *l = c->args[i].as<Load>();
+                        if (l && l->name == op->name) {
+                            if (!mma) {
+                                mma = c;
+                                is_a = i == 5;
+                            } else if (!is_acc && c->type != mma->type) {
+                                mixed_accumulators = true;
+                            }
+                        }
+                    }
+                }
+                self->visit_base(c);
+            });
+        internal_assert(mma) << "No matrix multiply uses the fragment " << op->name << "\n";
+        int M = *as_const_int(mma->args[0]);
+        int N = *as_const_int(mma->args[1]);
+        int K = *as_const_int(mma->args[2]);
+        bool tensor_op = is_metal_tensor_op_shape(M, N, K);
+        // A Metal 4 cooperative tensor's type includes the type of the
+        // accumulator it multiplies into.
+        user_assert(!(tensor_op && mixed_accumulators))
+            << "The tile " << op->name << " is multiplied into accumulators of "
+            << "different types, which Metal tensor ops can't do. Stage it "
+            << "through memory instead.\n";
+        if (tensor_op) {
+            string ta = print_type(mma->args[5].type().element_of());
+            string tb = print_type(mma->args[6].type().element_of());
+            string tc = print_type(mma->type.element_of());
+            stream << get_indent() << "auto " << print_name(op->name) << " = _halide_matmul<"
+                   << M << ", " << N << ", " << K << ", false, false>()."
+                   << (is_acc ? "get_destination_cooperative_tensor<_halide_dtensor<" + ta +
+                                    ">, _halide_dtensor<" + tb + ">, " :
+                       is_a   ? "get_left_input_cooperative_tensor<" + ta + ", " + tb + ", " :
+                                "get_right_input_cooperative_tensor<" + ta + ", " + tb + ", ")
+                   << tc << ">();\n";
+        } else {
+            stream << get_indent() << "simdgroup_matrix<" << print_type(op->type) << ", 8, 8> "
+                   << print_name(op->name) << ";\n";
+        }
+        tile_allocations.push(op->name, tensor_op);
         op->body.accept(this);
         close_scope("tile alloc " + print_name(op->name));
     } else {
@@ -982,6 +1175,51 @@ void CodeGen_Metal_Dev::init_module() {
                << "}\n";  // close namespace
 
     src_stream << "#define halide_maybe_unused(x) (void)(x)\n";
+
+    if (metal_v4) {
+        // Helpers for the Metal 4 tensor ops used for matrix multiplies of
+        // Tile memory. A cooperative tensor's elements are spread across the
+        // lanes of a SIMD-group in an unspecified layout, so element-wise
+        // access goes through its multidimensional index, which is (column,
+        // row).
+        src_stream << "#if __METAL_VERSION__ < 400\n"
+                   << "#error \"The metal_v4 target feature requires Metal Shading Language 4.0\"\n"
+                   << "#endif\n"
+                   << "#include <metal_tensor>\n"
+                   << "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n"
+                   << "namespace {\n"
+                   << "template<int M, int N, int K, bool TA, bool TB>\n"
+                   << "using _halide_matmul = mpp::tensor_ops::matmul2d<mpp::tensor_ops::matmul2d_descriptor("
+                   << "M, N, K, TA, TB, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate), "
+                   << "execution_simdgroup>;\n"
+                   << "template<typename T>\n"
+                   << "using _halide_dtensor = tensor<device T, dextents<int32_t, 2>>;\n"
+                   << "template<typename C>\n"
+                   << "void _halide_ct_zero(thread C &c) {\n"
+                   << "  for (ushort i = 0; i < c.get_capacity(); i++) {\n"
+                   << "    if (c.is_valid_element(i)) c[i] = 0;\n"
+                   << "  }\n"
+                   << "}\n"
+                   << "template<typename C, typename P>\n"
+                   << "void _halide_ct_load(thread C &c, P p, int s0, int s1) {\n"
+                   << "  for (ushort i = 0; i < c.get_capacity(); i++) {\n"
+                   << "    if (c.is_valid_element(i)) {\n"
+                   << "      auto idx = c.get_multidimensional_index(i);\n"
+                   << "      c[i] = p[idx[0] * s0 + idx[1] * s1];\n"
+                   << "    }\n"
+                   << "  }\n"
+                   << "}\n"
+                   << "template<typename C, typename P>\n"
+                   << "void _halide_ct_store(thread C &c, P p, int s0, int s1) {\n"
+                   << "  for (ushort i = 0; i < c.get_capacity(); i++) {\n"
+                   << "    if (c.is_valid_element(i)) {\n"
+                   << "      auto idx = c.get_multidimensional_index(i);\n"
+                   << "      p[idx[0] * s0 + idx[1] * s1] = c[i];\n"
+                   << "    }\n"
+                   << "  }\n"
+                   << "}\n"
+                   << "}\n";
+    }
 
     src_stream << "\n";
 
