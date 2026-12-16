@@ -23,6 +23,7 @@ tests(
     associativity.cpp
     async_device_copy.cpp
     async_require_fail.cpp
+    atomics_cas_loop.cpp
     atomics_gpu_8_bit.cpp
     atomics_gpu_mutex.cpp
     atomics_self_reference.cpp
@@ -267,8 +268,8 @@ tests(
     gpu_many_kernels.cpp
     gpu_max_registers.cpp
     gpu_metal_completion_handler_error_check.cpp
-    gpu_min_resident_blocks.cpp
     gpu_metal_large_scalar_args.cpp
+    gpu_min_resident_blocks.cpp
     gpu_mixed_dimensionality.cpp
     gpu_mixed_shared_mem_types.cpp
     gpu_multi_kernel.cpp
