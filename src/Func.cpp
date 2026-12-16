@@ -3779,153 +3779,6 @@ bool is_self_reference(const Expr &e, const string &fname) {
     return false;
 }
 
-// The largest (and, by symmetry, most negative) integer exactly representable
-// in floating-point type `t`: 2^(significant bits), where significant bits
-// counts the mantissa plus its implicit leading one. Bounding a reduction by
-// this range instead of `t`'s full dynamic range ensures an integer
-// accumulation retyped to `t` is exact, not merely finite.
-ConstantInterval float_exact_integer_bounds(Type t) {
-    int significant_bits;
-    if (t.is_bfloat()) {
-        internal_assert(t.bits() == 16) << "Unhandled bfloat width in change_type()\n";
-        significant_bits = 8;  // 7 explicit mantissa bits + 1 implicit
-    } else {
-        switch (t.bits()) {
-        case 16:
-            significant_bits = 11;
-            break;
-        case 32:
-            significant_bits = 24;
-            break;
-        case 64:
-            significant_bits = 53;
-            break;
-        default:
-            internal_error << "Unhandled float width in change_type()\n";
-            significant_bits = 0;
-        }
-    }
-    const int64_t bound = (int64_t)1 << significant_bits;
-    return ConstantInterval(-bound, bound);
-}
-
-// The value of a float constant as an int64, if it is exactly one: finite,
-// integral, and within [-2^63, 2^63). (double)INT64_MAX rounds to 2^63, so the
-// upper bound is exclusive.
-optional<int64_t> float_as_exact_int64(double x) {
-    if (std::isfinite(x) && x >= -0x1p63 && x < 0x1p63 && std::floor(x) == x) {
-        return (int64_t)x;
-    }
-    return std::nullopt;
-}
-
-// Bounds of the conversion to float type `t` of an integer in `in`. Within
-// t's exactly representable integers, the conversion is exact. Otherwise it
-// may round, but rounding is monotone and fixes representable endpoints, so
-// `in` still bounds the result if both endpoints convert exactly. Unlike
-// Type::can_represent(), which is endpoint-based too, this doesn't round-trip
-// an endpoint through an out-of-range float-to-int conversion (e.g. 2^63 - 1
-// rounds to 2^63 in a float64).
-optional<ConstantInterval> float_conversion_bounds(Type t, const ConstantInterval &in) {
-    if (float_exact_integer_bounds(t).contains(in)) {
-        return in;
-    }
-    auto converts_exactly = [&](int64_t x) {
-        double d = t.is_bfloat()  ? (double)(float)bfloat16_t((float)x) :
-                   t.bits() == 16 ? (double)(float)float16_t((float)x) :
-                   t.bits() == 32 ? (double)(float)x :
-                                    (double)x;
-        return float_as_exact_int64(d) == x;
-    };
-    if (in.is_bounded() && converts_exactly(in.min) && converts_exactly(in.max)) {
-        return in;
-    }
-    return std::nullopt;
-}
-
-// Integer bounds of a float expression that provably computes an integer
-// exactly: one built from integral constants and promotions of integers by
-// +, -, *, min, max, and select, where every sum, difference, and product lies
-// within the float type's exactly representable integers (e.g. 2^24 for
-// float32), so the float arithmetic doesn't round. (A promotion may round, but
-// an integer retype keeps it as a conversion, bounded by
-// float_conversion_bounds().) Returns nullopt for anything
-// else (a division, a float Func, a product that may round, ...).
-// constant_integer_bounds() can't be used directly, as it bounds float nodes
-// with integer arithmetic, e.g. 1.0f / 3.0f as integer division, giving [0, 0].
-ConstantInterval integer_bounds(const Expr &e, const FuncValueBounds &fvb);
-
-optional<ConstantInterval> float_integer_bounds(const Expr &e, const FuncValueBounds &fvb) {
-    internal_assert(e.type().is_float());
-    if (optional<double> fv = as_const_float(e)) {
-        if (optional<int64_t> i = float_as_exact_int64(*fv)) {
-            return ConstantInterval::single_point(*i);
-        }
-        return std::nullopt;
-    }
-    optional<ConstantInterval> result;
-    if (const Cast *c = e.as<Cast>()) {
-        optional<ConstantInterval> b =
-            c->value.type().is_int_or_uint() ?
-                integer_bounds(c->value, fvb) :
-                float_integer_bounds(c->value, fvb);
-        return b ? float_conversion_bounds(e.type(), *b) : std::nullopt;
-    } else if (const Select *s = e.as<Select>()) {
-        optional<ConstantInterval> a = float_integer_bounds(s->true_value, fvb);
-        optional<ConstantInterval> b = float_integer_bounds(s->false_value, fvb);
-        if (!a || !b) {
-            return std::nullopt;
-        }
-        return ConstantInterval::make_union(*a, *b);
-    } else if (optional<pair<Expr, Expr>> operands = as_binary_operands(e)) {
-        optional<ConstantInterval> a = float_integer_bounds(operands->first, fvb);
-        optional<ConstantInterval> b = float_integer_bounds(operands->second, fvb);
-        if (a && b) {
-            switch (e.node_type()) {
-            case IRNodeType::Add:
-                result = *a + *b;
-                break;
-            case IRNodeType::Sub:
-                result = *a - *b;
-                break;
-            case IRNodeType::Mul:
-                result = *a * *b;
-                break;
-            case IRNodeType::Min:
-                return min(*a, *b);
-            case IRNodeType::Max:
-                return max(*a, *b);
-            default:
-                break;
-            }
-        }
-    }
-    if (result && !float_exact_integer_bounds(e.type()).contains(*result)) {
-        return std::nullopt;
-    }
-    return result;
-}
-
-// constant_integer_bounds() of an integer expression, except that each
-// conversion of a float to an integer is bounded by float_integer_bounds() if
-// the float provably computes an integer, and by the integer type otherwise.
-// constant_integer_bounds() would bound the float operand with integer
-// arithmetic, e.g. int32(float32(-1) / float32(3)) as -1 by integer division,
-// where the conversion truncates -0.33 to 0.
-ConstantInterval integer_bounds(const Expr &e, const FuncValueBounds &fvb) {
-    Scope<ConstantInterval> conversions;
-    Expr hidden = mutate_with(e, [&](auto *self, const Cast *op) -> Expr {
-        if (!op->value.type().is_float()) {
-            return self->visit_base(op);
-        }
-        optional<ConstantInterval> b = float_integer_bounds(op->value, fvb);
-        const string name = unique_name('t');
-        conversions.push(name, b ? cast(op->type, *b) : ConstantInterval::bounds_of_type(op->type));
-        return Variable::make(op->type, name);
-    });
-    return constant_integer_bounds(hidden, conversions, nullptr, &fvb);
-}
-
 // Rewrite a factor-free leaf expression `e` to type `t`
 Expr retype_leaf(const Expr &e, Type t, const FuncValueBounds &fvb) {
     if (e.type() == t) {
@@ -3933,11 +3786,12 @@ Expr retype_leaf(const Expr &e, Type t, const FuncValueBounds &fvb) {
     }
 
     // An integer retype of a float term is exact only if the term computes an
-    // integer exactly. lossless_cast() below bounds float nodes with integer
-    // arithmetic, and the fold below replaces a float op with a conversion of
-    // its exact result, so neither may see any other term. Truncate it with a
+    // integer exactly (which constant_integer_bounds() proves iff its result is
+    // bounded). The fold below replaces a float op with a conversion of its
+    // exact result, so it must not see any other term. Truncate it with a
     // single cast instead, which change_type_prove_safe() then rejects.
-    if (t.is_int_or_uint() && e.type().is_float() && !as_const_float(e) && !float_integer_bounds(e, fvb)) {
+    if (t.is_int_or_uint() && e.type().is_float() && !as_const_float(e) &&
+        !constant_integer_bounds(e, Scope<ConstantInterval>::empty_scope(), nullptr, &fvb).is_bounded()) {
         return Cast::make(t, e);
     }
 
@@ -3977,8 +3831,8 @@ Expr retype_leaf(const Expr &e, Type t, const FuncValueBounds &fvb) {
     if (t.is_int_or_uint()) {
         if (const Cast *c = folded.as<Cast>()) {
             if (folded.type().is_float() && c->value.type().is_int_or_uint() &&
-                float_exact_integer_bounds(folded.type())
-                    .contains(integer_bounds(c->value, fvb))) {
+                folded.type().can_represent(
+                    constant_integer_bounds(c->value, Scope<ConstantInterval>::empty_scope(), nullptr, &fvb))) {
                 folded = c->value;
             }
         }
@@ -4220,17 +4074,7 @@ std::optional<std::string> change_type_prove_safe(
         if (const Cast *c = v.as<Cast>()) {
             v = c->value;
         }
-        // retype_leaf() may have folded a leaf directly into a float constant
-        // (e.g. a literal seed retyped to a float target) or left a float
-        // expression under the cast. constant_integer_bounds() bounds float
-        // nodes with integer arithmetic (a quotient as integer division), so
-        // bound these only if they are provably integer-valued. Anything else
-        // (non-integral, infinite, NaN, or outside Int(64)) is unbounded, so
-        // the proof rejects it.
-        if (v.type().is_float()) {
-            return float_integer_bounds(v, fvb).value_or(ConstantInterval::everything());
-        }
-        return integer_bounds(v, fvb);
+        return constant_integer_bounds(v, Scope<ConstantInterval>::empty_scope(), nullptr, &fvb);
     };
 
     // The initial accumulator value must be representable at the new type. Carry

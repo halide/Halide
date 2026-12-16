@@ -1,6 +1,7 @@
 #include "ConstantBounds.h"
 #include "IR.h"
 #include <cfloat>
+#include <cmath>
 #include <map>
 #include <mutex>
 #include <sstream>
@@ -23,6 +24,16 @@ int64_t max_int(int bits) {
 
 int64_t min_int(int bits) {
     return -max_int(bits) - 1;
+}
+
+bool float_round_trips_int64(double d, int64_t x) {
+    // (double)INT64_MAX rounds to 2^63, so the upper bound is exclusive.
+    return std::isfinite(d) && d >= -0x1p63 && d < 0x1p63 && (int64_t)d == x;
+}
+
+bool float_round_trips_uint64(double d, uint64_t x) {
+    // (double)UINT64_MAX rounds to 2^64, so the upper bound is exclusive.
+    return std::isfinite(d) && d >= 0.0 && d < 0x1p64 && (uint64_t)d == x;
 }
 
 }  // namespace
@@ -243,7 +254,20 @@ bool Type::can_represent(Type other) const {
 }
 
 bool Type::can_represent(const Internal::ConstantInterval &in) const {
-    return in.is_bounded() && can_represent(in.min) && can_represent(in.max);
+    if (!in.is_bounded()) {
+        return false;
+    }
+    if (is_float()) {
+        if (in.is_single_point()) {
+            return can_represent(in.min);
+        }
+        if ((is_bfloat() && bits() == 16) ||
+            (!is_bfloat() && (bits() == 16 || bits() == 32 || bits() == 64))) {
+            return Internal::float_exact_integer_bounds(*this).contains(in);
+        }
+        return false;
+    }
+    return can_represent(in.min) && can_represent(in.max);
 }
 
 bool Type::can_represent(int64_t x) const {
@@ -258,18 +282,18 @@ bool Type::can_represent(int64_t x) const {
             // if the value was preserved. This round-tripping must be
             // done via float in both directions, which gives us the
             // following ridiculous chain of casts:
-            return (int64_t)(float)(bfloat16_t)(float)x == x;
+            return float_round_trips_int64((double)(float)(bfloat16_t)(float)x, x);
         default:
             return false;
         }
     } else if (is_float()) {
         switch (bits()) {
         case 16:
-            return (int64_t)(float)(float16_t)(float)x == x;
+            return float_round_trips_int64((double)(float)(float16_t)(float)x, x);
         case 32:
-            return (int64_t)(float)x == x;
+            return float_round_trips_int64((double)(float)x, x);
         case 64:
-            return (int64_t)(double)x == x;
+            return float_round_trips_int64((double)x, x);
         default:
             return false;
         }
@@ -286,18 +310,18 @@ bool Type::can_represent(uint64_t x) const {
     } else if (is_bfloat()) {
         switch (bits()) {
         case 16:
-            return (uint64_t)(float)(bfloat16_t)(float)x == x;
+            return float_round_trips_uint64((double)(float)(bfloat16_t)(float)x, x);
         default:
             return false;
         }
     } else if (is_float()) {
         switch (bits()) {
         case 16:
-            return (uint64_t)(float)(float16_t)(float)x == x;
+            return float_round_trips_uint64((double)(float)(float16_t)(float)x, x);
         case 32:
-            return (uint64_t)(float)x == x;
+            return float_round_trips_uint64((double)(float)x, x);
         case 64:
-            return (uint64_t)(double)x == x;
+            return float_round_trips_uint64((double)x, x);
         default:
             return false;
         }

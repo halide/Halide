@@ -103,6 +103,11 @@ int main(int argc, char **argv) {
     e = make_reduce(UInt(8), VectorReduce::Max);
     found_error |= check_lossless_cast(Bool(), e, make_reduce(Bool(), VectorReduce::Or));
 
+    // A float division is not guaranteed to be an integer, so lossless_cast to
+    // an integer type must reject it.
+    e = cast(Float(32), var_u8) / cast(Float(32), 3);
+    found_error |= check_lossless_cast(Int(32), e, Expr());
+
     // Runtime test: verify that lossless_cast of a widening_sub expression
     // evaluates correctly when vectorized. This is a regression test for a bug
     // in lossless_negate where it incorrectly negated through an unsigned-to-signed

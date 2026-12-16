@@ -243,7 +243,15 @@ bool operator<(int64_t a, const ConstantInterval &b) {
 }
 
 void ConstantInterval::cast_to(const Type &t) {
-    if (!t.can_represent(*this)) {
+    // For floating-point types, rounding an integer in [min, max] is monotone
+    // and fixes representable endpoints, and every finite IEEE float outside
+    // [-2^p, 2^p] is still an exact integer. Thus [min, max] remains a sound
+    // integer bound whenever both endpoints are representable in t, even if
+    // intermediate integers round.
+    const bool fits = t.is_float() ?
+                          (is_bounded() && t.can_represent(min) && t.can_represent(max)) :
+                          t.can_represent(*this);
+    if (!fits) {
         // We have potential overflow or underflow, return the entire bounds of
         // the type.
         ConstantInterval type_bounds;
