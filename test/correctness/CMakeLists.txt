@@ -294,6 +294,7 @@ tests(
     gpu_texture.cpp
     gpu_thread_barrier.cpp
     gpu_thread_extent_under_outer_split.cpp
+    gpu_tile_with_amx_host.cpp
     gpu_transpose.cpp
     gpu_vectorize.cpp
     gpu_vectorize_3_lanes.cpp
