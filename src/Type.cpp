@@ -263,7 +263,20 @@ bool Type::can_represent(Type other) const {
 }
 
 bool Type::can_represent(const Internal::ConstantInterval &in) const {
-    return in.is_bounded() && can_represent(in.min) && can_represent(in.max);
+    if (!in.is_bounded()) {
+        return false;
+    }
+    if (is_float()) {
+        if (in.is_single_point()) {
+            return can_represent(in.min);
+        }
+        if ((is_bfloat() && bits() == 16) ||
+            (!is_bfloat() && (bits() == 16 || bits() == 32 || bits() == 64))) {
+            return Internal::float_exact_integer_bounds(*this).contains(in);
+        }
+        return false;
+    }
+    return can_represent(in.min) && can_represent(in.max);
 }
 
 bool Type::can_represent(int64_t x) const {
@@ -299,24 +312,24 @@ bool Type::can_represent(uint64_t x) const {
         return x <= (uint64_t)(max_int(bits()));
     } else if (is_uint()) {
         return x <= max_uint(bits());
-    } else if (is_bfloat()) {
-        switch (bits()) {
-        case 16:
-            return (uint64_t)(float)(bfloat16_t)(float)x == x;
-        default:
-            return false;
-        }
     } else if (is_float()) {
-        switch (bits()) {
-        case 16:
-            return (uint64_t)(float)(float16_t)(float)x == x;
-        case 32:
-            return (uint64_t)(float)x == x;
-        case 64:
-            return (uint64_t)(double)x == x;
-        default:
+        // Round-trip from uint64_t to the float type and back to see if the
+        // value was preserved. Conversions to and from the 16-bit types must
+        // go via float.
+        double y;
+        if (is_bfloat() && bits() == 16) {
+            y = (float)(bfloat16_t)(float)x;
+        } else if (bits() == 16) {
+            y = (float)(float16_t)(float)x;
+        } else if (bits() == 32) {
+            y = (float)x;
+        } else if (bits() == 64) {
+            y = (double)x;
+        } else {
             return false;
         }
+        // Converting an out-of-range y back to uint64_t is UB
+        return y >= 0.0 && y < 0x1p64 && (uint64_t)y == x;
     } else {
         return false;
     }

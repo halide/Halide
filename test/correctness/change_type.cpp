@@ -652,14 +652,12 @@ int change_type_float_term_rounding_rejected_test() {
     return 0;
 }
 
-// Type::can_represent(ConstantInterval) checks only an interval's endpoints.
-// That is not a test of exactness for a float type: [0, 2^25] passes for
-// Float(32), whose odd integers past 2^24 round. A float target is therefore
-// checked against its exactly representable integers instead, and only bounds
-// use endpoints, which is sound since rounding is monotone. But the endpoint
-// check itself round-trips through an out-of-range conversion at 2^63 - 1,
-// which rounds to 2^63 in a float64, so a full-range Int(64) promotion was
-// bounded as if it fit in Int(64).
+// Float exactness requires every integer in the range to be representable
+// (not just the endpoints: [0, 2^25] has representable Float(32) endpoints
+// while odd integers past 2^24 round). A float target therefore rejects
+// [0, 2^25], whereas integer bounds on a float promotion remain sound when
+// both endpoints convert exactly (and must reject full-range Int(64) because
+// 2^63 - 1 rounds to 2^63 in float64).
 int change_type_float_promotion_bounds_test() {
 #if HALIDE_WITH_EXCEPTIONS
     if (!Halide::exceptions_enabled()) {
