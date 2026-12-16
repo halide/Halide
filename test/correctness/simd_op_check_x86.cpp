@@ -44,6 +44,7 @@ public:
             check_sse_and_avx();
             check_streaming_accesses();
             check_table_lookups();
+            check_sign_tables();
         }
     }
 
@@ -88,6 +89,41 @@ public:
                 internal.compute_root();
                 check(op, w, internal(i32(idx)));
             }
+        }
+    }
+
+    void check_sign_tables() {
+        // x86 has no byte multiply, but one by a sign (e.g. from a precomputed
+        // table, whose contents bound it) is psignb.
+        if (!use_ssse3) {
+            return;
+        }
+        Buffer<int8_t> signs(16);
+        for (int i = 0; i < 16; i++) {
+            signs(i) = (int8_t)(i % 3 - 1);
+        }
+        Func sign{"sign"}, staged{"staged"};
+        sign(x) = signs(x);
+        sign.precompute();
+        staged(x) = sign(x) + i8(0);
+        staged.compute_root();
+        const char *op = use_avx2 ? "vpsignb*ymm" : "psignb";
+        check(op, 32, in_i8(x) * sign(x % 16));
+        check(op, 32, in_i8(x) * sign(in_u8(x) % 16));
+        check(op, 32, staged(x % 16) * in_i8(x));
+        if (target.has_feature(Target::AVX512_Zen4)) {
+            // A byte times a sign is never -128: the dot of it and another
+            // is one of |the other| and it with the other's sign.
+            RDom r(0, 4);
+            Expr signed_byte = i8(in_u8(4 * x + r + 32) / 2) * sign((4 * x + r) % 16);
+            check("vpabsb*ymm", 8, sum(i32(in_i8(4 * x + r)) * signed_byte));
+        }
+        if (target.has_feature(Target::AVX512_Skylake)) {
+            // A byte's bit at a constant position per lane (sign bits, 8 a
+            // byte), times a byte: a test of the bit, then a blend.
+            Expr bit = i8((in_u8(x / 8) >> u8(x % 8)) % 2);
+            check("vptest*b*ymm", 32, in_i8(x) * (1 - bit * 2));
+            check("vptest*b*ymm", 32, in_i8(x) * bit);
         }
     }
 
@@ -184,6 +220,11 @@ public:
             check("pmulhuw", 4 * w, u16((u32(u16_1) * u32(u8_2)) >> 13));
             check("pmulhw", 4 * w, i16((i32(i16_1) * i32(i16_2)) >> 17));
             check("pmulhuw", 4 * w, u16((u32(u16_1) * u32(u16_2)) >> 18));
+
+            // x86 has no 8-bit multiply; the high halves of 8-bit products
+            // are taken with pmulhuw on the even and odd bytes in place.
+            check("pmulhuw", 16 * w, u8((u16(u8_1) * u16(u8_2)) >> 8));
+            check("pmulhuw", 16 * w, i8((u16(u8_1) * 3) >> 9));
 
             if (w > 1) {  // LLVM does a lousy job at the comparisons for 64-bit types
                 check("pcmp*b", 8 * w, select(u8_1 == u8_2, u8(1), u8(2)));
@@ -431,6 +472,16 @@ public:
             check(check_pmaddwd, 2 * w, i32(i16_1) * i32(i16_2));
         }
 
+        if (use_avx2 && !use_avx512) {
+            // A dot product of three 8-bit factors, one uniform over pairs
+            // of lanes (a scale per group): pmaddubsw of the other two,
+            // then pmaddwd by the scale (not a byte multiply by it first)
+            RDom r4(0, 4);
+            for (const char *op : {"vpmaddubsw", "vpmaddwd"}) {
+                check(op, 8, sum(i32(in_u8(4 * x + r4) % 4) * i32(in_i8(4 * x + r4 + 32)) * i32(in_u8(x + 64) % 16)));
+            }
+        }
+
         // llvm doesn't distinguish between signed and unsigned multiplies
         // check("pmuldq", 4, i64(i32_1) * i64(i32_2));
 
@@ -595,6 +646,11 @@ public:
                 check("vcvtps2ph", 8, cast(Float(16), f32_1));
                 check("vcvtph2ps", 8, cast(Float(32), f16_1));
             }
+            if (target.has_feature(Target::AVX512_SapphireRapids)) {
+                // AVX512-FP16's scalar load zeroes the upper lanes (F16C's
+                // vpinsrw merges into a live register)
+                check("vcvtsh2ss", 1, cast(Float(32), f16_1));
+            }
 
             check(use_avx512 ? "vpaddq*zmm" : "vpaddq*ymm", 8, i64_1 + i64_2);
             check(use_avx512 ? "vpsubq*zmm" : "vpsubq*ymm", 8, i64_1 - i64_2);
@@ -728,6 +784,10 @@ public:
                 check("vdpbf16ps*xmm", 4, sum(f32(in_bf16(2 * x + r)) * in_bf16(2 * x + r + 32)));
                 check("vpdpwssd*ymm", 8, sum(i32(in_i16(2 * x + r)) * in_i16(2 * x + r + 32)));
                 check("vpdpwssd*xmm", 4, sum(i32(in_i16(2 * x + r)) * in_i16(2 * x + r + 32)));
+                // bf16 operands as their bits, widened by shifting them to
+                // float32's top
+                auto bf16_bits = [](const Expr &u) { return reinterpret<float>(u32(u) << 16); };
+                check("vdpbf16ps*zmm", 16, sum(bf16_bits(in_u16(2 * x + r)) * bf16_bits(in_u16(2 * x + r + 32))));
             }
             {
                 // 8 bit, 4 element dot product
@@ -738,6 +798,16 @@ public:
                 check("vpdpbusd*ymm", 8, sum(i32(in_i8(4 * x + r)) * in_u8(4 * x + r + 32)));
                 check("vpdpbusd*xmm", 4, sum(i32(in_u8(4 * x + r)) * in_i8(4 * x + r + 32)));
                 check("vpdpbusd*xmm", 4, sum(i32(in_i8(4 * x + r)) * in_u8(4 * x + r + 32)));
+                // signed by signed: biased to unsigned, or as unsigned when
+                // known non-negative
+                check("vpdpbusd*zmm", 16, sum(i32(in_i8(4 * x + r)) * in_i8(4 * x + r + 32)));
+                check("vpdpbusd*ymm", 8, sum(i32(in_i8(4 * x + r)) * in_i8(4 * x + r + 32)));
+                check("vpdpbusd*xmm", 4, sum(i32(in_i8(4 * x + r)) * in_i8(4 * x + r + 32)));
+                check("vpdpbusd*ymm", 8, sum(i32(in_i8(4 * x + r)) * i8(in_u8(4 * x + r + 32) / 2)));
+                // With an operand known not to be -128: |a| by b with a's sign
+                check("vpsignb*ymm", 8, sum(i32(in_i8(4 * x + r)) * (in_i8(4 * x + r + 32) / 2)));
+                check("vpabsb*ymm", 8, sum(i32(in_i8(4 * x + r)) * (in_i8(4 * x + r + 32) / 2)));
+                check("vpabsb*zmm", 16, sum(i32(in_i8(4 * x + r)) * (in_i8(4 * x + r + 32) / 2)));
             }
             {
                 // 16 bit, 2 element saturaing dot product

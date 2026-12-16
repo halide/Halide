@@ -221,12 +221,22 @@ void define_func(py::module_ &m) {
             .def("bound_storage", &Func::bound_storage)
             .def("memoize", &Func::memoize, py::arg("eviction_key") = EvictionKey())
             .def("precompute", &Func::precompute)
+            .def("is_precomputed", &Func::is_precomputed)
             .def("compute_inline", &Func::compute_inline)
             .def("eager_inline", (Func & (Func::*)(const std::vector<Func> &)) & Func::eager_inline, py::arg("fs"))
             .def("eager_inline", [](Func &func, const py::args &args) -> Func & {
                 return func.eager_inline(args_to_vector<Func>(args));
             })
+            .def("eager_inline_all", &Func::eager_inline_all, py::arg("except_") = std::vector<Func>{})
             .def("change_type", &Func::change_type, py::arg("type"), py::arg("unsafe") = false)
+            .def("vectorize_all_stages", (Func & (Func::*)(const std::vector<VarOrRVar> &)) & Func::vectorize_all_stages, py::arg("vars"))
+            .def("vectorize_all_stages", [](Func &func, const py::args &args) -> Func & {
+                return func.vectorize_all_stages(args_to_vector<VarOrRVar>(args));
+            })
+            .def("unroll_all_stages", (Func & (Func::*)(const std::vector<VarOrRVar> &)) & Func::unroll_all_stages, py::arg("vars"))
+            .def("unroll_all_stages", [](Func &func, const py::args &args) -> Func & {
+                return func.unroll_all_stages(args_to_vector<VarOrRVar>(args));
+            })
             .def("compute_root", &Func::compute_root)
             .def("store_root", &Func::store_root)
 
@@ -425,6 +435,8 @@ void define_func(py::module_ &m) {
 
             .def("clone_in", static_cast<Func (Func::*)(const Func &)>(&Func::clone_in), py::arg("f"))
             .def("clone_in", static_cast<Func (Func::*)(const std::vector<Func> &fs)>(&Func::clone_in), py::arg("fs"))
+            .def("in_callers", &Func::in_callers, py::arg("fs"))
+            .def("clone_in_callers", &Func::clone_in_callers, py::arg("fs"))
 
             .def("copy_to_device", &Func::copy_to_device, py::arg("device_api") = DeviceAPI::Default_GPU)
             .def("copy_to_host", &Func::copy_to_host)

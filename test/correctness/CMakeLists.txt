@@ -16,12 +16,15 @@ tests(
     ambiguous_inline_reductions.cpp
     amx_matmul.cpp
     approximate_by.cpp
+    approximation_affine.cpp
+    approximation_bit_fields.cpp
     approximation_codec.cpp
     approximation_components.cpp
     approximation_decode_funcs.cpp
     approximation_derived_ports.cpp
     approximation_parallel.cpp
     approximation_signatures.cpp
+    approximation_structure_queries.cpp
     approximation_tags.cpp
     approximation_testing.cpp
     approximation_trace.cpp
@@ -30,6 +33,7 @@ tests(
     arm_bit_field_shift.cpp
     arm_cpu_detect.cpp
     arm_dot_product_by_element.cpp
+    arm_dot_product_loaded_bounds.cpp
     associativity.cpp
     async_device_copy.cpp
     async_require_fail.cpp
@@ -147,6 +151,8 @@ tests(
     cse_name_collision.cpp
     cse_nan.cpp
     cuda_8_bit_dot_product.cpp
+    cuda_8_bit_sum.cpp
+    cuda_f16_product.cpp
     custom_allocator.cpp
     custom_auto_scheduler.cpp
     custom_cuda_context.cpp
@@ -172,9 +178,11 @@ tests(
     define_after_realize.cpp
     define_after_use.cpp
     deinterleave4.cpp
+    deinterleave_dynamic_shuffle.cpp
     deinterleave_lets.cpp
     deinterleave_vector.cpp
     deinterleave_vector_based_ramp.cpp
+    deinterleave_vector_reduce.cpp
     dense_multiramp_index.cpp
     device_buffer_copies_with_profile.cpp
     device_buffer_copy.cpp
@@ -191,6 +199,7 @@ tests(
     dynamic_allocation_in_gpu_kernel.cpp
     dynamic_reduction_bounds.cpp
     eager_inline.cpp
+    eager_inline_all.cpp
     early_out.cpp
     embed_bitcode.cpp
     erf.cpp
@@ -267,6 +276,7 @@ tests(
     gpu_free_sync.cpp
     gpu_give_input_buffers_device_allocations.cpp
     gpu_jit_explicit_copy_to_device.cpp
+    gpu_lanes_conditional_allocation.cpp
     gpu_lanes_reduction.cpp
     gpu_lanes_reduction_codegen.cpp
     gpu_large_alloc.cpp
@@ -290,6 +300,8 @@ tests(
     gpu_register_stored_by_one_thread.cpp
     gpu_register_stored_by_one_warp.cpp
     gpu_reuse_shared_memory.cpp
+    gpu_shared_alloc_loop_liveness.cpp
+    gpu_shared_vector_codegen.cpp
     gpu_specialize.cpp
     gpu_store_in_register_with_no_lanes_loop.cpp
     gpu_struct_type.cpp
@@ -329,6 +341,7 @@ tests(
     implicit_args_tests.cpp
     implicit_pure_def_with_rvar_args.cpp
     impossible_constraints.cpp
+    in_callers.cpp
     in_place.cpp
     incomplete_target.cpp
     indexing_access_undef.cpp
@@ -373,6 +386,7 @@ tests(
     lerp_signed_weight.cpp
     let_in_rdom_bound.cpp
     likely.cpp
+    load_invariant_bits.cpp
     load_library.cpp
     logical.cpp
     loop_carry.cpp
@@ -511,6 +525,7 @@ tests(
     skip_stages_cse_bug.cpp
     skip_stages_external_array_functions.cpp
     skip_stages_memoize.cpp
+    skip_stages_specialize.cpp
     sliding_backwards.cpp
     sliding_over_guard_with_if.cpp
     sliding_reduction.cpp
@@ -523,9 +538,11 @@ tests(
     sort_exprs.cpp
     specialize.cpp
     specialize_fail.cpp
+    specialize_split_rvar_guard.cpp
     specialize_stride_lowering.cpp
     specialize_to_gpu.cpp
     specialize_trim_condition.cpp
+    specialize_undefined_condition.cpp
     spirv_ir.cpp
     split_by_non_factor.cpp
     split_factor_type.cpp
@@ -541,6 +558,7 @@ tests(
     split_store_compute.cpp
     stable_realization_order.cpp
     stack_allocations.cpp
+    stage_order_independent.cpp
     stage_strided_loads.cpp
     stage_value.cpp
     stencil_chain_in_update_definitions.cpp
@@ -564,6 +582,7 @@ tests(
     struct_type.cpp
     struct_type_dot_product.cpp
     struct_type_record_field_reads.cpp
+    struct_type_host_alignment.cpp
     sve_codegen_predicated.cpp
     sve_codegen_reinterpret.cpp
     target.cpp
@@ -627,6 +646,7 @@ tests(
     vector_shuffle.cpp
     vector_store_alignment.cpp
     vector_tile.cpp
+    vectorize_all_stages.cpp
     vectorize_dynamic.cpp
     vectorize_guard_with_if.cpp
     vectorize_mixed_widths.cpp
@@ -646,6 +666,7 @@ tests(
     vulkan_bool_scalar_abi.cpp
     warp_shuffle_hoisting.cpp
     widening_reduction.cpp
+    wmma_fragment_layout.cpp
     wmma_matmul.cpp
     wmma_row_max.cpp
     wrap_custom_after_shared.cpp
@@ -654,6 +675,8 @@ tests(
     wrong_dimensionality_extern_stage.cpp
     wrong_type.cpp
     x86_cpu_detect.cpp
+    x86_dot_product_loaded_bounds.cpp
+    x86_dot_three_factor.cpp
     # keep-sorted end
 )
 

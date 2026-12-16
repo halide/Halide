@@ -4,9 +4,12 @@
 #include <cstdint>
 #include <cstdio>
 #include <fstream>
+#include <limits>
 #include <random>
 #include <sstream>
 #include <string>
+#include <tuple>
+#include <utility>
 
 using namespace Halide;
 
@@ -465,6 +468,349 @@ int change_type_truncating_rejected_test() {
         internal_assert(threw)
             << "change_type(Int(8)) on an unbounded max-reduction term should be rejected as truncating\n";
     }
+
+    // cast<float>(A(r)) rounds an Int(32) past 2^24, e.g. 2^25 + 1 to 2^25,
+    // so the promotion can't be peeled to retype the max at Int(32).
+    {
+        ImageParam A{Int(32), 1, "A"};
+        RDom r(0, 8, "r");
+        Func m{"m_round"};
+        m(i) = 0.0f;
+        m(i) = max(m(i), cast<float>(A(r)));
+
+        bool threw = false;
+        try {
+            m.change_type(Int(32));
+        } catch (const Halide::CompileError &) {
+            threw = true;
+        }
+        internal_assert(threw)
+            << "change_type(Int(32)) on a rounding Int(32)-to-float promotion should be rejected\n";
+    }
+#endif
+    return 0;
+}
+
+// A float seed that is not exactly an integer of the target type (infinite,
+// NaN, non-integral, or beyond Int(64): 2^63 is integral but (int64_t)2^63 is
+// undefined) must be rejected as unrepresentable, not folded into some
+// integer. A seed just inside the target's range still retypes exactly.
+int change_type_float_seed_range_test() {
+#if HALIDE_WITH_EXCEPTIONS
+    if (!Halide::exceptions_enabled()) {
+        return 0;
+    }
+    Var i{"i"};
+    ImageParam A{Int(8), 1, "A"};
+    RDom r(0, 1, "r");
+    auto make = [&](Type acc, double seed) {
+        Func f{"f_seed"};
+        f(i) = cast(acc, Expr(seed));
+        f(i) += cast(acc, A(r));
+        return f;
+    };
+    const double inf = std::numeric_limits<double>::infinity();
+    for (double seed : {0x1p63, -0x1p64, inf, -inf, std::numeric_limits<double>::quiet_NaN(), 2.5}) {
+        for (auto [acc, t] : {std::pair{Float(32), Int(32)}, std::pair{Float(64), Float(32)}}) {
+            Func f = make(acc, seed);
+            std::string message;
+            try {
+                f.change_type(t);
+            } catch (const Halide::CompileError &e) {
+                message = e.what();
+            }
+            internal_assert(message.find("the initial value may not be representable") != std::string::npos)
+                << "change_type(" << t << ") of a " << acc << " seed " << seed
+                << " should be rejected as unrepresentable, got: " << message << "\n";
+        }
+    }
+
+    // 2^31 - 128 is a float32 and, plus at most 127, an Int(32); 2^24 - 128 is
+    // likewise exact in a float32 accumulator.
+    Buffer<int8_t> a(1);
+    A.set(a);
+    for (auto [acc, t, seed] : {std::tuple{Float(32), Int(32), 0x1p31 - 128}, std::tuple{Float(64), Float(32), 0x1p24 - 128}}) {
+        Func f = make(acc, seed);
+        Func g = f.change_type(t);
+        internal_assert(g.types()[0] == t) << "change_type(" << t << ") of seed " << seed << " not applied\n";
+        for (int8_t v : {(int8_t)127, (int8_t)-128}) {
+            a(0) = v;
+            Func out{"seed_out"};
+            out(i) = cast<double>(f(i));
+            Buffer<double> result = out.realize({1});
+            // The original rounds the sum once to the accumulator type.
+            const double expected = acc == Float(32) ? (double)(float)(seed + v) : seed + v;
+            internal_assert(result(0) == expected)
+                << "change_type(" << t << ") of seed " << seed << " + " << (int)v << " gave " << result(0) << "\n";
+        }
+    }
+#endif
+    return 0;
+}
+
+// Retyping a float term to an integer type truncates it, so the term must be
+// integer-valued. Integer interval arithmetic bounds a float quotient of
+// integer-valued operands as if it were integer division: 1.0f / 3.0f gets
+// [0, 0], so it once passed as an exact Int(32) term and the retype
+// truncated 1/3 to 0.
+int change_type_float_division_rejected_test() {
+#if HALIDE_WITH_EXCEPTIONS
+    if (!Halide::exceptions_enabled()) {
+        return 0;
+    }
+    Var i{"i"}, x{"x"};
+    ImageParam A{UInt(8), 1, "A_div"}, B{Int(8), 1, "B_div"};
+    Func one{"one"}, three{"three"};
+    one(x) = 1;
+    three(x) = 3;
+    RDom r(0, 1, "r");
+    const Expr third = cast<float>(one(r)) / cast<float>(three(r));
+    for (const Expr &term : {third, third + cast<float>(A(r)), cast<float>(A(r)) / cast<float>(three(r))}) {
+        Func f{"f_div"};
+        f(i) = 0.0f;
+        f(i) += term;
+        std::string message;
+        try {
+            f.change_type(Int(32));
+        } catch (const Halide::CompileError &e) {
+            message = e.what();
+        }
+        internal_assert(message.find("a term may not be representable") != std::string::npos)
+            << "change_type(int32) of the non-integer term " << term
+            << " should be rejected, got: " << message << "\n";
+    }
+
+    // An integer-valued float term (sums, products, min/max of exact integer
+    // promotions) is still retyped, and exactly.
+    Func f{"f_int_valued"};
+    f(i) = 0.0f;
+    f(i) += max(cast<float>(A(r)) * cast<float>(B(r)) - cast<float>(B(r)), cast<float>(A(r)));
+    Func g = f.change_type(Int(32));
+    internal_assert(g.types()[0] == Int(32)) << "integer-valued float term not retyped\n";
+    Buffer<uint8_t> a(1);
+    Buffer<int8_t> b(1);
+    A.set(a);
+    B.set(b);
+    for (auto [av, bv] : {std::pair{255, 127}, std::pair{255, -128}, std::pair{3, -7}}) {
+        a(0) = av;
+        b(0) = bv;
+        Buffer<float> result = f.realize({1});
+        const float expected = std::max(av * bv - bv, av);
+        internal_assert(result(0) == expected)
+            << "integer-valued float term " << av << ", " << bv << " gave " << result(0)
+            << ", expected " << expected << "\n";
+    }
+#endif
+    return 0;
+}
+
+// A float term retyped to an integer type must also be computed exactly by
+// the float arithmetic. A float32 product of promoted int16/int8 values can
+// exceed 2^24 and round, while the integer retype computes it exactly, so
+// the retype would change the term's value; so would keeping a rounding
+// promotion of the exact product.
+int change_type_float_term_rounding_rejected_test() {
+#if HALIDE_WITH_EXCEPTIONS
+    if (!Halide::exceptions_enabled()) {
+        return 0;
+    }
+    Var i{"i"};
+    ImageParam A{Int(16), 1, "A_round"}, B{Int(16), 1, "B_round"}, C{Int(8), 1, "C_round"};
+    RDom r(0, 1, "r");
+    const Expr a = cast<float>(A(r)), b = cast<float>(B(r)), c = cast<float>(C(r));
+    for (const Expr &term : {a * c * c, a * b, a * b + c}) {
+        Func f{"f_round"};
+        f(i) = 0.0f;
+        f(i) += term;
+        std::string message;
+        try {
+            f.change_type(Int(32));
+        } catch (const Halide::CompileError &e) {
+            message = e.what();
+        }
+        internal_assert(message.find("a term may not be representable") != std::string::npos)
+            << "change_type(int32) of the possibly rounding term " << term
+            << " should be rejected, got: " << message << "\n";
+    }
+
+    // Products within 2^24 are exact in float32 and still retyped.
+    Func f{"f_exact_product"};
+    f(i) = 0.0f;
+    f(i) += c * c * c + a;
+    Func g = f.change_type(Int(32));
+    internal_assert(g.types()[0] == Int(32)) << "exact float product not retyped\n";
+    Buffer<int16_t> av(1);
+    Buffer<int8_t> cv(1);
+    A.set(av);
+    C.set(cv);
+    av(0) = -32768;
+    cv(0) = -128;
+    Buffer<float> result = f.realize({1});
+    internal_assert(result(0) == -128.0f * -128.0f * -128.0f - 32768.0f)
+        << "exact float product gave " << result(0) << "\n";
+#endif
+    return 0;
+}
+
+// Type::can_represent(ConstantInterval) checks only an interval's endpoints.
+// That is not a test of exactness for a float type: [0, 2^25] passes for
+// Float(32), whose odd integers past 2^24 round. A float target is therefore
+// checked against its exactly representable integers instead, and only bounds
+// use endpoints, which is sound since rounding is monotone. But the endpoint
+// check itself round-trips through an out-of-range conversion at 2^63 - 1,
+// which rounds to 2^63 in a float64, so a full-range Int(64) promotion was
+// bounded as if it fit in Int(64).
+int change_type_float_promotion_bounds_test() {
+#if HALIDE_WITH_EXCEPTIONS
+    if (!Halide::exceptions_enabled()) {
+        return 0;
+    }
+    Var i{"i"};
+    ImageParam A{Int(32), 1, "A_promote"}, L{Int(64), 1, "L_promote"};
+    RDom r(0, 1, "r");
+    const Expr wide = clamp(A(r), 0, 1 << 25);
+    auto rejected = [](Func f, Type t) {
+        std::string message;
+        try {
+            f.change_type(t);
+        } catch (const Halide::CompileError &e) {
+            message = e.what();
+        }
+        return message.find("a term may not be representable") != std::string::npos;
+    };
+    {
+        Func f{"f_wide_f64"};
+        f(i) = cast<double>(0);
+        f(i) += cast<double>(wide);
+        internal_assert(rejected(f, Float(32))) << "[0, 2^25] is not exact in Float(32)\n";
+        Func g{"f_wide_i32"};
+        g(i) = 0;
+        g(i) += wide;
+        internal_assert(rejected(g, Float(32))) << "[0, 2^25] is not exact in Float(32)\n";
+        Func h{"f_full_i64"};
+        h(i) = cast<double>(0);
+        h(i) += cast<double>(L(r));
+        internal_assert(rejected(h, Int(64)))
+            << "a full-range Int(64) promoted to Float(64) may round to 2^63\n";
+    }
+
+    // Retyping to an integer keeps a promotion that may round, so with
+    // endpoints exact in Float(32) its rounding is the original's.
+    Func f{"f_wide_max"};
+    f(i) = 0.0f;
+    f(i) = max(f(i), cast<float>(wide));
+    Func g = f.change_type(Int(32));
+    internal_assert(g.types()[0] == Int(32)) << "max of a rounding promotion not retyped\n";
+    Buffer<int32_t> a(1);
+    A.set(a);
+    for (int32_t v : {(1 << 24) + 1, (1 << 25) - 1, 1 << 25}) {
+        a(0) = v;
+        Buffer<float> result = f.realize({1});
+        internal_assert(result(0) == (float)v) << "max of " << v << " gave " << result(0) << "\n";
+    }
+#endif
+    return 0;
+}
+
+// A constant leaf that the target type doesn't represent must reach the
+// safety proof as a cast of the original constant, not be folded into the
+// target type first: folded, 100000 wraps to -31072 in an Int(16), 2049
+// rounds to 2048 in a Float(16), and 2^24 + 1 rounds to 2^24 in a Float(32),
+// each of which the proof would then accept.
+int change_type_constant_leaf_rejected_test() {
+#if HALIDE_WITH_EXCEPTIONS
+    if (!Halide::exceptions_enabled()) {
+        return 0;
+    }
+    Var i{"i"};
+    RDom r(0, 1, "r");
+    ImageParam A{UInt(8), 1, "A_const"};
+    Buffer<uint8_t> a(1);
+    a(0) = 3;
+    A.set(a);
+    auto error_of = [](Func f, Type t) {
+        try {
+            f.change_type(t);
+        } catch (const Halide::CompileError &e) {
+            return std::string(e.what());
+        }
+        return std::string();
+    };
+    struct Case {
+        Expr value;
+        Type t;
+    };
+    const std::vector<Case> cases{{Expr(100000), Int(16)},
+                                  {Expr(100000.0f), Int(16)},
+                                  {Expr(-40000), UInt(16)},
+                                  {Expr(2049.0f), Float(16)},
+                                  {Expr((1 << 24) + 1), Float(32)}};
+    for (const Case &c : cases) {
+        Func seed{"f_const_seed"};
+        seed(i) = c.value;
+        seed(i) += cast(c.value.type(), A(r));
+        std::string message = error_of(seed, c.t);
+        internal_assert(message.find("the initial value may not be representable") != std::string::npos)
+            << "change_type(" << c.t << ") of the seed " << c.value << " should be rejected, got: " << message << "\n";
+        Func term{"f_const_term"};
+        term(i) = cast(c.value.type(), 0);
+        term(i) += c.value;
+        message = error_of(term, c.t);
+        internal_assert(message.find("a term may not be representable") != std::string::npos)
+            << "change_type(" << c.t << ") of the term " << c.value << " should be rejected, got: " << message << "\n";
+    }
+
+    // Representable constants are still retyped, and exactly.
+    for (const Case &c : std::vector<Case>{{Expr(30000), Int(16)}, {Expr(1792.0f), Float(16)}, {Expr((1 << 24) - 255), Float(32)}}) {
+        Func f{"f_const_ok"};
+        f(i) = c.value;
+        f(i) += cast(c.value.type(), A(r));
+        Func g = f.change_type(c.t);
+        internal_assert(g.types()[0] == c.t) << "constant " << c.value << " not retyped to " << c.t << "\n";
+        Func out{"const_out"};
+        out(i) = cast<double>(f(i));
+        Buffer<double> result = out.realize({1});
+        const double expected = *Internal::as_const_float(simplify(cast<double>(c.value))) + 3;
+        internal_assert(result(0) == expected) << "constant " << c.value << " gave " << result(0) << "\n";
+    }
+#endif
+    return 0;
+}
+
+// A float-to-integer conversion truncates toward zero. Bounding its operand
+// with integer arithmetic instead (here -2 / 3 as -1, where the conversion
+// gives 0) would hide that 127 + 0 + 1 overflows an int8.
+int change_type_truncated_conversion_test() {
+#if HALIDE_WITH_EXCEPTIONS
+    if (!Halide::exceptions_enabled()) {
+        return 0;
+    }
+    Var i{"i"};
+    RDom r(0, 1, "r");
+    ImageParam A{UInt(8), 1, "A_trunc"};
+    Buffer<uint8_t> a(1);
+    a(0) = 0;
+    A.set(a);
+    Expr p = cast<int>(min(A(r), cast<uint8_t>(1)));
+    Func f{"f_trunc"};
+    f(i) = 127;
+    f(i) += cast<int>(cast<float>(p - 2) / cast<float>(p + 3)) + 1;
+    try {
+        f.change_type(Int(8));
+        std::cerr << "change_type(int8) of a truncating conversion should be rejected\n";
+        return 1;
+    } catch (const Halide::CompileError &e) {
+        internal_assert(std::string(e.what()).find("may not be representable") != std::string::npos) << e.what();
+    }
+
+    // A conversion of a float that provably holds an integer is still bounded.
+    Func g{"g_trunc"};
+    g(i) = 0;
+    g(i) += cast<int>(cast<float>(p - 2)) + 1;
+    Func h = g.change_type(Int(8));
+    internal_assert(h.types()[0] == Int(8));
+    Buffer<int> result = g.realize({1});
+    internal_assert(result(0) == -1) << result(0) << "\n";
 #endif
     return 0;
 }
@@ -924,10 +1270,10 @@ int change_type_chaining_preserves_runtime_checks_test() {
     return 0;
 }
 
-// The runtime guard itself must not use wrapping arithmetic. For a full-range
-// Int(64) term, multiplying either endpoint by a symbolic extent of two wraps,
-// making both comparisons spuriously true even though the accumulation can
-// overflow.
+// The runtime guard itself must not use wrapping arithmetic. For an Int(64)
+// term in [-2^62, 2^62], multiplying the upper endpoint by a symbolic extent of
+// two wraps, making both comparisons spuriously true even though the
+// accumulation can overflow.
 int change_type_runtime_check_arithmetic_does_not_overflow_test() {
 #if HALIDE_WITH_EXCEPTIONS
     if (!Halide::exceptions_enabled()) {
@@ -940,9 +1286,10 @@ int change_type_runtime_check_arithmetic_does_not_overflow_test() {
     Var i{"i"};
     RDom r(0, extent, "r");
 
+    // +/-2^62 convert to Float(64) exactly, so they bound the promoted term.
     Func Acc{"Acc_guard_overflow"};
     Acc(i) = cast<double>(0);
-    Acc(i) += cast<double>(A(r));
+    Acc(i) += cast<double>(clamp(A(r), Expr(-(int64_t{1} << 62)), Expr(int64_t{1} << 62)));
 
     Func Acc_i64 = Acc.change_type(Int(64));
     Acc_i64.compute_root();
@@ -951,7 +1298,7 @@ int change_type_runtime_check_arithmetic_does_not_overflow_test() {
     a.fill(int64_t{1} << 62);
     A.set(a);
 
-    // One full-range term is permitted and must not be rejected by an overly
+    // One near-full-range term is permitted and must not be rejected by an overly
     // conservative or malformed guard.
     extent.set(1);
     Buffer<double> safe_result = Acc.realize({1});
@@ -1357,6 +1704,30 @@ int main(int argc, char **argv) {
     }
     printf("Running change_type_truncating_rejected_test\n");
     if (change_type_truncating_rejected_test()) {
+        return 1;
+    }
+    printf("Running change_type_constant_leaf_rejected_test\n");
+    if (change_type_constant_leaf_rejected_test()) {
+        return 1;
+    }
+    printf("Running change_type_truncated_conversion_test\n");
+    if (change_type_truncated_conversion_test()) {
+        return 1;
+    }
+    printf("Running change_type_float_seed_range_test\n");
+    if (change_type_float_seed_range_test()) {
+        return 1;
+    }
+    printf("Running change_type_float_division_rejected_test\n");
+    if (change_type_float_division_rejected_test()) {
+        return 1;
+    }
+    printf("Running change_type_float_term_rounding_rejected_test\n");
+    if (change_type_float_term_rounding_rejected_test()) {
+        return 1;
+    }
+    printf("Running change_type_float_promotion_bounds_test\n");
+    if (change_type_float_promotion_bounds_test()) {
         return 1;
     }
     printf("Running change_type_keeps_narrow_multiply_test\n");

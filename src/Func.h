@@ -227,10 +227,11 @@ public:
      * rewriting only this stage's definition in place. This is useful to surface
      * structure that other schedule-time directives (e.g. rfactor()) need to see.
      *
-     * Each inlined Func must be inlinable: a pure Func (no update or extern
-     * definition) with no specializations, and with a schedule compatible with
-     * inlining (as for compute_inline()). That is, it must not be scheduled
-     * compute_root(), compute_at(), store_root(), store_at(),
+     * Each inlined Func must be inlinable: a pure Func (no extern definition
+     * and no updates other than unconditional, RDom-free pointwise updates on
+     * its pure vars, such as the write-back stage left by hoist_invariants())
+     * with no specializations, and with a schedule compatible with inlining (as
+     * for compute_inline()). That is, it must not be scheduled compute_root(), compute_at(), store_root(), store_at(),
      * hoist_storage_root(), hoist_storage(), compute_with(), or memoize(), and
      * none of its loops may be parallel (including GPU blocks or threads),
      * vectorized, or unrolled. Passing any other Func is an error. The schedule
@@ -244,6 +245,35 @@ public:
     template<typename... Args>
     HALIDE_NO_USER_CODE_INLINE std::enable_if_t<Internal::all_are_convertible<Func, Args...>::value, Stage &>
     eager_inline(const Func &first, Args &&...args);
+    // @}
+
+    /** Immediately inline into this stage's definition every Func it calls,
+     * transitively, except the Funcs in `except`: when an inlined Func's body
+     * calls another Func, that call is inlined in turn. Afterwards the
+     * definition calls only the excepted Funcs and those that cannot be
+     * inlined. A Func that eager_inline() would reject (one with an update or
+     * extern definition, specializations, or a schedule incompatible with
+     * inlining, e.g. compute_root()) is skipped rather than being an error:
+     * the call to it is kept, and the Funcs it calls are not inlined into it.
+     * Skipped Funcs, like the excepted ones, are left unchanged.
+     *
+     * For example, to inline everything but a lookup table that is computed
+     * at root:
+     \code
+     Func lut, index, decode, f;
+     lut(x) = ...;
+     index(x) = ...;
+     decode(x) = lut(index(x)) * 2;
+     f() = 0;
+     f() += decode(r);
+     lut.compute_root();
+     // f() = f() + lut(<index(r), inlined>) * 2
+     f.update().eager_inline_all();
+     \endcode
+     */
+    // @{
+    Stage &eager_inline_all();
+    Stage &eager_inline_all(const std::vector<Func> &except);
     // @}
 
     /** Split a sum reduction into one reduction per group of Funcs, holding
@@ -395,6 +425,19 @@ public:
      * point. Terms without a hoistable factor are still split into separate
      * intermediates.
      *
+     * The intermediates start at the outer op's identity, which they keep if
+     * the reduction domain is empty. A write-back that would then change the
+     * Func, as for min or max with an additive factor (min(f, c + INT_MAX) is
+     * not f), applies only where the domain is nonempty: where every RVar's
+     * extent is positive and the RDom predicate, if any, holds at the corner
+     * of the domain it is monotonic towards. That condition is true for
+     * constant extents without a predicate, and it is exact for the predicate
+     * of a split's GuardWithIf tail. A float write-back gets the condition
+     * too when floats are strict, i.e. for the StrictFloat target feature or
+     * if the update contains strict_float(), since s * 0.0f is then NaN for
+     * an infinite or NaN s. Otherwise Halide assumes floats are finite, and a
+     * float sum, like an integer sum or || and &&, needs no condition.
+     *
      * In an integer sum, the right shift of a bit field is a factor too. A bit
      * field (x >> s) & m, with m a non-negative constant, is exactly 2^-s times
      * x & (m << s), the field read in place. So where its position s is
@@ -436,7 +479,10 @@ public:
      * \endcode
      *
      * It is an error if there is neither a distributable invariant factor (a
-     * hoistable shift included) nor more than one outer term to split.
+     * hoistable shift included) nor more than one outer term to split, or if
+     * the write-back needs the condition above (on some target) and the RDom
+     * predicate is not monotonic in every RVar (e.g. it reads a Func or
+     * image).
      */
     FuncVec hoist_invariants();
 
@@ -712,6 +758,20 @@ public:
 
     Stage &allow_race_conditions();
     Stage &atomic(bool override_associativity_test = false);
+
+    /** Can this stage run its reduction in any order? True if Halide can
+     * prove it associative and commutative (e.g. a sum, a max, an argmin; not
+     * a strict_float sum, which must keep its order), or if it doesn't read
+     * the value it updates (a pure definition, for one). This is what
+     * reordering its RVars, or vectorizing or parallelizing them with
+     * atomic(), requires, so a schedule can ask before it does so:
+     * \code
+     * if (f.update().is_order_independent()) {
+     *     f.update().atomic().vectorize(r.x);
+     * }
+     * \endcode
+     */
+    bool is_order_independent() const;
 
     /** Use non-temporal (streaming) stores for writes done by this Stage. On
      * targets that require it, Halide emits a fence immediately after this
@@ -1718,6 +1778,17 @@ public:
     Func clone_in(const std::vector<Func> &fs);
     //@}
 
+    /** Like in(fs) and clone_in(fs), but only for the Funcs in 'fs' that call
+     * this Func, directly or through other Funcs (which are resolved as for
+     * in()). The other Funcs in 'fs', and undefined ones, are ignored, so a
+     * schedule can wrap a Func in whichever of a set of consumers use it.
+     * If none of them does, nothing changes and an undefined Func is
+     * returned. */
+    //@{
+    Func in_callers(const std::vector<Func> &fs);
+    Func clone_in_callers(const std::vector<Func> &fs);
+    //@}
+
     /** Eagerly and destructively replace every call to this Func inside
      * each Func in 'consumers' with a call to the round trip
      * p.decode(p.encode(*this)) instead. The substitution happens
@@ -1847,6 +1918,40 @@ public:
      * dimension following a split by a constant factor. For most uses
      * of unroll you want the two-argument form. */
     Func &unroll(const VarOrRVar &var);
+
+    /** Vectorize the given Vars and RVars in every stage of this Func (the
+     * initial definition and each update definition) that has a loop over
+     * them, and leave the other stages alone. This is useful for a Func
+     * whose updates loop over only some of its pure Vars, or over RVars
+     * that the initial definition lacks. A Var or RVar that no stage loops
+     * over is ignored, so that one list of loops can be applied to Funcs
+     * whose stages differ, e.g. to the intermediates of a chain of
+     * rfactor() calls; to catch a misspelled loop, use vectorize() on each
+     * stage instead. Specializations that already exist are unaffected, as
+     * for other directives. */
+    // @{
+    Func &vectorize_all_stages(const std::vector<VarOrRVar> &vars);
+
+    template<typename... Args>
+    HALIDE_NO_USER_CODE_INLINE std::enable_if_t<Internal::all_are_convertible<VarOrRVar, Args...>::value, Func &>
+    vectorize_all_stages(const VarOrRVar &x, Args &&...args) {
+        std::vector<VarOrRVar> collected_args{x, std::forward<Args>(args)...};
+        return vectorize_all_stages(collected_args);
+    }
+    // @}
+
+    /** Unroll the given Vars and RVars in every stage of this Func that has
+     * a loop over them. See \ref Func::vectorize_all_stages. */
+    // @{
+    Func &unroll_all_stages(const std::vector<VarOrRVar> &vars);
+
+    template<typename... Args>
+    HALIDE_NO_USER_CODE_INLINE std::enable_if_t<Internal::all_are_convertible<VarOrRVar, Args...>::value, Func &>
+    unroll_all_stages(const VarOrRVar &x, Args &&...args) {
+        std::vector<VarOrRVar> collected_args{x, std::forward<Args>(args)...};
+        return unroll_all_stages(collected_args);
+    }
+    // @}
 
     /** Split a dimension by the given factor, then vectorize the
      * inner dimension. This is how you vectorize a loop of unknown
@@ -2274,6 +2379,14 @@ public:
      \endcode
      * When cond is true, this is equivalent to g.compute_at(f,y).
      * When it is false, this is equivalent to g.compute_at(f,x).
+     *
+     * An undefined condition adds no specialization: specialize(Expr())
+     * returns a handle to the schedule it was called on, so a schedule that
+     * is specialized only in some configurations can be written once:
+     \code
+     Expr cond = tiled ? width >= 64 : Expr();
+     f.specialize(cond).vectorize(x, 8);  // Vectorizes f itself if !tiled.
+     \endcode
      */
     Stage specialize(const Expr &condition);
 
@@ -2796,6 +2909,11 @@ public:
      */
     Func &precompute();
 
+    /** Has precompute() been called on this Func? A schedule built in parts
+     * can ask before it schedules a Func something else may have
+     * precomputed. */
+    bool is_precomputed() const;
+
     /** Produce this Func asynchronously in a separate
      * thread. Consumers will be run by the task system when the
      * production is complete. If this Func's store level is different
@@ -3083,12 +3201,24 @@ public:
      * per-term value range with the reduction extent. A float target is
      * checked against the largest integer it can represent exactly (e.g. 2048
      * for float16), not its full dynamic range, so an integer accumulation
-     * retyped to it stays exact rather than merely finite. If it can only be
-     * guaranteed under a runtime precondition (e.g. the RDom extent isn't too
-     * wide), that precondition is injected into the pipeline's assertion block
-     * (and removed by the no_asserts target feature). If safety cannot be
-     * established, change_type() errors unless `unsafe` is true, which bypasses
-     * the check entirely.
+     * retyped to it stays exact rather than merely finite. For an integer
+     * target, a term's int-to-float promotion is dropped only where the
+     * integer's range is exact in the float (e.g. within 2^24 for float32);
+     * otherwise the promotion may round, so it is kept, and its range is
+     * bounded only if both endpoints convert exactly. A float
+     * term retyped to an integer type must also compute an integer exactly:
+     * it must be built from integral constants and integer promotions by +,
+     * -, *, min, max, and select, with every sum, difference, and product
+     * within the float's exactly representable integers. Any other term
+     * (e.g. a quotient, or a float32 product that may exceed 2^24) is
+     * rejected rather than truncated or computed more exactly than the
+     * original. (The integer accumulation itself is exact, so it may differ
+     * from a float accumulation whose partial sums round.) If safety
+     * can only be guaranteed under a runtime precondition (e.g. the RDom
+     * extent isn't too wide), that precondition is injected into the
+     * pipeline's assertion block (and removed by the no_asserts target
+     * feature). If safety cannot be established, change_type() errors unless
+     * `unsafe` is true, which bypasses the check entirely.
      *
      * Translating a min/max identity that does not round-trip through `t`
      * additionally requires the first update to be dense and unpredicated. Its
@@ -3126,6 +3256,13 @@ public:
         return eager_inline(collected_args);
     }
     // @}
+
+    /** Immediately inline into this Func's initial (pure) definition every Func
+     * it calls, transitively, except the Funcs in `except`. Funcs that cannot be
+     * inlined are skipped, keeping the calls to them. To inline into an update
+     * definition, call eager_inline_all() on that stage, e.g.
+     * f.update(n).eager_inline_all(...). See \ref Stage::eager_inline_all. */
+    Func &eager_inline_all(const std::vector<Func> &except = {});
 
     /** Get a handle on an update step for the purposes of scheduling
      * it. */

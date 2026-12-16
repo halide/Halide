@@ -9,6 +9,7 @@
  * call graph, and doc/Approximation.md for the design rationale.
  */
 
+#include <cstring>
 #include <functional>
 #include <initializer_list>
 #include <iosfwd>
@@ -60,10 +61,11 @@ struct ApproximationRange {
  * prescribes no vocabulary: it carries the tags through the combinators (see
  * Approximation::signature()) and through the Funcs a round trip traces (see
  * ApproximationTraceNode), so a schedule can ask for the Funcs of a component
- * by its tag (ApproximationResult::decode_funcs(tag)) rather than by their
- * types or the shapes of their definitions. A port carrying several
- * components (e.g. a record of a block's codes and scale) has all of their
- * tags. */
+ * by its tag (ApproximationResult::decode_funcs(tag), and the component as
+ * stored and as decoded: stored_components(tag), decoded_components(tag))
+ * rather than by their types or the shapes of their definitions. A port
+ * carrying several components (e.g. a record of a block's codes and scale)
+ * has all of their tags. */
 using ApproximationTags = std::set<std::string>;
 
 /** A named slot in an Approximation's interface: one Func that flows into or
@@ -307,6 +309,8 @@ class Approximation {
         virtual Func error_bound(const std::vector<Func> &inputs, const std::vector<Func> &encoded) const = 0;
         virtual bool lossless() const = 0;
         virtual const Derive *derive() const = 0;
+        // The unit, if pretty_type_name<T>() of its type T is `type`.
+        virtual const void *unit_of_type(const char *type) const = 0;
     };
 
     // The shared identity of a stage: every copy of a handle points at one
@@ -616,6 +620,19 @@ public:
      * derived_ports()). */
     const Derive *as_derive() const;
 
+    /** The unit this handle wraps, if it is a T (the decayed type of the unit
+     * passed to the constructor), or null if it is not (or the handle is
+     * undefined), as std::function::target(). This lets code that finds a
+     * stage in a trace (e.g. with ApproximationResult::defining_call()) read
+     * the parameters of a unit of its own, e.g. a lookup table's size. Types
+     * are told apart by their names as the compiler spells them, so it needs
+     * no RTTI; two types of the same name (in anonymous namespaces of
+     * different translation units) are not told apart. */
+    template<typename T>
+    const T *target() const {
+        return defined() ? static_cast<const T *>(state_->impl->unit_of_type(pretty_type_name<T>())) : nullptr;
+    }
+
     /** Render this stage's structure without running anything: one line per
      * stage, `label (inputs) -> (outputs)`, where a port prints as
      * `name: type xN in [lo, hi]` (`N` being its dimensionality; unset parts
@@ -824,6 +841,11 @@ struct Approximation::Model final : Approximation::Concept {
             return nullptr;
         }
     }
+
+    const void *unit_of_type(const char *type) const override {
+        const char *own = pretty_type_name<T>();
+        return type == own || std::strcmp(type, own) == 0 ? &unit : nullptr;
+    }
 };
 
 template<typename T, typename>
@@ -964,6 +986,24 @@ struct ApproximationResult {
      * each. */
     std::vector<Func> decode_funcs(const std::string &tag) const;
 
+    /** The encode side's Funcs, the counterpart of decode_funcs(): `encoded`,
+     * then every Func the encode computes them from, short of the original
+     * Func (the encode trace root's intermediates), without duplicates. These
+     * are the Funcs to schedule to compute the encoded form, e.g. at each of
+     * its blocks:
+     * \code
+     * Func e = result.encoded[0];
+     * for (Func f : result.encode_funcs()) {
+     *     if (f.name() != e.name()) {
+     *         f.compute_at(e, e.args().back());
+     *     }
+     * }
+     * \endcode
+     * Unlike decode_funcs(), none is left out for its schedule. Like
+     * `intermediates`, it may include Funcs the units referenced from
+     * outside. */
+    std::vector<Func> encode_funcs() const;
+
     /** Does this round trip have `f` (matched by name): is it a port, input
      * or intermediate of a stage in the decode or the encode trace? */
     bool owns(const Func &f) const;
@@ -975,6 +1015,45 @@ struct ApproximationResult {
      * when they were traced: later rewrites (e.g. Pipeline::sever()) do not
      * change them. */
     ApproximationTags tags_of(const Func &f) const;
+
+    /** The stage call that defines `f` (matched by name): the innermost
+     * call that reports it as a port or an intermediate, i.e. the first in
+     * post-order (children before parents) in the decode trace, then in the
+     * encode trace, not counting a port that is one of the call's inputs
+     * passed through (e.g. Identity's). Null if there is none (e.g. `f` is
+     * the original Func's input). With Approximation::target(), a schedule
+     * can read the parameters of the unit behind a Func, e.g. the shape of a
+     * lookup table a unit of its own builds:
+     * \code
+     * const ApproximationTraceNode *call = result.defining_call(f);
+     * const MyTable *t = call ? call->stage.target<MyTable>() : nullptr;
+     * \endcode
+     * The pointer is into `decode_trace` or `encode_trace`. */
+    const ApproximationTraceNode *defining_call(const Func &f) const;
+
+    /** The decoded components tagged `tag`: the Funcs the decode reads them
+     * as when it combines them with other components (e.g. the decoded
+     * codes and scales a quantizer's decode multiplies). These are the
+     * inputs tagged `tag` of the innermost decode calls that have such an
+     * input but no port tagged `tag` (calls none of whose descendants do
+     * too), in trace order, each once. A component decoded from several
+     * stored fields (e.g. high and low bits) is the one Func they are
+     * combined into. Unlike decode_funcs(tag), this depends only on the
+     * trace: a Func a schedule has already scheduled (e.g. precomputed) is
+     * still one. */
+    std::vector<Func> decoded_components(const std::string &tag) const;
+
+    /** The stored components tagged `tag`: the Funcs the decode first reads
+     * them as, split out of the encoded form (e.g. a record layout's decode
+     * of one field, out of a record of the codes and the scale). These are
+     * the encoded Funcs tagged `tag` that no decode call splits (e.g. planar
+     * codes), then the ports tagged `tag` whose tags differ from those of
+     * every input of their decode call (it splits them out), of the
+     * innermost calls that have such ports, in trace order, each once. A
+     * decode that only changes a component's values keeps its tags, so
+     * comparing these with decoded_components(tag) tells whether the decode
+     * changes them, e.g. their type. */
+    std::vector<Func> stored_components(const std::string &tag) const;
 
     /** The derived ports of this round trip (see DerivedPort), and the one
      * named `name` (an error if there is none, or more than one). */
@@ -1286,6 +1365,64 @@ struct Pointwise {
     Pointwise(std::string encode_name, std::string decode_name, TupleFn encode_fn, TupleFn decode_fn,
               std::string var_prefix = "pw");
 
+    /** The Expr shapes of an affine map's decode and encode (see affine()),
+     * with `c` a code, `u` a field, `s` = log2 |a|, and `code(.)` and
+     * `field(.)` casts to the code and field types. */
+    enum class AffineForm {
+        /** The offset is a term of its own, so a consumer may split it off
+         * a sum of codes: decode `code(u << s) + code(b)` (a > 0) or
+         * `code(b) - (code(u) << s)` (a < 0), encode `field(c - code(b)) >>
+         * s` (a > 0) or `field(code(b) - c) >> s` (a < 0); both a plain
+         * cast if a == 1 and b == 0. */
+        Sum,
+        /** The offset is inside the cast that narrows to the code type, so
+         * no term of a code is constant: decode `code(int32(u) - |b|)` (a ==
+         * 1) or `code((u << s) - field(|b|))` (wrapping in the field type),
+         * encode `field((c >> s) + |b| / |a|)` (`+` and `-` swap for b > 0).
+         * Requires a > 0, dividing b. */
+        Narrow,
+        /** For n == 2, a select: decode `select(u != field(0), code(a + b),
+         * code(b))`, encode `field(c > code(b + a / 2))` (`<` for a < 0). */
+        Select,
+    };
+
+    /** The declaration of an affine map (see affine()). */
+    struct AffineMap {
+        int a, b, n;
+        AffineForm form;
+
+        /** The constant the decode adds to each code as a term of its own:
+         * b in Sum form, else 0 (in Narrow and Select form, b is not a
+         * term). */
+        int offset_term() const {
+            return form == AffineForm::Sum ? b : 0;
+        }
+    };
+
+    /** An affine map of integer codes, `c = a * u + b` <-> fields `u` in
+     * [0, n), for |a| a power of two. Named and typed as Pointwise (`name +
+     * "_encode"`, `name + "_decode"`), lossless, its signature declared:
+     * codes of type `code_type` in [min(b, b + a(n - 1)), max(b, b + a(n -
+     * 1))] in, fields of type `field_type` in [0, n - 1] out. `form` picks
+     * the Exprs (see AffineForm), which differ in what a consumer of the
+     * decode may split off or match; affine_map() returns the declaration,
+     * so a schedule can ask what a decode computes instead of matching its
+     * Exprs.
+     *
+     * \code
+     * // codes -1, 0, 1 <-> fields 0, 1, 2
+     * Approximation ternary = Pointwise::affine("ternary", 1, -1, 3);
+     * // codes -1, 1 <-> bits 0, 1, decoded by a select
+     * Approximation signs = Pointwise::affine("signs", 2, -1, 2, Pointwise::AffineForm::Select);
+     * \endcode */
+    static Pointwise affine(const std::string &name, int a, int b, int n, AffineForm form = AffineForm::Sum,
+                            Type code_type = Int(8), Type field_type = UInt(8));
+
+    /** The map declared by affine(), if this Pointwise was made by it. */
+    const std::optional<AffineMap> &affine_map() const {
+        return affine_;
+    }
+
     Func encode(const Func &input) const;
     Func decode(const Func &encoded) const;
 
@@ -1326,6 +1463,7 @@ private:
     std::optional<Type> input_type, output_type;
     std::optional<ApproximationRange> input_range, output_range;
     bool lossless_ = false;
+    std::optional<AffineMap> affine_;
 };
 
 /** Passes Funcs (and their port names) through unchanged in both directions. */
@@ -1429,14 +1567,17 @@ struct DerivedPortMatch {
  * - other pure Funcs are expanded, and Funcs that are sum reductions (a zero
  *   initial value and one update `f(vars) = f(vars) + body`, without an RDom
  *   predicate) become sums over their RVars, which are renamed so that sums
- *   over equal bounds match;
+ *   over equal bounds match; in a type that wraps (not a float or a 32/64-bit
+ *   signed integer), only when the extents are constant and no partial sum
+ *   can leave the type;
  * - + - * (and division by a constant) on floats and on 32/64-bit signed
  *   integers are real arithmetic: products are distributed, like terms are
  *   collected with rational coefficients, and within a sum, factors
  *   invariant in the summation variable are pulled out;
  * - widening float casts are the identity; integer-to-integer and
  *   integer-to-float casts are the identity when the operand's range (from
- *   its type and the sums' extents) is exactly representable; every other
+ *   its type and the sums' extents, exact, and unbounded if it overflows 64
+ *   bits) is exactly representable; every other
  *   cast (a rounding) and every other operation is an opaque node, which
  *   only matches an identical node.
  *
@@ -1570,6 +1711,14 @@ struct StructLayout {
         return true;
     }
 
+    /** The field of the record type that port `i` is stored in (the
+     * encode's input `i` and the decode's output `i`, in the order of
+     * `logical_fields`): its type, and its extent if it is an array. E.g.
+     * a schedule can tell a Func the decode defines (by
+     * ApproximationResult::defining_call() and its index among the call's
+     * ports) as an array field's elements, read as they are. */
+    const StructField &port_field(size_t i) const;
+
 private:
     Type record_type_;
     std::vector<std::string> logical_fields_;
@@ -1609,30 +1758,110 @@ struct LittleEndianScalarPack {
     }
 };
 
-/** Exact fixed-width planar packing. For `(field_bits, positions)`, one byte
- * contains `8/field_bits` planes, each plane spanning `positions` consecutive
- * elements. This component applies no recentering and no lookup policy. Any
- * dimensions after the record dimension pass through unchanged. */
-struct PlanarFieldPack {
-    PlanarFieldPack(int field_bits, int positions);
+/** Lossless packing of unsigned bit fields into integer words. Each field
+ * is an input `(element, record, rest...)`; the output is one `(word,
+ * record, rest...)` Func of type `word`. A field places `count` of its
+ * elements in each word, `bits` bits each, the `i`th at bit `offset + stride
+ * * i`, and interleaves its words `positions` at a time: element `g` of a
+ * record is the digit `slot` of the mixed-radix number
+ * `g = (group * count + slot) * positions + position`, and lives in word
+ * `group * positions + position` at bit `offset + stride * slot`. With
+ * `positions = 1` consecutive elements share a word (dense packing, least
+ * significant first); with `positions = p` element `g` shares its word with
+ * elements `g +- p`, `g +- 2p`... (planar packing, see PlanarFieldPack).
+ *
+ * Every field must produce the same number of words per record (its record
+ * extent divided by `count`), and no two fields' bits may overlap. Encode
+ * masks each element to its `bits`, so values outside
+ * `[0, 2^bits - 1]` are silently truncated. Any dimensions after the record
+ * dimension pass through unchanged. */
+struct BitFields {
+    struct Field {
+        /** The name of the field's input port, and of its decoded Func. */
+        std::string name;
+        /** The width of each element, in bits. */
+        int bits;
+        /** The number of the field's elements in each word. */
+        int count = 1;
+        /** The bit of the word at which the field's first element starts. */
+        int offset = 0;
+        /** The distance in bits between consecutive elements in a word. */
+        int stride = 0;
+        /** The number of consecutive words whose elements interleave. */
+        int positions = 1;
+        /** The type of the decoded elements. */
+        Type type = UInt(8);
+    };
+
+    /** `word` must be an unsigned integer type of at most 64 bits, and each
+     * field's elements must fit in it, without overlapping another's. */
+    BitFields(Type word, std::vector<Field> fields);
 
     std::vector<Func> encode(const std::vector<Func> &inputs) const;
     std::vector<Func> decode(const std::vector<Func> &encoded) const;
 
-    /** (element, record, rest...) fields <-> (position, record, rest...)
-     * bytes. The fields must fit in `field_bits`: encode masks each one to
-     * that width, so values outside [0, 2^field_bits - 1] are silently
-     * truncated. The dimensionality comes from the context, and is unknown
-     * without one. */
+    /** One input per field, named after it, of its type and range `[0,
+     * 2^bits - 1]`, and one `word` output. The dimensionality comes from the
+     * context, and is unknown without one. */
     ApproximationSignature signature(const ApproximationPorts &inputs) const;
 
-    /** Exact for fields in the declared input range. */
+    /** Exact for fields in their declared ranges. */
+    bool lossless() const {
+        return true;
+    }
+
+protected:
+    Type word_;
+    std::vector<Field> fields_;
+};
+
+/** Planar packing of fixed-width fields into bytes: the BitFields of one
+ * field of `field_bits` bits, `8 / field_bits` per byte, whose bytes
+ * interleave `positions` at a time. Byte `p` of each group of `positions`
+ * holds elements `p`, `p + positions`, `p + 2 * positions`... of the group's
+ * `8 / field_bits * positions` elements, least significant bits first. A
+ * record holds any whole number of groups; `positions = 1` packs elements
+ * densely. This component applies no recentering and no lookup policy. */
+struct PlanarFieldPack : BitFields {
+    PlanarFieldPack(int field_bits, int positions);
+
+    /** (element, record, rest...) fields <-> (byte, record, rest...)
+     * bytes. The fields' type comes from the context, and must be an
+     * integer type; their range is `[0, 2^field_bits - 1]`. The
+     * dimensionality comes from the context, and is unknown without one. */
+    ApproximationSignature signature(const ApproximationPorts &inputs) const;
+};
+
+/** Split integers at a bit: `value <-> (low, high)`, `low` the bottom
+ * `low_bits` bits of the value, and `high` the rest, either in place (the
+ * value with its low bits cleared, of the value's type) or, if `shift`,
+ * shifted down by `low_bits`. Decode adds the two back together (so bounds
+ * inference can follow it). `low` is stored in the narrowest unsigned type
+ * that holds `low_bits` bits; a shifted `high` in the narrowest type of the
+ * value's signedness that holds the remaining bits. Shape-preserving: any
+ * dimensions pass through unchanged. For instance, the parts of a value
+ * stored in two different bit planes. */
+struct SplitBits {
+    /** Split values of `type`, an integer type, at bit `low_bits`. */
+    SplitBits(Type type, int low_bits, bool shift = false);
+
+    std::vector<Func> encode(const std::vector<Func> &inputs) const;
+    std::vector<Func> decode(const std::vector<Func> &encoded) const;
+
+    /** `value` <-> `low` and `high`. The dimensionality comes from the
+     * context, and is unknown without one; so does the value's range, from
+     * which the parts' ranges follow. */
+    ApproximationSignature signature(const ApproximationPorts &inputs) const;
+
+    /** Every bit of the value is kept. */
     bool lossless() const {
         return true;
     }
 
 private:
-    int field_bits_, positions_, planes_;
+    Type type_, low_type_, high_type_;
+    int low_bits_;
+    bool shift_;
 };
 
 }  // namespace Halide

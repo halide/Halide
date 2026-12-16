@@ -3,9 +3,12 @@
 #include "ConciseCasts.h"
 #include "ConstantBounds.h"
 #include "Debug.h"
+#include "Deinterleave.h"
+#include "IREquality.h"
 #include "IRMatch.h"
 #include "IRMutator.h"
 #include "IROperator.h"
+#include "IRVisitor.h"
 #include "LLVM_Headers.h"
 #include "OptimizeShuffles.h"
 #include "Simplify.h"
@@ -13,6 +16,8 @@
 #include "Util.h"
 
 #include <algorithm>
+#include <map>
+#include <optional>
 
 namespace Halide {
 namespace Internal {
@@ -53,6 +58,8 @@ protected:
     // @{
     void visit(const Add *) override;
     void visit(const Sub *) override;
+    void visit(const Mul *) override;
+    void visit(const Mod *) override;
     void visit(const Cast *) override;
     void visit(const Call *) override;
     void visit(const GT *) override;
@@ -65,6 +72,8 @@ protected:
     void visit(const Allocate *) override;
     void visit(const Load *) override;
     void visit(const Store *) override;
+    void visit(const Let *) override;
+    void visit(const LetStmt *) override;
     void codegen_vector_reduce(const VectorReduce *, const Expr &init) override;
     // @}
 
@@ -73,6 +82,12 @@ protected:
 
 private:
     Scope<MemoryType> mem_type;
+
+    /** Let-bound vectors of constants (lane patterns lifted by CSE), for
+     * the pattern matching that needs their lanes. */
+    std::map<std::string, Expr> constant_lets;
+    template<typename LetOrLetStmt>
+    void visit_let(const LetOrLetStmt *op);
 };
 
 CodeGen_X86::CodeGen_X86(Target t)
@@ -108,6 +123,10 @@ const x86Intrinsic intrinsic_defs[] = {
     {"abs_i16x8", UInt(16, 8), "abs", {Int(16, 8)}, Target::SSE41},
     {"abs_i32x4", UInt(32, 4), "abs", {Int(32, 4)}, Target::SSE41},
     {"abs_f32x4", Float(32, 4), "abs", {Float(32, 4)}},
+
+    // a * sign(b) (zero where b is). AVX-512 has no zmm version.
+    {"llvm.x86.avx2.psign.b", Int(8, 32), "sign", {Int(8, 32), Int(8, 32)}, Target::AVX2},
+    {"llvm.x86.ssse3.psign.b.128", Int(8, 16), "sign", {Int(8, 16), Int(8, 16)}, Target::SSE41},
 
     {"round_f32x4", Float(32, 4), "round", {Float(32, 4)}, Target::SSE41},
     {"round_f64x2", Float(64, 2), "round", {Float(64, 2)}, Target::SSE41},
@@ -468,6 +487,79 @@ void CodeGen_X86::visit(const NE *op) {
     codegen(!(op->a == op->b));
 }
 
+namespace {
+
+// Free of variables and loads: a constant once LLVM folds it.
+bool is_constant_expr(const Expr &e) {
+    bool constant = true;
+    visit_with(e.get(), [&](auto *self, const Variable *) { constant = false; },  //
+               [&](auto *self, const Load *) { constant = false; });
+    return constant;
+}
+
+// An 8-bit vector's bits at constant, per-lane positions c, (x >> c) % 2 or
+// (x >> c) & 1, as a test of x & (1 << c): x86 has no byte shifts (LLVM
+// widens to words, shifts and packs; seven ops), but tests bytes in two.
+Expr byte_bit_test(const Expr &e) {
+    const Type &t = e.type();
+    if (!t.is_vector() || t.bits() != 8) {
+        return Expr();
+    }
+    Expr shifted;
+    if (const Mod *m = e.as<Mod>(); m && is_const(m->b, 2)) {
+        shifted = m->a;
+    } else if (const Call *c = Call::as_intrinsic(e, {Call::bitwise_and}); c && is_const_one(c->args[1])) {
+        shifted = c->args[0];
+    }
+    const Call *shift = Call::as_intrinsic(shifted, {Call::shift_right});
+    if (!shift || shift->args[1].as<Broadcast>() || !is_constant_expr(shift->args[1]) ||
+        !ConstantInterval(0, 7).contains(constant_integer_bounds(shift->args[1]))) {
+        return Expr();
+    }
+    const Expr &x = shift->args[0], &c = shift->args[1];
+    Expr one = make_one(t);
+    return select((x & (make_one(x.type()) << c)) != make_zero(x.type()), one, make_zero(t));
+}
+
+}  // namespace
+
+void CodeGen_X86::visit(const Mod *op) {
+    if (Expr e = byte_bit_test(op); e.defined()) {
+        value = codegen(e);
+        return;
+    }
+    CodeGen_CPU::visit(op);
+}
+
+void CodeGen_X86::visit(const Mul *op) {
+    // x86 has no byte multiply. By a factor in [-1, 1], it is psignb; in
+    // [0, 1], a mask (LLVM folds it into the factor's select).
+    if (op->type.is_int() && op->type.bits() == 8 && op->type.is_vector()) {
+        auto is_sign = [](const Expr &e) {
+            return ConstantInterval(-1, 1).contains(constant_integer_bounds(e));
+        };
+        auto is_bit = [](const Expr &e) {
+            return ConstantInterval(0, 1).contains(constant_integer_bounds(e));
+        };
+        if (is_bit(op->b) || is_bit(op->a)) {
+            const Expr &bit = is_bit(op->b) ? op->b : op->a, &other = is_bit(op->b) ? op->a : op->b;
+            value = codegen(other & (make_zero(op->type) - bit));
+            return;
+        }
+        Value *v = nullptr;
+        if (is_sign(op->b)) {
+            v = call_overloaded_intrin(op->type, "sign", {op->a, op->b});
+        } else if (is_sign(op->a)) {
+            v = call_overloaded_intrin(op->type, "sign", {op->b, op->a});
+        }
+        if (v) {
+            value = v;
+            return;
+        }
+    }
+    CodeGen_CPU::visit(op);
+}
+
 void CodeGen_X86::visit(const Select *op) {
     if (op->type.is_vector()) {
         // LLVM handles selects on vector conditions much better at native width
@@ -542,6 +634,22 @@ void CodeGen_X86::visit(const Cast *op) {
         }
     }
 
+    // An 8-bit cast of a u8 x u8 product shifted right by 8 or more is that
+    // u8 mul_shift_right (which then never saturates), lowered below. (Only
+    // when that lowering applies: the generic one is this cast.)
+    if (const Call *shr = Call::as_intrinsic(op->value, {Call::shift_right});
+        shr && dst.bits() == 8 && src == UInt(16, dst.lanes()) && dst.lanes() % 16 == 0) {
+        const Call *mul = Call::as_intrinsic(shr->args[0], {Call::widening_mul});
+        auto shift = as_const_uint(shr->args[1]);
+        if (mul && shift && *shift >= 8 && *shift < 16 &&
+            mul->args[0].type().element_of() == UInt(8) &&
+            mul->args[1].type().element_of() == UInt(8)) {
+            Expr m = mul_shift_right(mul->args[0], mul->args[1], (int)*shift);
+            value = codegen(reinterpret(dst, m));
+            return;
+        }
+    }
+
     if (const Call *widening_op = Call::as_intrinsic(op->value, {Call::widening_mul, Call::widening_add, Call::widening_sub})) {
         bool should_upcast_args_to_dst_type =
             dst.can_represent(widening_op->args[0].type()) &&
@@ -611,6 +719,11 @@ void CodeGen_X86::visit(const Call *op) {
         return;
     }
 
+    if (Expr e = byte_bit_test(op); e.defined()) {
+        value = codegen(e);
+        return;
+    }
+
     if (!op->type.is_vector()) {
         // We only have peephole optimizations for vectors beyond this point.
         CodeGen_CPU::visit(op);
@@ -639,6 +752,32 @@ void CodeGen_X86::visit(const Call *op) {
                 codegen(mul_shift_right(op->args[0], op->args[1] << shift_left, 16));
                 return;
             }
+        }
+    } else if (op->type.element_of() == UInt(8) &&
+               op->type.lanes() % 16 == 0 &&
+               op->is_intrinsic(Call::mul_shift_right)) {
+        // x86 has no 8-bit multiply. LLVM widens both halves to 16 bits,
+        // multiplies and packs back; instead take the even and odd bytes'
+        // high halves with pmulhuw on 16-bit lanes in place: (a_even << 8) *
+        // b_even >> 16 is a_even * b_even >> 8, and the odd bytes' product
+        // a_odd * b_odd (both masked to the high byte) has its high byte in
+        // place. (At least a 128-bit vector, so pmulhuw always matches: the
+        // generic lowering of a 16-bit mul_shift_right may narrow it back.)
+        internal_assert(op->args.size() == 3);
+        auto shift = as_const_uint(op->args[2]);
+        if (shift && *shift >= 8 && *shift < 16) {
+            Type wide = UInt(16, op->type.lanes() / 2);
+            Expr a = reinterpret(wide, op->args[0]);
+            Expr b = reinterpret(wide, op->args[1]);
+            Expr hi = make_const(wide, 0xff00);
+            Expr even = mul_shift_right(a << 8, b & make_const(wide, 0x00ff), 16);
+            Expr odd = mul_shift_right(a & hi, b & hi, 16) & hi;
+            Expr r = reinterpret(op->type, simplify(even | odd));
+            if (*shift > 8) {
+                r = r >> make_const(op->type, *shift - 8);
+            }
+            codegen(r);
+            return;
         }
     } else if (op->type.is_int() &&
                op->type.bits() <= 16 &&
@@ -783,6 +922,45 @@ void CodeGen_X86::visit(const Call *op) {
     CodeGen_CPU::visit(op);
 }
 
+template<typename LetOrLetStmt>
+void CodeGen_X86::visit_let(const LetOrLetStmt *op) {
+    bool constant = op->value.type().is_vector();
+    if (constant) {
+        visit_with(
+            op->value,
+            [&](auto *self, const Variable *) { constant = false; },
+            [&](auto *self, const Load *) { constant = false; },
+            [&](auto *self, const Call *c) {
+                constant = constant && c->is_pure();
+                self->visit_base(c);
+            });
+    }
+    if (!constant) {
+        CodeGen_CPU::visit(op);
+        return;
+    }
+    auto it = constant_lets.find(op->name);
+    std::optional<Expr> shadowed;
+    if (it != constant_lets.end()) {
+        shadowed = it->second;
+    }
+    constant_lets[op->name] = op->value;
+    CodeGen_CPU::visit(op);
+    if (shadowed) {
+        constant_lets[op->name] = *shadowed;
+    } else {
+        constant_lets.erase(op->name);
+    }
+}
+
+void CodeGen_X86::visit(const Let *op) {
+    visit_let(op);
+}
+
+void CodeGen_X86::visit(const LetStmt *op) {
+    visit_let(op);
+}
+
 void CodeGen_X86::codegen_vector_reduce(const VectorReduce *op, const Expr &init) {
     if (op->op != VectorReduce::Add && op->op != VectorReduce::SaturatingAdd) {
         CodeGen_CPU::codegen_vector_reduce(op, init);
@@ -842,6 +1020,225 @@ void CodeGen_X86::codegen_vector_reduce(const VectorReduce *op, const Expr &init
     };
 
     std::vector<Expr> matches;
+
+    // VNNI's 4-way dot product (vpdpbusd) multiplies unsigned by signed
+    // bytes. Rewrite a signed one exactly: with an operand known to be
+    // non-negative, as unsigned; else with a = (a ^ 0x80) - 128, as the
+    // unsigned dot of a ^ 0x80 minus 128 times b's sums, which depend on b
+    // alone (shared by dots against the same b).
+    if (op->op == VectorReduce::Add && factor == 4 && target.has_feature(Target::AVX512_Zen4) &&
+        expr_match(i32(widening_mul(wild_i8x_, wild_i8x_)), op->value, matches)) {
+        Expr a = matches[0], b = matches[1];
+        const Type u8_type = UInt(8, a.type().lanes());
+        auto dot = [&](const Expr &u, const Expr &s) {
+            return VectorReduce::make(VectorReduce::Add, i32(widening_mul(u, s)), op->type.lanes());
+        };
+        auto non_negative = [](const Expr &e) {
+            ConstantInterval c = constant_integer_bounds(e);
+            return c.min_defined && c.min >= 0;
+        };
+        if (non_negative(b)) {
+            std::swap(a, b);
+        }
+        if (non_negative(a)) {
+            Expr d = dot(cast(u8_type, a), b);
+            codegen_vector_reduce(d.as<VectorReduce>(), init);
+            return;
+        }
+        // With an operand known not to be -128, move the other's sign onto
+        // it: a * b = |a| * (a < 0 ? -b : b), exact, one dot (vpsignb).
+        auto not_int8_min = [](const Expr &e) {
+            ConstantInterval c = constant_integer_bounds(e);
+            return c.min_defined && c.min > -128;
+        };
+        // Not when an operand is itself a sign (in [-1, 1]): the bias form's
+        // correction depends on the other operand alone and is shared across
+        // a gemm tile, where a psignb per product measured slower.
+        auto is_sign = [](const Expr &e) {
+            return ConstantInterval(-1, 1).contains(constant_integer_bounds(e));
+        };
+        const bool use_sign = !is_sign(a) && !is_sign(b);
+        if (use_sign && not_int8_min(a) && !not_int8_min(b)) {
+            std::swap(a, b);
+        }
+        if (use_sign && not_int8_min(b)) {
+            const std::string a_name = unique_name('a'), b_name = unique_name('b');
+            sym_push(a_name, codegen(a));
+            a = Variable::make(a.type(), a_name);
+            Value *signed_b = call_overloaded_intrin(b.type(), "sign", {b, a});
+            if (!signed_b) {
+                signed_b = codegen(select(a < make_zero(a.type()), -b, b));
+            }
+            sym_push(b_name, signed_b);
+            Expr d = dot(abs(a), Variable::make(b.type(), b_name));
+            codegen_vector_reduce(d.as<VectorReduce>(), init);
+            sym_pop(b_name);
+            sym_pop(a_name);
+            return;
+        }
+        const Expr bias = make_const(u8_type, 128);
+        Expr d = dot(reinterpret(u8_type, a) ^ bias, b);
+        codegen_vector_reduce(d.as<VectorReduce>(), init);
+        Value *biased = value;
+        // (a zero init: VNNI accumulates)
+        Expr sums = dot(bias, b);
+        codegen_vector_reduce(sums.as<VectorReduce>(), make_zero(op->type));
+        value = builder->CreateSub(biased, value);
+        return;
+    }
+
+    // A 4-way (or wider) dot product of three 8-bit factors, one of them
+    // uniform over each pair of adjacent lanes (a scale per group of
+    // values): the other two's pair sums with pmaddubsw (when they provably
+    // fit int16), then times the scale and summed in pairs with pmaddwd,
+    // rather than an 8-bit product of the scale and a factor first.
+    if (op->op == VectorReduce::Add && factor % 4 == 0 && op->type.is_int() && op->type.bits() == 32 &&
+        target.has_feature(Target::AVX2)) {
+        const int lanes = op->value.type().lanes();
+        std::vector<Expr> leaves;
+        // (multiplies that can't wrap, or at the reduction's width, where
+        // wrapping commutes)
+        std::function<void(const Expr &)> factors = [&](const Expr &e) {
+            const Call *c = Call::as_intrinsic(e, {Call::widening_mul, Call::widen_right_mul});
+            const Mul *m = e.as<Mul>();
+            const Cast *cast = e.as<Cast>();
+            if (c) {
+                factors(c->args[0]);
+                factors(c->args[1]);
+            } else if (m && (m->type.bits() == 32 ||
+                             ConstantInterval::bounds_of_type(m->type).contains(constant_integer_bounds(e)))) {
+                factors(m->a);
+                factors(m->b);
+            } else if (cast && cast->type.is_int_or_uint() && cast->value.type().is_int_or_uint() &&
+                       cast->type.can_represent(cast->value.type())) {
+                factors(cast->value);
+            } else {
+                leaves.push_back(e);
+            }
+        };
+        factors(op->value);
+        auto pairwise_uniform = [&](Expr e) {
+            if (equal(simplify(extract_even_lanes(e)), simplify(extract_odd_lanes(e)))) {
+                return true;
+            }
+            // (lane by lane, with the constant lets' lanes: strided slices of
+            // shuffles the simplifier doesn't canonicalize, e.g. of a concat
+            // of broadcasts)
+            e = substitute(constant_lets, e);
+            for (int i = 0; i < e.type().lanes(); i += 2) {
+                if (!equal(simplify(extract_lane(e, i)), simplify(extract_lane(e, i + 1)))) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        // (exact by the value's bounds, too)
+        auto narrow = [](Type t, const Expr &e) {
+            Expr n = lossless_cast(t, e);
+            if (!n.defined() && e.type().is_int_or_uint() &&
+                ConstantInterval::bounds_of_type(t).contains(constant_integer_bounds(e))) {
+                n = cast(t, e);
+            }
+            return n;
+        };
+        // (a table lookup's values are its table's: codes decoded by a LUT)
+        auto bounds = [](const Expr &e) {
+            const Call *c = Call::as_intrinsic(e, {Call::dynamic_shuffle});
+            return constant_integer_bounds(c ? c->args[0] : e);
+        };
+        auto is_sign = [&](const Expr &e) {
+            return ConstantInterval(-1, 1).contains(bounds(e));
+        };
+        auto not_int8_min = [&](const Expr &e) {
+            ConstantInterval c = bounds(e);
+            return c.min_defined && c.min > -128;
+        };
+        auto magnitude = [&](const Expr &e) {
+            ConstantInterval c = bounds(e);
+            return c.is_bounded() ? std::max(-c.min, c.max) : INT64_MAX;
+        };
+        const size_t n = leaves.size();
+        for (size_t i = 0; (n == 3 || n == 4) && i < n; i++) {
+            Expr s = narrow(Int(16, lanes), leaves[i]);
+            if (!s.defined() || !pairwise_uniform(leaves[i])) {
+                continue;
+            }
+            std::vector<Expr> others;
+            for (size_t j = 0; j < n; j++) {
+                if (j != i) others.push_back(leaves[j]);
+            }
+            // A fourth factor in [-1, 1] (a sign): onto a signed factor that
+            // can't be -128 (psignb, exact), preferring one beside an
+            // unsigned factor
+            if (others.size() == 3) {
+                auto sign = std::find_if(others.begin(), others.end(), is_sign);
+                if (sign == others.end()) {
+                    continue;
+                }
+                Expr sg = narrow(Int(8, lanes), *sign);
+                others.erase(sign);
+                int onto = -1;
+                for (int j = 0; j < 2; j++) {
+                    Expr y = narrow(Int(8, lanes), others[j]);
+                    if (y.defined() && not_int8_min(y) && sg.defined() && (onto < 0 || narrow(UInt(8, lanes), others[1 - j]).defined())) {
+                        onto = j;
+                    }
+                }
+                if (onto < 0) {
+                    continue;
+                }
+                others[onto] = narrow(Int(8, lanes), others[onto]) * sg;
+            }
+            Expr x = others[0], y = others[1];
+            Expr u = narrow(UInt(8, lanes), x), v = narrow(Int(8, lanes), y);
+            if (!u.defined() || !v.defined()) {
+                u = narrow(UInt(8, lanes), y);
+                v = narrow(Int(8, lanes), x);
+            }
+            // Both signed: x * y = |x| * (x < 0 ? -y : y), exact with y not
+            // -128 (psignb); the sign onto the narrower one (the other's
+            // abs then shared by the dots against it)
+            std::string a_name, b_name;
+            if (!u.defined() || !v.defined()) {
+                Expr a = narrow(Int(8, lanes), x), b = narrow(Int(8, lanes), y);
+                if (!a.defined() || !b.defined()) {
+                    continue;
+                }
+                if (!not_int8_min(b) || (not_int8_min(a) && magnitude(a) < magnitude(b))) {
+                    std::swap(a, b);
+                }
+                if (!not_int8_min(b) ||
+                    !ConstantInterval(INT16_MIN, INT16_MAX).contains(bounds(abs(a)) * bounds(b) * 2)) {
+                    continue;
+                }
+                a_name = unique_name('a');
+                b_name = unique_name('b');
+                sym_push(a_name, codegen(a));
+                Expr av = Variable::make(a.type(), a_name);
+                Value *signed_b = call_overloaded_intrin(b.type(), "sign", {b, av});
+                if (!signed_b) {
+                    signed_b = codegen(select(av < make_zero(a.type()), -b, b));
+                }
+                sym_push(b_name, signed_b);
+                u = abs(av);
+                v = Variable::make(b.type(), b_name);
+            } else if (!ConstantInterval(INT16_MIN, INT16_MAX).contains(constant_integer_bounds(u) * constant_integer_bounds(v) * 2)) {
+                continue;
+            }
+            Expr pairs = VectorReduce::make(VectorReduce::SaturatingAdd, widening_mul(u, v), lanes / 2);
+            Expr scaled = VectorReduce::make(VectorReduce::Add, widening_mul(pairs, extract_even_lanes(s)), lanes / 4);
+            if (factor > 4) {
+                scaled = VectorReduce::make(VectorReduce::Add, scaled, op->type.lanes());
+            }
+            codegen_vector_reduce(scaled.as<VectorReduce>(), init);
+            if (!a_name.empty()) {
+                sym_pop(b_name);
+                sym_pop(a_name);
+            }
+            return;
+        }
+    }
+
     for (const Pattern &p : patterns) {
         if (op->op != p.reduce_op || p.factor != factor) {
             continue;
@@ -1894,6 +2291,7 @@ string CodeGen_X86::mattrs() const {
     if (target.has_feature(Target::AVX512_SapphireRapids)) {
         attrs.emplace_back("+amx-int8");
         attrs.emplace_back("+amx-bf16");
+        attrs.emplace_back("+avx512fp16");
     }
     if (gather_might_be_slow(target)) {
         attrs.emplace_back("+prefer-no-gather");

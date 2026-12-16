@@ -415,6 +415,23 @@ dot.update().eager_inline(rest);
 FuncVec parts = dot.update().hoist_invariants({codes});
 ```
 
+A component also has its two ends: `stored_components(tag)`, the Funcs the
+decode first reads it as (split out of the encoded form: a record layout's
+fields, or the encoded Funcs themselves when planar), and
+`decoded_components(tag)`, the Funcs it is decoded to (what the decode combines
+with the other components: a quantizer's decode's inputs). Comparing the two
+tells whether the decode changes the component (e.g. its type), without matching
+definitions. And `defining_call(f)` is the trace node of the stage call that
+defines `f`; with `Approximation::target<T>()` (the unit if it is a `T`, like
+`std::function::target()`), a schedule reads the parameters of a unit of its own
+behind a Func, e.g. a lookup table's size:
+
+```cpp
+const ApproximationTraceNode *call = r.defining_call(f);
+const MyTable *t = call ? call->stage.target<MyTable>() : nullptr;
+bool small = t && t->entries * f.type().bytes() <= 16;
+```
+
 ### Signatures and validation
 
 ```cpp
@@ -723,10 +740,13 @@ splitting a sum); it must read the decode-side Funcs (`port.from`), so call it
 before inlining the decode. The variant matches `term` against `port.definition`
 (below), and on success replaces every call to `term` in `consumers` with a read
 of `port.stored` at the matched arguments, like the eager `substitute_calls` of
-`approximate_by`. A mismatch, or a port with no declared bound, is an error that
-prints both normal forms. The returned `DerivedSubstitution` holds the
-`replacement` Func, the `port_args`, and the lossy `error_bound` of
-`|replacement - term|` (or `exact`).
+`approximate_by`, cast to `term`'s type. A mismatch, or a port with no declared
+bound, is an error that prints both normal forms. So is a stored type that
+`term`'s type does not represent exactly (`Type::can_represent`): a float16,
+bfloat16, or int16 port can replace a float32 term, but a bfloat16 port cannot
+replace a float16 term, nor a float16 port a bfloat16 one. The returned
+`DerivedSubstitution` holds the `replacement` Func, the `port_args`, and the
+lossy `error_bound` of `|replacement - term|` (or `exact`).
 
 With `DerivedPortCheck::Runtime` the replacement also evaluates the definition
 where it reads the port and `require()`s `|stored - definition| <= bound` (or
@@ -742,17 +762,28 @@ compares them exactly; nothing is evaluated.
   arguments simplified. Other pure Funcs are expanded. A Func that is a sum
   reduction (zero initial value, one update `f(v) = f(v) + body`, no RDom
   predicate) becomes a sum over its RVars, which are renamed to binders so that
-  sums over equal bounds match regardless of names.
+  sums over equal bounds match regardless of names. If its type wraps (anything
+  but a float or a 32/64-bit signed integer), it is a sum only when its extents
+  are constants and no partial sum can leave the type: the type's range must
+  contain `range(init) + [0, n] * range(body)`, `n` the number of iterations.
+  Otherwise it is an opaque atom.
 - `+`, `-`, `*` (and division by a constant) on floats and on 32/64-bit signed
   integers are real arithmetic: products are distributed, like terms collected
   with rational coefficients, and factors invariant in a summation variable are
-  pulled out of the sum, so `d * sum(q)` and `sum(d * q)` match.
+  pulled out of the sum, so `d * sum(q)` and `sum(d * q)` match. A sum of a term
+  with no factor in the variable is the term times `max(extent, 0)` (simply the
+  extent when that is provably nonnegative), since a negative extent runs no
+  iterations.
 - Widening float casts are the identity. Integer-to-integer and integer-to-float
   casts are the identity when the operand's range (from its type and the extents
-  of the sums) is exactly representable in the result. Every other cast is a
-  rounding and, like every other operation, an opaque node that only matches an
-  identical node: rounding is never the identity. `strict_float` wrappers are
-  looked through.
+  of the sums, computed exactly in 64-bit integers and unbounded on overflow) is
+  exactly representable in the result. Every other cast is a rounding and, like
+  every other operation, an opaque node that only matches an identical node:
+  rounding is never the identity. An opaque node is identified by its operation,
+  its result type wherever the value depends on it (casts, integer arithmetic
+  that may wrap, intrinsics such as `saturating_add`), and its operands; a float
+  constant that is not a small dyadic rational, by its exact value.
+  `strict_float` wrappers are looked through.
 - The arguments come from unifying each call to a port in the definition with
   one in the term, e.g. `codes(r, b)` in `psi` against `codes(r, b + 1)` in the
   term gives `port_args = {b + 1}`. A definition argument may also be affine in

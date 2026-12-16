@@ -549,8 +549,7 @@ int test_affine_arguments() {
         CHECK(m.matched && Internal::equal(Internal::simplify(m.port_args[0] - (t + 1)), 0));
     }
 
-    // Read through the port: approximate_by needs a stored type that widens
-    // exactly to the term's, so this port stores floats.
+    // Read through the port, here stored as floats.
     {
         AffinePort a = setup("read", [](Expr t, Expr r, Expr b) { return t * SUB + r; }, Float(32));
         Func term("read_term"), consumer("read_consumer");
@@ -608,6 +607,242 @@ int test_affine_arguments() {
         m = match_derived_port(short_sum, a.port);
         CHECK(!m.matched && m.reason.find("differ") != std::string::npos);
     }
+    return 0;
+}
+
+// A port derived from Int8Codes's codes (k, b) of a fresh Func by
+// `definition`.
+struct CodesPort {
+    ApproximationResult res;
+    DerivedPort port;
+
+    CodesPort(const std::string &name, Derive::Definition definition) {
+        const int blocks = 2;
+        Buffer<float> xb(AB * blocks);
+        for (int i = 0; i < AB * blocks; i++) {
+            xb(i) = (float)((i * 37) % 255 - 127);
+        }
+        Func x(name + "_x"), use(name + "_use");
+        Var i("i");
+        x(i) = xb(i);
+        use(i) = x(i);
+        res = x.approximate_by(Compose{BlockReshape{AB}, Int8Codes{}, Derive{name, {"codes"}, std::move(definition)}}, {use});
+        port = res.derived_port(name);
+    }
+};
+
+// approximate_by reads the stored value cast to the term's type, so every
+// value of the stored type must be exact in the term's.
+int test_stored_types() {
+    struct Case {
+        Type stored, term;
+        bool ok;
+    };
+    for (const Case &c : std::vector<Case>{{Float(16), Float(32), true},
+                                           {BFloat(16), Float(32), true},
+                                           {Float(32), Float(64), true},
+                                           {Int(16), Int(32), true},
+                                           {Int(16), Float(32), true},
+                                           {Int(8), Float(16), true},
+                                           {BFloat(16), Float(16), false},
+                                           {Float(16), BFloat(16), false},
+                                           {Int(32), Float(32), false},
+                                           {Int(16), Int(8), false}}) {
+        Type stored = c.stored;
+        CodesPort a("widen", [=](const std::vector<Func> &from) {
+            Func s("widen_stored");
+            Var k("k"), b("b");
+            s(k, b) = cast(stored, from[0](k, b));
+            return s;
+        });
+        Var k("k"), b("b");
+        Func term("widen_term"), consumer("widen_consumer");
+        term(k, b) = cast(c.term, a.port.from[0](k, b));
+        consumer(k, b) = cast<double>(term(k, b));
+        if (!c.ok) {
+            CHECK(fails_with([&]() { term.approximate_by(a.port, {consumer}); }, "does not widen exactly"));
+            continue;
+        }
+        Buffer<double> before = consumer.realize({AB, 2});
+        DerivedSubstitution sub = term.approximate_by(a.port, {consumer});
+        CHECK(sub.replacement.defined() && sub.exact);
+        Buffer<double> after = consumer.realize({AB, 2});
+        for (int bb = 0; bb < 2; bb++) {
+            for (int kk = 0; kk < AB; kk++) {
+                CHECK(after(kk, bb) == before(kk, bb));
+            }
+        }
+    }
+    return 0;
+}
+
+// A sum of a term free of the reduction variable is the term times the
+// number of iterations: the extent, or zero if the extent is negative. (The
+// sums read r - r: an update sums over only the RDoms it uses.)
+int test_free_sum_extent() {
+    Param<int16_t> n("n");
+    Param<uint8_t> u("u");
+    Var b("b");
+    auto scaled = [](Expr count) {
+        return [=](const std::vector<Func> &from) {
+            Func s("scaled_stored");
+            Var b("b");
+            s(b) = cast<float>(from[0](0, b)) * cast<float>(count);
+            return s;
+        };
+    };
+    auto summed = [](Expr extent) {
+        return [=](const std::vector<Func> &from) {
+            Func s("summed_stored");
+            Var b("b");
+            RDom r(0, extent, "summed_r");
+            s(b) = 0.0f;
+            s(b) += cast<float>(from[0](r - r, b));
+            return s;
+        };
+    };
+    auto term_for = [&](const DerivedPort &port, Expr extent) {
+        Func term("free_term");
+        RDom r(0, extent, "free_r");
+        term(b) = 0.0f;
+        term(b) += cast<float>(port.from[0](r - r, b));
+        return term;
+    };
+
+    // n may be negative: the sum is not codes(0, b) * n.
+    CodesPort neg("neg", scaled(n));
+    DerivedPortMatch m = match_derived_port(term_for(neg.port, cast<int>(n)), neg.port);
+    CHECK(!m.matched && m.reason.find("differ") != std::string::npos);
+    // ...but it is the same sum written as one.
+    CodesPort neg_sum("neg_sum", summed(cast<int>(n)));
+    CHECK(match_derived_port(term_for(neg_sum.port, cast<int>(n)), neg_sum.port).matched);
+    // u is not negative.
+    CodesPort pos("pos", scaled(u));
+    CHECK(match_derived_port(term_for(pos.port, cast<int>(u)), pos.port).matched);
+    return 0;
+}
+
+// The range of an integer polynomial, which decides whether its cast to a
+// float is exact, is exact too: 128 x y + 1, for an int32 x and an int16 y,
+// reaches 2^53 + 1, which a double rounds to 2^53, the largest integer that
+// every double below it represents. So the cast to double of it is a rounding,
+// unlike that of 128 x y.
+int test_poly_range() {
+    Param<int32_t> x("x");
+    Param<int16_t> y("y");
+    Var b("b");
+    auto port_for = [&](const std::string &name, int scale) {
+        Expr xy = cast<int64_t>(x) * cast<int64_t>(y) * scale;
+        return CodesPort(name, [=](const std::vector<Func> &from) {
+            Func s(name + "_stored");
+            Var b("b");
+            s(b) = cast<double>(from[0](0, b)) + cast<double>(xy + 1);
+            return s;
+        });
+    };
+    auto term_for = [&](const DerivedPort &port, int scale) {
+        Func term("poly_range_term");
+        term(b) = cast<double>(port.from[0](0, b)) + cast<double>(cast<int64_t>(x) * cast<int64_t>(y) * scale) + Expr(1.0);
+        return term;
+    };
+    CodesPort big = port_for("poly_big", 128);
+    DerivedPortMatch m = match_derived_port(term_for(big.port, 128), big.port);
+    CHECK(!m.matched && m.reason.find("differ") != std::string::npos);
+    CodesPort small = port_for("poly_small", 64);
+    CHECK(match_derived_port(term_for(small.port, 64), small.port).matched);
+    return 0;
+}
+
+// A sum reduction in a type that wraps (here narrower than 32 bits) is the
+// polynomial sum of its terms only if no partial sum leaves the type: four
+// int8 codes sum to as much as 508, which an Int(8) accumulator wraps, but
+// fit an Int(16) one.
+int test_narrow_sum() {
+    Var b("b");
+    auto port_for = [](const std::string &name, Type acc) {
+        return CodesPort(name, [=](const std::vector<Func> &from) {
+            Func s(name + "_acc"), d(name + "_stored");
+            Var b("b");
+            RDom r(0, 4, name + "_r");
+            s(b) = cast(acc, 0);
+            s(b) += cast(acc, from[0](r, b));
+            d(b) = cast<int32_t>(s(b));
+            return d;
+        });
+    };
+    auto term_for = [&](const DerivedPort &port) {
+        Func term("narrow_sum_term");
+        RDom r(0, 4, "narrow_sum_r");
+        term(b) = 0;
+        term(b) += cast<int32_t>(port.from[0](r, b));
+        return term;
+    };
+    CodesPort wraps = port_for("narrow_i8", Int(8));
+    CHECK(!match_derived_port(term_for(wraps.port), wraps.port).matched);
+    CodesPort fits = port_for("narrow_i16", Int(16));
+    CHECK(match_derived_port(term_for(fits.port), fits.port).matched);
+    return 0;
+}
+
+// A width-dependent intrinsic on narrow operands is not the same as on
+// widened ones, even where the widening casts are exact.
+int test_intrinsic_width() {
+    Var b("b");
+    CodesPort sat("sat_i8", [](const std::vector<Func> &from) {
+        Func d("sat_i8_stored");
+        Var b("b");
+        d(b) = cast<int32_t>(saturating_add(from[0](0, b), from[0](1, b)));
+        return d;
+    });
+    Func wide("sat_wide_term");
+    wide(b) = cast<int32_t>(saturating_add(cast<int16_t>(sat.port.from[0](0, b)),
+                                           cast<int16_t>(sat.port.from[0](1, b))));
+    CHECK(!match_derived_port(wide, sat.port).matched);
+    Func same("sat_same_term");
+    same(b) = cast<int32_t>(saturating_add(sat.port.from[0](0, b), sat.port.from[0](1, b)));
+    CHECK(match_derived_port(same, sat.port).matched);
+    return 0;
+}
+
+// Constants that are not exact rationals must not be identified by their
+// printed form.
+int test_float_constant_atoms() {
+    Var b("b");
+    const float big = 1e-20f, next = std::nextafter(1e-20f, INFINITY);
+    CodesPort scaled("big_scaled", [=](const std::vector<Func> &from) {
+        Func d("big_scaled_stored");
+        Var b("b");
+        d(b) = cast<float>(from[0](0, b)) * big;
+        return d;
+    });
+    Func other("big_other_term");
+    other(b) = cast<float>(scaled.port.from[0](0, b)) * next;
+    CHECK(!match_derived_port(other, scaled.port).matched);
+    Func same("big_same_term");
+    same(b) = cast<float>(scaled.port.from[0](0, b)) * big;
+    CHECK(match_derived_port(same, scaled.port).matched);
+    return 0;
+}
+
+// Index expressions are compared exactly, including their float constants.
+int test_float_constant_indices() {
+    Var b("b");
+    Buffer<float> lut(64);
+    lut.fill(1.0f);
+    const float c = 0.1f, next = std::nextafter(0.1f, 1.0f);
+    auto index = [](const Expr &b, float k) { return cast<int>(cast<float>(b) * k); };
+    CodesPort looked("lut_scaled", [=](const std::vector<Func> &from) {
+        Func d("lut_scaled_stored");
+        Var b("b");
+        d(b) = cast<float>(from[0](0, b)) * lut(index(b, c));
+        return d;
+    });
+    Func other("lut_other_term");
+    other(b) = cast<float>(looked.port.from[0](0, b)) * lut(index(b, next));
+    CHECK(!match_derived_port(other, looked.port).matched);
+    Func same("lut_same_term");
+    same(b) = cast<float>(looked.port.from[0](0, b)) * lut(index(b, c));
+    CHECK(match_derived_port(same, looked.port).matched);
     return 0;
 }
 
@@ -796,6 +1031,13 @@ int main(int argc, char **argv) {
                                            {"substitution", test_substitution},
                                            {"argument_mapping", test_argument_mapping},
                                            {"affine_arguments", test_affine_arguments},
+                                           {"stored_types", test_stored_types},
+                                           {"free_sum_extent", test_free_sum_extent},
+                                           {"poly_range", test_poly_range},
+                                           {"narrow_sum", test_narrow_sum},
+                                           {"intrinsic_width", test_intrinsic_width},
+                                           {"float_constant_atoms", test_float_constant_atoms},
+                                           {"float_constant_indices", test_float_constant_indices},
                                            {"after_sever", test_after_sever},
                                            {"rejections", test_rejections},
                                            {"runtime_check", test_runtime_check},

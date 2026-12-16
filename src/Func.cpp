@@ -38,6 +38,7 @@
 #include "Inline.h"
 #include "LLVM_Output.h"
 #include "Lower.h"
+#include "Monotonic.h"
 #include "Param.h"
 #include "PrintLoopNest.h"
 #include "RealizationOrder.h"
@@ -435,6 +436,16 @@ bool is_const_assignment(const string &func_name, const vector<Expr> &args, cons
              rhs_checker.has_rvar);
 }
 
+// Whether an update may run its reduction in any order (see
+// Stage::is_order_independent()).
+bool can_reorder_reduction(const string &func_name, const vector<Expr> &args, const vector<Expr> &values) {
+    if (is_const_assignment(func_name, args, values)) {
+        return true;
+    }
+    const auto &prover_result = prove_associativity(func_name, args, values);
+    return prover_result.associative() && prover_result.commutative();
+}
+
 void check_for_race_conditions_in_split_with_blend(const StageSchedule &sched) {
     // Splits with a 'blend' tail strategy do a load and then a store of values
     // outside of the region to be computed, so for each split using a 'blend'
@@ -534,20 +545,9 @@ void Stage::set_dim_type(const VarOrRVar &var, ForType t) {
                     definition.schedule().atomic()) {
                     if (!definition.schedule().override_atomic_associativity_test()) {
                         // We only allow associative atomic operations
-                        const string &func_name = function.name();
-                        vector<Expr> &args = definition.args();
-                        vector<Expr> &values = definition.values();
-
-                        if (!is_const_assignment(func_name, args, values)) {
-                            // Check whether the operator is associative and determine the operator and
-                            // its identity for each value in the definition if it is a Tuple
-                            const auto &prover_result = prove_associativity(func_name, args, values);
-
-                            user_assert(prover_result.associative() && prover_result.commutative())
-                                << "Failed to call atomic() on " << name()
-                                << " since it can't prove associativity or commutativity of the operator.\n";
-                            internal_assert(prover_result.size() == values.size());
-                        }
+                        user_assert(is_order_independent())
+                            << "Failed to call atomic() on " << name()
+                            << " since it can't prove associativity or commutativity of the operator.\n";
                     }
                 }
                 user_assert(definition.schedule().allow_race_conditions() ||
@@ -1196,9 +1196,11 @@ using CallSelector = std::function<bool(const Expr &)>;
 // Constant bounds of an integer Expr's value (see value_bounds_of_calls()).
 using ValueBounds = std::function<ConstantInterval(const Expr &)>;
 
+ConstantInterval integer_bounds(const Expr &e, const FuncValueBounds &fvb);
+
 // Constant bounds of the values of the Funcs `e` calls, directly or not, for
-// constant_integer_bounds(). Each pure Func's integer values are bounded by
-// constant_integer_bounds() of their simplified definitions (which, e.g.,
+// integer_bounds(). Each pure Func's integer values are bounded by
+// integer_bounds() of their simplified definitions (which, e.g.,
 // turns a mask x & 3 into x % 4), given the bounds of the Funcs they call;
 // other Funcs are left unbounded (constant_integer_bounds() then uses their
 // type's bounds).
@@ -1229,12 +1231,21 @@ FuncValueBounds value_bounds_of_calls(const Expr &e) {
             if (!value.type().is_int_or_uint()) {
                 continue;
             }
-            ConstantInterval b = constant_integer_bounds(simplify(value), Scope<ConstantInterval>::empty_scope(), nullptr, &fb);
+            ConstantInterval b = integer_bounds(simplify(value), fb);
             fb[{name, j}] = Interval(b.min_defined ? make_const(value.type(), b.min) : Interval::neg_inf(),
                                      b.max_defined ? make_const(value.type(), b.max) : Interval::pos_inf());
         }
     }
     return fb;
+}
+
+// integer_bounds() of `e` given the bounds of the Funcs it calls,
+// tightened by those of `e` simplified, as value_bounds_of_calls() bounds a
+// Func's definition (a mask x & 3 is bounded only as x % 4). So the bounds
+// do not depend on whether a Func was inlined into `e`.
+ConstantInterval bounds_given_calls(const Expr &e, const FuncValueBounds &func_bounds) {
+    return ConstantInterval::make_intersection(integer_bounds(e, func_bounds),
+                                               integer_bounds(simplify(e), func_bounds));
 }
 
 // A sum split by whether its terms make a selected call: the original equals
@@ -1790,7 +1801,7 @@ optional<ShiftedTerm> hoist_field_shift(const Expr &let_term, const Scope<> &red
         if (!func_bounds) {
             func_bounds = value_bounds_of_calls(term);
         }
-        return constant_integer_bounds(e, Scope<ConstantInterval>::empty_scope(), nullptr, &*func_bounds);
+        return bounds_given_calls(e, *func_bounds);
     };
     int max_shift = 0;
     for (int k = 1; k < term.type().bits(); k++) {
@@ -1909,9 +1920,117 @@ void collect_invariance_bounds(const Function &function, const Definition &defin
     }
 }
 
+// Does the write-back of `hoisted_terms` leave the Func's value unchanged when
+// every intermediate still holds its initial value, the reduction's identity,
+// as it does if the reduction domain is empty? A hoisted factor s of a sum
+// gives f + s * 0, which is f, but an additive factor c of a min gives
+// min(f, c + identity), which is not. This treats floats as reals, as Halide
+// does unless floats are strict (see float_writeback_needs_guard()).
+bool writeback_preserves_identity(const AssociativeOp &prover_result,
+                                  const vector<vector<HoistedTerm>> &hoisted_terms) {
+    std::map<string, Expr> y_values;
+    for (size_t i = 0; i < prover_result.size(); i++) {
+        if (prover_result.ys[i].var.empty()) {
+            continue;
+        }
+        Expr r;
+        for (const HoistedTerm &term : hoisted_terms[i]) {
+            // Ask whether the identity survives any factor and shift. Leaving
+            // them opaque also keeps their lets from being simplified here,
+            // which would consume unique names and perturb later naming.
+            optional<HoistedFactor> factor = term.factor;
+            if (factor) {
+                if (factor->factor.defined()) {
+                    factor->factor = Variable::make(factor->factor.type(), "hoisted_factor");
+                }
+                if (factor->shift.defined()) {
+                    factor->shift = Variable::make(factor->shift.type(), "hoisted_shift");
+                }
+            }
+            Expr t = apply_hoisted_factor(prover_result.pattern.identities[i], factor);
+            r = r.defined() ? make_binary_op(prover_result.pattern.ops[i].node_type(), r, t) : t;
+        }
+        y_values.emplace(prover_result.ys[i].var, r.defined() ? r : prover_result.pattern.identities[i]);
+    }
+    for (size_t i = 0; i < prover_result.size(); i++) {
+        const string &x = prover_result.xs[i].var;
+        if (x.empty()) {
+            return false;
+        }
+        Expr combined = simplify(substitute(y_values, prover_result.pattern.ops[i]));
+        const Variable *v = combined.as<Variable>();
+        if (!v || v->name != x) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Halide assumes floats are never infinite or NaN unless they are strict, so
+// the write-back of a float reduction that preserves the identity for reals,
+// e.g. f + s * 0.0f for a sum, may change f only under strict float: then it
+// is NaN for an infinite or NaN s. Floats are strict for strict_float()
+// intrinsics in the update or for the StrictFloat target feature.
+enum class FloatGuard { None,
+                        Always,
+                        IfStrictTarget };
+
+FloatGuard float_writeback_needs_guard(const AssociativeOp &prover_result, const Definition &definition) {
+    bool any_float = false;
+    for (const Expr &op : prover_result.pattern.ops) {
+        any_float |= op.type().is_float();
+    }
+    if (!any_float) {
+        return FloatGuard::None;
+    }
+    bool strict = false;
+    for (const Expr &value : definition.values()) {
+        visit_with(value, [&](auto *self, const Call *op) {
+            strict |= op->is_strict_float_intrinsic();
+            self->visit_base(op);
+        });
+    }
+    return strict ? FloatGuard::Always : FloatGuard::IfStrictTarget;
+}
+
+// A condition free of the RVars that holds exactly where the reduction domain
+// of `definition` has a point that satisfies its predicate, or an undefined
+// Expr if none is found. Each extent must be positive, and if the predicate is
+// monotonic in each RVar, it holds somewhere in the domain iff it holds at the
+// corner that favors it, e.g. at the first element of a block for the guard of
+// a split's tail.
+Expr nonempty_domain_condition(const Definition &definition) {
+    Expr cond = const_true();
+    for (const ReductionVariable &rv : definition.schedule().rvars()) {
+        cond = cond && rv.extent > 0;
+    }
+    if (definition.predicate().defined()) {
+        // Tags don't change values.
+        Expr pred = remove_promises(remove_likelies(definition.predicate()));
+        std::map<string, Expr> corner;
+        for (const ReductionVariable &rv : definition.schedule().rvars()) {
+            switch (is_monotonic(pred, rv.var)) {
+            case Monotonic::Constant:
+            case Monotonic::Decreasing:
+                corner.emplace(rv.var, rv.min);
+                break;
+            case Monotonic::Increasing:
+                corner.emplace(rv.var, rv.min + rv.extent - 1);
+                break;
+            case Monotonic::Unknown:
+                return Expr();
+            }
+        }
+        cond = cond && substitute(corner, pred);
+    }
+    return simplify(cond);
+}
+
 // Define one factor-free intermediate reduction per HoistedTerm (numbering
 // them in order), and replace `definition` with a write-back update that
-// combines their results, each with its hoisted factor applied.
+// combines their results, each with its hoisted factor applied. If the
+// write-back would change the Func's value given the intermediates' initial
+// values, it applies only where the reduction domain is nonempty.
 FuncVec define_hoisted_reductions(const Function &function, Definition definition,
                                   const string &stage_name,
                                   const vector<Var> &dim_vars,
@@ -1928,6 +2047,29 @@ FuncVec define_hoisted_reductions(const Function &function, Definition definitio
         }
     }
     FuncVec intms(function.name() + "_intm", intermediate_count);
+
+    Expr writeback_predicate = or_condition_over_domain(definition.predicate(), reduction_bounds);
+    const FloatGuard float_guard =
+        writeback_preserves_identity(prover_result, hoisted_terms) ?
+            float_writeback_needs_guard(prover_result, definition) :
+            FloatGuard::Always;
+    if (float_guard != FloatGuard::None) {
+        Expr nonempty = nonempty_domain_condition(definition);
+        user_assert(nonempty.defined())
+            << "hoist_invariants() on " << stage_name << ": the write-back of the hoisted "
+            << "factors changes the result when the reduction domain is empty"
+            << (float_guard == FloatGuard::IfStrictTarget ? " (with the StrictFloat target feature)" : "")
+            << ", so it must apply only where the domain is nonempty, but that could not "
+            << "be decided from its predicate:\n"
+            << "  " << definition.predicate() << "\n";
+        // Lowering folds the target query, leaving the projection as it was
+        // for non-strict targets.
+        if (float_guard == FloatGuard::Always) {
+            writeback_predicate = nonempty;
+        } else if (!is_const_one(nonempty) && !equal(nonempty, writeback_predicate)) {
+            writeback_predicate = select(target_has_feature(Target::StrictFloat), nonempty, writeback_predicate);
+        }
+    }
 
     // Define one factor-free scalar intermediate reduction per outer term.
     const ReductionDomain rdom = reduction_domain_of(definition);
@@ -1992,7 +2134,7 @@ FuncVec define_hoisted_reductions(const Function &function, Definition definitio
 
     definition.args() = dim_vars_exprs;
     definition.values() = substitute(writeback_map, prover_result.pattern.ops);
-    definition.predicate() = or_condition_over_domain(definition.predicate(), reduction_bounds);
+    definition.predicate() = writeback_predicate;
     definition.schedule().dims() = std::move(writeback_dims);
     definition.schedule().rvars().clear();
     definition.schedule().splits() = var_splits;
@@ -2428,7 +2570,7 @@ FuncVec Stage::hoist_invariants_impl(const vector<std::function<bool(const Expr 
         if (!func_bounds) {
             func_bounds = value_bounds_of_calls(all_terms);
         }
-        return constant_integer_bounds(e, Scope<ConstantInterval>::empty_scope(), nullptr, &*func_bounds);
+        return bounds_given_calls(e, *func_bounds);
     };
     for (size_t i = 0; i < parts.size(); i++) {
         auto [with, without] = increment.defined() ? isolate_terms(increment, parts[i], bounds) : IsolatedTerms{};
@@ -2818,6 +2960,9 @@ protected:
 }  // namespace Internal
 
 Stage Stage::specialize(const Expr &condition) {
+    if (!condition.defined()) {
+        return *this;
+    }
     user_assert(condition.type().is_bool()) << "Argument passed to specialize must be of type bool\n";
 
     definition.schedule().touched() = true;
@@ -3059,6 +3204,10 @@ Stage &Stage::allow_race_conditions() {
     definition.schedule().touched() = true;
     definition.schedule().allow_race_conditions() = true;
     return *this;
+}
+
+bool Stage::is_order_independent() const {
+    return can_reorder_reduction(function.name(), definition.args(), definition.values());
 }
 
 Stage &Stage::atomic(bool override_associativity_test) {
@@ -3338,9 +3487,7 @@ Stage &Stage::reorder(const std::vector<VarOrRVar> &vars) {
             for (size_t j = i + 1; !safe_to_reorder && j < idx.size(); j++) {
                 if (!dims[idx[j]].is_pure() && (idx[i] > idx[j])) {
                     // Generate an error if the operator is not both associative and commutative.
-                    const auto &prover_result = prove_associativity(func_name, args, values);
-                    safe_to_reorder = prover_result.associative() &&
-                                      prover_result.commutative();
+                    safe_to_reorder = can_reorder_reduction(func_name, args, values);
                     if (!safe_to_reorder) {
                         user_error
                             << "In schedule for " << name()
@@ -3769,6 +3916,25 @@ vector<Func> resolve_transitive_callers(const Function &target, const vector<Fun
     return out;
 }
 
+// The defined Funcs of 'fs' that call 'target', directly or through other
+// Funcs, i.e. those that resolve_transitive_callers() would accept.
+vector<Func> callers_of(const Function &target, const vector<Func> &fs) {
+    std::set<std::string> stop_names = wrapper_stop_names(target);
+    vector<Func> out;
+    for (const Func &f : fs) {
+        if (!f.defined()) {
+            continue;
+        }
+        std::map<std::string, Function> direct_callers;
+        std::set<std::string> visited;
+        collect_direct_callers_of(stop_names, f.function(), visited, direct_callers);
+        if (!direct_callers.empty() || find_direct_calls(f.function()).count(target.name())) {
+            out.push_back(f);
+        }
+    }
+    return out;
+}
+
 Func get_wrapper(Function wrapped_fn, string wrapper_name, const vector<Func> &fs_in, bool clone) {
     vector<Func> fs = fs_in.empty() ? fs_in : resolve_transitive_callers(wrapped_fn, fs_in);
     const map<string, FunctionPtr> &wrappers = wrapped_fn.wrappers();
@@ -3889,6 +4055,16 @@ Func Func::clone_in(const vector<Func> &fs) {
     return get_wrapper(func, name() + "_clone", fs, true);
 }
 
+Func Func::in_callers(const vector<Func> &fs) {
+    vector<Func> callers = callers_of(func, fs);
+    return callers.empty() ? Func() : in(callers);
+}
+
+Func Func::clone_in_callers(const vector<Func> &fs) {
+    vector<Func> callers = callers_of(func, fs);
+    return callers.empty() ? Func() : clone_in(callers);
+}
+
 ApproximationResult Func::approximate_by(const Approximation &p, const vector<Func> &consumers) {
     EncodeResult enc = p.encode({*this});
     user_assert(!enc.encoded.empty())
@@ -3960,8 +4136,9 @@ DerivedSubstitution Func::approximate_by(const DerivedPort &port, const vector<F
         << "  definition: " << match.definition_form << "\n";
 
     Type term_type = type(), stored_type = port.stored.type();
-    user_assert(stored_type == term_type ||
-                (stored_type.is_float() && term_type.is_float() && stored_type.bits() <= term_type.bits()))
+    // Every value of the stored type must be exact in the term's type, so the
+    // cast below is exact.
+    user_assert(term_type.can_represent(stored_type))
         << "approximate_by: derived port '" << port.name << "' has type " << stored_type
         << ", which does not widen exactly to " << name() << "'s type " << term_type << "\n";
 
@@ -4127,6 +4304,10 @@ Func &Func::precompute() {
     return compute_root();
 }
 
+bool Func::is_precomputed() const {
+    return func.schedule().precomputed();
+}
+
 Func &Func::store_in(MemoryType t) {
     invalidate_cache();
     func.schedule().memory_type() = t;
@@ -4208,6 +4389,36 @@ Func &Func::vectorize(const VarOrRVar &var) {
 Func &Func::unroll(const VarOrRVar &var) {
     invalidate_cache();
     Stage(func, func.definition(), 0).unroll(var);
+    return *this;
+}
+
+namespace {
+
+// Call fn(stage, var) for each var and each stage of func with a loop over it.
+template<typename Fn>
+void schedule_stages_with(const Function &func, const vector<VarOrRVar> &vars, Fn &&fn) {
+    for (const VarOrRVar &var : vars) {
+        for (size_t i = 0; i <= func.updates().size(); i++) {
+            Definition def = i == 0 ? func.definition() : func.update(i - 1);
+            const vector<Dim> &dims = def.schedule().dims();
+            if (std::any_of(dims.begin(), dims.end(), [&](const Dim &d) { return var_name_match(d.var, var.name()); })) {
+                fn(Stage(func, def, i), var);
+            }
+        }
+    }
+}
+
+}  // namespace
+
+Func &Func::vectorize_all_stages(const vector<VarOrRVar> &vars) {
+    invalidate_cache();
+    schedule_stages_with(func, vars, [](Stage s, const VarOrRVar &v) { s.vectorize(v); });
+    return *this;
+}
+
+Func &Func::unroll_all_stages(const vector<VarOrRVar> &vars) {
+    invalidate_cache();
+    schedule_stages_with(func, vars, [](Stage s, const VarOrRVar &v) { s.unroll(v); });
     return *this;
 }
 
@@ -4902,6 +5113,67 @@ string eager_inline_level_obstacle(const LoopLevel &level, const char *directive
            eager_inline_schedule_hint;
 }
 
+// If `f` has a pure definition and only unconditional, RDom-free pointwise
+// update definitions on its pure vars (such as the write-back stage produced by
+// hoist_invariants()), fold the updates into the pure definition and return an
+// equivalent pure Function. Otherwise return `f` unchanged.
+Function fold_pointwise_updates(const Function &f) {
+    if (!f.has_pure_definition() || f.has_extern_definition() ||
+        !f.definition().specializations().empty() || !f.has_update_definition()) {
+        return f;
+    }
+    const vector<string> &pure_args = f.args();
+    for (const Definition &u : f.updates()) {
+        if (!u.schedule().rvars().empty() || !is_const_one(u.predicate()) ||
+            !u.specializations().empty() || u.args().size() != pure_args.size()) {
+            return f;
+        }
+        for (size_t i = 0; i < pure_args.size(); i++) {
+            const Variable *v = u.args()[i].as<Variable>();
+            if (!v || v->name != pure_args[i]) {
+                return f;
+            }
+        }
+    }
+    vector<Expr> values = f.values();
+    for (const Definition &u : f.updates()) {
+        vector<Expr> next_values(values.size());
+        for (size_t i = 0; i < values.size(); i++) {
+            Expr v = mutate_with(u.values()[i], [&](auto *self, const Call *op) -> Expr {
+                if (op->call_type == Call::Halide && op->name == f.name()) {
+                    return values[op->value_index];
+                }
+                return self->visit_base(op);
+            });
+            next_values[i] = simplify(common_subexpression_elimination(v));
+        }
+        values = std::move(next_values);
+    }
+    Function folded(f.name());
+    folded.define(pure_args, values);
+    return folded;
+}
+
+string eager_inline_stage_obstacle(const Function &f, const StageSchedule &stage_s) {
+    string obstacle = eager_inline_level_obstacle(stage_s.fuse_level().level, "compute_with()");
+    if (!obstacle.empty()) {
+        return obstacle;
+    }
+    for (const auto &d : stage_s.dims()) {
+        if (d.is_unordered_parallel()) {
+            return ": Cannot parallelize dimension " + d.var + " of function " +
+                   f.name() + " because the function is scheduled inline.\n";
+        } else if (d.for_type == ForType::Unrolled) {
+            return ": Cannot unroll dimension " + d.var + " of function " +
+                   f.name() + " because the function is scheduled inline.\n";
+        } else if (is_vectorized(d.for_type)) {
+            return ": Cannot vectorize dimension " + d.var + " of function " +
+                   f.name() + " because the function is scheduled inline.\n";
+        }
+    }
+    return {};
+}
+
 }  // namespace
 
 namespace Internal {
@@ -4912,7 +5184,7 @@ namespace Internal {
 // validate_schedule_inlined_function()). A schedule directive that lowering
 // merely warns about for an inlined Func (split(), bound(), etc.) is allowed.
 string eager_inline_obstacle(const Function &f) {
-    if (!f.can_be_inlined()) {
+    if (!fold_pointwise_updates(f).can_be_inlined()) {
         return ": it must be a pure Func with no update or extern definition and "
                "no specializations.\n";
     }
@@ -4934,6 +5206,12 @@ string eager_inline_obstacle(const Function &f) {
     if (!error.empty()) {
         return ": " + error;
     }
+    for (const Definition &u : f.updates()) {
+        string obstacle = eager_inline_stage_obstacle(f, u.schedule());
+        if (!obstacle.empty()) {
+            return obstacle;
+        }
+    }
     return {};
 }
 
@@ -4941,7 +5219,7 @@ string eager_inline_obstacle(const Function &f) {
 
 Stage &Stage::eager_inline(const std::vector<Func> &fs) {
     vector<Function> funcs;
-    map<string, Func> by_name;
+    map<string, Function> by_name;
     for (const Func &f : fs) {
         user_assert(f.defined())
             << "eager_inline() was passed an undefined Func.\n";
@@ -4949,8 +5227,9 @@ Stage &Stage::eager_inline(const std::vector<Func> &fs) {
         user_assert(obstacle.empty())
             << "eager_inline() cannot inline " << f.name() << obstacle;
         validate_schedule_inlined_function(f.function(), "inlined by eager_inline()");
-        funcs.push_back(f.function());
-        by_name.emplace(f.name(), f);
+        Function fn = fold_pointwise_updates(f.function());
+        funcs.push_back(fn);
+        by_name.emplace(f.name(), fn);
     }
 
     // Inlining rewrites this stage's definition in place, replacing every direct
@@ -4965,7 +5244,7 @@ Stage &Stage::eager_inline(const std::vector<Func> &fs) {
     for (const string &name : order) {
         auto it = by_name.find(name);
         if (it != by_name.end()) {
-            Internal::inline_function(definition, it->second.function());
+            Internal::inline_function(definition, it->second);
         }
     }
     return *this;
@@ -4976,6 +5255,48 @@ Func &Func::eager_inline(const std::vector<Func> &fs) {
     // Target the initial (pure) definition, mirroring other Func-level scheduling
     // shorthands; use f.update(n).eager_inline(...) to inline into an update.
     Stage(func, func.definition(), 0).eager_inline(fs);
+    return *this;
+}
+
+Stage &Stage::eager_inline_all(const std::vector<Func> &except) {
+    // Funcs never to inline: the excluded ones, this stage's own Func, and
+    // those eager_inline() would reject. Each round inlines the calls that
+    // are new to the definition; inlining a Func exposes its callees to the
+    // next round, until no inlinable call remains.
+    std::set<string> kept{function.name()};
+    for (const Func &f : except) {
+        kept.insert(f.name());
+    }
+    while (true) {
+        vector<Func> fs;
+        std::set<string> found;
+        Internal::LambdaVisitor visitor{[&](auto *self, const Call *op) {
+            if (op->call_type == Call::Halide && op->func.defined() &&
+                !kept.count(op->name) && found.insert(op->name).second) {
+                Function g(op->func);
+                if (g.can_be_inlined() && Internal::eager_inline_obstacle(g).empty()) {
+                    fs.emplace_back(g);
+                } else {
+                    kept.insert(op->name);
+                }
+            }
+            self->visit_base(op);
+        }};
+        definition.accept(&visitor);
+        if (fs.empty()) {
+            return *this;
+        }
+        eager_inline(fs);
+    }
+}
+
+Stage &Stage::eager_inline_all() {
+    return eager_inline_all(std::vector<Func>{});
+}
+
+Func &Func::eager_inline_all(const std::vector<Func> &except) {
+    invalidate_cache();
+    Stage(func, func.definition(), 0).eager_inline_all(except);
     return *this;
 }
 
@@ -5012,10 +5333,164 @@ bool is_self_reference(const Expr &e, const string &fname) {
     return false;
 }
 
+// The largest (and, by symmetry, most negative) integer exactly representable
+// in floating-point type `t`: 2^(significant bits), where significant bits
+// counts the mantissa plus its implicit leading one. Bounding a reduction by
+// this range instead of `t`'s full dynamic range ensures an integer
+// accumulation retyped to `t` is exact, not merely finite.
+ConstantInterval float_exact_integer_bounds(Type t) {
+    int significant_bits;
+    if (t.is_bfloat()) {
+        internal_assert(t.bits() == 16) << "Unhandled bfloat width in change_type()\n";
+        significant_bits = 8;  // 7 explicit mantissa bits + 1 implicit
+    } else {
+        switch (t.bits()) {
+        case 16:
+            significant_bits = 11;
+            break;
+        case 32:
+            significant_bits = 24;
+            break;
+        case 64:
+            significant_bits = 53;
+            break;
+        default:
+            internal_error << "Unhandled float width in change_type()\n";
+            significant_bits = 0;
+        }
+    }
+    const int64_t bound = (int64_t)1 << significant_bits;
+    return ConstantInterval(-bound, bound);
+}
+
+// The value of a float constant as an int64, if it is exactly one: finite,
+// integral, and within [-2^63, 2^63). (double)INT64_MAX rounds to 2^63, so the
+// upper bound is exclusive.
+optional<int64_t> float_as_exact_int64(double x) {
+    if (std::isfinite(x) && x >= -0x1p63 && x < 0x1p63 && std::floor(x) == x) {
+        return (int64_t)x;
+    }
+    return std::nullopt;
+}
+
+// Bounds of the conversion to float type `t` of an integer in `in`. Within
+// t's exactly representable integers, the conversion is exact. Otherwise it
+// may round, but rounding is monotone and fixes representable endpoints, so
+// `in` still bounds the result if both endpoints convert exactly. Unlike
+// Type::can_represent(), which is endpoint-based too, this doesn't round-trip
+// an endpoint through an out-of-range float-to-int conversion (e.g. 2^63 - 1
+// rounds to 2^63 in a float64).
+optional<ConstantInterval> float_conversion_bounds(Type t, const ConstantInterval &in) {
+    if (float_exact_integer_bounds(t).contains(in)) {
+        return in;
+    }
+    auto converts_exactly = [&](int64_t x) {
+        double d = t.is_bfloat()  ? (double)(float)bfloat16_t((float)x) :
+                   t.bits() == 16 ? (double)(float)float16_t((float)x) :
+                   t.bits() == 32 ? (double)(float)x :
+                                    (double)x;
+        return float_as_exact_int64(d) == x;
+    };
+    if (in.is_bounded() && converts_exactly(in.min) && converts_exactly(in.max)) {
+        return in;
+    }
+    return std::nullopt;
+}
+
+// Integer bounds of a float expression that provably computes an integer
+// exactly: one built from integral constants and promotions of integers by
+// +, -, *, min, max, and select, where every sum, difference, and product lies
+// within the float type's exactly representable integers (e.g. 2^24 for
+// float32), so the float arithmetic doesn't round. (A promotion may round, but
+// an integer retype keeps it as a conversion, bounded by
+// float_conversion_bounds().) Returns nullopt for anything
+// else (a division, a float Func, a product that may round, ...).
+// constant_integer_bounds() can't be used directly, as it bounds float nodes
+// with integer arithmetic, e.g. 1.0f / 3.0f as integer division, giving [0, 0].
+optional<ConstantInterval> float_integer_bounds(const Expr &e, const FuncValueBounds &fvb) {
+    internal_assert(e.type().is_float());
+    if (optional<double> fv = as_const_float(e)) {
+        if (optional<int64_t> i = float_as_exact_int64(*fv)) {
+            return ConstantInterval::single_point(*i);
+        }
+        return std::nullopt;
+    }
+    optional<ConstantInterval> result;
+    if (const Cast *c = e.as<Cast>()) {
+        optional<ConstantInterval> b =
+            c->value.type().is_int_or_uint() ?
+                integer_bounds(c->value, fvb) :
+                float_integer_bounds(c->value, fvb);
+        return b ? float_conversion_bounds(e.type(), *b) : std::nullopt;
+    } else if (const Select *s = e.as<Select>()) {
+        optional<ConstantInterval> a = float_integer_bounds(s->true_value, fvb);
+        optional<ConstantInterval> b = float_integer_bounds(s->false_value, fvb);
+        if (!a || !b) {
+            return std::nullopt;
+        }
+        return ConstantInterval::make_union(*a, *b);
+    } else if (optional<pair<Expr, Expr>> operands = as_binary_operands(e)) {
+        optional<ConstantInterval> a = float_integer_bounds(operands->first, fvb);
+        optional<ConstantInterval> b = float_integer_bounds(operands->second, fvb);
+        if (a && b) {
+            switch (e.node_type()) {
+            case IRNodeType::Add:
+                result = *a + *b;
+                break;
+            case IRNodeType::Sub:
+                result = *a - *b;
+                break;
+            case IRNodeType::Mul:
+                result = *a * *b;
+                break;
+            case IRNodeType::Min:
+                return min(*a, *b);
+            case IRNodeType::Max:
+                return max(*a, *b);
+            default:
+                break;
+            }
+        }
+    }
+    if (result && !float_exact_integer_bounds(e.type()).contains(*result)) {
+        return std::nullopt;
+    }
+    return result;
+}
+
+// constant_integer_bounds() of an integer expression, except that each
+// conversion of a float to an integer is bounded by float_integer_bounds() if
+// the float provably computes an integer, and by the integer type otherwise.
+// constant_integer_bounds() would bound the float operand with integer
+// arithmetic, e.g. int32(float32(-1) / float32(3)) as -1 by integer division,
+// where the conversion truncates -0.33 to 0.
+ConstantInterval integer_bounds(const Expr &e, const FuncValueBounds &fvb) {
+    Scope<ConstantInterval> conversions;
+    Expr hidden = mutate_with(e, [&](auto *self, const Cast *op) -> Expr {
+        if (!op->value.type().is_float()) {
+            return self->visit_base(op);
+        }
+        optional<ConstantInterval> b = float_integer_bounds(op->value, fvb);
+        const string name = unique_name('t');
+        conversions.push(name, b ? cast(op->type, *b) : ConstantInterval::bounds_of_type(op->type));
+        return Variable::make(op->type, name);
+    });
+    return constant_integer_bounds(hidden, conversions, nullptr, &fvb);
+}
+
 // Rewrite a factor-free leaf expression `e` to type `t`
 Expr retype_leaf(const Expr &e, Type t, const FuncValueBounds &fvb) {
     if (e.type() == t) {
         return e;
+    }
+
+    // An integer retype of a float term is exact only if the term computes an
+    // integer exactly. lossless_cast() below bounds float nodes with integer
+    // arithmetic, and the fold below replaces a float op with a conversion of
+    // its exact result, so neither may see any other term. Truncate it with a
+    // single cast instead, which change_type_prove_safe() then rejects.
+    if (t.is_int_or_uint() && e.type().is_float() && !as_const_float(e) && !float_integer_bounds(e, fvb)) {
+        return Cast::make(t, e);
     }
 
     // Expose a single promotion cast for a sum, difference, or product of two
@@ -5045,14 +5520,17 @@ Expr retype_leaf(const Expr &e, Type t, const FuncValueBounds &fvb) {
         }
     }
 
-    // lossless_cast uses Type::can_represent to decide if it can strip an outer
-    // cast, which uses strict, not fast-math semantics. When accumulating at an
-    // integer type, we peel a redundant int-to-float promotion here according to
-    // fast-math semantics. This exposes an integer form that lossless_cast can
-    // retype. A strict_cast is a Call, not a Cast, and is left alone.
+    // When accumulating at an integer type, peel an int-to-float promotion
+    // whose operand is within the float's exactly representable integers, as
+    // lossless_cast can't see that range. This exposes an integer form that
+    // lossless_cast can retype. Any other promotion may round, so it is left
+    // for change_type_prove_safe() to reject. A strict_cast is a Call, not a
+    // Cast, and is left alone.
     if (t.is_int_or_uint()) {
         if (const Cast *c = folded.as<Cast>()) {
-            if (folded.type().is_float() && c->value.type().is_int_or_uint()) {
+            if (folded.type().is_float() && c->value.type().is_int_or_uint() &&
+                float_exact_integer_bounds(folded.type())
+                    .contains(integer_bounds(c->value, fvb))) {
                 folded = c->value;
             }
         }
@@ -5071,7 +5549,12 @@ Expr retype_leaf(const Expr &e, Type t, const FuncValueBounds &fvb) {
         return r;
     }
 
-    return cast(t, folded);
+    // Not cast(): it would fold a constant that t doesn't represent into some
+    // other value of t (100000 wraps to -31072 in an Int(16), 2049 rounds to
+    // 2048 in a Float(16), inf becomes some integer), erasing the evidence.
+    // Keep the Cast, so that change_type_prove_safe() bounds the original
+    // value and rejects it.
+    return Cast::make(t, folded);
 }
 
 // Retype a whole definition value to type `t`, retargeting a direct self-reference
@@ -5253,36 +5736,6 @@ std::optional<std::string> nonempty_dense_update_precondition(const Function &fn
     return std::nullopt;
 }
 
-// The largest (and, by symmetry, most negative) integer exactly representable
-// in floating-point type `t`: 2^(significant bits), where significant bits
-// counts the mantissa plus its implicit leading one. Bounding a reduction by
-// this range instead of `t`'s full dynamic range ensures an integer
-// accumulation retyped to `t` is exact, not merely finite.
-ConstantInterval float_exact_integer_bounds(Type t) {
-    int significant_bits;
-    if (t.is_bfloat()) {
-        internal_assert(t.bits() == 16) << "Unhandled bfloat width in change_type()\n";
-        significant_bits = 8;  // 7 explicit mantissa bits + 1 implicit
-    } else {
-        switch (t.bits()) {
-        case 16:
-            significant_bits = 11;
-            break;
-        case 32:
-            significant_bits = 24;
-            break;
-        case 64:
-            significant_bits = 53;
-            break;
-        default:
-            internal_error << "Unhandled float width in change_type()\n";
-            significant_bits = 0;
-        }
-    }
-    const int64_t bound = (int64_t)1 << significant_bits;
-    return ConstantInterval(-bound, bound);
-}
-
 // Prove that computing `typed`'s reduction at type `t` cannot overflow. Returns
 // true if it is safe; if safety can only be guaranteed under a runtime
 // precondition, that condition is returned in *condition. Returns an error
@@ -5320,18 +5773,16 @@ std::optional<std::string> change_type_prove_safe(
             v = c->value;
         }
         // retype_leaf() may have folded a leaf directly into a float constant
-        // (e.g. a literal seed retyped to a float target) rather than leaving
-        // a Cast to strip. constant_integer_bounds() only reasons about
-        // integer-typed expressions, so recover such a leaf's exact integer
-        // value here; a non-integer float constant falls through to the
-        // type-based (unbounded) fallback below, same as before this check
-        // was added.
+        // (e.g. a literal seed retyped to a float target) or left a float
+        // expression under the cast. constant_integer_bounds() bounds float
+        // nodes with integer arithmetic (a quotient as integer division), so
+        // bound these only if they are provably integer-valued. Anything else
+        // (non-integral, infinite, NaN, or outside Int(64)) is unbounded, so
+        // the proof rejects it.
         if (v.type().is_float()) {
-            if (optional<double> fv = as_const_float(v); fv && std::floor(*fv) == *fv) {
-                return ConstantInterval::single_point((int64_t)*fv);
-            }
+            return float_integer_bounds(v, fvb).value_or(ConstantInterval::everything());
         }
-        return constant_integer_bounds(v, Scope<ConstantInterval>::empty_scope(), nullptr, &fvb);
+        return integer_bounds(v, fvb);
     };
 
     // The initial accumulator value must be representable at the new type. Carry

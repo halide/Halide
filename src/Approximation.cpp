@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iomanip>
 #include <iterator>
 #include <map>
 #include <numeric>
@@ -15,6 +16,7 @@
 #include <cstdlib>
 #endif
 
+#include "ConstantInterval.h"
 #include "Error.h"
 #include "ExprUsesVar.h"
 #include "FindCalls.h"
@@ -139,7 +141,117 @@ std::vector<Func> ApproximationResult::decode_funcs() const {
     return result;
 }
 
+std::vector<Func> ApproximationResult::encode_funcs() const {
+    std::vector<Func> result;
+    std::set<std::string> seen;
+    for (const Func &f : encode_trace.inputs) {
+        seen.insert(f.name());
+    }
+    if (replacement.defined()) {
+        seen.insert(replacement.name());
+    }
+    for (const std::vector<Func> *fs : {&encoded, &encode_trace.intermediates}) {
+        for (const Func &f : *fs) {
+            if (f.defined() && seen.insert(f.name()).second) {
+                result.push_back(f);
+            }
+        }
+    }
+    return result;
+}
+
 namespace {
+
+bool has_name(const std::vector<Func> &fs, const std::string &name) {
+    return std::any_of(fs.begin(), fs.end(), [&](const Func &g) { return g.defined() && g.name() == name; });
+}
+
+const ApproximationTraceNode *defining_call_in(const ApproximationTraceNode &node, const std::string &name) {
+    for (const ApproximationTraceNode &child : node.children) {
+        if (const ApproximationTraceNode *found = defining_call_in(child, name)) {
+            return found;
+        }
+    }
+    if ((has_name(node.ports, name) && !has_name(node.inputs, name)) || has_name(node.intermediates, name)) {
+        return &node;
+    }
+    return nullptr;
+}
+
+// The decoded components tagged `tag` in node's subtree, appended to `out`
+// (each once); whether the subtree has a call that combines them.
+bool collect_components(const ApproximationTraceNode &node, const std::string &tag, std::vector<Func> &out) {
+    bool inner = false;
+    for (const ApproximationTraceNode &child : node.children) {
+        inner |= collect_components(child, tag, out);
+    }
+    if (inner) {
+        return true;
+    }
+    auto tagged = [&](const std::vector<ApproximationTags> &ts, size_t i) {
+        return i < ts.size() && ts[i].count(tag);
+    };
+    for (size_t i = 0; i < node.ports.size(); i++) {
+        if (tagged(node.port_tags, i)) {
+            return false;
+        }
+    }
+    bool combines = false;
+    for (size_t i = 0; i < node.inputs.size(); i++) {
+        if (tagged(node.input_tags, i) && node.inputs[i].defined()) {
+            combines = true;
+            if (!has_name(out, node.inputs[i].name())) {
+                out.push_back(node.inputs[i]);
+            }
+        }
+    }
+    return combines;
+}
+
+// The stored components tagged `tag` in node's subtree, appended to `out`
+// (each once); whether the subtree has a call that splits them out.
+bool collect_stored(const ApproximationTraceNode &node, const std::string &tag, std::vector<Func> &out) {
+    bool inner = false;
+    for (const ApproximationTraceNode &child : node.children) {
+        inner |= collect_stored(child, tag, out);
+    }
+    if (inner) {
+        return true;
+    }
+    bool splits = false;
+    for (size_t i = 0; i < node.ports.size() && i < node.port_tags.size(); i++) {
+        const ApproximationTags &t = node.port_tags[i];
+        if (!node.ports[i].defined() || !t.count(tag) ||
+            std::find(node.input_tags.begin(), node.input_tags.end(), t) != node.input_tags.end()) {
+            continue;
+        }
+        splits = true;
+        if (!has_name(out, node.ports[i].name())) {
+            out.push_back(node.ports[i]);
+        }
+    }
+    return splits;
+}
+
+// Does a call in node's subtree read `name` (with tags `tags`) and split
+// out a port tagged `tag` (one with other tags)?
+bool splits(const ApproximationTraceNode &node, const std::string &name, const ApproximationTags &tags,
+            const std::string &tag) {
+    for (const ApproximationTraceNode &child : node.children) {
+        if (splits(child, name, tags, tag)) {
+            return true;
+        }
+    }
+    if (!has_name(node.inputs, name)) {
+        return false;
+    }
+    for (const ApproximationTags &t : node.port_tags) {
+        if (t.count(tag) && t != tags) {
+            return true;
+        }
+    }
+    return false;
+}
 
 // The tags of the Funcs a trace reports, by name: the innermost stage's
 // (children first), as ports, then inputs, then intermediates.
@@ -195,6 +307,34 @@ ApproximationTags ApproximationResult::tags_of(const Func &f) const {
         }
     }
     return {};
+}
+
+const ApproximationTraceNode *ApproximationResult::defining_call(const Func &f) const {
+    if (!f.defined()) {
+        return nullptr;
+    }
+    const ApproximationTraceNode *found = defining_call_in(decode_trace, f.name());
+    return found ? found : defining_call_in(encode_trace, f.name());
+}
+
+std::vector<Func> ApproximationResult::decoded_components(const std::string &tag) const {
+    std::vector<Func> result;
+    collect_components(decode_trace, tag, result);
+    return result;
+}
+
+std::vector<Func> ApproximationResult::stored_components(const std::string &tag) const {
+    // The encoded Funcs that carry the components but that no call splits.
+    std::vector<Func> result;
+    const ApproximationTraceNode &root = decode_trace;
+    for (size_t i = 0; i < root.inputs.size() && i < root.input_tags.size(); i++) {
+        const ApproximationTags &t = root.input_tags[i];
+        if (root.inputs[i].defined() && t.count(tag) && !splits(root, root.inputs[i].name(), t, tag)) {
+            result.push_back(root.inputs[i]);
+        }
+    }
+    collect_stored(decode_trace, tag, result);
+    return result;
 }
 
 namespace {
@@ -1296,6 +1436,65 @@ Pointwise Pointwise::with_lossless(bool is_lossless) const {
     return copy;
 }
 
+Pointwise Pointwise::affine(const std::string &name, int a, int b, int n, AffineForm form, Type code_type,
+                            Type field_type) {
+    int s = 0;
+    while (s < 31 && (1 << s) < std::abs(a)) {
+        s++;
+    }
+    user_assert(a != 0 && (1 << s) == std::abs(a) && n >= 1)
+        << "Pointwise::affine(\"" << name << "\"): the step " << a
+        << " must be a power of two or its negation, and the field count " << n << " positive\n";
+    user_assert(code_type.is_int() && field_type.is_uint())
+        << "Pointwise::affine(\"" << name << "\"): codes must be signed and fields unsigned integers\n";
+    user_assert(form != AffineForm::Narrow || (a > 0 && b % a == 0))
+        << "Pointwise::affine(\"" << name << "\"): the Narrow form requires a positive step that divides the offset\n";
+    user_assert(form != AffineForm::Select || n == 2)
+        << "Pointwise::affine(\"" << name << "\"): the Select form requires two fields\n";
+    auto code = [=](const Expr &e) { return cast(code_type, e); };
+    auto field = [=](const Expr &e) { return cast(field_type, e); };
+    bool identity = a == 1 && b == 0;
+    ExprFn encode, decode;
+    switch (form) {
+    case AffineForm::Sum:
+        encode = [=](const Expr &c) {
+            return identity ? field(c) : field(a > 0 ? c - code(b) : code(b) - c) >> s;
+        };
+        decode = [=](const Expr &u) {
+            return identity ? code(u) : a > 0 ? code(u << s) + code(b) :
+                                                code(b) - (code(u) << s);
+        };
+        break;
+    case AffineForm::Narrow:
+        encode = [=](const Expr &c) {
+            Expr q = s ? c >> s : c;
+            return field(b < 0 ? q + -b / a : q - b / a);
+        };
+        decode = [=](const Expr &u) {
+            Expr w = s ? u << s : cast<int>(u);
+            Expr k = s ? field(std::abs(b)) : Expr(std::abs(b));
+            return code(b < 0 ? w - k : w + k);
+        };
+        break;
+    case AffineForm::Select:
+        encode = [=](const Expr &c) {
+            Expr mid = code(b + a / 2);
+            return field(a > 0 ? c > mid : c < mid);
+        };
+        decode = [=](const Expr &u) {
+            return select(u != field(0), code(a + b), code(b));
+        };
+        break;
+    }
+    int lo = std::min(b, b + a * (n - 1)), hi = std::max(b, b + a * (n - 1));
+    Pointwise p = Pointwise{name, std::move(encode), std::move(decode)}
+                      .with_types(code_type, field_type)
+                      .with_ranges(ApproximationRange(lo, hi), ApproximationRange(0, n - 1))
+                      .with_lossless();
+    p.affine_ = AffineMap{a, b, n, form};
+    return p;
+}
+
 ApproximationSignature Pointwise::signature(const ApproximationPorts &inputs) const {
     if (inputs.size() > 1) {
         return ApproximationSignature::unknown(inputs);
@@ -1679,6 +1878,12 @@ size_t StructLayout::logical_slot(const std::string &name) const {
     return 0;
 }
 
+const StructField &StructLayout::port_field(size_t i) const {
+    user_assert(i < logical_fields_.size())
+        << "StructLayout::port_field: no port " << i << " of " << logical_fields_.size() << "\n";
+    return physical_field(logical_fields_[i]);
+}
+
 const StructField &StructLayout::physical_field(const std::string &name) const {
     for (const StructField &field : record_type_.struct_type()->fields) {
         if (field.name == name) {
@@ -1689,39 +1894,126 @@ const StructField &StructLayout::physical_field(const std::string &name) const {
     return record_type_.struct_type()->fields[0];
 }
 
-std::vector<Func> PlanarFieldPack::encode(const std::vector<Func> &inputs) const {
-    user_assert(inputs.size() == 1 && inputs[0].dimensions() >= 2)
-        << "PlanarFieldPack::encode requires (element, record, ...)\n";
-    const Func &fields = inputs[0];
-    Var position("position"), record("record");
-    std::vector<Var> rest = batch_vars(fields.dimensions() - 2);
-    std::vector<Expr> args = {position, record};
-    args.insert(args.end(), rest.begin(), rest.end());
-    RDom plane(0, planes_, "plane");
-    std::vector<Expr> field_args = args;
-    field_args[0] = plane * positions_ + position;
-    Expr value = cast<uint8_t>(fields(field_args)) & ((1 << field_bits_) - 1);
-    Func bytes("planar_field_bytes");
-    bytes(args) = cast<uint8_t>(0);
-    bytes(args) = bytes(args) | cast<uint8_t>(value << (plane * field_bits_));
-    return {bytes};
+namespace {
+
+using Internal::make_const;
+using Internal::make_zero;
+
+uint64_t low_bits_mask(int bits) {
+    return bits >= 64 ? ~(uint64_t)0 : ((uint64_t)1 << bits) - 1;
 }
 
-std::vector<Func> PlanarFieldPack::decode(const std::vector<Func> &encoded) const {
-    user_assert(encoded.size() == 1 && encoded[0].types() == std::vector<Type>{UInt(8)} &&
+// The narrowest integer type of t's signedness holding `bits` bits.
+Type narrowest_holding(Type t, int bits) {
+    int b = 8;
+    while (b < bits) {
+        b *= 2;
+    }
+    return t.with_bits(b);
+}
+
+}  // namespace
+
+BitFields::BitFields(Type word, std::vector<Field> fields)
+    : word_(word), fields_(std::move(fields)) {
+    user_assert(word_.is_uint() && word_.is_scalar() && word_.bits() <= 64)
+        << "BitFields words must be scalar unsigned integers of at most 64 bits, but got " << word_ << "\n";
+    user_assert(!fields_.empty()) << "BitFields requires at least one field\n";
+    std::vector<int> owner(word_.bits(), -1);
+    for (size_t i = 0; i < fields_.size(); i++) {
+        const Field &f = fields_[i];
+        user_assert(f.bits > 0 && f.count > 0 && f.positions > 0 && f.offset >= 0 && f.stride >= 0 &&
+                    f.type.is_int_or_uint())
+            << "Invalid BitFields field \"" << f.name << "\"\n";
+        for (int slot = 0; slot < f.count; slot++) {
+            for (int bit = f.offset + f.stride * slot; bit < f.offset + f.stride * slot + f.bits; bit++) {
+                user_assert(bit < word_.bits() && owner[bit] < 0)
+                    << "BitFields field \"" << f.name << "\" "
+                    << (bit < word_.bits() ? "overlaps field \"" + fields_[owner[bit]].name + "\"" :
+                                             "does not fit its " + std::to_string(word_.bits()) + "-bit word")
+                    << "\n";
+                owner[bit] = (int)i;
+            }
+        }
+    }
+}
+
+std::vector<Func> BitFields::encode(const std::vector<Func> &inputs) const {
+    user_assert(inputs.size() == fields_.size())
+        << "BitFields::encode requires one input per field\n";
+    for (const Func &in : inputs) {
+        user_assert(in.dimensions() >= 2 && in.dimensions() == inputs[0].dimensions())
+            << "BitFields::encode requires (element, record, ...) fields of one dimensionality\n";
+    }
+    Var word("word"), record("record");
+    std::vector<Var> rest = batch_vars(inputs[0].dimensions() - 2);
+    std::vector<Var> args = {word, record};
+    args.insert(args.end(), rest.begin(), rest.end());
+    Expr packed = make_zero(word_);
+    for (size_t i = 0; i < fields_.size(); i++) {
+        const Field &f = fields_[i];
+        std::vector<Expr> element = component_exprs(args);
+        for (int slot = 0; slot < f.count; slot++) {
+            // The inverse of decode's mixed-radix digits.
+            element[0] = f.positions == 1 ? word * f.count + slot :
+                                            (word / f.positions * f.count + slot) * f.positions + word % f.positions;
+            Expr value = cast(word_, inputs[i](element)) & make_const(word_, low_bits_mask(f.bits));
+            packed = packed | (value << make_const(word_, f.offset + f.stride * slot));
+        }
+    }
+    Func words("bit_fields");
+    words(args) = packed;
+    return {words};
+}
+
+std::vector<Func> BitFields::decode(const std::vector<Func> &encoded) const {
+    user_assert(encoded.size() == 1 && encoded[0].types() == std::vector<Type>{word_} &&
                 encoded[0].dimensions() >= 2)
-        << "PlanarFieldPack::decode requires (position, record, ...) bytes\n";
-    const Func &bytes = encoded[0];
+        << "BitFields::decode requires (word, record, ...) words of type " << word_ << "\n";
     Var element("element"), record("record");
-    std::vector<Var> rest = batch_vars(bytes.dimensions() - 2);
+    std::vector<Var> rest = batch_vars(encoded[0].dimensions() - 2);
     std::vector<Var> args = {element, record};
     args.insert(args.end(), rest.begin(), rest.end());
-    std::vector<Expr> byte_args = component_exprs(args);
-    Expr plane = element / positions_;
-    byte_args[0] = element % positions_;
-    Func fields("planar_field_values");
-    fields(args) = cast<uint8_t>((bytes(byte_args) >> (plane * field_bits_)) & ((1 << field_bits_) - 1));
-    return {fields};
+    std::vector<Func> out;
+    for (const Field &f : fields_) {
+        // element = (group * count + slot) * positions + position
+        Expr g = element, word = g, slot = 0;
+        if (f.positions == 1) {
+            word = f.count == 1 ? g : g / f.count;
+            slot = g % f.count;
+        } else {
+            word = g / (f.count * f.positions) * f.positions + g % f.positions;
+            slot = g / f.positions % f.count;
+        }
+        std::vector<Expr> word_args = component_exprs(args);
+        word_args[0] = word;
+        Expr bit = f.count == 1 ? Expr(f.offset) : f.offset == 0 ? slot * f.stride :
+                                                                   f.offset + slot * f.stride;
+        // The same value either way. A planar field shifts by an int, so
+        // narrow words widen to 32 bits and the per-plane shift stays an
+        // index expression; a dense field shifts in the word's own type.
+        Expr w = encoded[0](word_args);
+        Expr shifted = f.positions > 1 ? w >> bit : w >> cast(word_, bit);
+        Func value(f.name);
+        value(args) = cast(f.type, shifted & make_const(shifted.type(), low_bits_mask(f.bits)));
+        out.push_back(value);
+    }
+    return out;
+}
+
+ApproximationSignature BitFields::signature(const ApproximationPorts &inputs) const {
+    std::optional<int> dims = inputs.empty() ? std::nullopt : inputs[0].dimensions;
+    ApproximationPorts fields;
+    for (const Field &f : fields_) {
+        fields.push_back({f.name, f.type, dims, ApproximationRange(0, (double)low_bits_mask(f.bits))});
+    }
+    return {fields, {{"word", word_, dims}}};
+}
+
+PlanarFieldPack::PlanarFieldPack(int field_bits, int positions)
+    : BitFields(UInt(8), {{"fields", field_bits, field_bits > 0 ? 8 / field_bits : 0, 0, field_bits, positions}}) {
+    user_assert(field_bits > 0 && 8 % field_bits == 0 && positions > 0)
+        << "Invalid PlanarFieldPack shape\n";
 }
 
 ApproximationSignature PlanarFieldPack::signature(const ApproximationPorts &inputs) const {
@@ -1734,14 +2026,45 @@ ApproximationSignature PlanarFieldPack::signature(const ApproximationPorts &inpu
         dims = std::max(*dims, 2);
     }
     std::optional<Type> type = inputs.size() == 1 ? inputs[0].type : std::nullopt;
-    return {{{"fields", type, dims, ApproximationRange(0, (double)((1 << field_bits_) - 1))}},
+    return {{{"fields", type, dims, ApproximationRange(0, (double)low_bits_mask(fields_[0].bits))}},
             {{"bytes", UInt(8), dims}}};
 }
 
-PlanarFieldPack::PlanarFieldPack(int field_bits, int positions)
-    : field_bits_(field_bits), positions_(positions), planes_(8 / field_bits) {
-    user_assert(field_bits_ > 0 && 8 % field_bits_ == 0 && positions_ > 0)
-        << "Invalid PlanarFieldPack shape\n";
+SplitBits::SplitBits(Type type, int low_bits, bool shift)
+    : type_(type), low_bits_(low_bits), shift_(shift) {
+    user_assert(type.is_int_or_uint() && type.is_scalar() && low_bits > 0 && low_bits < type.bits())
+        << "SplitBits requires a scalar integer type wider than its low bits\n";
+    low_type_ = narrowest_holding(UInt(8), low_bits);
+    high_type_ = shift ? narrowest_holding(type, type.bits() - low_bits) : type;
+}
+
+std::vector<Func> SplitBits::encode(const std::vector<Func> &inputs) const {
+    user_assert(inputs.size() == 1) << "SplitBits::encode requires one input\n";
+    Expr x = inputs[0](_);
+    Func low("low"), high("high");
+    low(_) = cast(low_type_, x) & make_const(low_type_, low_bits_mask(low_bits_));
+    high(_) = shift_ ? cast(high_type_, x >> make_const(type_, low_bits_)) : x & make_const(type_, (int64_t)~low_bits_mask(low_bits_));
+    return {low, high};
+}
+
+std::vector<Func> SplitBits::decode(const std::vector<Func> &encoded) const {
+    user_assert(encoded.size() == 2) << "SplitBits::decode requires (low, high)\n";
+    Expr low = cast(type_, encoded[0](_)), high = cast(type_, encoded[1](_));
+    Func value("joined_bits");
+    value(_) = shift_ ? low + (high << make_const(type_, low_bits_)) : high + low;
+    return {value};
+}
+
+ApproximationSignature SplitBits::signature(const ApproximationPorts &inputs) const {
+    std::optional<int> dims = context_dimensions(inputs);
+    std::optional<ApproximationRange> range = inputs.size() == 1 ? inputs[0].range : std::nullopt, high;
+    if (range) {
+        double unit = std::ldexp(1.0, low_bits_), scale = shift_ ? 1 : unit;
+        high = ApproximationRange(std::floor(range->lo / unit) * scale, std::floor(range->hi / unit) * scale);
+    }
+    return {{{"value", type_, dims, range}},
+            {{"low", low_type_, dims, ApproximationRange(0, (double)low_bits_mask(low_bits_))},
+             {"high", high_type_, dims, high}}};
 }
 
 const Derive *Approximation::as_derive() const {
@@ -2065,9 +2388,8 @@ struct Poly {
     std::vector<Mono> monos;
 };
 
-struct Interval {
-    double lo = -INFINITY, hi = INFINITY;
-};
+// The exact range of an integer value; unbounded on overflow, and for floats.
+using Internal::ConstantInterval;
 
 // A factor: an atom (a call to a port or other unexpanded Func, an image, a
 // variable), an opaque operation over normalized children, or a sum of one
@@ -2083,7 +2405,7 @@ struct NNode {
     Expr min, extent;            // Sum
     Mono body;                   // Sum
     std::set<std::string> free;  // placeholders that occur free
-    Interval range;
+    ConstantInterval range;
     bool port = false;  // Atom: a call to a port
 };
 
@@ -2115,30 +2437,14 @@ std::string type_name(const Type &t) {
     return s.str();
 }
 
-Interval type_range(const Type &t) {
-    if (t.is_int()) {
-        return {-std::ldexp(1.0, t.bits() - 1), std::ldexp(1.0, t.bits() - 1) - 1};
-    }
-    if (t.is_uint()) {
-        return {0, std::ldexp(1.0, t.bits()) - 1};
-    }
+ConstantInterval type_range(const Type &t) {
     if (t.is_bool()) {
         return {0, 1};
     }
-    return {};
-}
-
-Interval interval_mul(Interval a, Interval b) {
-    double c[4] = {a.lo * b.lo, a.lo * b.hi, a.hi * b.lo, a.hi * b.hi};
-    Interval r{INFINITY, -INFINITY};
-    for (double x : c) {
-        if (std::isnan(x)) {
-            x = 0;  // 0 * inf
-        }
-        r.lo = std::min(r.lo, x);
-        r.hi = std::max(r.hi, x);
+    if (t.is_int_or_uint()) {
+        return ConstantInterval::bounds_of_type(t);
     }
-    return r;
+    return ConstantInterval::everything();
 }
 
 class Normalizer {
@@ -2218,7 +2524,9 @@ public:
     // Keys. env maps placeholders to canonical binder names.
     std::string expr_key(const Expr &e, const std::map<std::string, Expr> &env) {
         std::ostringstream s;
-        s << Internal::simplify(Internal::substitute(env, e));
+        // IRPrinter prints floats with the stream's precision (six digits
+        // by default); print enough that distinct constants differ.
+        s << std::setprecision(40) << Internal::simplify(Internal::substitute(env, e));
         return s.str();
     }
 
@@ -2374,20 +2682,27 @@ public:
         return false;
     }
 
-    Interval range_of(const Poly &p) {
-        Interval r{0, 0};
+    // Exact integer interval arithmetic, so that the range decides whether a
+    // cast is exact: an overflow leaves it unbounded.
+    ConstantInterval range_of(const Poly &p) {
+        ConstantInterval r = ConstantInterval::single_point(0);
         for (const Mono &m : p.monos) {
-            Interval t{(double)m.coeff.num / (double)m.coeff.den, (double)m.coeff.num / (double)m.coeff.den};
+            ConstantInterval t = ConstantInterval::single_point(m.coeff.num);
             for (const NNodePtr &f : m.factors) {
-                t = interval_mul(t, f->range);
+                t = t * f->range;
             }
-            r.lo += t.lo;
-            r.hi += t.hi;
+            if (m.coeff.den != 1) {
+                // Divide, rounding outwards.
+                internal_assert(m.coeff.den > 0);
+                t.min = Internal::div_imp(t.min, m.coeff.den);
+                t.max = Internal::div_imp(t.max, m.coeff.den) + (Internal::mod_imp(t.max, m.coeff.den) != 0);
+            }
+            r = r + t;
         }
         return r;
     }
 
-    NNodePtr atom(const std::string &name, std::vector<Expr> args, Interval range) {
+    NNodePtr atom(const std::string &name, std::vector<Expr> args, ConstantInterval range) {
         auto n = std::make_shared<NNode>();
         n->kind = NNode::Atom;
         n->name = name;
@@ -2434,7 +2749,18 @@ public:
             }
             Poly term{{inv}};
             if (dep.factors.empty()) {
-                term = times(term, normalize(extent));
+                // A loop with a negative extent runs zero times, so the sum
+                // is inv * max(extent, 0).
+                Poly count;
+                if (n_iter) {
+                    count = constant({std::max<int64_t>(*n_iter, 0), 1});
+                } else {
+                    count = normalize(extent);
+                    if (!(range_of(count) >= 0)) {
+                        count = normalize(Internal::Max::make(extent, Internal::make_zero(extent.type())));
+                    }
+                }
+                term = times(term, count);
             } else {
                 auto n = std::make_shared<NNode>();
                 n->kind = NNode::Sum;
@@ -2447,14 +2773,14 @@ public:
                 }
                 n->free.erase(var);
                 n->free.insert(bounds_free.begin(), bounds_free.end());
-                Interval r{1, 1};
+                ConstantInterval r = ConstantInterval::single_point(1);
                 for (const NNodePtr &f : dep.factors) {
-                    r = interval_mul(r, f->range);
+                    r = r * f->range;
                 }
                 if (n_iter && *n_iter >= 0) {
-                    n->range = interval_mul(r, {(double)*n_iter, (double)*n_iter});
+                    n->range = r * *n_iter;
                 } else {
-                    n->range = {};
+                    n->range = ConstantInterval::everything();
                 }
                 term = times(term, factor(n));
             }
@@ -2503,7 +2829,9 @@ public:
         for (const Expr &a : op->args) {
             args.push_back(normalize(a));
         }
-        return opaque(op->name, op->type, std::move(args));
+        // Intrinsics such as saturating_add depend on the operand width,
+        // which exact casts elide from the children.
+        return opaque(op->name + "<" + type_name(op->type) + ">", op->type, std::move(args));
     }
 
     // A sum reduction: f(pure) = init; f(pure) = f(pure) + body over its RDom.
@@ -2563,11 +2891,31 @@ public:
             rename[rv.var] = Variable::make(Int(32), p);
             rvars.emplace_back(p, rv.min, rv.extent);
         }
+        Poly init = normalize(Internal::substitute(pure, f.values()[0]));
         Poly result = normalize(Internal::substitute(rename, body));
+        if (const Type &t = f.values()[0].type(); !ring(t)) {
+            // The accumulator wraps, so it is the polynomial sum only if no
+            // partial sum leaves t: each is init plus k <= n terms, so lies in
+            // init + [0, n] * body for n the (constant) number of iterations.
+            int64_t n = 1;
+            for (auto &[p, min, extent] : rvars) {
+                std::optional<int64_t> e = Internal::as_const_int(Internal::simplify(Internal::substitute(pure, extent)));
+                if (!e) {
+                    return false;
+                }
+                n = *e <= 0 ? 0 : n * *e;
+                if (n > INT32_MAX) {
+                    return false;
+                }
+            }
+            if (!type_range(t).contains(range_of(init) + range_of(result) * ConstantInterval(0, n))) {
+                return false;
+            }
+        }
         for (auto &[p, min, extent] : rvars) {
             result = sum(result, p, Internal::substitute(pure, min), Internal::substitute(pure, extent));
         }
-        out = plus(normalize(Internal::substitute(pure, f.values()[0])), result);
+        out = plus(init, result);
         return true;
     }
 
@@ -2615,25 +2963,20 @@ public:
         Poly p = normalize(value);
         std::string round = "round<" + type_name(to) + ">";
         if (from.is_float() && to.is_float()) {
-            if (from.is_bfloat() == to.is_bfloat() && to.bits() >= from.bits()) {
-                return p;
-            }
-            if (from.is_bfloat() && to.bits() >= 32) {
+            if (to.can_represent(from)) {
                 return p;
             }
             return opaque(round, to, {p});
         }
         if ((from.is_int() || from.is_uint()) && (to.is_int() || to.is_uint())) {
-            Interval r = range_of(p), t = type_range(to);
-            if (r.lo >= t.lo && r.hi <= t.hi) {
+            if (to.can_represent(range_of(p))) {
                 return p;
             }
             return opaque("cast<" + type_name(to) + ">", to, {p});
         }
         if ((from.is_int() || from.is_uint()) && to.is_float()) {
-            Interval r = range_of(p);
-            double limit = std::ldexp(1.0, mantissa_bits(to));
-            if (r.lo >= -limit && r.hi <= limit) {
+            const int64_t limit = (int64_t)1 << mantissa_bits(to);
+            if (ConstantInterval(-limit, limit).contains(range_of(p))) {
                 return p;
             }
             return opaque(round, to, {p});
@@ -2670,16 +3013,17 @@ public:
             if (u->value <= (uint64_t)INT64_MAX / 4) {
                 return constant({(int64_t)u->value, 1});
             }
-            return factor(atom(std::to_string(u->value), {}, {(double)u->value, (double)u->value}));
+            return factor(atom(std::to_string(u->value), {}, u->value <= (uint64_t)INT64_MAX ? ConstantInterval::single_point((int64_t)u->value) : ConstantInterval::bounded_below(INT64_MAX)));
         }
         if (const FloatImm *f = e.as<FloatImm>()) {
             Rational r;
             if (exact_float(f->value, r)) {
                 return constant(r);
             }
+            // Key on the exact value: the printed form rounds tiny values.
             std::ostringstream s;
-            s << e;
-            return factor(atom(s.str(), {}, {f->value, f->value}));
+            s << std::hexfloat << f->value;
+            return factor(atom(s.str(), {}, ConstantInterval::everything()));
         }
         if (const Variable *v = e.as<Variable>()) {
             if (starts_with(v->name, placeholder_prefix)) {

@@ -46,6 +46,8 @@ void define_stage(py::module_ &m) {
                  py::arg("preserved"))
             .def("rfactor", static_cast<Func (Stage::*)(const RVar &, const Var &)>(&Stage::rfactor),
                  py::arg("r"), py::arg("v"))
+            .def("is_order_independent", &Stage::is_order_independent)
+
             .def("hoist_invariants", &hoist_invariants_of_funcs, py::arg("funcs"))
             .def("hoist_invariants", &hoist_invariants_of_groups, py::arg("groups"))
             .def("hoist_invariants", [](Stage &stage) {
@@ -56,6 +58,7 @@ void define_stage(py::module_ &m) {
             .def("eager_inline", [](Stage &stage, const py::args &args) -> Stage & {
                 return stage.eager_inline(args_to_vector<Func>(args));
             })
+            .def("eager_inline_all", (Stage & (Stage::*)(const std::vector<Func> &)) & Stage::eager_inline_all, py::arg("except_") = std::vector<Func>{})
 
             .def("split_vars", [](const Stage &stage) -> py::list {
                 auto vars = stage.split_vars();
