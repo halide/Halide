@@ -46,44 +46,46 @@ ______________________________________________________________________
 
 ### 1.1 Latest results by platform
 
-Speedup vs handwritten, full 17-app corpus, 25–30 s budget, generator interface
-facts off. Each column is the most recent full sweep on that platform; the
-columns come from different code revisions and machines, so compare within a
-column. The Ryzen and RTX columns are `dg/pgas` at `c9e494f6e`, 25 s budget, the
-median over two independent tunings per app (`--tune-repeats 2`).
+Speedup vs handwritten, full 17-app corpus, 25 s budget, generator interface
+facts off. All four columns are `dg/pgas` at `c9e494f6e`, the median over two
+independent tunings per app (`--tune-repeats 2`, `--repeats 4`).
 
 | App                        | M5 Max CPU | M5 Max Metal | Ryzen 5950X CPU | RTX 3070 Ti CUDA |
 | :------------------------- | ---------: | -----------: | --------------: | ---------------: |
-| `bgu`                      |      1.32x |        1.84x |           1.30x |            0.99x |
-| `bilateral_grid`           |      1.05x |        1.12x |           0.75x |            1.36x |
-| `camera_pipe`              |      0.91x |        0.35x |           0.65x |              —\* |
-| `compositing`              |      0.94x |        2.73x |           0.55x |            4.90x |
-| `conv_layer`               |      0.99x |        6.03x |           1.21x |            0.75x |
-| `cuda_mat_mul`             |          — |        1.03x |               — |            0.80x |
-| `depthwise_separable_conv` |      0.94x |        9.25x |           0.98x |            0.27x |
-| `harris`                   |      0.95x |        0.93x |           1.27x |            0.73x |
-| `hist`                     |      1.16x |        1.99x |           1.22x |            1.19x |
-| `iir_blur`                 |      1.56x |        7.04x |           1.10x |            1.54x |
-| `interpolate`              |      0.96x |        1.58x |           1.02x |            0.47x |
-| `lens_blur`                |      0.97x |        0.97x |           0.45x |            0.93x |
-| `local_laplacian`          |      0.94x |        1.29x |           1.06x |            0.72x |
-| `max_filter`               |      5.25x |        1.49x |           1.34x |            0.81x |
-| `nl_means`                 |      1.27x |        0.94x |           1.03x |            0.84x |
-| `simple_blur`              |      1.49x |            — |           1.19x |                — |
-| `stencil_chain`            |      1.06x |        1.00x |           1.04x |            0.43x |
-| `unsharp`                  |      1.05x |        1.09x |           0.98x |            0.87x |
-| **GeoMean**                | **1.186x** |   **1.636x** |      **0.968x** |       **0.873x** |
+| `bgu`                      |      1.20x |        1.85x |           1.30x |            0.99x |
+| `bilateral_grid`           |      1.05x |        1.10x |           0.75x |            1.36x |
+| `camera_pipe`              |      0.93x |        0.34x |           0.65x |              —\* |
+| `compositing`              |      0.98x |        2.58x |           0.55x |            4.90x |
+| `conv_layer`               |      0.97x |        6.11x |           1.21x |            0.75x |
+| `cuda_mat_mul`             |          — |        1.04x |               — |            0.80x |
+| `depthwise_separable_conv` |      0.96x |        8.89x |           0.98x |            0.27x |
+| `harris`                   |      1.00x |        0.93x |           1.27x |            0.73x |
+| `hist`                     |      1.11x |        1.88x |           1.22x |            1.19x |
+| `iir_blur`                 |      1.63x |        7.22x |           1.10x |            1.54x |
+| `interpolate`              |      0.96x |        1.57x |           1.02x |            0.47x |
+| `lens_blur`                |      0.62x |        0.96x |           0.45x |            0.93x |
+| `local_laplacian`          |      0.96x |        1.26x |           1.06x |            0.72x |
+| `max_filter`               |      5.49x |        1.50x |           1.34x |            0.81x |
+| `nl_means`                 |      1.25x |        0.85x |           1.03x |            0.84x |
+| `simple_blur`              |      1.57x |            — |           1.19x |                — |
+| `stencil_chain`            |      1.07x |        0.96x |           1.04x |            0.43x |
+| `unsharp`                  |      0.97x |        0.99x |           0.98x |            0.87x |
+| **GeoMean**                | **1.160x** |   **1.601x** |      **0.968x** |       **0.873x** |
 
 \*On RTX 3070 Ti CUDA with `interface_facts=off`, handwritten `camera_pipe`
 fails at runtime (`CUDA_ERROR_INVALID_VALUE` in `cuLaunchKernel`), while PGAS
 completes cleanly in `0.722 ms` (**17/17** PGAS completion vs 16/17 manual).
 
-The handwritten `max_filter` CPU schedule is slow on the M5 Max (74.8 ms vs 9.8
-ms for PGAS; GeoMean without it 0.869x), and the handwritten GPU schedules are
-tuned for CUDA, so the Metal GeoMean is not comparable with CUDA's. Run-to-run
-tuning moves per-app Ryzen results by up to 1.6x (`conv_layer`, `harris`).
-Roofline targets per app (`min(2x handwritten, 85% of the DRAM roofline)`) come
-from `scripts/ceilings.py`; `simple_blur` and `unsharp` handwritten schedules
+On M5 Max CPU, `lens_blur` was bimodal across the two tunings (`0.26x` vs
+`0.99x`; per-tuning CPU GeoMeans `1.101x` and `1.193x`, with all 16 other apps
+`>= 0.93x`). On M5 Max Metal, `nl_means` was bimodal (`0.69x` vs `1.01x`;
+per-tuning Metal GeoMeans `1.571x` and `1.626x`). The handwritten `max_filter`
+CPU schedule is slow on the M5 Max (`73.3 ms` vs `13.4 ms` for PGAS; GeoMean
+without it `1.053x`), and the handwritten GPU schedules are tuned for CUDA, so
+the Metal GeoMean is not comparable with CUDA's. Run-to-run tuning moves
+per-app Ryzen results by up to 1.6x (`conv_layer`, `harris`). Roofline targets
+per app (`min(2x handwritten, 85% of the DRAM roofline)`) come from
+`scripts/ceilings.py`; `simple_blur` and `unsharp` handwritten schedules
 already run at the DRAM roofline.
 
 ### 1.2 Largest remaining gaps

@@ -181,7 +181,6 @@ void bind_default_scalar_parameter(Parameter &p, const ParsedInputSpec &spec) {
         return;
     }
 
-    Type t = p.type();
     std::optional<double> chosen_d;
     std::optional<int64_t> chosen_i;
 

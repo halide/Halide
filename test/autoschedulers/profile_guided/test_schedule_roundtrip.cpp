@@ -408,7 +408,8 @@ int main(int argc, char **argv) {
         }
     }
     if (filter == nullptr) {
-        for (const auto &[name, reason] : known_failing()) {
+        for (const auto &kf_entry : known_failing()) {
+            const std::string &name = kf_entry.first;
             if (std::none_of(table.begin(), table.end(), [&](const TableEntry &e) { return e.name == name; })) {
                 failures.push_back(name + ": known_failing() entry no longer matches any case; remove or rename it");
             }
