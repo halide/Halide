@@ -377,8 +377,164 @@ void add_all(int vector_width, Partition partition_policy, Target t, std::vector
     }
 }
 
+class CheckBoundaryLoad : public Halide::Internal::IRMutator {
+    using IRMutator::visit;
+
+    Expr visit(const Halide::Internal::Load *op) override {
+        if (op->name == "boundary_input" && Halide::Internal::is_const_one(op->predicate)) {
+            unmasked = true;
+        } else if (op->name == "boundary_input") {
+            const auto *ramp = op->index.as<Halide::Internal::Ramp>();
+            predicated = true;
+            if (op->index.type().is_scalar() || (ramp && Halide::Internal::is_const_one(ramp->stride))) {
+                lanes = op->index.type().lanes();
+            }
+        }
+        return IRMutator::visit(op);
+    }
+
+public:
+    bool unmasked = false;
+    bool predicated = false;
+    int lanes = 0;
+};
+
+template<typename T>
+bool check_zero_exterior(int lanes, T exterior, Partition partition = Partition::Never) {
+    ImageParam input(type_of<T>(), 2, "boundary_input");
+    Buffer<T> data(9, 3);
+    data.set_min(-2, 1);
+    data.for_each_element([&](int i, int j) { data(i, j) = static_cast<T>(10 * j + i); });
+    input.set(data);
+    Func bounded = constant_exterior(input, cast<T>(exterior));
+    Func output;
+    output(x, y) = bounded(x - 5, y);
+    output.partition(x, partition).partition(y, partition);
+    if (lanes > 1) {
+        output.vectorize(x, lanes);
+    }
+    auto *check = new CheckBoundaryLoad;
+    output.add_custom_lowering_pass(check);
+    Buffer<T> result = output.realize({16, 5});
+    if (partition == Partition::Always && !check->unmasked) {
+        fprintf(stderr, "Expected an unmasked load in the interior\n");
+        return false;
+    }
+    if (exterior == 0 ? check->lanes != lanes : check->predicated) {
+        fprintf(stderr, "Unexpected predication for %d lanes, exterior %d\n", lanes, (int)exterior);
+        return false;
+    }
+    for (int j = 0; j < 5; j++) {
+        for (int i = 0; i < 16; i++) {
+            T expected = i >= 3 && i < 12 && j >= 1 && j < 4 ? data(i - 5, j) : exterior;
+            if (!expect_eq(result(i, j), expected)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool check_narrower_clamp() {
+    // The predicate allows [1, 14], but both clamps still matter inside it.
+    // Keep the input larger than both regions so a bad rewrite is observable.
+    Buffer<int> input(16);
+    for (int i = 0; i < 16; i++) {
+        input(i) = i + 1;
+    }
+    Func output;
+    output(x) = select(x < 1 || x >= 15, 0, likely(input(clamp(likely(x), 3, 10))));
+    output.vectorize(x, 8).partition(x, Partition::Never);
+    Buffer<int> result = output.realize({16});
+    for (int i = 0; i < 16; i++) {
+        const int expected = i < 1 || i >= 15 ? 0 : input(std::clamp(i, 3, 10));
+        if (!expect_eq(result(i), expected)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool check_mixed_exterior() {
+    // Only the first tuple element has a zero exterior. Bound x but leave y free.
+    Func source, output;
+    source(x, y) = Tuple(x + 10 * y, x - 10 * y);
+    source.compute_root();
+    Func bounded = constant_exterior(source, Tuple(0, 42), {{-2, 5}});
+    output(x, y) = bounded(x - 5, y);
+    output.vectorize(x, 8).partition(x, Partition::Never);
+    Realization result = output.realize({16, 3});
+    Buffer<int> first = result[0], second = result[1];
+    for (int j = 0; j < 3; j++) {
+        for (int i = 0; i < 16; i++) {
+            const bool inside = i >= 3 && i < 8;
+            if (!expect_eq(first(i, j), inside ? i - 5 + 10 * j : 0) ||
+                !expect_eq(second(i, j), inside ? i - 5 - 10 * j : 42)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool check_strided_exterior() {
+    // A vector may span multiple native loads. Each slice must start at
+    // the correct element, even when the byte stride is negative.
+    Buffer<float> input(39);
+    for (int i = 0; i < input.width(); i++) {
+        input(i) = i + 1;
+    }
+    Func bounded = constant_exterior(input, 0.f);
+    Func output;
+    output(x) = Tuple(bounded(2 * x - 5), bounded(44 - 2 * x));
+    output.vectorize(x, 32).partition(x, Partition::Never);
+    Realization result = output.realize({32});
+    for (int j = 0; j < 2; j++) {
+        Buffer<float> actual = result[j];
+        for (int i = 0; i < 32; i++) {
+            const int index = j == 0 ? 2 * i - 5 : 44 - 2 * i;
+            if (!expect_eq(actual(i), index >= 0 && index < input.width() ? input(index) : 0.f)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool check_indirect_exterior() {
+    // Bounds inference still needs the clamp when the index is unbounded.
+    Buffer<int> input(7), indices(16);
+    input.fill(45);
+    for (int i = 0; i < 16; i++) {
+        indices(i) = i - 4;
+    }
+    Func bounded = constant_exterior(input, 0);
+    Func output;
+    output(x) = bounded(indices(x));
+    output.vectorize(x, 8);
+    Buffer<int> result = output.realize({16});
+    for (int i = 0; i < 16; i++) {
+        if (!expect_eq(result(i), i >= 4 && i < 11 ? 45 : 0)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 int main(int argc, char **argv) {
     Target target = get_jit_target_from_environment();
+
+    if (!check_zero_exterior<int32_t>(1, 0) ||
+        !check_zero_exterior<float>(8, 0) ||
+        !check_zero_exterior<float>(8, 0, Partition::Always) ||
+        !check_zero_exterior<uint8_t>(8, 0) ||
+        !check_zero_exterior<int32_t>(8, 42) ||
+        !check_narrower_clamp() ||
+        !check_mixed_exterior() ||
+        !check_strided_exterior() ||
+        !check_indirect_exterior()) {
+        return 1;
+    }
 
     int vector_width_max = 32;
     if (target.has_feature(Target::Metal) ||
