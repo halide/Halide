@@ -172,6 +172,7 @@ struct SubgraphPlacementSummary {
     bool has_compute_with = false;
     bool has_tensor_tile = false;
     bool has_gpu_lanes = false;
+    bool has_matrix_tile = false;
     bool has_self_wrap = false;
     bool has_split_cone = false;
     bool has_sme_streaming = false;
@@ -285,6 +286,9 @@ DiversitySignature compute_diversity_signature(const ScheduleTree &candidate,
             } else if (vn.kind == StagingKind::SelfWrapRoot) {
                 func_has_self_wrap = true;
                 summary.has_self_wrap = true;
+                if (vn.memory_type == MemoryType::Tile) {
+                    summary.has_matrix_tile = true;
+                }
             } else if (vn.kind == StagingKind::SplitCone) {
                 summary.has_split_cone = true;
             }
@@ -332,6 +336,9 @@ DiversitySignature compute_diversity_signature(const ScheduleTree &candidate,
                     summary.has_gpu_lanes = true;
                 }
             }
+        }
+        if (spec->memory_type == MemoryType::Tile) {
+            summary.has_matrix_tile = true;
         }
         if (spec->memory_type == MemoryType::GPUShared) {
             ++summary.num_gpu_shared;
@@ -382,9 +389,21 @@ DiversitySignature compute_diversity_signature(const ScheduleTree &candidate,
             }
             break;
         }
-        case PlacementKind::ComputeRoot:
-            ++summary.num_internal_root;
+        case PlacementKind::ComputeRoot: {
+            const bool is_fused_tile_mma = std::any_of(
+                spec->stagings.begin(), spec->stagings.end(), [](const StagingSpec &vn) {
+                    return vn.kind == StagingKind::SelfWrapRoot &&
+                           vn.memory_type == MemoryType::Tile &&
+                           !vn.anchor_func.empty() && !vn.compute_at_var.empty();
+                });
+            if (is_fused_tile_mma) {
+                ++summary.num_gpu_shared;
+                ++summary.num_tile_2d;
+            } else {
+                ++summary.num_internal_root;
+            }
             break;
+        }
         }
     }
 
@@ -430,6 +449,9 @@ DiversitySignature compute_diversity_signature(const ScheduleTree &candidate,
     if (summary.has_split_cone) {
         coarse += "+clone";
     }
+    if (summary.has_matrix_tile) {
+        coarse += "+mma";
+    }
     if (summary.has_sme_streaming) {
         coarse += "+sme2";
     }
@@ -437,6 +459,7 @@ DiversitySignature compute_diversity_signature(const ScheduleTree &candidate,
     fine << "|rf=" << (summary.has_rfactor ? 1 : 0)
          << "|at=" << (summary.has_atomic ? 1 : 0)
          << "|sw=" << (summary.has_self_wrap ? 1 : 0)
+         << "|mma=" << (summary.has_matrix_tile ? 1 : 0)
          << "|cl=" << (summary.has_split_cone ? 1 : 0)
          << "|sme2=" << (summary.has_sme_streaming ? 1 : 0)
          << "|cw=" << (summary.has_compute_with ? 1 : 0)
@@ -591,10 +614,12 @@ std::vector<size_t> select_diverse_top_k_indices(const std::vector<EvaluatedCand
         selected_indices.begin(),
         selected_indices.begin() + static_cast<std::ptrdiff_t>((std::min)(num_pass1, selected_indices.size())),
         [&](size_t a, size_t b) {
-            const bool a_root = feasible[a].sig.coarse_archetype == "cpu_conservative_root" ||
-                                feasible[a].sig.coarse_archetype == "gpu_multi_kernel";
-            const bool b_root = feasible[b].sig.coarse_archetype == "cpu_conservative_root" ||
-                                feasible[b].sig.coarse_archetype == "gpu_multi_kernel";
+            const bool a_root =
+                feasible[a].sig.coarse_archetype.rfind("cpu_conservative_root", 0) == 0 ||
+                feasible[a].sig.coarse_archetype.rfind("gpu_multi_kernel", 0) == 0;
+            const bool b_root =
+                feasible[b].sig.coarse_archetype.rfind("cpu_conservative_root", 0) == 0 ||
+                feasible[b].sig.coarse_archetype.rfind("gpu_multi_kernel", 0) == 0;
             if (a_root != b_root) {
                 return !a_root;
             }

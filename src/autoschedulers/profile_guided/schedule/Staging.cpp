@@ -69,7 +69,42 @@ void schedule_wrapper_tiling(Func &wrap,
         return;
     }
 
-    if (w_args.size() >= 2) {
+    if (w_args.size() >= 3) {
+        const int bx = (std::max)(2, vn.bx);
+        const int by = (std::max)(1, vn.by);
+        Var cur = w_args[0];
+        Var pv("pg_vg_xv");
+        if (vec_w >= 2) {
+            Var pxo("pg_vg_xo");
+            wrap.split(w_args[0], pxo, pv, vec_w, TailStrategy::GuardWithIf);
+            cur = pxo;
+        }
+        for (size_t d = 1; d < w_args.size(); ++d) {
+            Var nf("pg_vg_f" + std::to_string(d));
+            wrap.fuse(cur, w_args[d], nf);
+            cur = nf;
+        }
+        Var pfo("pg_vg_fo"), pxi("pg_vg_xi");
+        wrap.split(cur, pfo, pxi, bx, TailStrategy::GuardWithIf);
+        if (by >= 2) {
+            Var pfo2("pg_vg_fo2"), pyi("pg_vg_yi");
+            wrap.split(pfo, pfo2, pyi, by, TailStrategy::GuardWithIf);
+            if (vec_w >= 2) {
+                wrap.reorder(pv, pfo2, pxi, pyi).vectorize(pv).gpu_threads(pxi).gpu_threads(pyi);
+            } else {
+                wrap.reorder(pfo2, pxi, pyi).gpu_threads(pxi).gpu_threads(pyi);
+            }
+        } else {
+            if (vec_w >= 2) {
+                wrap.reorder(pv, pfo, pxi).vectorize(pv).gpu_threads(pxi);
+            } else {
+                wrap.reorder(pfo, pxi).gpu_threads(pxi);
+            }
+        }
+        return;
+    }
+
+    if (w_args.size() == 2) {
         const int bx = (std::max)(2, vn.bx);
         const int by = (std::max)(1, vn.by);
         Var pxo("pg_vg_xo"), pxi("pg_vg_xi"), pyo("pg_vg_yo"), pyi("pg_vg_yi");
@@ -282,6 +317,39 @@ void apply_self_wrap_root_cpu(Func &f, Func &wrap, const StagingSpec &vn) {
     make_loops_serial(f, ForType::Parallel);
 }
 
+void apply_self_wrap_root_gpu_tile(Func &f,
+                                   Func &wrap,
+                                   const Func &anc,
+                                   const StagingSpec &vn) {
+    const std::vector<Var> w_args = wrap.args();
+    if (w_args.size() < 2) {
+        return;
+    }
+    const int tn = (std::max)(1, vn.bx);
+    const int tm = (std::max)(1, vn.by);
+    const int tiles_n = (std::max)(1, vn.reg_unroll_x);
+    const int warps = (std::max)(1, vn.unroll_outer);
+    wrap.compute_at(anc, Var(vn.compute_at_var)).store_in(MemoryType::GPUShared);
+    Var s_xt("pg_tw_xt"), s_xi("pg_tw_xi"), s_rxo("pg_tw_rxo"), s_mmxi("pg_tw_mmxi");
+    Var s_ryo("pg_tw_ryo"), s_mmyi("pg_tw_mmyi");
+    wrap.split(w_args[0], s_xt, s_xi, tn * tiles_n, TailStrategy::ShiftInwards)
+        .split(s_xi, s_rxo, s_mmxi, tn, TailStrategy::ShiftInwards)
+        .split(w_args[1], s_ryo, s_mmyi, tm, TailStrategy::ShiftInwards);
+    std::vector<VarOrRVar> order = {s_mmxi, s_mmyi, s_rxo, s_ryo, s_xt};
+    for (size_t d = 2; d < w_args.size(); ++d) {
+        order.emplace_back(w_args[d]);
+    }
+    wrap.reorder(order).unroll(s_rxo).unroll(s_ryo).vectorize(s_mmxi).vectorize(s_mmyi);
+    if (warps > 1) {
+        wrap.gpu_threads(s_xt);
+    }
+    f.store_in(MemoryType::Tile).compute_at(wrap, s_xt);
+    f.unroll(Var("pg_rxo")).unroll(Var("pg_ryo"));
+    if (f.num_update_definitions() > 0) {
+        f.update(0).unroll(Var("pg_uxo")).unroll(Var("pg_uyo"));
+    }
+}
+
 // Applies a `SelfWrapRoot` privatized staging wrapper (`Func w = f.in(); w.compute_root();
 // f.store_in(Stack/GPUShared).compute_at(w, outer_var)`), keeping scatter/histogram updates
 // inside L1D or `GPUShared` and flushing coalesced vectors once to DRAM.
@@ -299,6 +367,14 @@ void apply_self_wrap_root(Func &f,
     }
 
     Func wrap = (targets.size() == 1) ? f.in(targets[0]) : f.in(targets);
+    if (target.has_gpu_feature() && vn.memory_type == MemoryType::Tile &&
+        !vn.anchor_func.empty() && !vn.compute_at_var.empty()) {
+        auto anc_it = name_to_func.find(vn.anchor_func);
+        if (anc_it != name_to_func.end() && !anc_it->second.is_extern()) {
+            apply_self_wrap_root_gpu_tile(f, wrap, anc_it->second, vn);
+            return;
+        }
+    }
     wrap.compute_root();
     const size_t n_args = wrap.args().size();
     if (!target.has_gpu_feature()) {

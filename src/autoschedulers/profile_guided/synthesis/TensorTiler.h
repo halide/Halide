@@ -38,7 +38,9 @@ std::vector<CpuMicroTileShape> synthesize_cpu_register_micro_tiles(const Hardwar
                                                                    const GrammarConfig &gtune,
                                                                    int max_results = 7,
                                                                    int64_t ext_x = 0,
-                                                                   int64_t ext_y = 0);
+                                                                   int64_t ext_y = 0,
+                                                                   int64_t ext_c = 0,
+                                                                   int vec_lanes = 0);
 
 // Closed-form register-file solver for GPU per-thread coarsening tiles `(cx, cy)`: ranks
 // power-of-two tiles maximizing `(cx * cy) / (cx + cy)` within `max_dim` and `max_accumulators`.
@@ -110,12 +112,16 @@ bool apply_cpu_nd_channel_first_tiling(FuncScheduleSpec &spec,
                                        const std::vector<int64_t> *compute_box_extents = nullptr);
 
 // Synthesizes stage 0/1 vectorized MMA accumulator schedules (`MemoryType::Tile`) for `(tile_n, tile_m, tile_k)`.
-std::pair<StageScheduleSpec, StageScheduleSpec> synthesize_mma_stages(const std::string &px,
-                                                                      const std::string &py,
-                                                                      const std::string &rk,
-                                                                      int tile_n,
-                                                                      int tile_m,
-                                                                      int tile_k);
+std::pair<StageScheduleSpec, StageScheduleSpec> synthesize_mma_stages(
+    const std::string &px,
+    const std::string &py,
+    const std::string &rk,
+    int tile_n,
+    int tile_m,
+    int tile_k,
+    const std::vector<std::string> &extra_pure_dims = {},
+    const std::vector<std::string> &extra_rvars = {},
+    bool unroll_subtiles = false);
 
 // Attaches `prod_node` as a `MemoryType::Tile` MMA accumulator inside `epilogue.anchor_var`.
 bool attach_mma_accumulator(ScheduleTree &cand,

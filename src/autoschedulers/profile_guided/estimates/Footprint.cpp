@@ -934,50 +934,80 @@ SubgraphFootprintPlan compute_subgraph_footprints(const ScheduleTree &candidate,
                 fp.req_box[d] = (std::max)(int64_t{1}, node.root_bounds[d].extent_est);
             }
             if (spec->placement == PlacementKind::ComputeRoot) {
-                fp.req_tx = tx;
-                fp.req_ty = ty;
-                if (!fp.req_box.empty()) {
-                    fp.req_box[0] = static_cast<int64_t>(tx);
+                const StagingSpec *tile_sw = nullptr;
+                for (const StagingSpec &vn : spec->stagings) {
+                    if (vn.kind == StagingKind::SelfWrapRoot && vn.memory_type == MemoryType::Tile &&
+                        !vn.anchor_func.empty() && !vn.compute_at_var.empty()) {
+                        tile_sw = &vn;
+                        break;
+                    }
                 }
-                if (fp.req_box.size() >= 2) {
-                    fp.req_box[1] = static_cast<int64_t>(ty);
-                }
-                if (!spec->stages.empty() && fp.req_box.size() >= 3) {
-                    const StageScheduleSpec &st0 = spec->stages[0];
-                    std::set<std::string> outer_task_vars;
-                    for (const LoopBinding &lb : st0.bindings) {
-                        if (lb.annotation == LoopAnnotation::GPUBlock ||
-                            lb.annotation == LoopAnnotation::Parallel) {
-                            outer_task_vars.insert(lb.var);
-                        }
+                if (tile_sw != nullptr) {
+                    const uint64_t block_c = static_cast<uint64_t>(
+                        (std::max)(1, tile_sw->bx) * (std::max)(1, tile_sw->reg_unroll_x) *
+                        (std::max)(1, tile_sw->unroll_outer));
+                    const uint64_t block_x = static_cast<uint64_t>(
+                        (std::max)(1, tile_sw->by) * (std::max)(1, tile_sw->reg_unroll_y));
+                    if (const FuncNode *anc_n = dag.find_node(tile_sw->anchor_func)) {
+                        fp.root_host_idx = resolve_root_host_index(anc_n->topo_index, candidate, dag);
                     }
-                    for (int pass = 0; pass < 3; ++pass) {
-                        for (const FuseDirective &fd : st0.fuses) {
-                            if (outer_task_vars.count(fd.fused_var)) {
-                                outer_task_vars.insert(fd.var1);
-                                outer_task_vars.insert(fd.var2);
-                            }
-                        }
+                    fp.req_tx = block_c;
+                    fp.req_ty = block_x;
+                    if (!fp.req_box.empty()) {
+                        fp.req_box[0] = static_cast<int64_t>(block_c);
                     }
-                    for (size_t d = 0; d < node.root_bounds.size() && d < fp.req_box.size(); ++d) {
-                        const std::string &vname = node.root_bounds[d].var;
-                        if (outer_task_vars.count(vname)) {
-                            fp.req_box[d] = 1;
-                            continue;
-                        }
-                        for (const SplitDirective &sp : st0.splits) {
-                            if (!sp.is_rvar && sp.old_var == vname && outer_task_vars.count(sp.outer_var)) {
-                                fp.req_box[d] = (std::min)(fp.req_box[d], static_cast<int64_t>((std::max)(1, sp.factor)));
-                                break;
-                            }
-                        }
-                    }
-                    fp.req_tx = static_cast<uint64_t>((std::max)(int64_t{1}, fp.req_box[0]));
                     if (fp.req_box.size() >= 2) {
-                        fp.req_ty = static_cast<uint64_t>((std::max)(int64_t{1}, fp.req_box[1]));
+                        fp.req_box[1] = static_cast<int64_t>(block_x);
                     }
+                    for (size_t d = 2; d < fp.req_box.size(); ++d) {
+                        fp.req_box[d] = 1;
+                    }
+                } else {
+                    fp.req_tx = tx;
+                    fp.req_ty = ty;
+                    if (!fp.req_box.empty()) {
+                        fp.req_box[0] = static_cast<int64_t>(tx);
+                    }
+                    if (fp.req_box.size() >= 2) {
+                        fp.req_box[1] = static_cast<int64_t>(ty);
+                    }
+                    if (!spec->stages.empty() && fp.req_box.size() >= 3) {
+                        const StageScheduleSpec &st0 = spec->stages[0];
+                        std::set<std::string> outer_task_vars;
+                        for (const LoopBinding &lb : st0.bindings) {
+                            if (lb.annotation == LoopAnnotation::GPUBlock ||
+                                lb.annotation == LoopAnnotation::Parallel) {
+                                outer_task_vars.insert(lb.var);
+                            }
+                        }
+                        for (int pass = 0; pass < 3; ++pass) {
+                            for (const FuseDirective &fd : st0.fuses) {
+                                if (outer_task_vars.count(fd.fused_var)) {
+                                    outer_task_vars.insert(fd.var1);
+                                    outer_task_vars.insert(fd.var2);
+                                }
+                            }
+                        }
+                        for (size_t d = 0; d < node.root_bounds.size() && d < fp.req_box.size(); ++d) {
+                            const std::string &vname = node.root_bounds[d].var;
+                            if (outer_task_vars.count(vname)) {
+                                fp.req_box[d] = 1;
+                                continue;
+                            }
+                            for (const SplitDirective &sp : st0.splits) {
+                                if (!sp.is_rvar && sp.old_var == vname && outer_task_vars.count(sp.outer_var)) {
+                                    fp.req_box[d] = (std::min)(fp.req_box[d], static_cast<int64_t>((std::max)(1, sp.factor)));
+                                    break;
+                                }
+                            }
+                        }
+                        fp.req_tx = static_cast<uint64_t>((std::max)(int64_t{1}, fp.req_box[0]));
+                        if (fp.req_box.size() >= 2) {
+                            fp.req_ty = static_cast<uint64_t>((std::max)(int64_t{1}, fp.req_box[1]));
+                        }
+                    }
+                    plan.root_funcs.push_back(f_idx);
                 }
-                plan.root_funcs.push_back(f_idx);
             }
         }
         plan.by_func[f_idx] = fp;
@@ -1125,16 +1155,28 @@ void collect_active_read_leaves(int consumer_idx,
     }
 
     uint64_t in_bpp = 0;
-    for (const auto &arg : dag.inferred_args) {
-        if (arg.is_input() && arg.is_buffer()) {
-            in_bpp += static_cast<uint64_t>((std::max)(1, arg.type.bytes()));
+    if (cnode.is_wrapper) {
+        // An `ImageParam` wrapper reads only its own buffer, not every input of the pipeline.
+        in_bpp = bytes_per_point_u64(cnode);
+    } else {
+        for (const auto &arg : dag.inferred_args) {
+            if (arg.is_input() && arg.is_buffer()) {
+                in_bpp += static_cast<uint64_t>((std::max)(1, arg.type.bytes()));
+            }
+        }
+        if (in_bpp == 0) {
+            in_bpp = bytes_per_point_u64(cnode);
         }
     }
-    if (in_bpp == 0) {
-        in_bpp = bytes_per_point_u64(cnode);
+    uint64_t extra_ext = 1ULL;
+    for (size_t d = 2; d < cnode.root_bounds.size(); ++d) {
+        const uint64_t ext = dim_extent_u64(cnode, d);
+        if (ext <= 4ULL) {
+            extra_ext = saturating_mul_u64(extra_ext, ext);
+        }
     }
     const uint64_t ext_bytes = saturating_mul_u64(
-        saturating_mul_u64(saturating_mul_u64(curr_tx, curr_ty), extra_dims_extent_u64(cnode)), in_bpp);
+        saturating_mul_u64(saturating_mul_u64(curr_tx, curr_ty), extra_ext), in_bpp);
     *external_input_tile_bytes = saturating_add_u64(*external_input_tile_bytes, ext_bytes);
 }
 

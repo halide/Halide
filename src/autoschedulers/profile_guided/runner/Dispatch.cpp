@@ -341,18 +341,26 @@ std::vector<CandidateRunResult> evaluate_candidates_batch(
         return results;
     }
 
+    // Whole-pipeline evaluation keeps 1:1 realize+sync parity with RunGen; isolated GPU subgraph
+    // evaluation keeps the configured `gpu_isolated_sync_batch` so per-dispatch sync overhead does
+    // not mask kernel compute differences.
+    Options eff_options = options;
+    if (isolated_subgraph_id < 0) {
+        eff_options.tuning.search.gpu_isolated_sync_batch = 1;
+    }
+
     BudgetTimer batch_timer((std::max)(0.5, total_timeout_sec));
 
-    if (!options.exec_hook.empty()) {
+    if (!eff_options.exec_hook.empty()) {
         evaluate_batch_via_remote_hook(
-            pipeline, candidates, target, options,
+            pipeline, candidates, target, eff_options,
             collect_profile_counters, batch_timer, &results);
         return results;
     }
 
-    if (options.sandbox_mode == SandboxMode::InProcess) {
+    if (eff_options.sandbox_mode == SandboxMode::InProcess) {
         evaluate_batch_in_process(
-            pipeline, candidates, dag, target, hw, options,
+            pipeline, candidates, dag, target, hw, eff_options,
             collect_profile_counters, isolated_subgraph_id, batch_timer, &results);
         return results;
     }
@@ -365,25 +373,25 @@ std::vector<CandidateRunResult> evaluate_candidates_batch(
         return results;
     }
 
-    const std::string worker_bin = locate_worker_executable(options);
+    const std::string worker_bin = locate_worker_executable(eff_options);
     if (worker_bin.empty()) {
         evaluate_batch_in_process(
-            pipeline, candidates, dag, target, hw, options,
+            pipeline, candidates, dag, target, hw, eff_options,
             collect_profile_counters, isolated_subgraph_id, batch_timer, &results);
         return results;
     }
 
     try {
         std::optional<IsolatedBatch> isolated;
-        if (isolated_subgraph_id >= 0 && options.tuning.search.enable_isolated_subgraph_eval) {
-            isolated = try_isolate_batch(pipeline, candidates, dag, target, hw, options, isolated_subgraph_id);
+        if (isolated_subgraph_id >= 0 && eff_options.tuning.search.enable_isolated_subgraph_eval) {
+            isolated = try_isolate_batch(pipeline, candidates, dag, target, hw, eff_options, isolated_subgraph_id);
         }
 
         // Workers load the pipeline from this file, so it must outlive the pool evaluation.
         TemporaryFile hlpipe_file("pgas_bpipe_", ".hlpipe");
         const WorkerPoolBatch batch = make_pool_batch(
             isolated ? isolated->pipeline : pipeline, isolated ? isolated->candidates : candidates,
-            hlpipe_file.pathname(), target, hw, options, collect_profile_counters,
+            hlpipe_file.pathname(), target, hw, eff_options, collect_profile_counters,
             isolated ? -1 : isolated_subgraph_id);
 
         // Compile up to half the physical cores' worth of candidates at once; each worker is

@@ -213,14 +213,26 @@ bool should_inline_in_lattice(const FuncGraphInfo &dag,
     }
 
     const int boundary_cap = (std::max)(24, gtune.max_inlined_ast_ops / 2);
+    const bool is_ext_cut_boundary_wrap =
+        node.has_boundary_clamp_select && node.stages.size() == 1 && node.consumers.size() == 1 &&
+        node.stages[0].ops.loads == 1 && node.stages[0].ops.float_ops == 0 &&
+        alu <= boundary_cap && !node.producers.empty() &&
+        std::all_of(node.producers.begin(), node.producers.end(), [&](const std::string &pn) {
+            const FuncNode *p = dag.find_node(pn);
+            return p != nullptr &&
+                   (p->is_structural_cut || p->has_boundary_clamp_select ||
+                    (p->is_wrapper && p->producers.empty()));
+        });
     if (!allow_inline) {
-        if (is_gpu && is_pure_input_boundary_wrapper(dag, node, alu, boundary_cap)) {
+        if (is_gpu && (is_pure_input_boundary_wrapper(dag, node, alu, boundary_cap) ||
+                       is_ext_cut_boundary_wrap)) {
             return true;
         }
         return node.is_wrapper && node.producers.empty() && !node.has_boundary_clamp_select;
     }
     if ((node.is_wrapper && node.producers.empty()) ||
         is_pure_input_boundary_wrapper(dag, node, alu, boundary_cap) ||
+        is_ext_cut_boundary_wrap ||
         is_zero_alu_alias(dag, node, /*allow_gpu_shared_hub_producer=*/preserve_gpu_hubs && is_gpu)) {
         return true;
     }

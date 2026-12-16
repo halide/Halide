@@ -1483,22 +1483,32 @@ bool time_like_rungen(PreparedCandidateExecution &exec,
     config.min_time = is_gpu ? options.tuning.search.gpu_timing_min_sec :
                                options.tuning.search.timing_min_sec;
     config.max_time = (is_gpu ? kGpuMaxTimeFactor : kCpuMaxTimeFactor) * config.min_time;
+    const int sync_batch =
+        (is_gpu && options.tuning.search.gpu_isolated_sync_batch > 1 &&
+         t1_sec > 0.0 && t1_sec < options.tuning.search.gpu_isolated_sync_batch_max_sec) ?
+            options.tuning.search.gpu_isolated_sync_batch :
+            1;
     bool run_ok = true;
     const Halide::Tools::BenchmarkResult bench = Halide::Tools::benchmark(
         [&]() {
             if (!run_ok) {
                 return;
             }
-            exec.active_pipe.realize(&exec.ctx, output_realization, exec.run_target);
-            run_ok = !exec.ctx.had_error.load(std::memory_order_acquire) &&
-                     !exec.ctx.out_of_memory.load(std::memory_order_relaxed) &&
-                     sync_output_buffers(exec.io.output_buffers, exec.ctx);
+            for (int b = 0; b < sync_batch; ++b) {
+                exec.active_pipe.realize(&exec.ctx, output_realization, exec.run_target);
+                if (exec.ctx.had_error.load(std::memory_order_acquire) ||
+                    exec.ctx.out_of_memory.load(std::memory_order_relaxed)) {
+                    run_ok = false;
+                    return;
+                }
+            }
+            run_ok = sync_output_buffers(exec.io.output_buffers, exec.ctx);
         },
         config);
     if (!run_ok) {
         return finalize_runner_failure(exec.ctx, result_out);
     }
-    const double min_wall_ns = bench.wall_time * 1e9;
+    const double min_wall_ns = (bench.wall_time / static_cast<double>(sync_batch)) * 1e9;
     if (exec.run_target.has_gpu_feature() && min_wall_ns < kMinGpuWallNs) {
         result_out->error_message = "Degenerate zero-launch GPU schedule";
         return false;

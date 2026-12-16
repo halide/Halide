@@ -194,6 +194,7 @@ double estimate_root_func_dram_bytes(int f_idx,
                                      const ScheduleTree &candidate,
                                      const FuncGraphInfo &dag,
                                      const std::unordered_set<int> &sg_set,
+                                     const HardwareProfile &hw,
                                      bool is_gpu,
                                      const PrunerConfig &ptune) {
     double func_dram_bytes = static_cast<double>(estimated_root_bytes_u64(node));
@@ -205,6 +206,7 @@ double estimate_root_func_dram_bytes(int f_idx,
                                &leaf_boxes, &ext_tile_bytes, &visited);
 
     bool any_root_leaf = false;
+    double root_leaf_bytes = 0.0;
     for (const auto &[p_idx, box] : leaf_boxes) {
         (void)box;
         const FuncNode &pnode = dag.nodes[p_idx];
@@ -221,24 +223,67 @@ double estimate_root_func_dram_bytes(int f_idx,
             (fp.tile_y < h_p && edge.span_y > 1) ?
                 static_cast<double>(fp.tile_y + edge.span_y - 1) / static_cast<double>(fp.tile_y) :
                 1.0;
-        func_dram_bytes +=
+        const double leaf_b =
             static_cast<double>(estimated_root_bytes_u64(pnode)) * (std::min)(2.0, strip_halo_factor);
+        func_dram_bytes += leaf_b;
+        root_leaf_bytes += leaf_b;
     }
 
-    if (!any_root_leaf && (ext_tile_bytes > 0 || (node.is_output && !dag.inferred_args.empty()))) {
-        double ext_bytes = static_cast<double>(estimate_external_input_root_bytes(node, dag, ptune));
-        // Contraction panel reload accounting: on outer-product contractions (`has_rvar_bound_producer`), each threadblock / L2 tile
-        // re-streams external operand panels across orthogonal output tiles; cooperative `.in()`
-        // staging (`WrapEdge`) and 2D `(cx * cy)` register tiles divide off-chip reloads.
-        int num_in_bufs = 0;
-        for (const auto &arg : dag.inferred_args) {
-            if (arg.is_input() && arg.is_buffer()) {
-                ++num_in_bufs;
+    // Collect every subgraph node fused into `f_idx`'s kernel (both `ComputeInline` and
+    // `ComputeAt`/`ComputeStoreAt` stages), plus any cross-subgraph `ComputeRoot` inputs they read.
+    std::unordered_set<int> kernel_nodes = visited;
+    std::unordered_set<int> kernel_root_leaves;
+    {
+        std::vector<int> work(kernel_nodes.begin(), kernel_nodes.end());
+        for (const auto &[p_idx, box] : leaf_boxes) {
+            (void)box;
+            const FuncNode &pnode = dag.nodes[p_idx];
+            const FuncScheduleSpec *pspec = find_spec(candidate, pnode);
+            const bool p_is_root =
+                !sg_set.count(p_idx) || !pspec || pspec->placement == PlacementKind::ComputeRoot;
+            if (p_is_root) {
+                kernel_root_leaves.insert(p_idx);
+            } else if (kernel_nodes.insert(p_idx).second) {
+                work.push_back(p_idx);
             }
         }
+        while (!work.empty()) {
+            const int cur = work.back();
+            work.pop_back();
+            for (const std::string &pname : dag.nodes[cur].producers) {
+                const auto pit = dag.name_to_index.find(pname);
+                if (pit == dag.name_to_index.end()) {
+                    continue;
+                }
+                const int p_idx = pit->second;
+                const FuncNode &pnode = dag.nodes[p_idx];
+                const FuncScheduleSpec *pspec = find_spec(candidate, pnode);
+                const bool p_is_root =
+                    !sg_set.count(p_idx) || !pspec || pspec->placement == PlacementKind::ComputeRoot;
+                if (p_is_root) {
+                    if (kernel_root_leaves.insert(p_idx).second && !leaf_boxes.count(p_idx)) {
+                        const double leaf_b = static_cast<double>(estimated_root_bytes_u64(pnode));
+                        func_dram_bytes += leaf_b;
+                        root_leaf_bytes += leaf_b;
+                        any_root_leaf = true;
+                    }
+                } else if (kernel_nodes.insert(p_idx).second) {
+                    work.push_back(p_idx);
+                }
+            }
+        }
+    }
+
+    auto compute_contraction_reload_mult = [&]() -> double {
+        // Contraction panel reload accounting: on outer-product contractions (`has_rvar_bound_producer`),
+        // each threadblock / L2 tile re-streams operand panels across orthogonal output tiles;
+        // cooperative `.in()` staging (`WrapEdge`) and 2D `(cx * cy)` register tiles divide reloads.
         bool has_rvar_operand = false;
-        if (node.root_bounds.size() >= 2 && num_in_bufs >= 2) {
+        if (node.root_bounds.size() >= 2) {
             for (int s_idx : sg_set) {
+                if (any_root_leaf && !kernel_nodes.count(s_idx)) {
+                    continue;
+                }
                 for (const StageAnalysis &sa : dag.nodes[s_idx].stages) {
                     if (sa.has_rvar_bound_producer && sa.rvar_mux_branch_factor <= 1 &&
                         !sa.has_scatter_store && !sa.has_sequential_self_dep) {
@@ -246,45 +291,138 @@ double estimate_root_func_dram_bytes(int f_idx,
                         break;
                     }
                 }
+                if (has_rvar_operand) {
+                    break;
+                }
             }
         }
-        if (has_rvar_operand) {
-            int staged_in_count = 0;
-            int async_in_count = 0;
-            int max_reg_tile = 1;
-            for (int s_idx : sg_set) {
-                if (const FuncScheduleSpec *ss = find_spec(candidate, dag.nodes[s_idx])) {
-                    max_reg_tile = (std::max)(max_reg_tile, ss->unroll_factor);
-                    for (const StagingSpec &vn : ss->stagings) {
-                        if (vn.kind == StagingKind::WrapEdge) {
-                            ++staged_in_count;
-                            if (vn.memory_type == MemoryType::GPUSharedAsync) {
-                                ++async_in_count;
-                            }
-                        }
+        if (!has_rvar_operand) {
+            return 1.0;
+        }
+        int staged_in_count = 0;
+        int async_in_count = 0;
+        int max_reg_tile = 1;
+        auto count_stagings = [&](int idx, bool require_sg_consumer) {
+            const FuncScheduleSpec *ss = find_spec(candidate, dag.nodes[idx]);
+            if (!ss) {
+                return;
+            }
+            if (!require_sg_consumer) {
+                max_reg_tile = (std::max)(max_reg_tile, ss->unroll_factor);
+                if (ss->placement == PlacementKind::ComputeAt &&
+                    (ss->memory_type == MemoryType::GPUShared ||
+                     ss->memory_type == MemoryType::GPUSharedAsync)) {
+                    ++staged_in_count;
+                    if (ss->memory_type == MemoryType::GPUSharedAsync) {
+                        ++async_in_count;
                     }
                 }
             }
-            const FuncScheduleSpec *root_spec = find_spec(candidate, node);
-            const uint64_t trips = root_spec ?
-                                       estimate_parallel_trips(node, *root_spec, fp.tile_x, fp.tile_y, is_gpu) :
-                                       ptune.default_contraction_trips;
-            const double ortho_blocks =
-                std::clamp(std::sqrt(static_cast<double>((std::max)(uint64_t{1}, trips))),
-                           1.0, ptune.max_orthogonal_operand_blocks);
-            double reload_mult = 1.0;
-            if (staged_in_count > 0) {
-                const double overlap_discount = (async_in_count > 0) ? ptune.async_staging_overlap_discount : 1.0;
-                const double dual_stage_div = (staged_in_count >= 2) ? 1.0 : ptune.single_operand_staging_penalty;
-                reload_mult = ortho_blocks * overlap_discount * dual_stage_div /
-                              std::sqrt(static_cast<double>((std::max)(1, max_reg_tile)));
-            } else {
-                reload_mult = ortho_blocks * ptune.unstaged_operand_reload_factor /
-                              std::sqrt(static_cast<double>((std::max)(1, max_reg_tile)));
+            for (const StagingSpec &vn : ss->stagings) {
+                if (vn.kind == StagingKind::SelfWrapRoot && vn.memory_type == MemoryType::Tile) {
+                    ++staged_in_count;
+                    const int tile_acc = (std::max)(1, vn.bx) * (std::max)(1, vn.reg_unroll_x) *
+                                         (std::max)(1, vn.reg_unroll_y);
+                    max_reg_tile = (std::max)(max_reg_tile, tile_acc);
+                    continue;
+                }
+                if (vn.kind != StagingKind::WrapEdge) {
+                    continue;
+                }
+                if (require_sg_consumer) {
+                    bool targets_sg = false;
+                    for (const std::string &cn : vn.consumer_funcs) {
+                        if (const FuncNode *cnode = dag.find_node(cn);
+                            cnode != nullptr && sg_set.count(cnode->topo_index)) {
+                            targets_sg = true;
+                            break;
+                        }
+                    }
+                    if (!targets_sg) {
+                        continue;
+                    }
+                }
+                ++staged_in_count;
+                if (vn.memory_type == MemoryType::GPUSharedAsync) {
+                    ++async_in_count;
+                }
             }
-            ext_bytes *= (std::max)(1.0, reload_mult);
+        };
+        for (int s_idx : sg_set) {
+            count_stagings(s_idx, /*require_sg_consumer=*/false);
+        }
+        for (int p_idx : kernel_root_leaves) {
+            if (!sg_set.count(p_idx)) {
+                count_stagings(p_idx, /*require_sg_consumer=*/true);
+            }
+        }
+        const FuncScheduleSpec *root_spec = find_spec(candidate, node);
+        const uint64_t trips = root_spec ?
+                                   estimate_parallel_trips(node, *root_spec, fp.tile_x, fp.tile_y, is_gpu) :
+                                   ptune.default_contraction_trips;
+        const double ortho_blocks =
+            std::clamp(std::sqrt(static_cast<double>((std::max)(uint64_t{1}, trips))),
+                       1.0, ptune.max_orthogonal_operand_blocks);
+        double reload_mult = 1.0;
+        if (staged_in_count > 0) {
+            const double overlap_discount = (async_in_count > 0) ? ptune.async_staging_overlap_discount : 1.0;
+            const double dual_stage_div = (staged_in_count >= 2) ? 1.0 : ptune.single_operand_staging_penalty;
+            reload_mult = ortho_blocks * overlap_discount * dual_stage_div /
+                          std::sqrt(static_cast<double>((std::max)(1, max_reg_tile)));
+        } else {
+            const double unstaged_mult =
+                (is_gpu && hw.gpu.unified_memory && max_reg_tile >= ptune.reg_unroll_archetype_small) ?
+                    ptune.single_operand_staging_penalty :
+                    ptune.unstaged_operand_reload_factor;
+            reload_mult = ortho_blocks * unstaged_mult /
+                          std::sqrt(static_cast<double>((std::max)(1, max_reg_tile)));
+        }
+        return (std::max)(1.0, reload_mult);
+    };
+
+    if (!any_root_leaf && (ext_tile_bytes > 0 || (node.is_output && !dag.inferred_args.empty()))) {
+        double ext_bytes = static_cast<double>(estimate_external_input_root_bytes(node, dag, ptune));
+        int num_in_bufs = 0;
+        for (const auto &arg : dag.inferred_args) {
+            if (arg.is_input() && arg.is_buffer()) {
+                ++num_in_bufs;
+            }
+        }
+        if (num_in_bufs >= 2) {
+            ext_bytes *= compute_contraction_reload_mult();
         }
         func_dram_bytes += ext_bytes;
+    } else if (any_root_leaf) {
+        // Include raw `ImageParam` operand buffers (e.g. convolution weight tensors) read by this
+        // kernel's stages alongside cross-subgraph `ComputeRoot` activations so multi-subgraph
+        // contractions account for weight streaming traffic as well as activation traffic.
+        std::unordered_set<int> counted_wrappers;
+        for (int s_idx : kernel_nodes) {
+            const FuncNode &snode = dag.nodes[s_idx];
+            if (snode.is_wrapper && snode.producers.empty()) {
+                if (counted_wrappers.insert(s_idx).second) {
+                    const double wb = static_cast<double>(estimated_root_bytes_u64(snode));
+                    func_dram_bytes += wb;
+                    root_leaf_bytes += wb;
+                }
+                continue;
+            }
+            for (const std::string &pname : snode.producers) {
+                const FuncNode *pnode = dag.find_node(pname);
+                if (pnode && pnode->is_wrapper && pnode->producers.empty() &&
+                    counted_wrappers.insert(pnode->topo_index).second) {
+                    const double wb = static_cast<double>(estimated_root_bytes_u64(*pnode));
+                    func_dram_bytes += wb;
+                    root_leaf_bytes += wb;
+                }
+            }
+        }
+        if (root_leaf_bytes > 0.0) {
+            const double reload_mult = compute_contraction_reload_mult();
+            if (reload_mult > 1.0) {
+                func_dram_bytes += root_leaf_bytes * (reload_mult - 1.0);
+            }
+        }
     }
     return func_dram_bytes;
 }
@@ -373,19 +511,36 @@ void evaluate_roofline_lower_bound(ScheduleTree &candidate,
                 exec_spec = hs;
             }
         }
-        const double vec_penalty = compute_stage0_simd_penalty(
-            node, *exec_spec, trace, hw, is_gpu, /*include_scatter_and_stride=*/true, costs);
+        const bool is_fused_tile_mma =
+            std::any_of(spec->stagings.begin(), spec->stagings.end(), [](const StagingSpec &vn) {
+                return vn.kind == StagingKind::SelfWrapRoot && vn.memory_type == MemoryType::Tile &&
+                       !vn.anchor_func.empty() && !vn.compute_at_var.empty();
+            });
+        const bool is_tile_mma = (spec->memory_type == MemoryType::Tile) || is_fused_tile_mma;
+        const bool is_sme_streaming =
+            !is_gpu && std::any_of(spec->stages.begin(), spec->stages.end(),
+                                   [](const StageScheduleSpec &st) {
+                                       return !st.sme_streaming_var().empty();
+                                   });
+        const double vec_penalty =
+            is_tile_mma ?
+                (1.0 / (std::max)(1.0, is_gpu ? ptune.metal_simdgroup_matrix_peak_mult :
+                                                ptune.amx_peak_mult)) :
+                compute_stage0_simd_penalty(
+                    node, *exec_spec, trace, hw, is_gpu, /*include_scatter_and_stride=*/true, costs) /
+                    (is_sme_streaming ? (std::max)(0.1, ptune.sme_streaming_peak_mult) : 1.0);
         const double own_flops = base_ops * fp.recompute_rho * vec_penalty;
         // Funcs inlined into this one run inside its loops, on the compute side of its Roofline.
         const double compute_ns = own_flops / peak_flops_per_ns + inlined_ns_into_host[f_idx];
 
+        const bool is_real_root = (spec->placement == PlacementKind::ComputeRoot) && !is_fused_tile_mma;
         const double func_dram_bytes =
-            (spec->placement == PlacementKind::ComputeRoot) ?
-                estimate_root_func_dram_bytes(f_idx, node, fp, candidate, dag, sg_set, is_gpu, ptune) :
+            is_real_root ?
+                estimate_root_func_dram_bytes(f_idx, node, fp, candidate, dag, sg_set, hw, is_gpu, ptune) :
                 0.0;
         const double ideal_func_ns = (std::max)(compute_ns, func_dram_bytes / dram_bytes_per_ns);
         const double func_imbalance_ns =
-            (spec->placement == PlacementKind::ComputeRoot) ?
+            is_real_root ?
                 estimate_root_imbalance_and_launch_ns(
                     node, *spec, fp, ideal_func_ns, target_parallel_units, is_gpu, hw, costs, ptune) :
                 0.0;

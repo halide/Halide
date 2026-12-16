@@ -19,7 +19,9 @@
     "max_proxy_trace_events": 5000000,
     "max_fused_gpu_octaves": 2,
     "gpu_split_min_members": 18,
-    "gpu_split_passes": 2
+    "gpu_split_passes": 2,
+    "contraction_partition_min_stages": 3,
+    "max_contraction_epilogue_hops": 6
   },
   "grammar": {
     "max_inlined_ast_ops": 64,
@@ -52,6 +54,7 @@
     "portable_gpu_max_workgroup": 256,
     "gpu_thread_local_max_bytes": 256,
     "gpu_min_blocks_per_sm": 2,
+    "non_divisible_channel_penalty": 0.95,
     "enable_reuse_matrix_axis": true,
     "enable_two_level_in_staging": true,
     "enable_narrow_simd_widening": true,
@@ -136,12 +139,15 @@
     "screen_cap": 8,
     "isolated_candidates_per_subgraph": 8,
     "max_isolated_subgraphs": 5,
+    "contraction_max_isolated_subgraphs": 16,
     "crossover_ranks": 4,
     "max_crossovers": 6,
     "verification_compile_budget_mult": 4,
     "parallel_compile_workers": 0,
     "enable_isolated_subgraph_eval": true,
-    "isolated_subgraph_min_func_graph_nodes": 24
+    "isolated_subgraph_min_func_graph_nodes": 24,
+    "gpu_isolated_sync_batch": 8,
+    "gpu_isolated_sync_batch_max_sec": 0.002
   },
   "tactics": {
     "slice_pyramid_hoist_priority": -500000,

@@ -1543,8 +1543,44 @@ void emit_wrapper_tiling_cpp(const std::string &wname,
     }
     const int bx = (std::max)(2, vn.bx);
     const int by = (std::max)(1, vn.by);
+    body_out << "    if (pg_va.size() >= 3) {\n"
+             << "        Var pg_vg_cur = pg_va[0];\n";
     if (vec_w >= 2) {
-        body_out << "    if (pg_va.size() == 1) {\n"
+        body_out << "        Var pg_vg_xo(\"pg_vg_xo\"), pg_vg_xv(\"pg_vg_xv\");\n"
+                 << "        " << wname << ".split(pg_va[0], pg_vg_xo, pg_vg_xv, " << vec_w
+                 << ", TailStrategy::GuardWithIf);\n"
+                 << "        pg_vg_cur = pg_vg_xo;\n";
+    }
+    body_out << "        for (size_t pg_d = 1; pg_d < pg_va.size(); ++pg_d) {\n"
+             << "            Var pg_vg_nf(\"pg_vg_f\" + std::to_string(pg_d));\n"
+             << "            " << wname << ".fuse(pg_vg_cur, pg_va[pg_d], pg_vg_nf);\n"
+             << "            pg_vg_cur = pg_vg_nf;\n"
+             << "        }\n"
+             << "        Var pg_vg_fo(\"pg_vg_fo\"), pg_vg_xi(\"pg_vg_xi\");\n"
+             << "        " << wname << ".split(pg_vg_cur, pg_vg_fo, pg_vg_xi, " << bx
+             << ", TailStrategy::GuardWithIf);\n";
+    if (by >= 2) {
+        body_out << "        Var pg_vg_fo2(\"pg_vg_fo2\"), pg_vg_yi(\"pg_vg_yi\");\n"
+                 << "        " << wname << ".split(pg_vg_fo, pg_vg_fo2, pg_vg_yi, " << by
+                 << ", TailStrategy::GuardWithIf);\n";
+        if (vec_w >= 2) {
+            body_out << "        " << wname
+                     << ".reorder(pg_vg_xv, pg_vg_fo2, pg_vg_xi, pg_vg_yi).vectorize(pg_vg_xv).gpu_threads(pg_vg_xi).gpu_threads(pg_vg_yi);\n";
+        } else {
+            body_out << "        " << wname
+                     << ".reorder(pg_vg_fo2, pg_vg_xi, pg_vg_yi).gpu_threads(pg_vg_xi).gpu_threads(pg_vg_yi);\n";
+        }
+    } else {
+        if (vec_w >= 2) {
+            body_out << "        " << wname
+                     << ".reorder(pg_vg_xv, pg_vg_fo, pg_vg_xi).vectorize(pg_vg_xv).gpu_threads(pg_vg_xi);\n";
+        } else {
+            body_out << "        " << wname
+                     << ".reorder(pg_vg_fo, pg_vg_xi).gpu_threads(pg_vg_xi);\n";
+        }
+    }
+    if (vec_w >= 2) {
+        body_out << "    } else if (pg_va.size() == 1) {\n"
                  << "        Var pg_vg_xo(\"pg_vg_xo\"), pg_vg_xvec(\"pg_vg_xvec\"), pg_vg_xi(\"pg_vg_xi\"), pg_vg_xv(\"pg_vg_xv\");\n"
                  << "        " << wname << ".split(pg_va[0], pg_vg_xo, pg_vg_xvec, " << (bx * vec_w)
                  << ", TailStrategy::GuardWithIf).split(pg_vg_xvec, pg_vg_xi, pg_vg_xv, " << vec_w
@@ -1552,7 +1588,7 @@ void emit_wrapper_tiling_cpp(const std::string &wname,
         if (vn.unroll_outer >= 2) {
             body_out << "        " << wname << ".unroll(pg_vg_xo, " << vn.unroll_outer << ", TailStrategy::GuardWithIf);\n";
         }
-        body_out << "    } else if (pg_va.size() >= 2) {\n"
+        body_out << "    } else if (pg_va.size() == 2) {\n"
                  << "        Var pg_vg_xo(\"pg_vg_xo\"), pg_vg_xvec(\"pg_vg_xvec\"), pg_vg_xi(\"pg_vg_xi\"), pg_vg_xv(\"pg_vg_xv\");\n"
                  << "        " << wname << ".split(pg_va[0], pg_vg_xo, pg_vg_xvec, " << (bx * vec_w)
                  << ", TailStrategy::GuardWithIf).split(pg_vg_xvec, pg_vg_xi, pg_vg_xv, " << vec_w
@@ -1578,11 +1614,11 @@ void emit_wrapper_tiling_cpp(const std::string &wname,
         }
         body_out << "    }\n";
     } else {
-        body_out << "    if (pg_va.size() == 1) {\n"
+        body_out << "    } else if (pg_va.size() == 1) {\n"
                  << "        Var pg_vg_xo(\"pg_vg_xo\"), pg_vg_xi(\"pg_vg_xi\");\n"
                  << "        " << wname << ".split(pg_va[0], pg_vg_xo, pg_vg_xi, " << bx
                  << ", TailStrategy::GuardWithIf).reorder(pg_vg_xo, pg_vg_xi).gpu_threads(pg_vg_xi);\n"
-                 << "    } else if (pg_va.size() >= 2) {\n"
+                 << "    } else if (pg_va.size() == 2) {\n"
                  << "        Var pg_vg_xo(\"pg_vg_xo\"), pg_vg_xi(\"pg_vg_xi\");\n"
                  << "        " << wname << ".split(pg_va[0], pg_vg_xo, pg_vg_xi, " << bx
                  << ", TailStrategy::GuardWithIf);\n";
@@ -1777,6 +1813,45 @@ void emit_self_wrap_root_cpp(const FuncScheduleSpec &spec,
             in_call += sw_targets[ti];
         }
         in_call += "})";
+    }
+    if (target.has_gpu_feature() && vn.memory_type == MemoryType::Tile &&
+        !vn.anchor_func.empty() && !vn.compute_at_var.empty()) {
+        auto ait = name_to_pos.find(vn.anchor_func);
+        if (ait != name_to_pos.end()) {
+            const std::string &anc_c = func_cnames[ait->second];
+            const int tn = (std::max)(1, vn.bx);
+            const int tm = (std::max)(1, vn.by);
+            const int tiles_n = (std::max)(1, vn.reg_unroll_x);
+            const int warps = (std::max)(1, vn.unroll_outer);
+            body_out << "{\n"
+                     << "    Func pg_sw = " << fc << in_call << ";\n"
+                     << "    const auto pg_swa = pg_sw.args();\n"
+                     << "    if (pg_swa.size() >= 2) {\n"
+                     << "        pg_sw.compute_at(" << anc_c << ", Var(\"" << vn.compute_at_var
+                     << "\")).store_in(MemoryType::GPUShared);\n"
+                     << "        Var pg_tw_xt(\"pg_tw_xt\"), pg_tw_xi(\"pg_tw_xi\"), "
+                     << "pg_tw_rxo(\"pg_tw_rxo\"), pg_tw_mmxi(\"pg_tw_mmxi\"), "
+                     << "pg_tw_ryo(\"pg_tw_ryo\"), pg_tw_mmyi(\"pg_tw_mmyi\");\n"
+                     << "        pg_sw.split(pg_swa[0], pg_tw_xt, pg_tw_xi, " << (tn * tiles_n)
+                     << ", TailStrategy::ShiftInwards)\n"
+                     << "            .split(pg_tw_xi, pg_tw_rxo, pg_tw_mmxi, " << tn
+                     << ", TailStrategy::ShiftInwards)\n"
+                     << "            .split(pg_swa[1], pg_tw_ryo, pg_tw_mmyi, " << tm
+                     << ", TailStrategy::ShiftInwards);\n"
+                     << "        std::vector<::Halide::VarOrRVar> pg_two = {pg_tw_mmxi, pg_tw_mmyi, pg_tw_rxo, pg_tw_ryo, pg_tw_xt};\n"
+                     << "        for (size_t pg_d = 2; pg_d < pg_swa.size(); ++pg_d) { pg_two.emplace_back(pg_swa[pg_d]); }\n"
+                     << "        pg_sw.reorder(pg_two).unroll(pg_tw_rxo).unroll(pg_tw_ryo).vectorize(pg_tw_mmxi).vectorize(pg_tw_mmyi);\n";
+            if (warps > 1) {
+                body_out << "        pg_sw.gpu_threads(pg_tw_xt);\n";
+            }
+            body_out << "        " << fc << ".store_in(MemoryType::Tile).compute_at(pg_sw, pg_tw_xt);\n"
+                     << "        " << fc << ".unroll(Var(\"pg_rxo\")).unroll(Var(\"pg_ryo\"));\n"
+                     << "        if (" << fc << ".num_update_definitions() > 0) { " << fc
+                     << ".update(0).unroll(Var(\"pg_uxo\")).unroll(Var(\"pg_uyo\")); }\n"
+                     << "    }\n"
+                     << "}\n";
+            return;
+        }
     }
     body_out << "{\n"
              << "    Func pg_sw = " << fc << in_call << ";\n"

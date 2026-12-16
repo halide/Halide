@@ -353,6 +353,74 @@ PGAS_TEST(contraction_tactic_metal_simdgroup_matrix) {
             }
         }
     }
+
+    // Also verify 3D 1x1 conv with fused multi-hop epilogue maps onto `metal_simdgroup_8x8`
+    // via a `SelfWrapRoot` `GPUShared` bridge + `MemoryType::Tile` accumulator.
+    {
+        const int CO = 128, CI = 64, W = 14, H = 14;
+        Buffer<float> in_b(CI, W, H, "c1x1_in"), w_b(CO, 1, 1, CI, "c1x1_w");
+        Buffer<float> g_b(CO, "c1x1_g"), b_b(CO, "c1x1_b");
+        for (int k = 0; k < CI; ++k) {
+            for (int jj = 0; jj < H; ++jj) {
+                for (int ii = 0; ii < W; ++ii) {
+                    in_b(k, ii, jj) = static_cast<float>((k + ii * 3 + jj * 5) % 7 - 3) * 0.125f;
+                }
+            }
+        }
+        for (int c = 0; c < CO; ++c) {
+            g_b(c) = 0.75f;
+            b_b(c) = 0.1f;
+            for (int k = 0; k < CI; ++k) {
+                w_b(c, 0, 0, k) = static_cast<float>((c * 3 + k * 5) % 9 - 4) * 0.0625f;
+            }
+        }
+        auto build_conv1x1 = [&]() {
+            Var c("c"), i("i"), j("j");
+            RDom r(0, CI, 0, 1, 0, 1, "r");
+            Func conv("c1x1_conv"), scale("c1x1_scale"), relu("c1x1_relu");
+            conv(c, i, j) = 0.0f;
+            conv(c, i, j) += w_b(c, r.y, r.z, r.x) * in_b(r.x, i, j);
+            scale(c, i, j) = conv(c, i, j) * g_b(c) + b_b(c);
+            relu(c, i, j) = max(0.0f, scale(c, i, j));
+            relu.bound(c, 0, CO).bound(i, 0, W).bound(j, 0, H);
+            return std::make_pair(Pipeline(relu), conv.name());
+        };
+        auto [cpipe, cname] = build_conv1x1();
+        FuncGraphInfo cdag = analyze_func_graph(cpipe, mtl_t, mtl_hw);
+        const std::vector<ScheduleTree> cpool =
+            enumerate_subgraph_candidates(cdag, TraceReport{}, 0, mtl_t, mtl_hw, 16, 1337);
+        const ScheduleTree *ctile = nullptr;
+        for (const ScheduleTree &c : cpool) {
+            if (const FuncScheduleSpec *ps = c.find_func(cname)) {
+                for (const StagingSpec &vn : ps->stagings) {
+                    if (vn.kind == StagingKind::SelfWrapRoot && vn.memory_type == MemoryType::Tile) {
+                        ctile = &c;
+                        break;
+                    }
+                }
+            }
+            if (ctile) break;
+        }
+        PGAS_CHECK(ctile != nullptr);
+        if (host_mtl.arch == Target::ARM && can_host_jit_execute(host_mtl)) {
+            auto [ref_p, _r2] = build_conv1x1();
+            Buffer<float> ref_o(CO, W, H);
+            ref_p.realize(ref_o, get_host_target());
+
+            auto [jit_p, _j2] = build_conv1x1();
+            ctile->apply_to_pipeline(jit_p, host_mtl);
+            Buffer<float> gpu_o(CO, W, H);
+            jit_p.realize(gpu_o, host_mtl);
+            gpu_o.copy_to_host();
+            for (int jj = 0; jj < H; ++jj) {
+                for (int ii = 0; ii < W; ++ii) {
+                    for (int cc = 0; cc < CO; ++cc) {
+                        PGAS_CHECK(std::abs(gpu_o(cc, ii, jj) - ref_o(cc, ii, jj)) < 1e-3f);
+                    }
+                }
+            }
+        }
+    }
     return true;
 }
 

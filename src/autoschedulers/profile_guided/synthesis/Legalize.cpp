@@ -1088,6 +1088,42 @@ bool is_valid_anchor_scope(const DirectiveCheckContext &ctx,
     return false;
 }
 
+// Returns true when every stage of `anchor_node` that reads `producer_name` (or all stages if
+// `producer_name` is read transitively via an inlined wrapper) contains `(eff_anchor, var_name)`
+// in its simulated scope path. Prevents anchoring a `WrapEdge`/`SplitCone` on a stage-0 loop when
+// the producer is only read in an update stage whose loop nest differs.
+bool anchor_reading_stages_contain(const DirectiveCheckContext &ctx,
+                                   const FuncNode &anchor_node,
+                                   const std::string &producer_name,
+                                   const std::string &eff_anchor,
+                                   const std::string &var_name) {
+    if (var_name.empty()) {
+        return true;
+    }
+    const auto &scopes = ctx.stage_scopes[static_cast<size_t>(anchor_node.topo_index)];
+    if (scopes.empty()) {
+        return false;
+    }
+    std::set<int> read_stages;
+    for (const EdgeFootprint &ef : anchor_node.incoming_edges) {
+        if (ef.producer_name == producer_name && ef.consumer_stage >= 0 &&
+            static_cast<size_t>(ef.consumer_stage) < scopes.size()) {
+            read_stages.insert(ef.consumer_stage);
+        }
+    }
+    auto path_has_var = [&](const std::vector<ScopeEntry> &path) {
+        return std::any_of(path.begin(), path.end(), [&](const ScopeEntry &se) {
+            return se.func_name == eff_anchor && se.var_name == var_name;
+        });
+    };
+    if (!read_stages.empty()) {
+        return std::all_of(read_stages.begin(), read_stages.end(), [&](int st) {
+            return path_has_var(scopes[static_cast<size_t>(st)]);
+        });
+    }
+    return std::all_of(scopes.begin(), scopes.end(), path_has_var);
+}
+
 // Returns true if every consumer of `WrapEdge` `vn` on Func `func_idx` is a realized, non-extern
 // Func other than `func_idx` that (when the wrapper is anchored on an outer Func) is nested inside
 // `(eff_anchor, vn.compute_at_var)`. Sets `*single_cons` to the last consumer checked.
@@ -1097,15 +1133,20 @@ bool consumers_nested_in_anchor(const DirectiveCheckContext &ctx,
                                 const StagingSpec &vn,
                                 const std::string &eff_anchor,
                                 const FuncNode **single_cons) {
+    const std::string &prod_name = ctx.dag.nodes[static_cast<size_t>(func_idx)].name;
     auto check_consumer = [&](const FuncNode *cn_node) -> bool {
         if (!cn_node || cn_node->topo_index == func_idx || is_extern_func(*cn_node) ||
             tree.funcs[cn_node->topo_index].placement == PlacementKind::ComputeInline) {
             return false;
         }
-        if (eff_anchor != cn_node->name &&
-            !scope_paths_contain(ctx.stage_scopes[cn_node->topo_index], [&](const ScopeEntry &se) {
-                return se.func_name == eff_anchor && se.var_name == vn.compute_at_var;
-            })) {
+        if (eff_anchor == cn_node->name) {
+            if (!anchor_reading_stages_contain(ctx, *cn_node, prod_name, eff_anchor, vn.compute_at_var) ||
+                !anchor_reading_stages_contain(ctx, *cn_node, prod_name, eff_anchor, vn.store_at_var)) {
+                return false;
+            }
+        } else if (!scope_paths_contain(ctx.stage_scopes[cn_node->topo_index], [&](const ScopeEntry &se) {
+                       return se.func_name == eff_anchor && se.var_name == vn.compute_at_var;
+                   })) {
             return false;
         }
         *single_cons = cn_node;
@@ -1304,6 +1345,10 @@ bool sanitize_virtual_node(const DirectiveCheckContext &ctx,
                            int func_idx,
                            StagingSpec &vn) {
     if (vn.kind == StagingKind::SelfWrapRoot) {
+        if (vn.memory_type == MemoryType::Tile && !vn.anchor_func.empty() && !vn.compute_at_var.empty()) {
+            return !ctx.dag.nodes[func_idx].is_output &&
+                   is_valid_anchor_scope(ctx, tree, vn.anchor_func, vn.compute_at_var, false);
+        }
         return tree.funcs[func_idx].placement == PlacementKind::ComputeRoot &&
                !ctx.dag.nodes[func_idx].is_output;
     }
@@ -1320,6 +1365,7 @@ bool sanitize_virtual_node(const DirectiveCheckContext &ctx,
         return sanitize_wrap_edge(ctx, tree, func_idx, eff_anchor, vn);
     }
     if (vn.kind == StagingKind::SplitCone) {
+        const std::string &prod_name = ctx.dag.nodes[static_cast<size_t>(func_idx)].name;
         auto consumer_in_anchor = [&](const FuncNode *cn_node) -> bool {
             if (!cn_node || cn_node->topo_index == func_idx || is_extern_func(*cn_node)) {
                 return false;
@@ -1334,19 +1380,26 @@ bool sanitize_virtual_node(const DirectiveCheckContext &ctx,
                         return false;
                     }
                     const FuncNode &rn = ctx.dag.nodes[static_cast<size_t>(c_idx)];
-                    if (rn.name != eff_anchor &&
-                        !scope_paths_contain(ctx.stage_scopes[c_idx], [&](const ScopeEntry &se) {
-                            return se.func_name == eff_anchor && se.var_name == vn.compute_at_var;
-                        })) {
+                    if (rn.name == eff_anchor) {
+                        if (!anchor_reading_stages_contain(ctx, rn, cn_node->name, eff_anchor, vn.compute_at_var) ||
+                            !anchor_reading_stages_contain(ctx, rn, cn_node->name, eff_anchor, vn.store_at_var)) {
+                            return false;
+                        }
+                    } else if (!scope_paths_contain(ctx.stage_scopes[c_idx], [&](const ScopeEntry &se) {
+                                   return se.func_name == eff_anchor && se.var_name == vn.compute_at_var;
+                               })) {
                         return false;
                     }
                 }
                 return true;
             }
-            return eff_anchor == cn_node->name ||
-                   scope_paths_contain(ctx.stage_scopes[cn_node->topo_index], [&](const ScopeEntry &se) {
-                       return se.func_name == eff_anchor && se.var_name == vn.compute_at_var;
-                   });
+            if (eff_anchor == cn_node->name) {
+                return anchor_reading_stages_contain(ctx, *cn_node, prod_name, eff_anchor, vn.compute_at_var) &&
+                       anchor_reading_stages_contain(ctx, *cn_node, prod_name, eff_anchor, vn.store_at_var);
+            }
+            return scope_paths_contain(ctx.stage_scopes[cn_node->topo_index], [&](const ScopeEntry &se) {
+                return se.func_name == eff_anchor && se.var_name == vn.compute_at_var;
+            });
         };
         if (vn.consumer_funcs.empty()) {
             return false;
@@ -1849,6 +1902,26 @@ void legalize_schedule(ScheduleTree &tree,
             }
             spec = build_safe_root_func_spec(node, trace, target, hw, gtune);
             enclosing_prefix.clear();
+        }
+
+        if (spec.placement == PlacementKind::ComputeRoot && enclosing_prefix.empty()) {
+            for (const StagingSpec &vn : spec.stagings) {
+                if (vn.kind == StagingKind::SelfWrapRoot && vn.memory_type == MemoryType::Tile &&
+                    !vn.anchor_func.empty() && !vn.compute_at_var.empty()) {
+                    if (const FuncNode *anc_n = dag.find_node(vn.anchor_func);
+                        anc_n != nullptr && !stage_scopes[anc_n->topo_index].empty()) {
+                        const auto &apath = stage_scopes[anc_n->topo_index][0];
+                        for (size_t k = 0; k < apath.size(); ++k) {
+                            if (apath[k].func_name == anc_n->name &&
+                                apath[k].var_name == vn.compute_at_var) {
+                                enclosing_prefix.assign(apath.begin(), apath.begin() + k + 1);
+                                break;
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
         }
 
         validate_or_rebuild_func_stages(

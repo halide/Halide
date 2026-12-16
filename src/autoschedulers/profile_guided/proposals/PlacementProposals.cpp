@@ -224,7 +224,8 @@ void propose_recompute_or_store(const TacticContext &ctx,
                                 const ScheduleTree &base_tree,
                                 std::vector<Proposal> &out) {
     for (const FuncNode &node : ctx.dag.nodes) {
-        if (!node.prefer_inline) {
+        if ((ctx.target_subgraph_id >= 0 && node.subgraph_id != ctx.target_subgraph_id) ||
+            !node.prefer_inline) {
             continue;
         }
         const FuncScheduleSpec *orig = base_tree.find_func(node.name);

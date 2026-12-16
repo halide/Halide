@@ -93,7 +93,9 @@ std::vector<const ComputeUnitSpec *> HardwareCapabilities::matching_units_for_st
         if (require_codegen_enabled && !u.enabled_in_halide_codegen) {
             continue;
         }
-        if (alu_ops < u.min_stage_alu_ops) {
+        const bool is_contraction_streaming =
+            (u.kind == ComputeUnitKind::StreamingSIMD && alg.contraction.has_value());
+        if (!is_contraction_streaming && alu_ops < u.min_stage_alu_ops) {
             continue;
         }
         if (u.requires_bilinear_mma) {

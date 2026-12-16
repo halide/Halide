@@ -53,6 +53,47 @@ constexpr int kMaxUnrollProduct = 1024;
 // Small channel loops (`pg_ci*`) of at most this extent share coordinate loads when unrolled.
 constexpr int kMaxSharedLoadChannelUnroll = 4;
 
+// Computes the simultaneously live extent across extra dimensions `d >= 2` inside the inner
+// tile of `node`: small channel axes (`<= 4`) or inner-unrolled/vectorized axes stay live
+// together, whereas large outer serial/parallel spatial or batch axes (`y=80`, `n=5`, `j=56`)
+// contribute only their inner-unrolled factor (1 when not unrolled).
+uint64_t active_inner_extra_extent_u64(const FuncNode &node, const FuncScheduleSpec *spec) {
+    if (node.root_bounds.size() <= 2) {
+        return 1ULL;
+    }
+    const StageScheduleSpec *st0 = (spec != nullptr) ? find_stage_spec(*spec, 0) : nullptr;
+    uint64_t prod = 1ULL;
+    for (size_t d = 2; d < node.root_bounds.size(); ++d) {
+        const uint64_t ext = static_cast<uint64_t>((std::max<int64_t>)(1, node.root_bounds[d].extent_est));
+        if (ext <= 4ULL) {
+            prod = saturating_mul_u64(prod, ext);
+            continue;
+        }
+        uint64_t live = 1ULL;
+        if (st0 != nullptr) {
+            const std::string &dvar = node.root_bounds[d].var;
+            for (const LoopBinding &lb : st0->bindings) {
+                if (lb.annotation != LoopAnnotation::Unroll &&
+                    lb.annotation != LoopAnnotation::Vectorize) {
+                    continue;
+                }
+                if (lb.var == dvar) {
+                    live = ext;
+                    break;
+                }
+                for (const SplitDirective &sp : st0->splits) {
+                    if (sp.old_var == dvar && sp.inner_var == lb.var && sp.factor > 1) {
+                        live = (std::min)(ext, static_cast<uint64_t>(sp.factor));
+                        break;
+                    }
+                }
+            }
+        }
+        prod = saturating_mul_u64(prod, live);
+    }
+    return prod;
+}
+
 // Estimates the active inner-loop L1D working-set footprint (in bytes) of `ComputeRoot`
 // stage `root_idx` over an `(eval_tx, eval_ty)` sub-tile. Pure function.
 uint64_t compute_root_inner_l1_bytes(int root_idx,
@@ -63,8 +104,10 @@ uint64_t compute_root_inner_l1_bytes(int root_idx,
                                      const Subgraph &sg,
                                      const SubgraphFootprintPlan &plan) {
     const FuncNode &rnode = dag.nodes[root_idx];
+    const FuncScheduleSpec *rspec = find_spec(candidate, rnode);
+    const uint64_t out_extra = active_inner_extra_extent_u64(rnode, rspec);
     const uint64_t out_bytes = saturating_mul_u64(
-        saturating_mul_u64(saturating_mul_u64(eval_tx, eval_ty), extra_dims_extent_u64(rnode)),
+        saturating_mul_u64(saturating_mul_u64(eval_tx, eval_ty), out_extra),
         bytes_per_point_u64(rnode));
 
     std::map<int, std::pair<uint64_t, uint64_t>> leaf_boxes;
@@ -84,8 +127,9 @@ uint64_t compute_root_inner_l1_bytes(int root_idx,
             plan.by_func.count(p_idx)) {
             total_l1 = saturating_add_u64(total_l1, plan.by_func.at(p_idx).active_l1_bytes);
         } else {
+            const uint64_t p_extra = active_inner_extra_extent_u64(pnode, pspec);
             uint64_t p_bytes = saturating_mul_u64(
-                saturating_mul_u64(saturating_mul_u64(box.first, box.second), extra_dims_extent_u64(pnode)),
+                saturating_mul_u64(saturating_mul_u64(box.first, box.second), p_extra),
                 bytes_per_point_u64(pnode));
             p_bytes = (std::min)(p_bytes, estimated_root_bytes_u64(pnode));
             total_l1 = saturating_add_u64(total_l1, p_bytes);
@@ -288,6 +332,17 @@ bool evaluate_gpu_shared_working_set(ScheduleTree &candidate,
         }
 
         for (const StagingSpec &vn : spec->stagings) {
+            if (vn.kind == StagingKind::SelfWrapRoot && vn.memory_type == MemoryType::Tile &&
+                vn.est_bytes > 0 && !vn.anchor_func.empty() && !vn.compute_at_var.empty()) {
+                if (const FuncNode *an = dag.find_node(vn.anchor_func)) {
+                    const int cons_kernel = resolve_root_host_index(an->topo_index, candidate, dag);
+                    const int eff_kernel = std::clamp(cons_kernel, 0, (std::max)(0, total_nodes - 1));
+                    shared_arena.reserve(eff_kernel, f_idx, block_step_in_kernel(an->topo_index, cons_kernel),
+                                         vn.est_bytes);
+                    touched_kernels.insert(eff_kernel);
+                }
+                continue;
+            }
             if ((vn.kind == StagingKind::WrapEdge || vn.kind == StagingKind::SplitCone) &&
                 vn.est_bytes > 0 &&
                 (vn.memory_type == MemoryType::GPUShared ||
@@ -636,6 +691,7 @@ StageUnrollFactors compute_stage_unroll_factors(const FuncNode &node,
 // Verifies stage `s` of `node` stays within vector/thread live-SSA register pressure and RDom
 // unroll bounds. Writes `*rejection` and returns false on violation.
 bool check_stage_register_unroll_cap(const FuncGraphInfo &dag,
+                                     const ScheduleTree &candidate,
                                      const FuncNode &node,
                                      const FuncScheduleSpec &spec,
                                      size_t s,
@@ -649,22 +705,35 @@ bool check_stage_register_unroll_cap(const FuncGraphInfo &dag,
         (sa != nullptr && !sa->rvars.empty() &&
          !sa->has_scatter_store && !sa->has_sequential_self_dep);
     const bool feeds_contraction_consumer = [&]() {
-        if (s != 0 || (!node.is_output && node.consumers.size() != 1)) {
+        if (s != 0 || (!node.is_output && !node.is_structural_cut && node.consumers.size() != 1)) {
             return false;
         }
-        if (!node.consumers.empty()) {
-            const FuncNode *cn = dag.find_node(node.consumers[0]);
-            if (cn != nullptr && cn->stages.empty()) {
-                return false;
-            }
+        if (node.stages.size() >= 2 && !node.stages.back().rvars.empty()) {
+            return true;
         }
-        for (const std::string &pname : node.producers) {
-            const FuncNode *pn = dag.find_node(pname);
-            if (pn && pn->stages.size() >= 2 && !pn->stages.back().rvars.empty()) {
-                return true;
+        const int max_hops = (std::max)(1, tuning.func_graph.max_contraction_epilogue_hops);
+        std::vector<const FuncNode *> frontier = {&node};
+        std::set<int> seen = {node.topo_index};
+        for (int hop = 0; hop < max_hops && !frontier.empty(); ++hop) {
+            std::vector<const FuncNode *> next_frontier;
+            for (const FuncNode *cur : frontier) {
+                for (const std::string &pname : cur->producers) {
+                    const FuncNode *pn = dag.find_node(pname);
+                    if (!pn || !seen.insert(pn->topo_index).second) {
+                        continue;
+                    }
+                    if (pn->stages.size() >= 2 && !pn->stages.back().rvars.empty()) {
+                        return true;
+                    }
+                    const FuncScheduleSpec *ps = find_spec(candidate, *pn);
+                    if (pn->stages.size() == 1 && ps && ps->placement == PlacementKind::ComputeInline) {
+                        next_frontier.push_back(pn);
+                    }
+                }
             }
+            frontier = std::move(next_frontier);
         }
-        return node.stages.size() >= 2 && !node.stages.back().rvars.empty();
+        return false;
     }();
 
     int base_live_ssa = (sa != nullptr && sa->live_ssa_values > 0) ?
@@ -856,7 +925,7 @@ bool evaluate_register_unroll_cap(const ScheduleTree &candidate,
         const size_t num_stages = (std::max)(size_t{1}, node.stages.size());
         for (size_t s = 0; s < num_stages; ++s) {
             if (!check_stage_register_unroll_cap(
-                    dag, node, *spec, s, tuple_elems, inlined_loads, available_regs, tuning, rejection)) {
+                    dag, candidate, node, *spec, s, tuple_elems, inlined_loads, available_regs, tuning, rejection)) {
                 return false;
             }
         }
@@ -952,16 +1021,42 @@ PlanePageSpec build_buffer_plane_spec(const FuncNode &buf_node,
 uint64_t compute_external_input_tlb_pages(const FuncNode &rnode,
                                           const FuncScheduleSpec &rspec,
                                           const FuncGraphInfo &dag,
+                                          const Subgraph &sg,
                                           uint64_t eval_tx,
                                           uint64_t eval_ty,
                                           bool host_has_reduction,
                                           uint64_t ext_tile_bytes,
                                           const PlanePageSpec &out_ps,
                                           uint64_t page_size_bytes) {
+    // Collect names of raw `ImageParam` wrappers that actually belong to `sg` so multi-subgraph
+    // pipelines with hundreds of weight buffers only charge TLB pages for `sg`'s own inputs.
+    std::unordered_set<std::string> sg_wrapper_names;
+    bool has_any_wrapper_in_dag = false;
+    for (const FuncNode &fn : dag.nodes) {
+        if (fn.is_wrapper && fn.producers.empty()) {
+            has_any_wrapper_in_dag = true;
+            break;
+        }
+    }
+    if (has_any_wrapper_in_dag) {
+        for (int fi : sg.func_indices) {
+            if (fi >= 0 && static_cast<size_t>(fi) < dag.nodes.size()) {
+                const FuncNode &fn = dag.nodes[static_cast<size_t>(fi)];
+                if (fn.is_wrapper && fn.producers.empty()) {
+                    sg_wrapper_names.insert(fn.name);
+                }
+            }
+        }
+    }
     uint64_t ext_pages = 0;
     bool added_inferred = false;
     for (const auto &arg : dag.inferred_args) {
         if (!arg.is_input() || !arg.is_buffer()) {
+            continue;
+        }
+        if (has_any_wrapper_in_dag && !sg_wrapper_names.empty() &&
+            sg_wrapper_names.count(arg.name) == 0 &&
+            sg_wrapper_names.count(arg.name + "_im") == 0) {
             continue;
         }
         added_inferred = true;
@@ -1079,7 +1174,7 @@ uint64_t compute_root_active_tlb_pages(int root_idx,
         active_pages = saturating_add_u64(
             active_pages,
             compute_external_input_tlb_pages(
-                rnode, *rspec, dag, eval_tx, eval_ty, host_has_reduction,
+                rnode, *rspec, dag, sg, eval_tx, eval_ty, host_has_reduction,
                 ext_tile_bytes, out_ps, page_size_bytes));
     }
 

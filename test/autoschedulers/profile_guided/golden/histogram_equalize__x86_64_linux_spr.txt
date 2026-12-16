@@ -165,16 +165,16 @@ he_hist
     .compute_root();
 
 == phase2 subgraph 0 raw=4 ==
-raw[0] hash=0xe6a26da0b99f9bb2 {inline=1 par=1 root=3 vec=3} feasible=1 tlb_repair=0 roofline_ns=3.379e+04
-raw[1] hash=0x6d14d85118c3dc34 {inline=1 par=1 root=3 vec=3} feasible=1 tlb_repair=0 roofline_ns=1.058e+05
-raw[2] hash=0x6207ed5b949b2d4a {inline=1 par=1 root=3 vec=3} feasible=1 tlb_repair=0 roofline_ns=3.859e+04
-raw[3] hash=0x4ddeba74d5fcd485 {fuse=1 inline=1 par=1 root=3 vec=3} feasible=1 tlb_repair=0 roofline_ns=3.379e+04
+raw[0] hash=0xe6a26da0b99f9bb2 {inline=1 par=1 root=3 vec=3} feasible=1 tlb_repair=0 roofline_ns=3.776e+04
+raw[1] hash=0x6d14d85118c3dc34 {inline=1 par=1 root=3 vec=3} feasible=1 tlb_repair=0 roofline_ns=1.098e+05
+raw[2] hash=0x6207ed5b949b2d4a {inline=1 par=1 root=3 vec=3} feasible=1 tlb_repair=0 roofline_ns=4.256e+04
+raw[3] hash=0x4ddeba74d5fcd485 {fuse=1 inline=1 par=1 root=3 vec=3} feasible=1 tlb_repair=0 roofline_ns=3.776e+04
 ranked=4 unique=4 feasible=4 soft_fallback=0
 archetypes=[cpu_all_inline,cpu_all_inline,cpu_all_inline,cpu_all_inline]
-ranked[0] hash=0x4ddeba74d5fcd485 {fuse=1 inline=1 par=1 root=3 vec=3} roofline_ns=3.379e+04
-ranked[1] hash=0xe6a26da0b99f9bb2 {inline=1 par=1 root=3 vec=3} roofline_ns=3.379e+04
-ranked[2] hash=0x6207ed5b949b2d4a {inline=1 par=1 root=3 vec=3} roofline_ns=3.859e+04
-ranked[3] hash=0x6d14d85118c3dc34 {inline=1 par=1 root=3 vec=3} roofline_ns=1.058e+05
+ranked[0] hash=0x4ddeba74d5fcd485 {fuse=1 inline=1 par=1 root=3 vec=3} roofline_ns=3.776e+04
+ranked[1] hash=0xe6a26da0b99f9bb2 {inline=1 par=1 root=3 vec=3} roofline_ns=3.776e+04
+ranked[2] hash=0x6207ed5b949b2d4a {inline=1 par=1 root=3 vec=3} roofline_ns=4.256e+04
+ranked[3] hash=0x6d14d85118c3dc34 {inline=1 par=1 root=3 vec=3} roofline_ns=1.098e+05
 == phase2 subgraph 1 raw=6 ==
 raw[0] hash=0xe6a26da0b99f9bb2 {inline=1 par=1 root=3 vec=3} feasible=1 tlb_repair=0 roofline_ns=2.621e+05
 raw[1] hash=0x26db43ad2db27fae {inline=1 par=1 root=3 vec=3} feasible=1 tlb_repair=0 roofline_ns=2.621e+05
@@ -197,7 +197,7 @@ ranked=2 unique=2 feasible=2 soft_fallback=0
 archetypes=[cpu_single_1d,cpu_single_1d]
 ranked[0] hash=0x2be485ef006aff34 {inline=1 par=1 root=3 vec=3} roofline_ns=85.17
 ranked[1] hash=0xe6a26da0b99f9bb2 {inline=1 par=1 root=3 vec=3} roofline_ns=85.17
-roofline_winner_ns=2.96e+05
+roofline_winner_ns=3e+05
 == roofline_winner hash=0x0fd08220c4b62e5f {fuse=1 inline=1 par=1 root=3 vec=3} ==
 (void)target;
 Func he_out = pipeline.get_func(3);

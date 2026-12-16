@@ -424,6 +424,103 @@ void mark_tiny_table_cut(const FuncGraphInfo &dag, const FusionCutContext &ctx, 
     }
 }
 
+// Returns the maximum total RDom extent across associative, non-scatter, non-sequential update
+// stages of `node`, or 0 when `node` has no such reduction stage.
+int64_t max_associative_rdom_extent(const FuncNode &node) {
+    int64_t max_rdom = 0;
+    for (const StageAnalysis &sa : node.stages) {
+        if (sa.is_pure || sa.rvars.empty() || sa.has_scatter_store || sa.has_sequential_self_dep) {
+            continue;
+        }
+        int64_t rtot = 1;
+        for (const DimBound &rv : sa.rvars) {
+            rtot = saturating_mul_i64(rtot, (std::max)(int64_t{1}, rv.extent_est));
+        }
+        max_rdom = (std::max)(max_rdom, rtot);
+    }
+    return max_rdom;
+}
+
+// Returns true when `next` is a pure single-stage pointwise epilogue of `cur` (same rank, unit
+// stencil span, no resampling/gather) and has no other same-rank non-wrapper producer that is
+// still un-cut (so residual adds merge cleanly into the second branch's epilogue).
+bool is_pointwise_epilogue_step(const FuncGraphInfo &dag, const FuncNode &cur, const FuncNode &next) {
+    if (next.is_extern || next.has_boundary_clamp_select || next.stages.size() != 1 ||
+        next.root_bounds.size() != cur.root_bounds.size()) {
+        return false;
+    }
+    for (size_t d = 0; d < cur.root_bounds.size(); ++d) {
+        if (next.root_bounds[d].extent_est != cur.root_bounds[d].extent_est) {
+            return false;
+        }
+    }
+    for (const EdgeFootprint &ef : next.incoming_edges) {
+        if (ef.producer_name != cur.name) {
+            continue;
+        }
+        if (!ef.is_pointwise || ef.is_downsample || ef.is_upsample || ef.has_data_dependent_gather) {
+            return false;
+        }
+        for (int64_t sp : ef.stencil_span_per_dim) {
+            if (sp > 1) {
+                return false;
+            }
+        }
+    }
+    for (const std::string &pname : next.producers) {
+        if (pname == cur.name) {
+            continue;
+        }
+        const FuncNode *other = dag.find_node(pname);
+        if (!other || other->is_wrapper ||
+            other->root_bounds.size() < cur.root_bounds.size()) {
+            continue;
+        }
+        if (!other->is_structural_cut) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Partitions large multi-contraction graphs (e.g., deep neural networks) at the pointwise
+// epilogue sink of each heavy associative contraction so consecutive contractions never merge
+// into one monolithic subgraph and isomorphic layers can be deduplicated by `IsoSearch`.
+void mark_contraction_epilogue_cuts(FuncGraphInfo &dag, const FusionCutContext &ctx) {
+    const FuncGraphConfig &ftune = ctx.tuning.func_graph;
+    if (ctx.num_nodes <= (std::max)(kMinLargeGraphNodes, ftune.large_func_graph_node_threshold)) {
+        return;
+    }
+    const int64_t min_rdom = (std::max<int64_t>)(1, ftune.large_reduction_min_rdom_extent);
+    std::vector<int> contractions;
+    for (int i = 0; i < ctx.num_nodes; ++i) {
+        const FuncNode &fn = dag.nodes[static_cast<size_t>(i)];
+        if (!fn.is_extern && !fn.has_slice_independent_pyramid &&
+            max_associative_rdom_extent(fn) >= min_rdom) {
+            contractions.push_back(i);
+        }
+    }
+    if (static_cast<int>(contractions.size()) < ftune.contraction_partition_min_stages) {
+        return;
+    }
+    const int max_hops = (std::max)(0, ftune.max_contraction_epilogue_hops);
+    for (int c_idx : contractions) {
+        int cur_idx = c_idx;
+        for (int hop = 0; hop < max_hops; ++hop) {
+            const FuncNode &cur = dag.nodes[static_cast<size_t>(cur_idx)];
+            if (cur.is_structural_cut || cur.consumers.size() != 1) {
+                break;
+            }
+            const FuncNode *next = dag.find_node(cur.consumers[0]);
+            if (!next || !is_pointwise_epilogue_step(dag, cur, *next)) {
+                break;
+            }
+            cur_idx = next->topo_index;
+        }
+        mark_cut(dag.nodes[static_cast<size_t>(cur_idx)], CutReason::LargeFuncGraphPartition);
+    }
+}
+
 // Compile-budget safety cut in very large graphs, only on heavy multi-consumer reductions.
 void mark_large_graph_cut(const FusionCutContext &ctx, FuncNode &node) {
     const FuncGraphConfig &ftune = ctx.tuning.func_graph;
@@ -431,17 +528,8 @@ void mark_large_graph_cut(const FusionCutContext &ctx, FuncNode &node) {
         ctx.num_nodes <= (std::max)(kMinLargeGraphNodes, ftune.large_func_graph_node_threshold)) {
         return;
     }
-    int64_t max_rdom = 1;
-    for (const StageAnalysis &sa : node.stages) {
-        if (!sa.is_pure && !sa.rvars.empty()) {
-            int64_t rtot = 1;
-            for (const DimBound &rv : sa.rvars) {
-                rtot = saturating_mul_i64(rtot, (std::max)(int64_t{1}, rv.extent_est));
-            }
-            max_rdom = (std::max)(max_rdom, rtot);
-        }
-    }
-    if (max_rdom > ftune.large_reduction_min_rdom_extent * 2 && node.consumers.size() >= 2) {
+    if (max_associative_rdom_extent(node) > ftune.large_reduction_min_rdom_extent * 2 &&
+        node.consumers.size() >= 2) {
         mark_cut(node, CutReason::LargeFuncGraphPartition);
     }
 }
@@ -658,6 +746,8 @@ void solve_fusion_cuts(const Target &target,
         mark_tiny_table_cut(dag, ctx, node);
         mark_large_graph_cut(ctx, node);
     }
+
+    mark_contraction_epilogue_cuts(dag, ctx);
 
     if (ctx.is_gpu) {
         split_large_gpu_subgraphs(dag, ctx, hw_model.caps.prefers_capacity_driven_gpu_fusion);

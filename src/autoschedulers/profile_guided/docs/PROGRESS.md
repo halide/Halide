@@ -98,7 +98,56 @@ results by up to 1.6x (`conv_layer`, `harris`). Roofline targets per app
 `scripts/ceilings.py`; `simple_blur` and `unsharp` handwritten schedules
 already run at the DRAM roofline.
 
-### 1.2 Largest remaining gaps
+### 1.2 ResNet-50 (535 Funcs, 53 convolutions) & PyTorch comparison
+
+`apps/resnet_50/Resnet50Generator.cpp` (fixed bounds/strides/estimates on all
+266 inputs and `final_output`, `3×224×224 → 1000`) and
+`scripts/bench_pytorch.py` (NHWC `channels_last` PyTorch reference) are wired
+into `scripts/eval_apps.py`, along with default-on `.npy` numerical equivalence
+verification (`--verify`, automatically building a CPU `verify_ref` when a
+target has no GPU manual schedule).
+
+General, config-driven contraction optimizations added for large multi-contraction
+DAGs:
+
+- **Contraction-epilogue partitioning & parallel Phase 2**:
+  `mark_contraction_epilogue_cuts` (`analysis/Fusion.cpp`,
+  `FuncGraphConfig::{contraction_partition_min_stages, max_contraction_epilogue_hops}`)
+  partitions ResNet-50's 535 Funcs into 57 clean operator subgraphs; parallel
+  Phase 2 enumeration + scoped proposal loops cut Phase 2 wall time by ~10×;
+  work-prioritized `IsoSearch` (`SearchConfig::contraction_max_isolated_subgraphs`)
+  and `SearchConfig::gpu_isolated_sync_batch` expose per-layer Metal compute
+  differences beneath Metal's ~0.25 ms per-sync floor.
+- **3D GPU `simdgroup_matrix<float, 8, 8>` + fused `GPUShared` epilogue bridge**:
+  `propose_nd_gpu_matrix_tile_move` maps 3D `1×1` and `GPUShared`-padded `3×3`
+  convolutions with multi-hop pointwise epilogues (`conv → norm → scale → [sum]
+  → relu`) onto `MemoryType::Tile` + `SelfWrapRoot` (`GPUShared` bridge) in a
+  single Metal kernel (35/53 ResNet-50 convs), alongside N-D flattened
+  cooperative `WrapEdge` `GPUShared` loads (100% thread utilization on 3D/4D
+  weights/activations), exact odd-extent GPU warp factors (`32×7` on `7×7`),
+  and zero-barrier `BlockRegisterDirect` proposals.
+- **CPU L1D weight-panel packing & multi-subgraph Roofline**:
+  `WeightPanelPack` packs strided exact-divisor weight panels into contiguous
+  L1D/Stack buffers at the outer parallel strip, partial-wave `(y_outer, pg_do)`
+  fusion eliminates tail-wave core idling, and `estimates/Roofline.cpp` accounts
+  for contraction operand reloads (weights + cross-cut activations) across
+  multi-subgraph pipelines.
+
+Apple M5 Max ResNet-50 results (`--budget-sec 25–30`, `--repeats 4`,
+`--verify` passing against CPU manual reference):
+
+| Target            | Initial PGAS | Current PGAS | PyTorch (Accelerate/MPS) | Manual / Other Autoschedulers                                         | Verify (`max_abs`)            |
+| :---------------- | -----------: | -----------: | -----------------------: | :-------------------------------------------------------------------- | :---------------------------- |
+| **M5 Max CPU**    |     57.61 ms | **12.35 ms** |                 11.85 ms | Manual `120.1 ms` (**9.72x**), Mullapudi `41.1 ms`, Li2018 `50.4 ms`  | `ok` (`4.66e-10`)             |
+| **M5 Max Metal**  |      5.10 ms |  **3.15 ms** |                  2.98 ms | Li2018 `14.06 ms` (**4.47x**), Anderson2021 timeout                   | `ok` (`1.05e-09`, rel `8.8e-7`) |
+
+All 9/9 `ctest -L profile_guided` suites pass (109/109 unit tests including a
+new 3D Metal `simdgroup_matrix` JIT correctness test, 70/70 refreshed goldens,
+200/200 round-trip headers), and spot checks on `conv_layer`,
+`depthwise_separable_conv`, `cuda_mat_mul`, `local_laplacian`, and `max_filter`
+confirm zero regressions and 100% numerical verification on both CPU and Metal.
+
+### 1.3 Largest remaining gaps
 
 - **Windows x86-64 / CUDA**:
   - `nl_means` CPU (`0.16x–0.26x` in the table) is closed: the L2 budget divided

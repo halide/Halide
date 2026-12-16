@@ -165,18 +165,18 @@ he_hist
     .compute_root();
 
 == phase2 subgraph 0 raw=5 ==
-raw[0] hash=0xbf28c6b179a69dde {inline=1 par=1 root=3 vec=3} feasible=1 tlb_repair=0 roofline_ns=3.655e+04
-raw[1] hash=0x9e003170824632b8 {inline=1 par=1 root=3 vec=3} feasible=1 tlb_repair=0 roofline_ns=1.036e+05
-raw[2] hash=0xee60849743f7bc29 {fuse=1 inline=1 par=1 root=3 vec=3} feasible=1 tlb_repair=0 roofline_ns=6.523e+04
-raw[3] hash=0x57575636e6b85001 {fuse=1 inline=1 par=1 root=3 vec=3} feasible=1 tlb_repair=0 roofline_ns=4.615e+04
-raw[4] hash=0x72d5ffdcff23e145 {fuse=1 inline=1 par=1 root=3 vec=3} feasible=1 tlb_repair=0 roofline_ns=3.845e+04
+raw[0] hash=0xbf28c6b179a69dde {inline=1 par=1 root=3 vec=3} feasible=1 tlb_repair=0 roofline_ns=3.849e+04
+raw[1] hash=0x9e003170824632b8 {inline=1 par=1 root=3 vec=3} feasible=1 tlb_repair=0 roofline_ns=1.053e+05
+raw[2] hash=0xee60849743f7bc29 {fuse=1 inline=1 par=1 root=3 vec=3} feasible=1 tlb_repair=0 roofline_ns=6.704e+04
+raw[3] hash=0x57575636e6b85001 {fuse=1 inline=1 par=1 root=3 vec=3} feasible=1 tlb_repair=0 roofline_ns=4.809e+04
+raw[4] hash=0x72d5ffdcff23e145 {fuse=1 inline=1 par=1 root=3 vec=3} feasible=1 tlb_repair=0 roofline_ns=4.049e+04
 ranked=5 unique=5 feasible=5 soft_fallback=0
 archetypes=[cpu_all_inline,cpu_all_inline,cpu_all_inline,cpu_all_inline,cpu_all_inline]
-ranked[0] hash=0xbf28c6b179a69dde {inline=1 par=1 root=3 vec=3} roofline_ns=3.655e+04
-ranked[1] hash=0x72d5ffdcff23e145 {fuse=1 inline=1 par=1 root=3 vec=3} roofline_ns=3.845e+04
-ranked[2] hash=0x57575636e6b85001 {fuse=1 inline=1 par=1 root=3 vec=3} roofline_ns=4.615e+04
-ranked[3] hash=0xee60849743f7bc29 {fuse=1 inline=1 par=1 root=3 vec=3} roofline_ns=6.523e+04
-ranked[4] hash=0x9e003170824632b8 {inline=1 par=1 root=3 vec=3} roofline_ns=1.036e+05
+ranked[0] hash=0xbf28c6b179a69dde {inline=1 par=1 root=3 vec=3} roofline_ns=3.849e+04
+ranked[1] hash=0x72d5ffdcff23e145 {fuse=1 inline=1 par=1 root=3 vec=3} roofline_ns=4.049e+04
+ranked[2] hash=0x57575636e6b85001 {fuse=1 inline=1 par=1 root=3 vec=3} roofline_ns=4.809e+04
+ranked[3] hash=0xee60849743f7bc29 {fuse=1 inline=1 par=1 root=3 vec=3} roofline_ns=6.704e+04
+ranked[4] hash=0x9e003170824632b8 {inline=1 par=1 root=3 vec=3} roofline_ns=1.053e+05
 == phase2 subgraph 1 raw=8 ==
 raw[0] hash=0xbf28c6b179a69dde {inline=1 par=1 root=3 vec=3} feasible=1 tlb_repair=0 roofline_ns=4.369e+05
 raw[1] hash=0xd7a5db958bd47a92 {inline=1 par=1 root=3 vec=3} feasible=1 tlb_repair=0 roofline_ns=4.369e+05
@@ -203,7 +203,7 @@ ranked=2 unique=2 feasible=2 soft_fallback=0
 archetypes=[cpu_single_1d,cpu_single_1d]
 ranked[0] hash=0xbf28c6b179a69dde {inline=1 par=1 root=3 vec=3} roofline_ns=141.9
 ranked[1] hash=0xef3a40ad5101a0b8 {inline=1 par=1 root=3 vec=3} roofline_ns=141.9
-roofline_winner_ns=4.736e+05
+roofline_winner_ns=4.755e+05
 == roofline_winner hash=0x01b5fc8e254bea13 {atomic=1 inline=1 par=2 root=3 vec=3} ==
 (void)target;
 Func he_out = pipeline.get_func(3);

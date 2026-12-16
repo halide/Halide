@@ -134,6 +134,8 @@ struct FuncGraphConfig {
     int max_fused_gpu_octaves = 2;
     int gpu_split_min_members = 18;
     int gpu_split_passes = 2;
+    int contraction_partition_min_stages = 3;
+    int max_contraction_epilogue_hops = 6;
 };
 
 struct GrammarConfig {
@@ -179,6 +181,7 @@ struct GrammarConfig {
     int portable_gpu_max_workgroup = 256;
     int gpu_thread_local_max_bytes = 256;
     double gpu_min_blocks_per_sm = 2.0;
+    double non_divisible_channel_penalty = 0.95;
 
     // Extensions 1-4: Reuse-matrix axis, two-level staging, narrow SIMD, software pipelining & occupancy
     bool enable_reuse_matrix_axis = true;
@@ -311,6 +314,7 @@ struct SearchConfig {
     int screen_cap = 8;
     int isolated_candidates_per_subgraph = 8;
     int max_isolated_subgraphs = 5;
+    int contraction_max_isolated_subgraphs = 16;
     int crossover_ranks = 4;
     int max_crossovers = 6;
     double verification_compile_budget_mult = 4.0;
@@ -321,6 +325,11 @@ struct SearchConfig {
     int parallel_compile_workers = 0;
     bool enable_isolated_subgraph_eval = true;
     int isolated_subgraph_min_func_graph_nodes = 24;
+    // Number of back-to-back async GPU launches per device sync when timing short isolated
+    // subgraphs, amortizing per-command-buffer sync overhead so kernel compute differences remain
+    // visible. Whole-pipeline timing always uses 1 to stay identical to RunGen.
+    int gpu_isolated_sync_batch = 8;
+    double gpu_isolated_sync_batch_max_sec = 0.002;
 };
 
 // Move-ordering priorities for Phase 2 seeding and Phase 4 group-merge passes.

@@ -217,19 +217,78 @@ public:
             }
         }
 
-        // TODO: Actually schedule this.
-        conv1.f.compute_root();
-        scaled1.f.compute_root();
-        relu1.f.compute_root();
-        pool1.f.compute_root();
-        for (int i = 0; i < 16; i++) {
-            br2a_relu[i].f.compute_root().vectorize(c, 8).parallel(j);
-            br2b_relu[i].f.compute_root().vectorize(c, 8).parallel(j);
-            resunit_relu[i].f.compute_root().vectorize(c, 8).parallel(j);
+        // ResNet-50 has fixed tensor dimensions; constrain bounds, dense strides,
+        // and estimates so both the manual schedule and autoschedulers see exact
+        // constant shapes (and RunGen --estimate_all allocates matching buffers).
+        auto set_1d_spec = [](auto &&buf, int extent) {
+            buf.dim(0).set_bounds(0, extent).set_stride(1).set_estimate(0, extent);
+        };
+        auto set_conv_spec = [](auto &&buf, const WeightShape &ws, int in_c) {
+            buf.dim(0).set_bounds(0, ws.c).set_stride(1).set_estimate(0, ws.c);
+            buf.dim(1).set_bounds(0, ws.w).set_stride(ws.c).set_estimate(0, ws.w);
+            buf.dim(2).set_bounds(0, ws.h).set_stride(ws.c * ws.w).set_estimate(0, ws.h);
+            buf.dim(3).set_bounds(0, in_c).set_stride(ws.c * ws.w * ws.h).set_estimate(0, in_c);
+        };
+
+        input.dim(0).set_bounds(0, 3).set_stride(1).set_estimate(0, 3);
+        input.dim(1).set_bounds(0, 224).set_stride(3).set_estimate(0, 224);
+        input.dim(2).set_bounds(0, 224).set_stride(3 * 224).set_estimate(0, 224);
+
+        set_conv_spec(conv1_weights, conv1_ws, 3);
+        set_1d_spec(conv1_gamma, conv1_ws.c);
+        set_1d_spec(conv1_beta, conv1_ws.c);
+        set_1d_spec(conv1_mu, conv1_ws.c);
+        set_1d_spec(conv1_sig, conv1_ws.c);
+
+        for (int block_id = 0; block_id < 16; ++block_id) {
+            const int in_c = (block_id == 0) ? pool1_ws.c : br2c_ws[block_id - 1].c;
+            const int br1_i = find_index(block_id, branch1_indices);
+            if (br1_i >= 0) {
+                set_conv_spec(br1_conv_weights[br1_i], br1_ws[br1_i], in_c);
+                set_1d_spec(br1_gamma[br1_i], br1_ws[br1_i].c);
+                set_1d_spec(br1_beta[br1_i], br1_ws[br1_i].c);
+                set_1d_spec(br1_mu[br1_i], br1_ws[br1_i].c);
+                set_1d_spec(br1_sig[br1_i], br1_ws[br1_i].c);
+            }
+            set_conv_spec(br2a_conv_weights[block_id], br2a_ws[block_id], in_c);
+            set_1d_spec(br2a_gamma[block_id], br2a_ws[block_id].c);
+            set_1d_spec(br2a_beta[block_id], br2a_ws[block_id].c);
+            set_1d_spec(br2a_mu[block_id], br2a_ws[block_id].c);
+            set_1d_spec(br2a_sig[block_id], br2a_ws[block_id].c);
+
+            set_conv_spec(br2b_conv_weights[block_id], br2b_ws[block_id], br2a_ws[block_id].c);
+            set_1d_spec(br2b_gamma[block_id], br2b_ws[block_id].c);
+            set_1d_spec(br2b_beta[block_id], br2b_ws[block_id].c);
+            set_1d_spec(br2b_mu[block_id], br2b_ws[block_id].c);
+            set_1d_spec(br2b_sig[block_id], br2b_ws[block_id].c);
+
+            set_conv_spec(br2c_conv_weights[block_id], br2c_ws[block_id], br2b_ws[block_id].c);
+            set_1d_spec(br2c_gamma[block_id], br2c_ws[block_id].c);
+            set_1d_spec(br2c_beta[block_id], br2c_ws[block_id].c);
+            set_1d_spec(br2c_mu[block_id], br2c_ws[block_id].c);
+            set_1d_spec(br2c_sig[block_id], br2c_ws[block_id].c);
         }
-        pool5.f.compute_root();
-        fc1000.f.compute_root();
-        softmax.f.compute_root();
+
+        fc1000_weights.dim(0).set_bounds(0, fc1000_ws.c).set_stride(1).set_estimate(0, fc1000_ws.c);
+        fc1000_weights.dim(1).set_bounds(0, pool5_ws.c).set_stride(fc1000_ws.c).set_estimate(0, pool5_ws.c);
+        set_1d_spec(fc1000_bias, fc1000_ws.c);
+        final_output.dim(0).set_bounds(0, fc1000_ws.c).set_stride(1).set_estimate(0, fc1000_ws.c);
+
+        if (!using_autoscheduler()) {
+            // TODO: Actually schedule this.
+            conv1.f.compute_root();
+            scaled1.f.compute_root();
+            relu1.f.compute_root();
+            pool1.f.compute_root();
+            for (int i = 0; i < 16; i++) {
+                br2a_relu[i].f.compute_root().vectorize(c, 8).parallel(j);
+                br2b_relu[i].f.compute_root().vectorize(c, 8).parallel(j);
+                resunit_relu[i].f.compute_root().vectorize(c, 8).parallel(j);
+            }
+            pool5.f.compute_root();
+            fc1000.f.compute_root();
+            softmax.f.compute_root();
+        }
     }
 
 private:

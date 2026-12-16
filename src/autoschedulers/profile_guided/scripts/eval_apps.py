@@ -17,15 +17,19 @@ and launched in the same ABBA rounds and reported as paired ratios.
 from __future__ import annotations
 
 import argparse
+import array
+import ast
 import contextlib
 import hashlib
 import json
 import math
 import os
 import pathlib
+import random
 import re
 import shutil
 import statistics
+import struct
 import subprocess
 import sys
 import time
@@ -44,8 +48,15 @@ class AppSpec:
     needs_tools_link: bool = True
     gpu_only: bool = False
     cpu_only_manual: bool = False
+    # False when the generator's manual schedule is CPU-only so GPU runs skip `manual`.
+    has_gpu_manual: bool = True
     # The generator has an `interface_facts=auto|on|off` GeneratorParam.
     has_interface_facts: bool = False
+
+
+PYTORCH_SUPPORTED_APPS = frozenset(
+    {"conv_layer", "cuda_mat_mul", "depthwise_separable_conv", "resnet_50"}
+)
 
 
 APPS_CORPUS: tuple[AppSpec, ...] = (
@@ -106,6 +117,12 @@ APPS_CORPUS: tuple[AppSpec, ...] = (
     ),
     AppSpec("max_filter", "apps/max_filter/max_filter_generator.cpp", "max_filter"),
     AppSpec("nl_means", "apps/nl_means/nl_means_generator.cpp", "nl_means"),
+    AppSpec(
+        "resnet_50",
+        "apps/resnet_50/Resnet50Generator.cpp",
+        "resnet50",
+        has_gpu_manual=False,
+    ),
     AppSpec(
         "simple_blur",
         "apps/linear_blur/simple_blur_generator.cpp",
@@ -249,6 +266,7 @@ class AppEvalRow:
     li2018_ms: float | None = None
     adams2019_ms: float | None = None
     anderson2021_ms: float | None = None
+    pytorch_ms: float | None = None
     pgas_ms: float | None = None
     pgas_cold_tune_s: float | None = None
     pgas_warm_tune_ms: float | None = None
@@ -257,6 +275,7 @@ class AppEvalRow:
     speedup_vs_li2018: float | None = None
     speedup_vs_adams2019: float | None = None
     speedup_vs_anderson2021: float | None = None
+    speedup_vs_pytorch: float | None = None
     # Min/max of the per-round paired manual/pgas ratios (the noise band of speedup_vs_manual).
     speedup_vs_manual_min: float | None = None
     speedup_vs_manual_max: float | None = None
@@ -273,6 +292,9 @@ class AppEvalRow:
     samples_ms: dict[str, list[float]] = field(default_factory=dict)
     # `--quiet-max-busy`: whole-machine CPU busy % observed right before each launch.
     launch_busy_pct: dict[str, list[float]] = field(default_factory=dict)
+    # `--verify`: per-scheduler numerical verification metrics against the reference binary.
+    verify_results: dict[str, dict[str, object]] = field(default_factory=dict)
+    verify_summary: str = "skip"
     status: str = "pending"
 
 
@@ -294,6 +316,467 @@ def parse_rungen_seconds(output: str) -> float | None:
     return None
 
 
+DESCRIBE_ARG_RE = re.compile(
+    r'^\s*(Input|Output)\s+"([^"]+)"\s+is of type\s+Buffer<([^>]+)>\s+with\s+(\d+)\s+dimensions',
+    re.MULTILINE,
+)
+VERBOSE_INPUT_SHAPE_RE = re.compile(
+    r"Input\s+([^\s:]+)(?::\s+(?:Updated\s+)?Shape is|\s+has a bounds-query shape of)\s+\[((?:\[-?\d+,\d+,\d+\],?\s*)+)\]"
+)
+SHAPE_DIM_RE = re.compile(r"\[(-?\d+),(\d+),(\d+)\]")
+
+_NPY_ARRAY_TYPECODES: dict[str, str] = {
+    "<f4": "f",
+    "<f8": "d",
+    "|i1": "b",
+    "<i1": "b",
+    "|u1": "B",
+    "<u1": "B",
+    "<i2": "h",
+    "<u2": "H",
+    "<i4": "i",
+    "<u4": "I",
+    "<i8": "q",
+    "<u8": "Q",
+}
+
+
+def read_npy_buffer(path: pathlib.Path) -> tuple[tuple[int, ...], str, object]:
+    """Reads a NumPy `.npy` file (v1.0/v2.0). Uses `numpy` if installed, else stdlib `array`."""
+    try:
+        import numpy as np  # type: ignore
+
+        arr = np.load(path, allow_pickle=False)
+        return tuple(int(d) for d in arr.shape), str(arr.dtype.str), arr
+    except ImportError:
+        pass
+
+    data = path.read_bytes()
+    if not data.startswith(b"\x93NUMPY"):
+        raise ValueError(f"Not a valid .npy file: {path}")
+    major = data[6]
+    if major == 1:
+        hdr_len = struct.unpack_from("<H", data, 8)[0]
+        hdr_start = 10
+    elif major == 2:
+        hdr_len = struct.unpack_from("<I", data, 8)[0]
+        hdr_start = 12
+    else:
+        raise ValueError(f"Unsupported .npy version {major}: {path}")
+    hdr = ast.literal_eval(
+        data[hdr_start : hdr_start + hdr_len].decode("latin1").strip()
+    )
+    descr = str(hdr["descr"])
+    shape = tuple(int(d) for d in hdr["shape"])
+    payload = data[hdr_start + hdr_len :]
+    if descr == "<f2":
+        n_elem = len(payload) // 2
+        vals = struct.unpack(f"<{n_elem}e", payload)
+        return shape, descr, vals
+    tc = _NPY_ARRAY_TYPECODES.get(descr)
+    if tc is None:
+        raise ValueError(f"Unsupported .npy dtype '{descr}' in {path}")
+    arr = array.array(tc)
+    arr.frombytes(payload)
+    if sys.byteorder == "big" and arr.itemsize > 1:
+        arr.byteswap()
+    return shape, descr, arr
+
+
+def write_npy_f32(path: pathlib.Path, shape: tuple[int, ...], values: bytes) -> None:
+    """Writes a compact C-order `<f4` `.npy` v1.0 file matching Halide's `load_npy` shape order."""
+    shape_str = (
+        f"({shape[0]},)"
+        if len(shape) == 1
+        else "(" + ",".join(str(d) for d in shape) + ")"
+    )
+    hdr_dict = f"{{'descr': '<f4', 'fortran_order': False, 'shape': {shape_str}}}\n"
+    hdr_bytes = hdr_dict.encode("latin1")
+    unpadded = 10 + len(hdr_bytes)
+    pad = ((unpadded + 63) // 64) * 64 - unpadded
+    hdr_bytes = hdr_bytes[:-1] + (b" " * pad) + b"\n"
+    with path.open("wb") as f:
+        f.write(b"\x93NUMPY\x01\x00")
+        f.write(struct.pack("<H", len(hdr_bytes)))
+        f.write(hdr_bytes)
+        f.write(values)
+
+
+def is_buffer_all_finite(descr: str, data: object) -> bool:
+    if "f" not in descr:
+        return True
+    try:
+        import numpy as np  # type: ignore
+
+        if isinstance(data, np.ndarray):
+            return bool(np.all(np.isfinite(data)))
+    except ImportError:
+        pass
+    return all(math.isfinite(float(v)) for v in data)  # type: ignore[arg-type]
+
+
+def compare_npy_buffers(
+    ref_path: pathlib.Path,
+    cand_path: pathlib.Path,
+    rtol: float,
+    atol: float,
+    int_atol: int,
+) -> dict[str, object]:
+    """Element-wise numerical comparison of `cand_path` against `ref_path`."""
+    r_shape, r_descr, r_data = read_npy_buffer(ref_path)
+    c_shape, c_descr, c_data = read_npy_buffer(cand_path)
+    if r_shape != c_shape or r_descr != c_descr:
+        return {
+            "ok": False,
+            "max_abs": float("inf"),
+            "max_rel": float("inf"),
+            "detail": f"shape/dtype mismatch: ref={r_shape}/{r_descr} cand={c_shape}/{c_descr}",
+        }
+    is_float = "f" in r_descr
+    try:
+        import numpy as np  # type: ignore
+
+        if isinstance(r_data, np.ndarray) and isinstance(c_data, np.ndarray):
+            rf = r_data.astype(np.float64, copy=False)
+            cf = c_data.astype(np.float64, copy=False)
+            if is_float:
+                if not np.all(np.isfinite(cf)):
+                    return {
+                        "ok": False,
+                        "max_abs": float("inf"),
+                        "max_rel": float("inf"),
+                        "detail": "non-finite values (NaN/Inf) in candidate output",
+                    }
+                diff = np.abs(cf - rf)
+                max_abs = float(diff.max()) if diff.size else 0.0
+                denom = np.maximum(np.abs(rf), 1e-12)
+                max_rel = float((diff / denom).max()) if diff.size else 0.0
+                ok = bool(np.all(diff <= (atol + rtol * np.abs(rf))))
+            else:
+                diff = np.abs(cf - rf)
+                max_abs = float(diff.max()) if diff.size else 0.0
+                max_rel = 0.0
+                ok = max_abs <= float(int_atol)
+            return {
+                "ok": ok,
+                "max_abs": max_abs,
+                "max_rel": max_rel,
+                "detail": "ok" if ok else f"max_abs={max_abs:.3e} max_rel={max_rel:.3e}",
+            }
+    except ImportError:
+        pass
+
+    max_abs = 0.0
+    max_rel = 0.0
+    ok = True
+    for rv, cv in zip(r_data, c_data):  # type: ignore[arg-type]
+        rf_v = float(rv)
+        cf_v = float(cv)
+        if is_float and not math.isfinite(cf_v):
+            return {
+                "ok": False,
+                "max_abs": float("inf"),
+                "max_rel": float("inf"),
+                "detail": "non-finite values (NaN/Inf) in candidate output",
+            }
+        d = abs(cf_v - rf_v)
+        if d > max_abs:
+            max_abs = d
+        if is_float:
+            rel = d / max(abs(rf_v), 1e-12)
+            if rel > max_rel:
+                max_rel = rel
+            if d > atol + rtol * abs(rf_v):
+                ok = False
+        elif d > int_atol:
+            ok = False
+    return {
+        "ok": ok,
+        "max_abs": max_abs,
+        "max_rel": max_rel,
+        "detail": "ok" if ok else f"max_abs={max_abs:.3e} max_rel={max_rel:.3e}",
+    }
+
+
+def describe_rungen_buffers(
+    bin_path: pathlib.Path, env: dict[str, str]
+) -> tuple[list[tuple[str, str, int]], list[tuple[str, str, int]]]:
+    """Parses `(inputs, outputs)` buffer metadata from `<rungen> --describe`."""
+    proc = subprocess.run(
+        [str(bin_path), "--describe"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30.0,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return [], []
+    inputs: list[tuple[str, str, int]] = []
+    outputs: list[tuple[str, str, int]] = []
+    for kind, name, dtype, ndims in DESCRIBE_ARG_RE.findall(
+        proc.stdout + "\n" + proc.stderr
+    ):
+        entry = (name, dtype, int(ndims))
+        if kind == "Input":
+            inputs.append(entry)
+        else:
+            outputs.append(entry)
+    return inputs, outputs
+
+
+def build_verify_input_args(
+    app: AppSpec,
+    seed: int,
+    explicit_input_files: dict[str, pathlib.Path] | None = None,
+) -> list[str]:
+    """Builds deterministic RunGen input/extent flags for numerical verification."""
+    args_out: list[str] = []
+    has_output_extents = False
+    for tok in app.rungen_args:
+        if tok.startswith("--output_extents="):
+            has_output_extents = True
+            args_out.append(tok)
+        elif "=" in tok and not tok.startswith("--"):
+            name, val = tok.split("=", 1)
+            if explicit_input_files and name in explicit_input_files:
+                continue
+            if val.startswith("zero:"):
+                args_out.append(f"{name}=random:{seed}:{val[len('zero:'):]}")
+            else:
+                args_out.append(tok)
+        else:
+            args_out.append(tok)
+    if not has_output_extents:
+        args_out.append("--output_extents=estimate")
+    args_out.append(f"--default_input_buffers=random:{seed}:estimate_then_auto")
+    args_out.append("--default_input_scalars=estimate,default")
+    if explicit_input_files:
+        for name, fpath in explicit_input_files.items():
+            args_out.append(f"{name}={fpath.as_posix()}")
+    return args_out
+
+
+def generate_bounded_signed_inputs(
+    verbose_log: str,
+    input_meta: list[tuple[str, str, int]],
+    in_dir: pathlib.Path,
+    seed: int,
+) -> dict[str, pathlib.Path]:
+    """Generates bounded signed zero-mean `.npy` inputs for float32 buffers when RunGen's
+    default `[0, 1]` uniform random inputs cause deep pipelines (e.g. ResNet-50 softmax) to
+    overflow `exp()` to `NaN`/`Inf`."""
+    in_dir.mkdir(parents=True, exist_ok=True)
+    shapes: dict[str, tuple[int, ...]] = {}
+    for name, dims_str in VERBOSE_INPUT_SHAPE_RE.findall(verbose_log):
+        exts = tuple(int(m[1]) for m in SHAPE_DIM_RE.findall(dims_str))
+        if exts:
+            shapes[name] = exts
+    dtype_by_name = {name: dtype for name, dtype, _ in input_meta}
+
+    try:
+        import numpy as np  # type: ignore
+
+        rng_np = np.random.default_rng(seed)
+    except ImportError:
+        np = None  # type: ignore
+        rng_np = None
+    rng_py = random.Random(seed)
+
+    files: dict[str, pathlib.Path] = {}
+    for name, shape in shapes.items():
+        if dtype_by_name.get(name) != "float32":
+            continue
+        lname = name.lower()
+        n_elem = 1
+        for d in shape:
+            n_elem *= d
+        if any(k in lname for k in ("sig", "var", "std")):
+            lo, hi = 0.5, 1.5
+        elif any(k in lname for k in ("weight", "filter", "kernel")):
+            fan_in = max(1, n_elem // max(1, shape[0]))
+            bound = min(0.25, 1.0 / math.sqrt(float(fan_in)))
+            lo, hi = -bound, bound
+        elif any(k in lname for k in ("gamma", "beta", "bias", "mu")):
+            lo, hi = -0.25, 0.25
+        else:
+            lo, hi = -1.0, 1.0
+        fpath = in_dir / f"{name}.npy"
+        if np is not None and rng_np is not None:
+            arr = rng_np.uniform(lo, hi, size=n_elem).astype("<f4")
+            raw = arr.tobytes()
+        else:
+            raw = array.array(
+                "f", (rng_py.uniform(lo, hi) for _ in range(n_elem))
+            ).tobytes()
+        write_npy_f32(fpath, shape, raw)
+        files[name] = fpath
+    return files
+
+
+def run_rungen_verify_once(
+    bin_path: pathlib.Path,
+    input_args: list[str],
+    output_paths: dict[str, pathlib.Path],
+    env: dict[str, str],
+    verbose: bool = False,
+) -> tuple[bool, str]:
+    cmd = [str(bin_path)]
+    if verbose:
+        cmd.append("--verbose")
+    cmd.extend(input_args)
+    for out_name, out_path in output_paths.items():
+        cmd.append(f"{out_name}={out_path.as_posix()}")
+    try:
+        proc = subprocess.run(
+            cmd, env=env, capture_output=True, text=True, timeout=120.0, check=False
+        )
+    except subprocess.TimeoutExpired:
+        return False, "verification run timed out"
+    combined = proc.stdout + "\n" + proc.stderr
+    if proc.returncode != 0:
+        return False, combined.strip()[-400:]
+    for out_path in output_paths.values():
+        if not out_path.exists():
+            return False, f"expected output file not written: {out_path.name}"
+    return True, combined
+
+
+def verify_app_outputs(
+    app: AppSpec,
+    ref_bin: pathlib.Path,
+    cand_bins: dict[str, pathlib.Path],
+    verify_dir: pathlib.Path,
+    env: dict[str, str],
+    seed: int,
+    rtol: float,
+    atol: float,
+    int_atol: int,
+) -> dict[str, dict[str, object]]:
+    """Verifies every candidate binary in `cand_bins` against `ref_bin` on deterministic inputs."""
+    inputs, outputs = describe_rungen_buffers(ref_bin, env)
+    if not outputs:
+        return {
+            sched: {"ok": False, "detail": "failed to parse outputs from --describe"}
+            for sched in cand_bins
+        }
+    app_dir = verify_dir / app.name
+    app_dir.mkdir(parents=True, exist_ok=True)
+    ref_outs = {name: app_dir / f"ref_{name}.npy" for name, _, _ in outputs}
+    in_args = build_verify_input_args(app, seed)
+    ok_ref, ref_log = run_rungen_verify_once(
+        ref_bin, in_args, ref_outs, env, verbose=True
+    )
+    if not ok_ref:
+        return {
+            sched: {"ok": False, "detail": f"reference run failed: {ref_log}"}
+            for sched in cand_bins
+        }
+
+    # If the reference itself produces NaN/Inf on `[0, 1]` uniform random inputs (e.g.
+    # ResNet-50 softmax overflowing `exp()` on all-positive weights), switch to bounded
+    # signed zero-mean `.npy` inputs so verification exercises finite, non-trivial outputs.
+    ref_all_finite = True
+    for p in ref_outs.values():
+        _, descr, data = read_npy_buffer(p)
+        if not is_buffer_all_finite(descr, data):
+            ref_all_finite = False
+            break
+    if not ref_all_finite:
+        bounded_files = generate_bounded_signed_inputs(
+            ref_log, inputs, app_dir / "inputs", seed
+        )
+        if bounded_files:
+            in_args = build_verify_input_args(app, seed, bounded_files)
+            ok_ref, ref_log = run_rungen_verify_once(
+                ref_bin, in_args, ref_outs, env, verbose=False
+            )
+            if not ok_ref:
+                return {
+                    sched: {
+                        "ok": False,
+                        "detail": f"bounded reference run failed: {ref_log}",
+                    }
+                    for sched in cand_bins
+                }
+            for p in ref_outs.values():
+                _, descr, data = read_npy_buffer(p)
+                if not is_buffer_all_finite(descr, data):
+                    return {
+                        sched: {
+                            "ok": False,
+                            "detail": "reference output remained non-finite even on bounded inputs",
+                        }
+                        for sched in cand_bins
+                    }
+
+    results: dict[str, dict[str, object]] = {}
+    for sched, cbin in cand_bins.items():
+        if cbin == ref_bin:
+            results[sched] = {
+                "ok": True,
+                "max_abs": 0.0,
+                "max_rel": 0.0,
+                "detail": "reference",
+            }
+            continue
+        safe_s = re.sub(r"[^A-Za-z0-9_]", "_", sched)
+        cand_outs = {name: app_dir / f"{safe_s}_{name}.npy" for name, _, _ in outputs}
+        ok_c, clog = run_rungen_verify_once(cbin, in_args, cand_outs, env)
+        if not ok_c:
+            results[sched] = {"ok": False, "detail": f"run failed: {clog}"}
+            continue
+        worst_abs = 0.0
+        worst_rel = 0.0
+        all_ok = True
+        fail_detail = "ok"
+        for name in ref_outs:
+            cmp_res = compare_npy_buffers(
+                ref_outs[name], cand_outs[name], rtol=rtol, atol=atol, int_atol=int_atol
+            )
+            worst_abs = max(worst_abs, float(cmp_res.get("max_abs", 0.0)))
+            worst_rel = max(worst_rel, float(cmp_res.get("max_rel", 0.0)))
+            if not cmp_res["ok"]:
+                all_ok = False
+                fail_detail = f"{name}: {cmp_res['detail']}"
+                break
+        results[sched] = {
+            "ok": all_ok,
+            "max_abs": worst_abs,
+            "max_rel": worst_rel,
+            "detail": "ok" if all_ok else fail_detail,
+        }
+        for p in cand_outs.values():
+            p.unlink(missing_ok=True)
+    for p in ref_outs.values():
+        p.unlink(missing_ok=True)
+    return results
+
+
+def pytorch_device_for_target(target: str) -> str:
+    if "cuda" in target:
+        return "cuda"
+    if "metal" in target:
+        return "mps"
+    return "cpu"
+
+
+def resolve_pytorch_prefix(pytorch_python: pathlib.Path | None) -> list[str]:
+    if pytorch_python is not None:
+        return [str(pytorch_python)]
+    probe = subprocess.run(
+        [sys.executable, "-c", "import torch, torchvision"],
+        capture_output=True,
+        check=False,
+    )
+    if probe.returncode == 0:
+        return [sys.executable]
+    uv = shutil.which("uv")
+    if uv is not None:
+        return [uv, "run", "--with", "torch", "--with", "torchvision", "python3"]
+    return [sys.executable]
+
+
 def generate_eval_cmakelists(
     apps: list[AppSpec],
     schedulers: list[str],
@@ -304,6 +787,8 @@ def generate_eval_cmakelists(
     config_path: pathlib.Path | None = None,
     facts_mode: str = "auto",
     hw_profile_path: pathlib.Path | None = None,
+    is_gpu_target: bool = False,
+    verify: bool = True,
 ) -> str:
     adams_weights = (
         REPO_ROOT / "src/autoschedulers/adams2019/baseline.weights"
@@ -361,6 +846,8 @@ def generate_eval_cmakelists(
                 variant_params(app, facts),
             )
             for sched in schedulers
+            if sched != "pytorch"
+            and not (sched == "manual" and is_gpu_target and not app.has_gpu_manual)
             for suffix, facts in facts_variants(app, facts_mode)
         ]
         for sched, lib_name, extra_str in builds:
@@ -456,6 +943,25 @@ def generate_eval_cmakelists(
                     "",
                 ]
             )
+        has_manual_build = any(sched == "manual" for sched, _, _ in builds)
+        if verify and not has_manual_build and (not app.gpu_only or is_gpu_target):
+            ref_lib = f"{app.name}_verify_ref"
+            ref_reg = f"{ref_lib}_REG"
+            ref_extra = " ".join(app.extra_params)
+            ref_target_clause = "    TARGETS host" if not app.gpu_only else ""
+            lines.extend(
+                [
+                    f"add_halide_library({ref_lib} FROM {app.name}_gen.generator",
+                    f"    GENERATOR {app.generator_name}",
+                    ref_target_clause,
+                    f"    PARAMS {ref_extra}" if ref_extra else "",
+                    f"    REGISTRATION {ref_reg}",
+                    ")",
+                    f"add_executable({ref_lib}_rungen ${{{ref_reg}}} $<TARGET_OBJECTS:eval_rungen_main>)",
+                    f"target_link_libraries({ref_lib}_rungen PRIVATE {ref_lib} Halide::Tools Halide::ImageIO)",
+                    "",
+                ]
+            )
 
     return "\n".join(line for line in lines if line is not None) + "\n"
 
@@ -520,19 +1026,27 @@ def format_markdown_report(
     rows: list[AppEvalRow], schedulers: list[str], tune_repeats: int = 1
 ) -> str:
     has_anderson = "anderson2021" in schedulers
+    has_pytorch = "pytorch" in schedulers
+    has_verify = any(r.verify_summary != "skip" for r in rows)
+    pt_hdr = " PyTorch (ms) |" if has_pytorch else ""
+    pt_sep = " ---: |" if has_pytorch else ""
+    pt_vs_hdr = " PGAS vs PyTorch |" if has_pytorch else ""
+    pt_vs_sep = " ---: |" if has_pytorch else ""
+    ver_hdr = " Verify |" if has_verify else ""
+    ver_sep = " :--- |" if has_verify else ""
     if has_anderson:
         out = [
             "# PGAS `apps/` GPU Evaluation Scorecard",
             "",
-            "| App | Manual (ms) | Li2018 (ms) | Anderson2021 (ms) | PGAS (ms) | PGAS vs Manual | PGAS vs Li2018 | PGAS vs Anderson2021 | Cold Tune (s) | Warm Hit (ms) | Status |",
-            "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |",
+            f"| App | Manual (ms) | Li2018 (ms) | Anderson2021 (ms) |{pt_hdr} PGAS (ms) | PGAS vs Manual | PGAS vs Li2018 | PGAS vs Anderson2021 |{pt_vs_hdr} Cold Tune (s) | Warm Hit (ms) |{ver_hdr} Status |",
+            f"| :--- | ---: | ---: | ---: |{pt_sep} ---: | ---: | ---: | ---: |{pt_vs_sep} ---: | ---: |{ver_sep} :--- |",
         ]
     else:
         out = [
             "# PGAS `apps/` Evaluation Scorecard",
             "",
-            "| App | Manual (ms) | Mullapudi2016 (ms) | Li2018 (ms) | Adams2019 (ms) | PGAS (ms) | PGAS vs Manual | PGAS vs Mullapudi | PGAS vs Li2018 | PGAS vs Adams2019 | Cold Tune (s) | Warm Hit (ms) | Status |",
-            "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |",
+            f"| App | Manual (ms) | Mullapudi2016 (ms) | Li2018 (ms) | Adams2019 (ms) |{pt_hdr} PGAS (ms) | PGAS vs Manual | PGAS vs Mullapudi | PGAS vs Li2018 | PGAS vs Adams2019 |{pt_vs_hdr} Cold Tune (s) | Warm Hit (ms) |{ver_hdr} Status |",
+            f"| :--- | ---: | ---: | ---: | ---: |{pt_sep} ---: | ---: | ---: | ---: | ---: |{pt_vs_sep} ---: | ---: |{ver_sep} :--- |",
         ]
 
     manual_speedups: list[float] = []
@@ -540,6 +1054,7 @@ def format_markdown_report(
     li2018_speedups: list[float] = []
     adams_speedups: list[float] = []
     anderson_speedups: list[float] = []
+    pytorch_speedups: list[float] = []
 
     def fmt(val: float | None, spec: str = ".3f", suffix: str = "") -> str:
         return f"{val:{spec}}{suffix}" if val is not None else "N/A"
@@ -565,26 +1080,33 @@ def format_markdown_report(
             adams_speedups.append(r.speedup_vs_adams2019)
         if r.speedup_vs_anderson2021 is not None:
             anderson_speedups.append(r.speedup_vs_anderson2021)
+        if r.speedup_vs_pytorch is not None:
+            pytorch_speedups.append(r.speedup_vs_pytorch)
+        pt_cell = f" {fmt(r.pytorch_ms)} |" if has_pytorch else ""
+        pt_vs_cell = (
+            f" {fmt(r.speedup_vs_pytorch, '.2f', 'x')} |" if has_pytorch else ""
+        )
+        ver_cell = f" {r.verify_summary} |" if has_verify else ""
         if has_anderson:
             out.append(
                 f"| `{r.app}` | {fmt(r.manual_ms)} | {fmt(r.li2018_ms)} | "
-                f"{fmt(r.anderson2021_ms)} | {fmt(r.pgas_ms)} | "
+                f"{fmt(r.anderson2021_ms)} |{pt_cell} {fmt(r.pgas_ms)} | "
                 f"{vs_manual(r)} | "
                 f"{fmt(r.speedup_vs_li2018, '.2f', 'x')} | "
-                f"{fmt(r.speedup_vs_anderson2021, '.2f', 'x')} | "
+                f"{fmt(r.speedup_vs_anderson2021, '.2f', 'x')} |{pt_vs_cell} "
                 f"{fmt(r.pgas_cold_tune_s, '.2f')} | "
-                f"{fmt(r.pgas_warm_tune_ms, '.1f')} | {r.status} |"
+                f"{fmt(r.pgas_warm_tune_ms, '.1f')} |{ver_cell} {r.status} |"
             )
         else:
             out.append(
                 f"| `{r.app}` | {fmt(r.manual_ms)} | {fmt(r.mullapudi_ms)} | "
-                f"{fmt(r.li2018_ms)} | {fmt(r.adams2019_ms)} | {fmt(r.pgas_ms)} | "
+                f"{fmt(r.li2018_ms)} | {fmt(r.adams2019_ms)} |{pt_cell} {fmt(r.pgas_ms)} | "
                 f"{vs_manual(r)} | "
                 f"{fmt(r.speedup_vs_mullapudi, '.2f', 'x')} | "
                 f"{fmt(r.speedup_vs_li2018, '.2f', 'x')} | "
-                f"{fmt(r.speedup_vs_adams2019, '.2f', 'x')} | "
+                f"{fmt(r.speedup_vs_adams2019, '.2f', 'x')} |{pt_vs_cell} "
                 f"{fmt(r.pgas_cold_tune_s, '.2f')} | "
-                f"{fmt(r.pgas_warm_tune_ms, '.1f')} | {r.status} |"
+                f"{fmt(r.pgas_warm_tune_ms, '.1f')} |{ver_cell} {r.status} |"
             )
 
     gm_manual = geomean(manual_speedups)
@@ -592,12 +1114,14 @@ def format_markdown_report(
     gm_li2018 = geomean(li2018_speedups)
     gm_adams = geomean(adams_speedups)
     gm_anderson = geomean(anderson_speedups)
+    gm_pytorch = geomean(pytorch_speedups)
     min_manual = min(manual_speedups) if manual_speedups else None
     wins_manual = sum(1 for s in manual_speedups if s >= 1.0)
     wins_mullapudi = sum(1 for s in mullapudi_speedups if s >= 1.0)
     wins_li2018 = sum(1 for s in li2018_speedups if s >= 1.0)
     wins_adams = sum(1 for s in adams_speedups if s >= 1.0)
     wins_anderson = sum(1 for s in anderson_speedups if s >= 1.0)
+    wins_pytorch = sum(1 for s in pytorch_speedups if s >= 1.0)
 
     n_total = len(rows)
     ok_manual = sum(1 for r in rows if r.manual_ms is not None)
@@ -605,6 +1129,7 @@ def format_markdown_report(
     ok_li2018 = sum(1 for r in rows if r.li2018_ms is not None)
     ok_adams = sum(1 for r in rows if r.adams2019_ms is not None)
     ok_anderson = sum(1 for r in rows if r.anderson2021_ms is not None)
+    ok_pytorch = sum(1 for r in rows if r.pytorch_ms is not None)
     ok_pgas = sum(1 for r in rows if r.pgas_ms is not None)
 
     out.extend(
@@ -615,27 +1140,31 @@ def format_markdown_report(
             f"- **Evaluated Pipelines**: {n_total}",
         ]
     )
+    pt_rel = f" | PyTorch {ok_pytorch}/{n_total}" if has_pytorch else ""
     if has_anderson:
         out.extend(
             [
-                f"- **Pipeline Completion Reliability**: PGAS {ok_pgas}/{n_total} | Manual {ok_manual}/{n_total} | Li2018 {ok_li2018}/{n_total} | Anderson2021 {ok_anderson}/{n_total}",
+                f"- **Pipeline Completion Reliability**: PGAS {ok_pgas}/{n_total} | Manual {ok_manual}/{n_total} | Li2018 {ok_li2018}/{n_total} | Anderson2021 {ok_anderson}/{n_total}{pt_rel}",
                 f"- **GeoMean Speedup vs. Handwritten (`apps/`)**: {fmt(gm_manual, '.3f', 'x')} (Win/Tie: {wins_manual}/{len(manual_speedups)}, Worst-Case Tail: {fmt(min_manual, '.3f', 'x')})",
                 f"- **GeoMean Speedup vs. `Li2018`**: {fmt(gm_li2018, '.3f', 'x')} (Win/Tie: {wins_li2018}/{len(li2018_speedups)})",
                 f"- **GeoMean Speedup vs. `Anderson2021`**: {fmt(gm_anderson, '.3f', 'x')} (Win/Tie: {wins_anderson}/{len(anderson_speedups)})",
-                "",
             ]
         )
     else:
         out.extend(
             [
-                f"- **Pipeline Completion Reliability**: PGAS {ok_pgas}/{n_total} | Manual {ok_manual}/{n_total} | Mullapudi2016 {ok_mullapudi}/{n_total} | Li2018 {ok_li2018}/{n_total} | Adams2019 {ok_adams}/{n_total}",
+                f"- **Pipeline Completion Reliability**: PGAS {ok_pgas}/{n_total} | Manual {ok_manual}/{n_total} | Mullapudi2016 {ok_mullapudi}/{n_total} | Li2018 {ok_li2018}/{n_total} | Adams2019 {ok_adams}/{n_total}{pt_rel}",
                 f"- **GeoMean Speedup vs. Handwritten (`apps/`)**: {fmt(gm_manual, '.3f', 'x')} (Win/Tie: {wins_manual}/{len(manual_speedups)}, Worst-Case Tail: {fmt(min_manual, '.3f', 'x')})",
                 f"- **GeoMean Speedup vs. `Mullapudi2016`**: {fmt(gm_mullapudi, '.3f', 'x')} (Win/Tie: {wins_mullapudi}/{len(mullapudi_speedups)})",
                 f"- **GeoMean Speedup vs. `Li2018`**: {fmt(gm_li2018, '.3f', 'x')} (Win/Tie: {wins_li2018}/{len(li2018_speedups)})",
                 f"- **GeoMean Speedup vs. `Adams2019`**: {fmt(gm_adams, '.3f', 'x')} (Win/Tie: {wins_adams}/{len(adams_speedups)})",
-                "",
             ]
         )
+    if has_pytorch:
+        out.append(
+            f"- **GeoMean Speedup vs. `PyTorch`**: {fmt(gm_pytorch, '.3f', 'x')} (Win/Tie: {wins_pytorch}/{len(pytorch_speedups)})"
+        )
+    out.append("")
     ab_rows = [r for r in rows if r.pgas_ab]
     if ab_rows:
         range_note = (
@@ -737,6 +1266,19 @@ def main() -> int:
         help="Halide target string (e.g., 'host' or 'host-cuda-cuda_capability_80').",
     )
     parser.add_argument("--budget-sec", type=float, default=25.0)
+    parser.add_argument(
+        "--build-timeout",
+        type=float,
+        default=0.0,
+        help="Per-scheduler build timeout in seconds (0 = max(120, budget_sec * 3)).",
+    )
+    parser.add_argument(
+        "--pytorch-python",
+        type=pathlib.Path,
+        default=None,
+        help="Python executable with torch/torchvision installed for the `pytorch` scheduler "
+        "(default: current Python if torch is installed, else `uv run --with torch --with torchvision`).",
+    )
     parser.add_argument("--num-candidates", type=int, default=12)
     parser.add_argument("--config", type=pathlib.Path, default=None)
     parser.add_argument(
@@ -781,6 +1323,17 @@ def main() -> int:
         "'on'/'off' = every scheduler, 'both' = build each scheduler with facts off "
         f"(<sched>) and on (<sched>{FACTS_SUFFIX}) and report the facts effect.",
     )
+    parser.add_argument(
+        "--verify",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Numerically verify every Halide scheduler's output against a reference binary "
+        "on identical deterministic inputs (enabled by default; pass --no-verify to skip).",
+    )
+    parser.add_argument("--verify-seed", type=int, default=12345)
+    parser.add_argument("--verify-rtol", type=float, default=1e-3)
+    parser.add_argument("--verify-atol", type=float, default=1e-3)
+    parser.add_argument("--verify-int-atol", type=int, default=1)
     args = parser.parse_args()
 
     is_gpu_target = any(
@@ -854,6 +1407,8 @@ def main() -> int:
             args.config,
             args.interface_facts,
             args.hw_profile,
+            is_gpu_target,
+            args.verify,
         ),
         encoding="utf-8",
     )
@@ -889,16 +1444,41 @@ def main() -> int:
 
     rows: list[AppEvalRow] = []
     exe_suffix = ".exe" if sys.platform == "win32" else ""
+    build_timeout = (
+        args.build_timeout
+        if args.build_timeout > 0.0
+        else max(120.0, args.budget_sec * 3.0)
+    )
+    pytorch_script = pathlib.Path(__file__).resolve().parent / "bench_pytorch.py"
+    pytorch_prefix = (
+        resolve_pytorch_prefix(args.pytorch_python) if "pytorch" in schedulers else []
+    )
+    pytorch_device = pytorch_device_for_target(args.target)
 
     for app in apps:
         row = AppEvalRow(app=app.name)
         failed_scheds: list[str] = []
         run_cmds: dict[str, list[str]] = {}
+        halide_bins: dict[str, pathlib.Path] = {}
         print(f"=== Evaluating {app.name} ===", flush=True)
+
+        if "pytorch" in schedulers and app.name in PYTORCH_SUPPORTED_APPS:
+            run_cmds["pytorch"] = [
+                *pytorch_prefix,
+                str(pytorch_script),
+                "--app",
+                app.name,
+                "--device",
+                pytorch_device,
+                "--benchmark-min-time",
+                str(args.benchmark_min_time),
+            ]
 
         builds = [
             (sched, suffix, facts)
             for sched in schedulers
+            if sched != "pytorch"
+            and not (sched == "manual" and is_gpu_target and not app.has_gpu_manual)
             for suffix, facts in facts_variants(app, args.interface_facts)
         ]
         for sched, suffix, facts in builds:
@@ -916,7 +1496,7 @@ def main() -> int:
                     stderr=subprocess.STDOUT,
                 )
                 try:
-                    build_rc = proc.wait(timeout=max(120.0, args.budget_sec * 3.0))
+                    build_rc = proc.wait(timeout=build_timeout)
                 except subprocess.TimeoutExpired:
                     timed_out_build = True
                     proc.kill()
@@ -1002,8 +1582,10 @@ def main() -> int:
                     except subprocess.TimeoutExpired:
                         pass
 
+            bin_path = bld_dir / f"{target_name}{exe_suffix}"
+            halide_bins[key] = bin_path
             run_cmd = [
-                str(bld_dir / f"{target_name}{exe_suffix}"),
+                str(bin_path),
                 "--benchmarks=all",
                 f"--benchmark_min_time={args.benchmark_min_time}",
             ]
@@ -1067,8 +1649,85 @@ def main() -> int:
                 row.adams2019_ms = ms
             elif sched == "anderson2021":
                 row.anderson2021_ms = ms
+            elif sched == "pytorch":
+                row.pytorch_ms = ms
             elif sched == "pgas":
                 row.pgas_ms = ms
+
+        if args.verify and halide_bins:
+            verify_bins = {k: v for k, v in halide_bins.items() if k in run_cmds}
+            ref_bin: pathlib.Path | None = verify_bins.get("manual")
+            if ref_bin is None and (not app.gpu_only or is_gpu_target):
+                ref_target = f"{app.name}_verify_ref_rungen"
+                try:
+                    ref_build = subprocess.run(
+                        ["cmake", "--build", str(bld_dir), "--target", ref_target],
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=build_timeout,
+                        check=False,
+                    )
+                    if ref_build.returncode == 0:
+                        ref_bin = bld_dir / f"{ref_target}{exe_suffix}"
+                    else:
+                        print(
+                            f"  [verify] reference build failed ({ref_target}):\n"
+                            f"{ref_build.stdout}\n{ref_build.stderr}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                except subprocess.TimeoutExpired:
+                    print(
+                        f"  [verify] reference build timed out ({ref_target})",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+            if ref_bin is None and len(verify_bins) >= 2:
+                non_pgas = [k for k in verify_bins if not is_pgas_family(k)]
+                ref_bin = verify_bins[non_pgas[0]] if non_pgas else None
+
+            if ref_bin is None or not verify_bins:
+                row.verify_summary = "skip(no_ref)"
+            else:
+                v_res = verify_app_outputs(
+                    app,
+                    ref_bin,
+                    verify_bins,
+                    work_dir / "verify",
+                    env,
+                    seed=args.verify_seed,
+                    rtol=args.verify_rtol,
+                    atol=args.verify_atol,
+                    int_atol=args.verify_int_atol,
+                )
+                row.verify_results = v_res
+                bad = [k for k, info in v_res.items() if not info.get("ok")]
+                if bad:
+                    row.verify_summary = f"FAIL({','.join(bad)})"
+                    for k in bad:
+                        failed_scheds.append(f"verify_fail:{k}")
+                        print(
+                            f"  [verify FAIL   ] {k}: {v_res[k].get('detail')}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                else:
+                    checked = [
+                        info
+                        for k, info in v_res.items()
+                        if info.get("detail") != "reference"
+                    ]
+                    worst_abs = max(
+                        (float(info.get("max_abs", 0.0)) for info in checked),
+                        default=0.0,
+                    )
+                    row.verify_summary = f"ok (max={worst_abs:.2e})"
+                    print(
+                        f"  [verify ok     ] {len(checked)}/{len(checked)} schedulers match reference "
+                        f"(worst max_abs={worst_abs:.3e})",
+                        flush=True,
+                    )
 
         row.status = "ok" if not failed_scheds else ",".join(failed_scheds)
         pgas_samples = samples.get("pgas", {}) if "pgas" in run_cmds else {}
@@ -1084,6 +1743,7 @@ def main() -> int:
         row.speedup_vs_li2018 = paired_speedup("li2018")
         row.speedup_vs_adams2019 = paired_speedup("adams2019")
         row.speedup_vs_anderson2021 = paired_speedup("anderson2021")
+        row.speedup_vs_pytorch = paired_speedup("pytorch")
         if "manual" in run_cmds:
             manual_ratios = paired_ratios(samples["manual"], pgas_samples)
             if manual_ratios:

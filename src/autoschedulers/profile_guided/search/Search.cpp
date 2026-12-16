@@ -10,8 +10,10 @@
 #include "synthesis/Legalize.h"
 #include "tactics/Tactics.h"
 #include "util/FnvHash.h"
+#include "util/SaturatingMath.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -22,6 +24,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -90,6 +93,14 @@ uint64_t compute_subgraph_iso_signature(const FuncGraphInfo &dag,
         h.mix_i64(fn.num_tuple_elements);
         h.mix_i64(static_cast<int64_t>(fn.root_bounds.size()));
         h.mix_i64(fn.preferred_reuse_lane_dim);
+        // Distinguish contraction subgraphs whose spatial extents cross tile-regime boundaries
+        // (e.g. 7x7 vs 14x14 vs 28x28 vs 56x56) so each spatial regime chooses its own tile shape
+        // while repeated layers at the same resolution share one IsoSearch representative.
+        if (fn.preferred_reuse_lane_dim >= 0 && fn.root_bounds.size() >= 3) {
+            for (const DimBound &db : fn.root_bounds) {
+                h.mix_i64(db.extent_est);
+            }
+        }
 
         h.mix_u64(static_cast<uint64_t>(fn.stages.size()));
         for (const StageAnalysis &sa : fn.stages) {
@@ -660,6 +671,53 @@ bool subgraph_has_reduction_or_scatter(const SearchInputs &in, int s) {
     return false;
 }
 
+uint64_t subgraph_work_ops(const FuncGraphInfo &dag, const Subgraph &sg) {
+    uint64_t sum = 0;
+    for (int fi : sg.func_indices) {
+        if (fi < 0 || static_cast<size_t>(fi) >= dag.nodes.size()) {
+            continue;
+        }
+        const FuncNode &fn = dag.nodes[static_cast<size_t>(fi)];
+        if (fn.is_wrapper && fn.producers.empty()) {
+            continue;
+        }
+        uint64_t rdom_pts = 1;
+        for (const StageAnalysis &sa : fn.stages) {
+            if (!sa.is_pure && !sa.rvars.empty()) {
+                uint64_t rtot = 1;
+                for (const DimBound &rv : sa.rvars) {
+                    rtot = saturating_mul_u64(rtot, static_cast<uint64_t>((std::max)(int64_t{1}, rv.extent_est)));
+                }
+                rdom_pts = (std::max)(rdom_pts, rtot);
+            }
+        }
+        const uint64_t pts = static_cast<uint64_t>((std::max)(int64_t{1}, fn.estimated_root_points));
+        sum = saturating_add_u64(sum, saturating_mul_u64(pts, rdom_pts));
+    }
+    return sum;
+}
+
+bool subgraph_has_contraction(const FuncGraphInfo &dag, const Subgraph &sg, int min_rdom) {
+    for (int fi : sg.func_indices) {
+        if (fi < 0 || static_cast<size_t>(fi) >= dag.nodes.size()) {
+            continue;
+        }
+        for (const StageAnalysis &sa : dag.nodes[static_cast<size_t>(fi)].stages) {
+            if (sa.is_pure || sa.rvars.empty() || sa.has_scatter_store || sa.has_sequential_self_dep) {
+                continue;
+            }
+            int64_t rtot = 1;
+            for (const DimBound &rv : sa.rvars) {
+                rtot = saturating_mul_i64(rtot, (std::max)(int64_t{1}, rv.extent_est));
+            }
+            if (rtot >= min_rdom) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 // Times the top candidates of each heavy representative subgraph in isolation (largest first;
 // on GPU, subgraphs with reductions or scatters first) and records the per-subgraph winners,
 // copying them to isomorphic peers. Returns the screened subgraph order.
@@ -689,6 +747,15 @@ std::vector<int> screen_isolated_subgraphs(const SearchInputs &in,
         }
     }
     const bool is_gpu = in.hw_model.caps.is_gpu;
+    const int min_rdom = (std::max)(1, in.options.tuning.func_graph.large_reduction_min_rdom_extent);
+    int contraction_sgs = 0;
+    for (int s : heavy) {
+        if (subgraph_has_contraction(in.dag, in.subgraphs[static_cast<size_t>(s)], min_rdom)) {
+            ++contraction_sgs;
+        }
+    }
+    const bool is_contraction_net =
+        contraction_sgs >= in.options.tuning.func_graph.contraction_partition_min_stages;
     std::stable_sort(runnable.begin(), runnable.end(), [&](int a, int b) {
         if (is_gpu) {
             const bool ra = subgraph_has_reduction_or_scatter(in, a);
@@ -697,10 +764,15 @@ std::vector<int> screen_isolated_subgraphs(const SearchInputs &in,
                 return ra;
             }
         }
+        if (is_contraction_net) {
+            return subgraph_work_ops(in.dag, in.subgraphs[static_cast<size_t>(a)]) >
+                   subgraph_work_ops(in.dag, in.subgraphs[static_cast<size_t>(b)]);
+        }
         return subgraph_root_points(in.dag, in.subgraphs[a]) > subgraph_root_points(in.dag, in.subgraphs[b]);
     });
-    const size_t max_iso_sgs =
-        static_cast<size_t>((std::max)(1, in.options.tuning.search.max_isolated_subgraphs));
+    const size_t max_iso_sgs = static_cast<size_t>((std::max)(
+        1, is_contraction_net ? in.options.tuning.search.contraction_max_isolated_subgraphs :
+                                in.options.tuning.search.max_isolated_subgraphs));
     if (in.dag.nodes.size() >= kIsolatedSubgraphCapMinNodes && runnable.size() > max_iso_sgs) {
         runnable.resize(max_iso_sgs);
     }
@@ -709,14 +781,37 @@ std::vector<int> screen_isolated_subgraphs(const SearchInputs &in,
     const bool large_dag =
         (in.dag.nodes.size() >= kLargeDagMinNodes && in.subgraphs.size() >= kLargeDagMinSubgraphs);
     const double post_iso_reserve =
-        large_dag ? (std::max)(phase4_reserve, in.options.budget_sec * 0.55) : phase4_reserve;
+        is_contraction_net ?
+            (std::min)(phase4_reserve, in.options.budget_sec * 0.25) :
+            (large_dag ? (std::max)(phase4_reserve, in.options.budget_sec * 0.55) : phase4_reserve);
     const double iso_total_budget =
         (std::max)(1.5, (st.timer.remaining_sec() - post_iso_reserve) *
-                            (large_dag ? 0.70 : kIsolatedScreenSlice.frac));
+                            (is_contraction_net ? 0.90 :
+                             large_dag          ? 0.70 :
+                                                  kIsolatedScreenSlice.frac));
     const double iso_deadline = st.timer.elapsed_sec() + iso_total_budget;
-    // Live observed compile rate (seconds per Func) from completed/timed-out isolated batches;
-    // lets slow-compile hosts (Windows LLVM / CUDA ptxas) stop isolated screening early and
-    // preserve enough wall-clock budget for whole-pipeline grafted seeds, without changing fast hosts.
+    auto count_compute_funcs = [&](const std::vector<int> &indices) -> double {
+        size_t cnt = 0;
+        for (int fi : indices) {
+            if (fi >= 0 && static_cast<size_t>(fi) < in.dag.nodes.size()) {
+                const FuncNode &fn = in.dag.nodes[static_cast<size_t>(fi)];
+                if (!(fn.is_wrapper && fn.producers.empty())) {
+                    ++cnt;
+                }
+            }
+        }
+        return static_cast<double>((std::max)(size_t{1}, cnt));
+    };
+    double total_compute_funcs = 0.0;
+    for (const FuncNode &fn : in.dag.nodes) {
+        if (!(fn.is_wrapper && fn.producers.empty())) {
+            total_compute_funcs += 1.0;
+        }
+    }
+    total_compute_funcs = (std::max)(1.0, total_compute_funcs);
+    // Live observed compile rate (seconds per compute Func) from completed/timed-out isolated
+    // batches; lets slow-compile hosts (Windows LLVM / CUDA ptxas) stop isolated screening early
+    // and preserve enough wall-clock budget for whole-pipeline grafted seeds.
     double observed_sec_per_func = 0.0;
 
     for (size_t oi = 0; oi < runnable.size(); ++oi) {
@@ -729,12 +824,12 @@ std::vector<int> screen_isolated_subgraphs(const SearchInputs &in,
         // Split what is left of the isolated budget across remaining subgraphs, ensuring large-DAG
         // isolated batches have enough compile headroom to finish while preserving full-pipeline time.
         const double rem_iso = (std::max)(0.8, iso_deadline - st.timer.elapsed_sec());
-        if (large_dag && iso_deadline - st.timer.elapsed_sec() < 2.0) {
+        if (large_dag && !is_contraction_net && iso_deadline - st.timer.elapsed_sec() < 2.0) {
             break;
         }
         double slice_sec = (std::max)(0.8, rem_iso / static_cast<double>(runnable.size() - oi));
         if (large_dag) {
-            slice_sec = (std::min)(rem_iso, (std::max)(slice_sec, 2.5));
+            slice_sec = (std::min)(rem_iso, (std::max)(slice_sec, is_contraction_net ? 1.5 : 2.5));
             slice_sec = (std::min)(slice_sec, 3.5);
             // Very large subgraphs (e.g. 40+ Func pyramid octaves) cannot compile in <=3.5 s;
             // skip isolated screening before `can_isolate_subgraph` so the budget goes to grafted seeds.
@@ -743,13 +838,11 @@ std::vector<int> screen_isolated_subgraphs(const SearchInputs &in,
             }
         }
         if (observed_sec_per_func > 0.0) {
-            const double sg_funcs =
-                static_cast<double>((std::max)(size_t{1}, in.subgraphs[static_cast<size_t>(s)].func_indices.size()));
+            const double sg_funcs = count_compute_funcs(in.subgraphs[static_cast<size_t>(s)].func_indices);
             const double est_sg_compile = observed_sec_per_func * sg_funcs;
-            const double est_full_compile =
-                observed_sec_per_func * static_cast<double>((std::max)(size_t{1}, in.dag.nodes.size()));
+            const double est_full_compile = observed_sec_per_func * total_compute_funcs;
             if (est_sg_compile > slice_sec ||
-                (st.timer.remaining_sec() - est_sg_compile) < est_full_compile) {
+                (!is_contraction_net && (st.timer.remaining_sec() - est_sg_compile) < est_full_compile)) {
                 break;
             }
         }
@@ -797,8 +890,7 @@ std::vector<int> screen_isolated_subgraphs(const SearchInputs &in,
         if (!compile_secs.empty()) {
             std::sort(compile_secs.begin(), compile_secs.end());
             const double med_cmp = compile_secs[compile_secs.size() / 2];
-            const double sg_funcs =
-                static_cast<double>((std::max)(size_t{1}, in.subgraphs[static_cast<size_t>(s)].func_indices.size()));
+            const double sg_funcs = count_compute_funcs(in.subgraphs[static_cast<size_t>(s)].func_indices);
             observed_sec_per_func = (std::max)(observed_sec_per_func, med_cmp / sg_funcs);
         }
         st.total_evaluations += count_evaluated(sg_res);
@@ -1761,12 +1853,13 @@ std::vector<std::vector<ScheduleTree>> build_subgraph_candidate_pools(
     const ScheduleTree *locked_seed = nullptr,
     DecisionLog *dlog = nullptr) {
     std::vector<std::vector<ScheduleTree>> pools(static_cast<size_t>(num_subgraphs));
+    std::vector<size_t> raw_counts(static_cast<size_t>(num_subgraphs), 0);
     const int raw_limit = (std::max)(options.num_candidates * 4, 64);
     if (dlog != nullptr) {
         dlog->subgraphs.assign(static_cast<size_t>(num_subgraphs), SubgraphSearchEntry{});
     }
 
-    for (int s = 0; s < num_subgraphs; ++s) {
+    auto process_subgraph = [&](int s) {
         const uint64_t sg_seed = options.seed ^ (static_cast<uint64_t>(s + 1) * 0x9e3779b97f4a7c15ULL);
         const int sg_nodes = (s < static_cast<int>(dag.subgraphs.size())) ?
                                  static_cast<int>(dag.subgraphs[static_cast<size_t>(s)].func_indices.size()) :
@@ -1776,6 +1869,7 @@ std::vector<std::vector<ScheduleTree>> build_subgraph_candidate_pools(
         std::vector<ScheduleTree> raw = enumerate_subgraph_candidates(
             dag, trace, s, target, hw, sg_raw_limit, sg_seed, options.tuning, locked_seed, &baseline);
         const size_t raw_count = raw.size();
+        raw_counts[static_cast<size_t>(s)] = raw_count;
 
         SubgraphPruneStats pstats;
         std::vector<ScheduleTree> ranked = filter_and_rank_candidates(
@@ -1804,9 +1898,40 @@ std::vector<std::vector<ScheduleTree>> build_subgraph_candidate_pools(
             se.selected_archetypes = std::move(pstats.selected_archetypes);
         }
 
-        aslog(1) << "ProfileGuided [Phase 2]: subgraph " << s << "/" << num_subgraphs
-                 << " pruned " << raw_count << " -> " << ranked.size() << " candidates.\n";
         pools[static_cast<size_t>(s)] = std::move(ranked);
+    };
+
+    const unsigned hw_conc = (std::max)(1u, std::thread::hardware_concurrency());
+    const unsigned n_threads =
+        (num_subgraphs >= 4) ? (std::min)(static_cast<unsigned>(num_subgraphs), hw_conc) : 1u;
+    if (n_threads <= 1u) {
+        for (int s = 0; s < num_subgraphs; ++s) {
+            process_subgraph(s);
+        }
+    } else {
+        std::atomic<int> next_sg{0};
+        std::vector<std::thread> workers;
+        workers.reserve(n_threads);
+        for (unsigned t = 0; t < n_threads; ++t) {
+            workers.emplace_back([&]() {
+                while (true) {
+                    const int s = next_sg.fetch_add(1, std::memory_order_relaxed);
+                    if (s >= num_subgraphs) {
+                        break;
+                    }
+                    process_subgraph(s);
+                }
+            });
+        }
+        for (std::thread &w : workers) {
+            w.join();
+        }
+    }
+
+    for (int s = 0; s < num_subgraphs; ++s) {
+        aslog(1) << "ProfileGuided [Phase 2]: subgraph " << s << "/" << num_subgraphs
+                 << " pruned " << raw_counts[static_cast<size_t>(s)] << " -> "
+                 << pools[static_cast<size_t>(s)].size() << " candidates.\n";
     }
 
     return pools;

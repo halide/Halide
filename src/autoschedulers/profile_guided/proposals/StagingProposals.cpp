@@ -59,7 +59,8 @@ void propose_memory_tier_promotion(const TacticContext &ctx,
     const double prio = ctx.tuning.tactics.local_rewrite_priority;
 
     for (const FuncNode &node : ctx.dag.nodes) {
-        if (node.is_output || is_extern_func(node)) {
+        if ((ctx.target_subgraph_id >= 0 && node.subgraph_id != ctx.target_subgraph_id) ||
+            node.is_output || is_extern_func(node)) {
             continue;
         }
         const FuncScheduleSpec *orig = base_tree.find_func(node.name);
@@ -182,6 +183,11 @@ void propose_edge_operand_staging(const TacticContext &ctx,
             continue;
         }
         const FuncNode *cnode = ctx.dag.find_node(pnode.consumers[0]);
+        if (cnode && ctx.target_subgraph_id >= 0 &&
+            cnode->subgraph_id != ctx.target_subgraph_id &&
+            pnode.subgraph_id != ctx.target_subgraph_id) {
+            continue;
+        }
         const FuncScheduleSpec *cspec = cnode ? base_tree.find_func(cnode->name) : nullptr;
         if (!cnode || is_extern_func(*cnode) || !cspec || cspec->stages.empty()) {
             continue;
@@ -517,6 +523,11 @@ void propose_rvar_slice_staging(const TacticContext &ctx,
             continue;
         }
         const FuncNode *cnode = &ctx.dag.nodes[static_cast<size_t>(target_cidx)];
+        if (ctx.target_subgraph_id >= 0 &&
+            cnode->subgraph_id != ctx.target_subgraph_id &&
+            pnode.subgraph_id != ctx.target_subgraph_id) {
+            continue;
+        }
         const FuncScheduleSpec *cspec = base_tree.find_func(cnode->name);
         if (!cspec || cspec->placement == PlacementKind::ComputeInline) {
             continue;
@@ -675,8 +686,13 @@ void propose_external_gather_staging(const TacticContext &ctx,
         }
         for (const std::string &cname : pnode.consumers) {
             const FuncNode *cnode = ctx.dag.find_node(cname);
-            if (cnode && try_stage_external_gather_consumer(
-                             ctx, base_tree, pnode, *pspec, *cnode, cap, prio, out)) {
+            if (!cnode || (ctx.target_subgraph_id >= 0 &&
+                           cnode->subgraph_id != ctx.target_subgraph_id &&
+                           pnode.subgraph_id != ctx.target_subgraph_id)) {
+                continue;
+            }
+            if (try_stage_external_gather_consumer(
+                    ctx, base_tree, pnode, *pspec, *cnode, cap, prio, out)) {
                 ++emitted;
                 break;
             }
@@ -863,6 +879,9 @@ void propose_double_stage_register(const TacticContext &ctx,
     }
     const double prio = ctx.tuning.tactics.local_rewrite_priority;
     for (const FuncNode &node : ctx.dag.nodes) {
+        if (ctx.target_subgraph_id >= 0 && node.subgraph_id != ctx.target_subgraph_id) {
+            continue;
+        }
         const FuncScheduleSpec *orig = base_tree.find_func(node.name);
         if (!orig || orig->has_lock(ScheduleLock::Storage)) {
             continue;

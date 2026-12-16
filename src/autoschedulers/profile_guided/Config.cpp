@@ -87,6 +87,8 @@ void visit(FuncGraphConfig &c, V &&v) {
     v("max_fused_gpu_octaves", c.max_fused_gpu_octaves, 1);
     v("gpu_split_min_members", c.gpu_split_min_members, 2);
     v("gpu_split_passes", c.gpu_split_passes, 0);
+    v("contraction_partition_min_stages", c.contraction_partition_min_stages, 1);
+    v("max_contraction_epilogue_hops", c.max_contraction_epilogue_hops, 0);
 }
 
 template<typename V>
@@ -121,6 +123,7 @@ void visit(GrammarConfig &c, V &&v) {
     v("portable_gpu_max_workgroup", c.portable_gpu_max_workgroup, 32);
     v("gpu_thread_local_max_bytes", c.gpu_thread_local_max_bytes, 16);
     v("gpu_min_blocks_per_sm", c.gpu_min_blocks_per_sm, Positive{});
+    v("non_divisible_channel_penalty", c.non_divisible_channel_penalty, Positive{});
     v("enable_reuse_matrix_axis", c.enable_reuse_matrix_axis);
     v("enable_two_level_in_staging", c.enable_two_level_in_staging);
     v("enable_narrow_simd_widening", c.enable_narrow_simd_widening);
@@ -201,12 +204,15 @@ void visit(SearchConfig &c, V &&v) {
     v("screen_cap", c.screen_cap, 1);
     v("isolated_candidates_per_subgraph", c.isolated_candidates_per_subgraph, 1);
     v("max_isolated_subgraphs", c.max_isolated_subgraphs, 1);
+    v("contraction_max_isolated_subgraphs", c.contraction_max_isolated_subgraphs, 1);
     v("crossover_ranks", c.crossover_ranks, 1);
     v("max_crossovers", c.max_crossovers, 0);
     v("verification_compile_budget_mult", c.verification_compile_budget_mult, Positive{});
     v("parallel_compile_workers", c.parallel_compile_workers, 0);
     v("enable_isolated_subgraph_eval", c.enable_isolated_subgraph_eval);
     v("isolated_subgraph_min_func_graph_nodes", c.isolated_subgraph_min_func_graph_nodes, 1);
+    v("gpu_isolated_sync_batch", c.gpu_isolated_sync_batch, 1);
+    v("gpu_isolated_sync_batch_max_sec", c.gpu_isolated_sync_batch_max_sec, NonNegative{});
 }
 
 template<typename V>

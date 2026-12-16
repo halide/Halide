@@ -166,6 +166,9 @@ void propose_rfactor_reduction(const TacticContext &ctx,
     const double prio = ctx.tuning.tactics.local_rewrite_priority;
 
     for (const FuncNode &node : ctx.dag.nodes) {
+        if (ctx.target_subgraph_id >= 0 && node.subgraph_id != ctx.target_subgraph_id) {
+            continue;
+        }
         const FuncScheduleSpec *orig = unlocked_root_reduction(node, base_tree);
         if (orig == nullptr) {
             continue;
@@ -222,6 +225,9 @@ void propose_atomic_reduction(const TacticContext &ctx,
     const double prio = ctx.tuning.tactics.local_rewrite_priority;
 
     for (const FuncNode &node : ctx.dag.nodes) {
+        if (ctx.target_subgraph_id >= 0 && node.subgraph_id != ctx.target_subgraph_id) {
+            continue;
+        }
         const FuncScheduleSpec *orig = unlocked_root_reduction(node, base_tree);
         if (orig == nullptr || orig->memory_type == MemoryType::Tile) {
             continue;
@@ -430,7 +436,15 @@ void stage_gpu_contraction_operands_in_shared(const TacticContext &ctx,
 
     for (const std::string &in_name : node.producers) {
         const FuncNode *in_node = ctx.dag.find_node(in_name);
-        if (!in_node || !in_node->is_wrapper || !in_node->producers.empty()) {
+        if (!in_node) {
+            continue;
+        }
+        const FuncScheduleSpec *in_spec = cand.find_func(in_name);
+        const bool is_raw_input = (in_node->is_wrapper && in_node->producers.empty());
+        const bool is_external_root =
+            (!is_raw_input && in_node->subgraph_id != node.subgraph_id &&
+             in_spec != nullptr && in_spec->placement == PlacementKind::ComputeRoot);
+        if (!is_raw_input && !is_external_root) {
             continue;
         }
         bool read_in_s0 = false;
@@ -471,12 +485,16 @@ void stage_gpu_contraction_operands_in_shared(const TacticContext &ctx,
     for (const std::string &in_name : node.producers) {
         const FuncNode *in_node = ctx.dag.find_node(in_name);
         if (!in_node || in_node->is_output || is_extern_func(*in_node) ||
-            (in_node->is_wrapper && in_node->producers.empty()) || in_node->consumers.size() != 1) {
+            (in_node->is_wrapper && in_node->producers.empty()) || in_node->consumers.size() != 1 ||
+            in_node->subgraph_id != node.subgraph_id) {
             continue;
         }
         const FuncScheduleSpec *in_spec = cand.find_func(in_name);
-        if (!in_spec || in_spec->placement != PlacementKind::ComputeRoot ||
-            in_spec->has_lock(ScheduleLock::Placement)) {
+        const bool stageable_placement =
+            in_spec != nullptr &&
+            (in_spec->placement == PlacementKind::ComputeRoot ||
+             (in_spec->placement == PlacementKind::ComputeInline && in_node->has_boundary_clamp_select));
+        if (!stageable_placement || in_spec->has_lock(ScheduleLock::Placement)) {
             continue;
         }
         const bool binds_rvar = std::any_of(
@@ -588,12 +606,304 @@ void propose_sme_streaming_move(const TacticContext &ctx,
     }
 }
 
+const FuncNode *find_contraction_epilogue_root(const FuncGraphInfo &dag,
+                                               const ScheduleTree &base_tree,
+                                               const FuncNode &node,
+                                               int max_hops,
+                                               std::vector<int> *inlined_hops_out);
+
+void propose_nd_gpu_matrix_tile_move(const TacticContext &ctx,
+                                     const ScheduleTree &base_tree,
+                                     const FuncNode &prod_node,
+                                     const StageAnalysis &upd_sa,
+                                     const ComputeUnitSpec &unit,
+                                     std::vector<Proposal> &out) {
+    if (!ctx.hw_model.caps.is_gpu || prod_node.root_bounds.size() != 3 ||
+        upd_sa.rvars.empty() || prod_node.consumers.size() != 1) {
+        return;
+    }
+    const int tn = unit.tile_n;
+    const int tm = unit.tile_m;
+    const int tk = unit.tile_k;
+    if (tn < 2 || tm < 2 || tk < 2) {
+        return;
+    }
+    if (upd_sa.rvars[0].extent_est < tk || (upd_sa.rvars[0].extent_est % tk) != 0) {
+        return;
+    }
+    std::vector<std::string> extra_rvars;
+    for (size_t ri = 1; ri < upd_sa.rvars.size(); ++ri) {
+        if (upd_sa.rvars[ri].extent_est < 1) {
+            return;
+        }
+        extra_rvars.push_back(upd_sa.rvars[ri].var);
+    }
+    const FuncNode *pad_node = nullptr;
+    for (const std::string &in_name : prod_node.producers) {
+        const FuncNode *in_node = ctx.dag.find_node(in_name);
+        if (in_node && in_node->has_boundary_clamp_select) {
+            if (pad_node != nullptr || in_node->subgraph_id != prod_node.subgraph_id ||
+                in_node->consumers.size() != 1 || in_node->root_bounds.size() != 3 ||
+                in_node->stages.size() != 1) {
+                return;
+            }
+            pad_node = in_node;
+        }
+    }
+    std::vector<int> epilogue_hops;
+    const FuncNode *epi_node = find_contraction_epilogue_root(
+        ctx.dag, base_tree, prod_node,
+        ctx.tuning.func_graph.max_contraction_epilogue_hops, &epilogue_hops);
+    if (!epi_node || epi_node->root_bounds.size() != 3 ||
+        (epi_node->is_output &&
+         (!epi_node->root_bounds[0].is_constant || !epi_node->root_bounds[1].is_constant))) {
+        return;
+    }
+    const FuncScheduleSpec *epi_spec = base_tree.find_func(epi_node->name);
+    if (!epi_spec || epi_spec->placement != PlacementKind::ComputeRoot ||
+        epi_spec->has_lock(ScheduleLock::Stages) || epi_spec->has_lock(ScheduleLock::Placement)) {
+        return;
+    }
+    const int64_t ext_c = epi_node->root_bounds[0].extent_est;
+    const int64_t ext_x = epi_node->root_bounds[1].extent_est;
+    if (ext_c < static_cast<int64_t>(tn) * 2 || (ext_c % tn) != 0 || ext_x < tm) {
+        return;
+    }
+    for (size_t d = 0; d < 3; ++d) {
+        if (prod_node.root_bounds[d].extent_est != epi_node->root_bounds[d].extent_est) {
+            return;
+        }
+    }
+
+    const HardwareProfile &hw = ctx.hw_model.raw_profile;
+    const int warp = (std::max)(1, hw.gpu.warp_or_simdgroup_width);
+    const uint64_t shared_budget = tier_budget_bytes(ctx, MemoryTierId::GPUShared);
+    const std::string &oc = epi_node->root_bounds[0].var;
+    const std::string &ox = epi_node->root_bounds[1].var;
+    const std::string &oy = epi_node->root_bounds[2].var;
+    const std::string &pc = prod_node.root_bounds[0].var;
+    const std::string &px = prod_node.root_bounds[1].var;
+    const std::string &py = prod_node.root_bounds[2].var;
+
+    struct TileShape {
+        int tiles_n;
+        int tiles_m;
+        int warps;
+    };
+    const std::vector<TileShape> candidates = {
+        {4, 1, 4}, {4, 2, 4}, {2, 2, 4}, {2, 1, 4}, {2, 2, 2}, {2, 1, 2}};
+    int emitted = 0;
+    for (const TileShape &sh : candidates) {
+        if (emitted >= ctx.tuning.tactics.accumulator_blocking_max_gpu_shapes) {
+            break;
+        }
+        const int block_c = tn * sh.tiles_n * sh.warps;
+        const int block_x = tm * sh.tiles_m;
+        if (block_c > ext_c || (ext_c % block_c) != 0 || block_x > ext_x) {
+            continue;
+        }
+        if (block_c < warp || (block_c % warp) != 0) {
+            continue;
+        }
+        const int cw = block_c / warp;
+        if (cw < sh.warps && ((sh.warps % cw) != 0 || (block_x % (sh.warps / cw)) != 0)) {
+            continue;
+        }
+        if (cw > sh.warps && (cw % sh.warps) != 0) {
+            continue;
+        }
+        const uint64_t bridge_bytes =
+            static_cast<uint64_t>(block_c) * static_cast<uint64_t>(block_x) *
+            static_cast<uint64_t>((std::max)(1, prod_node.bytes_per_point));
+        if (bridge_bytes == 0 || bridge_bytes > shared_budget) {
+            continue;
+        }
+        std::vector<int64_t> pad_box;
+        uint64_t pad_bytes = 0;
+        if (pad_node != nullptr) {
+            const uint64_t max_shared_bytes =
+                hw.gpu.threadgroup_memory_bytes > 0 ?
+                    static_cast<uint64_t>(hw.gpu.threadgroup_memory_bytes) :
+                    shared_budget;
+            const std::vector<int64_t> prod_box = {
+                static_cast<int64_t>(block_c), static_cast<int64_t>(block_x), 1};
+            pad_box = compute_exact_producer_box_extents(ctx.dag, *pad_node, prod_node, prod_box);
+            pad_bytes = compute_box_bytes(*pad_node, pad_box);
+            if (pad_box.size() != 3 || pad_bytes == 0 ||
+                pad_bytes + bridge_bytes > max_shared_bytes || pad_box[0] < warp) {
+                continue;
+            }
+        }
+
+        ScheduleTree cand = base_tree;
+        std::set<std::string> mutated = {prod_node.name, epi_node->name};
+        for (int hop_idx : epilogue_hops) {
+            if (place_inline(cand, ctx.dag, hop_idx)) {
+                mutated.insert(ctx.dag.nodes[static_cast<size_t>(hop_idx)].name);
+            }
+        }
+
+        StageScheduleSpec ost;
+        ost.stage_index = 0;
+        ost.splits.push_back({oc, "pg_bx", "pg_xi", block_c, TailStrategy::ShiftInwards, false});
+        ost.splits.push_back({"pg_xi", "pg_xw", "pg_lane", warp, TailStrategy::ShiftInwards, false});
+        ost.splits.push_back({ox, "pg_by", "pg_yi", block_x, TailStrategy::ShiftInwards, false});
+        if (cw == sh.warps) {
+            ost.reorder_vars = {"pg_yi", "pg_lane", "pg_xw", "pg_bx", "pg_by", oy};
+            ost.bindings.push_back({"pg_lane", LoopAnnotation::GPULane, false});
+            if (sh.warps > 1) {
+                ost.bindings.push_back({"pg_xw", LoopAnnotation::GPUThread, false});
+            }
+        } else if (cw > sh.warps) {
+            ost.splits.push_back({"pg_xw", "pg_xrem", "pg_xw2", sh.warps,
+                                  TailStrategy::ShiftInwards, false});
+            ost.reorder_vars = {"pg_yi", "pg_xrem", "pg_lane", "pg_xw2", "pg_bx", "pg_by", oy};
+            ost.bindings.push_back({"pg_lane", LoopAnnotation::GPULane, false});
+            if (sh.warps > 1) {
+                ost.bindings.push_back({"pg_xw2", LoopAnnotation::GPUThread, false});
+            }
+        } else {
+            const int yw = sh.warps / cw;
+            ost.splits.push_back({"pg_yi", "pg_yrem", "pg_yw", yw,
+                                  TailStrategy::ShiftInwards, false});
+            if (cw > 1) {
+                ost.reorder_vars = {"pg_yrem", "pg_lane", "pg_xw", "pg_yw", "pg_bx", "pg_by", oy};
+                ost.bindings.push_back({"pg_lane", LoopAnnotation::GPULane, false});
+                ost.bindings.push_back({"pg_xw", LoopAnnotation::GPUThread, false});
+            } else {
+                ost.reorder_vars = {"pg_yrem", "pg_xw", "pg_lane", "pg_yw", "pg_bx", "pg_by", oy};
+                ost.bindings.push_back({"pg_lane", LoopAnnotation::GPULane, false});
+            }
+            ost.bindings.push_back({"pg_yw", LoopAnnotation::GPUThread, false});
+        }
+        ost.bindings.push_back({"pg_bx", LoopAnnotation::GPUBlock, false});
+        ost.bindings.push_back({"pg_by", LoopAnnotation::GPUBlock, false});
+        ost.bindings.push_back({oy, LoopAnnotation::GPUBlock, false});
+
+        if (!set_stage_loops(cand, ctx.dag, epi_node->topo_index, std::move(ost)) ||
+            !place_root(cand, ctx.dag, ctx.trace, ctx.target, hw, ctx.tuning.grammar,
+                        prod_node.topo_index)) {
+            continue;
+        }
+        auto [pst0, pst1] = synthesize_mma_stages(
+            pc, px, upd_sa.rvars[0].var, tn, tm, tk, {py}, extra_rvars, /*unroll_subtiles=*/false);
+        if (!set_stage_loops(cand, ctx.dag, prod_node.topo_index, std::move(pst0)) ||
+            !set_stage_loops(cand, ctx.dag, prod_node.topo_index, std::move(pst1))) {
+            continue;
+        }
+        FuncScheduleSpec *es = cand.find_func(epi_node->name);
+        FuncScheduleSpec *ps = cand.find_func(prod_node.name);
+        if (!es || !ps) {
+            continue;
+        }
+        es->never_partition_all = true;
+        es->tile_x = warp;
+        es->tile_y = sh.warps;
+        ps->never_partition_all = true;
+        ps->bound_extents.clear();
+        ps->stagings.clear();
+        StagingSpec sw;
+        sw.kind = StagingKind::SelfWrapRoot;
+        sw.consumer_funcs = prod_node.consumers;
+        sw.anchor_func = epi_node->name;
+        sw.compute_at_var = "pg_bx";
+        sw.memory_type = MemoryType::Tile;
+        sw.bx = tn;
+        sw.by = tm;
+        sw.reg_unroll_x = sh.tiles_n;
+        sw.reg_unroll_y = sh.tiles_m;
+        sw.unroll_outer = sh.warps;
+        sw.est_bytes = bridge_bytes;
+        ps->stagings.push_back(std::move(sw));
+
+        if (pad_node != nullptr) {
+            for (const std::string &up_name : pad_node->producers) {
+                const FuncNode *up_n = ctx.dag.find_node(up_name);
+                if (up_n && up_n->subgraph_id == prod_node.subgraph_id &&
+                    up_n->consumers.size() == 1 && can_inline_func(*up_n) &&
+                    up_n->stages.size() == 1 &&
+                    up_n->stages[0].ops.total_alu_ops() <= ctx.tuning.tactics.gpu_inline_small_alu_ops) {
+                    if (place_inline(cand, ctx.dag, up_n->topo_index)) {
+                        mutated.insert(up_n->name);
+                    }
+                }
+            }
+            if (!place_compute_at(cand, ctx.dag, pad_node->topo_index, epi_node->name,
+                                  "pg_bx", MemoryType::GPUShared, /*hoist=*/false)) {
+                continue;
+            }
+            const std::string &pd0 = pad_node->root_bounds[0].var;
+            const std::string &pd1 = pad_node->root_bounds[1].var;
+            const std::string &pd2 = pad_node->root_bounds[2].var;
+            const int pvec = compute_gpu_vector_load_lanes(*pad_node, ctx.target, hw, pad_box[0], warp);
+            StageScheduleSpec pad_st;
+            pad_st.stage_index = 0;
+            if (pvec >= 2) {
+                pad_st.splits.push_back({pd0, "pg_po", "pg_pvec", warp * pvec,
+                                         TailStrategy::GuardWithIf, false});
+                pad_st.splits.push_back({"pg_pvec", "pg_pl", "pg_pv", pvec,
+                                         TailStrategy::ShiftInwards, false});
+            } else {
+                pad_st.splits.push_back({pd0, "pg_po", "pg_pl", warp,
+                                         TailStrategy::GuardWithIf, false});
+            }
+            if (sh.warps > 1) {
+                pad_st.splits.push_back({pd1, "pg_pyo", "pg_pw", sh.warps,
+                                         TailStrategy::GuardWithIf, false});
+                if (pvec >= 2) {
+                    pad_st.reorder_vars = {"pg_pv", pd2, "pg_po", "pg_pyo", "pg_pl", "pg_pw"};
+                    pad_st.bindings.push_back({"pg_pv", LoopAnnotation::Vectorize, false});
+                } else {
+                    pad_st.reorder_vars = {pd2, "pg_po", "pg_pyo", "pg_pl", "pg_pw"};
+                }
+                pad_st.bindings.push_back({"pg_pl", LoopAnnotation::GPULane, false});
+                pad_st.bindings.push_back({"pg_pw", LoopAnnotation::GPUThread, false});
+            } else {
+                if (pvec >= 2) {
+                    pad_st.reorder_vars = {"pg_pv", pd2, pd1, "pg_po", "pg_pl"};
+                    pad_st.bindings.push_back({"pg_pv", LoopAnnotation::Vectorize, false});
+                } else {
+                    pad_st.reorder_vars = {pd2, pd1, "pg_po", "pg_pl"};
+                }
+                pad_st.bindings.push_back({"pg_pl", LoopAnnotation::GPULane, false});
+            }
+            if (!set_stage_loops(cand, ctx.dag, pad_node->topo_index, std::move(pad_st))) {
+                continue;
+            }
+            if (FuncScheduleSpec *pads = cand.find_func(pad_node->name)) {
+                pads->never_partition_all = true;
+                pads->tile_x = warp;
+                pads->tile_y = sh.warps;
+                bind_sliced_extents(*pads, *pad_node, pad_box,
+                                    ctx.tuning.tactics.rvar_slice_max_bound_extent);
+            }
+            mutated.insert(pad_node->name);
+        }
+
+        add_synthesized_proposal(
+            out, std::string("TileReduction:") + unit.id, prod_node.name, std::move(cand),
+            epi_node->subgraph_id, std::move(mutated),
+            ctx.tuning.tactics.matrix_tile_priority,
+            "mapped 3D contraction onto " + unit.id + " (" + std::to_string(tm) + "x" +
+                std::to_string(tn) + "x" + std::to_string(tk) + ", " +
+                std::to_string(sh.tiles_n) + "x" + std::to_string(sh.tiles_m) + " tiles/warp, " +
+                std::to_string(sh.warps) + " warps) with fused GPUShared epilogue " + epi_node->name,
+            ScheduleLock::Placement | ScheduleLock::Storage | ScheduleLock::Stages |
+                ScheduleLock::SplitFactors);
+        ++emitted;
+    }
+}
+
 void propose_matrix_tile_move(const TacticContext &ctx,
                               const ScheduleTree &base_tree,
                               const FuncNode &prod_node,
                               const StageAnalysis &upd_sa,
                               const ComputeUnitSpec &unit,
                               std::vector<Proposal> &out) {
+    if (prod_node.root_bounds.size() == 3 && ctx.hw_model.caps.is_gpu) {
+        propose_nd_gpu_matrix_tile_move(ctx, base_tree, prod_node, upd_sa, unit, out);
+        return;
+    }
     const FuncNode *epilogue = find_mma_epilogue(ctx, base_tree, prod_node, unit);
     if (epilogue == nullptr) {
         return;
@@ -847,18 +1157,71 @@ void propose_cpu_coupled_rvar_cone(const TacticContext &ctx,
     }
 }
 
+// Walks forward from a contraction `node` through single-consumer pointwise pure intermediates
+// in the same subgraph (e.g. `conv -> norm -> scale -> [sum] -> relu`) to find the realized
+// `ComputeRoot` epilogue Func, recording intermediate hop indices to inline into the epilogue.
+const FuncNode *find_contraction_epilogue_root(const FuncGraphInfo &dag,
+                                               const ScheduleTree &base_tree,
+                                               const FuncNode &node,
+                                               int max_hops,
+                                               std::vector<int> *inlined_hops_out = nullptr) {
+    if (inlined_hops_out != nullptr) {
+        inlined_hops_out->clear();
+    }
+    const FuncNode *cur = &node;
+    for (int hop = 0; hop < (std::max)(1, max_hops); ++hop) {
+        if (cur->consumers.size() != 1 || !all_outgoing_edges_pointwise(dag, *cur)) {
+            return nullptr;
+        }
+        const FuncNode *next = dag.find_node(cur->consumers[0]);
+        if (!next || is_extern_func(*next) || next->stages.size() != 1 ||
+            next->subgraph_id != node.subgraph_id ||
+            next->root_bounds.size() != node.root_bounds.size()) {
+            return nullptr;
+        }
+        const FuncScheduleSpec *ns = base_tree.find_func(next->name);
+        if (!ns) {
+            return nullptr;
+        }
+        if (ns->placement == PlacementKind::ComputeRoot &&
+            (next->is_output || next->is_structural_cut || next->consumers.size() != 1 ||
+             !all_outgoing_edges_pointwise(dag, *next))) {
+            return ns->has_lock(ScheduleLock::Stages) ? nullptr : next;
+        }
+        if (!can_inline_func(*next) || ns->has_lock(ScheduleLock::Placement)) {
+            if (ns->placement == PlacementKind::ComputeRoot && !ns->has_lock(ScheduleLock::Stages)) {
+                return next;
+            }
+            return nullptr;
+        }
+        if (inlined_hops_out != nullptr) {
+            inlined_hops_out->push_back(next->topo_index);
+        }
+        cur = next;
+    }
+    return nullptr;
+}
+
 void propose_cpu_epilogue_coupled_blocking(const TacticContext &ctx,
                                            const ScheduleTree &base_tree,
                                            const FuncNode &node,
                                            const FuncNode &epi_node,
+                                           const std::vector<int> &epilogue_hops,
                                            const CpuMicroTileShape &mt,
                                            const CPUCandidateConfig &ccfg,
                                            const std::vector<std::string> &reuse_order,
+                                           const ComputeUnitSpec *streaming_unit,
                                            double prio,
                                            std::vector<Proposal> &out) {
     const HardwareProfile &hw = ctx.hw_model.raw_profile;
     const GrammarConfig &gtune = ctx.tuning.grammar;
     ScheduleTree epi_cand = base_tree;
+    std::set<std::string> epi_mutated = {node.name, epi_node.name};
+    for (int hop_idx : epilogue_hops) {
+        if (place_inline(epi_cand, ctx.dag, hop_idx)) {
+            epi_mutated.insert(ctx.dag.nodes[static_cast<size_t>(hop_idx)].name);
+        }
+    }
     FuncScheduleSpec *es = epi_cand.find_func(epi_node.name);
     FuncScheduleSpec *ps = epi_cand.find_func(node.name);
     if (!es || !ps) {
@@ -869,14 +1232,23 @@ void propose_cpu_epilogue_coupled_blocking(const TacticContext &ctx,
     apply_stage_schedules(*es, epi_node, ctx.trace, ctx.target, hw, ecfg,
                           GPUCandidateConfig{}, gtune);
     std::string xo_var;
+    std::string outer_stream_var;
     if (!es->stages.empty()) {
         const SimulatedStage esim = simulate_stage_loops(epi_node, ctx.trace, es->stages[0]);
         for (const SimulatedLoop &sl : esim.inner_to_outer) {
-            if (esim.valid && sl.annotation == LoopAnnotation::Serial &&
+            if (!esim.valid) {
+                break;
+            }
+            if (sl.annotation == LoopAnnotation::Parallel) {
+                break;
+            }
+            if (xo_var.empty() && sl.annotation == LoopAnnotation::Serial &&
                 (sl.var.find(kVecTileOuterPrefix) == 0 ||
                  sl.var.find(kChannelTileOuterPrefix) == 0)) {
                 xo_var = sl.var;
-                break;
+            }
+            if (sl.annotation == LoopAnnotation::Serial) {
+                outer_stream_var = sl.var;
             }
         }
     }
@@ -896,21 +1268,111 @@ void propose_cpu_epilogue_coupled_blocking(const TacticContext &ctx,
     if (!reuse_order.empty()) {
         set_storage_layout(epi_cand, node.topo_index, reuse_order, {}, 0);
     }
+    if (streaming_unit != nullptr && !outer_stream_var.empty()) {
+        set_loop_bindings(
+            epi_cand, epi_node.topo_index, 0, {},
+            {TargetDirective{TargetDirectiveKind::SMEStreaming, outer_stream_var,
+                             streaming_unit->vector_bits}});
+    }
     ps->lock_mask |= ScheduleLock::Placement | ScheduleLock::Stages |
                      ScheduleLock::SplitFactors | ScheduleLock::Storage;
     es->lock_mask |= ScheduleLock::Placement | ScheduleLock::Stages | ScheduleLock::SplitFactors;
+    const std::string tactic_tag =
+        streaming_unit != nullptr ?
+            (std::string("TileReduction:") + streaming_unit->id) :
+            std::string("TileReduction:AccumulatorBlocking");
     add_synthesized_proposal(
-        out, "TileReduction:AccumulatorBlocking", node.name, epi_cand,
-        epi_node.subgraph_id, {node.name, epi_node.name}, prio,
+        out, tactic_tag, node.name, epi_cand,
+        epi_node.subgraph_id, epi_mutated, prio,
         "fused " + std::to_string(mt.uc) + "x" + std::to_string(mt.ux) + "x" +
             std::to_string(mt.uy) + " register-blocked contraction into " +
-            epi_node.name + "." + xo_var,
+            epi_node.name + "." + xo_var +
+            (streaming_unit != nullptr ?
+                 (" (" + std::to_string(streaming_unit->vector_bits) + "-bit SME2 streaming)") :
+                 std::string{}),
         ScheduleLock::Placement | ScheduleLock::Stages |
             ScheduleLock::SplitFactors | ScheduleLock::Storage);
 
-    const FuncScheduleSpec ps_copy = *ps;
-    propose_cpu_coupled_rvar_cone(
-        ctx, std::move(epi_cand), node, epi_node, ps_copy, mt, ecfg, xo_var, pbox, prio, out);
+    if (streaming_unit == nullptr) {
+        // Pack strided N-D weight/filter tensors (e.g. `W(c, ky, kz, r.x)`) into a contiguous
+        // L1D/Stack panel via `W.in(conv)` at the outer parallel channel strip (`epi_node.par_var`)
+        // when the channel tile divides `ext_c` cleanly (preventing `RoundUp` over-reads) and the
+        // panel fits in L1D/Stack for reuse across all spatial micro-tiles.
+        const int nat_v = (std::max)(2, natural_vector_lanes(node, hw));
+        const int64_t tile_c = static_cast<int64_t>(mt.uc) * static_cast<int64_t>(nat_v);
+        const bool exact_c_div =
+            !node.root_bounds.empty() && tile_c > 0 && (node.root_bounds[0].extent_est % tile_c) == 0;
+        if (exact_c_div && ps != nullptr && !es->stages.empty() && ps->stages.size() >= 2) {
+            const uint64_t stack_cap = tier_budget_bytes(ctx, MemoryTierId::CPUStack);
+            std::string par_var;
+            const SimulatedStage es_sim = simulate_stage_loops(epi_node, ctx.trace, es->stages[0]);
+            if (es_sim.valid) {
+                for (const SimulatedLoop &sl : es_sim.inner_to_outer) {
+                    if (sl.annotation == LoopAnnotation::Parallel) {
+                        par_var = sl.var;
+                        break;
+                    }
+                }
+            }
+            for (const std::string &in_name : node.producers) {
+                const FuncNode *wn = ctx.dag.find_node(in_name);
+                if (!wn || !wn->is_wrapper || !wn->producers.empty() ||
+                    wn->root_bounds.size() < 3 || node.root_bounds.empty() ||
+                    wn->root_bounds[0].extent_est != node.root_bounds[0].extent_est) {
+                    continue;
+                }
+                bool read_s0 = false;
+                bool read_s1 = false;
+                for (const EdgeFootprint &ef : node.incoming_edges) {
+                    if (ef.producer_name == in_name) {
+                        read_s0 |= (ef.consumer_stage == 0);
+                        read_s1 |= (ef.consumer_stage == 1);
+                    }
+                }
+                if (!read_s1 || read_s0 || par_var.empty()) {
+                    continue;
+                }
+                const auto pfp = compute_loop_footprint(epi_node, ctx.trace, es->stages[0], par_var);
+                if (!pfp.has_value()) {
+                    break;
+                }
+                const std::vector<int64_t> nbox =
+                    compute_exact_producer_box_extents(ctx.dag, node, epi_node, pfp->pure_box);
+                const std::vector<int64_t> wbox =
+                    compute_exact_producer_box_extents(ctx.dag, *wn, node, nbox);
+                const uint64_t w_bytes = compute_box_bytes(*wn, wbox);
+                const int64_t spatial_pts =
+                    (nbox.size() >= 3 ? nbox[1] * nbox[2] : (nbox.size() >= 2 ? nbox[1] : 1));
+                const int64_t micro_pts = static_cast<int64_t>(mt.ux) * static_cast<int64_t>(mt.uy);
+                if (w_bytes > 0 && w_bytes <= stack_cap && spatial_pts > micro_pts) {
+                    ScheduleTree pack_cand = epi_cand;
+                    StagingSpec vn;
+                    vn.kind = StagingKind::WrapEdge;
+                    vn.consumer_funcs = {node.name};
+                    vn.anchor_func = epi_node.name;
+                    vn.compute_at_var = par_var;
+                    vn.memory_type = MemoryType::Stack;
+                    vn.vec_lanes = (std::max)(2, natural_vector_lanes(*wn, hw));
+                    vn.est_bytes = w_bytes;
+                    if (add_wrapper_in(pack_cand, ctx.dag, wn->topo_index, std::move(vn))) {
+                        std::set<std::string> pack_mut = epi_mutated;
+                        pack_mut.insert(wn->name);
+                        add_synthesized_proposal(
+                            out, "TileReduction:WeightPanelPack", node.name, std::move(pack_cand),
+                            epi_node.subgraph_id, std::move(pack_mut), prio,
+                            "packed " + wn->name + " into contiguous L1D panel at " +
+                                epi_node.name + "." + par_var + " (" + std::to_string(w_bytes) + " B)",
+                            ScheduleLock::Placement | ScheduleLock::Stages |
+                                ScheduleLock::SplitFactors | ScheduleLock::Storage);
+                    }
+                }
+                break;
+            }
+        }
+        const FuncScheduleSpec ps_copy = *ps;
+        propose_cpu_coupled_rvar_cone(
+            ctx, std::move(epi_cand), node, epi_node, ps_copy, mt, ecfg, xo_var, pbox, prio, out);
+    }
 }
 
 void propose_cpu_accumulator_blocking(const TacticContext &ctx,
@@ -930,10 +1392,12 @@ void propose_cpu_accumulator_blocking(const TacticContext &ctx,
     if ((node.preferred_reuse_lane_dim < 0 && !channel_first) || !gtune.enable_reuse_matrix_axis) {
         return;
     }
+    const int64_t ext_c = !node.root_bounds.empty() ? node.root_bounds[0].extent_est : 0;
     const int64_t ext_x = node.root_bounds.size() >= 2 ? node.root_bounds[1].extent_est : 0;
     const int64_t ext_y = node.root_bounds.size() >= 3 ? node.root_bounds[2].extent_est : 0;
     const auto shapes = synthesize_cpu_register_micro_tiles(
-        ctx.hw_model, gtune, ctx.tuning.tactics.accumulator_blocking_max_cpu_shapes, ext_x, ext_y);
+        ctx.hw_model, gtune, ctx.tuning.tactics.accumulator_blocking_max_cpu_shapes,
+        ext_x, ext_y, ext_c, nat_v);
     const std::vector<std::string> pargs = get_pure_storage_args(node);
     std::vector<std::string> reuse_order;
     if (node.preferred_reuse_lane_dim > 0 &&
@@ -946,17 +1410,9 @@ void propose_cpu_accumulator_blocking(const TacticContext &ctx,
         }
     }
 
-    const FuncNode *epi_node = nullptr;
-    if (node.consumers.size() == 1) {
-        const FuncNode *cn = ctx.dag.find_node(node.consumers[0]);
-        const FuncScheduleSpec *cs = cn ? base_tree.find_func(cn->name) : nullptr;
-        if (cn && cs && cs->placement == PlacementKind::ComputeRoot &&
-            !cs->has_lock(ScheduleLock::Stages) &&
-            cn->root_bounds.size() == node.root_bounds.size() &&
-            all_outgoing_edges_pointwise(ctx.dag, node)) {
-            epi_node = cn;
-        }
-    }
+    std::vector<int> epilogue_hops;
+    const FuncNode *epi_node = find_contraction_epilogue_root(
+        ctx.dag, base_tree, node, ctx.tuning.func_graph.max_contraction_epilogue_hops, &epilogue_hops);
 
     for (size_t mt_idx = 0; mt_idx < shapes.size(); ++mt_idx) {
         const CpuMicroTileShape &mt = shapes[mt_idx];
@@ -971,7 +1427,8 @@ void propose_cpu_accumulator_blocking(const TacticContext &ctx,
 
         if (epi_node != nullptr && !orig.has_lock(ScheduleLock::Placement)) {
             propose_cpu_epilogue_coupled_blocking(
-                ctx, base_tree, node, *epi_node, mt, ccfg, reuse_order, prio, out);
+                ctx, base_tree, node, *epi_node, epilogue_hops, mt, ccfg, reuse_order,
+                /*streaming_unit=*/nullptr, prio, out);
         }
         if (epi_node == nullptr || mt_idx == 0) {
             ScheduleTree cand = base_tree;
@@ -1047,7 +1504,8 @@ void propose_accumulator_blocking(const TacticContext &ctx,
     const int min_rvar = (std::max)(2, ctx.tuning.tactics.contraction_min_rvar_extent);
 
     for (const FuncNode &node : ctx.dag.nodes) {
-        if (is_extern_func(node) || node.stages.size() < 2 || node.root_bounds.size() < 2) {
+        if ((ctx.target_subgraph_id >= 0 && node.subgraph_id != ctx.target_subgraph_id) ||
+            is_extern_func(node) || node.stages.size() < 2 || node.root_bounds.size() < 2) {
             continue;
         }
         const FuncScheduleSpec *orig = base_tree.find_func(node.name);
@@ -1092,7 +1550,8 @@ void propose_rvar_chunking(const TacticContext &ctx,
     const double prio = ctx.tuning.tactics.local_rewrite_priority;
 
     for (const FuncNode &node : ctx.dag.nodes) {
-        if (is_extern_func(node) || node.stages.size() < 2) {
+        if ((ctx.target_subgraph_id >= 0 && node.subgraph_id != ctx.target_subgraph_id) ||
+            is_extern_func(node) || node.stages.size() < 2) {
             continue;
         }
         const FuncScheduleSpec *orig = base_tree.find_func(node.name);
@@ -1156,6 +1615,7 @@ bool try_emit_block_register_config(const TacticContext &ctx,
                                     const ScheduleTree &base_tree,
                                     const FuncNode &node,
                                     const FuncNode &cnode,
+                                    const std::vector<int> &epilogue_hops,
                                     const std::vector<std::string> &p_args,
                                     uint64_t thread_reg_cap,
                                     uint64_t shared_budget,
@@ -1170,6 +1630,12 @@ bool try_emit_block_register_config(const TacticContext &ctx,
     const HardwareProfile &hw = ctx.hw_model.raw_profile;
     const GrammarConfig &gtune = ctx.tuning.grammar;
     ScheduleTree cand = base_tree;
+    std::set<std::string> mutated = {node.name, cnode.name};
+    for (int hop_idx : epilogue_hops) {
+        if (place_inline(cand, ctx.dag, hop_idx)) {
+            mutated.insert(ctx.dag.nodes[static_cast<size_t>(hop_idx)].name);
+        }
+    }
     GPUCandidateConfig gcfg;
     gcfg.bx = bx;
     gcfg.by = by;
@@ -1201,9 +1667,21 @@ bool try_emit_block_register_config(const TacticContext &ctx,
         return false;
     }
     for (size_t d = 0; d < cnode.root_bounds.size(); ++d) {
-        if (pbox[d] > 1 && (!cnode.root_bounds[d].is_constant ||
+        const bool require_const = cnode.is_output;
+        if (pbox[d] > 1 && ((require_const && !cnode.root_bounds[d].is_constant) ||
+                            cnode.root_bounds[d].extent_est < pbox[d] ||
                             (cnode.root_bounds[d].extent_est % pbox[d]) != 0)) {
             return false;
+        }
+    }
+    // `cnode` extents are verified exact multiples of `pbox`; use `ShiftInwards` on `cs`'s
+    // pure spatial splits so Halide proves constant `MemoryType::Register` allocation bounds
+    // even when `cnode` is an internal subgraph cut without explicit buffer `.set_bounds()`.
+    if (!cs->stages.empty()) {
+        for (SplitDirective &sp : cs->stages[0].splits) {
+            if (!sp.is_rvar && sp.tail == TailStrategy::GuardWithIf) {
+                sp.tail = TailStrategy::ShiftInwards;
+            }
         }
     }
     const auto [eff_bx, eff_by] = extract_effective_gpu_threads(*cs, gcfg);
@@ -1235,7 +1713,45 @@ bool try_emit_block_register_config(const TacticContext &ctx,
     apply_stage_schedules(*ps, node, ctx.trace, ctx.target, hw, CPUCandidateConfig{},
                           eff_gcfg, gtune, &pbox);
 
-    std::set<std::string> mutated = {node.name, cnode.name};
+    // Emit both the zero-barrier direct-cache register accumulator (optimal on unified-memory
+    // GPUs where inner-K `threadgroup_barrier` overhead exceeds shared-memory reuse) and the
+    // cooperatively `GPUShared`-staged variant so `IsoSearch` selects the winner per layer.
+    {
+        ScheduleTree direct_cand = cand;
+        std::set<std::string> direct_mut = mutated;
+        for (const std::string &in_name : node.producers) {
+            const FuncNode *in_node = ctx.dag.find_node(in_name);
+            if (!in_node || in_node->subgraph_id != node.subgraph_id ||
+                in_node->consumers.size() != 1 || in_node->stages.size() != 1 ||
+                !can_inline_func(*in_node) ||
+                (!in_node->has_boundary_clamp_select &&
+                 in_node->stages[0].ops.total_alu_ops() > ctx.tuning.tactics.gpu_inline_small_alu_ops)) {
+                continue;
+            }
+            for (const std::string &up_name : in_node->producers) {
+                const FuncNode *up_n = ctx.dag.find_node(up_name);
+                if (up_n && up_n->subgraph_id == node.subgraph_id &&
+                    up_n->consumers.size() == 1 && can_inline_func(*up_n) &&
+                    up_n->stages.size() == 1 &&
+                    up_n->stages[0].ops.total_alu_ops() <= ctx.tuning.tactics.gpu_inline_small_alu_ops &&
+                    place_inline(direct_cand, ctx.dag, up_n->topo_index)) {
+                    direct_mut.insert(up_n->name);
+                }
+            }
+            if (place_inline(direct_cand, ctx.dag, in_node->topo_index)) {
+                direct_mut.insert(in_node->name);
+            }
+        }
+        add_synthesized_proposal(
+            out, "TileReduction:BlockRegisterDirect", node.name, std::move(direct_cand),
+            node.subgraph_id, std::move(direct_mut), prio,
+            "promoted GPU contraction accumulator to block-level MemoryType::Register (" +
+                std::to_string(eff_bx) + "x" + std::to_string(eff_by) + " threads, " +
+                std::to_string(cx) + "x" + std::to_string(cy) +
+                " register tile, direct cache loads)",
+            ScheduleLock::Placement | ScheduleLock::Storage | ScheduleLock::Stages);
+    }
+
     stage_gpu_contraction_operands_in_shared(
         ctx, cand, node, ps, pbox, eff_bx, eff_by, shared_budget, mutated);
 
@@ -1264,7 +1780,8 @@ void propose_block_register_accumulator(const TacticContext &ctx,
     const double prio = ctx.tuning.tactics.local_rewrite_priority;
 
     for (const FuncNode &node : ctx.dag.nodes) {
-        if (node.is_output || is_extern_func(node) || node.stages.size() < 2 ||
+        if ((ctx.target_subgraph_id >= 0 && node.subgraph_id != ctx.target_subgraph_id) ||
+            node.is_output || is_extern_func(node) || node.stages.size() < 2 ||
             node.consumers.size() != 1 || node.root_bounds.size() < 2) {
             continue;
         }
@@ -1278,12 +1795,11 @@ void propose_block_register_accumulator(const TacticContext &ctx,
             orig->has_lock(ScheduleLock::Stages)) {
             continue;
         }
-        const FuncNode *cnode = ctx.dag.find_node(node.consumers[0]);
-        const FuncScheduleSpec *cspec = cnode ? base_tree.find_func(cnode->name) : nullptr;
-        if (!cnode || !cspec || cspec->placement != PlacementKind::ComputeRoot ||
-            cspec->has_lock(ScheduleLock::Stages) ||
-            cnode->root_bounds.size() != node.root_bounds.size() ||
-            !cnode->root_bounds[0].is_constant || !cnode->root_bounds[1].is_constant) {
+        std::vector<int> epilogue_hops;
+        const FuncNode *cnode = find_contraction_epilogue_root(
+            ctx.dag, base_tree, node, ctx.tuning.func_graph.max_contraction_epilogue_hops, &epilogue_hops);
+        if (!cnode || (cnode->is_output &&
+                       (!cnode->root_bounds[0].is_constant || !cnode->root_bounds[1].is_constant))) {
             continue;
         }
         const std::vector<std::string> p_args = get_pure_storage_args(node);
@@ -1301,22 +1817,25 @@ void propose_block_register_accumulator(const TacticContext &ctx,
 
         if (node.root_bounds.size() >= 3 && node.preferred_reuse_lane_dim >= 0 &&
             gtune.enable_reuse_matrix_axis) {
-            try_emit_block_register_config(ctx, base_tree, node, *cnode, p_args, thread_reg_cap,
-                                           shared_budget, prio, warp, 8, 2, 2, true, 0, out);
-            try_emit_block_register_config(ctx, base_tree, node, *cnode, p_args, thread_reg_cap,
-                                           shared_budget, prio, warp, 8, 4, 2, true, 0, out);
-            try_emit_block_register_config(ctx, base_tree, node, *cnode, p_args, thread_reg_cap,
-                                           shared_budget, prio, warp, 4, 2, 2, true, 0, out);
+            try_emit_block_register_config(ctx, base_tree, node, *cnode, epilogue_hops, p_args,
+                                           thread_reg_cap, shared_budget, prio, warp, 8, 2, 2, true, 0, out);
+            try_emit_block_register_config(ctx, base_tree, node, *cnode, epilogue_hops, p_args,
+                                           thread_reg_cap, shared_budget, prio, warp, 8, 4, 2, true, 0, out);
+            try_emit_block_register_config(ctx, base_tree, node, *cnode, epilogue_hops, p_args,
+                                           thread_reg_cap, shared_budget, prio, warp, 4, 2, 2, true, 0, out);
+            try_emit_block_register_config(ctx, base_tree, node, *cnode, epilogue_hops, p_args,
+                                           thread_reg_cap, shared_budget, prio, warp, 4, 2, 1, true, 0, out);
         }
         const int bx = (std::min)(warp, 16);
         const int by = (std::max)(4, (std::min)(8, ctx.hw_model.caps.max_gpu_workgroup_threads / bx));
         const int base_rchunk = (std::max)(4, gtune.rvar_stage_chunk_size);
         for (const GpuRegisterTileShape &rt : shapes) {
-            try_emit_block_register_config(ctx, base_tree, node, *cnode, p_args, thread_reg_cap,
-                                           shared_budget, prio, bx, by, rt.cx, rt.cy, false, base_rchunk, out);
+            try_emit_block_register_config(ctx, base_tree, node, *cnode, epilogue_hops, p_args,
+                                           thread_reg_cap, shared_budget, prio, bx, by, rt.cx, rt.cy, false,
+                                           base_rchunk, out);
             if (rt.cx * rt.cy >= 16 && rt.cx * rt.cy <= 32) {
-                try_emit_block_register_config(ctx, base_tree, node, *cnode, p_args, thread_reg_cap,
-                                               shared_budget, prio, bx, by, rt.cx, rt.cy, false,
+                try_emit_block_register_config(ctx, base_tree, node, *cnode, epilogue_hops, p_args,
+                                               thread_reg_cap, shared_budget, prio, bx, by, rt.cx, rt.cy, false,
                                                base_rchunk * 2, out);
             }
         }
@@ -1338,7 +1857,8 @@ void make_tile_reduction_proposals(const TacticContext &ctx,
                                    const ScheduleTree &base_tree,
                                    std::vector<Proposal> &out) {
     for (const FuncNode &node : ctx.dag.nodes) {
-        if (is_extern_func(node)) {
+        if ((ctx.target_subgraph_id >= 0 && node.subgraph_id != ctx.target_subgraph_id) ||
+            is_extern_func(node)) {
             continue;
         }
         const FuncScheduleSpec *fspec = base_tree.find_func(node.name);
@@ -1355,7 +1875,8 @@ void make_tile_reduction_proposals(const TacticContext &ctx,
                     propose_sme_streaming_move(ctx, base_tree, node, sa, *unit, out);
                 } else if (unit->kind == ComputeUnitKind::MatrixTile &&
                            sa.stage_index == 1 && node.stages.size() == 2 &&
-                           sa.pure_dims.size() == 2 && sa.rvars.size() == 1) {
+                           ((sa.pure_dims.size() == 2 && sa.rvars.size() == 1) ||
+                            (ctx.hw_model.caps.is_gpu && sa.pure_dims.size() == 3 && !sa.rvars.empty()))) {
                     propose_matrix_tile_move(ctx, base_tree, node, sa, *unit, out);
                 }
             }

@@ -519,13 +519,21 @@ capabilities:
      (`FactorReduction`) into recursive first-class virtual stage specifications
      (`StagingSpec`) scheduled by the exact same placement, storage, and loop
      grammar—unlocking privatized L1 `Stack` / `GPUShared` `.rfactor()` and
-     `f.in()` histograms (`hist`, `bilateral_grid`, `bgu`) and multi-consumer
-     shared tile staging (`lens_blur`, `harris`, `nl_means`).
+     `f.in()` histograms (`hist`, `bilateral_grid`, `bgu`), multi-consumer
+     shared tile staging (`lens_blur`, `harris`, `nl_means`), N-D flattened
+     cooperative `GPUShared` loads (`w_args.size() >= 3` fused across all
+     block threads so narrow dim0/dim1 conv weights utilize 100% of threads),
+     and fused `SelfWrapRoot` (`MemoryType::Tile` → `GPUShared` bridge)
+     single-kernel cooperative matrix epilogues (`resnet_50`).
   2. **`Fusion` *(Rule-Based Structural Cuts)***: `solve_fusion_cuts` makes one
      reverse-topological pass of named cut rules over the DAG: semantic
      boundaries Halide requires (pipeline outputs, `extern` stages, global
      scatters, pure-dim-free recurrences), data-dependent gathers, multi-scale
-     pyramid boundaries, coarse upsample sources, tiny invariant tables, and a
+     pyramid boundaries, coarse upsample sources, tiny invariant tables,
+     contraction-epilogue cuts (`mark_contraction_epilogue_cuts`, splitting
+     deep multi-contraction graphs at pointwise epilogue sinks using
+     `FuncGraphConfig::{contraction_partition_min_stages, max_contraction_epilogue_hops}`
+     so 500+ Func neural networks partition cleanly per operator block), and a
      large-graph compile-budget cut, followed on GPU by capacity-driven
      splitting of oversized subgraphs (Dynamic Caching / Metal targets).
      `should_checkpoint_trapezoid_by_roofline` compares the recompute and tile
@@ -542,18 +550,29 @@ capabilities:
      intensity $\\prod_d b_d \\big/ \\sum_e |\\text{Proj}\_e(b)|$ across
      arbitrary $N$-D tensor subspaces (`(d, x, y, b)`), synthesizing multi-warp
      $8 \\times 8$ / 64-register GPU CTA contractions (`cuda_mat_mul`,
-     `conv_layer`, `depthwise_separable_conv`), channel-outer $4 \\times 5
-     \\times 1$ (20-register) ARM64 NEON contractions (`conv_layer` CPU),
-     `MemoryType::Tile` cooperative matrix / narrow dot-product bindings, $\\ge
-     64\\text{ B}$ / $128\\text{ B}$ cache-line transpose and `rfactor` strips
-     (`iir_blur`), and thread-private 4-channel `MemoryType::Register`
-     accumulators (`nl_means`).
+     `conv_layer`, `depthwise_separable_conv`, with exact odd-extent warp
+     divisors and both `GPUShared`-staged `BlockRegisterAccumulator` and
+     zero-barrier `BlockRegisterDirect` cache-load variants), channel-outer
+     NEON/AVX2 contractions with exact-divisor L1D weight-panel packing
+     (`WeightPanelPack`) and partial-wave parallel fusion (`conv_layer`,
+     `resnet_50` CPU), 2D and 3D `MemoryType::Tile` cooperative matrix bindings
+     (CUDA WMMA, x86 AMX, and Metal `simdgroup_matrix<float, 8, 8>` for both
+     `1x1` and `GPUShared`-padded `3x3` convolutions with fused `GPUShared`
+     epilogues), $\\ge 64\\text{ B}$ / $128\\text{ B}$ cache-line transpose and
+     `rfactor` strips (`iir_blur`), and thread-private 4-channel
+     `MemoryType::Register` accumulators (`nl_means`).
   4. **`IsoSearch` *(Subgraph Isomorphism Deduplication)***: Groups subgraphs
      that are isomorphic modulo extent (same op profiles, stage ranks, edge
-     footprints, and L1/L2/DRAM residency tier) so repeated structures (32
-     stencil stages, 8–10 pyramid octaves, ResNet blocks) are timed once per
-     class, then transfers the representative's winner to each peer by matching
-     normalized schedule traits (`transfer_isomorphic_winner_variant`).
+     footprints, spatial extents, and L1/L2/DRAM residency tier) so repeated
+     structures (32 stencil stages, 8–10 pyramid octaves, ResNet blocks) are
+     timed once per class in descending work order (up to
+     `SearchConfig::contraction_max_isolated_subgraphs`), with isolated GPU
+     subgraphs batching `SearchConfig::gpu_isolated_sync_batch` back-to-back
+     async launches per `device_sync()` so per-command-buffer sync latency does
+     not mask kernel compute differences (whole-pipeline timing always uses 1
+     for RunGen parity), then transfers the representative's winner to each
+     peer by matching normalized schedule traits
+     (`transfer_isomorphic_winner_variant`).
   5. **`GuardSynthesizer` *(Estimate-Driven Conjunctive `.specialize()` Fast
      Paths)***: Synthesizes one runtime-guarded conjunctive `.specialize(cond)`
      fast path from the estimates of parameters the algorithm uses structurally:
@@ -1537,15 +1556,27 @@ grouped by structural motif:
    of per-round paired speedups with their min–max band. Separate launches of
    the same binary differ by up to ~20% on some CPU apps (`iir_blur`), so
    single-launch comparisons cannot resolve changes of that size.
-2. **Baselines**: Every pipeline is compiled and timed in four configurations on
-   identical inputs and `Target` flags:
+2. **Baselines & Numerical Verification**: Every pipeline is compiled and timed
+   across available configurations on identical inputs and `Target` flags:
    - **Handwritten Reference**: Expert manual schedule in
      `apps/<app>/<app>_generator.cpp`.
    - **Heuristic Baseline**: `Mullapudi2016` / `Li2018`.
    - **Learned Baseline**: `Adams2019` (CPU) and `Anderson2021` (GPU) with
      `baseline.weights`.
+   - **External Framework Reference (`pytorch`)**: `scripts/bench_pytorch.py`
+     times NHWC (`channels_last`) PyTorch equivalents (`resnet_50`,
+     `conv_layer`, `depthwise_separable_conv`, `cuda_mat_mul`) in the same
+     interleaved ABBA rounds (`cpu`, `mps`, `cuda`).
    - **PGAS (`Halide::ProfileGuided`)**: Evaluated in both cold-cache and
      warm-cache modes.
+   - **End-to-End Numerical Verification (`--verify`, on by default)**:
+     `scripts/eval_apps.py` runs each built Halide binary once on identical
+     deterministic `mt19937_64` inputs (automatically falling back to bounded
+     signed zero-mean `.npy` inputs when `[0, 1]` uniform random weights
+     overflow `exp()` in deep networks like `resnet_50`), compares every `.npy`
+     output buffer element-wise against the `manual` (or CPU `verify_ref`)
+     reference, reports `Verify` in the scorecard, and fails on any mismatch or
+     non-finite value.
 3. **Recorded Telemetry**:
    - Steady-state minimum and median frame latency ($\\text{ms}$, across $\\ge
      10$ epochs of $\\ge 100;\\text{ms}$ each after warmup, with explicit

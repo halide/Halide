@@ -117,6 +117,14 @@ void adapt_gpu_shared_in_threads(const FuncNode &node,
                                  int &out_vec) {
     out_bx = (std::max)(2, host_bx);
     out_by = (std::max)(1, host_by);
+    // 3D+ tensors flatten all outer dimensions together with the vectorized dim0 strip across the
+    // full `(host_bx, host_by)` threadgroup, so `out_bx` does not shrink to `panel_ext0 / vec`
+    // and narrow dim0/dim1 panels (e.g. `1x1` conv weights `(co, 1, 1, ci)`) still utilize 100%
+    // of block threads with coalesced vector loads.
+    if (node.root_bounds.size() >= 3) {
+        out_vec = compute_gpu_vector_load_lanes(node, target, hw, panel_ext0, 1);
+        return;
+    }
     if (panel_ext0 >= 2 && panel_ext0 < out_bx) {
         out_bx = static_cast<int>(panel_ext0);
     }

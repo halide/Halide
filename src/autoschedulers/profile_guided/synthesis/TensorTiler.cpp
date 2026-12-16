@@ -90,18 +90,46 @@ TensorTilePlan solve_gpu_nd_contraction_plan(const FuncNode &node,
 
     int best_wy = 1, best_wz = 1, best_cx = plan.reg_s0, best_cy = plan.reg_s1;
     int best_score = -1;
-    for (int cand_wy : {1, 2, 4, 8}) {
-        for (int cand_wz : {1, 2, 4, 8}) {
+    auto build_reg_cands = [&](int req, int64_t ext) {
+        std::vector<int> cands = {req, 5, 4, 2, 1};
+        for (int d = max_rdim; d >= 2; --d) {
+            if (d <= acc_cap && (ext % d) == 0 &&
+                std::find(cands.begin(), cands.end(), d) == cands.end()) {
+                cands.push_back(d);
+            }
+        }
+        return cands;
+    };
+    const std::vector<int> cx_cands = build_reg_cands(plan.reg_s0, ext0);
+    const std::vector<int> cy_cands =
+        sp1 >= 0 ? build_reg_cands(plan.reg_s1, ext1) : std::vector<int>{1};
+    auto build_warp_cands = [&](int64_t ext) {
+        std::vector<int> cands = {1, 2, 4, 8};
+        if ((ext % 2) != 0) {
+            const int max_w = (std::max)(1, target_cta_threads / (std::max)(1, lane_thr));
+            for (int d = 3; d <= max_w; ++d) {
+                if ((ext % d) == 0 && std::find(cands.begin(), cands.end(), d) == cands.end()) {
+                    cands.push_back(d);
+                }
+            }
+        }
+        return cands;
+    };
+    const std::vector<int> wy_cands = build_warp_cands(ext0);
+    const std::vector<int> wz_cands = sp1 >= 0 ? build_warp_cands(ext1) : std::vector<int>{1};
+    const int req_area_cap = (std::min)(acc_cap, (std::max)(16, req_cx * req_cy * 2));
+    for (int cand_wy : wy_cands) {
+        for (int cand_wz : wz_cands) {
             if (sp1 < 0 && cand_wz > 1) continue;
             const int thr_prod = lane_thr * cand_wy * cand_wz;
             if (thr_prod < warp || thr_prod > target_cta_threads) continue;
-            for (int cand_cx : {plan.reg_s0, 5, 4, 2, 1}) {
+            for (int cand_cx : cx_cands) {
                 if (cand_cx == 5 && (ext0 % 5) != 0) continue;
-                if (cand_cx > max_rdim || cand_cx > acc_cap) continue;
-                for (int cand_cy : {plan.reg_s1, 5, 4, 2, 1}) {
+                if (cand_cx > max_rdim || cand_cx > req_area_cap) continue;
+                for (int cand_cy : cy_cands) {
                     if (sp1 < 0 && cand_cy > 1) continue;
                     if (cand_cy == 5 && (ext1 % 5) != 0) continue;
-                    if (cand_cy > max_rdim || cand_cx * cand_cy > acc_cap) continue;
+                    if (cand_cy > max_rdim || cand_cx * cand_cy > req_area_cap) continue;
                     const int cta0 = cand_wy * cand_cx;
                     const int cta1 = cand_wz * cand_cy;
                     if (ext0 < cta0 || (sp1 >= 0 && ext1 < cta1)) continue;
@@ -469,7 +497,6 @@ ChannelFirstRegisterTile choose_channel_first_register_tile(bool is_root,
     const int eff_max_x_dim = (acc_reg_cap >= 20 && cpu_cfg.unroll_y <= 1) ?
                                   (std::max)(gtune.max_register_tile_dim, 6) :
                                   gtune.max_register_tile_dim;
-    const int min_mult = is_root ? 2 : 1;
     int ux = 1;
     int uy = 1;
     if (!is_root && nested_box.size() >= 3) {
@@ -481,10 +508,14 @@ ChannelFirstRegisterTile choose_channel_first_register_tile(bool is_root,
                  static_cast<int>(d2_ext) :
                  1;
     } else {
-        ux = (d1_ext >= static_cast<int64_t>(cpu_cfg.unroll_x) * min_mult) ?
+        const int x_min_mult =
+            (is_root && (cpu_cfg.unroll_x <= 0 || (d1_ext % cpu_cfg.unroll_x) != 0)) ? 2 : 1;
+        const int y_min_mult =
+            (is_root && (cpu_cfg.unroll_y <= 0 || (d2_ext % cpu_cfg.unroll_y) != 0)) ? 2 : 1;
+        ux = (d1_ext >= static_cast<int64_t>(cpu_cfg.unroll_x) * x_min_mult) ?
                  clamp_int(cpu_cfg.unroll_x, 1, (std::min)(eff_max_x_dim, rem_regs)) :
                  1;
-        uy = (d2_ext >= static_cast<int64_t>(cpu_cfg.unroll_y) * min_mult) ?
+        uy = (d2_ext >= static_cast<int64_t>(cpu_cfg.unroll_y) * y_min_mult) ?
                  clamp_int(cpu_cfg.unroll_y, 1, (std::min)(gtune.max_register_tile_dim, (std::max)(1, rem_regs / ux))) :
                  1;
     }
@@ -511,13 +542,17 @@ bool apply_cpu_nd_channel_first_tiling(FuncScheduleSpec &spec,
             !node.stages.back().has_scatter_store) {
             return true;
         }
-        return node.is_output && !node.producers.empty();
+        return (node.is_output || node.is_structural_cut) && !node.producers.empty();
     }();
     if (!is_contraction_or_epilogue ||
         dims.pure_dims.size() < 3 || (cpu_cfg.unroll_x <= 1 && cpu_cfg.unroll_y <= 1)) {
         return false;
     }
-    const int natural_v = natural_vector_lanes(node, hw);
+    const int base_natural_v = natural_vector_lanes(node, hw);
+    const int natural_v =
+        (cpu_cfg.vec_width_mult > 1 && base_natural_v >= 2) ?
+            base_natural_v * clamp_int(cpu_cfg.vec_width_mult, 1, gtune.max_vector_multiple) :
+            base_natural_v;
     if (natural_v < 2) {
         return false;
     }
@@ -721,6 +756,14 @@ bool apply_cpu_nd_channel_first_tiling(FuncScheduleSpec &spec,
     if (is_root) {
         const int eff_threads = (std::max)(1, hw.core_topology.effective_threads());
         if (eff_threads > 1 && total_node_work_ops(node) >= gtune.min_parallel_work_ops) {
+            const int64_t do_tasks =
+                (d0_ext + static_cast<int64_t>(natural_v * ud) - 1) /
+                (std::max<int64_t>)(1, static_cast<int64_t>(natural_v * ud));
+            const int64_t par_target = static_cast<int64_t>(
+                std::ceil(gtune.parallel_deficit_core_mult * static_cast<double>(eff_threads)));
+            const bool wave_imbalanced =
+                (do_tasks < par_target) ||
+                ((do_tasks % eff_threads) != 0 && do_tasks < static_cast<int64_t>(eff_threads) * 4);
             if (!has_nonwrapper_rvar_prod && dims.pure_dims.size() >= 4 && st.reorder_vars.size() >= 3) {
                 const std::string v0 = st.reorder_vars[st.reorder_vars.size() - 3];
                 const std::string v1 = st.reorder_vars[st.reorder_vars.size() - 2];
@@ -730,7 +773,9 @@ bool apply_cpu_nd_channel_first_tiling(FuncScheduleSpec &spec,
                 st.fuses.push_back({v0, v1, par01});
                 st.fuses.push_back({par01, v2, par_v});
                 st.bindings.push_back({par_v, LoopAnnotation::Parallel, false});
-            } else if (dims.pure_dims.size() >= 4) {
+            } else if ((dims.pure_dims.size() >= 4 ||
+                        (dims.pure_dims.size() == 3 && wave_imbalanced)) &&
+                       st.reorder_vars.size() >= 2) {
                 const std::string &v_in = st.reorder_vars[st.reorder_vars.size() - 2];
                 const std::string &v_out = st.reorder_vars.back();
                 std::string par_v = make_unique_var("pg_par", used_vars);
@@ -753,7 +798,9 @@ std::vector<CpuMicroTileShape> synthesize_cpu_register_micro_tiles(const Hardwar
                                                                    const GrammarConfig &gtune,
                                                                    int max_results,
                                                                    int64_t ext_x,
-                                                                   int64_t ext_y) {
+                                                                   int64_t ext_y,
+                                                                   int64_t ext_c,
+                                                                   int vec_lanes) {
     int num_regs = (std::max)(8, hw_model.raw_profile.simd.num_vector_registers);
     for (const ComputeUnitSpec &u : hw_model.caps.compute_units) {
         if (u.kind == ComputeUnitKind::NativeSIMD && u.register_count > 0) {
@@ -768,9 +815,27 @@ std::vector<CpuMicroTileShape> synthesize_cpu_register_micro_tiles(const Hardwar
         CpuMicroTileShape shape;
         double score = 0.0;
     };
+    const int max_ux = clamp_int(gtune.max_register_tile_dim, 2, 8);
     std::vector<Scored> all;
     for (int uc = 1; uc <= 4; ++uc) {
-        for (int ux = 2; ux <= 6; ++ux) {
+        if (ext_c > 0 && vec_lanes > 0 && static_cast<int64_t>(uc) * vec_lanes > ext_c) {
+            continue;
+        }
+        const int64_t c_tile = (vec_lanes > 0) ? (static_cast<int64_t>(uc) * vec_lanes) : 0;
+        double eff_c =
+            (ext_c > 0 && c_tile > 0) ?
+                static_cast<double>(ext_c) /
+                    static_cast<double>(((ext_c + c_tile - 1) / c_tile) * c_tile) :
+                1.0;
+        // Non-dividing channel tiles force `GuardWithIf` predicates inside the innermost FMA loop;
+        // penalize them so power-of-two channel widths prefer exact SIMD tile multiples.
+        if (ext_c > 0 && c_tile > 0 && (ext_c % c_tile) != 0) {
+            eff_c *= gtune.non_divisible_channel_penalty;
+        }
+        for (int ux = 2; ux <= max_ux; ++ux) {
+            if (ux > 6 && (ext_x <= 0 || (ext_x % ux) != 0)) {
+                continue;
+            }
             for (int uy = 1; uy <= 3; ++uy) {
                 const int acc = uc * ux * uy;
                 // Reserve `uc` registers for broadcast/filter vectors plus 2 scratch registers.
@@ -781,7 +846,7 @@ std::vector<CpuMicroTileShape> synthesize_cpu_register_micro_tiles(const Hardwar
                     continue;
                 }
                 // Outer-product register arithmetic intensity: FMA updates per operand load,
-                // weighted by exact spatial tile-overlap efficiency (`ext / ceil_mult(ext, u)`).
+                // weighted by exact channel and spatial tile-overlap efficiency.
                 const double ai = static_cast<double>(acc) / static_cast<double>(uc + ux * uy);
                 const double util = static_cast<double>(acc) / static_cast<double>(acc_cap);
                 const double eff_x =
@@ -794,7 +859,8 @@ std::vector<CpuMicroTileShape> synthesize_cpu_register_micro_tiles(const Hardwar
                         static_cast<double>(ext_y) /
                             static_cast<double>(((ext_y + uy - 1) / uy) * uy) :
                         1.0;
-                const double score = (ai + 0.18 * util + 0.02 * static_cast<double>(uc)) * eff_x * eff_y;
+                const double score =
+                    (ai + 0.18 * util + 0.02 * static_cast<double>(uc)) * eff_c * eff_x * eff_y;
                 all.push_back(Scored{{uc, ux, uy}, score});
             }
         }
@@ -852,19 +918,30 @@ std::vector<GpuRegisterTileShape> synthesize_gpu_register_tiles(int max_dim,
     return out;
 }
 
-std::pair<StageScheduleSpec, StageScheduleSpec> synthesize_mma_stages(const std::string &px,
-                                                                      const std::string &py,
-                                                                      const std::string &rk,
-                                                                      int tile_n,
-                                                                      int tile_m,
-                                                                      int tile_k) {
+std::pair<StageScheduleSpec, StageScheduleSpec> synthesize_mma_stages(
+    const std::string &px,
+    const std::string &py,
+    const std::string &rk,
+    int tile_n,
+    int tile_m,
+    int tile_k,
+    const std::vector<std::string> &extra_pure_dims,
+    const std::vector<std::string> &extra_rvars,
+    bool unroll_subtiles) {
     StageScheduleSpec pst0;
     pst0.stage_index = 0;
     pst0.splits.push_back({px, "pg_rxo", "pg_rxi", tile_n, TailStrategy::GuardWithIf, false});
     pst0.splits.push_back({py, "pg_ryo", "pg_ryi", tile_m, TailStrategy::GuardWithIf, false});
     pst0.reorder_vars = {"pg_rxi", "pg_ryi", "pg_rxo", "pg_ryo"};
+    for (const std::string &ed : extra_pure_dims) {
+        pst0.reorder_vars.push_back(ed);
+    }
     pst0.bindings = {{"pg_rxi", LoopAnnotation::Vectorize, false},
                      {"pg_ryi", LoopAnnotation::Vectorize, false}};
+    if (unroll_subtiles) {
+        pst0.bindings.push_back({"pg_rxo", LoopAnnotation::Unroll, false});
+        pst0.bindings.push_back({"pg_ryo", LoopAnnotation::Unroll, false});
+    }
 
     StageScheduleSpec pst1;
     pst1.stage_index = 1;
@@ -872,10 +949,20 @@ std::pair<StageScheduleSpec, StageScheduleSpec> synthesize_mma_stages(const std:
     pst1.splits.push_back({py, "pg_uyo", "pg_uryi", tile_m, TailStrategy::GuardWithIf, false});
     pst1.splits.push_back({rk, "pg_rro", "pg_rri", tile_k, TailStrategy::GuardWithIf, true});
     pst1.reorder_vars = {"pg_rri", "pg_urxi", "pg_uryi", "pg_uxo", "pg_uyo", "pg_rro"};
+    for (const std::string &er : extra_rvars) {
+        pst1.reorder_vars.push_back(er);
+    }
+    for (const std::string &ed : extra_pure_dims) {
+        pst1.reorder_vars.push_back(ed);
+    }
     pst1.use_atomic = true;
     pst1.bindings = {{"pg_rri", LoopAnnotation::Vectorize, true},
                      {"pg_urxi", LoopAnnotation::Vectorize, false},
                      {"pg_uryi", LoopAnnotation::Vectorize, false}};
+    if (unroll_subtiles) {
+        pst1.bindings.push_back({"pg_uxo", LoopAnnotation::Unroll, false});
+        pst1.bindings.push_back({"pg_uyo", LoopAnnotation::Unroll, false});
+    }
     return {std::move(pst0), std::move(pst1)};
 }
 
