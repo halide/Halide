@@ -425,8 +425,15 @@ class FindSimplifications : public IRVisitor {
     void visit(const Load *op) override {
         IRVisitor::visit(op);
         if (has_uncaptured_likely(op->predicate)) {
-            const int lanes = op->predicate.type().lanes();
-            new_simplification(op->predicate, op->predicate, const_true(lanes), remove_likelies(op->predicate));
+            // Different dimensions of a boundary predicate can depend on
+            // different loops. Partition each independent condition.
+            vector<Expr> parts;
+            split_into_ands(op->predicate, parts);
+            for (const Expr &part : parts) {
+                if (has_uncaptured_likely(part)) {
+                    new_simplification(part, part, const_true(part.type().lanes()), remove_likelies(part));
+                }
+            }
         }
     }
 
