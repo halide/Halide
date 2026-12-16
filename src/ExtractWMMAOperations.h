@@ -3,7 +3,8 @@
 
 /** \file
  * Defines the lowering pass that injects calls to the warp-level matrix
- * multiply-accumulate intrinsics that drive NVIDIA tensor cores.
+ * multiply-accumulate intrinsics that drive NVIDIA tensor cores and Metal
+ * simdgroup matrices.
  */
 
 #include "Expr.h"
@@ -16,8 +17,8 @@ struct Call;
 struct Store;
 
 /** Rewrite matrix multiplies that accumulate into Tile memory as
- * calls to the wmma intrinsics understood by the PTX backend, and wrap them in
- * a loop over the 32 lanes of a warp. */
+ * calls to the wmma intrinsics understood by the PTX and Metal backends, and
+ * wrap them in a loop over the 32 lanes of a warp or SIMD-group. */
 Stmt extract_wmma_operations(const Stmt &s);
 
 /** Whether a Call is one of the wmma intrinsics produced by the pass above. */

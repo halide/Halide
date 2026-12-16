@@ -8,6 +8,7 @@
 #include "CodeGen_Internal.h"
 #include "CodeGen_Metal_Dev.h"
 #include "Debug.h"
+#include "ExtractWMMAOperations.h"
 #include "IROperator.h"
 #include "Util.h"
 
@@ -126,6 +127,7 @@ protected:
         std::string get_memory_space(const std::string &);
 
         std::string shared_name;
+        Scope<> tile_allocations;
 
         const std::string simd_lane_id_name = "_simd_lane_id";
 
@@ -341,7 +343,33 @@ void CodeGen_Metal_Dev::CodeGen_Metal_C::visit(const Broadcast *op) {
 }
 
 void CodeGen_Metal_Dev::CodeGen_Metal_C::visit(const Call *op) {
-    if (op->is_intrinsic(Call::gpu_thread_barrier)) {
+    if (op->is_intrinsic(Call::wmma_mma)) {
+        string id_a = print_expr(op->args[5]);
+        string id_b = print_expr(op->args[6]);
+        string id_c = print_expr(op->args[7]);
+        string id_d = unique_name('_');
+        stream << get_indent() << "simdgroup_matrix<" << print_type(op->type.element_of()) << ", 8, 8> " << id_d << ";\n"
+               << get_indent() << "simdgroup_multiply_accumulate("
+               << id_d << ", " << id_a << ", " << id_b << ", " << id_c << ");\n";
+        id = id_d;
+    } else if (is_wmma_intrinsic(op)) {
+        // A load of a matrix from memory into a fragment.
+        MultiRamp mr;
+        const Load *matrix = is_load_of_multiramp(op->args[wmma_matrix_arg(op)],
+                                                  Scope<Expr>::empty_scope(), &mr);
+        WMMAMatrixLayout mem;
+        internal_assert(matrix && wmma_matrix_layout(mr, 8, 8, &mem));
+        string id_base = print_expr(mem.base);
+        string id_stride = print_expr(mem.stride);
+        string elem_t = print_type(op->type.element_of());
+        string id_frag = unique_name('_');
+        stream << get_indent() << "simdgroup_matrix<" << elem_t << ", 8, 8> " << id_frag << ";\n"
+               << get_indent() << "simdgroup_load(" << id_frag << ", ("
+               << get_memory_space(matrix->name) << " const " << elem_t << " *)"
+               << print_name(matrix->name) << " + " << id_base << ", " << id_stride
+               << ", ulong2(0, 0), " << (mem.row_major ? "false" : "true") << ");\n";
+        id = id_frag;
+    } else if (op->is_intrinsic(Call::gpu_thread_barrier)) {
         internal_assert(op->args.size() == 1) << "gpu_thread_barrier() intrinsic must specify memory fence type.\n";
 
         auto fence_type_ptr = as_const_int(op->args[0]);
@@ -430,6 +458,10 @@ string CodeGen_Metal_Dev::CodeGen_Metal_C::get_memory_space(const string &buf) {
 }
 
 void CodeGen_Metal_Dev::CodeGen_Metal_C::visit(const Load *op) {
+    if (tile_allocations.contains(op->name)) {
+        id = print_name(op->name);
+        return;
+    }
     user_assert(is_const_one(op->predicate)) << "Predicated load is not supported inside Metal kernel.\n";
     user_assert(op->type.lanes() <= 4) << "Vectorization by widths greater than 4 is not supported by Metal -- type is " << op->type << ".\n";
 
@@ -499,6 +531,38 @@ void CodeGen_Metal_Dev::CodeGen_Metal_C::visit(const Load *op) {
 }
 
 void CodeGen_Metal_Dev::CodeGen_Metal_C::visit(const Store *op) {
+    if (tile_allocations.contains(op->name)) {
+        if (is_const_zero(op->value)) {
+            stream << get_indent() << print_name(op->name)
+                   << " = make_filled_simdgroup_matrix<"
+                   << print_type(op->value.type().element_of()) << ", 8, 8>(0);\n";
+        } else {
+            string id_value = print_expr(op->value);
+            stream << get_indent() << print_name(op->name) << " = " << id_value << ";\n";
+        }
+        cache.clear();
+        return;
+    }
+
+    if (is_wmma_matrix_store(op)) {
+        Expr index;
+        const Call *to_matrix = peel_store_permutations(op, &index).as<Call>();
+        MultiRamp mr;
+        WMMAMatrixLayout mem;
+        internal_assert(to_matrix &&
+                        is_multiramp(index, Scope<Expr>::empty_scope(), &mr) &&
+                        wmma_matrix_layout(mr, 8, 8, &mem));
+        string id_frag = print_expr(to_matrix->args[3]);
+        string id_base = print_expr(mem.base);
+        string id_stride = print_expr(mem.stride);
+        stream << get_indent() << "simdgroup_store(" << id_frag << ", ("
+               << get_memory_space(op->name) << " " << print_type(op->value.type().element_of()) << " *)"
+               << print_name(op->name) << " + " << id_base << ", " << id_stride
+               << ", ulong2(0, 0), " << (mem.row_major ? "false" : "true") << ");\n";
+        cache.clear();
+        return;
+    }
+
     user_assert(is_const_one(op->predicate)) << "Predicated store is not supported inside Metal kernel.\n";
     user_assert(op->value.type().lanes() <= 4) << "Vectorization by widths greater than 4 is not supported by Metal -- type is " << op->value.type() << ".\n";
 
@@ -570,6 +634,13 @@ void CodeGen_Metal_Dev::CodeGen_Metal_C::visit(const Allocate *op) {
     if (is_gpu_shared(op->memory_type)) {
         // Already handled
         op->body.accept(this);
+    } else if (op->memory_type == MemoryType::Tile) {
+        open_scope();
+        stream << get_indent() << "simdgroup_matrix<" << print_type(op->type) << ", 8, 8> "
+               << print_name(op->name) << ";\n";
+        tile_allocations.push(op->name);
+        op->body.accept(this);
+        close_scope("tile alloc " + print_name(op->name));
     } else {
         open_scope();
 
@@ -612,6 +683,8 @@ void CodeGen_Metal_Dev::CodeGen_Metal_C::visit(const Allocate *op) {
 void CodeGen_Metal_Dev::CodeGen_Metal_C::visit(const Free *op) {
     if (op->name == shared_name) {
         return;
+    } else if (tile_allocations.contains(op->name)) {
+        tile_allocations.pop(op->name);
     } else {
         // Should have been freed internally
         internal_assert(allocations.contains(op->name));
