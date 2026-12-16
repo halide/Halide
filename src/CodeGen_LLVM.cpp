@@ -2388,6 +2388,29 @@ void CodeGen_LLVM::visit(const Load *op) {
         return;
     }
 
+    // Inside a compare-and-swap loop, any load from the buffer being updated
+    // must reuse the compared value rather than reloading from memory.
+    //
+    // A single-address CAS loop cannot atomically synchronize a load from one
+    // site with a store to a different site (two racing threads updating each
+    // other's targets could both load before either stores). Halide's
+    // scheduling model and earlier lowering passes only produce lock-free
+    // atomic updates when self-loads read the same site being stored. However,
+    // we cannot statically assert op->index == active_cas.index because
+    // lowering (for example, ClampUnsafeAccesses or conditional self-loads
+    // like select(idx == 0, f(0), f(idx))) can leave syntactically distinct
+    // index Exprs that agree whenever the loaded value is actually used.
+    // Assert that the indices are not provably distinct as a sanity check,
+    // then use active_cas.cmp directly.
+    if (active_cas.cmp && op->name == active_cas.buffer) {
+        internal_assert(op->type.is_scalar());
+        internal_assert(active_cas.cmp->getType() == llvm_type_of(op->type));
+        internal_assert(op->index.type() == active_cas.index.type());
+        internal_assert(!is_const_zero(simplify(op->index == active_cas.index)));
+        value = active_cas.cmp;
+        return;
+    }
+
     // There are several cases. Different architectures may wish to override some.
     if (op->type.is_scalar()) {
         // Scalar loads
@@ -2471,6 +2494,7 @@ void CodeGen_LLVM::visit(const Load *op) {
 }
 
 void CodeGen_LLVM::visit(const Ramp *op) {
+    internal_assert(op->base.type().is_scalar()) << "Nested vector reached codegen: " << Expr(op) << "\n";
     if (is_const(op->stride) && !is_const(op->base)) {
         // If the stride is const and the base is not (e.g. ramp(x, 1,
         // 4)), we can lift out the stride and broadcast the base so
@@ -2518,6 +2542,7 @@ llvm::Value *CodeGen_LLVM::create_broadcast(llvm::Value *v, int lanes) {
 }
 
 void CodeGen_LLVM::visit(const Broadcast *op) {
+    internal_assert(op->value.type().is_scalar()) << "Nested vector reached codegen: " << Expr(op) << "\n";
     Value *v = codegen(op->value);
     value = create_broadcast(v, op->lanes);
 }
@@ -2823,12 +2848,11 @@ void CodeGen_LLVM::codegen_predicated_store(const Store *op) {
             alignment *= 2;
         }
 
-        // If it is an external buffer, then we cannot assume that the host pointer
+        // If it is an external buffer, then we cannot assume that its pointer
         // is aligned to at least the native vector width. However, we may be able to do
         // better than just assuming that it is unaligned.
         if (op->param.defined()) {
-            int host_alignment = op->param.host_alignment();
-            alignment = gcd(alignment, host_alignment);
+            alignment = gcd(alignment, external_buffer_alignment(op->param));
         }
 
         // For dense vector stores wider than the native vector
@@ -2931,6 +2955,10 @@ void CodeGen_LLVM::codegen_predicated_store(const Store *op) {
     }
 }
 
+int CodeGen_LLVM::external_buffer_alignment(const Parameter &p) const {
+    return p.host_alignment();
+}
+
 llvm::Value *CodeGen_LLVM::codegen_vector_load(const Type &type, const std::string &name, const Expr &base,
                                                const Buffer<> &image, const Parameter &param, const ModulusRemainder &alignment,
                                                bool is_streaming, llvm::Value *vpred, bool slice_to_native, llvm::Value *stride) {
@@ -2955,12 +2983,11 @@ llvm::Value *CodeGen_LLVM::codegen_vector_load(const Type &type, const std::stri
         align_bytes *= 2;
     }
 
-    // If it is an external buffer, then we cannot assume that the host pointer
+    // If it is an external buffer, then we cannot assume that its pointer
     // is aligned to at least native vector width. However, we may be able to do
     // better than just assuming that it is unaligned.
     if (param.defined()) {
-        int host_alignment = param.host_alignment();
-        align_bytes = gcd(align_bytes, host_alignment);
+        align_bytes = gcd(align_bytes, external_buffer_alignment(param));
     } else if (get_target().has_feature(Target::JIT) && image.defined()) {
         // If we're JITting, use the actual pointer value to determine alignment for embedded buffers.
         align_bytes = gcd(align_bytes, (int)(((uintptr_t)image.data()) & std::numeric_limits<int>::max()));
@@ -3153,6 +3180,11 @@ void CodeGen_LLVM::codegen_atomic_rmw(const Store *op) {
         //   %success = extractvalue %val_success, 1
         //   br %success, label %casloop.end, label %casloop.start
         // casloop.end:
+        //
+        // %val must be computed from %cmp, not from a fresh load of the
+        // location: the cmpxchg only checks that the memory still holds %cmp.
+        // Setting active_cas makes visit(const Load *) substitute %cmp for
+        // loads of op->name.
         Value *vec_index = nullptr;
         if (!value_type.is_scalar()) {
             // Precompute index for vector store.
@@ -3161,15 +3193,20 @@ void CodeGen_LLVM::codegen_atomic_rmw(const Store *op) {
         // Scalarize vector store.
         for (int lane_id = 0; lane_id < value_type.lanes(); lane_id++) {
             LLVMContext &ctx = builder->getContext();
-            BasicBlock *bb = builder->GetInsertBlock();
-            llvm::Function *f = bb->getParent();
+            llvm::Function *f = builder->GetInsertBlock()->getParent();
             BasicBlock *loop_bb =
                 BasicBlock::Create(ctx, "casloop.start", f);
             // Load the old value for compare and swap test.
             Value *ptr = nullptr;
+            Expr lane_index;
+            Expr lane_value;
             if (value_type.is_scalar()) {
+                lane_index = op->index;
+                lane_value = op->value;
                 ptr = codegen_buffer_pointer(op->name, value_type, op->index);
             } else {
+                lane_index = extract_lane(op->index, lane_id);
+                lane_value = extract_lane(op->value, lane_id);
                 Value *idx = builder->CreateExtractElement(vec_index, ConstantInt::get(i32_t, lane_id));
                 ptr = codegen_buffer_pointer(op->name, value_type.element_of(), idx);
             }
@@ -3178,18 +3215,18 @@ void CodeGen_LLVM::codegen_atomic_rmw(const Store *op) {
             orig->setOrdering(AtomicOrdering::Monotonic);
             add_tbaa_metadata(orig, op->name, op->index);
             // Explicit fall through from the current block to the cas loop body.
+            BasicBlock *entry_bb = builder->GetInsertBlock();
             builder->CreateBr(loop_bb);
 
             // CAS loop body:
             builder->SetInsertPoint(loop_bb);
             PHINode *cmp = builder->CreatePHI(load_type, 2, "loaded");
             Value *cmp_val = cmp;
-            cmp->addIncoming(orig, bb);
+            cmp->addIncoming(orig, entry_bb);
             Value *val = nullptr;
-            if (value_type.is_scalar()) {
-                val = codegen(op->value);
-            } else {
-                val = codegen(extract_lane(op->value, lane_id));
+            {
+                ScopedValue<ActiveCAS> old_cas(active_cas, {op->name, lane_index, cmp});
+                val = codegen(lane_value);
             }
             llvm::Type *val_type = val->getType();
             bool need_bit_cast = val_type->isFloatingPointTy();
@@ -3205,7 +3242,7 @@ void CodeGen_LLVM::codegen_atomic_rmw(const Store *op) {
             if (need_bit_cast) {
                 val_loaded = builder->CreateBitCast(val_loaded, val_type);
             }
-            cmp->addIncoming(val_loaded, loop_bb);
+            cmp->addIncoming(val_loaded, builder->GetInsertBlock());
             BasicBlock *exit_bb =
                 BasicBlock::Create(ctx, "casloop.end", f);
             builder->CreateCondBr(success, exit_bb, loop_bb);
@@ -4511,12 +4548,11 @@ void CodeGen_LLVM::visit(const Store *op) {
                 alignment *= 2;
             }
 
-            // If it is an external buffer, then we cannot assume that the host pointer
+            // If it is an external buffer, then we cannot assume that its pointer
             // is aligned to at least the native vector width. However, we may be able to do
             // better than just assuming that it is unaligned.
             if (op->param.defined()) {
-                int host_alignment = op->param.host_alignment();
-                alignment = gcd(alignment, host_alignment);
+                alignment = gcd(alignment, external_buffer_alignment(op->param));
             }
 
             // For dense vector stores wider than the native vector

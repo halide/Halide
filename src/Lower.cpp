@@ -62,6 +62,7 @@
 #include "RemoveDeadAllocations.h"
 #include "RemoveExternLoops.h"
 #include "RemoveUndef.h"
+#include "RotateRegisters.h"
 #include "ScheduleFunctions.h"
 #include "SelectGPUAPI.h"
 #include "Simplify.h"
@@ -413,6 +414,10 @@ void lower_impl(const vector<Function> &output_funcs,
     s = simplify(s);
     log("Lowering after partitioning loops:", s);
 
+    debug(1) << "Rotating folded allocations in registers...\n";
+    s = rotate_registers(s);
+    log("Lowering after rotating folded allocations in registers:", s);
+
     debug(1) << "Staging strided loads...\n";
     s = stage_strided_loads(s, t);
     log("Lowering after staging strided loads:", s);
@@ -492,6 +497,9 @@ void lower_impl(const vector<Function> &output_funcs,
     // divisions into shifts, which the simplifier reverses.
     s = simplify(s);
     log("Lowering after finding intrinsics (simplify):", s);
+    // The simplifier may have reintroduced nested vectors.
+    s = flatten_nested_ramps(s);
+    log("Lowering after finding intrinsics (flatten_nested_ramps):", s);
     s = find_intrinsics(s);
     log("Lowering after finding intrinsics:", s);
 

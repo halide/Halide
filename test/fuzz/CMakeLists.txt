@@ -14,6 +14,7 @@ tests(
         in_clone.cpp
         lossless_cast.cpp
         simplify.cpp
+        sliding_window.cpp
         solve.cpp
         thread_pool.cpp
         widening_lerp.cpp

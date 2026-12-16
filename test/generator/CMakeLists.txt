@@ -1,3 +1,18 @@
+cmake_minimum_required(VERSION 3.28)
+project(Halide_generator_tests)
+
+# These tests can also be built as a standalone project against an installed
+# Halide, which is how they are cross-compiled (see "Cross compiling" in
+# doc/HalideCMakePackage.md).
+if (PROJECT_IS_TOP_LEVEL)
+    enable_testing()
+    find_package(Halide REQUIRED)
+    cmake_path(SET Halide_SOURCE_DIR NORMALIZE "${CMAKE_CURRENT_SOURCE_DIR}/../..")
+    list(APPEND CMAKE_MODULE_PATH "${Halide_SOURCE_DIR}/cmake")
+    include(HalideTestHelpers)
+    option(WITH_AUTOSCHEDULERS "Build tests that use the Halide autoschedulers" ON)
+endif ()
+
 ##
 # Convenience methods for defining test cases in this directory.
 ##
@@ -890,7 +905,7 @@ _add_halide_aot_tests(string_param)
 add_halide_generator(stubtest.generator SOURCES stubtest_generator.cpp)
 add_halide_stub(stubtest.stub FROM stubtest.generator GENERATOR stubtest)
 
-if (NOT ${_USING_WASM})
+if (NOT ${_USING_WASM} AND TARGET Halide::Halide)
     add_executable(generator_jit_stubtest stubtest_jittest.cpp stubtest_generator.cpp)
     target_link_libraries(generator_jit_stubtest PRIVATE Halide::Test stubtest.stub)
     add_halide_test(generator_jit_stubtest GROUPS generator)
@@ -942,14 +957,14 @@ _add_halide_aot_tests(
 
 # configure_jittest.cpp
 # (configure.stub was already created FROM configure.generator, above, for stubuser)
-if (NOT ${_USING_WASM})
+if (NOT ${_USING_WASM} AND TARGET Halide::Halide)
     add_executable(generator_jit_configure configure_jittest.cpp configure_generator.cpp)
     target_link_libraries(generator_jit_configure PRIVATE Halide::Test configure.stub)
     add_halide_test(generator_jit_configure GROUPS generator)
 endif ()
 
 # example_jittest.cpp
-if (NOT ${_USING_WASM})
+if (NOT ${_USING_WASM} AND TARGET Halide::Halide)
     add_halide_stub(example.stub FROM example.generator GENERATOR example)
     add_executable(generator_jit_example example_jittest.cpp example_generator.cpp)
     target_link_libraries(generator_jit_example PRIVATE Halide::Test example.stub)

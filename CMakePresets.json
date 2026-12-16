@@ -47,13 +47,6 @@
       }
     },
     {
-      "name": "ci-linux-arm-32",
-      "inherits": "ci",
-      "cacheVariables": {
-        "WITH_PYTHON_BINDINGS": "NO"
-      }
-    },
-    {
       "name": "ci-macos-arm-64",
       "inherits": "ci"
     },

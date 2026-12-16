@@ -1036,7 +1036,11 @@ WEAK int halide_metal_run(void *user_context,
         debug(user_context) << "Total args size is " << (uint64_t)total_args_size << " and with padding, size is " << (uint64_t)padded_args_size << "\n";
         halide_debug_assert(user_context, padded_args_size >= total_args_size);
 
-        if (padded_args_size < 4096 && metal_api_supports_set_bytes) {
+        // The fill below and the dispatch after it must agree on which buffer
+        // holds the arguments, so decide once.
+        const bool use_small_args_buffer = padded_args_size < sizeof(small_args_buffer) &&
+                                           metal_api_supports_set_bytes;
+        if (use_small_args_buffer) {
             args_ptr = (char *)small_args_buffer;
         } else {
             args_buffer = new_buffer(metal_context.device, padded_args_size);
@@ -1057,7 +1061,7 @@ WEAK int halide_metal_run(void *user_context,
             }
         }
         halide_debug_assert(user_context, offset == total_args_size);
-        if (total_args_size < 4096 && metal_api_supports_set_bytes) {
+        if (use_small_args_buffer) {
             set_input_buffer_from_bytes(encoder, small_args_buffer,
                                         padded_args_size, buffer_index);
         } else {
@@ -1396,7 +1400,9 @@ WEAK halide_device_interface_impl_t metal_device_interface_impl = {
     halide_metal_device_slice,
     halide_metal_device_release_crop,
     halide_metal_wrap_buffer,
-    halide_metal_detach_buffer};
+    halide_metal_detach_buffer,
+    nullptr,
+};
 
 WEAK halide_device_interface_t metal_device_interface = {
     halide_device_malloc,

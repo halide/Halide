@@ -301,6 +301,33 @@ int main(int argc, char **argv) {
         });
     }
 
+    // Nested asynchronous tasks inside a parallel loop with a
+    // GuardWithIf tail, so the two branches of the loop body need
+    // different numbers of threads.
+    {
+        Func f0, f1, f2, f3;
+        Var x, y, xo, xi;
+
+        f0(x, y) = x + y;
+        f1(x, y) = f0(x - 1, y - 1) + f0(x + 1, y);
+        f2(x, y) = f1(x + 1, y - 1);
+        f3(x, y) = f2(x + 1, y - 1);
+
+        f3.split(x, xo, xi, 2, TailStrategy::GuardWithIf).parallel(xo);
+        f2.compute_at(f3, xo).async();
+        f1.compute_at(f2, x).store_at(f2, y).async();
+
+        Buffer<int> out = f3.realize({5, 4});
+        out.for_each_element([&](int x, int y) {
+            int correct = 2 * (x + y) - 1;
+            if (out(x, y) != correct) {
+                printf("out(%d, %d) = %d instead of %d\n",
+                       x, y, out(x, y), correct);
+                exit(1);
+            }
+        });
+    }
+
     // Two async producer-consumer pairs over x in a producer-consumer
     // relationship over y.
     {
@@ -435,6 +462,33 @@ int main(int argc, char **argv) {
                            3 * ((3 * y + 1) >> 1) +
                            2 * ((3 * y + 2) >> 1) +
                            ((3 * y + 3) >> 1));
+            if (out(x, y) != correct) {
+                printf("out(%d, %d) = %d instead of %d\n",
+                       x, y, out(x, y), correct);
+                exit(1);
+            }
+        });
+    }
+
+    // Sliding and folding over a split loop whose tail shrinks the
+    // footprint. The fold's semaphore is used once per outer loop
+    // iteration, so it must be released exactly as much as it is acquired.
+    {
+        Func input, producer, consumer;
+        Var x, y, yo, yi;
+
+        input(x, y) = x + y;
+        producer(x, y) = input(x, y - 1) + input(x, y + 1);
+        consumer(x, y) = producer(x, y);
+
+        input.compute_root();
+        consumer.split(y, yo, yi, 2).reorder(yi, yo, x);
+        producer.store_root().compute_at(consumer, yi).async();
+
+        Buffer<int> out = consumer.realize({32, 39});
+
+        out.for_each_element([&](int x, int y) {
+            int correct = 2 * (x + y);
             if (out(x, y) != correct) {
                 printf("out(%d, %d) = %d instead of %d\n",
                        x, y, out(x, y), correct);
