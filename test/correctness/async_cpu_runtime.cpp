@@ -349,6 +349,8 @@ void test_mock_gpu_heterogeneous_copies(const AsyncRuntimeSyms &s) {
                               buf_a.raw_buffer(), halide_async_queue_transfer, 1, &id) == 0);
     CHECK(buf_a.raw_buffer()->device != 0);
     CHECK(!buf_a.host_dirty());
+    CHECK(Halide::Runtime::Internal::buffer_device_async_interface(buf_a.raw_buffer()) == &g_gpu_a.async_iface);
+    CHECK(Halide::Runtime::Internal::buffer_device_async_interface(buf_b.raw_buffer()) == nullptr);
     buf_a.set_device_dirty(true);  // Simulate GPU_A kernel writing to buf_a
 
     // Verify cropping a backend without buffer_crop_async cleanly returns device_crop_unsupported.
@@ -388,6 +390,42 @@ void test_mock_gpu_heterogeneous_copies(const AsyncRuntimeSyms &s) {
             CHECK(buf_b(x, y) == y * 100 + x + 7);
         }
     }
+}
+
+void test_buffer_device_async_interface() {
+    using Halide::Runtime::Internal::buffer_device_async_interface;
+
+    halide_async_interface_t async_iface{};
+    halide_device_interface_impl_t impl{};
+    halide_device_interface_t dev_iface{};
+    halide_buffer_t buf{};
+
+    CHECK(buffer_device_async_interface(nullptr) == nullptr);
+
+    // No device allocation: never resolves to a device backend, even with a
+    // device_interface attached.
+    impl.async_interface = &async_iface;
+    dev_iface.impl = &impl;
+    buf.device_interface = &dev_iface;
+    CHECK(buffer_device_async_interface(&buf) == nullptr);
+
+    // Device allocation with no device_interface.
+    buf.device = 1;
+    buf.device_interface = nullptr;
+    CHECK(buffer_device_async_interface(&buf) == nullptr);
+
+    // device_interface with no impl.
+    buf.device_interface = &dev_iface;
+    dev_iface.impl = nullptr;
+    CHECK(buffer_device_async_interface(&buf) == nullptr);
+
+    // Backend without an async interface.
+    dev_iface.impl = &impl;
+    impl.async_interface = nullptr;
+    CHECK(buffer_device_async_interface(&buf) == nullptr);
+
+    impl.async_interface = &async_iface;
+    CHECK(buffer_device_async_interface(&buf) == &async_iface);
 }
 
 void run_suite_with_threads(const AsyncRuntimeSyms &s, int num_threads) {
@@ -654,6 +692,7 @@ int main(int argc, char **argv) {
     }
 
     test_target_async_feature();
+    test_buffer_device_async_interface();
 
     AsyncRuntimeSyms s = load_syms(t);
 

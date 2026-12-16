@@ -29,6 +29,11 @@ struct UseAsyncModule final {
     }
 };
 
+ALWAYS_INLINE const halide_async_interface_t *resolve_buffer_interface_async(const halide_buffer_t *buf) {
+    const halide_async_interface_t *iface = buffer_device_async_interface(buf);
+    return iface != nullptr ? iface : halide_host_interface_async();
+}
+
 ALWAYS_INLINE int validate_buffer_async(void *user_context, const halide_buffer_t *buf, const char *routine) {
     if (buf == nullptr) {
         return halide_error_buffer_is_null(user_context, routine);

@@ -68,13 +68,15 @@ namespace Halide {
 namespace Runtime {
 namespace Internal {
 
-ALWAYS_INLINE const halide_async_interface_t *resolve_buffer_interface_async(const halide_buffer_t *buf) {
+// Returns the async interface of the device backend that owns buf's device
+// allocation, or nullptr if buf has no device allocation or its backend has
+// no async interface.
+ALWAYS_INLINE const halide_async_interface_t *buffer_device_async_interface(const halide_buffer_t *buf) {
     if (buf != nullptr && buf->device != 0 && buf->device_interface != nullptr &&
-        buf->device_interface->impl != nullptr &&
-        buf->device_interface->impl->async_interface != nullptr) {
+        buf->device_interface->impl != nullptr) {
         return buf->device_interface->impl->async_interface;
     }
-    return halide_host_interface_async();
+    return nullptr;
 }
 
 }  // namespace Internal
