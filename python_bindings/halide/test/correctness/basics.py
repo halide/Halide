@@ -696,6 +696,29 @@ def test_split_storage():
         h.split_storage(x, x, x, 4)
 
 
+def test_stage_value():
+    x = hl.Var("x")
+    r = hl.RDom([(0, 8)], "r")
+    p = hl.Param(hl.Bool(), "p")
+    g = hl.Func("g")
+    g[x] = x * 3
+    f = hl.Func("f")
+    f[x] = 0
+    f[x] += g[r] * x
+
+    assert str(hl.Stage(f).value()) == str(f.value())
+    assert str(f.update().value()) == str(f.update_value())
+
+    # A specialization's definition is its own.
+    s = f.update().specialize(p)
+    s.eager_inline([g])
+    call = g.name() + "("
+    assert call not in str(s.value())
+    assert call in str(f.update().value())
+    assert call in str(f.update_value())
+    assert len(s.values()) == 1
+
+
 if __name__ == "__main__":
     test_float32_param_rounding()
     test_extern_scalar_param()
@@ -725,3 +748,4 @@ if __name__ == "__main__":
     test_print_ir()
     test_split_vars()
     test_split_storage()
+    test_stage_value()
