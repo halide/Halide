@@ -6,7 +6,7 @@
 #include "analysis/Dataflow.h"
 #include "analysis/ProxyTrace.h"
 #include "hardware/Model.h"
-#include "pruner/Pruner.h"
+#include "search/Pruner.h"
 #include "runner/Dispatch.h"
 #include "schedule/Cache.h"
 #include "schedule/Emitter.h"

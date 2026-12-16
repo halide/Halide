@@ -86,6 +86,27 @@ void apply_gpu_canonical_tiling(FuncScheduleSpec &spec,
                                 const std::vector<int64_t> *compute_box_extents,
                                 std::set<std::string> &used_vars);
 
+// Re-tiles an attached CPU producer `spec` at `level` (optionally scoped to `compute_box`).
+void retile_attached_func(FuncScheduleSpec &spec,
+                          const FuncNode &node,
+                          const TraceReport *trace,
+                          const Target &target,
+                          const HardwareProfile &hw,
+                          const GrammarConfig &gtune,
+                          FusionDepth level,
+                          const std::vector<int64_t> *compute_box = nullptr);
+
+// Re-tiles an attached `GPUShared` producer `spec` using cooperative thread dims matched to `host_spec`.
+void retile_attached_gpu_shared_func(FuncScheduleSpec &spec,
+                                     const FuncNode &node,
+                                     const TraceReport *trace,
+                                     const Target &target,
+                                     const HardwareProfile &hw,
+                                     const TacticsConfig &ttune,
+                                     const GrammarConfig &gtune,
+                                     const std::vector<int64_t> &compute_box,
+                                     const FuncScheduleSpec *host_spec = nullptr);
+
 }  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal

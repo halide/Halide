@@ -1,6 +1,7 @@
 #include "tactics/TacticSupport.h"
 
 #include "analysis/Dataflow.h"
+#include "estimates/Estimates.h"
 #include "schedule/Simulation.h"
 #include "synthesis/StorageGPU.h"
 #include "synthesis/Tiling.h"
@@ -13,27 +14,6 @@ namespace Halide {
 namespace Internal {
 namespace Autoscheduler {
 namespace ProfileGuided {
-
-namespace {
-
-uint64_t fallback_tier_budget(const TacticsConfig &ttune, MemoryTierId tier) {
-    switch (tier) {
-    case MemoryTierId::L1D:
-        return ttune.fallback_l1d_budget_bytes;
-    case MemoryTierId::L2:
-        return ttune.fallback_l2_budget_bytes;
-    case MemoryTierId::CPUStack:
-        return ttune.fallback_stack_budget_bytes;
-    case MemoryTierId::GPUShared:
-        return ttune.fallback_gpu_shared_budget_bytes;
-    case MemoryTierId::Register:
-        return 256;
-    default:
-        return ttune.fallback_l2_budget_bytes;
-    }
-}
-
-}  // namespace
 
 void emit_move(std::vector<ScheduleMove> &out,
                std::string tactic_name,
@@ -62,45 +42,6 @@ void emit_move(std::vector<ScheduleMove> &out,
     out.push_back(ScheduleMove{std::move(tactic_name), target_func, std::move(cand), delta_ns,
                                subgraph_id, std::move(mutated_funcs), std::move(rationale),
                                domains_mask});
-}
-
-uint64_t tier_budget_bytes(const TacticContext &ctx, MemoryTierId tier) {
-    return ctx.hw_model.memory.effective_budget(tier, fallback_tier_budget(ctx.tuning.tactics, tier));
-}
-
-uint64_t tier_budget_bytes(const ExplainContext &ctx, MemoryTierId tier) {
-    return ctx.hw_model.memory.effective_budget(tier, fallback_tier_budget(ctx.tuning.tactics, tier));
-}
-
-bool is_zero_alu_alias(const FuncGraphInfo &dag,
-                       const FuncNode &node,
-                       bool allow_gpu_shared_hub_producer) {
-    if (node.stages.size() != 1 || !node.stages[0].is_pure ||
-        node.stages[0].ops.total_alu_ops() != 0 || node.stages[0].ops.loads != 1 ||
-        node.producers.size() != 1 || node.incoming_edges.size() != 1) {
-        return false;
-    }
-    const FuncNode *pnode = dag.find_node(node.producers[0]);
-    if (!pnode) {
-        return false;
-    }
-    const bool materialized_producer =
-        (pnode->stages.size() >= 2 || pnode->is_structural_cut || !can_inline_func(*pnode) ||
-         (allow_gpu_shared_hub_producer && pnode->consumers.size() >= 2));
-    if (!materialized_producer) {
-        return false;
-    }
-    const AccessRelation &rel = node.incoming_edges[0].relation;
-    if (rel.call_site_count != 1 || rel.dims.empty()) {
-        return false;
-    }
-    for (size_t d = 0; d < rel.dims.size(); ++d) {
-        const DimRelation &dr = rel.dims[d];
-        if (!dr.is_identity_on(static_cast<int>(d)) && dr.kind != CoordKind::Invariant) {
-            return false;
-        }
-    }
-    return true;
 }
 
 std::vector<int> root_host_indices(const FuncGraphInfo &dag, const ScheduleTree &tree) {
@@ -187,58 +128,6 @@ bool find_root_host_anchors(const FuncNode &host_node,
         }
     }
     return outer_anchor != nullptr ? !outer_anchor->empty() : true;
-}
-
-void retile_attached(FuncScheduleSpec &spec,
-                     const FuncNode &node,
-                     const TacticContext &ctx,
-                     FusionDepth level,
-                     const std::vector<int64_t> *compute_box) {
-    CPUCandidateConfig ccfg;
-    ccfg.lattice_level = level;
-    apply_stage_schedules(spec, node, ctx.trace, ctx.target, ctx.hw_model.raw_profile, ccfg,
-                          GPUCandidateConfig{}, ctx.tuning.grammar, compute_box);
-}
-
-void retile_attached_gpu_shared(FuncScheduleSpec &spec,
-                                const FuncNode &node,
-                                const TacticContext &ctx,
-                                const std::vector<int64_t> &compute_box,
-                                const FuncScheduleSpec *host_spec) {
-    GPUCandidateConfig gcfg;
-    gcfg.bx = ctx.tuning.tactics.shared_merge_block_x;
-    gcfg.by = ctx.tuning.tactics.shared_merge_block_y;
-    if (host_spec != nullptr) {
-        const auto [hbx, hby] = extract_effective_gpu_threads(*host_spec, gcfg);
-        gcfg.bx = hbx;
-        gcfg.by = hby;
-        for (const StageScheduleSpec &hst : host_spec->stages) {
-            for (const LoopBinding &lb : hst.bindings) {
-                if (lb.annotation == LoopAnnotation::GPULane) {
-                    gcfg.use_gpu_lanes = true;
-                    break;
-                }
-            }
-            if (gcfg.use_gpu_lanes) {
-                break;
-            }
-        }
-    }
-    apply_stage_schedules(spec, node, ctx.trace, ctx.target, ctx.hw_model.raw_profile,
-                          CPUCandidateConfig{}, gcfg, ctx.tuning.grammar, &compute_box);
-}
-
-double effective_root_buffer_bytes(const FuncNode &node, const FuncScheduleSpec &spec) {
-    std::vector<int64_t> required;
-    required.reserve(node.root_bounds.size());
-    for (const DimBound &db : node.root_bounds) {
-        required.push_back(db.extent_est);
-    }
-    double buffer_bytes = static_cast<double>(node.bytes_per_point);
-    for (int64_t e : round_up_computed_extents(spec, get_pure_storage_args(node), required)) {
-        buffer_bytes *= static_cast<double>(e);
-    }
-    return buffer_bytes;
 }
 
 std::string sparse_gather_diagnostic(const ExplainContext &ctx, int func_idx) {
@@ -347,164 +236,8 @@ FuncProfileMetrics lookup_func_metrics(const TacticContext &ctx, const std::stri
     return {};
 }
 
-void clear_compute_with_links(ScheduleTree &tree, const std::string &func_name) {
-    for (FuncScheduleSpec &fs : tree.funcs) {
-        if (fs.func_name == func_name || fs.compute_with_func == func_name) {
-            fs.compute_with_func.clear();
-            fs.compute_with_var.clear();
-        }
-    }
-}
-
-bool is_var_referenced_externally(const ScheduleTree &tree,
-                                  const std::string &func_name,
-                                  const std::string &var_name) {
-    for (const FuncScheduleSpec &fs : tree.funcs) {
-        if ((fs.compute_at_func == func_name && fs.compute_at_var == var_name) ||
-            (fs.store_at_func == func_name && fs.store_at_var == var_name) ||
-            (fs.compute_with_func == func_name && fs.compute_with_var == var_name)) {
-            return true;
-        }
-    }
-    return false;
-}
-
-bool has_upstream_attached_producers(const ScheduleTree &tree, const std::string &func_name) {
-    for (const FuncScheduleSpec &fs : tree.funcs) {
-        if (fs.func_name != func_name &&
-            (fs.compute_at_func == func_name || fs.store_at_func == func_name)) {
-            return true;
-        }
-    }
-    return false;
-}
-
-LoopAnnotation get_loop_annotation(const StageScheduleSpec &st, const std::string &var) {
-    for (const LoopBinding &lb : st.bindings) {
-        if (lb.var == var) {
-            return lb.annotation;
-        }
-    }
-    return LoopAnnotation::Serial;
-}
-
-void set_loop_annotation(StageScheduleSpec &st,
-                         const std::string &var,
-                         LoopAnnotation ann,
-                         bool is_rvar) {
-    for (LoopBinding &lb : st.bindings) {
-        if (lb.var == var) {
-            lb.annotation = ann;
-            return;
-        }
-    }
-    st.bindings.push_back(LoopBinding{var, ann, is_rvar});
-}
-
-bool is_fused_source_var(const StageScheduleSpec &st, const std::string &var) {
-    for (const FuseDirective &fd : st.fuses) {
-        if (fd.var1 == var || fd.var2 == var) {
-            return true;
-        }
-    }
-    return false;
-}
-
-double estimate_func_alu_per_byte(const FuncNode &node, const FuncProfileMetrics &metrics) {
-    int64_t ops_per_pt = 1;
-    for (const StageAnalysis &sa : node.stages) {
-        ops_per_pt += sa.ops.total_alu_ops() + sa.ops.loads;
-    }
-    const double total_alu_est =
-        static_cast<double>((std::max)(uint64_t{1}, metrics.points_computed)) *
-        static_cast<double>(ops_per_pt);
-    const double total_bytes_obs =
-        static_cast<double>((std::max)(uint64_t{1}, metrics.bytes_loaded + metrics.bytes_stored));
-    return total_alu_est / total_bytes_obs;
-}
-
 int natural_output_lanes(const FuncNode &node, const HardwareModel &hw_model) {
     return !node.output_types.empty() ? hw_model.raw_profile.simd.natural_lanes(node.output_types[0]) : 4;
-}
-
-void split_loop_in_place(StageScheduleSpec &st,
-                         const std::string &var,
-                         const std::string &outer,
-                         const std::string &inner,
-                         int factor,
-                         TailStrategy tail,
-                         bool is_rvar) {
-    st.splits.push_back(SplitDirective{var, outer, inner, factor, tail, is_rvar});
-    std::vector<std::string> order;
-    order.reserve(st.reorder_vars.size() + 1);
-    for (const std::string &v : st.reorder_vars) {
-        if (v == var) {
-            order.push_back(inner);
-            order.push_back(outer);
-        } else {
-            order.push_back(v);
-        }
-    }
-    st.reorder_vars = std::move(order);
-}
-
-StagingSpec build_edge_staging_spec(const TacticContext &ctx,
-                                    const FuncNode &pnode,
-                                    PlacementKind prod_placement,
-                                    const FuncNode &anchor_node,
-                                    const FuncScheduleSpec &anchor_spec,
-                                    std::vector<std::string> consumer_funcs,
-                                    const std::string &at_var,
-                                    const std::vector<int64_t> &pbox,
-                                    uint64_t est_bytes,
-                                    MemoryType mem_type,
-                                    bool adapt_gpu_threads,
-                                    int override_gpu_bx,
-                                    int override_gpu_by) {
-    const bool is_gpu = ctx.hw_model.caps.is_gpu;
-    StagingSpec wrap;
-    wrap.kind = StagingKind::WrapEdge;
-    wrap.consumer_funcs = std::move(consumer_funcs);
-    wrap.anchor_func = anchor_node.name;
-    wrap.compute_at_var = at_var;
-    wrap.memory_type = mem_type;
-    wrap.hoist_storage = false;
-    wrap.vec_lanes = is_gpu ? 1 : natural_vector_lanes(pnode, ctx.hw_model.raw_profile);
-    if (is_gpu && adapt_gpu_threads) {
-        GPUCandidateConfig fb;
-        fb.bx = ctx.tuning.tactics.shared_merge_block_x;
-        fb.by = ctx.tuning.tactics.shared_merge_block_y;
-        const auto [raw_hbx, raw_hby] = extract_effective_gpu_threads(anchor_spec, fb);
-        const int hbx = (override_gpu_bx > 0) ? override_gpu_bx : raw_hbx;
-        const int hby = (override_gpu_by > 0) ? override_gpu_by : raw_hby;
-        const int64_t e0 = !pbox.empty() ? pbox[0] : 1;
-        adapt_gpu_shared_in_threads(
-            pnode, ctx.target, ctx.hw_model.raw_profile, e0, hbx, hby,
-            wrap.bx, wrap.by, wrap.vec_lanes);
-        const int raw_align = compute_coprime_stride_modulus(
-            pnode, pbox, /*is_gpu_shared=*/true, wrap.vec_lanes,
-            ctx.hw_model.raw_profile, ctx.tuning.grammar);
-        // Preserve coprime bank-conflict padding on vectorized matrix/async operand panels, but
-        // avoid non-power-of-two `align_storage` on scalar stencil wrappers (which lowers to
-        // runtime 32-bit integer divisions on symbolic GPU block offsets).
-        wrap.align_modulus =
-            (wrap.vec_lanes >= 2 || (raw_align > 1 && (raw_align & (raw_align - 1)) == 0)) ?
-                raw_align :
-                0;
-        if (ctx.tuning.grammar.enable_gpu_shared_async &&
-            !ctx.hw_model.caps.async_copy_units.empty()) {
-            GPUCandidateConfig ag;
-            ag.use_async_shared_copy = true;
-            try_upgrade_to_gpu_shared_async(
-                pnode, anchor_node, prod_placement, pbox, ctx.target, ag,
-                ctx.tuning.grammar, wrap);
-        }
-    } else {
-        wrap.bx = ctx.tuning.tactics.shared_merge_block_x;
-        wrap.by = ctx.tuning.tactics.shared_merge_block_y;
-    }
-    wrap.est_bytes = est_bytes;
-    return wrap;
 }
 
 }  // namespace ProfileGuided

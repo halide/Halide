@@ -21,6 +21,8 @@ namespace Internal {
 namespace Autoscheduler {
 namespace ProfileGuided {
 
+struct ScheduleEstimate;
+
 struct PhaseTimingEntry {
     std::string phase;
     double duration_sec = 0.0;
@@ -115,6 +117,11 @@ struct WinnerFuncEntry {
     int specializations_count = 0;
     int prefetches_count = 0;
     std::string compute_with;
+    double est_occupancy = -1.0;
+    double est_efficiency = -1.0;
+    double est_arithmetic_intensity = -1.0;
+    double est_reuse_factor = -1.0;
+    double est_register_pressure = -1.0;
     std::string reason;
 };
 
@@ -149,7 +156,9 @@ struct DecisionLog {
 
     void record_func_graph_cuts(const FuncGraphInfo &dag);
 
-    void record_winner_tree(const FuncGraphInfo &dag, const ScheduleTree &winner);
+    void record_winner_tree(const FuncGraphInfo &dag,
+                            const ScheduleTree &winner,
+                            const ScheduleEstimate *estimate = nullptr);
 
     // Emits concise phase/cut/bottleneck/rewrite summaries to `aslog(1)` and detailed
     // pruner rejection histograms + per-Func Law 1-5 schedule choices to `aslog(2)`.

@@ -26,10 +26,18 @@ struct TacticalBeamConfig {
     uint32_t trigger_mask = TacticTrigger::Seed | TacticTrigger::GroupMerge;
 };
 
-// Expands `seeds` by chaining tactics from `registry` up to `cfg.max_depth` steps. Each legal,
-// capacity-feasible intermediate state is scored via `simulated_objective_ns`. Returns
-// deduplicated composite `ScheduleMove`s sorted ascending by analytical objective (excluding the
-// input seeds themselves).
+// Analytical multi-step tactic beam search.
+//
+// What it does:
+//   - Expands an initial set of canonical `seeds` by chaining orthogonal tactics from `registry`
+//     up to `cfg.max_depth` steps without invoking LLVM or hardware workers.
+// How it does it:
+//   - Runs `registry.propose_legal_moves` at each beam frontier, filters by capacity feasibility,
+//     scores intermediate trees with `simulated_objective_ns`, and retains the top `beam_width`
+//     diverse states per depth (allocating `depth0_share` of `max_expansions` to depth-1 moves).
+// Results:
+//   - Returns deduplicated composite `ScheduleMove`s sorted ascending by analytical objective
+//     (excluding the input `seeds` themselves) for Phase 2 analytical pruning (`search/Pruner`).
 std::vector<ScheduleMove> expand_tactical_beam(const TacticContext &ctx,
                                                const std::vector<ScheduleTree> &seeds,
                                                const TacticRegistry &registry,

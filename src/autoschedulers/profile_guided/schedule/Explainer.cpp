@@ -1,8 +1,8 @@
 #include "schedule/Explainer.h"
 
 #include "analysis/Dataflow.h"
+#include "estimates/Estimates.h"
 #include "hardware/Model.h"
-#include "pruner/Capacity.h"
 #include "schedule/Directives.h"
 #include "schedule/Schedule.h"
 #include "schedule/Simulation.h"

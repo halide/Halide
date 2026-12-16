@@ -1,5 +1,7 @@
 #include "tactics/Tactics.h"
 
+#include "estimates/Estimates.h"
+#include "proposals/Proposals.h"
 #include "synthesis/Legalize.h"
 #include "tactics/TacticSupport.h"
 
@@ -14,8 +16,14 @@ namespace ProfileGuided {
 std::vector<ScheduleMove> TacticRegistry::propose_raw_moves(const TacticContext &ctx,
                                                             const ScheduleTree &base_tree,
                                                             uint32_t trigger_mask) const {
+    ScheduleEstimate owned_estimate;
     TacticContext eff_ctx = ctx;
     eff_ctx.active_triggers = trigger_mask;
+    if (eff_ctx.estimate == nullptr) {
+        owned_estimate = estimate_schedule(
+            ctx.dag, ctx.trace, base_tree, ctx.hw_model, ctx.tuning, ctx.target_subgraph_id, ctx.telemetry);
+        eff_ctx.estimate = &owned_estimate;
+    }
     const uint32_t req_phase = trigger_mask & TacticTrigger::PhaseMask;
     std::vector<ScheduleMove> raw_moves;
     for (const TacticDef *tactic : tactics_) {
@@ -27,7 +35,22 @@ std::vector<ScheduleMove> TacticRegistry::propose_raw_moves(const TacticContext 
         if (req_phase != 0u && t_phase != 0u && (t_phase & req_phase) == 0u) {
             continue;
         }
-        tactic->propose(eff_ctx, base_tree, raw_moves);
+        if (tactic->make_proposals != nullptr) {
+            std::vector<Proposal> t_proposals;
+            tactic->make_proposals(eff_ctx, base_tree, t_proposals);
+            for (Proposal &p : t_proposals) {
+                ScheduleTree cand;
+                if (!synthesize_proposal(eff_ctx, base_tree, p, cand)) {
+                    continue;
+                }
+                if (p.mutated_funcs.empty() && !p.target_func.empty()) {
+                    p.mutated_funcs.insert(p.target_func);
+                }
+                emit_move(raw_moves, std::move(p.tactic_name), std::move(p.target_func), std::move(cand),
+                          p.subgraph_id, std::move(p.mutated_funcs), p.estimated_delta_ns,
+                          std::move(p.rationale), p.domains_mask);
+            }
+        }
     }
     return raw_moves;
 }
@@ -35,38 +58,7 @@ std::vector<ScheduleMove> TacticRegistry::propose_raw_moves(const TacticContext 
 std::vector<ScheduleMove> TacticRegistry::propose_legal_moves(const TacticContext &ctx,
                                                               const ScheduleTree &base_tree,
                                                               uint32_t trigger_mask) const {
-    std::vector<ScheduleMove> raw_moves = propose_raw_moves(ctx, base_tree, trigger_mask);
-
-    std::unordered_set<uint64_t> seen{base_tree.structural_hash()};
-    std::vector<ScheduleMove> legal_moves;
-    legal_moves.reserve(raw_moves.size());
-    for (ScheduleMove &mv : raw_moves) {
-        if (ctx.target_subgraph_id >= 0 && mv.subgraph_id >= 0 &&
-            mv.subgraph_id != ctx.target_subgraph_id) {
-            bool touches_target = false;
-            for (const std::string &fn : mv.mutated_funcs) {
-                if (const FuncNode *mn = ctx.dag.find_node(fn);
-                    mn != nullptr && mn->subgraph_id == ctx.target_subgraph_id) {
-                    touches_target = true;
-                    break;
-                }
-            }
-            if (!touches_target) {
-                continue;
-            }
-        }
-        legalize_schedule(
-            mv.candidate, ctx.dag, ctx.trace, ctx.target, ctx.hw_model.raw_profile, ctx.tuning);
-        if (seen.insert(mv.candidate.structural_hash()).second) {
-            legal_moves.push_back(std::move(mv));
-        }
-    }
-
-    std::stable_sort(legal_moves.begin(), legal_moves.end(),
-                     [](const ScheduleMove &a, const ScheduleMove &b) {
-                         return a.estimated_delta_ns < b.estimated_delta_ns;
-                     });
-    return legal_moves;
+    return run_tactic_pipeline(*this, ctx, base_tree, trigger_mask);
 }
 
 const TacticRegistry &TacticRegistry::default_registry() {

@@ -29,11 +29,20 @@ add_library(
 add_library(
     pgas_core OBJECT
     analysis/ProxyTrace.cpp
+    estimates/Estimates.cpp
+    estimates/Footprint.cpp
+    estimates/Roofline.cpp
     hardware/Calibration.cpp
-    pruner/Capacity.cpp
-    pruner/Footprint.cpp
-    pruner/Pruner.cpp
-    pruner/Roofline.cpp
+    proposals/Builders.cpp
+    proposals/ExecutionProposals.cpp
+    proposals/FusionProposals.cpp
+    proposals/LoopProposals.cpp
+    proposals/PlacementProposals.cpp
+    proposals/Proposals.cpp
+    proposals/PyramidProposals.cpp
+    proposals/ReductionProposals.cpp
+    proposals/SplitProposals.cpp
+    proposals/StagingProposals.cpp
     runner/Dispatch.cpp
     runner/RemoteHook.cpp
     runner/WorkerPool.cpp
@@ -41,8 +50,10 @@ add_library(
     schedule/Emitter.cpp
     schedule/Explainer.cpp
     schedule/Simulation.cpp
+    search/Capacity.cpp
     search/Diagnostics.cpp
     search/FusionGroups.cpp
+    search/Pruner.cpp
     search/Search.cpp
     search/Surrogate.cpp
     search/Verifier.cpp

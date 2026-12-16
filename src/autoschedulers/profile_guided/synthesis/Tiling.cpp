@@ -1,3 +1,4 @@
+#include "synthesis/StorageGPU.h"
 #include "synthesis/Tiling.h"
 
 #include "analysis/Dataflow.h"
@@ -340,6 +341,52 @@ std::vector<int> synthesize_outer_tile_factors(int64_t extent,
         }
     }
     return stratified;
+}
+
+void retile_attached_func(FuncScheduleSpec &spec,
+                          const FuncNode &node,
+                          const TraceReport *trace,
+                          const Target &target,
+                          const HardwareProfile &hw,
+                          const GrammarConfig &gtune,
+                          FusionDepth level,
+                          const std::vector<int64_t> *compute_box) {
+    CPUCandidateConfig ccfg;
+    ccfg.lattice_level = level;
+    apply_stage_schedules(spec, node, trace, target, hw, ccfg,
+                          GPUCandidateConfig{}, gtune, compute_box);
+}
+
+void retile_attached_gpu_shared_func(FuncScheduleSpec &spec,
+                                     const FuncNode &node,
+                                     const TraceReport *trace,
+                                     const Target &target,
+                                     const HardwareProfile &hw,
+                                     const TacticsConfig &ttune,
+                                     const GrammarConfig &gtune,
+                                     const std::vector<int64_t> &compute_box,
+                                     const FuncScheduleSpec *host_spec) {
+    GPUCandidateConfig gcfg;
+    gcfg.bx = ttune.shared_merge_block_x;
+    gcfg.by = ttune.shared_merge_block_y;
+    if (host_spec != nullptr) {
+        const auto [hbx, hby] = extract_effective_gpu_threads(*host_spec, gcfg);
+        gcfg.bx = hbx;
+        gcfg.by = hby;
+        for (const StageScheduleSpec &hst : host_spec->stages) {
+            for (const LoopBinding &lb : hst.bindings) {
+                if (lb.annotation == LoopAnnotation::GPULane) {
+                    gcfg.use_gpu_lanes = true;
+                    break;
+                }
+            }
+            if (gcfg.use_gpu_lanes) {
+                break;
+            }
+        }
+    }
+    apply_stage_schedules(spec, node, trace, target, hw,
+                          CPUCandidateConfig{}, gcfg, gtune, &compute_box);
 }
 
 }  // namespace ProfileGuided

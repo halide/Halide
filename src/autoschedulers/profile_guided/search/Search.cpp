@@ -3,7 +3,7 @@
 #include "ASLog.h"
 #include "analysis/Recompute.h"
 #include "hardware/Model.h"
-#include "pruner/Pruner.h"
+#include "search/Pruner.h"
 #include "runner/Dispatch.h"
 #include "schedule/Guards.h"
 #include "synthesis/Candidates.h"

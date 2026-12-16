@@ -5,6 +5,7 @@
 
 #include "Config.h"
 #include "analysis/Analyzer.h"
+#include "hardware/Model.h"
 #include "hardware/Profile.h"
 #include "schedule/Schedule.h"
 #include "synthesis/Synthesis.h"
@@ -55,6 +56,25 @@ void try_attach_register_load_stage_in(const FuncGraphInfo &dag,
                                        const GPUCandidateConfig &gpu_cfg,
                                        const GrammarConfig &gtune,
                                        StagingSpec &ss);
+
+// Builds a `StagingKind::WrapEdge` staging spec for `pnode` anchored at `anchor_node.at_var`,
+// configuring GPU cooperative load thread shapes, bank-conflict coprime alignment, and `cp.async`
+// upgrades when `adapt_gpu_threads` is true.
+StagingSpec synthesize_edge_staging_spec(const HardwareModel &hw_model,
+                                         const Target &target,
+                                         const TuningConfig &tuning,
+                                         const FuncNode &pnode,
+                                         PlacementKind prod_placement,
+                                         const FuncNode &anchor_node,
+                                         const FuncScheduleSpec &anchor_spec,
+                                         std::vector<std::string> consumer_funcs,
+                                         const std::string &at_var,
+                                         const std::vector<int64_t> &pbox,
+                                         uint64_t est_bytes,
+                                         MemoryType mem_type,
+                                         bool adapt_gpu_threads = true,
+                                         int override_gpu_bx = 0,
+                                         int override_gpu_by = 0);
 
 }  // namespace ProfileGuided
 }  // namespace Autoscheduler

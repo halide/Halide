@@ -400,6 +400,90 @@ bool place_root_keep_loops(ScheduleTree &tree,
     return true;
 }
 
+void clear_compute_with_links(ScheduleTree &tree, const std::string &func_name) {
+    for (FuncScheduleSpec &fs : tree.funcs) {
+        if (fs.func_name == func_name || fs.compute_with_func == func_name) {
+            fs.compute_with_func.clear();
+            fs.compute_with_var.clear();
+        }
+    }
+}
+
+bool is_var_referenced_externally(const ScheduleTree &tree,
+                                  const std::string &func_name,
+                                  const std::string &var_name) {
+    for (const FuncScheduleSpec &fs : tree.funcs) {
+        if ((fs.compute_at_func == func_name && fs.compute_at_var == var_name) ||
+            (fs.store_at_func == func_name && fs.store_at_var == var_name) ||
+            (fs.compute_with_func == func_name && fs.compute_with_var == var_name)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool has_upstream_attached_producers(const ScheduleTree &tree, const std::string &func_name) {
+    for (const FuncScheduleSpec &fs : tree.funcs) {
+        if (fs.func_name != func_name &&
+            (fs.compute_at_func == func_name || fs.store_at_func == func_name)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+LoopAnnotation get_loop_annotation(const StageScheduleSpec &st, const std::string &var) {
+    for (const LoopBinding &lb : st.bindings) {
+        if (lb.var == var) {
+            return lb.annotation;
+        }
+    }
+    return LoopAnnotation::Serial;
+}
+
+void set_loop_annotation(StageScheduleSpec &st,
+                         const std::string &var,
+                         LoopAnnotation ann,
+                         bool is_rvar) {
+    for (LoopBinding &lb : st.bindings) {
+        if (lb.var == var) {
+            lb.annotation = ann;
+            return;
+        }
+    }
+    st.bindings.push_back(LoopBinding{var, ann, is_rvar});
+}
+
+bool is_fused_source_var(const StageScheduleSpec &st, const std::string &var) {
+    for (const FuseDirective &fd : st.fuses) {
+        if (fd.var1 == var || fd.var2 == var) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void split_loop_in_place(StageScheduleSpec &st,
+                         const std::string &var,
+                         const std::string &outer,
+                         const std::string &inner,
+                         int factor,
+                         TailStrategy tail,
+                         bool is_rvar) {
+    st.splits.push_back(SplitDirective{var, outer, inner, factor, tail, is_rvar});
+    std::vector<std::string> order;
+    order.reserve(st.reorder_vars.size() + 1);
+    for (const std::string &v : st.reorder_vars) {
+        if (v == var) {
+            order.push_back(inner);
+            order.push_back(outer);
+        } else {
+            order.push_back(v);
+        }
+    }
+    st.reorder_vars = std::move(order);
+}
+
 }  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal

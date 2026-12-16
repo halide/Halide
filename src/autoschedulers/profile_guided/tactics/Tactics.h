@@ -42,6 +42,8 @@ constexpr uint32_t All = Seed | GroupMerge | Cegar;
 }  // namespace TacticTrigger
 
 struct DecisionLog;
+struct Proposal;
+struct ScheduleEstimate;
 
 // Read-only context passed to `TacticDef::explain_applied` and `diagnose_missed`.
 struct ExplainContext {
@@ -71,6 +73,8 @@ struct TacticContext {
     int target_subgraph_id = -1;
     // Trigger mask active for the current `TacticRegistry::propose_*` dispatch.
     uint32_t active_triggers = TacticTrigger::SeedAll;
+    // Shared analytical estimate of `base_tree` populated by Stage 1 (`Estimate`).
+    const ScheduleEstimate *estimate = nullptr;
 
     bool wants_seed() const {
         const bool has_phase = (active_triggers & TacticTrigger::PhaseMask) != 0u;
@@ -114,14 +118,17 @@ struct ScheduleMove {
     uint32_t domains_mask = 0;
 };
 
-// A scheduling tactic: a named, stateless set of functions dispatched by `TacticRegistry`.
+// A scheduling tactic: a named, stateless set of functions dispatched by `TacticRegistry`
+// through the `Estimate -> Propose -> Synthesize -> Constrain` pipeline.
 struct TacticDef {
     std::string_view name;
     // Search phases and bottleneck symptoms (`TacticTrigger` bits) this tactic responds to.
     uint32_t triggers = TacticTrigger::All;
-    // Appends this tactic's candidate moves on `base_tree` to `out`.
-    void (*propose)(const TacticContext &ctx, const ScheduleTree &base_tree, std::vector<ScheduleMove> &out) =
-        nullptr;
+    // Declarative `Propose` hook: appends plain-data `Proposal` records materialized and
+    // constrained by `proposals/Proposals`.
+    void (*make_proposals)(const TacticContext &ctx,
+                           const ScheduleTree &base_tree,
+                           std::vector<Proposal> &out) = nullptr;
     // Optional post-hoc recognition: if this tactic's pattern is active on `func_idx` in `ctx.tree`
     // (used when explaining schedules without attached search provenance), returns a short
     // plain-language sentence describing it; otherwise empty.
@@ -142,28 +149,46 @@ public:
         return tactics_;
     }
 
-    // Proposes raw un-legalized `ScheduleMove`s across registered tactics matching `trigger_mask`.
+    // Proposes raw, un-legalized `ScheduleMove`s across matching registered tactics.
+    //
+    // What it does: Runs Stages 1–3 (`Estimate -> Propose -> Synthesize`) without legalization or
+    //   deduplication (primarily used by unit tests and diagnostic inspection).
+    // How it does it: Computes one `ScheduleEstimate`, invokes `make_proposals` on each tactic
+    //   matching `trigger_mask`, and materializes each `Proposal` via `synthesize_proposal`.
+    // Results: Returns raw `ScheduleMove`s in registration order.
     std::vector<ScheduleMove> propose_raw_moves(const TacticContext &ctx,
                                                 const ScheduleTree &base_tree,
                                                 uint32_t trigger_mask = TacticTrigger::SeedAll) const;
 
-    // Proposes deduplicated, legalized `ScheduleMove`s across matching registered tactics,
-    // ranked ascending by `estimated_delta_ns` (most negative = highest priority first).
+    // Proposes legal, deduplicated, priority-ranked `ScheduleMove`s across matching tactics.
+    //
+    // What it does: Executes the full `Estimate -> Propose -> Synthesize -> Constrain` pipeline.
+    // How it does it: Delegates to `proposals/Proposals::run_tactic_pipeline` using `trigger_mask`
+    //   to filter tactics by phase (`Seed`/`GroupMerge`/`CegarPhase`) and bottleneck symptoms.
+    // Results: Returns legalized, hash-deduplicated `ScheduleMove`s sorted ascending by
+    //   `estimated_delta_ns` (most negative = highest priority first).
     std::vector<ScheduleMove> propose_legal_moves(const TacticContext &ctx,
                                                   const ScheduleTree &base_tree,
                                                   uint32_t trigger_mask = TacticTrigger::SeedAll) const;
 
-    // Unified registry containing all 10 orthogonal verb-noun tactics across all search phases
-    // (`FuseSubgraph`, `PlaceFunc`, `SplitConsumers`, `SchedulePyramid`, `TileReduction`,
-    // `ParallelizeReduction`, `StageOperand`, `TuneLoops`, `ReorderStorage`, `TuneExecution`),
-    // routed purely by `trigger_mask` and inspected by `ScheduleExplainer`.
+    // Returns the process-wide default registry containing all 10 orthogonal tactics in
+    // canonical registration order (`FuseSubgraph`, `PlaceFunc`, `SplitConsumers`,
+    // `SchedulePyramid`, `TileReduction`, `ParallelizeReduction`, `StageOperand`, `TuneLoops`,
+    // `ReorderStorage`, `TuneExecution`), routed by `trigger_mask` and queried by `Explainer`.
     static const TacticRegistry &default_registry();
 
 private:
     std::vector<const TacticDef *> tactics_;
 };
 
-// Classifies measured bottleneck counters on `node` into active `TacticTrigger` bits.
+// Classifies measured per-Func bottleneck telemetry into active `TacticTrigger` symptom bits.
+//
+// What it does: Maps observed runtime counters on `node` to one or more symptom triggers
+//   (`MemoryBound`, `ComputeBound`, `GatherScatter`, `LowParallelism`, `LaunchBound`).
+// How it does it: Compares ALU/byte ratio, active thread utilization, gather/scatter counts,
+//   and kernel time against `SearchConfig` thresholds and `HardwareModel` topology.
+// Results: Returns a `TacticTrigger` bitmask used by Phase 4 CEGAR to activate only the
+//   tactics relevant to the observed bottleneck.
 uint32_t classify_bottleneck_triggers(const FuncNode &node,
                                       const FuncProfileMetrics &metrics,
                                       const HardwareModel &hw_model,

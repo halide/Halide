@@ -1,11 +1,14 @@
-#ifndef HALIDE_PROFILE_GUIDED_PRUNER_FOOTPRINT_H
-#define HALIDE_PROFILE_GUIDED_PRUNER_FOOTPRINT_H
+#ifndef HALIDE_PROFILE_GUIDED_ESTIMATES_FOOTPRINT_H
+#define HALIDE_PROFILE_GUIDED_ESTIMATES_FOOTPRINT_H
 
-// Subgraph tile-halo footprint propagation, recompute multipliers, and shared pruner helpers.
+// Subgraph tile-halo footprint propagation, recompute multipliers, parallel trip estimation,
+// and shared Func-size estimation helpers.
 
+#include "analysis/Analyzer.h"
 #include "analysis/Dataflow.h"
+#include "analysis/ProxyTrace.h"
 #include "hardware/Model.h"
-#include "pruner/Pruner.h"
+#include "schedule/Schedule.h"
 
 #include <cstdint>
 #include <map>
@@ -18,12 +21,6 @@ namespace Halide {
 namespace Internal {
 namespace Autoscheduler {
 namespace ProfileGuided {
-
-// Which rule rejected a candidate, and the human-readable reject message.
-struct Rejection {
-    RejectKind kind = RejectKind::None;
-    std::string reason;
-};
 
 // Fallback for a profile that leaves `page_size_bytes` unset (<= 0).
 constexpr uint64_t kDefaultPageSizeBytes = 4096;
@@ -132,9 +129,17 @@ void collect_active_read_leaves(int consumer_idx,
                                 uint64_t *external_input_tile_bytes,
                                 std::unordered_set<int> *visited);
 
+// Estimates the product of outer parallel (CPU) or `GPUBlock` (GPU) loop trip counts on
+// stage 0 of `node`. Pure function.
+uint64_t estimate_parallel_trips(const FuncNode &node,
+                                 const FuncScheduleSpec &spec,
+                                 uint64_t tx,
+                                 uint64_t ty,
+                                 bool is_gpu);
+
 }  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal
 }  // namespace Halide
 
-#endif  // HALIDE_PROFILE_GUIDED_PRUNER_FOOTPRINT_H
+#endif  // HALIDE_PROFILE_GUIDED_ESTIMATES_FOOTPRINT_H

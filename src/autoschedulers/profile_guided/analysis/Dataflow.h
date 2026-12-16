@@ -66,6 +66,30 @@ bool any_outgoing_edge_has_gather(const FuncGraphInfo &dag, const FuncNode &prod
 int64_t max_outgoing_stencil_span(const FuncGraphInfo &dag, const FuncNode &producer, int dim_index);
 const Subgraph *resolve_subgraph(const FuncGraphInfo &dag, int subgraph_id, Subgraph *fallback_storage);
 
+// Additional read-only DAG structural queries shared across proposals and tactics.
+bool is_zero_alu_alias(const FuncGraphInfo &dag,
+                       const FuncNode &node,
+                       bool allow_gpu_shared_hub_producer = false);
+bool has_resample_or_stencil_out(const FuncGraphInfo &dag, const FuncNode &node);
+bool is_spatially_thread_private(const FuncGraphInfo &dag, const FuncNode &node);
+bool all_in_subgraph_edges_pointwise(const FuncGraphInfo &dag,
+                                     const FuncNode &producer,
+                                     const std::set<int> &sg_set);
+bool is_sparse_work_reducing_producer(const FuncGraphInfo &dag,
+                                      const FuncNode &node,
+                                      double sparse_inline_max_work_ratio);
+bool is_cegar_hard_cut(const FuncNode &node);
+std::vector<const FuncNode *> find_gather_consumers(
+    const FuncGraphInfo &dag,
+    const FuncNode &producer,
+    const std::set<std::pair<std::string, std::string>> &sparse_gather_edges);
+std::vector<int> collect_clone_candidates(const FuncGraphInfo &dag, const FuncNode &focus_node);
+const FuncNode *find_amx_rhs_operand(const FuncGraphInfo &dag, const FuncNode &prod_node);
+const FuncNode *find_mma_epilogue_node(const FuncGraphInfo &dag,
+                                       const FuncNode &prod_node,
+                                       int min_tile_n,
+                                       int min_tile_m);
+
 std::vector<int64_t> compute_direct_producer_box_extents(
     const FuncGraphInfo &dag,
     const FuncNode &producer,

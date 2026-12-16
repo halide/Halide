@@ -13,7 +13,7 @@
 #include "analysis/Analyzer.h"
 #include "analysis/ProxyTrace.h"
 #include "hardware/Profile.h"
-#include "pruner/Pruner.h"
+#include "search/Pruner.h"
 #include "runner/Bindings.h"
 #include "schedule/Schedule.h"
 #include "synthesis/Candidates.h"

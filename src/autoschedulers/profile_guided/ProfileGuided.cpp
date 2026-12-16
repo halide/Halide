@@ -2,6 +2,7 @@
 #include "analysis/Analyzer.h"
 #include "analysis/Dataflow.h"
 #include "analysis/ProxyTrace.h"
+#include "estimates/Estimates.h"
 #include "hardware/Calibration.h"
 #include "hardware/Model.h"
 #include "hardware/Profile.h"
@@ -347,7 +348,10 @@ struct ProfileGuided {
         apply_schedule(pipeline, target, winner, &exec_log);
 
         dlog.total_elapsed_sec = timer.elapsed_sec();
-        dlog.record_winner_tree(dag, winner);
+        const HardwareModel winner_hm = HardwareModel::from_profile(target, hw, options.tuning);
+        const ScheduleEstimate winner_est =
+            estimate_schedule(dag, trace.trace_succeeded ? &trace : nullptr, winner, winner_hm, options.tuning);
+        dlog.record_winner_tree(dag, winner, &winner_est);
         dlog.emit_to_aslog();
         if (!options.report_out_path.empty()) {
             dlog.save_to_json_file(options.report_out_path);

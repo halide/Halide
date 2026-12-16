@@ -5,6 +5,7 @@
 #include "Config.h"
 #include "analysis/ProxyTrace.h"
 #include "hardware/Model.h"
+#include "proposals/Builders.h"
 #include "runner/Runner.h"
 #include "synthesis/Candidates.h"
 #include "synthesis/Legalize.h"
@@ -361,18 +362,17 @@ PGAS_TEST(custom_tactic_plugs_into_registry) {
 
     const TacticDef custom_tactic{
         "CustomTestTactic", TacticTrigger::All,
-        [](const TacticContext &ctx, const ScheduleTree &base_tree, std::vector<ScheduleMove> &out) {
+        [](const TacticContext &ctx, const ScheduleTree & /*base_tree*/, std::vector<Proposal> &out) {
             for (const FuncNode &fn : ctx.dag.nodes) {
                 if (fn.is_output && !fn.root_bounds.empty()) {
-                    ScheduleTree c = base_tree;
                     StageScheduleSpec st{0};
                     st.splits.push_back(
                         {fn.root_bounds[0].var, "ct_xo", "ct_xi", 8, TailStrategy::GuardWithIf, false});
                     st.reorder_vars = {"ct_xi", "ct_xo", fn.root_bounds[1].var};
                     st.bindings = {{"ct_xi", LoopAnnotation::Vectorize, false},
                                    {fn.root_bounds[1].var, LoopAnnotation::Parallel, false}};
-                    set_stage_loops(c, ctx.dag, fn.topo_index, std::move(st));
-                    out.push_back({"CustomTestTactic", fn.name, std::move(c), -100.0});
+                    propose_stage_loops_func(out, "CustomTestTactic", fn, std::move(st), -100.0,
+                                             "custom stage loops");
                 }
             }
         }};

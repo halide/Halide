@@ -10,7 +10,7 @@
 #include "analysis/ProxyTrace.h"
 #include "hardware/Model.h"
 #include "hardware/Profile.h"
-#include "pruner/Pruner.h"
+#include "search/Pruner.h"
 #include "schedule/Schedule.h"
 #include "synthesis/Candidates.h"
 #include "tactics/Tactics.h"

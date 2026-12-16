@@ -2,6 +2,7 @@
 
 #include "analysis/Dataflow.h"
 #include "hardware/Model.h"
+#include "synthesis/Rewrites.h"
 #include "synthesis/Synthesis.h"
 #include "synthesis/Tiling.h"
 
@@ -849,6 +850,51 @@ std::vector<GpuRegisterTileShape> synthesize_gpu_register_tiles(int max_dim,
         out.push_back(s.shape);
     }
     return out;
+}
+
+std::pair<StageScheduleSpec, StageScheduleSpec> synthesize_mma_stages(const std::string &px,
+                                                                      const std::string &py,
+                                                                      const std::string &rk,
+                                                                      int tile_n,
+                                                                      int tile_m,
+                                                                      int tile_k) {
+    StageScheduleSpec pst0;
+    pst0.stage_index = 0;
+    pst0.splits.push_back({px, "pg_rxo", "pg_rxi", tile_n, TailStrategy::GuardWithIf, false});
+    pst0.splits.push_back({py, "pg_ryo", "pg_ryi", tile_m, TailStrategy::GuardWithIf, false});
+    pst0.reorder_vars = {"pg_rxi", "pg_ryi", "pg_rxo", "pg_ryo"};
+    pst0.bindings = {{"pg_rxi", LoopAnnotation::Vectorize, false},
+                     {"pg_ryi", LoopAnnotation::Vectorize, false}};
+
+    StageScheduleSpec pst1;
+    pst1.stage_index = 1;
+    pst1.splits.push_back({px, "pg_uxo", "pg_urxi", tile_n, TailStrategy::GuardWithIf, false});
+    pst1.splits.push_back({py, "pg_uyo", "pg_uryi", tile_m, TailStrategy::GuardWithIf, false});
+    pst1.splits.push_back({rk, "pg_rro", "pg_rri", tile_k, TailStrategy::GuardWithIf, true});
+    pst1.reorder_vars = {"pg_rri", "pg_urxi", "pg_uryi", "pg_uxo", "pg_uyo", "pg_rro"};
+    pst1.use_atomic = true;
+    pst1.bindings = {{"pg_rri", LoopAnnotation::Vectorize, true},
+                     {"pg_urxi", LoopAnnotation::Vectorize, false},
+                     {"pg_uryi", LoopAnnotation::Vectorize, false}};
+    return {std::move(pst0), std::move(pst1)};
+}
+
+bool attach_mma_accumulator(ScheduleTree &cand,
+                            const FuncGraphInfo &dag,
+                            const FuncNode &prod_node,
+                            const StageAnalysis &upd_sa,
+                            const FuncNode &epilogue,
+                            const std::string &anchor_var,
+                            const ComputeUnitSpec &unit,
+                            int tile_k) {
+    if (!place_compute_at(cand, dag, prod_node.topo_index, epilogue.name, anchor_var,
+                          MemoryType::Tile, /*hoist=*/false)) {
+        return false;
+    }
+    auto [pst0, pst1] = synthesize_mma_stages(prod_node.root_bounds[0].var, prod_node.root_bounds[1].var,
+                                              upd_sa.rvars[0].var, unit.tile_n, unit.tile_m, tile_k);
+    return set_stage_loops(cand, dag, prod_node.topo_index, std::move(pst0)) &&
+           set_stage_loops(cand, dag, prod_node.topo_index, std::move(pst1));
 }
 
 }  // namespace ProfileGuided

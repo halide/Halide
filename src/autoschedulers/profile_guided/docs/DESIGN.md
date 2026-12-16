@@ -133,18 +133,23 @@ ______________________________________________________________________
   guarantees well-conditioned predictions even when candidate counts are small,
   features are collinear, `budget_sec` expires early, or cross-compilation runs
   without a connected `exec_hook` device.
-- **Roofline ranking** (`pruner/Roofline.cpp`): each feasible Phase 2 candidate
-  is ranked by $\\max(\\text{FLOPs}/\\text{PeakFLOPs} + T\_{\\text{inline}},\\;
-  \\text{DRAM}/\\text{BW}\_{\\text{DRAM}}) + T\_{\\text{imbalance}}$, where a
-  realized Func's own reads are charged once on the DRAM side and
-  $T\_{\\text{imbalance}}$ adds parallel tail imbalance, barrier or kernel
-  launch overhead, and per-call allocation of stored intermediates
-  (`alloc_ns_per_byte`). $T\_{\\text{inline}}$ is the cost of inlined Funcs:
-  each is re-evaluated `recompute_rho` times per point (compounding through
-  chains of inlined Funcs), repeating its loads as well as its arithmetic, so it
-  is charged ALU ops plus loads at the measured stencil rate
-  (`sustained_alu_ops_per_ns`). Counting those loads keeps resampling chains
-  such as image pyramids from looking free to inline (`PROGRESS.md`).
+- **Roofline ranking** (`estimates/Roofline.cpp` & `search/Pruner.cpp`): each
+  feasible Phase 2 candidate is ranked by $\\max(\\text{FLOPs}/\\text{PeakFLOPs}
+  \+ T\_{\\text{inline}},\\; \\text{DRAM}/\\text{BW}\_{\\text{DRAM}}) +
+  T\_{\\text{imbalance}}$, where a realized Func's own reads are charged once on
+  the DRAM side and $T\_{\\text{imbalance}}$ adds parallel tail imbalance,
+  barrier or kernel launch overhead, and per-call allocation of stored
+  intermediates (`alloc_ns_per_byte`). GPU `ComputeAt` `MemoryType::Register`
+  stages inherit their enclosing root host's `GPUThread`/`GPULane` execution
+  context so they are not penalized as scalar warp code. $T\_{\\text{inline}}$
+  is the cost of inlined Funcs: each is re-evaluated `recompute_rho` times per
+  point (compounding through chains of inlined Funcs), repeating its loads as
+  well as its arithmetic, so it is charged ALU ops plus loads at the measured
+  stencil rate (`sustained_alu_ops_per_ns`). Counting those loads keeps
+  resampling chains such as image pyramids from looking free to inline
+  (`PROGRESS.md`). Exact GPU Roofline ties are broken by full-warp X coalescing
+  (`tile_x >= warp_width`) and threadgroup occupancy
+  (`compute_gpu_block_tiebreak_score`) before falling back to `structural_hash`.
 
 ### Decision 3: Explicit `HardwareProfile` Replacing 3-Scalar `MachineParams`
 
@@ -658,8 +663,10 @@ capabilities:
   computed (non-boundary-wrapper) producers and feeding multi-stage reductions
   remain eligible for nested L1/L2 fusion. Funcs where recomputing wins
   (`FuncNode::prefer_inline`) are not cut when shared across subgraphs, and
-  `Legalize` rewrites unanchored `compute_root` placements of them (without
-  `SplitCone`) to `ComputeInline`.
+  `generate_baseline_schedule` / `build_canonical_tactical_seeds`
+  (`synthesis/Candidates.cpp`) inline them via `inline_cheaper_to_recompute`
+  while keeping `legalize_schedule` pure so deliberate `ComputeRoot` proposals
+  are preserved.
 - **Targets**: per app, at least
   `min(2x handwritten, 85% of the bandwidth roofline)` (`scripts/ceilings.py`;
   several handwritten CPU schedules already run at the DRAM roofline, so 2x is
@@ -693,25 +700,30 @@ capabilities:
      Target-specific schedule intrinsics travel as `TargetDirective` records
      (`SMEStreaming`, `CUDAMaxRegisters`, `StoreInTile`, `VNNISplitStorage`) on
      `ScheduleTree`.
-  3. **Layer 3 (`schedule/Simulation` + `synthesis/Rewrites` +
-     `TacticRegistry`)**: `schedule/Simulation` provides loop simulation,
-     `StageLoopMetadata`, `RVar`-sliced footprints, `SharedMemoryLivenessArena`,
-     and per-Func Roofline costs to `Legalize`, `SurrogateModel`,
-     `ScheduleExplainer`, and parts of `Pruner`; tactics compose the
-     lock-respecting rewrite primitives (including multi-backend
-     `MemoryType::Tile` contractions for `CUDA WMMA`, `Intel AMX`, and
-     `Apple Silicon simdgroup_matrix`).
-  4. **Layer 4 (`search/Search` + `search/FusionGroups` +
-     `EquivalenceVerifier`)**: `run_search` calls four stage functions in order,
-     backed by the pre-lowering group-hash `GroupEvaluator` and standalone
-     numerical equivalence verification.
-- **Status**: the 10 tactics compose the lock-respecting `synthesis/Rewrites`
-  primitives for placement, staging, reduction, tiling, and layout changes; a
-  few still edit placement fields directly where no primitive has matching
-  preconditions. Consolidation of remaining duplicated helpers is incremental:
-  `Pruner` still runs parts of its footprint simulator alongside
+  3. **Layer 3 (`estimates/` + `proposals/` + `schedule/Simulation` +
+     `synthesis/` + `tactics/`)**: `estimates/` provides schedule-dependent
+     analytical modeling (`ScheduleEstimate`, `Footprint`, `Roofline`, and
+     budget/clone-footprint helpers, kept separate from schedule-independent
+     `analysis/`); `schedule/Simulation` provides loop simulation,
+     `StageLoopMetadata`, `RVar`-sliced footprints, and
+     `SharedMemoryLivenessArena`; `proposals/` owns plain-data `Proposal` records
+     (`ProposalKind` + `ProposalFlags` bitmask, no `std::function`), domain
+     proposal generators, and `run_tactic_pipeline` (`Estimate → Propose →
+     Synthesize → Constrain`); `synthesis/` owns lock-respecting rewrite
+     primitives, tiling/reduction/MMA/GPU-staging builders, and pure
+     `Legalize`; and `tactics/` exposes 10 thin declarative `TacticDef`
+     wrappers registered in `TacticRegistry::default_registry()`.
+  4. **Layer 4 (`search/`)**: `search/Pruner` and `search/Capacity` gate
+     candidate feasibility and archetype diversity before compilation, while
+     `search/Search` runs four stage functions in order, backed by the
+     pre-lowering group-hash `GroupEvaluator`, online `SurrogateModel`, and
+     `EquivalenceVerifier`.
+- **Status**: all 10 tactics are thin declarative `TacticDef` wrappers routed
+  through `proposals/` and `synthesis/Rewrites` (with zero `std::function`
+  closures). Consolidation of remaining duplicated helpers is incremental:
+  `estimates/Footprint` still runs parts of its footprint simulator alongside
   `schedule/Simulation`, and some Roofline cost formulas remain shared across
-  `Fusion`, `RecomputeOrStore`, `Pruner`, and `SurrogateModel`.
+  `Fusion`, `RecomputeOrStore`, `estimates/Roofline`, and `SurrogateModel`.
 
 ______________________________________________________________________
 
@@ -760,6 +772,9 @@ ______________________________________________________________________
     "warp_or_simdgroup_width": 32,
     "max_threads_per_threadgroup": 1024,
     "max_threadgroup_dim_z": 64,
+    "max_threads_per_sm": 1024,
+    "max_blocks_per_sm": 32,
+    "registers_per_sm": 65536,
     "threadgroup_memory_bytes": 32768,
     "max_registers_per_thread": 255,
     "max_vector_load_bytes": 16,
@@ -1369,65 +1384,69 @@ ______________________________________________________________________
 
 [`README.md`](../README.md) maps every directory and module.
 
-### How `synthesis/`, `tactics/`, `pruner/`, and `search/` Work Together
+### How `estimates/`, `proposals/`, `synthesis/`, `tactics/`, and `search/` Work Together
 
-These four directories enforce a clean **mechanism vs. strategy vs. filter vs.
-policy** boundary so adding a new scheduling transformation, hardware unit,
-resource rule, or search algorithm stays localized to one layer:
+These directories enforce a clean **Estimate → Propose → Synthesize → Constrain**
+and **mechanism vs. strategy vs. policy** boundary so adding a new metric,
+proposal rule, hardware unit, resource check, or search algorithm stays
+localized to one layer:
 
 ```mermaid
 flowchart LR
-    S["search/<br/>(Orchestration &amp; Policy)<br/>Search, FusionGroups, Surrogate, Verifier"]
-    T["tactics/<br/>(Strategy &amp; Beam)<br/>10 tactics, TacticRegistry, BeamSearch"]
+    S["search/<br/>(Orchestration, Pruning &amp; Policy)<br/>Search, Pruner, Capacity, FusionGroups, Surrogate, Verifier"]
+    E["estimates/<br/>(Analytical Model)<br/>Estimates, Footprint, Roofline"]
+    T["tactics/<br/>(Declarative TacticDefs &amp; Beam)<br/>10 tactics, TacticRegistry, BeamSearch"]
+    P["proposals/<br/>(Plain-Data Intent &amp; Pipeline)<br/>Proposals, Builders, *Proposals"]
     Y["synthesis/<br/>(Mechanics &amp; Legalization)<br/>Rewrites, Tiling, Reduction, TensorTiler, StorageGPU, Legalize, Candidates"]
-    PR["pruner/<br/>(Phase 2 Analytical Gate)<br/>Footprint, Capacity, Roofline, Diversity Top-K"]
     RN["runner/<br/>(Compile &amp; Hardware Timing)"]
 
     S -- "1. Request moves<br/>(TacticContext + TacticTrigger)" --> T
-    T -- "2. Compose lock-safe<br/>primitive edits" --> Y
-    Y -- "3. Legalized ScheduleTree<br/>+ TacticAttribution" --> T
-    T -- "4. Raw subgraph candidates<br/>(Phase 2) or CEGAR moves (Phase 4)" --> S
-    S -- "5a. Phase 2: filter_and_rank_candidates()<br/>(hard capacity rules + Roofline + diversity)" --> PR
-    PR -- "5b. Top-K feasible seeds<br/>(default 24 / subgraph)" --> S
-    S -- "6. Surrogate-rank, compile &amp; benchmark" --> RN
-    RN -- "7. Measured wall time<br/>&amp; bottleneck telemetry" --> S
+    T -- "2. Stage 1: Estimate<br/>(one ScheduleEstimate per base_tree)" --> E
+    T -- "3. Stage 2: Propose<br/>(plain-data Proposal list)" --> P
+    P -- "4. Stage 3: Synthesize<br/>(lock-safe rewrite primitives)" --> Y
+    Y -- "5. Stage 4: Constrain<br/>(legalized, deduped ScheduleMoves)" --> S
+    S -- "6. Phase 2: filter_and_rank_candidates()<br/>(Capacity + Footprint/Roofline + diversity)" --> E
+    S -- "7. Surrogate-rank, compile &amp; benchmark" --> RN
+    RN -- "8. Measured wall time<br/>&amp; bottleneck telemetry" --> S
 ```
 
-| Layer                                | Question Answered                                                           | Owns                                                                                                                                                                                                                                                                                                                                                                                                                  | Does **Not** Own                                                                                             |
-| :----------------------------------- | :-------------------------------------------------------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :----------------------------------------------------------------------------------------------------------- |
-| **`synthesis/`** *(Mechanics)*       | *How do we construct and legalize a valid schedule transformation?*         | Lock-aware atomic rewrites (`Rewrites`), canonical root seed builders (`Candidates`), stateless loop/reduction/tensor/GPU-staging builders (`Tiling*`, `Reduction*`, `TensorTiler`, `StorageGPU`), and `Legalize` + `allowed_directives` repair.                                                                                                                                                                      | Search budgets, hardware benchmarking, telemetry, or choosing *which* high-level strategy to apply.          |
-| **`tactics/`** *(Strategy)*          | *What structural or hardware strategies should we propose from a schedule?* | The 10 orthogonal verb-noun tactics (`FuseSubgraph`, `ParallelizeReduction`, `PlaceFunc`, `ReorderStorage`, `SchedulePyramid`, `SplitConsumers`, `StageOperand`, `TileReduction`, `TuneExecution`, `TuneLoops`), unified trigger-filtered `TacticRegistry::default_registry()`, analytical multi-step chaining (`BeamSearch`), `<Tactic>:<Variant>` provenance rationales, and `explain_applied` / `diagnose_missed`. | Compiling, timing, budget management, or direct IR/lowering mutation outside `synthesis/` primitives.        |
-| **`pruner/`** *(Analytical Gate)*    | *Which raw Phase 2 candidates are hardware-feasible and worth compiling?*   | Subgraph `Footprint` propagation, `Capacity` checks (GPU shared mem, workgroup threads, registers, `memory_limit_bytes`, TLB estimation/repair), recompute-aware `Roofline` lower bounds, and archetype-diverse top-$K$ selection (`filter_and_rank_candidates`).                                                                                                                                                     | Mutating schedules for search (only non-mutating TLB repair), compiling/timing, or online surrogate fitting. |
-| **`search/`** *(Closed-Loop Policy)* | *Which candidates do we measure, accept, and iterate on within the budget?* | End-to-end phase orchestration (`screen_subgraph_groups` → `merge_tactical_groups` → `run_bottleneck_cegar` → `guard_and_confirm`), isomorphic subgraph transfer, fusion-group caching (`FusionGroups`), online `SurrogateModel` ranking, bottleneck ranking, and `EquivalenceVerifier`.                                                                                                                              | Low-level loop splitting rules, hardware MMA layouts, or ad-hoc schedule mutations.                          |
+| Layer                                      | Question Answered                                                           | Owns                                                                                                                                                                                                                                                                                                                                                                                                                        | Does **Not** Own                                                                                             |
+| :----------------------------------------- | :-------------------------------------------------------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :----------------------------------------------------------------------------------------------------------- |
+| **`estimates/`** *(Analytical Model)*      | *How fast, occupied, efficient, and cache-resident is a candidate tree?*    | Schedule-dependent `ScheduleEstimate` (`Estimates`: Occupancy, Efficiency, AI, Reuse, Register Pressure, Halo Inflation, Compile Cost, budget & diagnostic helpers), tile-halo `Footprint` propagation, and recompute-aware `Roofline` lower bounds.                                                                                                                                                                        | Mutating schedules, hard search rejections, or compiling/timing.                                             |
+| **`synthesis/`** *(Mechanics)*             | *How do we construct and legalize a valid schedule transformation?*         | Lock-aware atomic rewrites & loop mutations (`Rewrites`), canonical root seed builders (`Candidates`), stateless loop/reduction/tensor/MMA/GPU-staging builders (`Tiling*`, `Reduction*`, `TensorTiler`, `StorageGPU`), and `Legalize` + `allowed_directives` repair.                                                                                                                                                       | Search budgets, hardware benchmarking, telemetry, or choosing *which* high-level strategy to apply.          |
+| **`proposals/`** *(Intent & Pipeline)*     | *What concrete schedule proposals should be emitted and materialized?*      | Plain-data `Proposal` (`ProposalKind` + `ProposalFlags` bitmask, no `std::function`), reusable Level-A `Builders`, `run_tactic_pipeline` (`Estimate → Propose → Synthesize → Constrain`), and domain-grouped proposal generators (`Execution`, `Fusion`, `Loop`, `Placement`, `Pyramid`, `Reduction`, `Split`, `Staging`).                                                                                                     | Search orchestration, benchmarking, or direct IR lowering.                                                   |
+| **`tactics/`** *(Declarative Strategy)*    | *Which strategy triggers apply, and how are applied/missed moves explained?* | Thin declarative `TacticDef` registrations for the 10 orthogonal verb-noun tactics (`FuseSubgraph`, `ParallelizeReduction`, `PlaceFunc`, `ReorderStorage`, `SchedulePyramid`, `SplitConsumers`, `StageOperand`, `TileReduction`, `TuneExecution`, `TuneLoops`), `TacticRegistry::default_registry()`, analytical `BeamSearch`, and `explain_applied` / `diagnose_missed`.                                                       | Low-level synthesis mechanics, compiling, timing, or budget management.                                      |
+| **`search/`** *(Pruning & Closed-Loop Policy)* | *Which candidates are feasible, measured, accepted, and iterated on?*  | Phase 2 analytical gate (`Pruner::filter_and_rank_candidates`, `Capacity` checks & non-mutating TLB repair), end-to-end phase orchestration (`screen_subgraph_groups` → `merge_tactical_groups` → `run_bottleneck_cegar` → `guard_and_confirm`), isomorphic subgraph transfer, `FusionGroups`, online `SurrogateModel`, bottleneck ranking, and `EquivalenceVerifier`.                                                      | Low-level loop splitting rules, hardware MMA layouts, or ad-hoc schedule mutations.                          |
 
-**Concrete lifecycle of a schedule (and exactly where `pruner/` runs):**
+**Concrete lifecycle of a schedule (and where `estimates/` and `search/Pruner` run):**
 
 1. **Seeding (`search/` → `synthesis/Candidates` → `tactics/BeamSearch`)**: In
    Phase 2, `search/Search` calls `enumerate_subgraph_candidates` for each
    subgraph. `synthesis/Candidates` builds canonical root seeds using
    `Tiling*`/`Reduction*`, then calls `tactics/BeamSearch` over
    `TacticRegistry::default_registry()`
-   (`TacticTrigger::Seed | TacticTrigger::GroupMerge`) to expand multi-step
-   tactic chains, legalizing every move via `synthesis/Legalize`.
-2. **Analytical pruning (`search/` → `pruner/filter_and_rank_candidates`)**:
+   (`TacticTrigger::Seed | TacticTrigger::GroupMerge`) through
+   `proposals/run_tactic_pipeline` (`Estimate → Propose → Synthesize → Constrain`)
+   to expand multi-step tactic chains, legalizing every move via `synthesis/Legalize`.
+2. **Analytical pruning (`search/Search` → `search/Pruner`)**:
    Still in Phase 2 — *before* any Halide lowering or worker compilation —
    `search/Search` passes each subgraph's raw pool into
-   `filter_and_rank_candidates()`. `pruner/` deduplicates by `structural_hash`,
-   evaluates `Footprint` and the `Capacity` checks (dropping infeasible
-   schedules with soft-bounded fallback if all fail), scores survivors with
-   `Roofline`, and retains at most `options.num_candidates` (default 24)
-   archetype-diverse winners per subgraph. (Outside search, `schedule/Explainer`
-   also queries `pruner/Capacity` to emit human-readable hardware-check notes in
-   `.schedule.h`.)
+   `filter_and_rank_candidates()`. `search/Pruner` deduplicates by
+   `structural_hash`, runs `estimates/Footprint` and `search/Capacity` checks
+   (dropping infeasible schedules with soft-bounded fallback if all fail),
+   scores survivors with `estimates/Roofline`, and retains at most
+   `options.num_candidates` (default 24) archetype-diverse winners per subgraph.
+   (Outside search, `schedule/Explainer` queries `estimates/Estimates` to emit
+   human-readable hardware-check notes in `.schedule.h`.)
 3. **Group screening & cross-cut merges (`search/` → `runner/`)**:
    `search/Search` screens the pruned subgraph top-$K$ in parallel workers,
    grafts winners together, and runs `default_registry()` at
    `TacticTrigger::GroupMerge` to fuse across soft cuts.
-4. **Bottleneck-directed CEGAR (`search/` → `tactics/` → `synthesis/`)**:
+4. **Bottleneck-directed CEGAR (`search/` → `tactics/` → `proposals/` → `synthesis/`)**:
    `search/Search` reads per-Func telemetry from `runner/`, ranks the hottest
    Funcs as bottlenecks, queries `TacticRegistry::default_registry()` with
    `TacticTrigger::Cegar`, ranks proposed moves directly with `SurrogateModel`
-   (no `pruner/` re-invocation needed — Phase 4 moves are already legalized and
+   (no `Pruner` re-invocation needed — Phase 4 moves are already legalized and
    scored with Roofline + online hardware observations), benchmarks the top
    batch, and accepts only measured improvements.
 

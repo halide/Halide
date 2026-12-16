@@ -304,6 +304,9 @@ ScheduleTree generate_baseline_schedule(const FuncGraphInfo &dag,
         }
     }
 
+    if (is_directive_allowed(tuning.grammar, ScheduleDirective::ComputeInline)) {
+        inline_cheaper_to_recompute(tree, dag);
+    }
     legalize_schedule(tree, dag, nullptr, target, hw, tuning);
     return tree;
 }
@@ -333,7 +336,6 @@ std::vector<ScheduleTree> build_canonical_tactical_seeds(const FuncGraphInfo &da
         }
     };
 
-    push_seed(baseline);
     ScheduleTree recomp = baseline;
     if (is_directive_allowed(gtune, ScheduleDirective::ComputeInline)) {
         inline_cheaper_to_recompute(recomp, dag);

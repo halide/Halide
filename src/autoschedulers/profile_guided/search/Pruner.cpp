@@ -1,10 +1,10 @@
-#include "pruner/Pruner.h"
+#include "search/Pruner.h"
 
 #include "ASLog.h"
 #include "analysis/Dataflow.h"
-#include "pruner/Capacity.h"
-#include "pruner/Footprint.h"
-#include "pruner/Roofline.h"
+#include "estimates/Footprint.h"
+#include "estimates/Roofline.h"
+#include "search/Capacity.h"
 #include "synthesis/Candidates.h"
 
 #include <algorithm>
@@ -450,8 +450,39 @@ struct EvaluatedCandidate {
     ScheduleTree tree;
     uint64_t hash = 0;
     double roofline_ns = 0.0;
+    int gpu_tiebreak = 0;
     DiversitySignature sig;
 };
+
+// Tie-break score (higher is better) for GPU schedules with equal Roofline bounds: prefers
+// full-warp X coalescing (`tile_x >= warp`) and higher threadgroup occupancy up to
+// `min(max_threads_per_threadgroup, 8 * warp)` instead of breaking ties by structural hash.
+int compute_gpu_block_tiebreak_score(const ScheduleTree &candidate,
+                                     const FuncGraphInfo &dag,
+                                     const Subgraph *sg,
+                                     const HardwareProfile &hw) {
+    if (!sg || sg->func_indices.empty()) {
+        return 0;
+    }
+    const int sink_idx = !sg->root_cut_func_indices.empty() ?
+                             sg->root_cut_func_indices.back() :
+                             sg->func_indices.back();
+    if (sink_idx < 0 || static_cast<size_t>(sink_idx) >= dag.nodes.size()) {
+        return 0;
+    }
+    const FuncScheduleSpec *spec = find_spec(candidate, dag.nodes[static_cast<size_t>(sink_idx)]);
+    if (!spec || spec->stages.empty()) {
+        return 0;
+    }
+    const int warp = (std::max)(1, hw.gpu.warp_or_simdgroup_width);
+    const int target_threads =
+        (std::min)((std::max)(warp, hw.gpu.max_threads_per_threadgroup), warp * 8);
+    const int bx = (std::max)(1, spec->tile_x);
+    const int by = (std::max)(1, spec->tile_y);
+    const int threads = (std::min)(target_threads, bx * by);
+    const int coalesced_bonus = (bx >= warp) ? (target_threads + 1) : 0;
+    return coalesced_bonus + threads;
+}
 
 // Deduplicates input schedules by `structural_hash()`, preserving first-seen order.
 std::vector<ScheduleTree> deduplicate_candidates_by_hash(std::vector<ScheduleTree> candidates) {
@@ -618,14 +649,16 @@ std::vector<ScheduleTree> filter_and_rank_candidates(std::vector<ScheduleTree> c
                                      compute_diversity_signature(cand, dag, *sg, is_gpu, tuning.pruner) :
                                      DiversitySignature{"default", "default"};
 
+        const int gpu_tb = is_gpu ? compute_gpu_block_tiebreak_score(cand, dag, sg, hw) : 0;
         const auto existing_it = feasible_by_hash.find(post_hash);
         if (existing_it == feasible_by_hash.end()) {
             feasible_by_hash[post_hash] = feasible.size();
             feasible.push_back(EvaluatedCandidate{
-                std::move(cand), post_hash, dec.roofline_lower_bound_ns, std::move(sig)});
+                std::move(cand), post_hash, dec.roofline_lower_bound_ns, gpu_tb, std::move(sig)});
         } else if (dec.roofline_lower_bound_ns < feasible[existing_it->second].roofline_ns) {
             feasible[existing_it->second].tree = std::move(cand);
             feasible[existing_it->second].roofline_ns = dec.roofline_lower_bound_ns;
+            feasible[existing_it->second].gpu_tiebreak = gpu_tb;
             feasible[existing_it->second].sig = std::move(sig);
         }
     }
@@ -652,6 +685,9 @@ std::vector<ScheduleTree> filter_and_rank_candidates(std::vector<ScheduleTree> c
               [](const EvaluatedCandidate &a, const EvaluatedCandidate &b) {
                   if (a.roofline_ns != b.roofline_ns) {
                       return a.roofline_ns < b.roofline_ns;
+                  }
+                  if (a.gpu_tiebreak != b.gpu_tiebreak) {
+                      return a.gpu_tiebreak > b.gpu_tiebreak;
                   }
                   return a.hash < b.hash;
               });

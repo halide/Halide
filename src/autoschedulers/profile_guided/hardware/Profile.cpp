@@ -234,6 +234,9 @@ void apply_target_cpu_defaults(const Target &t, HardwareProfile &hw) {
             apply_cpu_preset(t.os == Target::MacOS ? kAppleMacPreset : kAppleIOSPreset, hw);
             hw.gpu.threadgroup_memory_bytes = 32 * KiB;
             hw.gpu.max_registers_per_thread = 128;
+            hw.gpu.max_threads_per_sm = 1024;
+            hw.gpu.max_blocks_per_sm = 32;
+            hw.gpu.registers_per_sm = 65536;
         } else {
             apply_cpu_preset(kArmPreset, hw);
             if (t.os == Target::Android) {
@@ -1622,6 +1625,9 @@ void parse_gpu_info_json(const std::map<std::string, JsonValue> &gpu, GPUInfo *o
     json_read_int(gpu, "gpu", "warp_or_simdgroup_width", 1, &out->warp_or_simdgroup_width, kLabel);
     json_read_int(gpu, "gpu", "max_threads_per_threadgroup", 1, &out->max_threads_per_threadgroup, kLabel);
     json_read_int(gpu, "gpu", "max_threadgroup_dim_z", 1, &out->max_threadgroup_dim_z, kLabel);
+    json_read_int(gpu, "gpu", "max_threads_per_sm", 1, &out->max_threads_per_sm, kLabel);
+    json_read_int(gpu, "gpu", "max_blocks_per_sm", 1, &out->max_blocks_per_sm, kLabel);
+    json_read_int(gpu, "gpu", "registers_per_sm", 1, &out->registers_per_sm, kLabel);
     json_read_uint64(gpu, "gpu", "threadgroup_memory_bytes", 0, &out->threadgroup_memory_bytes, kLabel);
     json_read_int(gpu, "gpu", "max_registers_per_thread", 1, &out->max_registers_per_thread, kLabel);
     json_read_int(gpu, "gpu", "max_vector_load_bytes", 1, &out->max_vector_load_bytes, kLabel);
@@ -1784,6 +1790,15 @@ std::string HardwareProfile::to_json() const {
         .field("shared_bank_width_bytes", gpu.shared_bank_width_bytes);
     if (gpu.max_threadgroup_dim_z > 0 && gpu.max_threadgroup_dim_z != 64) {
         w.field("max_threadgroup_dim_z", gpu.max_threadgroup_dim_z);
+    }
+    if (gpu.max_threads_per_sm > 0 && gpu.max_threads_per_sm != 1536) {
+        w.field("max_threads_per_sm", gpu.max_threads_per_sm);
+    }
+    if (gpu.max_blocks_per_sm > 0 && gpu.max_blocks_per_sm != 16) {
+        w.field("max_blocks_per_sm", gpu.max_blocks_per_sm);
+    }
+    if (gpu.registers_per_sm > 0 && gpu.registers_per_sm != 65536) {
+        w.field("registers_per_sm", gpu.registers_per_sm);
     }
     if (gpu.unified_memory) {
         w.field("unified_memory", true);

@@ -1,11 +1,12 @@
-#ifndef HALIDE_PROFILE_GUIDED_PRUNER_CAPACITY_H
-#define HALIDE_PROFILE_GUIDED_PRUNER_CAPACITY_H
+#ifndef HALIDE_PROFILE_GUIDED_SEARCH_CAPACITY_H
+#define HALIDE_PROFILE_GUIDED_SEARCH_CAPACITY_H
 
 // Analytical capacity rules (Equations 1-4): L1D/GPUShared working-set cap, cluster L2 and
 // memory-limit cap, span-aware TLB page guard with in-place repair, and register unroll cap.
 
+#include "estimates/Footprint.h"
 #include "hardware/Model.h"
-#include "pruner/Footprint.h"
+#include "search/Pruner.h"
 
 #include <cstdint>
 #include <string>
@@ -16,14 +17,11 @@ namespace Internal {
 namespace Autoscheduler {
 namespace ProfileGuided {
 
-// Appends hardware-level stage diagnostic notes (narrow SIMD width, partial warp threadgroups,
-// under-parallelized CPU root tasks) for `Explainer` from `HardwareModel` capabilities.
-void diagnose_stage_hardware_checks(const FuncNode &node,
-                                    const FuncScheduleSpec &spec,
-                                    size_t stage_pos,
-                                    bool at_root,
-                                    const HardwareModel &hw_model,
-                                    std::vector<std::string> &checks_out);
+// Which rule rejected a candidate, and the human-readable reject message.
+struct Rejection {
+    RejectKind kind = RejectKind::None;
+    std::string reason;
+};
 
 // Equation 1: L1D (CPU) / Shared-Memory & Threadgroup (GPU) Inner Working-Set Cap.
 bool evaluate_l1_and_gpu_shared(ScheduleTree &candidate,
@@ -34,14 +32,6 @@ bool evaluate_l1_and_gpu_shared(ScheduleTree &candidate,
                                 bool is_gpu,
                                 Rejection *rejection,
                                 const TuningConfig &tuning);
-
-// Estimates the product of outer parallel (CPU) or `GPUBlock` (GPU) loop trip counts on
-// stage 0 of `node`. Pure function.
-uint64_t estimate_parallel_trips(const FuncNode &node,
-                                 const FuncScheduleSpec &spec,
-                                 uint64_t tx,
-                                 uint64_t ty,
-                                 bool is_gpu);
 
 // Equation 2: Cluster-Shared L2 Line/Tile-Buffer Cap & Peak Memory Limit.
 // Annotates `est_l2_bytes` on `ComputeRoot` Funcs and rejects schedules exceeding per-thread
@@ -91,4 +81,4 @@ bool evaluate_register_unroll_cap(const ScheduleTree &candidate,
 }  // namespace Internal
 }  // namespace Halide
 
-#endif  // HALIDE_PROFILE_GUIDED_PRUNER_CAPACITY_H
+#endif  // HALIDE_PROFILE_GUIDED_SEARCH_CAPACITY_H

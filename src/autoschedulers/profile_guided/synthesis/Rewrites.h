@@ -133,6 +133,28 @@ bool place_root_keep_loops(ScheduleTree &tree,
                            int func_idx,
                            bool parallelize_outermost = false);
 
+// Clears `compute_with` links targeting or originating from `func_name`.
+void clear_compute_with_links(ScheduleTree &tree, const std::string &func_name);
+
+// Schedule-tree & stage-loop structural queries and in-place loop mutations.
+bool is_var_referenced_externally(const ScheduleTree &tree,
+                                  const std::string &func_name,
+                                  const std::string &var_name);
+bool has_upstream_attached_producers(const ScheduleTree &tree, const std::string &func_name);
+LoopAnnotation get_loop_annotation(const StageScheduleSpec &st, const std::string &var);
+void set_loop_annotation(StageScheduleSpec &st,
+                         const std::string &var,
+                         LoopAnnotation ann,
+                         bool is_rvar = false);
+bool is_fused_source_var(const StageScheduleSpec &st, const std::string &var);
+void split_loop_in_place(StageScheduleSpec &st,
+                         const std::string &var,
+                         const std::string &outer,
+                         const std::string &inner,
+                         int factor,
+                         TailStrategy tail,
+                         bool is_rvar);
+
 }  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal

@@ -1170,6 +1170,242 @@ PipelineWork compute_pipeline_work(const FuncGraphInfo &dag) {
     return work;
 }
 
+bool is_zero_alu_alias(const FuncGraphInfo &dag,
+                       const FuncNode &node,
+                       bool allow_gpu_shared_hub_producer) {
+    if (node.stages.size() != 1 || !node.stages[0].is_pure ||
+        node.stages[0].ops.total_alu_ops() != 0 || node.stages[0].ops.loads != 1 ||
+        node.producers.size() != 1 || node.incoming_edges.size() != 1) {
+        return false;
+    }
+    const FuncNode *pnode = dag.find_node(node.producers[0]);
+    if (!pnode) {
+        return false;
+    }
+    const bool materialized_producer =
+        (pnode->stages.size() >= 2 || pnode->is_structural_cut || !can_inline_func(*pnode) ||
+         (allow_gpu_shared_hub_producer && pnode->consumers.size() >= 2));
+    if (!materialized_producer) {
+        return false;
+    }
+    const AccessRelation &rel = node.incoming_edges[0].relation;
+    if (rel.call_site_count != 1 || rel.dims.empty()) {
+        return false;
+    }
+    for (size_t d = 0; d < rel.dims.size(); ++d) {
+        const DimRelation &dr = rel.dims[d];
+        if (!dr.is_identity_on(static_cast<int>(d)) && dr.kind != CoordKind::Invariant) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool has_resample_or_stencil_out(const FuncGraphInfo &dag, const FuncNode &node) {
+    for (const std::string &cn : node.consumers) {
+        if (const FuncNode *cnode = dag.find_node(cn)) {
+            for (const EdgeFootprint &ef : cnode->incoming_edges) {
+                if (ef.producer_name == node.name &&
+                    (ef.is_downsample || ef.is_upsample || !ef.is_pointwise)) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+bool is_spatially_thread_private(const FuncGraphInfo &dag, const FuncNode &node) {
+    for (const std::string &cname : node.consumers) {
+        const FuncNode *cn = dag.find_node(cname);
+        if (!cn) {
+            continue;
+        }
+        for (const EdgeFootprint &ef : cn->incoming_edges) {
+            if (ef.producer_name != node.name) {
+                continue;
+            }
+            if (ef.has_data_dependent_gather || ef.is_upsample || ef.is_downsample || !ef.is_pointwise) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool all_in_subgraph_edges_pointwise(const FuncGraphInfo &dag,
+                                     const FuncNode &producer,
+                                     const std::set<int> &sg_set) {
+    bool any = false;
+    for (const std::string &cname : producer.consumers) {
+        const FuncNode *cnode = dag.find_node(cname);
+        if (!cnode || sg_set.count(cnode->topo_index) == 0) {
+            continue;
+        }
+        for (const EdgeFootprint &ef : cnode->incoming_edges) {
+            if (ef.producer_name != producer.name) {
+                continue;
+            }
+            any = true;
+            if (!ef.is_pointwise) {
+                return false;
+            }
+        }
+    }
+    return any;
+}
+
+bool is_sparse_work_reducing_producer(const FuncGraphInfo &dag,
+                                      const FuncNode &node,
+                                      double sparse_inline_max_work_ratio) {
+    if (sparse_inline_max_work_ratio <= 0.0 || node.consumers.empty() ||
+        node.estimated_root_points < 64) {
+        return false;
+    }
+    double total_evals = 0.0;
+    for (const std::string &cname : node.consumers) {
+        const FuncNode *cnode = dag.find_node(cname);
+        if (!cnode || is_extern_func(*cnode)) {
+            return false;
+        }
+        int sites = 0;
+        for (const EdgeFootprint &ef : cnode->incoming_edges) {
+            if (ef.producer_name != node.name) {
+                continue;
+            }
+            const StageAnalysis *csa = find_stage_analysis(*cnode, ef.consumer_stage);
+            if (csa && !csa->rvars.empty()) {
+                return false;
+            }
+            sites += (std::max)(1, ef.call_site_count);
+        }
+        total_evals += static_cast<double>((std::max)(1, sites)) *
+                       static_cast<double>((std::max<int64_t>)(1, cnode->estimated_root_points));
+    }
+    return total_evals <= sparse_inline_max_work_ratio *
+                              static_cast<double>((std::max<int64_t>)(1, node.estimated_root_points));
+}
+
+bool is_cegar_hard_cut(const FuncNode &node) {
+    return node.is_output || node.is_extern || node.pyramid_octave >= 1 ||
+           node.cut_reason == CutReason::MultiscaleBoundary ||
+           node.cut_reason == CutReason::HistogramScatter ||
+           node.cut_reason == CutReason::SequentialRecurrence ||
+           node.cut_reason == CutReason::DataDependentGather;
+}
+
+std::vector<const FuncNode *> find_gather_consumers(
+    const FuncGraphInfo &dag,
+    const FuncNode &producer,
+    const std::set<std::pair<std::string, std::string>> &sparse_gather_edges) {
+    std::vector<int64_t> prod_exts;
+    prod_exts.reserve(producer.root_bounds.size());
+    for (const DimBound &db : producer.root_bounds) {
+        prod_exts.push_back(db.extent_est);
+    }
+    std::vector<const FuncNode *> result;
+    for (const std::string &cname : producer.consumers) {
+        const FuncNode *cn = dag.find_node(cname);
+        if (!cn) {
+            continue;
+        }
+        bool edge_gathers = sparse_gather_edges.count({producer.name, cn->name}) > 0;
+        for (const EdgeFootprint &ef : cn->incoming_edges) {
+            if (ef.producer_name != producer.name) {
+                continue;
+            }
+            if (ef.has_data_dependent_gather) {
+                edge_gathers = true;
+                break;
+            }
+            for (size_t d = 0; d < ef.relation.dims.size() && d < prod_exts.size(); ++d) {
+                if (ef.relation.dims[d].is_data_dependent() &&
+                    ef.relation.dims[d].distinct_exprs > 0 &&
+                    ef.relation.dims[d].distinct_exprs < prod_exts[d]) {
+                    edge_gathers = true;
+                    break;
+                }
+            }
+            if (edge_gathers) {
+                break;
+            }
+        }
+        if (edge_gathers) {
+            result.push_back(cn);
+        }
+    }
+    return result;
+}
+
+std::vector<int> collect_clone_candidates(const FuncGraphInfo &dag, const FuncNode &focus_node) {
+    std::vector<int> candidate_indices = {focus_node.topo_index};
+    std::set<int> seen_cand = {focus_node.topo_index};
+    for (const std::string &pname : focus_node.producers) {
+        if (const FuncNode *pn = dag.find_node(pname)) {
+            if (seen_cand.insert(pn->topo_index).second) {
+                candidate_indices.push_back(pn->topo_index);
+            }
+            for (const std::string &gpname : pn->producers) {
+                if (const FuncNode *gpn = dag.find_node(gpname)) {
+                    if (seen_cand.insert(gpn->topo_index).second) {
+                        candidate_indices.push_back(gpn->topo_index);
+                    }
+                }
+            }
+        }
+    }
+    return candidate_indices;
+}
+
+const FuncNode *find_amx_rhs_operand(const FuncGraphInfo &dag, const FuncNode &prod_node) {
+    for (const EdgeFootprint &ef : prod_node.incoming_edges) {
+        if (ef.consumer_stage != 1 || ef.relation.dims.size() != 2) {
+            continue;
+        }
+        const FuncNode *cand_p = dag.find_node(ef.producer_name);
+        if (!cand_p || is_extern_func(*cand_p) || cand_p->stages.size() != 1 ||
+            !cand_p->stages[0].rvars.empty() || cand_p->root_bounds.size() != 2) {
+            continue;
+        }
+        if (ef.relation.dims[0].is_identity_on(0) &&
+            ef.relation.dims[1].kind == CoordKind::Affine &&
+            ef.relation.dims[1].depends_on_rvar &&
+            ef.relation.dims[1].var_ordinal == 2) {
+            return cand_p;
+        }
+    }
+    return nullptr;
+}
+
+const FuncNode *find_mma_epilogue_node(const FuncGraphInfo &dag,
+                                       const FuncNode &prod_node,
+                                       int min_tile_n,
+                                       int min_tile_m) {
+    if (prod_node.is_output || prod_node.consumers.size() != 1) {
+        return nullptr;
+    }
+    const FuncNode *epilogue = dag.find_node(prod_node.consumers[0]);
+    if (!epilogue || is_extern_func(*epilogue) || epilogue->stages.size() != 1 ||
+        !epilogue->stages[0].rvars.empty() || epilogue->root_bounds.size() != 2) {
+        return nullptr;
+    }
+    bool is_identity_edge = false;
+    for (const EdgeFootprint &ef : epilogue->incoming_edges) {
+        if (ef.producer_name == prod_node.name && ef.relation.is_pointwise_identity()) {
+            is_identity_edge = true;
+            break;
+        }
+    }
+    if (!is_identity_edge) {
+        return nullptr;
+    }
+    if (epilogue->root_bounds[0].extent_est < min_tile_n ||
+        epilogue->root_bounds[1].extent_est < min_tile_m) {
+        return nullptr;
+    }
+    return epilogue;
+}
+
 }  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal

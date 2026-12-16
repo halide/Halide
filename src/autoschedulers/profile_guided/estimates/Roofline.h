@@ -1,9 +1,10 @@
-#ifndef HALIDE_PROFILE_GUIDED_PRUNER_ROOFLINE_H
-#define HALIDE_PROFILE_GUIDED_PRUNER_ROOFLINE_H
+#ifndef HALIDE_PROFILE_GUIDED_ESTIMATES_ROOFLINE_H
+#define HALIDE_PROFILE_GUIDED_ESTIMATES_ROOFLINE_H
 
-// Equation 5: Recompute- & Fanout-Aware Roofline Lower-Bound Latency Scorer.
+// Equation 5: Recompute- & Fanout-Aware Roofline Lower-Bound Latency Estimator.
 
-#include "pruner/Footprint.h"
+#include "Config.h"
+#include "estimates/Footprint.h"
 
 namespace Halide {
 namespace Internal {
@@ -29,4 +30,4 @@ void evaluate_roofline_lower_bound(ScheduleTree &candidate,
 }  // namespace Internal
 }  // namespace Halide
 
-#endif  // HALIDE_PROFILE_GUIDED_PRUNER_ROOFLINE_H
+#endif  // HALIDE_PROFILE_GUIDED_ESTIMATES_ROOFLINE_H

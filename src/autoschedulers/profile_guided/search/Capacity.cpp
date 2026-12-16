@@ -1,4 +1,4 @@
-#include "pruner/Capacity.h"
+#include "search/Capacity.h"
 
 #include "ASLog.h"
 #include "analysis/Dataflow.h"
@@ -732,46 +732,6 @@ bool evaluate_l1_and_gpu_shared(ScheduleTree &candidate,
         return evaluate_gpu_shared_working_set(candidate, dag, sg, plan, hw, rejection);
     }
     return evaluate_cpu_l1_working_set(candidate, dag, sg, plan, hw, rejection, tuning);
-}
-
-uint64_t estimate_parallel_trips(const FuncNode &node,
-                                 const FuncScheduleSpec &spec,
-                                 uint64_t tx,
-                                 uint64_t ty,
-                                 bool is_gpu) {
-    const StageScheduleSpec *st0 = find_stage_spec(spec, 0);
-    if (st0 == nullptr) {
-        return 1ULL;
-    }
-    const auto var_extents = compute_stage_var_extents(node, spec, 0);
-    const LoopAnnotation target_ann = is_gpu ? LoopAnnotation::GPUBlock : LoopAnnotation::Parallel;
-    const uint64_t w = dim_extent_u64(node, 0);
-    const uint64_t h = dim_extent_u64(node, 1);
-
-    uint64_t trips = 1ULL;
-    bool found = false;
-    for (const auto &b : st0->bindings) {
-        if (b.annotation != target_ann) {
-            continue;
-        }
-        found = true;
-        const auto it = var_extents.find(b.var);
-        uint64_t ext = 1ULL;
-        if (it != var_extents.end()) {
-            ext = it->second;
-        } else if (b.var.find("tile") != std::string::npos ||
-                   b.var.find("fused") != std::string::npos) {
-            ext = saturating_mul_u64(ceil_div_u64(w, tx), ceil_div_u64(h, ty));
-        } else if (!b.var.empty() && b.var[0] == 'y') {
-            ext = ceil_div_u64(h, ty);
-        } else if (!b.var.empty() && b.var[0] == 'x') {
-            ext = ceil_div_u64(w, tx);
-        } else {
-            ext = (std::max)(uint64_t{1}, ceil_div_u64(h, ty));
-        }
-        trips = saturating_mul_u64(trips, (std::max)(uint64_t{1}, ext));
-    }
-    return found ? (std::max)(uint64_t{1}, trips) : 1ULL;
 }
 
 bool evaluate_l2_and_memory_limit(ScheduleTree &candidate,
@@ -1589,79 +1549,6 @@ bool evaluate_and_repair_tlb_pages(ScheduleTree &candidate,
         }
     }
     return true;
-}
-
-void diagnose_stage_hardware_checks(const FuncNode &node,
-                                    const FuncScheduleSpec &spec,
-                                    size_t stage_pos,
-                                    bool at_root,
-                                    const HardwareModel &hw_model,
-                                    std::vector<std::string> &checks_out) {
-    if (stage_pos >= spec.stages.size()) {
-        return;
-    }
-    const StageScheduleSpec &st = spec.stages[stage_pos];
-    const HardwareProfile &hw = hw_model.raw_profile;
-    const bool is_gpu = hw_model.caps.is_gpu;
-    const StageLoopMetadata li = compute_stage_loop_metadata(node, spec, stage_pos, at_root);
-    const Type t = node.output_types.empty() ? Float(32) : node.output_types[0];
-    const int threads = (std::max)(1, hw.core_topology.effective_threads());
-
-    auto origin_of = [&](const std::string &var) {
-        auto it = li.origin_dim.find(var);
-        return it == li.origin_dim.end() ? var : it->second;
-    };
-    auto extent_of = [&](const std::string &var) -> int64_t {
-        auto it = li.known_extent.find(var);
-        return it == li.known_extent.end() ? 0 : it->second;
-    };
-
-    int64_t tasks = 1;
-    bool tasks_known = true;
-    bool any_par = false;
-    int64_t gpu_threads = 1;
-    bool any_gpu_thread = false;
-    for (const LoopBinding &b : st.bindings) {
-        const int64_t e = extent_of(b.var);
-        const std::string dim = origin_of(b.var);
-        switch (b.annotation) {
-        case LoopAnnotation::Parallel:
-            any_par = true;
-            tasks_known = tasks_known && e > 0;
-            tasks *= (std::max<int64_t>)(1, e);
-            break;
-        case LoopAnnotation::Vectorize: {
-            const int natural = is_gpu ? 1 : (std::max)(1, hw.simd.natural_lanes(t));
-            if (!is_gpu && e > 0 && e < natural) {
-                checks_out.push_back("vectors over " + dim + " are " + std::to_string(e) +
-                                     " lanes, narrower than the native " + std::to_string(natural) +
-                                     " for " + format_type_name(t) + ".");
-            }
-            break;
-        }
-        case LoopAnnotation::GPUThread:
-        case LoopAnnotation::GPULane:
-            any_gpu_thread = true;
-            gpu_threads *= (std::max<int64_t>)(1, e);
-            break;
-        default:
-            break;
-        }
-    }
-
-    if (is_gpu && any_gpu_thread) {
-        const int warp = (std::max)(1, hw_model.caps.warp_width);
-        if (gpu_threads < warp) {
-            checks_out.push_back("blocks have " + std::to_string(gpu_threads) +
-                                 " threads, fewer than one " + std::to_string(warp) + "-thread warp.");
-        } else if (gpu_threads % warp != 0) {
-            checks_out.push_back(std::to_string(gpu_threads) + " threads per block is not a multiple of the " +
-                                 std::to_string(warp) + "-thread warp.");
-        }
-    } else if (!is_gpu && any_par && at_root && st.stage_index == 0 && tasks_known && tasks < threads) {
-        checks_out.push_back("only " + std::to_string(tasks) + " parallel tasks for " +
-                             std::to_string(threads) + " hardware threads, so some cores sit idle.");
-    }
 }
 
 }  // namespace ProfileGuided

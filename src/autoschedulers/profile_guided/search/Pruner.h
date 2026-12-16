@@ -1,5 +1,5 @@
-#ifndef HALIDE_PROFILE_GUIDED_PRUNER_PRUNER_H
-#define HALIDE_PROFILE_GUIDED_PRUNER_PRUNER_H
+#ifndef HALIDE_PROFILE_GUIDED_SEARCH_PRUNER_H
+#define HALIDE_PROFILE_GUIDED_SEARCH_PRUNER_H
 
 #include "Config.h"
 #include "analysis/Analyzer.h"
@@ -83,4 +83,4 @@ std::vector<ScheduleTree> filter_and_rank_candidates(std::vector<ScheduleTree> c
 }  // namespace Internal
 }  // namespace Halide
 
-#endif  // HALIDE_PROFILE_GUIDED_PRUNER_PRUNER_H
+#endif  // HALIDE_PROFILE_GUIDED_SEARCH_PRUNER_H

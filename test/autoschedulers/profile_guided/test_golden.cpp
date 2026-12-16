@@ -17,7 +17,7 @@
 #include "analysis/ProxyTrace.h"
 #include "hardware/Model.h"
 #include "hardware/Profile.h"
-#include "pruner/Pruner.h"
+#include "search/Pruner.h"
 #include "runner/Protocol.h"
 #include "runner/Runner.h"
 #include "schedule/Emitter.h"

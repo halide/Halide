@@ -3,10 +3,12 @@
 #include "pgas_test_util.h"
 
 #include "analysis/ProxyTrace.h"
+#include "estimates/Estimates.h"
 #include "hardware/Model.h"
-#include "pruner/Capacity.h"
-#include "pruner/Footprint.h"
-#include "pruner/Pruner.h"
+#include "proposals/Builders.h"
+#include "search/Capacity.h"
+#include "estimates/Footprint.h"
+#include "search/Pruner.h"
 #include "schedule/Simulation.h"
 #include "synthesis/Candidates.h"
 #include "synthesis/Reduction.h"
@@ -369,6 +371,77 @@ PGAS_TEST(split_cone_shared_cap_and_stage_index_lookup) {
     const StageLoopMetadata meta = compute_stage_loop_metadata(fake_node, fake_spec, /*stage_idx=*/1, true);
     PGAS_CHECK(meta.est_extent.count("xi") == 1 && meta.est_extent.at("xi") == 8);
     PGAS_CHECK(meta.est_extent.count("xo") == 1 && meta.est_extent.at("xo") == 8);
+    return true;
+}
+
+// `estimate_schedule` computes GPU SM occupancy (bounded by threads/SM, shared mem, and registers),
+// wave/tile/halo/coalescing efficiency, arithmetic intensity, reuse, and compile cost from
+// `HardwareProfile` limits, and `run_tactic_pipeline` runs Estimate -> Propose -> Synthesize -> Constrain.
+PGAS_TEST(estimates_and_proposal_pipeline) {
+    const Target cuda_t("x86-64-linux-cuda-cuda_capability_80");
+    HardwareProfile gpu_hw = HardwareProfile::probe_for_target(cuda_t, false);
+    gpu_hw.gpu.compute_units = 48;
+    gpu_hw.gpu.max_threads_per_sm = 1536;
+    gpu_hw.gpu.max_blocks_per_sm = 16;
+    gpu_hw.gpu.registers_per_sm = 65536;
+    gpu_hw.gpu.threadgroup_memory_bytes = 49152;
+    const HardwareModel gpu_hm = HardwareModel::from_profile(cuda_t, gpu_hw);
+    const TuningConfig tuning;
+
+    Var x("x"), y("y");
+    ImageParam in(Float(32), 2, "est_in");
+    in.set_estimates({{0, 512}, {0, 512}});
+    Func blur("est_blur"), out("est_out");
+    blur(x, y) = (in(clamp(x - 1, 0, 511), y) + in(x, y) + in(clamp(x + 1, 0, 511), y)) * 0.333f;
+    out(x, y) = (blur(x, clamp(y - 1, 0, 511)) + blur(x, y) + blur(x, clamp(y + 1, 0, 511))) * 0.333f;
+    out.set_estimates({{0, 512}, {0, 512}});
+    Pipeline pipe(out);
+    const FuncGraphInfo dag = analyze_func_graph(pipe, cuda_t, gpu_hw);
+    const ScheduleTree base = safe_root_schedule(dag, cuda_t, gpu_hw);
+
+    const ScheduleEstimate est = estimate_schedule(dag, nullptr, base, gpu_hm, tuning);
+    const FuncNode *out_n = dag.find_node(out.name());
+    const FuncNode *blur_n = dag.find_node(blur.name());
+    PGAS_CHECK(out_n != nullptr && blur_n != nullptr);
+    const FuncEstimate *out_e = est.find(out_n->topo_index);
+    const FuncEstimate *blur_e = est.find(blur_n->topo_index);
+    PGAS_CHECK(out_e != nullptr && out_e->realized);
+    PGAS_CHECK(blur_e != nullptr && blur_e->realized);
+    PGAS_CHECK(out_e->cta_threads == 256);
+    PGAS_CHECK(out_e->blocks_per_sm == 6);  // 1536 / 256 = 6 concurrent CTAs/SM
+    PGAS_CHECK(out_e->occupancy > 0.99 && out_e->occupancy <= 1.0);
+    PGAS_CHECK(out_e->tile_efficiency > 0.99);  // 512 divisible by 16
+    PGAS_CHECK(out_e->combined_efficiency > 0.0 && out_e->combined_efficiency <= 1.0);
+    PGAS_CHECK(blur_e->reuse_factor >= 3.0);  // 3 vertical stencil taps
+    PGAS_CHECK(out_e->arithmetic_intensity > 0.0 && out_e->compile_cost > 0.0);
+    PGAS_CHECK(!est.bottleneck_order.empty());
+
+    // Verify `run_tactic_pipeline` attaches the shared `ScheduleEstimate` and materializes proposals.
+    bool saw_estimate = false;
+    static const auto custom_propose = [](const TacticContext &ctx,
+                                          const ScheduleTree &tree,
+                                          std::vector<Proposal> &out_p) {
+        if (ctx.estimate == nullptr) {
+            return;
+        }
+        for (int idx : ctx.estimate->bottleneck_order) {
+            const FuncNode &n = ctx.dag.nodes[static_cast<size_t>(idx)];
+            if (const FuncScheduleSpec *s = tree.find_func(n.name); s && s->max_registers() != 64) {
+                propose_target_directive_func(
+                    out_p, "Test:CapRegs", n,
+                    TargetDirective{TargetDirectiveKind::CUDAMaxRegisters, "", 64},
+                    -10.0, "test proposal");
+                break;
+            }
+        }
+    };
+    const TacticDef test_tactic{"TestEstimatePipeline", TacticTrigger::All, custom_propose, nullptr, nullptr};
+    TacticRegistry custom_reg;
+    custom_reg.register_tactic(test_tactic);
+    const TacticContext tctx{dag, nullptr, cuda_t, gpu_hm, tuning};
+    const std::vector<ScheduleMove> moves = run_tactic_pipeline(custom_reg, tctx, base, TacticTrigger::All);
+    saw_estimate = !moves.empty() && moves[0].tactic_name == "Test:CapRegs";
+    PGAS_CHECK(saw_estimate);
     return true;
 }
 

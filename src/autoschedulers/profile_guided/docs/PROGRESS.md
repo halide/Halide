@@ -26,16 +26,22 @@ ______________________________________________________________________
 - **Reliability**: PGAS completes all 17 CPU and 17 CUDA apps on the Windows
   Ryzen 9 5950X + RTX 3070 Ti, and 17/17 CPU and 17/17 Metal on the Apple M5
   Max.
-- **Architecture**: 10 tactics (`tactics/`), each a `TacticDef` table entry
-  registered in `TacticRegistry::default_registry()` and routed by
-  `TacticTrigger`, compose the rewrite primitives in `synthesis/Rewrites` and
-  are expanded by the analytical `BeamSearch`; see
+- **Architecture**: Clean `Estimate → Propose → Synthesize → Constrain`
+  layering with `estimates/` (schedule-dependent `ScheduleEstimate`,
+  `Footprint`, `Roofline`, separate from static `analysis/`), `proposals/`
+  (plain-data `Proposal` + `ProposalFlags` bitmask, no `std::function`, 8
+  domain proposal modules, `run_tactic_pipeline`), `synthesis/` (lock-safe
+  `Rewrites`, `Tiling*`, `Reduction*`, `TensorTiler`, `StorageGPU`, pure
+  `Legalize`, `Candidates`), 10 thin declarative `TacticDef` wrappers in
+  `tactics/` (`TacticRegistry::default_registry()`, analytical `BeamSearch`),
+  and `search/` (`Search`, `Pruner`, `Capacity`, `FusionGroups`, `Surrogate`,
+  `Verifier`); see [`DESIGN.md`](DESIGN.md) and
   [`HOW_IT_WORKS.md`](HOW_IT_WORKS.md).
-- **Tests** (CTest label `profile_guided`): `test_units` (108 tests across
+- **Tests** (CTest label `profile_guided`): `test_units` (109 tests across
   per-module files in `units/`), `test_units_host_perf`, `test_fuzz`,
   `test_end_to_end`, `test_gpu`, `test_golden` (analysis, candidates, ranking,
   seeding and tactic snapshots: 70 snapshots on 5 fixed targets),
-  `test_schedule_roundtrip` (210 emitted `.schedule.h` headers, 0 invalid
+  `test_schedule_roundtrip` (200 emitted `.schedule.h` headers, 0 invalid
   candidates, lowering identically to the in-process schedule), `demo_rungen`,
   `roundtrip_rungen`, and the Python `test_py`.
 - **Windows**: all `profile_guided` tests build and pass with MSVC.
@@ -47,44 +53,48 @@ ______________________________________________________________________
 ### 1.1 Latest results by platform
 
 Speedup vs handwritten, full 17-app corpus, 25 s budget, generator interface
-facts off. All four columns are `dg/pgas` at `c9e494f6e`, the median over two
-independent tunings per app (`--tune-repeats 2`, `--repeats 4`).
+facts off, 2-tuning average per app (`--tune-repeats 2`, `--repeats 4`). Apple
+M5 Max CPU and Metal columns reflect the latest refactored `dg/pgas` build;
+Ryzen 5950X CPU and RTX 3070 Ti CUDA columns are from `c9e494f6e`.
 
 | App                        | M5 Max CPU | M5 Max Metal | Ryzen 5950X CPU | RTX 3070 Ti CUDA |
 | :------------------------- | ---------: | -----------: | --------------: | ---------------: |
-| `bgu`                      |      1.20x |        1.85x |           1.30x |            0.99x |
-| `bilateral_grid`           |      1.05x |        1.10x |           0.75x |            1.36x |
-| `camera_pipe`              |      0.93x |        0.34x |           0.65x |              —\* |
-| `compositing`              |      0.98x |        2.58x |           0.55x |            4.90x |
-| `conv_layer`               |      0.97x |        6.11x |           1.21x |            0.75x |
-| `cuda_mat_mul`             |          — |        1.04x |               — |            0.80x |
-| `depthwise_separable_conv` |      0.96x |        8.89x |           0.98x |            0.27x |
-| `harris`                   |      1.00x |        0.93x |           1.27x |            0.73x |
-| `hist`                     |      1.11x |        1.88x |           1.22x |            1.19x |
-| `iir_blur`                 |      1.63x |        7.22x |           1.10x |            1.54x |
-| `interpolate`              |      0.96x |        1.57x |           1.02x |            0.47x |
-| `lens_blur`                |      0.62x |        0.96x |           0.45x |            0.93x |
-| `local_laplacian`          |      0.96x |        1.26x |           1.06x |            0.72x |
-| `max_filter`               |      5.49x |        1.50x |           1.34x |            0.81x |
-| `nl_means`                 |      1.25x |        0.85x |           1.03x |            0.84x |
-| `simple_blur`              |      1.57x |            — |           1.19x |                — |
-| `stencil_chain`            |      1.07x |        0.96x |           1.04x |            0.43x |
-| `unsharp`                  |      0.97x |        0.99x |           0.98x |            0.87x |
-| **GeoMean**                | **1.160x** |   **1.601x** |      **0.968x** |       **0.873x** |
+| `bgu`                      |      1.15x |        1.87x |           1.30x |            0.99x |
+| `bilateral_grid`           |      1.10x |        0.99x |           0.75x |            1.36x |
+| `camera_pipe`              |      0.91x |        0.40x |           0.65x |              —\* |
+| `compositing`              |      1.04x |        2.68x |           0.55x |            4.90x |
+| `conv_layer`               |      0.99x |        6.16x |           1.21x |            0.75x |
+| `cuda_mat_mul`             |          — |        1.03x |               — |            0.80x |
+| `depthwise_separable_conv` |      0.92x |       12.62x |           0.98x |            0.27x |
+| `harris`                   |      0.97x |        0.95x |           1.27x |            0.73x |
+| `hist`                     |      1.11x |        2.20x |           1.22x |            1.19x |
+| `iir_blur`                 |      1.44x |        7.24x |           1.10x |            1.54x |
+| `interpolate`              |      0.95x |        1.54x |           1.02x |            0.47x |
+| `lens_blur`                |      0.41x |        1.08x |           0.45x |            0.93x |
+| `local_laplacian`          |      0.96x |        1.27x |           1.06x |            0.72x |
+| `max_filter`               |      5.32x |        1.50x |           1.34x |            0.81x |
+| `nl_means`                 |      1.07x |        0.91x |           1.03x |            0.84x |
+| `simple_blur`              |      1.63x |            — |           1.19x |                — |
+| `stencil_chain`            |      1.11x |        0.99x |           1.04x |            0.43x |
+| `unsharp`                  |      0.97x |        1.15x |           0.98x |            0.87x |
+| **GeoMean**                | **1.114x** |   **1.697x** |      **0.968x** |       **0.873x** |
 
 \*On RTX 3070 Ti CUDA with `interface_facts=off`, handwritten `camera_pipe`
 fails at runtime (`CUDA_ERROR_INVALID_VALUE` in `cuLaunchKernel`), while PGAS
 completes cleanly in `0.722 ms` (**17/17** PGAS completion vs 16/17 manual).
 
-On M5 Max CPU, `lens_blur` was bimodal across the two tunings (`0.26x` vs
-`0.99x`; per-tuning CPU GeoMeans `1.101x` and `1.193x`, with all 16 other apps
-`>= 0.93x`). On M5 Max Metal, `nl_means` was bimodal (`0.69x` vs `1.01x`;
-per-tuning Metal GeoMeans `1.571x` and `1.626x`). The handwritten `max_filter`
-CPU schedule is slow on the M5 Max (`73.3 ms` vs `13.4 ms` for PGAS; GeoMean
-without it `1.053x`), and the handwritten GPU schedules are tuned for CUDA, so
-the Metal GeoMean is not comparable with CUDA's. Run-to-run tuning moves
-per-app Ryzen results by up to 1.6x (`conv_layer`, `harris`). Roofline targets
-per app (`min(2x handwritten, 85% of the DRAM roofline)`) come from
+On M5 Max CPU, `lens_blur` remains bimodal across the two tunings (`0.26x` vs
+`0.98x`; best-of-2 CPU GeoMean **`1.188x`**, with all 16 other apps
+`>= 0.91x`). On M5 Max Metal, fixing Roofline host-context inheritance for GPU
+`Register` stages and breaking exact GPU Roofline ties by warp coalescing and
+threadgroup occupancy raised the 2-tune GeoMean from `1.589x` to **`1.697x`**
+(`1.719x` best-of-2, 13/17 win/tie), lifting `nl_means` (`+35%`), `hist`
+(`+16%`), `stencil_chain` (`+12%`), and `unsharp` (`+9%`). The handwritten
+`max_filter` CPU schedule is slow on the M5 Max (`72.7 ms` vs `13.7 ms` for
+PGAS), and the handwritten GPU schedules are tuned for CUDA, so the Metal
+GeoMean is not comparable with CUDA's. Run-to-run tuning moves per-app Ryzen
+results by up to 1.6x (`conv_layer`, `harris`). Roofline targets per app
+(`min(2x handwritten, 85% of the DRAM roofline)`) come from
 `scripts/ceilings.py`; `simple_blur` and `unsharp` handwritten schedules
 already run at the DRAM roofline.
 
@@ -174,7 +184,7 @@ and log mismatches before switching.
 
 **Emitter / lowering single path**: `apply_to_pipeline` and
 `emit_schedule_source` (with its own simulated loop nest) are two
-implementations of the same lowering. They agree on all 197 round-trip cases,
+implementations of the same lowering. They agree on all 200 round-trip cases,
 but every new directive needs both. Plan: record the Halide calls that lowering
 makes and print them, deleting ~1.1K lines of emitter simulation.
 
@@ -183,13 +193,16 @@ the GP never scores (feed per-group metrics or drop the GP); a memoized GPU
 group hit adds launch cost that a miss does not; Phase 2 and Phase 4 pick vector
 lanes from different output types.
 
-**Roofline ties**: the Pruner breaks roofline ties by `structural_hash`, which
-mixes Func names, so uniquified names (`f$1`) make the tie order depend on what
-else the process created. Equal-roofline candidates can differ several-fold in
-measured time: breaking ties by generation order instead regressed
-`depthwise_separable_conv` CPU 3.3x (reproduced across runs). A name-free tie
-order needs a cost signal that separates those candidates first (e.g. recompute
-of overlapping stencil windows at finer `compute_at` levels).
+**Roofline ties**: `search/Pruner` now breaks exact GPU Roofline ties by
+warp-width X coalescing (`tile_x >= warp_width`) and threadgroup occupancy
+before falling back to `structural_hash`, but CPU ties still fall back directly
+to `structural_hash`, which mixes Func names so uniquified names (`f$1`) make
+the tie order depend on what else the process created. Equal-roofline CPU
+candidates can differ several-fold in measured time: breaking ties by generation
+order instead regressed `depthwise_separable_conv` CPU 3.3x (reproduced across
+runs). A name-free CPU tie order needs a cost signal that separates those
+candidates first (e.g. recompute of overlapping stencil windows at finer
+`compute_at` levels).
 
 **Runner**: the `exec_hook` path compiles a different program (no RoundUp
 promotion or specialization stripping, target from the environment); in-process

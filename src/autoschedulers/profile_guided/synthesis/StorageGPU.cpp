@@ -575,6 +575,62 @@ void try_attach_register_load_stage_in(const FuncGraphInfo &dag,
     }
 }
 
+StagingSpec synthesize_edge_staging_spec(const HardwareModel &hw_model,
+                                         const Target &target,
+                                         const TuningConfig &tuning,
+                                         const FuncNode &pnode,
+                                         PlacementKind prod_placement,
+                                         const FuncNode &anchor_node,
+                                         const FuncScheduleSpec &anchor_spec,
+                                         std::vector<std::string> consumer_funcs,
+                                         const std::string &at_var,
+                                         const std::vector<int64_t> &pbox,
+                                         uint64_t est_bytes,
+                                         MemoryType mem_type,
+                                         bool adapt_gpu_threads,
+                                         int override_gpu_bx,
+                                         int override_gpu_by) {
+    const bool is_gpu = hw_model.caps.is_gpu;
+    StagingSpec wrap;
+    wrap.kind = StagingKind::WrapEdge;
+    wrap.consumer_funcs = std::move(consumer_funcs);
+    wrap.anchor_func = anchor_node.name;
+    wrap.compute_at_var = at_var;
+    wrap.memory_type = mem_type;
+    wrap.hoist_storage = false;
+    wrap.vec_lanes = is_gpu ? 1 : natural_vector_lanes(pnode, hw_model.raw_profile);
+    if (is_gpu && adapt_gpu_threads) {
+        GPUCandidateConfig fb;
+        fb.bx = tuning.tactics.shared_merge_block_x;
+        fb.by = tuning.tactics.shared_merge_block_y;
+        const auto [raw_hbx, raw_hby] = extract_effective_gpu_threads(anchor_spec, fb);
+        const int hbx = (override_gpu_bx > 0) ? override_gpu_bx : raw_hbx;
+        const int hby = (override_gpu_by > 0) ? override_gpu_by : raw_hby;
+        const int64_t e0 = !pbox.empty() ? pbox[0] : 1;
+        adapt_gpu_shared_in_threads(
+            pnode, target, hw_model.raw_profile, e0, hbx, hby,
+            wrap.bx, wrap.by, wrap.vec_lanes);
+        const int raw_align = compute_coprime_stride_modulus(
+            pnode, pbox, /*is_gpu_shared=*/true, wrap.vec_lanes,
+            hw_model.raw_profile, tuning.grammar);
+        wrap.align_modulus =
+            (wrap.vec_lanes >= 2 || (raw_align > 1 && (raw_align & (raw_align - 1)) == 0)) ?
+                raw_align :
+                0;
+        if (tuning.grammar.enable_gpu_shared_async && !hw_model.caps.async_copy_units.empty()) {
+            GPUCandidateConfig ag;
+            ag.use_async_shared_copy = true;
+            try_upgrade_to_gpu_shared_async(
+                pnode, anchor_node, prod_placement, pbox, target, ag, tuning.grammar, wrap);
+        }
+    } else {
+        wrap.bx = tuning.tactics.shared_merge_block_x;
+        wrap.by = tuning.tactics.shared_merge_block_y;
+    }
+    wrap.est_bytes = est_bytes;
+    return wrap;
+}
+
 }  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal

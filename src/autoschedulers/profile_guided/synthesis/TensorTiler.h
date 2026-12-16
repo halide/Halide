@@ -109,6 +109,24 @@ bool apply_cpu_nd_channel_first_tiling(FuncScheduleSpec &spec,
                                        std::set<std::string> &used_vars,
                                        const std::vector<int64_t> *compute_box_extents = nullptr);
 
+// Synthesizes stage 0/1 vectorized MMA accumulator schedules (`MemoryType::Tile`) for `(tile_n, tile_m, tile_k)`.
+std::pair<StageScheduleSpec, StageScheduleSpec> synthesize_mma_stages(const std::string &px,
+                                                                      const std::string &py,
+                                                                      const std::string &rk,
+                                                                      int tile_n,
+                                                                      int tile_m,
+                                                                      int tile_k);
+
+// Attaches `prod_node` as a `MemoryType::Tile` MMA accumulator inside `epilogue.anchor_var`.
+bool attach_mma_accumulator(ScheduleTree &cand,
+                            const FuncGraphInfo &dag,
+                            const FuncNode &prod_node,
+                            const StageAnalysis &upd_sa,
+                            const FuncNode &epilogue,
+                            const std::string &anchor_var,
+                            const ComputeUnitSpec &unit,
+                            int tile_k);
+
 }  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal

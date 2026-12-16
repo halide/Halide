@@ -1,9 +1,8 @@
-// Pruner Roofline lower bound (Equation 5): recompute- and fanout-aware FLOPs, DRAM bytes, and
-// parallel imbalance / launch overheads.
+// Roofline lower-bound estimator (Equation 5): recompute- and fanout-aware FLOPs, DRAM bytes,
+// and parallel imbalance / launch overheads.
 
-#include "pruner/Roofline.h"
+#include "estimates/Roofline.h"
 
-#include "pruner/Capacity.h"
 #include "schedule/Simulation.h"
 #include "util/SaturatingMath.h"
 
@@ -366,8 +365,16 @@ void evaluate_roofline_lower_bound(ScheduleTree &candidate,
         const PerFuncFootprint &fp = plan.by_func.at(f_idx);
 
         const double base_ops = static_cast<double>(total_func_ops(node, /*count_loads=*/false));
+        const FuncScheduleSpec *exec_spec = spec;
+        if (is_gpu && spec->placement == PlacementKind::ComputeAt &&
+            spec->memory_type == MemoryType::Register &&
+            fp.root_host_idx >= 0 && static_cast<size_t>(fp.root_host_idx) < dag.nodes.size()) {
+            if (const FuncScheduleSpec *hs = find_spec(candidate, dag.nodes[fp.root_host_idx])) {
+                exec_spec = hs;
+            }
+        }
         const double vec_penalty = compute_stage0_simd_penalty(
-            node, *spec, trace, hw, is_gpu, /*include_scatter_and_stride=*/true, costs);
+            node, *exec_spec, trace, hw, is_gpu, /*include_scatter_and_stride=*/true, costs);
         const double own_flops = base_ops * fp.recompute_rho * vec_penalty;
         // Funcs inlined into this one run inside its loops, on the compute side of its Roofline.
         const double compute_ns = own_flops / peak_flops_per_ns + inlined_ns_into_host[f_idx];

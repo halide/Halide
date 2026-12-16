@@ -14,7 +14,7 @@ flowchart TD
     P0["Step 0: Config, Hardware Calibration &amp; Disk Cache<br/>ProfileGuided.cpp, hardware/, schedule/Cache"]
     P1["Step 1: Static Program Algebra &amp; Subgraph Cuts<br/>analysis/Analyzer, Algebra, Dataflow, Fusion, Recompute"]
     P2["Step 2: Seed Generation &amp; Tactical Beam Expansion<br/>synthesis/Candidates, tactics/BeamSearch (default_registry)"]
-    PR["Step 3: Analytical Pruning &amp; Diversity Selection<br/>pruner/filter_and_rank_candidates (Footprint, Capacity, Roofline)"]
+    PR["Step 3: Analytical Pruning &amp; Diversity Selection<br/>search/Pruner (Capacity + estimates/Footprint &amp; Roofline)"]
     P3["Step 4: Subgraph Group Screening &amp; Cross-Cut Merges<br/>search/Search, Groups, runner/WorkerPool"]
     P4["Step 5: Bottleneck-Directed CEGAR Refinement<br/>search/Search, Surrogate, tactics/ (TacticTrigger::Cegar)"]
     P5["Step 6: Fast-Path Guard Confirmation, Verification &amp; Emission<br/>schedule/Guards, search/Verifier, schedule/Explainer, Emitter"]
@@ -112,10 +112,10 @@ For each subgraph, `synthesis/Candidates::enumerate_subgraph_candidates`:
 
 ______________________________________________________________________
 
-### Step 3 — Analytical Pruning & Archetype Diversity (`pruner/`)
+### Step 3 — Analytical Pruning & Archetype Diversity (`search/Pruner`, `estimates/`)
 
 Before a single candidate is compiled, `search/Search` passes each subgraph's
-raw pool into `pruner/filter_and_rank_candidates`:
+raw pool into `search/Pruner::filter_and_rank_candidates`:
 
 1. **Deduplicates** by `ScheduleTree::structural_hash()`.
 2. **Checks hard constraints (`Footprint` + `Capacity`)**: Rejects schedules

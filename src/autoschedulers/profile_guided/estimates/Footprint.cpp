@@ -1,7 +1,7 @@
-// Pruner footprint model: per-Func tile/halo propagation, sliding-window ring buffers, and
-// recompute multipliers across a subgraph, plus the Func size helpers shared by the Pruner.
+// Footprint estimation model: per-Func tile/halo propagation, sliding-window ring buffers,
+// parallel trip counts, and recompute multipliers across a subgraph.
 
-#include "pruner/Footprint.h"
+#include "estimates/Footprint.h"
 
 #include "analysis/Dataflow.h"
 #include "schedule/Simulation.h"
@@ -1136,6 +1136,46 @@ void collect_active_read_leaves(int consumer_idx,
     const uint64_t ext_bytes = saturating_mul_u64(
         saturating_mul_u64(saturating_mul_u64(curr_tx, curr_ty), extra_dims_extent_u64(cnode)), in_bpp);
     *external_input_tile_bytes = saturating_add_u64(*external_input_tile_bytes, ext_bytes);
+}
+
+uint64_t estimate_parallel_trips(const FuncNode &node,
+                                 const FuncScheduleSpec &spec,
+                                 uint64_t tx,
+                                 uint64_t ty,
+                                 bool is_gpu) {
+    const StageScheduleSpec *st0 = find_stage_spec(spec, 0);
+    if (st0 == nullptr) {
+        return 1ULL;
+    }
+    const auto var_extents = compute_stage_var_extents(node, spec, 0);
+    const LoopAnnotation target_ann = is_gpu ? LoopAnnotation::GPUBlock : LoopAnnotation::Parallel;
+    const uint64_t w = dim_extent_u64(node, 0);
+    const uint64_t h = dim_extent_u64(node, 1);
+
+    uint64_t trips = 1ULL;
+    bool found = false;
+    for (const auto &b : st0->bindings) {
+        if (b.annotation != target_ann) {
+            continue;
+        }
+        found = true;
+        const auto it = var_extents.find(b.var);
+        uint64_t ext = 1ULL;
+        if (it != var_extents.end()) {
+            ext = it->second;
+        } else if (b.var.find("tile") != std::string::npos ||
+                   b.var.find("fused") != std::string::npos) {
+            ext = saturating_mul_u64(ceil_div_u64(w, tx), ceil_div_u64(h, ty));
+        } else if (!b.var.empty() && b.var[0] == 'y') {
+            ext = ceil_div_u64(h, ty);
+        } else if (!b.var.empty() && b.var[0] == 'x') {
+            ext = ceil_div_u64(w, tx);
+        } else {
+            ext = (std::max)(uint64_t{1}, ceil_div_u64(h, ty));
+        }
+        trips = saturating_mul_u64(trips, (std::max)(uint64_t{1}, ext));
+    }
+    return found ? (std::max)(uint64_t{1}, trips) : 1ULL;
 }
 
 }  // namespace ProfileGuided

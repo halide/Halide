@@ -83,6 +83,9 @@ struct GPUInfo {
     int warp_or_simdgroup_width = 32;
     int max_threads_per_threadgroup = 1024;
     int max_threadgroup_dim_z = 64;
+    int max_threads_per_sm = 1536;
+    int max_blocks_per_sm = 16;
+    int registers_per_sm = 65536;
     uint64_t threadgroup_memory_bytes = 49152;
     int max_registers_per_thread = 255;
     int max_vector_load_bytes = 16;

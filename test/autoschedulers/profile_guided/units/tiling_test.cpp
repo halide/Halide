@@ -4,7 +4,7 @@
 
 #include "Config.h"
 #include "analysis/ProxyTrace.h"
-#include "pruner/Pruner.h"
+#include "search/Pruner.h"
 #include "schedule/Emitter.h"
 #include "schedule/Staging.h"
 #include "search/Search.h"

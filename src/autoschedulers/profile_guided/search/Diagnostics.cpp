@@ -2,6 +2,7 @@
 
 #include "ASLog.h"
 #include "analysis/Dataflow.h"
+#include "estimates/Estimates.h"
 #include "hardware/Calibration.h"
 #include "runner/Dispatch.h"
 #include "search/FusionGroups.h"
@@ -48,7 +49,9 @@ void DecisionLog::record_func_graph_cuts(const FuncGraphInfo &dag) {
     }
 }
 
-void DecisionLog::record_winner_tree(const FuncGraphInfo &dag, const ScheduleTree &winner) {
+void DecisionLog::record_winner_tree(const FuncGraphInfo &dag,
+                                     const ScheduleTree &winner,
+                                     const ScheduleEstimate *estimate) {
     winner_funcs.clear();
     for (size_t i = 0; i < dag.nodes.size() && i < winner.funcs.size(); ++i) {
         const FuncNode &node = dag.nodes[i];
@@ -93,6 +96,15 @@ void DecisionLog::record_winner_tree(const FuncGraphInfo &dag, const ScheduleTre
         }
         if (!fs.compute_with_func.empty()) {
             e.compute_with = fs.compute_with_func + "." + fs.compute_with_var;
+        }
+        if (estimate != nullptr) {
+            if (const FuncEstimate *fe = estimate->find(static_cast<int>(i)); fe != nullptr && fe->realized) {
+                e.est_occupancy = fe->occupancy;
+                e.est_efficiency = fe->combined_efficiency;
+                e.est_arithmetic_intensity = fe->arithmetic_intensity;
+                e.est_reuse_factor = fe->reuse_factor;
+                e.est_register_pressure = fe->register_pressure;
+            }
         }
         e.reason = fs.reason;
         winner_funcs.push_back(std::move(e));
@@ -381,8 +393,15 @@ std::string DecisionLog::to_json() const {
             .string_array("clone_in_targets", wf.clone_in_targets)
             .field("specializations_count", wf.specializations_count)
             .field("prefetches_count", wf.prefetches_count)
-            .field("compute_with", wf.compute_with)
-            .field("reason", wf.reason)
+            .field("compute_with", wf.compute_with);
+        if (wf.est_occupancy >= 0.0) {
+            w.field("est_occupancy", wf.est_occupancy)
+                .field("est_efficiency", wf.est_efficiency)
+                .field("est_arithmetic_intensity", wf.est_arithmetic_intensity)
+                .field("est_reuse_factor", wf.est_reuse_factor)
+                .field("est_register_pressure", wf.est_register_pressure);
+        }
+        w.field("reason", wf.reason)
             .end_object();
     }
     w.end_array();
