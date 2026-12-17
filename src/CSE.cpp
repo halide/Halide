@@ -309,6 +309,23 @@ Expr common_subexpression_elimination(const Expr &e_in, bool lift_all) {
         return e;
     }
 
+    // Only the taken arm of a branch runs, so a subexpression lifted out of an
+    // arm would be evaluated unconditionally. Eliminate within the condition
+    // and each arm separately: every let then stays inside the part it came
+    // from, so sharing within an arm survives without changing what runs.
+    // Without this nothing inside either arm is ever lifted, and because a
+    // branch is the entire right-hand side of a definition, that leaves the
+    // whole definition with no sharing at all.
+    if (const Call *branch_op = e.as<Call>()) {
+        if (branch_op->is_intrinsic(Call::branch) && branch_op->args.size() == 3) {
+            return Call::make(branch_op->type, Call::branch,
+                              {common_subexpression_elimination(branch_op->args[0], lift_all),
+                               common_subexpression_elimination(branch_op->args[1], lift_all),
+                               common_subexpression_elimination(branch_op->args[2], lift_all)},
+                              branch_op->call_type);
+        }
+    }
+
     debug(4) << "\n\n\nInput to CSE " << e << "\n";
 
     e = RemoveLets()(e);
